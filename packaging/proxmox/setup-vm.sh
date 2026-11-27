@@ -126,8 +126,10 @@ main() {
     [ "$user" != root ] || die "Guesthouse runs as an ordinary user, not as root."
     uid=$(id -u "$user" 2>/dev/null) || die "there's no user $user."
     home=$(getent passwd "$user" | cut -d: -f6)
+    # A user's install of install.sh's comes first, then Guesthouse's package, as the app has it.
     program=$home/.local/lib/guesthouse/current
-    [ -x "$program/guesthouse-vm" ] || die "$user has no Guesthouse at $program."
+    [ -x "$program/guesthouse-vm" ] || [ ! -x /usr/libexec/guesthouse/guesthouse-vm ] || program=/usr/libexec/guesthouse
+    [ -x "$program/guesthouse-vm" ] || die "$user has no Guesthouse at $program, and Guesthouse's package isn't installed."
     [ -f "$HERE/hookscript.sh" ] || die "hookscript.sh isn't beside this script."
     root_owned "$HERE" "$HERE/hookscript.sh" "$HERE/setup-vm.sh" ||
         die "$HERE has a file or folder that someone other than root can change, and the hookscript from it runs as root. Clone Guesthouse as root into a folder of root's, as docs/proxmox.md says."

@@ -9,7 +9,7 @@
 #   user=NAME        the user that installed Guesthouse and ran its setup. The daemon runs as that user.
 #   slot=N           the daemon's slot, 0 to 3, which names its run folder.
 #   ram=SIZE         the guest's RAM, like 8G. It has to match the VM's memory: and its RAM backend's size=.
-#   daemon=PATH      the daemon, if it isn't the one in the user's install.
+#   daemon=PATH      the daemon, if it isn't the one in the user's install, or with none there Guesthouse's package's.
 #   daemon_env=...   more of the daemon's environment, as NAME=VALUE words, such as GUESTHOUSE_AMD_CARD.
 #
 # A VM without the file doesn't start, as QEMU would wait for sockets nothing makes.
@@ -62,7 +62,12 @@ load() {
     uid=$(id -u "$user" 2>/dev/null) || die "there's no user $user."
     gid=$(id -g "$user")
     home=$(getent passwd "$user" | cut -d: -f6)
-    daemon=${daemon:-$home/.local/lib/guesthouse/current/guesthouse-daemon}
+    # A user's install of install.sh's comes first, then Guesthouse's package, which is for every user, as
+    # the app has it.
+    if [ -z "$daemon" ]; then
+        daemon=$home/.local/lib/guesthouse/current/guesthouse-daemon
+        [ -x "$daemon" ] || [ ! -x /usr/libexec/guesthouse/guesthouse-daemon ] || daemon=/usr/libexec/guesthouse/guesthouse-daemon
+    fi
     base=/run/user/$uid/guesthouse
     case $slot in
         0) run=$base/run ;;

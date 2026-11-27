@@ -1,17 +1,31 @@
 #!/bin/sh
-# Says what a Proxmox VE host has and lacks for Windows guests with Guesthouse's GPU, in the order to put it
-# right. It only reads: it changes nothing and opens no device, and of other programs it runs only
-# guesthouse-check, as its user, and QEMU, to list its devices. docs/proxmox.md says what each part is for.
+# Sets a Proxmox VE host up for Windows guests with Guesthouse's GPU, and says what it has and lacks.
+# docs/proxmox.md says what each part is for.
 #
 # Usage: packaging/proxmox/guesthouse-pve.sh check [--report]
+#        packaging/proxmox/guesthouse-pve.sh host [--user NAME] [--dry-run] [--yes]
 #
-# It runs as root on the host, as /etc/pve and the users' homes are root's to read. --report prints the same
-# without the names of users, the host and VMs, and without users' paths, for pasting into an issue. It ends
-# with 1 if something stops a VM from starting with the GPU, or stops Guesthouse from making the guest, with 0
-# if not, and with 2 if it can't tell.
+# Both run as root on the host, as /etc/pve and the users' homes are root's to read.
 #
-# GUESTHOUSE_PVE_ROOT puts a folder in front of every file it reads and of QEMU, so the tests can give it a
-# host of their own. The other programs it runs come from PATH.
+# check only reads: it changes nothing and opens no device, and of other programs it runs only
+# guesthouse-check, as its user, and QEMU, to list its devices. It says what the host has and lacks, in the
+# order to put it right. --report prints the same without the names of users, the host and VMs, and without
+# users' paths, for pasting into an issue. It ends with 1 if something stops a VM from starting with the GPU,
+# or stops Guesthouse from making the guest, with 0 if not, and with 2 if it can't tell.
+#
+# host does what check would say for the host itself, and only what isn't done yet: an ordinary user (NAME,
+# guesthouse if not given) in the groups kvm and render, with lingering on; Guesthouse's signed apt
+# repository and its package, unless the user has an install of install.sh's already; and Landlock on the
+# kernel's line. It shows each change and how to undo it, waits for yes, and writes what it did to
+# /var/log/guesthouse-pve.log. --dry-run shows the plan and stops, and --yes doesn't ask. It never reboots:
+# a new kernel line counts from the next boot, and it says so. It leaves pve-qemu-kvm and the VMs alone. It
+# stops before changing anything on a host in a cluster or with HA, or whose apt can't update, and leaves a
+# kernel line it can't change safely to be changed by hand. It ends with 0 when the host has everything or
+# got it, with 1 when a change failed or something is left to do by hand, and with 2 when it was a dry run
+# or the answer was no.
+#
+# GUESTHOUSE_PVE_ROOT puts a folder in front of every file it reads or writes and of QEMU, so the tests can
+# give it a host of their own. The other programs it runs come from PATH.
 set -u
 export LC_ALL=C
 
@@ -28,6 +42,20 @@ SWTPM_RULE='owner /run/user/[0-9]*/guesthouse/** rwk,'
 SWTPM_SOCKET_RULE='unix (send, receive) type=stream addr=none,'
 # How long guesthouse-check may take. It reads files and asks no one, so it's done in a second.
 CHECK_SECONDS=60
+# Where Guesthouse's Debian package puts the release, for every user. An install of install.sh's is in a
+# user's home and comes first for that user, as the app has it.
+PACKAGE_PROGRAM=/usr/libexec/guesthouse
+# Guesthouse's apt repository, as docs/install.md has it. The app's update reads the list by this name.
+PKG_KEY_URL=https://pkg.ruxn.com/ruxn-pkg.gpg
+PKG_KEY_FINGERPRINT=80BE19F31995110352B875E22425E7C41C3ACA45
+PKG_KEYRING=/etc/apt/keyrings/ruxn-pkg.gpg
+PKG_SOURCES=/etc/apt/sources.list.d/guesthouse.sources
+PKG_SOURCES_TEXT='Types: deb
+URIs: https://pkg.ruxn.com/guesthouse/apt
+Suites: stable
+Components: main
+Signed-By: /etc/apt/keyrings/ruxn-pkg.gpg'
+HOST_LOG=/var/log/guesthouse-pve.log
 
 # The results are kept split by the unit separator, as a tab would let read join empty fields.
 sep=$(printf '\037')
@@ -281,16 +309,25 @@ EOF
 
 # How the kernel's line is changed. proxmox-boot-tool keeps the boot partitions of a ZFS root in step, with
 # systemd-boot on UEFI, which reads /etc/kernel/cmdline, or with GRUB, which reads /etc/default/grub.
-boot_loader() {
+# boot_kind says which: systemd-boot, pbt-grub (GRUB through proxmox-boot-tool) or grub.
+boot_kind() {
     uuids=$(file /etc/kernel/proxmox-boot-uuids)
     if [ -s "$uuids" ] && [ -d "$(file /sys/firmware/efi)" ] && [ -f "$(file /etc/kernel/cmdline)" ] &&
         ! grep -qw grub "$uuids"; then
-        printf 'Add %s to /etc/kernel/cmdline, run proxmox-boot-tool refresh' "$1"
+        printf 'systemd-boot'
     elif [ -s "$uuids" ]; then
-        printf 'Add %s to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, run proxmox-boot-tool refresh' "$1"
+        printf 'pbt-grub'
     else
-        printf 'Add %s to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, run update-grub' "$1"
+        printf 'grub'
     fi
+}
+
+boot_loader() {
+    case $(boot_kind) in
+        systemd-boot) printf 'Add %s to /etc/kernel/cmdline, run proxmox-boot-tool refresh' "$1" ;;
+        pbt-grub) printf 'Add %s to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, run proxmox-boot-tool refresh' "$1" ;;
+        *) printf 'Add %s to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub, run update-grub' "$1" ;;
+    esac
 }
 
 # The list for lsm=: the modules running now, with Landlock first. capability is always on and isn't named.
@@ -391,10 +428,16 @@ check_qemu() {
 
 # --- Guesthouse ---
 
-# The users with a Guesthouse in their home, one "name uid home" on each line.
+# The users with a Guesthouse, one "name uid home program" on each line: those with an install of
+# install.sh's in their home, and, when Guesthouse's package is installed, those in the group kvm, as
+# host sets them up. A user's own install comes first for them.
 guesthouse_users() {
     awk -F: '$3 >= 1000 && $3 < 65534 { print $1, $3, $6 }' "$(file /etc/passwd)" 2>/dev/null | while read -r name uid home; do
-        [ -x "$(file "$home/.local/lib/guesthouse/current/guesthouse-vm")" ] && printf '%s %s %s\n' "$name" "$uid" "$home"
+        if [ -x "$(file "$home/.local/lib/guesthouse/current/guesthouse-vm")" ]; then
+            printf '%s %s %s %s\n' "$name" "$uid" "$home" "$home/.local/lib/guesthouse/current"
+        elif [ -x "$(file "$PACKAGE_PROGRAM/guesthouse-vm")" ] && in_group "$name" kvm; then
+            printf '%s %s %s %s\n' "$name" "$uid" "$home" "$PACKAGE_PROGRAM"
+        fi
     done
 }
 
@@ -406,12 +449,17 @@ in_group() {
 check_guesthouse() {
     users=$(guesthouse_users)
     if [ -z "$users" ]; then
-        fail "Guesthouse" "No user here has it installed." \
-            "It's installed by an ordinary user, with lingering on and in the groups kvm and render, as docs/headless.md says."
+        if [ -x "$(file "$PACKAGE_PROGRAM/guesthouse-vm")" ]; then
+            fail "Guesthouse" "Its package is installed, and no ordinary user is in the group kvm to use it." \
+                "packaging/proxmox/guesthouse-pve.sh host --user NAME sets one up."
+        else
+            fail "Guesthouse" "No user here has it installed." \
+                "packaging/proxmox/guesthouse-pve.sh host sets up a user and installs it. By hand: an ordinary user, with lingering on and in the groups kvm and render, as docs/headless.md says."
+        fi
         return
     fi
-    while read -r name uid home; do
-        one_user "$name" "$uid" "$home"
+    while read -r name uid home program; do
+        one_user "$name" "$uid" "$home" "$program"
     done <<EOF
 $users
 EOF
@@ -419,9 +467,8 @@ EOF
 
 # What a user's Guesthouse has, and what its own guesthouse-check says, run as the user.
 one_user() {
-    name=$1 uid=$2 home=$3
+    name=$1 uid=$2 home=$3 program=$4
     who=$(shown "$name")
-    program=$home/.local/lib/guesthouse/current
     release=$(sed -n 's/^version=//p' "$(file "$program/RELEASE")" 2>/dev/null)
     ok "Guesthouse, $who" "${release:-an unnamed version}, in $program."
     missing=''
@@ -479,7 +526,7 @@ check_swtpm_rule() {
         ok "swtpm's AppArmor rules" "Both of Guesthouse's lines are there."
     else
         fail "swtpm's AppArmor rules" "/etc/apparmor.d/local/usr.bin.swtpm lacks Guesthouse's lines." \
-            "Guesthouse's installer adds them only when swtpm is there before it runs. Run install.sh again."
+            "Guesthouse's installer adds them only when swtpm is there before it runs. Run install.sh again, or reinstall Guesthouse's package."
     fi
 }
 
@@ -747,14 +794,424 @@ check() {
     return "$failed"
 }
 
+# --- Setting the host up ---
+
+# The plan: one step on each line, its name, what it does and how to undo it, split by the unit separator.
+plan=''
+notes=''
+by_hand=''
+reboot=''
+
+say() {
+    printf '%s\n' "$*"
+}
+
+step() {
+    plan="$plan$1$sep$2$sep$3
+"
+}
+
+host_note() {
+    notes="$notes$*
+"
+}
+
+# What host leaves to be done by hand, as it can't do it safely.
+host_by_hand() {
+    by_hand="$by_hand$*
+"
+}
+
+# What host did, with the time, for the log beside the host's others.
+log() {
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >>"$(file "$HOST_LOG")"
+}
+
+# A command that changes the host: said, logged and run, with its output shown.
+run() {
+    say "  # $*"
+    log "run: $*"
+    "$@"
+}
+
+user_exists() {
+    awk -F: -v u="$1" '$1 == u { found = 1 } END { exit !found }' "$(file /etc/passwd)" 2>/dev/null
+}
+
+group_exists() {
+    awk -F: -v g="$1" '$1 == g { found = 1 } END { exit !found }' "$(file /etc/group)" 2>/dev/null
+}
+
+user_home() {
+    awk -F: -v u="$1" '$1 == u { print $6 }' "$(file /etc/passwd)" 2>/dev/null
+}
+
+user_uid() {
+    awk -F: -v u="$1" '$1 == u { print $3 }' "$(file /etc/passwd)" 2>/dev/null
+}
+
+# The fingerprints of the primary keys in a keyring file, one on each line. gpg gets a home of its own,
+# so it leaves none in root's.
+fingerprints() {
+    gpg_home=$(mktemp -d) || return 1
+    gpg --homedir "$gpg_home" --batch --no-default-keyring --with-colons --show-keys "$1" 2>/dev/null |
+        awk -F: '$1 == "pub" { primary = 1; next } $1 == "fpr" && primary { print $10; primary = 0 }'
+    rm -rf "$gpg_home"
+}
+
+# What stops host before it changes anything. check says the same with more around it.
+host_guards() {
+    check_proxmox
+    [ ! -e "$(file /etc/pve/corosync.conf)" ] ||
+        die "this host is in a cluster, and host hasn't been tried there. Each node needs its own setup, and a VM with the GPU can't migrate."
+    ha=$(file /etc/pve/ha/resources.cfg)
+    if [ -s "$ha" ] && grep -q '^vm:' "$ha"; then
+        die "HA manages VMs here, and HA hasn't been tried with a VM that has the GPU."
+    fi
+    enterprise=$(enterprise_sources | tr '\n' ' ' | sed 's/ $//')
+    [ -z "$enterprise" ] ||
+        die "Proxmox's enterprise repository is on, in $enterprise, and without a subscription apt update fails at it. Turn it off (Enabled: no) and add pve-no-subscription, as Proxmox's docs on package repositories say, then run this again."
+    [ -e "$(file /dev/kvm)" ] || die "there's no /dev/kvm. Turn virtualization on in the firmware's settings."
+}
+
+plan_user() {
+    if ! user_exists "$user"; then
+        if [ -d "$(file "/home/$user")" ]; then
+            step user "Make the user $user. /home/$user is there already, and becomes theirs." "userdel $user, then chown root: /home/$user"
+        else
+            step user "Make the user $user, with a home folder." "userdel --remove $user"
+        fi
+    fi
+    groups_missing=''
+    for group in kvm render; do
+        if ! group_exists "$group"; then
+            host_note "There's no group $group here, so $user isn't put in it."
+        elif ! user_exists "$user" || ! in_group "$user" "$group"; then
+            groups_missing="${groups_missing:+$groups_missing,}$group"
+        fi
+    done
+    [ -z "$groups_missing" ] || step groups "Put $user in the groups $groups_missing." "gpasswd -d $user GROUP, for each of $groups_missing"
+    [ -e "$(file "/var/lib/systemd/linger/$user")" ] ||
+        step linger "Turn lingering on for $user, so the daemon has its runtime folder without a login." "loginctl disable-linger $user"
+}
+
+# Guesthouse from its package, unless the user has an install of install.sh's: the two shouldn't both be
+# there, and the user's own comes first.
+plan_guesthouse() {
+    home=$(user_home "$user")
+    if [ -n "$home" ] && [ -x "$(file "$home/.local/lib/guesthouse/current/guesthouse-vm")" ]; then
+        host_note "$user has Guesthouse from install.sh, in $home/.local/lib/guesthouse. It stays, and the package isn't installed beside it."
+        return
+    fi
+    if [ -n "$(installed guesthouse)" ]; then
+        host_note "Guesthouse's package is installed, $(installed guesthouse). apt upgrade brings its updates."
+        return
+    fi
+    keyring=$(file "$PKG_KEYRING")
+    if [ ! -f "$keyring" ] || ! fingerprints "$keyring" | grep -qx "$PKG_KEY_FINGERPRINT"; then
+        gpg_first=''
+        has gpg || gpg_first=' It installs gpg first, to check the key.'
+        step key "Put Guesthouse's signing key, $PKG_KEY_FINGERPRINT, in $PKG_KEYRING, from $PKG_KEY_URL.$gpg_first" "rm $PKG_KEYRING"
+    fi
+    sources=$(file "$PKG_SOURCES")
+    if [ ! -f "$sources" ]; then
+        step sources "Add Guesthouse's repository, pkg.ruxn.com/guesthouse/apt, stable, in $PKG_SOURCES." "rm $PKG_SOURCES"
+    elif [ "$(cat "$sources")" != "$PKG_SOURCES_TEXT" ]; then
+        host_note "$PKG_SOURCES is there and differs from docs/install.md's. It's left as it is."
+    fi
+    step package "apt-get update, then apt-get install --no-remove --no-install-recommends guesthouse, once a dry run of it removes nothing. Its dependencies bring swtpm, 7zip and genisoimage, and its swtpm rules for AppArmor. What it only recommends, pkexec with polkit and passt, is for the app on a desktop and stays out." "apt-get remove guesthouse"
+}
+
+# The kernel's line, in the file the boot loader reads it from, and whether that already has Landlock.
+cmdline_file() {
+    case $(boot_kind) in
+        systemd-boot) printf '/etc/kernel/cmdline' ;;
+        *) printf '/etc/default/grub' ;;
+    esac
+}
+
+# The line as host can change it, in configured, or a reason in why_not. /etc/kernel/cmdline is one line.
+# In /etc/default/grub it's the one GRUB_CMDLINE_LINUX_DEFAULT="...", in double quotes and on one line,
+# with nothing after it, and none in /etc/default/grub.d. Anything else is left to be done by hand.
+editable_line() {
+    why_not='' configured=''
+    case $(boot_kind) in
+        systemd-boot)
+            target=$(file /etc/kernel/cmdline)
+            if [ "$(grep -c . "$target" 2>/dev/null)" != 1 ] || grep -q '^[[:space:]]*#' "$target"; then
+                why_not="/etc/kernel/cmdline isn't one line"
+                return 1
+            fi
+            configured=$(grep . "$target") ;;
+        *)
+            target=$(file /etc/default/grub)
+            for extra in "$(file /etc/default/grub.d)"/*.cfg; do
+                if [ -f "$extra" ] && grep -q 'GRUB_CMDLINE_LINUX_DEFAULT' "$extra"; then
+                    why_not="${extra#"$ROOT"} sets GRUB_CMDLINE_LINUX_DEFAULT too"
+                    return 1
+                fi
+            done
+            count=$(grep -c 'GRUB_CMDLINE_LINUX_DEFAULT' "$target" 2>/dev/null)
+            value=$(sed -n 's/^GRUB_CMDLINE_LINUX_DEFAULT="\([^"$`\\]*\)"$/\1/p' "$target" 2>/dev/null)
+            if [ "$count" != 1 ] || [ "$(grep -c '^GRUB_CMDLINE_LINUX_DEFAULT="[^"$`\\]*"$' "$target")" != 1 ]; then
+                why_not="/etc/default/grub doesn't have its GRUB_CMDLINE_LINUX_DEFAULT as one plain \"...\" line"
+                return 1
+            fi
+            configured=$value ;;
+    esac
+}
+
+# Whether a line's lsm= names Landlock.
+has_landlock() {
+    set -f
+    for word in $1; do
+        case $word in
+            lsm=*) case ,${word#lsm=}, in *,landlock,*) set +f && return 0 ;; esac ;;
+        esac
+    done
+    set +f
+    return 1
+}
+
+plan_landlock() {
+    lsm=$(cat "$(file /sys/kernel/security/lsm)" 2>/dev/null)
+    case ,$lsm, in
+        *,landlock,*) return ;;
+    esac
+    # Without the running list the new one would be Landlock alone, and AppArmor would go.
+    if [ -z "$lsm" ]; then
+        host_by_hand "Landlock: /sys/kernel/security/lsm can't be read, so the list for lsm= isn't known. $(boot_loader 'lsm=landlock,' ) with the modules that run now after it, and reboot."
+        return
+    fi
+    lsm_wanted=$(lsm_line "$lsm")
+    if ! editable_line; then
+        host_by_hand "Landlock: $why_not, so host doesn't change it. $(boot_loader "$lsm_wanted"), and reboot."
+        return
+    fi
+    if has_landlock "$configured"; then
+        host_note "Landlock is on the kernel's line in $(cmdline_file) already. It counts from the next boot."
+        reboot=1
+        return
+    fi
+    case $(boot_kind) in
+        grub) refresh='update-grub' ;;
+        *) refresh='proxmox-boot-tool refresh' ;;
+    esac
+    step landlock "Put $lsm_wanted on the kernel's line in $(cmdline_file), in place of any lsm= there, then $refresh. It counts from the next boot, and this doesn't reboot." \
+        "put back $(cmdline_file).guesthouse-pve from beside it, then $refresh"
+}
+
+do_user() {
+    run useradd --create-home --shell /bin/bash -- "$user" || return 1
+    # A home that was there before, such as a volume of its own mounted there, stays root's otherwise.
+    home=$(user_home "$user")
+    [ -z "$home" ] || [ "$(stat -c %U -- "$(file "$home")" 2>/dev/null)" = "$user" ] || run chown "$user:" "$(file "$home")"
+}
+
+do_groups() {
+    run usermod -aG "$groups_missing" -- "$user"
+}
+
+do_linger() {
+    run loginctl enable-linger "$user"
+}
+
+do_key() {
+    has gpg || run apt-get install -y --no-remove gpg || return 1
+    folder=$(file "${PKG_KEYRING%/*}")
+    new=$(file "$PKG_KEYRING.new")
+    run install -d -m 755 "$folder" || return 1
+    run curl -fsSL --proto '=https' -o "$new" "$PKG_KEY_URL" || { rm -f "$new"; return 1; }
+    if [ "$(fingerprints "$new")" != "$PKG_KEY_FINGERPRINT" ]; then
+        say "  The key from $PKG_KEY_URL isn't $PKG_KEY_FINGERPRINT alone: $(fingerprints "$new" | tr '\n' ' ')"
+        log "key: wrong fingerprint, not kept"
+        rm -f "$new"
+        return 1
+    fi
+    chmod 644 "$new" && mv -f "$new" "$(file "$PKG_KEYRING")" && log "key: $PKG_KEYRING"
+}
+
+do_sources() {
+    run install -d -m 755 "$(file "${PKG_SOURCES%/*}")" || return 1
+    printf '%s\n' "$PKG_SOURCES_TEXT" >"$(file "$PKG_SOURCES")" && log "sources: $PKG_SOURCES"
+}
+
+do_package() {
+    run apt-get update || return 1
+    # --no-remove refuses rather than removes. The dry run shows first whether it would have to.
+    simulated=$(apt-get -s install --no-remove --no-install-recommends guesthouse 2>&1) || {
+        printf '%s\n' "$simulated" | tail -n 5
+        say "  apt can't install guesthouse here without removing something, so it isn't installed."
+        return 1
+    }
+    if printf '%s\n' "$simulated" | grep -q '^Remv '; then
+        printf '%s\n' "$simulated" | grep '^Remv '
+        say "  apt would remove these for guesthouse, so it isn't installed."
+        return 1
+    fi
+    run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends guesthouse
+}
+
+# The words of a line without its lsm=, and the new lsm= last.
+with_lsm() {
+    out=''
+    set -f
+    for word in $1; do
+        case $word in
+            lsm=*) ;;
+            *) out="${out:+$out }$word" ;;
+        esac
+    done
+    set +f
+    printf '%s\n' "${out:+$out }$2"
+}
+
+refresh_boot() {
+    case $(boot_kind) in
+        grub) run update-grub ;;
+        *) run proxmox-boot-tool refresh ;;
+    esac
+}
+
+# The new file is written beside the old and checked before it takes its place. The old one is kept, and
+# comes back if the boot loader can't be refreshed with the new one.
+do_landlock() {
+    target=$(file "$(cmdline_file)")
+    editable_line || { say "  $why_not, so it's left as it is."; return 1; }
+    line=$(with_lsm "$configured" "$lsm_wanted")
+    kept=$target.guesthouse-pve
+    [ ! -e "$kept" ] || kept=$target.guesthouse-pve.$(date +%Y%m%d%H%M%S)
+    run cp -p "$target" "$kept" || return 1
+    case $(boot_kind) in
+        systemd-boot) printf '%s\n' "$line" >"$target.new" ;;
+        *) awk -v line="$line" '/^GRUB_CMDLINE_LINUX_DEFAULT="/ { print "GRUB_CMDLINE_LINUX_DEFAULT=\"" line "\""; next } { print }' \
+            "$target" >"$target.new" ;;
+    esac || { rm -f "$target.new"; return 1; }
+    if ! grep -qF -- "$lsm_wanted" "$target.new" || [ "$(wc -l <"$target.new")" -lt "$(wc -l <"$target")" ]; then
+        say "  The new $(cmdline_file) didn't come out right, so it's left as it was."
+        rm -f "$target.new"
+        return 1
+    fi
+    chmod --reference="$target" "$target.new" 2>/dev/null
+    mv -f "$target.new" "$target" || { rm -f "$target.new"; return 1; }
+    log "landlock: $(cmdline_file) now has $lsm_wanted, the old one is ${kept#"$ROOT"}"
+    if ! refresh_boot; then
+        say "  That failed, so the old $(cmdline_file) goes back."
+        cp -p "$kept" "$target" && log "landlock: ${kept#"$ROOT"} put back" && refresh_boot
+        return 1
+    fi
+    reboot=1
+}
+
+print_plan() {
+    if [ -n "$notes" ]; then
+        printf '%s' "$notes" | while IFS= read -r line; do say "- $line"; done
+        say ""
+    fi
+    if [ -n "$by_hand" ]; then
+        say "Left to do by hand:"
+        printf '%s' "$by_hand" | while IFS= read -r line; do say "- $line"; done
+        say ""
+    fi
+    if [ -z "$plan" ]; then
+        return
+    fi
+    say "The plan, as root:"
+    n=0
+    printf '%s' "$plan" | while IFS="$sep" read -r name what undo; do
+        n=$((n + 1))
+        say "$(printf '%2d.' "$n") $what"
+        say "    To undo: $undo."
+    done
+}
+
+host() {
+    user=guesthouse dry_run='' yes=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --user)
+                [ $# -gt 1 ] || die "--user takes a name."
+                user=$2
+                shift 2 ;;
+            --dry-run) dry_run=1 && shift ;;
+            --yes) yes=1 && shift ;;
+            *) die "host has no option $1." ;;
+        esac
+    done
+    printf '%s\n' "$user" | grep -Eqx '[a-z_][a-z0-9_-]{0,31}' || die "$user isn't a name useradd takes."
+    [ "$user" != root ] || die "Guesthouse runs as an ordinary user, not as root."
+    [ -n "$ROOT" ] || [ "$(id -u)" = 0 ] || die "this runs as root, on the Proxmox host."
+    host_guards
+    uid=$(user_uid "$user")
+    if [ -n "$uid" ] && { [ "$uid" -lt 1000 ] || [ "$uid" -ge 65534 ]; }; then
+        die "$user is a system user, with uid $uid. Guesthouse needs an ordinary one."
+    fi
+    plan_user
+    plan_guesthouse
+    plan_landlock
+    print_plan
+    if [ -z "$plan" ]; then
+        if [ -n "$by_hand" ]; then
+            say "Nothing else to do here."
+            return 1
+        fi
+        say "Nothing to do: the host has what host sets up."
+        [ -z "$reboot" ] || say "Reboot the host for Landlock, then run check."
+        return 0
+    fi
+    if [ -n "$dry_run" ]; then
+        say ""
+        say "That was a dry run, so nothing was changed."
+        return 2
+    fi
+    if [ -z "$yes" ]; then
+        printf 'Go ahead? Type yes: '
+        answer=''
+        IFS= read -r answer </dev/tty || answer=''
+        case $answer in
+            y | Y | yes | Yes | YES) ;;
+            *) say "Stopped. Nothing was changed." && return 2 ;;
+        esac
+    fi
+    log "host for $user: start"
+    # Each step's programs get no input, so none of them reads the plan.
+    while IFS="$sep" read -r name what undo; do
+        [ -n "$name" ] || continue
+        say ""
+        say "$what"
+        if "do_$name" </dev/null; then
+            log "$name: done. To undo: $undo"
+        else
+            log "$name: failed, stopping"
+            say ""
+            say "That failed, so I've stopped. What was done before it stays, and $HOST_LOG says what it was."
+            return 1
+        fi
+    done <<PLAN
+$plan
+PLAN
+    log "host for $user: done"
+    say ""
+    say "Done. $HOST_LOG has each step and how to undo it."
+    if [ -n "$by_hand" ]; then
+        say "What's left to do by hand is above."
+    elif [ -n "$reboot" ]; then
+        say "Reboot the host for Landlock, then run packaging/proxmox/guesthouse-pve.sh check."
+    else
+        say "Run packaging/proxmox/guesthouse-pve.sh check to see the rest."
+    fi
+    [ -z "$by_hand" ]
+}
+
 main() {
-    [ $# -gt 0 ] || die "name what to do: check."
+    [ $# -gt 0 ] || die "name what to do: check or host."
     command=$1
     shift
     case $command in
         check) check "$@" ;;
+        host) host "$@" ;;
         -h | --help | help) sed -n '2,/^set -u$/ { /^#/ s/^# \{0,1\}//p }' "$0" ;;
-        *) die "there's no $command. There's check." ;;
+        *) die "there's no $command. There are check and host." ;;
     esac
 }
 

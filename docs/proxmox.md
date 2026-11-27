@@ -28,6 +28,18 @@ It runs as root and only reads. It says what the host has and lacks for a VM wit
 
 It has run on the host here, where it found nothing to put right, and on made-up hosts in `tests/proxmox/run.sh`. `tests/proxmox/setup-vm.sh` feeds `setup-vm.sh` made-up printed scripts.
 
+## Setting a host up
+
+```
+packaging/proxmox/guesthouse-pve.sh host [--user NAME] [--dry-run] [--yes]
+```
+
+It runs as root and does what `check` would say for the host itself, and only what isn't done yet. It makes an ordinary user, `guesthouse` unless `--user` names another, puts it in the groups `kvm` and `render` and turns lingering on. It adds Guesthouse's signed apt repository, as [the install page](install.md#packages) has it, with the key checked against its fingerprint, and installs the package with `apt-get install --no-remove --no-install-recommends` once a dry run shows apt removes nothing for it. What it only recommends, pkexec with polkit and passt, is for the app on a desktop. The package brings swtpm, 7zip, genisoimage and swtpm's AppArmor rules with it, and has the GPU's files from the start. A user who has Guesthouse from `install.sh` already keeps it, and the package isn't installed beside it. Last, it puts Landlock on the kernel's line, in `/etc/kernel/cmdline` or `/etc/default/grub` as the host boots, keeps the old file beside it as `.guesthouse-pve`, and runs `proxmox-boot-tool refresh` or `update-grub`.
+
+It shows each change and how to undo it, and waits for yes; `--yes` doesn't ask and `--dry-run` stops after the plan. What it did goes in `/var/log/guesthouse-pve.log`. It never reboots: the new kernel line counts from the next boot, and it says so. It stops before changing anything on a host in a cluster or with HA, or with Proxmox's enterprise repository on and no subscription, as apt can't update there. It leaves `pve-qemu-kvm` and the VMs alone. A second run on a host it set up does nothing.
+
+The hookscript and `setup-vm.sh` take the package's Guesthouse, in `/usr/libexec/guesthouse`, when the user has none in their home.
+
 ## Why its own pve-qemu-kvm
 
 Proxmox starts every VM with `/usr/bin/qemu-system-x86_64` from its package `pve-qemu-kvm`, and a VM can't name another one. Proxmox's QEMU knows nothing of GPU-PV. Guesthouse's own QEMU has the devices, but none of Proxmox's patches: its backup, its machine types and the rest that `qemu-server` expects. And the devices can't be added from outside, as a VMBus device has to be inside QEMU's process, and Proxmox builds QEMU without modules.
