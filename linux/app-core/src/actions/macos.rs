@@ -5,6 +5,7 @@
 use super::{Task, plan_for};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
+use crate::host::fallen_back_clock;
 use crate::jailing::choose;
 use crate::linux::amd::amd_card;
 use crate::linux::card::forwarded_card;
@@ -25,6 +26,17 @@ const NO_UDMABUF: &str = "/dev/udmabuf can't be opened. A macOS machine's memory
                           it. Add yourself to the group that owns it, usually kvm, and log in again.";
 const NO_CARD: &str = "This PC has no GPU a macOS machine can use. It needs an NVIDIA or AMD card with \
                        its driver loaded.";
+/// What a started Mac is told on a PC whose kernel gave up on the CPU's counter, if it has the
+/// several cores that can then disagree about the time.
+fn clock_note(cores: u32, fallen_back: Option<String>) -> Option<String> {
+    let clock = fallen_back.filter(|_| cores > 1)?;
+    Some(format!(
+        "This PC keeps time by {clock}, not by its CPU's counter (TSC), so the cores of a VM may not \
+         stay on one clock, and macOS may crash while it starts. A macOS machine with 1 core has one \
+         clock. `sudo dmesg | grep -iE 'tsc|clocksource'` says why the kernel gave up on the counter."
+    ))
+}
+
 /// The PCI device a DRM node belongs to, and its number there.
 const DEVICE_NUMBER: &str = "device/device";
 
@@ -104,7 +116,12 @@ pub fn start(task: &mut Task) -> Result<()> {
     plan.jail = choice.qemu.map(|jail| plan.with_backing_files(jail)).transpose()?;
     plan.jail_note = choice.note;
     task.step("Starting the VM");
-    task.host.start(&plan, &task.machine)
+    task.host.start(&plan, &task.machine)?;
+    // A note beside a start that happened, as a start without the GPU is.
+    if let Some(note) = clock_note(task.machine.cores, fallen_back_clock(&task.context.cpus)) {
+        task.error = note;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -133,6 +150,14 @@ mod tests {
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, "").unwrap();
         }
+    }
+
+    #[test]
+    fn only_a_mac_with_several_cores_on_a_fallen_back_clock_is_told_about_the_clock() {
+        let note = clock_note(8, Some("hpet".to_owned())).expect("8 cores on hpet");
+        assert!(note.contains("keeps time by hpet") && note.contains("1 core"), "{note}");
+        assert_eq!(clock_note(1, Some("hpet".to_owned())), None, "one core has one clock");
+        assert_eq!(clock_note(8, None), None, "the PC keeps time by its TSC");
     }
 
     #[test]

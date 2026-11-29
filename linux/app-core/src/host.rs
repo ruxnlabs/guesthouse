@@ -37,6 +37,34 @@ pub const IO_AT_START_GIB: u64 = 1;
 pub const FREE_AT_START_GIB: u64 = 1;
 const KIB: u64 = 1024;
 
+/// Where the kernel says what it keeps time by, from the folder of the CPUs beside it.
+const CLOCK_SOURCE_FOLDER: &str = "clocksource/clocksource0";
+/// What the kernel keeps time by once it gave up on the CPU's counter (TSC). A PC that is itself a VM
+/// keeps time by its host's clock, which is no sign of that.
+const FALLBACK_CLOCKS: [&str; 2] = ["hpet", "acpi_pm"];
+
+fn clock_source_file(cpus: &Path, name: &str) -> Option<String> {
+    let folder = cpus.parent()?.join(CLOCK_SOURCE_FOLDER);
+    let text = fs::read_to_string(folder.join(name)).ok()?;
+    Some(text.trim().to_owned()).filter(|text| !text.is_empty())
+}
+
+/// What the kernel keeps time by now, and what it could: `hpet (of tsc hpet acpi_pm)`.
+pub fn clock_source(cpus: &Path) -> Option<String> {
+    let current = clock_source_file(cpus, "current_clocksource")?;
+    Some(match clock_source_file(cpus, "available_clocksource") {
+        Some(available) => format!("{current} (of {available})"),
+        None => current,
+    })
+}
+
+/// The clock this PC fell back to, if the kernel gave up on the CPU's counter. KVM then moves each
+/// core's counter by itself, and a guest that needs its cores to agree, as macOS does, can crash.
+pub fn fallen_back_clock(cpus: &Path) -> Option<String> {
+    clock_source_file(cpus, "current_clocksource")
+        .filter(|current| FALLBACK_CLOCKS.contains(&current.as_str()))
+}
+
 /// The numbers of `cpuN` folders.
 fn cpu_numbers(root: &Path) -> Vec<u32> {
     sorted_names(root).iter().filter_map(|name| name.strip_prefix("cpu")?.parse().ok()).collect()
@@ -322,6 +350,23 @@ mod tests {
     use super::stand_in::fake_cpus;
     use super::*;
     use crate::testing::Scratch;
+
+    #[test]
+    fn a_pc_that_gave_up_on_its_cpu_counter_says_what_it_keeps_time_by() {
+        let scratch = Scratch::new();
+        let cpus = scratch.path("system/cpu");
+        assert_eq!(clock_source(&cpus), None, "nothing to read");
+        assert_eq!(fallen_back_clock(&cpus), None, "not known isn't a fault");
+        scratch.write("system/clocksource/clocksource0/available_clocksource", "tsc hpet acpi_pm \n");
+        scratch.write("system/clocksource/clocksource0/current_clocksource", "tsc\n");
+        assert_eq!(clock_source(&cpus).as_deref(), Some("tsc (of tsc hpet acpi_pm)"));
+        assert_eq!(fallen_back_clock(&cpus), None);
+        scratch.write("system/clocksource/clocksource0/current_clocksource", "hpet\n");
+        assert_eq!(clock_source(&cpus).as_deref(), Some("hpet (of tsc hpet acpi_pm)"));
+        assert_eq!(fallen_back_clock(&cpus).as_deref(), Some("hpet"));
+        scratch.write("system/clocksource/clocksource0/current_clocksource", "kvm-clock\n");
+        assert_eq!(fallen_back_clock(&cpus), None, "a PC that is a VM keeps its host's time");
+    }
 
     #[test]
     fn the_larger_cache_is_found_as_on_a_two_die_cpu() {

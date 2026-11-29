@@ -5,7 +5,7 @@ use super::command::output_of;
 use super::{Collection, Request};
 use crate::context::Context;
 use crate::gpu_maker::GpuMaker;
-use crate::host::total_ram;
+use crate::host::{clock_source, total_ram};
 use crate::machine::Machine;
 use crate::render_cards::{render_card, render_cards};
 use crate::report::summary;
@@ -95,6 +95,7 @@ pub fn collect(context: &Context, request: &Request, found: &mut Collection) {
     facts.add("Boot options", boot_options(&first_line(BOOT_OPTIONS_FILE).unwrap_or_default()));
     facts.add("CPU", cpu_description());
     facts.add("Memory", format!("{} GiB", total_ram(context).div_ceil(GIB)));
+    facts.add("Clock source", clock_source(&context.cpus).unwrap_or_else(|| "not known".to_owned()));
     found.summary.set(summary::DISTRO, &distro);
     found.summary.set(summary::KERNEL, &kernel);
 
