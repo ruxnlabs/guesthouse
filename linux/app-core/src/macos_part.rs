@@ -155,10 +155,10 @@ mod tests {
     /// Where the part comes from, what it must hash to and how big it is, as they were pinned.
     #[test]
     fn the_part_is_what_it_was() {
-        assert_eq!(PART_NAME, "guesthouse-macos-part-2");
-        assert_eq!(ARCHIVE_URL, "https://files.ruxn.com/p/guesthouse/guesthouse-macos-part-2-x86_64.tar.xz");
-        assert_eq!(ARCHIVE_SHA256, "454f0800e5d231cde7dc29432053739a1393ff95b444b9a9dcad2f0bb08cec96");
-        assert_eq!(ARCHIVE_BYTES, 22_772_560);
+        assert_eq!(PART_NAME, "guesthouse-macos-part-3");
+        assert_eq!(ARCHIVE_URL, "https://files.ruxn.com/p/guesthouse/guesthouse-macos-part-3-x86_64.tar.xz");
+        assert_eq!(ARCHIVE_SHA256, "de9513e5e7651fd80dd00feb15fcae7b60e8ad648ce011adc2986a6639a81e09");
+        assert_eq!(ARCHIVE_BYTES, 22_570_112);
     }
     use crate::testing::{Scratch, scratch_paths};
 

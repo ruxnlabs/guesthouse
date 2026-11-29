@@ -66,8 +66,8 @@ let
   # So it comes with the package, patched like the rest, in the program folder where the app looks
   # first. Its number and hash are app-core's macos_part.rs.
   macosPart = fetchurl {
-    url = "https://files.ruxn.com/p/guesthouse/guesthouse-macos-part-2-x86_64.tar.xz";
-    hash = "sha256-RU8IAOXSMc3n3ClDIFNzmhOT/5W0RLmp3K0vC7CM7JY=";
+    url = "https://files.ruxn.com/p/guesthouse/guesthouse-macos-part-3-x86_64.tar.xz";
+    hash = "sha256-3pUT5edlH9gN0A/rFfyue2DorWSM4BGtwphqZjmoHgk=";
   };
 in
 stdenvNoCC.mkDerivation {

@@ -11,7 +11,7 @@
 # a new one outside any home folder, as build-release.sh's is, and for the same reasons.
 set -eu
 
-PART=2
+PART=3
 ARCH=x86_64
 REIMS_UPSTREAM=https://github.com/steelbrain/reims-vgpu
 REIMS_COMMIT=818868564e31f9023c074f73840de97542592c91
