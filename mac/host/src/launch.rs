@@ -210,6 +210,18 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
             &format!("if=none,id=cd,format=raw,media=cdrom,readonly=on,file={}", value(installer)),
         ]);
         add(&["-device", "usb-storage,drive=cd,bootindex=0"]);
+        // Windows' own USB storage driver reads the disc at well under 1 MB/s here, so Setup's
+        // copy took most of an hour; the firmware boots from the USB disc quickly, and has no SATA
+        // driver to boot from anything else. So Windows gets the same file again as a SATA CD,
+        // which its built-in AHCI driver reads at about 80 MB/s, and Setup copies from that one:
+        // on an M5 Max the copy took two minutes.
+        if launch.kind != LINUX {
+            add(&[
+                "-drive",
+                &format!("if=none,id=cd-sata,format=raw,media=cdrom,readonly=on,file={}", value(installer)),
+            ]);
+            add(&["-device", "ich9-ahci,id=sata", "-device", "ide-cd,drive=cd-sata,bus=sata.0"]);
+        }
     }
     // The firmware starts a kernel it is handed before it looks at any disk.
     if let Some(boot) = &launch.installer_boot {
@@ -575,6 +587,12 @@ mod tests {
             "-device",
             "usb-storage,drive=cd,bootindex=0",
             "-drive",
+            "if=none,id=cd-sata,format=raw,media=cdrom,readonly=on,file=/m/win/Win11.iso",
+            "-device",
+            "ich9-ahci,id=sata",
+            "-device",
+            "ide-cd,drive=cd-sata,bus=sata.0",
+            "-drive",
             "if=none,id=answers,format=raw,media=cdrom,readonly=on,file=/m/win/answers.iso",
             "-device",
             "usb-storage,drive=answers",
@@ -616,6 +634,8 @@ mod tests {
         want.splice(at..at, extra.iter().map(|a| a.to_string()));
         assert_eq!(got, want);
         assert!(!qemu_args(&launch()).contains(&"-kernel".to_string()));
+        // Ubuntu's installer reads its disc fast enough over USB: no second copy on SATA.
+        assert!(!got.iter().any(|arg| arg.contains("cd-sata")));
     }
 
     #[test]
