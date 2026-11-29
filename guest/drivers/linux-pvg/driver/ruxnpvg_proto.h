@@ -371,19 +371,21 @@
 
 /*
  * The layout of a user task both drivers use: the drivers' choice. A task
- * of 1 GiB with a table of two levels; the object list in page 0, the
- * placement list in page 1, 16 pages of descriptions from page 2 in pieces
- * of 64 bytes, buffer objects from page 128 (2 MiB) on.
+ * of 1 GiB with a table of two levels; the object list in 12 pages from
+ * page 0, the placement list in 16 pages from page 12, 228 pages of
+ * descriptions from page 28 in pieces of 64 bytes, buffer objects from
+ * page 256 (4 MiB) on. The device took lists of 16,384 entries each over
+ * several pages from the Windows driver.
  */
 #define RUXNPVG_TASK_BYTES		(1ull << 30)
 #define RUXNPVG_TASK_DEPTH		2
 #define RUXNPVG_TASK_OBJECTS_PAGE	0
-#define RUXNPVG_TASK_PLACEMENTS_PAGE	1
-#define RUXNPVG_TASK_DESCRIPTIONS_PAGE	2
-#define RUXNPVG_TASK_DESCRIPTION_PAGES	16
-#define RUXNPVG_TASK_FIRST_BO_PAGE	128
+#define RUXNPVG_TASK_PLACEMENTS_PAGE	12
+#define RUXNPVG_TASK_DESCRIPTIONS_PAGE	28
+#define RUXNPVG_TASK_DESCRIPTION_PAGES	228
+#define RUXNPVG_TASK_FIRST_BO_PAGE	256
 #define RUXNPVG_DESCRIPTION_SLOT	64
-#define RUXNPVG_MAX_OBJECTS		1024
+#define RUXNPVG_MAX_OBJECTS		16384
 #define RUXNPVG_MAX_DESCRIPTION		0x4000
 #define RUXNPVG_MAX_HEAD		16
 #define RUXNPVG_MAX_RESOURCES		256

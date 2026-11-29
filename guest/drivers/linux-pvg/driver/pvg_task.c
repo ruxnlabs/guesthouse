@@ -114,6 +114,9 @@ static u64 pvg_task_room_pages(void)
 #define PVG_PLACEMENT_WORDS	(RUXNPVG_PLACEMENT_ENTRY_BYTES / 8)
 #define PVG_OBJECTS_BYTES	(RUXNPVG_MAX_OBJECTS * RUXNPVG_OBJECT_ENTRY_BYTES)
 #define PVG_PLACEMENTS_BYTES	(RUXNPVG_MAX_OBJECTS * RUXNPVG_PLACEMENT_ENTRY_BYTES)
+/* Each list lies in pages of its own, one piece of the guest's memory. */
+#define PVG_OBJECTS_PAGES	DIV_ROUND_UP(PVG_OBJECTS_BYTES, PVG_PAGE_SIZE)
+#define PVG_PLACEMENTS_PAGES	DIV_ROUND_UP(PVG_PLACEMENTS_BYTES, PVG_PAGE_SIZE)
 
 /* Descriptions are given room in pieces of RUXNPVG_DESCRIPTION_SLOT bytes. */
 #define PVG_DESCRIPTION_SLOTS	\
@@ -242,8 +245,8 @@ struct pvg_task {
 	struct page *root_page;
 	struct page *top_page;
 	struct page *tables[PVG_TASK_TABLES];
-	struct page *objects_page;
-	struct page *placements_page;
+	struct page *objects_pages;	/* PVG_OBJECTS_PAGES of them, in one piece */
+	struct page *placements_pages;	/* PVG_PLACEMENTS_PAGES of them, in one piece */
 	struct page *description_pages[RUXNPVG_TASK_DESCRIPTION_PAGES];
 	DECLARE_BITMAP(description_slots, PVG_DESCRIPTION_SLOTS);
 
@@ -292,6 +295,24 @@ static int pvg_task_enter(struct pvg_task *task, u32 page, struct page *memory,
 		return -ENOMEM;
 	WRITE_ONCE(*entry, cpu_to_le32(pvg_page_number(memory) |
 				       (writable ? RUXNPVG_ENTRY_WRITABLE : 0)));
+	return 0;
+}
+
+/* Enters pages of the device's size that lie in one piece of the guest's memory. */
+static int pvg_task_enter_pages(struct pvg_task *task, u32 page, struct page *memory,
+				unsigned int count, bool writable)
+{
+	u32 first = pvg_page_number(memory);
+	unsigned int i;
+
+	for (i = 0; i < count; i++) {
+		__le32 *entry = pvg_task_entry(task, page + i);
+
+		if (!entry)
+			return -ENOMEM;
+		WRITE_ONCE(*entry, cpu_to_le32((first + i) |
+					       (writable ? RUXNPVG_ENTRY_WRITABLE : 0)));
+	}
 	return 0;
 }
 
@@ -436,8 +457,8 @@ static void pvg_task_free(struct pvg_task *task)
 		pvg_free_pages(task->description_pages[i], PVG_PAGE_SIZE);
 	for (i = 0; i < PVG_TASK_TABLES; i++)
 		pvg_free_pages(task->tables[i], PVG_PAGE_SIZE);
-	pvg_free_pages(task->placements_page, PVG_PAGE_SIZE);
-	pvg_free_pages(task->objects_page, PVG_PAGE_SIZE);
+	pvg_free_pages(task->placements_pages, PVG_PLACEMENTS_PAGES * PVG_PAGE_SIZE);
+	pvg_free_pages(task->objects_pages, PVG_OBJECTS_PAGES * PVG_PAGE_SIZE);
 	pvg_free_pages(task->top_page, PVG_PAGE_SIZE);
 	pvg_free_pages(task->root_page, PVG_PAGE_SIZE);
 	if (task->id)
@@ -453,8 +474,12 @@ static struct pvg_task *pvg_task_create(struct pvg_device *pvg)
 	struct pvg_task *task;
 	int ret;
 
-	BUILD_BUG_ON(PVG_OBJECTS_BYTES > PVG_PAGE_SIZE);
-	BUILD_BUG_ON(PVG_PLACEMENTS_BYTES > PVG_PAGE_SIZE);
+	BUILD_BUG_ON(RUXNPVG_TASK_OBJECTS_PAGE + PVG_OBJECTS_PAGES >
+		     RUXNPVG_TASK_PLACEMENTS_PAGE);
+	BUILD_BUG_ON(RUXNPVG_TASK_PLACEMENTS_PAGE + PVG_PLACEMENTS_PAGES >
+		     RUXNPVG_TASK_DESCRIPTIONS_PAGE);
+	BUILD_BUG_ON(RUXNPVG_TASK_DESCRIPTIONS_PAGE + RUXNPVG_TASK_DESCRIPTION_PAGES >
+		     RUXNPVG_TASK_FIRST_BO_PAGE);
 	BUILD_BUG_ON(PVG_TASK_TABLES > RUXNPVG_TABLE_ENTRIES);
 
 	task = kvzalloc(sizeof(*task), GFP_KERNEL);
@@ -471,18 +496,20 @@ static struct pvg_task *pvg_task_create(struct pvg_device *pvg)
 
 	task->root_page = pvg_alloc_pages(pvg, PVG_PAGE_SIZE);
 	task->top_page = pvg_alloc_pages(pvg, PVG_PAGE_SIZE);
-	task->objects_page = pvg_alloc_pages(pvg, PVG_PAGE_SIZE);
-	task->placements_page = pvg_alloc_pages(pvg, PVG_PAGE_SIZE);
-	if (!task->root_page || !task->top_page || !task->objects_page ||
-	    !task->placements_page) {
+	task->objects_pages = pvg_alloc_pages(pvg, PVG_OBJECTS_PAGES * PVG_PAGE_SIZE);
+	task->placements_pages = pvg_alloc_pages(pvg, PVG_PLACEMENTS_PAGES * PVG_PAGE_SIZE);
+	if (!task->root_page || !task->top_page || !task->objects_pages ||
+	    !task->placements_pages) {
 		ret = -ENOMEM;
 		goto err;
 	}
 	/* The host reads the object list and writes the placement list. */
-	ret = pvg_task_enter(task, RUXNPVG_TASK_OBJECTS_PAGE, task->objects_page, false);
+	ret = pvg_task_enter_pages(task, RUXNPVG_TASK_OBJECTS_PAGE, task->objects_pages,
+				   PVG_OBJECTS_PAGES, false);
 	if (!ret)
-		ret = pvg_task_enter(task, RUXNPVG_TASK_PLACEMENTS_PAGE,
-				     task->placements_page, true);
+		ret = pvg_task_enter_pages(task, RUXNPVG_TASK_PLACEMENTS_PAGE,
+					   task->placements_pages, PVG_PLACEMENTS_PAGES,
+					   true);
 	if (ret)
 		goto err;
 
@@ -1092,7 +1119,7 @@ static void pvg_description_write(struct pvg_task *task, u32 slot,
 
 static __le32 *pvg_object_entry(struct pvg_task *task, u32 id)
 {
-	return (__le32 *)page_address(task->objects_page) + id * PVG_OBJECT_WORDS;
+	return (__le32 *)page_address(task->objects_pages) + id * PVG_OBJECT_WORDS;
 }
 
 /* Gives up what the object holds. The number is free after. */
@@ -1565,7 +1592,7 @@ static int pvg_object_placement_ioctl(struct drm_device *drm, void *data,
 
 	mutex_lock(&task->lock);
 	if (pvg_task_object(task, args->id)) {
-		words = (const __le64 *)page_address(task->placements_page) +
+		words = (const __le64 *)page_address(task->placements_pages) +
 			args->id * PVG_PLACEMENT_WORDS;
 		args->words[0] = le64_to_cpu(READ_ONCE(words[0]));
 		args->words[1] = le64_to_cpu(READ_ONCE(words[1]));
