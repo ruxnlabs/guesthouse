@@ -189,6 +189,29 @@ fn windows_is_installed_from_a_chosen_file_with_our_answers_and_the_driver_on_a_
     let file = machine_file(&world);
     assert!(file.get("stick").is_none() && file.get("installer").is_none());
     assert_eq!(control.started, ["m"], "Windows installs and restarts itself in one run");
+    // A disc that says nothing of its languages: Setup is left to ask, not stopped.
+    assert!(!text.contains("SetupUILanguage"));
+    let _ = fs::remove_dir_all(world.root);
+}
+
+#[test]
+fn the_answers_name_setups_language_from_the_discs_own_list() {
+    let world = World::new("language");
+    let iso = world.big_iso();
+    let mut control = Control::default();
+    // Microsoft's English disc of build 26300, as the Studio read it on 2026-11-28.
+    let lang_ini =
+        b"\r\n[Available UI Languages]\r\nen-us = 3\r\n\r\n[Fallback Languages]\r\nen-us = en-us\r\n";
+    control.windows_disc = vec![(windows::LANGUAGES_FILE.into(), lang_ini.to_vec())];
+    control.says = vec![
+        (120_000, windows::marker::SYSTEM_INSTALLED.into()),
+        (180_000, windows::marker::DRIVER_INSTALLED.into()),
+        (400_000, windows::marker::FIRST_START.into()),
+    ];
+    let info = run(&world, Guest::Windows, Source::File { path: iso }, &mut control, true, None);
+    assert_eq!(info.state, Phase::Done, "{:?}", info.failure);
+    let (_, text) = &control.discs[0];
+    assert!(text.contains("<SetupUILanguage><UILanguage>en-US</UILanguage></SetupUILanguage>"), "{text}");
     let _ = fs::remove_dir_all(world.root);
 }
 
@@ -489,12 +512,12 @@ fn the_key_is_pressed_while_the_boot_prompt_stands_and_stops_after() {
     windows_steps(&world, &mut network, &mut control).pass_boot_prompt().unwrap();
     let times: Vec<u64> = control.pressed.iter().map(|(at, _)| *at).collect();
     assert!(control.pressed.iter().all(|(_, key)| key == "spc"));
-    // Nothing before the prompt showed, a key every half second after, and none once it had
-    // stood for its countdown.
-    assert_eq!(times.first(), Some(&3_000));
+    // Nothing before the firmware started the disc, a key every half second from then, and none
+    // once the prompt had stood for its countdown.
+    assert_eq!(times.first(), Some(&2_000));
     assert!(times.windows(2).all(|pair| pair[1] - pair[0] == 500));
     assert!(*times.last().unwrap() < 3_000 + 8_000);
-    assert_eq!(times.len(), 16);
+    assert_eq!(times.len(), 18);
     let _ = fs::remove_dir_all(world.root);
 }
 
@@ -520,10 +543,25 @@ fn a_second_prompt_after_a_time_out_is_answered_too_and_the_installer_ends_it() 
 }
 
 #[test]
-fn no_key_is_pressed_when_no_prompt_shows_and_the_wait_is_bounded() {
-    let world = World::new("noprompt");
+fn the_key_is_pressed_from_the_firmware_starting_the_disc_when_the_prompt_is_on_the_screen_only() {
+    // As the Studio's serial port had it on 2026-11-28, with the graphics ROM: the firmware's
+    // line, no prompt, and the disc timing out.
+    let world = World::new("screenonly");
     let mut control = Control::default();
     control.says = vec![(1_000, FIRMWARE_STARTS.into())];
+    let mut network = Network;
+    windows_steps(&world, &mut network, &mut control).pass_boot_prompt().unwrap();
+    let times: Vec<u64> = control.pressed.iter().map(|(at, _)| *at).collect();
+    assert_eq!(times.first(), Some(&1_000));
+    assert!(*times.last().unwrap() < 1_000 + 6_000, "not so long it reaches Setup: {times:?}");
+    assert_eq!(times.len(), 12);
+    let _ = fs::remove_dir_all(world.root);
+}
+
+#[test]
+fn no_key_is_pressed_when_the_firmware_says_nothing_and_the_wait_is_bounded() {
+    let world = World::new("noprompt");
+    let mut control = Control::default();
     let mut network = Network;
     windows_steps(&world, &mut network, &mut control).pass_boot_prompt().unwrap();
     assert!(control.pressed.is_empty());

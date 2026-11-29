@@ -25,6 +25,9 @@ pub trait MachineControl {
     fn make_stick(&mut self, image: &Path, files: &[PathBuf]) -> Result<(), String>;
     /// Files of a disc image, by their paths on it, into `folder` under the same paths.
     fn extract(&mut self, image: &Path, names: &[&str], folder: &Path) -> Result<(), String>;
+    /// One file of a Windows installer disc, by its path on it. Those discs are UDF, which
+    /// `extract`'s tar does not read.
+    fn read_windows_disc(&mut self, image: &Path, name: &str) -> Result<Vec<u8>, String>;
     /// Starts the machine as its file says.
     fn start(&mut self, id: &str) -> Result<(), String>;
     /// Where the machine stands (`running`, `stopped`, `failed`, ...) and why, if it failed.
@@ -281,6 +284,14 @@ impl RealSteps<'_> {
             )
         })?;
         password::check(&secret).map_err(|m| StepError::coded("password_invalid", m))?;
+        // Setup's language, from the disc's own list: with none named Setup asks for it and
+        // for the keyboard, and naming one the disc does not carry stops it.
+        let ui_language = match self.setup.guest {
+            Guest::Windows => installer_of(&folder)
+                .and_then(|disc| self.control.read_windows_disc(&disc, windows::LANGUAGES_FILE).ok())
+                .and_then(|text| windows::disc_ui_language(&text)),
+            Guest::Ubuntu => None,
+        };
         let label = match self.setup.guest {
             Guest::Windows => {
                 let text = windows::autounattend(&windows::Answers {
@@ -288,7 +299,7 @@ impl RealSteps<'_> {
                     password: &secret,
                     computer_name: WINDOWS_COMPUTER_NAME,
                     edition: WINDOWS_EDITION,
-                    ui_language: None,
+                    ui_language: ui_language.as_deref(),
                 });
                 fs::write(answers.join("autounattend.xml"), text)
                     .map_err(|e| StepError::new(e.to_string()))?;

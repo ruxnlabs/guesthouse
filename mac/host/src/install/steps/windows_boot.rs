@@ -8,6 +8,10 @@
 //! space bar for the same reason. Here the key goes in over QMP, for as long as the prompt
 //! stands, which the machine's serial log says: the prompt appears in it when the firmware
 //! shows it, and the log goes on with the time-out when it is not answered.
+//!
+//! With the graphics device's ROM the disc shows its prompt on the screen only, and the serial
+//! log has just the firmware's own line for starting the disc. So that line starts the key too,
+//! for a few seconds: the countdown's length, and not so long that a key reaches Setup's pages.
 
 use super::RealSteps;
 use crate::install::runner::StepError;
@@ -15,6 +19,8 @@ use crate::install::windows::marker;
 
 /// What the firmware says on the serial port.
 const PROMPT: &str = "Press any key to boot from CD or DVD";
+/// The firmware handing over to a boot option, which is when the disc shows its prompt.
+const FIRMWARE_STARTS: &str = "BdsDxe: starting Boot";
 const TIMED_OUT: &str = "Time out";
 const NOTHING_TO_BOOT: &str = "BdsDxe: No bootable option";
 /// The key pressed, as QMP names it.
@@ -25,6 +31,9 @@ const KEY_EVERY_MS: u64 = 500;
 const LOOK_EVERY_MS: u64 = 200;
 /// How long a prompt is answered: its countdown is a few seconds, so this is the whole of it.
 const PROMPT_STANDS_MS: u64 = 8_000;
+/// How long the key is pressed from the firmware's line when no prompt is seen: the countdown,
+/// as the lab's own installer does, since Setup's Cancel button has the focus soon after.
+const STARTS_STANDS_MS: u64 = 6_000;
 /// How long, after the prompt has been answered or has timed out, a second one is waited for
 /// (the firmware shows it again for the next boot option).
 const SECOND_PROMPT_MS: u64 = 8_000;
@@ -56,14 +65,15 @@ impl RealSteps<'_> {
                     "The installer disc did not start: the firmware found nothing to boot from. Try again.",
                 ));
             }
-            let shown = serial.matches(PROMPT).count();
+            let shown = serial.matches(PROMPT).count() + serial.matches(FIRMWARE_STARTS).count();
             if shown > prompts {
                 prompts = shown;
                 since = now;
             }
-            let after_prompt = serial.rsplit_once(PROMPT).map(|(_, rest)| rest);
-            let timed_out = after_prompt.is_some_and(|rest| rest.contains(TIMED_OUT));
-            if prompts > 0 && !timed_out && now - since < PROMPT_STANDS_MS {
+            let (last, rest) = last_prompt(&serial);
+            let timed_out = rest.is_some_and(|rest| rest.contains(TIMED_OUT));
+            let stands = if last == Some(PROMPT) { PROMPT_STANDS_MS } else { STARTS_STANDS_MS };
+            if prompts > 0 && !timed_out && now - since < stands {
                 self.control.press_key(&id, KEY).map_err(StepError::new)?;
                 self.control.sleep_ms(KEY_EVERY_MS);
                 continue;
@@ -96,4 +106,14 @@ impl RealSteps<'_> {
         let quiet = now - changed;
         (quiet >= QUIET_AFTER_MS).then_some(quiet / 60_000)
     }
+}
+
+/// Which of the disc's prompt and the firmware's starting line the log said last, and what it
+/// said after it.
+fn last_prompt(serial: &str) -> (Option<&'static str>, Option<&str>) {
+    [PROMPT, FIRMWARE_STARTS]
+        .into_iter()
+        .filter_map(|marker| serial.rfind(marker).map(|at| (marker, at)))
+        .max_by_key(|(_, at)| *at)
+        .map_or((None, None), |(marker, at)| (Some(marker), Some(&serial[at + marker.len()..])))
 }

@@ -19,11 +19,15 @@ nonisolated enum InstallGuest: String, CaseIterable, Identifiable {
 
     /// Memory and disk in gigabytes, as the core's `default_sizes` chooses them, and the most
     /// processors it gives by default.
-    var memoryGB: Int { self == .windows ? 6 : 4 }
+    var memoryGB: Int { self == .windows ? 8 : 4 }
     var diskGB: Int { self == .windows ? 64 : 32 }
-    static let defaultMostCores = 4
 
-    func cores(hostCores: Int) -> Int { min(max(hostCores, 1), Self.defaultMostCores) }
+    /// Half the Mac's processors, an even number, at least 4 (all of a smaller Mac's) and at
+    /// most 8, as the core's `default_cores`.
+    func cores(hostCores: Int) -> Int {
+        let half = (hostCores / 2) & ~1
+        return max(min(max(hostCores, 1), 4), min(half, 8))
+    }
 
     /// Room the install needs on the Mac, as the core counts it (`plan.rs`): the installer, what
     /// the system writes and a margin. The disk is a sparse file that holds only what the guest

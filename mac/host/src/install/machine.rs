@@ -9,14 +9,22 @@ use crate::store::MACHINE_FILE;
 use std::fs;
 use std::path::Path;
 
-/// What a new machine is given unless the person chose otherwise: the design's own figures for
-/// Windows, and what Ubuntu needs for a desktop.
+/// What a new machine is given unless the person chose otherwise: 8 GB for Windows, whose Setup
+/// is slow on less, and what Ubuntu needs for a desktop. Processors as `default_cores` says.
 pub fn default_sizes(guest: Guest, host_cores: u32) -> (u32, u64, u64) {
-    let cores = host_cores.clamp(1, 4);
+    let cores = default_cores(host_cores);
     match guest {
-        Guest::Windows => (cores, 6144, 64),
+        Guest::Windows => (cores, 8192, 64),
         Guest::Ubuntu => (cores, 4096, 32),
     }
+}
+
+/// Half the Mac's processors, an even number as the app's choices are, at least 4 (all of a
+/// smaller Mac's) and at most 8: an install on 4 of a big Mac's processors took twice as long
+/// as the lab's on 8. The app's `InstallGuest.cores` says the same.
+pub fn default_cores(host_cores: u32) -> u32 {
+    let half = (host_cores / 2) & !1;
+    host_cores.clamp(1, 4).max(half.min(8))
 }
 
 /// Makes the machine's folder and file, and returns its id. The name must be free and not empty.
@@ -88,7 +96,12 @@ mod tests {
 
     #[test]
     fn the_sizes_follow_the_design_and_the_macs_processors() {
-        assert_eq!(default_sizes(Guest::Windows, 10), (4, 6144, 64));
+        assert_eq!(default_sizes(Guest::Windows, 10), (4, 8192, 64));
+        assert_eq!(default_cores(12), 6);
+        assert_eq!(default_cores(14), 6);
+        assert_eq!(default_cores(18), 8, "an M5 Max: eight, not all eighteen");
+        assert_eq!(default_cores(32), 8);
+        assert_eq!(default_cores(8), 4);
         assert_eq!(default_sizes(Guest::Ubuntu, 2), (2, 4096, 32));
     }
 }

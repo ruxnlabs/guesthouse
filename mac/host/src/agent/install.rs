@@ -90,6 +90,10 @@ impl MachineControl for AgentControl {
         crate::install::stick::make(image, files)
     }
 
+    fn read_windows_disc(&mut self, image: &Path, name: &str) -> Result<Vec<u8>, String> {
+        read_mounted(image, name)
+    }
+
     fn extract(&mut self, image: &Path, names: &[&str], folder: &Path) -> Result<(), String> {
         fs::create_dir_all(folder).map_err(|e| format!("Cannot make {}: {e}", folder.display()))?;
         let output = Command::new(TAR)
@@ -401,6 +405,32 @@ fn serial_end(path: &Path, most: u64) -> String {
     let mut bytes = Vec::new();
     let _ = file.take(most).read_to_end(&mut bytes);
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// One file of a disc image, read with the image mounted read-only where nothing else sees it,
+/// and the image detached again whatever the read found.
+fn read_mounted(image: &Path, name: &str) -> Result<Vec<u8>, String> {
+    static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let read_number = READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mount = std::env::temp_dir().join(format!("guesthouse-disc-{}-{read_number}", std::process::id()));
+    fs::create_dir_all(&mount).map_err(|e| format!("Cannot make {}: {e}", mount.display()))?;
+    let attached = Command::new("hdiutil")
+        .args(["attach", "-readonly", "-nobrowse", "-noverify", "-noautoopen", "-quiet", "-mountpoint"])
+        .arg(&mount)
+        .arg(image)
+        .status()
+        .map_err(|e| format!("hdiutil could not be started: {e}"))?;
+    if !attached.success() {
+        let _ = fs::remove_dir(&mount);
+        return Err(format!("{} could not be opened to read {name}.", image.display()));
+    }
+    let read = fs::read(mount.join(name)).map_err(|e| format!("{name} on {}: {e}", image.display()));
+    let detached = Command::new("hdiutil").args(["detach", "-quiet"]).arg(&mount).status();
+    if !detached.is_ok_and(|status| status.success()) {
+        let _ = Command::new("hdiutil").args(["detach", "-force", "-quiet"]).arg(&mount).status();
+    }
+    let _ = fs::remove_dir(&mount);
+    read
 }
 
 #[cfg(test)]

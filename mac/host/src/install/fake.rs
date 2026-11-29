@@ -200,6 +200,8 @@ pub struct FakeGuest {
     /// The bytes the guest's disk has written, from when: the last one at or before now is the
     /// answer. None named, the machine cannot say.
     pub written: Vec<(u64, u64)>,
+    /// What the Windows installer disc holds, by path, for `read_windows_disc`.
+    pub windows_disc: Vec<(String, Vec<u8>)>,
 }
 
 /// After a start with the driver's disk, when the stand-in guest says what `install.sh` says,
@@ -254,6 +256,14 @@ impl MachineControl for FakeGuest {
         self.stick_files =
             files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
         fs::write(image, b"stick").map_err(|e| e.to_string())
+    }
+
+    fn read_windows_disc(&mut self, image: &Path, name: &str) -> Result<Vec<u8>, String> {
+        self.windows_disc
+            .iter()
+            .find(|(path, _)| path == name)
+            .map(|(_, bytes)| bytes.clone())
+            .ok_or_else(|| format!("{name} is not on {}.", image.display()))
     }
 
     fn extract(&mut self, image: &Path, names: &[&str], folder: &Path) -> Result<(), String> {

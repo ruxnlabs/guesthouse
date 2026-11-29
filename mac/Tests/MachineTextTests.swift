@@ -311,6 +311,9 @@ struct InstallTextTests {
     @Test func sizesFollowTheMacAndTheSpaceIsCountedLikeTheCore() {
         #expect(InstallGuest.windows.cores(hostCores: 10) == 4)
         #expect(InstallGuest.windows.cores(hostCores: 2) == 2)
+        #expect(InstallGuest.windows.cores(hostCores: 12) == 6)
+        #expect(InstallGuest.windows.cores(hostCores: 18) == 8)
+        #expect(InstallGuest.windows.memoryGB == 8)
         #expect(InstallGuest.windows.spaceNeededGB(diskGB: 64) == 36)
         #expect(InstallGuest.ubuntu.spaceNeededGB(diskGB: 32) == 20)
         let roomy = InstallText.spaceSentence(needGB: 36, freeGB: 212, diskGB: 64)

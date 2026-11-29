@@ -149,3 +149,26 @@ fn setup_is_given_its_locale_so_no_keyboard_or_language_page_is_left_for_a_perso
         "<SetupUILanguage><UILanguage>en-US</UILanguage></SetupUILanguage><UILanguage>en-US</UILanguage>"
     ));
 }
+
+#[test]
+fn setups_language_is_the_first_the_disc_lists_written_as_setup_writes_it() {
+    let english =
+        b"\r\n[Available UI Languages]\r\nen-us = 3\r\n\r\n[Fallback Languages]\r\nen-us = en-us\r\n";
+    assert_eq!(disc_ui_language(english).as_deref(), Some("en-US"));
+    let two = b"[Fallback Languages]\nfr-fr = fr-fr\n[Available UI Languages]\nde-de = 3\nfr-fr = 3\n";
+    assert_eq!(disc_ui_language(two).as_deref(), Some("de-DE"));
+    // The same file in UTF-16, as some tools write it.
+    let utf16: Vec<u8> = [0xff, 0xfe]
+        .into_iter()
+        .chain("[Available UI Languages]\r\nja-jp = 3\r\n".encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    assert_eq!(disc_ui_language(&utf16).as_deref(), Some("ja-JP"));
+}
+
+#[test]
+fn no_language_is_named_when_the_disc_does_not_say_one_plainly() {
+    assert_eq!(disc_ui_language(b""), None);
+    assert_eq!(disc_ui_language(b"[Fallback Languages]\nen-us = en-us\n"), None);
+    assert_eq!(disc_ui_language(b"[Available UI Languages]\nenglish = 3\n"), None);
+    assert_eq!(disc_ui_language(b"[Available UI Languages]\nen-us</UILanguage> = 3\n"), None);
+}
