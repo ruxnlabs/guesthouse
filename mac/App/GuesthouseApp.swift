@@ -66,6 +66,8 @@ struct AppCommands: Commands {
     let library: Library
     @Environment(\.openWindow) private var openWindow
     @AppStorage(SettingsKey.showScreenStatistics) private var showStatistics = false
+    /// The screen window in front, if one is.
+    @FocusedValue(\.screenSession) private var screen
 
     var body: some Commands {
         CommandGroup(replacing: .appInfo) {
@@ -101,6 +103,13 @@ struct AppCommands: Commands {
             Button("Open Screen") { act { openWindow(id: ScreenWindow.windowID, value: $0.id) } }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
                 .disabled(!canOpenScreen)
+            Divider()
+            // For the screen window in front: a game needs the pointer held and its motion.
+            Button(screen?.pointerTaken == true ? "Give the Pointer Back" : "Take the Pointer for Games") {
+                screen?.togglePointer?()
+            }
+            .keyboardShortcut(KeyEquivalent(Character(ScreenView.pointerKey)), modifiers: [.control, .command])
+            .disabled(screen?.input == nil)
         }
         // There is no help book yet, so no Help item that would only say so.
         CommandGroup(replacing: .help) {}

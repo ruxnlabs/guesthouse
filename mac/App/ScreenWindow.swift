@@ -26,8 +26,8 @@ struct ScreenWindow: View {
 }
 
 /// The picture filling the window under a normal title bar, with the machine's state in the title,
-/// the keyboard hint, Send Keys, full screen and Shut Down in the toolbar. Nothing else takes room
-/// from the picture: no footer, no bars.
+/// the keyboard hint, Send Keys, the pointer for games, full screen and Shut Down in the toolbar.
+/// Nothing else takes room from the picture: no footer, no bars.
 private struct ScreenContent: View {
     let machine: Machine
     @State private var session: ScreenSession
@@ -70,6 +70,10 @@ private struct ScreenContent: View {
             .overlay(alignment: .topLeading) {
                 if showStatistics { ScreenStatisticsOverlay(session: session) }
             }
+            // Over the picture, as full screen has no toolbar to say it in.
+            .overlay(alignment: .top) {
+                if let note = session.pointerNote { PointerNote(text: note) }
+            }
             .overlay(alignment: .bottomTrailing) {
                 if share.state == .listening, let viewer = share.viewer {
                     ViewerPill(text: String(localized: "\(viewer) is viewing"))
@@ -83,6 +87,7 @@ private struct ScreenContent: View {
                     sizeSettled(settled.points, refreshHz: settled.refreshHz, backingScale: settled.backingScale)
                 }
             }
+            .focusedSceneValue(\.screenSession, session)
             .navigationTitle(machine.name)
             .navigationSubtitle(subtitle)
             .toolbar { ScreenToolbar(machine: machine, session: session) }
@@ -111,6 +116,35 @@ private struct ScreenContent: View {
     }
 }
 
+/// The screen session of the window in front, for the Machine menu's pointer entry.
+struct ScreenSessionKey: FocusedValueKey {
+    typealias Value = ScreenSession
+}
+
+extension FocusedValues {
+    var screenSession: ScreenSession? {
+        get { self[ScreenSessionKey.self] }
+        set { self[ScreenSessionKey.self] = newValue }
+    }
+}
+
+/// How to get the pointer back, or why it was not taken, over the top of the picture. It takes
+/// no clicks: with the pointer held they are the machine's.
+private struct PointerNote: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.callout.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 30)
+            .background(.black.opacity(0.82), in: Capsule())
+            .padding(14)
+            .allowsHitTesting(false)
+    }
+}
+
 /// "Phone is viewing", over the picture's bottom right corner.
 private struct ViewerPill: View {
     let text: String
@@ -129,7 +163,8 @@ private struct ViewerPill: View {
     }
 }
 
-/// The toolbar: whether the keyboard is in the machine, Send Keys, full screen and Shut Down.
+/// The toolbar: whether the keyboard and the pointer are in the machine, Send Keys, the pointer for
+/// games, full screen and Shut Down.
 private struct ScreenToolbar: ToolbarContent {
     let machine: Machine
     let session: ScreenSession
@@ -137,7 +172,14 @@ private struct ScreenToolbar: ToolbarContent {
 
     var body: some ToolbarContent {
         ToolbarItem {
-            if session.captured {
+            if session.pointerTaken {
+                Text("Keyboard and pointer are in \(MachineFormat.systemName(machine.kind)) · tap \(ScreenView.releaseSymbols) to give them back")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                    .foregroundStyle(.white)
+                    .background(.tint, in: Capsule())
+            } else if session.captured {
                 Text("Keyboard is in \(MachineFormat.systemName(machine.kind)) · tap \(ScreenView.releaseSymbols) to give it back")
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 10)
@@ -158,6 +200,13 @@ private struct ScreenToolbar: ToolbarContent {
             }
             .disabled(session.input == nil)
             .help("Send a key combination that the Mac would keep for itself")
+        }
+        ToolbarItem {
+            Button(session.pointerTaken ? "Give the Pointer Back" : "Take the Pointer", systemImage: "scope") {
+                session.togglePointer?()
+            }
+            .disabled(session.input == nil)
+            .help("Hold the pointer in the machine and send how it moves, for games (\(ScreenView.pointerSymbols))")
         }
         ToolbarItem {
             Button("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") {

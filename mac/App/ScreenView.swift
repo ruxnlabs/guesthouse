@@ -9,6 +9,11 @@ import SwiftUI
 ///
 /// Clicking captures the keyboard; ⌃⌥ pressed together lets it go, as does the window losing
 /// focus or closing. Every held key and button is let go whenever the keyboard is.
+///
+/// For a game the view takes the pointer as well (Machine > Take the Pointer for Games, ⌃⌘G): the
+/// Mac's pointer is hidden and held in the middle of the picture, and how far the hand moves goes
+/// to the machine's mouse. ⌃⌘G again gives it back, and so does everything that lets the keyboard
+/// go.
 final class ScreenView: NSView {
     private let session: ScreenSession
     private var displayLink: CADisplayLink?
@@ -37,6 +42,16 @@ final class ScreenView: NSView {
     private var releaseChord = ReleaseChord()
     /// The same keys as they are written for a person.
     static let releaseSymbols = "⌃⌥"
+    /// The key that takes the pointer and gives it back, with ⌃⌘, as the menu has it.
+    static let pointerKey = "g"
+    static let pointerSymbols = "⌃⌘G"
+    /// How long a line about the pointer stays over the picture.
+    private static let noteTime: TimeInterval = 5
+
+    /// Reads the pointer's motion while it is taken.
+    private var motionMonitor: Any?
+    /// Counts the lines shown, so that an older one's time does not take a newer one away.
+    private var noteNumber = 0
 
     init(session: ScreenSession) {
         self.session = session
@@ -54,6 +69,7 @@ final class ScreenView: NSView {
         session.addPresenter(presenterID, interval: 0, isWindow: true) { [weak self] surface in
             self?.layer?.contents = surface
         }
+        session.togglePointer = { [weak self] in self?.togglePointer() }
     }
 
     @available(*, unavailable)
@@ -171,10 +187,14 @@ final class ScreenView: NSView {
         if session.state == .showing && pointerInside && !hostCursorHidden {
             updateCursor()
         }
+        // A machine that went away has no mouse any more, and nobody is left to hold a pointer for.
+        if session.pointerTaken, session.input?.hasMouse != true { givePointerBack() }
     }
 
     /// Stops the display link; the session is stopped by the window.
     func dismantle() {
+        givePointerBack()
+        session.togglePointer = nil
         displayLink?.invalidate()
         displayLink = nil
         windowObservers.forEach(NotificationCenter.default.removeObserver)
@@ -194,6 +214,8 @@ final class ScreenView: NSView {
     }
 
     private func releaseKeyboard(resigning: Bool = false) {
+        // The pointer goes with the keyboard: one way out for both.
+        givePointerBack()
         guard session.captured else { return }
         session.captured = false
         session.input?.releaseAll()
@@ -205,6 +227,65 @@ final class ScreenView: NSView {
     override func resignFirstResponder() -> Bool {
         releaseKeyboard(resigning: true)
         return true
+    }
+
+    // MARK: Pointer for games
+
+    /// The menu's entry and its key: takes the pointer, or gives it back.
+    func togglePointer() {
+        if session.pointerTaken { givePointerBack() } else { takePointer() }
+    }
+
+    private func takePointer() {
+        guard !session.pointerTaken, let window, window.isKeyWindow, let input = session.input else { return }
+        guard input.takePointer(true) else {
+            note(String(localized: "\(session.machineName) has no mouse for games. A Linux machine gets one when it is next started."))
+            return
+        }
+        captureKeyboard()
+        // The Mac's pointer goes to the middle of the picture and stays there unseen, so every
+        // click lands in this view whatever the hand does. Quartz counts from the top of the
+        // first screen, AppKit from its bottom.
+        let middle = window.convertPoint(toScreen: convert(CGPoint(x: bounds.midX, y: bounds.midY), to: nil))
+        if let first = NSScreen.screens.first {
+            CGWarpMouseCursorPosition(CGPoint(x: middle.x, y: first.frame.maxY - middle.y))
+        }
+        CGAssociateMouseAndMouseCursorPosition(0)
+        NSCursor.hide()
+        // With the pointer held, motion comes as how far the hand moved and nothing else.
+        motionMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        ) { [weak self] event in
+            guard let self, self.session.pointerTaken else { return event }
+            self.session.input?.motion(dx: event.deltaX, dy: event.deltaY)
+            return nil
+        }
+        session.pointerTaken = true
+        note(String(localized: "\(session.machineName) has the pointer · \(Self.releaseSymbols) or \(Self.pointerSymbols) gives it back"))
+    }
+
+    /// Gives the Mac its pointer back, where it was held. Safe to call when it is not taken.
+    private func givePointerBack() {
+        guard session.pointerTaken else { return }
+        session.pointerTaken = false
+        _ = session.input?.takePointer(false)
+        if let motionMonitor { NSEvent.removeMonitor(motionMonitor) }
+        motionMonitor = nil
+        CGAssociateMouseAndMouseCursorPosition(1)
+        NSCursor.unhide()
+        note(nil)
+    }
+
+    /// Shows a line over the picture for a few seconds, or takes the one there away.
+    private func note(_ text: String?) {
+        noteNumber += 1
+        session.pointerNote = text
+        guard text != nil else { return }
+        let number = noteNumber
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.noteTime) { [weak self] in
+            guard let self, self.noteNumber == number else { return }
+            self.session.pointerNote = nil
+        }
     }
 
     // MARK: Pointer
@@ -270,10 +351,11 @@ final class ScreenView: NSView {
         }
     }
 
-    /// The tablet follows the Mac's pointer over the picture, captured or not.
+    /// The tablet follows the Mac's pointer over the picture, captured or not. Not while the
+    /// pointer is taken: it stands still then, and its motion goes to the mouse.
     private func movePointer(_ event: NSEvent) {
         updateCursor(at: event.locationInWindow)
-        guard let input = session.input, let size = session.pictureSize else { return }
+        guard !session.pointerTaken, let input = session.input, let size = session.pictureSize else { return }
         let point = convert(event.locationInWindow, from: nil)
         input.pointer(x: point.x, y: point.y, viewSize: bounds.size, pictureWidth: size.width, pictureHeight: size.height)
     }
@@ -337,14 +419,16 @@ final class ScreenView: NSView {
     }
 
     /// While captured, ⌘ shortcuts go to the guest too (⌘ is its Windows key), except ⌃⌘F,
-    /// which stays the Mac's full screen. AppKit sends no key-up for a key pressed with ⌘, so
-    /// the guest gets each one as a press and a release at once.
+    /// which stays the Mac's full screen, and ⌃⌘G, which takes the pointer and gives it back.
+    /// AppKit sends no key-up for a key pressed with ⌘, so the guest gets each one as a press
+    /// and a release at once.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard session.captured, window?.firstResponder === self, event.type == .keyDown else {
             return super.performKeyEquivalent(with: event)
         }
         let modifiers = event.modifierFlags.intersection([.control, .option, .command, .shift])
-        if modifiers == [.control, .command], event.charactersIgnoringModifiers?.lowercased() == "f" {
+        if modifiers == [.control, .command],
+           let key = event.charactersIgnoringModifiers?.lowercased(), key == "f" || key == Self.pointerKey {
             return super.performKeyEquivalent(with: event)
         }
         session.input?.key(event.keyCode, down: true)
