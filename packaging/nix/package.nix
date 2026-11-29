@@ -58,7 +58,7 @@ let
     procps
     curl
   ];
-  version = "0.12.0";
+  version = "0.13.1";
   # One folder for everything the app finds by where its own program is, as it does with the guest files.
   home = "$out/lib/guesthouse";
   # The macOS part, which other installs fetch the first time a Mac is made. Its programs are built for
@@ -80,7 +80,7 @@ stdenvNoCC.mkDerivation {
       "https://pkg.ruxn.com/guesthouse/releases/v${version}/guesthouse-${version}-x86_64.tar.xz"
       "https://github.com/ruxnlabs/guesthouse/releases/download/v${version}/guesthouse-${version}-x86_64.tar.xz"
     ];
-    hash = "sha256-pE50004LScakvIXhjvhSjLA3HR2DJcuUcaWKcONnqDU=";
+    hash = "sha256-UjrUSLhZVweIoCX8ZuDrrAXwBkRHUTpbqHgzayqMH6I=";
   };
   sourceRoot = "guesthouse-${version}-x86_64";
 
