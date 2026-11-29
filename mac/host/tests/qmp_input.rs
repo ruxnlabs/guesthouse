@@ -15,6 +15,12 @@ use std::thread;
 /// Accepts one client, greets it like QEMU, and returns every line it sent until it closed. Asked
 /// for its pointers (`query-mice`), it lists `mice`.
 fn stand_in(path: PathBuf, mice: Value) -> thread::JoinHandle<Vec<Value>> {
+    stand_in_with(path, mice, true)
+}
+
+/// The same, built with the human monitor (`human_monitor`) or without, as the Mac's QEMU was
+/// before it had to say which pointer is first.
+fn stand_in_with(path: PathBuf, mice: Value, human_monitor: bool) -> thread::JoinHandle<Vec<Value>> {
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
     thread::spawn(move || {
@@ -26,11 +32,17 @@ fn stand_in(path: PathBuf, mice: Value) -> thread::JoinHandle<Vec<Value>> {
             let Ok(line) = line else { break };
             let line: Value = serde_json::from_str(&line).unwrap();
             let answer = if line["execute"] == "query-mice" { mice.clone() } else { json!({}) };
+            let refused = line["execute"] == "human-monitor-command" && !human_monitor;
             lines.push(line);
             // An event in between, as QEMU sends them, before the answer. The client may
             // have hung up after its last line, so a failed write is fine.
             let _ = writer.write_all(b"{\"event\": \"RESET\", \"data\": {}}\r\n");
-            let _ = writer.write_all(format!("{}\r\n", json!({ "return": answer })).as_bytes());
+            let answer = if refused {
+                json!({ "error": { "class": "CommandNotFound", "desc": "no such command" } })
+            } else {
+                json!({ "return": answer })
+            };
+            let _ = writer.write_all(format!("{answer}\r\n").as_bytes());
         }
         let _ = std::fs::remove_file(&path);
         lines
@@ -223,6 +235,36 @@ fn a_taken_pointer_moves_the_mouse_and_takes_the_buttons_with_it_and_back() {
         send(json!([key("a", true)])),
         send(json!([key("a", false)])),
         first(3),
+    ];
+    assert_eq!(lines, expected, "got {lines:#?}");
+}
+
+#[test]
+fn a_qemu_without_the_human_monitor_is_asked_once_and_the_pointer_is_still_taken() {
+    let path = std::env::temp_dir().join(format!("guesthouse-qmp-plain-{}.sock", std::process::id()));
+    let mice = json!([{ "name": "QEMU HID Tablet", "index": 2 }, { "name": "QEMU HID Mouse", "index": 3 }]);
+    let server = stand_in_with(path.clone(), mice, false);
+    let c_path = CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: one handle, used by this thread only, closed once at the end.
+    let lines = unsafe {
+        let input = guesthouse_input_open(c_path.as_ptr());
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !guesthouse_input_has_mouse(input) {
+            assert!(std::time::Instant::now() < end, "QEMU's pointers were never learned");
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(guesthouse_input_take_pointer(input, true));
+        guesthouse_input_motion(input, -4.0, 6.0);
+        // Longer than the time after which a QEMU that can be told is told again.
+        thread::sleep(std::time::Duration::from_millis(1200));
+        guesthouse_input_close(input);
+        server.join().unwrap()
+    };
+    let expected = vec![
+        json!({ "execute": "qmp_capabilities" }),
+        json!({ "execute": "query-mice" }),
+        first(2),
+        send(rel(-4, 6)),
     ];
     assert_eq!(lines, expected, "got {lines:#?}");
 }

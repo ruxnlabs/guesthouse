@@ -10,7 +10,8 @@
 //! (`query-mice`) and puts first the one the window points with (`mouse_set`, through the human
 //! monitor, as the Linux host does). It says so again every second: a guest's driver puts its
 //! own device first when it starts, and that can be at any time. A machine with no mouse is left
-//! as it is.
+//! as it is. So is one on a QEMU built without the human monitor, which answers the first
+//! `mouse_set` with an error: its buttons go to the device its guest started last.
 
 use crate::input::Pointer;
 use guesthouse_basics::capped_line::read_capped_line;
@@ -48,6 +49,8 @@ enum Message {
 struct Mice {
     tablet: u64,
     mouse: u64,
+    /// Whether this QEMU can be told which is first: one built without the human monitor cannot.
+    settable: bool,
 }
 
 impl Mice {
@@ -56,7 +59,7 @@ impl Mice {
         let index = |pointer: Pointer| {
             list.as_array()?.iter().find(|mouse| mouse["name"] == pointer.name())?["index"].as_u64()
         };
-        Some(Mice { tablet: index(Pointer::Tablet)?, mouse: index(Pointer::Mouse)? })
+        Some(Mice { tablet: index(Pointer::Tablet)?, mouse: index(Pointer::Mouse)?, settable: true })
     }
 
     /// The command that puts `pointer` first, so that buttons and the wheel go to it.
@@ -162,6 +165,7 @@ fn run(path: &Path, receiver: &Receiver<Message>, has_mouse: &AtomicBool) {
             Ok(Message::Close) | Err(RecvTimeoutError::Disconnected) => {
                 // The machine keeps running, and whoever points at it next finds the tablet first.
                 if let Some((stream, Some(mice))) = socket.as_mut()
+                    && mice.settable
                     && pointer != Pointer::default()
                 {
                     let _ = stream.write_all(mice.point_with(Pointer::default()).as_bytes());
@@ -174,6 +178,7 @@ fn run(path: &Path, receiver: &Receiver<Message>, has_mouse: &AtomicBool) {
         let Some((stream, mice)) = socket.as_mut() else { continue };
         let mut lines = String::new();
         if let Some(mice) = mice
+            && mice.settable
             && Instant::now() >= next_point
         {
             lines += &mice.point_with(pointer);
@@ -220,16 +225,23 @@ fn connect(path: &Path) -> io::Result<(UnixStream, Option<Mice>)> {
         // Anything else is an event QEMU sent meanwhile.
     }
     (&stream).write_all(QUERY_MICE.as_bytes())?;
-    let mice = loop {
-        let line = read_line(&mut reader)?;
-        let answer: Value = serde_json::from_str(&line).unwrap_or_default();
-        if let Some(list) = answer.get("return") {
-            break Mice::from_list(list);
-        }
-        if answer.get("error").is_some() {
-            break None;
+    let mut answer = || -> io::Result<Option<Value>> {
+        loop {
+            let line: Value = serde_json::from_str(&read_line(&mut reader)?).unwrap_or_default();
+            if line.get("error").is_some() {
+                return Ok(None);
+            }
+            if let Some(answer) = line.get("return") {
+                return Ok(Some(answer.clone()));
+            }
         }
     };
+    let mut mice = answer()?.as_ref().and_then(Mice::from_list);
+    if let Some(mice) = mice.as_mut() {
+        // Asked once whether it can be told which is first, with the one every machine starts on.
+        (&stream).write_all(mice.point_with(Pointer::default()).as_bytes())?;
+        mice.settable = answer()?.is_some();
+    }
     stream.set_read_timeout(None)?;
     thread::Builder::new().name("guesthouse-qmp-drain".into()).spawn(move || {
         let mut sink = [0u8; 4096];
@@ -283,7 +295,7 @@ mod tests {
             { "name": "QEMU HID Tablet", "index": 3, "current": false, "absolute": true },
         ]);
         let mice = Mice::from_list(&both).unwrap();
-        assert_eq!(mice, Mice { tablet: 3, mouse: 4 });
+        assert_eq!(mice, Mice { tablet: 3, mouse: 4, settable: true });
         let line = mice.point_with(Pointer::Mouse);
         assert!(line.ends_with("\r\n"));
         let command: Value = serde_json::from_str(line.trim()).unwrap();
