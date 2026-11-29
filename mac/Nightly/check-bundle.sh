@@ -11,8 +11,8 @@
 #   - codesign --verify --deep --strict passes, every Mach-O file has the hardened runtime and all have
 #     the identity the app has (the Team ID, or ad hoc together), so library validation lets QEMU load
 #     its libraries;
-#   - QEMU has the hypervisor entitlement and nothing else, and the graphics process and rmhost have
-#     no entitlements;
+#   - QEMU has the hypervisor entitlement and nothing else (in an ad hoc build also the one that
+#     lets it load its libraries with no team), and the graphics process and rmhost have no entitlements;
 #   - the bundled QEMU starts and lists the pvg-fwd device, and the graphics process says --frames;
 #   - with --lookup, the app's own lookup (the core's tools and firmware search, the one the app calls)
 #     finds all of it inside the bundle.
@@ -74,7 +74,11 @@ case $(entitlements_of "$qemu") in
     *"<key>com.apple.security.hypervisor</key><true/>"*) echo "ok: QEMU has the hypervisor entitlement" ;;
     *) echo "FAIL: QEMU lacks the hypervisor entitlement"; failed=1 ;;
 esac
-other=$(entitlements_of "$qemu" | grep -o '<key>[^<]*</key>' | grep -vc 'com.apple.security.hypervisor' || true)
+# An ad hoc build has no team, so its QEMU also has the entitlement that lets it load the bundle's
+# libraries; a build signed by a team must not have it.
+allowed='com.apple.security.hypervisor'
+case $app_identity in adhoc*) allowed="$allowed\\|com.apple.security.cs.disable-library-validation" ;; esac
+other=$(entitlements_of "$qemu" | grep -o '<key>[^<]*</key>' | grep -vc "$allowed" || true)
 [ "$other" = 0 ] && echo "ok: QEMU has no other entitlement" || { echo "FAIL: QEMU has $other other entitlements"; failed=1; }
 for program in guesthouse-pvg-host rmhost; do
     if [ -z "$(entitlements_of "$helpers/$program" | grep -o '<key>[^<]*</key>' || true)" ]; then

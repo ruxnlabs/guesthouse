@@ -33,7 +33,8 @@
 #                                  Resources/qemu) to Contents/Resources, and Frameworks/ (libraries
 #                                  QEMU needs) to Contents/Frameworks. Each program and library is
 #                                  signed with Nightly/entitlements/NAME.entitlements if there is
-#                                  one, and with none if not.
+#                                  one, and with none if not. An ad hoc build takes
+#                                  NAME.adhoc.entitlements instead where there is one.
 #   GUESTHOUSE_VERSION_DATE, GUESTHOUSE_COMMIT   override the date (YYYYMMDD) and the short commit,
 #                                  for tests.
 # With no identity at all it signs ad hoc, and says so.
@@ -191,8 +192,9 @@ developer_id_chain() {
 # --stage it is the whole run.
 if [ "$do_build" = yes ]; then
 say "building $name (version $version)"
-# No key goes to the build, even when a whole run has been given them.
-env -u GUESTHOUSE_SIGN_P12 -u GUESTHOUSE_SIGN_P12_PASSWORD -u GUESTHOUSE_KEYCHAIN -u GUESTHOUSE_KEYCHAIN_PASSWORD \
+# No key goes to the build, even when a whole run has been given them. Nor does the identity:
+# build.sh reads that name as an Apple Development certificate's SHA-1, and stopped on `-`.
+env -u GUESTHOUSE_SIGN_IDENTITY -u GUESTHOUSE_SIGN_P12 -u GUESTHOUSE_SIGN_P12_PASSWORD -u GUESTHOUSE_KEYCHAIN -u GUESTHOUSE_KEYCHAIN_PASSWORD \
     -u GUESTHOUSE_NOTARY_KEY_ID -u GUESTHOUSE_NOTARY_ISSUER_ID -u GUESTHOUSE_NOTARY_KEY_PATH \
     GUESTHOUSE_XCODEBUILD_SETTINGS="MARKETING_VERSION=$version CURRENT_PROJECT_VERSION=$date_stamp" \
     sh ./build.sh >"$work/build.log" 2>&1 || { tail -n 30 "$work/build.log" >&2; exit 1; }
@@ -364,6 +366,11 @@ signed=0
 while IFS= read -r file; do
     base_name=$(basename "$file")
     ent=$here/Nightly/entitlements/$base_name.entitlements
+    # An ad hoc build has its own file for a program that loads the bundle's libraries: with no
+    # team, the hardened runtime would refuse them.
+    if [ "$identity" = - ] && [ -f "$here/Nightly/entitlements/$base_name.adhoc.entitlements" ]; then
+        ent=$here/Nightly/entitlements/$base_name.adhoc.entitlements
+    fi
     [ -f "$ent" ] || ent=
     sign "$ent" "$file"
     signed=$((signed + 1))
