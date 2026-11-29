@@ -115,6 +115,12 @@ impl MachineControl for AgentControl {
     }
 
     fn start(&mut self, id: &str) -> Result<(), String> {
+        // The last run's serial log goes first: QEMU starts it again only once it is running, and a
+        // step that reads it before then would take the last run's words for this one's (a
+        // machine made again under the same name read its old "nothing to boot" and failed at once).
+        if matches!(self.machine_state(id).0.as_str(), "off" | "failed") {
+            let _ = fs::remove_file(self.run_dir.join("serial.log"));
+        }
         self.agent.start(
             id,
             self.tools.qemu.as_deref(),
