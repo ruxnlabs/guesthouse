@@ -38,6 +38,11 @@ pub const SCALE_FILE: &str = "opt/com.ruxn.guesthouse/scale";
 /// and the variant after a space (`de`, `ch fr`). Only when the Mac's is known.
 pub const KEYBOARD_FILE: &str = "opt/com.ruxn.guesthouse/keyboard";
 
+/// A Linux machine's clipboard port: a serial port of virtio's with this name, which the guest has
+/// as `/dev/virtio-ports/NAME` and the Mac as a socket in the run folder (`clipboard`).
+pub const PORTS_DEVICE: &str = "virtio-serial-pci,id=ports";
+pub const CLIPBOARD_PORT: &str = crate::clipboard::PORT_NAME;
+
 /// The system's serial number in the firmware's tables while a Linux machine has its answers: what
 /// cloud-init reads as "the seed is NoCloud's".
 pub const NOCLOUD_SMBIOS: &str = "type=1,serial=ds=nocloud";
@@ -128,6 +133,8 @@ pub struct Launch {
     /// it cannot be the app's input socket: viewing from another device would lock the app's
     /// own window out of the keyboard, or the other way round.
     pub remote_socket: PathBuf,
+    /// A Linux machine's clipboard port, as a socket the app's window connects to.
+    pub clipboard_socket: PathBuf,
     /// Guarded path: where QEMU's `pvg-fwd` finds the graphics process, and the socket that
     /// process is controlled and asked its `status` through.
     pub host_socket: PathBuf,
@@ -145,6 +152,9 @@ impl Launch {
     /// Why this cannot be started as it stands, if it cannot.
     pub fn problem(&self) -> Option<String> {
         let mut sockets = vec![&self.control_socket, &self.input_socket, &self.remote_socket];
+        if self.kind == LINUX {
+            sockets.push(&self.clipboard_socket);
+        }
         if self.graphics == Graphics::Guarded {
             sockets.extend([&self.host_socket, &self.host_control]);
         }
@@ -255,6 +265,13 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         Graphics::Qemu => add(&["-device", &graphics_device(launch)]),
         Graphics::Guarded => add(&["-device", &forwarding_device(launch)]),
     }
+    // Last, so that every device a machine had before this keeps its place on the bus.
+    if linux {
+        add(&["-device", PORTS_DEVICE]);
+        let socket = value(&launch.clipboard_socket);
+        add(&["-chardev", &format!("socket,id=clipboard,path={socket},server=on,wait=off")]);
+        add(&["-device", &format!("virtserialport,chardev=clipboard,name={CLIPBOARD_PORT}")]);
+    }
     args
 }
 
@@ -335,6 +352,7 @@ mod tests {
             control_socket: "/s/Run/win/qmp.sock".into(),
             input_socket: "/s/Run/win/input.sock".into(),
             remote_socket: "/s/Run/win/remote.sock".into(),
+            clipboard_socket: "/s/Run/win/clip.sock".into(),
             graphics: Graphics::Qemu,
             host_socket: "/s/Run/win/host.sock".into(),
             host_control: "/s/Run/win/control.sock".into(),
@@ -470,9 +488,10 @@ mod tests {
     }
 
     /// A Linux machine's line is the Windows one with the clock in UTC and the scale file after
-    /// `-rtc`, on either path; both get the user-mode network and `virtio-net-pci`.
+    /// `-rtc`, and the clipboard's port at the end, on either path; both get the user-mode network
+    /// and `virtio-net-pci`.
     #[test]
-    fn a_linux_machine_gets_a_network_and_its_scale_and_nothing_else_changes() {
+    fn a_linux_machine_gets_a_network_its_scale_and_a_clipboard_port_and_nothing_else_changes() {
         for (graphics, windows) in
             [(Graphics::Qemu, qemu_args(&launch())), (Graphics::Guarded, qemu_args(&guarded()))]
         {
@@ -484,6 +503,17 @@ mod tests {
             want[rtc + 1] = "base=utc".into();
             let scale = ["-fw_cfg", "name=opt/com.ruxn.guesthouse/scale,string=1"];
             want.splice(rtc + 2..rtc + 2, scale.map(String::from));
+            want.extend(
+                [
+                    "-device",
+                    "virtio-serial-pci,id=ports",
+                    "-chardev",
+                    "socket,id=clipboard,path=/s/Run/win/clip.sock,server=on,wait=off",
+                    "-device",
+                    "virtserialport,chardev=clipboard,name=com.ruxn.guesthouse.clipboard",
+                ]
+                .map(String::from),
+            );
             for (index, (got, want)) in got.iter().zip(&want).enumerate() {
                 assert_eq!(got, want, "argument {index}");
             }
@@ -562,6 +592,7 @@ mod tests {
             control_socket: at("qmp.sock"),
             input_socket: at("input.sock"),
             remote_socket: at("remote.sock"),
+            clipboard_socket: at("clip.sock"),
             host_socket: at("host.sock"),
             ..guarded()
         };
@@ -574,6 +605,7 @@ mod tests {
             ("-drive", "if=none,id=answers,format=raw,media=cdrom,readonly=on,file="),
             ("-drive", "if=none,id=stick,format=raw,file="),
             ("-qmp", "unix:"),
+            ("-chardev", "socket,id=clipboard,path="),
             ("-device", "pvg-fwd,id=pvg,socket="),
         ] {
             let found = args.windows(2).filter(|pair| pair[0] == option && pair[1].starts_with(start));
@@ -591,7 +623,8 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "file:/m/a,b/run/serial.log"), "{args:?}");
         // With QEMU's own device the ROM goes in JSON, which takes a comma as it is.
         launch.graphics = Graphics::Qemu;
-        let device = qemu_args(&launch).last().cloned().unwrap_or_default();
+        let device =
+            qemu_args(&launch).into_iter().find(|arg| arg.contains("apple-gfx-pci")).unwrap_or_default();
         assert!(device.contains(r#""romfile":"/m/a,b/pvgfb.rom""#), "{device}");
     }
 

@@ -490,9 +490,13 @@ impl Agent {
         let run_dir = &launch.run_dir;
         store::make_run_folder_private(run_dir)
             .map_err(|error| format!("cannot make {}: {error}", run_dir.display()))?;
-        for stale in
-            [&launch.control_socket, &launch.input_socket, &launch.remote_socket, &run_dir.join(PID_FILE)]
-        {
+        for stale in [
+            &launch.control_socket,
+            &launch.input_socket,
+            &launch.remote_socket,
+            &launch.clipboard_socket,
+            &run_dir.join(PID_FILE),
+        ] {
             let _ = fs::remove_file(stale);
         }
         let Some(host) = host else {

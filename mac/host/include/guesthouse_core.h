@@ -138,6 +138,24 @@ void guesthouse_input_release_all(GuesthouseInput *input);
 /* Lets go of everything held and closes the socket. NULL is allowed. */
 void guesthouse_input_close(GuesthouseInput *input);
 
+/* A Linux machine's clipboard port: text shared between the Mac's clipboard and the guest's
+ * while a window shows the machine. Opaque. No call waits on QEMU or on the guest. */
+typedef struct GuesthouseClipboard GuesthouseClipboard;
+
+/* Starts sharing through the socket at `path` (a machine's `clipboard`), which need not exist
+ * yet: it is tried every second. NULL when `path` is NULL or not UTF-8. */
+GuesthouseClipboard *guesthouse_clipboard_open(const char *path);
+
+/* The Mac's clipboard holds `text` (UTF-8). It goes to the guest unless both ends have it
+ * already, or it is empty or longer than 1 MiB. */
+void guesthouse_clipboard_offer(const GuesthouseClipboard *clipboard, const char *text);
+
+/* What the guest copied since the last call, or NULL. Free it with guesthouse_string_free. */
+char *guesthouse_clipboard_take(const GuesthouseClipboard *clipboard);
+
+/* Closes the socket. NULL is allowed. */
+void guesthouse_clipboard_close(GuesthouseClipboard *clipboard);
+
 /* The agent and its socket. A request or an answer or an event is one line of JSON, as in
  * core/src/protocol.rs. Strings returned are freed with guesthouse_string_free. */
 

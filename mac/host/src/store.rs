@@ -116,6 +116,8 @@ pub struct Machine {
     pub frames: Option<String>,
     /// The QMP socket that takes the machine's input, if it has one.
     pub qmp: Option<String>,
+    /// The socket of a Linux machine's clipboard port, if the agent starts it.
+    pub clipboard: Option<String>,
     /// Where it stands as the store knows it (always off); the agent knows better once it runs.
     pub state: State,
     /// The machine's own folder.
@@ -199,6 +201,10 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         disk: resolve(folder, &settings.disk).display().to_string(),
         frames,
         qmp,
+        clipboard: launch
+            .as_ref()
+            .filter(|launch| launch.kind == crate::launch::LINUX)
+            .map(|launch| launch.clipboard_socket.display().to_string()),
         state: State::Off,
         folder: folder.display().to_string(),
         startable: launch.is_some(),
@@ -319,6 +325,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         control_socket: run_dir.join("qmp.sock"),
         input_socket: run_dir.join("input.sock"),
         remote_socket: run_dir.join("remote.sock"),
+        clipboard_socket: run_dir.join("clip.sock"),
         run_dir,
     })
 }

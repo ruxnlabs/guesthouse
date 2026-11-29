@@ -23,6 +23,7 @@ fn launch() -> Launch {
         control_socket: "/s/Run/w/qmp.sock".into(),
         input_socket: "/s/Run/w/input.sock".into(),
         remote_socket: "/s/Run/w/remote.sock".into(),
+        clipboard_socket: "/s/Run/w/clip.sock".into(),
         graphics: crate::launch::Graphics::Qemu,
         host_socket: "/s/Run/w/host.sock".into(),
         host_control: "/s/Run/w/control.sock".into(),
