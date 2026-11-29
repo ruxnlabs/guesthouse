@@ -172,3 +172,18 @@ fn no_language_is_named_when_the_disc_does_not_say_one_plainly() {
     assert_eq!(disc_ui_language(b"[Available UI Languages]\nenglish = 3\n"), None);
     assert_eq!(disc_ui_language(b"[Available UI Languages]\nen-us</UILanguage> = 3\n"), None);
 }
+
+#[test]
+fn the_boot_partition_is_formatted_so_setup_can_put_the_boot_files_on_it() {
+    // Without it Setup 26300 copies all of Windows and then fails at "Update Boot Code" with
+    // 0x800703ED, the partition having no file system (the Studio's install, 2026-11-28).
+    let text = autounattend(&Answers {
+        account: "nick",
+        password: "k7mn-p3xq-ab9d-w4ht",
+        computer_name: "GUESTHOUSE",
+        edition: "Windows 11 Pro",
+        ui_language: None,
+    });
+    assert!(text.contains("<PartitionID>1</PartitionID><Format>FAT32</Format>"));
+    assert!(text.contains("<PartitionID>3</PartitionID><Format>NTFS</Format>"));
+}
