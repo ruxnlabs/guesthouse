@@ -66,12 +66,14 @@ fn the_qemu_words_are_the_guests_machine_in_the_same_order() {
     make(&context, "win", "Win", Kind::Windows);
     let words = qemu_words(&said(&context, "command win").0);
     let base = format!("{:#x}", window_base());
-    let fixture = include_str!("../../vm_args/gpu-arguments.txt").lines();
+    // A printed command writes the serial log itself, with no pipe to hand QEMU.
+    let handed = "-add-fd\nfd=56,set=56,opaque=guesthouse-serial:serial.log\n-chardev\n\
+                  file,id=guest-serial,path=/dev/fdset/56,append=on\n-serial\nchardev:guest-serial\n";
+    let fixture =
+        include_str!("../../vm_args/gpu-arguments.txt").replace(handed, "-serial\nfile:/serial.log\n");
     let device_words = fixture
-        // A printed command writes the serial log itself, with no pipe to hand QEMU.
-        .filter(|word| {
-            !word.contains('/') && *word != "-L" && *word != "-add-fd" && !word.starts_with("fd=56,")
-        })
+        .lines()
+        .filter(|word| !word.contains('/') && *word != "-L")
         .map(|word| word.replace("0x10000000000", &base));
     let mut remaining = words.iter();
     for wanted in device_words {

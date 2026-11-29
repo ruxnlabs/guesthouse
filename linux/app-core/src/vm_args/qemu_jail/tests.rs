@@ -290,7 +290,8 @@ fn with_no_sound_the_launcher_opens_every_unix_socket_and_qemu_makes_none() {
     assert_eq!(command.iter().filter(|word| *word == "--unix-connect").count(), 3);
     let arguments = plan.qemu_arguments();
     assert!(
-        !arguments.iter().any(|word| word.starts_with("unix:") || word.contains(",path=")),
+        !arguments.iter().any(|word| word.starts_with("unix:")
+            || (word.contains(",path=") && !word.contains(",path=/dev/fdset/"))),
         "{arguments:?}"
     );
     assert!(arguments.iter().any(|word| word == "socket,id=gpv,fd=25"));
@@ -476,7 +477,8 @@ fn the_forwarded_gpu_gets_every_unix_socket_from_the_launcher_and_makes_none() {
         assert!(opened(&command, "--unix-connect").is_empty(), "no daemon and no TPM");
         let arguments = plan.qemu_arguments();
         assert!(
-            !arguments.iter().any(|word| word.starts_with("unix:") || word.contains(",path=")),
+            !arguments.iter().any(|word| word.starts_with("unix:")
+                || (word.contains(",path=") && !word.contains(",path=/dev/fdset/"))),
             "{arguments:?}"
         );
         assert!(arguments.iter().any(|word| word == "socket,id=monitor3,fd=23,server=on,wait=off"));

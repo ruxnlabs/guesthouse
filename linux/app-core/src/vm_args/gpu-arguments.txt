@@ -54,8 +54,10 @@ unix:/x/run/input.sock,server=on,wait=off
 unix:/x/run/display.sock,server=on,wait=off
 -add-fd
 fd=56,set=56,opaque=guesthouse-serial:serial.log
+-chardev
+file,id=guest-serial,path=/dev/fdset/56,append=on
 -serial
-file:/dev/fdset/56
+chardev:guest-serial
 -D
 /x/run/qemu.log
 -blockdev

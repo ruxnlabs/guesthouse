@@ -8,6 +8,8 @@ use std::path::PathBuf;
 
 /// Where QEMU finds the port's pipe: clear of the drives', the throwaway disk's and the sockets'.
 pub const SERIAL_FD: RawFd = 56;
+/// The port's character device.
+const SERIAL_ID: &str = "guest-serial";
 /// Begins the note on the pipe's set, after which comes the file in the run folder it goes to.
 const SERIAL_MARK: &str = "guesthouse-serial:";
 
@@ -18,11 +20,14 @@ impl VmPlan {
         if self.drives_by_path.is_some() {
             return words(&["-serial", &format!("file:{}", self.in_run_folder(file))]);
         }
+        // Appended, as QEMU truncates a file it opens for writing, and a pipe can't be truncated.
         words(&[
             "-add-fd",
             &format!("fd={SERIAL_FD},set={SERIAL_FD},opaque={SERIAL_MARK}{file}"),
+            "-chardev",
+            &format!("file,id={SERIAL_ID},path=/dev/fdset/{SERIAL_FD},append=on"),
             "-serial",
-            &format!("file:/dev/fdset/{SERIAL_FD}"),
+            &format!("chardev:{SERIAL_ID}"),
         ])
     }
 

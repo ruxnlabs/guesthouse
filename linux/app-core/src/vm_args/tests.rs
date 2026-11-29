@@ -69,17 +69,28 @@ fn memory_by_path_changes_the_two_paths_and_nothing_else() {
     }
     .standalone(files, Path::new("/dev/disk/by-id"));
     let base = format!("{:#x}", guesthouse_daemon::guest_memory::window_base());
+    // QEMU run by hand writes the serial log itself.
+    let handed = "-add-fd\nfd=56,set=56,opaque=guesthouse-serial:serial.log\n-chardev\n\
+                  file,id=guest-serial,path=/dev/fdset/56,append=on\n-serial\nchardev:guest-serial\n";
     let expected: Vec<String> = include_str!("gpu-arguments.txt")
+        .replace(handed, "-serial\nfile:/x/run/serial.log\n")
         .lines()
         .map(|line| line.replace("0x10000000000", &base))
         .map(|line| line.replace("/proc/self/fd/12", "/dev/shm/gpupv-window.standalone"))
         .map(|line| line.replace("/proc/self/fd/13", "/dev/shm/gpupv-ram.standalone"))
-        // QEMU run by hand writes the serial log itself.
-        .filter(|line| line != "-add-fd" && !line.starts_with("fd=56,"))
-        .map(|line| line.replace("file:/dev/fdset/56", "file:/x/run/serial.log"))
         .collect();
     assert_eq!(plan.qemu_arguments(), expected);
     assert_eq!(plan.qemu_command()[0], plan.qemu.to_string_lossy(), "nothing goes in front of QEMU");
+}
+
+#[test]
+fn the_serial_port_appends_to_its_pipe() {
+    // QEMU truncates a file it opens without append=on, and truncating a pipe fails, so no machine starts.
+    let (_scratch, plan) = plan(&windows(), Boot::Gpu);
+    let arguments = plan.qemu_arguments();
+    let device = arguments.iter().find(|word| word.starts_with("file,id=guest-serial,")).expect("the port");
+    assert!(device.split(',').any(|part| part == "append=on"), "{device}");
+    assert!(!arguments.iter().any(|word| word.starts_with("file:/dev/fdset/")), "no truncating open");
 }
 
 #[test]
