@@ -1,0 +1,213 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Guesthouse: the desktop's clipboard, shared with the Mac while the machine's window is open.
+
+The Mac app gives a Linux machine a port, /dev/virtio-ports/com.ruxn.guesthouse.clipboard, and
+this is its end in the guest. Each way a line is one JSON object: {"text": "..."} is what was
+just copied, and this end says {"hello": 1} when it starts listening, which the Mac answers with
+what its clipboard holds. Text only, of at most 1 MiB.
+
+The clipboard is set with wl-copy and watched with wl-paste --watch, which needs a desktop with
+the data-control protocol (KWin has it). On one without it, what the Mac copied still arrives,
+and what is copied here does not go to the Mac.
+"""
+
+import base64
+import json
+import os
+import select
+import subprocess
+import time
+
+PORT = "/dev/virtio-ports/com.ruxn.guesthouse.clipboard"
+MOST_TEXT = 1 << 20
+# JSON writes some characters as six.
+MOST_LINE = 6 * MOST_TEXT + 64
+TEXT = "text/plain;charset=utf-8"
+# What wl-paste runs each time the clipboard changes, with what it holds as its input: a line of
+# base64, after a "-" when the clipboard was emptied, and after a "!" when Plasma's clipboard
+# history put the text there (KEPT). Nobody copied anything then.
+KEPT = "application/x-kde-onlyReplaceEmpty"
+REPORT = f"""types=$(wl-paste --list-types 2>/dev/null)
+case $types in '') printf -- - ;; *{KEPT}*) printf '!' ;; esac
+base64 -w0; echo"""
+# How long after the Mac's text was put on the clipboard it is put there again, when the desktop
+# takes it off: Plasma's history does, with the last text of the time before, as it starts.
+AGAIN_SECONDS = 10
+# How long after that a report of another text is of something older, not of a copy: what the
+# report says of the history is asked after the text was read, and may be about the Mac's by then.
+SETTLE_SECONDS = 0.5
+# How long the desktop has to say that the clipboard holds what was just put on it.
+ECHO_SECONDS = 5
+class Gone(Exception):
+    """The Mac's end closed: its window did, or the app."""
+
+
+def passes(text):
+    try:
+        return 0 < len(text.encode()) <= MOST_TEXT and "\0" not in text
+    except (AttributeError, UnicodeEncodeError):
+        return False
+
+
+def write_all(port, data):
+    """Writes to a port that does not block. With nobody at the Mac's end it would wait for the
+    next one to come, who would then get the end of a line."""
+    until = time.monotonic() + 10
+    while data:
+        try:
+            data = data[os.write(port, data):]
+        except BlockingIOError:
+            poll = select.poll()
+            poll.register(port, select.POLLOUT)
+            if any(event & select.POLLHUP for _, event in poll.poll(1000)) or time.monotonic() > until:
+                raise Gone from None
+
+
+def copy(text):
+    """wl-copy stays behind to hand the text out, so nothing of its is waited for but its start."""
+    try:
+        subprocess.run(["wl-copy", "--type", TEXT], input=text.encode(), stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def watch():
+    """wl-paste, writing a line (REPORT) each time the clipboard changes. None when it cannot.
+
+    It starts by saying what the clipboard holds already, which nobody copied just now: that is
+    read here and dropped, until it has been quiet for a moment."""
+    try:
+        watcher = subprocess.Popen(["wl-paste", "--type", "text", "--watch", "sh", "-c", REPORT],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+    until = time.monotonic() + 5
+    while time.monotonic() < until and select.select([watcher.stdout], [], [], 0.5)[0]:
+        if not os.read(watcher.stdout.fileno(), 1 << 16):
+            # A desktop without the data-control protocol: wl-paste said so and left.
+            watcher.wait()
+            return None
+    return watcher
+
+
+def lines_of(buffer, data, most):
+    """Adds `data` to `buffer` and takes the whole lines out of it."""
+    buffer += data
+    *lines, rest = bytes(buffer).split(b"\n")
+    buffer[:] = rest
+    if len(buffer) > most:
+        raise Gone
+    return lines
+
+
+class Echoes:
+    """The texts the watcher is about to report because this end put them on the clipboard itself:
+    what the Mac sent. Each is dropped once, and a report that never comes is not waited for
+    long."""
+
+    def __init__(self):
+        self.due = []
+
+    def expect(self, text):
+        self.due.append((text, time.monotonic() + ECHO_SECONDS))
+
+    def has(self, text):
+        now = time.monotonic()
+        self.due = [(due, until) for due, until in self.due if until > now]
+        for at, (due, _) in enumerate(self.due):
+            if due == text:
+                # Whatever was due before it has been replaced on the clipboard since.
+                del self.due[:at + 1]
+                return True
+        return False
+
+
+def serve(port):
+    # Waits here until the Mac's end is there, with a line that says nothing.
+    os.write(port, b"\n")
+    os.set_blocking(port, False)
+    echoes = Echoes()
+    watcher = watch()
+    # What is on the clipboard already stays here: the Mac answers hello with its own, the newer.
+    write_all(port, b'{"hello":1}\n')
+    from_mac, from_here = bytearray(), bytearray()
+    # The text both ends have, until when it is the Mac's to put back, how often it was, and
+    # until when the clipboard is still taking it.
+    shared, again_until, again, settled_at = None, 0, 0, 0
+
+    def put(text):
+        nonlocal settled_at
+        if watcher:
+            echoes.expect(text)
+        copy(text)
+        settled_at = time.monotonic() + SETTLE_SECONDS
+    try:
+        while True:
+            ends = [port] + ([watcher.stdout] if watcher else [])
+            readable, _, _ = select.select(ends, [], [])
+            if port in readable:
+                try:
+                    data = os.read(port, 1 << 16)
+                except BlockingIOError:
+                    data = None
+                if data == b"":
+                    raise Gone
+                for line in lines_of(from_mac, data or b"", MOST_LINE):
+                    try:
+                        text = json.loads(line).get("text")
+                    except (ValueError, AttributeError):
+                        continue
+                    if passes(text):
+                        shared, again_until, again = text, time.monotonic() + AGAIN_SECONDS, 0
+                        put(text)
+            if watcher and watcher.stdout in readable:
+                data = os.read(watcher.stdout.fileno(), 1 << 16)
+                if not data:
+                    watcher = None
+                    continue
+                for line in lines_of(from_here, data, 2 * MOST_TEXT):
+                    nobody = line[:1] in (b"!", b"-")
+                    try:
+                        text = base64.b64decode(line[nobody:], validate=True).decode("utf-8")
+                    except ValueError:
+                        continue
+                    if not nobody and passes(text) and echoes.has(text):
+                        continue
+                    now = time.monotonic()
+                    if nobody or now < settled_at:
+                        # The history's text is what an owner that went away had copied, which
+                        # the Mac has, or, as the desktop starts, the last text of the time
+                        # before, which is not to take the place of what the Mac just sent.
+                        if text != shared and now < again_until and again < 3:
+                            again += 1
+                            put(shared)
+                    elif passes(text):
+                        shared, again_until = text, 0
+                        write_all(port, json.dumps({"text": text}).encode() + b"\n")
+    finally:
+        if watcher:
+            watcher.terminate()
+            watcher.wait()
+
+
+def main():
+    while True:
+        try:
+            port = os.open(PORT, os.O_RDWR)
+        except OSError:
+            # Not a machine of the Mac app's, or one started by an app from before the port.
+            time.sleep(30)
+            continue
+        try:
+            serve(port)
+        except (Gone, OSError):
+            pass
+        finally:
+            os.close(port)
+        time.sleep(1)
+
+
+if __name__ == "__main__":
+    main()

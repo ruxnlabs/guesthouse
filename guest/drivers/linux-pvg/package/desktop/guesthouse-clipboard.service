@@ -1,0 +1,15 @@
+# Guesthouse: the desktop's clipboard, shared with the Mac while the machine's window is open.
+# A unit of the person's own systemd, started with their desktop, on a machine that has the port.
+[Unit]
+Description=Guesthouse: the clipboard shared with the Mac
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionPathExists=/dev/virtio-ports/com.ruxn.guesthouse.clipboard
+
+[Service]
+ExecStart=/usr/libexec/guesthouse/clipboard
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
