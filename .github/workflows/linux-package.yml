@@ -9,8 +9,9 @@
 # secret, given to that one step; RELEASING.md, "The release key"), without which the Mac app takes no
 # package. The file site needs no secret: the Worker takes the job's OIDC token
 # (scripts/files-publish.sh). A version is published once. When the manifest that's up already names
-# this version, nothing is sent, so a change that should reach the guests also raises
-# guest/drivers/linux-pvg/package/version.txt.
+# this version, no file is sent, so a change that should reach the guests also raises
+# guest/drivers/linux-pvg/package/version.txt. If that manifest is up without the release key's
+# signature, it's signed as it is and only it is replaced (scripts/driver-manifest-resign.sh).
 name: Linux driver package
 
 on:
@@ -94,7 +95,7 @@ jobs:
           up=$(curl -fsSL "$site/$pvg_manifest_name" 2>/dev/null | jq -r .version 2>/dev/null || true)
           if [ "$up" = "$VERSION" ]; then
             echo "Version $VERSION is published already. Raise version.txt to publish a new one."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "up=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # A file of this version that's up already (from a run that stopped before the manifest)
@@ -107,12 +108,11 @@ jobs:
           done
           pvg_write_manifest package "$VERSION"
       - name: Build the manifest signer
-        if: steps.manifest.outputs.skip != 'true'
         run: cargo build --locked --release -p guesthouse-update-check --example release_key
       - name: Sign the manifest with the release key
-        if: steps.manifest.outputs.skip != 'true'
         env:
           GUESTHOUSE_RELEASE_KEY: ${{ secrets.GUESTHOUSE_RELEASE_KEY }}
+          UP: ${{ steps.manifest.outputs.up }}
         run: |
           set -eu
           . guest/drivers/linux-pvg/package/lib.sh
@@ -120,13 +120,26 @@ jobs:
             echo "::error::GUESTHOUSE_RELEASE_KEY holds no key, and the Mac app takes no manifest without the release key's signature."
             exit 1
           fi
-          target/release/examples/release_key sign-driver "package/$pvg_manifest_name"
+          if [ "$UP" = true ]; then
+            scripts/driver-manifest-resign.sh guesthouse-linux-driver "$pvg_manifest_name" "$VERSION" \
+              target/release/examples/release_key resign
+          else
+            target/release/examples/release_key sign-driver "package/$pvg_manifest_name"
+          fi
       - name: Publish the files, then the manifest
-        if: steps.manifest.outputs.skip != 'true'
+        env:
+          UP: ${{ steps.manifest.outputs.up }}
         run: |
           set -eu
           . guest/drivers/linux-pvg/package/lib.sh
           project=guesthouse-linux-driver
+          if [ "$UP" = true ]; then
+            if [ -f "resign/$pvg_manifest_name" ]; then
+              scripts/files-publish.sh --replace "$project" "resign/$pvg_manifest_name"
+              echo "Put up $VERSION's manifest, signed now, in place of the unsigned one."
+            fi
+            exit 0
+          fi
           pvg_publish_folder package "$VERSION" publish
           files=
           for f in $(pvg_package_files "$VERSION"); do

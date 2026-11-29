@@ -21,7 +21,9 @@
 #            the project guesthouse-windows-driver, as mac-nightly.yml puts the nightly there. Each
 #            file has the version in its name and is written once; only
 #            guesthouse-windows-driver-latest.json, which the app reads first, is replaced, last. A version that is up already is not
-#            published again: change DriverVer in the INF for a new package.
+#            published again: change DriverVer in the INF for a new package. If that version's manifest
+#            is up without the release key's signature, it's signed as it is and only it is replaced
+#            (scripts/driver-manifest-resign.sh).
 name: Windows graphics driver (Mac host)
 
 on:
@@ -226,27 +228,45 @@ jobs:
             sha256sum -c "$name.sha256"
             [ "$(sha256sum "$name" | cut -d ' ' -f 1)" = "$(jq -r --arg name "$name" '.files[] | select(.name == $name) | .sha256' "$manifest")" ]
           done
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: See whether this version is up already
+        id: up
+        run: |
+          set -eu
+          up=$(curl -fsSL --max-time 30 "https://files.ruxn.com/p/$PROJECT/guesthouse-windows-driver-latest.json" | jq -r '.version // empty' || true)
+          if [ "$up" = "$VERSION" ]; then echo "up=true" >> "$GITHUB_OUTPUT"; else echo "up=false" >> "$GITHUB_OUTPUT"; fi
       - name: Build the manifest signer
         run: cargo build --locked --release -p guesthouse-update-check --example release_key
       - name: Sign the manifest with the release key
         env:
           GUESTHOUSE_RELEASE_KEY: ${{ secrets.GUESTHOUSE_RELEASE_KEY }}
+          UP: ${{ steps.up.outputs.up }}
         run: |
           set -eu
           if [ -z "$GUESTHOUSE_RELEASE_KEY" ]; then
             echo "::error::GUESTHOUSE_RELEASE_KEY holds no key, and the Mac app takes no manifest without the release key's signature."
             exit 1
           fi
-          target/release/examples/release_key sign-driver package/guesthouse-windows-driver-latest.json
+          if [ "$UP" = true ]; then
+            scripts/driver-manifest-resign.sh "$PROJECT" guesthouse-windows-driver-latest.json "$VERSION" \
+              target/release/examples/release_key resign
+          else
+            target/release/examples/release_key sign-driver package/guesthouse-windows-driver-latest.json
+          fi
       - name: Publish the files once, then the manifest
         working-directory: package
+        env:
+          UP: ${{ steps.up.outputs.up }}
         run: |
           set -eu
           manifest=guesthouse-windows-driver-latest.json
-          version=$(jq -r .version "$manifest")
-          up=$(curl -fsSL --max-time 30 "https://files.ruxn.com/p/$PROJECT/$manifest" | jq -r '.version // empty' || true)
-          if [ "$up" = "$version" ]; then
+          version=$VERSION
+          if [ "$UP" = true ]; then
             echo "$version is the version up already. A published file never changes, so change DriverVer in the INF for a new package."
+            if [ -f "../resign/$manifest" ]; then
+              ../scripts/files-publish.sh --replace "$PROJECT" "../resign/$manifest"
+              echo "Put up $version's manifest, signed now, in place of the unsigned one."
+            fi
             exit 0
           fi
           mapfile -t names < <(jq -r '.files[].name' "$manifest")
