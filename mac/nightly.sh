@@ -396,7 +396,16 @@ ln -s /Applications "$work/dmg/Applications"
 cp "$app/Contents/Resources/NOTICE.txt" "$work/dmg/SOURCE.txt"
 dmg=$out/$name.dmg
 rm -f "$dmg"
-hdiutil create -quiet -volname "Guesthouse nightly" -srcfolder "$work/dmg" -ov -format UDZO -fs HFS+ "$dmg"
+# hdiutil now and then fails with "Resource busy" on a hosted Mac while the system still looks at
+# the folder, and said nothing when it did (-quiet). So: three tries, and its own words on a failure.
+tries=0
+until hdiutil create -volname "Guesthouse nightly" -srcfolder "$work/dmg" -ov -format UDZO -fs HFS+ "$dmg" \
+    >"$work/hdiutil.log" 2>&1; do
+    tries=$((tries + 1))
+    say "hdiutil create failed (try $tries): $(tr '\n' ' ' <"$work/hdiutil.log")"
+    [ "$tries" -lt 3 ] || { echo "nightly.sh: the disk image could not be made" >&2; exit 1; }
+    sleep 10
+done
 if [ "$identity" = - ]; then
     codesign --force --timestamp=none -s - "$dmg"
 elif [ -n "$kc_args" ]; then
