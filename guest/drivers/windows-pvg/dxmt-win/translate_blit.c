@@ -10,6 +10,31 @@
 #include "translate_internal.h"
 #include "pvg_wire_more.h"
 
+/*
+ * The texture a copy with a blit option reads or writes: a
+ * depth-and-stencil texture is two on the device (wm_resources.c), so
+ * depth only is the texture itself and stencil only its stencil texture
+ * (harness scenes depth-in-out and stencil-in-out). 0 with the reason
+ * given when there is no such texture.
+ */
+static uint32_t plane(struct pvgx_encoder *encoder, const struct pvgx_info *info, unsigned options,
+		      unsigned *level, unsigned *slice)
+{
+	switch (options) {
+	case WMTBlitOptionNone:
+	case WMTBlitOptionDepthFromDepthStencil:
+		return pvgx_texture_at(info, level, slice);
+	case WMTBlitOptionStencilFromDepthStencil:
+		if (info->stencil && !info->base)
+			return info->stencil;
+		pvgx_fail(encoder, "a stencil copy of a texture with no stencil texture of its own", options);
+		return 0;
+	default:
+		pvgx_fail(encoder, "a copy with blit options", options);
+		return 0;
+	}
+}
+
 void pvgx_blit_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base *cmd)
 {
 	struct pvgx_info info;
@@ -23,7 +48,7 @@ void pvgx_blit_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base *
 			const struct wmtcmd_blit_copy_from_texture_to_buffer *c = (const void *)cmd;
 			uint64_t origin[3] = { c->origin.x, c->origin.y, c->origin.z };
 			uint64_t size[3] = { c->size.width, c->size.height, c->size.depth };
-			unsigned level = c->level, slice = c->slice;
+			unsigned level = c->level, slice = c->slice, options = 0;
 			uint32_t buffer, number;
 			uint64_t base;
 
@@ -31,21 +56,20 @@ void pvgx_blit_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base *
 				const struct wmtcmd_blit_copy_from_texture_to_buffer_withblitoption *o =
 					(const void *)cmd;
 
-				if (o->options) {
-					pvgx_fail(encoder, "a copy with blit options", o->options);
-					break;
-				}
+				options = o->options;
 				level = o->level;
 			}
 			if (!pvgx_look(encoder, c->src, PVGX_TEXTURE, &info) || pvgx_level_missing(encoder, &info, level))
 				break;
 			buffer = pvgx_buffer_number(encoder, c->dst, &base);
-			if (!buffer)
+			number = buffer ? plane(encoder, &info, options, &level, &slice) : 0;
+			if (!number)
 				break;
 			pvgx_use(encoder->resources, pvgx_listed(&info), 0);
+			if (number == info.stencil)
+				pvgx_use(encoder->resources, number, 0);
 			pvgx_use(encoder->resources, buffer, PVGX_RESOURCE_WRITTEN);
 			/* pvgtri and pvgcube: the copy into the read-back buffer. */
-			number = pvgx_texture_at(&info, &level, &slice);
 			pvg_wire_copy_texture_to_buffer(encoder->wire, number, slice, level, origin, size,
 							buffer, base + c->offset, c->bytes_per_row, c->bytes_per_image);
 			encoder->commands++;
@@ -88,19 +112,32 @@ void pvgx_blit_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base *
 			encoder->commands++;
 			break;
 		}
-		case WMTBlitCommandCopyFromBufferToTexture: {
+		case WMTBlitCommandCopyFromBufferToTexture:
+		case WMTBlitCommandCopyFromBufferToTextureWithBlitOption: {
 			const struct wmtcmd_blit_copy_from_buffer_to_texture *c = (const void *)cmd;
 			uint64_t origin[3] = { c->origin.x, c->origin.y, c->origin.z };
 			uint64_t size[3] = { c->size.width, c->size.height, c->size.depth };
 			uint64_t base;
 			uint32_t buffer = pvgx_buffer_number(encoder, c->src, &base), number;
-			unsigned level = c->level, slice = c->slice;
+			unsigned level = c->level, slice = c->slice, options = 0;
 
+			if (cmd->type == WMTBlitCommandCopyFromBufferToTextureWithBlitOption) {
+				const struct wmtcmd_blit_copy_from_buffer_to_texture_withblitoption *o =
+					(const void *)cmd;
+
+				/* The same layout, the level's word halved for the options. */
+				options = o->options;
+				level = o->level;
+			}
 			if (!buffer || !pvgx_look(encoder, c->dst, PVGX_TEXTURE, &info) ||
 			    pvgx_level_missing(encoder, &info, level))
 				break;
+			number = plane(encoder, &info, options, &level, &slice);
+			if (!number)
+				break;
 			pvgx_use(encoder->resources, pvgx_listed(&info), PVGX_RESOURCE_WRITTEN);
-			number = pvgx_texture_at(&info, &level, &slice);
+			if (number == info.stencil)
+				pvgx_use(encoder->resources, number, PVGX_RESOURCE_WRITTEN);
 			pvg_wire_copy_buffer_to_texture(encoder->wire, buffer, base + c->src_offset, c->bytes_per_row,
 							c->bytes_per_image, size, number, slice, level, origin);
 			encoder->commands++;

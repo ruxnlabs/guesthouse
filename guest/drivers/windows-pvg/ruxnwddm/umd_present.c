@@ -217,6 +217,31 @@ static HRESULT APIENTRY gamma_caps(DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS *args)
 	return S_OK;
 }
 
+// No overlays: the display has its primary plane alone. MaxPlanes counts
+// the primary ("including the DWM's primary", dxgiddi.h), so one plane in
+// one group, plain RGB, neither stretched nor shrunk. A zero here (the
+// stub's answer until 0.3.67) says the display has no plane at all.
+static HRESULT APIENTRY overlay_caps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS *args)
+{
+	args->MultiplaneOverlayCaps.MaxPlanes = 1;
+	args->MultiplaneOverlayCaps.NumCapabilityGroups = 1;
+	return S_OK;
+}
+
+static HRESULT APIENTRY overlay_group_caps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS *args)
+{
+	DXGI_DDI_MULTIPLANE_OVERLAY_GROUP_CAPS *c = &args->MultiplaneOverlayGroupCaps;
+
+	if (args->GroupIndex != 0)
+		return E_INVALIDARG;
+	umd_zero(c, sizeof(*c));
+	c->NumPlanes = 1;
+	c->MaxStretchFactor = 1.0f;
+	c->MaxShrinkFactor = 1.0f;
+	c->OverlayCaps = DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_RGB;
+	return S_OK;
+}
+
 // The first entries of every DXGI tier are the same; later tiers only add.
 void umd_fill_dxgi(void *table, SIZE_T bytes)
 {
@@ -233,6 +258,11 @@ void umd_fill_dxgi(void *table, SIZE_T bytes)
 	// Present1 came with DXGI 1.3, at the same place in every later tier.
 	if (bytes >= RTL_SIZEOF_THROUGH_FIELD(DXGI1_3_DDI_BASE_FUNCTIONS, pfnPresent1))
 		((DXGI1_3_DDI_BASE_FUNCTIONS *)table)->pfnPresent1 = present1;
+	// The overlay entries came with DXGI 1.2 and 1.3, at the same places after.
+	if (bytes >= RTL_SIZEOF_THROUGH_FIELD(DXGI1_3_DDI_BASE_FUNCTIONS, pfnGetMultiplaneOverlayGroupCaps)) {
+		((DXGI1_3_DDI_BASE_FUNCTIONS *)table)->pfnGetMultiplaneOverlayCaps = overlay_caps;
+		((DXGI1_3_DDI_BASE_FUNCTIONS *)table)->pfnGetMultiplaneOverlayGroupCaps = overlay_group_caps;
+	}
 }
 
 // One kernel context for the device, on the one engine, made the way the

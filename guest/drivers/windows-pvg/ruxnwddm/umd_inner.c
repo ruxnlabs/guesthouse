@@ -254,11 +254,27 @@ BOOL umd_inner_work_lost(UMD_DEVICE *dev)
 	return TRUE;
 }
 
+// What the runtime may be told of a failed create or map. It takes only
+// E_OUTOFMEMORY, D3DDDIERR_DEVICEREMOVED and DXGI_DDI_ERR_UNSUPPORTED (and
+// for a map DXGI_DDI_ERR_WASSTILLDRAWING); "the Direct3D runtime will
+// determine that any other errors are critical" (CreateResource's DDI
+// page) and removes the device. DXMT's E_INVALIDARG or E_FAIL for a create
+// it does not carry removed the device of every Wine test that met one
+// (rn120), so they are said as out of memory: the call fails, the device
+// stays.
+HRESULT umd_runtime_error(HRESULT hr)
+{
+	if (hr == E_OUTOFMEMORY || hr == D3DDDIERR_DEVICEREMOVED || hr == DXGI_DDI_ERR_UNSUPPORTED ||
+	    hr == DXGI_DDI_ERR_WASSTILLDRAWING)
+		return hr;
+	return E_OUTOFMEMORY;
+}
+
 // A call that returns nothing reports its failure through the runtime.
 void umd_error(UMD_DEVICE *dev, HRESULT hr, const char *what)
 {
 	umd_log(what, (ULONG)hr);
 	umd_note(dev, UMD_NOTE_FAILED, (unsigned int)hr);
 	if (dev->core && dev->core->pfnSetErrorCb)
-		dev->core->pfnSetErrorCb(dev->core_layer, hr);
+		dev->core->pfnSetErrorCb(dev->core_layer, umd_runtime_error(hr));
 }

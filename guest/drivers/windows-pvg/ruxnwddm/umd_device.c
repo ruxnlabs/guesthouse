@@ -148,7 +148,19 @@ static void APIENTRY destroy_device(D3D10DDI_HDEVICE h)
 		(f)->pfnDispatch = (void *)count_draw;			\
 		(f)->pfnClearRenderTargetView = (void *)count_draw;	\
 		(f)->pfnClearView = (void *)count_draw;			\
+		FILL_CAPTURE(f);					\
 	} while (0)
+
+#ifdef RUXN_LAB_LOG
+#define FILL_CAPTURE(f)							\
+	do {								\
+		(f)->pfnCreateVertexShader = (void *)umd_capture_vertex; \
+		(f)->pfnCreateGeometryShader = (void *)umd_capture_geometry; \
+		(f)->pfnCreatePixelShader = (void *)umd_capture_pixel;	\
+	} while (0)
+#else
+#define FILL_CAPTURE(f) do { } while (0)
+#endif
 
 // Every entry a stub that does nothing first (umd_stubs.c): the tables
 // are nothing but function pointers.

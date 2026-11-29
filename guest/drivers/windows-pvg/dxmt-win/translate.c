@@ -309,6 +309,21 @@ static void set_buffer_offset(struct pvgx_encoder *encoder, bool fragment, uint6
 	encoder->commands++;
 }
 
+/*
+ * A draw needs a render pipeline of ours set in its encoder. DXMT leaves
+ * the pipeline out when its creation was refused (no fragment function, a
+ * depth-only pass), and a draw sent with none made the device refuse the
+ * whole command buffer (rn121: refused-PID-N.bin with a draw and no command
+ * 116). Such a draw is dropped, said once; the rest of the buffer goes.
+ */
+static bool has_pipeline(struct pvgx_encoder *encoder)
+{
+	if (encoder->pipeline.kind == PVGX_RENDER_PIPELINE)
+		return true;
+	pvgx_drop(encoder, "a draw with no render pipeline of ours (its creation was refused)");
+	return false;
+}
+
 void pvgx_render_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base *cmd)
 {
 	struct pvgx_info info;
@@ -567,6 +582,8 @@ void pvgx_render_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base
 		case WMTRenderCommandDraw: {
 			const struct wmtcmd_render_draw *c = (const void *)cmd;
 
+			if (!has_pipeline(encoder))
+				break;
 			if (c->base_instance) {
 				pvgx_fail(encoder, "a draw with a base instance", (unsigned)c->base_instance);
 				break;
@@ -585,6 +602,8 @@ void pvgx_render_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base
 			uint32_t number;
 			uint64_t base;
 
+			if (!has_pipeline(encoder))
+				break;
 			if (c->instance_count != 1 || c->base_instance || c->base_vertex) {
 				number = pvgx_buffer_number(encoder, c->index_buffer, &base);
 				if (number)

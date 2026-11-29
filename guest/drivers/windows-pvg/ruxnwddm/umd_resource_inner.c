@@ -370,7 +370,7 @@ static void APIENTRY map(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub, 
 	if (FAILED(hr)) {
 		if (hr != DXGI_ERROR_WAS_STILL_DRAWING)
 			umd_log("Map failed", (ULONG)hr);
-		dev->core->pfnSetErrorCb(dev->core_layer, hr);
+		dev->core->pfnSetErrorCb(dev->core_layer, umd_runtime_error(hr));
 		return;
 	}
 	mapped->pData = m.pData;

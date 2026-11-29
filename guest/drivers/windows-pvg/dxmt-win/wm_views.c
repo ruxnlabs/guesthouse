@@ -96,7 +96,7 @@ static bool view_is_held(uint32_t base_type, uint32_t type, uint32_t slices)
 // A view of some levels and slices of a texture of ours, as a texture of
 // `type`. Under winemetal's lock; deleted when its last reference goes.
 static obj_handle_t range_view(const struct object *t, uint32_t format, uint32_t type, uint16_t first, uint16_t levels,
-			       uint16_t first_slice, uint16_t slices, uint64_t *out_id)
+			       uint16_t first_slice, uint16_t slices, const uint8_t *swizzle, uint64_t *out_id)
 {
 	UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
 	const struct WMTTextureInfo *base_info = &t->u.texture.info;
@@ -107,7 +107,7 @@ static obj_handle_t range_view(const struct object *t, uint32_t format, uint32_t
 
 	length = pvg_wire_texture_view_range(description, sizeof(description), number, base,
 					     wm_depth_format(format), type, first, levels, first_slice,
-					     slices, NULL);
+					     slices, swizzle);
 	if (!number || !length ||
 	    !wm_create_bare_object(number, RUXNPVG_OBJECT_TEXTURE_VIEW, 0, description, (ULONG)length))
 		return 0;
@@ -187,12 +187,29 @@ obj_handle_t MTLTexture_newTextureView(obj_handle_t texture, enum WMTPixelFormat
 		note_once("a depth view with the R001 swizzle: the depth texture itself");
 	}
 	uint16_t device_levels = t && t->u.texture.device_levels ? t->u.texture.device_levels : level_count;
+	// BGRX and the like: DXMT's format with "alpha is one" (an SRV of
+	// B8G8R8X8) is the texture's own format read with alpha one, a view
+	// with that swizzle (operation 27; harness scene bgrx-view).
+	static const uint8_t alpha_one[4] = { WMTTextureSwizzleRed, WMTTextureSwizzleGreen, WMTTextureSwizzleBlue,
+					      WMTTextureSwizzleOne };
+	const uint8_t *swizzle_bytes = NULL;
 
-	if (t && format == t->u.texture.info.pixel_format && texture_type == t->u.texture.info.type &&
+	if (t && (format & ~(enum WMTPixelFormat)0xfff) == WMTPixelFormatAlphaIsOne && swizzle_is_identity(swizzle) &&
+	    !t->u.texture.surface) {
+		format &= 0xfff;
+		swizzle_bytes = alpha_one;
+		note_once("a view with alpha one (BGRX): a view with that swizzle");
+	}
+
+	if (t && !swizzle_bytes && format == t->u.texture.info.pixel_format && texture_type == t->u.texture.info.type &&
 	    level_start == 0 && level_count == t->u.texture.info.mipmap_level_count && slice_start == 0 &&
 	    slice_count == slices_of(&t->u.texture.info) && swizzle_is_identity(swizzle)) {
 		h = same_texture(texture, t, out_gpu_resource_id);
-	} else if (t && !t->u.texture.view && !t->u.texture.surface &&
+	} else if (t && !t->u.texture.view &&
+		   // A texture over a surface (a swap chain's buffer) only as its
+		   // sRGB twin: harness scenes surface-rgba-srgb and -plain, an
+		   // RGBA8 surface texture's RGBA8 sRGB view as a pass's target.
+		   (!t->u.texture.surface || srgb_pair(t->u.texture.info.pixel_format, format)) &&
 		   format_viewable(t->u.texture.info.pixel_format, format) &&
 		   (format == t->u.texture.info.pixel_format || (t->u.texture.info.usage & WMTTextureUsagePixelFormatView) ||
 		    srgb_pair(t->u.texture.info.pixel_format, format)) &&
@@ -204,7 +221,7 @@ obj_handle_t MTLTexture_newTextureView(obj_handle_t texture, enum WMTPixelFormat
 		if (level_start + level_count > device_levels)
 			level_count = device_levels - level_start;
 		h = range_view(t, format, texture_type, level_start, level_count, slice_start, slice_count,
-			       out_gpu_resource_id);
+			       swizzle_bytes, out_gpu_resource_id);
 	}
 	if (!h)
 		pvg_log("FAILED: newTextureView of type %u format %u: format %u type %u levels %u+%u slices %u+%u "

@@ -372,6 +372,8 @@ obj_handle_t MTLDevice_newTexture(obj_handle_t dev, struct WMTTextureInfo *info)
 // it; command 67 lists that object, never the texture, and its resource id
 // comes from naming it with the object listed (wm_place). It is deleted
 // when its last reference goes (wm_objects.c).
+#define TEXTURE_OVER_BUFFER_ALIGN 16u
+
 obj_handle_t MTLBuffer_newTexture(obj_handle_t buffer, struct WMTTextureInfo *info, uint64_t offset,
 				  uint64_t bytes_per_row)
 {
@@ -386,6 +388,17 @@ obj_handle_t MTLBuffer_newTexture(obj_handle_t buffer, struct WMTTextureInfo *in
 	CALLED();
 	EnterCriticalSection(&lock);
 	b = get(buffer, K_BUFFER);
+	// The device takes a texture over a buffer only from a start that is a
+	// multiple of 16 bytes into the buffer's object: at 4 the helper said
+	// "Failed to get texture" and refused the command buffer that read it
+	// (harness scenes texel-buffer-offset4, -offset16). Such a view is
+	// refused here, so its create fails instead of the work that uses it.
+	if (b && (b->u.buffer.memory.offset + offset) % TEXTURE_OVER_BUFFER_ALIGN) {
+		pvg_log("FAILED: newTexture over buffer %llu at %llu bytes into its object, not a multiple of %u",
+			(unsigned long long)buffer, (unsigned long long)(b->u.buffer.memory.offset + offset),
+			TEXTURE_OVER_BUFFER_ALIGN);
+		b = NULL;
+	}
 	if (b) {
 		chunk = b->u.buffer.number;
 		pvg_wire_texture_init(&texture);
@@ -425,6 +438,12 @@ obj_handle_t MTLBuffer_newTexture(obj_handle_t buffer, struct WMTTextureInfo *in
 			(unsigned long long)buffer, (unsigned)info->pixel_format, info->width, info->height,
 			(unsigned)info->type, (unsigned long long)offset, (unsigned long long)bytes_per_row);
 	else
-		note_once("a texture over a buffer: kind 8, operation 9");
+		// Each one said (lab log), to read a refused submit against its
+		// format, offset and rows (rn121: typed buffer views refused).
+		pvg_log("texture %u over buffer object %u: format %u, %ux%u, type %u, offset %llu (%llu into the "
+			"object), %llu bytes a row", number, chunk, (unsigned)info->pixel_format, info->width,
+			info->height, (unsigned)info->type, (unsigned long long)offset,
+			(unsigned long long)(objects[buffer].u.buffer.memory.offset + offset),
+			(unsigned long long)bytes_per_row);
 	return h;
 }

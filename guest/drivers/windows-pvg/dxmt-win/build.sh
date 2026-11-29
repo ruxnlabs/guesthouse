@@ -37,6 +37,8 @@ wire=${WIRE:-$src/../wire}
 # has always built.
 standin=${RUXN_STANDIN:-1}
 checks=${CHECKS:-1}
+lab_log_flag=
+if [ "${RUXN_LAB_LOG:-0}" = 1 ]; then lab_log_flag=-DRUXN_LAB_LOG; fi
 out=$root/build/dxmt-win
 mingw=$root/.tools/llvm-mingw/bin
 cc=$mingw/aarch64-w64-mingw32-clang
@@ -147,7 +149,7 @@ include="-I$src -I$src/../ruxnwddm -I$out/gen -I$out/pinned -I$out/src/src/winem
 for file in "$src/winemetal_pvg.c" "$src/wm_objects.c" "$src/wm_resources.c" "$src/wm_views.c" "$src/wm_pipelines.c" "$src/wm_commands.c" "$src/wm_memory.c" "$src/wm_helpers.c" "$src/translate.c" "$src/translate_blit.c" "$src/pvg_kmt.c" "$src/wm_shader.c" "$src/wm_surface.c" "$src/wm_place.c" "$src/wm_refused.c" "$src/pvg_wire_more.c" "$out/gen/stubs.c" \
 		"$out/pinned/pvg_wire.c"; do
 	# shellcheck disable=SC2086
-	"$cc" -O2 -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter $standin_flag $include -c "$file" \
+	"$cc" -O2 -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter $standin_flag $lab_log_flag $include -c "$file" \
 		-o "$out/obj/$(basename "$file" .c).o"
 done
 # airconv, with its SM50* functions renamed airconv_SM50* so that
@@ -194,7 +196,8 @@ PATH=$mingw:$PATH ninja -C "$out/meson" src/d3d11/ruxnd3d11.dll src/dxgi/ruxndxg
 	-ldxgi -ld3d11 -ldxguid
 "$cc" -O2 -Wall -Wextra -Werror -mconsole "$src/spin.c" -o "$out/obj/spin.exe" -ldxgi -ld3d11 -ldxguid -luser32
 "$cc" -O2 -Wall -Wextra -Werror -I"$src/../ruxnwddm" -c "$src/pvg_kmt.c" -o "$out/obj/memgrow_kmt.o"
-"${cc}++" -O2 -Wall -Wextra -Werror -mconsole -I"$src/../ruxnwddm" "$src/memgrow.cpp" "$out/obj/memgrow_kmt.o" \
+# shellcheck disable=SC2086
+"${cc}++" -O2 -Wall -Wextra -Werror $lab_log_flag -mconsole -I"$src/../ruxnwddm" "$src/memgrow.cpp" "$out/obj/memgrow_kmt.o" \
 	-o "$out/obj/memgrow.exe" -ld3d11 -ldxguid
 "${cc}++" -O2 -Wall -Wextra -Werror -mconsole "$src/videoprobe.cpp" -o "$out/obj/videoprobe.exe" -ld3d11 -ldxguid
 "${cc}++" -O2 -Wall -Wextra -Werror -mconsole "$src/outprobe.cpp" -o "$out/obj/outprobe.exe" -ldxgi -ld3d11 -ldxguid -luser32

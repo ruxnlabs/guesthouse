@@ -13,6 +13,7 @@
 //     (kind 2 or 11), of a type view_held allows, the base's format: the base at 12,
 //     format at 16, type at 18, first level, levels, first slice and slices
 //     from 20, 64 bits each (wire library, held by the helper in view-level).
+//   operation 27, 56 bytes: operation 8 with a swizzle of four bytes after it.
 //   operation 9, 64 bytes: a texture over a buffer (kind 1): the buffer's
 //     number at 12, the offset at 16 and the bytes a row at 24, 64 bits
 //     each, the texture descriptor at 32 (held by the helper in scene
@@ -30,6 +31,13 @@
 #define RANGE_FIRST_SLICE	36
 #define RANGE_SLICES		44
 #define OP_OVER_BUFFER		9
+// Operation 27: operation 8 and four bytes more, the view's red, green,
+// blue and alpha each one of Metal's swizzles (0 zero, 1 one, 2 to 5 the
+// channels); held by the helper in 3d-view-swizzle and bgrx-view.
+#define OP_SWIZZLE		27
+#define OP_SWIZZLE_BYTES	56
+#define SWIZZLE_AT		52
+#define MOST_SWIZZLE		5
 #define OP_OVER_BUFFER_BYTES	64
 #define OVER_BUFFER_BASE	12
 #define OVER_BUFFER_OFFSET	16
@@ -266,6 +274,16 @@ NTSTATUS pvg_view_check(struct pvg_task *task, const struct pvg_object *self, UL
 		if (size != OP_RANGE_BYTES)
 			return E_INVAL;
 		return check_range(task, self, tail);
+	case OP_SWIZZLE: {
+		ULONG i;
+
+		if (size != OP_SWIZZLE_BYTES)
+			return E_INVAL;
+		for (i = 0; i < 4; i++)
+			if (tail[SWIZZLE_AT + i] > MOST_SWIZZLE)
+				return E_INVAL;
+		return check_range(task, self, tail);
+	}
 	case OP_OVER_BUFFER:
 		if (size != OP_OVER_BUFFER_BYTES)
 			return E_INVAL;

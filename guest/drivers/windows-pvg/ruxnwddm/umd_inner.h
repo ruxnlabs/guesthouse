@@ -85,6 +85,7 @@ BOOL umd_inner_surface_next(UINT width, UINT height);
 ULONG64 umd_inner_surface_token(void);
 void umd_lock(UMD_DEVICE *dev);
 void umd_unlock(UMD_DEVICE *dev);
+HRESULT umd_runtime_error(HRESULT hr);
 void umd_error(UMD_DEVICE *dev, HRESULT hr, const char *what);
 
 // umd_resource_inner.c

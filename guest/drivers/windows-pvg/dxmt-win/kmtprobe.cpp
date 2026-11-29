@@ -6,7 +6,8 @@
 // swap-chain creation, runs rn99 to rn101). One line a fact, then
 // "kmtprobe: done". The graphics kernel's calls are reached through
 // gdi32's exports by name. Built against the SDK's d3dkmthk.h.
-// Usage: kmtprobe [nofull]   (nofull: no SetFullscreenState)
+// Usage: kmtprobe [nofull|warp]   (nofull: no SetFullscreenState; warp: the
+// swap chains on a WARP device, Microsoft's software adapter, as a control)
 
 #include <windows.h>
 #include <winternl.h>
@@ -316,6 +317,10 @@ static void fullscreen(IDXGISwapChain *chain, ID3D11Device *device, const char *
 	chain->GetFullscreenState(&on, NULL);
 	printf("%s: SetFullscreenState(TRUE) 0x%08lx, now %d\n", what, hr, on);
 	if (SUCCEEDED(hr)) {
+		// DXGI asks for ResizeBuffers after a switch to full screen; a flip
+		// model chain refuses to present without it (rn108, rn109: 0x887a0001).
+		printf("%s: ResizeBuffers after the switch 0x%08lx\n", what,
+		       chain->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, 0));
 		ID3D11Texture2D *back;
 		if (SUCCEEDED(chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&back))) {
 			ID3D11RenderTargetView *rtv;
@@ -335,7 +340,7 @@ static void fullscreen(IDXGISwapChain *chain, ID3D11Device *device, const char *
 	}
 }
 
-static void dxgi_part(bool full)
+static void dxgi_part(bool full, bool warp)
 {
 	IDXGIFactory2 *factory;
 	if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory2), (void **)&factory))) {
@@ -361,11 +366,29 @@ static void dxgi_part(bool full)
 			adapter->Release();
 	}
 	ID3D11Device *device = NULL;
-	HRESULT hr = D3D11CreateDevice(ours, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &device,
-				       NULL, NULL);
-	printf("D3D11CreateDevice on adapter 0: 0x%08lx\n", hr);
+	HRESULT hr = warp ? D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, 0, NULL, 0, D3D11_SDK_VERSION,
+					      &device, NULL, NULL)
+			  : D3D11CreateDevice(ours, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0, D3D11_SDK_VERSION,
+					      &device, NULL, NULL);
+	printf("D3D11CreateDevice on %s: 0x%08lx\n", warp ? "WARP" : "adapter 0", hr);
 	if (FAILED(hr))
 		return;
+	if (warp) {
+		// The swap chains come from the WARP device's own factory.
+		IDXGIDevice *dxgi_device;
+		IDXGIAdapter *warp_adapter;
+		IDXGIFactory2 *warp_factory;
+		if (SUCCEEDED(device->QueryInterface(__uuidof(IDXGIDevice), (void **)&dxgi_device))) {
+			if (SUCCEEDED(dxgi_device->GetAdapter(&warp_adapter))) {
+				if (SUCCEEDED(warp_adapter->GetParent(__uuidof(IDXGIFactory2), (void **)&warp_factory))) {
+					factory->Release();
+					factory = warp_factory;
+				}
+				warp_adapter->Release();
+			}
+			dxgi_device->Release();
+		}
+	}
 
 	DXGI_SWAP_CHAIN_DESC blt = {};
 	blt.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -408,12 +431,14 @@ static void dxgi_part(bool full)
 
 int main(int argc, char **argv)
 {
-	bool full = !(argc > 1 && !strcmp(argv[1], "nofull"));
+	bool warp = argc > 1 && !strcmp(argv[1], "warp");
+	bool full = !(argc > 1 && (!strcmp(argv[1], "nofull") || warp));
 
 	setvbuf(stdout, NULL, _IONBF, 0);
 	HWND window = make_window(100, 100);
-	kernel_part(window);
-	dxgi_part(full);
+	if (!warp)
+		kernel_part(window);
+	dxgi_part(full, warp);
 	printf("kmtprobe: done\n");
 	return 0;
 }

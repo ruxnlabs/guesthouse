@@ -60,12 +60,14 @@ static ULONG_PTR dxgi_slot_called(ULONG slot)
 
 #define DSTUB(n) static ULONG_PTR APIENTRY dxgi_stub_##n(void) { return dxgi_slot_called(n); }
 #define DSTUB8(n) DSTUB(n##0) DSTUB(n##1) DSTUB(n##2) DSTUB(n##3) DSTUB(n##4) DSTUB(n##5) DSTUB(n##6) DSTUB(n##7)
-DSTUB8(0) DSTUB8(1) DSTUB8(2) DSTUB8(3)
+// Slots 000 to 037 in octal (a leading 0), 32 in all: until 0.3.68 these
+// were written 0 to 37 without it, so slots 8 to 31 were logged as 10 to 37.
+DSTUB8(00) DSTUB8(01) DSTUB8(02) DSTUB8(03)
 
 #define DREF(n) (void *)dxgi_stub_##n,
 #define DREF8(n) DREF(n##0) DREF(n##1) DREF(n##2) DREF(n##3) DREF(n##4) DREF(n##5) DREF(n##6) DREF(n##7)
 
-static void *const dxgi_stubs[DXGI_SLOTS] = { DREF8(0) DREF8(1) DREF8(2) DREF8(3) };
+static void *const dxgi_stubs[DXGI_SLOTS] = { DREF8(00) DREF8(01) DREF8(02) DREF8(03) };
 
 void umd_fill_dxgi_stubs(void *table, SIZE_T bytes)
 {

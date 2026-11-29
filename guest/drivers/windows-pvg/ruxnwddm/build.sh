@@ -101,17 +101,24 @@ sign "$out/wddmtool-unsigned.exe" "$out/wddmtool.exe"
 
 # ruxnumd.dll, the user-mode driver of the full driver: the Direct3D DDI
 # headers live in the WDK's um folder. No C runtime, as for wddmtool.
+lab_log=
+umd_capture=
+if [ "${RUXN_LAB_LOG:-0}" = 1 ] && [ -f "$src/umd_capture.c" ]; then
+	lab_log=-DRUXN_LAB_LOG
+	umd_capture=umd_capture
+fi
 umd_objects=
+# shellcheck disable=SC2086
 for file in umd_adapter umd_device umd_format umd_resource umd_present umd_stubs umd_log umd_util \
-		umd_inner umd_resource_inner umd_view umd_state umd_shader umd_draw umd_compute umd_blt umd_dxbc umd_md5 \
+		$umd_capture umd_inner umd_resource_inner umd_view umd_state umd_shader umd_draw umd_compute umd_blt umd_dxbc umd_md5 \
 		umd_residency umd_video; do
 	# shellcheck disable=SC2086
-	clang $user -isystem "$wdk/Include/$version/um" -isystem "$wdk/Include/$version/shared" \
+	clang $user $lab_log -isystem "$wdk/Include/$version/um" -isystem "$wdk/Include/$version/shared" \
 		-c "$src/$file.c" -o "$out/$file.o"
 	umd_objects="$umd_objects $out/$file.o"
 	if [ "${ANALYZE:-0}" = 1 ]; then
 		# shellcheck disable=SC2086
-		clang $user -isystem "$wdk/Include/$version/um" -isystem "$wdk/Include/$version/shared" \
+		clang $user $lab_log -isystem "$wdk/Include/$version/um" -isystem "$wdk/Include/$version/shared" \
 			--analyze -Xanalyzer -analyzer-output=text "$src/$file.c" -o /dev/null
 	fi
 done
