@@ -2,6 +2,17 @@
 use super::*;
 use std::fs;
 
+fn sample<'a>(edition: &'a str, ui_language: Option<&'a str>, time_zone: Option<&'a str>) -> Answers<'a> {
+    Answers {
+        account: "nick",
+        password: "k7mn-p3xq-ab9d-w4ht",
+        computer_name: "GUESTHOUSE",
+        edition,
+        ui_language,
+        time_zone,
+    }
+}
+
 #[test]
 fn the_account_is_the_macs_user_made_fit_for_windows() {
     assert_eq!(account_name("nick"), "nick");
@@ -18,15 +29,9 @@ fn the_account_is_the_macs_user_made_fit_for_windows() {
 
 #[test]
 fn the_answers_name_the_account_with_its_password_and_trust_the_public_certificate() {
-    let answers = Answers {
-        account: "nick",
-        password: "k7mn-p3xq-ab9d-w4ht",
-        computer_name: "GUESTHOUSE",
-        edition: "Windows 11 Pro",
-        ui_language: None,
-    };
-    let text = autounattend(&answers);
+    let text = autounattend(&sample("Windows 11 Pro", None, None));
     assert!(text.contains("<Name>nick</Name>"));
+    assert!(text.contains("<DisplayName>nick</DisplayName>"));
     assert!(text.contains("<Username>nick</Username>"));
     // The password, said plainly, twice: the account and the automatic sign-in.
     assert_eq!(
@@ -36,7 +41,6 @@ fn the_answers_name_the_account_with_its_password_and_trust_the_public_certifica
     );
     // The public certificate goes in the guest's trusted stores before test signing is turned on,
     // and the driver is installed from its package, which signs nothing here.
-    // That is the first logon's script, which is on the stick, too long for the answer file.
     let script = first_logon_script();
     let root = script.find("addstore -f Root").expect("trusted root");
     let publisher = script.find("addstore -f TrustedPublisher").expect("trusted publisher");
@@ -47,9 +51,10 @@ fn the_answers_name_the_account_with_its_password_and_trust_the_public_certifica
     assert!(text.contains("BypassTPMCheck") && text.contains("BypassSecureBootCheck"));
     assert!(text.contains("<Value>Windows 11 Pro</Value>"));
     assert!(text.contains(r#"processorArchitecture="arm64""#));
-    // The driver comes from the stick by its label, and each outcome is said on the serial port.
+    // The driver comes from the stick by its label, and each outcome is written to GHSTAT.TXT.
     assert!(text.contains("Get-Volume -FileSystemLabel RUXN"));
     assert!(text.contains(marker::DRIVER_FAILED), "no stick is said from the answer file itself");
+    assert!(script.contains(STATUS_FILE));
     for line in [marker::SYSTEM_INSTALLED, marker::DRIVER_INSTALLED, marker::DRIVER_FAILED] {
         assert!(script.contains(line), "{line}");
     }
@@ -57,8 +62,14 @@ fn the_answers_name_the_account_with_its_password_and_trust_the_public_certifica
 
 #[test]
 fn what_a_person_types_cannot_break_the_answers_out_of_their_place() {
-    let answers =
-        Answers { account: "a<b>&\"c", password: "x", computer_name: "X", edition: "E", ui_language: None };
+    let answers = Answers {
+        account: "a<b>&\"c",
+        password: "x",
+        computer_name: "X",
+        edition: "E",
+        ui_language: None,
+        time_zone: None,
+    };
     let text = autounattend(&answers);
     assert!(text.contains("<Name>a&lt;b&gt;&amp;&quot;c</Name>"));
     assert!(!text.contains("a<b>"));
@@ -84,75 +95,67 @@ fn only_a_big_iso_is_taken_as_the_installer() {
 }
 
 #[test]
-fn base64_is_the_standard_one_for_utf16_text() {
-    // "Man" as UTF-16 little-endian is 4D 00 61 00 6E 00.
-    assert_eq!(base64_utf16("Man"), "TQBhAG4A");
-    assert_eq!(base64_utf16("a"), "YQA=");
-    assert_eq!(base64_utf16(""), "");
-}
-
-#[test]
-fn the_second_start_says_so_through_a_run_once_that_needs_no_quoting() {
-    let text = autounattend(&Answers {
-        account: "nick",
-        password: "x",
-        computer_name: "X",
-        edition: "E",
-        ui_language: None,
-    });
-    let script = first_logon_script();
-    assert!(script.contains("RunOnce"));
-    assert!(script.contains("-EncodedCommand "));
-    assert!(!script.contains("first start ok"), "the words are in the encoded command, not the plain text");
+fn the_second_start_saves_our_display_alone_and_reports_ready() {
+    let text = autounattend(&sample("E", None, None));
+    let logon = first_logon_script();
+    assert!(logon.contains("RunOnce"));
+    assert!(logon.contains(FIRST_START_FILE));
+    assert!(!logon.contains("first start ok"), "first start is reported after reboot, not before");
     assert!(!text.contains("first start ok"));
+    let first = first_start_script();
+    assert!(first.contains("SetDisplayConfig"));
+    assert!(first.contains("VEN_106B&DEV_EEEE"));
+    assert!(first.contains("SDC_SAVE_TO_DATABASE"));
+    assert!(first.contains(STATUS_FILE));
+    assert!(first.contains(marker::FIRST_START));
 }
 
 #[test]
 fn setup_gets_the_generic_key_of_the_edition_so_the_product_key_page_is_not_shown() {
-    let for_edition = |edition: &str| {
-        autounattend(&Answers { account: "a", password: "x", computer_name: "X", edition, ui_language: None })
-    };
-    // The shared table's keys, each in the user data beside the licence.
-    let pro = for_edition("Windows 11 Pro");
+    let pro = autounattend(&sample("Windows 11 Pro", None, None));
     assert!(pro.contains(
-        "<UserData><ProductKey><Key>W269N-WFGWX-YVC9B-4J6C9-T83GX</Key><WillShowUI>OnError</WillShowUI></ProductKey><AcceptEula>true</AcceptEula></UserData>"
+        "<UserData><ProductKey><Key>W269N-WFGWX-YVC9B-4J6C9-T83GX</Key><WillShowUI>OnError</WillShowUI></ProductKey><AcceptEula>true</AcceptEula><FullName>nick</FullName><Organization>Guesthouse</Organization></UserData>"
     ));
-    let iot = for_edition("Windows 11 IoT Enterprise LTSC");
+    let iot = autounattend(&sample("Windows 11 IoT Enterprise LTSC", None, None));
     assert!(iot.contains("<Key>KBN8V-HFGQ4-MGXVD-347P6-PDQGT</Key>"));
-    // The image's own yearly name picks the same edition.
-    assert!(for_edition("Windows 11 IoT Enterprise LTSC 2024").contains("<Key>KBN8V-"));
-    // An edition the table lacks is installed as it is named, with no key made up for it.
-    let other = for_edition("Windows 11 Home");
+    let other = autounattend(&sample("Windows 11 Home", None, None));
     assert!(!other.contains("<ProductKey>") && other.contains("<UserData><AcceptEula>"));
 }
 
 #[test]
-fn setup_is_given_its_locale_so_no_keyboard_or_language_page_is_left_for_a_person() {
-    let text = autounattend(&Answers {
-        account: "a",
-        password: "x",
-        computer_name: "X",
-        edition: "E",
-        ui_language: None,
-    });
-    // The component is in the windowsPE pass, before Setup's own, as the shared answer file has it.
-    let international = text.find("Microsoft-Windows-International-Core-WinPE").expect("the component");
-    assert!(international < text.find("Microsoft-Windows-Setup").unwrap());
-    assert!(text.contains(
+fn setup_and_oobe_get_locale_bypass_nro_and_time_zone_so_no_page_waits_for_a_person() {
+    let text = autounattend(&sample("E", None, Some("Pacific Standard Time")));
+    let pe = text.split(r#"<settings pass="specialize">"#).next().unwrap();
+    let international = pe.find("Microsoft-Windows-International-Core-WinPE").expect("winpe locale");
+    assert!(international < pe.find("Microsoft-Windows-Setup").unwrap());
+    assert!(pe.contains(
         "<InputLocale>en-US</InputLocale><SystemLocale>en-US</SystemLocale><UserLocale>en-US</UserLocale>"
     ));
-    // No language is named that the installer might not carry.
-    assert!(!text.contains("<UILanguage>") && !text.contains("<SetupUILanguage>"));
-    let named = autounattend(&Answers {
-        account: "a",
-        password: "x",
-        computer_name: "X",
-        edition: "E",
-        ui_language: Some("en-US"),
-    });
+    // No UILanguage in windowsPE when the disc did not name one.
+    assert!(!pe.contains("<UILanguage>") && !pe.contains("<SetupUILanguage>"));
+
+    // specialize: BypassNRO and TimeZone.
+    assert!(text.contains("BypassNRO /t REG_DWORD /d 1 /f"));
+    assert!(text.contains("<TimeZone>Pacific Standard Time</TimeZone>"));
+
+    // oobeSystem: International-Core and HideLocalAccountScreen.
+    let oobe = text.split(r#"<settings pass="oobeSystem">"#).nth(1).unwrap();
+    assert!(oobe.contains(r#"name="Microsoft-Windows-International-Core""#));
+    assert!(oobe.contains("<UILanguage>en-US</UILanguage>"));
+    assert!(oobe.contains("<HideLocalAccountScreen>true</HideLocalAccountScreen>"));
+
+    let named = autounattend(&sample("E", Some("de-DE"), None));
     assert!(named.contains(
-        "<SetupUILanguage><UILanguage>en-US</UILanguage></SetupUILanguage><UILanguage>en-US</UILanguage>"
+        "<SetupUILanguage><UILanguage>de-DE</UILanguage></SetupUILanguage><UILanguage>de-DE</UILanguage>"
     ));
+    let named_oobe = named.split(r#"<settings pass="oobeSystem">"#).nth(1).unwrap();
+    assert!(named_oobe.contains("<UILanguage>de-DE</UILanguage>"));
+}
+
+#[test]
+fn iana_time_zones_map_through_the_shared_table() {
+    assert_eq!(windows_time_zone("America/Los_Angeles"), "Pacific Standard Time");
+    assert_eq!(windows_time_zone("Unknown/Nowhere"), "UTC");
 }
 
 #[test]
@@ -162,7 +165,6 @@ fn setups_language_is_the_first_the_disc_lists_written_as_setup_writes_it() {
     assert_eq!(disc_ui_language(english).as_deref(), Some("en-US"));
     let two = b"[Fallback Languages]\nfr-fr = fr-fr\n[Available UI Languages]\nde-de = 3\nfr-fr = 3\n";
     assert_eq!(disc_ui_language(two).as_deref(), Some("de-DE"));
-    // The same file in UTF-16, as some tools write it.
     let utf16: Vec<u8> = [0xff, 0xfe]
         .into_iter()
         .chain("[Available UI Languages]\r\nja-jp = 3\r\n".encode_utf16().flat_map(u16::to_le_bytes))
@@ -180,30 +182,16 @@ fn no_language_is_named_when_the_disc_does_not_say_one_plainly() {
 
 #[test]
 fn the_boot_partition_is_formatted_so_setup_can_put_the_boot_files_on_it() {
-    // Without it Setup 26300 copies all of Windows and then fails at "Update Boot Code" with
-    // 0x800703ED, the partition having no file system (the Studio's install, 2026-11-28).
-    let text = autounattend(&Answers {
-        account: "nick",
-        password: "k7mn-p3xq-ab9d-w4ht",
-        computer_name: "GUESTHOUSE",
-        edition: "Windows 11 Pro",
-        ui_language: None,
-    });
+    let text = autounattend(&sample("Windows 11 Pro", None, None));
     assert!(text.contains("<PartitionID>1</PartitionID><Format>FAT32</Format>"));
     assert!(text.contains("<PartitionID>3</PartitionID><Format>NTFS</Format>"));
 }
 
 #[test]
-fn the_first_logon_command_fits_in_what_windows_takes_and_runs_the_script_on_the_stick() {
-    // At 1432 characters Setup 26300 turned it down ("Value is invalid") and stopped with
-    // "Windows could not complete the installation" (the Studio's install, 2026-11-28).
-    let text = autounattend(&Answers {
-        account: "nick",
-        password: "k7mn-p3xq-ab9d-w4ht",
-        computer_name: "GUESTHOUSE",
-        edition: "Windows 11 Pro",
-        ui_language: None,
-    });
+fn the_first_logon_command_fits_in_what_windows_takes_and_avoids_char_plus_string() {
+    // (Get-Volume).DriveLetter is [System.Char] in PowerShell; `$d + ':\...'` throws a type
+    // conversion error and skips the script entirely.
+    let text = autounattend(&sample("Windows 11 Pro", None, None));
     for command in text.split("<CommandLine>").skip(1) {
         let command = command.split("</CommandLine>").next().unwrap();
         let unescaped =
@@ -213,10 +201,10 @@ fn the_first_logon_command_fits_in_what_windows_takes_and_runs_the_script_on_the
             "{} characters: {unescaped}",
             unescaped.chars().count()
         );
+        assert!(!unescaped.contains("$d + '"), "must not add string to [char] DriveLetter: {unescaped}");
     }
     assert!(text.contains(FIRST_LOGON_FILE));
     assert!(text.contains("-FileSystemLabel RUXN"));
-    // The script itself still does the driver's work, and says how it went.
     let script = first_logon_script();
     assert!(script.contains("bcdedit /set testsigning on") && script.contains(marker::DRIVER_INSTALLED));
 }

@@ -12,9 +12,14 @@
 use super::driver;
 use guesthouse_account_core::common::{MOST_WINDOWS_NAME_CHARS, WINDOWS_RESERVED};
 use guesthouse_answers_core::linux_host::editions::edition_key;
+use guesthouse_answers_core::linux_host::zones;
 use guesthouse_answers_core::windows_host::escape;
-use guesthouse_basics::text::base64_encode;
 use std::path::{Path, PathBuf};
+
+mod scripts;
+pub use scripts::{
+    FIRST_LOGON_FILE, FIRST_START_FILE, STATUS_BYTES, STATUS_FILE, first_logon_script, first_start_script,
+};
 
 /// Microsoft's own page for the ARM installer, which the app opens for the person.
 pub const INSTALLER_PAGE: &str = "https://www.microsoft.com/software-download/windows11arm64";
@@ -87,6 +92,27 @@ pub struct Answers<'a> {
     /// The language Setup shows its own pages in and the system is installed in, when it is
     /// known to be on the installer (`en-US`). With none, the installer's own default stands.
     pub ui_language: Option<&'a str>,
+    /// The Windows time zone name (`Pacific Standard Time`), or `None` for UTC.
+    pub time_zone: Option<&'a str>,
+}
+
+/// Maps an IANA time zone name (`America/Los_Angeles`) to Windows' name through the shared table.
+pub fn windows_time_zone(iana: &str) -> &'static str {
+    zones::table()
+        .into_iter()
+        .find_map(|(zone, windows)| (zone == iana).then_some(windows))
+        .unwrap_or(zones::FALLBACK)
+}
+
+/// The Mac's current time zone as Windows names it, read from `/etc/localtime`, or UTC.
+pub fn host_time_zone() -> &'static str {
+    std::fs::read_link("/etc/localtime")
+        .ok()
+        .and_then(|target| {
+            let text = target.to_string_lossy();
+            text.split_once("zoneinfo/").map(|(_, iana)| windows_time_zone(iana))
+        })
+        .unwrap_or(zones::FALLBACK)
 }
 
 /// The file on a Windows installer disc that lists the languages its Setup carries.
@@ -150,6 +176,18 @@ fn international_core(ui_language: Option<&str>) -> String {
     )
 }
 
+/// The component that settles OOBE's country, region and keyboard pages, matching the Linux and
+/// Windows hosts' answer files.
+fn oobe_international_core(ui_language: Option<&str>) -> String {
+    let locale = escape(ui_language.unwrap_or(LOCALE));
+    format!(
+        r#"<component name="Microsoft-Windows-International-Core" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <InputLocale>{locale}</InputLocale><SystemLocale>{locale}</SystemLocale><UILanguage>{locale}</UILanguage><UserLocale>{locale}</UserLocale>
+    </component>
+    "#
+    )
+}
+
 /// Setup's `<ProductKey>`: the generic key Microsoft publishes for the edition, from the shared
 /// table (`edition_key`). It only tells Setup which edition to install, so the product key page
 /// is not shown; Windows stays unactivated. An edition the table does not have gets none.
@@ -159,69 +197,16 @@ fn product_key(edition: &str) -> String {
     })
 }
 
-fn say(text: &str) -> String {
-    format!(
-        "$p = New-Object System.IO.Ports.SerialPort COM1,115200; $p.Open(); $p.WriteLine('{text}'); $p.Close()"
-    )
-}
-
-/// Standard base64 of the text as UTF-16, for PowerShell's `-EncodedCommand`, so no quoting reaches
-/// the command line.
-fn base64_utf16(text: &str) -> String {
-    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    base64_encode(&bytes)
-}
-
-/// The first logon's script, on the stick beside the driver's files. Windows takes at most 1024
-/// characters in a first logon command, and the script is longer: put in the command whole, it
-/// made Setup 26300 stop with "Windows could not complete the installation".
-pub const FIRST_LOGON_FILE: &str = "guesthouse-first-logon.ps1";
-
 /// The most Windows takes in one of the answer file's command lines.
 pub const MOST_COMMAND_CHARS: usize = 1024;
-
-/// What the first logon runs: test signing, the driver from the stick, and what happened said on
-/// the serial port. A reboot follows, which is the first start under the driver.
-pub fn first_logon_script() -> String {
-    format!(
-        "{installed}; \
-         $d = (Get-Volume -FileSystemLabel {label}).DriveLetter; \
-         if (-not $d) {{ {no_stick}; exit 1 }}; \
-         certutil -addstore -f Root \"${{d}}:\\{cer}\"; \
-         certutil -addstore -f TrustedPublisher \"${{d}}:\\{cer}\"; \
-         bcdedit /set testsigning on; \
-         & powershell -NoProfile -ExecutionPolicy Bypass -File \"${{d}}:\\{script}\"; \
-         if ($LASTEXITCODE -eq 0) {{ {ok} }} else {{ $c = '{{0:x8}}' -f $LASTEXITCODE; $p = New-Object System.IO.Ports.SerialPort COM1,115200; $p.Open(); $p.WriteLine('{failed} 0x' + $c); $p.Close() }}; \
-         Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce' -Name GuesthouseFirstStart -Value 'powershell -NoProfile -EncodedCommand {first}'; \
-         shutdown /r /t 5",
-        installed = say(marker::SYSTEM_INSTALLED),
-        label = STICK_LABEL,
-        cer = driver::CERTIFICATE,
-        script = driver::SCRIPT,
-        no_stick = say(&format!("{} 0xstick", marker::DRIVER_FAILED)),
-        ok = say(marker::DRIVER_INSTALLED),
-        failed = marker::DRIVER_FAILED,
-        first = base64_utf16(&say(marker::FIRST_START)),
-    )
-}
-
-/// The first logon's command: find the stick and run its script, or say there is no stick.
-fn first_logon_command() -> String {
-    format!(
-        "$d = (Get-Volume -FileSystemLabel {label}).DriveLetter; \
-         if ($d) {{ & ($d + ':\\{file}') }} else {{ {no_stick} }}",
-        label = STICK_LABEL,
-        file = FIRST_LOGON_FILE,
-        no_stick = say(&format!("{} 0xstick", marker::DRIVER_FAILED)),
-    )
-}
 
 /// The answer file Windows setup reads from the disc it is given: the disk laid out for UEFI, the
 /// checks for a TPM and Secure Boot waived (the machine has neither), one administrator, with the password it was given,
 /// who signs in by itself, and the first logon's commands.
 pub fn autounattend(answers: &Answers) -> String {
     let account = escape(answers.account);
-    let script = escape(&first_logon_command());
+    let script = escape(&scripts::first_logon_command());
+    let time_zone = escape(answers.time_zone.unwrap_or(zones::FALLBACK));
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend">
@@ -262,18 +247,28 @@ pub fn autounattend(answers: &Answers) -> String {
           <InstallFrom><MetaData wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State"><Key>/IMAGE/NAME</Key><Value>{edition}</Value></MetaData></InstallFrom>
         </OSImage>
       </ImageInstall>
-      <UserData>{key}<AcceptEula>true</AcceptEula></UserData>
+      <UserData>{key}<AcceptEula>true</AcceptEula><FullName>{account}</FullName><Organization>Guesthouse</Organization></UserData>
     </component>
   </settings>
   <settings pass="specialize">
     <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
       <ComputerName>{computer}</ComputerName>
+      <TimeZone>{time_zone}</TimeZone>
+    </component>
+    <component name="Microsoft-Windows-Deployment" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+          <Order>1</Order>
+          <Path>reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path>
+        </RunSynchronousCommand>
+      </RunSynchronous>
     </component>
   </settings>
   <settings pass="oobeSystem">
-    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+    {oobe_international}<component name="Microsoft-Windows-Shell-Setup" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
       <OOBE>
         <HideEULAPage>true</HideEULAPage>
+        <HideLocalAccountScreen>true</HideLocalAccountScreen>
         <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>
         <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
         <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
@@ -283,6 +278,7 @@ pub fn autounattend(answers: &Answers) -> String {
         <LocalAccounts>
           <LocalAccount wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
             <Name>{account}</Name>
+            <DisplayName>{account}</DisplayName>
             <Group>Administrators</Group>
             <Password><Value>{password}</Value><PlainText>true</PlainText></Password>
           </LocalAccount>
@@ -305,6 +301,7 @@ pub fn autounattend(answers: &Answers) -> String {
 </unattend>
 "#,
         international = international_core(answers.ui_language),
+        oobe_international = oobe_international_core(answers.ui_language),
         key = product_key(answers.edition),
         password = escape(answers.password),
         edition = escape(answers.edition),

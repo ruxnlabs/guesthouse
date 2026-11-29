@@ -181,9 +181,13 @@ fn windows_is_installed_from_a_chosen_file_with_our_answers_and_the_driver_on_a_
     files.sort();
     let mut wanted: Vec<&str> = driver::REQUIRED.to_vec();
     wanted.push(windows::FIRST_LOGON_FILE);
+    wanted.push(windows::FIRST_START_FILE);
+    wanted.push(windows::STATUS_FILE);
     wanted.sort();
     assert_eq!(files, wanted);
     assert!(!world.machines.join("m").join(windows::FIRST_LOGON_FILE).exists(), "only on the stick");
+    assert!(!world.machines.join("m").join(windows::FIRST_START_FILE).exists(), "only on the stick");
+    assert!(!world.machines.join("m").join(windows::STATUS_FILE).exists(), "only on the stick");
     // Nothing of the answers, and so no password, stays on the Mac once the disc is out.
     assert!(!world.machines.join("m").join("answers.iso").exists());
     assert!(!world.machines.join("m").join("answers").exists());
@@ -354,10 +358,17 @@ fn a_driver_windows_turns_away_gives_its_code_and_the_choice_to_go_on_without() 
         (2_000, format!("{} 0x800b0109", windows::marker::DRIVER_FAILED)),
     ];
     let info = run(&world, Guest::Windows, Source::File { path: world.big_iso() }, &mut control, true, None);
-    let failure = info.failure.unwrap();
+    let failure = info.failure.clone().unwrap();
     assert_eq!((failure.step, failure.code.as_deref()), (Step::InstallDriver, Some("0x800b0109")));
     assert!(failure.reason.contains("0x800b0109"));
     assert!(failure.choices.contains(&Choice::OpenWithoutDriver));
+    // Choosing Open without driver completes immediately without waiting for a driver reboot.
+    let mut after = info;
+    assert!(after.open_without_driver());
+    let done =
+        run(&world, Guest::Windows, Source::File { path: world.big_iso() }, &mut control, true, Some(after));
+    assert_eq!(done.state, Phase::Done, "{:?}", done.failure);
+    assert_eq!(done.status_of(Step::InstallDriver), StepStatus::Skipped);
     let _ = fs::remove_dir_all(world.root);
 }
 
@@ -404,9 +415,13 @@ fn without_a_lab_folder_windows_fetches_the_published_package_and_puts_it_on_the
     files.sort();
     let mut wanted: Vec<&str> = driver::REQUIRED.to_vec();
     wanted.push(windows::FIRST_LOGON_FILE);
+    wanted.push(windows::FIRST_START_FILE);
+    wanted.push(windows::STATUS_FILE);
     wanted.sort();
     assert_eq!(files, wanted);
     assert!(!world.machines.join("m").join(windows::FIRST_LOGON_FILE).exists(), "only on the stick");
+    assert!(!world.machines.join("m").join(windows::FIRST_START_FILE).exists(), "only on the stick");
+    assert!(!world.machines.join("m").join(windows::STATUS_FILE).exists(), "only on the stick");
     let _ = fs::remove_dir_all(world.root);
 }
 

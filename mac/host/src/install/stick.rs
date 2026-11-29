@@ -8,6 +8,7 @@
 //! own to copy the files in. No script is run.
 
 use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -91,8 +92,11 @@ fn copy_in(image: &Path, files: &[PathBuf]) -> Result<(), String> {
     let copied = attached.and_then(|_| {
         files.iter().try_for_each(|file| {
             let name = file.file_name().ok_or_else(|| format!("{} has no name.", file.display()))?;
-            fs::copy(file, mount.join(name))
-                .map(|_| ())
+            // Read and write raw bytes rather than `fs::copy`, which uses `copyfile` on macOS and
+            // creates `._*` AppleDouble files on FAT volumes for extended attributes.
+            let bytes = fs::read(file)
+                .map_err(|e| format!("{} could not be read for the driver's disk: {e}", file.display()))?;
+            fs::write(mount.join(name), bytes)
                 .map_err(|e| format!("{} could not be put on the driver's disk: {e}", file.display()))
         })
     });
@@ -121,6 +125,92 @@ fn run(command: &mut Command, what: &str) -> Result<String, String> {
         return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
     Err(format!("Could not {what}: {}", String::from_utf8_lossy(&output.stderr).trim()))
+}
+
+/// Reads a root-directory 8.3 file directly from a raw FAT16 stick image without mounting it,
+/// so the host can inspect guest-written status while QEMU holds the image open. Returns the
+/// text up to the first NUL byte, or `None` when the image or file is missing or not FAT16.
+pub fn read_text(image: &Path, name: &str) -> Option<String> {
+    let target = fat_name_8_3(name)?;
+    let mut file = File::open(image).ok()?;
+    let mut bpb = [0u8; 512];
+    file.read_exact(&mut bpb).ok()?;
+    let bps = u16::from_le_bytes([bpb[11], bpb[12]]) as u64;
+    let spc = bpb[13] as u64;
+    let reserved = u16::from_le_bytes([bpb[14], bpb[15]]) as u64;
+    let fats = bpb[16] as u64;
+    let root_entries = u16::from_le_bytes([bpb[17], bpb[18]]) as usize;
+    let spf = u16::from_le_bytes([bpb[22], bpb[23]]) as u64;
+    if bps < 512 || !bps.is_power_of_two() || spc == 0 || fats == 0 || spf == 0 || root_entries == 0 {
+        return None;
+    }
+
+    let fat_off = reserved.checked_mul(bps)?;
+    let root_off = reserved.checked_add(fats.checked_mul(spf)?)?.checked_mul(bps)?;
+    let root_bytes = (root_entries as u64).checked_mul(32)?;
+    let data_off = root_off.checked_add(root_bytes.div_ceil(bps).checked_mul(bps)?)?;
+    let cluster_bytes = spc.checked_mul(bps)?;
+
+    file.seek(SeekFrom::Start(root_off)).ok()?;
+    let mut root = vec![0u8; root_bytes.min(1 << 20) as usize];
+    file.read_exact(&mut root).ok()?;
+    let entry = root
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .find(|ent| ent[0] != 0x00 && ent[0] != 0xe5 && (ent[11] & 0x18) == 0 && ent[..11] == target)?;
+    let mut cluster = u16::from_le_bytes([entry[26], entry[27]]);
+    let size = u32::from_le_bytes([entry[28], entry[29], entry[30], entry[31]]) as usize;
+    if size == 0 || cluster < 2 {
+        return Some(String::new());
+    }
+
+    // Cap reads so a corrupt image cannot allocate unbounded memory.
+    let want = size.min(64 * 1024);
+    let mut fat = vec![0u8; (spf.checked_mul(bps)?).min(1 << 20) as usize];
+    file.seek(SeekFrom::Start(fat_off)).ok()?;
+    file.read_exact(&mut fat).ok()?;
+
+    let mut out = Vec::with_capacity(want);
+    let mut steps = 0usize;
+    while out.len() < want && (2..0xfff8).contains(&cluster) && steps < 1024 {
+        steps += 1;
+        let off = data_off.checked_add((u64::from(cluster) - 2).checked_mul(cluster_bytes)?)?;
+        let take = (want - out.len()).min(cluster_bytes as usize);
+        let mut chunk = vec![0u8; take];
+        file.seek(SeekFrom::Start(off)).ok()?;
+        file.read_exact(&mut chunk).ok()?;
+        out.extend_from_slice(&chunk);
+        let next_idx = usize::from(cluster) * 2;
+        if next_idx + 2 > fat.len() {
+            break;
+        }
+        cluster = u16::from_le_bytes([fat[next_idx], fat[next_idx + 1]]);
+    }
+    let end = out.iter().position(|&b| b == 0).unwrap_or(out.len());
+    Some(String::from_utf8_lossy(&out[..end]).into_owned())
+}
+
+/// Converts an 8.3 ASCII filename (`GHSTAT.TXT`) into its 11-byte uppercase FAT directory name.
+fn fat_name_8_3(name: &str) -> Option<[u8; 11]> {
+    let (stem, ext) = name.split_once('.').unwrap_or((name, ""));
+    if stem.is_empty() || stem.len() > 8 || ext.len() > 3 {
+        return None;
+    }
+    let mut out = [b' '; 11];
+    for (i, b) in stem.bytes().enumerate() {
+        if !b.is_ascii_graphic() || b == b'.' {
+            return None;
+        }
+        out[i] = b.to_ascii_uppercase();
+    }
+    for (i, b) in ext.bytes().enumerate() {
+        if !b.is_ascii_graphic() || b == b'.' {
+            return None;
+        }
+        out[8 + i] = b.to_ascii_uppercase();
+    }
+    Some(out)
 }
 
 #[cfg(test)]

@@ -357,6 +357,7 @@ impl RealSteps<'_> {
                     computer_name: WINDOWS_COMPUTER_NAME,
                     edition: WINDOWS_EDITION,
                     ui_language: ui_language.as_deref(),
+                    time_zone: Some(windows::host_time_zone()),
                 });
                 fs::write(answers.join("autounattend.xml"), text)
                     .map_err(|e| StepError::new(e.to_string()))?;
@@ -370,13 +371,24 @@ impl RealSteps<'_> {
                         )
                     })?;
                 let mut files = driver::package_files(&dir).map_err(|m| StepError::coded("no_driver", m))?;
-                // The first logon's script goes on the stick too: too long for the answer file.
+                // The first logon's script, the first start's display/ready script, and the
+                // pre-allocated status file go on the stick beside the driver's files.
                 let first_logon = folder.join(windows::FIRST_LOGON_FILE);
+                let first_start = folder.join(windows::FIRST_START_FILE);
+                let status_file = folder.join(windows::STATUS_FILE);
                 fs::write(&first_logon, windows::first_logon_script())
                     .map_err(|e| StepError::new(format!("Cannot write the first logon's script: {e}")))?;
+                fs::write(&first_start, windows::first_start_script())
+                    .map_err(|e| StepError::new(format!("Cannot write the first start's script: {e}")))?;
+                fs::write(&status_file, vec![0u8; windows::STATUS_BYTES])
+                    .map_err(|e| StepError::new(format!("Cannot write the status file: {e}")))?;
                 files.push(first_logon.clone());
+                files.push(first_start.clone());
+                files.push(status_file.clone());
                 let made = self.control.make_stick(&folder.join("stick.img"), &files);
                 let _ = fs::remove_file(&first_logon);
+                let _ = fs::remove_file(&first_start);
+                let _ = fs::remove_file(&status_file);
                 made.map_err(|m| StepError::coded("stick", m))?;
                 set_keys(&folder, &[("stick", Some("stick.img"))])?;
                 "GPUPV_SETUP"
@@ -579,11 +591,20 @@ impl RealSteps<'_> {
         self.forget_answers()?;
         match self.setup.guest {
             Guest::Windows => {
+                if info.status_of(Step::InstallDriver) == StepStatus::Skipped {
+                    let _ = fs::remove_file(folder.join("stick.img"));
+                    return Ok(Ended::Done);
+                }
                 // The guest restarts itself after the driver; its next start says it came up.
                 let heard = self.wait_for(FIRST_START_MAX_MS, FIRST_START_MAX_MS, 0, progress, |text| {
                     text.contains(windows::marker::FIRST_START).then_some(Ok(()))
                 })?;
-                Ok(if heard.is_some() { Ended::Done } else { Ended::Stopped })
+                if heard.is_some() {
+                    let _ = fs::remove_file(folder.join("stick.img"));
+                    Ok(Ended::Done)
+                } else {
+                    Ok(Ended::Stopped)
+                }
             }
             Guest::Ubuntu | Guest::Debian | Guest::Fedora => {
                 let with_driver = info.status_of(Step::InstallDriver) == StepStatus::Done;

@@ -29,7 +29,7 @@ fn a_real_stick_holds_the_files_under_the_label_the_guest_looks_for() {
     fs::write(&first, "write-host hello\n").unwrap();
     fs::write(&second, vec![7u8; 300_000]).unwrap();
     let image = folder.join("stick.img");
-    make(&image, &[first, second.clone()]).unwrap();
+    make(&image, &[first.clone(), second.clone()]).unwrap();
     assert_eq!(fs::metadata(&image).unwrap().len(), 64 * 1_048_576);
 
     let mount = folder.join("mount");
@@ -60,6 +60,16 @@ fn a_real_stick_holds_the_files_under_the_label_the_guest_looks_for() {
     assert!(said.contains("FAT16"), "{said}");
     assert_eq!(first_back.unwrap(), "write-host hello\n");
     assert_eq!(second_back.unwrap(), fs::read(second).unwrap());
+
+    // Direct read without mounting reads an 8.3 file and stops at the first NUL byte.
+    let status = folder.join("GHSTAT.TXT");
+    let mut padded = vec![0u8; 4096];
+    let msg = b"guesthouse: system installed\nguesthouse: driver installed\n";
+    padded[..msg.len()].copy_from_slice(msg);
+    fs::write(&status, &padded).unwrap();
+    make(&image, &[first, status]).unwrap();
+    assert_eq!(read_text(&image, "GHSTAT.TXT").as_deref(), Some(std::str::from_utf8(msg).unwrap()));
+    assert_eq!(read_text(&image, "MISSING.TXT"), None);
     let _ = fs::remove_dir_all(folder);
 }
 

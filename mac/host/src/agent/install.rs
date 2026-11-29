@@ -73,6 +73,7 @@ const TAR: &str = "/usr/bin/tar";
 struct AgentControl {
     agent: Agent,
     tools: Tools,
+    machine_dir: PathBuf,
     run_dir: PathBuf,
     /// The install's own clock, the shared one, from where the install began.
     clock: Arc<RealClock>,
@@ -195,7 +196,7 @@ impl MachineControl for AgentControl {
     }
 
     fn serial(&mut self, _: &str) -> String {
-        serial_end(&self.run_dir.join("serial.log"), SERIAL_LOOK_BYTES)
+        guest_said(&self.run_dir, &self.machine_dir)
     }
 
     fn press_key(&mut self, _: &str, qcode: &str) -> Result<(), String> {
@@ -422,6 +423,7 @@ impl Agent {
             let mut control = AgentControl {
                 agent: self.clone(),
                 tools,
+                machine_dir: machines.join(id),
                 run_dir: store::run_folder(&machines, id),
                 clock: real_clock,
             };
@@ -454,6 +456,21 @@ fn disk_gb_for(info: &InstallInfo, tools: &Tools, fake: bool) -> u64 {
 /// How much of the end of `serial.log` an install reads on each look. What the guest says
 /// between two looks is far less, and the file has no limit of its own.
 const SERIAL_LOOK_BYTES: u64 = 4 << 20;
+
+/// What the guest has said: the end of `serial.log`, plus the status file on a Windows install
+/// stick when present (Windows ARM64 has no inbox driver for QEMU's PL011 serial port).
+fn guest_said(run_dir: &Path, machine_dir: &Path) -> String {
+    let mut text = serial_end(&run_dir.join("serial.log"), SERIAL_LOOK_BYTES);
+    if let Some(stick_text) =
+        crate::install::stick::read_text(&machine_dir.join("stick.img"), crate::install::windows::STATUS_FILE)
+    {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&stick_text);
+    }
+    text
+}
 
 /// The last `most` bytes of a file, as text: what the guest said lately. Bytes that are not
 /// UTF-8 are replaced and the rest is kept.
@@ -517,6 +534,28 @@ mod tests {
         let end = serial_end(&path, 64);
         assert_eq!(end.len(), 64);
         assert!(end.ends_with("guesthouse: first start ok\n"));
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn guest_said_joins_serial_log_and_windows_stick_status() {
+        let folder = std::env::temp_dir().join(format!("guesthouse-guest-said-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let run = folder.join("run");
+        let machine = folder.join("machine");
+        fs::create_dir_all(&run).unwrap();
+        fs::create_dir_all(&machine).unwrap();
+        fs::write(run.join("serial.log"), b"Press any key to boot from CD or DVD...").unwrap();
+        let status = folder.join(crate::install::windows::STATUS_FILE);
+        let mut padded = b"guesthouse: system installed\nguesthouse: driver installed\n".to_vec();
+        padded.resize(crate::install::windows::STATUS_BYTES, 0);
+        fs::write(&status, &padded).unwrap();
+        crate::install::stick::make(&machine.join("stick.img"), &[status]).unwrap();
+
+        let said = guest_said(&run, &machine);
+        assert!(said.contains("Press any key"), "{said}");
+        assert!(said.contains(crate::install::windows::marker::SYSTEM_INSTALLED), "{said}");
+        assert!(said.contains(crate::install::windows::marker::DRIVER_INSTALLED), "{said}");
         let _ = fs::remove_dir_all(&folder);
     }
 
