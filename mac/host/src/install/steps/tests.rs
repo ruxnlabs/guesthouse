@@ -175,13 +175,15 @@ fn windows_is_installed_from_a_chosen_file_with_our_answers_and_the_driver_on_a_
     assert_eq!(info.state, Phase::Done, "{:?}", info.failure);
     let (label, text) = &control.discs[0];
     assert_eq!(label, "GPUPV_SETUP");
-    assert!(text.contains("<Name>nick</Name>") && text.contains("bcdedit /set testsigning on"));
+    assert!(text.contains("<Name>nick</Name>") && text.contains(windows::FIRST_LOGON_FILE));
     assert!(text.contains(PASSWORD), "the answers have the password");
     let mut files = control.stick_files.clone();
     files.sort();
     let mut wanted: Vec<&str> = driver::REQUIRED.to_vec();
+    wanted.push(windows::FIRST_LOGON_FILE);
     wanted.sort();
     assert_eq!(files, wanted);
+    assert!(!world.machines.join("m").join(windows::FIRST_LOGON_FILE).exists(), "only on the stick");
     // Nothing of the answers, and so no password, stays on the Mac once the disc is out.
     assert!(!world.machines.join("m").join("answers.iso").exists());
     assert!(!world.machines.join("m").join("answers").exists());
@@ -401,8 +403,10 @@ fn without_a_lab_folder_windows_fetches_the_published_package_and_puts_it_on_the
     let mut files = control.stick_files.clone();
     files.sort();
     let mut wanted: Vec<&str> = driver::REQUIRED.to_vec();
+    wanted.push(windows::FIRST_LOGON_FILE);
     wanted.sort();
     assert_eq!(files, wanted);
+    assert!(!world.machines.join("m").join(windows::FIRST_LOGON_FILE).exists(), "only on the stick");
     let _ = fs::remove_dir_all(world.root);
 }
 

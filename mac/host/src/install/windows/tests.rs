@@ -36,19 +36,22 @@ fn the_answers_name_the_account_with_its_password_and_trust_the_public_certifica
     );
     // The public certificate goes in the guest's trusted stores before test signing is turned on,
     // and the driver is installed from its package, which signs nothing here.
-    let root = text.find("addstore -f Root").expect("trusted root");
-    let publisher = text.find("addstore -f TrustedPublisher").expect("trusted publisher");
-    let signing = text.find("bcdedit /set testsigning on").expect("test signing");
+    // That is the first logon's script, which is on the stick, too long for the answer file.
+    let script = first_logon_script();
+    let root = script.find("addstore -f Root").expect("trusted root");
+    let publisher = script.find("addstore -f TrustedPublisher").expect("trusted publisher");
+    let signing = script.find("bcdedit /set testsigning on").expect("test signing");
     assert!(root < signing && publisher < signing);
-    assert!(text.contains("ruxn-driver.cer") && text.contains("install.ps1"));
-    assert!(!text.contains("wddm.ps1") && !text.contains("pfx"));
+    assert!(script.contains("ruxn-driver.cer") && script.contains("install.ps1"));
+    assert!(!script.contains("wddm.ps1") && !script.contains("pfx"));
     assert!(text.contains("BypassTPMCheck") && text.contains("BypassSecureBootCheck"));
     assert!(text.contains("<Value>Windows 11 Pro</Value>"));
     assert!(text.contains(r#"processorArchitecture="arm64""#));
     // The driver comes from the stick by its label, and each outcome is said on the serial port.
     assert!(text.contains("Get-Volume -FileSystemLabel RUXN"));
+    assert!(text.contains(marker::DRIVER_FAILED), "no stick is said from the answer file itself");
     for line in [marker::SYSTEM_INSTALLED, marker::DRIVER_INSTALLED, marker::DRIVER_FAILED] {
-        assert!(text.contains(line), "{line}");
+        assert!(script.contains(line), "{line}");
     }
 }
 
@@ -97,9 +100,11 @@ fn the_second_start_says_so_through_a_run_once_that_needs_no_quoting() {
         edition: "E",
         ui_language: None,
     });
-    assert!(text.contains("RunOnce"));
-    assert!(text.contains("-EncodedCommand "));
-    assert!(!text.contains("first start ok"), "the words are in the encoded command, not the plain text");
+    let script = first_logon_script();
+    assert!(script.contains("RunOnce"));
+    assert!(script.contains("-EncodedCommand "));
+    assert!(!script.contains("first start ok"), "the words are in the encoded command, not the plain text");
+    assert!(!text.contains("first start ok"));
 }
 
 #[test]
@@ -186,4 +191,32 @@ fn the_boot_partition_is_formatted_so_setup_can_put_the_boot_files_on_it() {
     });
     assert!(text.contains("<PartitionID>1</PartitionID><Format>FAT32</Format>"));
     assert!(text.contains("<PartitionID>3</PartitionID><Format>NTFS</Format>"));
+}
+
+#[test]
+fn the_first_logon_command_fits_in_what_windows_takes_and_runs_the_script_on_the_stick() {
+    // At 1432 characters Setup 26300 turned it down ("Value is invalid") and stopped with
+    // "Windows could not complete the installation" (the Studio's install, 2026-11-28).
+    let text = autounattend(&Answers {
+        account: "nick",
+        password: "k7mn-p3xq-ab9d-w4ht",
+        computer_name: "GUESTHOUSE",
+        edition: "Windows 11 Pro",
+        ui_language: None,
+    });
+    for command in text.split("<CommandLine>").skip(1) {
+        let command = command.split("</CommandLine>").next().unwrap();
+        let unescaped =
+            command.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"");
+        assert!(
+            unescaped.chars().count() <= MOST_COMMAND_CHARS,
+            "{} characters: {unescaped}",
+            unescaped.chars().count()
+        );
+    }
+    assert!(text.contains(FIRST_LOGON_FILE));
+    assert!(text.contains("-FileSystemLabel RUXN"));
+    // The script itself still does the driver's work, and says how it went.
+    let script = first_logon_script();
+    assert!(script.contains("bcdedit /set testsigning on") && script.contains(marker::DRIVER_INSTALLED));
 }

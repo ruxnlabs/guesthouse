@@ -172,9 +172,17 @@ fn base64_utf16(text: &str) -> String {
     base64_encode(&bytes)
 }
 
+/// The first logon's script, on the stick beside the driver's files. Windows takes at most 1024
+/// characters in a first logon command, and the script is longer: put in the command whole, it
+/// made Setup 26300 stop with "Windows could not complete the installation".
+pub const FIRST_LOGON_FILE: &str = "guesthouse-first-logon.ps1";
+
+/// The most Windows takes in one of the answer file's command lines.
+pub const MOST_COMMAND_CHARS: usize = 1024;
+
 /// What the first logon runs: test signing, the driver from the stick, and what happened said on
 /// the serial port. A reboot follows, which is the first start under the driver.
-fn first_logon_script() -> String {
+pub fn first_logon_script() -> String {
     format!(
         "{installed}; \
          $d = (Get-Volume -FileSystemLabel {label}).DriveLetter; \
@@ -197,12 +205,23 @@ fn first_logon_script() -> String {
     )
 }
 
+/// The first logon's command: find the stick and run its script, or say there is no stick.
+fn first_logon_command() -> String {
+    format!(
+        "$d = (Get-Volume -FileSystemLabel {label}).DriveLetter; \
+         if ($d) {{ & ($d + ':\\{file}') }} else {{ {no_stick} }}",
+        label = STICK_LABEL,
+        file = FIRST_LOGON_FILE,
+        no_stick = say(&format!("{} 0xstick", marker::DRIVER_FAILED)),
+    )
+}
+
 /// The answer file Windows setup reads from the disc it is given: the disk laid out for UEFI, the
 /// checks for a TPM and Secure Boot waived (the machine has neither), one administrator, with the password it was given,
 /// who signs in by itself, and the first logon's commands.
 pub fn autounattend(answers: &Answers) -> String {
     let account = escape(answers.account);
-    let script = escape(&first_logon_script());
+    let script = escape(&first_logon_command());
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend">

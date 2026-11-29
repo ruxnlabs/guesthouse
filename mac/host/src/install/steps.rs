@@ -312,10 +312,15 @@ impl RealSteps<'_> {
                             "The driver's files were not found. Download them again.",
                         )
                     })?;
-                let files = driver::package_files(&dir).map_err(|m| StepError::coded("no_driver", m))?;
-                self.control
-                    .make_stick(&folder.join("stick.img"), &files)
-                    .map_err(|m| StepError::coded("stick", m))?;
+                let mut files = driver::package_files(&dir).map_err(|m| StepError::coded("no_driver", m))?;
+                // The first logon's script goes on the stick too: too long for the answer file.
+                let first_logon = folder.join(windows::FIRST_LOGON_FILE);
+                fs::write(&first_logon, windows::first_logon_script())
+                    .map_err(|e| StepError::new(format!("Cannot write the first logon's script: {e}")))?;
+                files.push(first_logon.clone());
+                let made = self.control.make_stick(&folder.join("stick.img"), &files);
+                let _ = fs::remove_file(&first_logon);
+                made.map_err(|m| StepError::coded("stick", m))?;
                 set_keys(&folder, &[("stick", Some("stick.img"))])?;
                 "GPUPV_SETUP"
             }
