@@ -42,6 +42,19 @@ nonisolated enum AgentLauncher {
     /// The launchd label of the agent, which is also its mach service.
     private static let label = "com.ruxn.guesthouse.agent"
 
+    /// Registers the agent again when launchd lists it as enabled and yet holds no job for it, so
+    /// that a connection finds nobody: the job was taken out by hand, or the registration is
+    /// left from a copy of the app that is gone. A job that is there is left alone, whatever it
+    /// does: it may have machines running. Says whether there is a fresh registration to try.
+    static func registerAgainIfLost() async -> Bool {
+        if await run("/bin/launchctl", ["print", "gui/\(getuid())/\(label)"]) { return false }
+        let service = SMAppService.agent(plistName: plistName)
+        try? await service.unregister()
+        guard case .ready = registerWithLaunchd() else { return false }
+        log.notice("launchd had lost the agent's job; registered it again")
+        return true
+    }
+
     /// Ends an agent that has nothing running, so this app's own can take its place: it is taken
     /// out of launchd (this bundle's registration, then whatever job holds the label, which may
     /// be another bundle's) and, if it was not launchd's, sent SIGTERM. Waits for it to be gone,

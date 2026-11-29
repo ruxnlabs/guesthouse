@@ -203,7 +203,13 @@ final class AgentModel {
         if launchd {
             switch AgentLauncher.registerWithLaunchd() {
             case .ready:
-                switch await adopt(XPCLink(onLine: lineHandler, onClose: closeHandler), route: String(localized: "launchd, over XPC")) {
+                let over = String(localized: "launchd, over XPC")
+                var found = await adopt(XPCLink(onLine: lineHandler, onClose: closeHandler), route: over)
+                // Enabled, and nobody answers: launchd may hold no job for it. One more try then.
+                if found == .none, await AgentLauncher.registerAgainIfLost() {
+                    found = await adopt(XPCLink(onLine: lineHandler, onClose: closeHandler), route: over)
+                }
+                switch found {
                 case .taken: return .taken
                 case .replaced: return .replaced
                 case .none: why = String(localized: "launchd's agent did not answer")
