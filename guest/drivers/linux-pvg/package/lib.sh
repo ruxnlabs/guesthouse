@@ -16,8 +16,16 @@ PVG_MESA_PIN=a0b1124a206a9d470da7b9020265ea318619caa7
 PVG_PROTOCOLS_URL=https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.50/downloads/wayland-protocols-1.50.tar.xz
 PVG_PROTOCOLS_SHA256=4460c20cfcf68b994a5ee206ed15fc19ad312f16c96075186e83b0e3f4aa48a5
 
-# The packages in the folder, by their names in it, install.sh first.
+# The packages in the folder, by their names in it, install.sh first: the
+# .deb files, or with pvg_rpm_release set (Fedora's, "1.fc45") the .rpm files.
+pvg_rpm_release=
 pvg_package_files() {
+	if [ -n "$pvg_rpm_release" ]; then
+		r=$1-$pvg_rpm_release
+		echo install.sh "pvg-dkms-$r.noarch.rpm" "pvg-mesa-$r.aarch64.rpm" "guesthouse-desktop-$r.noarch.rpm" \
+			"guesthouse-gnome-$r.noarch.rpm" "guesthouse-plasma-$r.noarch.rpm"
+		return
+	fi
 	echo install.sh "pvg-dkms_$1_all.deb" "pvg-mesa_$1_arm64.deb" "guesthouse-desktop_$1_all.deb" \
 		"guesthouse-gnome_$1_all.deb" "guesthouse-plasma_$1_all.deb"
 }
@@ -76,7 +84,7 @@ pvg_fetch_protocols() {
 }
 
 # Usage: pvg_stage_inputs IN HERE DRIVER_DIR MESA_STAGE MESA_TREE MESA_COMMIT VERSION DRIVER_SOURCE MESA_SOURCE
-# Lays out in IN what vm-debs.sh makes the .deb files from: the driver's
+# Lays out in IN what vm-debs.sh makes the .deb files from (vm-rpms.sh the .rpm files): the driver's
 # sources (driver/, uapi/), the Mesa install (stage/opt/pvg-mesa), this
 # folder's package files (tools/), Zink's options (drirc/), Mesa's licences
 # (mesa-licences/), and the version and the sources in version, sources-*.

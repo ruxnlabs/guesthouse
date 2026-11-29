@@ -1,0 +1,19 @@
+#!/bin/sh
+# Back to weston: GDM off, weston's unit on again.
+set -e
+case $1 in
+remove | deconfigure)
+	account=$(head -1 /etc/guesthouse/desktop-user 2>/dev/null || true)
+	rm -f /etc/guesthouse/desktop
+	conf=/etc/gdm/custom.conf
+	[ -f "$conf" ] && sed -i -e '/^AutomaticLoginEnable *=/d' -e '/^AutomaticLogin *=/d' "$conf"
+	[ -f /etc/dconf/profile/user ] && sed -i '/^system-db:guesthouse$/d' /etc/dconf/profile/user
+	restorecon -F "$conf" /etc/dconf/profile/user 2> /dev/null || true
+	systemctl disable gdm.service guesthouse-gnome-prepare.service || true
+	if [ -n "$account" ]; then
+		systemctl disable "guesthouse-gnome-up@$account.service" || true
+		systemctl enable "guesthouse-desktop@$account.service" || true
+	fi
+	rm -f /etc/dconf/db/guesthouse.d/00-scale /etc/dconf/db/guesthouse.d/00-keyboard
+	;;
+esac

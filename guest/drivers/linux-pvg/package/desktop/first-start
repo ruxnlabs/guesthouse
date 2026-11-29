@@ -10,12 +10,20 @@
 account=$1
 mark=/var/lib/guesthouse/first-start-ok
 uid=$(id -u "$account" 2>/dev/null) || exit 0
-socket=/run/user/$uid/wayland-0
 serial() { echo "guesthouse: $*" > /dev/ttyAMA0 2>/dev/null; echo "guesthouse: $*"; }
+# The socket's number is the compositor's choice: weston is given wayland-0,
+# and KWin takes the first free one from wayland-0 (Plasma 6.3) or from
+# wayland-1 (Plasma 6.8, Fedora 45).
+socket() {
+	for socket in /run/user/$uid/wayland-[0-9] /run/user/$uid/wayland-[0-9][0-9]; do
+		[ -S "$socket" ] && return 0
+	done
+	return 1
+}
 i=0
-while [ ! -S "$socket" ] && [ $i -lt 600 ]; do sleep 0.2; i=$((i + 1)); done
-if [ ! -S "$socket" ]; then
-	echo "guesthouse: weston has no socket after 120 s"
+while ! socket && [ $i -lt 600 ]; do sleep 0.2; i=$((i + 1)); done
+if ! socket; then
+	echo "guesthouse: no Wayland socket in /run/user/$uid after 120 s"
 	exit 0
 fi
 # The renderer weston names in its log, through the journal; for GNOME
@@ -48,5 +56,7 @@ kwin_wayland) keyboard=$(sed -n 's/^LayoutList=//p' /etc/xdg/kxkbrc 2>/dev/null)
 *) keyboard=$(sed -n 's/^keymap_layout=//p' /run/guesthouse/weston.ini 2>/dev/null) ;;
 esac
 console=$(sed -n 's/^XKBLAYOUT=//p' /etc/default/keyboard 2>/dev/null | tr -d '"')
+# Fedora has no /etc/default/keyboard; its console's layout is in vconsole.conf.
+[ -n "$console" ] || console=$(sed -n 's/^KEYMAP=//p' /etc/vconsole.conf 2>/dev/null | tr -d '"')
 serial "desktop up for $account, renderer ${renderer:-unknown}, keyboard ${keyboard:-unknown}, console ${console:-unknown}"
 exit 0

@@ -1,0 +1,9 @@
+#!/bin/sh
+# Fedora's pvg-dkms before its files go: the module of this version out of
+# DKMS, at a removal (an upgrade's new package removed it already, the same
+# version reinstalled keeps it).
+[ "$1" = remove ] || exit 0
+if dkms status -m pvg -v @VERSION@ | grep -q pvg; then
+	dkms remove -m pvg -v @VERSION@ --all || true
+fi
+exit 0

@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Makes the five .deb files in the build VM, or on the Ubuntu build-here.sh
-# runs on, from what lib.sh's pvg_stage_inputs put in ~/pkg-in: the driver's
+# Makes the five .deb files in the build VM (Ubuntu 26.04 or Debian 13), or on
+# the Ubuntu build-here.sh runs on, from what lib.sh's pvg_stage_inputs put in ~/pkg-in: the driver's
 # sources (driver/, uapi/), the Mesa install (stage/opt/pvg-mesa), this
 # folder's files (tools/), Mesa's licences (mesa-licences/), and the version
 # and sources in version and sources-*. The packages land in ~/pkg-out.
@@ -16,6 +16,11 @@ t=$in/tools
 rm -rf "$out" "$work"
 mkdir -p "$out" "$work"
 fill() { sed -e "s|@VERSION@|$version|g" -e "s|@SOURCE@|$2|g" -e "s|@DEPENDS@|${3:-}|g" "$1"; }
+# Usage: control DIR. A package's control file: DIR/control.ID where the
+# system the packages are made on (os-release's ID) has one of its own
+# (Debian's names differ from Ubuntu's), else DIR/control.
+system=$(. /etc/os-release && echo "${ID:-}")
+control() { if [ -f "$1/control.$system" ]; then echo "$1/control.$system"; else echo "$1/control"; fi; }
 # Usage: copyright DIR PACKAGE. Debian's copyright file, from copyright/PACKAGE.
 copyright() {
 	mkdir -p "$1/usr/share/doc/$2"
@@ -29,7 +34,7 @@ cp -R "$in/driver" "$in/uapi" "$d/usr/src/pvg-$version/"
 fill "$t/dkms/dkms.conf" "" > "$d/usr/src/pvg-$version/dkms.conf"
 cp "$t/dkms/modules-load.conf" "$d/usr/lib/modules-load.d/pvg.conf"
 cp "$t/dkms/modprobe.conf" "$d/etc/modprobe.d/pvg.conf"
-fill "$t/dkms/control" "$(cat "$in/sources-driver")" > "$d/DEBIAN/control"
+fill "$(control "$t/dkms")" "$(cat "$in/sources-driver")" > "$d/DEBIAN/control"
 echo /etc/modprobe.d/pvg.conf > "$d/DEBIAN/conffiles"
 copyright "$d" pvg-dkms
 for s in postinst prerm; do fill "$t/dkms/$s" "" > "$d/DEBIAN/$s"; chmod 755 "$d/DEBIAN/$s"; done
@@ -107,7 +112,7 @@ chmod 755 "$n/usr/libexec/guesthouse/gnome-prepare"
 cp "$t/gnome/environment.conf" "$n/usr/lib/environment.d/90-guesthouse-gnome.conf"
 cp "$t/gnome/dconf-profile" "$n/etc/dconf/profile/user"
 cp "$t/gnome/dconf-defaults" "$n/etc/dconf/db/guesthouse.d/10-guesthouse"
-fill "$t/gnome/control" "" > "$n/DEBIAN/control"
+fill "$(control "$t/gnome")" "" > "$n/DEBIAN/control"
 printf '/etc/dconf/profile/user\n/etc/dconf/db/guesthouse.d/10-guesthouse\n' > "$n/DEBIAN/conffiles"
 copyright "$n" guesthouse-gnome
 for s in postinst prerm postrm; do cp "$t/gnome/$s" "$n/DEBIAN/$s"; chmod 755 "$n/DEBIAN/$s"; done

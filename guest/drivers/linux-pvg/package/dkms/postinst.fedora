@@ -1,0 +1,17 @@
+#!/bin/sh
+# Fedora's pvg-dkms after its files are in: the sources added to DKMS, other
+# versions of them removed (an upgrade's old package keeps its sources
+# until after this), and the module built and installed for the running
+# kernel and the newest one that has its kernel-devel. Fedora's dkms builds
+# it for each later kernel at its install (kernel-install's plugin).
+v=@VERSION@
+for old in $(dkms status -m pvg 2>/dev/null | sed -n 's|^pvg/\([^,:]*\)[,:].*|\1|p' | sort -u); do
+	[ "$old" = "$v" ] || dkms remove -m pvg -v "$old" --all > /dev/null 2>&1 || true
+done
+dkms status -m pvg -v "$v" | grep -q . || dkms add -m pvg -v "$v" || exit 0
+newest=$(ls -1d /usr/src/kernels/* 2>/dev/null | sed 's|.*/||' | sort -V | tail -1)
+for k in "$(uname -r)" $newest; do
+	[ -d "/lib/modules/$k/build" ] || continue
+	dkms install -m pvg -v "$v" -k "$k" || echo "pvg-dkms: the module did not build for $k" >&2
+done
+exit 0

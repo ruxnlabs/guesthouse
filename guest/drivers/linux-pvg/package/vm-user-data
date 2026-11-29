@@ -3,7 +3,9 @@
 hostname: pvg-build
 users:
   - name: pvg
-    groups: [sudo, video, render, input]
+    # No sudo or wheel group (Fedora has no sudo, Ubuntu no wheel, and
+    # cloud-init would make the missing one): sudo comes from the rule below.
+    groups: [video, render, input]
     shell: /bin/bash
     sudo: "ALL=(ALL) NOPASSWD:ALL"
     lock_passwd: false

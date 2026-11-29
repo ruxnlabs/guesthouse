@@ -1,0 +1,193 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Makes the five .rpm files in a Fedora build VM, what vm-debs.sh makes as
+# .deb files elsewhere, from what lib.sh's pvg_stage_inputs put in ~/pkg-in:
+# the same files in Fedora's places (GBM's backends in /usr/lib64/gbm), the
+# same scriptlets (Fedora's own where a package has DIR/postinst.fedora and
+# the like), each package's Requires from DIR/control.fedora, and the
+# libraries our Mesa links found by rpmbuild itself, as dpkg-shlibdeps does
+# for the .deb. The packages land in ~/pkg-out.
+# Usage: vm-rpms.sh (rpmbuild as the user; the files are root's in the package)
+set -eu
+in=$HOME/pkg-in
+out=$HOME/pkg-out
+work=$HOME/pkg-work
+version=$(cat "$in/version")
+t=$in/tools
+release=1$(rpm --eval '%{?dist}')
+rm -rf "$out" "$work"
+mkdir -p "$out" "$work"
+fill() { sed -e "s|@VERSION@|$version|g" -e "s|@SOURCE@|$2|g" "$1"; }
+copyright() {
+	mkdir -p "$1/usr/share/doc/$2"
+	cp "$t/copyright/$2" "$1/usr/share/doc/$2/copyright"
+}
+# Usage: script DIR NAME. A package's script, Fedora's own when there is one.
+script() { if [ -f "$1/$2.fedora" ]; then echo "$1/$2.fedora"; else echo "$1/$2"; fi; }
+
+# pvg-dkms: the sources in /usr/src/pvg-VERSION, as DKMS wants them.
+d=$work/dkms
+mkdir -p "$d/usr/src/pvg-$version" "$d/usr/lib/modules-load.d" "$d/etc/modprobe.d"
+cp -R "$in/driver" "$in/uapi" "$d/usr/src/pvg-$version/"
+fill "$t/dkms/dkms.conf" "" > "$d/usr/src/pvg-$version/dkms.conf"
+cp "$t/dkms/modules-load.conf" "$d/usr/lib/modules-load.d/pvg.conf"
+cp "$t/dkms/modprobe.conf" "$d/etc/modprobe.d/pvg.conf"
+copyright "$d" pvg-dkms
+
+# pvg-mesa, as vm-debs.sh lays it out, with GBM's backend in /usr/lib64/gbm.
+m=$work/mesa
+mkdir -p "$m/usr/share/vulkan/icd.d" "$m/usr/lib64/gbm" "$m/etc/guesthouse" \
+	"$m/usr/lib/pvg-mesa" "$m/usr/lib/udev/rules.d" "$m/etc/glvnd/egl_vendor.d"
+ln -s /run/pvg-mesa/10_pvg.json "$m/etc/glvnd/egl_vendor.d/10_pvg.json"
+cp -a "$in/stage/opt" "$m/"
+rm -f "$m"/opt/pvg-mesa/lib/libgbm.so*
+rm -rf "$m/opt/pvg-mesa/include" "$m/opt/pvg-mesa/lib/pkgconfig" "$m/opt/pvg-mesa/share/pkgconfig"
+rm -f "$m"/opt/pvg-mesa/share/glvnd/egl_vendor.d/*.json
+cp "$t/mesa-pkg/10_pvg.json" "$m/opt/pvg-mesa/share/glvnd/egl_vendor.d/10_pvg.json"
+cp "$t/mesa-pkg/egl-vendor" "$m/usr/lib/pvg-mesa/egl-vendor"
+chmod 755 "$m/usr/lib/pvg-mesa/egl-vendor"
+cp "$t/mesa-pkg/71-pvg-mesa.rules" "$m/usr/lib/udev/rules.d/"
+ln -s /opt/pvg-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json \
+	"$m/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json"
+ln -s /opt/pvg-mesa/lib/gbm/dri_gbm.so "$m/usr/lib64/gbm/pvg_gbm.so"
+cp "$t/mesa-pkg/mesa.env" "$m/etc/guesthouse/mesa.env"
+mkdir -p "$m/opt/pvg-mesa/share/drirc.d"
+cp "$in/drirc/"*.conf "$m/opt/pvg-mesa/share/drirc.d/"
+copyright "$m" pvg-mesa
+(
+	printf '\nBuilt from: %s\n' "$(cat "$in/sources-mesa")"
+	printf '\nMesa'"'"'s docs/license.rst:\n\n'
+	cat "$in/mesa-licences/docs/license.rst"
+	find "$in/mesa-licences/licenses" -type f | sort | while read -r f; do
+		printf '\n\nMesa'"'"'s licenses/%s:\n\n' "${f#"$in"/mesa-licences/licenses/}"
+		cat "$f"
+	done
+) >> "$m/usr/share/doc/pvg-mesa/copyright"
+# Our libraries are ours alone: no Provides from /opt/pvg-mesa (Fedora's own
+# packages must not take them), and no Requires of what they give each other.
+# Their names as a pattern, by soname and, for modules with none, by file
+# name; a dot is \\. in a %global.
+ours=$( (find "$m/opt/pvg-mesa/lib" -type f -name "*.so*" -exec readelf -d {} + 2>/dev/null |
+	sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p'; find "$m/opt/pvg-mesa/lib" -name "*.so*" | sed 's|.*/||') |
+	sort -u | sed 's/[.+]/\\\\&/g' | paste -sd '|' -)
+[ -n "$ours" ] || { echo "vm-rpms: no libraries in /opt/pvg-mesa/lib"; exit 1; }
+
+# guesthouse-desktop.
+g=$work/desktop
+mkdir -p "$g/usr/lib/systemd/system" "$g/usr/libexec/guesthouse" "$g/etc/guesthouse" "$g/etc/pam.d"
+cp "$t/desktop/guesthouse-desktop@.service" "$g/usr/lib/systemd/system/"
+for f in desktop-prepare weston-session first-start; do
+	cp "$t/desktop/$f" "$g/usr/libexec/guesthouse/"
+	chmod 755 "$g/usr/libexec/guesthouse/$f"
+done
+cp "$t/desktop/weston.ini" "$g/etc/guesthouse/weston.ini"
+cp "$(script "$t/desktop" pam)" "$g/etc/pam.d/guesthouse-desktop"
+copyright "$g" guesthouse-desktop
+
+# guesthouse-gnome. dconf owns Fedora's /etc/dconf/profile/user; the
+# scriptlet puts our database in it instead (gnome/postinst.fedora).
+n=$work/gnome
+mkdir -p "$n/usr/lib/systemd/system" "$n/usr/libexec/guesthouse" "$n/usr/lib/environment.d" \
+	"$n/etc/dconf/db/guesthouse.d"
+cp "$t/gnome/guesthouse-gnome-prepare.service" "$t/gnome/guesthouse-gnome-up@.service" "$n/usr/lib/systemd/system/"
+cp "$t/gnome/gnome-prepare" "$n/usr/libexec/guesthouse/"
+chmod 755 "$n/usr/libexec/guesthouse/gnome-prepare"
+cp "$t/gnome/environment.conf" "$n/usr/lib/environment.d/90-guesthouse-gnome.conf"
+cp "$t/gnome/dconf-defaults" "$n/etc/dconf/db/guesthouse.d/10-guesthouse"
+copyright "$n" guesthouse-gnome
+
+# guesthouse-plasma.
+k=$work/plasma
+mkdir -p "$k/usr/lib/systemd/system" "$k/usr/libexec/guesthouse" "$k/usr/lib/environment.d" "$k/etc/xdg"
+cp "$t/plasma/guesthouse-plasma-prepare@.service" "$t/plasma/guesthouse-plasma-up@.service" "$k/usr/lib/systemd/system/"
+cp "$t/plasma/plasma-prepare" "$k/usr/libexec/guesthouse/"
+chmod 755 "$k/usr/libexec/guesthouse/plasma-prepare"
+cp "$t/plasma/environment.conf" "$k/usr/lib/environment.d/90-guesthouse-plasma.conf"
+cp "$t/plasma/kscreenlockerrc" "$k/etc/xdg/"
+copyright "$k" guesthouse-plasma
+
+# Usage: field CONTROL NAME. A field of a control.fedora file.
+field() { sed -n "s/^$2: *//p" "$1"; }
+# Text for a spec file: rpm expands % there.
+escape() { sed 's/%/%%/g'; }
+# Usage: scriptlet SECTION FILE MAPPING. A deb maintainer script as an rpm
+# scriptlet: MAPPING sets $1 as dpkg would give it (rpm gives 1 for an
+# install, 2 for an upgrade, 0 for the last removal).
+scriptlet() {
+	[ -f "$2" ] || return 0
+	printf '\n%s -p /bin/sh\n%s\n' "$1" "$3"
+	fill "$2" "" | sed '1{/^#!/d;}' | escape
+}
+post='set -- configure'
+pre_un='if [ "$1" -eq 0 ]; then set -- remove; else set -- upgrade; fi'
+post_un='if [ "$1" -eq 0 ]; then set -- remove; else set -- upgrade; fi'
+
+# Usage: spec DIR TREE ARCH SOURCE CONFFILE... The package of TREE, from
+# DIR's control.fedora and scripts; SOURCE names the sources-* file that
+# @SOURCE@ is (driver, mesa, or - for none).
+spec() {
+	s_dir=$1 s_tree=$2 s_arch=$3 s_source=$4
+	shift 4
+	c=$s_dir/control.fedora
+	name=$(field "$c" Package)
+	f=$work/$name.spec
+	{
+		echo "Name: $name"
+		echo "Version: $version"
+		echo "Release: $release"
+		echo "Summary: $(field "$c" Description | escape)"
+		echo "License: $(field "$c" License)"
+		echo "URL: https://github.com/ruxnlabs/guesthouse"
+		echo "Packager: $(field "$c" Maintainer)"
+		[ "$s_arch" = noarch ] && echo "BuildArch: noarch"
+		requires=$(field "$c" Depends | sed "s|@VERSION@|$version|g")
+		[ -n "$requires" ] && echo "Requires: $requires"
+		conflicts=$(field "$c" Conflicts)
+		[ -n "$conflicts" ] && echo "Conflicts: $conflicts"
+		echo '%global debug_package %{nil}'
+		echo '%global __os_install_post %{nil}'
+		echo '%define _build_id_links none'
+		if [ "$name" = pvg-mesa ]; then
+			echo '%global __provides_exclude_from ^/opt/pvg-mesa/.*$'
+			echo "%global __requires_exclude ^($ours)"
+		fi
+		echo
+		echo '%description'
+		sed -n '/^Description:/,$p' "$c" | sed '1d; s/^ //; s/^\.$//' | fill /dev/stdin "$(cat "$in/sources-$s_source" 2>/dev/null)" | escape
+		echo
+		echo '%install'
+		echo "cp -a $s_tree/. %{buildroot}/"
+		scriptlet %post "$(script "$s_dir" postinst)" "$post"
+		scriptlet %preun "$(script "$s_dir" prerm)" "$pre_un"
+		scriptlet %postun "$(script "$s_dir" postrm)" "$post_un"
+		echo
+		echo '%files'
+		echo '%defattr(-,root,root,-)'
+		# Our own folders; the system's (/usr/lib/systemd/system and the like) stay its own.
+		(cd "$s_tree" && find . -type d | sed 's|^\.||' | grep -E \
+			'^/opt/pvg-mesa|^/usr/src/pvg-|^/usr/lib/pvg-mesa$|^/etc/guesthouse$|^/usr/libexec/guesthouse$|^/etc/dconf/db/guesthouse\.d$|^/usr/share/doc/' |
+			grep -v '^/usr/share/doc$' | sed 's/^/%dir /')
+		(cd "$s_tree" && find . ! -type d | sed 's|^\.||' | sort) | while read -r p; do
+			case " $* " in
+			*" $p "*) echo "%config(noreplace) $p" ;;
+			*) echo "$p" ;;
+			esac
+		done
+	} > "$f"
+	rpmbuild -bb --quiet --define "_topdir $work/rpm" --define "_rpmdir $out" \
+		--define '_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm' "$f" > "$work/$name.log" 2>&1 ||
+		{ tail -30 "$work/$name.log"; echo "vm-rpms: rpmbuild of $name failed"; exit 1; }
+}
+# pvg-dkms's postinst and prerm are Fedora's own (the deb's use Debian's
+# DKMS helpers).
+spec "$t/dkms" "$d" noarch driver /etc/modprobe.d/pvg.conf
+spec "$t/mesa-pkg" "$m" aarch64 mesa /etc/guesthouse/mesa.env
+spec "$t/desktop" "$g" noarch - /etc/guesthouse/weston.ini /etc/pam.d/guesthouse-desktop
+spec "$t/gnome" "$n" noarch - /etc/dconf/db/guesthouse.d/10-guesthouse
+spec "$t/plasma" "$k" noarch - /etc/xdg/kscreenlockerrc
+ls -l "$out"
+for f in "$out"/*.rpm; do
+	echo "vm-rpms: $(rpm -qp --qf '%{NAME} %{VERSION}-%{RELEASE} %{ARCH} %{SIZE}' "$f")"
+	echo "vm-rpms:   requires $(rpm -qp --requires "$f" | grep -v '^rpmlib(' | sort -u | paste -sd ' ' -)"
+done

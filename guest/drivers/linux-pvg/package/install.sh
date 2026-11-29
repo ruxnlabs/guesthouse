@@ -1,10 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Guesthouse's Linux driver package for Ubuntu 26.04 arm64: installs the
-# kernel driver (pvg-dkms), our Mesa (pvg-mesa) and the desktop
-# (guesthouse-desktop) from the folder it lies in, with what they need from
-# Ubuntu's archive. Run as root, with the network. On /dev/ttyAMA0 it says
+# Guesthouse's Linux driver package for the system it was made on, Ubuntu
+# 26.04 or Debian 13 on arm64, or Fedora 45 on aarch64 (@SYSTEM@ here): installs the kernel driver
+# (pvg-dkms), our Mesa (pvg-mesa) and the desktop (guesthouse-desktop) from
+# the folder it lies in, with what they need from the system's archive. Run as root, with the network. On /dev/ttyAMA0 it says
 # exactly one of
 #   guesthouse: driver installed
 #   guesthouse: driver failed CODE
@@ -19,11 +19,11 @@
 #
 # CODE is one of:
 #   root      not run as root
-#   system    not Ubuntu 26.04 on arm64
+#   system    not the system the package was made for (@SYSTEM@), on arm64
 #   files     a file of the package is missing or its sum is not the manifest's
-#   network   Ubuntu's archive could not be reached in 3 minutes
+#   network   the system's archive could not be reached in 3 minutes
 #   headers   the running kernel's headers could not be installed
-#   packages  apt could not install the three packages and their dependencies
+#   packages  apt (dnf) could not install the three packages and their dependencies
 #   module    DKMS did not build or install pvg.ko for the running kernel
 #   account   no account to start the desktop for
 #
@@ -32,6 +32,8 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 version=@VERSION@
+# The system the package was made on, as os-release names it.
+system="@SYSTEM@"
 log=/var/log/guesthouse/driver-install.log
 serial() { echo "guesthouse: $*" > /dev/ttyAMA0 2>/dev/null || true; }
 note() { echo "install.sh: $*"; }
@@ -46,8 +48,19 @@ exec >> "$log" 2>&1
 note "$(date -u '+%Y-%m-%d %H:%M:%S') version $version from $here"
 
 . /etc/os-release
-[ "${ID:-}" = ubuntu ] && [ "${VERSION_ID:-}" = 26.04 ] && [ "$(dpkg --print-architecture)" = arm64 ] ||
-	fail system "${PRETTY_NAME:-unknown} $(dpkg --print-architecture 2>/dev/null)"
+# Fedora's package is .rpm files and dnf; the others' .deb files and apt.
+case "$system" in
+fedora\ *)
+	format=rpm
+	[ "${ID:-} ${VERSION_ID:-}" = "$system" ] && [ "$(uname -m)" = aarch64 ] ||
+		fail system "${PRETTY_NAME:-unknown} $(uname -m)"
+	;;
+*)
+	format=deb
+	[ "${ID:-} ${VERSION_ID:-}" = "$system" ] && [ "$(dpkg --print-architecture)" = arm64 ] ||
+		fail system "${PRETTY_NAME:-unknown} $(dpkg --print-architecture 2>/dev/null)"
+	;;
+esac
 
 # The files, against the manifest beside them.
 manifest=$here/guesthouse-linux-driver-latest.json
@@ -66,8 +79,41 @@ for entry in json.load(open(manifest))["files"]:
     shutil.copy(path, work)
 EOF
 # apt reads the packages as its own user, which a FAT disk may not let it.
-chmod 644 "$work"/*.deb
+chmod 644 "$work"/*.$format
 
+chosen=$(cat /etc/guesthouse/desktop 2>/dev/null || true)
+case ${1:-} in --gnome) chosen=gnome ;; --plasma) chosen=plasma ;; esac
+case ${GUESTHOUSE_DESKTOP:-} in gnome | plasma) chosen=$GUESTHOUSE_DESKTOP ;; esac
+case $chosen in gnome | plasma) ;; *) chosen= ;; esac
+
+if [ $format = rpm ]; then
+	# No weak dependencies, as apt's --no-install-recommends. One dnf at a
+	# time: at a first boot cloud-init may run one a while.
+	dnf="dnf -y --setopt=install_weak_deps=False"
+	dnf_wait() {
+		n=0
+		while pgrep -x 'dnf|dnf5' > /dev/null && [ $n -lt 120 ]; do sleep 5; n=$((n + 1)); done
+	}
+	tries=0
+	dnf_wait
+	until dnf -q makecache; do
+		tries=$((tries + 1))
+		[ $tries -ge 18 ] && fail network
+		sleep 10
+	done
+	dnf_wait
+	$dnf install "kernel-devel-$(uname -r)" || fail headers "kernel-devel-$(uname -r)"
+	# dkms brings kernel-devel-matched, and with it the newest kernel, whose
+	# initramfs dracut makes with zstd: the zstd program must be as new as
+	# libzstd then, which nothing else asks for.
+	$dnf upgrade zstd libzstd || true
+	extra=
+	[ -n "$chosen" ] && extra=$(ls "$work"/guesthouse-"$chosen"-"$version"-*.noarch.rpm)
+	# Five names at most, with no spaces in them.
+	# shellcheck disable=SC2086
+	$dnf install "$work"/pvg-dkms-*.rpm "$work"/pvg-mesa-*.rpm "$work"/guesthouse-desktop-*.rpm $extra ||
+		fail packages
+else
 export DEBIAN_FRONTEND=noninteractive
 # At a first boot cloud-init or unattended-upgrades may hold dpkg's lock a while.
 apt="apt-get -q -o DPkg::Lock::Timeout=600"
@@ -77,17 +123,22 @@ until $apt update; do
 	[ $tries -ge 18 ] && fail network
 	sleep 10
 done
-$apt -y install "linux-headers-$(uname -r)" || fail headers "linux-headers-$(uname -r)"
-chosen=$(cat /etc/guesthouse/desktop 2>/dev/null || true)
-case ${1:-} in --gnome) chosen=gnome ;; --plasma) chosen=plasma ;; esac
-case ${GUESTHOUSE_DESKTOP:-} in gnome | plasma) chosen=$GUESTHOUSE_DESKTOP ;; esac
+headers="linux-headers-$(uname -r)"
+# Debian 13 runs the kernel of trixie-backports, whose headers pvg-dkms needs
+# by their metapackage (>= 7): apt takes trixie's own (6.12) unless told.
+# The metapackage brings the headers of each later backports kernel as well.
+[ "${ID:-}" = debian ] && headers="$headers linux-headers-arm64/trixie-backports"
+# Two names at most, with no spaces in them.
+# shellcheck disable=SC2086
+$apt -y install $headers || fail headers "$headers"
 extra=
-case $chosen in gnome | plasma) extra="$work/guesthouse-${chosen}_${version}_all.deb" ;; *) chosen= ;; esac
+[ -n "$chosen" ] && extra="$work/guesthouse-${chosen}_${version}_all.deb"
 # debconf would ask which display manager when GDM and SDDM are both there.
 [ "$chosen" = plasma ] && echo "sddm shared/default-x-display-manager select sddm" | debconf-set-selections
 [ "$chosen" = gnome ] && echo "gdm3 shared/default-x-display-manager select gdm3" | debconf-set-selections
 $apt -y install --no-install-recommends "$work"/pvg-dkms_*.deb "$work"/pvg-mesa_*.deb \
 	"$work"/guesthouse-desktop_*.deb $extra || fail packages
+fi
 dkms status -m pvg -v "$version" -k "$(uname -r)" | grep -q installed ||
 	fail module "$(dkms status -m pvg 2>&1)"
 modinfo -k "$(uname -r)" pvg > /dev/null || fail module "modinfo finds no pvg"

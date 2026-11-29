@@ -10,8 +10,10 @@ if [ -z "$account" ] || ! id "$account" > /dev/null 2>&1; then
 fi
 echo gnome > /etc/guesthouse/desktop
 systemctl disable "guesthouse-desktop@$account.service" 2> /dev/null || true
-# GDM's own file: sign the account in, Wayland on.
+# GDM's own file: sign the account in, Wayland on. Ubuntu's GDM reads
+# custom.conf, Debian's daemon.conf.
 conf=/etc/gdm3/custom.conf
+[ -f /etc/gdm3/daemon.conf ] && conf=/etc/gdm3/daemon.conf
 [ -f "$conf" ] || printf '[daemon]\n' > "$conf"
 sed -i -e '/^AutomaticLoginEnable *=/d' -e '/^AutomaticLogin *=/d' -e '/^WaylandEnable *=/d' "$conf"
 sed -i "/^\[daemon\]/a AutomaticLoginEnable=true\nAutomaticLogin=$account\nWaylandEnable=true" "$conf"
@@ -28,6 +30,12 @@ echo /usr/sbin/gdm3 > /etc/X11/default-display-manager
 systemctl disable sddm.service 2> /dev/null || true
 systemctl daemon-reload || true
 systemctl enable -f gdm3.service || true
+# Debian's GDM unit has no [Install] section: display-manager.service is a
+# link gdm3's own postinst makes from /etc/X11/default-display-manager, which
+# was not written yet when it ran. The same link, as it would make it.
+if [ -e /usr/lib/systemd/system/gdm3.service ]; then
+	ln -sf /usr/lib/systemd/system/gdm3.service /etc/systemd/system/display-manager.service
+fi
 systemctl enable guesthouse-gnome-prepare.service "guesthouse-gnome-up@$account.service" || true
 systemctl set-default graphical.target > /dev/null 2>&1 || true
 echo "guesthouse-gnome: GNOME for $account from the next boot"

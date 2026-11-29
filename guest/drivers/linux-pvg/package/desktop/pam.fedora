@@ -1,0 +1,8 @@
+# Guesthouse's desktop: weston, started by systemd as the account the
+# install made (guesthouse-desktop@.service). No password is asked.
+# Fedora's stack (authselect's password-auth), with pam_systemd in it.
+account    include      password-auth
+session    required     pam_loginuid.so
+session    optional     pam_keyinit.so force revoke
+session    required     pam_env.so readenv=1
+session    include      password-auth

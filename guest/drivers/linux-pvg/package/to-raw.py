@@ -25,7 +25,7 @@ def main():
         sys.exit(f"{target} is there already")
     work = tempfile.mkdtemp(prefix="to-raw.", dir="/tmp")
     sock_path = os.path.join(work, "qmp.sock")
-    proc = subprocess.Popen([qemu, "-M", "none", "-nodefaults", "-display", "none",
+    proc = subprocess.Popen([qemu, "-M", "none", "-accel", "qtest", "-nodefaults", "-display", "none",
                              "-qmp", f"unix:{sock_path},server,wait=off",
                              "-blockdev", f"driver=file,filename={source},node-name=srcf,read-only=on",
                              "-blockdev", "driver=qcow2,file=srcf,node-name=src,read-only=on"])

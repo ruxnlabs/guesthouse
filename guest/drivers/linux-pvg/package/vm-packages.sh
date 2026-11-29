@@ -8,16 +8,50 @@
 # not Ubuntu's: linux-headers-generic there). LLVM 21
 # (Ubuntu 26.04's own), clang, libclc and the SPIR-V translator only for
 # mesa_clc, a tool of the build; the Mesa that is packaged links no LLVM.
+#
+# On Debian 13 the same with its own LLVM 19, which has the SPIR-V translator
+# (backports' LLVM 21 has none), and spirv-tools, which holds what Ubuntu's
+# spirv-tools-dev does. The module is built for the backports kernel (7.3),
+# which the guest runs; PVG_HEADERS names its headers when the VM still runs
+# trixie's own 6.12.
+#
+# On Fedora 45 the same by dnf: kernel-devel of the running kernel (or
+# PVG_HEADERS), Fedora's LLVM (23, the default) for mesa_clc, with clang and
+# the SPIR-V translator of that version; no libclc, which mesa_clc for
+# KosmicKrisp does not use (and LLVM 23's has no pkg-config file). rpm-build
+# for the .rpm files.
 set -eu
 export DEBIAN_FRONTEND=noninteractive
+. /etc/os-release
+if [ "${ID:-}" = fedora ]; then
+	dnf -q -y --setopt=install_weak_deps=False install \
+		gcc gcc-c++ make dkms rpm-build git rsync file sudo curl ca-certificates xz tar \
+		"${PVG_HEADERS:-kernel-devel-$(uname -r)}" \
+		meson ninja-build pkgconf-pkg-config cmake bison flex \
+		python3-mako python3-pyyaml python3-packaging python3-ply \
+		glslang spirv-tools spirv-tools-devel patchelf \
+		llvm-devel clang clang-devel spirv-llvm-translator-devel \
+		libdrm-devel expat-devel zlib-ng-compat-devel libzstd-devel elfutils-libelf-devel systemd-devel \
+		wayland-devel wayland-protocols-devel libglvnd-devel vulkan-loader-devel \
+		libX11-devel libxcb-devel libXext-devel libXfixes-devel libxshmfence-devel \
+		libXxf86vm-devel libXrandr-devel
+	echo "vm-packages: done, $(rpm -qa | wc -l) packages"
+	exit 0
+fi
+llvm=21
+spirv="spirv-tools-dev"
+[ "${ID:-}" = debian ] && llvm=19 spirv=
 apt-get -q update
+# $spirv is empty or one name, and is left out when empty.
+# shellcheck disable=SC2086
 apt-get -q -y install --no-install-recommends \
 	build-essential dkms debhelper fakeroot dpkg-dev git rsync file sudo curl ca-certificates \
 	"${PVG_HEADERS:-linux-headers-$(uname -r)}" \
 	meson ninja-build pkg-config cmake bison flex \
 	python3-mako python3-yaml python3-packaging python3-ply \
-	glslang-tools spirv-tools spirv-tools-dev patchelf \
-	llvm-21-dev clang-21 libclang-21-dev libclang-cpp21-dev libclc-21-dev libllvmspirvlib-21-dev \
+	glslang-tools spirv-tools $spirv patchelf \
+	"llvm-$llvm-dev" "clang-$llvm" "libclang-$llvm-dev" "libclang-cpp$llvm-dev" "libclc-$llvm-dev" \
+	"libllvmspirvlib-$llvm-dev" \
 	libdrm-dev libexpat1-dev zlib1g-dev libzstd-dev libelf-dev libudev-dev \
 	libwayland-dev wayland-protocols libwayland-egl-backend-dev libglvnd-dev libvulkan-dev \
 	libx11-dev libx11-xcb-dev libxext-dev libxfixes-dev libxcb1-dev libxcb-dri3-dev \

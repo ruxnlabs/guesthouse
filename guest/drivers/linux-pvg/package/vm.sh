@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# The build VM: Ubuntu 26.04's arm64 cloud image as a raw disk, started by
+# The build VM: Ubuntu 26.04's arm64 cloud image as a raw disk (or Debian
+# 13's generic one, for Debian's package), started by
 # UEFI under our QEMU with a cloud-init seed of ours, 4 processors and 6 GiB,
 # no graphics device. It has a time limit and is reached by ssh on a port of
 # the Mac's loopback.
@@ -94,7 +95,9 @@ start)
 		fi
 		sleep 5
 	done
-	echo "build VM: ssh answers on port $port"
+	# Which system it is, for make-package.sh: "ubuntu 26.04" or "debian 13".
+	ssh_to '. /etc/os-release && echo "$ID $VERSION_ID"' > "$vm/system"
+	echo "build VM: ssh answers on port $port, $(cat "$vm/system")"
 	;;
 ssh)
 	ssh_to "$@"

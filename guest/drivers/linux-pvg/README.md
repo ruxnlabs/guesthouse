@@ -6,7 +6,7 @@ This is the Linux guest's driver for the Mac host's graphics device, and the pac
 
 - The device is the one macOS's ParavirtualizedGraphics framework gives a machine. Apple doesn't document its protocol. Everything this driver knows about it was seen from outside, on macOS 27.2.1 (26B131), so a macOS update can change it and break the driver. On the host side the graphics process also uses three framework classes Apple doesn't declare, which `docs/mac-host.md` names.
 - Guesthouse isn't affiliated with Apple, and the Mac app isn't distributed through the App Store.
-- It's early. It has been tried on one Mac, with Ubuntu 26.04 for arm64 on its own kernel (7.0).
+- It's early. It has been tried on one Mac, with Ubuntu 26.04 for arm64 on its own kernel (7.0), and with Debian 13 for arm64 on the kernel of trixie-backports (7.3).
 
 ## What's here
 
@@ -78,6 +78,34 @@ sh guest/drivers/linux-pvg/package/vm.sh $PWD ssh sudo sh -s < guest/drivers/lin
 sh guest/drivers/linux-pvg/package/vm.sh $PWD stop
 sh guest/drivers/linux-pvg/package/make-package.sh $PWD target/linux-pvg/package
 ```
+
+For a Debian 13 guest the package is made the same way on Debian's own generic arm64 cloud image (`debian-13-generic-arm64.qcow2` from cloud.debian.org) as the build VM, in a VM folder of its own; `vm.sh` notes which system the VM is, and `make-package.sh` keeps that Mesa apart (`target/linux-pvg/mesa-debian-13`). Debian 13's own kernel, 6.12, is too old for the module, so the VM needs the kernel of trixie-backports (7.3), as the guest gets it:
+
+```sh
+export PVG_VM=$PWD/target/linux-pvg/vm-debian PVG_VM_PORT=22641
+PVG_IMAGE=debian-13-generic-arm64.qcow2 sh guest/drivers/linux-pvg/package/vm.sh $PWD make
+sh guest/drivers/linux-pvg/package/vm.sh $PWD start 900
+sh guest/drivers/linux-pvg/package/vm.sh $PWD ssh 'sudo PVG_HEADERS=linux-headers-arm64/trixie-backports sh -s' < guest/drivers/linux-pvg/package/vm-packages.sh
+sh guest/drivers/linux-pvg/package/vm.sh $PWD ssh 'sudo DEBIAN_FRONTEND=noninteractive apt-get -y install linux-image-arm64/trixie-backports'
+sh guest/drivers/linux-pvg/package/vm.sh $PWD stop
+sh guest/drivers/linux-pvg/package/make-package.sh $PWD target/linux-pvg/package-debian
+```
+
+Its `install.sh` takes Debian 13 alone, its GNOME is Debian's (`gnome/control.debian`), and DKMS builds the module only for kernels from 7.0 on. The Mac app fetches it from a project of its own on the file site (`driver::LINUX_DEBIAN`), which nothing publishes yet.
+
+For a Fedora 45 guest (aarch64) the package is `.rpm` files, made the same way on Fedora's `Fedora-Cloud-Base-Generic-45-1.4.aarch64.qcow2` (from dl.fedoraproject.org, checked against `Fedora-Cloud-45-1.4-aarch64-CHECKSUM`). When the VM is Fedora, `make-package.sh` makes the packages with `vm-rpms.sh` instead of `vm-debs.sh`: the same five, with the same files and scriptlets, in Fedora's places (`/usr/lib64/gbm`, `/etc/gdm/custom.conf`), with Requires from `*/control.fedora` and the libraries our Mesa links found by rpmbuild. QEMU's socket paths must stay under 104 bytes, so the VM folder is reached by a short link:
+
+```sh
+ln -sfn $PWD/target/linux-pvg/fedora/vm /tmp/ghfed
+export PVG_VM=/tmp/ghfed PVG_VM_PORT=22651
+PVG_IMAGE=Fedora-Cloud-Base-Generic-45-1.4.aarch64.qcow2 sh guest/drivers/linux-pvg/package/vm.sh $PWD make
+sh guest/drivers/linux-pvg/package/vm.sh $PWD start 3600
+sh guest/drivers/linux-pvg/package/vm.sh $PWD ssh 'sudo sh -s' < guest/drivers/linux-pvg/package/vm-packages.sh
+PVG_VM_UP=yes sh guest/drivers/linux-pvg/package/make-package.sh $PWD target/linux-pvg/fedora/pkg
+sh guest/drivers/linux-pvg/package/vm.sh $PWD stop
+```
+
+Mesa is built with Fedora's GCC 16, which takes a `-Wnonnull` in Mesa's `src/air` for an error, so `make-package.sh` passes `-Wno-error=nonnull` there; it links no LLVM (mesa_clc is built with Fedora's LLVM 23). dkms brings `kernel-devel-matched` and with it Fedora's newest kernel, so DKMS builds the module for the running kernel and that one (7.2 and 7.3 were tried). dconf owns Fedora's `/etc/dconf/profile/user`, so `guesthouse-gnome` adds its database to that file instead of shipping one. The packages are unsigned: dnf installs them as local files (`install.sh` checks them against the manifest first), but plain `rpm -i` refuses them unless given `--nosignature`.
 
 Both fetch our Mesa at the commit `package/lib.sh` pins and wayland-protocols 1.50 at the sum Mesa's own wrap file names, and check both. `PVG_MESA_TREE` (and `PVG_MESA_COMMIT`) builds from a Mesa tree of your own instead. Nothing in the package is signed and it holds no key.
 

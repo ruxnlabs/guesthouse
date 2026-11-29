@@ -1,14 +1,16 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Makes Guesthouse's Linux driver package for Ubuntu 26.04 arm64, the folder
+# Makes Guesthouse's Linux driver package for the build VM's system, Ubuntu
+# 26.04 or Debian 13 on arm64, or Fedora 45 on aarch64 with .rpm files in
+# place of the .deb files (PVG_IMAGE of vm.sh make chose it), the folder
 # the Mac app takes (GUESTHOUSE_DRIVER_DIR) and puts on a disk labelled RUXN:
 #   install.sh                          installs the three below (and with --gnome or
 #                                       --plasma one of the last two), says how on /dev/ttyAMA0
 #   pvg-dkms_V_all.deb                  the kernel driver's sources, built by DKMS
 #   pvg-mesa_V_arm64.deb                our Mesa in /opt/pvg-mesa
 #   guesthouse-desktop_V_all.deb        weston at boot on the pvg device
-#   guesthouse-gnome_V_all.deb          Ubuntu's GNOME in place of weston
+#   guesthouse-gnome_V_all.deb          the system's GNOME in place of weston
 #   guesthouse-plasma_V_all.deb         KDE Plasma in place of weston
 #   guesthouse-linux-driver-latest.json the manifest: every file once, with its sum
 # from the commits it names: the driver (guest/drivers/linux-pvg of this repo) and
@@ -24,7 +26,8 @@
 #   PVG_MESA_TREE    a Mesa tree of one's own, PVG_MESA_COMMIT its commit (HEAD); without it
 #                    the pinned commit is fetched into target/linux-pvg/mesa-src
 #   PVG_MESA_STAGE   a Mesa install from build-mesa.sh for that commit, if there is one
-#                    (target/linux-pvg/mesa/stage-COMMIT is taken when it is there)
+#                    (target/linux-pvg/mesa/stage-COMMIT is taken when it is there, or
+#                    for Debian 13 target/linux-pvg/mesa-debian-13/stage-COMMIT)
 #   PVG_VM_UP        yes: the build VM runs already
 set -eu
 root=$(cd "$1" && pwd)
@@ -42,42 +45,78 @@ else
 	mesa=$(git -C "$mesa_tree" rev-parse --short=11 HEAD)
 fi
 vm="sh $here/vm.sh $root"
-stage=${PVG_MESA_STAGE:-$root/target/linux-pvg/mesa/stage-$mesa}
+# The build VM's system (vm.sh start notes it), which the packages are for:
+# a Mesa built on one is kept apart from one built on the other, as each
+# links its own system's libraries. A VM never started is started once to
+# learn it.
+vm_dir=${PVG_VM:-$root/target/linux-pvg/vm}
+if [ ! -f "$vm_dir/system" ] && [ "${PVG_VM_UP:-}" != yes ]; then
+	$vm start 900
+	$vm stop
+fi
+system=$(cat "$vm_dir/system" 2>/dev/null || echo "ubuntu 26.04")
+case $system in
+"ubuntu 26.04") mesa_out=$root/target/linux-pvg/mesa ;;
+*) mesa_out=$root/target/linux-pvg/mesa-$(echo "$system" | tr ' ' -) ;;
+esac
+# Fedora's packages are .rpm files, named with its release (1.fc45). Its
+# GCC 16 takes a -Wnonnull in Mesa's src/air for an error; it stays a warning.
+mesa_options=
+case $system in
+fedora\ *)
+	pvg_rpm_release=1.fc${system#fedora }
+	mesa_options="-Dc_args=-Wno-error=nonnull -Dcpp_args=-Wno-error=nonnull"
+	;;
+esac
+stage=${PVG_MESA_STAGE:-$mesa_out/stage-$mesa}
 if [ ! -d "$stage/opt/pvg-mesa" ]; then
 	protocols=$root/target/linux-pvg/wayland-protocols-1.50.tar.xz
 	pvg_fetch_protocols "$protocols"
-	PVG_WAYLAND_PROTOCOLS=$protocols PVG_OUT=$root/target/linux-pvg/mesa \
-		sh "$here/build-mesa.sh" "$root" "$mesa_tree" "$mesa"
+	# Empty or options with no spaces in them.
+	# shellcheck disable=SC2086
+	PVG_WAYLAND_PROTOCOLS=$protocols PVG_OUT=$mesa_out \
+		sh "$here/build-mesa.sh" "$root" "$mesa_tree" "$mesa" $mesa_options
 fi
 if [ "${PVG_VM_UP:-}" != yes ]; then
 	$vm start 900
 	trap '$vm stop' EXIT
 fi
-echo "make-package: version $version, driver $driver, Mesa $mesa"
+echo "make-package: version $version for $system, driver $driver, Mesa $mesa"
 
 # What goes into the VM: the driver at its commit, the Mesa install, this
 # folder as it is (it is packaging).
 src=$(mktemp -d /tmp/pvg-src.XXXXXX)
 in=$(mktemp -d /tmp/pvg-pkg.XXXXXX)
 git -C "$root" archive "$driver" guest/drivers/linux-pvg/driver guest/drivers/linux-pvg/uapi | tar -x -C "$src"
-pvg_stage_inputs "$in" "$here" "$src/drivers/linux-pvg" "$stage" "$mesa_tree" "$mesa" "$version" \
+pvg_stage_inputs "$in" "$here" "$src/guest/drivers/linux-pvg" "$stage" "$mesa_tree" "$mesa" "$version" \
 	"guest/drivers/linux-pvg at $driver" "$(pvg_mesa_source "$mesa_tree" "$mesa")"
 rm -rf "$src"
 $vm ssh 'rm -rf ~/pkg-in && mkdir ~/pkg-in'
 COPYFILE_DISABLE=1 tar -C "$in" -cf - . | $vm ssh 'tar -C ~/pkg-in -xf - 2>/dev/null'
 rm -rf "$in"
-$vm ssh sh -s < "$here/vm-debs.sh"
+if [ -n "$pvg_rpm_release" ]; then
+	$vm ssh sh -s < "$here/vm-rpms.sh"
+	# The same check with rpm: the module for the VM's running kernel. rpm
+	# itself takes no package without a signature (dnf takes local files).
+	$vm ssh "sudo rpm -i --nodeps --nosignature ~/pkg-out/pvg-dkms-$version-$pvg_rpm_release.noarch.rpm > ~/dkms-check.log 2>&1; \
+		dkms status -m pvg; modinfo -k \$(uname -r) -F vermagic pvg; sudo rpm -e pvg-dkms >> ~/dkms-check.log 2>&1; \
+		dkms status -m pvg | grep -q . && echo 'make-package: dkms remove left something' || true"
+else
+	$vm ssh sh -s < "$here/vm-debs.sh"
 
-# A check in the build VM: the DKMS package builds and installs the module
-# for the VM's kernel, which is Ubuntu 26.04's own.
-$vm ssh "sudo dpkg -i ~/pkg-out/pvg-dkms_${version}_all.deb > ~/dkms-check.log 2>&1; \
-	dkms status -m pvg; modinfo -F vermagic pvg; sudo dpkg -r pvg-dkms >> ~/dkms-check.log 2>&1; \
-	dkms status -m pvg | grep -q . && echo 'make-package: dkms remove left something' || true"
+	# A check in the build VM: the DKMS package builds and installs the module
+	# for the VM's kernel, which is the one the guest runs (Debian 13: backports').
+	# Debian's PATH for an account has no sbin, where dkms and modinfo are.
+	$vm ssh "PATH=\$PATH:/usr/sbin:/sbin; sudo dpkg -i ~/pkg-out/pvg-dkms_${version}_all.deb > ~/dkms-check.log 2>&1; \
+		dkms status -m pvg; modinfo -F vermagic pvg; sudo dpkg -r pvg-dkms >> ~/dkms-check.log 2>&1; \
+		dkms status -m pvg | grep -q . && echo 'make-package: dkms remove left something' || true"
+fi
 
 rm -rf "$out"
 mkdir -p "$out"
 $vm ssh 'tar -C ~/pkg-out -cf - .' | tar -C "$out" -xf -
-sed "s|@VERSION@|$version|" "$here/install.sh" > "$out/install.sh"
+# The system the packages were made on is the one install.sh takes.
+sed -e "s|@VERSION@|$version|" -e "s|@SYSTEM@|$system|" "$here/install.sh" > "$out/install.sh"
 chmod 755 "$out/install.sh"
 pvg_write_manifest "$out" "$version"
 ls -l "$out"

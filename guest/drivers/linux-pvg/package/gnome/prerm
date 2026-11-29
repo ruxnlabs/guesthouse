@@ -5,9 +5,17 @@ case $1 in
 remove | deconfigure)
 	account=$(head -1 /etc/guesthouse/desktop-user 2>/dev/null || true)
 	rm -f /etc/guesthouse/desktop
-	[ -f /etc/gdm3/custom.conf ] &&
-		sed -i -e '/^AutomaticLoginEnable *=/d' -e '/^AutomaticLogin *=/d' /etc/gdm3/custom.conf
+	for conf in /etc/gdm3/custom.conf /etc/gdm3/daemon.conf; do
+		if [ -f "$conf" ]; then
+			sed -i -e '/^AutomaticLoginEnable *=/d' -e '/^AutomaticLogin *=/d' "$conf"
+		fi
+	done
 	systemctl disable gdm3.service guesthouse-gnome-prepare.service || true
+	# The link postinst made, which disable leaves where GDM's unit cannot be
+	# enabled (Debian's).
+	case $(readlink /etc/systemd/system/display-manager.service 2>/dev/null) in
+	*/gdm3.service | */gdm.service) rm -f /etc/systemd/system/display-manager.service ;;
+	esac
 	if [ -n "$account" ]; then
 		systemctl disable "guesthouse-gnome-up@$account.service" || true
 		systemctl enable "guesthouse-desktop@$account.service" || true

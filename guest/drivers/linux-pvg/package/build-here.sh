@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Makes the Linux driver package on the Ubuntu 26.04 arm64 it runs on, a
+# Makes the Linux driver package on the Ubuntu 26.04 or Debian 13 arm64 it
+# runs on (Debian: with the backports kernel's headers), a
 # machine, a CI runner or a container, with no build VM: what make-package.sh
 # makes, from the same scripts. vm-mesa.sh builds our Mesa, vm-debs.sh makes
 # the .deb files, and DKMS builds the module once as a check. Run as root, or
@@ -25,8 +26,14 @@ here=$root/guest/drivers/linux-pvg/package
 version=${PVG_VERSION:-$(cat "$here/version.txt")}
 work=${PVG_WORK:-$root/target/linux-pvg/here}
 . /etc/os-release
-[ "${ID:-}" = ubuntu ] && [ "${VERSION_ID:-}" = 26.04 ] && [ "$(dpkg --print-architecture)" = arm64 ] || {
-	echo "build-here: this is for Ubuntu 26.04 on arm64, not ${PRETTY_NAME:-this system}" >&2
+system="${ID:-} ${VERSION_ID:-}"
+case $system in
+"ubuntu 26.04") headers_glob='linux-headers-*-generic' ;;
+"debian 13") headers_glob='linux-headers-*-arm64' ;;
+*) system= ;;
+esac
+[ -n "$system" ] && [ "$(dpkg --print-architecture)" = arm64 ] || {
+	echo "build-here: this is for Ubuntu 26.04 or Debian 13 on arm64, not ${PRETTY_NAME:-this system}" >&2
 	exit 1
 }
 sudo=
@@ -63,9 +70,9 @@ pvg_stage_inputs "$HOME/pkg-in" "$here" "$root/guest/drivers/linux-pvg" "$HOME/m
 sh "$here/vm-debs.sh"
 
 # The check: DKMS builds and installs the module from the package, for
-# Ubuntu 26.04's kernel. A container runs another kernel, so the kernel is
-# named, not taken from uname.
-kernel=${PVG_KERNEL:-$(find /usr/src -maxdepth 1 -name 'linux-headers-*-generic' | sed 's|.*/linux-headers-||' | sort -V | tail -1)}
+# the system's newest kernel (Debian 13: backports'). A container runs another
+# kernel, so the kernel is named, not taken from uname.
+kernel=${PVG_KERNEL:-$(find /usr/src -maxdepth 1 -name "$headers_glob" | sed 's|.*/linux-headers-||' | sort -V | tail -1)}
 [ -n "$kernel" ] || { echo "build-here: no kernel headers to check the module with" >&2; exit 1; }
 $sudo dpkg -i "$HOME/pkg-out/pvg-dkms_${version}_all.deb"
 $sudo dkms install -m pvg -v "$version" -k "$kernel" ||
@@ -80,7 +87,7 @@ fi
 rm -rf "$out"
 mkdir -p "$out"
 cp "$HOME"/pkg-out/*.deb "$out/"
-sed "s|@VERSION@|$version|" "$here/install.sh" > "$out/install.sh"
+sed -e "s|@VERSION@|$version|" -e "s|@SYSTEM@|$system|" "$here/install.sh" > "$out/install.sh"
 chmod 755 "$out/install.sh"
 pvg_write_manifest "$out" "$version"
 ls -l "$out"

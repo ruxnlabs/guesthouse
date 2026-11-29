@@ -1,0 +1,12 @@
+Package: guesthouse-gnome
+Version: @VERSION@
+Architecture: all
+Maintainer: Guesthouse contributors <144541403+s3k000@users.noreply.github.com>
+License: GPL-2.0-or-later
+Conflicts: guesthouse-plasma
+Depends: guesthouse-desktop = @VERSION@, gdm, gnome-shell, gnome-session, gnome-session-wayland-session, gnome-settings-daemon, gnome-control-center, nautilus, ptyxis, gnome-text-editor, dconf, adwaita-icon-theme, adwaita-sans-fonts, adwaita-mono-fonts
+Description: Guesthouse: Fedora's GNOME desktop on the Mac's graphics device
+ GNOME Shell (Fedora's session) in place of weston, through our Mesa (Zink on
+ KosmicKrisp), signed in at boot by GDM as the account the install made, at
+ the scale and with the keyboard layout the Mac app gives. Removing this package
+ gives the weston desktop back.
