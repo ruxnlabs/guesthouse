@@ -59,7 +59,7 @@ struct LibraryView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             Menu {
                 Button("Install Windows…") { library.installing = .windows }
-                Button("Install Ubuntu…") { library.installing = .ubuntu }
+                Button("Install Linux…") { library.installing = .lastLinux }
                 Divider()
                 Button("Use a Disk or Installer…") { library.showingNewMachine = true }
             } label: {

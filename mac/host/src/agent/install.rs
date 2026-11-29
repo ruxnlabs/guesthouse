@@ -20,10 +20,10 @@ use crate::protocol::{Secret, install_event_line};
 use crate::store;
 use crate::tools::{self, Places, Tool};
 use guesthouse_basics::clock::{Clock, RealClock};
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -38,7 +38,7 @@ pub(super) struct Tools {
     pub sizes: Sizes,
     /// The guest account's password, in memory only.
     pub password: Option<Secret>,
-    /// Ubuntu's desktop as the app sent it.
+    /// A Linux guest's desktop as the app sent it.
     pub desktop: Option<String>,
 }
 
@@ -58,8 +58,15 @@ pub(super) struct InstallSlot {
     tools: Tools,
 }
 
+impl InstallSlot {
+    /// Whether the install's thread is taking its steps.
+    pub(super) fn is_running(&self) -> bool {
+        self.running
+    }
+}
+
 const FAKE_DISK_GB: u64 = 1;
-/// The system's tar, which reads ISO 9660 images.
+/// The system's tar, which reads ISO 9660 images and xz-packed archives.
 const TAR: &str = "/usr/bin/tar";
 
 /// The Mac's side of the steps, with the agent's machines behind it.
@@ -112,6 +119,54 @@ impl MachineControl for AgentControl {
             ));
         }
         Ok(())
+    }
+
+    fn unpack_disk(&mut self, archive: &Path, name: &str, out: &Path) -> Result<(), String> {
+        let mut child = Command::new(TAR)
+            .arg("-xOf")
+            .arg(archive)
+            .arg(name)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("tar could not be started: {e}"))?;
+        let mut from = child.stdout.take().ok_or("tar gave no output.")?;
+        let written = File::create(out).map_err(|e| format!("Cannot make {}: {e}", out.display())).and_then(
+            |mut file| crate::install::sparse::copy(&mut from, &mut file).map_err(|e| e.to_string()),
+        );
+        let output = child.wait_with_output().map_err(|e| format!("tar did not end: {e}"))?;
+        match written {
+            Ok(_) if output.status.success() => Ok(()),
+            Ok(_) => Err(format!(
+                "{name} could not be taken from {}: {}",
+                archive.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+            Err(e) => Err(format!("{name} could not be written to {}: {e}", out.display())),
+        }
+    }
+
+    fn convert_disk(&mut self, image: &Path, out: &Path) -> Result<(), String> {
+        // The QEMU the request named, else the agent's, else the one its machines start with.
+        let qemu = self
+            .tools
+            .qemu
+            .as_ref()
+            .map(PathBuf::from)
+            .or_else(|| self.agent.shared.config.qemu.clone())
+            .or_else(|| {
+                // A signed build takes no QEMU from the environment or a lab's build.
+                if self.agent.shared.config.signed {
+                    return None;
+                }
+                tools::locate(Tool::PvgQemu, &Places::on_this_mac(Tool::PvgQemu, None, None, false))
+                    .ok()
+                    .map(|found| found.path)
+            })
+            .ok_or("No QEMU was found to make the disk with.")?;
+        fs::create_dir_all(&self.run_dir)
+            .map_err(|e| format!("Cannot make {}: {e}", self.run_dir.display()))?;
+        crate::install::convert::qcow2_to_raw(&qemu, image, out, &self.run_dir.join("convert.sock"))
     }
 
     fn start(&mut self, id: &str) -> Result<(), String> {

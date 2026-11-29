@@ -11,7 +11,7 @@ use super::fetch::{self, FetchError, Outcome, Request, Transport};
 use super::plan::{Guest, Step, space_needed_after_installer_gb};
 use super::runner::{Ended, Progress, Report, StepError, Steps};
 use super::state::{InstallInfo, Source, StepStatus};
-use super::{driver, password, ubuntu, windows};
+use super::{debian, driver, fedora, password, ubuntu, windows};
 use crate::store::MACHINE_FILE;
 use guesthouse_basics::json_file::write_json;
 use std::fs::{self, File};
@@ -25,6 +25,11 @@ pub trait MachineControl {
     fn make_stick(&mut self, image: &Path, files: &[PathBuf]) -> Result<(), String>;
     /// Files of a disc image, by their paths on it, into `folder` under the same paths.
     fn extract(&mut self, image: &Path, names: &[&str], folder: &Path) -> Result<(), String>;
+    /// The file `name` of a packed archive (`.tar.xz`) written to `out` as a sparse file, its
+    /// runs of zeros left as holes: a disk image that is mostly empty takes only what it holds.
+    fn unpack_disk(&mut self, archive: &Path, name: &str, out: &Path) -> Result<(), String>;
+    /// A qcow2 image copied into the raw disk `out` by QEMU, its zeros left as holes.
+    fn convert_disk(&mut self, image: &Path, out: &Path) -> Result<(), String>;
     /// One file of a Windows installer disc, by its path on it. Those discs are UDF, which
     /// `extract`'s tar does not read.
     fn read_windows_disc(&mut self, image: &Path, name: &str) -> Result<Vec<u8>, String>;
@@ -63,7 +68,7 @@ pub struct Setup {
     pub check_space: bool,
     /// Folders to look for QEMU's firmware in.
     pub firmware_dirs: Vec<PathBuf>,
-    /// The desktop an Ubuntu machine gets.
+    /// The desktop a Linux machine gets.
     pub desktop: crate::install::ubuntu::Desktop,
 }
 
@@ -86,6 +91,13 @@ const GUESS_CEILING: f64 = 0.95;
 /// The limits above stay as they are: these only say how fast the bar moves.
 const UBUNTU_INSTALL_USUAL_MS: u64 = 5 * 60_000;
 const UBUNTU_DRIVER_USUAL_MS: u64 = 2 * 60_000;
+/// Debian's first start (the kernel of backports and a restart's worth of packages) and its driver
+/// step, which brings the whole desktop as well, as Ubuntu's does.
+const DEBIAN_INSTALL_USUAL_MS: u64 = 4 * 60_000;
+const DEBIAN_DRIVER_USUAL_MS: u64 = 8 * 60_000;
+/// The key of `machine.json` that names a Debian machine's packed image until its disk is made.
+/// Not `installer`, which a start puts in the machine as a disc to boot from.
+const DISK_IMAGE_KEY: &str = "disk_image";
 const WINDOWS_COMPUTER_NAME: &str = "GUESTHOUSE";
 const WINDOWS_EDITION: &str = "Windows 11 Pro";
 
@@ -119,9 +131,14 @@ pub fn set_keys(folder: &Path, changes: &[(&str, Option<&str>)]) -> Result<(), S
 
 /// The installer the fetch named in the machine's file.
 fn installer_of(folder: &Path) -> Option<PathBuf> {
+    path_key(folder, "installer")
+}
+
+/// A path the machine's file holds under `key`.
+fn path_key(folder: &Path, key: &str) -> Option<PathBuf> {
     let text = fs::read_to_string(folder.join(MACHINE_FILE)).ok()?;
     let settings: serde_json::Value = serde_json::from_str(&text).ok()?;
-    settings["installer"].as_str().map(PathBuf::from)
+    settings[key].as_str().map(PathBuf::from)
 }
 
 /// Reads a firmware file, which QEMU's own folder may keep compressed.
@@ -177,6 +194,28 @@ impl RealSteps<'_> {
         self.setup.machines.join(&self.setup.id)
     }
 
+    /// A published image into the downloads' `folder`, checked against `checksum`, with its
+    /// progress shown. None when the person stopped it.
+    fn download(
+        &mut self,
+        folder: &str,
+        url: &str,
+        name: &str,
+        checksum: &str,
+        progress: Progress,
+    ) -> Result<Option<PathBuf>, StepError> {
+        let folder = self.setup.downloads.join(folder);
+        let request = Request { url, folder: &folder, name, checksum, size: None };
+        let outcome = fetch::download(self.transport, &request, &mut |done, total| {
+            progress(Report::Bytes(done, Some(total)))
+        })
+        .map_err(from_fetch)?;
+        Ok(match outcome {
+            Outcome::Done(path) => Some(path),
+            Outcome::Stopped => None,
+        })
+    }
+
     fn fetch(&mut self, info: &InstallInfo, progress: Progress) -> Result<Ended, StepError> {
         let installer = match (self.setup.guest, &info.source) {
             (Guest::Windows, Source::File { path }) => {
@@ -188,7 +227,7 @@ impl RealSteps<'_> {
                     "Windows needs an installer you choose. Save the Windows 11 installer for ARM from Microsoft's page, then choose it here.",
                 ));
             }
-            (Guest::Ubuntu, Source::File { path }) => {
+            (Guest::Ubuntu | Guest::Debian | Guest::Fedora, Source::File { path }) => {
                 let path = PathBuf::from(path);
                 if !path.is_file() {
                     return Err(StepError::coded(
@@ -204,34 +243,52 @@ impl RealSteps<'_> {
                     .text(&format!("{}{}", ubuntu::RELEASE_URL, ubuntu::SUMS_FILE))
                     .map_err(from_fetch)?;
                 let image = ubuntu::pick_image(&sums).map_err(StepError::new)?;
-                let folder = self.setup.downloads.join("ubuntu");
-                let request = Request {
-                    url: &image.url,
-                    folder: &folder,
-                    name: &image.name,
-                    sha256: &image.sha256,
-                    size: None,
-                };
-                match fetch::download(self.transport, &request, &mut |done, total| {
-                    progress(Report::Bytes(done, Some(total)))
-                })
-                .map_err(from_fetch)?
-                {
-                    Outcome::Done(path) => path,
-                    Outcome::Stopped => return Ok(Ended::Stopped),
+                match self.download("ubuntu", &image.url, &image.name, &image.sha256, progress)? {
+                    Some(path) => path,
+                    None => return Ok(Ended::Stopped),
+                }
+            }
+            (Guest::Debian, Source::Download) => {
+                let sums = self
+                    .transport
+                    .text(&format!("{}{}", debian::RELEASE_URL, debian::SUMS_FILE))
+                    .map_err(from_fetch)?;
+                let image = debian::pick_image(&sums).map_err(StepError::new)?;
+                match self.download("debian", &image.url, &image.name, &image.sha512, progress)? {
+                    Some(path) => path,
+                    None => return Ok(Ended::Stopped),
+                }
+            }
+            (Guest::Fedora, Source::Download) => {
+                // The checksum file is named for the compose, which the folder's listing says.
+                let listing = self.transport.text(fedora::RELEASE_URL).map_err(from_fetch)?;
+                let sums_name = fedora::sums_name(&listing).map_err(StepError::new)?;
+                let sums = self
+                    .transport
+                    .text(&format!("{}{sums_name}", fedora::RELEASE_URL))
+                    .map_err(from_fetch)?;
+                let image = fedora::pick_image(&sums).map_err(StepError::new)?;
+                match self.download("fedora", &image.url, &image.name, &image.sha256, progress)? {
+                    Some(path) => path,
+                    None => return Ok(Ended::Stopped),
                 }
             }
         };
-        set_keys(&self.folder(), &[("installer", Some(&installer.display().to_string()))])?;
+        // A cloud image becomes the machine's disk; it is no disc to start from.
+        let cloud = matches!(self.setup.guest, Guest::Debian | Guest::Fedora);
+        let key = if cloud { DISK_IMAGE_KEY } else { "installer" };
+        set_keys(&self.folder(), &[(key, Some(&installer.display().to_string()))])?;
         // The driver comes with the installer, so a missing package stops the install here and
         // not an hour in. A folder named by the lab takes its place.
         if self.setup.guest == Guest::Windows && self.lab_folder(driver::SCRIPT).is_none() {
             driver::fetch_package(self.transport, &self.setup.downloads).map_err(from_fetch)?;
         }
-        // Ubuntu can be opened without it, so a package that is not there is said at the driver
-        // step, where that is offered.
-        if self.setup.guest == Guest::Ubuntu && self.lab_folder(driver::LINUX_SCRIPT).is_none() {
-            let _ = driver::fetch_package_of(&driver::LINUX, self.transport, &self.setup.downloads);
+        // A Linux guest can be opened without it, so a package that is not there is said at the
+        // driver step, where that is offered.
+        if let Some(package) = linux::package_of(self.setup.guest)
+            && self.lab_folder(driver::LINUX_SCRIPT).is_none()
+        {
+            let _ = driver::fetch_package_of(package, self.transport, &self.setup.downloads);
         }
         Ok(Ended::Done)
     }
@@ -290,7 +347,7 @@ impl RealSteps<'_> {
             Guest::Windows => installer_of(&folder)
                 .and_then(|disc| self.control.read_windows_disc(&disc, windows::LANGUAGES_FILE).ok())
                 .and_then(|text| windows::disc_ui_language(&text)),
-            Guest::Ubuntu => None,
+            Guest::Ubuntu | Guest::Debian | Guest::Fedora => None,
         };
         let label = match self.setup.guest {
             Guest::Windows => {
@@ -331,6 +388,10 @@ impl RealSteps<'_> {
                 if let Some(installer) = installer_of(&folder) {
                     self.ubuntu_installer_boot(&installer)?;
                 }
+                "CIDATA"
+            }
+            Guest::Debian | Guest::Fedora => {
+                self.cloud_answers(&answers, &account, &secret)?;
                 "CIDATA"
             }
         };
@@ -410,12 +471,19 @@ impl RealSteps<'_> {
     /// An empty disk and firmware variables, each time the system is installed: after an install
     /// that stopped, Windows Setup found its own half-done copy on the disk and asked whether this
     /// was an upgrade, and the variables still named the old boot manager. Nothing on a disk being
-    /// installed is worth keeping.
+    /// installed is worth keeping. A guest set up from a cloud image has no installer to fill an
+    /// empty disk: its fresh disk is the image, which its first start then sets up.
     fn fresh_disk(&mut self) -> Result<(), StepError> {
         let folder = self.folder();
-        File::create(folder.join("disk.img"))
-            .and_then(|file| file.set_len(self.setup.disk_gb * 1024 * 1024 * 1024))
-            .map_err(|e| StepError::new(format!("Cannot make the disk: {e}")))?;
+        let disk = folder.join("disk.img");
+        let size = self.setup.disk_gb * 1024 * 1024 * 1024;
+        if matches!(self.setup.guest, Guest::Debian | Guest::Fedora) {
+            self.image_disk(&folder, &disk, size)?;
+        } else {
+            File::create(&disk)
+                .and_then(|file| file.set_len(size))
+                .map_err(|e| StepError::new(format!("Cannot make the disk: {e}")))?;
+        }
         let (_, vars) = find_firmware(&self.setup.firmware_dirs)?;
         fs::write(folder.join("vars.fd"), vars)
             .map_err(|e| StepError::new(format!("Cannot write the firmware: {e}")))
@@ -437,6 +505,7 @@ impl RealSteps<'_> {
         let usual = match guest {
             Guest::Windows => SYSTEM_INSTALL_MAX_MS,
             Guest::Ubuntu => UBUNTU_INSTALL_USUAL_MS,
+            Guest::Debian | Guest::Fedora => DEBIAN_INSTALL_USUAL_MS,
         };
         if guest == Guest::Windows {
             self.pass_boot_prompt()?;
@@ -453,20 +522,32 @@ impl RealSteps<'_> {
                     "autoinstall",
                     "Ubuntu's installer reported an error. Its log is in the machine's serial.log.",
                 ))),
-                Guest::Ubuntu => text.contains(ubuntu::FINISHED).then_some(Ok(())),
+                Guest::Debian | Guest::Fedora if text.contains(ubuntu::FAILED) => {
+                    Some(Err(StepError::coded(
+                        "autoinstall",
+                        format!(
+                            "{}'s first start reported an error. Its log is in the machine's serial.log.",
+                            guest.title()
+                        ),
+                    )))
+                }
+                Guest::Ubuntu | Guest::Debian | Guest::Fedora => {
+                    text.contains(ubuntu::FINISHED).then_some(Ok(()))
+                }
             },
         )?;
         if heard.is_none() {
             return Ok(Ended::Stopped);
         }
-        // Ubuntu powers itself off when it has finished; wait for that, so the next start is its own.
-        if guest == Guest::Ubuntu {
+        // A Linux guest powers itself off when it has finished; wait for that, so the next start is
+        // its own.
+        if guest.is_linux() {
             let began = self.control.now_ms();
             while self.control.machine_state(&id).0 != "off" {
                 if self.control.now_ms() - began >= POWER_OFF_MAX_MS {
                     return Err(StepError::coded(
                         "timeout",
-                        "Ubuntu did not turn itself off when it had finished.",
+                        format!("{} did not turn itself off when it had finished.", guest.title()),
                     ));
                 }
                 self.control.sleep_ms(POLL_MS);
@@ -476,8 +557,8 @@ impl RealSteps<'_> {
     }
 
     fn install_driver(&mut self, progress: Progress) -> Result<Ended, StepError> {
-        if self.setup.guest == Guest::Ubuntu {
-            return self.ubuntu_driver(progress);
+        if self.setup.guest.is_linux() {
+            return self.linux_driver(progress);
         }
         let heard = self.wait_for(DRIVER_MAX_MS, DRIVER_MAX_MS, 0, progress, |text| {
             if let Some(line) = text.lines().find(|l| l.contains(windows::marker::DRIVER_FAILED)) {
@@ -494,7 +575,7 @@ impl RealSteps<'_> {
 
     fn first_start(&mut self, info: &InstallInfo, progress: Progress) -> Result<Ended, StepError> {
         let folder = self.folder();
-        set_keys(&folder, &[("installer", None), ("stick", None)])?;
+        set_keys(&folder, &[("installer", None), ("stick", None), (DISK_IMAGE_KEY, None)])?;
         self.forget_answers()?;
         match self.setup.guest {
             Guest::Windows => {
@@ -504,9 +585,9 @@ impl RealSteps<'_> {
                 })?;
                 Ok(if heard.is_some() { Ended::Done } else { Ended::Stopped })
             }
-            Guest::Ubuntu => {
+            Guest::Ubuntu | Guest::Debian | Guest::Fedora => {
                 let with_driver = info.status_of(Step::InstallDriver) == StepStatus::Done;
-                self.ubuntu_first_start(with_driver, progress)
+                self.linux_first_start(with_driver, progress)
             }
         }
     }

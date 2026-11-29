@@ -5,7 +5,7 @@ import SwiftUI
 /// Writes what the app's own windows show to image files, for a run with no one at the screen
 /// (the screen may be locked, and then nothing else can capture a window): `--snapshot PREFIX`
 /// with `--snapshot-at 5,12` writes `PREFIX-5s-1.png` for the first window at five seconds, and
-/// so on. `--appearance light|dark` sets how it is drawn, `--open-install windows|ubuntu` opens
+/// so on. `--appearance light|dark` sets how it is drawn, `--open-install windows|ubuntu|debian|fedora` opens
 /// that confirmation sheet. Each window's own view is drawn, so a sheet is a file of its own.
 enum Snapshots {
     private static let arguments = CommandLine.arguments

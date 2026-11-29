@@ -38,6 +38,10 @@ pub const SCALE_FILE: &str = "opt/com.ruxn.guesthouse/scale";
 /// and the variant after a space (`de`, `ch fr`). Only when the Mac's is known.
 pub const KEYBOARD_FILE: &str = "opt/com.ruxn.guesthouse/keyboard";
 
+/// The system's serial number in the firmware's tables while a Linux machine has its answers: what
+/// cloud-init reads as "the seed is NoCloud's".
+pub const NOCLOUD_SMBIOS: &str = "type=1,serial=ds=nocloud";
+
 /// The scales a guest is started with: 2 for Sharp, 1 for Standard.
 pub const SCALES: [u32; 2] = [1, 2];
 
@@ -234,6 +238,12 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
             &format!("if=none,id=answers,format=raw,media=cdrom,readonly=on,file={}", value(answers)),
         ]);
         add(&["-device", "usb-storage,drive=answers"]);
+        // A Linux guest's cloud-init decides early in the start whether it has a seed, before a
+        // USB disc is there, and turns itself off when it finds none (Debian's cloud image does).
+        // The firmware's serial number says it is NoCloud's; cloud-init then finds the disc.
+        if linux {
+            add(&["-smbios", NOCLOUD_SMBIOS]);
+        }
     }
     if let Some(stick) = &launch.stick {
         add(&["-drive", &format!("if=none,id=stick,format=raw,file={}", value(stick))]);
@@ -622,6 +632,9 @@ mod tests {
         let mut without = installing.clone();
         without.installer_boot = None;
         let mut want = qemu_args(&without);
+        // The answers tell cloud-init by the firmware that they are its seed.
+        let answers = want.iter().position(|arg| arg == "usb-storage,drive=answers").unwrap();
+        assert_eq!(want[answers + 1..answers + 3], ["-smbios", NOCLOUD_SMBIOS]);
         let at = want.iter().position(|arg| arg == "usb-storage,drive=cd,bootindex=0").unwrap() + 1;
         let extra = [
             "-kernel",
@@ -636,6 +649,10 @@ mod tests {
         assert!(!qemu_args(&launch()).contains(&"-kernel".to_string()));
         // Ubuntu's installer reads its disc fast enough over USB: no second copy on SATA.
         assert!(!got.iter().any(|arg| arg.contains("cd-sata")));
+        // Neither without the answers nor for Windows.
+        let mut after = installing.clone();
+        after.answer_disc = None;
+        assert!(!qemu_args(&after).contains(&"-smbios".to_string()));
     }
 
     #[test]

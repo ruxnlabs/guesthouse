@@ -8,7 +8,7 @@ use crate::install::state::{Choice, Phase, StepStatus};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::install::fake::UBUNTU_BYTES;
+use crate::install::fake::{DEBIAN_BYTES, FEDORA_BYTES, UBUNTU_BYTES};
 
 const PASSWORD: &str = "k7mn-p3xq-ab9d-w4ht";
 
@@ -412,7 +412,7 @@ fn without_a_lab_folder_windows_fetches_the_published_package_and_puts_it_on_the
 
 #[test]
 fn an_install_without_its_password_stops_before_the_machine_is_started() {
-    for guest in [Guest::Windows, Guest::Ubuntu] {
+    for guest in [Guest::Windows, Guest::Ubuntu, Guest::Debian, Guest::Fedora] {
         let mut world = World::new("nopassword");
         world.password = None;
         let mut control = Control::default();
@@ -519,6 +519,107 @@ fn try_again_at_the_driver_step_fetches_the_package_again() {
         second.failure
     );
     assert!(control.stick_files.iter().any(|name| name == driver::LINUX_SCRIPT), "{:?}", control.stick_files);
+    let _ = fs::remove_dir_all(world.root);
+}
+
+#[test]
+fn debian_is_downloaded_unpacked_into_its_disk_set_up_by_its_seed_and_stops_at_the_driver() {
+    let world = World::new("debian");
+    let mut control = Control::default();
+    control.says = vec![(60_000, ubuntu::FINISHED.into())];
+    control.stops_at = Some(90_000);
+    let info = run(&world, Guest::Debian, Source::Download, &mut control, false, None);
+
+    // The image was kept and checked against its SHA-512, and named as the disk's source, not as
+    // a disc to start from.
+    let file = machine_file(&world);
+    assert!(file.get("installer").is_none());
+    let image = file["disk_image"].as_str().unwrap();
+    assert!(image.ends_with("debian/debian-13-generic-arm64.tar.xz"));
+    assert_eq!(fs::read(image).unwrap(), DEBIAN_BYTES);
+    // The disk is the image's disk, made as large as asked; no installer's kernel.
+    let folder = world.machines.join("m");
+    assert_eq!(control.extracted, [debian::DISK_IN_IMAGE]);
+    let disk = fs::read(folder.join("disk.img")).unwrap();
+    assert!(disk.starts_with(b"pretend this is disk.raw"));
+    assert_eq!(disk.len(), 1024 * 1024 * 1024);
+    assert!(!folder.join("disk.img.part").exists());
+    assert!(file.get("installer_kernel").is_none());
+    // cloud-init's answers and the setup on a CIDATA disc.
+    let (label, text) = &control.discs[0];
+    assert_eq!(label, "CIDATA");
+    assert!(text.contains("#cloud-config") && text.contains("  - name: nick"));
+    assert!(text.contains("trixie-backports") && text.contains(&format!("nick:{PASSWORD}")));
+    assert!(text.contains("instance-id: guesthouse-m-"));
+
+    // It stopped at the driver step, naming Debian, with its choices.
+    assert_eq!(info.state, Phase::Failed);
+    let failure = info.failure.clone().unwrap();
+    assert_eq!((failure.step, failure.code.as_deref()), (Step::InstallDriver, Some("driver_download")));
+    assert!(failure.reason.contains("for Debian could not be downloaded"), "{}", failure.reason);
+    assert!(failure.reason.contains(driver::LINUX_DEBIAN_BASE_URL), "{}", failure.reason);
+    assert!(failure.choices.contains(&Choice::OpenWithoutDriver));
+
+    // Open without it: done, and the image is no longer named.
+    let mut after = info;
+    assert!(after.open_without_driver());
+    let mut control = Control { now: 200_000, ..Control::default() };
+    let done = run(&world, Guest::Debian, Source::Download, &mut control, false, Some(after));
+    assert_eq!(done.state, Phase::Done);
+    let file = machine_file(&world);
+    assert!(file.get("disk_image").is_none() && file.get("answer_disc").is_none());
+    let _ = fs::remove_dir_all(world.root);
+}
+
+#[test]
+fn a_debian_disk_smaller_than_its_image_is_refused_and_leaves_no_disk() {
+    let world = World::new("debian-small");
+    let folder = world.machines.join("m");
+    let image = world.root.join("image.tar.xz");
+    fs::write(&image, b"x").unwrap();
+    set_keys(&folder, &[(DISK_IMAGE_KEY, Some(&image.display().to_string()))]).unwrap();
+    let mut control = Control::default();
+    let mut steps = RealSteps {
+        setup: world.setup(Guest::Debian, false),
+        transport: &mut Network,
+        control: &mut control,
+    };
+    // Smaller than the stand-in's unpacked disk: no disk at all.
+    steps.setup.disk_gb = 0;
+    let error = steps.fresh_disk().unwrap_err();
+    assert!(error.message.contains("more than the 0 GB disk"), "{}", error.message);
+    assert!(!folder.join("disk.img").exists() && !folder.join("disk.img.part").exists());
+    let _ = fs::remove_dir_all(world.root);
+}
+
+#[test]
+fn fedora_is_found_by_its_checksum_file_copied_into_its_disk_and_set_up_by_its_seed() {
+    let world = World::new("fedora");
+    let mut control = Control::default();
+    control.says = vec![(60_000, ubuntu::FINISHED.into())];
+    control.stops_at = Some(90_000);
+    let info = run(&world, Guest::Fedora, Source::Download, &mut control, false, None);
+
+    let file = machine_file(&world);
+    assert!(file.get("installer").is_none());
+    let image = file["disk_image"].as_str().unwrap();
+    assert!(image.ends_with("fedora/Fedora-Cloud-Base-Generic-45-1.4.aarch64.qcow2"));
+    assert_eq!(fs::read(image).unwrap(), FEDORA_BYTES);
+    // QEMU made the disk from the qcow2 image, as large as asked.
+    assert_eq!(control.extracted, ["qcow2"]);
+    let disk = world.machines.join("m").join("disk.img");
+    assert_eq!(fs::metadata(&disk).unwrap().len(), 1024 * 1024 * 1024);
+    // cloud-init's answers with Fedora's groups and its own setup, on a CIDATA disc.
+    let (label, text) = &control.discs[0];
+    assert_eq!(label, "CIDATA");
+    assert!(text.contains("groups: [adm, audio, video, wheel]") && text.contains("localectl"));
+    assert!(!text.contains("trixie-backports"));
+
+    assert_eq!(info.state, Phase::Failed);
+    let failure = info.failure.clone().unwrap();
+    assert_eq!(failure.step, Step::InstallDriver);
+    assert!(failure.reason.contains("for Fedora could not be downloaded"), "{}", failure.reason);
+    assert!(failure.reason.contains(driver::LINUX_FEDORA_BASE_URL), "{}", failure.reason);
     let _ = fs::remove_dir_all(world.root);
 }
 

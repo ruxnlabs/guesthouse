@@ -1,21 +1,54 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
 
-/// The two systems Guesthouse can install, with the sizes it chooses for this Mac and the words
-/// the install screens use for them. Plain data and sentences, so the tests can reach it.
+/// The systems Guesthouse can install, with the sizes it chooses for this Mac and the words the
+/// install screens use for them. Plain data and sentences, so the tests can reach it.
 nonisolated enum InstallGuest: String, CaseIterable, Identifiable {
-    case windows, ubuntu
+    case windows, ubuntu, debian, fedora
 
     var id: String { rawValue }
 
     /// What the machine is called until the person changes it.
-    var defaultName: String { self == .windows ? "Windows 11" : "Ubuntu" }
+    var defaultName: String {
+        switch self {
+        case .windows: "Windows 11"
+        case .ubuntu: "Ubuntu"
+        case .debian: "Debian"
+        case .fedora: "Fedora"
+        }
+    }
 
     /// The name in headings: "Install Windows 11".
     var title: String { defaultName }
 
     /// The short name the step titles use: "Download Windows".
-    var shortName: String { self == .windows ? "Windows" : "Ubuntu" }
+    var shortName: String { self == .windows ? "Windows" : defaultName }
+
+    /// A Linux guest: downloaded by the app, with a desktop to choose and our driver as a package.
+    var isLinux: Bool { self != .windows }
+
+    /// The Linux systems, in the order Install Linux offers them.
+    static let linux: [InstallGuest] = [.ubuntu, .debian, .fedora]
+
+    /// The system and its release, as Install Linux's choice names it: "Debian 13".
+    var release: String {
+        switch self {
+        case .windows: "Windows 11"
+        case .ubuntu: "Ubuntu 26.04"
+        case .debian: "Debian 13"
+        case .fedora: "Fedora 45"
+        }
+    }
+
+    /// The system row of the confirmation.
+    var systemLine: String {
+        switch self {
+        case .windows: String(localized: "Windows 11 for ARM")
+        case .ubuntu: String(localized: "Ubuntu Server for ARM, downloaded from Ubuntu")
+        case .debian: String(localized: "Debian 13 for ARM, downloaded from Debian")
+        case .fedora: String(localized: "Fedora 45 for ARM, downloaded from Fedora")
+        }
+    }
 
     /// Memory and disk in gigabytes, as the core's `default_sizes` chooses them, and the most
     /// processors it gives by default.
@@ -33,7 +66,13 @@ nonisolated enum InstallGuest: String, CaseIterable, Identifiable {
     /// the system writes and a margin. The disk is a sparse file that holds only what the guest
     /// writes, so its full size is not needed, only warned about (`InstallText.spaceSentence`).
     func spaceNeededGB(diskGB: Int) -> Int {
-        let (installer, system) = self == .windows ? (6, 25) : (3, 12)
+        let (installer, system) =
+            switch self {
+            case .windows: (6, 25)
+            case .ubuntu: (3, 12)
+            case .debian: (1, 12)
+            case .fedora: (1, 14)
+            }
         return installer + min(system, diskGB) + 5
     }
 
@@ -43,7 +82,7 @@ nonisolated enum InstallGuest: String, CaseIterable, Identifiable {
     static let windowsInstallerPage = "https://www.microsoft.com/software-download/windows11arm64"
 }
 
-/// The desktop an Ubuntu machine starts to. The agent passes the word on to the guest, where the
+/// The desktop a Linux machine starts to. The agent passes the word on to the guest, where the
 /// driver package installs that desktop.
 nonisolated enum LinuxDesktop: String, CaseIterable, Identifiable {
     case gnome, plasma, weston
@@ -58,10 +97,15 @@ nonisolated enum LinuxDesktop: String, CaseIterable, Identifiable {
         }
     }
 
-    /// One line under the choice.
-    var detail: String {
+    /// One line under the choice, for the system it is chosen for.
+    func detail(for guest: InstallGuest) -> String {
         switch self {
-        case .gnome: String(localized: "Ubuntu's own desktop.")
+        case .gnome:
+            switch guest {
+            case .debian: String(localized: "Debian's own desktop.")
+            case .fedora: String(localized: "Fedora's own desktop.")
+            default: String(localized: "Ubuntu's own desktop.")
+            }
         case .plasma: String(localized: "KDE's desktop, in the style of Windows.")
         case .weston: String(localized: "A plain desktop with a terminal. Quickest to install, least memory.")
         }

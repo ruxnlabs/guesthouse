@@ -5,8 +5,9 @@ import SwiftUI
 /// The one question before an install: everything is already chosen for this Mac, and Customise
 /// opens the few things a person might change. Windows also needs the installer file, which
 /// Microsoft does not let an app fetch, so the sheet opens Microsoft's page and takes the file.
+/// Install Linux opens it on one Linux system, and its System row chooses among them.
 struct InstallConfirmSheet: View {
-    let guest: InstallGuest
+    @State private var guest: InstallGuest
     @Environment(Library.self) private var library
     @Environment(\.dismiss) private var dismiss
 
@@ -24,6 +25,10 @@ struct InstallConfirmSheet: View {
     private let hostGB = Int(ProcessInfo.processInfo.physicalMemory / 1_073_741_824)
     private let freeGB = Library.freeSpaceGB()
 
+    init(guest: InstallGuest) {
+        _guest = State(initialValue: guest)
+    }
+
     private var space: (text: String, enough: Bool, warning: String?) {
         InstallText.spaceSentence(needGB: guest.spaceNeededGB(diskGB: diskGB), freeGB: freeGB, diskGB: diskGB)
     }
@@ -37,7 +42,7 @@ struct InstallConfirmSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Install \(guest.title)").font(.title2.weight(.semibold))
+                Text(guest.isLinux ? "Install Linux" : "Install \(guest.title)").font(.title2.weight(.semibold))
                 Text("Everything below is already chosen for this Mac. Press Install and come back when it's done.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -46,7 +51,7 @@ struct InstallConfirmSheet: View {
                 systemRow
                 Divider()
                 nameRow
-                if guest == .ubuntu {
+                if guest.isLinux {
                     Divider()
                     desktopRow
                 }
@@ -76,6 +81,13 @@ struct InstallConfirmSheet: View {
         .padding(28)
         .frame(width: 560)
         .onAppear(perform: setDefaults)
+        .onChange(of: guest) { old, new in
+            // The name follows the system until the person gives one of their own.
+            let taken = library.machines.map(\.name)
+            if name == InstallText.freeName(old.defaultName, taken: taken) {
+                name = InstallText.freeName(new.defaultName, taken: taken)
+            }
+        }
     }
 
     // MARK: Rows
@@ -93,7 +105,7 @@ struct InstallConfirmSheet: View {
         row("System") {
             if guest == .windows {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Windows 11 for ARM")
+                    Text(guest.systemLine)
                     Text(installer.isEmpty ? "Get it from Microsoft, then choose it."
                          : URL(filePath: installer).lastPathComponent)
                         .font(.callout)
@@ -106,7 +118,15 @@ struct InstallConfirmSheet: View {
                     .help("Opens Microsoft's page in your browser")
                 Button("Choose…", action: chooseInstaller)
             } else {
-                Text("Ubuntu Server for ARM, downloaded from Ubuntu")
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker("System", selection: $guest) {
+                        ForEach(InstallGuest.linux) { Text($0.release).tag($0) }
+                    }
+                    .pickerStyle(.segmented).labelsHidden().fixedSize()
+                    Text(guest.systemLine).font(.callout).foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 8)
+                .disabled(starting)
                 Spacer()
             }
         }
@@ -130,7 +150,7 @@ struct InstallConfirmSheet: View {
                     ForEach(LinuxDesktop.allCases) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.segmented).labelsHidden().fixedSize()
-                Text(desktop.detail).font(.callout).foregroundStyle(.secondary)
+                Text(desktop.detail(for: guest)).font(.callout).foregroundStyle(.secondary)
             }
             .padding(.vertical, 8)
             Spacer()
@@ -233,9 +253,14 @@ struct InstallConfirmSheet: View {
             let error = await library.startInstall(
                 guest: guest, name: name.trimmingCharacters(in: .whitespaces),
                 file: needsInstaller ? installer : nil, sizes: sizes,
-                desktop: guest == .ubuntu ? desktop.rawValue : nil)
+                desktop: guest.isLinux ? desktop.rawValue : nil)
             starting = false
-            if let error { problem = error } else { dismiss() }
+            if let error {
+                problem = error
+            } else {
+                if guest.isLinux { UserDefaults.standard.set(guest.rawValue, forKey: SettingsKey.lastLinux) }
+                dismiss()
+            }
         }
     }
 }

@@ -120,7 +120,7 @@ final class AgentModel {
         await ask(["op": "device_drop", "machine": machine.agentID]).error
     }
 
-    /// Starts installing `guest` ("windows" or "ubuntu") in a new machine called `name`. Returns
+    /// Starts installing `guest` ("windows", "ubuntu", "debian" or "fedora") in a new machine called `name`. Returns
     /// the machine's id, or why it did not start.
     func install(
         name: String, guest: String, file: String?, qemu: String?, pvgHost: String?,

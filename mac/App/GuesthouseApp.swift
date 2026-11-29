@@ -78,9 +78,9 @@ struct AppCommands: Commands {
                 library.installing = .windows
             }
             .keyboardShortcut("n")
-            Button("Install Ubuntu…") {
+            Button("Install Linux…") {
                 openWindow(id: LibraryView.windowID)
-                library.installing = .ubuntu
+                library.installing = .lastLinux
             }
             Button("Use a Disk or Installer…") {
                 openWindow(id: LibraryView.windowID)

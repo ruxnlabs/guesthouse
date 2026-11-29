@@ -10,12 +10,13 @@ use std::fs;
 use std::path::Path;
 
 /// What a new machine is given unless the person chose otherwise: 8 GB for Windows, whose Setup
-/// is slow on less, and what Ubuntu needs for a desktop. Processors as `default_cores` says.
+/// is slow on less, and what Ubuntu, Debian and Fedora need for a desktop. Processors as
+/// `default_cores` says.
 pub fn default_sizes(guest: Guest, host_cores: u32) -> (u32, u64, u64) {
     let cores = default_cores(host_cores);
     match guest {
         Guest::Windows => (cores, 8192, 64),
-        Guest::Ubuntu => (cores, 4096, 32),
+        Guest::Ubuntu | Guest::Debian | Guest::Fedora => (cores, 4096, 32),
     }
 }
 

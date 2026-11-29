@@ -60,7 +60,7 @@ fn folder(name: &str) -> PathBuf {
 }
 
 fn request<'a>(folder: &'a Path, sha: &'a str) -> Request<'a> {
-    Request { url: "https://example.test/file.iso", folder, name: "file.iso", sha256: sha, size: None }
+    Request { url: "https://example.test/file.iso", folder, name: "file.iso", checksum: sha, size: None }
 }
 
 const CONTENT: &[u8] = b"an installer, as far as these tests go, with some length to it";

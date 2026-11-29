@@ -303,6 +303,8 @@ enum SettingsKey {
     static let autoCheckUpdates = "autoCheckUpdates"
     /// Whether the update check reads the nightly build's file (off unless the person turns it on).
     static let nightlyChannel = "nightlyChannel"
+    /// The Linux system last installed with Install Linux (`InstallGuest`'s raw value).
+    static let lastLinux = "lastLinux"
     /// When it last looked, as seconds since 1970, and what it found (the core's answer).
     static let updateCheckedAt = "updateCheckedAt"
     static let updateFound = "updateFound"

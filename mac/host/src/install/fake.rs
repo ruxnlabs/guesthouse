@@ -18,9 +18,17 @@ use std::path::{Path, PathBuf};
 
 /// The Ubuntu disc the stand-in network serves.
 pub const UBUNTU_BYTES: &[u8] = b"pretend this is the ubuntu server disc for arm64";
+/// The Debian image it serves.
+pub const DEBIAN_BYTES: &[u8] = b"pretend this is debian's generic cloud image for arm64";
+/// The Fedora image it serves.
+pub const FEDORA_BYTES: &[u8] = b"pretend this is fedora's generic cloud image for aarch64";
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn sha512_hex(bytes: &[u8]) -> String {
+    sha2::Sha512::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The version the stand-in driver package says it is.
@@ -36,7 +44,8 @@ fn driver_name(package_name: &str) -> String {
     format!("guesthouse-windows-driver-{FAKE_DRIVER_VERSION}-{package_name}")
 }
 
-/// Ubuntu's list of checksums and its disc, and the driver's manifest and files, from memory.
+/// Ubuntu's and Debian's lists of checksums and their images, and the driver's manifest and files,
+/// from memory.
 pub struct FakeNetwork;
 
 impl FakeNetwork {
@@ -44,6 +53,8 @@ impl FakeNetwork {
     fn body(url: &str) -> Vec<u8> {
         match url.strip_prefix(driver::WINDOWS_BASE_URL) {
             Some(name) => driver_bytes(name),
+            None if url.starts_with(super::debian::RELEASE_URL) => DEBIAN_BYTES.to_vec(),
+            None if url.starts_with(super::fedora::RELEASE_URL) => FEDORA_BYTES.to_vec(),
             None => UBUNTU_BYTES.to_vec(),
         }
     }
@@ -92,6 +103,23 @@ impl Transport for FakeNetwork {
             let manifest = format!(r#"{{"version":"{FAKE_DRIVER_VERSION}","files":[{}]}}"#, files.join(","));
             return driver_manifest::sign(&manifest, driver::MANIFEST_NAME, &stand_in_key().0)
                 .map_err(FetchError::new);
+        }
+        if url == format!("{}{}", super::debian::RELEASE_URL, super::debian::SUMS_FILE) {
+            return Ok(format!(
+                "{}  debian-13-generic-arm64.qcow2\n{}  {}\n",
+                sha512_hex(b"another"),
+                sha512_hex(DEBIAN_BYTES),
+                super::debian::IMAGE_NAME
+            ));
+        }
+        if url == super::fedora::RELEASE_URL {
+            return Ok(r#"<a href="Fedora-Cloud-45-1.4-aarch64-CHECKSUM">x</a>"#.to_string());
+        }
+        if url == format!("{}Fedora-Cloud-45-1.4-aarch64-CHECKSUM", super::fedora::RELEASE_URL) {
+            return Ok(format!(
+                "SHA256 (Fedora-Cloud-Base-Generic-45-1.4.aarch64.qcow2) = {}\n",
+                sha256_hex(FEDORA_BYTES)
+            ));
         }
         if !url.starts_with("https://cdimage.ubuntu.com/ubuntu/releases/26.04/release/") {
             return Err(FetchError::new(format!("{url} is not somewhere the stand-in knows.")));
@@ -231,7 +259,9 @@ impl FakeGuest {
                 (60_000, marker::DRIVER_INSTALLED.to_string()),
                 (90_000, marker::FIRST_START.to_string()),
             ],
-            super::plan::Guest::Ubuntu => vec![(30_000, ubuntu::FINISHED.to_string())],
+            super::plan::Guest::Ubuntu | super::plan::Guest::Debian | super::plan::Guest::Fedora => {
+                vec![(30_000, ubuntu::FINISHED.to_string())]
+            }
         };
         FakeGuest { says, stops_at: Some(45_000), real_pause_ms: 20, ..FakeGuest::default() }
     }
@@ -277,6 +307,22 @@ impl MachineControl for FakeGuest {
             self.extracted.push(name.to_string());
         }
         Ok(())
+    }
+
+    fn unpack_disk(&mut self, archive: &Path, name: &str, out: &Path) -> Result<(), String> {
+        if !archive.is_file() {
+            return Err(format!("{} is not there.", archive.display()));
+        }
+        self.extracted.push(name.to_string());
+        fs::write(out, format!("pretend this is {name}")).map_err(|e| e.to_string())
+    }
+
+    fn convert_disk(&mut self, image: &Path, out: &Path) -> Result<(), String> {
+        if !image.is_file() {
+            return Err(format!("{} is not there.", image.display()));
+        }
+        self.extracted.push("qcow2".to_string());
+        fs::write(out, b"pretend this is the qcow2 image made raw").map_err(|e| e.to_string())
     }
 
     fn start(&mut self, id: &str) -> Result<(), String> {

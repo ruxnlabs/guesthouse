@@ -4,7 +4,7 @@
 //! rest runs in tests with no network; `CurlTransport` is the real one (the system's `curl`, as
 //! the other hosts use).
 
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -87,8 +87,9 @@ pub struct Request<'a> {
     /// The folder the file goes in, which is made if need be.
     pub folder: &'a Path,
     pub name: &'a str,
-    /// The file's SHA-256 as its publisher gives it, in hex.
-    pub sha256: &'a str,
+    /// The file's checksum as its publisher gives it, in hex: a SHA-256 (64 digits), as Ubuntu and
+    /// the driver's manifests give, or a SHA-512 (128 digits), as Debian gives.
+    pub checksum: &'a str,
     /// Its size as the publisher gives it, when the publisher does (a manifest's optional
     /// `size`): used for the room check and the progress when the server will not say.
     pub size: Option<u64>,
@@ -103,8 +104,22 @@ fn checked_marker(file: &Path) -> PathBuf {
 
 /// The SHA-256 of a file, in lower-case hex.
 pub fn sha256_of(path: &Path) -> std::io::Result<String> {
+    digest_of::<Sha256>(path)
+}
+
+/// The SHA-512 of a file, in lower-case hex.
+pub fn sha512_of(path: &Path) -> std::io::Result<String> {
+    digest_of::<Sha512>(path)
+}
+
+/// The file's checksum of the kind `published` is: SHA-512 for 128 hex digits, else SHA-256.
+pub fn checksum_of(path: &Path, published: &str) -> std::io::Result<String> {
+    if published.len() == 128 { sha512_of(path) } else { sha256_of(path) }
+}
+
+fn digest_of<D: Digest>(path: &Path) -> std::io::Result<String> {
     let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = D::new();
     let mut buffer = vec![0u8; READ_CHUNK];
     loop {
         let read = file.read(&mut buffer)?;
@@ -131,7 +146,7 @@ pub fn download(
     let marker = checked_marker(&file);
     // Fetched and checked before: nothing to do.
     if file.is_file()
-        && fs::read_to_string(&marker).is_ok_and(|text| text.trim().eq_ignore_ascii_case(request.sha256))
+        && fs::read_to_string(&marker).is_ok_and(|text| text.trim().eq_ignore_ascii_case(request.checksum))
     {
         return Ok(Outcome::Done(file));
     }
@@ -185,9 +200,9 @@ pub fn download(
             head.length.unwrap_or(0)
         )));
     }
-    let sum =
-        sha256_of(&part).map_err(|e| FetchError::new(format!("Cannot read {}: {e}", part.display())))?;
-    if !sum.eq_ignore_ascii_case(request.sha256) {
+    let sum = checksum_of(&part, request.checksum)
+        .map_err(|e| FetchError::new(format!("Cannot read {}: {e}", part.display())))?;
+    if !sum.eq_ignore_ascii_case(request.checksum) {
         // What was fetched is not what the publisher published; none of it is kept.
         let _ = fs::remove_file(&part);
         return Err(FetchError {

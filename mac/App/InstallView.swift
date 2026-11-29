@@ -90,8 +90,8 @@ private struct InstallProgressView: View {
                 Text(subtitle).foregroundStyle(.secondary)
             }
             InstallStepList(install: install)
-            if install.current == "install_driver", install.guest == "ubuntu" {
-                Label("The driver is added to Ubuntu as a kernel module with its own graphics libraries. Guesthouse keeps it up to date.",
+            if install.current == "install_driver", install.installGuest.isLinux {
+                Label("The driver is added to \(install.installGuest.shortName) as a kernel module with its own graphics libraries. Guesthouse keeps it up to date.",
                       systemImage: "info.circle")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

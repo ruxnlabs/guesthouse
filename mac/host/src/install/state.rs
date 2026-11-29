@@ -108,7 +108,7 @@ pub struct InstallInfo {
     /// by a new agent makes the same disk. Not secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_gb: Option<u64>,
-    /// Ubuntu's desktop as the person chose it (`gnome`, `plasma`, `weston`), kept for the same
+    /// A Linux guest's desktop as the person chose it (`gnome`, `plasma`, `weston`), kept for the same
     /// reason. Left out, weston.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<String>,
@@ -124,11 +124,17 @@ fn usual_seconds(guest: Guest, step: Step) -> u64 {
     match (guest, step) {
         (Guest::Windows, Step::Fetch) => 600,
         (Guest::Ubuntu, Step::Fetch) => 300,
+        (Guest::Debian, Step::Fetch) => 60,
+        (Guest::Fedora, Step::Fetch) => 90,
         (_, Step::MakeDisk) => 20,
         (Guest::Windows, Step::InstallSystem) => 1500,
         (Guest::Ubuntu, Step::InstallSystem) => 600,
+        (Guest::Debian, Step::InstallSystem) => 300,
+        (Guest::Fedora, Step::InstallSystem) => 180,
         (Guest::Windows, Step::InstallDriver) => 120,
         (Guest::Ubuntu, Step::InstallDriver) => 180,
+        (Guest::Debian, Step::InstallDriver) => 600,
+        (Guest::Fedora, Step::InstallDriver) => 900,
         (_, Step::FirstStart) => 90,
     }
 }

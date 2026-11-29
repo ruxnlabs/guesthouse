@@ -82,3 +82,12 @@ extension Library {
         return values?.volumeAvailableCapacityForImportantUsage.map { InstallText.gigabytes($0) }
     }
 }
+
+extension InstallGuest {
+    /// The system Install Linux opens on: the one installed with it last, else Ubuntu.
+    static var lastLinux: InstallGuest {
+        UserDefaults.standard.string(forKey: SettingsKey.lastLinux)
+            .flatMap(InstallGuest.init(rawValue:))
+            .flatMap { $0.isLinux ? $0 : nil } ?? .ubuntu
+    }
+}

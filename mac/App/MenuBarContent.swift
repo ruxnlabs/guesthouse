@@ -28,10 +28,10 @@ struct MenuBarContent: View {
                 NSApp.activate()
                 library.installing = .windows
             }
-            menuButton("Install Ubuntu…") {
+            menuButton("Install Linux…") {
                 openWindow(id: LibraryView.windowID)
                 NSApp.activate()
-                library.installing = .ubuntu
+                library.installing = .lastLinux
             }
             menuButton("Use a Disk or Installer…") {
                 openWindow(id: LibraryView.windowID)

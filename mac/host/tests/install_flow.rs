@@ -138,6 +138,33 @@ fn ubuntu_installs_to_the_driver_step_and_opens_without_it_and_every_change_is_t
 }
 
 #[test]
+fn debian_installs_to_the_driver_step_and_the_agent_stays_while_nobody_watches() {
+    let support = Support::new("debian");
+    let agent = support.agent();
+    // Nobody subscribed and no machine running yet: the install alone keeps the agent.
+    let made = request(&agent, &install_line("Debian", "debian", None));
+    assert!(made.ok, "{:?}", made.error);
+    let id = made.machine.unwrap();
+    assert_eq!(id, "debian");
+    assert!(!agent.is_idle(), "the agent would leave in the middle of the download");
+
+    let stopped = wait_for(&agent, &id, "the driver step to fail", |i| i.failure.is_some());
+    let failure = stopped.failure.as_ref().unwrap();
+    assert_eq!((failure.step, failure.code.as_deref()), (Step::InstallDriver, Some("driver_download")));
+    assert!(failure.reason.contains("for Debian"), "{}", failure.reason);
+    assert_eq!(stopped.status_of(Step::InstallSystem), StepStatus::Done);
+    assert!(support.0.join("Downloads/debian/debian-13-generic-arm64.tar.xz").is_file());
+    let machine = support.0.join("Machines").join(&id);
+    assert!(machine.join("disk.img").is_file());
+    // Waiting for a choice, with the thread done, it may go.
+    let deadline = Instant::now() + WAIT;
+    while !agent.is_idle() {
+        assert!(Instant::now() < deadline, "the agent stays busy after the install stopped");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn windows_asks_for_an_installer_and_goes_on_with_the_one_chosen() {
     let support = Support::new("windows");
     let agent = support.agent();

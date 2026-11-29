@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Installing a guest from nothing, with one press: the plan (what is done, in what order, for a
-//! Windows or an Ubuntu machine), the state it is in (for the screens and for starting again after
+//! Windows, an Ubuntu, a Debian or a Fedora machine), the state it is in (for the screens and for starting again after
 //! the app was closed), the fetching of the installer, the answers the guest's installer is given,
 //! and the runner that takes one step after another.
 //!
@@ -10,13 +10,17 @@
 //!
 //! The names (`Step`, the failure, its choices) are the ones the install screens use.
 
+pub mod convert;
+pub mod debian;
 pub mod driver;
 pub mod fake;
+pub mod fedora;
 pub mod fetch;
 pub mod machine;
 pub mod password;
 pub mod plan;
 pub mod runner;
+pub mod sparse;
 pub mod state;
 pub mod steps;
 pub mod stick;

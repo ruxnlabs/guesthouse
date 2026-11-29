@@ -43,6 +43,14 @@
 //! manifest, which goes to the guest with them so the guest knows the version it installed. Its
 //! files and their words on the serial port are in `guest/drivers/linux-pvg/README.md`; `ubuntu` has the
 //! guest's side of it.
+//!
+//! **A Debian guest's package** (`LINUX_DEBIAN`) is the same package made on Debian 13
+//! (`make-package.sh` with Debian's cloud image as its build VM): its Mesa is built against
+//! Debian's libraries and its `install.sh` takes Debian 13 alone. It is served from a project of
+//! its own, `files.ruxn.com/p/guesthouse-linux-driver-debian/`, as its files have the same names
+//! as Ubuntu's, under a manifest of the same name, which the guest reads by that name. Nothing
+//! publishes it yet; until something does, the driver step says the download failed and offers to
+//! open Debian without it, and `GUESTHOUSE_DRIVER_DIR` names a folder made by hand.
 
 use super::fetch::{self, FetchError, Outcome, Request, Transport};
 use serde::Deserialize;
@@ -52,6 +60,11 @@ use std::path::{Path, PathBuf};
 /// Where the owner's file site serves the Linux driver's package: a project of its own, published by
 /// `.github/workflows/linux-package.yml`.
 pub const LINUX_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-linux-driver/";
+/// Where it would serve the Fedora guest's package (RPMs): a project of its own, published by
+/// nothing yet.
+pub const LINUX_FEDORA_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-linux-driver-fedora/";
+/// Where it would serve the Debian guest's package: a project of its own, published by nothing yet.
+pub const LINUX_DEBIAN_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-linux-driver-debian/";
 /// Where it serves the Windows driver's package: a project of its own, published by
 /// `.github/workflows/windows-pvg.yml`.
 pub const WINDOWS_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-windows-driver/";
@@ -103,6 +116,14 @@ pub const LINUX: Package = Package {
     required: &[LINUX_SCRIPT],
     manifest_in_guest: true,
 };
+
+/// Debian's: Ubuntu's in its shape, kept in a folder of its own.
+pub const LINUX_DEBIAN: Package =
+    Package { base: LINUX_DEBIAN_BASE_URL, folder: "linux-driver-debian", ..LINUX };
+
+/// Fedora's: made on Fedora 45 as RPMs, with the same `install.sh` and manifest.
+pub const LINUX_FEDORA: Package =
+    Package { base: LINUX_FEDORA_BASE_URL, folder: "linux-driver-fedora", ..LINUX };
 
 /// Files that hold a private key. A package with one is refused, whoever made it.
 const PRIVATE_KEY_ENDINGS: [&str; 5] = [".pfx", ".p12", ".pvk", ".key", ".snk"];
@@ -229,8 +250,13 @@ pub fn fetch_package_of(
     let parts = folder.join("parts");
     for entry in &manifest.files {
         let url = format!("{}{}", package.base, entry.name);
-        let request =
-            Request { url: &url, folder: &parts, name: &entry.name, sha256: &entry.sha256, size: entry.size };
+        let request = Request {
+            url: &url,
+            folder: &parts,
+            name: &entry.name,
+            checksum: &entry.sha256,
+            size: entry.size,
+        };
         match fetch::download(transport, &request, &mut |_, _| true)? {
             Outcome::Done(path) => {
                 fs::copy(&path, folder.join(&entry.package_name))

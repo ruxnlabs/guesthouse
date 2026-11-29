@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! What an install is made of: the same five steps for a Windows machine and an Ubuntu machine,
+//! What an install is made of: the same five steps for a Windows, an Ubuntu and a Debian machine,
 //! with each step's words as the install screens say them.
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 pub enum Guest {
     Windows,
     Ubuntu,
+    Debian,
+    Fedora,
 }
 
 impl Guest {
@@ -17,6 +19,8 @@ impl Guest {
         match name {
             "windows" => Some(Guest::Windows),
             "ubuntu" => Some(Guest::Ubuntu),
+            "debian" => Some(Guest::Debian),
+            "fedora" => Some(Guest::Fedora),
             _ => None,
         }
     }
@@ -26,14 +30,22 @@ impl Guest {
         match self {
             Guest::Windows => "Windows",
             Guest::Ubuntu => "Ubuntu",
+            Guest::Debian => "Debian",
+            Guest::Fedora => "Fedora",
         }
+    }
+
+    /// Whether the guest is a Linux one: our driver as a package, a desktop to choose, the
+    /// answers on a seed disc for cloud-init.
+    pub fn is_linux(self) -> bool {
+        matches!(self, Guest::Ubuntu | Guest::Debian | Guest::Fedora)
     }
 
     /// The `kind` the machine's file gets: what the store and the launcher call this guest.
     pub fn machine_kind(self) -> &'static str {
         match self {
             Guest::Windows => "windows",
-            Guest::Ubuntu => "linux",
+            Guest::Ubuntu | Guest::Debian | Guest::Fedora => "linux",
         }
     }
 }
@@ -81,8 +93,8 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// Windows and Ubuntu are two plans over the same machine: the same steps, each done its own
-    /// way by `steps`.
+    /// Windows, Ubuntu and Debian are plans over the same machine: the same steps, each done its
+    /// own way by `steps`.
     pub fn for_guest(guest: Guest) -> Plan {
         Plan { guest, steps: Step::ALL.to_vec() }
     }
@@ -97,6 +109,12 @@ const WINDOWS_INSTALLER_GB: u64 = 6;
 const WINDOWS_SYSTEM_GB: u64 = 25;
 const UBUNTU_INSTALLER_GB: u64 = 3;
 const UBUNTU_SYSTEM_GB: u64 = 12;
+/// Debian's is its cloud image, packed (0.3 GB); unpacked it is the start of the machine's disk.
+const DEBIAN_INSTALLER_GB: u64 = 1;
+const DEBIAN_SYSTEM_GB: u64 = 12;
+/// Fedora's is its qcow2 image (0.6 GB); copied, it is the start of the machine's disk.
+const FEDORA_INSTALLER_GB: u64 = 1;
+const FEDORA_SYSTEM_GB: u64 = 14;
 const INSTALL_MARGIN_GB: u64 = 5;
 
 /// The room an install needs on the Mac before it has fetched anything, in gigabytes: the
@@ -107,6 +125,8 @@ pub fn space_needed_gb(guest: Guest, disk_gb: u64) -> u64 {
     let installer = match guest {
         Guest::Windows => WINDOWS_INSTALLER_GB,
         Guest::Ubuntu => UBUNTU_INSTALLER_GB,
+        Guest::Debian => DEBIAN_INSTALLER_GB,
+        Guest::Fedora => FEDORA_INSTALLER_GB,
     };
     installer + space_needed_after_installer_gb(guest, disk_gb)
 }
@@ -118,6 +138,8 @@ pub fn space_needed_after_installer_gb(guest: Guest, disk_gb: u64) -> u64 {
     let system = match guest {
         Guest::Windows => WINDOWS_SYSTEM_GB,
         Guest::Ubuntu => UBUNTU_SYSTEM_GB,
+        Guest::Debian => DEBIAN_SYSTEM_GB,
+        Guest::Fedora => FEDORA_SYSTEM_GB,
     };
     system.min(disk_gb) + INSTALL_MARGIN_GB
 }
@@ -130,6 +152,8 @@ mod tests {
     fn both_guests_have_the_same_five_steps_in_order() {
         let windows = Plan::for_guest(Guest::Windows);
         assert_eq!(windows.steps, Plan::for_guest(Guest::Ubuntu).steps);
+        assert_eq!(windows.steps, Plan::for_guest(Guest::Debian).steps);
+        assert_eq!(windows.steps, Plan::for_guest(Guest::Fedora).steps);
         assert_eq!(windows.steps.len(), 5);
         assert_eq!(windows.steps[0], Step::Fetch);
         assert_eq!(windows.steps[4], Step::FirstStart);
@@ -139,6 +163,7 @@ mod tests {
     fn the_screens_words_are_the_designs() {
         assert_eq!(Step::Fetch.label(Guest::Windows).unwrap(), "Download Windows");
         assert_eq!(Step::InstallSystem.label(Guest::Ubuntu).unwrap(), "Install Ubuntu");
+        assert_eq!(Step::Fetch.label(Guest::Debian).unwrap(), "Download Debian");
         assert_eq!(
             Step::InstallDriver.label(Guest::Ubuntu).unwrap(),
             "Install the Guesthouse graphics driver"
@@ -156,5 +181,17 @@ mod tests {
         // After the download the installer is on the disk already and is not asked for again.
         assert_eq!(space_needed_after_installer_gb(Guest::Ubuntu, 32), 17);
         assert_eq!(space_needed_after_installer_gb(Guest::Windows, 64), 30);
+        assert_eq!(space_needed_gb(Guest::Debian, 32), 1 + 12 + 5);
+        assert_eq!(space_needed_gb(Guest::Fedora, 32), 1 + 14 + 5);
+    }
+
+    #[test]
+    fn debian_is_a_linux_machine_by_its_own_name() {
+        assert_eq!(Guest::from_name("debian"), Some(Guest::Debian));
+        assert_eq!(Guest::Debian.machine_kind(), "linux");
+        assert!(Guest::Debian.is_linux() && Guest::Ubuntu.is_linux() && !Guest::Windows.is_linux());
+        assert_eq!(serde_json::to_string(&Guest::Debian).unwrap(), "\"debian\"");
+        assert_eq!(Guest::from_name("fedora"), Some(Guest::Fedora));
+        assert!(Guest::Fedora.is_linux() && Guest::Fedora.machine_kind() == "linux");
     }
 }

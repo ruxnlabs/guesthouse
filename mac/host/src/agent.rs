@@ -318,10 +318,14 @@ impl Agent {
         self.shared.config.signed
     }
 
-    /// Nothing is running and nobody is listening: the agent may go.
+    /// Nothing is running, no install is under way and nobody is listening: the agent may go. An
+    /// install's download and disk come before its machine runs, and its machine is off between
+    /// two of its steps; the agent stays for them.
     pub fn is_idle(&self) -> bool {
         lock(&self.shared.subscribers).is_empty()
-            && !lock(&self.shared.slots).values().any(|slot| slot.status().is_alive())
+            && !lock(&self.shared.slots)
+                .values()
+                .any(|slot| slot.status().is_alive() || slot.install.is_running())
     }
 
     fn start(

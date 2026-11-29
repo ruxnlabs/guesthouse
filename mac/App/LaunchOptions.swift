@@ -32,14 +32,14 @@ nonisolated enum LaunchOptions {
     static let accept: String? = value(after: "--accept")
     static let decline: String? = value(after: "--decline")
 
-    /// `--install windows|ubuntu NAME [--installer FILE]`: install a guest in a new machine called
+    /// `--install windows|ubuntu|debian|fedora NAME [--installer FILE]`: install a guest in a new machine called
     /// NAME (Windows needs the installer file); `--install-status NAME` prints where it stands and
     /// `--install-cancel NAME` stops it. With `GUESTHOUSE_INSTALL_FAKE` set in the agent's
     /// environment it is all stand-ins, with no download and no machine.
     static let install: (guest: String, name: String)? = {
         let arguments = CommandLine.arguments
         guard let index = arguments.firstIndex(of: "--install"), index + 2 < arguments.count,
-              ["windows", "ubuntu"].contains(arguments[index + 1])
+              InstallGuest(rawValue: arguments[index + 1]) != nil
         else { return nil }
         return (arguments[index + 1], arguments[index + 2])
     }()

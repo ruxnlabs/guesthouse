@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Ubuntu's own parts of the steps: its installer started by its kernel, the driver from a disk
-//! labelled `RUXN`, and the first start, with or without the driver.
+//! The Linux guests' own parts of the steps: Ubuntu's installer started by its kernel, Debian's
+//! image unpacked into the disk and its answers, the driver from a disk labelled `RUXN`, and the
+//! first start, with or without the driver.
 
 use super::{
-    DRIVER_MAX_MS, FIRST_START_MAX_MS, GUESS_CEILING, POLL_MS, POWER_OFF_MAX_MS, RealSteps,
-    UBUNTU_DRIVER_USUAL_MS, UBUNTU_UP_MS, set_keys,
+    DEBIAN_DRIVER_USUAL_MS, DISK_IMAGE_KEY, DRIVER_MAX_MS, FIRST_START_MAX_MS, GUESS_CEILING, POLL_MS,
+    POWER_OFF_MAX_MS, RealSteps, UBUNTU_DRIVER_USUAL_MS, UBUNTU_UP_MS, path_key, set_keys,
 };
-use crate::install::driver::{self, LINUX};
+use crate::install::driver::{self, LINUX, LINUX_DEBIAN, LINUX_FEDORA, Package};
+use crate::install::plan::Guest;
 use crate::install::runner::{Ended, Progress, Report, StepError};
-use crate::install::ubuntu::{self, marker};
-use std::fs;
+use crate::install::{debian, fedora, ubuntu, ubuntu::marker};
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
 /// Where the installer's kernel and initrd are put in the machine's folder while it installs.
@@ -21,6 +23,16 @@ pub(super) const OPTION_ROM: &str = "pvgfb.rom";
 /// The keys of `machine.json` that only the installer's start needs.
 const INSTALLER_KEYS: [&str; 5] =
     ["installer", "answer_disc", "installer_kernel", "installer_initrd", "installer_command_line"];
+
+/// A Linux guest's driver package; none for Windows.
+pub(super) fn package_of(guest: Guest) -> Option<&'static Package> {
+    match guest {
+        Guest::Ubuntu => Some(&LINUX),
+        Guest::Debian => Some(&LINUX_DEBIAN),
+        Guest::Fedora => Some(&LINUX_FEDORA),
+        Guest::Windows => None,
+    }
+}
 
 /// The graphics device's option ROM, from the first of QEMU's folders that has one. QEMU keeps a
 /// device's ROMs in its data folder, beside the firmware.
@@ -59,6 +71,76 @@ impl RealSteps<'_> {
         Ok(())
     }
 
+    /// The seed disc's files for a guest set up from a cloud image, Debian or Fedora: cloud-init's
+    /// answers, the instance (new at each start of the answers, so a Try Again runs them again),
+    /// the setup script and what it puts in the system: the account file and the driver's service.
+    pub(super) fn cloud_answers(
+        &mut self,
+        answers: &Path,
+        account: &str,
+        secret: &str,
+    ) -> Result<(), StepError> {
+        let attempt = self.control.now_ms();
+        let (user_data, setup): (fn(_, _, _, _, _) -> String, String) = match self.setup.guest {
+            Guest::Fedora => (fedora::user_data, fedora::setup_script()),
+            _ => (debian::user_data, debian::setup_script()),
+        };
+        let files = [
+            (
+                "user-data",
+                user_data(
+                    account,
+                    &self.setup.id,
+                    &ubuntu::mac_time_zone(),
+                    self.setup.desktop,
+                    crate::keyboard_layout::mac_layout(),
+                ),
+            ),
+            ("meta-data", debian::meta_data(&self.setup.id, attempt)),
+            (debian::SETUP_FILE, setup),
+            (debian::ACCOUNT_FILE, ubuntu::account_file(account, secret)),
+            (ubuntu::DRIVER_SERVICE_FILE, ubuntu::DRIVER_SERVICE.to_string()),
+            (ubuntu::DRIVER_RUNNER_FILE, ubuntu::DRIVER_RUNNER.to_string()),
+        ];
+        for (name, text) in files {
+            fs::write(answers.join(name), text).map_err(|e| StepError::new(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// A cloud image's disk: the image the fetch named unpacked into it (Debian's `.tar.xz`) or
+    /// copied by QEMU (Fedora's qcow2), under another name until it is whole, then made `size`
+    /// bytes long, the rest a hole that cloud-init's first start gives to the root partition. A
+    /// disk asked for that is smaller than the image is refused.
+    pub(super) fn image_disk(&mut self, folder: &Path, disk: &Path, size: u64) -> Result<(), StepError> {
+        let title = self.setup.guest.title();
+        let image = path_key(folder, DISK_IMAGE_KEY).ok_or_else(|| {
+            StepError::coded("bad_installer", format!("{title}'s image is not known. Download it again."))
+        })?;
+        let part = folder.join("disk.img.part");
+        let _ = fs::remove_file(&part);
+        let made = match self.setup.guest {
+            Guest::Fedora => self.control.convert_disk(&image, &part),
+            _ => self.control.unpack_disk(&image, debian::DISK_IN_IMAGE, &part),
+        };
+        made.map_err(|m| StepError::coded("bad_installer", m))?;
+        let unpacked = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        if unpacked > size {
+            let _ = fs::remove_file(&part);
+            return Err(StepError::new(format!(
+                "{title}'s image is {} GB, more than the {} GB disk asked for.",
+                unpacked.div_ceil(1 << 30),
+                size >> 30
+            )));
+        }
+        OpenOptions::new()
+            .write(true)
+            .open(&part)
+            .and_then(|file| file.set_len(size))
+            .and_then(|()| fs::rename(&part, disk))
+            .map_err(|e| StepError::new(format!("Cannot make the disk: {e}")))
+    }
+
     /// The installer's kernel and initrd taken off its disc, for the firmware to start with the
     /// kernel line that runs the installer with no questions.
     pub(super) fn ubuntu_installer_boot(&mut self, installer: &Path) -> Result<(), StepError> {
@@ -82,27 +164,33 @@ impl RealSteps<'_> {
 
     /// The Linux package to install: the lab's folder when it holds one (it may hold Windows'
     /// instead, since one setting names both), else the one fetched with the installer.
-    fn linux_package(&self) -> Option<PathBuf> {
+    fn linux_package(&self, package: &Package) -> Option<PathBuf> {
         self.lab_folder(driver::LINUX_SCRIPT)
-            .or_else(|| driver::kept_package_of(&LINUX, &self.setup.downloads))
+            .or_else(|| driver::kept_package_of(package, &self.setup.downloads))
     }
 
     /// The driver on its disk and the machine started from its own disk with it. The service the
     /// answers put in installs it and says how it went; it restarts into the desktop when it
     /// worked and turns the machine off when it did not, so Try Again starts it once more.
-    pub(super) fn ubuntu_driver(&mut self, progress: Progress) -> Result<Ended, StepError> {
-        let dir = match self.linux_package() {
+    pub(super) fn linux_driver(&mut self, progress: Progress) -> Result<Ended, StepError> {
+        let guest = self.setup.guest;
+        let package = package_of(guest).unwrap_or(&LINUX);
+        let dir = match self.linux_package(package) {
             Some(dir) => dir,
             // Not fetched with the installer, or that failed: fetched now, so that Try Again
             // fetches again, and a failure says why it failed.
-            None => driver::fetch_package_of(&LINUX, self.transport, &self.setup.downloads).map_err(|e| {
-                StepError::coded(
-                    e.code.as_deref().unwrap_or("driver_download"),
-                    ubuntu::driver_download_failed(&e.message),
-                )
-            })?,
+            None => {
+                driver::fetch_package_of(package, self.transport, &self.setup.downloads).map_err(|e| {
+                    let message = match guest {
+                        Guest::Debian => debian::driver_download_failed(&e.message),
+                        Guest::Fedora => fedora::driver_download_failed(&e.message),
+                        _ => ubuntu::driver_download_failed(&e.message),
+                    };
+                    StepError::coded(e.code.as_deref().unwrap_or("driver_download"), message)
+                })?
+            }
         };
-        let files = driver::package_files_of(&LINUX, &dir).map_err(|m| StepError::coded("no_driver", m))?;
+        let files = driver::package_files_of(package, &dir).map_err(|m| StepError::coded("no_driver", m))?;
         let folder = self.folder();
         self.control
             .make_stick(&folder.join("stick.img"), &files)
@@ -115,7 +203,11 @@ impl RealSteps<'_> {
         if self.control.machine_state(&id).0 != "running" {
             self.control.start(&id).map_err(StepError::new)?;
         }
-        let heard = self.wait_for(DRIVER_MAX_MS, UBUNTU_DRIVER_USUAL_MS, 0, progress, |text| {
+        let usual = match guest {
+            Guest::Debian | Guest::Fedora => DEBIAN_DRIVER_USUAL_MS,
+            _ => UBUNTU_DRIVER_USUAL_MS,
+        };
+        let heard = self.wait_for(DRIVER_MAX_MS, usual, 0, progress, |text| {
             if let Some(line) = text.lines().find(|l| l.contains(marker::DRIVER_FAILED)) {
                 let code = line.rsplit(' ').next().unwrap_or("").trim().to_string();
                 return Some(Ok(Some(code)));
@@ -129,7 +221,7 @@ impl RealSteps<'_> {
                 // The guest turns itself off after a failure; Try Again is then a start of its own.
                 self.wait_stopped(&id);
                 Err(StepError {
-                    message: format!("Ubuntu could not install the driver ({code})."),
+                    message: format!("{} could not install the driver ({code}).", guest.title()),
                     code: Some(code),
                 })
             }
@@ -148,7 +240,7 @@ impl RealSteps<'_> {
 
     /// With the driver the guest has restarted into its desktop by itself and says so; without
     /// it the machine is started from its own disk and must stay up for half a minute.
-    pub(super) fn ubuntu_first_start(
+    pub(super) fn linux_first_start(
         &mut self,
         with_driver: bool,
         progress: Progress,

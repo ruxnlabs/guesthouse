@@ -316,6 +316,7 @@ struct InstallTextTests {
         #expect(InstallGuest.windows.memoryGB == 8)
         #expect(InstallGuest.windows.spaceNeededGB(diskGB: 64) == 36)
         #expect(InstallGuest.ubuntu.spaceNeededGB(diskGB: 32) == 20)
+        #expect(InstallGuest.debian.spaceNeededGB(diskGB: 32) == 18)
         let roomy = InstallText.spaceSentence(needGB: 36, freeGB: 212, diskGB: 64)
         #expect(roomy.text == "Needs 36 GB. This Mac has 212 GB free." && roomy.enough && roomy.warning == nil)
         #expect(InstallText.spaceSentence(needGB: 36, freeGB: 20).enough == false)
@@ -481,6 +482,26 @@ struct ProblemFromCoreTests {
         var patience = LaunchdPatience()
         #expect(patience.replacedOne() == false)
         #expect(patience.replacedOne() == true)
+    }
+
+    @Test func installLinuxOffersTheThreeSystemsByRelease() {
+        #expect(InstallGuest.linux == [.ubuntu, .debian, .fedora])
+        #expect(InstallGuest.linux.allSatisfy { $0.isLinux })
+        #expect(InstallGuest.linux.map(\.release) == ["Ubuntu 26.04", "Debian 13", "Fedora 45"])
+    }
+
+    @Test func debianIsALinuxGuestWithItsOwnWords() {
+        #expect(InstallGuest(rawValue: "debian") == .debian)
+        #expect(InstallGuest.debian.defaultName == "Debian" && InstallGuest.debian.shortName == "Debian")
+        #expect(InstallGuest.debian.isLinux && InstallGuest.ubuntu.isLinux && !InstallGuest.windows.isLinux)
+        #expect(InstallGuest.debian.memoryGB == 4 && InstallGuest.debian.diskGB == 32)
+        #expect(InstallGuest.debian.systemLine == "Debian 13 for ARM, downloaded from Debian")
+        #expect(LinuxDesktop.gnome.detail(for: .debian) == "Debian's own desktop.")
+        #expect(LinuxDesktop.gnome.detail(for: .ubuntu) == "Ubuntu's own desktop.")
+        #expect(InstallGuest(rawValue: "fedora") == .fedora && InstallGuest.fedora.isLinux)
+        #expect(InstallGuest.fedora.systemLine == "Fedora 45 for ARM, downloaded from Fedora")
+        #expect(InstallGuest.fedora.spaceNeededGB(diskGB: 32) == 20)
+        #expect(LinuxDesktop.gnome.detail(for: .fedora) == "Fedora's own desktop.")
     }
 
     @Test func aQuietDiskIsAHintUnderTheBarAndNotAnError() {
