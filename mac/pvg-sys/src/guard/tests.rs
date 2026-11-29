@@ -1106,25 +1106,25 @@ fn a_user_task_has_an_id_a_size_and_a_root_page_in_guest_memory() {
     // More than a table of one level names: 64 MiB and a page.
     play.send(define, &[1 << 1, 0x0400_4000, 0, page(USER_ROOT)]);
     assert_eq!(play.why(), Some(Why::TaskLayout));
-    // With two levels a task may be 4 GiB, as a driver's are, and no more. Three are not taken.
+    // With two levels a task may be up to most_user_leaves * 64 MiB (16 GiB), and no more. Three are not taken.
     play.put(USER_ROOT, &[page(USER_TABLE), 2]);
-    play.send(define, &[1 << 1, 0x4000, 1, page(USER_ROOT)]);
+    play.send(define, &[1 << 1, 0x4000, 4, page(USER_ROOT)]);
     assert_eq!(play.why(), Some(Why::TaskLayout));
     play.put(USER_ROOT, &[page(USER_TABLE), 3]);
     play.send(define, &[1 << 1, TASK_BYTES, 0, page(USER_ROOT)]);
     assert_eq!(play.why(), Some(Why::TaskLayout));
     play.put(USER_ROOT, &[page(USER_TABLE), 2]);
-    play.send(define, &[255 << 1, 0, 1, page(USER_ROOT)]);
+    play.send(define, &[255 << 1, 0, 4, page(USER_ROOT)]);
     assert_eq!(play.refused, []);
 }
 
 #[test]
-fn a_user_task_of_up_to_4_gib_is_copied_and_one_leaf_more_is_refused() {
+fn a_user_task_of_up_to_16_gib_is_copied_and_one_leaf_more_is_refused() {
     let mut play = Play::with_ring();
     let shape = play.profile.task.clone();
     let number = |address: u64| (address >> PAGE_SHIFT) as u32;
     let leaves = shape.most_user_leaves;
-    assert_eq!(leaves * 4096 * PAGE_BYTES, 4 << 30);
+    assert_eq!(leaves * 4096 * PAGE_BYTES, 16 << 30);
     // Every page of the top names the same page of the lowest level, whose first entry names a
     // page of the guest's and whose last a page of the host's.
     let top: Vec<u32> = (0..leaves).map(|_| page(USER_LEAF)).collect();
@@ -1133,33 +1133,33 @@ fn a_user_task_of_up_to_4_gib_is_copied_and_one_leaf_more_is_refused() {
     play.put(USER_LEAF + PAGE_BYTES - 4, &[number(play.shadow.root())]);
     play.put(USER_ROOT, &[page(USER_TABLE), 2]);
     let define = play.profile.commands.define_task.number;
-    play.send(define, &[3 << 1, 0, 1, page(USER_ROOT)]);
+    play.send(define, &[3 << 1, 0, 4, page(USER_ROOT)]);
     assert_eq!(play.refused, []);
-    assert_eq!(play.memory.word64(USER_ROOT + shape.length_at), Some(4 << 30));
+    assert_eq!(play.memory.word64(USER_ROOT + shape.length_at), Some(16 << 30));
 
-    // The host's top names a page of its own for each of the 64, and each is the guest's copied.
+    // The host's top names a page of its own for each of the 256 leaves, and each is the guest's copied.
     let ours = play.shadow.memory().clone();
     let our_top = play.shadow.task_top(3);
-    for leaf in [0, 15, 16, 63] {
+    for leaf in [0, 15, 64, 128, 255] {
         let our_leaf = play.shadow.task_leaf(3, leaf);
         assert_eq!(ours.word(our_top + leaf * 4), Some(number(our_leaf)), "leaf {leaf}");
         assert_eq!(ours.word(our_leaf), Some(page(GLYPH) | shape.writable), "leaf {leaf}");
         assert_eq!(ours.word(our_leaf + PAGE_BYTES - 4), Some(0), "leaf {leaf}");
     }
-    assert_eq!(ours.word(our_top + leaves * 4), Some(0), "no leaf past 4 GiB");
+    assert_eq!(ours.word(our_top + leaves * 4), Some(0), "no leaf past 16 GiB");
     // Work in the last page of the task, which a buffer's address reaches by the last leaf.
-    play.run(3, &[], &[((4 << 30) - 0x4000, 8)]);
+    play.run(3, &[], &[((16 << 30) - 0x4000, 8)]);
     assert_eq!(play.refused, []);
-    play.run(3, &[], &[(4 << 30, 8)]);
+    play.run(3, &[], &[(16 << 30, 8)]);
     assert_eq!(play.why(), Some(Why::OutsideTheTask));
 
     // A page more, or a leaf more, is a task this host can't copy.
     play.put(USER_TABLE + leaves * 4, &[page(USER_LEAF)]);
-    for (low, high) in [(0x4000, 1), (0x400_0000, 1)] {
+    for (low, high) in [(0x4000, 4), (0x400_0000, 4)] {
         play.send(define, &[4 << 1, low, high, page(USER_ROOT)]);
         assert_eq!(play.why(), Some(Why::TaskLayout), "{high:#x}{low:08x}");
     }
-    // The next task's pages lie behind the 64 leaves, and the first task left them alone.
+    // The next task's pages lie behind the 256 leaves, and the first task left them alone.
     assert_eq!(play.shadow.task_root(4), play.shadow.task_leaf(3, leaves));
 }
 

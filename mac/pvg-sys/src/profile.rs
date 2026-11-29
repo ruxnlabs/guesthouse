@@ -263,7 +263,7 @@ pub struct TaskShape {
     pub placements_at: u64,
     pub list_words: u64,
     /// The most pages of a table's lowest level that this host copies for a user task. A page
-    /// names 64 MiB of the task, so this bounds a user task at 4 GiB.
+    /// names 64 MiB of the task, so this bounds a user task at 16 GiB.
     pub most_user_leaves: u64,
     /// The largest picture a cursor command may name, which bounds what is read of the table.
     pub most_glyph_bytes: u64,
@@ -419,7 +419,7 @@ const BUILD_26B131: Profile = Profile {
         objects_at: 0x08,
         placements_at: 0x1C,
         list_words: 3,
-        most_user_leaves: 64,
+        most_user_leaves: 256,
         most_glyph_bytes: 256 * 256 * 4,
     },
     mapper: MapperShape {
