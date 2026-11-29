@@ -35,7 +35,7 @@ pub mod store;
 pub mod tools;
 pub mod updates;
 
-use input::{Button, Fit, Input};
+use input::{Button, Fit, Input, Pointer};
 use link::Link;
 use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
@@ -221,7 +221,53 @@ pub unsafe extern "C" fn guesthouse_input_release_all(handle: *mut GuesthouseInp
     unsafe { with_input(handle, Input::release_all) }
 }
 
-/// Lets go of everything held, then closes the socket once that is written. Null is allowed.
+/// Whether the machine has the mouse the pointer is taken with: false until QEMU has said which
+/// pointers it has, and for a machine started without one.
+///
+/// # Safety
+/// See `guesthouse_input_pointer`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_input_has_mouse(handle: *const GuesthouseInput) -> bool {
+    // SAFETY: as the caller promises.
+    unsafe { handle.as_ref() }.is_some_and(|handle| handle.link.has_mouse())
+}
+
+/// The window took the pointer for the guest (`taken`), or gave it back. While it is taken,
+/// motion goes to the machine's mouse (`guesthouse_input_motion`), buttons and the wheel with
+/// it, and positions are dropped. Returns whether the pointer is taken afterwards: it is not
+/// taken for a machine with no mouse.
+///
+/// # Safety
+/// See `guesthouse_input_pointer`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_input_take_pointer(handle: *mut GuesthouseInput, taken: bool) -> bool {
+    // SAFETY: as the caller promises.
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return false;
+    };
+    let taken = taken && handle.link.has_mouse();
+    if taken != handle.input.taken() {
+        // The buttons are let go on the device they went down on, and then the other is first.
+        let events = handle.input.take_pointer(taken);
+        handle.send(events);
+        handle.link.point_with(if taken { Pointer::Mouse } else { Pointer::Tablet });
+    }
+    taken
+}
+
+/// The pointer moved by (`dx`, `dy`) points, right and down being positive. Dropped unless the
+/// pointer is taken.
+///
+/// # Safety
+/// See `guesthouse_input_pointer`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_input_motion(handle: *mut GuesthouseInput, dx: f64, dy: f64) {
+    // SAFETY: as the caller promises.
+    unsafe { with_input(handle, |input| input.motion(dx, dy)) }
+}
+
+/// Lets go of everything held and gives the pointer back, then closes the socket once that is
+/// written. Null is allowed.
 ///
 /// # Safety
 /// `handle` is null or open; it is not used again.
@@ -232,7 +278,8 @@ pub unsafe extern "C" fn guesthouse_input_close(handle: *mut GuesthouseInput) {
     }
     // SAFETY: the pointer came from `Box::into_raw` in `guesthouse_input_open`.
     let mut handle = unsafe { Box::from_raw(handle) };
-    let events = handle.input.release_all();
+    let mut events = handle.input.release_all();
+    events.extend(handle.input.take_pointer(false));
     handle.send(events);
 }
 

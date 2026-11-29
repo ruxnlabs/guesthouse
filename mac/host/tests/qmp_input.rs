@@ -12,8 +12,9 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::thread;
 
-/// Accepts one client, greets it like QEMU, and returns every line it sent until it closed.
-fn stand_in(path: PathBuf) -> thread::JoinHandle<Vec<Value>> {
+/// Accepts one client, greets it like QEMU, and returns every line it sent until it closed. Asked
+/// for its pointers (`query-mice`), it lists `mice`.
+fn stand_in(path: PathBuf, mice: Value) -> thread::JoinHandle<Vec<Value>> {
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
     thread::spawn(move || {
@@ -23,11 +24,13 @@ fn stand_in(path: PathBuf) -> thread::JoinHandle<Vec<Value>> {
         let mut lines = Vec::new();
         for line in BufReader::new(stream).lines() {
             let Ok(line) = line else { break };
-            lines.push(serde_json::from_str(&line).unwrap());
+            let line: Value = serde_json::from_str(&line).unwrap();
+            let answer = if line["execute"] == "query-mice" { mice.clone() } else { json!({}) };
+            lines.push(line);
             // An event in between, as QEMU sends them, before the answer. The client may
             // have hung up after its last line, so a failed write is fine.
             let _ = writer.write_all(b"{\"event\": \"RESET\", \"data\": {}}\r\n");
-            let _ = writer.write_all(b"{\"return\": {}}\r\n");
+            let _ = writer.write_all(format!("{}\r\n", json!({ "return": answer })).as_bytes());
         }
         let _ = std::fs::remove_file(&path);
         lines
@@ -44,6 +47,18 @@ fn key(name: &str, down: bool) -> Value {
 
 fn btn(name: &str, down: bool) -> Value {
     json!({ "type": "btn", "data": { "down": down, "button": name } })
+}
+
+fn rel(x: i64, y: i64) -> Value {
+    json!([
+        { "type": "rel", "data": { "axis": "x", "value": x } },
+        { "type": "rel", "data": { "axis": "y", "value": y } }
+    ])
+}
+
+/// QEMU told to put the pointer with this number first.
+fn first(index: u64) -> Value {
+    json!({ "execute": "human-monitor-command", "arguments": { "command-line": format!("mouse_set {index}") } })
 }
 
 fn abs(x: u32, y: u32) -> Value {
@@ -65,7 +80,9 @@ fn scripted_input_reaches_qmp_and_held_keys_are_let_go_on_close() {
     assert!(path.as_os_str().len() > 104);
     // The stand-in binds from inside the folder, where the name is short.
     std::env::set_current_dir(&folder).unwrap();
-    let server = stand_in(PathBuf::from("rmhost-qmp.sock"));
+    // A machine with a tablet and no mouse: nothing is said about which pointer is first.
+    let server =
+        stand_in(PathBuf::from("rmhost-qmp.sock"), json!([{ "name": "QEMU HID Tablet", "index": 2 }]));
     let c_path = CString::new(path.to_str().unwrap()).unwrap();
 
     // SAFETY: one handle, used by this thread only, closed once at the end.
@@ -98,12 +115,17 @@ fn scripted_input_reaches_qmp_and_held_keys_are_let_go_on_close() {
         guesthouse_input_modifier(input, 0x3B, true);
         guesthouse_input_key(input, 0x08, true);
         guesthouse_input_button(input, 1, true);
+        // No mouse, so the pointer cannot be taken, and motion goes nowhere.
+        assert!(!guesthouse_input_has_mouse(input));
+        assert!(!guesthouse_input_take_pointer(input, true));
+        guesthouse_input_motion(input, 4.0, 4.0);
         guesthouse_input_close(input);
         server.join().unwrap()
     };
 
     let expected = vec![
         json!({ "execute": "qmp_capabilities" }),
+        json!({ "execute": "query-mice" }),
         send(abs(16384, 16384)),
         send(abs(328, 0)),
         send(json!([btn("left", true)])),
@@ -129,6 +151,80 @@ fn scripted_input_reaches_qmp_and_held_keys_are_let_go_on_close() {
         assert_eq!(got, want);
     }
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_taken_pointer_moves_the_mouse_and_takes_the_buttons_with_it_and_back() {
+    let path = std::env::temp_dir().join(format!("guesthouse-qmp-mouse-{}.sock", std::process::id()));
+    let mice = json!([
+        { "name": "QEMU HID Mouse", "index": 4, "current": true, "absolute": false },
+        { "name": "QEMU HID Tablet", "index": 3, "current": false, "absolute": true },
+    ]);
+    let server = stand_in(path.clone(), mice);
+    let c_path = CString::new(path.to_str().unwrap()).unwrap();
+    let picture = (1000.0, 1000.0, 1920.0, 1080.0);
+    // SAFETY: one handle, used by this thread only, closed once at the end.
+    let lines = unsafe {
+        let input = guesthouse_input_open(c_path.as_ptr());
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !guesthouse_input_has_mouse(input) {
+            assert!(std::time::Instant::now() < end, "QEMU's pointers were never learned");
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        guesthouse_input_pointer(input, 500.0, 500.0, picture.0, picture.1, picture.2, picture.3);
+        guesthouse_input_button(input, 0, true);
+        // Taken: the left button goes up where it went down, then the mouse is first.
+        assert!(guesthouse_input_take_pointer(input, true));
+        assert!(guesthouse_input_take_pointer(input, true));
+        guesthouse_input_pointer(input, 10.0, 5.0, picture.0, picture.1, picture.2, picture.3); // dropped
+        guesthouse_input_motion(input, 3.0, -2.0);
+        guesthouse_input_motion(input, 0.5, 0.5); // not a count yet
+        guesthouse_input_button(input, 1, true);
+        guesthouse_input_scroll(input, 0.0, 1.0, false);
+        // Given back: the right button goes up on the mouse, then the tablet is first, and the
+        // spot it was at before counts again.
+        assert!(!guesthouse_input_take_pointer(input, false));
+        guesthouse_input_motion(input, 9.0, 9.0); // dropped
+        guesthouse_input_pointer(input, 500.0, 500.0, picture.0, picture.1, picture.2, picture.3);
+        // Closed while taken: the key goes up and the tablet is first for whoever comes next.
+        assert!(guesthouse_input_take_pointer(input, true));
+        guesthouse_input_key(input, 0x00, true);
+        guesthouse_input_close(input);
+        server.join().unwrap()
+    };
+    // QEMU is told which pointer is first again every second; only a change counts here.
+    let mut last_first = Value::Null;
+    let lines: Vec<Value> = lines
+        .into_iter()
+        .filter(|line| {
+            if line["execute"] != "human-monitor-command" {
+                return true;
+            }
+            let changed = *line != last_first;
+            last_first = line.clone();
+            changed
+        })
+        .collect();
+    let expected = vec![
+        json!({ "execute": "qmp_capabilities" }),
+        json!({ "execute": "query-mice" }),
+        first(3),
+        send(abs(16384, 16384)),
+        send(json!([btn("left", true)])),
+        send(json!([btn("left", false)])),
+        first(4),
+        send(rel(3, -2)),
+        send(json!([btn("right", true)])),
+        send(json!([btn("wheel-up", true), btn("wheel-up", false)])),
+        send(json!([btn("right", false)])),
+        first(3),
+        send(abs(16384, 16384)),
+        first(4),
+        send(json!([key("a", true)])),
+        send(json!([key("a", false)])),
+        first(3),
+    ];
+    assert_eq!(lines, expected, "got {lines:#?}");
 }
 
 #[test]
