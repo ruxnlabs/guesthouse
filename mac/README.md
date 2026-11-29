@@ -15,6 +15,7 @@ I'm saying the awkward parts first, because you should know them before you buil
 
 - Making a machine from a disk image, or installing Windows 11 for ARM from an ISO you give it, or Ubuntu, which it downloads and checks against Ubuntu's checksums.
 - Starting, shutting down and turning off a machine, with the machine's screen in a window, the keyboard and the mouse.
+- Copied text shared between the Mac and a Linux machine while its window is open: what you copy on the Mac can be pasted in the machine once you are at its window, and what is copied there on the Mac. Text only, up to 1 MiB, with a switch for each machine under Hardware. The guest's end is a helper in the Linux driver package's desktop (`guest/drivers/linux-pvg/package/desktop/clipboard`), which needs `wl-clipboard`. The way back to the Mac needs a desktop with Wayland's data-control protocol, which Plasma has; it has been tried with Fedora and Plasma only.
 - The Windows graphics driver and the Ubuntu one, installed at the end of an install. The Windows driver is test signed, so a Windows guest runs with test signing on.
 - Viewing a machine from another device, with pairing. It needs `rmhost`, which is in `mac/rmhost` and built with `sh mac/rmhost/build.sh`.
 - Sending a bug report, with a preview of what is in it first.
@@ -23,7 +24,7 @@ I'm saying the awkward parts first, because you should know them before you buil
 
 - No signed release. Nothing here has been notarised, and the driver package isn't published, so an install from a clean Mac stops at the driver step and offers to go on without it.
 - Windows needs an installer you download yourself. Microsoft's page can't be automated.
-- Snapshots, clipboard, shared folders and sound are not built.
+- Snapshots, shared folders and sound are not built. A Windows machine has no clipboard.
 - The screen window doesn't pass every key to the guest. Command-Tab, Mission Control, and the Globe key stay with the Mac.
 - It has been tried on one Mac and one kind of GPU. Expect rough edges.
 

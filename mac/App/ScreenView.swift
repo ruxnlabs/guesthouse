@@ -61,6 +61,14 @@ final class ScreenView: NSView {
         fatalError("not used from a nib")
     }
 
+    /// Whether `window` is a screen window of `session`'s machine.
+    static func shows(_ session: ScreenSession, in window: NSWindow?) -> Bool {
+        func found(in view: NSView) -> Bool {
+            (view as? ScreenView)?.session === session || view.subviews.contains(where: found)
+        }
+        return window?.contentView.map(found) ?? false
+    }
+
     override var isFlipped: Bool { true }
 
     // MARK: Window, display link and scale
@@ -80,6 +88,8 @@ final class ScreenView: NSView {
         }
         configureDisplayLink()
         observe(window, NSWindow.didBecomeKeyNotification) { view in
+            // What was copied on the Mac meanwhile is the guest's to paste as soon as the person is here.
+            view.session.shareClipboard()
             if let window = view.window {
                 let point = view.convert(window.mouseLocationOutsideOfEventStream, from: nil)
                 view.pointerInside = view.bounds.contains(point)

@@ -36,11 +36,13 @@ struct HardwareTab: View {
     @State private var growingDisk = false
     @AppStorage private var follows: Bool
     @AppStorage private var sharp: Bool
+    @AppStorage private var sharesClipboard: Bool
 
     init(machine: Machine) {
         self.machine = machine
         _follows = AppStorage(wrappedValue: true, ScreenPrefs.followsKey(machine.id))
         _sharp = AppStorage(wrappedValue: true, ScreenPrefs.sharpKey(machine.id))
+        _sharesClipboard = AppStorage(wrappedValue: true, ScreenPrefs.clipboardKey(machine.id))
     }
 
     private var running: Bool { library.status(of: machine).isAlive }
@@ -66,6 +68,7 @@ struct HardwareTab: View {
             Form {
                 sizeSection
                 screenSection
+                if machine.clipboard != nil { clipboardSection }
                 graphicsSection
             }
             .formStyle(.grouped)
@@ -166,6 +169,19 @@ struct HardwareTab: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("On a Retina display")
                     Text("Sharp draws every pixel. Standard is lighter on the GPU.").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    /// Only a Linux machine the app starts has the clipboard's port.
+    private var clipboardSection: some View {
+        Section("Clipboard") {
+            Toggle(isOn: $sharesClipboard) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Share copied text with this Mac")
+                    Text("While the machine's window is open, text you copy on the Mac can be pasted in the machine, and text copied there on the Mac. A machine installed before this needs its driver package updated first.")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
             }
         }
