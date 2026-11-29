@@ -41,6 +41,17 @@
 #include "pvg.h"
 
 /*
+ * DRM's atomic state is struct drm_atomic_commit in newer kernels (7.2 and
+ * Debian's 7.3 have it) and struct drm_atomic_state before (7.0). The
+ * Makefile looks at the headers the module is built against.
+ */
+#ifdef PVG_DRM_ATOMIC_COMMIT
+#define pvg_atomic_state drm_atomic_commit
+#else
+#define pvg_atomic_state drm_atomic_state
+#endif
+
+/*
  * The device shows four bytes a pixel: blue, green, red, and a fourth it
  * calls alpha. Buffers are taken with alpha or without, and the fourth byte
  * is not shown, since nothing lies behind the plane. A picture that is
@@ -78,7 +89,7 @@ static const u32 pvg_plane_formats[] = {
 };
 
 static int pvg_plane_atomic_check(struct drm_plane *plane,
-				  struct drm_atomic_state *state)
+				  struct pvg_atomic_state *state)
 {
 	struct drm_plane_state *plane_state =
 		drm_atomic_get_new_plane_state(state, plane);
@@ -143,7 +154,7 @@ static int pvg_plane_prepare_fb(struct drm_plane *plane,
 }
 
 static void pvg_plane_atomic_update(struct drm_plane *plane,
-				    struct drm_atomic_state *state)
+				    struct pvg_atomic_state *state)
 {
 	struct pvg_device *pvg = to_pvg(plane->dev);
 	struct pvg_scanout *scanout = &pvg->scanout;
@@ -235,7 +246,7 @@ static const u32 pvg_cursor_formats[] = {
 };
 
 static int pvg_cursor_atomic_check(struct drm_plane *plane,
-				   struct drm_atomic_state *state)
+				   struct pvg_atomic_state *state)
 {
 	struct drm_plane_state *plane_state =
 		drm_atomic_get_new_plane_state(state, plane);
@@ -265,7 +276,7 @@ static void pvg_cursor_hide(struct pvg_device *pvg)
 }
 
 static void pvg_cursor_atomic_update(struct drm_plane *plane,
-				     struct drm_atomic_state *state)
+				     struct pvg_atomic_state *state)
 {
 	struct pvg_device *pvg = to_pvg(plane->dev);
 	struct drm_plane_state *plane_state =
@@ -310,7 +321,7 @@ static void pvg_cursor_atomic_update(struct drm_plane *plane,
 }
 
 static void pvg_cursor_atomic_disable(struct drm_plane *plane,
-				      struct drm_atomic_state *state)
+				      struct pvg_atomic_state *state)
 {
 	struct pvg_device *pvg = to_pvg(plane->dev);
 	int idx;
@@ -419,7 +430,7 @@ pvg_crtc_mode_valid(struct drm_crtc *crtc, const struct drm_display_mode *mode)
 }
 
 static void pvg_crtc_atomic_enable(struct drm_crtc *crtc,
-				   struct drm_atomic_state *state)
+				   struct pvg_atomic_state *state)
 {
 	struct pvg_device *pvg = to_pvg(crtc->dev);
 	struct drm_crtc_state *crtc_state =
@@ -451,7 +462,7 @@ static void pvg_crtc_atomic_enable(struct drm_crtc *crtc,
  * to the vblank timer.
  */
 static void pvg_crtc_atomic_flush(struct drm_crtc *crtc,
-				  struct drm_atomic_state *state)
+				  struct pvg_atomic_state *state)
 {
 	struct pvg_device *pvg = to_pvg(crtc->dev);
 	struct pvg_scanout *scanout = &pvg->scanout;
@@ -490,7 +501,7 @@ static void pvg_crtc_atomic_flush(struct drm_crtc *crtc,
 }
 
 static void pvg_crtc_atomic_disable(struct drm_crtc *crtc,
-				    struct drm_atomic_state *state)
+				    struct pvg_atomic_state *state)
 {
 	struct pvg_device *pvg = to_pvg(crtc->dev);
 	int idx;
@@ -746,7 +757,7 @@ static const struct drm_mode_config_funcs pvg_mode_config_funcs = {
  * up, which is what keeps commits to the timer's pace. Where flips are to
  * end by the device's word alone it waits for that word and no longer.
  */
-static void pvg_atomic_commit_tail(struct drm_atomic_state *state)
+static void pvg_atomic_commit_tail(struct pvg_atomic_state *state)
 {
 	struct drm_device *drm = state->dev;
 	struct pvg_device *pvg = to_pvg(drm);

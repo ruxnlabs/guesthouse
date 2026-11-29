@@ -32,6 +32,10 @@
 #include <drm/drm_ioctl.h>
 #include <drm/drm_mm.h>
 #include <drm/drm_plane.h>
+#ifdef PVG_DRM_TIMEOUT_H
+/* drm_timeout_abs_to_jiffies, for pvg_task.c: in newer kernels (the Makefile looks). */
+#include <drm/drm_timeout.h>
+#endif
 
 #include "pvg_drm.h"
 #include "ruxnpvg_proto.h"
