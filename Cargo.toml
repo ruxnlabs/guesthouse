@@ -71,7 +71,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.13.2"
+version = "0.13.3"
 edition = "2024"
 rust-version = "1.88"
 publish = false
