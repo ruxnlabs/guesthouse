@@ -47,6 +47,13 @@ fn the_answers_name_the_account_with_its_password_and_trust_the_public_certifica
     let signing = script.find("bcdedit /set testsigning on").expect("test signing");
     assert!(root < signing && publisher < signing);
     assert!(script.contains("ruxn-driver.cer") && script.contains("install.ps1"));
+    // The driver counts as installed only when Windows' driver store has it, after the package's
+    // script and before the guest says so.
+    let store = script.find("DriverStore\\FileRepository").expect("driver store check");
+    assert!(script.contains("-Filter 'ruxnwddm-full.inf_*'") && script.contains("driver failed 0xnostore"));
+    assert!(
+        script.find("install.ps1").unwrap() < store && store < script.find(marker::DRIVER_INSTALLED).unwrap()
+    );
     assert!(!script.contains("wddm.ps1") && !script.contains("pfx"));
     assert!(text.contains("BypassTPMCheck") && text.contains("BypassSecureBootCheck"));
     assert!(text.contains("<Value>Windows 11 Pro</Value>"));
@@ -134,8 +141,12 @@ fn setup_and_oobe_get_locale_bypass_nro_and_time_zone_so_no_page_waits_for_a_per
     // No UILanguage in windowsPE when the disc did not name one.
     assert!(!pe.contains("<UILanguage>") && !pe.contains("<SetupUILanguage>"));
 
-    // specialize: BypassNRO and TimeZone.
+    // specialize: BypassNRO, TimeZone, and test signing, which must be on one start before the
+    // first logon installs the driver.
     assert!(text.contains("BypassNRO /t REG_DWORD /d 1 /f"));
+    let specialize = text.split(r#"<settings pass="specialize">"#).nth(1).unwrap();
+    let specialize = specialize.split("</settings>").next().unwrap();
+    assert!(specialize.contains("<Path>bcdedit /set testsigning on</Path>"));
     assert!(text.contains("<TimeZone>Pacific Standard Time</TimeZone>"));
 
     // oobeSystem: International-Core and HideLocalAccountScreen.

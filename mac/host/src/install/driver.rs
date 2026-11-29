@@ -73,6 +73,8 @@ pub const MANIFEST_NAME: &str = "guesthouse-windows-driver-latest.json";
 /// What the package must hold, by the name each has in it.
 pub const SCRIPT: &str = "install.ps1";
 pub const CERTIFICATE: &str = "ruxn-driver.cer";
+/// The driver's INF; Windows keeps an installed package in its driver store under this name.
+pub const INF: &str = "ruxnwddm-full.inf";
 pub const REQUIRED: [&str; 9] = [
     SCRIPT,
     CERTIFICATE,

@@ -34,9 +34,15 @@ function Say([string]$Text) {
 	} catch { }
 }
 
-function Stop-With([uint32]$Code) {
-	Say ('guesthouse: driver failed 0x{0:x8}' -f $Code)
-	exit ([int]$Code)
+# Windows' error codes are 32 bits, and most have the top bit set. PowerShell reads such a number
+# as negative (0x800b0109 as written, or pnputil's exit code) and will not make it a [uint32], nor a
+# large [uint32] an [int]: either stopped this function before it said anything, and the script
+# went on to say the driver was installed. So the code is taken as it comes and its low 32 bits
+# are said and returned.
+function Stop-With([long]$Code) {
+	$bits = $Code -band 4294967295
+	Say ('guesthouse: driver failed 0x{0:x8}' -f $bits)
+	exit ([BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$bits), 0))
 }
 
 # The certificate may name what it is for. If it does, it is for signing code and nothing else.
@@ -75,13 +81,13 @@ foreach ($name in 'ruxnwddm-full.cat', 'ruxnwddm.sys') {
 $current = (bcdedit /enum '{current}') -join "`n"
 if ($current -notmatch 'testsigning\s+Yes') {
 	bcdedit /set testsigning on | Out-Null
-	if ($LASTEXITCODE -ne 0) { Stop-With ([uint32]$LASTEXITCODE) }
+	if ($LASTEXITCODE -ne 0) { Stop-With $LASTEXITCODE }
 }
 
 # 4. The driver.
 pnputil /add-driver $Inf /install
 $code = $LASTEXITCODE
-if ($code -ne 0 -and $code -ne $RebootNeeded) { Stop-With ([uint32]$code) }
+if ($code -ne 0 -and $code -ne $RebootNeeded) { Stop-With $code }
 
 # 5 and 6.
 Say 'guesthouse: driver installed'

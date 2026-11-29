@@ -261,6 +261,10 @@ pub fn autounattend(answers: &Answers) -> String {
           <Order>1</Order>
           <Path>reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path>
         </RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+          <Order>2</Order>
+          <Path>bcdedit /set testsigning on</Path>
+        </RunSynchronousCommand>
       </RunSynchronous>
     </component>
   </settings>

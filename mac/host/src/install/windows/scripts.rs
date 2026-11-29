@@ -81,8 +81,11 @@ pub(super) fn first_logon_command() -> String {
     )
 }
 
-/// What the first logon runs: report system installed, trust the driver certificate, enable test
-/// signing, run the package's `install.ps1`, queue `FIRST_START_FILE` in `RunOnce`, and reboot.
+/// What the first logon runs: report system installed, trust the driver certificate, run the
+/// package's `install.ps1`, check the driver is in Windows' driver store, queue `FIRST_START_FILE`
+/// in `RunOnce`, and reboot. Test signing is turned on in the answer file's `specialize` pass, one
+/// start earlier: it takes effect only at the next start, and without it Windows refuses the
+/// driver (0xE0000243). It is turned on here again for a guest that was set up by hand.
 pub fn first_logon_script() -> String {
     format!(
         r#"{say}
@@ -98,6 +101,11 @@ if ($code -ne 0) {{
   Say $d ('{failed} 0x{{0:x8}}' -f $code)
   exit 1
 }}
+# The package's word is not taken alone: the driver must be in Windows' driver store.
+if (-not (Get-ChildItem "$env:windir\System32\DriverStore\FileRepository" -Directory -Filter '{inf}_*')) {{
+  Say $d '{failed} 0xnostore'
+  exit 1
+}}
 Say $d '{ok}'
 Copy-Item -Force ("{{0}}:\{first_start}" -f $d) '{guest_path}'
 Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name GuesthouseFirstStart -Value 'powershell -NoProfile -ExecutionPolicy Bypass -File {guest_path}'
@@ -107,6 +115,7 @@ shutdown /r /t 5
         label = STICK_LABEL,
         cer = driver::CERTIFICATE,
         script = driver::SCRIPT,
+        inf = driver::INF,
         installed = marker::SYSTEM_INSTALLED,
         ok = marker::DRIVER_INSTALLED,
         failed = marker::DRIVER_FAILED,
