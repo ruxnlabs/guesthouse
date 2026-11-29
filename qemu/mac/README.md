@@ -26,7 +26,7 @@ sh qemu/mac/build.sh
 sh mac/build-pvg-host.sh
 ```
 
-`build.sh` fetches that one commit from QEMU's own git, checks it against the commit's hash and its tree's hash before anything else, applies the patches, and builds `qemu-system-aarch64` with Hypervisor.framework, the framework's own device and the network, and none of QEMU's other optional parts. It takes a few minutes. It writes `target/mac-helpers/`, laid out as `mac/nightly.sh --helpers` takes it:
+`build.sh` fetches that one commit from QEMU's own git, checks it against the commit's hash and its tree's hash before anything else, applies the patches, and builds `qemu-system-aarch64` with Hypervisor.framework, the framework's own device, the network and CoreAudio, and none of QEMU's other optional parts. CoreAudio is what a Linux machine's sound card plays through. It is macOS's own framework, so the build needs nothing more for it and no library comes with it, and QEMU's CoreAudio only plays, so a machine never asks for the microphone. It takes a few minutes. It writes `target/mac-helpers/`, laid out as `mac/nightly.sh --helpers` takes it:
 
 - `qemu-system-aarch64`, and `guesthouse-pvg-host` from `mac/build-pvg-host.sh`. In the app they go to `Contents/Helpers`.
 - `Frameworks/`, the libraries QEMU links that macOS doesn't have (glib and what glib needs). QEMU finds them through its rpaths, in the app's `Contents/Frameworks` and in this folder.

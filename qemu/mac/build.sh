@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Builds the QEMU the Mac host runs. It fetches QEMU at one commit from QEMU's own git, checks the
 # commit and its tree against the hashes below, puts the patches in patches/ on it in order, and
-# builds only what the Mac host needs: qemu-system-aarch64 on Hypervisor.framework, and the arm64
-# firmware. It writes them into a helpers folder laid out as mac/nightly.sh --helpers takes it:
+# builds only what the Mac host needs: qemu-system-aarch64 on Hypervisor.framework, with CoreAudio
+# for a machine's sound, and the arm64 firmware. It writes them into a helpers folder laid out as mac/nightly.sh --helpers takes it:
 #
 #   qemu-system-aarch64   with the pvg-fwd device; goes to Contents/Helpers
 #   Frameworks/           the libraries it links that macOS doesn't have, found through its rpaths
@@ -86,8 +86,10 @@ done
 # --- Configure ---------------------------------------------------------------------------------
 # Nothing that isn't asked for: no default features, so a library that happens to be on the
 # building Mac doesn't end up linked into the copy that ships. What is asked for is what the app's
-# machines use: Hypervisor.framework, the framework's own device (apple-gfx-pci), the network, and
-# the device tree built in. pvg-fwd is a plain PCI device and needs nothing. The folders of this
+# machines use: Hypervisor.framework, the framework's own device (apple-gfx-pci), the network, the
+# device tree built in, and CoreAudio, which a machine's sound card plays through: it is macOS's
+# own framework, so no library comes with it, and QEMU's CoreAudio only plays, so nothing asks for
+# the microphone. pvg-fwd is a plain PCI device and needs nothing. The folders of this
 # build are mapped to short names, so the program doesn't carry the building Mac's paths.
 if [ "${QEMU_SLIRP:-enabled}" = disabled ]; then slirp=--disable-slirp; else slirp=--enable-slirp; fi
 mkdir -p "$build"
@@ -95,12 +97,13 @@ mkdir -p "$build"
     cd "$build"
     "$src/configure" --target-list=aarch64-softmmu --without-default-features \
         --enable-hvf --enable-pvg --enable-fdt=internal "$slirp" \
+        --enable-coreaudio --audio-drv-list=coreaudio \
         --disable-docs --disable-werror --disable-rust --disable-guest-agent --disable-tools \
         "--extra-cflags=-mmacosx-version-min=27.0 -ffile-prefix-map=$src=qemu -ffile-prefix-map=$build=build" \
         --extra-ldflags=-mmacosx-version-min=27.0
 ) >"$work/configure.log" 2>&1 || { tail -n 40 "$work/configure.log" >&2; exit 1; }
 echo "configured, in $build:"
-grep -E '^ +(HVF support|ParavirtualizedGraphics support|slirp support|fdt support) +:' "$work/configure.log" || true
+grep -E '^ +(HVF support|ParavirtualizedGraphics support|slirp support|fdt support|CoreAudio support|Audio drivers) +:' "$work/configure.log" || true
 [ "$configure_only" = no ] || exit 0
 
 # --- Build -------------------------------------------------------------------------------------
@@ -108,6 +111,8 @@ ninja -C "$build" qemu-system-aarch64 pc-bios/edk2-aarch64-code.fd pc-bios/edk2-
     >"$work/build.log" 2>&1 || { tail -n 40 "$work/build.log" >&2; exit 1; }
 "$build/qemu-system-aarch64" -device help | grep -q '"pvg-fwd"' \
     || { echo "build.sh: the build has no pvg-fwd device" >&2; exit 1; }
+"$build/qemu-system-aarch64" -audiodev help | grep -qx coreaudio \
+    || { echo "build.sh: the build has no CoreAudio" >&2; exit 1; }
 
 # --- The program and its libraries ------------------------------------------------------------
 helpers=$out
