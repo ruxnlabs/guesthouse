@@ -35,6 +35,7 @@ mod screen_look;
 mod slot_hold;
 mod socket_frames;
 mod stall;
+mod surface_formats;
 mod window_size;
 
 use crate::common::in_background;

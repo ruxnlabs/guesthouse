@@ -154,10 +154,13 @@ impl Needs {
         let snapshot = guesthouse_sensors::snapshot_path_for(card.as_deref());
         use guesthouse_backend_nvidia::rm::listing::{place_for, read_listing};
         let minor = place_for(&read_listing(), card_address).ok().map(|place| place.minor);
+        // The card's own render node too: the screen's frames reach the app as dmabufs made on it.
+        let mut devices = nvidia_card_nodes(Path::new(DEVICES), minor);
+        devices.extend(guesthouse_backend_nvidia::rm::dmabuf::render_node(card_address));
         Self {
             run_folder: slot.run_folder(project),
             shared_files: vec![snapshot],
-            devices: nvidia_card_nodes(Path::new(DEVICES), minor),
+            devices,
             driver_folder: Some(driver_folder.to_owned()),
             read_files: Vec::new(),
         }
@@ -297,15 +300,18 @@ mod tests {
 
     #[cfg(feature = "nvidia")]
     #[test]
-    fn an_nvidia_daemons_jail_has_no_render_node_and_no_other_card() {
+    fn an_nvidia_daemons_jail_has_its_own_render_node_and_no_other_card() {
         let card = guesthouse_backend::PciAddress::parse("0000:01:00.0").unwrap();
         let slot = crate::slot::Slot::parse(Some("1")).unwrap();
         let needs = Needs::of_card(slot, Path::new("/project"), Path::new("/store/driver"), Some(&card));
         let listing = guesthouse_backend_nvidia::rm::listing::read_listing();
         let own = guesthouse_backend_nvidia::rm::listing::listed_at(&listing, &card).map(|card| card.minor);
-        for device in &needs.devices {
+        let render = guesthouse_backend_nvidia::rm::dmabuf::render_node(Some(&card));
+        let nodes: Vec<&PathBuf> =
+            needs.devices.iter().filter(|device| device.starts_with("/dev/dri")).collect();
+        assert_eq!(nodes, render.iter().collect::<Vec<_>>(), "only the card's own render node");
+        for device in needs.devices.iter().filter(|device| !device.starts_with("/dev/dri")) {
             let name = device.file_name().unwrap().to_string_lossy();
-            assert!(!device.starts_with("/dev/dri"), "{}", device.display());
             let minor = name.strip_prefix("nvidia").and_then(|rest| rest.parse::<u32>().ok());
             assert!(minor.is_none() || minor == own, "{}", device.display());
         }

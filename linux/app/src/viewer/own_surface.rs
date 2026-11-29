@@ -18,6 +18,7 @@ use super::frames::SlotFrame;
 use super::ring::{file_size, is_dmabuf};
 pub use super::stall::Stall;
 use super::stall::StallWatch;
+use super::surface_formats::{LINEAR, opaque_twin, pixel_bytes, shm_layout};
 use gdk_wayland::prelude::*;
 use gdk_wayland::{WaylandDisplay, WaylandSurface};
 use gtk::gdk;
@@ -30,7 +31,7 @@ use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::WlRegistry;
-use wayland_client::protocol::wl_shm::{self, WlShm};
+use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
 use wayland_client::protocol::wl_subsurface::WlSubsurface;
@@ -144,54 +145,6 @@ type Window = Option<(i32, i32, i32, i32)>;
 /// A buffer: its slot, and the part of the frame it is cut to.
 type BufferKey = (SlotKey, Window);
 
-/// The bytes a pixel takes in the single-plane formats a buffer can be cut from by its offset.
-fn pixel_bytes(fourcc: u32) -> Option<u32> {
-    match &fourcc.to_le_bytes() {
-        b"XR24" | b"AR24" | b"XB24" | b"AB24" | b"RX24" | b"RA24" | b"BX24" | b"BA24" | b"XR30" | b"AR30"
-        | b"XB30" | b"AB30" => Some(4),
-        b"XR4H" | b"AR4H" | b"XB4H" | b"AB4H" => Some(8),
-        _ => None,
-    }
-}
-
-/// DRM's modifier for rows one after another, the only layout whose pixel's place is offset + y * stride
-/// + x * bytes.
-const LINEAR: u64 = 0;
-
-/// A buffer of shared memory as `wl_shm` is asked for it: the pool's size, then the buffer's offset,
-/// stride and format.
-type ShmLayout = (i32, i32, i32, wl_shm::Format);
-
-/// How a picture in a file in memory goes in a `wl_shm` buffer, or why it can't. `wl_shm` has no
-/// answer to refuse with: a wrong format, stride or size is a protocol error, which ends the
-/// connection GTK shares with this. So only the two formats every compositor takes are used, and the
-/// rest is checked here first. What a frame says can come from a guest.
-fn shm_layout(
-    fourcc: u32,
-    file_size: u64,
-    (offset, stride): (u32, u32),
-    (width, height): (i32, i32),
-) -> Result<ShmLayout, &'static str> {
-    let format = match &fourcc.to_le_bytes() {
-        b"AR24" => wl_shm::Format::Argb8888,
-        b"XR24" => wl_shm::Format::Xrgb8888,
-        _ => return Err("its format isn't one wl_shm is sure to take"),
-    };
-    let (Ok(width), Ok(height)) = (u64::try_from(width), u64::try_from(height)) else {
-        return Err("its size is wrong");
-    };
-    let end = u64::from(stride).checked_mul(height).and_then(|rows| rows.checked_add(u64::from(offset)));
-    let fits =
-        width > 0 && height > 0 && width * 4 <= u64::from(stride) && end.is_some_and(|end| end <= file_size);
-    if !fits {
-        return Err("its picture doesn't fit the file");
-    }
-    let too_large = "it is too large for wl_shm";
-    let size = i32::try_from(file_size).map_err(|_| too_large)?;
-    let offset = i32::try_from(offset).map_err(|_| too_large)?;
-    let stride = i32::try_from(stride).map_err(|_| too_large)?;
-    Ok((size, offset, stride, format))
-}
 /// The boundary a cut buffer's start is put on.
 const CUT_ALIGNMENT: u64 = 256;
 
@@ -589,6 +542,11 @@ impl OwnSurface {
         let nothing = compositor.create_region(&handle, ());
         surface.set_input_region(Some(&nothing));
         nothing.destroy();
+        // All of it is opaque, so the compositor draws nothing of the window behind it.
+        let all = compositor.create_region(&handle, ());
+        all.add(0, 0, i32::MAX, i32::MAX);
+        surface.set_opaque_region(Some(&all));
+        all.destroy();
         let subsurface = subcompositor.get_subsurface(&surface, &parent, &handle, ());
         subsurface.set_desync();
         // Under the window, which leaves the picture's place clear while this shows frames. What GTK
@@ -956,7 +914,8 @@ impl OwnSurface {
             (modifier >> 32) as u32,
             modifier as u32,
         );
-        params.create(width, height, descriptor.format.fourcc, zwp_linux_buffer_params_v1::Flags::empty());
+        let fourcc = opaque_twin(descriptor.format.fourcc);
+        params.create(width, height, fourcc, zwp_linux_buffer_params_v1::Flags::empty());
         let _ = self.queue.flush();
     }
 
@@ -1076,35 +1035,5 @@ impl Drop for OwnSurface {
         self.subsurface.destroy();
         self.surface.destroy();
         let _ = self.queue.flush();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const XR24: u32 = u32::from_le_bytes(*b"XR24");
-    const AR24: u32 = u32::from_le_bytes(*b"AR24");
-    /// The tester's frame: 1900x988 in rows of 7680 bytes, in a slot of 8 MiB.
-    const SLOT: u64 = 0x80_0000;
-
-    #[test]
-    fn a_frame_in_memory_goes_in_shm_with_its_own_layout() {
-        let layout = shm_layout(XR24, SLOT, (0, 7680), (1900, 988));
-        assert_eq!(layout, Ok((SLOT as i32, 0, 7680, wl_shm::Format::Xrgb8888)));
-        let cut = shm_layout(AR24, SLOT, (7680 * 10 + 4 * 20, 7680), (800, 600));
-        assert_eq!(cut, Ok((SLOT as i32, 7680 * 10 + 80, 7680, wl_shm::Format::Argb8888)));
-    }
-
-    #[test]
-    fn what_would_end_the_connection_is_refused_here() {
-        let ab24 = u32::from_le_bytes(*b"AB24");
-        assert!(shm_layout(ab24, SLOT, (0, 7680), (1900, 988)).is_err());
-        // Rows shorter than the picture, a picture past the file's end, no picture at all.
-        assert!(shm_layout(XR24, SLOT, (0, 7000), (1900, 988)).is_err());
-        assert!(shm_layout(XR24, SLOT, (SLOT as u32 - 7680, 7680), (1900, 988)).is_err());
-        assert!(shm_layout(XR24, SLOT, (0, 7680), (0, 988)).is_err());
-        assert!(shm_layout(XR24, SLOT, (0, 7680), (1900, -1)).is_err());
-        assert!(shm_layout(XR24, 1 << 32, (0, 7680), (1900, 988)).is_err());
     }
 }
