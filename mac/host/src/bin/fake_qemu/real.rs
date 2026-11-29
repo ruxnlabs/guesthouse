@@ -12,7 +12,8 @@
 //!
 //! With `-device pvg-fwd,...,socket=PATH` it connects to that socket, as QEMU's forwarding
 //! device does to the graphics process, and holds the connection until it exits; with no
-//! process there it fails as QEMU does. `-device help` lists `pvg-fwd`.
+//! process there it fails as QEMU does. `-device help` lists `pvg-fwd`, and `-audiodev help` lists
+//! no backend that plays.
 //!
 //! It writes the arguments it was given, one a line, to `fake-qemu.args` in its folder.
 #![allow(clippy::disallowed_methods)] // a stand-in for trying the agent, reading its own sockets
@@ -40,6 +41,10 @@ pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["-device", "help"] {
         println!("Misc devices:\nname \"pvg-fwd\", bus PCI, desc \"forwards to the graphics process\"");
+        return;
+    }
+    if args == ["-audiodev", "help"] {
+        println!("Available audio drivers:\nnone");
         return;
     }
     let _ = std::fs::write("fake-qemu.args", args.join("\n") + "\n");

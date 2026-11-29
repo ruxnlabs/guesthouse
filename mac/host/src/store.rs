@@ -302,6 +302,8 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         scale: DEFAULT_SCALE,
         // The Mac's, when the machine starts (agent).
         keyboard: None,
+        // The QEMU's, when the machine starts (agent).
+        sound: false,
         host_socket: run_dir.join("host.sock"),
         host_control: run_dir.join("control.sock"),
         cores: settings.cores,

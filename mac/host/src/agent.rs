@@ -483,6 +483,10 @@ impl Agent {
         if !qemu.is_file() {
             return Err(format!("QEMU is not at {}", qemu.display()));
         }
+        // A Linux machine's sound card plays on the Mac when this QEMU was built to.
+        let sound =
+            launch.kind == launch::LINUX && crate::probe::qemu_has_audio(&qemu, launch::SOUND_BACKEND);
+        let launch = &Launch { sound, ..launch.clone() };
         let host = match launch.graphics {
             Graphics::Qemu => None,
             Graphics::Guarded => Some(self.check_guarded(&qemu, pvg_host)?),
