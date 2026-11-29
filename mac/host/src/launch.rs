@@ -12,8 +12,7 @@
 //! A Linux machine (`kind` `linux`) gets four things more: QEMU's user-mode network with a
 //! virtio card, which its packages come over; its clock in UTC, as Linux keeps it; the scale its
 //! desktop should draw at, as a firmware file the guest reads (`SCALE_FILE`); and a sound card
-//! (`SOUND_CARD`). A Windows
-//! machine's line is run.sh's, as before.
+//! (`SOUND_CARD`). A Windows machine's line is run.sh's, as before.
 
 use guesthouse_basics::text::qemu_value;
 use std::path::{Path, PathBuf};

@@ -15,6 +15,7 @@ I'm saying the awkward parts first, because you should know them before you buil
 
 - Making a machine from a disk image, or installing Windows 11 for ARM from an ISO you give it, or Ubuntu, which it downloads and checks against Ubuntu's checksums.
 - Starting, shutting down and turning off a machine, with the machine's screen in a window, the keyboard and the mouse.
+- A Linux machine's sound card (Intel HD Audio, with an output and no microphone), which plays through the Mac's sound when the QEMU that starts it was built with CoreAudio, as `qemu/mac/build.sh` builds it. With an older QEMU the machine has the card and is silent.
 - The Windows graphics driver and the Ubuntu one, installed at the end of an install. The Windows driver is test signed, so a Windows guest runs with test signing on.
 - Viewing a machine from another device, with pairing. It needs `rmhost`, which is in `mac/rmhost` and built with `sh mac/rmhost/build.sh`.
 - Sending a bug report, with a preview of what is in it first.
@@ -23,7 +24,8 @@ I'm saying the awkward parts first, because you should know them before you buil
 
 - No signed release. Nothing here has been notarised, and the driver package isn't published, so an install from a clean Mac stops at the driver step and offers to go on without it.
 - Windows needs an installer you download yourself. Microsoft's page can't be automated.
-- Snapshots, clipboard, shared folders and sound are not built.
+- Snapshots, clipboard and shared folders are not built. A Windows machine has no sound, and no machine has a microphone.
+- An install doesn't set a guest up for sound yet. A Fedora guest sees the card and has no driver for it until `kernel-modules` is installed for its kernel, as Fedora's cloud image leaves the sound drivers out, and it has no sound server.
 - The screen window doesn't pass every key to the guest. Command-Tab, Mission Control, and the Globe key stay with the Mac.
 - It has been tried on one Mac and one kind of GPU. Expect rough edges.
 
