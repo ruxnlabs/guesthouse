@@ -239,7 +239,7 @@ struct pvg_submit {
 	u64 stamp;
 	bool sent;			/* in the ring: the job is the ring's */
 	unsigned int held_count;
-	struct pvg_placement *held[RUXNPVG_MAX_BUFFERS];
+	struct pvg_placement *held[PVG_MAX_BUFFERS];
 
 	/* Held back: the command, and the fences going in. */
 	u32 number;
@@ -1777,7 +1777,7 @@ static int pvg_object_placement_ioctl(struct drm_device *drm, void *data,
  * when memory is short and broken up. Both are only read word by word, into
  * a ring and from a lookup, in process context, so they are kvmalloc'ed and
  * need not be one piece; they are freed with kvfree, the payload of a
- * held-back submit too. The command buffers are 16 at most, 384 bytes.
+ * held-back submit too. The command buffers are 90 at most, 2160 bytes.
  */
 struct pvg_submit_args {
 	struct drm_pvg_resource *resources;
@@ -1802,17 +1802,34 @@ static void pvg_submit_args_free(struct pvg_submit_args *in)
  */
 static u32 pvg_max_resources(bool older)
 {
-	BUILD_BUG_ON(3 + 2 * PVG_MAX_RESOURCES + 4 * RUXNPVG_MAX_BUFFERS >
+	BUILD_BUG_ON(3 + 2 * PVG_MAX_RESOURCES + 4 * PVG_MAX_BUFFERS >
 		     PVG_RING_MAX_WORDS);
-	BUILD_BUG_ON(3 + 6 * PVG_MAX_RESOURCES_OLDER + 4 * RUXNPVG_MAX_BUFFERS >
+	BUILD_BUG_ON(3 + 6 * PVG_MAX_RESOURCES_OLDER + 4 * PVG_MAX_BUFFERS_OLDER >
 		     PVG_RING_MAX_WORDS);
 	return older ? PVG_MAX_RESOURCES_OLDER : PVG_MAX_RESOURCES;
 }
 
-/* Counts a submit that goes to the device by the length of its list. */
-static void pvg_submit_count_list(struct pvg_device *pvg, u32 resources)
+/* The most command buffers a submit has, by the form it is sent in. */
+static u32 pvg_max_buffers(bool older)
+{
+	BUILD_BUG_ON(PVG_MAX_BUFFERS_OLDER > PVG_MAX_BUFFERS);
+	return older ? PVG_MAX_BUFFERS_OLDER : PVG_MAX_BUFFERS;
+}
+
+/*
+ * Counts a submit that goes to the device by the length of its list, and
+ * by its command buffers.
+ */
+static void pvg_submit_count_list(struct pvg_device *pvg, u32 resources, u32 buffers)
 {
 	int most = atomic_read(&pvg->resources_most);
+	int most_buffers = atomic_read(&pvg->buffers_most);
+
+	if (buffers > RUXNPVG_MAX_BUFFERS)
+		atomic64_inc(&pvg->submits_many);
+	while (buffers > most_buffers &&
+	       !atomic_try_cmpxchg(&pvg->buffers_most, &most_buffers, buffers))
+		;
 
 	if (resources > RUXNPVG_MAX_RESOURCES)
 		atomic64_inc(&pvg->submits_long);
@@ -1881,7 +1898,7 @@ static int pvg_submit_args_copy(struct drm_file *file, struct pvg_submit_args *i
 {
 	memset(in, 0, sizeof(*in));
 	in->older = READ_ONCE(exec) == RUXNPVG_CMD_EXEC_OLDER;
-	if (!buffer_count || buffer_count > RUXNPVG_MAX_BUFFERS ||
+	if (!buffer_count || buffer_count > pvg_max_buffers(in->older) ||
 	    resource_count > pvg_max_resources(in->older))
 		return -EINVAL;
 	in->resource_count = resource_count;
@@ -2010,20 +2027,22 @@ static void pvg_submit_counts_refused(struct drm_file *file, u32 resources, u32 
 {
 	struct pvg_device *pvg = to_pvg(file->minor->dev);
 	struct pvg_task *task = pvg_file_task_if_any(file);
-	u32 most = pvg_max_resources(READ_ONCE(exec) == RUXNPVG_CMD_EXEC_OLDER);
+	bool older = READ_ONCE(exec) == RUXNPVG_CMD_EXEC_OLDER;
+	u32 most = pvg_max_resources(older);
+	u32 most_buffers = pvg_max_buffers(older);
 
-	if (buffers && buffers <= RUXNPVG_MAX_BUFFERS && resources <= most)
+	if (buffers && buffers <= most_buffers && resources <= most)
 		return;
 	if (task) {
 		task->refusals++;
 		pvg_task_report(task, PVG_SUBMIT_TOO_BIG, resources, buffers, most,
 				"a submit of %u resources and %u command buffers, the most are %u and %u\n",
-				resources, buffers, most, RUXNPVG_MAX_BUFFERS);
+				resources, buffers, most, most_buffers);
 	} else {
 		pvg_report(pvg, 0, PVG_SUBMIT_TOO_BIG, resources, buffers, most,
 			   "%s %d: a submit of %u resources and %u command buffers, the most are %u and %u\n",
 			   current->comm, task_tgid_nr(current), resources, buffers,
-			   most, RUXNPVG_MAX_BUFFERS);
+			   most, most_buffers);
 	}
 }
 
@@ -2070,7 +2089,7 @@ static int pvg_submit_ioctl(struct drm_device *drm, void *data,
 			    in.payload, in.words);
 	drm_dev_exit(idx);
 	atomic64_inc(&pvg->submits);
-	pvg_submit_count_list(pvg, in.resource_count);
+	pvg_submit_count_list(pvg, in.resource_count, in.buffer_count);
 	task->submits++;
 	if (ret)
 		task->refusals++;
@@ -2564,7 +2583,7 @@ static int pvg_queue_ioctl(struct drm_device *drm, void *data,
 	}
 	atomic64_inc(&pvg->submits);
 	atomic64_inc(&pvg->queued);
-	pvg_submit_count_list(pvg, in.resource_count);
+	pvg_submit_count_list(pvg, in.resource_count, in.buffer_count);
 	task->submits++;
 	/* The sync objects take references of their own. */
 	pvg_queue_syncs_signal(&syncs, &submit->fence);
@@ -2799,7 +2818,7 @@ static int pvg_get_param_ioctl(struct drm_device *drm, void *data,
 		args->value = pvg_max_resources(READ_ONCE(exec) == RUXNPVG_CMD_EXEC_OLDER);
 		break;
 	case PVG_PARAM_MAX_BUFFERS:
-		args->value = RUXNPVG_MAX_BUFFERS;
+		args->value = pvg_max_buffers(READ_ONCE(exec) == RUXNPVG_CMD_EXEC_OLDER);
 		break;
 	case PVG_PARAM_TASK_BYTES: {
 		struct pvg_task *task = pvg_file_task_if_any(file);
@@ -2973,7 +2992,8 @@ void pvg_tasks_info(struct seq_file *m, struct pvg_device *pvg)
 		   pvg_objects_scale() * RUXNPVG_MAX_OBJECTS - 1);
 	seq_printf(m, "resources_per_submit: %u\n",
 		   pvg_max_resources(READ_ONCE(exec) == RUXNPVG_CMD_EXEC_OLDER));
-	seq_printf(m, "buffers_per_submit: %u\n", RUXNPVG_MAX_BUFFERS);
+	seq_printf(m, "buffers_per_submit: %u\n",
+		   pvg_max_buffers(READ_ONCE(exec) == RUXNPVG_CMD_EXEC_OLDER));
 	seq_printf(m, "queued_per_task: %u\n", PVG_MAX_QUEUED);
 	seq_printf(m, "syncs_per_queue: %u\n", PVG_MAX_SYNCS);
 	seq_printf(m, "fences_per_submit: %u\n", PVG_MAX_INS);

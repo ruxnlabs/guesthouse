@@ -81,6 +81,18 @@
  */
 #define PVG_MAX_RESOURCES	8000
 #define PVG_MAX_RESOURCES_OLDER	2700
+/*
+ * The most command buffers a submit has, the Linux driver's choice too: a
+ * program's command buffer of some hundred segments went out sixteen a
+ * submit, each submit with the whole list and each waited for, and a
+ * segment that names every texture named them again in every one. Four
+ * words a command buffer: beside a list of 8000 the ring has room for 94.
+ * The older form's six words a resource leave no room beside its 2700, so
+ * it keeps the shared header's RUXNPVG_MAX_BUFFERS, 16, which stays what
+ * the Windows drivers take.
+ */
+#define PVG_MAX_BUFFERS		90
+#define PVG_MAX_BUFFERS_OLDER	RUXNPVG_MAX_BUFFERS
 
 /* The largest picture, in bytes: its device pages are named in one page. */
 #define PVG_SURFACE_MAX_BYTES	((u64)RUXNPVG_SURFACE_MAX_PAGES << RUXNPVG_PAGE_SHIFT)
@@ -332,6 +344,8 @@ struct pvg_device {
 	atomic64_t submits_refused;
 	atomic64_t submits_long;	/* naming more than RUXNPVG_MAX_RESOURCES */
 	atomic_t resources_most;	/* the most one submit named */
+	atomic64_t submits_many;	/* of more than RUXNPVG_MAX_BUFFERS command buffers */
+	atomic_t buffers_most;		/* the most command buffers one submit had */
 	atomic64_t queued;		/* of the submits, those by QUEUE */
 	atomic64_t held_back;		/* of those, held back for fences going in */
 	atomic64_t held_cancelled;	/* of those, never sent: their file ended */
