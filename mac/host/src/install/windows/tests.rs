@@ -220,3 +220,16 @@ fn the_first_logon_command_fits_in_what_windows_takes_and_avoids_char_plus_strin
     assert!(script.contains("bcdedit /set testsigning on") && script.contains(marker::DRIVER_INSTALLED));
     assert!(script.contains("netkvm.inf") && script.contains("pnputil /add-driver"));
 }
+
+#[test]
+fn the_first_logon_makes_the_power_button_shut_windows_down() {
+    // The app's Shut Down is an ACPI power button press and there is no agent in the guest.
+    let script = first_logon_script();
+    for source in ["setacvalueindex", "setdcvalueindex"] {
+        let line = script.lines().find(|line| line.contains(source)).expect(source);
+        assert!(line.ends_with("SUB_BUTTONS PBUTTONACTION 3"), "{line}");
+    }
+    assert!(script.contains("powercfg /setactive SCHEME_CURRENT"));
+    // Before the driver install, so a failed driver does not leave the button doing nothing.
+    assert!(script.find("PBUTTONACTION").unwrap() < script.find("bcdedit").unwrap());
+}

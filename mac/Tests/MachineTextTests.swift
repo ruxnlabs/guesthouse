@@ -16,6 +16,7 @@ struct MachineStatusTests {
     @Test func aShutdownThatStalledWarnsOfForceOff() {
         let stalled = MachineStatus(state: "stopping_stalled", reason: nil)
         #expect(stalled.sentence(for: "W").contains("Force Off"))
+        #expect(stalled.sentence(for: "W").contains("from inside"))
     }
 
     @Test func aFailureGivesItsReason() {
