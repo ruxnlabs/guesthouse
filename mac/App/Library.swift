@@ -45,6 +45,9 @@ final class Library {
     /// while the machine runs (not only while a tab that shows it is open).
     private(set) var graphics: [String: GraphicsCounts] = [:]
     @ObservationIgnored private var graphicsTimer: Timer?
+    /// A machine whose screen should open now: Start was pressed here and the machine is running.
+    /// The library window opens it, since windows are opened from views.
+    var screenToOpen: Machine.ID?
     /// The screens that are open, by machine folder, so the machine's pane can say how its
     /// screen is doing.
     var screens: [String: ScreenSession] = [:]
