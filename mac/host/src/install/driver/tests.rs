@@ -217,7 +217,7 @@ fn a_package_the_release_script_made_is_what_the_app_fetches() {
             }
             let signed = dir.join("signed");
             fs::create_dir_all(&signed).unwrap();
-            for name in &REQUIRED[1..] {
+            for name in REQUIRED[1..].iter().chain(&ADDED) {
                 fs::write(signed.join(name), format!("the file {name}")).unwrap();
             }
             fs::write(signed.join("ruxnwddm-full.inf"), "[Version]\nDriverVer = 11/26/2026,0.3.39.0\n")
@@ -244,9 +244,62 @@ fn a_package_the_release_script_made_is_what_the_app_fetches() {
     // The app's own fetch, with the folder standing for the file site.
     let downloads = dir.join("downloads");
     let folder = fetch_package(&mut Published { folder: published.clone(), sign: true }, &downloads).unwrap();
-    assert_eq!(package_files(&folder).unwrap().len(), REQUIRED.len());
+    assert_eq!(package_files(&folder).unwrap().len(), REQUIRED.len() + ADDED.len());
     assert_eq!(kept_package(&downloads), Some(folder));
     let _ = fs::remove_dir_all(dir);
+}
+
+/// The names in `package.sh`'s `names=` line and in the INF's `[SourceDisksFiles]`, which the Rust
+/// lists must agree with, so a file added to the package cannot be left out of what the app knows.
+fn script_names() -> Vec<String> {
+    let text = fs::read_to_string(package_script()).unwrap();
+    let line = text.lines().find(|l| l.starts_with("names=")).expect("package.sh has a names= line");
+    line.trim_start_matches("names=").trim_matches('"').split_whitespace().map(str::to_owned).collect()
+}
+
+#[test]
+fn the_apps_file_lists_are_the_release_scripts() {
+    let mut app: Vec<String> = REQUIRED.iter().chain(&ADDED).map(|n| (*n).to_owned()).collect();
+    let mut script = script_names();
+    app.sort();
+    script.sort();
+    assert_eq!(app, script, "REQUIRED and ADDED against package.sh's names=");
+}
+
+#[test]
+fn the_driver_inf_names_only_files_the_package_carries() {
+    let inf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../guest/drivers/windows-pvg/ruxnwddm/ruxnwddm-full.inf");
+    let text = fs::read_to_string(inf).unwrap();
+    let section = text.split("[SourceDisksFiles]").nth(1).unwrap().split("\n[").next().unwrap();
+    let carried = script_names();
+    for line in section.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with(';')) {
+        let name = line.split('=').next().unwrap().trim();
+        assert!(carried.iter().any(|n| n == name), "the INF copies {name}, which the package does not carry");
+    }
+}
+
+#[test]
+fn a_package_made_before_the_added_files_is_still_taken_and_a_newer_one_is_kept_whole() {
+    // An older published package: the nine, and nothing else.
+    let older: Vec<(&str, &str)> = REQUIRED.iter().map(|n| (*n, SUM)).collect();
+    assert!(Manifest::parse(&manifest_with(&older)).is_ok());
+    // A newer one names more; the extras are parsed like any file, and a private key among them is
+    // still refused.
+    let newer: Vec<(&str, &str)> = REQUIRED.iter().chain(&ADDED).map(|n| (*n, SUM)).collect();
+    let parsed = Manifest::parse(&manifest_with(&newer)).unwrap();
+    assert_eq!(parsed.files.len(), REQUIRED.len() + ADDED.len());
+    // Both reach the stick whole: every file in the folder goes.
+    for (label, names) in
+        [("older", REQUIRED.to_vec()), ("newer", [REQUIRED.to_vec(), ADDED.to_vec()].concat())]
+    {
+        let dir = scratch(label);
+        for name in &names {
+            fs::write(dir.join(name), "x").unwrap();
+        }
+        assert_eq!(package_files(&dir).unwrap().len(), names.len(), "{label}");
+        let _ = fs::remove_dir_all(dir);
+    }
 }
 
 #[test]
