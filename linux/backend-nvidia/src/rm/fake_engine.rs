@@ -4,8 +4,8 @@
 //! words a card would get. It knows nothing else about a card, and proves nothing about one.
 
 use super::Handle;
+use crate::channel::GP_PUT;
 use crate::channel::copy::{METHOD_LAUNCH, METHOD_OFFSET_IN, METHOD_SET_SEMAPHORE};
-use crate::channel::{CONTROL_BLOCK, GP_PUT};
 use crate::pushbuffer::{Header, RingEntry};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -39,6 +39,7 @@ impl EngineCopy {
 #[derive(Debug, Clone, Copy)]
 pub struct ChannelArea {
     pub host_address: u64,
+    pub control_address: u64,
     pub gpu_address: u64,
     pub ring_entries: u32,
 }
@@ -52,6 +53,12 @@ impl ChannelArea {
 
     fn load(&self, at: usize) -> u32 {
         self.word(at).load(Ordering::Acquire)
+    }
+
+    fn load_control(&self, at: usize) -> u32 {
+        // SAFETY: `control_address` points to a mapped control block that outlives the channel.
+        let word = unsafe { AtomicU32::from_ptr((self.control_address as *mut u8).add(at).cast()) };
+        word.load(Ordering::Acquire)
     }
 
     fn entry(&self, index: u32) -> RingEntry {
@@ -92,7 +99,7 @@ impl FakeEngine {
     /// Runs what a channel has been given since it last looked.
     pub fn run(&mut self, token: u32, mapped: &Mapped, exports: &HashMap<Handle, File>) {
         let Some(area) = self.channels.get(&token).copied() else { return };
-        let put = area.load(CONTROL_BLOCK + GP_PUT);
+        let put = area.load_control(GP_PUT);
         let mut at = self.read_up_to.get(&token).copied().unwrap_or(0);
         while at != put {
             let words = area.words(&area.entry(at));

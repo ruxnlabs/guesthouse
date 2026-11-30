@@ -35,6 +35,7 @@ fn print_call(call: &Call) {
         }
         Call::ExportDmabuf { memory, size } => println!("export {memory:#x} {size:#x}"),
         Call::MapDoorbell => println!("doorbell-map"),
+        Call::MapMemory { memory, size } => println!("map-memory {memory:#x} {size:#x}"),
         Call::Doorbell { .. } => println!("doorbell"),
     }
 }
