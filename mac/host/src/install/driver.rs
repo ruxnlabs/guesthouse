@@ -9,7 +9,8 @@
 //!   port, and exits with Windows' error code if it failed. It signs nothing.
 //! - `ruxnwddm.sys`, `ruxnwddm-full.inf`, `ruxnwddm-full.cat`: the kernel driver, already signed.
 //! - `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`: the user-mode driver and what
-//!   it draws with (the INF's `[SourceDisksFiles]`), already signed in the catalog.
+//!   it draws with (the INF's `[SourceDisksFiles]`), already signed in the catalog. A newer
+//!   package also has `ADDED`'s files (D3D12, Vulkan, OpenGL, and the 32-bit set).
 //! - `ruxn-driver.cer`: the public certificate the driver is signed with, and nothing private.
 //!
 //! and a manifest, `guesthouse-windows-driver-latest.json`, published beside them:
@@ -85,6 +86,28 @@ pub const REQUIRED: [&str; 9] = [
     "winemetal.dll",
     "ruxndxgi.dll",
     "ruxnd3d11.dll",
+];
+
+/// What the release script ships beyond `REQUIRED`: Direct3D 12, Vulkan and OpenGL for the 64-bit
+/// guest, and the 32-bit set a WoW64 program loads. The INF of a package that has them lists them
+/// in its `[SourceDisksFiles]`, so `pnputil` needs them there. They are not required of a manifest
+/// so that a package published before they existed (nine files, an INF that names only those) is
+/// still fetched, kept and put on the stick. Any file a manifest names is fetched and kept, and
+/// every kept file goes to the guest, so nothing here changes what a newer package delivers.
+/// `release/package.sh`'s `names=` is `REQUIRED` followed by these, which a test holds.
+pub const ADDED: [&str; 12] = [
+    "ruxnd3d12.dll",
+    "ruxnvk.dll",
+    "ruxnvk_icd.json",
+    "ruxngl.dll",
+    "ruxnumd32.dll",
+    "winemetal32.dll",
+    "ruxndxgi32.dll",
+    "ruxnd3d11_32.dll",
+    "ruxnd3d12_32.dll",
+    "ruxnvk32.dll",
+    "ruxnvk32_icd.json",
+    "ruxngl32.dll",
 ];
 
 /// One guest's package: the manifest it is published under, the folder a fetched one is kept in,
