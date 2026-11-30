@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Text shared between the Mac's clipboard and a Linux machine's, while its screen is open.
+//! Text shared between the Mac's clipboard and a Linux or Windows machine's, while its screen is
+//! open.
 //!
 //! The machine has a port of its own for it (`PORT_NAME`, a `virtserialport`), which QEMU gives
 //! the Mac as a socket in the machine's run folder. A helper in the guest's desktop holds the
@@ -38,7 +39,7 @@ pub fn set_enabled(machines: &Path, id: &str, on: bool) -> Result<(), String> {
     write_json(&path, &settings).map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
 }
 
-/// The port's name in the guest, where it is `/dev/virtio-ports/NAME`.
+/// The port's name in the guest: `/dev/virtio-ports/NAME` in Linux, `\\.\Global\NAME` in Windows.
 pub const PORT_NAME: &str = "com.ruxn.guesthouse.clipboard";
 /// How long to wait between tries to reach QEMU.
 const RETRY: Duration = Duration::from_secs(1);
