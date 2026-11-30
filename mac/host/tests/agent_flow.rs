@@ -140,7 +140,11 @@ fn start_run_and_shut_down() {
     let run = support.run_folder("win");
     assert!(args.contains(&format!("unix:{},server,nowait", run.join("qmp.sock").display())));
     assert!(args.contains(&format!("unix:{},server,nowait", run.join("input.sock").display())));
-    assert!(args.last().unwrap().contains(r#""frame-export":"guesthouse.win""#));
+    assert!(args.iter().any(|arg| arg.contains(r#""frame-export":"guesthouse.win""#)));
+    // A Windows machine gets the clipboard's port in the run folder, last on the line.
+    let clipboard = format!("socket,id=clipboard,path={},server=on,wait=off", run.join("clip.sock").display());
+    assert!(args.contains(&clipboard));
+    assert!(args.last().unwrap().starts_with("virtserialport,chardev=clipboard,"));
     assert!(run.join("machine.pid").exists());
 
     assert!(op(&agent, "shutdown", "win").ok);

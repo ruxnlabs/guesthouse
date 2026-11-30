@@ -289,8 +289,8 @@ pub unsafe extern "C" fn guesthouse_input_close(handle: *mut GuesthouseInput) {
     handle.send(events);
 }
 
-/// A Linux machine's clipboard port, for the window that shows the machine. Opaque to C. No call
-/// waits on QEMU or on the guest.
+/// A Linux or Windows machine's clipboard port, for the window that shows the machine. Opaque to C.
+/// No call waits on QEMU or on the guest.
 pub struct GuesthouseClipboard(clipboard::Clipboard);
 
 /// Starts sharing text with the guest of machine `id` through the socket at `path`, which need not

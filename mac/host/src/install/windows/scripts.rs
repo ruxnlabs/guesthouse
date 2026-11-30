@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Guest-side PowerShell scripts for a Windows 11 ARM install: writing status markers back to
-//! the `RUXN` stick, installing the graphics driver at first logon, and saving the single
-//! paravirtualized display topology on the first start under the driver.
+//! the `RUXN` stick, installing the graphics driver, virtio-win's drivers and the clipboard's helper
+//! at first logon, and saving the single paravirtualized display topology on the first start
+//! under the driver.
 
 use super::{STICK_LABEL, driver, marker};
+use crate::install::virtio_win;
 
 /// The first logon's script, on the stick beside the driver's files. Windows takes at most 1024
 /// characters in a first logon command, and the script is longer: put in the command whole, it
@@ -23,6 +25,27 @@ pub const STATUS_FILE: &str = "GHSTAT.TXT";
 /// Size of the pre-allocated status file in bytes. Fixed at stick creation so the guest only
 /// overwrites existing sectors without modifying FAT allocation tables.
 pub const STATUS_BYTES: usize = 4096;
+
+/// The clipboard's helper, from `guest/drivers/windows-pvg/clipboard/`: its source, which the guest
+/// compiles, and the script that compiles it and has it start at every sign-in. Both go on the stick
+/// beside the first logon's script, which runs the install from there.
+pub const CLIPBOARD_SOURCE_FILE: &str = "guesthouse-clipboard.cs";
+pub const CLIPBOARD_INSTALL_FILE: &str = "guesthouse-clipboard-install.ps1";
+const CLIPBOARD_SOURCE: &str =
+    include_str!("../../../../../guest/drivers/windows-pvg/clipboard/guesthouse-clipboard.cs");
+const CLIPBOARD_INSTALL: &str =
+    include_str!("../../../../../guest/drivers/windows-pvg/clipboard/guesthouse-clipboard-install.ps1");
+
+/// The clipboard helper's files as they go on the stick: each one's name there and its text.
+pub fn clipboard_helper_files() -> [(&'static str, &'static str); 2] {
+    [(CLIPBOARD_SOURCE_FILE, CLIPBOARD_SOURCE), (CLIPBOARD_INSTALL_FILE, CLIPBOARD_INSTALL)]
+}
+
+/// virtio-win's INFs as a PowerShell list, in the order the guest installs them.
+fn virtio_infs() -> String {
+    let quoted: Vec<String> = virtio_win::DRIVERS.iter().map(|driver| format!("'{}'", driver.inf)).collect();
+    quoted.join(", ")
+}
 
 /// Where `FIRST_START_FILE` is copied inside Windows so `RunOnce` runs it with a fixed path.
 const FIRST_START_GUEST_PATH: &str = r"C:\Windows\Temp\guesthouse-first-start.ps1";
@@ -89,8 +112,9 @@ powercfg /change monitor-timeout-ac 0
 powercfg /change monitor-timeout-dc 0";
 
 /// What the first logon runs: report system installed, trust the driver certificate, run the
-/// package's `install.ps1`, check the driver is in Windows' driver store, queue `FIRST_START_FILE`
-/// in `RunOnce`, and reboot. Test signing is turned on in the answer file's `specialize` pass, one
+/// package's `install.ps1`, check the driver is in Windows' driver store, install virtio-win's
+/// drivers and the clipboard's helper that are on the stick, queue `FIRST_START_FILE` in
+/// `RunOnce`, and reboot. Test signing is turned on in the answer file's `specialize` pass, one
 /// start earlier: it takes effect only at the next start, and without it Windows refuses the
 /// driver (0xE0000243). It is turned on here again for a guest that was set up by hand.
 pub fn first_logon_script() -> String {
@@ -114,10 +138,16 @@ if (-not (Get-ChildItem "$env:windir\System32\DriverStore\FileRepository" -Direc
   Say $d '{failed} 0xnostore'
   exit 1
 }}
-$netInf = ('{{0}}:\{net_inf}' -f $d)
-if (Test-Path $netInf) {{
-  pnputil /add-driver $netInf /install | Out-Null
+# virtio-win's drivers, those the stick carries: the network card's and the serial ports'.
+foreach ($name in {virtio_infs}) {{
+  $virtioInf = ('{{0}}:\{{1}}' -f $d, $name)
+  if (Test-Path $virtioInf) {{
+    pnputil /add-driver $virtioInf /install | Out-Null
+  }}
 }}
+# The clipboard's helper, for everyone who signs in from the next start on. The machine works
+# without it, so its failing stops nothing.
+& powershell -NoProfile -ExecutionPolicy Bypass -File ('{{0}}:\{clipboard_install}' -f $d) | Out-Null
 Say $d '{ok}'
 Copy-Item -Force ("{{0}}:\{first_start}" -f $d) '{guest_path}'
 Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name GuesthouseFirstStart -Value 'powershell -NoProfile -ExecutionPolicy Bypass -File {guest_path}'
@@ -129,7 +159,8 @@ shutdown /r /t 5
         cer = driver::CERTIFICATE,
         script = driver::SCRIPT,
         inf = driver::INF,
-        net_inf = crate::install::net_driver::INF,
+        virtio_infs = virtio_infs(),
+        clipboard_install = CLIPBOARD_INSTALL_FILE,
         installed = marker::SYSTEM_INSTALLED,
         ok = marker::DRIVER_INSTALLED,
         failed = marker::DRIVER_FAILED,

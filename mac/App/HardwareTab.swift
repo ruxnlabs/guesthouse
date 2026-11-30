@@ -175,7 +175,7 @@ struct HardwareTab: View {
         }
     }
 
-    /// Only a Linux machine the app starts has the clipboard's port.
+    /// Only a Linux or Windows machine the app starts has the clipboard's port.
     private var clipboardSection: some View {
         Section("Clipboard") {
             Toggle(isOn: Binding(
