@@ -11,8 +11,8 @@ use crate::testing::{Scratch, scratch_context};
 use crate::token_change::next_token_file;
 use crate::vm_host::stand_in::RecordingHost;
 use guesthouse_remote_view_core::switch::SWITCH_FILE;
-use std::io::Write as _;
-use std::process::Stdio;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::process::{Child, Stdio};
 
 fn qemu_io(disk: &str, command: &str) -> bool {
     let done = Command::new("qemu-io").args(["-f", "qcow2", "-c", command, disk]).output().unwrap();
@@ -182,22 +182,47 @@ fn a_machine_that_is_running_installing_or_held_by_another_qemu_is_not_copied() 
     fs::remove_dir_all(context.processes.join("60")).unwrap();
     let installing = Machine { installing: true, ..source.clone() };
     assert!(plan_duplicate(&context, &installing, "Two", false).unwrap_err().0.contains("installing"));
-    let mut holder = Command::new("qemu-io")
-        .args(["-f", "qcow2", &source.disk])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let held_until_open = |disk: &str| {
-        (0..100).any(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            !disk_is_free(disk)
-        })
-    };
-    assert!(held_until_open(&source.disk));
+    struct HolderGuard(Option<Child>);
+    impl Drop for HolderGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let mut holder = HolderGuard(Some(
+        Command::new("qemu-io")
+            .args(["-f", "qcow2", &source.disk])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    {
+        let child = holder.0.as_mut().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"length\n").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        let read = BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        if read == 0 {
+            let status = child.wait().unwrap();
+            let mut err = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut err);
+            }
+            panic!("qemu-io exited before holding the disk ({status}): {err}");
+        }
+        child.stdin = Some(stdin);
+    }
+    assert!(!disk_is_free(&source.disk));
     assert_eq!(plan_duplicate(&context, &source, "Two", false).unwrap_err().0, DISK_IN_USE);
-    holder.stdin.take().unwrap().write_all(b"quit\n").unwrap();
-    holder.wait().unwrap();
+    let mut child = holder.0.take().unwrap();
+    child.stdin.take().unwrap().write_all(b"quit\n").unwrap();
+    child.wait().unwrap();
     assert!(plan_duplicate(&context, &source, " ", false).unwrap_err().0.contains("needs a name"));
     plan_duplicate(&context, &source, "Two", false).unwrap();
     assert!(sorted_names(&context.paths.machines) == ["busy"], "a plan makes nothing");
