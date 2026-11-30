@@ -2,7 +2,8 @@
 //
 // Per-task child rings (ids 1..63): each open task gets a 64 KiB child ring
 // so GPU submits and waits run concurrently without serializing against
-// Ring 0 or starving dwm.exe. Fault resume mirrors ring.c.
+// Ring 0 or starving dwm.exe. A refused command is handled as the Linux
+// driver's pvg_child_look() does: see child_look() and ring_child_refusal.c.
 
 #include "pvg_task.h"
 
@@ -138,6 +139,7 @@ NTSTATUS ruxnwddm_child_alloc(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING **out)
 	c->irq_stamp = 0;
 	c->faulted = 0;
 	c->need_wake = 0;
+	ruxnwddm_child_refusals_reset(c);
 	a->ring.mem[c->id] = 0;
 	InterlockedIncrement(&c->generation);
 
@@ -172,13 +174,15 @@ err_slot:
 
 void ruxnwddm_child_free(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c)
 {
-	ULONG id = c->id;
-	LONG gen = c->generation;
+	ULONG id;
+	LONG gen;
 	NTSTATUS status;
 	KIRQL irql;
 
 	if (!c)
 		return;
+	id = c->id;
+	gen = c->generation;
 	if (c->defined && c->last_stamp)
 		ruxnwddm_child_wait(a, c, gen, (ULONG64)c->last_stamp, TASK_TIMEOUT_MS);
 
@@ -220,21 +224,65 @@ static LONG64 child_advance_completed(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *
 	}
 }
 
-static BOOLEAN child_resume_fault(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c)
+// Has the device skip a refused command after noting the command's stamp,
+// once for each refusal, as pvg_child_look() in the Linux driver. Under the
+// ring's lock, from both the queue and the wait path, so whichever comes
+// first notes it for every waiter. The lock is an event, for PASSIVE_LEVEL:
+// the interrupt routine only latches faulted and wakes the ring.
+static void child_look(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c)
 {
-	BOOLEAN resumed = FALSE;
+	LONG64 completed;
+	ULONG64 stamp;
+	ULONG at;
 
 	if (!a->ring.root.va || !c->defined)
-		return FALSE;
-	ruxnwddm_lock(&c->lock);
+		return;
 	InterlockedExchange(&c->faulted, 0);
-	if (child_desc(a, c->id)[2] != RUXNWDDM_CHILD_NO_FAULT) {
-		ruxnwddm_write(a, REG_RING_RESUME_CHILD, c->id);
-		InterlockedIncrement64(&a->ring.refused);
-		resumed = TRUE;
+	// The cell is read before the place: while the place is named the
+	// device holds the refused stamp back, so the refused command is
+	// still among the ones past what the cell says here.
+	completed = child_advance_completed(a, c);
+	KeMemoryBarrier();
+	at = child_desc(a, c->id)[2];
+	if (at == RUXNWDDM_CHILD_NO_FAULT) {
+		c->resumed_at = RUXNWDDM_CHILD_NO_FAULT;
+		return;
 	}
-	ruxnwddm_unlock(&c->lock);
-	return resumed;
+	stamp = ruxnwddm_child_job_at(c, at, (ULONG64)completed);
+	// The place stays named until the device has taken the resume. A new
+	// refusal at the same place is another command's.
+	if (at == c->resumed_at && (!stamp || stamp == c->resumed_stamp))
+		return;
+	c->resumed_at = at;
+	c->resumed_stamp = stamp;
+	ruxnwddm_child_refusal_note(c, stamp, (ULONG64)completed);
+	InterlockedIncrement64(&a->ring.refused);
+	// The device has read past the refused command; the resume has it
+	// hand over the stamps it holds back, the refused command's own too.
+	ruxnwddm_write(a, REG_RING_RESUME_CHILD, c->id);
+}
+
+// The stamp the next command gets. The device's cell is 32 bits and a fresh
+// ring's is 0, so a stamp whose low word is 0 is skipped.
+static ULONG64 child_next_stamp(RUXNWDDM_CHILD_RING *c)
+{
+	ULONG64 stamp = (ULONG64)InterlockedCompareExchange64(&c->last_stamp, 0, 0) + 1;
+
+	if ((ULONG)stamp == 0)
+		stamp++;
+	return stamp;
+}
+
+// Whether a command of LENGTH bytes fits: nothing the device has not read
+// is written over, and the command's slot in the table of jobs holds none
+// still in flight.
+static BOOLEAN child_has_room(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c, ULONG length)
+{
+	ULONG read = child_desc(a, c->id)[1];
+	ULONG64 completed = (ULONG64)child_advance_completed(a, c);
+
+	return (c->written - read) + length <= RUXNWDDM_CHILD_BYTES &&
+	       child_next_stamp(c) - completed <= RUXNWDDM_CHILD_JOBS;
 }
 
 static void child_write_word(RUXNWDDM_CHILD_RING *c, ULONG byte_off, ULONG val)
@@ -258,20 +306,13 @@ NTSTATUS ruxnwddm_child_queue(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c, ULONG
 		return STATUS_INVALID_PARAMETER;
 
 	for (;;) {
-		ULONG read;
-
 		ruxnwddm_lock(&c->lock);
 		if (!a->ring.on || !c->defined) {
 			ruxnwddm_unlock(&c->lock);
 			return STATUS_DEVICE_NOT_READY;
 		}
-		if (child_desc(a, c->id)[2] != RUXNWDDM_CHILD_NO_FAULT) {
-			InterlockedExchange(&c->faulted, 0);
-			ruxnwddm_write(a, REG_RING_RESUME_CHILD, c->id);
-			InterlockedIncrement64(&a->ring.refused);
-		}
-		read = child_desc(a, c->id)[1];
-		if ((c->written - read) + length <= RUXNWDDM_CHILD_BYTES)
+		child_look(a, c);
+		if (child_has_room(a, c, length))
 			break;
 		ruxnwddm_unlock(&c->lock);
 
@@ -282,8 +323,7 @@ NTSTATUS ruxnwddm_child_queue(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c, ULONG
 				KeStallExecutionProcessor(10);
 				if (!a->ring.on || !c->defined)
 					break;
-				read = child_desc(a, c->id)[1];
-				if ((c->written - read) + length <= RUXNWDDM_CHILD_BYTES)
+				if (child_has_room(a, c, length))
 					break;
 			}
 			if (spins < 40)
@@ -300,10 +340,9 @@ NTSTATUS ruxnwddm_child_queue(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c, ULONG
 		}
 	}
 
-	stamp = (ULONG64)InterlockedCompareExchange64(&c->last_stamp, 0, 0) + 1;
-	if ((ULONG)stamp == 0)
-		stamp++;
+	stamp = child_next_stamp(c);
 	at = c->written;
+	ruxnwddm_child_job_add(c, stamp, at, length);
 	child_write_word(c, at, number);
 	child_write_word(c, at + 4, length);
 	child_write_word(c, at + 8, (ULONG)stamp);
@@ -327,26 +366,29 @@ NTSTATUS ruxnwddm_child_wait(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c, LONG g
 			     ULONG64 stamp, ULONG timeout_ms)
 {
 	LONGLONG deadline = (LONGLONG)KeQueryInterruptTime() + (LONGLONG)timeout_ms * CHILD_TICKS_PER_MS;
-	BOOLEAN refused = FALSE;
 
 	if (!c || !stamp)
 		return STATUS_SUCCESS;
 
 	for (;;) {
+		NTSTATUS status = STATUS_PENDING;
 		LONGLONG left, slice;
 		LARGE_INTEGER wait;
 
-		if (c->generation != generation || !c->defined)
-			return (ULONG64)child_advance_completed(a, c) >= stamp ?
-			       (refused ? STATUS_DEVICE_DATA_ERROR : STATUS_SUCCESS) :
-			       STATUS_DEVICE_NOT_READY;
-
-		if (c->faulted || (a->ring.root.va && child_desc(a, c->id)[2] != RUXNWDDM_CHILD_NO_FAULT)) {
-			if (child_resume_fault(a, c))
-				refused = TRUE;
-		}
+		// Under the lock, so a refusal another thread noted is seen, and
+		// the ring's memory of refusals is not reset under us.
+		ruxnwddm_lock(&c->lock);
+		if (c->generation == generation && c->defined)
+			child_look(a, c);
 		if ((ULONG64)child_advance_completed(a, c) >= stamp)
-			return refused ? STATUS_DEVICE_DATA_ERROR : STATUS_SUCCESS;
+			status = ruxnwddm_child_refused(c, stamp) ? STATUS_DEVICE_DATA_ERROR :
+				 STATUS_SUCCESS;
+		else if (c->generation != generation || !c->defined)
+			status = STATUS_DEVICE_NOT_READY;
+		ruxnwddm_unlock(&c->lock);
+		if (status != STATUS_PENDING)
+			return status;
+
 		if (timeout_ms == 0)
 			return STATUS_TIMEOUT;
 

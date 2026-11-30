@@ -140,6 +140,19 @@ typedef struct _RUXNWDDM_IRQ_COUNTS {
 #define RUXNWDDM_CHILD_DESC_BYTES	20
 #define RUXNWDDM_CHILD_DEFINED		(1u << 16)
 #define RUXNWDDM_CHILD_NO_FAULT		0xffffffffu
+// Commands a child ring has in flight at most: a sender then waits for room,
+// as for a full ring. The Linux driver allows 512.
+#define RUXNWDDM_CHILD_JOBS		256
+// Refused stamps a child ring remembers for waits that come later.
+#define RUXNWDDM_CHILD_REFUSALS		32
+
+// A command in a child ring until the device has stamped it, so that a
+// refused place can be named by its stamp (ring_child_refusal.c).
+typedef struct _RUXNWDDM_CHILD_JOB {
+	ULONG64 stamp;			// 0: the slot was never used
+	ULONG start;			// the ring's written counter at the command
+	ULONG length;
+} RUXNWDDM_CHILD_JOB;
 
 typedef struct _RUXNWDDM_CHILD_RING {
 	RUXNWDDM_LOCK lock;
@@ -156,6 +169,17 @@ typedef struct _RUXNWDDM_CHILD_RING {
 	volatile LONG64 completed_stamp;
 	volatile LONG faulted;
 	volatile LONG need_wake;
+
+	// Under lock, see ring_child_refusal.c. The refused place the device
+	// was last told to skip and its command's stamp, until it says none.
+	ULONG resumed_at;
+	ULONG64 resumed_stamp;
+	RUXNWDDM_CHILD_JOB jobs[RUXNWDDM_CHILD_JOBS];	// by stamp % RUXNWDDM_CHILD_JOBS
+	ULONG64 refusals[RUXNWDDM_CHILD_REFUSALS];	// the newest refused stamps
+	ULONG64 refusal_count;
+	// Stamps that may have been refused but are not known to be: from
+	// a refusal at no command in flight, or one that fell out of refusals.
+	ULONG64 doubt_from, doubt_to;
 } RUXNWDDM_CHILD_RING;
 
 // The first command ring, as in ruxnpvg's ring.c, plus the 63 per-task child rings.
@@ -337,6 +361,13 @@ NTSTATUS ruxnwddm_child_queue(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *child, U
 			     const ULONG *payload, ULONG words, ULONG64 *stamp_out);
 NTSTATUS ruxnwddm_child_wait(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *child, LONG generation,
 			    ULONG64 stamp, ULONG timeout_ms);
+
+// ring_child_refusal.c
+void ruxnwddm_child_refusals_reset(RUXNWDDM_CHILD_RING *child);
+void ruxnwddm_child_job_add(RUXNWDDM_CHILD_RING *child, ULONG64 stamp, ULONG start, ULONG length);
+ULONG64 ruxnwddm_child_job_at(const RUXNWDDM_CHILD_RING *child, ULONG at, ULONG64 completed);
+void ruxnwddm_child_refusal_note(RUXNWDDM_CHILD_RING *child, ULONG64 stamp, ULONG64 completed);
+BOOLEAN ruxnwddm_child_refused(const RUXNWDDM_CHILD_RING *child, ULONG64 stamp);
 
 // record.c
 void ruxnwddm_record_ulong(PCWSTR name, ULONG value);
