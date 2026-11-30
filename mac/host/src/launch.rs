@@ -114,6 +114,10 @@ pub struct Launch {
     /// the agent asks it when the machine starts. The guest has its sound card either way; with
     /// a QEMU that cannot play, what it plays goes nowhere.
     pub sound: bool,
+    /// The person's switch for the machine's sound (`sound` in `machine.json`, on unless turned
+    /// off, as on the Linux host). Off, the card is still there and plays into nothing, as with a
+    /// QEMU that cannot play.
+    pub sound_on: bool,
     pub cores: u32,
     pub memory_mb: u64,
     pub disk: PathBuf,
@@ -339,6 +343,7 @@ mod tests {
             scale: DEFAULT_SCALE,
             keyboard: None,
             sound: false,
+            sound_on: true,
             cores: 4,
             memory_mb: 6144,
             disk: "/m/win/win.img".into(),

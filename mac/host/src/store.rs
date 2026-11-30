@@ -95,6 +95,10 @@ struct Settings {
     /// Off unless the person turned it on: nothing listens for other devices by default.
     #[serde(default)]
     allow_remote_view: bool,
+    /// Sound for a Linux machine, on unless the person turned it off, as on the Linux host. Off,
+    /// the guest's sound card plays into nothing.
+    #[serde(default = "default_on")]
+    sound: bool,
     /// Where the graphics device lives. A file without the key means the guarded path, which is
     /// what every machine is meant to use; `qemu` is chosen on purpose.
     #[serde(default)]
@@ -127,6 +131,8 @@ pub struct Machine {
     pub modes: Vec<String>,
     /// Whether the person allowed other devices to view this machine's screen.
     pub remote_view: bool,
+    /// Whether the machine's sound plays on the Mac (`sound`, on unless turned off).
+    pub sound: bool,
     /// `guarded` (the graphics process behind QEMU's pvg-fwd) or `qemu` (QEMU's own device).
     pub graphics: String,
     /// The port the screen is shared on, once one has been chosen for this machine.
@@ -204,10 +210,15 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         startable: launch.is_some(),
         modes: launch.as_ref().map(|l| l.modes.clone()).unwrap_or_default(),
         remote_view: settings.allow_remote_view,
+        sound: settings.sound,
         graphics: settings.graphics.name().to_string(),
         remote_port: settings.remote_port,
         launch,
     })
+}
+
+fn default_on() -> bool {
+    true
 }
 
 /// A path from `machine.json`: as it is when absolute, else inside the machine's own folder.
@@ -304,6 +315,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         keyboard: None,
         // The QEMU's, when the machine starts (agent).
         sound: false,
+        sound_on: settings.sound,
         host_socket: run_dir.join("host.sock"),
         host_control: run_dir.join("control.sock"),
         cores: settings.cores,

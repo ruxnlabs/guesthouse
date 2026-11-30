@@ -66,6 +66,7 @@ struct HardwareTab: View {
             Form {
                 sizeSection
                 screenSection
+                if machine.kind == "linux" && machine.startable { soundSection }
                 graphicsSection
             }
             .formStyle(.grouped)
@@ -166,6 +167,24 @@ struct HardwareTab: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("On a Retina display")
                     Text("Sharp draws every pixel. Standard is lighter on the GPU.").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    /// Only a Linux machine the app starts has the sound card.
+    private var soundSection: some View {
+        Section("Sound") {
+            Toggle(isOn: Binding(
+                get: { machine.sound },
+                set: { library.setSound(machine, on: $0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Play the machine's sound on this Mac")
+                    Text(running
+                        ? "Takes effect the next time the machine starts. There is no microphone."
+                        : "The machine always has a sound card; off, it plays into nothing. There is no microphone.")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
             }
         }

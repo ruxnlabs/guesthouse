@@ -484,8 +484,10 @@ impl Agent {
             return Err(format!("QEMU is not at {}", qemu.display()));
         }
         // A Linux machine's sound card plays on the Mac when this QEMU was built to.
-        let sound =
-            launch.kind == launch::LINUX && crate::probe::qemu_has_audio(&qemu, launch::SOUND_BACKEND);
+        // The person's switch can turn that off, which gives it the silent backend.
+        let sound = launch.kind == launch::LINUX
+            && launch.sound_on
+            && crate::probe::qemu_has_audio(&qemu, launch::SOUND_BACKEND);
         let launch = &Launch { sound, ..launch.clone() };
         let host = match launch.graphics {
             Graphics::Qemu => None,

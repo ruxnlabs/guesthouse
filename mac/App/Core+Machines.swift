@@ -70,6 +70,14 @@ nonisolated extension Core {
         return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
     }
 
+    /// Turns the sound of the machine in folder `id` on or off, in its machine.json; nil when it
+    /// worked, else the reason. A running machine keeps its sound until it next starts.
+    static func setSound(machine id: String, on: Bool) -> String? {
+        guard let text = guesthouse_machine_set_sound(id, on) else { return "The core gave no answer." }
+        defer { guesthouse_string_free(text) }
+        return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
+    }
+
     /// Changes a stopped machine's processors and memory; the problems that stopped it, if any.
     static func setHardware(machine id: String, cores: Int, memoryMB: Int) -> [String] {
         let request: [String: Int] = [

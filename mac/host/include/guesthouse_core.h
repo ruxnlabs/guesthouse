@@ -103,6 +103,13 @@ char *guesthouse_machine_rename(const char *id, const char *name);
  * because of this alone: the agent shares the screen of a running machine. */
 char *guesthouse_machine_set_remote_view(const char *id, bool on);
 
+/* Turns the sound of machine `id` on or off (its `sound`, on unless turned off). Answers
+ * {"ok": true} or {"error": "..."}. A running machine keeps its sound as it started. */
+char *guesthouse_machine_set_sound(const char *id, bool on);
+
+/* Whether the sound of machine `id` is on. */
+bool guesthouse_machine_sound(const char *id);
+
 /* Frees a string the core returned. NULL is allowed. */
 void guesthouse_string_free(char *text);
 

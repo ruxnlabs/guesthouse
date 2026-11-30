@@ -139,6 +139,37 @@ pub unsafe extern "C" fn guesthouse_machine_set_remote_view(id: *const c_char, o
     })
 }
 
+/// Turns the sound of machine `id` on or off (the `sound` key of its `machine.json`, on unless
+/// turned off). Answers `{"ok": true}` or `{"error": "..."}`. A running machine keeps its sound
+/// as it started; the next start follows.
+///
+/// # Safety
+/// `id` is null or points to a nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_machine_set_sound(id: *const c_char, on: bool) -> *mut c_char {
+    // SAFETY: passed on from the caller.
+    let id = unsafe { text(id) };
+    into_c_string(match (store::default_folder(), id) {
+        (Some(machines), Some(id)) => match crate::sound::set_enabled(&machines, id, on) {
+            Ok(()) => json!({ "ok": true }).to_string(),
+            Err(error) => error_json(&error),
+        },
+        _ => error_json("no machines folder, or the machine is not text"),
+    })
+}
+
+/// Whether the sound of machine `id` is on. True for a machine with no such key; false for an
+/// unknown machine.
+///
+/// # Safety
+/// `id` is null or points to a nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_machine_sound(id: *const c_char) -> bool {
+    // SAFETY: passed on from the caller.
+    let id = unsafe { text(id) };
+    store::default_folder().zip(id).is_some_and(|(machines, id)| store::find(&machines, id).is_ok_and(|m| m.sound))
+}
+
 /// Changes a stopped machine's processors and memory. `request` is JSON with `cores`,
 /// `memory_mb`, `host_cores` and `host_memory_mb`. Returns `{"ok": true}` or
 /// `{"problems": [...]}`.

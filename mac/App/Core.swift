@@ -24,6 +24,8 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
     let modes: [String]
     /// Whether the person allowed other devices to view this machine's screen.
     let remoteView: Bool
+    /// Whether the machine's sound plays on the Mac (on unless the person turned it off).
+    let sound: Bool
     /// Where the graphics device lives: `guarded` (its own process) or `qemu` (QEMU's own).
     let graphics: String
     /// The port the screen is shared on, once one has been chosen.
@@ -34,6 +36,7 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
     enum CodingKeys: String, CodingKey {
         case name, kind, cores, disk, frames, qmp, state, folder, startable, modes
         case remoteView = "remote_view"
+        case sound
         case graphics
         case remotePort = "remote_port"
         case agentID = "id"
