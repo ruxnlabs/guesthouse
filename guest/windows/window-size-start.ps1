@@ -13,7 +13,9 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 Register-ScheduledTask -TaskName gpupv-window-size -Action $action -Principal $principal -Settings $settings -Force | Out-Null
 Start-ScheduledTask -TaskName gpupv-window-size
 # It compiles its calls to Windows before it listens, which took a second or two in a guest.
-for ($i = 0; $i -lt 40; $i++) {
+# Wait by elapsed time so refused loopback connects cannot block the agent past the host's timeout.
+$clock = [Diagnostics.Stopwatch]::StartNew()
+while ($clock.ElapsedMilliseconds -lt 10000) {
     try { [System.Net.Sockets.TcpClient]::new('127.0.0.1', 8768).Close(); 'started'; return } catch { Start-Sleep -Milliseconds 250 }
 }
 'not listening'

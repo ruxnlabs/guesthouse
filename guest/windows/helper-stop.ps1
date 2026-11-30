@@ -12,3 +12,7 @@ Stop-ScheduledTask -TaskName "gpupv-$helperName" -ea 0
 Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ea 0 |
     Where-Object { $_.CommandLine -like "*C:\gpupv\$helperName.ps1*" } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ea 0 }
+# The helper runs as the user and cannot delete files in C:\gpupv once guest-rights.ps1 has locked it down.
+if ($helperName -eq 'app-windows') {
+    Remove-Item -LiteralPath 'C:\gpupv\app-windows.quit' -Force -ea 0
+}

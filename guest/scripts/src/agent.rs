@@ -128,3 +128,39 @@ fn an_older_agent_is_replaced_and_the_same_one_is_left() {
     assert_eq!(said.last(), "agent current", "{said}");
     assert!(!scratch.path("agent.ps1.new").exists());
 }
+
+#[test]
+fn helper_scripts_clear_quit_file_and_bound_start_waits() {
+    let stop = std::fs::read_to_string(guest_script("helper-stop.ps1")).unwrap();
+    let stop_process_at = stop.find("Stop-Process").unwrap();
+    let remove_at = stop.rfind("Remove-Item -LiteralPath 'C:\\gpupv\\app-windows.quit'").unwrap();
+    assert!(remove_at > stop_process_at, "helper-stop must remove app-windows.quit after Stop-Process");
+
+    let app_start = std::fs::read_to_string(guest_script("app-windows-start.ps1")).unwrap();
+    let clear_at = app_start.find("Remove-Item -LiteralPath 'C:\\gpupv\\app-windows.quit'").unwrap();
+    let task_start_at = app_start.find("Start-ScheduledTask -TaskName gpupv-app-windows").unwrap();
+    assert!(clear_at < task_start_at, "app-windows-start must remove app-windows.quit before starting task");
+    assert!(app_start.contains("ElapsedMilliseconds -lt 20000"), "app-windows-start must bound wait by time");
+
+    let size_start = std::fs::read_to_string(guest_script("window-size-start.ps1")).unwrap();
+    assert!(
+        size_start.contains("ElapsedMilliseconds -lt 10000"),
+        "window-size-start must bound wait by time"
+    );
+}
+
+#[test]
+fn helper_start_and_stop_scripts_parse_cleanly() {
+    let Some(shell) = shell() else { return };
+    for name in ["helper-stop.ps1", "app-windows-start.ps1", "window-size-start.ps1"] {
+        let script = guest_script(name);
+        let command = format!(
+            "$errors = $null; [void][System.Management.Automation.Language.Parser]::ParseFile({}, [ref]$null, [ref]$errors); \
+             if ($errors.Count -gt 0) {{ $errors | ForEach-Object {{ $_.Message }}; exit 1 }}; 'parsed'",
+            quote(&script)
+        );
+        let said = crate::run(shell, &command);
+        assert_eq!(said.last(), "parsed", "{name}: {said}");
+        assert_eq!(said.code, Some(0), "{name}: {said}");
+    }
+}
