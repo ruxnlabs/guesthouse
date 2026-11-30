@@ -9,8 +9,7 @@
 //! byte length and SHA-256 hash, and caches them under `Downloads/<folder>/<VERSION>/`. They go on
 //! the install stick beside the graphics driver, and the first logon installs each with `pnputil`.
 //!
-//! A driver whose files are not pinned yet ([`SERIAL`]) is fetched by nothing: the install goes on
-//! without it, and the guest's clipboard helper waits for a port that never comes.
+//! A driver whose files are not pinned is fetched by nothing: the install goes on without it.
 
 use super::fetch::{self, FetchError, Transport};
 use std::fs::{self, File};
@@ -37,7 +36,7 @@ pub struct VirtioDriver {
     pub folder: &'static str,
     /// The INF the first logon gives `pnputil`.
     pub inf: &'static str,
-    /// Its files in the ISO. Empty until someone has read them off the ISO and pinned them.
+    /// Its files in the ISO. Empty for a driver nobody has read off the ISO and pinned yet.
     pub files: &'static [PinnedFile],
 }
 
@@ -75,13 +74,31 @@ pub const NETWORK: VirtioDriver = VirtioDriver {
 };
 
 /// `vioserial/w11/ARM64/` of the same ISO: `vioser.cat`, `vioser.inf` and `vioser.sys` (its
-/// `vioser.pdb` is not needed). Not pinned yet: the offsets, sizes and checksums have to be read
-/// off the ISO itself, which nothing here has done. Until then no serial driver reaches a guest.
+/// `vioser.pdb` is not needed).
 pub const SERIAL: VirtioDriver = VirtioDriver {
     purpose: "serial port",
     folder: "windows-serial-driver",
     inf: "vioser.inf",
-    files: &[],
+    files: &[
+        PinnedFile {
+            name: "vioser.cat",
+            offset: 633_288_704,
+            size: 12_074,
+            sha256: "51df407a0f6906f4bf40fbf507e4c30fefdc5c37f1811ff7e4c5e43bdb515357",
+        },
+        PinnedFile {
+            name: "vioser.inf",
+            offset: 633_300_992,
+            size: 2_623,
+            sha256: "77403d33b3aec78dc3f9306c9efab1ef60329b532abcf94163c660a615763db2",
+        },
+        PinnedFile {
+            name: "vioser.sys",
+            offset: 634_447_872,
+            size: 97_944,
+            sha256: "7c651d1da18485d00f62669d546d52c02ea03b8fe299de96c5992915d6d126d0",
+        },
+    ],
 };
 
 /// Every driver a Windows install fetches and puts on the stick, in the order the guest installs them.

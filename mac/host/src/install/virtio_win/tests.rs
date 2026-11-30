@@ -91,7 +91,7 @@ fn a_driver_is_fetched_once_and_then_kept() {
 #[test]
 fn a_bad_transfer_is_refused_and_leaves_nothing() {
     let dir = scratch("bad");
-    for driver in [served_driver(), NETWORK] {
+    for driver in [served_driver(), NETWORK, SERIAL] {
         let mut bad = RangeTransport { corrupt: true, calls: 0 };
         let err = driver.fetch(&mut bad, &dir).unwrap_err();
         assert_eq!(err.code.as_deref(), Some("checksum"));
@@ -112,11 +112,26 @@ fn a_bad_transfer_is_refused_and_leaves_nothing() {
 #[test]
 fn a_driver_that_is_not_pinned_asks_nothing_of_the_network_and_has_no_files() {
     let dir = scratch("unpinned");
-    assert!(!SERIAL.is_pinned());
+    let unpinned = VirtioDriver { purpose: "test", folder: "windows-test-driver", inf: "test.inf", files: &[] };
+    assert!(!unpinned.is_pinned());
     let mut iso = RangeTransport { corrupt: false, calls: 0 };
-    let err = SERIAL.fetch(&mut iso, &dir).unwrap_err();
+    let err = unpinned.fetch(&mut iso, &dir).unwrap_err();
     assert_eq!(err.code.as_deref(), Some("not_pinned"));
     assert_eq!(iso.calls, 0);
+    assert!(unpinned.kept_files(&dir).is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_serial_driver_is_pinned_as_the_three_files_its_inf_needs() {
+    assert!(SERIAL.is_pinned());
+    let names: Vec<_> = SERIAL.files.iter().map(|file| file.name).collect();
+    assert_eq!(names, ["vioser.cat", "vioser.inf", "vioser.sys"]);
+    let dir = scratch("serial");
+    let mut iso = RangeTransport { corrupt: false, calls: 0 };
+    // What the stand-in serves is not the real driver, so the pins refuse it and keep nothing.
+    let err = SERIAL.fetch(&mut iso, &dir).unwrap_err();
+    assert_eq!(err.code.as_deref(), Some("checksum"));
     assert!(SERIAL.kept_files(&dir).is_none());
     let _ = fs::remove_dir_all(&dir);
 }
@@ -128,6 +143,7 @@ fn every_pinned_driver_carries_its_own_inf_and_each_has_a_folder_of_its_own() {
     }
     assert_ne!(NETWORK.folder, SERIAL.folder);
     assert_eq!(DRIVERS.map(|driver| driver.inf), ["netkvm.inf", "vioser.inf"]);
+    assert!(DRIVERS.iter().all(|driver| driver.is_pinned()));
 }
 
 #[test]
