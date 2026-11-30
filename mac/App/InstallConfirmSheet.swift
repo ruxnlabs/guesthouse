@@ -186,7 +186,7 @@ struct InstallConfirmSheet: View {
             }
             Divider()
             row("Disk") {
-                Slider(value: Binding(get: { Double(diskGB) }, set: { diskGB = Int($0) }), in: 32...256, step: 8)
+                Slider(value: Binding(get: { Double(diskGB) }, set: { diskGB = Int($0) }), in: 32...512, step: 8)
                     .accessibilityLabel("Disk")
                 Text("\(diskGB) GB").frame(width: 70, alignment: .trailing)
             }

@@ -217,3 +217,29 @@ fn a_new_machine_is_guarded_and_graphics_can_be_moved_and_a_missing_key_reads_as
     fs::write(&file, settings.to_string()).unwrap();
     assert_eq!(store::find(&s.machines(), &id).unwrap().graphics, "guarded");
 }
+
+#[test]
+fn raw_disk_can_grow_and_shrink_or_invalid_sizes_are_refused() {
+    let s = Scratch::new();
+    let id = create(&s.machines(), &s.request("Grow")).unwrap();
+    let disk = PathBuf::from(&store::find(&s.machines(), &id).unwrap().disk);
+    let initial_len = fs::metadata(&disk).unwrap().len();
+    assert!(initial_len < GIB);
+
+    let new_bytes = grow_disk(&s.machines(), &id, 2).unwrap();
+    assert_eq!(new_bytes, 2 * GIB);
+    assert_eq!(fs::metadata(&disk).unwrap().len(), 2 * GIB);
+    let mut head = [0u8; 4];
+    fs::File::open(&disk).unwrap().read_exact(&mut head).unwrap();
+    assert_eq!(&head, b"disk");
+
+    assert!(grow_disk(&s.machines(), &id, 0).is_err());
+    assert!(grow_disk(&s.machines(), &id, MAX_DISK_GB + 1).is_err());
+    assert!(grow_disk(&s.machines(), &id, 2).unwrap_err().contains("not shrink"));
+    assert!(grow_disk(&s.machines(), &id, 1).is_err());
+    assert_eq!(fs::metadata(&disk).unwrap().len(), 2 * GIB);
+    assert!(grow_disk(&s.machines(), "nope", 4).is_err());
+
+    fs::write(&disk, b"QFI\xfbhello").unwrap();
+    assert!(grow_disk(&s.machines(), &id, 4).unwrap_err().contains("qcow2"));
+}

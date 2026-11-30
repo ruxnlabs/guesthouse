@@ -192,6 +192,24 @@ pub unsafe extern "C" fn guesthouse_machine_set_graphics(
     })
 }
 
+/// Grows stopped machine `id`'s raw disk image to `size_gb` GiB. Returns `{"ok": true,
+/// "size_bytes": N}` or `{"error": "..."}`.
+///
+/// # Safety
+/// `id` is null or points to a nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_machine_grow_disk(id: *const c_char, size_gb: u64) -> *mut c_char {
+    // SAFETY: passed on from the caller.
+    let id = unsafe { text(id) };
+    into_c_string(match (store::default_folder(), id) {
+        (Some(machines), Some(id)) => match create::grow_disk(&machines, id, size_gb) {
+            Ok(size_bytes) => json!({ "ok": true, "size_bytes": size_bytes }).to_string(),
+            Err(error) => error_json(&error),
+        },
+        _ => error_json("no machines folder, or the machine is not text"),
+    })
+}
+
 /// Records the size machine `id`'s screen should be so that it fills its window: the pixels,
 /// the scaling (100 or 200), and refresh rate (`refresh_hz`, 0 for 60 Hz). For a running machine on
 /// the guarded path it is sent to the graphics process as its display mode, at most one a second

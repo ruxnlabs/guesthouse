@@ -33,6 +33,7 @@ struct HardwareTab: View {
     @State private var memoryGB = 0
     @State private var problems: [String] = []
     @State private var usage: DiskUsage?
+    @State private var growingDisk = false
     @AppStorage private var follows: Bool
     @AppStorage private var sharp: Bool
 
@@ -74,7 +75,7 @@ struct HardwareTab: View {
             }
             HStack {
                 Text(running
-                    ? "Shut the machine down to change its processors or memory."
+                    ? "Shut the machine down to change its processors, memory or disk."
                     : "Processors and memory change at its next start.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -89,9 +90,22 @@ struct HardwareTab: View {
         .onAppear(perform: load)
         .onChange(of: machine) { load() }
         .task(id: machine.disk) { usage = DiskUsage.read(path: machine.disk) }
+        .sheet(isPresented: $growingDisk) {
+            if let usage {
+                GrowDiskSheet(machine: machine, currentBytes: usage.size) {
+                    self.usage = DiskUsage.read(path: machine.disk)
+                    library.reload()
+                }
+            }
+        }
     }
 
     // MARK: Groups
+
+    private var currentDiskGB: Int {
+        guard let size = usage?.size else { return 0 }
+        return Int((size + 1_073_741_823) / 1_073_741_824)
+    }
 
     private var sizeSection: some View {
         Section("Size") {
@@ -116,7 +130,11 @@ struct HardwareTab: View {
             }
             .disabled(running)
             LabeledContent("Disk") {
-                Text(MachineFormat.disk(size: usage?.size, onDisk: usage?.onDisk)).foregroundStyle(.secondary)
+                HStack {
+                    Text(MachineFormat.disk(size: usage?.size, onDisk: usage?.onDisk)).foregroundStyle(.secondary)
+                    Button("Grow…") { growingDisk = true }
+                        .disabled(running || usage == nil || currentDiskGB >= 4096)
+                }
             }
         }
     }

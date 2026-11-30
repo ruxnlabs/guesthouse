@@ -41,6 +41,10 @@ char *guesthouse_machine_set_hardware(const char *id, const char *request);
 /* Sets where machine `id`'s graphics device lives, "guarded" or "qemu". {"ok": true} or {"error"}. */
 char *guesthouse_machine_set_graphics(const char *id, const char *graphics);
 
+/* Grows stopped machine `id`'s raw disk image to `size_gb` GiB.
+ * Answers {"ok": true, "size_bytes": N} or {"error": "..."}. */
+char *guesthouse_machine_grow_disk(const char *id, uint64_t size_gb);
+
 /* Makes a bug report and writes it in the Reports folder, without sending it. `request` is JSON
  * ({"machine", "kind", "description", "contact", "include_serial", "machine_running",
  * "app_version", "driver_version"}, each optional). Answers {"archive", "folder", "files",

@@ -93,6 +93,14 @@ nonisolated extension Core {
         return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
     }
 
+    /// Grows the stopped machine's raw disk image to `sizeGB` GiB; nil when it worked, else why.
+    static func growDisk(machine id: String, toGB sizeGB: Int) -> String? {
+        guard sizeGB > 0 else { return "Choose a larger disk size." }
+        guard let text = guesthouse_machine_grow_disk(id, UInt64(sizeGB)) else { return "The core gave no answer." }
+        defer { guesthouse_string_free(text) }
+        return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
+    }
+
     /// The graphics process's own counts, or nil when it is not there.
     static func graphicsStatus(machine id: String) -> GraphicsCounts? {
         guard let text = guesthouse_graphics_status(id) else { return nil }

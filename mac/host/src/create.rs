@@ -20,6 +20,11 @@ pub const MIN_MEMORY_MB: u64 = 2048;
 /// What macOS itself keeps, so a guest is never given all of the Mac's memory.
 pub const HOST_RESERVE_MB: u64 = 2048;
 
+/// Largest raw disk size offered when growing an existing machine's disk, in GB.
+pub const MAX_DISK_GB: u64 = 4096;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
 /// Long enough to be told apart in Finder, short enough that sockets under it fit.
 const MAX_ID_CHARS: usize = 16;
 
@@ -296,6 +301,37 @@ pub fn set_hardware(
     settings["cores"] = cores.into();
     settings["memory_mb"] = memory_mb.into();
     write_settings(&folder, &settings).map_err(|e| vec![format!("Cannot write {MACHINE_FILE}: {e}")])
+}
+
+/// Grows machine `id`'s raw disk image to `size_gb` GiB in place. The machine must not be running,
+/// and the disk cannot shrink. Returns the new byte size.
+pub fn grow_disk(machines: &Path, id: &str, size_gb: u64) -> Result<u64, String> {
+    if size_gb == 0 || size_gb > MAX_DISK_GB {
+        return Err(format!("Disk size: choose from 1 to {MAX_DISK_GB} GB."));
+    }
+    let machine = store::find(machines, id)?;
+    let disk = Path::new(&machine.disk);
+    if !disk.is_file() {
+        return Err(format!("The disk image is not there: {}", disk.display()));
+    }
+    if is_qcow2(disk) {
+        return Err("Only raw disk images can be grown here; convert this qcow2 image first.".into());
+    }
+    let current_bytes = fs::metadata(disk).map_err(|e| format!("Cannot read {}: {e}", disk.display()))?.len();
+    let new_bytes =
+        size_gb.checked_mul(GIB).ok_or_else(|| "The requested disk size is too large.".to_owned())?;
+    if new_bytes <= current_bytes {
+        let current_gb = current_bytes.div_ceil(GIB);
+        return Err(format!(
+            "The disk is already {current_gb} GB. A disk can only grow to a larger size, not shrink."
+        ));
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .open(disk)
+        .and_then(|file| file.set_len(new_bytes))
+        .map_err(|e| format!("Cannot grow {}: {e}", disk.display()))?;
+    Ok(new_bytes)
 }
 
 #[cfg(test)]
