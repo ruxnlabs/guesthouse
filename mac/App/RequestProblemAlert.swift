@@ -13,9 +13,13 @@ private struct RequestProblemAlert: ViewModifier {
     let screen: Machine.ID?
     @Environment(Library.self) private var library
 
-    /// The text to show here: only a problem that came from this window's own requests.
+    /// The text to show here: a problem that came from this window's own requests. The library
+    /// window also shows one whose screen window has been closed since, so it is not lost.
     private var problem: String? {
-        library.requestProblemScreen == screen ? library.requestProblem : nil
+        guard let from = library.requestProblemScreen else { return screen == nil ? library.requestProblem : nil }
+        if from == screen { return library.requestProblem }
+        let screenIsOpen = (library.screens[from]?.windowCount ?? 0) > 0
+        return screen == nil && !screenIsOpen ? library.requestProblem : nil
     }
 
     func body(content: Content) -> some View {
