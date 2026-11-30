@@ -49,6 +49,8 @@ struct AllowViewingCard: View {
             return String(localized: "Only machines that Guesthouse starts can be viewed from another device.")
         }
         if case .missing(let missing) = rmhost, !machine.remoteView { return missing }
-        return ShareStatus.headline(allowed: machine.remoteView, machineRunning: status.state == "running", share: share)
+        // A live share means the machine is up, also while it is stopping.
+        let up = status.state == "running" || share.state == .listening
+        return ShareStatus.headline(allowed: machine.remoteView, machineRunning: up, share: share)
     }
 }
