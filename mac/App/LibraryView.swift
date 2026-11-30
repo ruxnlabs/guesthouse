@@ -29,10 +29,12 @@ struct LibraryView: View {
             if let gpu = Library.gpuProblem() { library.attention = gpu }
             openScreenFromLaunch()
         }
-        .alert("Could Not Do That", isPresented: .constant(library.requestProblem != nil)) {
-            Button("OK") { library.requestProblem = nil }
-        } message: {
-            Text(library.requestProblem ?? "")
+        .requestProblemAlert(from: nil)
+        // Start opens the machine's screen once the machine is running.
+        .onChange(of: library.screenToOpen) { _, id in
+            guard let id else { return }
+            library.screenToOpen = nil
+            openWindow(id: ScreenWindow.windowID, value: id)
         }
         // Machines can still be made by hand, so look again whenever the app comes forward.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in

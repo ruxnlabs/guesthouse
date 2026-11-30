@@ -538,3 +538,44 @@ struct ProblemFromCoreTests {
         #expect(InstallStatus(json: without)?.quietMinutes == nil)
     }
 }
+
+struct ScreenSubtitleTests {
+    @Test func subtitleSaysStateSizeAndASizeNotTaken() {
+        #expect(ScreenStatus.subtitle(state: "Running", size: nil, sizeNotTaken: false) == "Running")
+        #expect(ScreenStatus.subtitle(state: "Running", size: (1180, 696), sizeNotTaken: false) == "Running · 1180 × 696")
+        #expect(ScreenStatus.subtitle(state: "Running", size: (1180, 696), sizeNotTaken: true)
+            == "Running · 1180 × 696 · Screen size not taken")
+    }
+}
+
+struct EmptyScreenTests {
+    private func empty(_ state: String, refused: String? = nil, seconds: Int = 0) -> ScreenStatus.EmptyScreen {
+        ScreenStatus.emptyScreen(
+            name: "Win", state: MachineStatus(state: state, reason: nil), refusedReason: refused,
+            secondsWithoutPicture: seconds)
+    }
+
+    @Test func aStartingMachineSaysSoWithNoAction() {
+        #expect(empty("starting") == .init(message: "Win is starting. This takes a few seconds.", action: nil))
+    }
+
+    @Test func aMachineThatIsOffOrFailedOffersStart() {
+        #expect(empty("off") == .init(message: "Win is turned off.", action: .start))
+        #expect(empty("failed").action == .start)
+    }
+
+    @Test func aRunningMachineWaitsThenSaysThePictureIsNotComing() {
+        #expect(empty("running", seconds: ScreenStatus.pictureDelay - 1) == .init(message: "No picture yet", action: nil))
+        #expect(empty("running", seconds: ScreenStatus.pictureDelay)
+            == .init(message: "The picture from Win is not coming.", action: .reportProblem))
+    }
+
+    @Test func aMachineThatIsStoppingOffersNothing() {
+        #expect(empty("stopping").action == nil)
+        #expect(empty("stopping_stalled").action == nil)
+    }
+
+    @Test func aRefusedPictureSaysWhy() {
+        #expect(empty("running", refused: "Four programs", seconds: 99) == .init(message: "Four programs", action: nil))
+    }
+}

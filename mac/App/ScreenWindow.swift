@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import AppKit
+import os
 import SwiftUI
 
 /// A machine's screen window, one per machine, named by the machine's folder.
@@ -32,6 +33,7 @@ private struct ScreenContent: View {
     let machine: Machine
     @State private var session: ScreenSession
     @Environment(Library.self) private var library
+    @Environment(\.openWindow) private var openWindow
     @AppStorage(SettingsKey.showScreenStatistics) private var showStatistics = false
     @AppStorage private var follows: Bool
     @AppStorage private var sharp: Bool
@@ -44,6 +46,12 @@ private struct ScreenContent: View {
 
     /// The size the window's picture area last settled at, in points.
     @State private var settled: SettledScreen?
+    /// Whether the core did not take the last size given it. Said quietly in the subtitle, and
+    /// cleared when a later size is taken.
+    @State private var sizeNotTaken = false
+    /// How long the window has had no picture, counted while it waits for one.
+    @State private var secondsWithoutPicture = 0
+    private let log = Logger(subsystem: "com.ruxn.guesthouse", category: "screen-window")
 
     init(machine: Machine) {
         self.machine = machine
@@ -60,12 +68,7 @@ private struct ScreenContent: View {
     var body: some View {
         ScreenViewRepresentable(session: session, onSizeSettled: sizeSettled, stamp: (follows ? 1 : 0) + (sharp ? 2 : 0))
             .overlay {
-                if session.state == .waiting {
-                    Text(session.refusedReason ?? String(localized: "No picture yet"))
-                        .font(.title3)
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(.white.opacity(0.6))
-                }
+                if session.state == .waiting { emptyScreen }
             }
             .overlay(alignment: .topLeading) {
                 if showStatistics { ScreenStatisticsOverlay(session: session) }
@@ -83,15 +86,67 @@ private struct ScreenContent: View {
                     sizeSettled(settled.points, refreshHz: settled.refreshHz, backingScale: settled.backingScale)
                 }
             }
+            // The count starts again when the machine or the picture changes, so a machine that
+            // has just come up is not blamed for the time it spent starting.
+            .task(id: "\(session.state)|\(status.state)") {
+                secondsWithoutPicture = 0
+                while !Task.isCancelled, session.state == .waiting {
+                    try? await Task.sleep(for: .seconds(1))
+                    secondsWithoutPicture += 1
+                }
+            }
             .navigationTitle(machine.name)
             .navigationSubtitle(subtitle)
             .toolbar { ScreenToolbar(machine: machine, session: session) }
+            .requestProblemAlert(from: machine.id)
+    }
+
+    /// Why there is no picture, and the action that fits.
+    private var emptyScreen: some View {
+        let empty = ScreenStatus.emptyScreen(
+            name: machine.name, state: status, refusedReason: session.refusedReason,
+            secondsWithoutPicture: secondsWithoutPicture)
+        return VStack(spacing: 14) {
+            Text(empty.message)
+                .font(.title3)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.white.opacity(0.6))
+            switch empty.action {
+            case .start:
+                Button("Start") { startFromScreen() }
+                    .disabled(!canStart)
+            case .reportProblem:
+                Button("Report a Problem…") { reportFromScreen() }
+            case nil:
+                EmptyView()
+            }
+        }
+        .padding(24)
+    }
+
+    private var canStart: Bool {
+        Rules.canStart(
+            startable: machine.startable, problem: library.startPlan(for: machine).problem != nil,
+            agentConnected: library.agent.connected, state: status.state)
+    }
+
+    /// Start's messages (not enough memory, and so on) are sheets of the library window, so it
+    /// comes forward when one is put up.
+    private func startFromScreen() {
+        library.start(machine)
+        if library.attention != nil { openWindow(id: LibraryView.windowID) }
+    }
+
+    /// The report sheet belongs to the library window too.
+    private func reportFromScreen() {
+        library.report(machine: machine, kind: .picture)
+        openWindow(id: LibraryView.windowID)
     }
 
     /// "Running · 1180 × 696": the state, and the window's size when the screen follows it.
     private var subtitle: String {
-        guard follows, let settled else { return status.title }
-        return status.title + " · " + "\(Int(settled.points.width)) × \(Int(settled.points.height))"
+        let size = follows ? settled.map { (width: Int($0.points.width), height: Int($0.points.height)) } : nil
+        return ScreenStatus.subtitle(state: status.title, size: size, sizeNotTaken: sizeNotTaken)
     }
 
     /// A resize ended: work out the screen that fills the window and give it to the core.
@@ -104,9 +159,9 @@ private struct ScreenContent: View {
         let id = machine.agentID
         // The core waits its turn (one size a second) and for the graphics process's answer.
         Task.detached {
-            if let problem = Core.setWantedScreen(machine: id, wanted) {
-                print("guesthouse: the screen size was not taken: \(problem)")
-            }
+            let problem = Core.setWantedScreen(machine: id, wanted)
+            if let problem { log.error("The screen size was not taken: \(problem, privacy: .public)") }
+            await MainActor.run { sizeNotTaken = problem != nil }
         }
     }
 }
@@ -166,7 +221,7 @@ private struct ScreenToolbar: ToolbarContent {
             .help("Enter or leave full screen (⌃⌘F)")
         }
         ToolbarItem {
-            Button("Shut Down", systemImage: "power") { library.shutDown(machine) }
+            Button("Shut Down", systemImage: "power") { library.shutDown(machine, fromScreen: machine.id) }
                 .disabled(library.status(of: machine).state != "running")
                 .help("Ask the guest to power off")
         }

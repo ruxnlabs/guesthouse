@@ -80,6 +80,7 @@ extension Library {
                 attention = .didNotStart(machine: machine.name, machineID: machine.id)
             } else if state == "running" {
                 startedHere.remove(machine.agentID)
+                if machine.frames != nil { screenToOpen = machine.id }
             }
         }
     }
