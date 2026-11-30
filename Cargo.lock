@@ -1190,6 +1190,7 @@ dependencies = [
  "guesthouse-account-core",
  "guesthouse-answers-core",
  "guesthouse-basics",
+ "guesthouse-clipboard-core",
  "guesthouse-remote-view-core",
  "guesthouse-report-core",
  "guesthouse-state-core",

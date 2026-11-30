@@ -15,8 +15,8 @@
 use crate::link::connect_long;
 use crate::store::{self, MACHINE_FILE};
 use guesthouse_basics::json_file::write_json;
-use guesthouse_basics::capped_line::read_capped_line;
-use serde_json::{Value, json};
+use guesthouse_clipboard_core::{Texts, passes, read_line};
+use serde_json::Value;
 use std::io::{BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -40,69 +40,10 @@ pub fn set_enabled(machines: &Path, id: &str, on: bool) -> Result<(), String> {
 
 /// The port's name in the guest, where it is `/dev/virtio-ports/NAME`.
 pub const PORT_NAME: &str = "com.ruxn.guesthouse.clipboard";
-/// The most text the clipboard passes either way, as on the other hosts.
-pub const MOST_CLIPBOARD_TEXT: usize = 1 << 20;
-/// The longest line read from the guest: JSON writes some characters as six.
-const MOST_LINE: usize = 6 * MOST_CLIPBOARD_TEXT + 64;
 /// How long to wait between tries to reach QEMU.
 const RETRY: Duration = Duration::from_secs(1);
 /// How long a text may take to write before the socket is given up on.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Whether `text` is something the clipboard passes: some text, and not too much of it.
-fn passes(text: &str) -> bool {
-    !text.is_empty() && text.len() <= MOST_CLIPBOARD_TEXT
-}
-
-fn text_line(text: &str) -> String {
-    format!("{}\n", json!({ "text": text }))
-}
-
-/// What the two ends hold.
-#[derive(Default)]
-struct Texts {
-    /// The text both ends have, or will once the guest listens.
-    last: Option<String>,
-    /// What the guest copied and the Mac has not taken yet.
-    for_mac: Option<String>,
-    /// Whether the guest's helper said hello on this connection.
-    listening: bool,
-}
-
-impl Texts {
-    /// The Mac's clipboard holds `text`. Returns the line to send now, if any.
-    fn offered(&mut self, text: &str) -> Option<String> {
-        if !passes(text) || self.last.as_deref() == Some(text) {
-            return None;
-        }
-        self.last = Some(text.to_string());
-        // What the guest copied before is older than this.
-        self.for_mac = None;
-        self.listening.then(|| text_line(text))
-    }
-
-    /// A line came from the guest. Returns the line to answer with, if any.
-    /// With sharing `on` off nothing is kept or answered with, but a hello is still noted, as the
-    /// guest says it once: whatever is offered once sharing is on goes to it then.
-    fn arrived(&mut self, line: &str, on: bool) -> Option<String> {
-        let message: Value = serde_json::from_str(line).ok()?;
-        if message.get("hello").is_some() {
-            self.listening = true;
-            return self.last.as_deref().filter(|_| on).map(text_line);
-        }
-        let text = message.get("text")?.as_str()?;
-        if on
-            && passes(text) && !text.contains('\0') && self.last.as_deref() != Some(text) {
-            self.last = Some(text.to_string());
-            self.for_mac = Some(text.to_string());
-        }
-        None
-    }
-
-    fn hung_up(&mut self) {
-        self.listening = false;
-    }
-}
 
 enum Message {
     /// The Mac's clipboard holds this.
@@ -161,7 +102,7 @@ impl Clipboard {
 
     /// What the guest copied since the last call, if anything.
     pub fn take(&self) -> Option<String> {
-        let taken = locked(&self.texts).for_mac.take();
+        let taken = locked(&self.texts).take_for_host();
         taken.filter(|_| self.enabled())
     }
 }
@@ -246,7 +187,7 @@ fn read_on_a_thread(
     let (to_writer, texts, settings) = (to_writer.clone(), texts.clone(), settings.clone());
     thread::Builder::new().name("guesthouse-clipboard-read".into()).spawn(move || {
         // A line too long or not UTF-8 ends the connection, and the next one starts clean.
-        while let Ok(Some(line)) = read_capped_line(&mut reader, MOST_LINE) {
+        while let Ok(Some(line)) = read_line(&mut reader) {
             if let Some(answer) = locked(&texts).arrived(&line, switched_on(&settings)) {
                 let _ = to_writer.send(Message::Answer(number, answer));
             }
@@ -261,50 +202,6 @@ mod tests {
     use super::*;
     use std::io::{BufRead, Read};
     use std::os::unix::net::UnixListener;
-
-    impl Texts {
-        fn arrived_on(&mut self, line: &str) -> Option<String> {
-            self.arrived(line, true)
-        }
-    }
-
-    #[test]
-    fn a_text_goes_once_and_only_to_a_guest_that_listens() {
-        let mut texts = Texts::default();
-        assert_eq!(texts.offered("one"), None, "nobody said hello yet");
-        assert_eq!(texts.arrived_on(r#"{"hello":1}"#).as_deref(), Some("{\"text\":\"one\"}\n"));
-        assert_eq!(texts.offered("one"), None, "both ends have it");
-        assert_eq!(
-            texts.offered("two\n\"quoted\"").as_deref(),
-            Some("{\"text\":\"two\\n\\\"quoted\\\"\"}\n")
-        );
-        assert_eq!(texts.offered(""), None);
-        assert_eq!(texts.offered(&"x".repeat(MOST_CLIPBOARD_TEXT + 1)), None);
-        texts.hung_up();
-        assert_eq!(texts.offered("three"), None);
-        assert_eq!(texts.arrived_on(r#"{"hello":1}"#).as_deref(), Some("{\"text\":\"three\"}\n"));
-    }
-
-    #[test]
-    fn what_the_guest_copied_is_taken_once_and_its_echo_of_ours_is_not() {
-        let mut texts = Texts::default();
-        assert_eq!(texts.arrived_on(r#"{"hello":1}"#), None, "nothing to give it yet");
-        assert_eq!(texts.offered("ours").as_deref(), Some("{\"text\":\"ours\"}\n"));
-        assert_eq!(texts.arrived_on(r#"{"text":"ours"}"#), None);
-        assert_eq!(texts.for_mac, None, "the guest's helper saw what it had just set");
-        assert_eq!(texts.arrived_on(r#"{"text":"theirs"}"#), None);
-        assert_eq!(texts.for_mac.take().as_deref(), Some("theirs"));
-        assert_eq!(texts.offered("theirs"), None, "the Mac's clipboard now holds what the guest gave");
-        for line in
-            ["", "not json", r#"{"text":5}"#, r#"{"text":""}"#, r#"{"text":"a\u0000b"}"#, r#"["text"]"#]
-        {
-            assert_eq!(texts.arrived_on(line), None, "{line}");
-            assert_eq!(texts.for_mac, None, "{line}");
-        }
-        assert_eq!(texts.arrived_on(r#"{"text":"theirs again"}"#), None);
-        assert_eq!(texts.offered("ours again").as_deref(), Some("{\"text\":\"ours again\"}\n"));
-        assert_eq!(texts.for_mac, None, "what the Mac copied since is newer");
-    }
 
     /// The guest's end, as QEMU hands it on: a socket that is listened on before or after.
     #[test]
@@ -338,8 +235,13 @@ mod tests {
         let (mut guest, _) = listener.accept().unwrap();
         guest.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         clipboard.offer("while nobody listened");
-        // The offer is looked at on the clipboard's thread, which the guest's hello must not beat.
-        thread::sleep(Duration::from_millis(200));
+        // The offer is looked at on the clipboard's thread, which the guest's hello must not beat:
+        // once it is held, the hello is answered with it. Wait for that, not for a guessed time.
+        let waited = Instant::now();
+        while locked(&clipboard.texts).last_text() != Some("while nobody listened") {
+            assert!(waited.elapsed() < Duration::from_secs(10), "the offer was never looked at");
+            thread::sleep(Duration::from_millis(5));
+        }
         guest.write_all(b"{\"hello\":1}\n").unwrap();
         let mut lines = BufReader::new(guest.try_clone().unwrap());
         line.clear();
