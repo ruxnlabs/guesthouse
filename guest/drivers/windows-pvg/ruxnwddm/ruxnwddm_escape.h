@@ -29,6 +29,7 @@
 #define RUXNWDDM_ESCAPE_ALLOCATIONS	8	// the live allocations, made and opened (alloc_list.c)
 #define RUXNWDDM_ESCAPE_LOG		9	// a line of a process that cannot write a log (klog.c)
 #define RUXNWDDM_ESCAPE_LOG_READ	10	// those lines read back; administrators only
+#define RUXNWDDM_ESCAPE_MY_SURFACES	11	// live surface tokens of the calling process (alloc_list.c)
 
 // What the user-mode driver reports: which event (UMD_NOTE_* in umd.h), a
 // value, and the process it happened in. Kept as counters and last values.
@@ -202,6 +203,23 @@ struct ruxnwddm_escape_log_read {
 	unsigned int length;
 	unsigned int reserved;
 	char text[8192];
+};
+
+// RUXNWDDM_ESCAPE_MY_SURFACES: live surface-backed allocations created by
+// the calling process itself (sandbox-safe, not opened copies), in creation
+// order (newest RUXNWDDM_MY_SURFACES_MOST entries if more than that live).
+#define RUXNWDDM_MY_SURFACES_MOST	64
+
+struct ruxnwddm_my_surface {
+	unsigned long long surface_token;
+	unsigned int width, height, format, flags;
+};
+
+struct ruxnwddm_escape_my_surfaces {
+	struct ruxnwddm_escape_header header;
+	unsigned int total;		// total matching live surfaces of this process
+	unsigned int count;		// returned entries in entries[]
+	struct ruxnwddm_my_surface entries[RUXNWDDM_MY_SURFACES_MOST];
 };
 
 #endif

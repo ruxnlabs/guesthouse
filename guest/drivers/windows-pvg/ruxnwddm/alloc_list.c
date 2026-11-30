@@ -70,3 +70,43 @@ void ruxnwddm_alloc_list_fill(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_alloca
 	KeReleaseSpinLock(&a->allocs.lock, irql);
 	out->returned = n;
 }
+
+// Live surface-backed allocations created by the calling process itself, in
+// creation order (keeping the newest RUXNWDDM_MY_SURFACES_MOST if more exist).
+void ruxnwddm_my_surfaces_fill(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_my_surfaces *out)
+{
+	ULONG self = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
+	LIST_ENTRY *link;
+	KIRQL irql;
+	ULONG total = 0, n = 0;
+
+	KeAcquireSpinLock(&a->allocs.lock, &irql);
+	for (link = a->allocs.live.Flink; link != &a->allocs.live; link = link->Flink) {
+		RUXNWDDM_ALLOCATION *al = CONTAINING_RECORD(link, RUXNWDDM_ALLOCATION, link);
+
+		if (al->opened_by || al->maker_process != self ||
+		    !(al->info.flags & RUXNWDDM_ALLOC_SURFACE) || !al->info.surface_token)
+			continue;
+		if (n < RUXNWDDM_MY_SURFACES_MOST) {
+			out->entries[n].surface_token = al->info.surface_token;
+			out->entries[n].width = al->info.width;
+			out->entries[n].height = al->info.height;
+			out->entries[n].format = al->info.format;
+			out->entries[n].flags = al->info.flags;
+			n++;
+		} else {
+			RtlMoveMemory(&out->entries[0], &out->entries[1],
+				      (RUXNWDDM_MY_SURFACES_MOST - 1) * sizeof(out->entries[0]));
+			out->entries[RUXNWDDM_MY_SURFACES_MOST - 1].surface_token =
+				al->info.surface_token;
+			out->entries[RUXNWDDM_MY_SURFACES_MOST - 1].width = al->info.width;
+			out->entries[RUXNWDDM_MY_SURFACES_MOST - 1].height = al->info.height;
+			out->entries[RUXNWDDM_MY_SURFACES_MOST - 1].format = al->info.format;
+			out->entries[RUXNWDDM_MY_SURFACES_MOST - 1].flags = al->info.flags;
+		}
+		total++;
+	}
+	KeReleaseSpinLock(&a->allocs.lock, irql);
+	out->total = total;
+	out->count = n;
+}

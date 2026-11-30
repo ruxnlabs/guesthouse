@@ -339,6 +339,7 @@ NTSTATUS ruxnwddm_flip_start(RUXNWDDM_ADAPTER *a)
 	KeInitializeEvent(&a->flip.copy_wake, SynchronizationEvent, FALSE);
 	a->flip.stopping = FALSE;
 	a->flip.powered = TRUE;
+	InterlockedExchange(&a->flip.immediate_pending, 0);
 	a->flip.copy_allowed = ruxnwddm_record_read(L"FlipCopy") == 1;
 	status = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL, NULL, copy_thread, a);
 	if (!NT_SUCCESS(status))
@@ -413,6 +414,14 @@ NTSTATUS ruxnwddm_set_source_address(RUXNWDDM_ADAPTER *a, const DXGKARG_SETVIDPN
 	a->flip.shown_has_surface = al && al->surface && is_bgra(al->info.format);
 	InterlockedExchangePointer((PVOID volatile *)&a->flip.shown, al);
 	a->flip.flips++;
+	if (args->Flags.FlipImmediate && a->flip.shown_has_surface) {
+		if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+			KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
+		} else {
+			InterlockedExchange(&a->flip.immediate_pending, 1);
+			a->dxgk.DxgkCbQueueDpc(a->dxgk.DeviceHandle);
+		}
+	}
 	return STATUS_SUCCESS;
 }
 

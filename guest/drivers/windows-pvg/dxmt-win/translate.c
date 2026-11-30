@@ -8,6 +8,12 @@
 
 #include "translate.h"
 #include "translate_internal.h"
+#include "pvg_wire_more.h"
+
+enum {
+	PVGX_MOST_VIEWPORTS = 16,
+	PVGX_MOST_SCISSORS = 16,
+};
 
 void pvgx_encoder_init(struct pvgx_encoder *encoder, struct pvg_wire *wire, pvgx_lookup lookup,
 		       pvgx_note note, void *context, struct pvgx_resources *resources)
@@ -221,7 +227,7 @@ void pvgx_begin_render(struct pvgx_encoder *encoder, const struct WMTRenderPassI
 		}
 	}
 	if (info->render_target_array_length > 1)
-		pvgx_fail(encoder, "a layered pass", info->render_target_array_length);
+		pass.array_length = info->render_target_array_length;
 	/*
 	 * A pass with no attachment at all is DXMT's for a target that was
 	 * never made; the device refuses it, and a refusal spoils the task's
@@ -377,9 +383,13 @@ void pvgx_render_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base
 				/* A texture over a buffer reads the buffer's memory. */
 				if (info.listed)
 					used[count++] = info.listed;
-				pvg_wire_use_resources(encoder->wire, used, count, c->usage, c->stages);
+				uint32_t stages = c->stages & (WMTRenderStageVertex | WMTRenderStageFragment);
+
+				if (stages) {
+					pvg_wire_use_resources(encoder->wire, used, count, c->usage, stages);
+					encoder->commands++;
+				}
 			}
-			encoder->commands++;
 			break;
 		}
 		case WMTRenderCommandSetVertexBuffer:
@@ -433,29 +443,39 @@ void pvgx_render_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base
 		}
 		case WMTRenderCommandSetRasterizerState: {
 			const struct wmtcmd_render_setrasterizerstate *c = (const void *)cmd;
+			bool has_bias = c->depth_bias != 0 || c->scole_scale != 0 || c->depth_bias_clamp != 0;
 
-			/*
-			 * Cull mode and winding have render commands of their own;
-			 * lines, depth clamping and depth bias have none written
-			 * yet, so those fail.
-			 */
-			if (c->fill_mode != WMTTriangleFillModeFill || c->depth_clip_mode != WMTDepthClipModeClip ||
-			    c->depth_bias != 0 || c->scole_scale != 0 || c->depth_bias_clamp != 0) {
-				pvgx_fail(encoder, "rasterizer state with lines, depth clamping or depth bias",
-				     c->fill_mode);
-				break;
-			}
-			/* With nothing culled the winding has no effect. */
-			if (c->cull_mode == WMTCullModeNone && !encoder->culling) {
+			if (c->fill_mode == WMTTriangleFillModeFill && !encoder->fill_lines &&
+			    c->depth_clip_mode == WMTDepthClipModeClip && !encoder->depth_clamp &&
+			    !has_bias && !encoder->depth_bias_set &&
+			    c->cull_mode == WMTCullModeNone && !encoder->culling) {
 				pvgx_drop(encoder, "rasterizer state equal to Metal's default");
 				break;
 			}
-			pvg_wire_set_cull_mode(encoder->wire, c->cull_mode);
-			encoder->commands++;
-			encoder->culling = c->cull_mode != WMTCullModeNone;
-			if (encoder->culling) {
-				pvg_wire_set_front_facing(encoder->wire, c->winding);
+			if (c->fill_mode != WMTTriangleFillModeFill || encoder->fill_lines) {
+				pvg_wire_set_triangle_fill_mode(encoder->wire, c->fill_mode);
 				encoder->commands++;
+				encoder->fill_lines = c->fill_mode != WMTTriangleFillModeFill;
+			}
+			if (c->depth_clip_mode != WMTDepthClipModeClip || encoder->depth_clamp) {
+				pvg_wire_set_depth_clip_mode(encoder->wire, c->depth_clip_mode);
+				encoder->commands++;
+				encoder->depth_clamp = c->depth_clip_mode != WMTDepthClipModeClip;
+			}
+			if (has_bias || encoder->depth_bias_set) {
+				pvg_wire_set_depth_bias(encoder->wire, c->depth_bias, c->scole_scale,
+							c->depth_bias_clamp);
+				encoder->commands++;
+				encoder->depth_bias_set = has_bias;
+			}
+			if (c->cull_mode != WMTCullModeNone || encoder->culling) {
+				pvg_wire_set_cull_mode(encoder->wire, c->cull_mode);
+				encoder->commands++;
+				encoder->culling = c->cull_mode != WMTCullModeNone;
+				if (encoder->culling) {
+					pvg_wire_set_front_facing(encoder->wire, c->winding);
+					encoder->commands++;
+				}
 			}
 			break;
 		}
@@ -466,8 +486,29 @@ void pvgx_render_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base
 			if (cmd->type == WMTRenderCommandSetViewports) {
 				const struct wmtcmd_render_setviewports *c = (const void *)cmd;
 
-				if (c->viewport_count != 1) {
-					pvgx_fail(encoder, "more than one viewport", c->viewport_count);
+				if (!c->viewport_count) {
+					pvgx_drop(encoder, "zero viewports");
+					break;
+				}
+				if (c->viewport_count > 1) {
+					double vs[PVGX_MOST_VIEWPORTS][PVG_WIRE_VIEWPORT_DOUBLES];
+					const struct WMTViewport *src = c->viewports.ptr;
+
+					if (c->viewport_count > PVGX_MOST_VIEWPORTS) {
+						pvgx_fail(encoder, "too many viewports", c->viewport_count);
+						break;
+					}
+					for (unsigned i = 0; i < c->viewport_count; i++) {
+						vs[i][0] = src[i].originX;
+						vs[i][1] = src[i].originY;
+						vs[i][2] = src[i].width;
+						vs[i][3] = src[i].height;
+						vs[i][4] = src[i].znear;
+						vs[i][5] = src[i].zfar;
+					}
+					pvg_wire_set_viewports(encoder->wire, vs, (uint32_t)c->viewport_count);
+					encoder->commands++;
+					encoder->viewport_set = true;
 					break;
 				}
 				v = c->viewports.ptr;
@@ -491,8 +532,27 @@ void pvgx_render_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base
 			if (cmd->type == WMTRenderCommandSetScissorRects) {
 				const struct wmtcmd_render_setscissorrects *c = (const void *)cmd;
 
-				if (c->rect_count != 1) {
-					pvgx_fail(encoder, "more than one scissor", c->rect_count);
+				if (!c->rect_count) {
+					pvgx_drop(encoder, "zero scissors");
+					break;
+				}
+				if (c->rect_count > 1) {
+					uint64_t rs[PVGX_MOST_SCISSORS][PVG_WIRE_SCISSOR_WORDS];
+					const struct WMTScissorRect *src = c->scissor_rects.ptr;
+
+					if (c->rect_count > PVGX_MOST_SCISSORS) {
+						pvgx_fail(encoder, "too many scissors", c->rect_count);
+						break;
+					}
+					for (unsigned i = 0; i < c->rect_count; i++) {
+						rs[i][0] = src[i].x;
+						rs[i][1] = src[i].y;
+						rs[i][2] = src[i].width;
+						rs[i][3] = src[i].height;
+					}
+					pvg_wire_set_scissors(encoder->wire, rs, (uint32_t)c->rect_count);
+					encoder->commands++;
+					encoder->scissor_set = true;
 					break;
 				}
 				r = c->scissor_rects.ptr;
@@ -622,6 +682,40 @@ void pvgx_render_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base
 			encoder->commands++;
 			break;
 		}
+		case WMTRenderCommandDrawIndirect: {
+			const struct wmtcmd_render_draw_indirect *c = (const void *)cmd;
+			uint32_t number;
+			uint64_t base;
+
+			if (!has_pipeline(encoder))
+				break;
+			number = pvgx_buffer_number(encoder, c->indirect_args_buffer, &base);
+			if (!number)
+				break;
+			pvg_wire_draw_indirect(encoder->wire, c->primitive_type, number,
+					       base + c->indirect_args_offset);
+			encoder->commands++;
+			break;
+		}
+		case WMTRenderCommandDrawIndexedIndirect: {
+			const struct wmtcmd_render_draw_indexed_indirect *c = (const void *)cmd;
+			uint32_t idx_num, ind_num;
+			uint64_t idx_base, ind_base;
+
+			if (!has_pipeline(encoder))
+				break;
+			idx_num = pvgx_buffer_number(encoder, c->index_buffer, &idx_base);
+			if (!idx_num)
+				break;
+			ind_num = pvgx_buffer_number(encoder, c->indirect_args_buffer, &ind_base);
+			if (!ind_num)
+				break;
+			pvg_wire_draw_indexed_indirect(encoder->wire, c->primitive_type, c->index_type,
+						       idx_num, idx_base + c->index_buffer_offset, ind_num,
+						       ind_base + c->indirect_args_offset);
+			encoder->commands++;
+			break;
+		}
 		case WMTRenderCommandWaitForFence:
 		case WMTRenderCommandUpdateFence:
 			/*
@@ -629,6 +723,22 @@ void pvgx_render_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base
 			 * runs them in order and Metal tracks these resources.
 			 */
 			pvgx_drop(encoder, "a fence in a render encoder");
+			break;
+		case WMTRenderCommandSetMeshBuffer:
+		case WMTRenderCommandSetMeshBufferOffset:
+		case WMTRenderCommandSetObjectBuffer:
+		case WMTRenderCommandSetObjectBufferOffset:
+		case WMTRenderCommandDrawMeshThreadgroups:
+		case WMTRenderCommandDrawMeshThreadgroupsIndirect:
+		case WMTRenderCommandDXMTGeometryDraw:
+		case WMTRenderCommandDXMTGeometryDrawIndexed:
+		case WMTRenderCommandDXMTGeometryDrawIndirect:
+		case WMTRenderCommandDXMTGeometryDrawIndexedIndirect:
+		case WMTRenderCommandDXMTTessellationMeshDraw:
+		case WMTRenderCommandDXMTTessellationMeshDrawIndexed:
+		case WMTRenderCommandDXMTTessellationMeshDrawIndirect:
+		case WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect:
+			pvgx_drop(encoder, "a geometry/mesh stage command (no mesh stage on device)");
 			break;
 		default:
 			pvgx_fail(encoder, "a render command not sent by pvgtri or pvgcube", cmd->type);

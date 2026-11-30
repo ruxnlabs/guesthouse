@@ -58,7 +58,7 @@ jobs:
   build:
     name: build on a Mac
     runs-on: macos-15
-    timeout-minutes: 150
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,7 +96,7 @@ jobs:
         run: |
           git clone --filter=blob:none https://github.com/3Shain/dxmt "$ROOT/.tools/src/dxmt"
           git -C "$ROOT/.tools/src/dxmt" checkout --detach "$DXMT_COMMIT"
-      # LLVM 15 is built twice (for the Mac and for Windows on arm64). It takes most of the job.
+      # LLVM 15 is built three times (for the Mac, Windows ARM64, and Windows ARM64EC). It takes most of the job.
       - name: airconv and LLVM 15
         run: sh guest/drivers/windows-pvg/dxmt-win/airconv-build.sh "$ROOT"
       - name: Kernel driver, user-mode driver and tools
@@ -115,8 +115,8 @@ jobs:
           cp "$ROOT/build/ruxnwddm/ruxnwddm.sys" "$ROOT/build/ruxnwddm/ruxnumd.dll" \
             guest/drivers/windows-pvg/ruxnwddm/ruxnwddm-full.inf \
             "$ROOT/build/dxmt-win/obj/winemetal.dll" \
-            "$ROOT/build/dxmt-win/meson/src/d3d11/ruxnd3d11.dll" \
-            "$ROOT/build/dxmt-win/meson/src/dxgi/ruxndxgi.dll" "$out/"
+            "$ROOT/build/dxmt-win/stick/ruxnd3d11.dll" \
+            "$ROOT/build/dxmt-win/stick/ruxndxgi.dll" "$out/"
           # Only our own binaries leave the job; none of Microsoft's files are among them.
           ls -l "$out"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

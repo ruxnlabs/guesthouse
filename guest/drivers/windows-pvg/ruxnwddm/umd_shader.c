@@ -52,6 +52,7 @@ static void create_shader(D3D10DDI_HDEVICE h, UINT stage, const UINT *code, D3D1
 		return;
 	}
 	umd_lock(dev);
+	umd_inner_clear_failures();
 	if (stage == UMD_STAGE_VERTEX)
 		hr = ID3D11Device1_CreateVertexShader(dev->inner, dxbc, bytes, NULL,
 						      (ID3D11VertexShader **)&s->inner);
@@ -64,6 +65,7 @@ static void create_shader(D3D10DDI_HDEVICE h, UINT stage, const UINT *code, D3D1
 	else
 		hr = ID3D11Device1_CreatePixelShader(dev->inner, dxbc, bytes, NULL,
 						     (ID3D11PixelShader **)&s->inner);
+	hr = umd_inner_checked(hr, (void **)&s->inner);
 	umd_unlock(dev);
 	umd_free(dxbc);
 	if (FAILED(hr))
@@ -103,23 +105,50 @@ static void APIENTRY destroy_shader(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs)
 	UMD_DEVICE *dev = umd_device(h);
 	UMD_SHADER *s = shader_of(hs);
 
+	umd_lock(dev);
 	if (dev->vs == s)
 		dev->vs = NULL;
-	if (!s->inner)
-		return;
-	umd_lock(dev);
-	ID3D11DeviceChild_Release(s->inner);
+	if (s->inner) {
+		ID3D11DeviceChild_Release(s->inner);
+		s->inner = NULL;
+	}
 	umd_unlock(dev);
-	s->inner = NULL;
+}
+
+static SIZE_T APIENTRY gs_so_size(D3D10DDI_HDEVICE h,
+				  const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *args,
+				  const D3D11_1DDIARG_STAGE_IO_SIGNATURES *sig)
+{
+	UNREFERENCED_PARAMETER(h);
+	UNREFERENCED_PARAMETER(args);
+	UNREFERENCED_PARAMETER(sig);
+	return sizeof(UMD_SHADER);
+}
+
+static void APIENTRY create_gs_so(D3D10DDI_HDEVICE h,
+				  const D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT *args,
+				  D3D10DDI_HSHADER hs, D3D10DDI_HRTSHADER rt,
+				  const D3D11_1DDIARG_STAGE_IO_SIGNATURES *sig)
+{
+	UMD_SHADER *s = shader_of(hs);
+
+	UNREFERENCED_PARAMETER(args);
+	UNREFERENCED_PARAMETER(rt);
+	UNREFERENCED_PARAMETER(sig);
+	umd_zero(s, sizeof(*s));
+	s->stage = UMD_STAGE_GEOMETRY;
+	umd_error(umd_device(h), E_NOTIMPL,
+		  "CreateGeometryShaderWithStreamOutput: stream output not carried");
 }
 
 static void set_shader(D3D10DDI_HDEVICE h, UINT stage, D3D10DDI_HSHADER hs)
 {
 	UMD_DEVICE *dev = umd_device(h);
 	UMD_SHADER *s = shader_of(hs);
-	ID3D11DeviceChild *inner = s ? s->inner : NULL;
+	ID3D11DeviceChild *inner;
 
 	umd_lock(dev);
+	inner = s ? s->inner : NULL;
 	if (stage == UMD_STAGE_VERTEX) {
 		dev->vs = s;
 		ID3D11DeviceContext1_VSSetShader(dev->context_inner, (ID3D11VertexShader *)inner, NULL, 0);
@@ -150,6 +179,42 @@ static void APIENTRY set_ps(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs)
 
 static void APIENTRY set_cs(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs)
 {
+	set_shader(h, UMD_STAGE_COMPUTE, hs);
+}
+
+static void APIENTRY set_vs_ifaces(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs, UINT count,
+				   const UINT *instances, const D3D11DDIARG_POINTERDATA *data)
+{
+	UNREFERENCED_PARAMETER(count);
+	UNREFERENCED_PARAMETER(instances);
+	UNREFERENCED_PARAMETER(data);
+	set_shader(h, UMD_STAGE_VERTEX, hs);
+}
+
+static void APIENTRY set_ps_ifaces(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs, UINT count,
+				   const UINT *instances, const D3D11DDIARG_POINTERDATA *data)
+{
+	UNREFERENCED_PARAMETER(count);
+	UNREFERENCED_PARAMETER(instances);
+	UNREFERENCED_PARAMETER(data);
+	set_shader(h, UMD_STAGE_PIXEL, hs);
+}
+
+static void APIENTRY set_gs_ifaces(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs, UINT count,
+				   const UINT *instances, const D3D11DDIARG_POINTERDATA *data)
+{
+	UNREFERENCED_PARAMETER(count);
+	UNREFERENCED_PARAMETER(instances);
+	UNREFERENCED_PARAMETER(data);
+	set_shader(h, UMD_STAGE_GEOMETRY, hs);
+}
+
+static void APIENTRY set_cs_ifaces(D3D10DDI_HDEVICE h, D3D10DDI_HSHADER hs, UINT count,
+				   const UINT *instances, const D3D11DDIARG_POINTERDATA *data)
+{
+	UNREFERENCED_PARAMETER(count);
+	UNREFERENCED_PARAMETER(instances);
+	UNREFERENCED_PARAMETER(data);
 	set_shader(h, UMD_STAGE_COMPUTE, hs);
 }
 
@@ -237,10 +302,16 @@ void umd_fill_shaders(D3DWDDM2_0DDI_DEVICEFUNCS *f)
 	f->pfnCreateVertexShader = create_vs;
 	f->pfnCreateGeometryShader = create_gs;
 	f->pfnCreatePixelShader = create_ps;
+	f->pfnCalcPrivateGeometryShaderWithStreamOutput = gs_so_size;
+	f->pfnCreateGeometryShaderWithStreamOutput = create_gs_so;
 	f->pfnDestroyShader = destroy_shader;
 	f->pfnVsSetShader = set_vs;
 	f->pfnGsSetShader = set_gs;
 	f->pfnPsSetShader = set_ps;
+	f->pfnVsSetShaderWithIfaces = set_vs_ifaces;
+	f->pfnGsSetShaderWithIfaces = set_gs_ifaces;
+	f->pfnPsSetShaderWithIfaces = set_ps_ifaces;
+	f->pfnCsSetShaderWithIfaces = set_cs_ifaces;
 	f->pfnCreateComputeShader = create_cs;
 	f->pfnCsSetShader = set_cs;
 	f->pfnCalcPrivateElementLayoutSize = layout_size;

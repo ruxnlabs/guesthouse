@@ -36,4 +36,39 @@ size_t pvg_wire_texture_over_buffer(void *out, size_t size, uint32_t number, uin
 #define PVG_WIRE_COMPUTE_USE_RESOURCE 135
 void pvg_wire_compute_use_resource(struct pvg_wire *wire, uint32_t object, uint32_t usage);
 
+/*
+ * Additional render-encoder commands emitted from translate.c using PVG wire
+ * opcodes that the pinned ruxnpvg/pvg_wire.h does not declare yet.
+ */
+#define PVG_WIRE_DRAW_INDIRECT 16
+#define PVG_WIRE_DRAW_INDEXED_INDIRECT 17
+#define PVG_WIRE_SET_DEPTH_BIAS 108
+#define PVG_WIRE_SET_DEPTH_CLIP_MODE 109
+#define PVG_WIRE_SET_SCISSORS 118
+#define PVG_WIRE_SET_TRIANGLE_FILL_MODE 124
+#define PVG_WIRE_SET_VIEWPORTS 131
+#define PVG_WIRE_DISPATCH_INDIRECT 201
+#define PVG_WIRE_DISPATCH_THREADS 202
+
+enum {
+	PVG_WIRE_VIEWPORT_DOUBLES = 6,
+	PVG_WIRE_SCISSOR_WORDS = 4,
+};
+
+void pvg_wire_draw_indirect(struct pvg_wire *wire, uint32_t primitive, uint32_t buffer, uint64_t offset);
+void pvg_wire_draw_indexed_indirect(struct pvg_wire *wire, uint32_t primitive, uint32_t index_type,
+				    uint32_t index_buffer, uint64_t index_offset,
+				    uint32_t indirect_buffer, uint64_t indirect_offset);
+void pvg_wire_dispatch_indirect(struct pvg_wire *wire, uint32_t buffer, uint64_t offset,
+				const uint64_t threads_per_group[3]);
+void pvg_wire_dispatch_threads(struct pvg_wire *wire, const uint64_t threads[3],
+			       const uint64_t threads_per_group[3]);
+void pvg_wire_set_depth_bias(struct pvg_wire *wire, float bias, float slope_scale, float clamp);
+void pvg_wire_set_depth_clip_mode(struct pvg_wire *wire, uint32_t mode);
+void pvg_wire_set_triangle_fill_mode(struct pvg_wire *wire, uint32_t mode);
+void pvg_wire_set_viewports(struct pvg_wire *wire, const double (*viewports)[PVG_WIRE_VIEWPORT_DOUBLES],
+			    uint32_t count);
+void pvg_wire_set_scissors(struct pvg_wire *wire, const uint64_t (*rects)[PVG_WIRE_SCISSOR_WORDS],
+			   uint32_t count);
+
 #endif

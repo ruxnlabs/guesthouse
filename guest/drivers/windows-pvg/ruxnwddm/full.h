@@ -96,6 +96,7 @@ typedef struct _RUXNWDDM_FLIP {
 	PKTHREAD thread;
 	ULONG64 vsyncs;
 	ULONG64 flips;
+	volatile LONG immediate_pending;	// FlipImmediate requested swap from DIRQL
 } RUXNWDDM_FLIP;
 
 // GPU virtual page to guest page, for the few pages that hold fences.
@@ -175,6 +176,8 @@ void ruxnwddm_alloc_listed(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al);
 void ruxnwddm_alloc_unlisted(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al);
 struct ruxnwddm_escape_allocations;
 void ruxnwddm_alloc_list_fill(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_allocations *out);
+struct ruxnwddm_escape_my_surfaces;
+void ruxnwddm_my_surfaces_fill(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_my_surfaces *out);
 
 // allocation.c
 NTSTATUS ruxnwddm_create_allocation(RUXNWDDM_ADAPTER *a, DXGKARG_CREATEALLOCATION *args);

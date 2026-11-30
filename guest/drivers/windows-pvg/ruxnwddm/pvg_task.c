@@ -261,6 +261,7 @@ static NTSTATUS task_create(RUXNWDDM_PVG *pvg, struct pvg_task **out)
 		task_delete(pvg, task);
 	if (!NT_SUCCESS(status))
 		goto err;
+	(void)ruxnwddm_child_alloc(pvg->adapter, &task->child);
 	*out = task;
 	return STATUS_SUCCESS;
 
@@ -559,6 +560,10 @@ void task_end(RUXNWDDM_PVG *pvg, struct pvg_task *task)
 {
 	ULONG i;
 
+	if (task->child) {
+		ruxnwddm_child_free(pvg->adapter, task->child);
+		task->child = NULL;
+	}
 	task_delete(pvg, task);
 	if (task->lost)
 		return;

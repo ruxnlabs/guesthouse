@@ -38,6 +38,8 @@
 #define RUXNPVG_CMD_TASK_UNMAP		34	// a part of a task's memory, as Linux's pvg_placement_put
 #define RUXNPVG_CMD_TASK_DELETE_RESOURCE	37
 #define RUXNPVG_CMD_TASK_DELETE_OBJECT	40
+#define RUXNPVG_CMD_DEFINE_RING		48
+#define RUXNPVG_CMD_DELETE_RING		49
 #define RUXNPVG_CMD_TASK_SYNC		53
 #define RUXNPVG_CMD_TASK_DEFINE		56
 #define RUXNPVG_CMD_TASK_EXEC		67
@@ -52,11 +54,11 @@
 #define TASK_TABLE_SHIFT	12
 #define TASK_TABLE_ENTRIES	(1U << TASK_TABLE_SHIFT)
 #define TASK_ENTRY_WRITABLE	0x80000000U
-// A task is 1 GiB (16 tables of 64 MiB), the guard's most_user_leaves 16.
-// Parameters\TaskMiB (a multiple of 64 from 1024 to 4096) asks for more,
-// only where the host's guard allows a task more than 16 tables.
-#define TASK_BYTES		(1ULL << 30)
-#define TASK_MOST_BYTES		(4ULL << 30)
+// A task defaults to 4 GiB (64 tables of 64 MiB), matching the baseline
+// guard limit, and scales up to 16 GiB (256 tables of 64 MiB) when
+// Parameters\TaskMiB (a multiple of 64 from 1024 to 16384) asks for more.
+#define TASK_BYTES		(4ULL << 30)
+#define TASK_MOST_BYTES		(16ULL << 30)
 #define TASK_TABLES		((ULONG)(TASK_MOST_BYTES >> RUXNWDDM_PAGE_SHIFT) >> TASK_TABLE_SHIFT)
 ULONG64 pvg_task_bytes(void);
 #define TASK_FREE_PLACES	256	// places given back that a task keeps
@@ -131,6 +133,8 @@ struct pvg_task {
 	ULONG id;
 	BOOLEAN defined;	// the device knows the task
 	BOOLEAN lost;		// the device would not let it go: its pages stay
+	RUXNWDDM_CHILD_RING *child;
+	ULONG64 sync_stamp;	// fallback counter when child rings are exhausted
 
 	RUXNWDDM_PAGES root;
 	RUXNWDDM_PAGES top;

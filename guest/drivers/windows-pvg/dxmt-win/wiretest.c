@@ -219,13 +219,27 @@ int main(void)
 	check(!e.failed, "an instanced draw is written");
 
 	{
+		struct wmtcmd_render_draw_indirect draw_ind;
 		struct wmtcmd_render_nop odd;
 
+		memset(&pso, 0, sizeof(pso));
+		pso.type = WMTRenderCommandSetPSO;
+		pso.pso = H_PIPELINE;
+		memset(&draw_ind, 0, sizeof(draw_ind));
+		draw_ind.type = WMTRenderCommandDrawIndirect;
+		draw_ind.primitive_type = WMTPrimitiveTypeTriangle;
+		draw_ind.indirect_args_buffer = H_READBACK;
+		draw_ind.indirect_args_offset = 64;
+		LINK(pso, draw_ind);
+		pvgx_encoder_init(&e, &wire, lookup, note, NULL, &resources);
+		pvgx_render_commands(&e, (const struct wmtcmd_base *)&pso);
+		check(!e.failed && e.commands == 2, "an indirect draw is written");
+
 		memset(&odd, 0, sizeof(odd));
-		odd.type = WMTRenderCommandDrawIndirect;
+		odd.type = WMTRenderCommandDispatchThreadsPerTile;
 		pvgx_encoder_init(&e, &wire, lookup, note, NULL, &resources);
 		pvgx_render_commands(&e, (const struct wmtcmd_base *)&odd);
-		check(e.failed, "an indirect draw fails");
+		check(e.failed, "an uncarried render command fails");
 	}
 
 	printf(failures ? "wiretest: %d checks failed\n" : "wiretest: all checks pass\n", failures);

@@ -35,12 +35,13 @@ static uint32_t plane(struct pvgx_encoder *encoder, const struct pvgx_info *info
 	}
 }
 
-void pvgx_blit_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base *cmd)
+void pvgx_blit_command(struct pvgx_encoder *encoder, const struct wmtcmd_base *cmd)
 {
 	struct pvgx_info info;
 
-	for (; cmd && !encoder->failed; cmd = NEXT(cmd)) {
-		switch (cmd->type) {
+	if (!cmd || encoder->failed)
+		return;
+	switch (cmd->type) {
 		case WMTBlitCommandNop:
 			break;
 		case WMTBlitCommandCopyFromTextureToBuffer:
@@ -182,8 +183,13 @@ void pvgx_blit_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base *
 		default:
 			pvgx_fail(encoder, "a blit command not sent by pvgtri or pvgcube", cmd->type);
 			break;
-		}
 	}
+}
+
+void pvgx_blit_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base *cmd)
+{
+	for (; cmd && !encoder->failed; cmd = NEXT(cmd))
+		pvgx_blit_command(encoder, cmd);
 }
 
 /* A compute buffer binding: listed (written, as compute may write it),
@@ -297,6 +303,35 @@ void pvgx_compute_commands(struct pvgx_encoder *encoder, const struct wmtcmd_bas
 				break;
 			}
 			pvg_wire_dispatch(encoder->wire, groups, encoder->group_threads);
+			encoder->commands++;
+			break;
+		}
+		case WMTComputeCommandDispatchIndirect: {
+			const struct wmtcmd_compute_dispatch_indirect *c = (const void *)cmd;
+			uint64_t base;
+			uint32_t number;
+
+			if (!encoder->group_threads[0]) {
+				pvgx_fail(encoder, "a dispatch with no pipeline set", 0);
+				break;
+			}
+			number = pvgx_buffer_number(encoder, c->indirect_args_buffer, &base);
+			if (!number)
+				break;
+			pvg_wire_dispatch_indirect(encoder->wire, number, base + c->indirect_args_offset,
+						   encoder->group_threads);
+			encoder->commands++;
+			break;
+		}
+		case WMTComputeCommandDispatchThreads: {
+			const struct wmtcmd_compute_dispatch *c = (const void *)cmd;
+			const uint64_t threads[3] = { c->size.width, c->size.height, c->size.depth };
+
+			if (!encoder->group_threads[0]) {
+				pvgx_fail(encoder, "a dispatch with no pipeline set", 0);
+				break;
+			}
+			pvg_wire_dispatch_threads(encoder->wire, threads, encoder->group_threads);
 			encoder->commands++;
 			break;
 		}

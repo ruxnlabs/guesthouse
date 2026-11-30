@@ -4,11 +4,11 @@
 // pvg_surface.c of the Linux driver at 377700a.
 //
 // Linux makes a surface of separate device pages and lists each in its
-// list page. Here a surface is one block of contiguous memory, as buffer
-// objects were up to 0.3.57, and its list page still names each 16 KiB page
-// on its own, so the device sees what Linux's scattered pages give it, and
-// a surface could be built of separate pages as buffer objects are now. It is mapped
-// into the process that made it with an MDL and unmapped there.
+// list page. Here a surface is likewise built of separate 16 KiB device
+// pages via MmAllocatePagesForMdlEx (as buffer objects are in pvg_bo.c),
+// and its list page names each device page on its own so the device sees
+// scattered pages without requiring multi-megabyte contiguous RAM. It is
+// mapped into the process that made it with that MDL and unmapped there.
 //
 // A surface gets a mapping id when a kind 11 object first names it or it is
 // first shown. Mapping over an id that is mapped is no error for the device
@@ -51,6 +51,8 @@
 // An element is one pixel wide and high.
 #define ELEMENT_SIDE		1
 #define SIDE_SHIFT		8
+
+// Windows pages in one device page.
 #define WINDOWS_PAGES_A_PAGE	(RUXNWDDM_PAGE_SIZE / PAGE_SIZE)
 // The mapper names a page by its number shifted left by two, with bit 0 for valid.
 #define HIGHEST_MAPPER_ADDRESS	((1ULL << (30 + RUXNWDDM_PAGE_SHIFT)) - 1)
@@ -60,7 +62,14 @@ static ULONG map_entry(ULONG page)
 	return page << 2 | 1;
 }
 
-static BOOLEAN surface_pages_fit(PMDL mdl, ULONG64 bytes)
+static ULONG surface_page(const PMDL mdl, ULONG page)
+{
+	const PFN_NUMBER *pfns = MmGetMdlPfnArray(mdl);
+
+	return (ULONG)(pfns[(SIZE_T)page * WINDOWS_PAGES_A_PAGE] / WINDOWS_PAGES_A_PAGE);
+}
+
+static BOOLEAN pages_fit(PMDL mdl, ULONG64 bytes)
 {
 	const PFN_NUMBER *pfns = MmGetMdlPfnArray(mdl);
 	SIZE_T count = (SIZE_T)(bytes / PAGE_SIZE), i;
@@ -102,7 +111,7 @@ void pvg_surface_forget(RUXNWDDM_PVG *pvg, struct pvg_surface *surface)
 	ExFreePoolWithTag(surface, POOL_TAG_SURFACE);
 }
 
-// Zeroed memory in device pages and its list page, not yet
+// Zeroed memory for width by height pixels and its list page, not yet
 // mapped anywhere, held by the handle that makes it.
 NTSTATUS pvg_surface_create(RUXNWDDM_CLIENT *client, ULONG width, ULONG height,
 				struct pvg_surface **out)
@@ -110,9 +119,8 @@ NTSTATUS pvg_surface_create(RUXNWDDM_CLIENT *client, ULONG width, ULONG height,
 	RUXNWDDM_PVG *pvg = client->pvg;
 	struct pvg_surface *surface;
 	PHYSICAL_ADDRESS lowest, highest, chunk;
-	const PFN_NUMBER *pfns;
-	volatile ULONG *list;
 	PMDL mdl;
+	volatile ULONG *list;
 	ULONG pages, i;
 	ULONG64 bytes;
 
@@ -137,35 +145,31 @@ NTSTATUS pvg_surface_create(RUXNWDDM_CLIENT *client, ULONG width, ULONG height,
 	InitializeListHead(&surface->link);
 	InitializeListHead(&surface->exported);
 
-	if (!NT_SUCCESS(ruxnwddm_alloc_mapper_pages(&surface->list, RUXNWDDM_PAGE_SIZE))) {
-		ExFreePoolWithTag(surface, POOL_TAG_SURFACE);
-		return STATUS_INSUFFICIENT_RESOURCES;
-	}
 	lowest.QuadPart = 0;
 	highest.QuadPart = (LONGLONG)HIGHEST_MAPPER_ADDRESS;
 	chunk.QuadPart = RUXNWDDM_PAGE_SIZE;
 	mdl = MmAllocatePagesForMdlEx(lowest, highest, chunk, (SIZE_T)bytes, MmCached,
 				      MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS |
 				      MM_ALLOCATE_FULLY_REQUIRED);
-	if (mdl && !surface_pages_fit(mdl, bytes)) {
+	if (mdl && !pages_fit(mdl, bytes)) {
 		free_surface_pages(mdl);
 		mdl = NULL;
 	}
 	if (!mdl) {
-		ruxnwddm_free_pages(&surface->list);
+		ExFreePoolWithTag(surface, POOL_TAG_SURFACE);
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	if (!NT_SUCCESS(ruxnwddm_alloc_mapper_pages(&surface->list, RUXNWDDM_PAGE_SIZE))) {
+		free_surface_pages(mdl);
 		ExFreePoolWithTag(surface, POOL_TAG_SURFACE);
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
 	surface->mdl = mdl;
 
 	pages = (ULONG)(bytes >> RUXNWDDM_PAGE_SHIFT);
-	pfns = MmGetMdlPfnArray(mdl);
 	list = surface->list.va;
-	for (i = 0; i < pages; i++) {
-		ULONG page = (ULONG)(pfns[(SIZE_T)i * WINDOWS_PAGES_A_PAGE] / WINDOWS_PAGES_A_PAGE);
-
-		list[i] = map_entry(page);
-	}
+	for (i = 0; i < pages; i++)
+		list[i] = map_entry(surface_page(surface->mdl, i));
 
 	InterlockedIncrement64(&pvg->screen.surfaces);
 	InterlockedAdd64(&pvg->screen.surface_bytes, (LONG64)bytes);

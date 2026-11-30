@@ -124,14 +124,20 @@ struct ruxnpvg_task_info {
 #define RUXNPVG_IOCTL_SURFACE_IMPORT	RUXNPVG_TASK_IOCTL(14)
 // In: struct ruxnpvg_bo_destroy. Only when no object of the task names it.
 #define RUXNPVG_IOCTL_BO_DESTROY	RUXNPVG_TASK_IOCTL(15)
-#define RUXNPVG_TASK_IOCTLS		16
+// Version 2: async queue on a task's child ring, and wait for a stamp.
+// In: struct ruxnpvg_queue + resource_count ruxnpvg_resource + buffer_count ruxnpvg_command_buffer.
+// Out: struct ruxnpvg_queue_out.
+#define RUXNPVG_IOCTL_QUEUE		RUXNPVG_TASK_IOCTL(16)
+// In: struct ruxnpvg_wait.
+#define RUXNPVG_IOCTL_WAIT		RUXNPVG_TASK_IOCTL(17)
+#define RUXNPVG_TASK_IOCTLS		18
 
-// The version of the task controls this file describes: Linux's version 1.
-#define RUXNPVG_UAPI_VERSION		1
+// The version of the task controls this file describes.
+#define RUXNPVG_UAPI_VERSION		2
 // The device counts memory in pages of this size, whatever the guest's is.
 #define RUXNPVG_DEVICE_PAGE_SIZE	0x4000
-// The largest buffer object. Linux takes 64 MiB; this driver takes less.
-#define RUXNPVG_BO_MAX_BYTES		(16ULL << 20)
+// The largest buffer object. Linux takes up to 256 MiB.
+#define RUXNPVG_BO_MAX_BYTES		(256ULL << 20)
 // How many buffer objects one handle can have.
 #define RUXNPVG_MAX_BOS			1024
 
@@ -143,6 +149,12 @@ struct ruxnpvg_task_info {
 #define RUXNPVG_PARAM_MAX_BUFFERS	4
 #define RUXNPVG_PARAM_TASK_BYTES	5
 #define RUXNPVG_PARAM_MAX_DESCRIPTION	6
+#define RUXNPVG_PARAM_OWN_RING		7
+#define RUXNPVG_PARAM_MAX_QUEUED	8
+#define RUXNPVG_PARAM_FEATURES		9
+#define RUXNPVG_PARAM_MAX_SYNCS		10
+#define RUXNPVG_PARAM_MAX_BO_BYTES	11
+#define RUXNPVG_PARAM_PITCH_ALIGN	12
 
 struct ruxnpvg_get_param {
 	ULONG param;
@@ -258,6 +270,22 @@ struct ruxnpvg_submit {
 struct ruxnpvg_sync {
 	ULONG count;
 	ULONG flags;		// 0
+};
+
+struct ruxnpvg_queue {
+	ULONG resource_count;
+	ULONG buffer_count;
+	ULONG flags;		// 0
+	ULONG pad;
+};
+
+struct ruxnpvg_queue_out {
+	ULONG64 stamp;
+};
+
+struct ruxnpvg_wait {
+	ULONG64 stamp;
+	ULONG64 timeout_ns;	// 0 = poll, else wait up to timeout (capped at 60 s)
 };
 
 struct ruxnpvg_surface_handle {

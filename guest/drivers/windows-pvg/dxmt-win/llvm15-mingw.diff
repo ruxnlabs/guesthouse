@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-# llvm15-mingw.diff: LLVM 15.0.7 against llvm-mingw's libc++ (LLVM 23).
+# llvm15-mingw.diff: LLVM 15.0.7 against llvm-mingw's libc++ (LLVM 23) and ARM64EC.
 # libc++ no longer pulls <type_traits> in through <utility>/<limits>, so
 # std::is_pod is undeclared in ItaniumDemangle.h (LLVMDemangle fails to
 # build for aarch64-w64-mingw32). Include it explicitly, as later LLVM
-# releases do. Apply with: patch -d llvm15-src -p1 < llvm15-mingw.diff
+# releases do. On arm64ec-w64-mingw32, Clang defines __x86_64__ / _M_X64
+# alongside __arm64ec__ / _M_ARM64EC, so guard x86-only BLAKE3 and Host CPUID
+# paths out on ARM64EC. Apply with: patch -d llvm15-src -p1 < llvm15-mingw.diff
 
 --- a/llvm/include/llvm/Demangle/ItaniumDemangle.h
 +++ b/llvm/include/llvm/Demangle/ItaniumDemangle.h
@@ -15,3 +17,40 @@
  #include <utility>
  
  DEMANGLE_NAMESPACE_BEGIN
+--- a/llvm/lib/Support/BLAKE3/blake3_impl.h
++++ b/llvm/lib/Support/BLAKE3/blake3_impl.h
+@@ -40,7 +40,7 @@
+ #define INLINE static inline __attribute__((always_inline))
+ #endif
+ 
+-#if defined(__x86_64__) || defined(_M_X64) 
++#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__arm64ec__) && !defined(_M_ARM64EC)
+ #define IS_X86
+ #define IS_X86_64
+ #endif
+--- a/llvm/lib/Support/Host.cpp
++++ b/llvm/lib/Support/Host.cpp
+@@ -475,8 +475,9 @@ static StringRef getAArch64Microarchitecture(const StringMap<bool> &Features) {
+ #endif
+ }
+ 
+-#if defined(__i386__) || defined(_M_IX86) || \
+-    defined(__x86_64__) || defined(_M_X64)
++#if (defined(__i386__) || defined(_M_IX86) || \
++    defined(__x86_64__) || defined(_M_X64)) && \
++    !defined(__arm64ec__) && !defined(_M_ARM64EC)
+ 
+ // The check below for i386 was copied from clang's cpuid.h (__get_cpuid_max).
+ // Check motivated by bug reports for OpenSSL crashing on CPUs without CPUID
+@@ -1658,8 +1659,9 @@ int sys::getHostNumPhysicalCores() {
+   return NumCores;
+ }
+ 
+-#if defined(__i386__) || defined(_M_IX86) || \
+-    defined(__x86_64__) || defined(_M_X64)
++#if (defined(__i386__) || defined(_M_IX86) || \
++    defined(__x86_64__) || defined(_M_X64)) && \
++    !defined(__arm64ec__) && !defined(_M_ARM64EC)
+ bool sys::getHostCPUFeatures(StringMap<bool> &Features) {
+   unsigned EAX = 0, EBX = 0, ECX = 0, EDX = 0;
+   unsigned MaxLevel;

@@ -66,7 +66,7 @@ sign() {
 }
 
 objects=
-for file in driver driver_full adapter caps allocation paging render flip scanout vidpn present interrupt escape ring pages record blt_present alloc_list klog \
+for file in driver driver_full adapter caps allocation paging render flip scanout vidpn present interrupt escape ring ring_child pages record blt_present alloc_list klog \
 		pvg_client pvg_task pvg_object pvg_submit pvg_view pvg_bo pvg_mapper pvg_surface pvg_display; do
 	# shellcheck disable=SC2086
 	clang $kernel -c "$src/$file.c" -o "$out/$file.o"
@@ -101,31 +101,60 @@ sign "$out/wddmtool-unsigned.exe" "$out/wddmtool.exe"
 
 # ruxnumd.dll, the user-mode driver of the full driver: the Direct3D DDI
 # headers live in the WDK's um folder. No C runtime, as for wddmtool.
+# When RUXN_ARM64X=1 (default), build a hybrid ARM64X DLL (native ARM64 +
+# ARM64EC) so both native ARM64 and emulated x64 processes load it.
+arm64x=${RUXN_ARM64X:-1}
+mingw_bin=$root/.tools/llvm-mingw/bin
+mingw_lib=$root/.tools/llvm-mingw/aarch64-w64-mingw32/lib
+umd_cc=$mingw_bin/clang
+umd_link=$mingw_bin/lld-link
+umd_common="-fms-extensions -fms-compatibility
+	-fms-compatibility-version=19.40 -ffreestanding -nostdinc
+	-fno-stack-protector
+	-isystem $($umd_cc -print-resource-dir)/include
+	-DNTDDI_VERSION=0x0A000010 -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00
+	-O2 -Wall -Wextra -Werror
+	-Wno-unknown-pragmas -Wno-ignored-attributes -Wno-ignored-pragma-intrinsic
+	-Wno-microsoft-anon-tag -Wno-pragma-pack
+	-DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -fno-builtin
+	-isystem $sdk/Include/$version/um
+	-isystem $sdk/Include/$version/shared
+	-isystem $wdk/Include/$version/km/crt
+	-isystem $wdk/Include/$version/um
+	-isystem $wdk/Include/$version/shared"
+umd_arm64="$umd_common --target=aarch64-pc-windows-msvc -D_ARM64_ -DARM64 -D_WIN64"
+umd_arm64ec="$umd_common --target=arm64ec-pc-windows-msvc -D_ARM64EC_ -D_AMD64_ -D_WIN64"
+
 lab_log=
 umd_capture=
 if [ "${RUXN_LAB_LOG:-0}" = 1 ] && [ -f "$src/umd_capture.c" ]; then
 	lab_log=-DRUXN_LAB_LOG
 	umd_capture=umd_capture
 fi
+mkdir -p "$out/umd-arm64" "$out/umd-arm64ec"
 umd_objects=
+umd_ec_objects=
 # shellcheck disable=SC2086
 for file in umd_adapter umd_device umd_format umd_resource umd_present umd_stubs umd_log umd_util \
 		$umd_capture umd_inner umd_resource_inner umd_view umd_state umd_shader umd_draw umd_compute umd_blt umd_dxbc umd_md5 \
 		umd_residency umd_video; do
 	# shellcheck disable=SC2086
-	clang $user $lab_log -isystem "$wdk/Include/$version/um" -isystem "$wdk/Include/$version/shared" \
-		-c "$src/$file.c" -o "$out/$file.o"
-	umd_objects="$umd_objects $out/$file.o"
+	"$umd_cc" $umd_arm64 $lab_log -c "$src/$file.c" -o "$out/umd-arm64/$file.o"
+	umd_objects="$umd_objects $out/umd-arm64/$file.o"
+	if [ "$arm64x" = 1 ]; then
+		# shellcheck disable=SC2086
+		"$umd_cc" $umd_arm64ec $lab_log -c "$src/$file.c" -o "$out/umd-arm64ec/$file.o"
+		umd_ec_objects="$umd_ec_objects $out/umd-arm64ec/$file.o"
+	fi
 	if [ "${ANALYZE:-0}" = 1 ]; then
 		# shellcheck disable=SC2086
-		clang $user $lab_log -isystem "$wdk/Include/$version/um" -isystem "$wdk/Include/$version/shared" \
-			--analyze -Xanalyzer -analyzer-output=text "$src/$file.c" -o /dev/null
+		"$umd_cc" $umd_arm64 $lab_log --analyze -Xanalyzer -analyzer-output=text "$src/$file.c" -o /dev/null
 	fi
 done
 # A version resource with the package's own version (DriverVer of
 # ruxnwddm-full.inf), so programs that ask the DLL (Edge's GPU page, dxdiag)
 # see the driver's version rather than 0.0.0.0.
-rc=${LLVM_RC:-$root/.tools/llvm-mingw/bin/llvm-rc}
+rc=${LLVM_RC:-$mingw_bin/llvm-rc}
 umd_version=$(sed -n 's/^DriverVer *= *[^,]*,\([0-9.]*\).*/\1/p' "$src/ruxnwddm-full.inf")
 umd_commas=$(echo "$umd_version" | tr . ,)
 cat > "$out/ruxnumd.rc" <<EOF_RC
@@ -156,14 +185,22 @@ END
 EOF_RC
 # llvm-rc reads a leading slash as an option, so it runs in the output folder.
 (cd "$out" && "$rc" /FO ruxnumd.res ruxnumd.rc)
-umd_objects="$umd_objects $out/ruxnumd.res"
 # Direct3D's headers define their numeric limits as plain const variables,
 # which C (unlike C++) gives external linkage, so every file holds a copy of
 # the same constants; /force:multiple keeps one.
-# shellcheck disable=SC2086
-"$lld_link" /nologo /machine:arm64 /dll /subsystem:windows /nodefaultlib /release /force:multiple \
-	/entry:DllMain /export:OpenAdapter10_2 /out:"$out/ruxnumd-unsigned.dll" $umd_objects \
-	"$sdk_lib/kernel32.Lib" "$sdk_lib/AdvAPI32.Lib" "$sdk_lib/dxguid.lib"
+if [ "$arm64x" = 1 ]; then
+	# shellcheck disable=SC2086
+	"$umd_link" /nologo /machine:arm64x /dll /subsystem:windows /nodefaultlib /release /force:multiple \
+		/entry:DllMain /export:OpenAdapter10_2 /out:"$out/ruxnumd-unsigned.dll" \
+		$umd_objects $umd_ec_objects "$out/ruxnumd.res" \
+		"$mingw_lib/libkernel32.a" "$mingw_lib/libadvapi32.a" "$mingw_lib/libdxguid.a" "$mingw_lib/libmingwex.a"
+else
+	# shellcheck disable=SC2086
+	"$umd_link" /nologo /machine:arm64 /dll /subsystem:windows /nodefaultlib /release /force:multiple \
+		/entry:DllMain /export:OpenAdapter10_2 /out:"$out/ruxnumd-unsigned.dll" \
+		$umd_objects "$out/ruxnumd.res" \
+		"$sdk_lib/kernel32.Lib" "$sdk_lib/AdvAPI32.Lib" "$sdk_lib/dxguid.lib"
+fi
 sign "$out/ruxnumd-unsigned.dll" "$out/ruxnumd.dll"
 
 # umdtest: makes a Direct3D 11 device on our adapter, with the user-mode

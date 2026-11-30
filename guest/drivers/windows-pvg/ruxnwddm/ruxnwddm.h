@@ -21,7 +21,7 @@
 #include "ruxnwddm_escape.h"
 #include "full.h"
 
-#define RUXNWDDM_DRIVER_VERSION		0x00030000u	// 0.3.0
+#define RUXNWDDM_DRIVER_VERSION		0x00030062u	// 0.3.98
 
 // The device's PCI ids. The driver checks them before it maps anything.
 #define RUXNWDDM_VENDOR_ID		0x106B
@@ -41,7 +41,9 @@
 #define REG_DISPLAY_EVENTS		0x1014	// clears when read
 #define REG_DONE			0x1018	// clears when read
 #define REG_ROOT_PAGE			0x101c
+#define REG_RING_WAKE			0x1020
 #define REG_RING_RESUME			0x1024
+#define REG_RING_RESUME_CHILD		0x1028
 #define REG_FAULT			0x102c
 #define REG_RING_PAGE			0x1030
 #define REG_VERSION			0x1034
@@ -131,7 +133,32 @@ typedef struct _RUXNWDDM_IRQ_COUNTS {
 	volatile LONG64 other;		// message 1, the mapper's
 } RUXNWDDM_IRQ_COUNTS;
 
-// The first command ring, as in ruxnpvg's ring.c.
+#define RUXNWDDM_CHILD_MAX_ID		63
+#define RUXNWDDM_CHILD_PAGES		4
+#define RUXNWDDM_CHILD_BYTES		(RUXNWDDM_CHILD_PAGES * RUXNWDDM_PAGE_SIZE)
+#define RUXNWDDM_CHILD_DESC_AT		0x400
+#define RUXNWDDM_CHILD_DESC_BYTES	20
+#define RUXNWDDM_CHILD_DEFINED		(1u << 16)
+#define RUXNWDDM_CHILD_NO_FAULT		0xffffffffu
+
+typedef struct _RUXNWDDM_CHILD_RING {
+	RUXNWDDM_LOCK lock;
+	KEVENT wake;
+	ULONG id;
+	BOOLEAN in_use;
+	BOOLEAN defined;
+	volatile LONG generation;
+	RUXNWDDM_PAGES list_page;
+	RUXNWDDM_PAGES ring_pages[RUXNWDDM_CHILD_PAGES];
+	ULONG written;
+	volatile LONG64 last_stamp;
+	volatile LONG irq_stamp;
+	volatile LONG64 completed_stamp;
+	volatile LONG faulted;
+	volatile LONG need_wake;
+} RUXNWDDM_CHILD_RING;
+
+// The first command ring, as in ruxnpvg's ring.c, plus the 63 per-task child rings.
 typedef struct _RUXNWDDM_RING {
 	RUXNWDDM_LOCK lock;
 	BOOLEAN on;
@@ -143,13 +170,15 @@ typedef struct _RUXNWDDM_RING {
 	ULONG waited;
 	ULONG rewind_at;
 	ULONG last_stamp;
-	ULONG64 sent;
+	volatile LONG64 sent;
 	ULONG64 late;
 	ULONG64 rewinds;
-	ULONG64 refused;
+	volatile LONG64 refused;
 	KEVENT wake;
 	volatile LONG irq_stamp;
 	volatile LONG faulted;
+	KSPIN_LOCK child_alloc_lock;
+	RUXNWDDM_CHILD_RING children[RUXNWDDM_CHILD_MAX_ID + 1];
 } RUXNWDDM_RING;
 
 // Where the desktop is copied to, and in what shape.
@@ -296,6 +325,18 @@ void ruxnwddm_ring_irq(RUXNWDDM_ADAPTER *a, BOOLEAN fault);
 NTSTATUS ruxnwddm_ring_nop(RUXNWDDM_ADAPTER *a, BOOLEAN *late);
 NTSTATUS ruxnwddm_ring_send(RUXNWDDM_ADAPTER *a, ULONG number, const ULONG *payload, ULONG words,
 			    ULONG timeout_ms);
+
+// ring_child.c
+void ruxnwddm_children_init(RUXNWDDM_ADAPTER *a);
+void ruxnwddm_children_stop(RUXNWDDM_ADAPTER *a);
+void ruxnwddm_children_irq(RUXNWDDM_ADAPTER *a);
+void ruxnwddm_children_dpc(RUXNWDDM_ADAPTER *a);
+NTSTATUS ruxnwddm_child_alloc(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING **out);
+void ruxnwddm_child_free(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *child);
+NTSTATUS ruxnwddm_child_queue(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *child, ULONG number,
+			     const ULONG *payload, ULONG words, ULONG64 *stamp_out);
+NTSTATUS ruxnwddm_child_wait(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *child, LONG generation,
+			    ULONG64 stamp, ULONG timeout_ms);
 
 // record.c
 void ruxnwddm_record_ulong(PCWSTR name, ULONG value);

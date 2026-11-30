@@ -85,13 +85,11 @@ static void fill_header(struct ruxnwddm_escape_header *h, unsigned int command)
 	h->status = 0;
 }
 
-// The last D3DKMTEscape that failed: its NTSTATUS, for the log (run rn53:
-// hundreds of controls failed and the log could only say 0xc0000001).
-static NTSTATUS last_escape_status;
-
-static BOOL send_escape(D3DKMT_HANDLE on_adapter, D3DKMT_HANDLE on_device, void *data, UINT size)
+static BOOL send_escape(D3DKMT_HANDLE on_adapter, D3DKMT_HANDLE on_device, void *data, UINT size,
+			NTSTATUS *out_status)
 {
 	KMT_ESCAPE e;
+	NTSTATUS st;
 
 	memset(&e, 0, sizeof(e));
 	e.hAdapter = on_adapter;
@@ -99,8 +97,10 @@ static BOOL send_escape(D3DKMT_HANDLE on_adapter, D3DKMT_HANDLE on_device, void 
 	e.Type = ESCAPE_DRIVER_PRIVATE;
 	e.pPrivateDriverData = data;
 	e.PrivateDriverDataSize = size;
-	last_escape_status = escape_fn(&e);
-	return last_escape_status >= 0;
+	st = escape_fn(&e);
+	if (out_status)
+		*out_status = st;
+	return st >= 0;
 }
 
 // Whether ruxnwddm answers on this adapter.
@@ -110,7 +110,7 @@ static BOOL is_ours(D3DKMT_HANDLE candidate)
 
 	memset(&info, 0, sizeof(info));
 	fill_header(&info.header, RUXNWDDM_ESCAPE_PVG_INFO);
-	return send_escape(candidate, 0, &info, sizeof(info)) && info.header.status == 0 &&
+	return send_escape(candidate, 0, &info, sizeof(info), NULL) && info.header.status == 0 &&
 	       info.header.magic == RUXNWDDM_ESCAPE_MAGIC;
 }
 
@@ -175,6 +175,8 @@ bool pvg_kmt_control(DWORD code, const void *in, DWORD in_size, void *out, DWORD
 	UINT size = (UINT)(sizeof(*esc) + capacity);
 	bool ok;
 
+	NTSTATUS kmt_status = 0;
+
 	*status = 0;
 	esc = calloc(1, size);
 	if (!esc)
@@ -185,10 +187,10 @@ bool pvg_kmt_control(DWORD code, const void *in, DWORD in_size, void *out, DWORD
 	esc->capacity = capacity;
 	if (in_size)
 		memcpy(esc->data, in, in_size);
-	ok = send_escape(adapter, device, esc, size);
+	ok = send_escape(adapter, device, esc, size, &kmt_status);
 	// The driver's own status, or the graphics kernel's if the escape
 	// never reached the driver.
-	*status = ok ? (LONG)esc->header.status : (LONG)last_escape_status;
+	*status = ok ? (LONG)esc->header.status : (LONG)kmt_status;
 	ok = ok && esc->header.status == 0;
 	if (ok && out_size)
 		memcpy(out, esc->data, esc->out_length < out_size ? esc->out_length : out_size);
@@ -209,7 +211,7 @@ bool pvg_kmt_log(const char *text, unsigned length)
 		length = sizeof(line.text);
 	memcpy(line.text, text, length);
 	line.length = length;
-	if (!send_escape(adapter, 0, &line, sizeof(line)))
+	if (!send_escape(adapter, 0, &line, sizeof(line), NULL))
 		return false;
 	return line.header.status != (unsigned int)STATUS_NOT_SUPPORTED_CODE;
 }
@@ -218,5 +220,5 @@ bool pvg_kmt_info(struct ruxnwddm_escape_pvg_info *info)
 {
 	memset(info, 0, sizeof(*info));
 	fill_header(&info->header, RUXNWDDM_ESCAPE_PVG_INFO);
-	return adapter && send_escape(adapter, 0, info, sizeof(*info)) && info->header.status == 0;
+	return adapter && send_escape(adapter, 0, info, sizeof(*info), NULL) && info->header.status == 0;
 }

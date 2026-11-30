@@ -32,7 +32,7 @@ Microsoft's packages are under Microsoft's licence, which you accept when you fe
 
         sh dxmt-win/build.sh ROOT
 
-The output is in `ROOT/build/ruxnwddm` and `ROOT/build/dxmt-win`.
+The output is in `ROOT/build/ruxnwddm` and `ROOT/build/dxmt-win`. `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, and `ruxnd3d11.dll` are built as ARM64X hybrid DLLs so both native arm64 and x64 apps under Prism load them.
 
 ## Signing
 

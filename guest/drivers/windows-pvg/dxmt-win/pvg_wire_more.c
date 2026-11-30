@@ -6,6 +6,7 @@
 #include "pvg_wire_more.h"
 
 /* Declared here and not through <string.h>, as pvg_wire.c does. */
+void *memcpy(void *destination, const void *source, size_t length);
 void *memset(void *destination, int value, size_t length);
 
 enum { OVER_BUFFER_BYTES = 64, DESCRIPTOR_AT = 32 };
@@ -86,4 +87,180 @@ pvg_wire_compute_use_resource(struct pvg_wire *wire, uint32_t object, uint32_t u
    put32(at + 8, 1);
    put32(at + 12, usage);
    put32(at + 16, object);
+}
+
+enum {
+   CMD_OPCODE_AT = 0,
+   CMD_LENGTH_AT = 4,
+   CMD_PAYLOAD_AT = 8,
+   CMD_U64_BYTES = 16,
+   DRAW_INDIRECT_BYTES = 24,
+   DRAW_INDEXED_INDIRECT_BYTES = 36,
+   DISPATCH_INDIRECT_BYTES = 44,
+   DISPATCH_THREADS_BYTES = 56,
+   DEPTH_BIAS_BYTES = 20,
+   DEPTH_BIAS_AT = 8,
+   DEPTH_SLOPE_AT = 12,
+   DEPTH_CLAMP_AT = 16,
+   VIEWPORTS_HEAD_BYTES = 12,
+   VIEWPORT_BYTES = 48,
+   SCISSORS_HEAD_BYTES = 16,
+   SCISSOR_BYTES = 32,
+   DOUBLE_BYTES = 8,
+   WORD_BYTES = 8,
+};
+
+static void
+put_float(uint8_t *at, float value)
+{
+   uint32_t bits;
+
+   memcpy(&bits, &value, sizeof bits);
+   put32(at, bits);
+}
+
+static void
+put_double(uint8_t *at, double value)
+{
+   uint64_t bits;
+
+   memcpy(&bits, &value, sizeof bits);
+   put64(at, bits);
+}
+
+static uint8_t *
+render_command(struct pvg_wire *wire, uint32_t opcode, size_t length)
+{
+   uint8_t *at;
+
+   /* As pvg_wire.c's command(): inside a segment, room or a failed writer. */
+   if (!wire->open || wire->failed || length > wire->size - wire->used) {
+      wire->failed = true;
+      return NULL;
+   }
+   at = wire->bytes + wire->used;
+   memset(at, 0, length);
+   wire->used += length;
+   put32(at + CMD_OPCODE_AT, opcode);
+   put32(at + CMD_LENGTH_AT, (uint32_t)length);
+   return at;
+}
+
+static void
+render_command_u64(struct pvg_wire *wire, uint32_t opcode, uint64_t value)
+{
+   uint8_t *at = render_command(wire, opcode, CMD_U64_BYTES);
+
+   if (at)
+      put64(at + CMD_PAYLOAD_AT, value);
+}
+
+void
+pvg_wire_set_depth_bias(struct pvg_wire *wire, float bias, float slope_scale, float clamp)
+{
+   uint8_t *at = render_command(wire, PVG_WIRE_SET_DEPTH_BIAS, DEPTH_BIAS_BYTES);
+
+   if (!at)
+      return;
+   put_float(at + DEPTH_BIAS_AT, bias);
+   put_float(at + DEPTH_SLOPE_AT, slope_scale);
+   put_float(at + DEPTH_CLAMP_AT, clamp);
+}
+
+void
+pvg_wire_set_depth_clip_mode(struct pvg_wire *wire, uint32_t mode)
+{
+   render_command_u64(wire, PVG_WIRE_SET_DEPTH_CLIP_MODE, mode);
+}
+
+void
+pvg_wire_set_triangle_fill_mode(struct pvg_wire *wire, uint32_t mode)
+{
+   render_command_u64(wire, PVG_WIRE_SET_TRIANGLE_FILL_MODE, mode);
+}
+
+void
+pvg_wire_set_viewports(struct pvg_wire *wire, const double (*viewports)[PVG_WIRE_VIEWPORT_DOUBLES], uint32_t count)
+{
+   uint8_t *at = render_command(wire, PVG_WIRE_SET_VIEWPORTS, VIEWPORTS_HEAD_BYTES + VIEWPORT_BYTES * count);
+
+   if (!at)
+      return;
+   put32(at + CMD_PAYLOAD_AT, count);
+   for (uint32_t v = 0; v < count; ++v)
+      for (unsigned i = 0; i < PVG_WIRE_VIEWPORT_DOUBLES; ++i)
+         put_double(at + VIEWPORTS_HEAD_BYTES + VIEWPORT_BYTES * v + DOUBLE_BYTES * i, viewports[v][i]);
+}
+
+void
+pvg_wire_draw_indirect(struct pvg_wire *wire, uint32_t primitive, uint32_t buffer, uint64_t offset)
+{
+   uint8_t *at = render_command(wire, PVG_WIRE_DRAW_INDIRECT, DRAW_INDIRECT_BYTES);
+
+   if (!at)
+      return;
+   put64(at + 8, offset);
+   put32(at + 16, buffer);
+   put16(at + 20, primitive);
+}
+
+void
+pvg_wire_draw_indexed_indirect(struct pvg_wire *wire, uint32_t primitive, uint32_t index_type,
+                               uint32_t index_buffer, uint64_t index_offset,
+                               uint32_t indirect_buffer, uint64_t indirect_offset)
+{
+   uint8_t *at = render_command(wire, PVG_WIRE_DRAW_INDEXED_INDIRECT, DRAW_INDEXED_INDIRECT_BYTES);
+
+   if (!at)
+      return;
+   put16(at + 8, primitive);
+   put16(at + 10, index_type);
+   put32(at + 12, index_buffer);
+   put32(at + 16, indirect_buffer);
+   put64(at + 20, index_offset);
+   put64(at + 28, indirect_offset);
+}
+
+void
+pvg_wire_dispatch_indirect(struct pvg_wire *wire, uint32_t buffer, uint64_t offset,
+                           const uint64_t threads_per_group[3])
+{
+   uint8_t *at = render_command(wire, PVG_WIRE_DISPATCH_INDIRECT, DISPATCH_INDIRECT_BYTES);
+
+   if (!at)
+      return;
+   put64(at + 8, threads_per_group[0]);
+   put64(at + 16, threads_per_group[1]);
+   put64(at + 24, threads_per_group[2]);
+   put64(at + 32, offset);
+   put32(at + 40, buffer);
+}
+
+void
+pvg_wire_dispatch_threads(struct pvg_wire *wire, const uint64_t threads[3],
+                          const uint64_t threads_per_group[3])
+{
+   uint8_t *at = render_command(wire, PVG_WIRE_DISPATCH_THREADS, DISPATCH_THREADS_BYTES);
+
+   if (!at)
+      return;
+   put64(at + 8, threads[0]);
+   put64(at + 16, threads[1]);
+   put64(at + 24, threads[2]);
+   put64(at + 32, threads_per_group[0]);
+   put64(at + 40, threads_per_group[1]);
+   put64(at + 48, threads_per_group[2]);
+}
+
+void
+pvg_wire_set_scissors(struct pvg_wire *wire, const uint64_t (*rects)[PVG_WIRE_SCISSOR_WORDS], uint32_t count)
+{
+   uint8_t *at = render_command(wire, PVG_WIRE_SET_SCISSORS, SCISSORS_HEAD_BYTES + SCISSOR_BYTES * count);
+
+   if (!at)
+      return;
+   put64(at + CMD_PAYLOAD_AT, count);
+   for (uint32_t r = 0; r < count; ++r)
+      for (unsigned i = 0; i < PVG_WIRE_SCISSOR_WORDS; ++i)
+         put64(at + SCISSORS_HEAD_BYTES + SCISSOR_BYTES * r + WORD_BYTES * i, rects[r][i]);
 }

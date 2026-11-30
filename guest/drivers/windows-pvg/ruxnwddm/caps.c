@@ -29,7 +29,7 @@
 // names only. Its pages are guest memory Windows hands over in an MDL when
 // it maps an allocation (see paging.c).
 #define APERTURE_BASE		0xC0000000ULL
-#define APERTURE_BYTES		(1024ULL * 1024 * 1024)
+#define APERTURE_BYTES		(8ULL << 30)
 #define PAGING_BUFFER_BYTES	(10 * PAGE_SIZE)
 
 static void fill_caps(RUXNWDDM_ADAPTER *a, DXGK_DRIVERCAPS *caps, UINT size)
@@ -49,12 +49,16 @@ static void fill_caps(RUXNWDDM_ADAPTER *a, DXGK_DRIVERCAPS *caps, UINT size)
 	// Windows 26100 refuses a WDDM 2 render adapter without MMIO flips;
 	// flips arrive as SetVidPnSourceAddress, see flip.c.
 	caps->FlipCaps.FlipOnVSyncMmIo = 1;
+	caps->FlipCaps.FlipImmediateMmIo = 1;
+	caps->FlipCaps.FlipIndependent = 1;
 	caps->MaxQueuedFlipOnVSync = 1;
 	caps->SchedulingCaps.MultiEngineAware = 1;
 	caps->SchedulingCaps.PreemptionAware = 1;
 	caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
 	// Means "implements StopDeviceAndReleasePostDisplayOwnership".
 	caps->SupportNonVGA = 1;
+	if (size >= RTL_SIZEOF_THROUGH_FIELD(DXGK_DRIVERCAPS, SupportDirectFlip))
+		caps->SupportDirectFlip = TRUE;
 }
 
 // Paging buffers live in system memory (segment 0). Both versions of the

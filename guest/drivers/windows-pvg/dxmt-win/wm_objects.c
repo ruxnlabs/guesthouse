@@ -135,6 +135,7 @@ bool wm_destroy_task_object(uint32_t number)
 	// destroys failed at exit).
 	if (wm_process_ending())
 		return false;
+	wm_drain_in_flight();
 	if (!number || !wm_control("object_destroy", RUXNPVG_IOCTL_OBJECT_DESTROY, &d, sizeof(d), NULL, 0))
 		return false;
 	if (free_number_count < TASK_NUMBERS_KEPT)
@@ -145,7 +146,7 @@ bool wm_destroy_task_object(uint32_t number)
 // An object's last reference has gone: what it holds goes, and its handle
 // is used again. Textures, views, states and pipelines leave the task;
 // buffers give their memory back; functions stay on the device, counted.
-static void destroy_object(obj_handle_t h)
+void wm_destroy_object(obj_handle_t h)
 {
 	struct object *o = &objects[h];
 	unsigned i;
@@ -252,7 +253,7 @@ static void release_locked(obj_handle_t h)
 	if (!h || h >= object_count || objects[h].kind == K_FREE)
 		return;
 	if (--objects[h].references == 0)
-		destroy_object(h);
+		wm_destroy_object(h);
 }
 
 // A command buffer holds what its commands name (wm_internal.h). Under

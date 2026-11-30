@@ -265,17 +265,19 @@ obj_handle_t MTLDevice_newRenderPipelineState(obj_handle_t dev, const struct WMT
 		h = placeholder();
 		goto out;
 	}
-	if (!vertex || !fragment || fragment->u.function.placeholder || !info->rasterization_enabled ||
+	if (!vertex || (fragment && fragment->u.function.placeholder) || !info->rasterization_enabled ||
 	    (info->raster_sample_count > 1 && info->raster_sample_count != 2 && info->raster_sample_count != 4 &&
 	     info->raster_sample_count != 8) ||
-	    info->alpha_to_coverage_enabled || info->logic_operation_enabled) {
-		set_error(err_out, "newRenderPipelineState: only a vertex and a fragment function of ours, "
-				   "1, 2, 4 or 8 samples, no alpha to coverage or logic operation");
+	    info->logic_operation_enabled) {
+		set_error(err_out, "newRenderPipelineState: only a vertex and optional fragment function of ours, "
+				   "1, 2, 4 or 8 samples, no logic operation");
 		goto out;
 	}
+	if (info->alpha_to_coverage_enabled)
+		note_once("render pipeline alpha-to-coverage: ignored");
 	pvg_wire_render_pipeline_init(&pipeline);
 	pipeline.vertex_function = vertex->u.function.number;
-	pipeline.fragment_function = fragment->u.function.number;
+	pipeline.fragment_function = fragment ? fragment->u.function.number : 0;
 	for (i = 0; i < PVG_WIRE_MOST_COLOURS; i++) {
 		const struct WMTColorAttachmentBlendInfo *c = &info->colors[i];
 
@@ -380,9 +382,44 @@ void MTLSharedEvent_signalValue(obj_handle_t event, uint64_t value)
 
 bool MTLSharedEvent_waitUntilSignaledValue(obj_handle_t event, uint64_t value, uint64_t timeout)
 {
+	struct object *e;
+	ULONGLONG start = GetTickCount64();
+	bool ok;
+
 	CALLED();
-	(void)timeout;
-	return MTLSharedEvent_signaledValue(event) >= value;
+	EnterCriticalSection(&lock);
+	for (;;) {
+		e = get(event, K_EVENT);
+		if (!e) {
+			ok = false;
+			break;
+		}
+		if (e->u.event.value >= value) {
+			ok = true;
+			break;
+		}
+		if (!wm_own_ring || timeout == 0) {
+			ok = false;
+			break;
+		}
+		DWORD wait_ms = INFINITE;
+		if (timeout != ~0ULL) {
+			ULONGLONG elapsed = GetTickCount64() - start;
+			if (elapsed >= timeout) {
+				ok = false;
+				break;
+			}
+			ULONGLONG rem = timeout - elapsed;
+			wait_ms = rem > 0xffffffffULL ? INFINITE : (DWORD)rem;
+		}
+		if (!SleepConditionVariableCS(&retire_cv, &lock, wait_ms) &&
+		    GetLastError() == ERROR_TIMEOUT) {
+			ok = (e = get(event, K_EVENT)) && e->u.event.value >= value;
+			break;
+		}
+	}
+	LeaveCriticalSection(&lock);
+	return ok;
 }
 
 void MTLSharedEvent_setWin32EventAtValue(obj_handle_t event, obj_handle_t listener, void *nt_event_handle,

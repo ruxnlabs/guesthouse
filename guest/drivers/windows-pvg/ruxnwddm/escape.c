@@ -74,9 +74,9 @@ static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_info *info)
 	info->irq_other = (unsigned long long)a->irq.other;
 	info->ring_on = a->ring.on;
 	info->ring_version = a->ring.version;
-	info->ring_sent = a->ring.sent;
+	info->ring_sent = (unsigned long long)a->ring.sent;
 	info->ring_late = a->ring.late;
-	info->ring_refused = a->ring.refused;
+	info->ring_refused = (unsigned long long)a->ring.refused;
 	info->model = a->full ? 2 : 1;
 	info->vsync_enabled = a->flip.vsync_enabled;
 	info->devices = (unsigned long long)a->counts.devices;
@@ -267,6 +267,12 @@ NTSTATUS ruxnwddm_escape(RUXNWDDM_ADAPTER *a, const DXGKARG_ESCAPE *args)
 		if (size < sizeof(struct ruxnwddm_escape_blt_dest))
 			return STATUS_BUFFER_TOO_SMALL;
 		status = ruxnwddm_blt_dest(a, (struct ruxnwddm_escape_blt_dest *)header);
+		break;
+	case RUXNWDDM_ESCAPE_MY_SURFACES:
+		if (size < sizeof(struct ruxnwddm_escape_my_surfaces))
+			return STATUS_BUFFER_TOO_SMALL;
+		ruxnwddm_my_surfaces_fill(a, (struct ruxnwddm_escape_my_surfaces *)header);
+		status = STATUS_SUCCESS;
 		break;
 	case RUXNWDDM_ESCAPE_PVG_INFO: {
 		// As much as the caller has room for: fields are only ever added

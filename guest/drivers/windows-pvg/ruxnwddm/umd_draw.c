@@ -68,6 +68,32 @@ static void APIENTRY draw_indexed_instanced(D3D10DDI_HDEVICE h, UINT count, UINT
 	umd_unlock(dev);
 }
 
+static void APIENTRY draw_instanced_indirect(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE buf, UINT offset)
+{
+	UMD_DEVICE *dev = umd_device(h);
+	ID3D11Buffer *inner = (ID3D11Buffer *)inner_of(buf);
+
+	if (!inner)
+		return;
+	umd_lock(dev);
+	ID3D11DeviceContext1_DrawInstancedIndirect(dev->context_inner, inner, offset);
+	dev->draws++;
+	umd_unlock(dev);
+}
+
+static void APIENTRY draw_indexed_instanced_indirect(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE buf, UINT offset)
+{
+	UMD_DEVICE *dev = umd_device(h);
+	ID3D11Buffer *inner = (ID3D11Buffer *)inner_of(buf);
+
+	if (!inner)
+		return;
+	umd_lock(dev);
+	ID3D11DeviceContext1_DrawIndexedInstancedIndirect(dev->context_inner, inner, offset);
+	dev->draws++;
+	umd_unlock(dev);
+}
+
 static void APIENTRY copy(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, D3D10DDI_HRESOURCE src)
 {
 	UMD_DEVICE *dev = umd_device(h);
@@ -232,6 +258,8 @@ void umd_fill_draws(D3DWDDM2_0DDI_DEVICEFUNCS *f)
 	f->pfnDrawIndexed = draw_indexed;
 	f->pfnDrawInstanced = draw_instanced;
 	f->pfnDrawIndexedInstanced = draw_indexed_instanced;
+	f->pfnDrawInstancedIndirect = draw_instanced_indirect;
+	f->pfnDrawIndexedInstancedIndirect = draw_indexed_instanced_indirect;
 	f->pfnResourceCopy = copy;
 	f->pfnResourceConvert = copy;
 	f->pfnResourceCopyRegion = copy_region;

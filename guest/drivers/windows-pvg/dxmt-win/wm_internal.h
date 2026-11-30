@@ -126,6 +126,8 @@ struct command_buffer {
 	unsigned signals;
 	obj_handle_t open_encoder;
 	bool failed, committed;
+	bool in_flight;
+	uint64_t stamp;
 	uint64_t inline_low;	// bytes commands carry lie from here to the end (translate.c)
 	enum WMTCommandBufferStatus status;
 	// The buffers and textures its commands name, held until it is
@@ -195,8 +197,12 @@ struct wait {
 	uint64_t value;
 };
 
-extern ULONG64 max_objects, max_resources, max_buffers;
+extern ULONG64 max_objects, max_resources, max_buffers, wm_task_bytes;
+extern bool wm_own_ring;
 extern CRITICAL_SECTION lock;
+extern CONDITION_VARIABLE retire_cv;
+void wm_drain_in_flight(void);
+void wm_destroy_object(obj_handle_t h);
 bool wm_process_ending(void);	// the process is shutting down its DLLs
 void note_once(const char *what);
 bool allocate(ULONG64 length, enum wm_use use, struct memory *out);

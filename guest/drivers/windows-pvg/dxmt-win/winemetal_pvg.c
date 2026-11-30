@@ -23,7 +23,9 @@
 #include "wm_internal.h"
 
 CRITICAL_SECTION lock;
-ULONG64 max_objects, max_resources, max_buffers;	// the driver's limits
+CONDITION_VARIABLE retire_cv = CONDITION_VARIABLE_INIT;
+ULONG64 max_objects, max_resources, max_buffers, wm_task_bytes;	// the driver's limits
+bool wm_own_ring;
 static uint32_t next_number = 1;
 
 // ---------------------------------------------------------------------
@@ -282,17 +284,25 @@ static void log_line(const char *line)
 bool wm_open_device(void)
 {
 	static bool opened;
+	char async_env[16];
+	bool allow_async = true;
 
 	if (opened)
 		return true;
 	if (!pvg_kmt_open(log_line))
 		return false;
 	opened = true;
-	pvg_log("ruxnwddm: interface version %llu, protocol %llu", param(RUXNPVG_PARAM_UAPI_VERSION),
-		param(RUXNPVG_PARAM_PROTOCOL_VERSION));
+	if (GetEnvironmentVariableA("RUXN_ASYNC_SUBMIT", async_env, sizeof(async_env)) &&
+	    !strcmp(async_env, "0"))
+		allow_async = false;
 	max_objects = param(RUXNPVG_PARAM_MAX_OBJECTS);
 	max_resources = param(RUXNPVG_PARAM_MAX_RESOURCES);
 	max_buffers = param(RUXNPVG_PARAM_MAX_BUFFERS);
+	wm_task_bytes = param(RUXNPVG_PARAM_TASK_BYTES);
+	wm_own_ring = allow_async && param(RUXNPVG_PARAM_OWN_RING) != 0;
+	pvg_log("ruxnwddm: interface version %llu, protocol %llu, own_ring %d, task %llu MiB",
+		param(RUXNPVG_PARAM_UAPI_VERSION), param(RUXNPVG_PARAM_PROTOCOL_VERSION),
+		(int)wm_own_ring, wm_task_bytes >> 20);
 	pvg_log("ruxnwddm: at most %llu objects, %llu resources and %llu command buffers a submit", max_objects,
 		max_resources, max_buffers);
 	return true;
@@ -419,7 +429,7 @@ uint64_t MTLDevice_recommendedMaxWorkingSetSize(obj_handle_t dev)
 {
 	CALLED();
 	(void)dev;
-	return 1ull << 30;
+	return wm_task_bytes ? wm_task_bytes : (4ull << 30);
 }
 
 uint64_t MTLDevice_currentAllocatedSize(obj_handle_t dev)
@@ -510,6 +520,5 @@ void WMTGetOSVersion(uint64_t *major, uint64_t *minor, uint64_t *patch)
 bool WMTSetMetalShaderCachePath(const char *path)
 {
 	CALLED();
-	(void)path;
-	return false;
+	return path != NULL && path[0] != '\0';
 }

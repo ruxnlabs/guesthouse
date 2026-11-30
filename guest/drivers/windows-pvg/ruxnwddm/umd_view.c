@@ -277,17 +277,16 @@ static void APIENTRY set_render_targets(D3D10DDI_HDEVICE h, const D3D10DDI_HREND
 {
 	UMD_DEVICE *dev = umd_device(h);
 	ID3D11RenderTargetView *views[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+	ID3D11UnorderedAccessView *uav_views[D3D11_PS_CS_UAV_REGISTER_COUNT];
 	UINT i;
 
 	UNREFERENCED_PARAMETER(clear_slots);
-	UNREFERENCED_PARAMETER(uavs);
-	UNREFERENCED_PARAMETER(counts);
-	UNREFERENCED_PARAMETER(uav_start);
-	UNREFERENCED_PARAMETER(uav_count);
 	UNREFERENCED_PARAMETER(range_start);
 	UNREFERENCED_PARAMETER(range_size);
 	if (count > D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT)
 		count = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
+	if (uav_count > D3D11_PS_CS_UAV_REGISTER_COUNT)
+		uav_count = D3D11_PS_CS_UAV_REGISTER_COUNT;
 	umd_lock(dev);
 	for (i = 0; i < count; i++)
 		dev->bound_rtvs[i] = view_of(rtvs[i].pDrvPrivate);
@@ -295,8 +294,16 @@ static void APIENTRY set_render_targets(D3D10DDI_HDEVICE h, const D3D10DDI_HREND
 	dev->bound_dsv = view_of(dsv.pDrvPrivate);
 	for (i = 0; i < count; i++)
 		views[i] = (ID3D11RenderTargetView *)inner_of(rtvs[i].pDrvPrivate);
-	ID3D11DeviceContext1_OMSetRenderTargets(dev->context_inner, count, views,
-						(ID3D11DepthStencilView *)inner_of(dsv.pDrvPrivate));
+	if (uav_count && uavs) {
+		for (i = 0; i < uav_count; i++)
+			uav_views[i] = (ID3D11UnorderedAccessView *)inner_of(uavs[i].pDrvPrivate);
+		ID3D11DeviceContext1_OMSetRenderTargetsAndUnorderedAccessViews(
+			dev->context_inner, count, views, (ID3D11DepthStencilView *)inner_of(dsv.pDrvPrivate),
+			uav_start, uav_count, uav_views, counts);
+	} else {
+		ID3D11DeviceContext1_OMSetRenderTargets(dev->context_inner, count, views,
+							(ID3D11DepthStencilView *)inner_of(dsv.pDrvPrivate));
+	}
 	umd_unlock(dev);
 }
 

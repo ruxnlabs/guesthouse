@@ -136,6 +136,10 @@ BOOLEAN tail_is_operation(const UCHAR *tail, ULONG bytes, ULONG id);
 struct pvg_object *task_object(struct pvg_task *task, ULONG id);
 NTSTATUS pvg_task_submit(RUXNWDDM_CLIENT *client, const struct ruxnpvg_submit *args,
 			 const struct ruxnpvg_resource *resources, const struct ruxnpvg_command_buffer *buffers);
+NTSTATUS pvg_task_queue(RUXNWDDM_CLIENT *client, const struct ruxnpvg_queue *args,
+			const struct ruxnpvg_resource *resources, const struct ruxnpvg_command_buffer *buffers,
+			struct ruxnpvg_queue_out *out);
+NTSTATUS pvg_task_wait(RUXNWDDM_CLIENT *client, const struct ruxnpvg_wait *args);
 NTSTATUS pvg_task_sync(RUXNWDDM_CLIENT *client, const struct ruxnpvg_sync *args, const ULONG *ids);
 BOOLEAN pvg_surface_texture_fits(const UCHAR *tail, ULONG surface_width);
 void pvg_view_note_texture(struct pvg_object *object, const UCHAR *tail, ULONG size);
