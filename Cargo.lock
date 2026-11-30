@@ -1060,6 +1060,14 @@ name = "guesthouse-catalog-core"
 version = "0.13.3"
 
 [[package]]
+name = "guesthouse-clipboard-core"
+version = "0.13.3"
+dependencies = [
+ "guesthouse-basics",
+ "serde_json",
+]
+
+[[package]]
 name = "guesthouse-clock-helper"
 version = "0.13.3"
 dependencies = [
@@ -1182,6 +1190,7 @@ dependencies = [
  "guesthouse-account-core",
  "guesthouse-answers-core",
  "guesthouse-basics",
+ "guesthouse-clipboard-core",
  "guesthouse-remote-view-core",
  "guesthouse-report-core",
  "guesthouse-state-core",

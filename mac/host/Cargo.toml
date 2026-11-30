@@ -32,6 +32,8 @@ guesthouse-report-core.workspace = true
 guesthouse-account-core.workspace = true
 guesthouse-answers-core.workspace = true
 guesthouse-state-core.workspace = true
+# The clipboard's rules every host shares: what may pass, the wire lines and the echo state.
+guesthouse-clipboard-core.workspace = true
 guesthouse-basics.workspace = true
 # Whether a newer Guesthouse is out, for every host.
 guesthouse-update-check.workspace = true
