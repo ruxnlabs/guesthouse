@@ -538,3 +538,12 @@ struct ProblemFromCoreTests {
         #expect(InstallStatus(json: without)?.quietMinutes == nil)
     }
 }
+
+struct ScreenSubtitleTests {
+    @Test func subtitleSaysStateSizeAndASizeNotTaken() {
+        #expect(ScreenStatus.subtitle(state: "Running", size: nil, sizeNotTaken: false) == "Running")
+        #expect(ScreenStatus.subtitle(state: "Running", size: (1180, 696), sizeNotTaken: false) == "Running · 1180 × 696")
+        #expect(ScreenStatus.subtitle(state: "Running", size: (1180, 696), sizeNotTaken: true)
+            == "Running · 1180 × 696 · Screen size not taken")
+    }
+}

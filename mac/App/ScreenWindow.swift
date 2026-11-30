@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import AppKit
+import os
 import SwiftUI
 
 /// A machine's screen window, one per machine, named by the machine's folder.
@@ -44,6 +45,10 @@ private struct ScreenContent: View {
 
     /// The size the window's picture area last settled at, in points.
     @State private var settled: SettledScreen?
+    /// Whether the core did not take the last size given it. Said quietly in the subtitle, and
+    /// cleared when a later size is taken.
+    @State private var sizeNotTaken = false
+    private let log = Logger(subsystem: "com.ruxn.guesthouse", category: "screen-window")
 
     init(machine: Machine) {
         self.machine = machine
@@ -91,8 +96,8 @@ private struct ScreenContent: View {
 
     /// "Running · 1180 × 696": the state, and the window's size when the screen follows it.
     private var subtitle: String {
-        guard follows, let settled else { return status.title }
-        return status.title + " · " + "\(Int(settled.points.width)) × \(Int(settled.points.height))"
+        let size = follows ? settled.map { (width: Int($0.points.width), height: Int($0.points.height)) } : nil
+        return ScreenStatus.subtitle(state: status.title, size: size, sizeNotTaken: sizeNotTaken)
     }
 
     /// A resize ended: work out the screen that fills the window and give it to the core.
@@ -105,9 +110,9 @@ private struct ScreenContent: View {
         let id = machine.agentID
         // The core waits its turn (one size a second) and for the graphics process's answer.
         Task.detached {
-            if let problem = Core.setWantedScreen(machine: id, wanted) {
-                print("guesthouse: the screen size was not taken: \(problem)")
-            }
+            let problem = Core.setWantedScreen(machine: id, wanted)
+            if let problem { log.error("The screen size was not taken: \(problem, privacy: .public)") }
+            await MainActor.run { sizeNotTaken = problem != nil }
         }
     }
 }

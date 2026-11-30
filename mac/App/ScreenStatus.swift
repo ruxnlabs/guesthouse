@@ -26,6 +26,15 @@ nonisolated enum ScreenStatus {
         }
     }
 
+    /// The screen window's subtitle: "Running · 1180 × 696", with the window's size when the
+    /// screen follows it, and a short note when the machine did not take the last size.
+    static func subtitle(state: String, size: (width: Int, height: Int)?, sizeNotTaken: Bool) -> String {
+        var text = state
+        if let size { text += " · \(size.width) × \(size.height)" }
+        if sizeNotTaken { text += " · " + String(localized: "Screen size not taken") }
+        return text
+    }
+
     /// The frames the machine sends a second, said so that a still picture does not look like a
     /// fault: a desktop nobody touches sends none.
     static func rateText(framesPerSecond: Int) -> String {
