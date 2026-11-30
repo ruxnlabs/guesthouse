@@ -34,6 +34,7 @@ default-members = [
     "shared/carry",
     "shared/catalog",
     "linux/clock-helper",
+    "shared/clipboard",
     "shared/control",
     "linux/core",
     "linux/daemon",
@@ -106,6 +107,7 @@ guesthouse-remote-view-core = { path = "shared/remote-view" }
 guesthouse-report-core = { path = "shared/report" }
 guesthouse-basics = { path = "shared/basics" }
 guesthouse-account-core = { path = "shared/account" }
+guesthouse-clipboard-core = { path = "shared/clipboard" }
 guesthouse-answers-core = { path = "shared/answers" }
 guesthouse-carry-core = { path = "shared/carry" }
 guesthouse-catalog-core = { path = "shared/catalog" }
