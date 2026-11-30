@@ -160,11 +160,13 @@ obj_handle_t MTLDevice_newLibrary(obj_handle_t dev, obj_handle_t data, obj_handl
 
 obj_handle_t MTLLibrary_newFunction(obj_handle_t library, const char *name)
 {
-	static UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
+	UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
 	struct object *l;
 	obj_handle_t h = 0;
-	uint32_t number;
-	size_t length;
+	uint32_t number = 0;
+	size_t length = 0;
+	struct memory lib_mem;
+	bool ok = false;
 
 	CALLED();
 	EnterCriticalSection(&lock);
@@ -191,15 +193,35 @@ obj_handle_t MTLLibrary_newFunction(obj_handle_t library, const char *name)
 	} else {
 		// A library holds one function; its name is not on the wire.
 		number = wm_take_number();
-		length = pvg_wire_function(description, sizeof(description), number, 0,
-					   (uint32_t)l->u.library.memory.length);
-		if (number && length &&
-		    create_object(number, RUXNPVG_OBJECT_FUNCTION, &l->u.library.memory, 0,
-				  description + PVG_WIRE_HEAD_FUNCTION, (ULONG)(length - PVG_WIRE_HEAD_FUNCTION))) {
-			l->u.library.function = number;
-			h = new_object(K_FUNCTION);
-			if (h)
-				objects[h].u.function.number = number;
+		lib_mem = l->u.library.memory;
+		length = number ? pvg_wire_function(description, sizeof(description), number, 0,
+						    (uint32_t)lib_mem.length)
+				: 0;
+		if (number && length) {
+			objects[library].references++;
+			LeaveCriticalSection(&lock);
+			ok = create_object(number, RUXNPVG_OBJECT_FUNCTION, &lib_mem, 0,
+					   description + PVG_WIRE_HEAD_FUNCTION,
+					   (ULONG)(length - PVG_WIRE_HEAD_FUNCTION));
+			EnterCriticalSection(&lock);
+			if (--objects[library].references == 0)
+				wm_destroy_object(library);
+			l = get(library, K_LIBRARY);
+			if (ok && l) {
+				if (l->u.library.function) {
+					wm_destroy_task_object(number);
+					h = new_object(K_FUNCTION);
+					if (h)
+						objects[h].u.function.number = l->u.library.function;
+				} else {
+					l->u.library.function = number;
+					h = new_object(K_FUNCTION);
+					if (h)
+						objects[h].u.function.number = number;
+				}
+			} else if (ok) {
+				wm_destroy_task_object(number);
+			}
 		}
 	}
 	LeaveCriticalSection(&lock);
@@ -221,9 +243,10 @@ obj_handle_t MTLDevice_newComputePipelineState(obj_handle_t dev, const struct WM
 	struct object *f;
 	obj_handle_t h = 0;
 
-	static UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
-	uint32_t number;
-	size_t length;
+	UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
+	uint32_t number = 0, fn_number = 0;
+	size_t length = 0;
+	bool ok = false;
 
 	CALLED();
 	(void)dev;
@@ -237,13 +260,23 @@ obj_handle_t MTLDevice_newComputePipelineState(obj_handle_t dev, const struct WM
 		// Operation 11 with the function's number, a state object as the
 		// render pipeline is; the threads of a group come with each
 		// dispatch's pipeline setting (translate_blit.c).
+		fn_number = f->u.function.number;
 		number = wm_take_number();
-		length = pvg_wire_compute_pipeline(description, sizeof(description), number, f->u.function.number);
-		if (number && length &&
-		    create_object(number, RUXNPVG_OBJECT_STATE, NULL, 0, description, (ULONG)length)) {
+		length = number ? pvg_wire_compute_pipeline(description, sizeof(description), number, fn_number) : 0;
+		if (number && length) {
+			objects[info->compute_function].references++;
+			LeaveCriticalSection(&lock);
+			ok = create_object(number, RUXNPVG_OBJECT_STATE, NULL, 0, description, (ULONG)length);
+			EnterCriticalSection(&lock);
+			if (--objects[info->compute_function].references == 0)
+				wm_destroy_object(info->compute_function);
+		}
+		if (ok) {
 			h = new_object(K_COMPUTE_PIPELINE);
 			if (h)
 				objects[h].u.pipeline.number = number;
+			else
+				wm_destroy_task_object(number);
 		} else {
 			set_error(err_out, "newComputePipelineState: the device's object not made");
 		}
@@ -255,13 +288,13 @@ obj_handle_t MTLDevice_newComputePipelineState(obj_handle_t dev, const struct WM
 obj_handle_t MTLDevice_newRenderPipelineState(obj_handle_t dev, const struct WMTRenderPipelineInfo *info,
 					      obj_handle_t *err_out)
 {
-	static UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
-	static struct pvg_wire_render_pipeline pipeline;
+	UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
+	struct pvg_wire_render_pipeline pipeline;
 	struct object *vertex, *fragment;
 	obj_handle_t h = 0;
-	bool blending = false;
-	uint32_t number;
-	size_t length;
+	bool blending = false, ok = false;
+	uint32_t number = 0;
+	size_t length = 0;
 	unsigned i;
 
 	CALLED();
@@ -312,13 +345,26 @@ obj_handle_t MTLDevice_newRenderPipelineState(obj_handle_t dev, const struct WMT
 	pipeline.depth_format = wm_depth_format(info->depth_pixel_format);
 	pipeline.stencil_format = wm_stencil_format(info->stencil_pixel_format);
 	number = wm_take_number();
-	length = pvg_wire_render_pipeline(description, sizeof(description), number, &pipeline);
-	if (number && length &&
-	    create_object(number, RUXNPVG_OBJECT_STATE, NULL, 0, description, (ULONG)length)) {
+	length = number ? pvg_wire_render_pipeline(description, sizeof(description), number, &pipeline) : 0;
+	if (number && length) {
+		objects[info->vertex_function].references++;
+		if (fragment)
+			objects[info->fragment_function].references++;
+		LeaveCriticalSection(&lock);
+		ok = create_object(number, RUXNPVG_OBJECT_STATE, NULL, 0, description, (ULONG)length);
+		EnterCriticalSection(&lock);
+		if (--objects[info->vertex_function].references == 0)
+			wm_destroy_object(info->vertex_function);
+		if (fragment && --objects[info->fragment_function].references == 0)
+			wm_destroy_object(info->fragment_function);
+	}
+	if (ok) {
 		h = new_object(K_RENDER_PIPELINE);
 		if (h) {
 			objects[h].u.pipeline.number = number;
 			objects[h].u.pipeline.blending = blending;
+		} else {
+			wm_destroy_task_object(number);
 		}
 	} else {
 		set_error(err_out, "newRenderPipelineState: the object was not made");

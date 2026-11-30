@@ -133,7 +133,10 @@ obj_handle_t MTLHeap_newBuffer(obj_handle_t heap_h, struct WMTBufferInfo *info, 
 		if (h) {
 			objects[h].u.buffer.memory = m;
 			objects[h].u.buffer.number = heap->u.heap.number;
-			objects[h].u.buffer.fresh = m.zeroed;
+			if (m.zeroed) {
+				objects[h].u.buffer.fresh = 1;
+				InterlockedIncrement(&fresh_buffer_count);
+			}
 			objects[h].u.buffer.over = heap_h;
 			objects[heap_h].references++;
 			WMT_MEMPTR_SET(info->memory, address(&m));
@@ -187,7 +190,9 @@ obj_handle_t MTLHeap_newTexture(obj_handle_t heap_h, struct WMTTextureInfo *info
 		    create_object(number, RUXNPVG_OBJECT_TEXTURE, &m, 0,
 				  description + PVG_WIRE_HEAD_TEXTURE,
 				  (ULONG)(length - PVG_WIRE_HEAD_TEXTURE))) {
-			if (!wm_place(number, WM_PLACE_LISTED, 0, &id))
+			if (((info->usage & (WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite)) ||
+			     info->type == WMTTextureTypeCubeArray) &&
+			    !wm_place(number, WM_PLACE_LISTED, 0, &id))
 				pvg_log("FAILED: placement of heap texture %u", number);
 			if (info->type == WMTTextureTypeCubeArray)
 				view_num = wm_cube_array_view(number, &texture, &id);

@@ -213,10 +213,21 @@ bool allocate(ULONG64 length, enum wm_use use, struct memory *out)
 	ULONG64 bytes = rounded(length), offset;
 	struct chunk *c = NULL;
 	unsigned i;
+	bool retried = false;
 
+retry:
 	memset(out, 0, sizeof(*out));
-	if (bytes > CHUNK_BYTES)
-		return allocate_whole(length, use, out);
+	if (bytes > CHUNK_BYTES) {
+		if (allocate_whole(length, use, out))
+			return true;
+		if (!retried && !wm_on_retire_thread() &&
+		    (wm_in_flight_active() || wm_has_deferred_destroys())) {
+			wm_drain_in_flight();
+			retried = true;
+			goto retry;
+		}
+		return false;
+	}
 	for (i = 0; i < chunk_count; i++) {
 		if (!chunks[i].whole && take_free(i, bytes, &offset)) {
 			hand_out(&chunks[i], offset, length, use, false, out);
@@ -231,8 +242,15 @@ bool allocate(ULONG64 length, enum wm_use use, struct memory *out)
 	}
 	if (!c)
 		c = new_chunk(CHUNK_BYTES);
-	if (!c)
+	if (!c) {
+		if (!retried && !wm_on_retire_thread() &&
+		    (wm_in_flight_active() || wm_has_deferred_destroys())) {
+			wm_drain_in_flight();
+			retried = true;
+			goto retry;
+		}
 		return false;
+	}
 	hand_out(c, c->used, length, use, true, out);
 	c->used += bytes;
 	return true;

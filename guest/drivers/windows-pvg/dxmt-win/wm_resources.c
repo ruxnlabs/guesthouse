@@ -33,7 +33,10 @@ obj_handle_t MTLDevice_newBuffer(obj_handle_t dev, struct WMTBufferInfo *info)
 			objects[h].u.buffer.memory = m;
 			objects[h].u.buffer.number = number;
 			// Zero only when the range is new (wm_memory.c).
-			objects[h].u.buffer.fresh = m.zeroed;
+			if (m.zeroed) {
+				objects[h].u.buffer.fresh = 1;
+				InterlockedIncrement(&fresh_buffer_count);
+			}
 			WMT_MEMPTR_SET(info->memory, address(&m));
 			info->gpu_address = m.chunk->gpu_address + m.offset;
 		}
@@ -53,8 +56,8 @@ void MTLBuffer_didModifyRange(obj_handle_t buffer, uint64_t start, uint64_t leng
 	(void)length;
 	// Shared memory: nothing to send. The buffer is no longer fresh.
 	b = get(buffer, K_BUFFER);
-	if (b)
-		b->u.buffer.fresh = false;
+	if (b && InterlockedExchange(&b->u.buffer.fresh, 0) == 1)
+		InterlockedDecrement(&fresh_buffer_count);
 }
 
 void MTLBuffer_updateContents(obj_handle_t buffer, uint64_t offset, struct WMTConstMemoryPointer data,
@@ -69,7 +72,8 @@ void MTLBuffer_updateContents(obj_handle_t buffer, uint64_t offset, struct WMTCo
 		return;
 	}
 	memcpy((UCHAR *)address(&b->u.buffer.memory) + offset, data.ptr, length);
-	b->u.buffer.fresh = false;
+	if (InterlockedExchange(&b->u.buffer.fresh, 0) == 1)
+		InterlockedDecrement(&fresh_buffer_count);
 }
 
 static uint32_t bytes_per_pixel(uint32_t format)
@@ -364,7 +368,9 @@ obj_handle_t MTLDevice_newTexture(obj_handle_t dev, struct WMTTextureInfo *info)
 		uint32_t view_num = 0;
 
 		// The resource id DXMT writes into its tables: the host's.
-		if (!wm_place(number, WM_PLACE_LISTED, 0, &id))
+		if (((info->usage & (WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite)) ||
+		     info->type == WMTTextureTypeCubeArray) &&
+		    !wm_place(number, WM_PLACE_LISTED, 0, &id))
 			pvg_log("FAILED: the placement of texture %u", number);
 		if (info->type == WMTTextureTypeCubeArray)
 			view_num = wm_cube_array_view(number, &texture, &id);
@@ -546,7 +552,7 @@ static void copy_texture_cpu(obj_handle_t tex_h, struct WMTOrigin origin, struct
 	if (!data.ptr || !size.width || !size.height)
 		return;
 	EnterCriticalSection(&lock);
-	if (!to_texture)
+	if (!to_texture && wm_in_flight_active())
 		wm_drain_in_flight();
 	t = get(tex_h, K_TEXTURE);
 	if (!t || t->u.texture.surface || t->u.texture.view || !t->u.texture.memory.chunk)

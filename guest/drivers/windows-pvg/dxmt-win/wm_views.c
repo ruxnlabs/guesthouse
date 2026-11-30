@@ -157,9 +157,15 @@ static obj_handle_t range_view(const struct object *t, uint32_t format, uint32_t
 }
 
 // The whole texture as it is: the texture again, with no object of its own.
-static obj_handle_t same_texture(obj_handle_t texture, const struct object *t, uint64_t *out_id)
+static obj_handle_t same_texture(obj_handle_t texture, struct object *t, uint64_t *out_id)
 {
-	obj_handle_t h = new_object(K_TEXTURE);
+	obj_handle_t h;
+
+	if (out_id && !t->u.texture.resource_id && !t->u.texture.view && !t->u.texture.surface) {
+		if (!wm_place(t->u.texture.number, WM_PLACE_LISTED, 0, &t->u.texture.resource_id))
+			pvg_log("FAILED: lazy placement of texture %u", t->u.texture.number);
+	}
+	h = new_object(K_TEXTURE);
 
 	if (!h)
 		return 0;

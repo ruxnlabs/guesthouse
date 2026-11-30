@@ -46,7 +46,7 @@
 #define MAX_DESCRIPTION		0x4000
 #define MAX_HEAD		16
 #define MAX_RESOURCES		7168
-#define MAX_BUFFERS		16
+#define MAX_BUFFERS		128
 
 // The serializer's operations that make an object, as a description's tail
 // holds them, and the delete operation that belongs to each.

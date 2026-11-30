@@ -105,6 +105,36 @@ err:
 	return status;
 }
 
+static void note_submit_stamp(RUXNWDDM_CLIENT *client, struct pvg_task *task,
+			      ULONG resource_count, const struct ruxnpvg_resource *resources,
+			      ULONG buffer_count, const struct ruxnpvg_command_buffer *buffers,
+			      ULONG64 stamp)
+{
+	ULONG i;
+
+	if (!stamp)
+		return;
+	for (i = 0; i < resource_count; i++) {
+		struct pvg_object *object = task_object(task, resources[i].id);
+
+		if (!object)
+			continue;
+		if (stamp > object->last_used_stamp)
+			object->last_used_stamp = stamp;
+		if (object->bo && stamp > object->bo->last_used_stamp)
+			object->bo->last_used_stamp = stamp;
+	}
+	for (i = 0; i < buffer_count; i++) {
+		struct pvg_bo *bo;
+
+		if (!buffers[i].handle || buffers[i].handle > client->bo_count)
+			continue;
+		bo = client->bos[buffers[i].handle - 1];
+		if (bo && stamp > bo->last_used_stamp)
+			bo->last_used_stamp = stamp;
+	}
+}
+
 NTSTATUS pvg_task_submit(RUXNWDDM_CLIENT *client, const struct ruxnpvg_submit *args,
 		       const struct ruxnpvg_resource *resources,
 		       const struct ruxnpvg_command_buffer *buffers)
@@ -128,6 +158,8 @@ NTSTATUS pvg_task_submit(RUXNWDDM_CLIENT *client, const struct ruxnpvg_submit *a
 					      words, &stamp);
 		ExFreePoolWithTag(payload, POOL_TAG_TEMP);
 		if (NT_SUCCESS(status)) {
+			note_submit_stamp(client, task, args->resource_count, resources,
+					  args->buffer_count, buffers, stamp);
 			ruxnwddm_unlock(&client->lock);
 			status = ruxnwddm_child_wait(pvg->adapter, child, gen, stamp, TASK_TIMEOUT_MS);
 			ruxnwddm_lock(&client->lock);
@@ -165,6 +197,10 @@ NTSTATUS pvg_task_queue(RUXNWDDM_CLIENT *client, const struct ruxnpvg_queue *arg
 		status = ruxnwddm_child_queue(pvg->adapter, task->child, RUXNPVG_CMD_TASK_EXEC,
 					      payload, words, &stamp);
 		ExFreePoolWithTag(payload, POOL_TAG_TEMP);
+		if (NT_SUCCESS(status)) {
+			note_submit_stamp(client, task, args->resource_count, resources,
+					  args->buffer_count, buffers, stamp);
+		}
 	} else {
 		status = ruxnwddm_ring_send(pvg->adapter, RUXNPVG_CMD_TASK_EXEC, payload, words,
 					    TASK_TIMEOUT_MS);

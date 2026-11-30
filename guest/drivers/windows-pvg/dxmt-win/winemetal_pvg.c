@@ -316,7 +316,7 @@ bool wm_open_device(void)
 bool create_object(uint32_t number, ULONG kind, const struct memory *m, ULONG flags, const void *tail,
 			  ULONG tail_size)
 {
-	static UCHAR in[sizeof(struct ruxnpvg_object_create) + PVG_WIRE_MOST_DESCRIPTION];
+	UCHAR in[sizeof(struct ruxnpvg_object_create) + PVG_WIRE_MOST_DESCRIPTION];
 	struct ruxnpvg_object_create *create = (void *)in;
 
 	if (tail_size > PVG_WIRE_MOST_DESCRIPTION)
@@ -345,7 +345,7 @@ bool create_object(uint32_t number, ULONG kind, const struct memory *m, ULONG fl
 // of one (kind 8), with no handle.
 bool wm_create_bare_object(uint32_t number, ULONG kind, ULONG handle, const void *tail, ULONG tail_size)
 {
-	static UCHAR in[sizeof(struct ruxnpvg_object_create) + PVG_WIRE_MOST_DESCRIPTION];
+	UCHAR in[sizeof(struct ruxnpvg_object_create) + PVG_WIRE_MOST_DESCRIPTION];
 	struct ruxnpvg_object_create *create = (void *)in;
 
 	if (tail_size > PVG_WIRE_MOST_DESCRIPTION)
@@ -388,13 +388,21 @@ unsigned free_number_count;
 uint32_t wm_take_number(void)
 {
 	uint32_t number;
+	bool retried = false;
 
+retry:
 	if (free_number_count) {
 		number = free_numbers[--free_number_count];
 		wm_broken_clear(number);
 		return number;
 	}
 	if (max_objects && next_number >= max_objects) {
+		if (!retried && !wm_on_retire_thread() &&
+		    (wm_in_flight_active() || wm_has_deferred_destroys())) {
+			wm_drain_in_flight();
+			retried = true;
+			goto retry;
+		}
 		pvg_log("FAILED: out of object numbers (%llu)", max_objects);
 		return 0;
 	}

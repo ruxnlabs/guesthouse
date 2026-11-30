@@ -61,7 +61,7 @@
 #define TASK_MOST_BYTES		(16ULL << 30)
 #define TASK_TABLES		((ULONG)(TASK_MOST_BYTES >> RUXNWDDM_PAGE_SHIFT) >> TASK_TABLE_SHIFT)
 ULONG64 pvg_task_bytes(void);
-#define TASK_FREE_PLACES	256	// places given back that a task keeps
+#define TASK_FREE_PLACES	2048	// places given back that a task keeps
 
 // Object numbers run from 1 to this less one. The device took lists of
 // 4,096 and 16,384 entries each over several pages (harness scenes
@@ -108,6 +108,7 @@ struct pvg_bo {
 	PVOID user;		// where it is mapped in the maker, or NULL
 	ULONG first_page;	// where it lies in the task, in device pages
 	ULONG objects;		// objects of the task that name it
+	ULONG64 last_used_stamp;
 };
 
 struct pvg_surface;
@@ -125,6 +126,7 @@ struct pvg_object {
 	USHORT format;
 	UCHAR type;		// its MTLTextureType, and its slices (six faces to a cube)
 	ULONG slices;
+	ULONG64 last_used_stamp;
 };
 
 struct pvg_task {

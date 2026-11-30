@@ -75,7 +75,7 @@ static bool lookup(void *context, obj_handle_t handle, struct pvgx_info *info)
 		info->kind = PVGX_BUFFER;
 		info->number = o->u.buffer.number;
 		info->offset = o->u.buffer.memory.offset;
-		info->fresh = o->u.buffer.fresh;
+		info->fresh = o->u.buffer.fresh != 0;
 		return true;
 	case K_TEXTURE:
 		info->kind = PVGX_TEXTURE;
@@ -147,29 +147,103 @@ static bool inline_bytes(void *context, const void *bytes, uint64_t length, uint
 	return true;
 }
 
+static bool exec_cb(struct command_buffer *cb, bool queue, uint64_t *stamp_out);
+static bool ensure_retire_thread(void);
+
 static void clear_fresh_buffers(const struct command_buffer *cb)
 {
 	unsigned i, j;
 
+	if (fresh_buffer_count == 0)
+		return;
 	// Buffers the command buffer reached are no longer fresh.
-	for (i = 1; i < object_count; i++) {
+	for (i = 1; i < object_count && fresh_buffer_count > 0; i++) {
 		if (objects[i].kind != K_BUFFER || !objects[i].u.buffer.fresh)
 			continue;
-		for (j = 0; j < cb->resources.count; j++)
-			if (cb->resources.ids[j] == objects[i].u.buffer.number)
-				objects[i].u.buffer.fresh = false;
+		for (j = 0; j < cb->resources.count; j++) {
+			if (cb->resources.ids[j] == objects[i].u.buffer.number) {
+				if (InterlockedExchange(&objects[i].u.buffer.fresh, 0) == 1)
+					InterlockedDecrement(&fresh_buffer_count);
+				break;
+			}
+		}
 	}
+}
+
+#define MOST_IN_FLIGHT 64
+
+struct in_flight_cb {
+	struct command_buffer *cb;
+	obj_handle_t handle;
+	uint64_t stamp;
+	struct memory flushed_mem;
+};
+
+static struct in_flight_cb in_flight[MOST_IN_FLIGHT];
+static unsigned in_flight_head, in_flight_count;
+static uint64_t last_submitted_stamp;
+static HANDLE retire_wake_event, retire_thread_handle;
+static DWORD retire_thread_id;
+
+bool wm_in_flight_active(void)
+{
+	return in_flight_count > 0;
+}
+
+uint64_t wm_last_submitted_stamp(void)
+{
+	return last_submitted_stamp;
+}
+
+bool wm_on_retire_thread(void)
+{
+	return retire_thread_id != 0 && GetCurrentThreadId() == retire_thread_id;
 }
 
 static void flush_pending(struct command_buffer *cb)
 {
 	if (cb->segments) {
 		wm_residency_apply(cb);
+		if (!cb->failed && wm_own_ring && ensure_retire_thread()) {
+			struct memory next_mem = {0};
+
+			if (command_memory_count)
+				next_mem = command_memory[--command_memory_count];
+			else
+				allocate(COMMAND_BYTES, WM_USE_COMMANDS, &next_mem);
+			if (next_mem.chunk) {
+				uint64_t stamp = 0;
+
+				while (in_flight_count == MOST_IN_FLIGHT)
+					SleepConditionVariableCS(&retire_cv, &lock, INFINITE);
+				if (exec_cb(cb, true, &stamp)) {
+					unsigned tail = (in_flight_head + in_flight_count) % MOST_IN_FLIGHT;
+
+					last_submitted_stamp = stamp;
+					in_flight[tail].cb = NULL;
+					in_flight[tail].handle = 0;
+					in_flight[tail].stamp = stamp;
+					in_flight[tail].flushed_mem = cb->memory;
+					in_flight_count++;
+					SetEvent(retire_wake_event);
+					clear_fresh_buffers(cb);
+					cb->memory = next_mem;
+					cb->segments = 0;
+					goto reset_wire;
+				}
+				if (command_memory_count < MOST_POOLED_COMMAND_MEMORY)
+					command_memory[command_memory_count++] = next_mem;
+				else
+					wm_give_back(&next_mem);
+				cb->failed = true;
+			}
+		}
 		if (!cb->failed && !submit(cb))
 			cb->failed = true;
 		clear_fresh_buffers(cb);
 		cb->segments = 0;
 	}
+reset_wire:
 	memset(&cb->resources, 0, sizeof(cb->resources));
 	pvg_wire_init(&cb->wire, address(&cb->memory), COMMAND_BYTES);
 	cb->inline_low = COMMAND_BYTES;
@@ -539,19 +613,6 @@ bool submit(struct command_buffer *cb)
 	return exec_cb(cb, false, NULL);
 }
 
-#define MOST_IN_FLIGHT 16
-
-struct in_flight_cb {
-	struct command_buffer *cb;
-	obj_handle_t handle;
-	uint64_t stamp;
-};
-
-static struct in_flight_cb in_flight[MOST_IN_FLIGHT];
-static unsigned in_flight_head, in_flight_count;
-static HANDLE retire_wake_event, retire_thread_handle;
-static DWORD retire_thread_id;
-
 static DWORD WINAPI retire_thread_proc(PVOID param)
 {
 	(void)param;
@@ -583,23 +644,31 @@ static DWORD WINAPI retire_thread_proc(PVOID param)
 		in_flight_head = (in_flight_head + 1) % MOST_IN_FLIGHT;
 		in_flight_count--;
 
-		item.cb->in_flight = false;
-		if (ok) {
-			item.cb->status = WMTCommandBufferStatusCompleted;
-		} else {
-			item.cb->status = WMTCommandBufferStatusError;
-			if (!wm_process_ending())
-				pvg_log("FAILED: async wait stamp %llu status 0x%08lx",
-					(unsigned long long)item.stamp, (unsigned long)wait_status);
+		if (item.cb) {
+			item.cb->in_flight = false;
+			if (ok) {
+				item.cb->status = WMTCommandBufferStatusCompleted;
+			} else {
+				item.cb->status = WMTCommandBufferStatusError;
+				if (!wm_process_ending())
+					pvg_log("FAILED: async wait stamp %llu status 0x%08lx",
+						(unsigned long long)item.stamp, (unsigned long)wait_status);
+			}
+			clear_fresh_buffers(item.cb);
+			give_back_command_memory(item.cb);
+			wm_let_go(item.cb);
+			for (i = 0; i < item.cb->signals; i++)
+				set_event_value(item.cb->signal_event[i], item.cb->signal_value[i]);
+			if (item.handle < object_count && objects[item.handle].kind == K_COMMAND_BUFFER &&
+			    --objects[item.handle].references == 0)
+				wm_destroy_object(item.handle);
+		} else if (item.flushed_mem.chunk) {
+			if (command_memory_count < MOST_POOLED_COMMAND_MEMORY)
+				command_memory[command_memory_count++] = item.flushed_mem;
+			else
+				wm_give_back(&item.flushed_mem);
 		}
-		clear_fresh_buffers(item.cb);
-		give_back_command_memory(item.cb);
-		wm_let_go(item.cb);
-		for (i = 0; i < item.cb->signals; i++)
-			set_event_value(item.cb->signal_event[i], item.cb->signal_value[i]);
-		if (item.handle < object_count && objects[item.handle].kind == K_COMMAND_BUFFER &&
-		    --objects[item.handle].references == 0)
-			wm_destroy_object(item.handle);
+		wm_retire_deferred(item.stamp);
 		WakeAllConditionVariable(&retire_cv);
 		LeaveCriticalSection(&lock);
 	}
@@ -624,6 +693,7 @@ void wm_drain_in_flight(void)
 		return;
 	while (in_flight_count > 0)
 		SleepConditionVariableCS(&retire_cv, &lock, INFINITE);
+	wm_retire_deferred(UINT64_MAX);
 }
 
 ULONG64 committed;
@@ -657,7 +727,7 @@ void MTLCommandBuffer_commit(obj_handle_t cmdbuf)
 			unsigned last = (in_flight_head + in_flight_count - 1) % MOST_IN_FLIGHT;
 			struct command_buffer *lcb = in_flight[last].cb;
 
-			if (cb->signals && lcb->signals + cb->signals <= MOST_SIGNALS) {
+			if (cb->signals && lcb && lcb->signals + cb->signals <= MOST_SIGNALS) {
 				for (i = 0; i < cb->signals; i++) {
 					lcb->signal_event[lcb->signals] = cb->signal_event[i];
 					lcb->signal_value[lcb->signals] = cb->signal_value[i];
@@ -681,12 +751,14 @@ void MTLCommandBuffer_commit(obj_handle_t cmdbuf)
 			if (!quiet_submits)
 				pvg_log("queued: %u segments, %u resources (stamp %llu)", cb->segments,
 					cb->resources.count, (unsigned long long)stamp);
+			last_submitted_stamp = stamp;
 			cb->status = WMTCommandBufferStatusCommitted;
 			cb->stamp = stamp;
 			cb->in_flight = true;
 			in_flight[tail].cb = cb;
 			in_flight[tail].handle = cmdbuf;
 			in_flight[tail].stamp = stamp;
+			in_flight[tail].flushed_mem.chunk = NULL;
 			in_flight_count++;
 			objects[cmdbuf].references++;
 			SetEvent(retire_wake_event);

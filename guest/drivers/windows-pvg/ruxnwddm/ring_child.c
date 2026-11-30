@@ -9,7 +9,7 @@
 #define CHILD_RECHECK_MS	20
 #define CHILD_SPACE_MS		15000
 #define CHILD_TICKS_PER_MS	10000LL
-#define CHILD_MAX_WORDS		14500
+#define CHILD_MAX_WORDS		15000
 
 static volatile ULONG *child_desc(RUXNWDDM_ADAPTER *a, ULONG id)
 {
@@ -275,12 +275,27 @@ NTSTATUS ruxnwddm_child_queue(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c, ULONG
 			break;
 		ruxnwddm_unlock(&c->lock);
 
+		{
+			ULONG spins;
+
+			for (spins = 0; spins < 40; spins++) {
+				KeStallExecutionProcessor(10);
+				if (!a->ring.on || !c->defined)
+					break;
+				read = child_desc(a, c->id)[1];
+				if ((c->written - read) + length <= RUXNWDDM_CHILD_BYTES)
+					break;
+			}
+			if (spins < 40)
+				continue;
+		}
+
 		if ((LONGLONG)KeQueryInterruptTime() >= deadline)
 			return STATUS_DEVICE_BUSY;
 		{
 			LARGE_INTEGER wait_slice;
 
-			wait_slice.QuadPart = -10 * CHILD_TICKS_PER_MS;
+			wait_slice.QuadPart = -1 * CHILD_TICKS_PER_MS;
 			KeWaitForSingleObject(&c->wake, Executive, KernelMode, FALSE, &wait_slice);
 		}
 	}

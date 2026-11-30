@@ -328,6 +328,7 @@ static NTSTATUS object_create(RUXNWDDM_CLIENT *client, const struct ruxnpvg_obje
 
 	object->kind = (UCHAR)args->kind;
 	object->delete_op = delete_op;
+	object->last_used_stamp = 0;
 	object->bytes = args->kind == RUXNPVG_OBJECT_BUFFER ? args->size : 0;
 	pvg_view_note_texture(object, tail, args->data_size);
 	object->slot = slot;
@@ -379,6 +380,23 @@ static void drain_child_if_busy(RUXNWDDM_CLIENT *client)
 	}
 }
 
+static void wait_for_stamp_if_needed(RUXNWDDM_CLIENT *client, ULONG64 stamp)
+{
+	struct pvg_task *task = client->task;
+	RUXNWDDM_CHILD_RING *child;
+	LONG64 completed;
+	LONG gen;
+
+	if (!stamp || !task || !task->child || !task->child->defined)
+		return;
+	child = task->child;
+	completed = InterlockedCompareExchange64(&child->completed_stamp, 0, 0);
+	if (completed < 0 || (ULONG64)completed < stamp) {
+		gen = child->generation;
+		ruxnwddm_child_wait(client->pvg->adapter, child, gen, stamp, TASK_TIMEOUT_MS);
+	}
+}
+
 static NTSTATUS bo_destroy(RUXNWDDM_CLIENT *client, const struct ruxnpvg_bo_destroy *args)
 {
 	struct pvg_task *task = client->task;
@@ -391,7 +409,7 @@ static NTSTATUS bo_destroy(RUXNWDDM_CLIENT *client, const struct ruxnpvg_bo_dest
 		return E_NOENT;
 	if (bo->objects)
 		return E_BUSY;
-	drain_child_if_busy(client);
+	wait_for_stamp_if_needed(client, bo->last_used_stamp);
 	unplaced = task_unplace(client->pvg, task, bo);
 	if (!unplaced) {
 		InterlockedIncrement64(&client->pvg->tasks.bos_not_unplaced);
@@ -419,7 +437,10 @@ static NTSTATUS object_destroy(RUXNWDDM_CLIENT *client, const struct ruxnpvg_obj
 	object = task_object(task, args->id);
 	if (!object)
 		return E_NOENT;
-	drain_child_if_busy(client);
+	if (kind_is_resource(object->kind))
+		wait_for_stamp_if_needed(client, object->last_used_stamp);
+	else
+		drain_child_if_busy(client);
 	// A texture over a surface goes by command 37 as any texture (scene
 	// surface-delete); its surface is let go of by object_release. A view
 	// goes by command 40 (delete_op).

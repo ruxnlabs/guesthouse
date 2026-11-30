@@ -21,8 +21,8 @@
 #define RING_COMMANDS_AT	0x1000
 #define RING_SPACE		(RING_BYTES - RING_COMMANDS_AT)
 #define COMMAND_HEADER		12
-// The longest payload the ring takes, in words: 3 header + 2*7168 resources + 4*16 buffers = 14403 < 14500.
-#define RING_MAX_WORDS		14500
+// The longest payload the ring takes, in words: 3 header + 2*7168 resources + 4*128 buffers = 14851 < 15000.
+#define RING_MAX_WORDS		15000
 #define PROTOCOL_VERSION	252
 #define CMD_NOP			30
 

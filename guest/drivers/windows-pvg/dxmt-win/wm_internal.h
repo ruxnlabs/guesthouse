@@ -34,7 +34,7 @@
 #define COMMAND_BYTES (64u * PAGE)      // a command buffer's room for its segments (1 MiB)
 #define MOST_SEGMENTS 16
 #define MOST_SIGNALS 16
-#define MOST_OBJECTS 20480
+#define MOST_OBJECTS 65536
 // Handles only the work of a frame takes (command buffers, encoders, pools,
 // strings): a resource or state is refused while fewer than this many are
 // left, so a draw never finds the table full (run rn83: the table filled
@@ -45,7 +45,7 @@
 // a task's 1 GiB holds about 251 chunks of 4 MiB and their tails, and the
 // kernel refuses the next cleanly (64 stopped memgrow at 256 MB, rn81).
 // 1024 for a task of up to 4 GiB (Parameters\TaskMiB, pvg.h).
-#define MOST_CHUNKS 1024
+#define MOST_CHUNKS 2048
 #define MOST_WAITS 64
 #define TASK_NUMBERS_KEPT 32768	// as many as a task has (the driver's TASK_MAX_OBJECTS)
 
@@ -158,7 +158,7 @@ struct object {
 		struct { char *text; } string;
 		struct { obj_handle_t first; uint64_t count; } array;
 		struct { obj_handle_t *held; unsigned count, room; obj_handle_t outer; } pool;
-		struct { struct memory memory; uint32_t number; bool fresh; obj_handle_t over; } buffer;
+		struct { struct memory memory; uint32_t number; LONG fresh; obj_handle_t over; } buffer;
 		struct {
 			struct memory memory;
 			uint32_t number;
@@ -203,7 +203,7 @@ struct object {
 };
 
 
-#define MOST_POOLED_COMMAND_MEMORY 32
+#define MOST_POOLED_COMMAND_MEMORY 64
 
 struct wait {
 	obj_handle_t event;
@@ -215,6 +215,13 @@ extern ULONG64 max_objects, max_resources, max_buffers, wm_task_bytes;
 extern bool wm_own_ring;
 extern CRITICAL_SECTION lock;
 extern CONDITION_VARIABLE retire_cv;
+extern volatile LONG fresh_buffer_count;
+bool wm_in_flight_active(void);
+uint64_t wm_last_submitted_stamp(void);
+bool wm_on_retire_thread(void);
+bool wm_defer_destroy(obj_handle_t h);
+void wm_retire_deferred(uint64_t up_to_stamp);
+bool wm_has_deferred_destroys(void);
 void wm_drain_in_flight(void);
 void wm_destroy_object(obj_handle_t h);
 bool wm_process_ending(void);	// the process is shutting down its DLLs
