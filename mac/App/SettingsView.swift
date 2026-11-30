@@ -86,7 +86,7 @@ struct GeneralSettings: View {
                 .pickerStyle(.segmented)
             }
             Section("Screen windows") {
-                LabeledContent("Give the keyboard back to the Mac with") {
+                LabeledContent("Give the keyboard back to the Mac by tapping") {
                     Text(ScreenView.releaseSymbols)
                         .padding(.horizontal, 12).padding(.vertical, 4)
                         .background(Color.primary.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))

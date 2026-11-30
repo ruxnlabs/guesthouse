@@ -36,6 +36,6 @@ nonisolated enum ScreenStatus {
 
     /// How to give the keyboard back and use full screen, as the screen window works.
     static var keysHelp: String {
-        String(localized: "Click the picture to type into the machine. Press Control and Option together (⌃⌥) to give the keyboard back to the Mac. Control-Command-F (⌃⌘F) enters and leaves full screen.")
+        String(localized: "Click the picture to type into the machine. Press and let go of Control and Option together (⌃⌥) to give the keyboard back to the Mac. Control-Command-F (⌃⌘F) enters and leaves full screen.")
     }
 }
