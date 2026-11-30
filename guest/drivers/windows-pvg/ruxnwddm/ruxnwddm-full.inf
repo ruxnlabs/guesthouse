@@ -14,7 +14,7 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ruxn%
 CatalogFile = ruxnwddm-full.cat
-DriverVer = 11/29/2026,0.3.98.0
+DriverVer = 11/29/2026,0.3.99.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -24,11 +24,14 @@ DefaultDestDir = 13
 1 = %DiskName%
 
 [SourceDisksFiles]
-ruxnwddm.sys  = 1
-ruxnumd.dll   = 1
-winemetal.dll = 1
-ruxndxgi.dll  = 1
-ruxnd3d11.dll = 1
+ruxnwddm.sys     = 1
+ruxnumd.dll      = 1
+winemetal.dll    = 1
+ruxndxgi.dll     = 1
+ruxnd3d11.dll    = 1
+ruxnvk.dll       = 1
+ruxnvk_icd.json  = 1
+ruxngl.dll       = 1
 
 [Manufacturer]
 %ruxn% = ruxn, NTarm64
@@ -53,12 +56,20 @@ ruxnumd.dll
 winemetal.dll
 ruxndxgi.dll
 ruxnd3d11.dll
+ruxnvk.dll
+ruxnvk_icd.json
+ruxngl.dll
 
 ; The user-mode drivers by Direct3D version: none for Direct3D 9 ("<>" is
 ; the graphics kernel's word for none), ruxnumd.dll for 10 and 11, none for
-; 12. Windows refuses to start a full driver without this value.
+; 12, ruxnvk_icd.json for the Vulkan loader, and ruxngl.dll for OpenGL ICD.
+; Windows refuses to start a full driver without UserModeDriverName.
 [ruxnwddm_UmdName]
 HKR,, UserModeDriverName, 0x00010000, "<>", %13%\ruxnumd.dll, %13%\ruxnumd.dll, "<>"
+HKR,, VulkanDriverName,   0x00010000, %13%\ruxnvk_icd.json
+HKR,, OpenGLDriverName,   0x00010000, %13%\ruxngl.dll
+HKR,, OpenGLFlags,        0x00010001, 0x00000003
+HKR,, OpenGLVersion,      0x00010001, 0x00001000
 
 ; The device has no interrupt pin, only MSI, so it opts in, with two
 ; messages as ruxnpvg asks.

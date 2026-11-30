@@ -1,0 +1,54 @@
+; SPIR-V
+; Version: 1.0
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %gl_VertexIndex %gl_Position %out_color
+               OpDecorate %gl_VertexIndex BuiltIn VertexIndex
+               OpDecorate %gl_Position BuiltIn Position
+               OpDecorate %out_color Location 0
+       %void = OpTypeVoid
+       %fn_v = OpTypeFunction %void
+        %int = OpTypeInt 32 1
+       %uint = OpTypeInt 32 0
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+     %uint_3 = OpConstant %uint 3
+   %arr_v4_3 = OpTypeArray %v4float %uint_3
+%ptr_func_arr = OpTypePointer Function %arr_v4_3
+ %ptr_in_int = OpTypePointer Input %int
+ %ptr_out_v4 = OpTypePointer Output %v4float
+%gl_VertexIndex = OpVariable %ptr_in_int Input
+%gl_Position = OpVariable %ptr_out_v4 Output
+  %out_color = OpVariable %ptr_out_v4 Output
+    %f_neg06 = OpConstant %float -0.6
+    %f_pos06 = OpConstant %float 0.6
+       %f_00 = OpConstant %float 0.0
+       %f_10 = OpConstant %float 1.0
+      %f_095 = OpConstant %float 0.95
+      %f_045 = OpConstant %float 0.45
+      %f_010 = OpConstant %float 0.10
+      %f_020 = OpConstant %float 0.20
+       %pos0 = OpConstantComposite %v4float %f_neg06 %f_pos06 %f_00 %f_10
+       %pos1 = OpConstantComposite %v4float %f_pos06 %f_pos06 %f_00 %f_10
+       %pos2 = OpConstantComposite %v4float %f_00 %f_neg06 %f_00 %f_10
+  %positions = OpConstantComposite %arr_v4_3 %pos0 %pos1 %pos2
+       %col0 = OpConstantComposite %v4float %f_10 %f_020 %f_010 %f_10
+       %col1 = OpConstantComposite %v4float %f_020 %f_095 %f_045 %f_10
+       %col2 = OpConstantComposite %v4float %f_010 %f_045 %f_10 %f_10
+     %colors = OpConstantComposite %arr_v4_3 %col0 %col1 %col2
+  %ptr_fn_v4 = OpTypePointer Function %v4float
+       %main = OpFunction %void None %fn_v
+      %entry = OpLabel
+    %pos_arr = OpVariable %ptr_func_arr Function
+    %col_arr = OpVariable %ptr_func_arr Function
+               OpStore %pos_arr %positions
+               OpStore %col_arr %colors
+        %idx = OpLoad %int %gl_VertexIndex
+    %pos_ptr = OpAccessChain %ptr_fn_v4 %pos_arr %idx
+        %pos = OpLoad %v4float %pos_ptr
+               OpStore %gl_Position %pos
+    %col_ptr = OpAccessChain %ptr_fn_v4 %col_arr %idx
+        %col = OpLoad %v4float %col_ptr
+               OpStore %out_color %col
+               OpReturn
+               OpFunctionEnd

@@ -13,8 +13,9 @@
 #
 # Usage: package.sh SIGNED_DIR OUT_DIR [VERSION]
 #   SIGNED_DIR  holds, signed by the release build: ruxnwddm.sys, ruxnwddm-full.inf,
-#               ruxnwddm-full.cat, ruxnumd.dll, winemetal.dll, ruxndxgi.dll, ruxnd3d11.dll, and
-#               the PUBLIC certificate ruxn-driver.cer. (install.ps1 comes from beside this script.)
+#               ruxnwddm-full.cat, ruxnumd.dll, winemetal.dll, ruxndxgi.dll, ruxnd3d11.dll,
+#               ruxnvk.dll, ruxnvk_icd.json, ruxngl.dll, and the PUBLIC certificate ruxn-driver.cer.
+#               (install.ps1 comes from beside this script.)
 #   OUT_DIR     is made, and gets the files as guesthouse-windows-driver-VERSION-NAME and the
 #               manifest guesthouse-windows-driver-latest.json, ready to be published flat at
 #               https://files.ruxn.com/p/guesthouse/ by whoever publishes releases.
@@ -26,11 +27,11 @@ signed=${1:?usage: package.sh SIGNED_DIR OUT_DIR [VERSION]}
 out=${2:?usage: package.sh SIGNED_DIR OUT_DIR [VERSION]}
 
 # What the installer needs, by the name each has in the package.
-names="install.ps1 ruxn-driver.cer ruxnwddm.sys ruxnwddm-full.inf ruxnwddm-full.cat ruxnumd.dll winemetal.dll ruxndxgi.dll ruxnd3d11.dll"
+names="install.ps1 ruxn-driver.cer ruxnwddm.sys ruxnwddm-full.inf ruxnwddm-full.cat ruxnumd.dll winemetal.dll ruxndxgi.dll ruxnd3d11.dll ruxnvk.dll ruxnvk_icd.json ruxngl.dll"
 
 # A package never carries a private key, whoever made it.
 for file in "$signed"/*; do
-	case $(basename "$file" | tr 'A-Z' 'a-z') in
+	case $(basename "$file" | tr '[:upper:]' '[:lower:]') in
 	*.pfx | *.p12 | *.pvk | *.key | *.snk)
 		echo "package.sh: $file looks like a private key. A package carries the public certificate only." >&2
 		exit 1
@@ -80,4 +81,4 @@ done
 printf ']}\n' >>"$manifest"
 # The "latest" file is the one a release replaces (files-publish.sh --replace); every other file
 # is published once and never changes, which is why each has the version in its name.
-echo "package.sh: wrote $manifest and $(echo $names | wc -w | tr -d ' ') files for $version in $out"
+echo "package.sh: wrote $manifest and $(printf '%s\n' "$names" | wc -w | tr -d ' ') files for $version in $out"
