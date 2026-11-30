@@ -220,6 +220,7 @@ struct ReportSheet: View {
         if let machineID, let machine = library.machines.first(where: { $0.id == machineID }) {
             request["machine"] = machine.agentID
             request["machine_running"] = library.status(of: machine).isAlive
+            if let version = library.driverStatus(machine).installed { request["driver_version"] = version }
         }
         let json = (try? JSONSerialization.data(withJSONObject: request)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         Task {

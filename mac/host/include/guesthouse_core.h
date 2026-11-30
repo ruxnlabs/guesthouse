@@ -71,6 +71,25 @@ char *guesthouse_driver_state(const char *id);
 /* Keeps the driver version machine `id` reported: {"ok": true} or {"error"}. */
 char *guesthouse_driver_record(const char *id, const char *version);
 
+/* What machine `id`'s page shows about its graphics driver after the install: {"installed",
+ * "published" (each a version or null), "offers": [{"action", "title", "enabled", "reason"}],
+ * "pending": null | {"action", "version", "stage": "waiting"|"restart"}, "message", "command"}.
+ * `running` is whether its process is or may be there; when it is not, a request whose result is
+ * in is ended and its stick taken off. */
+char *guesthouse_driver_update_status(const char *id, bool running);
+
+/* Asks for `action` ("install", "update" or "reinstall") on machine `id`: downloads and checks the
+ * newest package and attaches it on a stick to the next start. {"ok": true, "version"} or
+ * {"error"}. Downloads, so not on the main thread. */
+char *guesthouse_driver_update_ask(const char *id, const char *action, bool running);
+
+/* Takes machine `id`'s waiting request back: {"ok": true} or {"error"}. */
+char *guesthouse_driver_update_cancel(const char *id, bool running);
+
+/* Looks at the file site for the newest driver for machine `id`'s guest and keeps its version:
+ * {"version"} or {"error"}. Waits for the network, so not on the main thread. */
+char *guesthouse_driver_update_look(const char *id);
+
 /* Judges one check before a start or a new machine from facts the app read (memory against other
  * machines and what is free now, disk against what it can grow by, advice for a new machine).
  * `request` is JSON with "check" and its numbers; the answer is {"problem": null|{...}},

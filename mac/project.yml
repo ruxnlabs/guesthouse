@@ -117,6 +117,7 @@ targets:
       - App/ProblemText.swift
       - App/ReportText.swift
       - App/UpdateText.swift
+      - App/DriverStatus.swift
       - App/LocalNetwork.swift
       - App/PresenterPace.swift
       - App/Wording.swift
