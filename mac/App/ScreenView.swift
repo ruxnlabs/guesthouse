@@ -33,8 +33,8 @@ final class ScreenView: NSView {
     /// The preferences' stamp last seen (see the representable).
     fileprivate var stamp = Int.min
 
-    /// The keys pressed together that let the keyboard go.
-    static let releaseShortcut: NSEvent.ModifierFlags = [.control, .option]
+    /// Decides when a tap of Control and Option gives the keyboard back.
+    private var releaseChord = ReleaseChord()
     /// The same keys as they are written for a person.
     static let releaseSymbols = "⌃⌥"
 
@@ -315,6 +315,7 @@ final class ScreenView: NSView {
 
     override func keyDown(with event: NSEvent) {
         guard session.captured else { return super.keyDown(with: event) }
+        releaseChord.keyDown()
         if !event.isARepeat { session.input?.key(event.keyCode, down: true) }
     }
 
@@ -325,8 +326,9 @@ final class ScreenView: NSView {
 
     override func flagsChanged(with event: NSEvent) {
         guard session.captured else { return super.flagsChanged(with: event) }
-        let held = event.modifierFlags.intersection([.control, .option, .command, .shift])
-        if held == Self.releaseShortcut {
+        // Control and Option reach the guest while held; letting go of them as a tap ends here.
+        // releaseKeyboard lets go of everything the guest was told is held, those two included.
+        if releaseChord.modifiersChanged(event.modifierFlags) {
             releaseKeyboard()
             return
         }

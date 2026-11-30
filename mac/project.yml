@@ -119,6 +119,7 @@ targets:
       - App/UpdateText.swift
       - App/LocalNetwork.swift
       - App/PresenterPace.swift
+      - App/ReleaseChord.swift
       - App/Wording.swift
       - Shared/CodeRequirement.swift
     settings:

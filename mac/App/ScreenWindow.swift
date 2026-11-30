@@ -138,7 +138,7 @@ private struct ScreenToolbar: ToolbarContent {
     var body: some ToolbarContent {
         ToolbarItem {
             if session.captured {
-                Text("Keyboard is in \(MachineFormat.systemName(machine.kind)) · \(ScreenView.releaseSymbols) gives it back")
+                Text("Keyboard is in \(MachineFormat.systemName(machine.kind)) · tap \(ScreenView.releaseSymbols) to give it back")
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 3)
