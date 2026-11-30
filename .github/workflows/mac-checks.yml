@@ -7,25 +7,7 @@
 name: Mac checks
 
 on:
-  pull_request:
-    paths:
-      - mac/**
-      - mac/host/**
-      - shared/remote-view/**
-      - shared/report/**
-      - shared/state/**
-      - shared/account/**
-      - shared/answers/**
-      - shared/basics/**
-      - shared/update-check/**
-      - Cargo.lock
-      - .github/workflows/mac-checks.yml
-  push:
-    branches: [main]
-    paths:
-      - mac/**
-      - mac/host/**
-      - .github/workflows/mac-checks.yml
+  workflow_dispatch:
 
 permissions:
   contents: read

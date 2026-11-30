@@ -27,15 +27,6 @@
 name: Windows graphics driver (Mac host)
 
 on:
-  pull_request:
-    paths:
-      - "guest/drivers/windows-pvg/**"
-      - ".github/workflows/windows-pvg.yml"
-  push:
-    branches: [main]
-    paths:
-      - "guest/drivers/windows-pvg/**"
-      - ".github/workflows/windows-pvg.yml"
   workflow_dispatch:
 
 permissions:

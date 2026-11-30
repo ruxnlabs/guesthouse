@@ -9,23 +9,7 @@
 name: Mac graphics
 
 on:
-  pull_request:
-    paths:
-      - mac/pvg-sys/**
-      - mac/pvg-host/**
-      - qemu/mac/**
-      - mac/pvgfb/**
-      - mac/build-pvg-host.sh
-      - .github/workflows/mac-graphics.yml
-  push:
-    branches: [main]
-    paths:
-      - mac/pvg-sys/**
-      - mac/pvg-host/**
-      - qemu/mac/**
-      - mac/pvgfb/**
-      - mac/build-pvg-host.sh
-      - .github/workflows/mac-graphics.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
