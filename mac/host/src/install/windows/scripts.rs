@@ -81,6 +81,13 @@ pub(super) fn first_logon_command() -> String {
     )
 }
 
+/// Keeps the display from turning off. A virtual machine's display saves nothing by it, and a
+/// press of the power button while it is off is spent waking it, so the app's Shut Down did not
+/// shut Windows down (measured on Windows 11 ARM). The same as `guest/windows/setup.ps1` sets.
+const DISPLAY_STAYS_ON: &str = "\
+powercfg /change monitor-timeout-ac 0
+powercfg /change monitor-timeout-dc 0";
+
 /// What the first logon runs: report system installed, trust the driver certificate, run the
 /// package's `install.ps1`, check the driver is in Windows' driver store, queue `FIRST_START_FILE`
 /// in `RunOnce`, and reboot. Test signing is turned on in the answer file's `specialize` pass, one
@@ -92,6 +99,7 @@ pub fn first_logon_script() -> String {
 $d = [string](Get-Volume -FileSystemLabel {label}).DriveLetter
 if (-not $d) {{ Say '' '{failed} 0xstick'; exit 1 }}
 Say $d '{installed}'
+{display_stays_on}
 certutil -addstore -f Root ("{{0}}:\{cer}" -f $d)
 certutil -addstore -f TrustedPublisher ("{{0}}:\{cer}" -f $d)
 bcdedit /set testsigning on
@@ -116,6 +124,7 @@ Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce'
 shutdown /r /t 5
 "#,
         say = say_helper(),
+        display_stays_on = DISPLAY_STAYS_ON,
         label = STICK_LABEL,
         cer = driver::CERTIFICATE,
         script = driver::SCRIPT,

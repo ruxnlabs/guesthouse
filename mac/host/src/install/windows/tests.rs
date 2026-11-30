@@ -220,3 +220,11 @@ fn the_first_logon_command_fits_in_what_windows_takes_and_avoids_char_plus_strin
     assert!(script.contains("bcdedit /set testsigning on") && script.contains(marker::DRIVER_INSTALLED));
     assert!(script.contains("netkvm.inf") && script.contains("pnputil /add-driver"));
 }
+
+#[test]
+fn the_first_logon_keeps_the_display_on_so_a_power_button_press_is_not_spent_waking_it() {
+    let script = first_logon_script();
+    assert!(script.contains("powercfg /change monitor-timeout-ac 0"));
+    assert!(script.contains("powercfg /change monitor-timeout-dc 0"));
+    assert!(script.find("monitor-timeout").unwrap() < script.find("bcdedit").unwrap());
+}

@@ -6,6 +6,7 @@
 //!
 //! - `failstart`: prints a line to standard error and exits 1 before opening anything
 //! - `stubborn`: ignores `system_powerdown`; `quit` still ends it
+//! - `wakesfirst`: ignores the first `system_powerdown` (a guest whose display was off) and obeys the next
 //! - `deaf`: ignores both, so only SIGTERM ends it
 //! - `selfexit`: exits 0 after two seconds, as Windows shutting itself down would
 //! - `crash`: exits 3 after two seconds
@@ -14,7 +15,8 @@
 //! device does to the graphics process, and holds the connection until it exits; with no
 //! process there it fails as QEMU does. `-device help` lists `pvg-fwd`.
 //!
-//! It writes the arguments it was given, one a line, to `fake-qemu.args` in its folder.
+//! It writes the arguments it was given, one a line, to `fake-qemu.args` in its folder, and a line
+//! for every `system_powerdown` to `fake-qemu.presses`.
 #![allow(clippy::disallowed_methods)] // a stand-in for trying the agent, reading its own sockets
 
 #[path = "../fake_parent/mod.rs"]
@@ -23,6 +25,7 @@ mod fake_parent;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::exit;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -33,7 +36,11 @@ const OK: &str = "{\"return\": {}}\n";
 struct Quirks {
     stubborn: bool,
     deaf: bool,
+    first_press_ignored: bool,
 }
+
+/// How many times `system_powerdown` has been asked, over all connections.
+static PRESSES: AtomicUsize = AtomicUsize::new(0);
 
 pub fn main() {
     fake_parent::end_with_parent();
@@ -55,7 +62,7 @@ pub fn main() {
         eprintln!("a second line the agent must not use");
         exit(1);
     }
-    let quirks = Quirks { stubborn: has("stubborn") || has("deaf"), deaf: has("deaf") };
+    let quirks = Quirks { stubborn: has("stubborn") || has("deaf"), deaf: has("deaf"), first_press_ignored: has("wakesfirst") };
     // The graphics process, if the machine is on the guarded path. The connection is held for
     // as long as this process lives, which is how the process knows when QEMU is gone.
     let forwarded: Vec<UnixStream> = args
@@ -101,7 +108,15 @@ fn answer(stream: UnixStream, quirks: Quirks) {
     let _ = writeln!(output, "{GREETING}");
     for line in BufReader::new(stream).lines().map_while(Result::ok) {
         let _ = output.write_all(OK.as_bytes());
-        if line.contains("system_powerdown") && !quirks.stubborn {
+        let press = line.contains("system_powerdown").then(|| PRESSES.fetch_add(1, Ordering::SeqCst));
+        if press.is_some() {
+            // One line a press, for a test to count.
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open("fake-qemu.presses") {
+                let _ = writeln!(file, "system_powerdown");
+            }
+        }
+        let ignored = quirks.stubborn || (quirks.first_press_ignored && press == Some(0));
+        if press.is_some() && !ignored {
             thread::sleep(Duration::from_millis(500));
             exit(0);
         }

@@ -40,6 +40,11 @@ const POLL: Duration = Duration::from_millis(200);
 /// How often a QEMU the agent did not start itself is looked at.
 const ADOPTED_POLL: Duration = Duration::from_millis(500);
 /// How long after `quit` QEMU has to go before it is sent SIGTERM, and then how long after.
+/// How long a guest has to react to the power button press before it is pressed once more. The
+/// first press may only have woken a guest whose display was off (measured on Windows 11 ARM:
+/// Windows woke the display and carried on, and the next press shut it down in about 4 s). A
+/// press during a shutdown already under way is ignored by Windows, so the second one does no harm.
+const SECOND_PRESS_AFTER: Duration = Duration::from_secs(5);
 const QUIT_WAIT: Duration = Duration::from_secs(3);
 const TERM_WAIT: Duration = Duration::from_secs(5);
 /// A reason is one line; longer ones are cut.
@@ -75,6 +80,8 @@ pub struct Config {
     pub signed: bool,
     /// How long a guest has to power off before Force Off is offered.
     pub shutdown_timeout: Duration,
+    /// How long after the power button press a guest that is still running gets the one more.
+    pub second_press_after: Duration,
     /// How long QEMU has to open its control socket.
     pub start_timeout: Duration,
 }
@@ -105,6 +112,7 @@ impl Config {
             pvg_host: programs.pvg_host,
             signed,
             shutdown_timeout: millis("GUESTHOUSE_SHUTDOWN_TIMEOUT_MS", 60_000),
+            second_press_after: SECOND_PRESS_AFTER,
             start_timeout: millis("GUESTHOUSE_START_TIMEOUT_MS", 30_000),
         })
     }
@@ -403,7 +411,17 @@ impl Agent {
             self.stall(id, ticket);
             return;
         }
-        if !self.wait_while(id, ticket, self.shared.config.shutdown_timeout) {
+        let config = &self.shared.config;
+        if self.wait_while(id, ticket, config.second_press_after) {
+            return;
+        }
+        // Exactly one more press, not a loop. It is sent only if this shutdown is still the one
+        // the user asked for, and its failure is not worth more than the wait that follows.
+        if let Err(error) = control::talk(&socket, Some("system_powerdown")) {
+            eprintln!("guesthouse-agent: {id}: second system_powerdown: {error}");
+        }
+        let left = config.shutdown_timeout.saturating_sub(config.second_press_after);
+        if !self.wait_while(id, ticket, left) {
             self.stall(id, ticket);
         }
     }

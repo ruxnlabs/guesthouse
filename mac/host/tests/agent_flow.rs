@@ -60,7 +60,8 @@ impl Support {
             pvg_host: None,
             install: Default::default(),
             signed: false,
-            shutdown_timeout: Duration::from_millis(1500),
+            shutdown_timeout: Duration::from_millis(2500),
+            second_press_after: Duration::from_millis(1000),
             start_timeout: Duration::from_secs(10),
         }
     }
@@ -227,6 +228,41 @@ fn a_guest_that_ignores_the_power_button_stalls_and_force_off_ends_it() {
     expect(&events, "slow", "stopping_stalled");
     assert!(op(&agent, "force_off", "slow").ok);
     expect(&events, "slow", "off");
+}
+
+/// How many times the fake QEMU of machine `id` was asked to power down.
+fn presses(support: &Support, id: &str) -> usize {
+    let file = support.run_folder(id).join("fake-qemu.presses");
+    fs::read_to_string(file).map(|text| text.lines().count()).unwrap_or(0)
+}
+
+#[test]
+fn a_guest_that_stops_on_the_first_press_gets_no_second_one() {
+    let support = Support::new();
+    support.machine("prompt", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "prompt").ok);
+    expect(&events, "prompt", "running");
+    assert!(op(&agent, "shutdown", "prompt").ok);
+    expect(&events, "prompt", "stopping");
+    expect(&events, "prompt", "off");
+    assert_eq!(presses(&support, "prompt"), 1);
+}
+
+#[test]
+fn a_guest_that_ignores_the_first_press_is_pressed_once_more_and_never_stalls() {
+    let support = Support::new();
+    support.machine("asleep", "wakesfirst");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "asleep").ok);
+    expect(&events, "asleep", "running");
+    assert!(op(&agent, "shutdown", "asleep").ok);
+    expect(&events, "asleep", "stopping");
+    // The next state announced is off: a stalled one would be announced first.
+    expect(&events, "asleep", "off");
+    assert_eq!(presses(&support, "asleep"), 2);
 }
 
 #[test]

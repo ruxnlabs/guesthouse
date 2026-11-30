@@ -41,7 +41,7 @@ nonisolated struct MachineStatus: Equatable {
         case "running":
             String(localized: "\(name) is running.")
         case "stopping_stalled":
-            String(localized: "\(name) is taking a long time to shut down. If it is stuck, Force Off ends it at once, and anything not saved in it is lost.")
+            String(localized: "\(name) is taking a long time to shut down. You can shut it down from inside the system, for example from the Start menu, or Force Off ends it at once and anything not saved in it is lost.")
         case "stopping":
             String(localized: "\(name) is shutting down. Windows is closing its programs.")
         case "failed":
