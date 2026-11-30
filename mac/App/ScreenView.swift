@@ -318,7 +318,17 @@ final class ScreenView: NSView {
     override func scrollWheel(with event: NSEvent) {
         guard session.captured else { return super.scrollWheel(with: event) }
         session.input?.scroll(
-            dx: event.scrollingDeltaX, dy: event.scrollingDeltaY, precise: event.hasPreciseScrollingDeltas)
+            dx: event.scrollingDeltaX, dy: event.scrollingDeltaY, precise: event.hasPreciseScrollingDeltas,
+            gesture: Self.scrollGesture(of: event))
+    }
+
+    /// Where `event` falls in a trackpad scroll: 1 as the fingers come down, 2 as the gesture
+    /// or its momentum ends, 0 between. A mouse wheel has no phases and is always 0.
+    private static func scrollGesture(of event: NSEvent) -> UInt32 {
+        if event.phase.contains(.began) || event.phase.contains(.mayBegin) { return 1 }
+        let over: NSEvent.Phase = [.ended, .cancelled]
+        if !event.phase.isDisjoint(with: over) || !event.momentumPhase.isDisjoint(with: over) { return 2 }
+        return 0
     }
 
     // MARK: Keys

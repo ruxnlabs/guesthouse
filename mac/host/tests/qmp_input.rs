@@ -85,9 +85,9 @@ fn scripted_input_reaches_qmp_and_held_keys_are_let_go_on_close() {
         guesthouse_input_key(input, 0x00, false);
         guesthouse_input_modifier(input, 0x38, false);
         // A mouse wheel notch up, then a trackpad scroll down that makes one step.
-        guesthouse_input_scroll(input, 0.0, 1.0, false);
-        guesthouse_input_scroll(input, 0.0, -25.0, true);
-        guesthouse_input_scroll(input, 0.0, -25.0, true);
+        guesthouse_input_scroll(input, 0.0, 1.0, false, 0);
+        guesthouse_input_scroll(input, 0.0, -25.0, true, 0);
+        guesthouse_input_scroll(input, 0.0, -25.0, true, 0);
         // Command (the Windows key), Fn (no name), F12.
         guesthouse_input_modifier(input, 0x37, true);
         guesthouse_input_modifier(input, 0x3F, true);
