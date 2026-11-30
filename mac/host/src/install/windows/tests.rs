@@ -220,3 +220,17 @@ fn the_first_logon_command_fits_in_what_windows_takes_and_avoids_char_plus_strin
     assert!(script.contains("bcdedit /set testsigning on") && script.contains(marker::DRIVER_INSTALLED));
     assert!(script.contains("netkvm.inf") && script.contains("pnputil /add-driver"));
 }
+
+#[test]
+fn the_first_logon_registers_the_start_time_task_before_the_driver_and_the_first_start_says_its_version() {
+    use crate::driver_update::{report, windows_task};
+    let logon = first_logon_script();
+    let register = logon
+        .find(&format!(r#"-File ("{{0}}:\{}" -f $d) -Register"#, windows_task::START_TASK_FILE))
+        .expect("the task is registered from the stick");
+    assert!(register < logon.find("install.ps1").unwrap(), "a failed driver still leaves the task");
+    let start = first_start_script();
+    assert!(start.contains("function Get-GuesthouseDriverVersion"));
+    let version = start.find(&format!("'{} '", report::version_line_start())).unwrap();
+    assert!(version < start.find(marker::FIRST_START).unwrap(), "said before the install stops listening");
+}

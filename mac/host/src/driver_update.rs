@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Install, Update and Reinstall Driver for a machine that is already installed.
+//!
+//! The Mac host has no agent in the guest and no network door into it, so a driver goes in the way
+//! the install put the first one in: on a stick. When the person asks, the newest published package
+//! is fetched and checked exactly as the install fetches it (`driver::fetch_package_of`: a manifest
+//! signed by a release key, every file against its SHA-256, safe names, no private key), put on a
+//! stick with a list of what to run (`carrier`), and the stick is attached to the machine's next
+//! start. In the guest a start-time task finds the stick and does it:
+//!
+//! - **Windows**: a scheduled task (`windows_task`), registered at the first logon of an install
+//!   from this version. A machine installed before it needs the person to run `ONE_TIME_COMMAND`
+//!   once, and the page says so instead of pretending.
+//! - **Linux**: the driver's service every install from the Mac has (`ubuntu::DRIVER_RUNNER`).
+//!   One installed before this version puts in any newer version, but not the same one again.
+//!
+//! The guest reports on the channel the install already reads, the stick's `GHSTAT.TXT` on Windows
+//! and the serial port on Linux, and only a version and a result code are taken from it
+//! (`report`). When the machine is off with a final result, the stick comes off (`request`).
+
+pub mod carrier;
+pub mod offer;
+pub mod report;
+pub mod request;
+pub mod windows_task;
+
+use crate::driver_version;
+use crate::install::driver::{self, LINUX, LINUX_DEBIAN, LINUX_FEDORA, Package, WINDOWS};
+use crate::install::fetch::Transport;
+use crate::install::plan::{Guest, Step};
+use crate::install::state::{self, Phase, StepStatus};
+use guesthouse_update_check::newer;
+use offer::{Action, Facts};
+use request::{Pending, Stage};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// The newest published version, as the last look at the file site found it, kept beside the
+/// packages so the page can offer Update without asking the site each time.
+const PUBLISHED_FILE: &str = "published-version.txt";
+
+/// A machine, by its folders.
+pub struct Machine<'a> {
+    /// Guesthouse's support folder, which holds `Downloads`.
+    pub support: &'a Path,
+    pub folder: &'a Path,
+    /// Its run folder, which holds the last start's `serial.log`.
+    pub run_folder: &'a Path,
+}
+
+/// The package a guest's driver comes in.
+pub fn package_of(guest: Guest) -> &'static Package {
+    match guest {
+        Guest::Windows => &WINDOWS,
+        Guest::Ubuntu => &LINUX,
+        Guest::Debian => &LINUX_DEBIAN,
+        Guest::Fedora => &LINUX_FEDORA,
+    }
+}
+
+fn downloads(support: &Path) -> PathBuf {
+    support.join("Downloads")
+}
+
+/// The newest version known to be published for `guest`: the last look at the site's, or the
+/// newest package kept, whichever is newer.
+pub fn published_version(support: &Path, guest: Guest) -> Option<String> {
+    let package = package_of(guest);
+    let kept = driver::kept_package_of(package, &downloads(support))
+        .and_then(|folder| fs::read_to_string(folder.join(package.manifest)).ok())
+        .and_then(|text| driver::Manifest::parse_for(package, &text).ok())
+        .map(|manifest| manifest.version);
+    let looked = fs::read_to_string(downloads(support).join(package.folder).join(PUBLISHED_FILE))
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|version| guesthouse_update_check::is_version(version));
+    match (kept, looked) {
+        (Some(kept), Some(looked)) => Some(if newer(&looked, &kept) { looked } else { kept }),
+        (kept, looked) => kept.or(looked),
+    }
+}
+
+/// Asks the file site for `guest`'s manifest, takes it only when a release key signed it, and keeps
+/// its version. Downloads nothing else.
+pub fn look_for_published(support: &Path, guest: Guest, transport: &mut dyn Transport) -> Result<String, String> {
+    let package = package_of(guest);
+    let text = transport.text(&format!("{}{}", package.base, package.manifest)).map_err(|e| e.message)?;
+    let manifest = driver::Manifest::parse_signed(package, &text, &transport.release_keys())?;
+    keep_published(support, package, &manifest.version);
+    Ok(manifest.version)
+}
+
+fn keep_published(support: &Path, package: &Package, version: &str) {
+    let folder = downloads(support).join(package.folder);
+    let _ = fs::create_dir_all(&folder);
+    let _ = fs::write(folder.join(PUBLISHED_FILE), format!("{version}\n"));
+}
+
+/// What an install's last start reported, kept for the page: the driver's version and the
+/// start-time task. Called by the install's first start with all the guest said.
+pub fn note_install(machine: &Path, said: &str) {
+    request::keep_heard(machine, &report::parse(said, false));
+}
+
+/// The facts the rules look at, from the machine's folder. A request on its way is settled first
+/// when the machine is off.
+fn facts_of<'a>(m: &Machine, running: bool, installed: Option<&'a str>, published: Option<&'a str>) -> Facts<'a> {
+    let info = state::load(m.folder);
+    let driver_step = info.as_ref().and_then(|i| i.steps.iter().find(|s| s.step == Step::InstallDriver));
+    Facts {
+        guest: info.as_ref().map(|i| i.guest),
+        install_finished: info.as_ref().is_some_and(|i| i.state == Phase::Done),
+        install_put_driver_in: driver_step.map(|s| s.status == StepStatus::Done),
+        running,
+        pending: request::pending(m.folder).is_some(),
+        installed,
+        published,
+        start_task: request::start_task(m.folder).is_some(),
+    }
+}
+
+/// Asks for `action`: fetches and checks the newest package, makes the stick and attaches it to
+/// the next start. Refused unless the page would offer it now. Takes a while: off the main thread.
+pub fn ask(
+    m: &Machine,
+    action: Action,
+    running: bool,
+    transport: &mut dyn Transport,
+    now_seconds: u64,
+    make_stick: &mut request::MakeStick,
+) -> Result<Pending, String> {
+    let installed = driver_version::reported_version(m.folder);
+    let guest = state::load(m.folder).map(|info| info.guest);
+    let published = guest.and_then(|guest| published_version(m.support, guest));
+    let facts = facts_of(m, running, installed.as_deref(), published.as_deref());
+    let offered = offer::offers(&facts).into_iter().find(|o| o.action == action);
+    match (guest, offered) {
+        (Some(guest), Some(offer)) if offer.off_because.is_none() => {
+            let package = package_of(guest);
+            let folder = driver::fetch_package_of(package, transport, &downloads(m.support))
+                .map_err(|e| format!("The driver could not be downloaded: {}", e.message))?;
+            let pending =
+                request::prepare(m.folder, guest, package, &folder, action, now_seconds, make_stick)?;
+            keep_published(m.support, package, &pending.version);
+            Ok(pending)
+        }
+        (_, Some(offer)) => Err(offer.off_because.unwrap_or(offer::NOT_INSTALLED_HERE).to_owned()),
+        (_, None) => Err(format!("{} is not offered for this machine now.", action.title())),
+    }
+}
+
+/// Takes a waiting request back while the machine is off: the stick comes off.
+pub fn cancel(m: &Machine, running: bool) -> Result<(), String> {
+    if running {
+        return Err(offer::RUNNING.to_owned());
+    }
+    request::take_off_stick(m.folder)
+}
+
+/// Everything the page shows about the driver, as JSON: the version in place (or null, shown as
+/// not reported), the buttons with the reason one is off, a request on its way, how the last one
+/// went, and the one-time command when the machine needs it.
+pub fn status(m: &Machine, running: bool) -> Value {
+    let guest = state::load(m.folder).map(|info| info.guest);
+    let mut stage = None;
+    if let (Some(guest), Some(pending)) = (guest, request::pending(m.folder)) {
+        let said = request::guest_said(guest, m.folder, m.run_folder, &pending);
+        stage = Some((request::settle(m.folder, guest, &pending, &said, running), pending));
+    }
+    let installed = driver_version::reported_version(m.folder);
+    let published = guest.and_then(|guest| published_version(m.support, guest));
+    let facts = facts_of(m, running, installed.as_deref(), published.as_deref());
+    let offers: Vec<Value> = offer::offers(&facts)
+        .into_iter()
+        .map(|o| {
+            json!({"action": o.action.name(), "title": o.action.title(), "enabled": o.off_because.is_none(),
+                   "reason": o.off_because})
+        })
+        .collect();
+    let title = guest.map_or("the guest", Guest::title);
+    let needs_command = offer::needs_one_time_command(&facts);
+    let (pending, message) = match &stage {
+        Some((Stage::Ended(last), _)) => (Value::Null, Some(words::ended(last, title))),
+        Some((Stage::NeedsRestart, pending)) => {
+            (pending_json(pending, "restart"), Some(words::needs_restart(&pending.version)))
+        }
+        Some((Stage::Waiting, pending)) if needs_command => {
+            (pending_json(pending, "waiting"), Some(words::run_command_now(&pending.version)))
+        }
+        Some((Stage::Waiting, pending)) => {
+            (pending_json(pending, "waiting"), Some(words::waiting(&pending.version, title, running)))
+        }
+        None => {
+            let ended = request::last(m.folder).map(|last| words::ended(&last, title));
+            (Value::Null, ended.or_else(|| needs_command.then(|| words::OLDER_WINDOWS.to_owned())))
+        }
+    };
+    let waiting_for_command = needs_command && matches!(stage, Some((Stage::Waiting, _)));
+    json!({
+        "installed": installed,
+        "published": published,
+        "offers": offers,
+        "pending": pending,
+        "message": message,
+        "command": waiting_for_command.then_some(windows_task::ONE_TIME_COMMAND),
+    })
+}
+
+fn pending_json(pending: &Pending, stage: &str) -> Value {
+    json!({"action": pending.action.name(), "version": pending.version, "stage": stage})
+}
+
+/// The page's sentences, here so the tests hold them.
+pub mod words {
+    use super::request::Last;
+
+    pub const OLDER_WINDOWS: &str = "This machine was installed before driver updates were possible. \
+        When you choose a button below, Guesthouse shows one command to run once inside Windows.";
+
+    pub fn run_command_now(version: &str) -> String {
+        format!(
+            "This machine was installed before driver updates were possible. Start it, open PowerShell \
+             in Windows with Run as Administrator, and run this once. It puts driver {version} in now \
+             and restarts Windows; later drivers go in by themselves at a start."
+        )
+    }
+
+    pub fn waiting(version: &str, title: &str, running: bool) -> String {
+        // A request is only made while the machine is off, so a running one started with the stick.
+        if running {
+            format!("Driver {version} is going in during this start. {title} restarts once by itself to finish.")
+        } else {
+            format!("Driver {version} goes in at the machine's next start. {title} restarts once by itself to finish.")
+        }
+    }
+
+    pub fn needs_restart(version: &str) -> String {
+        format!("Driver {version} is in and takes effect after a restart.")
+    }
+
+    pub fn ended(last: &Last, title: &str) -> String {
+        let version = &last.version;
+        if last.installed {
+            return format!("Driver {version} went in.");
+        }
+        let code = last.code.as_deref().unwrap_or("no code");
+        match &last.still {
+            Some(still) => format!(
+                "Driver {version} did not go in ({code}). The driver that was there, {still}, is still in place."
+            ),
+            None => format!("Driver {version} did not go in ({code}). {title} did not say which driver it has now."),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

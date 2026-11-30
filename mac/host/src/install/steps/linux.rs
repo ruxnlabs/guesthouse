@@ -250,8 +250,12 @@ impl RealSteps<'_> {
                 self.control.start(&self.setup.id).map_err(StepError::new)?;
             }
             let heard = self.wait_for(FIRST_START_MAX_MS, FIRST_START_MAX_MS, 0, progress, |text| {
-                text.contains(marker::FIRST_START).then_some(Ok(()))
+                text.contains(marker::FIRST_START).then(|| Ok(text.to_owned()))
             })?;
+            // Its driver's version and its start-time service, as it reported them.
+            if let Some(said) = &heard {
+                crate::driver_update::note_install(&self.folder(), said);
+            }
             return Ok(if heard.is_some() { Ended::Done } else { Ended::Stopped });
         }
         self.control.start(&self.setup.id).map_err(StepError::new)?;

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 ///
 /// # Safety
 /// `text` is null or points to a nul-terminated string.
-unsafe fn text<'a>(text: *const c_char) -> Option<&'a str> {
+pub(crate) unsafe fn text<'a>(text: *const c_char) -> Option<&'a str> {
     if text.is_null() {
         return None;
     }

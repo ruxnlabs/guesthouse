@@ -182,6 +182,7 @@ fn windows_is_installed_from_a_chosen_file_with_our_answers_and_the_driver_on_a_
     let mut wanted: Vec<&str> = driver::REQUIRED.to_vec();
     wanted.push(windows::FIRST_LOGON_FILE);
     wanted.push(windows::FIRST_START_FILE);
+    wanted.push(crate::driver_update::windows_task::START_TASK_FILE);
     wanted.push(windows::STATUS_FILE);
     wanted.sort();
     assert_eq!(files, wanted);
@@ -416,6 +417,7 @@ fn without_a_lab_folder_windows_fetches_the_published_package_and_puts_it_on_the
     let mut wanted: Vec<&str> = driver::REQUIRED.to_vec();
     wanted.push(windows::FIRST_LOGON_FILE);
     wanted.push(windows::FIRST_START_FILE);
+    wanted.push(crate::driver_update::windows_task::START_TASK_FILE);
     wanted.push(windows::STATUS_FILE);
     wanted.sort();
     assert_eq!(files, wanted);
