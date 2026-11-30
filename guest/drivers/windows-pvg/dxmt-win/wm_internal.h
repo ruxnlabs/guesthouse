@@ -47,7 +47,7 @@
 // 1024 for a task of up to 4 GiB (Parameters\TaskMiB, pvg.h).
 #define MOST_CHUNKS 1024
 #define MOST_WAITS 64
-#define TASK_NUMBERS_KEPT 16384	// as many as a task has (the driver's TASK_MAX_OBJECTS)
+#define TASK_NUMBERS_KEPT 32768	// as many as a task has (the driver's TASK_MAX_OBJECTS)
 
 
 #define CALLED()                                         \
@@ -85,6 +85,8 @@ enum kind {
 	K_LISTENER,
 	K_PLACEHOLDER,
 	K_SHADER,
+	K_HEAP,
+	K_RESIDENCY_SET,
 	K_OTHER,
 };
 
@@ -105,7 +107,7 @@ struct chunk {
 };
 
 // What a range is for, counted while it lives (wm_memory.c).
-enum wm_use { WM_USE_BUFFER, WM_USE_TEXTURE, WM_USE_COMMANDS, WM_USE_LIBRARY, WM_USE_HELPER, WM_USES };
+enum wm_use { WM_USE_BUFFER, WM_USE_TEXTURE, WM_USE_COMMANDS, WM_USE_LIBRARY, WM_USE_HELPER, WM_USE_HEAP, WM_USES };
 
 struct memory {
 	struct chunk *chunk;
@@ -116,6 +118,7 @@ struct memory {
 };
 
 struct command_buffer {
+	obj_handle_t queue;
 	struct memory memory;
 	struct pvg_wire wire;
 	struct pvgx_resources resources;
@@ -155,7 +158,7 @@ struct object {
 		struct { char *text; } string;
 		struct { obj_handle_t first; uint64_t count; } array;
 		struct { obj_handle_t *held; unsigned count, room; obj_handle_t outer; } pool;
-		struct { struct memory memory; uint32_t number; bool fresh; } buffer;
+		struct { struct memory memory; uint32_t number; bool fresh; obj_handle_t over; } buffer;
 		struct {
 			struct memory memory;
 			uint32_t number;
@@ -167,7 +170,8 @@ struct object {
 			uint64_t resource_id;	// the host's, from the placement list
 			bool view;		// another texture's handle: its number is that one's
 			bool own_view;		// a kind 8 object of its own (a view): deleted with it
-			obj_handle_t over;	// the buffer it lies over, held, as Metal holds it
+			bool on_heap;		// a kind 2 texture placed on a K_HEAP
+			obj_handle_t over;	// the buffer or heap it lies over, held, as Metal holds it
 			// Depth32Float_Stencil8 is made as two textures the device
 			// takes, depth and stencil: the stencil's number and memory.
 			uint32_t stencil_number;
@@ -176,10 +180,20 @@ struct object {
 			bool surface;
 			ULONG surface_handle;	// over a surface: the driver's handle of it
 		} texture;
+		struct {
+			struct memory memory;
+			uint32_t number;
+			ULONG64 gpu_address;
+			obj_handle_t *children;
+			unsigned child_count, child_room;
+		} heap;
+		struct { obj_handle_t *items; unsigned count, room; bool dirty; } residency;
+		struct { obj_handle_t *sets; unsigned set_count, set_room; } queue;
 		struct { const void *data; uint64_t length; } data;
 		struct { struct memory memory; bool placeholder; uint32_t function; } library;
-		struct { uint32_t number; bool placeholder; } function;
+		struct { uint32_t number; bool placeholder; char placeholder_name[48]; } function;
 		struct { uint32_t number; bool blending; } pipeline;
+		char placeholder_name[48];
 		struct { uint32_t number; } state;
 		struct { uint64_t value; } event;
 		struct { int which; } shader;   // 0 vertex, 1 pixel
@@ -241,5 +255,20 @@ void wm_say_live_now_and_then(void);
 
 // wm_helpers.c: DXMT's helper functions this build has, by name.
 uint32_t wm_helper_function(const char *name);
+
+// wm_resources.c + wm_heap.c + wm_residency.c helpers (under lock).
+bool wm_device_texture(const struct WMTTextureInfo *info, struct pvg_wire_texture *texture);
+size_t wm_texture_describe(UCHAR *description, size_t size, uint32_t number, const struct pvg_wire_texture *texture,
+			   uint32_t format, uint64_t *bytes);
+bool wm_texture_memory_zero(const struct memory *m);
+bool wm_stencil_half(const struct pvg_wire_texture *depth, uint32_t *number, struct memory *m);
+uint32_t wm_cube_array_view(uint32_t base_number, const struct pvg_wire_texture *texture, uint64_t *id_inout);
+void wm_heap_detach(obj_handle_t heap_h, obj_handle_t child_h);
+void wm_heap_destroy(struct object *o);
+void wm_residency_destroy(struct object *o);
+void wm_queue_destroy(struct object *o);
+void wm_residency_apply(struct command_buffer *cb);
+void wm_residency_encode_compute(struct command_buffer *cb, struct pvgx_encoder *enc);
+void wm_residency_encode_render(struct command_buffer *cb, struct pvgx_encoder *enc);
 
 #endif

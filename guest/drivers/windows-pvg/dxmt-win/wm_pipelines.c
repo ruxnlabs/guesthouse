@@ -176,10 +176,14 @@ obj_handle_t MTLLibrary_newFunction(obj_handle_t library, const char *name)
 		uint32_t helper = wm_helper_function(name);
 
 		h = new_object(K_FUNCTION);
-		if (h && helper)
+		if (h && helper) {
 			objects[h].u.function.number = helper;
-		else if (h)
+		} else if (h) {
 			objects[h].u.function.placeholder = true;
+			if (name)
+				snprintf(objects[h].u.function.placeholder_name,
+					 sizeof(objects[h].u.function.placeholder_name), "%s", name);
+		}
 	} else if (l->u.library.function) {
 		h = new_object(K_FUNCTION);
 		if (h)
@@ -202,9 +206,13 @@ obj_handle_t MTLLibrary_newFunction(obj_handle_t library, const char *name)
 	return h;
 }
 
-static obj_handle_t placeholder(void)
+static obj_handle_t placeholder(const char *name)
 {
-	return new_object(K_PLACEHOLDER);
+	obj_handle_t h = new_object(K_PLACEHOLDER);
+
+	if (h && name && name[0])
+		snprintf(objects[h].u.placeholder_name, sizeof(objects[h].u.placeholder_name), "%s", name);
+	return h;
 }
 
 obj_handle_t MTLDevice_newComputePipelineState(obj_handle_t dev, const struct WMTComputePipelineInfo *info,
@@ -222,7 +230,7 @@ obj_handle_t MTLDevice_newComputePipelineState(obj_handle_t dev, const struct WM
 	EnterCriticalSection(&lock);
 	f = get(info->compute_function, K_FUNCTION);
 	if (f && f->u.function.placeholder) {
-		h = placeholder();
+		h = placeholder(f->u.function.placeholder_name);
 	} else if (!f || !f->u.function.number) {
 		set_error(err_out, "newComputePipelineState: no function");
 	} else {
@@ -262,7 +270,7 @@ obj_handle_t MTLDevice_newRenderPipelineState(obj_handle_t dev, const struct WMT
 	vertex = get(info->vertex_function, K_FUNCTION);
 	fragment = info->fragment_function ? get(info->fragment_function, K_FUNCTION) : NULL;
 	if (vertex && vertex->u.function.placeholder) {
-		h = placeholder();
+		h = placeholder(vertex->u.function.placeholder_name);
 		goto out;
 	}
 	if (!vertex || (fragment && fragment->u.function.placeholder) || !info->rasterization_enabled ||
@@ -283,7 +291,7 @@ obj_handle_t MTLDevice_newRenderPipelineState(obj_handle_t dev, const struct WMT
 
 		if (!c->pixel_format)
 			continue;
-		pipeline.colours[i].format = c->pixel_format;
+		pipeline.colours[i].format = wm_base_format(c->pixel_format);
 		pipeline.colours[i].write_mask = c->write_mask;
 		// Blending as the attachment describes it: Metal's factors and
 		// operations, which winemetal.h numbers as Metal does.

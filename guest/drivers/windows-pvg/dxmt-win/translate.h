@@ -56,7 +56,7 @@ typedef bool (*pvgx_inline)(void *context, const void *bytes, uint64_t length, u
 			    uint64_t *offset);
 typedef void (*pvgx_note)(void *context, const char *what);
 
-#define PVGX_MOST_RESOURCES 256   /* the driver takes 256 a submit */
+#define PVGX_MOST_RESOURCES 4096   /* fits inside the driver's MAX_RESOURCES */
 #define PVGX_RESOURCE_WRITTEN PVG_WIRE_RESOURCE_WRITTEN
 
 /* The resources one command buffer's encoders reach, for command 67's list. */

@@ -16,7 +16,10 @@ static uint32_t slices_of(const struct WMTTextureInfo *info)
 	switch (info->type) {
 	case WMTTextureTypeCube:
 		return 6;
+	case WMTTextureTypeCubeArray:
+		return length * 6;
 	case WMTTextureType2DArray:
+	case WMTTextureType2DMultisampleArray:
 		return length;
 	default:
 		return 1;
@@ -80,12 +83,24 @@ static bool view_is_held(uint32_t base_type, uint32_t type, uint32_t slices)
 {
 	switch (base_type) {
 	case WMTTextureType2D:
-		return type == WMTTextureType2D && slices == 1;
+		return (type == WMTTextureType2D || type == WMTTextureType2DArray) && slices == 1;
 	case WMTTextureType2DArray:
 		return (type == WMTTextureType2D && slices == 1) || type == WMTTextureType2DArray ||
-		       (type == WMTTextureTypeCube && slices == 6);
+		       (type == WMTTextureTypeCube && slices == 6) ||
+		       (type == WMTTextureTypeCubeArray && slices >= 6 && slices % 6 == 0);
 	case WMTTextureTypeCube:
-		return (type == WMTTextureType2D && slices == 1) || (type == WMTTextureTypeCube && slices == 6);
+		return (type == WMTTextureType2D && slices == 1) || type == WMTTextureType2DArray ||
+		       ((type == WMTTextureTypeCube || type == WMTTextureTypeCubeArray) && slices == 6);
+	case WMTTextureTypeCubeArray:
+		return (type == WMTTextureType2D && slices == 1) || type == WMTTextureType2DArray ||
+		       (type == WMTTextureTypeCube && slices == 6) ||
+		       (type == WMTTextureTypeCubeArray && slices >= 6 && slices % 6 == 0);
+	case WMTTextureType2DMultisample:
+		return (type == WMTTextureType2DMultisample || type == WMTTextureType2DMultisampleArray) &&
+		       slices == 1;
+	case WMTTextureType2DMultisampleArray:
+		return (type == WMTTextureType2DMultisample && slices == 1) ||
+		       type == WMTTextureType2DMultisampleArray;
 	case WMTTextureType3D:
 		return type == WMTTextureType3D && slices == 1;
 	default:
@@ -130,7 +145,8 @@ static obj_handle_t range_view(const struct object *t, uint32_t format, uint32_t
 	objects[h].u.texture.info.width = base_info->width >> first ? base_info->width >> first : 1;
 	objects[h].u.texture.info.height = base_info->height >> first ? base_info->height >> first : 1;
 	objects[h].u.texture.info.mipmap_level_count = levels;
-	objects[h].u.texture.info.array_length = type == WMTTextureType2DArray ? slices : 1;
+	objects[h].u.texture.info.array_length = type == WMTTextureType2DArray ? slices :
+						type == WMTTextureTypeCubeArray ? slices / 6 : 1;
 	objects[h].u.texture.view = true;	// not a texture's own memory
 	objects[h].u.texture.own_view = true;	// deleted with its handle
 	if (out_id)

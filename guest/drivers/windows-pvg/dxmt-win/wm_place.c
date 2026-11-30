@@ -89,6 +89,11 @@ uint32_t wm_broken_named(const uint32_t *ids, unsigned count)
 	return 0;
 }
 
+void wm_place_prepare(void)
+{
+	(void)scratch_ready();
+}
+
 // The host's number for the object, in *word; false if it could not be had.
 // base is the listed texture for a view, else unused. Under winemetal's lock.
 bool wm_place(uint32_t number, enum wm_place_how how, uint32_t base, uint64_t *word)
@@ -103,8 +108,10 @@ bool wm_place(uint32_t number, enum wm_place_how how, uint32_t base, uint64_t *w
 	size_t length;
 
 	*word = 0;
-	if (!scratch_ready())
+	if (!scratch_ready()) {
+		pvg_log("FAILED: wm_place(%u): scratch not ready", number);
 		return false;
+	}
 	pvg_wire_init(&wire, scratch, SCRATCH_BYTES);
 	switch (how) {
 	case WM_PLACE_SAMPLER:
@@ -120,8 +127,10 @@ bool wm_place(uint32_t number, enum wm_place_how how, uint32_t base, uint64_t *w
 		break;
 	}
 	length = pvg_wire_end(&wire);
-	if (!length)
+	if (!length) {
+		pvg_log("FAILED: wm_place(%u): empty wire", number);
 		return false;
+	}
 
 	// A sampler is no resource: the list is empty and the command buffer
 	// follows the head at once. A view is none either; its base is listed.
@@ -152,5 +161,8 @@ bool wm_place(uint32_t number, enum wm_place_how how, uint32_t base, uint64_t *w
 			&placement, sizeof(placement)))
 		return false;
 	*word = placement.words[0];
+	if (!*word)
+		pvg_log("FAILED: placement of object %u returned 0 (how %d, base %u, w1 %#llx)",
+			number, (int)how, base, (unsigned long long)placement.words[1]);
 	return *word != 0;
 }

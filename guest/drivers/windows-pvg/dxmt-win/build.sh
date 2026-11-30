@@ -68,7 +68,7 @@ if [ ! -d "$out/src" ]; then
 	test "$(git -C "$dxmt_clone" rev-parse --short=7 HEAD)" = "$dxmt_commit"
 	cp -c -R "$dxmt_clone" "$out/src"
 	git -C "$out/src" apply "$src/dxmt-faa73e4.diff"
-	git -C "$out/src" add -N src/dxmt/pvg/dxmt_command.h build-aarch64-llvm-mingw.txt src/dxgi/dxgi32.def src/d3d11/d3d11_32.def
+	git -C "$out/src" add -N src/dxmt/pvg/dxmt_command.h build-aarch64-llvm-mingw.txt src/dxgi/dxgi32.def src/d3d11/d3d11_32.def src/d3d12/d3d12_32.def
 fi
 git -C "$out/src" diff "$dxmt_commit" > "$out/dxmt.diff.now"
 # The diff's first line is its SPDX line, which git diff does not write.
@@ -146,7 +146,7 @@ lines.append("static const unsigned long helper_sizes[HELPER_COUNT] = {%s};" % "
 open(os.path.join(gen, "helper_libraries.h"), "w").write("\n".join(lines) + "\n")
 PY
 
-wm_parts="winemetal_pvg wm_objects wm_resources wm_views wm_pipelines wm_commands wm_memory"
+wm_parts="winemetal_pvg wm_objects wm_resources wm_views wm_pipelines wm_commands wm_memory wm_residency wm_heap"
 # shellcheck disable=SC2086,SC2046
 python3 "$src/gen_stubs.py" "$out/src/src/winemetal/winemetal.h" "$out/gen/stubs.c" \
 	$(for part in $wm_parts; do echo "$src/$part.c"; done)
@@ -154,7 +154,7 @@ include="-I$src -I$src/../ruxnwddm -I$out/gen -I$out/pinned -I$out/src/src/winem
 wm_objs=
 wm_ec_objs=
 wm_x86_objs=
-for file in "$src/winemetal_pvg.c" "$src/wm_objects.c" "$src/wm_resources.c" "$src/wm_views.c" "$src/wm_pipelines.c" "$src/wm_commands.c" "$src/wm_memory.c" "$src/wm_helpers.c" "$src/translate.c" "$src/translate_blit.c" "$src/pvg_kmt.c" "$src/wm_shader.c" "$src/wm_surface.c" "$src/wm_place.c" "$src/wm_refused.c" "$src/pvg_wire_more.c" "$out/gen/stubs.c" \
+for file in "$src/winemetal_pvg.c" "$src/wm_objects.c" "$src/wm_resources.c" "$src/wm_views.c" "$src/wm_pipelines.c" "$src/wm_commands.c" "$src/wm_memory.c" "$src/wm_residency.c" "$src/wm_heap.c" "$src/wm_helpers.c" "$src/translate.c" "$src/translate_blit.c" "$src/pvg_kmt.c" "$src/wm_shader.c" "$src/wm_surface.c" "$src/wm_place.c" "$src/wm_refused.c" "$src/pvg_wire_more.c" "$out/gen/stubs.c" \
 		"$out/pinned/pvg_wire.c"; do
 	base=$(basename "$file" .c)
 	# shellcheck disable=SC2086
@@ -241,18 +241,20 @@ if [ "$wow64" = 1 ]; then
 		-Wl,--out-implib,"$out/obj-x86/libwinemetal32.dll.a"
 fi
 
-# DXMT's d3d11.dll and dxgi.dll, linked against it.
+# DXMT's d3d11.dll, d3d12.dll and dxgi.dll, linked against it.
 meson_path=$mingw:$root/.venv/bin:$PATH
 if [ ! -f "$out/meson/build.ninja" ]; then
 	(cd "$out/src" && PATH=$meson_path "$root/.venv/bin/meson" setup "$out/meson" \
 		--cross-file build-aarch64-llvm-mingw.txt --buildtype release \
-		-Dpvg_winemetal="$out/obj/libwinemetal.dll.a" -Dwine_builtin_dll=false)
+		-Dpvg_winemetal="$out/obj/libwinemetal.dll.a" -Dwine_builtin_dll=false -Denable_d3d12=true)
+elif ! grep -q "ruxnd3d12\.dll" "$out/meson/build.ninja"; then
+	PATH=$meson_path "$root/.venv/bin/meson" configure "$out/meson" -Denable_d3d12=true
 fi
 if grep -q xcrun "$out/meson/build.ninja"; then
 	echo "build.sh: the build would run Xcode's shader compiler" >&2
 	exit 1
 fi
-PATH=$meson_path ninja -C "$out/meson" src/d3d11/ruxnd3d11.dll src/dxgi/ruxndxgi.dll
+PATH=$meson_path ninja -C "$out/meson" src/d3d11/ruxnd3d11.dll src/d3d12/ruxnd3d12.dll src/dxgi/ruxndxgi.dll
 
 if [ "$arm64x" = 1 ]; then
 	cat > "$out/build-arm64ec-llvm-mingw.txt" <<'EOF_CROSS'
@@ -279,9 +281,11 @@ EOF_CROSS
 	if [ ! -f "$out/meson-ec/build.ninja" ]; then
 		(cd "$out/src" && PATH=$meson_path "$root/.venv/bin/meson" setup "$out/meson-ec" \
 			--cross-file "$out/build-arm64ec-llvm-mingw.txt" --buildtype release \
-			-Dpvg_winemetal="$out/obj/libwinemetal.dll.a" -Dwine_builtin_dll=false)
+			-Dpvg_winemetal="$out/obj/libwinemetal.dll.a" -Dwine_builtin_dll=false -Denable_d3d12=true)
+	elif ! grep -q "ruxnd3d12\.dll" "$out/meson-ec/build.ninja"; then
+		PATH=$meson_path "$root/.venv/bin/meson" configure "$out/meson-ec" -Denable_d3d12=true
 	fi
-	PATH=$meson_path ninja -C "$out/meson-ec" src/d3d11/ruxnd3d11.dll src/dxgi/ruxndxgi.dll
+	PATH=$meson_path ninja -C "$out/meson-ec" src/d3d11/ruxnd3d11.dll src/d3d12/ruxnd3d12.dll src/dxgi/ruxndxgi.dll
 	# Link ARM64 and ARM64EC objects + static archives into ARM64X ruxndxgi.dll and ruxnd3d11.dll.
 	PATH=$meson_path python3 - "$out" "$cc++" <<'PY_LINK'
 import json, os, shlex, subprocess, sys
@@ -384,13 +388,30 @@ d3d_cmd = [
     d3d_def, dxgi_implib, *filter_args(d3d_args, ("ruxndxgi.dll.a",)),
 ]
 subprocess.check_call(d3d_cmd)
+
+d12_a64, d12_a64_libs, d12_args = collect(os.path.join(out, "meson"), "ruxnd3d12")
+d12_ec, d12_ec_libs, _ = collect(os.path.join(out, "meson-ec"), "ruxnd3d12")
+d12_def = os.path.join(src_root, "src", "d3d12", "d3d12.def")
+d12_out = os.path.join(out, "arm64x", "ruxnd3d12.dll")
+d12_cmd = [
+    cxx, "-shared", "-static", "-s", "-Wl,-m,arm64xpe", "-Wl,--file-alignment=4096",
+    "-o", d12_out,
+    "-Wl,--start-group", *d12_a64, *drop_res(d12_ec), *d12_a64_libs, *d12_ec_libs, "-Wl,--end-group",
+    d12_def, dxgi_implib, *filter_args(d12_args, ("ruxndxgi.dll.a",)),
+]
+subprocess.check_call(d12_cmd)
 PY_LINK
 	dxgi_dll=$out/arm64x/ruxndxgi.dll
 	d3d11_dll=$out/arm64x/ruxnd3d11.dll
+	d3d12_dll=$out/arm64x/ruxnd3d12.dll
 else
 	dxgi_dll=$out/meson/src/dxgi/ruxndxgi.dll
 	d3d11_dll=$out/meson/src/d3d11/ruxnd3d11.dll
+	d3d12_dll=$out/meson/src/d3d12/ruxnd3d12.dll
 fi
+"$mingw/llvm-readobj" --file-headers --coff-exports --coff-imports "$d3d12_dll" | tr -d '\r' > "$out/gen/ruxnd3d12.dll-inspect.txt"
+grep -q "D3D12CreateDevice" "$out/gen/ruxnd3d12.dll-inspect.txt"
+grep -q "D3D12SerializeVersionedRootSignature" "$out/gen/ruxnd3d12.dll-inspect.txt"
 
 if [ "$wow64" = 1 ]; then
 	cat > "$out/build-i686-llvm-mingw.txt" <<'EOF_X86_CROSS'
@@ -413,13 +434,16 @@ EOF_X86_CROSS
 	if [ ! -f "$out/meson-x86/build.ninja" ]; then
 		(cd "$out/src" && PATH=$meson_path "$root/.venv/bin/meson" setup "$out/meson-x86" \
 			--cross-file "$out/build-i686-llvm-mingw.txt" --buildtype release \
-			-Dpvg_winemetal="$out/obj-x86/libwinemetal32.dll.a" -Dwine_builtin_dll=false)
+			-Dpvg_winemetal="$out/obj-x86/libwinemetal32.dll.a" -Dwine_builtin_dll=false -Denable_d3d12=true)
+	elif ! grep -q "ruxnd3d12_32\.dll" "$out/meson-x86/build.ninja"; then
+		PATH=$meson_path "$root/.venv/bin/meson" configure "$out/meson-x86" -Denable_d3d12=true
 	fi
-	PATH=$meson_path ninja -C "$out/meson-x86" src/d3d11/ruxnd3d11_32.dll src/dxgi/ruxndxgi32.dll
+	PATH=$meson_path ninja -C "$out/meson-x86" src/d3d11/ruxnd3d11_32.dll src/d3d12/ruxnd3d12_32.dll src/dxgi/ruxndxgi32.dll
 	winemetal32_dll=$out/obj-x86/winemetal32.dll
 	dxgi32_dll=$out/meson-x86/src/dxgi/ruxndxgi32.dll
 	d3d11_32_dll=$out/meson-x86/src/d3d11/ruxnd3d11_32.dll
-	for dll in "$winemetal32_dll" "$dxgi32_dll" "$d3d11_32_dll"; do
+	d3d12_32_dll=$out/meson-x86/src/d3d12/ruxnd3d12_32.dll
+	for dll in "$winemetal32_dll" "$dxgi32_dll" "$d3d11_32_dll" "$d3d12_32_dll"; do
 		"$mingw/llvm-readobj" --file-headers --coff-exports --coff-imports "$dll" | tr -d '\r' > "$out/gen/$(basename "$dll")-inspect.txt"
 		grep -q "IMAGE_FILE_MACHINE_I386" "$out/gen/$(basename "$dll")-inspect.txt"
 		if grep -qiE 'Name: (libc\+\+|libunwind|libwinpthread)' "$out/gen/$(basename "$dll")-inspect.txt"; then
@@ -435,16 +459,32 @@ EOF_X86_CROSS
 	grep -q "Name: D3D11CreateDevice$" "$out/gen/ruxnd3d11_32.dll-inspect.txt"
 	grep -q "Name: ruxndxgi32.dll$" "$out/gen/ruxnd3d11_32.dll-inspect.txt"
 	grep -q "Name: winemetal32.dll$" "$out/gen/ruxnd3d11_32.dll-inspect.txt"
+	grep -q "Name: D3D12CreateDevice$" "$out/gen/ruxnd3d12_32.dll-inspect.txt"
+	grep -q "Name: D3D12SerializeVersionedRootSignature$" "$out/gen/ruxnd3d12_32.dll-inspect.txt"
+	grep -q "Name: ruxndxgi32.dll$" "$out/gen/ruxnd3d12_32.dll-inspect.txt"
+	grep -q "Name: winemetal32.dll$" "$out/gen/ruxnd3d12_32.dll-inspect.txt"
 fi
 
-# The test program.
+# The test programs.
 "$cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d11tri.c" -o "$out/obj/d3d11tri.exe" \
 	-ldxgi -ld3d11 -ldxguid
 "$x64_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d11tri.c" -o "$out/obj/d3d11tri-x64.exe" \
 	-ldxgi -ld3d11 -ldxguid
+"$cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d12tri.c" -o "$out/obj/d3d12tri.exe" \
+	-ldxgi -ld3d12 -ldxguid -luser32
+"$x64_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d12tri.c" -o "$out/obj/d3d12tri-x64.exe" \
+	-ldxgi -ld3d12 -ldxguid -luser32
+"$cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d9tri.c" -o "$out/obj/d3d9tri.exe" \
+	-ld3d9 -lgdi32 -luser32
+"$x64_cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d9tri.c" -o "$out/obj/d3d9tri-x64.exe" \
+	-ld3d9 -lgdi32 -luser32
 if [ "$wow64" = 1 ]; then
 	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d11tri.c" -o "$out/obj/d3d11tri-x86.exe" \
 		-ldxgi -ld3d11 -ldxguid
+	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d12tri.c" -o "$out/obj/d3d12tri-x86.exe" \
+		-ldxgi -ld3d12 -ldxguid -luser32
+	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d9tri.c" -o "$out/obj/d3d9tri-x86.exe" \
+		-ld3d9 -lgdi32 -luser32
 fi
 "$cc" -O2 -Wall -Wextra -Werror -mconsole "$src/spin.c" -o "$out/obj/spin.exe" -ldxgi -ld3d11 -ldxguid -luser32
 "$cc" -O2 -Wall -Wextra -Werror -I"$src/../ruxnwddm" -c "$src/pvg_kmt.c" -o "$out/obj/memgrow_kmt.o"
@@ -457,11 +497,14 @@ fi
 "${cc}++" -O2 -Wall -Wextra -Werror -mconsole -idirafter "$root/.tools/wdk/microsoft.windows.sdk.cpp/c/Include/10.0.28000.0/shared" \
 	"$src/kmtprobe.cpp" -o "$out/obj/kmtprobe.exe" -ldxgi -ld3d11 -ldxguid -luser32 -lgdi32
 
-cp "$d3d11_dll" "$dxgi_dll" "$out/obj/winemetal.dll" \
-	"$out/obj/d3d11tri.exe" "$out/obj/d3d11tri-x64.exe" "$out/obj/spin.exe" "$out/obj/memgrow.exe" "$out/obj/videoprobe.exe" "$out/obj/outprobe.exe" "$out/obj/kmtprobe.exe" \
+cp "$d3d11_dll" "$d3d12_dll" "$dxgi_dll" "$out/obj/winemetal.dll" \
+	"$out/obj/d3d11tri.exe" "$out/obj/d3d11tri-x64.exe" "$out/obj/d3d12tri.exe" "$out/obj/d3d12tri-x64.exe" \
+	"$out/obj/d3d9tri.exe" "$out/obj/d3d9tri-x64.exe" \
+	"$out/obj/spin.exe" "$out/obj/memgrow.exe" "$out/obj/videoprobe.exe" "$out/obj/outprobe.exe" "$out/obj/kmtprobe.exe" \
 	"$out/stick/"
 if [ "$wow64" = 1 ]; then
-	cp "$winemetal32_dll" "$dxgi32_dll" "$d3d11_32_dll" "$out/obj/d3d11tri-x86.exe" "$out/stick/"
+	cp "$winemetal32_dll" "$dxgi32_dll" "$d3d11_32_dll" "$d3d12_32_dll" \
+		"$out/obj/d3d11tri-x86.exe" "$out/obj/d3d12tri-x86.exe" "$out/obj/d3d9tri-x86.exe" "$out/stick/"
 fi
 # The lab's run step for the stick, where the tree has one.
 if [ -f "$src/dxmttri.cmd" ]; then cp "$src/dxmttri.cmd" "$out/stick/"; fi

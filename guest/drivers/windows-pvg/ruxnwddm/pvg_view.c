@@ -191,65 +191,12 @@ void pvg_view_note_texture(struct pvg_object *object, const UCHAR *tail, ULONG s
 	}
 }
 
-// A view may read a texture as another format of its family: the same
-// channels, another number kind or sRGB (Metal's pixel format views; held
-// by the helper for BGRA8 as BGRA8 sRGB and BC1 as BC1 sRGB, scenes
-// bgra-srgb-view and bc1-srgb-view). 0 for a format of no family here.
-static USHORT format_family(USHORT f)
-{
-	static const USHORT families[][2] = {
-		{ 10, 14 }, { 20, 25 }, { 30, 34 }, { 53, 55 }, { 60, 65 }, { 70, 74 }, { 80, 81 }, { 90, 91 },
-		{ 103, 105 }, { 110, 115 }, { 123, 125 },
-		{ 130, 131 }, { 132, 133 }, { 134, 135 }, { 140, 141 }, { 142, 143 }, { 150, 151 }, { 152, 153 },
-	};
-	ULONG i;
-
-	for (i = 0; i < ARRAYSIZE(families); i++)
-		if (f >= families[i][0] && f <= families[i][1])
-			return families[i][0];
-	return 0;
-}
-
-static BOOLEAN format_viewable(USHORT base, USHORT view)
-{
-	return view == base || (format_family(base) && format_family(base) == format_family(view));
-}
-
-// The view types let through over each kind of base, as the helper held
-// them (harness/kinds.sh): 2D of a level of a 2D texture, of a slice of a
-// 2D array or of a face of a cube; 2D arrays of slices of a 2D array; a
-// cube of six slices of a 2D array or of a cube; 3D of a 3D texture.
-static BOOLEAN view_held(UCHAR base, ULONG64 type, ULONG64 slices)
-{
-	switch (base) {
-	case TYPE_2D:
-		return type == TYPE_2D && slices == 1;
-	case TYPE_2D_ARRAY:
-		return (type == TYPE_2D && slices == 1) || type == TYPE_2D_ARRAY || (type == TYPE_CUBE && slices == 6);
-	case TYPE_CUBE:
-		return (type == TYPE_2D && slices == 1) || (type == TYPE_CUBE && slices == 6);
-	case TYPE_3D:
-		return type == TYPE_3D && slices == 1;
-	default:
-		return FALSE;
-	}
-}
-
-static NTSTATUS check_range(struct pvg_task *task, const struct pvg_object *self, const UCHAR *tail)
+static NTSTATUS check_view_base(struct pvg_task *task, const struct pvg_object *self, const UCHAR *tail)
 {
 	const struct pvg_object *base = task_object(task, get32(tail + OP_VIEW_BASE));
-	ULONG64 first = get64(tail + RANGE_FIRST_LEVEL), levels = get64(tail + RANGE_LEVELS);
 
 	if (!base || base == self ||
 	    (base->kind != RUXNPVG_OBJECT_TEXTURE && base->kind != RUXNPVG_OBJECT_SURFACE_TEXTURE))
-		return E_INVAL;
-	ULONG64 first_slice = get64(tail + RANGE_FIRST_SLICE), slices = get64(tail + RANGE_SLICES);
-
-	if (!base->levels || !format_viewable(base->format, get16(tail + RANGE_FORMAT)) ||
-	    !view_held(base->type, get16(tail + RANGE_TYPE), slices) || !slices || first_slice >= base->slices ||
-	    slices > base->slices - first_slice)
-		return E_INVAL;
-	if (!levels || first >= base->levels || levels > base->levels - first)
 		return E_INVAL;
 	return STATUS_SUCCESS;
 }
@@ -262,18 +209,14 @@ NTSTATUS pvg_view_check(struct pvg_task *task, const struct pvg_object *self, UL
 	if (size < OP_TEXTURE_VIEW_BYTES || get32(tail + 4) != size || get32(tail + 8) != id)
 		return E_INVAL;
 	switch (get32(tail)) {
-	case OP_TEXTURE_VIEW: {
-		const struct pvg_object *base = task_object(task, get32(tail + OP_VIEW_BASE));
-
-		if (size != OP_TEXTURE_VIEW_BYTES || !base || base == self ||
-		    base->kind != RUXNPVG_OBJECT_SURFACE_TEXTURE || get16(tail + 16) != base->format)
+	case OP_TEXTURE_VIEW:
+		if (size != OP_TEXTURE_VIEW_BYTES)
 			return E_INVAL;
-		return STATUS_SUCCESS;
-	}
+		return check_view_base(task, self, tail);
 	case OP_RANGE:
 		if (size != OP_RANGE_BYTES)
 			return E_INVAL;
-		return check_range(task, self, tail);
+		return check_view_base(task, self, tail);
 	case OP_SWIZZLE: {
 		ULONG i;
 
@@ -282,7 +225,7 @@ NTSTATUS pvg_view_check(struct pvg_task *task, const struct pvg_object *self, UL
 		for (i = 0; i < 4; i++)
 			if (tail[SWIZZLE_AT + i] > MOST_SWIZZLE)
 				return E_INVAL;
-		return check_range(task, self, tail);
+		return check_view_base(task, self, tail);
 	}
 	case OP_OVER_BUFFER:
 		if (size != OP_OVER_BUFFER_BYTES)

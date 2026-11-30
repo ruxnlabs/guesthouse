@@ -101,6 +101,20 @@ static UINT support_of(DXGI_FORMAT format)
 		// winemetal from 0.3.63 with the levels of a whole block or more.
 		return CAN_SAMPLE;
 
+	case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+	case DXGI_FORMAT_D24_UNORM_S8_UINT:
+	case DXGI_FORMAT_D32_FLOAT:
+	case DXGI_FORMAT_D16_UNORM:
+		return D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+
+	case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+	case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+		return CAN_SAMPLE | D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
+
+	case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+	case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+		return D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
+
 	// The one format the DDI says to refuse this way.
 	case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
 		return D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED;
@@ -118,10 +132,27 @@ static UINT support_of(DXGI_FORMAT format)
 // The typeless format a format casts within, itself for one that casts
 // with none: Direct3D's runtime refuses the device unless every format of
 // a family, its typeless parent among them, answers the same multisample
-// quality (event 1820, "MSAA quality for parent != child", run rn71).
+// quality (event 1820, "MSAA quality for parent != child", run rn71),
+// except SRV-only depth/stencil view formats (R*_X*_TYPELESS, X*_G*_UINT),
+// which cannot carry MULTISAMPLE_RENDERTARGET and must report 0 levels.
 static DXGI_FORMAT family(DXGI_FORMAT format)
 {
 	switch (format) {
+	case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+		return DXGI_FORMAT_R32G8X24_TYPELESS;
+	case DXGI_FORMAT_D24_UNORM_S8_UINT:
+		return DXGI_FORMAT_R24G8_TYPELESS;
+	case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R32_FLOAT:
+	case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT:
+		return DXGI_FORMAT_R32_TYPELESS;
+	case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R16_UNORM:
+	case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16_SNORM: case DXGI_FORMAT_R16_SINT:
+		return DXGI_FORMAT_R16_TYPELESS;
+	case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT:
+	case DXGI_FORMAT_R32G32B32A32_SINT:
+		return DXGI_FORMAT_R32G32B32A32_TYPELESS;
+	case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT:
+		return DXGI_FORMAT_R32G32_TYPELESS;
 	case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_UINT:
 	case DXGI_FORMAT_R8G8B8A8_SNORM: case DXGI_FORMAT_R8G8B8A8_SINT:
 		return DXGI_FORMAT_R8G8B8A8_TYPELESS;
@@ -146,15 +177,66 @@ static DXGI_FORMAT family(DXGI_FORMAT format)
 	}
 }
 
-// Formats drawn into at four samples a pixel: the colour families above
-// and R11G11B10, whole. The device draws and resolves at 4 (helper scene
-// msaa-small, against Metal's own picture); this Mac's GPU has no 8
-// (Metal: "rasterSampleCount (8) is not supported by device"), and the
-// families with a depth format (R32, R16, R24G8, R32G8X24) and the wider
-// float ones wait for their own scenes.
+static BOOL supports_uav_writes(DXGI_FORMAT format)
+{
+	switch (format) {
+	case DXGI_FORMAT_R32_FLOAT:
+	case DXGI_FORMAT_R32_UINT:
+	case DXGI_FORMAT_R32_SINT:
+	case DXGI_FORMAT_R32G32B32A32_FLOAT:
+	case DXGI_FORMAT_R32G32B32A32_UINT:
+	case DXGI_FORMAT_R32G32B32A32_SINT:
+	case DXGI_FORMAT_R16G16B16A16_FLOAT:
+	case DXGI_FORMAT_R16G16B16A16_UNORM:
+	case DXGI_FORMAT_R16G16B16A16_UINT:
+	case DXGI_FORMAT_R16G16B16A16_SNORM:
+	case DXGI_FORMAT_R16G16B16A16_SINT:
+	case DXGI_FORMAT_R32G32_FLOAT:
+	case DXGI_FORMAT_R32G32_UINT:
+	case DXGI_FORMAT_R32G32_SINT:
+	case DXGI_FORMAT_R10G10B10A2_UNORM:
+	case DXGI_FORMAT_R10G10B10A2_UINT:
+	case DXGI_FORMAT_R11G11B10_FLOAT:
+	case DXGI_FORMAT_R8G8B8A8_UNORM:
+	case DXGI_FORMAT_R8G8B8A8_UINT:
+	case DXGI_FORMAT_R8G8B8A8_SNORM:
+	case DXGI_FORMAT_R8G8B8A8_SINT:
+	case DXGI_FORMAT_R16G16_FLOAT:
+	case DXGI_FORMAT_R16G16_UNORM:
+	case DXGI_FORMAT_R16G16_UINT:
+	case DXGI_FORMAT_R16G16_SNORM:
+	case DXGI_FORMAT_R16G16_SINT:
+	case DXGI_FORMAT_R8G8_UNORM:
+	case DXGI_FORMAT_R8G8_UINT:
+	case DXGI_FORMAT_R8G8_SNORM:
+	case DXGI_FORMAT_R8G8_SINT:
+	case DXGI_FORMAT_R16_FLOAT:
+	case DXGI_FORMAT_R16_UNORM:
+	case DXGI_FORMAT_R16_UINT:
+	case DXGI_FORMAT_R16_SNORM:
+	case DXGI_FORMAT_R16_SINT:
+	case DXGI_FORMAT_R8_UNORM:
+	case DXGI_FORMAT_R8_UINT:
+	case DXGI_FORMAT_R8_SNORM:
+	case DXGI_FORMAT_R8_SINT:
+	case DXGI_FORMAT_B8G8R8A8_UNORM:
+		return TRUE;
+	default:
+		return FALSE;
+	}
+}
+
+// Formats drawn into at two or four samples a pixel: the colour and depth
+// families above and R11G11B10, whole.
 BOOL umd_multisamples(DXGI_FORMAT format, UINT samples)
 {
 	switch (family(format)) {
+	case DXGI_FORMAT_R32G8X24_TYPELESS:
+	case DXGI_FORMAT_R24G8_TYPELESS:
+	case DXGI_FORMAT_R32_TYPELESS:
+	case DXGI_FORMAT_R16_TYPELESS:
+	case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+	case DXGI_FORMAT_R32G32_TYPELESS:
 	case DXGI_FORMAT_R8G8B8A8_TYPELESS:
 	case DXGI_FORMAT_B8G8R8A8_TYPELESS:
 	case DXGI_FORMAT_B8G8R8X8_TYPELESS:
@@ -164,7 +246,7 @@ BOOL umd_multisamples(DXGI_FORMAT format, UINT samples)
 	case DXGI_FORMAT_R8G8_TYPELESS:
 	case DXGI_FORMAT_R8_TYPELESS:
 	case DXGI_FORMAT_R11G11B10_FLOAT:
-		return samples == 4;
+		return samples == 2 || samples == 4;
 	default:
 		return FALSE;
 	}
@@ -176,6 +258,10 @@ void APIENTRY umd_check_format_support(D3D10DDI_HDEVICE h, DXGI_FORMAT format, U
 
 	UNREFERENCED_PARAMETER(h);
 	*caps = support_of(format);
+	if (*caps & D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE)
+		*caps |= D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER;
+	if (supports_uav_writes(format))
+		*caps |= D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES;
 	if (umd_multisamples(format, 4) && (*caps & D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET))
 		*caps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET | D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
 	if ((UINT)format < LOGGED_FORMATS && !InterlockedExchange(&asked[format], 1))

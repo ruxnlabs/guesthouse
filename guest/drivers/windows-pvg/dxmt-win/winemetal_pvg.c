@@ -305,6 +305,7 @@ bool wm_open_device(void)
 		(int)wm_own_ring, wm_task_bytes >> 20);
 	pvg_log("ruxnwddm: at most %llu objects, %llu resources and %llu command buffers a submit", max_objects,
 		max_resources, max_buffers);
+	wm_place_prepare();
 	return true;
 }
 
@@ -487,7 +488,7 @@ bool MTLDevice_supportsTextureSampleCount(obj_handle_t dev, uint8_t count)
 {
 	CALLED();
 	(void)dev;
-	return count == 1;
+	return count == 1 || count == 2 || count == 4;
 }
 
 uint64_t MTLDevice_minimumLinearTextureAlignmentForPixelFormat(obj_handle_t dev, enum WMTPixelFormat format)

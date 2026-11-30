@@ -139,7 +139,7 @@ struct ruxnpvg_task_info {
 // The largest buffer object. Linux takes up to 256 MiB.
 #define RUXNPVG_BO_MAX_BYTES		(256ULL << 20)
 // How many buffer objects one handle can have.
-#define RUXNPVG_MAX_BOS			1024
+#define RUXNPVG_MAX_BOS			8192
 
 // For struct ruxnpvg_get_param, as Linux's PVG_PARAM_*.
 #define RUXNPVG_PARAM_UAPI_VERSION	0

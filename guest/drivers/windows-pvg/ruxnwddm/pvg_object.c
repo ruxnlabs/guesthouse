@@ -149,17 +149,26 @@ static NTSTATUS bo_create(RUXNWDDM_CLIENT *client, struct ruxnpvg_bo_create *arg
 	// A handle a destroyed buffer object left, else a new one.
 	for (slot = 0; slot < client->bo_count && client->bos[slot]; slot++)
 		;
-	if (slot == RUXNPVG_MAX_BOS)
+	if (slot == RUXNPVG_MAX_BOS) {
+		ruxnwddm_klog_event("bo_create_fail", 1, bytes, slot, E_NOSPC);
 		return E_NOSPC;
+	}
 
 	status = pvg_bo_alloc(client->pvg, bytes, &bo);
-	if (!NT_SUCCESS(status))
+	if (!NT_SUCCESS(status)) {
+		ruxnwddm_klog_event("bo_create_fail", 2, bytes, slot, status);
 		return status;
+	}
 	// Mapped first, so that a failure leaves no entry in the task; a
 	// failed place clears what it entered.
 	status = pvg_bo_map(bo);
-	if (NT_SUCCESS(status))
+	if (!NT_SUCCESS(status))
+		ruxnwddm_klog_event("bo_create_fail", 3, bytes, slot, status);
+	if (NT_SUCCESS(status)) {
 		status = task_place(task, bo);
+		if (!NT_SUCCESS(status))
+			ruxnwddm_klog_event("bo_create_fail", 4, bytes, task->next_page, status);
+	}
 	if (!NT_SUCCESS(status)) {
 		pvg_bo_release(client, bo, FALSE);
 		return status;

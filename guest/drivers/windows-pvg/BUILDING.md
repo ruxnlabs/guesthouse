@@ -29,7 +29,7 @@ Microsoft's packages are under Microsoft's licence, which you accept when you fe
 
         sh ruxnwddm/build.sh ROOT
 
-3. `winemetal.dll`, DXMT's Direct3D 11 and DXGI under our names (`ruxnd3d11.dll`, `ruxndxgi.dll`), and the test programs:
+3. `winemetal.dll`, DXMT's Direct3D 11, Direct3D 12, and DXGI under our names (`ruxnd3d11.dll`, `ruxnd3d12.dll`, `ruxndxgi.dll`), and the test programs:
 
         sh dxmt-win/build.sh ROOT
 
@@ -39,7 +39,7 @@ Microsoft's packages are under Microsoft's licence, which you accept when you fe
         sh vk-win/build.sh ROOT
         sh gl-win/build.sh ROOT
 
-The output is in `ROOT/build/ruxnwddm`, `ROOT/build/dxmt-win`, `ROOT/build/vk-win`, and `ROOT/build/gl-win`. `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnvk.dll`, and `ruxngl.dll` are built as ARM64X hybrid DLLs so both native arm64 and x64 apps under Prism load them, alongside 32-bit x86 companion DLLs (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnvk32.dll`, `ruxngl32.dll`) for 32-bit x86 WoW64 processes.
+The output is in `ROOT/build/ruxnwddm`, `ROOT/build/dxmt-win`, `ROOT/build/vk-win`, and `ROOT/build/gl-win`. `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnd3d12.dll`, `ruxnvk.dll`, and `ruxngl.dll` are built as ARM64X hybrid DLLs so both native arm64 and x64 apps under Prism load them, alongside 32-bit x86 companion DLLs (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnd3d12_32.dll`, `ruxnvk32.dll`, `ruxngl32.dll`) for 32-bit x86 WoW64 processes.
 
 ## Signing
 
@@ -49,4 +49,4 @@ Never put the private key in the package or in this repo. `release/package.sh` r
 
 ## The package
 
-With the files signed, `release/package.sh SIGNED_DIR OUT_DIR` lays out the package as the Mac app's installer expects it: each file under the name it's published by, a `.sha256` beside each, and `guesthouse-windows-driver-latest.json`. `SIGNED_DIR` holds `ruxnwddm.sys`, `ruxnwddm-full.inf`, `ruxnwddm-full.cat`, `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnvk.dll`, `ruxnvk_icd.json`, `ruxngl.dll`, the 32-bit x86 WoW64 files (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnvk32.dll`, `ruxnvk32_icd.json`, `ruxngl32.dll`), and the public certificate as `ruxn-driver.cer`.
+With the files signed, `release/package.sh SIGNED_DIR OUT_DIR` lays out the package as the Mac app's installer expects it: each file under the name it's published by, a `.sha256` beside each, and `guesthouse-windows-driver-latest.json`. `SIGNED_DIR` holds `ruxnwddm.sys`, `ruxnwddm-full.inf`, `ruxnwddm-full.cat`, `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnd3d12.dll`, `ruxnvk.dll`, `ruxnvk_icd.json`, `ruxngl.dll`, the 32-bit x86 WoW64 files (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnd3d12_32.dll`, `ruxnvk32.dll`, `ruxnvk32_icd.json`, `ruxngl32.dll`), and the public certificate as `ruxn-driver.cer`.

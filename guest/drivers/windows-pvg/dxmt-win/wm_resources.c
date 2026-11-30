@@ -106,7 +106,7 @@ static uint32_t bytes_per_pixel(uint32_t format)
 // A texture's memory is what the device loads it from at first use, so a
 // range taken again (wm_memory.c) is zeroed first, as a new one is. Once,
 // when the texture is made: not in any frame's path.
-static bool texture_memory_zero(const struct memory *m)
+bool wm_texture_memory_zero(const struct memory *m)
 {
 	if (!m->zeroed)
 		memset(address(m), 0, m->length);
@@ -126,6 +126,11 @@ static bool is_depth_or_stencil(uint32_t format)
 // the pair the device takes in passes and pipelines (scenes depth and
 // stencil-test); as one texture of its own format the helper refused it
 // (scene depth-stencil-260). Pipelines name the two formats.
+uint32_t wm_base_format(uint32_t format)
+{
+	return (format & ~(uint32_t)0xfff) == WMTPixelFormatAlphaIsOne ? (format & 0xfff) : format;
+}
+
 uint32_t wm_depth_format(uint32_t format)
 {
 	return format == WMTPixelFormatDepth32Float_Stencil8 ? WMTPixelFormatDepth32Float : format;
@@ -174,12 +179,13 @@ static uint32_t whole_block_levels(uint32_t width, uint32_t height, uint32_t lev
 // multisample of 2, 4 or 8 samples and one level (scenes msaa-small-clear,
 // msaa-small). A cube array, a multisample array and 1D textures (DXMT
 // makes none) are refused. False with the reason logged.
-static bool device_texture(const struct WMTTextureInfo *info, struct pvg_wire_texture *texture)
+bool wm_device_texture(const struct WMTTextureInfo *info, struct pvg_wire_texture *texture)
 {
 	bool multisample = info->type == WMTTextureType2DMultisample && info->mipmap_level_count <= 1 &&
 			   (info->sample_count == 2 || info->sample_count == 4 || info->sample_count == 8);
 	bool kind = info->type == WMTTextureType2D || info->type == WMTTextureType2DArray ||
-		    info->type == WMTTextureTypeCube || info->type == WMTTextureType3D;
+		    info->type == WMTTextureTypeCube || info->type == WMTTextureTypeCubeArray ||
+		    info->type == WMTTextureType3D;
 	// RUXN_NO_TEXTURE_KINDS in a process's environment keeps it to 2D, as
 	// before 0.3.63: one new device behaviour a guest run (BC, then kinds).
 	static int plain_only = -1;
@@ -196,12 +202,17 @@ static bool device_texture(const struct WMTTextureInfo *info, struct pvg_wire_te
 		return false;
 	}
 	pvg_wire_texture_init(texture);
-	texture->type = info->type;
-	texture->format = wm_depth_format(info->pixel_format);
+	// A kind-2 CubeArray samples its second cube as its first on the host PVG device,
+	// so store it as a 2D array of 6*N slices with a CubeArray view (kind 8).
+	texture->type = info->type == WMTTextureTypeCubeArray ? WMTTextureType2DArray : info->type;
+	texture->format = wm_depth_format(wm_base_format(info->pixel_format));
 	texture->width = info->width;
 	texture->height = info->height;
 	texture->depth = info->type == WMTTextureType3D && info->depth ? info->depth : 1;
-	texture->array_length = info->type == WMTTextureType2DArray && info->array_length ? info->array_length : 1;
+	if (info->type == WMTTextureTypeCubeArray)
+		texture->array_length = (info->array_length ? info->array_length : 1) * 6;
+	else
+		texture->array_length = info->type == WMTTextureType2DArray && info->array_length ? info->array_length : 1;
 	texture->levels = info->mipmap_level_count ? info->mipmap_level_count : 1;
 	texture->usage = info->usage & (WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite |
 					WMTTextureUsageRenderTarget | WMTTextureUsagePixelFormatView);
@@ -221,9 +232,9 @@ static bool device_texture(const struct WMTTextureInfo *info, struct pvg_wire_te
 	if (block_bytes(info->pixel_format)) {
 		uint32_t levels = whole_block_levels(info->width, info->height, texture->levels);
 
-		if (!levels || info->type == WMTTextureType3D) {
-			pvg_log("FAILED: newTexture %ux%u of compressed format %u, type %u: smaller than a block, "
-				"or 3D", info->width, info->height, (unsigned)info->pixel_format, (unsigned)info->type);
+		if (!levels) {
+			pvg_log("FAILED: newTexture %ux%u of compressed format %u, type %u: smaller than a block",
+				info->width, info->height, (unsigned)info->pixel_format, (unsigned)info->type);
 			return false;
 		}
 		if (levels < texture->levels)
@@ -234,8 +245,8 @@ static bool device_texture(const struct WMTTextureInfo *info, struct pvg_wire_te
 }
 
 // The description and the bytes of the task's memory of a texture.
-static size_t describe(UCHAR *description, size_t size, uint32_t number, const struct pvg_wire_texture *texture,
-		       uint32_t format, uint64_t *bytes)
+size_t wm_texture_describe(UCHAR *description, size_t size, uint32_t number, const struct pvg_wire_texture *texture,
+			   uint32_t format, uint64_t *bytes)
 {
 	uint32_t block = block_bytes(format), bpp = bytes_per_pixel(texture->format);
 
@@ -249,7 +260,7 @@ static size_t describe(UCHAR *description, size_t size, uint32_t number, const s
 
 // The stencil half of a depth-and-stencil texture: its own object of the
 // same type, size and slices, a byte a pixel, private. Under winemetal's lock.
-static bool stencil_half(const struct pvg_wire_texture *depth, uint32_t *number, struct memory *m)
+bool wm_stencil_half(const struct pvg_wire_texture *depth, uint32_t *number, struct memory *m)
 {
 	static UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
 	struct pvg_wire_texture texture = *depth;
@@ -260,10 +271,33 @@ static bool stencil_half(const struct pvg_wire_texture *depth, uint32_t *number,
 	texture.usage = depth->usage & (WMTTextureUsageShaderRead | WMTTextureUsageRenderTarget);
 	texture.storage = PVG_STORAGE_PRIVATE;
 	*number = wm_take_number();
-	length = describe(description, sizeof(description), *number, &texture, texture.format, &bytes);
-	return *number && length && allocate(bytes, WM_USE_TEXTURE, m) && texture_memory_zero(m) &&
+	length = wm_texture_describe(description, sizeof(description), *number, &texture, texture.format, &bytes);
+	return *number && length && allocate(bytes, WM_USE_TEXTURE, m) && wm_texture_memory_zero(m) &&
 	       create_object(*number, RUXNPVG_OBJECT_TEXTURE, m, 0, description + PVG_WIRE_HEAD_TEXTURE,
 			     (ULONG)(length - PVG_WIRE_HEAD_TEXTURE));
+}
+
+// Creates a kind-8 CubeArray view over a 2DArray backing texture. Under winemetal's lock.
+uint32_t wm_cube_array_view(uint32_t base_number, const struct pvg_wire_texture *texture, uint64_t *id_inout)
+{
+	UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
+	uint32_t vnum = wm_take_number();
+	size_t vlen = vnum ? pvg_wire_texture_view_range(description, sizeof(description), vnum, base_number,
+							 texture->format, WMTTextureTypeCubeArray, 0,
+							 texture->levels, 0, texture->array_length, NULL)
+			   : 0;
+	uint64_t vid = 0;
+
+	if (vnum && vlen &&
+	    wm_create_bare_object(vnum, RUXNPVG_OBJECT_TEXTURE_VIEW, 0, description, (ULONG)vlen) &&
+	    wm_place(vnum, WM_PLACE_VIEW, base_number, &vid)) {
+		*id_inout = vid;
+		return vnum;
+	}
+	pvg_log("FAILED: cube array view over texture %u", base_number);
+	if (vnum)
+		wm_destroy_task_object(vnum);
+	return 0;
 }
 
 // The user-mode driver may have asked that this one lie over a device
@@ -285,6 +319,7 @@ static obj_handle_t surface_texture(struct WMTTextureInfo *info)
 			objects[h].u.texture.view_number = view;
 			objects[h].u.texture.resource_id = id;
 			objects[h].u.texture.info = *info;
+			objects[h].u.texture.info.pixel_format = wm_base_format(info->pixel_format);
 			objects[h].u.texture.surface = true;
 			info->gpu_resource_id = id;
 		}
@@ -307,7 +342,7 @@ obj_handle_t MTLDevice_newTexture(obj_handle_t dev, struct WMTTextureInfo *info)
 
 	CALLED();
 	(void)dev;
-	if (!device_texture(info, &texture))
+	if (!wm_device_texture(info, &texture))
 		return 0;
 	EnterCriticalSection(&lock);
 	if (wm_surface_wanted(info)) {
@@ -315,16 +350,24 @@ obj_handle_t MTLDevice_newTexture(obj_handle_t dev, struct WMTTextureInfo *info)
 		LeaveCriticalSection(&lock);
 		return h;
 	}
-	number = wm_take_number();
-	length = describe(description, sizeof(description), number, &texture, info->pixel_format, &bytes);
-	if (number && length && allocate(bytes, WM_USE_TEXTURE, &m) && texture_memory_zero(&m) &&
+	number = 0;
+	length = wm_texture_describe(description, sizeof(description), 0, &texture, info->pixel_format, &bytes);
+	if (length && allocate(bytes, WM_USE_TEXTURE, &m) && wm_texture_memory_zero(&m)) {
+		number = wm_take_number();
+		length = number ? wm_texture_describe(description, sizeof(description), number, &texture,
+						      info->pixel_format, &bytes) : 0;
+	}
+	if (number && length &&
 	    create_object(number, RUXNPVG_OBJECT_TEXTURE, &m, 0, description + PVG_WIRE_HEAD_TEXTURE,
 			  (ULONG)(length - PVG_WIRE_HEAD_TEXTURE))) {
 		uint64_t id = 0;
+		uint32_t view_num = 0;
 
 		// The resource id DXMT writes into its tables: the host's.
 		if (!wm_place(number, WM_PLACE_LISTED, 0, &id))
 			pvg_log("FAILED: the placement of texture %u", number);
+		if (info->type == WMTTextureTypeCubeArray)
+			view_num = wm_cube_array_view(number, &texture, &id);
 		// Big textures said one by one, where their memory and number are
 		// (memgrow, run rn77: at 243 MB a new texture read back an older
 		// one's colour).
@@ -342,12 +385,14 @@ obj_handle_t MTLDevice_newTexture(obj_handle_t dev, struct WMTTextureInfo *info)
 		if (h) {
 			objects[h].u.texture.memory = m;
 			objects[h].u.texture.number = number;
+			objects[h].u.texture.view_number = view_num;
 			objects[h].u.texture.resource_id = id;
 			objects[h].u.texture.info = *info;
+			objects[h].u.texture.info.pixel_format = wm_base_format(info->pixel_format);
 			objects[h].u.texture.device_levels = (uint16_t)texture.levels;
 			info->gpu_resource_id = id;
-			if (split && !stencil_half(&texture, &objects[h].u.texture.stencil_number,
-						   &objects[h].u.texture.stencil_memory))
+			if (split && !wm_stencil_half(&texture, &objects[h].u.texture.stencil_number,
+						      &objects[h].u.texture.stencil_memory))
 				pvg_log("FAILED: the stencil half of a %ux%u depth-and-stencil texture", info->width,
 					info->height);
 			else if (split)
@@ -403,7 +448,7 @@ obj_handle_t MTLBuffer_newTexture(obj_handle_t buffer, struct WMTTextureInfo *in
 		chunk = b->u.buffer.number;
 		pvg_wire_texture_init(&texture);
 		texture.type = info->type;
-		texture.format = info->pixel_format;
+		texture.format = wm_base_format(info->pixel_format);
 		texture.width = info->width;
 		texture.height = info->height ? info->height : 1;
 		texture.usage = info->usage & (WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite |
@@ -422,6 +467,7 @@ obj_handle_t MTLBuffer_newTexture(obj_handle_t buffer, struct WMTTextureInfo *in
 				objects[h].u.texture.listed = chunk;
 				objects[h].u.texture.resource_id = id;
 				objects[h].u.texture.info = *info;
+				objects[h].u.texture.info.pixel_format = wm_base_format(info->pixel_format);
 				objects[h].u.texture.view = true;	// not a texture's own memory
 				objects[h].u.texture.own_view = true;	// deleted with its handle
 				// Held: the buffer's memory must not be given back
@@ -446,4 +492,111 @@ obj_handle_t MTLBuffer_newTexture(obj_handle_t buffer, struct WMTTextureInfo *in
 			(unsigned long long)(objects[buffer].u.buffer.memory.offset + offset),
 			(unsigned long long)bytes_per_row);
 	return h;
+}
+
+static bool texture_region_layout(const struct WMTTextureInfo *info, struct WMTOrigin origin, struct WMTSize size,
+				  uint64_t level, uint64_t slice, uint64_t *offset_out, uint64_t *row_stride_out,
+				  uint64_t *slice_stride_out, uint64_t *copy_row_bytes_out, uint64_t *rows_out)
+{
+	struct pvg_wire_texture wt;
+	uint32_t block = block_bytes(info->pixel_format);
+	uint32_t bpp = bytes_per_pixel(wm_depth_format(wm_base_format(info->pixel_format)));
+	uint32_t bw = block ? 4 : 1, bh = block ? 4 : 1, bpb = block ? block : bpp;
+	uint64_t slice_bytes = 0, level_off = 0, cur_row = 0, cur_slice = 0;
+	uint32_t l, levels, w, h;
+
+	if (!bpb || !wm_device_texture(info, &wt) || level >= wt.levels)
+		return false;
+	levels = wt.levels ? wt.levels : 1;
+	for (l = 0; l < levels; l++) {
+		uint32_t lw = wt.width >> l ? wt.width >> l : 1;
+		uint32_t lh = wt.height >> l ? wt.height >> l : 1;
+		uint32_t ld = (wt.type == WMTTextureType3D && (wt.depth >> l)) ? (wt.depth >> l) : 1;
+		uint64_t rbytes = ((lw + bw - 1) / bw) * (uint64_t)bpb;
+		uint64_t sbytes = rbytes * ((lh + bh - 1) / bh);
+		uint64_t lbytes = sbytes * ld;
+
+		if (l == level) {
+			level_off = slice_bytes;
+			cur_row = rbytes;
+			cur_slice = sbytes;
+		}
+		slice_bytes += lbytes;
+	}
+	w = (uint32_t)size.width;
+	h = (uint32_t)size.height;
+	*row_stride_out = cur_row;
+	*slice_stride_out = cur_slice;
+	*copy_row_bytes_out = ((w + bw - 1) / bw) * (uint64_t)bpb;
+	*rows_out = (h + bh - 1) / bh;
+	*offset_out = slice * slice_bytes + level_off + origin.z * cur_slice +
+		      (origin.y / bh) * cur_row + (origin.x / bw) * (uint64_t)bpb;
+	return true;
+}
+
+static void copy_texture_cpu(obj_handle_t tex_h, struct WMTOrigin origin, struct WMTSize size, uint64_t level,
+			     uint64_t slice, struct WMTMemoryPointer data, uint64_t bytes_per_row,
+			     uint64_t bytes_per_image, bool to_texture)
+{
+	struct object *t;
+	uint64_t tex_off = 0, tex_row = 0, tex_slice = 0, copy_bytes = 0, rows = 0;
+	uint64_t z, y, depth;
+	UCHAR *base;
+
+	if (!data.ptr || !size.width || !size.height)
+		return;
+	EnterCriticalSection(&lock);
+	if (!to_texture)
+		wm_drain_in_flight();
+	t = get(tex_h, K_TEXTURE);
+	if (!t || t->u.texture.surface || t->u.texture.view || !t->u.texture.memory.chunk)
+		goto out;
+	if (!to_texture) {
+		struct {
+			struct ruxnpvg_sync hdr;
+			uint32_t id;
+		} s = { { 1, 0 }, t->u.texture.number };
+
+		wm_control("sync", RUXNPVG_IOCTL_SYNC, &s, sizeof(s), NULL, 0);
+	}
+	if (!texture_region_layout(&t->u.texture.info, origin, size, level, slice, &tex_off, &tex_row, &tex_slice,
+				   &copy_bytes, &rows))
+		goto out;
+	depth = size.depth ? size.depth : 1;
+	if (!bytes_per_row)
+		bytes_per_row = copy_bytes;
+	if (!bytes_per_image)
+		bytes_per_image = bytes_per_row * rows;
+	if (tex_off + (depth - 1) * tex_slice + (rows - 1) * tex_row + copy_bytes > t->u.texture.memory.length)
+		goto out;
+	base = (UCHAR *)address(&t->u.texture.memory) + tex_off;
+	for (z = 0; z < depth; z++) {
+		const UCHAR *usr_slice = (const UCHAR *)data.ptr + z * bytes_per_image;
+		UCHAR *tex_z = base + z * tex_slice;
+
+		for (y = 0; y < rows; y++) {
+			if (to_texture)
+				memcpy(tex_z + y * tex_row, usr_slice + y * bytes_per_row, (size_t)copy_bytes);
+			else
+				memcpy((UCHAR *)usr_slice + y * bytes_per_row, tex_z + y * tex_row, (size_t)copy_bytes);
+		}
+	}
+out:
+	LeaveCriticalSection(&lock);
+}
+
+void MTLTexture_replaceRegion(obj_handle_t texture, struct WMTOrigin origin, struct WMTSize size, uint64_t level,
+			      uint64_t slice, struct WMTMemoryPointer data, uint64_t bytes_per_row,
+			      uint64_t bytes_per_image)
+{
+	CALLED();
+	copy_texture_cpu(texture, origin, size, level, slice, data, bytes_per_row, bytes_per_image, true);
+}
+
+void MTLTexture_getBytes(obj_handle_t texture, struct WMTOrigin origin, struct WMTSize size, uint64_t level,
+			 uint64_t slice, struct WMTMemoryPointer data, uint64_t bytes_per_row,
+			 uint64_t bytes_per_image)
+{
+	CALLED();
+	copy_texture_cpu(texture, origin, size, level, slice, data, bytes_per_row, bytes_per_image, false);
 }

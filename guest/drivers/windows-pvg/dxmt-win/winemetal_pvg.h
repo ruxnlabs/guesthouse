@@ -19,6 +19,7 @@ bool wm_shader_standin_library(const void *data, unsigned long long length);
 BOOL wm_control(const char *what, DWORD code, const void *in, DWORD in_size, void *out, DWORD out_size);
 bool wm_open_device(void);
 uint32_t wm_take_number(void);
+uint32_t wm_base_format(uint32_t format);
 // An object with no memory of its own: a texture over a surface (kind 11,
 // handle the surface's) or a view of one (kind 8, handle 0).
 bool wm_create_bare_object(uint32_t number, ULONG kind, ULONG handle, const void *tail, ULONG tail_size);
@@ -27,6 +28,7 @@ bool wm_create_bare_object(uint32_t number, ULONG kind, ULONG handle, const void
 // by binding it with its base listed (views; base is the base texture).
 enum wm_place_how { WM_PLACE_LISTED, WM_PLACE_SAMPLER, WM_PLACE_VIEW };
 bool wm_place(uint32_t number, enum wm_place_how how, uint32_t base, uint64_t *word);
+void wm_place_prepare(void);
 // A refused placement marks the object (and a view's base) as one the
 // device never made: the first such number a list names, or 0; and a
 // number taken again is no longer marked.

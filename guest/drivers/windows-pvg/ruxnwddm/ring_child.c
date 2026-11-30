@@ -7,9 +7,9 @@
 #include "pvg_task.h"
 
 #define CHILD_RECHECK_MS	20
-#define CHILD_SPACE_MS		2000
+#define CHILD_SPACE_MS		15000
 #define CHILD_TICKS_PER_MS	10000LL
-#define CHILD_MAX_WORDS		2048
+#define CHILD_MAX_WORDS		14500
 
 static volatile ULONG *child_desc(RUXNWDDM_ADAPTER *a, ULONG id)
 {
@@ -138,6 +138,7 @@ NTSTATUS ruxnwddm_child_alloc(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING **out)
 	c->irq_stamp = 0;
 	c->faulted = 0;
 	c->need_wake = 0;
+	a->ring.mem[c->id] = 0;
 	InterlockedIncrement(&c->generation);
 
 	desc = child_desc(a, c->id);
@@ -190,6 +191,8 @@ void ruxnwddm_child_free(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c)
 		// Host may still read/write these pages if delete failed.
 		return;
 	}
+	if (a->ring.mem)
+		a->ring.mem[id] = 0;
 	child_free_pages(c);
 	KeAcquireSpinLock(&a->ring.child_alloc_lock, &irql);
 	c->in_use = FALSE;

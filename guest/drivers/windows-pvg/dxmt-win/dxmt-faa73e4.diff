@@ -211,6 +211,365 @@ index 4723852..e648683 100644
    link_args           : d3d11_ld_args,
    link_depends        : [ d3d11_link_depends ],
  )
+diff --git a/src/d3d12/d3d12.def b/src/d3d12/d3d12.def
+index f365ee9..a648f9f 100644
+--- a/src/d3d12/d3d12.def
++++ b/src/d3d12/d3d12.def
+@@ -1,4 +1,4 @@
+-LIBRARY d3d12.dll
++LIBRARY ruxnd3d12.dll
+ EXPORTS
+     D3D12CreateDevice @101
+     D3D12GetDebugInterface @102
+diff --git a/src/d3d12/d3d12_32.def b/src/d3d12/d3d12_32.def
+new file mode 100644
+index 0000000..ee47cb4
+--- /dev/null
++++ b/src/d3d12/d3d12_32.def
+@@ -0,0 +1,9 @@
++LIBRARY ruxnd3d12_32.dll
++EXPORTS
++    D3D12CreateDevice @101
++    D3D12GetDebugInterface @102
++    D3D12CreateRootSignatureDeserializer
++    D3D12CreateVersionedRootSignatureDeserializer
++    D3D12SerializeRootSignature
++    D3D12SerializeVersionedRootSignature
++    D3D12GetInterface
+diff --git a/src/d3d12/d3d12_command_allocator.cpp b/src/d3d12/d3d12_command_allocator.cpp
+index b67a737..fd82b70 100644
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -58,6 +58,22 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
+     return E_OUTOFMEMORY;
+   cpu_heap_offset_ = 0;
+ 
++#ifdef DXMT_PVG
++  if (!gpu_heap_buffer_) {
++    WMTBufferInfo buffer_info;
++    buffer_info.memory.set(nullptr);
++    buffer_info.length = kGPUHeapSize;
++    buffer_info.options = WMTResourceHazardTrackingModeUntracked;
++    gpu_heap_buffer_ = device_->GetMTLDevice().newBuffer(buffer_info);
++    if (!gpu_heap_buffer_) {
++      ERR("CommandAllocator: failed to allocate gpu buffer");
++      return E_FAIL;
++    }
++    gpu_heap_ = buffer_info.memory.get();
++    gpu_heap_buffer_address_ = buffer_info.gpu_address;
++  }
++  gpu_heap_offset_ = 0;
++#else
+   if (!gpu_heap_)
+     gpu_heap_ = malloc(kGPUHeapSize);
+   if (!gpu_heap_)
+@@ -75,6 +91,7 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
+     return E_FAIL;
+   }
+   gpu_heap_buffer_address_ = buffer_info.gpu_address;
++#endif
+ 
+   encoder_current = nullptr;
+   encoder_last = nullptr;
+diff --git a/src/d3d12/d3d12_command_allocator.hpp b/src/d3d12/d3d12_command_allocator.hpp
+index 482792a..e93384f 100644
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -103,7 +103,9 @@ public:
+     free(cpu_heap_);
+     cpu_heap_ = nullptr;
+     gpu_heap_buffer_ = {};
++#ifndef DXMT_PVG
+     free(gpu_heap_);
++#endif
+     gpu_heap_ = nullptr;
+   }
+ 
+diff --git a/src/d3d12/d3d12_command_signature.cpp b/src/d3d12/d3d12_command_signature.cpp
+index 0a046e2..924b818 100644
+--- a/src/d3d12/d3d12_command_signature.cpp
++++ b/src/d3d12/d3d12_command_signature.cpp
+@@ -323,8 +323,8 @@ public:
+     auto lib = device_->GetMTLDevice().newLibraryWithSource(source.view(), err);
+ 
+     if (!lib) {
+-      ERR("Failed to compile command signature resolve shader: ", err.description().getUTF8String());
+-      return E_FAIL;
++      ERR("Failed to compile command signature resolve shader: ", err ? err.description().getUTF8String() : "unsupported");
++      return E_NOTIMPL;
+     }
+ 
+     auto function = lib.newFunction("resolve_indirect_commands");
+diff --git a/src/d3d12/d3d12_descriptor_heap.cpp b/src/d3d12/d3d12_descriptor_heap.cpp
+index 18e2760..c71ec93 100644
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -22,9 +22,70 @@
+ #include "com/com_pointer.hpp"
+ #include "dxmt_sampler.hpp"
+ #include "log/log.hpp"
++#include "thread.hpp"
+ 
+ namespace dxmt {
+ 
++#if !defined(DXMT_USE_EMBEDDED_HEAP_POINTER) && defined(DXMT_PVG)
++namespace {
++constexpr uint32_t kMaxHeaps32 = 1024;
++dxmt::mutex g_heap32_mutex;
++const void *g_heaps32[kMaxHeaps32] = {};
++} // namespace
++
++uint32_t
++RegisterHeap32(const void *heap) {
++  std::lock_guard<dxmt::mutex> lock(g_heap32_mutex);
++  for (uint32_t i = 1; i < kMaxHeaps32; i++) {
++    if (g_heaps32[i] == heap)
++      return i;
++  }
++  for (uint32_t i = 1; i < kMaxHeaps32; i++) {
++    if (!g_heaps32[i]) {
++      g_heaps32[i] = heap;
++      return i;
++    }
++  }
++  ERR("RegisterHeap32: exceeded 1023 concurrent 32-bit descriptor heaps");
++  return 0;
++}
++
++void
++UnregisterHeap32(const void *heap) {
++  std::lock_guard<dxmt::mutex> lock(g_heap32_mutex);
++  for (uint32_t i = 1; i < kMaxHeaps32; i++) {
++    if (g_heaps32[i] == heap) {
++      g_heaps32[i] = nullptr;
++      return;
++    }
++  }
++}
++
++uint32_t
++LookupHeapId32(const void *heap) {
++  std::lock_guard<dxmt::mutex> lock(g_heap32_mutex);
++  for (uint32_t i = 1; i < kMaxHeaps32; i++) {
++    if (g_heaps32[i] == heap)
++      return i;
++  }
++  for (uint32_t i = 1; i < kMaxHeaps32; i++) {
++    if (!g_heaps32[i]) {
++      g_heaps32[i] = heap;
++      return i;
++    }
++  }
++  return 0;
++}
++
++void *
++LookupHeapPtr32(uint32_t id) {
++  std::lock_guard<dxmt::mutex> lock(g_heap32_mutex);
++  if (id == 0 || id >= kMaxHeaps32)
++    return nullptr;
++  return const_cast<void *>(g_heaps32[id]);
++}
++#endif
++
+ struct SRVTextureGPUStorage {
+   uint64_t resource_id;
+   uint64_t metadata;
+@@ -102,7 +163,7 @@ public:
+       buffer_ = new Buffer(descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage), device_->GetMTLDevice());
+ 
+       Flags<BufferAllocationFlag> flags;
+-#ifdef __i386__
++#if defined(__i386__) && !defined(DXMT_PVG)
+       IMPLEMENT_ME
+ #endif
+       buffer_->rename(buffer_->allocate(flags));
+@@ -115,11 +176,17 @@ public:
+           malloc(descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage))
+       );
+     }
++#if !defined(DXMT_USE_EMBEDDED_HEAP_POINTER) && defined(DXMT_PVG)
++    RegisterHeap32(static_cast<MTLD3D12DescriptorHeap *>(this));
++#endif
+ 
+     return S_OK;
+   };
+ 
+   ~MTLD3D12DescriptorHeapImpl() {
++#if !defined(DXMT_USE_EMBEDDED_HEAP_POINTER) && defined(DXMT_PVG)
++    UnregisterHeap32(static_cast<MTLD3D12DescriptorHeap *>(this));
++#endif
+     if (buffer_) {
+       device_->UnregisterResidencyAndVA(buffer_->current());
+     } else {
+@@ -380,9 +447,18 @@ public:
+     default:
+       return E_INVALIDARG;
+     }
++#if !defined(DXMT_USE_EMBEDDED_HEAP_POINTER) && defined(DXMT_PVG)
++    RegisterHeap32(static_cast<MTLD3D12RenderTargetDescriptorHeap *>(this));
++#endif
+     return S_OK;
+   };
+ 
++  ~MTLD3D12RenderTargetDescriptorHeapImpl() {
++#if !defined(DXMT_USE_EMBEDDED_HEAP_POINTER) && defined(DXMT_PVG)
++    UnregisterHeap32(static_cast<MTLD3D12RenderTargetDescriptorHeap *>(this));
++#endif
++  }
++
+   HRESULT
+   STDMETHODCALLTYPE
+   QueryInterface(REFIID riid, void **ppvObject) {
+@@ -486,7 +562,7 @@ public:
+       buffer_ = new Buffer(samplers_.size() * sizeof(SamplerGPUStorage), device_->GetMTLDevice());
+ 
+       Flags<BufferAllocationFlag> flags;
+-#ifdef __i386__
++#if defined(__i386__) && !defined(DXMT_PVG)
+       IMPLEMENT_ME
+ #endif
+       buffer_->rename(buffer_->allocate(flags));
+@@ -498,11 +574,17 @@ public:
+       mapped_argument_buffer_ =
+           reinterpret_cast<SamplerGPUStorage *>(malloc(samplers_.size() * sizeof(SamplerGPUStorage)));
+     }
++#if !defined(DXMT_USE_EMBEDDED_HEAP_POINTER) && defined(DXMT_PVG)
++    RegisterHeap32(static_cast<MTLD3D12SamplerDescriptorHeap *>(this));
++#endif
+ 
+     return S_OK;
+   };
+ 
+   ~MTLD3D12SamplerDescriptorHeapImpl() {
++#if !defined(DXMT_USE_EMBEDDED_HEAP_POINTER) && defined(DXMT_PVG)
++    UnregisterHeap32(static_cast<MTLD3D12SamplerDescriptorHeap *>(this));
++#endif
+      if (buffer_) {
+       device_->UnregisterResidencyAndVA(buffer_->current());
+     } else {
+diff --git a/src/d3d12/d3d12_descriptor_heap.hpp b/src/d3d12/d3d12_descriptor_heap.hpp
+index 3d8a1f2..38a2397 100644
+--- a/src/d3d12/d3d12_descriptor_heap.hpp
++++ b/src/d3d12/d3d12_descriptor_heap.hpp
+@@ -28,11 +28,31 @@
+ 
+ namespace dxmt {
+ 
++#if !defined(DXMT_USE_EMBEDDED_HEAP_POINTER) && defined(DXMT_PVG)
++uint32_t RegisterHeap32(const void *heap);
++void UnregisterHeap32(const void *heap);
++uint32_t LookupHeapId32(const void *heap);
++void *LookupHeapPtr32(uint32_t id);
++#endif
++
+ struct EMBEDDED_DESCRIPTOR_HANDLE {
+ #ifndef DXMT_USE_EMBEDDED_HEAP_POINTER
+   SIZE_T Tag        : 5;
+-  SIZE_T Descriptor : 20;
+-  SIZE_T Heap       : 7;
++  SIZE_T Descriptor : 17;
++  SIZE_T Heap       : 10;
++#ifdef DXMT_PVG
++  template <typename T>
++  T *
++  extract() {
++    return reinterpret_cast<T *>(LookupHeapPtr32((uint32_t)Heap));
++  }
++
++  EMBEDDED_DESCRIPTOR_HANDLE(const void *heap, SIZE_T index) {
++    Heap = LookupHeapId32(heap);
++    Tag = 0;
++    Descriptor = index;
++  }
++#endif
+ #else
+   SIZE_T Tag        : 5;
+   SIZE_T Descriptor : 20;
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 0897a7d..71bc7bd 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -278,7 +278,7 @@ void PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_S
+ 
+ inline std::tuple<MTLD3D12RenderTargetDescriptorHeap *, UINT>
+ GetRenderTargetHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
+-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
++#if defined(DXMT_USE_EMBEDDED_HEAP_POINTER) || defined(DXMT_PVG)
+   EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
+   return {impl.extract<MTLD3D12RenderTargetDescriptorHeap>(), (UINT)impl.Descriptor};
+ #else
+@@ -289,7 +289,7 @@ GetRenderTargetHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle)
+ 
+ inline D3D12_CPU_DESCRIPTOR_HANDLE
+ GetRenderTargetDescriptor(MTLD3D12RenderTargetDescriptorHeap *pHeap, UINT Index) {
+-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
++#if defined(DXMT_USE_EMBEDDED_HEAP_POINTER) || defined(DXMT_PVG)
+   return EMBEDDED_DESCRIPTOR_HANDLE(pHeap, Index);
+ #else
+   IMPLEMENT_ME
+@@ -299,7 +299,7 @@ GetRenderTargetDescriptor(MTLD3D12RenderTargetDescriptorHeap *pHeap, UINT Index)
+ 
+ inline std::tuple<MTLD3D12DescriptorHeap *, UINT>
+ GetShaderVisibleDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
+-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
++#if defined(DXMT_USE_EMBEDDED_HEAP_POINTER) || defined(DXMT_PVG)
+   EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
+   return {impl.extract<MTLD3D12DescriptorHeap>(), (UINT)impl.Descriptor};
+ #else
+@@ -310,7 +310,7 @@ GetShaderVisibleDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HAN
+ 
+ inline D3D12_CPU_DESCRIPTOR_HANDLE
+ GetShaderVisibleDescriptor(MTLD3D12DescriptorHeap *pHeap, UINT Index) {
+-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
++#if defined(DXMT_USE_EMBEDDED_HEAP_POINTER) || defined(DXMT_PVG)
+   return EMBEDDED_DESCRIPTOR_HANDLE(pHeap, Index);
+ #else
+   IMPLEMENT_ME
+@@ -321,7 +321,7 @@ GetShaderVisibleDescriptor(MTLD3D12DescriptorHeap *pHeap, UINT Index) {
+ 
+ inline std::tuple<MTLD3D12SamplerDescriptorHeap *, UINT>
+ GetSamplerDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
+-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
++#if defined(DXMT_USE_EMBEDDED_HEAP_POINTER) || defined(DXMT_PVG)
+   EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
+   return {impl.extract<MTLD3D12SamplerDescriptorHeap>(), (UINT)impl.Descriptor};
+ #else
+@@ -332,7 +332,7 @@ GetSamplerDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Ha
+ 
+ inline D3D12_CPU_DESCRIPTOR_HANDLE
+ GetSamplerDescriptor(MTLD3D12SamplerDescriptorHeap *pHeap, UINT Index) {
+-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
++#if defined(DXMT_USE_EMBEDDED_HEAP_POINTER) || defined(DXMT_PVG)
+   return EMBEDDED_DESCRIPTOR_HANDLE(pHeap, Index);
+ #else
+   IMPLEMENT_ME
+diff --git a/src/d3d12/meson.build b/src/d3d12/meson.build
+index ce23ea6..be5b71a 100644
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -23,13 +23,19 @@ d3d12_src = [
+ d3d12_ld_args      = ['-L' + windows_native_install_dir] # a nice trick to force relink
+ d3d12_link_depends = []
+ 
+-d3d12_dll = shared_library('d3d12', d3d12_src,
++d3d12_name = 'd3d12'
++d3d12_def = 'd3d12.def'
++if pvg_winemetal != ''
++  d3d12_name = cpu_family == 'x86' ? 'ruxnd3d12_32' : 'ruxnd3d12'
++  d3d12_def = cpu_family == 'x86' ? 'd3d12_32.def' : 'd3d12.def'
++endif
++d3d12_dll = shared_library(d3d12_name, d3d12_src,
+   name_prefix         : '',
+   dependencies        : [ dxgi_dep, dxmt_dep, airconv_forward_dep, util_dep, winemetal_dep, dxbc_parser_dep ],
+   include_directories : [ dxmt_include_path ],
+   install             : true,
+   install_dir         : windows_native_install_dir,
+-  vs_module_defs      : 'd3d12.def',
++  vs_module_defs      : d3d12_def,
+   link_args           : d3d12_ld_args,
+   link_depends        : [ d3d12_link_depends ],
+ )
 diff --git a/src/dxgi/dxgi.def b/src/dxgi/dxgi.def
 index 6e92e79..d17ee9f 100644
 --- a/src/dxgi/dxgi.def

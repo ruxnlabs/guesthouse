@@ -28,7 +28,7 @@ static bool kept_kind(enum kind kind)
 	switch (kind) {
 	case K_BUFFER: case K_TEXTURE: case K_LIBRARY: case K_FUNCTION:
 	case K_RENDER_PIPELINE: case K_COMPUTE_PIPELINE: case K_DEPTH_STENCIL:
-	case K_SAMPLER: case K_SHADER:
+	case K_SAMPLER: case K_SHADER: case K_HEAP: case K_RESIDENCY_SET:
 		return true;
 	default:
 		return false;
@@ -211,12 +211,27 @@ void wm_destroy_object(obj_handle_t h)
 				wm_surface_release(o->u.texture.surface_handle);
 			break;
 		}
-		if (!o->u.texture.view && !o->u.texture.surface && wm_destroy_task_object(o->u.texture.number)) {
-			wm_give_back(&o->u.texture.memory);
-			// A depth-and-stencil texture's stencil half goes with it.
-			if (o->u.texture.stencil_number && wm_destroy_task_object(o->u.texture.stencil_number))
-				wm_give_back(&o->u.texture.stencil_memory);
-			break;
+		if (!o->u.texture.view && !o->u.texture.surface) {
+			if (o->u.texture.view_number)
+				wm_destroy_task_object(o->u.texture.view_number);
+			if (wm_destroy_task_object(o->u.texture.number)) {
+				if (o->u.texture.on_heap) {
+					obj_handle_t heap_h = o->u.texture.over;
+
+					o->u.texture.over = 0;
+					wm_heap_detach(heap_h, h);
+					if (o->u.texture.stencil_number && wm_destroy_task_object(o->u.texture.stencil_number))
+						wm_give_back(&o->u.texture.stencil_memory);
+					if (heap_h)
+						release_locked(heap_h);
+					break;
+				}
+				wm_give_back(&o->u.texture.memory);
+				// A depth-and-stencil texture's stencil half goes with it.
+				if (o->u.texture.stencil_number && wm_destroy_task_object(o->u.texture.stencil_number))
+					wm_give_back(&o->u.texture.stencil_memory);
+				break;
+			}
 		}
 		goto left;
 	case K_SAMPLER:
@@ -230,9 +245,17 @@ void wm_destroy_object(obj_handle_t h)
 			break;
 		goto left;
 	case K_BUFFER:
-		// A range of a chunk, whose object stays: the range is given
-		// back for the next buffer or texture.
-		wm_give_back(&o->u.buffer.memory);
+		// A range of a chunk, or suballocated on a K_HEAP.
+		if (o->u.buffer.over)
+			release_locked(o->u.buffer.over);
+		else
+			wm_give_back(&o->u.buffer.memory);
+		break;
+	case K_HEAP:
+		wm_heap_destroy(o);
+		break;
+	case K_RESIDENCY_SET:
+		wm_residency_destroy(o);
 		break;
 	case K_FUNCTION:
 	left:

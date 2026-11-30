@@ -109,7 +109,14 @@ static struct chunk *new_chunk(ULONG64 size)
 	c->number = wm_take_number();
 	if (!c->number || !create_object(c->number, RUXNPVG_OBJECT_BUFFER, &whole, 0, NULL, 0) ||
 	    !wm_place(c->number, WM_PLACE_LISTED, 0, &c->gpu_address)) {
+		struct ruxnpvg_bo_destroy d = { c->handle, 0 };
+
 		pvg_log("FAILED: the buffer object over chunk %u", slot);
+		if (c->number)
+			wm_destroy_task_object(c->number);
+		if (c->handle)
+			wm_control("bo_destroy (failed chunk)", RUXNPVG_IOCTL_BO_DESTROY, &d, sizeof(d), NULL, 0);
+		memset(c, 0, sizeof(*c));
 		return NULL;
 	}
 	pvg_log("chunk %u: %llu bytes, object %u at host address %#llx", slot, c->size, c->number,
@@ -337,7 +344,7 @@ uint64_t wm_allocated_bytes(void)
 void wm_memory_say_live(void)
 {
 	static const char *const names[WM_USES] = { "buffers", "textures", "command buffers", "libraries",
-						    "helpers" };
+						    "helpers", "heaps" };
 	uint64_t free_bytes = 0, untouched = 0, whole_bytes = 0, idle_bytes = 0;
 	unsigned i, j, whole = 0, idle = 0, ranges = 0;
 	char text[512];

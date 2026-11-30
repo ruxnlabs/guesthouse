@@ -28,9 +28,13 @@
 #define POOL_TAG_CLIENT		'lxur'
 #define POOL_TAG_ESCAPE		'exur'
 
-// The longest input a task control takes: OBJECT_CREATE with the longest
-// tail.
-#define MAX_INPUT		(sizeof(struct ruxnpvg_object_create) + MAX_DESCRIPTION)
+// The longest input a task control takes: QUEUE/SUBMIT with MAX_RESOURCES or
+// OBJECT_CREATE with MAX_DESCRIPTION.
+#define MAX_SUBMIT_INPUT	(sizeof(struct ruxnpvg_queue) + \
+				 MAX_RESOURCES * sizeof(struct ruxnpvg_resource) + \
+				 MAX_BUFFERS * sizeof(struct ruxnpvg_command_buffer))
+#define MAX_OBJ_INPUT		(sizeof(struct ruxnpvg_object_create) + MAX_DESCRIPTION)
+#define MAX_INPUT		(MAX_SUBMIT_INPUT > MAX_OBJ_INPUT ? MAX_SUBMIT_INPUT : MAX_OBJ_INPUT)
 
 void pvg_init(RUXNWDDM_PVG *pvg, RUXNWDDM_ADAPTER *a)
 {

@@ -217,6 +217,7 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREAT
 	r->depth = mip && mip[0].TexelDepth ? mip[0].TexelDepth : 1;
 	r->mip_levels = args->MipLevels ? args->MipLevels : 1;
 	r->array_size = args->ArraySize ? args->ArraySize : 1;
+	r->samples = args->SampleDesc.Count > 1 ? args->SampleDesc.Count : 1;
 	r->primary = args->pPrimaryDesc != NULL;
 	r->bytes = (SIZE_T)r->width * r->height *
 		   (r->type == D3D10DDIRESOURCE_BUFFER ? 1 : BYTES_PER_PIXEL);
@@ -236,6 +237,9 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREAT
 	if (SUCCEEDED(hr) && needs_kernel(r))
 		hr = allocate(dev, r, args);
 	umd_log("CreateResource bind", r->bind);
+	umd_log("CreateResource fmt,samples,w,h",
+		(ULONG64)r->format << 48 | (ULONG64)r->samples << 40 | (ULONG64)(r->width & 0xfffff) << 20 |
+		(r->height & 0xfffff));
 	umd_log("CreateResource surface token", r->surface_token);
 	// What another process will open without its pixels: format, levels,
 	// size (run rn14: twelve such in dwm, made by whom not known).
@@ -267,7 +271,7 @@ static void APIENTRY open_resource(D3D10DDI_HDEVICE h, const D3D10DDIARG_OPENRES
 	umd_zero(r, sizeof(*r));
 	r->runtime = rt;
 	r->type = D3D10DDIRESOURCE_TEXTURE2D;
-	r->mip_levels = r->array_size = r->depth = 1;
+	r->mip_levels = r->array_size = r->depth = r->samples = 1;
 	if (args->NumAllocations && args->pOpenAllocationInfo) {
 		r->allocation = args->pOpenAllocationInfo[0].hAllocation;
 		if (args->pOpenAllocationInfo[0].PrivateDriverDataSize >= sizeof(*info))

@@ -14,7 +14,7 @@
 
 // How long a command that hands the GPU work is waited for: its stamp
 // comes when the work is done.
-#define TASK_TIMEOUT_MS		10000
+#define TASK_TIMEOUT_MS		20000
 
 // Task ids run from 0 to 255, and 0 is the kernel task.
 #define TASK_FIRST_ID		1
@@ -45,7 +45,7 @@
 
 #define MAX_DESCRIPTION		0x4000
 #define MAX_HEAD		16
-#define MAX_RESOURCES		256
+#define MAX_RESOURCES		7168
 #define MAX_BUFFERS		16
 
 // The serializer's operations that make an object, as a description's tail

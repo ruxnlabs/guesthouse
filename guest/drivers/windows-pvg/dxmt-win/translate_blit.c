@@ -166,6 +166,32 @@ void pvgx_blit_command(struct pvgx_encoder *encoder, const struct wmtcmd_base *c
 			encoder->commands++;
 			break;
 		}
+		case WMTBlitCommandCopyTexture: {
+			const struct wmtcmd_blit_copy_texture *c = (const void *)cmd;
+			struct pvgx_info dst;
+			unsigned level, levels;
+
+			if (!pvgx_look(encoder, c->src, PVGX_TEXTURE, &info) ||
+			    !pvgx_look(encoder, c->dst, PVGX_TEXTURE, &dst))
+				break;
+			pvgx_use(encoder->resources, pvgx_listed(&info), 0);
+			pvgx_use(encoder->resources, pvgx_listed(&dst), PVGX_RESOURCE_WRITTEN);
+			levels = info.levels && dst.levels ? (info.levels < dst.levels ? info.levels : dst.levels) : 1;
+			for (level = 0; level < levels; level++) {
+				uint32_t w = info.width >> level ? info.width >> level : 1;
+				uint32_t h = info.height >> level ? info.height >> level : 1;
+				uint64_t zero[3] = { 0, 0, 0 };
+				uint64_t size[3] = { w, h, 1 };
+				unsigned sl = level, dl = level, ss = 0, ds = 0;
+				uint32_t src_num = pvgx_texture_at(&info, &sl, &ss);
+				uint32_t dst_num = pvgx_texture_at(&dst, &dl, &ds);
+
+				pvg_wire_copy_texture(encoder->wire, src_num, ss, sl, zero, size,
+						      dst_num, ds, dl, zero);
+				encoder->commands++;
+			}
+			break;
+		}
 		case WMTBlitCommandGenerateMipmaps: {
 			const struct wmtcmd_blit_generate_mipmaps *c = (const void *)cmd;
 

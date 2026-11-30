@@ -14,7 +14,8 @@
 # Usage: package.sh SIGNED_DIR OUT_DIR [VERSION]
 #   SIGNED_DIR  holds, signed by the release build: ruxnwddm.sys, ruxnwddm-full.inf,
 #               ruxnwddm-full.cat, ruxnumd.dll, winemetal.dll, ruxndxgi.dll, ruxnd3d11.dll,
-#               ruxnvk.dll, ruxnvk_icd.json, ruxngl.dll, and the PUBLIC certificate ruxn-driver.cer.
+#               ruxnd3d12.dll, ruxnvk.dll, ruxnvk_icd.json, ruxngl.dll, and the PUBLIC
+#               certificate ruxn-driver.cer.
 #               (install.ps1 comes from beside this script.)
 #   OUT_DIR     is made, and gets the files as guesthouse-windows-driver-VERSION-NAME and the
 #               manifest guesthouse-windows-driver-latest.json, ready to be published flat at
@@ -27,7 +28,7 @@ signed=${1:?usage: package.sh SIGNED_DIR OUT_DIR [VERSION]}
 out=${2:?usage: package.sh SIGNED_DIR OUT_DIR [VERSION]}
 
 # What the installer needs, by the name each has in the package.
-names="install.ps1 ruxn-driver.cer ruxnwddm.sys ruxnwddm-full.inf ruxnwddm-full.cat ruxnumd.dll winemetal.dll ruxndxgi.dll ruxnd3d11.dll ruxnvk.dll ruxnvk_icd.json ruxngl.dll ruxnumd32.dll winemetal32.dll ruxndxgi32.dll ruxnd3d11_32.dll ruxnvk32.dll ruxnvk32_icd.json ruxngl32.dll"
+names="install.ps1 ruxn-driver.cer ruxnwddm.sys ruxnwddm-full.inf ruxnwddm-full.cat ruxnumd.dll winemetal.dll ruxndxgi.dll ruxnd3d11.dll ruxnd3d12.dll ruxnvk.dll ruxnvk_icd.json ruxngl.dll ruxnumd32.dll winemetal32.dll ruxndxgi32.dll ruxnd3d11_32.dll ruxnd3d12_32.dll ruxnvk32.dll ruxnvk32_icd.json ruxngl32.dll"
 
 # A package never carries a private key, whoever made it.
 for file in "$signed"/*; do

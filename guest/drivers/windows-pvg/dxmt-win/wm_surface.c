@@ -125,11 +125,13 @@ static UINT surface_width(const struct WMTTextureInfo *info)
 
 bool wm_surface_wanted(const struct WMTTextureInfo *info)
 {
+	uint32_t fmt = wm_base_format(info->pixel_format);
+
 	return request.pending && info->type == WMTTextureType2D && info->width == request.width &&
 	       info->height == request.height &&
-	       (info->pixel_format == WMTPixelFormatBGRA8Unorm ||
-		info->pixel_format == WMTPixelFormatBGRA8Unorm_sRGB || one_byte(info->pixel_format) ||
-		info->pixel_format == WMTPixelFormatRGBA8Unorm || info->pixel_format == WMTPixelFormatRGBA8Unorm_sRGB);
+	       (fmt == WMTPixelFormatBGRA8Unorm || fmt == WMTPixelFormatBGRA8Unorm_sRGB ||
+		one_byte(fmt) || fmt == WMTPixelFormatRGBA8Unorm ||
+		fmt == WMTPixelFormatRGBA8Unorm_sRGB);
 }
 
 // A new surface of this process's, `width` pixels wide, exported: its
@@ -226,7 +228,7 @@ uint32_t wm_surface_texture(const struct WMTTextureInfo *info, uint32_t *view, u
 	if (!ok)
 		return 0;
 	pvg_wire_texture_init(&texture);
-	texture.format = info->pixel_format;
+	texture.format = wm_base_format(info->pixel_format);
 	texture.width = info->width;
 	texture.height = info->height;
 	texture.usage = USAGE_TARGET_AND_READ;
@@ -250,7 +252,7 @@ uint32_t wm_surface_texture(const struct WMTTextureInfo *info, uint32_t *view, u
 	*handle_out = handle;
 	if (handle <= RUXNPVG_MAX_SURFACES)
 		handle_refs[handle]++;
-	*view = surface_view(number, info->pixel_format, resource_id);
+	*view = surface_view(number, wm_base_format(info->pixel_format), resource_id);
 	pvg_log("surface texture %u: %ux%u, surface %lu, token %016llx (%s), view %u, resource id %llu", number,
 		info->width, info->height, handle, (unsigned long long)token,
 		request.import ? "imported" : "made here", *view, (unsigned long long)*resource_id);

@@ -143,7 +143,8 @@ umd_x86_objects=
 # shellcheck disable=SC2086
 for file in umd_adapter umd_device umd_format umd_resource umd_present umd_stubs umd_log umd_util \
 		$umd_capture umd_inner umd_resource_inner umd_view umd_state umd_shader umd_draw umd_compute umd_blt umd_dxbc umd_md5 \
-		umd_residency umd_video; do
+		umd_residency umd_video \
+		umd12_inner umd12_adapter umd12_device umd12_resource umd12_state umd12_cmdlist umd12_present; do
 	# shellcheck disable=SC2086
 	"$umd_cc" $umd_arm64 $lab_log -c "$src/$file.c" -o "$out/umd-arm64/$file.o"
 	umd_objects="$umd_objects $out/umd-arm64/$file.o"
@@ -202,13 +203,13 @@ EOF_RC
 if [ "$arm64x" = 1 ]; then
 	# shellcheck disable=SC2086
 	"$umd_link" /nologo /machine:arm64x /dll /subsystem:windows /nodefaultlib /release /force:multiple \
-		/entry:DllMain /export:OpenAdapter10_2 /out:"$out/ruxnumd-unsigned.dll" \
+		/entry:DllMain /export:OpenAdapter10_2 /export:OpenAdapter12 /out:"$out/ruxnumd-unsigned.dll" \
 		$umd_objects $umd_ec_objects "$out/ruxnumd.res" \
 		"$mingw_lib/libkernel32.a" "$mingw_lib/libadvapi32.a" "$mingw_lib/libdxguid.a" "$mingw_lib/libmingwex.a"
 else
 	# shellcheck disable=SC2086
 	"$umd_link" /nologo /machine:arm64 /dll /subsystem:windows /nodefaultlib /release /force:multiple \
-		/entry:DllMain /export:OpenAdapter10_2 /out:"$out/ruxnumd-unsigned.dll" \
+		/entry:DllMain /export:OpenAdapter10_2 /export:OpenAdapter12 /out:"$out/ruxnumd-unsigned.dll" \
 		$umd_objects "$out/ruxnumd.res" \
 		"$sdk_lib/kernel32.Lib" "$sdk_lib/AdvAPI32.Lib" "$sdk_lib/dxguid.lib"
 fi
@@ -217,7 +218,7 @@ sign "$out/ruxnumd-unsigned.dll" "$out/ruxnumd.dll"
 if [ "$wow64" = 1 ]; then
 	# shellcheck disable=SC2086
 	"$umd_link" /nologo /machine:x86 /safeseh:no /dll /subsystem:windows /nodefaultlib /release /force:multiple \
-		/entry:DllMain /export:OpenAdapter10_2=_OpenAdapter10_2@4 /out:"$out/ruxnumd32-unsigned.dll" \
+		/entry:DllMain /export:OpenAdapter10_2=_OpenAdapter10_2@4 /export:OpenAdapter12=_OpenAdapter12@4 /out:"$out/ruxnumd32-unsigned.dll" \
 		$umd_x86_objects "$out/ruxnumd.res" \
 		"$mingw_x86_lib/libkernel32.a" "$mingw_x86_lib/libadvapi32.a" "$mingw_x86_lib/libdxguid.a" "$mingw_x86_lib/libmingwex.a" "$clang_rt_i386"
 	sign "$out/ruxnumd32-unsigned.dll" "$out/ruxnumd32.dll"
@@ -228,6 +229,10 @@ if [ "$wow64" = 1 ]; then
 	}
 	grep -q "Name: OpenAdapter10_2$" "$out/ruxnumd32-inspect.txt" || {
 		echo "error: ruxnumd32.dll missing OpenAdapter10_2 export" >&2
+		exit 1
+	}
+	grep -q "Name: OpenAdapter12$" "$out/ruxnumd32-inspect.txt" || {
+		echo "error: ruxnumd32.dll missing OpenAdapter12 export" >&2
 		exit 1
 	}
 fi

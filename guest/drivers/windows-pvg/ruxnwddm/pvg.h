@@ -67,20 +67,18 @@ ULONG64 pvg_task_bytes(void);
 // 4,096 and 16,384 entries each over several pages (harness scenes
 // object-3000 and object-16000); a list of one count with the other at one
 // page was refused.
-#define TASK_MAX_OBJECTS	16384
+#define TASK_MAX_OBJECTS	32768
 // The object list has 12 bytes an object number and the placement list 16,
 // each over whole pages of its own, page by page (not one block).
 #define TASK_OBJECT_LIST_PAGES	\
 	((TASK_MAX_OBJECTS * 12 + RUXNWDDM_PAGE_SIZE - 1) / RUXNWDDM_PAGE_SIZE)
 #define TASK_PLACEMENT_LIST_PAGES	\
 	((TASK_MAX_OBJECTS * 16 + RUXNWDDM_PAGE_SIZE - 1) / RUXNWDDM_PAGE_SIZE)
-// The driver's part of a task: the object list, the placement list and 128
+// The driver's part of a task: the object list, the placement list and 256
 // pages of descriptions (entered as they are needed), then the buffer
-// objects from 4 MiB on. 16 pages ran out at 2,064 objects in run rn82
-// (a texture's description takes two 64-byte pieces); 128 give every
-// object number up to 128 bytes.
-#define TASK_DESCRIPTION_PAGES	128
-#define TASK_FIRST_BO_PAGE	256
+// objects from 8 MiB on.
+#define TASK_DESCRIPTION_PAGES	256
+#define TASK_FIRST_BO_PAGE	512
 // Descriptions are given room in pieces of this size.
 #define TASK_DESCRIPTION_SLOT	64
 #define TASK_DESCRIPTION_SLOTS	\

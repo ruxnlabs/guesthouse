@@ -121,6 +121,8 @@ jobs:
             "$ROOT/build/dxmt-win/obj-x86/winemetal32.dll" \
             "$ROOT/build/dxmt-win/stick/ruxnd3d11.dll" \
             "$ROOT/build/dxmt-win/stick/ruxnd3d11_32.dll" \
+            "$ROOT/build/dxmt-win/stick/ruxnd3d12.dll" \
+            "$ROOT/build/dxmt-win/stick/ruxnd3d12_32.dll" \
             "$ROOT/build/dxmt-win/stick/ruxndxgi.dll" \
             "$ROOT/build/dxmt-win/stick/ruxndxgi32.dll" \
             "$ROOT/build/vk-win/stick/ruxnvk.dll" \

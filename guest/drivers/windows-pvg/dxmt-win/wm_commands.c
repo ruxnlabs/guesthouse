@@ -33,6 +33,7 @@ obj_handle_t MTLCommandQueue_commandBuffer(obj_handle_t queue)
 	if (cb && command_memory_count)
 		cb->memory = command_memory[--command_memory_count];
 	if (cb && (cb->memory.chunk || allocate(COMMAND_BYTES, WM_USE_COMMANDS, &cb->memory))) {
+		cb->queue = queue;
 		pvg_wire_init(&cb->wire, address(&cb->memory), COMMAND_BYTES);
 		cb->inline_low = COMMAND_BYTES;
 		cb->status = WMTCommandBufferStatusNotEnqueued;
@@ -107,6 +108,7 @@ static bool lookup(void *context, obj_handle_t handle, struct pvgx_info *info)
 		info->number = o->u.state.number;
 		return true;
 	case K_PLACEHOLDER:
+		pvg_log("FAILED: placeholder pipeline '%s' used", o->u.placeholder_name);
 		info->kind = PVGX_PLACEHOLDER;
 		return true;
 	default:
@@ -162,6 +164,7 @@ static void clear_fresh_buffers(const struct command_buffer *cb)
 static void flush_pending(struct command_buffer *cb)
 {
 	if (cb->segments) {
+		wm_residency_apply(cb);
 		if (!cb->failed && !submit(cb))
 			cb->failed = true;
 		clear_fresh_buffers(cb);
@@ -204,12 +207,15 @@ static void init_encoder_segment(struct command_buffer *cb, struct encoder *e, e
 	e->segment = cb->wire.used;
 	pvgx_encoder_init(&e->x, &cb->wire, lookup, note, cb, &cb->resources);
 	e->x.inline_bytes = inline_bytes;
-	if (kind == E_RENDER)
+	if (kind == E_RENDER) {
 		pvgx_begin_render(&e->x, pass);
-	else if (kind == E_BLIT)
+		wm_residency_encode_render(cb, &e->x);
+	} else if (kind == E_BLIT) {
 		pvg_wire_begin_blit(&cb->wire);
-	else
+	} else {
 		pvg_wire_begin_compute(&cb->wire);
+		wm_residency_encode_compute(cb, &e->x);
+	}
 }
 
 static obj_handle_t begin_encoder(obj_handle_t command_buffer, enum encoder_kind kind,
@@ -647,9 +653,25 @@ void MTLCommandBuffer_commit(obj_handle_t cmdbuf)
 		goto done_sync;
 	}
 	if (!cb->segments) {
+		if (wm_own_ring && in_flight_count > 0) {
+			unsigned last = (in_flight_head + in_flight_count - 1) % MOST_IN_FLIGHT;
+			struct command_buffer *lcb = in_flight[last].cb;
+
+			if (cb->signals && lcb->signals + cb->signals <= MOST_SIGNALS) {
+				for (i = 0; i < cb->signals; i++) {
+					lcb->signal_event[lcb->signals] = cb->signal_event[i];
+					lcb->signal_value[lcb->signals] = cb->signal_value[i];
+					lcb->signals++;
+				}
+				cb->signals = 0;
+			} else {
+				wm_drain_in_flight();
+			}
+		}
 		cb->status = WMTCommandBufferStatusCompleted;
 		goto done_sync;
 	}
+	wm_residency_apply(cb);
 	if (wm_own_ring && ensure_retire_thread()) {
 		while (in_flight_count == MOST_IN_FLIGHT)
 			SleepConditionVariableCS(&retire_cv, &lock, INFINITE);
