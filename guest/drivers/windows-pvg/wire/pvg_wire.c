@@ -430,8 +430,7 @@ pvg_wire_compressed_texture(void *out, size_t size, uint32_t number, const struc
                             uint32_t page, uint32_t block_width, uint32_t block_height, uint32_t block_bytes)
 {
    uint32_t last = texture->levels ? texture->levels - 1 : 0;
-   bool held = (texture->type == TYPE_2D || texture->type == TYPE_2D_ARRAY ||
-                texture->type == TYPE_CUBE || texture->type == TYPE_3D) &&
+   bool held = (texture->type == TYPE_2D || texture->type == TYPE_2D_ARRAY || texture->type == TYPE_CUBE || texture->type == TYPE_3D) &&
                texture->samples == 1 && block_width == 4 && block_height == 4 &&
                (block_bytes == 8 || block_bytes == 16) && level_size(texture->width, last) >= 4 &&
                level_size(texture->height, last) >= 4;
