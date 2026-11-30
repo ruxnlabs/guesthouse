@@ -4,7 +4,7 @@ import SwiftUI
 
 /// The tabs of a machine's pane.
 enum MachineTab: String, CaseIterable, Identifiable {
-    case overview, sharing, hardware, details
+    case overview, sharing, hardware, snapshots, details
 
     var id: String { rawValue }
 
@@ -13,6 +13,7 @@ enum MachineTab: String, CaseIterable, Identifiable {
         case .overview: "Overview"
         case .sharing: "Sharing"
         case .hardware: "Hardware"
+        case .snapshots: "Snapshots"
         case .details: "Details"
         }
     }
@@ -70,6 +71,7 @@ struct MachineView: View {
         case .overview: OverviewTab(machine: machine)
         case .sharing: SharingTab(machine: machine)
         case .hardware: HardwareTab(machine: machine)
+        case .snapshots: SnapshotsTab(machine: machine)
         case .details: DetailsTab(machine: machine, dialogs: $dialogs)
         }
     }

@@ -45,6 +45,21 @@ char *guesthouse_machine_set_graphics(const char *id, const char *graphics);
  * Answers {"ok": true, "size_bytes": N} or {"error": "..."}. */
 char *guesthouse_machine_grow_disk(const char *id, uint64_t size_gb);
 
+/* Machine `id`'s snapshots, oldest first: {"snapshots": [{"id", "name", "taken", "own_bytes"}],
+ * "most": N, "longest_name": N}, `taken` in seconds since 1970 and `own_bytes` what deleting one
+ * frees (null where the volume doesn't say), or {"error": "..."}. */
+char *guesthouse_snapshot_list(const char *id);
+
+/* Takes a snapshot of stopped machine `id` called `name`, as APFS clones of its disk and firmware
+ * settings. {"ok": true, "id": N} or {"error": "..."}. */
+char *guesthouse_snapshot_take(const char *id, const char *name);
+
+/* Puts stopped machine `id` back as its snapshot `snapshot` has it. {"ok": true} or {"error"}. */
+char *guesthouse_snapshot_go_back(const char *id, uint64_t snapshot);
+
+/* Deletes machine `id`'s snapshot `snapshot`. {"ok": true} or {"error": "..."}. */
+char *guesthouse_snapshot_delete(const char *id, uint64_t snapshot);
+
 /* Makes a bug report and writes it in the Reports folder, without sending it. `request` is JSON
  * ({"machine", "kind", "description", "contact", "include_serial", "machine_running",
  * "app_version", "driver_version"}, each optional). Answers {"archive", "folder", "files",

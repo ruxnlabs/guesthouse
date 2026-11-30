@@ -19,12 +19,14 @@ I'm saying the awkward parts first, because you should know them before you buil
 - The Windows graphics driver and the Ubuntu one, installed at the end of an install. The Windows driver is test signed, so a Windows guest runs with test signing on.
 - Viewing a machine from another device, with pairing. It needs `rmhost`, which is in `mac/rmhost` and built with `sh mac/rmhost/build.sh`.
 - Sending a bug report, with a preview of what is in it first.
+- Snapshots of a machine that is turned off: taking one, going back to one and deleting one. Each is a clone of the disk and the firmware settings, so it shares space with them until either changes.
 
 ## What doesn't work yet
 
 - No signed release. Nothing here has been notarised, and the driver package isn't published, so an install from a clean Mac stops at the driver step and offers to go on without it.
 - Windows needs an installer you download yourself. Microsoft's page can't be automated.
-- Snapshots, shared folders and sound are not built.
+- Shared folders and sound are not built.
+- A snapshot of a running machine. A machine has to be turned off to take one or go back to one, and its disk has to be on an APFS volume with its folder.
 - The screen window doesn't pass every key to the guest. Command-Tab, Mission Control, and the Globe key stay with the Mac.
 - It has been tried on one Mac and one kind of GPU. Expect rough edges.
 

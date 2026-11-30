@@ -32,8 +32,8 @@ use install::{Sizes, Tools};
 mod pairing;
 mod share;
 
-/// The pid file in a machine's run folder.
-const PID_FILE: &str = "machine.pid";
+/// The pid file in a machine's run folder, which also tells snapshots the machine runs.
+pub const PID_FILE: &str = "machine.pid";
 /// QEMU's own output, and so the reason it did not start.
 const LOG_FILE: &str = "qemu.log";
 const POLL: Duration = Duration::from_millis(200);
@@ -347,6 +347,7 @@ impl Agent {
         refresh_hz: Option<u16>,
     ) -> Result<(), String> {
         let machine = store::find(&self.shared.config.machines, id)?;
+        crate::snapshots::finish_going_back(&machine)?;
         let mut launch = machine
             .launch
             .ok_or("this machine has no firmware files in machine.json, so it cannot be started")?;
