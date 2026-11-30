@@ -114,6 +114,7 @@ targets:
       - App/GuestPassword.swift
       - App/ScreenCursor.swift
       - App/ScreenSizing.swift
+      - App/SnapshotText.swift
       - App/ProblemText.swift
       - App/ReportText.swift
       - App/UpdateText.swift

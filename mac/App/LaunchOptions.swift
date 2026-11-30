@@ -47,7 +47,7 @@ nonisolated enum LaunchOptions {
     static let installStatus: String? = value(after: "--install-status")
     static let installCancel: String? = value(after: "--install-cancel")
 
-    /// `--tab overview|sharing|hardware|details`: the page a machine opens on, for trying each.
+    /// `--tab overview|sharing|hardware|snapshots|details`: the page a machine opens on, for trying each.
     static let tab: String? = value(after: "--tab")
 
     /// `--quit-after SECONDS`: quit the app that many seconds after launch.
