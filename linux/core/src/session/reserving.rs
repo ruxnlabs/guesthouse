@@ -10,7 +10,7 @@ use crate::deferred::DeferredAction;
 use crate::gpu_addresses::{ALLOCATION_ALIGN, AddressUse, GPU_RANGES, Window};
 use crate::tables::{Mapping, ReservedRange};
 use guesthouse_backend::{Backend, GuestMemory, MemoryKind, RangeView, SpaceId};
-use guesthouse_messages::address::{ReserveRequest, freed_address};
+use guesthouse_messages::address::{PAGE_SIZE, ReserveRequest, freed_address};
 use guesthouse_messages::wire::{align_up, put_u64};
 use guesthouse_messages::{MessageHeader, Status};
 
@@ -62,13 +62,38 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         mapped.map(|mapping| (mapping.address, mapping.address + mapping.length)).collect()
     }
 
-    /// The exact range asked for, if it is in the ranges and free in this space.
-    fn place_at(&mut self, base: u64, size: u64, space: SpaceId) -> Option<u64> {
+    /// Why `base..base + size` cannot be placed in `space`, if anything blocks it.
+    ///
+    /// A guest-placed reservation only checks live state in this space: an allocation the guest
+    /// already freed whose unmap is waiting for the GPU (`deferred`) is cleared when the guest maps
+    /// there, so it should not block the guest's own address pool.
+    fn place_at_conflict(&self, base: u64, size: u64, space: SpaceId) -> Option<&'static str> {
         if !in_one_range(base, size) {
-            return None;
+            return Some("outside GPU ranges");
         }
-        let free = !self.taken_in(space).iter().any(|&(start, end)| start < base + size && base < end);
-        free.then(|| self.place(base, size))
+        let end = base + size;
+        let overlaps = |(start, finish): (u64, u64)| start < end && base < finish;
+        if self
+            .reserved_addresses
+            .iter()
+            .filter(|range| range.space == space)
+            .any(|range| overlaps((range.address, range.address + range.size)))
+        {
+            return Some("overlaps a reservation");
+        }
+        if self
+            .allocations
+            .values()
+            .flat_map(|allocation| &allocation.mappings)
+            .filter(|mapping| mapping.space == space)
+            .any(|mapping| overlaps((mapping.address, mapping.address + mapping.length)))
+        {
+            return Some("overlaps a live mapping");
+        }
+        if self.gpu_addresses.host_ranges().iter().copied().any(overlaps) {
+            return Some("overlaps a host range");
+        }
+        None
     }
 
     fn place(&mut self, base: u64, size: u64) -> u64 {
@@ -156,16 +181,36 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let space = self.space_for(process)?;
         let (protection, driver_protection) = ReserveRequest::protections(message).unwrap_or_default();
         let view = RangeView { surface: self.described_surface(process, request.size), driver_protection };
+        let align = if request.base == 0 { ALLOCATION_ALIGN } else { PAGE_SIZE };
         let room = self.reserved_addresses.len() < super::limits::MOST_RESERVED_RANGES
             && !self.address_share_passed(space, request.size);
-        let found = request.size.checked_add(ALLOCATION_ALIGN).filter(|_| room).and_then(|_| {
-            let size = align_up(request.size, ALLOCATION_ALIGN);
-            let found = match request.base {
-                0 => self.find_room(window_of(&request), size, space),
-                base => self.place_at(base, size, space).map(|base| (base, true)),
+        let mut refused = None;
+        let found = if !room {
+            refused = Some("reservation limit reached");
+            None
+        } else if request.size.checked_add(align).is_none() {
+            refused = Some("size overflow");
+            None
+        } else {
+            let size = align_up(request.size, align);
+            let placed = match request.base {
+                0 => {
+                    let found = self.find_room(window_of(&request), size, space);
+                    if found.is_none() {
+                        refused = Some("no room in window");
+                    }
+                    found
+                }
+                base => match self.place_at_conflict(base, size, space) {
+                    Some(why) => {
+                        refused = Some(why);
+                        None
+                    }
+                    None => Some((self.place(base, size), true)),
+                },
             };
-            found.map(|(address, placed)| ReservedRange { address, size, space, placed, view })
-        });
+            placed.map(|(address, placed)| ReservedRange { address, size, space, placed, view })
+        };
         let address = found.map_or(NO_ADDRESS, |range| range.address);
         log::debug!(
             "reservation in process {process:#x} {request:x?} got {address:#x}, protection {protection:#x}, \
@@ -176,7 +221,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         }
         match found {
             Some(range) => self.reserved_addresses.push(range),
-            None => log::warn!("refused a reservation: {request:x?}"),
+            None => {
+                let why = refused.unwrap_or("refused");
+                log::warn!("refused a reservation ({why}): {request:x?}");
+            }
         }
         put_u64(out, address);
         put_u64(out, 0);

@@ -13,6 +13,8 @@ mod indirect;
 mod limits;
 mod mapping;
 mod reserving;
+#[cfg(test)]
+mod reserving_tests;
 mod sync;
 #[cfg(test)]
 mod tests;
