@@ -96,7 +96,7 @@ struct Settings {
     #[serde(default)]
     allow_remote_view: bool,
     /// A privacy choice, so off unless the person turned it on, as on the Linux host: no text
-    /// crosses between the Mac's clipboard and a Linux machine's.
+    /// crosses between the Mac's clipboard and a machine's.
     #[serde(default)]
     clipboard: bool,
     /// Where the graphics device lives. A file without the key means the guarded path, which is
@@ -120,7 +120,7 @@ pub struct Machine {
     pub frames: Option<String>,
     /// The QMP socket that takes the machine's input, if it has one.
     pub qmp: Option<String>,
-    /// The socket of a Linux machine's clipboard port, if the agent starts it.
+    /// The socket of a Linux or Windows machine's clipboard port, if the agent starts it.
     pub clipboard: Option<String>,
     /// Where it stands as the store knows it (always off); the agent knows better once it runs.
     pub state: State,
@@ -209,7 +209,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         qmp,
         clipboard: launch
             .as_ref()
-            .filter(|launch| launch.kind == crate::launch::LINUX)
+            .filter(|launch| crate::launch::has_clipboard_port(&launch.kind))
             .map(|launch| launch.clipboard_socket.display().to_string()),
         state: State::Off,
         folder: folder.display().to_string(),
@@ -446,6 +446,7 @@ mod tests {
         assert_eq!(machine.state, State::Off);
         assert_eq!(machine.frames, None);
         assert_eq!(machine.qmp, None);
+        assert_eq!(machine.clipboard, None, "a machine the agent does not start has no port");
         assert_eq!(machine.folder, store.join("win").display().to_string());
     }
 
@@ -568,6 +569,8 @@ mod tests {
         assert_eq!(machine.frames.as_deref(), Some("guesthouse.win"));
         assert_eq!(machine.qmp, Some(run.join("input.sock").display().to_string()));
         assert_eq!(machine.modes, ["1024x768@60"]);
+        // The app gives a Windows machine the clipboard's port, as it does a Linux one.
+        assert_eq!(machine.clipboard, Some(run.join("clip.sock").display().to_string()));
         let launch = machine.launch.unwrap();
         // Relative names are inside the machine's folder, absolute ones stay as they are.
         assert_eq!(launch.disk, machines.join("win/win.img"));

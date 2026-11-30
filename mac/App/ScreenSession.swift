@@ -39,7 +39,7 @@ final class ScreenSession {
     let qmpSocket: String?
     /// The machine's input while the window is open and the machine has a QMP socket.
     private(set) var input: GuestInput?
-    /// The socket of a Linux machine's clipboard port.
+    /// The socket of a Linux or Windows machine's clipboard port.
     let clipboardSocket: String?
     /// The machine's clipboard while a window is open and the person shares it (Hardware).
     @ObservationIgnored private var clipboard: GuestClipboard?

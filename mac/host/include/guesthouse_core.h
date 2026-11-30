@@ -145,8 +145,8 @@ void guesthouse_input_release_all(GuesthouseInput *input);
 /* Lets go of everything held and closes the socket. NULL is allowed. */
 void guesthouse_input_close(GuesthouseInput *input);
 
-/* A Linux machine's clipboard port: text shared between the Mac's clipboard and the guest's
- * while a window shows the machine. Opaque. No call waits on QEMU or on the guest. */
+/* A Linux or Windows machine's clipboard port: text shared between the Mac's clipboard and the
+ * guest's while a window shows the machine. Opaque. No call waits on QEMU or on the guest. */
 typedef struct GuesthouseClipboard GuesthouseClipboard;
 
 /* Starts sharing with machine `id` through the socket at `path` (its `clipboard`), which need

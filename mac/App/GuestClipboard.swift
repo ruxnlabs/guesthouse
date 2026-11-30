@@ -2,7 +2,7 @@
 import AppKit
 import GuesthouseCore
 
-/// A Linux machine's clipboard port, through the core. The core never waits on QEMU or on the
+/// A Linux or Windows machine's clipboard port, through the core. The core never waits on QEMU or on the
 /// guest, and knows which text both ends have already. Whoever opens one closes it.
 final class GuestClipboard {
     private var handle: OpaquePointer?

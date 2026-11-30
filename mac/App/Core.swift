@@ -15,7 +15,7 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
     let frames: String?
     /// The QMP socket that takes the machine's input, if any.
     let qmp: String?
-    /// The socket of a Linux machine's clipboard port, if the agent starts it.
+    /// The socket of a Linux or Windows machine's clipboard port, if the agent starts it.
     let clipboard: String?
     let state: String
     let folder: String
