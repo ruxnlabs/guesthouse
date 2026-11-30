@@ -33,6 +33,8 @@ guesthouse-account-core.workspace = true
 guesthouse-answers-core.workspace = true
 guesthouse-state-core.workspace = true
 guesthouse-basics.workspace = true
+# A machine's snapshots: their names, how many, and the index of each one's folder of clones.
+guesthouse-snapshot-core.workspace = true
 # Whether a newer Guesthouse is out, for every host.
 guesthouse-update-check.workspace = true
 

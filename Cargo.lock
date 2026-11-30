@@ -1184,6 +1184,7 @@ dependencies = [
  "guesthouse-basics",
  "guesthouse-remote-view-core",
  "guesthouse-report-core",
+ "guesthouse-snapshot-core",
  "guesthouse-state-core",
  "guesthouse-update-check",
  "libc",

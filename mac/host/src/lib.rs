@@ -29,6 +29,8 @@ pub mod report_ffi;
 pub mod rules;
 pub mod screen_size;
 pub mod server;
+pub mod snapshots;
+pub mod snapshots_ffi;
 pub mod start_checks;
 pub mod state;
 pub mod store;
