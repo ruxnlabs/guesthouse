@@ -99,6 +99,10 @@ struct Settings {
     /// crosses between the Mac's clipboard and a machine's.
     #[serde(default)]
     clipboard: bool,
+    /// Sound for a Linux machine, on unless the person turned it off, as on the Linux host. Off,
+    /// the guest's sound card plays into nothing.
+    #[serde(default = "default_on")]
+    sound: bool,
     /// Where the graphics device lives. A file without the key means the guarded path, which is
     /// what every machine is meant to use; `qemu` is chosen on purpose.
     #[serde(default)]
@@ -135,6 +139,8 @@ pub struct Machine {
     pub remote_view: bool,
     /// Whether the person turned on sharing copied text with this machine (`clipboard`).
     pub clipboard_shared: bool,
+    /// Whether the machine's sound plays on the Mac (`sound`, on unless turned off).
+    pub sound: bool,
     /// `guarded` (the graphics process behind QEMU's pvg-fwd) or `qemu` (QEMU's own device).
     pub graphics: String,
     /// The port the screen is shared on, once one has been chosen for this machine.
@@ -217,6 +223,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         modes: launch.as_ref().map(|l| l.modes.clone()).unwrap_or_default(),
         remote_view: settings.allow_remote_view,
         clipboard_shared: settings.clipboard,
+        sound: settings.sound,
         graphics: settings.graphics.name().to_string(),
         remote_port: settings.remote_port,
         launch,
@@ -231,6 +238,10 @@ pub fn clipboard_enabled(file: &Path) -> bool {
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|settings| settings["clipboard"].as_bool())
         .unwrap_or(false)
+}
+
+fn default_on() -> bool {
+    true
 }
 
 /// A path from `machine.json`: as it is when absolute, else inside the machine's own folder.
@@ -325,6 +336,9 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         scale: DEFAULT_SCALE,
         // The Mac's, when the machine starts (agent).
         keyboard: None,
+        // The QEMU's, when the machine starts (agent).
+        sound: false,
+        sound_on: settings.sound,
         host_socket: run_dir.join("host.sock"),
         host_control: run_dir.join("control.sock"),
         cores: settings.cores,

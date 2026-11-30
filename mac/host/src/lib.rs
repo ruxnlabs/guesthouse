@@ -35,6 +35,7 @@ pub mod screen_size;
 pub mod server;
 pub mod snapshots;
 pub mod snapshots_ffi;
+pub mod sound;
 pub mod start_checks;
 pub mod state;
 pub mod store;

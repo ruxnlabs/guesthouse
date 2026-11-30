@@ -67,6 +67,7 @@ struct HardwareTab: View {
                 sizeSection
                 screenSection
                 if machine.clipboard != nil { clipboardSection }
+                if machine.kind == "linux" && machine.startable { soundSection }
                 graphicsSection
             }
             .formStyle(.grouped)
@@ -185,6 +186,24 @@ struct HardwareTab: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Share copied text with this Mac")
                     Text("While the machine's window is open, text you copy on the Mac can be pasted in the machine, and text copied there on the Mac. Off unless you turn it on. A machine installed before this needs its driver package updated first.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    /// Only a Linux machine the app starts has the sound card.
+    private var soundSection: some View {
+        Section("Sound") {
+            Toggle(isOn: Binding(
+                get: { machine.sound },
+                set: { library.setSound(machine, on: $0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Play the machine's sound on this Mac")
+                    Text(running
+                        ? "Takes effect the next time the machine starts. There is no microphone."
+                        : "The machine always has a sound card; off, it plays into nothing. There is no microphone.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }

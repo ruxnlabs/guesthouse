@@ -67,6 +67,15 @@ extension Library {
         reload()
     }
 
+    /// Turns the machine's sound on or off. It takes effect when the machine next starts.
+    func setSound(_ machine: Machine, on: Bool) {
+        if let problem = Core.setSound(machine: machine.agentID, on: on) {
+            requestProblem = problem
+            return
+        }
+        reload()
+    }
+
     /// Opens pairing for the next new device, for a short time. The agent closes it again.
     func pairNewDevice(_ machine: Machine) {
         let rmhost = self.rmhost.path

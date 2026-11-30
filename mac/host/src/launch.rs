@@ -9,11 +9,11 @@
 //! process's command line and `qemu_args` makes QEMU's for either path, by `Launch::graphics`.
 //! Lines of run.sh that are only for debugging (the `-trace` options) are left out.
 //!
-//! A Linux machine (`kind` `linux`) gets three things more: QEMU's user-mode network with a
-//! virtio card, which its packages come over; its clock in UTC, as Linux keeps it; and the scale
-//! its desktop should draw at, as a firmware file the guest reads (`SCALE_FILE`). A Windows
-//! machine's line is run.sh's, plus the relative mouse that both kinds have beside the tablet,
-//! for games (`RELATIVE_MOUSE`). Both get the clipboard's port last.
+//! A Linux machine (`kind` `linux`) gets four things more: QEMU's user-mode network with a
+//! virtio card, which its packages come over; its clock in UTC, as Linux keeps it; the scale its
+//! desktop should draw at, as a firmware file the guest reads (`SCALE_FILE`); and a sound card
+//! (`SOUND_CARD`). A Windows machine's line is run.sh's, plus the relative mouse that both kinds
+//! have beside the tablet, for games (`RELATIVE_MOUSE`). Both get the clipboard's port last.
 
 use guesthouse_basics::text::qemu_value;
 use std::path::{Path, PathBuf};
@@ -57,6 +57,14 @@ pub const RELATIVE_MOUSE: &str = "usb-mouse";
 pub fn has_clipboard_port(kind: &str) -> bool {
     kind == LINUX || kind == WINDOWS
 }
+
+/// A Linux machine's sound card and what is plugged into it, as the Linux host gives a machine:
+/// Intel's HD Audio with a line out and no input, so nothing ever asks for the Mac's microphone.
+pub const SOUND_CARD: &str = "ich9-intel-hda";
+pub const SOUND_OUTPUT: &str = "hda-output";
+
+/// QEMU's sound through the Mac's own, for a QEMU built with it (`qemu/mac/build.sh`).
+pub const SOUND_BACKEND: &str = "coreaudio";
 
 /// The system's serial number in the firmware's tables while a Linux machine has its answers: what
 /// cloud-init reads as "the seed is NoCloud's".
@@ -122,6 +130,14 @@ pub struct Launch {
     /// The Mac's keyboard layout for a Linux guest, as XKB names it (`KEYBOARD_FILE`), when it is
     /// known: set when the machine starts. Not passed to other guests.
     pub keyboard: Option<String>,
+    /// Whether the QEMU that runs a Linux machine can play on the Mac (`SOUND_BACKEND`), which
+    /// the agent asks it when the machine starts. The guest has its sound card either way; with
+    /// a QEMU that cannot play, what it plays goes nowhere.
+    pub sound: bool,
+    /// The person's switch for the machine's sound (`sound` in `machine.json`, on unless turned
+    /// off, as on the Linux host). Off, the card is still there and plays into nothing, as with a
+    /// QEMU that cannot play.
+    pub sound_on: bool,
     pub cores: u32,
     pub memory_mb: u64,
     pub disk: PathBuf,
@@ -228,6 +244,13 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     }
     add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd", "-device", "usb-tablet"]);
     add(&["-device", RELATIVE_MOUSE]);
+    if linux {
+        // The card is there whether or not this QEMU can play, so a machine's devices do not
+        // change with the QEMU it is started by.
+        let (backend, id) = if launch.sound { (SOUND_BACKEND, "sound") } else { ("none", "silent") };
+        add(&["-audiodev", &format!("{backend},id={id}")]);
+        add(&["-device", SOUND_CARD, "-device", &format!("{SOUND_OUTPUT},audiodev={id}")]);
+    }
     add(&["-drive", &format!("if=none,id=hd,format=raw,file={},discard=unmap", value(&launch.disk))]);
     add(&["-device", "nvme,drive=hd,serial=win0,bootindex=1"]);
     // No ramfb: Windows draws into the PV device's own framebuffer.
@@ -353,6 +376,8 @@ mod tests {
             kind: "windows".into(),
             scale: DEFAULT_SCALE,
             keyboard: None,
+            sound: false,
+            sound_on: true,
             cores: 4,
             memory_mb: 6144,
             disk: "/m/win/win.img".into(),
@@ -524,10 +549,10 @@ mod tests {
     }
 
     /// A Linux machine's line is the Windows one with the clock in UTC and the scale file after
-    /// `-rtc`, on either path; both get the user-mode network, `virtio-net-pci` and the
-    /// clipboard's port at the end.
+    /// `-rtc`, and the sound card after the mouse, on either path; both get the user-mode network,
+    /// `virtio-net-pci` and the clipboard's port at the end.
     #[test]
-    fn a_linux_machine_differs_from_a_windows_one_in_its_clock_and_scale_alone() {
+    fn a_linux_machine_gets_a_network_its_scale_and_sound_and_nothing_else_changes() {
         for (graphics, windows) in
             [(Graphics::Qemu, qemu_args(&launch())), (Graphics::Guarded, qemu_args(&guarded()))]
         {
@@ -539,6 +564,16 @@ mod tests {
             want[rtc + 1] = "base=utc".into();
             let scale = ["-fw_cfg", "name=opt/com.ruxn.guesthouse/scale,string=1"];
             want.splice(rtc + 2..rtc + 2, scale.map(String::from));
+            let mouse = want.iter().position(|arg| arg == "usb-mouse").unwrap();
+            let more = [
+                "-audiodev",
+                "none,id=silent",
+                "-device",
+                "ich9-intel-hda",
+                "-device",
+                "hda-output,audiodev=silent",
+            ];
+            want.splice(mouse + 1..mouse + 1, more.map(String::from));
             for (index, (got, want)) in got.iter().zip(&want).enumerate() {
                 assert_eq!(got, want, "argument {index}");
             }
@@ -575,6 +610,23 @@ mod tests {
         assert_eq!(args[scale + 2], "name=opt/com.ruxn.guesthouse/keyboard,string=ch fr");
         let windows = Launch { keyboard: Some("de".into()), ..guarded() };
         assert!(!qemu_args(&windows).iter().any(|arg| arg.contains("keyboard")));
+    }
+
+    #[test]
+    fn sound_plays_on_the_mac_only_through_a_qemu_that_can_and_only_a_linux_machine_has_it() {
+        let after = |args: &[String], option: &str| {
+            args.iter().position(|arg| arg == option).map(|at| args[at + 1].clone())
+        };
+        let silent = qemu_args(&Launch { kind: LINUX.into(), ..guarded() });
+        assert_eq!(after(&silent, "-audiodev").as_deref(), Some("none,id=silent"));
+        assert!(silent.contains(&"hda-output,audiodev=silent".to_string()));
+        let playing = qemu_args(&Launch { kind: LINUX.into(), sound: true, ..guarded() });
+        assert_eq!(after(&playing, "-audiodev").as_deref(), Some("coreaudio,id=sound"));
+        assert!(playing.contains(&"hda-output,audiodev=sound".to_string()));
+        // No input on the card: nothing of the machine's asks for the microphone.
+        assert!(!playing.iter().any(|arg| arg.contains("hda-duplex") || arg.contains("hda-micro")));
+        let windows = qemu_args(&Launch { sound: true, ..guarded() });
+        assert!(!windows.iter().any(|arg| arg == "-audiodev" || arg.contains("hda")));
     }
 
     #[test]

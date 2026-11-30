@@ -102,6 +102,15 @@ pub fn qemu_has_device(program: &Path, device: &str) -> bool {
     cached(program, device, || say(program, &["-device", "help"]).is_some_and(|text| text.contains(device)))
 }
 
+/// Whether QEMU can play through `backend`, from its own list of them (`-audiodev help`), which
+/// has one to a line.
+pub fn qemu_has_audio(program: &Path, backend: &str) -> bool {
+    cached(program, &format!("audio {backend}"), || {
+        say(program, &["-audiodev", "help"])
+            .is_some_and(|text| text.lines().any(|line| line.trim() == backend))
+    })
+}
+
 /// What the graphics process says to `status`: a line such as `ok picture 1024x768 presented 9
 /// read 3 frames 803 refused 0 spoiled false published 803 skipped 0 dropped 0 failed 0`,
 /// as JSON: every word followed by a number becomes a number, `picture` stays "WxH".
@@ -164,6 +173,18 @@ mod tests {
         assert!(qemu_has_device(&has, "pvg-fwd"));
         assert!(!qemu_has_device(&hasnt, "pvg-fwd"));
         let _ = (std::fs::remove_file(has), std::fs::remove_file(hasnt));
+    }
+
+    #[test]
+    fn a_qemu_is_asked_what_it_plays_sound_through() {
+        let plays = script("plays", r#"printf 'Available audio drivers:\nnone\ncoreaudio\nwav\n'"#);
+        let silent = script("silent", r#"printf 'Available audio drivers:\nnone\nwav\n'"#);
+        assert!(qemu_has_audio(&plays, "coreaudio"));
+        assert!(!qemu_has_audio(&silent, "coreaudio"));
+        // A word of the list's heading is not a backend.
+        assert!(!qemu_has_audio(&plays, "audio"));
+        assert!(!qemu_has_audio(Path::new("/no/such/program"), "coreaudio"));
+        let _ = (std::fs::remove_file(plays), std::fs::remove_file(silent));
     }
 
     #[test]

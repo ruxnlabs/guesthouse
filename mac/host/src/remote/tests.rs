@@ -7,6 +7,8 @@ fn launch() -> Launch {
         kind: "windows".into(),
         scale: crate::launch::DEFAULT_SCALE,
         keyboard: None,
+        sound: false,
+        sound_on: true,
         cores: 2,
         memory_mb: 4096,
         disk: "/m/w/disk.img".into(),
