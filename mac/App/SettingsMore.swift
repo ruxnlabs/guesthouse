@@ -70,8 +70,8 @@ enum UpdateCheck {
 }
 
 /// Updates: which version this is, whether a newer one is out (the shared check, the same the Linux
-/// and Windows apps use), and where to get it. It does not download or install anything. A driver's
-/// version in a machine is not reported by the guest yet, so none is shown as if it were known.
+/// and Windows apps use), and where to get it. It does not download or install anything. A machine's
+/// driver is updated from its own page (`DriverSection`).
 struct UpdatesSettings: View {
     @AppStorage(SettingsKey.autoCheckUpdates) private var auto = true
     @AppStorage(SettingsKey.nightlyChannel) private var nightly = false
@@ -105,7 +105,7 @@ struct UpdatesSettings: View {
                     .foregroundStyle(.secondary)
             }
             Section("Graphics drivers in your machines") {
-                Text("A machine's driver is installed when it is made. Which version is in a machine, and updating it, need the machine to report its driver, which it does not yet.")
+                Text("A machine's driver is installed when it is made. Its version, and Install, Update and Reinstall Driver, are on the machine's Hardware page: a newer driver goes in at the machine's next start.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }

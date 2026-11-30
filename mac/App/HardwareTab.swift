@@ -204,22 +204,12 @@ struct HardwareTab: View {
                 Text("QEMU's own device").tag("qemu")
             }
             .disabled(running)
-            LabeledContent("Guesthouse graphics driver") {
-                Text(driverText).foregroundStyle(.secondary)
-            }
+            DriverSection(machine: machine)
             if machine.graphics == "qemu" {
                 Text("QEMU's own device runs inside QEMU, without the guard that protects this Mac. Use it to compare, not for everyday work.")
                     .font(.callout).foregroundStyle(.secondary)
             }
         }
-    }
-
-    /// What is known of the driver in the guest: whether the install put it in. A version and an
-    /// update check need the guest to report one, which it does not yet.
-    private var driverText: String {
-        guard let install = library.install(of: machine) else { return String(localized: "Not reported by this machine") }
-        let installed = install.steps.first { $0.name == "install_driver" }?.status == "done"
-        return installed ? String(localized: "Installed by Guesthouse") : String(localized: "Not installed")
     }
 
     // MARK: Actions

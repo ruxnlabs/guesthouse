@@ -21,6 +21,7 @@ pub use scripts::{
     CLIPBOARD_INSTALL_FILE, CLIPBOARD_SOURCE_FILE, FIRST_LOGON_FILE, FIRST_START_FILE, STATUS_BYTES, STATUS_FILE,
     clipboard_helper_files, first_logon_script, first_start_script,
 };
+pub(crate) use scripts::say_helper;
 
 /// Microsoft's own page for the ARM installer, which the app opens for the person.
 pub const INSTALLER_PAGE: &str = "https://www.microsoft.com/software-download/windows11arm64";

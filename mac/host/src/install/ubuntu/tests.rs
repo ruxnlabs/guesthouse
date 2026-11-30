@@ -137,6 +137,44 @@ fn the_drivers_service_reads_the_version_from_the_manifest_the_package_carries()
     assert_eq!(String::from_utf8_lossy(&out.stdout), "0.1.7");
 }
 
+/// The service's own `request=` line run with `mnt` holding `run_file`, when there is one.
+fn request_read(name: &str, run_file: Option<&str>) -> String {
+    let mnt = std::env::temp_dir().join(format!("gh-runner-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&mnt);
+    std::fs::create_dir_all(&mnt).unwrap();
+    if let Some(text) = run_file {
+        std::fs::write(mnt.join(crate::driver_update::carrier::RUN_FILE), text).unwrap();
+    }
+    let read = DRIVER_RUNNER.lines().find(|l| l.starts_with("request=$(")).unwrap();
+    let script = format!("mnt='{}'\n{read}\nprintf %s \"$request\"", mnt.display());
+    let out = std::process::Command::new("/bin/sh").arg("-c").arg(script).output().unwrap();
+    let _ = std::fs::remove_dir_all(&mnt);
+    assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn the_drivers_service_reads_the_request_the_mac_put_on_the_disk() {
+    use crate::driver_update::carrier;
+    let list = carrier::text("1764460800-reinstall", &[carrier::GRAPHICS_DRIVER]).unwrap();
+    assert_eq!(request_read("list", Some(&list)), "1764460800-reinstall");
+    assert_eq!(request_read("none", None), "", "an install's disk carries no request");
+    assert_eq!(request_read("odd", Some("request ../../x\r\n")), "");
+}
+
+#[test]
+fn a_failed_update_leaves_the_machine_running_on_its_driver_and_says_which() {
+    let update = DRIVER_RUNNER.find("elif [ -n \"$request\" ]; then").unwrap();
+    let install = DRIVER_RUNNER[update..].find("else\n").unwrap() + update;
+    let failed_update = &DRIVER_RUNNER[update..install];
+    assert!(failed_update.contains("say \"graphics-driver failed exit-$code $had\""));
+    assert!(!failed_update.contains("poweroff"));
+    assert!(DRIVER_RUNNER.contains("say \"graphics-driver ok $version\""));
+    assert!(DRIVER_RUNNER.contains("say \"start task 1\""));
+    // Each request once, even of the version already in.
+    assert!(DRIVER_RUNNER.contains("echo \"$request\" > \"$state/driver-request\""));
+}
+
 fn line(sum: char, name: &str) -> String {
     format!("{} *{name}\n", sum.to_string().repeat(64))
 }

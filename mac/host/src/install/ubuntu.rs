@@ -74,11 +74,17 @@ WantedBy=multi-user.target
 ";
 
 /// What the service runs: the package copied off its disk, its `install.sh` run as root (which
-/// says on the serial port how it went), then a restart into the desktop, or a power-off when it
-/// failed, so that Try Again is the next start with the disk. A version already installed is
-/// not installed again. Without the disk it does nothing.
+/// says on the serial port how it went), then a restart into the desktop. A version already
+/// installed is not installed again, unless the disk carries a request (`GHRUN.TXT`,
+/// `driver_update::carrier`) this machine has not carried out. Without the disk it does nothing.
+///
+/// It says `guesthouse: start task 1` when it finds the disk, and the result in the words
+/// `driver_update::report` reads. A failure during the install turns the machine off, so that Try
+/// Again is the next start with the disk; a failed update leaves the machine running on the
+/// driver it had, and says which version that is.
 pub const DRIVER_RUNNER: &str = r#"#!/bin/sh
-# Guesthouse: installs the graphics driver from the disk labelled RUXN, once for each version.
+# Guesthouse: installs the graphics driver from the disk labelled RUXN, once for each version,
+# or again for each request the Mac puts on the disk.
 disk=/dev/disk/by-label/RUXN
 mnt=/run/guesthouse-driver
 state=/var/lib/guesthouse
@@ -97,8 +103,18 @@ if ! mount -o ro "$disk" "$mnt"; then
     systemctl --no-block poweroff
     exit 1
 fi
+say "start task 1"
 version=$(sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p' "$mnt/$manifest")
-if [ -n "$version" ] && [ "$(cat "$state/driver-version" 2>/dev/null)" = "$version" ]; then
+request=$(tr -d '\r' 2>/dev/null < "$mnt/GHRUN.TXT" | sed -n 's/^request \([0-9a-z-]\{1,40\}\)$/\1/p')
+had=$(cat "$state/driver-version" 2>/dev/null)
+if [ -n "$request" ]; then
+    # An update the Mac asked for: carried out once, whatever the version.
+    if [ "$(cat "$state/driver-request" 2>/dev/null)" = "$request" ]; then
+        umount "$mnt"
+        exit 0
+    fi
+    echo "$request" > "$state/driver-request"
+elif [ -n "$version" ] && [ "$had" = "$version" ]; then
     umount "$mnt"
     exit 0
 fi
@@ -111,7 +127,11 @@ umount "$mnt"
 code=$?
 if [ "$code" -eq 0 ]; then
     echo "$version" > "$state/driver-version"
+    say "graphics-driver ok $version"
     systemctl --no-block reboot
+elif [ -n "$request" ]; then
+    # The driver it had stays: install.sh records a version only when it worked.
+    say "graphics-driver failed exit-$code $had"
 else
     # Only read when install.sh said nothing itself: the first line said counts.
     say "driver failed exit-$code"

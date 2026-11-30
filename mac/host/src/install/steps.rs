@@ -12,6 +12,7 @@ use super::plan::{Guest, Step, space_needed_after_installer_gb};
 use super::runner::{Ended, Progress, Report, StepError, Steps};
 use super::state::{InstallInfo, Source, StepStatus};
 use super::{debian, driver, fedora, password, ubuntu, virtio_win, windows};
+use crate::driver_update::{self, windows_task};
 use crate::store::MACHINE_FILE;
 use guesthouse_basics::json_file::write_json;
 use std::fs::{self, File};
@@ -383,19 +384,24 @@ impl RealSteps<'_> {
                 for virtio in virtio_win::DRIVERS {
                     files.extend(virtio.kept_files(&self.setup.downloads).unwrap_or_default());
                 }
-                // The first logon's script, the first start's display/ready script, and the
-                // pre-allocated status file go on the stick beside the driver's files.
+                // The first logon's script, the first start's display/ready script, the
+                // start-time task's script and the pre-allocated status file go on the stick
+                // beside the driver's files.
                 let first_logon = folder.join(windows::FIRST_LOGON_FILE);
                 let first_start = folder.join(windows::FIRST_START_FILE);
+                let start_task = folder.join(windows_task::START_TASK_FILE);
                 let status_file = folder.join(windows::STATUS_FILE);
                 fs::write(&first_logon, windows::first_logon_script())
                     .map_err(|e| StepError::new(format!("Cannot write the first logon's script: {e}")))?;
                 fs::write(&first_start, windows::first_start_script())
                     .map_err(|e| StepError::new(format!("Cannot write the first start's script: {e}")))?;
+                fs::write(&start_task, windows_task::start_task_script())
+                    .map_err(|e| StepError::new(format!("Cannot write the start-time task's script: {e}")))?;
                 fs::write(&status_file, vec![0u8; windows::STATUS_BYTES])
                     .map_err(|e| StepError::new(format!("Cannot write the status file: {e}")))?;
                 files.push(first_logon.clone());
                 files.push(first_start.clone());
+                files.push(start_task.clone());
                 files.push(status_file.clone());
                 // The clipboard's helper, which the first logon installs from the stick.
                 let mut helper = Vec::new();
@@ -407,7 +413,7 @@ impl RealSteps<'_> {
                 }
                 files.extend(helper.iter().cloned());
                 let made = self.control.make_stick(&folder.join("stick.img"), &files);
-                for written in [&first_logon, &first_start, &status_file].into_iter().chain(&helper) {
+                for written in [&first_logon, &first_start, &start_task, &status_file].into_iter().chain(&helper) {
                     let _ = fs::remove_file(written);
                 }
                 made.map_err(|m| StepError::coded("stick", m))?;
@@ -618,9 +624,11 @@ impl RealSteps<'_> {
                 }
                 // The guest restarts itself after the driver; its next start says it came up.
                 let heard = self.wait_for(FIRST_START_MAX_MS, FIRST_START_MAX_MS, 0, progress, |text| {
-                    text.contains(windows::marker::FIRST_START).then_some(Ok(()))
+                    text.contains(windows::marker::FIRST_START).then(|| Ok(text.to_owned()))
                 })?;
-                if heard.is_some() {
+                if let Some(said) = heard {
+                    // Its driver's version and its start-time task, as it reported them.
+                    driver_update::note_install(&folder, &said);
                     let _ = fs::remove_file(folder.join("stick.img"));
                     Ok(Ended::Done)
                 } else {

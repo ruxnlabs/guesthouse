@@ -52,7 +52,7 @@ const FIRST_START_GUEST_PATH: &str = r"C:\Windows\Temp\guesthouse-first-start.ps
 
 /// PowerShell helper function `Say` that appends a marker line to `GHSTAT.TXT` on the stick
 /// (flushing straight through to disk) and also tries COM1 in case a serial driver exists.
-fn say_helper() -> String {
+pub(crate) fn say_helper() -> String {
     format!(
         r#"function Say([string]$Drive, [string]$Line) {{
   if ($Drive) {{
@@ -111,10 +111,13 @@ const DISPLAY_STAYS_ON: &str = "\
 powercfg /change monitor-timeout-ac 0
 powercfg /change monitor-timeout-dc 0";
 
-/// What the first logon runs: report system installed, trust the driver certificate, run the
+/// What the first logon runs: report system installed, keep the display on, register the
+/// start-time task (`driver_update::windows_task`), trust the driver certificate, run the
 /// package's `install.ps1`, check the driver is in Windows' driver store, install virtio-win's
 /// drivers and the clipboard's helper that are on the stick, queue `FIRST_START_FILE` in
-/// `RunOnce`, and reboot. Test signing is turned on in the answer file's `specialize` pass, one
+/// `RunOnce`, and reboot. The display and the task come before the driver, so a driver that fails
+/// still leaves a machine that shuts down from the app and can take a newer driver at a later
+/// start. Test signing is turned on in the answer file's `specialize` pass, one
 /// start earlier: it takes effect only at the next start, and without it Windows refuses the
 /// driver (0xE0000243). It is turned on here again for a guest that was set up by hand.
 pub fn first_logon_script() -> String {
@@ -124,6 +127,8 @@ $d = [string](Get-Volume -FileSystemLabel {label}).DriveLetter
 if (-not $d) {{ Say '' '{failed} 0xstick'; exit 1 }}
 Say $d '{installed}'
 {display_stays_on}
+# The start-time task, which later puts newer drivers in from a stick the Mac attaches.
+& powershell -NoProfile -ExecutionPolicy Bypass -File ("{{0}}:\{start_task}" -f $d) -Register
 certutil -addstore -f Root ("{{0}}:\{cer}" -f $d)
 certutil -addstore -f TrustedPublisher ("{{0}}:\{cer}" -f $d)
 bcdedit /set testsigning on
@@ -166,13 +171,14 @@ shutdown /r /t 5
         failed = marker::DRIVER_FAILED,
         first_start = FIRST_START_FILE,
         guest_path = FIRST_START_GUEST_PATH,
+        start_task = crate::driver_update::windows_task::START_TASK_FILE,
     )
 }
 
 /// What runs on the first start after the driver install reboots Windows: makes `ruxnwddm`'s
 /// output (`VEN_106B&DEV_EEEE`) the only active display at (0,0) and saves that topology to
 /// Windows' display database so the basic display adapter does not remain as a second monitor,
-/// then reports `guesthouse: first start ok`.
+/// then reports the driver's version as Windows has it and `guesthouse: first start ok`.
 pub fn first_start_script() -> String {
     format!(
         r#"{say}
@@ -313,6 +319,8 @@ try {{
   }}
 }} catch {{}}
 $d = [string](Get-Volume -FileSystemLabel {label}).DriveLetter
+{version_function}$version = Get-GuesthouseDriverVersion
+if ($version) {{ Say $d ('{version_line} ' + $version) }}
 Say $d '{first_start}'
 Remove-Item -Force -ErrorAction SilentlyContinue '{guest_path}'
 "#,
@@ -320,5 +328,7 @@ Remove-Item -Force -ErrorAction SilentlyContinue '{guest_path}'
         label = STICK_LABEL,
         first_start = marker::FIRST_START,
         guest_path = FIRST_START_GUEST_PATH,
+        version_function = crate::driver_update::windows_task::driver_version_function(),
+        version_line = crate::driver_update::report::version_line_start(),
     )
 }

@@ -264,3 +264,17 @@ fn the_first_logon_keeps_the_display_on_so_a_power_button_press_is_not_spent_wak
     assert!(script.contains("powercfg /change monitor-timeout-dc 0"));
     assert!(script.find("monitor-timeout").unwrap() < script.find("bcdedit").unwrap());
 }
+
+#[test]
+fn the_first_logon_registers_the_start_time_task_before_the_driver_and_the_first_start_says_its_version() {
+    use crate::driver_update::{report, windows_task};
+    let logon = first_logon_script();
+    let register = logon
+        .find(&format!(r#"-File ("{{0}}:\{}" -f $d) -Register"#, windows_task::START_TASK_FILE))
+        .expect("the task is registered from the stick");
+    assert!(register < logon.find("install.ps1").unwrap(), "a failed driver still leaves the task");
+    let start = first_start_script();
+    assert!(start.contains("function Get-GuesthouseDriverVersion"));
+    let version = start.find(&format!("'{} '", report::version_line_start())).unwrap();
+    assert!(version < start.find(marker::FIRST_START).unwrap(), "said before the install stops listening");
+}

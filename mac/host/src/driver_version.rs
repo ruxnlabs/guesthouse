@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Whether the graphics driver in a Windows machine is the one this Guesthouse comes with: the
 //! version the released package says (kept from the last fetch) against the version the machine
-//! last reported. The guest does not report its driver's version yet, so this stores one when it
-//! does (`record_reported`) and compares what it has. With either unknown it says nothing, and the
-//! app shows nothing.
+//! last reported. The guest reports it at its first start and after each driver request
+//! (`driver_update`), and this stores it (`record_reported`) and compares what it has. With either
+//! unknown it says nothing, and the app shows nothing.
 
 use crate::install::driver::{MANIFEST_NAME, Manifest, kept_package};
 use crate::install::plan::{Guest, Step};

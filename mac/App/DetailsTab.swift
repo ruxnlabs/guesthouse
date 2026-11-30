@@ -10,6 +10,9 @@ struct DetailsTab: View {
     @Environment(Library.self) private var library
     @State private var showingTechnical = false
     @State private var usage: DiskUsage?
+    @State private var driver = DriverStatus.none
+    @State private var reinstalling = false
+    @State private var driverFailure: String?
     private var graphics: GraphicsCounts? { library.graphics[machine.agentID] }
 
     var body: some View {
@@ -38,6 +41,7 @@ struct DetailsTab: View {
         .frame(maxWidth: 760)
         .frame(maxWidth: .infinity)
         .task(id: machine.disk) { usage = DiskUsage.read(path: machine.disk) }
+        .task(id: library.status(of: machine).isAlive) { driver = library.driverStatus(machine) }
     }
 
     private var about: some View {
@@ -78,14 +82,13 @@ struct DetailsTab: View {
                 }
             }
             LabeledContent {
-                Button("Reinstall Driver") {}
-                    .disabled(true)
-                    .help("Needs the guest's help, which is not built yet")
+                Button(driverOffer?.title ?? String(localized: "Reinstall Driver")) { reinstallDriver() }
+                    .disabled(driverOffer?.enabled != true || reinstalling)
+                    .help(driverOffer?.reason ?? "")
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Install the graphics driver again")
-                    Text("Puts the current driver back. Nothing else in the machine is touched.")
-                        .font(.callout).foregroundStyle(.secondary)
+                    Text(driverHint).font(.callout).foregroundStyle(.secondary)
                 }
             }
             LabeledContent("Show the log") {
@@ -109,7 +112,29 @@ struct DetailsTab: View {
         }
     }
 
+    /// Reinstall, or Install when the install left the driver out: the core's offer.
+    private var driverOffer: DriverStatus.Offer? { driver.offer("reinstall") ?? driver.offer("install") }
+
+    private var driverHint: String {
+        if reinstalling { return String(localized: "Downloading and checking the driver…") }
+        if let driverFailure { return driverFailure }
+        if let message = driver.message, driver.pending != nil { return message }
+        return driverOffer?.reason
+            ?? String(localized: "Puts the newest driver in at the machine's next start. Nothing else in the machine is touched.")
+    }
+
     // MARK: Actions
+
+    private func reinstallDriver() {
+        guard let action = driverOffer?.action else { return }
+        reinstalling = true
+        driverFailure = nil
+        Task {
+            driverFailure = await library.askForDriver(machine, action: action)
+            reinstalling = false
+            driver = library.driverStatus(machine)
+        }
+    }
 
     private func showLog() {
         let folder = URL(filePath: machine.folder)

@@ -146,6 +146,8 @@ final class Library {
             self.attention = lack
             return
         }
+        // The last start's word on a driver request, read before this start's log replaces it.
+        _ = Core.driverStatus(machine: machine.agentID, running: false)
         startedHere.insert(machine.agentID)
         let rmhost = self.rmhost.path
         let scale = Self.startScale(for: machine)

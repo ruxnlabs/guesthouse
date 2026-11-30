@@ -12,6 +12,8 @@ pub mod agent_build;
 pub mod clipboard;
 pub mod control;
 pub mod create;
+pub mod driver_update;
+pub mod driver_update_ffi;
 pub mod driver_version;
 pub mod input;
 pub mod install;

@@ -90,10 +90,19 @@ struct ProblemSheet: View {
                     library.start(target, ignoring: [.driver])
                 }
             }
-            Button(reported == nil ? "Install Driver" : "Update Driver") {}
-                .buttonStyle(.borderedProminent)
-                .disabled(true)
-                .help("Needs the guest's help, which is not built yet")
+            Button(reported == nil ? "Install Driver" : "Update Driver") {
+                guard let target = library.machines.first(where: { $0.id == machineID }) else { return }
+                dismiss()
+                Task {
+                    // The driver goes in at this start, from the stick the request attaches.
+                    if let problem = await library.askForDriver(target, action: reported == nil ? "install" : "update") {
+                        library.requestProblem = problem
+                    } else {
+                        library.start(target, ignoring: [.driver])
+                    }
+                }
+            }
+            .buttonStyle(.borderedProminent)
         case .olderAgent(_, _, let installing, _):
             Button("Not Now") {
                 library.agent.keepOlderAgent()
