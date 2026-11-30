@@ -10,6 +10,7 @@ use crate::agent::{helper_start_with, read_token, stop_helper};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::guest_end::GuestEnd;
+use crate::log::write_log;
 use crate::machine::{Kind, Machine};
 use guesthouse_daemon::slot::Slot;
 use std::sync::Arc;
@@ -104,8 +105,11 @@ impl AgentStarter {
         Err(if said.contains(NOBODY_WORD) {
             format!("Nobody is logged in to {name}, so there is no session for the app windows helper.")
         } else if said.trim().is_empty() {
+            let _ = write_log(context, "app windows: guest agent did not answer when starting helper");
             format!("{name}'s agent did not answer, so the app windows helper could not be started.")
         } else {
+            let line: String = said.trim().replace(['\r', '\n'], " ").chars().take(200).collect();
+            let _ = write_log(context, &format!("app windows: helper start said: {line}"));
             format!("The app windows helper did not start in {name}.")
         })
     }

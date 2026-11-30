@@ -30,22 +30,22 @@ $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Parse(
 $listener.Start()
 
 # Runs the request on a connection whose line has come, and answers it.
-function Serve-Line($Waiting) {
+function Serve-Line($Item) {
     try {
-        $line = $Waiting.Line.Result
+        $line = $Item.Line.Result
         if ($null -eq $line) { return }
         $parts = $line.Split(' ', 2)
         if ($parts[0] -eq $token) {
             Name-Display $VideoKey
             $script = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[1]))
             try { $out = Invoke-Expression $script 2>&1 | Out-String -Width 220 } catch { $out = "ERROR: $_" }
-            $writer = [System.IO.StreamWriter]::new($Waiting.Client.GetStream())
+            $writer = [System.IO.StreamWriter]::new($Item.Client.GetStream())
             $writer.Write($out)
             $writer.Flush()
         }
     } catch {
     } finally {
-        $Waiting.Client.Close()
+        try { $Item.Client.Close() } catch {}
     }
 }
 
@@ -54,24 +54,32 @@ while ($true) {
     $busy = $false
     while ($listener.Pending()) {
         $busy = $true
-        $client = $listener.AcceptTcpClient()
-        if ($client.Client.RemoteEndPoint.Address.ToString() -ne $HostAddress) { $client.Close(); continue }
-        if ($waiting.Count -ge $mostWaiting) {
-            $waiting[0].Client.Close()
-            $waiting.RemoveAt(0)
+        $client = $null
+        try {
+            $client = $listener.AcceptTcpClient()
+            if ($client.Client.RemoteEndPoint.Address.ToString() -ne $HostAddress) { $client.Close(); continue }
+            if ($waiting.Count -ge $mostWaiting) {
+                try { $waiting[0].Client.Close() } catch {}
+                $waiting.RemoveAt(0)
+            }
+            $reader = [System.IO.StreamReader]::new($client.GetStream())
+            $by = [DateTime]::UtcNow.AddMilliseconds($lineMilliseconds)
+            [void]$waiting.Add([pscustomobject]@{ Client = $client; Reader = $reader; Line = $reader.ReadLineAsync(); By = $by })
+        } catch {
+            if ($null -ne $client) { try { $client.Close() } catch {} }
         }
-        $reader = [System.IO.StreamReader]::new($client.GetStream())
-        $by = [DateTime]::UtcNow.AddMilliseconds($lineMilliseconds)
-        [void]$waiting.Add([pscustomobject]@{ Client = $client; Line = $reader.ReadLineAsync(); By = $by })
     }
     foreach ($one in @($waiting)) {
-        if ($one.Line.IsCompleted) {
+        if ($null -eq $one.Line) {
+            $waiting.Remove($one)
+            try { $one.Client.Close() } catch {}
+        } elseif ($one.Line.IsCompleted) {
             $busy = $true
             $waiting.Remove($one)
             Serve-Line $one
         } elseif ([DateTime]::UtcNow -gt $one.By) {
             $waiting.Remove($one)
-            $one.Client.Close()
+            try { $one.Client.Close() } catch {}
         }
     }
     if (-not $busy) { Start-Sleep -Milliseconds 10 }

@@ -83,6 +83,7 @@ pub fn collect(context: &Context, machine: &Machine, found: &mut Collection) {
         Err(error) => found.miss("machine/machine.json", &format!("it could not be read: {error}"), None),
     }
     found.add_file_if_there("machine/display.json", &display::state_file(context, machine));
+    found.add_file_if_there("machine/app-windows.json", &folder.join(crate::app_windows::SWITCH_FILE));
     found.add_file_if_there("machine/gpu-identity.json", &gpu_identity::state_file(context, machine));
     found.add_file_if_there("machine/amd-fallback", &linux::amd::fallback_file(context, machine));
     found
@@ -158,5 +159,22 @@ mod tests {
         assert_eq!(cleaned["dns"], "(left out): 1 of them");
         assert_eq!(cleaned["opencore"], "", "an empty field still says it isn't set");
         assert_eq!(cleaned["cores"], 4);
+    }
+
+    #[test]
+    fn app_windows_switch_file_is_included_only_when_present() {
+        let scratch = crate::testing::Scratch::new();
+        let context = crate::testing::scratch_context(&scratch);
+        let machine = Machine::new("win", "Win", "/m/disk.qcow2", "");
+        fs::create_dir_all(machine.folder(&context)).unwrap();
+
+        let mut without = Collection::default();
+        collect(&context, &machine, &mut without);
+        assert!(!without.names().any(|name| name == "machine/app-windows.json"));
+
+        crate::app_windows::set_on(&context, &machine, true).unwrap();
+        let mut with_file = Collection::default();
+        collect(&context, &machine, &mut with_file);
+        assert!(with_file.names().any(|name| name == "machine/app-windows.json"));
     }
 }

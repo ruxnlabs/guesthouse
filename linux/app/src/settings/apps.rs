@@ -85,6 +85,7 @@ struct Inner {
     /// Counts the looks, so an answer that comes after the page moved on is let go.
     generation: u64,
     drawn: Option<(Body, bool)>,
+    last_logged: Option<String>,
 }
 
 struct Parts {
@@ -319,11 +320,21 @@ impl Apps {
                     inner.found = Some(found);
                     inner.icons = looked.icons;
                     inner.problem = None;
+                    inner.last_logged = None;
                     inner.retries = 0;
                     None
                 }
                 other => {
                     inner.problem = page::look_problem(&self.name(), &other);
+                    if let Some((text, _)) = &inner.problem
+                        && inner.last_logged.as_deref() != Some(text.as_str())
+                    {
+                        let _ = guesthouse_app_core::log::write_log(
+                            &self.0.shared.window.context(),
+                            &format!("apps page: {text}"),
+                        );
+                        inner.last_logged = Some(text.clone());
+                    }
                     let again = inner.problem.as_ref().is_some_and(|(_, again)| *again);
                     inner.retries += 1;
                     again.then(|| Duration::from_secs((RETRY_FIRST * inner.retries).min(RETRY_MOST)))
