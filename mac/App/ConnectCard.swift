@@ -19,7 +19,8 @@ struct ConnectCard: View {
                 row("Name", Text(machine.name))
                 row(Wording.text("remote_view.address_label"), Text(address).font(.system(.callout, design: .monospaced)).textSelection(.enabled))
                 if LocalNetwork.address != nil {
-                    row("or", Text("\(LocalNetwork.hostName):\(port)").font(.system(.callout, design: .monospaced)).textSelection(.enabled))
+                    // Verbatim: as a string-catalog key the port would be written as a number, 7,792.
+                    row("or", Text(verbatim: "\(LocalNetwork.hostName):\(port)").font(.system(.callout, design: .monospaced)).textSelection(.enabled))
                 }
                 if let short = share.shortFingerprint {
                     row(Wording.text("remote_view.fingerprint_label"), Text(short)
