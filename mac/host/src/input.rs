@@ -7,14 +7,11 @@
 //! `link` sends them.
 
 use crate::keys;
+use crate::scroll::{Gesture, ScrollAccumulator};
 use serde_json::{Value, json};
 
 /// The tablet's range on each axis, 0 to this (`INPUT_EVENT_ABS_MAX` in QEMU).
 pub const ABS_MAX: f64 = 32767.0;
-/// How many points of a trackpad's scroll make one wheel step. A guess, to tune by hand.
-const POINTS_PER_WHEEL_STEP: f64 = 40.0;
-/// A mouse wheel reports lines; one line is one step.
-const LINES_PER_WHEEL_STEP: f64 = 1.0;
 
 /// A mouse button, as the window numbers them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,10 +77,7 @@ pub struct Input {
     buttons: Vec<Button>,
     /// The tablet position last sent, so a move that lands on the same spot sends nothing.
     position: Option<(u32, u32)>,
-    scroll_x: f64,
-    scroll_y: f64,
-    /// Whether the scroll gathered so far is in points (true) or lines.
-    scroll_precise: bool,
+    scroll: ScrollAccumulator,
 }
 
 impl Input {
@@ -111,28 +105,18 @@ impl Input {
         vec![button_event(button.name(), down)]
     }
 
-    /// A scroll of (`dx`, `dy`), in points when `precise` (a trackpad) and in lines when not
-    /// (a mouse wheel). Positive `dy` moves the page down to show what is above, which is the
-    /// wheel turned up; positive `dx` is the wheel tilted left. Each whole step gathered is
-    /// one press and release of a wheel button, as the tablet counts them.
-    pub fn scroll(&mut self, dx: f64, dy: f64, precise: bool) -> Vec<Value> {
-        if precise != self.scroll_precise {
-            // Points and lines don't add up: start again in the new unit.
-            self.scroll_precise = precise;
-            self.scroll_x = 0.0;
-            self.scroll_y = 0.0;
-        }
-        let step = if precise { POINTS_PER_WHEEL_STEP } else { LINES_PER_WHEEL_STEP };
-        self.scroll_x += dx;
-        self.scroll_y += dy;
+    /// A scroll of (`dx`, `dy`), in points when `precise` (a trackpad) and in lines when not (a
+    /// mouse wheel); see `ScrollAccumulator`. Each whole notch is one press and release of a
+    /// wheel button, as the tablet counts them.
+    pub fn scroll(&mut self, dx: f64, dy: f64, precise: bool, gesture: Gesture) -> Vec<Value> {
+        let notches = self.scroll.add(dx, dy, precise, gesture);
         let mut events = Vec::new();
-        for (gathered, positive, negative) in [
-            (&mut self.scroll_y, "wheel-up", "wheel-down"),
-            (&mut self.scroll_x, "wheel-left", "wheel-right"),
+        for (count, positive, negative) in [
+            (notches.up, "wheel-up", "wheel-down"),
+            (notches.left, "wheel-left", "wheel-right"),
         ] {
-            while gathered.abs() >= step {
-                let name = if *gathered > 0.0 { positive } else { negative };
-                *gathered -= step.copysign(*gathered);
+            let name = if count > 0 { positive } else { negative };
+            for _ in 0..count.unsigned_abs() {
                 events.push(button_event(name, true));
                 events.push(button_event(name, false));
             }
@@ -181,8 +165,7 @@ impl Input {
     pub fn release_all(&mut self) -> Vec<Value> {
         let mut events: Vec<Value> = self.keys.drain(..).rev().map(|k| key_event(k, false)).collect();
         events.extend(self.buttons.drain(..).rev().map(|b| button_event(b.name(), false)));
-        self.scroll_x = 0.0;
-        self.scroll_y = 0.0;
+        self.scroll.clear();
         events
     }
 }
@@ -208,6 +191,7 @@ fn key_event(name: &str, down: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scroll::POINTS_PER_NOTCH;
 
     /// A 1080p picture in a square view: bars above and below.
     const SQUARE: Fit =
@@ -282,15 +266,15 @@ mod tests {
     fn wheel_steps_gather() {
         let mut input = Input::default();
         assert_eq!(
-            input.scroll(0.0, 1.0, false),
+            input.scroll(0.0, 1.0, false, Gesture::During),
             [button_event("wheel-up", true), button_event("wheel-up", false)]
         );
-        assert!(input.scroll(0.0, -30.0, true).is_empty());
+        assert!(input.scroll(0.0, -POINTS_PER_NOTCH / 2.0, true, Gesture::During).is_empty());
         assert_eq!(
-            input.scroll(0.0, -30.0, true),
+            input.scroll(0.0, -POINTS_PER_NOTCH / 2.0, true, Gesture::During),
             [button_event("wheel-down", true), button_event("wheel-down", false)]
         );
-        assert_eq!(input.scroll(-2.0, 0.0, false).len(), 4);
+        assert_eq!(input.scroll(-2.0, 0.0, false, Gesture::During).len(), 4);
     }
 
     #[test]

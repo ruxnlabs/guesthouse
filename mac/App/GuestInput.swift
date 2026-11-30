@@ -23,8 +23,9 @@ final class GuestInput {
         guesthouse_input_button(handle, UInt32(number), down)
     }
 
-    func scroll(dx: Double, dy: Double, precise: Bool) {
-        guesthouse_input_scroll(handle, dx, dy, precise)
+    /// `gesture` is 1 when a gesture begins, 2 when it or its momentum ends, 0 otherwise.
+    func scroll(dx: Double, dy: Double, precise: Bool, gesture: UInt32) {
+        guesthouse_input_scroll(handle, dx, dy, precise, gesture)
     }
 
     func key(_ code: UInt16, down: Bool) {

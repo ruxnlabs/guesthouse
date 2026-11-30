@@ -123,8 +123,9 @@ void guesthouse_input_pointer(GuesthouseInput *input, double x, double y,
 /* Button `number` (0 left, 1 right, 2 middle) went down or up. */
 void guesthouse_input_button(GuesthouseInput *input, uint32_t number, bool down);
 
-/* A scroll, in points when `precise` (a trackpad) and in lines when not (a mouse wheel). */
-void guesthouse_input_scroll(GuesthouseInput *input, double dx, double dy, bool precise);
+/* A scroll, in points when `precise` (a trackpad) and in lines when not (a mouse wheel).
+   `gesture` is 1 when a gesture begins, 2 when it (or its momentum) ends, 0 otherwise. */
+void guesthouse_input_scroll(GuesthouseInput *input, double dx, double dy, bool precise, uint32_t gesture);
 
 /* The key with macOS key code `code` (NSEvent.keyCode) went down or up. */
 void guesthouse_input_key(GuesthouseInput *input, uint16_t code, bool down);

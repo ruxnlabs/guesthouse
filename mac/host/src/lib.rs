@@ -27,6 +27,7 @@ pub mod remote;
 pub mod report;
 pub mod report_ffi;
 pub mod rules;
+pub mod scroll;
 pub mod screen_size;
 pub mod server;
 pub mod start_checks;
@@ -37,6 +38,7 @@ pub mod updates;
 
 use input::{Button, Fit, Input};
 use link::Link;
+use scroll::Gesture;
 use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
 
@@ -176,7 +178,8 @@ pub unsafe extern "C" fn guesthouse_input_button(handle: *mut GuesthouseInput, n
     unsafe { with_input(handle, |input| input.button(button, down)) }
 }
 
-/// A scroll, in points when `precise` and in lines when not.
+/// A scroll, in points when `precise` and in lines when not. `gesture` is 1 when a gesture
+/// begins, 2 when it (or its momentum) ends, and 0 for the rest.
 ///
 /// # Safety
 /// See `guesthouse_input_pointer`.
@@ -186,9 +189,11 @@ pub unsafe extern "C" fn guesthouse_input_scroll(
     dx: f64,
     dy: f64,
     precise: bool,
+    gesture: u32,
 ) {
+    let gesture = Gesture::from_code(gesture);
     // SAFETY: passed on from the caller.
-    unsafe { with_input(handle, |input| input.scroll(dx, dy, precise)) }
+    unsafe { with_input(handle, |input| input.scroll(dx, dy, precise, gesture)) }
 }
 
 /// A key with macOS key code `code` went down or up.
