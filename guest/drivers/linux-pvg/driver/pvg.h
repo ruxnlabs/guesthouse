@@ -416,9 +416,19 @@ struct pvg_job {
 	u32 stamp;
 	u32 start;		/* the ring's written count where it starts */
 	u32 length;
+	u32 number;		/* the command's, set by pvg_child_queue() */
 	bool refused;
 	int result;
 	void (*done)(struct pvg_job *job, int result);
+	/*
+	 * Who sent it, for the line of a refused command: a submit's number,
+	 * its task and the thread that called QUEUE. 0 for a command of the
+	 * driver's own.
+	 */
+	u64 submit;
+	u32 task;
+	pid_t pid;
+	char comm[TASK_COMM_LEN];
 };
 
 static inline bool pvg_job_ended(struct pvg_job *job)

@@ -78,6 +78,8 @@
 	X(39, CHILD_NOT_DELETED, "ring-not-deleted", ERR)			\
 	/* The device's fault register went up: a what it read */		\
 	X(40, DEVICE_FAULT, "device-fault", NONE)				\
+	/* What E31 refused: a the command's number, b its bytes, c the submit (0 the driver's own); the log has its first words */ \
+	X(41, REFUSED_COMMAND, "refused-command", ERR_RL)			\
 	/* The mapper did not answer a command: a the command, b the id */	\
 	X(50, MAPPER_TIMEOUT, "mapper-timeout", ERR)				\
 	/* The mapper refused a mapping: a the id, b its answer, c width */	\

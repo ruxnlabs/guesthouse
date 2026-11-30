@@ -2481,6 +2481,11 @@ static int pvg_queue_ioctl(struct drm_device *drm, void *data,
 	dma_fence_init64(&submit->fence, &pvg_fence_ops, &submit->lock,
 			 task->fence_context, task->last_stamp + 1);
 	submit->stamp = task->last_stamp + 1;
+	/* For the line of a refused command: the thread that asked. */
+	submit->job.submit = submit->stamp;
+	submit->job.task = task->id;
+	submit->job.pid = task_pid_nr(current);
+	pvg_current_comm(submit->job.comm);
 	if (fd >= 0) {
 		sync = sync_file_create(&submit->fence);
 		if (!sync) {

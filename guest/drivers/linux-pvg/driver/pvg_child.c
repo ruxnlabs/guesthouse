@@ -171,6 +171,43 @@ static struct pvg_job *pvg_child_job_at(struct pvg_child *child, u32 at)
 	return NULL;
 }
 
+/* At most this many of a refused command's words go into its line. */
+#define PVG_REFUSED_WORDS	16
+
+/*
+ * Says what the refused command was, E41 after E31: its number, length and
+ * sender from the job, and its first words from the ring, as the driver
+ * wrote them. Its bytes are the ring's to write over once the device has
+ * read past them, and a refusal can come after that: then the line says
+ * the words are gone rather than print others. Submit 0 of task 0 is a
+ * command of the driver's own. Under the ring's lock.
+ */
+static void pvg_child_say_refused(struct pvg_device *pvg, struct pvg_child *child,
+				  struct pvg_job *job, u32 at)
+{
+	char words[PVG_REFUSED_WORDS * 9 + 1] = "";
+	unsigned int count, i, len = 0;
+	u32 first = (job->start % RUXNPVG_CHILD_BYTES) / 4;
+	bool kept;
+
+	/* The next lap reaches the job's first byte at start + the ring's length. */
+	kept = child->written - job->start <= RUXNPVG_CHILD_BYTES &&
+	       le32_to_cpu(child->mem[(first + 2) % PVG_CHILD_WORDS]) == job->stamp;
+	count = min_t(u32, (job->length - RUXNPVG_COMMAND_HEADER_BYTES) / 4,
+		      PVG_REFUSED_WORDS);
+	for (i = 0; kept && i < count; i++)
+		len += scnprintf(words + len, sizeof(words) - len, " %08x",
+				 le32_to_cpu(child->mem[(first + 3 + i) % PVG_CHILD_WORDS]));
+	pvg_report(pvg, job->task, PVG_REFUSED_COMMAND, job->number, job->length,
+		   job->submit,
+		   "ring %u at %#x: command %u of %u bytes, stamp %u, submit %llu of task %u (thread %s %d)%s%s\n",
+		   child->id, at, job->number, job->length, job->stamp, job->submit, job->task,
+		   job->comm[0] ? job->comm : "-", job->pid,
+		   !kept ? ": its words are written over" :
+		   count ? ": its first words" : ": no words",
+		   words);
+}
+
 /*
  * Looks at the ring: has the device skip a refused command after marking its
  * job, then ends every job whose stamp has come. Under the ring's lock.
@@ -207,6 +244,8 @@ static bool pvg_child_look(struct pvg_device *pvg, struct pvg_child *child, bool
 			pvg_report(pvg, 0, PVG_CHILD_REFUSED, at, child->id, !job,
 				   "the device refused the command at %#x of ring %u%s\n",
 				   at, child->id, job ? "" : ", which is no command in flight");
+			if (job)
+				pvg_child_say_refused(pvg, child, job, at);
 			/*
 			 * As on the first ring: the device has read past the
 			 * command it refused, and a resume has it hand over
@@ -325,6 +364,7 @@ int pvg_child_queue(struct pvg_device *pvg, struct pvg_child *child, u32 number,
 	job->stamp = stamp;
 	job->start = child->written;
 	job->length = length;
+	job->number = number;
 	job->refused = false;
 	job->result = -EINPROGRESS;
 	list_add_tail(&job->link, &child->jobs);
