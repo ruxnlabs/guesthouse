@@ -31,6 +31,8 @@ final class ScreenSession {
     let machineName: String
     /// The machine's folder, which names it.
     let machineID: String
+    /// The machine as the core knows it, for its settings in machine.json.
+    private let agentID: String
     /// `windows`, `linux`, etc. Windows guests composite their cursor into the picture.
     let machineKind: String
     let service: String
@@ -96,6 +98,7 @@ final class ScreenSession {
     init(machine: Machine, service: String) {
         machineName = machine.name
         machineID = machine.id
+        agentID = machine.agentID
         machineKind = machine.kind
         self.service = service
         qmpSocket = machine.qmp
@@ -166,12 +169,12 @@ final class ScreenSession {
     }
 
     func shareClipboard() {
-        guard let clipboardSocket, ScreenPrefs.clipboard(machineID) else {
+        guard let clipboardSocket, Core.clipboardShared(machine: agentID) else {
             clipboard?.close()
             clipboard = nil
             return
         }
-        if clipboard == nil { clipboard = GuestClipboard(socket: clipboardSocket) }
+        if clipboard == nil { clipboard = GuestClipboard(socket: clipboardSocket, machine: agentID) }
         clipboard?.exchange(atTheWindow: NSApp.isActive && ScreenView.shows(self, in: NSApp.keyWindow))
     }
 

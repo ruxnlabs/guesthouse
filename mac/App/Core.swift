@@ -26,6 +26,8 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
     let modes: [String]
     /// Whether the person allowed other devices to view this machine's screen.
     let remoteView: Bool
+    /// Whether the person turned on sharing copied text with this machine (off unless they did).
+    let clipboardShared: Bool
     /// Where the graphics device lives: `guarded` (its own process) or `qemu` (QEMU's own).
     let graphics: String
     /// The port the screen is shared on, once one has been chosen.
@@ -36,6 +38,7 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
     enum CodingKeys: String, CodingKey {
         case name, kind, cores, disk, frames, qmp, clipboard, state, folder, startable, modes
         case remoteView = "remote_view"
+        case clipboardShared = "clipboard_shared"
         case graphics
         case remotePort = "remote_port"
         case agentID = "id"

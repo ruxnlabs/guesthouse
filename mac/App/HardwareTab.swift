@@ -36,13 +36,11 @@ struct HardwareTab: View {
     @State private var growingDisk = false
     @AppStorage private var follows: Bool
     @AppStorage private var sharp: Bool
-    @AppStorage private var sharesClipboard: Bool
 
     init(machine: Machine) {
         self.machine = machine
         _follows = AppStorage(wrappedValue: true, ScreenPrefs.followsKey(machine.id))
         _sharp = AppStorage(wrappedValue: true, ScreenPrefs.sharpKey(machine.id))
-        _sharesClipboard = AppStorage(wrappedValue: true, ScreenPrefs.clipboardKey(machine.id))
     }
 
     private var running: Bool { library.status(of: machine).isAlive }
@@ -177,10 +175,13 @@ struct HardwareTab: View {
     /// Only a Linux machine the app starts has the clipboard's port.
     private var clipboardSection: some View {
         Section("Clipboard") {
-            Toggle(isOn: $sharesClipboard) {
+            Toggle(isOn: Binding(
+                get: { machine.clipboardShared },
+                set: { library.setClipboard(machine, shared: $0) }
+            )) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Share copied text with this Mac")
-                    Text("While the machine's window is open, text you copy on the Mac can be pasted in the machine, and text copied there on the Mac. A machine installed before this needs its driver package updated first.")
+                    Text("While the machine's window is open, text you copy on the Mac can be pasted in the machine, and text copied there on the Mac. Off unless you turn it on. A machine installed before this needs its driver package updated first.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }

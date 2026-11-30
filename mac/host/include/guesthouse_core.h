@@ -103,6 +103,13 @@ char *guesthouse_machine_rename(const char *id, const char *name);
  * because of this alone: the agent shares the screen of a running machine. */
 char *guesthouse_machine_set_remote_view(const char *id, bool on);
 
+/* Turns sharing copied text with machine `id` on or off (its `clipboard`, off unless turned on).
+ * Answers {"ok": true} or {"error": "..."}. The core passes no text while it is off. */
+char *guesthouse_machine_set_clipboard(const char *id, bool on);
+
+/* Whether sharing copied text with machine `id` is on. */
+bool guesthouse_machine_clipboard_shared(const char *id);
+
 /* Frees a string the core returned. NULL is allowed. */
 void guesthouse_string_free(char *text);
 
@@ -142,9 +149,10 @@ void guesthouse_input_close(GuesthouseInput *input);
  * while a window shows the machine. Opaque. No call waits on QEMU or on the guest. */
 typedef struct GuesthouseClipboard GuesthouseClipboard;
 
-/* Starts sharing through the socket at `path` (a machine's `clipboard`), which need not exist
- * yet: it is tried every second. NULL when `path` is NULL or not UTF-8. */
-GuesthouseClipboard *guesthouse_clipboard_open(const char *path);
+/* Starts sharing with machine `id` through the socket at `path` (its `clipboard`), which need
+ * not exist yet: it is tried every second. While the machine's `clipboard` setting is off the
+ * core passes nothing either way. NULL when an argument is NULL, not UTF-8 or not known. */
+GuesthouseClipboard *guesthouse_clipboard_open(const char *path, const char *id);
 
 /* The Mac's clipboard holds `text` (UTF-8). It goes to the guest unless both ends have it
  * already, or it is empty or longer than 1 MiB. */

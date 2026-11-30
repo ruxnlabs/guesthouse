@@ -241,21 +241,25 @@ pub unsafe extern "C" fn guesthouse_input_close(handle: *mut GuesthouseInput) {
 /// waits on QEMU or on the guest.
 pub struct GuesthouseClipboard(clipboard::Clipboard);
 
-/// Starts sharing text with the guest through the socket at `path`, which need not exist yet: it
-/// is tried every second. Returns null when `path` is null or not UTF-8.
+/// Starts sharing text with the guest of machine `id` through the socket at `path`, which need not
+/// exist yet: it is tried every second. Nothing passes while the machine's `clipboard` setting is
+/// off, whatever is asked of the handle. Returns null when either is null, not UTF-8 or not known.
 ///
 /// # Safety
-/// `path` is null or points to a nul-terminated string.
+/// `path` and `id` are null or point to nul-terminated strings.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn guesthouse_clipboard_open(path: *const c_char) -> *mut GuesthouseClipboard {
-    if path.is_null() {
+pub unsafe extern "C" fn guesthouse_clipboard_open(path: *const c_char, id: *const c_char) -> *mut GuesthouseClipboard {
+    if path.is_null() || id.is_null() {
         return std::ptr::null_mut();
     }
-    // SAFETY: the caller promises a nul-terminated string.
-    let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
+    // SAFETY: the caller promises nul-terminated strings.
+    let (Ok(path), Ok(id)) = (unsafe { CStr::from_ptr(path) }.to_str(), unsafe { CStr::from_ptr(id) }.to_str())
+    else {
         return std::ptr::null_mut();
     };
-    Box::into_raw(Box::new(GuesthouseClipboard(clipboard::Clipboard::open(PathBuf::from(path)))))
+    let Some(machines) = store::default_folder() else { return std::ptr::null_mut() };
+    let settings = store::default_folder_of(&machines, id).join(store::MACHINE_FILE);
+    Box::into_raw(Box::new(GuesthouseClipboard(clipboard::Clipboard::open(PathBuf::from(path), settings))))
 }
 
 /// The Mac's clipboard holds `text`. It goes to the guest unless both ends have it already, or it

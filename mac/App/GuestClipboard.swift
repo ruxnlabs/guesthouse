@@ -9,8 +9,9 @@ final class GuestClipboard {
     /// The Mac's clipboard as it was when it was last read or set here.
     private var seen: Int?
 
-    init?(socket: String) {
-        guard let handle = guesthouse_clipboard_open(socket) else { return nil }
+    /// The core passes nothing while the machine's `clipboard` setting is off, whatever is asked.
+    init?(socket: String, machine: String) {
+        guard let handle = guesthouse_clipboard_open(socket, machine) else { return nil }
         self.handle = handle
     }
 

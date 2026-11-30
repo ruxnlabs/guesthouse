@@ -139,6 +139,38 @@ pub unsafe extern "C" fn guesthouse_machine_set_remote_view(id: *const c_char, o
     })
 }
 
+/// Turns sharing copied text with machine `id` on or off (the `clipboard` key of its
+/// `machine.json`, off unless turned on). Answers `{"ok": true}` or `{"error": "..."}`. A running
+/// machine's window follows at once: the core passes nothing while it is off.
+///
+/// # Safety
+/// `id` is null or points to a nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_machine_set_clipboard(id: *const c_char, on: bool) -> *mut c_char {
+    // SAFETY: passed on from the caller.
+    let id = unsafe { text(id) };
+    into_c_string(match (store::default_folder(), id) {
+        (Some(machines), Some(id)) => match crate::clipboard::set_enabled(&machines, id, on) {
+            Ok(()) => json!({ "ok": true }).to_string(),
+            Err(error) => error_json(&error),
+        },
+        _ => error_json("no machines folder, or the machine is not text"),
+    })
+}
+
+/// Whether sharing copied text with machine `id` is on. False for an unknown machine.
+///
+/// # Safety
+/// `id` is null or points to a nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_machine_clipboard_shared(id: *const c_char) -> bool {
+    // SAFETY: passed on from the caller.
+    let id = unsafe { text(id) };
+    store::default_folder().zip(id).is_some_and(|(machines, id)| {
+        store::clipboard_enabled(&store::default_folder_of(&machines, id).join(store::MACHINE_FILE))
+    })
+}
+
 /// Changes a stopped machine's processors and memory. `request` is JSON with `cores`,
 /// `memory_mb`, `host_cores` and `host_memory_mb`. Returns `{"ok": true}` or
 /// `{"problems": [...]}`.

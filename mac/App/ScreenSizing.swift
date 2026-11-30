@@ -51,7 +51,6 @@ nonisolated struct WantedScreen: Equatable {
 nonisolated enum ScreenPrefs {
     static func followsKey(_ machine: String) -> String { "screenFollowsWindow." + machine }
     static func sharpKey(_ machine: String) -> String { "screenSharp." + machine }
-    static func clipboardKey(_ machine: String) -> String { "clipboardShared." + machine }
 
     static func follows(_ machine: String, defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: followsKey(machine)) as? Bool ?? true
@@ -59,10 +58,5 @@ nonisolated enum ScreenPrefs {
 
     static func sharp(_ machine: String, defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: sharpKey(machine)) as? Bool ?? true
-    }
-
-    /// Whether copied text is shared between the Mac and the machine while its window is open.
-    static func clipboard(_ machine: String, defaults: UserDefaults = .standard) -> Bool {
-        defaults.object(forKey: clipboardKey(machine)) as? Bool ?? true
     }
 }

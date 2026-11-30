@@ -13,6 +13,8 @@
 //! copied (`take`); which text both ends already have is kept here, so nothing goes round twice.
 
 use crate::link::connect_long;
+use crate::store::{self, MACHINE_FILE};
+use guesthouse_basics::json_file::write_json;
 use guesthouse_basics::capped_line::read_capped_line;
 use serde_json::{Value, json};
 use std::io::{BufReader, Write};
@@ -23,6 +25,18 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Turns the machine's clipboard sharing on or off: the `clipboard` key of its `machine.json`, off
+/// unless the person turned it on, as on the Linux host. Every other setting in the file stays.
+pub fn set_enabled(machines: &Path, id: &str, on: bool) -> Result<(), String> {
+    let machine = store::find(machines, id)?;
+    let path = Path::new(&machine.folder).join(MACHINE_FILE);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
+    let mut settings: Value =
+        serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
+    settings["clipboard"] = on.into();
+    write_json(&path, &settings).map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
+}
 
 /// The port's name in the guest, where it is `/dev/virtio-ports/NAME`.
 pub const PORT_NAME: &str = "com.ruxn.guesthouse.clipboard";
@@ -68,14 +82,17 @@ impl Texts {
     }
 
     /// A line came from the guest. Returns the line to answer with, if any.
-    fn arrived(&mut self, line: &str) -> Option<String> {
+    /// With sharing `on` off nothing is kept or answered with, but a hello is still noted, as the
+    /// guest says it once: whatever is offered once sharing is on goes to it then.
+    fn arrived(&mut self, line: &str, on: bool) -> Option<String> {
         let message: Value = serde_json::from_str(line).ok()?;
         if message.get("hello").is_some() {
             self.listening = true;
-            return self.last.as_deref().map(text_line);
+            return self.last.as_deref().filter(|_| on).map(text_line);
         }
         let text = message.get("text")?.as_str()?;
-        if passes(text) && !text.contains('\0') && self.last.as_deref() != Some(text) {
+        if on
+            && passes(text) && !text.contains('\0') && self.last.as_deref() != Some(text) {
             self.last = Some(text.to_string());
             self.for_mac = Some(text.to_string());
         }
@@ -101,6 +118,13 @@ enum Message {
 pub struct Clipboard {
     sender: Sender<Message>,
     texts: Arc<Mutex<Texts>>,
+    settings: Arc<PathBuf>,
+}
+
+/// Whether the machine's `machine.json` has sharing on. Read at each call, so turning it off
+/// stops text in both directions at once; a file that cannot be read means off.
+fn switched_on(settings: &Path) -> bool {
+    store::clipboard_enabled(settings)
 }
 
 fn locked(texts: &Mutex<Texts>) -> MutexGuard<'_, Texts> {
@@ -108,28 +132,37 @@ fn locked(texts: &Mutex<Texts>) -> MutexGuard<'_, Texts> {
 }
 
 impl Clipboard {
-    /// `path` need not exist yet: it is tried every second.
-    pub fn open(path: PathBuf) -> Clipboard {
+    /// `path` need not exist yet: it is tried every second. `settings` is the machine's
+    /// `machine.json`, whose `clipboard` key says whether anything may pass.
+    pub fn open(path: PathBuf, settings: PathBuf) -> Clipboard {
         let (sender, receiver) = mpsc::channel();
         let texts: Arc<Mutex<Texts>> = Arc::default();
-        let (on_thread, to_self) = (texts.clone(), sender.clone());
+        let settings = Arc::new(settings);
+        let (on_thread, to_self, file) = (texts.clone(), sender.clone(), settings.clone());
         thread::Builder::new()
             .name("guesthouse-clipboard".into())
-            .spawn(move || run(&path, &receiver, &to_self, &on_thread))
+            .spawn(move || run(&path, &receiver, &to_self, &on_thread, &file))
             .expect("a thread for the clipboard socket");
-        Clipboard { sender, texts }
+        Clipboard { sender, texts, settings }
     }
 
-    /// The Mac's clipboard holds `text`. It goes to the guest unless both ends have it already.
+    /// Whether sharing is on for the machine.
+    pub fn enabled(&self) -> bool {
+        switched_on(&self.settings)
+    }
+
+    /// The Mac's clipboard holds `text`. It goes to the guest unless both ends have it already,
+    /// or sharing is off.
     pub fn offer(&self, text: &str) {
-        if passes(text) {
+        if passes(text) && self.enabled() {
             let _ = self.sender.send(Message::Offer(text.to_string()));
         }
     }
 
     /// What the guest copied since the last call, if anything.
     pub fn take(&self) -> Option<String> {
-        locked(&self.texts).for_mac.take()
+        let taken = locked(&self.texts).for_mac.take();
+        taken.filter(|_| self.enabled())
     }
 }
 
@@ -139,7 +172,13 @@ impl Drop for Clipboard {
     }
 }
 
-fn run(path: &Path, receiver: &Receiver<Message>, to_self: &Sender<Message>, texts: &Arc<Mutex<Texts>>) {
+fn run(
+    path: &Path,
+    receiver: &Receiver<Message>,
+    to_self: &Sender<Message>,
+    texts: &Arc<Mutex<Texts>>,
+    settings: &Arc<PathBuf>,
+) {
     let mut socket: Option<UnixStream> = None;
     let mut number = 0u64;
     let mut next_try = Instant::now();
@@ -150,7 +189,7 @@ fn run(path: &Path, receiver: &Receiver<Message>, to_self: &Sender<Message>, tex
             match connect(path) {
                 Ok(stream) => {
                     number += 1;
-                    if read_on_a_thread(&stream, number, to_self, texts).is_ok() {
+                    if read_on_a_thread(&stream, number, to_self, texts, settings).is_ok() {
                         socket = Some(stream);
                     }
                 }
@@ -158,7 +197,7 @@ fn run(path: &Path, receiver: &Receiver<Message>, to_self: &Sender<Message>, tex
             }
         }
         let line = match receiver.recv_timeout(RETRY) {
-            Ok(Message::Offer(text)) => locked(texts).offered(&text),
+            Ok(Message::Offer(text)) => switched_on(settings).then(|| locked(texts).offered(&text)).flatten(),
             Ok(Message::Answer(from, line)) if from == number => Some(line),
             Ok(Message::Gone(from)) if from == number => {
                 hang_up(&mut socket, texts);
@@ -201,13 +240,14 @@ fn read_on_a_thread(
     number: u64,
     to_writer: &Sender<Message>,
     texts: &Arc<Mutex<Texts>>,
+    settings: &Arc<PathBuf>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
-    let (to_writer, texts) = (to_writer.clone(), texts.clone());
+    let (to_writer, texts, settings) = (to_writer.clone(), texts.clone(), settings.clone());
     thread::Builder::new().name("guesthouse-clipboard-read".into()).spawn(move || {
         // A line too long or not UTF-8 ends the connection, and the next one starts clean.
         while let Ok(Some(line)) = read_capped_line(&mut reader, MOST_LINE) {
-            if let Some(answer) = locked(&texts).arrived(&line) {
+            if let Some(answer) = locked(&texts).arrived(&line, switched_on(&settings)) {
                 let _ = to_writer.send(Message::Answer(number, answer));
             }
         }
@@ -222,11 +262,17 @@ mod tests {
     use std::io::{BufRead, Read};
     use std::os::unix::net::UnixListener;
 
+    impl Texts {
+        fn arrived_on(&mut self, line: &str) -> Option<String> {
+            self.arrived(line, true)
+        }
+    }
+
     #[test]
     fn a_text_goes_once_and_only_to_a_guest_that_listens() {
         let mut texts = Texts::default();
         assert_eq!(texts.offered("one"), None, "nobody said hello yet");
-        assert_eq!(texts.arrived(r#"{"hello":1}"#).as_deref(), Some("{\"text\":\"one\"}\n"));
+        assert_eq!(texts.arrived_on(r#"{"hello":1}"#).as_deref(), Some("{\"text\":\"one\"}\n"));
         assert_eq!(texts.offered("one"), None, "both ends have it");
         assert_eq!(
             texts.offered("two\n\"quoted\"").as_deref(),
@@ -236,26 +282,26 @@ mod tests {
         assert_eq!(texts.offered(&"x".repeat(MOST_CLIPBOARD_TEXT + 1)), None);
         texts.hung_up();
         assert_eq!(texts.offered("three"), None);
-        assert_eq!(texts.arrived(r#"{"hello":1}"#).as_deref(), Some("{\"text\":\"three\"}\n"));
+        assert_eq!(texts.arrived_on(r#"{"hello":1}"#).as_deref(), Some("{\"text\":\"three\"}\n"));
     }
 
     #[test]
     fn what_the_guest_copied_is_taken_once_and_its_echo_of_ours_is_not() {
         let mut texts = Texts::default();
-        assert_eq!(texts.arrived(r#"{"hello":1}"#), None, "nothing to give it yet");
+        assert_eq!(texts.arrived_on(r#"{"hello":1}"#), None, "nothing to give it yet");
         assert_eq!(texts.offered("ours").as_deref(), Some("{\"text\":\"ours\"}\n"));
-        assert_eq!(texts.arrived(r#"{"text":"ours"}"#), None);
+        assert_eq!(texts.arrived_on(r#"{"text":"ours"}"#), None);
         assert_eq!(texts.for_mac, None, "the guest's helper saw what it had just set");
-        assert_eq!(texts.arrived(r#"{"text":"theirs"}"#), None);
+        assert_eq!(texts.arrived_on(r#"{"text":"theirs"}"#), None);
         assert_eq!(texts.for_mac.take().as_deref(), Some("theirs"));
         assert_eq!(texts.offered("theirs"), None, "the Mac's clipboard now holds what the guest gave");
         for line in
             ["", "not json", r#"{"text":5}"#, r#"{"text":""}"#, r#"{"text":"a\u0000b"}"#, r#"["text"]"#]
         {
-            assert_eq!(texts.arrived(line), None, "{line}");
+            assert_eq!(texts.arrived_on(line), None, "{line}");
             assert_eq!(texts.for_mac, None, "{line}");
         }
-        assert_eq!(texts.arrived(r#"{"text":"theirs again"}"#), None);
+        assert_eq!(texts.arrived_on(r#"{"text":"theirs again"}"#), None);
         assert_eq!(texts.offered("ours again").as_deref(), Some("{\"text\":\"ours again\"}\n"));
         assert_eq!(texts.for_mac, None, "what the Mac copied since is newer");
     }
@@ -265,7 +311,7 @@ mod tests {
     fn the_socket_is_found_when_it_comes_and_again_after_it_went() {
         let path = std::env::temp_dir().join(format!("guesthouse-clip-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let clipboard = Clipboard::open(path.clone());
+        let clipboard = Clipboard::open(path.clone(), on_file());
         clipboard.offer("early");
         let listener = UnixListener::bind(&path).unwrap();
         let (mut guest, _) = listener.accept().unwrap();
@@ -292,6 +338,8 @@ mod tests {
         let (mut guest, _) = listener.accept().unwrap();
         guest.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         clipboard.offer("while nobody listened");
+        // The offer is looked at on the clipboard's thread, which the guest's hello must not beat.
+        thread::sleep(Duration::from_millis(200));
         guest.write_all(b"{\"hello\":1}\n").unwrap();
         let mut lines = BufReader::new(guest.try_clone().unwrap());
         line.clear();
@@ -302,5 +350,102 @@ mod tests {
         lines.read_to_end(&mut rest).unwrap();
         assert!(rest.is_empty(), "closing sends nothing more");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A settings file with sharing on, for tests of the socket alone.
+    fn on_file() -> PathBuf {
+        let file = std::env::temp_dir().join(format!("guesthouse-clip-{}.json", std::process::id()));
+        std::fs::write(&file, r#"{"clipboard":true}"#).unwrap();
+        file
+    }
+
+    /// A machine's folder made as the app makes one, with the clipboard key left alone.
+    fn a_machine() -> (PathBuf, PathBuf) {
+        use crate::create::{self, NewMachine};
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("gh-clip-{}-{number}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let machines = root.join("Machines");
+        std::fs::create_dir_all(&machines).unwrap();
+        let source = |file: &str| {
+            let path = root.join(file);
+            std::fs::write(&path, file).unwrap();
+            path
+        };
+        let request = NewMachine {
+            name: "m".into(),
+            cores: 2,
+            memory_mb: 4096,
+            disk: source("disk"),
+            firmware_code: source("code"),
+            firmware_vars: source("vars"),
+            option_rom: None,
+            host_memory_mb: 16384,
+            host_cores: 8,
+        };
+        create::create(&machines, &request).unwrap();
+        (root, machines)
+    }
+
+    #[test]
+    fn sharing_is_off_when_the_key_is_absent_and_reads_back_what_was_set() {
+        let (root, machines) = a_machine();
+        let file = store::default_folder_of(&machines, "m").join(MACHINE_FILE);
+        assert!(!store::find(&machines, "m").unwrap().clipboard_shared);
+        assert!(!store::clipboard_enabled(&file));
+        assert!(!store::clipboard_enabled(&root.join("nothing.json")), "no file is off");
+        set_enabled(&machines, "m", true).unwrap();
+        assert!(store::find(&machines, "m").unwrap().clipboard_shared);
+        assert!(store::clipboard_enabled(&file));
+        let kept: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(kept["clipboard"], true);
+        assert_eq!(kept["cores"], 2, "every other setting stays");
+        set_enabled(&machines, "m", false).unwrap();
+        assert!(!store::find(&machines, "m").unwrap().clipboard_shared);
+        assert!(set_enabled(&machines, "nobody", true).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn while_off_nothing_is_offered_or_taken_and_it_goes_on_when_turned_on() {
+        let (root, machines) = a_machine();
+        let file = store::default_folder_of(&machines, "m").join(MACHINE_FILE);
+        let path = root.join("clip.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let clipboard = Clipboard::open(path, file);
+        let (mut guest, _) = listener.accept().unwrap();
+        guest.set_read_timeout(Some(Duration::from_millis(700))).unwrap();
+        let mut lines = BufReader::new(guest.try_clone().unwrap());
+        assert!(!clipboard.enabled());
+        // The guest says hello and copies something; the Mac copies something.
+        guest.write_all(b"{\"hello\":1}\n{\"text\":\"from the guest\"}\n").unwrap();
+        thread::sleep(Duration::from_millis(300));
+        clipboard.offer("from the Mac");
+        let mut line = String::new();
+        assert!(lines.read_line(&mut line).is_err(), "nothing was sent while off: {line:?}");
+        assert_eq!(clipboard.take(), None);
+        // On: what the Mac copies goes, as the guest's hello was noted while off.
+        set_enabled(&machines, "m", true).unwrap();
+        clipboard.offer("from the Mac");
+        guest.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        line.clear();
+        lines.read_line(&mut line).unwrap();
+        assert_eq!(line, "{\"text\":\"from the Mac\"}\n");
+        // What the guest copied while off was not kept, and what it copies now comes.
+        assert_eq!(clipboard.take(), None);
+        guest.write_all(b"{\"text\":\"now\"}\n").unwrap();
+        let waited = Instant::now();
+        while clipboard.take().as_deref() != Some("now") {
+            assert!(waited.elapsed() < Duration::from_secs(10), "nothing came from the guest");
+            thread::sleep(Duration::from_millis(20));
+        }
+        // Off again: what is waiting is not given.
+        guest.write_all(b"{\"text\":\"late\"}\n").unwrap();
+        thread::sleep(Duration::from_millis(300));
+        set_enabled(&machines, "m", false).unwrap();
+        assert_eq!(clipboard.take(), None);
+        drop(clipboard);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -95,6 +95,10 @@ struct Settings {
     /// Off unless the person turned it on: nothing listens for other devices by default.
     #[serde(default)]
     allow_remote_view: bool,
+    /// A privacy choice, so off unless the person turned it on, as on the Linux host: no text
+    /// crosses between the Mac's clipboard and a Linux machine's.
+    #[serde(default)]
+    clipboard: bool,
     /// Where the graphics device lives. A file without the key means the guarded path, which is
     /// what every machine is meant to use; `qemu` is chosen on purpose.
     #[serde(default)]
@@ -129,6 +133,8 @@ pub struct Machine {
     pub modes: Vec<String>,
     /// Whether the person allowed other devices to view this machine's screen.
     pub remote_view: bool,
+    /// Whether the person turned on sharing copied text with this machine (`clipboard`).
+    pub clipboard_shared: bool,
     /// `guarded` (the graphics process behind QEMU's pvg-fwd) or `qemu` (QEMU's own device).
     pub graphics: String,
     /// The port the screen is shared on, once one has been chosen for this machine.
@@ -210,10 +216,21 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         startable: launch.is_some(),
         modes: launch.as_ref().map(|l| l.modes.clone()).unwrap_or_default(),
         remote_view: settings.allow_remote_view,
+        clipboard_shared: settings.clipboard,
         graphics: settings.graphics.name().to_string(),
         remote_port: settings.remote_port,
         launch,
     })
+}
+
+/// Whether the `machine.json` at `file` has the clipboard on. Off when the key is absent, or the
+/// file is missing or not valid.
+pub fn clipboard_enabled(file: &Path) -> bool {
+    fs::read_to_string(file)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|settings| settings["clipboard"].as_bool())
+        .unwrap_or(false)
 }
 
 /// A path from `machine.json`: as it is when absolute, else inside the machine's own folder.
