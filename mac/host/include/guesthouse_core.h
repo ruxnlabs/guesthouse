@@ -132,7 +132,7 @@ void guesthouse_input_key(GuesthouseInput *input, uint16_t code, bool down);
 /* The modifier key `code` changed (flagsChanged), and its kind of modifier is now on or off. */
 void guesthouse_input_modifier(GuesthouseInput *input, uint16_t code, bool flag_on);
 
-/* Whether the machine has the mouse the pointer is taken with (a Linux machine's second pointer,
+/* Whether the machine has the mouse the pointer is taken with (a machine's second pointer,
  * for games): false until QEMU has said which pointers it has, and for a machine started without
  * one. */
 bool guesthouse_input_has_mouse(const GuesthouseInput *input);

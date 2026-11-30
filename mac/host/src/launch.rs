@@ -9,11 +9,11 @@
 //! process's command line and `qemu_args` makes QEMU's for either path, by `Launch::graphics`.
 //! Lines of run.sh that are only for debugging (the `-trace` options) are left out.
 //!
-//! A Linux machine (`kind` `linux`) gets four things more: QEMU's user-mode network with a
-//! virtio card, which its packages come over; its clock in UTC, as Linux keeps it; the scale its
-//! desktop should draw at, as a firmware file the guest reads (`SCALE_FILE`); and a relative
-//! mouse beside the tablet, for games (`RELATIVE_MOUSE`). A Windows machine's line is run.sh's,
-//! as before.
+//! A Linux machine (`kind` `linux`) gets three things more: QEMU's user-mode network with a
+//! virtio card, which its packages come over; its clock in UTC, as Linux keeps it; and the scale
+//! its desktop should draw at, as a firmware file the guest reads (`SCALE_FILE`). A Windows
+//! machine's line is run.sh's, plus the relative mouse that both kinds have beside the tablet,
+//! for games (`RELATIVE_MOUSE`).
 
 use guesthouse_basics::text::qemu_value;
 use std::path::{Path, PathBuf};
@@ -39,7 +39,7 @@ pub const SCALE_FILE: &str = "opt/com.ruxn.guesthouse/scale";
 /// and the variant after a space (`de`, `ch fr`). Only when the Mac's is known.
 pub const KEYBOARD_FILE: &str = "opt/com.ruxn.guesthouse/keyboard";
 
-/// A Linux machine's second pointer, for games: a game that holds the pointer reads how far it
+/// A machine's second pointer, for games (Linux and Windows both have a stock driver for it): a game that holds the pointer reads how far it
 /// moved, which the tablet cannot say. The window sends it motion while it has taken the pointer
 /// (`input`), and the tablet has the pointer the rest of the time.
 pub const RELATIVE_MOUSE: &str = "usb-mouse";
@@ -208,9 +208,7 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         }
     }
     add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd", "-device", "usb-tablet"]);
-    if linux {
-        add(&["-device", RELATIVE_MOUSE]);
-    }
+    add(&["-device", RELATIVE_MOUSE]);
     add(&["-drive", &format!("if=none,id=hd,format=raw,file={},discard=unmap", value(&launch.disk))]);
     add(&["-device", "nvme,drive=hd,serial=win0,bootindex=1"]);
     // No ramfb: Windows draws into the PV device's own framebuffer.
@@ -455,6 +453,8 @@ mod tests {
             "usb-kbd",
             "-device",
             "usb-tablet",
+            "-device",
+            "usb-mouse",
             "-drive",
             "if=none,id=hd,format=raw,file=/m/win/win.img,discard=unmap",
             "-device",
@@ -479,9 +479,9 @@ mod tests {
     }
 
     /// A Linux machine's line is the Windows one with the clock in UTC and the scale file after
-    /// `-rtc`, and the mouse after the tablet, on either path; both get the user-mode network and `virtio-net-pci`.
+    /// `-rtc`, on either path; both get the user-mode network and `virtio-net-pci`.
     #[test]
-    fn a_linux_machine_gets_a_network_its_scale_a_mouse_and_nothing_else_changes() {
+    fn a_linux_machine_gets_a_network_and_its_scale_and_nothing_else_changes() {
         for (graphics, windows) in
             [(Graphics::Qemu, qemu_args(&launch())), (Graphics::Guarded, qemu_args(&guarded()))]
         {
@@ -493,8 +493,6 @@ mod tests {
             want[rtc + 1] = "base=utc".into();
             let scale = ["-fw_cfg", "name=opt/com.ruxn.guesthouse/scale,string=1"];
             want.splice(rtc + 2..rtc + 2, scale.map(String::from));
-            let tablet = want.iter().position(|arg| arg == "usb-tablet").unwrap();
-            want.splice(tablet + 1..tablet + 1, ["-device", "usb-mouse"].map(String::from));
             for (index, (got, want)) in got.iter().zip(&want).enumerate() {
                 assert_eq!(got, want, "argument {index}");
             }

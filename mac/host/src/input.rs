@@ -3,7 +3,7 @@
 //! and a USB keyboard; this keeps track of what is held so it can all be let go at once, and
 //! turns the window's points into the tablet's range.
 //!
-//! A Linux machine has a USB mouse as well (`launch::RELATIVE_MOUSE`), for a game that holds the
+//! A machine has a USB mouse as well (`launch::RELATIVE_MOUSE`), for a game that holds the
 //! pointer and reads how far it moved. While the window has taken the pointer its motion goes out
 //! as relative events, which QEMU gives the mouse, and where the Mac's pointer is says nothing;
 //! the rest of the time positions go to the tablet as before. Buttons and the wheel go to the

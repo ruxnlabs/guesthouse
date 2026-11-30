@@ -239,7 +239,7 @@ final class ScreenView: NSView {
     private func takePointer() {
         guard !session.pointerTaken, let window, window.isKeyWindow, let input = session.input else { return }
         guard input.takePointer(true) else {
-            note(String(localized: "\(session.machineName) has no mouse for games. A Linux machine gets one when it is next started."))
+            note(String(localized: "\(session.machineName) has no mouse for games. A machine started before the app could give it one gets it when it is next started."))
             return
         }
         captureKeyboard()
@@ -261,7 +261,7 @@ final class ScreenView: NSView {
             return nil
         }
         session.pointerTaken = true
-        note(String(localized: "\(session.machineName) has the pointer · \(Self.releaseSymbols) or \(Self.pointerSymbols) gives it back"))
+        note(String(localized: "\(session.machineName) has the pointer · tap \(Self.releaseSymbols) or \(Self.pointerSymbols) gives it back"))
     }
 
     /// Gives the Mac its pointer back, where it was held. Safe to call when it is not taken.
