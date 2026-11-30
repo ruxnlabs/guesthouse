@@ -218,5 +218,5 @@ fn the_first_logon_command_fits_in_what_windows_takes_and_avoids_char_plus_strin
     assert!(text.contains("-FileSystemLabel RUXN"));
     let script = first_logon_script();
     assert!(script.contains("bcdedit /set testsigning on") && script.contains(marker::DRIVER_INSTALLED));
-    assert!(script.contains("netkvm.inf") && script.contains("pnputil /add-driver"));
+    assert!(script.contains("'netkvm.inf', 'vioser.inf'") && script.contains("pnputil /add-driver"));
 }
