@@ -33,6 +33,36 @@ It only does anything in a Mac host's guest, where the device is. The CI job in 
 
 In a guest the package does it with DKMS instead, which builds the module again for every kernel Ubuntu installs, so a kernel update needs nothing from Guesthouse. `package/dkms/dkms.conf` is that setup; the sources go in `/usr/src/pvg-VERSION` with `driver/` and `uapi/` side by side, as here.
 
+## What the driver says of itself
+
+The module has a folder in debugfs, `/sys/kernel/debug/pvg/0000:00:05.0/` (the device's PCI address), readable by root. Beside `counts`, what the interrupt handler has seen, and the instruments for tests (`poke`, `test_fence`, `irq_skip`, `irq_log`), three files are for reading a running guest, by a person or a script. They are plain text with stable names; a value is a number without a unit (bytes, milliseconds as the name says) or one word, so a line splits on spaces. A time is the kernel log's clock in seconds, as `dmesg` shows it, so the three lie beside the log. A name gets new keys or columns at the end only.
+
+`info` is one `name: value` a line: the package's `version` and `source`, the start of a SHA-256 of the sources the module was built from, which tells one build from another; the interface's version for programs (`uapi`), the device's protocol as the driver asks for it and as the device answers; the fixed limits (`objects_per_task`, `resources_per_submit`, `buffers_per_submit`, `queued_per_task`, `bo_bytes`, `task_bytes`, the rings' bytes and ids and more); the module's settings that change how tasks run (`child_rings`, `exec`); how many `events` there were and how many are kept; and the device's state: `mapper`, `display`, `kms`, `firmware`, the `scanout` path, its `modes`, the host's `preferred` mode, the mode `shown`, whether the `connector` is `there` or `gone`, `tasks`, surfaces mapped and held, submits and those refused.
+
+`tasks` has a head line naming the columns, then a line for each task, which is a file of the device that has used it:
+
+| Column | What |
+|---|---|
+| `task` | the task's id on the device |
+| `pid`, `comm` | the process that made it, its name as one word |
+| `age_ms` | since it was made |
+| `objects`, `objects_most`, `objects_of` | object numbers in use, the most ever in use at once, of how many there are |
+| `surfaces` | of the objects, those that name a surface |
+| `bos`, `bo_bytes` | buffer objects that lie in the task, and their bytes |
+| `stale` | places of buffer objects the device did not say it unmapped, kept until the task ends |
+| `ring`, `ring_bytes`, `ring_jobs` | its own ring's id (0: it sends through the first ring), the bytes in it the device has not read, the commands in flight |
+| `queued`, `held` | its submits in flight or not yet reaped, and those held back for fences going in |
+| `submits`, `refused` | submits taken, and submits refused by the driver or the device |
+| `last`, `last_at` | the name of the last refusal or fault noted for the task, as in `events`, and its time; `-` for none |
+| `state` | `on`, `gone` (its file is ending), `given-up` (its work did not end) or `lost` (the device would not let it go) |
+
+`events` has a head line, then the last 512 notable things, oldest first: `seq time pid comm task code name a b c`. `seq` counts every event from the driver's start, so a gap at the front says how many were let go. `pid` and `comm` are the process it happened in (`0 -` in the interrupt handler; a worker of the kernel's has its own name); `task` is the task's id, 0 for none. `code` is `E` and two digits and `name` its word, both stable; `a`, `b` and `c` are numbers whose meaning the code says. The codes are in `driver/pvg_events.h` with a line each: every refusal and fault the driver has a reason for (a submit refused by the device or the driver and why, a task's object numbers all in use, a ring full, a wait that timed out, a fault the device reported, a refusal of the surface mapper), a task made and gone, a mode set. Not every submit or flip. A fault's line in the kernel's log carries the same code and name, `pvg 0000:00:05.0: E16 objects-full: task 3 (vkcube 1234): ...`, written by the same call, so `journalctl -k | grep ' E16 '` finds what `events` has. A code that can come in a storm goes to the log as the kernel's ratelimit lets it, and its event with it.
+
+```sh
+sudo cat /sys/kernel/debug/pvg/*/tasks
+sudo awk '$7 == "objects-full"' /sys/kernel/debug/pvg/*/events
+```
+
 ## Secure Boot
 
 The module isn't signed. The Mac app's machines have no Secure Boot (QEMU's firmware there has none), so Linux loads it and notes that it taints the kernel. With Secure Boot on, Ubuntu's kernel would refuse it until DKMS's own key is enrolled with `mokutil`, which needs someone at the firmware's screen.
