@@ -55,6 +55,7 @@ impl Support {
             },
             signed: false,
             shutdown_timeout: Duration::from_secs(5),
+            second_press_after: Duration::from_millis(300),
             start_timeout: Duration::from_secs(10),
         })
     }

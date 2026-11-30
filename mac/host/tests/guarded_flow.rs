@@ -63,6 +63,7 @@ impl Support {
             install: Default::default(),
             signed: false,
             shutdown_timeout: Duration::from_secs(5),
+            second_press_after: Duration::from_millis(300),
             start_timeout: Duration::from_secs(10),
         })
     }
@@ -348,6 +349,7 @@ fn a_new_agent_that_finds_a_machine_running_with_sharing_on_shares_it() {
         install: Default::default(),
         signed: false,
         shutdown_timeout: Duration::from_secs(5),
+        second_press_after: Duration::from_millis(300),
         start_timeout: Duration::from_secs(10),
     });
     wait_for("the found machine to be shared", || {

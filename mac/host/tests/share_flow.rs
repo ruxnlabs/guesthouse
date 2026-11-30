@@ -188,6 +188,7 @@ fn the_agent_shares_a_machine_with_a_viewer_and_stops_when_told() {
         install: Default::default(),
         signed: false,
         shutdown_timeout: Duration::from_secs(5),
+        second_press_after: Duration::from_millis(300),
         start_timeout: Duration::from_secs(10),
     });
     // Nothing listens before a machine runs, whatever the setting.

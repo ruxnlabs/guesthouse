@@ -37,6 +37,7 @@ fn the_socket_is_owner_only_in_an_owner_only_folder_and_its_owner_can_use_it() {
         install: InstallConfig { fake: true, driver_dir: None, firmware_dir: None },
         signed: false,
         shutdown_timeout: Duration::from_secs(5),
+        second_press_after: Duration::from_millis(300),
         start_timeout: Duration::from_secs(10),
     });
     let served = socket.clone();
