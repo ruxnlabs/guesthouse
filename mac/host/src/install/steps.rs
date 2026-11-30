@@ -397,10 +397,19 @@ impl RealSteps<'_> {
                 files.push(first_logon.clone());
                 files.push(first_start.clone());
                 files.push(status_file.clone());
+                // The clipboard's helper, which the first logon installs from the stick.
+                let mut helper = Vec::new();
+                for (name, text) in windows::clipboard_helper_files() {
+                    let path = folder.join(name);
+                    fs::write(&path, text)
+                        .map_err(|e| StepError::new(format!("Cannot write the clipboard's helper: {e}")))?;
+                    helper.push(path);
+                }
+                files.extend(helper.iter().cloned());
                 let made = self.control.make_stick(&folder.join("stick.img"), &files);
-                let _ = fs::remove_file(&first_logon);
-                let _ = fs::remove_file(&first_start);
-                let _ = fs::remove_file(&status_file);
+                for written in [&first_logon, &first_start, &status_file].into_iter().chain(&helper) {
+                    let _ = fs::remove_file(written);
+                }
                 made.map_err(|m| StepError::coded("stick", m))?;
                 set_keys(&folder, &[("stick", Some("stick.img"))])?;
                 "GPUPV_SETUP"

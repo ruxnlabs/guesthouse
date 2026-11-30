@@ -220,3 +220,39 @@ fn the_first_logon_command_fits_in_what_windows_takes_and_avoids_char_plus_strin
     assert!(script.contains("bcdedit /set testsigning on") && script.contains(marker::DRIVER_INSTALLED));
     assert!(script.contains("'netkvm.inf', 'vioser.inf'") && script.contains("pnputil /add-driver"));
 }
+
+/// The first logon installs virtio-win's drivers and the clipboard's helper only once the graphics
+/// driver is in the store, and before it says it is done and restarts. Neither can fail it.
+#[test]
+fn the_first_logon_installs_the_serial_driver_and_the_clipboard_helper_before_it_restarts() {
+    let script = first_logon_script();
+    let at = |what: &str| script.find(what).unwrap_or_else(|| panic!("{what} is not in the script"));
+    let store_checked = at("0xnostore");
+    let drivers = at("pnputil /add-driver $virtioInf");
+    let helper = at(CLIPBOARD_INSTALL_FILE);
+    let done = at(&format!("Say $d '{}'", marker::DRIVER_INSTALLED));
+    assert!(store_checked < drivers && drivers < helper && helper < done && done < at("shutdown /r"));
+    let helper_line = script[..done].lines().rev().find(|line| line.contains(CLIPBOARD_INSTALL_FILE)).unwrap();
+    assert!(helper_line.ends_with("| Out-Null") && !helper_line.contains("exit"), "{helper_line}");
+}
+
+/// The helper speaks to the port the Mac's QEMU line names, with the core's limit, and its install
+/// script compiles the source it is put beside on the stick and starts it at every sign-in.
+#[test]
+fn the_clipboard_helper_matches_the_mac_s_port_and_limits_and_is_installed_for_every_sign_in() {
+    let files = clipboard_helper_files();
+    let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, [CLIPBOARD_SOURCE_FILE, CLIPBOARD_INSTALL_FILE]);
+    let (source, install) = (files[0].1, files[1].1);
+    let port = format!(r#"@"\\.\Global\{}""#, crate::clipboard::PORT_NAME);
+    assert!(source.contains(&port), "the helper opens {port}");
+    assert_eq!(crate::clipboard::MOST_CLIPBOARD_TEXT, 1 << 20);
+    assert!(source.contains("MostTextBytes = 1 << 20;"));
+    assert!(source.contains("AddClipboardFormatListener") && source.contains("TextDataFormat.UnicodeText"));
+    assert!(source.contains(r#""{\"hello\":1}\n""#));
+    assert!(install.contains(&format!("Join-Path $PSScriptRoot '{CLIPBOARD_SOURCE_FILE}'")));
+    assert!(install.contains(r"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"));
+    assert!(install.contains("-OutputType WindowsApplication"));
+    // C# 5 is all the compiler that comes with Windows speaks: no `$"..."` or `?.`.
+    assert!(!source.contains("$\"") && !source.contains("?."));
+}
