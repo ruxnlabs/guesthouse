@@ -140,10 +140,24 @@ void guesthouse_input_key(GuesthouseInput *input, uint16_t code, bool down);
 /* The modifier key `code` changed (flagsChanged), and its kind of modifier is now on or off. */
 void guesthouse_input_modifier(GuesthouseInput *input, uint16_t code, bool flag_on);
 
+/* Whether the machine has the mouse the pointer is taken with (a machine's second pointer,
+ * for games): false until QEMU has said which pointers it has, and for a machine started without
+ * one. */
+bool guesthouse_input_has_mouse(const GuesthouseInput *input);
+
+/* The window took the pointer for the guest (`taken`), or gave it back. While it is taken, motion
+ * goes to the machine's mouse as how far it moved (guesthouse_input_motion), buttons and the wheel
+ * go with it, and guesthouse_input_pointer is dropped. Returns whether the pointer is taken
+ * afterwards: never for a machine with no mouse. */
+bool guesthouse_input_take_pointer(GuesthouseInput *input, bool taken);
+
+/* The pointer moved by (dx, dy) points, right and down being positive. Dropped unless taken. */
+void guesthouse_input_motion(GuesthouseInput *input, double dx, double dy);
+
 /* Lets go of every key and button the guest was told is held. */
 void guesthouse_input_release_all(GuesthouseInput *input);
 
-/* Lets go of everything held and closes the socket. NULL is allowed. */
+/* Lets go of everything held, gives the pointer back and closes the socket. NULL is allowed. */
 void guesthouse_input_close(GuesthouseInput *input);
 
 /* A Linux machine's clipboard port: text shared between the Mac's clipboard and the guest's

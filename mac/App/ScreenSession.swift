@@ -51,6 +51,14 @@ final class ScreenSession {
     /// Windows guests draw their cursor into the exported frame; hiding the Mac pointer prevents
     /// two stacked pointers while hovering over the guest screen.
     var guestDrawsCursor: Bool { machineKind == "windows" }
+    /// Whether the window has taken the pointer for the machine, for games: the Mac's pointer is
+    /// hidden and held, and its motion goes to the machine's mouse.
+    var pointerTaken = false
+    /// A line about the pointer shown over the picture for a moment: how to get it back, or why
+    /// it could not be taken.
+    var pointerNote: String?
+    /// Takes the pointer or gives it back, set by the screen window's view while it is there.
+    @ObservationIgnored var togglePointer: (() -> Void)?
     private(set) var state = State.waiting
     /// The picture's size in pixels, once a frame has been shown.
     private(set) var pictureSize: (width: Int, height: Int)?
@@ -153,6 +161,8 @@ final class ScreenSession {
                 clipboard?.close()
                 clipboard = nil
                 captured = false
+                pointerTaken = false
+                pointerNote = nil
             }
         }
         if presenters.isEmpty { stop() } else { updateDriver() }

@@ -10,9 +10,10 @@
 //! Lines of run.sh that are only for debugging (the `-trace` options) are left out.
 //!
 //! A Linux machine (`kind` `linux`) gets three things more: QEMU's user-mode network with a
-//! virtio card, which its packages come over; its clock in UTC, as Linux keeps it; and the
-//! scale its desktop should draw at, as a firmware file the guest reads (`SCALE_FILE`). A
-//! Windows machine's line is run.sh's, as before.
+//! virtio card, which its packages come over; its clock in UTC, as Linux keeps it; and the scale
+//! its desktop should draw at, as a firmware file the guest reads (`SCALE_FILE`). A Windows
+//! machine's line is run.sh's, plus the relative mouse that both kinds have beside the tablet,
+//! for games (`RELATIVE_MOUSE`).
 
 use guesthouse_basics::text::qemu_value;
 use std::path::{Path, PathBuf};
@@ -42,6 +43,11 @@ pub const KEYBOARD_FILE: &str = "opt/com.ruxn.guesthouse/keyboard";
 /// as `/dev/virtio-ports/NAME` and the Mac as a socket in the run folder (`clipboard`).
 pub const PORTS_DEVICE: &str = "virtio-serial-pci,id=ports";
 pub const CLIPBOARD_PORT: &str = crate::clipboard::PORT_NAME;
+
+/// A machine's second pointer, for games (Linux and Windows both have a stock driver for it): a game that holds the pointer reads how far it
+/// moved, which the tablet cannot say. The window sends it motion while it has taken the pointer
+/// (`input`), and the tablet has the pointer the rest of the time.
+pub const RELATIVE_MOUSE: &str = "usb-mouse";
 
 /// The system's serial number in the firmware's tables while a Linux machine has its answers: what
 /// cloud-init reads as "the seed is NoCloud's".
@@ -212,6 +218,7 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         }
     }
     add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd", "-device", "usb-tablet"]);
+    add(&["-device", RELATIVE_MOUSE]);
     add(&["-drive", &format!("if=none,id=hd,format=raw,file={},discard=unmap", value(&launch.disk))]);
     add(&["-device", "nvme,drive=hd,serial=win0,bootindex=1"]);
     // No ramfb: Windows draws into the PV device's own framebuffer.
@@ -464,6 +471,8 @@ mod tests {
             "usb-kbd",
             "-device",
             "usb-tablet",
+            "-device",
+            "usb-mouse",
             "-drive",
             "if=none,id=hd,format=raw,file=/m/win/win.img,discard=unmap",
             "-device",

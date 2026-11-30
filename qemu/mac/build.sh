@@ -86,8 +86,11 @@ done
 # --- Configure ---------------------------------------------------------------------------------
 # Nothing that isn't asked for: no default features, so a library that happens to be on the
 # building Mac doesn't end up linked into the copy that ships. What is asked for is what the app's
-# machines use: Hypervisor.framework, the framework's own device (apple-gfx-pci), the network, and
-# the device tree built in. pvg-fwd is a plain PCI device and needs nothing. The folders of this
+# machines use: Hypervisor.framework, the framework's own device (apple-gfx-pci), the network, the
+# device tree built in, and the human monitor, asked for too for the one command the app's input
+# needs of it and QMP does not have: mouse_set, which says whether the tablet or the mouse gets the
+# buttons. It is QEMU's own code, reached only through the QMP sockets the app already has; no
+# monitor is opened for it. pvg-fwd is a plain PCI device and needs nothing. The folders of this
 # build are mapped to short names, so the program doesn't carry the building Mac's paths.
 if [ "${QEMU_SLIRP:-enabled}" = disabled ]; then slirp=--disable-slirp; else slirp=--enable-slirp; fi
 mkdir -p "$build"
@@ -95,6 +98,7 @@ mkdir -p "$build"
     cd "$build"
     "$src/configure" --target-list=aarch64-softmmu --without-default-features \
         --enable-hvf --enable-pvg --enable-fdt=internal "$slirp" \
+        --enable-hmp \
         --disable-docs --disable-werror --disable-rust --disable-guest-agent --disable-tools \
         "--extra-cflags=-mmacosx-version-min=27.0 -ffile-prefix-map=$src=qemu -ffile-prefix-map=$build=build" \
         --extra-ldflags=-mmacosx-version-min=27.0
