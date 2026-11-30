@@ -27,8 +27,8 @@ pub(super) fn run(
             }
             for disk in &machine.extra_disks {
                 match disk_size_gib(&disk.path) {
-                    Ok(size) => writeln!(out, "{}  {size} GiB", disk.path)?,
-                    Err(_) => writeln!(out, "{}  missing", disk.path)?,
+                    Ok(size) => writeln!(out, "{} ({size} GiB)", disk.path)?,
+                    Err(_) => writeln!(out, "{} (missing)", disk.path)?,
                 }
             }
             Ok(())
