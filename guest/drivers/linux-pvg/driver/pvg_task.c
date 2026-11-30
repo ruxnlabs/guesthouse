@@ -28,6 +28,7 @@
 #include <linux/sched/clock.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/sync_file.h>
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
@@ -242,7 +243,7 @@ struct pvg_submit {
 
 	/* Held back: the command, and the fences going in. */
 	u32 number;
-	u32 *payload;
+	u32 *payload;			/* kvmalloc'ed, freed with kvfree */
 	unsigned int words;
 	struct pvg_in *ins;
 	unsigned int in_count;
@@ -969,7 +970,7 @@ static void pvg_task_send_held(struct pvg_task *task)
 			}
 			drm_dev_exit(idx);
 		}
-		kfree(submit->payload);
+		kvfree(submit->payload);
 		submit->payload = NULL;
 		list_move_tail(&submit->link, &task->queued);
 		task->held_back_count--;
@@ -1010,7 +1011,7 @@ static void pvg_task_cancel_held(struct pvg_task *task)
 	lockdep_assert_held(&task->lock);
 	list_for_each_entry_safe(submit, next, &task->held_back, link) {
 		pvg_submit_drop_ins(submit);
-		kfree(submit->payload);
+		kvfree(submit->payload);
 		submit->payload = NULL;
 		list_move_tail(&submit->link, &task->queued);
 		task->held_back_count--;
@@ -1770,6 +1771,13 @@ static int pvg_object_placement_ioctl(struct drm_device *drm, void *data,
 /*
  * What a submit hands over, copied in: its resources, its command buffers,
  * and room for command 67's payload, or 55's.
+ *
+ * The list and the payload grow with the resources: at 4141 some 33 KiB
+ * each, at 8000 some 64 KiB, an order the page allocator gives up on early
+ * when memory is short and broken up. Both are only read word by word, into
+ * a ring and from a lookup, in process context, so they are kvmalloc'ed and
+ * need not be one piece; they are freed with kvfree, the payload of a
+ * held-back submit too. The command buffers are 16 at most, 384 bytes.
  */
 struct pvg_submit_args {
 	struct drm_pvg_resource *resources;
@@ -1783,8 +1791,8 @@ struct pvg_submit_args {
 
 static void pvg_submit_args_free(struct pvg_submit_args *in)
 {
-	kfree(in->payload);
-	kfree(in->resources);
+	kvfree(in->payload);
+	kvfree(in->resources);
 	kfree(in->buffers);
 }
 
@@ -1832,8 +1840,8 @@ static int pvg_submit_args_copy(struct pvg_submit_args *in, u64 resources,
 		return ret;
 	}
 	if (resource_count) {
-		in->resources = memdup_array_user(u64_to_user_ptr(resources),
-						  resource_count, sizeof(*in->resources));
+		in->resources = vmemdup_array_user(u64_to_user_ptr(resources),
+						   resource_count, sizeof(*in->resources));
 		if (IS_ERR(in->resources)) {
 			int ret = PTR_ERR(in->resources);
 
@@ -1843,7 +1851,7 @@ static int pvg_submit_args_copy(struct pvg_submit_args *in, u64 resources,
 		}
 	}
 	in->words = 3 + (in->older ? 6 : 2) * resource_count + 4 * buffer_count;
-	in->payload = kmalloc_array(in->words, sizeof(*in->payload), GFP_KERNEL);
+	in->payload = kvmalloc_array(in->words, sizeof(*in->payload), GFP_KERNEL);
 	if (!in->payload) {
 		pvg_submit_args_free(in);
 		return -ENOMEM;
@@ -2474,7 +2482,7 @@ unqueued:
 	while (submit->held_count)
 		pvg_placement_put(submit->held[--submit->held_count]);
 	pvg_submit_drop_ins(submit);
-	kfree(submit->payload);
+	kvfree(submit->payload);
 	submit->payload = NULL;
 	pvg_submit_signal(submit, ret);
 	if (sync)
