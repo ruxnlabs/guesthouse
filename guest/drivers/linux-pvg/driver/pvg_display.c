@@ -103,8 +103,8 @@ static bool pvg_display_read_modes(struct pvg_device *pvg)
 	payload[1] = display->sequence;
 	ret = pvg_ring_send(pvg, RUXNPVG_CMD_DISPLAY_ACK, payload, ARRAY_SIZE(payload));
 	if (ret)
-		dev_warn(&pvg->pdev->dev, "display: mode list %u not acknowledged: %d\n",
-			 display->sequence, ret);
+		pvg_report(pvg, 0, PVG_MODES_NOT_ACKED, display->sequence, ret, 0,
+			   "display: mode list %u not acknowledged: %d\n", display->sequence, ret);
 	return true;
 }
 
@@ -310,7 +310,8 @@ int pvg_display_init(struct pvg_device *pvg)
 
 	ret = pvg_display_define_task(pvg);
 	if (ret) {
-		dev_err(&pvg->pdev->dev, "display: no kernel task: %d\n", ret);
+		pvg_report(pvg, 0, PVG_DISPLAY_FAILED, 1, ret, 0,
+			   "display: no kernel task: %d\n", ret);
 		goto err;
 	}
 
@@ -329,13 +330,15 @@ int pvg_display_init(struct pvg_device *pvg)
 		}
 	}
 	if (ret) {
-		dev_err(&pvg->pdev->dev, "display: state page not taken: %d\n", ret);
+		pvg_report(pvg, 0, PVG_DISPLAY_FAILED, 2, ret, 0,
+			   "display: state page not taken: %d\n", ret);
 		goto err_task;
 	}
 
 	pvg_display_read_modes(pvg);
 	if (!pvg->scanout.mode_count) {
-		dev_err(&pvg->pdev->dev, "display: the device names no mode\n");
+		pvg_report(pvg, 0, PVG_DISPLAY_FAILED, 3, -ENODEV, 0,
+			   "display: the device names no mode\n");
 		ret = -ENODEV;
 		goto err_page;
 	}
@@ -372,7 +375,7 @@ void pvg_display_fini(struct pvg_device *pvg)
 {
 	struct pvg_display *display = pvg->display;
 	u32 id = RUXNPVG_KERNEL_TASK;
-	int ret;
+	int ret, deleted;
 
 	if (!display)
 		return;
@@ -383,7 +386,7 @@ void pvg_display_fini(struct pvg_device *pvg)
 	/* Page number 0 lets the display go, so the page can be given back. */
 	ret = pvg_display_hand_over(pvg, NULL);
 	if (ret)
-		dev_warn(&pvg->pdev->dev, "display: not let go: %d\n", ret);
+		pvg_report(pvg, 0, PVG_DISPLAY_HELD, 1, ret, 0, "display: not let go: %d\n", ret);
 	WRITE_ONCE(pvg->display_live, false);
 	synchronize_irq(pci_irq_vector(pvg->pdev, 0));
 	cancel_work_sync(&display->modes_work);
@@ -395,8 +398,10 @@ void pvg_display_fini(struct pvg_device *pvg)
 		kfree(display);
 		return;
 	}
-	if (pvg_ring_send(pvg, RUXNPVG_CMD_TASK_DELETE, &id, 1))
-		dev_warn(&pvg->pdev->dev, "display: the kernel task stays defined\n");
+	deleted = pvg_ring_send(pvg, RUXNPVG_CMD_TASK_DELETE, &id, 1);
+	if (deleted)
+		pvg_report(pvg, 0, PVG_DISPLAY_HELD, 2, deleted, 0,
+			   "display: the kernel task stays defined: %d\n", deleted);
 
 	dev_info(&pvg->pdev->dev, "display: %llu swaps, %llu mode lists\n",
 		 display->swaps, display->mode_lists);

@@ -100,8 +100,9 @@ int pvg_ring_start(struct pvg_device *pvg)
 	pvg_write(pvg, RUXNPVG_REG_VERSION, RUXNPVG_VERSION);
 	version = pvg_read(pvg, RUXNPVG_REG_VERSION);
 	if (version != RUXNPVG_VERSION) {
-		dev_err(&pvg->pdev->dev, "version %u asked for, the device says %#x\n",
-			RUXNPVG_VERSION, version);
+		pvg_report(pvg, 0, PVG_PROBE_FAILED, 1, -ENODEV, 0,
+			   "version %u asked for, the device says %#x\n",
+			   RUXNPVG_VERSION, version);
 		pvg_ring_free(pvg);
 		return -ENODEV;
 	}
@@ -188,9 +189,15 @@ int pvg_ring_queue(struct pvg_device *pvg, u32 number, const u32 *payload,
 		ring->waited = pvg_read(pvg, RUXNPVG_REG_RING_READ);
 		if (ring->written - ring->waited + length > RUXNPVG_RING_ROOM) {
 			atomic64_inc(&pvg->ring_full);
+			/* Once until a command goes in again. */
+			if (!ring->full)
+				pvg_event(pvg, 0, PVG_RING_FULL, length,
+					  ring->written - ring->waited, 0);
+			ring->full = true;
 			return -ENOSPC;
 		}
 	}
+	ring->full = false;
 
 	*stamp = ++ring->last_stamp;
 	pvg_ring_log(pvg, 0, number, *stamp, payload, words);
@@ -262,9 +269,9 @@ static int pvg_ring_wait_for(struct pvg_device *pvg, u32 stamp,
 				 * or the refused command's own if none came
 				 * after, with an interrupt.
 				 */
-				dev_err(&pvg->pdev->dev,
-					"the device refused the command at %#x of the ring\n",
-					at);
+				pvg_report(pvg, 0, PVG_RING_REFUSED, at, 0, 0,
+					   "the device refused the command at %#x of the ring\n",
+					   at);
 				pvg_write(pvg, RUXNPVG_REG_RING_RESUME, 0);
 				refused = true;
 				continue;
@@ -272,24 +279,28 @@ static int pvg_ring_wait_for(struct pvg_device *pvg, u32 stamp,
 			if (pvg_ring_stamped(ring, stamp))
 				break;
 			if (time_after(jiffies, deadline))
-				return -ETIMEDOUT;
+				goto timed_out;
 			continue;
 		}
 		if (woken)
 			break;
 		if (pvg_ring_stamped(ring, stamp)) {
 			ring->late++;
-			dev_warn_ratelimited(&pvg->pdev->dev,
-					     "stamp %#x is there and no interrupt came for it\n",
-					     stamp);
+			pvg_report(pvg, 0, PVG_LATE_STAMP, stamp, 0, 0,
+				   "stamp %#x is there and no interrupt came for it\n", stamp);
 			break;
 		}
 		if (time_after(jiffies, deadline))
-			return -ETIMEDOUT;
+			goto timed_out;
 	}
 	if (stamp == ring->last_stamp)
 		ring->waited = written;
 	return refused ? -EIO : 0;
+
+timed_out:
+	pvg_report(pvg, 0, PVG_RING_TIMEOUT, stamp, jiffies_to_msecs(timeout), 0,
+		   "stamp %#x did not come in %u ms\n", stamp, jiffies_to_msecs(timeout));
+	return -ETIMEDOUT;
 }
 
 int pvg_ring_wait(struct pvg_device *pvg, u32 stamp)

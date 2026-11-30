@@ -53,8 +53,8 @@ struct page *pvg_alloc_pages(struct pvg_device *pvg, size_t bytes)
 	phys = page_to_phys(pages);
 	if ((phys & (PVG_PAGE_SIZE - 1)) ||
 	    (phys + bytes - 1) >> RUXNPVG_PAGE_SHIFT > U32_MAX) {
-		dev_err(&pvg->pdev->dev, "memory at %pa is of no use to the device\n",
-			&phys);
+		pvg_report(pvg, 0, PVG_MEMORY_UNUSABLE, phys >> RUXNPVG_PAGE_SHIFT, 0, 0,
+			   "memory at %pa is of no use to the device\n", &phys);
 		__free_pages(pages, order);
 		return NULL;
 	}
@@ -84,6 +84,7 @@ static irqreturn_t pvg_irq(int irq, void *data)
 {
 	struct pvg_device *pvg = data;
 	u32 done = 0, events = 0, fault = 0;
+	bool rose = false;
 
 	if (!(pvg->irq_skip & BIT(0)))
 		done = pvg_read(pvg, RUXNPVG_REG_DONE);
@@ -102,7 +103,14 @@ static irqreturn_t pvg_irq(int irq, void *data)
 		pvg->counts.faults++;
 	if (!done && !events && !fault)
 		pvg->counts.empty++;
+	/* A fault stays up until its ring is resumed: noted once, as it comes. */
+	if (!(pvg->irq_skip & BIT(2))) {
+		rose = fault && fault != pvg->fault;
+		pvg->fault = fault;
+	}
 	spin_unlock(&pvg->counts_lock);
+	if (rose)
+		pvg_event(pvg, 0, PVG_DEVICE_FAULT, fault, 0, 0);
 
 	if (pvg->irq_log)
 		dev_info(&pvg->pdev->dev,
@@ -136,7 +144,8 @@ static void pvg_take_from_firmware(struct pvg_device *pvg)
 
 	ret = aperture_remove_conflicting_pci_devices(pdev, KBUILD_MODNAME);
 	if (ret)
-		dev_warn(&pdev->dev, "the firmware's framebuffer was not removed: %d\n", ret);
+		pvg_report(pvg, 0, PVG_FIRMWARE_STAYS, ret, 0, 0,
+			   "the firmware's framebuffer was not removed: %d\n", ret);
 
 	modes = pvg_read(pvg, RUXNPVG_REG_EFB_MODE_COUNT);
 	pvg_write(pvg, RUXNPVG_REG_EFB_ON, 0);
@@ -156,6 +165,10 @@ static int pvg_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return PTR_ERR(pvg);
 	pvg->pdev = pdev;
 	pvg->irq_log = irq_log;
+	/* Without memory for the events the driver runs, and keeps none. */
+	pvg_events_init(pvg);
+	spin_lock_init(&pvg->task_list_lock);
+	INIT_LIST_HEAD(&pvg->task_list);
 	spin_lock_init(&pvg->counts_lock);
 	ida_init(&pvg->task_ids);
 	ida_init(&pvg->child_ids);
@@ -180,8 +193,10 @@ static int pvg_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 */
 	pci_set_master(pdev);
 	ret = pci_alloc_irq_vectors(pdev, 1, 2, PCI_IRQ_MSI);
-	if (ret < 0)
-		return dev_err_probe(&pdev->dev, ret, "no MSI\n");
+	if (ret < 0) {
+		pvg_report(pvg, 0, PVG_PROBE_FAILED, 2, ret, 0, "no MSI: %d\n", ret);
+		return ret;
+	}
 	pvg->vectors = ret;
 
 	ret = pvg_ring_start(pvg);
@@ -190,7 +205,7 @@ static int pvg_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 
 	ret = request_irq(pci_irq_vector(pdev, 0), pvg_irq, 0, KBUILD_MODNAME, pvg);
 	if (ret) {
-		dev_err(&pdev->dev, "no interrupt: %d\n", ret);
+		pvg_report(pvg, 0, PVG_PROBE_FAILED, 3, ret, 0, "no interrupt: %d\n", ret);
 		goto err_ring;
 	}
 
@@ -199,7 +214,8 @@ static int pvg_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	/* One command each way round, to see the ring and the interrupt work. */
 	ret = pvg_ring_send(pvg, RUXNPVG_CMD_NOP, NULL, 0);
 	if (ret) {
-		dev_err(&pdev->dev, "the first command got no answer: %d\n", ret);
+		pvg_report(pvg, 0, PVG_PROBE_FAILED, 4, ret, 0,
+			   "the first command got no answer: %d\n", ret);
 		goto err_irq;
 	}
 	dev_info(&pdev->dev, "ring up, protocol version %u\n",
@@ -209,7 +225,7 @@ static int pvg_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (modeset) {
 		ret = pvg_kms_init(pvg, scanout);
 		if (ret)
-			dev_warn(&pdev->dev, "no display: %d\n", ret);
+			pvg_report(pvg, 0, PVG_PROBE_FAILED, 5, ret, 0, "no display: %d\n", ret);
 	}
 	return 0;
 

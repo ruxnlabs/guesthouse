@@ -159,7 +159,8 @@ static void pvg_mapper_scanout_disable(struct pvg_device *pvg)
 	struct pvg_mapper_scanout *backend = pvg->scanout.backend;
 
 	if (pvg_mapper_scanout_pixels(pvg)) {
-		dev_warn(&pvg->pdev->dev, "no memory for a black picture\n");
+		pvg_report(pvg, 0, PVG_PICTURE_MEMORY, 1, -ENOMEM, 0,
+			   "no memory for a black picture\n");
 		return;
 	}
 	memset(backend->copy->vaddr, 0, backend->copy->bytes);

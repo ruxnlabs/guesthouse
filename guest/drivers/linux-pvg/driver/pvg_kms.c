@@ -181,7 +181,8 @@ static void pvg_plane_atomic_update(struct drm_plane *plane,
 	if (surface && !surface->id)
 		surface = NULL;
 	if (!surface && scanout->ops->pixels && scanout->ops->pixels(pvg))
-		drm_err_ratelimited(plane->dev, "no memory to copy the picture into\n");
+		pvg_report(pvg, 0, PVG_PICTURE_MEMORY, 0, -ENOMEM, 0,
+			   "no memory to copy the picture into\n");
 
 	drm_atomic_helper_damage_iter_init(&iter, old_plane_state, plane_state);
 	drm_atomic_for_each_plane_damage(&iter, &damage) {
@@ -307,7 +308,8 @@ static void pvg_cursor_atomic_update(struct drm_plane *plane,
 				     fb->pitches[0], fb->width, fb->height,
 				     max(plane_state->hotspot_x, 0),
 				     max(plane_state->hotspot_y, 0)))
-		drm_err_ratelimited(plane->dev, "the cursor's picture was not taken\n");
+		pvg_report(pvg, 0, PVG_PICTURE_MEMORY, 2, 0, 0,
+			   "the cursor's picture was not taken\n");
 
 	/* The cursor's place is where its hot spot is on the screen. */
 	pvg_display_cursor_move(pvg,
@@ -444,12 +446,15 @@ static void pvg_crtc_atomic_enable(struct drm_crtc *crtc,
 	if (!drm_dev_enter(crtc->dev, &idx))
 		return;
 	ret = pvg->scanout.ops->enable(pvg, &mode);
-	if (ret)
-		drm_err(crtc->dev, "mode %ux%u not set: %d\n", mode.width,
-			mode.height, ret);
-	else
+	if (ret) {
+		pvg_report(pvg, 0, PVG_MODE_NOT_SET, mode.width, mode.height, ret,
+			   "mode %ux%u not set: %d\n", mode.width, mode.height, ret);
+	} else {
 		drm_info(crtc->dev, "showing %ux%u through the %s\n", mode.width,
 			 mode.height, pvg->scanout.ops->name);
+		pvg->shown = mode;
+		pvg_event(pvg, 0, PVG_MODE_SET, mode.width, mode.height, 0);
+	}
 	drm_dev_exit(idx);
 
 	drm_crtc_vblank_atomic_enable(crtc, state);

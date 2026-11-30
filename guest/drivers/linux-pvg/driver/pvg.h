@@ -18,6 +18,8 @@
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/ratelimit.h>
+#include <linux/sched.h>
 #include <linux/spinlock.h>
 #include <linux/timer.h>
 #include <linux/types.h>
@@ -38,6 +40,7 @@
 #endif
 
 #include "pvg_drm.h"
+#include "pvg_events.h"
 #include "ruxnpvg_proto.h"
 
 /*
@@ -106,6 +109,7 @@ struct pvg_ring {
 	u32 waited;			/* how far the device is known to have read */
 	u32 last_stamp;
 	u64 late;			/* stamps found with no interrupt for them */
+	bool full;			/* ring-full noted, until a command goes in */
 
 	wait_queue_head_t wait;
 	spinlock_t irq_lock;		/* the fields below */
@@ -148,6 +152,23 @@ struct pvg_mode {
 	u16 height;
 	u16 refresh;	/* in Hz; 0 where the device names none */
 };
+
+/*
+ * One of the last notable things, for debugfs' events: see pvg_events.h and
+ * pvg_events.c. The time is the kernel log's clock.
+ */
+struct pvg_event {
+	u64 seq;
+	u64 time;
+	pid_t pid;			/* 0 from an interrupt */
+	char comm[TASK_COMM_LEN];
+	u16 code;
+	u16 task;			/* the task's id, 0 for none */
+	s64 a, b, c;
+};
+
+/* How many events are kept: the last ones, the oldest go. A power of two. */
+#define PVG_EVENTS	512
 
 #define PVG_MAX_MODES	32
 
@@ -260,6 +281,12 @@ struct pvg_device {
 	/* The ids of the tasks that open files have, 1 to 255. */
 	struct ida task_ids;
 	/*
+	 * Every task there is, for debugfs' tasks. The lock is held only to
+	 * add a task, take one out, and take its ring away from it.
+	 */
+	spinlock_t task_list_lock;
+	struct list_head task_list;
+	/*
 	 * Child rings, see pvg_child.c: their ids, the rings there are, where
 	 * their senders sleep, how many looks ended a job, and the work item
 	 * that looks at them.
@@ -292,6 +319,15 @@ struct pvg_device {
 
 	spinlock_t counts_lock;
 	struct pvg_irq_counts counts;
+	u32 fault;			/* the fault register as last read, under counts_lock */
+
+	/* The last notable things, see pvg_events.c. NULL if there was no memory. */
+	spinlock_t events_lock;
+	u64 events_seq;			/* how many there were */
+	struct pvg_event *events;
+
+	/* The mode last set, for debugfs' info. */
+	struct pvg_mode shown;
 
 	/*
 	 * The driver took the screen from the firmware at probe (the module's
@@ -493,6 +529,43 @@ int pvg_display_cursor_glyph(struct pvg_device *pvg, const void *pixels,
 int pvg_display_cursor_show(struct pvg_device *pvg, bool show);
 void pvg_display_cursor_move(struct pvg_device *pvg, u32 x, u32 y);
 void pvg_display_irq(struct pvg_device *pvg);
+
+/*
+ * Notes an event, see pvg_events.h: in the ring, and for a fault in the
+ * kernel's log with the code before FMT. TASK is a task's id or 0.
+ */
+void pvg_event(struct pvg_device *pvg, u32 task, enum pvg_code code, s64 a,
+	       s64 b, s64 c);
+int pvg_events_init(struct pvg_device *pvg);
+void pvg_current_comm(char *comm);
+struct seq_file;
+void pvg_events_show(struct seq_file *m, struct pvg_device *pvg);
+
+#define pvg_report(pvg, task, code, a, b, c, fmt, ...)				\
+do {										\
+	static DEFINE_RATELIMIT_STATE(_pvg_rs, DEFAULT_RATELIMIT_INTERVAL,	\
+				      DEFAULT_RATELIMIT_BURST);			\
+	struct pvg_device *_pvg = (pvg);					\
+	const int _log = pvg_code_log(code);					\
+										\
+	if (!(_log & PVG_LOG_RL) || __ratelimit(&_pvg_rs)) {			\
+		pvg_event(_pvg, (task), (code), (a), (b), (c));			\
+		if (_log & PVG_LOG_ERR)						\
+			dev_err(&_pvg->pdev->dev, "E%02u %s: " fmt,		\
+				(unsigned int)(code), pvg_code_name(code),	\
+				##__VA_ARGS__);					\
+		else if (_log & PVG_LOG_WARN)					\
+			dev_warn(&_pvg->pdev->dev, "E%02u %s: " fmt,		\
+				 (unsigned int)(code), pvg_code_name(code),	\
+				 ##__VA_ARGS__);				\
+	}									\
+} while (0)
+
+/* For debugfs' tasks and info, in pvg_task.c and pvg_child.c. */
+void pvg_tasks_show(struct seq_file *m, struct pvg_device *pvg);
+void pvg_tasks_info(struct seq_file *m, struct pvg_device *pvg);
+void pvg_child_state(struct pvg_child *child, u32 *id, u32 *bytes, u32 *jobs);
+u32 pvg_child_id(struct pvg_child *child);
 
 void pvg_debugfs_init(struct pvg_device *pvg);
 void pvg_debugfs_exit(struct pvg_device *pvg);

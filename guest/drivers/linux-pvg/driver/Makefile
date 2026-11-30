@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0
 obj-m := pvg.o
 pvg-y := pvg_pci.o pvg_ring.o pvg_debugfs.o pvg_kms.o pvg_efb.o \
-	pvg_surface.o pvg_display.o pvg_mapper.o pvg_gem.o pvg_bo.o pvg_task.o pvg_child.o
+	pvg_surface.o pvg_display.o pvg_mapper.o pvg_gem.o pvg_bo.o pvg_task.o pvg_child.o \
+	pvg_events.o
 # The interface for programs is beside the driver, and includes DRM's own as
 # programs do.
 ccflags-y += -I$(src)/../uapi -I$(srctree)/include/uapi/drm
@@ -10,3 +11,11 @@ ccflags-y += $(if $(shell grep -s "^struct drm_atomic_commit {" $(srctree)/inclu
 # Newer kernels (Fedora's 7.3.6) declare drm_timeout_abs_to_jiffies in a
 # header of its own, drm_timeout.h, not drm_utils.h (pvg.h includes it).
 ccflags-y += $(if $(wildcard $(srctree)/include/drm/drm_timeout.h),-DPVG_DRM_TIMEOUT_H)
+# What debugfs' info says of the build: the package's version, from
+# version.txt beside the sources or else from DKMS's folder
+# (.../pvg/VERSION/build/driver), and the start of a SHA-256 of the sources,
+# which tells one build from another.
+pvg-dir := $(realpath $(src))
+pvg-version := $(or $(shell cat $(pvg-dir)/../package/version.txt 2>/dev/null),$(notdir $(patsubst %/build/driver,%,$(pvg-dir))))
+pvg-source := $(shell cat $(pvg-dir)/*.c $(pvg-dir)/*.h $(pvg-dir)/../uapi/*.h 2>/dev/null | sha256sum | cut -c1-16)
+ccflags-y += -DPVG_VERSION='"$(pvg-version)"' -DPVG_SOURCE='"$(pvg-source)"'

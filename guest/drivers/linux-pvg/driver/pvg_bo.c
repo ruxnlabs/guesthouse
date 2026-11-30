@@ -188,8 +188,8 @@ static struct pvg_bo *pvg_bo_create(struct pvg_device *pvg, size_t bytes)
 		phys = page_to_phys(block);
 		if ((phys & (PVG_PAGE_SIZE - 1)) ||
 		    phys >> RUXNPVG_PAGE_SHIFT >= BIT(RUXNPVG_TASK_PAGE_NUMBER_BITS)) {
-			dev_err(&pvg->pdev->dev, "memory at %pa is of no use to a task\n",
-				&phys);
+			pvg_report(pvg, 0, PVG_MEMORY_UNUSABLE, phys >> RUXNPVG_PAGE_SHIFT, 1, 0,
+				   "memory at %pa is of no use to a task\n", &phys);
 			goto err;
 		}
 	}

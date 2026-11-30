@@ -116,10 +116,10 @@ static int pvg_mapper_command(struct pvg_device *pvg, u32 command, u32 id,
 		mapper->polled++;
 	while (!wait_event_timeout(mapper->wait, pvg_mapper_done(mapper), 1)) {
 		if (time_after(jiffies, deadline)) {
-			dev_err(&pvg->pdev->dev,
-				"mapper: command %u for id %u not done: written %llu, done %llu\n",
-				command, id, mapper->written,
-				readq(mapper->regs + RUXNPVG_MAP_REG_DONE));
+			pvg_report(pvg, 0, PVG_MAPPER_TIMEOUT, command, id, 0,
+				   "mapper: command %u for id %u not done: written %llu, done %llu\n",
+				   command, id, mapper->written,
+				   readq(mapper->regs + RUXNPVG_MAP_REG_DONE));
 			return -ETIMEDOUT;
 		}
 	}
@@ -244,16 +244,16 @@ void pvg_mapper_fini(struct pvg_device *pvg)
 	mutex_lock(&mapper->lock);
 	list_for_each_entry_safe(surface, next, &mapper->mapped, link) {
 		if (pvg_surface_unmap_locked(pvg, surface)) {
-			dev_warn(&pvg->pdev->dev,
-				 "mapping %u is still held by the device\n", surface->id);
+			pvg_report(pvg, 0, PVG_MAPPING_HELD, surface->id, 0, 0,
+				   "mapping %u is still held by the device\n", surface->id);
 			list_del_init(&surface->link);
 			surface->id = 0;
 		}
 	}
 	list_for_each_entry_safe(surface, next, &mapper->held, link) {
-		dev_warn(&pvg->pdev->dev,
-			 "mapping %u is still held by the device, %zu bytes are left to it\n",
-			 surface->id, surface->bytes);
+		pvg_report(pvg, 0, PVG_MAPPING_HELD, surface->id, surface->bytes, 0,
+			   "mapping %u is still held by the device, %zu bytes are left to it\n",
+			   surface->id, surface->bytes);
 		list_del(&surface->link);
 		vunmap(surface->vaddr);
 		kvfree(surface->pages);
@@ -358,8 +358,8 @@ struct pvg_surface *pvg_surface_create(struct pvg_device *pvg, u32 width,
 		phys = page_to_phys(block);
 		if ((phys & (PVG_PAGE_SIZE - 1)) ||
 		    phys >> RUXNPVG_PAGE_SHIFT >= BIT(30)) {
-			dev_err(&pvg->pdev->dev,
-				"memory at %pa is of no use to the mapper\n", &phys);
+			pvg_report(pvg, 0, PVG_MEMORY_UNUSABLE, phys >> RUXNPVG_PAGE_SHIFT, 2, 0,
+				   "memory at %pa is of no use to the mapper\n", &phys);
 			goto err;
 		}
 		list[i] = cpu_to_le32(pvg_map_entry(block));
@@ -487,8 +487,9 @@ int pvg_surface_map(struct pvg_device *pvg, struct pvg_surface *surface)
 
 	ret = pvg_mapper_command(pvg, RUXNPVG_MAP_CMD_MAP, id, &outcome);
 	if (!ret && outcome) {
-		dev_err(&pvg->pdev->dev, "mapper: %ux%u not mapped as id %u: %#x\n",
-			surface->width, surface->height, id, outcome);
+		pvg_report(pvg, 0, PVG_MAP_REFUSED, id, outcome, surface->width,
+			   "mapper: %ux%u not mapped as id %u: %#x\n",
+			   surface->width, surface->height, id, outcome);
 		ret = -EIO;
 	}
 	if (!ret) {
@@ -519,8 +520,8 @@ static int pvg_surface_unmap_locked(struct pvg_device *pvg,
 	ret = pvg_mapper_command(pvg, RUXNPVG_MAP_CMD_UNMAP, surface->id, &outcome);
 	if (!ret && outcome) {
 		if (outcome != RUXNPVG_MAP_OUTCOME_BUSY)
-			dev_err(&pvg->pdev->dev, "mapper: id %u not unmapped: %#x\n",
-				surface->id, outcome);
+			pvg_report(pvg, 0, PVG_UNMAP_REFUSED, surface->id, outcome, 0,
+				   "mapper: id %u not unmapped: %#x\n", surface->id, outcome);
 		ret = outcome == RUXNPVG_MAP_OUTCOME_BUSY ? -EBUSY : -EIO;
 	}
 	if (!ret) {

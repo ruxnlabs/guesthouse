@@ -27,6 +27,10 @@
  *                                  to end the host's process or to make the
  *                                  device read old commands are refused
  *   counts    what the interrupt handler has seen
+ *   info      the module, the device and its limits, a name: value a line
+ *   tasks     a line a task: what it holds and what it did
+ *   events    the last notable things, oldest first, codes as in pvg_events.h
+ *             (the formats of the three are in the README)
  *   test_fence  for tests of version 3, as the kernel's sw_sync: each
  *             ioctl PVG_TEST_FENCE_NEW on an open file of it gives a
  *             sync_file of a new fence, and a write signals every fence of
@@ -101,6 +105,74 @@ static int pvg_counts_show(struct seq_file *m, void *unused)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(pvg_counts);
+
+static int pvg_info_show(struct seq_file *m, void *unused)
+{
+	struct pvg_device *pvg = m->private;
+	const struct pvg_scanout_ops *ops = pvg->scanout.ops;
+	struct pvg_mode preferred, shown = pvg->shown;
+	unsigned int modes, mapped, held;
+	bool gone;
+	u64 events;
+
+	seq_printf(m, "version: %s\n", PVG_VERSION);
+	seq_printf(m, "source: %s\n", PVG_SOURCE);
+	seq_printf(m, "uapi: %u\n", PVG_UAPI_VERSION);
+	seq_printf(m, "protocol: %u\n", RUXNPVG_VERSION);
+	seq_printf(m, "device_protocol: %u\n", pvg_read(pvg, RUXNPVG_REG_VERSION));
+	pvg_tasks_info(m, pvg);
+	seq_printf(m, "first_ring_bytes: %u\n", RUXNPVG_RING_ROOM);
+	seq_printf(m, "child_ring_bytes: %u\n", RUXNPVG_CHILD_BYTES);
+	seq_printf(m, "child_ring_ids: %u\n", RUXNPVG_CHILD_LAST_ID - RUXNPVG_CHILD_FIRST_ID + 1);
+	seq_printf(m, "events_kept: %u\n", PVG_EVENTS);
+	spin_lock_irq(&pvg->events_lock);
+	events = pvg->events_seq;
+	spin_unlock_irq(&pvg->events_lock);
+	seq_printf(m, "events: %llu\n", events);
+	seq_printf(m, "vectors: %u\n", pvg->vectors);
+	seq_printf(m, "mapper: %u\n", pvg->mapper != NULL);
+	seq_printf(m, "display: %u\n", pvg->display != NULL);
+	seq_printf(m, "kms: %u\n", pvg->kms);
+	seq_printf(m, "firmware: %u\n", pvg->firmware);
+	seq_printf(m, "scanout: %s\n", ops ? ops->key : "-");
+	/* The modes' lock is there once the display is, see pvg_kms_init(). */
+	modes = 0;
+	preferred = (struct pvg_mode){};
+	gone = false;
+	if (READ_ONCE(pvg->kms)) {
+		mutex_lock(&pvg->scanout.modes_lock);
+		modes = pvg->scanout.mode_count;
+		preferred = pvg->preferred;
+		gone = pvg->gone;
+		mutex_unlock(&pvg->scanout.modes_lock);
+	}
+	seq_printf(m, "modes: %u\n", modes);
+	seq_printf(m, "preferred: %ux%u\n", preferred.width, preferred.height);
+	seq_printf(m, "shown: %ux%u\n", shown.width, shown.height);
+	seq_printf(m, "connector: %s\n", gone ? "gone" : "there");
+	seq_printf(m, "tasks: %d\n", atomic_read(&pvg->tasks));
+	pvg_mapper_counts(pvg, &mapped, &held);
+	seq_printf(m, "surfaces_mapped: %u\n", mapped);
+	seq_printf(m, "surfaces_held: %u\n", held);
+	seq_printf(m, "submits: %lld\n", (long long)atomic64_read(&pvg->submits));
+	seq_printf(m, "submits_refused: %lld\n", (long long)atomic64_read(&pvg->submits_refused));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(pvg_info);
+
+static int pvg_tasks_file_show(struct seq_file *m, void *unused)
+{
+	pvg_tasks_show(m, m->private);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(pvg_tasks_file);
+
+static int pvg_events_file_show(struct seq_file *m, void *unused)
+{
+	pvg_events_show(m, m->private);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(pvg_events_file);
 
 static void pvg_poke_words(struct pvg_device *pvg, const char *what,
 			   __le32 *base, size_t bytes, u32 offset, u32 count)
@@ -473,6 +545,9 @@ void pvg_debugfs_init(struct pvg_device *pvg)
 	pvg->debugfs = debugfs_create_dir(pci_name(pvg->pdev), pvg_debugfs_root);
 	debugfs_create_file("poke", 0200, pvg->debugfs, pvg, &pvg_poke_fops);
 	debugfs_create_file("counts", 0400, pvg->debugfs, pvg, &pvg_counts_fops);
+	debugfs_create_file("info", 0400, pvg->debugfs, pvg, &pvg_info_fops);
+	debugfs_create_file("tasks", 0400, pvg->debugfs, pvg, &pvg_tasks_file_fops);
+	debugfs_create_file("events", 0400, pvg->debugfs, pvg, &pvg_events_file_fops);
 	debugfs_create_file("test_fence", 0600, pvg->debugfs, pvg, &pvg_test_fence_fops);
 	debugfs_create_x32("irq_skip", 0600, pvg->debugfs, &pvg->irq_skip);
 	debugfs_create_bool("irq_log", 0600, pvg->debugfs, &pvg->irq_log);

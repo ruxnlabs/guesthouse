@@ -69,6 +69,7 @@ struct pvg_child {
 	struct list_head link;		/* among the device's rings */
 	u64 refused;			/* for debugfs */
 	u64 queued;
+	bool full;			/* child-full noted, until a command goes in */
 };
 
 static bool pvg_child_look(struct pvg_device *pvg, struct pvg_child *child, bool late);
@@ -203,9 +204,9 @@ static bool pvg_child_look(struct pvg_device *pvg, struct pvg_child *child, bool
 			}
 			child->resumed_at = at;
 			child->refused++;
-			dev_err(&pvg->pdev->dev,
-				"the device refused the command at %#x of ring %u%s\n",
-				at, child->id, job ? "" : ", which is no command in flight");
+			pvg_report(pvg, 0, PVG_CHILD_REFUSED, at, child->id, !job,
+				   "the device refused the command at %#x of ring %u%s\n",
+				   at, child->id, job ? "" : ", which is no command in flight");
 			/*
 			 * As on the first ring: the device has read past the
 			 * command it refused, and a resume has it hand over
@@ -310,9 +311,15 @@ int pvg_child_queue(struct pvg_device *pvg, struct pvg_child *child, u32 number,
 			atomic64_inc(&pvg->child_full_jobs);
 		else
 			atomic64_inc(&pvg->child_full_bytes);
+		/* Once until the ring takes a command again: a sender waits for room. */
+		if (!child->full)
+			pvg_event(pvg, 0, PVG_CHILD_FULL, child->id,
+				  child->job_count >= PVG_CHILD_MAX_JOBS, child->job_count);
+		child->full = true;
 		spin_unlock_irqrestore(&child->lock, flags);
 		return -EAGAIN;
 	}
+	child->full = false;
 
 	stamp = ++child->last_stamp;
 	job->stamp = stamp;
@@ -450,6 +457,9 @@ int pvg_child_send(struct pvg_device *pvg, struct pvg_child *child, u32 number,
 		if (job.result != -ETIMEDOUT)
 			ret = job.result;
 	}
+	if (ret == -ETIMEDOUT)
+		pvg_report(pvg, 0, PVG_CHILD_TIMEOUT, child->id, number, 0,
+			   "command %u on ring %u not stamped in time\n", number, child->id);
 	return ret;
 }
 
@@ -477,6 +487,23 @@ void pvg_child_abandon_jobs(struct pvg_child *child)
 		smp_store_release(&job->result, -ETIMEDOUT);
 	}
 	spin_unlock_irq(&child->lock);
+}
+
+u32 pvg_child_id(struct pvg_child *child)
+{
+	return child->id;
+}
+
+/* For debugfs' tasks: the ring's id, its bytes the device has not read, its jobs in flight. */
+void pvg_child_state(struct pvg_child *child, u32 *id, u32 *bytes, u32 *jobs)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&child->lock, flags);
+	*id = child->id;
+	*bytes = child->written - le32_to_cpu(READ_ONCE(child->descriptor[RUXNPVG_CHILD_READ]));
+	*jobs = child->job_count;
+	spin_unlock_irqrestore(&child->lock, flags);
 }
 
 void pvg_child_counts(struct pvg_device *pvg, unsigned int *rings, u64 *queued,
@@ -564,9 +591,10 @@ struct pvg_child *pvg_child_create(struct pvg_device *pvg)
 	}
 	if (ret || !(le32_to_cpu(READ_ONCE(child->descriptor[RUXNPVG_CHILD_CELL])) &
 		     RUXNPVG_CHILD_DEFINED)) {
-		dev_warn(&pvg->pdev->dev, "ring %u not defined: %d, descriptor %#x\n",
-			 child->id, ret,
-			 le32_to_cpu(READ_ONCE(child->descriptor[RUXNPVG_CHILD_CELL])));
+		u32 cell = le32_to_cpu(READ_ONCE(child->descriptor[RUXNPVG_CHILD_CELL]));
+
+		pvg_report(pvg, 0, PVG_CHILD_NOT_MADE, child->id, ret, cell,
+			   "ring %u not defined: %d, descriptor %#x\n", child->id, ret, cell);
 		goto err;
 	}
 	spin_lock_irq(&pvg->children_lock);
@@ -593,17 +621,17 @@ void pvg_child_destroy(struct pvg_device *pvg, struct pvg_child *child,
 	list_del_init(&child->link);
 	spin_unlock_irq(&pvg->children_lock);
 	if (keep) {
-		dev_err(&pvg->pdev->dev,
-			"ring %u given up with work in flight. Its memory is left to the device\n",
-			child->id);
+		pvg_report(pvg, 0, PVG_CHILD_GIVEN_UP, child->id, 0, 0,
+			   "ring %u given up with work in flight. Its memory is left to the device\n",
+			   child->id);
 		pvg_child_free(pvg, child, true);
 		return;
 	}
 	if (device_there)
 		ret = pvg_ring_send(pvg, RUXNPVG_CMD_CHILD_DELETE, &child->id, 1);
 	if (ret)
-		dev_err(&pvg->pdev->dev,
-			"ring %u not deleted: %d. Its memory is left to the device\n",
-			child->id, ret);
+		pvg_report(pvg, 0, PVG_CHILD_NOT_DELETED, child->id, ret, 0,
+			   "ring %u not deleted: %d. Its memory is left to the device\n",
+			   child->id, ret);
 	pvg_child_free(pvg, child, ret != 0);
 }
