@@ -32,6 +32,7 @@ pub mod driver_modes;
 pub mod duplicate;
 pub mod ending;
 pub mod export;
+pub mod extra_disks;
 pub mod failure;
 pub mod firmware;
 pub mod forwarded_input;

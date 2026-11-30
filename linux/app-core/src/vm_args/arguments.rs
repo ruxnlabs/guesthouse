@@ -179,7 +179,16 @@ impl VmPlan {
     fn gpu_arguments(&self) -> Vec<String> {
         let disc = self.driver_disc.as_ref().or(self.tools_disc.as_ref());
         let tools = disc.map_or_else(String::new, |path| path.display().to_string());
-        words(&[
+        let mut arguments = Vec::new();
+        if let Some(iso) = &self.mounted_iso {
+            arguments.extend(words(&[
+                "-drive",
+                &Self::cdrom("cd0", iso),
+                "-device",
+                "ide-cd,bus=ahci.1,drive=cd0",
+            ]));
+        }
+        arguments.extend(words(&[
             "-drive",
             &Self::cdrom("cd1", &tools),
             "-device",
@@ -220,7 +229,8 @@ impl VmPlan {
                 "gpupv-render,channel={VGPU_INSTANCE},hostcaps={HOST_CAPABILITIES}{}",
                 self.render_identity.qemu_properties()
             ),
-        ])
+        ]));
+        arguments
     }
 
     fn boot_arguments(&self) -> Vec<String> {

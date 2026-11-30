@@ -14,6 +14,7 @@ mod copies;
 mod disk;
 mod display;
 mod drives;
+mod extra_disks;
 mod forwards;
 mod gpu_choice;
 mod gpu_preview;
@@ -404,6 +405,7 @@ struct Parts {
     hardware: hardware::Hardware,
     display: display::Display,
     disk: disk::Disk,
+    extra_disks: extra_disks::ExtraDisks,
     drives: drives::Drives,
     snapshots: snapshots::Snapshots,
     apps: Option<apps::Apps>,
@@ -495,6 +497,7 @@ impl SettingsDialog {
         let nvapi_wrapper = nvapi_wrapper::NvapiWrapper::new(&shared, &advanced.graphics);
         let stream_clocks = stream_clocks::StreamClocks::new(&shared, &advanced.graphics);
         let drives = drives::Drives::new(&shared, &pages.storage);
+        let extra_disks = extra_disks::ExtraDisks::new(&shared, &pages.storage);
         let snapshots = snapshots::Snapshots::new(&shared, &pages.storage);
         let network = network::Network::new(&shared, &pages.network, &advanced.network);
         let remote_access = remote_access::RemoteAccess::new(&shared, &pages.network);
@@ -540,6 +543,7 @@ impl SettingsDialog {
             remove,
             display,
             disk,
+            extra_disks,
             drives,
             snapshots,
             apps,
@@ -605,6 +609,7 @@ impl SettingsDialog {
         parts.hardware.set_status(status);
         parts.display.set_status(status);
         parts.disk.set_status(status);
+        parts.extra_disks.set_status(status);
         parts.drives.set_status(status);
         parts.snapshots.set_status(status);
         if let Some(apps) = &parts.apps {

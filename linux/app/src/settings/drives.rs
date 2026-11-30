@@ -153,7 +153,7 @@ impl Drives {
     fn set_add(&self) {
         let parts = &self.0;
         let machine = parts.shared.machine.borrow();
-        let full = machine.drives.len() >= MAX_DRIVES;
+        let full = machine.drives.len() + machine.extra_disks.len() >= MAX_DRIVES;
         parts.add.set_sensitive(!full && !machine.installing);
         let reason = if machine.installing {
             INSTALLING

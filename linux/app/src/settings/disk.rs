@@ -2,12 +2,12 @@
 //! yet: New Machine sets its size and its disc.
 
 use super::{Shared, is_off};
-use crate::common::in_background;
+use crate::common::{choose_file, in_background};
 use crate::rows::{boxed_rows, number_row, on_yes, question, row_button};
 use adw::prelude::*;
 use guesthouse_app_core::disk_image::disk_size_gib;
+use guesthouse_app_core::extra_disks::{can_mount_iso, mount_iso};
 use guesthouse_app_core::library::{MAX_DISK_GIB, eject};
-use guesthouse_app_core::machine::Kind;
 use guesthouse_app_core::tasks::Status;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -17,6 +17,7 @@ struct Parts {
     disk: adw::ActionRow,
     grow: gtk::Button,
     drive: adw::ActionRow,
+    choose: gtk::Button,
     eject: gtk::Button,
     size: Cell<Option<f64>>,
     busy: Cell<bool>,
@@ -30,7 +31,8 @@ impl Disk {
     /// The size goes in `figures`, and the drive in a group of its own on `storage`.
     pub fn new(shared: &Shared, figures: &adw::PreferencesGroup, storage: &adw::PreferencesPage) -> Self {
         let draft = shared.is_draft();
-        let android = shared.machine.borrow().android();
+        let machine = shared.machine.borrow();
+        let android = machine.android();
         // An Android machine's size is its data disk's, where its apps go.
         let title = if android { "Data Disk" } else { "Disk" };
         let disk =
@@ -40,12 +42,16 @@ impl Disk {
         disk.add_suffix(&grow);
         figures.add(&disk);
         // An Android machine has no drive for a disc: it boots only from its own disk.
-        let plain = shared.machine.borrow().kind == Kind::Plain && !android && !draft;
-        let macos = shared.machine.borrow().macos();
+        let macos = machine.macos();
+        let has_disc = (can_mount_iso(&machine) || macos) && !draft;
         let title = if macos { "Installer" } else { "ISO" };
-        let group = adw::PreferencesGroup::builder().title("Disc").visible(plain).build();
+        drop(machine);
+        let group = adw::PreferencesGroup::builder().title("Disc").visible(has_disc).build();
         storage.add(&group);
-        let drive = adw::ActionRow::builder().title(title).subtitle_lines(1).visible(plain).build();
+        let drive = adw::ActionRow::builder().title(title).subtitle_lines(1).visible(has_disc).build();
+        let choose = row_button("Choose");
+        choose.set_visible(!macos);
+        drive.add_suffix(&choose);
         let eject = row_button(if macos { "Remove" } else { "Eject" });
         drive.add_suffix(&eject);
         group.add(&drive);
@@ -54,6 +60,7 @@ impl Disk {
             disk,
             grow,
             drive,
+            choose,
             eject,
             size: Cell::new(None),
             busy: Cell::new(false),
@@ -62,6 +69,8 @@ impl Disk {
         let handle = this.clone();
         this.0.grow.connect_clicked(move |_| handle.on_grow());
         let handle = this.clone();
+        this.0.choose.connect_clicked(move |_| handle.on_choose());
+        let handle = this.clone();
         this.0.eject.connect_clicked(move |_| handle.on_eject());
         this.show_drive();
         this.read_disk();
@@ -69,16 +78,49 @@ impl Disk {
     }
 
     fn show_drive(&self) {
-        let iso = self.0.shared.machine.borrow().iso.clone();
-        let macos = self.0.shared.machine.borrow().macos();
-        let text = match (iso.is_empty(), macos) {
-            (true, true) => "Removed, so the Mac boots from its disk",
-            (true, false) => "Empty, so the machine boots from its disk",
-            (false, true) => "Apple's installer, to remove once macOS is installed",
-            (false, false) => iso.as_str(),
+        let machine = self.0.shared.machine.borrow();
+        let iso = machine.iso.clone();
+        let macos = machine.macos();
+        let installing = machine.installing;
+        let plain = machine.kind == guesthouse_app_core::machine::Kind::Plain;
+        drop(machine);
+        let off = is_off(&self.0.status.borrow());
+        let text = match (iso.is_empty(), macos, plain) {
+            (true, true, _) => "Removed, so the Mac boots from its disk",
+            (true, false, true) => "Empty, so the machine boots from its disk",
+            (true, false, false) => "Empty",
+            (false, true, _) => "Apple's installer, to remove once macOS is installed",
+            (false, false, _) => iso.as_str(),
         };
         self.0.drive.set_subtitle(&gtk::glib::markup_escape_text(text));
-        self.0.eject.set_sensitive(!iso.is_empty());
+        self.0.choose.set_sensitive(off && !installing);
+        let choose_note = if installing {
+            Some("The ISO can be changed once the install finishes.")
+        } else if !off {
+            Some("Shut the VM down to change the ISO.")
+        } else {
+            None
+        };
+        self.0.choose.set_tooltip_text(choose_note);
+        self.0.eject.set_sensitive(!iso.is_empty() && !installing);
+    }
+
+    fn on_choose(&self) {
+        let parent = self.0.shared.window.widget().clone();
+        let shared = self.0.shared.clone();
+        let this = self.clone();
+        let failed = shared.clone();
+        choose_file(
+            &parent,
+            "Choose an ISO",
+            "Disc images",
+            "iso",
+            move |path| {
+                shared.change(|context, machine| mount_iso(context, machine, &path));
+                this.show_drive();
+            },
+            move |text| failed.window.problem(&text),
+        );
     }
 
     fn on_eject(&self) {

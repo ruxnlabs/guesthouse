@@ -138,7 +138,9 @@ fn folder_files(
 /// What the export carries, with the disk last, as it's by far the largest.
 fn files_of(context: &Context, machine: &Machine) -> Result<Vec<Carried>> {
     let folder = machine.folder(context);
-    let skipped = [Path::new(&machine.disk), Path::new(&machine.vars), Path::new(&machine.iso)];
+    let mut skipped: Vec<&Path> =
+        vec![Path::new(&machine.disk), Path::new(&machine.vars), Path::new(&machine.iso)];
+    skipped.extend(machine.extra_disks.iter().map(|disk| Path::new(&disk.path)));
     let mut found = Vec::new();
     if !machine.vars.is_empty() {
         found.push(carried(FIRMWARE_FILE, Path::new(&machine.vars))?);
@@ -181,6 +183,7 @@ fn settings_to_carry(context: &Context, machine: &Machine) -> Machine {
         iso: String::new(),
         share: String::new(),
         drives: Vec::new(),
+        extra_disks: Vec::new(),
         backing_files: Vec::new(),
         disk_folder: String::new(),
         mac: String::new(),

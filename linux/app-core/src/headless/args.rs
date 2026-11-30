@@ -28,6 +28,8 @@ const NEW_OPTIONS: [&str; 16] = [
     "--play",
 ];
 const SETUP_OPTIONS: [&str; 2] = ["--driver", "--card"];
+const DISK_FOLDER: &str = "--folder";
+const DELETE: &str = "--delete";
 const MINUTES: &str = "--minutes";
 const JSON: &str = "--json";
 const START_MENU: &str = "--start-menu";
@@ -66,6 +68,15 @@ pub(super) struct NewOptions<'a> {
 pub(super) enum Forwarding<'a> {
     Add { protocol: &'a str, host: &'a str, guest: &'a str },
     Remove { protocol: &'a str, host: &'a str, guest: &'a str },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DiskChange<'a> {
+    List,
+    Add { gib: &'a str, folder: Option<&'a str> },
+    Attach { path: &'a str },
+    Grow { path: &'a str, gib: &'a str },
+    Remove { path: &'a str, delete: bool },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -136,6 +147,10 @@ pub(super) enum Command<'a> {
     Forward {
         name: &'a str,
         change: Forwarding<'a>,
+    },
+    Disk {
+        name: &'a str,
+        change: DiskChange<'a>,
     },
     Setup {
         driver: Option<&'a str>,
@@ -412,11 +427,34 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Command<'_>, Pr
             };
             Ok(Command::Forward { name, change })
         }
+        "disk" => parse_disk(rest),
         "setup" => {
             let split = Split::new(command, rest, &SETUP_OPTIONS, &[])?;
             split.exactly(command, "", 0)?;
             Ok(Command::Setup { driver: split.value("--driver"), card: split.value("--card") })
         }
         other => Err(mistake(format!("there is no command called {other}."))),
+    }
+}
+
+fn parse_disk(rest: &[String]) -> std::result::Result<Command<'_>, Problem> {
+    let split = Split::new("disk", rest, &[DISK_FOLDER], &[DELETE])?;
+    let folder = split.value(DISK_FOLDER);
+    let delete = split.has(DELETE);
+    match split.words.as_slice() {
+        [name, "list"] if folder.is_none() && !delete => Ok(Command::Disk { name, change: DiskChange::List }),
+        [name, "add", gib] if !delete => Ok(Command::Disk { name, change: DiskChange::Add { gib, folder } }),
+        [name, "attach", path] if folder.is_none() && !delete => {
+            Ok(Command::Disk { name, change: DiskChange::Attach { path } })
+        }
+        [name, "grow", path, gib] if folder.is_none() && !delete => {
+            Ok(Command::Disk { name, change: DiskChange::Grow { path, gib } })
+        }
+        [name, "remove", path] if folder.is_none() => {
+            Ok(Command::Disk { name, change: DiskChange::Remove { path, delete } })
+        }
+        _ => Err(mistake(
+            "disk needs a machine and list, add GIB [--folder PATH], attach PATH, grow PATH GIB, or remove PATH [--delete].",
+        )),
     }
 }

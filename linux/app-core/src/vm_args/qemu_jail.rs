@@ -188,6 +188,7 @@ impl VmPlan {
     fn private_places(&self) -> Vec<PathBuf> {
         let mut places: Vec<PathBuf> = std::env::var_os("HOME").map(PathBuf::from).into_iter().collect();
         places.extend([&self.disk, &self.vars].iter().filter(|path| !path.is_empty()).map(PathBuf::from));
+        places.extend(self.extra_disks.iter().map(|disk| PathBuf::from(&disk.path)));
         places.push(self.run_folder.clone());
         places
     }
@@ -204,7 +205,8 @@ impl VmPlan {
                 install.kernel.clone(),
                 install.initrd.clone(),
             ],
-            Boot::Gpu | Boot::Ubuntu(_) | Boot::Macos(_) | Boot::Android(_) => Vec::new(),
+            Boot::Gpu => self.mounted_iso.iter().map(PathBuf::from).collect(),
+            Boot::Ubuntu(_) | Boot::Macos(_) | Boot::Android(_) => Vec::new(),
         };
         files.into_iter().filter(|file| !file.as_os_str().is_empty()).collect()
     }
@@ -252,6 +254,9 @@ impl VmPlan {
         if self.throwaway.is_none() {
             plan.grant(Grant::Write, &self.disk);
         }
+        for disk in &self.extra_disks {
+            plan.grant(Grant::Write, &disk.path);
+        }
         if self.is_gpu()
             && let Some(disc) = self.driver_disc.as_ref().or(self.tools_disc.as_ref())
         {
@@ -285,6 +290,9 @@ impl VmPlan {
         }
         let disk = Path::new(self.throwaway.as_ref().unwrap_or(&self.disk));
         backing_files.extend(checked_chain(disk, &self.backing_files)?);
+        for extra in &self.extra_disks {
+            checked_chain(Path::new(&extra.path), &[])?;
+        }
         // A throwaway run's Android data disk is an overlay on the machine's own, which stands alone.
         if let Some(boot) = self.android_boot() {
             let base = boot.data_base.iter().map(|base| BackingFile {

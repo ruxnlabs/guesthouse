@@ -99,7 +99,8 @@ fn real(path: &Path) -> PathBuf {
 fn files_qemu_opens(machine: &Machine) -> impl Iterator<Item = &str> {
     let own = [&machine.disk, &machine.vars, &machine.opencore, &machine.android_data];
     let backing = machine.backing_files.iter().map(|file| &file.path);
-    own.into_iter().chain(backing).map(String::as_str).filter(|path| !path.is_empty())
+    let extra = machine.extra_disks.iter().map(|disk| &disk.path);
+    own.into_iter().chain(backing).chain(extra).map(String::as_str).filter(|path| !path.is_empty())
 }
 
 /// The first of these machines' files in the folder, which is found as the file system has it.
@@ -151,8 +152,13 @@ fn card_start_problems(context: &Context, machine: &Machine) -> Vec<String> {
 fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let settings_problems = machine.problems(max_vram_gib_for(context, machine));
     let missing = |path: &String| !path.is_empty() && !Path::new(path).exists();
-    let missing_files =
-        [&machine.disk, &machine.vars].into_iter().filter(|path| missing(path)).cloned().collect();
+    let extra = machine.extra_disks.iter().map(|disk| &disk.path);
+    let missing_files = [&machine.disk, &machine.vars]
+        .into_iter()
+        .chain(extra)
+        .filter(|path| missing(path))
+        .cloned()
+        .collect();
     let missing_disc = missing(&machine.iso).then(|| machine.iso.clone());
     let missing_share =
         (!machine.share.is_empty() && !Path::new(&machine.share).is_dir()).then(|| machine.share.clone());
@@ -180,7 +186,14 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let ram_limit = ram_limit_for(context, machine)?;
     let vcache_threads = if machine.vcache_pin { host::vcache_cpus(&context.cpus).len() } else { 0 };
     let others = other_machines(context);
-    let disk_in_use = others.iter().any(|other| other.disk == machine.disk);
+    let own_disks = std::iter::once(machine.disk.as_str())
+        .chain(machine.extra_disks.iter().map(|disk| disk.path.as_str()));
+    let disk_in_use = own_disks.clone().any(|disk| {
+        !disk.is_empty()
+            && others
+                .iter()
+                .any(|other| other.disk == disk || other.extra_disks.iter().any(|their| their.path == disk))
+    });
     let drive_problems = drive_problems(context, machine, &others);
     let slot_taken = qemu_pid(context, None).is_some().then(|| no_slot_text(context));
     let memory_taken = slot_taken.is_none() && machine.has_gpu() && memory_taken(context, None);

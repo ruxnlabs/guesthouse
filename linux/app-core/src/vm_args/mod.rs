@@ -42,7 +42,7 @@ use crate::firmware::Firmware;
 use crate::gpu_identity::{PciIdentity, shown_identity};
 use crate::jailing::LAUNCHER;
 use crate::linux::card::ForwardedCard;
-use crate::machine::{Drive, Kind, Machine};
+use crate::machine::{Drive, ExtraDisk, Kind, Machine};
 use crate::network::{Forward, Mode};
 use crate::only_through::{OnlyThrough, dns_now};
 use guesthouse_daemon::memory_files::MemoryFiles;
@@ -179,6 +179,10 @@ pub struct VmPlan {
     /// The host's drives the guest has. The app opens each and hands it to QEMU: see
     /// [`crate::host_drives::OpenDrives`].
     pub drives: Vec<Drive>,
+    /// Extra virtual disks (`qcow2`), sharing the controller's free ports with `drives`.
+    pub extra_disks: Vec<ExtraDisk>,
+    /// An ISO mounted on `cd0` (`ahci.1`) for a GPU machine after installation.
+    pub mounted_iso: Option<String>,
     pub share_program: PathBuf,
     /// The jail's launcher, which also starts passt for a machine held to one interface that has no
     /// jail around QEMU.
@@ -242,6 +246,9 @@ impl VmPlan {
     pub fn new(context: &Context, machine: &Machine, boot: Boot, slot: Slot, vram_gib: u32) -> Self {
         let run_folder = context.paths.run_folder(slot);
         let drives = Self::drives_for(machine, &boot);
+        let extra_disks = Self::extra_disks_for(machine, &boot);
+        let mounted_iso = (boot == Boot::Gpu && !machine.installing && !machine.iso.is_empty())
+            .then(|| machine.iso.clone());
         let tools = context.paths.store.join("iso/tools.iso");
         let nat = machine.network_mode == Mode::Nat;
         let only_through = if nat { OnlyThrough::read(&machine.only_through) } else { None };
@@ -293,6 +300,8 @@ impl VmPlan {
             },
             share_read_only: machine.share_read_only,
             drives,
+            extra_disks,
+            mounted_iso,
             share_program: context.paths.binary(SHARE_PROGRAM),
             launcher: context.paths.binary(LAUNCHER),
             vram: (vram_gib > 0).then(|| format!("{vram_gib}G")),
@@ -386,6 +395,8 @@ fn host_resolver() -> Option<String> {
     })
 }
 
+#[cfg(test)]
+mod extra_disk_tests;
 #[cfg(test)]
 mod passt_run_tests;
 #[cfg(test)]

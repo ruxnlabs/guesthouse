@@ -25,7 +25,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
-const SETTINGS: [&str; 25] = [
+const SETTINGS: [&str; 26] = [
     "cores",
     "ram",
     "vram",
@@ -39,6 +39,7 @@ const SETTINGS: [&str; 25] = [
     "sound",
     "share",
     "share-read-only",
+    "iso",
     "window-speed",
     "dlss",
     "start-unjailed",
@@ -318,6 +319,14 @@ pub(super) fn set(
             };
             machine.backing_files = chain_to_record(Path::new(&machine.disk), &files)?;
         }
+        "iso" => {
+            if value.eq_ignore_ascii_case("none") {
+                crate::library::eject(context, &mut machine)?;
+            } else {
+                crate::extra_disks::mount_iso(context, &mut machine, value)?;
+            }
+            return said(out, key, value);
+        }
         other => {
             let known = SETTINGS.join(", ");
             return Err(Failure(format!("There is no setting called {other}. They are {known}.")));
@@ -467,6 +476,10 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
     }
     if !machine.iso.is_empty() {
         line(out, "iso", &machine.iso)?;
+    }
+    if !machine.extra_disks.is_empty() {
+        let paths: Vec<&str> = machine.extra_disks.iter().map(|disk| disk.path.as_str()).collect();
+        line(out, "extra-disks", &paths.join(":"))?;
     }
     if !machine.backing_files.is_empty() {
         let files: Vec<&str> = machine.backing_files.iter().map(|file| file.path.as_str()).collect();

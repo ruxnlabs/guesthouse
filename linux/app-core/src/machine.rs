@@ -116,6 +116,13 @@ pub struct Drive {
     pub id: String,
 }
 
+/// One extra virtual disk (`qcow2`), attached beside the machine's main disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtraDisk {
+    pub path: String,
+}
+
 /// Fields beyond the first three can be missing: older files don't have them, and each default keeps
 /// such a machine as it was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +258,10 @@ pub struct Machine {
     /// an older build can still read it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drives: Vec<Drive>,
+    /// Extra virtual disks (`qcow2`), sharing the controller's free ports with `drives`. Left out of
+    /// the file when empty, so an older build can still read it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_disks: Vec<ExtraDisk>,
     /// The files the disk is built on, nearest first, which a start checks the disk's header against.
     /// None for a disk that stands alone, which is every disk the app makes, and every machine from
     /// before this setting: a disk built on a file by hand has it recorded with `guesthouse-vm set`.
@@ -360,6 +371,7 @@ impl Machine {
             gpu_maker: None,
             user: String::new(),
             drives: Vec::new(),
+            extra_disks: Vec::new(),
             backing_files: Vec::new(),
             window_speed_off: false,
             file_drop_off: false,
@@ -616,14 +628,17 @@ impl Machine {
         found
     }
 
-    /// What is wrong with the list of drives, whatever the host has.
+    /// What is wrong with the list of drives and extra virtual disks, whatever the host has.
     fn drive_problems(&self) -> Vec<String> {
         let mut found = Vec::new();
         // Ubuntu's machine line has no AHCI controller to put them on.
         if self.kind == Kind::Linux && !self.drives.is_empty() {
             found.push("Drives are for Windows and plain machines.".to_owned());
         }
-        if self.drives.len() > MAX_DRIVES {
+        if (self.kind == Kind::Linux || self.android()) && !self.extra_disks.is_empty() {
+            found.push("Extra virtual disks are for Windows, plain, and macOS machines.".to_owned());
+        }
+        if self.drives.len() + self.extra_disks.len() > MAX_DRIVES {
             found.push(format!("A machine can have {MAX_DRIVES} drives at most."));
         }
         for (at, drive) in self.drives.iter().enumerate() {
@@ -632,6 +647,16 @@ impl Machine {
                 found.push("A drive must be one of the names under /dev/disk/by-id.".to_owned());
             } else if self.drives[..at].iter().any(|before| before.id == drive.id) {
                 found.push(format!("{} is given twice.", drive.id));
+            }
+        }
+        for (at, disk) in self.extra_disks.iter().enumerate() {
+            let path = Path::new(&disk.path);
+            if disk.path.is_empty() || !path.is_absolute() {
+                found.push(format!("{} must be a full path on this PC.", disk.path));
+            } else if disk.path == self.disk {
+                found.push(format!("{} is already this machine's main disk.", disk.path));
+            } else if self.extra_disks[..at].iter().any(|before| before.path == disk.path) {
+                found.push(format!("{} is attached twice.", disk.path));
             }
         }
         found
