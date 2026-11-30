@@ -54,6 +54,8 @@
 	X(22, TASK_LISTS, "task-lists", ERR)					\
 	/* No task for a file: a the error (-ENOSPC: no free task id) */	\
 	X(23, TASK_NOT_MADE, "task-not-made", WARN_RL)				\
+	/* A submit got no memory: a the place (pvg_task.c's PVG_MEM_*), b bytes asked (0 the kernel's own to size), c its resources */ \
+	X(24, SUBMIT_MEMORY, "submit-memory", WARN_RL)				\
 	/* The device refused a command of the first ring: a its place */	\
 	X(30, RING_REFUSED, "ring-refused", ERR)				\
 	/* The device refused a command of a task's ring: a place, b ring, c 1 if no job lies there */ \

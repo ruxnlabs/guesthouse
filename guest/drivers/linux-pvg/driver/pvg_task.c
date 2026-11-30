@@ -1821,8 +1821,63 @@ static void pvg_submit_count_list(struct pvg_device *pvg, u32 resources)
 		;
 }
 
-static int pvg_submit_args_copy(struct pvg_submit_args *in, u64 resources,
-				u32 resource_count, u64 buffers, u32 buffer_count)
+/*
+ * The places between a submit's entry and the ring where it can get no
+ * memory, for E24's a. Stable: the scope's reader and a look at the log
+ * name them by these numbers.
+ */
+enum pvg_mem_place {
+	PVG_MEM_BUFFERS = 1,		/* the command buffers copied in */
+	PVG_MEM_RESOURCES = 2,		/* the resource list copied in */
+	PVG_MEM_PAYLOAD = 3,		/* the command's words */
+	PVG_MEM_SUBMIT = 4,		/* QUEUE's submit itself */
+	PVG_MEM_SYNCS = 5,		/* QUEUE's arrays of fences and sync objects */
+	PVG_MEM_CHAIN = 6,		/* a timeline's link, for a sync object to signal */
+	PVG_MEM_INS = 7,		/* the fences going in, taken apart */
+	PVG_MEM_SYNC_FILE = 8,		/* the sync_file handed out */
+	PVG_MEM_RESERVATION = 9,	/* room for the fence in a resource's reservation */
+};
+
+static const char *const pvg_mem_place_names[] = {
+	[PVG_MEM_BUFFERS] = "the command buffers",
+	[PVG_MEM_RESOURCES] = "the resource list",
+	[PVG_MEM_PAYLOAD] = "the command's words",
+	[PVG_MEM_SUBMIT] = "the submit",
+	[PVG_MEM_SYNCS] = "the fences and sync objects",
+	[PVG_MEM_CHAIN] = "a timeline's link",
+	[PVG_MEM_INS] = "the fences going in",
+	[PVG_MEM_SYNC_FILE] = "the sync_file",
+	[PVG_MEM_RESERVATION] = "a resource's reservation",
+};
+
+/*
+ * A submit got no memory at PLACE: an event E24 with the place, the bytes
+ * asked and the resources it named, in the task if the file has one, and a
+ * line in the kernel's log. The allocations that fail without a word of
+ * their own (memdup's, kvmalloc's first try) are named this way, and the
+ * Vulkan driver's refusal finds its cause beside it.
+ */
+static void pvg_submit_no_memory(struct drm_file *file, struct pvg_task *task,
+				 enum pvg_mem_place place, size_t bytes, u32 resources)
+{
+	const char *name = pvg_mem_place_names[place];
+
+	if (!task)
+		task = pvg_file_task_if_any(file);
+	if (task)
+		pvg_task_report(task, PVG_SUBMIT_MEMORY, place, bytes, resources,
+				"a submit of %u resources: no memory for %s, %zu bytes\n",
+				resources, name, bytes);
+	else
+		pvg_report(to_pvg(file->minor->dev), 0, PVG_SUBMIT_MEMORY, place, bytes,
+			   resources,
+			   "%s %d: a submit of %u resources: no memory for %s, %zu bytes\n",
+			   current->comm, task_tgid_nr(current), resources, name, bytes);
+}
+
+static int pvg_submit_args_copy(struct drm_file *file, struct pvg_submit_args *in,
+				u64 resources, u32 resource_count, u64 buffers,
+				u32 buffer_count)
 {
 	memset(in, 0, sizeof(*in));
 	in->older = READ_ONCE(exec) == RUXNPVG_CMD_EXEC_OLDER;
@@ -1837,6 +1892,10 @@ static int pvg_submit_args_copy(struct pvg_submit_args *in, u64 resources,
 		int ret = PTR_ERR(in->buffers);
 
 		in->buffers = NULL;
+		if (ret == -ENOMEM)
+			pvg_submit_no_memory(file, NULL, PVG_MEM_BUFFERS,
+					     (size_t)buffer_count * sizeof(*in->buffers),
+					     resource_count);
 		return ret;
 	}
 	if (resource_count) {
@@ -1847,6 +1906,10 @@ static int pvg_submit_args_copy(struct pvg_submit_args *in, u64 resources,
 
 			in->resources = NULL;
 			pvg_submit_args_free(in);
+			if (ret == -ENOMEM)
+				pvg_submit_no_memory(file, NULL, PVG_MEM_RESOURCES,
+						     (size_t)resource_count * sizeof(*in->resources),
+						     resource_count);
 			return ret;
 		}
 	}
@@ -1854,6 +1917,8 @@ static int pvg_submit_args_copy(struct pvg_submit_args *in, u64 resources,
 	in->payload = kvmalloc_array(in->words, sizeof(*in->payload), GFP_KERNEL);
 	if (!in->payload) {
 		pvg_submit_args_free(in);
+		pvg_submit_no_memory(file, NULL, PVG_MEM_PAYLOAD,
+				     (size_t)in->words * sizeof(*in->payload), resource_count);
 		return -ENOMEM;
 	}
 	return 0;
@@ -1979,7 +2044,7 @@ static int pvg_submit_ioctl(struct drm_device *drm, void *data,
 
 	if (args->flags || args->pad)
 		return -EINVAL;
-	ret = pvg_submit_args_copy(&in, args->resources, args->resource_count,
+	ret = pvg_submit_args_copy(file, &in, args->resources, args->resource_count,
 				   args->buffers, args->buffer_count);
 	if (ret) {
 		pvg_submit_counts_refused(file, args->resource_count, args->buffer_count);
@@ -2059,8 +2124,12 @@ static int pvg_submit_fence_resources(struct pvg_task *task,
 			dma_resv_add_fence(resv, &submit->fence,
 					   written ? DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ);
 		dma_resv_unlock(resv);
-		if (ret)
+		if (ret) {
+			if (ret == -ENOMEM)
+				pvg_submit_no_memory(NULL, task, PVG_MEM_RESERVATION, 0,
+						     in->resource_count);
 			return ret;
+		}
 	}
 	return 0;
 }
@@ -2111,8 +2180,12 @@ static int pvg_queue_syncs_get(struct pvg_queue_syncs *syncs, struct drm_file *f
 
 	memset(syncs, 0, sizeof(*syncs));
 	syncs->fences = kcalloc(1 + args->wait_count, sizeof(*syncs->fences), GFP_KERNEL);
-	if (!syncs->fences)
+	if (!syncs->fences) {
+		pvg_submit_no_memory(file, NULL, PVG_MEM_SYNCS,
+				     (1 + args->wait_count) * sizeof(*syncs->fences),
+				     args->resource_count);
 		return -ENOMEM;
+	}
 	if (args->flags & PVG_QUEUE_FENCE_IN) {
 		struct dma_fence *fence = sync_file_get_fence(args->fence_fd);
 
@@ -2123,8 +2196,13 @@ static int pvg_queue_syncs_get(struct pvg_queue_syncs *syncs, struct drm_file *f
 	if (args->wait_count) {
 		ops = memdup_array_user(u64_to_user_ptr(args->waits), args->wait_count,
 					sizeof(*ops));
-		if (IS_ERR(ops))
+		if (IS_ERR(ops)) {
+			if (PTR_ERR(ops) == -ENOMEM)
+				pvg_submit_no_memory(file, NULL, PVG_MEM_SYNCS,
+						     args->wait_count * sizeof(*ops),
+						     args->resource_count);
 			return PTR_ERR(ops);
+		}
 		for (i = 0; i < args->wait_count; i++) {
 			struct dma_fence *fence;
 
@@ -2147,13 +2225,23 @@ static int pvg_queue_syncs_get(struct pvg_queue_syncs *syncs, struct drm_file *f
 
 	ops = memdup_array_user(u64_to_user_ptr(args->signals), args->signal_count,
 				sizeof(*ops));
-	if (IS_ERR(ops))
+	if (IS_ERR(ops)) {
+		if (PTR_ERR(ops) == -ENOMEM)
+			pvg_submit_no_memory(file, NULL, PVG_MEM_SYNCS,
+					     args->signal_count * sizeof(*ops),
+					     args->resource_count);
 		return PTR_ERR(ops);
+	}
 	syncs->signals = kcalloc(args->signal_count, sizeof(*syncs->signals), GFP_KERNEL);
 	syncs->chains = kcalloc(args->signal_count, sizeof(*syncs->chains), GFP_KERNEL);
 	syncs->points = kcalloc(args->signal_count, sizeof(*syncs->points), GFP_KERNEL);
 	if (!syncs->signals || !syncs->chains || !syncs->points) {
 		kfree(ops);
+		pvg_submit_no_memory(file, NULL, PVG_MEM_SYNCS,
+				     args->signal_count * (sizeof(*syncs->signals) +
+							   sizeof(*syncs->chains) +
+							   sizeof(*syncs->points)),
+				     args->resource_count);
 		return -ENOMEM;
 	}
 	for (i = 0; i < args->signal_count; i++) {
@@ -2183,6 +2271,9 @@ static int pvg_queue_syncs_get(struct pvg_queue_syncs *syncs, struct drm_file *f
 			break;
 		syncs->chains[i] = dma_fence_chain_alloc();
 		if (!syncs->chains[i]) {
+			pvg_submit_no_memory(file, NULL, PVG_MEM_CHAIN,
+					     sizeof(struct dma_fence_chain),
+					     args->resource_count);
 			ret = -ENOMEM;
 			break;
 		}
@@ -2214,7 +2305,7 @@ static void pvg_queue_syncs_signal(struct pvg_queue_syncs *syncs,
  * own submits, is left out: the ring runs the file's commands in order.
  */
 static int pvg_submit_take_ins(struct pvg_submit *submit, struct pvg_task *task,
-			       const struct pvg_queue_syncs *syncs)
+			       const struct pvg_queue_syncs *syncs, u32 resources)
 {
 	unsigned int i;
 
@@ -2235,8 +2326,11 @@ static int pvg_submit_take_ins(struct pvg_submit *submit, struct pvg_task *task,
 				if (room > PVG_MAX_INS)
 					return -EINVAL;
 				ins = krealloc_array(submit->ins, room, sizeof(*ins), GFP_KERNEL);
-				if (!ins)
+				if (!ins) {
+					pvg_submit_no_memory(NULL, task, PVG_MEM_INS,
+							     room * sizeof(*ins), resources);
 					return -ENOMEM;
+				}
 				submit->ins = ins;
 				submit->in_room = room;
 			}
@@ -2302,7 +2396,7 @@ static int pvg_queue_ioctl(struct drm_device *drm, void *data,
 		return -EINVAL;
 	if (args->wait_count > PVG_MAX_SYNCS || args->signal_count > PVG_MAX_SYNCS)
 		return -EINVAL;
-	ret = pvg_submit_args_copy(&in, args->resources, args->resource_count,
+	ret = pvg_submit_args_copy(file, &in, args->resources, args->resource_count,
 				   args->buffers, args->buffer_count);
 	if (ret) {
 		pvg_submit_counts_refused(file, args->resource_count, args->buffer_count);
@@ -2311,6 +2405,8 @@ static int pvg_queue_ioctl(struct drm_device *drm, void *data,
 	number = in.older ? RUXNPVG_CMD_EXEC_OLDER : RUXNPVG_CMD_EXEC;
 	submit = kzalloc(sizeof(*submit), GFP_KERNEL);
 	if (!submit) {
+		pvg_submit_no_memory(file, NULL, PVG_MEM_SUBMIT, sizeof(*submit),
+				     in.resource_count);
 		ret = -ENOMEM;
 		goto out;
 	}
@@ -2339,7 +2435,7 @@ static int pvg_queue_ioctl(struct drm_device *drm, void *data,
 		goto free_submit;
 	}
 	submit->task = task;
-	ret = pvg_submit_take_ins(submit, task, &syncs);
+	ret = pvg_submit_take_ins(submit, task, &syncs, in.resource_count);
 	if (ret)
 		goto free_submit;
 	/* A ring is the task's from its making to the file's end. */
@@ -2388,6 +2484,8 @@ static int pvg_queue_ioctl(struct drm_device *drm, void *data,
 	if (fd >= 0) {
 		sync = sync_file_create(&submit->fence);
 		if (!sync) {
+			pvg_submit_no_memory(file, task, PVG_MEM_SYNC_FILE,
+					     sizeof(struct sync_file), in.resource_count);
 			ret = -ENOMEM;
 			goto unqueued;
 		}
