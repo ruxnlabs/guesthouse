@@ -295,7 +295,7 @@ int pvg_child_queue(struct pvg_device *pvg, struct pvg_child *child, u32 number,
 	unsigned int i;
 	u32 at, stamp;
 
-	if (words > RUXNPVG_RING_MAX_WORDS)
+	if (words > PVG_RING_MAX_WORDS)
 		return -EINVAL;
 
 	spin_lock_irqsave(&child->lock, flags);

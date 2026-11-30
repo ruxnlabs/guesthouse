@@ -61,6 +61,27 @@
  */
 #define PVG_COMMAND_MAX_WORDS	256
 
+/*
+ * The longest payload a ring takes from this driver: a command is at most a
+ * ring's room, and a task's ring is 64 KiB, as the first ring's room is. The
+ * shared header's RUXNPVG_RING_MAX_WORDS, 2048, was the drivers' choice and
+ * held a submit's list to its 256.
+ */
+#define PVG_RING_MAX_WORDS	\
+	((RUXNPVG_CHILD_BYTES - RUXNPVG_COMMAND_HEADER_BYTES) / 4)
+/*
+ * The most resources a submit names, the Linux driver's choice: a program
+ * whose shaders choose textures by index out of one table names every
+ * texture it has in each submit, some thousand. One command carries the
+ * list, two words a resource (six in the older form, command 55), so a ring
+ * of 64 KiB bounds it at 8157 with sixteen command buffers; 8000 leaves the
+ * command under the ring's room. The shared header's RUXNPVG_MAX_RESOURCES,
+ * 256, stays what the Windows drivers take and what SYNC takes here, and
+ * above it a submit is counted as a long one.
+ */
+#define PVG_MAX_RESOURCES	8000
+#define PVG_MAX_RESOURCES_OLDER	2700
+
 /* The largest picture, in bytes: its device pages are named in one page. */
 #define PVG_SURFACE_MAX_BYTES	((u64)RUXNPVG_SURFACE_MAX_PAGES << RUXNPVG_PAGE_SHIFT)
 
@@ -309,6 +330,8 @@ struct pvg_device {
 	atomic_t tasks;			/* how many there are */
 	atomic64_t submits;
 	atomic64_t submits_refused;
+	atomic64_t submits_long;	/* naming more than RUXNPVG_MAX_RESOURCES */
+	atomic_t resources_most;	/* the most one submit named */
 	atomic64_t queued;		/* of the submits, those by QUEUE */
 	atomic64_t held_back;		/* of those, held back for fences going in */
 	atomic64_t held_cancelled;	/* of those, never sent: their file ended */

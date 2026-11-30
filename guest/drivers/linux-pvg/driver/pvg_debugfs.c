@@ -156,6 +156,8 @@ static int pvg_info_show(struct seq_file *m, void *unused)
 	seq_printf(m, "surfaces_held: %u\n", held);
 	seq_printf(m, "submits: %lld\n", (long long)atomic64_read(&pvg->submits));
 	seq_printf(m, "submits_refused: %lld\n", (long long)atomic64_read(&pvg->submits_refused));
+	seq_printf(m, "submits_long: %lld\n", (long long)atomic64_read(&pvg->submits_long));
+	seq_printf(m, "resources_most: %d\n", atomic_read(&pvg->resources_most));
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(pvg_info);
