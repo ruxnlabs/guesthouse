@@ -98,10 +98,40 @@ static unsigned int pvg_test_task_room;
 module_param_named(test_task_room, pvg_test_task_room, uint, 0444);
 MODULE_PARM_DESC(test_task_room, "For tests: the MiB of a task that buffer objects may take (0: all)");
 
-/* The task's pages that buffer objects may take. */
-static u64 pvg_task_room_pages(void)
+/*
+ * objects=N: the object numbers a file opened from now on has, 0 with them:
+ * 16384, as the shared header lays a task out, or two or four times that.
+ * The lists, the descriptions' room and the page where buffer objects begin
+ * are all that many times the header's (a task's `scale`), so a task of
+ * 16384 is laid out as it always was. It may be written while the driver
+ * runs: a file has what the number was when it was opened, and says so by
+ * PVG_PARAM_MAX_OBJECTS.
+ *
+ * The device takes the longer lists: on 2026-11-30 a task had 31,920 and
+ * then 64,921 objects at once and drew reading the one with the highest
+ * number, the Mac's kernel and helper silent. A game came to the end of
+ * 16383, so the default is 32768. A task's two lists are then 384 KiB and
+ * 512 KiB of the guest's memory, each in one piece, and its table of
+ * objects here twice what it was; four times at 65536, which is why that
+ * is not the default. Nothing above 65536 was tried.
+ */
+static unsigned int pvg_objects = 2 * RUXNPVG_MAX_OBJECTS;
+module_param_named(objects, pvg_objects, uint, 0644);
+MODULE_PARM_DESC(objects, "The object numbers of a file opened from now on: 16384, 32768 (the default) or 65536");
+
+#define PVG_MAX_SCALE		4
+
+static unsigned int pvg_objects_scale(void)
 {
-	u64 room = PVG_TASK_PAGES - RUXNPVG_TASK_FIRST_BO_PAGE;
+	unsigned int asked = READ_ONCE(pvg_objects);
+
+	return asked >= 4 * RUXNPVG_MAX_OBJECTS ? 4 : asked >= 2 * RUXNPVG_MAX_OBJECTS ? 2 : 1;
+}
+
+/* The task's pages that buffer objects may take. */
+static u64 pvg_task_room_pages(unsigned int scale)
+{
+	u64 room = PVG_TASK_PAGES - scale * RUXNPVG_TASK_FIRST_BO_PAGE;
 	u64 asked = (u64)pvg_test_task_room << (20 - RUXNPVG_PAGE_SHIFT);
 
 	return asked && asked < room ? asked : room;
@@ -110,7 +140,8 @@ static u64 pvg_task_room_pages(void)
 /*
  * The object list's and the placement list's room, for RUXNPVG_MAX_OBJECTS:
  * the device takes the pair only if both have room for the same count. An
- * object's entry is three 32-bit words, a placement's two of 64 bits.
+ * object's entry is three 32-bit words, a placement's two of 64 bits. A
+ * task has its `scale` times each of these.
  */
 #define PVG_OBJECT_WORDS	(RUXNPVG_OBJECT_ENTRY_BYTES / 4)
 #define PVG_PLACEMENT_WORDS	(RUXNPVG_PLACEMENT_ENTRY_BYTES / 8)
@@ -247,14 +278,19 @@ struct pvg_task {
 	struct page *root_page;
 	struct page *top_page;
 	struct page *tables[PVG_TASK_TABLES];
-	struct page *objects_pages;	/* PVG_OBJECTS_PAGES of them, in one piece */
-	struct page *placements_pages;	/* PVG_PLACEMENTS_PAGES of them, in one piece */
-	struct page *description_pages[RUXNPVG_TASK_DESCRIPTION_PAGES];
-	DECLARE_BITMAP(description_slots, PVG_DESCRIPTION_SLOTS);
+	/*
+	 * How many times the header's layout the task's is, pvg_objects_scale()
+	 * when it was made: it has scale * RUXNPVG_MAX_OBJECTS object numbers.
+	 */
+	unsigned int scale;
+	struct page *objects_pages;	/* scale * PVG_OBJECTS_PAGES of them, in one piece */
+	struct page *placements_pages;	/* scale * PVG_PLACEMENTS_PAGES of them, in one piece */
+	struct page **description_pages;	/* scale * RUXNPVG_TASK_DESCRIPTION_PAGES */
+	unsigned long *description_slots;	/* a bit for each of scale * PVG_DESCRIPTION_SLOTS */
 
 	struct drm_mm mm;		/* buffer objects' places, in device pages */
 	struct list_head stale;		/* places the device may still have mapped */
-	struct pvg_object objects[RUXNPVG_MAX_OBJECTS];
+	struct pvg_object *objects;	/* scale * RUXNPVG_MAX_OBJECTS of them */
 
 	/*
 	 * For debugfs' tasks, see pvg_tasks_show(). Written under the task's
@@ -277,8 +313,9 @@ struct pvg_task {
 	u64 last_at;
 };
 
-/* The object numbers a task has: 0 is none. */
-#define PVG_TASK_OBJECTS	(RUXNPVG_MAX_OBJECTS - 1)
+/* The object numbers a task has, 0 with them, and without: 0 is none. */
+#define pvg_task_max_objects(task)	((task)->scale * RUXNPVG_MAX_OBJECTS)
+#define pvg_task_objects(task)		(pvg_task_max_objects(task) - 1)
 
 /*
  * Notes a refusal or fault of a task, see pvg_report(): in events and the
@@ -375,17 +412,17 @@ static void pvg_task_write_root(struct pvg_task *task)
 {
 	__le32 *root = page_address(task->root_page);
 	u64 objects = (u64)RUXNPVG_TASK_OBJECTS_PAGE << RUXNPVG_PAGE_SHIFT;
-	u64 placements = (u64)RUXNPVG_TASK_PLACEMENTS_PAGE << RUXNPVG_PAGE_SHIFT;
+	u64 placements = (u64)task->scale * RUXNPVG_TASK_PLACEMENTS_PAGE << RUXNPVG_PAGE_SHIFT;
 
 	memset(root, 0, PVG_PAGE_SIZE);
 	root[RUXNPVG_TASK_ROOT_TABLE] = cpu_to_le32(pvg_page_number(task->top_page));
 	root[RUXNPVG_TASK_ROOT_DEPTH] = cpu_to_le32(RUXNPVG_TASK_DEPTH);
 	root[RUXNPVG_TASK_ROOT_OBJECTS] = cpu_to_le32(lower_32_bits(objects));
 	root[RUXNPVG_TASK_ROOT_OBJECTS + 1] = cpu_to_le32(upper_32_bits(objects));
-	root[RUXNPVG_TASK_ROOT_OBJECTS_BYTES] = cpu_to_le32(PVG_OBJECTS_BYTES);
+	root[RUXNPVG_TASK_ROOT_OBJECTS_BYTES] = cpu_to_le32(task->scale * PVG_OBJECTS_BYTES);
 	root[RUXNPVG_TASK_ROOT_PLACEMENTS] = cpu_to_le32(lower_32_bits(placements));
 	root[RUXNPVG_TASK_ROOT_PLACEMENTS + 1] = cpu_to_le32(upper_32_bits(placements));
-	root[RUXNPVG_TASK_ROOT_PLACEMENTS_BYTES] = cpu_to_le32(PVG_PLACEMENTS_BYTES);
+	root[RUXNPVG_TASK_ROOT_PLACEMENTS_BYTES] = cpu_to_le32(task->scale * PVG_PLACEMENTS_BYTES);
 }
 
 /*
@@ -511,12 +548,17 @@ static void pvg_task_free(struct pvg_task *task)
 		kfree(placement);
 	}
 	drm_mm_takedown(&task->mm);
-	for (i = 0; i < RUXNPVG_TASK_DESCRIPTION_PAGES; i++)
+	for (i = 0; task->description_pages &&
+		    i < task->scale * RUXNPVG_TASK_DESCRIPTION_PAGES; i++)
 		pvg_free_pages(task->description_pages[i], PVG_PAGE_SIZE);
 	for (i = 0; i < PVG_TASK_TABLES; i++)
 		pvg_free_pages(task->tables[i], PVG_PAGE_SIZE);
-	pvg_free_pages(task->placements_pages, PVG_PLACEMENTS_PAGES * PVG_PAGE_SIZE);
-	pvg_free_pages(task->objects_pages, PVG_OBJECTS_PAGES * PVG_PAGE_SIZE);
+	pvg_free_pages(task->placements_pages,
+		       task->scale * PVG_PLACEMENTS_PAGES * PVG_PAGE_SIZE);
+	pvg_free_pages(task->objects_pages, task->scale * PVG_OBJECTS_PAGES * PVG_PAGE_SIZE);
+	kvfree(task->description_pages);
+	bitmap_free(task->description_slots);
+	kvfree(task->objects);
 	pvg_free_pages(task->top_page, PVG_PAGE_SIZE);
 	pvg_free_pages(task->root_page, PVG_PAGE_SIZE);
 	if (task->id)
@@ -539,11 +581,15 @@ static struct pvg_task *pvg_task_create(struct pvg_device *pvg)
 	BUILD_BUG_ON(RUXNPVG_TASK_DESCRIPTIONS_PAGE + RUXNPVG_TASK_DESCRIPTION_PAGES >
 		     RUXNPVG_TASK_FIRST_BO_PAGE);
 	BUILD_BUG_ON(PVG_TASK_TABLES > RUXNPVG_TABLE_ENTRIES);
+	/* The lists' lengths are words of 32 bits in the root page. */
+	BUILD_BUG_ON((u64)PVG_MAX_SCALE * PVG_PLACEMENTS_BYTES > U32_MAX);
+	BUILD_BUG_ON((u64)PVG_MAX_SCALE * RUXNPVG_TASK_FIRST_BO_PAGE >= PVG_TASK_PAGES);
 
 	task = kvzalloc(sizeof(*task), GFP_KERNEL);
 	if (!task)
 		return ERR_PTR(-ENOMEM);
 	task->pvg = pvg;
+	task->scale = pvg_objects_scale();
 	mutex_init(&task->lock);
 	INIT_LIST_HEAD(&task->link);
 	task->pid = task_tgid_nr(current);
@@ -554,24 +600,34 @@ static struct pvg_task *pvg_task_create(struct pvg_device *pvg)
 	INIT_LIST_HEAD(&task->held_back);
 	INIT_WORK(&task->send_work, pvg_task_send_work);
 	task->fence_context = dma_fence_context_alloc(1);
-	drm_mm_init(&task->mm, RUXNPVG_TASK_FIRST_BO_PAGE, pvg_task_room_pages());
+	drm_mm_init(&task->mm, task->scale * RUXNPVG_TASK_FIRST_BO_PAGE,
+		    pvg_task_room_pages(task->scale));
 
+	task->objects = kvcalloc(pvg_task_max_objects(task), sizeof(*task->objects),
+				 GFP_KERNEL);
+	task->description_pages = kvcalloc(task->scale * RUXNPVG_TASK_DESCRIPTION_PAGES,
+					   sizeof(*task->description_pages), GFP_KERNEL);
+	task->description_slots = bitmap_zalloc(task->scale * PVG_DESCRIPTION_SLOTS,
+						GFP_KERNEL);
 	task->root_page = pvg_alloc_pages(pvg, PVG_PAGE_SIZE);
 	task->top_page = pvg_alloc_pages(pvg, PVG_PAGE_SIZE);
-	task->objects_pages = pvg_alloc_pages(pvg, PVG_OBJECTS_PAGES * PVG_PAGE_SIZE);
-	task->placements_pages = pvg_alloc_pages(pvg, PVG_PLACEMENTS_PAGES * PVG_PAGE_SIZE);
-	if (!task->root_page || !task->top_page || !task->objects_pages ||
+	task->objects_pages = pvg_alloc_pages(pvg,
+					      task->scale * PVG_OBJECTS_PAGES * PVG_PAGE_SIZE);
+	task->placements_pages = pvg_alloc_pages(pvg, task->scale * PVG_PLACEMENTS_PAGES *
+						      PVG_PAGE_SIZE);
+	if (!task->objects || !task->description_pages || !task->description_slots ||
+	    !task->root_page || !task->top_page || !task->objects_pages ||
 	    !task->placements_pages) {
 		ret = -ENOMEM;
 		goto err;
 	}
 	/* The host reads the object list and writes the placement list. */
 	ret = pvg_task_enter_pages(task, RUXNPVG_TASK_OBJECTS_PAGE, task->objects_pages,
-				   PVG_OBJECTS_PAGES, false);
+				   task->scale * PVG_OBJECTS_PAGES, false);
 	if (!ret)
-		ret = pvg_task_enter_pages(task, RUXNPVG_TASK_PLACEMENTS_PAGE,
-					   task->placements_pages, PVG_PLACEMENTS_PAGES,
-					   true);
+		ret = pvg_task_enter_pages(task, task->scale * RUXNPVG_TASK_PLACEMENTS_PAGE,
+					   task->placements_pages,
+					   task->scale * PVG_PLACEMENTS_PAGES, true);
 	if (ret)
 		goto err;
 
@@ -1163,8 +1219,8 @@ static int pvg_description_alloc(struct pvg_task *task, u32 bytes, u32 *slots)
 
 	*slots = DIV_ROUND_UP(bytes, RUXNPVG_DESCRIPTION_SLOT);
 	slot = bitmap_find_next_zero_area(task->description_slots,
-					  PVG_DESCRIPTION_SLOTS, 0, *slots, 0);
-	if (slot >= PVG_DESCRIPTION_SLOTS)
+					  task->scale * PVG_DESCRIPTION_SLOTS, 0, *slots, 0);
+	if (slot >= task->scale * PVG_DESCRIPTION_SLOTS)
 		return -ENOSPC;
 
 	last = ((slot + *slots) * RUXNPVG_DESCRIPTION_SLOT - 1) >> RUXNPVG_PAGE_SHIFT;
@@ -1176,8 +1232,8 @@ static int pvg_description_alloc(struct pvg_task *task, u32 bytes, u32 *slots)
 		memory = pvg_alloc_pages(task->pvg, PVG_PAGE_SIZE);
 		if (!memory)
 			return -ENOMEM;
-		if (pvg_task_enter(task, RUXNPVG_TASK_DESCRIPTIONS_PAGE + page, memory,
-				   false)) {
+		if (pvg_task_enter(task, task->scale * RUXNPVG_TASK_DESCRIPTIONS_PAGE + page,
+				   memory, false)) {
 			pvg_free_pages(memory, PVG_PAGE_SIZE);
 			return -ENOMEM;
 		}
@@ -1221,7 +1277,7 @@ static void pvg_object_release(struct pvg_task *task, struct pvg_object *object)
 		task->surfaces--;
 	}
 	/* objects-full is noted again once the task has come well below it. */
-	if (--task->objects_in_use < PVG_TASK_OBJECTS - RUXNPVG_MAX_OBJECTS / 16)
+	if (--task->objects_in_use < pvg_task_objects(task) - pvg_task_max_objects(task) / 16)
 		task->objects_full = false;
 	if (object->slots)
 		bitmap_clear(task->description_slots, object->slot, object->slots);
@@ -1343,7 +1399,7 @@ static int pvg_object_create_ioctl(struct drm_device *drm, void *data,
 	__le32 *entry;
 	int slot, idx, ret;
 
-	if (args->pad || !args->id || args->id >= RUXNPVG_MAX_OBJECTS ||
+	if (args->pad || !args->id ||
 	    args->data_size > RUXNPVG_MAX_DESCRIPTION - RUXNPVG_MAX_HEAD)
 		return -EINVAL;
 	if (args->data_size) {
@@ -1359,6 +1415,10 @@ static int pvg_object_create_ioctl(struct drm_device *drm, void *data,
 	}
 
 	mutex_lock(&task->lock);
+	if (args->id >= pvg_task_max_objects(task)) {
+		ret = -EINVAL;
+		goto out;
+	}
 	object = &task->objects[args->id];
 	if (object->kind) {
 		ret = -EEXIST;
@@ -1537,7 +1597,7 @@ static int pvg_object_create_ioctl(struct drm_device *drm, void *data,
 		task->objects[view_base].views++;
 
 	/* The kind is written last: an entry without one is no object. */
-	address = ((u64)RUXNPVG_TASK_DESCRIPTIONS_PAGE << RUXNPVG_PAGE_SHIFT) +
+	address = ((u64)task->scale * RUXNPVG_TASK_DESCRIPTIONS_PAGE << RUXNPVG_PAGE_SHIFT) +
 		  (u64)slot * RUXNPVG_DESCRIPTION_SLOT;
 	entry = pvg_object_entry(task, args->id);
 	WRITE_ONCE(entry[1], cpu_to_le32(lower_32_bits(address)));
@@ -1547,11 +1607,12 @@ static int pvg_object_create_ioctl(struct drm_device *drm, void *data,
 
 	task->objects_in_use++;
 	task->objects_most = max(task->objects_most, task->objects_in_use);
-	if (task->objects_in_use >= PVG_TASK_OBJECTS && !task->objects_full) {
+	if (task->objects_in_use >= pvg_task_objects(task) && !task->objects_full) {
 		task->objects_full = true;
-		pvg_task_report(task, PVG_OBJECTS_FULL, task->objects_in_use, PVG_TASK_OBJECTS, 0,
+		pvg_task_report(task, PVG_OBJECTS_FULL, task->objects_in_use,
+				pvg_task_objects(task), 0,
 				"every one of its %u object numbers is in use\n",
-				PVG_TASK_OBJECTS);
+				pvg_task_objects(task));
 	}
 out:
 	if (ret)
@@ -1571,7 +1632,7 @@ static struct pvg_object *pvg_task_object(struct pvg_task *task, u32 id)
 {
 	struct pvg_object *object;
 
-	if (!id || id >= RUXNPVG_MAX_OBJECTS)
+	if (!id || id >= pvg_task_max_objects(task))
 		return NULL;
 	object = &task->objects[id];
 	return object->kind && !object->retired ? object : NULL;
@@ -2614,18 +2675,28 @@ static int pvg_get_param_ioctl(struct drm_device *drm, void *data,
 	case PVG_PARAM_PROTOCOL_VERSION:
 		args->value = RUXNPVG_VERSION;
 		break;
-	case PVG_PARAM_MAX_OBJECTS:
-		args->value = RUXNPVG_MAX_OBJECTS;
+	case PVG_PARAM_MAX_OBJECTS: {
+		/* The file's own number: its task is made here if it was not. */
+		struct pvg_task *task = pvg_file_task(file);
+
+		if (IS_ERR(task))
+			return PTR_ERR(task);
+		args->value = pvg_task_max_objects(task);
 		break;
+	}
 	case PVG_PARAM_MAX_RESOURCES:
 		args->value = pvg_max_resources(READ_ONCE(exec) == RUXNPVG_CMD_EXEC_OLDER);
 		break;
 	case PVG_PARAM_MAX_BUFFERS:
 		args->value = RUXNPVG_MAX_BUFFERS;
 		break;
-	case PVG_PARAM_TASK_BYTES:
-		args->value = pvg_task_room_pages() << RUXNPVG_PAGE_SHIFT;
+	case PVG_PARAM_TASK_BYTES: {
+		struct pvg_task *task = pvg_file_task_if_any(file);
+
+		args->value = pvg_task_room_pages(task ? task->scale : pvg_objects_scale())
+			      << RUXNPVG_PAGE_SHIFT;
 		break;
+	}
 	case PVG_PARAM_MAX_DESCRIPTION:
 		args->value = RUXNPVG_MAX_DESCRIPTION;
 		break;
@@ -2699,7 +2770,7 @@ void pvg_file_release(struct drm_file *file)
 			  task->objects_most);
 	pvg_task_delete(task);
 	if (!task->lost) {
-		for (i = 1; i < RUXNPVG_MAX_OBJECTS; i++) {
+		for (i = 1; i < pvg_task_max_objects(task); i++) {
 			if (task->objects[i].kind)
 				pvg_object_release(task, &task->objects[i]);
 		}
@@ -2771,7 +2842,7 @@ void pvg_tasks_show(struct seq_file *m, struct pvg_device *pvg)
 			   /* The clock is a CPU's own: another's may lie a little behind. */
 			   now > task->made ? div_u64(now - task->made, NSEC_PER_MSEC) : 0,
 			   READ_ONCE(task->objects_in_use), READ_ONCE(task->objects_most),
-			   PVG_TASK_OBJECTS, READ_ONCE(task->surfaces), READ_ONCE(task->bos),
+			   pvg_task_objects(task), READ_ONCE(task->surfaces), READ_ONCE(task->bos),
 			   READ_ONCE(task->bo_bytes), READ_ONCE(task->stale_count),
 			   ring, bytes, jobs, READ_ONCE(task->queued_count),
 			   READ_ONCE(task->held_back_count), READ_ONCE(task->submits),
@@ -2786,7 +2857,9 @@ void pvg_tasks_show(struct seq_file *m, struct pvg_device *pvg)
 /* debugfs' info: what is fixed for a task. */
 void pvg_tasks_info(struct seq_file *m, struct pvg_device *pvg)
 {
-	seq_printf(m, "objects_per_task: %u\n", PVG_TASK_OBJECTS);
+	/* For a file opened now; each task's own is in its line of `tasks`. */
+	seq_printf(m, "objects_per_task: %u\n",
+		   pvg_objects_scale() * RUXNPVG_MAX_OBJECTS - 1);
 	seq_printf(m, "resources_per_submit: %u\n",
 		   pvg_max_resources(READ_ONCE(exec) == RUXNPVG_CMD_EXEC_OLDER));
 	seq_printf(m, "buffers_per_submit: %u\n", RUXNPVG_MAX_BUFFERS);
@@ -2796,7 +2869,8 @@ void pvg_tasks_info(struct seq_file *m, struct pvg_device *pvg)
 	seq_printf(m, "description_bytes: %u\n", RUXNPVG_MAX_DESCRIPTION);
 	seq_printf(m, "bo_bytes: %llu\n", 256ULL << 20);
 	seq_printf(m, "task_bytes: %llu\n", PVG_TASK_BYTES);
-	seq_printf(m, "task_room_bytes: %llu\n", pvg_task_room_pages() << RUXNPVG_PAGE_SHIFT);
+	seq_printf(m, "task_room_bytes: %llu\n",
+		   pvg_task_room_pages(pvg_objects_scale()) << RUXNPVG_PAGE_SHIFT);
 	seq_printf(m, "task_ids: %u\n", RUXNPVG_TASK_LAST_ID - RUXNPVG_TASK_FIRST_ID + 1);
 	seq_printf(m, "child_rings: %u\n", READ_ONCE(child_rings));
 	seq_printf(m, "exec: %u\n", READ_ONCE(exec));

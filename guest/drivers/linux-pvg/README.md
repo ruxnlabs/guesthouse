@@ -46,7 +46,7 @@ The module has a folder in debugfs, `/sys/kernel/debug/pvg/0000:00:05.0/` (the d
 | `task` | the task's id on the device |
 | `pid`, `comm` | the process that made it, its name as one word |
 | `age_ms` | since it was made |
-| `objects`, `objects_most`, `objects_of` | object numbers in use, the most ever in use at once, of how many there are |
+| `objects`, `objects_most`, `objects_of` | object numbers in use, the most ever in use at once, of how many there are: the module's `objects=` when the file was opened, 16384, 32768 (the default) or 65536. `/sys/module/pvg/parameters/objects` may be written while the driver runs, for files opened afterwards |
 | `surfaces` | of the objects, those that name a surface |
 | `bos`, `bo_bytes` | buffer objects that lie in the task, and their bytes |
 | `stale` | places of buffer objects the device did not say it unmapped, kept until the task ends |
