@@ -31,7 +31,13 @@ final class Library {
     /// The machine chosen in the sidebar.
     var selection: Machine.ID?
     /// What the agent last refused, shown to the user.
-    var requestProblem: String?
+    var requestProblem: String? {
+        // A new problem belongs to the library window until the request says otherwise.
+        didSet { requestProblemScreen = nil }
+    }
+    /// The machine whose screen window made the request that failed, so the problem is shown
+    /// there. Nil for a request from the library window, where it is shown.
+    var requestProblemScreen: Machine.ID?
     let agent = AgentModel()
     /// Machines this run has already asked the agent to share.
     @ObservationIgnored private var askedToShare = Set<String>()
@@ -163,18 +169,22 @@ final class Library {
     /// The program that shares screens with other devices, if it can be found.
     var rmhost: ToolLocation { ToolLocation.find(.rmhost) }
 
-    func shutDown(_ machine: Machine) {
-        run { await self.agent.shutDown(machine) }
+    /// `screen` is the machine whose screen window asks, so a failure shows there.
+    func shutDown(_ machine: Machine, fromScreen screen: Machine.ID? = nil) {
+        run(fromScreen: screen) { await self.agent.shutDown(machine) }
     }
 
     func forceOff(_ machine: Machine) {
         run { await self.agent.forceOff(machine) }
     }
 
-    func run(_ request: @escaping () async -> String?) {
+    /// Does a request of the agent's. A problem it comes back with is shown in the screen window
+    /// named by `screen`, or in the library window when there is none.
+    func run(fromScreen screen: Machine.ID? = nil, _ request: @escaping () async -> String?) {
         Task {
             if let problem = await request() {
                 requestProblem = problem
+                requestProblemScreen = screen
             }
         }
     }
@@ -184,7 +194,7 @@ final class Library {
     func runLaunchActions() {
         let actions: [(String?, (Machine) -> Void)] = [
             (LaunchOptions.start, { self.start($0) }),
-            (LaunchOptions.shutDown, shutDown),
+            (LaunchOptions.shutDown, { self.shutDown($0) }),
             (LaunchOptions.forceOff, forceOff),
         ]
         guard actions.contains(where: { $0.0 != nil }) || LaunchOptions.share != nil

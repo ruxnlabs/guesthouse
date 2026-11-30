@@ -29,11 +29,7 @@ struct LibraryView: View {
             if let gpu = Library.gpuProblem() { library.attention = gpu }
             openScreenFromLaunch()
         }
-        .alert("Could Not Do That", isPresented: .constant(library.requestProblem != nil)) {
-            Button("OK") { library.requestProblem = nil }
-        } message: {
-            Text(library.requestProblem ?? "")
-        }
+        .requestProblemAlert(from: nil)
         // Machines can still be made by hand, so look again whenever the app comes forward.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             reload()

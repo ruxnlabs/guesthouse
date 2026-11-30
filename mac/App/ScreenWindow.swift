@@ -86,6 +86,7 @@ private struct ScreenContent: View {
             .navigationTitle(machine.name)
             .navigationSubtitle(subtitle)
             .toolbar { ScreenToolbar(machine: machine, session: session) }
+            .requestProblemAlert(from: machine.id)
     }
 
     /// "Running · 1180 × 696": the state, and the window's size when the screen follows it.
@@ -166,7 +167,7 @@ private struct ScreenToolbar: ToolbarContent {
             .help("Enter or leave full screen (⌃⌘F)")
         }
         ToolbarItem {
-            Button("Shut Down", systemImage: "power") { library.shutDown(machine) }
+            Button("Shut Down", systemImage: "power") { library.shutDown(machine, fromScreen: machine.id) }
                 .disabled(library.status(of: machine).state != "running")
                 .help("Ask the guest to power off")
         }
