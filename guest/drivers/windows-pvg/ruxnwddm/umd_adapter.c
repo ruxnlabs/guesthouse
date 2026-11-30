@@ -28,6 +28,14 @@
 // The kernel driver's GPU MMU width (caps.c).
 #define GPU_VA_BITS	48
 
+// Shared kernel/UMD structs must keep the same size on ARM64, x64, and i686.
+_Static_assert(sizeof(struct ruxnwddm_alloc_info) == 48, "ruxnwddm_alloc_info size");
+_Static_assert(sizeof(struct ruxnwddm_escape_header) == 16, "ruxnwddm_escape_header size");
+_Static_assert(sizeof(struct ruxnpvg_bo_create) == 48, "ruxnpvg_bo_create size");
+_Static_assert(sizeof(struct ruxnpvg_submit) == 16, "ruxnpvg_submit size");
+_Static_assert(sizeof(struct ruxnpvg_queue) == 16, "ruxnpvg_queue size");
+_Static_assert(sizeof(struct ruxnpvg_wait) == 16, "ruxnpvg_wait size");
+
 // True when the variable is set to exactly this value.
 static BOOL lab_switch(const WCHAR *name, const WCHAR *on)
 {

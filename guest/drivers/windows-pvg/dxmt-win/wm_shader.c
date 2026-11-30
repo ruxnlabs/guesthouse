@@ -49,6 +49,29 @@ static const unsigned char tri_vert_metallib[1], tri_frag_metallib[1];
 
 #define SHADER_API __declspec(dllexport)
 
+#ifdef _WIN64
+static inline sm50_ptr64_t to_sm50_ptr64(const void *p)
+{
+	return (sm50_ptr64_t)p;
+}
+static inline void *from_sm50_ptr64(sm50_ptr64_t p)
+{
+	return (void *)p;
+}
+#define SM50_PTR64_NULL NULL
+#else
+static inline sm50_ptr64_t to_sm50_ptr64(const void *p)
+{
+	sm50_ptr64_t v = { (uint64_t)(uintptr_t)p };
+	return v;
+}
+static inline void *from_sm50_ptr64(sm50_ptr64_t p)
+{
+	return (void *)(uintptr_t)p.impl;
+}
+#define SM50_PTR64_NULL { 0 }
+#endif
+
 // airconv's functions, under the names build.sh gives them.
 int airconv_SM50Initialize(const void *, size_t, sm50_shader_t *, struct MTL_SHADER_REFLECTION *,
 			   sm50_error_t *);
@@ -177,8 +200,8 @@ struct standin_shader {
 };
 
 static struct standin_shader standin_shaders[2] = {
-	{ 0, { (sm50_ptr64_t)tri_vert_metallib, sizeof(tri_vert_metallib) } },
-	{ 1, { (sm50_ptr64_t)tri_frag_metallib, sizeof(tri_frag_metallib) } },
+	{ 0, { SM50_PTR64_NULL, sizeof(tri_vert_metallib) } },
+	{ 1, { SM50_PTR64_NULL, sizeof(tri_frag_metallib) } },
 };
 
 static bool same_bytes(const void *a, uint64_t a_length, const void *b, uint64_t b_length)
@@ -195,7 +218,7 @@ bool wm_shader_standin_library(const void *data, unsigned long long length)
 static sm50_error_t standin_error(const char *text)
 {
 	pvg_log("FAILED: %s", text);
-	return (sm50_error_t)_strdup(text);
+	return to_sm50_ptr64(_strdup(text));
 }
 
 static int standin_initialize(const void *code, size_t size, sm50_shader_t *shader,
@@ -221,6 +244,8 @@ static int standin_initialize(const void *code, size_t size, sm50_shader_t *shad
 			*error = standin_error(text);
 		return 1;
 	}
+	standin_shaders[0].bitcode.Data = to_sm50_ptr64(tri_vert_metallib);
+	standin_shaders[1].bitcode.Data = to_sm50_ptr64(tri_frag_metallib);
 	// As airconv reflects these two: no constant buffers, samplers or
 	// views, two output (or input) registers, one render target.
 	if (refl) {
@@ -231,7 +256,7 @@ static int standin_initialize(const void *code, size_t size, sm50_shader_t *shad
 		if (which == 1)
 			refl->PixelShader.ValidRenderTargets = 1;
 	}
-	*shader = (sm50_shader_t)&standin_shaders[which];
+	*shader = to_sm50_ptr64(&standin_shaders[which]);
 	pvg_log("SM50Initialize: the triangle's %s shader (stand-in)", which ? "pixel" : "vertex");
 	return 0;
 }
@@ -615,7 +640,7 @@ SHADER_API int SM50Initialize(const void *pBytecode, size_t BytecodeSize, sm50_s
 			      struct MTL_SHADER_REFLECTION *pRefl, sm50_error_t *ppError)
 {
 	uint64_t hash = fnv1a(pBytecode, BytecodeSize);
-	sm50_shader_t inner = NULL;
+	sm50_shader_t inner = SM50_PTR64_NULL;
 	struct wm_shader_wrap *w;
 	int failed;
 
@@ -634,16 +659,16 @@ SHADER_API int SM50Initialize(const void *pBytecode, size_t BytecodeSize, sm50_s
 	w->inner = inner;
 	w->dxbc_size = BytecodeSize;
 	sha256_bytes(pBytecode, BytecodeSize, w->dxbc_sha);
-	*ppShader = (sm50_shader_t)w;
+	*ppShader = to_sm50_ptr64(w);
 	dump(hash, ".dxbc", pBytecode, BytecodeSize);
 	return 0;
 }
 
 SHADER_API void SM50Destroy(sm50_shader_t pShader)
 {
-	if (!wm_shader_standin() && pShader) {
-		struct wm_shader_wrap *w = (struct wm_shader_wrap *)pShader;
+	struct wm_shader_wrap *w = (struct wm_shader_wrap *)from_sm50_ptr64(pShader);
 
+	if (!wm_shader_standin() && w) {
 		airconv_SM50Destroy(w->inner);
 		free(w);
 	}
@@ -659,11 +684,12 @@ static int compile_with_cache(const char *tag, sm50_shader_t s1, sm50_shader_t s
 					      struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *,
 					      const char *, sm50_bitcode_t *, sm50_error_t *))
 {
-	struct wm_shader_wrap *w1 = (struct wm_shader_wrap *)s1;
-	struct wm_shader_wrap *w2 = (struct wm_shader_wrap *)s2;
+	struct wm_shader_wrap *w1 = (struct wm_shader_wrap *)from_sm50_ptr64(s1);
+	struct wm_shader_wrap *w2 = (struct wm_shader_wrap *)from_sm50_ptr64(s2);
 	struct wm_bitcode_wrap *bw;
-	sm50_bitcode_t inner = NULL;
+	sm50_bitcode_t inner = SM50_PTR64_NULL;
 	struct SM50_COMPILED_BITCODE out;
+	const void *out_data;
 	char key_hex[33];
 	bool key_ok = false;
 	int failed;
@@ -682,10 +708,10 @@ static int compile_with_cache(const char *tag, sm50_shader_t s1, sm50_shader_t s
 				LONG hits = InterlockedIncrement(&cache_hits);
 
 				bw->from_cache = true;
-				bw->inner = NULL;
+				bw->inner = (sm50_bitcode_t)SM50_PTR64_NULL;
 				bw->data = cached;
 				bw->size = cached_size;
-				*ppBitcode = (sm50_bitcode_t)bw;
+				*ppBitcode = to_sm50_ptr64(bw);
 				pvg_log("%s %s: cache HIT (%zu bytes, hits=%ld misses=%ld)", tag,
 					FunctionName ? FunctionName : "", cached_size, (long)hits,
 					(long)cache_misses);
@@ -711,23 +737,23 @@ static int compile_with_cache(const char *tag, sm50_shader_t s1, sm50_shader_t s
 	bw->inner = inner;
 	bw->data = NULL;
 	bw->size = 0;
-	*ppBitcode = (sm50_bitcode_t)bw;
+	*ppBitcode = to_sm50_ptr64(bw);
 
 	airconv_SM50GetCompiledBitcode(inner, &out);
+	out_data = from_sm50_ptr64(out.Data);
 	if (key_ok) {
 		LONG misses = InterlockedIncrement(&cache_misses);
 
-		cache_store(key_hex, (const void *)(uintptr_t)out.Data, (size_t)out.Size);
+		cache_store(key_hex, out_data, (size_t)out.Size);
 		pvg_log("%s %s: cache MISS -> %llu bytes (hits=%ld misses=%ld)", tag,
 			FunctionName ? FunctionName : "", (unsigned long long)out.Size,
 			(long)cache_hits, (long)misses);
 	} else {
 		pvg_log("%s %s: a library of %llu bytes, FNV-1a %016llx", tag,
 			FunctionName ? FunctionName : "", (unsigned long long)out.Size,
-			(unsigned long long)fnv1a((const void *)(uintptr_t)out.Data, (size_t)out.Size));
+			(unsigned long long)fnv1a(out_data, (size_t)out.Size));
 	}
-	dump(fnv1a((const void *)(uintptr_t)out.Data, (size_t)out.Size), ".metallib",
-	     (const void *)(uintptr_t)out.Data, (size_t)out.Size);
+	dump(fnv1a(out_data, (size_t)out.Size), ".metallib", out_data, (size_t)out.Size);
 	return 0;
 }
 
@@ -735,22 +761,23 @@ SHADER_API int SM50Compile(sm50_shader_t pShader, struct SM50_SHADER_COMPILATION
 			   const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError)
 {
 	if (wm_shader_standin()) {
-		*ppBitcode = (sm50_bitcode_t)&((struct standin_shader *)pShader)->bitcode;
+		struct standin_shader *s = (struct standin_shader *)from_sm50_ptr64(pShader);
+		*ppBitcode = to_sm50_ptr64(&s->bitcode);
 		return 0;
 	}
-	return compile_with_cache("SM50Compile", pShader, NULL, pArgs, FunctionName, ppBitcode,
-				  ppError, airconv_SM50Compile, NULL);
+	return compile_with_cache("SM50Compile", pShader, (sm50_shader_t)SM50_PTR64_NULL, pArgs,
+				  FunctionName, ppBitcode, ppError, airconv_SM50Compile, NULL);
 }
 
 SHADER_API void SM50GetCompiledBitcode(sm50_bitcode_t pBitcode, struct SM50_COMPILED_BITCODE *pData)
 {
 	if (wm_shader_standin()) {
-		*pData = *(struct SM50_COMPILED_BITCODE *)pBitcode;
+		*pData = *(struct SM50_COMPILED_BITCODE *)from_sm50_ptr64(pBitcode);
 	} else {
-		struct wm_bitcode_wrap *bw = (struct wm_bitcode_wrap *)pBitcode;
+		struct wm_bitcode_wrap *bw = (struct wm_bitcode_wrap *)from_sm50_ptr64(pBitcode);
 
 		if (bw->from_cache) {
-			pData->Data = (sm50_ptr64_t)(uintptr_t)bw->data;
+			pData->Data = to_sm50_ptr64(bw->data);
 			pData->Size = bw->size;
 		} else {
 			airconv_SM50GetCompiledBitcode(bw->inner, pData);
@@ -760,9 +787,9 @@ SHADER_API void SM50GetCompiledBitcode(sm50_bitcode_t pBitcode, struct SM50_COMP
 
 SHADER_API void SM50DestroyBitcode(sm50_bitcode_t pBitcode)
 {
-	if (!wm_shader_standin() && pBitcode) {
-		struct wm_bitcode_wrap *bw = (struct wm_bitcode_wrap *)pBitcode;
+	struct wm_bitcode_wrap *bw = (struct wm_bitcode_wrap *)from_sm50_ptr64(pBitcode);
 
+	if (!wm_shader_standin() && bw) {
 		if (bw->from_cache)
 			free(bw->data);
 		else
@@ -773,23 +800,25 @@ SHADER_API void SM50DestroyBitcode(sm50_bitcode_t pBitcode)
 
 SHADER_API size_t SM50GetErrorMessage(sm50_error_t pError, char *pBuffer, size_t BufferSize)
 {
+	const char *msg;
 	size_t n;
 
 	if (!wm_shader_standin())
 		return airconv_SM50GetErrorMessage(pError, pBuffer, BufferSize);
-	if (!pError || !BufferSize)
+	msg = (const char *)from_sm50_ptr64(pError);
+	if (!msg || !BufferSize)
 		return 0;
-	n = strlen((const char *)pError);
+	n = strlen(msg);
 	if (n > BufferSize)
 		n = BufferSize;
-	memcpy(pBuffer, (const char *)pError, n);
+	memcpy(pBuffer, msg, n);
 	return n;
 }
 
 SHADER_API void SM50FreeError(sm50_error_t pError)
 {
 	if (wm_shader_standin())
-		free((void *)pError);
+		free(from_sm50_ptr64(pError));
 	else
 		airconv_SM50FreeError(pError);
 }
@@ -824,10 +853,9 @@ PIPELINE_SHADER(SM50CompileGeometryPipelineGeometry, "GSGeom")
 SHADER_API void SM50GetArgumentsInfo(sm50_shader_t pShader, struct MTL_SM50_SHADER_ARGUMENT *pConstantBuffers,
 				     struct MTL_SM50_SHADER_ARGUMENT *pArguments)
 {
-	// The stand-in's two shaders have no arguments: nothing to write.
-	if (!wm_shader_standin() && pShader) {
-		struct wm_shader_wrap *w = (struct wm_shader_wrap *)pShader;
+	struct wm_shader_wrap *w = (struct wm_shader_wrap *)from_sm50_ptr64(pShader);
 
+	// The stand-in's two shaders have no arguments: nothing to write.
+	if (!wm_shader_standin() && w)
 		airconv_SM50GetArgumentsInfo(w->inner, pConstantBuffers, pArguments);
-	}
 }

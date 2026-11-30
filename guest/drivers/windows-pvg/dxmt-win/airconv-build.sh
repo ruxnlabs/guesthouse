@@ -61,6 +61,8 @@ WINCC=$MINGW/aarch64-w64-mingw32-clang
 WINCXX=$MINGW/aarch64-w64-mingw32-clang++
 ECCC=$MINGW/arm64ec-w64-mingw32-clang
 ECCXX=$MINGW/arm64ec-w64-mingw32-clang++
+X86CC=$MINGW/i686-w64-mingw32-clang
+X86CXX=$MINGW/i686-w64-mingw32-clang++
 
 LLVM_URL=https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/llvm-project-15.0.7.src.tar.xz
 LLVM_SHA256=8b5fcb24b4128cf04df1b0b9410ce8b1a729cb3c544e6da885d234280dedeac6
@@ -69,11 +71,13 @@ LLVM_SRC=$TOOLS/llvm15-src               # unpacked + llvm15-mingw.diff
 LLVM_MAC=$TOOLS/llvm15-mac               # native libs, headers, tools
 LLVM_WIN=$TOOLS/llvm15-win-arm64         # Windows arm64 libs, headers
 LLVM_WIN_EC=$TOOLS/llvm15-win-arm64ec    # Windows arm64ec libs, headers
+LLVM_WIN_X86=$TOOLS/llvm15-win-x86       # Windows x86 (32-bit) libs, headers
 DXMT_SRC=$TOOLS/src/dxmt                 # read-only clone
 AIRCONV_SRC=$TOOLS/airconv-src           # our copy + airconv-faa73e4.diff
 AIRCONV_MAC=$TOOLS/airconv-mac
 AIRCONV_WIN=$TOOLS/airconv-win-arm64
 AIRCONV_WIN_EC=$TOOLS/airconv-win-arm64ec
+AIRCONV_WIN_X86=$TOOLS/airconv-win-x86
 
 # The LLVM libraries airconv links, from DXMT src/airconv/meson.build.
 LLVM_LIBS="LLVMPasses LLVMTarget LLVMObjCARCOpts LLVMCoroutines LLVMipo
@@ -190,6 +194,29 @@ step_llvm_win_ec() {
   # shellcheck disable=SC2086
   ninja -C "$b" -j"$JOBS" $LLVM_LIBS
   llvm_install "$b" "$LLVM_WIN_EC"
+}
+
+# ---------------------------------------------------------------- llvm_win_x86
+step_llvm_win_x86() {
+  say "LLVM 15 for i686-w64-mingw32 (llvm-mingw), host llvm-tblgen from llvm_mac"
+  b=$TOOLS/llvm15-win-x86-build
+  # shellcheck disable=SC2046
+  "$CMAKE" -S "$LLVM_SRC/llvm" -B "$b" $(llvm_cmake_args) \
+    -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=i686 \
+    -DCMAKE_C_COMPILER="$X86CC" -DCMAKE_CXX_COMPILER="$X86CXX" \
+    -DCMAKE_RC_COMPILER="$MINGW/i686-w64-mingw32-windres" \
+    -DCMAKE_AR="$MINGW/llvm-ar" -DCMAKE_RANLIB="$MINGW/llvm-ranlib" \
+    -DCMAKE_FIND_ROOT_PATH="$TOOLS/llvm-mingw/i686-w64-mingw32" \
+    -DCMAKE_FIND_ROOT_PATH_MODE_PROGRAM=NEVER \
+    -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY \
+    -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
+    -DLLVM_HOST_TRIPLE=i686-w64-mingw32 \
+    -DLLVM_TABLEGEN="$LLVM_MAC/bin/llvm-tblgen" \
+    -DLLVM_DISABLE_ASSEMBLY_FILES=ON \
+    -DLLVM_INCLUDE_UTILS=OFF -DLLVM_BUILD_UTILS=OFF -DLLVM_ENABLE_DIA_SDK=OFF
+  # shellcheck disable=SC2086
+  ninja -C "$b" -j"$JOBS" $LLVM_LIBS
+  llvm_install "$b" "$LLVM_WIN_X86"
 }
 
 # ---------------------------------------------------------------- standin
@@ -315,14 +342,25 @@ step_airconv_win_ec() {
   build_libairconv "$out" "$ECCXX" "$MINGW/llvm-ar" "$incs"
 }
 
+# ---------------------------------------------------------------- airconv_win_x86
+step_airconv_win_x86() {
+  say "airconv for i686-w64-mingw32: libairconv.a"
+  out=$AIRCONV_WIN_X86
+  incs="-DNOMINMAX -D_WIN32_WINNT=0xa00
+    -I$AIRCONV_SRC/include -I$AIRCONV_SRC/libs -I$AIRCONV_SRC/src/airconv
+    -I$TOOLS/airconv-gen -I$LLVM_WIN_X86/include"
+  build_libairconv "$out" "$X86CXX" "$MINGW/llvm-ar" "$incs"
+}
+
 # ---------------------------------------------------------------- cleanup
 step_cleanup() {
   say "remove build trees and objects (installed libs and headers stay)"
   rm -rf "$TOOLS/llvm15-mac-build" "$TOOLS/llvm15-win-arm64-build" "$TOOLS/llvm15-win-arm64ec-build" \
-    "$AIRCONV_MAC/obj" "$AIRCONV_WIN/obj" "$AIRCONV_WIN_EC/obj" "$AIRCONV_MAC"/*.o "$AIRCONV_WIN"/*.o
+    "$TOOLS/llvm15-win-x86-build" "$AIRCONV_MAC/obj" "$AIRCONV_WIN/obj" \
+    "$AIRCONV_WIN_EC/obj" "$AIRCONV_WIN_X86/obj" "$AIRCONV_MAC"/*.o "$AIRCONV_WIN"/*.o
 }
 
-[ $# -gt 0 ] || set -- fetch llvm_mac llvm_win llvm_win_ec standin airconv_mac airconv_win airconv_win_ec cleanup
+[ $# -gt 0 ] || set -- fetch llvm_mac llvm_win llvm_win_ec llvm_win_x86 standin airconv_mac airconv_win airconv_win_ec airconv_win_x86 cleanup
 for s in "$@"; do
   start=$(date +%s)
   "step_$s"

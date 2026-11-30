@@ -103,11 +103,15 @@ sign "$out/wddmtool-unsigned.exe" "$out/wddmtool.exe"
 # headers live in the WDK's um folder. No C runtime, as for wddmtool.
 # When RUXN_ARM64X=1 (default), build a hybrid ARM64X DLL (native ARM64 +
 # ARM64EC) so both native ARM64 and emulated x64 processes load it.
+# When RUXN_WOW64=1 (default), also build 32-bit x86 ruxnumd32.dll for WoW64.
 arm64x=${RUXN_ARM64X:-1}
+wow64=${RUXN_WOW64:-1}
 mingw_bin=$root/.tools/llvm-mingw/bin
 mingw_lib=$root/.tools/llvm-mingw/aarch64-w64-mingw32/lib
+mingw_x86_lib=$root/.tools/llvm-mingw/i686-w64-mingw32/lib
 umd_cc=$mingw_bin/clang
 umd_link=$mingw_bin/lld-link
+clang_rt_i386=$("$umd_cc" -print-resource-dir)/lib/windows/libclang_rt.builtins-i386.a
 umd_common="-fms-extensions -fms-compatibility
 	-fms-compatibility-version=19.40 -ffreestanding -nostdinc
 	-fno-stack-protector
@@ -124,6 +128,7 @@ umd_common="-fms-extensions -fms-compatibility
 	-isystem $wdk/Include/$version/shared"
 umd_arm64="$umd_common --target=aarch64-pc-windows-msvc -D_ARM64_ -DARM64 -D_WIN64"
 umd_arm64ec="$umd_common --target=arm64ec-pc-windows-msvc -D_ARM64EC_ -D_AMD64_ -D_WIN64"
+umd_x86="$umd_common --target=i686-pc-windows-msvc -D_X86_ -D_M_IX86=600"
 
 lab_log=
 umd_capture=
@@ -131,9 +136,10 @@ if [ "${RUXN_LAB_LOG:-0}" = 1 ] && [ -f "$src/umd_capture.c" ]; then
 	lab_log=-DRUXN_LAB_LOG
 	umd_capture=umd_capture
 fi
-mkdir -p "$out/umd-arm64" "$out/umd-arm64ec"
+mkdir -p "$out/umd-arm64" "$out/umd-arm64ec" "$out/umd-x86"
 umd_objects=
 umd_ec_objects=
+umd_x86_objects=
 # shellcheck disable=SC2086
 for file in umd_adapter umd_device umd_format umd_resource umd_present umd_stubs umd_log umd_util \
 		$umd_capture umd_inner umd_resource_inner umd_view umd_state umd_shader umd_draw umd_compute umd_blt umd_dxbc umd_md5 \
@@ -145,6 +151,11 @@ for file in umd_adapter umd_device umd_format umd_resource umd_present umd_stubs
 		# shellcheck disable=SC2086
 		"$umd_cc" $umd_arm64ec $lab_log -c "$src/$file.c" -o "$out/umd-arm64ec/$file.o"
 		umd_ec_objects="$umd_ec_objects $out/umd-arm64ec/$file.o"
+	fi
+	if [ "$wow64" = 1 ]; then
+		# shellcheck disable=SC2086
+		"$umd_cc" $umd_x86 $lab_log -c "$src/$file.c" -o "$out/umd-x86/$file.o"
+		umd_x86_objects="$umd_x86_objects $out/umd-x86/$file.o"
 	fi
 	if [ "${ANALYZE:-0}" = 1 ]; then
 		# shellcheck disable=SC2086
@@ -203,6 +214,24 @@ else
 fi
 sign "$out/ruxnumd-unsigned.dll" "$out/ruxnumd.dll"
 
+if [ "$wow64" = 1 ]; then
+	# shellcheck disable=SC2086
+	"$umd_link" /nologo /machine:x86 /safeseh:no /dll /subsystem:windows /nodefaultlib /release /force:multiple \
+		/entry:DllMain /export:OpenAdapter10_2=_OpenAdapter10_2@4 /out:"$out/ruxnumd32-unsigned.dll" \
+		$umd_x86_objects "$out/ruxnumd.res" \
+		"$mingw_x86_lib/libkernel32.a" "$mingw_x86_lib/libadvapi32.a" "$mingw_x86_lib/libdxguid.a" "$mingw_x86_lib/libmingwex.a" "$clang_rt_i386"
+	sign "$out/ruxnumd32-unsigned.dll" "$out/ruxnumd32.dll"
+	"$mingw_bin/llvm-readobj" --file-headers --coff-exports "$out/ruxnumd32.dll" > "$out/ruxnumd32-inspect.txt"
+	grep -q "IMAGE_FILE_MACHINE_I386" "$out/ruxnumd32-inspect.txt" || {
+		echo "error: ruxnumd32.dll is not i386" >&2
+		exit 1
+	}
+	grep -q "Name: OpenAdapter10_2$" "$out/ruxnumd32-inspect.txt" || {
+		echo "error: ruxnumd32.dll missing OpenAdapter10_2 export" >&2
+		exit 1
+	}
+fi
+
 # umdtest: makes a Direct3D 11 device on our adapter, with the user-mode
 # driver's log on.
 # shellcheck disable=SC2086
@@ -219,7 +248,12 @@ sign "$out/umdtest-unsigned.exe" "$out/umdtest.exe"
 
 if [ "${STICK:-0}" = 1 ]; then
 	mkdir -p "$out/stick"
-	cp "$out/dispcfg.exe" "$out/umdtest.exe" "$out/ruxnwddm.sys" "$out/ruxnumd.dll" "$out/wddmtool.exe" "$src/ruxnwddm.inf" "$src/wddm.ps1" \
+	wow64_stick=
+	if [ "$wow64" = 1 ]; then
+		wow64_stick="$out/ruxnumd32.dll"
+	fi
+	# shellcheck disable=SC2086
+	cp "$out/dispcfg.exe" "$out/umdtest.exe" "$out/ruxnwddm.sys" "$out/ruxnumd.dll" $wow64_stick "$out/wddmtool.exe" "$src/ruxnwddm.inf" "$src/wddm.ps1" \
 		"$src/wddm-install.cmd" "$src/wddm-check.cmd" "$src/wddm-ring.cmd" "$src/wddm-solo.cmd" "$src/wddm-full.cmd" "$src/wddm-dxdiag.cmd" "$src/wddm-umd.cmd" "$src/wddm-collect.cmd" "$src/wddm-dwm.cmd" "$src/wddm-trace.cmd" "$src/wddm-dwmrun.cmd" "$src/ruxnwddm-full.inf" \
 		${STICK_EXTRA:-} "$out/stick/"
 	echo "built $out/ruxnwddm.sys and wddmtool.exe; for the stick: $out/stick/"

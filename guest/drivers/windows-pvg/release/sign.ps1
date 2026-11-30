@@ -24,7 +24,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$signed = 'ruxnwddm.sys', 'ruxnumd.dll'
+$signed = 'ruxnwddm.sys', 'ruxnumd.dll', 'ruxnumd32.dll'
 $catalog = Join-Path $Folder 'ruxnwddm-full.cat'
 
 function Get-Signer {

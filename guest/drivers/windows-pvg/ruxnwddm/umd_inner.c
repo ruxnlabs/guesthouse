@@ -89,20 +89,31 @@ static HMODULE load_beside(const WCHAR *folder, const WCHAR *name)
 }
 
 // winemetal before ruxndxgi before ruxnd3d11, so each one's imports bind to
-// the one already loaded from the same folder.
+// the one already loaded from the same folder. On 32-bit x86 WoW64 processes
+// the UMD (ruxnumd32.dll) loads the 32-bit companion DLLs from the same driver
+// store folder.
 static BOOL CALLBACK load(PINIT_ONCE once, PVOID param, PVOID *context)
 {
 	WCHAR folder[PATH_CHARS];
 	HMODULE winemetal, dxgi, d3d11;
+#ifdef _WIN64
+	static const WCHAR winemetal_name[] = L"winemetal.dll";
+	static const WCHAR dxgi_name[] = L"ruxndxgi.dll";
+	static const WCHAR d3d11_name[] = L"ruxnd3d11.dll";
+#else
+	static const WCHAR winemetal_name[] = L"winemetal32.dll";
+	static const WCHAR dxgi_name[] = L"ruxndxgi32.dll";
+	static const WCHAR d3d11_name[] = L"ruxnd3d11_32.dll";
+#endif
 
 	UNREFERENCED_PARAMETER(once);
 	UNREFERENCED_PARAMETER(param);
 	UNREFERENCED_PARAMETER(context);
 	if (!own_folder(folder, PATH_CHARS))
 		return TRUE;
-	winemetal = load_beside(folder, L"winemetal.dll");
-	dxgi = winemetal ? load_beside(folder, L"ruxndxgi.dll") : NULL;
-	d3d11 = dxgi ? load_beside(folder, L"ruxnd3d11.dll") : NULL;
+	winemetal = load_beside(folder, winemetal_name);
+	dxgi = winemetal ? load_beside(folder, dxgi_name) : NULL;
+	d3d11 = dxgi ? load_beside(folder, d3d11_name) : NULL;
 	umd_log("inner: DXMT loaded", d3d11 != NULL);
 	if (!d3d11)
 		return TRUE;

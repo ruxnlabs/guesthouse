@@ -6,12 +6,40 @@
 # sysv_abi. Define AIRCONV_STATIC both when building libairconv.a and in
 # the code that includes airconv_public.h.
 # Apply with: patch -d airconv-src -p1 < airconv-faa73e4.diff
-
 diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
-index e8bf54a..80927fb 100644
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index e8bf54a..12c6aae 100644
 --- a/src/airconv/airconv_public.h
 +++ b/src/airconv/airconv_public.h
-@@ -156,7 +156,10 @@ typedef sm50_ptr64_t sm50_shader_t;
+@@ -137,7 +137,7 @@ typedef struct sm50_ptr64_t {
+   }
+ 
+   sm50_ptr64_t(void * ptr) {
+-    impl = (uint64_t)ptr;
++    impl = (uint64_t)(uintptr_t)ptr;
+   }
+ 
+   sm50_ptr64_t(uint64_t v) {
+@@ -147,6 +147,18 @@ typedef struct sm50_ptr64_t {
+   operator uint64_t () const {
+     return impl;
+   }
++
++  template <typename T> explicit operator T *() const {
++    return reinterpret_cast<T *>(static_cast<uintptr_t>(impl));
++  }
++
++  bool operator==(decltype(nullptr)) const {
++    return impl == 0;
++  }
++
++  bool operator!=(decltype(nullptr)) const {
++    return impl != 0;
++  }
+ #endif
+ 
+ } sm50_ptr64_t;
+@@ -156,7 +168,10 @@ typedef sm50_ptr64_t sm50_shader_t;
  typedef sm50_ptr64_t sm50_bitcode_t;
  typedef sm50_ptr64_t sm50_error_t;
  

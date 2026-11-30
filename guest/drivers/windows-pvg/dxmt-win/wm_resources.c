@@ -34,7 +34,7 @@ obj_handle_t MTLDevice_newBuffer(obj_handle_t dev, struct WMTBufferInfo *info)
 			objects[h].u.buffer.number = number;
 			// Zero only when the range is new (wm_memory.c).
 			objects[h].u.buffer.fresh = m.zeroed;
-			info->memory.ptr = address(&m);
+			WMT_MEMPTR_SET(info->memory, address(&m));
 			info->gpu_address = m.chunk->gpu_address + m.offset;
 		}
 	}

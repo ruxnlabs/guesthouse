@@ -1,0 +1,7 @@
+{
+    "file_format_version": "1.0.1",
+    "ICD": {
+        "library_path": ".\\ruxnvk32.dll",
+        "api_version": "1.4.304"
+    }
+}

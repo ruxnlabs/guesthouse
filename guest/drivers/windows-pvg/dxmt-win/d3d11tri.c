@@ -211,6 +211,18 @@ static int draw_quad(ID3D11Device *device, ID3D11DeviceContext *context, ID3D11T
 	return 0;
 }
 
+#ifdef _WIN64
+#define RUXN_WINEMETAL_DLL	L"winemetal.dll"
+#define RUXN_DXGI_DLL		L"ruxndxgi.dll"
+#define RUXN_D3D11_DLL		L"ruxnd3d11.dll"
+#define RUXN_UMD_DLL		L"ruxnumd.dll"
+#else
+#define RUXN_WINEMETAL_DLL	L"winemetal32.dll"
+#define RUXN_DXGI_DLL		L"ruxndxgi32.dll"
+#define RUXN_D3D11_DLL		L"ruxnd3d11_32.dll"
+#define RUXN_UMD_DLL		L"ruxnumd32.dll"
+#endif
+
 // The device from DXMT's DLLs in this program's folder.
 static HRESULT dxmt_device(ID3D11Device **device, D3D_FEATURE_LEVEL *level, ID3D11DeviceContext **context)
 {
@@ -220,12 +232,12 @@ static HRESULT dxmt_device(ID3D11Device **device, D3D_FEATURE_LEVEL *level, ID3D
 	HRESULT hr;
 
 	// dxgi before d3d11, so that d3d11's import of it binds to it.
-	winemetal = load(L"winemetal.dll");
-	dxgi = load(L"ruxndxgi.dll");
-	d3d11 = load(L"ruxnd3d11.dll");
+	winemetal = load(RUXN_WINEMETAL_DLL);
+	dxgi = load(RUXN_DXGI_DLL);
+	d3d11 = load(RUXN_D3D11_DLL);
 	if (!winemetal || !dxgi || !d3d11)
 		return E_FAIL;
-	if (!ours("winemetal.dll", winemetal) || !ours("ruxndxgi.dll", dxgi) || !ours("ruxnd3d11.dll", d3d11)) {
+	if (!ours("winemetal", winemetal) || !ours("ruxndxgi", dxgi) || !ours("ruxnd3d11", d3d11)) {
 		printf("d3d11tri: a module is not DXMT's from this folder\n");
 		return E_FAIL;
 	}
@@ -265,11 +277,11 @@ static HRESULT system_device(ID3D11Device **device, D3D_FEATURE_LEVEL *level, ID
 				(LPCWSTR)(void *)(*device)->lpVtbl->CreateTexture2D, &code) ||
 	    !windows_own("the device's code", code))
 		return E_FAIL;
-	if (!GetModuleHandleW(L"ruxnumd.dll")) {
-		printf("d3d11tri: ruxnumd.dll is not loaded\n");
+	if (!GetModuleHandleW(RUXN_UMD_DLL)) {
+		printf("d3d11tri: %ls is not loaded\n", RUXN_UMD_DLL);
 		return E_FAIL;
 	}
-	windows_own("ruxnumd.dll (from the driver store, not the system folder)", GetModuleHandleW(L"ruxnumd.dll"));
+	windows_own("ruxnumd (from the driver store, not the system folder)", GetModuleHandleW(RUXN_UMD_DLL));
 	return S_OK;
 }
 

@@ -7,6 +7,7 @@ set -eu
 src=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH='' cd -- "$1" && pwd)
 arm64x=${RUXN_ARM64X:-1}
+wow64=${RUXN_WOW64:-1}
 
 llvm="$root/.tools/llvm-mingw/bin"
 venv=${VENV:-$root/.venv/bin}
@@ -67,6 +68,25 @@ endian = 'little'
 needs_exe_wrapper = true
 EOF
 
+cat > "$out/gen/cross-i686.txt" <<EOF
+[binaries]
+c = '$llvm/i686-w64-mingw32-clang'
+cpp = '$llvm/i686-w64-mingw32-clang++'
+ar = '$llvm/i686-w64-mingw32-ar'
+strip = '$llvm/i686-w64-mingw32-strip'
+windres = '$llvm/i686-w64-mingw32-windres'
+pkg-config = '/usr/bin/false'
+
+[host_machine]
+system = 'windows'
+cpu_family = 'x86'
+cpu = 'i686'
+endian = 'little'
+
+[properties]
+needs_exe_wrapper = true
+EOF
+
 cat > "$out/gen/native-mac.txt" <<EOF
 [binaries]
 c = 'cc'
@@ -84,6 +104,12 @@ setup_arch() {
 	if [ "$arch" = arm64ec ]; then
 		extra_c="$extra_c -fms-extensions"
 	fi
+	wgl_name=ruxngl
+	set --
+	if [ "$arch" = x86 ]; then
+		wgl_name=ruxngl32
+		set -- -Dc_link_args="-static -s -Wl,--kill-at" -Dcpp_link_args="-static -s -Wl,--kill-at"
+	fi
 	if [ ! -f "$bdir/build.ninja" ]; then
 		"$venv/meson" setup "$bdir" "$mesa" \
 			--cross-file "$cross" \
@@ -93,7 +119,7 @@ setup_arch() {
 			-Dplatforms=windows \
 			-Dgallium-drivers=zink \
 			-Dvulkan-drivers= \
-			-Dgallium-wgl-dll-name=ruxngl \
+			-Dgallium-wgl-dll-name="$wgl_name" \
 			-Dopengl=true \
 			-Dgles1=disabled \
 			-Dgles2=disabled \
@@ -108,9 +134,10 @@ setup_arch() {
 			-Dexpat=disabled \
 			-Dshared-glapi=disabled \
 			-Dc_args="$extra_c" \
-			-Dcpp_args="$extra_c"
+			-Dcpp_args="$extra_c" \
+			"$@"
 	fi
-	ninja -C "$bdir" src/gallium/targets/wgl/ruxngl.dll
+	ninja -C "$bdir" "src/gallium/targets/wgl/$wgl_name.dll"
 }
 
 setup_arch arm64 "$out/gen/cross-aarch64.txt"
@@ -213,13 +240,41 @@ else
 	gl_dll="$out/arm64/src/gallium/targets/wgl/ruxngl.dll"
 fi
 
+if [ "$wow64" = 1 ]; then
+	setup_arch x86 "$out/gen/cross-i686.txt"
+	gl32_dll="$out/x86/src/gallium/targets/wgl/ruxngl32.dll"
+	"$llvm/llvm-readobj" --file-headers --coff-exports --coff-imports "$gl32_dll" | tr -d '\r' > "$out/gen/ruxngl32-inspect.txt"
+	grep -q "IMAGE_FILE_MACHINE_I386" "$out/gen/ruxngl32-inspect.txt" || {
+		echo "error: ruxngl32.dll is not i386" >&2
+		exit 1
+	}
+	for sym in DrvCreateContext DrvCreateLayerContext DrvSetContext DrvSwapBuffers DrvValidateVersion DrvDescribePixelFormat DrvSetPixelFormat DrvGetProcAddress; do
+		grep -q "Name: $sym$" "$out/gen/ruxngl32-inspect.txt" || {
+			echo "error: ruxngl32.dll missing undecorated export for $sym" >&2
+			exit 1
+		}
+	done
+	if grep -qiE 'Name: (libc\+\+|libunwind|libwinpthread)' "$out/gen/ruxngl32-inspect.txt"; then
+		echo "error: ruxngl32.dll imports non-system runtime DLL" >&2
+		exit 1
+	fi
+fi
+
 cflags="-O2 -Wall -Wextra -Werror -mconsole"
 # shellcheck disable=SC2086
 "$llvm/aarch64-w64-mingw32-clang" $cflags "$src/glprobe.c" -o "$out/obj/glprobe-arm64.exe" -lopengl32 -lgdi32 -luser32
 # shellcheck disable=SC2086
 "$llvm/x86_64-w64-mingw32-clang" $cflags "$src/glprobe.c" -o "$out/obj/glprobe-x64.exe" -lopengl32 -lgdi32 -luser32
+if [ "$wow64" = 1 ]; then
+	# shellcheck disable=SC2086
+	"$llvm/i686-w64-mingw32-clang" $cflags "$src/glprobe.c" -o "$out/obj/glprobe-x86.exe" -lopengl32 -lgdi32 -luser32
+fi
 
 cp "$gl_dll" "$out/stick/ruxngl.dll"
 cp "$out/obj/glprobe-arm64.exe" "$out/obj/glprobe-x64.exe" "$out/stick/"
+if [ "$wow64" = 1 ]; then
+	cp "$gl32_dll" "$out/stick/ruxngl32.dll"
+	cp "$out/obj/glprobe-x86.exe" "$out/stick/"
+fi
 echo "built; for the stick: $out/stick/"
 ls -lh "$out/stick/"

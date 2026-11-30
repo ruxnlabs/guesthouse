@@ -7,6 +7,7 @@ set -eu
 src=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH='' cd -- "$1" && pwd)
 arm64x=${RUXN_ARM64X:-1}
+wow64=${RUXN_WOW64:-1}
 
 llvm="$root/.tools/llvm-mingw/bin"
 venv=${VENV:-$root/.venv/bin}
@@ -73,6 +74,25 @@ endian = 'little'
 needs_exe_wrapper = true
 EOF
 
+cat > "$out/gen/cross-i686.txt" <<EOF
+[binaries]
+c = '$llvm/i686-w64-mingw32-clang'
+cpp = '$llvm/i686-w64-mingw32-clang++'
+ar = '$llvm/i686-w64-mingw32-ar'
+strip = '$llvm/i686-w64-mingw32-strip'
+windres = '$llvm/i686-w64-mingw32-windres'
+pkg-config = '/usr/bin/false'
+
+[host_machine]
+system = 'windows'
+cpu_family = 'x86'
+cpu = 'i686'
+endian = 'little'
+
+[properties]
+needs_exe_wrapper = true
+EOF
+
 cat > "$out/gen/native-mac.txt" <<EOF
 [binaries]
 c = 'cc'
@@ -94,6 +114,10 @@ setup_arch() {
 	extra_c="-DVK_USE_PLATFORM_WIN32_KHR"
 	if [ "$arch" = arm64ec ]; then
 		extra_c="$extra_c -fms-extensions"
+	fi
+	set --
+	if [ "$arch" = x86 ]; then
+		set -- -Dc_link_args="-static -s -Wl,--kill-at" -Dcpp_link_args="-static -s -Wl,--kill-at"
 	fi
 	if [ ! -f "$bdir/build.ninja" ]; then
 		"$venv/meson" setup "$bdir" "$mesa" \
@@ -118,7 +142,8 @@ setup_arch() {
 			-Dglx=disabled \
 			-Dshared-glapi=disabled \
 			-Dc_args="$extra_c" \
-			-Dcpp_args="$extra_c"
+			-Dcpp_args="$extra_c" \
+			"$@"
 	fi
 	ninja -C "$bdir" src/kosmickrisp/vulkan/vulkan_kosmickrisp.dll
 }
@@ -209,6 +234,24 @@ else
 	vk_dll="$out/arm64/src/kosmickrisp/vulkan/vulkan_kosmickrisp.dll"
 fi
 
+if [ "$wow64" = 1 ]; then
+	setup_arch x86 "$out/gen/cross-i686.txt"
+	vk32_dll="$out/x86/src/kosmickrisp/vulkan/vulkan_kosmickrisp.dll"
+	"$llvm/llvm-readobj" --file-headers --coff-exports --coff-imports "$vk32_dll" | tr -d '\r' > "$out/gen/ruxnvk32-inspect.txt"
+	grep -q "IMAGE_FILE_MACHINE_I386" "$out/gen/ruxnvk32-inspect.txt" || {
+		echo "error: ruxnvk32.dll is not i386" >&2
+		exit 1
+	}
+	grep -q "Name: vk_icdGetInstanceProcAddr$" "$out/gen/ruxnvk32-inspect.txt" || {
+		echo "error: ruxnvk32.dll missing undecorated vk_icdGetInstanceProcAddr export" >&2
+		exit 1
+	}
+	if grep -qiE 'Name: (libc\+\+|libunwind|libwinpthread)' "$out/gen/ruxnvk32-inspect.txt"; then
+		echo "error: ruxnvk32.dll imports non-system runtime DLL" >&2
+		exit 1
+	fi
+fi
+
 for name in vert frag; do
 	spirv-as --target-env vulkan1.0 "$src/tri.$name.spvasm" -o "$out/gen/tri.$name.spv"
 	spirv-val --target-env vulkan1.0 "$out/gen/tri.$name.spv"
@@ -232,9 +275,20 @@ cflags="-O2 -Wall -Wextra -Werror -mconsole -I$mesa/include -I$out/gen"
 "$llvm/aarch64-w64-mingw32-clang" $cflags "$src/vktri.c" -o "$out/obj/vktri-arm64.exe" -lgdi32 -luser32
 # shellcheck disable=SC2086
 "$llvm/x86_64-w64-mingw32-clang" $cflags "$src/vktri.c" -o "$out/obj/vktri-x64.exe" -lgdi32 -luser32
+if [ "$wow64" = 1 ]; then
+	# shellcheck disable=SC2086
+	"$llvm/i686-w64-mingw32-clang" $cflags "$src/vkprobe.c" -o "$out/obj/vkprobe-x86.exe" -lgdi32 -luser32
+	# shellcheck disable=SC2086
+	"$llvm/i686-w64-mingw32-clang" $cflags "$src/vktri.c" -o "$out/obj/vktri-x86.exe" -lgdi32 -luser32
+fi
 
 cp "$vk_dll" "$out/stick/ruxnvk.dll"
 cp "$src/ruxnvk_icd.json" "$out/stick/ruxnvk_icd.json"
 cp "$out/obj/vkprobe-arm64.exe" "$out/obj/vkprobe-x64.exe" "$out/obj/vktri-arm64.exe" "$out/obj/vktri-x64.exe" "$out/stick/"
+if [ "$wow64" = 1 ]; then
+	cp "$vk32_dll" "$out/stick/ruxnvk32.dll"
+	cp "$src/ruxnvk32_icd.json" "$out/stick/ruxnvk32_icd.json"
+	cp "$out/obj/vkprobe-x86.exe" "$out/obj/vktri-x86.exe" "$out/stick/"
+fi
 echo "built; for the stick: $out/stick/"
 ls -lh "$out/stick/"

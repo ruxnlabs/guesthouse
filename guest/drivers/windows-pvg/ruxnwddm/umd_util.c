@@ -50,6 +50,16 @@ void *memcpy(void *to, const void *from, size_t n)
 	return to;
 }
 
+#if defined(_M_IX86)
+int _fltused = 0;
+unsigned long long __cdecl __udivdi3(unsigned long long a, unsigned long long b);
+unsigned long long __stdcall ruxn_aulldiv(unsigned long long a, unsigned long long b) __asm__("__aulldiv");
+unsigned long long __stdcall ruxn_aulldiv(unsigned long long a, unsigned long long b)
+{
+	return __udivdi3(a, b);
+}
+#endif
+
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
 	UNREFERENCED_PARAMETER(instance);

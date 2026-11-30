@@ -12,7 +12,7 @@ All of it goes in one folder, called `ROOT` below. None of it is in this repo.
 | `.tools/wdk/microsoft.windows.wdk.arm64` | Microsoft's driver kit for arm64, 10.0.28000 | the `Microsoft.Windows.WDK.ARM64` package on nuget.org, unzipped |
 | `.tools/wdk/microsoft.windows.sdk.cpp`, `.tools/wdk/microsoft.windows.sdk.cpp.arm64` | the Windows SDK's headers and arm64 libraries, 10.0.28000 | the `Microsoft.Windows.SDK.CPP` and `Microsoft.Windows.SDK.CPP.arm64` packages, unzipped |
 | `.tools/src/dxmt` | DXMT at commit `faa73e4a0686e432ce5d3bb99a02b5363d76885c` | `git clone https://github.com/3Shain/dxmt` |
-| `.tools/src/mesa` | Mesa (`pvg-air`) at commit `15ff601f92813f204deabd85fae33353656d1213` | `git clone -b pvg-air https://github.com/ruxnlabs/mesa` |
+| `.tools/src/mesa` | Mesa (`pvg-air`) at commit `807961f9f65470b645543546d3fd42c03ad2dd7f` | `git clone -b pvg-air https://github.com/ruxnlabs/mesa` |
 | `.venv/bin/meson`, `.venv/bin/cmake` | meson, cmake, mako, pyyaml, packaging | `python3 -m venv ROOT/.venv && ROOT/.venv/bin/pip install meson cmake mako pyyaml packaging` |
 
 Also `ninja`, `python3`, `lld-link` (`LLD_LINK` names it if it isn't `/opt/homebrew/bin/lld-link`), and `osslsigncode` from Homebrew, plus `llvm`, `spirv-tools`, `spirv-llvm-translator`, `libclc`, `bison`, and `pkgconf` for the Mesa tools and Windows Vulkan/OpenGL ICDs.
@@ -21,7 +21,7 @@ Microsoft's packages are under Microsoft's licence, which you accept when you fe
 
 ## Steps
 
-1. DXMT's shader compiler, airconv, and the LLVM 15 it needs, for the Mac and for Windows on arm64. This takes a while the first time, and fetches LLVM 15.0.7's source and checks its SHA-256:
+1. DXMT's shader compiler, airconv, and the LLVM 15 it needs, for the Mac and for Windows on arm64 (and 32-bit x86 for WoW64). This takes a while the first time, and fetches LLVM 15.0.7's source and checks its SHA-256:
 
         sh dxmt-win/airconv-build.sh ROOT
 
@@ -39,7 +39,7 @@ Microsoft's packages are under Microsoft's licence, which you accept when you fe
         sh vk-win/build.sh ROOT
         sh gl-win/build.sh ROOT
 
-The output is in `ROOT/build/ruxnwddm`, `ROOT/build/dxmt-win`, `ROOT/build/vk-win`, and `ROOT/build/gl-win`. `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnvk.dll`, and `ruxngl.dll` are built as ARM64X hybrid DLLs so both native arm64 and x64 apps under Prism load them.
+The output is in `ROOT/build/ruxnwddm`, `ROOT/build/dxmt-win`, `ROOT/build/vk-win`, and `ROOT/build/gl-win`. `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnvk.dll`, and `ruxngl.dll` are built as ARM64X hybrid DLLs so both native arm64 and x64 apps under Prism load them, alongside 32-bit x86 companion DLLs (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnvk32.dll`, `ruxngl32.dll`) for 32-bit x86 WoW64 processes.
 
 ## Signing
 
@@ -49,4 +49,4 @@ Never put the private key in the package or in this repo. `release/package.sh` r
 
 ## The package
 
-With the files signed, `release/package.sh SIGNED_DIR OUT_DIR` lays out the package as the Mac app's installer expects it: each file under the name it's published by, a `.sha256` beside each, and `guesthouse-windows-driver-latest.json`. `SIGNED_DIR` holds `ruxnwddm.sys`, `ruxnwddm-full.inf`, `ruxnwddm-full.cat`, `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnvk.dll`, `ruxnvk_icd.json`, `ruxngl.dll`, and the public certificate as `ruxn-driver.cer`.
+With the files signed, `release/package.sh SIGNED_DIR OUT_DIR` lays out the package as the Mac app's installer expects it: each file under the name it's published by, a `.sha256` beside each, and `guesthouse-windows-driver-latest.json`. `SIGNED_DIR` holds `ruxnwddm.sys`, `ruxnwddm-full.inf`, `ruxnwddm-full.cat`, `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnvk.dll`, `ruxnvk_icd.json`, `ruxngl.dll`, the 32-bit x86 WoW64 files (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnvk32.dll`, `ruxnvk32_icd.json`, `ruxngl32.dll`), and the public certificate as `ruxn-driver.cer`.

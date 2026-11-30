@@ -53,7 +53,7 @@ env:
   LLVM_MINGW: llvm-mingw-20261117-ucrt-macos-universal
   LLVM_MINGW_SHA256: 98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa
   DXMT_COMMIT: faa73e4a0686e432ce5d3bb99a02b5363d76885c
-  MESA_COMMIT: 15ff601f92813f204deabd85fae33353656d1213
+  MESA_COMMIT: 807961f9f65470b645543546d3fd42c03ad2dd7f
 
 jobs:
   build:
@@ -97,7 +97,7 @@ jobs:
         run: |
           git clone --filter=blob:none https://github.com/3Shain/dxmt "$ROOT/.tools/src/dxmt"
           git -C "$ROOT/.tools/src/dxmt" checkout --detach "$DXMT_COMMIT"
-      # LLVM 15 is built three times (for the Mac, Windows ARM64, and Windows ARM64EC). It takes most of the job.
+      # LLVM 15 is built four times (for the Mac, Windows ARM64, Windows ARM64EC, and Windows x86). It takes most of the job.
       - name: airconv and LLVM 15
         run: sh guest/drivers/windows-pvg/dxmt-win/airconv-build.sh "$ROOT"
       - name: Kernel driver, user-mode driver and tools
@@ -124,13 +124,20 @@ jobs:
           out="$RUNNER_TEMP/driver"
           mkdir -p "$out"
           cp "$ROOT/build/ruxnwddm/ruxnwddm.sys" "$ROOT/build/ruxnwddm/ruxnumd.dll" \
+            "$ROOT/build/ruxnwddm/ruxnumd32.dll" \
             guest/drivers/windows-pvg/ruxnwddm/ruxnwddm-full.inf \
             "$ROOT/build/dxmt-win/obj/winemetal.dll" \
+            "$ROOT/build/dxmt-win/obj-x86/winemetal32.dll" \
             "$ROOT/build/dxmt-win/stick/ruxnd3d11.dll" \
+            "$ROOT/build/dxmt-win/stick/ruxnd3d11_32.dll" \
             "$ROOT/build/dxmt-win/stick/ruxndxgi.dll" \
+            "$ROOT/build/dxmt-win/stick/ruxndxgi32.dll" \
             "$ROOT/build/vk-win/stick/ruxnvk.dll" \
+            "$ROOT/build/vk-win/stick/ruxnvk32.dll" \
             "$ROOT/build/vk-win/stick/ruxnvk_icd.json" \
-            "$ROOT/build/gl-win/stick/ruxngl.dll" "$out/"
+            "$ROOT/build/vk-win/stick/ruxnvk32_icd.json" \
+            "$ROOT/build/gl-win/stick/ruxngl.dll" \
+            "$ROOT/build/gl-win/stick/ruxngl32.dll" "$out/"
           # Only our own binaries leave the job; none of Microsoft's files are among them.
           ls -l "$out"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -236,9 +243,9 @@ jobs:
           version=$(jq -r .version "$manifest")
           printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
           mapfile -t names < <(jq -r '.files[].name' "$manifest")
-          [ "${#names[@]}" -eq 12 ]
+          [ "${#names[@]}" -eq 19 ]
           for name in "${names[@]}"; do
-            printf '%s\n' "$name" | grep -Eq "^guesthouse-windows-driver-$version-(install\.ps1|ruxn-driver\.cer|ruxnwddm\.sys|ruxnwddm-full\.inf|ruxnwddm-full\.cat|ruxnumd\.dll|winemetal\.dll|ruxndxgi\.dll|ruxnd3d11\.dll|ruxnvk\.dll|ruxnvk_icd\.json|ruxngl\.dll)\$"
+            printf '%s\n' "$name" | grep -Eq "^guesthouse-windows-driver-$version-(install\.ps1|ruxn-driver\.cer|ruxnwddm\.sys|ruxnwddm-full\.inf|ruxnwddm-full\.cat|ruxnumd\.dll|winemetal\.dll|ruxndxgi\.dll|ruxnd3d11\.dll|ruxnvk\.dll|ruxnvk_icd\.json|ruxngl\.dll|ruxnumd32\.dll|winemetal32\.dll|ruxndxgi32\.dll|ruxnd3d11_32\.dll|ruxnvk32\.dll|ruxnvk32_icd\.json|ruxngl32\.dll)\$"
             sha256sum -c "$name.sha256"
             [ "$(sha256sum "$name" | cut -d ' ' -f 1)" = "$(jq -r --arg name "$name" '.files[] | select(.name == $name) | .sha256' "$manifest")" ]
           done
