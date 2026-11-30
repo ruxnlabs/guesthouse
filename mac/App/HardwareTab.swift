@@ -139,10 +139,13 @@ struct HardwareTab: View {
         }
     }
 
-    /// A Linux machine on the protected path takes its window's size; Windows cannot be told yet.
+    /// Linux and Windows machines on guarded graphics take their window's size; other machines do not yet.
     private var followsNote: String {
         if machine.kind == "linux" && machine.graphics == "guarded" {
             return String(localized: "The machine's screen is always the size of its window. Sharp or Standard counts from the next start.")
+        }
+        if machine.kind == "windows" && machine.graphics == "guarded" {
+            return String(localized: "The machine's screen is always the size of its window.")
         }
         return String(localized: "The machine's screen is always the size of its window. Not working yet: the guest cannot be told the size, so it keeps its own.")
     }
