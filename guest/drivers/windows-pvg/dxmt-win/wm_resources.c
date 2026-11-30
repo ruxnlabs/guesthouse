@@ -39,6 +39,8 @@ obj_handle_t MTLDevice_newBuffer(obj_handle_t dev, struct WMTBufferInfo *info)
 			}
 			WMT_MEMPTR_SET(info->memory, address(&m));
 			info->gpu_address = m.chunk->gpu_address + m.offset;
+		} else {
+			wm_give_back(&m);
 		}
 	}
 	LeaveCriticalSection(&lock);

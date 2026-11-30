@@ -36,7 +36,8 @@
 
 // Free ranges a chunk keeps; more than this and the smallest new one is
 // left unused, counted.
-#define MOST_FREE_RANGES 256
+#define MOST_FREE_RANGES 512
+#define BUFFER_ALIGN 256ULL
 
 struct range {
 	ULONG64 offset, length;
@@ -54,11 +55,17 @@ static uint64_t allocated_bytes;
 static uint64_t given_back_bytes, reused_bytes, lost_ranges;
 static uint64_t live_bytes[WM_USES], live_ranges[WM_USES], whole_reused;
 
-static ULONG64 rounded(ULONG64 length)
+static bool is_small_buffer(ULONG64 length, enum wm_use use)
 {
-	ULONG64 r = (length + PAGE - 1) & ~(ULONG64)(PAGE - 1);
+	return use == WM_USE_BUFFER && length <= (PAGE / 2);
+}
 
-	return r ? r : PAGE;
+static ULONG64 rounded_for(ULONG64 length, enum wm_use use)
+{
+	ULONG64 align = is_small_buffer(length, use) ? BUFFER_ALIGN : PAGE;
+	ULONG64 r = (length + align - 1) & ~(align - 1);
+
+	return r ? r : align;
 }
 
 // Every chunk has a tail no range is ever cut from: a read a little past
@@ -101,6 +108,7 @@ static struct chunk *new_chunk(ULONG64 size)
 	c->used = 0;
 	c->live = 0;
 	c->whole = false;
+	c->small_buf = false;
 	// One buffer object over the whole chunk, tail too, and its address on
 	// the host.
 	memset(&whole, 0, sizeof(whole));
@@ -181,14 +189,14 @@ static void hand_out(struct chunk *c, ULONG64 offset, ULONG64 length, enum wm_us
 	out->zeroed = zeroed;
 	out->use = (unsigned char)use;
 	c->live++;
-	live_bytes[use] += rounded(length);
+	live_bytes[use] += rounded_for(length, use);
 	live_ranges[use]++;
 }
 
 // An object bigger than CHUNK_BYTES: an idle whole chunk, else a new one.
 static bool allocate_whole(ULONG64 length, enum wm_use use, struct memory *out)
 {
-	ULONG64 bytes = rounded(length);
+	ULONG64 bytes = rounded_for(length, use);
 	struct chunk *c = idle_whole(bytes);
 
 	if (c) {
@@ -205,12 +213,15 @@ static bool allocate_whole(ULONG64 length, enum wm_use use, struct memory *out)
 	return true;
 }
 
-// Whole device pages of a buffer object: a free range given back before,
-// else the untouched end of a chunk (zeroed by the driver), else a new
-// chunk; whole chunks are never cut. Under winemetal's lock.
+// Whole device pages (or 256-byte suballocations for small buffers) of a
+// buffer object: a free range given back before, else the untouched end of
+// a chunk (zeroed by the driver), else a new chunk; whole chunks are never
+// cut, and small-buffer chunks stay separate from page-aligned ones. Under
+// winemetal's lock.
 bool allocate(ULONG64 length, enum wm_use use, struct memory *out)
 {
-	ULONG64 bytes = rounded(length), offset;
+	bool want_small = is_small_buffer(length, use);
+	ULONG64 bytes = rounded_for(length, use), offset;
 	struct chunk *c = NULL;
 	unsigned i;
 	bool retried = false;
@@ -229,19 +240,24 @@ retry:
 		return false;
 	}
 	for (i = 0; i < chunk_count; i++) {
-		if (!chunks[i].whole && take_free(i, bytes, &offset)) {
+		if (chunks[i].handle && !chunks[i].whole && chunks[i].small_buf == want_small &&
+		    take_free(i, bytes, &offset)) {
 			hand_out(&chunks[i], offset, length, use, false, out);
 			return true;
 		}
 	}
 	for (i = 0; i < chunk_count; i++) {
-		if (!chunks[i].whole && chunks[i].size - chunks[i].used >= bytes) {
+		if (chunks[i].handle && !chunks[i].whole && chunks[i].small_buf == want_small &&
+		    chunks[i].size - chunks[i].used >= bytes) {
 			c = &chunks[i];
 			break;
 		}
 	}
-	if (!c)
+	if (!c) {
 		c = new_chunk(CHUNK_BYTES);
+		if (c)
+			c->small_buf = want_small;
+	}
 	if (!c) {
 		if (!retried && !wm_on_retire_thread() &&
 		    (wm_in_flight_active() || wm_has_deferred_destroys())) {
@@ -273,6 +289,7 @@ static void free_chunk(struct chunk *c)
 			pvg_log("FAILED: chunk %u could not be given back; it is not used again", index);
 		c->size = c->used = 0;
 		c->whole = false;
+		c->small_buf = false;
 		chunk_free[index].count = 0;
 		return;
 	}
@@ -289,7 +306,8 @@ static void maybe_free(struct chunk *c)
 	unsigned i, idle = 0;
 
 	for (i = 0; i < chunk_count; i++)
-		if (chunks[i].handle && chunks[i].size && !chunks[i].live && chunks[i].whole == c->whole)
+		if (chunks[i].handle && chunks[i].size && !chunks[i].live && chunks[i].whole == c->whole &&
+		    chunks[i].small_buf == c->small_buf)
 			idle++;
 	if (idle > IDLE_KEPT)
 		free_chunk(c);
@@ -302,7 +320,7 @@ void wm_give_back(struct memory *m)
 {
 	struct chunk *c = m->chunk;
 	struct chunk_free *f;
-	ULONG64 bytes = rounded(m->length), offset = m->offset;
+	ULONG64 bytes = rounded_for(m->length, (enum wm_use)m->use), offset = m->offset;
 	unsigned i;
 
 	if (!c)

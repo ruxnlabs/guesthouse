@@ -242,6 +242,25 @@ static HRESULT APIENTRY overlay_group_caps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROU
 	return S_OK;
 }
 
+static HRESULT APIENTRY blt(DXGI_DDI_ARG_BLT *args)
+{
+	RECT dr = { (LONG)args->DstLeft, (LONG)args->DstTop, (LONG)args->DstRight, (LONG)args->DstBottom };
+
+	return umd_blt_resources(device_of(args->hDevice), (UMD_RESOURCE *)args->hSrcResource, args->SrcSubresource,
+				 NULL, (UMD_RESOURCE *)args->hDstResource, args->DstSubresource, &dr,
+				 args->Flags.Resolve);
+}
+
+static HRESULT APIENTRY blt1(DXGI_DDI_ARG_BLT1 *args)
+{
+	RECT sr = { (LONG)args->SrcLeft, (LONG)args->SrcTop, (LONG)args->SrcRight, (LONG)args->SrcBottom };
+	RECT dr = { (LONG)args->DstLeft, (LONG)args->DstTop, (LONG)args->DstRight, (LONG)args->DstBottom };
+
+	return umd_blt_resources(device_of(args->hDevice), (UMD_RESOURCE *)args->hSrcResource, args->SrcSubresource,
+				 &sr, (UMD_RESOURCE *)args->hDstResource, args->DstSubresource, &dr,
+				 args->Flags.Resolve);
+}
+
 // The first entries of every DXGI tier are the same; later tiers only add.
 void umd_fill_dxgi(void *table, SIZE_T bytes)
 {
@@ -255,6 +274,9 @@ void umd_fill_dxgi(void *table, SIZE_T bytes)
 	f->pfnSetDisplayMode = set_display_mode;
 	f->pfnQueryResourceResidency = query_residency;
 	f->pfnGetGammaCaps = gamma_caps;
+	f->pfnBlt = blt;
+	if (bytes >= RTL_SIZEOF_THROUGH_FIELD(DXGI1_2_DDI_BASE_FUNCTIONS, pfnBlt1))
+		((DXGI1_2_DDI_BASE_FUNCTIONS *)table)->pfnBlt1 = blt1;
 	// Present1 came with DXGI 1.3, at the same place in every later tier.
 	if (bytes >= RTL_SIZEOF_THROUGH_FIELD(DXGI1_3_DDI_BASE_FUNCTIONS, pfnPresent1))
 		((DXGI1_3_DDI_BASE_FUNCTIONS *)table)->pfnPresent1 = present1;

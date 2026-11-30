@@ -131,7 +131,8 @@ bool wm_surface_wanted(const struct WMTTextureInfo *info)
 	       info->height == request.height &&
 	       (fmt == WMTPixelFormatBGRA8Unorm || fmt == WMTPixelFormatBGRA8Unorm_sRGB ||
 		one_byte(fmt) || fmt == WMTPixelFormatRGBA8Unorm ||
-		fmt == WMTPixelFormatRGBA8Unorm_sRGB);
+		fmt == WMTPixelFormatRGBA8Unorm_sRGB || fmt == WMTPixelFormatRGB10A2Unorm ||
+		fmt == WMTPixelFormatRGB10A2Uint || fmt == WMTPixelFormatBGR10A2Unorm);
 }
 
 // A new surface of this process's, `width` pixels wide, exported: its
