@@ -77,10 +77,16 @@ ours=$( (find "$m/opt/pvg-mesa/lib" -type f -name "*.so*" -exec readelf -d {} + 
 g=$work/desktop
 mkdir -p "$g/usr/lib/systemd/system" "$g/usr/libexec/guesthouse" "$g/etc/guesthouse" "$g/etc/pam.d"
 cp "$t/desktop/guesthouse-desktop@.service" "$g/usr/lib/systemd/system/"
-for f in desktop-prepare weston-session first-start; do
+for f in desktop-prepare weston-session first-start clipboard; do
 	cp "$t/desktop/$f" "$g/usr/libexec/guesthouse/"
 	chmod 755 "$g/usr/libexec/guesthouse/$f"
 done
+# The clipboard shared with the Mac: its port is the person's to open, and its helper starts with
+# their desktop, whichever it is.
+mkdir -p "$g/usr/lib/udev/rules.d" "$g/usr/lib/systemd/user/graphical-session.target.wants"
+cp "$t/desktop/72-guesthouse-clipboard.rules" "$g/usr/lib/udev/rules.d/"
+cp "$t/desktop/guesthouse-clipboard.service" "$g/usr/lib/systemd/user/"
+ln -s ../guesthouse-clipboard.service "$g/usr/lib/systemd/user/graphical-session.target.wants/"
 cp "$t/desktop/weston.ini" "$g/etc/guesthouse/weston.ini"
 cp "$(script "$t/desktop" pam)" "$g/etc/pam.d/guesthouse-desktop"
 copyright "$g" guesthouse-desktop

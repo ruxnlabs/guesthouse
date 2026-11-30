@@ -3,7 +3,7 @@ Version: @VERSION@
 Architecture: all
 Maintainer: Guesthouse contributors <144541403+s3k000@users.noreply.github.com>
 License: GPL-2.0-or-later
-Depends: pvg-mesa = @VERSION@, pvg-dkms = @VERSION@, weston, foot, dejavu-sans-fonts, dejavu-sans-mono-fonts, xkeyboard-config, kbd, mesa-demos, vulkan-tools, glmark2, shadow-utils, procps-ng, gawk
+Depends: pvg-mesa = @VERSION@, pvg-dkms = @VERSION@, weston, foot, dejavu-sans-fonts, dejavu-sans-mono-fonts, xkeyboard-config, kbd, wl-clipboard, python3, mesa-demos, vulkan-tools, glmark2, shadow-utils, procps-ng, gawk
 Description: Guesthouse: a weston desktop on the Mac's graphics device
  weston with its GL renderer through our Mesa (Zink on KosmicKrisp), started
  at boot for the account the install made, on the pvg device, at the scale

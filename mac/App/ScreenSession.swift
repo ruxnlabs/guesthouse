@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import Foundation
+import AppKit
 import IOSurface
 import Observation
 import os
@@ -31,12 +31,21 @@ final class ScreenSession {
     let machineName: String
     /// The machine's folder, which names it.
     let machineID: String
+    /// The machine as the core knows it, for its settings in machine.json.
+    private let agentID: String
     /// `windows`, `linux`, etc. Windows guests composite their cursor into the picture.
     let machineKind: String
     let service: String
     let qmpSocket: String?
     /// The machine's input while the window is open and the machine has a QMP socket.
     private(set) var input: GuestInput?
+    /// The socket of a Linux machine's clipboard port.
+    let clipboardSocket: String?
+    /// The machine's clipboard while a window is open and the person shares it (Hardware).
+    @ObservationIgnored private var clipboard: GuestClipboard?
+    @ObservationIgnored private var clipboardTimer: Timer?
+    /// How often the Mac's clipboard and the guest's are looked at.
+    private static let clipboardInterval: TimeInterval = 0.5
     /// Whether the window has the keyboard.
     var captured = false
     /// Windows guests draw their cursor into the exported frame; hiding the Mac pointer prevents
@@ -89,9 +98,11 @@ final class ScreenSession {
     init(machine: Machine, service: String) {
         machineName = machine.name
         machineID = machine.id
+        agentID = machine.agentID
         machineKind = machine.kind
         self.service = service
         qmpSocket = machine.qmp
+        clipboardSocket = machine.clipboard
         reader.onSlots = { [unowned self] in newSlots($0) }
         reader.onFrame = { [unowned self] in arrived($0) }
         reader.onRefused = { [unowned self] reason in
@@ -122,6 +133,7 @@ final class ScreenSession {
         if isWindow {
             windowCount += 1
             if input == nil, let qmpSocket { input = GuestInput(socket: qmpSocket) }
+            startClipboard()
         }
         start()
         updateDriver()
@@ -136,10 +148,34 @@ final class ScreenSession {
                 // Lets go of every key and button still held, then closes the socket.
                 input?.close()
                 input = nil
+                clipboardTimer?.invalidate()
+                clipboardTimer = nil
+                clipboard?.close()
+                clipboard = nil
                 captured = false
             }
         }
         if presenters.isEmpty { stop() } else { updateDriver() }
+    }
+
+    /// While a window is open, text copied on the Mac reaches the guest when the person is at that
+    /// window, and text copied in the guest reaches the Mac. The switch is read each time, so it
+    /// takes effect at once.
+    private func startClipboard() {
+        guard clipboardTimer == nil, clipboardSocket != nil else { return }
+        clipboardTimer = Timer.scheduledTimer(withTimeInterval: Self.clipboardInterval, repeats: true) { [unowned self] _ in
+            MainActor.assumeIsolated { shareClipboard() }
+        }
+    }
+
+    func shareClipboard() {
+        guard let clipboardSocket, Core.clipboardShared(machine: agentID) else {
+            clipboard?.close()
+            clipboard = nil
+            return
+        }
+        if clipboard == nil { clipboard = GuestClipboard(socket: clipboardSocket, machine: agentID) }
+        clipboard?.exchange(atTheWindow: NSApp.isActive && ScreenView.shows(self, in: NSApp.keyWindow))
     }
 
     private func start() {

@@ -9,6 +9,7 @@
 pub mod agent;
 pub mod agent_api;
 pub mod agent_build;
+pub mod clipboard;
 pub mod control;
 pub mod create;
 pub mod driver_version;
@@ -234,6 +235,71 @@ pub unsafe extern "C" fn guesthouse_input_close(handle: *mut GuesthouseInput) {
     let mut handle = unsafe { Box::from_raw(handle) };
     let events = handle.input.release_all();
     handle.send(events);
+}
+
+/// A Linux machine's clipboard port, for the window that shows the machine. Opaque to C. No call
+/// waits on QEMU or on the guest.
+pub struct GuesthouseClipboard(clipboard::Clipboard);
+
+/// Starts sharing text with the guest of machine `id` through the socket at `path`, which need not
+/// exist yet: it is tried every second. Nothing passes while the machine's `clipboard` setting is
+/// off, whatever is asked of the handle. Returns null when either is null, not UTF-8 or not known.
+///
+/// # Safety
+/// `path` and `id` are null or point to nul-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_clipboard_open(path: *const c_char, id: *const c_char) -> *mut GuesthouseClipboard {
+    if path.is_null() || id.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the caller promises nul-terminated strings.
+    let (Ok(path), Ok(id)) = (unsafe { CStr::from_ptr(path) }.to_str(), unsafe { CStr::from_ptr(id) }.to_str())
+    else {
+        return std::ptr::null_mut();
+    };
+    let Some(machines) = store::default_folder() else { return std::ptr::null_mut() };
+    let settings = store::default_folder_of(&machines, id).join(store::MACHINE_FILE);
+    Box::into_raw(Box::new(GuesthouseClipboard(clipboard::Clipboard::open(PathBuf::from(path), settings))))
+}
+
+/// The Mac's clipboard holds `text`. It goes to the guest unless both ends have it already, or it
+/// is empty, not UTF-8 or more than the clipboard passes.
+///
+/// # Safety
+/// `handle` is null or open, and `text` is null or points to a nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_clipboard_offer(handle: *const GuesthouseClipboard, text: *const c_char) {
+    // SAFETY: as the caller promises.
+    let (Some(handle), false) = (unsafe { handle.as_ref() }, text.is_null()) else { return };
+    // SAFETY: the caller promises a nul-terminated string.
+    if let Ok(text) = unsafe { CStr::from_ptr(text) }.to_str() {
+        handle.0.offer(text);
+    }
+}
+
+/// What the guest copied since the last call, or null when it copied nothing. Free it with
+/// `guesthouse_string_free`.
+///
+/// # Safety
+/// `handle` is null or open.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_clipboard_take(handle: *const GuesthouseClipboard) -> *mut c_char {
+    // SAFETY: as the caller promises.
+    let text = unsafe { handle.as_ref() }.and_then(|handle| handle.0.take());
+    // A text with a nul in it is never kept for the Mac.
+    text.and_then(|text| CString::new(text).ok()).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// Closes the socket. Null is allowed.
+///
+/// # Safety
+/// `handle` is null or open; it is not used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_clipboard_close(handle: *mut GuesthouseClipboard) {
+    if !handle.is_null() {
+        // SAFETY: the pointer came from `Box::into_raw` in `guesthouse_clipboard_open`.
+        drop(unsafe { Box::from_raw(handle) });
+    }
 }
 
 pub(crate) fn error_json(message: &str) -> String {

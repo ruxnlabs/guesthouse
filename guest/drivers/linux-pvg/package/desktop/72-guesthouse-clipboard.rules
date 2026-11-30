@@ -1,0 +1,3 @@
+# Guesthouse: the clipboard's port, which the Mac app gives a Linux machine, is the person's at
+# the screen to open: /usr/libexec/guesthouse/clipboard runs in their desktop.
+SUBSYSTEM=="virtio-ports", ATTR{name}=="com.ruxn.guesthouse.clipboard", TAG+="uaccess"

@@ -2,7 +2,7 @@ Package: guesthouse-desktop
 Version: @VERSION@
 Architecture: all
 Maintainer: Guesthouse contributors <144541403+s3k000@users.noreply.github.com>
-Depends: pvg-mesa (= @VERSION@), pvg-dkms (= @VERSION@), weston, foot, fonts-dejavu-core, xkb-data, kbd, mesa-utils, vulkan-tools, glmark2-es2-wayland
+Depends: pvg-mesa (= @VERSION@), pvg-dkms (= @VERSION@), weston, foot, fonts-dejavu-core, xkb-data, kbd, wl-clipboard, python3, mesa-utils, vulkan-tools, glmark2-es2-wayland
 Section: x11
 Priority: optional
 Description: Guesthouse: a weston desktop on the Mac's graphics device

@@ -58,6 +58,15 @@ extension Library {
         run { await self.agent.shareScreen(of: machine, on: allowed, rmhost: rmhost) }
     }
 
+    /// Turns sharing copied text with the machine on or off. A window that is open follows at once.
+    func setClipboard(_ machine: Machine, shared: Bool) {
+        if let problem = Core.setClipboard(machine: machine.agentID, on: shared) {
+            requestProblem = problem
+            return
+        }
+        reload()
+    }
+
     /// Opens pairing for the next new device, for a short time. The agent closes it again.
     func pairNewDevice(_ machine: Machine) {
         let rmhost = self.rmhost.path

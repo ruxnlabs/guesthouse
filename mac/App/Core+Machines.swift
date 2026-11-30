@@ -70,6 +70,17 @@ nonisolated extension Core {
         return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
     }
 
+    /// Turns sharing copied text with the machine in folder `id` on or off, in its machine.json; nil
+    /// when it worked, else the reason. The core passes no text while it is off.
+    static func setClipboard(machine id: String, on: Bool) -> String? {
+        guard let text = guesthouse_machine_set_clipboard(id, on) else { return "The core gave no answer." }
+        defer { guesthouse_string_free(text) }
+        return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
+    }
+
+    /// Whether sharing copied text with the machine in folder `id` is on.
+    static func clipboardShared(machine id: String) -> Bool { guesthouse_machine_clipboard_shared(id) }
+
     /// Changes a stopped machine's processors and memory; the problems that stopped it, if any.
     static func setHardware(machine id: String, cores: Int, memoryMB: Int) -> [String] {
         let request: [String: Int] = [
