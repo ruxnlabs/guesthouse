@@ -439,13 +439,20 @@ fn device_key_script() -> String {
 /// Windows is up by now, so a key that doesn't take is said and doesn't stop the machine.
 pub(super) fn write_device_key(task: &mut Task) -> Result<()> {
     let said = task.ask_guest(&device_key_script(), KEY_SECONDS);
-    if !said.contains(KEY_MARK) {
-        write_log(task.context, &format!("device key: {}", said.trim()))?;
-        task.error =
-            "Intel's compute drivers will find no GPU, as their registry key did not reach Windows. \
-                      The log says why."
-                .to_owned();
+    if said.contains(KEY_MARK) {
+        return Ok(());
     }
+    if said.trim().is_empty() && task.pid().is_none() {
+        let slot = task.context.slot.number();
+        task.error =
+            crate::stopped::said_for_a_stop(task.context, &task.machine, slot).unwrap_or_default().to_owned();
+        return Ok(());
+    }
+    let why = if said.trim().is_empty() { "the guest's agent did not answer" } else { said.trim() };
+    write_log(task.context, &format!("device key: {why}"))?;
+    task.error = "Intel's compute drivers will find no GPU, as their registry key did not reach Windows. \
+                  The log says why."
+        .to_owned();
     Ok(())
 }
 
@@ -525,5 +532,70 @@ mod tests {
         assert!(script.contains(
             r"-Name 'LevelZeroDriverPath' -PropertyType String -Value 'C:\Windows\System32\HostDriverStore\FileRepository\iigd_dch.inf_amd64_gpupv\ze_intel_gpu64.dll'"
         ));
+    }
+}
+
+#[cfg(test)]
+mod device_key_tests {
+    use super::super::tests::{machine, plain_task_context, with_vm_running};
+    use super::*;
+    use crate::agent::stand_in::ScriptedAgent;
+    use crate::ending::GUEST_SHUTDOWN;
+    use crate::gpu_maker::GpuMaker;
+    use crate::log::read_log;
+    use crate::testing::Scratch;
+    use crate::vm_host::stand_in::RecordingHost;
+    use std::sync::Arc;
+
+    fn intel_task<'a>(context: &'a crate::context::Context, host: &'a RecordingHost) -> Task<'a> {
+        let mut intel = machine(context);
+        intel.use_windows_card(GpuMaker::Intel, "0000:00:02.0");
+        crate::agent::make_token(context, &intel).unwrap();
+        Task::new(context, host, "start", intel)
+    }
+
+    #[test]
+    fn a_vm_that_shut_down_while_writing_the_device_key_does_not_blame_the_key() {
+        let scratch = Scratch::new();
+        let mut context = plain_task_context(&scratch);
+        context.agent = Arc::new(ScriptedAgent::answering(&[""]));
+        let run = context.run_folder(None);
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join("ended-as"), GUEST_SHUTDOWN).unwrap();
+        let host = RecordingHost::default();
+        let mut task = intel_task(&context, &host);
+        write_device_key(&mut task).unwrap();
+        assert_eq!(task.error, "");
+        let log = read_log(&context);
+        assert!(!log.contains("device key:"), "{log}");
+        assert!(log.contains("was shut down from inside the guest."), "{log}");
+    }
+
+    #[test]
+    fn an_unresponsive_agent_while_the_vm_runs_still_notes_the_missed_device_key() {
+        let scratch = Scratch::new();
+        let mut context = plain_task_context(&scratch);
+        context.agent = Arc::new(ScriptedAgent::answering(&[""]));
+        with_vm_running(&context);
+        let host = RecordingHost::default();
+        let mut task = intel_task(&context, &host);
+        write_device_key(&mut task).unwrap();
+        assert!(task.error.contains("registry key"), "{}", task.error);
+        let log = read_log(&context);
+        assert!(log.contains("device key: the guest's agent did not answer"), "{log}");
+    }
+
+    #[test]
+    fn a_device_key_error_from_windows_is_logged_as_returned() {
+        let scratch = Scratch::new();
+        let mut context = plain_task_context(&scratch);
+        context.agent = Arc::new(ScriptedAgent::answering(&["Access is denied\r\n"]));
+        with_vm_running(&context);
+        let host = RecordingHost::default();
+        let mut task = intel_task(&context, &host);
+        write_device_key(&mut task).unwrap();
+        assert!(task.error.contains("registry key"), "{}", task.error);
+        let log = read_log(&context);
+        assert!(log.contains("device key: Access is denied"), "{log}");
     }
 }
