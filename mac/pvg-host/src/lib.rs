@@ -76,6 +76,8 @@ mod keys;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod picture;
 #[cfg(target_os = "macos")]
+mod refusals;
+#[cfg(target_os = "macos")]
 mod watch;
 #[cfg(target_os = "macos")]
 mod window;

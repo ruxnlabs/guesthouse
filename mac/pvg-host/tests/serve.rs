@@ -48,7 +48,8 @@ fn a_guest_reaches_its_device_through_the_socket_and_shows_a_picture() {
     assert_eq!(mode & 0o777, 0o600, "the control socket is its user's alone: {mode:o}");
     let status = ask(&control, "status");
     assert!(status.starts_with(&format!("ok picture {WIDTH}x{HEIGHT} presented 1 ")), "{status}");
-    assert!(status.ends_with("refused 1 spoiled false"), "{status}");
+    // The guard's refusals are counted by reason after the total, a word and a number each.
+    assert!(status.ends_with("refused 1 spoiled false refused_mapper_ring_length 1"), "{status}");
     // One mode is a size, as a window's: first, with the smaller modes the program started with
     // behind it. Several are the list as it is. The answer comes once the framework took it.
     let answer = ask(&control, "modes 800x600@60");

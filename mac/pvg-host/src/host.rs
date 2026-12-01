@@ -9,6 +9,7 @@
 use crate::export::{self, Shown};
 use crate::guest_ram::{self, Shared};
 use crate::picture::{self, ModeText};
+use crate::refusals::Refusals;
 use crate::watch::{self, DRAWING, SERVING, Step};
 use crate::window;
 use crate::wire::{self, Access, Answer, MESSAGE_BYTES, Request};
@@ -60,7 +61,7 @@ struct Told {
     /// How many of the guest's pictures were drawn into the window.
     drawn: AtomicU64,
     glyphs: AtomicU64,
-    refused: AtomicU64,
+    refused: Refusals,
     /// The picture's width above its height.
     size: AtomicU64,
 }
@@ -393,7 +394,11 @@ fn greet(
             note(&heard.glyphs, || format!("the cursor's picture is {} by {}", glyph.width, glyph.height));
             show(View::CursorGlyph(glyph));
         }
-        Event::Refused(refusal) => note(&heard.refused, || format!("not passed on: {refusal}")),
+        Event::Refused(refusal) => {
+            if let Some(line) = heard.refused.count(&refusal) {
+                eprintln!("pvg-host: {line}");
+            }
+        }
     })
     .map_err(io::Error::other)?;
     send(
@@ -518,14 +523,15 @@ fn control(device: &mut Device, told: &Told, extras: Extras, line: &str) -> Stri
                 format!(" window {width}x{height} seen {visible} cursor {cursor}{input}")
             });
             let export = extras.export.map_or(String::new(), export::Counts::line);
+            let reasons = told.refused.words();
             Ok(format!(
-                "ok picture {}x{} presented {by_guest} read {by_host} frames {} drawn {} interrupts {} refused {} spoiled {}{window}{export}",
+                "ok picture {}x{} presented {by_guest} read {by_host} frames {} drawn {} interrupts {} refused {} spoiled {}{reasons}{window}{export}",
                 size >> 32,
                 size & u64::from(u32::MAX),
                 told.frames.load(Ordering::Relaxed),
                 told.drawn.load(Ordering::Relaxed),
                 told.interrupts.load(Ordering::Relaxed),
-                told.refused.load(Ordering::Relaxed),
+                told.refused.all(),
                 device.spoiled(),
             ))
         }
