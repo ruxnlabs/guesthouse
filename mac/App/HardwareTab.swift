@@ -176,7 +176,8 @@ struct HardwareTab: View {
         }
     }
 
-    /// Only a Linux or Windows machine the app starts has the clipboard's port.
+    /// Only a Linux or Windows machine the app starts has the clipboard's port. A Windows machine
+    /// needs the port's driver and the helper too, which `ClipboardSupport` offers to put in.
     private var clipboardSection: some View {
         Section("Clipboard") {
             Toggle(isOn: Binding(
@@ -185,10 +186,11 @@ struct HardwareTab: View {
             )) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Share copied text with this Mac")
-                    Text("While the machine's window is open, text you copy on the Mac can be pasted in the machine, and text copied there on the Mac. Off unless you turn it on. A machine installed before this needs its driver package updated first.")
+                    Text("While the machine's window is open, text you copy on the Mac can be pasted in the machine, and text copied there on the Mac. Off unless you turn it on. A machine installed before this needs its driver package updated first; a Windows machine can also take just the clipboard's parts, below.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
+            if machine.kind == "windows" { ClipboardSupport(machine: machine) }
         }
     }
 

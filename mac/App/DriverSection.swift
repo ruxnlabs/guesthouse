@@ -16,6 +16,13 @@ struct DriverSection: View {
 
     private var running: Bool { library.status(of: machine).isAlive }
 
+    /// Read again when the machine starts or stops, and after any request, the Clipboard
+    /// section's among them.
+    private struct RefreshKey: Equatable {
+        let running: Bool
+        let requests: Int
+    }
+
     var body: some View {
         Group {
             LabeledContent("Guesthouse graphics driver") {
@@ -39,7 +46,7 @@ struct DriverSection: View {
             }
             buttons
         }
-        .task(id: running) { await refresh() }
+        .task(id: RefreshKey(running: running, requests: library.driverRequests)) { await refresh() }
     }
 
     private var buttons: some View {
@@ -93,12 +100,12 @@ struct DriverSection: View {
         Task {
             failure = await library.askForDriver(machine, action: action)
             downloading = false
-            status = library.driverStatus(machine)
+            library.driverRequests += 1
         }
     }
 
     private func takeBack() {
         failure = Core.cancelDriver(machine: machine.agentID, running: running)
-        status = library.driverStatus(machine)
+        library.driverRequests += 1
     }
 }

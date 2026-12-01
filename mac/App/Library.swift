@@ -30,6 +30,9 @@ final class Library {
     var installsSeen: Set<String> = Set(UserDefaults.standard.stringArray(forKey: SettingsKey.installsSeen) ?? [])
     /// The machine chosen in the sidebar.
     var selection: Machine.ID?
+    /// Goes up with each request for a machine's driver or clipboard parts, made or taken back, so
+    /// the driver and Clipboard sections both read the core again.
+    var driverRequests = 0
     /// What the agent last refused, shown to the user.
     var requestProblem: String? {
         // A new problem belongs to the library window until the request says otherwise.
