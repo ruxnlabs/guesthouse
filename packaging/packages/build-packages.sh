@@ -40,14 +40,15 @@ DEB_DEPENDS='libc6 (>= 2.39), libglib2.0-0t64 | libglib2.0-0, libgtk-4-1 (>= 4.1
  libpipewire-0.3-0t64 | libpipewire-0.3-0, libepoxy0, libgbm1, libegl1, libdrm2,
  libdrm-amdgpu1 (>= 2.4.121), libcap-ng0, qemu-utils, ovmf, 7zip, genisoimage, swtpm, swtpm-tools,
  openssl, openssh-client, bubblewrap, gcc, curl'
-DEB_RECOMMENDS='pkexec | policykit-1'
+DEB_RECOMMENDS='pkexec | policykit-1, passt'
 RPM_REQUIRES='glibc >= 2.39, gtk4 >= 4.16, libadwaita, pipewire-libs, libepoxy, mesa-libgbm, mesa-libEGL,
  libdrm >= 2.4.121, libcap-ng, qemu-img, edk2-ovmf, 7zip, genisoimage, swtpm, swtpm-tools, openssl,
  openssh, bubblewrap, gcc, curl'
-RPM_RECOMMENDS='polkit'
+RPM_RECOMMENDS='polkit, passt'
 PACMAN_DEPENDS="'glibc>=2.39' 'gtk4>=4.16' libadwaita libpipewire libepoxy mesa libglvnd 'libdrm>=2.4.121'
  libcap-ng qemu-img edk2-ovmf 7zip cdrtools swtpm openssl openssh bubblewrap gcc curl"
-PACMAN_OPTIONAL="'polkit: for the app to update itself'"
+PACMAN_OPTIONAL="'polkit: for the app to update itself'
+ 'passt: for a network through passt, and for one held to a single interface'"
 
 REPO=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 OUT=$REPO/build/packages

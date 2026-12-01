@@ -289,11 +289,19 @@ fn a_helper_started_again_replaces_the_cells_and_the_old_handles_are_not_trusted
 fn a_wrong_token_looks_like_nothing_is_there_and_starts_the_helper_once_in_a_while() {
     let helper = FakeHelper::start("another token");
     let starter = Starter::new();
-    let mut client = Client::start(config(helper.end(), Some(&starter)));
+    // A cooldown many tries long, so that a slow machine still fits two tries into it, and a wait for
+    // the second start instead of a sleep of about the cooldown's length.
+    let cooldown = Duration::from_secs(2);
+    let mut config = config(helper.end(), Some(&starter));
+    config.timing.start_cooldown = cooldown;
+    let mut client = Client::start(config);
     down_with(&mut client, "closed");
     assert!(helper.wait_until(|inner| inner.tokens_refused >= 2), "it tries again");
     assert_eq!(starter.count(), 1, "one start, not one a try");
-    thread_sleep(500);
+    let until = std::time::Instant::now() + cooldown + SECONDS;
+    while starter.count() < 2 && std::time::Instant::now() < until {
+        thread_sleep(5);
+    }
     assert!(starter.count() >= 2, "and again once the cooldown has gone");
     assert_eq!(helper.connections(), 0);
 }
