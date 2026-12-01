@@ -9,7 +9,7 @@
 # Our Mesa: KosmicKrisp with the pvg bridge, and Zink. The package is built
 # from this commit unless PVG_MESA_TREE names a tree of one's own.
 PVG_MESA_REPO=https://github.com/ruxnlabs/mesa.git
-PVG_MESA_PIN=c6946fba51e76c31ae57dde07f66e97b8665fd16
+PVG_MESA_PIN=7a870fa71e34cc942b9c3f758e481e64efd02a37
 
 # Mesa wants wayland-protocols 1.50 and Ubuntu 26.04 has 1.47. The address
 # and the sum are those of Mesa's own subprojects/wayland-protocols.wrap.
