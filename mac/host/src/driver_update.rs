@@ -83,7 +83,11 @@ pub fn published_version(support: &Path, guest: Guest) -> Option<String> {
 
 /// Asks the file site for `guest`'s manifest, takes it only when a release key signed it, and keeps
 /// its version. Downloads nothing else.
-pub fn look_for_published(support: &Path, guest: Guest, transport: &mut dyn Transport) -> Result<String, String> {
+pub fn look_for_published(
+    support: &Path,
+    guest: Guest,
+    transport: &mut dyn Transport,
+) -> Result<String, String> {
     let package = package_of(guest);
     let text = transport.text(&format!("{}{}", package.base, package.manifest)).map_err(|e| e.message)?;
     let manifest = driver::Manifest::parse_signed(package, &text, &transport.release_keys())?;
@@ -105,7 +109,12 @@ pub fn note_install(machine: &Path, said: &str) {
 
 /// The facts the rules look at, from the machine's folder. A request on its way is settled first
 /// when the machine is off.
-fn facts_of<'a>(m: &Machine, running: bool, installed: Option<&'a str>, published: Option<&'a str>) -> Facts<'a> {
+fn facts_of<'a>(
+    m: &Machine,
+    running: bool,
+    installed: Option<&'a str>,
+    published: Option<&'a str>,
+) -> Facts<'a> {
     let info = state::load(m.folder);
     let driver_step = info.as_ref().and_then(|i| i.steps.iter().find(|s| s.step == Step::InstallDriver));
     Facts {
@@ -229,9 +238,13 @@ pub mod words {
     pub fn waiting(version: &str, title: &str, running: bool) -> String {
         // A request is only made while the machine is off, so a running one started with the stick.
         if running {
-            format!("Driver {version} is going in during this start. {title} restarts once by itself to finish.")
+            format!(
+                "Driver {version} is going in during this start. {title} restarts once by itself to finish."
+            )
         } else {
-            format!("Driver {version} goes in at the machine's next start. {title} restarts once by itself to finish.")
+            format!(
+                "Driver {version} goes in at the machine's next start. {title} restarts once by itself to finish."
+            )
         }
     }
 
@@ -249,7 +262,9 @@ pub mod words {
             Some(still) => format!(
                 "Driver {version} did not go in ({code}). The driver that was there, {still}, is still in place."
             ),
-            None => format!("Driver {version} did not go in ({code}). {title} did not say which driver it has now."),
+            None => format!(
+                "Driver {version} did not go in ({code}). {title} did not say which driver it has now."
+            ),
         }
     }
 }

@@ -112,7 +112,8 @@ fn a_bad_transfer_is_refused_and_leaves_nothing() {
 #[test]
 fn a_driver_that_is_not_pinned_asks_nothing_of_the_network_and_has_no_files() {
     let dir = scratch("unpinned");
-    let unpinned = VirtioDriver { purpose: "test", folder: "windows-test-driver", inf: "test.inf", files: &[] };
+    let unpinned =
+        VirtioDriver { purpose: "test", folder: "windows-test-driver", inf: "test.inf", files: &[] };
     assert!(!unpinned.is_pinned());
     let mut iso = RangeTransport { corrupt: false, calls: 0 };
     let err = unpinned.fetch(&mut iso, &dir).unwrap_err();

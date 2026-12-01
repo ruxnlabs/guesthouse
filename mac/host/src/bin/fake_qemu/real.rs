@@ -67,7 +67,11 @@ pub fn main() {
         eprintln!("a second line the agent must not use");
         exit(1);
     }
-    let quirks = Quirks { stubborn: has("stubborn") || has("deaf"), deaf: has("deaf"), first_press_ignored: has("wakesfirst") };
+    let quirks = Quirks {
+        stubborn: has("stubborn") || has("deaf"),
+        deaf: has("deaf"),
+        first_press_ignored: has("wakesfirst"),
+    };
     // The graphics process, if the machine is on the guarded path. The connection is held for
     // as long as this process lives, which is how the process knows when QEMU is gone.
     let forwarded: Vec<UnixStream> = args
@@ -116,7 +120,9 @@ fn answer(stream: UnixStream, quirks: Quirks) {
         let press = line.contains("system_powerdown").then(|| PRESSES.fetch_add(1, Ordering::SeqCst));
         if press.is_some() {
             // One line a press, for a test to count.
-            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open("fake-qemu.presses") {
+            if let Ok(mut file) =
+                std::fs::OpenOptions::new().create(true).append(true).open("fake-qemu.presses")
+            {
                 let _ = writeln!(file, "system_powerdown");
             }
         }

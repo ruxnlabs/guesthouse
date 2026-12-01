@@ -55,7 +55,8 @@ pub unsafe extern "C" fn guesthouse_driver_update_ask(
 ) -> *mut c_char {
     // SAFETY: passed on from the caller.
     let (id, action) = unsafe { (text(id), text(action)) };
-    let (Some((support, folder, run_folder)), Some(action)) = (folders(id), action.and_then(Action::from_name))
+    let (Some((support, folder, run_folder)), Some(action)) =
+        (folders(id), action.and_then(Action::from_name))
     else {
         return into_c_string(error_json("no such machine or action"));
     };
@@ -98,14 +99,15 @@ pub unsafe extern "C" fn guesthouse_driver_update_cancel(id: *const c_char, runn
 pub unsafe extern "C" fn guesthouse_driver_update_look(id: *const c_char) -> *mut c_char {
     // SAFETY: passed on from the caller.
     let id = unsafe { text(id) };
-    let guest = folders(id).and_then(|(support, folder, _)| {
-        Some((support, crate::install::state::load(&folder)?.guest))
-    });
+    let guest = folders(id)
+        .and_then(|(support, folder, _)| Some((support, crate::install::state::load(&folder)?.guest)));
     into_c_string(match guest {
-        Some((support, guest)) => match driver_update::look_for_published(&support, guest, &mut CurlTransport) {
-            Ok(version) => json!({"version": version}).to_string(),
-            Err(error) => error_json(&error),
-        },
+        Some((support, guest)) => {
+            match driver_update::look_for_published(&support, guest, &mut CurlTransport) {
+                Ok(version) => json!({"version": version}).to_string(),
+                Err(error) => error_json(&error),
+            }
+        }
         None => error_json("the machine was not installed by Guesthouse"),
     })
 }

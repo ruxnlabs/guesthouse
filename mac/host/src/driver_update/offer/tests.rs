@@ -42,7 +42,10 @@ fn a_running_machine_a_waiting_request_or_an_unfinished_install_turns_the_button
     let running = Facts { running: true, ..base.clone() };
     assert!(offers(&running).iter().all(|o| o.off_because == Some(RUNNING)));
     let waiting = Facts { pending: true, running: true, ..base.clone() };
-    assert!(offers(&waiting).iter().all(|o| o.off_because == Some(WAITING)), "waiting says more than running");
+    assert!(
+        offers(&waiting).iter().all(|o| o.off_because == Some(WAITING)),
+        "waiting says more than running"
+    );
     let installing = Facts { install_finished: false, ..base };
     assert!(offers(&installing).iter().all(|o| o.off_because == Some(INSTALL_NOT_FINISHED)));
 }

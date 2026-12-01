@@ -232,7 +232,8 @@ fn the_first_logon_installs_the_serial_driver_and_the_clipboard_helper_before_it
     let helper = at(CLIPBOARD_INSTALL_FILE);
     let done = at(&format!("Say $d '{}'", marker::DRIVER_INSTALLED));
     assert!(store_checked < drivers && drivers < helper && helper < done && done < at("shutdown /r"));
-    let helper_line = script[..done].lines().rev().find(|line| line.contains(CLIPBOARD_INSTALL_FILE)).unwrap();
+    let helper_line =
+        script[..done].lines().rev().find(|line| line.contains(CLIPBOARD_INSTALL_FILE)).unwrap();
     assert!(helper_line.ends_with("| Out-Null") && !helper_line.contains("exit"), "{helper_line}");
 }
 

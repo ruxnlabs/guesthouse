@@ -14,10 +14,7 @@ fn a_text_goes_once_and_only_to_a_guest_that_listens() {
     assert_eq!(texts.offered("one"), None, "nobody said hello yet");
     assert_eq!(texts.arrived_on(r#"{"hello":1}"#).as_deref(), Some("{\"text\":\"one\"}\n"));
     assert_eq!(texts.offered("one"), None, "both ends have it");
-    assert_eq!(
-        texts.offered("two\n\"quoted\"").as_deref(),
-        Some("{\"text\":\"two\\n\\\"quoted\\\"\"}\n")
-    );
+    assert_eq!(texts.offered("two\n\"quoted\"").as_deref(), Some("{\"text\":\"two\\n\\\"quoted\\\"\"}\n"));
     assert_eq!(texts.offered(""), None);
     assert_eq!(texts.offered(&"x".repeat(MOST_CLIPBOARD_TEXT + 1)), None);
     texts.hung_up();
@@ -35,9 +32,7 @@ fn what_the_guest_copied_is_taken_once_and_its_echo_of_ours_is_not() {
     assert_eq!(texts.arrived_on(r#"{"text":"theirs"}"#), None);
     assert_eq!(texts.take_for_host().as_deref(), Some("theirs"));
     assert_eq!(texts.offered("theirs"), None, "the host's clipboard now holds what the guest gave");
-    for line in
-        ["", "not json", r#"{"text":5}"#, r#"{"text":""}"#, r#"{"text":"a\u0000b"}"#, r#"["text"]"#]
-    {
+    for line in ["", "not json", r#"{"text":5}"#, r#"{"text":""}"#, r#"{"text":"a\u0000b"}"#, r#"["text"]"#] {
         assert_eq!(texts.arrived_on(line), None, "{line}");
         assert_eq!(texts.waiting_for_host(), None, "{line}");
     }
@@ -80,6 +75,10 @@ fn line_ends_follow_the_linux_host() {
     assert_eq!(to_linux_line_ends("a\r\nb\r\n"), "a\nb\n");
     assert_eq!(to_linux_line_ends("a\nb\rc"), "a\nb\rc", "only CR LF pairs change");
     assert_eq!(to_windows_line_ends("a\nb\n"), "a\r\nb\r\n");
-    assert_eq!(to_windows_line_ends("a\r\nb"), "a\r\r\nb", "a CR LF already there gains a CR, as on the Linux host");
+    assert_eq!(
+        to_windows_line_ends("a\r\nb"),
+        "a\r\r\nb",
+        "a CR LF already there gains a CR, as on the Linux host"
+    );
     assert_eq!(to_linux_line_ends(&to_windows_line_ends("x\ny")), "x\ny");
 }

@@ -93,7 +93,8 @@ pub fn collect(request: &Request, places: &Places) -> Collection {
     );
     if request.driver_version.is_none() {
         found.notes.push(
-            "The guest has not reported its graphics driver's version, so it is not in the report.".to_owned(),
+            "The guest has not reported its graphics driver's version, so it is not in the report."
+                .to_owned(),
         );
     }
     found

@@ -30,8 +30,8 @@ pub mod remote;
 pub mod report;
 pub mod report_ffi;
 pub mod rules;
-pub mod scroll;
 pub mod screen_size;
+pub mod scroll;
 pub mod server;
 pub mod snapshots;
 pub mod snapshots_ffi;
@@ -305,12 +305,16 @@ pub struct GuesthouseClipboard(clipboard::Clipboard);
 /// # Safety
 /// `path` and `id` are null or point to nul-terminated strings.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn guesthouse_clipboard_open(path: *const c_char, id: *const c_char) -> *mut GuesthouseClipboard {
+pub unsafe extern "C" fn guesthouse_clipboard_open(
+    path: *const c_char,
+    id: *const c_char,
+) -> *mut GuesthouseClipboard {
     if path.is_null() || id.is_null() {
         return std::ptr::null_mut();
     }
     // SAFETY: the caller promises nul-terminated strings.
-    let (Ok(path), Ok(id)) = (unsafe { CStr::from_ptr(path) }.to_str(), unsafe { CStr::from_ptr(id) }.to_str())
+    let (Ok(path), Ok(id)) =
+        (unsafe { CStr::from_ptr(path) }.to_str(), unsafe { CStr::from_ptr(id) }.to_str())
     else {
         return std::ptr::null_mut();
     };

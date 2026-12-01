@@ -289,7 +289,10 @@ impl RealSteps<'_> {
         if self.setup.guest == Guest::Windows {
             for virtio in virtio_win::DRIVERS {
                 if let Err(err) = virtio.fetch(self.transport, &self.setup.downloads) {
-                    eprintln!("guesthouse-install: windows {} driver skipped: {}", virtio.purpose, err.message);
+                    eprintln!(
+                        "guesthouse-install: windows {} driver skipped: {}",
+                        virtio.purpose, err.message
+                    );
                 }
             }
         }
@@ -413,7 +416,9 @@ impl RealSteps<'_> {
                 }
                 files.extend(helper.iter().cloned());
                 let made = self.control.make_stick(&folder.join("stick.img"), &files);
-                for written in [&first_logon, &first_start, &start_task, &status_file].into_iter().chain(&helper) {
+                for written in
+                    [&first_logon, &first_start, &start_task, &status_file].into_iter().chain(&helper)
+                {
                     let _ = fs::remove_file(written);
                 }
                 made.map_err(|m| StepError::coded("stick", m))?;

@@ -82,13 +82,15 @@ fn a_windows_reinstall_fetches_the_signed_package_and_puts_it_on_the_next_starts
     let world = World::new("win-ask", Guest::Windows);
     let mut sticks = Sticks::default();
     let pending =
-        ask(&world.machine(), Action::Reinstall, false, &mut FakeNetwork, 1_764_460_800, &mut sticks.maker()).unwrap();
+        ask(&world.machine(), Action::Reinstall, false, &mut FakeNetwork, 1_764_460_800, &mut sticks.maker())
+            .unwrap();
     assert_eq!(pending.version, FAKE_DRIVER_VERSION);
     assert_eq!(pending.request, "1764460800-reinstall");
     for name in driver::REQUIRED {
         assert!(sticks.names.iter().any(|n| n == name), "{name} is on the stick");
     }
-    for name in [carrier::RUN_FILE, windows_task::START_TASK_FILE, carrier::GRAPHICS_DRIVER.file, STATUS_FILE] {
+    for name in [carrier::RUN_FILE, windows_task::START_TASK_FILE, carrier::GRAPHICS_DRIVER.file, STATUS_FILE]
+    {
         assert!(sticks.names.iter().any(|n| n == name), "{name} is on the stick");
     }
     assert!(!sticks.names.iter().any(|n| n == driver::MANIFEST_NAME), "Windows' manifest stays on the Mac");
@@ -109,7 +111,10 @@ fn a_package_whose_manifest_no_release_key_signed_is_refused_and_nothing_is_atta
         fn release_keys(&self) -> Vec<&'static str> {
             Vec::new()
         }
-        fn head(&mut self, url: &str) -> Result<crate::install::fetch::Head, crate::install::fetch::FetchError> {
+        fn head(
+            &mut self,
+            url: &str,
+        ) -> Result<crate::install::fetch::Head, crate::install::fetch::FetchError> {
             FakeNetwork.head(url)
         }
         fn get_from(
@@ -152,7 +157,8 @@ fn nothing_is_asked_of_a_running_machine_or_one_guesthouse_did_not_install() {
 fn a_windows_result_ends_the_request_only_once_the_machine_is_off() {
     let world = World::new("win-settle", Guest::Windows);
     let mut sticks = Sticks::default();
-    let pending = ask(&world.machine(), Action::Reinstall, false, &mut FakeNetwork, 1, &mut sticks.maker()).unwrap();
+    let pending =
+        ask(&world.machine(), Action::Reinstall, false, &mut FakeNetwork, 1, &mut sticks.maker()).unwrap();
     let said = "guesthouse: start task 1\nguesthouse: graphics-driver ok 0.3.107\n";
     let while_running = request::settle(&world.folder, Guest::Windows, &pending, said, true);
     assert!(matches!(while_running, Stage::Ended(Last { installed: true, .. })));
@@ -176,7 +182,8 @@ fn a_failed_update_says_the_driver_still_in_place_and_keeps_its_version() {
     driver_version::record_reported(&world.folder, "0.3.103").unwrap();
     request::keep_heard(&world.folder, &report::parse("guesthouse: start task 1", false));
     let mut sticks = Sticks::default();
-    let pending = ask(&world.machine(), Action::Reinstall, false, &mut FakeNetwork, 1, &mut sticks.maker()).unwrap();
+    let pending =
+        ask(&world.machine(), Action::Reinstall, false, &mut FakeNetwork, 1, &mut sticks.maker()).unwrap();
     let said = "guesthouse: graphics-driver failed 0x800b0109 0.3.103\n";
     request::settle(&world.folder, Guest::Windows, &pending, said, false);
     assert_eq!(driver_version::reported_version(&world.folder).as_deref(), Some("0.3.103"));
@@ -192,7 +199,8 @@ fn a_failed_update_says_the_driver_still_in_place_and_keeps_its_version() {
 fn a_restart_result_keeps_the_stick_for_the_start_that_checks_it() {
     let world = World::new("win-restart", Guest::Windows);
     let mut sticks = Sticks::default();
-    let pending = ask(&world.machine(), Action::Reinstall, false, &mut FakeNetwork, 1, &mut sticks.maker()).unwrap();
+    let pending =
+        ask(&world.machine(), Action::Reinstall, false, &mut FakeNetwork, 1, &mut sticks.maker()).unwrap();
     let said = "guesthouse: graphics-driver restart 0.0.0\n";
     assert_eq!(request::settle(&world.folder, Guest::Windows, &pending, said, false), Stage::NeedsRestart);
     assert_eq!(world.machine_file()["stick"], STICK_IMAGE);
@@ -211,7 +219,9 @@ fn an_older_windows_machine_is_told_plainly_and_shown_the_command_once_the_stick
     let waiting = status(&world.machine(), false);
     assert_eq!(waiting["command"], windows_task::ONE_TIME_COMMAND);
     assert_eq!(waiting["pending"]["stage"], "waiting");
-    assert!(waiting["message"].as_str().unwrap().starts_with("This machine was installed before driver updates"));
+    assert!(
+        waiting["message"].as_str().unwrap().starts_with("This machine was installed before driver updates")
+    );
     assert!(waiting["offers"].as_array().unwrap().iter().all(|o| o["enabled"] == false));
     cancel(&world.machine(), false).unwrap();
     assert!(world.machine_file().get("stick").is_none());
@@ -222,12 +232,16 @@ fn an_older_windows_machine_is_told_plainly_and_shown_the_command_once_the_stick
 fn a_linux_update_is_read_from_the_serial_log_of_the_start_that_carried_it() {
     let world = World::new("linux", Guest::Ubuntu);
     driver_version::record_reported(&world.folder, "0.0.0").unwrap();
-    assert_eq!(look_for_published(&world.support, Guest::Ubuntu, &mut FakeSite::default()).unwrap(), FAKE_LINUX_VERSION);
+    assert_eq!(
+        look_for_published(&world.support, Guest::Ubuntu, &mut FakeSite::default()).unwrap(),
+        FAKE_LINUX_VERSION
+    );
     let page = status(&world.machine(), false);
     assert_eq!(page["offers"][0]["action"], "update");
     let mut sticks = Sticks::default();
     let pending =
-        ask(&world.machine(), Action::Update, false, &mut FakeSite::default(), 1, &mut sticks.maker()).unwrap();
+        ask(&world.machine(), Action::Update, false, &mut FakeSite::default(), 1, &mut sticks.maker())
+            .unwrap();
     assert_eq!(pending.version, FAKE_LINUX_VERSION);
     assert!(sticks.names.iter().any(|n| n == driver::LINUX.manifest), "Linux's manifest goes to the guest");
     assert!(sticks.names.iter().any(|n| n == driver::LINUX_SCRIPT));

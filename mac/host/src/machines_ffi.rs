@@ -199,7 +199,9 @@ pub unsafe extern "C" fn guesthouse_machine_set_sound(id: *const c_char, on: boo
 pub unsafe extern "C" fn guesthouse_machine_sound(id: *const c_char) -> bool {
     // SAFETY: passed on from the caller.
     let id = unsafe { text(id) };
-    store::default_folder().zip(id).is_some_and(|(machines, id)| store::find(&machines, id).is_ok_and(|m| m.sound))
+    store::default_folder()
+        .zip(id)
+        .is_some_and(|(machines, id)| store::find(&machines, id).is_ok_and(|m| m.sound))
 }
 
 /// Changes a stopped machine's processors and memory. `request` is JSON with `cores`,

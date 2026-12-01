@@ -72,7 +72,10 @@ fn the_drivers_entry_checks_the_store_and_the_running_version_before_it_says_ok(
     assert!(script.contains(&format!("$code -ne {RESTART_PENDING_EXIT}")));
     let ok = script.find(r#""$Result ok $Want""#).unwrap();
     let store = script.find("if (-not (Test-InStore))").unwrap();
-    assert!(store < script.rfind(r#""$Result ok $Want""#).unwrap() && ok < store, "after a restart only the check runs");
+    assert!(
+        store < script.rfind(r#""$Result ok $Want""#).unwrap() && ok < store,
+        "after a restart only the check runs"
+    );
     assert!(script.contains(r#""$Result restart $Want""#));
     assert!(script.contains("0xnostore $now"), "a failure says the version still in place");
     assert!(!has_placeholder(&script), "every placeholder is filled");
@@ -87,8 +90,14 @@ fn every_line_the_drivers_entry_can_say_is_one_the_mac_reads() {
             "guesthouse: graphics-driver failed 0x800b0109 0.3.103",
             Outcome::Failed { code: "0x800b0109".into(), still: Some("0.3.103".into()) },
         ),
-        ("guesthouse: graphics-driver failed 0xnotloaded", Outcome::Failed { code: "0xnotloaded".into(), still: None }),
-        ("guesthouse: graphics-driver failed 0xproblem-1", Outcome::Failed { code: "0xproblem-1".into(), still: None }),
+        (
+            "guesthouse: graphics-driver failed 0xnotloaded",
+            Outcome::Failed { code: "0xnotloaded".into(), still: None },
+        ),
+        (
+            "guesthouse: graphics-driver failed 0xproblem-1",
+            Outcome::Failed { code: "0xproblem-1".into(), still: None },
+        ),
     ] {
         assert_eq!(report::parse(line, false).outcome, Some(outcome), "{line}");
     }

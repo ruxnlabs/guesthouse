@@ -589,10 +589,15 @@ mod tests {
         for windows in [launch(), guarded()] {
             let args = qemu_args(&windows);
             assert!(args.ends_with(&CLIPBOARD_PORT_ARGS.map(String::from)), "{args:?}");
-            let graphics = args.iter().position(|arg| arg.contains("apple-gfx") || arg.starts_with("pvg-fwd"));
+            let graphics =
+                args.iter().position(|arg| arg.contains("apple-gfx") || arg.starts_with("pvg-fwd"));
             assert_eq!(graphics, Some(args.len() - CLIPBOARD_PORT_ARGS.len() - 1));
             let other = Launch { kind: "other".into(), ..windows.clone() };
-            assert!(!qemu_args(&other).iter().any(|arg| arg.contains("virtio-serial") || arg.contains("clipboard")));
+            assert!(
+                !qemu_args(&other)
+                    .iter()
+                    .any(|arg| arg.contains("virtio-serial") || arg.contains("clipboard"))
+            );
         }
         let long_socket = PathBuf::from("/x".repeat(60));
         let windows = Launch { clipboard_socket: long_socket.clone(), ..launch() };

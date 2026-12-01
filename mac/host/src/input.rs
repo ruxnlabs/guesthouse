@@ -187,10 +187,9 @@ impl Input {
     pub fn scroll(&mut self, dx: f64, dy: f64, precise: bool, gesture: Gesture) -> Vec<Value> {
         let notches = self.scroll.add(dx, dy, precise, gesture);
         let mut events = Vec::new();
-        for (count, positive, negative) in [
-            (notches.up, "wheel-up", "wheel-down"),
-            (notches.left, "wheel-left", "wheel-right"),
-        ] {
+        for (count, positive, negative) in
+            [(notches.up, "wheel-up", "wheel-down"), (notches.left, "wheel-left", "wheel-right")]
+        {
             let name = if count > 0 { positive } else { negative };
             for _ in 0..count.unsigned_abs() {
                 events.push(button_event(name, true));

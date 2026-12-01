@@ -176,9 +176,13 @@ pub fn settle(machine: &Path, guest: Guest, pending: &Pending, said: &str, runni
             let _ = driver_version::record_reported(machine, &version);
             Last { action: pending.action, version, installed: true, code: None, still: None }
         }
-        Some(Outcome::Failed { code, still }) => {
-            Last { action: pending.action, version: pending.version.clone(), installed: false, code: Some(code), still }
-        }
+        Some(Outcome::Failed { code, still }) => Last {
+            action: pending.action,
+            version: pending.version.clone(),
+            installed: false,
+            code: Some(code),
+            still,
+        },
     };
     if running {
         // The stick stays attached while QEMU holds it; it goes once the machine is off.

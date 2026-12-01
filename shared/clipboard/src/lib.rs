@@ -8,9 +8,9 @@
 //! sharing on stay with each host, as they call the system.
 
 mod line_ends;
-mod texts;
 #[cfg(test)]
 mod tests;
+mod texts;
 
 pub use line_ends::{to_linux_line_ends, to_windows_line_ends};
 pub use texts::Texts;
