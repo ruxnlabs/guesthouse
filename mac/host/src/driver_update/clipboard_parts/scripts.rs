@@ -24,6 +24,10 @@ pub(super) const HELPER_PROGRAM: &str = r"Guesthouse\guesthouse-clipboard.exe";
 pub(super) const RUN_KEY: &str = r"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
 pub(super) const RUN_NAME: &str = "GuesthouseClipboard";
 
+/// The install script's exit code for a helper that is in but whose port a person's ordinary
+/// rights cannot open, which would leave the clipboard doing nothing.
+pub(super) const PORT_CLOSED_EXIT: u32 = 2;
+
 const FAILED: &str = "failed";
 
 /// The serial driver's entry: `pnputil` puts the stick's `vioser.inf` in, and the entry says `ok`
@@ -72,8 +76,10 @@ else { "$Result @FAILED@ 0xproblem$problem" }
 }
 
 /// The helper's entry: runs the helper's own install script from the stick, and says `ok` only
-/// when the program is in Program Files and named in the machine's Run key. The Run key starts it
-/// at sign-in, so when someone is signed in and it is not running for them, it says `sign-in`.
+/// when the program is in Program Files and named in the machine's Run key, and the script found
+/// the clipboard's port open to the people signed in (or no port yet to look at). The Run key
+/// starts it at sign-in, so when someone is signed in and it is not running for them, it says
+/// `sign-in`.
 pub fn helper_script() -> String {
     r#"# Guesthouse: installs the clipboard's helper from this disk, for the start-time task.
 param([string]$Drive)
@@ -82,6 +88,8 @@ $Install = '{0}:\@INSTALL@' -f $Drive
 if (-not $Drive -or -not (Test-Path $Install)) { "$Result @FAILED@ 0xnoscript"; exit 0 }
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Install | Out-Null
 $code = $LASTEXITCODE
+# In, but a person's helper could not open the port: not in, as far as the Mac is concerned.
+if ($code -eq @PORT_CLOSED@) { "$Result @FAILED@ 0xportclosed"; exit 0 }
 if ($code -ne 0) { "$Result @FAILED@ exit-$code"; exit 0 }
 # The install script's word is not taken alone: the program must be there and named to start.
 $program = Join-Path $env:ProgramFiles '@PROGRAM@'
@@ -98,6 +106,7 @@ if ($signedIn -and -not $running) { "$Result @OK@ @SIGN_IN@" } else { "$Result @
     .replace("@PROGRAM@", HELPER_PROGRAM)
     .replace("@RUN_KEY@", RUN_KEY)
     .replace("@RUN_NAME@", RUN_NAME)
+    .replace("@PORT_CLOSED@", &PORT_CLOSED_EXIT.to_string())
     .replace("@OK@", OK)
     .replace("@SIGN_IN@", SIGN_IN)
     .replace("@READY@", READY)

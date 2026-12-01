@@ -9,9 +9,10 @@
 //! guesthouse: virtio-serial ok 0.1.302          in the store, and the port's device runs it
 //! guesthouse: virtio-serial later 0.1.302       in the store; the device takes it at the next start
 //! guesthouse: virtio-serial failed 0xnostore
-//! guesthouse: clipboard-helper ok ready         in Program Files and named in the Run key
+//! guesthouse: clipboard-helper ok ready         in Program Files, named in the Run key, port open
 //! guesthouse: clipboard-helper ok sign-in       the same, but whoever is signed in must sign in again
 //! guesthouse: clipboard-helper failed exit-1
+//! guesthouse: clipboard-helper failed 0xportclosed  in, but the port is shut to a person's rights
 //! ```
 //!
 //! **When they go.** A machine that has not reported a part as in gets it carried along with any

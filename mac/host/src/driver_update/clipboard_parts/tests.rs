@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-use super::scripts::{HELPER_PROGRAM, RUN_KEY, RUN_NAME};
+use super::scripts::{HELPER_PROGRAM, PORT_CLOSED_EXIT, RUN_KEY, RUN_NAME};
 use super::*;
 use crate::install::windows::{CLIPBOARD_INSTALL_FILE, clipboard_helper_files};
 
@@ -120,7 +120,8 @@ fn every_line_the_helpers_entry_can_say_is_one_the_mac_reads() {
     assert!(script.contains(&format!(r"$Install = '{{0}}:\{CLIPBOARD_INSTALL_FILE}' -f $Drive")));
     assert!(!has_placeholder(&script));
     let said = results(&script, &[("$Result", "guesthouse: clipboard-helper"), ("$code", "1")]);
-    assert_eq!(said.len(), 6, "{said:?}");
+    assert_eq!(said.len(), 7, "{said:?}");
+    assert!(said.contains(&"guesthouse: clipboard-helper failed 0xportclosed".to_owned()));
     for line in said {
         assert!(parse(&line).helper.is_some(), "{line} is read");
     }
@@ -134,6 +135,25 @@ fn the_helpers_entry_checks_what_the_install_script_itself_does() {
     assert_eq!(HELPER_PROGRAM, r"Guesthouse\guesthouse-clipboard.exe");
     assert!(install.contains(&format!("$runKey = '{RUN_KEY}'")));
     assert!(install.contains(&format!("-Name {RUN_NAME} -Value ('\"{{0}}\"' -f $program)")));
+    assert!(install.contains(&format!("exit {PORT_CLOSED_EXIT}")));
+    assert!(helper_script().contains(&format!("$code -eq {PORT_CLOSED_EXIT}")));
+}
+
+#[test]
+fn the_install_script_opens_the_port_the_machine_has_to_the_people_signed_in_only() {
+    let install = clipboard_helper_files()[1].1;
+    let helper = clipboard_helper_files()[0].1;
+    let port = format!(r"\\.\Global\{}", crate::launch::CLIPBOARD_PORT);
+    assert!(install.contains(&format!("$port = '{port}'")), "the port the helper opens");
+    assert!(helper.contains(&format!("PortPath = @\"{port}\"")), "the helper opens the same port");
+    // virtio-win's serial ports' device setup class (GUID_DEVCLASS_PORT_DEVICE in its source).
+    assert!(install.contains("[Guid]'6FDE7547-1B65-48ae-B628-80BE62016026'"));
+    // SYSTEM and administrators as the driver had them, read and write for INTERACTIVE, and no
+    // one else: not everyone, anonymous or the network.
+    assert!(install.contains("$portSecurity = 'D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)'"));
+    assert!(install.contains("$interactive = 'S-1-5-4'"));
+    // A port made before the change is made again, so the person need not restart Windows for it.
+    assert!(install.contains("pnputil.exe /restart-device"));
 }
 
 #[test]
