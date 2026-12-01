@@ -60,3 +60,12 @@ nonisolated enum ScreenPrefs {
         defaults.object(forKey: sharpKey(machine)) as? Bool ?? true
     }
 }
+
+/// Whether a window's size changed by more than a few points between two frames.
+nonisolated enum WindowJump {
+    static let threshold: CGFloat = 4
+
+    static func isJump(from old: CGRect, to new: CGRect) -> Bool {
+        abs(new.width - old.width) > threshold || abs(new.height - old.height) > threshold
+    }
+}

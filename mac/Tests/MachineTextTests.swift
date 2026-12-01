@@ -580,3 +580,17 @@ struct EmptyScreenTests {
         #expect(empty("running", refused: "Four programs", seconds: 99) == .init(message: "Four programs", action: nil))
     }
 }
+
+struct WindowJumpTests {
+    @Test func smallChangesAreNotJumps() {
+        let old = CGRect(x: 100, y: 100, width: 1280, height: 760)
+        #expect(!WindowJump.isJump(from: old, to: old))
+        #expect(!WindowJump.isJump(from: old, to: CGRect(x: 0, y: 0, width: 1282, height: 758)))
+    }
+
+    @Test func aBigChangeInEitherWayIsAJump() {
+        let old = CGRect(x: 1606, y: 100, width: 2224, height: 1383)
+        #expect(WindowJump.isJump(from: old, to: CGRect(x: 0, y: 100, width: 3830, height: 1388)))
+        #expect(WindowJump.isJump(from: old, to: CGRect(x: 1606, y: 100, width: 2224, height: 1300)))
+    }
+}

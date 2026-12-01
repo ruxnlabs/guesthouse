@@ -18,6 +18,9 @@ final class ScreenView: NSView {
     private let session: ScreenSession
     private var displayLink: CADisplayLink?
     private var windowObservers: [NSObjectProtocol] = []
+    /// Logs a window size change that nobody dragged (see ScreenWindowWatch).
+    private var watch: ScreenWindowWatch?
+    private var lastPictureSize: (width: Int, height: Int)?
     private let presenterID = UUID()
 
     private var pointerInside = false
@@ -95,6 +98,8 @@ final class ScreenView: NSView {
         displayLink = nil
         windowObservers.forEach(NotificationCenter.default.removeObserver)
         windowObservers = []
+        watch?.stop()
+        watch = nil
         guard let window else {
             pointerInside = false
             liveResizing = false
@@ -103,7 +108,13 @@ final class ScreenView: NSView {
             return
         }
         configureDisplayLink()
+        watch = ScreenWindowWatch(window: window) { [weak self] in
+            guard let self else { return "gone" }
+            let picture = self.session.pictureSize.map { "\($0.width)x\($0.height)" } ?? "none"
+            return "captured \(self.session.captured), pointer taken \(self.session.pointerTaken), picture \(picture), state \(self.session.state)"
+        }
         observe(window, NSWindow.didBecomeKeyNotification) { view in
+            view.watch?.note("window became key")
             // What was copied on the Mac meanwhile is the guest's to paste as soon as the person is here.
             view.session.shareClipboard()
             if let window = view.window {
@@ -113,6 +124,7 @@ final class ScreenView: NSView {
             view.updateCursor()
         }
         observe(window, NSWindow.didResignKeyNotification) { view in
+            view.watch?.note("window resigned key")
             view.releaseKeyboard()
             view.updateCursor()
         }
@@ -194,6 +206,10 @@ final class ScreenView: NSView {
 
     @objc private func refresh(_ link: CADisplayLink) {
         session.refresh()
+        if session.pictureSize?.width != lastPictureSize?.width || session.pictureSize?.height != lastPictureSize?.height {
+            lastPictureSize = session.pictureSize
+            watch?.note("picture size \(lastPictureSize.map { "\($0.width)x\($0.height)" } ?? "none")")
+        }
         if session.state == .showing && pointerInside && !hostCursorHidden {
             updateCursor()
         }
@@ -209,6 +225,8 @@ final class ScreenView: NSView {
         displayLink = nil
         windowObservers.forEach(NotificationCenter.default.removeObserver)
         windowObservers = []
+        watch?.stop()
+        watch = nil
         restoreHostCursorIfHidden()
         session.removePresenter(presenterID, isWindow: true)
     }
@@ -220,6 +238,7 @@ final class ScreenView: NSView {
     private func captureKeyboard() {
         guard session.input != nil, !session.captured else { return }
         session.captured = true
+        watch?.note("keyboard captured")
         window?.makeFirstResponder(self)
     }
 
@@ -228,6 +247,7 @@ final class ScreenView: NSView {
         givePointerBack()
         guard session.captured else { return }
         session.captured = false
+        watch?.note("keyboard released")
         session.input?.releaseAll()
         if !resigning, window?.firstResponder === self {
             window?.makeFirstResponder(nil)
@@ -382,6 +402,7 @@ final class ScreenView: NSView {
     override func otherMouseDragged(with event: NSEvent) { movePointer(event) }
 
     override func mouseDown(with event: NSEvent) {
+        watch?.note("click \(event.clickCount) at \(Int(event.locationInWindow.x)),\(Int(event.locationInWindow.y)), \(session.captured ? "to the guest" : "captures")")
         // The click that captures is the Mac's, not the guest's.
         if !session.captured {
             captureKeyboard()
