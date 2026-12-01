@@ -140,15 +140,19 @@ static NTSTATUS check_over_buffer(struct pvg_task *task, const struct pvg_object
 #define BGRA8_SRGB	81
 #define RGBA8_UNORM	70
 #define RGBA8_SRGB	71
+#define RGB10A2_UNORM	90
+#define RGB10A2_UINT	91
+#define BGR10A2_UNORM	94
 
 BOOLEAN pvg_surface_texture_fits(const UCHAR *tail, ULONG surface_width)
 {
 	ULONG format = get16(tail + SURFACE_DESCRIPTOR + DESC_FORMAT);
 	ULONG width = get32(tail + SURFACE_DESCRIPTOR + DESC_WIDTH);
 
-	// Four bytes a pixel, as the surface: BGRA8, or RGBA8 shared between
-	// programs that read it so (helper scene surface-rgba).
-	if (format == BGRA8_UNORM || format == BGRA8_SRGB || format == RGBA8_UNORM || format == RGBA8_SRGB)
+	// Four bytes a pixel, as the surface: BGRA8, or RGBA8 / RGB10A2 shared
+	// between programs that read it so (helper scene surface-rgba).
+	if (format == BGRA8_UNORM || format == BGRA8_SRGB || format == RGBA8_UNORM || format == RGBA8_SRGB ||
+	    format == RGB10A2_UNORM || format == RGB10A2_UINT || format == BGR10A2_UNORM)
 		return width && RUXNWDDM_SURFACE_WIDTH(width) == surface_width;
 	if (bytes_per_pixel(format) != 1 || !width)
 		return FALSE;

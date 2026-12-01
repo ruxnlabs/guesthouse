@@ -171,6 +171,7 @@ pub struct LinuxRm {
     client: Handle,
     sizes: &'static HostBranch,
     doorbell: *mut u8,
+    cpu_maps: Vec<(*mut u8, usize)>,
     /// Opened when the first frame buffer is exported, as a guest with no viewer never needs it.
     render_node: Option<File>,
 }
@@ -208,6 +209,7 @@ impl LinuxRm {
             client: 0,
             sizes,
             doorbell: ptr::null_mut(),
+            cpu_maps: Vec::new(),
             render_node: None,
         };
         rm.register(&rm.gpu_file)?;
@@ -218,6 +220,37 @@ impl LinuxRm {
     fn register(&self, file: &File) -> Result<(), RmError> {
         let mut request = self.control_file.as_raw_fd().to_le_bytes();
         ioctl(file, ESCAPE_REGISTER_FD, &mut request)
+    }
+
+    fn map_cpu_region(
+        &self,
+        subdevice: Handle,
+        memory: Handle,
+        size: usize,
+        what: &str,
+    ) -> Result<*mut u8, RmError> {
+        let sizes = self.sizes;
+        let path = self.gpu_path.as_str();
+        let file = OpenOptions::new().read(true).write(true).open(path);
+        let file = file.map_err(|error| system(path, error))?;
+        self.register(&file)?;
+        let mut request = vec![0; sizes.map_memory_request];
+        put32(&mut request, 0, self.client);
+        put32(&mut request, 4, subdevice);
+        put32(&mut request, 8, memory);
+        put64(&mut request, 24, size as u64);
+        put32(&mut request, sizes.map_memory_request_fd, file.as_raw_fd() as u32);
+        ioctl(&self.control_file, ESCAPE_MAP_MEMORY, &mut request)?;
+        let status = get32(&request, sizes.map_memory_request_status);
+        RmError::check(|| format!("{what} map"), status)?;
+        let protection = libc::PROT_READ | libc::PROT_WRITE;
+        // SAFETY: the kernel picks the address, and the mapping stays until Drop or process end.
+        let page =
+            unsafe { libc::mmap(ptr::null_mut(), size, protection, libc::MAP_SHARED, file.as_raw_fd(), 0) };
+        if page == libc::MAP_FAILED {
+            return Err(system(&format!("{what} mmap"), io::Error::last_os_error()));
+        }
+        Ok(page.cast())
     }
 
     fn alloc_host_pages_flags(
@@ -387,30 +420,14 @@ impl Rm for LinuxRm {
     }
 
     fn map_doorbell(&mut self, subdevice: Handle, usermode: Handle) -> Result<(), RmError> {
-        let sizes = self.sizes;
-        let path = self.gpu_path.as_str();
-        let file = OpenOptions::new().read(true).write(true).open(path);
-        let file = file.map_err(|error| system(path, error))?;
-        self.register(&file)?;
-        let mut request = vec![0; sizes.map_memory_request];
-        put32(&mut request, 0, self.client);
-        put32(&mut request, 4, subdevice);
-        put32(&mut request, 8, usermode);
-        put64(&mut request, 24, DOORBELL_MAP_SIZE as u64);
-        put32(&mut request, sizes.map_memory_request_fd, file.as_raw_fd() as u32);
-        ioctl(&self.control_file, ESCAPE_MAP_MEMORY, &mut request)?;
-        let status = get32(&request, sizes.map_memory_request_status);
-        RmError::check(|| "doorbell map".to_owned(), status)?;
-        let protection = libc::PROT_READ | libc::PROT_WRITE;
-        // SAFETY: the kernel picks the address, and the mapping stays until the process ends.
-        let page = unsafe {
-            libc::mmap(ptr::null_mut(), DOORBELL_MAP_SIZE, protection, libc::MAP_SHARED, file.as_raw_fd(), 0)
-        };
-        if page == libc::MAP_FAILED {
-            return Err(system("doorbell mmap", io::Error::last_os_error()));
-        }
-        self.doorbell = page.cast();
+        self.doorbell = self.map_cpu_region(subdevice, usermode, DOORBELL_MAP_SIZE, "doorbell")?;
         Ok(())
+    }
+
+    fn map_memory(&mut self, subdevice: Handle, memory: Handle, size: usize) -> Result<*mut u8, RmError> {
+        let ptr = self.map_cpu_region(subdevice, memory, size, "memory")?;
+        self.cpu_maps.push((ptr, size));
+        Ok(ptr)
     }
 
     fn ring_doorbell(&mut self, token: u32) {
@@ -455,6 +472,10 @@ impl Rm for LinuxRm {
 
 impl Drop for LinuxRm {
     fn drop(&mut self) {
+        for (ptr, size) in self.cpu_maps.drain(..) {
+            // SAFETY: each entry came from `map_memory` and lives until `LinuxRm` drops.
+            unsafe { libc::munmap(ptr.cast::<c_void>(), size) };
+        }
         if !self.doorbell.is_null() {
             // SAFETY: this is the mapping made in `map_doorbell`, and nothing can ring it now.
             unsafe { libc::munmap(self.doorbell.cast::<c_void>(), DOORBELL_MAP_SIZE) };

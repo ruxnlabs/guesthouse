@@ -99,6 +99,8 @@ void umd_inner_wait(UMD_DEVICE *dev);
 HRESULT umd_inner_make(ID3D11Device1 **device, ID3D11DeviceContext1 **context);
 // umd_blt.c
 void umd_blt_copy(UMD_DEVICE *dev, UMD_RESOURCE *src);
+HRESULT umd_blt_resources(UMD_DEVICE *dev, UMD_RESOURCE *src, UINT src_sub, const RECT *src_rect,
+			  UMD_RESOURCE *dst, UINT dst_sub, const RECT *dst_rect, BOOL resolve);
 void umd_blt_destroy(UMD_DEVICE *dev);
 
 // umd_state.c

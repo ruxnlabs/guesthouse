@@ -9,7 +9,8 @@ use super::{
     STATUS_NOT_SUPPORTED, STATUS_OK,
 };
 use crate::channel::{
-    CHANNEL_PARAM_CONTROL_MEMORY, CHANNEL_PARAM_ENGINE, CHANNEL_PARAM_RING, CHANNEL_PARAM_RING_ENTRIES,
+    CHANNEL_PARAM_BUFFER, CHANNEL_PARAM_CONTROL_MEMORY, CHANNEL_PARAM_CONTROL_OFFSET, CHANNEL_PARAM_ENGINE,
+    CHANNEL_PARAM_RING, CHANNEL_PARAM_RING_ENTRIES,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -50,6 +51,7 @@ pub enum Call {
     UnmapDma { range: Handle, memory: Handle, address: u64, length: u64 },
     ExportDmabuf { memory: Handle, size: u64 },
     MapDoorbell,
+    MapMemory { memory: Handle, size: usize },
     Doorbell { token: u32 },
 }
 
@@ -87,6 +89,7 @@ pub struct FakeRm {
     mappings: BTreeMap<(Handle, u64), u64>,
     mapped: Mapped,
     host_pages: HashMap<Handle, u64>,
+    cpu_maps: HashMap<Handle, crate::channel::Area>,
     next_token: u32,
     /// What the RM has, and which device file this client opened.
     pub gpus: Vec<FakeGpu>,
@@ -121,6 +124,7 @@ impl FakeRm {
             mappings: BTreeMap::new(),
             mapped: Mapped::new(),
             host_pages: HashMap::new(),
+            cpu_maps: HashMap::new(),
             next_token: 0x100,
             gpus: vec![FakeGpu::only()],
             opened_minor: 0,
@@ -247,15 +251,29 @@ impl FakeRm {
         let Some(params) = found else { return };
         let word = |at: usize| u32::from_le_bytes(params[at..at + 4].try_into().expect("four bytes"));
         let ring = u64::from_le_bytes(params[CHANNEL_PARAM_RING..][..8].try_into().expect("eight bytes"));
-        let memory = word(CHANNEL_PARAM_CONTROL_MEMORY);
+        let area_memory = word(CHANNEL_PARAM_BUFFER);
+        let control_memory = word(CHANNEL_PARAM_CONTROL_MEMORY);
+        let control_offset =
+            u64::from_le_bytes(params[CHANNEL_PARAM_CONTROL_OFFSET..][..8].try_into().expect("eight bytes"));
         let ring_entries = word(CHANNEL_PARAM_RING_ENTRIES);
-        let is_ours = |(_, (mapped, _)): &(&u64, &(Handle, u64))| *mapped == memory;
+        let is_ours = |(_, (mapped, _)): &(&u64, &(Handle, u64))| *mapped == area_memory;
         let gpu_address = self.mapped.iter().find(is_ours).map(|(address, _)| *address);
+        let control_base = self
+            .host_pages
+            .get(&control_memory)
+            .copied()
+            .or_else(|| self.cpu_maps.get(&control_memory).map(crate::channel::Area::host_address));
         if word(CHANNEL_PARAM_ENGINE) == ENGINE_COPY_0
             && gpu_address == Some(ring)
-            && let Some(&host_address) = self.host_pages.get(&memory)
+            && let Some(&host_address) = self.host_pages.get(&area_memory)
+            && let Some(control_base) = control_base
         {
-            let area = ChannelArea { host_address, gpu_address: ring, ring_entries };
+            let area = ChannelArea {
+                host_address,
+                control_address: control_base + control_offset,
+                gpu_address: ring,
+                ring_entries,
+            };
             self.engine.channels.insert(token, area);
         }
     }
@@ -399,6 +417,14 @@ impl Rm for FakeRm {
     fn map_doorbell(&mut self, _subdevice: Handle, _usermode: Handle) -> Result<(), RmError> {
         self.calls.push(Call::MapDoorbell);
         Ok(())
+    }
+
+    fn map_memory(&mut self, _subdevice: Handle, memory: Handle, size: usize) -> Result<*mut u8, RmError> {
+        let area = crate::channel::Area::new(size).map_err(|error| RmError::System(error.to_string()))?;
+        let ptr = area.host_address() as *mut u8;
+        self.cpu_maps.insert(memory, area);
+        self.calls.push(Call::MapMemory { memory, size });
+        Ok(ptr)
     }
 
     fn ring_doorbell(&mut self, token: u32) {
