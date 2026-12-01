@@ -49,9 +49,10 @@
 //! (`make-package.sh` with Debian's cloud image as its build VM): its Mesa is built against
 //! Debian's libraries and its `install.sh` takes Debian 13 alone. It is served from a project of
 //! its own, `files.ruxn.com/p/guesthouse-linux-driver-debian/`, as its files have the same names
-//! as Ubuntu's, under a manifest of the same name, which the guest reads by that name. Nothing
-//! publishes it yet; until something does, the driver step says the download failed and offers to
-//! open Debian without it, and `GUESTHOUSE_DRIVER_DIR` names a folder made by hand.
+//! as Ubuntu's, under a manifest of the same name, which the guest reads by that name. The same
+//! workflow, `linux-package.yml`, builds it in a Debian 13 container and publishes it there. When
+//! it isn't up, the driver step says the download failed and offers to open Debian without it, and
+//! `GUESTHOUSE_DRIVER_DIR` names a folder made by hand.
 
 use super::fetch::{self, FetchError, Outcome, Request, Transport};
 use serde::Deserialize;
@@ -64,7 +65,8 @@ pub const LINUX_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-linux-driv
 /// Where it would serve the Fedora guest's package (RPMs): a project of its own, published by
 /// nothing yet.
 pub const LINUX_FEDORA_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-linux-driver-fedora/";
-/// Where it would serve the Debian guest's package: a project of its own, published by nothing yet.
+/// Where it serves the Debian guest's package: a project of its own, published by
+/// `.github/workflows/linux-package.yml`.
 pub const LINUX_DEBIAN_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-linux-driver-debian/";
 /// Where it serves the Windows driver's package: a project of its own, published by
 /// `.github/workflows/windows-pvg.yml`.
