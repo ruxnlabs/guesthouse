@@ -79,6 +79,8 @@ jobs:
             'Components: main' 'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' \
             > /etc/apt/sources.list.d/trixie-backports.sources
       - name: Install what the build needs
+        # A package mirror that stops answering would otherwise hold the job for its 90 minutes.
+        timeout-minutes: 20
         env:
           PVG_HEADERS: ${{ matrix.headers }}
         run: sh guest/drivers/linux-pvg/package/vm-packages.sh
