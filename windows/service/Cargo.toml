@@ -30,19 +30,23 @@ serde_json = "1"
 # Ending a machine left from an earlier run, and the cards a machine can be given.
 guesthouse-hcs.workspace = true
 
-# The service manager, the pipe and its security, and the store's folder.
+# The service manager, the pipe and its security, the store's folder, and the console's certificate.
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.61"
 features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    # The certificate a machine's console is served with, and its key.
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Pipes",
     # The profile list, to know whether this PC has one user.
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_Services",
+    # This PC's DNS name, which the console's certificate is made out to, and the time it starts.
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ]
 

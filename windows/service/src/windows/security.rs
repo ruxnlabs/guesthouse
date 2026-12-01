@@ -24,6 +24,8 @@ pub const SYSTEM: &str = "S-1-5-18";
 pub const ADMINISTRATORS: &str = "S-1-5-32-544";
 /// TrustedInstaller's, which owns Windows' own folders.
 pub const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+/// `NT VIRTUAL MACHINE\Virtual Machines`, the group every machine's worker process is in.
+pub const VIRTUAL_MACHINES: &str = "S-1-5-83-0";
 
 /// `text` as Windows takes a string: UTF-16, ending in a zero.
 pub fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
