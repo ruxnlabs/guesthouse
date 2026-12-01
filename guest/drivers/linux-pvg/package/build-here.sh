@@ -97,10 +97,18 @@ if [ -n "$pvg_rpm_release" ]; then
 	# scriptlet adds the sources to DKMS and builds the module for every
 	# kernel-devel there is, which a failure of is only a message there, so
 	# the module is looked for.
+	# A container has kernel-devel's tree in /usr/src/kernels but no kernel
+	# in /lib/modules, where the scriptlet and DKMS look for the build link
+	# that the kernel's own package makes.
+	if [ ! -e "/lib/modules/$kernel/build" ]; then
+		$sudo mkdir -p "/lib/modules/$kernel"
+		$sudo ln -s "/usr/src/kernels/$kernel" "/lib/modules/$kernel/build"
+	fi
 	$sudo dnf -q -y install "$HOME/pkg-out/pvg-dkms-$version-$pvg_rpm_release.noarch.rpm"
 	dkms status -m pvg -v "$version" -k "$kernel" | grep -q installed ||
 		{ cat "/var/lib/dkms/pvg/$version/build/make.log" >&2; exit 1; }
-	modinfo -k "$kernel" -F vermagic pvg
+	modinfo -F vermagic "/lib/modules/$kernel"/extra/pvg.ko* "/lib/modules/$kernel"/updates/dkms/pvg.ko* 2>/dev/null ||
+		{ echo "build-here: the module is not installed for $kernel" >&2; exit 1; }
 	$sudo dnf -q -y remove pvg-dkms
 else
 	$sudo dpkg -i "$HOME/pkg-out/pvg-dkms_${version}_all.deb"
