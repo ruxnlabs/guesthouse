@@ -236,9 +236,9 @@ jobs:
           version=$(jq -r .version "$manifest")
           printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
           mapfile -t names < <(jq -r '.files[].name' "$manifest")
-          [ "${#names[@]}" -eq 19 ]
+          [ "${#names[@]}" -eq 21 ]
           for name in "${names[@]}"; do
-            printf '%s\n' "$name" | grep -Eq "^guesthouse-windows-driver-$version-(install\.ps1|ruxn-driver\.cer|ruxnwddm\.sys|ruxnwddm-full\.inf|ruxnwddm-full\.cat|ruxnumd\.dll|winemetal\.dll|ruxndxgi\.dll|ruxnd3d11\.dll|ruxnvk\.dll|ruxnvk_icd\.json|ruxngl\.dll|ruxnumd32\.dll|winemetal32\.dll|ruxndxgi32\.dll|ruxnd3d11_32\.dll|ruxnvk32\.dll|ruxnvk32_icd\.json|ruxngl32\.dll)\$"
+            printf '%s\n' "$name" | grep -Eq "^guesthouse-windows-driver-$version-(install\.ps1|ruxn-driver\.cer|ruxnwddm\.sys|ruxnwddm-full\.inf|ruxnwddm-full\.cat|ruxnumd\.dll|winemetal\.dll|ruxndxgi\.dll|ruxnd3d11\.dll|ruxnd3d12\.dll|ruxnvk\.dll|ruxnvk_icd\.json|ruxngl\.dll|ruxnumd32\.dll|winemetal32\.dll|ruxndxgi32\.dll|ruxnd3d11_32\.dll|ruxnd3d12_32\.dll|ruxnvk32\.dll|ruxnvk32_icd\.json|ruxngl32\.dll)\$"
             sha256sum -c "$name.sha256"
             [ "$(sha256sum "$name" | cut -d ' ' -f 1)" = "$(jq -r --arg name "$name" '.files[] | select(.name == $name) | .sha256' "$manifest")" ]
           done
