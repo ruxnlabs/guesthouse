@@ -55,6 +55,13 @@ struct LaunchdJobTests {
         #expect(AgentRecovery.decide(job: .spawnFailed, registrationsDone: AgentRecovery.registrationsAllowed) == .giveUp)
     }
 
+    @Test func theSeparateUnregisterIsReadFromWhatItPrinted() {
+        #expect(LaunchdJob.unregisterWorked("agent: unregistered\n"))
+        #expect(!LaunchdJob.unregisterWorked("agent: not unregistered: Operation not permitted\n"))
+        #expect(!LaunchdJob.unregisterWorked(""))
+        #expect(!LaunchdJob.unregisterWorked(nil))
+    }
+
     @Test func theMessageSaysWhatToTry() {
         let text = Problem.agentWontStart.message
         #expect(text.contains("Open Guesthouse again"))

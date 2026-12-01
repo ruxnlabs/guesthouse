@@ -7,11 +7,14 @@ nonisolated enum LaunchdJob: Equatable {
     case none
     /// The job is running.
     case running
-    /// launchd tried to start the job and could not: `job state = spawn failed`. Seen on
-    /// 2026-11-30 after a build signed with one certificate of the team was replaced by a build
-    /// signed with another: launchd took the registration and then answered EX_CONFIG (78) to
-    /// every start, every ten seconds, until the agent was unregistered and registered again.
-    case spawnFailed
+    /// launchd tried to start the job and could not: `job state = spawn failed`, last exit
+    /// reason `OS_REASON_CODESIGNING`, exit code EX_CONFIG (78), on every start. Seen on
+    /// 2026-11-30 when a build signed with one kind of certificate replaced a build signed with
+    /// the other (Apple Development and Developer ID): launchd kept the old job's launch
+    /// constraint (signing identifier, validation category, team identifier) and the new
+    /// executable did not meet it. Two builds signed alike do not do this. Unregistering from
+    /// inside the app did not clear it; unregistering from a separate process did.
+        case spawnFailed
     /// A job that is there and is neither running nor failing to start (waiting for a
     /// connection, say). It is left alone: it may have machines.
     case other
@@ -49,5 +52,14 @@ nonisolated enum AgentRecovery: Equatable {
         case .none, .spawnFailed:
             return registrationsDone < registrationsAllowed ? .registerAgain : .giveUp
         }
+    }
+}
+
+nonisolated extension LaunchdJob {
+    /// Whether what `--unregister-agent` printed says the agent was taken out of launchd; nil
+    /// (the process did not end well) and any other line say it was not.
+    static func unregisterWorked(_ printed: String?) -> Bool {
+        guard let printed else { return false }
+        return printed.split(whereSeparator: \.isNewline).contains { $0.trimmingCharacters(in: .whitespaces) == "agent: unregistered" }
     }
 }
