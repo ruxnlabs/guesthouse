@@ -22,7 +22,9 @@ PVG_PROTOCOLS_SHA256=4460c20cfcf68b994a5ee206ed15fc19ad312f16c96075186e83b0e3f4a
 
 # The packages in the folder, by their names in it, install.sh first: the
 # .deb files, or with pvg_rpm_release set (Fedora's, "1.fc45") the .rpm files.
-pvg_rpm_release=
+# A build sets it from the system it runs on; a job that only handles a built
+# package (the workflow's publish job) gives it as PVG_RPM_RELEASE.
+pvg_rpm_release=${PVG_RPM_RELEASE:-}
 pvg_package_files() {
 	if [ -n "$pvg_rpm_release" ]; then
 		r=$1-$pvg_rpm_release

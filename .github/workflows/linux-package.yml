@@ -115,8 +115,11 @@ jobs:
           - system: fedora
             artifact: linux-driver-package-fedora
             project: guesthouse-linux-driver-fedora
+            # Fedora's files are .rpm, named with this release: lib.sh lists them when it is given.
+            rpm_release: 1.fc45
     env:
       PROJECT: ${{ matrix.project }}
+      PVG_RPM_RELEASE: ${{ matrix.rpm_release }}
     permissions:
       contents: read
       id-token: write
@@ -136,8 +139,10 @@ jobs:
           [ "$version" = "$(cat guest/drivers/linux-pvg/package/version.txt)" ]
           printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
           for f in $(pvg_package_files "$version"); do
+            # A file the list names and the package doesn't have is a wrong list, not an empty match.
+            [ -f "package/$f" ]
             want=$(jq -r --arg f "$f" '.files[] | select(.as == $f) | .sha256' "package/$pvg_manifest_name")
-            [ "$want" = "$(pvg_sha256 "package/$f")" ]
+            [ -n "$want" ] && [ "$want" = "$(pvg_sha256 "package/$f")" ]
           done
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Make the manifest from what's up
