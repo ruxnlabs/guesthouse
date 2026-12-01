@@ -16,8 +16,10 @@
 //! process there it fails as QEMU does. `-device help` lists `pvg-fwd`, and `-audiodev help` lists
 //! no backend that plays.
 //!
-//! It writes the arguments it was given, one a line, to `fake-qemu.args` in its folder, and a line
-//! for every `system_powerdown` to `fake-qemu.presses`.
+//! It writes the arguments it was given, one a line, to `fake-qemu.args` in its folder, a line
+//! for every `system_powerdown` to `fake-qemu.presses`, and one for every `send-key` to
+//! `fake-qemu.keys`. `query-blockstats` has the installer disc `cd` as a Windows disc's: its boot
+//! loader read (a few MB) until a key answers its prompt, then Windows PE (hundreds of MB).
 #![allow(clippy::disallowed_methods)] // a stand-in for trying the agent, reading its own sockets
 
 #[path = "../fake_parent/mod.rs"]
@@ -42,6 +44,8 @@ struct Quirks {
 
 /// How many times `system_powerdown` has been asked, over all connections.
 static PRESSES: AtomicUsize = AtomicUsize::new(0);
+/// How many keys have been sent, over all connections.
+static KEYS: AtomicUsize = AtomicUsize::new(0);
 
 pub fn main() {
     fake_parent::end_with_parent();
@@ -116,15 +120,19 @@ fn answer(stream: UnixStream, quirks: Quirks) {
     };
     let _ = writeln!(output, "{GREETING}");
     for line in BufReader::new(stream).lines().map_while(Result::ok) {
-        let _ = output.write_all(OK.as_bytes());
+        if line.contains("query-blockstats") {
+            let _ = writeln!(output, "{}", block_stats());
+        } else {
+            let _ = output.write_all(OK.as_bytes());
+        }
+        if line.contains("send-key") {
+            KEYS.fetch_add(1, Ordering::SeqCst);
+            append_line("fake-qemu.keys", "send-key");
+        }
         let press = line.contains("system_powerdown").then(|| PRESSES.fetch_add(1, Ordering::SeqCst));
         if press.is_some() {
             // One line a press, for a test to count.
-            if let Ok(mut file) =
-                std::fs::OpenOptions::new().create(true).append(true).open("fake-qemu.presses")
-            {
-                let _ = writeln!(file, "system_powerdown");
-            }
+            append_line("fake-qemu.presses", "system_powerdown");
         }
         let ignored = quirks.stubborn || (quirks.first_press_ignored && press == Some(0));
         if press.is_some() && !ignored {
@@ -135,4 +143,20 @@ fn answer(stream: UnixStream, quirks: Quirks) {
             exit(0);
         }
     }
+}
+
+/// One line at the end of the file `name` in the stand-in's folder, for a test to count.
+fn append_line(name: &str, line: &str) {
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(name) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// The drives' counts: the installer disc read up to its boot loader until a key has been sent,
+/// and Windows PE after.
+fn block_stats() -> String {
+    let read: u64 = if KEYS.load(Ordering::SeqCst) == 0 { 1_500_000 } else { 642_000_000 };
+    format!(
+        r#"{{"return": [{{"device": "hd", "stats": {{"rd_bytes": 0, "wr_bytes": 0}}}}, {{"device": "cd", "stats": {{"rd_bytes": {read}, "wr_bytes": 0}}}}]}}"#
+    )
 }

@@ -12,6 +12,14 @@
 //! With the graphics device's ROM the disc shows its prompt on the screen only, and the serial
 //! log has just the firmware's own line for starting the disc. So that line starts the key too,
 //! for a few seconds: the countdown's length, and not so long that a key reaches Setup's pages.
+//!
+//! The firmware the app ships (QEMU's own build for ARM) logs its errors only, so it has no line
+//! for starting the disc either: its log goes from the firmware's start straight to the time-out.
+//! With no line to go by, the key is pressed from the machine's start until the disc is read past
+//! its boot loader, which is Windows PE loading because the prompt was answered, and not after
+//! the disc has timed out. The reads come from QEMU's own count for the disc, and Windows PE is
+//! hundreds of MiB, read in about a second, where the loader is a few: the key stops well before
+//! Setup shows anything.
 
 use super::RealSteps;
 use crate::install::runner::StepError;
@@ -39,14 +47,18 @@ const STARTS_STANDS_MS: u64 = 6_000;
 const SECOND_PROMPT_MS: u64 = 8_000;
 /// How long the firmware gets to show the first prompt, from the machine's start.
 const FIRST_PROMPT_MS: u64 = 90_000;
+/// The bytes read from the disc once Windows PE is loading: more than its boot loader and boot
+/// data (about 2 MB before the key), far less than Windows PE (over 600 MB a second after it).
+const DISC_BOOTED_BYTES: u64 = 64 << 20;
 
 /// The disk is called quiet when it has written nothing for this long.
 pub(super) const QUIET_AFTER_MS: u64 = 5 * 60_000;
 
 impl RealSteps<'_> {
     /// Presses the key while the firmware's prompt stands, for each prompt it shows, and stops when
-    /// the installer is running (it has said something on the serial port), when no prompt comes,
-    /// or when the firmware has nothing to boot, which is said as an error and not waited out.
+    /// the installer is running (it has said something on the serial port, or the disc is read past
+    /// its boot loader), when no prompt comes, or when the firmware has nothing to boot, which is
+    /// said as an error and not waited out.
     pub(super) fn pass_boot_prompt(&mut self) -> Result<(), StepError> {
         let id = self.setup.id.clone();
         let began = self.control.now_ms();
@@ -65,6 +77,10 @@ impl RealSteps<'_> {
                     "The installer disc did not start: the firmware found nothing to boot from. Try again.",
                 ));
             }
+            let read = self.control.disc_read(&id);
+            if read.is_some_and(|bytes| bytes >= DISC_BOOTED_BYTES) {
+                return Ok(());
+            }
             let shown = serial.matches(PROMPT).count() + serial.matches(FIRMWARE_STARTS).count();
             if shown > prompts {
                 prompts = shown;
@@ -73,7 +89,14 @@ impl RealSteps<'_> {
             let (last, rest) = last_prompt(&serial);
             let timed_out = rest.is_some_and(|rest| rest.contains(TIMED_OUT));
             let stands = if last == Some(PROMPT) { PROMPT_STANDS_MS } else { STARTS_STANDS_MS };
-            if prompts > 0 && !timed_out && now - since < stands {
+            let answering = prompts > 0 && !timed_out && now - since < stands;
+            // No line from the firmware yet: pressed for as long as the disc's reads can be counted
+            // and it has neither booted nor timed out.
+            let unseen = prompts == 0
+                && read.is_some()
+                && !serial.contains(TIMED_OUT)
+                && now - began < FIRST_PROMPT_MS;
+            if answering || unseen {
                 self.control.press_key(&id, KEY).map_err(StepError::new)?;
                 self.control.sleep_ms(KEY_EVERY_MS);
                 continue;

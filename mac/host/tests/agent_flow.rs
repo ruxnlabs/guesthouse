@@ -256,6 +256,29 @@ fn a_guest_that_stops_on_the_first_press_gets_no_second_one() {
 }
 
 #[test]
+fn the_installer_disc_reads_and_the_boot_key_go_over_the_machines_control_socket() {
+    // What a Windows install asks of the machine while its disc's prompt stands, on the socket
+    // it asks on, with the agent's own use of that socket going on around it.
+    use guesthouse_core::control;
+    let support = Support::new();
+    support.machine("disc", "plain");
+    let agent = support.agent();
+    let (events, _keep) = listen(&agent);
+    assert!(op(&agent, "start", "disc").ok);
+    expect(&events, "disc", "running");
+    let socket = support.run_folder("disc").join("qmp.sock");
+    let before = control::disc_bytes_read(&socket).unwrap().unwrap();
+    assert!(before < 64 << 20, "only the boot loader read: {before}");
+    control::send_key(&socket, "spc").unwrap();
+    let after = control::disc_bytes_read(&socket).unwrap().unwrap();
+    assert!(after >= 64 << 20, "Windows PE read once the key answered: {after}");
+    let keys = fs::read_to_string(support.run_folder("disc").join("fake-qemu.keys")).unwrap();
+    assert_eq!(keys.lines().collect::<Vec<_>>(), ["send-key"]);
+    assert!(op(&agent, "force_off", "disc").ok);
+    expect(&events, "disc", "off");
+}
+
+#[test]
 fn a_guest_that_ignores_the_first_press_is_pressed_once_more_and_never_stalls() {
     let support = Support::new();
     support.machine("asleep", "wakesfirst");

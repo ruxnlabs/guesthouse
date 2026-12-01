@@ -209,6 +209,10 @@ impl MachineControl for AgentControl {
         crate::control::bytes_written(&self.run_dir.join("qmp.sock")).ok().flatten()
     }
 
+    fn disc_read(&mut self, _: &str) -> Option<u64> {
+        crate::control::disc_bytes_read(&self.run_dir.join("qmp.sock")).ok().flatten()
+    }
+
     fn now_ms(&mut self) -> u64 {
         self.clock.now().as_millis() as u64
     }

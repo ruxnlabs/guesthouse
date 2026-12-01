@@ -25,17 +25,25 @@ pub fn send_key(socket: &Path, qcode: &str) -> io::Result<()> {
 /// does not say.
 pub fn bytes_written(socket: &Path) -> io::Result<Option<u64>> {
     let stats = exchange(socket, Some(json!({ "execute": "query-blockstats" })))?;
-    Ok(stats.and_then(|value| written_to(&value, "hd")))
+    Ok(stats.and_then(|value| drive_bytes(&value, "hd", "wr_bytes")))
 }
 
-/// The `wr_bytes` of the drive called `device` in a `query-blockstats` answer.
-fn written_to(stats: &Value, device: &str) -> Option<u64> {
+/// The bytes the machine has read from its installer disc, the drive `cd`, from
+/// `query-blockstats`: none when QEMU does not say.
+pub fn disc_bytes_read(socket: &Path) -> io::Result<Option<u64>> {
+    let stats = exchange(socket, Some(json!({ "execute": "query-blockstats" })))?;
+    Ok(stats.and_then(|value| drive_bytes(&value, "cd", "rd_bytes")))
+}
+
+/// The count `field` (`wr_bytes`, `rd_bytes`) of the drive called `device` in a
+/// `query-blockstats` answer.
+fn drive_bytes(stats: &Value, device: &str, field: &str) -> Option<u64> {
     stats
         .as_array()?
         .iter()
         .find(|entry| entry.get("device").and_then(Value::as_str) == Some(device))?
         .get("stats")?
-        .get("wr_bytes")?
+        .get(field)?
         .as_u64()
 }
 
@@ -123,6 +131,15 @@ mod tests {
         assert_eq!(bytes_written(&socket).unwrap(), Some(1_457_000_000));
         assert!(asked.join().unwrap().contains("query-blockstats"));
         let _ = std::fs::remove_file(socket);
-        assert_eq!(written_to(&json!([]), "hd"), None);
+        assert_eq!(drive_bytes(&json!([]), "hd", "wr_bytes"), None);
+    }
+
+    #[test]
+    fn what_the_installer_disc_has_read_is_the_cd_drives_rd_bytes() {
+        let reply = r#"{"return": [{"device": "cd-sata", "stats": {"rd_bytes": 7}}, {"device": "cd", "stats": {"rd_bytes": 642500000, "wr_bytes": 0}}]}"#;
+        let (socket, asked) = serve("disc", reply);
+        assert_eq!(disc_bytes_read(&socket).unwrap(), Some(642_500_000));
+        assert!(asked.join().unwrap().contains("query-blockstats"));
+        let _ = std::fs::remove_file(socket);
     }
 }

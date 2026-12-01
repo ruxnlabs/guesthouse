@@ -228,6 +228,8 @@ pub struct FakeGuest {
     /// The bytes the guest's disk has written, from when: the last one at or before now is the
     /// answer. None named, the machine cannot say.
     pub written: Vec<(u64, u64)>,
+    /// The bytes read from the installer disc, from when, as `written`.
+    pub read: Vec<(u64, u64)>,
     /// What the Windows installer disc holds, by path, for `read_windows_disc`.
     pub windows_disc: Vec<(String, Vec<u8>)>,
 }
@@ -369,6 +371,10 @@ impl MachineControl for FakeGuest {
 
     fn disk_written(&mut self, _: &str) -> Option<u64> {
         self.written.iter().rfind(|(from, _)| *from <= self.now).map(|(_, bytes)| *bytes)
+    }
+
+    fn disc_read(&mut self, _: &str) -> Option<u64> {
+        self.read.iter().rfind(|(from, _)| *from <= self.now).map(|(_, bytes)| *bytes)
     }
 
     fn now_ms(&mut self) -> u64 {

@@ -44,6 +44,9 @@ pub trait MachineControl {
     fn press_key(&mut self, id: &str, qcode: &str) -> Result<(), String>;
     /// The bytes the machine's disk has written since it started, when the machine can say.
     fn disk_written(&mut self, id: &str) -> Option<u64>;
+    /// The bytes the machine has read from its installer disc since it started, when the machine
+    /// can say.
+    fn disc_read(&mut self, id: &str) -> Option<u64>;
     fn now_ms(&mut self) -> u64;
     fn sleep_ms(&mut self, ms: u64);
 }
