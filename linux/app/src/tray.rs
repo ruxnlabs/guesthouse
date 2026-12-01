@@ -124,6 +124,18 @@ impl Tray {
 mod tests {
     use super::*;
 
+    /// KDE recolours an icon only through this style and class, and the GTK based trays recolour any
+    /// `-symbolic` file whatever it says, so the one file needs both.
+    #[test]
+    fn the_icon_takes_the_panels_colour() {
+        let svg = include_str!("../data/icons/hicolor/symbolic/apps/io.github.xnixy.Guesthouse-symbolic.svg");
+        assert!(svg.contains(r#"id="current-color-scheme""#));
+        assert_eq!(
+            svg.matches("<path").count(),
+            svg.matches(r#"class="ColorScheme-Text" fill="currentColor""#).count()
+        );
+    }
+
     #[test]
     fn the_icon_says_which_machines_run() {
         assert_eq!(words(&[]), "No machine is running");
