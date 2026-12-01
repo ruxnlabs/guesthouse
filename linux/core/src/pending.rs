@@ -55,7 +55,9 @@ pub enum QueueAction {
 #[derive(Debug)]
 pub enum Pending {
     AfterQueues {
+        queues: Vec<u32>,
         targets: Vec<Target>,
+        barrier: Option<u64>,
         deadline: Instant,
         action: QueueAction,
     },
@@ -169,6 +171,10 @@ pub enum GateStep {
     /// A copy that reads this queue's last frame, which the next frame must not draw over.
     Copy {
         id: u64,
+    },
+    /// A point in the gate an `AfterQueues` waits for, so signals and presents stay behind earlier waits.
+    Pass {
+        barrier: u64,
     },
 }
 

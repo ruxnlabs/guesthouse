@@ -191,22 +191,89 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         targets.iter().all(|&(fence, value)| self.fence_value(fence) >= value)
     }
 
-    /// Whether no queue behind these handles has work the GPU has not finished.
+    /// Non-failed queues behind these handles, in order with duplicates dropped.
+    fn queues_of(&self, handles: impl Iterator<Item = u32>) -> Vec<u32> {
+        let mut queues = Vec::new();
+        for handle in handles {
+            let one = [handle];
+            let list = self.context_queues.get(&handle).map_or(&one[..], Vec::as_slice);
+            for &queue in list {
+                if self.queues.get(&queue).is_some_and(|record| !record.failed) && !queues.contains(&queue) {
+                    queues.push(queue);
+                }
+            }
+        }
+        queues
+    }
+
+    /// Whether no queue behind these handles has work the GPU has not finished or a gate holding it.
     pub(crate) fn queues_idle(&self, mut handles: impl Iterator<Item = u32>) -> bool {
         handles.all(|handle| {
-            self.visit_live_queues(handle, |queue| {
-                queue.last_fence.is_none_or(|value| self.fence_value(queue.fence) >= value)
+            let one = [handle];
+            let queues = self.context_queues.get(&handle).map_or(&one[..], Vec::as_slice);
+            queues.iter().all(|queue| {
+                let Some(record) = self.queues.get(queue) else { return true };
+                if record.failed {
+                    return true;
+                }
+                if self.gates.contains_key(queue) {
+                    return false;
+                }
+                record.stays || record.last_fence.is_none_or(|value| self.fence_value(record.fence) >= value)
             })
         })
     }
 
-    pub(crate) fn after_queues(&mut self, handles: impl Iterator<Item = u32> + Clone, action: QueueAction) {
-        if self.queues_idle(handles.clone()) {
-            self.run_queue_action(action);
-        } else {
-            let targets = self.queue_targets(handles);
-            self.after_targets(targets, action);
+    fn has_pending_after(&self, queues: &[u32]) -> bool {
+        !queues.is_empty()
+            && self.pending.iter().any(|item| match item {
+                Pending::AfterQueues { queues: pending, .. } => {
+                    pending.iter().any(|queue| queues.contains(queue))
+                }
+                _ => false,
+            })
+    }
+
+    pub(crate) fn pass_barrier(&mut self, barrier: u64) {
+        let Some(left) = self.pending_barriers.get_mut(&barrier) else { return };
+        *left -= 1;
+        if *left == 0 {
+            self.pending_barriers.remove(&barrier);
         }
+    }
+
+    pub(crate) fn after_queues(&mut self, handles: impl Iterator<Item = u32> + Clone, action: QueueAction) {
+        let queues = self.queues_of(handles);
+        let mut targets = Vec::new();
+        let mut gated = Vec::new();
+        for &queue in &queues {
+            let Some(record) = self.queues.get(&queue) else { continue };
+            if !record.stays
+                && let Some(value) = record.last_fence
+            {
+                targets.push((record.fence, value));
+            }
+            if self.gates.contains_key(&queue) {
+                gated.push(queue);
+            }
+        }
+        if gated.is_empty() && self.targets_reached(&targets) && !self.has_pending_after(&queues) {
+            self.run_queue_action(action);
+            return;
+        }
+        let barrier = if gated.is_empty() {
+            None
+        } else {
+            let id = self.next_barrier;
+            self.next_barrier += 1;
+            self.pending_barriers.insert(id, gated.len());
+            for queue in gated {
+                self.gates.get_mut(&queue).expect("checked above").push_back(GateStep::Pass { barrier: id });
+            }
+            Some(id)
+        };
+        let deadline = Instant::now() + self.queue_timeout();
+        self.pending.push(Pending::AfterQueues { queues, targets, barrier, deadline, action });
     }
 
     /// Does something once these fences reach their values, or now if they have.
@@ -215,7 +282,13 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             self.run_queue_action(action);
         } else {
             let deadline = Instant::now() + self.queue_timeout();
-            self.pending.push(Pending::AfterQueues { targets, deadline, action });
+            self.pending.push(Pending::AfterQueues {
+                queues: Vec::new(),
+                targets,
+                barrier: None,
+                deadline,
+                action,
+            });
         }
     }
 
@@ -250,7 +323,9 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         if let Some(event) = request.cpu_event {
             // The guest passes its reference to the host here, so the event must be released.
             self.after_queues(contexts, QueueAction::WakeEvent { event, release: 1 });
-        } else if self.queues_idle(contexts.clone()) {
+        } else if self.queues_idle(contexts.clone())
+            && !self.has_pending_after(&self.queues_of(contexts.clone()))
+        {
             match request.values {
                 Some(values) => request
                     .objects
@@ -272,6 +347,12 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
 
     pub(super) fn signal_shared_fence(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
         let request = SignalSharedFence::parse(message)?;
+        log::debug!(
+            "signal shared fence {:#x} = {:#x} on context {:#x}",
+            request.handle,
+            request.value,
+            request.context
+        );
         let action = QueueAction::WriteFences(vec![(request.handle, request.value)]);
         self.after_queues(std::iter::once(request.context), action);
         answer_status(Status::SUCCESS, out);
@@ -282,6 +363,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// back before the GPU gets here.
     pub(super) fn present_token(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
         let request = PresentToken::parse(message)?;
+        log::debug!("present token {:x?} on context {:#x}", request.token, request.context);
         self.after_queues(std::iter::once(request.context), QueueAction::PresentDone(request.token));
         answer_status(Status::SUCCESS, out);
         Ok(())
@@ -413,6 +495,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                         return false;
                     }
                 }
+                GateStep::Pass { barrier } => self.pass_barrier(barrier),
             }
         }
         self.gates.remove(&queue);
@@ -700,12 +783,16 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// Finishes an item if it can. Otherwise hands it back.
     fn try_finish(&mut self, item: Pending, now: Instant) -> Option<Pending> {
         match item {
-            Pending::AfterQueues { targets, deadline, action } => {
-                if self.targets_reached(&targets) || now > deadline {
+            Pending::AfterQueues { queues, targets, barrier, deadline, action } => {
+                let barrier_done = barrier.is_none_or(|id| !self.pending_barriers.contains_key(&id));
+                if (barrier_done && self.targets_reached(&targets)) || now > deadline {
+                    if let Some(id) = barrier {
+                        self.pending_barriers.remove(&id);
+                    }
                     self.run_queue_action(action);
                     None
                 } else {
-                    Some(Pending::AfterQueues { targets, deadline, action })
+                    Some(Pending::AfterQueues { queues, targets, barrier, deadline, action })
                 }
             }
             Pending::CpuWait { signals, wake_on_any, event, release, since } => {

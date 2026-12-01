@@ -136,6 +136,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         self.pending.clear();
         self.gates.clear();
         self.shared_waits.clear();
+        self.pending_barriers.clear();
         self.replies.clear();
         self.forget_held_for_the_last_start();
         for object in self.sync_objects.close_all().into_iter().filter(|object| object.fence != 0) {
@@ -321,8 +322,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let closed = self.queues.remove(&handle);
         self.rings_not_before.remove(&handle);
         for step in self.gates.remove(&handle).unwrap_or_default() {
-            if let GateStep::Wait { signals, id, .. } = step {
-                self.leave_wait(id, &signals, false);
+            match step {
+                GateStep::Wait { signals, id, .. } => self.leave_wait(id, &signals, false),
+                GateStep::Pass { barrier } => self.pass_barrier(barrier),
+                _ => {}
             }
         }
         for queues in self.context_queues.values_mut() {

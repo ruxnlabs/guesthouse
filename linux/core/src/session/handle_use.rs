@@ -81,8 +81,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
 /// it is handled again soon and checks its handles then.
 fn pending_names(item: &Pending, handle: u32) -> bool {
     match item {
-        Pending::AfterQueues { action: QueueAction::WriteFences(signals), .. }
-        | Pending::CpuWait { signals, .. } => signals.iter().any(|&(sync, _)| sync == handle),
+        Pending::AfterQueues { queues, action: QueueAction::WriteFences(signals), .. } => {
+            queues.contains(&handle) || signals.iter().any(|&(sync, _)| sync == handle)
+        }
+        Pending::AfterQueues { queues, .. } => queues.contains(&handle),
+        Pending::CpuWait { signals, .. } => signals.iter().any(|&(sync, _)| sync == handle),
         Pending::Gate { queue } | Pending::RingRoom { queue, .. } | Pending::Watch { queue, .. } => {
             *queue == handle
         }

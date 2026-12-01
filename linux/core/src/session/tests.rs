@@ -202,6 +202,7 @@ mod failing;
 mod first_lock;
 mod frame_ring;
 mod freeing;
+mod gate_order;
 mod handles;
 mod indirect;
 mod map_bounds;
@@ -2577,26 +2578,6 @@ mod queues {
         session.memory_mut().write_u64(queue_fence, 1).unwrap();
         let _ = session.poll(Instant::now());
         assert_eq!(session.memory().read_u64(fence).unwrap(), 7);
-    }
-
-    #[test]
-    fn a_present_token_comes_back_when_the_gpu_gets_there() {
-        let mut session = session();
-        session.backend_mut().run_work = true;
-        let context = create_context(&mut session, 0);
-        let (queue, _, queue_fence) = create_queue(&mut session, context);
-        submit(&mut session, queue, 1);
-        let mut request = message(Command::PresentToken, 0x38);
-        set_u32(&mut request, 0x18, context);
-        set_u64(&mut request, 0x20, 1);
-        set_u64(&mut request, 0x28, 2);
-        set_u64(&mut request, 0x30, 3);
-        send(&mut session, &request);
-        assert_eq!(session.take_notices().count(), 0);
-        session.memory_mut().write_u64(queue_fence, 1).unwrap();
-        let _ = session.poll(Instant::now());
-        let notices: Vec<_> = session.take_notices().collect();
-        assert_eq!(notices, [Notice::PresentDone { token: [1, 2, 3] }]);
     }
 
     #[test]

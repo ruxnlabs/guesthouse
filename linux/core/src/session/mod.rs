@@ -188,6 +188,10 @@ pub struct Session<B, M> {
     pub(crate) next_wait: u64,
     /// Waits that hold more than one queue, by number.
     pub(crate) shared_waits: HashMap<u64, SharedWait>,
+    /// The number of the next barrier placed in a queue's gate.
+    pub(crate) next_barrier: u64,
+    /// Barriers still sitting in one or more queue gates, and how many gates still hold each one.
+    pub(crate) pending_barriers: HashMap<u64, usize>,
     /// Allocations whose first lock has waited for the GPU once, and goes ahead when it comes back.
     pub(crate) first_locks_waited: HashSet<u32>,
     /// The display driver has registered a ring since the guest last started, so its process holds
@@ -303,6 +307,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             reservations: HashMap::new(),
             next_wait: 0,
             shared_waits: HashMap::new(),
+            next_barrier: 0,
+            pending_barriers: HashMap::new(),
             first_locks_waited: HashSet::new(),
             display_driver_seen: false,
             display_driver: None,
