@@ -5,6 +5,7 @@
 //! under the driver.
 
 use super::{STICK_LABEL, driver, marker};
+use crate::driver_update::clipboard_parts::Part;
 use crate::install::virtio_win;
 
 /// The first logon's script, on the stick beside the driver's files. Windows takes at most 1024
@@ -41,9 +42,32 @@ pub fn clipboard_helper_files() -> [(&'static str, &'static str); 2] {
     [(CLIPBOARD_SOURCE_FILE, CLIPBOARD_SOURCE), (CLIPBOARD_INSTALL_FILE, CLIPBOARD_INSTALL)]
 }
 
-/// virtio-win's INFs as a PowerShell list, in the order the guest installs them.
+/// Everything the clipboard needs on the install stick: the helper's two files and the scripts of
+/// the clipboard's two update entries, which the first logon runs so the Mac hears that both went
+/// in (`driver_update::clipboard_parts`).
+pub fn clipboard_files() -> Vec<(&'static str, String)> {
+    let mut files: Vec<(&'static str, String)> =
+        clipboard_helper_files().into_iter().map(|(name, text)| (name, text.to_owned())).collect();
+    for part in Part::ALL {
+        files.push((part.entry().file, part.script()));
+    }
+    files
+}
+
+/// virtio-win's INFs the first logon gives `pnputil` itself, as a PowerShell list: all but the
+/// serial ports', which its update entry puts in and checks.
 fn virtio_infs() -> String {
-    let quoted: Vec<String> = virtio_win::DRIVERS.iter().map(|driver| format!("'{}'", driver.inf)).collect();
+    let quoted: Vec<String> = virtio_win::DRIVERS
+        .iter()
+        .filter(|driver| driver.inf != virtio_win::SERIAL.inf)
+        .map(|driver| format!("'{}'", driver.inf))
+        .collect();
+    quoted.join(", ")
+}
+
+/// The clipboard's entries' scripts as a PowerShell list, in the order the first logon runs them.
+fn clipboard_entries() -> String {
+    let quoted: Vec<String> = Part::ALL.iter().map(|part| format!("'{}'", part.entry().file)).collect();
     quoted.join(", ")
 }
 
@@ -143,16 +167,21 @@ if (-not (Get-ChildItem "$env:windir\System32\DriverStore\FileRepository" -Direc
   Say $d '{failed} 0xnostore'
   exit 1
 }}
-# virtio-win's drivers, those the stick carries: the network card's and the serial ports'.
+# virtio-win's network driver, when the stick carries it.
 foreach ($name in {virtio_infs}) {{
   $virtioInf = ('{{0}}:\{{1}}' -f $d, $name)
   if (Test-Path $virtioInf) {{
     pnputil /add-driver $virtioInf /install | Out-Null
   }}
 }}
-# The clipboard's helper, for everyone who signs in from the next start on. The machine works
-# without it, so its failing stops nothing.
-& powershell -NoProfile -ExecutionPolicy Bypass -File ('{{0}}:\{clipboard_install}' -f $d) | Out-Null
+# The serial ports' driver and the clipboard's helper, through the entries a later update runs,
+# so their result lines tell the Mac both are in. The machine works without them, so their
+# failing stops nothing.
+foreach ($name in {clipboard_entries}) {{
+  $said = @(& powershell -NoProfile -ExecutionPolicy Bypass -File ('{{0}}:\{{1}}' -f $d, $name) -Drive $d 2>$null |
+    ForEach-Object {{ [string]$_ }} | Where-Object {{ $_.StartsWith('{says}') }}) | Select-Object -Last 1
+  if ($said) {{ Say $d $said }}
+}}
 Say $d '{ok}'
 Copy-Item -Force ("{{0}}:\{first_start}" -f $d) '{guest_path}'
 Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name GuesthouseFirstStart -Value 'powershell -NoProfile -ExecutionPolicy Bypass -File {guest_path}'
@@ -165,7 +194,8 @@ shutdown /r /t 5
         script = driver::SCRIPT,
         inf = driver::INF,
         virtio_infs = virtio_infs(),
-        clipboard_install = CLIPBOARD_INSTALL_FILE,
+        clipboard_entries = clipboard_entries(),
+        says = marker::GUEST_SAYS,
         installed = marker::SYSTEM_INSTALLED,
         ok = marker::DRIVER_INSTALLED,
         failed = marker::DRIVER_FAILED,

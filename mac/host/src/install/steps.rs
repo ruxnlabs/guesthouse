@@ -406,9 +406,9 @@ impl RealSteps<'_> {
                 files.push(first_start.clone());
                 files.push(start_task.clone());
                 files.push(status_file.clone());
-                // The clipboard's helper, which the first logon installs from the stick.
+                // The clipboard's helper and its entries, which the first logon runs from the stick.
                 let mut helper = Vec::new();
-                for (name, text) in windows::clipboard_helper_files() {
+                for (name, text) in windows::clipboard_files() {
                     let path = folder.join(name);
                     fs::write(&path, text)
                         .map_err(|e| StepError::new(format!("Cannot write the clipboard's helper: {e}")))?;

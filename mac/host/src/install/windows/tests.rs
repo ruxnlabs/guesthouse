@@ -218,23 +218,33 @@ fn the_first_logon_command_fits_in_what_windows_takes_and_avoids_char_plus_strin
     assert!(text.contains("-FileSystemLabel RUXN"));
     let script = first_logon_script();
     assert!(script.contains("bcdedit /set testsigning on") && script.contains(marker::DRIVER_INSTALLED));
-    assert!(script.contains("'netkvm.inf', 'vioser.inf'") && script.contains("pnputil /add-driver"));
+    assert!(script.contains("foreach ($name in 'netkvm.inf')") && script.contains("pnputil /add-driver"));
 }
 
 /// The first logon installs virtio-win's drivers and the clipboard's helper only once the graphics
-/// driver is in the store, and before it says it is done and restarts. Neither can fail it.
+/// driver is in the store, and before it says it is done and restarts. Neither can fail it. The
+/// serial driver and the helper go in through their update entries, whose result lines it passes
+/// on, so the Mac records both as in.
 #[test]
 fn the_first_logon_installs_the_serial_driver_and_the_clipboard_helper_before_it_restarts() {
+    use crate::driver_update::carrier::{CLIPBOARD_HELPER, VIRTIO_SERIAL};
     let script = first_logon_script();
     let at = |what: &str| script.find(what).unwrap_or_else(|| panic!("{what} is not in the script"));
     let store_checked = at("0xnostore");
     let drivers = at("pnputil /add-driver $virtioInf");
-    let helper = at(CLIPBOARD_INSTALL_FILE);
+    let entries = at(&format!("foreach ($name in '{}', '{}')", VIRTIO_SERIAL.file, CLIPBOARD_HELPER.file));
     let done = at(&format!("Say $d '{}'", marker::DRIVER_INSTALLED));
-    assert!(store_checked < drivers && drivers < helper && helper < done && done < at("shutdown /r"));
-    let helper_line =
-        script[..done].lines().rev().find(|line| line.contains(CLIPBOARD_INSTALL_FILE)).unwrap();
-    assert!(helper_line.ends_with("| Out-Null") && !helper_line.contains("exit"), "{helper_line}");
+    assert!(store_checked < drivers && drivers < entries && entries < done && done < at("shutdown /r"));
+    let run = at("-File ('{0}:\\{1}' -f $d, $name) -Drive $d 2>$null");
+    assert!(entries < run && run < done);
+    assert!(script[run..done].contains("Where-Object { $_.StartsWith('guesthouse: ') }"));
+    assert!(script[run..done].contains("if ($said) { Say $d $said }"));
+    assert!(!script[entries..done].contains("exit"), "the entries cannot end the first logon");
+    let names: Vec<&str> = clipboard_files().iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        names,
+        [CLIPBOARD_SOURCE_FILE, CLIPBOARD_INSTALL_FILE, VIRTIO_SERIAL.file, CLIPBOARD_HELPER.file]
+    );
 }
 
 /// The helper speaks to the port the Mac's QEMU line names, with the core's limit, and its install
