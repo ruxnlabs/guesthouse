@@ -74,6 +74,7 @@ final class Library {
                 older: older.older, machines: older.machines.map(name), installing: older.installing.map(name),
                 canContinue: older.canContinue)
         }
+        agent.onAgentStuck = { [weak self] in self?.attention = .agentWontStart }
         graphicsTimer = Timer.scheduledTimer(withTimeInterval: Self.graphicsEvery, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.readGraphics() }
         }

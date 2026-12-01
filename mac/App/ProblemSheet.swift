@@ -36,6 +36,7 @@ struct ProblemSheet: View {
 
     private var tint: Color {
         if case .didNotStart = problem { return .red }
+        if case .agentWontStart = problem { return .red }
         return .orange
     }
 
@@ -115,6 +116,9 @@ struct ProblemSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
             }
+        case .agentWontStart:
+            Button("OK") { dismiss() }
+                .buttonStyle(.borderedProminent)
         case .didNotStart(_, let machineID):
             if let target = library.machines.first(where: { $0.id == machineID }) {
                 Button("Send Report") { library.report(machine: target, kind: .wontStart) }

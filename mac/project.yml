@@ -116,6 +116,7 @@ targets:
       - App/ScreenSizing.swift
       - App/SnapshotText.swift
       - App/ProblemText.swift
+      - App/LaunchdJob.swift
       - App/ReportText.swift
       - App/UpdateText.swift
       - App/DriverStatus.swift

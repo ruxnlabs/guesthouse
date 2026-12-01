@@ -42,16 +42,20 @@ nonisolated enum AgentLauncher {
     /// The launchd label of the agent, which is also its mach service.
     private static let label = "com.ruxn.guesthouse.agent"
 
-    /// Registers the agent again when launchd lists it as enabled and yet holds no job for it, so
-    /// that a connection finds nobody: the job was taken out by hand, or the registration is
-    /// left from a copy of the app that is gone. A job that is there is left alone, whatever it
-    /// does: it may have machines running. Says whether there is a fresh registration to try.
-    static func registerAgainIfLost() async -> Bool {
-        if await run("/bin/launchctl", ["print", "gui/\(getuid())/\(label)"]) { return false }
+    /// What launchd holds for the agent now (`launchctl print`).
+    static func job() async -> LaunchdJob {
+        LaunchdJob.read(await output("/bin/launchctl", ["print", "gui/\(getuid())/\(label)"]))
+    }
+
+    /// Takes the agent's registration out and makes it again, for a job that is not there (taken
+    /// out by hand, or left from a copy of the app that is gone) or cannot start (see
+    /// `LaunchdJob.spawnFailed`). `AgentRecovery` decides when; a running job is never touched,
+    /// it may have machines. Says whether there is a fresh registration to try.
+    static func registerAgain(because job: LaunchdJob) async -> Bool {
         let service = SMAppService.agent(plistName: plistName)
         try? await service.unregister()
         guard case .ready = registerWithLaunchd() else { return false }
-        log.notice("launchd had lost the agent's job; registered it again")
+        log.notice("launchd's job for the agent was \(String(describing: job), privacy: .public); registered it again")
         return true
     }
 
@@ -76,6 +80,23 @@ nonisolated enum AgentLauncher {
             try? await Task.sleep(for: .milliseconds(100))
         }
         return pid <= 1 || (kill(pid, 0) != 0 && errno == ESRCH)
+    }
+
+    /// Runs a program and returns what it printed, or nil when it did not end well.
+    private static func output(_ program: String, _ arguments: [String]) async -> String? {
+        await withCheckedContinuation { continuation in
+            let process = Process()
+            process.executableURL = URL(filePath: program)
+            process.arguments = arguments
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = FileHandle.nullDevice
+            // Read to the end first, so a long listing cannot fill the pipe and block the program.
+            do { try process.run() } catch { continuation.resume(returning: nil); return }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            continuation.resume(returning: process.terminationStatus == 0 ? String(decoding: data, as: UTF8.self) : nil)
+        }
     }
 
     /// Runs a program and says whether it ended well.

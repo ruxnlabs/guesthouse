@@ -24,6 +24,8 @@ nonisolated enum Problem: Identifiable, Equatable {
     /// (`older` names its build). `installing` are those that are being installed. `canContinue`
     /// when this app can work against it for now.
     case olderAgent(older: String, machines: [String], installing: [String], canContinue: Bool)
+    /// launchd cannot start the helper that runs machines, and registering it again did not help.
+    case agentWontStart
 
     var id: String {
         switch self {
@@ -33,6 +35,7 @@ nonisolated enum Problem: Identifiable, Equatable {
         case .driverOld(_, let machineID, _, _): "driver-" + machineID
         case .didNotStart(_, let machineID): "start-" + machineID
         case .olderAgent: "older-agent"
+        case .agentWontStart: "agent-wont-start"
         }
     }
 
@@ -50,6 +53,8 @@ nonisolated enum Problem: Identifiable, Equatable {
             String(localized: "\(machine) didn't start")
         case .olderAgent:
             String(localized: "An older Guesthouse is still running machines")
+        case .agentWontStart:
+            String(localized: "The helper that runs your machines won't start")
         }
     }
 
@@ -65,6 +70,8 @@ nonisolated enum Problem: Identifiable, Equatable {
                 : String(localized: "It still works. Updating takes about a minute and restarts the machine's screen, not the machine.")
         case .olderAgent(let older, let machines, let installing, let canContinue):
             Self.olderAgentMessage(older: older, machines: machines, installing: installing, canContinue: canContinue)
+        case .agentWontStart:
+            String(localized: "Guesthouse could not start the helper that runs machines, so none can be shown or started. Open Guesthouse again; if that doesn't help, remove it and install it again.")
         case .didNotStart:
             String(localized: "It stopped before its desktop came up. Nothing on its disk was changed. Starting again usually works. If it doesn't, send the report so it can be looked at.")
         }

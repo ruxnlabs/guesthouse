@@ -53,6 +53,8 @@ final class AgentModel {
     private(set) var olderAgent: OlderAgent?
     /// Told when an older agent with machines is found, so the library can say so in the window.
     @ObservationIgnored var onOlderAgent: (OlderAgent) -> Void = { _ in }
+    /// Told when launchd cannot start the agent and registering it again did not help.
+    @ObservationIgnored var onAgentStuck: () -> Void = {}
 
     @ObservationIgnored private var link: AgentLink?
     @ObservationIgnored private var nextID = 0
@@ -62,6 +64,10 @@ final class AgentModel {
     @ObservationIgnored private var awaitingOlder = false
     @ObservationIgnored private var olderPID: Int32 = 0
     @ObservationIgnored private var askedAboutOlder = false
+    /// Registrations made since the agent last answered, so that the retries are bounded across
+    /// the app's repeated attempts to connect.
+    @ObservationIgnored private var registrationsSinceAnswer = 0
+    @ObservationIgnored private var toldAboutStuckAgent = false
     @ObservationIgnored private let log = Logger(subsystem: "com.ruxn.guesthouse", category: "agent")
 
     func status(of machine: Machine) -> MachineStatus {
@@ -206,10 +212,17 @@ final class AgentModel {
             case .ready:
                 let over = String(localized: "launchd, over XPC")
                 var found = await adopt(XPCLink(onLine: lineHandler, onClose: closeHandler), route: over)
-                // Enabled, and nobody answers: launchd may hold no job for it. One more try then.
-                if found == .none, await AgentLauncher.registerAgainIfLost() {
+                // Enabled, and nobody answers: launchd may hold no job for it, or a job that cannot
+                // start. Registering again mends both; a few tries, then the person is told.
+                while found == .none {
+                    let job = await AgentLauncher.job()
+                    let next = AgentRecovery.decide(job: job, registrationsDone: registrationsSinceAnswer)
+                    if next == .giveUp { tellAboutStuckAgent() }
+                    guard next == .registerAgain, await AgentLauncher.registerAgain(because: job) else { break }
+                    registrationsSinceAnswer += 1
                     found = await adopt(XPCLink(onLine: lineHandler, onClose: closeHandler), route: over)
                 }
+                if found != .none { registrationsSinceAnswer = 0 }
                 switch found {
                 case .taken: return .taken
                 case .replaced: return .replaced
@@ -244,6 +257,15 @@ final class AgentModel {
         }
         route = String(localized: "The agent did not start")
         return .none
+    }
+
+    /// Says once, in the window, that launchd would not start the agent, however it was registered.
+    private func tellAboutStuckAgent() {
+        route = String(localized: "launchd could not start the agent")
+        guard !toldAboutStuckAgent else { return }
+        toldAboutStuckAgent = true
+        log.error("launchd could not start the agent after \(AgentRecovery.registrationsAllowed) registrations")
+        onAgentStuck()
     }
 
     private func socketRoute(_ why: String?) -> String {
