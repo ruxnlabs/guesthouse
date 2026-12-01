@@ -87,6 +87,11 @@ pub struct Generation {
     /// Guest branches this generation has been run with. On any other the backend still starts, and
     /// says so in the log.
     pub run_on_guest_branches: &'static [&'static str],
+    /// Whether channel control blocks (USERD) must sit in video memory rather than host pages.
+    /// Turing, Ampere and Ada only store 40 physical address bits for USERD, which Linux's IOMMU
+    /// exceeds with 47-bit IOVAs once the 32-bit IOVA pool fills up. Video memory addresses stay
+    /// inside the card's VRAM range (well under 40 bits).
+    pub userd_in_video_memory: bool,
 }
 
 const BLACKWELL_DMA_COPY_B: u32 = 0xCAB5;
@@ -165,6 +170,7 @@ pub const BLACKWELL: Generation = Generation {
     depth_kinds: DepthKinds::AsStated,
     page_kinds: PageKinds::NotCarried,
     run_on_guest_branches: &["617"],
+    userd_in_video_memory: false,
 };
 
 const OVERLAY_NODE: u32 = 0x02;
@@ -286,6 +292,7 @@ pub const ADA: Generation = Generation {
     depth_kinds: DepthKinds::Always,
     page_kinds: PageKinds::InEntries,
     run_on_guest_branches: &[],
+    userd_in_video_memory: true,
 };
 
 /// Ampere's 30 series, the GA10x chips. Experimental. The GA100 has no graphics class, and reports
@@ -325,6 +332,7 @@ pub const AMPERE: Generation = Generation {
     depth_kinds: DepthKinds::Always,
     page_kinds: PageKinds::InEntries,
     run_on_guest_branches: &["617"],
+    userd_in_video_memory: true,
 };
 
 /// Turing, the 20 and 16 series. Experimental. Each SM version needs its own row in `shader_sets`, so
@@ -360,6 +368,7 @@ pub const TURING: Generation = Generation {
     depth_kinds: DepthKinds::Always,
     page_kinds: PageKinds::InEntries,
     run_on_guest_branches: &[],
+    userd_in_video_memory: true,
 };
 
 const GENERATIONS: [&Generation; 4] = [&BLACKWELL, &ADA, &AMPERE, &TURING];

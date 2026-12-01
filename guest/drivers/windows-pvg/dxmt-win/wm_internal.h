@@ -34,7 +34,11 @@
 #define COMMAND_BYTES (64u * PAGE)      // a command buffer's room for its segments (1 MiB)
 #define MOST_SEGMENTS 16
 #define MOST_SIGNALS 16
+#ifdef _WIN64
+#define MOST_OBJECTS 262144
+#else
 #define MOST_OBJECTS 65536
+#endif
 // Handles only the work of a frame takes (command buffers, encoders, pools,
 // strings): a resource or state is refused while fewer than this many are
 // left, so a draw never finds the table full (run rn83: the table filled
@@ -104,6 +108,7 @@ struct chunk {
 	ULONG64 gpu_address;	// the host's address of its first byte
 	unsigned live;		// ranges handed out and not given back
 	bool whole;		// made for one object bigger than CHUNK_BYTES (wm_memory.c)
+	bool small_buf;		// packed with BUFFER_ALIGN (<= PAGE/2 buffers)
 };
 
 // What a range is for, counted while it lives (wm_memory.c).

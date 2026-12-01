@@ -7,6 +7,7 @@ use super::classes::{
 use super::instance::device_instance_at;
 use super::listing::CardPlace;
 use super::{DmaMap, Handle, Rm, RmError};
+use crate::channel::userd::{USERD_SLAB_SIZE, UserdPool, UserdSlot};
 use crate::guest_clock::GuestClock;
 use crate::profile::{GuestControl, HostBranch};
 use guesthouse_backend::{MemoryKind, PciAddress};
@@ -103,6 +104,7 @@ pub struct Device<R> {
     next_handle: Handle,
     /// Handles the RM has been told to free, oldest first, which are made again before any new one.
     freed_handles: VecDeque<Handle>,
+    userd: UserdPool,
     sizes: &'static HostBranch,
 }
 
@@ -155,6 +157,7 @@ impl<R: Rm> Device<R> {
             guest_clock: GuestClock::default(),
             next_handle: FIRST_OBJECT,
             freed_handles: VecDeque::new(),
+            userd: UserdPool::default(),
             sizes,
         })
     }
@@ -355,6 +358,31 @@ impl<R: Rm> Device<R> {
         let mut params = [0; 4];
         self.control(self.subdevice, CONTROL_GET_GPU_ID, &mut params)?;
         Ok(u32::from_le_bytes(params))
+    }
+
+    pub(crate) fn take_userd(&mut self) -> Result<UserdSlot, RmError> {
+        if self.userd.free_is_empty() {
+            let first = self.userd.is_empty();
+            let (memory, _given) = self.alloc_video_memory(USERD_SLAB_SIZE as u64, MemoryKind::PLAIN)?;
+            let base = match self.rm.map_memory(self.subdevice, memory, USERD_SLAB_SIZE) {
+                Ok(ptr) => ptr,
+                Err(error) => {
+                    let _ = self.free(memory);
+                    return Err(error);
+                }
+            };
+            if first {
+                log::info!("channel control blocks: {USERD_SLAB_SIZE:#x} bytes in video memory");
+            } else {
+                log::debug!("channel control blocks: another {USERD_SLAB_SIZE:#x} bytes in video memory");
+            }
+            self.userd.add_slab(memory, base);
+        }
+        Ok(self.userd.take())
+    }
+
+    pub(crate) fn return_userd(&mut self, slot: UserdSlot) {
+        self.userd.give_back(slot);
     }
 }
 

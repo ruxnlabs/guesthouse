@@ -133,6 +133,10 @@ pub trait Rm {
     /// Maps the page whose writes reach the GPU's doorbell. One serves every channel.
     fn map_doorbell(&mut self, subdevice: Handle, usermode: Handle) -> Result<(), RmError>;
 
+    /// Maps an RM memory object (such as video memory) into this process for CPU access.
+    /// The returned pointer stays valid until the RM client closes.
+    fn map_memory(&mut self, subdevice: Handle, memory: Handle, size: usize) -> Result<*mut u8, RmError>;
+
     /// Tells the GPU a channel has new work. Needs [`Rm::map_doorbell`] first.
     fn ring_doorbell(&mut self, token: u32);
 

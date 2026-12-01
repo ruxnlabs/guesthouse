@@ -8,10 +8,12 @@
 mod area;
 pub mod copy;
 mod list;
+pub(crate) mod userd;
 
 pub use area::Area;
 pub use copy::{COPY_AREA_EXTRA, COPY_WINDOW, CopyChannel};
 pub use list::{LIST_AREA, ListChannel, ListFull};
+use userd::UserdSlot;
 
 use crate::local_window::{
     COMPUTE_SUBCHANNEL, GuestPool, SET_LOCAL_MEMORY_ADDRESS, SET_LOCAL_MEMORY_SIZE, SET_LOCAL_MEMORY_UNITS,
@@ -45,12 +47,12 @@ const SHARE_PARAM_FLAGS: usize = 0x04;
 const SHARE_SYNCHRONOUS: u32 = 0;
 const SHARE_ASYNCHRONOUS: u32 = 1;
 const CHANNEL_PARAM_ERROR_CONTEXT: usize = 0x00;
-const CHANNEL_PARAM_BUFFER: usize = 0x04;
+pub(crate) const CHANNEL_PARAM_BUFFER: usize = 0x04;
 pub(crate) const CHANNEL_PARAM_RING: usize = 0x08;
 pub(crate) const CHANNEL_PARAM_RING_ENTRIES: usize = 0x10;
 const CHANNEL_PARAM_SHARE: usize = 0x18;
 pub(crate) const CHANNEL_PARAM_CONTROL_MEMORY: usize = 0x24;
-const CHANNEL_PARAM_CONTROL_OFFSET: usize = 0x48;
+pub(crate) const CHANNEL_PARAM_CONTROL_OFFSET: usize = 0x48;
 pub(crate) const CHANNEL_PARAM_ENGINE: usize = 0x88;
 
 /// What a channel binds a software class with is not its class number but a number the RM gives
@@ -144,6 +146,12 @@ pub struct ChannelPlace {
     pub area_size: usize,
 }
 
+#[derive(Debug)]
+enum ControlBlock {
+    InArea,
+    InVideo(UserdSlot),
+}
+
 /// See the module documentation.
 #[derive(Debug)]
 pub struct Channel {
@@ -151,6 +159,7 @@ pub struct Channel {
     area: Area,
     area_address: u64,
     memory: Handle,
+    control: ControlBlock,
     group: Handle,
     channel: Handle,
     /// The object that runs deferred controls, which graphics channels have.
@@ -213,57 +222,108 @@ impl Channel {
         )?;
         map_doorbell_once(device, generation)?;
 
+        let control = if generation.userd_in_video_memory {
+            ControlBlock::InVideo(device.take_userd()?)
+        } else {
+            ControlBlock::InArea
+        };
+        let control_memory = match &control {
+            ControlBlock::InArea => memory,
+            ControlBlock::InVideo(slot) => slot.memory,
+        };
+        let control_offset = match &control {
+            ControlBlock::InArea => CONTROL_BLOCK as u64,
+            ControlBlock::InVideo(slot) => slot.offset,
+        };
+
         let zeros = |&(class, size): &(u32, usize)| (class, vec![0; size]);
         let (engine_number, mut classes): (u32, Vec<(u32, Vec<u8>)>) = match engine {
             Engine::Graphics => (ENGINE_GRAPHICS, generation.graphics_classes.iter().map(zeros).collect()),
             Engine::Copy => (ENGINE_COPY_0, vec![(generation.copy_class, vec![0; 8])]),
             Engine::Video(video) => (video.rm_engine, vec![(video.class, video.class_params())]),
         };
-        let mut params = vec![0; sizes.channel_group_params];
-        put32(&mut params, GROUP_PARAM_ERROR_CONTEXT, memory);
-        put32(&mut params, GROUP_PARAM_ADDRESS_SPACE, space.handle);
-        put32(&mut params, GROUP_PARAM_ENGINE, engine_number);
-        let group = device.alloc(device.device, CHANNEL_GROUP, &mut params)?;
 
-        let mut params = vec![0; sizes.context_share_params];
-        put32(&mut params, SHARE_PARAM_ADDRESS_SPACE, space.handle);
-        let share_flags = if engine == Engine::Copy { SHARE_ASYNCHRONOUS } else { SHARE_SYNCHRONOUS };
-        put32(&mut params, SHARE_PARAM_FLAGS, share_flags);
-        let share = device.alloc(group, CONTEXT_SHARE, &mut params)?;
-
-        let mut params = vec![0; sizes.channel_params];
-        put32(&mut params, CHANNEL_PARAM_ERROR_CONTEXT, memory);
-        put32(&mut params, CHANNEL_PARAM_BUFFER, memory);
-        put64(&mut params, CHANNEL_PARAM_RING, place.ring_address);
-        put32(&mut params, CHANNEL_PARAM_RING_ENTRIES, place.ring_entries);
-        put32(&mut params, CHANNEL_PARAM_SHARE, share);
-        put32(&mut params, CHANNEL_PARAM_CONTROL_MEMORY, memory);
-        put64(&mut params, CHANNEL_PARAM_CONTROL_OFFSET, CONTROL_BLOCK as u64);
-        put32(&mut params, CHANNEL_PARAM_ENGINE, engine_number);
-        let channel = device.alloc(group, generation.channel_class, &mut params)?;
-
-        let mut deferred_api = None;
-        let mut compute = None;
-        let mut bind_with = Vec::with_capacity(classes.len());
-        for (class, params) in &mut classes {
-            let object = device.alloc(channel, *class, params)?;
-            let mut binding = *class;
-            if *class == DEFERRED_API {
-                deferred_api = Some(object);
-                binding = class_engine_id(device, channel, object).unwrap_or(*class);
-            }
-            if *class == generation.compute_class {
-                compute = Some(object);
-            }
-            bind_with.push(binding);
+        struct ChannelHandles {
+            group: Handle,
+            channel: Handle,
+            deferred_api: Option<Handle>,
+            compute: Option<Handle>,
+            token: u32,
+            bind_with: Vec<u32>,
         }
-        let mut token = [0; 4];
-        device.control(channel, CONTROL_GET_WORK_SUBMIT_TOKEN, &mut token)?;
-        let mut schedule = SCHEDULE_ENABLED;
-        device.control(group, CONTROL_SCHEDULE_CHANNEL_GROUP, &mut schedule)?;
-        if engine == Engine::Graphics {
-            set_timeslice(device, group, device.graphics_timeslice_micros);
-        }
+
+        let mut group_made = None;
+        let setup = (|| -> Result<ChannelHandles, RmError> {
+            let mut params = vec![0; sizes.channel_group_params];
+            put32(&mut params, GROUP_PARAM_ERROR_CONTEXT, memory);
+            put32(&mut params, GROUP_PARAM_ADDRESS_SPACE, space.handle);
+            put32(&mut params, GROUP_PARAM_ENGINE, engine_number);
+            let group = device.alloc(device.device, CHANNEL_GROUP, &mut params)?;
+            group_made = Some(group);
+
+            let mut params = vec![0; sizes.context_share_params];
+            put32(&mut params, SHARE_PARAM_ADDRESS_SPACE, space.handle);
+            let share_flags = if engine == Engine::Copy { SHARE_ASYNCHRONOUS } else { SHARE_SYNCHRONOUS };
+            put32(&mut params, SHARE_PARAM_FLAGS, share_flags);
+            let share = device.alloc(group, CONTEXT_SHARE, &mut params)?;
+
+            let mut params = vec![0; sizes.channel_params];
+            put32(&mut params, CHANNEL_PARAM_ERROR_CONTEXT, memory);
+            put32(&mut params, CHANNEL_PARAM_BUFFER, memory);
+            put64(&mut params, CHANNEL_PARAM_RING, place.ring_address);
+            put32(&mut params, CHANNEL_PARAM_RING_ENTRIES, place.ring_entries);
+            put32(&mut params, CHANNEL_PARAM_SHARE, share);
+            put32(&mut params, CHANNEL_PARAM_CONTROL_MEMORY, control_memory);
+            put64(&mut params, CHANNEL_PARAM_CONTROL_OFFSET, control_offset);
+            put32(&mut params, CHANNEL_PARAM_ENGINE, engine_number);
+            let channel = device.alloc(group, generation.channel_class, &mut params)?;
+
+            let mut deferred_api = None;
+            let mut compute = None;
+            let mut bind_with = Vec::with_capacity(classes.len());
+            for (class, params) in &mut classes {
+                let object = device.alloc(channel, *class, params)?;
+                let mut binding = *class;
+                if *class == DEFERRED_API {
+                    deferred_api = Some(object);
+                    binding = class_engine_id(device, channel, object).unwrap_or(*class);
+                }
+                if *class == generation.compute_class {
+                    compute = Some(object);
+                }
+                bind_with.push(binding);
+            }
+            let mut token = [0; 4];
+            device.control(channel, CONTROL_GET_WORK_SUBMIT_TOKEN, &mut token)?;
+            let mut schedule = SCHEDULE_ENABLED;
+            device.control(group, CONTROL_SCHEDULE_CHANNEL_GROUP, &mut schedule)?;
+            if engine == Engine::Graphics {
+                set_timeslice(device, group, device.graphics_timeslice_micros);
+            }
+            Ok(ChannelHandles {
+                group,
+                channel,
+                deferred_api,
+                compute,
+                token: u32::from_le_bytes(token),
+                bind_with,
+            })
+        })();
+
+        let ChannelHandles { group, channel, deferred_api, compute, token, bind_with } = match setup {
+            Ok(made) => made,
+            Err(error) => {
+                if let Some(group) = group_made {
+                    let _ = device.free(group);
+                }
+                if let ControlBlock::InVideo(slot) = control {
+                    device.return_userd(slot);
+                }
+                let _ = device.unmap(space, memory, place.area_address, size);
+                let _ = device.free(memory);
+                return Err(error);
+            }
+        };
 
         let first = match engine {
             Engine::Graphics => 0,
@@ -283,11 +343,12 @@ impl Channel {
             area,
             area_address: place.area_address,
             memory,
+            control,
             group,
             channel,
             deferred_api,
             compute,
-            token: u32::from_le_bytes(token),
+            token,
             ring_entries: place.ring_entries,
             setup_words,
             prelude_words: words.len() as u32,
@@ -425,9 +486,29 @@ impl Channel {
         self.token
     }
 
+    fn control_memory(&self) -> Handle {
+        match &self.control {
+            ControlBlock::InArea => self.memory,
+            ControlBlock::InVideo(slot) => slot.memory,
+        }
+    }
+
+    fn control_offset(&self) -> u64 {
+        match &self.control {
+            ControlBlock::InArea => CONTROL_BLOCK as u64,
+            ControlBlock::InVideo(slot) => slot.offset,
+        }
+    }
+
     /// How far through the ring the GPU says it has got.
     pub fn gp_get(&self) -> u32 {
-        self.area.load(CONTROL_BLOCK + GP_GET)
+        match &self.control {
+            ControlBlock::InArea => self.area.load(CONTROL_BLOCK + GP_GET),
+            ControlBlock::InVideo(slot) => {
+                // SAFETY: `slot.ptr` points into a mapped USERD slab that outlives `self`.
+                unsafe { std::ptr::read_volatile(slot.ptr.add(GP_GET).cast::<u32>()) }
+            }
+        }
     }
 
     /// The channel's own handle, for anything that binds to the channel.
@@ -480,10 +561,10 @@ impl Channel {
         put32(&mut params, DEFERRED_PARAM_DEVICE, device.device);
         put32(&mut params, MOVE_PARAM_CLIENT, device.client);
         put32(&mut params, MOVE_PARAM_CHANNEL, self.channel);
-        put32(&mut params, MOVE_PARAM_CONTROL_MEMORY, self.memory);
+        put32(&mut params, MOVE_PARAM_CONTROL_MEMORY, self.control_memory());
         put32(&mut params, MOVE_PARAM_RING_ENTRIES, ring_entries);
         put64(&mut params, MOVE_PARAM_RING, ring_address);
-        put64(&mut params, MOVE_PARAM_CONTROL_OFFSET, CONTROL_BLOCK as u64);
+        put64(&mut params, MOVE_PARAM_CONTROL_OFFSET, self.control_offset());
         device.control(deferred_api, CONTROL_DEFERRED_API, &mut params)
     }
 
@@ -496,7 +577,16 @@ impl Channel {
     pub fn advance<R: Rm>(&self, device: &mut Device<R>, position: u32) {
         // One store. If the GPU read a half-written field it could take the ring as wrapped, and
         // run on past the real end.
-        self.area.store(CONTROL_BLOCK + GP_PUT, position % self.ring_entries);
+        let value = position % self.ring_entries;
+        match &self.control {
+            ControlBlock::InArea => self.area.store(CONTROL_BLOCK + GP_PUT, value),
+            ControlBlock::InVideo(slot) => {
+                // SAFETY: `slot.ptr` points into a mapped USERD slab that outlives `self`.
+                unsafe { std::ptr::write_volatile(slot.ptr.add(GP_PUT).cast::<u32>(), value) };
+                // Flush BAR1 write-combining buffer before ringing the doorbell.
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         device.rm.ring_doorbell(self.token);
     }
 
@@ -507,6 +597,9 @@ impl Channel {
             device.free(handle)?;
         }
         device.free(self.group)?;
+        if let ControlBlock::InVideo(slot) = self.control {
+            device.return_userd(slot);
+        }
         device.unmap(space, self.memory, self.area_address, self.area.size() as u64)?;
         device.free(self.memory)
     }
