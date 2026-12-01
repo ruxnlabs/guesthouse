@@ -54,9 +54,28 @@ nonisolated enum AgentLauncher {
     static func registerAgain(because job: LaunchdJob) async -> Bool {
         let service = SMAppService.agent(plistName: plistName)
         try? await service.unregister()
+        // Registering while launchd still holds the old job gives the old job back, failing as
+        // before (seen on 2026-11-30: two such registrations three seconds apart both ended in
+        // `spawn failed`, and one made after the job had left launchd ran at once).
+        if await !jobGone(within: 5) {
+            _ = await run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(label)"])
+            guard await jobGone(within: 5) else {
+                log.error("launchd kept the agent's old job after it was unregistered")
+                return false
+            }
+        }
         guard case .ready = registerWithLaunchd() else { return false }
         log.notice("launchd's job for the agent was \(String(describing: job), privacy: .public); registered it again")
         return true
+    }
+
+    /// Waits for launchd to hold no job for the agent, and says whether that came.
+    private static func jobGone(within seconds: Int) async -> Bool {
+        for _ in 0..<(seconds * 5) {
+            if await self.job() == .none { return true }
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        return await self.job() == .none
     }
 
     /// Ends an agent that has nothing running, so this app's own can take its place: it is taken
