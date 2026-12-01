@@ -7,6 +7,7 @@
 mod common;
 
 use crate::IntelBackend;
+use crate::card::CardFacts;
 use crate::stage::Stage;
 use crate::xe::abi::{self, Sync};
 use crate::xe::batch;
@@ -16,6 +17,7 @@ use common::*;
 use guesthouse_backend::{Backend, GuestMemory};
 use guesthouse_backend_standin::SparseMemory;
 use guesthouse_core::{Config, MemoryLimits, Session};
+use guesthouse_messages::adapter::AdapterQuery;
 use guesthouse_messages::wire::{set_u32, set_u64, u32_at, u64_at};
 use guesthouse_messages::{Command, HEADER_SIZE};
 use std::time::Duration;
@@ -24,13 +26,19 @@ const COMPUTE_NODE: u32 = 5;
 
 /// A guest on the test card with everything running on the stand-in, and runs held back.
 fn guest_with_work() -> (Guest, FakeXe) {
+    guest_with_work_on(card())
+}
+
+/// The same on `card`, with its memory limits worked out as the daemon does.
+fn guest_with_work_on(card: CardFacts) -> (Guest, FakeXe) {
     let xe = FakeXe::default();
-    let mut backend = IntelBackend::from_card(card()).unwrap();
+    let mut backend = IntelBackend::from_card(card).unwrap();
     let open = || Ok(Box::new(xe.clone()) as Box<dyn Xe + Send>);
     backend.start_work_on_card((Stage::Everything, None), open, None);
     assert_eq!(backend.stage(), Stage::Everything);
     xe.hold_runs();
-    let limits = MemoryLimits::new(backend.facts(), backend.video_memory_cap(), 16 << 30);
+    let limits =
+        MemoryLimits::new(backend.facts(), None, 16 << 30).within_the_card(backend.video_memory_cap());
     let mut config = Config::new(limits);
     config.frame_wait = Duration::ZERO;
     let mut session = Session::new(backend, SparseMemory::new(WINDOW_END), config);
@@ -133,4 +141,21 @@ fn a_batch_that_does_not_end_fails_the_submission_and_nothing_is_sent() {
     let reply = send(&mut session, &submission(queue, 1, &compact_header()));
     assert_ne!(reply, SUCCESS.to_le_bytes(), "the guest hears its queue has stopped");
     assert_eq!(xe.calls_named("exec").len(), sent_before);
+}
+
+#[test]
+fn the_guest_is_told_the_cards_whole_memory_and_may_take_what_the_host_spares() {
+    let (mut session, _) = guest_with_work_on(crate::card::tests::battlemage());
+    let whole = session.backend().facts().video_memory;
+    let spare = session.backend().video_memory_cap().unwrap();
+    assert!(spare < whole, "the host's desktop keeps part of the card");
+
+    let mut sizes = message(Command::QueryAdapter, HEADER_SIZE + 8);
+    set_u32(&mut sizes, HEADER_SIZE, AdapterQuery::SEGMENT_SIZES);
+    set_u32(&mut sizes, HEADER_SIZE + 4, 24);
+    assert_eq!(u64_at(&send(&mut session, &sizes), 4), Ok(whole));
+
+    let budget = send(&mut session, &message(Command::QueryVideoMemory, 0x20));
+    assert_eq!(u64_at(&budget, 0), Ok(spare));
+    assert_eq!(session.video_use().cap, Some(spare));
 }
