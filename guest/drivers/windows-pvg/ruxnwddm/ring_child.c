@@ -8,6 +8,9 @@
 #include "pvg_task.h"
 
 #define CHILD_RECHECK_MS	20
+// A queue call waiting for room looks again this often with no wake: the
+// device's read position moves with no interrupt of its own.
+#define CHILD_ROOM_RECHECK_MS	2
 #define CHILD_SPACE_MS		15000
 #define CHILD_TICKS_PER_MS	10000LL
 #define CHILD_MAX_WORDS		15000
@@ -16,6 +19,23 @@ static volatile ULONG *child_desc(RUXNWDDM_ADAPTER *a, ULONG id)
 {
 	return (volatile ULONG *)((volatile UCHAR *)a->ring.root.va +
 				  RUXNWDDM_CHILD_DESC_AT + (id - 1) * RUXNWDDM_CHILD_DESC_BYTES);
+}
+
+// A ring's lock, with the time waited for it counted when it was not free.
+static void child_lock(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c)
+{
+	RUXNWDDM_CHILD_STATS *s = &a->ring.stats;
+	LARGE_INTEGER none = { 0 };
+	LONG64 start;
+	LONG64 us;
+
+	if (KeWaitForSingleObject(&c->lock.event, Executive, KernelMode, FALSE, &none) == STATUS_SUCCESS)
+		return;
+	start = KeQueryPerformanceCounter(NULL).QuadPart;
+	ruxnwddm_lock(&c->lock);
+	us = ruxnwddm_child_us_since(s, start);
+	InterlockedIncrement64(&s->lock_waits);
+	InterlockedExchangeAdd64(&s->lock_us, us);
 }
 
 void ruxnwddm_children_init(RUXNWDDM_ADAPTER *a)
@@ -29,7 +49,7 @@ void ruxnwddm_children_init(RUXNWDDM_ADAPTER *a)
 		RtlZeroMemory(c, sizeof(*c));
 		c->id = i;
 		ruxnwddm_lock_init(&c->lock);
-		KeInitializeEvent(&c->wake, SynchronizationEvent, FALSE);
+		ruxnwddm_child_wake_init(c);
 	}
 }
 
@@ -43,7 +63,7 @@ void ruxnwddm_children_stop(RUXNWDDM_ADAPTER *a)
 		if (c->defined) {
 			c->defined = FALSE;
 			InterlockedIncrement(&c->generation);
-			KeSetEvent(&c->wake, IO_NO_INCREMENT, FALSE);
+			ruxnwddm_child_wake_all(a, c);
 		}
 	}
 }
@@ -51,6 +71,7 @@ void ruxnwddm_children_stop(RUXNWDDM_ADAPTER *a)
 void ruxnwddm_children_irq(RUXNWDDM_ADAPTER *a)
 {
 	ULONG i;
+	BOOLEAN advanced = FALSE;
 
 	if (!a->ring.mem || !a->ring.root.va)
 		return;
@@ -62,6 +83,7 @@ void ruxnwddm_children_irq(RUXNWDDM_ADAPTER *a)
 			continue;
 		s = a->ring.mem[i];
 		if ((LONG)s != c->irq_stamp) {
+			ruxnwddm_child_completed(a, c, (ULONG)c->irq_stamp, s, &advanced);
 			InterlockedExchange(&c->irq_stamp, (LONG)s);
 			InterlockedExchange(&c->need_wake, 1);
 		}
@@ -70,6 +92,8 @@ void ruxnwddm_children_irq(RUXNWDDM_ADAPTER *a)
 			InterlockedExchange(&c->need_wake, 1);
 		}
 	}
+	if (advanced)
+		InterlockedIncrement64(&a->ring.stats.irq_children);
 }
 
 void ruxnwddm_children_dpc(RUXNWDDM_ADAPTER *a)
@@ -80,7 +104,7 @@ void ruxnwddm_children_dpc(RUXNWDDM_ADAPTER *a)
 		RUXNWDDM_CHILD_RING *c = &a->ring.children[i];
 
 		if (InterlockedExchange(&c->need_wake, 0))
-			KeSetEvent(&c->wake, IO_NO_INCREMENT, FALSE);
+			ruxnwddm_child_wake_all(a, c);
 	}
 }
 
@@ -188,7 +212,7 @@ void ruxnwddm_child_free(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c)
 
 	c->defined = FALSE;
 	InterlockedIncrement(&c->generation);
-	KeSetEvent(&c->wake, IO_NO_INCREMENT, FALSE);
+	ruxnwddm_child_wake_all(a, c);
 
 	status = ruxnwddm_ring_send(a, RUXNPVG_CMD_DELETE_RING, &id, 1, 0);
 	if (!NT_SUCCESS(status)) {
@@ -301,14 +325,22 @@ NTSTATUS ruxnwddm_child_queue(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c, ULONG
 	LONGLONG deadline = (LONGLONG)KeQueryInterruptTime() + CHILD_SPACE_MS * CHILD_TICKS_PER_MS;
 	ULONG64 stamp;
 	ULONG at, i;
+	LONG64 stalled_at = 0;
+	RUXNWDDM_CHILD_WAITER w;
+	BOOLEAN listed = FALSE;
 
 	if (!c || words > CHILD_MAX_WORDS)
 		return STATUS_INVALID_PARAMETER;
+	InterlockedIncrement64(&a->ring.stats.queue_calls);
 
 	for (;;) {
-		ruxnwddm_lock(&c->lock);
+		if (listed)
+			KeClearEvent(&w.event);
+		child_lock(a, c);
 		if (!a->ring.on || !c->defined) {
 			ruxnwddm_unlock(&c->lock);
+			if (listed)
+				ruxnwddm_child_waiter_remove(c, &w);
 			return STATUS_DEVICE_NOT_READY;
 		}
 		child_look(a, c);
@@ -316,30 +348,42 @@ NTSTATUS ruxnwddm_child_queue(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c, ULONG
 			break;
 		ruxnwddm_unlock(&c->lock);
 
-		{
-			ULONG spins;
-
-			for (spins = 0; spins < 40; spins++) {
-				KeStallExecutionProcessor(10);
-				if (!a->ring.on || !c->defined)
-					break;
-				if (child_has_room(a, c, length))
-					break;
-			}
-			if (spins < 40)
-				continue;
+		if (!stalled_at) {
+			stalled_at = KeQueryPerformanceCounter(NULL).QuadPart;
+			InterlockedIncrement64(&a->ring.stats.queue_stalled);
 		}
 
-		if ((LONGLONG)KeQueryInterruptTime() >= deadline)
+		if ((LONGLONG)KeQueryInterruptTime() >= deadline) {
+			ruxnwddm_child_stall_done(a, stalled_at);
+			if (listed)
+				ruxnwddm_child_waiter_remove(c, &w);
 			return STATUS_DEVICE_BUSY;
+		}
+		// Listed before the next look, so the completion that frees
+		// room wakes this thread whoever else waits on the ring.
+		if (!listed) {
+			ruxnwddm_child_waiter_add(c, &w);
+			listed = TRUE;
+			continue;
+		}
+		// Room comes with a completion (a command done frees its slot
+		// and the bytes the device has read), which wakes this thread.
+		// No spinning; the timeout is only the safety net, counted when
+		// it finds the room already there.
 		{
-			LARGE_INTEGER wait_slice;
+			LONGLONG slept;
 
-			wait_slice.QuadPart = -1 * CHILD_TICKS_PER_MS;
-			KeWaitForSingleObject(&c->wake, Executive, KernelMode, FALSE, &wait_slice);
+			InterlockedIncrement64(&a->ring.stats.space_waits);
+			if (ruxnwddm_child_sleep(&w, CHILD_ROOM_RECHECK_MS * CHILD_TICKS_PER_MS, &slept) &&
+			    child_has_room(a, c, length))
+				ruxnwddm_child_wake_missed(a, TRUE, slept);
 		}
 	}
 
+	if (listed)
+		ruxnwddm_child_waiter_remove(c, &w);
+	if (stalled_at)
+		ruxnwddm_child_stall_done(a, stalled_at);
 	stamp = child_next_stamp(c);
 	at = c->written;
 	ruxnwddm_child_job_add(c, stamp, at, length);
@@ -362,22 +406,37 @@ NTSTATUS ruxnwddm_child_queue(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c, ULONG
 	return STATUS_SUCCESS;
 }
 
+// Whether a stamp of a ring is reached, or its task's use of the ring is
+// over. No lock and no wait: a refused command is only seen here once a
+// waiter has had the device skip it (child_look).
+BOOLEAN ruxnwddm_child_done(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c, LONG generation, ULONG64 stamp)
+{
+	if (!c || !stamp || c->generation != generation || !c->defined)
+		return TRUE;
+	return (ULONG64)child_advance_completed(a, c) >= stamp;
+}
+
 NTSTATUS ruxnwddm_child_wait(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c, LONG generation,
 			     ULONG64 stamp, ULONG timeout_ms)
 {
 	LONGLONG deadline = (LONGLONG)KeQueryInterruptTime() + (LONGLONG)timeout_ms * CHILD_TICKS_PER_MS;
+	RUXNWDDM_CHILD_WAITER w;
+	BOOLEAN listed = FALSE;
+	NTSTATUS status;
 
 	if (!c || !stamp)
 		return STATUS_SUCCESS;
 
 	for (;;) {
-		NTSTATUS status = STATUS_PENDING;
-		LONGLONG left, slice;
-		LARGE_INTEGER wait;
+		LONGLONG left, slice, slept;
 
+		status = STATUS_PENDING;
+		// Cleared before the look: a wake after it stays set.
+		if (listed)
+			KeClearEvent(&w.event);
 		// Under the lock, so a refusal another thread noted is seen, and
 		// the ring's memory of refusals is not reset under us.
-		ruxnwddm_lock(&c->lock);
+		child_lock(a, c);
 		if (c->generation == generation && c->defined)
 			child_look(a, c);
 		if ((ULONG64)child_advance_completed(a, c) >= stamp)
@@ -387,16 +446,30 @@ NTSTATUS ruxnwddm_child_wait(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c, LONG g
 			status = STATUS_DEVICE_NOT_READY;
 		ruxnwddm_unlock(&c->lock);
 		if (status != STATUS_PENDING)
-			return status;
+			break;
 
-		if (timeout_ms == 0)
-			return STATUS_TIMEOUT;
-
+		if (timeout_ms == 0) {
+			status = STATUS_TIMEOUT;
+			break;
+		}
 		left = deadline - (LONGLONG)KeQueryInterruptTime();
-		if (left <= 0)
-			return STATUS_IO_TIMEOUT;
+		if (left <= 0) {
+			status = STATUS_IO_TIMEOUT;
+			break;
+		}
+		// Listed, then one more look before sleeping: no completion
+		// between the look and the sleep goes unseen.
+		if (!listed) {
+			ruxnwddm_child_waiter_add(c, &w);
+			listed = TRUE;
+			continue;
+		}
 		slice = min(left, CHILD_RECHECK_MS * CHILD_TICKS_PER_MS);
-		wait.QuadPart = -slice;
-		KeWaitForSingleObject(&c->wake, Executive, KernelMode, FALSE, &wait);
+		InterlockedIncrement64(&a->ring.stats.sleeps);
+		if (ruxnwddm_child_sleep(&w, slice, &slept) && ruxnwddm_child_done(a, c, generation, stamp))
+			ruxnwddm_child_wake_missed(a, FALSE, slept);
 	}
+	if (listed)
+		ruxnwddm_child_waiter_remove(c, &w);
+	return status;
 }

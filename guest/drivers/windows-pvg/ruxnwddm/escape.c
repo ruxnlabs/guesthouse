@@ -152,6 +152,37 @@ static void fill_pvg_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_pvg_info *
 	info->mapper_power_downs = (unsigned long long)a->pvg->screen.mapper_power_downs;
 	info->mapper_started = (unsigned long long)a->pvg->screen.mapper_started;
 	info->flip_failures_before_power_up = a->flip.failures_before_power_up;
+	{
+		const RUXNWDDM_CHILD_STATS *s = &a->ring.stats;
+		struct ruxnwddm_escape_child_stats *c = &info->child;
+
+		c->queue_calls = s->queue_calls;
+		c->queue_stalled = s->queue_stalled;
+		c->space_waits = s->space_waits;
+		c->space_us = s->space_us;
+		c->space_max_us = s->space_max_us;
+		c->lock_waits = s->lock_waits;
+		c->lock_us = s->lock_us;
+		c->wait_calls = s->wait_calls;
+		c->wait_us = s->wait_us;
+		c->wait_max_us = s->wait_max_us;
+		c->irq_children = s->irq_children;
+		c->irq_stamps = s->irq_stamps;
+		c->irq_first_qpc = s->irq_first_qpc;
+		c->irq_last_qpc = s->irq_last_qpc;
+		for (ULONG i = 0; i < RUXNWDDM_LATENCY_BUCKETS; i++)
+			c->latency[i] = s->latency[i];
+		c->latency_max_us = s->latency_max_us;
+		c->qpc_frequency = s->qpc_frequency;
+		info->wake_none = s->wake_none;
+		for (ULONG i = 0; i < RUXNWDDM_WAKE_BUCKETS; i++)
+			info->wake_waiters[i] = s->wake_waiters[i];
+		info->wake_sleeps = s->sleeps;
+		info->wake_missed = s->wake_missed;
+		info->wake_missed_us = s->wake_missed_us;
+		info->wake_space_missed = s->space_wake_missed;
+		info->wake_space_missed_us = s->space_wake_missed_us;
+	}
 	for (ULONG i = 0; i < RUXNWDDM_SUBMIT_PROCESSES; i++) {
 		info->submit_pid[i] = a->pvg->submit_pid[i];
 		info->submit_done[i] = a->pvg->submit_done[i];

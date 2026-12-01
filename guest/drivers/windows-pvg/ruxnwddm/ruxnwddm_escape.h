@@ -131,6 +131,14 @@ struct ruxnwddm_escape_pvg {
 #define RUXNWDDM_SUBMIT_PROCESSES	32
 #define RUXNWDDM_IMAGE_NAME		16	// as the kernel keeps it, 15 characters
 
+struct ruxnwddm_escape_child_stats {
+	unsigned long long queue_calls, queue_stalled, space_waits, space_us, space_max_us;
+	unsigned long long lock_waits, lock_us, wait_calls, wait_us, wait_max_us;
+	unsigned long long irq_children, irq_stamps, irq_first_qpc, irq_last_qpc;
+	unsigned long long latency[7];
+	unsigned long long latency_max_us, qpc_frequency;
+};
+
 struct ruxnwddm_escape_pvg_info {
 	struct ruxnwddm_escape_header header;
 	struct ruxnpvg_task_info tasks;
@@ -162,6 +170,15 @@ struct ruxnwddm_escape_pvg_info {
 	unsigned int submit_done[RUXNWDDM_SUBMIT_PROCESSES];
 	unsigned int submit_refused[RUXNWDDM_SUBMIT_PROCESSES];
 	char submit_image[RUXNWDDM_SUBMIT_PROCESSES][RUXNWDDM_IMAGE_NAME];
+	// The child rings' waits and delays (RUXNWDDM_CHILD_STATS, ruxnwddm.h).
+	struct ruxnwddm_escape_child_stats child;
+	// The child rings' wakes (ring_wake.c): wakes by the waiters they
+	// found (none, 1, 2, 3, 4 or more), sleeps, and sleeps whose
+	// safety-net timeout found the condition already true (a missed wake
+	// or a late interrupt), with the time slept; for stamps and for room.
+	unsigned long long wake_none, wake_waiters[4];
+	unsigned long long wake_sleeps, wake_missed, wake_missed_us;
+	unsigned long long wake_space_missed, wake_space_missed_us;
 };
 
 // RUXNWDDM_ESCAPE_ALLOCATIONS: the first RUXNWDDM_ALLOCATIONS_MOST live

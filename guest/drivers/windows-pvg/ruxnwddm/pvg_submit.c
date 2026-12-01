@@ -242,7 +242,7 @@ NTSTATUS pvg_task_wait(RUXNWDDM_CLIENT *client, const struct ruxnpvg_wait *args)
 		timeout_ms = (ULONG)ms;
 	}
 	ruxnwddm_unlock(&client->lock);
-	status = ruxnwddm_child_wait(pvg->adapter, child, generation, args->stamp, timeout_ms);
+	status = ruxnwddm_child_wait_counted(pvg->adapter, child, generation, args->stamp, timeout_ms);
 	ruxnwddm_lock(&client->lock);
 	return status;
 }

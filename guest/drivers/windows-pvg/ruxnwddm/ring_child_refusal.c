@@ -38,6 +38,8 @@ void ruxnwddm_child_job_add(RUXNWDDM_CHILD_RING *c, ULONG64 stamp, ULONG start, 
 	job->stamp = stamp;
 	job->start = start;
 	job->length = length;
+	// Last, so an interrupt that reads it finds the rest in place.
+	InterlockedExchange64(&job->queued_at, KeQueryPerformanceCounter(NULL).QuadPart);
 }
 
 // The stamp of the command in flight whose bytes lie at the place AT, or 0

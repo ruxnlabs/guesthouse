@@ -21,7 +21,7 @@
 #include "ruxnwddm_escape.h"
 #include "full.h"
 
-#define RUXNWDDM_DRIVER_VERSION		0x0003006cu	// 0.3.108
+#define RUXNWDDM_DRIVER_VERSION		0x0003006du	// 0.3.109
 
 // The device's PCI ids. The driver checks them before it maps anything.
 #define RUXNWDDM_VENDOR_ID		0x106B
@@ -152,11 +152,56 @@ typedef struct _RUXNWDDM_CHILD_JOB {
 	ULONG64 stamp;			// 0: the slot was never used
 	ULONG start;			// the ring's written counter at the command
 	ULONG length;
+	volatile LONG64 queued_at;	// KeQueryPerformanceCounter at the queue; 0 once its interrupt was seen
 } RUXNWDDM_CHILD_JOB;
+
+// Counters of the child rings, all of them together, for wddmtool pvg
+// (ruxnwddm_escape_child_stats has the same fields in the same order). Only
+// interlocked adds, so they are always on. Times are microseconds.
+#define RUXNWDDM_WAKE_BUCKETS		4	// 1, 2, 3, 4 or more waiters
+#define RUXNWDDM_LATENCY_BUCKETS	7	// <250 us, <500, <1 ms, <2, <4, <8, more
+typedef struct _RUXNWDDM_CHILD_STATS {
+	volatile LONG64 queue_calls;		// ruxnwddm_child_queue calls
+	volatile LONG64 queue_stalled;		// of them, the calls that found no room at first
+	volatile LONG64 space_waits;		// sleeps waiting for room, woken by completions
+	volatile LONG64 space_us;		// time from the first no-room to room (or giving up)
+	volatile LONG64 space_max_us;
+	volatile LONG64 lock_waits;		// ring lock taken after a wait (queue, wait)
+	volatile LONG64 lock_us;
+	volatile LONG64 wait_calls;		// WAIT controls (pvg_task_wait)
+	volatile LONG64 wait_us;
+	volatile LONG64 wait_max_us;
+	volatile LONG64 irq_children;		// interrupts that completed a child ring's commands
+	volatile LONG64 irq_stamps;		// commands those completed
+	volatile LONG64 irq_first_qpc, irq_last_qpc;	// the first and the last of them
+	volatile LONG64 latency[RUXNWDDM_LATENCY_BUCKETS];	// queue to interrupt, per command
+	volatile LONG64 latency_max_us;
+	volatile LONG64 qpc_frequency;
+	// The waiters' wakes (ring_wake.c). A completion's DPC wakes every
+	// waiter of the ring: how many there were (1, 2, 3, 4 or more), and
+	// wakes that found none. A waiter whose safety-net timeout ran out with
+	// its condition already true missed its wake (or the interrupt came
+	// late): counted with the time it slept, for a stamp and for room.
+	volatile LONG64 wake_none;
+	volatile LONG64 wake_waiters[RUXNWDDM_WAKE_BUCKETS];
+	volatile LONG64 sleeps, wake_missed, wake_missed_us;
+	volatile LONG64 space_wake_missed, space_wake_missed_us;
+} RUXNWDDM_CHILD_STATS;
+
+// A thread waiting on a child ring: its own event, on the ring's list while
+// it waits, set by every wake of the ring (ring_wake.c).
+typedef struct _RUXNWDDM_CHILD_WAITER {
+	LIST_ENTRY link;
+	KEVENT event;
+} RUXNWDDM_CHILD_WAITER;
 
 typedef struct _RUXNWDDM_CHILD_RING {
 	RUXNWDDM_LOCK lock;
-	KEVENT wake;
+	// The threads waiting on the ring for a stamp or for room, each on
+	// its own event (ring_wake.c). A single event set by the DPC woke
+	// only one of them; the others slept to their recheck.
+	KSPIN_LOCK waiters_lock;
+	LIST_ENTRY waiters;
 	ULONG id;
 	BOOLEAN in_use;
 	BOOLEAN defined;
@@ -202,6 +247,7 @@ typedef struct _RUXNWDDM_RING {
 	volatile LONG irq_stamp;
 	volatile LONG faulted;
 	KSPIN_LOCK child_alloc_lock;
+	RUXNWDDM_CHILD_STATS stats;
 	RUXNWDDM_CHILD_RING children[RUXNWDDM_CHILD_MAX_ID + 1];
 } RUXNWDDM_RING;
 
@@ -359,6 +405,19 @@ NTSTATUS ruxnwddm_child_alloc(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING **out);
 void ruxnwddm_child_free(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *child);
 NTSTATUS ruxnwddm_child_queue(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *child, ULONG number,
 			     const ULONG *payload, ULONG words, ULONG64 *stamp_out);
+LONG64 ruxnwddm_child_us_since(RUXNWDDM_CHILD_STATS *s, LONG64 start_qpc);
+void ruxnwddm_child_stall_done(RUXNWDDM_ADAPTER *a, LONG64 start);
+void ruxnwddm_child_completed(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c, ULONG old, ULONG new,
+			      BOOLEAN *advanced);
+void ruxnwddm_child_wake_init(RUXNWDDM_CHILD_RING *child);
+void ruxnwddm_child_wake_all(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *child);
+void ruxnwddm_child_waiter_add(RUXNWDDM_CHILD_RING *child, RUXNWDDM_CHILD_WAITER *w);
+void ruxnwddm_child_waiter_remove(RUXNWDDM_CHILD_RING *child, RUXNWDDM_CHILD_WAITER *w);
+BOOLEAN ruxnwddm_child_sleep(RUXNWDDM_CHILD_WAITER *w, LONGLONG slice_100ns, LONGLONG *slept_100ns);
+void ruxnwddm_child_wake_missed(RUXNWDDM_ADAPTER *a, BOOLEAN space, LONGLONG slept_100ns);
+BOOLEAN ruxnwddm_child_done(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *child, LONG generation, ULONG64 stamp);
+NTSTATUS ruxnwddm_child_wait_counted(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *child, LONG generation,
+				     ULONG64 stamp, ULONG timeout_ms);
 NTSTATUS ruxnwddm_child_wait(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *child, LONG generation,
 			    ULONG64 stamp, ULONG timeout_ms);
 

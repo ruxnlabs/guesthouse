@@ -310,6 +310,7 @@ static int info(void)
 }
 
 #define PUT(s, field) put_line(#field, (s).field)
+#define CHILD(field) put_line("child_" #field, in.child.field)
 
 static int pvg(void)
 {
@@ -414,6 +415,45 @@ static int pvg(void)
 		put_dec(in.submit_refused[i]);
 		put_str("\r\n");
 	}
+	// The child rings' waits and delays, in microseconds where named so
+	// (RUXNWDDM_CHILD_STATS). irq_*_qpc count in qpc_frequency a second.
+	CHILD(queue_calls);
+	CHILD(queue_stalled);
+	CHILD(space_waits);
+	CHILD(space_us);
+	CHILD(space_max_us);
+	CHILD(lock_waits);
+	CHILD(lock_us);
+	CHILD(wait_calls);
+	CHILD(wait_us);
+	CHILD(wait_max_us);
+	CHILD(irq_children);
+	CHILD(irq_stamps);
+	CHILD(irq_first_qpc);
+	CHILD(irq_last_qpc);
+	CHILD(qpc_frequency);
+	CHILD(latency_max_us);
+	for (UINT i = 0; i < 7; i++) {
+		put_str("child_latency_bucket ");
+		put_dec(i);
+		put_char(' ');
+		put_dec(in.child.latency[i]);
+		put_str("\r\n");
+	}
+	// The child rings' wakes (ring_wake.c): *_missed should stay near 0.
+	PUT(in, wake_none);
+	for (UINT i = 0; i < 4; i++) {
+		put_str("wake_waiters_");
+		put_dec(i + 1);
+		put_str(i == 3 ? "_or_more " : " ");
+		put_dec(in.wake_waiters[i]);
+		put_str("\r\n");
+	}
+	PUT(in, wake_sleeps);
+	PUT(in, wake_missed);
+	PUT(in, wake_missed_us);
+	PUT(in, wake_space_missed);
+	PUT(in, wake_space_missed_us);
 	return 0;
 }
 
