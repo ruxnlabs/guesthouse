@@ -24,7 +24,7 @@ I'm saying the awkward parts first, because you should know them before you buil
 
 ## What doesn't work yet
 
-- No signed release. Nothing here has been notarised, and the driver package isn't published, so an install from a clean Mac stops at the driver step and offers to go on without it.
+- There is no stable release yet, only nightly builds. The nightly builds are signed with a Developer ID and notarised. The Windows and Linux guest driver packages are published, and an install downloads them.
 - Windows needs an installer you download yourself. Microsoft's page can't be automated.
 - Shared folders are not built. A Windows machine has no sound, and no machine has a microphone.
 - A snapshot of a running machine. A machine has to be turned off to take one or go back to one, and its disk has to be on an APFS volume with its folder.
