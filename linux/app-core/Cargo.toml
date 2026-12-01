@@ -3,7 +3,8 @@ name = "guesthouse-app-core"
 description = "Everything the desktop app does that needs no display: machines, tasks, setup and the VM's start."
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# rar-rs needs 1.95.
+rust-version = "1.95"
 publish.workspace = true
 license.workspace = true
 
@@ -101,6 +102,8 @@ sha2 = "0.11"
 rustix = { version = "1", features = ["fs", "net", "process"] }
 # The helper's mDNS responder, which announces a shared machine as remoteman's viewers look for it.
 mdns-sd = { version = "0.22", default-features = false }
+# Reads Intel's driver installer, which keeps its files in a RAR5 archive inside an exe.
+rar-rs = "0.17"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # ptrace, for a test that QEMU's jail refuses it.

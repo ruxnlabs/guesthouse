@@ -3,8 +3,8 @@ name = "guesthouse-app"
 description = "The desktop app: a library of machines, their settings, first-run setup and the viewer's shell."
 version.workspace = true
 edition.workspace = true
-# GTK's Rust bindings need this.
-rust-version = "1.92"
+# GTK's bindings and guesthouse-app-core (rar-rs) need this.
+rust-version = "1.95"
 publish.workspace = true
 license.workspace = true
 
