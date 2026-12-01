@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! The clipboard's two parts in an installed Windows machine: virtio-win's serial driver, which the
+//! clipboard's port needs, and the helper that talks over it. A new install puts both in at its
+//! first logon; a machine installed before that has the port (`launch::has_clipboard_port`) and
+//! neither. They go in the way a driver update does, as two more entries on the stick's list
+//! (`carrier`), each with its own script (`scripts`) and its own result line:
+//!
+//! ```text
+//! guesthouse: virtio-serial ok 0.1.302          in the store, and the port's device runs it
+//! guesthouse: virtio-serial later 0.1.302       in the store; the device takes it at the next start
+//! guesthouse: virtio-serial failed 0xnostore
+//! guesthouse: clipboard-helper ok ready         in Program Files and named in the Run key
+//! guesthouse: clipboard-helper ok sign-in       the same, but whoever is signed in must sign in again
+//! guesthouse: clipboard-helper failed exit-1
+//! ```
+//!
+//! **When they go.** A machine that has not reported a part as in gets it carried along with any
+//! driver request (after the driver's entry, so they never hold it up), and can ask for both alone
+//! (`Action::Clipboard`). What the guest says is kept per part (`Record`), so a part reported in is
+//! not sent again. A part whose files cannot be had is left out, never the driver: the serial
+//! driver's three files are fetched and checked against their pins exactly as the install does
+//! (`virtio_win`), and the helper's two are in the app.
+
+mod scripts;
+
+pub use scripts::{helper_script, serial_script};
+
+use super::carrier::{CLIPBOARD_HELPER, Entry, VIRTIO_SERIAL};
+use super::offer::{self, Action, Facts, Offer};
+use super::report::{is_code, our_lines};
+use super::request::{Pending, Stage};
+use super::windows_task::ONE_TIME_COMMAND;
+use crate::install::fetch::Transport;
+use crate::install::plan::Guest;
+use crate::install::virtio_win::VirtioDriver;
+use crate::install::windows::clipboard_helper_files;
+use crate::store::MACHINE_FILE;
+use guesthouse_update_check::is_version;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// The words after an entry's result line. `restart` is never one: the task restarts Windows for it.
+const OK: &str = "ok";
+const LATER: &str = "later";
+const READY: &str = "ready";
+const SIGN_IN: &str = "sign-in";
+
+/// What the guest last said of each part, in the machine's folder.
+const RECORD_FILE: &str = "clipboard-parts.json";
+
+/// One of the clipboard's parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Part {
+    VirtioSerial,
+    ClipboardHelper,
+}
+
+impl Part {
+    /// Both, in the order they go on the list.
+    pub const ALL: [Part; 2] = [Part::VirtioSerial, Part::ClipboardHelper];
+
+    pub fn entry(self) -> Entry {
+        match self {
+            Part::VirtioSerial => VIRTIO_SERIAL,
+            Part::ClipboardHelper => CLIPBOARD_HELPER,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Part::VirtioSerial => "Serial port driver",
+            Part::ClipboardHelper => "Clipboard helper",
+        }
+    }
+
+    /// The entry's script, as it goes on the stick.
+    pub fn script(self) -> String {
+        match self {
+            Part::VirtioSerial => serial_script(),
+            Part::ClipboardHelper => helper_script(),
+        }
+    }
+}
+
+/// What one part's entry said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Said {
+    /// The serial driver of this virtio-win version is in, and the port's device runs it.
+    SerialIn {
+        version: String,
+    },
+    /// The serial driver is in the store, and the device takes it at the next start.
+    SerialLater {
+        version: String,
+    },
+    /// The helper is in; `sign_in` when whoever is signed in must sign in again for it to start.
+    HelperIn {
+        sign_in: bool,
+    },
+    Failed {
+        code: String,
+    },
+}
+
+impl Said {
+    /// Whether the start-time task counts it as done, and so whether a request can end on it.
+    pub fn is_final(&self) -> bool {
+        !matches!(self, Said::SerialLater { .. })
+    }
+}
+
+/// The last thing each part's entry said.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Heard {
+    pub serial: Option<Said>,
+    pub helper: Option<Said>,
+}
+
+impl Heard {
+    pub fn of(&self, part: Part) -> Option<&Said> {
+        match part {
+            Part::VirtioSerial => self.serial.as_ref(),
+            Part::ClipboardHelper => self.helper.as_ref(),
+        }
+    }
+}
+
+/// Reads what the parts' entries said. Only whole lines of the shapes above are taken; the last
+/// one of each part counts.
+pub fn parse(text: &str) -> Heard {
+    let mut heard = Heard::default();
+    let serial = format!("{} ", VIRTIO_SERIAL.result_line());
+    let helper = format!("{} ", CLIPBOARD_HELPER.result_line());
+    for line in our_lines(text) {
+        if let Some(rest) = line.strip_prefix(&serial) {
+            let said = match rest.split(' ').collect::<Vec<_>>().as_slice() {
+                [OK, version] if is_version(version) => Said::SerialIn { version: (*version).into() },
+                [LATER, version] if is_version(version) => Said::SerialLater { version: (*version).into() },
+                ["failed", code] if is_code(code) => Said::Failed { code: (*code).into() },
+                _ => continue,
+            };
+            heard.serial = Some(said);
+        } else if let Some(rest) = line.strip_prefix(&helper) {
+            let said = match rest.split(' ').collect::<Vec<_>>().as_slice() {
+                [OK, READY] => Said::HelperIn { sign_in: false },
+                [OK, SIGN_IN] => Said::HelperIn { sign_in: true },
+                ["failed", code] if is_code(code) => Said::Failed { code: (*code).into() },
+                _ => continue,
+            };
+            heard.helper = Some(said);
+        }
+    }
+    heard
+}
+
+/// What the guest has said of the parts, kept as the driver's version is kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    /// The virtio-win version whose serial driver the guest said is in and running.
+    pub serial: Option<String>,
+    /// The guest said the helper is in.
+    pub helper: bool,
+    /// Each part's last failure, until it goes in.
+    pub serial_failed: Option<String>,
+    pub helper_failed: Option<String>,
+    /// The serial driver is in the store and the device takes it at the next start.
+    pub serial_next_start: bool,
+    /// The helper went in while someone was signed in, during the start that is still running.
+    pub sign_in: bool,
+}
+
+impl Record {
+    pub fn has(&self, part: Part) -> bool {
+        match part {
+            Part::VirtioSerial => self.serial.is_some(),
+            Part::ClipboardHelper => self.helper,
+        }
+    }
+}
+
+pub fn record(machine: &Path) -> Record {
+    fs::read_to_string(machine.join(RECORD_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save(machine: &Path, record: &Record) {
+    if let Ok(text) = serde_json::to_string_pretty(record) {
+        let _ = fs::write(machine.join(RECORD_FILE), text);
+    }
+}
+
+/// Keeps what the parts' entries said. Reading the same report again changes nothing.
+pub fn keep_heard(machine: &Path, heard: &Heard) {
+    if heard == &Heard::default() {
+        return;
+    }
+    let before = record(machine);
+    let mut now = before.clone();
+    match &heard.serial {
+        Some(Said::SerialIn { version }) => {
+            now.serial = Some(version.clone());
+            now.serial_failed = None;
+            now.serial_next_start = false;
+        }
+        Some(Said::SerialLater { .. }) => now.serial_next_start = true,
+        Some(Said::Failed { code }) => now.serial_failed = Some(code.clone()),
+        _ => {}
+    }
+    match &heard.helper {
+        Some(Said::HelperIn { sign_in }) => {
+            now.helper = true;
+            now.helper_failed = None;
+            now.sign_in = *sign_in;
+        }
+        Some(Said::Failed { code }) => now.helper_failed = Some(code.clone()),
+        _ => {}
+    }
+    if now != before {
+        save(machine, &now);
+    }
+}
+
+/// Forgets that someone must sign in again: once the machine has been off (or, at an install,
+/// restarted by its first logon) everyone signs in afresh and the helper starts.
+pub fn forget_sign_in(machine: &Path) {
+    let mut now = record(machine);
+    if now.sign_in {
+        now.sign_in = false;
+        save(machine, &now);
+    }
+}
+
+/// Whether the machine has the clipboard's port: its file names the kind the app gives one.
+fn has_port(machine: &Path) -> bool {
+    let kind = fs::read_to_string(machine.join(MACHINE_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|file| file["kind"].as_str().map(str::to_owned));
+    kind.is_some_and(|kind| crate::launch::has_clipboard_port(&kind))
+}
+
+/// The parts a Windows machine with the port has not reported as in, in the order they go.
+pub fn wanted(machine: &Path, guest: Option<Guest>) -> Vec<Part> {
+    if guest != Some(Guest::Windows) || !has_port(machine) {
+        return Vec::new();
+    }
+    let record = record(machine);
+    Part::ALL.into_iter().filter(|part| !record.has(*part)).collect()
+}
+
+/// Why Install Clipboard Support is off, in the words the app shows under it.
+pub const GOING_IN: &str = "The clipboard's parts go in with what is waiting for the machine's next start.";
+pub const RUNNING: &str = "Shut the machine down first: the clipboard's parts go in at its next start.";
+
+/// The Clipboard section's button, when the machine wants a part. `carried` says the request
+/// waiting on the stick, if any, carries the parts.
+pub fn offer(facts: &Facts, wanted: &[Part], carried: bool) -> Option<Offer> {
+    if wanted.is_empty() || facts.guest != Some(Guest::Windows) {
+        return None;
+    }
+    let off_because = if !facts.install_finished {
+        Some(offer::INSTALL_NOT_FINISHED)
+    } else if facts.pending && carried {
+        Some(GOING_IN)
+    } else if facts.pending {
+        Some(offer::WAITING)
+    } else if facts.running {
+        Some(RUNNING)
+    } else {
+        None
+    };
+    Some(Offer { action: Action::Clipboard, off_because })
+}
+
+/// The parts whose files are in hand, ready to go on a stick.
+#[derive(Debug, Default)]
+pub struct Ready {
+    pub parts: Vec<Part>,
+    /// The serial driver's files, each checked against its pin.
+    serial_files: Vec<PathBuf>,
+    /// Why a wanted part was left out.
+    pub left_out: Option<String>,
+}
+
+/// Gets the files of each part in `wanted`: the serial driver's fetched and checked against their
+/// pins (`serial` is `virtio_win::SERIAL`, a stand-in in the tests). A part that cannot be had is
+/// left out and said why; the others go on.
+pub fn gather(
+    wanted: &[Part],
+    serial: &VirtioDriver,
+    transport: &mut dyn Transport,
+    downloads: &Path,
+) -> Ready {
+    let mut ready = Ready::default();
+    for &part in wanted {
+        if part == Part::VirtioSerial {
+            // Checked again as they are kept, so a file changed since the fetch is not sent.
+            let files = serial.fetch(transport, downloads).map_err(|e| e.message).and_then(|_| {
+                serial.kept_files(downloads).ok_or_else(|| "its files do not match their pins".to_owned())
+            });
+            match files {
+                Ok(files) => ready.serial_files = files,
+                Err(why) => {
+                    ready.left_out = Some(format!("The serial port driver could not be downloaded: {why}"));
+                    continue;
+                }
+            }
+        }
+        ready.parts.push(part);
+    }
+    ready
+}
+
+/// Writes the parts' scripts and the helper's files into `staging` and gives every file the parts
+/// need on the stick, the serial driver's kept files among them.
+pub fn stick_files(ready: &Ready, staging: &Path) -> Result<Vec<PathBuf>, String> {
+    fs::create_dir_all(staging).map_err(|e| format!("Cannot make {}: {e}", staging.display()))?;
+    let mut written: Vec<(&str, String)> = Vec::new();
+    let mut files = Vec::new();
+    for &part in &ready.parts {
+        written.push((part.entry().file, part.script()));
+        match part {
+            Part::VirtioSerial => files.extend(ready.serial_files.iter().cloned()),
+            Part::ClipboardHelper => {
+                written.extend(clipboard_helper_files().map(|(name, text)| (name, text.to_owned())))
+            }
+        }
+    }
+    for (name, text) in written {
+        let path = staging.join(name);
+        fs::write(&path, text).map_err(|e| format!("Cannot write {name}: {e}"))?;
+        files.push(path);
+    }
+    Ok(files)
+}
+
+/// Whether a request for the parts alone has its last word from each part it carried.
+pub fn all_final(pending: &Pending, heard: &Heard) -> bool {
+    pending.parts.iter().all(|part| heard.of(*part).is_some_and(Said::is_final))
+}
+
+/// What the Clipboard section shows, as JSON, or null for a machine with nothing to show: each
+/// part and whether it is in, the button and why it is off, a request on its way, sentences, and
+/// the one-time command a machine installed before the start-time task needs.
+pub fn status(
+    machine: &Path,
+    facts: &Facts,
+    stage: Option<(&Stage, &Pending)>,
+    needs_command: bool,
+) -> Value {
+    if facts.guest != Some(Guest::Windows) || !has_port(machine) {
+        return Value::Null;
+    }
+    if !facts.running {
+        forget_sign_in(machine);
+    }
+    let record = record(machine);
+    let wanted = wanted(machine, facts.guest);
+    let carried = stage.is_some_and(|(_, pending)| pending.parts.iter().any(|part| wanted.contains(part)));
+    let alone = stage.filter(|(_, pending)| pending.action == Action::Clipboard);
+    let waiting_alone = alone.is_some_and(|(stage, _)| *stage == Stage::Waiting);
+    let mut said: Vec<String> = Vec::new();
+    if waiting_alone && needs_command {
+        said.push(words::RUN_COMMAND_NOW.into());
+    } else if waiting_alone {
+        said.push(words::waiting(facts.running));
+    } else if carried && alone.is_none() {
+        said.push(words::WITH_DRIVER.into());
+    }
+    if record.serial_next_start && record.serial.is_none() {
+        said.push(words::SERIAL_NEXT_START.into());
+    }
+    if let (Some(code), None) = (&record.serial_failed, &record.serial) {
+        said.push(words::failed(Part::VirtioSerial, code));
+    }
+    if let (Some(code), false) = (&record.helper_failed, record.helper) {
+        said.push(words::failed(Part::ClipboardHelper, code));
+    }
+    if record.sign_in && facts.running {
+        said.push(words::SIGN_IN_AGAIN.into());
+    }
+    if said.is_empty() && !wanted.is_empty() {
+        said.push(words::MISSING.into());
+    }
+    let parts: Vec<Value> = Part::ALL
+        .into_iter()
+        .map(|part| json!({"part": part.entry().name, "title": part.title(), "installed": record.has(part)}))
+        .collect();
+    let offer = offer(facts, &wanted, carried).map(|o| {
+        json!({"action": o.action.name(), "title": o.action.title(), "enabled": o.off_because.is_none(),
+               "reason": o.off_because})
+    });
+    json!({
+        "parts": parts,
+        "offer": offer,
+        "pending": carried,
+        "take_back": alone.is_some(),
+        "message": (!said.is_empty()).then(|| said.join(" ")),
+        "command": (waiting_alone && needs_command).then_some(ONE_TIME_COMMAND),
+    })
+}
+
+/// The Clipboard section's sentences, here so the tests hold them.
+pub mod words {
+    use super::Part;
+
+    pub const MISSING: &str = "This machine does not have the clipboard's serial port driver and helper yet. \
+        Install Clipboard Support puts them in at its next start; any driver update takes them along too.";
+    pub const WITH_DRIVER: &str = "The clipboard's parts go in with the driver at the machine's next start.";
+    pub const RUN_COMMAND_NOW: &str = "This machine was installed before updates were possible. Start it, \
+        open PowerShell in Windows with Run as Administrator, and run this once. It puts the clipboard's \
+        parts in now; later updates go in by themselves at a start.";
+    pub const SERIAL_NEXT_START: &str =
+        "The serial port driver is in and takes over at the machine's next start.";
+    pub const SIGN_IN_AGAIN: &str = "The clipboard helper went in while you were signed in to Windows: sign out and in again to start it.";
+
+    pub fn waiting(running: bool) -> String {
+        // A request is only made while the machine is off, so a running one started with the stick.
+        if running {
+            "The clipboard's parts are going in during this start.".into()
+        } else {
+            "The clipboard's parts go in at the machine's next start.".into()
+        }
+    }
+
+    pub fn failed(part: Part, code: &str) -> String {
+        format!("The {} did not go in ({code}).", part.title().to_lowercase())
+    }
+}
+
+#[cfg(test)]
+mod tests;

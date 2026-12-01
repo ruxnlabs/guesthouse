@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! The C functions for a machine's graphics driver after its install (`driver_update`): what the
-//! page shows, asking for Install, Update or Reinstall, taking a request back, and looking at the
-//! file site for the newest version. `running` is the app's word that the machine's process is or
-//! may be there; with it, nothing that QEMU holds is changed.
+//! page shows, asking for Install, Update or Reinstall (or the clipboard's parts), taking a request
+//! back, and looking at the file site for the newest version. `running` is the app's word that the
+//! machine's process is or may be there; with it, nothing that QEMU holds is changed.
 
 use crate::driver_update::{self, Machine, offer::Action};
 use crate::install::fetch::CurlTransport;
@@ -42,8 +42,9 @@ pub unsafe extern "C" fn guesthouse_driver_update_status(id: *const c_char, runn
 }
 
 /// Asks for `action` (`install`, `update` or `reinstall`) on machine `id`: downloads and checks the
-/// newest package and attaches it on a stick to the next start. `{"ok": true, "version"}` or
-/// `{"error"}`. Downloads, so call it off the main thread.
+/// newest package and attaches it on a stick to the next start, with the clipboard's parts the
+/// machine wants; `clipboard` asks for those parts alone. `{"ok": true, "version"}` or `{"error"}`.
+/// Downloads, so call it off the main thread.
 ///
 /// # Safety
 /// Both are null or point to nul-terminated strings.

@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+use super::scripts::{HELPER_PROGRAM, RUN_KEY, RUN_NAME};
+use super::*;
+use crate::install::windows::{CLIPBOARD_INSTALL_FILE, clipboard_helper_files};
+
+fn scratch(name: &str, kind: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gh-clip-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(MACHINE_FILE), format!(r#"{{"name":"m","kind":"{kind}","disk":"d.img"}}"#)).unwrap();
+    dir
+}
+
+/// A Windows machine Guesthouse installed, off, nothing waiting.
+fn windows<'a>() -> Facts<'a> {
+    Facts { guest: Some(Guest::Windows), install_finished: true, start_task: true, ..Facts::default() }
+}
+
+#[test]
+fn each_result_shape_is_read_and_the_last_one_of_each_part_counts() {
+    let said = "guesthouse: virtio-serial later 0.1.302\n\
+                guesthouse: clipboard-helper failed exit-1\n\
+                guesthouse: virtio-serial ok 0.1.302\r\n\
+                guesthouse: clipboard-helper ok sign-in\n\0\0";
+    let heard = parse(said);
+    assert_eq!(heard.serial, Some(Said::SerialIn { version: "0.1.302".into() }));
+    assert_eq!(heard.helper, Some(Said::HelperIn { sign_in: true }));
+    assert_eq!(
+        parse("guesthouse: clipboard-helper ok ready").helper,
+        Some(Said::HelperIn { sign_in: false })
+    );
+    assert_eq!(
+        parse("guesthouse: virtio-serial failed 0xproblem28").serial,
+        Some(Said::Failed { code: "0xproblem28".into() })
+    );
+    assert!(!Said::SerialLater { version: "0.1.302".into() }.is_final());
+    assert!(Said::Failed { code: "x".into() }.is_final());
+}
+
+#[test]
+fn anything_not_exactly_one_of_the_parts_lines_is_passed_over() {
+    for line in [
+        "guesthouse: virtio-serial ok",
+        "guesthouse: virtio-serial ok 0.1",
+        "guesthouse: virtio-serial ok 0.1.302 extra",
+        "guesthouse: virtio-serial restart 0.1.302",
+        "guesthouse: virtio-serial failed 0xBAD",
+        "guesthouse: virtio-serial failed ../etc",
+        "guesthouse: clipboard-helper ok",
+        "guesthouse: clipboard-helper ok 0.1.302",
+        "guesthouse: clipboard-helper ok ready now",
+        "guesthouse: clipboard-helper failed",
+        "guesthouse: clipboard ok ready",
+        "guesthouse:  clipboard-helper ok ready",
+        "say guesthouse: clipboard-helper ok ready",
+        "guesthouse: graphics-driver ok 0.3.107",
+    ] {
+        assert_eq!(parse(line), Heard::default(), "{line}");
+    }
+    let long = format!("guesthouse: clipboard-helper failed {}", "a".repeat(120));
+    assert_eq!(parse(&long), Heard::default());
+}
+
+#[test]
+fn the_drivers_report_and_the_parts_do_not_speak_for_each_other() {
+    let heard = crate::driver_update::report::parse("guesthouse: clipboard-helper failed exit-1\n", false);
+    assert_eq!(heard.outcome, None);
+    assert_eq!(heard.parts.helper, Some(Said::Failed { code: "exit-1".into() }));
+    let driver = crate::driver_update::report::parse("guesthouse: graphics-driver ok 0.3.107\n", false);
+    assert_eq!(driver.parts, Heard::default());
+}
+
+/// Whether a `@NAME@` placeholder was left in a script.
+fn has_placeholder(script: &str) -> bool {
+    script.split('@').skip(1).any(|after| {
+        let name = after.bytes().take_while(|b| b.is_ascii_uppercase() || *b == b'_').count();
+        name > 0 && after.as_bytes().get(name) == Some(&b'@')
+    })
+}
+
+/// Every quoted result a script can say, its variables filled in as the script fills them.
+fn results(script: &str, filled: &[(&str, &str)]) -> Vec<String> {
+    script
+        .lines()
+        .flat_map(|line| line.split('"').skip(1).step_by(2))
+        .filter(|quoted| quoted.starts_with("$Result "))
+        .map(|quoted| filled.iter().fold(quoted.to_owned(), |text, (from, to)| text.replace(from, to)))
+        .collect()
+}
+
+#[test]
+fn every_line_the_serial_entry_can_say_is_one_the_mac_reads_and_none_restarts_windows() {
+    let script = serial_script();
+    assert!(script.contains("param([string]$Drive)"), "the stick's letter is given, never assumed");
+    assert!(script.contains(r"$Inf = '{0}:\vioser.inf' -f $Drive"));
+    assert!(script.contains("pnputil.exe /add-driver $Inf /install"));
+    assert!(script.contains("-Filter 'vioser.inf_*'"), "the driver store is checked");
+    assert!(script.contains("AddService") && script.contains("$device.Service -eq $service"));
+    assert!(script.contains("VEN_1AF4&DEV_1043") && script.contains("VEN_1AF4&DEV_1003"));
+    assert!(!has_placeholder(&script));
+    let said = results(
+        &script,
+        &[
+            ("$Result", "guesthouse: virtio-serial"),
+            ("$Version", "0.1.302"),
+            ("$problem", "28"),
+            ("0x{0:x8}", "0x00000bc2"),
+        ],
+    );
+    assert_eq!(said.len(), 8, "{said:?}");
+    for line in said {
+        assert!(!line.contains(" restart "), "{line}");
+        assert!(parse(&line).serial.is_some(), "{line} is read");
+    }
+}
+
+#[test]
+fn every_line_the_helpers_entry_can_say_is_one_the_mac_reads() {
+    let script = helper_script();
+    assert!(script.contains(&format!(r"$Install = '{{0}}:\{CLIPBOARD_INSTALL_FILE}' -f $Drive")));
+    assert!(!has_placeholder(&script));
+    let said = results(&script, &[("$Result", "guesthouse: clipboard-helper"), ("$code", "1")]);
+    assert_eq!(said.len(), 6, "{said:?}");
+    for line in said {
+        assert!(parse(&line).helper.is_some(), "{line} is read");
+    }
+}
+
+#[test]
+fn the_helpers_entry_checks_what_the_install_script_itself_does() {
+    let install = clipboard_helper_files()[1].1;
+    assert!(install.contains(r"Join-Path $env:ProgramFiles 'Guesthouse'"));
+    assert!(install.contains("'guesthouse-clipboard.exe'"));
+    assert_eq!(HELPER_PROGRAM, r"Guesthouse\guesthouse-clipboard.exe");
+    assert!(install.contains(&format!("$runKey = '{RUN_KEY}'")));
+    assert!(install.contains(&format!("-Name {RUN_NAME} -Value ('\"{{0}}\"' -f $program)")));
+}
+
+#[test]
+fn what_the_guest_says_is_kept_per_part_and_reading_it_again_changes_nothing() {
+    let dir = scratch("record", "windows");
+    keep_heard(
+        &dir,
+        &parse("guesthouse: virtio-serial failed 0xnostore\nguesthouse: clipboard-helper ok sign-in"),
+    );
+    let first = record(&dir);
+    assert_eq!(first.serial, None);
+    assert_eq!(first.serial_failed.as_deref(), Some("0xnostore"));
+    assert!(first.helper && first.sign_in);
+    keep_heard(&dir, &parse("guesthouse: virtio-serial ok 0.1.302"));
+    let second = record(&dir);
+    assert_eq!(second.serial.as_deref(), Some("0.1.302"));
+    assert_eq!(second.serial_failed, None);
+    assert!(second.helper, "a part said in before stays in");
+    keep_heard(&dir, &parse("guesthouse: virtio-serial ok 0.1.302"));
+    assert_eq!(record(&dir), second);
+    forget_sign_in(&dir);
+    assert!(!record(&dir).sign_in);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_a_windows_machine_with_the_port_wants_the_parts_it_has_not_reported() {
+    let dir = scratch("wanted", "windows");
+    assert_eq!(wanted(&dir, Some(Guest::Windows)), Part::ALL);
+    assert!(wanted(&dir, Some(Guest::Ubuntu)).is_empty());
+    assert!(wanted(&dir, None).is_empty());
+    keep_heard(&dir, &parse("guesthouse: clipboard-helper ok ready"));
+    assert_eq!(wanted(&dir, Some(Guest::Windows)), [Part::VirtioSerial]);
+    keep_heard(&dir, &parse("guesthouse: virtio-serial ok 0.1.302"));
+    assert!(wanted(&dir, Some(Guest::Windows)).is_empty());
+    let other = scratch("wanted-other", "custom");
+    assert!(wanted(&other, Some(Guest::Windows)).is_empty(), "a machine of the person's own has no port");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&other);
+}
+
+#[test]
+fn the_button_is_offered_and_turned_off_as_the_drivers_are() {
+    let both = Part::ALL;
+    let off = |facts: &Facts, carried: bool| offer(facts, &both, carried).map(|o| o.off_because);
+    assert_eq!(off(&windows(), false), Some(None));
+    assert_eq!(offer(&windows(), &[], false), None, "nothing wanted, no button");
+    let linux = Facts { guest: Some(Guest::Ubuntu), ..windows() };
+    assert_eq!(off(&linux, false), None);
+    let installing = Facts { install_finished: false, ..windows() };
+    assert_eq!(off(&installing, false), Some(Some(offer::INSTALL_NOT_FINISHED)));
+    let waiting = Facts { pending: true, ..windows() };
+    assert_eq!(off(&waiting, true), Some(Some(GOING_IN)));
+    assert_eq!(off(&waiting, false), Some(Some(offer::WAITING)));
+    let running = Facts { running: true, ..windows() };
+    assert_eq!(off(&running, false), Some(Some(RUNNING)));
+    // An older machine without the start-time task can still ask: the command is shown then.
+    let older = Facts { start_task: false, ..windows() };
+    assert_eq!(off(&older, false), Some(None));
+}
+
+#[test]
+fn the_driver_buttons_say_when_the_clipboard_is_what_waits() {
+    let facts = Facts { pending: true, pending_clipboard: true, installed: Some("0.3.107"), ..windows() };
+    let offers = offer::offers(&facts);
+    assert!(offers.iter().all(|o| o.off_because == Some(offer::CLIPBOARD_WAITING)));
+    assert_eq!(Action::from_name("clipboard"), Some(Action::Clipboard));
+    assert!(!offers.iter().any(|o| o.action == Action::Clipboard), "never a driver button");
+}

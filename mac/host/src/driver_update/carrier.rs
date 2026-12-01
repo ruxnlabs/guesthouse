@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! What a stick asks of the guest's start-time task: `GHRUN.TXT`, a short list of things to run
 //! from the stick, each with a name, the script that does it and the line its result is said
-//! under. The graphics driver is the only entry today; the clipboard helper will be the next, and
-//! rides the same list rather than a stick of its own.
+//! under. The graphics driver is the first entry; the clipboard's two parts (`clipboard_parts`)
+//! ride the same list after it rather than a stick of their own.
 //!
 //! ```text
 //! # Guesthouse: what this machine's start-time task runs from this disk.
@@ -52,6 +52,13 @@ impl Entry {
 
 /// The graphics driver: its package's `install.ps1` run by `windows_task::graphics_driver_script`.
 pub const GRAPHICS_DRIVER: Entry = Entry { name: "graphics-driver", file: "guesthouse-graphics-driver.ps1" };
+
+/// virtio-win's serial driver, which the clipboard's port needs (`clipboard_parts::scripts`).
+pub const VIRTIO_SERIAL: Entry = Entry { name: "virtio-serial", file: "guesthouse-virtio-serial.ps1" };
+
+/// The clipboard's helper, compiled and named in the Run key (`clipboard_parts::scripts`).
+pub const CLIPBOARD_HELPER: Entry =
+    Entry { name: "clipboard-helper", file: "guesthouse-clipboard-helper.ps1" };
 
 /// Lowercase letters, digits and dashes, not empty, not too long.
 fn is_word(text: &str, longest: usize) -> bool {

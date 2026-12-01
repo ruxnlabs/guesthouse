@@ -17,8 +17,12 @@
 //! The guest reports on the channel the install already reads, the stick's `GHSTAT.TXT` on Windows
 //! and the serial port on Linux, and only a version and a result code are taken from it
 //! (`report`). When the machine is off with a final result, the stick comes off (`request`).
+//!
+//! A Windows machine with the clipboard's port that has not reported its serial driver and helper
+//! gets them on the same stick, after the driver, or alone when asked (`clipboard_parts`).
 
 pub mod carrier;
+pub mod clipboard_parts;
 pub mod offer;
 pub mod report;
 pub mod request;
@@ -29,6 +33,7 @@ use crate::install::driver::{self, LINUX, LINUX_DEBIAN, LINUX_FEDORA, Package, W
 use crate::install::fetch::Transport;
 use crate::install::plan::{Guest, Step};
 use crate::install::state::{self, Phase, StepStatus};
+use crate::install::virtio_win::{self, VirtioDriver};
 use guesthouse_update_check::newer;
 use offer::{Action, Facts};
 use request::{Pending, Stage};
@@ -105,6 +110,8 @@ fn keep_published(support: &Path, package: &Package, version: &str) {
 /// start-time task. Called by the install's first start with all the guest said.
 pub fn note_install(machine: &Path, said: &str) {
     request::keep_heard(machine, &report::parse(said, false));
+    // The first logon restarts Windows after the helper went in, so nobody has to sign in again.
+    clipboard_parts::forget_sign_in(machine);
 }
 
 /// The facts the rules look at, from the machine's folder. A request on its way is settled first
@@ -117,12 +124,14 @@ fn facts_of<'a>(
 ) -> Facts<'a> {
     let info = state::load(m.folder);
     let driver_step = info.as_ref().and_then(|i| i.steps.iter().find(|s| s.step == Step::InstallDriver));
+    let pending = request::pending(m.folder);
     Facts {
         guest: info.as_ref().map(|i| i.guest),
         install_finished: info.as_ref().is_some_and(|i| i.state == Phase::Done),
         install_put_driver_in: driver_step.map(|s| s.status == StepStatus::Done),
         running,
-        pending: request::pending(m.folder).is_some(),
+        pending: pending.is_some(),
+        pending_clipboard: pending.is_some_and(|p| p.action == Action::Clipboard),
         installed,
         published,
         start_task: request::start_task(m.folder).is_some(),
@@ -130,7 +139,8 @@ fn facts_of<'a>(
 }
 
 /// Asks for `action`: fetches and checks the newest package, makes the stick and attaches it to
-/// the next start. Refused unless the page would offer it now. Takes a while: off the main thread.
+/// the next start, with the clipboard's parts the machine wants. Clipboard asks for those parts
+/// alone. Refused unless the page would offer it now. Takes a while: off the main thread.
 pub fn ask(
     m: &Machine,
     action: Action,
@@ -139,18 +149,53 @@ pub fn ask(
     now_seconds: u64,
     make_stick: &mut request::MakeStick,
 ) -> Result<Pending, String> {
+    ask_with_serial(m, action, running, transport, now_seconds, make_stick, &virtio_win::SERIAL)
+}
+
+/// As `ask`, with the serial driver's pins given: the tests' stand-in site serves other bytes.
+fn ask_with_serial(
+    m: &Machine,
+    action: Action,
+    running: bool,
+    transport: &mut dyn Transport,
+    now_seconds: u64,
+    make_stick: &mut request::MakeStick,
+    serial: &VirtioDriver,
+) -> Result<Pending, String> {
     let installed = driver_version::reported_version(m.folder);
     let guest = state::load(m.folder).map(|info| info.guest);
     let published = guest.and_then(|guest| published_version(m.support, guest));
     let facts = facts_of(m, running, installed.as_deref(), published.as_deref());
-    let offered = offer::offers(&facts).into_iter().find(|o| o.action == action);
+    let wanted = clipboard_parts::wanted(m.folder, guest);
+    let offered = if action == Action::Clipboard {
+        let carried = request::pending(m.folder).is_some_and(|p| !p.parts.is_empty());
+        clipboard_parts::offer(&facts, &wanted, carried)
+    } else {
+        offer::offers(&facts).into_iter().find(|o| o.action == action)
+    };
     match (guest, offered) {
+        (Some(guest), Some(offer)) if offer.off_because.is_none() && action == Action::Clipboard => {
+            let parts = clipboard_parts::gather(&wanted, serial, transport, &downloads(m.support));
+            if parts.parts.is_empty() {
+                return Err(parts.left_out.unwrap_or_else(|| "The clipboard's parts are already in.".into()));
+            }
+            request::prepare(m.folder, guest, None, &parts, action, now_seconds, make_stick)
+        }
         (Some(guest), Some(offer)) if offer.off_because.is_none() => {
             let package = package_of(guest);
             let folder = driver::fetch_package_of(package, transport, &downloads(m.support))
                 .map_err(|e| format!("The driver could not be downloaded: {}", e.message))?;
-            let pending =
-                request::prepare(m.folder, guest, package, &folder, action, now_seconds, make_stick)?;
+            // The parts come along when they can; one that cannot be had stays behind, never the driver.
+            let parts = clipboard_parts::gather(&wanted, serial, transport, &downloads(m.support));
+            let pending = request::prepare(
+                m.folder,
+                guest,
+                Some((package, &folder)),
+                &parts,
+                action,
+                now_seconds,
+                make_stick,
+            )?;
             keep_published(m.support, package, &pending.version);
             Ok(pending)
         }
@@ -189,7 +234,9 @@ pub fn status(m: &Machine, running: bool) -> Value {
         .collect();
     let title = guest.map_or("the guest", Guest::title);
     let needs_command = offer::needs_one_time_command(&facts);
-    let (pending, message) = match &stage {
+    // A request for the clipboard's parts alone is the Clipboard section's to show.
+    let driver_stage = stage.as_ref().filter(|(_, pending)| pending.action != Action::Clipboard);
+    let (pending, message) = match driver_stage {
         Some((Stage::Ended(last), _)) => (Value::Null, Some(words::ended(last, title))),
         Some((Stage::NeedsRestart, pending)) => {
             (pending_json(pending, "restart"), Some(words::needs_restart(&pending.version)))
@@ -200,12 +247,14 @@ pub fn status(m: &Machine, running: bool) -> Value {
         Some((Stage::Waiting, pending)) => {
             (pending_json(pending, "waiting"), Some(words::waiting(&pending.version, title, running)))
         }
-        None => {
+        Some((Stage::ClipboardEnded, _)) | None => {
             let ended = request::last(m.folder).map(|last| words::ended(&last, title));
             (Value::Null, ended.or_else(|| needs_command.then(|| words::OLDER_WINDOWS.to_owned())))
         }
     };
-    let waiting_for_command = needs_command && matches!(stage, Some((Stage::Waiting, _)));
+    let waiting_for_command = needs_command && matches!(driver_stage, Some((Stage::Waiting, _)));
+    let clipboard =
+        clipboard_parts::status(m.folder, &facts, stage.as_ref().map(|(s, p)| (s, p)), needs_command);
     json!({
         "installed": installed,
         "published": published,
@@ -213,6 +262,7 @@ pub fn status(m: &Machine, running: bool) -> Value {
         "pending": pending,
         "message": message,
         "command": waiting_for_command.then_some(windows_task::ONE_TIME_COMMAND),
+        "clipboard": clipboard,
     })
 }
 

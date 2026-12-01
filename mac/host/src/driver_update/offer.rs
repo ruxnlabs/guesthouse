@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Which of Install, Update and Reinstall Driver a machine's page offers, and why one is off. Facts
-//! in, offers out, so the rules are tested here and the app only draws them.
+//! in, offers out, so the rules are tested here and the app only draws them. Install Clipboard
+//! Support is offered by `clipboard_parts::offer`, from the same facts.
 
 use crate::install::plan::Guest;
 use guesthouse_update_check::newer;
@@ -8,12 +9,14 @@ use serde::{Deserialize, Serialize};
 
 /// What the person can ask for. Each puts the newest published package in; they differ in when
 /// they make sense, and Reinstall asks a Linux guest to install a version it already has.
+/// Clipboard puts no driver in, only the clipboard's parts (`clipboard_parts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {
     Install,
     Update,
     Reinstall,
+    Clipboard,
 }
 
 impl Action {
@@ -22,11 +25,14 @@ impl Action {
             Action::Install => "install",
             Action::Update => "update",
             Action::Reinstall => "reinstall",
+            Action::Clipboard => "clipboard",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Action> {
-        [Action::Install, Action::Update, Action::Reinstall].into_iter().find(|a| a.name() == name)
+        [Action::Install, Action::Update, Action::Reinstall, Action::Clipboard]
+            .into_iter()
+            .find(|a| a.name() == name)
     }
 
     /// The button's title.
@@ -35,6 +41,7 @@ impl Action {
             Action::Install => "Install Driver",
             Action::Update => "Update Driver",
             Action::Reinstall => "Reinstall Driver",
+            Action::Clipboard => "Install Clipboard Support",
         }
     }
 }
@@ -44,6 +51,7 @@ pub const NOT_INSTALLED_HERE: &str =
     "Guesthouse did not install this machine, so it cannot put a driver in it.";
 pub const INSTALL_NOT_FINISHED: &str = "The machine's install has not finished.";
 pub const WAITING: &str = "A driver is waiting for the machine's next start.";
+pub const CLIPBOARD_WAITING: &str = "The clipboard's parts are waiting for the machine's next start.";
 pub const RUNNING: &str = "Shut the machine down first: the driver goes in at its next start.";
 pub const SAME_VERSION_ON_OLDER_LINUX: &str =
     "This machine was installed before Guesthouse could put the same version in again.";
@@ -60,6 +68,8 @@ pub struct Facts<'a> {
     pub running: bool,
     /// A request is on the stick, waiting for or in the middle of a start.
     pub pending: bool,
+    /// That request is for the clipboard's parts alone.
+    pub pending_clipboard: bool,
     /// The version the guest last reported.
     pub installed: Option<&'a str>,
     /// The newest version published (or kept, when the site was not asked).
@@ -96,6 +106,8 @@ fn off_because(facts: &Facts, action: Action) -> Option<&'static str> {
     };
     let off = if !facts.install_finished {
         INSTALL_NOT_FINISHED
+    } else if facts.pending && facts.pending_clipboard {
+        CLIPBOARD_WAITING
     } else if facts.pending {
         WAITING
     } else if facts.running {

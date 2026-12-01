@@ -279,3 +279,5 @@ fn a_machine_that_never_reported_shows_no_version() {
     note_install(&world.folder, "guesthouse: first start ok\nguesthouse: graphics-driver version 0.3\n");
     assert!(status(&world.machine(), false)["installed"].is_null());
 }
+
+mod clipboard;

@@ -15,8 +15,12 @@
 //! A Linux guest installed before the start-time task could report says only what its package's
 //! `install.sh` says (`guesthouse: driver installed`, `guesthouse: driver failed CODE`), which is
 //! taken when `older_words` is set and nothing newer was said.
+//!
+//! The clipboard's two entries say lines of their own, read by `clipboard_parts::parse` from the
+//! same text, so neither can speak for the driver nor the driver for them.
 
 use super::carrier::{GRAPHICS_DRIVER, GUEST_SAYS};
+use super::clipboard_parts;
 use crate::install::windows::marker;
 use guesthouse_update_check::is_version;
 
@@ -52,6 +56,8 @@ pub struct Heard {
     pub outcome: Option<Outcome>,
     /// The driver in place, said at a first start.
     pub version: Option<String>,
+    /// What the clipboard's entries said.
+    pub parts: clipboard_parts::Heard,
 }
 
 impl Heard {
@@ -71,10 +77,7 @@ pub fn parse(text: &str, older_words: bool) -> Heard {
     let mut older: Option<Outcome> = None;
     let mut older_code: Option<String> = None;
     let driver = format!("{} ", GRAPHICS_DRIVER.result_line());
-    for line in text.lines().map(|line| line.trim_matches(|c: char| c == '\r' || c == '\0' || c == ' ')) {
-        if line.len() > LONGEST_LINE || !line.starts_with(GUEST_SAYS) {
-            continue;
-        }
+    for line in our_lines(text) {
         if let Some(rest) = line.strip_prefix(GUEST_SAYS).and_then(|l| l.strip_prefix(START_TASK)) {
             if let Some(version) = rest.strip_prefix(' ').and_then(|v| v.parse::<u32>().ok()) {
                 heard.start_task = Some(version);
@@ -116,11 +119,20 @@ pub fn parse(text: &str, older_words: bool) -> Heard {
     if heard.outcome.is_none() && older_words {
         heard.outcome = older;
     }
+    heard.parts = clipboard_parts::parse(text);
     heard
 }
 
+/// The lines in `text` that could be one of ours: the status file's padding and Windows' line
+/// ends taken off, and anything too long or not begun as the guest's scripts begin a line left out.
+pub(super) fn our_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .map(|line| line.trim_matches(|c: char| c == '\r' || c == '\0' || c == ' '))
+        .filter(|line| line.len() <= LONGEST_LINE && line.starts_with(GUEST_SAYS))
+}
+
 /// A short code of lowercase letters, digits and dashes, which every code above is.
-fn is_code(code: &str) -> bool {
+pub(super) fn is_code(code: &str) -> bool {
     !code.is_empty()
         && code.len() <= LONGEST_CODE
         && code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')

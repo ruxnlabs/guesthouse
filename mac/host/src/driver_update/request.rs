@@ -5,9 +5,12 @@
 //! The record (`PENDING_FILE`) is kept in the machine's folder from the moment the stick is made
 //! until the machine is off with a final result in hand; then the stick goes, and the result is
 //! kept (`LAST_FILE`) for the page to show. The version the guest says is in place goes through
-//! `driver_version::record_reported`, which takes only three numbers.
+//! `driver_version::record_reported`, which takes only three numbers. The clipboard's parts a request
+//! carries are said and kept apart from the driver (`clipboard_parts`): a driver request ends on the
+//! driver's result alone, and one for the parts alone ends once each part has a final word.
 
-use super::carrier::{self, GRAPHICS_DRIVER, RUN_FILE};
+use super::carrier::{self, Entry, GRAPHICS_DRIVER, RUN_FILE};
+use super::clipboard_parts::{self, Part, Ready};
 use super::offer::Action;
 use super::report::{self, Heard, Outcome};
 use super::windows_task;
@@ -46,6 +49,9 @@ pub struct Pending {
     /// When the stick was made, in seconds since 1970: a serial log older than that is from an
     /// earlier start and says nothing about this request.
     pub made_at: u64,
+    /// The clipboard's parts it carries. A request made before they could be carried has none.
+    #[serde(default)]
+    pub parts: Vec<Part>,
 }
 
 /// How a request ended.
@@ -81,17 +87,31 @@ pub fn keep_heard(machine: &Path, heard: &Heard) {
     if let Some(version) = heard.installed_version() {
         let _ = driver_version::record_reported(machine, version);
     }
+    clipboard_parts::keep_heard(machine, &heard.parts);
 }
 
-/// The files the stick carries for `guest`, besides the package's own: the list of what to run,
-/// and on Windows the start-time task, the driver's entry and the empty status file.
-fn carrier_files(guest: Guest, staging: &Path, request: &str, version: &str) -> Result<Vec<PathBuf>, String> {
+/// The files the stick carries for `guest`, besides the packages' own: the list of what to run,
+/// and on Windows the start-time task, the driver's entry (when `version` names a driver) and the
+/// empty status file. The driver's entry is the list's first, so the parts never hold it up.
+fn carrier_files(
+    guest: Guest,
+    staging: &Path,
+    request: &str,
+    version: Option<&str>,
+    parts: &[Part],
+) -> Result<Vec<PathBuf>, String> {
     fs::create_dir_all(staging).map_err(|e| format!("Cannot make {}: {e}", staging.display()))?;
-    let entries = if guest == Guest::Windows { vec![GRAPHICS_DRIVER] } else { Vec::new() };
+    let mut entries: Vec<Entry> = Vec::new();
+    if guest == Guest::Windows {
+        entries.extend(version.map(|_| GRAPHICS_DRIVER));
+        entries.extend(parts.iter().map(|part| part.entry()));
+    }
     let mut written = vec![(RUN_FILE, carrier::text(request, &entries)?.into_bytes())];
     if guest == Guest::Windows {
         written.push((windows_task::START_TASK_FILE, windows_task::start_task_script().into_bytes()));
-        written.push((GRAPHICS_DRIVER.file, windows_task::graphics_driver_script(version).into_bytes()));
+        if let Some(version) = version {
+            written.push((GRAPHICS_DRIVER.file, windows_task::graphics_driver_script(version).into_bytes()));
+        }
         written.push((STATUS_FILE, vec![0u8; STATUS_BYTES]));
     }
     written
@@ -104,31 +124,54 @@ fn carrier_files(guest: Guest, staging: &Path, request: &str, version: &str) -> 
         .collect()
 }
 
-/// Makes the stick for a request with the package in `package_folder`, attaches it to the
-/// machine's next start and keeps the record. Each file of the package is checked as the install
-/// checks it (`package_files_of`), as `fetch_package_of` checked each against its manifest.
+/// Makes the stick for a request, attaches it to the machine's next start and keeps the record.
+/// `driver` is the package and the folder it is in, or none for the clipboard's parts alone. Each
+/// file of the package is checked as the install checks it (`package_files_of`), as
+/// `fetch_package_of` checked each against its manifest; the parts in `parts` were checked as
+/// they were gathered (`clipboard_parts::gather`).
 pub fn prepare(
     machine: &Path,
     guest: Guest,
-    package: &Package,
-    package_folder: &Path,
+    driver: Option<(&Package, &Path)>,
+    parts: &Ready,
     action: Action,
     made_at: u64,
     make_stick: &mut MakeStick,
 ) -> Result<Pending, String> {
-    let text = fs::read_to_string(package_folder.join(package.manifest))
-        .map_err(|e| format!("The driver's manifest could not be read: {e}"))?;
-    let version = driver::Manifest::parse_for(package, &text)?.version;
+    let (version, mut files) = match driver {
+        Some((package, package_folder)) => {
+            let text = fs::read_to_string(package_folder.join(package.manifest))
+                .map_err(|e| format!("The driver's manifest could not be read: {e}"))?;
+            let version = driver::Manifest::parse_for(package, &text)?.version;
+            (Some(version), driver::package_files_of(package, package_folder)?)
+        }
+        None => (None, Vec::new()),
+    };
     let request = carrier::request_id(made_at, action.name());
-    let mut files = driver::package_files_of(package, package_folder)?;
     let staging = machine.join(STAGING_FOLDER);
-    let made = carrier_files(guest, &staging, &request, &version).and_then(|extra| {
+    // The parts' files first, in a folder of their own: when they cannot be written, a driver goes
+    // without them rather than not at all.
+    let carried = match clipboard_parts::stick_files(parts, &staging.join("clipboard")) {
+        Ok(part_files) => {
+            files.extend(part_files);
+            parts.parts.clone()
+        }
+        Err(why) if version.is_some() => {
+            eprintln!("guesthouse: the clipboard's parts stay off this stick: {why}");
+            Vec::new()
+        }
+        Err(why) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(why);
+        }
+    };
+    let made = carrier_files(guest, &staging, &request, version.as_deref(), &carried).and_then(|extra| {
         files.extend(extra);
         make_stick(&machine.join(STICK_IMAGE), &files)
     });
     let _ = fs::remove_dir_all(&staging);
     made?;
-    let pending = Pending { action, version, request, made_at };
+    let pending = Pending { action, version: version.unwrap_or_default(), request, made_at, parts: carried };
     let record = serde_json::to_string_pretty(&pending).map_err(|e| e.to_string())?;
     fs::write(machine.join(PENDING_FILE), record).map_err(|e| format!("Cannot keep the request: {e}"))?;
     let _ = fs::remove_file(machine.join(LAST_FILE));
@@ -160,6 +203,9 @@ pub enum Stage {
     NeedsRestart,
     /// Ended, and the record put away.
     Ended(Last),
+    /// A request for the clipboard's parts alone has each part's final word; the parts' record
+    /// (`clipboard_parts::record`) says how it went.
+    ClipboardEnded,
 }
 
 /// Reads what the guest said and, when the machine is off and the result is final, ends the
@@ -167,6 +213,15 @@ pub enum Stage {
 pub fn settle(machine: &Path, guest: Guest, pending: &Pending, said: &str, running: bool) -> Stage {
     let heard = report::parse(said, guest.is_linux());
     keep_heard(machine, &heard);
+    if pending.action == Action::Clipboard {
+        if !clipboard_parts::all_final(pending, &heard.parts) {
+            return Stage::Waiting;
+        }
+        if !running {
+            let _ = take_off_stick(machine);
+        }
+        return Stage::ClipboardEnded;
+    }
     let last = match heard.outcome {
         None => return Stage::Waiting,
         Some(Outcome::NeedsRestart { .. }) => return Stage::NeedsRestart,
