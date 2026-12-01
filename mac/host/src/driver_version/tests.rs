@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 use super::*;
-use crate::install::driver::{REQUIRED, fetch_package};
+use crate::driver_update::published_version;
+use crate::install::driver::{MANIFEST_NAME, REQUIRED, fetch_package};
 use crate::install::fake::FakeNetwork;
 use crate::install::plan::Plan;
 use crate::install::state::{InstallInfo, Source};
@@ -13,14 +14,28 @@ fn world(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     (root, machine)
 }
 
-/// A support folder that has kept a released package (the stand-in's, version 0.0.0).
+/// A support folder that has kept a released Windows package (the stand-in's, version 0.0.0).
 fn with_package(root: &Path) {
     fetch_package(&mut FakeNetwork, &root.join("Downloads")).unwrap();
+}
+
+/// The install record of a machine of `guest`.
+fn installed_as(machine: &Path, guest: Guest) {
+    let info = InstallInfo::new("w", &Plan::for_guest(guest), Source::Download);
+    state::save(machine, &info).unwrap();
+}
+
+/// The version the site last said is published for the package folder `folder`.
+fn published(root: &Path, folder: &str, version: &str) {
+    let dir = root.join("Downloads").join(folder);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("published-version.txt"), format!("{version}\n")).unwrap();
 }
 
 #[test]
 fn with_no_released_package_known_nothing_is_said() {
     let (root, machine) = world("none");
+    installed_as(&machine, Guest::Ubuntu);
     record_reported(&machine, "0.1.0").unwrap();
     assert_eq!(state(&root, &machine), DriverState::Unknown);
     let _ = fs::remove_dir_all(root);
@@ -30,10 +45,48 @@ fn with_no_released_package_known_nothing_is_said() {
 fn an_older_reported_version_is_old_and_a_same_or_newer_one_is_current() {
     let (root, machine) = world("old");
     with_package(&root);
-    assert_eq!(released_version(&root).as_deref(), Some("0.0.0"));
+    installed_as(&machine, Guest::Windows);
+    assert_eq!(published_version(&root, Guest::Windows).as_deref(), Some("0.0.0"));
     // The stand-in's version is older than the one reported.
     record_reported(&machine, "0.1.0").unwrap();
     assert_eq!(state(&root, &machine), DriverState::Current);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_linux_machine_is_judged_by_the_linux_package_not_the_windows_one() {
+    let (root, machine) = world("linux");
+    // The Windows package's numbers are far ahead of the Linux package's.
+    published(&root, "windows-driver", "0.3.98");
+    published(&root, "linux-driver", "0.1.9");
+    installed_as(&machine, Guest::Ubuntu);
+    record_reported(&machine, "0.1.9").unwrap();
+    assert_eq!(state(&root, &machine), DriverState::Current);
+    record_reported(&machine, "0.1.8").unwrap();
+    assert_eq!(
+        state(&root, &machine),
+        DriverState::Old { reported: "0.1.8".into(), released: "0.1.9".into() }
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_guest_driver_newer_than_the_published_one_is_current() {
+    let (root, machine) = world("newer");
+    published(&root, "linux-driver", "0.1.9");
+    installed_as(&machine, Guest::Ubuntu);
+    // 0.1.10 is newer than 0.1.9, though it sorts before it as text.
+    record_reported(&machine, "0.1.10").unwrap();
+    assert_eq!(state(&root, &machine), DriverState::Current);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_machine_with_no_install_record_is_not_judged() {
+    let (root, machine) = world("norecord");
+    published(&root, "windows-driver", "0.3.98");
+    record_reported(&machine, "0.1.0").unwrap();
+    assert_eq!(state(&root, &machine), DriverState::Unknown);
     let _ = fs::remove_dir_all(root);
 }
 
@@ -55,6 +108,7 @@ fn the_comparison_is_by_number_not_by_text() {
         format!(r#"{{"version":"0.10.0","files":[{}]}}"#, files.join(",")),
     )
     .unwrap();
+    installed_as(&machine, Guest::Windows);
     record_reported(&machine, "0.9.0").unwrap();
     assert_eq!(
         state(&root, &machine),
@@ -64,7 +118,7 @@ fn the_comparison_is_by_number_not_by_text() {
     assert_eq!(state(&root, &machine), DriverState::Current);
     // A machine whose install left the driver out is missing it, when nothing was reported.
     fs::remove_file(machine.join(REPORTED_FILE)).unwrap();
-    assert_eq!(state(&root, &machine), DriverState::Unknown, "no install record, nothing to say");
+    assert_eq!(state(&root, &machine), DriverState::Unknown, "the driver step is not failed, nothing to say");
     let mut info = InstallInfo::new("w", &Plan::for_guest(Guest::Windows), Source::Download);
     info.start_step(Step::InstallDriver, 0);
     info.fail(Step::InstallDriver, None, "turned away");

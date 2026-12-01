@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Whether the graphics driver in a Windows machine is the one this Guesthouse comes with: the
-//! version the released package says (kept from the last fetch) against the version the machine
-//! last reported. The guest reports it at its first start and after each driver request
+//! Whether the graphics driver in a machine is the newest published for its guest: the version of
+//! that guest's own package (Windows, Ubuntu, Debian and Fedora each have one, with numbers of
+//! their own; kept from the last fetch or look) against the version the machine last reported. The guest reports it at its first start and after each driver request
 //! (`driver_update`), and this stores it (`record_reported`) and compares what it has. With either
 //! unknown it says nothing, and the app shows nothing.
 
-use crate::install::driver::{MANIFEST_NAME, Manifest, kept_package};
+use crate::driver_update::published_version;
 use crate::install::plan::{Guest, Step};
 use crate::install::state::{self, StepStatus};
 use guesthouse_update_check::{is_version, newer};
@@ -28,13 +28,6 @@ pub enum DriverState {
     Missing { released: String },
 }
 
-/// The version of the newest released package this Mac has kept.
-pub fn released_version(support: &Path) -> Option<String> {
-    let folder = kept_package(&support.join("Downloads"))?;
-    let text = fs::read_to_string(folder.join(MANIFEST_NAME)).ok()?;
-    Some(Manifest::parse(&text).ok()?.version)
-}
-
 /// What the machine last reported as its driver's version.
 pub fn reported_version(machine_folder: &Path) -> Option<String> {
     let text = fs::read_to_string(machine_folder.join(REPORTED_FILE)).ok()?;
@@ -52,7 +45,9 @@ pub fn record_reported(machine_folder: &Path, version: &str) -> Result<(), Strin
 }
 
 pub fn state(support: &Path, machine_folder: &Path) -> DriverState {
-    let Some(released) = released_version(support) else {
+    // Each guest has its own package and its own numbers: the machine is judged against its own.
+    let info = state::load(machine_folder);
+    let Some(released) = info.as_ref().and_then(|info| published_version(support, info.guest)) else {
         return DriverState::Unknown;
     };
     if let Some(reported) = reported_version(machine_folder) {
@@ -63,7 +58,7 @@ pub fn state(support: &Path, machine_folder: &Path) -> DriverState {
         };
     }
     // Nothing reported: a Windows install that did not get its driver in is missing it.
-    match state::load(machine_folder) {
+    match info {
         Some(info) if info.guest == Guest::Windows => {
             let driver = info.steps.iter().find(|s| s.step == Step::InstallDriver).map(|s| s.status);
             match driver {
