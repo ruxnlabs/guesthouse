@@ -8,14 +8,16 @@ just copied, and this end says {"hello": 1} when it starts listening, which the 
 what its clipboard holds. Text only, of at most 1 MiB.
 
 The clipboard is set with wl-copy and watched with wl-paste --watch, which needs a desktop with
-the data-control protocol (KWin has it). On one without it, what the Mac copied still arrives,
-and what is copied here does not go to the Mac.
+the data-control protocol of wlroots. Where wl-paste cannot, Plasma's own clipboard service,
+Klipper, is watched over D-Bus instead. On a desktop with neither, what the Mac copied still
+arrives, and what is copied here does not go to the Mac.
 """
 
 import base64
 import json
 import os
 import select
+import signal
 import subprocess
 import time
 
@@ -33,6 +35,23 @@ case $types in '') printf -- - ;; *{KEPT}*) printf '!' ;; esac
 base64 -w0; echo"""
 # How long after the Mac's text was put on the clipboard it is put there again, when the desktop
 # takes it off: Plasma's history does, with the last text of the time before, as it starts.
+# What the watcher runs instead where wl-paste has no --watch that works (wl-clipboard 2.2.1 on
+# Ubuntu 26.04 with Plasma: KWin offers ext_data_control, which that wl-paste does not know, and
+# says "Watch mode requires a compositor that supports the wlroots data-control protocol"). Plasma
+# runs Klipper, which says on D-Bus that its history changed and tells what is on top of it. The
+# lines it writes are REPORT's: Klipper does not know the types, and says nothing of who put the
+# text there, so the "!" does not come. It is told, as wl-paste is, what the clipboard holds as
+# it starts. qdbus6 gives the text and a newline, which is cut off.
+KLIPPER = """command -v qdbus6 >/dev/null && command -v dbus-monitor >/dev/null || exit 1
+report() {
+    text=$(qdbus6 org.kde.klipper /klipper getClipboardContents; echo x) || exit 1
+    text=${text%x}; text=${text%?}
+    [ -n "$text" ] || printf -- -
+    printf %s "$text" | base64 -w0; echo
+}
+report
+dbus-monitor --session "type='signal',path='/klipper',member='clipboardHistoryUpdated'" |
+while read -r line; do case $line in signal*) report ;; esac; done"""
 AGAIN_SECONDS = 10
 # How long after that a report of another text is of something older, not of a copy: what the
 # report says of the history is asked after the text was read, and may be about the Mac's by then.
@@ -74,19 +93,30 @@ def copy(text):
 
 
 def watch():
-    """wl-paste, writing a line (REPORT) each time the clipboard changes. None when it cannot.
+    """What writes a line (REPORT's) each time the clipboard changes: wl-paste, or where it cannot
+    watch, the same of Klipper (KLIPPER). None when nothing can."""
+    for command in (["wl-paste", "--type", "text", "--watch", "sh", "-c", REPORT], ["sh", "-c", KLIPPER]):
+        watcher = start(command)
+        if watcher:
+            return watcher
+    return None
+
+
+def start(command):
+    """The command, with the lines it writes, or None when it left within a moment.
 
     It starts by saying what the clipboard holds already, which nobody copied just now: that is
     read here and dropped, until it has been quiet for a moment."""
     try:
-        watcher = subprocess.Popen(["wl-paste", "--type", "text", "--watch", "sh", "-c", REPORT],
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        # Its own group, so that what it started goes with it.
+        watcher = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:
         return None
     until = time.monotonic() + 5
     while time.monotonic() < until and select.select([watcher.stdout], [], [], 0.5)[0]:
         if not os.read(watcher.stdout.fileno(), 1 << 16):
-            # A desktop without the data-control protocol: wl-paste said so and left.
+            # A desktop that cannot be watched this way: the command said so and left.
             watcher.wait()
             return None
     return watcher
@@ -188,7 +218,10 @@ def serve(port):
                         write_all(port, json.dumps({"text": text}).encode() + b"\n")
     finally:
         if watcher:
-            watcher.terminate()
+            try:
+                os.killpg(watcher.pid, signal.SIGTERM)
+            except OSError:
+                pass
             watcher.wait()
 
 
