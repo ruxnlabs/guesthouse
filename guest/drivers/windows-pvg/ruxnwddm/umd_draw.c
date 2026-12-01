@@ -158,16 +158,17 @@ static void APIENTRY resolve(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT ds
 	umd_unlock(dev);
 }
 
-// A flush is waited for, so what a program has drawn is on its surfaces
-// before it tells another process (the compositor, by DirectComposition)
-// that it is there; DXMT's own flush hands the work to a thread of its own
-// and returns at once. This was made (0.3.38) for the missing title text
-// and icons, which it did not fix: their cause was the clear of a newly
-// opened surface (wm_surface.c, run rn62). Whether the wait is needed at
-// all is still to be tried with it taken out.
+// A flush hands the work to the inner device and returns, as a flush does
+// in Direct3D: it does not wait for the GPU. It used to wait (0.3.38), for
+// missing title text and icons, which had another cause: the clear of a
+// newly opened surface (wm_surface.c, run rn62). What is shown stays
+// finished because a present still waits until the frame is done
+// (umd_present.c).
 void umd_flush(UMD_DEVICE *dev)
 {
-	umd_inner_wait(dev);
+	umd_lock(dev);
+	ID3D11DeviceContext1_Flush(dev->context_inner);
+	umd_unlock(dev);
 }
 
 static BOOL APIENTRY flush(D3D10DDI_HDEVICE h, UINT context_type, UINT flags)
@@ -230,7 +231,8 @@ static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void
 	umd_zero(data, bytes);
 	switch (q->type) {
 	case D3D10DDI_QUERY_EVENT:
-		umd_flush(dev);
+		// Done only once the GPU has done everything before it.
+		umd_inner_wait(dev);
 		if (bytes >= sizeof(BOOL))
 			*(BOOL *)data = TRUE;
 		break;
