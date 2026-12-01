@@ -3,7 +3,8 @@
 //! that guest's own package (Windows, Ubuntu, Debian and Fedora each have one, with numbers of
 //! their own; kept from the last fetch or look) against the version the machine last reported. The guest reports it at its first start and after each driver request
 //! (`driver_update`), and this stores it (`record_reported`) and compares what it has. With either
-//! unknown it says nothing, and the app shows nothing.
+//! unknown it says nothing, and the app shows nothing. It says nothing either while a request is
+//! waiting for the machine's next start: the person has already asked for the newer driver.
 
 use crate::driver_update::published_version;
 use crate::install::plan::{Guest, Step};
@@ -45,6 +46,12 @@ pub fn record_reported(machine_folder: &Path, version: &str) -> Result<(), Strin
 }
 
 pub fn state(support: &Path, machine_folder: &Path) -> DriverState {
+    // A request on the stick is the answer to an old or missing driver, and it goes in at this
+    // very start. Saying "older" now offered an update that was then refused as already waiting,
+    // and the machine was not started.
+    if crate::driver_update::request::pending(machine_folder).is_some() {
+        return DriverState::Unknown;
+    }
     // Each guest has its own package and its own numbers: the machine is judged against its own.
     let info = state::load(machine_folder);
     let Some(released) = info.as_ref().and_then(|info| published_version(support, info.guest)) else {

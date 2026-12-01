@@ -82,6 +82,23 @@ fn a_guest_driver_newer_than_the_published_one_is_current() {
 }
 
 #[test]
+fn nothing_is_said_while_a_request_waits_for_the_next_start() {
+    let (root, machine) = world("waiting");
+    installed_as(&machine, Guest::Windows);
+    published(&root, "windows-driver", "0.3.108");
+    record_reported(&machine, "0.3.98").unwrap();
+    assert!(matches!(state(&root, &machine), DriverState::Old { .. }));
+    // The person pressed Update Driver: the request is on the stick until the start that takes it.
+    let waiting = r#"{"action":"update","version":"0.3.108","request":"1-update","made_at":1}"#;
+    fs::write(machine.join("driver-update.json"), waiting).unwrap();
+    assert_eq!(state(&root, &machine), DriverState::Unknown);
+    // Taken back, or done and the guest still older: it is said again.
+    fs::remove_file(machine.join("driver-update.json")).unwrap();
+    assert!(matches!(state(&root, &machine), DriverState::Old { .. }));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn a_machine_with_no_install_record_is_not_judged() {
     let (root, machine) = world("norecord");
     published(&root, "windows-driver", "0.3.98");
