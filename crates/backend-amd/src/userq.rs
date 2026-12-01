@@ -7,21 +7,21 @@
 //! kernel samples the wptr buffer we've just written and tells the named sync objects apart once
 //! the queue's hardware reaches it, the same signal a submission's eventfd already waits on.
 //!
-//! The sequencing here (ring, then a store fence, then the wptr buffer, then another store fence,
-//! then the doorbell) matches radeonsi's own userqueue winsys
-//! (`src/gallium/winsys/amdgpu/drm/amdgpu_userq.c`/`amdgpu_cs.cpp` in Mesa), which wires up GFX and
-//! COMPUTE and is the only production user of this uAPI — but every queue shape here, GFX and
-//! COMPUTE included, is derived straight from kernel source, not ported from Mesa's own code
-//! (unavailable to fetch while this was written). [`SdmaUserq`] has no Mesa reference at all: it
-//! and [`GfxUserq`]/[`ComputeUserq`] also differ in [`UserQueue::submit`]'s wptr/doorbell
-//! convention — DMA's is byte-granular, the other two's dword-granular (`sdma_v6_0_ring_set_wptr`'s
-//! `<< 2` against `gfx_v12_0_ring_set_wptr_gfx`/`_compute`'s raw write).
+//! A job's packets are [`crate::userq_job`]'s, which follow radeonsi's userqueue winsys in Mesa
+//! (`amdgpu_userq.c` and `amdgpu_cs.cpp` under `src/gallium/winsys/amdgpu/drm`), the one
+//! production user of this uAPI: the job stays in a command buffer of its own, and the ring gets
+//! the call into it, the queue's own fence word, and the protected fence signal the kernel's
+//! completion hangs on. The write order is Mesa's too: ring, a store fence, the wptr buffer,
+//! another store fence, the doorbell. The write pointer is in dwords for GFX and COMPUTE and in
+//! bytes for DMA (`amdgpu_userq_dw_to_native_unit` there, `sdma_v6_0_ring_set_wptr`'s `<< 2` in
+//! the kernel).
 
 use crate::device::Mapping;
 use crate::info::{HW_IP_COMPUTE, HW_IP_DMA, HW_IP_GFX};
 use crate::ioctl::{self, call, get32, put32, put64};
 use crate::memory::GemHandle;
 use crate::submit::Syncobj;
+use crate::userq_job::{self, Pm4Engine};
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -50,11 +50,13 @@ const SIGNAL_SYNCOBJ_HANDLES: usize = 8;
 const SIGNAL_NUM_SYNCOBJ_HANDLES: usize = 16;
 const SIGNAL_REQUEST_SIZE: usize = 56;
 
-/// An offset into the doorbell buffer, as a count of 8-byte slots: both the ioctl's
-/// `doorbell_offset` and the slot this writes the new write pointer to are this queue's own
-/// private page, so any value works, and 0 keeps the one page this backend gives each queue to a
-/// single slot. See `AMDGPU_USERQ_DOORBELL_INDEX` in Mesa's winsys for the same convention.
-const DOORBELL_SLOT: usize = 0;
+// The slot in the queue's doorbell page, counted in 8-byte slots, that the write pointer is rung
+// at: the ioctl's `doorbell_offset`. Mesa's `AMDGPU_USERQ_DOORBELL_INDEX_*`, which sit in the
+// ranges the kernel's own doorbell layout gives each engine (`AMDGPU_VEGA20_DOORBELL_*` in
+// `amdgpu_doorbell.h`: compute rings from 0x003, the graphics ring at 0x08B, SDMA from 0x100).
+const DOORBELL_SLOT_GFX: usize = 0x08D;
+const DOORBELL_SLOT_COMPUTE: usize = 4;
+const DOORBELL_SLOT_SDMA: usize = 0x100;
 
 /// Whether this queue's wptr/doorbell value is the ring position's raw dword count, or that
 /// shifted into bytes. GFX and COMPUTE use dwords (`gfx_v11_0_ring_set_wptr_compute`'s
@@ -64,6 +66,23 @@ const DOORBELL_SLOT: usize = 0;
 enum WptrUnit {
     Dwords,
     Bytes,
+}
+
+/// Which packets a job is wrapped in on this queue's ring.
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    Pm4 { engine: Pm4Engine, gfx12: bool },
+    Sdma { csa_va: u64 },
+}
+
+impl Shape {
+    fn doorbell_slot(self) -> usize {
+        match self {
+            Shape::Pm4 { engine: Pm4Engine::Gfx, .. } => DOORBELL_SLOT_GFX,
+            Shape::Pm4 { engine: Pm4Engine::Compute, .. } => DOORBELL_SLOT_COMPUTE,
+            Shape::Sdma { .. } => DOORBELL_SLOT_SDMA,
+        }
+    }
 }
 
 /// `drm_amdgpu_userq_mqd_sdma_gfx11`: the DMA engine's only per-queue metadata, naming a
@@ -106,6 +125,10 @@ struct UserQueue {
     /// wrapped itself, as the uAPI and the kernel's own progress tracking both expect.
     next_wptr: u64,
     wptr_unit: WptrUnit,
+    shape: Shape,
+    /// The queue's own fence word, 8 bytes mapped in this file's VM: each job sets it to the ring
+    /// position the job ends at.
+    fence_va: u64,
 }
 
 impl UserQueue {
@@ -117,7 +140,11 @@ impl UserQueue {
     /// the card; both need a CPU mapping as well as the GPU one the caller has already made.
     /// `mqd`/`mqd_size` is the engine-specific metadata, already laid out as the kernel's uAPI
     /// struct for `ip_type` expects, and must outlive this call (it's read by a host pointer in
-    /// the ioctl request, not copied in beforehand).
+    /// the ioctl request, not copied in beforehand). `fence_va` is 8 bytes, likewise mapped, that
+    /// each job writes its end position to.
+    ///
+    /// Every mapping named here must have reached the card's page tables first: see
+    /// [`crate::memory::map_fenced`].
     #[allow(clippy::too_many_arguments)]
     fn create(
         file: &File,
@@ -132,17 +159,19 @@ impl UserQueue {
         mqd: u64,
         mqd_size: u64,
         wptr_unit: WptrUnit,
+        shape: Shape,
+        fence_va: u64,
     ) -> io::Result<Self> {
         assert!(ring_size.is_power_of_two(), "a user queue's ring is a power of two in size");
         let ring_map = Mapping::of(file, ring, ring_size as usize)?;
         let wptr_map = Mapping::of(file, wptr, 8)?;
-        let doorbell_map = Mapping::of(file, doorbell, (DOORBELL_SLOT + 1) * 8)?;
+        let doorbell_map = Mapping::of(file, doorbell, (shape.doorbell_slot() + 1) * 8)?;
 
         let mut request = [0u8; 72];
         put32(&mut request, IN_OP, OP_CREATE);
         put32(&mut request, IN_IP_TYPE, ip_type);
         put32(&mut request, IN_DOORBELL_HANDLE, doorbell.0);
-        put32(&mut request, IN_DOORBELL_OFFSET, DOORBELL_SLOT as u32);
+        put32(&mut request, IN_DOORBELL_OFFSET, shape.doorbell_slot() as u32);
         put64(&mut request, IN_QUEUE_VA, ring_va);
         put64(&mut request, IN_QUEUE_SIZE, ring_size);
         put64(&mut request, IN_RPTR_VA, rptr_va);
@@ -158,19 +187,37 @@ impl UserQueue {
             doorbell: doorbell_map,
             next_wptr: 0,
             wptr_unit,
+            shape,
+            fence_va,
         })
     }
 
-    /// Writes `dwords` to the ring and rings the doorbell, without waiting. The kernel signals
-    /// `signal` once the queue's hardware reaches the write pointer this leaves it at, the same
-    /// signal an eventfd armed on it already waits on.
-    fn submit(&mut self, file: &impl AsRawFd, dwords: &[u32], signal: &Syncobj) -> io::Result<()> {
+    /// Sends the command buffer of `ib_dwords` dwords at `ib_va` (mapped in this file's VM) as one
+    /// job and rings the doorbell, without waiting. The kernel signals `signal` once the card has
+    /// run the job's protected fence signal, the same signal an eventfd armed on it already waits
+    /// on. Returns the value the job leaves in the queue's own fence word.
+    fn submit(
+        &mut self,
+        file: &impl AsRawFd,
+        ib_va: u64,
+        ib_dwords: u32,
+        signal: &Syncobj,
+    ) -> io::Result<u64> {
+        let (dwords, done) = match self.shape {
+            Shape::Pm4 { engine, gfx12 } => {
+                userq_job::gfx_job(engine, gfx12, ib_va, ib_dwords, self.fence_va, self.next_wptr)
+            }
+            Shape::Sdma { csa_va } => {
+                userq_job::sdma_job(ib_va, ib_dwords, csa_va, self.fence_va, self.next_wptr)
+            }
+        };
         let mask = self.ring_size_dw - 1;
         for (offset, &word) in dwords.iter().enumerate() {
             let position = (self.next_wptr + offset as u64) & mask;
             self.ring.write_u32(position as usize * 4, word);
         }
         self.next_wptr += dwords.len() as u64;
+        debug_assert_eq!(self.next_wptr, done);
 
         let wptr_value = match self.wptr_unit {
             WptrUnit::Dwords => self.next_wptr,
@@ -185,15 +232,17 @@ impl UserQueue {
         self.wptr.write_u32(0, wptr_value as u32);
         self.wptr.write_u32(4, (wptr_value >> 32) as u32);
         fence(Ordering::SeqCst);
-        self.doorbell.write_u32(DOORBELL_SLOT * 8, wptr_value as u32);
-        self.doorbell.write_u32(DOORBELL_SLOT * 8 + 4, (wptr_value >> 32) as u32);
+        let slot = self.shape.doorbell_slot() * 8;
+        self.doorbell.write_u32(slot, wptr_value as u32);
+        self.doorbell.write_u32(slot + 4, (wptr_value >> 32) as u32);
 
         let handles = [signal.handle()];
         let mut request = [0u8; SIGNAL_REQUEST_SIZE];
         put32(&mut request, SIGNAL_QUEUE_ID, self.id);
         put64(&mut request, SIGNAL_SYNCOBJ_HANDLES, handles.as_ptr() as u64);
         ioctl::put16(&mut request, SIGNAL_NUM_SYNCOBJ_HANDLES, handles.len() as u16);
-        ioctl::drm_ioctl(file, call::userq_signal(), &mut request)
+        ioctl::drm_ioctl(file, call::userq_signal(), &mut request)?;
+        Ok(done)
     }
 
     /// Frees the queue. Buffers it named, and `signal`s from [`Self::submit`], are the caller's
@@ -225,6 +274,7 @@ impl SdmaUserq {
         wptr_va: u64,
         doorbell: GemHandle,
         csa_va: u64,
+        fence_va: u64,
     ) -> io::Result<Self> {
         let mqd = SdmaMqd { csa_va };
         UserQueue::create(
@@ -240,13 +290,21 @@ impl SdmaUserq {
             std::ptr::from_ref(&mqd) as u64,
             std::mem::size_of::<SdmaMqd>() as u64,
             WptrUnit::Bytes,
+            Shape::Sdma { csa_va },
+            fence_va,
         )
         .map(Self)
     }
 
     /// See [`UserQueue::submit`].
-    pub fn submit(&mut self, file: &impl AsRawFd, dwords: &[u32], signal: &Syncobj) -> io::Result<()> {
-        self.0.submit(file, dwords, signal)
+    pub fn submit(
+        &mut self,
+        file: &impl AsRawFd,
+        ib_va: u64,
+        ib_dwords: u32,
+        signal: &Syncobj,
+    ) -> io::Result<u64> {
+        self.0.submit(file, ib_va, ib_dwords, signal)
     }
 
     /// See [`UserQueue::destroy`].
@@ -279,6 +337,8 @@ impl GfxUserq {
         doorbell: GemHandle,
         shadow_va: u64,
         csa_va: u64,
+        fence_va: u64,
+        gfx12: bool,
     ) -> io::Result<Self> {
         let mqd = GfxMqd { shadow_va, csa_va };
         UserQueue::create(
@@ -294,13 +354,21 @@ impl GfxUserq {
             std::ptr::from_ref(&mqd) as u64,
             std::mem::size_of::<GfxMqd>() as u64,
             WptrUnit::Dwords,
+            Shape::Pm4 { engine: Pm4Engine::Gfx, gfx12 },
+            fence_va,
         )
         .map(Self)
     }
 
     /// See [`UserQueue::submit`].
-    pub fn submit(&mut self, file: &impl AsRawFd, dwords: &[u32], signal: &Syncobj) -> io::Result<()> {
-        self.0.submit(file, dwords, signal)
+    pub fn submit(
+        &mut self,
+        file: &impl AsRawFd,
+        ib_va: u64,
+        ib_dwords: u32,
+        signal: &Syncobj,
+    ) -> io::Result<u64> {
+        self.0.submit(file, ib_va, ib_dwords, signal)
     }
 
     /// See [`UserQueue::destroy`].
@@ -328,6 +396,8 @@ impl ComputeUserq {
         wptr_va: u64,
         doorbell: GemHandle,
         eop_va: u64,
+        fence_va: u64,
+        gfx12: bool,
     ) -> io::Result<Self> {
         let mqd = ComputeMqd { eop_va };
         UserQueue::create(
@@ -343,13 +413,21 @@ impl ComputeUserq {
             std::ptr::from_ref(&mqd) as u64,
             std::mem::size_of::<ComputeMqd>() as u64,
             WptrUnit::Dwords,
+            Shape::Pm4 { engine: Pm4Engine::Compute, gfx12 },
+            fence_va,
         )
         .map(Self)
     }
 
     /// See [`UserQueue::submit`].
-    pub fn submit(&mut self, file: &impl AsRawFd, dwords: &[u32], signal: &Syncobj) -> io::Result<()> {
-        self.0.submit(file, dwords, signal)
+    pub fn submit(
+        &mut self,
+        file: &impl AsRawFd,
+        ib_va: u64,
+        ib_dwords: u32,
+        signal: &Syncobj,
+    ) -> io::Result<u64> {
+        self.0.submit(file, ib_va, ib_dwords, signal)
     }
 
     /// See [`UserQueue::destroy`].

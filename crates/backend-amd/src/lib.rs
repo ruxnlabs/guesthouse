@@ -44,6 +44,7 @@ mod submit;
 mod traffic;
 mod udmabuf;
 mod userq;
+mod userq_job;
 mod video;
 mod video_close;
 mod video_ib;
@@ -57,8 +58,9 @@ pub use fence_ib::{
 pub use gl_present::VARIABLE as GL_COPY_VARIABLE;
 pub use ib_dump::VARIABLE as IB_DUMP_VARIABLE;
 pub use info::{
-    CardDetails, DeviceInfo, EngineSet, Firmware, HW_IP_COMPUTE, HW_IP_DMA, HW_IP_GFX, query_userq_compute_eop,
-    query_userq_gfx_shadow_csa, query_userq_sdma_csa, read_device_info, read_gpu_clock,
+    CardDetails, DeviceInfo, EngineSet, Firmware, HW_IP_COMPUTE, HW_IP_DMA, HW_IP_GFX,
+    query_userq_compute_eop, query_userq_gfx_shadow_csa, query_userq_sdma_csa, read_device_info,
+    read_gpu_clock,
 };
 pub use ioctl::{AMD_VENDOR, amd_render_node};
 pub use memory::{
@@ -68,11 +70,11 @@ pub use memory::{
 pub use share::VARIABLE as GIVE_WAY_VARIABLE;
 pub use share::{RunTimes, Share};
 pub use submit::{
-    Context, Ib, Syncobj, pm4_release_mem_ib, pm4_write_ib, sdma_fence_ib, sdma_trap_ib, sdma_write_ib, submit,
-    submit_after, submit_all, wait_eventfd,
+    Context, Ib, Syncobj, pm4_write_ib, sdma_write_ib, submit, submit_after, submit_all, wait_eventfd,
 };
 pub use udmabuf::Udmabuf;
 pub use userq::{ComputeUserq, GfxUserq, SdmaUserq};
+pub use userq_job::pm4_pad;
 pub use video::{VARIABLE as VIDEO_VARIABLE, switch_is_on as video_switch_is_on};
 pub use video_close::{
     CLOSE_VARIABLE as VIDEO_CLOSE_VARIABLE, HOLD_VARIABLE as VIDEO_HOLD_FREED_VARIABLE,
@@ -83,7 +85,7 @@ pub use video_close::{
 // trait. They are the same functions the trait methods use.
 pub use memory::{
     adopt_userptr as adopt_buffer, close as close_buffer, create as create_buffer, export as export_buffer,
-    import as import_buffer, map as map_buffer, unmap as unmap_buffer,
+    import as import_buffer, map as map_buffer, map_fenced as map_buffer_fenced, unmap as unmap_buffer,
 };
 
 use channel_order::WrittenRows;

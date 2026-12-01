@@ -84,6 +84,8 @@ const VA_FLAGS: usize = 12;
 const VA_ADDRESS: usize = 16;
 const VA_OFFSET_IN_BO: usize = 24;
 const VA_MAP_SIZE: usize = 32;
+/// `vm_timeline_syncobj_out`: a sync object the kernel puts the page-table update's fence in.
+const VA_FENCE_SYNCOBJ: usize = 48;
 const VA_REQUEST_SIZE: usize = 64;
 
 const PRIME_HANDLE: usize = 0;
@@ -196,14 +198,32 @@ pub fn map(
     size: u64,
     flags: MapFlags,
 ) -> io::Result<()> {
-    gem_va(file, handle, VA_OP_MAP, address, offset, size, flags.bits())
+    gem_va(file, handle, VA_OP_MAP, address, offset, size, flags.bits(), 0)
+}
+
+/// [`map`], with the fence of the page-table update put in the sync object `fence_syncobj` (its
+/// handle). The kernel writes page tables with a job of its own after the call returns. A
+/// `DRM_AMDGPU_CS` submission waits for that job by itself; a user queue's doorbell does not, so
+/// whoever maps buffers for a queue waits on this before the queue is made or rung. The updates
+/// of one open run in order, so the sync object of the last mapping covers the earlier ones.
+pub fn map_fenced(
+    file: &impl AsRawFd,
+    handle: GemHandle,
+    address: u64,
+    offset: u64,
+    size: u64,
+    flags: MapFlags,
+    fence_syncobj: u32,
+) -> io::Result<()> {
+    gem_va(file, handle, VA_OP_MAP, address, offset, size, flags.bits(), fence_syncobj)
 }
 
 /// Takes a buffer's GPU address back.
 pub fn unmap(file: &impl AsRawFd, handle: GemHandle, address: u64, size: u64) -> io::Result<()> {
-    gem_va(file, handle, VA_OP_UNMAP, address, 0, size, 0)
+    gem_va(file, handle, VA_OP_UNMAP, address, 0, size, 0, 0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gem_va(
     file: &impl AsRawFd,
     handle: GemHandle,
@@ -212,8 +232,10 @@ fn gem_va(
     offset: u64,
     size: u64,
     flags: u32,
+    fence_syncobj: u32,
 ) -> io::Result<()> {
     let mut request = [0u8; VA_REQUEST_SIZE];
+    put32(&mut request, VA_FENCE_SYNCOBJ, fence_syncobj);
     put32(&mut request, VA_HANDLE, handle.0);
     put32(&mut request, VA_OPERATION, operation);
     put32(&mut request, VA_FLAGS, flags);
