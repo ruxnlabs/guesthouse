@@ -91,7 +91,7 @@ sh guest/drivers/linux-pvg/package/vm.sh $PWD stop
 sh guest/drivers/linux-pvg/package/make-package.sh $PWD target/linux-pvg/package-debian
 ```
 
-Its `install.sh` takes Debian 13 alone, its GNOME is Debian's (`gnome/control.debian`), and DKMS builds the module only for kernels from 7.0 on. The Mac app fetches it from a project of its own on the file site (`driver::LINUX_DEBIAN`), which nothing publishes yet.
+Its `install.sh` takes Debian 13 alone, its GNOME is Debian's (`gnome/control.debian`), and DKMS builds the module only for kernels from 7.0 on. The Mac app fetches it from a project of its own on the file site (`driver::LINUX_DEBIAN`), which `.github/workflows/linux-package.yml` publishes from a Debian 13 container, with trixie-backports added for the kernel headers.
 
 For a Fedora 45 guest (aarch64) the package is `.rpm` files, made the same way on Fedora's `Fedora-Cloud-Base-Generic-45-1.4.aarch64.qcow2` (from dl.fedoraproject.org, checked against `Fedora-Cloud-45-1.4-aarch64-CHECKSUM`). When the VM is Fedora, `make-package.sh` makes the packages with `vm-rpms.sh` instead of `vm-debs.sh`: the same five, with the same files and scriptlets, in Fedora's places (`/usr/lib64/gbm`, `/etc/gdm/custom.conf`), with Requires from `*/control.fedora` and the libraries our Mesa links found by rpmbuild. QEMU's socket paths must stay under 104 bytes, so the VM folder is reached by a short link:
 

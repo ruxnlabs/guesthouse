@@ -46,11 +46,11 @@ See `mac/README.md` for how to build it.
 
 ## Nightly builds
 
-A nightly build of the Mac app is built from `main` each night, if `main` has changed, by `.github/workflows/mac-nightly.yml` on a GitHub-hosted Mac (the `xcode-27` image, which has Xcode 27 and macOS 27). `mac/nightly.sh` does the building in two parts, `--stage` (the build, in a job with no key) and `--from-stage` (the signing, in the one job that has the keys, which builds nothing): a Release build, every program in it signed with the hardened runtime, a signed disk image, notarisation and stapling, then the image, its `.sha256` and `guesthouse-macos-nightly.json` (version, commit, date, file, size, sha256 and the lowest macOS). The app's Settings can look for it: Updates, Look for nightly builds, which is off unless you turn it on.
+A nightly build of the Mac app is built from `main` by hand, when someone runs `.github/workflows/mac-nightly.yml` on a GitHub-hosted Mac (the `xcode-27` image, which has Xcode 27 and macOS 27). `mac/nightly.sh` does the building in two parts, `--stage` (the build, in a job with no key) and `--from-stage` (the signing, in the one job that has the keys, which builds nothing): a Release build, every program in it signed with the hardened runtime, a signed disk image, notarisation and stapling, then the image, its `.sha256` and `guesthouse-macos-nightly.json` (version, commit, date, file, size, sha256 and the lowest macOS). The app's Settings can look for it: Updates, Look for nightly builds, which is off unless you turn it on.
 
-None has been published yet. Until the first one is on files.ruxn.com there is nothing to download, and the app's switch finds nothing.
+The first one was published on 2026-11-28.
 
-The workflow needs these before its first run:
+The workflow needs these:
 
 - An environment called `mac-nightly`, limited to `main`, with five secrets: `MAC_SIGN_P12_BASE64` and `MAC_SIGN_P12_PASSWORD` (the Developer ID Application certificate and its key), `MAC_NOTARY_KEY`, `MAC_NOTARY_KEY_ID` and `MAC_NOTARY_ISSUER_ID` (an App Store Connect key that notarises). `mac/nightly.sh` never prints them and puts the certificate in a keychain of its own that it deletes.
 - The Worker behind files.ruxn.com taking `mac-nightly.yml` for the project `guesthouse-nightly`, whose files are at `/p/guesthouse-nightly/`, as it takes `release-files.yml` for `/p/guesthouse/`. It takes only `Guesthouse-nightly-YYYYMMDD-<8 hex>.dmg` and its `.dmg.sha256` (written once), and `Guesthouse-nightly.dmg`, its `.sha256` and `guesthouse-macos-nightly.json` (which are replaced). The upload has no secret: `scripts/files-publish.sh` sends the job's GitHub OIDC token.

@@ -12,8 +12,8 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// The Windows driver this was built for.
 pub const WINDOWS_DRIVER: &str = "617.42";
@@ -92,12 +92,24 @@ pub fn driver_problem(folder: &Path) -> Option<String> {
 pub struct Extraction {
     installer: String,
     process: Mutex<Option<u32>>,
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Extraction {
     pub fn new(installer: &str) -> Self {
-        Self { installer: installer.to_owned(), process: Mutex::new(None), cancelled: AtomicBool::new(false) }
+        Self {
+            installer: installer.to_owned(),
+            process: Mutex::new(None),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(super) fn installer(&self) -> &str {
+        &self.installer
+    }
+
+    pub(super) fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
     }
 
     pub fn cancelled(&self) -> bool {
@@ -266,7 +278,6 @@ mod tests {
     use crate::setup::inf::stand_in::FAKE_INF;
     use crate::testing::{Scratch, scratch_context};
     use std::os::unix::fs::MetadataExt;
-    use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
 
