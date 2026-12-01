@@ -107,8 +107,9 @@ if [ -n "$pvg_rpm_release" ]; then
 	$sudo dnf -q -y install "$HOME/pkg-out/pvg-dkms-$version-$pvg_rpm_release.noarch.rpm"
 	dkms status -m pvg -v "$version" -k "$kernel" | grep -q installed ||
 		{ cat "/var/lib/dkms/pvg/$version/build/make.log" >&2; exit 1; }
-	modinfo -F vermagic "/lib/modules/$kernel"/extra/pvg.ko* "/lib/modules/$kernel"/updates/dkms/pvg.ko* 2>/dev/null ||
-		{ echo "build-here: the module is not installed for $kernel" >&2; exit 1; }
+	module=$(find "/lib/modules/$kernel" -name 'pvg.ko*' | head -1)
+	[ -n "$module" ] || { echo "build-here: the module is not installed for $kernel" >&2; exit 1; }
+	modinfo -F vermagic "$module"
 	$sudo dnf -q -y remove pvg-dkms
 else
 	$sudo dpkg -i "$HOME/pkg-out/pvg-dkms_${version}_all.deb"
