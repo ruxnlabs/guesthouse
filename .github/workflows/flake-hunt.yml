@@ -26,6 +26,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
 
+# Every dnf install here has --setopt=minrate=200k --setopt=timeout=20: a mirror that gives less than
+# 200 KiB a second for 20 seconds is left for the next one. dnf's own floor is 1000 bytes a second, and a
+# slow mirror was waited on until a job's 45 minutes ran out. The install steps give up after 15 minutes.
 jobs:
   run:
     name: run ${{ matrix.run }}
@@ -45,8 +48,9 @@ jobs:
         run: ${{ fromJSON(github.event_name == 'pull_request' && '[1, 2]' || '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]') }}
     steps:
       - name: Install what the build and the tests need
+        timeout-minutes: 15
         run: |
-          dnf -y install gcc git xz findutils which binutils pkgconf-pkg-config rust cargo gtk4-devel \
+          dnf -y --setopt=minrate=200k --setopt=timeout=20 install gcc git xz findutils which binutils pkgconf-pkg-config rust cargo gtk4-devel \
             libadwaita-devel tar zstd qemu-img p7zip p7zip-plugins genisoimage swtpm openssl \
             openssh-clients bubblewrap util-linux shadow-utils
           useradd --create-home tester

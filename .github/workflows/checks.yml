@@ -18,6 +18,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
 
+# Every dnf install here has --setopt=minrate=200k --setopt=timeout=20: a mirror that gives less than
+# 200 KiB a second for 20 seconds is left for the next one. dnf's own floor is 1000 bytes a second, and a
+# slow mirror was waited on until a job's 45 minutes ran out. The install steps give up after 15 minutes.
 jobs:
   rustfmt:
     name: rustfmt
@@ -26,7 +29,8 @@ jobs:
     container: registry.fedoraproject.org/fedora:44
     steps:
       - name: Install Rust
-        run: dnf -y install git rust cargo rustfmt
+        timeout-minutes: 15
+        run: dnf -y --setopt=minrate=200k --setopt=timeout=20 install git rust cargo rustfmt
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -40,7 +44,8 @@ jobs:
     steps:
       # The packages are packaging/Containerfile's, plus clippy, tar and zstd for the cache.
       - name: Install what the build needs
-        run: dnf -y install gcc git xz findutils which binutils pkgconf-pkg-config rust cargo clippy gtk4-devel libadwaita-devel tar zstd
+        timeout-minutes: 15
+        run: dnf -y --setopt=minrate=200k --setopt=timeout=20 install gcc git xz findutils which binutils pkgconf-pkg-config rust cargo clippy gtk4-devel libadwaita-devel tar zstd
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -74,8 +79,9 @@ jobs:
     steps:
       # The build's packages, and the tools the app's tests run for real on disk images and ISOs.
       - name: Install what the build and the tests need
+        timeout-minutes: 15
         run: |
-          dnf -y install gcc git xz findutils which binutils pkgconf-pkg-config rust cargo gtk4-devel \
+          dnf -y --setopt=minrate=200k --setopt=timeout=20 install gcc git xz findutils which binutils pkgconf-pkg-config rust cargo gtk4-devel \
             libadwaita-devel tar zstd qemu-img p7zip p7zip-plugins genisoimage swtpm openssl \
             openssh-clients bubblewrap util-linux shadow-utils
           # Some tests check that a file with no permissions can't be read, which root can do. The tests
