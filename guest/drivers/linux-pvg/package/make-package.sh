@@ -59,13 +59,13 @@ case $system in
 "ubuntu 26.04") mesa_out=$root/target/linux-pvg/mesa ;;
 *) mesa_out=$root/target/linux-pvg/mesa-$(echo "$system" | tr ' ' -) ;;
 esac
-# Fedora's packages are .rpm files, named with its release (1.fc45). Its
-# GCC 16 takes a -Wnonnull in Mesa's src/air for an error; it stays a warning.
+# Fedora's packages are .rpm files, named with its release (1.fc45), and its
+# Mesa takes lib.sh's options.
 mesa_options=
 case $system in
 fedora\ *)
 	pvg_rpm_release=1.fc${system#fedora }
-	mesa_options="-Dc_args=-Wno-error=nonnull -Dcpp_args=-Wno-error=nonnull"
+	mesa_options=$PVG_FEDORA_MESA_OPTIONS
 	;;
 esac
 stage=${PVG_MESA_STAGE:-$mesa_out/stage-$mesa}

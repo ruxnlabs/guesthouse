@@ -1,16 +1,18 @@
 # Builds the Linux guests' driver packages for the Mac host from this repo and ruxnlabs/mesa alone,
-# on an arm64 runner, one in an Ubuntu 26.04 container and one in a Debian 13 container (the matrix
-# below), with guest/drivers/linux-pvg/package/build-here.sh: the module's DKMS package (built once
+# on an arm64 runner, one in an Ubuntu 26.04 container, one in a Debian 13 container and one in a
+# Fedora 45 container (the matrix below), with guest/drivers/linux-pvg/package/build-here.sh: the module's DKMS package (built once
 # by DKMS as a check), our Mesa in /opt/pvg-mesa, the desktop packages, install.sh and the manifest.
+# Fedora's packages are .rpm files, made by vm-rpms.sh in place of vm-debs.sh.
 # A pull request only builds them. Debian's differs only in its kernel headers, which are
 # trixie-backports' (Debian 13's own 6.12 kernel is too old for the module), so the container is
 # given that repository before vm-packages.sh runs.
 #
 # On a push to main, or by hand, it also publishes each on files.ruxn.com, in a project of its own on
-# the file site: Ubuntu's in /p/guesthouse-linux-driver/, Debian's in /p/guesthouse-linux-driver-debian/.
-# The Mac app fetches guesthouse-linux-driver-latest.json (the same name in both) and the files it names.
-# The two publish jobs don't depend on each other: one system's failed build or publish leaves the other
-# one published. The manifest is signed with the release key (the GUESTHOUSE_RELEASE_KEY
+# the file site: Ubuntu's in /p/guesthouse-linux-driver/, Debian's in /p/guesthouse-linux-driver-debian/,
+# Fedora's in /p/guesthouse-linux-driver-fedora/.
+# The Mac app fetches guesthouse-linux-driver-latest.json (the same name in each) and the files it names.
+# The publish jobs don't depend on each other: one system's failed build or publish leaves the others
+# published. The manifest is signed with the release key (the GUESTHOUSE_RELEASE_KEY
 # secret, given to that one step; RELEASING.md, "The release key"), without which the Mac app takes no
 # package. The file site needs no secret: the Worker takes the job's OIDC token
 # (scripts/files-publish.sh). A version is published once. When the manifest that's up already names
@@ -60,6 +62,11 @@ jobs:
             # trixie-backports' kernel, and the module is checked against its headers.
             headers: linux-headers-arm64/trixie-backports
             artifact: linux-driver-package-debian
+          - system: fedora
+            label: Fedora 45
+            image: fedora:45
+            headers: kernel-devel
+            artifact: linux-driver-package-fedora
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -103,6 +110,9 @@ jobs:
           - system: debian
             artifact: linux-driver-package-debian
             project: guesthouse-linux-driver-debian
+          - system: fedora
+            artifact: linux-driver-package-fedora
+            project: guesthouse-linux-driver-fedora
     env:
       PROJECT: ${{ matrix.project }}
     permissions:

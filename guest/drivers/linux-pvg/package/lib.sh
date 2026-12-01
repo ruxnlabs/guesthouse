@@ -11,6 +11,10 @@
 PVG_MESA_REPO=https://github.com/ruxnlabs/mesa.git
 PVG_MESA_PIN=7a870fa71e34cc942b9c3f758e481e64efd02a37
 
+# Fedora's GCC 16 takes a -Wnonnull in Mesa's src/air for an error; it stays a
+# warning. Given to vm-mesa.sh's meson, as words with no spaces in them.
+PVG_FEDORA_MESA_OPTIONS="-Dc_args=-Wno-error=nonnull -Dcpp_args=-Wno-error=nonnull"
+
 # Mesa wants wayland-protocols 1.50 and Ubuntu 26.04 has 1.47. The address
 # and the sum are those of Mesa's own subprojects/wayland-protocols.wrap.
 PVG_PROTOCOLS_URL=https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.50/downloads/wayland-protocols-1.50.tar.xz
