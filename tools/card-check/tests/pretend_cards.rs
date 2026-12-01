@@ -46,7 +46,14 @@ const CARDS: [Expected; 3] = [
         nodes: 15,
         classes: 127,
         copy_caps: 0x1A0,
-        channels: NO_VIDEO_CHANNELS,
+        channels: &[
+            "graphics",
+            "copy",
+            "video engine 0x13 (class 0xC9B0)",
+            "video engine 0x1b (class 0xC9B7)",
+            "video engine 0x1c (class 0xC9B7)",
+            "video engine 0x33 (class 0xC9FA)",
+        ],
     },
     Expected {
         card: &FAKE_AMPERE,
@@ -77,9 +84,9 @@ const CARDS: [Expected; 3] = [
 ];
 
 /// The pretend Ada card's classes, with the deferred one it leaves out.
-const ADA_CLASSES_WITH_DEFERRED: [u32; 14] = [
+const ADA_CLASSES_WITH_DEFERRED: [u32; 15] = [
     0x902D, 0xA140, 0xC36F, 0xC361, 0xC46F, 0xC461, 0xC56F, 0xC561, 0xC7B5, 0xC997, 0xC9B0, 0xC9B7, 0xC9C0,
-    0x5080,
+    0xC9FA, 0x5080,
 ];
 
 fn device_on(card: &FakeCard) -> Device<FakeRm> {
@@ -211,7 +218,9 @@ fn the_report_names_the_classes_a_card_does_not_list() {
     let findings = findings_on(&FakeCard { classes: &[0x902D], ..FAKE_ADA });
     let text = card_lines(0, &findings);
     assert!(
-        text.contains("Classes Ada uses but the card does not list: C56F C7B5 C561 C997 C9C0 A140 5080"),
+        text.contains(
+            "Classes Ada uses but the card does not list: C56F C7B5 C561 C997 C9C0 A140 5080 C9B0 C9B7 C9FA"
+        ),
         "{text}"
     );
     let findings = findings_on(&FakeCard { classes: &ADA_CLASSES_WITH_DEFERRED, ..FAKE_ADA });
@@ -343,8 +352,10 @@ fn a_card_whose_number_and_name_do_not_line_up_gets_no_channel() {
         told.push(label.to_owned());
         Ok(())
     });
-    assert_eq!(ran.unwrap().len(), 2);
-    assert_eq!(told, ["graphics", "copy"]);
+    let ada = &CARDS[0];
+    assert_eq!(ada.generation, &ADA);
+    assert_eq!(ran.unwrap().len(), ada.channels.len());
+    assert_eq!(told, ada.channels);
 }
 
 #[test]
