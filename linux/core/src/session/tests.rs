@@ -27,8 +27,11 @@ fn message(command: Command, size: usize) -> Vec<u8> {
 }
 
 fn session_with(cap: Option<u64>) -> TestSession {
+    session_of(MemoryLimits::new(StandIn::new().facts(), cap, 16 << 30))
+}
+
+fn session_of(limits: MemoryLimits) -> TestSession {
     let backend = StandIn::new();
-    let limits = MemoryLimits::new(backend.facts(), cap, 16 << 30);
     let mut config = Config::new(limits);
     config.frame_wait = Duration::ZERO;
     let mut session = Session::new(backend, SparseMemory::new(WINDOW_END), config);
@@ -206,6 +209,7 @@ mod gate_order;
 mod handles;
 mod indirect;
 mod map_bounds;
+mod memory_told;
 mod opening;
 mod restart;
 mod ring_owner;
@@ -465,13 +469,6 @@ mod adapter {
     #[test]
     fn unknown_queries_are_a_bare_status() {
         assert_eq!(query(&mut session(), 9999, 4, &[0; 4]), Status::NOT_SUPPORTED.0.to_le_bytes());
-    }
-
-    #[test]
-    fn segment_sizes_follow_the_cap() {
-        let reply = query(&mut session_with(Some(4 << 30)), AdapterQuery::SEGMENT_SIZES, 24, &[]);
-        assert_eq!(u64_at(&reply, 4), Ok(4 << 30));
-        assert_eq!(u64_at(&reply, 20), Ok(16 << 30));
     }
 
     fn registry_buffer(name: &str, value_type: u32) -> Vec<u8> {

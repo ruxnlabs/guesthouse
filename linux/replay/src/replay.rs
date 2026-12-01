@@ -76,10 +76,13 @@ fn build_session(recording: &Recording<'_>) -> Result<ReplaySession, BadRecordin
         guest_driver_version: 0,
     };
     let cap = recording.number("video_cap")?;
+    let video_cap = (cap != 0).then_some(cap);
     let limits = MemoryLimits {
-        video_cap: (cap != 0).then_some(cap),
+        video_cap,
         video_budget: recording.number("video_budget")?,
         system_budget: recording.number("guest_ram")?,
+        // The recordings so far told the guest its cap, when it had one, as the card's size.
+        video_told: video_cap.unwrap_or(facts.video_memory),
     };
     let config = Config {
         limits,

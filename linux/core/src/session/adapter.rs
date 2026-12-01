@@ -103,7 +103,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let ours = indirect::is_ours(escape.data);
         if !ours {
             let process = MessageHeader::process_of(message)?;
-            let total = self.config.limits.video_cap.unwrap_or(self.backend.facts().video_memory);
+            let total = self.config.limits.video_told;
             let allocations = &self.allocations;
             let memory = || VideoMemoryUse { total, used: allocations.values().map(|one| one.size).sum() };
             let pids = &self.guest_pids;
@@ -237,8 +237,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let limits = self.config.limits;
         match query.kind {
             AdapterQuery::SEGMENT_SIZES => {
-                let dedicated = limits.video_cap.unwrap_or(facts.video_memory);
-                segment_sizes(dedicated, limits.system_budget, out);
+                segment_sizes(limits.video_told, limits.system_budget, out);
             }
             AdapterQuery::FLIP_QUEUE if query.size == FLIP_QUEUE_ANSWER_SIZE => flip_queue(out),
             AdapterQuery::DRIVER_MODEL | AdapterQuery::DRIVER_MODEL_FOR_RENDER => {
