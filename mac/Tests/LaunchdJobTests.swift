@@ -67,4 +67,13 @@ struct LaunchdJobTests {
         #expect(text.contains("Open Guesthouse again"))
         #expect(text.contains("install it again"))
     }
+
+    @Test func aJobThatCannotStartIsGivenTimeBeforeTheLaterRegistrations() {
+        // The first at once; the later ones after macOS has had time to drop its old record.
+        #expect(AgentRecovery.pause(job: .spawnFailed, registrationsDone: 0) == .zero)
+        #expect(AgentRecovery.pause(job: .spawnFailed, registrationsDone: 1) == .seconds(20))
+        #expect(AgentRecovery.pause(job: .spawnFailed, registrationsDone: 2) == .seconds(40))
+        // A job that is not there has no record to wait out.
+        #expect(AgentRecovery.pause(job: .none, registrationsDone: 2) == .zero)
+    }
 }

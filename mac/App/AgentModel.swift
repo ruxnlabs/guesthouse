@@ -213,12 +213,15 @@ final class AgentModel {
                 let over = String(localized: "launchd, over XPC")
                 var found = await adopt(XPCLink(onLine: lineHandler, onClose: closeHandler), route: over)
                 // Enabled, and nobody answers: launchd may hold no job for it, or a job that cannot
-                // start. Registering again mends both; a few tries, then the person is told.
+                // start. Registering again mends both, the second only once macOS has let go of
+                // its old record (`AgentRecovery.pause`); a few tries, then the person is told.
                 while found == .none {
                     let job = await AgentLauncher.job()
                     let next = AgentRecovery.decide(job: job, registrationsDone: registrationsSinceAnswer)
                     if next == .giveUp { tellAboutStuckAgent() }
-                    guard next == .registerAgain, await AgentLauncher.registerAgain(because: job) else { break }
+                    guard next == .registerAgain else { break }
+                    try? await Task.sleep(for: AgentRecovery.pause(job: job, registrationsDone: registrationsSinceAnswer))
+                    guard await AgentLauncher.registerAgain(because: job) else { break }
                     registrationsSinceAnswer += 1
                     found = await adopt(XPCLink(onLine: lineHandler, onClose: closeHandler), route: over)
                 }

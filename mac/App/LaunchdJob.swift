@@ -12,8 +12,9 @@ nonisolated enum LaunchdJob: Equatable {
     /// 2026-11-30 when a build signed with one kind of certificate replaced a build signed with
     /// the other (Apple Development and Developer ID): launchd kept the old job's launch
     /// constraint (signing identifier, validation category, team identifier) and the new
-    /// executable did not meet it. Two builds signed alike do not do this. Unregistering from
-    /// inside the app did not clear it; unregistering from a separate process did.
+    /// executable did not meet it. Two builds signed alike do not do this. Registering again
+    /// mends it only once macOS has thrown out its own old record of the agent, which it does
+    /// by itself a while after the first failed start (`AgentRecovery.pause`).
         case spawnFailed
     /// A job that is there and is neither running nor failing to start (waiting for a
     /// connection, say). It is left alone: it may have machines.
@@ -42,7 +43,19 @@ nonisolated enum AgentRecovery: Equatable {
     case giveUp
 
     /// How many times in a row the app registers the agent again before it tells the person.
-    static let registrationsAllowed = 2
+    static let registrationsAllowed = 3
+
+    /// How long to wait before the next registration when launchd's job cannot start. macOS keeps
+    /// its own record of the agent with the old build's signing, and a registration made while
+    /// that record stands gets the old constraint back and fails again. macOS throws the record
+    /// out by itself some time after the first failed start (16 seconds after, on 2026-11-30,
+    /// seen as `invalidateLaunchItem` in backgroundtaskmanagementd's log), and only a
+    /// registration made after that starts the agent. So the first is tried at once, in case
+    /// the record is already gone, and the later ones are given time.
+    static func pause(job: LaunchdJob, registrationsDone: Int) -> Duration {
+        guard job == .spawnFailed, registrationsDone > 0 else { return .zero }
+        return .seconds(20 * registrationsDone)
+    }
 
     /// `registrationsDone` counts those made since the agent last answered.
     static func decide(job: LaunchdJob, registrationsDone: Int) -> AgentRecovery {

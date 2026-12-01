@@ -53,21 +53,22 @@ nonisolated enum AgentLauncher {
     /// it may have machines. Says whether there is a fresh registration to try.
     ///
     /// The registration is taken out by a second process, the app's own executable run with
-    /// `--unregister-agent`. Doing it in this process (`SMAppService.unregister()`) was tried
-    /// twice on real swaps and both times left launchd with the old job and its old launch
-    /// constraint (seen with `launchctl print`: `LWCR` with the signing identifier, the validation
-    /// category and the team identifier, and `needs LWCR update`), so the agent failed to start
-    /// again. A separate process did it three times out of three, with the app running. The
-    /// constraint goes stale when the kind of certificate changes (Apple Development to Developer
-    /// ID, or back), not between two builds signed alike.
+    /// `--unregister-agent`, because that is how it was done each time it worked. What decides
+    /// whether the new registration starts the agent is when it is made, not who takes the old
+    /// one out: on 2026-11-30 three versions of this function, taking it out in this process and
+    /// in a separate one, each registered again within seconds of the first failure and each got
+    /// the old launch constraint back (`launchctl print`: `LWCR` with the signing identifier, the
+    /// validation category and the team identifier, and `needs LWCR update`). The same steps
+    /// made after backgroundtaskmanagementd had logged `invalidateLaunchItem` for the agent, 16
+    /// seconds after the first failed start, worked four times out of four. `AgentRecovery.pause`
+    /// is that wait. The constraint goes stale when the kind of certificate changes (Apple
+    /// Development to Developer ID, or back), not between two builds signed alike.
     static func registerAgain(because job: LaunchdJob) async -> Bool {
         let report = await output(Bundle.main.executableURL?.path(percentEncoded: false) ?? "", ["--unregister-agent"])
         if !LaunchdJob.unregisterWorked(report) {
             log.notice("the separate unregister did not say it worked: \(report ?? "it did not end well", privacy: .public)")
         }
-        // Registering while launchd still holds the old job gives the old job back, failing as
-        // before (seen on 2026-11-30: two such registrations three seconds apart both ended in
-        // `spawn failed`, and one made after the job had left launchd ran at once).
+        // The new registration is made only once launchd holds no job for the agent.
         if await !jobGone(within: 5) {
             _ = await run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(label)"])
             guard await jobGone(within: 5) else {
