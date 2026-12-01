@@ -107,6 +107,8 @@ sh guest/drivers/linux-pvg/package/vm.sh $PWD stop
 
 Mesa is built with Fedora's GCC 16, which takes a `-Wnonnull` in Mesa's `src/air` for an error, so `make-package.sh` passes `-Wno-error=nonnull` there; it links no LLVM (mesa_clc is built with Fedora's LLVM 23). dkms brings `kernel-devel-matched` and with it Fedora's newest kernel, so DKMS builds the module for the running kernel and that one (7.2 and 7.3 were tried). dconf owns Fedora's `/etc/dconf/profile/user`, so `guesthouse-gnome` adds its database to that file instead of shipping one. The packages are unsigned: dnf installs them as local files (`install.sh` checks them against the manifest first), but plain `rpm -i` refuses them unless given `--nosignature`.
 
+The Mac app fetches it from a project of its own on the file site (`driver::LINUX_FEDORA`), which `.github/workflows/linux-package.yml` publishes from a `fedora:45` container with no VM: `build-here.sh` takes Fedora 45 and runs `vm-mesa.sh` and `vm-rpms.sh` as the VM does, with `PVG_HEADERS=kernel-devel`. It checks the module by having dnf install `pvg-dkms` and DKMS build it against `kernel-devel`'s newest tree. A container has no kernel in `/lib/modules`, so the check gives that tree the `build` link a kernel package would make.
+
 Both fetch our Mesa at the commit `package/lib.sh` pins and wayland-protocols 1.50 at the sum Mesa's own wrap file names, and check both. `PVG_MESA_TREE` (and `PVG_MESA_COMMIT`) builds from a Mesa tree of your own instead. Nothing in the package is signed and it holds no key.
 
 ### Our Mesa

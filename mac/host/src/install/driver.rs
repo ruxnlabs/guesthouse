@@ -62,8 +62,8 @@ use std::path::{Path, PathBuf};
 /// Where the owner's file site serves the Linux driver's package: a project of its own, published by
 /// `.github/workflows/linux-package.yml`.
 pub const LINUX_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-linux-driver/";
-/// Where it would serve the Fedora guest's package (RPMs): a project of its own, published by
-/// nothing yet.
+/// Where it serves the Fedora guest's package (RPMs): a project of its own, published by
+/// `.github/workflows/linux-package.yml`.
 pub const LINUX_FEDORA_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-linux-driver-fedora/";
 /// Where it serves the Debian guest's package: a project of its own, published by
 /// `.github/workflows/linux-package.yml`.
