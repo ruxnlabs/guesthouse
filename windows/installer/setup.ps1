@@ -6,7 +6,8 @@
 #            if it is off (never Hyper-V). Then it registers the service "Guesthouse" (automatic,
 #            LocalSystem, restarted if it ends, and given long enough at shutdown to ask the guests
 #            to shut down) and starts it.
-# uninstall: stops the service, which asks the guests to shut down, and deletes it. Virtual Machine
+# uninstall: stops the service, which asks the guests to shut down, and deletes it, and removes the
+#            certificate it made for the machines' consoles, with its key. Virtual Machine
 #            Platform is left on, as other programs use it too. The machines in
 #            %ProgramData%\Guesthouse are kept unless -DeleteMachines says to delete them.
 # The installer copies the files first (and takes them away after); this runs from the folder they
@@ -146,6 +147,12 @@ function Uninstall([bool]$DeleteData) {
     if (Get-Service -Name $name -ErrorAction SilentlyContinue) {
     $out = & sc.exe delete $name
     Say "service removed: $out"
+    }
+    # The certificate the service made for the machines' consoles, and its key. One that Hyper-V or
+    # anything else made stays. Left behind, it does no harm, so the uninstall goes on either way.
+    if (Test-Path $exe) {
+        $out = & $exe forget-certificate
+        if ($LASTEXITCODE -eq 0) { Say "console certificate: $out" } else { Say "the console certificate wasn't removed: $out" }
     }
     # The service's program, if one is left from this folder (one started at a prompt, say), so
     # that the folder can go.
