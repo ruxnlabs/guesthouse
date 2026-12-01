@@ -19,6 +19,7 @@ use guesthouse_hcs::network::{self, Endpoint, GUID};
 use guesthouse_hcs::schema::network::{Network, bridged_network_id, bridged_network_name};
 use guesthouse_hcs::schema::{Gpu, ModifySettingRequest, NetworkAdapter};
 use guesthouse_hcs::serial::{self, OpenError, SerialPort, Server};
+use guesthouse_hcs::services;
 use guesthouse_hcs::system::{self, ComputeSystem};
 use guesthouse_hcs::worker;
 use guesthouse_jail::windows::{Handles, Jail, Jailed};
@@ -222,7 +223,8 @@ fn run(
     }
 
     let pipe = machine.serial_pipe();
-    // The serial port is taken only from the machine's own worker, which runs as the machine's account.
+    // The serial port is taken only from the Host Compute Service or the machine's own worker, which
+    // runs as the machine's account.
     let serial_pipe = running
         .properties()
         .map_err(|error| error.to_string())
@@ -230,7 +232,7 @@ fn run(
             parse_guid(&properties.runtime_id)
                 .ok_or_else(|| format!("HCS gave the machine the runtime ID {:?}", properties.runtime_id))
         })
-        .map(|id| SerialPipe { name: pipe, worker: Server::Account(worker::account(id)) });
+        .map(|id| SerialPipe { name: pipe, worker: worker::account(id) });
     let unjailed = !settings.jail;
     let disk = machine.disk.clone();
     let heard = Arc::new(AtomicBool::new(false));
@@ -514,37 +516,55 @@ fn print_serial(
     }
 }
 
-/// A machine's serial port's pipe, and who must be serving it: the machine's worker.
+/// A machine's serial port's pipe, and the account its worker runs as.
 struct SerialPipe {
     name: String,
-    worker: Server,
+    worker: String,
 }
 
-/// The serial port, once the machine's worker serves it. The first time it has a while to appear
-/// before that's told as a problem; after a restart it's waited for for as long as the machine runs.
-/// A pipe of its name served by any other process is let go, told once, and the port looked for
-/// again.
+impl SerialPipe {
+    /// Who may be serving the pipe: the Host Compute Service, in the process Windows' service
+    /// manager says it runs in now, or the machine's worker.
+    fn servers(&self) -> Vec<Server> {
+        let service = services::process(services::HOST_COMPUTE)
+            .map(|process| Server::Service { name: services::HOST_COMPUTE.to_owned(), process });
+        service.into_iter().chain([Server::Account(self.worker.clone())]).collect()
+    }
+}
+
+/// The serial port, once the Host Compute Service or the machine's worker serves it. The first time
+/// it has a while to appear before that's told as a problem; after a restart it's waited for for as
+/// long as the machine runs. A pipe of its name served by any other process is let go, told once,
+/// and the port looked for again.
 fn open_port(
-    SerialPipe { name: pipe, worker }: &SerialPipe,
+    serial: &SerialPipe,
     opened_before: bool,
     ended: &AtomicBool,
     sink: &dyn Sink,
 ) -> Option<Arc<SerialPort>> {
+    let pipe = &serial.name;
     let started = Instant::now();
-    let mut told = false;
+    let mut let_go = false;
     loop {
         if ended.load(Ordering::SeqCst) {
             return None;
         }
-        match SerialPort::open(pipe, worker) {
+        match SerialPort::open(pipe, &serial.servers()) {
             Ok(port) => return Some(Arc::new(port)),
             Err(error) if !opened_before && started.elapsed() >= Duration::from_secs(SERIAL_SECONDS) => {
-                sink.problem(format!("The guest's serial port at {pipe} could not be opened: {error}"));
+                sink.problem(if let_go {
+                    format!(
+                        "The guest's serial port at {pipe} stays unread: its pipe was let go, and has \
+                         taken no connection since ({error})."
+                    )
+                } else {
+                    format!("The guest's serial port at {pipe} could not be opened: {error}")
+                });
                 return None;
             }
             Err(error @ OpenError::OtherServer { .. }) => {
-                if !told {
-                    told = true;
+                if !let_go {
+                    let_go = true;
                     sink.problem(format!("The pipe {pipe} isn't taken as the guest's serial port: {error}."));
                 }
                 thread::sleep(POLL);

@@ -69,7 +69,7 @@ fn own_account() -> String {
 fn the_port_is_taken_from_the_process_expected() {
     let name = pipe_name();
     let server = serve(&name, |_| ());
-    let port = SerialPort::open(&name, &Server::Process(std::process::id()));
+    let port = SerialPort::open(&name, &[Server::Process(std::process::id())]);
     assert!(port.is_ok(), "{}", port.err().unwrap());
     server.join().unwrap();
 }
@@ -79,10 +79,10 @@ fn a_pipe_served_by_another_process_than_the_one_expected_is_let_go() {
     let name = pipe_name();
     let server = serve(&name, |_| ());
     let other = std::process::id().wrapping_add(4);
-    match SerialPort::open(&name, &Server::Process(other)) {
+    match SerialPort::open(&name, &[Server::Process(other)]) {
         Err(OpenError::OtherServer { process, expected, .. }) => {
             assert_eq!(process, std::process::id());
-            assert_eq!(expected, Server::Process(other));
+            assert_eq!(expected, [Server::Process(other)]);
         }
         Err(error) => panic!("refused for another reason: {error}"),
         Ok(_) => panic!("the port was taken from a process that wasn't the one expected"),
@@ -94,7 +94,7 @@ fn a_pipe_served_by_another_process_than_the_one_expected_is_let_go() {
 fn the_port_is_taken_from_a_process_running_as_the_account_expected() {
     let name = pipe_name();
     let server = serve(&name, |_| ());
-    let port = SerialPort::open(&name, &Server::Account(own_account()));
+    let port = SerialPort::open(&name, &[Server::Account(own_account())]);
     assert!(port.is_ok(), "{}", port.err().unwrap());
     server.join().unwrap();
 }
@@ -103,16 +103,68 @@ fn the_port_is_taken_from_a_process_running_as_the_account_expected() {
 fn a_pipe_served_by_another_account_than_the_one_expected_is_let_go() {
     let name = pipe_name();
     let server = serve(&name, |_| ());
-    // A machine's worker's account, which this test doesn't run as.
-    let worker =
-        crate::worker::account(crate::hvsock::parse_guid("4d9e6102-3034-5803-82de-c685d6232367").unwrap());
-    match SerialPort::open(&name, &Server::Account(worker.clone())) {
+    let worker = a_workers_account();
+    match SerialPort::open(&name, &[Server::Account(worker.clone())]) {
         Err(OpenError::OtherServer { process, account, .. }) => {
             assert_eq!(process, std::process::id());
             assert_eq!(account, Some(Ok(own_account())));
         }
         Err(error) => panic!("refused for another reason: {error}"),
         Ok(_) => panic!("the port was taken from a process not running as {worker}"),
+    }
+    server.join().unwrap();
+}
+
+/// A machine's worker's account, which this test doesn't run as.
+fn a_workers_account() -> String {
+    crate::worker::account(crate::hvsock::parse_guid("4d9e6102-3034-5803-82de-c685d6232367").unwrap())
+}
+
+/// A service said to run in process `process`.
+fn service_in(process: u32) -> Server {
+    Server::Service { name: "vmcompute".to_owned(), process }
+}
+
+#[test]
+fn the_port_is_taken_from_the_service_when_the_account_is_anothers() {
+    let name = pipe_name();
+    let server = serve(&name, |_| ());
+    let port =
+        SerialPort::open(&name, &[service_in(std::process::id()), Server::Account(a_workers_account())]);
+    assert!(port.is_ok(), "{}", port.err().unwrap());
+    server.join().unwrap();
+}
+
+#[test]
+fn the_port_is_taken_from_the_account_when_the_service_is_another_process() {
+    let name = pipe_name();
+    let server = serve(&name, |_| ());
+    let other = std::process::id().wrapping_add(4);
+    let port = SerialPort::open(&name, &[service_in(other), Server::Account(own_account())]);
+    assert!(port.is_ok(), "{}", port.err().unwrap());
+    server.join().unwrap();
+}
+
+#[test]
+fn a_pipe_served_by_neither_the_service_nor_the_account_is_let_go() {
+    let name = pipe_name();
+    let server = serve(&name, |_| ());
+    let other = std::process::id().wrapping_add(4);
+    let asked = [service_in(other), Server::Account(a_workers_account())];
+    let error =
+        SerialPort::open(&name, &asked).err().expect("the port was taken from a process that was neither");
+    let ends = format!(
+        ", not the vmcompute service, process {other} or a process running as {}, so it was let go",
+        a_workers_account()
+    );
+    assert!(error.to_string().ends_with(&ends), "{error}");
+    match error {
+        OpenError::OtherServer { expected, process, account } => {
+            assert_eq!(expected, asked);
+            assert_eq!(process, std::process::id());
+            assert_eq!(account, Some(Ok(own_account())));
+        }
+        OpenError::Io(error) => panic!("refused for another reason: {error}"),
     }
     server.join().unwrap();
 }
@@ -155,7 +207,7 @@ fn whoever_serves_the_port_may_only_identify_who_opened_it() {
         }
         asked.then_some(level)
     });
-    let port = SerialPort::open(&name, &Server::Process(std::process::id())).unwrap();
+    let port = SerialPort::open(&name, &[Server::Process(std::process::id())]).unwrap();
     port.write_all(b"x").unwrap();
     assert_eq!(server.join().unwrap(), Some(SecurityIdentification));
 }

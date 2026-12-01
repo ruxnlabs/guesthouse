@@ -9,7 +9,7 @@
 //! - `system`: computecore.dll, which creates, starts, changes and stops a machine.
 //! - `network`: computenetwork.dll, the network a machine's card is plugged into.
 //! - `adapters`: the host's network adapters, and which of them a machine can be bridged onto.
-//! - `services`: whether a Windows service is installed and running.
+//! - `services`: whether a Windows service is installed and running, and in which process.
 //! - `disk`: virtdisk.dll, which makes, attaches and detaches a VHDX or an ISO, and the volumes on them.
 //! - `gpu`: the host's cards that can be shared with a guest, and their drivers' folders.
 //! - `drivers`: the copy of a card's driver a guest needs, put on its disk while the machine is off.

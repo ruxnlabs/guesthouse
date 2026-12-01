@@ -3,10 +3,11 @@
 //! synchronous handle, so a write would wait behind a read until the guest next said something.
 //! Opened overlapped, a read and a write can each be in flight.
 //!
-//! The pipe is only taken once the process Windows names as its server is known to be the one it
-//! should be: the machine's worker, by the account it runs as. Windows names the process that made
-//! the pipe's first instance, whichever instance answered. It's opened for identification only, so
-//! whoever serves it may learn who opened it but never act as them.
+//! The pipe is only taken once the process Windows names as its server is known to be one it
+//! should be: the Host Compute Service, by the process Windows' service manager runs it in, or the
+//! machine's worker, by the account it runs as. Windows names the process that made the pipe's
+//! first instance, whichever instance answered. It's opened for identification only, so whoever
+//! serves it may learn who opened it but never act as them.
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -45,7 +46,7 @@ const TAG_BYTES: usize = 16;
 /// The system's own account.
 const SYSTEM_SID: &str = "S-1-5-18";
 
-/// Who must be serving a pipe for it to be taken.
+/// One who may be serving a pipe for it to be taken.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Server {
     /// Any process running as this account, by its SID's text: a machine's worker, whose account is
@@ -53,6 +54,19 @@ pub enum Server {
     Account(String),
     /// This one process, by its ID.
     Process(u32),
+    /// The service of this name, by the ID of the process it runs in, which is
+    /// `crate::services::process`.
+    Service { name: String, process: u32 },
+}
+
+impl Server {
+    /// The one process this is, when it's told by its ID.
+    fn process(&self) -> Option<u32> {
+        match self {
+            Server::Account(_) => None,
+            Server::Process(id) | Server::Service { process: id, .. } => Some(*id),
+        }
+    }
 }
 
 impl fmt::Display for Server {
@@ -60,6 +74,7 @@ impl fmt::Display for Server {
         match self {
             Server::Account(sid) => write!(f, "a process running as {sid}"),
             Server::Process(id) => write!(f, "process {id}"),
+            Server::Service { name, process } => write!(f, "the {name} service, process {process}"),
         }
     }
 }
@@ -69,10 +84,10 @@ impl fmt::Display for Server {
 pub enum OpenError {
     /// The pipe couldn't be opened, as when it isn't there yet.
     Io(io::Error),
-    /// The pipe was there, but served by a process other than the one asked for, so it was let go
-    /// with nothing read or written.
+    /// The pipe was there, but served by a process that is none of those asked for, so it was let
+    /// go with nothing read or written.
     OtherServer {
-        expected: Server,
+        expected: Vec<Server>,
         process: u32,
         /// The account it runs as, or why that couldn't be read. Only read when an account is
         /// expected.
@@ -91,7 +106,8 @@ impl fmt::Display for OpenError {
                     Some(Err(why)) => write!(f, ", whose account couldn't be read ({why})")?,
                     None => {}
                 }
-                write!(f, ", not {expected}, so it was let go")
+                let expected: Vec<String> = expected.iter().map(Server::to_string).collect();
+                write!(f, ", not {}, so it was let go", expected.join(" or "))
             }
         }
     }
@@ -125,10 +141,11 @@ pub struct SerialPort {
 }
 
 impl SerialPort {
-    /// Connects to the port's pipe, if `server` serves it. Whoever serves it may learn who opened
-    /// it, and nothing more.
+    /// Connects to the port's pipe, if one of `servers` serves it. Whoever serves it may learn who
+    /// opened it, and nothing more. The pipe's server is checked on the one connection made, as a
+    /// pipe may take no second one.
     #[allow(clippy::disallowed_methods)] // a named pipe, not a file on a disk
-    pub fn open(pipe: &str, server: &Server) -> Result<SerialPort, OpenError> {
+    pub fn open(pipe: &str, servers: &[Server]) -> Result<SerialPort, OpenError> {
         let pipe = OpenOptions::new()
             .read(true)
             .write(true)
@@ -136,16 +153,22 @@ impl SerialPort {
             .security_qos_flags(SECURITY_IDENTIFICATION)
             .open(pipe)?;
         let process = server_process(&pipe)?;
-        let served = match server {
-            Server::Process(id) => (process == *id, None),
-            Server::Account(sid) => {
-                let account = process_account(process).map_err(|error| error.to_string());
-                (account.as_deref() == Ok(sid.as_str()), Some(account))
-            }
-        };
-        match served {
-            (true, _) => Ok(SerialPort { pipe }),
-            (false, account) => Err(OpenError::OtherServer { expected: server.clone(), process, account }),
+        // The server's account is only read when it's none of the processes told by their IDs.
+        if servers.iter().any(|server| server.process() == Some(process)) {
+            return Ok(SerialPort { pipe });
+        }
+        let accounts: Vec<&str> = servers
+            .iter()
+            .filter_map(|server| match server {
+                Server::Account(sid) => Some(sid.as_str()),
+                Server::Process(_) | Server::Service { .. } => None,
+            })
+            .collect();
+        let account =
+            (!accounts.is_empty()).then(|| process_account(process).map_err(|error| error.to_string()));
+        match &account {
+            Some(Ok(sid)) if accounts.contains(&sid.as_str()) => Ok(SerialPort { pipe }),
+            _ => Err(OpenError::OtherServer { expected: servers.to_vec(), process, account }),
         }
     }
 
