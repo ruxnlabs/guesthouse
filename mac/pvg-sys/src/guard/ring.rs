@@ -670,6 +670,14 @@ impl Guard {
     fn copy_table_page(&self, memory: &GuestMemory, theirs: u64, ours: u64, entries: u64) {
         let shape = &self.profile.task;
         let bytes = (entries * u64::from(WORD_BYTES)) as usize;
+        // The page is as it was, which is the common case: nothing to judge or write. Each command
+        // that names a task has its table copied anew, and a 4 GiB task's lowest level is 64 of
+        // these pages. Read into fresh buffers and judged word by word, a doorbell with one such
+        // command took 515 us to answer; compared whole first, 34 us (pvg-host's
+        // tests/doorbell.rs). The guest's processor waits for the answer.
+        if memory.same_as(theirs, bytes as u64, self.shadow.memory(), ours) == Some(true) {
+            return;
+        }
         let (mut wanted, mut held) = (vec![0u8; bytes], vec![0u8; bytes]);
         if !memory.read(theirs, &mut wanted) {
             wanted.fill(0);

@@ -247,6 +247,17 @@ impl GuestMemory {
         true
     }
 
+    /// Whether a stretch of this memory holds the same bytes as a stretch of another, or `None` if
+    /// either is not all there. One comparison of the whole, with no copy: for a table that is
+    /// mostly as it was, which is quicker than reading it word by word.
+    pub fn same_as(&self, address: u64, length: u64, other: &Self, other_address: u64) -> Option<bool> {
+        let (ours, theirs) = (self.place(address, length)?, other.place(other_address, length)?);
+        // SAFETY: `place` found `length` bytes mapped at each. Either side may be written by the
+        // guest or the device meanwhile, as for `read`'s copy; the answer is then only as good
+        // as a copy made at that moment would be, which is all a caller takes from it.
+        Some(unsafe { libc::memcmp(ours.cast(), theirs.cast(), length as usize) } == 0)
+    }
+
     /// Copies a stretch of this memory into another. `false`, with nothing written, if either
     /// stretch is not all there.
     pub fn copy_to(&self, address: u64, length: u64, other: &Self, other_address: u64) -> bool {
