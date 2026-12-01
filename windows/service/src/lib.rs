@@ -5,9 +5,11 @@
 //!
 //! Most of it builds on every system, so its tests run anywhere: [`store`], where the machines are
 //! kept; [`machines`], what each is doing and who is watching; and [`requests`], the answer to each
-//! request, with the work and the pipe behind traits. [`windows`] is the rest: the service manager,
+//! request, with the work and the pipe behind traits; and [`console_certificate`], which
+//! certificate a machine's console is served with. [`windows`] is the rest: the service manager,
 //! the pipe, and the work done by `guesthouse-host-windows`.
 
+pub mod console_certificate;
 pub mod machines;
 pub mod report_parts;
 pub mod requests;
