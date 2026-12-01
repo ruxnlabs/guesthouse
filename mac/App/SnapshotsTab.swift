@@ -51,7 +51,11 @@ struct SnapshotsTab: View {
                         .disabled(working || whyNot != nil || full != nil)
                     }
                 } footer: {
-                    Text(SnapshotText.space).font(.callout).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(whyNot ?? full ?? SnapshotText.about)
+                        Text(SnapshotText.space)
+                    }
+                    .font(.callout).foregroundStyle(.secondary)
                 }
             }
             .formStyle(.grouped)
@@ -59,9 +63,6 @@ struct SnapshotsTab: View {
             if let problem {
                 Label(problem, systemImage: "exclamationmark.circle").foregroundStyle(.red)
             }
-            Text(whyNot ?? full ?? SnapshotText.about)
-                .font(.callout)
-                .foregroundStyle(.secondary)
         }
         .task(id: machine.agentID) { await reload() }
         .onChange(of: running) { Task { await reload() } }
