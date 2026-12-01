@@ -108,6 +108,9 @@ pub enum Why {
     SurfaceDescription,
     EarlyIsOff,
     EarlyBlock,
+    /// A length shorter than the picture shown from the block, which the device reads whole for
+    /// every frame.
+    EarlyBlockShorterThanPicture,
     EarlyMode,
     TaskId,
     NoSuchTask,
@@ -157,6 +160,9 @@ impl fmt::Display for Why {
             Self::SurfaceDescription => "the surface described is no plain picture in the guest's memory",
             Self::EarlyIsOff => "the early framebuffer is off",
             Self::EarlyBlock => "the early framebuffer's block is not whole pages of the guest's memory",
+            Self::EarlyBlockShorterThanPicture => {
+                "the early framebuffer's block is shorter than the picture on show"
+            }
             Self::EarlyMode => "no picture of that size and depth fits the early framebuffer's block",
             Self::TaskId => "no id a task of that kind can have",
             Self::NoSuchTask => "no task with that id is defined",
@@ -621,12 +627,13 @@ impl Guard {
         } else if offset == registers.bytes {
             let whole_pages = value != 0 && u64::from(value).is_multiple_of(PAGE_BYTES);
             let holds_the_picture = early.picture_bytes <= u64::from(value);
-            if whole_pages && holds_the_picture && (early.page == 0 || block_is_the_guests(early.page, value))
-            {
+            if !whole_pages || (early.page != 0 && !block_is_the_guests(early.page, value)) {
+                Err(Why::EarlyBlock)
+            } else if !holds_the_picture {
+                Err(Why::EarlyBlockShorterThanPicture)
+            } else {
                 early.bytes = value;
                 Ok(())
-            } else {
-                Err(Why::EarlyBlock)
             }
         } else if offset == registers.depth {
             if value == shape.depth { Ok(()) } else { Err(Why::EarlyMode) }

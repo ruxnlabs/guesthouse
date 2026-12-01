@@ -35,6 +35,8 @@ EFI_STATUS PvgReadModes(PVGFB_DEVICE *Dev)
 	status = RegWrite(Dev, PVG_REG_FB_ENABLE, PVG_FB_ENABLE_ON);
 	if (EFI_ERROR(status))
 		return status;
+	// A bank turned off keeps no length, and the order of writes starts over.
+	Dev->WrittenLength = 0;
 	status = RegRead(Dev, PVG_REG_MODE_COUNT, &count);
 	if (EFI_ERROR(status))
 		return status;
@@ -76,6 +78,7 @@ EFI_STATUS PvgShowMode(PVGFB_DEVICE *Dev, UINT32 Index, BOOLEAN SetBase)
 {
 	const PVGFB_MODE *mode = &Dev->Modes[Index];
 	UINT64 length = FrameBufferLength(mode);
+	BOOLEAN shrinks;
 	EFI_STATUS status;
 
 	if (length > Dev->FrameBufferCapacity)
@@ -87,17 +90,33 @@ EFI_STATUS PvgShowMode(PVGFB_DEVICE *Dev, UINT32 Index, BOOLEAN SetBase)
 		if (EFI_ERROR(status))
 			return status;
 	}
-	status = RegWrite(Dev, PVG_REG_FB_LENGTH, (UINT32)length);
-	if (EFI_ERROR(status))
-		return status;
+	// The host never lets the block be shorter than the picture on show, so
+	// a block that shrinks is written after the smaller picture, which the
+	// longer block still holds. A block that grows is written before.
+	shrinks = length < Dev->WrittenLength;
+	if (!shrinks) {
+		status = RegWrite(Dev, PVG_REG_FB_LENGTH, (UINT32)length);
+		if (EFI_ERROR(status))
+			return status;
+	}
 	status = RegWrite(Dev, PVG_REG_FB_DEPTH, PVG_BITS_PER_PIXEL);
 	if (EFI_ERROR(status))
 		return status;
 	// The picture appears with this write.
-	return RegWrite(Dev, PVG_REG_FB_MODE, mode->Size);
+	status = RegWrite(Dev, PVG_REG_FB_MODE, mode->Size);
+	if (EFI_ERROR(status))
+		return status;
+	if (shrinks) {
+		status = RegWrite(Dev, PVG_REG_FB_LENGTH, (UINT32)length);
+		if (EFI_ERROR(status))
+			return status;
+	}
+	Dev->WrittenLength = length;
+	return EFI_SUCCESS;
 }
 
 VOID PvgTurnOff(PVGFB_DEVICE *Dev)
 {
 	RegWrite(Dev, PVG_REG_FB_ENABLE, PVG_FB_ENABLE_OFF);
+	Dev->WrittenLength = 0;
 }

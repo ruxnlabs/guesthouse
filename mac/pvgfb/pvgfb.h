@@ -66,6 +66,8 @@ typedef struct PVGFB_DEVICE {
 	UINTN AllocationPages;
 	EFI_PHYSICAL_ADDRESS FrameBufferBase;
 	UINTN FrameBufferCapacity;
+	// The block length last written to the device, 0 before the first.
+	UINT64 WrittenLength;
 
 	// Set once the framebuffer has been put on the display.
 	BOOLEAN Showing;

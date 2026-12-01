@@ -38,6 +38,7 @@ impl Why {
             Self::SurfaceDescription => "surface_description",
             Self::EarlyIsOff => "early_is_off",
             Self::EarlyBlock => "early_block",
+            Self::EarlyBlockShorterThanPicture => "early_block_shorter_than_picture",
             Self::EarlyMode => "early_mode",
             Self::TaskId => "task_id",
             Self::NoSuchTask => "no_such_task",
