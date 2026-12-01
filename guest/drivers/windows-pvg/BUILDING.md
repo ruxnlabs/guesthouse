@@ -12,7 +12,7 @@ All of it goes in one folder, called `ROOT` below. None of it is in this repo.
 | `.tools/wdk/microsoft.windows.wdk.arm64` | Microsoft's driver kit for arm64, 10.0.28000 | the `Microsoft.Windows.WDK.ARM64` package on nuget.org, unzipped |
 | `.tools/wdk/microsoft.windows.sdk.cpp`, `.tools/wdk/microsoft.windows.sdk.cpp.arm64` | the Windows SDK's headers and arm64 libraries, 10.0.28000 | the `Microsoft.Windows.SDK.CPP` and `Microsoft.Windows.SDK.CPP.arm64` packages, unzipped |
 | `.tools/src/dxmt` | DXMT at commit `faa73e4a0686e432ce5d3bb99a02b5363d76885c` | `git clone https://github.com/3Shain/dxmt` |
-| `.tools/src/mesa` | Mesa (`pvg-air`) at commit `b5be5ae4a747c4423be11138c630de2a3d21b1d0` | `git clone -b pvg-air https://github.com/ruxnlabs/mesa` |
+| `.tools/src/mesa` | Mesa (`pvg-air`) at commit `3170adae267d10e49f3e268eae0f3e826c53772d` | `git clone -b pvg-air https://github.com/ruxnlabs/mesa` |
 | `.venv/bin/meson`, `.venv/bin/cmake` | meson, cmake, mako, pyyaml, packaging | `python3 -m venv ROOT/.venv && ROOT/.venv/bin/pip install meson cmake mako pyyaml packaging` |
 
 Also `ninja`, `python3`, `lld-link` (`LLD_LINK` names it if it isn't `/opt/homebrew/bin/lld-link`), and `osslsigncode` from Homebrew, plus `llvm`, `spirv-tools`, `spirv-llvm-translator`, `libclc`, `bison`, and `pkgconf` for the Mesa tools and Windows Vulkan/OpenGL ICDs.
