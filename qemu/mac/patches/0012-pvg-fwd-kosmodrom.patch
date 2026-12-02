@@ -19,7 +19,9 @@ Kosmodrom (Mesa's bridge/remote/PROTOCOL.md), pvg-fwd gets a third BAR, BAR 4
   (the process takes Kosmodrom, SETUP was sent, the process has gone);
 - vector 2 is raised when the process asks for it, as vectors 0 and 1
   are; when the process goes, QEMU writes helper_state GONE into the
-  device page and raises vector 2 itself;
+  device page and raises vector 2 itself; either way only if the guest
+  enabled three vectors or more, which a driver from before Kosmodrom
+  does not;
 - after each SETUP, a CLOCK message gives the process the Mac's counter
   less the guest's virtual counter (hvf's vtimer offset), for the
   device page's clock line.
@@ -32,13 +34,13 @@ Signed-off-by, as a Signed-off-by is the DCO statement for QEMU and
 QEMU's docs/devel/code-provenance.rst declines code written with AI
 tools. None of this goes to QEMU.
 ---
-  hw/display/pvg-fwd.c    | 262 +++++++++++++++++++++++++++++++++++++++++++++++-
+  hw/display/pvg-fwd.c    | 261 +++++++++++++++++++++++++++++++++++++++-
   hw/display/trace-events |   1 +
   target/arm/hvf/hvf.c    |  10 ++
-  3 files changed, 270 insertions(+), 3 deletions(-)
+  3 files changed, 270 insertions(+), 2 deletions(-)
 
 diff --git a/hw/display/pvg-fwd.c b/hw/display/pvg-fwd.c
-index ad874be..e37ec34 100644
+index eb4e1e5..9b8a0f7 100644
 --- a/hw/display/pvg-fwd.c
 +++ b/hw/display/pvg-fwd.c
 @@ -21,6 +21,8 @@
@@ -134,17 +136,7 @@ index ad874be..e37ec34 100644
          if (err) {
              error_reportf_err(err, "pvg-fwd: the graphics process is gone: ");
          } else {
-@@ -176,7 +224,8 @@ static void pvg_fwd_raise(void *opaque)
- {
-     PvgFwdInterrupt *job = opaque;
- 
--    if (msi_enabled(job->device) && job->vector < PVG_FWD_VECTORS) {
-+    if (msi_enabled(job->device) &&
-+        job->vector < PVG_FWD(job->device)->vectors) {
-         msi_notify(job->device, job->vector);
-     }
-     g_free(job);
-@@ -275,6 +324,183 @@ static const MemoryRegionOps pvg_fwd_mapper_ops = {
+@@ -280,6 +328,185 @@ static const MemoryRegionOps pvg_fwd_mapper_ops = {
      },
  };
  
@@ -303,7 +295,9 @@ index ad874be..e37ec34 100644
 +                            page + PVG_FWD_KOSM_HELPER_STATE,
 +                            MEMTXATTRS_UNSPECIFIED, &gone, sizeof(gone));
 +    }
-+    if (msi_enabled(PCI_DEVICE(s))) {
++    /* A guest that enabled fewer than three vectors is not interrupted. */
++    if (msi_enabled(PCI_DEVICE(s)) &&
++        PVG_FWD_KOSM_VECTOR < msi_nr_vectors_allocated(PCI_DEVICE(s))) {
 +        msi_notify(PCI_DEVICE(s), PVG_FWD_KOSM_VECTOR);
 +    }
 +}
@@ -328,7 +322,7 @@ index ad874be..e37ec34 100644
  typedef struct PvgFwdRanges {
      PvgFwdState *state;
      /* NULL to count the ranges, set to send them. */
-@@ -392,7 +618,34 @@ static void pvg_fwd_realize(PCIDevice *dev, Error **errp)
+@@ -397,7 +624,34 @@ static void pvg_fwd_realize(PCIDevice *dev, Error **errp)
                       &s->device_regs);
      pci_register_bar(dev, PVG_FWD_BAR_MAPPER, PCI_BASE_ADDRESS_SPACE_MEMORY,
                       &s->mapper_regs);
@@ -364,7 +358,7 @@ index ad874be..e37ec34 100644
          return;
      }
  
-@@ -409,6 +662,9 @@ static void pvg_fwd_reset(Object *obj, ResetType type)
+@@ -414,6 +668,9 @@ static void pvg_fwd_reset(Object *obj, ResetType type)
          trace_pvg_fwd_reset();
          pvg_fwd_call(s, msg);
      }

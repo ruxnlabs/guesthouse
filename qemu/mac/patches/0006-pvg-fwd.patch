@@ -15,6 +15,9 @@ memory backend.
   -object memory-backend-shm,id=ram,size=4G -M virt,memory-backend=ram
   -device pvg-fwd,socket=/path/to/the/process/s/socket
 
+An interrupt reaches the guest only on a vector the guest enabled, which
+may be fewer than the two the device offers.
+
 On a macOS host the other process is Guesthouse's graphics process,
 guesthouse-pvg-host, which keeps the framework's device behind a guard.
 
@@ -25,9 +28,9 @@ tools. None of this goes to QEMU.
 ---
  hw/display/Kconfig      |   5 +
  hw/display/meson.build  |   4 +
- hw/display/pvg-fwd.c    | 449 ++++++++++++++++++++++++++++++++++++++++
+ hw/display/pvg-fwd.c    | 454 ++++++++++++++++++++++++++++++++++++++++
  hw/display/trace-events |   6 +
- 4 files changed, 464 insertions(+)
+ 4 files changed, 469 insertions(+)
  create mode 100644 hw/display/pvg-fwd.c
 
 diff --git a/hw/display/Kconfig b/hw/display/Kconfig
@@ -63,10 +66,10 @@ index d8b4e12..becc5c0 100644
  system_ss.add(when: 'CONFIG_FRAMEBUFFER', if_true: files('framebuffer.c'))
 diff --git a/hw/display/pvg-fwd.c b/hw/display/pvg-fwd.c
 new file mode 100644
-index 0000000..ad874be
+index 0000000..eb4e1e5
 --- /dev/null
 +++ b/hw/display/pvg-fwd.c
-@@ -0,0 +1,449 @@
+@@ -0,0 +1,454 @@
 +/*
 + * Forwards the registers of a paravirtualized graphics device to the
 + * process that has the device.
@@ -245,7 +248,12 @@ index 0000000..ad874be
 +{
 +    PvgFwdInterrupt *job = opaque;
 +
-+    if (msi_enabled(job->device) && job->vector < PVG_FWD_VECTORS) {
++    /*
++     * Only a vector the guest enabled: it may enable fewer than the device
++     * offers, and msi_notify() asserts on any other.
++     */
++    if (msi_enabled(job->device) &&
++        job->vector < msi_nr_vectors_allocated(job->device)) {
 +        msi_notify(job->device, job->vector);
 +    }
 +    g_free(job);
