@@ -41,6 +41,11 @@ typedef struct rmf_sub_callbacks {
 rmf_sub *rmf_sub_open(const char *service, dispatch_queue_t queue,
                       rmf_sub_callbacks callbacks, char *err, size_t err_len);
 
+/* Same as rmf_sub_open, carrying RMF_HELLO_* capability flags. */
+rmf_sub *rmf_sub_open_flags(const char *service, dispatch_queue_t queue,
+                            rmf_sub_callbacks callbacks, uint32_t hello_flags,
+                            char *err, size_t err_len);
+
 /* Gives a slot back. Any thread. */
 void rmf_sub_release(rmf_sub *sub, uint32_t generation, uint32_t slot);
 

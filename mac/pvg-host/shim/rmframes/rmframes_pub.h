@@ -19,6 +19,7 @@
 #ifndef RMFRAMES_PUB_H
 #define RMFRAMES_PUB_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <IOSurface/IOSurfaceRef.h>
@@ -46,6 +47,18 @@ int rmf_pub_acquire(rmf_pub *pub, uint32_t *generation);
  * mach_absolute_time() at drawing. */
 void rmf_pub_publish(rmf_pub *pub, uint32_t generation, int slot,
                      uint64_t host_time);
+
+/* Two-phase GPU-synchronized publish: send immediately to readers capable of
+ * waiting on `signal_value` while leaving the slot marked busy, and return the
+ * allocated frame sequence number. */
+uint64_t rmf_pub_publish_gpu(rmf_pub *pub, uint32_t generation, int slot,
+                             uint64_t host_time, uint64_t signal_value);
+
+/* Second phase of a GPU-synchronized publish after GPU completion: if
+ * `completed`, send to CPU-waiting readers (`signal_value` = 0) and record as
+ * the newest frame for late joiners; always clear RMF_DRAWING. */
+void rmf_pub_complete_gpu(rmf_pub *pub, uint32_t generation, int slot,
+                          uint64_t host_time, uint64_t sequence, bool completed);
 
 /* Nothing was drawn into `slot` after all. */
 void rmf_pub_cancel(rmf_pub *pub, uint32_t generation, int slot);

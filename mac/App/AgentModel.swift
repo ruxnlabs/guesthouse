@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
+@preconcurrency import Metal
 import Observation
 import os
 
@@ -183,6 +184,15 @@ final class AgentModel {
     func sendShutDownWithoutAnswer(_ machine: Machine) {
         nextID += 1
         link?.send(#"{"v":1,"id":\#(nextID),"op":"shutdown","machine":"\#(machine.agentID)"}"#)
+    }
+
+    /// Queries the launchd agent for `service`'s shared Metal sync event handle (if running over XPC).
+    func fetchFrameSyncEvent(service: String, completion: @escaping @Sendable (MTLSharedEventHandle?) -> Void) {
+        guard let link else {
+            completion(nil)
+            return
+        }
+        link.fetchFrameSyncEvent(service: service, completion: completion)
     }
 
     // MARK: Connecting

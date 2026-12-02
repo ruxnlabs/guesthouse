@@ -764,15 +764,19 @@ pvg_frame_source_draw_texture(void *source, void *opaque_texture)
    }
 }
 
-// Encodes the display's current frame into a texture on the export queue and calls `done` on
-// Metal's completion handler without blocking the caller. Returns false if nothing was committed,
-// in which case `done` is not called.
+// Encodes the display's current frame into a texture on the export queue, optionally signaling a
+// shared Metal event, invokes `ready` right before committing if provided, and calls `done` on Metal's
+// completion handler without blocking the caller. Returns false if nothing was committed, in which
+// case neither `ready` nor `done` is called.
 bool
-pvg_frame_source_draw_texture_async(void *source, void *opaque_texture,
-                                    void (*done)(void *context, bool completed), void *context)
+pvg_frame_source_draw_texture_async_event(void *source, void *opaque_texture, void *opaque_event,
+                                          uint64_t signal_value,
+                                          void (*ready)(void *context), void *ready_context,
+                                          void (*done)(void *context, bool completed), void *done_context)
 {
    PVGHost *host = (__bridge PVGHost *)source;
    id<MTLTexture> texture = (__bridge id<MTLTexture>)opaque_texture;
+   id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>)opaque_event;
    @autoreleasepool {
       @try {
          uint32_t width = atomic_load(&host->width), height = atomic_load(&host->height);
@@ -784,16 +788,27 @@ pvg_frame_source_draw_texture_async(void *source, void *opaque_texture,
          MTLRegion region = MTLRegionMake2D(0, 0, width, height);
          if (![host->display encodeCurrentFrameToCommandBuffer:commands texture:texture region:region])
             return false;
+         if (event && signal_value > 0)
+            [commands encodeSignalEvent:event value:signal_value];
          [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
             (void)host;
-            done(context, completed.status == MTLCommandBufferStatusCompleted);
+            done(done_context, completed.status == MTLCommandBufferStatusCompleted);
          }];
+         if (ready)
+            ready(ready_context);
          [commands commit];
          return true;
       } @catch (id thrown) {
          return false;
       }
    }
+}
+
+bool
+pvg_frame_source_draw_texture_async(void *source, void *opaque_texture,
+                                    void (*done)(void *context, bool completed), void *context)
+{
+   return pvg_frame_source_draw_texture_async_event(source, opaque_texture, NULL, 0, NULL, NULL, done, context);
 }
 
 void

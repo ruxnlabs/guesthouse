@@ -40,6 +40,23 @@ unsafe extern "C" {
     -> u32;
     fn pvg_export_acquire(export: *mut c_void, slot: *mut i32, generation: *mut u32) -> *mut c_void;
     fn pvg_export_publish(export: *mut c_void, slot: i32, generation: u32);
+    fn pvg_export_shared_event(export: *mut c_void, signal_value: *mut u64) -> *mut c_void;
+    fn pvg_export_publish_gpu(
+        export: *mut c_void,
+        slot: i32,
+        generation: u32,
+        host_time: u64,
+        signal_value: u64,
+    ) -> u64;
+    fn pvg_export_complete_gpu(
+        export: *mut c_void,
+        slot: i32,
+        generation: u32,
+        host_time: u64,
+        sequence: u64,
+        completed: bool,
+    );
+    fn pvg_mach_time_now() -> u64;
     fn pvg_export_cancel(export: *mut c_void, slot: i32, generation: u32);
     fn pvg_export_counts(export: *mut c_void, sent: *mut u64, dropped: *mut u64);
     fn pvg_export_readers(export: *mut c_void) -> u32;
@@ -107,6 +124,28 @@ impl Publisher {
     fn publish_slot(&self, index: i32, generation: u32) {
         // SAFETY: the publisher is live, and the slot was handed out by it.
         unsafe { pvg_export_publish(self.0, index, generation) };
+    }
+
+    fn next_gpu_event(&self) -> Option<(*mut c_void, u64)> {
+        let mut signal = 0u64;
+        // SAFETY: the publisher is live and owns the shared event while alive.
+        let event = unsafe { pvg_export_shared_event(self.0, &raw mut signal) };
+        (!event.is_null() && signal > 0).then_some((event, signal))
+    }
+
+    fn publish_gpu(&self, index: i32, generation: u32, host_time: u64, signal_value: u64) -> u64 {
+        // SAFETY: the publisher is live, and the slot was handed out by it.
+        unsafe { pvg_export_publish_gpu(self.0, index, generation, host_time, signal_value) }
+    }
+
+    fn complete_gpu(&self, index: i32, generation: u32, host_time: u64, sequence: u64, completed: bool) {
+        // SAFETY: the publisher is live, and the slot was handed out by it.
+        unsafe { pvg_export_complete_gpu(self.0, index, generation, host_time, sequence, completed) };
+    }
+
+    fn now() -> u64 {
+        // SAFETY: side-effect-free kernel timestamp read.
+        unsafe { pvg_mach_time_now() }
     }
 
     fn cancel_slot(&self, index: i32, generation: u32) {
@@ -237,24 +276,55 @@ impl Export {
             return Outcome::NoSlot;
         };
         let (index, generation) = (slot.index, slot.generation);
-        let publisher = Arc::clone(&self.publisher);
-        let counts = Arc::clone(&self.counts);
         let in_flight = Arc::clone(&self.in_flight);
-        let wake = self.wake.clone();
         in_flight.fetch_add(1, Ordering::AcqRel);
-        let done = Box::new(move |completed: bool| {
-            if completed {
-                publisher.publish_slot(index, generation);
-            } else {
-                publisher.cancel_slot(index, generation);
-                counts.failed.fetch_add(1, Ordering::Relaxed);
-            }
-            in_flight.fetch_sub(1, Ordering::Release);
-            let _ = wake.send(Shown::Completed);
-        });
-        // SAFETY: the texture is the slot's, made on the display's device with the usage it
-        // asked for, BGRA, and stays alive until all in-flight work drains before `resize` or drop.
-        if unsafe { self.source.draw_into_async(slot.texture, done) } {
+
+        let committed = if let Some((event, signal_value)) = self.publisher.next_gpu_event() {
+            let host_time = Publisher::now();
+            let seq_cell = Arc::new(AtomicU64::new(0));
+            let ready_publisher = Arc::clone(&self.publisher);
+            let ready_seq = Arc::clone(&seq_cell);
+            let ready = Box::new(move || {
+                let seq = ready_publisher.publish_gpu(index, generation, host_time, signal_value);
+                ready_seq.store(seq, Ordering::Release);
+            });
+            let done_publisher = Arc::clone(&self.publisher);
+            let done_counts = Arc::clone(&self.counts);
+            let done_flight = Arc::clone(&self.in_flight);
+            let done_wake = self.wake.clone();
+            let done_seq = Arc::clone(&seq_cell);
+            let done = Box::new(move |completed: bool| {
+                let seq = done_seq.load(Ordering::Acquire);
+                done_publisher.complete_gpu(index, generation, host_time, seq, completed);
+                if !completed {
+                    done_counts.failed.fetch_add(1, Ordering::Relaxed);
+                }
+                done_flight.fetch_sub(1, Ordering::Release);
+                let _ = done_wake.send(Shown::Completed);
+            });
+            // SAFETY: `slot.texture` and `event` stay alive on `Publisher` until `drain_in_flight`
+            // finishes after `done` runs.
+            unsafe { self.source.draw_into_async_event(slot.texture, event, signal_value, ready, done) }
+        } else {
+            let publisher = Arc::clone(&self.publisher);
+            let counts = Arc::clone(&self.counts);
+            let wake = self.wake.clone();
+            let done = Box::new(move |completed: bool| {
+                if completed {
+                    publisher.publish_slot(index, generation);
+                } else {
+                    publisher.cancel_slot(index, generation);
+                    counts.failed.fetch_add(1, Ordering::Relaxed);
+                }
+                in_flight.fetch_sub(1, Ordering::Release);
+                let _ = wake.send(Shown::Completed);
+            });
+            // SAFETY: the texture is the slot's, made on the display's device with the usage it
+            // asked for, BGRA, and stays alive until all in-flight work drains before `resize` or drop.
+            unsafe { self.source.draw_into_async(slot.texture, done) }
+        };
+
+        if committed {
             Outcome::Published
         } else {
             self.in_flight.fetch_sub(1, Ordering::Release);

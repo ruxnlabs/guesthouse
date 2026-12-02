@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
 import GuesthouseCore
+@preconcurrency import Metal
 
 /// The agent core's handle, which the core allows to be used from any thread.
 struct AgentHandle: @unchecked Sendable {
@@ -11,15 +12,60 @@ struct AgentHandle: @unchecked Sendable {
 /// it again when the app next asks.
 private let idleLimit = 10
 
-/// Answers on the mach service `agentMachService` and never returns.
+/// Stores `MTLSharedEventHandle` objects registered by active `guesthouse-pvg-host` publishers
+/// keyed by rmframes bootstrap service name, cleaning up automatically when a publisher exits.
+final class FrameSyncRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String: (connectionID: UUID, handle: MTLSharedEventHandle)] = [:]
+
+    func register(_ handle: MTLSharedEventHandle, forService service: String, connectionID: UUID) {
+        lock.lock()
+        entries[service] = (connectionID, handle)
+        lock.unlock()
+    }
+
+    func unregister(service: String, connectionID: UUID) {
+        lock.lock()
+        if entries[service]?.connectionID == connectionID {
+            entries.removeValue(forKey: service)
+        }
+        lock.unlock()
+    }
+
+    func removeAll(for connectionID: UUID) {
+        lock.lock()
+        entries = entries.filter { $0.value.connectionID != connectionID }
+        lock.unlock()
+    }
+
+    func handle(forService service: String) -> MTLSharedEventHandle? {
+        lock.lock()
+        let found = entries[service]?.handle
+        lock.unlock()
+        return found
+    }
+}
+
+/// Answers on the mach service `agentMachService` and brokers `frameSyncMachService`; never returns.
 func serveXPC(agent: OpaquePointer) -> Never {
     let handle = AgentHandle(raw: agent)
-    let server = XPCServer(agent: handle)
+    let syncRegistry = FrameSyncRegistry()
+
+    let server = XPCServer(agent: handle, syncRegistry: syncRegistry)
     let listener = NSXPCListener(machServiceName: agentMachService)
     listener.delegate = server
     // Only our own app may talk to the agent: its identifier, signed by the agent's own team.
     listener.setConnectionCodeSigningRequirement(peerRequirement(identifier: "com.ruxn.guesthouse"))
     listener.resume()
+
+    let syncServer = FrameSyncServer(registry: syncRegistry)
+    let syncListener = NSXPCListener(machServiceName: frameSyncMachService)
+    syncListener.delegate = syncServer
+    if let teamReq = teamPeerRequirement() {
+        syncListener.setConnectionCodeSigningRequirement(teamReq)
+    }
+    syncListener.resume()
+
     Thread.detachNewThread {
         var idleSeconds = 0
         while true {
@@ -31,19 +77,23 @@ func serveXPC(agent: OpaquePointer) -> Never {
             }
         }
     }
-    RunLoop.main.run()
+    withExtendedLifetime((server, listener, syncServer, syncListener)) {
+        RunLoop.main.run()
+    }
     exit(0)
 }
 
 final class XPCServer: NSObject, NSXPCListenerDelegate {
     let agent: AgentHandle
+    let syncRegistry: FrameSyncRegistry
 
-    init(agent: AgentHandle) {
+    init(agent: AgentHandle, syncRegistry: FrameSyncRegistry) {
         self.agent = agent
+        self.syncRegistry = syncRegistry
     }
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
-        let service = XPCService(agent: agent, connection: connection)
+        let service = XPCService(agent: agent, syncRegistry: syncRegistry, connection: connection)
         connection.exportedInterface = agentServiceInterface()
         connection.remoteObjectInterface = NSXPCInterface(with: AgentListener.self)
         connection.exportedObject = service
@@ -56,12 +106,14 @@ final class XPCServer: NSObject, NSXPCListenerDelegate {
 /// One app connection.
 final class XPCService: NSObject, AgentService, @unchecked Sendable {
     private let agent: AgentHandle
+    private let syncRegistry: FrameSyncRegistry
     private let connection: NSXPCConnection
     private let lock = NSLock()
     private var listening = true
 
-    init(agent: AgentHandle, connection: NSXPCConnection) {
+    init(agent: AgentHandle, syncRegistry: FrameSyncRegistry, connection: NSXPCConnection) {
         self.agent = agent
+        self.syncRegistry = syncRegistry
         self.connection = connection
     }
 
@@ -88,6 +140,10 @@ final class XPCService: NSObject, AgentService, @unchecked Sendable {
         }
     }
 
+    func frameSyncEvent(forService service: String, reply: @escaping (MTLSharedEventHandle?) -> Void) {
+        reply(syncRegistry.handle(forService: service))
+    }
+
     func stopListening() {
         lock.lock()
         listening = false
@@ -98,6 +154,45 @@ final class XPCService: NSObject, AgentService, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return listening
+    }
+}
+
+final class FrameSyncServer: NSObject, NSXPCListenerDelegate {
+    private let registry: FrameSyncRegistry
+
+    init(registry: FrameSyncRegistry) {
+        self.registry = registry
+    }
+
+    func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
+        let connectionID = UUID()
+        let handler = FrameSyncConnection(registry: registry, connectionID: connectionID)
+        connection.exportedInterface = frameSyncBrokerInterface()
+        connection.exportedObject = handler
+        connection.invalidationHandler = { [registry] in
+            registry.removeAll(for: connectionID)
+        }
+        connection.resume()
+        return true
+    }
+}
+
+private final class FrameSyncConnection: NSObject, FrameSyncBroker, @unchecked Sendable {
+    private let registry: FrameSyncRegistry
+    private let connectionID: UUID
+
+    init(registry: FrameSyncRegistry, connectionID: UUID) {
+        self.registry = registry
+        self.connectionID = connectionID
+    }
+
+    func registerEvent(_ handle: MTLSharedEventHandle, forService service: String, reply: @escaping (Bool) -> Void) {
+        registry.register(handle, forService: service, connectionID: connectionID)
+        reply(true)
+    }
+
+    func unregisterEvent(forService service: String) {
+        registry.unregister(service: service, connectionID: connectionID)
     }
 }
 

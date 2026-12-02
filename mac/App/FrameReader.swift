@@ -30,7 +30,7 @@ nonisolated final class FrameReader: @unchecked Sendable {
 
     /// Looks up `service` and says hello. Returns why it could not, such as no publisher by
     /// that name yet. Must be called on `queue`.
-    func open(service: String) -> String? {
+    func open(service: String, gpuSync: Bool = false) -> String? {
         close()
         let me = Unmanaged.passRetained(self)
         var callbacks = rmf_sub_callbacks()
@@ -54,7 +54,8 @@ nonisolated final class FrameReader: @unchecked Sendable {
             if reader.sub != nil { reader.onRefused(text) }
         }
         var error = [CChar](repeating: 0, count: 256)
-        guard let opened = rmf_sub_open(service, queue, callbacks, &error, error.count) else {
+        let flags = gpuSync ? UInt32(RMF_HELLO_GPU_SYNC) : 0
+        guard let opened = rmf_sub_open_flags(service, queue, callbacks, flags, &error, error.count) else {
             me.release()
             return String(decoding: error.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
         }

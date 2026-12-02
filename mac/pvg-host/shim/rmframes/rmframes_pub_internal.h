@@ -36,6 +36,7 @@ typedef struct rmf_reader {
     pid_t pid;          /* the process that said hello, as the kernel says */
     uint32_t number;    /* given in SLOTS, sent back in RELEASE and BYE */
     bool armed;         /* a dead-name request on port, to notify, is set */
+    bool gpu_sync;      /* reader waits on shared GPU event instead of CPU completion */
 } rmf_reader;
 
 struct rmf_pub {

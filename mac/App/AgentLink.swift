@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
 import GuesthouseCore
+@preconcurrency import Metal
 
 /// A way to reach the agent: lines go out, and lines (answers and state changes) come back to
 /// `onLine`. The words are the same on both, so nothing above this file knows which it has.
 nonisolated protocol AgentLink: AnyObject, Sendable {
     func send(_ line: String)
+    func fetchFrameSyncEvent(service: String, completion: @escaping @Sendable (MTLSharedEventHandle?) -> Void)
     func close()
     /// The process id of the agent at the other end, or 0 when it cannot be told.
     var peerPID: Int32 { get }
@@ -52,6 +54,10 @@ nonisolated final class SocketLink: AgentLink, @unchecked Sendable {
         }
     }
 
+    func fetchFrameSyncEvent(service: String, completion: @escaping @Sendable (MTLSharedEventHandle?) -> Void) {
+        completion(nil)
+    }
+
     func close() {
         lock.lock()
         closing = true
@@ -95,6 +101,25 @@ nonisolated final class XPCLink: NSObject, AgentLink, AgentListener, @unchecked 
     func send(_ line: String) {
         let onLine = onLine
         service?.request(line) { onLine($0) }
+    }
+
+    func fetchFrameSyncEvent(service name: String, completion: @escaping @Sendable (MTLSharedEventHandle?) -> Void) {
+        let lock = NSLock()
+        nonisolated(unsafe) var done = false
+        let finish: @Sendable (MTLSharedEventHandle?) -> Void = { handle in
+            lock.lock()
+            let first = !done
+            done = true
+            lock.unlock()
+            if first { completion(handle) }
+        }
+        guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in finish(nil) }) as? AgentService else {
+            finish(nil)
+            return
+        }
+        proxy.frameSyncEvent(forService: name) { handle in
+            finish(handle)
+        }
     }
 
     func event(_ line: String) {

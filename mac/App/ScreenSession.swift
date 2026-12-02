@@ -73,7 +73,13 @@ final class ScreenSession {
         self.service = service
         qmpSocket = machine.qmp
         clipboardSocket = machine.clipboard
-        engine = FrameEngine(service: service, machineName: machine.name, log: log)
+        engine = FrameEngine(service: service, machineName: machine.name, log: log) { completion in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    Library.shared.agent.fetchFrameSyncEvent(service: service, completion: completion)
+                }
+            }
+        }
         engine.onShowingChanged = { [weak self] newState in
             if self?.state != newState { self?.state = newState }
         }

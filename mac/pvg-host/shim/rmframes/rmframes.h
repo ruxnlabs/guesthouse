@@ -76,10 +76,15 @@
  * ignored; the reader's port dying says it has gone. */
 #define RMF_NO_READER 0
 
+/* Reader capabilities carried in HELLO `flags`. Readers built before flags
+ * send no `flags` word and receive only CPU-completed frames. */
+#define RMF_HELLO_GPU_SYNC (1u << 0)
+
 typedef struct rmf_hello_msg {
     mach_msg_header_t header;
     uint32_t version;
     uint32_t pid;
+    uint32_t flags;      /* RMF_HELLO_*; omitted by older readers */
 } rmf_hello_msg;
 
 typedef struct rmf_slots_msg {
@@ -103,6 +108,7 @@ typedef struct rmf_frame_msg {
     uint32_t height;
     uint64_t sequence;   /* counts every frame published, from 1 */
     uint64_t host_time;  /* mach_absolute_time() when the frame was drawn */
+    uint64_t signal_value; /* MTLSharedEvent value to wait on GPU; 0 when complete */
 } rmf_frame_msg;
 
 typedef struct rmf_release_msg {
@@ -125,9 +131,11 @@ typedef struct rmf_refused_msg {
     char reason[RMF_REASON_ROOM];   /* ends in a zero */
 } rmf_refused_msg;
 
-/* The messages as readers and publishers sent them before the reader's
- * number was added: what a message must be at least to be read. */
+/* The messages as readers and publishers sent them before optional trailing
+ * fields were added: what a message must be at least to be read. */
+#define RMF_HELLO_SIZE_V1   offsetof(rmf_hello_msg, flags)
 #define RMF_SLOTS_SIZE_V1   offsetof(rmf_slots_msg, reader)
+#define RMF_FRAME_SIZE_V1   offsetof(rmf_frame_msg, signal_value)
 #define RMF_RELEASE_SIZE_V1 offsetof(rmf_release_msg, reader)
 #define RMF_BYE_SIZE_V1     offsetof(rmf_bye_msg, reader)
 

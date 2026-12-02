@@ -152,8 +152,11 @@ static void take_message(rmf_sub *sub, received *buf,
     } else if (complex) {
         /* Only SLOTS carries descriptors. */
     } else if (h->msgh_id == RMF_MSG_FRAME) {
-        if (h->msgh_size >= sizeof(rmf_frame_msg) &&
+        if (h->msgh_size >= RMF_FRAME_SIZE_V1 &&
             buf->frame.slot < RMF_MAX_SLOTS) {
+            if (h->msgh_size < sizeof(rmf_frame_msg)) {
+                buf->frame.signal_value = 0;
+            }
             sub->cb.on_frame(sub->cb.ctx, &buf->frame);
         }
     } else if (h->msgh_id == RMF_MSG_REFUSED) {
@@ -287,6 +290,13 @@ static kern_return_t make_ports(rmf_sub *sub)
 rmf_sub *rmf_sub_open(const char *service, dispatch_queue_t queue,
                       rmf_sub_callbacks callbacks, char *err, size_t err_len)
 {
+    return rmf_sub_open_flags(service, queue, callbacks, 0, err, err_len);
+}
+
+rmf_sub *rmf_sub_open_flags(const char *service, dispatch_queue_t queue,
+                            rmf_sub_callbacks callbacks, uint32_t hello_flags,
+                            char *err, size_t err_len)
+{
     rmf_sub *sub = calloc(1, sizeof(*sub));
     mach_port_limits_t limits = { .mpl_qlimit = MACH_PORT_QLIMIT_LARGE };
     mach_port_t previous = MACH_PORT_NULL;
@@ -339,6 +349,7 @@ rmf_sub *rmf_sub_open(const char *service, dispatch_queue_t queue,
     hello.header.msgh_id = RMF_MSG_HELLO;
     hello.version = RMF_VERSION;
     hello.pid = (uint32_t)getpid();
+    hello.flags = hello_flags;
     kr = mach_msg(&hello.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
                   sizeof(hello), 0, MACH_PORT_NULL, 1000, MACH_PORT_NULL);
     if (kr != MACH_MSG_SUCCESS) {

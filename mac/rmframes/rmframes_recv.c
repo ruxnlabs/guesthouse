@@ -99,7 +99,7 @@ static void refuse(rmf_pub *pub, mach_port_t port)
  * its slots and the newest frame, or refuse it. False if the port is not
  * taken (it is a reader's already, or one of our own): the caller lets go of
  * it then. */
-static bool welcome(rmf_pub *pub, mach_port_t port, pid_t pid)
+static bool welcome(rmf_pub *pub, mach_port_t port, pid_t pid, bool gpu_sync)
 {
     if (port == pub->service || port == pub->notify) {
         return false;
@@ -122,6 +122,7 @@ static bool welcome(rmf_pub *pub, mach_port_t port, pid_t pid)
         r->port = port;
         r->pid = pid;
         r->number = pub->last_number;
+        r->gpu_sync = gpu_sync;
         rmf_arm_dead_name(pub, i);
         atomic_fetch_add(&pub->reader_count, 1);
         rmf_send_slots(pub, i);
@@ -152,14 +153,16 @@ static void take_message(rmf_pub *pub, received *buf,
     switch (h->msgh_id) {
     case RMF_MSG_HELLO:
         /* The reply port must be a send right, as the reader made it. */
-        if (size >= sizeof(rmf_hello_msg) &&
+        if (size >= RMF_HELLO_SIZE_V1 &&
             buf->hello.version == RMF_VERSION &&
             MACH_MSGH_BITS_REMOTE(h->msgh_bits) == MACH_MSG_TYPE_PORT_SEND &&
             MACH_PORT_VALID(h->msgh_remote_port) &&
-            rmf_peer_is_ours(&trailer->msgh_audit) &&
-            welcome(pub, h->msgh_remote_port, pid)) {
-            h->msgh_remote_port = MACH_PORT_NULL;   /* ours now */
-            return;
+            rmf_peer_is_ours(&trailer->msgh_audit)) {
+            uint32_t flags = size >= sizeof(rmf_hello_msg) ? buf->hello.flags : 0;
+            if (welcome(pub, h->msgh_remote_port, pid, (flags & RMF_HELLO_GPU_SYNC) != 0)) {
+                h->msgh_remote_port = MACH_PORT_NULL;   /* ours now */
+                return;
+            }
         }
         break;
     case RMF_MSG_RELEASE:

@@ -17,6 +17,8 @@
     <dict>
         <key>com.ruxn.guesthouse.agent</key>
         <true/>
+        <key>com.ruxn.guesthouse.framesync</key>
+        <true/>
     </dict>
     <!-- Interactive, not the default Standard: a Standard job and every process it starts run at
          utility QoS, and macOS lets their timed waits come up to four times their length late.

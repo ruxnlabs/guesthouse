@@ -33,6 +33,7 @@ struct FrameMessage {
     height: u32,
     sequence: u64,
     host_time: u64,
+    signal_value: u64,
 }
 
 /// `rmf_sub_callbacks` of `rmframes_sub.h`.

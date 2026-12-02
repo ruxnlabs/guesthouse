@@ -55,11 +55,14 @@ nonisolated final class FrameEngine: @unchecked Sendable {
     private let service: String
     private let machineName: String
     private let log: Logger
+    private let fetchFrameSyncHandle: (@escaping @Sendable (MTLSharedEventHandle?) -> Void) -> Void
     private let metalPresenter: MetalScreenPresenter? = MTLCreateSystemDefaultDevice().flatMap {
         MetalScreenPresenter(device: $0)
     }
 
     private var slots: FrameReader.Slots?
+    private var sharedEvent: MTLSharedEvent?
+    private var attachToken: UInt64 = 0
     private var slotRing = FrameSlotRing()
     private var gpuSlots = GpuSlotTracker()
     private var metalTargets: [UUID: MetalTarget] = [:]
@@ -87,10 +90,16 @@ nonisolated final class FrameEngine: @unchecked Sendable {
     var onPictureSizeChanged: @MainActor @Sendable ((width: Int, height: Int)?) -> Void = { _ in }
     var onRefused: @MainActor @Sendable (String?) -> Void = { _ in }
 
-    init(service: String, machineName: String, log: Logger) {
+    init(
+        service: String,
+        machineName: String,
+        log: Logger,
+        fetchFrameSyncHandle: @escaping (@escaping @Sendable (MTLSharedEventHandle?) -> Void) -> Void = { $0(nil) }
+    ) {
         self.service = service
         self.machineName = machineName
         self.log = log
+        self.fetchFrameSyncHandle = fetchFrameSyncHandle
         self.reader = FrameReader(queue: queue)
         reader.onSlots = { [unowned self] in newSlots($0) }
         reader.onFrame = { [unowned self] in arrived($0) }
@@ -259,12 +268,31 @@ nonisolated final class FrameEngine: @unchecked Sendable {
         guard running else { return }
         attachWork?.cancel()
         attachWork = nil
-        if let reason = reader.open(service: service) {
+        attachToken &+= 1
+        let token = attachToken
+        if metalPresenter != nil, !service.isEmpty {
+            fetchFrameSyncHandle { [weak self] handle in
+                guard let self else { return }
+                self.queue.async {
+                    self.openReader(expectedToken: token, handle: handle)
+                }
+            }
+        } else {
+            openReader(expectedToken: token, handle: nil)
+        }
+    }
+
+    private func openReader(expectedToken: UInt64, handle: MTLSharedEventHandle?) {
+        guard running, attachToken == expectedToken else { return }
+        sharedEvent = handle.flatMap { metalPresenter?.device.makeSharedEvent(handle: $0) }
+        let gpuSync = sharedEvent != nil
+        if let reason = reader.open(service: service, gpuSync: gpuSync) {
+            sharedEvent = nil
             log.debug("No screen for \(self.machineName, privacy: .public) yet: \(reason, privacy: .public)")
             scheduleAttach(after: Self.attachInterval)
             return
         }
-        log.info("Screen of \(self.machineName, privacy: .public) attached to \(self.service, privacy: .public)")
+        log.info("Screen of \(self.machineName, privacy: .public) attached to \(self.service, privacy: .public) (gpuSync \(gpuSync))")
     }
 
     private func scheduleAttach(after seconds: TimeInterval) {
@@ -274,6 +302,8 @@ nonisolated final class FrameEngine: @unchecked Sendable {
     }
 
     private func detach() {
+        attachToken &+= 1
+        sharedEvent = nil
         for old in gpuSlots.drainAll() {
             reader.release(generation: old.generation, slot: old.slot)
         }
@@ -394,8 +424,8 @@ nonisolated final class FrameEngine: @unchecked Sendable {
                 generation: token.generation,
                 to: target.layer,
                 drawableSize: target.drawableSize,
-                waitEvent: nil,
-                waitValue: 0,
+                waitEvent: sharedEvent,
+                waitValue: frame.signal_value,
                 onCompleted: { [weak self] in
                     self?.queue.async {
                         guard let self else { return }

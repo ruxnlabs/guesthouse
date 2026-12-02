@@ -16,9 +16,17 @@
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #include <mach/mach_time.h>
+#include <stdatomic.h>
 
 #include "rmframes/rmframes.h"
 #include "rmframes/rmframes_pub.h"
+
+@protocol GuesthouseFrameSyncBroker
+- (void)registerEvent:(MTLSharedEventHandle *)handle
+           forService:(NSString *)service
+                reply:(void (^)(BOOL))reply;
+- (void)unregisterEventForService:(NSString *)service;
+@end
 
 enum {
    // All a SLOTS message carries, as QEMU's frame-export has: rmhost holds up to four (one kept
@@ -33,12 +41,27 @@ enum {
    IOSurfaceRef surfaces[SLOTS];
    id<MTLTexture> textures[SLOTS];
    uint32_t count;
+   NSString *service_name;
+   id<MTLSharedEvent> shared_event;
+   NSXPCConnection *broker_conn;
+   atomic_bool gpu_sync_ready;
+   atomic_uint_fast64_t next_signal;
 }
 @end
 
 @implementation PVGExport
 - (void)dealloc
 {
+   atomic_store(&gpu_sync_ready, false);
+   if (broker_conn) {
+      if (service_name.length) {
+         [[broker_conn remoteObjectProxyWithErrorHandler:^(NSError *err) {
+            (void)err;
+         }] unregisterEventForService:service_name];
+      }
+      [broker_conn invalidate];
+      broker_conn = nil;
+   }
    for (uint32_t i = 0; i < count; ++i)
       CFRelease(surfaces[i]);
    if (publisher)
@@ -57,6 +80,9 @@ pvg_export_open(const char *name, char *error, size_t room)
          return NULL;
       PVGExport *export = [PVGExport new];
       export->publisher = publisher;
+      export->service_name = @(name);
+      atomic_init(&export->gpu_sync_ready, false);
+      atomic_init(&export->next_signal, 1);
       return (__bridge_retained void *)export;
    }
 }
@@ -118,6 +144,48 @@ pvg_export_resize(void *opaque, void *opaque_metal, uint64_t usage, uint32_t wid
          }
       }
       rmf_pub_set_slots(export->publisher, export->surfaces, export->count, width, height);
+      if (!export->shared_event && metal && export->service_name.length) {
+         id<MTLSharedEvent> event = [metal newSharedEvent];
+         MTLSharedEventHandle *handle = [event newSharedEventHandle];
+         if (event && handle) {
+            export->shared_event = event;
+            NSXPCConnection *conn =
+               [[NSXPCConnection alloc] initWithMachServiceName:@"com.ruxn.guesthouse.framesync" options:0];
+            NSXPCInterface *iface =
+               [NSXPCInterface interfaceWithProtocol:@protocol(GuesthouseFrameSyncBroker)];
+            [iface setClasses:[NSSet setWithObject:[MTLSharedEventHandle class]]
+                  forSelector:@selector(registerEvent:forService:reply:)
+                argumentIndex:0
+                      ofReply:NO];
+            conn.remoteObjectInterface = iface;
+            __weak PVGExport *weakExport = export;
+            conn.interruptionHandler = ^{
+               PVGExport *strong = weakExport;
+               if (strong)
+                  atomic_store(&strong->gpu_sync_ready, false);
+            };
+            conn.invalidationHandler = ^{
+               PVGExport *strong = weakExport;
+               if (strong)
+                  atomic_store(&strong->gpu_sync_ready, false);
+            };
+            [conn resume];
+            export->broker_conn = conn;
+            id<GuesthouseFrameSyncBroker> proxy = [conn remoteObjectProxyWithErrorHandler:^(NSError *err) {
+               (void)err;
+               PVGExport *strong = weakExport;
+               if (strong)
+                  atomic_store(&strong->gpu_sync_ready, false);
+            }];
+            [proxy registerEvent:handle
+                      forService:export->service_name
+                           reply:^(BOOL ok) {
+                              PVGExport *strong = weakExport;
+                              if (strong)
+                                 atomic_store(&strong->gpu_sync_ready, ok ? true : false);
+                           }];
+         }
+      }
       return export->count;
    }
 }
@@ -146,6 +214,40 @@ pvg_export_publish(void *opaque, int32_t slot, uint32_t generation)
 {
    PVGExport *export = (__bridge PVGExport *)opaque;
    rmf_pub_publish(export->publisher, generation, slot, mach_absolute_time());
+}
+
+uint64_t
+pvg_mach_time_now(void)
+{
+   return mach_absolute_time();
+}
+
+void *
+pvg_export_shared_event(void *opaque, uint64_t *signal_value)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   if (!atomic_load(&export->gpu_sync_ready) || !export->shared_event) {
+      *signal_value = 0;
+      return NULL;
+   }
+   *signal_value = atomic_fetch_add(&export->next_signal, 1);
+   return (__bridge void *)export->shared_event;
+}
+
+uint64_t
+pvg_export_publish_gpu(void *opaque, int32_t slot, uint32_t generation, uint64_t host_time,
+                       uint64_t signal_value)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   return rmf_pub_publish_gpu(export->publisher, generation, slot, host_time, signal_value);
+}
+
+void
+pvg_export_complete_gpu(void *opaque, int32_t slot, uint32_t generation, uint64_t host_time,
+                        uint64_t sequence, bool completed)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   rmf_pub_complete_gpu(export->publisher, generation, slot, host_time, sequence, completed);
 }
 
 // Nothing was drawn into the slot after all.

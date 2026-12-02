@@ -45,6 +45,8 @@ typedef struct publish_job {
     int slot;
     uint64_t sequence;
     uint64_t host_time;
+    uint64_t signal_value;
+    bool completed;
 } publish_job;
 
 typedef struct slots_job {
@@ -178,7 +180,8 @@ void rmf_send_slots(rmf_pub *pub, int index)
  * reader's. On failure the mark is taken off again; a reader that has died
  * is let go. */
 static void send_frame(rmf_pub *pub, int index, uint32_t generation, int slot,
-                       uint64_t sequence, uint64_t host_time)
+                       uint64_t sequence, uint64_t host_time,
+                       uint64_t signal_value)
 {
     rmf_reader *r = &pub->readers[index];
     rmf_frame_msg msg;
@@ -195,6 +198,7 @@ static void send_frame(rmf_pub *pub, int index, uint32_t generation, int slot,
     msg.height = pub->height;
     msg.sequence = sequence;
     msg.host_time = host_time;
+    msg.signal_value = signal_value;
 
     kr = mach_msg(&msg.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(msg),
                   0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
@@ -233,7 +237,7 @@ void rmf_send_newest(rmf_pub *pub, int index)
         return;
     }
     send_frame(pub, index, pub->queued_generation, slot, pub->newest_sequence,
-               pub->newest_time);
+               pub->newest_time, 0);
 }
 
 static void do_set_slots(void *opaque)
@@ -275,13 +279,63 @@ static void do_publish(void *opaque)
             /* Marked first: a RELEASE can only come after the send. */
             atomic_fetch_or(&pub->holders[slot], rmf_reader_bit(i));
             send_frame(pub, i, job->generation, slot, job->sequence,
-                       job->host_time);
+                       job->host_time, 0);
         }
     }
     pub->newest_slot = slot;
     pub->newest_drawn = atomic_load(&pub->drawn[slot]);
     pub->newest_sequence = job->sequence;
     pub->newest_time = job->host_time;
+    atomic_fetch_and(&pub->holders[slot], ~RMF_DRAWING);
+    free(job);
+}
+
+static void do_publish_gpu(void *opaque)
+{
+    publish_job *job = opaque;
+    rmf_pub *pub = job->pub;
+    int slot = job->slot;
+
+    if (job->generation == pub->queued_generation && slot >= 0 &&
+        (uint32_t)slot < pub->count) {
+        for (int i = 0; i < RMF_MAX_READERS; i++) {
+            if (pub->readers[i].port != MACH_PORT_NULL && pub->readers[i].gpu_sync) {
+                atomic_fetch_or(&pub->holders[slot], rmf_reader_bit(i));
+                send_frame(pub, i, job->generation, slot, job->sequence,
+                           job->host_time, job->signal_value);
+            }
+        }
+    }
+    free(job);
+}
+
+static void do_complete_gpu(void *opaque)
+{
+    publish_job *job = opaque;
+    rmf_pub *pub = job->pub;
+    int slot = job->slot;
+
+    if (job->generation != pub->queued_generation || slot < 0 ||
+        (uint32_t)slot >= pub->count) {
+        if (rmf_slot_is_current(pub, job->generation, slot)) {
+            atomic_fetch_and(&pub->holders[slot], ~RMF_DRAWING);
+        }
+        free(job);
+        return;
+    }
+    if (job->completed) {
+        for (int i = 0; i < RMF_MAX_READERS; i++) {
+            if (pub->readers[i].port != MACH_PORT_NULL && !pub->readers[i].gpu_sync) {
+                atomic_fetch_or(&pub->holders[slot], rmf_reader_bit(i));
+                send_frame(pub, i, job->generation, slot, job->sequence,
+                           job->host_time, 0);
+            }
+        }
+        pub->newest_slot = slot;
+        pub->newest_drawn = atomic_load(&pub->drawn[slot]);
+        pub->newest_sequence = job->sequence;
+        pub->newest_time = job->host_time;
+    }
     atomic_fetch_and(&pub->holders[slot], ~RMF_DRAWING);
     free(job);
 }
@@ -430,7 +484,41 @@ void rmf_pub_publish(rmf_pub *pub, uint32_t generation, int slot,
     job->slot = slot;
     job->sequence = atomic_fetch_add(&pub->sequence, 1) + 1;
     job->host_time = host_time;
+    job->signal_value = 0;
+    job->completed = true;
     dispatch_async_f(pub->queue, job, do_publish);
+}
+
+uint64_t rmf_pub_publish_gpu(rmf_pub *pub, uint32_t generation, int slot,
+                             uint64_t host_time, uint64_t signal_value)
+{
+    publish_job *job = malloc(sizeof(*job));
+    uint64_t sequence = atomic_fetch_add(&pub->sequence, 1) + 1;
+
+    job->pub = pub;
+    job->generation = generation;
+    job->slot = slot;
+    job->sequence = sequence;
+    job->host_time = host_time;
+    job->signal_value = signal_value;
+    job->completed = false;
+    dispatch_async_f(pub->queue, job, do_publish_gpu);
+    return sequence;
+}
+
+void rmf_pub_complete_gpu(rmf_pub *pub, uint32_t generation, int slot,
+                          uint64_t host_time, uint64_t sequence, bool completed)
+{
+    publish_job *job = malloc(sizeof(*job));
+
+    job->pub = pub;
+    job->generation = generation;
+    job->slot = slot;
+    job->sequence = sequence;
+    job->host_time = host_time;
+    job->signal_value = 0;
+    job->completed = completed;
+    dispatch_async_f(pub->queue, job, do_complete_gpu);
 }
 
 void rmf_pub_cancel(rmf_pub *pub, uint32_t generation, int slot)
