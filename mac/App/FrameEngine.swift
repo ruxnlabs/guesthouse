@@ -30,9 +30,8 @@ nonisolated private final class LayerTarget: @unchecked Sendable {
     }
 }
 
-/// Runs Mach frame reads, slot management, and `CAMetalLayer` / `CALayer` presentation on a
-/// high-priority serial queue so frame delivery never waits on `DispatchQueue.main` or a polling
-/// `CADisplayLink`.
+/// Runs Mach frame reads on `queue` and `CAMetalLayer` presentation on `presentQueue` via a
+/// single-slot mailbox so `nextDrawable()` never blocks `rmframes` slot ingress or releases.
 nonisolated final class FrameEngine: @unchecked Sendable {
     struct SlowPresenter {
         var pace: PresenterPace
@@ -51,6 +50,8 @@ nonisolated final class FrameEngine: @unchecked Sendable {
     }
 
     let queue = DispatchQueue(label: "com.ruxn.guesthouse.frames", qos: .userInteractive)
+    private let presentQueue = DispatchQueue(label: "com.ruxn.guesthouse.present", qos: .userInteractive)
+    private let presentLock = NSLock()
     private let reader: FrameReader
     private let service: String
     private let machineName: String
@@ -61,15 +62,17 @@ nonisolated final class FrameEngine: @unchecked Sendable {
     }
 
     private var slots: FrameReader.Slots?
-    private var sharedEvent: MTLSharedEvent?
-    private var attachToken: UInt64 = 0
     private var slotRing = FrameSlotRing()
     private var gpuSlots = GpuSlotTracker()
+    private var mailbox = MetalPresentMailbox()
+    private var activeGeneration: UInt32 = 0
+    private var sharedEvent: MTLSharedEvent?
     private var metalTargets: [UUID: MetalTarget] = [:]
     private var layerTargets: [UUID: LayerTarget] = [:]
     private var slowPresenters: [UUID: SlowPresenter] = [:]
 
     private var running = false
+    private var attachToken: UInt64 = 0
     private var leavingWakeArmed = false
     private var reportedShowing = false
     private var reportedSize: (width: Int, height: Int)?
@@ -111,15 +114,26 @@ nonisolated final class FrameEngine: @unchecked Sendable {
         }
     }
 
+    private func withPresentLock<T>(_ body: () -> T) -> T {
+        presentLock.lock()
+        defer { presentLock.unlock() }
+        return body()
+    }
+
     func addMetalWindowTarget(_ id: UUID, layer: CAMetalLayer, drawableSize: CGSize) {
         queue.async {
             if let presenter = self.metalPresenter {
                 MetalScreenPresenter.configure(layer: layer, device: presenter.device)
             }
             let target = MetalTarget(layer: layer, drawableSize: drawableSize)
-            self.metalTargets[id] = target
-            if let token = self.gpuSlots.shown {
-                self.redraw(token, on: target)
+            let shown = self.withPresentLock { () -> FrameSlotToken? in
+                self.metalTargets[id] = target
+                return self.gpuSlots.shown
+            }
+            if let shown {
+                self.presentQueue.async { [weak self] in
+                    self?.redraw(shown, targetID: id)
+                }
             }
             self.startIfNeeded()
             self.updateIdleTimer()
@@ -127,11 +141,14 @@ nonisolated final class FrameEngine: @unchecked Sendable {
     }
 
     func updateMetalDrawableSize(_ id: UUID, drawableSize: CGSize) {
-        queue.async {
-            guard let target = self.metalTargets[id] else { return }
+        let shown = withPresentLock { () -> FrameSlotToken? in
+            guard let target = metalTargets[id] else { return nil }
             target.drawableSize = drawableSize
-            if let token = self.gpuSlots.shown {
-                self.redraw(token, on: target)
+            return gpuSlots.shown
+        }
+        if let shown {
+            presentQueue.async { [weak self] in
+                self?.redraw(shown, targetID: id)
             }
         }
     }
@@ -150,14 +167,20 @@ nonisolated final class FrameEngine: @unchecked Sendable {
 
     func removeWindowTarget(_ id: UUID) {
         queue.async {
-            let removedMetal = self.metalTargets.removeValue(forKey: id) != nil
+            let (removedMetal, drainedMetal) = self.withPresentLock { () -> (Bool, [FrameSlotToken]) in
+                let removed = self.metalTargets.removeValue(forKey: id) != nil
+                guard removed, self.metalTargets.isEmpty else { return (removed, []) }
+                var toRelease = self.gpuSlots.drainAll()
+                if let pending = self.mailbox.clearPending() {
+                    toRelease.append(pending)
+                }
+                return (true, Array(Set(toRelease)))
+            }
+            for old in drainedMetal {
+                self.reader.release(generation: old.generation, slot: old.slot)
+            }
             let removedLayer = self.layerTargets.removeValue(forKey: id) != nil
             guard removedMetal || removedLayer else { return }
-            if self.metalTargets.isEmpty {
-                for old in self.gpuSlots.drainAll() {
-                    self.reader.release(generation: old.generation, slot: old.slot)
-                }
-            }
             self.stopIfNoTargets()
         }
     }
@@ -194,6 +217,7 @@ nonisolated final class FrameEngine: @unchecked Sendable {
 
     func snapshotSecondStats(completion: @escaping @Sendable (SecondStats) -> Void) {
         queue.async {
+            let heldNow = self.currentHeldCount
             let stats = SecondStats(
                 shown: self.shownCount,
                 skipped: self.skippedCount,
@@ -207,17 +231,21 @@ nonisolated final class FrameEngine: @unchecked Sendable {
             self.shownCount = 0
             self.skippedCount = 0
             self.receivedCount = 0
-            self.mostHeld = self.currentHeldCount
+            self.mostHeld = heldNow
             completion(stats)
         }
     }
 
     private var currentHeldCount: Int {
-        gpuSlots.heldCount + slotRing.heldCount
+        let metalHeld = withPresentLock {
+            gpuSlots.heldCount + (mailbox.hasPending ? 1 : 0)
+        }
+        return metalHeld + slotRing.heldCount
     }
 
     private func currentShownSurface() -> IOSurfaceRef? {
-        guard let shown = gpuSlots.shown ?? slotRing.shown,
+        let metalShown = withPresentLock { gpuSlots.shown }
+        guard let shown = metalShown ?? slotRing.shown,
               let slots,
               shown.generation == slots.generation,
               Int(shown.slot) < slots.surfaces.count
@@ -232,7 +260,8 @@ nonisolated final class FrameEngine: @unchecked Sendable {
     }
 
     private func stopIfNoTargets() {
-        if metalTargets.isEmpty && layerTargets.isEmpty && slowPresenters.isEmpty {
+        let noMetal = withPresentLock { metalTargets.isEmpty }
+        if noMetal && layerTargets.isEmpty && slowPresenters.isEmpty {
             stop()
         } else {
             updateIdleTimer()
@@ -253,7 +282,8 @@ nonisolated final class FrameEngine: @unchecked Sendable {
     private func updateIdleTimer() {
         idleTimer?.cancel()
         idleTimer = nil
-        guard running, metalTargets.isEmpty, layerTargets.isEmpty,
+        let noMetal = withPresentLock { metalTargets.isEmpty }
+        guard running, noMetal, layerTargets.isEmpty,
               let interval = slowPresenters.values.map(\.pace.interval).min()
         else { return }
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -284,10 +314,11 @@ nonisolated final class FrameEngine: @unchecked Sendable {
 
     private func openReader(expectedToken: UInt64, handle: MTLSharedEventHandle?) {
         guard running, attachToken == expectedToken else { return }
-        sharedEvent = handle.flatMap { metalPresenter?.device.makeSharedEvent(handle: $0) }
-        let gpuSync = sharedEvent != nil
+        let imported = handle.flatMap { metalPresenter?.device.makeSharedEvent(handle: $0) }
+        withPresentLock { sharedEvent = imported }
+        let gpuSync = imported != nil
         if let reason = reader.open(service: service, gpuSync: gpuSync) {
-            sharedEvent = nil
+            withPresentLock { sharedEvent = nil }
             log.debug("No screen for \(self.machineName, privacy: .public) yet: \(reason, privacy: .public)")
             scheduleAttach(after: Self.attachInterval)
             return
@@ -303,8 +334,16 @@ nonisolated final class FrameEngine: @unchecked Sendable {
 
     private func detach() {
         attachToken &+= 1
-        sharedEvent = nil
-        for old in gpuSlots.drainAll() {
+        let (drainedMetal, targets) = withPresentLock { () -> ([FrameSlotToken], [MetalTarget]) in
+            activeGeneration = 0
+            sharedEvent = nil
+            var tokens = gpuSlots.drainAll()
+            if let pending = mailbox.clearPending() {
+                tokens.append(pending)
+            }
+            return (Array(Set(tokens)), Array(metalTargets.values))
+        }
+        for old in drainedMetal {
             reader.release(generation: old.generation, slot: old.slot)
         }
         for old in slotRing.drainAll() {
@@ -314,9 +353,11 @@ nonisolated final class FrameEngine: @unchecked Sendable {
         metalPresenter?.clearSlots()
         reader.close()
         slots = nil
-        if let presenter = metalPresenter {
-            for target in metalTargets.values {
-                presenter.clear(layer: target.layer)
+        if let presenter = metalPresenter, !targets.isEmpty {
+            presentQueue.async {
+                for target in targets {
+                    presenter.clear(layer: target.layer)
+                }
             }
         }
         Self.commit(nil, to: Array(layerTargets.values))
@@ -336,8 +377,7 @@ nonisolated final class FrameEngine: @unchecked Sendable {
     private func publisherRefused(_ reason: String) {
         guard running else { return }
         log.info("Screen of \(self.machineName, privacy: .public) refused: \(reason, privacy: .public)")
-        gpuSlots.resetForNewGeneration()
-        slotRing.resetForNewGeneration()
+        resetGenerations()
         detach()
         let msg = String(localized: "Four programs are already showing this machine's screen.")
         let notifyRefused = onRefused
@@ -348,14 +388,25 @@ nonisolated final class FrameEngine: @unchecked Sendable {
     private func publisherGone() {
         guard running else { return }
         log.info("Screen of \(self.machineName, privacy: .public): publisher went away")
-        gpuSlots.resetForNewGeneration()
-        slotRing.resetForNewGeneration()
+        resetGenerations()
         detach()
         attach()
     }
 
+    private func resetGenerations() {
+        withPresentLock {
+            _ = mailbox.clearPending()
+            gpuSlots.resetForNewGeneration()
+        }
+        slotRing.resetForNewGeneration()
+    }
+
     private func newSlots(_ new: FrameReader.Slots) {
-        gpuSlots.resetForNewGeneration()
+        withPresentLock {
+            activeGeneration = new.generation
+            _ = mailbox.clearPending()
+            gpuSlots.resetForNewGeneration()
+        }
         slotRing.resetForNewGeneration()
         leavingWakeArmed = false
         slots = new
@@ -382,9 +433,31 @@ nonisolated final class FrameEngine: @unchecked Sendable {
             width: Int(frame.width), height: Int(frame.height)
         )
 
-        if let presenter = metalPresenter, !metalTargets.isEmpty {
-            arrivedMetal(frame: frame, token: token, slots: slots, presenter: presenter)
-            return
+        if metalPresenter != nil {
+            let pending = PendingMetalFrame(token: token, hostTime: frame.host_time, signalValue: frame.signal_value)
+            let (hasMetal, superseded, startDrain, metalHeld) = withPresentLock {
+                () -> (Bool, FrameSlotToken?, Bool, Int) in
+                guard !metalTargets.isEmpty else { return (false, nil, false, 0) }
+                let outcome = mailbox.enqueue(pending)
+                let held = gpuSlots.heldCount + (mailbox.hasPending ? 1 : 0)
+                return (true, outcome.superseded, outcome.shouldStartDrain, held)
+            }
+            if hasMetal {
+                if let superseded {
+                    reader.release(generation: superseded.generation, slot: superseded.slot)
+                    skippedCount += 1
+                }
+                let surface = slots.surfaces[Int(token.slot)]
+                deliverToSlowPresenters(surface)
+                updateReportedMetadata(width: token.width, height: token.height)
+                mostHeld = max(mostHeld, metalHeld + slotRing.heldCount)
+                if startDrain {
+                    presentQueue.async { [weak self] in
+                        self?.drainMetalMailbox()
+                    }
+                }
+                return
+            }
         }
 
         let hasWindow = !layerTargets.isEmpty
@@ -411,67 +484,87 @@ nonisolated final class FrameEngine: @unchecked Sendable {
         mostHeld = max(mostHeld, currentHeldCount)
     }
 
-    private func arrivedMetal(
-        frame: rmf_frame_msg,
-        token: FrameSlotToken,
-        slots: FrameReader.Slots,
-        presenter: MetalScreenPresenter
-    ) {
-        var anyPresented = false
-        for target in metalTargets.values {
-            let ok = presenter.present(
-                slotIndex: Int(token.slot),
-                generation: token.generation,
-                to: target.layer,
-                drawableSize: target.drawableSize,
-                waitEvent: sharedEvent,
-                waitValue: frame.signal_value,
-                onCompleted: { [weak self] in
-                    self?.queue.async {
+    private func drainMetalMailbox() {
+        guard let presenter = metalPresenter else { return }
+        while true {
+            let step = withPresentLock { () -> (frame: PendingMetalFrame, current: Bool, targets: [MetalTarget], event: MTLSharedEvent?)? in
+                guard let next = mailbox.takeNext() else { return nil }
+                guard next.token.generation == activeGeneration else {
+                    return (next, false, [], nil)
+                }
+                gpuSlots.beginPresenting(next.token)
+                return (next, true, Array(metalTargets.values), sharedEvent)
+            }
+            guard let step else { return }
+            if !step.current { continue }
+
+            let frame = step.frame
+            let token = frame.token
+            var anyPresented = false
+
+            for target in step.targets {
+                withPresentLock { gpuSlots.addGpuRead(token) }
+                let ok = presenter.present(
+                    slotIndex: Int(token.slot),
+                    generation: token.generation,
+                    to: target.layer,
+                    drawableSize: target.drawableSize,
+                    waitEvent: step.event,
+                    waitValue: frame.signalValue,
+                    onCompleted: { [weak self] in
                         guard let self else { return }
-                        if let release = self.gpuSlots.gpuCompleted(token) {
+                        if let release = self.withPresentLock({ self.gpuSlots.finishGpuRead(token) }) {
                             self.reader.release(generation: release.generation, slot: release.slot)
                         }
+                    },
+                    onPresented: { [weak self] presentedTime in
+                        self?.queue.async {
+                            self?.presentLatency.record(hostTime: frame.hostTime, presentedTime: presentedTime)
+                        }
                     }
-                },
-                onPresented: { [weak self] presentedTime in
-                    self?.queue.async {
-                        self?.presentLatency.record(hostTime: frame.host_time, presentedTime: presentedTime)
-                    }
+                )
+                if ok {
+                    anyPresented = true
+                } else if let release = withPresentLock({ gpuSlots.finishGpuRead(token) }) {
+                    reader.release(generation: release.generation, slot: release.slot)
                 }
-            )
-            guard ok else { continue }
-            if !anyPresented {
-                anyPresented = true
-                for old in gpuSlots.presentStarted(token) {
-                    reader.release(generation: old.generation, slot: old.slot)
+            }
+
+            let (releases, heldNow) = withPresentLock {
+                let rel = gpuSlots.finishPresenting(token, succeeded: anyPresented)
+                let held = gpuSlots.heldCount + (mailbox.hasPending ? 1 : 0)
+                return (rel, held)
+            }
+            for old in releases {
+                reader.release(generation: old.generation, slot: old.slot)
+            }
+
+            let committedAt = mach_absolute_time()
+            queue.async { [weak self] in
+                guard let self else { return }
+                if anyPresented {
+                    self.latency.record(hostTime: frame.hostTime, committedAt: committedAt)
+                    self.shownCount += 1
+                } else {
+                    self.skippedCount += 1
                 }
-            } else {
-                gpuSlots.redrawStarted(token)
+                self.mostHeld = max(self.mostHeld, heldNow)
             }
         }
-
-        let surface = slots.surfaces[Int(token.slot)]
-        if !layerTargets.isEmpty {
-            Self.commit(surface, to: Array(layerTargets.values))
-        }
-
-        if anyPresented {
-            latency.record(hostTime: frame.host_time, committedAt: mach_absolute_time())
-            shownCount += 1
-            deliverToSlowPresenters(surface)
-            updateReportedMetadata(width: token.width, height: token.height)
-        } else {
-            skippedCount += 1
-            deliverToSlowPresenters(surface)
-            updateReportedMetadata(width: token.width, height: token.height)
-            reader.release(generation: token.generation, slot: token.slot)
-        }
-        mostHeld = max(mostHeld, currentHeldCount)
     }
 
-    private func redraw(_ token: FrameSlotToken, on target: MetalTarget) {
+    private func redraw(_ token: FrameSlotToken, targetID: UUID) {
         guard let presenter = metalPresenter else { return }
+        let target = withPresentLock { () -> MetalTarget? in
+            guard token.generation == activeGeneration,
+                  let target = metalTargets[targetID]
+            else { return nil }
+            gpuSlots.beginPresenting(token)
+            gpuSlots.addGpuRead(token)
+            return target
+        }
+        guard let target else { return }
+
         let ok = presenter.present(
             slotIndex: Int(token.slot),
             generation: token.generation,
@@ -480,17 +573,21 @@ nonisolated final class FrameEngine: @unchecked Sendable {
             waitEvent: nil,
             waitValue: 0,
             onCompleted: { [weak self] in
-                self?.queue.async {
-                    guard let self else { return }
-                    if let release = self.gpuSlots.gpuCompleted(token) {
-                        self.reader.release(generation: release.generation, slot: release.slot)
-                    }
+                guard let self else { return }
+                if let release = self.withPresentLock({ self.gpuSlots.finishGpuRead(token) }) {
+                    self.reader.release(generation: release.generation, slot: release.slot)
                 }
             },
             onPresented: { _ in }
         )
-        if ok {
-            gpuSlots.redrawStarted(token)
+        if !ok, let release = withPresentLock({ gpuSlots.finishGpuRead(token) }) {
+            reader.release(generation: release.generation, slot: release.slot)
+        }
+        let releases = withPresentLock {
+            gpuSlots.finishPresenting(token, succeeded: false)
+        }
+        for old in releases {
+            reader.release(generation: old.generation, slot: old.slot)
         }
     }
 

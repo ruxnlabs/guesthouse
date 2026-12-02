@@ -173,6 +173,50 @@ struct FramePipelineTests {
         #expect(tracker.heldCount == 0)
     }
 
+    @Test func mailboxCoalescesAndGpuTrackerHandlesEarlyCompletion() {
+        var mailbox = MetalPresentMailbox()
+
+        let f0 = PendingMetalFrame(token: token(0), hostTime: 10, signalValue: 1)
+        let f1 = PendingMetalFrame(token: token(1), hostTime: 20, signalValue: 2)
+        let f2 = PendingMetalFrame(token: token(2), hostTime: 30, signalValue: 3)
+
+        let e0 = mailbox.enqueue(f0)
+        #expect(e0.superseded == nil)
+        #expect(e0.shouldStartDrain)
+
+        // Enqueuing before takeNext drains supersedes f0 immediately without starting a second drain.
+        let e1 = mailbox.enqueue(f1)
+        #expect(e1.superseded == token(0))
+        #expect(!e1.shouldStartDrain)
+
+        #expect(mailbox.takeNext() == f1)
+        #expect(!mailbox.hasPending)
+
+        // While draining f1, f2 queues up.
+        let e2 = mailbox.enqueue(f2)
+        #expect(e2.superseded == nil)
+        #expect(!e2.shouldStartDrain)
+        #expect(mailbox.takeNext() == f2)
+        #expect(mailbox.takeNext() == nil)
+        #expect(!mailbox.draining)
+
+        // Early GPU completion (before finishPresenting sets shown) must keep token(1) held until finishPresenting.
+        var tracker = GpuSlotTracker()
+        tracker.beginPresenting(token(1))
+        tracker.addGpuRead(token(1))
+        #expect(tracker.finishGpuRead(token(1)) == nil)
+        #expect(tracker.finishPresenting(token(1), succeeded: true).isEmpty)
+        #expect(tracker.shown == token(1))
+        #expect(tracker.heldCount == 1)
+
+        // Failed presentation releases the unused slot if not currently shown.
+        tracker.beginPresenting(token(2))
+        tracker.addGpuRead(token(2))
+        #expect(tracker.finishGpuRead(token(2)) == nil)
+        #expect(tracker.finishPresenting(token(2), succeeded: false) == [token(2)])
+        #expect(tracker.shown == token(1))
+    }
+
     @Test func metalPresenterAndSharedEventXPCRoundTrip() async throws {
         guard let device = MTLCreateSystemDefaultDevice(),
               let presenter = MetalScreenPresenter(device: device),
@@ -195,6 +239,7 @@ struct FramePipelineTests {
         MetalScreenPresenter.configure(layer: layer, device: device)
         #expect(layer.framebufferOnly)
         #expect(layer.isOpaque)
+        #expect(!layer.displaySyncEnabled)
         #expect(layer.pixelFormat == .bgra8Unorm)
 
         let event = try #require(device.makeSharedEvent())

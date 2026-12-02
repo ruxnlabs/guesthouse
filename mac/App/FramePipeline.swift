@@ -223,21 +223,15 @@ nonisolated struct GpuSlotTracker {
         return unique.count
     }
 
-    mutating func presentStarted(_ token: FrameSlotToken) -> [FrameSlotToken] {
-        let oldShown = shown
-        shown = token
-        inFlightReads[token, default: 0] += 1
-        guard let oldShown, oldShown != token, (inFlightReads[oldShown] ?? 0) == 0 else {
-            return []
-        }
-        return [oldShown]
-    }
-
-    mutating func redrawStarted(_ token: FrameSlotToken) {
+    mutating func beginPresenting(_ token: FrameSlotToken) {
         inFlightReads[token, default: 0] += 1
     }
 
-    mutating func gpuCompleted(_ token: FrameSlotToken) -> FrameSlotToken? {
+    mutating func addGpuRead(_ token: FrameSlotToken) {
+        inFlightReads[token, default: 0] += 1
+    }
+
+    mutating func finishGpuRead(_ token: FrameSlotToken) -> FrameSlotToken? {
         guard let count = inFlightReads[token] else { return nil }
         if count <= 1 {
             inFlightReads.removeValue(forKey: token)
@@ -245,6 +239,42 @@ nonisolated struct GpuSlotTracker {
         }
         inFlightReads[token] = count - 1
         return nil
+    }
+
+    mutating func finishPresenting(_ token: FrameSlotToken, succeeded: Bool) -> [FrameSlotToken] {
+        if let count = inFlightReads[token] {
+            if count <= 1 {
+                inFlightReads.removeValue(forKey: token)
+            } else {
+                inFlightReads[token] = count - 1
+            }
+        }
+        if succeeded {
+            let oldShown = shown
+            shown = token
+            guard let oldShown, oldShown != token, (inFlightReads[oldShown] ?? 0) == 0 else {
+                return []
+            }
+            return [oldShown]
+        }
+        guard token != shown, (inFlightReads[token] ?? 0) == 0 else {
+            return []
+        }
+        return [token]
+    }
+
+    mutating func presentStarted(_ token: FrameSlotToken) -> [FrameSlotToken] {
+        beginPresenting(token)
+        addGpuRead(token)
+        return finishPresenting(token, succeeded: true)
+    }
+
+    mutating func redrawStarted(_ token: FrameSlotToken) {
+        addGpuRead(token)
+    }
+
+    mutating func gpuCompleted(_ token: FrameSlotToken) -> FrameSlotToken? {
+        finishGpuRead(token)
     }
 
     mutating func resetForNewGeneration() {
@@ -257,5 +287,45 @@ nonisolated struct GpuSlotTracker {
         if let shown { unique.insert(shown) }
         resetForNewGeneration()
         return unique.sorted { ($0.generation, $0.slot) < ($1.generation, $1.slot) }
+    }
+}
+
+/// Frame queued for asynchronous presentation on the dedicated Metal presentation queue.
+nonisolated struct PendingMetalFrame: Equatable, Sendable {
+    let token: FrameSlotToken
+    let hostTime: UInt64
+    let signalValue: UInt64
+}
+
+/// Single-slot latest-frame mailbox between the Mach reader queue and `presentQueue` so
+/// `nextDrawable()` turnaround never blocks `rmframes` slot delivery or releases.
+nonisolated struct MetalPresentMailbox {
+    private(set) var pending: PendingMetalFrame?
+    private(set) var draining = false
+
+    var hasPending: Bool { pending != nil }
+
+    mutating func enqueue(_ frame: PendingMetalFrame) -> (superseded: FrameSlotToken?, shouldStartDrain: Bool) {
+        let superseded = pending?.token
+        pending = frame
+        if draining {
+            return (superseded, false)
+        }
+        draining = true
+        return (superseded, true)
+    }
+
+    mutating func takeNext() -> PendingMetalFrame? {
+        guard let next = pending else {
+            draining = false
+            return nil
+        }
+        pending = nil
+        return next
+    }
+
+    mutating func clearPending() -> FrameSlotToken? {
+        defer { pending = nil }
+        return pending?.token
     }
 }

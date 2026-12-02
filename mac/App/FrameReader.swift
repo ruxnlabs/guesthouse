@@ -20,6 +20,7 @@ nonisolated final class FrameReader: @unchecked Sendable {
     var onRefused: (String) -> Void = { _ in }
 
     private let queue: DispatchQueue
+    private let subLock = NSLock()
     private var sub: OpaquePointer?
     /// Keeps this object alive for the C side until `close`.
     private var retained: Unmanaged<FrameReader>?
@@ -59,22 +60,32 @@ nonisolated final class FrameReader: @unchecked Sendable {
             me.release()
             return String(decoding: error.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
         }
+        subLock.lock()
         sub = opened
+        subLock.unlock()
         retained = me
         return nil
     }
 
     func release(generation: UInt32, slot: UInt32) {
-        guard let sub else { return }
-        rmf_sub_release(sub, generation, slot)
+        subLock.lock()
+        if let sub {
+            rmf_sub_release(sub, generation, slot)
+        }
+        subLock.unlock()
     }
 
     /// Says bye. Never call it from inside one of the callbacks: the C side may still be
     /// reading messages there, so hop to the next turn of `queue` first.
     func close() {
-        guard let sub else { return }
+        subLock.lock()
+        let current = sub
         self.sub = nil
-        rmf_sub_close(sub)
+        if let current {
+            rmf_sub_close(current)
+        }
+        subLock.unlock()
+        guard current != nil else { return }
         // The C side stops calling us once closed; let go of the reference it held on the
         // next turn, after any callback already under way has returned.
         if let retained {

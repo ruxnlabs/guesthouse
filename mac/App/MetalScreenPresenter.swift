@@ -14,6 +14,7 @@ nonisolated final class MetalScreenPresenter: @unchecked Sendable {
     private let sampler: MTLSamplerState
     private let sdrPipeline: MTLRenderPipelineState
     private let hdrPipeline: MTLRenderPipelineState
+    private let slotsLock = NSLock()
     private var slotTextures: [MTLTexture?] = []
     private var slotGeneration: UInt32 = 0
 
@@ -100,7 +101,10 @@ nonisolated final class MetalScreenPresenter: @unchecked Sendable {
         layer.isOpaque = true
         layer.maximumDrawableCount = 3
         layer.presentsWithTransaction = false
-        layer.displaySyncEnabled = true
+        // WindowServer already composites windowed layers tear-free on VSync; `displaySyncEnabled`
+        // creates a VSync-throttled 3-drawable FIFO that stalls `nextDrawable()` and adds ~3 frames
+        // of latency under 120 Hz jitter or 240 Hz feeds.
+        layer.displaySyncEnabled = false
         layer.allowsNextDrawableTimeout = true
         layer.backgroundColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
         layer.actions = [
@@ -121,9 +125,11 @@ nonisolated final class MetalScreenPresenter: @unchecked Sendable {
     }
 
     func updateSlots(generation: UInt32, width: Int, height: Int, surfaces: [IOSurfaceRef]) {
-        slotGeneration = generation
         guard width > 0, height > 0 else {
+            slotsLock.lock()
+            slotGeneration = generation
             slotTextures = Array(repeating: nil, count: surfaces.count)
+            slotsLock.unlock()
             return
         }
         let desc = MTLTextureDescriptor.texture2DDescriptor(
@@ -131,14 +137,29 @@ nonisolated final class MetalScreenPresenter: @unchecked Sendable {
         )
         desc.usage = .shaderRead
         desc.storageMode = .shared
-        slotTextures = surfaces.map { surface in
+        let textures = surfaces.map { surface in
             device.makeTexture(descriptor: desc, iosurface: surface, plane: 0)
         }
+        slotsLock.lock()
+        slotGeneration = generation
+        slotTextures = textures
+        slotsLock.unlock()
     }
 
     func clearSlots() {
+        slotsLock.lock()
         slotTextures.removeAll()
         slotGeneration = 0
+        slotsLock.unlock()
+    }
+
+    private func textureForSlot(_ slotIndex: Int, generation: UInt32) -> MTLTexture? {
+        slotsLock.lock()
+        defer { slotsLock.unlock() }
+        guard generation == slotGeneration, slotIndex >= 0, slotIndex < slotTextures.count else {
+            return nil
+        }
+        return slotTextures[slotIndex]
     }
 
     func clear(layer: CAMetalLayer) {
@@ -171,9 +192,7 @@ nonisolated final class MetalScreenPresenter: @unchecked Sendable {
         onPresented: @escaping @Sendable (CFTimeInterval) -> Void
     ) -> Bool {
         autoreleasepool {
-            guard generation == slotGeneration,
-                  slotIndex >= 0, slotIndex < slotTextures.count,
-                  let texture = slotTextures[slotIndex],
+            guard let texture = textureForSlot(slotIndex, generation: generation),
                   drawableSize.width >= 1, drawableSize.height >= 1,
                   let drawable = layer.nextDrawable(),
                   let cmd = queue.makeCommandBuffer()
