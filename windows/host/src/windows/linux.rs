@@ -222,10 +222,21 @@ fn refresh(
         ));
     }
 
+    refresh_driver(guest, card, sink)
+}
+
+/// The card's driver folder under `wsl\drivers`, and no other. An old driver goes first: the disk
+/// was sized for one driver, and after an update the two don't fit.
+fn refresh_driver(guest: &GuestVolume, card: Option<&Card>, sink: &dyn Sink) -> Result<(), String> {
     let drivers = Path::new(WSL_DRIVERS);
     guest.create_dir_all(drivers).map_err(|error| error.to_string())?;
     let Some(folder) = card.and_then(|card| card.driver_folder.as_deref()) else { return Ok(()) };
     let name = folder.file_name().expect("a driver folder has a name");
+    for (entry, kind) in guest.read_dir(drivers).map_err(|error| error.to_string())? {
+        if entry != name && matches!(kind, Entry::Folder | Entry::Link) {
+            guest.remove_tree(drivers.join(&entry)).map_err(|error| error.to_string())?;
+        }
+    }
     let copied = copy_folder(folder, guest, &drivers.join(name)).map_err(|error| error.to_string())?;
     sink.note(format!(
         "Driver {}: {} files copied, {} already there.",
@@ -233,11 +244,6 @@ fn refresh(
         copied.copied,
         copied.kept
     ));
-    for (entry, kind) in guest.read_dir(drivers).map_err(|error| error.to_string())? {
-        if entry != name && matches!(kind, Entry::Folder | Entry::Link) {
-            guest.remove_tree(drivers.join(&entry)).map_err(|error| error.to_string())?;
-        }
-    }
     Ok(())
 }
 
@@ -351,6 +357,23 @@ mod link_tests {
         let refreshed = refresh(&guest, None, &[], &Kept::default());
         assert_eq!(fs::read_to_string(&hosts_own).unwrap(), "the host's own");
         assert!(refreshed.is_err());
+
+        drop(guest);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn an_old_driver_goes_and_the_cards_own_is_copied_in() {
+        let (base, root, _, card) = scratch("driver-update");
+        let old = root.join(r"wsl\drivers\card.inf_amd64_fedcba9876543210");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("card.dll"), "the old driver").unwrap();
+        let guest = GuestVolume::open(&root).unwrap();
+
+        refresh_driver(&guest, Some(&card), &Kept::default()).unwrap();
+        assert!(!old.exists(), "the old driver went");
+        let new = root.join(r"wsl\drivers\card.inf_amd64_0123456789abcdef\card.dll");
+        assert_eq!(fs::read_to_string(new).unwrap(), "driver");
 
         drop(guest);
         let _ = fs::remove_dir_all(base);
