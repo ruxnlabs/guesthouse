@@ -49,6 +49,7 @@ mod ring;
 mod shadow;
 #[cfg(test)]
 mod tests;
+mod traced;
 
 pub use shadow::{Mirror, Shadow};
 

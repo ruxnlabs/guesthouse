@@ -7,13 +7,12 @@ use super::{
 };
 use crate::memory::GuestMemory;
 use crate::profile::{Command, PAGE_BYTES};
-use crate::trace;
 
 pub(super) const WORD_BYTES: u32 = 4;
 /// Where a command's number, its length and its payload lie, in words from its start.
 pub(super) const NUMBER: u32 = 0;
 pub(super) const LENGTH: u32 = 1;
-const STAMP: u32 = 2;
+pub(super) const STAMP: u32 = 2;
 const PAYLOAD: u32 = 3;
 /// A table of one level names this many pages, and the guard takes no deeper table.
 const MOST_TASK_PAGES: u64 = 4096;
@@ -412,35 +411,6 @@ impl Guard {
 
     fn kernel_task_named(&self, id: Option<u32>) -> Result<(), Why> {
         if id == Some(self.profile.task.kernel_task) { Ok(()) } else { Err(Why::NotTheKernelTask) }
-    }
-
-    pub(super) fn trace_command(&self, words: &Words<'_>, number: u32, length: u32) -> trace::Command {
-        let commands = &self.profile.commands;
-        let (kind, resources, buffers) = if [commands.run_buffers, commands.run_buffers_2]
-            .iter()
-            .any(|command| command.number == number)
-        {
-            ("exec", words.payload(1).unwrap_or(0), words.payload(2).unwrap_or(0))
-        } else {
-            let kind = [
-                (commands.delete_resource.number, "delete_resource"),
-                (commands.delete_object.number, "delete_object"),
-                (commands.synchronize.number, "synchronize"),
-                (commands.unmap_memory.number, "unmap"),
-            ]
-            .into_iter()
-            .find_map(|(command, kind)| (command == number).then_some(kind))
-            .unwrap_or("other");
-            (kind, 0, 0)
-        };
-        trace::Command {
-            stamp: words.word(STAMP).unwrap_or(0),
-            end: words.position.wrapping_add(length),
-            kind,
-            length,
-            resources,
-            buffers,
-        }
     }
 
     fn judge_state_page(&self, words: &Words<'_>) -> Result<Judged, Why> {
