@@ -18,6 +18,13 @@
         <key>com.ruxn.guesthouse.agent</key>
         <true/>
     </dict>
+    <!-- Interactive, not the default Standard: a Standard job and every process it starts run at
+         utility QoS, and macOS lets their timed waits come up to four times their length late.
+         QEMU's processors wait so when the guest is idle, and the guest's timers (the vblank
+         timer, the compositor's) then fire up to 16 ms late: 29 frames a second at 60 Hz.
+         Interactive gives app-like policy: ~1 ms late at 4 ms waits, ~2 ms at 16 ms. -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <!-- Restarted after a crash, not after a clean exit: the agent leaves by itself once it has
          no machines and nobody connected, and launchd starts it again on the next connection. -->
     <key>KeepAlive</key>
