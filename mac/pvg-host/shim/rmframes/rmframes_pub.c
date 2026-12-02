@@ -176,6 +176,20 @@ void rmf_send_slots(rmf_pub *pub, int index)
     }
 }
 
+/* On queue. How many current slots `index` still holds. */
+static uint32_t reader_held_count(const rmf_pub *pub, int index)
+{
+    uint32_t bit = rmf_reader_bit(index);
+    uint32_t held = 0;
+
+    for (uint32_t slot = 0; slot < pub->count; slot++) {
+        if (atomic_load(&pub->holders[slot]) & bit) {
+            held++;
+        }
+    }
+    return held;
+}
+
 /* On queue. Sends one reader a frame in a slot the caller has marked as the
  * reader's. On failure the mark is taken off again; a reader that has died
  * is let go. */
@@ -224,6 +238,10 @@ void rmf_send_newest(rmf_pub *pub, int index)
     uint32_t old;
 
     if (slot < 0) {
+        return;
+    }
+    if (reader_held_count(pub, index) >= RMF_READER_MAX_HELD) {
+        atomic_fetch_add(&pub->dropped, 1);
         return;
     }
     old = atomic_load(&pub->holders[slot]);
@@ -276,6 +294,10 @@ static void do_publish(void *opaque)
     }
     for (int i = 0; i < RMF_MAX_READERS; i++) {
         if (pub->readers[i].port != MACH_PORT_NULL) {
+            if (reader_held_count(pub, i) >= RMF_READER_MAX_HELD) {
+                atomic_fetch_add(&pub->dropped, 1);
+                continue;
+            }
             /* Marked first: a RELEASE can only come after the send. */
             atomic_fetch_or(&pub->holders[slot], rmf_reader_bit(i));
             send_frame(pub, i, job->generation, slot, job->sequence,
@@ -300,6 +322,10 @@ static void do_publish_gpu(void *opaque)
         (uint32_t)slot < pub->count) {
         for (int i = 0; i < RMF_MAX_READERS; i++) {
             if (pub->readers[i].port != MACH_PORT_NULL && pub->readers[i].gpu_sync) {
+                if (reader_held_count(pub, i) >= RMF_READER_MAX_HELD) {
+                    atomic_fetch_add(&pub->dropped, 1);
+                    continue;
+                }
                 atomic_fetch_or(&pub->holders[slot], rmf_reader_bit(i));
                 send_frame(pub, i, job->generation, slot, job->sequence,
                            job->host_time, job->signal_value);
@@ -326,6 +352,10 @@ static void do_complete_gpu(void *opaque)
     if (job->completed) {
         for (int i = 0; i < RMF_MAX_READERS; i++) {
             if (pub->readers[i].port != MACH_PORT_NULL && !pub->readers[i].gpu_sync) {
+                if (reader_held_count(pub, i) >= RMF_READER_MAX_HELD) {
+                    atomic_fetch_add(&pub->dropped, 1);
+                    continue;
+                }
                 atomic_fetch_or(&pub->holders[slot], rmf_reader_bit(i));
                 send_frame(pub, i, job->generation, slot, job->sequence,
                            job->host_time, 0);

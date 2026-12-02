@@ -144,6 +144,15 @@ static void take_message(rmf_sub *sub, received *buf,
     bool complex = h->msgh_bits & MACH_MSGH_BITS_COMPLEX;
 
     if (!from_publisher(sub, trailer)) {
+        if (sub->sender == 0 && !sub->gone) {
+            rmf_bye_msg bye;
+
+            fprintf(stderr, "rmframes: publisher failed code-signature check; disconnecting\n");
+            memset(&bye, 0, sizeof(bye));
+            bye.header.msgh_id = RMF_MSG_BYE;
+            send_simple(sub, &bye.header, RMF_BYE_SIZE_V1, 0);
+            went(sub);
+        }
         return;
     }
 

@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 /// As many slots as the program makes: all a SLOTS message carries.
 const SLOTS: usize = 8;
+/// Most slots any single reader may hold before frames for it are dropped.
+const READER_CAP: usize = SLOTS / 2;
 /// As many readers as rmframes serves.
 const READERS: u64 = 4;
 /// How many swaps readers that hold every slot are given before a frame must have been skipped.
@@ -151,34 +153,52 @@ fn several_readers_share_the_slots_and_each_gets_every_frame() {
     assert_eq!(number(&ask(&control, "status"), "skipped"), 0);
     eprintln!("two readers, {FRAMES} pictures: {} frames each", got_a.len());
 
-    // One that holds all it gets makes frames skip for the other only once it holds every slot.
+    // One that holds all it gets stops at READER_CAP slots and never starves a prompt reader.
     second.hold();
     let (a, b) = (first.count(), second.count());
-    let (newest, next) = swap_until_skipped(&mut guest, FRAMES);
+    let mut seq = FRAMES;
+    for _ in 0..12 {
+        guest.paint(colour(seq));
+        guest.swap();
+        seq += 1;
+    }
     settle(&[&first, &second]);
-    assert_eq!(second.heard(|heard| heard.held.len()), SLOTS, "the slow reader holds every slot");
+    assert_eq!(second.heard(|heard| heard.held.len()), READER_CAP, "the slow reader is capped");
     assert!(!second.heard(|heard| heard.handed_twice), "a held slot was handed out again");
-    assert_eq!(first.sequences_after(a), second.sequences_after(b), "the other got every frame published");
-    eprintln!("a slow reader held {SLOTS} slots after {} frames", second.count() - b);
+    assert_eq!(number(&ask(&control, "status"), "skipped"), 0, "prompt reader had no skipped frames");
+    assert!(number(&ask(&control, "status"), "dropped") > 0, "excess frames for the capped reader dropped");
+    assert!(first.sequences_after(a).len() >= 8, "the prompt reader kept receiving frames");
+    eprintln!("a slow reader capped at {READER_CAP} slots ({} received) with 0 skips", second.count() - b);
 
-    // Letting go brings the newest picture to both, though the guest shows nothing new.
+    // Letting go restores delivery to the slow reader.
     let (a, b) = (first.count(), second.count());
     second.let_go();
-    let owed = first.frame_after(a, PATIENCE);
-    assert_eq!(first.colour(owed), newest, "the picture owed is the newest");
-    assert_eq!(second.frame_after(b, PATIENCE).sequence, owed.sequence);
+    guest.paint(colour(seq));
+    guest.swap();
+    seq += 1;
+    let res = first.frame_after(a, PATIENCE);
+    assert_eq!(second.frame_after(b, PATIENCE).sequence, res.sequence);
 
-    // A reader in another process that holds every slot, killed, frees them; the others go on.
+    // An external reader holds its READER_CAP slots first (with `second` still prompt), then
+    // `second` holds the remaining READER_CAP slots: all 8 slots are held until `third` dies.
     let mut third = reader_in_another_process(&name);
     wait_for_count(&control, "readers", 3);
-    let (newest, next) = swap_until_skipped(&mut guest, next);
+    for _ in 0..READER_CAP {
+        guest.paint(colour(seq));
+        guest.swap();
+        seq += 1;
+    }
+    settle(&[&first, &second]);
+    second.hold();
+    let (newest, next) = swap_until_skipped(&mut guest, seq);
     settle(&[&first, &second]);
     let a = first.count();
     third.kill().expect("the second process is killed");
     let _ = third.wait();
     wait_for_count(&control, "readers", 2);
     let owed = first.frame_after(a, PATIENCE);
-    assert_eq!(first.colour(owed), newest, "the frame skipped while it held everything comes after");
+    assert_eq!(first.colour(owed), newest, "the frame skipped while they held everything comes after");
+    second.let_go();
     let skipped = number(&ask(&control, "status"), "skipped");
     let a = first.count();
     for index in next..next + FRAMES {

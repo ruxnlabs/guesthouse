@@ -65,6 +65,10 @@
  * descriptors, the unused ones null, so the message has one fixed layout. */
 #define RMF_MAX_SLOTS 8
 
+/* The most slots any single reader may hold at once, so one stalled reader
+ * cannot starve healthy readers of the entire pool. */
+#define RMF_READER_MAX_HELD (RMF_MAX_SLOTS / 2)
+
 /* The most readers a publisher serves at once. */
 #define RMF_MAX_READERS 4
 
