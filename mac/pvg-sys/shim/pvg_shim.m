@@ -98,6 +98,7 @@ enum {
  @public
    id<MTLDevice> metal;
    id<MTLCommandQueue> queue;
+   id<MTLCommandQueue> export_queue;
    id<PGDevice> device;
    id<PGDisplay> display;
    PGIOSurfaceHostDevice *mapper;
@@ -247,6 +248,7 @@ pvg_host_new(const pvg_range *ranges, size_t count, const pvg_range *mapper_rang
             return NULL;
          }
          host->queue = [host->metal newCommandQueue];
+         host->export_queue = [host->metal newCommandQueue];
 
          PGDeviceDescriptor *descriptor = [PGDeviceDescriptor new];
          PGMemoryMapDescriptor *map = memory_map(ranges, count);
@@ -756,6 +758,38 @@ pvg_frame_source_draw_texture(void *source, void *opaque_texture)
          [commands commit];
          [commands waitUntilCompleted];
          return commands.status == MTLCommandBufferStatusCompleted;
+      } @catch (id thrown) {
+         return false;
+      }
+   }
+}
+
+// Encodes the display's current frame into a texture on the export queue and calls `done` on
+// Metal's completion handler without blocking the caller. Returns false if nothing was committed,
+// in which case `done` is not called.
+bool
+pvg_frame_source_draw_texture_async(void *source, void *opaque_texture,
+                                    void (*done)(void *context, bool completed), void *context)
+{
+   PVGHost *host = (__bridge PVGHost *)source;
+   id<MTLTexture> texture = (__bridge id<MTLTexture>)opaque_texture;
+   @autoreleasepool {
+      @try {
+         uint32_t width = atomic_load(&host->width), height = atomic_load(&host->height);
+         if (!width || texture.width != width || texture.height != height)
+            return false;
+         id<MTLCommandBuffer> commands = [host->export_queue commandBuffer];
+         if (!commands)
+            return false;
+         MTLRegion region = MTLRegionMake2D(0, 0, width, height);
+         if (![host->display encodeCurrentFrameToCommandBuffer:commands texture:texture region:region])
+            return false;
+         [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            (void)host;
+            done(context, completed.status == MTLCommandBufferStatusCompleted);
+         }];
+         [commands commit];
+         return true;
       } @catch (id thrown) {
          return false;
       }

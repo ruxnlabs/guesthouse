@@ -667,13 +667,14 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
     let to_view = window.map(|_| view.clone());
     let (to_export, exported) = mpsc::channel();
     let stop_export = to_export.clone();
+    let wake_export = to_export.clone();
     let (mut from_qemu, to_qemu, mut device, mut kosm) =
         greet(options, &told, window.map(|_| view), publisher.as_ref().map(|_| to_export))?;
     eprintln!("pvg-host: the device is made, {} bytes of registers", device.register_bytes());
     // Declared after the device, so dropped before it.
     let (export_counts, _exporter) = match publisher {
         Some(publisher) => {
-            let (counts, thread) = export::start(publisher, device.frame_source(), exported);
+            let (counts, thread) = export::start(publisher, device.frame_source(), wake_export, exported);
             (Some(counts), Some(Exporter { shown: stop_export, thread: Some(thread) }))
         }
         None => (None, None),

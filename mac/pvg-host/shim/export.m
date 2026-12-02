@@ -11,6 +11,7 @@
 // thread src/export.rs keeps, so the slots change only between frames. What readers send, and
 // the notice that one died, are taken on rmframes' own queue.
 
+#import <CoreGraphics/CGColorSpace.h>
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
@@ -72,7 +73,10 @@ new_surface(uint32_t width, uint32_t height)
       (id)kIOSurfaceAllocSize : @(IOSurfaceAlignProperty(kIOSurfaceAllocSize, row * height)),
       (id)kIOSurfacePixelFormat : @(RMF_FORMAT_BGRA),
    };
-   return IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+   IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+   if (surface)
+      IOSurfaceSetValue(surface, kIOSurfaceColorSpace, kCGColorSpaceSRGB);
+   return surface;
 }
 
 // New slots for a picture of this size, on the display's Metal device and with the usage its
