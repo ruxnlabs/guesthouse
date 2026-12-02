@@ -68,13 +68,15 @@ import json, os, sys, uuid
 path, connector, scale, last_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 last = open(last_path).read().strip() if os.path.exists(last_path) else ""
 # The fields KWin 6.6 writes for an output; with fewer it takes none of them.
+# Adaptive sync is Automatic (on for a full-screen window, when the driver
+# offers it), not the Never KWin writes since mid-2025 for real panels' flicker.
 output = {"allowDdcCi": True, "allowSdrSoftwareBrightness": True, "autoBrightnessCurve": [0] * 6,
           "autoRotation": "InTabletMode", "automaticBrightness": False, "brightness": 1,
           "colorPowerTradeoff": "PreferEfficiency", "colorProfileSource": "sRGB", "connectorName": connector,
           "customModes": [], "detectedDdcCi": False, "edrPolicy": "always", "highDynamicRange": False,
           "iccProfilePath": "", "maxBitsPerColor": 0, "overscan": 0, "rgbRange": "Automatic", "scale": scale,
           "sdrBrightness": 200, "sdrGamutWideness": 0, "sharpness": 0, "transform": "Normal",
-          "uuid": str(uuid.uuid4()), "vrrPolicy": "Never", "wideColorGamut": False}
+          "uuid": str(uuid.uuid4()), "vrrPolicy": "Automatic", "wideColorGamut": False}
 setup = {"lidClosed": False, "outputs": [{"enabled": True, "outputIndex": 0, "position": {"x": 0, "y": 0},
                                           "priority": 0, "replicationSource": ""}]}
 try:
