@@ -7,10 +7,11 @@
 //! firmware, not the PC's. Windows has to be up to be asked, so the boot that finds it on may have
 //! taken up such a session already: the check keeps the next boots, here and on the PC, from doing so.
 
-use super::Task;
+use super::{FORCE_POLL, Task};
 use crate::agent::QUICK_SECONDS;
 use crate::failure::{Failure, Result};
 use crate::log::write_log;
+use std::time::Duration;
 
 /// Where Windows keeps whether it can hibernate. `powercfg /h` writes the first value, and Windows
 /// goes by the second when the first isn't there.
@@ -22,6 +23,11 @@ const FAST_STARTUP_KEY: &str = r"HKLM:\SYSTEM\CurrentControlSet\Control\Session 
 const FAST_STARTUP: &str = "HiberbootEnabled";
 const HIBERNATION_MARK: &str = "hibernation ";
 const FAST_STARTUP_MARK: &str = "fast startup ";
+/// A full shutdown, as `shutdown /s` is without `/hybrid`. The power button, which a stop falls back
+/// on, would save the session for Fast Startup instead, the very thing the refusal is for.
+const FULL_SHUTDOWN: &str = "shutdown.exe /s /f /t 0; 'shutting down'";
+/// How long Windows gets to go after it, before the stop that follows any failed start.
+const SHUTDOWN_SECONDS: u64 = 120;
 const NOT_ASKED: &str = "Windows didn't say whether hibernation is on. If it is, or Fast Startup is, run \
                          powercfg /h off as administrator in the Windows on the drive.";
 
@@ -37,8 +43,10 @@ fn question() -> String {
 }
 
 /// Whether hibernation is on, and Fast Startup with it, as the guest answered. `None` for no answer.
+/// The answer is the last line, after anything PowerShell said before it.
 fn read_answer(said: &str) -> Option<(bool, bool)> {
-    let rest = said.trim().strip_prefix(HIBERNATION_MARK)?;
+    let last = said.lines().map(str::trim).rfind(|line| !line.is_empty())?;
+    let rest = last.strip_prefix(HIBERNATION_MARK)?;
     let (hibernation, fast) = rest.split_once(' ')?;
     let fast = fast.strip_prefix(FAST_STARTUP_MARK)?;
     let on = |value: &str| match value {
@@ -70,6 +78,7 @@ pub(super) fn refuse_if_on(task: &mut Task) -> Result<()> {
         Some((false, _)) => Ok(()),
         Some((true, fast_startup)) => {
             write_log(task.context, &format!("hibernation: {}", said.trim()))?;
+            shut_down_fully(task);
             Err(Failure(refusal(fast_startup)))
         }
         None => {
@@ -77,6 +86,18 @@ pub(super) fn refuse_if_on(task: &mut Task) -> Result<()> {
             task.error = [task.error.as_str(), NOT_ASKED].join(" ").trim().to_owned();
             Ok(())
         }
+    }
+}
+
+/// Asks Windows for a full shutdown and waits for it to go, so the stop after the failed start has
+/// nothing left to press the power button on.
+fn shut_down_fully(task: &mut Task) {
+    task.step("Shutting Windows down");
+    let said = task.ask_guest(FULL_SHUTDOWN, QUICK_SECONDS);
+    let _ = write_log(task.context, &format!("hibernation: full shutdown: {}", said.trim()));
+    let end = task.now() + Duration::from_secs(SHUTDOWN_SECONDS);
+    while task.pid().is_some() && task.now() < end {
+        task.sleep(FORCE_POLL);
     }
 }
 
@@ -89,6 +110,10 @@ mod tests {
         assert_eq!(read_answer("hibernation 1 fast startup 1\r\n"), Some((true, true)));
         assert_eq!(read_answer("hibernation 1 fast startup 0"), Some((true, false)));
         assert_eq!(read_answer("hibernation 0 fast startup 1"), Some((false, true)));
+        assert_eq!(
+            read_answer("WARNING: something\r\nhibernation 1 fast startup 0\r\n\r\n"),
+            Some((true, false))
+        );
         assert_eq!(read_answer(""), None);
         assert_eq!(read_answer("hibernation  fast startup 0"), None);
         assert_eq!(read_answer("The term 'Get-ItemProperty' is not recognized"), None);

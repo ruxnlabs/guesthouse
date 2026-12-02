@@ -153,8 +153,12 @@ fn a_file_the_store_lacks_differs_too() {
     fs::write(layout.placed("gone.dll"), "the PC's own").unwrap();
     fs::remove_file(layout.store.join("gone.dll")).unwrap();
     let said = layout.compare();
-    assert!(said.lines().iter().any(|line| line.starts_with(r"differs System32\gone.dll: ")), "{said}");
-    assert_eq!(said.last(), "differ 1", "{said}");
+    assert_eq!(
+        said.lines(),
+        [r"differs System32\gone.dll: not in the driver's folder", "differ 1"],
+        "{said}"
+    );
+    assert!(said.stderr.is_empty(), "{said}");
 }
 
 /// A program that has a DLL loaded lets it be renamed and not written over. The file in use is moved

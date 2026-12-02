@@ -135,6 +135,8 @@ fn with_the_wrapper_on_a_windows_on_a_drive_still_gets_it() {
     let mut context = plain_task_context(&scratch);
     with_nvidia_scripts(&scratch, &context);
     scratch.write("program/guest/nvapi64.dll", "wrapper");
+    let inf = crate::setup::guest_files::stand_in::FILES_INF.replace("one.dll", "nvapi64.dll");
+    fs::write(driver_folder(&context).join("nv_dispi.inf"), inf).unwrap();
     let agent =
         Arc::new(ScriptedAgent::answering(&["nvapi kept\r\n", "kept the name\r\n", "", "differ 0\r\n"]));
     context.agent = agent.clone();
@@ -168,6 +170,11 @@ fn with_the_wrapper_off_a_windows_on_a_drive_is_not_asked_to_change_its_nvapi() 
 fn an_intel_windows_on_a_drive_gets_only_the_vms_device_key() {
     let scratch = Scratch::new();
     let mut context = plain_task_context(&scratch);
+    // Intel's driver with its list of loaders, which an image machine would be given.
+    crate::setup::intel::stand_in::lay_out_driver(&scratch, "intel-driver");
+    scratch.write("intel-driver/system-files.txt", "System32\tvulkan-1-64.dll\tvulkan-1.dll\n");
+    crate::setup::intel::write_intel_setup(&context, &scratch.path("intel-driver"), "32.0.101.9175").unwrap();
+    scratch.write("program/guest/nv-files.ps1", "copies files");
     let agent = Arc::new(ScriptedAgent::answering(&["device key set\r\n"]));
     context.agent = agent.clone();
     let host = RecordingHost::default();
@@ -205,10 +212,16 @@ fn a_windows_on_a_drive_with_fast_startup_is_refused_and_shut_down_before_anythi
     let refused = boot(&mut task).unwrap_err();
     assert!(refused.0.starts_with("Fast Startup is on in the Windows on the drive"), "{}", refused.0);
     assert!(refused.0.contains("powercfg /h off"), "{}", refused.0);
-    assert_eq!(host.said(), ["start gpu", "stop 30"], "stopped as any failed start is, through the agent");
+    assert_eq!(host.said(), ["start gpu", "stop 30"], "then stopped as any failed start is");
     let asked = asked(&agent);
-    assert_eq!(asked.len(), 1, "nothing else was asked of Windows: {asked:?}");
+    assert_eq!(asked.len(), 2, "only asked, then shut down: {asked:?}");
     assert!(asked[0].contains("HiberbootEnabled"));
+    assert!(
+        asked[1].starts_with("shutdown.exe /s /f /t 0"),
+        "a full shutdown, not a hybrid one: {}",
+        asked[1]
+    );
+    assert!(!asked[1].contains("/hybrid"));
     assert!(read_log(&context).contains("hibernation: hibernation 1 fast startup 1"));
 }
 

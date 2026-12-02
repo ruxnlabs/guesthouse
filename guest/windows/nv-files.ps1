@@ -32,14 +32,18 @@ function Test-Newer($source, $target) {
 # How the file there differs from the driver's, or nothing when it's the same. A file with a
 # version, as the driver's programs and libraries have, goes by it, and any other by what is in it.
 function Get-Difference($source, $target) {
-    if (-not (Test-Path -LiteralPath $target)) { return 'missing' }
-    $new = (Get-Item -LiteralPath $source).VersionInfo.FileVersionRaw
-    $old = (Get-Item -LiteralPath $target).VersionInfo.FileVersionRaw
+    if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { return 'missing' }
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { return "not in the driver's folder" }
+    $none = [version]'0.0.0.0'
+    $new = (Get-Item -LiteralPath $source -ErrorAction Stop).VersionInfo.FileVersionRaw
+    $old = (Get-Item -LiteralPath $target -ErrorAction Stop).VersionInfo.FileVersionRaw
+    if ($null -eq $new) { $new = $none }
+    if ($null -eq $old) { $old = $none }
     if ($new -ne $old) { return "version $old, the driver's is $new" }
-    if ($new -ne [version]'0.0.0.0') { return $null }
-    if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $target).Hash) {
-        return "not the driver's copy"
-    }
+    if ($new -ne $none) { return $null }
+    $newHash = (Get-FileHash -LiteralPath $source -ErrorAction Stop).Hash
+    $oldHash = (Get-FileHash -LiteralPath $target -ErrorAction Stop).Hash
+    if ($newHash -ne $oldHash) { return "not the driver's copy" }
 }
 
 # A file a program has loaded can't be written over, but it can be renamed. So what is there is moved
