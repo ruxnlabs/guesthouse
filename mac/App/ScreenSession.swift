@@ -98,6 +98,14 @@ final class ScreenSession {
     @ObservationIgnored private var attachTimer: Timer?
     @ObservationIgnored private var running = false
 
+    /// `defaults write <app id> ScreenPresentOnArrival -bool YES`: while a window is open, a
+    /// frame goes on screen when it arrives, not at the display link's next tick, so the picture
+    /// follows the machine's own pace (adaptive sync). Read again each second, so the switch
+    /// takes effect in a running app (the windows' display links follow at their next tick).
+    /// Off by default.
+    private(set) static var presentOnArrival = UserDefaults.standard.bool(forKey: presentOnArrivalKey)
+    private static let presentOnArrivalKey = "ScreenPresentOnArrival"
+
     /// How often to look for the publisher while it is not there.
     private static let attachInterval: TimeInterval = 1
 
@@ -351,6 +359,7 @@ final class ScreenSession {
             generation: frame.generation, slot: frame.slot, surface: slots.surfaces[Int(frame.slot)],
             width: Int(frame.width), height: Int(frame.height))
         mostHeld = max(mostHeld, heldCount)
+        if Self.presentOnArrival && windowCount > 0 { refresh() }
     }
 
     private func giveBack(_ held: inout Held?) {
@@ -360,6 +369,11 @@ final class ScreenSession {
     }
 
     private func endOfSecond() {
+        let onArrival = UserDefaults.standard.bool(forKey: Self.presentOnArrivalKey)
+        if onArrival != Self.presentOnArrival {
+            Self.presentOnArrival = onArrival
+            log.info("Screen: frames go on screen \(onArrival ? "as they arrive" : "at the display link's tick", privacy: .public)")
+        }
         shownPerSecond = shownCount
         skippedPerSecond = skippedCount
         receivedPerSecond = receivedCount

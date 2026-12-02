@@ -17,6 +17,8 @@ import SwiftUI
 final class ScreenView: NSView {
     private let session: ScreenSession
     private var displayLink: CADisplayLink?
+    /// Whether the display link was set up for frames shown as they arrive.
+    private var linkForArrival = false
     private var windowObservers: [NSObjectProtocol] = []
     /// Logs a window size change that nobody dragged (see ScreenWindowWatch).
     private var watch: ScreenWindowWatch?
@@ -172,7 +174,15 @@ final class ScreenView: NSView {
         guard window != nil else { return }
         let link = displayLink(target: self, selector: #selector(refresh(_:)))
         let maxHz = Float(screenMaximumFramesPerSecond())
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maxHz), maximum: maxHz, preferred: maxHz)
+        linkForArrival = ScreenSession.presentOnArrival
+        if linkForArrival {
+            // Frames go on screen as they arrive; the link only moves the cursor and catches
+            // up, and does not hold the display at its top rate.
+            let low = min(30, maxHz)
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: low, maximum: maxHz, preferred: low)
+        } else {
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maxHz), maximum: maxHz, preferred: maxHz)
+        }
         link.add(to: .main, forMode: .common)
         displayLink = link
     }
@@ -205,6 +215,7 @@ final class ScreenView: NSView {
     }
 
     @objc private func refresh(_ link: CADisplayLink) {
+        if linkForArrival != ScreenSession.presentOnArrival { configureDisplayLink() }
         session.refresh()
         if session.pictureSize?.width != lastPictureSize?.width || session.pictureSize?.height != lastPictureSize?.height {
             lastPictureSize = session.pictureSize
