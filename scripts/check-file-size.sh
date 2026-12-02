@@ -14,6 +14,8 @@ base=${1:?usage: check-file-size.sh BASE}
 exempt() {
 	case $1 in
 	vendor/* | *.lock | *package-lock.json | *.patch | *LICENSE* | *License* | install.sh) return 0 ;;
+	# Mesa's Kosmodrom protocol header, kept byte for byte as Mesa has it, as vendor/ is.
+	guest/drivers/linux-pvg/driver/kosm_protocol.h) return 0 ;;
 	esac
 	return 1
 }
