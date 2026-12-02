@@ -24,6 +24,8 @@ struct MachineView: View {
     let machine: Machine
     @State private var tab = LaunchOptions.tab.flatMap(MachineTab.init(rawValue:)) ?? MachineTab.overview
     @State private var dialogs = MachineDialogs()
+    /// The pane's width, which a scroller coming or going does not change (see `paneWidth`).
+    @State private var paneWidth: CGFloat = 0
     @Environment(Library.self) private var library
 
     var body: some View {
@@ -42,7 +44,9 @@ struct MachineView: View {
         ScrollView {
             content
                 .padding(20)
+                .environment(\.paneWidth, max(0, paneWidth - 40))
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { paneWidth = $0 }
         .navigationTitle(machine.name)
         .navigationSubtitle(MachineFormat.kindDescription(machine.kind))
         .toolbar {
@@ -75,4 +79,13 @@ struct MachineView: View {
         case .details: DetailsTab(machine: machine, dialogs: $dialogs)
         }
     }
+}
+
+extension EnvironmentValues {
+    /// The width a tab's content has inside the pane, taken from the scroll view's own frame rather
+    /// than from the content, so that it stays the same whether a scroller shows or not. A height
+    /// made from the content's width would go round in a loop at the edge: a scroller takes 15 or
+    /// so points, the picture gets shorter, everything fits, the scroller goes, the picture grows,
+    /// and so on at every display refresh. Zero before the pane has a size.
+    @Entry var paneWidth: CGFloat = 0
 }

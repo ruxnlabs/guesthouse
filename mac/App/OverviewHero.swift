@@ -7,6 +7,7 @@ struct OverviewHero: View {
     let machine: Machine
     @Environment(Library.self) private var library
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.paneWidth) private var paneWidth
 
     /// A few times a second is enough to see what the machine is doing without working the device.
     private static let refreshInterval: TimeInterval = 0.2
@@ -17,6 +18,13 @@ struct OverviewHero: View {
 
     private var status: MachineStatus { library.status(of: machine) }
 
+    /// 16:10 of the pane's width, not of the card's own: the card's width changes when the pane's
+    /// scroller comes and goes, and a height following it would make the scroller come and go.
+    private var height: CGFloat {
+        let wanted = paneWidth > 0 ? paneWidth / Self.aspect : Self.leastHeight
+        return min(max(wanted, Self.leastHeight), Self.mostHeight)
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             picture
@@ -24,8 +32,7 @@ struct OverviewHero: View {
                 .allowsHitTesting(false)
             caption
         }
-        .aspectRatio(Self.aspect, contentMode: .fit)
-        .frame(minHeight: Self.leastHeight, maxHeight: Self.mostHeight)
+        .frame(height: height)
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .environment(\.colorScheme, .dark)
     }
