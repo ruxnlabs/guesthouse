@@ -6,7 +6,7 @@ import Foundation
 /// picture once its interval is up, whether or not another frame comes. A guest that draws its
 /// last frame just after another and then nothing (a desktop that has settled) would otherwise
 /// leave the overview's picture on the frame before, which at a start is often black.
-struct PresenterPace {
+nonisolated struct PresenterPace {
     let interval: TimeInterval
     private(set) var last = Date.distantPast
     private(set) var owed = false

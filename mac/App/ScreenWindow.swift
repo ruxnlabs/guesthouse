@@ -294,9 +294,10 @@ private struct ScreenStatisticsOverlay: View {
             }
         }
         .font(.system(.caption, design: .monospaced))
+        .foregroundStyle(.white)
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+        .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
         .padding(14)
         .accessibilityElement(children: .combine)
     }

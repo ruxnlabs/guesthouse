@@ -122,6 +122,7 @@ targets:
       - App/DriverStatus.swift
       - App/LocalNetwork.swift
       - App/PresenterPace.swift
+      - App/FramePipeline.swift
       - App/ReleaseChord.swift
       - App/Wording.swift
       - Shared/CodeRequirement.swift

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
-import IOSurface
+@preconcurrency import IOSurface
 
-/// A reader of one publisher's frames over the rmframes channel (`rmframes_sub.c`). Everything
-/// arrives on the main queue. Each frame's slot stays ours until `release`.
-final class FrameReader {
-    struct Slots {
+/// A reader of one publisher's frames over the rmframes channel (`rmframes_sub.c`). Callbacks
+/// arrive on the serial `queue` passed at init. Each frame's slot stays ours until `release`.
+nonisolated final class FrameReader: @unchecked Sendable {
+    struct Slots: @unchecked Sendable {
         let generation: UInt32
         let width: Int
         let height: Int
@@ -19,45 +19,42 @@ final class FrameReader {
     /// comes; close and try again later.
     var onRefused: (String) -> Void = { _ in }
 
+    private let queue: DispatchQueue
     private var sub: OpaquePointer?
     /// Keeps this object alive for the C side until `close`.
     private var retained: Unmanaged<FrameReader>?
 
+    init(queue: DispatchQueue = DispatchQueue(label: "com.ruxn.guesthouse.frames", qos: .userInteractive)) {
+        self.queue = queue
+    }
+
     /// Looks up `service` and says hello. Returns why it could not, such as no publisher by
-    /// that name yet.
+    /// that name yet. Must be called on `queue`.
     func open(service: String) -> String? {
         close()
         let me = Unmanaged.passRetained(self)
         var callbacks = rmf_sub_callbacks()
         callbacks.ctx = me.toOpaque()
         callbacks.on_slots = { ctx, generation, width, height, count, surfaces in
-            MainActor.assumeIsolated {
-                let reader = Unmanaged<FrameReader>.fromOpaque(ctx!).takeUnretainedValue()
-                let list = (0..<Int(count)).compactMap { surfaces?[$0]?.takeUnretainedValue() }
-                reader.delivered(Slots(generation: generation, width: Int(width), height: Int(height), surfaces: list))
-            }
+            let reader = Unmanaged<FrameReader>.fromOpaque(ctx!).takeUnretainedValue()
+            let list = (0..<Int(count)).compactMap { surfaces?[$0]?.takeUnretainedValue() }
+            reader.delivered(Slots(generation: generation, width: Int(width), height: Int(height), surfaces: list))
         }
         callbacks.on_frame = { ctx, frame in
-            MainActor.assumeIsolated {
-                let reader = Unmanaged<FrameReader>.fromOpaque(ctx!).takeUnretainedValue()
-                if let frame, reader.sub != nil { reader.onFrame(frame.pointee) }
-            }
+            let reader = Unmanaged<FrameReader>.fromOpaque(ctx!).takeUnretainedValue()
+            if let frame, reader.sub != nil { reader.onFrame(frame.pointee) }
         }
         callbacks.on_gone = { ctx in
-            MainActor.assumeIsolated {
-                let reader = Unmanaged<FrameReader>.fromOpaque(ctx!).takeUnretainedValue()
-                if reader.sub != nil { reader.onGone() }
-            }
+            let reader = Unmanaged<FrameReader>.fromOpaque(ctx!).takeUnretainedValue()
+            if reader.sub != nil { reader.onGone() }
         }
         callbacks.on_refused = { ctx, reason in
             let text = reason.map { String(cString: $0) } ?? ""
-            MainActor.assumeIsolated {
-                let reader = Unmanaged<FrameReader>.fromOpaque(ctx!).takeUnretainedValue()
-                if reader.sub != nil { reader.onRefused(text) }
-            }
+            let reader = Unmanaged<FrameReader>.fromOpaque(ctx!).takeUnretainedValue()
+            if reader.sub != nil { reader.onRefused(text) }
         }
         var error = [CChar](repeating: 0, count: 256)
-        guard let opened = rmf_sub_open(service, DispatchQueue.main, callbacks, &error, error.count) else {
+        guard let opened = rmf_sub_open(service, queue, callbacks, &error, error.count) else {
             me.release()
             return String(decoding: error.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
         }
@@ -72,7 +69,7 @@ final class FrameReader {
     }
 
     /// Says bye. Never call it from inside one of the callbacks: the C side may still be
-    /// reading messages there, so hop to the next turn of the main queue first.
+    /// reading messages there, so hop to the next turn of `queue` first.
     func close() {
         guard let sub else { return }
         self.sub = nil
@@ -81,7 +78,7 @@ final class FrameReader {
         // next turn, after any callback already under way has returned.
         if let retained {
             self.retained = nil
-            DispatchQueue.main.async { retained.release() }
+            queue.async { retained.release() }
         }
     }
 

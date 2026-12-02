@@ -1,31 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import AppKit
-import IOSurface
+@preconcurrency import IOSurface
 import Observation
 import os
+@preconcurrency import QuartzCore
 
-/// One machine's screen: reads its frames, picks the newest at each display refresh, gives
-/// slots back, and attaches again when the publisher comes back.
-///
-/// Slots held: the one on show, a frame waiting for the next refresh, and the one that just
-/// left the screen: three at most, and two in practice, since a frame that arrives gives the
-/// leaving one back first. The publisher has eight slots for up to four readers. A frame that arrives while another
-/// is still waiting replaces it, and the replaced one is skipped and given back at once, so
-/// the publisher never waits on the window.
+/// One machine's screen: reads its frames off the main thread, commits directly to open window
+/// layers, gives slots back, and attaches again when the publisher comes back.
 @Observable
 final class ScreenSession {
-    enum State: Equatable {
+    enum State: Equatable, Sendable {
         case waiting
         case showing
-    }
-
-    /// A frame in one of the slots, and the slot's surface.
-    struct Held {
-        let generation: UInt32
-        let slot: UInt32
-        let surface: IOSurfaceRef
-        let width: Int
-        let height: Int
     }
 
     let machineName: String
@@ -71,43 +57,11 @@ final class ScreenSession {
     /// turned this reader away. Cleared when frames start.
     private(set) var refusedReason: String?
 
-    /// Who is looking at the picture: the screen window, which asks for every refresh, the
-    /// machine's preview, and the sidebar's small picture, which ask for a few a second.
-    private struct Presenter {
-        var pace: PresenterPace
-        let show: (IOSurfaceRef?) -> Void
-    }
-
-    @ObservationIgnored private var presenters: [UUID: Presenter] = [:]
-    /// The screen windows open on this machine, which drive every refresh with their display
-    /// link. With none, the session drives itself at the pace of its slowest need.
+    /// The screen windows open on this machine.
     private(set) var windowCount = 0
-    @ObservationIgnored private var idleTimer: Timer?
-
-    @ObservationIgnored private let reader = FrameReader()
-    @ObservationIgnored private var slots: FrameReader.Slots?
-    @ObservationIgnored private var shown: Held?
-    @ObservationIgnored private var waitingFrame: Held?
-    @ObservationIgnored private var leaving: Held?
-    @ObservationIgnored private var shownCount = 0
-    @ObservationIgnored private var skippedCount = 0
-    @ObservationIgnored private var receivedCount = 0
-    /// The most slots held at once in this second, for --print-stats.
-    @ObservationIgnored private var mostHeld = 0
+    @ObservationIgnored private var presenterIDs = Set<UUID>()
     @ObservationIgnored private var secondTimer: Timer?
-    @ObservationIgnored private var attachTimer: Timer?
-    @ObservationIgnored private var running = false
-
-    /// `defaults write <app id> ScreenPresentOnArrival -bool YES`: while a window is open, a
-    /// frame goes on screen when it arrives, not at the display link's next tick, so the picture
-    /// follows the machine's own pace (adaptive sync). Read again each second, so the switch
-    /// takes effect in a running app (the windows' display links follow at their next tick).
-    /// Off by default.
-    private(set) static var presentOnArrival = UserDefaults.standard.bool(forKey: presentOnArrivalKey)
-    private static let presentOnArrivalKey = "ScreenPresentOnArrival"
-
-    /// How often to look for the publisher while it is not there.
-    private static let attachInterval: TimeInterval = 1
+    @ObservationIgnored private let engine: FrameEngine
 
     private let log = Logger(subsystem: "com.ruxn.guesthouse", category: "screen")
 
@@ -119,66 +73,87 @@ final class ScreenSession {
         self.service = service
         qmpSocket = machine.qmp
         clipboardSocket = machine.clipboard
-        reader.onSlots = { [unowned self] in newSlots($0) }
-        reader.onFrame = { [unowned self] in arrived($0) }
-        reader.onRefused = { [unowned self] reason in
-            // Not from inside the reader's callback: see FrameReader.close.
-            DispatchQueue.main.async { self.publisherRefused(reason) }
+        engine = FrameEngine(service: service, machineName: machine.name, log: log)
+        engine.onShowingChanged = { [weak self] newState in
+            if self?.state != newState { self?.state = newState }
         }
-        reader.onGone = { [unowned self] in
-            // Not from inside the reader's callback: see FrameReader.close.
-            DispatchQueue.main.async { self.publisherGone() }
+        engine.onPictureSizeChanged = { [weak self] newSize in
+            self?.pictureSize = newSize
+        }
+        engine.onRefused = { [weak self] reason in
+            self?.refusedReason = reason
         }
     }
 
-    var heldCount: Int {
-        [shown, waitingFrame, leaving].compactMap { $0 }.count
-    }
-
-    /// Starts showing the picture to `show`, and starts reading frames if this is the first to
-    /// ask. `interval` is the least time between pictures for this presenter (0: every
-    /// refresh). A window also opens the machine's input.
-    func addPresenter(_ id: UUID, interval: TimeInterval, isWindow: Bool = false, show: @escaping (IOSurfaceRef?) -> Void) {
-        var presenter = Presenter(pace: PresenterPace(interval: interval), show: show)
-        if let shown {
-            presenter.pace.given(at: Date())
-            show(shown.surface)
-        }
-        presenters[id] = presenter
+    /// Registers an active screen window's `CALayer` for direct off-main-thread commits, and
+    /// opens the machine's input and clipboard.
+    func addWindowTarget(_ id: UUID, layer: CALayer, wakeLeaving: @escaping @Sendable () -> Void) {
+        guard presenterIDs.insert(id).inserted else { return }
         Library.shared.screens[machineID] = self
-        if isWindow {
-            windowCount += 1
-            if input == nil, let qmpSocket { input = GuestInput(socket: qmpSocket) }
-            startClipboard()
-        }
-        start()
-        updateDriver()
+        windowCount += 1
+        if input == nil, let qmpSocket { input = GuestInput(socket: qmpSocket) }
+        startClipboard()
+        startSecondTimerIfNeeded()
+        engine.addWindowTarget(id, layer: layer, wakeLeaving: wakeLeaving)
     }
 
-    /// Stops showing the picture to `id`, and stops reading when nobody is left.
-    func removePresenter(_ id: UUID, isWindow: Bool = false) {
-        guard presenters.removeValue(forKey: id) != nil else { return }
-        if isWindow {
-            windowCount = max(0, windowCount - 1)
-            if windowCount == 0 {
-                // Lets go of every key and button still held, then closes the socket.
-                input?.close()
-                input = nil
-                clipboardTimer?.invalidate()
-                clipboardTimer = nil
-                clipboard?.close()
-                clipboard = nil
-                captured = false
-                pointerTaken = false
-                pointerNote = nil
-            }
+    func removeWindowTarget(_ id: UUID) {
+        guard presenterIDs.remove(id) != nil else { return }
+        windowCount = max(0, windowCount - 1)
+        if windowCount == 0 {
+            input?.close()
+            input = nil
+            clipboardTimer?.invalidate()
+            clipboardTimer = nil
+            clipboard?.close()
+            clipboard = nil
+            captured = false
+            pointerTaken = false
+            pointerNote = nil
         }
-        if presenters.isEmpty { stop() } else { updateDriver() }
+        engine.removeWindowTarget(id)
+        if presenterIDs.isEmpty { stopMainObservers() }
+    }
+
+    /// Starts showing the picture to a slow preview presenter (e.g. overview card).
+    func addPresenter(_ id: UUID, interval: TimeInterval, show: @escaping @MainActor (IOSurfaceRef?) -> Void) {
+        guard presenterIDs.insert(id).inserted else { return }
+        Library.shared.screens[machineID] = self
+        startSecondTimerIfNeeded()
+        engine.addSlowPresenter(id, interval: interval) { box in
+            show(box.surface)
+        }
+    }
+
+    func removePresenter(_ id: UUID) {
+        guard presenterIDs.remove(id) != nil else { return }
+        engine.removeSlowPresenter(id)
+        if presenterIDs.isEmpty { stopMainObservers() }
+    }
+
+    /// Releases the previous slot after a host display refresh.
+    func releaseLeaving() {
+        engine.releaseLeaving()
+    }
+
+    private func startSecondTimerIfNeeded() {
+        guard secondTimer == nil else { return }
+        secondTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [unowned self] _ in
+            MainActor.assumeIsolated { endOfSecond() }
+        }
+    }
+
+    private func stopMainObservers() {
+        Library.shared.screens[machineID] = nil
+        secondTimer?.invalidate()
+        secondTimer = nil
+        shownPerSecond = 0
+        skippedPerSecond = 0
+        receivedPerSecond = 0
     }
 
     /// While a window is open, text copied on the Mac reaches the guest when the person is at that
-    /// window, and text copied in the guest reaches the Mac. The switch is read each time, so it
-    /// takes effect at once.
+    /// window, and text copied in the guest reaches the Mac. The switch is read off the main thread.
     private func startClipboard() {
         guard clipboardTimer == nil, clipboardSocket != nil else { return }
         clipboardTimer = Timer.scheduledTimer(withTimeInterval: Self.clipboardInterval, repeats: true) { [unowned self] _ in
@@ -187,204 +162,43 @@ final class ScreenSession {
     }
 
     func shareClipboard() {
-        guard let clipboardSocket, Core.clipboardShared(machine: agentID) else {
-            clipboard?.close()
-            clipboard = nil
-            return
-        }
-        if clipboard == nil { clipboard = GuestClipboard(socket: clipboardSocket, machine: agentID) }
-        clipboard?.exchange(atTheWindow: NSApp.isActive && ScreenView.shows(self, in: NSApp.keyWindow))
-    }
-
-    private func start() {
-        guard !running else { return }
-        running = true
-        secondTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [unowned self] _ in
-            MainActor.assumeIsolated { endOfSecond() }
-        }
-        attach()
-    }
-
-    /// Detaches the reader and nothing else.
-    private func stop() {
-        guard running else { return }
-        running = false
-        Library.shared.screens[machineID] = nil
-        idleTimer?.invalidate()
-        idleTimer = nil
-        secondTimer?.invalidate()
-        attachTimer?.invalidate()
-        detach()
-        log.info("Screen of \(self.machineName, privacy: .public) detached")
-    }
-
-    /// With no window to drive the refreshes, a timer does, no faster than anyone asks.
-    private func updateDriver() {
-        idleTimer?.invalidate()
-        idleTimer = nil
-        guard running, windowCount == 0, let interval = presenters.values.map(\.pace.interval).min() else { return }
-        idleTimer = Timer.scheduledTimer(withTimeInterval: max(interval, 0.05), repeats: true) { [unowned self] _ in
-            MainActor.assumeIsolated { refresh() }
-        }
-    }
-
-    /// A new frame, to each presenter whose interval is up; the others are owed it.
-    private func show(_ surface: IOSurfaceRef?) {
-        let now = Date()
-        for (id, var presenter) in presenters {
-            let given = presenter.pace.offered(at: now)
-            presenters[id] = presenter
-            if given { presenter.show(surface) }
-        }
-    }
-
-    /// The picture on show, to each presenter owed it whose interval is up.
-    private func catchUp() {
-        guard let shown else { return }
-        let now = Date()
-        for (id, var presenter) in presenters where presenter.pace.due(at: now) {
-            presenters[id] = presenter
-            presenter.show(shown.surface)
-        }
-    }
-
-    /// No picture, to every presenter at once.
-    private func showNothing() {
-        let now = Date()
-        for (id, var presenter) in presenters {
-            presenter.pace.given(at: now)
-            presenters[id] = presenter
-            presenter.show(nil)
-        }
-    }
-
-    /// Called at each display refresh: shows the waiting frame, if there is one, and gives back
-    /// the frame that left the screen at the refresh before.
-    func refresh() {
-        giveBack(&leaving)
-        guard let next = waitingFrame else {
-            catchUp()
-            return
-        }
-        waitingFrame = nil
-        leaving = shown
-        shown = next
-        show(next.surface)
-        shownCount += 1
-        if pictureSize?.width != next.width || pictureSize?.height != next.height {
-            pictureSize = (next.width, next.height)
-        }
-        if state != .showing { state = .showing }
-        mostHeld = max(mostHeld, heldCount)
-    }
-
-    private func attach() {
-        guard running else { return }
-        if let reason = reader.open(service: service) {
-            log.debug("No screen for \(self.machineName, privacy: .public) yet: \(reason, privacy: .public)")
-            attachTimer = Timer.scheduledTimer(withTimeInterval: Self.attachInterval, repeats: false) { [unowned self] _ in
-                MainActor.assumeIsolated { attach() }
+        guard let clipboardSocket else { return }
+        let id = agentID
+        let atTheWindow = NSApp.isActive && ScreenView.shows(self, in: NSApp.keyWindow)
+        Task {
+            let enabled = await Task.detached(priority: .utility) {
+                Core.clipboardShared(machine: id)
+            }.value
+            guard windowCount > 0 else { return }
+            guard enabled else {
+                clipboard?.close()
+                clipboard = nil
+                return
             }
-            return
+            if clipboard == nil { clipboard = GuestClipboard(socket: clipboardSocket, machine: id) }
+            clipboard?.exchange(atTheWindow: atTheWindow)
         }
-        log.info("Screen of \(self.machineName, privacy: .public) attached to \(self.service, privacy: .public)")
-    }
-
-    private func detach() {
-        // Give back what we hold before saying bye, so the publisher has its slots at once.
-        giveBack(&waitingFrame)
-        giveBack(&leaving)
-        giveBack(&shown)
-        reader.close()
-        slots = nil
-        showNothing()
-        pictureSize = nil
-        state = .waiting
-    }
-
-    /// How long to wait before asking again after being turned away.
-    private static let retryAfterRefusal: TimeInterval = 5
-
-    /// The publisher has all the readers it serves. Say so, let go, and ask again in a while:
-    /// another reader may have left. (Not done for a publisher that went away, which would
-    /// ask again at once and loop.)
-    private func publisherRefused(_ reason: String) {
-        guard running else { return }
-        log.info("Screen of \(self.machineName, privacy: .public) refused: \(reason, privacy: .public)")
-        shown = nil
-        waitingFrame = nil
-        leaving = nil
-        detach()
-        refusedReason = String(localized: "Four programs are already showing this machine's screen.")
-        attachTimer = Timer.scheduledTimer(withTimeInterval: Self.retryAfterRefusal, repeats: false) { [unowned self] _ in
-            MainActor.assumeIsolated { attach() }
-        }
-    }
-
-    private func publisherGone() {
-        guard running else { return }
-        log.info("Screen of \(self.machineName, privacy: .public): publisher went away")
-        // Its slots went with it: nothing to give back.
-        shown = nil
-        waitingFrame = nil
-        leaving = nil
-        detach()
-        attach()
-    }
-
-    private func newSlots(_ new: FrameReader.Slots) {
-        // Every slot of the old generation counts as given back. The old picture stays on
-        // screen until the first frame of the new one.
-        waitingFrame = nil
-        leaving = nil
-        shown = nil
-        slots = new
-        refusedReason = nil
-        log.info("Screen of \(self.machineName, privacy: .public): \(new.surfaces.count) slots of \(new.width)x\(new.height), generation \(new.generation)")
-    }
-
-    private func arrived(_ frame: rmf_frame_msg) {
-        guard let slots, frame.generation == slots.generation else { return }
-        guard Int(frame.slot) < slots.surfaces.count else {
-            reader.release(generation: frame.generation, slot: frame.slot)
-            return
-        }
-        receivedCount += 1
-        giveBack(&leaving)
-        if waitingFrame != nil {
-            giveBack(&waitingFrame)
-            skippedCount += 1
-        }
-        waitingFrame = Held(
-            generation: frame.generation, slot: frame.slot, surface: slots.surfaces[Int(frame.slot)],
-            width: Int(frame.width), height: Int(frame.height))
-        mostHeld = max(mostHeld, heldCount)
-        if Self.presentOnArrival && windowCount > 0 { refresh() }
-    }
-
-    private func giveBack(_ held: inout Held?) {
-        guard let frame = held else { return }
-        held = nil
-        reader.release(generation: frame.generation, slot: frame.slot)
     }
 
     private func endOfSecond() {
-        let onArrival = UserDefaults.standard.bool(forKey: Self.presentOnArrivalKey)
-        if onArrival != Self.presentOnArrival {
-            Self.presentOnArrival = onArrival
-            log.info("Screen: frames go on screen \(onArrival ? "as they arrive" : "at the display link's tick", privacy: .public)")
+        let name = machineName
+        engine.snapshotSecondStats { [weak self] stats in
+            let line: String? = LaunchOptions.printStats ? {
+                let size = stats.size.map { "\($0.width)x\($0.height)" } ?? "none"
+                let stateText = stats.isShowing ? "showing" : "waiting"
+                let latency = stats.latencySummary.map { " \($0)" } ?? ""
+                return "screen \(name): size \(size) received \(stats.received) shown \(stats.shown) skipped \(stats.skipped) most held \(stats.mostHeld) state \(stateText)\(latency)"
+            }() : nil
+            if let line {
+                print(line)
+                fflush(stdout)
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.shownPerSecond != stats.shown { self.shownPerSecond = stats.shown }
+                if self.skippedPerSecond != stats.skipped { self.skippedPerSecond = stats.skipped }
+                if self.receivedPerSecond != stats.received { self.receivedPerSecond = stats.received }
+            }
         }
-        shownPerSecond = shownCount
-        skippedPerSecond = skippedCount
-        receivedPerSecond = receivedCount
-        if LaunchOptions.printStats {
-            let size = pictureSize.map { "\($0.width)x\($0.height)" } ?? "none"
-            print("screen \(machineName): size \(size) received \(receivedCount) shown \(shownCount) skipped \(skippedCount) most held \(mostHeld) state \(state)")
-            fflush(stdout)
-        }
-        shownCount = 0
-        skippedCount = 0
-        receivedCount = 0
-        mostHeld = heldCount
     }
 }
