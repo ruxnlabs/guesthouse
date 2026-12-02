@@ -80,6 +80,7 @@ impl State {
         self.since <= at && at < self.until
     }
 
+    #[cfg(target_os = "macos")]
     fn line(&mut self, line: String) {
         record(&mut self.lines, &mut self.dropped, line);
     }
