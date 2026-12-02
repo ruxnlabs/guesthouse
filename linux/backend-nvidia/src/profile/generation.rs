@@ -344,7 +344,7 @@ pub const ADA: Generation = Generation {
     },
     depth_kinds: DepthKinds::Always,
     page_kinds: PageKinds::InEntries,
-    run_on_guest_branches: &[],
+    run_on_guest_branches: &["617"],
     userd_in_video_memory: true,
 };
 

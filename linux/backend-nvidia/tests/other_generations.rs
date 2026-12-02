@@ -791,8 +791,8 @@ fn a_chip_with_an_sm_version_nobody_has_reported_is_refused() {
 }
 
 #[test]
-fn of_these_generations_only_ampere_has_been_run_and_with_one_guest_branch() {
-    assert!(ADA.run_on_guest_branches.is_empty());
+fn of_these_generations_ada_and_ampere_have_been_run_and_with_one_guest_branch() {
+    assert_eq!(ADA.run_on_guest_branches, ["617"]);
     assert_eq!(AMPERE.run_on_guest_branches, ["617"]);
     assert!(TURING.run_on_guest_branches.is_empty());
 }
