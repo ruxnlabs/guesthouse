@@ -691,8 +691,17 @@ static const struct drm_mode_config_helper_funcs pvg_mode_config_helper_funcs = 
  */
 static int pvg_drm_release(struct inode *inode, struct file *filp)
 {
+	pvg_kosm_file_close(filp->private_data);
 	pvg_file_release(filp->private_data);
 	return drm_release(inode, filp);
+}
+
+/* Kosmodrom's mappings lie above all of GEM's offsets (pvg_kosm.c). */
+static int pvg_drm_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	if (pvg_kosm_owns_mmap(vma))
+		return pvg_kosm_mmap(filp, vma);
+	return drm_gem_mmap(filp, vma);
 }
 
 static const struct file_operations pvg_drm_fops = {
@@ -704,7 +713,7 @@ static const struct file_operations pvg_drm_fops = {
 	.poll = drm_poll,
 	.read = drm_read,
 	.llseek = noop_llseek,
-	.mmap = drm_gem_mmap,
+	.mmap = pvg_drm_mmap,
 	.fop_flags = FOP_UNSIGNED_OFFSET,
 };
 

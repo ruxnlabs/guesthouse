@@ -1,0 +1,234 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * Kosmodrom, the second way to the Mac's GPU: what the parts of the guest
+ * kernel's side share (pvg_kosm.c the device, pvg_kosm_file.c contexts,
+ * regions and mmap, pvg_kosm_wait.c waits, fences and gates). The bytes on
+ * the wire are kosm_protocol.h, a copy of Mesa's; what programs call is
+ * kosm_drm.h.
+ */
+#ifndef PVG_KOSM_H
+#define PVG_KOSM_H
+
+#include <linux/bitmap.h>
+#include <linux/dma-fence.h>
+#include <linux/kref.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
+#include <linux/sizes.h>
+#include <linux/spinlock.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
+
+#include <drm/drm_file.h>
+
+#include "pvg.h"
+#include "kosm_protocol.h"
+
+/* BAR 4 of pvg-fwd (QEMU patch 0012): page 0 the doorbell, page 1 these. */
+#define KOSM_BAR		4
+#define KOSM_BAR_PAGE		0x4000
+#define KOSM_REG_ID		(KOSM_BAR_PAGE + 0x00)
+#define KOSM_REG_KBLOCK		(KOSM_BAR_PAGE + 0x08)
+#define KOSM_REG_KBLOCK_SIZE	(KOSM_BAR_PAGE + 0x10)
+#define KOSM_REG_DEVPAGE	(KOSM_BAR_PAGE + 0x18)
+#define KOSM_REG_SETUP		(KOSM_BAR_PAGE + 0x20)
+#define KOSM_REG_STATUS		(KOSM_BAR_PAGE + 0x28)
+#define KOSM_ID_VALUE		0x424b4b52u
+#define KOSM_STATUS_READY	1
+#define KOSM_STATUS_SET		2
+#define KOSM_STATUS_GONE	4
+#define KOSM_VECTOR		2
+
+/* The kernel block: the structure, then the kernel ring on a page of its own. */
+#define KOSM_KRING_OFFSET	ALIGN(sizeof(struct kosm_kernel_block), KOSM_HOST_PAGE)
+#define KOSM_KRING_SIZE		KOSM_HOST_PAGE
+#define KOSM_KBLOCK_BYTES	(KOSM_KRING_OFFSET + KOSM_KRING_SIZE)
+
+/*
+ * Gates (BYPASS_GATE): the last KOSM_GATES event slots of a context are the
+ * kernel's, the process's own event slots lie below them.
+ */
+#define KOSM_GATES		64
+/* MTLPixelFormatBGRA8Unorm: pvg surfaces are XRGB8888/ARGB8888. */
+#define KOSM_SURFACE_FORMAT	80
+
+/* Region ids of a context: 1 .. KOSM_REGIONS - 1. */
+#define KOSM_REGIONS		512
+#define KOSM_REGION_MOST	(SZ_4G - KOSM_HOST_PAGE)
+
+/*
+ * mmap offsets, above all of GEM's (which end below 2^40 on 64-bit): the
+ * device page, the doorbell, the file's context block, and region id at
+ * id << 32 (a region is below 4 GiB).
+ */
+#define KOSM_MMAP_BASE		(1ULL << 44)
+#define KOSM_MMAP_DEVICE	KOSM_MMAP_BASE
+#define KOSM_MMAP_DOORBELL	(KOSM_MMAP_BASE + SZ_16M)
+#define KOSM_MMAP_CONTEXT	(KOSM_MMAP_BASE + SZ_32M)
+#define KOSM_MMAP_REGION(id)	(KOSM_MMAP_BASE + ((u64)(id) << 32))
+
+/* How long the probe waits for the helper's magic (W0), and the ring for room. */
+#define KOSM_MAGIC_WAIT_MS	2000
+#define KOSM_ROOM_WAIT_MS	1000
+/* An exported fence still unsignalled after this is signalled with an error. */
+#define KOSM_FENCE_LIMIT_MS	(KOSM_FENCE_TIMEOUT_NS / NSEC_PER_MSEC)
+/* How often the reaper looks for what the helper has let go. */
+#define KOSM_REAP_MS		20
+
+/* The kinds of BYPASS_WAIT: kosm_wait_kinds[] (pvg_kosm_wait.c) in ctx->waiters[]. */
+#define KOSM_WAIT_KINDS		5
+
+/* What the helper still holds after the guest let go: a region or a context. */
+struct kosm_reap {
+	struct list_head link;
+	u32 kind;			/* KOSM_REAP_* */
+};
+#define KOSM_REAP_REGION	0
+#define KOSM_REAP_CONTEXT	1
+
+struct pvg_kosm_counts {
+	u64 irqs;		/* vector 2 */
+	u64 woken;		/* contexts woken by it */
+	u64 doorbells;		/* the kernel's own, for the kernel ring */
+	u64 waits;		/* BYPASS_WAIT calls */
+	u64 slept;		/* of them, those that slept */
+	u64 timeouts;
+	u64 fences;
+	u64 fences_late;	/* signalled with an error after the limit */
+	u64 regions;
+	u64 region_bytes;	/* now */
+	u64 region_fails;
+	u64 kring_records;
+	u64 kring_room_waits;
+};
+
+struct pvg_kosm {
+	struct pvg_device *pvg;
+	void __iomem *bar;
+	phys_addr_t doorbell_phys;
+	struct page *dev_pages;
+	struct kosm_device_page *dev;
+	struct page *kb_pages;
+	struct kosm_kernel_block *kb;
+	u8 *kring;
+	u32 helper_version;
+	u32 helper_epoch;
+	bool gone;
+	int irq;
+
+	struct mutex kring_lock;	/* kernel ring writers */
+	u64 kring_head;			/* the kernel's copy */
+	u64 kring_tail;			/* last tail read, checked */
+
+	struct mutex lock;		/* contexts' indices */
+	DECLARE_BITMAP(used, KOSM_MAX_CONTEXTS);
+	spinlock_t ctx_lock;		/* the table the handler reads */
+	struct pvg_kosm_ctx *ctx[KOSM_MAX_CONTEXTS];
+	u32 serial;			/* regions' serials, under lock */
+	u32 open_serial;		/* contexts' K_CTX_OPEN serials, under lock */
+
+	spinlock_t reap_lock;
+	struct list_head reap;		/* regions and contexts the helper holds */
+	struct delayed_work reap_work;
+	struct delayed_work fence_work;
+
+	spinlock_t counts_lock;
+	struct pvg_kosm_counts counts;
+};
+
+struct pvg_kosm_region {
+	struct kref ref;		/* the table, mappings, the helper */
+	struct pvg_kosm_ctx *ctx;	/* holds a reference on ctx */
+	struct drm_gem_object *obj;	/* SURFACE: the buffer, held */
+	struct page *pages;		/* GUEST */
+	dma_addr_t dma;
+	u64 size;
+	u32 id;
+	u32 serial;
+	u32 flags;
+	u32 free_seq;			/* this region's K_REGION_FREE free_seq */
+	struct kosm_reap reap;
+};
+
+struct pvg_kosm_fence {
+	struct dma_fence base;
+	struct list_head link;
+	u32 queue;
+	unsigned long made;		/* jiffies */
+};
+
+struct pvg_kosm_ctx {
+	struct kref ref;		/* the file, mappings, regions, the helper */
+	struct pvg_kosm *kosm;
+	u32 index;
+	struct page *pages;
+	dma_addr_t dma;
+	u32 size;
+	struct kosm_ctx_header *hdr;
+	struct kosm_kernel_ctx *kctx;
+	u32 queues, events_count, events_offset;
+	u32 open_serial;
+
+	struct mutex lock;		/* regions */
+	struct pvg_kosm_region *regions[KOSM_REGIONS];
+	u32 frees;			/* K_REGION_FREE records written: free_seq */
+	bool closed;
+	unsigned int reaping;		/* frees and the close the helper still holds */
+
+	wait_queue_head_t wq;
+	spinlock_t wait_lock;		/* waiters, fences, ctx_wait */
+	unsigned int waiters[KOSM_WAIT_KINDS];
+	struct list_head fences;
+	unsigned int fence_count;
+	u64 fence_context;
+	struct kosm_reap reap;		/* when closed: waits for the helper */
+
+	/* Gates: event slots the kernel writes when a sync_file signals. */
+	DECLARE_BITMAP(gates_used, KOSM_GATES);
+	u64 gate_values[KOSM_GATES];
+	struct list_head gates;		/* pending, under wait_lock */
+};
+
+struct pvg_kosm_gate {
+	struct dma_fence_cb cb;
+	struct dma_fence *fence;
+	struct pvg_kosm_ctx *ctx;	/* holds a reference */
+	struct list_head link;		/* among ctx->gates while pending */
+	struct work_struct put;
+	u32 slot;			/* event slot */
+	u64 value;
+};
+
+static inline void kosm_count(struct pvg_kosm *kosm, u64 *field, u64 n)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&kosm->counts_lock, flags);
+	*field += n;
+	spin_unlock_irqrestore(&kosm->counts_lock, flags);
+}
+
+static inline struct pvg_kosm_ctx *kosm_file_ctx(struct drm_file *file)
+{
+	struct pvg_file *priv = file->driver_priv;
+
+	return READ_ONCE(priv->kosm);
+}
+
+/* pvg_kosm.c: the device, the kernel ring and the reaper. */
+bool kosm_helper_gone(struct pvg_kosm *kosm);
+void kosm_ring_doorbell(struct pvg_kosm *kosm);
+int kosm_kring_put(struct pvg_kosm *kosm, const void *record, u32 bytes, u64 *end);
+void kosm_reap_add(struct pvg_kosm *kosm, struct kosm_reap *entry);
+
+/* pvg_kosm_file.c: the lifetimes of contexts and regions. */
+void kosm_ctx_free(struct kref *ref);
+void kosm_region_free(struct kref *ref);
+
+/* pvg_kosm_wait.c: who waits, fences and gates. */
+void kosm_ctx_wait_bits(struct pvg_kosm_ctx *ctx);
+void kosm_ctx_signal_locked(struct pvg_kosm_ctx *ctx, int error);
+void kosm_ctx_wake(struct pvg_kosm_ctx *ctx, int error);
+void kosm_ctx_drop_gates(struct pvg_kosm_ctx *ctx);
+
+#endif /* PVG_KOSM_H */

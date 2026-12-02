@@ -203,6 +203,17 @@ struct pvg_placement *pvg_task_memory(struct pvg_task *task,
 				      u64 offset, u64 size,
 				      struct drm_gem_object **held);
 
+int pvg_get_param_ioctl(struct drm_device *drm, void *data,
+			struct drm_file *file);
+int pvg_submit_ioctl(struct drm_device *drm, void *data,
+		     struct drm_file *file);
+int pvg_queue_ioctl(struct drm_device *drm, void *data,
+		    struct drm_file *file);
+int pvg_wait_ioctl(struct drm_device *drm, void *data,
+		   struct drm_file *file);
+int pvg_sync_ioctl(struct drm_device *drm, void *data,
+		   struct drm_file *file);
+
 /* In pvg_object.c. */
 struct pvg_object *pvg_task_object(struct pvg_task *task, u32 id);
 struct pvg_task *pvg_file_task_if_any(struct drm_file *file);

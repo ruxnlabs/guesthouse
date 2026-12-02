@@ -40,6 +40,7 @@
 #endif
 
 #include "pvg_drm.h"
+#include "kosm_drm.h"
 #include "pvg_events.h"
 #include "ruxnpvg_proto.h"
 
@@ -330,6 +331,8 @@ struct pvg_device {
 	struct pci_dev *pdev;
 	void __iomem *regs;
 	unsigned int vectors;		/* MSI vectors granted */
+	/* Kosmodrom, where the device has it (pvg_kosm.c), else NULL. */
+	struct pvg_kosm *kosm;
 	struct pvg_ring ring;
 	/* The mapper's device and the display, where the mapper's path runs. */
 	struct pvg_mapper *mapper;
@@ -579,16 +582,35 @@ struct drm_gem_object *pvg_prime_import(struct drm_device *drm,
 
 /* What an open file has: its task, once it has needed one. See pvg_task.c. */
 struct pvg_file {
-	struct mutex lock;		/* the task's making */
+	struct mutex lock;		/* the task's making, and the Kosmodrom context */
 	struct pvg_task *task;
+	struct pvg_kosm_ctx *kosm;	/* the file's Kosmodrom context, if opened */
 };
 
-#define PVG_IOCTL_COUNT	(DRM_PVG_BO_INFO + 1)
+#define PVG_IOCTL_COUNT	(DRM_PVG_BYPASS_GATE + 1)
 extern const struct drm_ioctl_desc pvg_ioctls[PVG_IOCTL_COUNT];
 int pvg_file_open(struct drm_device *drm, struct drm_file *file);
 void pvg_file_release(struct drm_file *file);
 void pvg_file_postclose(struct drm_device *drm, struct drm_file *file);
 struct pvg_task *pvg_file_task(struct drm_file *file);
+
+/* Kosmodrom, the second way to the Mac's GPU (pvg_kosm*.c). */
+struct pvg_kosm;
+struct pvg_kosm_ctx;
+struct seq_file;
+struct vm_area_struct;
+int pvg_kosm_probe(struct pvg_device *pvg);
+void pvg_kosm_remove(struct pvg_device *pvg);
+void pvg_kosm_file_close(struct drm_file *file);
+bool pvg_kosm_owns_mmap(struct vm_area_struct *vma);
+int pvg_kosm_mmap(struct file *filp, struct vm_area_struct *vma);
+void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg);
+int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+int pvg_kosm_region_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+int pvg_kosm_region_free_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+int pvg_kosm_wait_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+int pvg_kosm_fence_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+int pvg_kosm_gate_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int pvg_task_place(struct pvg_task *task, struct pvg_bo *bo);
 int pvg_task_address(struct pvg_task *task, struct pvg_bo *bo, u64 *address);
 void pvg_task_unplace(struct pvg_task *task, struct pvg_bo *bo);

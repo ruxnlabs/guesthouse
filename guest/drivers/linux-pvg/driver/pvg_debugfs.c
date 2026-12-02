@@ -109,6 +109,13 @@ static int pvg_counts_show(struct seq_file *m, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(pvg_counts);
 
+static int pvg_kosm_file_show(struct seq_file *m, void *unused)
+{
+	pvg_kosm_show(m, m->private);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(pvg_kosm_file);
+
 static int pvg_info_show(struct seq_file *m, void *unused)
 {
 	struct pvg_device *pvg = m->private;
@@ -601,6 +608,7 @@ void pvg_debugfs_init(struct pvg_device *pvg)
 	pvg->debugfs = debugfs_create_dir(pci_name(pvg->pdev), pvg_debugfs_root);
 	debugfs_create_file("poke", 0200, pvg->debugfs, pvg, &pvg_poke_fops);
 	debugfs_create_file("counts", 0400, pvg->debugfs, pvg, &pvg_counts_fops);
+	debugfs_create_file("kosm", 0400, pvg->debugfs, pvg, &pvg_kosm_file_fops);
 	debugfs_create_file("info", 0400, pvg->debugfs, pvg, &pvg_info_fops);
 	debugfs_create_file("tasks", 0400, pvg->debugfs, pvg, &pvg_tasks_file_fops);
 	debugfs_create_file("events", 0400, pvg->debugfs, pvg, &pvg_events_file_fops);

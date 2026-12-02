@@ -15,6 +15,8 @@ This is the Linux guest's driver for the Mac host's graphics device, and the pac
 | `driver/` | The kernel module `pvg`: the PCI device and its rings, a display through KMS, buffer objects, the device's tasks and objects, submits with fences and sync objects, and the surface mapper | GPL-2.0, as a Linux kernel module |
 | `driver/ruxnpvg_proto.h` | The device's numbers and the task's layout as this driver uses them. The Windows driver keeps its own in `../windows-pvg/ruxnwddm/pvg.h` and lays a task out differently, so the two are not shared | MIT |
 | `uapi/pvg_drm.h` | What a program includes to reach the driver. Our Vulkan driver's bridge in Mesa builds against it | MIT |
+| `driver/pvg_kosm*.c`, `driver/pvg_kosm.h` | Kosmodrom, the second way to the Mac's GPU (below) | GPL-2.0 |
+| `driver/kosm_protocol.h`, `uapi/kosm_drm.h` | Kosmodrom's records and its calls for programs. Both are copies of Mesa's `src/kosmickrisp/bridge/remote/` files of the same names, byte for byte | MIT |
 | `package/` | The Ubuntu package: DKMS, our Mesa's place beside Ubuntu's, the desktops, `install.sh`, and the scripts that make it | GPL-2.0-or-later, apart from `build-mesa.sh`, `vm-mesa.sh` and `drirc/` (MIT) |
 
 Each file's SPDX line says its licence, and [LICENSE](LICENSE) says it per folder.
@@ -75,6 +77,12 @@ The device has no vblank: it shows a frame when it is told of one and then says 
 | `vrr_floor` | `1` | With adaptive sync, a flip that comes sooner than one frame time after the last is held to exactly that time and its event stamped with it. `0` holds it to the timer's next tick instead |
 
 Nothing changes until a compositor turns adaptive sync on. KDE Plasma does so for a program in full screen when System Settings, Display, Adaptive sync is Automatic, and for everything when it is Always; `guesthouse-plasma` writes Never for a new account, so there it is that setting's choice. GNOME does only with its experimental `variable-refresh-rate` feature. The `flips:` and `flips.vrr:` lines of debugfs' `counts` say how flips ended.
+
+## Kosmodrom
+
+Kosmodrom is a second way for Vulkan to reach the Mac's GPU, beside the device's own. A program's KosmicKrisp, built with Mesa's `-Dkosmickrisp-bridge=kosm`, writes its work as records into memory it shares with the Mac's graphics process, which replays them on Metal; Mesa's `src/kosmickrisp/bridge/remote/PROTOCOL.md` describes them. The display, the desktop and every other program stay on the device.
+
+The driver takes its part when the device has it: QEMU's `pvg-fwd` gives the function BAR 4 and a third interrupt when the graphics process offers Kosmodrom, which it does when `libkosm_host.dylib` lies beside it. At probe the driver hands the process two pages and waits up to two seconds for its answer; a process of another major version of the protocol, or none, leaves the driver as it was. The calls in `uapi/kosm_drm.h` then give a program a context, regions of contiguous memory (from CMA, so a guest that uses Kosmodrom wants `cma=` on its kernel's command line), waits and fences. The module's `kosm=0` turns it off, and debugfs' `kosm` says whether it is up and counts what it did.
 
 ## Secure Boot
 

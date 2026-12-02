@@ -192,7 +192,11 @@ static int pvg_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 * is its own.
 	 */
 	pci_set_master(pdev);
-	ret = pci_alloc_irq_vectors(pdev, 1, 2, PCI_IRQ_MSI);
+	/*
+	 * Kosmodrom's vector is 2, where QEMU's pvg-fwd has BAR 4 (pvg_kosm.c);
+	 * MSI gives a power of two, so four are asked for then.
+	 */
+	ret = pci_alloc_irq_vectors(pdev, 1, pci_resource_len(pdev, 4) ? 4 : 2, PCI_IRQ_MSI);
 	if (ret < 0) {
 		pvg_report(pvg, 0, PVG_PROBE_FAILED, 2, ret, 0, "no MSI: %d\n", ret);
 		return ret;
@@ -221,6 +225,11 @@ static int pvg_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	dev_info(&pdev->dev, "ring up, protocol version %u\n",
 		 pvg_read(pvg, RUXNPVG_REG_VERSION));
 
+	/* Without Kosmodrom the driver is what it was, so this may fail. */
+	ret = pvg_kosm_probe(pvg);
+	if (ret)
+		pvg_report(pvg, 0, PVG_PROBE_FAILED, 6, ret, 0, "no kosm: %d\n", ret);
+
 	/* The ring is of use without a display, so this may fail. */
 	if (modeset) {
 		ret = pvg_kms_init(pvg, scanout);
@@ -245,6 +254,7 @@ static void pvg_remove(struct pci_dev *pdev)
 
 	if (pvg->kms)
 		pvg_kms_exit(pvg);
+	pvg_kosm_remove(pvg);
 	pvg_debugfs_exit(pvg);
 	pvg_ring_stop(pvg);
 	free_irq(pci_irq_vector(pdev, 0), pvg);

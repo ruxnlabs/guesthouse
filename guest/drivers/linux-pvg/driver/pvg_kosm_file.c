@@ -1,0 +1,618 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Kosmodrom, the second way to the Mac's GPU (pvg_kosm.c): a file's context
+ * and its regions. BYPASS_OPEN gives a file its context block, announced to
+ * the helper on the kernel ring; BYPASS_REGION and BYPASS_REGION_FREE make
+ * and let go of regions of contiguous guest memory (CMA through the DMA
+ * interface) or of a pvg surface buffer; mmap gives a process the context
+ * block, the regions, the device page and the doorbell page. What the helper
+ * still holds after the guest let go waits in pvg_kosm.c's reaper.
+ */
+
+#include <linux/dma-mapping.h>
+#include <linux/io.h>
+#include <linux/log2.h>
+#include <linux/mm.h>
+#include <linux/sched.h>
+#include <linux/slab.h>
+
+#include <drm/drm_drv.h>
+#include <drm/drm_gem.h>
+
+#include "pvg_kosm.h"
+
+/* ------------------------------------------------------------------------ */
+/* Lifetimes. */
+
+void kosm_ctx_free(struct kref *ref)
+{
+	struct pvg_kosm_ctx *ctx = container_of(ref, struct pvg_kosm_ctx, ref);
+	struct pvg_kosm *kosm = ctx->kosm;
+
+	dma_free_pages(&kosm->pvg->pdev->dev, ctx->size, ctx->pages, ctx->dma,
+		       DMA_BIDIRECTIONAL);
+	mutex_lock(&kosm->lock);
+	clear_bit(ctx->index, kosm->used);
+	mutex_unlock(&kosm->lock);
+	kfree(ctx);
+}
+
+void kosm_region_free(struct kref *ref)
+{
+	struct pvg_kosm_region *region = container_of(ref, struct pvg_kosm_region, ref);
+	struct pvg_kosm_ctx *ctx = region->ctx;
+	struct pvg_kosm *kosm = ctx->kosm;
+
+	if (region->obj) {
+		drm_gem_object_put(region->obj);
+	} else {
+		dma_free_pages(&kosm->pvg->pdev->dev, region->size, region->pages,
+			       region->dma, DMA_BIDIRECTIONAL);
+		kosm_count(kosm, &kosm->counts.region_bytes, -region->size);
+	}
+	kfree(region);
+	kref_put(&ctx->ref, kosm_ctx_free);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Contexts. */
+
+static struct pvg_kosm *kosm_of(struct drm_device *drm)
+{
+	struct pvg_kosm *kosm = to_pvg(drm)->kosm;
+
+	return kosm && !kosm_helper_gone(kosm) ? kosm : NULL;
+}
+
+int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_pvg_bypass_open *args = data;
+	struct pvg_file *priv = file->driver_priv;
+	struct pvg_kosm *kosm = kosm_of(drm);
+	struct kosm_k_ctx_open record = {};
+	struct pvg_kosm_ctx *ctx;
+	struct kosm_ctx_header *hdr;
+	u32 off, queues, ring, values, events, compl, minor;
+	unsigned long flags;
+	int index, ret;
+
+	if (!kosm)
+		return -ENODEV;
+	if (args->flags)
+		return -EINVAL;
+	if (args->version >> 16 != KOSM_VERSION_MAJOR)
+		return -EPROTO;
+	queues = args->queues ?: 1;
+	ring = args->ring_size ?: SZ_64K;
+	values = args->values_count ?: KOSM_VALUES_DEFAULT;
+	events = args->events_count ?: 4096;
+	compl = args->compl_count ?: 1024;
+	if (queues > KOSM_MAX_QUEUES || !is_power_of_2(ring) || ring < SZ_4K || ring > SZ_4M ||
+	    !values || values > SZ_1M || events <= KOSM_GATES || events > SZ_1M ||
+	    !is_power_of_2(compl) || compl > SZ_64K)
+		return -EINVAL;
+	minor = min(args->version & 0xffff, kosm->helper_version & 0xffff);
+	minor = min(minor, KOSM_VERSION_MINOR);
+
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+	kref_init(&ctx->ref);
+	ctx->kosm = kosm;
+	mutex_init(&ctx->lock);
+	init_waitqueue_head(&ctx->wq);
+	spin_lock_init(&ctx->wait_lock);
+	INIT_LIST_HEAD(&ctx->fences);
+	INIT_LIST_HEAD(&ctx->reap.link);
+	ctx->reap.kind = KOSM_REAP_CONTEXT;
+	INIT_LIST_HEAD(&ctx->gates);
+	ctx->queues = queues;
+	ctx->events_count = events;
+
+	/* The block: header, completions, regions, events, values, then the ring. */
+	off = sizeof(struct kosm_ctx_header);
+	hdr = NULL;
+	{
+		u32 compl_off = ALIGN(off, KOSM_LINE);
+		u32 regions_off = ALIGN(compl_off + compl * (u32)sizeof(struct kosm_completion), KOSM_LINE);
+		u32 events_off = ALIGN(regions_off + KOSM_REGIONS * (u32)sizeof(struct kosm_region_slot), KOSM_LINE);
+		u32 values_off = ALIGN(events_off + events * 8, KOSM_LINE);
+		u32 ring_off = ALIGN(values_off + values * (u32)sizeof(struct kosm_value_slot), KOSM_HOST_PAGE);
+
+		ctx->size = ALIGN(ring_off + ring, KOSM_HOST_PAGE);
+		ctx->pages = dma_alloc_pages(&kosm->pvg->pdev->dev, ctx->size, &ctx->dma,
+					     DMA_BIDIRECTIONAL, GFP_KERNEL | __GFP_NOWARN);
+		if (!ctx->pages) {
+			kfree(ctx);
+			return -ENOMEM;
+		}
+		if (page_to_phys(ctx->pages) & (KOSM_HOST_PAGE - 1)) {
+			ret = -ENOMEM;
+			goto err_pages;
+		}
+		hdr = page_address(ctx->pages);
+		hdr->ring_offset = ring_off;
+		hdr->ring_size = ring;
+		hdr->compl_offset = compl_off;
+		hdr->compl_count = compl;
+		hdr->values_offset = values_off;
+		hdr->values_count = values;
+		hdr->events_offset = events_off;
+		hdr->events_count = events;
+		hdr->regions_offset = regions_off;
+		hdr->regions_count = KOSM_REGIONS;
+		hdr->block_size = ctx->size;
+		hdr->queues = queues;
+		ctx->events_offset = events_off;
+	}
+	ctx->hdr = hdr;
+
+	mutex_lock(&priv->lock);
+	if (priv->kosm) {
+		ret = -EBUSY;
+		goto err_unlock;
+	}
+	mutex_lock(&kosm->lock);
+	index = find_first_zero_bit(kosm->used, KOSM_MAX_CONTEXTS);
+	if (index >= KOSM_MAX_CONTEXTS) {
+		mutex_unlock(&kosm->lock);
+		ret = -EMFILE;
+		goto err_unlock;
+	}
+	set_bit(index, kosm->used);
+	mutex_unlock(&kosm->lock);
+	ctx->index = index;
+	ctx->kctx = &kosm->kb->ctx[index];
+	ctx->fence_context = dma_fence_context_alloc(KOSM_MAX_QUEUES);
+	mutex_lock(&kosm->lock);
+	ctx->open_serial = ++kosm->open_serial ?: ++kosm->open_serial;
+	mutex_unlock(&kosm->lock);
+	hdr->ctx_index = index;
+	hdr->version = (KOSM_VERSION_MAJOR << 16) | minor;
+	hdr->state = KOSM_STATE_OK;
+	/* The line the helper writes for this index starts clean. */
+	memset(ctx->kctx, 0, sizeof(*ctx->kctx));
+	WRITE_ONCE(kosm->kb->ctx_wait[index], 0);
+	smp_store_release(&hdr->magic, KOSM_MAGIC);
+
+	spin_lock_irqsave(&kosm->ctx_lock, flags);
+	kosm->ctx[index] = ctx;
+	spin_unlock_irqrestore(&kosm->ctx_lock, flags);
+
+	record.hdr = KOSM_HDR(KOSM_OP_K_CTX_OPEN, KOSM_WORDS(record), index);
+	record.version = hdr->version;
+	record.gpa = kosm_u64_make(page_to_phys(ctx->pages));
+	record.size = ctx->size;
+	record.pid = task_tgid_nr(current);
+	record.open_serial = ctx->open_serial;
+	record.queues = queues;
+	record.ring_offset = hdr->ring_offset;
+	record.ring_size = hdr->ring_size;
+	record.compl_offset = hdr->compl_offset;
+	record.compl_count = hdr->compl_count;
+	record.values_offset = hdr->values_offset;
+	record.values_count = hdr->values_count;
+	record.events_offset = hdr->events_offset;
+	record.events_count = hdr->events_count;
+	record.regions_offset = hdr->regions_offset;
+	record.regions_count = hdr->regions_count;
+	record.kind = KOSM_REGION_GUEST;
+	ret = kosm_kring_put(kosm, &record, sizeof(record), NULL);
+	if (ret) {
+		spin_lock_irqsave(&kosm->ctx_lock, flags);
+		kosm->ctx[index] = NULL;
+		spin_unlock_irqrestore(&kosm->ctx_lock, flags);
+		mutex_unlock(&priv->lock);
+		/* The helper may have the record: the block is not given back. */
+		return ret;
+	}
+	priv->kosm = ctx;
+	mutex_unlock(&priv->lock);
+
+	args->version = hdr->version;
+	args->queues = queues;
+	args->ring_size = ring;
+	args->values_count = values;
+	args->events_count = events;
+	args->compl_count = compl;
+	args->regions_count = KOSM_REGIONS;
+	args->ctx_index = index;
+	args->block_size = ctx->size;
+	args->block_offset = KOSM_MMAP_CONTEXT;
+	args->device_offset = KOSM_MMAP_DEVICE;
+	args->device_size = KOSM_HOST_PAGE;
+	args->doorbell_offset = KOSM_MMAP_DOORBELL;
+	return 0;
+
+err_unlock:
+	mutex_unlock(&priv->lock);
+err_pages:
+	dma_free_pages(&kosm->pvg->pdev->dev, ctx->size, ctx->pages, ctx->dma, DMA_BIDIRECTIONAL);
+	kfree(ctx);
+	return ret;
+}
+
+/* Writes K_REGION_FREE and hands the helper's hold to the reaper. */
+static void kosm_region_let_go(struct pvg_kosm_ctx *ctx, struct pvg_kosm_region *region)
+{
+	struct kosm_k_region_free record = {
+		.hdr = KOSM_HDR(KOSM_OP_K_REGION_FREE, KOSM_WORDS(record), ctx->index),
+		.region = region->id,
+		.serial = region->serial,
+	};
+
+	unsigned long flags;
+
+	lockdep_assert_held(&ctx->lock);
+	ctx->regions[region->id] = NULL;
+	record.free_seq = ctx->frees + 1;
+	if (kosm_kring_put(ctx->kosm, &record, sizeof(record), NULL) && !kosm_helper_gone(ctx->kosm)) {
+		/* The helper may still use it, and was not told: kept for good. */
+		dev_warn_ratelimited(&ctx->kosm->pvg->pdev->dev,
+				     "kosm: region %u of context %u not freed: the kernel ring is stuck\n",
+				     region->id, ctx->index);
+		return;			/* the table's reference stays, for good */
+	}
+	region->free_seq = ++ctx->frees;
+	spin_lock_irqsave(&ctx->wait_lock, flags);
+	ctx->reaping++;
+	kosm_ctx_wait_bits(ctx);
+	spin_unlock_irqrestore(&ctx->wait_lock, flags);
+	kref_get(&region->ref);					/* the helper's */
+	kosm_reap_add(ctx->kosm, &region->reap);
+	kref_put(&region->ref, kosm_region_free);		/* the table's */
+}
+
+void pvg_kosm_file_close(struct drm_file *file)
+{
+	struct pvg_file *priv = file->driver_priv;
+	struct pvg_kosm_ctx *ctx = priv->kosm;
+	struct pvg_kosm *kosm;
+	struct kosm_k_ctx_close record;
+	unsigned long flags;
+	unsigned int i;
+
+	if (!ctx)
+		return;
+	kosm = ctx->kosm;
+	priv->kosm = NULL;
+	spin_lock_irqsave(&kosm->ctx_lock, flags);
+	kosm->ctx[ctx->index] = NULL;
+	spin_unlock_irqrestore(&kosm->ctx_lock, flags);
+	kosm_ctx_wake(ctx, -ECANCELED);
+
+	mutex_lock(&ctx->lock);
+	ctx->closed = true;
+	kosm_ctx_drop_gates(ctx);
+	for (i = 1; i < KOSM_REGIONS; i++)
+		if (ctx->regions[i])
+			kosm_region_let_go(ctx, ctx->regions[i]);
+	mutex_unlock(&ctx->lock);
+	WRITE_ONCE(ctx->hdr->state, KOSM_STATE_CLOSED);
+	WRITE_ONCE(kosm->kb->ctx_wait[ctx->index], KOSM_WAIT_CLOSE);
+
+	record.hdr = KOSM_HDR(KOSM_OP_K_CTX_CLOSE, KOSM_WORDS(record), ctx->index);
+	record.open_serial = ctx->open_serial;
+	if (!kosm_kring_put(kosm, &record, sizeof(record), NULL) || kosm_helper_gone(kosm)) {
+		kref_get(&ctx->ref);			/* the helper's hold */
+		kosm_reap_add(kosm, &ctx->reap);
+	} else {
+		kref_get(&ctx->ref);			/* never told: the helper's for good */
+	}
+	kref_put(&ctx->ref, kosm_ctx_free);		/* the file's */
+}
+
+/* ------------------------------------------------------------------------ */
+/* Regions. */
+
+/*
+ * A SURFACE region: a pvg surface buffer of this file, mapped to the mapper
+ * now (not at its first show), announced by mapping id. The region holds the
+ * buffer, and with it the mapping, until the helper has let go of it.
+ */
+static int kosm_surface_region(struct drm_device *drm, struct pvg_kosm_ctx *ctx,
+			      struct drm_pvg_bypass_region *args, struct drm_file *file)
+{
+	struct pvg_kosm *kosm = ctx->kosm;
+	struct kosm_k_region_new record = {};
+	struct pvg_kosm_region *region;
+	struct pvg_surface *surface;
+	struct drm_gem_object *obj;
+	int idx, ret;
+	u32 id;
+
+	if (args->size || args->pad || (args->flags & ~KOSM_REGION_IMPORTED))
+		return -EINVAL;
+	obj = drm_gem_object_lookup(file, args->handle);
+	if (!obj)
+		return -ENOENT;
+	surface = pvg_gem_surface(obj);
+	if (!surface) {
+		ret = -EINVAL;
+		goto err_put;
+	}
+	if (!drm_dev_enter(drm, &idx)) {
+		ret = -ENODEV;
+		goto err_put;
+	}
+	ret = pvg_surface_map(kosm->pvg, surface);
+	drm_dev_exit(idx);
+	if (ret)
+		goto err_put;
+
+	region = kzalloc(sizeof(*region), GFP_KERNEL);
+	if (!region) {
+		ret = -ENOMEM;
+		goto err_put;
+	}
+	kref_init(&region->ref);
+	INIT_LIST_HEAD(&region->reap.link);
+	region->reap.kind = KOSM_REAP_REGION;
+	region->obj = obj;
+	region->size = surface->bytes;
+	region->flags = args->flags;
+
+	mutex_lock(&ctx->lock);
+	for (id = 1; id < KOSM_REGIONS && ctx->regions[id]; id++)
+		;
+	if (ctx->closed || id >= KOSM_REGIONS) {
+		mutex_unlock(&ctx->lock);
+		kfree(region);
+		ret = ctx->closed ? -ENODEV : -ENOSPC;
+		goto err_put;
+	}
+	mutex_lock(&kosm->lock);
+	region->serial = ++kosm->serial ?: ++kosm->serial;
+	mutex_unlock(&kosm->lock);
+	region->id = id;
+	region->ctx = ctx;
+	kref_get(&ctx->ref);
+
+	record.hdr = KOSM_HDR(KOSM_OP_K_REGION_NEW, KOSM_WORDS(record), ctx->index);
+	record.region = id;
+	record.serial = region->serial;
+	record.kind = KOSM_REGION_SURFACE;
+	record.flags = region->flags;
+	record.size = surface->bytes;
+	record.mapping_id = surface->id;
+	record.width = surface->width;
+	record.height = surface->height;
+	record.pitch = surface->pitch;
+	record.format = KOSM_SURFACE_FORMAT;
+	ret = kosm_kring_put(kosm, &record, sizeof(record), NULL);
+	if (ret) {
+		mutex_unlock(&ctx->lock);
+		/* Whether the helper has it is not known: the buffer stays held. */
+		return ret;
+	}
+	ctx->regions[id] = region;
+	mutex_unlock(&ctx->lock);
+	kosm_count(kosm, &kosm->counts.regions, 1);
+	args->region = id;
+	args->serial = region->serial;
+	args->size = surface->bytes;
+	args->mmap_offset = 0;
+	return 0;
+
+err_put:
+	drm_gem_object_put(obj);
+	return ret;
+}
+
+int pvg_kosm_region_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_pvg_bypass_region *args = data;
+	struct pvg_kosm_ctx *ctx = kosm_file_ctx(file);
+	struct pvg_kosm *kosm = kosm_of(drm);
+	struct kosm_k_region_new record = {};
+	struct pvg_kosm_region *region;
+	u32 id;
+	int ret;
+
+	if (!kosm || !ctx)
+		return -ENODEV;
+	/* A SURFACE region comes with size 0 (the buffer's bytes go out). */
+	if (args->kind == KOSM_REGION_SURFACE)
+		return kosm_surface_region(drm, ctx, args, file);
+	if (!args->size || args->size % KOSM_HOST_PAGE || args->size > KOSM_REGION_MOST)
+		return -EINVAL;
+	if (args->kind != KOSM_REGION_GUEST || args->handle || args->pad)
+		return -EINVAL;
+	if (args->flags & ~(KOSM_REGION_WRITE_COMBINED | KOSM_REGION_STREAMS))
+		return -EINVAL;
+
+	region = kzalloc(sizeof(*region), GFP_KERNEL);
+	if (!region)
+		return -ENOMEM;
+	kref_init(&region->ref);
+	INIT_LIST_HEAD(&region->reap.link);
+	region->reap.kind = KOSM_REAP_REGION;
+	region->size = args->size;
+	region->flags = args->flags;
+	region->pages = dma_alloc_pages(&kosm->pvg->pdev->dev, region->size, &region->dma,
+					DMA_BIDIRECTIONAL, GFP_KERNEL | __GFP_NOWARN);
+	if (!region->pages || (page_to_phys(region->pages) & (KOSM_HOST_PAGE - 1))) {
+		if (region->pages)
+			dma_free_pages(&kosm->pvg->pdev->dev, region->size, region->pages,
+				       region->dma, DMA_BIDIRECTIONAL);
+		kfree(region);
+		kosm_count(kosm, &kosm->counts.region_fails, 1);
+		return -ENOMEM;
+	}
+
+	mutex_lock(&ctx->lock);
+	for (id = 1; id < KOSM_REGIONS && ctx->regions[id]; id++)
+		;
+	if (ctx->closed || id >= KOSM_REGIONS) {
+		mutex_unlock(&ctx->lock);
+		ret = ctx->closed ? -ENODEV : -ENOSPC;
+		goto err;
+	}
+	mutex_lock(&kosm->lock);
+	region->serial = ++kosm->serial ?: ++kosm->serial;
+	mutex_unlock(&kosm->lock);
+	region->id = id;
+	region->ctx = ctx;
+	kref_get(&ctx->ref);
+
+	record.hdr = KOSM_HDR(KOSM_OP_K_REGION_NEW, KOSM_WORDS(record), ctx->index);
+	record.region = id;
+	record.serial = region->serial;
+	record.kind = KOSM_REGION_GUEST;
+	record.flags = region->flags;
+	record.size = region->size;
+	record.where = kosm_u64_make(page_to_phys(region->pages));
+	ret = kosm_kring_put(kosm, &record, sizeof(record), NULL);
+	if (ret) {
+		mutex_unlock(&ctx->lock);
+		/* Whether the helper has it is not known: the pages stay. */
+		return ret;
+	}
+	ctx->regions[id] = region;
+	mutex_unlock(&ctx->lock);
+
+	kosm_count(kosm, &kosm->counts.regions, 1);
+	kosm_count(kosm, &kosm->counts.region_bytes, region->size);
+	args->region = id;
+	args->serial = region->serial;
+	args->mmap_offset = KOSM_MMAP_REGION(id);
+	return 0;
+
+err:
+	dma_free_pages(&kosm->pvg->pdev->dev, region->size, region->pages, region->dma,
+		       DMA_BIDIRECTIONAL);
+	kfree(region);
+	return ret;
+}
+
+int pvg_kosm_region_free_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_pvg_bypass_region_free *args = data;
+	struct pvg_kosm_ctx *ctx = kosm_file_ctx(file);
+	struct pvg_kosm_region *region;
+
+	if (!ctx)
+		return -ENODEV;
+	if (!args->region || args->region >= KOSM_REGIONS)
+		return -EINVAL;
+	mutex_lock(&ctx->lock);
+	region = ctx->regions[args->region];
+	if (!region || region->serial != args->serial) {
+		mutex_unlock(&ctx->lock);
+		return -ENOENT;
+	}
+	kosm_region_let_go(ctx, region);
+	mutex_unlock(&ctx->lock);
+	return 0;
+}
+
+/* ------------------------------------------------------------------------ */
+/* mmap. */
+
+static void kosm_ctx_vm_open(struct vm_area_struct *vma)
+{
+	struct pvg_kosm_ctx *ctx = vma->vm_private_data;
+
+	kref_get(&ctx->ref);
+}
+
+static void kosm_ctx_vm_close(struct vm_area_struct *vma)
+{
+	struct pvg_kosm_ctx *ctx = vma->vm_private_data;
+
+	kref_put(&ctx->ref, kosm_ctx_free);
+}
+
+static const struct vm_operations_struct kosm_ctx_vm_ops = {
+	.open = kosm_ctx_vm_open,
+	.close = kosm_ctx_vm_close,
+};
+
+static void kosm_region_vm_open(struct vm_area_struct *vma)
+{
+	struct pvg_kosm_region *region = vma->vm_private_data;
+
+	kref_get(&region->ref);
+}
+
+static void kosm_region_vm_close(struct vm_area_struct *vma)
+{
+	struct pvg_kosm_region *region = vma->vm_private_data;
+
+	kref_put(&region->ref, kosm_region_free);
+}
+
+static const struct vm_operations_struct kosm_region_vm_ops = {
+	.open = kosm_region_vm_open,
+	.close = kosm_region_vm_close,
+};
+
+bool pvg_kosm_owns_mmap(struct vm_area_struct *vma)
+{
+	return vma->vm_pgoff >= KOSM_MMAP_BASE >> PAGE_SHIFT;
+}
+
+int pvg_kosm_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	struct drm_file *file = filp->private_data;
+	struct pvg_kosm *kosm = to_pvg(file->minor->dev)->kosm;
+	struct pvg_kosm_ctx *ctx = kosm_file_ctx(file);
+	u64 offset = (u64)vma->vm_pgoff << PAGE_SHIFT;
+	unsigned long bytes = vma->vm_end - vma->vm_start;
+	int ret;
+
+	if (!kosm)
+		return -ENODEV;
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY);
+	if (offset == KOSM_MMAP_DEVICE) {
+		if (bytes > KOSM_HOST_PAGE || (vma->vm_flags & VM_WRITE))
+			return -EINVAL;
+		vm_flags_clear(vma, VM_MAYWRITE);
+		return remap_pfn_range(vma, vma->vm_start, page_to_pfn(kosm->dev_pages), bytes,
+				       vma->vm_page_prot);
+	}
+	if (offset == KOSM_MMAP_DOORBELL) {
+		if (bytes != PAGE_SIZE)
+			return -EINVAL;
+		return io_remap_pfn_range(vma, vma->vm_start, kosm->doorbell_phys >> PAGE_SHIFT,
+					  PAGE_SIZE, pgprot_noncached(vma->vm_page_prot));
+	}
+	if (!ctx)
+		return -ENODEV;
+	if (offset == KOSM_MMAP_CONTEXT) {
+		if (bytes > ctx->size)
+			return -EINVAL;
+		ret = remap_pfn_range(vma, vma->vm_start, page_to_pfn(ctx->pages), bytes,
+				      vma->vm_page_prot);
+		if (ret)
+			return ret;
+		vma->vm_private_data = ctx;
+		vma->vm_ops = &kosm_ctx_vm_ops;
+		kref_get(&ctx->ref);
+		return 0;
+	}
+	if (!(offset & 0xffffffffULL) && offset >= KOSM_MMAP_REGION(1) &&
+	    offset < KOSM_MMAP_REGION(KOSM_REGIONS)) {
+		u32 id = (offset - KOSM_MMAP_BASE) >> 32;
+		struct pvg_kosm_region *region;
+		pgprot_t prot = vma->vm_page_prot;
+
+		mutex_lock(&ctx->lock);
+		region = ctx->regions[id];
+		if (!region || !region->pages || bytes > region->size) {
+			mutex_unlock(&ctx->lock);
+			return -EINVAL;
+		}
+		if (region->flags & KOSM_REGION_WRITE_COMBINED)
+			prot = pgprot_writecombine(prot);
+		ret = remap_pfn_range(vma, vma->vm_start, page_to_pfn(region->pages), bytes, prot);
+		if (!ret) {
+			vma->vm_private_data = region;
+			vma->vm_ops = &kosm_region_vm_ops;
+			kref_get(&region->ref);
+		}
+		mutex_unlock(&ctx->lock);
+		return ret;
+	}
+	return -EINVAL;
+}

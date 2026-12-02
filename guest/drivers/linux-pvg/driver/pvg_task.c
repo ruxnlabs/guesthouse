@@ -1290,7 +1290,7 @@ static void pvg_submit_counts_refused(struct drm_file *file, u32 resources, u32 
  * resumes, and comes back as -EIO: the refusal is found by its place, so it
  * is this command's.
  */
-static int pvg_submit_ioctl(struct drm_device *drm, void *data,
+int pvg_submit_ioctl(struct drm_device *drm, void *data,
 			    struct drm_file *file)
 {
 	struct pvg_device *pvg = to_pvg(drm);
@@ -1631,7 +1631,7 @@ static int pvg_submit_wait_ins(struct pvg_submit *submit, unsigned long deadline
  * submit that is held back, the submit is held back: it has its number and
  * its fence, and goes into the ring later, by pvg_task_send_held().
  */
-static int pvg_queue_ioctl(struct drm_device *drm, void *data,
+int pvg_queue_ioctl(struct drm_device *drm, void *data,
 			   struct drm_file *file)
 {
 	struct pvg_device *pvg = to_pvg(drm);
@@ -1883,7 +1883,7 @@ static bool pvg_submit_due(struct pvg_device *pvg, struct pvg_child *child,
 }
 
 /* Version 2: waits for a queued submit of the file, by its number. */
-static int pvg_wait_ioctl(struct drm_device *drm, void *data,
+int pvg_wait_ioctl(struct drm_device *drm, void *data,
 			  struct drm_file *file)
 {
 	struct drm_pvg_wait *args = data;
@@ -1979,7 +1979,7 @@ static int pvg_wait_ioctl(struct drm_device *drm, void *data,
 }
 
 /* Has the host write textures back into the memory they name. */
-static int pvg_sync_ioctl(struct drm_device *drm, void *data,
+int pvg_sync_ioctl(struct drm_device *drm, void *data,
 			  struct drm_file *file)
 {
 	struct drm_pvg_sync *args = data;
@@ -2028,8 +2028,8 @@ unlock:
 	return ret;
 }
 
-static int pvg_get_param_ioctl(struct drm_device *drm, void *data,
-			       struct drm_file *file)
+int pvg_get_param_ioctl(struct drm_device *drm, void *data,
+			struct drm_file *file)
 {
 	struct pvg_device *pvg = to_pvg(drm);
 	struct drm_pvg_get_param *args = data;
@@ -2150,6 +2150,7 @@ void pvg_file_postclose(struct drm_device *drm, struct drm_file *file)
 {
 	struct pvg_file *priv = file->driver_priv;
 
+	pvg_kosm_file_close(file);
 	if (priv->task) {
 		/* A file that did not come to its end through the release above. */
 		pvg_file_release(file);
@@ -2159,19 +2160,6 @@ void pvg_file_postclose(struct drm_device *drm, struct drm_file *file)
 	kfree(priv);
 	file->driver_priv = NULL;
 }
-
-const struct drm_ioctl_desc pvg_ioctls[PVG_IOCTL_COUNT] = {
-	DRM_IOCTL_DEF_DRV(PVG_GET_PARAM, pvg_get_param_ioctl, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(PVG_BO_CREATE, pvg_bo_create_ioctl, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(PVG_OBJECT_CREATE, pvg_object_create_ioctl, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(PVG_OBJECT_DESTROY, pvg_object_destroy_ioctl, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(PVG_OBJECT_PLACEMENT, pvg_object_placement_ioctl, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(PVG_SUBMIT, pvg_submit_ioctl, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(PVG_SYNC, pvg_sync_ioctl, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(PVG_QUEUE, pvg_queue_ioctl, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(PVG_WAIT, pvg_wait_ioctl, DRM_RENDER_ALLOW),
-	DRM_IOCTL_DEF_DRV(PVG_BO_INFO, pvg_bo_info_ioctl, DRM_RENDER_ALLOW),
-};
 
 /* debugfs' info: what is fixed for a task. */
 void pvg_tasks_info(struct seq_file *m, struct pvg_device *pvg)
