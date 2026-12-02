@@ -48,6 +48,30 @@ pub struct VideoRecordFlags {
     pub decoder: u8,
     /// The same for encoders, from `FIRST_ENGINE_IN_ENCODER_FLAGS`.
     pub encoder: u8,
+    /// Whether a card's record keeps only the decoders and encoders that card lists. A generation's
+    /// bytes are those of the chip they were taken from, and a smaller chip of the same generation
+    /// can have fewer engines. Blackwell's and Ampere's stay as they have run.
+    pub only_listed: bool,
+}
+
+impl VideoRecordFlags {
+    /// The decoder and encoder bytes for a card that lists these RM engines.
+    pub fn bytes(&self, engines: &[u32]) -> (u8, u8) {
+        if !self.only_listed {
+            return (self.decoder, self.encoder);
+        }
+        let listed = |first: u32| {
+            engines
+                .iter()
+                .filter_map(|engine| engine.checked_sub(first))
+                .filter(|bit| *bit < 8)
+                .fold(0, |bits, bit| bits | 1 << bit)
+        };
+        (
+            self.decoder & listed(FIRST_ENGINE_IN_DECODER_FLAGS),
+            self.encoder & listed(FIRST_ENGINE_IN_ENCODER_FLAGS),
+        )
+    }
 }
 
 /// The decoder and encoder bytes are the third and fourth of a mask of the RM's engine numbers, so
@@ -166,6 +190,7 @@ pub const BLACKWELL: Generation = Generation {
         caps: BLACKWELL_VIDEO_CAPS,
         decoder: BLACKWELL_DECODER_FLAGS,
         encoder: BLACKWELL_ENCODER_FLAGS,
+        only_listed: false,
     },
     depth_kinds: DepthKinds::AsStated,
     page_kinds: PageKinds::NotCarried,
@@ -229,7 +254,8 @@ const TURING_NODES: EngineNodes = EngineNodes {
     video_runs: false,
     vulkan_video_runs: false,
 };
-const NO_VIDEO_FLAGS: VideoRecordFlags = VideoRecordFlags { caps: [0; 4], decoder: 0, encoder: 0 };
+const NO_VIDEO_FLAGS: VideoRecordFlags =
+    VideoRecordFlags { caps: [0; 4], decoder: 0, encoder: 0, only_listed: false };
 
 // The first three words have a bit for each class as well, and Ampere's have the bits of the classes
 // the guest's video runtimes use: its copy, decoder, compute and encoder classes. They aren't from
@@ -274,7 +300,8 @@ const AMPERE_ENCODER_FLAGS: u8 = 1 << (AMPERE_RM_ENCODER - FIRST_ENGINE_IN_ENCOD
 /// as Ada keeps Ampere's copy class and its bit is the same: the others haven't been taken out one
 /// at a time.
 const ADA_VIDEO_CAPS: [u32; 4] = [0x1020_0020, 0x2180_0000, 0x2080_2080, 0];
-/// The RM's numbers for an AD103's one decoder and two encoders. Its record flags all three.
+/// The RM's numbers for an AD103's one decoder and two encoders. Its record flags all three; a card
+/// that lists fewer has only those it lists flagged (`only_listed`).
 const ADA_RM_DECODER: u32 = 0x13;
 const ADA_RM_ENCODERS: [u32; 2] = [0x1B, 0x1C];
 const ADA_DECODER_FLAGS: u8 = 1 << (ADA_RM_DECODER - FIRST_ENGINE_IN_DECODER_FLAGS);
@@ -313,6 +340,7 @@ pub const ADA: Generation = Generation {
         caps: ADA_VIDEO_CAPS,
         decoder: ADA_DECODER_FLAGS,
         encoder: ADA_ENCODER_FLAGS,
+        only_listed: true,
     },
     depth_kinds: DepthKinds::Always,
     page_kinds: PageKinds::InEntries,
@@ -353,6 +381,7 @@ pub const AMPERE: Generation = Generation {
         caps: AMPERE_VIDEO_CAPS,
         decoder: AMPERE_DECODER_FLAGS,
         encoder: AMPERE_ENCODER_FLAGS,
+        only_listed: false,
     },
     depth_kinds: DepthKinds::Always,
     page_kinds: PageKinds::InEntries,

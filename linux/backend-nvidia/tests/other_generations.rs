@@ -445,6 +445,19 @@ fn adas_record_has_the_video_words_and_engines_a_4080_has_on_windows() {
     assert_eq!(record[LAYOUT.encoder_flags], 0x18);
 }
 
+/// A smaller Ada chip, with one encoder, has only that encoder flagged: the two-encoder byte would offer
+/// the guest an engine the card doesn't have. The video words are the generation's.
+#[test]
+fn an_ada_card_with_one_encoder_has_only_it_flagged() {
+    let one_encoder: Vec<u32> =
+        FAKE_ADA.engines.iter().copied().filter(|&e| e != RM_SECOND_ENCODER).collect();
+    let card = FakeCard { engines: one_encoder.leak(), ..FAKE_ADA };
+    let record = record(&started(&card));
+    assert_eq!(record[LAYOUT.decoder_flags], 0x08);
+    assert_eq!(record[LAYOUT.encoder_flags], 0x08);
+    assert_eq!(word(&record, LAYOUT.video_caps), ADA.video_record_flags.caps[0]);
+}
+
 /// Ampere's words name Ampere's decoder, encoder and compute classes, which an Ada card doesn't have,
 /// and its copy class, which it does.
 #[test]
