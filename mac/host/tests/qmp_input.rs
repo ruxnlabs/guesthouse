@@ -104,8 +104,8 @@ fn scripted_input_reaches_qmp_and_held_keys_are_let_go_on_close() {
         // A 1080p picture in a 1000 x 1000 view: the picture runs from y 218.75 to 781.25.
         guesthouse_input_pointer(input, 500.0, 500.0, 1000.0, 1000.0, 1920.0, 1080.0);
         guesthouse_input_pointer(input, 500.0, 500.0, 1000.0, 1000.0, 1920.0, 1080.0); // no move
-        guesthouse_input_pointer(input, 10.0, 5.0, 1000.0, 1000.0, 1920.0, 1080.0); // in the bar
         guesthouse_input_button(input, 0, true);
+        guesthouse_input_pointer(input, 10.0, 5.0, 1000.0, 1000.0, 1920.0, 1080.0); // drag into the bar
         guesthouse_input_button(input, 0, false);
         guesthouse_input_button(input, 7, true); // no such button
         // Shift, A, A up, Shift up.
@@ -139,8 +139,8 @@ fn scripted_input_reaches_qmp_and_held_keys_are_let_go_on_close() {
         json!({ "execute": "qmp_capabilities" }),
         json!({ "execute": "query-mice" }),
         send(abs(16384, 16384)),
-        send(abs(328, 0)),
         send(json!([btn("left", true)])),
+        send(abs(328, 0)),
         send(json!([btn("left", false)])),
         send(json!([key("shift", true)])),
         send(json!([key("a", true)])),

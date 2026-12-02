@@ -150,22 +150,31 @@ impl Input {
         self.taken
     }
 
-    /// The pointer moved by (`dx`, `dy`) while the window has it, in the window's points, down
-    /// and right being positive. One point is one count of the mouse; the part of a count left
-    /// over is kept for the next move, so a slow hand still moves it.
-    pub fn motion(&mut self, dx: f64, dy: f64) -> Vec<Value> {
+    /// Accumulates relative motion (`dx`, `dy`) and returns whole integer counts when at least
+    /// one count has accumulated.
+    pub fn motion_delta(&mut self, dx: f64, dy: f64) -> Option<(i64, i64)> {
         if !self.taken || !dx.is_finite() || !dy.is_finite() {
-            return Vec::new();
+            return None;
         }
         self.motion_x = (self.motion_x + dx).clamp(-MOST_MOTION, MOST_MOTION);
         self.motion_y = (self.motion_y + dy).clamp(-MOST_MOTION, MOST_MOTION);
         let (x, y) = (self.motion_x.trunc(), self.motion_y.trunc());
         if x == 0.0 && y == 0.0 {
-            return Vec::new();
+            return None;
         }
         self.motion_x -= x;
         self.motion_y -= y;
-        vec![rel_event("x", x as i64), rel_event("y", y as i64)]
+        Some((x as i64, y as i64))
+    }
+
+    /// The pointer moved by (`dx`, `dy`) while the window has it, in the window's points, down
+    /// and right being positive. One point is one count of the mouse; the part of a count left
+    /// over is kept for the next move, so a slow hand still moves it.
+    pub fn motion(&mut self, dx: f64, dy: f64) -> Vec<Value> {
+        match self.motion_delta(dx, dy) {
+            Some((x, y)) => vec![rel_event("x", x), rel_event("y", y)],
+            None => Vec::new(),
+        }
     }
 
     pub fn button(&mut self, button: Button, down: bool) -> Vec<Value> {
@@ -249,6 +258,11 @@ impl Input {
 pub fn command(events: &[Value]) -> String {
     let command = json!({ "execute": "input-send-event", "arguments": { "events": events } });
     format!("{command}\r\n")
+}
+
+/// One QMP command line carrying a coalesced relative mouse motion (`dx`, `dy`).
+pub fn rel_command(dx: i64, dy: i64) -> String {
+    command(&[rel_event("x", dx), rel_event("y", dy)])
 }
 
 fn abs_event(axis: &str, value: u32) -> Value {

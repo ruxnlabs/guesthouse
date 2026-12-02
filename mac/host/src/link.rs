@@ -38,8 +38,11 @@ const QUERY_MICE: &str = "{\"execute\":\"query-mice\"}\r\n";
 /// How often QEMU is told again which pointer is first.
 const POINT_AGAIN: Duration = Duration::from_secs(1);
 
+#[derive(Debug, PartialEq, Eq)]
 enum Message {
     Command(String),
+    Pointer(String),
+    Motion(i64, i64),
     PointWith(Pointer),
     Close,
 }
@@ -99,6 +102,18 @@ impl Link {
         let _ = self.sender.send(Message::Command(command));
     }
 
+    /// Queues an absolute tablet position command, coalescing with any un-flushed pointer move.
+    pub fn send_pointer(&self, command: String) {
+        let _ = self.sender.send(Message::Pointer(command));
+    }
+
+    /// Queues a relative mouse motion delta, summing with any un-flushed relative motion.
+    pub fn send_motion(&self, dx: i64, dy: i64) {
+        if dx != 0 || dy != 0 {
+            let _ = self.sender.send(Message::Motion(dx, dy));
+        }
+    }
+
     /// Whether the QEMU on the socket has said its machine has a mouse beside the tablet. False
     /// while there is no QEMU, and for a machine started without one.
     pub fn has_mouse(&self) -> bool {
@@ -114,6 +129,78 @@ impl Link {
 impl Drop for Link {
     fn drop(&mut self) {
         let _ = self.sender.send(Message::Close);
+    }
+}
+
+/// Coalesces consecutive pointer moves and relative motions while preserving ordering around
+/// discrete commands (clicks, key presses, pointer switching).
+#[derive(Default)]
+struct Batcher {
+    pending_pointer: Option<String>,
+    pending_motion: (i64, i64),
+    out: String,
+    closed: bool,
+}
+
+impl Batcher {
+    fn flush_pending(&mut self) {
+        if let Some(pointer) = self.pending_pointer.take() {
+            self.out.push_str(&pointer);
+        }
+        if self.pending_motion != (0, 0) {
+            let (dx, dy) = std::mem::take(&mut self.pending_motion);
+            self.out.push_str(&crate::input::rel_command(dx, dy));
+        }
+    }
+
+    fn push(
+        &mut self,
+        message: Message,
+        pointer: &mut Pointer,
+        next_point: &mut Instant,
+        mice: Option<Mice>,
+    ) {
+        match message {
+            Message::Pointer(cmd) => {
+                if self.pending_motion != (0, 0) {
+                    let (dx, dy) = std::mem::take(&mut self.pending_motion);
+                    self.out.push_str(&crate::input::rel_command(dx, dy));
+                }
+                self.pending_pointer = Some(cmd);
+            }
+            Message::Motion(dx, dy) => {
+                if let Some(abs) = self.pending_pointer.take() {
+                    self.out.push_str(&abs);
+                }
+                self.pending_motion.0 = self.pending_motion.0.saturating_add(dx);
+                self.pending_motion.1 = self.pending_motion.1.saturating_add(dy);
+            }
+            Message::Command(text) => {
+                self.flush_pending();
+                self.out.push_str(&text);
+            }
+            Message::PointWith(wanted) => {
+                self.flush_pending();
+                *pointer = wanted;
+                if let Some(mice) = mice
+                    && mice.settable
+                {
+                    self.out.push_str(&mice.point_with(wanted));
+                    *next_point = Instant::now() + POINT_AGAIN;
+                } else {
+                    *next_point = Instant::now();
+                }
+            }
+            Message::Close => {
+                self.flush_pending();
+                self.closed = true;
+            }
+        }
+    }
+
+    fn finish(mut self) -> (String, bool) {
+        self.flush_pending();
+        (self.out, self.closed)
     }
 }
 
@@ -149,31 +236,42 @@ fn run(path: &Path, receiver: &Receiver<Message>, has_mouse: &AtomicBool) {
                         match message {
                             Message::Close => return,
                             Message::PointWith(wanted) => pointer = wanted,
-                            Message::Command(_) => {}
+                            Message::Command(_) | Message::Pointer(_) | Message::Motion(..) => {}
                         }
                     }
                 }
             }
         }
-        let mut command = None;
+        let current_mice = socket.as_ref().and_then(|(_, mice)| *mice);
+        let mut batcher = Batcher::default();
         match receiver.recv_timeout(RETRY.min(POINT_AGAIN)) {
-            Ok(Message::Command(text)) => command = Some(text),
-            Ok(Message::PointWith(wanted)) => {
-                pointer = wanted;
-                next_point = Instant::now();
+            Ok(first) => {
+                batcher.push(first, &mut pointer, &mut next_point, current_mice);
+                while !batcher.closed
+                    && let Ok(more) = receiver.try_recv()
+                {
+                    batcher.push(more, &mut pointer, &mut next_point, current_mice);
+                }
             }
-            Ok(Message::Close) | Err(RecvTimeoutError::Disconnected) => {
-                // The machine keeps running, and whoever points at it next finds the tablet first.
-                if let Some((stream, Some(mice))) = socket.as_mut()
+            Err(RecvTimeoutError::Disconnected) => batcher.closed = true,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let (batched, closed) = batcher.finish();
+        if closed {
+            // The machine keeps running, and whoever points at it next finds the tablet first.
+            if let Some((stream, mice)) = socket.as_mut() {
+                if !batched.is_empty() {
+                    let _ = stream.write_all(batched.as_bytes());
+                }
+                if let Some(mice) = mice
                     && mice.settable
                     && pointer != Pointer::default()
                 {
                     let _ = stream.write_all(mice.point_with(Pointer::default()).as_bytes());
                 }
-                hang_up(socket.take());
-                return;
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            hang_up(socket.take());
+            return;
         }
         let Some((stream, mice)) = socket.as_mut() else { continue };
         let mut lines = String::new();
@@ -184,7 +282,7 @@ fn run(path: &Path, receiver: &Receiver<Message>, has_mouse: &AtomicBool) {
             lines += &mice.point_with(pointer);
             next_point = Instant::now() + POINT_AGAIN;
         }
-        lines += command.as_deref().unwrap_or_default();
+        lines += &batched;
         if !lines.is_empty()
             && let Err(error) = stream.write_all(lines.as_bytes())
         {
@@ -306,5 +404,64 @@ mod tests {
         assert_eq!(Mice::from_list(&tablet_only), None);
         assert_eq!(Mice::from_list(&json!({})), None);
         assert_eq!(Mice::from_list(&json!([{ "name": "QEMU HID Mouse" }, { "index": "3" }])), None);
+    }
+
+    #[test]
+    fn queued_pointer_moves_coalesce_and_flush_around_discrete_commands() {
+        let mut pointer = Pointer::default();
+        let mut next_point = Instant::now();
+        let mut batcher = Batcher::default();
+        batcher.push(Message::Pointer("pos1\r\n".into()), &mut pointer, &mut next_point, None);
+        batcher.push(Message::Pointer("pos2\r\n".into()), &mut pointer, &mut next_point, None);
+        batcher.push(Message::Command("click\r\n".into()), &mut pointer, &mut next_point, None);
+        batcher.push(Message::Pointer("pos3\r\n".into()), &mut pointer, &mut next_point, None);
+        batcher.push(Message::Pointer("pos4\r\n".into()), &mut pointer, &mut next_point, None);
+        let (out, closed) = batcher.finish();
+        assert!(!closed);
+        assert_eq!(out, "pos2\r\nclick\r\npos4\r\n");
+    }
+
+    #[test]
+    fn queued_relative_motions_sum_and_flush_before_clicks() {
+        let mut pointer = Pointer::Mouse;
+        let mut next_point = Instant::now();
+        let mut batcher = Batcher::default();
+        batcher.push(Message::Motion(3, -2), &mut pointer, &mut next_point, None);
+        batcher.push(Message::Motion(5, 7), &mut pointer, &mut next_point, None);
+        batcher.push(Message::Command("fire\r\n".into()), &mut pointer, &mut next_point, None);
+        batcher.push(Message::Motion(-1, 4), &mut pointer, &mut next_point, None);
+        let (out, closed) = batcher.finish();
+        assert!(!closed);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3);
+        let first: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["arguments"]["events"][0]["data"]["value"], 8);
+        assert_eq!(first["arguments"]["events"][1]["data"]["value"], 5);
+        assert_eq!(lines[1], "fire");
+        let last: Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(last["arguments"]["events"][0]["data"]["value"], -1);
+        assert_eq!(last["arguments"]["events"][1]["data"]["value"], 4);
+    }
+
+    #[test]
+    fn point_with_emits_mouse_set_after_prior_pointer_and_before_later_motion() {
+        let mice = Some(Mice { tablet: 3, mouse: 4, settable: true });
+        let mut pointer = Pointer::Tablet;
+        let mut next_point = Instant::now();
+        let mut batcher = Batcher::default();
+        batcher.push(Message::Pointer("abs\r\n".into()), &mut pointer, &mut next_point, mice);
+        batcher.push(Message::PointWith(Pointer::Mouse), &mut pointer, &mut next_point, mice);
+        batcher.push(Message::Motion(2, -1), &mut pointer, &mut next_point, mice);
+        let (out, closed) = batcher.finish();
+        assert!(!closed);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "abs");
+        let switch: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(switch["execute"], "human-monitor-command");
+        assert_eq!(switch["arguments"]["command-line"], "mouse_set 4");
+        let rel: Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(rel["arguments"]["events"][0]["data"]["value"], 2);
+        assert_eq!(rel["arguments"]["events"][1]["data"]["value"], -1);
     }
 }

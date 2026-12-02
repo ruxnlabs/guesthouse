@@ -167,8 +167,13 @@ pub unsafe extern "C" fn guesthouse_input_pointer(
     picture_height: f64,
 ) {
     let fit = Fit { view_width, view_height, picture_width, picture_height };
-    // SAFETY: passed on from the caller.
-    unsafe { with_input(handle, |input| input.pointer(fit, x, y)) }
+    // SAFETY: as the caller promises.
+    if let Some(handle) = unsafe { handle.as_mut() } {
+        let events = handle.input.pointer(fit, x, y);
+        if !events.is_empty() {
+            handle.link.send_pointer(input::command(&events));
+        }
+    }
 }
 
 /// Button `number` (0 left, 1 right, 2 middle) went down or up. Others are ignored.
@@ -274,7 +279,11 @@ pub unsafe extern "C" fn guesthouse_input_take_pointer(handle: *mut GuesthouseIn
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn guesthouse_input_motion(handle: *mut GuesthouseInput, dx: f64, dy: f64) {
     // SAFETY: as the caller promises.
-    unsafe { with_input(handle, |input| input.motion(dx, dy)) }
+    if let Some(handle) = unsafe { handle.as_mut() }
+        && let Some((x, y)) = handle.input.motion_delta(dx, dy)
+    {
+        handle.link.send_motion(x, y);
+    }
 }
 
 /// Lets go of everything held and gives the pointer back, then closes the socket once that is
