@@ -260,13 +260,11 @@ pub(super) fn place_driver_files(task: &mut Task) -> Result<()> {
         }
     };
     // With the wrapper to put there, NVIDIA's copy would only replace it. Without it, or with it
-    // turned off, NVIDIA's goes in as before, so the guest has NVAPI either way.
-    let list =
-        if task.machine.nvapi_wrapper() && task.context.paths.guest_files().join(NVAPI_WRAPPER).is_file() {
-            without_nvapi(&list)
-        } else {
-            list
-        };
+    // turned off, NVIDIA's goes in as before, so the guest has NVAPI either way. A Windows on a drive
+    // of this PC keeps the one its own driver put there, which it needs when the PC starts it.
+    let wrapped =
+        task.machine.nvapi_wrapper() && task.context.paths.guest_files().join(NVAPI_WRAPPER).is_file();
+    let list = if wrapped || task.machine.system_drive.is_some() { without_nvapi(&list) } else { list };
     place_listed_files(task, &list, None)
 }
 
@@ -335,8 +333,14 @@ fn restore_nvidias_nvapi(task: &mut Task) -> Result<()> {
 }
 
 /// Puts the NVAPI wrapper in System32, unless the guest has this program's copy already or the user
-/// turned it off, when NVIDIA's goes back instead.
+/// turned it off, when NVIDIA's goes back instead. A Windows on a drive of this PC, with it off, is
+/// left as it is.
 pub(super) fn place_nvapi_wrapper(task: &mut Task) -> Result<()> {
+    if !task.machine.nvapi_wrapper() && task.machine.system_drive.is_some() {
+        // What is there is the PC's own driver's, with its copies moved aside, and stays so.
+        write_log(task.context, "nvapi wrapper off: the Windows on the drive keeps its own NVAPI")?;
+        return Ok(());
+    }
     if !task.machine.nvapi_wrapper() {
         return restore_nvidias_nvapi(task);
     }

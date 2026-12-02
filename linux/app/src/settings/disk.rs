@@ -137,6 +137,12 @@ impl Disk {
         // An Android machine's size is its data disk's, where its apps go.
         let disk = {
             let machine = self.0.shared.machine.borrow();
+            // A drive has no image to read, and is grown, if at all, by the Windows on it.
+            if let Some(drive) = &machine.system_drive {
+                let id = gtk::glib::markup_escape_text(&drive.id);
+                self.0.disk.set_subtitle(&format!("Starts from the drive {id} of this PC"));
+                return;
+            }
             if machine.android() { machine.android_data.clone() } else { machine.disk.clone() }
         };
         let this = self.clone();
@@ -156,7 +162,9 @@ impl Disk {
     fn show_size(&self) {
         let off = is_off(&self.0.status.borrow());
         // Android's data partition is sized when Android formats it, and isn't grown after.
-        self.0.grow.set_visible(!self.0.shared.machine.borrow().android());
+        let machine = self.0.shared.machine.borrow();
+        self.0.grow.set_visible(!machine.android() && machine.system_drive.is_none());
+        drop(machine);
         self.0.grow.set_sensitive(off && self.0.size.get().is_some());
         self.0.grow.set_tooltip_text((!off).then_some("It can only grow while the VM is off."));
         if let Some(size) = self.0.size.get() {

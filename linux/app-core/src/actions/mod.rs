@@ -592,6 +592,7 @@ fn resume(task: &mut Task) -> Result<()> {
 }
 
 pub fn grow(task: &mut Task, gib: u32) -> Result<()> {
+    task.machine.needs_disk_image("have its disk grown")?;
     if task.machine.android() {
         return Err(Failure::new(
             "Android sizes its data when it formats it, so an Android machine's disk can't grow.",
@@ -736,5 +737,7 @@ fn keep_ended_run(context: &Context, action: &str) {
 
 #[cfg(test)]
 mod agent_update_tests;
+#[cfg(test)]
+mod system_drive_tests;
 #[cfg(test)]
 pub(crate) mod tests;

@@ -16,6 +16,11 @@ use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod claims;
+
+pub use claims::{OtherMachines, drive_note, drive_problems, why_not_offered};
+pub(crate) use claims::{Role, claimant};
+
 /// Where QEMU finds the first drive open. The memory is at 12 and 13, the network at 10 and 11 and the
 /// unix sockets a jail's launcher opens from 20, so a drive's numbers are clear of all three.
 pub const FIRST_DRIVE_FD: RawFd = 40;
@@ -251,18 +256,18 @@ fn busy(id: &str) -> String {
     format!("The drive {id} is in use on this PC. Unmount it, or stop what else has it, and start again.")
 }
 
-fn not_a_drive(id: &str) -> String {
+pub(crate) fn not_a_drive(id: &str) -> String {
     format!("{id} is not a drive.")
 }
 
-fn is_a_partition(id: &str) -> String {
+pub(crate) fn is_a_partition(id: &str) -> String {
     format!(
         "{id} is a partition. Windows can't use one without its disk, and writes to it anyway, so only \
          whole disks can be given."
     )
 }
 
-fn node(context: &Context, drive: &Drive) -> PathBuf {
+pub(crate) fn node(context: &Context, drive: &Drive) -> PathBuf {
     context.drive_ids.join(&drive.id)
 }
 
@@ -273,7 +278,7 @@ pub fn can_open(context: &Context, drive: &Drive) -> bool {
 
 /// Whether the name leads to a partition. It's the device that says so, in sysfs, and not how the name
 /// is spelled.
-fn is_partition(context: &Context, drive: &Drive) -> bool {
+pub(crate) fn is_partition(context: &Context, drive: &Drive) -> bool {
     let Ok(real) = fs::canonicalize(node(context, drive)) else { return false };
     let Some(name) = real.file_name() else { return false };
     context.block_devices.join(name).join(PARTITION_FILE).exists()
@@ -282,6 +287,10 @@ fn is_partition(context: &Context, drive: &Drive) -> bool {
 pub fn add_drive(context: &Context, machine: &mut Machine, drive: Drive) -> Result<()> {
     if machine.android() {
         return Err(Failure::new("Android has no driver for the controller a drive goes on."));
+    }
+    let others = OtherMachines::read(context, machine);
+    if let Some((other, claim)) = claimant(&drive.id, Role::Beside, &others) {
+        return Err(Failure(claim.problem(other, &drive.id)));
     }
     machine.drives.push(drive);
     let saved = machine.save(context);
@@ -294,74 +303,6 @@ pub fn add_drive(context: &Context, machine: &mut Machine, drive: Drive) -> Resu
 pub fn remove_drive(context: &Context, machine: &mut Machine, id: &str) -> Result<()> {
     machine.drives.retain(|drive| drive.id != id);
     machine.save(context)
-}
-
-/// Why a drive can't be added to this machine, if it can't: the host has it, or this machine or
-/// another that is running has it.
-pub fn why_not_offered(drive: &HostDrive, machine: &Machine, others: &[Machine]) -> Option<String> {
-    let has_it = |theirs: &Drive| theirs.id == drive.id;
-    if machine.drives.iter().any(has_it) {
-        return Some("This machine has it already.".to_owned());
-    }
-    if let Some(other) = others.iter().find(|other| other.drives.iter().any(has_it)) {
-        return Some(format!("In use by {}, which is running.", other.name));
-    }
-    let reason = drive.in_use.as_deref()?;
-    let mut letters = reason.chars();
-    let first = letters.next()?.to_uppercase();
-    Some(format!("{first}{}.", letters.as_str()))
-}
-
-/// What to say beside a drive a machine has, if it can't be used now. The start check says the same
-/// at greater length.
-pub fn drive_note(
-    context: &Context,
-    drive: &Drive,
-    listed: &[HostDrive],
-    others: &[Machine],
-) -> Option<String> {
-    if !node(context, drive).exists() {
-        return Some("Not plugged in.".to_owned());
-    }
-    if is_partition(context, drive) {
-        return Some("A partition. Only whole disks can be given.".to_owned());
-    }
-    let Some(host) = listed.iter().find(|host| host.id == drive.id) else {
-        return Some(not_a_drive(&drive.id));
-    };
-    let nobody = Machine::new("", "", "", "");
-    why_not_offered(host, &nobody, others)
-}
-
-/// Why this machine's drives can't be given to it now. A machine is only judged by what is on the PC:
-/// whether the settings are possible is [`Machine::problems`].
-pub fn drive_problems(context: &Context, machine: &Machine, others: &[Machine]) -> Vec<String> {
-    if machine.drives.is_empty() {
-        return Vec::new();
-    }
-    let listed = host_drives(context);
-    let mut found = Vec::new();
-    for drive in &machine.drives {
-        let id = &drive.id;
-        let host = listed.iter().find(|host| host.id == *id);
-        let held_by = others.iter().find(|other| other.drives.iter().any(|theirs| theirs.id == *id));
-        if !node(context, drive).exists() {
-            found.push(missing(id));
-        } else if is_partition(context, drive) {
-            found.push(is_a_partition(id));
-        } else if let Some(other) = held_by {
-            found.push(format!("The drive {id} is in use by {}, which is running.", other.name));
-        } else if let Some(host) = host.filter(|host| host.in_use.is_some()) {
-            let reason = host.in_use.as_deref().unwrap_or_default();
-            found
-                .push(format!("The drive {id} is {reason}. Unmount it first, or remove it in the settings."));
-        } else if host.is_none() {
-            found.push(not_a_drive(id));
-        } else if !can_open(context, drive) {
-            found.push(cannot_open(id));
-        }
-    }
-    found
 }
 
 /// The machine's drives, opened by the app for QEMU. A jailed QEMU can't open one itself, and with the
@@ -422,7 +363,7 @@ fn open_drive(context: &Context, drive: &Drive) -> Result<OwnedFd> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testing::{Scratch, scratch_context};
     use std::io::Read;
@@ -432,14 +373,14 @@ mod tests {
 
     const SDA_SECTORS: u64 = 2_000_000;
 
-    fn fake_disk(scratch: &Scratch, name: &str, dev: &str, sectors: u64, model: &str) {
+    pub(crate) fn fake_disk(scratch: &Scratch, name: &str, dev: &str, sectors: u64, model: &str) {
         scratch.write(&format!("block/{name}/dev"), format!("{dev}\n"));
         scratch.write(&format!("block/{name}/size"), format!("{sectors}\n"));
         scratch.write(&format!("block/{name}/removable"), "0\n");
         scratch.write(&format!("block/{name}/device/model"), format!("{model}  \n"));
     }
 
-    fn fake_partition(scratch: &Scratch, disk: &str, name: &str, dev: &str, sectors: u64) {
+    pub(crate) fn fake_partition(scratch: &Scratch, disk: &str, name: &str, dev: &str, sectors: u64) {
         scratch.write(&format!("block/{disk}/{name}/partition"), "1\n");
         scratch.write(&format!("block/{name}/partition"), "1\n");
         scratch.write(&format!("block/{disk}/{name}/dev"), format!("{dev}\n"));
@@ -447,7 +388,7 @@ mod tests {
     }
 
     /// A name for a drive, as a link to a file that stands in for its node in `/dev`.
-    fn name_it(scratch: &Scratch, id: &str, kernel_name: &str) {
+    pub(crate) fn name_it(scratch: &Scratch, id: &str, kernel_name: &str) {
         let node = scratch.path(&format!("dev/{kernel_name}"));
         if !node.exists() {
             scratch.write(&format!("dev/{kernel_name}"), "");
@@ -457,7 +398,7 @@ mod tests {
     }
 
     /// A PC with one disk and two partitions, each with a name under by-id.
-    fn pc_with_a_disk(scratch: &Scratch) -> Context {
+    pub(crate) fn pc_with_a_disk(scratch: &Scratch) -> Context {
         fake_disk(scratch, "sda", "8:0", SDA_SECTORS, "Samsung SSD 860");
         fake_partition(scratch, "sda", "sda1", "8:1", 1_000);
         fake_partition(scratch, "sda", "sda2", "8:2", 1_999_000);
@@ -465,6 +406,11 @@ mod tests {
         name_it(scratch, "ata-Samsung_SSD_860_S3Z-part1", "sda1");
         name_it(scratch, "ata-Samsung_SSD_860_S3Z-part2", "sda2");
         scratch_context(scratch)
+    }
+
+    /// Other machines, all of them running.
+    pub(crate) fn running(machines: &[Machine]) -> OtherMachines {
+        OtherMachines { all: machines.to_vec(), running: machines.to_vec() }
     }
 
     fn drive_named<'a>(found: &'a [HostDrive], id: &str) -> &'a HostDrive {
@@ -630,14 +576,14 @@ mod tests {
         let scratch = Scratch::new();
         let context = pc_with_a_disk(&scratch);
         let machine = machine_with(&["ata-Samsung_SSD_860_S3Z"]);
-        assert_eq!(drive_problems(&context, &machine, &[]), Vec::<String>::new());
+        assert_eq!(drive_problems(&context, &machine, &OtherMachines::default()), Vec::<String>::new());
     }
 
     #[test]
     fn a_drive_that_is_gone_is_said_to_be_missing() {
         let scratch = Scratch::new();
         let context = pc_with_a_disk(&scratch);
-        let found = drive_problems(&context, &machine_with(&["ata-Gone_1"]), &[]);
+        let found = drive_problems(&context, &machine_with(&["ata-Gone_1"]), &OtherMachines::default());
         assert_eq!(found.len(), 1);
         assert!(found[0].starts_with("The drive ata-Gone_1 is missing."), "{found:?}");
     }
@@ -647,7 +593,8 @@ mod tests {
         let scratch = Scratch::new();
         let context = pc_with_a_disk(&scratch);
         scratch.write("mountinfo", "22 1 8:1 / /boot rw - ext4 /dev/sda1 rw\n");
-        let found = drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &[]);
+        let found =
+            drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &OtherMachines::default());
         assert!(says(&found, "is in use, as sda1 is mounted at /boot. Unmount it first"), "{found:?}");
     }
     #[test]
@@ -655,7 +602,7 @@ mod tests {
         let scratch = Scratch::new();
         let context = pc_with_a_disk(&scratch);
         let other = Machine { name: "Games".into(), ..machine_with(&["ata-Samsung_SSD_860_S3Z"]) };
-        let found = drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &[other]);
+        let found = drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &running(&[other]));
         assert!(says(&found, "in use by Games, which is running"), "{found:?}");
     }
 
@@ -664,7 +611,7 @@ mod tests {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         scratch.write("drive-ids/dm-name-vg-root", "");
-        let found = drive_problems(&context, &machine_with(&["dm-name-vg-root"]), &[]);
+        let found = drive_problems(&context, &machine_with(&["dm-name-vg-root"]), &OtherMachines::default());
         assert!(says(&found, "dm-name-vg-root is not a drive"), "{found:?}");
     }
 
@@ -674,7 +621,8 @@ mod tests {
         let scratch = Scratch::new();
         let context = pc_with_a_disk(&scratch);
         fs::set_permissions(scratch.path("dev/sda"), fs::Permissions::from_mode(0o000)).unwrap();
-        let found = drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &[]);
+        let found =
+            drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &OtherMachines::default());
         // Root opens anything, so only a user that isn't root can see this.
         let is_root = rustix::process::getuid().is_root();
         assert_eq!(
@@ -733,7 +681,7 @@ mod tests {
         // The name says nothing: it's the device behind it that is a partition.
         name_it(&scratch, "ata-Samsung_SSD_860_S3Z-looks-like-a-disk", "sda1");
         for id in ["ata-Samsung_SSD_860_S3Z-part1", "ata-Samsung_SSD_860_S3Z-looks-like-a-disk"] {
-            let found = drive_problems(&context, &machine_with(&[id]), &[]);
+            let found = drive_problems(&context, &machine_with(&[id]), &OtherMachines::default());
             assert_eq!(found.len(), 1, "{found:?}");
             assert!(
                 found[0].starts_with(&format!("{id} is a partition. Windows can't use one")),
@@ -742,7 +690,8 @@ mod tests {
             let error = OpenDrives::open(&context, &[Drive { id: id.into() }]).unwrap_err();
             assert_eq!(error.0, found[0]);
         }
-        let disk = drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &[]);
+        let disk =
+            drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &OtherMachines::default());
         assert!(!says(&disk, "partition"), "{disk:?}");
     }
 
@@ -751,7 +700,7 @@ mod tests {
         let scratch = Scratch::new();
         let context = pc_with_a_disk(&scratch);
         let games = Machine { name: "Games".into(), ..machine_with(&["ata-Samsung_SSD_860_S3Z"]) };
-        let found = drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &[games]);
+        let found = drive_problems(&context, &machine_with(&["ata-Samsung_SSD_860_S3Z"]), &running(&[games]));
         assert!(says(&found, "in use by Games, which is running"), "{found:?}");
     }
     #[test]
@@ -800,15 +749,18 @@ mod tests {
         let disk = host_drives(&context).remove(0);
         let nobody = machine_with(&[]);
         assert_eq!(
-            why_not_offered(&disk, &nobody, &[]).as_deref(),
+            why_not_offered(&disk, &nobody, &OtherMachines::default()).as_deref(),
             Some("In use, as sda1 is mounted at /boot.")
         );
         let free = HostDrive { in_use: None, ..disk.clone() };
-        assert_eq!(why_not_offered(&free, &nobody, &[]), None);
+        assert_eq!(why_not_offered(&free, &nobody, &OtherMachines::default()), None);
         let games = Machine { name: "Games".into(), ..machine_with(&[&disk.id]) };
-        let reason = why_not_offered(&free, &nobody, std::slice::from_ref(&games));
+        let reason = why_not_offered(&free, &nobody, &running(std::slice::from_ref(&games)));
         assert_eq!(reason.as_deref(), Some("In use by Games, which is running."));
-        assert_eq!(why_not_offered(&free, &games, &[]).as_deref(), Some("This machine has it already."));
+        assert_eq!(
+            why_not_offered(&free, &games, &OtherMachines::default()).as_deref(),
+            Some("This machine has it already.")
+        );
     }
     #[test]
     fn drives_are_added_and_removed_in_the_saved_file() {

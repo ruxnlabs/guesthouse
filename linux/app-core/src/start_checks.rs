@@ -7,7 +7,7 @@ use crate::gpu_maker::GpuMaker;
 use crate::gpu_support::{NO_GPU_PART, gpu_ready};
 use crate::held_memory::used_by_others;
 use crate::host::{self, GIB, physical_cores, ram_limit_for, vcache_cpus};
-use crate::host_drives::drive_problems;
+use crate::host_drives::{OtherMachines, drive_problems};
 use crate::machine::{Kind, Machine, load_all};
 use crate::network_settings::{network_start_problems, other_machines};
 use crate::processes::{memory_taken, qemu_pid};
@@ -97,7 +97,8 @@ fn real(path: &Path) -> PathBuf {
 /// settings, and OpenCore's and Android's disks. Its disc is read as raw bytes and never written, so
 /// a share may hold it.
 fn files_qemu_opens(machine: &Machine) -> impl Iterator<Item = &str> {
-    let own = [&machine.disk, &machine.vars, &machine.opencore, &machine.android_data];
+    let image = machine.system_drive.is_none().then_some(&machine.disk);
+    let own = image.into_iter().chain([&machine.vars, &machine.opencore, &machine.android_data]);
     let backing = machine.backing_files.iter().map(|file| &file.path);
     let extra = machine.extra_disks.iter().map(|disk| &disk.path);
     own.into_iter().chain(backing).chain(extra).map(String::as_str).filter(|path| !path.is_empty())
@@ -153,12 +154,9 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let settings_problems = machine.problems(max_vram_gib_for(context, machine));
     let missing = |path: &String| !path.is_empty() && !Path::new(path).exists();
     let extra = machine.extra_disks.iter().map(|disk| &disk.path);
-    let missing_files = [&machine.disk, &machine.vars]
-        .into_iter()
-        .chain(extra)
-        .filter(|path| missing(path))
-        .cloned()
-        .collect();
+    let image = machine.system_drive.is_none().then_some(&machine.disk);
+    let missing_files =
+        image.into_iter().chain([&machine.vars]).chain(extra).filter(|path| missing(path)).cloned().collect();
     let missing_disc = missing(&machine.iso).then(|| machine.iso.clone());
     let missing_share =
         (!machine.share.is_empty() && !Path::new(&machine.share).is_dir()).then(|| machine.share.clone());
@@ -186,15 +184,19 @@ fn start_facts(context: &Context, machine: &Machine) -> Result<StartFacts> {
     let ram_limit = ram_limit_for(context, machine)?;
     let vcache_threads = if machine.vcache_pin { host::vcache_cpus(&context.cpus).len() } else { 0 };
     let others = other_machines(context);
-    let own_disks = std::iter::once(machine.disk.as_str())
+    let own_disks = image
+        .map(String::as_str)
+        .into_iter()
         .chain(machine.extra_disks.iter().map(|disk| disk.path.as_str()));
+    let their_image = |other: &Machine, disk: &str| other.system_drive.is_none() && other.disk == disk;
     let disk_in_use = own_disks.clone().any(|disk| {
         !disk.is_empty()
-            && others
-                .iter()
-                .any(|other| other.disk == disk || other.extra_disks.iter().any(|their| their.path == disk))
+            && others.iter().any(|other| {
+                their_image(other, disk) || other.extra_disks.iter().any(|their| their.path == disk)
+            })
     });
-    let drive_problems = drive_problems(context, machine, &others);
+    let drive_problems =
+        drive_problems(context, machine, &OtherMachines::with_running(context, machine, &others));
     let slot_taken = qemu_pid(context, None).is_some().then(|| no_slot_text(context));
     let memory_taken = slot_taken.is_none() && machine.has_gpu() && memory_taken(context, None);
     let shared = SharedFacts::read(context, machine)?;

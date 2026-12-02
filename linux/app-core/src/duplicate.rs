@@ -111,6 +111,9 @@ pub fn staging_root(context: &Context) -> PathBuf {
 
 /// Says why this machine can't be copied now.
 fn refusal(context: &Context, source: &Machine) -> Option<Failure> {
+    if let Err(failure) = source.needs_disk_image("be copied") {
+        return Some(failure);
+    }
     if status(context, source).state != State::Off {
         return Some(Failure::new(SHUT_DOWN_FIRST));
     }

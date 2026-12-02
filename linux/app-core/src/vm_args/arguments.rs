@@ -28,6 +28,8 @@ const BYTES_PER_PIXEL: u64 = 4;
 /// The relative mouse beside the tablet, which capturing the mouse moves.
 pub(super) const RELATIVE_MOUSE: &str = "usb-mouse,bus=xhci.0";
 pub(super) const MONITOR_SOCKETS: [&str; 4] = ["qmp.sock", "watch.sock", "input.sock", DISPLAY_SOCKET];
+/// The disk's node, which the devices below name.
+pub(super) const SYSTEM_NODE: &str = "hd0";
 /// The disk where it was before NVMe, the first port of the SATA controller, which still has the CDs.
 const SATA_DISK: &str = "ide-hd,bus=ahci.0,drive=hd0,bootindex=1";
 /// QEMU's NVMe controller needs a serial number. Each machine has its own controller, so one for all
@@ -119,19 +121,13 @@ impl VmPlan {
             arguments.extend(words(&["-pidfile", &self.in_run_folder(PID_FILE)]));
         }
         arguments.extend(self.serial_arguments("serial.log"));
-        arguments.extend(words(&[
-            "-D",
-            &self.in_run_folder("qemu.log"),
-            "-blockdev",
-            &disk_node(
-                "hd0",
-                &self.disk,
-                &self.disk_chain(),
-                DiskOptions { cache: Some(self.disk_cache()), discard: true },
-            ),
-            "-device",
-            if self.nvme { NVME_DISK } else { SATA_DISK },
-        ]));
+        arguments.extend(words(&["-D", &self.in_run_folder("qemu.log")]));
+        arguments.extend(self.system_drive_arguments().unwrap_or_else(|| {
+            let options = DiskOptions { cache: Some(self.disk_cache()), discard: true };
+            words(&["-blockdev", &disk_node(SYSTEM_NODE, &self.disk, &self.disk_chain(), options)])
+        }));
+        let device = if self.nvme { NVME_DISK } else { SATA_DISK };
+        arguments.extend(words(&["-device", &format!("{device}{}", self.disk_sectors)]));
         arguments
     }
 

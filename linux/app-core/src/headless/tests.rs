@@ -347,4 +347,5 @@ mod settings_tests;
 mod share_tests;
 mod snapshots_tests;
 mod standalone_tests;
+mod system_drive_tests;
 mod windows_tests;

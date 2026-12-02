@@ -58,7 +58,7 @@ fn name_for(risks: &[&Pending]) -> String {
 
 /// Whether this machine's disk can hold the snapshot, as qcow2 does and nothing else does.
 pub fn disk_can_hold(machine: &Machine) -> bool {
-    disk_info(&machine.disk).is_ok_and(|info| info["format"] == "qcow2")
+    machine.system_drive.is_none() && disk_info(&machine.disk).is_ok_and(|info| info["format"] == "qcow2")
 }
 
 /// Why a throwaway takes none: what a start changes is gone when it stops, so there is nothing to go
@@ -66,9 +66,12 @@ pub fn disk_can_hold(machine: &Machine) -> bool {
 pub const NOT_FOR_THROWAWAY: &str = "A throwaway starts clean each time, so it takes none.";
 
 /// Whether the machine takes automatic snapshots at all: the kinds with a start that changes Windows,
-/// and only where that change stays.
+/// and only where that change stays, on a disk image that can hold one.
 pub fn applies_to(machine: &Machine) -> bool {
-    machine.kind == Kind::Windows && !machine.installing && !machine.throwaway
+    machine.kind == Kind::Windows
+        && !machine.installing
+        && !machine.throwaway
+        && machine.system_drive.is_none()
 }
 
 /// The snapshot, if one is due. Called as a start begins, with nothing running.
@@ -167,6 +170,10 @@ pub fn delete_all(context: &Context, machine: &Machine) -> Result<()> {
 /// changes it met are met. That holds whatever the start had due, as the change that failed a start
 /// can be gone by the next one, and a user can have turned the switch off between.
 pub fn start_succeeded(task: &Task) {
+    // A start from a drive says nothing of the image, whose go back offer waits for it.
+    if task.machine.system_drive.is_some() {
+        return;
+    }
     let mut record = record::read(task.context, &task.machine);
     if !record.pending && task.auto.covers.is_empty() && record.back_to.is_none() {
         return;

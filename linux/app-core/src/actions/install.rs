@@ -274,6 +274,7 @@ fn check_guest(task: &Task) -> Result<()> {
 /// nothing, as a half-finished Windows isn't worth keeping.
 pub fn install(task: &mut Task) -> Result<()> {
     let context = task.context;
+    task.machine.needs_disk_image("have Windows installed again")?;
     if !task.machine.owns_files(context) {
         return Err(Failure::new(NOT_IN_FOLDER));
     }

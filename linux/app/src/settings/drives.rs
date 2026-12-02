@@ -6,10 +6,9 @@ use crate::rows::{icon_button, row_button};
 use crate::settings::network::show_root_step;
 use adw::prelude::*;
 use guesthouse_app_core::host_drives::{
-    HostDrive, add_drive, can_open, drive_note, host_drives, remove_drive, why_not_offered,
+    HostDrive, OtherMachines, add_drive, can_open, drive_note, host_drives, remove_drive, why_not_offered,
 };
 use guesthouse_app_core::machine::{Drive, Kind, MAX_DRIVES, Machine};
-use guesthouse_app_core::network_settings::other_machines;
 use guesthouse_app_core::tasks::{State, Status};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -82,7 +81,7 @@ impl Drives {
         in_background(
             &context,
             move || {
-                let others = other_machines(&reading);
+                let others = OtherMachines::read(&reading, &machine);
                 let mut view = View { listed: host_drives(&reading), ..View::default() };
                 for drive in &machine.drives {
                     if let Some(note) = drive_note(&reading, drive, &view.listed, &others) {
@@ -188,9 +187,10 @@ impl Drives {
         let machine = self.0.shared.machine.borrow().clone();
         let reading = context.clone();
         let this = self.clone();
+        let judged = machine.clone();
         in_background(
             &context,
-            move || Ok((host_drives(&reading), other_machines(&reading))),
+            move || Ok((host_drives(&reading), OtherMachines::read(&reading, &judged))),
             move |result| match result {
                 Ok((listed, others)) => this.present_list(&listed, &others, &machine),
                 Err(text) => this.0.shared.window.problem(&text),
@@ -198,7 +198,7 @@ impl Drives {
         );
     }
 
-    fn present_list(&self, listed: &[HostDrive], others: &[Machine], machine: &Machine) {
+    fn present_list(&self, listed: &[HostDrive], others: &OtherMachines, machine: &Machine) {
         let group = adw::PreferencesGroup::builder()
             .description("Drives this PC is using, and ones another machine has, can't be given.")
             .build();

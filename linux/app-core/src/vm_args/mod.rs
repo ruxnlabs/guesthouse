@@ -25,6 +25,7 @@ mod ubuntu;
 pub use amd::{AmdBoot, RENDER_SERVER};
 pub use android::{AndroidBoot, AndroidCard, LOGCAT_FILE};
 pub use disk_node::names_disk_file;
+pub use drives::names_system_drive;
 pub use macos::{MacosBoot, MacosCard, UDMABUF};
 pub use nic::{
     PASST_PID_FILE, only_through_probe_words, passt_probe_words, picked_port_forward, picked_udp_port_forward,
@@ -163,9 +164,16 @@ pub struct VmPlan {
     pub cores: u32,
     pub ram: String,
     pub screen: String,
+    /// The disk image. Empty for a machine that starts from `system_drive`.
     pub disk: String,
-    /// The disk is on an NVMe controller, not the SATA one.
+    /// The drive of this PC the guest starts from in place of a disk image, which the app opens and
+    /// hands to QEMU as it does `drives`.
+    pub system_drive: Option<Drive>,
+    /// The disk is on an NVMe controller, not the SATA one. A system drive is on the one its kind of
+    /// drive has on the PC, as the Windows on it knows only that: see [`crate::system_drive::Shape`].
     pub nvme: bool,
+    /// What the disk's device adds for a system drive's sectors, if they aren't the plain ones.
+    pub disk_sectors: String,
     pub vars: String,
     /// The folder of the machine's virtual TPM.
     pub tpm: Option<PathBuf>,
@@ -267,6 +275,7 @@ impl VmPlan {
             None => None,
         };
         let mac = card_address(context, machine, &boot);
+        let shape = machine.system_drive.as_ref().map(|drive| crate::system_drive::Shape::of(context, drive));
         Self {
             boot,
             slot,
@@ -285,8 +294,10 @@ impl VmPlan {
             } else {
                 machine.basic_screen().to_owned()
             },
-            disk: machine.disk.clone(),
-            nvme: machine.nvme,
+            disk: if machine.system_drive.is_some() { String::new() } else { machine.disk.clone() },
+            system_drive: machine.system_drive.clone(),
+            nvme: shape.map_or(machine.nvme, |shape| shape.nvme),
+            disk_sectors: shape.map(|shape| shape.sector_words()).unwrap_or_default(),
             vars: machine.vars.clone(),
             tpm: machine.tpm.then(|| machine.tpm_folder(context)),
             pin: None,
@@ -399,5 +410,7 @@ fn host_resolver() -> Option<String> {
 mod extra_disk_tests;
 #[cfg(test)]
 mod passt_run_tests;
+#[cfg(test)]
+mod system_drive_tests;
 #[cfg(test)]
 mod tests;

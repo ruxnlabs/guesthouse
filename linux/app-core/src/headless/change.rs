@@ -25,7 +25,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
-const SETTINGS: [&str; 26] = [
+const SETTINGS: [&str; 27] = [
     "cores",
     "ram",
     "vram",
@@ -52,6 +52,7 @@ const SETTINGS: [&str; 26] = [
     "throwaway",
     "vendor-id",
     "backing-files",
+    crate::system_drive::SETTING,
 ];
 use guesthouse_remote_view_core::stream_clocks::SETTING as STREAM_CLOCKS;
 const FIXED_NETWORK: &str = "An Ubuntu machine's network is fixed, with its SSH port forwarded.";
@@ -201,6 +202,7 @@ pub(super) fn set(
         }
         "auto-snapshot" => {
             only_for_windows(&machine, key)?;
+            machine.needs_disk_image("take snapshots by itself")?;
             machine.auto_snapshot = Some(on_or_off(key, value)?);
         }
         "start-unjailed" => {
@@ -313,11 +315,22 @@ pub(super) fn set(
         }
         "backing-files" => {
             must_be_off(context, &machine)?;
+            machine.needs_disk_image("be built on other files")?;
             let files: Vec<PathBuf> = match value {
                 "none" => Vec::new(),
                 named => std::env::split_paths(named).map(std::path::absolute).collect::<io::Result<_>>()?,
             };
             machine.backing_files = chain_to_record(Path::new(&machine.disk), &files)?;
+        }
+        crate::system_drive::SETTING => {
+            only_for_windows(&machine, key)?;
+            must_be_off(context, &machine)?;
+            let notes = crate::system_drive::choose(context, &mut machine, value)?;
+            said(out, key, crate::system_drive::shown(&machine))?;
+            for note in notes {
+                writeln!(out, "{note}")?;
+            }
+            return Ok(());
         }
         "iso" => {
             if value.eq_ignore_ascii_case("none") {
@@ -424,9 +437,15 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
         line(out, "refresh", &format!("{} Hz", machine.refresh_hz))?;
         line(out, "sound", &switch(machine.sound))?;
         line(out, "window-speed", &switch(machine.window_speed()))?;
-        let auto =
-            if machine.throwaway { "none, as it's a throwaway" } else { switch(machine.auto_snapshot_on()) };
+        let auto = if machine.throwaway {
+            "none, as it's a throwaway"
+        } else if machine.system_drive.is_some() {
+            "none, as it starts from a drive"
+        } else {
+            switch(machine.auto_snapshot_on())
+        };
         line(out, "auto-snapshot", &auto)?;
+        line(out, crate::system_drive::SETTING, &crate::system_drive::shown(machine))?;
         if machine.windows_maker() == Some(GpuMaker::Nvidia) {
             line(out, "dlss", &switch(machine.nvapi_wrapper()))?;
             line(out, STREAM_CLOCKS, &switch(machine.stream_clocks()))?;
