@@ -290,8 +290,8 @@ struct pvg_device {
 	struct delayed_work settle_work;
 
 	/*
-	 * A page flip whose frame the device has not yet said it has shown.
-	 * Under drm.event_lock.
+	 * A page flip whose frame the device has not yet said it has shown
+	 * (pvg_flip.c). Under drm.event_lock.
 	 */
 	struct drm_pending_vblank_event *flip_event;
 	bool flip_kicked;
@@ -480,6 +480,11 @@ void pvg_kms_exit(struct pvg_device *pvg);
 void pvg_kms_frame_kicked(struct pvg_device *pvg);
 void pvg_kms_frame_shown(struct pvg_device *pvg, bool from_irq);
 void pvg_kms_modes_changed(struct pvg_device *pvg);
+void pvg_flip_init(struct pvg_device *pvg);
+void pvg_flip_exit(struct pvg_device *pvg);
+void pvg_flip_take(struct pvg_device *pvg, struct drm_crtc_state *state);
+void pvg_flip_cancel(struct pvg_device *pvg);
+bool pvg_flip_commit_waits(struct pvg_device *pvg, const struct drm_crtc_state *state);
 
 /*
  * A picture in guest memory that the mapper's device can give a mapping id:

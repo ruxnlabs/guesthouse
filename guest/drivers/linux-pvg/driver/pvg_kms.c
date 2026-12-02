@@ -61,27 +61,6 @@
  */
 #define PVG_SCANOUT_FORMAT	DRM_FORMAT_ARGB8888
 
-/*
- * What ends a page flip where the device reports its frames. The device has
- * no vblank: it shows a frame when it is told of one and says so at once.
- * Taken alone that word lets user space flip as fast as the device answers,
- * so the default holds the flip's event until the vblank timer's next tick,
- * which is the pace a program that flips in a loop expects.
- */
-enum {
-	PVG_FLIP_TIMER,		/* the vblank timer, as if the device said nothing */
-	PVG_FLIP_SHOWN,		/* the device's word that it has shown the frame */
-	PVG_FLIP_SHOWN_PACED,	/* that word, and then the timer's next tick */
-};
-
-static unsigned int flip = PVG_FLIP_SHOWN_PACED;
-module_param(flip, uint, 0644);
-MODULE_PARM_DESC(flip,
-		 "What ends a page flip: 0 the vblank timer, 1 the device's word that the frame is shown, 2 that word and then the timer's next tick (default)");
-
-/* How long the device's word is waited for before the flip ends without it. */
-#define PVG_FLIP_TIMEOUT	msecs_to_jiffies(100)
-
 static const u32 pvg_plane_formats[] = {
 	DRM_FORMAT_XRGB8888,
 	/* Version 3: what a compositor's clients draw. */
@@ -341,74 +320,6 @@ static const struct drm_plane_helper_funcs pvg_cursor_helper_funcs = {
 	.atomic_disable = pvg_cursor_atomic_disable,
 };
 
-/*
- * Ends the page flip that is waiting, if one is. With hold the event is left
- * to the vblank timer's next tick, else it goes out now. The caller holds
- * the event lock.
- */
-static void pvg_flip_end(struct pvg_device *pvg, bool hold)
-{
-	struct drm_pending_vblank_event *event = pvg->flip_event;
-
-	lockdep_assert_held(&pvg->drm.event_lock);
-	if (!event)
-		return;
-	pvg->flip_event = NULL;
-	pvg->flip_kicked = false;
-	/* The vblank reference was taken when the flip was set to wait. */
-	if (hold) {
-		drm_crtc_arm_vblank_event(&pvg->crtc, event);
-	} else {
-		drm_crtc_send_vblank_event(&pvg->crtc, event);
-		drm_crtc_vblank_put(&pvg->crtc);
-	}
-}
-
-/*
- * Called by the scanout path right before it tells the device of a frame,
- * after it has cleared away what the device said of earlier frames.
- */
-void pvg_kms_frame_kicked(struct pvg_device *pvg)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&pvg->drm.event_lock, flags);
-	if (pvg->flip_event) {
-		pvg->flip_kicked = true;
-		mod_timer(&pvg->flip_timer, jiffies + PVG_FLIP_TIMEOUT);
-	}
-	spin_unlock_irqrestore(&pvg->drm.event_lock, flags);
-}
-
-/* Called when the device has said that it has shown a frame. */
-void pvg_kms_frame_shown(struct pvg_device *pvg, bool from_irq)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&pvg->drm.event_lock, flags);
-	if (pvg->flip_event && pvg->flip_kicked) {
-		if (from_irq)
-			pvg->flips.by_irq++;
-		else
-			pvg->flips.by_look++;
-		pvg_flip_end(pvg, flip == PVG_FLIP_SHOWN_PACED);
-	}
-	spin_unlock_irqrestore(&pvg->drm.event_lock, flags);
-}
-
-static void pvg_flip_timeout(struct timer_list *timer)
-{
-	struct pvg_device *pvg = timer_container_of(pvg, timer, flip_timer);
-	unsigned long flags;
-
-	spin_lock_irqsave(&pvg->drm.event_lock, flags);
-	if (pvg->flip_event) {
-		pvg->flips.timed_out++;
-		pvg_flip_end(pvg, false);
-	}
-	spin_unlock_irqrestore(&pvg->drm.event_lock, flags);
-}
-
 static enum drm_mode_status
 pvg_crtc_mode_valid(struct drm_crtc *crtc, const struct drm_display_mode *mode)
 {
@@ -478,21 +389,10 @@ static void pvg_crtc_atomic_flush(struct drm_crtc *crtc,
 	pvg->frame_dirty = false;
 	pvg->frame_surface = NULL;
 	if (dirty && drm_dev_enter(crtc->dev, &idx)) {
-		if (scanout->ops->reports_frames && flip != PVG_FLIP_TIMER) {
-			spin_lock_irq(&crtc->dev->event_lock);
-			if (crtc->state->event && !pvg->flip_event &&
-			    !drm_crtc_vblank_get(crtc)) {
-				pvg->flip_event = crtc->state->event;
-				pvg->flip_kicked = false;
-				crtc->state->event = NULL;
-			}
-			spin_unlock_irq(&crtc->dev->event_lock);
-		}
+		pvg_flip_take(pvg, crtc->state);
 		if (scanout->ops->flush(pvg, surface)) {
 			/* No frame went out, so no word will come for it. */
-			spin_lock_irq(&crtc->dev->event_lock);
-			pvg_flip_end(pvg, false);
-			spin_unlock_irq(&crtc->dev->event_lock);
+			pvg_flip_cancel(pvg);
 		} else if (surface) {
 			pvg->frames.direct++;
 		} else {
@@ -772,7 +672,7 @@ static void pvg_atomic_commit_tail(struct pvg_atomic_state *state)
 	drm_atomic_helper_commit_planes(drm, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
 	drm_atomic_helper_fake_vblank(state);
 	drm_atomic_helper_commit_hw_done(state);
-	if (pvg->scanout.ops->reports_frames && flip == PVG_FLIP_SHOWN)
+	if (pvg_flip_commit_waits(pvg, pvg->crtc.state))
 		drm_atomic_helper_wait_for_flip_done(drm, state);
 	else
 		drm_atomic_helper_wait_for_vblanks(drm, state);
@@ -848,7 +748,7 @@ int pvg_kms_init(struct pvg_device *pvg, const char *path)
 	int ret = -ENODEV;
 
 	mutex_init(&scanout->modes_lock);
-	timer_setup(&pvg->flip_timer, pvg_flip_timeout, 0);
+	pvg_flip_init(pvg);
 	INIT_DELAYED_WORK(&pvg->back_work, pvg_connector_back);
 	INIT_DELAYED_WORK(&pvg->settle_work, pvg_kms_settled);
 
@@ -968,10 +868,7 @@ void pvg_kms_exit(struct pvg_device *pvg)
 	cancel_delayed_work_sync(&pvg->settle_work);
 	cancel_delayed_work_sync(&pvg->back_work);
 
-	timer_delete_sync(&pvg->flip_timer);
-	spin_lock_irq(&pvg->drm.event_lock);
-	pvg_flip_end(pvg, false);
-	spin_unlock_irq(&pvg->drm.event_lock);
+	pvg_flip_exit(pvg);
 
 	pvg->scanout.ops->fini(pvg);
 }
