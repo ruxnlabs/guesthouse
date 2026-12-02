@@ -414,3 +414,18 @@ fn a_folder_that_lets_nobody_in_is_given_the_folders_permissions_with_the_backup
     given.unwrap();
     assert!(!dacl_of(&denied).contains("(D;"));
 }
+
+/// A FAT32 volume, such as a Linux guest's files disk, refuses the tag query with error 87 on every
+/// file and folder; seen on one on 2026-12-02. Its plain attributes decide then.
+#[test]
+fn a_volume_that_refuses_the_tag_query_is_judged_by_its_plain_attributes() {
+    let refused = || Err(io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER as i32));
+    let folder = seen(refused(), || Ok(FILE_ATTRIBUTE_DIRECTORY)).unwrap();
+    assert_eq!((folder.attributes, folder.link), (FILE_ATTRIBUTE_DIRECTORY, false));
+    let marked = seen(refused(), || Ok(FILE_ATTRIBUTE_REPARSE_POINT)).unwrap();
+    assert!(marked.link, "a reparse point whose tag can't be read counts as a link");
+    let tagged = AttributeTag { attributes: FILE_ATTRIBUTE_REPARSE_POINT, tag: NAME_SURROGATE };
+    assert!(seen(Ok(tagged), || unreachable!()).unwrap().link);
+    let denied = seen(Err(io::Error::from_raw_os_error(5)), || unreachable!());
+    assert_eq!(denied.err().and_then(|error| error.raw_os_error()), Some(5), "other errors stay errors");
+}

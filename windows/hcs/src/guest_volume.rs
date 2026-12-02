@@ -37,8 +37,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
     NtQueryDirectoryFile, NtQueryInformationFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HANDLE, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
-    STATUS_NO_MORE_FILES, UNICODE_STRING,
+    CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, LocalFree, NTSTATUS, OBJ_CASE_INSENSITIVE,
+    OBJ_DONT_REPARSE, RtlNtStatusToDosError, STATUS_NO_MORE_FILES, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -851,7 +851,22 @@ fn redirects_name(tag: u32) -> bool {
 }
 
 fn look(handle: &impl AsRawHandle) -> io::Result<Look> {
-    let info: AttributeTag = query_raw(handle.as_raw_handle(), ATTRIBUTE_TAG_INFORMATION)?;
+    let raw = handle.as_raw_handle();
+    seen(query_raw(raw, ATTRIBUTE_TAG_INFORMATION), || Ok(basic_raw(raw)?.FileAttributes))
+}
+
+/// FAT refuses the tag class on every file with error 87, and has no reparse points: a Linux
+/// guest's files disk is FAT32. Its plain attributes then decide, and a reparse point among them,
+/// whose tag can't be read, counts as a link.
+fn seen(tagged: io::Result<AttributeTag>, plain: impl FnOnce() -> io::Result<u32>) -> io::Result<Look> {
+    let info = match tagged {
+        Ok(info) => info,
+        Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
+            let attributes = plain()?;
+            return Ok(Look { attributes, link: attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 });
+        }
+        Err(error) => return Err(error),
+    };
     let link = info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && redirects_name(info.tag);
     Ok(Look { attributes: info.attributes, link })
 }
