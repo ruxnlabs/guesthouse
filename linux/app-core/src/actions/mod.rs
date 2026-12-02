@@ -16,6 +16,7 @@ mod gpu_check;
 mod guest_files;
 pub(crate) mod guest_upload;
 mod hardware_desktop;
+mod hibernation;
 mod identity;
 mod identity_restart;
 mod identity_switch;
@@ -43,8 +44,8 @@ pub use desktop::{apply_share, boots, rebooted};
 pub use diagnose::{API_FILE, GATHERED_FOLDER, PROBE_FILE, REPORT_FILE};
 use gpu_check::{Gpu, confirm_gpu};
 use guest_files::{
-    name_display, place_amd_runtime, place_driver_files, place_nvapi_wrapper, place_profile_store,
-    place_system_files, register_media_transforms, write_device_key,
+    compare_driver_files, name_display, place_amd_runtime, place_driver_files, place_nvapi_wrapper,
+    place_profile_store, place_system_files, register_media_transforms, write_device_key,
 };
 use identity::set_up_identity;
 pub(crate) use identity::will_stage;
@@ -278,11 +279,9 @@ fn boot(task: &mut Task) -> Result<()> {
     let shown = start_gpu_vm(task)?;
     let agent = crate::guest_end::GuestEnd::agent(task.context, &task.machine, None);
     crate::token_change::finish_token_change(task.context, &task.machine, &agent);
-    install::keep_guest_folder(task);
-    let said = crate::agent::keep_agent_current(task.context, &task.machine, None);
-    let _ = crate::log::write_log(task.context, &format!("{}: {said}", task.machine.id));
-    // Before anything here uses the GPU, as it may restart Windows.
-    let ready = nv_store::refresh_driver_store(task).and_then(|()| get_ready(task, shown));
+    let ready = hibernation::refuse_if_on(task)
+        .and_then(|()| keep_guest_current(task))
+        .and_then(|()| get_ready(task, shown));
     if ready.is_err() {
         turn_off_after_failed_start(task);
     }
@@ -291,6 +290,15 @@ fn boot(task: &mut Task) -> Result<()> {
         task.error = [START_SIGN_IN_NOTE, &task.error].join(" ").trim().to_owned();
     }
     ready
+}
+
+/// Guesthouse's own folder and agent in the guest, and its copy of NVIDIA's driver.
+fn keep_guest_current(task: &mut Task) -> Result<()> {
+    install::keep_guest_folder(task);
+    let said = crate::agent::keep_agent_current(task.context, &task.machine, None);
+    let _ = crate::log::write_log(task.context, &format!("{}: {said}", task.machine.id));
+    // Before anything here uses the GPU, as it may restart Windows.
+    nv_store::refresh_driver_store(task)
 }
 
 /// Starts QEMU and the daemon, and says which identity the render device has in this VM. A machine
@@ -407,6 +415,9 @@ fn apply_remote_view(task: &mut Task) {
 /// What the guest is given for its card, by the card's maker. Each maker's files and settings are for
 /// its own driver only.
 fn place_files_for_maker(task: &mut Task) -> Result<()> {
+    if task.machine.system_drive.is_some() {
+        return place_files_on_drive(task);
+    }
     match task.machine.windows_maker() {
         Some(GpuMaker::Nvidia) => {
             place_driver_files(task)?;
@@ -427,6 +438,28 @@ fn place_files_for_maker(task: &mut Task) -> Result<()> {
             write_device_key(task)?;
             place_system_files(task)
         }
+        None => Ok(()),
+    }
+}
+
+/// A Windows on a drive of this PC is also started by the PC, with the card maker's driver installed.
+/// What that driver put in System32 and SysWOW64, in Windows' driver store, in the registry and in
+/// NVIDIA's settings store is its own, and a copy from the VM's driver there could be another
+/// version. So none goes there, and NVIDIA's files are only compared. The NVAPI wrapper goes in when
+/// the user turned it on, and with it off what is there stays. What is left is the VM's: the copy of
+/// the driver in the host driver store, our display's name, and Intel's key for the VM's device.
+fn place_files_on_drive(task: &mut Task) -> Result<()> {
+    match task.machine.windows_maker() {
+        Some(GpuMaker::Nvidia) => {
+            if task.machine.nvapi_wrapper() {
+                place_nvapi_wrapper(task)?;
+            }
+            name_display(task)?;
+            // Last, as its note is added to what the others said.
+            compare_driver_files(task)
+        }
+        Some(GpuMaker::Amd) => bring_amd_driver_up_to_date(task),
+        Some(GpuMaker::Intel) => write_device_key(task),
         None => Ok(()),
     }
 }

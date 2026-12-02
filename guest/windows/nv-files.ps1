@@ -1,14 +1,18 @@
 # Copies the driver's files to where a normal install puts them, so programs find them by name. The
 # app sends the list. A file already there stays unless this one is newer: the file version decides,
 # then the date.
-# Usage: nv-files.ps1 LIST [-StoreFolder NAME] [-Check]
+# Usage: nv-files.ps1 LIST [-StoreFolder NAME] [-Check | -Compare]
 # The files are taken from the driver's folder in the host driver store: NVIDIA's unless another is named.
 # -StoreRoot is for the tests, which give a folder that stands in for the store.
 # With -Check nothing is copied: it says how many files a run would copy or fail on, as "to place N".
+# With -Compare nothing is copied either: it says each file that is missing or isn't the driver's,
+# and then how many, as "differ N". That's for a Windows with NVIDIA's own driver installed, whose
+# files are its driver's and stay so, newer or older.
 param(
     [Parameter(Mandatory)][string]$List,
     [string]$StoreFolder = 'nv_dispi.inf_amd64_gpupv',
     [switch]$Check,
+    [switch]$Compare,
     [string]$StoreRoot = 'C:\Windows\System32\HostDriverStore\FileRepository'
 )
 $store = Join-Path $StoreRoot $StoreFolder
@@ -23,6 +27,19 @@ function Test-Newer($source, $target) {
         if ($newVersion -ne $oldVersion) { return $newVersion -gt $oldVersion }
     }
     return $new.LastWriteTimeUtc -gt $old.LastWriteTimeUtc
+}
+
+# How the file there differs from the driver's, or nothing when it's the same. A file with a
+# version, as the driver's programs and libraries have, goes by it, and any other by what is in it.
+function Get-Difference($source, $target) {
+    if (-not (Test-Path -LiteralPath $target)) { return 'missing' }
+    $new = (Get-Item -LiteralPath $source).VersionInfo.FileVersionRaw
+    $old = (Get-Item -LiteralPath $target).VersionInfo.FileVersionRaw
+    if ($new -ne $old) { return "version $old, the driver's is $new" }
+    if ($new -ne [version]'0.0.0.0') { return $null }
+    if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $target).Hash) {
+        return "not the driver's copy"
+    }
 }
 
 # A file a program has loaded can't be written over, but it can be renamed. So what is there is moved
@@ -47,12 +64,19 @@ function Copy-Over($source, $target) {
 $copied = 0
 $kept = 0
 $failed = 0
+$differ = 0
 foreach ($line in Get-Content -LiteralPath $List) {
     $folder, $name, $target = $line -split "`t"
     $source = Join-Path $store $name
     $path = Join-Path (Join-Path $env:windir $folder) $target
     try {
-        if ($Check) {
+        if ($Compare) {
+            $difference = Get-Difference $source $path
+            if ($difference) {
+                $differ++
+                "differs $folder\$target`: $difference"
+            }
+        } elseif ($Check) {
             if (Test-Newer $source $path) { $copied++ }
         } elseif (Test-Newer $source $path) {
             Copy-Over $source $path
@@ -63,7 +87,10 @@ foreach ($line in Get-Content -LiteralPath $List) {
             "kept $folder\$target"
         }
     } catch {
-        if ($Check) {
+        if ($Compare) {
+            $differ++
+            "differs $folder\$target`: $($_.Exception.Message)"
+        } elseif ($Check) {
             $copied++
         } else {
             $failed++
@@ -71,4 +98,4 @@ foreach ($line in Get-Content -LiteralPath $List) {
         }
     }
 }
-if ($Check) { "to place $copied" } else { "copied $copied, kept $kept, failed $failed" }
+if ($Compare) { "differ $differ" } elseif ($Check) { "to place $copied" } else { "copied $copied, kept $kept, failed $failed" }
