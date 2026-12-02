@@ -11,6 +11,8 @@ use crate::framework::{self, Framework};
 use crate::guard::{Glyph, Guard, Mirror, Pass, Refusal, Shadow};
 use crate::memory::GuestMemory;
 use crate::profile::Profile;
+use std::fs::File;
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -158,6 +160,7 @@ impl Device {
         let guard = Guard::new(profile, &memory, shadow);
         let mirror = guard.mirror();
         let before_interrupts = Arc::clone(&mirror);
+        let trace = Arc::clone(&guard.trace);
         let framework = Framework::new(
             &seen_by_the_device,
             // The mapper makes surfaces of the guest's pages. Its ring, table, descriptions and
@@ -177,7 +180,13 @@ impl Device {
                         Source::Mapper => mirror.mapper_to_guest(None),
                     }
                 }
+                let begun = (matches!(event, Event::Interrupt { source: Source::Device, .. })
+                    && trace.active())
+                .then(|| trace.now());
                 sink(event);
+                if let Some(begun) = begun {
+                    trace.interrupt_told(begun);
+                }
             }),
         )?;
         Ok(Self {
@@ -244,12 +253,19 @@ impl Device {
             Ok(Pass::Kick) => self.kick(value),
             Ok(Pass::Wake) => {
                 let mut refused = Vec::new();
-                let woken = self.guard.wake(&self.memory, value, &mut refused);
+                let mut wake = self.guard.trace.wake();
+                let woken = self.guard.wake_traced(&self.memory, value, &mut refused, wake.as_mut());
                 for refusal in refused {
                     self.refused(refusal);
                 }
                 match woken {
-                    Ok(()) => self.framework().write(offset, value),
+                    Ok(()) => {
+                        let called = wake.as_ref().map(|_| self.guard.trace.now());
+                        self.framework().write(offset, value);
+                        if let (Some(wake), Some(called)) = (wake, called) {
+                            self.guard.trace.returned(value, wake, called);
+                        }
+                    }
                     Err(refusal) => self.refused(refusal),
                 }
                 self.tell_of_a_glyph();
@@ -444,10 +460,29 @@ impl Device {
     pub fn presents(&mut self) -> (u64, u64) {
         self.framework().presents()
     }
+
+    /// The host trace's format, clock and status, without starting a capture.
+    pub fn trace_status(&self) -> String {
+        self.guard.trace.status()
+    }
+
+    /// Takes a host trace for at most 60 seconds. Its lines are flushed to `file` once a second.
+    pub fn start_trace(&self, seconds: u64, file: File) -> io::Result<String> {
+        self.guard.trace.arm(seconds, file, self.guard.trace_memory())
+    }
+
+    /// Stops taking records and lets the trace writer flush its last lines.
+    pub fn stop_trace(&self) -> String {
+        self.guard.trace.stop();
+        self.trace_status()
+    }
 }
 
 impl Drop for Device {
     fn drop(&mut self) {
+        if self.guard.trace.active() {
+            self.guard.trace.stop();
+        }
         if let Some(framework) = self.framework.take() {
             // Letting a display go that a failed hand-over left half attached ends the process.
             // What is kept stays this process's one device: there is no making another.

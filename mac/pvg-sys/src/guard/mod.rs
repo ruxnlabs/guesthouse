@@ -383,6 +383,7 @@ struct Child {
     pages: Vec<u32>,
     /// How far the device has been told the guest has written.
     passed: u32,
+    stamp_cell: u32,
 }
 
 /// The early framebuffer's bank, as the device was told.
@@ -408,6 +409,7 @@ pub struct Guard {
     profile: &'static Profile,
     shadow: Shadow,
     mirror: Arc<Mutex<Mirror>>,
+    pub(crate) trace: Arc<crate::trace::Trace>,
     ring: Ring,
     kernel_task: Option<KernelTask>,
     user_tasks: BTreeMap<u32, UserTask>,
@@ -434,11 +436,12 @@ fn page_number(address: u64) -> u32 {
 impl Guard {
     /// A guard for a device over this guest's memory, which is shown `shadow` beside it.
     pub fn new(profile: &'static Profile, guest: &GuestMemory, shadow: Shadow) -> Self {
-        let mirror = Arc::new(Mutex::new(Mirror::new(profile, guest.clone(), shadow.clone())));
+        let mirror = Mirror::new(profile, guest.clone(), shadow.clone());
         Self {
             profile,
             shadow,
-            mirror,
+            trace: Arc::clone(&mirror.trace),
+            mirror: Arc::new(Mutex::new(mirror)),
             ring: Ring::default(),
             kernel_task: None,
             user_tasks: BTreeMap::new(),
@@ -468,6 +471,11 @@ impl Guard {
     /// interrupts for the guest calls [`Mirror::to_guest`] first.
     pub fn mirror(&self) -> Arc<Mutex<Mirror>> {
         Arc::clone(&self.mirror)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn trace_memory(&self) -> GuestMemory {
+        self.shadow.memory().clone()
     }
 
     fn mirror_now(&self) -> MutexGuard<'_, Mirror> {

@@ -5,6 +5,7 @@ use super::ring::{Judged, LENGTH, NUMBER, WORD_BYTES, Words};
 use super::{Child, Effect, Guard, Refusal, What, Why, page_address, page_number};
 use crate::memory::GuestMemory;
 use crate::profile::PAGE_BYTES;
+use crate::trace;
 
 impl Guard {
     /// Where a child ring's descriptor is in the root page the device has, which is the host's.
@@ -67,11 +68,21 @@ impl Guard {
     ///
     /// A command that would change what the guard keeps is not passed in a child ring.
     pub fn wake(&mut self, memory: &GuestMemory, id: u32, refused: &mut Vec<Refusal>) -> Result<(), Refusal> {
+        self.wake_traced(memory, id, refused, None)
+    }
+
+    pub(crate) fn wake_traced(
+        &mut self,
+        memory: &GuestMemory,
+        id: u32,
+        refused: &mut Vec<Refusal>,
+        mut wake: Option<&mut trace::Wake>,
+    ) -> Result<(), Refusal> {
         let child = &self.profile.child;
         let registers = &self.profile.registers;
         let header = self.profile.ring.header_bytes;
         let no = |why| Err(Refusal { what: What::DeviceWrite { offset: registers.wake, value: id }, why });
-        let Some(Child { pages, passed }) = self.children.get(&id).cloned() else {
+        let Some(Child { pages, passed, stamp_cell }) = self.children.get(&id).cloned() else {
             return no(Why::NoSuchRing);
         };
         let ours = self.child_descriptor(id);
@@ -104,6 +115,9 @@ impl Guard {
             position = position.wrapping_add(piece as u32);
         }
 
+        if let Some(wake) = &mut wake {
+            wake.copied = self.trace.now();
+        }
         let mut words = Words { ring: shadow, guest: memory, base, room: child.bytes, position: passed };
         let reached = loop {
             let position = words.position;
@@ -127,9 +141,15 @@ impl Guard {
             if let Some(why) = why {
                 shadow.set_word(words.address(NUMBER), self.profile.commands.refused);
                 refused.push(Refusal { what, why });
+            } else if let Some(wake) = &mut wake {
+                wake.commands.push(self.trace_command(&words, number, length));
             }
             words.position = position.wrapping_add(length);
         };
+        if let Some(wake) = wake {
+            wake.judged = self.trace.now();
+            self.trace.passed(id, stamp_cell, Some(ours + child.read_at), wake);
+        }
         shadow.set_word(ours + child.written_at, reached);
         if let Some(child) = self.children.get_mut(&id) {
             child.passed = reached;

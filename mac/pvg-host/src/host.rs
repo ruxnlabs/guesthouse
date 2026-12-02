@@ -18,7 +18,7 @@ use guesthouse_pvg_sys::{Config, Device, Error, Event, FrameSource, Glyph, Mode,
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -461,6 +461,7 @@ struct Extras<'a> {
     window: Option<&'a window::Handle>,
     view: Option<&'a Sender<View>>,
     export: Option<&'a export::Counts>,
+    control: &'a Path,
 }
 
 /// Answers one line from the control socket.
@@ -535,6 +536,16 @@ fn control(device: &mut Device, told: &Told, extras: Extras, line: &str) -> Stri
                 device.spoiled(),
             ))
         }
+        "trace" => match rest.trim() {
+            "" => Ok(format!("ok {}", device.trace_status())),
+            seconds => match seconds.parse::<u64>() {
+                Ok(0) => Ok(format!("ok {}", device.stop_trace())),
+                Ok(seconds) => start_trace(device, extras.control, seconds)
+                    .map(|head| format!("ok {head}"))
+                    .map_err(|error| format!("trace.txt: {error}")),
+                Err(_) => Err("trace takes a count of seconds, 0 to end one".to_owned()),
+            },
+        },
         // Without a window, the words the app and the scripts know, as they know them.
         _ if window.is_none() => {
             Err("the commands are: frame PATH, modes WxH@R[,WxH@R...], window WxH, status".to_owned())
@@ -545,6 +556,17 @@ fn control(device: &mut Device, told: &Told, extras: Extras, line: &str) -> Stri
         ),
     };
     answer.unwrap_or_else(|why| format!("error {why}"))
+}
+
+fn start_trace(device: &Device, control: &Path, seconds: u64) -> io::Result<String> {
+    let path = control.with_file_name("trace.txt");
+    // A fresh private file for each trace. Don't follow a link or truncate a previous writer's file.
+    match fs::remove_file(&path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let file = File::options().write(true).create_new(true).mode(0o600).open(path)?;
+    device.start_trace(seconds, file)
 }
 
 /// The mode list for a control socket's `modes`: one mode is a size, as a window's would be,
@@ -688,12 +710,13 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
             return Err(error);
         }
         if waiting[1].revents != 0
-            && let Some(listener) = &control_listener
+            && let (Some(listener), Some(control)) = (&control_listener, &options.control)
         {
             let extras = Extras {
                 window: window.map(|window| &**window),
                 view: to_view.as_ref(),
                 export: export_counts.as_deref(),
+                control,
             };
             let modes = (options.modes.as_slice(), &offered);
             serve_control(&mut device, &told, extras, listener, modes);

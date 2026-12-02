@@ -7,11 +7,13 @@ use super::{
 };
 use crate::memory::GuestMemory;
 use crate::profile::{Command, PAGE_BYTES};
+use crate::trace;
 
 pub(super) const WORD_BYTES: u32 = 4;
 /// Where a command's number, its length and its payload lie, in words from its start.
 pub(super) const NUMBER: u32 = 0;
 pub(super) const LENGTH: u32 = 1;
+const STAMP: u32 = 2;
 const PAYLOAD: u32 = 3;
 /// A table of one level names this many pages, and the guard takes no deeper table.
 const MOST_TASK_PAGES: u64 = 4096;
@@ -97,6 +99,7 @@ impl Guard {
     ) -> Step {
         let header = self.profile.ring.header_bytes;
         let start = self.ring.passed;
+        let mut trace = self.trace.wake();
         // The device reads the copy from its read position up to what it was told. The copy
         // only goes into the room after that, so what was judged is what the device reads.
         if !Self::fits_after_read(read, start, target, self.ring.room()) {
@@ -153,7 +156,11 @@ impl Guard {
                 refused.push(Refusal { what, why });
             };
             match self.judge(&words, number, length - header) {
-                Judged::Plain => {}
+                Judged::Plain => {
+                    if let Some(trace) = &mut trace {
+                        trace.commands.push(self.trace_command(&words, number, length));
+                    }
+                }
                 Judged::No(why) => refuse(why),
                 // What came before goes to the device first, so that this one is judged, and then
                 // settled, against what the device has become.
@@ -164,11 +171,18 @@ impl Guard {
                     refuse(Why::BehindARefusedCommand);
                 }
                 Judged::Alone(effect) => {
+                    if let Some(trace) = &mut trace {
+                        trace.commands.push(self.trace_command(&words, number, length));
+                    }
                     break Step { upto: position.wrapping_add(length), effect: Some(effect), stopped: None };
                 }
             }
             words.position = position.wrapping_add(length);
         };
+        if let Some(trace) = &mut trace {
+            trace.judged = self.trace.now();
+            self.trace.passed(0, 0, None, trace);
+        }
         self.ring.passed = step.upto;
         step
     }
@@ -266,10 +280,10 @@ impl Guard {
         };
         match effect {
             Effect::DefineRing { .. } | Effect::DeleteRing { .. } if failed => {}
-            Effect::DefineRing { id, pages, .. } => {
+            Effect::DefineRing { id, pages, stamp_cell } => {
                 let theirs = root + self.child_descriptor(id) - self.shadow.root();
                 self.mirror_now().set_child(id, Some(theirs));
-                self.children.insert(id, Child { pages, passed: 0 });
+                self.children.insert(id, Child { pages, passed: 0, stamp_cell });
             }
             Effect::DeleteRing { id } => {
                 self.mirror_now().set_child(id, None);
@@ -398,6 +412,35 @@ impl Guard {
 
     fn kernel_task_named(&self, id: Option<u32>) -> Result<(), Why> {
         if id == Some(self.profile.task.kernel_task) { Ok(()) } else { Err(Why::NotTheKernelTask) }
+    }
+
+    pub(super) fn trace_command(&self, words: &Words<'_>, number: u32, length: u32) -> trace::Command {
+        let commands = &self.profile.commands;
+        let (kind, resources, buffers) = if [commands.run_buffers, commands.run_buffers_2]
+            .iter()
+            .any(|command| command.number == number)
+        {
+            ("exec", words.payload(1).unwrap_or(0), words.payload(2).unwrap_or(0))
+        } else {
+            let kind = [
+                (commands.delete_resource.number, "delete_resource"),
+                (commands.delete_object.number, "delete_object"),
+                (commands.synchronize.number, "synchronize"),
+                (commands.unmap_memory.number, "unmap"),
+            ]
+            .into_iter()
+            .find_map(|(command, kind)| (command == number).then_some(kind))
+            .unwrap_or("other");
+            (kind, 0, 0)
+        };
+        trace::Command {
+            stamp: words.word(STAMP).unwrap_or(0),
+            end: words.position.wrapping_add(length),
+            kind,
+            length,
+            resources,
+            buffers,
+        }
     }
 
     fn judge_state_page(&self, words: &Words<'_>) -> Result<Judged, Why> {

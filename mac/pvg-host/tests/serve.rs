@@ -67,6 +67,29 @@ fn a_guest_reaches_its_device_through_the_socket_and_shows_a_picture() {
         "error the commands are: frame PATH, modes WxH@R[,WxH@R...], window WxH, status"
     );
 
+    let trace = control.with_file_name("trace.txt");
+    let idle = ask(&control, "trace");
+    assert!(idle.starts_with("ok pvg-host trace 1 now_ns ") && idle.contains(" until_ns 0 "), "{idle}");
+    assert_eq!(ask(&control, "trace soon"), "error trace takes a count of seconds, 0 to end one");
+    assert!(!trace.exists(), "a query must not create trace.txt");
+    let armed = ask(&control, "trace 1");
+    assert!(armed.starts_with("ok pvg-host trace 1 now_ns ") && !armed.contains(" until_ns 0 "), "{armed}");
+    let text = fs::read_to_string(&trace).expect("trace.txt beside the control socket");
+    assert_eq!(text.lines().next(), armed.strip_prefix("ok "));
+    assert_eq!(fs::metadata(&trace).unwrap().permissions().mode() & 0o777, 0o600);
+    let since = Instant::now();
+    loop {
+        let text = fs::read_to_string(&trace).expect("trace.txt");
+        if text.lines().last().is_some_and(|head| head.contains(" until_ns 0 ")) {
+            break;
+        }
+        assert!(since.elapsed() < PATIENCE, "the trace did not expire and flush");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ask(&control, "trace").contains(" until_ns 0 "));
+    assert!(!ask(&control, "trace 60").contains(" until_ns 0 "));
+    assert!(ask(&control, "trace 0").contains(" until_ns 0 "));
+
     // QEMU goes, and the program with it.
     drop(guest.qemu);
     let since = Instant::now();

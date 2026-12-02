@@ -36,6 +36,7 @@ mod framework;
 pub mod guard;
 pub mod memory;
 pub mod profile;
+mod trace;
 
 #[cfg(target_os = "macos")]
 pub use device::{Config, Device, Event, Frame, Mode, Source};

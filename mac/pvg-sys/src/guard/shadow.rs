@@ -233,6 +233,7 @@ struct StateMirror {
 /// guest's register accesses and the framework's threads, which raise interrupts: what the device
 /// wrote has to be in the guest's memory before the guest hears of it.
 pub struct Mirror {
+    pub(crate) trace: std::sync::Arc<crate::trace::Trace>,
     profile: &'static Profile,
     guest: GuestMemory,
     shadow: Shadow,
@@ -251,6 +252,7 @@ impl Mirror {
     pub fn new(profile: &'static Profile, guest: GuestMemory, shadow: Shadow) -> Self {
         let stamps = vec![0; profile.ring.stamp_cells as usize];
         Self {
+            trace: Default::default(),
             profile,
             guest,
             shadow,
@@ -264,6 +266,7 @@ impl Mirror {
 
     /// The ring is on, at this place in the guest's memory, or off. The stamp cells start empty.
     pub fn set_ring(&mut self, guest_ring: Option<u64>) {
+        self.trace.forget_rings();
         self.ring = guest_ring;
         self.stamps.fill(0);
         self.shadow.memory.zero(self.shadow.ring(), self.stamps.len() as u64 * WORD_BYTES);
@@ -286,6 +289,7 @@ impl Mirror {
     /// A child ring is defined, with its descriptor at this place in the guest's root page, or
     /// gone.
     pub fn set_child(&mut self, id: u32, guest_descriptor: Option<u64>) {
+        self.trace.forget_ring(id);
         match guest_descriptor {
             Some(descriptor) => self.children.insert(id, descriptor),
             None => self.children.remove(&id),
@@ -295,12 +299,14 @@ impl Mirror {
     /// A stamp cell gets a new user: whatever stamp it held is nobody's.
     pub fn empty_stamp_cell(&mut self, cell: u32) {
         if let Some(last) = self.stamps.get_mut(cell as usize) {
+            self.trace.forget_cell(cell);
             *last = 0;
             self.shadow.memory.set_word(self.shadow.ring() + u64::from(cell) * WORD_BYTES, 0);
         }
     }
 
     pub fn clear(&mut self) {
+        self.trace.forget_rings();
         self.ring = None;
         self.stamps.fill(0);
         self.states = [const { None }; PORTS as usize];
@@ -345,9 +351,13 @@ impl Mirror {
         let display = &self.profile.display;
         let shadow = &self.shadow.memory;
         if let Some(ring) = self.ring {
+            let tracing = self.trace.active();
             for (cell, last) in self.stamps.iter_mut().enumerate() {
                 let at = cell as u64 * WORD_BYTES;
                 if let Some(stamp) = shadow.word(self.shadow.ring() + at).filter(|stamp| stamp != last) {
+                    if tracing {
+                        self.trace.stamped(cell as u32, stamp);
+                    }
                     self.guest.set_word(ring + at, stamp);
                     *last = stamp;
                 }
