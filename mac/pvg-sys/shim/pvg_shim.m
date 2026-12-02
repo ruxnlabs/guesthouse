@@ -798,3 +798,28 @@ pvg_watch_reasons(void (*seen)(void *context, const char *reason), void *context
    reason_context = context;
    reason_next = objc_setExceptionPreprocessor(show_reason);
 }
+
+// Kosmodrom (Mesa's bridge/remote/PROTOCOL.md section 7): the IOSurface the mapper made over a
+// guest surface, by the surface's mapping id, for the helper to render into straight.
+// `retainSurfaceWithMappingID:` is not in public headers either; like `reset` it is a method the
+// mapper answers to at run time, asked here only if it answers.
+@interface PGIOSurfaceHostDevice (Surfaces)
+- (IOSurfaceRef)retainSurfaceWithMappingID:(uint64_t)mapping CF_RETURNS_RETAINED;
+@end
+
+// The mapper's IOSurface under a mapping id, retained for the caller (who CFReleases it), or NULL
+// if the mapper has none under that id or doesn't answer the question. Any thread.
+void *
+pvg_frame_source_retain_surface(void *source, uint32_t mapping)
+{
+   PVGHost *host = (__bridge PVGHost *)source;
+   @autoreleasepool {
+      @try {
+         if (!mapping || ![host->mapper respondsToSelector:@selector(retainSurfaceWithMappingID:)])
+            return NULL;
+         return (void *)[host->mapper retainSurfaceWithMappingID:mapping];
+      } @catch (id thrown) {
+         return NULL;
+      }
+   }
+}

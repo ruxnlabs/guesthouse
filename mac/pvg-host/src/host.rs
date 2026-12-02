@@ -6,6 +6,7 @@
 //! whatever thread the framework raises them on, often from inside a write that is being served,
 //! so the socket's writing end has a lock.
 
+use crate::bypass::{self, Bypass};
 use crate::export::{self, Shown};
 use crate::guest_ram::{self, Shared};
 use crate::picture::{self, ModeText};
@@ -306,13 +307,16 @@ fn bind_private(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+/// What `greet` hands back: the socket's two ends, the device, and Kosmodrom if it is offered.
+type Greeted = (UnixStream, Arc<Mutex<UnixStream>>, Device, Option<Bypass>);
+
 /// Waits for QEMU, takes the guest's memory from it, and makes the device over it.
 fn greet(
     options: &Options,
     told: &Arc<Told>,
     view: Option<Sender<View>>,
     export: Option<Sender<Shown>>,
-) -> io::Result<(UnixStream, Arc<Mutex<UnixStream>>, Device)> {
+) -> io::Result<Greeted> {
     let listener = bind_private(&options.socket)?;
     eprintln!("pvg-host: waiting for QEMU on {}", options.socket.display());
     let (mut from_qemu, _) = listener.accept()?;
@@ -345,6 +349,7 @@ fn greet(
         shared.push(Shared { guest_address, length, file_offset, file });
     }
     let memory = guest_ram::map(shared)?;
+    let kosm = bypass::offered().map(|taker| (taker, memory.clone()));
 
     let to_qemu = Arc::new(Mutex::new(from_qemu.try_clone()?));
     let interrupts = Arc::clone(&to_qemu);
@@ -369,7 +374,7 @@ fn greet(
         serial: 1,
         modes: modes(&options.modes),
     };
-    let device = Device::new(memory, &config, move |event| match event {
+    let mut device = Device::new(memory, &config, move |event| match event {
         Event::Interrupt { source, vector: _ } => {
             heard.interrupts.fetch_add(1, Ordering::Relaxed);
             // The guest's function has one vector for each of the two devices.
@@ -401,11 +406,33 @@ fn greet(
         }
     })
     .map_err(io::Error::other)?;
-    send(
-        &to_qemu,
-        Answer::Ready { device_bytes: device.register_bytes(), mapper_bytes: device.mapper_register_bytes() },
-    )?;
-    Ok((from_qemu, to_qemu, device))
+    let (device_bytes, mapper_bytes) = (device.register_bytes(), device.mapper_register_bytes());
+    let Some((taker, kosm_memory)) = kosm else {
+        send(&to_qemu, Answer::Ready { device_bytes, mapper_bytes })?;
+        return Ok((from_qemu, to_qemu, device, None));
+    };
+    // Kosmodrom: READY offers it, and QEMU answers with the doorbell's file at once.
+    to_qemu.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).write_all(&bypass::transport::ready(
+        device_bytes,
+        mapper_bytes,
+        true,
+    ))?;
+    let (message, file) = guest_ram::receive(&mut from_qemu)?;
+    let (true, Some(file)) = (bypass::transport::is_doorbell(&message), file) else {
+        return Err(io::Error::other("QEMU took no Kosmodrom: its answer to READY is no doorbell"));
+    };
+    let raising = Arc::clone(&to_qemu);
+    let mut kosm = Bypass::new(
+        taker,
+        kosm_memory,
+        Arc::new(move || {
+            let _ = send(&raising, Answer::Interrupt(bypass::transport::VECTOR));
+        }),
+        device.frame_source(),
+    );
+    kosm.doorbell(file);
+    eprintln!("pvg-host: kosm is offered, with a doorbell");
+    Ok((from_qemu, to_qemu, device, Some(kosm)))
 }
 
 /// Does one register read for the guest. A read of a width the registers don't have is zero.
@@ -640,7 +667,7 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
     let to_view = window.map(|_| view.clone());
     let (to_export, exported) = mpsc::channel();
     let stop_export = to_export.clone();
-    let (mut from_qemu, to_qemu, mut device) =
+    let (mut from_qemu, to_qemu, mut device, mut kosm) =
         greet(options, &told, window.map(|_| view), publisher.as_ref().map(|_| to_export))?;
     eprintln!("pvg-host: the device is made, {} bytes of registers", device.register_bytes());
     // Declared after the device, so dropped before it.
@@ -779,6 +806,9 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
             }
             Some(Request::Reset) => {
                 SERVING.set(Step::Reset);
+                if let Some(kosm) = &mut kosm {
+                    kosm.reset();
+                }
                 match device.reset() {
                     Ok(()) => 0,
                     // The device can't be reset any more, and a process has room for one device.
@@ -794,6 +824,8 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
                     Err(error) => return Err(io::Error::other(error)),
                 }
             }
+            // Kosmodrom's messages have no answer.
+            None if kosm.as_mut().is_some_and(|kosm| kosm.message(&message)) => continue,
             _ => return Err(io::Error::other("QEMU sent a message this process doesn't know")),
         };
         send(&to_qemu, Answer::Reply(value))?;

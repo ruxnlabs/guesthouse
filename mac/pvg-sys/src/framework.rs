@@ -115,6 +115,7 @@ unsafe extern "C" {
     fn pvg_frame_source_metal(source: *mut c_void) -> *mut c_void;
     fn pvg_frame_source_texture_usage(source: *mut c_void) -> u64;
     fn pvg_frame_source_draw_texture(source: *mut c_void, texture: *mut c_void) -> bool;
+    fn pvg_frame_source_retain_surface(source: *mut c_void, mapping: u32) -> *mut c_void;
 }
 
 fn tell(context: *mut c_void, event: Event) {
@@ -317,6 +318,14 @@ impl FrameSource {
     pub fn metal_device(&self) -> *mut c_void {
         // SAFETY: the source is live; the call only reads it.
         unsafe { pvg_frame_source_metal(self.source) }
+    }
+
+    /// Kosmodrom's display: the `IOSurfaceRef` the mapper made over the guest surface with
+    /// this mapping id, retained for the caller, who must `CFRelease` it; null if the mapper has
+    /// none under that id. The surface's pixels are the guest's pages. Any thread.
+    pub fn retain_surface(&self, mapping: u32) -> *mut c_void {
+        // SAFETY: the source is live; the call only reads it and hands back a hold of its own.
+        unsafe { pvg_frame_source_retain_surface(self.source, mapping) }
     }
 
     /// The `MTLTextureUsage` a texture for [`FrameSource::draw_into`] has to allow.

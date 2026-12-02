@@ -34,6 +34,14 @@ That leaves QEMU, the libraries it needs, its firmware and licences, and the gra
 
 The graphics process and the guard are s3k000's work.
 
+### Kosmodrom
+
+Kosmodrom is a second way for a Linux guest's Vulkan to reach the Mac's GPU, beside the device. A program's KosmicKrisp, built with Mesa's `-Dkosmickrisp-bridge=kosm`, writes its work as records into guest memory; `libkosm_host.dylib`, built from Mesa's `src/kosmickrisp/bridge/remote/host/`, reads them in place in the graphics process and replays them on Metal. Mesa's `src/kosmickrisp/bridge/remote/PROTOCOL.md` describes the records. The desktop and the display stay on the device.
+
+It is on when `libkosm_host.dylib` lies beside `guesthouse-pvg-host` (in the app, `Contents/Helpers/`) and loads with the interface the graphics process speaks. Then the process offers it to QEMU, `pvg-fwd` gives the guest BAR 4 and a third interrupt (`qemu/mac/patches/0012`), and the guest's driver takes it if its protocol has the same major version. Otherwise the device is what it was, and nothing is said to the guest. `GUESTHOUSE_KOSM_HOST` names another dylib for a try, and set but empty turns Kosmodrom off.
+
+Its records do not pass the guard: they never reach the device. The dylib checks them itself, as section 9 of `PROTOCOL.md` says, and section 14 lists what it does not keep apart yet, among them one guest process's shaders from another's memory. This repository doesn't build the dylib yet, so the app has none and Kosmodrom stays off in it.
+
 ### The picture before a driver
 
 A guest's firmware and installer show on the device only if the device carries a driver for them: its option ROM. The framework names one (`guesthouse-pvg-host --option-rom` prints where), but it is an x86-64 image and the guests here are arm64, so it is not used. `mac/pvgfb` is our own: a small UEFI driver that puts a framebuffer on the device and publishes it as a Graphics Output Protocol. The app gives it to every machine it installs, Windows or Ubuntu (it is copied into the machine's folder and named by `option_rom` in `machine.json`), so the boot prompt and Setup's pages show, and so does Windows until its driver runs. A machine made from a disk image you chose has one only if you give it one.

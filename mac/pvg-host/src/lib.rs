@@ -45,6 +45,8 @@
 //!   then never made the Mac's active app. `--power SOCKET` gives a window without input QEMU's
 //!   monitor socket for its close button alone: in every mode the close presses the guest's power
 //!   button, and the window stays until QEMU has gone.
+//! - `bypass`: Kosmodrom, a second way for a Linux guest's Vulkan to the GPU, beside the device;
+//!   on when `libkosm_host.dylib` lies beside this program.
 //! - `export`: the guest's pictures for other processes, with `--frames`, from a thread of
 //!   their own.
 //!
@@ -63,6 +65,8 @@
 // Tests read their own sockets with plain `read_line`.
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+#[cfg(target_os = "macos")]
+mod bypass;
 #[cfg(target_os = "macos")]
 mod export;
 #[cfg(target_os = "macos")]

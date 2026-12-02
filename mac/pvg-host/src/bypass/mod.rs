@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Kosmodrom, the second way to the Mac's GPU: a Linux guest's KosmicKrisp writes its records into
+//! memory this process reads in place (Mesa's `src/kosmickrisp/bridge/remote/PROTOCOL.md`; the
+//! bytes are its `kosm_protocol.h`). The display and the desktop stay on the device; Kosmodrom runs
+//! beside it.
+//!
+//! When it is on, for every guest, with no switch for a person to set:
+//!
+//! 1. This process offers it when `libkosm_host.dylib` (built from Mesa's `bridge/remote/host/` by
+//!    `mac/build-kosm-host.sh`) lies beside this program, as in an app's `Contents/Helpers/`, and
+//!    loads with this process's interface (`dylib::check`, before READY). Then READY says so and
+//!    QEMU gives the guest's function BAR 4 and MSI vector 2; otherwise the device has no BAR 4.
+//! 2. The guest's kernel driver takes it when it finds BAR 4 and the dylib's answer in the device
+//!    page has its own protocol major version (`kosm_protocol.h`); then its programs may use it.
+//! 3. Anything else, and the guest is on the device's own way (PVG) as before, and nobody is asked
+//!    or told: no BAR 4, no answer in time, another major version, or a program that does not ask
+//!    for Kosmodrom. A guest's driver that has no Kosmodrom ignores BAR 4.
+//!
+//! `GUESTHOUSE_KOSM_HOST=/path/libkosm_host.dylib` names another dylib for a try, and set but empty
+//! turns Kosmodrom off. `GUESTHOUSE_KOSM=stub` takes the stub consumer (`stub`), which plays the
+//! helper's side of the rings without Metal, for the transport's own tests.
+//!
+//! The consumer gets three things from here: the device page and the kernel block as guest memory
+//! ([`memory::Window`]), the doorbell's file, and a way to raise vector 2 ([`Raise`]).
+//!
+//! - `transport`: Kosmodrom's messages on QEMU's socket (READY's bit, DOORBELL, SETUP, CLOCK).
+//! - `memory`: guest physical addresses as places here.
+//! - `surface`: the mapper's IOSurfaces by mapping id, for the dylib.
+//! - `stub`: the stub consumer.
+//! - `dylib`: the helper's real side, `libkosm_host`.
+
+mod dylib;
+pub mod memory;
+mod stub;
+pub mod surface;
+pub mod transport;
+
+use crate::wire::MESSAGE_BYTES;
+use guesthouse_pvg_sys::{FrameSource, GuestMemory};
+use std::ffi::OsString;
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
+
+/// Raises Kosmodrom's MSI vector in the guest (through QEMU's socket).
+pub type Raise = Arc<dyn Fn() + Send + Sync>;
+
+/// What takes the guest's side of Kosmodrom in this process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Taker {
+    /// `libkosm_host` at this path, loaded and of this helper's interface.
+    Dylib(OsString),
+    /// The stub consumer (`GUESTHOUSE_KOSM=stub`).
+    Stub,
+}
+
+/// Whether this process offers Kosmodrom, and with what: the stub if the environment asks for it,
+/// else a `libkosm_host` that loads and speaks this helper's interface. Asked once, before READY.
+pub fn offered() -> Option<Taker> {
+    if std::env::var("GUESTHOUSE_KOSM").is_ok_and(|value| value == "stub") {
+        return Some(Taker::Stub);
+    }
+    let path = dylib::wanted()?;
+    match dylib::check(&path) {
+        Ok(()) => Some(Taker::Dylib(path)),
+        Err(why) => {
+            eprintln!("pvg-host: kosm: not offered: {why}");
+            None
+        }
+    }
+}
+
+/// The consumer that runs: dropped, it stops.
+enum Consumer {
+    Stub(#[allow(dead_code)] stub::Running),
+    Dylib(#[allow(dead_code)] dylib::Running),
+}
+
+/// Kosmodrom's state in this process: what QEMU handed over, and the consumer while one runs.
+pub struct Bypass {
+    taker: Taker,
+    memory: GuestMemory,
+    raise: Raise,
+    doorbell: Option<OwnedFd>,
+    counter_offset: u64,
+    running: Option<Consumer>,
+    surfaces: surface::Surfaces,
+    /// +1 at each start of a consumer, for the device page's helper_epoch (the dylib's).
+    epoch: u32,
+}
+
+impl Bypass {
+    pub fn new(taker: Taker, memory: GuestMemory, raise: Raise, source: FrameSource) -> Self {
+        let surfaces = surface::Surfaces::new(source);
+        Self { taker, memory, raise, doorbell: None, counter_offset: 0, running: None, surfaces, epoch: 0 }
+    }
+
+    /// The doorbell's read end, from QEMU's DOORBELL.
+    pub fn doorbell(&mut self, file: OwnedFd) {
+        self.doorbell = Some(file);
+    }
+
+    /// A message the device's loop doesn't know: `true` if it was Kosmodrom's. None is answered.
+    pub fn message(&mut self, message: &[u8; MESSAGE_BYTES]) -> bool {
+        if let Some(offset) = transport::clock(message) {
+            self.counter_offset = offset;
+            if let Some(Consumer::Stub(running)) = &self.running {
+                running.clock(offset);
+            }
+            return true;
+        }
+        let Some(setup) = transport::setup(message) else { return false };
+        // A second SETUP is a guest that started again: what ran goes first.
+        self.running = None;
+        let doorbell = self.doorbell.as_ref().and_then(|file| file.try_clone().ok());
+        let raise = Arc::clone(&self.raise);
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+        let started = match &self.taker {
+            Taker::Dylib(path) => dylib::start(
+                path,
+                &self.memory,
+                setup,
+                doorbell,
+                raise,
+                self.counter_offset,
+                self.epoch,
+                Some(self.surfaces.callback()),
+            )
+            .map(Consumer::Dylib),
+            Taker::Stub => {
+                stub::start(&self.memory, setup, doorbell, raise, self.counter_offset).map(Consumer::Stub)
+            }
+        };
+        match started {
+            Ok(running) => {
+                let kind = if matches!(running, Consumer::Dylib(_)) { "libkosm_host" } else { "stub" };
+                eprintln!(
+                    "pvg-host: kosm {kind}: kernel block at {:#x} ({:#x} bytes), device page at {:#x}",
+                    setup.kernel_block, setup.kernel_block_bytes, setup.device_page
+                );
+                self.running = Some(running);
+            }
+            Err(why) => eprintln!("pvg-host: kosm: no consumer: {why}"),
+        }
+        true
+    }
+
+    /// The guest was reset: its pages are no longer Kosmodrom's.
+    pub fn reset(&mut self) {
+        self.running = None;
+    }
+}
