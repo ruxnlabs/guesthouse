@@ -111,6 +111,17 @@ pub fn qemu_has_audio(program: &Path, backend: &str) -> bool {
     })
 }
 
+/// Whether QEMU can run a machine's processors in x86's memory ordering (`-accel hvf,tso=on`,
+/// qemu/mac/patches/0013-hvf-tso.patch). It is asked with a value the option does not take, so
+/// that it ends before it makes a machine either way: a QEMU with the option says what it
+/// expects, one without says it has no such property.
+pub fn qemu_has_tso(program: &Path) -> bool {
+    cached(program, "accel tso", || {
+        say(program, &["-M", "none", "-accel", "hvf,tso=ask"])
+            .is_some_and(|text| text.contains("'tso' expects"))
+    })
+}
+
 /// What the graphics process says to `status`: a line such as `ok picture 1024x768 presented 9
 /// read 3 frames 803 refused 0 spoiled false published 803 skipped 0 dropped 0 failed 0`,
 /// as JSON: every word followed by a number becomes a number, `picture` stays "WxH".
@@ -185,6 +196,23 @@ mod tests {
         assert!(!qemu_has_audio(&plays, "audio"));
         assert!(!qemu_has_audio(Path::new("/no/such/program"), "coreaudio"));
         let _ = (std::fs::remove_file(plays), std::fs::remove_file(silent));
+    }
+
+    #[test]
+    fn a_qemu_is_asked_whether_it_knows_x86_ordering() {
+        // What the patched QEMU and the one before it answer to `-accel hvf,tso=ask`.
+        let knows = script(
+            "tso",
+            r#"echo "qemu-system-aarch64: -accel hvf,tso=ask: Parameter 'tso' expects 'on' or 'off'" >&2; exit 1"#,
+        );
+        let doesnt = script(
+            "notso",
+            r#"echo "qemu-system-aarch64: -accel hvf,tso=ask: Property 'hvf-accel.tso' not found" >&2; exit 1"#,
+        );
+        assert!(qemu_has_tso(&knows));
+        assert!(!qemu_has_tso(&doesnt));
+        assert!(!qemu_has_tso(Path::new("/no/such/program")));
+        let _ = (std::fs::remove_file(knows), std::fs::remove_file(doesnt));
     }
 
     #[test]

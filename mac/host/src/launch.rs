@@ -14,6 +14,8 @@
 //! desktop should draw at, as a firmware file the guest reads (`SCALE_FILE`); and a sound card
 //! (`SOUND_CARD`). A Windows machine's line is run.sh's, plus the relative mouse that both kinds
 //! have beside the tablet, for games (`RELATIVE_MOUSE`). Both get the clipboard's port last.
+//! A Linux machine whose `machine.json` asks for it runs its processors in x86's memory
+//! ordering (`Launch::tso`), and is told so (`TSO_FILE`).
 
 use guesthouse_basics::text::qemu_value;
 use std::path::{Path, PathBuf};
@@ -46,6 +48,16 @@ pub const KEYBOARD_FILE: &str = "opt/com.ruxn.guesthouse/keyboard";
 /// guest with virtio-win's serial driver (`vioser`) as `\\.\Global\NAME`.
 pub const PORTS_DEVICE: &str = "virtio-serial-pci,id=ports";
 pub const CLIPBOARD_PORT: &str = crate::clipboard::PORT_NAME;
+
+/// The firmware file a Linux guest learns from that its processors run in x86's memory ordering:
+/// `1`, there only when they do. Only then may the guest turn off the ordering FEX makes for x86
+/// programs.
+pub const TSO_FILE: &str = "opt/com.ruxn.guesthouse/tso";
+
+/// QEMU's accelerator, and the same with every processor in the Mac's TSO mode, x86's ordering of
+/// loads and stores (qemu/mac/patches/0013-hvf-tso.patch).
+pub const ACCEL: &str = "hvf";
+pub const ACCEL_TSO: &str = "hvf,tso=on";
 
 /// A machine's second pointer, for games (Linux and Windows both have a stock driver for it): a game that holds the pointer reads how far it
 /// moved, which the tablet cannot say. The window sends it motion while it has taken the pointer
@@ -138,6 +150,10 @@ pub struct Launch {
     /// off, as on the Linux host). Off, the card is still there and plays into nothing, as with a
     /// QEMU that cannot play.
     pub sound_on: bool,
+    /// Whether a Linux machine's processors run in x86's memory ordering (`ACCEL_TSO`), from
+    /// `machine.json`'s `tso`; the agent turns it off again when its QEMU does not know the option.
+    /// Not passed to other guests.
+    pub tso: bool,
     pub cores: u32,
     pub memory_mb: u64,
     pub disk: PathBuf,
@@ -220,7 +236,11 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         add(&["-M", "virt,memory-backend=ram"]);
         add(&["-object", &format!("memory-backend-shm,id=ram,size={}M", launch.memory_mb)]);
     }
-    add(&["-M", "virt", "-accel", "hvf", "-cpu", "host"]);
+    // Only a Linux machine has its scale as a file for the guest to read, and its processors in
+    // x86's ordering when it asks.
+    let linux = launch.kind == LINUX;
+    let tso = linux && launch.tso;
+    add(&["-M", "virt", "-accel", if tso { ACCEL_TSO } else { ACCEL }, "-cpu", "host"]);
     add(&["-m", &launch.memory_mb.to_string()]);
     add(&["-smp", &launch.cores.to_string()]);
     add(&["-drive", &format!("if=pflash,format=raw,readonly=on,file={}", value(&launch.firmware_code))]);
@@ -240,6 +260,9 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         add(&["-fw_cfg", &format!("name={SCALE_FILE},string={}", launch.scale)]);
         if let Some(keyboard) = &launch.keyboard {
             add(&["-fw_cfg", &format!("name={KEYBOARD_FILE},string={}", qemu_value(keyboard))]);
+        }
+        if tso {
+            add(&["-fw_cfg", &format!("name={TSO_FILE},string=1")]);
         }
     }
     add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd", "-device", "usb-tablet"]);
@@ -378,6 +401,7 @@ mod tests {
             keyboard: None,
             sound: false,
             sound_on: true,
+            tso: false,
             cores: 4,
             memory_mb: 6144,
             disk: "/m/win/win.img".into(),
@@ -644,6 +668,37 @@ mod tests {
             assert!(!args.iter().any(|arg| arg == "-fw_cfg"), "{kind}");
             assert!(args.windows(2).any(|pair| pair == ["-netdev", NETWORK]), "{kind}");
             assert!(args.windows(2).any(|pair| pair == ["-device", NETWORK_DEVICE]), "{kind}");
+        }
+    }
+
+    /// A Linux machine that asks runs every processor in x86's ordering and is told so after its
+    /// keyboard; without the key, and for any other kind, the line is as before.
+    #[test]
+    fn a_linux_machine_that_asks_for_x86_ordering_gets_it_and_is_told_and_no_other_machine_is() {
+        let linux = Launch { kind: LINUX.into(), keyboard: Some("de".into()), ..guarded() };
+        let plain = qemu_args(&linux);
+        let ordered = qemu_args(&Launch { tso: true, ..linux.clone() });
+        let accel = |args: &[String]| args.windows(2).find(|pair| pair[0] == "-accel").unwrap()[1].clone();
+        assert_eq!(accel(&plain), "hvf");
+        assert_eq!(accel(&ordered), "hvf,tso=on");
+        assert!(!plain.iter().any(|arg| arg.contains("tso")));
+        let keyboard = ordered.iter().position(|arg| arg.contains("guesthouse/keyboard")).unwrap();
+        assert_eq!(
+            ordered[keyboard + 1..keyboard + 3],
+            ["-fw_cfg", "name=opt/com.ruxn.guesthouse/tso,string=1"]
+        );
+        // Nothing else moves.
+        let mut want = plain.clone();
+        let hvf = want.iter().position(|arg| arg == "hvf").unwrap();
+        want[hvf] = "hvf,tso=on".into();
+        want.splice(
+            keyboard + 1..keyboard + 1,
+            ["-fw_cfg", "name=opt/com.ruxn.guesthouse/tso,string=1"].map(String::from),
+        );
+        assert_eq!(ordered, want);
+        for kind in ["windows", "Linux", "other"] {
+            let other = qemu_args(&Launch { kind: kind.into(), tso: true, ..guarded() });
+            assert!(!other.iter().any(|arg| arg.contains("tso")), "{kind}");
         }
     }
 

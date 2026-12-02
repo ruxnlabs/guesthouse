@@ -9,6 +9,7 @@ fn launch() -> Launch {
         keyboard: None,
         sound: false,
         sound_on: true,
+        tso: false,
         cores: 2,
         memory_mb: 4096,
         disk: "/m/w/disk.img".into(),

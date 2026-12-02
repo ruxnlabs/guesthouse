@@ -507,7 +507,16 @@ impl Agent {
         let sound = launch.kind == launch::LINUX
             && launch.sound_on
             && crate::probe::qemu_has_audio(&qemu, launch::SOUND_BACKEND);
-        let launch = &Launch { sound, ..launch.clone() };
+        // A Linux machine's processors in x86's ordering when it asks and this QEMU knows how;
+        // otherwise as any other, and the guest is not told.
+        let tso = launch.tso && crate::probe::qemu_has_tso(&qemu);
+        if launch.tso && !tso {
+            eprintln!(
+                "guesthouse-agent: {id}: machine.json asks for tso, but {} does not know -accel hvf,tso=on: started without it",
+                qemu.display()
+            );
+        }
+        let launch = &Launch { sound, tso, ..launch.clone() };
         let host = match launch.graphics {
             Graphics::Qemu => None,
             Graphics::Guarded => Some(self.check_guarded(&qemu, pvg_host)?),

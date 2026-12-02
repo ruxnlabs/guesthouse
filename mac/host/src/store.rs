@@ -109,6 +109,11 @@ struct Settings {
     graphics: Graphics,
     #[serde(default)]
     remote_port: Option<u16>,
+    /// A Linux machine's processors in x86's memory ordering (`launch::ACCEL_TSO`), which FEX's
+    /// x86 programs then run without ordering of their own. Off without the key; no window sets
+    /// it yet.
+    #[serde(default)]
+    tso: bool,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -339,6 +344,8 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         // The QEMU's, when the machine starts (agent).
         sound: false,
         sound_on: settings.sound,
+        // Asked for here; the agent leaves it off when its QEMU does not know it.
+        tso: settings.kind == crate::launch::LINUX && settings.tso,
         host_socket: run_dir.join("host.sock"),
         host_control: run_dir.join("control.sock"),
         cores: settings.cores,
@@ -641,6 +648,32 @@ mod tests {
         assert_eq!(modes(&machines)[0], "1600x700@60");
         fs::write(folder.join(SCREEN_MODE_FILE), "99999x1@60\n").unwrap();
         assert_eq!(modes(&machines)[0], "1920x1080@60");
+    }
+
+    #[test]
+    fn only_a_linux_machine_whose_file_says_tso_true_asks_for_x86_ordering() {
+        let store = scratch();
+        let machines = store.join("Machines");
+        for (id, kind, tso) in [
+            ("on", "linux", r#", "tso": true"#),
+            ("off", "linux", r#", "tso": false"#),
+            ("none", "linux", ""),
+            ("win", "windows", r#", "tso": true"#),
+        ] {
+            add_machine(
+                &machines,
+                id,
+                &format!(
+                    r#"{{"name": "{id}", "kind": "{kind}", "cores": 1, "memory_mb": 1, "disk": "d",
+                        "firmware_code": "c", "firmware_vars": "v"{tso}}}"#
+                ),
+            );
+        }
+        let tso = |id: &str| find(&machines, id).unwrap().launch.unwrap().tso;
+        assert!(tso("on"));
+        assert!(!tso("off"));
+        assert!(!tso("none"));
+        assert!(!tso("win"));
     }
 
     #[test]
