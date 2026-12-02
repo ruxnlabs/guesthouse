@@ -1,0 +1,345 @@
+From: Guesthouse packaging
+Subject: [PATCH] ThunkFastFPCR: Vulkan thunk crossings without the FPCR switch
+
+THIS PATCH WAS WRITTEN WITH AN AI ASSISTANT (CLAUDE) AND IS NOT PART OF FEX.
+FEX does not take AI-written code (its CONTRIBUTING.md). Do not send it, or
+anything made from it, upstream: no pull request, issue or mail to FEX-Emu.
+It lives only in Guesthouse's fex-emu package for Guesthouse's Fedora guests,
+and bugs it may cause belong to Guesthouse, not to FEX.
+
+What it does: a crossing from x86 code into a host library through a thunk
+clears FPCR's AFP bits (NEP, AH, FIZ) on the way in and sets them again on the
+way out. For eleven Vulkan functions (descriptor set allocation and update,
+and the vkCmdBind and vkCmdSetStencil kind) whose host side in Guesthouse's
+KosmicKrisp driver has no floating-point instruction that those bits change,
+the guest's thunk library calls them through a "fast" alias of the callback
+stub, and FEX's JIT leaves FPCR as it is around the call, putting it back only
+if the host side changed it. Option ThunkFastFPCR, on by default;
+FEX_THUNKFASTFPCR=0, or "ThunkFastFPCR": "0" in an AppConfig, turns it off.
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+index 602b2a5..1dfba41 100644
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -10,6 +10,15 @@
+           "Can cause long JIT compilation times and stutter"
+         ]
+       },
++      "ThunkFastFPCR": {
++        "Type": "bool",
++        "Default": "true",
++        "AffectsCodeGen": "true",
++        "Desc": [
++          "Guesthouse packaging patch, AI-written, not part of FEX: thunks the guest marks fast (their fast alias)",
++          "run their host side with the guest's FPCR, without the two FPCR writes of a crossing"
++        ]
++      },
+       "MaxInst": {
+         "Type": "int32",
+         "Default": "5000",
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 9b91055..3680bfe 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -351,6 +351,7 @@ public:
+     bool NeedsPendingInterruptFaultCheck {false};
+ 
+     FEX_CONFIG_OPT(Multiblock, MULTIBLOCK);
++    FEX_CONFIG_OPT(ThunkFastFPCR, THUNKFASTFPCR);
+     FEX_CONFIG_OPT(SingleStepConfig, SINGLESTEP);
+     FEX_CONFIG_OPT(GdbServer, GDBSERVER);
+     FEX_CONFIG_OPT(Is64BitMode, IS64BIT_MODE);
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index 12b8144..ee0ca90 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -636,7 +636,7 @@ void Arm64Emitter::PopCalleeSavedRegisters() {
+ 
+ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options) {
+ #ifndef VIXL_SIMULATOR
+-  if (EmitterCTX->HostFeatures.SupportsAFP) {
++  if (Options.AFP && EmitterCTX->HostFeatures.SupportsAFP) {
+     // Enable AFP features when filling JIT state.
+     mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+ 
+@@ -680,7 +680,7 @@ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Regi
+ 
+ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options) {
+ #ifndef VIXL_SIMULATOR
+-  if (EmitterCTX->HostFeatures.SupportsAFP) {
++  if (Options.AFP && EmitterCTX->HostFeatures.SupportsAFP) {
+     // Disable AFP features when spilling registers.
+     //
+     // Disable FPCR.NEP and FPCR.AH and FPCR.FIZ
+@@ -823,7 +823,7 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
+     msr(ARMEmitter::SystemRegister::NZCV, TmpReg);
+   }
+ 
+-  FillSpecialRegs(TmpReg, TmpReg2, {.SetFIZ = true, .SetPredRegs = Options.FPRs});
++  FillSpecialRegs(TmpReg, TmpReg2, {.SetFIZ = true, .SetPredRegs = Options.FPRs, .AFP = Options.AFP});
+ 
+   if (Options.FPRs) {
+     if (EmitterCTX->HostFeatures.SupportsAVX() && EmitterCTX->HostFeatures.SupportsSVE256()) {
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+index 5ad6e7b..a24f591 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -142,6 +142,9 @@ protected:
+     // with certain canned values that accelerate some operations. Will (obviously)
+     // not load predicates, even if set to true, on host systems that do not support SVE.
+     bool SetPredRegs {};
++
++    // Guesthouse packaging patch (AI-written, not part of FEX): whether to set FPCR's AFP bits at all.
++    bool AFP {true};
+   };
+   void FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options);
+ 
+@@ -154,6 +157,9 @@ protected:
+     uint32_t FPRSpillMask {~0U};
+     bool FPRs {true};
+     bool NZCV {true};
++    // Guesthouse packaging patch (AI-written, not part of FEX): clear FPCR's AFP bits (NEP, AH, FIZ) for host code.
++    // False only for thunks marked fast (ThunkFastFPCR).
++    bool AFP {true};
+   };
+ 
+   struct FillStaticRegOptions final {
+@@ -163,6 +169,8 @@ protected:
+     uint32_t FPRFillMask {~0U};
+     bool FPRs {true};
+     bool NZCV {true};
++    // Guesthouse packaging patch: set FPCR's AFP bits again for JIT code (see SpillStaticRegOptions::AFP).
++    bool AFP {true};
+   };
+ 
+   void SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options);
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index c2b1d8e..3ad43cc 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -296,11 +296,24 @@ DEF_OP(Thunk) {
+   // X0: CTX
+   // X1: Args (from guest stack)
+ 
++  // Guesthouse packaging patch (AI-written, not part of FEX): a thunk marked fast leaves FPCR as the guest has it (AFP bits
++  // NEP/AH/FIZ set) while the host function runs: two FPCR writes less a crossing. Its host side was checked to
++  // be indifferent to those bits (a static check of the driver's machine code). After the call FPCR is put back only if the host
++  // changed it (a callback into the guest, say).
++  const bool FastFPCR = CTX->Config.ThunkFastFPCR() && CTX->HostFeatures.SupportsAFP && CTX->ThunkHandler &&
++                        CTX->ThunkHandler->IsFastThunk(Op->ThunkNameHash);
++
+   // spill to ctx before ra64 spill
+   SpillStaticRegs(TMP1, {
+                           .NZCV = false,
++                          .AFP = !FastFPCR,
+                         });
+ 
++  if (FastFPCR) {
++    mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
++    stp<ARMEmitter::IndexType::PRE>(TMP1, ARMEmitter::XReg::zr, ARMEmitter::Reg::rsp, -16);
++  }
++
+   PushDynamicRegs(TMP1);
+ 
+   mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, GetReg(Op->ArgPtr));
+@@ -314,9 +327,20 @@ DEF_OP(Thunk) {
+ 
+   PopDynamicRegs();
+ 
++  if (FastFPCR) {
++    ARMEmitter::ForwardLabel Same;
++    ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, ARMEmitter::Reg::rsp, 16);
++    mrs(TMP2, ARMEmitter::SystemRegister::FPCR);
++    cmp(ARMEmitter::Size::i64Bit, TMP1, TMP2);
++    (void)b(ARMEmitter::Condition::CC_EQ, &Same);
++    msr(ARMEmitter::SystemRegister::FPCR, TMP1);
++    (void)Bind(&Same);
++  }
++
+   // load from ctx after ra64 refill
+   FillStaticRegs({
+     .NZCV = false,
++    .AFP = !FastFPCR,
+   });
+ }
+ 
+diff --git a/FEXCore/include/FEXCore/Core/Thunks.h b/FEXCore/include/FEXCore/Core/Thunks.h
+index f0e4174..e16e02c 100644
+--- a/FEXCore/include/FEXCore/Core/Thunks.h
++++ b/FEXCore/include/FEXCore/Core/Thunks.h
+@@ -18,5 +18,9 @@ class ThunkHandler {
+ public:
+   virtual ~ThunkHandler() = default;
+   virtual ThunkedFunction* LookupThunk(const IR::SHA256Sum& sha256) = 0;
++  // Guesthouse packaging patch (AI-written, not part of FEX): a thunk whose host side runs with the guest's FPCR (ThunkFastFPCR).
++  virtual bool IsFastThunk(const IR::SHA256Sum&) {
++    return false;
++  }
+ };
+ } // namespace FEXCore
+diff --git a/Source/Tools/LinuxEmulation/Thunks.cpp b/Source/Tools/LinuxEmulation/Thunks.cpp
+index 9c018bc..9a23320 100644
+--- a/Source/Tools/LinuxEmulation/Thunks.cpp
++++ b/Source/Tools/LinuxEmulation/Thunks.cpp
+@@ -162,6 +162,19 @@ struct ThunkHandler_impl final : public FEX::HLE::ThunkHandler {
+     }
+   }
+ 
++  // Guesthouse packaging patch (AI-written, not part of FEX): every exported thunk is also reachable under a "fast" alias, its
++  // sha256 with the first byte XORed by 0x5a (the guest side's fast callback stubs carry these). The JIT leaves
++  // FPCR as the guest has it around a fast thunk when ThunkFastFPCR is on.
++  static FEXCore::IR::SHA256Sum FastAlias(FEXCore::IR::SHA256Sum Sum) {
++    Sum.data[0] ^= 0x5a;
++    return Sum;
++  }
++
++  bool IsFastThunk(const FEXCore::IR::SHA256Sum& sha256) override {
++    std::shared_lock lk(ThunksMutex);
++    return FastThunks.contains(sha256);
++  }
++
+   void RegisterTLSState(FEX::HLE::ThreadStateObject* _ThreadObject) override {
+     ThreadObject = _ThreadObject;
+   }
+@@ -205,6 +218,9 @@ private:
+      &ThunkFunctions::AllocateHostTrampolineForGuestFunction},
+   };
+ 
++  // Guesthouse packaging patch: the fast aliases (see FastAlias)
++  fextl::set<FEXCore::IR::SHA256Sum> FastThunks;
++
+   FEX_CONFIG_OPT(Is64BitMode, IS64BIT_MODE);
+   FEX_CONFIG_OPT(ThunkHostLibsPath, THUNKHOSTLIBS);
+ };
+@@ -254,7 +270,14 @@ void ThunkHandler_impl::LoadLib(std::string_view Name) {
+ 
+     int i;
+     for (i = 0; Exports[i].sha256; i++) {
+-      Thunks[*reinterpret_cast<FEXCore::IR::SHA256Sum*>(Exports[i].sha256)] = Exports[i].Fn;
++      const auto& Sum = *reinterpret_cast<FEXCore::IR::SHA256Sum*>(Exports[i].sha256);
++      Thunks[Sum] = Exports[i].Fn;
++      // Guesthouse packaging patch: the fast alias (see FastAlias)
++      const auto Fast = FastAlias(Sum);
++      if (!Thunks.contains(Fast)) {
++        Thunks[Fast] = Exports[i].Fn;
++        FastThunks.insert(Fast);
++      }
+     }
+ 
+     LogMan::Msg::DFmt("Loaded {} syms", i);
+diff --git a/ThunkLibs/Generator/gen.cpp b/ThunkLibs/Generator/gen.cpp
+index 50637f0..ea8fe46 100644
+--- a/ThunkLibs/Generator/gen.cpp
++++ b/ThunkLibs/Generator/gen.cpp
+@@ -439,6 +439,12 @@ void GenerateThunkLibsAction::OnAnalysisComplete(clang::ASTContext& context) {
+       file << "  // " << funcptr_signature << "\n";
+       auto funcptr_idx = std::distance(thunked_funcptrs.begin(), type_it);
+       fmt::print(file, "  MAKE_CALLBACK_THUNK(callback_{}, {}, \"{:#02x}\");\n", funcptr_idx, funcptr_signature, fmt::join(cb_sha256, ", "));
++      // Guesthouse packaging patch (AI-written, not part of FEX): the same callback under its fast alias (first byte XOR 0x5a, see
++      // FEX's Thunks.cpp FastAlias): the JIT leaves the guest's FPCR in place around it (ThunkFastFPCR).
++      auto cb_fast_sha256 = cb_sha256;
++      cb_fast_sha256[0] ^= 0x5a;
++      fmt::print(file, "  MAKE_CALLBACK_THUNK_FAST(callback_fast_{}, {}, \"{:#02x}\");\n", funcptr_idx, funcptr_signature,
++                 fmt::join(cb_fast_sha256, ", "));
+     }
+ 
+     // Thunks-internal packing functions
+diff --git a/ThunkLibs/include/common/Guest.h b/ThunkLibs/include/common/Guest.h
+index 2e97dbb..da6860f 100644
+--- a/ThunkLibs/include/common/Guest.h
++++ b/ThunkLibs/include/common/Guest.h
+@@ -17,6 +17,12 @@
+ template<typename signature>
+ THUNK_ABI const int (*fexthunks_invoke_callback)(void*);
+ 
++// Guesthouse packaging patch (AI-written, not part of FEX): fast callback stubs, the same host side under an alias hash for which
++// FEX's JIT leaves the guest's FPCR in place (ThunkFastFPCR). Used only for host functions checked to be
++// indifferent to FPCR's AFP bits (libvulkan's Guest.cpp, FastHostPtrInvokers).
++template<typename signature>
++THUNK_ABI const int (*fexthunks_invoke_callback_fast)(void*);
++
+ #ifndef ARCHITECTURE_arm64
+ #define MAKE_THUNK(lib, name, hash)                                                                    \
+   extern "C" __attribute__((visibility("hidden"))) THUNK_ABI int fexthunks_##lib##_##name(void* args); \
+@@ -28,6 +34,12 @@ THUNK_ABI const int (*fexthunks_invoke_callback)(void*);
+   template<>                                                                                   \
+   THUNK_ABI inline constexpr int (*fexthunks_invoke_callback<signature>)(void*) = fexthunks_##name;
+ 
++#define MAKE_CALLBACK_THUNK_FAST(name, signature, hash)                                        \
++  extern "C" __attribute__((visibility("hidden"))) THUNK_ABI int fexthunks_##name(void* args); \
++  asm(".text\nfexthunks_" #name ":\n.byte 0xF, 0x3F\n.byte " hash);                            \
++  template<>                                                                                   \
++  THUNK_ABI inline constexpr int (*fexthunks_invoke_callback_fast<signature>)(void*) = fexthunks_##name;
++
+ #else
+ // We're compiling for IDE integration, so provide a dummy-implementation that just calls an undefined function.
+ // The name of that function serves as an error message if this library somehow gets loaded at runtime.
+@@ -41,6 +53,10 @@ extern "C" void BROKEN_INSTALL___TRIED_LOADING_AARCH64_BUILD_OF_GUEST_THUNK();
+   extern "C" int fexthunks_##name(void* args);     \
+   template<>                                       \
+   inline constexpr int (*fexthunks_invoke_callback<signature>)(void*) = fexthunks_##name;
++#define MAKE_CALLBACK_THUNK_FAST(name, signature, hash) \
++  extern "C" int fexthunks_##name(void* args);          \
++  template<>                                            \
++  inline constexpr int (*fexthunks_invoke_callback_fast<signature>)(void*) = fexthunks_##name;
+ #endif
+ 
+ // Generated fexfn_pack_ symbols should be hidden by default, but clang does
+@@ -162,6 +178,12 @@ static auto GetCallerForHostFunction(Result (*host_func)(Args...)) -> Result (*)
+   return &CallHostFunction<fexthunks_invoke_callback<Result(Args...)>, Result, Args...>;
+ }
+ 
++// Guesthouse packaging patch (AI-written, not part of FEX): the same through the fast callback stub (see fexthunks_invoke_callback_fast)
++template<typename Result, typename... Args>
++static auto GetFastCallerForHostFunction(Result (*host_func)(Args...)) -> Result (*)(Args...) {
++  return &CallHostFunction<fexthunks_invoke_callback_fast<Result(Args...)>, Result, Args...>;
++}
++
+ // Ensures the given host function can safely be called from guest code.
+ template<typename Result, typename... Args>
+ inline void MakeHostFunctionGuestCallable(THUNK_ABI Result (*host_func)(Args...)) {
+diff --git a/ThunkLibs/libvulkan/Guest.cpp b/ThunkLibs/libvulkan/Guest.cpp
+index 553518e..e00e8fd 100644
+--- a/ThunkLibs/libvulkan/Guest.cpp
++++ b/ThunkLibs/libvulkan/Guest.cpp
+@@ -34,6 +34,28 @@ const std::unordered_map<std::string_view, uintptr_t /* guest function address *
+ #undef PAIR
+ });
+ 
++// Guesthouse packaging patch (AI-written, not part of FEX): Vulkan functions whose host side (Guesthouse's KosmicKrisp driver) was checked to be
++// indifferent to FPCR's AFP bits (NEP, AH, FIZ): a static check of its machine code, to be re-run for every new driver build.
++// They are linked to fast callers, around which FEX's JIT leaves the guest's FPCR in place (config ThunkFastFPCR,
++// default on; FEX_THUNKFASTFPCR=0 or the AppConfig turns it off without a reinstall).
++const std::unordered_map<std::string_view, uintptr_t /* guest function address */> FastHostPtrInvokers = std::invoke([]() {
++#define FAST(name) Ret[#name] = reinterpret_cast<uintptr_t>(GetFastCallerForHostFunction(name));
++  std::unordered_map<std::string_view, uintptr_t> Ret;
++  FAST(vkAllocateDescriptorSets)
++  FAST(vkUpdateDescriptorSetWithTemplate)
++  FAST(vkCmdBindVertexBuffers)
++  FAST(vkCmdBindDescriptorSets)
++  FAST(vkCmdBindIndexBuffer)
++  FAST(vkCmdBindPipeline)
++  FAST(vkCmdSetCullMode)
++  FAST(vkCmdSetStencilReference)
++  FAST(vkCmdSetStencilCompareMask)
++  FAST(vkCmdSetStencilWriteMask)
++  FAST(vkCmdSetStencilOp)
++  return Ret;
++#undef FAST
++});
++
+ // This variable controls the behavior of vkGetDevice/InstanceProcAddr for functions we don't know the signature of:
+ // - if false (default), we return a nullptr (since the application might have a fallback code path)
+ // - if true, we return a stub function that fatally errors upon being called
+@@ -48,6 +70,11 @@ static void FatalError(void* raw_args) {
+ }
+ 
+ static PFN_vkVoidFunction MakeGuestCallable(const char* origin, PFN_vkVoidFunction func, const char* name) {
++  if (auto Fast = FastHostPtrInvokers.find(name); Fast != FastHostPtrInvokers.end()) {
++    fprintf(stderr, "Linking address %p to fast host invoker %#zx (%s)\n", func, Fast->second, name);
++    LinkAddressToFunction((uintptr_t)func, Fast->second);
++    return func;
++  }
+   auto It = HostPtrInvokers.find(name);
+   if (It == HostPtrInvokers.end()) {
+     fprintf(stderr, "%s: Unknown Vulkan function at address %p: %s\n", origin, func, name);

@@ -1,0 +1,47 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# guesthouse-steam [STEAM'S ARGUMENTS]: Valve's Steam client for x86-64 Linux,
+# run under FEX on the guest's arm64 system. Steam is not shipped with
+# Guesthouse: at the first start Valve's launcher is fetched from Valve's own
+# archive, at the version and with the SHA-256 below, into the person's data
+# folder; Valve's launcher then fetches the client itself, as it does on any
+# other Linux.
+#
+# Steam's own windows are drawn by FEX's x86-64 Mesa (software). Games that
+# FEX's AppConfig names (/usr/share/fex-emu/AppConfig/Steam_*.json) draw
+# through FEX's Vulkan thunk on Guesthouse's own driver.
+set -eu
+version=1.0.0.87
+sha256=649375d2f9377f8009aaf3e2ff09978041eb9114897d9c5a3886f1d82e27ba1f
+url=https://repo.steampowered.com/steam/archive/stable/steam_$version.tar.gz
+data=${XDG_DATA_HOME:-$HOME/.local/share}
+launcher=$data/guesthouse-steam/steam-launcher-$version
+
+if [ ! -x "$launcher/bin_steam.sh" ]; then
+	echo "guesthouse-steam: fetching Valve's Steam launcher $version from $url" >&2
+	mkdir -p "$data/guesthouse-steam"
+	tmp=$(mktemp -d "$data/guesthouse-steam/fetch.XXXXXX")
+	trap 'rm -rf "$tmp"' EXIT
+	curl -fsSL --retry 3 -o "$tmp/steam.tar.gz" "$url"
+	echo "$sha256  $tmp/steam.tar.gz" | sha256sum -c --quiet - || {
+		echo "guesthouse-steam: $url is not the launcher $version this package knows" >&2
+		exit 1
+	}
+	tar -xzf "$tmp/steam.tar.gz" -C "$tmp"
+	rm -rf "$launcher"
+	mv "$tmp/steam-launcher" "$launcher"
+	rm -rf "$tmp"
+	trap - EXIT
+	# Valve's icon for the menu entry.
+	for n in 16 24 32 48 256; do
+		mkdir -p "$data/icons/hicolor/${n}x$n/apps"
+		cp "$launcher/icons/$n/steam.png" "$data/icons/hicolor/${n}x$n/apps/steam.png"
+	done
+fi
+
+# A program of Steam's that falls is only noted, with no core kept: the core
+# of a program under FEX takes systemd-coredump half a minute and gigabytes,
+# and Steam stands still meanwhile. Steam keeps its own small dumps.
+ulimit -c 0
+exec FEXBash -c 'exec "$0" "$@"' "$launcher/bin_steam.sh" "$@"
