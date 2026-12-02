@@ -43,7 +43,9 @@ The daemon puts its jail on after it has opened them, so the jail needs no rule 
 guesthouse-vm command NAME
 ```
 
-prints what to run for a machine, as a script: the run folder, the virtual TPM if it has one, the daemon with its environment, a wait for both sockets, QEMU, and the stop. It starts nothing and changes nothing. If the PC lacks something a start needs, such as the GPU part, it says so in a note and prints anyway. It's for Windows machines and plain ones. For an Ubuntu machine, or a plain one with the GPU for Linux, it refuses, since the forwarded GPU starts differently and I haven't done that.
+prints what to run for a machine, as a script: the run folder, the virtual TPM if it has one, the daemon with its environment, a wait for both sockets, QEMU, and the stop. It starts nothing and changes nothing. If the PC lacks something a start needs, such as the GPU part, it says so in a note and prints anyway. It's for Windows, Android and plain machines. For an Ubuntu machine, or a plain one with the GPU for Linux, it refuses, since the forwarded GPU starts differently and I haven't done that. It also refuses a Windows machine that isn't installed yet, a throwaway (a QEMU the app doesn't start would keep what it writes to the disk), and a disk whose header names a file the machine's settings don't, since the printed QEMU would open whatever the header names.
+
+The words are the ones a start from the app runs, from the same code, so they follow each release. The rest of this page is written by hand. Where the two disagree, believe the printed words.
 
 The order matters:
 
@@ -96,12 +98,18 @@ What came of it:
 
 Not run: any release after 0.7.0 with Guesthouse's own QEMU, a machine with its disk on NVMe, an NVIDIA or Intel card, a machine in a slot other than 0, and QEMU as a user that is neither the daemon's nor root.
 
+The printed words have changed since 0.7.0, so print them again rather than reuse a script made then:
+
+- **The disk** is a `-blockdev` with a JSON node, not a `-drive`, and it keeps the guest's flushes (`cache.no-flush` off). 0.7.0 opened it with `cache=unsafe`, which drops them, so a host that crashed could leave the disk damaged.
+- **The network** forwards the agent and the guest's helpers from loopback ports QEMU picks when it starts (`hostfwd=tcp:127.0.0.1:0-:8765` and the like), not from a fixed port for each slot, and it has `host-loopback=off`, so the guest can't reach the host's loopback.
+- **The run folder** has a notes folder beside it, which the printed `mkdir` makes.
+
 ## Which of QEMU's words are yours
 
 The printed list is about 90 words. In groups:
 
 - **The guest needs these.** `q35` with `smm=on` and the secure-boot flash drives, the Hyper-V CPU flags, the clock words (`-rtc`, `kvm-pit`), the VGA and its memory size, which the firmware picks the screen mode from, the disk as the first boot device (on NVMe for a machine made or moved there, on AHCI for one still on SATA), and every GPU word: the VMBus devices, the two sockets, the two memory backends and `-machine memory-backend=ram0`. Keep the devices in the printed order. Windows was installed with them in those places, and moving them makes it see new hardware.
-- **These are yours.** `-name`, `-smp`, the paths of the disk and the firmware, the network (`-nic` and the port forward to the agent), the sound, the serial log, the debug log, the TPM, and the relative USB mouse. `-m` and the RAM backend's size are yours too, if they agree with `GUESTHOUSE_RAM` and with each other.
+- **These are yours.** `-name`, `-smp`, the paths of the disk and the firmware, the network (`-nic`, with the forwards to the agent and the guest's helpers), the sound, the serial log, the debug log, the TPM, and the relative USB mouse. `-m` and the RAM backend's size are yours too, if they agree with `GUESTHOUSE_RAM` and with each other.
 - **Only the app uses these.** `-display dbus,p2p=yes` and the four `-qmp` sockets are how the app's viewer and its controls reach QEMU. Without the app you can drop them. Keep one `-qmp` of your own to talk to QEMU.
 
 That's my reading of it. I haven't taken words out one at a time to see what breaks.
@@ -115,7 +123,7 @@ A tester changed a few, all at once, on a throwaway copy of a machine's disk, in
 
 One at a time wasn't tried, and neither was a start without `-svm`.
 
-The printed command runs QEMU unjailed, with its sockets as paths. The app puts QEMU in a jail ([security](security.md)) and hands it its sockets open. In this mode that is yours to do. A QEMU that a guest has taken over can do anything your user can.
+The printed command runs QEMU and `swtpm` unjailed, with QEMU's sockets as paths. The app puts both in a jail ([security](security.md)) and hands QEMU its sockets open. In this mode that is yours to do. A QEMU that a guest has taken over can do anything your user can.
 
 ## libvirt
 
@@ -155,7 +163,7 @@ libvirt starts QEMU as a user. The daemon makes its files and sockets private to
   <devices>
     <emulator>/home/you/.local/lib/guesthouse/current/qemu/build/qemu-system-x86_64</emulator>
     <disk type="file" device="disk">
-      <driver name="qemu" type="qcow2"/>
+      <driver name="qemu" type="qcow2" discard="unmap"/>
       <source file="/home/you/.local/share/guesthouse/machines/win/disk.qcow2"/>
       <target dev="sda" bus="sata"/>
       <boot order="1"/>
@@ -180,7 +188,8 @@ What's missing from it, and what I'm unsure of:
 
 - `mmio-base` and `iomem-base` are where the window sits in the guest's address space: `0x10000000000` on a CPU that addresses more than 40 bits, and lower on one that addresses 40 or fewer, such as 39 bits, where it is `0x4000000000`. The daemon works it out the same way, so copy the number `guesthouse-vm command` prints for your PC.
 - It has no VGA, no TPM, no network and no USB. Take them from the printed list, in order. Windows was installed with them.
-- The disk above is for a machine still on SATA. A machine on NVMe needs its disk as QEMU's `nvme` device, as the printed words have it. I'd put those two words, its `-drive` and `-device`, in the `qemu:commandline` block rather than make it a libvirt disk.
+- The disk above is for a machine still on SATA. A machine on NVMe needs its disk as QEMU's `nvme` device, as the printed words have it. I'd put those words, its `-blockdev` and `-device`, in the `qemu:commandline` block rather than make it a libvirt disk.
+- Leave the disk's `cache` at libvirt's default, which passes the guest's flushes on, as the app does. `cache="unsafe"` drops them.
 - libvirt makes a RAM object of its own for the machine, and I don't know if `-machine memory-backend=ram0` reliably wins over it. If it doesn't, the guest's RAM isn't the file, and the GPU won't work.
 - libvirt can add QEMU's own `-sandbox`. I haven't tried the devices under it.
 - The sockets and the memory files have to be there before the domain starts, so the daemon is started first, outside libvirt, as above. A hook that starts it is yours to write.
@@ -205,7 +214,7 @@ The app stops a machine by asking Windows to shut down through its agent. Here u
 - **There's no viewer.** The picture goes to the app's viewer, which this route doesn't have. Use Remote Desktop, or Sunshine on NVIDIA. [Without a window](headless.md) says how to reach the guest.
 - **QEMU's jail is yours.** See above.
 - **A drive of the host's is open to everyone.** The app opens each drive it gives a machine exclusively, so the kernel refuses to mount it while the machine runs. The printed command opens it by its name under `/dev/disk/by-id` instead, and nothing stops a mount. Don't mount a drive while QEMU has it.
-- **The agent's token** is in the machine's folder, `guest.token`. Only the app makes requests of the agent, so nothing here needs it.
+- **The agent's token** is in the machine's folder, `guest.token`. Only the app makes requests of the agent, so nothing here needs it. The agent answers on a loopback port QEMU picks at each start, which `info usernet` on QEMU's monitor shows.
 - **It isn't tested every release.** The daemon's jail and the memory files are, in the test suite, and `guesthouse-vm command` is tested for the words it prints. A whole GPU machine on this route isn't.
 
 ## Linux guests
