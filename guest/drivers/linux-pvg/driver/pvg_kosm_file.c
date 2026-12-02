@@ -105,6 +105,7 @@ int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 	INIT_LIST_HEAD(&ctx->fences);
 	INIT_LIST_HEAD(&ctx->reap.link);
 	ctx->reap.kind = KOSM_REAP_CONTEXT;
+	spin_lock_init(&ctx->gate_lock);
 	INIT_LIST_HEAD(&ctx->gates);
 	ctx->queues = queues;
 	ctx->events_count = events;

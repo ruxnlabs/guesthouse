@@ -183,10 +183,15 @@ struct pvg_kosm_ctx {
 	u64 fence_context;
 	struct kosm_reap reap;		/* when closed: waits for the helper */
 
-	/* Gates: event slots the kernel writes when a sync_file signals. */
+	/*
+	 * Gates: event slots the kernel writes when a sync_file signals. Their
+	 * own lock, not wait_lock: a gate opens inside its fence's signalling,
+	 * and when that fence is a context's own, wait_lock is held there.
+	 */
+	spinlock_t gate_lock;		/* gates_used, gate_values, gates */
 	DECLARE_BITMAP(gates_used, KOSM_GATES);
 	u64 gate_values[KOSM_GATES];
-	struct list_head gates;		/* pending, under wait_lock */
+	struct list_head gates;		/* pending */
 };
 
 struct pvg_kosm_gate {

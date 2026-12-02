@@ -241,7 +241,9 @@ static void kosm_gate_put(struct work_struct *work)
 /*
  * The sync_file signalled: the slot gets its value, the helper is rung, and
  * the slot is free again at once. Its values only grow, so a later gate on
- * the same slot never undoes an earlier one's QUEUE_WAIT_GATE.
+ * the same slot never undoes an earlier one's QUEUE_WAIT_GATE. Runs under
+ * the fence's lock, which for a BYPASS_FENCE fence is some context's
+ * wait_lock, maybe this one's: so it takes gate_lock only.
  */
 static void kosm_gate_open(struct pvg_kosm_gate *gate)
 {
@@ -250,10 +252,10 @@ static void kosm_gate_open(struct pvg_kosm_gate *gate)
 	unsigned long flags;
 
 	smp_store_release(slot, gate->value);
-	spin_lock_irqsave(&ctx->wait_lock, flags);
+	spin_lock_irqsave(&ctx->gate_lock, flags);
 	list_del_init(&gate->link);
 	clear_bit(gate->slot - (ctx->events_count - KOSM_GATES), ctx->gates_used);
-	spin_unlock_irqrestore(&ctx->wait_lock, flags);
+	spin_unlock_irqrestore(&ctx->gate_lock, flags);
 	if (!kosm_helper_gone(ctx->kosm))
 		kosm_ring_doorbell(ctx->kosm);
 	schedule_work(&gate->put);
@@ -271,11 +273,11 @@ void kosm_ctx_drop_gates(struct pvg_kosm_ctx *ctx)
 	unsigned long flags;
 
 	for (;;) {
-		spin_lock_irqsave(&ctx->wait_lock, flags);
+		spin_lock_irqsave(&ctx->gate_lock, flags);
 		gate = list_first_entry_or_null(&ctx->gates, struct pvg_kosm_gate, link);
 		if (gate)
 			list_del_init(&gate->link);
-		spin_unlock_irqrestore(&ctx->wait_lock, flags);
+		spin_unlock_irqrestore(&ctx->gate_lock, flags);
 		if (!gate)
 			return;
 		/* If the callback runs meanwhile, it frees the gate itself. */
@@ -310,10 +312,10 @@ int pvg_kosm_gate_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 	gate->ctx = ctx;
 	kref_get(&ctx->ref);
 
-	spin_lock_irqsave(&ctx->wait_lock, flags);
+	spin_lock_irqsave(&ctx->gate_lock, flags);
 	bit = find_first_zero_bit(ctx->gates_used, KOSM_GATES);
 	if (bit >= KOSM_GATES || ctx->closed) {
-		spin_unlock_irqrestore(&ctx->wait_lock, flags);
+		spin_unlock_irqrestore(&ctx->gate_lock, flags);
 		kosm_gate_put(&gate->put);
 		return -EBUSY;
 	}
@@ -321,7 +323,7 @@ int pvg_kosm_gate_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 	gate->slot = ctx->events_count - KOSM_GATES + bit;
 	gate->value = ++ctx->gate_values[bit];
 	list_add_tail(&gate->link, &ctx->gates);
-	spin_unlock_irqrestore(&ctx->wait_lock, flags);
+	spin_unlock_irqrestore(&ctx->gate_lock, flags);
 
 	args->event = gate->slot;
 	args->value = gate->value;
