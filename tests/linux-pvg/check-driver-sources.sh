@@ -20,7 +20,7 @@ body() {
 	awk -v start="$1" 'index($0, start) == 1 {on = 1} on {print} on && /^}/ {exit}' "$file"
 }
 
-put=$(body 'static void pvg_placement_put(')
+put=$(body 'void pvg_placement_put(')
 stale=$(printf '%s\n' "$put" | grep -n 'list_add(&placement->stale' | head -1 | cut -d: -f1)
 ret=$(printf '%s\n' "$put" | awk -v from="${stale:-0}" 'NR > from && /return;/ {print NR; exit}')
 release=$(printf '%s\n' "$put" | grep -n 'drm_gem_object_put(&bo->base)' | head -1 | cut -d: -f1)

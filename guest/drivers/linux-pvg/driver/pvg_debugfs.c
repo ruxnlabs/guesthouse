@@ -56,7 +56,7 @@
 #include <linux/sync_file.h>
 #include <linux/uaccess.h>
 
-#include "pvg.h"
+#include "pvg_task.h"
 
 static struct dentry *pvg_debugfs_root;
 
@@ -163,6 +163,55 @@ static int pvg_info_show(struct seq_file *m, void *unused)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(pvg_info);
+
+/* A time of the kernel log's clock, as dmesg shows it, or - for none. */
+static void pvg_seq_time(struct seq_file *m, u64 time)
+{
+	u32 rest;
+	u64 seconds;
+
+	if (!time) {
+		seq_puts(m, " -");
+		return;
+	}
+	seconds = div_u64_rem(time, NSEC_PER_SEC, &rest);
+	seq_printf(m, " %llu.%06u", seconds, rest / 1000);
+}
+
+/*
+ * debugfs' tasks: a line a task, see the README. The list's lock is held
+ * while the lines are written, which sleeps nowhere; the task's own lock is
+ * not taken, as a task holds it across a wait for the GPU.
+ */
+static void pvg_tasks_show(struct seq_file *m, struct pvg_device *pvg)
+{
+	struct pvg_task *task;
+	u64 now = local_clock();
+
+	seq_puts(m, "task pid comm age_ms objects objects_most objects_of surfaces bos bo_bytes stale ring ring_bytes ring_jobs queued held submits refused last last_at state\n");
+	spin_lock(&pvg->task_list_lock);
+	list_for_each_entry(task, &pvg->task_list, link) {
+		u32 ring = 0, bytes = 0, jobs = 0;
+		u16 last = READ_ONCE(task->last_code);
+
+		if (task->child)
+			pvg_child_state(task->child, &ring, &bytes, &jobs);
+		seq_printf(m, "%u %d %s %llu %u %u %u %u %u %llu %u %u %u %u %u %u %llu %llu %s",
+			   task->id, task->pid, task->comm,
+			   /* The clock is a CPU's own: another's may lie a little behind. */
+			   now > task->made ? div_u64(now - task->made, NSEC_PER_MSEC) : 0,
+			   READ_ONCE(task->objects_in_use), READ_ONCE(task->objects_most),
+			   pvg_task_objects(task), READ_ONCE(task->surfaces), READ_ONCE(task->bos),
+			   READ_ONCE(task->bo_bytes), READ_ONCE(task->stale_count),
+			   ring, bytes, jobs, READ_ONCE(task->queued_count),
+			   READ_ONCE(task->held_back_count), READ_ONCE(task->submits),
+			   READ_ONCE(task->refusals), last ? pvg_code_name(last) : "-");
+		pvg_seq_time(m, last ? READ_ONCE(task->last_at) : 0);
+		seq_printf(m, " %s\n", task->lost ? "lost" : task->given_up ? "given-up" :
+			   task->defined ? "on" : "gone");
+	}
+	spin_unlock(&pvg->task_list_lock);
+}
 
 static int pvg_tasks_file_show(struct seq_file *m, void *unused)
 {

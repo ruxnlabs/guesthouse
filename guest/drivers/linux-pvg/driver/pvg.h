@@ -608,8 +608,7 @@ do {										\
 	}									\
 } while (0)
 
-/* For debugfs' tasks and info, in pvg_task.c and pvg_child.c. */
-void pvg_tasks_show(struct seq_file *m, struct pvg_device *pvg);
+/* For debugfs' info and tasks, in pvg_task.c and pvg_child.c. */
 void pvg_tasks_info(struct seq_file *m, struct pvg_device *pvg);
 void pvg_child_state(struct pvg_child *child, u32 *id, u32 *bytes, u32 *jobs);
 u32 pvg_child_id(struct pvg_child *child);
