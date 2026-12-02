@@ -150,9 +150,15 @@ struct pvg_kosm_region {
 	struct kosm_reap reap;
 };
 
+/*
+ * An exported fence has a lock of its own, not its context's wait_lock: a
+ * sync_file may outlive the context, and dma_fence takes the lock after
+ * signalling too (status, removing a callback).
+ */
 struct pvg_kosm_fence {
 	struct dma_fence base;
-	struct list_head link;
+	spinlock_t lock;		/* base's */
+	struct list_head link;		/* among ctx->fences, under wait_lock */
 	u32 queue;
 	unsigned long made;		/* jiffies */
 };

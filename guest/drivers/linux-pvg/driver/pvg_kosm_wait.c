@@ -56,7 +56,9 @@ static const struct dma_fence_ops kosm_fence_ops = {
 
 /*
  * Signals the context's fences the helper has completed, or all of them
- * with an error. Called with wait_lock held (it is the fences' lock).
+ * with an error. Called with wait_lock held, which guards the list; each
+ * fence is signalled under its own lock inside it. Closing the file calls
+ * this with an error, so no fence is left pending once its context goes.
  */
 void kosm_ctx_signal_locked(struct pvg_kosm_ctx *ctx, int error)
 {
@@ -72,7 +74,7 @@ void kosm_ctx_signal_locked(struct pvg_kosm_ctx *ctx, int error)
 			dma_fence_set_error(&fence->base, error);
 		list_del(&fence->link);
 		ctx->fence_count--;
-		dma_fence_signal_locked(&fence->base);
+		dma_fence_signal(&fence->base);
 		dma_fence_put(&fence->base);
 	}
 	if (ctx->fence_count != before)
@@ -194,7 +196,8 @@ int pvg_kosm_fence_ioctl(struct drm_device *drm, void *data, struct drm_file *fi
 		return -ENOMEM;
 	fence->queue = args->queue;
 	fence->made = jiffies;
-	dma_fence_init(&fence->base, &kosm_fence_ops, &ctx->wait_lock,
+	spin_lock_init(&fence->lock);
+	dma_fence_init(&fence->base, &kosm_fence_ops, &fence->lock,
 		       ctx->fence_context + args->queue, args->commit_no);
 	sync = sync_file_create(&fence->base);
 	if (!sync) {
@@ -242,7 +245,7 @@ static void kosm_gate_put(struct work_struct *work)
  * The sync_file signalled: the slot gets its value, the helper is rung, and
  * the slot is free again at once. Its values only grow, so a later gate on
  * the same slot never undoes an earlier one's QUEUE_WAIT_GATE. Runs under
- * the fence's lock, which for a BYPASS_FENCE fence is some context's
+ * the fence's lock, and for a BYPASS_FENCE fence inside some context's
  * wait_lock, maybe this one's: so it takes gate_lock only.
  */
 static void kosm_gate_open(struct pvg_kosm_gate *gate)
