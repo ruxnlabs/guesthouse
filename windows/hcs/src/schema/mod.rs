@@ -186,6 +186,40 @@ pub struct Devices {
     /// The host's folders a Windows guest opens as virtual SMB shares.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub virtual_smb: Option<VirtualSmb>,
+    /// Who may bind and connect Hyper-V sockets with this machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hv_socket: Option<HvSocket>,
+}
+
+/// HCS's `HvSocket2` device: the machine's Hyper-V socket settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct HvSocket {
+    pub hv_socket_config: HvSocketConfig,
+}
+
+/// HCS's `HvSocketSystemConfig`: security descriptors, in SDDL, for every service of the machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct HvSocketConfig {
+    pub default_bind_security_descriptor: String,
+    pub default_connect_security_descriptor: String,
+}
+
+/// The system and administrators, who the Guesthouse service runs as.
+const SYSTEM_AND_ADMINISTRATORS: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+
+impl HvSocket {
+    /// Lets the system and administrators bind and connect, as hcsshim gives its Linux machines.
+    pub fn system_and_administrators() -> Self {
+        let sddl = SYSTEM_AND_ADMINISTRATORS.to_owned();
+        HvSocket {
+            hv_socket_config: HvSocketConfig {
+                default_bind_security_descriptor: sddl.clone(),
+                default_connect_security_descriptor: sddl,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

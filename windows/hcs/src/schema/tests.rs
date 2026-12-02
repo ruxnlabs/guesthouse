@@ -51,6 +51,7 @@ fn machine() -> ComputeSystem {
                 network_adapters: BTreeMap::new(),
                 plan9: None,
                 virtual_smb: None,
+                hv_socket: None,
             },
             guest_state: None,
             security_settings: Some(SecuritySettings {
@@ -191,5 +192,17 @@ fn shares_are_spelled_the_way_hcs_reads_them() {
     assert_eq!(
         devices["VirtualSmb"],
         json!({"Shares": [{"Name": "shared", "Path": r"D:\files", "Options": {}}]})
+    );
+}
+
+#[test]
+fn the_hyper_v_socket_settings_are_spelled_the_way_hcs_reads_them() {
+    let mut document = machine();
+    document.virtual_machine.devices.hv_socket = Some(HvSocket::system_and_administrators());
+    let devices = &serde_json::to_value(document).unwrap()["VirtualMachine"]["Devices"];
+    let sddl = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+    assert_eq!(
+        devices["HvSocket"],
+        json!({"HvSocketConfig": {"DefaultBindSecurityDescriptor": sddl, "DefaultConnectSecurityDescriptor": sddl}})
     );
 }

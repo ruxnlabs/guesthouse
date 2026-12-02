@@ -4,8 +4,8 @@
 use crate::settings::Share;
 use guesthouse_hcs::schema::{
     Attachment, AttachmentType, Chipset, ComPort, ComputeSystem, ComputeTopology, Devices, Empty, GuestState,
-    Isolation, IsolationType, Memory, NetworkAdapter, PLAN9_LINUX_METADATA, PLAN9_PORT, PLAN9_READ_ONLY,
-    PLAN9_WINDOWS_PORT, Plan9, Plan9Share, Processor, RdpConnectionOptions, SCHEMA_VERSION,
+    HvSocket, Isolation, IsolationType, Memory, NetworkAdapter, PLAN9_LINUX_METADATA, PLAN9_PORT,
+    PLAN9_READ_ONLY, PLAN9_WINDOWS_PORT, Plan9, Plan9Share, Processor, RdpConnectionOptions, SCHEMA_VERSION,
     SECURE_BOOT_WINDOWS, Scsi, SecureBootTemplate, SecuritySettings, Uefi, UefiConsole, VideoMonitor,
     VirtualMachine,
 };
@@ -153,6 +153,8 @@ impl Machine {
                     }),
                     // Virtual SMB is not used for guests: a real test found its share unreachable from Windows.
                     virtual_smb: None,
+                    // The service reaches a Linux guest's sshd over a Hyper-V socket (`ssh.rs`).
+                    hv_socket: (!windows).then(HvSocket::system_and_administrators),
                 },
                 guest_state: Some(GuestState {
                     guest_state_file_path: text(&self.guest_state_path()),
