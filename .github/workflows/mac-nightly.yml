@@ -96,6 +96,8 @@ jobs:
         run: brew install glib pixman libslirp ninja pkgconf lld
       - name: Build the graphics process
         run: sh mac/build-pvg-host.sh
+      - name: Build libkosm_host
+        run: sh mac/build-kosm-host.sh
       - name: Build QEMU
         run: sh qemu/mac/build.sh
       - name: Build rmhost

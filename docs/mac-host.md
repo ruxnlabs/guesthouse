@@ -28,9 +28,10 @@ To build the two programs for the app:
 brew install glib pixman ninja pkgconf
 sh qemu/mac/build.sh
 sh mac/build-pvg-host.sh
+sh mac/build-kosm-host.sh
 ```
 
-That leaves QEMU, the libraries it needs, its firmware and licences, and the graphics process in `target/mac-helpers/`, laid out for `mac/nightly.sh --helpers` (below). [qemu/mac/README.md](../qemu/mac/README.md) says what the patches are.
+That leaves QEMU, the libraries it needs, its firmware and licences, the graphics process and `libkosm_host.dylib` (Kosmodrom, below) in `target/mac-helpers/`, laid out for `mac/nightly.sh --helpers` (below). [qemu/mac/README.md](../qemu/mac/README.md) says what the patches are.
 
 The graphics process and the guard are s3k000's work.
 
@@ -40,7 +41,7 @@ Kosmodrom is a second way for a Linux guest's Vulkan to reach the Mac's GPU, bes
 
 It is on when `libkosm_host.dylib` lies beside `guesthouse-pvg-host` (in the app, `Contents/Helpers/`) and loads with the interface the graphics process speaks. Then the process offers it to QEMU, `pvg-fwd` gives the guest BAR 4 and a third interrupt (`qemu/mac/patches/0012`), and the guest's driver takes it if its protocol has the same major version. Otherwise the device is what it was, and nothing is said to the guest. `GUESTHOUSE_KOSM_HOST` names another dylib for a try, and set but empty turns Kosmodrom off.
 
-Its records do not pass the guard: they never reach the device. The dylib checks them itself, as section 9 of `PROTOCOL.md` says, and section 14 lists what it does not keep apart yet, among them one guest process's shaders from another's memory. This repository doesn't build the dylib yet, so the app has none and Kosmodrom stays off in it.
+Its records do not pass the guard: they never reach the device. The dylib checks them itself, as section 9 of `PROTOCOL.md` says, and section 14 lists what it does not keep apart yet, among them one guest process's shaders from another's memory. `mac/build-kosm-host.sh` builds the dylib from the Mesa commit it names, the one whose `kosm_protocol.h` the guest's driver carries, and the nightly puts it in the app.
 
 ### The picture before a driver
 
@@ -70,8 +71,8 @@ A nightly is the release's major and minor with the date as the patch (`0.1.2026
 
 `mac/nightly.sh --helpers FOLDER` puts the programs the app runs inside the app, each signed with the hardened runtime and its own entitlements (`mac/Nightly/entitlements/NAME.entitlements`, none if there is no file). The folder is laid out as the app wants it:
 
-- the programs (`guesthouse-pvg-host`, `qemu-system-aarch64`, `rmhost`) go to `Contents/Helpers`, where the app looks for them first;
+- the programs (`guesthouse-pvg-host`, `qemu-system-aarch64`, `rmhost`) and `libkosm_host.dylib` go to `Contents/Helpers`, where the app looks for them first and the graphics process for the dylib;
 - `Resources/` goes to `Contents/Resources`: QEMU's firmware (`edk2-aarch64-code.fd`, `edk2-aarch64-vars.fd`) and the graphics device's option ROM (`pvgfb.rom`, built by `mac/pvgfb/build.sh`, which the helpers job runs) in `Resources/qemu`, which a QEMU in the app finds beside itself;
 - `Frameworks/` goes to `Contents/Frameworks`: libraries QEMU needs.
 
-`sh mac/rmhost/build.sh --helpers FOLDER` puts `rmhost` in such a folder. QEMU needs the hypervisor entitlement and has its file; the graphics process needs no entitlement, so it has none. `sh qemu/mac/build.sh` and `sh mac/build-pvg-host.sh` put QEMU, its libraries and firmware, and the graphics process in such a folder too.
+`sh mac/rmhost/build.sh --helpers FOLDER` puts `rmhost` in such a folder. QEMU needs the hypervisor entitlement and has its file; the graphics process needs no entitlement, so it has none in a signed build, and in an ad hoc build only the one that lets it load `libkosm_host.dylib`. `sh qemu/mac/build.sh`, `sh mac/build-pvg-host.sh` and `sh mac/build-kosm-host.sh` put QEMU, its libraries and firmware, the graphics process and its `libkosm_host.dylib` in such a folder too.

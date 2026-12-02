@@ -256,6 +256,12 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-GPL-2.0.txt"
         echo "source is (QEMU at the commit it names, with the patches in qemu/mac/patches of the repository"
         echo "above, built by qemu/mac/build.sh), and their licences are in Contents/Resources/qemu/licences."
     fi
+    if [ -f "$app/Contents/Helpers/libkosm_host.dylib" ]; then
+        echo
+        echo "libkosm_host.dylib (Contents/Helpers), the Mac's half of Kosmodrom, is Mesa's code under the MIT"
+        echo "licence, built by mac/build-kosm-host.sh of the repository above from the Mesa commit"
+        echo "Contents/Resources/kosm/SOURCE.txt names; Mesa's licence page is in Contents/Resources/kosm/licences."
+    fi
     if [ -f "$app/Contents/Resources/qemu/pvgfb.rom" ]; then
         echo
         echo "pvgfb.rom (Contents/Resources/qemu) is a UEFI driver of ours that gives a guest's firmware a"

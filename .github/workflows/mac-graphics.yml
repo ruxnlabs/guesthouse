@@ -1,8 +1,9 @@
 # Builds the Mac host's graphics process and the QEMU it runs with on a Mac, and runs the graphics
 # process's tests that don't need the framework's device. The device isn't made here: the runner is
 # a virtual machine on a macOS build the guard has no profile for, and the tests that would make it
-# say so and pass. The folder qemu/mac/build.sh and mac/build-pvg-host.sh make is kept for a few
-# days as an artifact, for trying it in the app. No secrets, so a pull request from a fork runs it.
+# say so and pass. The folder qemu/mac/build.sh, mac/build-pvg-host.sh and mac/build-kosm-host.sh
+# make is kept for a few days as an artifact, for trying it in the app. No secrets, so a pull request
+# from a fork runs it.
 #
 # Xcode 27 is on the `xcode-27` image only (macOS 27, Apple silicon). If a newer image replaces that
 # label, it is the one line to change, in `runs-on`.
@@ -42,6 +43,8 @@ jobs:
         run: cargo test --locked -p guesthouse-pvg-sys -p guesthouse-pvg-host
       - name: Build the graphics process
         run: sh mac/build-pvg-host.sh
+      - name: Build libkosm_host
+        run: sh mac/build-kosm-host.sh
       - name: Install what QEMU's build needs
         run: brew install glib pixman libslirp ninja pkgconf lld
       - name: Build QEMU
