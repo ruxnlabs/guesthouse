@@ -81,6 +81,9 @@ static int pvg_counts_show(struct seq_file *m, void *unused)
 	seq_printf(m, "flips: by the interrupt %llu, by a look %llu, timed out %llu, by the timer %llu, word after the tick %llu, kicked late %llu\n",
 		   pvg->flips.by_irq, pvg->flips.by_look, pvg->flips.timed_out,
 		   pvg->flips.by_timer, pvg->flips.word_after_tick, pvg->flips.late_kick);
+	/* The last two numbers stay the word's and the held ones, as scripts read them. */
+	seq_printf(m, "flips.vrr: held to the floor, not a tick %llu; at the device's word %llu, held %llu\n",
+		   pvg->flips.vrr_floor, pvg->flips.vrr, pvg->flips.vrr_held);
 	seq_printf(m, "frames: copied %llu, shown from the buffer %llu, of them with a write not done %llu\n",
 		   pvg->frames.copied, pvg->frames.direct, pvg->frames.undrawn);
 	seq_printf(m, "cursor: pictures %llu, shown or hidden %llu, moved %llu\n",

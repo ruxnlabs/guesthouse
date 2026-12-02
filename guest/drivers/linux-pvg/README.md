@@ -63,6 +63,19 @@ sudo cat /sys/kernel/debug/pvg/*/tasks
 sudo awk '$7 == "objects-full"' /sys/kernel/debug/pvg/*/events
 ```
 
+## Flips and adaptive sync
+
+The device has no vblank: it shows a frame when it is told of one and then says so. Four module parameters decide when a page flip's event goes out; `modinfo pvg` lists them, and all but `vrr` can be written in `/sys/module/pvg/parameters/` while the driver runs.
+
+| Parameter | Default | What |
+|---|---|---|
+| `flip` | `2` | `0` the vblank timer alone, `1` the device's word that the frame is shown, `2` that word and then the timer's next tick. With `2` a frame counts as taken at the first tick after the device was told of it, so a word that comes after that tick ends the flip at once |
+| `flip_grace_us` | `1500` | With `flip=2`, a commit at most this many microseconds (and a quarter period) after a tick no flip has used is taken at that tick. `0` turns it off |
+| `vrr` | `1` | The connector offers adaptive sync (`vrr_capable`). While the compositor sets `VRR_ENABLED` on the CRTC a flip ends at the device's word, never sooner than one frame time of the mode after the last one. Read once, at load: `pvg.vrr=0` on the kernel's command line turns it off (the initramfs loads the driver, so a line in `/etc/modprobe.d` needs the initramfs made again) |
+| `vrr_floor` | `1` | With adaptive sync, a flip that comes sooner than one frame time after the last is held to exactly that time and its event stamped with it. `0` holds it to the timer's next tick instead |
+
+Nothing changes until a compositor turns adaptive sync on. KDE Plasma does so for a program in full screen when System Settings, Display, Adaptive sync is Automatic, and for everything when it is Always; `guesthouse-plasma` writes Never for a new account, so there it is that setting's choice. GNOME does only with its experimental `variable-refresh-rate` feature. The `flips:` and `flips.vrr:` lines of debugfs' `counts` say how flips ended.
+
 ## Secure Boot
 
 The module isn't signed. The Mac app's machines have no Secure Boot (QEMU's firmware there has none), so Linux loads it and notes that it taints the kernel. With Secure Boot on, Ubuntu's kernel would refuse it until DKMS's own key is enrolled with `mokutil`, which needs someone at the firmware's screen.

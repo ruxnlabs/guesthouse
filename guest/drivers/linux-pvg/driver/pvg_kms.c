@@ -660,7 +660,8 @@ static const struct drm_mode_config_funcs pvg_mode_config_funcs = {
  *
  * A commit then waits for the vblank timer's next tick before it is cleaned
  * up, which is what keeps commits to the timer's pace. Where flips are to
- * end by the device's word alone it waits for that word and no longer.
+ * end by the device's word alone, or adaptive sync is on, it waits for the
+ * flip's end and no longer.
  */
 static void pvg_atomic_commit_tail(struct pvg_atomic_state *state)
 {
@@ -833,6 +834,9 @@ int pvg_kms_init(struct pvg_device *pvg, const char *path)
 	if (ret)
 		goto err_scanout;
 	ret = pvg_connector_properties(pvg);
+	if (ret)
+		goto err_scanout;
+	ret = pvg_flip_offer_vrr(pvg);
 	if (ret)
 		goto err_scanout;
 

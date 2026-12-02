@@ -166,6 +166,9 @@ struct pvg_flip_counts {
 	u64 by_timer;	/* left to the vblank timer */
 	u64 word_after_tick;	/* paced, the word came after the tick that followed the kick */
 	u64 late_kick;		/* paced, kicked just after a tick no flip had used: taken there */
+	u64 vrr;	/* with adaptive sync: ended at the device's word */
+	u64 vrr_held;	/* the same, but held: faster than the mode */
+	u64 vrr_floor;	/* of those, held to one frame time after the last, not to a tick */
 };
 
 /* What the device was told of the cursor, for debugfs. */
@@ -302,6 +305,21 @@ struct pvg_device {
 	/* The vblank count the last flip's event went out with (or will, when armed). */
 	u64 flip_end_seq;
 	struct timer_list flip_timer;
+	/*
+	 * Adaptive sync (pvg_flip.c): whether the waiting flip ends at the
+	 * device's word, the mode's frame time in ns, and when the last such
+	 * flip ended or is to end. Under drm.event_lock.
+	 */
+	bool flip_vrr;
+	s64 vrr_period_ns;
+	ktime_t vrr_last_end;
+	/*
+	 * With pvg.vrr_floor=1: a flip whose word came sooner than one frame
+	 * time after the last waits for vrr_timer, set to that time, and its
+	 * event goes out stamped with it. vrr_holding is under drm.event_lock.
+	 */
+	struct hrtimer vrr_timer;
+	bool vrr_holding;
 	/* What this commit's frame is, between the plane's update and the flush. */
 	bool frame_dirty;
 	struct pvg_surface *frame_surface;
@@ -490,6 +508,7 @@ void pvg_flip_init(struct pvg_device *pvg);
 void pvg_flip_exit(struct pvg_device *pvg);
 void pvg_flip_take(struct pvg_device *pvg, struct drm_crtc_state *state);
 void pvg_flip_cancel(struct pvg_device *pvg);
+int pvg_flip_offer_vrr(struct pvg_device *pvg);
 bool pvg_flip_commit_waits(struct pvg_device *pvg, const struct drm_crtc_state *state);
 
 /*
