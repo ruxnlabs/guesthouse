@@ -1,0 +1,18 @@
+Package: kosm-mesa
+Version: @VERSION@
+Architecture: arm64
+Maintainer: Guesthouse contributors <144541403+s3k000@users.noreply.github.com>
+Depends: @DEPENDS@, pvg-dkms (= @VERSION@), libvulkan1
+Section: libs
+Priority: optional
+Description: Guesthouse: Kosmodrom, Vulkan straight to the Mac's GPU, for programs that ask
+ Mesa's KosmicKrisp with the bridge kosm, in /opt/kosm-mesa, for the programs
+ started with "guesthouse-kosm PROGRAM": their Vulkan goes to the Mac's GPU
+ through Kosmodrom, beside the graphics device. Its Vulkan driver file is
+ not in the loader's folders, so every other program, and the desktop, sees
+ only the device's driver from pvg-mesa. When Kosmodrom is not up,
+ guesthouse-kosm starts the program on the device's driver. The package puts
+ cma= on the kernel's command line (a quarter of the memory, at most 2 GiB),
+ from the next boot on.
+ .
+ Built from @SOURCE@.

@@ -84,6 +84,18 @@ Kosmodrom is a second way for Vulkan to reach the Mac's GPU, beside the device's
 
 The driver takes its part when the device has it: QEMU's `pvg-fwd` gives the function BAR 4 and a third interrupt when the graphics process offers Kosmodrom, which it does when `libkosm_host.dylib` lies beside it. At probe the driver hands the process two pages and waits up to two seconds for its answer; a process of another major version of the protocol, or none, leaves the driver as it was. The calls in `uapi/kosm_drm.h` then give a program a context, regions of contiguous memory (from CMA, so a guest that uses Kosmodrom wants `cma=` on its kernel's command line), waits and fences. The module's `kosm=0` turns it off, and debugfs' `kosm` says whether it is up and counts what it did. The function's sysfs file `kosm` (`/sys/bus/pci/drivers/pvg/*/kosm`), which anyone may read, says `up` while a program can use it, `gone` once the graphics process has gone (until the next boot) and `off` otherwise; the package's `guesthouse-kosm` reads it.
 
+### Which programs use it
+
+A program uses Kosmodrom only when it is started with `guesthouse-kosm`, from `kosm-mesa`:
+
+```sh
+guesthouse-kosm vkcube
+```
+
+In Steam, a game's launch options `guesthouse-kosm %command%` do the same. Everything else, the desktop with it, stays on the device and sees one GPU, the device's: Kosmodrom's Vulkan driver file is `/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json`, in none of the folders the Vulkan loader looks in. `guesthouse-kosm` reads the function's sysfs file `kosm`; when it says `up`, the program gets `VK_DRIVER_FILES` naming Kosmodrom's driver file alone, and sees one GPU, Kosmodrom's. When it says anything else (the graphics process has no `libkosm_host.dylib`, the module has `kosm=0`, the helper has gone), the program starts as it would without it, on the device. Setting `VK_DRIVER_FILES` to that file by hand does the same without the check: with no Kosmodrom up such a program finds no GPU.
+
+Kosmodrom's regions come from CMA, so `kosm-mesa` puts `cma=` on the kernel's command line, from the next boot on: a quarter of the guest's memory, at most 2 GiB (2 GiB from 8 GiB of memory up). Counter-Strike 2 holds up to 1.5 GiB of buffers on Kosmodrom, in regions of 64 MiB it keeps; with too little CMA a program's allocations fail as out of device memory. The kernel lends CMA to movable pages while no region needs it. On Fedora the boot entries are changed with `grubby` (and `/etc/kernel/cmdline` where there is one), on Debian and Ubuntu by `/etc/default/grub.d/90-kosm-mesa.cfg` and `update-grub`. A `cma=` that was there before is left as it is; removing the package takes away only its own. `/usr/lib/kosm-mesa/cma on` sizes it again after the guest's memory changed.
+
 ## Secure Boot
 
 The module isn't signed. The Mac app's machines have no Secure Boot (QEMU's firmware there has none), so Linux loads it and notes that it taints the kernel. With Secure Boot on, Ubuntu's kernel would refuse it until DKMS's own key is enrolled with `mokutil`, which needs someone at the firmware's screen.
@@ -97,6 +109,7 @@ The app fetches the package by its manifest from `files.ruxn.com/p/guesthouse-li
 | `install.sh` | Installs the packages below with what they need from Ubuntu's archive, after checking each file against the manifest |
 | `pvg-dkms_V_all.deb` | The module's sources for DKMS, loaded at every start |
 | `pvg-mesa_V_arm64.deb` | Our Mesa in `/opt/pvg-mesa`, used on the pvg device only. Ubuntu's Mesa stays and serves everything else |
+| `kosm-mesa_V_arm64.deb` | Kosmodrom's Vulkan driver in `/opt/kosm-mesa`, for the programs started with `guesthouse-kosm`, and `cma=` on the kernel's command line (below) |
 | `guesthouse-desktop_V_all.deb` | weston on the pvg device at boot, at the scale and with the keyboard layout the app gives |
 | `guesthouse-gnome_V_all.deb`, `guesthouse-plasma_V_all.deb` | Ubuntu's GNOME or KDE Plasma in weston's place, when the install asked for one |
 | `guesthouse-linux-driver-latest.json` | `{"version": V, "files": [{"name": "guesthouse-linux-driver-V-FILE", "as": FILE, "sha256": HEX}], "signature": HEX}` |
@@ -105,7 +118,7 @@ The app takes the package only when the manifest carries the release key's signa
 
 `install.sh` runs as root, with the network. On the serial port it says exactly `guesthouse: driver installed`, or `guesthouse: driver failed CODE`, where CODE is `root`, `system`, `files`, `network`, `headers`, `packages`, `module` or `account` (its header says what each means). Its log is `/var/log/guesthouse/driver-install.log`.
 
-Each `.deb` has its copyright file in `/usr/share/doc/PACKAGE/copyright`. `pvg-mesa`'s carries Mesa's licence page and every licence text of Mesa's `licenses/` folder, from the commit it was built from.
+Each `.deb` has its copyright file in `/usr/share/doc/PACKAGE/copyright`. `pvg-mesa`'s and `kosm-mesa`'s carry Mesa's licence page and every licence text of Mesa's `licenses/` folder, from the commit each was built from.
 
 The version is in `package/version.txt`. In that project each file is published as `guesthouse-linux-driver-V-FILE`, once, and the manifest last; a new version is a new `version.txt`.
 
@@ -144,7 +157,7 @@ sh guest/drivers/linux-pvg/package/make-package.sh $PWD target/linux-pvg/package
 
 Its `install.sh` takes Debian 13 alone, its GNOME is Debian's (`gnome/control.debian`), and DKMS builds the module only for kernels from 7.0 on. The Mac app fetches it from a project of its own on the file site (`driver::LINUX_DEBIAN`), which `.github/workflows/linux-package.yml` publishes from a Debian 13 container, with trixie-backports added for the kernel headers.
 
-For a Fedora 45 guest (aarch64) the package is `.rpm` files, made the same way on Fedora's `Fedora-Cloud-Base-Generic-45-1.4.aarch64.qcow2` (from dl.fedoraproject.org, checked against `Fedora-Cloud-45-1.4-aarch64-CHECKSUM`). When the VM is Fedora, `make-package.sh` makes the packages with `vm-rpms.sh` instead of `vm-debs.sh`: the same five, with the same files and scriptlets, in Fedora's places (`/usr/lib64/gbm`, `/etc/gdm/custom.conf`), with Requires from `*/control.fedora` and the libraries our Mesa links found by rpmbuild. QEMU's socket paths must stay under 104 bytes, so the VM folder is reached by a short link:
+For a Fedora 45 guest (aarch64) the package is `.rpm` files, made the same way on Fedora's `Fedora-Cloud-Base-Generic-45-1.4.aarch64.qcow2` (from dl.fedoraproject.org, checked against `Fedora-Cloud-45-1.4-aarch64-CHECKSUM`). When the VM is Fedora, `make-package.sh` makes the packages with `vm-rpms.sh` instead of `vm-debs.sh`: the same six, with the same files and scriptlets, in Fedora's places (`/usr/lib64/gbm`, `/etc/gdm/custom.conf`), with Requires from `*/control.fedora` and the libraries our Mesa links found by rpmbuild. QEMU's socket paths must stay under 104 bytes, so the VM folder is reached by a short link:
 
 ```sh
 ln -sfn $PWD/target/linux-pvg/fedora/vm /tmp/ghfed
@@ -160,7 +173,7 @@ Mesa is built with Fedora's GCC 16, which takes a `-Wnonnull` in Mesa's `src/air
 
 The Mac app fetches it from a project of its own on the file site (`driver::LINUX_FEDORA`), which `.github/workflows/linux-package.yml` publishes from a `fedora:45` container with no VM: `build-here.sh` takes Fedora 45 and runs `vm-mesa.sh` and `vm-rpms.sh` as the VM does, with `PVG_HEADERS=kernel-devel`. It checks the module by having dnf install `pvg-dkms` and DKMS build it against `kernel-devel`'s newest tree. A container has no kernel in `/lib/modules`, so the check gives that tree the `build` link a kernel package would make.
 
-Both fetch our Mesa at the commit `package/lib.sh` pins and wayland-protocols 1.50 at the sum Mesa's own wrap file names, and check both. `PVG_MESA_TREE` (and `PVG_MESA_COMMIT`) builds from a Mesa tree of your own instead. Nothing in the package is signed and it holds no key.
+Both fetch our Mesa at the commit `package/lib.sh` pins, Kosmodrom's at the commit `mac/build-kosm-host.sh` pins (so that the guest's library and the Mac's `libkosm_host.dylib` are one commit's), and wayland-protocols 1.50 at the sum Mesa's own wrap file names, and check all three. `PVG_MESA_TREE` (and `PVG_MESA_COMMIT`) builds from a Mesa tree of your own instead, `PVG_KOSM_TREE` (and `PVG_KOSM_COMMIT`) Kosmodrom's. Nothing in the package is signed and it holds no key.
 
 ### Our Mesa
 

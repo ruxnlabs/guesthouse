@@ -15,6 +15,8 @@
 #   PVG_VERSION      the package's version (version.txt)
 #   PVG_MESA_TREE    a Mesa tree of one's own, PVG_MESA_COMMIT its commit (HEAD);
 #                    without it lib.sh's pinned commit is fetched
+#   PVG_KOSM_TREE, PVG_KOSM_COMMIT  the same for Kosmodrom's Mesa; without it
+#                    the commit mac/build-kosm-host.sh pins is fetched
 #   PVG_WORK         where the build happens (target/linux-pvg/here); Mesa's
 #                    build folders stay there, so a second run is quicker
 #   PVG_KERNEL       the kernel whose headers the DKMS check builds against
@@ -57,9 +59,18 @@ else
 	pvg_fetch_mesa "$mesa_tree"
 	mesa_commit=$PVG_MESA_PIN
 fi
+if [ -n "${PVG_KOSM_TREE:-}" ]; then
+	kosm_tree=$PVG_KOSM_TREE
+	kosm_commit=$(git -C "$kosm_tree" rev-parse "${PVG_KOSM_COMMIT:-HEAD}")
+else
+	kosm_commit=$(pvg_kosm_pin "$root")
+	[ -n "$kosm_commit" ] || { echo "build-here: mac/build-kosm-host.sh names no Mesa commit" >&2; exit 1; }
+	kosm_tree=$work/kosm-src
+	pvg_fetch_mesa "$kosm_tree" "$kosm_commit"
+fi
 pvg_fetch_protocols "$work/home/dl/wayland-protocols-1.50.tar.xz"
 driver_commit=${GITHUB_SHA:-$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)}
-echo "build-here: version $version, driver $driver_commit, Mesa $mesa_commit"
+echo "build-here: version $version, driver $driver_commit, Mesa $mesa_commit, Kosmodrom's Mesa $kosm_commit"
 
 # vm-mesa.sh and vm-debs.sh work in their user's home, as in the VM; here
 # that is a folder of the build's own.
@@ -73,10 +84,20 @@ echo "$mesa_commit" > "$HOME/mesa-commit"
 # shellcheck disable=SC2086
 sh "$here/vm-mesa.sh" $mesa_options
 echo "build-here: Mesa after $(($(date +%s) - start)) s"
+rm -rf "$HOME/kosm-src"
+mkdir -p "$HOME/kosm-src"
+git -C "$kosm_tree" archive "$kosm_commit" | tar -x -C "$HOME/kosm-src"
+[ "$(cat "$HOME/kosm-mesa-commit" 2>/dev/null)" = "$kosm_commit" ] || rm -rf "$HOME/build-kosm-mesa" "$HOME/build-kosm-clc"
+echo "$kosm_commit" > "$HOME/kosm-mesa-commit"
+# shellcheck disable=SC2086
+PVG_MESA_KIND=kosm sh "$here/vm-mesa.sh" $mesa_options
+echo "build-here: Kosmodrom's Mesa after $(($(date +%s) - start)) s"
 
 rm -rf "$HOME/pkg-in"
 pvg_stage_inputs "$HOME/pkg-in" "$here" "$root/guest/drivers/linux-pvg" "$HOME/mesa-stage" "$mesa_tree" "$mesa_commit" \
 	"$version" "guest/drivers/linux-pvg at $driver_commit" "$(pvg_mesa_source "$mesa_tree" "$mesa_commit")"
+pvg_stage_kosm "$HOME/pkg-in" "$here" "$HOME/kosm-stage" "$kosm_tree" "$kosm_commit" \
+	"$(pvg_mesa_source "$kosm_tree" "$kosm_commit" "${PVG_KOSM_TREE:-}")"
 if [ -n "$pvg_rpm_release" ]; then
 	sh "$here/vm-rpms.sh"
 else

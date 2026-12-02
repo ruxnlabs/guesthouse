@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Makes the five .rpm files in a Fedora build VM, what vm-debs.sh makes as
+# Makes the six .rpm files in a Fedora build VM, what vm-debs.sh makes as
 # .deb files elsewhere, from what lib.sh's pvg_stage_inputs put in ~/pkg-in:
 # the same files in Fedora's places (GBM's backends in /usr/lib64/gbm), the
 # same scriptlets (Fedora's own where a package has DIR/postinst.fedora and
@@ -25,6 +25,27 @@ copyright() {
 }
 # Usage: script DIR NAME. A package's script, Fedora's own when there is one.
 script() { if [ -f "$1/$2.fedora" ]; then echo "$1/$2.fedora"; else echo "$1/$2"; fi; }
+# Usage: mesa_copyright TREE PACKAGE SOURCES LICENCES. After ours: which commit, then
+# Mesa's licence page and every licence text of its licenses/ folder, as that commit has them.
+mesa_copyright() {
+	copyright "$1" "$2"
+	(
+		printf '\nBuilt from: %s\n' "$(cat "$3")"
+		printf '\nMesa'"'"'s docs/license.rst:\n\n'
+		cat "$4/docs/license.rst"
+		find "$4/licenses" -type f | sort | while read -r f; do
+			printf '\n\nMesa'"'"'s licenses/%s:\n\n' "${f#"$4"/licenses/}"
+			cat "$f"
+		done
+	) >> "$1/usr/share/doc/$2/copyright"
+}
+# Usage: own_libraries DIR. The names of the libraries in DIR as a pattern, by
+# soname and, for modules with none, by file name; a dot is \\. in a %global.
+own_libraries() {
+	(find "$1" -type f -name "*.so*" -exec readelf -d {} + 2>/dev/null |
+		sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p'; find "$1" -name "*.so*" | sed 's|.*/||') |
+		sort -u | sed 's/[.+]/\\\\&/g' | paste -sd '|' -
+}
 
 # pvg-dkms: the sources in /usr/src/pvg-VERSION, as DKMS wants them.
 d=$work/dkms
@@ -54,24 +75,24 @@ ln -s /opt/pvg-mesa/lib/gbm/dri_gbm.so "$m/usr/lib64/gbm/pvg_gbm.so"
 cp "$t/mesa-pkg/mesa.env" "$m/etc/guesthouse/mesa.env"
 mkdir -p "$m/opt/pvg-mesa/share/drirc.d"
 cp "$in/drirc/"*.conf "$m/opt/pvg-mesa/share/drirc.d/"
-copyright "$m" pvg-mesa
-(
-	printf '\nBuilt from: %s\n' "$(cat "$in/sources-mesa")"
-	printf '\nMesa'"'"'s docs/license.rst:\n\n'
-	cat "$in/mesa-licences/docs/license.rst"
-	find "$in/mesa-licences/licenses" -type f | sort | while read -r f; do
-		printf '\n\nMesa'"'"'s licenses/%s:\n\n' "${f#"$in"/mesa-licences/licenses/}"
-		cat "$f"
-	done
-) >> "$m/usr/share/doc/pvg-mesa/copyright"
+mesa_copyright "$m" pvg-mesa "$in/sources-mesa" "$in/mesa-licences"
 # Our libraries are ours alone: no Provides from /opt/pvg-mesa (Fedora's own
 # packages must not take them), and no Requires of what they give each other.
-# Their names as a pattern, by soname and, for modules with none, by file
-# name; a dot is \\. in a %global.
-ours=$( (find "$m/opt/pvg-mesa/lib" -type f -name "*.so*" -exec readelf -d {} + 2>/dev/null |
-	sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p'; find "$m/opt/pvg-mesa/lib" -name "*.so*" | sed 's|.*/||') |
-	sort -u | sed 's/[.+]/\\\\&/g' | paste -sd '|' -)
+ours=$(own_libraries "$m/opt/pvg-mesa/lib")
 [ -n "$ours" ] || { echo "vm-rpms: no libraries in /opt/pvg-mesa/lib"; exit 1; }
+
+# kosm-mesa: Kosmodrom's Vulkan driver in /opt/kosm-mesa, its driver file
+# there alone (in none of the loader's folders), guesthouse-kosm, and cma.
+q=$work/kosm
+mkdir -p "$q/usr/bin" "$q/usr/lib/kosm-mesa"
+cp -a "$in/kosm-stage/opt" "$q/"
+rm -rf "$q/opt/kosm-mesa/include" "$q/opt/kosm-mesa/lib/pkgconfig" "$q/opt/kosm-mesa/share/pkgconfig"
+cp "$t/kosm-pkg/guesthouse-kosm" "$q/usr/bin/"
+cp "$t/kosm-pkg/cma" "$q/usr/lib/kosm-mesa/"
+chmod 755 "$q/usr/bin/guesthouse-kosm" "$q/usr/lib/kosm-mesa/cma"
+mesa_copyright "$q" kosm-mesa "$in/sources-kosm" "$in/kosm-licences"
+kosm_ours=$(own_libraries "$q/opt/kosm-mesa/lib")
+[ -n "$kosm_ours" ] || { echo "vm-rpms: no libraries in /opt/kosm-mesa/lib"; exit 1; }
 
 # guesthouse-desktop.
 g=$work/desktop
@@ -154,10 +175,16 @@ spec() {
 		echo '%global debug_package %{nil}'
 		echo '%global __os_install_post %{nil}'
 		echo '%define _build_id_links none'
-		if [ "$name" = pvg-mesa ]; then
+		case $name in
+		pvg-mesa)
 			echo '%global __provides_exclude_from ^/opt/pvg-mesa/.*$'
 			echo "%global __requires_exclude ^($ours)"
-		fi
+			;;
+		kosm-mesa)
+			echo '%global __provides_exclude_from ^/opt/kosm-mesa/.*$'
+			echo "%global __requires_exclude ^($kosm_ours)"
+			;;
+		esac
 		echo
 		echo '%description'
 		sed -n '/^Description:/,$p' "$c" | sed '1d; s/^ //; s/^\.$//' | fill /dev/stdin "$(cat "$in/sources-$s_source" 2>/dev/null)" | escape
@@ -172,7 +199,7 @@ spec() {
 		echo '%defattr(-,root,root,-)'
 		# Our own folders; the system's (/usr/lib/systemd/system and the like) stay its own.
 		(cd "$s_tree" && find . -type d | sed 's|^\.||' | grep -E \
-			'^/opt/pvg-mesa|^/usr/src/pvg-|^/usr/lib/pvg-mesa$|^/etc/guesthouse$|^/usr/libexec/guesthouse$|^/etc/dconf/db/guesthouse\.d$|^/usr/share/doc/' |
+			'^/opt/pvg-mesa|^/opt/kosm-mesa|^/usr/src/pvg-|^/usr/lib/pvg-mesa$|^/usr/lib/kosm-mesa$|^/etc/guesthouse$|^/usr/libexec/guesthouse$|^/etc/dconf/db/guesthouse\.d$|^/usr/share/doc/' |
 			grep -v '^/usr/share/doc$' | sed 's/^/%dir /')
 		(cd "$s_tree" && find . ! -type d | sed 's|^\.||' | sort) | while read -r p; do
 			case " $* " in
@@ -189,6 +216,7 @@ spec() {
 # DKMS helpers).
 spec "$t/dkms" "$d" noarch driver /etc/modprobe.d/pvg.conf
 spec "$t/mesa-pkg" "$m" aarch64 mesa /etc/guesthouse/mesa.env
+spec "$t/kosm-pkg" "$q" aarch64 kosm
 spec "$t/desktop" "$g" noarch - /etc/guesthouse/weston.ini /etc/pam.d/guesthouse-desktop
 spec "$t/gnome" "$n" noarch - /etc/dconf/db/guesthouse.d/10-guesthouse
 spec "$t/plasma" "$k" noarch - /etc/xdg/kscreenlockerrc

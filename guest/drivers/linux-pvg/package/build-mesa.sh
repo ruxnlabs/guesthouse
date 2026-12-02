@@ -10,7 +10,8 @@
 # Environment: PVG_OUT (target/linux-pvg/mesa); PVG_WAYLAND_PROTOCOLS, the
 #   release tarball wayland-protocols-1.50.tar.xz; PVG_VM, PVG_VM_PORT as
 #   for vm.sh. PVG_VM_UP=yes: the VM runs already (no start, no stop, no
-#   lock: the caller holds it).
+#   lock: the caller holds it). PVG_MESA_KIND=kosm: Kosmodrom's Vulkan driver
+#   (vm-mesa.sh), in the VM's kosm-* folders, to OUT/kosm-stage-COMMIT.
 set -eu
 root=$(cd "$1" && pwd)
 tree=$2
@@ -28,23 +29,30 @@ if [ "${PVG_STARTED_VM:-}" = yes ]; then
 	$vm start 3600
 	trap '$vm stop' EXIT
 fi
-echo "build-mesa: $tree at $commit"
+# The VM's folders (vm-mesa.sh's), and the names here, of the one or the other.
+kind=${PVG_MESA_KIND:-pvg}
+case $kind in
+pvg) k='' src=mesa-src build=build-mesa vstage=mesa-stage ;;
+kosm) k=kosm- src=kosm-src build=build-kosm-mesa vstage=kosm-stage ;;
+*) echo "build-mesa: PVG_MESA_KIND is pvg or kosm" >&2; exit 1 ;;
+esac
+echo "build-mesa: $tree at $commit${k:+ (Kosmodrom)}"
 # The tree at that commit, and the wayland-protocols release Mesa wants
 # (Ubuntu 26.04 has 1.47).
-$vm ssh 'rm -rf ~/mesa-src ~/dl && mkdir -p ~/mesa-src ~/dl'
-git -C "$tree" archive "$commit" | $vm ssh 'tar -C ~/mesa-src -xf -'
+$vm ssh "rm -rf ~/$src ~/dl && mkdir -p ~/$src ~/dl"
+git -C "$tree" archive "$commit" | $vm ssh "tar -C ~/$src -xf -"
 cat "$protocols" |
 	$vm ssh 'cat > ~/dl/wayland-protocols-1.50.tar.xz'
 # A build of another commit starts its build folders again.
-$vm ssh "[ \"\$(cat ~/mesa-commit 2>/dev/null)\" = $commit ] || rm -rf ~/build-mesa; echo $commit > ~/mesa-commit"
+$vm ssh "[ \"\$(cat ~/${k}mesa-commit 2>/dev/null)\" = $commit ] || rm -rf ~/$build; echo $commit > ~/${k}mesa-commit"
 status=0
-$vm ssh sh -s -- "$@" < "$root/guest/drivers/linux-pvg/package/vm-mesa.sh" > "$out/build-$commit.log" 2>&1 || status=$?
-grep "vm-mesa\|error" "$out/build-$commit.log" | tail -60
+$vm ssh "PVG_MESA_KIND=$kind" sh -s -- "$@" < "$root/guest/drivers/linux-pvg/package/vm-mesa.sh" > "$out/${k}build-$commit.log" 2>&1 || status=$?
+grep "vm-mesa\|error" "$out/${k}build-$commit.log" | tail -60
 for log in clc-setup clc-ninja mesa-setup mesa-ninja mesa-install; do
-	$vm ssh "cat ~/$log.log" > "$out/$log-$commit.log" 2>/dev/null || true
+	$vm ssh "cat ~/$k$log.log" > "$out/$k$log-$commit.log" 2>/dev/null || true
 done
-[ $status = 0 ] || { echo "build-mesa: failed, see $out/build-$commit.log" >&2; exit 1; }
-rm -rf "$out/stage-$commit"
-mkdir -p "$out/stage-$commit"
-$vm ssh 'tar -C ~/mesa-stage -cf - .' | tar -C "$out/stage-$commit" -xf -
-echo "build-mesa: $out/stage-$commit"
+[ $status = 0 ] || { echo "build-mesa: failed, see $out/${k}build-$commit.log" >&2; exit 1; }
+rm -rf "$out/${k}stage-$commit"
+mkdir -p "$out/${k}stage-$commit"
+$vm ssh "tar -C ~/$vstage -cf - ." | tar -C "$out/${k}stage-$commit" -xf -
+echo "build-mesa: $out/${k}stage-$commit"

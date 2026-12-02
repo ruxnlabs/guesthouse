@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Usage: guesthouse-kosm PROGRAM [ARGUMENT...]
+# Starts PROGRAM on Kosmodrom when it is up: Kosmodrom's Vulkan driver
+# (/opt/kosm-mesa) is then the only one PROGRAM's Vulkan loader sees.
+# When it is not up, PROGRAM starts as it would without this, on the
+# graphics device's driver, as every other program does. In Steam, a game's
+# launch options "guesthouse-kosm %command%" do the same.
+#
+# Up is what the pvg driver's sysfs file kosm says: "up", not "off" (no
+# Kosmodrom on this device, or the module's kosm=0) and not "gone" (the
+# Mac's graphics process has gone since the boot).
+icd=/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
+if [ $# = 0 ]; then
+	echo "usage: guesthouse-kosm PROGRAM [ARGUMENT...]" >&2
+	exit 2
+fi
+for state in /sys/bus/pci/drivers/pvg/*/kosm; do
+	if [ "$(cat "$state" 2>/dev/null)" = up ] && [ -f "$icd" ]; then
+		VK_DRIVER_FILES=$icd
+		export VK_DRIVER_FILES
+		break
+	fi
+done
+exec "$@"

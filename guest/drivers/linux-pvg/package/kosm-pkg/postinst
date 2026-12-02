@@ -1,0 +1,6 @@
+#!/bin/sh
+# cma= on the kernel's command line, or its size anew for the guest's memory.
+set -e
+[ "$1" = configure ] || exit 0
+/usr/lib/kosm-mesa/cma on || echo "kosm-mesa: cma= not set" >&2
+exit 0

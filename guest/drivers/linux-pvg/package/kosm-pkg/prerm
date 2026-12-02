@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+case $1 in
+remove | deconfigure) /usr/lib/kosm-mesa/cma off || true ;;
+esac

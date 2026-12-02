@@ -5,17 +5,20 @@
 # 26.04 or Debian 13 on arm64, or Fedora 45 on aarch64 with .rpm files in
 # place of the .deb files (PVG_IMAGE of vm.sh make chose it), the folder
 # the Mac app takes (GUESTHOUSE_DRIVER_DIR) and puts on a disk labelled RUXN:
-#   install.sh                          installs the three below (and with --gnome or
+#   install.sh                          installs the four below (and with --gnome or
 #                                       --plasma one of the last two), says how on /dev/ttyAMA0
 #   pvg-dkms_V_all.deb                  the kernel driver's sources, built by DKMS
 #   pvg-mesa_V_arm64.deb                our Mesa in /opt/pvg-mesa
+#   kosm-mesa_V_arm64.deb               Kosmodrom's Vulkan driver in /opt/kosm-mesa, for the
+#                                       programs started with guesthouse-kosm, and cma=
 #   guesthouse-desktop_V_all.deb        weston at boot on the pvg device
 #   guesthouse-gnome_V_all.deb          the system's GNOME in place of weston
 #   guesthouse-plasma_V_all.deb         KDE Plasma in place of weston
 #   guesthouse-linux-driver-latest.json the manifest: every file once, with its sum
 # from the commits it names: the driver (guest/drivers/linux-pvg of this repo) and
-# our Mesa (ruxnlabs/mesa at the commit lib.sh pins). The Mesa is built in
-# the build VM when PVG_MESA_STAGE is not given (build-mesa.sh); the .deb
+# our Mesa (ruxnlabs/mesa at the commit lib.sh pins), and Kosmodrom's (at the
+# commit mac/build-kosm-host.sh pins). Each Mesa is built in
+# the build VM when its stage is not given (build-mesa.sh); the .deb
 # files are made there too, and the DKMS package is built and installed there
 # once as a check. build-here.sh does the same on Ubuntu itself, with no VM.
 #
@@ -28,6 +31,8 @@
 #   PVG_MESA_STAGE   a Mesa install from build-mesa.sh for that commit, if there is one
 #                    (target/linux-pvg/mesa/stage-COMMIT is taken when it is there, or
 #                    for Debian 13 target/linux-pvg/mesa-debian-13/stage-COMMIT)
+#   PVG_KOSM_TREE, PVG_KOSM_COMMIT, PVG_KOSM_STAGE  the same for kosm-mesa
+#                    (target/linux-pvg/kosm-src, mesa*/kosm-stage-COMMIT)
 #   PVG_VM_UP        yes: the build VM runs already
 set -eu
 root=$(cd "$1" && pwd)
@@ -43,6 +48,16 @@ else
 	mesa_tree=$root/target/linux-pvg/mesa-src
 	pvg_fetch_mesa "$mesa_tree"
 	mesa=$(git -C "$mesa_tree" rev-parse --short=11 HEAD)
+fi
+if [ -n "${PVG_KOSM_TREE:-}" ]; then
+	kosm_tree=$PVG_KOSM_TREE
+	kosm=$(git -C "$kosm_tree" rev-parse --short=11 "${PVG_KOSM_COMMIT:-HEAD}")
+else
+	kosm_pin=$(pvg_kosm_pin "$root")
+	[ -n "$kosm_pin" ] || { echo "make-package: mac/build-kosm-host.sh names no Mesa commit" >&2; exit 1; }
+	kosm_tree=$root/target/linux-pvg/kosm-src
+	pvg_fetch_mesa "$kosm_tree" "$kosm_pin"
+	kosm=$(git -C "$kosm_tree" rev-parse --short=11 HEAD)
 fi
 vm="sh $here/vm.sh $root"
 # The build VM's system (vm.sh start notes it), which the packages are for:
@@ -69,19 +84,26 @@ fedora\ *)
 	;;
 esac
 stage=${PVG_MESA_STAGE:-$mesa_out/stage-$mesa}
+kosm_stage=${PVG_KOSM_STAGE:-$mesa_out/kosm-stage-$kosm}
+protocols=$root/target/linux-pvg/wayland-protocols-1.50.tar.xz
 if [ ! -d "$stage/opt/pvg-mesa" ]; then
-	protocols=$root/target/linux-pvg/wayland-protocols-1.50.tar.xz
 	pvg_fetch_protocols "$protocols"
 	# Empty or options with no spaces in them.
 	# shellcheck disable=SC2086
 	PVG_WAYLAND_PROTOCOLS=$protocols PVG_OUT=$mesa_out \
 		sh "$here/build-mesa.sh" "$root" "$mesa_tree" "$mesa" $mesa_options
 fi
+if [ ! -d "$kosm_stage/opt/kosm-mesa" ]; then
+	pvg_fetch_protocols "$protocols"
+	# shellcheck disable=SC2086
+	PVG_MESA_KIND=kosm PVG_WAYLAND_PROTOCOLS=$protocols PVG_OUT=$mesa_out \
+		sh "$here/build-mesa.sh" "$root" "$kosm_tree" "$kosm" $mesa_options
+fi
 if [ "${PVG_VM_UP:-}" != yes ]; then
 	$vm start 900
 	trap '$vm stop' EXIT
 fi
-echo "make-package: version $version for $system, driver $driver, Mesa $mesa"
+echo "make-package: version $version for $system, driver $driver, Mesa $mesa, Kosmodrom's Mesa $kosm"
 
 # What goes into the VM: the driver at its commit, the Mesa install, this
 # folder as it is (it is packaging).
@@ -90,6 +112,8 @@ in=$(mktemp -d /tmp/pvg-pkg.XXXXXX)
 git -C "$root" archive "$driver" guest/drivers/linux-pvg/driver guest/drivers/linux-pvg/uapi | tar -x -C "$src"
 pvg_stage_inputs "$in" "$here" "$src/guest/drivers/linux-pvg" "$stage" "$mesa_tree" "$mesa" "$version" \
 	"guest/drivers/linux-pvg at $driver" "$(pvg_mesa_source "$mesa_tree" "$mesa")"
+pvg_stage_kosm "$in" "$here" "$kosm_stage" "$kosm_tree" "$kosm" \
+	"$(pvg_mesa_source "$kosm_tree" "$kosm" "${PVG_KOSM_TREE:-}")"
 rm -rf "$src"
 $vm ssh 'rm -rf ~/pkg-in && mkdir ~/pkg-in'
 COPYFILE_DISABLE=1 tar -C "$in" -cf - . | $vm ssh 'tar -C ~/pkg-in -xf - 2>/dev/null'

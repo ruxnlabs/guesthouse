@@ -3,7 +3,8 @@
 #
 # Guesthouse's Linux driver package for the system it was made on, Ubuntu
 # 26.04 or Debian 13 on arm64, or Fedora 45 on aarch64 (@SYSTEM@ here): installs the kernel driver
-# (pvg-dkms), our Mesa (pvg-mesa) and the desktop (guesthouse-desktop) from
+# (pvg-dkms), our Mesa (pvg-mesa), Kosmodrom's Vulkan driver for the programs
+# started with guesthouse-kosm (kosm-mesa) and the desktop (guesthouse-desktop) from
 # the folder it lies in, with what they need from the system's archive. Run as root, with the network. On /dev/ttyAMA0 it says
 # exactly one of
 #   guesthouse: driver installed
@@ -23,7 +24,7 @@
 #   files     a file of the package is missing or its sum is not the manifest's
 #   network   the system's archive could not be reached in 3 minutes
 #   headers   the running kernel's headers could not be installed
-#   packages  apt (dnf) could not install the three packages and their dependencies
+#   packages  apt (dnf) could not install the four packages and their dependencies
 #   module    DKMS did not build or install pvg.ko for the running kernel
 #   account   no account to start the desktop for
 #
@@ -109,9 +110,10 @@ if [ $format = rpm ]; then
 	$dnf upgrade zstd libzstd || true
 	extra=
 	[ -n "$chosen" ] && extra=$(ls "$work"/guesthouse-"$chosen"-"$version"-*.noarch.rpm)
-	# Five names at most, with no spaces in them.
+	# Six names at most, with no spaces in them.
 	# shellcheck disable=SC2086
-	$dnf install "$work"/pvg-dkms-*.rpm "$work"/pvg-mesa-*.rpm "$work"/guesthouse-desktop-*.rpm $extra ||
+	$dnf install "$work"/pvg-dkms-*.rpm "$work"/pvg-mesa-*.rpm "$work"/kosm-mesa-*.rpm \
+		"$work"/guesthouse-desktop-*.rpm $extra ||
 		fail packages
 else
 export DEBIAN_FRONTEND=noninteractive
@@ -137,7 +139,7 @@ extra=
 [ "$chosen" = plasma ] && echo "sddm shared/default-x-display-manager select sddm" | debconf-set-selections
 [ "$chosen" = gnome ] && echo "gdm3 shared/default-x-display-manager select gdm3" | debconf-set-selections
 $apt -y install --no-install-recommends "$work"/pvg-dkms_*.deb "$work"/pvg-mesa_*.deb \
-	"$work"/guesthouse-desktop_*.deb $extra || fail packages
+	"$work"/kosm-mesa_*.deb "$work"/guesthouse-desktop_*.deb $extra || fail packages
 fi
 dkms status -m pvg -v "$version" -k "$(uname -r)" | grep -q installed ||
 	fail module "$(dkms status -m pvg 2>&1)"
