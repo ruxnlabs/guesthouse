@@ -298,14 +298,18 @@ fn start_publisher(maker: Maker, card: Option<&guesthouse_backend::PciAddress>) 
 #[cfg(feature = "nvidia")]
 const SHARED_CONTEXT_TIMESLICE_MICROS: u64 = 250;
 
-/// The session's settings: the defaults, and `GUESTHOUSE_UNMAP_AT_UNLOCK`.
+/// The session's settings: the defaults, `GUESTHOUSE_UNMAP_AT_UNLOCK` and `GUESTHOUSE_ASYNC_MESSAGES`.
 #[cfg(any(feature = "stand-in", feature = "nvidia", feature = "amd", feature = "intel"))]
 fn session_config(limits: guesthouse_core::MemoryLimits) -> guesthouse_core::Config {
-    use guesthouse_daemon::environment::keep_cpu_views;
+    use guesthouse_daemon::environment::{async_messages, keep_cpu_views};
     let mut config = guesthouse_core::Config::new(limits);
     config.keep_cpu_views = keep_cpu_views(env::var("GUESTHOUSE_UNMAP_AT_UNLOCK").ok().as_deref());
     if !config.keep_cpu_views {
         log::warn!("GUESTHOUSE_UNMAP_AT_UNLOCK is set: the guest takes a CPU view away at each last unlock");
+    }
+    config.async_messages = async_messages(env::var("GUESTHOUSE_ASYNC_MESSAGES").ok().as_deref());
+    if config.async_messages {
+        log::warn!("GUESTHOUSE_ASYNC_MESSAGES is set: the guest sends submissions, waits and signals without waiting");
     }
     config
 }
