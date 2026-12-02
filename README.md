@@ -38,7 +38,7 @@ Guesthouse teaches KVM, and Windows 11's Virtual Machine Platform, to speak Hype
 | **Windows hosts** · Windows 11 Home or Pro, no Hyper-V needed | **The app** · give it an ISO, and it installs the guest with its GPU |
 
 > [!NOTE]
-> **Early days.** Linux 0.13.3 is out, and Windows hosts are a preview. NVIDIA works best, AMD is newer, Intel Arc is an experiment, and macOS and Android guests are previews ([macOS](docs/macos.md), [Android](docs/android.md)). A host for Macs with Apple silicon is in development, and isn't released ([the Mac host](docs/mac-host.md)). [The site](https://guesthouse.ruxn.com/#cards) lists every card it has run on.
+> **Early days.** Linux 0.14.1 is out, and Windows hosts are a preview. NVIDIA works best, AMD is newer, Intel Arc is an experiment, and macOS and Android guests are previews ([macOS](docs/macos.md), [Android](docs/android.md)). A host for Macs with Apple silicon is in development, and isn't released ([the Mac host](docs/mac-host.md)). [The site](https://guesthouse.ruxn.com/#cards) lists every card it has run on.
 
 ## Install
 
