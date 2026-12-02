@@ -395,6 +395,7 @@ static struct pvg_task *pvg_task_create(struct pvg_device *pvg)
 	INIT_LIST_HEAD(&task->stale);
 	INIT_LIST_HEAD(&task->queued);
 	INIT_LIST_HEAD(&task->held_back);
+	INIT_LIST_HEAD(&task->deletes);
 	INIT_WORK(&task->send_work, pvg_task_send_work);
 	task->fence_context = dma_fence_context_alloc(1);
 	drm_mm_init(&task->mm, task->scale * RUXNPVG_TASK_FIRST_BO_PAGE,
@@ -690,7 +691,7 @@ static void pvg_submit_drop_ins(struct pvg_submit *submit)
  * on memory, and the list's reference on their fences. A refusal is kept in
  * the window by number. A task given up keeps what its submits held.
  */
-static void pvg_task_reap(struct pvg_task *task)
+void pvg_task_reap(struct pvg_task *task)
 {
 	struct pvg_submit *submit, *next;
 	unsigned int i;
@@ -887,7 +888,7 @@ int pvg_task_drain(struct pvg_task *task, unsigned long timeout,
  * The task's work did not end in time: its submits are let go with an error
  * and nothing more is sent for the task. What they held stays the device's.
  */
-static void pvg_task_give_up(struct pvg_task *task)
+void pvg_task_give_up(struct pvg_task *task)
 {
 	lockdep_assert_held(&task->lock);
 	pvg_task_report(task, PVG_TASK_GIVEN_UP, task->queued_count, 0, 0,
@@ -955,8 +956,8 @@ void pvg_task_unplace(struct pvg_task *task, struct pvg_bo *bo)
 	struct pvg_placement *placement;
 
 	mutex_lock(&task->lock);
-	/* A queued submit that has ended may be the last to hold it. */
-	pvg_task_reap(task);
+	/* A queued submit that has ended may be the last to hold it, or a DELETE. */
+	pvg_task_reap_all(task);
 	placement = pvg_placement_find(task, bo);
 	if (placement && placement->handle) {
 		placement->handle = false;
@@ -2129,9 +2130,8 @@ void pvg_file_release(struct drm_file *file)
 	cancel_work_sync(&task->send_work);
 
 	mutex_lock(&task->lock);
-	/* Work in flight may use all of it. */
-	if (pvg_task_drain(task, PVG_TASK_TIMEOUT, false))
-		pvg_task_give_up(task);
+	/* Work in flight may use all of it, DELETEs not waited for too. */
+	pvg_task_end_work(task);
 	/* This runs a second time from postclose: the task is gone once. */
 	if (task->defined)
 		pvg_event(task->pvg, task->id, PVG_TASK_GONE, task->submits, task->refusals,

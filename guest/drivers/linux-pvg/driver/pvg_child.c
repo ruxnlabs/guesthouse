@@ -30,6 +30,7 @@
  */
 
 #include <linux/jiffies.h>
+#include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 
@@ -51,6 +52,23 @@
 #define PVG_CHILD_RECHECK	msecs_to_jiffies(RUXNPVG_RECHECK_MS)
 /* The most jobs a ring has in flight; a sender then waits for room. */
 #define PVG_CHILD_MAX_JOBS	512
+
+/*
+ * room_read=1: a sender that finds no room reads a register before it
+ * sleeps, and again each time it wakes with no job ended. The device's
+ * read positions reach the guest's copy of its root page at every register
+ * read, and else only with a stamp's interrupt: a ring full by its bytes
+ * then has room the guest does not see until the command before has its
+ * stamp. The register is the first ring's read position, which reads as it
+ * is and changes nothing. One read in PVG_ROOM_READ_NS is enough for every
+ * ring, and a sender that read sleeps for PVG_ROOM_READ_SLEEP_US, not
+ * pvg_recheck(). Off by default; it may be turned while the driver runs.
+ */
+bool pvg_room_read;
+module_param_named(room_read, pvg_room_read, bool, 0644);
+MODULE_PARM_DESC(room_read, "A sender waiting for room in a task's ring reads a register for the device's read position, at most every 150 us (default off)");
+#define PVG_ROOM_READ_NS	(150 * NSEC_PER_USEC)
+#define PVG_ROOM_READ_SLEEP_US	200
 
 struct pvg_child {
 	u32 id;
@@ -443,6 +461,24 @@ static int pvg_child_wait(struct pvg_device *pvg, struct pvg_child *child,
 }
 
 /*
+ * room_read: whether a register is to be read now, at most once in
+ * PVG_ROOM_READ_NS among all senders. The one that may, reads.
+ */
+static bool pvg_room_read_now(struct pvg_device *pvg)
+{
+	u64 now = ktime_get_ns();
+	s64 last = atomic64_read(&pvg->room_read_at);
+
+	if (now - (u64)last < PVG_ROOM_READ_NS)
+		return false;
+	if (atomic64_cmpxchg(&pvg->room_read_at, last, now) != last)
+		return false;
+	pvg_read(pvg, RUXNPVG_REG_RING_READ);
+	atomic64_inc(&pvg->room_reads);
+	return true;
+}
+
+/*
  * Sleeps until the ring has room for a command, as pvg_child_wait() does
  * for a job. Returns 0, -ETIMEDOUT or -ERESTARTSYS.
  */
@@ -450,22 +486,55 @@ int pvg_child_wait_room(struct pvg_device *pvg, struct pvg_child *child,
 			unsigned long deadline, bool interruptible)
 {
 	int ends = atomic_read(&pvg->child_ends);
+	ktime_t sleep = pvg_recheck();
 	long ret;
 
 	if (time_after_eq(jiffies, deadline))
 		return -ETIMEDOUT;
 	/* Room comes when a job ends, and a look that ends one wakes the waiters. */
 	pvg_child_retire(pvg, child, false);
+	if (READ_ONCE(pvg_room_read)) {
+		/*
+		 * A fresh read position may be room already: the caller
+		 * looks again at once. Else a short sleep, and a read after.
+		 */
+		if (pvg_room_read_now(pvg))
+			return 0;
+		sleep = us_to_ktime(PVG_ROOM_READ_SLEEP_US);
+	}
 	if (interruptible) {
 		ret = wait_event_interruptible_hrtimeout(pvg->child_wait,
-				atomic_read(&pvg->child_ends) != ends, pvg_recheck());
+				atomic_read(&pvg->child_ends) != ends, sleep);
 		if (ret == -ERESTARTSYS)
 			return ret;
 	} else {
 		wait_event_hrtimeout(pvg->child_wait,
-				     atomic_read(&pvg->child_ends) != ends, pvg_recheck());
+				     atomic_read(&pvg->child_ends) != ends, sleep);
 	}
 	return 0;
+}
+
+/*
+ * Sleeps until a job the caller has put into the ring has its stamp, up to
+ * the deadline in jiffies; one that does not come is taken back from the
+ * ring and said as E35. Returns the job's result, 0, -EIO if the device
+ * refused it, or -ETIMEDOUT. The job is the caller's again after.
+ */
+int pvg_child_wait_job(struct pvg_device *pvg, struct pvg_child *child,
+		       struct pvg_job *job, unsigned long deadline)
+{
+	int ret = pvg_child_wait(pvg, child, job, deadline, false);
+
+	if (ret == -ETIMEDOUT && !pvg_job_ended(job)) {
+		pvg_child_drop(child, job);
+		/* It may have ended while it was taken back. */
+		if (job->result != -ETIMEDOUT)
+			ret = job->result;
+	}
+	if (ret == -ETIMEDOUT)
+		pvg_report(pvg, 0, PVG_CHILD_TIMEOUT, child->id, job->number, 0,
+			   "command %u on ring %u not stamped in time\n", job->number, child->id);
+	return ret;
 }
 
 /*
@@ -490,17 +559,7 @@ int pvg_child_send(struct pvg_device *pvg, struct pvg_child *child, u32 number,
 	}
 	if (ret)
 		return ret;
-	ret = pvg_child_wait(pvg, child, &job, deadline, false);
-	if (ret == -ETIMEDOUT && !pvg_job_ended(&job)) {
-		pvg_child_drop(child, &job);
-		/* It may have ended while it was taken back. */
-		if (job.result != -ETIMEDOUT)
-			ret = job.result;
-	}
-	if (ret == -ETIMEDOUT)
-		pvg_report(pvg, 0, PVG_CHILD_TIMEOUT, child->id, number, 0,
-			   "command %u on ring %u not stamped in time\n", number, child->id);
-	return ret;
+	return pvg_child_wait_job(pvg, child, &job, deadline);
 }
 
 /* Returns once whoever looks at the ring now is done. */

@@ -100,6 +100,16 @@ static __le32 *pvg_object_entry(struct pvg_task *task, u32 id)
 	return (__le32 *)page_address(task->objects_pages) + id * PVG_OBJECT_WORDS;
 }
 
+/* An entry without a kind is no object; the host reads it no more. */
+void pvg_object_clear_entry(struct pvg_task *task, u32 id)
+{
+	__le32 *entry = pvg_object_entry(task, id);
+
+	WRITE_ONCE(entry[0], 0);
+	WRITE_ONCE(entry[1], 0);
+	WRITE_ONCE(entry[2], 0);
+}
+
 /* Gives up what the object holds. The number is free after. */
 void pvg_object_release(struct pvg_task *task, struct pvg_object *object)
 {
@@ -255,6 +265,9 @@ int pvg_object_create_ioctl(struct drm_device *drm, void *data,
 		goto out;
 	}
 	object = &task->objects[args->id];
+	/* delete_nowait: the number of an object whose DELETE has no stamp yet. */
+	if (object->kind && object->deleting)
+		pvg_task_wait_number(task, args->id);
 	if (object->kind) {
 		ret = -EEXIST;
 		goto out;
@@ -497,7 +510,7 @@ bool pvg_kind_is_resource(u8 kind)
  * is told: a buffer or a texture by the command that deletes a resource, a
  * function or a state by the command that carries one of the serializer's
  * delete operations. Only then is the memory or the surface the object named
- * let go, and the number free.
+ * let go, and the number free. With delete_nowait see pvg_delete.c.
  */
 int pvg_object_destroy_ioctl(struct drm_device *drm, void *data,
 			     struct drm_file *file)
@@ -505,8 +518,9 @@ int pvg_object_destroy_ioctl(struct drm_device *drm, void *data,
 	struct drm_pvg_object_destroy *args = data;
 	struct pvg_task *task = pvg_file_task_if_any(file);
 	struct pvg_object *object;
+	unsigned int words;
 	u32 payload[4];
-	__le32 *entry;
+	bool nowait;
 	int idx, ret;
 
 	if (args->pad)
@@ -515,18 +529,26 @@ int pvg_object_destroy_ioctl(struct drm_device *drm, void *data,
 		return -ENOENT;
 
 	mutex_lock(&task->lock);
+	pvg_task_reap_deletes(task);
 	object = pvg_task_object(task, args->id);
 	if (!object) {
 		ret = -ENOENT;
 		goto out;
 	}
-	/* The host's view needs its texture. */
-	if (object->views) {
+	/* The host's view needs its texture, until the view's DELETE has gone in. */
+	if (object->views > object->views_going) {
 		ret = -EBUSY;
 		goto out;
 	}
-	/* Queued submits may use it, held-back ones too. */
-	ret = pvg_task_drain(task, PVG_TASK_TIMEOUT, true);
+	/*
+	 * Queued submits may use it, held-back ones too. Without a wait for
+	 * the DELETE only those not yet in the ring matter: see pvg_delete.c.
+	 */
+	nowait = READ_ONCE(pvg_delete_nowait) && task->child;
+	if (nowait)
+		ret = pvg_task_flush_held(task, PVG_TASK_TIMEOUT, true);
+	else
+		ret = pvg_task_drain(task, PVG_TASK_TIMEOUT, true);
 	if (ret)
 		goto out;
 	/* The lock may have been let go while held-back ones were waited for. */
@@ -535,42 +557,57 @@ int pvg_object_destroy_ioctl(struct drm_device *drm, void *data,
 		ret = -ENOENT;
 		goto out;
 	}
-	if (object->views) {
+	if (object->views > object->views_going) {
 		ret = -EBUSY;
 		goto out;
 	}
-	entry = pvg_object_entry(task, args->id);
-	WRITE_ONCE(entry[0], 0);
-	WRITE_ONCE(entry[1], 0);
-	WRITE_ONCE(entry[2], 0);
 
+	payload[0] = task->id;
+	/*
+	 * A view is deleted as a texture is. 40 with 1001, the serializer's
+	 * delete for a texture, was seen to do it too.
+	 */
+	if (pvg_kind_is_resource(object->kind) || object->kind == PVG_OBJECT_TEXTURE_VIEW) {
+		payload[1] = args->id;
+		words = 2;
+	} else {
+		payload[1] = object->delete_op;
+		payload[2] = RUXNPVG_OP_DELETE_BYTES;
+		payload[3] = args->id;
+		words = 4;
+	}
 	if (!task->defined || !drm_dev_enter(drm, &idx)) {
 		ret = -ENODEV;
-	} else {
-		payload[0] = task->id;
-		/*
-		 * A view is deleted as a texture is. 40 with 1001, the
-		 * serializer's delete for a texture, was seen to do it too.
-		 */
-		if (pvg_kind_is_resource(object->kind) ||
-		    object->kind == PVG_OBJECT_TEXTURE_VIEW) {
-			payload[1] = args->id;
-			ret = pvg_task_send(task, RUXNPVG_CMD_DELETE_RESOURCE, payload, 2);
-		} else {
-			payload[1] = object->delete_op;
-			payload[2] = RUXNPVG_OP_DELETE_BYTES;
-			payload[3] = args->id;
-			ret = pvg_task_send(task, RUXNPVG_CMD_DELETE_OBJECT, payload, 4);
-		}
-		drm_dev_exit(idx);
+		goto not_deleted;
 	}
+	if (nowait) {
+		/* The entry stays until the DELETE's stamp. */
+		ret = pvg_object_delete_queue(task, object, args->id, payload, words);
+		/* No memory for the job: it is sent and waited for, as before. */
+		nowait = ret != -ENOMEM;
+	}
+	if (!nowait) {
+		pvg_object_clear_entry(task, args->id);
+		ret = pvg_task_send(task, words == 2 ? RUXNPVG_CMD_DELETE_RESOURCE :
+				    RUXNPVG_CMD_DELETE_OBJECT, payload, words);
+	}
+	drm_dev_exit(idx);
+	if (nowait)
+		goto not_deleted;
+	/* DELETEs not waited for, of its views too, were stamped before this one. */
+	pvg_task_reap_deletes(task);
+	if (!ret && object->views)
+		/* A view the device did not delete holds it, as the host may. */
+		object->retired = true;
+	else if (!ret)
+		pvg_object_release(task, object);
+not_deleted:
 	if (ret) {
 		/* The host may still have it: what it names stays until the task ends. */
+		pvg_object_clear_entry(task, args->id);
 		pvg_task_report(task, PVG_OBJECT_NOT_DELETED, args->id, ret, 0,
 				"object %u not deleted: %d\n", args->id, ret);
 		object->retired = true;
-	} else {
-		pvg_object_release(task, object);
 	}
 out:
 	mutex_unlock(&task->lock);

@@ -40,7 +40,7 @@
 	X(15, OBJECT_REFUSED, "object-refused", WARN_RL)			\
 	/* The task holds every object number: a in use, b of */		\
 	X(16, OBJECTS_FULL, "objects-full", WARN)				\
-	/* The host did not delete an object: a its number, b the error */	\
+	/* The host did not delete an object: a its number, b the error, c 1 if not waited for */ \
 	X(17, OBJECT_NOT_DELETED, "object-not-deleted", WARN_RL)		\
 	/* A buffer object's place was not unmapped: a address, b bytes, c error */ \
 	X(18, UNMAP_FAILED, "unmap-failed", WARN_RL)				\

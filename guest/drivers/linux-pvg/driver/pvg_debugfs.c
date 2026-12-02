@@ -105,6 +105,14 @@ static int pvg_counts_show(struct seq_file *m, void *unused)
 		   (long long)atomic64_read(&pvg->ring_full),
 		   (long long)atomic64_read(&pvg->child_full_bytes),
 		   (long long)atomic64_read(&pvg->child_full_jobs));
+	/* The switches of pvg_delete.c and pvg_child.c, and what they did. */
+	seq_printf(m, "switches: delete_nowait %d, room_read %d; deletes not waited for %lld, not done %lld, numbers waited for %lld, waits for held-back submits %lld; room reads %lld\n",
+		   READ_ONCE(pvg_delete_nowait), READ_ONCE(pvg_room_read),
+		   (long long)atomic64_read(&pvg->deletes_queued),
+		   (long long)atomic64_read(&pvg->deletes_failed),
+		   (long long)atomic64_read(&pvg->deletes_waited),
+		   (long long)atomic64_read(&pvg->deletes_flushed),
+		   (long long)atomic64_read(&pvg->room_reads));
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(pvg_counts);

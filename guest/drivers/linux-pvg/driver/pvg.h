@@ -380,6 +380,20 @@ struct pvg_device {
 	atomic64_t ring_full;		/* the first ring, -ENOSPC */
 	atomic64_t child_full_bytes;	/* a child ring, by its bytes */
 	atomic64_t child_full_jobs;	/* a child ring, by its 512 jobs */
+	/*
+	 * delete_nowait (pvg_delete.c) and room_read (pvg_child.c): DELETEs
+	 * put into a task's ring without a wait for their stamp, of them those
+	 * the device did not stamp as done, object numbers a new object waited
+	 * for, destroys that waited for held-back submits to go into the ring,
+	 * and the register reads a sender made for a fresh read position, with
+	 * the clock of the last one.
+	 */
+	atomic64_t deletes_queued;
+	atomic64_t deletes_failed;
+	atomic64_t deletes_waited;
+	atomic64_t deletes_flushed;
+	atomic64_t room_reads;
+	atomic64_t room_read_at;
 
 	spinlock_t counts_lock;
 	struct pvg_irq_counts counts;
@@ -408,6 +422,9 @@ struct pvg_device {
 /* For tests (reload.diff), in pvg_task.c. */
 extern unsigned int pvg_test_leave;
 extern bool pvg_test_no_retry;
+/* Switches that may be turned while the driver runs: pvg_delete.c, pvg_child.c. */
+extern bool pvg_delete_nowait;
+extern bool pvg_room_read;
 
 static inline struct pvg_device *to_pvg(struct drm_device *drm)
 {
@@ -488,6 +505,8 @@ int pvg_child_queue(struct pvg_device *pvg, struct pvg_child *child, u32 number,
 		    const u32 *payload, unsigned int words, struct pvg_job *job);
 int pvg_child_wait_room(struct pvg_device *pvg, struct pvg_child *child,
 			unsigned long deadline, bool interruptible);
+int pvg_child_wait_job(struct pvg_device *pvg, struct pvg_child *child,
+		       struct pvg_job *job, unsigned long deadline);
 bool pvg_child_retire(struct pvg_device *pvg, struct pvg_child *child, bool late);
 bool pvg_children_look(struct pvg_device *pvg, bool late);
 void pvg_signal_soon(struct pvg_device *pvg);

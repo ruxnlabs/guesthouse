@@ -96,6 +96,21 @@ In Steam, a game's launch options `guesthouse-kosm %command%` do the same. Every
 
 Kosmodrom's regions come from CMA, so `kosm-mesa` puts `cma=` on the kernel's command line, from the next boot on: a quarter of the guest's memory, at most 2 GiB (2 GiB from 8 GiB of memory up). Counter-Strike 2 holds up to 1.5 GiB of buffers on Kosmodrom, in regions of 64 MiB it keeps; with too little CMA a program's allocations fail as out of device memory. The kernel lends CMA to movable pages while no region needs it. On Fedora the boot entries are changed with `grubby` (and `/etc/kernel/cmdline` where there is one), on Debian and Ubuntu by `/etc/default/grub.d/90-kosm-mesa.cfg` and `update-grub`. A `cma=` that was there before is left as it is; removing the package takes away only its own. `/usr/lib/kosm-mesa/cma on` sizes it again after the guest's memory changed.
 
+## Two switches for heavy programs
+
+Two settings of the module change how a task's commands wait, for programs that make and drop many objects or name thousands of resources a submit, such as a game. Both are off by default, and each may be turned on or off while the driver runs:
+
+| Setting | What it does when on |
+|---|---|
+| `delete_nowait` | A destroyed object's DELETE goes into the task's ring and the call returns, instead of waiting under the task's lock for the task's work to end and for the DELETE's stamp. The object keeps its number until the stamp is there; the next destroy, a new object of the same number or the file's end lets go of it. `driver/pvg_delete.c` says how |
+| `room_read` | A sender that finds a task's ring full reads one of the device's registers, at most every 150 microseconds, so the guest sees how far the device has read. Without it the guest only learns that at a stamp's interrupt, so a ring full of long commands waits for the one before to end, not for the device to have read it |
+
+```sh
+echo 1 | sudo tee /sys/module/pvg/parameters/delete_nowait /sys/module/pvg/parameters/room_read
+```
+
+For every start, `options pvg delete_nowait=1 room_read=1` in a file under `/etc/modprobe.d/`. The `switches` line of debugfs' `counts` says whether they are on and what they did.
+
 ## Secure Boot
 
 The module isn't signed. The Mac app's machines have no Secure Boot (QEMU's firmware there has none), so Linux loads it and notes that it taints the kernel. With Secure Boot on, Ubuntu's kernel would refuse it until DKMS's own key is enrolled with `mokutil`, which needs someone at the firmware's screen.

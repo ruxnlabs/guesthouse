@@ -65,6 +65,9 @@ struct pvg_object {
 	u32 base;			/* a view's texture, or the buffer under it */
 	u32 views;			/* a texture's views, a buffer's textures */
 	u64 size;			/* a buffer's bytes */
+	/* delete_nowait: its DELETE is in the ring and has no stamp yet. */
+	bool deleting;
+	u32 views_going;		/* of its views, those deleting */
 };
 
 struct pvg_submit;
@@ -129,6 +132,8 @@ struct pvg_task {
 	unsigned int held_back_count;
 	struct work_struct send_work;
 	u64 last_stamp;			/* the last number handed out */
+	/* delete_nowait: DELETEs in the ring, oldest first; see pvg_delete.c. */
+	struct list_head deletes;
 	u64 reaped;			/* every number up to this one is reaped */
 	u64 fence_context;
 	DECLARE_BITMAP(refused, PVG_TASK_WINDOW);	/* by number, of the reaped */
@@ -198,6 +203,8 @@ int pvg_task_enter(struct pvg_task *task, u32 page, struct page *memory,
 void pvg_placement_put(struct pvg_placement *placement);
 int pvg_task_drain(struct pvg_task *task, unsigned long timeout,
 		   bool interruptible);
+void pvg_task_reap(struct pvg_task *task);
+void pvg_task_give_up(struct pvg_task *task);
 struct pvg_placement *pvg_task_memory(struct pvg_task *task,
 				      struct drm_file *file, u32 handle,
 				      u64 offset, u64 size,
@@ -219,11 +226,22 @@ struct pvg_object *pvg_task_object(struct pvg_task *task, u32 id);
 struct pvg_task *pvg_file_task_if_any(struct drm_file *file);
 bool pvg_kind_is_resource(u8 kind);
 void pvg_object_release(struct pvg_task *task, struct pvg_object *object);
+void pvg_object_clear_entry(struct pvg_task *task, u32 id);
 int pvg_object_create_ioctl(struct drm_device *drm, void *data,
 			    struct drm_file *file);
 int pvg_object_destroy_ioctl(struct drm_device *drm, void *data,
 			     struct drm_file *file);
 int pvg_object_placement_ioctl(struct drm_device *drm, void *data,
 			       struct drm_file *file);
+
+/* In pvg_delete.c, for delete_nowait. */
+void pvg_task_reap_deletes(struct pvg_task *task);
+void pvg_task_reap_all(struct pvg_task *task);
+void pvg_task_end_work(struct pvg_task *task);
+bool pvg_task_wait_number(struct pvg_task *task, u32 id);
+int pvg_task_flush_held(struct pvg_task *task, unsigned long timeout,
+			bool interruptible);
+int pvg_object_delete_queue(struct pvg_task *task, struct pvg_object *object,
+			    u32 id, const u32 *payload, unsigned int words);
 
 #endif
