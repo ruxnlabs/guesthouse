@@ -273,6 +273,7 @@ static struct pci_driver pvg_driver = {
 	.id_table = pvg_ids,
 	.probe = pvg_probe,
 	.remove = pvg_remove,
+	.dev_groups = pvg_kosm_groups,
 };
 
 static int __init pvg_init(void)

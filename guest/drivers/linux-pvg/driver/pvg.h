@@ -597,6 +597,7 @@ struct pvg_task *pvg_file_task(struct drm_file *file);
 /* Kosmodrom, the second way to the Mac's GPU (pvg_kosm*.c). */
 struct pvg_kosm;
 struct pvg_kosm_ctx;
+struct attribute_group;
 struct seq_file;
 struct vm_area_struct;
 int pvg_kosm_probe(struct pvg_device *pvg);
@@ -605,6 +606,7 @@ void pvg_kosm_file_close(struct drm_file *file);
 bool pvg_kosm_owns_mmap(struct vm_area_struct *vma);
 int pvg_kosm_mmap(struct file *filp, struct vm_area_struct *vma);
 void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg);
+extern const struct attribute_group *pvg_kosm_groups[];
 int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int pvg_kosm_region_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int pvg_kosm_region_free_ioctl(struct drm_device *drm, void *data, struct drm_file *file);

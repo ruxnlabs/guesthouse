@@ -16,7 +16,8 @@
  *  - MSI vector 2: the helper raises it after completing commits when
  *    ctx_wait says that someone sleeps; QEMU raises it when the helper has
  *    gone and writes helper_state GONE into the device page first;
- *  - the reaper, the time limit of exported fences, and debugfs' lines.
+ *  - the reaper, the time limit of exported fences, sysfs' kosm and
+ *    debugfs' lines.
  *
  * pvg_kosm_file.c has the ioctls that open a context and make regions of
  * contiguous guest memory (CMA through the DMA interface), and mmap of the
@@ -40,6 +41,7 @@
 #include <linux/pci.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/sysfs.h>
 
 #include "pvg_kosm.h"
 
@@ -430,6 +432,40 @@ void pvg_kosm_remove(struct pvg_device *pvg)
 	 */
 	pvg->kosm = NULL;
 }
+
+/* ------------------------------------------------------------------------ */
+/*
+ * The function's sysfs file kosm, which anyone may read: "up" while a
+ * program can open a context, "gone" once the helper has gone, "off" when
+ * there is no Kosmodrom. A wrapper that starts a program on Kosmodrom reads
+ * it, and leaves the program on the device unless it says "up".
+ */
+
+static ssize_t kosm_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct pvg_device *pvg = dev_get_drvdata(dev);
+	struct pvg_kosm *kosm = pvg ? pvg->kosm : NULL;
+
+	if (!kosm)
+		return sysfs_emit(buf, "off\n");
+	return sysfs_emit(buf, "%s\n", kosm_helper_gone(kosm) ? "gone" : "up");
+}
+static DEVICE_ATTR_RO(kosm);
+
+static struct attribute *pvg_kosm_attrs[] = {
+	&dev_attr_kosm.attr,
+	NULL,
+};
+
+static const struct attribute_group pvg_kosm_group = {
+	.attrs = pvg_kosm_attrs,
+};
+
+/* The driver core makes them after probe and takes them away before remove. */
+const struct attribute_group *pvg_kosm_groups[] = {
+	&pvg_kosm_group,
+	NULL,
+};
 
 /* ------------------------------------------------------------------------ */
 /* debugfs' lines (the file kosm). */
