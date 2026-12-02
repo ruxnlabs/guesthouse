@@ -123,6 +123,7 @@ targets:
       - App/LocalNetwork.swift
       - App/PresenterPace.swift
       - App/FramePipeline.swift
+      - App/MetalScreenPresenter.swift
       - App/ReleaseChord.swift
       - App/Wording.swift
       - Shared/CodeRequirement.swift

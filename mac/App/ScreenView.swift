@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import AppKit
 @preconcurrency import IOSurface
+@preconcurrency import Metal
 @preconcurrency import QuartzCore
 import SwiftUI
 
@@ -18,6 +19,7 @@ import SwiftUI
 final class ScreenView: NSView {
     private let session: ScreenSession
     private let pictureLayer = CALayer()
+    private let metalLayer: CAMetalLayer?
     private var displayLink: CADisplayLink?
     private var windowObservers: [NSObjectProtocol] = []
     /// Logs a window size change that nobody dragged (see ScreenWindowWatch).
@@ -60,25 +62,37 @@ final class ScreenView: NSView {
 
     init(session: ScreenSession) {
         self.session = session
+        let device = MTLCreateSystemDefaultDevice()
+        self.metalLayer = device.map { _ in CAMetalLayer() }
         super.init(frame: .zero)
         let root = CALayer()
         root.backgroundColor = NSColor.black.cgColor
         root.isOpaque = true
-        pictureLayer.backgroundColor = NSColor.black.cgColor
-        pictureLayer.contentsGravity = .resizeAspect
-        pictureLayer.isOpaque = true
-        pictureLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        // No fades or slides between frames or on resize.
-        pictureLayer.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
-        root.addSublayer(pictureLayer)
+        if let metalLayer, let device {
+            MetalScreenPresenter.configure(layer: metalLayer, device: device)
+            metalLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+            root.addSublayer(metalLayer)
+        } else {
+            pictureLayer.backgroundColor = NSColor.black.cgColor
+            pictureLayer.contentsGravity = .resizeAspect
+            pictureLayer.isOpaque = true
+            pictureLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+            // No fades or slides between frames or on resize.
+            pictureLayer.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
+            root.addSublayer(pictureLayer)
+        }
         layer = root
         wantsLayer = true
         layerContentsRedrawPolicy = .never
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
         setAccessibilityLabel(String(localized: "Screen of \(session.machineName)"))
-        session.addWindowTarget(presenterID, layer: pictureLayer) { [weak self] in
-            DispatchQueue.main.async { self?.wakeDisplayLink() }
+        if let metalLayer {
+            session.addMetalWindowTarget(presenterID, layer: metalLayer, drawableSize: currentDrawableSize())
+        } else {
+            session.addWindowTarget(presenterID, layer: pictureLayer) { [weak self] in
+                DispatchQueue.main.async { self?.wakeDisplayLink() }
+            }
         }
         session.togglePointer = { [weak self] in self?.togglePointer() }
     }
@@ -183,7 +197,7 @@ final class ScreenView: NSView {
     private func configureDisplayLink() {
         displayLink?.invalidate()
         displayLink = nil
-        guard window != nil else { return }
+        guard window != nil, metalLayer == nil else { return }
         let link = displayLink(target: self, selector: #selector(refresh(_:)))
         let maxHz = Float(screenMaximumFramesPerSecond())
         link.preferredFrameRateRange = CAFrameRateRange(minimum: maxHz, maximum: maxHz, preferred: maxHz)
@@ -194,6 +208,15 @@ final class ScreenView: NSView {
 
     private func wakeDisplayLink() {
         displayLink?.isPaused = false
+    }
+
+    private func currentDrawableSize() -> CGSize {
+        guard bounds.width > 0, bounds.height > 0 else { return .zero }
+        let scale = window?.backingScaleFactor ?? 2
+        return CGSize(
+            width: max(1, (bounds.width * scale).rounded()),
+            height: max(1, (bounds.height * scale).rounded())
+        )
     }
 
     /// Forgets what was told, so the next call tells it again.
@@ -220,25 +243,43 @@ final class ScreenView: NSView {
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        let scale = window?.backingScaleFactor ?? 2
-        layer?.contentsScale = scale
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        pictureLayer.contentsScale = scale
-        CATransaction.commit()
+        updateLayerGeometry()
     }
 
     override func layout() {
         super.layout()
+        updateLayerGeometry()
+    }
+
+    private func updateLayerGeometry() {
+        let scale = window?.backingScaleFactor ?? 2
+        let drawableSize = currentDrawableSize()
+        layer?.contentsScale = scale
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        pictureLayer.frame = bounds
+        if let metalLayer {
+            metalLayer.frame = bounds
+            metalLayer.contentsScale = scale
+            if drawableSize.width >= 1, drawableSize.height >= 1 {
+                metalLayer.drawableSize = drawableSize
+            }
+        } else {
+            pictureLayer.frame = bounds
+            pictureLayer.contentsScale = scale
+        }
         CATransaction.commit()
+        if metalLayer != nil, drawableSize.width >= 1, drawableSize.height >= 1 {
+            session.updateMetalDrawableSize(presenterID, drawableSize: drawableSize)
+        }
     }
 
     @objc private func refresh(_ link: CADisplayLink) {
         session.releaseLeaving()
         link.isPaused = true
+        syncWithSession()
+    }
+
+    func syncWithSession() {
         if session.pictureSize?.width != lastPictureSize?.width || session.pictureSize?.height != lastPictureSize?.height {
             lastPictureSize = session.pictureSize
             watch?.note("picture size \(lastPictureSize.map { "\($0.width)x\($0.height)" } ?? "none")")
@@ -539,7 +580,9 @@ struct ScreenViewRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ view: ScreenView, context: Context) {
+        _ = (session.state, session.pictureSize)
         view.onSizeSettled = onSizeSettled
+        view.syncWithSession()
         if view.stamp != stamp {
             view.stamp = stamp
             view.tellSizeAgain()

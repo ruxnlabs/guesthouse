@@ -85,6 +85,22 @@ final class ScreenSession {
         }
     }
 
+    /// Registers an active screen window's `CAMetalLayer` for zero-copy Metal presentation
+    /// off the main thread, and opens the machine's input and clipboard.
+    func addMetalWindowTarget(_ id: UUID, layer: CAMetalLayer, drawableSize: CGSize) {
+        guard presenterIDs.insert(id).inserted else { return }
+        Library.shared.screens[machineID] = self
+        windowCount += 1
+        if input == nil, let qmpSocket { input = GuestInput(socket: qmpSocket) }
+        startClipboard()
+        startSecondTimerIfNeeded()
+        engine.addMetalWindowTarget(id, layer: layer, drawableSize: drawableSize)
+    }
+
+    func updateMetalDrawableSize(_ id: UUID, drawableSize: CGSize) {
+        engine.updateMetalDrawableSize(id, drawableSize: drawableSize)
+    }
+
     /// Registers an active screen window's `CALayer` for direct off-main-thread commits, and
     /// opens the machine's input and clipboard.
     func addWindowTarget(_ id: UUID, layer: CALayer, wakeLeaving: @escaping @Sendable () -> Void) {
@@ -187,7 +203,8 @@ final class ScreenSession {
                 let size = stats.size.map { "\($0.width)x\($0.height)" } ?? "none"
                 let stateText = stats.isShowing ? "showing" : "waiting"
                 let latency = stats.latencySummary.map { " \($0)" } ?? ""
-                return "screen \(name): size \(size) received \(stats.received) shown \(stats.shown) skipped \(stats.skipped) most held \(stats.mostHeld) state \(stateText)\(latency)"
+                let present = stats.presentSummary.map { " \($0)" } ?? ""
+                return "screen \(name): size \(size) received \(stats.received) shown \(stats.shown) skipped \(stats.skipped) most held \(stats.mostHeld) state \(stateText)\(latency)\(present)"
             }() : nil
             if let line {
                 print(line)
