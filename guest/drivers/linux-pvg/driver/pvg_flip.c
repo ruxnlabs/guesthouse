@@ -7,6 +7,8 @@
  */
 
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
+#include <linux/minmax.h>
 #include <linux/moduleparam.h>
 #include <linux/spinlock.h>
 #include <linux/timer.h>
@@ -21,7 +23,13 @@
  * no vblank: it shows a frame when it is told of one and says so at once.
  * Taken alone that word lets user space flip as fast as the device answers,
  * so the default holds the flip's event until the vblank timer's next tick,
- * which is the pace a program that flips in a loop expects.
+ * which is the pace a program that flips in a loop expects. The frame counts
+ * as taken at the first tick after the device was told of it, as a display
+ * latches a commit at the next vblank: a word that comes after that tick
+ * ends the flip at once, stamped with it, instead of waiting a whole period
+ * more. A compositor commits a moment before the tick it aims at, and the
+ * word takes about half a millisecond, so at 240 Hz a third of the flips
+ * would otherwise slip a tick.
  */
 enum {
 	PVG_FLIP_TIMER,		/* the vblank timer, as if the device said nothing */
@@ -33,6 +41,18 @@ static unsigned int flip = PVG_FLIP_SHOWN_PACED;
 module_param(flip, uint, 0644);
 MODULE_PARM_DESC(flip,
 		 "What ends a page flip: 0 the vblank timer, 1 the device's word that the frame is shown, 2 that word and then the timer's next tick (default)");
+
+/*
+ * With flip=2, a kick this soon after a tick that no flip has used counts as
+ * taken at that tick. A compositor aims its commit a millisecond before the
+ * tick (KWin's least margin; the modes have no blanking) and now and then
+ * lands just after it. A display would have missed it; this one has no
+ * scanout, so it need not.
+ */
+static unsigned int flip_grace_us = 1500;
+module_param(flip_grace_us, uint, 0644);
+MODULE_PARM_DESC(flip_grace_us,
+		 "With flip=2, a kick at most this many microseconds (and a quarter period) after an unused tick is taken at that tick; 0 off");
 
 /* How long the device's word is waited for before the flip ends without it. */
 #define PVG_FLIP_TIMEOUT	msecs_to_jiffies(100)
@@ -51,6 +71,7 @@ static void pvg_flip_end(struct pvg_device *pvg, bool hold)
 		return;
 	pvg->flip_event = NULL;
 	pvg->flip_kicked = false;
+	pvg->flip_end_seq = drm_crtc_accurate_vblank_count(&pvg->crtc) + (hold ? 1 : 0);
 	/* The vblank reference was taken when the flip was set to wait. */
 	if (hold) {
 		drm_crtc_arm_vblank_event(&pvg->crtc, event);
@@ -70,7 +91,24 @@ void pvg_kms_frame_kicked(struct pvg_device *pvg)
 
 	spin_lock_irqsave(&pvg->drm.event_lock, flags);
 	if (pvg->flip_event) {
+		struct drm_vblank_crtc *vblank = drm_crtc_vblank_crtc(&pvg->crtc);
+		ktime_t tick;
+		u64 seq = drm_crtc_vblank_count_and_time(&pvg->crtc, &tick);
+		s64 since = ktime_us_delta(ktime_get(), tick);
+
 		pvg->flip_kicked = true;
+		pvg->flip_kick_seq = drm_crtc_accurate_vblank_count(&pvg->crtc);
+		/*
+		 * Just after a tick no flip has used: taken there. The word then
+		 * finds the count past the kick's and ends the flip at once,
+		 * stamped with that tick.
+		 */
+		if (flip == PVG_FLIP_SHOWN_PACED && flip_grace_us &&
+		    pvg->flip_kick_seq == seq && seq > pvg->flip_end_seq && since >= 0 &&
+		    since <= min_t(s64, flip_grace_us, vblank->framedur_ns / 4000)) {
+			pvg->flip_kick_seq = seq - 1;
+			pvg->flips.late_kick++;
+		}
 		mod_timer(&pvg->flip_timer, jiffies + PVG_FLIP_TIMEOUT);
 	}
 	spin_unlock_irqrestore(&pvg->drm.event_lock, flags);
@@ -83,11 +121,18 @@ void pvg_kms_frame_shown(struct pvg_device *pvg, bool from_irq)
 
 	spin_lock_irqsave(&pvg->drm.event_lock, flags);
 	if (pvg->flip_event && pvg->flip_kicked) {
+		bool hold = flip == PVG_FLIP_SHOWN_PACED;
+
 		if (from_irq)
 			pvg->flips.by_irq++;
 		else
 			pvg->flips.by_look++;
-		pvg_flip_end(pvg, flip == PVG_FLIP_SHOWN_PACED);
+		/* A tick since the kick: the frame was taken there. */
+		if (hold && drm_crtc_accurate_vblank_count(&pvg->crtc) != pvg->flip_kick_seq) {
+			pvg->flips.word_after_tick++;
+			hold = false;
+		}
+		pvg_flip_end(pvg, hold);
 	}
 	spin_unlock_irqrestore(&pvg->drm.event_lock, flags);
 }

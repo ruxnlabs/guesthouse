@@ -164,6 +164,8 @@ struct pvg_flip_counts {
 	u64 by_look;	/* the same, noticed by the sender after the stamp */
 	u64 timed_out;	/* no word from the device in time */
 	u64 by_timer;	/* left to the vblank timer */
+	u64 word_after_tick;	/* paced, the word came after the tick that followed the kick */
+	u64 late_kick;		/* paced, kicked just after a tick no flip had used: taken there */
 };
 
 /* What the device was told of the cursor, for debugfs. */
@@ -295,6 +297,10 @@ struct pvg_device {
 	 */
 	struct drm_pending_vblank_event *flip_event;
 	bool flip_kicked;
+	/* The vblank count when the device was told of the flip's frame. */
+	u64 flip_kick_seq;
+	/* The vblank count the last flip's event went out with (or will, when armed). */
+	u64 flip_end_seq;
 	struct timer_list flip_timer;
 	/* What this commit's frame is, between the plane's update and the flush. */
 	bool frame_dirty;
