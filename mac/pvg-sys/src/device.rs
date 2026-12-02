@@ -466,12 +466,18 @@ impl Device {
         self.guard.trace.status()
     }
 
-    /// Takes a host trace for at most 60 seconds. Its lines are flushed to `file` once a second.
+    /// A host trace is being taken. One that has ended has its last lines written first.
+    pub fn trace_running(&self) -> bool {
+        self.guard.trace.running()
+    }
+
+    /// Takes a host trace for at most 60 seconds, unless one is running. Its lines are flushed to
+    /// `file` once a second.
     pub fn start_trace(&self, seconds: u64, file: File) -> io::Result<String> {
         self.guard.trace.arm(seconds, file, self.guard.trace_memory())
     }
 
-    /// Stops taking records and lets the trace writer flush its last lines.
+    /// Stops taking records and waits for the trace writer to flush its last lines.
     pub fn stop_trace(&self) -> String {
         self.guard.trace.stop();
         self.trace_status()
@@ -480,9 +486,7 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        if self.guard.trace.active() {
-            self.guard.trace.stop();
-        }
+        self.guard.trace.stop();
         if let Some(framework) = self.framework.take() {
             // Letting a display go that a failed hand-over left half attached ends the process.
             // What is kept stays this process's one device: there is no making another.

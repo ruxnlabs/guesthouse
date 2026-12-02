@@ -10,6 +10,8 @@ use std::io::{self, BufWriter, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+#[cfg(target_os = "macos")]
+use std::thread::JoinHandle;
 use std::time::Instant;
 #[cfg(target_os = "macos")]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,12 +21,18 @@ use crate::GuestMemory;
 
 const MOST_PENDING: usize = 4096;
 const MOST_LINES: usize = 1 << 16;
+/// A capture asked for longer is held to this.
+#[cfg(target_os = "macos")]
+const MOST_SECONDS: u64 = 60;
 
 #[derive(Default)]
 pub(crate) struct Trace {
     active: AtomicBool,
     clock: OnceLock<Instant>,
     state: Mutex<State>,
+    /// The thread writing the current or last capture's file, until it has flushed its last line.
+    #[cfg(target_os = "macos")]
+    writer: Mutex<Option<JoinHandle<()>>>,
 }
 
 #[derive(Default)]
@@ -190,21 +198,52 @@ impl Trace {
         self.header(&self.lock())
     }
 
-    pub fn stop(&self) {
-        let mut state = self.lock();
-        state.until = 0;
-        self.active.store(false, Relaxed);
+    fn writer(&self) -> MutexGuard<'_, Option<JoinHandle<()>>> {
+        self.writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// A capture is being taken. For one that has ended, this waits the few milliseconds its
+    /// writer may still take to flush the last lines, so a new capture can take the file.
+    pub fn running(&self) -> bool {
+        let mut writer = self.writer();
+        if self.active() {
+            return true;
+        }
+        if let Some(writer) = writer.take() {
+            let _ = writer.join();
+        }
+        false
+    }
+
+    /// Ends the capture and waits for its writer to flush the last lines, which takes a few
+    /// milliseconds.
+    pub fn stop(&self) {
+        {
+            let mut state = self.lock();
+            state.until = 0;
+            self.active.store(false, Relaxed);
+        }
+        if let Some(writer) = self.writer().take() {
+            let _ = writer.join();
+        }
+    }
+
+    /// Starts a capture of `seconds`, at most a minute, unless one is running. The answer is the
+    /// file's first line and the seconds taken.
     pub fn arm(self: &Arc<Self>, seconds: u64, mut file: File, memory: GuestMemory) -> io::Result<String> {
+        if self.running() {
+            return Err(io::Error::other("a trace is running"));
+        }
+        let mut writer = self.writer();
         let mut state = self.lock();
         let since = self.now();
-        let until = since + seconds.clamp(1, 60) * 1_000_000_000;
+        let seconds = seconds.clamp(1, MOST_SECONDS);
+        let until = since + seconds * 1_000_000_000;
         let next = State { since, until, ..State::default() };
         let head = self.header(&next);
         writeln!(file, "{head}")?;
         let trace = Arc::clone(self);
-        std::thread::Builder::new().name("pvg-trace".to_owned()).spawn(move || {
+        *writer = Some(std::thread::Builder::new().name("pvg-trace".to_owned()).spawn(move || {
             if let Err(error) = trace.write(since, file, &memory) {
                 let mut state = trace.lock();
                 if state.since == since {
@@ -215,10 +254,10 @@ impl Trace {
                 }
                 eprintln!("pvg-host: writing trace.txt: {error}");
             }
-        })?;
+        })?);
         *state = next;
         self.active.store(true, Relaxed);
-        Ok(head)
+        Ok(format!("{head} seconds {seconds}"))
     }
 
     fn write(&self, since: u64, file: File, memory: &GuestMemory) -> io::Result<()> {

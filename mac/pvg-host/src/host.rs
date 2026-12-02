@@ -540,6 +540,10 @@ fn control(device: &mut Device, told: &Told, extras: Extras, line: &str) -> Stri
             "" => Ok(format!("ok {}", device.trace_status())),
             seconds => match seconds.parse::<u64>() {
                 Ok(0) => Ok(format!("ok {}", device.stop_trace())),
+                // A second capture would take the first one's file: it is refused, not replaced.
+                Ok(_) if device.trace_running() => {
+                    Err(format!("a trace is running, trace 0 ends it: {}", device.trace_status()))
+                }
                 Ok(seconds) => start_trace(device, extras.control, seconds)
                     .map(|head| format!("ok {head}"))
                     .map_err(|error| format!("trace.txt: {error}")),
@@ -548,10 +552,11 @@ fn control(device: &mut Device, told: &Told, extras: Extras, line: &str) -> Stri
         },
         // Without a window, the words the app and the scripts know, as they know them.
         _ if window.is_none() => {
-            Err("the commands are: frame PATH, modes WxH@R[,WxH@R...], window WxH, status".to_owned())
+            Err("the commands are: frame PATH, modes WxH@R[,WxH@R...], window WxH, status, trace [SECONDS]"
+                .to_owned())
         }
         _ => Err(
-            "the commands are: frame PATH, shown PATH, modes WxH@R[,WxH@R...], window WxH, fullscreen, close, input EVENT, status"
+            "the commands are: frame PATH, shown PATH, modes WxH@R[,WxH@R...], window WxH, fullscreen, close, input EVENT, status, trace [SECONDS]"
                 .to_owned(),
         ),
     };
