@@ -1,5 +1,6 @@
 # Makes our indirect display the only display. Runs at logon in the user's session, as Windows only lets a session change this.
 # It does nothing once that's so: Windows remembers the arrangement, for this set of monitors, in its own database.
+# Nor beside a display on a real GPU: see Is-Real-Gpu.
 # Usage: take-over-display.ps1 WIDTH HEIGHT HZ LOG
 param([int]$Width = 1920, [int]$Height = 1080, [int]$Hz = 60, [string]$Log = "$env:ProgramData\Guesthouse\display.log")
 # Ours is the adapter whose monitor is the driver's (its EDID's GHS0001). Not the name, as remoteman's
@@ -52,6 +53,11 @@ function Has-Our-Monitor($adapter) {
     $false
 }
 
+# Whether an adapter, by its device ID, is a real GPU: one on PCI other than QEMU's VGA, the VM's own screen.
+# Then this Windows was started on a real PC, as in a dual boot, where nothing shows our display. A display
+# with no PCI adapter, as remoteman's, is the VM's. Not by name: a real GPU with no driver is Basic Display too.
+function Is-Real-Gpu($adapterId) { $adapterId -like 'PCI\*' -and $adapterId -notlike 'PCI\VEN_1234&DEV_1111&*' }
+
 $ours = $null
 for ($try = 0; $try -lt $tries -and -not $ours; $try++) {
     $ours = All-Displays | Where-Object { Has-Our-Monitor $_.Name } | Select-Object -First 1
@@ -61,6 +67,8 @@ if (-not $ours) { Say 'our display never came up, leaving things as they are'; r
 
 $others = @(All-Displays | Where-Object { $_.Name -ne $ours.Name -and ($_.Flags -band $attachedToDesktop) })
 if (($ours.Flags -band $primaryDevice) -and $others.Count -eq 0) { Say "$($ours.Name) is already the only display"; return }
+$real = $others | Where-Object { Is-Real-Gpu $_.Id } | Select-Object -First 1
+if ($real) { Say "$($real.Name) is on a real GPU ($($real.Id)), leaving things as they are"; return }
 
 $size = [Runtime.InteropServices.Marshal]::SizeOf([type][Screens+DM])
 $mode = New-Object Screens+DM
