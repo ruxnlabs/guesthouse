@@ -51,7 +51,7 @@ typedef struct publish_job {
 
 typedef struct slots_job {
     rmf_pub *pub;
-    uint32_t generation, count, width, height;
+    uint32_t generation, count, width, height, format;
     IOSurfaceRef surfaces[RMF_MAX_SLOTS];
 } slots_job;
 
@@ -157,7 +157,7 @@ void rmf_send_slots(rmf_pub *pub, int index)
     msg.count = pub->count;
     msg.width = pub->width;
     msg.height = pub->height;
-    msg.format = RMF_FORMAT_BGRA;
+    msg.format = pub->format ? pub->format : RMF_FORMAT_BGRA;
     msg.reader = r->number;
 
     kr = mach_msg(&msg.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(msg),
@@ -270,6 +270,7 @@ static void do_set_slots(void *opaque)
     pub->count = job->count;
     pub->width = job->width;
     pub->height = job->height;
+    pub->format = job->format;
     pub->queued_generation = job->generation;
     pub->newest_slot = -1;
     for (int i = 0; i < RMF_MAX_READERS; i++) {
@@ -442,6 +443,7 @@ rmf_pub *rmf_pub_open(const char *service, char *err, size_t err_len)
     }
     snprintf(pub->name, sizeof(pub->name), "%s", service);
     pub->newest_slot = -1;
+    pub->format = RMF_FORMAT_BGRA;
     /* Releases must never be lost, or slots would stay busy for good. The
      * kernel's notices are send-once messages, which no queue limit stops. */
     mach_port_set_attributes(mach_task_self(), pub->service,
@@ -460,6 +462,14 @@ rmf_pub *rmf_pub_open(const char *service, char *err, size_t err_len)
 uint32_t rmf_pub_set_slots(rmf_pub *pub, IOSurfaceRef const *surfaces,
                            uint32_t count, uint32_t width, uint32_t height)
 {
+    return rmf_pub_set_slots_format(pub, surfaces, count, width, height,
+                                    RMF_FORMAT_BGRA);
+}
+
+uint32_t rmf_pub_set_slots_format(rmf_pub *pub, IOSurfaceRef const *surfaces,
+                                  uint32_t count, uint32_t width,
+                                  uint32_t height, uint32_t format)
+{
     slots_job *job = calloc(1, sizeof(*job));
 
     if (count > RMF_MAX_SLOTS) {
@@ -470,6 +480,7 @@ uint32_t rmf_pub_set_slots(rmf_pub *pub, IOSurfaceRef const *surfaces,
     job->count = count;
     job->width = width;
     job->height = height;
+    job->format = format ? format : RMF_FORMAT_BGRA;
     for (uint32_t i = 0; i < count; i++) {
         job->surfaces[i] = (IOSurfaceRef)CFRetain(surfaces[i]);
     }

@@ -19,7 +19,10 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static INSTANCE: AtomicU64 = AtomicU64::new(0);
 pub use wire::{Access, Answer, BAR_DEVICE, BAR_MAPPER, MESSAGE_BYTES, PROTOCOL, Request};
 
 const MEMORY_AT: u64 = 0x4000_0000;
@@ -68,8 +71,9 @@ pub struct Memory {
 }
 
 impl Memory {
-    pub fn new() -> Self {
-        let name = std::ffi::CString::new(format!("/pvg-host-test-{}", std::process::id())).expect("a name");
+    pub fn new(instance: u64) -> Self {
+        let name = std::ffi::CString::new(format!("/pvg-host-test-{}-{instance}", std::process::id()))
+            .expect("a name");
         // SAFETY: the name ends in a zero; the object is new, and unlinked at once.
         let descriptor =
             unsafe { libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600) };
@@ -260,8 +264,9 @@ pub fn runnable() -> bool {
 /// Starts the program with these arguments besides its sockets and modes, and plays QEMU and a
 /// guest's driver up to a surface of [`COLOUR`] the display can swap to. Nothing is shown yet.
 pub fn start(arguments: &[&str]) -> Guest {
+    let instance = INSTANCE.fetch_add(1, Ordering::Relaxed);
     // A socket's path may be 103 bytes, and the system's own temporary folder is long already.
-    let folder = PathBuf::from(format!("/tmp/pvg-host-{}", std::process::id()));
+    let folder = PathBuf::from(format!("/tmp/pvg-host-{}-{instance}", std::process::id()));
     fs::create_dir_all(&folder).expect("a folder for the sockets");
     let (socket, control) = (folder.join("qemu.sock"), folder.join("control.sock"));
     let child = Command::new(env!("CARGO_BIN_EXE_guesthouse-pvg-host"))
@@ -274,7 +279,7 @@ pub fn start(arguments: &[&str]) -> Guest {
     wait_for(&socket);
 
     // QEMU's greeting: one range of guest memory, with its file.
-    let memory = Memory::new();
+    let memory = Memory::new(instance);
     let mut qemu =
         Qemu { stream: UnixStream::connect(&socket).expect("the program listens"), interrupts: Vec::new() };
     qemu.stream.set_read_timeout(Some(PATIENCE)).expect("a timeout");
@@ -352,9 +357,33 @@ impl Guest {
         self.memory.put(SURFACE, &words);
     }
 
-    /// Has the display show the surface, as the guest's driver swaps to a new picture.
+    /// Asks the guest to show the surface, as the guest's driver swaps to a new picture.
     pub fn swap(&mut self) {
         self.ring.command(&self.memory, &mut self.qemu, SWAP, &[0, 0, SURFACE_ID, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// Maps a 64-bit half-float (`RGhA`) surface filled with `(lo, hi)` 64-bit pixels and swaps to it.
+    pub fn swap_hdr_rgba16f(&mut self, id: u32, lo: u32, hi: u32) {
+        let bytes = u64::from(WIDTH * HEIGHT * 8).next_multiple_of(PAGE_BYTES);
+        let words = [lo, hi].repeat((bytes / 8) as usize);
+        let hdr_surface = SURFACE + 0x10_0000;
+        let hdr_page_list = PAGE_LIST + 0x4000;
+        self.memory.put(hdr_surface, &words);
+        let descriptor = DESCRIPTORS + u64::from(id) * 0x200;
+        self.memory.put(descriptor, &[mapper_page(hdr_page_list), u32::from_be_bytes(*b"RGhA")]);
+        self.memory.put(descriptor + 0x10, &[bytes as u32, WIDTH << 8 | 1, HEIGHT << 8 | 1, WIDTH * 8, 8]);
+        let pages: Vec<u32> =
+            (0..bytes / PAGE_BYTES).map(|index| mapper_page(hdr_surface + index * PAGE_BYTES)).collect();
+        self.memory.put(hdr_page_list, &pages);
+        let slot = MAPPER_RING + 16;
+        self.memory.put(slot, &[1, id, u32::MAX, 0]);
+        self.qemu.mapper_write(0x1018, 2);
+        let since = Instant::now();
+        while self.qemu.mapper_read(0x1020) < 2 {
+            assert!(since.elapsed() < PATIENCE, "the mapper never took HDR command");
+        }
+        assert_eq!(self.memory.word(slot + 8), 0, "the mapper took the RGhA surface");
+        self.ring.command(&self.memory, &mut self.qemu, SWAP, &[0, 0, id, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     /// Sends a command in the first ring and waits until the device has stamped it.

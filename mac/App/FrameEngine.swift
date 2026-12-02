@@ -66,6 +66,7 @@ nonisolated final class FrameEngine: @unchecked Sendable {
     private var gpuSlots = GpuSlotTracker()
     private var mailbox = MetalPresentMailbox()
     private var activeGeneration: UInt32 = 0
+    private var currentSurfaceFormat: MetalSurfaceFormat = .sdrBGRA8
     private var sharedEvent: MTLSharedEvent?
     private var metalTargets: [UUID: MetalTarget] = [:]
     private var layerTargets: [UUID: LayerTarget] = [:]
@@ -122,8 +123,9 @@ nonisolated final class FrameEngine: @unchecked Sendable {
 
     func addMetalWindowTarget(_ id: UUID, layer: CAMetalLayer, drawableSize: CGSize) {
         queue.async {
+            let format = self.withPresentLock { self.currentSurfaceFormat }
             if let presenter = self.metalPresenter {
-                MetalScreenPresenter.configure(layer: layer, device: presenter.device)
+                MetalScreenPresenter.configure(layer: layer, device: presenter.device, format: format)
             }
             let target = MetalTarget(layer: layer, drawableSize: drawableSize)
             let shown = self.withPresentLock { () -> FrameSlotToken? in
@@ -336,6 +338,7 @@ nonisolated final class FrameEngine: @unchecked Sendable {
         attachToken &+= 1
         let (drainedMetal, targets) = withPresentLock { () -> ([FrameSlotToken], [MetalTarget]) in
             activeGeneration = 0
+            currentSurfaceFormat = .sdrBGRA8
             sharedEvent = nil
             var tokens = gpuSlots.drainAll()
             if let pending = mailbox.clearPending() {
@@ -402,20 +405,30 @@ nonisolated final class FrameEngine: @unchecked Sendable {
     }
 
     private func newSlots(_ new: FrameReader.Slots) {
-        withPresentLock {
-            activeGeneration = new.generation
-            _ = mailbox.clearPending()
-            gpuSlots.resetForNewGeneration()
-        }
-        slotRing.resetForNewGeneration()
-        leavingWakeArmed = false
-        slots = new
-        metalPresenter?.updateSlots(
+        let detectedFormat = metalPresenter?.updateSlots(
             generation: new.generation,
             width: new.width,
             height: new.height,
             surfaces: new.surfaces
-        )
+        ) ?? .sdrBGRA8
+        let targetsToReconfigure = withPresentLock { () -> [MetalTarget] in
+            activeGeneration = new.generation
+            _ = mailbox.clearPending()
+            gpuSlots.resetForNewGeneration()
+            guard detectedFormat != currentSurfaceFormat else { return [] }
+            currentSurfaceFormat = detectedFormat
+            return Array(metalTargets.values)
+        }
+        if !targetsToReconfigure.isEmpty {
+            presentQueue.async {
+                for target in targetsToReconfigure {
+                    MetalScreenPresenter.applyColorFormat(detectedFormat, to: target.layer)
+                }
+            }
+        }
+        slotRing.resetForNewGeneration()
+        leavingWakeArmed = false
+        slots = new
         let notifyRefused = onRefused
         DispatchQueue.main.async { MainActor.assumeIsolated { notifyRefused(nil) } }
         log.info("Screen of \(self.machineName, privacy: .public): \(new.surfaces.count) slots of \(new.width)x\(new.height), generation \(new.generation)")

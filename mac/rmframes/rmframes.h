@@ -72,8 +72,10 @@
 /* The most readers a publisher serves at once. */
 #define RMF_MAX_READERS 4
 
-/* The only pixel format so far: 'BGRA', 8 bits each, what the device draws. */
-#define RMF_FORMAT_BGRA 0x42475241
+/* Pixel formats supported in SLOTS and IOSurfaces. */
+#define RMF_FORMAT_BGRA    0x42475241u   /* 'BGRA': 8-bit sRGB */
+#define RMF_FORMAT_BGR10A2 0x6c313072u   /* 'l10r': 10-bit PQ HDR */
+#define RMF_FORMAT_RGBA16F 0x52476841u   /* 'RGhA': 16-bit float extended linear HDR */
 
 /* No reader number yet: SLOTS has not come, or came from a publisher built
  * before there were several readers. A RELEASE or BYE that carries it is

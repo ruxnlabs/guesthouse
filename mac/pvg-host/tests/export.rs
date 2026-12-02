@@ -244,6 +244,31 @@ fn several_readers_share_the_slots_and_each_gets_every_frame() {
     }
 }
 
+#[test]
+fn hdr_rgha_frames_export_as_rgba16f_iosurfaces_without_clamping() {
+    if !played::runnable() {
+        return;
+    }
+    let name = format!("pvg-host-hdr-test.{}", std::process::id());
+    let mut guest = played::start(&["--frames", &name]);
+    let reader = Reader::open(&name, true);
+    guest.swap();
+    let sdr = reader.frame_after(0, PATIENCE);
+    assert_eq!(reader.pixel64(sdr).0, u32::from_be_bytes(*b"BGRA"));
+
+    // Guest swaps an RGhA surface (R=0.5h, G=1.5h, B=2.5h, A=1.0h): generation bumps and
+    // exported IOSurface carries RGhA pixel format with >1.0 FP16 channel values intact.
+    let prev_gen = sdr.generation;
+    guest.swap_hdr_rgba16f(2, 0x3E00_3800, 0x3C00_4100);
+    let hdr = reader.wait("HDR frame", PATIENCE, |heard| {
+        heard.frames.iter().rev().find(|f| f.generation > prev_gen).copied()
+    });
+    let (fmt, lo, hi) = reader.pixel64(hdr);
+    assert_eq!(fmt, u32::from_be_bytes(*b"RGhA"));
+    assert_eq!((lo, hi), (0x3E00_3800, 0x3C00_4100));
+    reader.close();
+}
+
 /// The reader the test above starts in a process of its own; nothing by itself.
 #[test]
 #[ignore = "a reader for the test above, in a second process"]

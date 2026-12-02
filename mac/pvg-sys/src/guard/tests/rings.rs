@@ -336,6 +336,24 @@ fn what_the_guest_writes_after_the_mapper_s_kick_is_not_what_the_mapper_reads() 
     play.describe(64, 64);
     assert_eq!(play.mapper_command(2, shape.map, 1), shape.map);
     assert_eq!(host.word(list + 4), Some(0));
+
+    // A 64-bit half-float RGBA (`RGhA`) HDR surface passes with 8 bytes per pixel, and is
+    // refused if its pixel-bytes word does not match 8.
+    let desc = DESCRIPTION;
+    let hdr_bytes = (64u64 * 64 * 8).next_multiple_of(PAGE_BYTES);
+    play.put(desc + 0x04, &[shape.surface.hdr_format]);
+    play.put(desc + 0x10, &[hdr_bytes as u32, 64 << 8 | 1, 64 << 8 | 1, 64 * 8]);
+    play.put(desc + 0x20, &[8]);
+    for i in 0..(hdr_bytes / PAGE_BYTES) {
+        play.put(SURFACE_LIST + i * 4, &[mapper_page(SURFACE + i * PAGE_BYTES)]);
+    }
+    assert_eq!(play.mapper_command(3, shape.map, 1), shape.map);
+    assert_eq!(host.word(description + 4), Some(shape.surface.hdr_format));
+    assert_eq!(host.word(description + 0x20), Some(8));
+
+    play.put(desc + 0x20, &[4]);
+    assert_eq!(play.mapper_command(4, shape.map, 1), shape.unsupported);
+    assert!(matches!(play.why(), Some(Why::SurfaceDescription)));
 }
 
 #[test]

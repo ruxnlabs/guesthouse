@@ -63,6 +63,7 @@ unsafe extern "C" {
     fn IOSurfaceLock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
     fn IOSurfaceUnlock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
     fn IOSurfaceGetBaseAddress(surface: *mut c_void) -> *const u32;
+    fn IOSurfaceGetPixelFormat(surface: *mut c_void) -> u32;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,6 +270,21 @@ impl Reader {
             pixel
         };
         pixel & COLOUR_BITS
+    }
+
+    /// The IOSurface FourCC and first 64 bits (two u32 words) of a slot's surface.
+    pub fn pixel64(&self, frame: Frame) -> (u32, u32, u32) {
+        let surface = self.heard(|heard| heard.surfaces[frame.slot as usize]) as *mut c_void;
+        // SAFETY: the surface is retained by the reader and holds at least 8 bytes.
+        unsafe {
+            let fmt = IOSurfaceGetPixelFormat(surface);
+            IOSurfaceLock(surface, LOCK_READ_ONLY, std::ptr::null_mut());
+            let base = IOSurfaceGetBaseAddress(surface);
+            let lo = base.read_volatile();
+            let hi = base.add(1).read_volatile();
+            IOSurfaceUnlock(surface, LOCK_READ_ONLY, std::ptr::null_mut());
+            (fmt, lo, hi)
+        }
     }
 
     pub fn close(self) {

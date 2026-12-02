@@ -74,7 +74,9 @@ static void handle_slots(rmf_sub *sub, rmf_slots_msg *msg)
     if (!(msg->header.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
         msg->header.msgh_size < RMF_SLOTS_SIZE_V1 ||
         msg->body.msgh_descriptor_count != RMF_MAX_SLOTS ||
-        msg->version != RMF_VERSION || msg->format != RMF_FORMAT_BGRA ||
+        msg->version != RMF_VERSION ||
+        (msg->format != RMF_FORMAT_BGRA && msg->format != RMF_FORMAT_BGR10A2 &&
+         msg->format != RMF_FORMAT_RGBA16F) ||
         count > RMF_MAX_SLOTS) {
         fprintf(stderr, "rmframes: a slots message this reader can't take\n");
         return;

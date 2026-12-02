@@ -286,4 +286,37 @@ struct FramePipelineTests {
         }
         #expect(waitCmd.status == .completed)
     }
+
+    @Test func hdrRghaSurfaceConfiguresExtendedLinearEdrLayer() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let presenter = MetalScreenPresenter(device: device)
+        else { return }
+
+        let surfaceProps: [CFString: Any] = [
+            kIOSurfaceWidth: 32,
+            kIOSurfaceHeight: 32,
+            kIOSurfaceBytesPerElement: 8,
+            kIOSurfaceBytesPerRow: 32 * 8,
+            kIOSurfaceAllocSize: 32 * 32 * 8,
+            kIOSurfacePixelFormat: 0x5247_6841 as UInt32,
+        ]
+        let surface = try #require(IOSurfaceCreate(surfaceProps as CFDictionary))
+        if let cs = CGColorSpace(name: CGColorSpace.extendedLinearSRGB) {
+            IOSurfaceSetValue(surface, kIOSurfaceColorSpace, cs)
+        }
+        #expect(MetalSurfaceFormat.detect(from: surface) == .hdrExtendedLinear16F)
+
+        let detected = presenter.updateSlots(generation: 2, width: 32, height: 32, surfaces: [surface])
+        #expect(detected == .hdrExtendedLinear16F)
+
+        let layer = CAMetalLayer()
+        MetalScreenPresenter.configure(layer: layer, device: device, format: detected)
+        #expect(layer.pixelFormat == .rgba16Float)
+        #expect(layer.wantsExtendedDynamicRangeContent)
+        #expect(layer.colorspace?.name == CGColorSpace.extendedLinearSRGB)
+
+        MetalScreenPresenter.applyColorFormat(.sdrBGRA8, to: layer)
+        #expect(layer.pixelFormat == .bgra8Unorm)
+        #expect(!layer.wantsExtendedDynamicRangeContent)
+    }
 }

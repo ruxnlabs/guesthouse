@@ -56,7 +56,13 @@ fn plain_picture(memory: &GuestMemory, shape: &SurfaceShape, at: u64) -> Option<
         (word(at) & 0xFF == 1).then_some(word(at) >> 8).filter(|side| (1..=shape.most_side).contains(side))
     };
     let (width, height) = (side(shape.width_at)?, side(shape.height_at)?);
-    let tight = width * shape.pixel_bytes;
+    let format = word(shape.format_at);
+    let (expected_format, pixel_bytes) = if format == shape.hdr_format {
+        (shape.hdr_format, shape.hdr_pixel_bytes)
+    } else {
+        (shape.format, shape.pixel_bytes)
+    };
+    let tight = width * pixel_bytes;
     let row_bytes = word(shape.row_bytes_at);
     if row_bytes != tight && row_bytes != tight.next_multiple_of(ROW_ALIGN) {
         return None;
@@ -66,12 +72,12 @@ fn plain_picture(memory: &GuestMemory, shape: &SurfaceShape, at: u64) -> Option<
     let list = named_page(memory, word(shape.page_list_at))?;
     let named = [
         (shape.page_list_at, word(shape.page_list_at)),
-        (shape.format_at, shape.format),
+        (shape.format_at, expected_format),
         (shape.length_at, length as u32),
         (shape.width_at, word(shape.width_at)),
         (shape.height_at, word(shape.height_at)),
         (shape.row_bytes_at, row_bytes),
-        (shape.pixel_bytes_at, shape.pixel_bytes),
+        (shape.pixel_bytes_at, pixel_bytes),
     ];
     // Every word is either one of those, with the value it must have, or zero.
     let words_fit = (0..description.len()).step_by(WORD_BYTES as usize).all(|at| {

@@ -234,3 +234,41 @@ fn a_surface_that_is_no_plain_picture_never_reaches_the_mapper() {
     assert_eq!(guest.refusals().len(), 1);
     assert_eq!(guest.map_surface(1, 640, 480), 0, "and the plain picture is mapped after");
 }
+
+#[test]
+fn an_hdr_rgba16f_picture_maps_and_reports_rgha_mode() {
+    if !build_is_known() {
+        return;
+    }
+    let mut guest = Guest::new();
+    let (w, h, bpp) = (64u32, 64u32, 8u32);
+    let rgha = u32::from_be_bytes(*b"RGhA");
+    let bytes = (u64::from(w * h * bpp)).next_multiple_of(PAGE_BYTES);
+    for p in 0..(w * h) {
+        guest.put(guest::SURFACE + u64::from(p) * 8, &[0x3E00_3800, 0x3C00_4100]); // R=0.5h, G=1.5h, B=2.5h, A=1.0h
+    }
+    guest.start_mapper();
+    let outcome = guest.map_surface_with(1, w, h, |g, desc| {
+        g.put(desc + 0x04, &[rgha]);
+        g.put(desc + 0x10, &[bytes as u32]);
+        g.put(desc + 0x1C, &[w * bpp]);
+        g.put(desc + 0x20, &[bpp]);
+        let pages: Vec<u32> = (0..bytes / PAGE_BYTES)
+            .map(|p| guest::mapper_page(guest::SURFACE + p * PAGE_BYTES))
+            .collect();
+        g.put(guest::PAGE_LIST, &pages);
+    });
+    assert_eq!(outcome, 0, "mapper accepts RGhA");
+    guest.start_ring();
+    assert!(guest.define_kernel_task().stamped);
+    assert!(guest.hand_over_state_page().stamped);
+    assert!(guest.swap(1).stamped);
+    let frame = guest.frame(w, h).expect("display has a picture");
+    assert_eq!(pixel(&frame, 0, 0) & 0x00FF_FFFF, 0x0080_FFFF, "clamped 8-bit BGRA view (B=255, G=255, R=128)");
+    let mode_fmt = guest.events.lock().unwrap().iter().rev().find_map(|e| match e {
+        guesthouse_pvg_sys::Event::ModeChanged { format, .. } => Some(*format),
+        _ => None,
+    });
+    assert_eq!(mode_fmt, Some(rgha));
+    assert_eq!(guest.refusals(), []);
+}

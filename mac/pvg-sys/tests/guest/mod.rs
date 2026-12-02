@@ -76,7 +76,7 @@ pub fn page_number(address: u64) -> u32 {
 }
 
 /// How the mapper names a page: its number shifted left by two, with the lowest bit for "there".
-fn mapper_page(address: u64) -> u32 {
+pub fn mapper_page(address: u64) -> u32 {
     page_number(address) << 2 | 1
 }
 

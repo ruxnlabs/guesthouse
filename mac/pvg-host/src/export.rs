@@ -36,8 +36,14 @@ const ERROR_ROOM: usize = 256;
 
 unsafe extern "C" {
     fn pvg_export_open(name: *const c_char, error: *mut c_char, room: usize) -> *mut c_void;
-    fn pvg_export_resize(export: *mut c_void, metal: *mut c_void, usage: u64, width: u32, height: u32)
-    -> u32;
+    fn pvg_export_resize(
+        export: *mut c_void,
+        metal: *mut c_void,
+        usage: u64,
+        width: u32,
+        height: u32,
+        format: u32,
+    ) -> u32;
     fn pvg_export_acquire(export: *mut c_void, slot: *mut i32, generation: *mut u32) -> *mut c_void;
     fn pvg_export_publish(export: *mut c_void, slot: i32, generation: u32);
     fn pvg_export_shared_event(export: *mut c_void, signal_value: *mut u64) -> *mut c_void;
@@ -69,8 +75,8 @@ pub enum Shown {
     Frame,
     /// An async export command buffer finished on the GPU.
     Completed,
-    /// The guest's picture has this size from now on.
-    Size(u32, u32),
+    /// The guest's picture has this size and format from now on.
+    Size(u32, u32, u32),
     /// The process is ending: the thread lets go of the display's picture and ends.
     Stop,
 }
@@ -107,11 +113,13 @@ impl Publisher {
         Ok(Self(export))
     }
 
-    /// New slots of this size on the display's own device. Returns how many there are.
-    fn resize(&self, source: &FrameSource, width: u32, height: u32) -> u32 {
+    /// New slots of this size and format on the display's own device. Returns how many there are.
+    fn resize(&self, source: &FrameSource, width: u32, height: u32, format: u32) -> u32 {
         // SAFETY: the publisher is live, and the device is the display's, alive while `source`
         // is.
-        unsafe { pvg_export_resize(self.0, source.metal_device(), source.texture_usage(), width, height) }
+        unsafe {
+            pvg_export_resize(self.0, source.metal_device(), source.texture_usage(), width, height, format)
+        }
     }
 
     fn acquire(&self) -> Option<Slot> {
@@ -353,13 +361,13 @@ impl Export {
 
     /// Waits for any committed GPU export command buffers to finish before freeing slot textures
     /// or ending the thread. Returns `true` if `Shown::Stop` / channel disconnect was seen.
-    fn drain_in_flight(&mut self, shown: &Receiver<Shown>, pending_size: &mut Option<(u32, u32)>) -> bool {
+    fn drain_in_flight(&mut self, shown: &Receiver<Shown>, pending_size: &mut Option<(u32, u32, u32)>) -> bool {
         let mut stopped = false;
         while self.in_flight.load(Ordering::Acquire) > 0 {
             match shown.recv_timeout(LOOK_EVERY) {
                 Ok(Shown::Completed) => self.count(),
                 Ok(Shown::Frame) => self.plan.frame(),
-                Ok(Shown::Size(width, height)) => *pending_size = Some((width, height)),
+                Ok(Shown::Size(width, height, format)) => *pending_size = Some((width, height, format)),
                 Ok(Shown::Stop) | Err(RecvTimeoutError::Disconnected) => stopped = true,
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -367,18 +375,19 @@ impl Export {
         stopped
     }
 
-    fn resize(&mut self, shown: &Receiver<Shown>, mut width: u32, mut height: u32) -> bool {
+    fn resize(&mut self, shown: &Receiver<Shown>, mut width: u32, mut height: u32, mut format: u32) -> bool {
         let mut pending = None;
         let stopped = self.drain_in_flight(shown, &mut pending);
         if stopped {
             return true;
         }
-        if let Some((w, h)) = pending {
+        if let Some((w, h, fmt)) = pending {
             width = w;
             height = h;
+            format = fmt;
         }
-        let made = self.publisher.resize(&self.source, width, height);
-        eprintln!("pvg-host: {made} slots of {width} by {height} for the frame export");
+        let made = self.publisher.resize(&self.source, width, height, format);
+        eprintln!("pvg-host: {made} slots of {width} by {height} (format {format:#x}) for the frame export");
         self.plan.resized();
         false
     }
@@ -388,8 +397,8 @@ impl Export {
         let mut unused_size = None;
         loop {
             match shown.recv_timeout(LOOK_EVERY) {
-                Ok(Shown::Size(width, height)) => {
-                    if self.resize(shown, width, height) {
+                Ok(Shown::Size(width, height, format)) => {
+                    if self.resize(shown, width, height, format) {
                         self.drain_in_flight(shown, &mut unused_size);
                         return;
                     }
@@ -418,10 +427,10 @@ impl Export {
                             self.drain_in_flight(shown, &mut unused_size);
                             return;
                         }
-                        Some(Shown::Size(width, height)) => {
+                        Some(Shown::Size(width, height, format)) => {
                             self.plan.frame();
                             self.try_now(true);
-                            if self.resize(shown, width, height) {
+                            if self.resize(shown, width, height, format) {
                                 self.drain_in_flight(shown, &mut unused_size);
                                 return;
                             }

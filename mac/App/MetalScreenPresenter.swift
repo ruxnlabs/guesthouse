@@ -5,6 +5,34 @@ import Foundation
 @preconcurrency import Metal
 @preconcurrency import QuartzCore
 
+/// Surface pixel formats supported for zero-copy Metal presentation.
+nonisolated enum MetalSurfaceFormat: Equatable, Sendable {
+    case sdrBGRA8
+    case hdrPQ10
+    case hdrExtendedLinear16F
+
+    var isHDR: Bool { self != .sdrBGRA8 }
+
+    var surfacePixelFormat: MTLPixelFormat {
+        switch self {
+        case .sdrBGRA8: .bgra8Unorm
+        case .hdrPQ10: .bgr10a2Unorm
+        case .hdrExtendedLinear16F: .rgba16Float
+        }
+    }
+
+    static func detect(from surface: IOSurfaceRef) -> MetalSurfaceFormat {
+        switch IOSurfaceGetPixelFormat(surface) {
+        case 0x5247_6841: // 'RGhA' (64RGBAHalf)
+            return .hdrExtendedLinear16F
+        case 0x6c31_3072: // 'l10r' (ARGB2101010LEPacked)
+            return .hdrPQ10
+        default:
+            return .sdrBGRA8
+        }
+    }
+}
+
 /// Presents `IOSurface`-backed slot textures into `CAMetalLayer` drawables without AppKit
 /// backing-store copies, enabling fullscreen Direct-to-Display scanout, GPU-to-GPU shared event
 /// synchronization, and real `addPresentedHandler:` telemetry.
@@ -96,6 +124,10 @@ nonisolated final class MetalScreenPresenter: @unchecked Sendable {
     }
 
     static func configure(layer: CAMetalLayer, device: MTLDevice, hdr: Bool = false) {
+        configure(layer: layer, device: device, format: hdr ? .hdrPQ10 : .sdrBGRA8)
+    }
+
+    static func configure(layer: CAMetalLayer, device: MTLDevice, format: MetalSurfaceFormat) {
         layer.device = device
         layer.framebufferOnly = true
         layer.isOpaque = true
@@ -113,27 +145,41 @@ nonisolated final class MetalScreenPresenter: @unchecked Sendable {
             "position": NSNull(),
             "drawableSize": NSNull(),
         ]
-        if hdr {
-            layer.pixelFormat = .rgba16Float
-            layer.colorspace = CGColorSpace(name: CGColorSpace.itur_2100_PQ)
-            layer.wantsExtendedDynamicRangeContent = true
-        } else {
+        applyColorFormat(format, to: layer)
+    }
+
+    static func applyColorFormat(_ format: MetalSurfaceFormat, to layer: CAMetalLayer) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        switch format {
+        case .sdrBGRA8:
             layer.pixelFormat = .bgra8Unorm
             layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
             layer.wantsExtendedDynamicRangeContent = false
+        case .hdrExtendedLinear16F:
+            layer.pixelFormat = .rgba16Float
+            layer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
+            layer.wantsExtendedDynamicRangeContent = true
+        case .hdrPQ10:
+            layer.pixelFormat = .rgba16Float
+            layer.colorspace = CGColorSpace(name: CGColorSpace.itur_2100_PQ)
+            layer.wantsExtendedDynamicRangeContent = true
         }
+        CATransaction.commit()
     }
 
-    func updateSlots(generation: UInt32, width: Int, height: Int, surfaces: [IOSurfaceRef]) {
+    @discardableResult
+    func updateSlots(generation: UInt32, width: Int, height: Int, surfaces: [IOSurfaceRef]) -> MetalSurfaceFormat {
+        let format = surfaces.first.map(MetalSurfaceFormat.detect) ?? .sdrBGRA8
         guard width > 0, height > 0 else {
             slotsLock.lock()
             slotGeneration = generation
             slotTextures = Array(repeating: nil, count: surfaces.count)
             slotsLock.unlock()
-            return
+            return format
         }
         let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+            pixelFormat: format.surfacePixelFormat, width: width, height: height, mipmapped: false
         )
         desc.usage = .shaderRead
         desc.storageMode = .shared
@@ -144,6 +190,7 @@ nonisolated final class MetalScreenPresenter: @unchecked Sendable {
         slotGeneration = generation
         slotTextures = textures
         slotsLock.unlock()
+        return format
     }
 
     func clearSlots() {

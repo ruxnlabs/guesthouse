@@ -36,6 +36,11 @@ rmf_pub *rmf_pub_open(const char *service, char *err, size_t err_len);
 uint32_t rmf_pub_set_slots(rmf_pub *pub, IOSurfaceRef const *surfaces,
                            uint32_t count, uint32_t width, uint32_t height);
 
+/* Same as rmf_pub_set_slots, specifying an RMF_FORMAT_* pixel format. */
+uint32_t rmf_pub_set_slots_format(rmf_pub *pub, IOSurfaceRef const *surfaces,
+                                  uint32_t count, uint32_t width,
+                                  uint32_t height, uint32_t format);
+
 /* A slot that no reader holds, now marked busy, and its generation; -1 when
  * there are no slots or readers hold them all. A slot is handed out with no
  * reader there too: the newest frame is then kept in it for a reader that

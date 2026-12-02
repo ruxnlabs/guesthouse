@@ -318,9 +318,11 @@ pub struct SurfaceShape {
     pub height_at: usize,
     pub row_bytes_at: usize,
     pub pixel_bytes_at: usize,
-    /// Four bytes a pixel, blue first: the one format this host passes.
+    /// Four bytes a pixel, blue first, or 64-bit half-float RGBA (`RGhA`).
     pub format: u32,
     pub pixel_bytes: u32,
+    pub hdr_format: u32,
+    pub hdr_pixel_bytes: u32,
     /// The widest and highest picture the host's GPU takes.
     pub most_side: u32,
 }
@@ -448,6 +450,8 @@ const BUILD_26B131: Profile = Profile {
             pixel_bytes_at: 0x20,
             format: u32::from_be_bytes(*b"BGRA"),
             pixel_bytes: 4,
+            hdr_format: u32::from_be_bytes(*b"RGhA"),
+            hdr_pixel_bytes: 8,
             most_side: 16384,
         },
     },

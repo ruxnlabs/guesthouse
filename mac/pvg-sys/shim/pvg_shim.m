@@ -15,6 +15,7 @@
 // answers to at run time. Each is looked up by name, so a macOS build without one gets an error
 // here and not a failure to start.
 
+#import <CoreGraphics/CGColorSpace.h>
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
@@ -88,6 +89,8 @@ enum {
    SOURCE_DEVICE = 0,
    SOURCE_MAPPER = 1,
    BYTES_PER_PIXEL = 4,
+   FOURCC_BGRA = 0x42475241,
+   FOURCC_RGHA = 0x52476841,
    FRAME_DONE = 0,
    FRAME_REFUSED = 1,
    FRAME_NO_ROOM = 2,
@@ -116,6 +119,7 @@ enum {
    atomic_bool waits_for_present;
    atomic_uint width;
    atomic_uint height;
+   atomic_uint format;
 }
 @end
 
@@ -280,6 +284,7 @@ pvg_host_new(const pvg_range *ranges, size_t count, const pvg_range *mapper_rang
          display.sizeInMillimeters = NSMakeSize(config->millimetres_wide, config->millimetres_high);
          host->display_queue = dispatch_queue_create("guesthouse.pvg.display", DISPATCH_QUEUE_SERIAL);
          host->modes_queue = dispatch_queue_create("guesthouse.pvg.modes", DISPATCH_QUEUE_SERIAL);
+         atomic_init(&host->format, FOURCC_BGRA);
          // Made empty and given its one place after, so that it may be let go while it is held:
          // libdispatch ends a process that lets go of a semaphore below the value it was made with.
          host->gate = dispatch_semaphore_create(0);
@@ -293,6 +298,7 @@ pvg_host_new(const pvg_range *ranges, size_t count, const pvg_range *mapper_rang
             if (strong) {
                atomic_store(&strong->width, size.x);
                atomic_store(&strong->height, size.y);
+               atomic_store(&strong->format, format);
             }
             callbacks.mode_changed(callbacks.context, size.x, size.y, format);
             atomic_store(&display_in, NULL);
@@ -596,6 +602,36 @@ pvg_frame_source_free(void *source)
    }
 }
 
+static void
+configure_window_layer(CAMetalLayer *layer, id<MTLDevice> metal, uint32_t format)
+{
+   layer.device = metal;
+   // The display writes the frame with whatever its minimum usage names, which is more than
+   // a layer's textures allow by default.
+   layer.framebufferOnly = NO;
+   if (format == FOURCC_RGHA) {
+      if (layer.pixelFormat != MTLPixelFormatRGBA16Float)
+         layer.pixelFormat = MTLPixelFormatRGBA16Float;
+      if (!layer.wantsExtendedDynamicRangeContent)
+         layer.wantsExtendedDynamicRangeContent = YES;
+      CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+      if (cs) {
+         layer.colorspace = cs;
+         CGColorSpaceRelease(cs);
+      }
+   } else {
+      if (layer.pixelFormat != MTLPixelFormatBGRA8Unorm)
+         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+      if (layer.wantsExtendedDynamicRangeContent)
+         layer.wantsExtendedDynamicRangeContent = NO;
+      CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+      if (cs) {
+         layer.colorspace = cs;
+         CGColorSpaceRelease(cs);
+      }
+   }
+}
+
 // Makes a layer one the display can draw its frame into.
 void
 pvg_frame_source_set_up(void *source, void *opaque_layer)
@@ -603,11 +639,7 @@ pvg_frame_source_set_up(void *source, void *opaque_layer)
    PVGHost *host = (__bridge PVGHost *)source;
    CAMetalLayer *layer = (__bridge CAMetalLayer *)opaque_layer;
    @autoreleasepool {
-      layer.device = host->metal;
-      layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-      // The display writes the frame with whatever its minimum usage names, which is more than
-      // a layer's textures allow by default.
-      layer.framebufferOnly = NO;
+      configure_window_layer(layer, host->metal, atomic_load(&host->format));
    }
 }
 
@@ -631,8 +663,12 @@ draw_frame(PVGHost *host, CAMetalLayer *layer, uint8_t *pixels, size_t room, uin
    @autoreleasepool {
       @try {
          uint32_t width = atomic_load(&host->width), height = atomic_load(&host->height);
+         uint32_t format = atomic_load(&host->format);
          if (!width || !height)
             return false;
+         MTLPixelFormat wanted = format == FOURCC_RGHA ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+         if (layer.pixelFormat != wanted)
+            configure_window_layer(layer, host->metal, format);
          atomic_store(&draw_step, "the layer's drawable size");
          CGSize size = layer.drawableSize;
          if (size.width != width || size.height != height)

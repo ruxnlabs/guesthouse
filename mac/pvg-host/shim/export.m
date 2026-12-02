@@ -87,33 +87,65 @@ pvg_export_open(const char *name, char *error, size_t room)
    }
 }
 
-static IOSurfaceRef
-new_surface(uint32_t width, uint32_t height)
+static void
+surface_spec_for_format(uint32_t format, uint32_t *rmf_format, MTLPixelFormat *mtl_format,
+                        uint32_t *bpp, CFStringRef *color_space)
 {
-   size_t row = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t)width * BYTES_PER_PIXEL);
+   switch (format) {
+   case RMF_FORMAT_RGBA16F:
+      *rmf_format = RMF_FORMAT_RGBA16F;
+      *mtl_format = MTLPixelFormatRGBA16Float;
+      *bpp = 8;
+      *color_space = kCGColorSpaceExtendedLinearSRGB;
+      break;
+   case RMF_FORMAT_BGR10A2:
+      *rmf_format = RMF_FORMAT_BGR10A2;
+      *mtl_format = MTLPixelFormatBGR10A2Unorm;
+      *bpp = 4;
+      *color_space = kCGColorSpaceITUR_2100_PQ;
+      break;
+   default:
+      *rmf_format = RMF_FORMAT_BGRA;
+      *mtl_format = MTLPixelFormatBGRA8Unorm;
+      *bpp = BYTES_PER_PIXEL;
+      *color_space = kCGColorSpaceSRGB;
+      break;
+   }
+}
+
+static IOSurfaceRef
+new_surface(uint32_t width, uint32_t height, uint32_t rmf_format, uint32_t bpp, CFStringRef color_space)
+{
+   size_t row = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t)width * bpp);
    NSDictionary *properties = @{
       (id)kIOSurfaceWidth : @(width),
       (id)kIOSurfaceHeight : @(height),
-      (id)kIOSurfaceBytesPerElement : @(BYTES_PER_PIXEL),
+      (id)kIOSurfaceBytesPerElement : @(bpp),
       (id)kIOSurfaceBytesPerRow : @(row),
       (id)kIOSurfaceAllocSize : @(IOSurfaceAlignProperty(kIOSurfaceAllocSize, row * height)),
-      (id)kIOSurfacePixelFormat : @(RMF_FORMAT_BGRA),
+      (id)kIOSurfacePixelFormat : @(rmf_format),
    };
    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
-   if (surface)
-      IOSurfaceSetValue(surface, kIOSurfaceColorSpace, kCGColorSpaceSRGB);
+   if (surface && color_space)
+      IOSurfaceSetValue(surface, kIOSurfaceColorSpace, color_space);
    return surface;
 }
 
-// New slots for a picture of this size, on the display's Metal device and with the usage its
-// frames need, announced to the reader with a new generation. Slots of the old size are not
-// handed out again; a reader that still holds one keeps its own reference to the surface.
-// Returns how many slots were made: none for a size of zero, or if the GPU had no room.
+// New slots for a picture of this size and format, on the display's Metal device and with the
+// usage its frames need, announced to the reader with a new generation. Slots of the old size or
+// format are not handed out again; a reader that still holds one keeps its own reference to the
+// surface. Returns how many slots were made: none for a size of zero, or if the GPU had no room.
 uint32_t
-pvg_export_resize(void *opaque, void *opaque_metal, uint64_t usage, uint32_t width, uint32_t height)
+pvg_export_resize(void *opaque, void *opaque_metal, uint64_t usage, uint32_t width, uint32_t height,
+                  uint32_t format)
 {
    PVGExport *export = (__bridge PVGExport *)opaque;
    id<MTLDevice> metal = (__bridge id<MTLDevice>)opaque_metal;
+   uint32_t rmf_format = RMF_FORMAT_BGRA;
+   MTLPixelFormat mtl_format = MTLPixelFormatBGRA8Unorm;
+   uint32_t bpp = BYTES_PER_PIXEL;
+   CFStringRef color_space = kCGColorSpaceSRGB;
+   surface_spec_for_format(format, &rmf_format, &mtl_format, &bpp, &color_space);
    @autoreleasepool {
       for (uint32_t i = 0; i < export->count; ++i) {
          export->textures[i] = nil;
@@ -123,14 +155,14 @@ pvg_export_resize(void *opaque, void *opaque_metal, uint64_t usage, uint32_t wid
       export->count = 0;
       if (width && height) {
          MTLTextureDescriptor *descriptor =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mtl_format
                                                                width:width
                                                               height:height
                                                            mipmapped:NO];
          descriptor.usage = (MTLTextureUsage)usage;
          descriptor.storageMode = MTLStorageModeShared;
          for (uint32_t i = 0; i < SLOTS; ++i) {
-            IOSurfaceRef surface = new_surface(width, height);
+            IOSurfaceRef surface = new_surface(width, height, rmf_format, bpp, color_space);
             id<MTLTexture> texture =
                surface ? [metal newTextureWithDescriptor:descriptor iosurface:surface plane:0] : nil;
             if (!texture) {
@@ -143,7 +175,8 @@ pvg_export_resize(void *opaque, void *opaque_metal, uint64_t usage, uint32_t wid
             export->count++;
          }
       }
-      rmf_pub_set_slots(export->publisher, export->surfaces, export->count, width, height);
+      rmf_pub_set_slots_format(export->publisher, export->surfaces, export->count, width, height,
+                               rmf_format);
       if (!export->shared_event && metal && export->service_name.length) {
          id<MTLSharedEvent> event = [metal newSharedEvent];
          MTLSharedEventHandle *handle = [event newSharedEventHandle];

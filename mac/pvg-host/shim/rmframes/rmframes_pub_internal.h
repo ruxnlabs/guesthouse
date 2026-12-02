@@ -55,7 +55,7 @@ struct rmf_pub {
      * let go when it comes. MACH_PORT_NULL: free. */
     mach_port_t awaited[RMF_AWAITED_ROOM];
     IOSurfaceRef surfaces[RMF_MAX_SLOTS];
-    uint32_t count, width, height;
+    uint32_t count, width, height, format;
     uint32_t queued_generation;
     /* The newest frame published in this generation, for a reader that
      * comes later: its slot (-1 for none yet), and the slot's draw count

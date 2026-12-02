@@ -386,7 +386,7 @@ fn greet(
             heard.size.store(u64::from(width) << 32 | u64::from(height), Ordering::Relaxed);
             eprintln!("pvg-host: the guest's picture is {width} by {height}, format {format:#x}");
             show(View::Size(width, height));
-            publish(Shown::Size(width, height));
+            publish(Shown::Size(width, height, format));
         }
         Event::NewFrame => {
             heard.frames.fetch_add(1, Ordering::Relaxed);
