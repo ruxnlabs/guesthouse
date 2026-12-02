@@ -29,7 +29,10 @@ final class ScreenView: NSView {
 
     private var pointerInside = false
     private var liveResizing = false
-    private var hostCursorHidden = false
+    private var activeCursorAppearance: ScreenCursor.CursorAppearance = .systemDefault
+    private var cachedGuestCursorGlyph: GuestCursorGlyph?
+    private var cachedGuestCursorScale: CGFloat = 0
+    private var cachedGuestCursor: NSCursor?
 
     private static let hiddenCursor: NSCursor = {
         let image = NSImage(size: NSSize(width: 1, height: 1))
@@ -284,7 +287,7 @@ final class ScreenView: NSView {
             lastPictureSize = session.pictureSize
             watch?.note("picture size \(lastPictureSize.map { "\($0.width)x\($0.height)" } ?? "none")")
         }
-        if session.state == .showing && pointerInside && !hostCursorHidden {
+        if session.state == .showing && pointerInside {
             updateCursor()
         }
         // A machine that went away has no mouse any more, and nobody is left to hold a pointer for.
@@ -403,11 +406,13 @@ final class ScreenView: NSView {
             owner: self))
     }
 
-    private func shouldHideCursor(at windowPoint: CGPoint? = nil) -> Bool {
+    private func cursorAppearance(at windowPoint: CGPoint? = nil) -> ScreenCursor.CursorAppearance {
         let localPoint = windowPoint.map { convert($0, from: nil) }
             ?? window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) }
             ?? CGPoint(x: -1, y: -1)
-        return ScreenCursor.shouldHideHostCursor(
+        return ScreenCursor.appearance(
+            hasHardwareCursor: session.hasHardwareCursor,
+            hardwareCursorShown: session.hardwareCursorShown,
             guestDrawsCursor: session.guestDrawsCursor,
             showing: session.state == .showing,
             keyWindow: window?.isKeyWindow == true,
@@ -420,21 +425,41 @@ final class ScreenView: NSView {
         )
     }
 
+    private func resolvedGuestCursor() -> NSCursor {
+        guard let glyph = session.hardwareCursorGlyph, let pictureSize = session.pictureSize else {
+            return .arrow
+        }
+        let rect = ScreenCursor.pictureRect(in: bounds.size, pictureSize: pictureSize)
+        let scale = pictureSize.width > 0 && rect.width > 0 ? rect.width / CGFloat(pictureSize.width) : 1
+        if cachedGuestCursorGlyph != glyph || abs(cachedGuestCursorScale - scale) > 0.001 || cachedGuestCursor == nil {
+            cachedGuestCursorGlyph = glyph
+            cachedGuestCursorScale = scale
+            cachedGuestCursor = ScreenCursor.makeCursor(from: glyph, pointScale: scale)
+        }
+        return cachedGuestCursor ?? .arrow
+    }
+
     private func updateCursor(at windowPoint: CGPoint? = nil) {
-        if shouldHideCursor(at: windowPoint) {
-            if !hostCursorHidden {
+        let desired = cursorAppearance(at: windowPoint)
+        switch desired {
+        case .hidden:
+            if activeCursorAppearance != .hidden {
                 Self.hiddenCursor.set()
-                hostCursorHidden = true
+                activeCursorAppearance = .hidden
             }
-        } else {
+        case .guestHardware:
+            let cursor = resolvedGuestCursor()
+            cursor.set()
+            activeCursorAppearance = .guestHardware
+        case .systemDefault:
             restoreHostCursorIfHidden()
         }
     }
 
     private func restoreHostCursorIfHidden() {
-        guard hostCursorHidden else { return }
+        guard activeCursorAppearance != .systemDefault else { return }
         NSCursor.arrow.set()
-        hostCursorHidden = false
+        activeCursorAppearance = .systemDefault
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -448,10 +473,15 @@ final class ScreenView: NSView {
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        if shouldHideCursor(at: event.locationInWindow) {
+        let desired = cursorAppearance(at: event.locationInWindow)
+        switch desired {
+        case .hidden:
             Self.hiddenCursor.set()
-            hostCursorHidden = true
-        } else {
+            activeCursorAppearance = .hidden
+        case .guestHardware:
+            resolvedGuestCursor().set()
+            activeCursorAppearance = .guestHardware
+        case .systemDefault:
             restoreHostCursorIfHidden()
             super.cursorUpdate(with: event)
         }
@@ -580,7 +610,7 @@ struct ScreenViewRepresentable: NSViewRepresentable {
     }
 
     func updateNSView(_ view: ScreenView, context: Context) {
-        _ = (session.state, session.pictureSize)
+        _ = (session.state, session.pictureSize, session.hardwareCursorGlyph, session.hardwareCursorShown)
         view.onSizeSettled = onSizeSettled
         view.syncWithSession()
         if view.stamp != stamp {

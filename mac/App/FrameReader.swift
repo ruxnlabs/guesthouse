@@ -14,6 +14,8 @@ nonisolated final class FrameReader: @unchecked Sendable {
 
     var onSlots: (Slots) -> Void = { _ in }
     var onFrame: (rmf_frame_msg) -> Void = { _ in }
+    var onCursorGlyph: (GuestCursorGlyph) -> Void = { _ in }
+    var onCursorState: (GuestCursorState) -> Void = { _ in }
     var onGone: () -> Void = {}
     /// The publisher has as many readers as it serves and turned this one away. Nothing more
     /// comes; close and try again later.
@@ -54,9 +56,29 @@ nonisolated final class FrameReader: @unchecked Sendable {
             let reader = Unmanaged<FrameReader>.fromOpaque(ctx!).takeUnretainedValue()
             if reader.sub != nil { reader.onRefused(text) }
         }
+        var cursorCallbacks = rmf_cursor_callbacks()
+        cursorCallbacks.ctx = me.toOpaque()
+        cursorCallbacks.on_cursor_glyph = { ctx, width, height, hotX, hotY, pixels, byteCount in
+            let reader = Unmanaged<FrameReader>.fromOpaque(ctx!).takeUnretainedValue()
+            guard reader.sub != nil, let pixels, byteCount > 0 else { return }
+            let glyph = GuestCursorGlyph(
+                width: Int(width),
+                height: Int(height),
+                hotX: Int(hotX),
+                hotY: Int(hotY),
+                bgra: Data(bytes: pixels, count: Int(byteCount))
+            )
+            reader.onCursorGlyph(glyph)
+        }
+        cursorCallbacks.on_cursor_state = { ctx, x, y, shown in
+            let reader = Unmanaged<FrameReader>.fromOpaque(ctx!).takeUnretainedValue()
+            if reader.sub != nil {
+                reader.onCursorState(GuestCursorState(x: x, y: y, shown: shown))
+            }
+        }
         var error = [CChar](repeating: 0, count: 256)
         let flags = gpuSync ? UInt32(RMF_HELLO_GPU_SYNC) : 0
-        guard let opened = rmf_sub_open_flags(service, queue, callbacks, flags, &error, error.count) else {
+        guard let opened = rmf_sub_open_cursor(service, queue, callbacks, cursorCallbacks, flags, &error, error.count) else {
             me.release()
             return String(decoding: error.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
         }

@@ -55,6 +55,18 @@ typedef struct slots_job {
     IOSurfaceRef surfaces[RMF_MAX_SLOTS];
 } slots_job;
 
+typedef struct cursor_glyph_job {
+    rmf_pub *pub;
+    uint8_t *pixels;
+    uint32_t width, height, hot_x, hot_y, byte_count;
+} cursor_glyph_job;
+
+typedef struct cursor_state_job {
+    rmf_pub *pub;
+    int32_t x, y;
+    bool shown;
+} cursor_state_job;
+
 bool rmf_slot_is_current(rmf_pub *pub, uint32_t generation, int slot)
 {
     return slot >= 0 && slot < RMF_MAX_SLOTS &&
@@ -225,6 +237,73 @@ static void send_frame(rmf_pub *pub, int index, uint32_t generation, int slot,
     if (kr == MACH_SEND_INVALID_DEST) {
         rmf_drop_reader(pub, index);
     }
+}
+
+static void send_cursor_glyph(rmf_pub *pub, int index)
+{
+    rmf_reader *r = &pub->readers[index];
+    rmf_cursor_glyph_msg msg;
+    kern_return_t kr;
+
+    if (r->port == MACH_PORT_NULL || !r->cursor_cap || !pub->has_cursor_glyph ||
+        !pub->cursor_pixels || pub->cursor_bytes == 0) {
+        return;
+    }
+    memset(&msg, 0, sizeof(msg));
+    msg.header.msgh_bits = MACH_MSGH_BITS_SET(MACH_MSG_TYPE_COPY_SEND, 0, 0,
+                                              MACH_MSGH_BITS_COMPLEX);
+    msg.header.msgh_size = sizeof(msg);
+    msg.header.msgh_remote_port = r->port;
+    msg.header.msgh_id = RMF_MSG_CURSOR_GLYPH;
+    msg.body.msgh_descriptor_count = 1;
+    msg.pixels.address = pub->cursor_pixels;
+    msg.pixels.size = pub->cursor_bytes;
+    msg.pixels.deallocate = FALSE;
+    msg.pixels.copy = MACH_MSG_VIRTUAL_COPY;
+    msg.pixels.type = MACH_MSG_OOL_DESCRIPTOR;
+    msg.width = pub->cursor_w;
+    msg.height = pub->cursor_h;
+    msg.hot_x = pub->cursor_hot_x;
+    msg.hot_y = pub->cursor_hot_y;
+    msg.byte_count = pub->cursor_bytes;
+
+    kr = mach_msg(&msg.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(msg),
+                  0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
+    if (kr == MACH_SEND_INVALID_DEST) {
+        rmf_drop_reader(pub, index);
+    }
+}
+
+static void send_cursor_state(rmf_pub *pub, int index)
+{
+    rmf_reader *r = &pub->readers[index];
+    rmf_cursor_state_msg msg;
+    kern_return_t kr;
+
+    if (r->port == MACH_PORT_NULL || !r->cursor_cap || !pub->has_cursor_state) {
+        return;
+    }
+    memset(&msg, 0, sizeof(msg));
+    msg.header.msgh_bits = MACH_MSGH_BITS_SET(MACH_MSG_TYPE_COPY_SEND, 0, 0, 0);
+    msg.header.msgh_size = sizeof(msg);
+    msg.header.msgh_remote_port = r->port;
+    msg.header.msgh_id = RMF_MSG_CURSOR_STATE;
+    msg.x = pub->cursor_x;
+    msg.y = pub->cursor_y;
+    msg.shown = pub->cursor_shown ? 1u : 0u;
+    msg.flags = 0;
+
+    kr = mach_msg(&msg.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(msg),
+                  0, MACH_PORT_NULL, 0, MACH_PORT_NULL);
+    if (kr == MACH_SEND_INVALID_DEST) {
+        rmf_drop_reader(pub, index);
+    }
+}
+
+void rmf_send_cursor_cached(rmf_pub *pub, int index)
+{
+    send_cursor_glyph(pub, index);
+    send_cursor_state(pub, index);
 }
 
 /* On queue. A reader that has just come gets the newest frame, if its slot
@@ -585,10 +664,90 @@ uint64_t rmf_pub_ignored(rmf_pub *pub)
     return atomic_load(&pub->ignored);
 }
 
+static void do_set_cursor_glyph(void *opaque)
+{
+    cursor_glyph_job *job = opaque;
+    rmf_pub *pub = job->pub;
+
+    free(pub->cursor_pixels);
+    pub->cursor_pixels = job->pixels;
+    pub->cursor_w = job->width;
+    pub->cursor_h = job->height;
+    pub->cursor_hot_x = job->hot_x;
+    pub->cursor_hot_y = job->hot_y;
+    pub->cursor_bytes = job->byte_count;
+    pub->has_cursor_glyph = true;
+    for (int i = 0; i < RMF_MAX_READERS; i++) {
+        send_cursor_glyph(pub, i);
+    }
+    free(job);
+}
+
+static void do_set_cursor_state(void *opaque)
+{
+    cursor_state_job *job = opaque;
+    rmf_pub *pub = job->pub;
+
+    pub->cursor_x = job->x;
+    pub->cursor_y = job->y;
+    pub->cursor_shown = job->shown;
+    pub->has_cursor_state = true;
+    for (int i = 0; i < RMF_MAX_READERS; i++) {
+        send_cursor_state(pub, i);
+    }
+    free(job);
+}
+
+void rmf_pub_set_cursor_glyph(rmf_pub *pub, const uint8_t *pixels,
+                              uint32_t width, uint32_t height,
+                              uint32_t hot_x, uint32_t hot_y)
+{
+    if (!pub || !pixels || width == 0 || height == 0 ||
+        width > RMF_CURSOR_MAX_SIDE || height > RMF_CURSOR_MAX_SIDE) {
+        return;
+    }
+    uint32_t bytes = width * height * 4u;
+    uint8_t *copy = malloc(bytes);
+    if (!copy) {
+        return;
+    }
+    memcpy(copy, pixels, bytes);
+    cursor_glyph_job *job = malloc(sizeof(*job));
+    if (!job) {
+        free(copy);
+        return;
+    }
+    job->pub = pub;
+    job->pixels = copy;
+    job->width = width;
+    job->height = height;
+    job->hot_x = hot_x;
+    job->hot_y = hot_y;
+    job->byte_count = bytes;
+    dispatch_async_f(pub->queue, job, do_set_cursor_glyph);
+}
+
+void rmf_pub_set_cursor_state(rmf_pub *pub, int32_t x, int32_t y, bool shown)
+{
+    if (!pub) {
+        return;
+    }
+    cursor_state_job *job = malloc(sizeof(*job));
+    if (!job) {
+        return;
+    }
+    job->pub = pub;
+    job->x = x;
+    job->y = y;
+    job->shown = shown;
+    dispatch_async_f(pub->queue, job, do_set_cursor_state);
+}
+
 static void do_free(void *opaque)
 {
     rmf_pub *pub = opaque;
 
+    free(pub->cursor_pixels);
     for (uint32_t i = 0; i < pub->count; i++) {
         CFRelease(pub->surfaces[i]);
     }

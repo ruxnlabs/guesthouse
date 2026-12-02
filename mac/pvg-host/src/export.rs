@@ -19,7 +19,7 @@
 //! readers, and handed out as soon as a slot is free again, [`LOOK_EVERY`] at most, even if the
 //! guest shows nothing new.
 
-use guesthouse_pvg_sys::FrameSource;
+use guesthouse_pvg_sys::{FrameSource, Glyph};
 use std::ffi::{CString, c_char, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -64,6 +64,15 @@ unsafe extern "C" {
     );
     fn pvg_mach_time_now() -> u64;
     fn pvg_export_cancel(export: *mut c_void, slot: i32, generation: u32);
+    fn pvg_export_cursor_glyph(
+        export: *mut c_void,
+        pixels: *const u8,
+        width: u32,
+        height: u32,
+        hot_x: u32,
+        hot_y: u32,
+    );
+    fn pvg_export_cursor_state(export: *mut c_void, x: i32, y: i32, shown: bool);
     fn pvg_export_counts(export: *mut c_void, sent: *mut u64, dropped: *mut u64);
     fn pvg_export_readers(export: *mut c_void) -> u32;
     fn pvg_export_close(export: *mut c_void);
@@ -77,6 +86,12 @@ pub enum Shown {
     Completed,
     /// The guest's picture has this size and format from now on.
     Size(u32, u32, u32),
+    /// The guest set a new cursor bitmap.
+    CursorGlyph(Glyph),
+    /// The guest showed or hid its cursor.
+    CursorVisible(bool),
+    /// The guest moved its cursor.
+    CursorMoved,
     /// The process is ending: the thread lets go of the display's picture and ends.
     Stop,
 }
@@ -163,6 +178,28 @@ impl Publisher {
 
     fn cancel(&self, slot: Slot) {
         self.cancel_slot(slot.index, slot.generation);
+    }
+
+    fn set_cursor_glyph(&self, glyph: &Glyph) {
+        if glyph.pixels.len() != glyph.width as usize * glyph.height as usize * 4 {
+            return;
+        }
+        // SAFETY: the publisher is live and `glyph.pixels` covers width * height * 4 bytes.
+        unsafe {
+            pvg_export_cursor_glyph(
+                self.0,
+                glyph.pixels.as_ptr(),
+                glyph.width,
+                glyph.height,
+                glyph.hot_x,
+                glyph.hot_y,
+            );
+        }
+    }
+
+    fn set_cursor_state(&self, x: i32, y: i32, shown: bool) {
+        // SAFETY: the publisher is live.
+        unsafe { pvg_export_cursor_state(self.0, x, y, shown) };
     }
 
     /// Frame messages sent to readers, those a reader's queue had no room for, and how many
@@ -271,6 +308,8 @@ struct Export {
     in_flight: Arc<AtomicUsize>,
     wake: Sender<Shown>,
     plan: Plan,
+    cursor_shown: bool,
+    cursor_dirty: bool,
 }
 
 impl Export {
@@ -359,6 +398,26 @@ impl Export {
         self.counts.readers.store(u64::from(readers), Ordering::Relaxed);
     }
 
+    fn note_cursor(&mut self, event: Shown) {
+        match event {
+            Shown::CursorGlyph(glyph) => self.publisher.set_cursor_glyph(&glyph),
+            Shown::CursorVisible(shown) => {
+                self.cursor_shown = shown;
+                self.cursor_dirty = true;
+            }
+            Shown::CursorMoved => self.cursor_dirty = true,
+            _ => {}
+        }
+    }
+
+    fn flush_cursor(&mut self) {
+        if self.cursor_dirty {
+            self.cursor_dirty = false;
+            let (x, y) = self.source.cursor();
+            self.publisher.set_cursor_state(x, y, self.cursor_shown);
+        }
+    }
+
     /// Waits for any committed GPU export command buffers to finish before freeing slot textures
     /// or ending the thread. Returns `true` if `Shown::Stop` / channel disconnect was seen.
     fn drain_in_flight(&mut self, shown: &Receiver<Shown>, pending_size: &mut Option<(u32, u32, u32)>) -> bool {
@@ -368,6 +427,10 @@ impl Export {
                 Ok(Shown::Completed) => self.count(),
                 Ok(Shown::Frame) => self.plan.frame(),
                 Ok(Shown::Size(width, height, format)) => *pending_size = Some((width, height, format)),
+                Ok(ev @ (Shown::CursorGlyph(_) | Shown::CursorVisible(_) | Shown::CursorMoved)) => {
+                    self.note_cursor(ev);
+                    self.flush_cursor();
+                }
                 Ok(Shown::Stop) | Err(RecvTimeoutError::Disconnected) => stopped = true,
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -412,16 +475,55 @@ impl Export {
                         self.try_now(false);
                     }
                 }
+                Ok(ev @ (Shown::CursorGlyph(_) | Shown::CursorVisible(_) | Shown::CursorMoved)) => {
+                    self.note_cursor(ev);
+                    while let Ok(queued) = shown.try_recv() {
+                        match queued {
+                            Shown::Frame => {
+                                self.plan.frame();
+                                self.try_now(true);
+                                break;
+                            }
+                            Shown::Size(w, h, fmt) => {
+                                self.flush_cursor();
+                                if self.resize(shown, w, h, fmt) {
+                                    self.drain_in_flight(shown, &mut unused_size);
+                                    return;
+                                }
+                                break;
+                            }
+                            Shown::Stop => {
+                                self.flush_cursor();
+                                self.drain_in_flight(shown, &mut unused_size);
+                                return;
+                            }
+                            Shown::Completed => {
+                                if self.plan.try_again() {
+                                    self.try_now(false);
+                                }
+                            }
+                            other => self.note_cursor(other),
+                        }
+                    }
+                    self.flush_cursor();
+                }
                 Ok(Shown::Frame) => {
                     // Of frames that piled up only the newest matters: they are all the
                     // display's current picture by now.
                     let mut next = None;
                     while let Ok(event) = shown.try_recv() {
-                        if let Shown::Size(..) | Shown::Stop = event {
-                            next = Some(event);
-                            break;
+                        match event {
+                            Shown::Size(..) | Shown::Stop => {
+                                next = Some(event);
+                                break;
+                            }
+                            ev @ (Shown::CursorGlyph(_) | Shown::CursorVisible(_) | Shown::CursorMoved) => {
+                                self.note_cursor(ev);
+                            }
+                            _ => {}
                         }
                     }
+                    self.flush_cursor();
                     match next {
                         Some(Shown::Stop) => {
                             self.drain_in_flight(shown, &mut unused_size);
@@ -451,6 +553,7 @@ impl Export {
                     return;
                 }
             }
+            self.flush_cursor();
             self.count();
         }
     }
@@ -473,6 +576,8 @@ pub fn start(
         in_flight: Arc::new(AtomicUsize::new(0)),
         wake,
         plan: Plan::default(),
+        cursor_shown: false,
+        cursor_dirty: false,
     };
     let thread = std::thread::spawn(move || export.run(&shown));
     (counts, thread)

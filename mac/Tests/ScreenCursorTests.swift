@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+import AppKit
 import CoreGraphics
 import Testing
 
@@ -76,5 +77,37 @@ struct ScreenCursorTests {
             guestDrawsCursor: true, showing: true, keyWindow: true, liveResizing: false,
             pointerInside: false, fullScreen: false, point: inside, viewSize: view, pictureSize: picture
         ))
+    }
+
+    @Test func hardwareCursorOverridesSoftwareHideAndBuildsScaledCursor() {
+        let view = CGSize(width: 1280, height: 720)
+        let picture = (width: 2560, height: 1440)
+        let inside = CGPoint(x: 640, y: 360)
+
+        #expect(ScreenCursor.appearance(
+            hasHardwareCursor: true, hardwareCursorShown: true, guestDrawsCursor: true,
+            showing: true, keyWindow: true, liveResizing: false, pointerInside: true,
+            fullScreen: false, point: inside, viewSize: view, pictureSize: picture
+        ) == .guestHardware)
+
+        #expect(ScreenCursor.appearance(
+            hasHardwareCursor: true, hardwareCursorShown: false, guestDrawsCursor: false,
+            showing: true, keyWindow: true, liveResizing: false, pointerInside: true,
+            fullScreen: false, point: inside, viewSize: view, pictureSize: picture
+        ) == .hidden)
+
+        // Edge keeps system resize cursor even with hardware cursor active.
+        #expect(ScreenCursor.appearance(
+            hasHardwareCursor: true, hardwareCursorShown: true, guestDrawsCursor: true,
+            showing: true, keyWindow: true, liveResizing: false, pointerInside: true,
+            fullScreen: false, point: CGPoint(x: 1, y: 360), viewSize: view, pictureSize: picture
+        ) == .systemDefault)
+
+        let bgra = Data(repeating: 0xFF, count: 16 * 16 * 4)
+        let glyph = GuestCursorGlyph(width: 16, height: 16, hotX: 4, hotY: 6, bgra: bgra)
+        let cursor = ScreenCursor.makeCursor(from: glyph, pointScale: 0.5)
+        #expect(cursor != nil)
+        #expect(cursor?.image.size == NSSize(width: 8, height: 8))
+        #expect(cursor?.hotSpot == NSPoint(x: 2, y: 3))
     }
 }

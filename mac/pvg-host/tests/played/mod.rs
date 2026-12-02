@@ -46,6 +46,8 @@ const CHILD_BYTES: u32 = 0x1_0000;
 const USER_ROOT: u64 = 0x1D_0000;
 const USER_TOP: u64 = 0x1D_4000;
 const USER_LEAF: u64 = 0x1D_8000;
+const TASK_TABLE: u64 = 0x1E_0000;
+const GLYPH: u64 = 0x1E_4000;
 /// What one page of a table's lowest level names: 4096 pages of 16 KiB.
 const LEAF_BYTES: u64 = 64 << 20;
 
@@ -334,7 +336,8 @@ pub fn start(arguments: &[&str]) -> Guest {
     qemu.write(0x1004, RING_BYTES);
     qemu.write(0x1010, COMMANDS_AT);
     qemu.write(0x1000, 1);
-    memory.put(TASK_ROOT, &[0, 1]);
+    memory.put(TASK_TABLE, &[page(GLYPH)]);
+    memory.put(TASK_ROOT, &[page(TASK_TABLE), 1]);
     guest.ring.command(&guest.memory, &mut guest.qemu, 56, &[0, 0x10_0000, 0, page(TASK_ROOT)]);
     guest.ring.command(&guest.memory, &mut guest.qemu, 1, &[0, page(STATE_PAGE)]);
     assert_eq!(
@@ -360,6 +363,41 @@ impl Guest {
     /// Asks the guest to show the surface, as the guest's driver swaps to a new picture.
     pub fn swap(&mut self) {
         self.ring.command(&self.memory, &mut self.qemu, SWAP, &[0, 0, SURFACE_ID, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// Sends a solid-colour hardware cursor glyph.
+    pub fn send_cursor_glyph(&mut self, width: u32, height: u32, hot_x: u32, hot_y: u32, pixel: u32) {
+        let count = (width * height) as usize;
+        let words = vec![pixel; count];
+        self.memory.put(GLYPH, &words);
+        let row_bytes = width * 4;
+        let checksum = pixel.wrapping_mul(count as u32);
+        self.ring.command(
+            &self.memory,
+            &mut self.qemu,
+            4,
+            &[
+                0,
+                0,
+                0,
+                0,
+                row_bytes * height,
+                0,
+                row_bytes,
+                0,
+                width | (height << 16),
+                hot_x | (hot_y << 16),
+                checksum,
+            ],
+        );
+    }
+
+    /// Updates cursor position and visibility on the PVG display state page.
+    pub fn send_cursor_state(&mut self, x: i32, y: i32, shown: bool) {
+        self.memory.put(STATE_PAGE + 0xE00, &[((y as u32) << 16) | (x as u32 & 0xFFFF)]);
+        self.memory.put(STATE_PAGE + 0xE04, &[u32::from(shown)]);
+        self.ring.command(&self.memory, &mut self.qemu, 5, &[0, u32::from(shown)]);
+        self.qemu.write(0x1220, 0);
     }
 
     /// Maps a 64-bit half-float (`RGhA`) surface filled with `(lo, hi)` 64-bit pixels and swaps to it.

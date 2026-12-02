@@ -269,6 +269,41 @@ fn hdr_rgha_frames_export_as_rgba16f_iosurfaces_without_clamping() {
     reader.close();
 }
 
+#[test]
+fn cursor_glyph_and_state_forward_to_readers_and_late_joiners() {
+    if !played::runnable() {
+        return;
+    }
+    let name = format!("pvg-host-cursor-test.{}", std::process::id());
+    let mut guest = played::start(&["--frames", &name]);
+    let first = Reader::open(&name, true);
+    guest.swap();
+    let _ = first.frame_after(0, PATIENCE);
+
+    guest.send_cursor_glyph(16, 16, 3, 5, 0xFF12_3456);
+    guest.send_cursor_state(120, 80, true);
+    let (w, h, hx, hy, pixels) =
+        first.wait("cursor glyph", PATIENCE, |heard| heard.cursor_glyph.clone());
+    assert_eq!((w, h, hx, hy), (16, 16, 3, 5));
+    assert_eq!(pixels.len(), 16 * 16 * 4);
+    assert_eq!(&pixels[..4], &0xFF12_3456u32.to_le_bytes());
+
+    let (x, y, shown) = first.wait("cursor state", PATIENCE, |heard| heard.cursor_state);
+    assert_eq!((x, y, shown), (120, 80, true));
+
+    // Late joiner gets cached glyph and state automatically.
+    let late = Reader::open(&name, true);
+    let (lw, lh, lhx, lhy, lpixels) =
+        late.wait("late cursor glyph", PATIENCE, |heard| heard.cursor_glyph.clone());
+    assert_eq!((lw, lh, lhx, lhy), (16, 16, 3, 5));
+    assert_eq!(&lpixels[..4], &0xFF12_3456u32.to_le_bytes());
+    let (lx, ly, lshown) = late.wait("late cursor state", PATIENCE, |heard| heard.cursor_state);
+    assert_eq!((lx, ly, lshown), (120, 80, true));
+
+    first.close();
+    late.close();
+}
+
 /// The reader the test above starts in a process of its own; nothing by itself.
 #[test]
 #[ignore = "a reader for the test above, in a second process"]

@@ -58,8 +58,14 @@
 #define RMF_MSG_SLOTS   0x524d4602
 #define RMF_MSG_FRAME   0x524d4603
 #define RMF_MSG_RELEASE 0x524d4604
-#define RMF_MSG_BYE     0x524d4605
-#define RMF_MSG_REFUSED 0x524d4606
+#define RMF_MSG_BYE          0x524d4605
+#define RMF_MSG_REFUSED      0x524d4606
+#define RMF_MSG_CURSOR_STATE 0x524d4607
+#define RMF_MSG_CURSOR_GLYPH 0x524d4608
+
+/* Cursor bitmaps are capped at 256x256 32-bit premultiplied BGRA pixels. */
+#define RMF_CURSOR_MAX_SIDE  256
+#define RMF_CURSOR_MAX_BYTES (RMF_CURSOR_MAX_SIDE * RMF_CURSOR_MAX_SIDE * 4u)
 
 /* The most slots a publisher may have. SLOTS always carries this many port
  * descriptors, the unused ones null, so the message has one fixed layout. */
@@ -85,6 +91,7 @@
 /* Reader capabilities carried in HELLO `flags`. Readers built before flags
  * send no `flags` word and receive only CPU-completed frames. */
 #define RMF_HELLO_GPU_SYNC (1u << 0)
+#define RMF_HELLO_CURSOR   (1u << 1)
 
 typedef struct rmf_hello_msg {
     mach_msg_header_t header;
@@ -136,6 +143,25 @@ typedef struct rmf_refused_msg {
     uint32_t version;
     char reason[RMF_REASON_ROOM];   /* ends in a zero */
 } rmf_refused_msg;
+
+typedef struct rmf_cursor_state_msg {
+    mach_msg_header_t header;
+    int32_t x;
+    int32_t y;
+    uint32_t shown;
+    uint32_t flags;
+} rmf_cursor_state_msg;
+
+typedef struct rmf_cursor_glyph_msg {
+    mach_msg_header_t header;
+    mach_msg_body_t body;
+    mach_msg_ool_descriptor_t pixels;
+    uint32_t width;
+    uint32_t height;
+    uint32_t hot_x;
+    uint32_t hot_y;
+    uint32_t byte_count;
+} rmf_cursor_glyph_msg;
 
 /* The messages as readers and publishers sent them before optional trailing
  * fields were added: what a message must be at least to be read. */

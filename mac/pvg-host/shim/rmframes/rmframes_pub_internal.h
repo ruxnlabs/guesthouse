@@ -37,6 +37,7 @@ typedef struct rmf_reader {
     uint32_t number;    /* given in SLOTS, sent back in RELEASE and BYE */
     bool armed;         /* a dead-name request on port, to notify, is set */
     bool gpu_sync;      /* reader waits on shared GPU event instead of CPU completion */
+    bool cursor_cap;    /* reader advertised RMF_HELLO_CURSOR */
 } rmf_reader;
 
 struct rmf_pub {
@@ -64,6 +65,14 @@ struct rmf_pub {
     uint32_t newest_drawn;
     uint64_t newest_sequence, newest_time;
 
+    /* Latest hardware cursor glyph & visibility state, cached on `queue` for late joiners. */
+    bool has_cursor_glyph;
+    uint8_t *cursor_pixels;
+    uint32_t cursor_w, cursor_h, cursor_hot_x, cursor_hot_y, cursor_bytes;
+    bool has_cursor_state;
+    int32_t cursor_x, cursor_y;
+    bool cursor_shown;
+
     /* Any thread. */
     _Atomic uint32_t generation;
     _Atomic uint32_t slot_count;
@@ -87,6 +96,7 @@ void rmf_arm_dead_name(rmf_pub *pub, int index);
 void rmf_drop_reader(rmf_pub *pub, int index);
 void rmf_send_slots(rmf_pub *pub, int index);
 void rmf_send_newest(rmf_pub *pub, int index);
+void rmf_send_cursor_cached(rmf_pub *pub, int index);
 
 /* In rmframes_recv.c: the source's event handler, on queue. */
 void rmf_pub_receive(void *opaque);

@@ -48,6 +48,10 @@ final class ScreenSession {
     private(set) var state = State.waiting
     /// The picture's size in pixels, once a frame has been shown.
     private(set) var pictureSize: (width: Int, height: Int)?
+    /// Guest hardware cursor shape & visibility received over rmframes, when the guest uses one.
+    private(set) var hardwareCursorGlyph: GuestCursorGlyph?
+    private(set) var hardwareCursorShown = true
+    var hasHardwareCursor: Bool { hardwareCursorGlyph != nil }
     /// Frames shown and skipped in the last whole second.
     private(set) var shownPerSecond = 0
     private(set) var skippedPerSecond = 0
@@ -85,6 +89,12 @@ final class ScreenSession {
         }
         engine.onPictureSizeChanged = { [weak self] newSize in
             self?.pictureSize = newSize
+        }
+        engine.onCursorGlyphChanged = { [weak self] glyph in
+            self?.hardwareCursorGlyph = glyph
+        }
+        engine.onCursorShownChanged = { [weak self] shown in
+            self?.hardwareCursorShown = shown
         }
         engine.onRefused = { [weak self] reason in
             self?.refusedReason = reason

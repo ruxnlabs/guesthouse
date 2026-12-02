@@ -77,6 +77,8 @@ nonisolated final class FrameEngine: @unchecked Sendable {
     private var leavingWakeArmed = false
     private var reportedShowing = false
     private var reportedSize: (width: Int, height: Int)?
+    private var reportedCursorGlyph: GuestCursorGlyph?
+    private var reportedCursorShown: Bool?
     private var attachWork: DispatchWorkItem?
     private var idleTimer: DispatchSourceTimer?
 
@@ -92,6 +94,8 @@ nonisolated final class FrameEngine: @unchecked Sendable {
 
     var onShowingChanged: @MainActor @Sendable (ScreenSession.State) -> Void = { _ in }
     var onPictureSizeChanged: @MainActor @Sendable ((width: Int, height: Int)?) -> Void = { _ in }
+    var onCursorGlyphChanged: @MainActor @Sendable (GuestCursorGlyph?) -> Void = { _ in }
+    var onCursorShownChanged: @MainActor @Sendable (Bool) -> Void = { _ in }
     var onRefused: @MainActor @Sendable (String?) -> Void = { _ in }
 
     init(
@@ -107,6 +111,18 @@ nonisolated final class FrameEngine: @unchecked Sendable {
         self.reader = FrameReader(queue: queue)
         reader.onSlots = { [unowned self] in newSlots($0) }
         reader.onFrame = { [unowned self] in arrived($0) }
+        reader.onCursorGlyph = { [unowned self] glyph in
+            guard self.reportedCursorGlyph != glyph else { return }
+            self.reportedCursorGlyph = glyph
+            let notify = self.onCursorGlyphChanged
+            DispatchQueue.main.async { MainActor.assumeIsolated { notify(glyph) } }
+        }
+        reader.onCursorState = { [unowned self] state in
+            guard self.reportedCursorShown != state.shown else { return }
+            self.reportedCursorShown = state.shown
+            let notify = self.onCursorShownChanged
+            DispatchQueue.main.async { MainActor.assumeIsolated { notify(state.shown) } }
+        }
         reader.onRefused = { [unowned self] reason in
             queue.async { self.publisherRefused(reason) }
         }
@@ -365,6 +381,16 @@ nonisolated final class FrameEngine: @unchecked Sendable {
         }
         Self.commit(nil, to: Array(layerTargets.values))
         deliverNothingToSlowPresenters()
+        if reportedCursorGlyph != nil {
+            reportedCursorGlyph = nil
+            let notifyGlyph = onCursorGlyphChanged
+            DispatchQueue.main.async { MainActor.assumeIsolated { notifyGlyph(nil) } }
+        }
+        if reportedCursorShown != nil {
+            reportedCursorShown = nil
+            let notifyCursorShown = onCursorShownChanged
+            DispatchQueue.main.async { MainActor.assumeIsolated { notifyCursorShown(true) } }
+        }
         if reportedSize != nil {
             reportedSize = nil
             let notifySize = onPictureSizeChanged

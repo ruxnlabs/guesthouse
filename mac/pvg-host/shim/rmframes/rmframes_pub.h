@@ -68,6 +68,16 @@ void rmf_pub_complete_gpu(rmf_pub *pub, uint32_t generation, int slot,
 /* Nothing was drawn into `slot` after all. */
 void rmf_pub_cancel(rmf_pub *pub, uint32_t generation, int slot);
 
+/* Updates the guest hardware cursor glyph (premultiplied BGRA, width*height*4 bytes)
+ * and broadcasts it asynchronously to readers that advertised RMF_HELLO_CURSOR. */
+void rmf_pub_set_cursor_glyph(rmf_pub *pub, const uint8_t *pixels,
+                              uint32_t width, uint32_t height,
+                              uint32_t hot_x, uint32_t hot_y);
+
+/* Updates the guest hardware cursor coordinates and visibility, broadcasting to
+ * cursor-capable readers. */
+void rmf_pub_set_cursor_state(rmf_pub *pub, int32_t x, int32_t y, bool shown);
+
 /* Counters for a log line: frame messages sent to readers (one frame sent to
  * two readers counts two), and those that could not be (a reader's queue was
  * full or it went away). */

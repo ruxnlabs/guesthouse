@@ -36,6 +36,15 @@ typedef struct rmf_sub_callbacks {
     void (*on_refused)(void *ctx, const char *reason);
 } rmf_sub_callbacks;
 
+/* Optional hardware cursor callbacks passed via rmf_sub_open_cursor. */
+typedef struct rmf_cursor_callbacks {
+    void *ctx;
+    void (*on_cursor_glyph)(void *ctx, uint32_t width, uint32_t height,
+                            uint32_t hot_x, uint32_t hot_y,
+                            const uint8_t *pixels, uint32_t byte_count);
+    void (*on_cursor_state)(void *ctx, int32_t x, int32_t y, bool shown);
+} rmf_cursor_callbacks;
+
 /* Looks up `service` and says hello. NULL if no publisher has that name (yet),
  * with the reason in err. */
 rmf_sub *rmf_sub_open(const char *service, dispatch_queue_t queue,
@@ -45,6 +54,13 @@ rmf_sub *rmf_sub_open(const char *service, dispatch_queue_t queue,
 rmf_sub *rmf_sub_open_flags(const char *service, dispatch_queue_t queue,
                             rmf_sub_callbacks callbacks, uint32_t hello_flags,
                             char *err, size_t err_len);
+
+/* Same as rmf_sub_open_flags, automatically advertising RMF_HELLO_CURSOR and
+ * forwarding guest cursor glyphs and position/visibility updates. */
+rmf_sub *rmf_sub_open_cursor(const char *service, dispatch_queue_t queue,
+                             rmf_sub_callbacks callbacks,
+                             rmf_cursor_callbacks cursor_callbacks,
+                             uint32_t hello_flags, char *err, size_t err_len);
 
 /* Gives a slot back. Any thread. */
 void rmf_sub_release(rmf_sub *sub, uint32_t generation, uint32_t slot);

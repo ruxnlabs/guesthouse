@@ -291,6 +291,21 @@ pvg_export_cancel(void *opaque, int32_t slot, uint32_t generation)
    rmf_pub_cancel(export->publisher, generation, slot);
 }
 
+void
+pvg_export_cursor_glyph(void *opaque, const uint8_t *pixels, uint32_t width, uint32_t height,
+                        uint32_t hot_x, uint32_t hot_y)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   rmf_pub_set_cursor_glyph(export->publisher, pixels, width, height, hot_x, hot_y);
+}
+
+void
+pvg_export_cursor_state(void *opaque, int32_t x, int32_t y, bool shown)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   rmf_pub_set_cursor_state(export->publisher, x, y, shown);
+}
+
 // Frame messages readers were sent (a frame to two readers is two), and those that could not be
 // sent (a reader's queue was full or it had gone), as rmframes counts them.
 void

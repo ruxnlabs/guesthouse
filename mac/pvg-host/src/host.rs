@@ -393,10 +393,17 @@ fn greet(
             show(View::Frame);
             publish(Shown::Frame);
         }
-        Event::CursorShown(shown) => show(View::CursorShown(shown)),
-        Event::CursorMoved => show(View::CursorMoved),
+        Event::CursorShown(shown) => {
+            show(View::CursorShown(shown));
+            publish(Shown::CursorVisible(shown));
+        }
+        Event::CursorMoved => {
+            show(View::CursorMoved);
+            publish(Shown::CursorMoved);
+        }
         Event::CursorGlyph(glyph) => {
             note(&heard.glyphs, || format!("the cursor's picture is {} by {}", glyph.width, glyph.height));
+            publish(Shown::CursorGlyph(glyph.clone()));
             show(View::CursorGlyph(glyph));
         }
         Event::Refused(refusal) => {
