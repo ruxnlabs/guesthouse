@@ -370,12 +370,14 @@
 #define RUXNPVG_SEGMENT_BLIT		2
 
 /*
- * The layout of a user task both drivers use: the drivers' choice. A task
- * of 1 GiB with a table of two levels; the object list in 12 pages from
- * page 0, the placement list in 16 pages from page 12, 228 pages of
- * descriptions from page 28 in pieces of 64 bytes, buffer objects from
- * page 256 (4 MiB) on. The device took lists of 16,384 entries each over
- * several pages from the Windows driver.
+ * The layout of a user task: the drivers' choice. A task of 1 GiB with a
+ * table of two levels; the object list in 12 pages from page 0, the
+ * placement list in 16 pages from page 12, 228 pages of descriptions from
+ * page 28 in pieces of 64 bytes, buffer objects from page 256 (4 MiB) on.
+ * The device took lists of 16,384 entries each over several pages from the
+ * Windows driver. The Linux driver's objects= makes the lists, the
+ * descriptions and the first buffer object's page two or four times these
+ * (pvg_task.c); the Windows driver has a layout of its own in its pvg.h.
  */
 #define RUXNPVG_TASK_BYTES		(1ull << 30)
 #define RUXNPVG_TASK_DEPTH		2

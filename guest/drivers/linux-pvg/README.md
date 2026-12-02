@@ -13,7 +13,7 @@ This is the Linux guest's driver for the Mac host's graphics device, and the pac
 | Path | What | Licence |
 |---|---|---|
 | `driver/` | The kernel module `pvg`: the PCI device and its rings, a display through KMS, buffer objects, the device's tasks and objects, submits with fences and sync objects, and the surface mapper | GPL-2.0, as a Linux kernel module |
-| `driver/ruxnpvg_proto.h` | The device's numbers, shared with the Windows driver | MIT |
+| `driver/ruxnpvg_proto.h` | The device's numbers and the task's layout as this driver uses them. The Windows driver keeps its own in `../windows-pvg/ruxnwddm/pvg.h` and lays a task out differently, so the two are not shared | MIT |
 | `uapi/pvg_drm.h` | What a program includes to reach the driver. Our Vulkan driver's bridge in Mesa builds against it | MIT |
 | `package/` | The Ubuntu package: DKMS, our Mesa's place beside Ubuntu's, the desktops, `install.sh`, and the scripts that make it | GPL-2.0-or-later, apart from `build-mesa.sh`, `vm-mesa.sh` and `drirc/` (MIT) |
 
