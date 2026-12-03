@@ -174,6 +174,24 @@ final class AgentModel {
         await ask(["op": "install_cancel", "machine": machine]).error
     }
 
+    /// Reinstalls an existing stopped machine in place, erasing its disk and snapshots.
+    func startOver(
+        machine: String, guest: String?, file: String?, qemu: String?, pvgHost: String?,
+        account: String?, password: String?, desktop: String?, remoteDesktop: Bool, ssh: Bool
+    ) async -> String? {
+        var request: [String: Any] = ["op": "start_over", "machine": machine]
+        if let guest { request["guest"] = guest }
+        if let file { request["file"] = file }
+        if let qemu { request["qemu"] = qemu }
+        if let pvgHost { request["pvg_host"] = pvgHost }
+        if let account, !account.isEmpty { request["account"] = account }
+        if let password { request["password"] = password }
+        if let desktop { request["desktop"] = desktop }
+        if remoteDesktop { request["remote_desktop"] = true }
+        if ssh { request["ssh"] = true }
+        return await ask(request, timeout: .seconds(15)).error
+    }
+
     /// Where one install stands, asked of the agent.
     func installStatus(machine: String) async -> InstallStatus? {
         await ask(["op": "install_status", "machine": machine]).installs?[machine]

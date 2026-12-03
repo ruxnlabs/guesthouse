@@ -270,3 +270,30 @@ fn sizes_chosen_with_customise_are_the_machines_sizes() {
     // Let the stand-in install reach its end, so the test leaves nothing running.
     wait_for(&agent, &id, "the install to stop", |i| i.failure.is_some());
 }
+
+#[test]
+fn start_over_erases_the_machine_and_reinstalls_in_place() {
+    let support = Support::new("start-over");
+    let agent = support.agent();
+    let made = request(&agent, &install_line("Reinstallable", "debian", None));
+    assert!(made.ok, "{:?}", made.error);
+    let id = made.machine.unwrap();
+    wait_for(&agent, &id, "initial install to stop at driver", |i| i.failure.is_some());
+    let folder = support.0.join("Machines").join(&id);
+    fs::create_dir_all(folder.join("snapshots")).unwrap();
+    fs::write(folder.join("snapshots/1.img"), "old snap").unwrap();
+
+    let restarted = request(
+        &agent,
+        &format!(
+            r#"{{"v":1,"id":2,"op":"start_over","machine":"{id}","guest":"ubuntu","desktop":"gnome","account":"reuser","password":"{PASSWORD}","ssh":true}}"#
+        ),
+    );
+    assert!(restarted.ok, "{:?}", restarted.error);
+    assert!(!folder.join("snapshots").exists());
+    let next = wait_for(&agent, &id, "start_over install to reach driver", |i| {
+        i.guest == Guest::Ubuntu && i.failure.is_some()
+    });
+    assert_eq!(next.account, "reuser");
+    assert!(next.ssh);
+}

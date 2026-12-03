@@ -13,6 +13,7 @@ struct DetailsTab: View {
     @State private var driver = DriverStatus.none
     @State private var reinstalling = false
     @State private var driverFailure: String?
+    @State private var startingOver = false
     private var graphics: GraphicsCounts? { library.graphics[machine.agentID] }
 
     var body: some View {
@@ -43,6 +44,7 @@ struct DetailsTab: View {
         .frame(maxWidth: .infinity)
         .task(id: machine.disk) { usage = DiskUsage.read(path: machine.disk) }
         .task(id: library.status(of: machine).isAlive) { driver = library.driverStatus(machine) }
+        .sheet(isPresented: $startingOver) { StartOverSheet(machine: machine) }
     }
 
     private var about: some View {
@@ -111,6 +113,18 @@ struct DetailsTab: View {
             }
             LabeledContent("Show the log") {
                 Button("Show Log") { showLog() }
+            }
+            if machine.startable {
+                LabeledContent {
+                    Button("Start Over…", role: .destructive) { startingOver = true }
+                        .disabled(library.status(of: machine).isAlive || library.install(of: machine)?.state == "running")
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Start over")
+                        Text("Erases this machine's disk and snapshots and installs a fresh system.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
             }
         }
     }

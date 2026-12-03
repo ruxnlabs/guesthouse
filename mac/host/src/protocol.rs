@@ -114,6 +114,36 @@ pub enum Op {
     InstallStatus { machine: String },
     /// Stops an install; what was done is kept.
     InstallCancel { machine: String },
+    /// Reinstalls an existing stopped machine in place, erasing its disk and snapshots.
+    StartOver {
+        machine: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        qemu: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pvg_host: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        driver_dir: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cores: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_mb: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk_gb: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        desktop: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<Secret>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_desktop: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssh: Option<bool>,
+    },
     /// Closes an open pairing at once (rmhost's `pair close`); a device waiting is declined.
     PairClose { machine: String },
     /// Trusts the device waiting to be let in (rmhost's `pair accept`).

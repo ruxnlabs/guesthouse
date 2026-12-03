@@ -57,10 +57,10 @@ pub(super) struct Sizes {
 
 #[derive(Default)]
 pub(super) struct InstallSlot {
-    info: Option<InstallInfo>,
+    pub(super) info: Option<InstallInfo>,
     cancel: Option<Arc<AtomicBool>>,
     running: bool,
-    tools: Tools,
+    pub(super) tools: Tools,
 }
 
 impl InstallSlot {
@@ -227,6 +227,40 @@ impl MachineControl for AgentControl {
     }
 }
 
+pub(super) fn validate_tools(guest: Guest, tools: &Tools) -> Result<Option<String>, String> {
+    if let Some(password) = &tools.password {
+        password::check(&password.0)?;
+    }
+    let custom_account = tools.account.as_deref().map(str::trim).filter(|name| !name.is_empty());
+    if let Some(account) = custom_account {
+        password::check_account(guest, account)?;
+    }
+    if let Some(word) = &tools.desktop
+        && crate::install::ubuntu::Desktop::parse(word).is_none()
+    {
+        return Err(format!("{word} is not a desktop this can install."));
+    }
+    Ok(custom_account.map(str::to_string))
+}
+
+pub(super) fn prepare_install_info(
+    id: &str,
+    guest: Guest,
+    source: Source,
+    disk_gb: u64,
+    custom_account: Option<String>,
+    tools: &Tools,
+) -> InstallInfo {
+    let mut info = InstallInfo::new(id, &Plan::for_guest(guest), source);
+    info.account = custom_account
+        .unwrap_or_else(|| crate::install::windows::account_name(&crate::install::windows::mac_user()));
+    info.disk_gb = Some(disk_gb);
+    info.desktop = tools.desktop.clone();
+    info.remote_desktop = guest == Guest::Windows && tools.remote_access.remote_desktop;
+    info.ssh = tools.remote_access.ssh;
+    info
+}
+
 impl Agent {
     /// Starts installing `guest` in a new machine called `name`. Returns the machine's id.
     pub(super) fn install_start(
@@ -239,20 +273,9 @@ impl Agent {
         let guest =
             Guest::from_name(guest).ok_or_else(|| format!("{guest} is not a guest this can install."))?;
         let machines = &self.shared.config.machines;
-        if let Some(password) = &tools.password {
-            password::check(&password.0)?;
-        }
-        let custom_account = tools.account.as_deref().map(str::trim).filter(|name| !name.is_empty());
-        if let Some(account) = custom_account {
-            password::check_account(guest, account)?;
-        }
-        if let Some(word) = &tools.desktop
-            && crate::install::ubuntu::Desktop::parse(word).is_none()
-        {
-            return Err(format!("{word} is not a desktop this can install."));
-        }
+        let custom_account = validate_tools(guest, &tools)?;
         let sizes = tools.sizes;
-        let (cores, memory_mb, _) =
+        let (cores, memory_mb, default_disk) =
             default_sizes(guest, std::thread::available_parallelism().map_or(4, |n| n.get() as u32));
         let id = create_machine(
             machines,
@@ -262,14 +285,14 @@ impl Agent {
             sizes.memory_mb.unwrap_or(memory_mb),
         )?;
         let source = file.map_or(Source::Download, |path| Source::File { path });
-        let mut info = InstallInfo::new(&id, &Plan::for_guest(guest), source);
-        info.account = custom_account
-            .map(str::to_string)
-            .unwrap_or_else(|| crate::install::windows::account_name(&crate::install::windows::mac_user()));
-        info.disk_gb = Some(sizes.disk_gb.unwrap_or(default_sizes(guest, 4).2));
-        info.desktop = tools.desktop.clone();
-        info.remote_desktop = guest == Guest::Windows && tools.remote_access.remote_desktop;
-        info.ssh = tools.remote_access.ssh;
+        let info = prepare_install_info(
+            &id,
+            guest,
+            source,
+            sizes.disk_gb.unwrap_or(default_disk),
+            custom_account,
+            &tools,
+        );
         {
             let mut slots = lock(&self.shared.slots);
             let slot = slots.entry(id.clone()).or_default();
@@ -332,7 +355,7 @@ impl Agent {
             .or_else(|| state::load(&self.shared.config.machines.join(id)))
     }
 
-    fn publish_install(&self, id: &str, info: InstallInfo) {
+    pub(super) fn publish_install(&self, id: &str, info: InstallInfo) {
         let line = install_event_line(&info);
         lock(&self.shared.slots).entry(id.to_string()).or_default().install.info = Some(info);
         lock(&self.shared.subscribers).retain(|(_, sender)| sender.send(line.clone()).is_ok());
@@ -359,7 +382,7 @@ impl Agent {
     }
 
     /// Runs the install's steps on a thread, unless one is running for this machine.
-    fn spawn_install(&self, id: &str) {
+    pub(super) fn spawn_install(&self, id: &str) {
         let (cancel, tools) = {
             let mut slots = lock(&self.shared.slots);
             let slot = slots.entry(id.to_string()).or_default();

@@ -76,6 +76,30 @@ extension Library {
         return nil
     }
 
+    /// Reinstalls an existing stopped machine in place. Returns why it did not start.
+    func startOver(
+        machine: Machine, guest: InstallGuest, file: String?, desktop: String? = nil,
+        account: String? = nil, customPassword: String? = nil,
+        remoteDesktop: Bool = false, ssh: Bool = false
+    ) async -> String? {
+        let plan = startPlan(forInstall: ())
+        let password = customPassword.flatMap { $0.isEmpty ? nil : $0 } ?? GuestPassword.generate()
+        guard PasswordKeychain.save(password, for: machine.agentID, label: machine.name) else {
+            return String(localized: "The password for the machine could not be kept in the Keychain.")
+        }
+        let error = await agent.startOver(
+            machine: machine.agentID, guest: guest.rawValue, file: file,
+            qemu: plan.qemu, pvgHost: plan.pvgHost,
+            account: account, password: password, desktop: desktop,
+            remoteDesktop: remoteDesktop, ssh: ssh)
+        if error == nil {
+            installsSeen.remove(machine.agentID)
+            UserDefaults.standard.set(Array(installsSeen).sorted(), forKey: SettingsKey.installsSeen)
+            reload()
+        }
+        return error
+    }
+
     /// The room the Mac has for a new machine, in whole gigabytes, if it can be read.
     static func freeSpaceGB() -> Int? {
         // The stand-in install makes nothing big, so the agent does not check for room, and the
