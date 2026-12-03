@@ -6,8 +6,8 @@ use std::io::{self, Read};
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Networking::WinSock::{
-    INVALID_SOCKET, SOCK_STREAM, SOCKADDR, SOCKET, SOCKET_ERROR, WSADATA, WSAGetLastError, WSAStartup,
-    accept, bind, closesocket, listen, recv, socket,
+    INVALID_SOCKET, SD_BOTH, SOCK_STREAM, SOCKADDR, SOCKET, SOCKET_ERROR, WSADATA, WSAGetLastError,
+    WSAStartup, accept, bind, closesocket, listen, recv, shutdown, socket,
 };
 use windows_sys::core::GUID;
 
@@ -92,6 +92,23 @@ impl Drop for Listener {
 }
 
 pub struct Stream(SOCKET);
+
+/// Ends a stream from another thread: its read returns, so the thread serving it finishes.
+#[derive(Clone, Copy)]
+pub struct Closer(SOCKET);
+
+impl Closer {
+    pub fn close(self) {
+        // SAFETY: shuts the stream's socket down; the socket itself is closed by its owner.
+        unsafe { shutdown(self.0, SD_BOTH) };
+    }
+}
+
+impl Stream {
+    pub fn closer(&self) -> Closer {
+        Closer(self.0)
+    }
+}
 
 impl Read for Stream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {

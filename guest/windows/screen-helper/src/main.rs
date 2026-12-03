@@ -43,8 +43,7 @@ fn log_file() -> Option<&'static std::fs::File> {
 
 #[cfg(windows)]
 fn main() {
-    use guesthouse_frames_core::wire::{Packet, Reassembly, SESSION_PORT};
-    use std::io::Read;
+    use guesthouse_frames_core::wire::SESSION_PORT;
 
     // Pixels, not scaled units: the pointer goes where the picture's pixel is.
     // SAFETY: sets this process's own DPI handling before any window or query.
@@ -61,8 +60,11 @@ fn main() {
         }
     };
     log!("screen helper: waiting for a viewer");
+    // The viewer being served. A new one takes over: the old one's stream is shut, so its window
+    // closes, and nothing is left waiting behind it.
+    let mut serving: Option<(listen::Closer, std::thread::JoinHandle<()>)> = None;
     loop {
-        let mut stream = match listener.accept() {
+        let stream = match listener.accept() {
             Ok(stream) => stream,
             Err(error) => {
                 log!("screen helper: accept: {error}");
@@ -70,44 +72,58 @@ fn main() {
                 continue;
             }
         };
-        log!("screen helper: a viewer came");
-        // The driver asks for its ring on one frame and opens it on the next: two redraws, the
-        // second once the viewer has had time to make the ring.
-        std::thread::spawn(|| {
-            for wait in [0, 300, 1000] {
-                std::thread::sleep(std::time::Duration::from_millis(wait));
-                redraw();
-            }
-        });
-        let mut injector = inject::Injector::default();
-        let mut incoming = Reassembly::default();
-        let mut bytes = vec![0u8; 64 * 1024];
-        'stream: loop {
-            let read = match stream.read(&mut bytes) {
-                Ok(0) | Err(_) => break,
-                Ok(read) => read,
-            };
-            incoming.feed(&bytes[..read]);
-            loop {
-                match incoming.take() {
-                    Ok(Some(Packet::Input(input))) => injector.take(input),
-                    Ok(Some(Packet::Mode(mode))) => {
-                        let said = display::size(mode.width, mode.height, mode.refresh_millihertz);
-                        log!("screen helper: {}x{} asked: {said}", mode.width, mode.height);
-                        redraw();
-                    }
-                    Ok(Some(_)) => {}
-                    Ok(None) => break,
-                    Err(error) => {
-                        log!("screen helper: the stream: {error}");
-                        break 'stream;
-                    }
+        if let Some((closer, thread)) = serving.take() {
+            closer.close();
+            let _ = thread.join();
+        }
+        let closer = stream.closer();
+        serving = Some((closer, std::thread::spawn(move || serve(stream))));
+    }
+}
+
+/// One viewer, until its stream ends.
+#[cfg(windows)]
+fn serve(mut stream: listen::Stream) {
+    use guesthouse_frames_core::wire::{Packet, Reassembly};
+    use std::io::Read;
+
+    log!("screen helper: a viewer came");
+    // The driver asks for its ring on one frame and opens it on the next: two redraws, the second
+    // once the viewer has had time to make the ring.
+    std::thread::spawn(|| {
+        for wait in [0, 300, 1000] {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            redraw();
+        }
+    });
+    let mut injector = inject::Injector::default();
+    let mut incoming = Reassembly::default();
+    let mut bytes = vec![0u8; 64 * 1024];
+    'stream: loop {
+        let read = match stream.read(&mut bytes) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        incoming.feed(&bytes[..read]);
+        loop {
+            match incoming.take() {
+                Ok(Some(Packet::Input(input))) => injector.take(input),
+                Ok(Some(Packet::Mode(mode))) => {
+                    let said = display::size(mode.width, mode.height, mode.refresh_millihertz);
+                    log!("screen helper: {}x{} asked: {said}", mode.width, mode.height);
+                    redraw();
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(error) => {
+                    log!("screen helper: the stream: {error}");
+                    break 'stream;
                 }
             }
         }
-        injector.release_all();
-        log!("screen helper: the viewer went");
     }
+    injector.release_all();
+    log!("screen helper: the viewer went");
 }
 
 /// Has every window and the desktop draw again.

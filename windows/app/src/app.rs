@@ -2090,7 +2090,13 @@ impl Component for Main {
             }
             Message::SignIn => self.ask(Job::Account),
             // Guesthouse's own viewer first; remoteman's while a guest has no screen for it yet.
-            Message::Screen => self.ask(Job::View),
+            Message::Screen => {
+                // The service starts the viewer, so it may come to the front only as the app,
+                // in front now from the click, allows.
+                // SAFETY: a plain call with ASFW_ANY.
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX) };
+                self.ask(Job::View)
+            }
             Message::Console => self.open_console(),
             Message::Reconnect => {
                 if let Some(open) = &mut self.console {

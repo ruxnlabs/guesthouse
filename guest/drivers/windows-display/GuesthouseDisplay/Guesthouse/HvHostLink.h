@@ -15,7 +15,8 @@ namespace Guesthouse
 // HostWire.h) and the viewer connects, one at a time, as the Linux guests' presenter does. Under
 // GPU-PV there is no channel of our own to the host, unlike on the Linux host (KernelEscapeChannel).
 //
-// One thread accepts and reads; the swap chain's thread asks for rings, takes free slots and sends
+// One thread accepts, another reads the viewer's packets; a viewer that comes while another is
+// served takes over, and the other's stream ends (so its window closes). The swap chain's thread asks for rings, takes free slots and sends
 // frames. Nothing the swap chain calls waits on the host: a send that can't go within a short time
 // drops the connection instead.
 class HvHostLink
@@ -57,6 +58,8 @@ private:
 	bool SendLocked(const std::vector<std::uint8_t>& bytes);
 
 	std::thread m_Thread;
+	// The viewer being served. A new one takes over: the old one's socket is shut, so its thread ends.
+	std::thread m_Serving;
 	std::atomic<bool> m_Stopping{false};
 	std::atomic<bool> m_Connected{false};
 	std::atomic<std::uint64_t> m_Connection{0};

@@ -23,8 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, HCURSOR, HTCLIENT, SetCursor, WM_KILLFOCUS, WM_SETCURSOR, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WindowFromPoint,
+    GetCursorPos, HCURSOR, HTCLIENT, SetCursor, SetForegroundWindow, WM_KILLFOCUS, WM_SETCURSOR,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -412,6 +412,9 @@ fn make_window(title: &str, width: u32, height: u32) -> windows::core::Result<HW
             lpfnWndProc: Some(procedure),
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            // Guesthouse's icon, which build.rs embeds as resource 1.
+            hIcon: icon(instance.into(), 0),
+            hIconSm: icon(instance.into(), 16),
             lpszClassName: class,
             ..Default::default()
         };
@@ -419,7 +422,7 @@ fn make_window(title: &str, width: u32, height: u32) -> windows::core::Result<HW
         let mut outer = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
         AdjustWindowRect(&mut outer, WS_OVERLAPPEDWINDOW, false)?;
         let title = HSTRING::from(title);
-        CreateWindowExW(
+        let window = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
             PCWSTR(title.as_ptr()),
@@ -432,8 +435,23 @@ fn make_window(title: &str, width: u32, height: u32) -> windows::core::Result<HW
             None,
             Some(instance.into()),
             None,
-        )
+        )?;
+        // Started by the service, it comes to the front only as the app allowed when asked.
+        let _ = SetForegroundWindow(window);
+        Ok(window)
     }
+}
+
+/// The embedded icon at `size` pixels (0 for the system's large size), or none.
+fn icon(
+    instance: windows::Win32::Foundation::HINSTANCE,
+    size: i32,
+) -> windows::Win32::UI::WindowsAndMessaging::HICON {
+    use windows::Win32::UI::WindowsAndMessaging::{HICON, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW};
+    let flags = if size == 0 { LR_DEFAULTSIZE | LR_SHARED } else { LR_SHARED };
+    // SAFETY: loads an icon resource of this module by its number.
+    unsafe { LoadImageW(Some(instance), PCWSTR(1 as *const u16), IMAGE_ICON, size, size, flags) }
+        .map_or(HICON::default(), |image| HICON(image.0))
 }
 
 extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

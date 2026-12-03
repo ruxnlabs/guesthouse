@@ -105,7 +105,20 @@ void HvHostLink::Run()
 			Sleep(100);
 			continue;
 		}
-		Serve(static_cast<std::uintptr_t>(host));
+		// The newest viewer wins: the one being served is shut, its thread let finish, and the new
+		// one served in its place. A viewer left open behind another gets nothing otherwise.
+		{
+			std::lock_guard<std::mutex> lock(m_Lock);
+			if (m_Host != static_cast<std::uintptr_t>(INVALID_SOCKET))
+			{
+				shutdown(static_cast<SOCKET>(m_Host), SD_BOTH);
+			}
+		}
+		if (m_Serving.joinable())
+		{
+			m_Serving.join();
+		}
+		m_Serving = std::thread([this, host] { Serve(static_cast<std::uintptr_t>(host)); });
 	}
 }
 
