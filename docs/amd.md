@@ -39,6 +39,8 @@ On an RX 9070 XT, Superposition at 720p Low went from 21,920 to 36,903 with the 
 
 For full speed your user has to be able to open `/dev/udmabuf`. The daemon gives the guest's memory to the card through it. On most distros it belongs to the `kvm` group, so `sudo usermod -aG kvm $USER` and a new login do it. The app's checks and the installer tell you when it can't be opened. Without it Windows still runs, only slower.
 
+On an integrated Radeon, the card's own memory is a slice of system RAM that the firmware sets aside, often 512 MB to 2 GB, and amdgpu puts what doesn't fit there in RAM. So Windows in the guest is offered that slice and the RAM amdgpu lets the card reach, which is half of it unless you've changed amdgpu's `gttsize`. That's about what Windows on the same PC gives the chip. The video memory cap in the machine's settings goes as high as that too, and a game then keeps to the cap.
+
 A machine made for AMD stays on AMD. It can move to another AMD card while it's off, but an NVIDIA card needs a new machine, and the other way round.
 
 ## Other AMD cards
