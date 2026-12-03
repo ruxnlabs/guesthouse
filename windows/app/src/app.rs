@@ -34,10 +34,12 @@ use guesthouse_control::ShareInfo;
 use guesthouse_remote_view_core::share::ShareState;
 
 mod forms;
+mod lines;
 #[cfg(feature = "preview")]
 mod preview;
 
 pub use forms::*;
+pub use lines::{Kind, Line, new_log, now_ms};
 
 /// How long after a page opens its focus is moved, by when it has been laid out.
 const FOCUS_AFTER: Duration = Duration::from_millis(100);

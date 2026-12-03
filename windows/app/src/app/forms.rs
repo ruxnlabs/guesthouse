@@ -297,4 +297,3 @@ pub fn offers_dlss(system: System, card: &Card, cards: &[CardInfo]) -> bool {
 pub(super) fn whole(value: Option<f64>) -> Option<u64> {
     value.filter(|v| v.is_finite() && *v >= 1.0).map(|v| v.round() as u64)
 }
-

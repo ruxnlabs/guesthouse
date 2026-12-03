@@ -35,8 +35,12 @@ impl<W: Work> Service<W> {
                         Guest::Linux => System::Linux,
                     },
                     desktop: record.desktop.map(|desktop| match desktop {
-                        guesthouse_host_windows::machine::Desktop::Gnome => guesthouse_control::Desktop::Gnome,
-                        guesthouse_host_windows::machine::Desktop::Plasma => guesthouse_control::Desktop::Plasma,
+                        guesthouse_host_windows::machine::Desktop::Gnome => {
+                            guesthouse_control::Desktop::Gnome
+                        }
+                        guesthouse_host_windows::machine::Desktop::Plasma => {
+                            guesthouse_control::Desktop::Plasma
+                        }
                     }),
                     state: entry.state,
                     set_up: record.installed,

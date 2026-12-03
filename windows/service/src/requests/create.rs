@@ -44,7 +44,9 @@ impl<W: Work> Service<W> {
         }
         // A desktop's packages come from Ubuntu's archive as it installs.
         if machine.desktop.is_some() && !machine.network {
-            return Some("A machine with a desktop needs its network, which brings the desktop as it installs.".into());
+            return Some(
+                "A machine with a desktop needs its network, which brings the desktop as it installs.".into(),
+            );
         }
         for share in &machine.shares {
             if let Err(reason) = share_refusal(share, connection) {

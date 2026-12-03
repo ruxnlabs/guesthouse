@@ -117,7 +117,9 @@ pub fn new_page(main: &Main, context: &ViewContext<Main>) -> View {
         .on_selection_changed(context.callback(Message::Desktop));
     let desktop_row = row(
         "Desktop",
-        &["An Ubuntu or Fedora image's desktop, drawn by this PC's card and shown by Open screen. It comes from the distribution's own packages as the machine installs. A Windows image has its own."],
+        &[
+            "An Ubuntu or Fedora image's desktop, drawn by this PC's card and shown by Open screen. It comes from the distribution's own packages as the machine installs. A Windows image has its own.",
+        ],
         Some(desktop.into()),
     );
     let location = Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(8.0).children((
@@ -136,7 +138,8 @@ pub fn new_page(main: &Main, context: &ViewContext<Main>) -> View {
         "A folder on one of this PC's own drives. Its disks go in a folder of the machine's name there, and can be moved later.",
         location.into(),
     );
-    sections.push(titled("Machine", vec![name_row, image_row, location_row, user_row, edition_row, desktop_row]));
+    sections
+        .push(titled("Machine", vec![name_row, image_row, location_row, user_row, edition_row, desktop_row]));
 
     let number = |name: &str, value: Option<f64>, step: f64, changed: Callback<Option<f64>>| -> View {
         number_box(name, value, step, !busy, changed).into()
