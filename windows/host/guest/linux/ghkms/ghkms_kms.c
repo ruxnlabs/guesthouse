@@ -203,10 +203,6 @@ int ghkms_kms_init(struct ghkms_device *gh)
 	if (ret)
 		return ret;
 	drm_plane_helper_add(&gh->cursor, &ghkms_plane_helpers);
-	/* The host draws the cursor itself, where the person's pointer is, so it needs the hotspot. */
-	ret = drm_plane_create_hotspot_properties(&gh->cursor);
-	if (ret)
-		return ret;
 
 	ret = drm_crtc_init_with_planes(drm, &gh->crtc, &gh->primary, &gh->cursor,
 					&ghkms_crtc_funcs, NULL);

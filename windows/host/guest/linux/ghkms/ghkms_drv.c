@@ -36,8 +36,10 @@ static const struct drm_ioctl_desc ghkms_ioctls[] = {
 DEFINE_DRM_GEM_FOPS(ghkms_fops);
 
 static const struct drm_driver ghkms_driver = {
-	/* CURSOR_HOTSPOT: as virtio-gpu and vmwgfx, a compositor that knows sets the hotspot; one
-	 * that doesn't is given no cursor plane and draws the cursor into its frames. */
+	/* CURSOR_HOTSPOT: the host draws the cursor where the person's pointer is, so it needs the
+	 * hotspot. As virtio-gpu and vmwgfx: DRM gives the cursor plane hotspot properties, a
+	 * compositor that knows sets them, and one that doesn't gets no cursor plane and draws the
+	 * cursor into its frames. */
 	.driver_features = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM | DRIVER_RENDER |
 			   DRIVER_CURSOR_HOTSPOT,
 	.fops = &ghkms_fops,
