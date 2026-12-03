@@ -76,6 +76,12 @@ class AllowList(unittest.TestCase):
         for control in ("0x801b01", "0x20808165", "0x2080a028", "0x2080016d"):
             self.assertIn(("ctrl", control), self.entries())
 
+    def test_cuda_can_take_vulkan_memory_in(self):
+        # A streaming host that captures with Vulkan and encodes through CUDA stops without the first, and sends no
+        # frame without the second.
+        for control in ("0x3d0c", "0x410110"):
+            self.assertIn(("ctrl", control), self.entries())
+
     def test_its_other_neighbour_stays_refused(self):
         # NVENC asks it on the 30 series too, and runs without it.
         self.assertFalse([entry for entry in self.entries() if entry[1] == "0x20808164"])
