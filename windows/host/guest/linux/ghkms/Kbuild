@@ -1,0 +1,4 @@
+# ghkms out of the kernel's tree, built at boot like dxgkrnl.
+obj-m := ghkms.o
+ghkms-y := ghkms_drv.o ghkms_gem.o ghkms_kms.o ghkms_present.o
+ccflags-y := -I$(src) -I$(srctree)/include/uapi/drm
