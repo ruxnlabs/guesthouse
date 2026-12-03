@@ -1,0 +1,18 @@
+[package]
+name = "guesthouse-share-core"
+description = "WebDAV shared folder server and shared constants used by hosts that serve a folder to a guest over HTTP on stdin/stdout."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+guesthouse-basics.workspace = true
+jiff = { version = "1", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "net"] }
+
+[lints]
+workspace = true

@@ -1011,6 +1011,7 @@ dependencies = [
  "guesthouse-sensors",
  "guesthouse-serial-words-core",
  "guesthouse-settings-core",
+ "guesthouse-share-core",
  "guesthouse-snapshot-core",
  "guesthouse-start-checks-core",
  "guesthouse-state-core",
@@ -1470,6 +1471,15 @@ dependencies = [
 [[package]]
 name = "guesthouse-settings-core"
 version = "0.15.0"
+
+[[package]]
+name = "guesthouse-share-core"
+version = "0.14.1"
+dependencies = [
+ "guesthouse-basics",
+ "jiff",
+ "rustix",
+]
 
 [[package]]
 name = "guesthouse-snapshot-core"

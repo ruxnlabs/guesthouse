@@ -1,12 +1,64 @@
-use super::*;
-use crate::testing::Scratch;
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+use crate::inside;
+use crate::{Access, Share, limit_quiet};
 use std::fs;
-use std::io::Cursor;
+use std::io::{self, Cursor};
 use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 type Fields<'a> = &'a [(&'a str, &'a str)];
 
 const KEY: &str = "k3y";
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct Scratch {
+    root: PathBuf,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("gh-share-test-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        Self { root }
+    }
+
+    fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+
+    fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let p = self.path(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&p, content).unwrap();
+        p
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn sorted_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
 
 /// One request, as the guest would send it, under the share's key.
 fn request(method: &str, path: &str, fields: Fields, body: &[u8]) -> Vec<u8> {
@@ -61,7 +113,7 @@ fn get(path: &str) -> Vec<u8> {
 }
 
 /// A shared folder, with links out of it and one inside it.
-fn shared(scratch: &Scratch) -> std::path::PathBuf {
+fn shared(scratch: &Scratch) -> PathBuf {
     let root = scratch.path("shared");
     fs::create_dir_all(root.join("sub")).unwrap();
     fs::write(root.join("hello.txt"), "hi").unwrap();
@@ -115,7 +167,7 @@ fn nothing_outside_the_folder_can_be_changed() {
         request("COPY", "/hello.txt", &[("Destination", "http://x/leak/copied")], b""),
     ];
     assert_eq!(codes(&root, &requests), [403; 8]);
-    let names = crate::machine::sorted_names(&root);
+    let names = sorted_names(&root);
     assert_eq!(names, ["hello.txt", "inside.txt", "leak", "leak.txt", "sub"]);
     assert_eq!(fs::read_to_string(scratch.path("secret.txt")).unwrap(), "secret");
 }
@@ -291,7 +343,7 @@ fn only_regular_files_are_opened() {
     let scratch = Scratch::new();
     let root = shared(&scratch);
     let fifo = root.join("pipe");
-    rustix::fs::mknodat(rustix::fs::CWD, &fifo, rustix::fs::FileType::Fifo, 0o600.into(), 0).unwrap();
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
     let requests = vec![
         request("PUT", "/pipe", &[], b"x"),
         request("COPY", "/pipe", &[("Destination", "http://x/copied")], b""),
@@ -368,7 +420,7 @@ fn nothing_is_served_without_the_key() {
         request("COPY", "/hello.txt", &[("Destination", "http://y/elsewhere/copied.txt")], b""),
     ];
     assert_eq!(codes(&root, &requests), [404, 404, 404, 404, 404, 404, 404, 403, 403]);
-    let names = crate::machine::sorted_names(&root);
+    let names = sorted_names(&root);
     assert_eq!(names, ["hello.txt", "inside.txt", "leak", "leak.txt", "sub"]);
     assert_eq!(fs::read_to_string(root.join("hello.txt")).unwrap(), "hi");
     let replies = dav(&root, &[unkeyed("PROPFIND", "/", &[("Depth", "1")], b"")]);
@@ -410,7 +462,7 @@ fn a_read_only_share_refuses_every_change() {
     let answered: Vec<u16> =
         dav_as(&root, Access::ReadOnly, &requests).into_iter().map(|reply| reply.0).collect();
     assert_eq!(answered, [403, 403, 403, 403, 403, 403, 403, 200, 200, 207]);
-    let names = crate::machine::sorted_names(&root);
+    let names = sorted_names(&root);
     assert_eq!(names, ["hello.txt", "inside.txt", "leak", "leak.txt", "sub"]);
     assert_eq!(fs::read_to_string(root.join("hello.txt")).unwrap(), "hi");
 }

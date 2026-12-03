@@ -1,7 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! The XML a WebDAV client expects.
 
-use crate::share::anchored::Info;
-use crate::share::inside::quote;
+use crate::anchored::Info;
+use crate::inside::quote;
 use jiff::Timestamp;
 
 /// File times Windows sets, and is told it has, which it needs to finish a copy.

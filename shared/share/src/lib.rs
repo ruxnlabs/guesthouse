@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Shared folder constants and the WebDAV server used by hosts that serve a folder to a guest
+//! over HTTP on stdin/stdout.
+
+use std::time::Duration;
+
+#[cfg(unix)]
+mod anchored;
+#[cfg(unix)]
+mod http;
+#[cfg(unix)]
+mod inside;
+#[cfg(unix)]
+mod listing;
+#[cfg(unix)]
+mod server;
+
+#[cfg(unix)]
+pub use server::{Share, limit_quiet, run_stdio};
+
+#[cfg(all(test, unix))]
+mod tests;
+
+/// The user-network guest-forward address where the WebDAV share is exposed to the guest.
+pub const SHARE_ADDRESS: &str = "10.0.2.4";
+
+/// File inside a machine's folder holding its persistent random WebDAV share key.
+pub const SHARE_KEY_FILE: &str = "share.key";
+
+/// Binary name of the stdin/stdout WebDAV share helper.
+pub const SHARE_PROGRAM: &str = "guesthouse-share";
+
+/// How long a connection may say nothing before its program ends. The guest's client opens a new
+/// one when it wants the share again.
+pub const MOST_QUIET: Duration = Duration::from_secs(60);
+
+/// Where the guest finds the machine's WebDAV shared folder.
+pub fn share_address(key: &str) -> String {
+    format!("http://{SHARE_ADDRESS}/{key}/")
+}
+
+/// Whether a share may be changed by the guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    ReadWrite,
+    ReadOnly,
+}
+
+impl Access {
+    /// The words the app and the share's program pass it in.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::ReadWrite => "read-write",
+            Self::ReadOnly => "read-only",
+        }
+    }
+
+    pub fn from_word(word: &str) -> Option<Self> {
+        [Self::ReadWrite, Self::ReadOnly].into_iter().find(|access| access.word() == word)
+    }
+}

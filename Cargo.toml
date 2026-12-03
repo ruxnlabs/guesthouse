@@ -64,6 +64,7 @@ default-members = [
     "linux/sensors",
     "shared/serial-words",
     "shared/settings",
+    "shared/share",
     "shared/snapshot",
     "shared/start-checks",
     "guest/share",
@@ -121,6 +122,7 @@ guesthouse-catalog-core = { path = "shared/catalog" }
 guesthouse-download-core = { path = "shared/download" }
 guesthouse-install-steps-core = { path = "shared/install-steps" }
 guesthouse-serial-words-core = { path = "shared/serial-words" }
+guesthouse-share-core = { path = "shared/share" }
 guesthouse-idle-core = { path = "shared/idle" }
 guesthouse-guest-names-core = { path = "shared/guest-names" }
 guesthouse-recipes-core = { path = "shared/recipes" }

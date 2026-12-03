@@ -79,6 +79,8 @@ guesthouse-recipes-core.workspace = true
 guesthouse-window-cells-core.workspace = true
 # What a guest says on its serial port and how it is read, as each host has them.
 guesthouse-serial-words-core.workspace = true
+# WebDAV shared folder server and constants, shared with the Mac host.
+guesthouse-share-core.workspace = true
 # The checks of a machine's settings that take plain values, as each host has them.
 guesthouse-settings-core.workspace = true
 # The snapshot names, tags and the file beside each, as each host has them.

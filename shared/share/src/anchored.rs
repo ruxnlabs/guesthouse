@@ -1,9 +1,14 @@
-//! Everything the share does to the file system, from a handle on its root. Each path is walked by the
-//! kernel inside that root, so what a path means can't change between a check and the use of it.
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Everything the share does to the file system, from a handle on its root. Each path is stayed
+//! strictly inside that root so links or `..` segments cannot escape it.
+
+#[cfg_attr(target_os = "linux", path = "anchored/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "anchored/macos.rs")]
+mod platform;
 
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType, Mode, OFlags, ResolveFlags, fstat, mkdirat, openat, openat2, readlinkat,
-    renameat, statat, symlinkat, unlinkat,
+    AtFlags, Dir, FileType, Mode, OFlags, fstat, mkdirat, openat, readlinkat, renameat, statat, symlinkat,
+    unlinkat,
 };
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -12,13 +17,12 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-const IN_ROOT: ResolveFlags = ResolveFlags::IN_ROOT.union(ResolveFlags::NO_MAGICLINKS);
-const NEW_FILE: Mode = Mode::from_raw_mode(0o666);
-const NEW_FOLDER: Mode = Mode::from_raw_mode(0o777);
-const THIS_FOLDER: &str = ".";
-/// A walk inside the root comes back with "try again" if anything on the PC was renamed while it ran.
-/// That passes at once, so this only stops a rename storm holding a request for ever.
-const MOST_WALKS: u32 = 64;
+pub(super) const NEW_FILE: Mode = Mode::from_raw_mode(0o666);
+pub(super) const NEW_FOLDER: Mode = Mode::from_raw_mode(0o777);
+pub(super) const THIS_FOLDER: &str = ".";
+pub(super) const FILE_OPEN: OFlags = OFlags::NONBLOCK.union(OFlags::NOCTTY);
+/// Past this many folders up from a copy's target the root still wasn't met, which can't be right.
+pub(super) const MOST_DEPTH: u32 = 4096;
 
 /// What a listing or a reply needs to know about an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,23 +35,7 @@ pub struct Info {
 }
 
 pub struct Root {
-    handle: OwnedFd,
-}
-
-/// `path` with an empty one as this folder, which is how the root is written.
-fn named(path: &Path) -> &Path {
-    if path.as_os_str().is_empty() { Path::new(THIS_FOLDER) } else { path }
-}
-
-/// Walks again if the kernel couldn't be sure of the walk.
-fn walk<T>(mut attempt: impl FnMut() -> rustix::io::Result<T>) -> rustix::io::Result<T> {
-    for _ in 1..MOST_WALKS {
-        match attempt() {
-            Err(rustix::io::Errno::AGAIN) => {}
-            other => return other,
-        }
-    }
-    attempt()
+    pub(super) handle: OwnedFd,
 }
 
 fn is_dots(name: &OsStr) -> bool {
@@ -87,14 +75,12 @@ fn remove_at(parent: &OwnedFd, name: &OsStr) -> io::Result<()> {
 /// Only a regular file is read or written: a pipe or a device the PC put in the folder would hold the
 /// connection, or be written to. `NONBLOCK` makes the open of one return at once, and its kind is
 /// checked on the open handle.
-fn plain_file(file: OwnedFd) -> io::Result<File> {
+pub(super) fn plain_file(file: OwnedFd) -> io::Result<File> {
     if FileType::from_raw_mode(fstat(&file)?.st_mode) != FileType::RegularFile {
         return Err(ErrorKind::PermissionDenied.into());
     }
     Ok(File::from(file))
 }
-
-const FILE_OPEN: OFlags = OFlags::NONBLOCK.union(OFlags::NOCTTY);
 
 /// Keeps links as links: following one could lead out of the share.
 fn copy_at(from: &OwnedFd, name: &OsStr, to: &OwnedFd, new_name: &OsStr) -> io::Result<()> {
@@ -156,41 +142,27 @@ fn links_at(
     Ok(())
 }
 
-fn same_entry(one: &rustix::fs::Stat, other: &rustix::fs::Stat) -> bool {
+pub(super) fn same_entry(one: &rustix::fs::Stat, other: &rustix::fs::Stat) -> bool {
     one.st_dev == other.st_dev && one.st_ino == other.st_ino
 }
 
-/// Past this many folders up from a copy's target the root still wasn't met, which can't be right.
-const MOST_DEPTH: u32 = 4096;
+pub(super) fn info_from_stat(found: rustix::fs::Stat) -> Info {
+    let kind = FileType::from_raw_mode(found.st_mode);
+    Info {
+        is_folder: kind == FileType::Directory,
+        is_file: kind == FileType::RegularFile,
+        size: found.st_size as u64,
+        modified: found.st_mtime,
+        changed: found.st_ctime,
+    }
+}
 
 impl Root {
-    pub fn new(folder: &Path) -> io::Result<Self> {
-        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        Ok(Self { handle: openat(CWD, folder, flags, Mode::empty())? })
-    }
-
-    fn open(&self, path: &Path, flags: OFlags, mode: Mode) -> io::Result<OwnedFd> {
-        Ok(walk(|| openat2(&self.handle, named(path), flags | OFlags::CLOEXEC, mode, IN_ROOT))?)
-    }
-
     /// The folder an entry is in, and its name there. The root has neither.
-    fn parent_of<'a>(&self, path: &'a Path) -> io::Result<(OwnedFd, &'a OsStr)> {
+    pub(super) fn parent_of<'a>(&self, path: &'a Path) -> io::Result<(OwnedFd, &'a OsStr)> {
         let name = path.file_name().ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
         let parent = path.parent().unwrap_or(Path::new(""));
         Ok((self.open(parent, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?, name))
-    }
-
-    /// What's at this path, following links. `None` if there's nothing.
-    pub fn info(&self, path: &Path) -> Option<Info> {
-        let found = fstat(self.open(path, OFlags::PATH, Mode::empty()).ok()?).ok()?;
-        let kind = FileType::from_raw_mode(found.st_mode);
-        Some(Info {
-            is_folder: kind == FileType::Directory,
-            is_file: kind == FileType::RegularFile,
-            size: found.st_size as u64,
-            modified: found.st_mtime,
-            changed: found.st_ctime,
-        })
     }
 
     pub fn read(&self, path: &Path) -> io::Result<File> {
@@ -239,67 +211,11 @@ impl Root {
         copy_at(&source, name, &target, new_name)
     }
 
-    /// Whether `folder` is `at` or one of the folders above it, up to the root.
-    fn lies_in(&self, folder: &rustix::fs::Stat, at: &OwnedFd) -> io::Result<bool> {
-        let root = fstat(&self.handle)?;
-        let mut here = fstat(at)?;
-        let mut handle: Option<OwnedFd> = None;
-        for _ in 0..MOST_DEPTH {
-            if same_entry(&here, folder) {
-                return Ok(true);
-            }
-            if same_entry(&here, &root) {
-                return Ok(false);
-            }
-            let up = openat(
-                handle.as_ref().map_or(at.as_fd(), AsFd::as_fd),
-                "..",
-                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?;
-            here = fstat(&up)?;
-            handle = Some(up);
-        }
-        Ok(true)
-    }
-
     /// Every link at or under `path`, not followed: where each is from `path`, and what it says.
     pub fn links(&self, path: &Path) -> io::Result<Vec<(PathBuf, PathBuf)>> {
         let (parent, name) = self.parent_of(path)?;
         let mut found = Vec::new();
         links_at(&parent, name, Path::new(""), &mut found)?;
         Ok(found)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rustix::io::Errno;
-
-    #[test]
-    fn a_walk_a_rename_got_in_the_way_of_goes_again() {
-        let mut left = 2;
-        let walked = walk(|| {
-            left -= 1;
-            if left >= 0 { Err(Errno::AGAIN) } else { Ok(7) }
-        });
-        assert_eq!(walked, Ok(7));
-    }
-
-    #[test]
-    fn a_walk_gives_up_in_the_end_and_other_errors_come_straight_back() {
-        let mut walks = 0;
-        let walked: rustix::io::Result<()> = walk(|| {
-            walks += 1;
-            Err(Errno::AGAIN)
-        });
-        assert_eq!((walked, walks), (Err(Errno::AGAIN), MOST_WALKS));
-        let mut walks = 0;
-        let walked: rustix::io::Result<()> = walk(|| {
-            walks += 1;
-            Err(Errno::NOENT)
-        });
-        assert_eq!((walked, walks), (Err(Errno::NOENT), 1));
     }
 }

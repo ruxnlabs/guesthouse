@@ -1,8 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Turning a URL into a path in the shared folder, and refusing any that leads out of it. Links count:
 //! a path is judged by where it really goes, even if what it points at doesn't exist yet. The file
 //! system is only ever touched through `anchored`, so this is a filter and not what keeps a path inside.
 
-use super::anchored::Root;
+use crate::anchored::Root;
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs;

@@ -1,6 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Just enough HTTP/1.1 for one client on a pipe.
 
-use crate::share::listing::http_date;
+use crate::listing::http_date;
 use guesthouse_basics::capped_line::read_capped_bytes;
 use jiff::Timestamp;
 use std::io::{self, BufRead, Read, Write, sink};
