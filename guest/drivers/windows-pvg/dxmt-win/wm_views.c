@@ -192,6 +192,14 @@ obj_handle_t MTLTexture_newTextureView(obj_handle_t texture, enum WMTPixelFormat
 	obj_handle_t h = 0;
 
 	CALLED();
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_texture_view(texture, format, texture_type, level_start,
+					     level_count, slice_start, slice_count, swizzle,
+					     out_gpu_resource_id);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	t = get(texture, K_TEXTURE);
 	// A shader-resource view of a depth texture (R24_UNORM_X8_TYPELESS,
@@ -258,7 +266,7 @@ static struct WMTTextureInfo *texture_info(obj_handle_t texture)
 {
 	struct object *t = get(texture, K_TEXTURE);
 
-	return t ? &t->u.texture.info : NULL;
+	return t ? (wm_kosm_on ? &t->u.kosm.tex_info : &t->u.texture.info) : NULL;
 }
 
 enum WMTPixelFormat MTLTexture_pixelFormat(obj_handle_t texture)
@@ -309,5 +317,10 @@ uint64_t MTLTexture_arrayLength(obj_handle_t texture)
 uint64_t MTLTexture_mipmapLevelCount(obj_handle_t texture)
 {
 	CALLED();
+	if (wm_kosm_on) {
+		struct object *t = get(texture, K_TEXTURE);
+
+		return t ? t->u.kosm.tex_levels : 0;
+	}
 	return texture_info(texture) ? 1 : 0;
 }

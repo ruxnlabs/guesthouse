@@ -15,6 +15,8 @@ obj_handle_t MTLDevice_newCommandQueue(obj_handle_t dev, uint64_t maxCommandBuff
 	CALLED();
 	(void)dev;
 	(void)maxCommandBufferCount;
+	if (wm_kosm_on)
+		return wm_kosm_new_queue();
 	EnterCriticalSection(&lock);
 	h = new_object(K_QUEUE);
 	LeaveCriticalSection(&lock);
@@ -27,6 +29,8 @@ obj_handle_t MTLCommandQueue_commandBuffer(obj_handle_t queue)
 	obj_handle_t h = 0;
 
 	CALLED();
+	if (wm_kosm_on)
+		return wm_kosm_new_command_buffer(queue);
 	(void)queue;
 	EnterCriticalSection(&lock);
 	cb = calloc(1, sizeof(*cb));
@@ -335,18 +339,24 @@ out:
 obj_handle_t MTLCommandBuffer_renderCommandEncoder(obj_handle_t cmdbuf, struct WMTRenderPassInfo *info)
 {
 	CALLED();
+	if (wm_kosm_on)
+		return wm_kosm_begin_render(cmdbuf, info);
 	return begin_encoder(cmdbuf, E_RENDER, info);
 }
 
 obj_handle_t MTLCommandBuffer_blitCommandEncoder(obj_handle_t cmdbuf)
 {
 	CALLED();
+	if (wm_kosm_on)
+		return wm_kosm_begin_blit(cmdbuf);
 	return begin_encoder(cmdbuf, E_BLIT, NULL);
 }
 
 obj_handle_t MTLCommandBuffer_computeCommandEncoder(obj_handle_t cmdbuf, bool concurrent)
 {
 	CALLED();
+	if (wm_kosm_on)
+		return wm_kosm_begin_compute(cmdbuf, concurrent);
 	(void)concurrent;
 	return begin_encoder(cmdbuf, E_COMPUTE, NULL);
 }
@@ -363,6 +373,10 @@ void MTLRenderCommandEncoder_encodeCommands(obj_handle_t encoder, const struct w
 	struct encoder *e;
 
 	CALLED();
+	if (wm_kosm_on) {
+		wm_kosm_encode_render(encoder, cmd_head);
+		return;
+	}
 	EnterCriticalSection(&lock);
 	e = encoder_of(encoder);
 	if (e && e->kind == E_RENDER)
@@ -381,6 +395,10 @@ void MTLBlitCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmt
 	struct command_buffer *cb;
 
 	CALLED();
+	if (wm_kosm_on) {
+		wm_kosm_encode_blit(encoder, cmd_head);
+		return;
+	}
 	EnterCriticalSection(&lock);
 	e = encoder_of(encoder);
 	if (e && e->kind == E_BLIT) {
@@ -407,6 +425,10 @@ void MTLComputeCommandEncoder_encodeCommands(obj_handle_t encoder, const struct 
 	struct encoder *e;
 
 	CALLED();
+	if (wm_kosm_on) {
+		wm_kosm_encode_compute(encoder, cmd_head);
+		return;
+	}
 	EnterCriticalSection(&lock);
 	e = encoder_of(encoder);
 	if (e && e->kind == E_COMPUTE)
@@ -420,6 +442,10 @@ void MTLCommandEncoder_endEncoding(obj_handle_t encoder)
 	struct command_buffer *cb;
 
 	CALLED();
+	if (wm_kosm_on) {
+		wm_kosm_end_encoding(encoder);
+		return;
+	}
 	EnterCriticalSection(&lock);
 	e = encoder_of(encoder);
 	if (!e)
@@ -454,6 +480,10 @@ void MTLCommandBuffer_encodeSignalEvent(obj_handle_t cmdbuf, obj_handle_t event,
 	struct command_buffer *cb;
 
 	CALLED();
+	if (wm_kosm_on) {
+		wm_kosm_cb_signal_event(cmdbuf, event, value);
+		return;
+	}
 	EnterCriticalSection(&lock);
 	c = get(cmdbuf, K_COMMAND_BUFFER);
 	if (c) {
@@ -472,6 +502,10 @@ void MTLCommandBuffer_encodeSignalEvent(obj_handle_t cmdbuf, obj_handle_t event,
 void MTLCommandBuffer_encodeWaitForEvent(obj_handle_t cmdbuf, obj_handle_t event, uint64_t value)
 {
 	CALLED();
+	if (wm_kosm_on) {
+		wm_kosm_cb_wait_event(cmdbuf, event, value);
+		return;
+	}
 	(void)cmdbuf;
 	if (MTLSharedEvent_signaledValue(event) < value)
 		pvg_log("a command buffer waits for an event value not reached (%llu); work is done in "
@@ -707,6 +741,10 @@ void MTLCommandBuffer_commit(obj_handle_t cmdbuf)
 	uint64_t stamp = 0;
 
 	CALLED();
+	if (wm_kosm_on) {
+		wm_kosm_cb_commit(cmdbuf);
+		return;
+	}
 	EnterCriticalSection(&lock);
 	c = get(cmdbuf, K_COMMAND_BUFFER);
 	if (!c)
@@ -797,6 +835,10 @@ void MTLCommandBuffer_waitUntilCompleted(obj_handle_t cmdbuf)
 	struct object *c;
 
 	CALLED();
+	if (wm_kosm_on) {
+		wm_kosm_cb_wait(cmdbuf);
+		return;
+	}
 	EnterCriticalSection(&lock);
 	for (;;) {
 		c = get(cmdbuf, K_COMMAND_BUFFER);
@@ -813,6 +855,8 @@ enum WMTCommandBufferStatus MTLCommandBuffer_status(obj_handle_t cmdbuf)
 	enum WMTCommandBufferStatus status = WMTCommandBufferStatusError;
 
 	CALLED();
+	if (wm_kosm_on)
+		return wm_kosm_cb_status(cmdbuf);
 	EnterCriticalSection(&lock);
 	c = get(cmdbuf, K_COMMAND_BUFFER);
 	if (c)
@@ -826,6 +870,8 @@ obj_handle_t MTLCommandBuffer_error(obj_handle_t cmdbuf)
 	obj_handle_t h = 0;
 
 	CALLED();
+	if (wm_kosm_on)
+		return wm_kosm_cb_error(cmdbuf);
 	if (MTLCommandBuffer_status(cmdbuf) == WMTCommandBufferStatusError) {
 		EnterCriticalSection(&lock);
 		h = new_string("the command buffer was not submitted, or the device refused it");

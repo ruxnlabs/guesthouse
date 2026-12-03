@@ -53,6 +53,7 @@ bool wm_log_in_kernel(void);
 // resource id (0 if none could be had) and that id.
 struct WMTTextureInfo;
 bool wm_surface_wanted(const struct WMTTextureInfo *info);
+bool wm_surface_pvg_acquire(const struct WMTTextureInfo *info, ULONG *handle_out, ULONG64 *token_out);
 uint32_t wm_surface_texture(const struct WMTTextureInfo *info, uint32_t *view, uint64_t *resource_id,
 			    ULONG *handle);
 void wm_surface_release(ULONG handle);

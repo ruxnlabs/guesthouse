@@ -16,6 +16,12 @@ obj_handle_t MTLDevice_newBuffer(obj_handle_t dev, struct WMTBufferInfo *info)
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_buffer(info, false);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	if (info->memory.ptr) {
 		// The memory the GPU reads has to be a buffer object's: a
 		// program's own pages cannot be handed to the device.
@@ -56,6 +62,12 @@ void MTLBuffer_didModifyRange(obj_handle_t buffer, uint64_t start, uint64_t leng
 	CALLED();
 	(void)start;
 	(void)length;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		wm_kosm_buffer_did_modify(buffer);
+		LeaveCriticalSection(&lock);
+		return;
+	}
 	// Shared memory: nothing to send. The buffer is no longer fresh.
 	b = get(buffer, K_BUFFER);
 	if (b && InterlockedExchange(&b->u.buffer.fresh, 0) == 1)
@@ -68,6 +80,12 @@ void MTLBuffer_updateContents(obj_handle_t buffer, uint64_t offset, struct WMTCo
 	struct object *b;
 
 	CALLED();
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		wm_kosm_buffer_update_contents(buffer, offset, data, length);
+		LeaveCriticalSection(&lock);
+		return;
+	}
 	b = get(buffer, K_BUFFER);
 	if (!b || offset + length > b->u.buffer.memory.length) {
 		pvg_log("FAILED: updateContents out of range");
@@ -348,6 +366,12 @@ obj_handle_t MTLDevice_newTexture(obj_handle_t dev, struct WMTTextureInfo *info)
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_texture(info);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	if (!wm_device_texture(info, &texture))
 		return 0;
 	EnterCriticalSection(&lock);
@@ -439,6 +463,12 @@ obj_handle_t MTLBuffer_newTexture(obj_handle_t buffer, struct WMTTextureInfo *in
 	size_t length;
 
 	CALLED();
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_buffer_new_texture(buffer, info, offset, bytes_per_row);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	b = get(buffer, K_BUFFER);
 	// The device takes a texture over a buffer only from a start that is a
@@ -598,6 +628,13 @@ void MTLTexture_replaceRegion(obj_handle_t texture, struct WMTOrigin origin, str
 			      uint64_t bytes_per_image)
 {
 	CALLED();
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		wm_kosm_texture_cpu_copy(texture, origin, size, level, slice, data, bytes_per_row,
+					 bytes_per_image, true);
+		LeaveCriticalSection(&lock);
+		return;
+	}
 	copy_texture_cpu(texture, origin, size, level, slice, data, bytes_per_row, bytes_per_image, true);
 }
 
@@ -606,5 +643,12 @@ void MTLTexture_getBytes(obj_handle_t texture, struct WMTOrigin origin, struct W
 			 uint64_t bytes_per_image)
 {
 	CALLED();
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		wm_kosm_texture_cpu_copy(texture, origin, size, level, slice, data, bytes_per_row,
+					 bytes_per_image, false);
+		LeaveCriticalSection(&lock);
+		return;
+	}
 	copy_texture_cpu(texture, origin, size, level, slice, data, bytes_per_row, bytes_per_image, false);
 }

@@ -18,6 +18,12 @@ obj_handle_t MTLDevice_newSamplerState(obj_handle_t dev, struct WMTSamplerInfo *
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_sampler(info);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	pvg_wire_sampler_init(&s);
 	s.min_filter = info->min_filter;
@@ -75,6 +81,12 @@ obj_handle_t MTLDevice_newDepthStencilState(obj_handle_t dev, const struct WMTDe
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_depth_stencil(info);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	pvg_wire_depth_stencil_init(&s);
 	s.compare = info->depth_compare_function;
@@ -134,6 +146,12 @@ obj_handle_t MTLDevice_newLibrary(obj_handle_t dev, obj_handle_t data, obj_handl
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_library(data, err_out);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	d = get(data, K_DATA);
 	if (!d) {
@@ -169,6 +187,12 @@ obj_handle_t MTLLibrary_newFunction(obj_handle_t library, const char *name)
 	bool ok = false;
 
 	CALLED();
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_function(library, name);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	l = get(library, K_LIBRARY);
 	if (!l) {
@@ -250,6 +274,12 @@ obj_handle_t MTLDevice_newComputePipelineState(obj_handle_t dev, const struct WM
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_compute_pipeline(info, err_out);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	f = get(info->compute_function, K_FUNCTION);
 	if (f && f->u.function.placeholder) {
@@ -299,6 +329,12 @@ obj_handle_t MTLDevice_newRenderPipelineState(obj_handle_t dev, const struct WMT
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_render_pipeline(info, err_out);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	vertex = get(info->vertex_function, K_FUNCTION);
 	fragment = info->fragment_function ? get(info->fragment_function, K_FUNCTION) : NULL;
@@ -407,6 +443,12 @@ obj_handle_t MTLDevice_newSharedEvent(obj_handle_t dev)
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_shared_event();
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	h = new_object(K_EVENT);
 	LeaveCriticalSection(&lock);
@@ -419,6 +461,12 @@ uint64_t MTLSharedEvent_signaledValue(obj_handle_t event)
 	uint64_t v;
 
 	CALLED();
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		v = wm_kosm_shared_event_value(event);
+		LeaveCriticalSection(&lock);
+		return v;
+	}
 	EnterCriticalSection(&lock);
 	e = get(event, K_EVENT);
 	v = e ? e->u.event.value : 0;
@@ -429,6 +477,12 @@ uint64_t MTLSharedEvent_signaledValue(obj_handle_t event)
 void MTLSharedEvent_signalValue(obj_handle_t event, uint64_t value)
 {
 	CALLED();
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		wm_kosm_shared_event_signal(event, value);
+		LeaveCriticalSection(&lock);
+		return;
+	}
 	EnterCriticalSection(&lock);
 	set_event_value(event, value);
 	LeaveCriticalSection(&lock);
@@ -441,6 +495,22 @@ bool MTLSharedEvent_waitUntilSignaledValue(obj_handle_t event, uint64_t value, u
 	bool ok;
 
 	CALLED();
+	if (wm_kosm_on) {
+		uint32_t slot = 0;
+		uint64_t cur = 0;
+		bool valid;
+
+		EnterCriticalSection(&lock);
+		valid = wm_kosm_shared_event_lookup(event, &slot, &cur);
+		LeaveCriticalSection(&lock);
+		if (!valid)
+			return false;
+		if (cur >= value)
+			return true;
+		if (timeout == 0)
+			return false;
+		return wm_kosm_wait_event(slot, value, timeout);
+	}
 	EnterCriticalSection(&lock);
 	for (;;) {
 		e = get(event, K_EVENT);
@@ -483,6 +553,12 @@ void MTLSharedEvent_setWin32EventAtValue(obj_handle_t event, obj_handle_t listen
 
 	CALLED();
 	(void)listener;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		wm_kosm_shared_event_bind_win32(event, nt_event_handle, at_value);
+		LeaveCriticalSection(&lock);
+		return;
+	}
 	EnterCriticalSection(&lock);
 	e = get(event, K_EVENT);
 	if (!e) {
@@ -535,6 +611,12 @@ obj_handle_t MTLDevice_newFence(obj_handle_t dev)
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_fence();
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	h = new_object(K_FENCE);
 	LeaveCriticalSection(&lock);

@@ -292,6 +292,7 @@ bool wm_open_device(void)
 	if (!pvg_kmt_open(log_line))
 		return false;
 	opened = true;
+	wm_kosm_try_open();
 	if (GetEnvironmentVariableA("RUXN_ASYNC_SUBMIT", async_env, sizeof(async_env)) &&
 	    !strcmp(async_env, "0"))
 		allow_async = false;
@@ -438,6 +439,8 @@ uint64_t MTLDevice_recommendedMaxWorkingSetSize(obj_handle_t dev)
 {
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on)
+		return wm_kosm_working_set();
 	return wm_task_bytes ? wm_task_bytes : (4ull << 30);
 }
 
@@ -445,6 +448,8 @@ uint64_t MTLDevice_currentAllocatedSize(obj_handle_t dev)
 {
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on)
+		return wm_kosm_allocated_bytes();
 	return wm_allocated_bytes();
 }
 

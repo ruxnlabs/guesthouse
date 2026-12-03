@@ -216,6 +216,24 @@ void wm_destroy_object(obj_handle_t h)
 	struct object *o = &objects[h];
 	unsigned i;
 
+	if (wm_kosm_on &&
+	    (o->kind == K_COMMAND_BUFFER || o->kind == K_ENCODER ||
+	     ((o->kind == K_BUFFER || o->kind == K_TEXTURE || o->kind == K_HEAP ||
+	       o->kind == K_SAMPLER || o->kind == K_DEPTH_STENCIL ||
+	       o->kind == K_LIBRARY || o->kind == K_FUNCTION ||
+	       o->kind == K_COMPUTE_PIPELINE || o->kind == K_RENDER_PIPELINE ||
+	       o->kind == K_EVENT || o->kind == K_FENCE) &&
+	      o->u.kosm.subkind != WK_NONE))) {
+		obj_handle_t over = wm_kosm_destroy_object(h);
+
+		if (over)
+			release_locked(over);
+		o->kind = K_FREE;
+		free_handles[free_handle_count++] = h;
+		objects_destroyed++;
+		return;
+	}
+
 	switch (o->kind) {
 	case K_COMMAND_BUFFER:
 		wm_let_go(o->u.command_buffer);

@@ -61,6 +61,12 @@ obj_handle_t MTLDevice_newResidencySet(obj_handle_t dev, uint64_t init_capacity,
 	(void)dev;
 	if (err_out)
 		*err_out = 0;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = new_object(K_RESIDENCY_SET);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	h = new_object(K_RESIDENCY_SET);
 	if (h && init_capacity) {
@@ -90,7 +96,7 @@ void MTLResidencySet_addAllocations(obj_handle_t residency_set, const obj_handle
 	uint64_t i;
 
 	CALLED();
-	if (!allocations || !count)
+	if (wm_kosm_on || !allocations || !count)
 		return;
 	EnterCriticalSection(&lock);
 	r = get(residency_set, K_RESIDENCY_SET);
@@ -108,7 +114,7 @@ void MTLResidencySet_removeAllocations(obj_handle_t residency_set, const obj_han
 	uint64_t i;
 
 	CALLED();
-	if (!allocations || !count)
+	if (wm_kosm_on || !allocations || !count)
 		return;
 	EnterCriticalSection(&lock);
 	r = get(residency_set, K_RESIDENCY_SET);
@@ -125,6 +131,8 @@ void MTLResidencySet_removeAllAllocations(obj_handle_t residency_set)
 	struct object *r;
 
 	CALLED();
+	if (wm_kosm_on)
+		return;
 	EnterCriticalSection(&lock);
 	r = get(residency_set, K_RESIDENCY_SET);
 	if (r) {
@@ -139,6 +147,8 @@ void MTLResidencySet_commit(obj_handle_t residency_set)
 	struct object *r;
 
 	CALLED();
+	if (wm_kosm_on)
+		return;
 	EnterCriticalSection(&lock);
 	r = get(residency_set, K_RESIDENCY_SET);
 	if (r)
@@ -153,6 +163,8 @@ void MTLCommandQueue_addResidencySet(obj_handle_t queue, obj_handle_t residency_
 	obj_handle_t *more;
 
 	CALLED();
+	if (wm_kosm_on)
+		return;
 	EnterCriticalSection(&lock);
 	q = get(queue, K_QUEUE);
 	r = get(residency_set, K_RESIDENCY_SET);

@@ -23,5 +23,7 @@ bool pvg_kmt_control(DWORD code, const void *in, DWORD in_size, void *out, DWORD
 bool pvg_kmt_log(const char *text, unsigned length);
 // The driver's counters of tasks, surfaces, display and flips.
 bool pvg_kmt_info(struct ruxnwddm_escape_pvg_info *info);
+// Sends a Kosmodrom BAR 4 bypass escape (RUXNWDDM_ESCAPE_KOSM_*) on the device.
+bool pvg_kmt_kosm_escape(unsigned command, void *buf, unsigned size, LONG *status);
 
 #endif

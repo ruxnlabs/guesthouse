@@ -60,6 +60,8 @@ struct WMTSizeAndAlign MTLDevice_heapBufferSizeAndAlign(obj_handle_t dev, uint64
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on)
+		return wm_kosm_heap_buf_size_align(length, options);
 	(void)options;
 	aligned = align_up_u64(length ? length : 256, 256);
 	sa.size = aligned > 0xffffffffULL ? 0xffffffffu : (uint32_t)aligned;
@@ -76,6 +78,8 @@ struct WMTSizeAndAlign MTLDevice_heapTextureSizeAndAlign(obj_handle_t dev, struc
 
 	CALLED();
 	(void)dev;
+	if (wm_kosm_on)
+		return wm_kosm_heap_tex_size_align(info);
 	if (!info || !wm_device_texture(info, &texture))
 		return sa;
 	if (!wm_texture_describe(description, sizeof(description), 1, &texture, info->pixel_format, &bytes))
@@ -96,6 +100,12 @@ obj_handle_t MTLDevice_newHeap(obj_handle_t dev, const struct WMTHeapInfo *info)
 	(void)dev;
 	if (!info)
 		return 0;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_new_heap(info);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	size = info->size ? info->size : PAGE;
 	EnterCriticalSection(&lock);
 	if (allocate(size, WM_USE_HEAP, &m)) {
@@ -123,6 +133,12 @@ obj_handle_t MTLHeap_newBuffer(obj_handle_t heap_h, struct WMTBufferInfo *info, 
 	CALLED();
 	if (!info)
 		return 0;
+	if (wm_kosm_on) {
+		EnterCriticalSection(&lock);
+		h = wm_kosm_heap_new_buffer(heap_h, info, offset);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	EnterCriticalSection(&lock);
 	heap = get(heap_h, K_HEAP);
 	if (heap && offset + info->length <= heap->u.heap.memory.chunk->size - heap->u.heap.memory.offset) {
@@ -164,6 +180,14 @@ obj_handle_t MTLHeap_newTexture(obj_handle_t heap_h, struct WMTTextureInfo *info
 	bool split;
 
 	CALLED();
+	if (wm_kosm_on) {
+		if (!info)
+			return 0;
+		EnterCriticalSection(&lock);
+		h = wm_kosm_heap_new_texture(heap_h, info, offset);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	if (!info || !wm_device_texture(info, &texture))
 		return 0;
 	split = info->pixel_format == WMTPixelFormatDepth32Float_Stencil8;

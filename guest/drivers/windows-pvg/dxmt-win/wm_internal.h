@@ -26,6 +26,7 @@
 #include "translate.h"
 #include "winemetal_pvg.h"
 #include "pvg_kmt.h"
+#include "wm_kosm.h"
 
 
 
@@ -204,6 +205,9 @@ struct object {
 		struct { int which; } shader;   // 0 vertex, 1 pixel
 		struct command_buffer *command_buffer;
 		struct encoder *encoder;
+		struct wm_kosm_obj kosm;
+		struct wm_kosm_cb *kosm_cb;
+		struct wm_kosm_enc *kosm_enc;
 	} u;
 };
 

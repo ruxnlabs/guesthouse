@@ -222,3 +222,20 @@ bool pvg_kmt_info(struct ruxnwddm_escape_pvg_info *info)
 	fill_header(&info->header, RUXNWDDM_ESCAPE_PVG_INFO);
 	return adapter && send_escape(adapter, 0, info, sizeof(*info), NULL) && info->header.status == 0;
 }
+
+bool pvg_kmt_kosm_escape(unsigned command, void *buf, unsigned size, LONG *status)
+{
+	struct ruxnwddm_escape_header *hdr = buf;
+	NTSTATUS kmt_status = 0;
+	bool ok;
+
+	if (status)
+		*status = 0;
+	if (!device || !buf || size < sizeof(*hdr))
+		return false;
+	fill_header(hdr, command);
+	ok = send_escape(adapter, device, buf, size, &kmt_status);
+	if (status)
+		*status = ok ? (LONG)hdr->status : (LONG)kmt_status;
+	return ok && hdr->status == 0;
+}
