@@ -86,8 +86,8 @@ cp "$t/mesa-pkg/71-pvg-mesa.rules" "$m/usr/lib/udev/rules.d/"
 for s in postinst prerm; do cp "$t/mesa-pkg/$s" "$m/DEBIAN/$s"; chmod 755 "$m/DEBIAN/$s"; done
 # The Vulkan driver file in the loader's folders names route.c's library,
 # which sends each program to the device's driver or Kosmodrom's, as
-# /etc/guesthouse/graphics.conf says; /opt/pvg-mesa's own file names the
-# device's.
+# /etc/guesthouse/graphics.conf says (the Mac app's choice at boot,
+# guesthouse-graphics.service); /opt/pvg-mesa's own file names the device's.
 cc -O2 -Wall -Wextra -fPIC -shared -pthread -Wl,-soname,libvulkan_route.so \
 	-o "$m/usr/lib/pvg-mesa/libvulkan_route.so" "$t/mesa-pkg/route.c" -ldl
 sed 's|"library_path" *: *"[^"]*"|"library_path": "/usr/lib/pvg-mesa/libvulkan_route.so"|' \
@@ -96,6 +96,11 @@ sed 's|"library_path" *: *"[^"]*"|"library_path": "/usr/lib/pvg-mesa/libvulkan_r
 grep -q libvulkan_route "$m/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json" ||
 	{ echo "vm-debs: no library_path in pvg-mesa's Vulkan driver file"; exit 1; }
 cp "$t/mesa-pkg/graphics.conf" "$m/etc/guesthouse/graphics.conf"
+cp "$t/mesa-pkg/graphics-from-mac" "$m/usr/lib/pvg-mesa/"
+chmod 755 "$m/usr/lib/pvg-mesa/graphics-from-mac"
+mkdir -p "$m/usr/lib/systemd/system/multi-user.target.wants"
+cp "$t/mesa-pkg/guesthouse-graphics.service" "$m/usr/lib/systemd/system/"
+ln -s ../guesthouse-graphics.service "$m/usr/lib/systemd/system/multi-user.target.wants/"
 ln -s /opt/pvg-mesa/lib/gbm/dri_gbm.so "$m/usr/lib/aarch64-linux-gnu/gbm/pvg_gbm.so"
 cp "$t/mesa-pkg/mesa.env" "$m/etc/guesthouse/mesa.env"
 mkdir -p "$m/opt/pvg-mesa/share/drirc.d"

@@ -1,0 +1,13 @@
+# Guesthouse: the Mac app's choice of the way to the Mac's GPU (pvg or kosm)
+# as the default of /etc/guesthouse/graphics.conf, at every boot before
+# anyone signs in (graphics-from-mac). The package starts it through its own
+# link in multi-user.target.wants, so `systemctl is-enabled` says static;
+# `systemctl mask` stops it.
+[Unit]
+Description=Guesthouse: the Mac's choice of graphics way
+After=local-fs.target systemd-modules-load.service
+Before=systemd-user-sessions.service display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/pvg-mesa/graphics-from-mac

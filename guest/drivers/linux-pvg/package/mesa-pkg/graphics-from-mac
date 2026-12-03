@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# At boot, before anyone signs in: the Mac app's choice of the way to the
+# Mac's GPU for this machine, QEMU's fw_cfg entry opt/com.ruxn.guesthouse/graphics
+# ("pvg" or "kosm"), as the default line of /etc/guesthouse/graphics.conf.
+# The lines for single programs stay as they are. Without the entry (an app
+# that does not say) the file stays as it is.
+conf=/etc/guesthouse/graphics.conf
+raw=/sys/firmware/qemu_fw_cfg/by_name/opt/com.ruxn.guesthouse/graphics/raw
+[ -e "$raw" ] || modprobe qemu_fw_cfg 2>/dev/null || true
+[ -r "$raw" ] || exit 0
+want=$(tr -d ' \t\r\n' < "$raw")
+case $want in
+pvg | kosm) ;;
+*)
+	echo "graphics-from-mac: the Mac's graphics entry is '$want', neither pvg nor kosm" >&2
+	exit 0
+	;;
+esac
+mkdir -p /etc/guesthouse
+if grep -qE '^[[:space:]]*default[[:space:]]*=' "$conf" 2>/dev/null; then
+	sed -i -E "0,/^[[:space:]]*default[[:space:]]*=/s/^[[:space:]]*default[[:space:]]*=.*/default = $want/" "$conf"
+else
+	echo "default = $want" >> "$conf"
+fi
+echo "graphics-from-mac: default = $want"

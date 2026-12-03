@@ -19,7 +19,7 @@ Copyright: 2026 Guesthouse contributors
 License: MIT
 
 Files: usr/lib/pvg-mesa/* usr/lib/udev/rules.d/71-pvg-mesa.rules etc/guesthouse/mesa.env
- etc/guesthouse/graphics.conf
+ etc/guesthouse/graphics.conf usr/lib/systemd/system/guesthouse-graphics.service
  opt/pvg-mesa/share/glvnd/egl_vendor.d/10_pvg.json
 Copyright: 2026 Guesthouse contributors
 License: GPL-2.0-or-later
