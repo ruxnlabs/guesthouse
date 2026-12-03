@@ -41,9 +41,14 @@
 #    the Windows host's, from windows\version.txt, unless -Version says otherwise), with
 #    guesthouse-setup-VERSION.exe.sha256 beside it ("<hex>  <file>"): the two files to publish.
 # -Payload FOLDER packs that folder as the payload instead of steps 1 to 4 (it must have setup.ps1).
+# -DesktopFiles FOLDER adds guest\linux-desktop: a folder for each Linux release a guest may have a
+#    desktop on, named DISTRO-RELEASE (ubuntu-26.04, fedora-45), each with ghkms-mesa.tar.gz
+#    (Guesthouse's Mesa, built on that release) and guesthouse-presenter. Without it New machine
+#    says a desktop can't be had on that release yet. They're built in a guest of that release,
+#    not here (notes: the lab's linux-desktop-windows-host).
 # docs/windows-host.md says how to try the result.
 param([string]$Version = '', [string]$Out = '', [string]$App = '', [string]$Payload = '', [switch]$NoApp,
-      [string]$RemotemanFrom = '', [switch]$RemotemanUnpinned, [switch]$NoScreen)
+      [string]$RemotemanFrom = '', [switch]$RemotemanUnpinned, [switch]$NoScreen, [string]$DesktopFiles = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 if (-not $Out) { $Out = Join-Path $root 'target\installer' }
@@ -319,6 +324,16 @@ try {
         Copy-Item (Join-Path $release 'nvapi64.dll') (Join-Path $Payload 'guest')
         Copy-Item (Join-Path $release 'guesthouse-screen-helper.exe') (Join-Path $Payload 'guest')
         if ($shareExe) { Copy-Item $shareExe (Join-Path $Payload 'guest') }
+        if ($DesktopFiles) {
+            foreach ($release in Get-ChildItem -Directory $DesktopFiles) {
+                foreach ($file in 'ghkms-mesa.tar.gz', 'guesthouse-presenter') {
+                    if (-not (Test-Path (Join-Path $release.FullName $file))) { throw "$($release.FullName) has no $file" }
+                }
+                $to = Join-Path $Payload "guest\linux-desktop\$($release.Name)"
+                New-Item -ItemType Directory -Force $to | Out-Null
+                Copy-Item (Join-Path $release.FullName '*') $to
+            }
+        }
         Add-Winfsp $winfspPin $Payload
         if ($appFolder) { Copy-Item -Recurse $appFolder (Join-Path $Payload 'app') }
         if ($pin) {
