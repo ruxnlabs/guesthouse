@@ -18,7 +18,10 @@
  * files in its own folders. An x86-64 program under FEX draws through FEX's
  * Vulkan thunk with this system's loader in the same process, which runs as
  * /usr/bin/FEX (or FEXInterpreter); the program is then the one
- * FEX runs (argv[1] as binfmt_misc starts it).
+ * FEX runs (argv[1] as binfmt_misc starts it). A Steam game runs so in
+ * Steam's container (pressure-vessel), whose /etc is the runtime's; it shows
+ * this system's /etc at /run/interpreter-host/etc, where the file is read
+ * when /etc has none.
  *
  * Kosmodrom is taken only when it is up (the pvg function's sysfs file kosm
  * says "up") and its driver is installed and loads; otherwise the program
@@ -139,24 +142,28 @@ static char *trim(char *s)
  * programs. A NAME with a slash is a path (a shell pattern on the whole path),
  * one without a name (a pattern on the file's name). The first line that names
  * the program wins over the default; a line that cannot be read is passed over.
+ * In Steam's container the system's file is under /run/interpreter-host.
  */
 static enum route chosen_route(const char *path, char *why, size_t why_size)
 {
-	const char *env = secure_getenv("GUESTHOUSE_GRAPHICS");
+	static const char *const confs[] = { GRAPHICS_CONF,
+					     "/run/interpreter-host" GRAPHICS_CONF };
+	const char *env = secure_getenv("GUESTHOUSE_GRAPHICS"), *conf = NULL;
 	enum route def = ROUTE_PVG, own = ROUTE_NONE;
 	char line[1024];
 	int number = 0;
-	FILE *f;
+	FILE *f = NULL;
 
 	if (env && route_of(env) != ROUTE_NONE) {
 		snprintf(why, why_size, "GUESTHOUSE_GRAPHICS");
 		return route_of(env);
 	}
+	for (size_t i = 0; !f && i < sizeof(confs) / sizeof(*confs); i++)
+		f = fopen(conf = confs[i], "re");
 	snprintf(why, why_size, "no %s", GRAPHICS_CONF);
-	f = fopen(GRAPHICS_CONF, "re");
 	if (!f)
 		return def;
-	snprintf(why, why_size, "%s's default", GRAPHICS_CONF);
+	snprintf(why, why_size, "%s's default", conf);
 	while (fgets(line, sizeof(line), f)) {
 		char *hash = strchr(line, '#'), *eq, *key;
 		enum route r;
@@ -177,7 +184,7 @@ static enum route chosen_route(const char *path, char *why, size_t why_size)
 		} else if (own == ROUTE_NONE &&
 			   !fnmatch(key, strchr(key, '/') ? path : base_name(path), 0)) {
 			own = r;
-			snprintf(why, why_size, "%s line %d", GRAPHICS_CONF, number);
+			snprintf(why, why_size, "%s line %d", conf, number);
 		}
 	}
 	fclose(f);
