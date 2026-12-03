@@ -54,8 +54,6 @@ static void ghkms_note_plane(struct drm_atomic_state *state, struct drm_plane *p
 	shown->modifier = fb->modifier;
 	shown->x = new->crtc_x;
 	shown->y = new->crtc_y;
-	shown->hot_x = new->hotspot_x;
-	shown->hot_y = new->hotspot_y;
 }
 
 /* The flip event goes out at the next vblank, or now if the crtc has none to give. */
@@ -226,8 +224,6 @@ static int ghkms_tell_plane(struct drm_file *file, const struct ghkms_shown *sho
 	plane->modifier = shown->modifier;
 	plane->x = shown->x;
 	plane->y = shown->y;
-	plane->hot_x = shown->hot_x;
-	plane->hot_y = shown->hot_y;
 	return drm_gem_handle_create(file, shown->object, &plane->handle);
 }
 

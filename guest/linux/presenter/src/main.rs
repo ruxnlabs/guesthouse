@@ -6,6 +6,9 @@
 // The ring's rules have no ioctl in them, so they're built and tested everywhere.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod ring;
+// Nor has the hotspot's reckoning.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod hotspot;
 
 #[cfg(target_os = "linux")]
 mod dxg;

@@ -5,9 +5,11 @@
 
 use crate::dxg::Dxg;
 use crate::ghkms::{BUFFER_D3D12, BUFFER_MEMORY, Ghkms, Plane};
+use crate::hotspot::Hotspot;
 use crate::ring::{Ring, Shown, Step};
 use crate::uinput::Injector;
 use crate::vsock::Stream;
+use guesthouse_frames_core::input::Input;
 use guesthouse_frames_core::wire::{CursorImage, Handles, Packet, Reassembly};
 use guesthouse_frames_core::{
     Colour, CursorMove, CursorShape, Descriptor, Format, Frame, Message, Ring as RingMessage,
@@ -15,6 +17,7 @@ use guesthouse_frames_core::{
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::time::Instant;
 
 /// What is known of the screen as the host last heard it.
 struct Screen {
@@ -28,7 +31,8 @@ struct Screen {
     cursor_wanted: bool,
     /// The cursor last sent: its buffer and hotspot. A compositor swaps between a few cursor
     /// buffers, so a change of either is a new picture.
-    cursor_sent: Option<(u64, i32, i32)>,
+    cursor_sent: Option<(u64, (u32, u32))>,
+    hotspot: Hotspot,
     cursor_shapes: u32,
     cursor_at: Option<(i32, i32)>,
     /// The mode's size, which the pointer's position is in.
@@ -59,6 +63,7 @@ fn run(ghkms: &Ghkms, devices: &[Dxg], stream: &mut Stream, event: &OwnedFd) -> 
         blank: false,
         cursor_wanted: false,
         cursor_sent: None,
+        hotspot: Hotspot::default(),
         cursor_shapes: 0,
         cursor_at: None,
         size: (0, 0),
@@ -88,7 +93,8 @@ fn serve_screen(
             libc::pollfd { fd: stream.raw(), events: libc::POLLIN, revents: 0 },
         ];
         // SAFETY: two pollfds of our own.
-        if unsafe { libc::poll(watched.as_mut_ptr(), 2, 1000) } < 0 {
+        let timeout = screen.hotspot.wait(Instant::now()).map_or(1000, |left| left.as_millis() as i32 + 1);
+        if unsafe { libc::poll(watched.as_mut_ptr(), 2, timeout) } < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -110,6 +116,15 @@ fn serve_screen(
             // SAFETY: an eventfd's counter is eight bytes.
             unsafe { libc::read(event.as_raw_fd(), (&raw mut count).cast(), 8) };
             let packets = commit(ghkms, devices, screen)?;
+            for packet in packets {
+                stream.write_all(&packet.encode())?;
+            }
+        } else if screen.cursor_wanted && screen.cursor_at.is_some() {
+            // No commit, but the pointer may have settled: the cursor again, if its hotspot changed.
+            let scanout = ghkms.scanout()?;
+            let packets = cursor(ghkms, screen, &scanout.cursor);
+            ghkms.close(scanout.primary.handle);
+            ghkms.close(scanout.cursor.handle);
             for packet in packets {
                 stream.write_all(&packet.encode())?;
             }
@@ -135,6 +150,9 @@ fn from_host(ghkms: &Ghkms, screen: &mut Screen, packet: Packet) -> io::Result<(
             }
         }
         Packet::Input(input) => {
+            if let Input::MoveTo { x, y } = input {
+                screen.hotspot.pointer_moved((x, y), Instant::now());
+            }
             if let Some(injector) = &mut screen.input {
                 injector.take(input, screen.size);
             }
@@ -235,7 +253,12 @@ fn share(devices: &[Dxg], screen: &mut Screen, buffer_id: u64) -> io::Result<u64
 fn cursor(ghkms: &Ghkms, screen: &mut Screen, plane: &Plane) -> Vec<Packet> {
     let mut packets = Vec::new();
     let visible = plane.kind == BUFFER_MEMORY;
-    let sent = Some((plane.buffer_id, plane.hot_x, plane.hot_y));
+    let now = Instant::now();
+    if visible {
+        screen.hotspot.placed((plane.x, plane.y), (plane.width, plane.height), now);
+    }
+    let hot = screen.hotspot.now(now);
+    let sent = Some((plane.buffer_id, hot));
     if visible && sent != screen.cursor_sent {
         if let Some(pixels) = read_cursor(ghkms, plane) {
             screen.cursor_sent = sent;
@@ -247,8 +270,8 @@ fn cursor(ghkms: &Ghkms, screen: &mut Screen, plane: &Plane) -> Vec<Packet> {
                 width: plane.width,
                 height: plane.height,
                 pitch: plane.pitch,
-                hot_x: plane.hot_x.clamp(0, plane.width as i32) as u32,
-                hot_y: plane.hot_y.clamp(0, plane.height as i32) as u32,
+                hot_x: hot.0,
+                hot_y: hot.1,
                 size,
             };
             packets.push(Packet::Message(Message::CursorShape(hot)));
