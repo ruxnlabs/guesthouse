@@ -19,6 +19,7 @@ pub mod fetch;
 pub mod machine;
 pub mod password;
 pub mod plan;
+pub mod remote_access;
 pub mod runner;
 pub mod sparse;
 pub mod state;

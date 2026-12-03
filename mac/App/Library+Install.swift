@@ -45,19 +45,22 @@ extension Library {
 
     /// Starts an install and selects the machine it makes. Returns why it did not start.
     func startInstall(
-        guest: InstallGuest, name: String, file: String?, sizes: InstallSizes?, desktop: String? = nil
+        guest: InstallGuest, name: String, file: String?, sizes: InstallSizes?,
+        desktop: String? = nil, account: String? = nil, customPassword: String? = nil,
+        remoteDesktop: Bool = false, ssh: Bool = false
     ) async -> String? {
         let plan = startPlan(forInstall: ())
         // Made here and kept in the Keychain at once, under a token, because the machine's own id
         // is only known when the agent answers.
-        let password = GuestPassword.generate()
+        let password = customPassword.flatMap { $0.isEmpty ? nil : $0 } ?? GuestPassword.generate()
         let token = "new-" + UUID().uuidString
         guard PasswordKeychain.save(password, for: token, label: name) else {
             return String(localized: "The password for the new machine could not be kept in the Keychain.")
         }
         let result = await agent.install(
             name: name, guest: guest.rawValue, file: file, qemu: plan.qemu, pvgHost: plan.pvgHost,
-            sizes: sizes, password: password, desktop: desktop)
+            sizes: sizes, account: account, password: password, desktop: desktop,
+            remoteDesktop: remoteDesktop, ssh: ssh)
         if let error = result.error {
             PasswordKeychain.delete(for: token)
             return error

@@ -52,12 +52,13 @@ impl RealSteps<'_> {
         let files = [
             (
                 "user-data",
-                ubuntu::user_data(
+                ubuntu::user_data_with_ssh(
                     account,
                     &self.setup.id,
                     &ubuntu::mac_time_zone(),
                     self.setup.desktop,
                     crate::keyboard_layout::mac_layout(),
+                    self.setup.remote_access.ssh,
                 ),
             ),
             (ubuntu::ACCOUNT_FILE, ubuntu::account_file(account, secret)),
@@ -81,9 +82,9 @@ impl RealSteps<'_> {
         secret: &str,
     ) -> Result<(), StepError> {
         let attempt = self.control.now_ms();
-        let (user_data, setup): (fn(_, _, _, _, _) -> String, String) = match self.setup.guest {
-            Guest::Fedora => (fedora::user_data, fedora::setup_script()),
-            _ => (debian::user_data, debian::setup_script()),
+        let (user_data, setup): (fn(_, _, _, _, _, _) -> String, String) = match self.setup.guest {
+            Guest::Fedora => (fedora::user_data_with_ssh, fedora::setup_script()),
+            _ => (debian::user_data_with_ssh, debian::setup_script()),
         };
         let files = [
             (
@@ -94,6 +95,7 @@ impl RealSteps<'_> {
                     &ubuntu::mac_time_zone(),
                     self.setup.desktop,
                     crate::keyboard_layout::mac_layout(),
+                    self.setup.remote_access.ssh,
                 ),
             ),
             ("meta-data", debian::meta_data(&self.setup.id, attempt)),

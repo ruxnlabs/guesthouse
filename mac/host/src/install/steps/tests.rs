@@ -52,6 +52,7 @@ impl World {
             guest,
             disk_gb: 1,
             mac_user: "nick".into(),
+            account: None,
             downloads: self.root.join("Downloads"),
             password: self.password.clone(),
             driver_dir: driver.then_some(driver_dir),
@@ -60,6 +61,7 @@ impl World {
             check_space: false,
             firmware_dirs: vec![self.root.join("firmware")],
             desktop: Default::default(),
+            remote_access: Default::default(),
         }
     }
 

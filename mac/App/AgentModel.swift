@@ -141,11 +141,15 @@ final class AgentModel {
     /// the machine's id, or why it did not start.
     func install(
         name: String, guest: String, file: String?, qemu: String?, pvgHost: String?,
-        sizes: InstallSizes? = nil, password: String? = nil, desktop: String? = nil
+        sizes: InstallSizes? = nil, account: String? = nil, password: String? = nil,
+        desktop: String? = nil, remoteDesktop: Bool = false, ssh: Bool = false
     ) async -> (id: String?, error: String?) {
         var request: [String: Any] = ["op": "install", "name": name, "guest": guest]
         if let desktop { request["desktop"] = desktop }
+        if let account, !account.isEmpty { request["account"] = account }
         if let password { request["password"] = password }
+        if remoteDesktop { request["remote_desktop"] = true }
+        if ssh { request["ssh"] = true }
         if let sizes {
             request["cores"] = sizes.cores
             request["memory_mb"] = sizes.memoryGB * 1024

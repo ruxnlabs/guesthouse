@@ -252,7 +252,10 @@ impl Agent {
                 memory_mb,
                 disk_gb,
                 desktop,
+                account,
                 password,
+                remote_desktop,
+                ssh,
             } => match self.install_start(
                 &name,
                 &guest,
@@ -261,8 +264,13 @@ impl Agent {
                     qemu: requested(signed, qemu),
                     pvg_host: requested(signed, pvg_host),
                     driver_dir: requested(signed, driver_dir).map(PathBuf::from),
+                    account,
                     password,
                     desktop,
+                    remote_access: crate::install::remote_access::RemoteAccess {
+                        remote_desktop: remote_desktop.unwrap_or(false),
+                        ssh: ssh.unwrap_or(false),
+                    },
                     sizes: Sizes { cores, memory_mb, disk_gb },
                 },
             ) {

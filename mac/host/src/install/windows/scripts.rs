@@ -144,13 +144,20 @@ powercfg /change monitor-timeout-dc 0";
 /// start. Test signing is turned on in the answer file's `specialize` pass, one
 /// start earlier: it takes effect only at the next start, and without it Windows refuses the
 /// driver (0xE0000243). It is turned on here again for a guest that was set up by hand.
+/// What the first logon runs with default remote access (both off).
 pub fn first_logon_script() -> String {
+    first_logon_script_with(crate::install::remote_access::RemoteAccess::default())
+}
+
+pub fn first_logon_script_with(access: crate::install::remote_access::RemoteAccess) -> String {
+    let remote = crate::install::remote_access::windows_script(access);
+    let remote_block = if remote.is_empty() { String::new() } else { format!("\n{remote}") };
     format!(
         r#"{say}
 $d = [string](Get-Volume -FileSystemLabel {label}).DriveLetter
 if (-not $d) {{ Say '' '{failed} 0xstick'; exit 1 }}
 Say $d '{installed}'
-{display_stays_on}
+{display_stays_on}{remote_block}
 # The start-time task, which later puts newer drivers in from a stick the Mac attaches.
 & powershell -NoProfile -ExecutionPolicy Bypass -File ("{{0}}:\{start_task}" -f $d) -Register
 certutil -addstore -f Root ("{{0}}:\{cer}" -f $d)

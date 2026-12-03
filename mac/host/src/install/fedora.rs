@@ -94,7 +94,18 @@ pub fn user_data(
     desktop: Desktop,
     keyboard: Option<crate::keyboard_layout::Xkb>,
 ) -> String {
-    debian::cloud_config(GROUPS, account, hostname, time_zone, desktop, keyboard)
+    debian::cloud_config(GROUPS, account, hostname, time_zone, desktop, keyboard, false)
+}
+
+pub fn user_data_with_ssh(
+    account: &str,
+    hostname: &str,
+    time_zone: &str,
+    desktop: Desktop,
+    keyboard: Option<crate::keyboard_layout::Xkb>,
+    ssh: bool,
+) -> String {
+    debian::cloud_config(GROUPS, account, hostname, time_zone, desktop, keyboard, ssh)
 }
 
 pub use debian::meta_data;

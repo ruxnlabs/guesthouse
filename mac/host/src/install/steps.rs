@@ -9,6 +9,7 @@
 
 use super::fetch::{self, FetchError, Outcome, Request, Transport};
 use super::plan::{Guest, Step, space_needed_after_installer_gb};
+use super::remote_access::RemoteAccess;
 use super::runner::{Ended, Progress, Report, StepError, Steps};
 use super::state::{InstallInfo, Source, StepStatus};
 use super::{debian, driver, fedora, password, ubuntu, virtio_win, windows};
@@ -59,6 +60,8 @@ pub struct Setup {
     pub disk_gb: u64,
     /// The Mac user's short name, for the guest's account.
     pub mac_user: String,
+    /// Optional custom account name; when `None`, derived from `mac_user`.
+    pub account: Option<String>,
     /// Where downloads are kept.
     pub downloads: PathBuf,
     /// A folder of the driver's files to use instead of the published package (the lab's). It
@@ -74,6 +77,8 @@ pub struct Setup {
     pub firmware_dirs: Vec<PathBuf>,
     /// The desktop a Linux machine gets.
     pub desktop: crate::install::ubuntu::Desktop,
+    /// Remote Desktop / SSH options to enable during install.
+    pub remote_access: RemoteAccess,
 }
 
 mod linux;
@@ -349,7 +354,12 @@ impl RealSteps<'_> {
         let answers = folder.join("answers");
         let _ = fs::remove_dir_all(&answers);
         fs::create_dir_all(&answers).map_err(|e| StepError::new(e.to_string()))?;
-        let account = windows::account_name(&self.setup.mac_user);
+        let account = self
+            .setup
+            .account
+            .clone()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| windows::account_name(&self.setup.mac_user));
         let secret = self.setup.password.clone().ok_or_else(|| {
             StepError::coded(
                 "password_missing",
@@ -397,7 +407,7 @@ impl RealSteps<'_> {
                 let first_start = folder.join(windows::FIRST_START_FILE);
                 let start_task = folder.join(windows_task::START_TASK_FILE);
                 let status_file = folder.join(windows::STATUS_FILE);
-                fs::write(&first_logon, windows::first_logon_script())
+                fs::write(&first_logon, windows::first_logon_script_with(self.setup.remote_access))
                     .map_err(|e| StepError::new(format!("Cannot write the first logon's script: {e}")))?;
                 fs::write(&first_start, windows::first_start_script())
                     .map_err(|e| StepError::new(format!("Cannot write the first start's script: {e}")))?;

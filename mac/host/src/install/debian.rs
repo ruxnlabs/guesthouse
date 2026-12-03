@@ -82,7 +82,18 @@ pub fn user_data(
     desktop: Desktop,
     keyboard: Option<crate::keyboard_layout::Xkb>,
 ) -> String {
-    cloud_config(GROUPS, account, hostname, time_zone, desktop, keyboard)
+    cloud_config(GROUPS, account, hostname, time_zone, desktop, keyboard, false)
+}
+
+pub fn user_data_with_ssh(
+    account: &str,
+    hostname: &str,
+    time_zone: &str,
+    desktop: Desktop,
+    keyboard: Option<crate::keyboard_layout::Xkb>,
+    ssh: bool,
+) -> String {
+    cloud_config(GROUPS, account, hostname, time_zone, desktop, keyboard, ssh)
 }
 
 /// The account's groups on Debian: its own default user's, which has `sudo` for root's rights.
@@ -97,8 +108,14 @@ pub(super) fn cloud_config(
     time_zone: &str,
     desktop: Desktop,
     keyboard: Option<crate::keyboard_layout::Xkb>,
+    ssh: bool,
 ) -> String {
     let (layout, variant) = keyboard.map_or(("us", ""), |xkb| (xkb.layout, xkb.variant));
+    let ssh_runcmd = if ssh {
+        "\n  - [sh, -c, 'if command -v systemctl >/dev/null 2>&1; then systemctl enable --now ssh || systemctl enable --now sshd || true; fi']"
+    } else {
+        ""
+    };
     format!(
         "#cloud-config
 hostname: {host}
@@ -107,11 +124,11 @@ users:
     groups: [{groups}]
     shell: /bin/bash
     lock_passwd: false
-ssh_pwauth: false
+ssh_pwauth: {ssh_pwauth}
 disable_root: true
 timezone: {zone}
 runcmd:
-  - [sh, -c, 'mkdir -p /run/guesthouse-answers && mount -o ro LABEL=CIDATA /run/guesthouse-answers && sh /run/guesthouse-answers/{setup} {user} {desktop} {layout} {variant}; umount /run/guesthouse-answers']
+  - [sh, -c, 'mkdir -p /run/guesthouse-answers && mount -o ro LABEL=CIDATA /run/guesthouse-answers && sh /run/guesthouse-answers/{setup} {user} {desktop} {layout} {variant}; umount /run/guesthouse-answers']{ssh_runcmd}
 power_state:
   mode: poweroff
   delay: now
@@ -119,11 +136,13 @@ power_state:
 ",
         host = hostname,
         user = account,
+        ssh_pwauth = if ssh { "true" } else { "false" },
         zone = yaml(time_zone),
         setup = SETUP_FILE,
         desktop = desktop.word(),
         layout = layout,
         variant = variant,
+        ssh_runcmd = ssh_runcmd,
     )
 }
 

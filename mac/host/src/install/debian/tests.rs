@@ -82,3 +82,13 @@ fn the_driver_step_names_debian_when_the_download_failed() {
     assert!(text.contains("for Debian could not be downloaded: The site did not answer."));
     assert!(text.contains("open Debian without it"));
 }
+
+#[test]
+fn ssh_is_enabled_only_when_requested() {
+    let off = user_data_with_ssh("nick", "debian", "Etc/UTC", Desktop::Weston, None, false);
+    assert!(off.contains("ssh_pwauth: false"));
+    assert!(!off.contains("systemctl enable --now ssh"));
+    let on = user_data_with_ssh("nick", "debian", "Etc/UTC", Desktop::Weston, None, true);
+    assert!(on.contains("ssh_pwauth: true"));
+    assert!(on.contains("systemctl enable --now ssh"));
+}

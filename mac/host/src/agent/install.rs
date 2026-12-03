@@ -13,6 +13,7 @@ use crate::install::fetch::CurlTransport;
 use crate::install::machine::{create_machine, default_sizes};
 use crate::install::password;
 use crate::install::plan::{Guest, Plan};
+use crate::install::remote_access::RemoteAccess;
 use crate::install::runner::Runner;
 use crate::install::state::{self, InstallInfo, Phase, Source};
 use crate::install::steps::{MachineControl, RealSteps, Setup, firmware_dirs_of};
@@ -36,10 +37,14 @@ pub(super) struct Tools {
     pub pvg_host: Option<String>,
     pub driver_dir: Option<PathBuf>,
     pub sizes: Sizes,
+    /// Optional custom account name; empty or `None` uses the Mac user's name.
+    pub account: Option<String>,
     /// The guest account's password, in memory only.
     pub password: Option<Secret>,
     /// A Linux guest's desktop as the app sent it.
     pub desktop: Option<String>,
+    /// Optional Remote Desktop / SSH services to enable at install.
+    pub remote_access: RemoteAccess,
 }
 
 /// What Customise changed; each left out is the guest's default.
@@ -237,6 +242,10 @@ impl Agent {
         if let Some(password) = &tools.password {
             password::check(&password.0)?;
         }
+        let custom_account = tools.account.as_deref().map(str::trim).filter(|name| !name.is_empty());
+        if let Some(account) = custom_account {
+            password::check_account(guest, account)?;
+        }
         if let Some(word) = &tools.desktop
             && crate::install::ubuntu::Desktop::parse(word).is_none()
         {
@@ -254,9 +263,13 @@ impl Agent {
         )?;
         let source = file.map_or(Source::Download, |path| Source::File { path });
         let mut info = InstallInfo::new(&id, &Plan::for_guest(guest), source);
-        info.account = crate::install::windows::account_name(&crate::install::windows::mac_user());
+        info.account = custom_account
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::install::windows::account_name(&crate::install::windows::mac_user()));
         info.disk_gb = Some(sizes.disk_gb.unwrap_or(default_sizes(guest, 4).2));
         info.desktop = tools.desktop.clone();
+        info.remote_desktop = guest == Guest::Windows && tools.remote_access.remote_desktop;
+        info.ssh = tools.remote_access.ssh;
         {
             let mut slots = lock(&self.shared.slots);
             let slot = slots.entry(id.clone()).or_default();
@@ -397,12 +410,17 @@ impl Agent {
             // The stand-in install makes a small disk, so it needs no room.
             disk_gb: disk_gb_for(&info, &tools, config.install.fake),
             mac_user: crate::install::windows::mac_user(),
+            account: Some(info.account.clone()).filter(|a| !a.is_empty()),
             downloads: support.join("Downloads"),
             password: tools.password.as_ref().map(|p| p.0.clone()),
             driver_dir: tools.driver_dir.clone().or_else(|| config.install.driver_dir.clone()),
             check_space: !config.install.fake,
             firmware_dirs,
             desktop: desktop_for(&info, &tools),
+            remote_access: RemoteAccess {
+                remote_desktop: info.remote_desktop || tools.remote_access.remote_desktop,
+                ssh: info.ssh || tools.remote_access.ssh,
+            },
         };
         let real_clock = Arc::new(RealClock::default());
         let clock = {

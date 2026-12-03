@@ -18,6 +18,10 @@ struct InstallConfirmSheet: View {
     @State private var desktop = LinuxDesktop.gnome
     @State private var customising = false
     @State private var installer = ""
+    @State private var customAccount = ""
+    @State private var customPassword = ""
+    @State private var enableRDP = false
+    @State private var enableSSH = false
     @State private var problem: String?
     @State private var starting = false
 
@@ -206,6 +210,26 @@ struct InstallConfirmSheet: View {
                     .accessibilityLabel("Disk")
                 Text("\(diskGB) GB").frame(width: 70, alignment: .trailing)
             }
+            Divider()
+            row("Account") {
+                TextField("Username (optional)", text: $customAccount)
+                    .labelsHidden()
+            }
+            Divider()
+            row("Password") {
+                SecureField("Password (blank = generated)", text: $customPassword)
+                    .labelsHidden()
+            }
+            Divider()
+            row("Remote Access") {
+                VStack(alignment: .leading, spacing: 6) {
+                    if guest == .windows {
+                        Toggle("Remote Desktop (RDP)", isOn: $enableRDP)
+                    }
+                    Toggle("SSH", isOn: $enableSSH)
+                }
+                Spacer()
+            }
         }
     }
 
@@ -265,11 +289,17 @@ struct InstallConfirmSheet: View {
         starting = true
         problem = nil
         let sizes = InstallSizes(cores: cores, memoryGB: memoryGB, diskGB: diskGB)
+        let account = customAccount.trimmingCharacters(in: .whitespaces)
+        let password = customPassword.isEmpty ? nil : customPassword
         Task {
             let error = await library.startInstall(
                 guest: guest, name: name.trimmingCharacters(in: .whitespaces),
                 file: needsInstaller ? installer : nil, sizes: sizes,
-                desktop: guest.isLinux ? desktop.rawValue : nil)
+                desktop: guest.isLinux ? desktop.rawValue : nil,
+                account: account.isEmpty ? nil : account,
+                customPassword: password,
+                remoteDesktop: guest == .windows && enableRDP,
+                ssh: enableSSH)
             starting = false
             if let error {
                 problem = error

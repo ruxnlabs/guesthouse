@@ -85,10 +85,19 @@ pub enum Op {
         /// Ubuntu's desktop: `gnome`, `plasma` or `weston`; left out, weston.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         desktop: Option<String>,
+        /// Custom guest account name; left out, derived from the Mac user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
         /// The password of the guest's account, made by the app and kept in the Mac's Keychain.
         /// The agent holds it in memory and writes it to the answer files only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         password: Option<Secret>,
+        /// Enable Remote Desktop (Windows) during setup.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_desktop: Option<bool>,
+        /// Enable OpenSSH Server during setup.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssh: Option<bool>,
     },
     /// What the person chose at a failure: `try_again`, `choose_installer` (with `path`) or
     /// `open_without_driver`.

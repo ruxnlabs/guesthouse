@@ -246,3 +246,13 @@ fn the_answers_name_gnome_or_plasma_for_the_driver_package_and_nothing_for_westo
     }
     assert_eq!(Desktop::parse("kde"), None);
 }
+
+#[test]
+fn ssh_is_enabled_only_when_requested() {
+    let off = user_data_with_ssh("nick", "guesthouse", "Europe/Berlin", Desktop::Weston, None, false);
+    assert!(off.contains("install-server: false"));
+    assert!(off.contains("allow-pw: false"));
+    let on = user_data_with_ssh("nick", "guesthouse", "Europe/Berlin", Desktop::Weston, None, true);
+    assert!(on.contains("install-server: true"));
+    assert!(on.contains("allow-pw: true"));
+}

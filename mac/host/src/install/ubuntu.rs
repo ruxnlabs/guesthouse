@@ -263,6 +263,17 @@ pub fn user_data(
     desktop: Desktop,
     keyboard: Option<crate::keyboard_layout::Xkb>,
 ) -> String {
+    user_data_with_ssh(account, hostname, time_zone, desktop, keyboard, false)
+}
+
+pub fn user_data_with_ssh(
+    account: &str,
+    hostname: &str,
+    time_zone: &str,
+    desktop: Desktop,
+    keyboard: Option<crate::keyboard_layout::Xkb>,
+    ssh: bool,
+) -> String {
     let keyboard = keyboard.map_or_else(
         || "    layout: us\n".to_string(),
         |xkb| match xkb.variant {
@@ -295,8 +306,8 @@ autoinstall:
     # needs no hash.
     password: '$6$guesthouse$invalid'
   ssh:
-    install-server: true
-    allow-pw: false
+    install-server: {ssh_install}
+    allow-pw: {ssh_allow}
   updates: security
   refresh-installer:
     update: false
@@ -327,6 +338,8 @@ autoinstall:
         finished = FINISHED,
         runner = DRIVER_RUNNER_FILE,
         service = DRIVER_SERVICE_FILE,
+        ssh_install = if ssh { "true" } else { "false" },
+        ssh_allow = if ssh { "true" } else { "false" },
     )
 }
 

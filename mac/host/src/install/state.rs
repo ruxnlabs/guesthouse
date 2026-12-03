@@ -117,6 +117,14 @@ pub struct InstallInfo {
     /// working one differ; it is not an error and goes with the step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_minutes: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remote_desktop: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ssh: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A step's usual time, in seconds, for guessing what is left before a pace is known.
@@ -167,6 +175,8 @@ impl InstallInfo {
             disk_gb: None,
             desktop: None,
             quiet_minutes: None,
+            remote_desktop: false,
+            ssh: false,
         };
         info.refresh();
         info
