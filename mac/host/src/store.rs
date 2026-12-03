@@ -127,6 +127,9 @@ struct Settings {
     /// Whether the guest can only read the shared folder.
     #[serde(default)]
     shared_folder_read_only: bool,
+    /// Whether each start runs on disposable APFS clones without keeping changes.
+    #[serde(default)]
+    throwaway: bool,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -173,6 +176,10 @@ pub struct Machine {
     pub shared_folder_read_only: bool,
     /// WebDAV URL inside Windows (`http://10.0.2.4/<key>/`) when sharing is set up.
     pub share_address: Option<String>,
+    /// Whether each start runs on disposable clones so disk/NVRAM changes are discarded on stop.
+    pub throwaway: bool,
+    /// Whether this throwaway copy deletes itself once a run finishes and stops.
+    pub delete_when_stopped: bool,
     #[serde(skip)]
     pub launch: Option<Launch>,
 }
@@ -240,6 +247,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
     } else {
         None
     };
+    let delete_when_stopped = folder.join(crate::throwaway::DELETE_WHEN_STOPPED).exists();
     Ok(Machine {
         id,
         name: settings.name,
@@ -267,8 +275,26 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         shared_folder,
         shared_folder_read_only: settings.shared_folder_read_only,
         share_address,
+        throwaway: settings.throwaway,
+        delete_when_stopped,
         launch,
     })
+}
+
+/// Reads machine `id`'s `machine.json`, lets `edit` mutate it, and writes it back atomically.
+pub(crate) fn update_settings_json(
+    machines: &Path,
+    id: &str,
+    edit: impl FnOnce(&mut serde_json::Value) -> Result<(), String>,
+) -> Result<(), String> {
+    let machine = find(machines, id)?;
+    let file = Path::new(&machine.folder).join(MACHINE_FILE);
+    let text = fs::read_to_string(&file).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
+    let mut settings: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
+    edit(&mut settings)?;
+    guesthouse_basics::json_file::write_json(&file, &settings)
+        .map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
 }
 
 /// Updates machine `id`'s shared folder and read-only flag in `machine.json`. On Windows machines,

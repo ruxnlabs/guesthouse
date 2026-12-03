@@ -599,13 +599,13 @@ impl Agent {
                 qemu.display()
             );
         }
-        let launch = &Launch { sound, tso, ..launch.clone() };
+        let mut launch = Launch { sound, tso, ..launch.clone() };
         let host = match launch.graphics {
             Graphics::Qemu => None,
             Graphics::Guarded => Some(self.check_guarded(&qemu, pvg_host)?),
         };
-        let run_dir = &launch.run_dir;
-        store::make_run_folder_private(run_dir)
+        let run_dir = launch.run_dir.clone();
+        store::make_run_folder_private(&run_dir)
             .map_err(|error| format!("cannot make {}: {error}", run_dir.display()))?;
         for stale in [
             &launch.control_socket,
@@ -616,16 +616,25 @@ impl Agent {
         ] {
             let _ = fs::remove_file(stale);
         }
+        crate::throwaway::prepare_run(machine, &mut launch)?;
         let Some(host) = host else {
-            return self.spawn_qemu(id, run, launch, &qemu);
+            return self.spawn_qemu(id, run, &launch, &qemu).inspect_err(|_| {
+                crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, &run_dir, false);
+            });
         };
         let agent = self.clone();
-        let (id, launch) = (id.to_string(), launch.clone());
+        let (id, launch) = (id.to_string(), launch);
         thread::spawn(move || {
             let started = agent.start_host(&id, run, &launch, &host).and_then(|()| {
                 agent.spawn_qemu(&id, run, &launch, &qemu).inspect_err(|_| agent.stop_host(&id))
             });
             if let Err(reason) = started {
+                crate::throwaway::cleanup_after_stop(
+                    &agent.shared.config.machines,
+                    &id,
+                    &launch.run_dir,
+                    false,
+                );
                 agent.apply(&id, Some(run), Event::StartRefused { reason });
             }
         });
@@ -675,9 +684,10 @@ impl Agent {
             Ok(status) => Event::Exited { clean: false, reason: failure_reason(run_dir, status) },
             Err(error) => Event::Exited { clean: false, reason: format!("cannot wait for QEMU: {error}") },
         };
-        self.apply(id, Some(run), event);
         self.share_stop(id);
         self.stop_host(id);
+        crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, run_dir, true);
+        self.apply(id, Some(run), event);
     }
 
     /// Calls the machine running once QEMU answers on its control socket.
@@ -757,9 +767,12 @@ impl Agent {
         }
         let _ = fs::remove_file(pid_file);
         // The exit status of a process that is not our child is not ours to know.
-        self.apply(id, Some(run), Event::Exited { clean: true, reason: String::new() });
         self.share_stop(id);
         self.stop_host(id);
+        if let Some(run_dir) = pid_file.parent() {
+            crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, run_dir, true);
+        }
+        self.apply(id, Some(run), Event::Exited { clean: true, reason: String::new() });
     }
 
     /// A start: applies it and opens a new run.

@@ -32,10 +32,10 @@ const MAX_NAME_CHARS: usize = 60;
 
 /// The file names inside a machine's folder. Fixed, so two machines never depend on the names
 /// of the files they were made from.
-const DISK_FILE: &str = "disk.img";
-const CODE_FILE: &str = "code.fd";
-const VARS_FILE: &str = "vars.fd";
-const ROM_FILE: &str = "option.rom";
+pub(crate) const DISK_FILE: &str = "disk.img";
+pub(crate) const CODE_FILE: &str = "code.fd";
+pub(crate) const VARS_FILE: &str = "vars.fd";
+pub(crate) const ROM_FILE: &str = "option.rom";
 
 /// The first bytes of a qcow2 image. The machine's command line says the disk is raw, so a
 /// qcow2 would show Windows a disk of garbage.
@@ -132,7 +132,7 @@ fn file_problem(what: &str, path: &Path) -> Option<String> {
     None
 }
 
-fn is_qcow2(path: &Path) -> bool {
+pub(crate) fn is_qcow2(path: &Path) -> bool {
     let mut start = [0u8; 4];
     fs::File::open(path).and_then(|mut file| file.read_exact(&mut start)).is_ok_and(|()| start == QCOW2_MAGIC)
 }
@@ -229,7 +229,7 @@ fn fill(folder: &Path, request: &NewMachine) -> Result<(), String> {
 
 /// An APFS clone: instant, and no space used until one side changes. A copy where the folder
 /// is on another volume or a file system without clones.
-fn clone_or_copy(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn clone_or_copy(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::ffi::CString;
@@ -247,7 +247,7 @@ fn clone_or_copy(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Writes `machine.json` in one step, so a crash never leaves half of one.
-fn write_settings(folder: &Path, settings: &serde_json::Value) -> io::Result<()> {
+pub(crate) fn write_settings(folder: &Path, settings: &serde_json::Value) -> io::Result<()> {
     write_json(&folder.join(MACHINE_FILE), settings)
 }
 

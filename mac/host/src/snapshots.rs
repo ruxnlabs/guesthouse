@@ -227,7 +227,7 @@ fn remove_going_back_clones(place: &Place) {
 /// Refuses a machine that runs, by the agent's pid file for its QEMU (the store always says off), or
 /// whose install hasn't finished: a disk being written can't be cloned whole, and one put back from
 /// under a running guest would be wrecked.
-fn refuse_unless_stopped(machines: &Path, machine: &Machine) -> Result<(), String> {
+pub(crate) fn refuse_unless_stopped(machines: &Path, machine: &Machine) -> Result<(), String> {
     let pid_file = store::run_folder(machines, &machine.id).join(PID_FILE);
     if process::read_file(&pid_file).is_some_and(|pid| process::is_running(&pid)) {
         return Err(format!("Shut {} down first.", machine.name));

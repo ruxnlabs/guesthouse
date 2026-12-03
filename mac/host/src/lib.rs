@@ -15,6 +15,7 @@ pub mod create;
 pub mod driver_update;
 pub mod driver_update_ffi;
 pub mod driver_version;
+pub mod duplicate;
 pub mod guest_graphics;
 pub mod input;
 pub mod install;
@@ -42,6 +43,7 @@ pub mod start_checks;
 pub mod startup;
 pub mod state;
 pub mod store;
+pub mod throwaway;
 pub mod tools;
 pub mod updates;
 

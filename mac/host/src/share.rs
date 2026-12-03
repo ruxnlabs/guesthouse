@@ -274,6 +274,8 @@ mod tests {
             shared_folder: None,
             shared_folder_read_only: false,
             share_address: None,
+            throwaway: false,
+            delete_when_stopped: false,
             launch: None,
         }];
 
