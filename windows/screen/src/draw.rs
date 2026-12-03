@@ -122,7 +122,11 @@ impl Draw {
 
     /// Opens a guest's buffer by the handle it arrived as, to be sampled.
     pub fn picture(&self, device: &Device, handle: u64) -> Result<Picture> {
-        let texture = device.open(handle)?;
+        self.picture_of(device.open(handle)?)
+    }
+
+    /// A texture of this device's, to be sampled.
+    pub fn picture_of(&self, texture: ID3D11Texture2D) -> Result<Picture> {
         let mut description = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: reads the texture's description, then makes a view of it with a description that
         // lives for the call.

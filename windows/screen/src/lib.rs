@@ -15,6 +15,8 @@ pub mod display;
 #[cfg(windows)]
 pub mod draw;
 #[cfg(windows)]
+pub mod guest_slots;
+#[cfg(windows)]
 pub mod link;
 #[cfg(windows)]
 pub mod measure;

@@ -32,6 +32,7 @@ use crate::cursor::Cursor;
 use crate::d3d::Device;
 use crate::display;
 use crate::draw::{Draw, Picture};
+use crate::guest_slots::GuestSlots;
 use crate::link::Link;
 use crate::measure::Measure;
 use crate::window_input::{Raw, Translate, raw_from_message};
@@ -86,6 +87,11 @@ pub fn run(
     let mut asked = Mode { width, height, refresh_millihertz: refresh };
     let mut view = GuestView::new(vec![xrgb, argb], refresh.max(1), Some(asked));
     let mut pictures: Vec<Option<Picture>> = Vec::new();
+    // A Windows guest's ring, which this side makes, and the one before it while its frames are
+    // still out; and whether the frame to draw waits for the guest to let go of its slot.
+    let mut guest_slots: Option<GuestSlots> = None;
+    let mut old_slots: Option<GuestSlots> = None;
+    let mut key_wait = false;
     // The frame on screen, held (not given back) so it can be drawn again when the window changes;
     // and frames no longer on screen, each with the fence value of the last draw that may read it,
     // given back once the GPU passes it. A frame given back may have its buffer freed by the guest
@@ -102,9 +108,13 @@ pub fn run(
     link.send(view.outgoing()).map_err(|error| format!("writing to the guest: {error}"))?;
     loop {
         // SAFETY: waits on two events this owns and the thread's messages.
-        let timeout = measure.as_ref().map_or(u32::MAX, |measure| {
-            measure.wait(Instant::now()).as_millis().min(u128::from(u32::MAX - 1)) as u32
-        });
+        let timeout = if key_wait {
+            1
+        } else {
+            measure.as_ref().map_or(u32::MAX, |measure| {
+                measure.wait(Instant::now()).as_millis().min(u128::from(u32::MAX - 1)) as u32
+            })
+        };
         unsafe {
             MsgWaitForMultipleObjects(Some(&[link.arrived(), draw.passed]), false, timeout, QS_ALLINPUT)
         };
@@ -137,6 +147,18 @@ pub fn run(
                     report(&format!("ring {generation}: {} buffers, {opened} opened", handles.len()));
                     retiring.extend(current.take().map(|frame| (draw.last_value(), frame)));
                 }
+                Ok(Change::MakeSlots(wanted)) => match GuestSlots::make(&device, &draw, vm, wanted) {
+                    Ok((made, handles)) => {
+                        report(&format!(
+                            "ring {}: {} slots of {}x{} made in guest process {}",
+                            wanted.generation, wanted.slots, wanted.width, wanted.height, wanted.process_id
+                        ));
+                        view.slots_made(wanted, handles);
+                        old_slots = guest_slots.replace(made);
+                        retiring.extend(current.take().map(|frame| (draw.last_value(), frame)));
+                    }
+                    Err(error) => report(&format!("the guest's ring: {error}")),
+                },
                 Ok(Change::NoPicture) => {
                     retiring.extend(current.take().map(|frame| (draw.last_value(), frame)));
                     redraw = true;
@@ -173,15 +195,30 @@ pub fn run(
                 measure.frame_arrived(Instant::now());
             }
         }
+        redraw |= std::mem::take(&mut key_wait);
         if redraw {
-            let picture = current.as_ref().and_then(|frame| pictures.get(frame.slot as usize)?.as_ref());
-            if let Some(picture) = picture {
-                picture_size = Some((picture.width, picture.height));
-            }
-            draw.show(picture).map_err(|error| drawing_failed(&draw, error))?;
-            if let (Some(measure), Some(arrived), Some(count)) = (&mut measure, arrived, draw.present_count())
-            {
-                measure.presented(count, arrived);
+            let made_here = |frame: &Frame| {
+                guest_slots.as_ref().is_some_and(|slots| slots.wanted.generation == frame.generation)
+            };
+            let mine = current.as_ref().is_some_and(made_here);
+            let picture = match current {
+                // A slot of the ring this side made is drawn only once the guest has let go of it.
+                Some(frame) if mine => guest_slots.as_mut().and_then(|slots| slots.take(frame.slot)),
+                Some(frame) => pictures.get(frame.slot as usize).and_then(Option::as_ref),
+                None => None,
+            };
+            if mine && picture.is_none() {
+                key_wait = true;
+            } else {
+                if let Some(picture) = picture {
+                    picture_size = Some((picture.width, picture.height));
+                }
+                draw.show(picture).map_err(|error| drawing_failed(&draw, error))?;
+                if let (Some(measure), Some(arrived), Some(count)) =
+                    (&mut measure, arrived, draw.present_count())
+                {
+                    measure.presented(count, arrived);
+                }
             }
         }
         if let Some(measure) = &mut measure {
@@ -202,6 +239,11 @@ pub fn run(
         let (done, waiting): (Vec<_>, Vec<_>) = retiring.drain(..).partition(|(value, _)| *value <= passed);
         retiring = waiting;
         for (_, frame) in done {
+            for slots in [&mut guest_slots, &mut old_slots].into_iter().flatten() {
+                if slots.wanted.generation == frame.generation {
+                    slots.give_back(frame.slot);
+                }
+            }
             view.shown(frame);
         }
         if let Some((value, _)) = retiring.first() {
