@@ -77,7 +77,7 @@ impl GuestSlots {
         for index in 0..wanted.slots {
             // SAFETY: a texture of a description that lives for the call, its shared handle closed
             // once it's duplicated into the guest, and gdi32's export called with a struct of the
-            // layout it takes (48 bytes, as App Sandbox and the lab's duphost.c have it).
+            // layout it takes (48 bytes, as App Sandbox has it).
             unsafe {
                 let mut texture: Option<ID3D11Texture2D> = None;
                 device
