@@ -420,7 +420,11 @@ impl Export {
 
     /// Waits for any committed GPU export command buffers to finish before freeing slot textures
     /// or ending the thread. Returns `true` if `Shown::Stop` / channel disconnect was seen.
-    fn drain_in_flight(&mut self, shown: &Receiver<Shown>, pending_size: &mut Option<(u32, u32, u32)>) -> bool {
+    fn drain_in_flight(
+        &mut self,
+        shown: &Receiver<Shown>,
+        pending_size: &mut Option<(u32, u32, u32)>,
+    ) -> bool {
         let mut stopped = false;
         while self.in_flight.load(Ordering::Acquire) > 0 {
             match shown.recv_timeout(LOOK_EVERY) {

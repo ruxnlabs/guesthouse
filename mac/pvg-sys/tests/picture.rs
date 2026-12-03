@@ -253,9 +253,8 @@ fn an_hdr_rgba16f_picture_maps_and_reports_rgha_mode() {
         g.put(desc + 0x10, &[bytes as u32]);
         g.put(desc + 0x1C, &[w * bpp]);
         g.put(desc + 0x20, &[bpp]);
-        let pages: Vec<u32> = (0..bytes / PAGE_BYTES)
-            .map(|p| guest::mapper_page(guest::SURFACE + p * PAGE_BYTES))
-            .collect();
+        let pages: Vec<u32> =
+            (0..bytes / PAGE_BYTES).map(|p| guest::mapper_page(guest::SURFACE + p * PAGE_BYTES)).collect();
         g.put(guest::PAGE_LIST, &pages);
     });
     assert_eq!(outcome, 0, "mapper accepts RGhA");
@@ -264,7 +263,11 @@ fn an_hdr_rgba16f_picture_maps_and_reports_rgha_mode() {
     assert!(guest.hand_over_state_page().stamped);
     assert!(guest.swap(1).stamped);
     let frame = guest.frame(w, h).expect("display has a picture");
-    assert_eq!(pixel(&frame, 0, 0) & 0x00FF_FFFF, 0x0080_FFFF, "clamped 8-bit BGRA view (B=255, G=255, R=128)");
+    assert_eq!(
+        pixel(&frame, 0, 0) & 0x00FF_FFFF,
+        0x0080_FFFF,
+        "clamped 8-bit BGRA view (B=255, G=255, R=128)"
+    );
     let mode_fmt = guest.events.lock().unwrap().iter().rev().find_map(|e| match e {
         guesthouse_pvg_sys::Event::ModeChanged { format, .. } => Some(*format),
         _ => None,

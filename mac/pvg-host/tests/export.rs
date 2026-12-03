@@ -282,8 +282,7 @@ fn cursor_glyph_and_state_forward_to_readers_and_late_joiners() {
 
     guest.send_cursor_glyph(16, 16, 3, 5, 0xFF12_3456);
     guest.send_cursor_state(120, 80, true);
-    let (w, h, hx, hy, pixels) =
-        first.wait("cursor glyph", PATIENCE, |heard| heard.cursor_glyph.clone());
+    let (w, h, hx, hy, pixels) = first.wait("cursor glyph", PATIENCE, |heard| heard.cursor_glyph.clone());
     assert_eq!((w, h, hx, hy), (16, 16, 3, 5));
     assert_eq!(pixels.len(), 16 * 16 * 4);
     assert_eq!(&pixels[..4], &0xFF12_3456u32.to_le_bytes());
