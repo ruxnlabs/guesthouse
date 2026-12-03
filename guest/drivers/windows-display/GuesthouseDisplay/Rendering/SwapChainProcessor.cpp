@@ -48,6 +48,15 @@ SwapChainProcessor::SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, shared_ptr<Di
 		VDD_LOG_ERROR("[Guesthouse] Failed to construct HostExporter (non-fatal)");
 		m_HostExporter.reset();
 	}
+	try
+	{
+		m_HvExporter = std::make_unique<Guesthouse::HvExporter>(Device->Device.Get(), Device->DeviceContext.Get());
+	}
+	catch (...)
+	{
+		VDD_LOG_ERROR("[Guesthouse] Failed to construct HvExporter (non-fatal)");
+		m_HvExporter.reset();
+	}
 
 	// The cursor is rendered by IddCx out-of-band and is not present in the
 	// framebuffer copied by SharedFrameExporter. Export its metadata alongside
@@ -402,6 +411,10 @@ void SwapChainProcessor::RunCore()
 			{
 				m_HostExporter->Process(AcquiredBuffer.Get(), surfaceFacts);
 			}
+			if (m_HvExporter)
+			{
+				m_HvExporter->Process(AcquiredBuffer.Get());
+			}
 
 			// VDD->Sunshine direct-capture export. Best-effort, never throws,
 			// failure here MUST NOT stall the IddCx swap-chain loop.
@@ -428,6 +441,10 @@ void SwapChainProcessor::RunCore()
 			if (m_HostExporter)
 			{
 				m_HostExporter->Announce();
+			}
+			if (m_HvExporter)
+			{
+				m_HvExporter->Announce();
 			}
 
 			// Frame statistics can be reported here once encode/send timings are tracked.
