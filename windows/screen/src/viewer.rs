@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use guesthouse_frames_core::guest_view::{Change, GuestView};
-use guesthouse_frames_core::wire::Mode;
+use guesthouse_frames_core::wire::{Mode, Packet, SESSION_PORT};
 use guesthouse_frames_core::{Format, Frame};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ScreenToClient, ValidateRect};
@@ -80,6 +80,9 @@ pub fn run(
     let window = make_window(title, width, height).map_err(|error| format!("the window: {error}"))?;
     let mut draw = Draw::new(&device, window).map_err(|error| format!("the swap chain: {error}"))?;
     let mut link = Link::connect(vm)?;
+    // A Windows guest's session helper, once the guest is known to be one (its first ring): the
+    // keyboard, the pointer and the window's size go there, as only the user's session can use them.
+    let mut helper: Option<Link> = None;
     let xrgb = Format { fourcc: u32::from_le_bytes(*b"XR24"), modifier: 0 };
     let argb = Format { fourcc: u32::from_le_bytes(*b"AR24"), modifier: 0 };
     let refresh = display::refresh_millihertz(window);
@@ -154,6 +157,17 @@ pub fn run(
                             wanted.generation, wanted.slots, wanted.width, wanted.height, wanted.process_id
                         ));
                         view.slots_made(wanted, handles);
+                        if helper.is_none() {
+                            match Link::connect_to(vm, SESSION_PORT) {
+                                Ok(connected) => {
+                                    report("the guest's session helper connected");
+                                    helper = Some(connected);
+                                    // The window's size again, for the helper this time.
+                                    view.resize(asked);
+                                }
+                                Err(error) => report(&format!("no session helper: {error}")),
+                            }
+                        }
                         old_slots = guest_slots.replace(made);
                         retiring.extend(current.take().map(|frame| (draw.last_value(), frame)));
                     }
@@ -255,7 +269,17 @@ pub fn run(
                 view.input(input);
             }
         }
-        link.send(view.outgoing()).map_err(|error| format!("writing to the guest: {error}"))?;
+        let (for_helper, for_guest): (Vec<Packet>, Vec<Packet>) = view
+            .outgoing()
+            .into_iter()
+            .partition(|packet| helper.is_some() && matches!(packet, Packet::Input(_) | Packet::Mode(_)));
+        link.send(for_guest).map_err(|error| format!("writing to the guest: {error}"))?;
+        if let Some(session) = &mut helper
+            && let Err(error) = session.send(for_helper)
+        {
+            report(&format!("the session helper went: {error}"));
+            helper = None;
+        }
         if counted.1.elapsed() >= Duration::from_secs(5) {
             let rate = counted.0 as f64 / counted.1.elapsed().as_secs_f64();
             report(&format!("{rate:.1} frames a second"));

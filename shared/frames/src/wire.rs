@@ -28,6 +28,10 @@ use crate::{DecodeError, MOST_SLOTS, Message};
 /// The Hyper-V socket port (as a Linux guest's vsock port) a guest's screen listens on, and a
 /// host connects to: "GH".
 pub const GUEST_PORT: u32 = 0x4748;
+/// A Windows guest's session helper, beside its display driver on [`GUEST_PORT`]: the viewer's
+/// keyboard and pointer ([`Packet::Input`]) and its window's size ([`Packet::Mode`]) go here, as only
+/// a process in the user's session can put input in or change the display's mode: "GI".
+pub const SESSION_PORT: u32 = 0x4749;
 /// Goes up with any change to the wire's own bytes. The messages inside have their own version.
 pub const WIRE_VERSION: u16 = 1;
 /// The longest packet a peer may send: a cursor's picture is the largest thing that travels.

@@ -1422,6 +1422,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-screen-helper"
+version = "0.14.1"
+dependencies = [
+ "guesthouse-frames-core",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "guesthouse-screen-windows"
 version = "0.14.1"
 dependencies = [

@@ -1,0 +1,35 @@
+[package]
+name = "guesthouse-screen-helper"
+description = "A Windows guest's session helper for the Windows host's viewer: puts the viewer's keyboard and pointer into the user's session, has Windows draw again when a viewer comes, and sizes the display driver's screen to the viewer's window."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# Built for Windows it is guesthouse-screen-helper.exe. Elsewhere it builds only so its tests run.
+[[bin]]
+name = "guesthouse-screen-helper"
+path = "src/main.rs"
+
+[dependencies]
+# The wire, the input lines and the scan code tables every host and guest share.
+guesthouse-frames-core.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[lints]
+workspace = true

@@ -17,6 +17,7 @@ members = [
     "guest/p9",
     "guest/scripts",
     "guest/share",
+    "guest/windows/screen-helper",
     "tools/card-check",
     "tools/hcs-boot",
 ]
@@ -66,6 +67,7 @@ default-members = [
     "shared/snapshot",
     "shared/start-checks",
     "guest/share",
+    "guest/windows/screen-helper",
     "shared/state",
     "windows/service",
     "linux/transport",
