@@ -130,7 +130,7 @@ pub fn run(
     let mut guest_cursor: Option<Cursor> = None;
     // The size of the picture last drawn, which the pointer's place is reckoned in.
     let mut picture_size: Option<(u32, u32)> = None;
-    link.send(view.outgoing()).map_err(|error| format!("writing to the guest: {error}"))?;
+    send(&mut view, &mut link, &mut helper, report)?;
     loop {
         // SAFETY: waits on two events this owns and the thread's messages.
         let timeout = if key_wait {
@@ -280,23 +280,36 @@ pub fn run(
                 view.input(input);
             }
         }
-        let (for_helper, for_guest): (Vec<Packet>, Vec<Packet>) = view
-            .outgoing()
-            .into_iter()
-            .partition(|packet| helper.is_some() && matches!(packet, Packet::Input(_) | Packet::Mode(_)));
-        link.send(for_guest).map_err(|error| format!("writing to the guest: {error}"))?;
-        if let Some(session) = &mut helper
-            && let Err(error) = session.send(for_helper)
-        {
-            report(&format!("the session helper went: {error}"));
-            helper = None;
-        }
+        send(&mut view, &mut link, &mut helper, report)?;
         if counted.1.elapsed() >= Duration::from_secs(5) {
             let rate = counted.0 as f64 / counted.1.elapsed().as_secs_f64();
             report(&format!("{rate:.1} frames a second"));
             counted = (0, Instant::now());
         }
     }
+}
+
+/// What the view has to say: the keyboard, the pointer and the window's size to a Windows guest's
+/// session helper when there is one, everything else (and all of it for a Linux guest) to the
+/// guest's screen.
+fn send(
+    view: &mut GuestView,
+    link: &mut Link,
+    helper: &mut Option<Link>,
+    report: Report,
+) -> Result<(), String> {
+    let (for_helper, for_guest): (Vec<Packet>, Vec<Packet>) = view
+        .outgoing()
+        .into_iter()
+        .partition(|packet| helper.is_some() && matches!(packet, Packet::Input(_) | Packet::Mode(_)));
+    link.send(for_guest).map_err(|error| format!("writing to the guest: {error}"))?;
+    if let Some(session) = helper
+        && let Err(error) = session.send(for_helper)
+    {
+        report(&format!("the session helper went: {error}"));
+        *helper = None;
+    }
+    Ok(())
 }
 
 /// Puts the cursor the window should have now on screen, if the pointer is over the window.
