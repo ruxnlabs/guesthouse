@@ -190,6 +190,7 @@ fn share(devices: &[Dxg], screen: &mut Screen, buffer_id: u64) -> io::Result<u64
         match device.share(file.as_fd()) {
             Ok(handle) => {
                 screen.device = Some(index);
+                eprintln!("presenter: buffers open on the adapter with LUID {:#x}", device.adapter_luid);
                 return Ok(handle);
             }
             Err(error) => last = error,

@@ -68,11 +68,6 @@ impl Ring {
             .flatten()
             .map(|buffer| buffer.buffer_id)
     }
-
-    /// A new viewer knows no ring: the next buffer starts one with everything seen again.
-    pub fn forget(&mut self) {
-        self.buffers.clear();
-    }
 }
 
 #[cfg(test)]
@@ -126,14 +121,5 @@ mod tests {
         assert_eq!(ring.released(2, 1), Some(4));
         assert_eq!(ring.released(1, 0), None);
         assert_eq!(ring.released(2, 7), None);
-    }
-
-    #[test]
-    fn a_new_viewer_gets_every_buffer_again() {
-        let mut ring = Ring::default();
-        ring.shown(buffer(3));
-        ring.shown(buffer(4));
-        ring.forget();
-        assert_eq!(ring.shown(buffer(4)), Step::NewRing { generation: 3, buffers: vec![buffer(4)], slot: 0 });
     }
 }
