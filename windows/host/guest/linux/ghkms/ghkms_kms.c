@@ -125,28 +125,42 @@ static const struct drm_plane_funcs ghkms_cursor_funcs = {
 	.format_mod_supported = ghkms_cursor_takes,
 };
 
-/* The connector: always connected; the presenter's size first, then the usual ones. */
+/*
+ * The connector: always connected. While a viewer's window has asked for a size, that mode alone:
+ * mutter re-applies its current mode on a hotplug while the mode is still listed, and takes the
+ * preferred one only once it isn't (seen: GNOME kept 1920x1440 while the window asked for others).
+ * Without a viewer, the preferred size first, then the usual ones.
+ */
 
 static int ghkms_get_modes(struct drm_connector *connector)
 {
 	struct ghkms_device *gh = to_ghkms(connector->dev);
 	struct drm_display_mode *mode;
 	u32 width, height, refresh;
-	int count;
+	bool asked;
+	int count = 0;
 
 	mutex_lock(&gh->lock);
 	width = gh->mode_width;
 	height = gh->mode_height;
 	refresh = gh->mode_refresh;
+	asked = gh->mode_asked;
 	mutex_unlock(&gh->lock);
 
-	count = drm_add_modes_noedid(connector, GHKMS_MAX_SIZE, GHKMS_MAX_SIZE);
+	if (!asked)
+		count = drm_add_modes_noedid(connector, GHKMS_MAX_SIZE, GHKMS_MAX_SIZE);
 	mode = drm_cvt_mode(connector->dev, width, height, refresh, true, false, false);
 	if (mode) {
+		/* CVT rounds the width down to a multiple of 8; the window is the width it is. The
+		 * front porch keeps the sync after it. */
+		mode->hdisplay = width;
+		drm_mode_set_name(mode);
 		mode->type |= DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
 		drm_mode_probed_add(connector, mode);
 		count++;
 	} else {
+		if (asked)
+			count = drm_add_modes_noedid(connector, GHKMS_MAX_SIZE, GHKMS_MAX_SIZE);
 		drm_set_preferred_mode(connector, width, height);
 	}
 	return count;

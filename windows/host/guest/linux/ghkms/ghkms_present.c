@@ -147,6 +147,8 @@ static struct drm_pending_vblank_event *ghkms_detach(struct ghkms_device *gh)
 	gh->presenter_file = NULL;
 	gh->adapter_luid = 0;
 	gh->hold = false;
+	/* With no viewer the usual sizes come back, from the next probe on. */
+	gh->mode_asked = false;
 	return ghkms_unhold(gh);
 }
 
@@ -263,6 +265,7 @@ int ghkms_mode_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
 	gh->mode_width = args->width;
 	gh->mode_height = args->height;
 	gh->mode_refresh = refresh;
+	gh->mode_asked = true;
 	mutex_unlock(&gh->lock);
 	drm_kms_helper_hotplug_event(drm);
 	return 0;

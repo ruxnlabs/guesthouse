@@ -57,6 +57,8 @@ struct ghkms_device {
 	struct drm_file *presenter_file;
 	u64 adapter_luid;
 	u32 mode_width, mode_height, mode_refresh;
+	/* The presenter asked for the mode (its viewer's window): offer it alone. */
+	bool mode_asked;
 	u64 sequence;
 	u32 shown_width, shown_height;
 	struct ghkms_shown primary_shown, cursor_shown;
