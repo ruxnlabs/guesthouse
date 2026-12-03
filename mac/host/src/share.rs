@@ -98,6 +98,9 @@ pub(crate) fn share_problem_with_home(
     }
     for machine in machines {
         let mut protected = vec![PathBuf::from(&machine.disk)];
+        for extra in &machine.extra_disks {
+            protected.push(PathBuf::from(&extra.path));
+        }
         if let Some(launch) = &machine.launch {
             protected.push(launch.firmware_vars.clone());
             protected.push(launch.firmware_code.clone());
@@ -277,6 +280,8 @@ mod tests {
             throwaway: false,
             delete_when_stopped: false,
             auto_snapshot: false,
+            disk_folder: None,
+            extra_disks: vec![],
             launch: None,
         }];
 

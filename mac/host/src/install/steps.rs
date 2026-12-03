@@ -314,15 +314,27 @@ impl RealSteps<'_> {
         Ok(Ended::Done)
     }
 
+    fn disk_path(&self) -> PathBuf {
+        let folder = self.folder();
+        fs::read_to_string(folder.join(MACHINE_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|json| json["disk"].as_str().map(|d| folder.join(d)))
+            .unwrap_or_else(|| folder.join("disk.img"))
+    }
+
     fn make_disk(&mut self) -> Result<Ended, StepError> {
         let folder = self.folder();
         fs::create_dir_all(&folder)
             .map_err(|e| StepError::new(format!("Cannot make {}: {e}", folder.display())))?;
+        let disk = self.disk_path();
+        let disk_parent = disk.parent().unwrap_or(&folder);
+        fs::create_dir_all(disk_parent)
+            .map_err(|e| StepError::new(format!("Cannot make {}: {e}", disk_parent.display())))?;
         let need = space_needed_after_installer_gb(self.setup.guest, self.setup.disk_gb);
-        if let Some(free) = fetch::free_bytes(&folder).filter(|_| self.setup.check_space) {
+        if let Some(free) = fetch::free_bytes(disk_parent).filter(|_| self.setup.check_space) {
             room_for(need, free)?;
         }
-        let disk = folder.join("disk.img");
         if !disk.exists() {
             File::create(&disk)
                 .and_then(|file| file.set_len(self.setup.disk_gb * 1024 * 1024 * 1024))
@@ -532,7 +544,7 @@ impl RealSteps<'_> {
     /// empty disk: its fresh disk is the image, which its first start then sets up.
     fn fresh_disk(&mut self) -> Result<(), StepError> {
         let folder = self.folder();
-        let disk = folder.join("disk.img");
+        let disk = self.disk_path();
         let size = self.setup.disk_gb * 1024 * 1024 * 1024;
         if matches!(self.setup.guest, Guest::Debian | Guest::Fedora) {
             self.image_disk(&folder, &disk, size)?;

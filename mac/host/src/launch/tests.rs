@@ -31,6 +31,7 @@ fn launch() -> Launch {
         host_socket: "/s/Run/win/host.sock".into(),
         host_control: "/s/Run/win/control.sock".into(),
         shared_folder: None,
+        extra_disks: vec![],
     }
 }
 
@@ -564,4 +565,28 @@ fn linux_shared_folder_adds_fw_cfg_and_virtio_9p_device() {
     );
     assert!(args.contains(&format!("virtio-9p-pci,fsdev=share,mount_tag={SHARE_MOUNT_TAG}")));
     assert!(qemu_env(&linux).is_empty());
+}
+
+#[test]
+fn extra_disks_append_nvme_drives_after_existing_devices() {
+    let mut vm = guarded();
+    vm.extra_disks = vec![
+        ExtraDiskLaunch { path: PathBuf::from("/Volumes/Fast,SSD/games.img"), read_only: false },
+        ExtraDiskLaunch { path: PathBuf::from("/m/win/archive.img"), read_only: true },
+    ];
+    let args = qemu_args(&vm);
+    let n = args.len();
+    assert_eq!(
+        &args[n - 8..],
+        &[
+            "-drive",
+            "if=none,id=extra1,format=raw,file=/Volumes/Fast,,SSD/games.img,discard=unmap",
+            "-device",
+            "nvme,drive=extra1,serial=extra1",
+            "-drive",
+            "if=none,id=extra2,format=raw,file=/m/win/archive.img,discard=unmap,readonly=on",
+            "-device",
+            "nvme,drive=extra2,serial=extra2",
+        ]
+    );
 }

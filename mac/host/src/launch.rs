@@ -154,6 +154,13 @@ pub struct SharedFolder {
     pub way: ShareWay,
 }
 
+/// An extra NVMe disk image attached to a VM launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraDiskLaunch {
+    pub path: PathBuf,
+    pub read_only: bool,
+}
+
 /// Everything the command line is made of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
@@ -215,6 +222,8 @@ pub struct Launch {
     pub host_control: PathBuf,
     /// Shared folder exposed to the guest for this run, if configured.
     pub shared_folder: Option<SharedFolder>,
+    /// Extra virtual NVMe disks attached after the main system disk.
+    pub extra_disks: Vec<ExtraDiskLaunch>,
 }
 
 /// Why a socket cannot live at one of `sockets`, if one is too long for a socket address.
@@ -261,6 +270,15 @@ impl Launch {
         ] {
             if !file.exists() {
                 return Some(format!("the {what} {} is not there", file.display()));
+            }
+        }
+        for (idx, disk) in self.extra_disks.iter().enumerate() {
+            if !disk.path.is_file() {
+                return Some(format!(
+                    "extra disk {} is not there: {}",
+                    idx + 1,
+                    disk.path.display()
+                ));
             }
         }
         None
@@ -400,6 +418,15 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         }
         add(&["-fsdev", &fsdev]);
         add(&["-device", &format!("virtio-9p-pci,fsdev=share,mount_tag={}", qemu_value(mount_tag))]);
+    }
+    for (idx, disk) in launch.extra_disks.iter().enumerate() {
+        let drive_id = format!("extra{}", idx + 1);
+        let mut drive = format!("if=none,id={drive_id},format=raw,file={},discard=unmap", value(&disk.path));
+        if disk.read_only {
+            drive += ",readonly=on";
+        }
+        add(&["-drive", &drive]);
+        add(&["-device", &format!("nvme,drive={drive_id},serial={drive_id}")]);
     }
     args
 }

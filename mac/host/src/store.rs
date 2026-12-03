@@ -133,6 +133,12 @@ struct Settings {
     /// Whether an automatic snapshot is taken before risky changes.
     #[serde(default)]
     auto_snapshot: bool,
+    /// Optional custom directory where the main disk image was stored.
+    #[serde(default)]
+    disk_folder: Option<String>,
+    /// Extra virtual NVMe disks attached to this machine.
+    #[serde(default)]
+    extra_disks: Vec<crate::extra_disks::ExtraDisk>,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -185,6 +191,10 @@ pub struct Machine {
     pub delete_when_stopped: bool,
     /// Whether an automatic snapshot is taken before risky changes.
     pub auto_snapshot: bool,
+    /// Optional custom directory where the main disk image was stored.
+    pub disk_folder: Option<String>,
+    /// Extra virtual NVMe disks attached to this machine (paths resolved).
+    pub extra_disks: Vec<crate::extra_disks::ExtraDisk>,
     #[serde(skip)]
     pub launch: Option<Launch>,
 }
@@ -253,6 +263,16 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         None
     };
     let delete_when_stopped = folder.join(crate::throwaway::DELETE_WHEN_STOPPED).exists();
+    let disk_folder = settings.disk_folder.filter(|p| !p.trim().is_empty());
+    let extra_disks = settings
+        .extra_disks
+        .into_iter()
+        .map(|d| crate::extra_disks::ExtraDisk {
+            path: resolve(folder, &d.path).display().to_string(),
+            label: d.label,
+            read_only: d.read_only,
+        })
+        .collect();
     Ok(Machine {
         id,
         name: settings.name,
@@ -283,6 +303,8 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         throwaway: settings.throwaway,
         delete_when_stopped,
         auto_snapshot: settings.auto_snapshot,
+        disk_folder,
+        extra_disks,
         launch,
     })
 }
@@ -468,6 +490,11 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         remote_socket: run_dir.join("remote.sock"),
         clipboard_socket: run_dir.join("clip.sock"),
         shared_folder: None,
+        extra_disks: settings
+            .extra_disks
+            .iter()
+            .map(|d| crate::launch::ExtraDiskLaunch { path: resolve(folder, &d.path), read_only: d.read_only })
+            .collect(),
         run_dir,
     })
 }

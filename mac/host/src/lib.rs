@@ -18,6 +18,7 @@ pub mod driver_update;
 pub mod driver_update_ffi;
 pub mod driver_version;
 pub mod duplicate;
+pub mod extra_disks;
 pub mod guest_graphics;
 pub mod input;
 pub mod install;

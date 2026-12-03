@@ -277,6 +277,7 @@ impl Agent {
                 password,
                 remote_desktop,
                 ssh,
+                disk_folder,
             } => match self.install_start(
                 &name,
                 &guest,
@@ -292,6 +293,7 @@ impl Agent {
                         remote_desktop: remote_desktop.unwrap_or(false),
                         ssh: ssh.unwrap_or(false),
                     },
+                    disk_folder: disk_folder.as_deref().filter(|s| !s.trim().is_empty()).map(PathBuf::from),
                     sizes: Sizes { cores, memory_mb, disk_gb },
                 },
             ) {
@@ -342,6 +344,7 @@ impl Agent {
                         remote_desktop: remote_desktop.unwrap_or(false),
                         ssh: ssh.unwrap_or(false),
                     },
+                    disk_folder: None,
                     sizes: Sizes { cores, memory_mb, disk_gb },
                 },
             ),

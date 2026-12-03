@@ -73,6 +73,17 @@ fn populate_copy(
         create::clone_or_copy(from, &dest.join(target))
             .map_err(|e| format!("Cannot copy {} for the duplicate: {e}", from.display()))?;
     }
+    let mut cloned_extras = Vec::with_capacity(source.extra_disks.len());
+    for (idx, extra) in source.extra_disks.iter().enumerate() {
+        let filename = format!("extra-{}.img", idx + 1);
+        create::clone_or_copy(Path::new(&extra.path), &dest.join(&filename))
+            .map_err(|e| format!("Cannot copy extra disk {} for the duplicate: {e}", idx + 1))?;
+        cloned_extras.push(serde_json::json!({
+            "path": filename,
+            "label": extra.label,
+            "read_only": extra.read_only,
+        }));
+    }
 
     let raw = fs::read_to_string(Path::new(&source.folder).join(MACHINE_FILE))
         .map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
@@ -90,6 +101,11 @@ fn populate_copy(
         map.insert("option_rom".into(), ROM_FILE.into());
     } else {
         map.remove("option_rom");
+    }
+    if cloned_extras.is_empty() {
+        map.remove("extra_disks");
+    } else {
+        map.insert("extra_disks".into(), serde_json::Value::Array(cloned_extras));
     }
     for key in DROP_KEYS {
         map.remove(*key);

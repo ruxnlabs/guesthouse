@@ -43,6 +43,7 @@ impl Scratch {
             firmware_code: self.source("in-code.fd", b"code"),
             firmware_vars: self.source("in-vars.fd", b"vars"),
             option_rom: None,
+            disk_folder: None,
             host_memory_mb: 16384,
             host_cores: 10,
         }
@@ -242,4 +243,24 @@ fn raw_disk_can_grow_and_shrink_or_invalid_sizes_are_refused() {
 
     fs::write(&disk, b"QFI\xfbhello").unwrap();
     assert!(grow_disk(&s.machines(), &id, 4).unwrap_err().contains("qcow2"));
+}
+
+#[test]
+fn custom_disk_folder_places_main_disk_outside_machine_folder() {
+    let s = Scratch::new();
+    let custom = s.0.join("FastSSD");
+    fs::create_dir_all(&custom).unwrap();
+    let mut request = s.request("Custom Disk");
+    request.disk_folder = Some(custom.clone());
+
+    let id = create(&s.machines(), &request).unwrap();
+    let machine = store::find(&s.machines(), &id).unwrap();
+    let expected = custom.canonicalize().unwrap().join(format!("{id}.img"));
+    assert_eq!(PathBuf::from(&machine.disk), expected);
+    assert!(expected.is_file());
+    assert!(!s.machines().join(&id).join("disk.img").exists());
+    assert_eq!(
+        machine.disk_folder.as_deref(),
+        Some(custom.canonicalize().unwrap().to_string_lossy().as_ref())
+    );
 }

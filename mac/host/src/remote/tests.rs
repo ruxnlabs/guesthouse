@@ -32,6 +32,7 @@ fn launch() -> Launch {
         host_socket: "/s/Run/w/host.sock".into(),
         host_control: "/s/Run/w/control.sock".into(),
         shared_folder: None,
+        extra_disks: vec![],
     }
 }
 
@@ -110,6 +111,7 @@ fn machines_with(names: &[&str]) -> (Scratch, PathBuf) {
             firmware_code: source("code"),
             firmware_vars: source("vars"),
             option_rom: None,
+            disk_folder: None,
             host_memory_mb: 16384,
             host_cores: 8,
         };

@@ -101,6 +101,9 @@ pub enum Op {
         /// Enable OpenSSH Server during setup.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ssh: Option<bool>,
+        /// Optional custom folder where the machine's main disk image should live.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk_folder: Option<String>,
     },
     /// What the person chose at a failure: `try_again`, `choose_installer` (with `path`) or
     /// `open_without_driver`.

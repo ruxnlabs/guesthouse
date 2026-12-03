@@ -48,6 +48,12 @@ pub fn prepare_run(machine: &store::Machine, launch: &mut Launch) -> Result<(), 
             .map_err(|e| format!("Cannot prepare throwaway firmware settings: {e}"))?;
         launch.disk = scratch_disk;
         launch.firmware_vars = scratch_vars;
+        for (idx, disk) in launch.extra_disks.iter_mut().enumerate() {
+            let scratch_extra = scratch.join(format!("extra-{}.img", idx + 1));
+            create::clone_or_copy(&disk.path, &scratch_extra)
+                .map_err(|e| format!("Cannot prepare throwaway extra disk {}: {e}", idx + 1))?;
+            disk.path = scratch_extra;
+        }
         Ok(())
     })();
 
@@ -154,6 +160,7 @@ mod tests {
             host_socket: PathBuf::from("/tmp/host.sock"),
             host_control: PathBuf::from("/tmp/hc.sock"),
             shared_folder: None,
+            extra_disks: vec![],
         };
 
         prepare_run(&machine, &mut launch).unwrap();

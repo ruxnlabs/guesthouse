@@ -36,22 +36,52 @@ pub fn create_machine(
     cores: u32,
     memory_mb: u64,
 ) -> Result<String, String> {
+    create_machine_in(machines, name, guest, cores, memory_mb, None)
+}
+
+/// Makes the machine's folder and file, optionally placing its main disk inside `disk_folder`.
+pub fn create_machine_in(
+    machines: &Path,
+    name: &str,
+    guest: Guest,
+    cores: u32,
+    memory_mb: u64,
+    disk_folder: Option<&Path>,
+) -> Result<String, String> {
     if let Some(problem) = create::name_problem(machines, None, name) {
         return Err(problem);
     }
+    let clean_dir = disk_folder.filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = clean_dir
+        && let Some(problem) = crate::extra_disks::disk_folder_problem(machines, dir)
+    {
+        return Err(problem);
+    }
     let id = create::pick_id(machines, name)?;
+    let custom_disk = clean_dir
+        .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()).join(format!("{id}.img")));
+    if let Some(ref target) = custom_disk
+        && target.exists()
+    {
+        return Err(format!("A disk image already exists at {}", target.display()));
+    }
     let folder = machines.join(&id);
     fs::create_dir_all(&folder).map_err(|e| format!("Cannot make {}: {e}", folder.display()))?;
+    let disk_entry = custom_disk.as_ref().map_or_else(|| "disk.img".to_string(), |p| p.display().to_string());
     let mut settings = serde_json::json!({
         "name": name.trim(),
         "kind": guest.machine_kind(),
         "cores": cores,
         "memory_mb": memory_mb,
-        "disk": "disk.img",
+        "disk": disk_entry,
         "firmware_code": "code.fd",
         "firmware_vars": "vars.fd",
         "graphics": "guarded",
     });
+    if let Some(dir) = clean_dir {
+        let real_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        settings["disk_folder"] = real_dir.display().to_string().into();
+    }
     // A Linux machine the app installs takes its programs to Kosmodrom; its guest goes to the
     // device by itself when this Mac has no Kosmodrom.
     if guest.machine_kind() == crate::launch::LINUX {

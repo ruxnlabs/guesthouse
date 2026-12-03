@@ -70,6 +70,7 @@ pub fn config_fingerprint(machine: &store::Machine) -> String {
         "memory_mb": machine.memory_mb,
         "graphics": machine.graphics,
         "guest_graphics": machine.guest_graphics,
+        "extra_disks": machine.extra_disks,
     });
     let mut hasher = Sha256::new();
     hasher.update(summary.to_string().as_bytes());
