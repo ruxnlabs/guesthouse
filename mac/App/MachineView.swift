@@ -17,6 +17,16 @@ enum MachineTab: String, CaseIterable, Identifiable {
         case .details: "Details"
         }
     }
+
+    var systemImage: String {
+        switch self {
+        case .overview: "rectangle.on.rectangle"
+        case .sharing: "person.2"
+        case .hardware: "cpu"
+        case .snapshots: "clock.arrow.circlepath"
+        case .details: "info.circle"
+        }
+    }
 }
 
 /// A machine's pane: the toolbar that runs it, tabs, and the tab chosen.
@@ -39,25 +49,22 @@ struct MachineView: View {
         }
     }
 
-    /// The sections are a segmented control in the toolbar, as in Mac apps with a few pages.
+    /// The sections sit in a horizontally scrollable strip above the pane so narrow windows or
+    /// added tabs never overflow the toolbar.
     private var tabs: some View {
-        ScrollView {
-            content
-                .padding(20)
-                .environment(\.paneWidth, max(0, paneWidth - 40))
+        VStack(spacing: 0) {
+            tabBar
+            Divider()
+            ScrollView {
+                content
+                    .padding(20)
+                    .environment(\.paneWidth, max(0, paneWidth - 40))
+            }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { paneWidth = $0 }
         .navigationTitle(machine.name)
         .navigationSubtitle(MachineFormat.kindDescription(machine.kind))
         .toolbar {
-            ToolbarItem(placement: .principal) {
-                Picker("Section", selection: $tab) {
-                    ForEach(MachineTab.allCases) { Text($0.title).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-            }
             MachineToolbar(machine: machine, dialogs: $dialogs)
         }
         .machineDialogs(machine: machine, dialogs: $dialogs)
@@ -66,6 +73,30 @@ struct MachineView: View {
                 tab = request
                 library.tabRequest = nil
             }
+        }
+    }
+
+    private var tabBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(MachineTab.allCases) { item in
+                    let selected = tab == item
+                    Button {
+                        tab = item
+                    } label: {
+                        Label(item.title, systemImage: item.systemImage)
+                            .font(.subheadline.weight(selected ? .semibold : .regular))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .foregroundStyle(selected ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
+                            .background(selected ? AnyShapeStyle(.tint) : AnyShapeStyle(Color.primary.opacity(0.06)),
+                                        in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
         }
     }
 
