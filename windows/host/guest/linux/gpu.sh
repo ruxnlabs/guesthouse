@@ -114,7 +114,12 @@ if [ -f "$here/ssh-from.sh" ] && [ -d /etc/ssh/sshd_config.d ]; then
         if [ -f "$ssh_from" ]; then cp "$ssh_from" "$ssh_from.old"; fi
         mv "$ssh_from.new" "$ssh_from"
         if said=$(sshd -t 2>&1); then
-            systemctl try-reload-or-restart ssh.service 2>&1 | say_each ssh
+            # sshd is ssh.service on Ubuntu, sshd.service on Fedora.
+            for unit in ssh.service sshd.service; do
+                if systemctl cat "$unit" > /dev/null 2>&1; then
+                    systemctl try-reload-or-restart "$unit" 2>&1 | say_each ssh
+                fi
+            done
         else
             printf '%s\n' "$said" | say_each ssh
             if [ -f "$ssh_from.old" ]; then mv "$ssh_from.old" "$ssh_from"; else rm -f "$ssh_from"; fi
