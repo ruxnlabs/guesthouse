@@ -5,7 +5,7 @@
 //! guest runs, it holds the host's GPU files, which the guest mounts at /usr/lib/wsl as WSL has them:
 //! the libraries from WSL and from the GPU's driver, and the driver's folder from the driver store.
 
-use super::prepare::{BYTES_PER_GB, attach_new, diskpart, free_letters, new_password, write, write_account};
+use super::prepare::{BYTES_PER_GB, attach_new, diskpart, new_password, write, write_account};
 use super::volumes;
 use crate::events::Sink;
 use crate::guest::fedora;
@@ -119,15 +119,15 @@ fn make(
     let size = files_disk_bytes(card);
     sink.note(format!("Making its files disk, {} ({} GB).", files.display(), size / BYTES_PER_GB));
     disk::create_vhdx(files, size).map_err(|error| error.to_string())?;
-    let (_attached, number) = attach_new(files)?;
-    let [letter] = free_letters()?;
-    let _letter = super::prepare::HeldLetters(vec![letter]);
-    diskpart(
-        number,
-        &format!("create partition efi\nformat quick fs=fat32 label=\"{LABEL}\"\nassign letter={letter}\n"),
-        &[letter],
-    )?;
-    let root = PathBuf::from(format!("{letter}:\\"));
+    let (attached, number) = attach_new(files)?;
+    // No drive letter: the volume is written by its own path, as at every start (refresh_disk). A
+    // letter given here stayed taken after the disk was detached (seen: none left after nine makes).
+    diskpart(number, &format!("create partition efi\nformat quick fs=fat32 label=\"{LABEL}\"\n"), &[])?;
+    let found = volumes(&attached)?;
+    let [volume] = found.as_slice() else {
+        return Err(format!("{} has {} volumes after formatting, and one was made.", files.display(), found.len()));
+    };
+    let root = volume.root.clone();
     let guest = GuestVolume::open(&root).map_err(|error| format!("{}: {error}", root.display()))?;
 
     for (from, to) in BOOT_FILES {
