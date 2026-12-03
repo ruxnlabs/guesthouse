@@ -1,0 +1,16 @@
+[package]
+name = "guesthouse-presenter"
+description = "A Linux guest's screen for the Windows host: the compositor's own buffers on ghkms, shared with the host as they are, and each frame announced on a Hyper-V socket in the shared frame messages."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Raw ioctls on ghkms and dxgkrnl, an eventfd and a vsock socket, none of which std offers.
+libc = "0.2"
+guesthouse-frames-core.workspace = true
+
+[lints]
+workspace = true

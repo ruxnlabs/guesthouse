@@ -1,0 +1,249 @@
+//! One viewer's connection: become ghkms's presenter, and for each commit tell the host which buffer
+//! is on screen, sharing each buffer once; give ghkms back what the host releases; follow the
+//! window's size; send the cursor's picture and place. Ends when the host goes.
+
+use crate::dxg::Dxg;
+use crate::ghkms::{BUFFER_D3D12, BUFFER_MEMORY, Ghkms, Plane};
+use crate::ring::{Ring, Shown, Step};
+use crate::vsock::Stream;
+use guesthouse_frames_core::wire::{CursorImage, Handles, Packet, Reassembly};
+use guesthouse_frames_core::{
+    Colour, CursorMove, CursorShape, Descriptor, Format, Frame, Message, Ring as RingMessage,
+};
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+
+/// What is known of the screen as the host last heard it.
+struct Screen {
+    ring: Ring,
+    /// Each buffer's dxg fd, kept so a new ring can share it again.
+    files: HashMap<u64, OwnedFd>,
+    /// The device the buffers open on, found with the first one.
+    device: Option<usize>,
+    sequence: u64,
+    blank: bool,
+    cursor_wanted: bool,
+    cursor_buffer: u64,
+    cursor_at: Option<(i32, i32)>,
+}
+
+pub fn serve(ghkms: &Ghkms, devices: &[Dxg], mut stream: Stream) -> io::Result<()> {
+    // SAFETY: an eventfd this owns.
+    let event =
+        unsafe { OwnedFd::from_raw_fd(check(libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK))?) };
+    ghkms.present(event.as_raw_fd(), 0)?;
+    let result = run(ghkms, devices, &mut stream, &event);
+    ghkms.stop_presenting();
+    result
+}
+
+fn check(result: libc::c_int) -> io::Result<libc::c_int> {
+    if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result) }
+}
+
+fn run(ghkms: &Ghkms, devices: &[Dxg], stream: &mut Stream, event: &OwnedFd) -> io::Result<()> {
+    let mut screen = Screen {
+        ring: Ring::default(),
+        files: HashMap::new(),
+        device: None,
+        sequence: 0,
+        blank: false,
+        cursor_wanted: false,
+        cursor_buffer: 0,
+        cursor_at: None,
+    };
+    let mut incoming = Reassembly::default();
+    let mut bytes = vec![0u8; 64 * 1024];
+    loop {
+        let mut watched = [
+            libc::pollfd { fd: event.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: stream.raw(), events: libc::POLLIN, revents: 0 },
+        ];
+        // SAFETY: two pollfds of our own.
+        if unsafe { libc::poll(watched.as_mut_ptr(), 2, 1000) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if watched[1].revents != 0 {
+            let read = stream.read(&mut bytes)?;
+            if read == 0 {
+                return Ok(());
+            }
+            incoming.feed(&bytes[..read]);
+            while let Some(packet) = incoming.take().map_err(io::Error::other)? {
+                from_host(ghkms, &mut screen, packet)?;
+            }
+        }
+        if watched[0].revents != 0 {
+            let mut count = 0u64;
+            // SAFETY: an eventfd's counter is eight bytes.
+            unsafe { libc::read(event.as_raw_fd(), (&raw mut count).cast(), 8) };
+            let packets = commit(ghkms, devices, &mut screen)?;
+            for packet in packets {
+                stream.write_all(&packet.encode())?;
+            }
+        }
+    }
+}
+
+fn from_host(ghkms: &Ghkms, screen: &mut Screen, packet: Packet) -> io::Result<()> {
+    match packet {
+        Packet::Message(Message::Release(release)) => {
+            if let Some(buffer) = screen.ring.released(release.generation, release.slot) {
+                ghkms.release(buffer)?;
+            }
+        }
+        Packet::Message(Message::CursorWanted) => {
+            screen.cursor_wanted = true;
+            screen.cursor_buffer = 0;
+        }
+        Packet::Mode(mode) => {
+            let refresh = mode.refresh_millihertz.div_ceil(1000);
+            if let Err(error) = ghkms.mode(mode.width, mode.height, refresh) {
+                eprintln!("presenter: the screen can't be {}x{}: {error}", mode.width, mode.height);
+            }
+        }
+        Packet::Message(Message::Hello(_)) => {}
+        other => return Err(io::Error::other(format!("the host sent what only a guest sends: {other:?}"))),
+    }
+    Ok(())
+}
+
+/// What a commit means for the host.
+fn commit(ghkms: &Ghkms, devices: &[Dxg], screen: &mut Screen) -> io::Result<Vec<Packet>> {
+    let scanout = ghkms.scanout()?;
+    let mut packets = Vec::new();
+    let primary = scanout.primary;
+    if primary.kind == BUFFER_D3D12 {
+        screen.blank = false;
+        packets.extend(frame(ghkms, devices, screen, &primary)?);
+    } else if !screen.blank {
+        screen.blank = true;
+        packets.push(Packet::NoPicture);
+    }
+    if screen.cursor_wanted {
+        packets.extend(cursor(ghkms, screen, &scanout.cursor));
+    }
+    ghkms.close(primary.handle);
+    ghkms.close(scanout.cursor.handle);
+    Ok(packets)
+}
+
+fn frame(ghkms: &Ghkms, devices: &[Dxg], screen: &mut Screen, plane: &Plane) -> io::Result<Vec<Packet>> {
+    let shown = Shown {
+        buffer_id: plane.buffer_id,
+        width: plane.width,
+        height: plane.height,
+        pitch: plane.pitch,
+        format: plane.format,
+        modifier: plane.modifier,
+    };
+    if !screen.files.contains_key(&plane.buffer_id) {
+        screen.files.insert(plane.buffer_id, ghkms.export(plane.handle)?);
+    }
+    let mut packets = Vec::new();
+    let (generation, slot) = match screen.ring.shown(shown) {
+        Step::Show { generation, slot } => (generation, slot),
+        Step::NewRing { generation, buffers, slot } => {
+            let mut handles = Vec::new();
+            for buffer in &buffers {
+                handles.push(share(devices, screen, buffer.buffer_id)?);
+            }
+            let ring = RingMessage { generation, slots: buffers.len() as u32, size: shown.size() };
+            packets.push(Packet::Message(Message::Ring(ring)));
+            packets.push(Packet::Handles(Handles { generation, handles }));
+            screen.files.retain(|id, _| buffers.iter().any(|buffer| buffer.buffer_id == *id));
+            (generation, slot)
+        }
+    };
+    screen.sequence += 1;
+    let format = Format { fourcc: plane.format, modifier: plane.modifier };
+    let descriptor = Descriptor {
+        width: plane.width,
+        height: plane.height,
+        stride: plane.pitch,
+        offset: 0,
+        format,
+        colour: Colour::SRGB,
+    };
+    packets.push(Packet::Message(Message::Frame(Frame {
+        generation,
+        slot,
+        sequence: screen.sequence,
+        descriptor,
+    })));
+    Ok(packets)
+}
+
+/// Shares a buffer with the host, on the device it opens on.
+fn share(devices: &[Dxg], screen: &mut Screen, buffer_id: u64) -> io::Result<u64> {
+    let file = screen.files.get(&buffer_id).ok_or_else(|| io::Error::other("a buffer with no file"))?;
+    if let Some(index) = screen.device {
+        return devices[index].share(file.as_fd());
+    }
+    let mut last = io::Error::other("no adapter in this guest");
+    for (index, device) in devices.iter().enumerate() {
+        match device.share(file.as_fd()) {
+            Ok(handle) => {
+                screen.device = Some(index);
+                return Ok(handle);
+            }
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+fn cursor(ghkms: &Ghkms, screen: &mut Screen, plane: &Plane) -> Vec<Packet> {
+    let mut packets = Vec::new();
+    let visible = plane.kind == BUFFER_MEMORY;
+    if visible && plane.buffer_id != screen.cursor_buffer {
+        if let Some(pixels) = read_cursor(ghkms, plane) {
+            screen.cursor_buffer = plane.buffer_id;
+            let shape = screen.cursor_buffer as u32;
+            let size = plane.pitch * plane.height;
+            let hot = CursorShape {
+                shape,
+                width: plane.width,
+                height: plane.height,
+                pitch: plane.pitch,
+                hot_x: 0,
+                hot_y: 0,
+                size,
+            };
+            packets.push(Packet::Message(Message::CursorShape(hot)));
+            packets.push(Packet::CursorImage(CursorImage { shape, pixels }));
+        }
+    }
+    let at = visible.then_some((plane.x, plane.y));
+    if at != screen.cursor_at {
+        screen.cursor_at = at;
+        let (x, y) = at.unwrap_or((0, 0));
+        packets.push(Packet::Message(Message::CursorMove(CursorMove { x, y, visible, sdr_white_nits: 0 })));
+    }
+    packets
+}
+
+/// A cursor's pixels, from its memory buffer. Only when the cursor changes, and small.
+fn read_cursor(ghkms: &Ghkms, plane: &Plane) -> Option<Vec<u8>> {
+    let length = plane.pitch as usize * plane.height as usize;
+    if plane.width > 256 || plane.height > 256 || length == 0 {
+        return None;
+    }
+    let file = ghkms.prime(plane.handle).ok()?;
+    // SAFETY: a read-only shared mapping of the dma-buf, unmapped before returning.
+    unsafe {
+        let map =
+            libc::mmap(std::ptr::null_mut(), length, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), 0);
+        if map == libc::MAP_FAILED {
+            return None;
+        }
+        let pixels = std::slice::from_raw_parts(map.cast::<u8>(), length).to_vec();
+        libc::munmap(map, length);
+        Some(pixels)
+    }
+}

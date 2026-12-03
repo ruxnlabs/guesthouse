@@ -1344,6 +1344,14 @@ name = "guesthouse-p9"
 version = "0.14.1"
 
 [[package]]
+name = "guesthouse-presenter"
+version = "0.14.1"
+dependencies = [
+ "guesthouse-frames-core",
+ "libc",
+]
+
+[[package]]
 name = "guesthouse-pvg-host"
 version = "0.14.1"
 dependencies = [
