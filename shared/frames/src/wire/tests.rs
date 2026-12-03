@@ -13,6 +13,8 @@ fn every_kind() -> Vec<Packet> {
         Packet::NoPicture,
         Packet::Mode(Mode { width: 2560, height: 1440, refresh_millihertz: 144_000 }),
         Packet::CursorImage(CursorImage { shape: 9, pixels: vec![0xff; 32 * 32 * 4] }),
+        Packet::Input(Input::MoveTo { x: 100.5, y: 3.0 }),
+        Packet::Input(Input::Key { code: 30, down: false }),
     ]
 }
 
@@ -117,5 +119,13 @@ fn the_largest_cursor_a_viewer_takes_fits_in_one_packet() {
 fn a_cursor_image_with_no_shape_number_is_malformed() {
     let mut bytes = Packet::CursorImage(CursorImage { shape: 1, pixels: Vec::new() }).encode();
     bytes.truncate(bytes.len() - 4);
+    assert_eq!(Packet::decode(&bytes[4..]), Err(WireError::Malformed));
+}
+
+#[test]
+fn an_input_line_that_isnt_one_is_malformed() {
+    let mut bytes = Packet::Input(Input::Key { code: 30, down: true }).encode();
+    let last = bytes.len() - 1;
+    bytes[last] = b'7';
     assert_eq!(Packet::decode(&bytes[4..]), Err(WireError::Malformed));
 }

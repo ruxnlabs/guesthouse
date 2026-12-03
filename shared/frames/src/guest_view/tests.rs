@@ -160,6 +160,8 @@ fn a_viewers_own_packets_from_the_guest_end_the_stream() {
     let mode = Mode { width: 1, height: 1, refresh_millihertz: 0 };
     assert_eq!(view.take(Packet::Mode(mode)), Err(Refused::ViewerPacket));
     assert_eq!(view.take(Packet::Message(Message::CursorWanted)), Err(Refused::ViewerPacket));
+    let key = Input::Key { code: 30, down: true };
+    assert_eq!(view.take(Packet::Input(key)), Err(Refused::ViewerPacket));
 }
 
 #[test]
@@ -168,4 +170,14 @@ fn a_resize_goes_out_as_a_mode() {
     let mode = Mode { width: 2560, height: 1440, refresh_millihertz: 144_000 };
     view.resize(mode);
     assert_eq!(view.outgoing(), vec![Packet::Mode(mode)]);
+}
+
+#[test]
+fn input_goes_out_in_the_order_it_came() {
+    let mut view = ready();
+    let moved = Input::MoveTo { x: 10.0, y: 20.0 };
+    let pressed = Input::Button { code: crate::input::BUTTON_LEFT, down: true };
+    view.input(moved);
+    view.input(pressed);
+    assert_eq!(view.outgoing(), vec![Packet::Input(moved), Packet::Input(pressed)]);
 }

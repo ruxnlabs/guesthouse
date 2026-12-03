@@ -9,6 +9,7 @@
 //! - [`Packet::Mode`]: the size and refresh the viewer's window wants the guest's screen to be.
 //! - [`Packet::CursorImage`]: right after a [`CursorShape`](crate::CursorShape), its pixels, which
 //!   `frame-socket` passes as a sealed file.
+//! - [`Packet::Input`]: the viewer's keyboard and pointer, one [`Input`] line as its body.
 //!
 //! A packet is a little-endian u32 length, then that many bytes: the magic number, the wire's
 //! version, the kind, and the body. A [`Packet::Message`]'s body is the message's own bytes, as
@@ -18,6 +19,7 @@
 
 use std::fmt;
 
+use crate::input::Input;
 use crate::{DecodeError, MOST_SLOTS, Message};
 
 /// The Hyper-V socket port (as a Linux guest's vsock port) a guest's screen listens on, and a
@@ -33,6 +35,7 @@ const HANDLES: u16 = 2;
 const NO_PICTURE: u16 = 3;
 const MODE: u16 = 4;
 const CURSOR_IMAGE: u16 = 5;
+const INPUT: u16 = 6;
 const HEADER: usize = 8;
 
 /// The buffers of a ring's slots, in slot order, as handle values in the process that opens them.
@@ -62,13 +65,14 @@ pub struct CursorImage {
     pub pixels: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Packet {
     Message(Message),
     Handles(Handles),
     NoPicture,
     Mode(Mode),
     CursorImage(CursorImage),
+    Input(Input),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +131,7 @@ impl Packet {
                 body.extend(&image.pixels);
                 (CURSOR_IMAGE, body)
             }
+            Self::Input(input) => (INPUT, input.line().into_bytes()),
         };
         let length = (HEADER + body.len()) as u32;
         let mut bytes = Vec::with_capacity(4 + length as usize);
@@ -173,6 +178,11 @@ impl Packet {
             CURSOR_IMAGE if body.len() >= 4 => {
                 Ok(Self::CursorImage(CursorImage { shape: u32_at(body, 0)?, pixels: body[4..].to_vec() }))
             }
+            INPUT => std::str::from_utf8(body)
+                .ok()
+                .and_then(Input::parse)
+                .map(Self::Input)
+                .ok_or(WireError::Malformed),
             NO_PICTURE | MODE | CURSOR_IMAGE => Err(WireError::Malformed),
             other => Err(WireError::UnknownKind(other)),
         }

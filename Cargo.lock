@@ -999,6 +999,7 @@ dependencies = [
  "guesthouse-catalog-core",
  "guesthouse-daemon",
  "guesthouse-download-core",
+ "guesthouse-frames-core",
  "guesthouse-guest-names-core",
  "guesthouse-idle-core",
  "guesthouse-install-steps-core",

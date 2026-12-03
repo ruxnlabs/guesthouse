@@ -8,6 +8,7 @@
 //! stream ([`Refused`]). A frame that can't be shown is released straight away, so the guest never
 //! runs out of slots because of this side.
 
+use crate::input::Input;
 use crate::viewing::{Newest, RingCheck, release};
 use crate::wire::{CursorImage, Handles, Mode, Packet};
 use crate::{CursorMove, CursorShape, Format, Frame, Hello, Message};
@@ -96,7 +97,8 @@ impl GuestView {
             }
             Packet::Message(Message::Light(_)) => Ok(Change::Nothing),
             Packet::Message(Message::Release(_) | Message::Hello(_) | Message::CursorWanted)
-            | Packet::Mode(_) => Err(Refused::ViewerPacket),
+            | Packet::Mode(_)
+            | Packet::Input(_) => Err(Refused::ViewerPacket),
         }
     }
 
@@ -145,6 +147,11 @@ impl GuestView {
     /// The window wants the guest's screen this size.
     pub fn resize(&mut self, mode: Mode) {
         self.outgoing.push(Packet::Mode(mode));
+    }
+
+    /// The person's keyboard or pointer, for the guest.
+    pub fn input(&mut self, input: Input) {
+        self.outgoing.push(Packet::Input(input));
     }
 
     /// What to send the guest now.

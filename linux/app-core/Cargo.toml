@@ -37,6 +37,8 @@ name = "guesthouse-remote-view"
 path = "src/bin/remote_view.rs"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# The input lines a GPU guest's session reads, shared with the Windows host's viewer.
+guesthouse-frames-core.workspace = true
 # The NVIDIA backend's driver profiles, so setup knows the daemon's branches. It opens nothing.
 guesthouse-backend-nvidia.workspace = true
 # Whether a newer release is out, as every host decides it.
