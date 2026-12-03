@@ -1448,6 +1448,14 @@ impl Main {
             }
         }
         match (job, answer) {
+            (Job::View(_), Ok(Answer::Ok)) => {}
+            (Job::View(name), Ok(Answer::Refused { reason })) => {
+                // A guest whose screen Guesthouse's viewer can't show yet is shown by remoteman's.
+                self.tell(format!("{reason} Showing {name} in remoteman's viewer instead."), false);
+                if self.live {
+                    let _ = self.jobs.send(Job::Screen(name));
+                }
+            }
             (Job::Change(name, _), Ok(Answer::Ok)) => {
                 self.tell(format!("{name}'s settings are saved, for when it next starts."), false)
             }
@@ -2081,7 +2089,8 @@ impl Component for Main {
                 }
             }
             Message::SignIn => self.ask(Job::Account),
-            Message::Screen => self.ask(Job::Screen),
+            // Guesthouse's own viewer first; remoteman's while a guest has no screen for it yet.
+            Message::Screen => self.ask(Job::View),
             Message::Console => self.open_console(),
             Message::Reconnect => {
                 if let Some(open) = &mut self.console {

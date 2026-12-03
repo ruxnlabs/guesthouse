@@ -25,12 +25,14 @@
 #    workspace has the guesthouse-guest-share package, and says so when it doesn't;
 # 4. gathers the files to install (the payload) in the out folder's payload\:
 #      guesthouse-service.exe, guesthouse-serial-relay.exe (it has to be beside the service),
+#      guesthouse-viewer.exe (beside the service too: it starts it, for each machine's own screen),
 #      guesthouse-hcs-boot.exe, setup.ps1 (windows\installer), LICENSE, THIRD-PARTY.md (with the
 #      remoteman files this installer carries added at its end), GPL-3.0.txt (the GPL 3 that
 #      FFmpeg's LGPL 3 builds on), app\ (the app and the Windows App Runtime beside it),
 #      screen\remoteman-host-setup.exe (as it is: the service runs it in each Windows guest),
 #      viewer\ (the viewer's zip unpacked, remoteman.exe in it: the app starts that), and
 #      guest\nvapi64.dll (the NVAPI wrapper the service gives a guest on an NVIDIA card),
+#      guest\guesthouse-screen-helper.exe (a Windows guest's session helper for that screen),
 #      guest\guesthouse-guest-share.exe and guest\winfsp.msi (as it is) with guest\WinFsp-License.txt
 #      (what the service gives a guest with a shared folder), and WinFsp's licence in THIRD-PARTY.md;
 # 5. builds the installer (windows\setup) and packs the Windows App Runtime its pages
@@ -268,7 +270,7 @@ try {
 
         Invoke-Native 'the build' {
             cargo build --release --locked -p guesthouse-service -p guesthouse-host-windows -p guesthouse-hcs-boot `
-                -p guesthouse-nvapi-shim
+                -p guesthouse-nvapi-shim -p guesthouse-screen-windows -p guesthouse-screen-helper
         }
         # The program a Windows guest mounts its shared folder with. Its package may not be in the
         # workspace yet, and then the installer is built without it.
@@ -309,12 +311,13 @@ try {
         $Payload = Join-Path $Out 'payload'
         if (Test-Path $Payload) { Remove-Item -Recurse -Force $Payload }
         New-Item -ItemType Directory -Force $Payload | Out-Null
-        foreach ($exe in 'guesthouse-service.exe', 'guesthouse-serial-relay.exe', 'guesthouse-hcs-boot.exe') {
+        foreach ($exe in 'guesthouse-service.exe', 'guesthouse-serial-relay.exe', 'guesthouse-viewer.exe', 'guesthouse-hcs-boot.exe') {
             Copy-Item (Join-Path $release $exe) $Payload
         }
         Copy-Item (Join-Path $root 'windows\installer\setup.ps1'), (Join-Path $root 'LICENSE'), (Join-Path $root 'THIRD-PARTY.md') $Payload
         New-Item -ItemType Directory -Force (Join-Path $Payload 'guest') | Out-Null
         Copy-Item (Join-Path $release 'nvapi64.dll') (Join-Path $Payload 'guest')
+        Copy-Item (Join-Path $release 'guesthouse-screen-helper.exe') (Join-Path $Payload 'guest')
         if ($shareExe) { Copy-Item $shareExe (Join-Path $Payload 'guest') }
         Add-Winfsp $winfspPin $Payload
         if ($appFolder) { Copy-Item -Recurse $appFolder (Join-Path $Payload 'app') }
