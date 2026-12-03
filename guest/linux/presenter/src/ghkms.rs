@@ -99,6 +99,8 @@ const IOCTL_SCANOUT: u64 = ioc(READ, COMMAND + 3, std::mem::size_of::<Scanout>()
 const IOCTL_MODE: u64 = ioc(WRITE, COMMAND + 4, std::mem::size_of::<ModeArgs>());
 const IOCTL_INFO: u64 = ioc(READ, COMMAND + 5, std::mem::size_of::<Info>());
 const IOCTL_RELEASE: u64 = ioc(WRITE, COMMAND + 6, std::mem::size_of::<ReleaseArgs>());
+/// DRM_IOCTL_DROP_MASTER, _IO('d', 0x1f).
+const IOCTL_DROP_MASTER: u64 = 0x641f;
 const IOCTL_GEM_CLOSE: u64 = ioc(WRITE, 0x09, std::mem::size_of::<GemClose>());
 const IOCTL_PRIME_HANDLE_TO_FD: u64 = ioc(READ | WRITE, 0x2d, std::mem::size_of::<PrimeHandle>());
 
@@ -123,6 +125,10 @@ pub struct Ghkms {
 impl Ghkms {
     pub fn open() -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(true).custom_flags(libc::O_CLOEXEC).open(PATH)?;
+        // Root's first open of a card with no master makes it the master, and then the compositor
+        // can't be: the presenter needs none of a master's rights, so it gives them up at once.
+        // SAFETY: an ioctl with no argument on our own file; it fails harmlessly when not master.
+        unsafe { libc::ioctl(file.as_raw_fd(), IOCTL_DROP_MASTER as _) };
         let mut info = Info::default();
         ioctl(file.as_raw_fd(), IOCTL_INFO, &mut info)?;
         if info.version != VERSION {
