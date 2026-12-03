@@ -13,7 +13,8 @@ Description: Guesthouse: Kosmodrom, Vulkan straight to the Mac's GPU, for progra
  beside the graphics device. Every program sees one GPU, the one chosen for
  it; while Kosmodrom is not up, all of them go to the device's driver from
  pvg-mesa. The package puts
- cma= on the kernel's command line (a quarter of the memory, at most 2 GiB),
+ cma= on the kernel's command line (2816 MiB with 8 GiB of memory or
+ more, a quarter of the memory with less),
  from the next boot on.
  .
  Built from @SOURCE@.

@@ -4,13 +4,17 @@
 # Usage: cma on|off. Kosmodrom's regions are contiguous guest memory, which
 # the kernel takes from CMA, and its default CMA is far too small for a
 # game. "on" puts cma=SIZE on the kernel's command line from the next boot
-# on: a quarter of the guest's memory, at most 2 GiB (a game's buffers have
-# been seen at 1.5 GiB, in regions of 64 MiB that are kept). The kernel
-# lends CMA to movable pages while no region takes it, so the memory is not
-# lost to the rest. "off" takes away what "on" put there. A cma= that "on"
-# did not put there is left as it is. Fedora's boot entries are changed with
-# grubby (and /etc/kernel/cmdline, where there is one); Debian's and
-# Ubuntu's with a file in /etc/default/grub.d and update-grub.
+# on: with 8 GiB of memory or more 2816 MiB, with less a quarter of the
+# memory. Counter-Strike 2 with the desktop on Kosmodrom has been seen at
+# 2.06 GB of regions (of 64 MiB, which are kept); with 2 GiB it ran out.
+# 2816 MiB is about the most there is: the kernel puts CMA below 4 GiB,
+# and the Mac's guests have their memory from 1 GiB on (cma=3072M leaves
+# no CMA at all). The kernel lends CMA to movable pages while no region
+# takes it, so the memory is not lost to the rest. "off" takes away what
+# "on" put there. A cma= that "on" did not put there is left as it is.
+# Fedora's boot entries are changed with grubby (and /etc/kernel/cmdline,
+# where there is one, which keeps each cma= once); Debian's and Ubuntu's
+# with a file in /etc/default/grub.d and update-grub.
 set -eu
 state=/var/lib/kosm-mesa/cma
 grub_file=/etc/default/grub.d/90-kosm-mesa.cfg
@@ -19,8 +23,12 @@ ours=$(cat "$state" 2>/dev/null || true)
 # The size for this guest's memory, as cma=NM.
 wanted() {
 	kib=$(sed -n 's/^MemTotal: *\([0-9]*\) kB$/\1/p' /proc/meminfo)
-	mib=$(((kib + 1048575) / 1048576 * 256)) # whole GiB, then a quarter
-	[ "$mib" -le 2048 ] || mib=2048
+	gib=$(((kib + 1048575) / 1048576)) # whole GiB
+	if [ "$gib" -ge 8 ]; then
+		mib=2816
+	else
+		mib=$((gib * 256))
+	fi
 	echo "cma=${mib}M"
 }
 
@@ -50,12 +58,15 @@ in_place() {
 
 # Usage: kernel_cmdline OLD NEW. /etc/kernel/cmdline, which kernel-install
 # takes for kernels installed later, without OLD and with NEW once (either
-# empty). Fedora's grubby may have changed it already.
+# empty), and each other cma= once too. Fedora's grubby may have changed it
+# already; disks have been seen with cma=2048M twice in it.
 kernel_cmdline() {
 	f=/etc/kernel/cmdline
 	[ -f "$f" ] || return 0
-	line=$(tr ' ' '\n' < "$f" | grep -v -x -F -e "${1:-cma=none}" -e "${2:-cma=none}" | grep . | paste -sd ' ' -)
-	echo "$line${2:+ $2}" > "$f"
+	line=$(tr ' ' '\n' < "$f" | grep -v -x -F -e "${1:-cma=none}" -e "${2:-cma=none}" | grep . |
+		awk '!/^cma=/ || !seen[$0]++' | paste -sd ' ' -)
+	line="$line${2:+ $2}"
+	[ "$line" = "$(cat "$f")" ] || echo "${line# }" > "$f"
 }
 
 case ${1:-} in
@@ -63,10 +74,12 @@ on)
 	new=$(wanted)
 	have=$(present)
 	if [ -n "$have" ] && [ "$have" != "$ours" ]; then
+		kernel_cmdline "" ""
 		echo "kosm-mesa: the kernel's command line has $have already, which is left as it is"
 		exit 0
 	fi
 	if [ "$new" = "$ours" ] && in_place "$ours"; then
+		kernel_cmdline "$ours" "$ours"
 		exit 0
 	fi
 	if command -v grubby > /dev/null; then
