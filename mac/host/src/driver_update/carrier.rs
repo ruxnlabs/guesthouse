@@ -60,6 +60,9 @@ pub const VIRTIO_SERIAL: Entry = Entry { name: "virtio-serial", file: "guesthous
 pub const CLIPBOARD_HELPER: Entry =
     Entry { name: "clipboard-helper", file: "guesthouse-clipboard-helper.ps1" };
 
+/// The shared folder's Windows drive mapping (`share::windows_share_script`).
+pub const SHARED_FOLDER: Entry = Entry { name: "shared-folder", file: "guesthouse-shared-folder.ps1" };
+
 /// Lowercase letters, digits and dashes, not empty, not too long.
 fn is_word(text: &str, longest: usize) -> bool {
     !text.is_empty()

@@ -121,6 +121,12 @@ struct Settings {
     /// guest is told nothing and keeps its own; a value that is neither stops the start.
     #[serde(default)]
     guest_graphics: Option<String>,
+    /// Host folder shared with this machine, or absent for none.
+    #[serde(default)]
+    shared_folder: Option<String>,
+    /// Whether the guest can only read the shared folder.
+    #[serde(default)]
+    shared_folder_read_only: bool,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -161,6 +167,12 @@ pub struct Machine {
     pub guest_graphics: Option<String>,
     /// The port the screen is shared on, once one has been chosen for this machine.
     pub remote_port: Option<u16>,
+    /// Host folder shared with this machine, if set.
+    pub shared_folder: Option<String>,
+    /// Whether the shared folder is read-only to the guest.
+    pub shared_folder_read_only: bool,
+    /// WebDAV URL inside Windows (`http://10.0.2.4/<key>/`) when sharing is set up.
+    pub share_address: Option<String>,
     #[serde(skip)]
     pub launch: Option<Launch>,
 }
@@ -222,6 +234,12 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
     };
     // Only a Linux machine has a way to the GPU.
     let guest_graphics = settings.guest_graphics.filter(|_| settings.kind == crate::launch::LINUX);
+    let shared_folder = settings.shared_folder.filter(|path| !path.is_empty());
+    let share_address = if shared_folder.is_some() && settings.kind == crate::launch::WINDOWS {
+        crate::share::existing_share_key(folder).map(|key| guesthouse_share_core::share_address(&key))
+    } else {
+        None
+    };
     Ok(Machine {
         id,
         name: settings.name,
@@ -246,8 +264,45 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         graphics: settings.graphics.name().to_string(),
         guest_graphics,
         remote_port: settings.remote_port,
+        shared_folder,
+        shared_folder_read_only: settings.shared_folder_read_only,
+        share_address,
         launch,
     })
+}
+
+/// Updates machine `id`'s shared folder and read-only flag in `machine.json`. On Windows machines,
+/// ensures `share.key` exists so the in-guest WebDAV address is known immediately.
+pub fn set_shared_folder(
+    machines: &Path,
+    id: &str,
+    folder: Option<&str>,
+    read_only: bool,
+) -> Result<(), String> {
+    let machine = find(machines, id)?;
+    let clean = folder.map(str::trim).filter(|path| !path.is_empty());
+    if let Some(folder) = clean {
+        let all = list(machines).map(|listing| listing.machines).unwrap_or_default();
+        if let Some(problem) = crate::share::share_problem(machines.parent(), &all, folder) {
+            return Err(problem);
+        }
+    }
+    let file = Path::new(&machine.folder).join(MACHINE_FILE);
+    let text = fs::read_to_string(&file).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
+    let mut settings: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
+    match clean {
+        Some(folder) => settings["shared_folder"] = folder.into(),
+        None => settings["shared_folder"] = serde_json::Value::Null,
+    }
+    settings["shared_folder_read_only"] = read_only.into();
+    guesthouse_basics::json_file::write_json(&file, &settings)
+        .map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))?;
+    if clean.is_some() && machine.kind == crate::launch::WINDOWS {
+        crate::share::share_key(Path::new(&machine.folder))
+            .map_err(|e| format!("Cannot create share key: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Whether the `machine.json` at `file` has the clipboard on. Off when the key is absent, or the
@@ -729,5 +784,25 @@ mod tests {
         assert!(find(&store, "../win").is_err());
         assert!(find(&store, "").is_err());
         assert!(find(&store, ".hidden").is_err());
+    }
+
+    #[test]
+    fn shared_folder_round_trips_and_creates_key_for_windows() {
+        let root = scratch();
+        let machines = root.join("Support/Machines");
+        let shared = root.join("Shared");
+        fs::create_dir_all(&shared).unwrap();
+        add_machine(&machines, "win", &settings("Win"));
+        set_shared_folder(&machines, "win", Some(&shared.display().to_string()), true).unwrap();
+        let updated = find(&machines, "win").unwrap();
+        assert_eq!(updated.shared_folder.as_deref(), Some(shared.to_string_lossy().as_ref()));
+        assert!(updated.shared_folder_read_only);
+        assert!(updated.share_address.as_deref().is_some_and(|a| a.starts_with("http://10.0.2.4/")));
+
+        set_shared_folder(&machines, "win", None, false).unwrap();
+        let cleared = find(&machines, "win").unwrap();
+        assert_eq!(cleared.shared_folder, None);
+        assert!(!cleared.shared_folder_read_only);
+        assert_eq!(cleared.share_address, None);
     }
 }

@@ -209,6 +209,51 @@ pub unsafe extern "C" fn guesthouse_machine_set_start_with_pc(id: *const c_char,
     })
 }
 
+/// Sets machine `id`'s shared folder and read-only mode (`folder` null or empty clears it).
+/// Returns `{"ok": true}` or `{"error": "..."}`.
+///
+/// # Safety
+/// `id` and `folder` are null or point to nul-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_machine_set_shared_folder(
+    id: *const c_char,
+    folder: *const c_char,
+    read_only: bool,
+) -> *mut c_char {
+    // SAFETY: passed on from the caller.
+    let (id, folder) = unsafe { (text(id), text(folder)) };
+    into_c_string(match (store::default_folder(), id) {
+        (Some(machines), Some(id)) => match store::set_shared_folder(&machines, id, folder, read_only) {
+            Ok(()) => json!({ "ok": true }).to_string(),
+            Err(error) => error_json(&error),
+        },
+        _ => error_json("no machines folder, or the machine is not text"),
+    })
+}
+
+/// Checks whether `folder` can be safely shared with a guest. Returns `{"problem": null | "..."}`
+/// or `{"error": "..."}`.
+///
+/// # Safety
+/// `folder` is null or points to a nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_share_folder_problem(folder: *const c_char) -> *mut c_char {
+    // SAFETY: passed on from the caller.
+    let folder = unsafe { text(folder) };
+    into_c_string(match folder {
+        Some(folder) => {
+            let support = store::support_folder();
+            let machines = store::default_folder()
+                .and_then(|dir| store::list(&dir).ok())
+                .map(|listing| listing.machines)
+                .unwrap_or_default();
+            let problem = crate::share::share_problem(support.as_deref(), &machines, folder);
+            json!({ "problem": problem }).to_string()
+        }
+        None => error_json("the folder is not text"),
+    })
+}
+
 /// Sets the way a Linux machine `id` reaches the GPU, `pvg` or `kosm` (the `guest_graphics` key of
 /// its `machine.json`). Answers `{"ok": true}` or `{"error": "..."}`. The guest follows from its
 /// next start.

@@ -155,6 +155,14 @@ bool guesthouse_machine_sound(const char *id);
  * Answers {"ok": true} or {"error": "..."}. */
 char *guesthouse_machine_set_start_with_pc(const char *id, bool on);
 
+/* Sets machine `id`'s shared folder and read-only mode (NULL or empty `folder` clears it).
+ * Answers {"ok": true} or {"error": "..."}. */
+char *guesthouse_machine_set_shared_folder(const char *id, const char *folder, bool read_only);
+
+/* Checks whether `folder` can be safely shared with a guest.
+ * Answers {"problem": null | "..."} or {"error": "..."}. */
+char *guesthouse_share_folder_problem(const char *folder);
+
 /* Sets the way Linux machine `id` reaches the GPU: "pvg" or "kosm" (its `guest_graphics`).
  * Answers {"ok": true} or {"error": "..."}. The guest follows from its next start. */
 char *guesthouse_machine_set_guest_graphics(const char *id, const char *way);

@@ -34,6 +34,7 @@ pub mod rules;
 pub mod screen_size;
 pub mod scroll;
 pub mod server;
+pub mod share;
 pub mod snapshots;
 pub mod snapshots_ffi;
 pub mod sound;
