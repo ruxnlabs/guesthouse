@@ -15,9 +15,10 @@ guesthouse-frames-core.workspace = true
 # The Hyper-V socket to the guest's screen.
 guesthouse-hcs.workspace = true
 # D3D11 and DXGI for the shared textures and the swap chain, and the shader compiler for the one
-# small shader that draws them; the window; tokens, processes and gdi32's export for registering as
+# small shader that draws them; the window, and its monitor's refresh (the display configuration); tokens, processes and gdi32's export for registering as
 # a VM's display process.
 windows = { version = "0.62", features = [
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",

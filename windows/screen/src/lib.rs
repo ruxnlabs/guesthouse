@@ -11,6 +11,8 @@ pub mod cursor;
 #[cfg(windows)]
 pub mod d3d;
 #[cfg(windows)]
+pub mod display;
+#[cfg(windows)]
 pub mod draw;
 #[cfg(windows)]
 pub mod link;

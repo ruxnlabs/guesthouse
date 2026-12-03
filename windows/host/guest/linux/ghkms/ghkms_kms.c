@@ -220,6 +220,9 @@ int ghkms_kms_init(struct ghkms_device *gh)
 	if (ret)
 		return ret;
 	drm_connector_helper_add(&gh->connector, &ghkms_connector_helpers);
+	/* As qxl and vmwgfx: the mode the host's window offers is the one to use, over a size the
+	 * compositor saved for this screen (mutter reads this; seen ignoring the window without it). */
+	drm_object_attach_property(&gh->connector.base, drm->mode_config.hotplug_mode_update_property, 1);
 	ret = drm_connector_attach_encoder(&gh->connector, &gh->encoder);
 	if (ret)
 		return ret;

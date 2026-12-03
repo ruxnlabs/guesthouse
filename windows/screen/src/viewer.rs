@@ -29,6 +29,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::cursor::Cursor;
 use crate::d3d::Device;
+use crate::display;
 use crate::draw::{Draw, Picture};
 use crate::link::Link;
 use crate::window_input::{Raw, Translate, raw_from_message};
@@ -70,8 +71,10 @@ pub fn run(vm: u128, title: &str, width: u32, height: u32, report: Report) -> Re
     let mut link = Link::connect(vm)?;
     let xrgb = Format { fourcc: u32::from_le_bytes(*b"XR24"), modifier: 0 };
     let argb = Format { fourcc: u32::from_le_bytes(*b"AR24"), modifier: 0 };
-    let mode = Mode { width, height, refresh_millihertz: 0 };
-    let mut view = GuestView::new(vec![xrgb, argb], 60_000, Some(mode));
+    let refresh = display::refresh_millihertz(window);
+    report(&format!("the window's monitor refreshes at {:.3} Hz", f64::from(refresh) / 1000.0));
+    let mut asked = Mode { width, height, refresh_millihertz: refresh };
+    let mut view = GuestView::new(vec![xrgb, argb], refresh.max(1), Some(asked));
     let mut pictures: Vec<Option<Picture>> = Vec::new();
     // The newest frame drawn, kept for drawing again when the window changes, and the frames
     // drawn whose reading the GPU hasn't finished yet.
@@ -97,9 +100,16 @@ pub fn run(vm: u128, title: &str, width: u32, height: u32, report: Report) -> Re
             redraw = true;
         }
         if TOLD.with(|told| told.settled.take() && !told.sizing.get()) {
+            // The window's size, and its monitor's refresh: it may have moved to another monitor.
             let (width, height) = client_size(window);
-            if width > 0 && height > 0 {
-                view.resize(Mode { width, height, refresh_millihertz: 0 });
+            let mode = Mode { width, height, refresh_millihertz: display::refresh_millihertz(window) };
+            if width > 0 && height > 0 && mode != asked {
+                report(&format!(
+                    "asking the guest for {width}x{height} at {:.3} Hz",
+                    f64::from(mode.refresh_millihertz) / 1000.0
+                ));
+                view.resize(mode);
+                asked = mode;
             }
         }
         for packet in link.take() {
@@ -322,6 +332,11 @@ extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        // A monitor's mode changed: its refresh may have.
+        windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE => {
+            TOLD.with(|told| told.settled.set(true));
+            LRESULT(0)
+        }
         WM_DESTROY => {
             // SAFETY: ends this thread's loop.
             unsafe { PostQuitMessage(0) };
