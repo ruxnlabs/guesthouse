@@ -3,9 +3,11 @@
 //! HDR picture's [`Light`] and the cursor ([`CursorShape`], [`CursorMove`]). How they travel, and how a
 //! buffer is handed over, is the transport's: `guesthouse-frame-socket` on a Linux host sends each
 //! as one SEQPACKET packet with file descriptors alongside; [`wire`] carries them on a guest's
-//! byte stream (a Hyper-V socket), with the handles of each slot beside the ring.
+//! byte stream (a Hyper-V socket), with the handles of each slot beside the ring. [`slots`] is a
+//! producer's account of who has each slot.
 
 mod message;
+pub mod slots;
 pub mod wire;
 
 pub use message::{

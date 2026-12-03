@@ -8,17 +8,17 @@ mod cursor;
 mod indirect;
 mod picture;
 mod ring;
-mod slots;
 
 pub(crate) use cursor::Cursor;
 pub use cursor::CursorShape;
+/// The slots' bookkeeping is `guesthouse-frames-core`'s; this keeps the old path.
+pub use guesthouse_frames_core::slots::{NotTheViewers, Slots};
 pub use indirect::FrameLight;
 pub(crate) use indirect::{GuestSlot, IndirectRing, Landing, Registering, ReplyWaiting};
 pub use picture::Picture;
 pub use ring::FrameCounts;
 pub use ring::ViewerFacts;
 pub(crate) use ring::{LiveRing, RING_SLOTS, ScreenFrames, SlotInFlight, SlotMemory};
-pub use slots::{NotTheViewers, Slots};
 
 use guesthouse_backend::RingTiling;
 use guesthouse_messages::indirect::{CursorMove, Look};

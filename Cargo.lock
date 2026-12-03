@@ -1163,6 +1163,7 @@ version = "0.14.1"
 dependencies = [
  "guesthouse-backend",
  "guesthouse-backend-standin",
+ "guesthouse-frames-core",
  "guesthouse-messages",
  "log",
 ]

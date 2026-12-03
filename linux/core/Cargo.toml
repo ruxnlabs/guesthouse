@@ -8,6 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+guesthouse-frames-core.workspace = true
 guesthouse-backend.workspace = true
 guesthouse-messages.workspace = true
 # The facade alone. When logging is off a call costs one load, so it can stay on the message path.
