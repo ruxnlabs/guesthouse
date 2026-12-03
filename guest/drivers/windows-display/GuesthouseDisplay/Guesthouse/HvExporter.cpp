@@ -2,6 +2,8 @@
 
 #include "..\Logging\Logger.h"
 
+#include <string>
+
 using Microsoft::WRL::ComPtr;
 
 namespace Guesthouse
@@ -39,26 +41,35 @@ HvExporter::HvExporter(ID3D11Device* device, ID3D11DeviceContext* context)
 	}
 }
 
+void HvExporter::Note(const char* why)
+{
+	if (why != m_LastNote)
+	{
+		m_LastNote = why;
+		VDD_LOG_INFO_STREAM("[Guesthouse] Windows host's viewer: " << why << " (ring " << m_Generation << ")");
+	}
+}
+
 bool HvExporter::OpenSlots(const std::vector<std::uint64_t>& handles)
 {
 	m_Slots.clear();
 	for (std::uint64_t handle : handles)
 	{
 		Slot slot;
-		HRESULT hr = m_Device->OpenSharedResource1(reinterpret_cast<HANDLE>(handle), IID_PPV_ARGS(&slot.texture));
+		// Ours from here: closed with the slot.
+		slot.handle = OwnedHandle(reinterpret_cast<HANDLE>(handle));
+		HRESULT hr = m_Device->OpenSharedResource1(slot.handle.Get(), IID_PPV_ARGS(&slot.texture));
 		if (SUCCEEDED(hr))
 		{
 			hr = slot.texture.As(&slot.mutex);
 		}
-		// The handle is this process's now; the texture holds what it needs.
-		CloseHandle(reinterpret_cast<HANDLE>(handle));
 		if (FAILED(hr))
 		{
 			VDD_LOG_ERROR_STREAM("[Guesthouse] Opening the host's slot " << m_Slots.size() << " failed: 0x" << std::hex << hr);
 			m_Slots.clear();
 			return false;
 		}
-		m_Slots.push_back(slot);
+		m_Slots.push_back(std::move(slot));
 	}
 	VDD_LOG_INFO_STREAM("[Guesthouse] The host's ring " << m_Generation << ": " << m_Slots.size() << " slots open");
 	return true;
@@ -79,6 +90,7 @@ bool HvExporter::EnsureRing(const D3D11_TEXTURE2D_DESC& surface)
 		m_Generation = m_Link.NextGeneration();
 		m_Slots.clear();
 		m_Asked = m_Link.WantSlots(m_Generation, RingSlots, m_Width, m_Height, static_cast<std::uint32_t>(m_Format));
+		Note(m_Asked ? "asked for a ring" : "couldn't ask for a ring");
 		return false;
 	}
 	if (m_Slots.empty())
@@ -86,6 +98,7 @@ bool HvExporter::EnsureRing(const D3D11_TEXTURE2D_DESC& surface)
 		std::vector<std::uint64_t> handles;
 		if (!m_Asked || !m_Link.TakeHandles(m_Generation, handles))
 		{
+			Note("waiting for the ring's handles");
 			return false;
 		}
 		return OpenSlots(handles);
@@ -114,13 +127,22 @@ void HvExporter::Process(IDXGIResource* acquired)
 	const int slot = m_Link.TakeFreeSlot(m_Generation);
 	if (slot < 0)
 	{
+		Note("no free slot");
 		return;
 	}
 	Slot& target = m_Slots[static_cast<std::size_t>(slot)];
 	// No wait. The slot is free by the host's word, so its key is 0 (the host read it and gave it
 	// back) or still 1 (the host passed its frame over unread, so never took it): either is ours.
-	if (target.mutex->AcquireSync(WriteKey, 0) != S_OK && target.mutex->AcquireSync(ReadKey, 0) != S_OK)
+	const HRESULT write = target.mutex->AcquireSync(WriteKey, 0);
+	const HRESULT read = write == S_OK ? S_OK : target.mutex->AcquireSync(ReadKey, 0);
+	if (write != S_OK && read != S_OK)
 	{
+		if (m_LastNote != nullptr && std::string(m_LastNote) != "a free slot's key wasn't there")
+		{
+			VDD_LOG_INFO_STREAM("[Guesthouse] Windows host's viewer: slot " << slot << " key 0: 0x" << std::hex
+			                    << static_cast<unsigned long>(write) << ", key 1: 0x" << static_cast<unsigned long>(read));
+		}
+		Note("a free slot's key wasn't there");
 		m_Link.GiveBackSlot(m_Generation, static_cast<std::uint32_t>(slot));
 		return;
 	}
@@ -128,6 +150,7 @@ void HvExporter::Process(IDXGIResource* acquired)
 	target.mutex->ReleaseSync(ReadKey);
 	m_Context->Flush();
 
+	Note("sending frames");
 	m_FramePending = true;
 	m_Frame.generation = m_Generation;
 	m_Frame.slot = static_cast<std::uint32_t>(slot);

@@ -152,6 +152,8 @@ void HvHostLink::Serve(std::uintptr_t hostNumber)
 				m_HandlesGeneration = handles.generation;
 				m_Handles = handles.handles;
 				m_HandlesTaken = false;
+				VDD_LOG_INFO_STREAM("[Guesthouse] Hyper-V socket: handles for ring " << handles.generation << ", "
+				                    << handles.handles.size() << " slots");
 			}
 			else if (got == Wire::Reader::Got::Release && release.generation == m_FreeGeneration &&
 			         release.slot < m_Free.size())

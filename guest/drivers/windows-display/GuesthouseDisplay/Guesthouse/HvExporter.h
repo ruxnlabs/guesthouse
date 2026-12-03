@@ -22,6 +22,41 @@ namespace Guesthouse
 //
 // The first version copies the surface as it is: SDR, no colour transform, no cursor in the
 // frames (the viewer shows its own pointer). Nothing here waits on the host.
+// A handle this owns, closed when it goes.
+class OwnedHandle
+{
+public:
+	OwnedHandle() = default;
+	explicit OwnedHandle(HANDLE handle) : m_Handle(handle) {}
+	~OwnedHandle() { Close(); }
+	OwnedHandle(OwnedHandle&& other) noexcept : m_Handle(other.m_Handle) { other.m_Handle = nullptr; }
+	OwnedHandle& operator=(OwnedHandle&& other) noexcept
+	{
+		if (this != &other)
+		{
+			Close();
+			m_Handle = other.m_Handle;
+			other.m_Handle = nullptr;
+		}
+		return *this;
+	}
+	OwnedHandle(const OwnedHandle&) = delete;
+	OwnedHandle& operator=(const OwnedHandle&) = delete;
+	HANDLE Get() const { return m_Handle; }
+
+private:
+	void Close()
+	{
+		if (m_Handle)
+		{
+			CloseHandle(m_Handle);
+			m_Handle = nullptr;
+		}
+	}
+
+	HANDLE m_Handle = nullptr;
+};
+
 class HvExporter
 {
 public:
@@ -31,10 +66,13 @@ public:
 	void Announce();
 
 private:
+	// The handle the host put in this process stays open while the slot is used: closed early, the
+	// keyed mutex fails (AcquireSync E_FAIL, seen on win; App Sandbox keeps it too).
 	struct Slot
 	{
 		Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
 		Microsoft::WRL::ComPtr<IDXGIKeyedMutex> mutex;
+		OwnedHandle handle;
 	};
 
 	bool EnsureRing(const D3D11_TEXTURE2D_DESC& surface);
@@ -52,6 +90,10 @@ private:
 	bool m_Asked = false;
 	bool m_Broken = false;
 	std::vector<Slot> m_Slots;
+
+	// The last reason a frame wasn't sent, logged when it changes.
+	void Note(const char* why);
+	const char* m_LastNote = nullptr;
 
 	// What Announce owes the viewer for the frame Process wrote.
 	bool m_FramePending = false;
