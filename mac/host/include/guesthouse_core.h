@@ -151,6 +151,10 @@ char *guesthouse_machine_set_sound(const char *id, bool on);
 /* Whether the sound of machine `id` is on. */
 bool guesthouse_machine_sound(const char *id);
 
+/* Sets the way Linux machine `id` reaches the GPU: "pvg" or "kosm" (its `guest_graphics`).
+ * Answers {"ok": true} or {"error": "..."}. The guest follows from its next start. */
+char *guesthouse_machine_set_guest_graphics(const char *id, const char *way);
+
 /* Frees a string the core returned. NULL is allowed. */
 void guesthouse_string_free(char *text);
 

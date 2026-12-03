@@ -10,6 +10,7 @@ fn launch() -> Launch {
         sound: false,
         sound_on: true,
         tso: false,
+        guest_graphics: None,
         cores: 2,
         memory_mb: 4096,
         disk: "/m/w/disk.img".into(),

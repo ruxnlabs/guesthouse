@@ -34,6 +34,12 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
     let graphics: String
     /// The port the screen is shared on, once one has been chosen.
     let remotePort: Int?
+    /// A Linux machine's way to the GPU, `pvg` or `kosm`, when its machine.json names one. Without
+    /// it the guest is not told and keeps its own, which is `pvg` unless changed in the guest.
+    let guestGraphics: String?
+
+    /// The way to the GPU the app shows for a Linux machine: what its file says, else `pvg`.
+    var shownGuestGraphics: String { guestGraphics ?? "pvg" }
 
     var id: String { folder }
 
@@ -44,6 +50,7 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
         case sound
         case graphics
         case remotePort = "remote_port"
+        case guestGraphics = "guest_graphics"
         case agentID = "id"
         case memoryMB = "memory_mb"
     }

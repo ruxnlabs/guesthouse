@@ -54,6 +54,8 @@ struct InstallConfirmSheet: View {
                 if guest.isLinux {
                     Divider()
                     desktopRow
+                    Divider()
+                    graphicsRow
                 }
                 Divider()
                 sizeRow
@@ -151,6 +153,20 @@ struct InstallConfirmSheet: View {
                 }
                 .pickerStyle(.segmented).labelsHidden().fixedSize()
                 Text(desktop.detail(for: guest)).font(.callout).foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 8)
+            Spacer()
+        }
+    }
+
+    /// A Linux machine is installed with Kosmodrom as its graphics (`guest_graphics`), which its
+    /// Hardware tab can change.
+    private var graphicsRow: some View {
+        row("Graphics") {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Kosmodrom")
+                Text("PVG when this Mac has no Kosmodrom. Change it later under Hardware.")
+                    .font(.callout).foregroundStyle(.secondary)
             }
             .padding(.vertical, 8)
             Spacer()

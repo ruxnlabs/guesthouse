@@ -42,7 +42,7 @@ pub fn create_machine(
     let id = create::pick_id(machines, name)?;
     let folder = machines.join(&id);
     fs::create_dir_all(&folder).map_err(|e| format!("Cannot make {}: {e}", folder.display()))?;
-    let settings = serde_json::json!({
+    let mut settings = serde_json::json!({
         "name": name.trim(),
         "kind": guest.machine_kind(),
         "cores": cores,
@@ -52,6 +52,11 @@ pub fn create_machine(
         "firmware_vars": "vars.fd",
         "graphics": "guarded",
     });
+    // A Linux machine the app installs takes its programs to Kosmodrom; its guest goes to the
+    // device by itself when this Mac has no Kosmodrom.
+    if guest.machine_kind() == crate::launch::LINUX {
+        settings["guest_graphics"] = crate::guest_graphics::NEW_LINUX.into();
+    }
     fs::write(
         folder.join(MACHINE_FILE),
         serde_json::to_string_pretty(&settings).expect("settings are JSON") + "\n",

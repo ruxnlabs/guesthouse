@@ -50,6 +50,17 @@ const TERM_WAIT: Duration = Duration::from_secs(5);
 /// A reason is one line; longer ones are cut.
 const REASON_LIMIT: usize = 200;
 
+/// What the app's start asks for beyond the programs, each left out for the machine's own.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct StartAsk<'a> {
+    /// 2 for Sharp, 1 for Standard (`launch::SCALES`).
+    pub scale: Option<u32>,
+    /// The Mac screen's highest refresh rate.
+    pub refresh_hz: Option<u16>,
+    /// A Linux machine's way to the GPU (`guest_graphics::VALUES`).
+    pub guest_graphics: Option<&'a str>,
+}
+
 /// What installing a guest needs that a request does not name.
 #[derive(Debug, Clone, Default)]
 pub struct InstallConfig {
@@ -215,13 +226,12 @@ impl Agent {
                 response.agent = self.shared.build.get().cloned();
                 return response.to_line();
             }
-            Op::Start { machine, qemu, rmhost, pvg_host, scale, refresh_hz } => self.start(
+            Op::Start { machine, qemu, rmhost, pvg_host, scale, refresh_hz, guest_graphics } => self.start(
                 &machine,
                 requested(signed, qemu.as_deref()),
                 requested(signed, rmhost.as_deref()),
                 requested(signed, pvg_host.as_deref()),
-                scale,
-                refresh_hz,
+                StartAsk { scale, refresh_hz, guest_graphics: guest_graphics.as_deref() },
             ),
             Op::Share { machine, on, pairing, pairing_seconds, rmhost } => self.share(
                 &machine,
@@ -343,9 +353,9 @@ impl Agent {
         qemu: Option<&str>,
         rmhost: Option<&str>,
         pvg_host: Option<&str>,
-        scale: Option<u32>,
-        refresh_hz: Option<u16>,
+        ask: StartAsk,
     ) -> Result<(), String> {
+        let StartAsk { scale, refresh_hz, guest_graphics } = ask;
         let machine = store::find(&self.shared.config.machines, id)?;
         crate::snapshots::finish_going_back(&machine)?;
         let mut launch = machine
@@ -366,8 +376,14 @@ impl Agent {
             }
             launch.modes = launch::modes_at_refresh(&launch.modes, hz);
         }
+        if let Some(problem) = guest_graphics.and_then(crate::guest_graphics::problem) {
+            return Err(problem);
+        }
         if launch.kind == launch::LINUX {
             launch.keyboard = crate::keyboard_layout::mac_layout().map(|xkb| xkb.text());
+            if let Some(way) = guest_graphics {
+                launch.guest_graphics = Some(way.to_string());
+            }
         }
         let run = self.begin(id, Event::Start).map_err(|refused| refused.0)?;
         self.remember_rmhost(id, rmhost);

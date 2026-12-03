@@ -86,6 +86,14 @@ nonisolated extension Core {
         return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
     }
 
+    /// Sets the way the Linux machine in folder `id` reaches the GPU, `pvg` or `kosm`, in its
+    /// machine.json; nil when it worked, else the reason. The guest follows from its next start.
+    static func setGuestGraphics(machine id: String, to way: String) -> String? {
+        guard let text = guesthouse_machine_set_guest_graphics(id, way) else { return "The core gave no answer." }
+        defer { guesthouse_string_free(text) }
+        return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
+    }
+
     /// Whether sharing copied text with the machine in folder `id` is on.
     static func clipboardShared(machine id: String) -> Bool { guesthouse_machine_clipboard_shared(id) }
 

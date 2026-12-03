@@ -190,6 +190,28 @@ pub unsafe extern "C" fn guesthouse_machine_set_sound(id: *const c_char, on: boo
     })
 }
 
+/// Sets the way a Linux machine `id` reaches the GPU, `pvg` or `kosm` (the `guest_graphics` key of
+/// its `machine.json`). Answers `{"ok": true}` or `{"error": "..."}`. The guest follows from its
+/// next start.
+///
+/// # Safety
+/// Both are null or point to nul-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_machine_set_guest_graphics(
+    id: *const c_char,
+    way: *const c_char,
+) -> *mut c_char {
+    // SAFETY: passed on from the caller.
+    let (id, way) = unsafe { (text(id), text(way)) };
+    into_c_string(match (store::default_folder(), id, way) {
+        (Some(machines), Some(id), Some(way)) => match crate::guest_graphics::set(&machines, id, way) {
+            Ok(()) => json!({ "ok": true }).to_string(),
+            Err(error) => error_json(&error),
+        },
+        _ => error_json("no machines folder, or the machine or the way is not text"),
+    })
+}
+
 /// Whether the sound of machine `id` is on. True for a machine with no such key; false for an
 /// unknown machine.
 ///

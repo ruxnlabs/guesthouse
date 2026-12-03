@@ -156,10 +156,12 @@ final class Library {
         let rmhost = self.rmhost.path
         let scale = Self.startScale(for: machine)
         let refreshHz = Self.startRefreshHz
+        // What the machine's settings show; a machine whose file names none is told nothing.
+        let guestGraphics = machine.kind == "linux" ? machine.guestGraphics : nil
         run {
             await self.agent.start(
                 machine, qemu: plan.qemu, rmhost: rmhost, pvgHost: plan.pvgHost,
-                scale: scale, refreshHz: refreshHz)
+                scale: scale, refreshHz: refreshHz, guestGraphics: guestGraphics)
         }
     }
 

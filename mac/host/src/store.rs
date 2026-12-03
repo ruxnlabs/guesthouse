@@ -114,6 +114,10 @@ struct Settings {
     /// it yet.
     #[serde(default)]
     tso: bool,
+    /// A Linux machine's way to the GPU, `pvg` or `kosm` (`guest_graphics`). Without the key the
+    /// guest is told nothing and keeps its own; a value that is neither stops the start.
+    #[serde(default)]
+    guest_graphics: Option<String>,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -148,6 +152,8 @@ pub struct Machine {
     pub sound: bool,
     /// `guarded` (the graphics process behind QEMU's pvg-fwd) or `qemu` (QEMU's own device).
     pub graphics: String,
+    /// A Linux machine's way to the GPU as its file says (`guest_graphics`), if it says one.
+    pub guest_graphics: Option<String>,
     /// The port the screen is shared on, once one has been chosen for this machine.
     pub remote_port: Option<u16>,
     #[serde(skip)]
@@ -209,6 +215,8 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         ),
         None => (settings.frames, settings.qmp),
     };
+    // Only a Linux machine has a way to the GPU.
+    let guest_graphics = settings.guest_graphics.filter(|_| settings.kind == crate::launch::LINUX);
     Ok(Machine {
         id,
         name: settings.name,
@@ -230,6 +238,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         clipboard_shared: settings.clipboard,
         sound: settings.sound,
         graphics: settings.graphics.name().to_string(),
+        guest_graphics,
         remote_port: settings.remote_port,
         launch,
     })
@@ -346,6 +355,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         sound_on: settings.sound,
         // Asked for here; the agent leaves it off when its QEMU does not know it.
         tso: settings.kind == crate::launch::LINUX && settings.tso,
+        guest_graphics: settings.guest_graphics.clone().filter(|_| settings.kind == crate::launch::LINUX),
         host_socket: run_dir.join("host.sock"),
         host_control: run_dir.join("control.sock"),
         cores: settings.cores,
