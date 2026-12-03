@@ -11,7 +11,17 @@ impl<W: Work> Service<W> {
         }
         // The viewer opens at once and waits for a guest still starting; only a Windows guest has a
         // session helper to wait for as well.
-        let linux = Record::load(&self.machines.store.disk(&name)).unwrap_or_default().guest == Guest::Linux;
+        let record = Record::load(&self.machines.store.disk(&name)).unwrap_or_default();
+        let linux = record.guest == Guest::Linux;
+        // A Windows guest's first boot has no card, and without it nothing can be shown from it.
+        if !linux && !record.installed {
+            return Answer::Refused {
+                reason: format!(
+                    "{name} is still setting Windows up, which takes a few minutes. It restarts once that's \
+                     done, and its screen opens then."
+                ),
+            };
+        }
         match self.work.open_viewer(&vm_id(&name), &name, linux) {
             Ok(()) => Answer::Ok,
             Err(reason) => Answer::Refused { reason },

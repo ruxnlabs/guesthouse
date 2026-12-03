@@ -73,8 +73,16 @@ pub fn boot_with(
     stop: Arc<AtomicBool>,
     ctl: GuestCtl,
 ) -> Result<(), String> {
-    sink.state(State::Starting);
-    let ran = run(settings, &sink, stop, &ctl);
+    // A Windows guest's first boot ends once it's set up and the machine boots again, as only a
+    // boot that starts with the guest set up has the card, and so a screen in the viewer.
+    let ran = loop {
+        sink.state(State::Starting);
+        match run(settings, &sink, Arc::clone(&stop), &ctl) {
+            Ok(true) => continue,
+            Ok(false) => break Ok(()),
+            Err(error) => break Err(error),
+        }
+    };
     ctl.end();
     sink.state(State::Off);
     ran
@@ -86,7 +94,7 @@ fn run(
     sink: &Arc<dyn Sink>,
     stop: Arc<AtomicBool>,
     ctl: &GuestCtl,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     need_elevation()?;
     let disk = absolute(&settings.disk)?;
     // A snapshot cut short by a crash is finished or undone first, so the disk is there to boot.
@@ -212,7 +220,13 @@ fn run(
     // GPU-PV was in setup or shutting down, and setup doesn't need it. The guest's first boot
     // finishes setup, and every boot after has the card.
     if card.is_some() && !record.installed {
-        sink.note("This boot sets the guest up, with no card. The boots after it have the card.");
+        sink.note(match record.guest {
+            Guest::Windows => {
+                "This boot sets the guest up, with no card. It restarts once it's set up, and has the card \
+                 from then on."
+            }
+            Guest::Linux => "This boot sets the guest up, with no card. The boots after it have the card.",
+        });
     }
     if let Some(card) = card.as_ref().filter(|_| record.installed) {
         let change = ModifySettingRequest::gpu(&Gpu::list([card.interface_path.as_str()]));
@@ -245,6 +259,11 @@ fn run(
     let line_stop = Arc::clone(&stop);
     let mut marked = false;
     let mut screen_kept = false;
+    // Set when a Windows guest with a card has just been set up: it's asked to shut down, and the
+    // machine boots again with the card.
+    let for_card = Arc::new(AtomicBool::new(false));
+    let line_for_card = Arc::clone(&for_card);
+    let restarts = record.guest == Guest::Windows && card.is_some() && !until_report;
     let on_line = move |line: &str| {
         heard_here.store(true, Ordering::SeqCst);
         // The same as Ctrl+C: the guest is asked to shut down, and stopped if it won't.
@@ -269,6 +288,10 @@ fn run(
             marked = true;
             let kept = Record::load(&disk).and_then(|kept| Record { installed: true, ..kept }.save(&disk));
             match kept {
+                Ok(()) if restarts => {
+                    line_sink.note("The guest is set up. It restarts now, and has its card from then on.");
+                    line_for_card.store(true, Ordering::SeqCst);
+                }
                 Ok(()) => line_sink.note("The guest is set up. The next boot gives it its card."),
                 Err(error) => line_sink.problem(error),
             }
@@ -294,9 +317,13 @@ fn run(
     sink.note("Waiting for the guest.");
     let limit = settings.for_minutes.map(|minutes| Duration::from_secs(minutes * 60));
     let silence = installing.then_some((INSTALL_SILENCE, heard));
-    let waited = wait(&running, &stop, limit, silence, ctl, sink);
+    let waited = wait(&running, &stop, &for_card, limit, silence, ctl, sink);
     ended.store(true, Ordering::SeqCst);
-    ctl.end();
+    // A machine that boots again keeps its handle for the next boot's port.
+    match waited {
+        Ok(true) => ctl.detach(),
+        _ => ctl.end(),
+    }
     // The report a Windows guest writes on its own disk can be read once the machine has let go.
     drop(running);
     if guest == Guest::Windows {
@@ -383,13 +410,16 @@ impl Read for Reading {
 fn wait(
     running: &ComputeSystem,
     stop: &AtomicBool,
+    for_card: &AtomicBool,
     limit: Option<Duration>,
     silence: Option<(Duration, Arc<AtomicBool>)>,
     ctl: &GuestCtl,
     sink: &Arc<dyn Sink>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let started = Instant::now();
     let mut asked = false;
+    // The shutdown was asked for the card, and nobody has asked for a stop since.
+    let mut again = false;
     let mut first_answer = true;
     let mut unreadable = 0u32;
     loop {
@@ -414,17 +444,20 @@ fn wait(
             if let Err(error) = running.terminate() {
                 sink.problem(format!("{error}"));
             }
-            return Ok(());
+            return Ok(false);
         }
-        if stop.swap(false, Ordering::SeqCst) {
+        // A guest already asked to stop isn't asked again for its card.
+        let ours = !asked && for_card.swap(false, Ordering::SeqCst);
+        if ours || stop.swap(false, Ordering::SeqCst) {
             if asked {
                 sink.note("Stopping it now.");
                 if let Err(error) = running.terminate() {
                     sink.problem(format!("{error}"));
                 }
-                return Ok(());
+                return Ok(false);
             } else {
                 asked = true;
+                again = ours;
                 sink.state(State::Stopping);
                 if ask_on_port(ctl) {
                     sink.note(
@@ -454,7 +487,7 @@ fn wait(
                 unreadable = 0;
                 if properties.stopped() {
                     sink.note(format!("The machine stopped: {} {}", properties.state, properties.exit_type));
-                    return Ok(());
+                    return Ok(again);
                 }
             }
             Err(error) => {
