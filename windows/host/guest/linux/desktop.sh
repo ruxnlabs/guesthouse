@@ -118,6 +118,10 @@ printf '[User]\nSession=%s\nSystemAccount=false\n' "$session" > "$target/var/lib
 home=$target/home/$user
 mkdir -p "$home/.config"
 echo yes > "$home/.config/gnome-initial-setup-done"
+# Ubuntu's initial setup also shows its welcome (--upgrade-user) unless this release's stamp is there.
+release=$(. "$target/etc/os-release" && echo "${VERSION_ID:-}")
+mkdir -p "$home/.config/gnome-initial-setup"
+touch "$home/.config/gnome-initial-setup/upgrade-$release-done"
 printf '[Daemon]\nAutolock=false\nLockOnResume=false\n' > "$home/.config/kscreenlockerrc"
 in_target chown -R "$user:$user" "/home/$user/.config"
 # A virtual machine doesn't sleep or lock on its own: the host's own lock covers it.
