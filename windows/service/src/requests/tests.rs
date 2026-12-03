@@ -10,7 +10,7 @@ struct Pretend {
     fail_prepare: bool,
     linux_installer: Option<PathBuf>,
     ended: Mutex<Vec<String>>,
-    /// Each viewer asked for: the machine's ID, and whether it may wait for the guest's screen.
+    /// Each viewer asked for: the machine's ID, and whether it's a Linux guest.
     viewers: Mutex<Vec<(String, bool)>>,
     booted: Mutex<Vec<BootSettings>>,
     prepared: Mutex<Vec<PrepareSettings>>,
@@ -191,8 +191,8 @@ impl Work for Pretend {
         self.ended.lock().unwrap().push(id.to_owned());
     }
 
-    fn open_viewer(&self, id: &str, _name: &str, screen_may_come_later: bool) -> Result<(), String> {
-        self.viewers.lock().unwrap().push((id.to_owned(), screen_may_come_later));
+    fn open_viewer(&self, id: &str, _name: &str, linux: bool) -> Result<(), String> {
+        self.viewers.lock().unwrap().push((id.to_owned(), linux));
         Ok(())
     }
 

@@ -5,7 +5,8 @@
 //! ([`super::session`]), and hands it the sockets, as it may not connect to a VM itself.
 //!
 //! A guest that's still starting doesn't answer yet: a Linux guest's presenter starts late in its
-//! boot, and a Windows guest's helper only once someone has signed in. So the viewer opens with
+//! boot, a Windows guest's display driver once Windows is up, and its helper only once someone
+//! has signed in. So the viewer opens with
 //! what answered, says it's waiting, and the service keeps trying the rest and hands each socket
 //! over as it answers, until the viewer closes or [`KEEP_TRYING`] has passed.
 
@@ -33,23 +34,16 @@ const BETWEEN_TRIES: Duration = Duration::from_secs(1);
 /// is given them, and a socket handed over closes if every copy has gone before then.
 const KEPT: Duration = Duration::from_secs(30);
 
-/// Shows the running machine HCS knows by `id` in a viewer of its own, titled `name`. With
-/// `screen_may_come_later` (a Linux guest, whose presenter is its only screen, and which has no
-/// session helper) the viewer opens
-/// even when the guest's screen hasn't answered yet, and gets it once it does; otherwise a guest
-/// whose screen doesn't answer is refused, so the app can show it another way.
-pub fn open(id: &str, name: &str, screen_may_come_later: bool) -> Result<(), String> {
+/// Shows the running machine HCS knows by `id` in a viewer of its own, titled `name`, even when the
+/// guest's screen hasn't answered yet, which it gets once it does. Only a Windows guest (not
+/// `linux`) has a session helper.
+pub fn open(id: &str, name: &str, linux: bool) -> Result<(), String> {
     let machine = ComputeSystem::open(id).ok_or_else(|| format!("{name} isn't running."))?;
     let properties =
         machine.properties().map_err(|error| format!("{name}'s runtime ID can't be read: {error}"))?;
     let vm = parse_guid(&properties.runtime_id)
         .ok_or_else(|| format!("HCS gave {name} the runtime ID {:?}.", properties.runtime_id))?;
     let screen = HvStream::connect(vm, GUEST_PORT, SCREEN_PATIENCE).ok();
-    if screen.is_none() && !screen_may_come_later {
-        return Err(format!(
-            "{name}'s guest has no screen for Guesthouse's viewer yet: its display driver didn't answer."
-        ));
-    }
     let helper = HvStream::connect(vm, SESSION_PORT, HELPER_PATIENCE).ok();
     let program = std::env::current_exe()
         .ok()
@@ -62,7 +56,7 @@ pub fn open(id: &str, name: &str, screen_may_come_later: bool) -> Result<(), Str
         Ok(handoff(vm, &name_owned, pid, first.0.as_ref(), first.1.as_ref())?.record())
     })?;
     let name = name.to_owned();
-    let wants_helper = !screen_may_come_later;
+    let wants_helper = !linux;
     std::thread::spawn(move || keep_trying(&viewer, vm, &name, screen, helper, wants_helper));
     Ok(())
 }

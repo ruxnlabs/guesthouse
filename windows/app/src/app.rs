@@ -382,7 +382,7 @@ pub enum Message {
     DeleteAnswered(ContentDialogResult),
     SignIn,
     RemoteDesktop,
-    /// Open the guest's screen in remoteman's viewer.
+    /// Open the guest's screen in Guesthouse's own viewer.
     Screen,
     /// Open the selected machine's console, or bring its window to the front.
     Console,
@@ -1129,38 +1129,14 @@ impl Main {
         }
         match (job, answer) {
             (Job::View(_), Ok(Answer::Ok)) => {}
-            (Job::View(name), Ok(Answer::Refused { reason })) => {
-                // A Windows guest whose screen Guesthouse's viewer can't show yet is shown by
-                // remoteman's; a Linux guest has no other.
-                let system = self
-                    .status()
-                    .and_then(|status| status.machines.iter().find(|machine| machine.name == name))
-                    .map(|machine| machine.system);
-                if system == Some(System::Linux) {
-                    self.tell(reason, true);
-                } else {
-                    self.tell(format!("{reason} Showing {name} in remoteman's viewer instead."), false);
-                    if self.live {
-                        let _ = self.jobs.send(Job::Screen(name));
-                    }
-                }
-            }
+            // Guesthouse's own viewer is the screen; remoteman's is for remote view only.
+            (Job::View(_), Ok(Answer::Refused { reason })) => self.tell(reason, true),
             (Job::Change(name, _), Ok(Answer::Ok)) => {
                 self.tell(format!("{name}'s settings are saved, for when it next starts."), false)
             }
             (Job::Account(machine), Ok(Answer::Account { user, password })) => {
                 if self.selected.as_deref() == Some(machine.as_str()) {
                     self.account = Some(Account { machine, user, password });
-                }
-            }
-            (
-                Job::Screen(name),
-                Ok(Answer::Screen { address, port, host_fingerprint, viewer_certificate, viewer_key }),
-            ) => {
-                let screen =
-                    crate::screen::Screen { address, port, host_fingerprint, viewer_certificate, viewer_key };
-                if let Err(words) = crate::screen::open(&name, &screen) {
-                    self.tell(words, true);
                 }
             }
             (Job::Delete(name), Ok(Answer::Ok)) => self.tell(format!("{name} is deleted."), false),
@@ -1778,7 +1754,6 @@ impl Component for Main {
                 }
             }
             Message::SignIn => self.ask(Job::Account),
-            // Guesthouse's own viewer first; remoteman's while a guest has no screen for it yet.
             Message::Screen => {
                 // The service starts the viewer, so it may come to the front only as the app,
                 // in front now from the click, allows.

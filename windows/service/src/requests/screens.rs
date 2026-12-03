@@ -9,9 +9,8 @@ impl<W: Work> Service<W> {
         if self.machines.lock()[&name].stop.is_none() {
             return Answer::Refused { reason: format!("{name} isn't running.") };
         }
-        // A Linux guest's presenter is its only screen, and starts late in its boot: its viewer
-        // opens and waits for it. A Windows guest's display driver that doesn't answer is refused,
-        // so the app shows it in remoteman's viewer.
+        // The viewer opens at once and waits for a guest still starting; only a Windows guest has a
+        // session helper to wait for as well.
         let linux = Record::load(&self.machines.store.disk(&name)).unwrap_or_default().guest == Guest::Linux;
         match self.work.open_viewer(&vm_id(&name), &name, linux) {
             Ok(()) => Answer::Ok,

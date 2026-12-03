@@ -423,8 +423,8 @@ fn connect_rows(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> 
             rows.push(row(
                 "Screen",
                 &[
-                    "The guest's screen at full speed, drawn by its card, in Guesthouse's own window (or remoteman's, \
-                     while the guest has none for it). Open screen, at the top, shows it once it's running and set up.",
+                    "The guest's screen at full speed, drawn by its card, in Guesthouse's own window. \
+                     Open screen, at the top, shows it once it's running and set up.",
                     viewer.as_deref().unwrap_or_default(),
                 ],
                 Some(open_screen().into()),

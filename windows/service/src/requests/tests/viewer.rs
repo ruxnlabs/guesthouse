@@ -1,6 +1,5 @@
-//! Guesthouse's own viewer: opened only for a running machine, and for a Linux guest even before
-//! its screen is up (its presenter starts late in its boot), where a Windows guest's display driver
-//! that doesn't answer leaves the app to show it in remoteman's viewer.
+//! Guesthouse's own viewer: opened only for a running machine, which the service says is a Linux
+//! guest or not (only a Windows guest has a session helper to wait for).
 
 use super::*;
 
@@ -23,7 +22,7 @@ fn a_machines_own_viewer_opens_only_while_it_runs() {
 }
 
 #[test]
-fn a_linux_guests_viewer_waits_for_its_screen() {
+fn a_linux_guests_viewer_is_told_it_is_one() {
     let setup = linux_setup("view-linux", &[]);
     let service = &setup.service;
     ask(service, Request::Create { machine: new_machine(&setup, "ubuntu") });

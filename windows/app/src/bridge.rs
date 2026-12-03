@@ -55,8 +55,6 @@ pub enum Job {
     Stop(String),
     Delete(String),
     Account(String),
-    /// What remoteman's viewer needs to show a Windows guest's screen.
-    Screen(String),
     /// The machine's screen in Guesthouse's own viewer, which the service starts.
     View(String),
     /// What a stopped machine is given at each boot from now on.
@@ -80,7 +78,6 @@ impl Job {
             Job::Stop(name) => Request::Stop { name },
             Job::Delete(name) => Request::Delete { name },
             Job::Account(name) => Request::Account { name },
-            Job::Screen(name) => Request::Screen { name },
             Job::View(name) => Request::View { name },
             Job::Grow(name, size_gb) => Request::Grow { name, size_gb },
             Job::Snapshot(name, label) => Request::Snapshot { name, label },
