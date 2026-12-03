@@ -142,6 +142,9 @@ lock-enabled=false
 
 [org/gnome/settings-daemon/plugins/power]
 sleep-inactive-ac-type='nothing'
+
+[org/gnome/shell]
+welcome-dialog-last-shown-version='999'
 EOF
 in_target dconf update 2> /dev/null || true
 in_target systemctl set-default graphical.target
