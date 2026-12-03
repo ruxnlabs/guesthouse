@@ -29,6 +29,7 @@ use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{Interface, Result, s};
 
 use crate::d3d::Device;
+use crate::window_input::Place;
 
 /// One triangle that covers the viewport, and the buffer's colour with alpha made opaque: a guest's
 /// XRGB buffer may hold anything in its unused byte.
@@ -193,6 +194,18 @@ impl Draw {
             self.swap_chain.Present(0, DXGI_PRESENT(0)).ok()?;
         }
         Ok(self.signalled)
+    }
+
+    /// Where a picture of this size is drawn in the window.
+    pub fn place(&self, picture: (u32, u32)) -> Place {
+        let (rectangle, _) = fitted(self.size, picture);
+        Place {
+            left: rectangle.TopLeftX,
+            top: rectangle.TopLeftY,
+            width: rectangle.Width,
+            height: rectangle.Height,
+            picture,
+        }
     }
 
     /// The last value the GPU has passed.

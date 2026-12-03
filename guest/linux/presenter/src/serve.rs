@@ -1,10 +1,12 @@
 //! One viewer's connection: become ghkms's presenter, and for each commit tell the host which buffer
 //! is on screen, sharing each buffer once; give ghkms back what the host releases; follow the
-//! window's size; send the cursor's picture and place. Ends when the host goes.
+//! window's size; send the cursor's picture and place; put the viewer's keyboard and pointer into
+//! the guest ([`crate::uinput`]). Ends when the host goes.
 
 use crate::dxg::Dxg;
 use crate::ghkms::{BUFFER_D3D12, BUFFER_MEMORY, Ghkms, Plane};
 use crate::ring::{Ring, Shown, Step};
+use crate::uinput::Injector;
 use crate::vsock::Stream;
 use guesthouse_frames_core::wire::{CursorImage, Handles, Packet, Reassembly};
 use guesthouse_frames_core::{
@@ -24,8 +26,14 @@ struct Screen {
     sequence: u64,
     blank: bool,
     cursor_wanted: bool,
-    cursor_buffer: u64,
+    /// The cursor last sent: its buffer and hotspot. A compositor swaps between a few cursor
+    /// buffers, so a change of either is a new picture.
+    cursor_sent: Option<(u64, i32, i32)>,
+    cursor_shapes: u32,
     cursor_at: Option<(i32, i32)>,
+    /// The mode's size, which the pointer's position is in.
+    size: (u32, u32),
+    input: Option<Injector>,
 }
 
 pub fn serve(ghkms: &Ghkms, devices: &[Dxg], mut stream: Stream) -> io::Result<()> {
@@ -50,9 +58,28 @@ fn run(ghkms: &Ghkms, devices: &[Dxg], stream: &mut Stream, event: &OwnedFd) -> 
         sequence: 0,
         blank: false,
         cursor_wanted: false,
-        cursor_buffer: 0,
+        cursor_sent: None,
+        cursor_shapes: 0,
         cursor_at: None,
+        size: (0, 0),
+        input: Injector::new()
+            .inspect_err(|error| eprintln!("presenter: no keyboard or pointer for the viewer: {error}"))
+            .ok(),
     };
+    let result = serve_screen(ghkms, devices, stream, event, &mut screen);
+    if let Some(input) = &mut screen.input {
+        input.release_all();
+    }
+    result
+}
+
+fn serve_screen(
+    ghkms: &Ghkms,
+    devices: &[Dxg],
+    stream: &mut Stream,
+    event: &OwnedFd,
+    screen: &mut Screen,
+) -> io::Result<()> {
     let mut incoming = Reassembly::default();
     let mut bytes = vec![0u8; 64 * 1024];
     loop {
@@ -75,14 +102,14 @@ fn run(ghkms: &Ghkms, devices: &[Dxg], stream: &mut Stream, event: &OwnedFd) -> 
             }
             incoming.feed(&bytes[..read]);
             while let Some(packet) = incoming.take().map_err(io::Error::other)? {
-                from_host(ghkms, &mut screen, packet)?;
+                from_host(ghkms, screen, packet)?;
             }
         }
         if watched[0].revents != 0 {
             let mut count = 0u64;
             // SAFETY: an eventfd's counter is eight bytes.
             unsafe { libc::read(event.as_raw_fd(), (&raw mut count).cast(), 8) };
-            let packets = commit(ghkms, devices, &mut screen)?;
+            let packets = commit(ghkms, devices, screen)?;
             for packet in packets {
                 stream.write_all(&packet.encode())?;
             }
@@ -99,12 +126,17 @@ fn from_host(ghkms: &Ghkms, screen: &mut Screen, packet: Packet) -> io::Result<(
         }
         Packet::Message(Message::CursorWanted) => {
             screen.cursor_wanted = true;
-            screen.cursor_buffer = 0;
+            screen.cursor_sent = None;
         }
         Packet::Mode(mode) => {
             let refresh = mode.refresh_millihertz.div_ceil(1000);
             if let Err(error) = ghkms.mode(mode.width, mode.height, refresh) {
                 eprintln!("presenter: the screen can't be {}x{}: {error}", mode.width, mode.height);
+            }
+        }
+        Packet::Input(input) => {
+            if let Some(injector) = &mut screen.input {
+                injector.take(input, screen.size);
             }
         }
         Packet::Message(Message::Hello(_)) => {}
@@ -116,6 +148,7 @@ fn from_host(ghkms: &Ghkms, screen: &mut Screen, packet: Packet) -> io::Result<(
 /// What a commit means for the host.
 fn commit(ghkms: &Ghkms, devices: &[Dxg], screen: &mut Screen) -> io::Result<Vec<Packet>> {
     let scanout = ghkms.scanout()?;
+    screen.size = (scanout.width, scanout.height);
     let mut packets = Vec::new();
     let primary = scanout.primary;
     if primary.kind == BUFFER_D3D12 {
@@ -202,18 +235,20 @@ fn share(devices: &[Dxg], screen: &mut Screen, buffer_id: u64) -> io::Result<u64
 fn cursor(ghkms: &Ghkms, screen: &mut Screen, plane: &Plane) -> Vec<Packet> {
     let mut packets = Vec::new();
     let visible = plane.kind == BUFFER_MEMORY;
-    if visible && plane.buffer_id != screen.cursor_buffer {
+    let sent = Some((plane.buffer_id, plane.hot_x, plane.hot_y));
+    if visible && sent != screen.cursor_sent {
         if let Some(pixels) = read_cursor(ghkms, plane) {
-            screen.cursor_buffer = plane.buffer_id;
-            let shape = screen.cursor_buffer as u32;
+            screen.cursor_sent = sent;
+            screen.cursor_shapes = screen.cursor_shapes.wrapping_add(1);
+            let shape = screen.cursor_shapes;
             let size = plane.pitch * plane.height;
             let hot = CursorShape {
                 shape,
                 width: plane.width,
                 height: plane.height,
                 pitch: plane.pitch,
-                hot_x: 0,
-                hot_y: 0,
+                hot_x: plane.hot_x.clamp(0, plane.width as i32) as u32,
+                hot_y: plane.hot_y.clamp(0, plane.height as i32) as u32,
                 size,
             };
             packets.push(Packet::Message(Message::CursorShape(hot)));

@@ -25,6 +25,8 @@ pub struct Plane {
     pub modifier: u64,
     pub x: i32,
     pub y: i32,
+    pub hot_x: i32,
+    pub hot_y: i32,
 }
 
 #[repr(C)]
@@ -185,8 +187,8 @@ mod tests {
     /// The numbers the C header's DRM_IOWR/IOW/IOR make, as the kernel module was built with.
     #[test]
     fn ioctl_numbers_match_the_header() {
-        assert_eq!(std::mem::size_of::<Plane>(), 48);
-        assert_eq!(std::mem::size_of::<Scanout>(), 112);
+        assert_eq!(std::mem::size_of::<Plane>(), 56);
+        assert_eq!(std::mem::size_of::<Scanout>(), 128);
         assert_eq!(IOCTL_SCANOUT, 0x8070_6443);
         assert_eq!(IOCTL_PRESENTER, 0x4010_6442);
         assert_eq!(IOCTL_RELEASE, 0x4008_6446);

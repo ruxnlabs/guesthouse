@@ -1,16 +1,18 @@
 //! A guest's screen in a window of its own, on the thread that calls [`run`]: the guest's frames
 //! drawn as they come ([`crate::draw`]), each given back once the GPU has read it, and the guest
-//! asked for the window's size when the person has finished resizing it. The window's messages and
-//! the guest's packets are waited on together, so nothing polls.
+//! asked for the window's size when the person has finished resizing it. The person's keyboard and
+//! mouse go to the guest ([`crate::window_input`]), and the guest's cursor is the window's own
+//! ([`crate::cursor`]). The window's messages and the guest's packets are waited on together, so
+//! nothing polls.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use guesthouse_frames_core::guest_view::{Change, GuestView};
 use guesthouse_frames_core::wire::Mode;
 use guesthouse_frames_core::{Format, Frame};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ValidateRect;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
@@ -19,11 +21,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, WINDOW_EX_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_PAINT, WM_QUIT,
     WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, HCURSOR, HTCLIENT, SetCursor, WM_KILLFOCUS, WM_SETCURSOR, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WindowFromPoint,
+};
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::cursor::Cursor;
 use crate::d3d::Device;
 use crate::draw::{Draw, Picture};
 use crate::link::Link;
+use crate::window_input::{Raw, Translate, raw_from_message};
 
 /// What the window's procedure tells the loop.
 #[derive(Default)]
@@ -36,6 +44,12 @@ struct Told {
     repaint: Cell<bool>,
     /// Inside a drag of the window's edge.
     sizing: Cell<bool>,
+    /// The person's input since the loop last looked.
+    input: RefCell<Vec<Raw>>,
+    /// The cursor over the picture: the guest's, none while the guest hides it, or the arrow
+    /// before the guest has sent one.
+    cursor: Cell<Option<HCURSOR>>,
+    cursor_hidden: Cell<bool>,
 }
 
 thread_local! {
@@ -64,8 +78,12 @@ pub fn run(vm: u128, title: &str, width: u32, height: u32, report: Report) -> Re
     let mut current: Option<Frame> = None;
     let mut reading: Vec<(u64, Frame)> = Vec::new();
     let mut counted = (0u64, Instant::now());
+    let mut translate = Translate::default();
+    let mut guest_cursor: Option<Cursor> = None;
+    // The size of the picture last drawn, which the pointer's place is reckoned in.
+    let mut picture_size: Option<(u32, u32)> = None;
+    link.send(view.outgoing()).map_err(|error| format!("writing to the guest: {error}"))?;
     loop {
-        link.send(view.outgoing()).map_err(|error| format!("writing to the guest: {error}"))?;
         // SAFETY: waits on two events this owns and the thread's messages.
         unsafe {
             MsgWaitForMultipleObjects(Some(&[link.arrived(), draw.passed]), false, u32::MAX, QS_ALLINPUT)
@@ -96,6 +114,20 @@ pub fn run(vm: u128, title: &str, width: u32, height: u32, report: Report) -> Re
                     current = None;
                     redraw = true;
                 }
+                Ok(Change::Cursor(picture)) => match Cursor::from_picture(&picture) {
+                    Ok(made) => {
+                        TOLD.with(|told| told.cursor.set(Some(made.0)));
+                        // The old one goes once the window has the new one.
+                        show_cursor(window);
+                        drop(guest_cursor.replace(made));
+                    }
+                    Err(error) => report(&format!("the guest's cursor: {error}")),
+                },
+                Ok(Change::CursorMoved(moved)) => {
+                    if TOLD.with(|told| told.cursor_hidden.replace(!moved.visible)) == moved.visible {
+                        show_cursor(window);
+                    }
+                }
                 Ok(_) => {}
                 Err(refused) => report(&format!("refused a packet: {refused:?}")),
             }
@@ -108,6 +140,9 @@ pub fn run(vm: u128, title: &str, width: u32, height: u32, report: Report) -> Re
         }
         if redraw {
             let picture = current.as_ref().and_then(|frame| pictures.get(frame.slot as usize)?.as_ref());
+            if let Some(picture) = picture {
+                picture_size = Some((picture.width, picture.height));
+            }
             let value = draw.show(picture).map_err(|error| format!("drawing: {error}"))?;
             if let Some(frame) = fresh {
                 reading.push((value, frame));
@@ -125,11 +160,46 @@ pub fn run(vm: u128, title: &str, width: u32, height: u32, report: Report) -> Re
         if let Some((value, _)) = reading.first() {
             draw.wake_at(*value).map_err(|error| format!("the fence: {error}"))?;
         }
+        let place = picture_size.map(|size| draw.place(size));
+        for raw in TOLD.with(|told| told.input.take()) {
+            for input in translate.take(raw, place) {
+                view.input(input);
+            }
+        }
+        link.send(view.outgoing()).map_err(|error| format!("writing to the guest: {error}"))?;
         if counted.1.elapsed() >= Duration::from_secs(5) {
             let rate = counted.0 as f64 / counted.1.elapsed().as_secs_f64();
             report(&format!("{rate:.1} frames a second"));
             counted = (0, Instant::now());
         }
+    }
+}
+
+/// Puts the cursor the window should have now on screen, if the pointer is over the window.
+fn show_cursor(window: HWND) {
+    let mut at = POINT::default();
+    // SAFETY: reads the pointer's place and the window under it.
+    unsafe {
+        if GetCursorPos(&mut at).is_err() || WindowFromPoint(at) != window {
+            return;
+        }
+        let _ = ScreenToClient(window, &mut at);
+    }
+    let (width, height) = client_size(window);
+    if at.x >= 0 && at.y >= 0 && (at.x as u32) < width && (at.y as u32) < height {
+        set_window_cursor();
+    }
+}
+
+fn set_window_cursor() {
+    let (cursor, hidden) = TOLD.with(|told| (told.cursor.get(), told.cursor_hidden.get()));
+    // SAFETY: a cursor this thread made, or the system's arrow.
+    unsafe {
+        match cursor {
+            Some(_) if hidden => SetCursor(None),
+            Some(cursor) => SetCursor(Some(cursor)),
+            None => SetCursor(LoadCursorW(None, IDC_ARROW).ok()),
+        };
     }
 }
 
@@ -208,7 +278,21 @@ fn make_window(title: &str, width: u32, height: u32) -> windows::core::Result<HW
 }
 
 extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if let Some(raw) = raw_from_message(window, message, wparam, lparam) {
+        TOLD.with(|told| told.input.borrow_mut().push(raw));
+    }
     match message {
+        // Every key goes to the guest, Alt and F10 included, so none opens the window's menu.
+        windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
+        | windows::Win32::UI::WindowsAndMessaging::WM_KEYUP
+        | windows::Win32::UI::WindowsAndMessaging::WM_SYSKEYDOWN
+        | windows::Win32::UI::WindowsAndMessaging::WM_SYSKEYUP => LRESULT(0),
+        WM_XBUTTONDOWN | WM_XBUTTONUP => LRESULT(1),
+        WM_SETCURSOR if (lparam.0 & 0xffff) as u32 == HTCLIENT => {
+            set_window_cursor();
+            LRESULT(1)
+        }
+        WM_KILLFOCUS => LRESULT(0),
         WM_SIZE => {
             if wparam.0 as u32 != SIZE_MINIMIZED {
                 TOLD.with(|told| {

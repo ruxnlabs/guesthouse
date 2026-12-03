@@ -14,6 +14,8 @@ mod ghkms;
 #[cfg(target_os = "linux")]
 mod serve;
 #[cfg(target_os = "linux")]
+mod uinput;
+#[cfg(target_os = "linux")]
 mod vsock;
 
 #[cfg(target_os = "linux")]

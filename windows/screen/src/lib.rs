@@ -7,6 +7,8 @@
 //! guest gets buffers the host makes and pushes into its display driver's process instead.
 
 #[cfg(windows)]
+pub mod cursor;
+#[cfg(windows)]
 pub mod d3d;
 #[cfg(windows)]
 pub mod draw;
@@ -16,3 +18,5 @@ pub mod link;
 pub mod vail;
 #[cfg(windows)]
 pub mod viewer;
+#[cfg(windows)]
+pub mod window_input;

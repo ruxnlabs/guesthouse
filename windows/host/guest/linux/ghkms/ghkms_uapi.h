@@ -83,6 +83,8 @@ struct drm_ghkms_plane {
 	__u64 modifier;
 	__s32 x;		/* where it is on the screen */
 	__s32 y;
+	__s32 hot_x;		/* the cursor's hotspot in its picture, as the compositor set it */
+	__s32 hot_y;
 };
 
 /* SCANOUT: what the last commit put on the screen. */

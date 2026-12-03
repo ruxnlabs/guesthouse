@@ -40,6 +40,7 @@ struct ghkms_shown {
 	u32 width, height, format, pitch;
 	u64 modifier;
 	s32 x, y;
+	s32 hot_x, hot_y;
 };
 
 struct ghkms_device {
