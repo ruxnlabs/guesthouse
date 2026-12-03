@@ -44,8 +44,8 @@
 # -DesktopFiles FOLDER adds guest\linux-desktop: a folder for each Linux release a guest may have a
 #    desktop on, named DISTRO-RELEASE (ubuntu-26.04, fedora-45), each with ghkms-mesa.tar.gz
 #    (Guesthouse's Mesa, built on that release) and guesthouse-presenter. Without it New machine
-#    says a desktop can't be had on that release yet. They're built in a guest of that release,
-#    not here (notes: the lab's linux-desktop-windows-host).
+#    says a desktop can't be had on that release yet. guest/linux/desktop-files/build.sh makes
+#    them in a plain guest of that release.
 # docs/windows-host.md says how to try the result.
 param([string]$Version = '', [string]$Out = '', [string]$App = '', [string]$Payload = '', [switch]$NoApp,
       [string]$RemotemanFrom = '', [switch]$RemotemanUnpinned, [switch]$NoScreen, [string]$DesktopFiles = '')

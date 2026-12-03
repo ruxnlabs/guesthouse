@@ -1,0 +1,76 @@
+#!/bin/bash
+# Builds a Linux release's desktop files for the Windows host, in a guest of that release (Ubuntu or
+# Fedora), as root: Guesthouse's Mesa (upstream Mesa with the ghkms patches, d3d12 and Dozen) packed
+# as ghkms-mesa.tar.gz, beside the presenter if one is given. They go in OUT/DISTRO-RELEASE, the
+# folder windows-setup.ps1 -DesktopFiles packs and the service looks in for a machine made with a
+# desktop on that release (guest\linux-desktop\DISTRO-RELEASE beside it).
+#
+# For now they're built on the owner's PC (owner, 2026-12-03), in a plain guest of each release.
+#
+# Usage: build.sh PATCHES OUT [PRESENTER]
+#   PATCHES   a folder of the ghkms patches for Mesa (git am order)
+#   OUT       where DISTRO-RELEASE/ is made
+#   PRESENTER a built guesthouse-presenter (cargo build --release -p guesthouse-presenter); one
+#             build serves every release, as it needs glibc 2.34 at most
+set -euo pipefail
+patches=$(realpath "$1")
+out=$(realpath -m "$2")
+presenter=${3:-}
+mesa_tag=mesa-26.2.6
+src=/opt/src/ghkms-mesa
+
+. /etc/os-release
+release="$ID-$VERSION_ID"
+case $ID in
+ubuntu)
+    export DEBIAN_FRONTEND=noninteractive
+    sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources 2> /dev/null || true
+    apt-get update -q
+    apt-get build-dep -y -q mesa
+    apt-get install -y -q git meson ninja-build
+    libdir=lib/x86_64-linux-gnu
+    ;;
+fedora)
+    dnf install -y dnf-plugins-core git meson ninja-build
+    dnf builddep -y mesa
+    libdir=lib64
+    ;;
+*)
+    echo "build.sh: $ID isn't a release Guesthouse's desktops are made for (Ubuntu, Fedora)." >&2
+    exit 1
+    ;;
+esac
+
+if [ ! -d "$src/.git" ]; then
+    mkdir -p "$(dirname "$src")"
+    git clone -q --depth 1 -b "$mesa_tag" https://gitlab.freedesktop.org/mesa/mesa.git "$src"
+fi
+cd "$src"
+# The clone is one commit deep, the tag; the patches go on it afresh each time.
+git am --abort 2> /dev/null || true
+git checkout -q -B ghkms "$(git rev-list --max-parents=0 HEAD | tail -n 1)"
+git reset -q --hard
+git -c user.name=build -c user.email=build@localhost am -q "$patches"/*.patch
+rm -rf build
+meson setup --prefix=/opt/ghkms-mesa --buildtype=release \
+    -D gallium-drivers=llvmpipe,d3d12 -D vulkan-drivers=swrast,microsoft-experimental \
+    -D microsoft-clc=enabled -D glvnd=enabled -D platforms=x11,wayland \
+    -D vulkan-layers=device-select build/
+ninja -C build
+# Installed into a stage, not /opt itself: a desktop guest's own desktop runs on /opt/ghkms-mesa.
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+DESTDIR=$stage ninja -C build install
+
+mkdir -p "$out/$release"
+tar -czf "$out/$release/ghkms-mesa.tar.gz" -C "$stage/opt" ghkms-mesa
+if [ -n "$presenter" ]; then
+    install -m 0755 "$presenter" "$out/$release/guesthouse-presenter"
+fi
+echo "Made $out/$release:"
+ls -la "$out/$release"
+# What it links to, for desktop.sh's package list on this release.
+echo "Links to:"
+ldd "$stage/opt/ghkms-mesa/$libdir"/libgallium-*.so "$stage/opt/ghkms-mesa/$libdir/libvulkan_dzn.so" \
+    | awk '/=>/ { print $1 }' | sort -u | tr '\n' ' '
+echo
