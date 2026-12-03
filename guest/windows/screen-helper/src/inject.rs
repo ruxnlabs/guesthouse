@@ -1,6 +1,11 @@
 //! The viewer's keyboard and pointer, put into this session with `SendInput`: keys by their scan
 //! codes (the shared tables turn the viewer's evdev numbers back), the pointer placed absolutely on
 //! the display driver's monitor. What is held is let go of when the viewer goes.
+//!
+//! Where the monitor is, is looked up once a second at most, not on every move: the lookup walks
+//! every adapter and monitor, and a host mouse sends hundreds of moves a second (up to 8000), so
+//! looking it up each time left the pointer behind the person's hand and let it catch up in jumps
+//! (a dragged window "flying").
 
 use guesthouse_frames_core::input::{
     AXIS_HORIZONTAL, BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, Input,
@@ -14,8 +19,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
 };
 
+use std::time::{Duration, Instant};
+
 use crate::display;
-use crate::place::absolute;
+use crate::place::{Rect, absolute};
+
+/// How long a found monitor place is used before it's looked up again; a mode the viewer asks for
+/// forgets it at once ([`Injector::forget_monitor`]).
+const MONITOR_KEPT: Duration = Duration::from_secs(1);
 
 /// One notch of a wheel, in Windows' units.
 const NOTCH: i32 = 120;
@@ -26,14 +37,15 @@ const XBUTTON2: u32 = 2;
 pub struct Injector {
     held_keys: Vec<u32>,
     held_buttons: Vec<u32>,
+    /// The driver's monitor and the whole desktop, and when they were found.
+    monitor: Option<(Rect, Rect, Instant)>,
 }
 
 impl Injector {
     pub fn take(&mut self, input: Input) {
         match input {
             Input::MoveTo { x, y } => {
-                // Found each time: the monitor moves when its mode or the arrangement changes.
-                if let Some((monitor, desktop)) = display::our_monitor() {
+                if let Some((monitor, desktop)) = self.our_monitor() {
                     let (dx, dy) = absolute(x, y, monitor, desktop);
                     send(&[mouse(
                         dx,
@@ -65,6 +77,24 @@ impl Injector {
                 send(&[mouse(0, 0, amount.saturating_mul(NOTCH) as u32, flags)]);
             }
         }
+    }
+
+    /// The monitor moved or changed size (a mode was set): look it up again on the next move.
+    pub fn forget_monitor(&mut self) {
+        self.monitor = None;
+    }
+
+    /// The driver's monitor and the desktop, found again when the last look is a second old: the
+    /// monitor moves when its mode or the arrangement changes.
+    fn our_monitor(&mut self) -> Option<(Rect, Rect)> {
+        if let Some((monitor, desktop, at)) = self.monitor
+            && at.elapsed() < MONITOR_KEPT
+        {
+            return Some((monitor, desktop));
+        }
+        let (monitor, desktop) = display::our_monitor()?;
+        self.monitor = Some((monitor, desktop, Instant::now()));
+        Some((monitor, desktop))
     }
 
     /// Lets go of every key and button still held, as when the viewer goes mid-press.

@@ -25,6 +25,8 @@ use std::fmt;
 use crate::input::Input;
 use crate::{DecodeError, MOST_SLOTS, Message};
 
+pub mod coalesce;
+
 /// The Hyper-V socket port (as a Linux guest's vsock port) a guest's screen listens on, and a
 /// host connects to: "GH".
 pub const GUEST_PORT: u32 = 0x4748;

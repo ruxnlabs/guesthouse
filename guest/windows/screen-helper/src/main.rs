@@ -84,10 +84,13 @@ fn main() {
 /// One viewer, until its stream ends.
 #[cfg(windows)]
 fn serve(mut stream: listen::Stream) {
-    use guesthouse_frames_core::wire::{Packet, Reassembly};
+    use guesthouse_frames_core::wire::{Packet, Reassembly, coalesce};
     use std::io::Read;
 
-    log!("screen helper: a viewer came");
+    // What finding the monitor costs here, as it was once paid on every pointer move.
+    let start = std::time::Instant::now();
+    let found = display::our_monitor().is_some();
+    log!("screen helper: a viewer came (monitor found {found} in {:?})", start.elapsed());
     // The driver asks for its ring on one frame and opens it on the next: two redraws, the second
     // once the viewer has had time to make the ring.
     std::thread::spawn(|| {
@@ -99,27 +102,37 @@ fn serve(mut stream: listen::Stream) {
     let mut injector = inject::Injector::default();
     let mut incoming = Reassembly::default();
     let mut bytes = vec![0u8; 64 * 1024];
-    'stream: loop {
+    loop {
         let read = match stream.read(&mut bytes) {
             Ok(0) | Err(_) => break,
             Ok(read) => read,
         };
         incoming.feed(&bytes[..read]);
-        loop {
+        let mut packets = Vec::new();
+        let broken = loop {
             match incoming.take() {
-                Ok(Some(Packet::Input(input))) => injector.take(input),
-                Ok(Some(Packet::Mode(mode))) => {
+                Ok(Some(packet)) => packets.push(packet),
+                Ok(None) => break None,
+                Err(error) => break Some(error),
+            }
+        };
+        // Moves that came together go in as their last: when this falls behind the person's hand,
+        // it catches up in one step instead of replaying every place the pointer passed.
+        for packet in coalesce::latest_moves(packets) {
+            match packet {
+                Packet::Input(input) => injector.take(input),
+                Packet::Mode(mode) => {
                     let said = display::size(mode.width, mode.height, mode.refresh_millihertz);
                     log!("screen helper: {}x{} asked: {said}", mode.width, mode.height);
+                    injector.forget_monitor();
                     redraw();
                 }
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(error) => {
-                    log!("screen helper: the stream: {error}");
-                    break 'stream;
-                }
+                _ => {}
             }
+        }
+        if let Some(error) = broken {
+            log!("screen helper: the stream: {error}");
+            break;
         }
     }
     injector.release_all();
