@@ -420,6 +420,11 @@ impl Agent {
         let StartAsk { scale, refresh_hz, guest_graphics, share_program } = ask;
         let machine = store::find(&self.shared.config.machines, id)?;
         crate::snapshots::finish_going_back(&machine)?;
+        crate::auto_snapshot::before_start(
+            &self.shared.config.machines,
+            &machine,
+            crate::auto_snapshot::unix_now(),
+        );
         let mut launch = machine
             .launch
             .clone()
@@ -455,6 +460,7 @@ impl Agent {
             self.apply(id, Some(run), event);
             return Err(reason);
         }
+        crate::auto_snapshot::remember_started(&machine);
         Ok(())
     }
 

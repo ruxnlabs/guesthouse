@@ -326,6 +326,7 @@ pub fn grow_disk(machines: &Path, id: &str, size_gb: u64) -> Result<u64, String>
             "The disk is already {current_gb} GB. A disk can only grow to a larger size, not shrink."
         ));
     }
+    crate::auto_snapshot::before_change(machines, id, "growing disk", crate::auto_snapshot::unix_now());
     fs::OpenOptions::new()
         .write(true)
         .open(disk)

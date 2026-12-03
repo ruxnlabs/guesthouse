@@ -276,6 +276,7 @@ mod tests {
             share_address: None,
             throwaway: false,
             delete_when_stopped: false,
+            auto_snapshot: false,
             launch: None,
         }];
 

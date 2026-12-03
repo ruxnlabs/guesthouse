@@ -130,6 +130,9 @@ struct Settings {
     /// Whether each start runs on disposable APFS clones without keeping changes.
     #[serde(default)]
     throwaway: bool,
+    /// Whether an automatic snapshot is taken before risky changes.
+    #[serde(default)]
+    auto_snapshot: bool,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -180,6 +183,8 @@ pub struct Machine {
     pub throwaway: bool,
     /// Whether this throwaway copy deletes itself once a run finishes and stops.
     pub delete_when_stopped: bool,
+    /// Whether an automatic snapshot is taken before risky changes.
+    pub auto_snapshot: bool,
     #[serde(skip)]
     pub launch: Option<Launch>,
 }
@@ -277,6 +282,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         share_address,
         throwaway: settings.throwaway,
         delete_when_stopped,
+        auto_snapshot: settings.auto_snapshot,
         launch,
     })
 }
