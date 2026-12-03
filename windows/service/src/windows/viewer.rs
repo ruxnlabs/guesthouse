@@ -3,15 +3,20 @@
 //! Windows guest's session helper (`wire::SESSION_PORT`), then starts `guesthouse-viewer.exe`,
 //! which is beside the service, in the user's session with the rights it needs and no more
 //! ([`super::session`]), and hands it the sockets, as it may not connect to a VM itself.
+//!
+//! A guest that's still starting doesn't answer yet: a Linux guest's presenter starts late in its
+//! boot, and a Windows guest's helper only once someone has signed in. So the viewer opens with
+//! what answered, says it's waiting, and the service keeps trying the rest and hands each socket
+//! over as it answers, until the viewer closes or [`KEEP_TRYING`] has passed.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use guesthouse_frames_core::wire::{GUEST_PORT, SESSION_PORT};
 use guesthouse_hcs::hvsock::handoff::Handoff;
 use guesthouse_hcs::hvsock::{HvStream, parse_guid};
 use guesthouse_hcs::system::ComputeSystem;
 
-use super::session;
+use super::session::{self, Viewer};
 
 /// The viewer's program, beside the service's.
 const VIEWER: &str = "guesthouse-viewer.exe";
@@ -19,43 +24,114 @@ const VIEWER: &str = "guesthouse-viewer.exe";
 const SCREEN_PATIENCE: Duration = Duration::from_secs(3);
 /// How long a Windows guest's helper may take; a Linux guest has none.
 const HELPER_PATIENCE: Duration = Duration::from_millis(500);
+/// How long after the viewer opens the service keeps trying a socket that didn't answer: a slow
+/// first boot with a desktop, or someone signing in a while after.
+const KEEP_TRYING: Duration = Duration::from_secs(60 * 60);
+/// The pause between tries, which is also how soon the service notices the viewer has closed.
+const BETWEEN_TRIES: Duration = Duration::from_secs(1);
 /// How long the service keeps its own copies of the sockets: the viewer makes its copies as it
-/// starts, and a socket handed over closes if every copy has gone before then.
+/// is given them, and a socket handed over closes if every copy has gone before then.
 const KEPT: Duration = Duration::from_secs(30);
 
-/// Shows the running machine HCS knows by `id` in a viewer of its own, titled `name`.
-pub fn open(id: &str, name: &str) -> Result<(), String> {
+/// Shows the running machine HCS knows by `id` in a viewer of its own, titled `name`. With
+/// `screen_may_come_later` (a Linux guest, whose presenter is its only screen, and which has no
+/// session helper) the viewer opens
+/// even when the guest's screen hasn't answered yet, and gets it once it does; otherwise a guest
+/// whose screen doesn't answer is refused, so the app can show it another way.
+pub fn open(id: &str, name: &str, screen_may_come_later: bool) -> Result<(), String> {
     let machine = ComputeSystem::open(id).ok_or_else(|| format!("{name} isn't running."))?;
     let properties =
         machine.properties().map_err(|error| format!("{name}'s runtime ID can't be read: {error}"))?;
     let vm = parse_guid(&properties.runtime_id)
         .ok_or_else(|| format!("HCS gave {name} the runtime ID {:?}.", properties.runtime_id))?;
-    let screen = HvStream::connect(vm, GUEST_PORT, SCREEN_PATIENCE).map_err(|_| {
-        format!("{name}'s guest has no screen for Guesthouse's viewer yet: its display driver or presenter didn't answer.")
-    })?;
+    let screen = HvStream::connect(vm, GUEST_PORT, SCREEN_PATIENCE).ok();
+    if screen.is_none() && !screen_may_come_later {
+        return Err(format!(
+            "{name}'s guest has no screen for Guesthouse's viewer yet: its display driver didn't answer."
+        ));
+    }
     let helper = HvStream::connect(vm, SESSION_PORT, HELPER_PATIENCE).ok();
     let program = std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.join(VIEWER)))
         .filter(|program| program.is_file())
         .ok_or_else(|| format!("Guesthouse's viewer ({VIEWER}) isn't beside the service."))?;
+    let first = (screen.clone(), helper.clone());
     let name_owned = name.to_owned();
-    let given = (screen.clone(), helper.clone());
-    session::start_viewer(&program, &[], move |pid| {
-        let shared = |stream: &HvStream| {
-            stream.share_with(pid).map_err(|error| format!("handing a socket over: {error}"))
-        };
-        let handoff = Handoff {
-            vm,
-            name: name_owned,
-            screen: shared(&given.0)?,
-            helper: given.1.as_ref().map(shared).transpose()?,
-        };
-        Ok(handoff.encode())
+    let viewer = session::start_viewer(&program, &[], move |pid| {
+        Ok(handoff(vm, &name_owned, pid, first.0.as_ref(), first.1.as_ref())?.record())
     })?;
-    std::thread::spawn(move || {
-        std::thread::sleep(KEPT);
-        drop((screen, helper));
-    });
+    let name = name.to_owned();
+    let wants_helper = !screen_may_come_later;
+    std::thread::spawn(move || keep_trying(&viewer, vm, &name, screen, helper, wants_helper));
     Ok(())
+}
+
+/// The record for the viewer of process `pid`, with the sockets given shared with it.
+fn handoff(
+    vm: u128,
+    name: &str,
+    pid: u32,
+    screen: Option<&HvStream>,
+    helper: Option<&HvStream>,
+) -> Result<Handoff, String> {
+    let shared =
+        |stream: &HvStream| stream.share_with(pid).map_err(|error| format!("handing a socket over: {error}"));
+    Ok(Handoff {
+        vm,
+        name: name.to_owned(),
+        screen: screen.map(shared).transpose()?,
+        helper: helper.map(shared).transpose()?,
+    })
+}
+
+/// Tries the sockets that didn't answer until each has or the viewer has closed, handing each to
+/// the viewer as it answers, and keeps every socket given for [`KEPT`] after it went. Only a
+/// Windows guest has a helper (`wants_helper`).
+fn keep_trying(
+    viewer: &Viewer,
+    vm: u128,
+    name: &str,
+    screen: Option<HvStream>,
+    helper: Option<HvStream>,
+    wants_helper: bool,
+) {
+    let started = Instant::now();
+    let mut kept: Vec<(Instant, HvStream)> =
+        [screen.clone(), helper.clone()].into_iter().flatten().map(|stream| (started, stream)).collect();
+    let (mut has_screen, mut has_helper) = (screen.is_some(), helper.is_some() || !wants_helper);
+    while !(has_screen && has_helper) && started.elapsed() < KEEP_TRYING {
+        if viewer.ended_within(BETWEEN_TRIES) {
+            break;
+        }
+        kept.retain(|(given, _)| given.elapsed() < KEPT);
+        let screen = (!has_screen).then(|| HvStream::connect(vm, GUEST_PORT, HELPER_PATIENCE).ok()).flatten();
+        let helper =
+            (!has_helper).then(|| HvStream::connect(vm, SESSION_PORT, HELPER_PATIENCE).ok()).flatten();
+        if screen.is_none() && helper.is_none() {
+            continue;
+        }
+        let given = handoff(vm, name, viewer.pid, screen.as_ref(), helper.as_ref())
+            .and_then(|record| viewer.give(&record.record()));
+        let what = match (&screen, &helper) {
+            (Some(_), Some(_)) => "screen and session helper",
+            (Some(_), None) => "screen",
+            _ => "session helper",
+        };
+        super::log(&format!(
+            "{name}'s viewer: the guest's {what} answered after {:.0?}: {}",
+            started.elapsed(),
+            given.as_ref().map_or_else(String::as_str, |()| "handed over")
+        ));
+        if given.is_err() {
+            break;
+        }
+        has_screen |= screen.is_some();
+        has_helper |= helper.is_some();
+        kept.extend([screen, helper].into_iter().flatten().map(|stream| (Instant::now(), stream)));
+    }
+    // The viewer's input closes when `viewer` goes: nothing more will come.
+    if let Some(last) = kept.iter().map(|(given, _)| *given).max() {
+        std::thread::sleep(KEPT.saturating_sub(last.elapsed()));
+    }
 }

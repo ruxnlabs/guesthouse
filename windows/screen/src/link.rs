@@ -13,7 +13,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 
 /// An event both threads hold, closed when the last lets go.
-struct Event(HANDLE);
+pub(crate) struct Event(pub(crate) HANDLE);
 
 // SAFETY: an event handle may be set and waited on from any thread.
 unsafe impl Send for Event {}

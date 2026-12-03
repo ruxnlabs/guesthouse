@@ -106,7 +106,9 @@ pub trait Work: Send + Sync + 'static {
     /// How many bytes are free on the drive `folder` is on.
     fn free_space(&self, folder: &Path) -> Result<u64, String>;
     /// Shows the running machine HCS knows by `id` in Guesthouse's own viewer, in the user's session.
-    fn open_viewer(&self, _id: &str, name: &str) -> Result<(), String> {
+    /// With `screen_may_come_later` (a Linux guest) the viewer opens and waits for a guest whose
+    /// screen isn't up yet, rather than being refused.
+    fn open_viewer(&self, _id: &str, name: &str, _screen_may_come_later: bool) -> Result<(), String> {
         Err(format!("{name}'s screen can't be shown here."))
     }
     /// Writes a line to the service's own log, for what no window may be watching.

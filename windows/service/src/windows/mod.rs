@@ -152,8 +152,8 @@ impl Work for HostWork {
         log(text);
     }
 
-    fn open_viewer(&self, id: &str, name: &str) -> Result<(), String> {
-        let opened = viewer::open(id, name);
+    fn open_viewer(&self, id: &str, name: &str, screen_may_come_later: bool) -> Result<(), String> {
+        let opened = viewer::open(id, name, screen_may_come_later);
         log(&format!(
             "{name}'s viewer: {}",
             opened.as_ref().map_or_else(|error| error.as_str(), |()| "started")

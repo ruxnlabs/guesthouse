@@ -19,22 +19,25 @@ use crate::d3d::Device;
 use crate::display;
 use crate::draw::{Draw, Picture};
 use crate::guest_slots::GuestSlots;
+use crate::handed::{self, Later};
 use crate::link::Link;
 use crate::measure::Measure;
 use crate::pill::Content;
 use crate::window::{
     TOLD, client_size, is_fullscreen, is_maximized, make_window, pump, scale, show_cursor, toggle_fullscreen,
 };
-use crate::window_input::Translate;
+use crate::window_input::{Raw, Translate};
 
 /// What a viewer saw, for its log.
 pub type Report<'a> = &'a mut dyn FnMut(&str);
 
 /// The guest's sockets: its screen (a Linux guest's presenter, a Windows guest's display driver)
-/// and a Windows guest's session helper.
+/// and a Windows guest's session helper, and where those that weren't up when the viewer opened
+/// come from later (the service's hand-overs, [`crate::handed`]).
 pub struct Connection {
-    pub screen: Link,
+    pub screen: Option<Link>,
     pub helper: Option<Link>,
+    pub later: Option<Later>,
 }
 
 impl Connection {
@@ -44,7 +47,7 @@ impl Connection {
         let screen = Link::connect(vm)?;
         // A Linux guest has no helper, and says so quickly.
         let helper = Link::connect_to(vm, SESSION_PORT, Duration::from_millis(500)).ok();
-        Ok(Self { screen, helper })
+        Ok(Self { screen: Some(screen), helper, later: None })
     }
 }
 
@@ -73,19 +76,23 @@ pub fn run(
         std::env::var_os("LOCALAPPDATA").map(|base| std::path::PathBuf::from(base).join("Guesthouse"));
     TOLD.with(|told| told.kept.set(settings.as_deref().is_some_and(|folder| bar::read_kept(folder, title))));
     let mut laid_out = (0u32, 0.0f32);
-    let Connection { screen: mut link, mut helper } = connection;
+    let Connection { screen: mut link, mut helper, later } = connection;
     // A Windows guest's session helper: the keyboard, the pointer and the window's size go there,
     // as only the user's session can use them. It's there from the start: a Windows guest's driver
     // sends its first frame only once Windows draws, which the helper has it do when a viewer comes.
     if helper.is_some() {
         report("the guest's session helper is connected");
     }
+    if link.is_none() {
+        report("waiting for the guest's screen to answer");
+    }
     let xrgb = Format { fourcc: u32::from_le_bytes(*b"XR24"), modifier: 0 };
     let argb = Format { fourcc: u32::from_le_bytes(*b"AR24"), modifier: 0 };
     let refresh = display::refresh_millihertz(window);
     report(&format!("the window's monitor refreshes at {:.3} Hz", f64::from(refresh) / 1000.0));
     let mut asked = Mode { width, height, refresh_millihertz: refresh };
-    let mut view = GuestView::new(vec![xrgb, argb], refresh.max(1), Some(asked));
+    let new_view = |asked: Mode| GuestView::new(vec![xrgb, argb], refresh.max(1), Some(asked));
+    let mut view = new_view(asked);
     let mut pictures: Vec<Option<Picture>> = Vec::new();
     // A Windows guest's ring, which this side makes, and the one before it while its frames are
     // still out; and whether the frame to draw waits for the guest to let go of its slot.
@@ -120,9 +127,10 @@ pub fn run(
             let until = at.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000);
             timeout = timeout.min(until.min(u128::from(u32::MAX - 1)) as u32);
         }
-        unsafe {
-            MsgWaitForMultipleObjects(Some(&[link.arrived(), draw.passed]), false, timeout, QS_ALLINPUT)
-        };
+        let mut events = vec![draw.passed];
+        events.extend(link.as_ref().map(Link::arrived));
+        events.extend(later.as_ref().map(Later::arrived));
+        unsafe { MsgWaitForMultipleObjects(Some(&events), false, timeout, QS_ALLINPUT) };
         if !pump() {
             return Ok(());
         }
@@ -175,7 +183,38 @@ pub fn run(
                 asked = mode;
             }
         }
-        for packet in link.take() {
+        // Sockets that answered since the viewer opened: the guest's screen starts a new view (what
+        // was said to no one is said again); a helper takes the keyboard, the pointer and the size.
+        for record in later.as_ref().map(Later::take).unwrap_or_default() {
+            let record = match record {
+                Ok(record) => record,
+                Err(error) => {
+                    report(&format!("the service's hand-over: {error}"));
+                    continue;
+                }
+            };
+            if let Some(shared) = record.screen.filter(|_| link.is_none()) {
+                match handed::link(&shared) {
+                    Ok(screen) => {
+                        report("the guest's screen answered");
+                        link = Some(screen);
+                        view = new_view(asked);
+                    }
+                    Err(error) => report(&format!("the guest's screen's socket: {error}")),
+                }
+            }
+            if let Some(shared) = record.helper.filter(|_| helper.is_none()) {
+                match handed::link(&shared) {
+                    Ok(session) => {
+                        report("the guest's session helper answered");
+                        helper = Some(session);
+                        view.resize(asked);
+                    }
+                    Err(error) => report(&format!("the session helper's socket: {error}")),
+                }
+            }
+        }
+        for packet in link.as_ref().map(Link::take).unwrap_or_default() {
             match view.take(packet?) {
                 Ok(Change::Buffers { generation, handles }) => {
                     pictures = handles.iter().map(|handle| open(&draw, &device, *handle, report)).collect();
@@ -305,7 +344,14 @@ pub fn run(
             draw.wake_at(*value).map_err(|error| format!("the fence: {error}"))?;
         }
         let place = picture_size.map(|size| draw.place(size));
-        for raw in TOLD.with(|told| told.input.take()) {
+        let raws = TOLD.with(|told| told.input.take());
+        // A move that another follows straight after is passed over: a fast mouse gives the window
+        // a move for each of its reports, and only where the pointer is now matters to the guest.
+        let mut raws = raws.iter().peekable();
+        while let Some(&raw) = raws.next() {
+            if matches!(raw, Raw::At(..)) && matches!(raws.peek(), Some(Raw::At(..))) {
+                continue;
+            }
             if translate.is_fullscreen_key(raw) {
                 toggle_fullscreen(window);
                 continue;
@@ -328,10 +374,15 @@ pub fn run(
 /// guest's screen.
 fn send(
     view: &mut GuestView,
-    link: &mut Link,
+    link: &mut Option<Link>,
     helper: &mut Option<Link>,
     report: Report,
 ) -> Result<(), String> {
+    // Until the guest's screen answers there's no one to tell; it gets a new view when it does.
+    let Some(link) = link else {
+        view.outgoing();
+        return Ok(());
+    };
     let (for_helper, for_guest): (Vec<Packet>, Vec<Packet>) = view
         .outgoing()
         .into_iter()

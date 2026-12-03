@@ -10,7 +10,8 @@ struct Pretend {
     fail_prepare: bool,
     linux_installer: Option<PathBuf>,
     ended: Mutex<Vec<String>>,
-    viewers: Mutex<Vec<String>>,
+    /// Each viewer asked for: the machine's ID, and whether it may wait for the guest's screen.
+    viewers: Mutex<Vec<(String, bool)>>,
     booted: Mutex<Vec<BootSettings>>,
     prepared: Mutex<Vec<PrepareSettings>>,
     grown: Mutex<Vec<u64>>,
@@ -190,8 +191,8 @@ impl Work for Pretend {
         self.ended.lock().unwrap().push(id.to_owned());
     }
 
-    fn open_viewer(&self, id: &str, _name: &str) -> Result<(), String> {
-        self.viewers.lock().unwrap().push(id.to_owned());
+    fn open_viewer(&self, id: &str, _name: &str, screen_may_come_later: bool) -> Result<(), String> {
+        self.viewers.lock().unwrap().push((id.to_owned(), screen_may_come_later));
         Ok(())
     }
 
@@ -1085,6 +1086,7 @@ mod remote_view_ports;
 mod reports;
 mod snapshot_labels;
 mod snapshots;
+mod viewer;
 use snapshots::{set_up, wait_idle};
 mod start_refusals;
 use network::FakeNet;
@@ -1188,22 +1190,4 @@ fn an_ubuntu_guest_from_before_the_port_is_given_one_when_the_service_starts() {
     store.save("old", &settings).unwrap();
     let again = Service::new(store, Pretend::default());
     assert_eq!(ports(&again), [("old".to_owned(), Some(2201))]);
-}
-
-#[test]
-fn a_machines_own_viewer_opens_only_while_it_runs() {
-    let setup = setup("view", Pretend::default());
-    let service = &setup.service;
-    ask(service, Request::Create { machine: new_machine(&setup, "win") });
-    assert!(matches!(
-        ask(service, Request::View { name: "win".into() }).as_slice(),
-        [Answer::Refused { .. }]
-    ));
-    assert!(service.work.viewers.lock().unwrap().is_empty());
-    ask(service, Request::Start { name: "win".into() });
-    wait_for(service, "win", State::Running);
-    assert_eq!(ask(service, Request::View { name: "win".into() }), [Answer::Ok]);
-    assert_eq!(*service.work.viewers.lock().unwrap(), ["guesthouse-win"]);
-    ask(service, Request::Stop { name: "win".into() });
-    wait_for(service, "win", State::Off);
 }

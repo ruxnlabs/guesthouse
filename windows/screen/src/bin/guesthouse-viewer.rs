@@ -2,8 +2,9 @@
 //! in the user's session, as the user with the VM group added and cut down to medium integrity
 //! (lab, `layer4.md`, "The viewer's rights in the product"). It can't connect to the VM itself, so
 //! the service connects the guest's sockets and hands them over on standard input
-//! (`guesthouse_hcs::hvsock::handoff`). For a Linux guest it registers as the VM's display
-//! process, which its token allows, so the guest's buffers arrive in it. It logs to
+//! (`guesthouse_hcs::hvsock::handoff`), those not up yet as they answer. For a Linux guest it
+//! registers as the VM's display process, which its token allows, so the guest's buffers arrive in
+//! it. It logs to
 //! `%LOCALAPPDATA%\Guesthouse\viewer-NAME.log`.
 
 // No console: the guest's window is the only one.
@@ -11,20 +12,20 @@
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    use guesthouse_hcs::hvsock::HvStream;
     use guesthouse_hcs::hvsock::handoff::Handoff;
-    use guesthouse_screen_windows::link::Link;
+    use guesthouse_screen_windows::handed::{self, Later};
     use guesthouse_screen_windows::{vail, viewer};
-    use std::io::{Read, Write};
+    use std::io::Write;
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
 
-    let mut bytes = Vec::new();
-    let read = std::io::stdin().read_to_end(&mut bytes);
-    let handoff = match read.map_err(|error| error.to_string()).and_then(|_| Handoff::decode(&bytes)) {
-        Ok(handoff) => handoff,
-        Err(_) => return std::process::ExitCode::FAILURE,
+    // The first hand-over comes before the viewer runs; more may follow as the guest's sockets
+    // answer, until the service closes the input.
+    let mut input = std::io::stdin();
+    let handoff = match Handoff::read_record(&mut input) {
+        Ok(Some(handoff)) => handoff,
+        _ => return std::process::ExitCode::FAILURE,
     };
     let folder =
         std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -45,22 +46,22 @@ fn main() -> std::process::ExitCode {
         "register: {:?}",
         vail::register(handoff.vm).map_err(|status| format!("{status:#010x}"))
     ));
-    let screen = match HvStream::from_shared(&handoff.screen)
-        .map_err(|error| error.to_string())
-        .and_then(Link::from_stream)
-    {
+    let screen = match handoff.screen.as_deref().map(handed::link).transpose() {
         Ok(screen) => screen,
         Err(error) => {
             report(&format!("ended: the screen's socket: {error}"));
             return std::process::ExitCode::FAILURE;
         }
     };
-    let helper = handoff
-        .helper
-        .as_deref()
-        .and_then(|shared| HvStream::from_shared(shared).ok())
-        .and_then(|stream| Link::from_stream(stream).ok());
-    let connection = viewer::Connection { screen, helper };
+    let helper = handoff.helper.as_deref().and_then(|shared| handed::link(shared).ok());
+    let later = match Later::read(input) {
+        Ok(later) => Some(later),
+        Err(error) => {
+            report(&format!("the service's later hand-overs: {error}"));
+            None
+        }
+    };
+    let connection = viewer::Connection { screen, helper, later };
     match viewer::run(handoff.vm, connection, &handoff.name, 1600, 900, false, &mut report) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

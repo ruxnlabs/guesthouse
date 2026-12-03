@@ -8,13 +8,14 @@
 //!   breaks the viewer gets no more than the user's own apps have. Such a token can't connect to a
 //!   VM's Hyper-V socket (10013), so the service connects and hands the sockets over.
 //! - Started suspended, given what it needs on its standard input once its process ID is known,
-//!   then let run.
+//!   then let run. Its input stays open for more ([`Viewer::give`]) until the service lets go.
 
 use std::ffi::c_void;
 use std::path::Path;
 
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LUID, LocalFree, NTSTATUS, SetHandleInformation,
+    WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authentication::Identity::{
     LSA_STRING, LsaDeregisterLogonProcess, LsaFreeReturnBuffer, LsaLogonUser, LsaLookupAuthenticationPackage,
@@ -33,7 +34,7 @@ use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
+    STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 use windows::core::{HSTRING, PCWSTR, PSTR, PWSTR, w};
 
@@ -233,13 +234,45 @@ fn viewer_token(user_token: HANDLE, session: u32) -> Result<Owned, String> {
     }
 }
 
+/// A viewer the service started: its process, and its standard input, open for more.
+pub struct Viewer {
+    pub pid: u32,
+    process: Owned,
+    input: Owned,
+}
+
+// SAFETY: process and pipe handles may be used from any thread.
+unsafe impl Send for Viewer {}
+
+impl Viewer {
+    /// Writes `bytes` to the viewer's standard input.
+    pub fn give(&self, bytes: &[u8]) -> Result<(), String> {
+        write_all(&self.input, bytes)
+    }
+
+    /// Waits up to `patience` for the viewer to end; true once it has.
+    pub fn ended_within(&self, patience: std::time::Duration) -> bool {
+        let millis = patience.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+        // SAFETY: waits on the process handle this owns.
+        let waited = unsafe { WaitForSingleObject(self.process.0, millis) };
+        waited == WAIT_OBJECT_0
+    }
+}
+
+fn write_all(pipe: &Owned, bytes: &[u8]) -> Result<(), String> {
+    let mut written = 0u32;
+    // SAFETY: writes from a buffer that lives for the call to a pipe this owns.
+    unsafe { WriteFile(pipe.0, Some(bytes), Some(&mut written), None) }.map_err(|error| error.to_string())?;
+    if written as usize == bytes.len() { Ok(()) } else { Err("the viewer's input was cut short".into()) }
+}
+
 /// Starts `program` with `arguments` in the user's session as the viewer, and writes what
-/// `input(process ID)` makes to its standard input before it runs. Returns its process ID.
+/// `input(process ID)` makes to its standard input before it runs.
 pub fn start_viewer(
     program: &Path,
     arguments: &[&str],
     input: impl FnOnce(u32) -> Result<Vec<u8>, String>,
-) -> Result<u32, String> {
+) -> Result<Viewer, String> {
     let (session, user_token) = session_user()?;
     let token = viewer_token(user_token.0, session)?;
     // SAFETY: a pipe whose read end only the child inherits; the child started suspended, given its
@@ -293,21 +326,12 @@ pub fn start_viewer(
         started.map_err(|error| format!("starting {}: {error}", program.display()))?;
         let (process, thread) = (Owned(information.hProcess), Owned(information.hThread));
         drop(read);
-        let given = input(information.dwProcessId).and_then(|bytes| {
-            let mut written = 0u32;
-            WriteFile(write.0, Some(&bytes), Some(&mut written), None).map_err(|error| error.to_string())?;
-            if written as usize == bytes.len() {
-                Ok(())
-            } else {
-                Err("the viewer's input was cut short".into())
-            }
-        });
-        drop(write);
+        let given = input(information.dwProcessId).and_then(|bytes| write_all(&write, &bytes));
         if let Err(error) = given {
             let _ = TerminateProcess(process.0, 1);
             return Err(error);
         }
         ResumeThread(thread.0);
-        Ok(information.dwProcessId)
+        Ok(Viewer { pid: information.dwProcessId, process, input: write })
     }
 }
