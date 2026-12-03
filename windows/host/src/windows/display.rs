@@ -1,0 +1,151 @@
+//! Guesthouse's own screen in a Windows guest: what the viewer's picture and input need there.
+//! The display driver, which the picture comes from, and the session helper, which gives the
+//! viewer's keys and pointer to Windows, are in the program's guest folder, and go into the guest's
+//! `C:\Guesthouse\display` before each start with the script that installs them
+//! (`guest/display.ps1`, which `report.ps1` runs as SYSTEM).
+//!
+//! The driver is a build's DLL and INF, which aren't in git: a program folder without them still
+//! gives the helper, and says the guest has no screen of ours.
+
+use std::path::Path;
+
+use guesthouse_hcs::guest_volume::GuestVolume;
+
+use crate::events::Sink;
+
+/// Installs the driver and has the helper start with Windows, in the guest.
+const SCRIPT: &str = include_str!("../../guest/display.ps1");
+/// The driver's own installer and settings, as its folder has them.
+const INSTALLER: &str = include_str!("../../../../guest/drivers/windows-display/setup/sign-and-install.ps1");
+const SETTINGS: &str = include_str!("../../../../guest/drivers/windows-display/vdd_settings.xml");
+/// The helper, from the program's folder.
+const HELPER: &str = r"guest\guesthouse-screen-helper.exe";
+/// The folder of a build of the driver, from the program's folder, and the two files it's made of.
+const DRIVER_FOLDER: &str = r"guest\display-driver";
+const DRIVER_FILES: [&str; 2] = ["GuesthouseDisplay.dll", "GuesthouseDisplay.inf"];
+/// Where the guest has it all, from the root of its Windows volume: `display.ps1` names it as
+/// `C:\Guesthouse\display`, and `report.ps1` the script in it.
+pub(crate) const GUEST_FOLDER: &str = r"Guesthouse\display";
+const SCRIPT_NAME: &str = "display.ps1";
+const HELPER_NAME: &str = "guesthouse-screen-helper.exe";
+/// The driver's files in the guest's folder, where `sign-and-install.ps1` looks for them.
+const PACKAGE: &str = "pkg";
+
+/// Gives the guest what its screen needs, from the folder the program is in.
+#[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
+pub(super) fn give(guest: &GuestVolume, sink: &dyn Sink) -> Result<(), String> {
+    let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_path_buf()));
+    give_from(beside.as_deref(), guest, sink)
+}
+
+/// As [`give`], from `beside`. A file the host hasn't got is said, and leaves the guest without a
+/// screen of ours, never without a boot.
+#[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
+fn give_from(beside: Option<&Path>, guest: &GuestVolume, sink: &dyn Sink) -> Result<(), String> {
+    let folder = Path::new(GUEST_FOLDER);
+    let said = |error: std::io::Error| error.to_string();
+    guest.create_dir_all(folder.join(PACKAGE)).map_err(said)?;
+    guest.write(folder.join(SCRIPT_NAME), SCRIPT).map_err(said)?;
+    guest.write(folder.join("sign-and-install.ps1"), INSTALLER).map_err(said)?;
+    guest.write(folder.join("vdd_settings.xml"), SETTINGS).map_err(said)?;
+    let source = |from: &str| beside.map(|beside| beside.join(from)).filter(|path| path.is_file());
+    let mut copies =
+        vec![(source(HELPER), folder.join(HELPER_NAME), HELPER.to_owned(), "the screen's helper")];
+    let driver: Vec<_> =
+        DRIVER_FILES.iter().map(|name| source(&format!(r"{DRIVER_FOLDER}\{name}"))).collect();
+    if driver.iter().all(Option::is_some) {
+        for (name, from) in DRIVER_FILES.iter().zip(driver) {
+            let named = format!(r"{DRIVER_FOLDER}\{name}");
+            copies.push((from, folder.join(PACKAGE).join(name), named, "Guesthouse's display driver"));
+        }
+    } else {
+        // Half a build is no build, and one the guest was given before stays.
+        sink.problem(format!(
+            "The guest has no screen from this build of Guesthouse: its display driver ({DRIVER_FOLDER}) isn't beside the service."
+        ));
+    }
+    for (from, to, named, what) in copies {
+        let Some(from) = from else {
+            sink.problem(format!(
+                "The guest's screen takes no keys or pointer: {what} ({named}) isn't beside the service."
+            ));
+            continue;
+        };
+        match super::copy_if_changed(&from, guest, &to) {
+            Ok(true) => sink.note(format!("The guest has {what}, from {}.", from.display())),
+            Ok(false) => {}
+            Err(error) => sink.problem(format!("The guest's screen: {what} wasn't copied: {error}")),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::{Event, Kept};
+
+    fn problems(sink: &Kept) -> usize {
+        sink.0.lock().unwrap().iter().filter(|event| matches!(event, Event::Problem(_))).count()
+    }
+
+    fn scratch(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let base = std::env::temp_dir().join(format!("gh-give-display-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (program, volume) = (base.join("program"), base.join("volume"));
+        std::fs::create_dir_all(program.join(DRIVER_FOLDER)).unwrap();
+        std::fs::create_dir_all(&volume).unwrap();
+        (program, volume)
+    }
+
+    #[test]
+    fn the_guest_is_given_the_helper_the_driver_and_what_installs_them() {
+        let (program, volume) = scratch("given");
+        std::fs::write(program.join(HELPER), "helper").unwrap();
+        for name in DRIVER_FILES {
+            std::fs::write(program.join(DRIVER_FOLDER).join(name), name).unwrap();
+        }
+        let sink = Kept::default();
+        give_from(Some(&program), &GuestVolume::open(&volume).unwrap(), &sink).unwrap();
+        let folder = volume.join(GUEST_FOLDER);
+        assert_eq!(std::fs::read_to_string(folder.join(SCRIPT_NAME)).unwrap(), SCRIPT);
+        assert_eq!(std::fs::read_to_string(folder.join("sign-and-install.ps1")).unwrap(), INSTALLER);
+        assert_eq!(std::fs::read_to_string(folder.join("vdd_settings.xml")).unwrap(), SETTINGS);
+        assert_eq!(std::fs::read_to_string(folder.join(HELPER_NAME)).unwrap(), "helper");
+        for name in DRIVER_FILES {
+            assert_eq!(std::fs::read_to_string(folder.join(PACKAGE).join(name)).unwrap(), name);
+        }
+        assert_eq!(problems(&sink), 0);
+        let _ = std::fs::remove_dir_all(program.parent().unwrap());
+    }
+
+    #[test]
+    fn half_a_driver_is_not_given_and_one_given_before_stays() {
+        let (program, volume) = scratch("half");
+        std::fs::write(program.join(HELPER), "helper").unwrap();
+        std::fs::write(program.join(DRIVER_FOLDER).join(DRIVER_FILES[0]), "newer").unwrap();
+        let package = volume.join(GUEST_FOLDER).join(PACKAGE);
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join(DRIVER_FILES[0]), "older").unwrap();
+        let sink = Kept::default();
+        give_from(Some(&program), &GuestVolume::open(&volume).unwrap(), &sink).unwrap();
+        assert_eq!(std::fs::read_to_string(package.join(DRIVER_FILES[0])).unwrap(), "older");
+        assert!(!package.join(DRIVER_FILES[1]).exists());
+        assert_eq!(problems(&sink), 1);
+        let _ = std::fs::remove_dir_all(program.parent().unwrap());
+    }
+
+    #[test]
+    fn the_scripts_agree_on_where_things_are() {
+        let report = crate::guest::REPORT;
+        assert!(report.contains(&format!(r"'C:\{GUEST_FOLDER}\{SCRIPT_NAME}'")));
+        assert!(SCRIPT.contains(&format!(r"'C:\{GUEST_FOLDER}'")));
+        assert!(SCRIPT.contains(&format!("'{HELPER_NAME}'")) && SCRIPT.contains("'sign-and-install.ps1'"));
+        assert!(SCRIPT.contains("'pkg'") && INSTALLER.contains(r#""$folder\pkg""#));
+        for name in DRIVER_FILES {
+            assert!(SCRIPT.contains(&format!("'{name}'")), "{name}");
+        }
+        // The helper's own word for the mode the task starts it in.
+        assert!(SCRIPT.contains("'--follow-session'"));
+    }
+}

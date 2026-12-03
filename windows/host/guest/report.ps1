@@ -622,7 +622,13 @@ try {
     if ($said) { Send-Line "setup: $said" }
 } catch { Send-Line "setup: the answer file stays: $($_.Exception.Message)" }
 
-# The guest's screen, when the host gave it one, before the last line, as the host takes that line
+# Guesthouse's own screen: its display driver and helper, when the host gave them.
+$displayScript = 'C:\Guesthouse\display\display.ps1'
+if (Test-Path -LiteralPath $displayScript) {
+    try { . $displayScript } catch { Send-Line "display: failed: $($_.Exception.Message)" }
+}
+
+# remoteman's screen, when the host gave it one, before the last line, as the host takes that line
 # to mean the guest is set up.
 $screenScript = 'C:\Guesthouse\screen\screen.ps1'
 if (Test-Path -LiteralPath $screenScript) {

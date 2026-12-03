@@ -1,6 +1,7 @@
 //! The work that calls into Windows: making a machine's disks, and running the machine.
 
 pub mod boot;
+mod display;
 pub mod hyper_v;
 pub mod linux;
 pub mod network;
@@ -203,8 +204,8 @@ pub(crate) fn volumes(disk: &VirtualDisk) -> Result<Vec<Volume>, String> {
 
 /// Brings a Windows guest's disk up to date before it boots, which no machine may have open then:
 /// the card's driver, the guest's report, which also listens for the host asking it to shut down,
-/// who may reach the ports it lets in (`hosts`, [`crate::guest::hosts_file`]'s text), and the
-/// guest's screen when there's a remoteman installer to give it. `nvapi_wrapper` is whether
+/// who may reach the ports it lets in (`hosts`, [`crate::guest::hosts_file`]'s text), what
+/// Guesthouse's own screen needs ([`display`]), and remoteman when there's an installer to give it. `nvapi_wrapper` is whether
 /// the guest has the NVAPI wrapper or NVIDIA's own NVAPI.
 fn refresh_windows_disk(
     disk: &Path,
@@ -238,6 +239,7 @@ fn refresh_windows_disk(
     windows.write(crate::guest::REPORT_PATH, crate::guest::REPORT).map_err(|error| error.to_string())?;
     give_hosts(&windows, hosts)?;
     give_share(&windows, shares, sink)?;
+    display::give(&windows, sink)?;
     match setup {
         Some(setup) => give_screen(disk, &windows, &setup, card, sink),
         None => {
