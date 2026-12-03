@@ -38,10 +38,15 @@ const FIRST_DEBUG_LEVEL: usize = 3;
 const TIME_END: usize = 24;
 /// What the core's line that names a process's guest program says, after `process` and its handle.
 const PROGRAM_NAMED: &[u8] = b" is guest pid ";
+/// How the debug lines about a space's addresses start: what was reserved, mapped and unmapped.
+/// They are few beside the submissions (a tester's game made about 200 in 25 seconds, against
+/// 50,000 other lines), and a fault at an address is read against them.
+const ADDRESS_LINES: [&[u8]; 5] = [b"map ", b"mapped ", b"unmap ", b"unmapped ", b"reservation in "];
 
 /// Picks the lines of a log worth keeping where the lines around them go: every line that isn't a
-/// debug line, which the daemon writes sparingly, and the debug lines that name a guest program, as
-/// the rest of the log names processes by handle alone. A line that starts with no level is part of
+/// debug line, which the daemon writes sparingly, the debug lines that name a guest program, as
+/// the rest of the log names processes by handle alone, and those that say what happened to an
+/// address, so a fault at one can still be traced when the middle has gone. A line that starts with no level is part of
 /// the line before it and goes with it. Lines before the first level go.
 #[derive(Debug, Default)]
 pub struct Keeper {
@@ -51,7 +56,7 @@ pub struct Keeper {
 impl Keeper {
     pub fn keeps(&mut self, line: &[u8]) -> bool {
         if let Some(level) = LEVELS.iter().position(|level| line.starts_with(level)) {
-            self.keeping = level < FIRST_DEBUG_LEVEL || names_a_program(line);
+            self.keeping = level < FIRST_DEBUG_LEVEL || names_a_program(line) || tells_of_an_address(line);
         }
         self.keeping
     }
@@ -63,14 +68,26 @@ pub fn starts_a_record(line: &[u8]) -> bool {
     LEVELS.iter().any(|level| line.starts_with(level))
 }
 
-/// Whether a debug line is the core's line that names the guest program behind a process.
-fn names_a_program(line: &[u8]) -> bool {
-    // "DEBUG [  463.771] process 0x40181cc0 is guest pid 11900, Heaven.exe", or with no time.
+/// A debug line's message, after its level and its time if it has one.
+fn message_of(line: &[u8]) -> &[u8] {
     let message = match line.iter().take(TIME_END).position(|&byte| byte == b']') {
         Some(at) => &line[at + 1..],
         None => line.get(LEVELS[FIRST_DEBUG_LEVEL].len()..).unwrap_or_default(),
     };
-    let message = message.trim_ascii_start();
+    message.trim_ascii_start()
+}
+
+/// Whether a debug line says what happened to an address: "map 0x40001180 at 0x5000000, ...",
+/// "unmap 0x451d60000 in space SpaceId(2076)" and the like.
+fn tells_of_an_address(line: &[u8]) -> bool {
+    let message = message_of(line);
+    ADDRESS_LINES.iter().any(|start| message.starts_with(start))
+}
+
+/// Whether a debug line is the core's line that names the guest program behind a process.
+fn names_a_program(line: &[u8]) -> bool {
+    // "DEBUG [  463.771] process 0x40181cc0 is guest pid 11900, Heaven.exe", or with no time.
+    let message = message_of(line);
     message.starts_with(b"process ")
         && message.windows(PROGRAM_NAMED.len()).any(|bytes| bytes == PROGRAM_NAMED)
 }
@@ -510,6 +527,21 @@ mod tests {
         assert!(
             !keeper.keeps(b"DEBUG [  314.874] allocation 0x400eec80 in process 0x400ecbc0: 0x8000 bytes\n")
         );
+    }
+
+    #[test]
+    fn the_debug_lines_that_say_what_became_of_an_address_are_kept() {
+        let mut keeper = Keeper::default();
+        assert!(keeper.keeps(b"DEBUG [    5.673] map 0x40001180 at 0x5000000, chosen here, for 0x7f0000\n"));
+        assert!(keeper.keeps(b"DEBUG [    6.797] map 0x40001440 at 0x200000000: 0x0 for 0x1000\n"));
+        assert!(keeper.keeps(b"DEBUG [  160.301] unmap 0x451d60000 in space SpaceId(2076)\n"));
+        assert!(keeper.keeps(b"DEBUG [   12.000] mapped 0x451c00000 for 0x10000 in space SpaceId(2076)\n"));
+        assert!(keeper.keeps(b"DEBUG [   12.000] unmapped 0x451c00000 as its memory was freed\n"));
+        assert!(keeper.keeps(
+            b"DEBUG [  152.754] reservation in process 0x40025f80 ReserveRequest { base: 0 } got 0x5f5c60000\n"
+        ));
+        assert!(!keeper.keeps(b"DEBUG [  152.658] message Some(MapGpuAddresses) process=0x40025f80\n"));
+        assert!(!keeper.keeps(b"DEBUG [  152.658] amd submit source=context buffers=[0x42752c000:0x60]\n"));
     }
 
     #[test]
