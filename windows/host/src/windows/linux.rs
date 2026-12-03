@@ -125,7 +125,11 @@ fn make(
     diskpart(number, &format!("create partition efi\nformat quick fs=fat32 label=\"{LABEL}\"\n"), &[])?;
     let found = volumes(&attached)?;
     let [volume] = found.as_slice() else {
-        return Err(format!("{} has {} volumes after formatting, and one was made.", files.display(), found.len()));
+        return Err(format!(
+            "{} has {} volumes after formatting, and one was made.",
+            files.display(),
+            found.len()
+        ));
     };
     let root = volume.root.clone();
     let guest = GuestVolume::open(&root).map_err(|error| format!("{}: {error}", root.display()))?;
