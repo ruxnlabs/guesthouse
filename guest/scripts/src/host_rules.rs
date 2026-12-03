@@ -368,7 +368,8 @@ fn windows_own_rules_are_tried_again_when_they_couldnt_be_read() {
 #[test]
 fn the_linux_hosts_step_narrows_remotemans_rule_or_turns_it_off() {
     let Some(shell) = shell() else { return };
-    let script = install::installer_rule_script().replace(install::INSTALLER_RULE, "Test remoteman");
+    let script = install::installer_rule_script(&[install::FROM.to_owned()])
+        .replace(install::INSTALLER_RULE, "Test remoteman");
     for (refuse, after) in
         [("$false", "Test remoteman=10.0.2.2 enabled True"), ("$true", "Test remoteman=Any enabled False")]
     {

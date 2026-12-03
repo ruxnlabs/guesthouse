@@ -25,8 +25,10 @@ pub const GUEST_HOST: &str = r"C:\Program Files\remoteman host\remoteman-host.ex
 pub const GUEST_STATE: &str = r"C:\ProgramData\remoteman\host";
 /// The firewall rule's name in the guest.
 pub const FIREWALL_RULE: &str = "Guesthouse remote view";
-/// The only address the guest takes remoteman's port from: QEMU's, which is this PC.
+/// The address this PC has to a guest on QEMU's own network: what a sender on loopback looks like.
 pub const FROM: &str = "10.0.2.2";
+/// The address this PC has to a guest on passt, which passt's forward from loopback arrives from.
+pub const PASST_FROM: &str = "10.0.3.2";
 /// The rule remoteman's installer makes for its host's program, open to every address, each time it
 /// runs.
 pub const INSTALLER_RULE: &str = "remoteman host";
@@ -104,17 +106,28 @@ fn ps(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-/// The PowerShell that lets only [`FROM`] in by [`INSTALLER_RULE`], or turns that rule off when it
-/// can't be set. It says nothing. The check runs it at every start, so a guest installed before has
-/// its rule narrowed too, and the install runs it after the installer.
-pub fn installer_rule_script() -> String {
+/// The addresses as a PowerShell list, each quoted.
+fn ps_list(from: &[String]) -> String {
+    from.iter().map(|address| ps(address)).collect::<Vec<_>>().join(",")
+}
+
+/// The PowerShell that lets only `from`, the addresses this PC sends from as the guest sees them, in
+/// by [`INSTALLER_RULE`], or turns that rule off when it can't be set, and gives [`FIREWALL_RULE`],
+/// when the guest has it, the same addresses. It says nothing. The check runs it at every start, so
+/// a guest installed before has its rules set for how this start reaches it, and the install runs it
+/// after the installer.
+pub fn installer_rule_script(from: &[String]) -> String {
     format!(
         "if (Get-NetFirewallRule -DisplayName {rule} -ea 0) {{\n\
          \x20   try {{ Set-NetFirewallRule -DisplayName {rule} -RemoteAddress {from} -ErrorAction Stop }}\n\
          \x20   catch {{ Disable-NetFirewallRule -DisplayName {rule} -ea 0 }}\n\
+         }}\n\
+         if (Get-NetFirewallRule -DisplayName {ours} -ea 0) {{\n\
+         \x20   Set-NetFirewallRule -DisplayName {ours} -RemoteAddress {from} -ea 0\n\
          }}\n",
         rule = ps(INSTALLER_RULE),
-        from = ps(FROM),
+        ours = ps(FIREWALL_RULE),
+        from = ps_list(from),
     )
 }
 
@@ -151,7 +164,7 @@ pub fn read_check(said: &str) -> Check {
 /// one but its `updates.json` doesn't say `off`, [`NEEDED`] (with the folder the installer is sent to
 /// made), or [`OLD_TAKE_OVER`] when the guest's take-over script would take remoteman's monitor for
 /// ours. It narrows remoteman's installer's rule first ([`installer_rule_script`]).
-pub fn check_script(version: &str, encoder: &str) -> String {
+pub fn check_script(version: &str, encoder: &str, from: &[String]) -> String {
     format!(
         "{narrow}\
          $take = 'C:\\gpupv\\idd\\take-over-display.ps1'\n\
@@ -165,7 +178,7 @@ pub fn check_script(version: &str, encoder: &str) -> String {
          }}\n\
          New-Item -ItemType Directory -Force -Path {folder} | Out-Null\n\
          '{NEEDED}'\n",
-        narrow = installer_rule_script(),
+        narrow = installer_rule_script(from),
         mark = ps(TAKE_OVER_MARK),
         folder = ps(GUEST_FOLDER),
         host = ps(GUEST_HOST),
@@ -177,7 +190,7 @@ pub fn check_script(version: &str, encoder: &str) -> String {
 /// The script that runs the installer sent to [`GUEST_INSTALLER`], lets remoteman's port in from
 /// this PC only, by its own rule and the installer's, and notes what it installed. It says [`INSTALLED`] and the host's fingerprint, or
 /// what went wrong.
-pub fn install_script(version: &str, encoder: &str) -> String {
+pub fn install_script(version: &str, encoder: &str, from: &[String]) -> String {
     format!(
         "$folder = {folder}\n\
          New-Item -ItemType Directory -Force -Path $folder | Out-Null\n\
@@ -193,10 +206,10 @@ pub fn install_script(version: &str, encoder: &str) -> String {
          & {host} fingerprint --state {state}\n",
         folder = ps(GUEST_FOLDER),
         installer = ps(GUEST_INSTALLER),
-        narrow = installer_rule_script(),
+        narrow = installer_rule_script(from),
         encoder = ps(encoder),
         rule = ps(FIREWALL_RULE),
-        from = ps(FROM),
+        from = ps_list(from),
         note = ps(&note(version, encoder)),
         host = ps(GUEST_HOST),
         state = ps(GUEST_STATE),
@@ -256,9 +269,13 @@ pub fn fingerprint_after(said: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn qemu() -> Vec<String> {
+        vec![FROM.to_owned()]
+    }
+
     #[test]
     fn the_installer_runs_with_no_trust_list_and_no_pairing() {
-        let script = install_script("0.1.9", "d3d12");
+        let script = install_script("0.1.9", "d3d12", &qemu());
         assert!(script.contains("'--silent','--no-pair','--encoder','d3d12'"));
         assert!(!script.contains("--trust"), "a person's devices are never replaced by a trust list");
         assert!(script.contains("-RemoteAddress '10.0.2.2'"), "only this PC reaches the port");
@@ -270,25 +287,37 @@ mod tests {
     /// before.
     #[test]
     fn the_installers_own_rule_lets_in_this_pc_only() {
-        let narrow = installer_rule_script();
+        let narrow = installer_rule_script(&qemu());
         assert!(narrow.contains("-DisplayName 'remoteman host' -RemoteAddress '10.0.2.2' -ErrorAction Stop"));
-        let install = install_script("0.1.9", "d3d12");
+        let install = install_script("0.1.9", "d3d12", &qemu());
         let ran = install.find("Start-Process").unwrap();
         assert!(install.find(&narrow).is_some_and(|at| at > ran), "{install}");
         assert!(install.find(&narrow).unwrap() < install.find("$run.ExitCode -ne 0").unwrap());
-        assert!(check_script("0.1.9", "auto").starts_with(&narrow));
+        assert!(check_script("0.1.9", "auto", &qemu()).starts_with(&narrow));
+    }
+
+    #[test]
+    fn every_address_this_pc_sends_from_is_let_in_by_both_rules() {
+        let from = vec![PASST_FROM.to_owned(), "192.168.1.20".to_owned()];
+        let narrow = installer_rule_script(&from);
+        assert!(narrow.contains(
+            "-DisplayName 'remoteman host' -RemoteAddress '10.0.3.2','192.168.1.20' -ErrorAction Stop"
+        ));
+        assert!(narrow.contains("Set-NetFirewallRule -DisplayName 'Guesthouse remote view' -RemoteAddress '10.0.3.2','192.168.1.20'"));
+        let install = install_script("0.1.13", "auto", &from);
+        assert!(install.contains("-LocalPort 7791 -RemoteAddress '10.0.3.2','192.168.1.20' -Profile Any"));
     }
 
     #[test]
     fn the_check_wants_the_same_version_and_encoder_and_the_new_take_over() {
-        let script = check_script("0.1.9", "auto");
+        let script = check_script("0.1.9", "auto", &qemu());
         assert!(script.contains("'0.1.9 auto'"));
         assert!(script.contains(r"'MONITOR\GHS0001'"));
     }
 
     #[test]
     fn the_right_host_is_current_only_once_its_updates_are_off() {
-        let script = check_script("0.1.9", "auto");
+        let script = check_script("0.1.9", "auto", &qemu());
         assert!(script.contains(r"'C:\ProgramData\remoteman\host' 'updates.json')"), "{script}");
         assert!(
             script.contains(&format!("if ($mode -eq 'off') {{ '{CURRENT}' }} else {{ '{UPDATES_ON}' }}"))

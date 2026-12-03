@@ -168,11 +168,12 @@ pub fn installer(context: &Context, pin: &Pin) -> Result<std::path::PathBuf> {
 pub fn ensure_installed(
     context: &Context,
     machine: &Machine,
+    from: &[String],
     ask: &dyn Fn(&str, u64) -> String,
 ) -> Result<Option<String>> {
     let pin = pin();
     let encoder = encoder(machine);
-    match install::read_check(&ask(&install::check_script(&pin.version, encoder), CHECK_SECONDS)) {
+    match install::read_check(&ask(&install::check_script(&pin.version, encoder, from), CHECK_SECONDS)) {
         Check::Current => return Ok(None),
         Check::UpdatesOn => {
             updates_off(context, machine, ask, UPDATES_OFF_PAUSE);
@@ -187,7 +188,7 @@ pub fn ensure_installed(
     if !put_big_file_with(ask, &local, install::GUEST_INSTALLER)? {
         return Err(Failure::new("remoteman's host did not reach Windows. Try again."));
     }
-    let said = ask(&install::install_script(&pin.version, encoder), INSTALL_SECONDS);
+    let said = ask(&install::install_script(&pin.version, encoder, from), INSTALL_SECONDS);
     let _ = write_log(
         context,
         &format!("remote view: {}: {}", machine.id, shown_short(said.trim(), GUEST_WORDS_LOGGED)),
@@ -360,6 +361,19 @@ fn helper_status(context: &Context, slot: Slot) -> Option<super::RelayStatus> {
     }
 }
 
+/// The addresses the guest sees the remote view's datagrams come from, which its firewall lets in:
+/// passt's gateway when passt carries the forward; otherwise QEMU's 10.0.2.2 and this PC's network
+/// address, which the remote view sends from there (`settings.rs`). A new network address is taken
+/// in at the next start.
+pub fn guest_sees(context: &Context, slot: Slot) -> Vec<String> {
+    if crate::vm_args::passt_remote_view_port(&context.run_folder(Some(slot))).is_some() {
+        return vec![install::PASST_FROM.to_owned()];
+    }
+    let mut from = vec![install::FROM.to_owned()];
+    from.extend(guesthouse_relay::lan_address().map(|address| address.to_string()));
+    from
+}
+
 /// Everything for a machine that has just come up, or whose switch was just turned on: remoteman's
 /// host in the guest, then the helper open. A machine with the switch off gets nothing.
 pub fn bring_up(
@@ -373,7 +387,7 @@ pub fn bring_up(
         return Ok(());
     }
     let port = switch.remote_port.ok_or_else(|| Failure::new("The machine has no port yet."))?;
-    let installed = ensure_installed(context, machine, ask)?;
+    let installed = ensure_installed(context, machine, &guest_sees(context, slot), ask)?;
     let said = ask(&install::ctl_script(&ctl::share(true)), CTL_SECONDS);
     let fingerprint =
         installed.or_else(|| match parse_reply(&ask(&install::ctl_script(&ctl::status()), CTL_SECONDS)) {
@@ -764,11 +778,30 @@ mod tests {
         let windows = machine(&context, "win", Kind::Windows);
         let asked = RefCell::new(Vec::new());
         let answers = [("updates.json", install::UPDATES_ON), ("'set' 'updates' 'off'", "ok\r\n")];
-        assert_eq!(ensure_installed(&context, &windows, &guest(&answers, &asked)).unwrap(), None);
+        assert_eq!(
+            ensure_installed(&context, &windows, &[install::FROM.to_owned()], &guest(&answers, &asked))
+                .unwrap(),
+            None
+        );
         let asked = asked.into_inner();
         assert_eq!(asked.len(), 2, "{asked:?}");
         assert!(asked[1].ends_with("ctl --port 7791 'set' 'updates' 'off'\n"), "{}", asked[1]);
         assert!(asked.iter().all(|script| !script.contains("remoteman-host-setup.exe")), "no installer runs");
+    }
+
+    #[test]
+    fn the_guest_lets_in_passts_gateway_on_passt_and_qemus_address_and_this_pcs_otherwise() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let slot = crate::slots::number(2);
+        let run_folder = context.run_folder(Some(slot));
+        fs::create_dir_all(&run_folder).unwrap();
+        let on_qemu = guest_sees(&context, slot);
+        assert_eq!(on_qemu[0], install::FROM);
+        let lan = guesthouse_relay::lan_address().map(|address| address.to_string());
+        assert_eq!(on_qemu.get(1), lan.as_ref(), "the address the remote view sends from there");
+        crate::vm_args::note_passt_remote_view_port(&run_folder, Some(40128)).unwrap();
+        assert_eq!(guest_sees(&context, slot), [install::PASST_FROM]);
     }
 
     #[test]
@@ -778,7 +811,11 @@ mod tests {
         let windows = machine(&context, "win", Kind::Windows);
         let asked = RefCell::new(Vec::new());
         let answers = [("updates.json", install::CURRENT)];
-        assert_eq!(ensure_installed(&context, &windows, &guest(&answers, &asked)).unwrap(), None);
+        assert_eq!(
+            ensure_installed(&context, &windows, &[install::FROM.to_owned()], &guest(&answers, &asked))
+                .unwrap(),
+            None
+        );
         assert_eq!(asked.into_inner().len(), 1);
     }
 
