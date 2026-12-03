@@ -1,18 +1,17 @@
-# Steps 2 and 3 of RELEASING.md's Windows host, from its tag: pushing windows-vX.Y.Z builds the
-# installer on a Windows runner with scripts/windows-release.ps1 -BuildOnly, and makes the GitHub
-# release "Windows X.Y.Z" as a draft, not marked latest, with the installer, its .sha256, WinFsp's
-# source and guesthouse-windows-latest.json. Nothing is public until someone publishes the draft.
-# Publishing starts release-files.yml, which puts the files on files.ruxn.com with the latest file
-# last, and from then on every app offers the new version. Step 4, the site, stays a pull request.
+# The Windows host is released by hand on a Windows PC for now (RELEASING.md, "The Windows host"), so
+# a tag starts nothing here. Started from the Actions tab with a windows-vX.Y.Z tag that's pushed
+# already, this builds the installer on a Windows runner with scripts/windows-release.ps1 -BuildOnly,
+# and with "release" on makes the GitHub release "Windows X.Y.Z" as a draft, not marked latest, with
+# the installer, its .sha256, WinFsp's source and guesthouse-windows-latest.json. Nothing is public
+# until someone publishes the draft. Publishing starts release-files.yml, which puts the files on
+# files.ruxn.com with the latest file last, and from then on every app offers the new version.
 #
 # The installer isn't signed; guesthouse-windows-latest.json, which names it and its SHA-256, is signed
 # with the release key from the GUESTHOUSE_RELEASE_KEY secret, which the app checks. Nothing in
-# the build needs a card, so a runner can build it. From the Actions tab it runs for a tag that's pushed already; with "release" off it only builds.
+# the build needs a card, so a runner can build it; with "release" off it only builds.
 name: Release build, Windows host
 
 on:
-  push:
-    tags: ["windows-v[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
     inputs:
       tag:
@@ -27,11 +26,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-windows-${{ inputs.tag || github.ref_name }}
+  group: release-windows-${{ inputs.tag }}
   cancel-in-progress: false
 
 env:
-  TAG: ${{ inputs.tag || github.ref_name }}
+  TAG: ${{ inputs.tag }}
 
 jobs:
   build:
@@ -81,7 +80,7 @@ jobs:
   release:
     name: the draft release
     needs: build
-    if: github.event_name == 'push' || inputs.release
+    if: inputs.release
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

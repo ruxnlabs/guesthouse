@@ -22,8 +22,9 @@
 #    installer back to check it.
 # -DryRun does 1 to 3 and publishes nothing; without the key it leaves the latest file unsigned, which
 # no app takes. RELEASING.md says what comes before and after.
-# -BuildOnly is -DryRun for release-windows.yml, which runs from the tag once it's pushed: the tag being
-# on GitHub already is what it expects, so only that check is left out.
+# -BuildOnly is -DryRun for a tag that's pushed already, by the Release workflow or for
+# release-windows.yml: the tag being on GitHub is what it expects, so only that check is left out. It
+# still wants the key; with -DryRun as well it builds without it, and the latest file is signed after.
 # It needs git, cargo, gh and cf on PATH, each signed in.
 param([switch]$DryRun, [switch]$BuildOnly, [string]$DisplayDriver = '')
 $ErrorActionPreference = 'Stop'

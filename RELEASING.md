@@ -120,40 +120,40 @@ Once a build in `testing` has run with a GPU-PV VM on a real card, run the Proxm
 
 ## The Windows host
 
-CI builds this from the tag too. The installer isn't signed, and nothing in its build needs a card, so a GitHub Windows runner can build it. The by-hand way is the fallback.
+The Windows host is built and released by hand, on a Windows PC, for now. A tag starts no build. `Release build, Windows host` (`.github/workflows/release-windows.yml`) runs only when it's started from the Actions tab, with a tag that's pushed already.
 
-`guesthouse-windows-latest.json`, which names the installer and its SHA-256, is signed with the release key (see [The release key](#the-release-key)). The app offers only a file a release key signed, then checks the installer against that SHA-256 before it runs it. `scripts/windows-release.ps1` signs the file and reads it back as the app does, and stops if the app wouldn't take it.
-
-### From the tag, in CI
-
-1. **Set the version,** as step 1 of the by-hand way says. The `Release` workflow does this and step 2 too.
-
-2. **Tag it and push the tag,** on the commit that pull request became on `main`.
-
-   ```sh
-   git tag -a windows-vVERSION -m "Windows host VERSION"
-   git push origin windows-vVERSION
-   ```
-
-3. **CI builds it.** The tag starts `Release build, Windows host` (`.github/workflows/release-windows.yml`). It stops if the tag isn't on `main` or isn't `windows/version.txt`'s version, and runs `scripts/windows-release.ps1 -BuildOnly` on a Windows runner. That's `-DryRun` without the check that the tag isn't on GitHub yet, so it still stops if this version's installer is on files.ruxn.com. Then it makes the release `Windows VERSION` as a draft, not marked latest, with the installer, its `.sha256`, WinFsp's source and `guesthouse-windows-latest.json`. Run it again from the Actions tab with the tag if it fails.
-
-4. **Try it, then publish it.** Download the installer from the draft, install it on this PC and see the new things work. Publish the draft, and leave "Set as the latest release" unticked, as that's the Linux host's. Publishing starts `Release files`. It puts WinFsp's source, the installer and its `.sha256` on files.ruxn.com, then `guesthouse-windows-latest.json` last of all. From that moment every app offers the new version.
-
-5. **Point the site at it. This is automatic.** Publishing the draft also starts `Point the installer`, the same workflow as Linux's. For a `windows-vVERSION` release it downloads the installer and checks it against its `.sha256`, waits up to half an hour for that `.sha256` on files.ruxn.com to show the same hash, then opens `Point the site at Windows VERSION`. That changes only the Windows version in the line at the top and the installer's link, name, size and hash link in `site/public/index.html`, and nothing else, and it stops if any of those places isn't found exactly once. With `RELEASE_PR_TOKEN` set it turns on auto-merge, so the site follows once the checks pass, and `Site deploy` puts it up. If the hash never shows, the pull request is a draft and waits for a person. If the workflow fails, run `Point the installer` again from the Actions tab with the tag, like `windows-v0.12.0`, or do it by hand as step 4 of the by-hand way says.
+`guesthouse-windows-latest.json`, which names the installer and its SHA-256, is signed with the release key (see [The release key](#the-release-key)). The app offers only a file a release key signed, then checks the installer against that SHA-256 before it runs it. The signer, `guesthouse-control`'s `sign_latest`, signs the file and reads it back as the app does, and leaves it as it was if the app wouldn't take it.
 
 ### By hand
 
-This is on Windows, from a clean checkout of `main`, with git, cargo, gh and the cf CLI on PATH and each signed in, and the release key's private half in `GUESTHOUSE_RELEASE_KEY` (`-DryRun` goes on without it, and leaves the latest file unsigned). `scripts/windows-release.ps1` does steps 2 to 4.
+This is on Windows, from a clean checkout, with git, cargo, gh and the cf CLI on PATH and each signed in. The display driver comes from a build of `guest/drivers/windows-display` named with `-DisplayDriver FOLDER` (its `BUILDING.md` says how to build it), or is built here with `-BuildDisplayDriver`, which needs a Visual Studio with the WDK. Release the driver build that was tried on the guests.
 
-1. **Set the version.** Change `windows/version.txt` to the new version (`scripts/release-bump.sh windows VERSION` does it), three numbers and no `v`, and merge that into `main` with a pull request, `Windows VERSION`. It takes nothing else, and the checks have to pass. The service says this version to the app, the installer puts it in Settings > Apps, and the app compares it with the newest to offer the update.
+1. **Set the version.** Change `windows/version.txt` to the new version (`scripts/release-bump.sh windows VERSION` does it), three numbers and no `v`, and merge that into `main` with a pull request, `Windows VERSION`. It takes nothing else, and the checks have to pass. The service says this version to the app, the installer puts it in Settings > Apps, and the app compares it with the newest to offer the update. The `Release` workflow does this step and pushes the tag `windows-vVERSION` on the merge, which builds nothing.
 
-2. **Try it.** From a checkout of `main` at that merge, run `powershell -ExecutionPolicy Bypass -File scripts\windows-release.ps1 -DryRun`. It stops if the tree isn't clean, or if the tag or the installer of this version is published already, as a published file never changes. Then it builds the app and the installer into `target\windows-release\VERSION\`, with `guesthouse-setup-VERSION.exe`, its `.sha256` and `guesthouse-windows-latest.json`, and publishes nothing. Install it on this PC and see the new things work.
+2. **Build it and try it.** From a checkout of `main` at that merge, run `powershell -ExecutionPolicy Bypass -File scripts\windows-release.ps1 -DryRun -DisplayDriver FOLDER`. It stops if the tree isn't clean, or if the tag or the installer of this version is published already, as a published file never changes; when the `Release` workflow pushed the tag, give `-BuildOnly -DryRun` instead, which leaves out only the tag's check. It builds the app and the installer into `target\windows-release\VERSION\`, with `guesthouse-setup-VERSION.exe`, its `.sha256`, WinFsp's source and an unsigned `guesthouse-windows-latest.json`, and publishes nothing. Install it on this PC with `guesthouse-setup-VERSION.exe --silent`, make a new Windows machine and start a Linux one, and see each one's screen in Guesthouse's own viewer.
 
-3. **Release it.** Run the script again without `-DryRun`. It builds again, tags the commit `windows-vVERSION` and pushes the tag, and makes the GitHub release `Windows VERSION` with the installer and its `.sha256`, which isn't marked latest, as that's the Linux host's. Then it publishes the installer, its `.sha256` and, last of all, `guesthouse-windows-latest.json` to the file drop with `cf r2 objects put`: the bucket `ruxn-files`, at `pub/guesthouse/`, which files.ruxn.com serves as `/p/guesthouse/`. It downloads the installer back to check it. From the moment the latest file is up, every app offers the new version.
+3. **Release it.** With the release key's private half in `GUESTHOUSE_RELEASE_KEY` (from the password manager, for these commands only), run the script again without `-DryRun`. It builds again, signs the latest file, tags the commit `windows-vVERSION` and pushes the tag, and makes the GitHub release `Windows VERSION` with the installer, its `.sha256` and WinFsp's source, which isn't marked latest, as that's the Linux host's. Then it publishes WinFsp's source if it isn't up yet, the installer, its `.sha256` and, last of all, `guesthouse-windows-latest.json` to the file drop with `cf r2 objects put`: the bucket `ruxn-files`, at `pub/guesthouse/`, which files.ruxn.com serves as `/p/guesthouse/`. It downloads the installer back to check it. From the moment the latest file is up, every app offers the new version.
 
-4. **Point the site at it.** The workflow does this for a published release, so this is the fallback. In `site/public/index.html`, set the Windows version in the line at the top, and the installer's link, name and hash link, in a pull request. Merge it, and the `Site deploy` workflow puts it up. Then open the page and see that it names the new version.
+   When the tag is on GitHub already, the script stops before building, so the files built in step 2 are released by its steps 4 and 5 by hand, in their order:
+
+   ```powershell
+   cargo build --release --locked -p guesthouse-control --example sign_latest
+   target\release\examples\sign_latest.exe sign target\windows-release\VERSION\guesthouse-windows-latest.json
+   gh release create windows-vVERSION SETUP SETUP.sha256 WINFSP-SOURCE --repo ruxnlabs/guesthouse --verify-tag --latest=false --title "Windows VERSION" --notes "..."
+   cf r2 objects put pub/guesthouse/NAME --bucket-name ruxn-files --file FILE --content-type application/octet-stream
+   ```
+
+   `sign_latest` runs with the key in its environment only. `cf r2 objects put` goes once for each file, the installer, then its `.sha256`, then `guesthouse-windows-latest.json`, and WinFsp's source first if it isn't up. The notes are the script's own. Then download the installer back from files.ruxn.com and from the release, and check both against its SHA-256.
+
+   Publishing the release starts `Release files`, which sees no `guesthouse-windows-latest.json` among the release's files, says it was released by hand, and uploads nothing.
+
+4. **Point the site at it. This is automatic.** Publishing the release also starts `Point the installer`, the same workflow as Linux's. For a `windows-vVERSION` release it downloads the installer and checks it against its `.sha256`, waits up to half an hour for that `.sha256` on files.ruxn.com to show the same hash, then opens `Point the site at Windows VERSION`. That changes only the Windows version in the line at the top and the installer's link, name, size and hash link in `site/public/index.html`, and nothing else, and it stops if any of those places isn't found exactly once. With `RELEASE_PR_TOKEN` set it turns on auto-merge, so the site follows once the checks pass, and `Site deploy` puts it up. If the hash never shows, the pull request is a draft and waits for a person. If the workflow fails, run `Point the installer` again from the Actions tab with the tag, like `windows-v0.12.0`, or set those places in `site/public/index.html` by hand in a pull request.
 
 If the release is wrong, publish a new version: a file on the file drop never changes once it's up. To stop apps offering a broken one meanwhile, put the previous version's `guesthouse-windows-latest.json` back.
+
+### In CI, started by hand
+
+`Release build, Windows host` builds the installer on a Windows runner from a tag that's pushed already, with `scripts/windows-release.ps1 -BuildOnly`, which builds the display driver there. With "release" on, it makes the release `Windows VERSION` as a draft, not marked latest, with the installer, its `.sha256`, WinFsp's source and the signed `guesthouse-windows-latest.json`. Download the installer from the draft and try it as step 2 says. Publishing the draft starts `Release files`, which puts the files on files.ruxn.com with the latest file last, and `Point the installer`.
 
 ## The release key
 

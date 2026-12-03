@@ -2,10 +2,11 @@
 #
 # It checks the version, opens the pull request "Release X.Y.Z" that changes only the version files
 # (scripts/release-bump.sh), turns on auto-merge, waits for it to merge once the required checks
-# pass, then tags the merge commit and pushes the tag. The tag starts release-build.yml (Linux) or
-# release-windows.yml (Windows), which build everything and make the release as a draft. Nothing
-# here publishes it: reading the draft and publishing it is the one approval a release needs.
-# Publishing then starts release-files.yml, point-installer.yml and release-credits.yml.
+# pass, then tags the merge commit and pushes the tag. For Linux the tag starts release-build.yml,
+# which builds everything and makes the release as a draft. Nothing here publishes it: reading the
+# draft and publishing it is the one approval a release needs. Publishing then starts
+# release-files.yml, point-installer.yml and release-credits.yml. A Windows tag builds nothing: the
+# Windows host is built and released by hand from there (RELEASING.md, "The Windows host").
 #
 # Secret, needed: RELEASE_PR_TOKEN, a fine-grained token for this repo with Contents and Pull
 # requests read and write. Pull requests and tags made with GITHUB_TOKEN start no workflows, so the
