@@ -208,6 +208,18 @@ impl Draw {
         }
     }
 
+    /// The fence value of the last draw: everything drawn so far is read once the GPU passes it.
+    pub fn last_value(&self) -> u64 {
+        self.signalled
+    }
+
+    /// Why the device was removed, if it was.
+    pub fn removed_reason(&self) -> Option<windows::core::Error> {
+        // SAFETY: a plain query on our device.
+        let reason = unsafe { self.device.GetDeviceRemovedReason() };
+        reason.err()
+    }
+
     /// The last value the GPU has passed.
     pub fn passed_value(&self) -> u64 {
         // SAFETY: reads the fence's value.

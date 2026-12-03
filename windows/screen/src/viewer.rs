@@ -76,10 +76,13 @@ pub fn run(vm: u128, title: &str, width: u32, height: u32, report: Report) -> Re
     let mut asked = Mode { width, height, refresh_millihertz: refresh };
     let mut view = GuestView::new(vec![xrgb, argb], refresh.max(1), Some(asked));
     let mut pictures: Vec<Option<Picture>> = Vec::new();
-    // The newest frame drawn, kept for drawing again when the window changes, and the frames
-    // drawn whose reading the GPU hasn't finished yet.
+    // The frame on screen, held (not given back) so it can be drawn again when the window changes;
+    // and frames no longer on screen, each with the fence value of the last draw that may read it,
+    // given back once the GPU passes it. A frame given back may have its buffer freed by the guest
+    // (seen: a GPU fault on the host when a released buffer was drawn after a guest's new ring),
+    // so a frame is never drawn after it goes back.
     let mut current: Option<Frame> = None;
-    let mut reading: Vec<(u64, Frame)> = Vec::new();
+    let mut retiring: Vec<(u64, Frame)> = Vec::new();
     let mut counted = (0u64, Instant::now());
     let mut translate = Translate::default();
     let mut guest_cursor: Option<Cursor> = None;
@@ -118,10 +121,10 @@ pub fn run(vm: u128, title: &str, width: u32, height: u32, report: Report) -> Re
                     pictures = handles.iter().map(|handle| open(&draw, &device, *handle, report)).collect();
                     let opened = pictures.iter().flatten().count();
                     report(&format!("ring {generation}: {} buffers, {opened} opened", handles.len()));
-                    current = None;
+                    retiring.extend(current.take().map(|frame| (draw.last_value(), frame)));
                 }
                 Ok(Change::NoPicture) => {
-                    current = None;
+                    retiring.extend(current.take().map(|frame| (draw.last_value(), frame)));
                     redraw = true;
                 }
                 Ok(Change::Cursor(picture)) => match Cursor::from_picture(&picture) {
@@ -142,9 +145,9 @@ pub fn run(vm: u128, title: &str, width: u32, height: u32, report: Report) -> Re
                 Err(refused) => report(&format!("refused a packet: {refused:?}")),
             }
         }
-        let fresh = view.next_frame();
-        if let Some(frame) = &fresh {
-            current = Some(*frame);
+        let mut replaced = None;
+        if let Some(frame) = view.next_frame() {
+            replaced = current.replace(frame);
             counted.0 += 1;
             redraw = true;
         }
@@ -153,21 +156,18 @@ pub fn run(vm: u128, title: &str, width: u32, height: u32, report: Report) -> Re
             if let Some(picture) = picture {
                 picture_size = Some((picture.width, picture.height));
             }
-            let value = draw.show(picture).map_err(|error| format!("drawing: {error}"))?;
-            if let Some(frame) = fresh {
-                reading.push((value, frame));
-            }
+            draw.show(picture).map_err(|error| drawing_failed(&draw, error))?;
         }
-        // A frame goes back to the guest as soon as the GPU has read it. Drawing it again later,
-        // when the window changes, is still right: the guest doesn't draw into the buffer it last
-        // put on screen, and a newer frame comes once it has put another there.
+        // The frame drawn over goes back once the GPU is past every draw that may read it: the
+        // guest gets its buffer back as soon as the next frame is on screen.
+        retiring.extend(replaced.map(|frame| (draw.last_value(), frame)));
         let passed = draw.passed_value();
-        let (done, waiting): (Vec<_>, Vec<_>) = reading.drain(..).partition(|(value, _)| *value <= passed);
-        reading = waiting;
+        let (done, waiting): (Vec<_>, Vec<_>) = retiring.drain(..).partition(|(value, _)| *value <= passed);
+        retiring = waiting;
         for (_, frame) in done {
             view.shown(frame);
         }
-        if let Some((value, _)) = reading.first() {
+        if let Some((value, _)) = retiring.first() {
             draw.wake_at(*value).map_err(|error| format!("the fence: {error}"))?;
         }
         let place = picture_size.map(|size| draw.place(size));
@@ -210,6 +210,14 @@ fn set_window_cursor() {
             Some(cursor) => SetCursor(Some(cursor)),
             None => SetCursor(LoadCursorW(None, IDC_ARROW).ok()),
         };
+    }
+}
+
+/// A failed draw, with why the GPU dropped the device when it did.
+fn drawing_failed(draw: &Draw, error: windows::core::Error) -> String {
+    match draw.removed_reason() {
+        Some(reason) => format!("drawing: {error}; the device was removed: {reason}"),
+        None => format!("drawing: {error}"),
     }
 }
 

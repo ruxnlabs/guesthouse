@@ -22,10 +22,11 @@ impl Newest {
         self.frame.replace(frame).map(release)
     }
 
-    /// A new ring has come: a frame held is in a ring that has gone, so it's dropped, with no
-    /// release (the producer ignores a release of an older generation).
-    pub fn new_ring(&mut self) {
-        self.frame = None;
+    /// A new ring has come: a frame held is in a ring that has gone, so it won't be shown. Returns
+    /// its release all the same: a guest keeps a buffer alive while the host may still hold it, so
+    /// every frame goes back, whatever ring it was in.
+    pub fn new_ring(&mut self) -> Option<Release> {
+        self.frame.take().map(release)
     }
 
     /// The frame to show now, if one has come since the last.

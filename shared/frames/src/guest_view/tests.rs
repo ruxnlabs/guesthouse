@@ -93,15 +93,22 @@ fn a_frame_before_its_handles_or_outside_its_ring_is_released_unshown() {
 }
 
 #[test]
-fn a_shown_frame_goes_back_when_drawn_over_but_not_after_a_new_ring() {
+fn a_shown_frame_goes_back_even_after_a_new_ring() {
     let mut view = ready();
     view.take(Packet::Message(Message::Frame(frame(1, 0, 1)))).unwrap();
     let on_screen = view.next_frame().unwrap();
-    view.shown(on_screen);
-    assert_eq!(releases(&mut view), vec![Release { generation: 1, slot: 0 }]);
     view.take(ring(2)).unwrap();
     view.shown(on_screen);
-    assert!(releases(&mut view).is_empty());
+    assert_eq!(releases(&mut view), vec![Release { generation: 1, slot: 0 }]);
+}
+
+#[test]
+fn a_frame_not_yet_shown_goes_back_when_its_ring_is_replaced() {
+    let mut view = ready();
+    view.take(Packet::Message(Message::Frame(frame(1, 1, 1)))).unwrap();
+    view.take(ring(2)).unwrap();
+    assert_eq!(releases(&mut view), vec![Release { generation: 1, slot: 1 }]);
+    assert_eq!(view.next_frame(), None);
 }
 
 #[test]

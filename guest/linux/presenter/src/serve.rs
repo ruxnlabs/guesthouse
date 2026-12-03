@@ -6,7 +6,7 @@
 use crate::dxg::Dxg;
 use crate::ghkms::{BUFFER_D3D12, BUFFER_MEMORY, Ghkms, Plane};
 use crate::hotspot::Hotspot;
-use crate::ring::{Ring, Shown, Step};
+use crate::ring::{Held, Ring, Shown, Step};
 use crate::uinput::Injector;
 use crate::vsock::Stream;
 use guesthouse_frames_core::input::Input;
@@ -22,8 +22,11 @@ use std::time::Instant;
 /// What is known of the screen as the host last heard it.
 struct Screen {
     ring: Ring,
-    /// Each buffer's dxg fd, kept so a new ring can share it again.
+    /// Each buffer's dxg fd, kept so a new ring can share it again, and so a buffer the host
+    /// holds stays alive while it does.
     files: HashMap<u64, OwnedFd>,
+    /// The frames the host hasn't given back.
+    held: Held,
     /// The device the buffers open on, found with the first one.
     device: Option<usize>,
     sequence: u64,
@@ -58,6 +61,7 @@ fn run(ghkms: &Ghkms, devices: &[Dxg], stream: &mut Stream, event: &OwnedFd) -> 
     let mut screen = Screen {
         ring: Ring::default(),
         files: HashMap::new(),
+        held: Held::default(),
         device: None,
         sequence: 0,
         blank: false,
@@ -135,8 +139,12 @@ fn serve_screen(
 fn from_host(ghkms: &Ghkms, screen: &mut Screen, packet: Packet) -> io::Result<()> {
     match packet {
         Packet::Message(Message::Release(release)) => {
-            if let Some(buffer) = screen.ring.released(release.generation, release.slot) {
+            if let Some(buffer) = screen.held.released(release.generation, release.slot) {
                 ghkms.release(buffer)?;
+                if !screen.ring.has(buffer) && !screen.held.holds(buffer) {
+                    // The host is done with a buffer no longer in the ring: it may go now.
+                    screen.files.remove(&buffer);
+                }
             }
         }
         Packet::Message(Message::CursorWanted) => {
@@ -207,11 +215,16 @@ fn frame(ghkms: &Ghkms, devices: &[Dxg], screen: &mut Screen, plane: &Plane) -> 
             let ring = RingMessage { generation, slots: buffers.len() as u32, size: shown.size() };
             packets.push(Packet::Message(Message::Ring(ring)));
             packets.push(Packet::Handles(Handles { generation, handles }));
-            screen.files.retain(|id, _| buffers.iter().any(|buffer| buffer.buffer_id == *id));
+            // Buffers that left the ring go, unless the host still holds a frame of one.
+            let held = &screen.held;
+            screen
+                .files
+                .retain(|id, _| buffers.iter().any(|buffer| buffer.buffer_id == *id) || held.holds(*id));
             (generation, slot)
         }
     };
     screen.sequence += 1;
+    screen.held.sent(generation, slot, plane.buffer_id);
     let format = Format { fourcc: plane.format, modifier: plane.modifier };
     let descriptor = Descriptor {
         width: plane.width,

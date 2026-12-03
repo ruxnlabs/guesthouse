@@ -77,7 +77,9 @@ impl GuestView {
             Packet::Message(Message::Ring(ring)) => {
                 self.ring = Some(RingCheck::new(&ring));
                 self.ready = false;
-                self.newest.new_ring();
+                if let Some(unshown) = self.newest.new_ring() {
+                    self.outgoing.push(Packet::Message(Message::Release(unshown)));
+                }
                 Ok(Change::Nothing)
             }
             Packet::Handles(handles) => self.handles(handles),
@@ -131,17 +133,17 @@ impl GuestView {
         Ok(Change::Cursor(CursorPicture { shape, pixels: image.pixels }))
     }
 
-    /// The frame to draw now, the newest that came, with its slot. Once it's on screen and a newer
-    /// one is drawn in its place, give it back with [`GuestView::shown`].
+    /// The frame to draw now, the newest that came, with its slot. Keep it while it's on screen, and
+    /// give it back with [`GuestView::shown`] once something else is drawn in its place and the
+    /// GPU has finished with it: after that the guest may free its buffer, so draw it no more.
     pub fn next_frame(&mut self) -> Option<Frame> {
         self.newest.take()
     }
 
-    /// A frame drawn before is no longer on screen: its slot goes back to the guest.
+    /// A frame drawn before is no longer on screen: its slot goes back to the guest, whatever ring
+    /// it was in, so the guest may reuse or free its buffer.
     pub fn shown(&mut self, frame: Frame) {
-        if self.ring.is_some_and(|ring| ring.generation == frame.generation) {
-            self.outgoing.push(Packet::Message(Message::Release(release(frame))));
-        }
+        self.outgoing.push(Packet::Message(Message::Release(release(frame))));
     }
 
     /// The window wants the guest's screen this size.

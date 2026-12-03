@@ -23,10 +23,10 @@ fn a_newer_frame_gives_the_unshown_older_one_back() {
 }
 
 #[test]
-fn a_new_ring_drops_the_held_frame_without_a_release() {
+fn a_new_ring_gives_back_the_held_frame_unshown() {
     let mut newest = Newest::default();
     newest.arrived(frame(4, 2, 7));
-    newest.new_ring();
+    assert_eq!(newest.new_ring(), Some(Release { generation: 4, slot: 2 }));
     assert_eq!(newest.take(), None);
     assert_eq!(newest.arrived(frame(5, 0, 8)), None);
 }

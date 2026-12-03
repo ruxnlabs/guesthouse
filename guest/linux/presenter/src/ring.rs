@@ -61,12 +61,42 @@ impl Ring {
         Step::NewRing { generation: self.generation, buffers: self.buffers.clone(), slot }
     }
 
-    /// The buffer a release from the host names, if it's in the ring it names.
-    pub fn released(&self, generation: u32, slot: u32) -> Option<u64> {
-        (generation == self.generation)
-            .then(|| self.buffers.get(slot as usize))
-            .flatten()
-            .map(|buffer| buffer.buffer_id)
+    /// Whether a buffer is in the ring now.
+    pub fn has(&self, buffer_id: u64) -> bool {
+        self.buffers.iter().any(|buffer| buffer.buffer_id == buffer_id)
+    }
+}
+
+/// The frames sent to the host that it hasn't given back, with the buffer each is in. The host may
+/// read such a buffer, whatever ring it was sent in, so it must not be freed: the presenter keeps
+/// its file open until the host gives the last of its frames back.
+#[derive(Debug, Default)]
+pub struct Held {
+    frames: Vec<(u32, u32, u64)>,
+}
+
+/// The most frames the host may hold: it holds the one on screen and one or two being drawn. A host
+/// that never gives frames back gets its oldest forgotten rather than the guest's memory held.
+pub const MOST_HELD: usize = 16;
+
+impl Held {
+    pub fn sent(&mut self, generation: u32, slot: u32, buffer_id: u64) {
+        if self.frames.len() >= MOST_HELD {
+            self.frames.remove(0);
+        }
+        self.frames.push((generation, slot, buffer_id));
+    }
+
+    /// The buffer a release names, if a frame of that ring and slot is held; that frame is forgotten.
+    pub fn released(&mut self, generation: u32, slot: u32) -> Option<u64> {
+        let at = self.frames.iter().position(|&(held_generation, held_slot, _)| {
+            (held_generation, held_slot) == (generation, slot)
+        })?;
+        Some(self.frames.remove(at).2)
+    }
+
+    pub fn holds(&self, buffer_id: u64) -> bool {
+        self.frames.iter().any(|&(_, _, held)| held == buffer_id)
     }
 }
 
@@ -114,12 +144,27 @@ mod tests {
     }
 
     #[test]
-    fn a_release_names_a_buffer_only_in_this_generation() {
-        let mut ring = Ring::default();
-        ring.shown(buffer(3));
-        ring.shown(buffer(4));
-        assert_eq!(ring.released(2, 1), Some(4));
-        assert_eq!(ring.released(1, 0), None);
-        assert_eq!(ring.released(2, 7), None);
+    fn a_held_buffer_stays_held_across_rings_until_its_last_frame_comes_back() {
+        let mut held = Held::default();
+        held.sent(1, 0, 3);
+        held.sent(2, 0, 3);
+        held.sent(2, 1, 4);
+        assert_eq!(held.released(1, 0), Some(3), "a release of an older ring still names its buffer");
+        assert!(held.holds(3), "a later frame of the same buffer is still out");
+        assert_eq!(held.released(2, 0), Some(3));
+        assert!(!held.holds(3));
+        assert_eq!(held.released(2, 0), None, "given back once only");
+        assert_eq!(held.released(9, 9), None);
+        assert!(held.holds(4));
+    }
+
+    #[test]
+    fn a_host_that_never_gives_back_holds_no_more_than_the_most() {
+        let mut held = Held::default();
+        for sequence in 0..MOST_HELD as u64 + 5 {
+            held.sent(1, 0, sequence);
+        }
+        assert!(!held.holds(0));
+        assert!(held.holds(MOST_HELD as u64 + 4));
     }
 }
