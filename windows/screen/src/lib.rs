@@ -17,6 +17,8 @@ pub mod draw;
 #[cfg(windows)]
 pub mod link;
 #[cfg(windows)]
+pub mod measure;
+#[cfg(windows)]
 pub mod vail;
 #[cfg(windows)]
 pub mod viewer;

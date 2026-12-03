@@ -10,6 +10,7 @@ use crate::ring::{Held, Ring, Shown, Step};
 use crate::uinput::Injector;
 use crate::vsock::Stream;
 use guesthouse_frames_core::input::Input;
+use guesthouse_frames_core::timing::Samples;
 use guesthouse_frames_core::wire::{CursorImage, Handles, Packet, Reassembly};
 use guesthouse_frames_core::{
     Colour, CursorMove, CursorShape, Descriptor, Format, Frame, Message, Ring as RingMessage,
@@ -36,6 +37,11 @@ struct Screen {
     /// buffers, so a change of either is a new picture.
     cursor_sent: Option<(u64, (u32, u32))>,
     hotspot: Hotspot,
+    /// The first pointer move put in that the compositor hasn't yet shown, and how long each took
+    /// to reach a commit (the cursor plane moved), logged every few seconds.
+    moved_at: Option<Instant>,
+    to_commit: Samples,
+    reported: Instant,
     cursor_shapes: u32,
     cursor_at: Option<(i32, i32)>,
     /// The mode's size, which the pointer's position is in.
@@ -68,6 +74,9 @@ fn run(ghkms: &Ghkms, devices: &[Dxg], stream: &mut Stream, event: &OwnedFd) -> 
         cursor_wanted: false,
         cursor_sent: None,
         hotspot: Hotspot::default(),
+        moved_at: None,
+        to_commit: Samples::default(),
+        reported: Instant::now(),
         cursor_shapes: 0,
         cursor_at: None,
         size: (0, 0),
@@ -104,6 +113,12 @@ fn serve_screen(
                 continue;
             }
             return Err(error);
+        }
+        if screen.reported.elapsed() >= std::time::Duration::from_secs(5) {
+            screen.reported = Instant::now();
+            if let Some(summary) = screen.to_commit.take() {
+                eprintln!("presenter: pointer move to the compositor's commit: {summary}");
+            }
         }
         if watched[1].revents != 0 {
             let read = stream.read(&mut bytes)?;
@@ -159,7 +174,9 @@ fn from_host(ghkms: &Ghkms, screen: &mut Screen, packet: Packet) -> io::Result<(
         }
         Packet::Input(input) => {
             if let Input::MoveTo { x, y } = input {
-                screen.hotspot.pointer_moved((x, y), Instant::now());
+                let now = Instant::now();
+                screen.hotspot.pointer_moved((x, y), now);
+                screen.moved_at.get_or_insert(now);
             }
             if let Some(injector) = &mut screen.input {
                 injector.take(input, screen.size);
@@ -293,6 +310,9 @@ fn cursor(ghkms: &Ghkms, screen: &mut Screen, plane: &Plane) -> Vec<Packet> {
     }
     let at = visible.then_some((plane.x, plane.y));
     if at != screen.cursor_at {
+        if let Some(moved) = screen.moved_at.take() {
+            screen.to_commit.add(now.duration_since(moved));
+        }
         screen.cursor_at = at;
         let (x, y) = at.unwrap_or((0, 0));
         packets.push(Packet::Message(Message::CursorMove(CursorMove { x, y, visible, sdr_white_nits: 0 })));

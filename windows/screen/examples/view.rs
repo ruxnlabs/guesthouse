@@ -2,8 +2,9 @@
 //! as the VM's display process, connects to the guest's presenter, and draws its frames until the
 //! window is closed. Prints what it saw.
 //!
-//! `view VM-RUNTIME-GUID [WIDTH HEIGHT] [--as-worker]`. `--as-worker` borrows the VM's worker's
-//! token to register, which needs an elevated administrator.
+//! `view VM-RUNTIME-GUID [WIDTH HEIGHT] [--as-worker] [--measure]`. `--as-worker` borrows the VM's
+//! worker's token to register, which needs an elevated administrator. `--measure` logs delays every
+//! five seconds, and moves the guest's pointer on its own to do it.
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
@@ -30,7 +31,8 @@ fn main() -> std::process::ExitCode {
     };
     println!("register: {registered:?}");
     let mut report = |line: &str| println!("{line}");
-    match viewer::run(vm, "Guest screen", width, height, &mut report) {
+    let measure = arguments.iter().any(|argument| argument == "--measure");
+    match viewer::run(vm, "Guest screen", width, height, measure, &mut report) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             println!("ended: {error}");

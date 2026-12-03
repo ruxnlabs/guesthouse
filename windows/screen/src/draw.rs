@@ -21,9 +21,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
-    IDXGISwapChain1,
+    DXGI_FRAME_STATISTICS, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
+    IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{Interface, Result, s};
@@ -211,6 +211,20 @@ impl Draw {
     /// The fence value of the last draw: everything drawn so far is read once the GPU passes it.
     pub fn last_value(&self) -> u64 {
         self.signalled
+    }
+
+    /// How many presents the swap chain has had, the last one included.
+    pub fn present_count(&self) -> Option<u32> {
+        // SAFETY: a plain query on our swap chain.
+        unsafe { self.swap_chain.GetLastPresentCount() }.ok()
+    }
+
+    /// The last present on the screen, and the vblank it was shown at (QPC ticks), when DXGI knows.
+    pub fn on_screen(&self) -> Option<(u32, i64)> {
+        let mut statistics = DXGI_FRAME_STATISTICS::default();
+        // SAFETY: fills the struct given.
+        unsafe { self.swap_chain.GetFrameStatistics(&mut statistics) }.ok()?;
+        Some((statistics.PresentCount, statistics.SyncQPCTime))
     }
 
     /// Why the device was removed, if it was.

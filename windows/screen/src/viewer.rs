@@ -14,6 +14,7 @@ use guesthouse_frames_core::{Format, Frame};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DispatchMessageW, GetClientRect, IDC_ARROW, LoadCursorW, MSG, MsgWaitForMultipleObjects, PM_REMOVE,
@@ -32,6 +33,7 @@ use crate::d3d::Device;
 use crate::display;
 use crate::draw::{Draw, Picture};
 use crate::link::Link;
+use crate::measure::Measure;
 use crate::window_input::{Raw, Translate, raw_from_message};
 
 /// What the window's procedure tells the loop.
@@ -62,8 +64,16 @@ pub type Report<'a> = &'a mut dyn FnMut(&str);
 
 /// Shows VM `vm`'s screen in a window titled `title` until the window is closed or the guest's
 /// stream ends. `width` and `height` are the window's first client size and the size the guest is
-/// asked for.
-pub fn run(vm: u128, title: &str, width: u32, height: u32, report: Report) -> Result<(), String> {
+/// asked for. `measure` logs delays along the way ([`crate::measure`]); it moves the guest's
+/// pointer on its own.
+pub fn run(
+    vm: u128,
+    title: &str,
+    width: u32,
+    height: u32,
+    measure: bool,
+    report: Report,
+) -> Result<(), String> {
     let device = Device::on_largest_card().map_err(|error| format!("d3d11: {error}"))?;
     report(&format!("drawing on {}", device.adapter));
     let window = make_window(title, width, height).map_err(|error| format!("the window: {error}"))?;
@@ -85,14 +95,18 @@ pub fn run(vm: u128, title: &str, width: u32, height: u32, report: Report) -> Re
     let mut retiring: Vec<(u64, Frame)> = Vec::new();
     let mut counted = (0u64, Instant::now());
     let mut translate = Translate::default();
+    let mut measure = measure.then(|| Measure::new(qpc_frequency()));
     let mut guest_cursor: Option<Cursor> = None;
     // The size of the picture last drawn, which the pointer's place is reckoned in.
     let mut picture_size: Option<(u32, u32)> = None;
     link.send(view.outgoing()).map_err(|error| format!("writing to the guest: {error}"))?;
     loop {
         // SAFETY: waits on two events this owns and the thread's messages.
+        let timeout = measure.as_ref().map_or(u32::MAX, |measure| {
+            measure.wait(Instant::now()).as_millis().min(u128::from(u32::MAX - 1)) as u32
+        });
         unsafe {
-            MsgWaitForMultipleObjects(Some(&[link.arrived(), draw.passed]), false, u32::MAX, QS_ALLINPUT)
+            MsgWaitForMultipleObjects(Some(&[link.arrived(), draw.passed]), false, timeout, QS_ALLINPUT)
         };
         if !pump() {
             return Ok(());
@@ -137,6 +151,9 @@ pub fn run(vm: u128, title: &str, width: u32, height: u32, report: Report) -> Re
                     Err(error) => report(&format!("the guest's cursor: {error}")),
                 },
                 Ok(Change::CursorMoved(moved)) => {
+                    if let Some(measure) = &mut measure {
+                        measure.cursor_moved(Instant::now());
+                    }
                     if TOLD.with(|told| told.cursor_hidden.replace(!moved.visible)) == moved.visible {
                         show_cursor(window);
                     }
@@ -146,10 +163,15 @@ pub fn run(vm: u128, title: &str, width: u32, height: u32, report: Report) -> Re
             }
         }
         let mut replaced = None;
+        let mut arrived = None;
         if let Some(frame) = view.next_frame() {
             replaced = current.replace(frame);
             counted.0 += 1;
             redraw = true;
+            arrived = Some(qpc_now());
+            if let Some(measure) = &mut measure {
+                measure.frame_arrived(Instant::now());
+            }
         }
         if redraw {
             let picture = current.as_ref().and_then(|frame| pictures.get(frame.slot as usize)?.as_ref());
@@ -157,6 +179,21 @@ pub fn run(vm: u128, title: &str, width: u32, height: u32, report: Report) -> Re
                 picture_size = Some((picture.width, picture.height));
             }
             draw.show(picture).map_err(|error| drawing_failed(&draw, error))?;
+            if let (Some(measure), Some(arrived), Some(count)) = (&mut measure, arrived, draw.present_count())
+            {
+                measure.presented(count, arrived);
+            }
+        }
+        if let Some(measure) = &mut measure {
+            if let Some((count, vblank)) = draw.on_screen() {
+                measure.on_screen(count, vblank);
+            }
+            if let Some(input) = measure.tick(Instant::now(), picture_size.map(|size| draw.place(size))) {
+                view.input(input);
+            }
+            for line in measure.report(Instant::now()) {
+                report(&line);
+            }
         }
         // The frame drawn over goes back once the GPU is past every draw that may read it: the
         // guest gets its buffer back as soon as the next frame is on screen.
@@ -211,6 +248,20 @@ fn set_window_cursor() {
             None => SetCursor(LoadCursorW(None, IDC_ARROW).ok()),
         };
     }
+}
+
+fn qpc_frequency() -> i64 {
+    let mut frequency = 0;
+    // SAFETY: writes the counter's frequency.
+    let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
+    frequency
+}
+
+fn qpc_now() -> i64 {
+    let mut now = 0;
+    // SAFETY: writes the counter.
+    let _ = unsafe { QueryPerformanceCounter(&mut now) };
+    now
 }
 
 /// A failed draw, with why the GPU dropped the device when it did.

@@ -11,6 +11,7 @@ pub mod guest_view;
 pub mod input;
 mod message;
 pub mod slots;
+pub mod timing;
 pub mod viewing;
 pub mod wire;
 
