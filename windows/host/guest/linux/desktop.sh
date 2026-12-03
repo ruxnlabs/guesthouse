@@ -98,7 +98,12 @@ in_target systemctl enable guesthouse-presenter.service
 
 # gdm is the display manager. A package's own enabling doesn't take inside the installer (seen: gdm
 # installed, disabled, no display-manager.service), so it's enabled here, which makes that alias too.
-in_target systemctl enable gdm.service
+# Fedora's KDE brings Plasma's own login manager, which holds display-manager.service (seen):
+# gdm takes it over.
+for other in plasmalogin.service sddm.service; do
+    in_target systemctl disable "$other" 2> /dev/null || true
+done
+in_target systemctl enable --force gdm.service
 # The display manager starts once gpu.sh has loaded dxgkrnl and ghkms (built at the first start).
 mkdir -p "$target/etc/systemd/system/gdm.service.d"
 cat > "$target/etc/systemd/system/gdm.service.d/guesthouse.conf" << 'EOF'
