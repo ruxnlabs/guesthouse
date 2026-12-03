@@ -402,7 +402,8 @@ fn facts(main: &Main, machine: &Machine) -> View {
 fn connect_rows(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> Vec<View> {
     let address = app::address(machine);
     let can_show = palette::can_open_screen(machine, address.is_some());
-    let open_screen = || button("Open screen", context.message(Message::Screen), can_show).is_enabled(can_show);
+    let open_screen =
+        || button("Open screen", context.message(Message::Screen), can_show).is_enabled(can_show);
     let account = main.account.as_ref().filter(|account| account.machine == machine.name);
     let reachable = address.is_some() && machine.state == State::Running;
     let where_words = match address {

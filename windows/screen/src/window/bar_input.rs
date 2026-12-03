@@ -12,13 +12,15 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetDoubleClickTime, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
+    TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HTCAPTION, MF_CHECKED, MF_STRING, MF_UNCHECKED,
-    PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SendMessageW, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_TOPALIGN, TrackPopupMenu, WM_CAPTURECHANGED, WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_RBUTTONDOWN, WM_XBUTTONDOWN, WindowFromPoint,
+    PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SendMessageW, ShowWindow, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WM_CAPTURECHANGED, WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_RBUTTONDOWN,
+    WM_XBUTTONDOWN, WindowFromPoint,
 };
 use windows::core::w;
 
@@ -80,8 +82,12 @@ fn track(window: HWND, area: u8) {
         return;
     }
     let flags = if area == EDGES { TME_LEAVE | TME_NONCLIENT } else { TME_LEAVE };
-    let mut asked =
-        TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: flags, hwndTrack: window, dwHoverTime: 0 };
+    let mut asked = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: flags,
+        hwndTrack: window,
+        dwHoverTime: 0,
+    };
     // SAFETY: a description that lives for the call.
     if unsafe { TrackMouseEvent(&mut asked) }.is_ok() {
         TOLD.with(|told| told.tracking.set(told.tracking.get() | area));
@@ -105,7 +111,8 @@ fn moved(window: HWND, x: i32, y: i32, in_client: bool) -> bool {
         let bottom = (told.layout.borrow().bottom() / scale).ceil() as i32;
         let at = (y as f32 / scale).floor() as i32;
         let changed = told.bar.borrow_mut().pointer_at(at, bottom, situation, now);
-        let hit = if in_client && told.bar_shown() { told.layout.borrow().hit(x as f32, y as f32) } else { None };
+        let hit =
+            if in_client && told.bar_shown() { told.layout.borrow().hit(x as f32, y as f32) } else { None };
         if changed || told.hover.replace(hit) != hit {
             told.bar_changed.set(true);
         }
@@ -143,7 +150,8 @@ fn look_again(window: HWND) {
 }
 
 fn pressed(window: HWND, message: u32, x: i32, y: i32) -> Option<LRESULT> {
-    let hit = TOLD.with(|told| if told.bar_shown() { told.layout.borrow().hit(x as f32, y as f32) } else { None });
+    let hit =
+        TOLD.with(|told| if told.bar_shown() { told.layout.borrow().hit(x as f32, y as f32) } else { None });
     let Some(hit) = hit else {
         // A press on the picture sends a called bar away; a kept one stays.
         TOLD.with(|told| {
@@ -185,7 +193,8 @@ fn drag(window: HWND) {
     let now = Instant::now();
     // SAFETY: a plain query.
     let double = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
-    let again = TOLD.with(|told| told.last_drag_press.replace(Some(now))).is_some_and(|then| now - then <= double);
+    let again =
+        TOLD.with(|told| told.last_drag_press.replace(Some(now))).is_some_and(|then| now - then <= double);
     if again {
         TOLD.with(|told| told.last_drag_press.set(None));
         act(window, Hit::Maximize);
@@ -213,7 +222,8 @@ fn act(window: HWND, hit: Hit) {
             }
             Hit::Maximize if frame::is_fullscreen() => frame::toggle_fullscreen(window),
             Hit::Maximize => {
-                let _ = ShowWindow(window, if frame::is_maximized(window) { SW_RESTORE } else { SW_MAXIMIZE });
+                let _ =
+                    ShowWindow(window, if frame::is_maximized(window) { SW_RESTORE } else { SW_MAXIMIZE });
             }
             Hit::Close => {
                 let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -238,13 +248,24 @@ fn more(window: HWND) {
         let Ok(menu) = CreatePopupMenu() else { return };
         let check = if kept { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, MF_STRING | check, KEEP, w!("Keep the Bar Shown"));
-        let fullscreen =
-            if frame::is_fullscreen() { w!("Leave Fullscreen\tCtrl+Alt+Enter") } else { w!("Fullscreen\tCtrl+Alt+Enter") };
+        let fullscreen = if frame::is_fullscreen() {
+            w!("Leave Fullscreen\tCtrl+Alt+Enter")
+        } else {
+            w!("Fullscreen\tCtrl+Alt+Enter")
+        };
         let _ = AppendMenuW(menu, MF_STRING, FULLSCREEN, fullscreen);
         let mut at = POINT { x: button.left as i32, y: button.bottom as i32 + 4 };
         let _ = ClientToScreen(window, &mut at);
         TOLD.with(|told| told.menu_open.set(true));
-        let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, None, window, None);
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+            at.x,
+            at.y,
+            None,
+            window,
+            None,
+        );
         TOLD.with(|told| told.menu_open.set(false));
         let _ = DestroyMenu(menu);
         chosen.0 as usize

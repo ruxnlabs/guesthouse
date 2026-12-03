@@ -89,10 +89,16 @@ pub struct Layout {
 
 impl Layout {
     pub fn new(width: f32, scale: f32, name_width: f32, hint_width: f32) -> Self {
-        let (margin, padding, spacing, button) = (MARGIN * scale, PADDING * scale, SPACING * scale, BUTTON * scale);
+        let (margin, padding, spacing, button) =
+            (MARGIN * scale, PADDING * scale, SPACING * scale, BUTTON * scale);
         let hits = [Hit::Fullscreen, Hit::More, Hit::Minimize, Hit::Maximize, Hit::Close];
         let separator_width = 1.0 * scale + 8.0 * scale;
-        let inner = name_width + spacing + hint_width + spacing + separator_width + spacing
+        let inner = name_width
+            + spacing
+            + hint_width
+            + spacing
+            + separator_width
+            + spacing
             + hits.len() as f32 * button
             + (hits.len() - 1) as f32 * spacing;
         let pill_width = (inner + 2.0 * padding).min(width - 2.0 * margin).max(0.0);
@@ -264,9 +270,16 @@ pub fn read_kept(folder: &Path, name: &str) -> bool {
 
 pub fn write_kept(folder: &Path, name: &str, kept: bool) -> std::io::Result<()> {
     std::fs::create_dir_all(folder)?;
-    std::fs::write(folder.join(setting_file(name)), if kept { "kept
-" } else { "hidden
-" })
+    std::fs::write(
+        folder.join(setting_file(name)),
+        if kept {
+            "kept
+"
+        } else {
+            "hidden
+"
+        },
+    )
 }
 
 fn setting_file(name: &str) -> String {

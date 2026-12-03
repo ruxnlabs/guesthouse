@@ -13,10 +13,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DispatchMessageW, GetClientRect, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage,
-    RegisterClassExW, SIZE_MAXIMIZED, SIZE_MINIMIZED, TranslateMessage, WINDOW_EX_STYLE, WM_DESTROY,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_PAINT, WM_QUIT, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
+    IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW, SIZE_MAXIMIZED,
+    SIZE_MINIMIZED, TranslateMessage, WINDOW_EX_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_PAINT,
+    WM_QUIT, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, HCURSOR, HTCLIENT, SetCursor, SetForegroundWindow, WM_KILLFOCUS, WM_SETCURSOR, WM_SETFOCUS,
@@ -111,7 +111,8 @@ pub(crate) fn show_cursor(window: HWND) {
 }
 
 pub(crate) fn set_window_cursor() {
-    let (cursor, hidden, on_bar) = TOLD.with(|told| (told.cursor.get(), told.cursor_hidden.get(), told.on_bar.get()));
+    let (cursor, hidden, on_bar) =
+        TOLD.with(|told| (told.cursor.get(), told.cursor_hidden.get(), told.on_bar.get()));
     // SAFETY: a cursor this thread made, or the system's arrow.
     unsafe {
         match cursor {
@@ -195,11 +196,18 @@ fn icon(
     use windows::Win32::UI::WindowsAndMessaging::{HICON, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW};
     let flags = if size == 0 { LR_DEFAULTSIZE | LR_SHARED } else { LR_SHARED };
     // SAFETY: loads an icon resource of this module by its number.
-    unsafe { LoadImageW(Some(instance), PCWSTR(std::ptr::without_provenance(1)), IMAGE_ICON, size, size, flags) }
-        .map_or(HICON::default(), |image| HICON(image.0))
+    unsafe {
+        LoadImageW(Some(instance), PCWSTR(std::ptr::without_provenance(1)), IMAGE_ICON, size, size, flags)
+    }
+    .map_or(HICON::default(), |image| HICON(image.0))
 }
 
-pub(crate) extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+pub(crate) extern "system" fn procedure(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     if let Some(result) = frame::handle(window, message, wparam, lparam) {
         return result;
     }

@@ -27,7 +27,6 @@ use crate::window::{
 };
 use crate::window_input::Translate;
 
-
 /// What a viewer saw, for its log.
 pub type Report<'a> = &'a mut dyn FnMut(&str);
 
@@ -70,7 +69,8 @@ pub fn run(
     report(&format!("the window's monitor shows SDR white at {:.0} nits", draw.sdr_white * 80.0));
     // The bar over the picture: this machine's setting, and the window width and scale it's laid
     // out for.
-    let settings = std::env::var_os("LOCALAPPDATA").map(|base| std::path::PathBuf::from(base).join("Guesthouse"));
+    let settings =
+        std::env::var_os("LOCALAPPDATA").map(|base| std::path::PathBuf::from(base).join("Guesthouse"));
     TOLD.with(|told| told.kept.set(settings.as_deref().is_some_and(|folder| bar::read_kept(folder, title))));
     let mut laid_out = (0u32, 0.0f32);
     let Connection { screen: mut link, mut helper } = connection;
@@ -187,7 +187,12 @@ pub fn run(
                     Ok((made, handles)) => {
                         report(&format!(
                             "ring {}: {} slots of {}x{} (DXGI format {}) made in guest process {}",
-                            wanted.generation, wanted.slots, wanted.width, wanted.height, wanted.dxgi_format, wanted.process_id
+                            wanted.generation,
+                            wanted.slots,
+                            wanted.width,
+                            wanted.height,
+                            wanted.dxgi_format,
+                            wanted.process_id
                         ));
                         view.slots_made(wanted, handles);
                         old_slots = guest_slots.replace(made);
@@ -387,8 +392,3 @@ fn open(draw: &Draw, device: &Device, handle: u64, report: Report) -> Option<Pic
         }
     }
 }
-
-
-
-
-

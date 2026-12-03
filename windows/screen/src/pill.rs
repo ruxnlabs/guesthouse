@@ -9,18 +9,19 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush,
+    D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1SolidColorBrush,
 };
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
-use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::core::{Interface, Result, w};
 
 use crate::bar::{Hit, Layout, Rect};
@@ -75,7 +76,15 @@ impl Painter {
             let d2d_device = factory.CreateDevice(&dxgi)?;
             let context = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            Ok(Self { context, write, scale: 0.0, name_format: None, hint_format: None, icon_format: None, target: None })
+            Ok(Self {
+                context,
+                write,
+                scale: 0.0,
+                name_format: None,
+                hint_format: None,
+                icon_format: None,
+                target: None,
+            })
         }
     }
 
@@ -90,7 +99,10 @@ impl Painter {
         if self.scale == scale && self.name_format.is_some() {
             return Ok(());
         }
-        let make = |family: windows::core::PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32| -> Result<IDWriteTextFormat> {
+        let make = |family: windows::core::PCWSTR,
+                    weight: DWRITE_FONT_WEIGHT,
+                    size: f32|
+         -> Result<IDWriteTextFormat> {
             // SAFETY: a text format of the shared factory.
             unsafe {
                 let format = self.write.CreateTextFormat(
@@ -115,11 +127,16 @@ impl Painter {
             icon.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             name.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
             hint.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
-            let trimming = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
             let ellipsis = self.write.CreateEllipsisTrimmingSign(&hint)?;
             hint.SetTrimming(&trimming, &ellipsis)?;
         }
-        (self.name_format, self.hint_format, self.icon_format, self.scale) = (Some(name), Some(hint), Some(icon), scale);
+        (self.name_format, self.hint_format, self.icon_format, self.scale) =
+            (Some(name), Some(hint), Some(icon), scale);
         Ok(())
     }
 
@@ -139,21 +156,32 @@ impl Painter {
         self.formats(scale)?;
         let name_width = self.width_of(name, self.name_format.as_ref().expect("made"))?;
         // The hint keeps one width, about HINT_CHARS characters, plus its own rounded inset.
-        let typical = self.width_of(&"n".repeat(crate::bar::HINT_CHARS), self.hint_format.as_ref().expect("made"))?;
+        let typical =
+            self.width_of(&"n".repeat(crate::bar::HINT_CHARS), self.hint_format.as_ref().expect("made"))?;
         Ok(Layout::new(width, scale, name_width + 8.0 * scale, typical + 24.0 * scale))
     }
 
     /// Draws the bar into `back`, the swap chain's back buffer, after the picture. `white` is set
     /// when the back buffer is FP16 scRGB: the monitor's SDR white over 80 nits, which the bar's
     /// colours, made linear, are scaled to, so it looks as it does over an SDR picture.
-    pub fn draw(&mut self, back: &IDXGISurface, white: Option<f32>, layout: &Layout, content: &Content) -> Result<()> {
+    pub fn draw(
+        &mut self,
+        back: &IDXGISurface,
+        white: Option<f32>,
+        layout: &Layout,
+        content: &Content,
+    ) -> Result<()> {
         // SAFETY: Direct2D drawing into the back buffer between BeginDraw and EndDraw; brushes made
         // per draw (the bar is drawn only while it shows).
         unsafe {
             if self.target.is_none() {
                 let properties = D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: if white.is_some() { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_B8G8R8A8_UNORM },
+                        format: if white.is_some() {
+                            DXGI_FORMAT_R16G16B16A16_FLOAT
+                        } else {
+                            DXGI_FORMAT_B8G8R8A8_UNORM
+                        },
                         alphaMode: D2D1_ALPHA_MODE_IGNORE,
                     },
                     dpiX: 96.0,
@@ -171,7 +199,11 @@ impl Painter {
             let brush = |colour: D2D1_COLOR_F| -> Result<ID2D1SolidColorBrush> {
                 context.CreateSolidColorBrush(&lit(colour, white), None)
             };
-            let rounded = |rect: Rect, radius: f32| D2D1_ROUNDED_RECT { rect: d2d(rect), radiusX: radius, radiusY: radius };
+            let rounded = |rect: Rect, radius: f32| D2D1_ROUNDED_RECT {
+                rect: d2d(rect),
+                radiusX: radius,
+                radiusY: radius,
+            };
             let pill = layout.pill;
             let radius = (pill.bottom - pill.top) / 2.0;
             context.FillRoundedRectangle(&rounded(pill, radius), &brush(PILL)?);
@@ -181,12 +213,22 @@ impl Painter {
             let name_format = self.name_format.as_ref().expect("made");
             draw_text(context, content.name, name_format, inset(layout.name, 4.0 * self.scale), &text);
             let hint_rect = layout.hint;
-            let hint_round = Rect { top: hint_rect.top + 4.0 * self.scale, bottom: hint_rect.bottom - 4.0 * self.scale, ..hint_rect };
+            let hint_round = Rect {
+                top: hint_rect.top + 4.0 * self.scale,
+                bottom: hint_rect.bottom - 4.0 * self.scale,
+                ..hint_rect
+            };
             context.FillRoundedRectangle(
                 &rounded(hint_round, (hint_round.bottom - hint_round.top) / 2.0),
                 &brush(HINT)?,
             );
-            draw_text(context, content.hint, self.hint_format.as_ref().expect("made"), inset(hint_rect, 12.0 * self.scale), &text);
+            draw_text(
+                context,
+                content.hint,
+                self.hint_format.as_ref().expect("made"),
+                inset(hint_rect, 12.0 * self.scale),
+                &text,
+            );
             let separator = layout.separator;
             let middle = ((separator.left + separator.right) / 2.0).round();
             let line = Rect {
@@ -230,7 +272,12 @@ fn lit(colour: D2D1_COLOR_F, white: Option<f32>) -> D2D1_COLOR_F {
     let linear = |value: f32| {
         if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
     };
-    D2D1_COLOR_F { r: linear(colour.r) * white, g: linear(colour.g) * white, b: linear(colour.b) * white, a: colour.a }
+    D2D1_COLOR_F {
+        r: linear(colour.r) * white,
+        g: linear(colour.g) * white,
+        b: linear(colour.b) * white,
+        a: colour.a,
+    }
 }
 
 fn d2d(rect: Rect) -> D2D_RECT_F {
@@ -245,10 +292,23 @@ fn inset_all(rect: Rect, by: f32) -> Rect {
     Rect { left: rect.left + by, top: rect.top + by, right: rect.right - by, bottom: rect.bottom - by }
 }
 
-fn draw_text(context: &ID2D1DeviceContext, text: &str, format: &IDWriteTextFormat, rect: Rect, brush: &ID2D1SolidColorBrush) {
+fn draw_text(
+    context: &ID2D1DeviceContext,
+    text: &str,
+    format: &IDWriteTextFormat,
+    rect: Rect,
+    brush: &ID2D1SolidColorBrush,
+) {
     let wide: Vec<u16> = text.encode_utf16().collect();
     // SAFETY: text drawn inside BeginDraw/EndDraw with objects that live for the call.
     unsafe {
-        context.DrawText(&wide, format, &d2d(rect), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL)
+        context.DrawText(
+            &wide,
+            format,
+            &d2d(rect),
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        )
     };
 }

@@ -4,8 +4,8 @@
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
     GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
@@ -38,7 +38,9 @@ pub fn sdr_white(window: HWND) -> f32 {
         ..Default::default()
     };
     // SAFETY: a query into a struct of the size it says.
-    if unsafe { DisplayConfigGetDeviceInfo(&mut level.header) } != ERROR_SUCCESS.0 as i32 || level.SDRWhiteLevel == 0 {
+    if unsafe { DisplayConfigGetDeviceInfo(&mut level.header) } != ERROR_SUCCESS.0 as i32
+        || level.SDRWhiteLevel == 0
+    {
         return 1.0;
     }
     // In thousandths of 80 nits.
