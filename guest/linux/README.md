@@ -101,6 +101,8 @@ NVENC and NVDEC work in a guest. With ffmpeg, H.264, HEVC and AV1 all encode on 
 
 NVENC needs one more control, and it won't open a session without the driver's own answer. So that one call goes to the host, and the device only forwards it at its one size. `allow.txt` has a note on each entry video added.
 
+An RTX 3080 Ti asks four more as NVENC opens a session: the caps in their older form with a pointer, an encoder reading `nvidia-smi` also asks for, and two with no public name. The device holds the smaller one to its 1 byte, and sends the host its own copy of the larger one's question, never the guest's bytes. With them, H.264 and HEVC encode on the card and decode on the card in a CachyOS guest, host driver 620.70.06. These cards have no AV1 encoder.
+
 NVIDIA's limit on encode sessions still holds, because that answer is the driver's. This card stops at 12 on the host, and a guest stops at 12 too. They share the 12: with 8 starting on each side, 12 ran between them. `nvidia-smi` on the host doesn't count a guest's sessions, though.
 
 Sunshine builds from its own source in a guest. Its startup check finds H.264, HEVC and AV1 through Vulkan, capturing with KMS. I haven't streamed to a client yet. Its direct NVENC path doesn't start, as CUDA gives the host's PCI address and the guest has no such card. A client also needs Sunshine's ports, and only SSH is forwarded in NAT mode.
