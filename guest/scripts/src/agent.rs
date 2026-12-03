@@ -90,6 +90,21 @@ fn the_agent_runs_a_script_with_the_token_and_nothing_without_it() {
     assert_eq!(agent.ask("ffffffffffffffffffffffffffffffff", "Write-Output 'ran it'"), "");
 }
 
+/// The host moves a guest to a new token by sending the agent a script that sets it, as
+/// linux/app-core/src/token_change.rs does. The agent runs each request inside a function, so only a
+/// name in the script's scope reaches its own token.
+#[test]
+fn a_request_moves_the_running_agent_to_a_new_token_only_in_the_scripts_scope() {
+    let Some(shell) = shell() else { return };
+    let agent = Agent::start(shell);
+    let new = "fedcba9876543210fedcba9876543210";
+    assert_eq!(agent.ask(TOKEN, &format!("$token = '{new}'; 'set'")).trim(), "set");
+    assert_eq!(agent.ask(new, "Write-Output 'ran it'"), "", "a plain name is the request's own");
+    assert_eq!(agent.ask(TOKEN, &format!("$script:token = '{new}'; 'set'")).trim(), "set");
+    assert_eq!(agent.ask(new, "Write-Output 'ran it'").trim(), "ran it");
+    assert_eq!(agent.ask(TOKEN, "Write-Output 'ran it'"), "");
+}
+
 #[test]
 fn a_connection_that_sends_nothing_does_not_hold_up_the_next() {
     let Some(shell) = shell() else { return };

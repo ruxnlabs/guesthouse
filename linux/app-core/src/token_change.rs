@@ -140,8 +140,9 @@ pub fn plan_token_change_at(token_file: &Path) -> Result<()> {
 }
 
 /// The file first, read back, and only then the running agent's own copy, so a guest that
-/// restarts halfway still has a token the host knows. The agent runs what it's sent in its own
-/// scope, which is where its token is.
+/// restarts halfway still has a token the host knows. The agent runs what it's sent inside a
+/// function, so its copy is named with its script's scope: a plain `$token` would only be the
+/// request's own, and the agent would refuse the new token until Windows restarts.
 fn change_script(token: &str) -> String {
     format!(
         "$file = 'C:\\gpupv\\token.txt'; $item = Get-Item -LiteralPath $file -ErrorAction SilentlyContinue; \
@@ -149,7 +150,7 @@ fn change_script(token: &str) -> String {
          try {{ if ($wasReadOnly) {{ $item.IsReadOnly = $false }}; \
          Set-Content -LiteralPath $file -Value '{token}' -ErrorAction Stop }} \
          finally {{ if ($wasReadOnly) {{ (Get-Item -LiteralPath $file).IsReadOnly = $true }} }}; \
-         if ((Get-Content $file -Raw).Trim() -eq '{token}') {{ $token = '{token}'; '{CHANGED}' }}"
+         if ((Get-Content $file -Raw).Trim() -eq '{token}') {{ $script:token = '{token}'; '{CHANGED}' }}"
     )
 }
 
@@ -322,6 +323,10 @@ mod tests {
             if let Some(new) = token_in_change(script) {
                 if self.refuses || (self.read_only && !script.contains("$item.IsReadOnly = $false")) {
                     return "ERROR: Access to the path 'C:\\gpupv\\token.txt' is denied.\n".to_owned();
+                }
+                // As the real agent: a request that sets a plain `$token` leaves the agent's own.
+                if !script.contains(&format!("$script:token = '{new}'")) {
+                    return format!("{CHANGED}\n");
                 }
                 *self.token.lock().unwrap() = new.to_owned();
                 *self.gone.lock().unwrap() = self.gone_after_change;
