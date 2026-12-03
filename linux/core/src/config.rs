@@ -4,9 +4,11 @@ use guesthouse_backend::AdapterFacts;
 use std::time::Duration;
 
 const GIB: u64 = 1 << 30;
-/// The host's desktop keeps an eighth of the card, and never less than this.
+/// The host's desktop keeps an eighth of the card, and never less than this, but never more than
+/// half of it either.
 const HOST_SHARE: u64 = 8;
 const HOST_MINIMUM_GIB: u64 = 2;
+const HOST_MOST_PART: u64 = 2;
 
 /// How much memory the guest is told about, and may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,10 +44,18 @@ impl MemoryLimits {
     }
 }
 
-/// What a guest may use of a card with this much dedicated memory, in bytes.
+/// What a guest may use of a card with this much dedicated memory, in bytes. The 2 GiB the host
+/// keeps at the least would be all of a 2 GiB card, so a card that small keeps half for the host,
+/// and one under 2 GiB keeps nothing.
 pub fn video_budget(dedicated: u64) -> u64 {
+    (video_budget_gib(dedicated) * GIB).min(dedicated)
+}
+
+/// The same in whole GiB, which is how the app offers it as a cap.
+fn video_budget_gib(dedicated: u64) -> u64 {
     let card = dedicated.div_ceil(GIB);
-    card.saturating_sub((card / HOST_SHARE).max(HOST_MINIMUM_GIB)) * GIB
+    let host = (card / HOST_SHARE).max(HOST_MINIMUM_GIB).min(card / HOST_MOST_PART);
+    card - host
 }
 
 /// How a copy to the staging surface waits.
@@ -107,8 +117,28 @@ mod tests {
     }
 
     #[test]
-    fn a_tiny_card_leaves_nothing() {
-        assert_eq!(video_budget(GIB), 0);
+    fn a_card_of_four_gib_keeps_the_minimum_and_half() {
+        assert_eq!(video_budget(4 * GIB), 2 * GIB);
+    }
+
+    #[test]
+    fn a_card_of_two_or_three_gib_keeps_half_for_the_host() {
+        // A Radeon 610M's carve-out, as amdgpu reads it.
+        assert_eq!(video_budget(2_147_483_648), GIB);
+        assert_eq!(video_budget(3 * GIB), 2 * GIB);
+    }
+
+    #[test]
+    fn a_card_under_two_gib_is_the_guests() {
+        assert_eq!(video_budget(GIB), GIB);
+        assert_eq!(video_budget(512 << 20), 512 << 20);
+        assert_eq!(video_budget(0), 0);
+    }
+
+    #[test]
+    fn a_bigger_card_never_gives_less() {
+        let budgets: Vec<u64> = (0..=64).map(|gib| video_budget_gib(gib * GIB)).collect();
+        assert!(budgets.windows(2).all(|pair| pair[0] <= pair[1]), "{budgets:?}");
     }
 
     fn card(video_memory: u64) -> AdapterFacts {

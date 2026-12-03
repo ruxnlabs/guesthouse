@@ -24,6 +24,7 @@ mod card_name;
 mod channel_order;
 mod copy_ib;
 mod device;
+mod facts;
 mod fault;
 mod fence_ib;
 mod gl_present;
@@ -84,6 +85,7 @@ pub use memory::{
 
 use channel_order::WrittenRows;
 use copy_ib::CopyIb;
+use facts::facts_from;
 use guest_dma::Reach;
 use guesthouse_backend::{
     AdapterFacts, AllocationShape, Backend, BackendError, CardLabel, Doorbell, DriverFound, DriverSurvey,
@@ -1287,26 +1289,6 @@ fn queue_checked(queue: u32, serial: u32, private: &[u8]) -> Result<(), BackendE
     let checked = protocol::hw_queue::check(private);
     traffic::queue(queue, serial, private, checked);
     checked.map_err(|refused| BackendError::new(refused.0))
-}
-
-/// Builds the facts the guest is told from the card's own readings.
-fn facts_from(info: &DeviceInfo) -> AdapterFacts {
-    AdapterFacts {
-        card: PciCard { vendor: AMD_VENDOR, device: info.device_id, revision: info.pci_revision },
-        name: card_name::card_name(info.device_id, info.pci_revision)
-            .unwrap_or_else(|| format!("AMD GPU {:#06x}", info.device_id)),
-        video_memory: info.vram_total,
-        gtt_memory: info.gtt_total,
-        bar_size: info.visible_vram_total,
-        node_count: info.engines.count(),
-        engines: guesthouse_backend::AdapterEngines {
-            graphics: info.engines.graphics,
-            compute: info.engines.compute,
-            copy: info.engines.dma,
-            video: info.engines.video,
-        },
-        guest_driver_version: 0,
-    }
 }
 
 impl Backend for AmdBackend {

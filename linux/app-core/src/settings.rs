@@ -18,9 +18,16 @@ pub const CARD_MEMORY_FIELD: &str = "card_memory_mib";
 /// Every NVIDIA card's memory in MiB, by its address, in `setup.json`. A setup from before machines
 /// had their own NVIDIA card has none.
 pub const CARD_MEMORIES_FIELD: &str = "card_memories";
-/// The host keeps an eighth of the card, and at least 2 GiB, for its desktop.
+/// The host keeps an eighth of the card, and at least 2 GiB, for its desktop, but never more than
+/// half of it. The daemon's own budget, in guesthouse-core's `config.rs`, is the same.
 const HOST_SHARE: u64 = 8;
 const HOST_MINIMUM_GIB: u64 = 2;
+const HOST_MOST_PART: u64 = 2;
+/// amdgpu's files in an AMD card's PCI folder: its video memory, the system memory its GART
+/// reaches, and the maker of its memory chips, which an APU's carve-out of system RAM has none of.
+const AMD_VIDEO_MEMORY: &str = "mem_info_vram_total";
+const AMD_GART_MEMORY: &str = "mem_info_gtt_total";
+const AMD_MEMORY_MAKER: &str = "mem_info_vram_vendor";
 
 pub type Fields = Map<String, Value>;
 
@@ -73,7 +80,7 @@ pub fn driver_folder(context: &Context) -> PathBuf {
 /// The card's size in whole GiB, less what the host keeps.
 fn video_budget_gib(dedicated: u64) -> u64 {
     let card = dedicated.div_ceil(GIB);
-    card.saturating_sub((card / HOST_SHARE).max(HOST_MINIMUM_GIB))
+    card - (card / HOST_SHARE).max(HOST_MINIMUM_GIB).min(card / HOST_MOST_PART)
 }
 
 /// The same for a card of this many MiB, as a Linux guest's device has to be told.
@@ -88,12 +95,25 @@ pub fn max_vram_gib(context: &Context) -> u32 {
 }
 
 /// The same for this machine's card. A Windows machine given an NVIDIA card by its address has that
-/// card's, and 0 until setup knows it. Every other machine has setup's card's, as it always had.
+/// card's, and 0 until setup knows it. One on an AMD card has what amdgpu says that card has, as
+/// the daemon offers it. Every other machine has setup's card's, as it always had.
 pub fn max_vram_gib_for(context: &Context, machine: &Machine) -> u32 {
     match (machine.windows_maker(), machine.windows_card_address()) {
         (Some(GpuMaker::Nvidia), Some(pci)) => video_budget_gib(card_memory_mib(context, pci) * MIB) as u32,
+        (Some(GpuMaker::Amd), Some(pci)) => {
+            video_budget_gib(amd_video_memory(&context.pci_devices.join(pci))) as u32
+        }
         _ => max_vram_gib(context),
     }
+}
+
+/// The video memory the daemon offers a guest on this AMD card, in bytes, from its PCI folder: the
+/// card's own, or an APU's carve-out and what its GART reaches together. 0 if amdgpu doesn't say.
+fn amd_video_memory(device: &Path) -> u64 {
+    let number = |file: &str| fs::read_to_string(device.join(file)).ok()?.trim().parse::<u64>().ok();
+    let own = number(AMD_VIDEO_MEMORY).unwrap_or(0);
+    let carved_out = own > 0 && !device.join(AMD_MEMORY_MAKER).exists();
+    if carved_out { own.saturating_add(number(AMD_GART_MEMORY).unwrap_or(0)) } else { own }
 }
 
 /// The memory in MiB setup wrote down for the NVIDIA card at `pci`. A setup from before it wrote down
@@ -159,8 +179,41 @@ mod tests {
         write_setup(&context, fields(json!({CARD_MEMORIES_FIELD: memories}))).unwrap();
         assert_eq!(max_vram_gib_for(&context, &on_second), 4, "a 6 GiB card keeps 2 for the host");
         assert_eq!(max_vram_gib_for(&context, &on_setups), 14);
-        let mut on_amd = on_setups;
-        on_amd.use_windows_card(GpuMaker::Amd, "0000:02:00.0");
-        assert_eq!(max_vram_gib_for(&context, &on_amd), 14, "AMD's is as it was");
+    }
+
+    #[test]
+    fn a_machine_on_an_amd_card_has_what_amdgpu_says_it_has() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        write_setup(&context, fields(json!({CARD_MEMORY_FIELD: 32607}))).unwrap();
+        let mut on_amd = Machine::new("w", "W", "/d", "/v");
+        on_amd.use_windows_card(GpuMaker::Amd, "0000:03:00.0");
+        assert_eq!(
+            max_vram_gib_for(&context, &on_amd),
+            0,
+            "not setup's NVIDIA card, and amdgpu says nothing"
+        );
+        let card = context.pci_devices.join("0000:03:00.0");
+        fs::create_dir_all(&card).unwrap();
+        fs::write(card.join(AMD_VIDEO_MEMORY), "17163091968\n").unwrap();
+        fs::write(card.join(AMD_GART_MEMORY), "49082294272\n").unwrap();
+        fs::write(card.join(AMD_MEMORY_MAKER), "samsung\n").unwrap();
+        assert_eq!(max_vram_gib_for(&context, &on_amd), 14, "a 16 GiB card keeps 2 for the host");
+        // A Radeon 610M, as amdgpu reads it on a PC with 91 GiB of RAM: no maker for its carve-out.
+        fs::write(card.join(AMD_VIDEO_MEMORY), "2147483648\n").unwrap();
+        fs::remove_file(card.join(AMD_MEMORY_MAKER)).unwrap();
+        assert_eq!(max_vram_gib_for(&context, &on_amd), 42, "2 GiB and 46 GiB, less 6 for the host");
+        fs::write(card.join(AMD_GART_MEMORY), "").unwrap();
+        assert_eq!(max_vram_gib_for(&context, &on_amd), 1, "the carve-out alone keeps half for the host");
+    }
+
+    #[test]
+    fn a_small_card_keeps_half_for_the_host_and_a_bigger_one_never_gives_less() {
+        assert_eq!(video_budget_gib(2 * GIB), 1);
+        assert_eq!(video_budget_gib(3 * GIB), 2);
+        assert_eq!(video_budget_gib(4 * GIB), 2);
+        assert_eq!(video_budget_gib(GIB), 1);
+        let budgets: Vec<u64> = (0..=64).map(|gib| video_budget_gib(gib * GIB)).collect();
+        assert!(budgets.windows(2).all(|pair| pair[0] <= pair[1]), "{budgets:?}");
     }
 }
