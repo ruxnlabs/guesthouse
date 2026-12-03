@@ -105,6 +105,10 @@ pub trait Work: Send + Sync + 'static {
     }
     /// How many bytes are free on the drive `folder` is on.
     fn free_space(&self, folder: &Path) -> Result<u64, String>;
+    /// Shows the running machine HCS knows by `id` in Guesthouse's own viewer, in the user's session.
+    fn open_viewer(&self, _id: &str, name: &str) -> Result<(), String> {
+        Err(format!("{name}'s screen can't be shown here."))
+    }
     /// Writes a line to the service's own log, for what no window may be watching.
     fn log(&self, _text: &str) {}
 }
@@ -253,6 +257,7 @@ impl<W: Work> Service<W> {
             Request::Stop { name } => self.stop(&name),
             Request::End { name } => self.end(&name),
             Request::Screen { name } => self.screen(&name),
+            Request::View { name } => self.view(&name),
             Request::Delete { name } => self.delete(&name),
             Request::Change { name, settings } => self.change(&name, settings, connection),
             Request::Grow { name, size_gb } => self.grow(&name, size_gb),
@@ -758,6 +763,17 @@ impl<W: Work> Service<W> {
         self.machines.tell(&name, Event::Note("Stopping it at once, as asked.".into()));
         self.work.end(&vm_id(&name));
         Answer::Ok
+    }
+
+    fn view(&self, asked: &str) -> Answer {
+        let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
+        if self.machines.lock()[&name].stop.is_none() {
+            return Answer::Refused { reason: format!("{name} isn't running.") };
+        }
+        match self.work.open_viewer(&vm_id(&name), &name) {
+            Ok(()) => Answer::Ok,
+            Err(reason) => Answer::Refused { reason },
+        }
     }
 
     fn screen(&self, asked: &str) -> Answer {

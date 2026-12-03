@@ -50,6 +50,9 @@ pub enum Request {
     End { name: String },
     /// What the remoteman viewer needs to show a Windows guest's screen.
     Screen { name: String },
+    /// Shows a running machine's screen in Guesthouse's own viewer, which the service starts in the
+    /// user's session. Refused when the guest has no screen for it (no presenter or display driver).
+    View { name: String },
     /// Deletes a machine that isn't running, with its disks.
     Delete { name: String },
     /// Lets a stopped machine's disk grow to `size_gb`. A disk only grows. The guest's last

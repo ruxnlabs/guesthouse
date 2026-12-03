@@ -8,6 +8,8 @@ mod socket;
 #[cfg(windows)]
 pub use socket::HvStream;
 
+pub mod handoff;
+
 /// What a Linux guest's vsock port becomes as a Hyper-V service ID, as the Linux kernel's `hv_sock`
 /// and Microsoft's WSL and hcsshim have it: the port in the GUID's first four bytes, and the rest of
 /// this. Port 22 is `00000016-facb-11e6-bd58-64006a7986d3`.

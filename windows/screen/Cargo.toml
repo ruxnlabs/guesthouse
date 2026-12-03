@@ -7,6 +7,11 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+# What the service starts for each machine's screen (src/bin/guesthouse-viewer.rs).
+[[bin]]
+name = "guesthouse-viewer"
+path = "src/bin/guesthouse-viewer.rs"
+
 [dependencies]
 # The frame messages and their wire, and the viewer's side of them (`guest_view`).
 guesthouse-frames-core.workspace = true

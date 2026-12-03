@@ -8,6 +8,8 @@ mod folder;
 mod pipe;
 mod scm;
 mod security;
+mod session;
+mod viewer;
 
 use crate::report_parts::{tail_file, without_refusals};
 use crate::requests::{Opened, Service, ViewSettings, Work, open_relay};
@@ -148,6 +150,15 @@ impl Work for HostWork {
 
     fn log(&self, text: &str) {
         log(text);
+    }
+
+    fn open_viewer(&self, id: &str, name: &str) -> Result<(), String> {
+        let opened = viewer::open(id, name);
+        log(&format!(
+            "{name}'s viewer: {}",
+            opened.as_ref().map_or_else(|error| error.as_str(), |()| "started")
+        ));
+        opened
     }
 
     fn end(&self, id: &str) {

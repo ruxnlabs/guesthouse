@@ -1455,12 +1455,14 @@ version = "0.14.1"
 dependencies = [
  "guesthouse-basics",
  "guesthouse-control",
+ "guesthouse-frames-core",
  "guesthouse-hcs",
  "guesthouse-host-windows",
  "guesthouse-relay",
  "guesthouse-remote-view-core",
  "serde",
  "serde_json",
+ "windows",
  "windows-sys 0.61.2",
 ]
 

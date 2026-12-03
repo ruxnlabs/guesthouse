@@ -32,7 +32,14 @@ fn main() -> std::process::ExitCode {
     println!("register: {registered:?}");
     let mut report = |line: &str| println!("{line}");
     let measure = arguments.iter().any(|argument| argument == "--measure");
-    match viewer::run(vm, "Guest screen", width, height, measure, &mut report) {
+    let connection = match viewer::Connection::connect(vm) {
+        Ok(connection) => connection,
+        Err(error) => {
+            println!("ended: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match viewer::run(vm, connection, "Guest screen", width, height, measure, &mut report) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             println!("ended: {error}");

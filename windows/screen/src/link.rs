@@ -43,6 +43,12 @@ impl Link {
     pub fn connect_to(vm: u128, port: u32, patience: Duration) -> Result<Self, String> {
         let stream = HvStream::connect(vm, port, patience)
             .map_err(|error| format!("connecting to the guest's port {port}: {error}"))?;
+        Self::from_stream(stream)
+    }
+
+    /// A connection made elsewhere: the service connects the guest's sockets and hands them to
+    /// the viewer, which may not connect to a VM itself.
+    pub fn from_stream(stream: HvStream) -> Result<Self, String> {
         // SAFETY: a new auto-reset event, owned by `Event`.
         let event = unsafe { CreateEventW(None, false, false, None) }.map_err(|error| error.to_string())?;
         let arrived = Arc::new(Event(event));

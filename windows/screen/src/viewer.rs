@@ -67,8 +67,27 @@ pub type Report<'a> = &'a mut dyn FnMut(&str);
 /// stream ends. `width` and `height` are the window's first client size and the size the guest is
 /// asked for. `measure` logs delays along the way ([`crate::measure`]); it moves the guest's
 /// pointer on its own.
+/// The guest's sockets: its screen (a Linux guest's presenter, a Windows guest's display driver)
+/// and a Windows guest's session helper.
+pub struct Connection {
+    pub screen: Link,
+    pub helper: Option<Link>,
+}
+
+impl Connection {
+    /// Connects to both itself, which needs an administrator (the lab's examples); the product's
+    /// service connects them and hands them over.
+    pub fn connect(vm: u128) -> Result<Self, String> {
+        let screen = Link::connect(vm)?;
+        // A Linux guest has no helper, and says so quickly.
+        let helper = Link::connect_to(vm, SESSION_PORT, Duration::from_millis(500)).ok();
+        Ok(Self { screen, helper })
+    }
+}
+
 pub fn run(
     vm: u128,
+    connection: Connection,
     title: &str,
     width: u32,
     height: u32,
@@ -79,18 +98,13 @@ pub fn run(
     report(&format!("drawing on {}", device.adapter));
     let window = make_window(title, width, height).map_err(|error| format!("the window: {error}"))?;
     let mut draw = Draw::new(&device, window).map_err(|error| format!("the swap chain: {error}"))?;
-    let mut link = Link::connect(vm)?;
-    // A Windows guest's session helper, once the guest is known to be one (its first ring): the
-    // keyboard, the pointer and the window's size go there, as only the user's session can use them.
-    // Tried at once: a Windows guest's driver sends its first frame only once Windows draws, which
-    // the helper has it do when a viewer comes. A Linux guest has no helper, and says so quickly.
-    let mut helper = match Link::connect_to(vm, SESSION_PORT, Duration::from_millis(500)) {
-        Ok(connected) => {
-            report("the guest's session helper connected");
-            Some(connected)
-        }
-        Err(_) => None,
-    };
+    let Connection { screen: mut link, mut helper } = connection;
+    // A Windows guest's session helper: the keyboard, the pointer and the window's size go there,
+    // as only the user's session can use them. It's there from the start: a Windows guest's driver
+    // sends its first frame only once Windows draws, which the helper has it do when a viewer comes.
+    if helper.is_some() {
+        report("the guest's session helper is connected");
+    }
     let xrgb = Format { fourcc: u32::from_le_bytes(*b"XR24"), modifier: 0 };
     let argb = Format { fourcc: u32::from_le_bytes(*b"AR24"), modifier: 0 };
     let refresh = display::refresh_millihertz(window);
@@ -165,17 +179,6 @@ pub fn run(
                             wanted.generation, wanted.slots, wanted.width, wanted.height, wanted.process_id
                         ));
                         view.slots_made(wanted, handles);
-                        if helper.is_none() {
-                            match Link::connect_to(vm, SESSION_PORT, Duration::from_secs(2)) {
-                                Ok(connected) => {
-                                    report("the guest's session helper connected");
-                                    helper = Some(connected);
-                                    // The window's size again, for the helper this time.
-                                    view.resize(asked);
-                                }
-                                Err(error) => report(&format!("no session helper: {error}")),
-                            }
-                        }
                         old_slots = guest_slots.replace(made);
                         retiring.extend(current.take().map(|frame| (draw.last_value(), frame)));
                     }
