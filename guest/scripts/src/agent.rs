@@ -62,30 +62,38 @@ impl Agent {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let agent = Self { child, port, _scratch: scratch };
+        let mut agent = Self { child, port, _scratch: scratch };
         let until = Instant::now() + STARTING;
-        // A connection that closes at once costs the agent nothing.
-        while TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err() {
+        let stream = loop {
+            if let Some(status) = agent.child.try_wait().unwrap() {
+                panic!("the agent ended before it listened: {status}");
+            }
             assert!(Instant::now() < until, "the agent never listened");
+            if let Ok(stream) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
+                break stream;
+            }
             thread::sleep(Duration::from_millis(100));
-        }
+        };
         // It listens before it compiles its port's reader, which can take seconds on a busy PC, and
-        // serves nothing until then. A test that times a request starts once it has answered, as
-        // the host does.
-        while agent.ask(TOKEN, "'up'").trim() != "up" {
-            assert!(Instant::now() < until, "the agent never answered");
-        }
+        // answers nothing until then. A test that times a request starts once it has answered.
+        let left = until.saturating_duration_since(Instant::now()).max(Duration::from_secs(1));
+        assert_eq!(ask_on(stream, TOKEN, "Write-Output 'up'", left).trim(), "up", "the agent never answered");
         agent
     }
 
     fn ask(&self, token: &str, script: &str) -> String {
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-        writeln!(stream, "{token} {}", base64(script.as_bytes())).unwrap();
-        let mut answer = String::new();
-        let _ = stream.read_to_string(&mut answer);
-        answer
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
+        ask_on(stream, token, script, Duration::from_secs(30))
     }
+}
+
+/// The agent's answer on `stream`, until it closes. An agent that refuses closes it with nothing.
+fn ask_on(mut stream: TcpStream, token: &str, script: &str, wait: Duration) -> String {
+    stream.set_read_timeout(Some(wait)).unwrap();
+    writeln!(stream, "{token} {}", base64(script.as_bytes())).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("the agent closes the connection once it has answered");
+    answer
 }
 
 #[test]
