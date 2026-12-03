@@ -206,7 +206,7 @@ pub mod linux {
             r"guesthouse\guesthouse-presenter.service",
             include_str!("../guest/linux/guesthouse-presenter.service"),
         ),
-        (r"guesthouse\ghkmsuild.sh", include_str!("../guest/linux/ghkms/build.sh")),
+        (r"guesthouse\ghkms\build.sh", include_str!("../guest/linux/ghkms/build.sh")),
         (r"guesthouse\ghkms\Kbuild", include_str!("../guest/linux/ghkms/Kbuild")),
         (r"guesthouse\ghkms\ghkms.h", include_str!("../guest/linux/ghkms/ghkms.h")),
         (r"guesthouse\ghkms\ghkms_uapi.h", include_str!("../guest/linux/ghkms/ghkms_uapi.h")),
@@ -242,6 +242,19 @@ pub mod linux {
 mod linux_tests {
     use super::SHUTDOWN_LINE;
     use super::linux::*;
+
+    #[test]
+    fn every_files_disk_path_is_a_plain_path_to_a_file_from_this_tree() {
+        // A path with a control character in it (seen: a backspace for "\b") can't be written, and
+        // then every start of every Linux guest fails at its files disk.
+        for (path, _) in FILES.iter().chain(BOOT_FILES.iter()) {
+            assert!(path.chars().all(|c| !c.is_control()), "{path:?}");
+            assert!(!path.contains('/'), "{path:?} uses Windows' separator");
+        }
+        for name in ["ghkms\\build.sh", "ghkms\\Kbuild", "desktop.sh", "guesthouse-presenter.service"] {
+            assert!(FILES.iter().any(|(path, _)| path.ends_with(name)), "{name}");
+        }
+    }
 
     #[test]
     fn the_answer_file_says_what_boot_waits_for() {
