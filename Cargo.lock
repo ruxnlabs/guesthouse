@@ -1206,8 +1206,13 @@ dependencies = [
 name = "guesthouse-frame-socket"
 version = "0.14.1"
 dependencies = [
+ "guesthouse-frames-core",
  "rustix",
 ]
+
+[[package]]
+name = "guesthouse-frames-core"
+version = "0.14.1"
 
 [[package]]
 name = "guesthouse-guest-names-core"

@@ -41,6 +41,7 @@ default-members = [
     "linux/daemon-shell",
     "shared/download",
     "linux/frame-socket",
+    "shared/frames",
     "shared/guest-names",
     "guest/scripts",
     "windows/hcs",
@@ -91,6 +92,7 @@ guesthouse-daemon = { path = "linux/daemon" }
 guesthouse-daemon-shell = { path = "linux/daemon-shell" }
 guesthouse-app-core = { path = "linux/app-core" }
 guesthouse-frame-socket = { path = "linux/frame-socket" }
+guesthouse-frames-core = { path = "shared/frames" }
 guesthouse-sensors = { path = "linux/sensors" }
 guesthouse-settings-core = { path = "shared/settings" }
 guesthouse-snapshot-core = { path = "shared/snapshot" }
