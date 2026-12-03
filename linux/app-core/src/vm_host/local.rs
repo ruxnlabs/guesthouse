@@ -227,6 +227,7 @@ impl LocalHost<'_> {
         // Whatever an earlier machine in this slot had to say about its jail isn't this one's, and
         // its passt, if one is somehow still there, goes before this one's is noted.
         jailing::write_note(&plan.run_folder, &plan.jail_note)?;
+        plan.note_remote_view_forward()?;
         self.end_passt();
         let _ = fs::remove_file(self.run_file(PASST_PID_FILE));
         if !plan.qemu.exists() {
@@ -370,6 +371,7 @@ impl LocalHost<'_> {
         let memory =
             (self.context.reserve_memory)(self.context, plan.slot, u64::from(machine.ram_gib) * GIB)?;
         jailing::write_note(&plan.run_folder, &plan.jail_note)?;
+        plan.note_remote_view_forward()?;
         let mut start = DaemonStart::new(self.context, plan.slot, &plan.ram, plan.vram.as_deref());
         if !choice.daemon_jailed {
             start = start.without_jail();

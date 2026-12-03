@@ -29,6 +29,18 @@ pub(crate) fn towards(upstream: SocketAddr) -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
+/// A socket for one device towards a loopback upstream that must not see loopback as the sender: on
+/// this PC's address on its network, or on loopback when it has none, where nothing is lost by it.
+pub(crate) fn towards_from_network(upstream: SocketAddr) -> io::Result<UdpSocket> {
+    let local = match crate::address::lan_address() {
+        Some(address) if address.is_ipv4() == upstream.is_ipv4() => address,
+        _ => local_for(upstream.ip()),
+    };
+    let socket = UdpSocket::bind(SocketAddr::new(local, 0))?;
+    enlarge(&socket);
+    Ok(socket)
+}
+
 /// The address a device's socket is bound to, for an upstream at `upstream`.
 fn local_for(upstream: IpAddr) -> IpAddr {
     match (upstream, upstream.is_loopback()) {
@@ -54,6 +66,16 @@ mod tests {
         let v4 = towards("127.0.0.1:9".parse().unwrap()).unwrap();
         assert_eq!(v4.local_addr().unwrap().ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(local_for("::1".parse().unwrap()), IpAddr::V6(Ipv6Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn a_socket_from_the_network_is_not_on_loopback_when_the_pc_has_a_network() {
+        let socket = towards_from_network("127.0.0.1:9".parse().unwrap()).unwrap();
+        let ip = socket.local_addr().unwrap().ip();
+        match crate::address::lan_address() {
+            Some(lan) => assert_eq!(ip, lan),
+            None => assert!(ip.is_loopback()),
+        }
     }
 
     #[test]

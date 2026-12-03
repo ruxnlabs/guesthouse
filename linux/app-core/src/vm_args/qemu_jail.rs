@@ -172,7 +172,7 @@ impl VmPlan {
         // Moonlight's for Sunshine's video, so its replies can go to any port. The guest still
         // can't start anything of its own: the restricted network drops it. The remote view's
         // forward is on a port QEMU picks, which the first word lets it bind.
-        let any_udp_forward = !udp_forwards.is_empty() || self.remote_view_forward;
+        let any_udp_forward = !udp_forwards.is_empty() || self.qemu_carries_remote_view();
         let udp_send = if any_udp_forward { Ports::Any } else { Ports::Only(vec![DNS_PORT]) };
         let mut udp_bind = vec![EPHEMERAL_PORT];
         udp_bind.extend(udp_forwards);

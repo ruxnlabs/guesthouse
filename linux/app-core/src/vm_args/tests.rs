@@ -679,6 +679,22 @@ fn every_windows_machine_forwards_remotemans_port_from_a_port_qemu_picks_once() 
 }
 
 #[test]
+fn on_passt_passt_forwards_remotemans_port_and_qemus_restricted_link_does_not() {
+    // A restricted QEMU network drops every UDP datagram the guest sends, answers to a forward too.
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let mut plan = VmPlan::new(&context, &windows(), Boot::Gpu, slots::number(2), 0);
+    plan.network.passt = true;
+    plan.remote_view_passt_port = Some(40127);
+    let words = plan.passt_words();
+    let at = words.iter().position(|word| word == "--udp-ports").expect("passt has the forward");
+    assert_eq!(words[at + 1], "127.0.0.1/40127:7791");
+    let arguments = plan.qemu_arguments().join(" ");
+    assert!(!arguments.contains("hostfwd=udp:127.0.0.1:0-:7791"), "{arguments}");
+    assert!(!plan.qemu_carries_remote_view());
+}
+
+#[test]
 fn a_machine_that_is_not_windows_has_no_remote_view_forward() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);

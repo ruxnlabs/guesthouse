@@ -47,6 +47,12 @@ pub struct Config {
     /// default for an upstream off loopback, whose sockets are on every network. Off for loopback, as
     /// QEMU's forward can answer from another port, and only this PC can reach those sockets.
     pub only_upstream_answers: bool,
+    /// Whether a device's socket towards a loopback upstream sends from this PC's address on its
+    /// network rather than from loopback. QEMU's user network with the host's loopback kept from the
+    /// guest shows a datagram from 127.0.0.1 as coming from 10.0.2.2 and then refuses the guest's
+    /// answer to it, so the guest has to see an address it may answer. Answers are then taken only
+    /// from the upstream's own address, as the socket is on the network.
+    pub send_from_network: bool,
 }
 
 impl Config {
@@ -59,6 +65,7 @@ impl Config {
             max_per_address: DEFAULT_MAX_PER_ADDRESS,
             unanswered_timeout: DEFAULT_UNANSWERED,
             only_upstream_answers: !upstream.ip().is_loopback(),
+            send_from_network: false,
         }
     }
 }

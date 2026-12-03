@@ -20,10 +20,13 @@ const MAX_CLIENTS: &str = "--max-clients";
 const NAME: &str = "--name";
 const FINGERPRINT: &str = "--fingerprint";
 const HOLD_CLOCKS: &str = "--hold-clocks";
+const SEND_FROM: &str = "--send-from";
+/// [`SEND_FROM`]'s one value: [`Settings::send_from_network`].
+const FROM_NETWORK: &str = "network";
 
 pub const USAGE: &str = "guesthouse-remote-view MACHINE --run-folder DIR --loopback-port PORT \
 [--listen ADDRESS:PORT] [--qemu PID:START] [--idle-seconds N] [--max-clients N] [--name NAME] \
-[--fingerprint HEX] [--hold-clocks PCI]";
+[--fingerprint HEX] [--hold-clocks PCI] [--send-from network]";
 
 /// A process as `/proc` knows it: its pid, and the time it started in the kernel's ticks, so that a
 /// pid given to something else later is not taken for it.
@@ -74,6 +77,10 @@ pub struct Settings {
     /// The NVIDIA card whose memory clock is held up while a viewer streams, by its PCI address.
     /// Left out, nothing is held.
     pub hold_clocks: Option<String>,
+    /// Whether datagrams go to the loopback port from this PC's network address rather than from
+    /// loopback, for QEMU's user network, which refuses the guest's answers to loopback. passt's
+    /// forward takes loopback.
+    pub send_from_network: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -103,13 +110,9 @@ impl Settings {
             .ok_or_else(|| {
                 Failure::new("The machine is not running, so its remote view has nothing to carry.")
             })?;
-        let loopback_port =
-            crate::guest_end::udp_forwarded_port(context, Some(slot), guesthouse_remote_view_core::PORT)
-                .ok_or_else(|| {
-                    Failure::new(
-                        "The machine's QEMU names no way in for its remote view. Restart the machine.",
-                    )
-                })?;
+        let (loopback_port, send_from_network) = forward(context, slot).ok_or_else(|| {
+            Failure::new("The machine's QEMU names no way in for its remote view. Restart the machine.")
+        })?;
         Ok(Self {
             machine: machine.to_owned(),
             run_folder: context.run_folder(Some(slot)),
@@ -121,6 +124,7 @@ impl Settings {
             name: None,
             fingerprint: None,
             hold_clocks: None,
+            send_from_network,
         })
     }
 
@@ -134,6 +138,7 @@ impl Settings {
             max_clients: self.max_clients,
             name: self.name.clone(),
             fingerprint: self.fingerprint.clone(),
+            send_from_network: self.send_from_network,
         }
     }
 
@@ -161,6 +166,9 @@ impl Settings {
         if let Some(card) = &self.hold_clocks {
             words.extend([HOLD_CLOCKS.to_owned(), card.clone()]);
         }
+        if self.send_from_network {
+            words.extend([SEND_FROM.to_owned(), FROM_NETWORK.to_owned()]);
+        }
         words
     }
 
@@ -172,6 +180,7 @@ impl Settings {
         let (mut run_folder, mut loopback_port, mut listen) = (None, None, None);
         let (mut qemu, mut idle_timeout, mut max_clients) = (None, None, None);
         let (mut name, mut fingerprint, mut hold_clocks) = (None, None, None);
+        let mut send_from_network = false;
         while let Some(flag) = words.next() {
             let value = words.next().ok_or_else(|| UsageError(format!("{flag} needs a value")))?;
             let bad = || UsageError(format!("{flag} cannot be {value:?}"));
@@ -185,6 +194,8 @@ impl Settings {
                 NAME => name = Some(value),
                 FINGERPRINT => fingerprint = Some(value),
                 HOLD_CLOCKS => hold_clocks = Some(value),
+                SEND_FROM if value == FROM_NETWORK => send_from_network = true,
+                SEND_FROM => return Err(bad()),
                 _ => return Err(UsageError(format!("unknown argument {flag}"))),
             }
         }
@@ -199,8 +210,20 @@ impl Settings {
             name,
             fingerprint,
             hold_clocks,
+            send_from_network,
         })
     }
+}
+
+/// The loopback port the guest's remoteman port is forwarded from, and whether the relay has to send
+/// to it from the network: passt's forward, which the start noted in the run folder, or else QEMU's
+/// own, as its monitor says.
+fn forward(context: &Context, slot: Slot) -> Option<(u16, bool)> {
+    if let Some(port) = crate::vm_args::passt_remote_view_port(&context.run_folder(Some(slot))) {
+        return Some((port, false));
+    }
+    crate::guest_end::udp_forwarded_port(context, Some(slot), guesthouse_remote_view_core::PORT)
+        .map(|port| (port, true))
 }
 
 fn missing(what: &str) -> UsageError {
@@ -225,6 +248,7 @@ mod tests {
             name: Some("Windows 11".into()),
             fingerprint: Some("ab".repeat(32)),
             hold_clocks: Some("0000:01:00.0".into()),
+            send_from_network: true,
         }
     }
 
@@ -240,6 +264,7 @@ mod tests {
             name: None,
             fingerprint: None,
             hold_clocks: None,
+            send_from_network: false,
             ..full()
         };
         assert_eq!(Settings::parse(bare.arguments()), Ok(bare));
@@ -254,6 +279,7 @@ mod tests {
             ("win11", Some("192.168.1.20:7800".parse().unwrap()), Some(Duration::from_secs(30)), Some(8))
         );
         assert_eq!((lan.name, lan.fingerprint), (Some("Windows 11".into()), Some("ab".repeat(32))));
+        assert!(lan.send_from_network);
     }
 
     #[test]
@@ -269,6 +295,7 @@ mod tests {
             "m --run-folder /x --loopback-port 1 --qemu 12",
             "m --run-folder /x --loopback-port 1 --surprise 1",
             "m --run-folder /x --loopback-port",
+            "m --run-folder /x --loopback-port 1 --send-from loopback",
         ] {
             let error = Settings::parse(words(text)).expect_err(text);
             assert!(error.to_string().contains("usage: guesthouse-remote-view"), "{text}");
@@ -298,6 +325,28 @@ mod tests {
         assert_eq!(settings.run_folder, context.run_folder(Some(slot)));
         assert_eq!(settings.loopback_port, 40123, "the port QEMU picked, as its monitor says");
         assert_eq!(settings.qemu, Some(Watched { pid: 300, started: 300 }));
+        assert!(settings.send_from_network, "QEMU's own network refuses the guest's answers to loopback");
+    }
+
+    #[test]
+    fn a_machine_whose_passt_carries_the_forward_gets_passts_port_and_sends_from_loopback() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let slot = crate::slots::number(2);
+        let qemu = context.paths.qemu.display().to_string();
+        let run_folder = context.run_folder(Some(slot));
+        let pid_file = run_folder.join(crate::vm_args::PID_FILE);
+        crate::processes::stand_in::fake_process(
+            &context,
+            300,
+            &[&qemu, "-pidfile", &pid_file.display().to_string()],
+            &[],
+            "",
+        );
+        std::fs::create_dir_all(&run_folder).unwrap();
+        crate::vm_args::note_passt_remote_view_port(&run_folder, Some(40124)).unwrap();
+        let settings = Settings::for_machine(&context, "win11", slot, None).unwrap();
+        assert_eq!((settings.loopback_port, settings.send_from_network), (40124, false));
     }
 
     #[test]

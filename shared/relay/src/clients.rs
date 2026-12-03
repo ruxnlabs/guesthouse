@@ -110,7 +110,11 @@ pub(crate) fn for_peer(shared: &Arc<Shared>, peer: SocketAddr) -> Option<Arc<Cli
 }
 
 fn start(shared: &Arc<Shared>, peer: SocketAddr) -> io::Result<Arc<Client>> {
-    let upstream = sockets::towards(shared.config.upstream)?;
+    let upstream = if shared.config.send_from_network {
+        sockets::towards_from_network(shared.config.upstream)?
+    } else {
+        sockets::towards(shared.config.upstream)?
+    };
     upstream.set_read_timeout(Some(LOOK_AGAIN))?;
     let now_ms = shared.started.elapsed().as_millis() as u64;
     let client = Arc::new(Client {
@@ -133,6 +137,19 @@ fn start(shared: &Arc<Shared>, peer: SocketAddr) -> io::Result<Arc<Client>> {
     Ok(client)
 }
 
+/// Whether a datagram from `from` on a device's socket is the guest's answer, as the config says to
+/// tell. A socket on the network takes answers only from the upstream's address; QEMU may answer
+/// from another port of it.
+fn answer_allowed(config: &crate::Config, from: SocketAddr) -> bool {
+    if config.only_upstream_answers {
+        from == config.upstream
+    } else if config.send_from_network {
+        from.ip() == config.upstream.ip()
+    } else {
+        true
+    }
+}
+
 /// The thread of one device: answers from the guest's port go back to it. When the device has been
 /// quiet for too long, or the guest has answered it nothing since its place was made, it takes itself
 /// out of the table and ends.
@@ -143,7 +160,7 @@ fn carry_out(shared: &Arc<Shared>, client: &Arc<Client>) {
     let mut buffer = vec![0u8; 65_535];
     loop {
         match client.upstream.recv_from(&mut buffer) {
-            Ok((_, from)) if shared.config.only_upstream_answers && from != shared.config.upstream => {
+            Ok((_, from)) if !answer_allowed(&shared.config, from) => {
                 shared.stats.stranger();
             }
             Ok((length, _)) => match shared.lan.send_to(&buffer[..length], client.peer) {

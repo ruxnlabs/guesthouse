@@ -250,6 +250,7 @@ mod tests {
             name: None,
             fingerprint: None,
             hold_clocks: None,
+            send_from_network: false,
         };
         let mut child = start(&context, slots::first(), &settings).unwrap();
         assert!(child.wait().unwrap().success());

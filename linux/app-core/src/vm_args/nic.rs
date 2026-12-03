@@ -19,6 +19,8 @@ const PASST_DNS: &str = "10.0.3.3";
 /// has no name for it, only its list of passt's own words.
 const NO_MAP_GW: &str = "no-map-gw";
 const QEMU_PASST_WORD: &str = "param";
+/// passt's word for a UDP forward from the host, which QEMU's passt network takes by the same name.
+const PASST_UDP_PORTS: &str = "udp-ports";
 /// passt tells nothing but what goes wrong.
 const PASST_QUIET: &str = "--quiet";
 /// passt's words for sending out through one interface. IPv4 is bound whatever the interface has.
@@ -142,7 +144,14 @@ pub fn picked_udp_port_forward(guest: u16) -> String {
 
 impl VmPlan {
     fn passt_settings(&self) -> Vec<PasstSetting> {
-        passt_settings(self.network.passt_age, self.network.resolver.as_deref())
+        let mut settings = passt_settings(self.network.passt_age, self.network.resolver.as_deref());
+        if let Some(port) = self.remote_view_passt_port {
+            settings.push(PasstSetting::Value(
+                PASST_UDP_PORTS,
+                super::remote_view_forward::passt_udp_ports(port),
+            ));
+        }
+        settings
     }
 
     /// passt's own words, for the jail's launcher to start it with. It's told of its socket there.
@@ -182,7 +191,7 @@ impl VmPlan {
     /// their ports, so a port QEMU picks is never one of those.
     fn private_link(&self) -> String {
         let mut words = Vec::new();
-        if self.remote_view_forward {
+        if self.qemu_carries_remote_view() {
             words.push(picked_udp_port_forward(REMOTEMAN_PORT));
         }
         if self.share.is_some() {

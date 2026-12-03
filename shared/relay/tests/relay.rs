@@ -317,3 +317,21 @@ fn refused_then_found() -> bool {
     assert_eq!(relay.counters().clients_started, 1, "the device kept its socket");
     true
 }
+
+#[test]
+#[cfg_attr(windows, ignore = "binds this PC's network address, which Windows' firewall may ask about")]
+fn sent_from_the_network_the_forward_sees_this_pc_s_address_and_its_answers_come_back() {
+    // QEMU's user network with the host's loopback kept from the guest refuses the guest's answer to
+    // 127.0.0.1, so the guest must see the PC's own address.
+    let (relay, forward) = relay_with(|config| config.send_from_network = true);
+    let device = socket();
+    device.send_to(b"input", relay.local_addr()).unwrap();
+    let (_, source) = receive(&forward);
+    match guesthouse_relay::lan_address() {
+        Some(lan) => assert_eq!(source.ip(), lan),
+        None => assert!(source.ip().is_loopback(), "with no network it stays on loopback"),
+    }
+    // QEMU answers from a port of its own on loopback.
+    socket().send_to(b"video", source).unwrap();
+    assert_eq!(receive(&device).0, b"video");
+}

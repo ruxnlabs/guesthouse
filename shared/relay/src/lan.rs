@@ -26,6 +26,9 @@ pub struct LanSettings {
     pub name: Option<String>,
     /// The guest host's fingerprint. Nothing is announced until it is known.
     pub fingerprint: Option<String>,
+    /// Whether the relay sends to a loopback upstream from this PC's network address:
+    /// [`crate::Config::send_from_network`].
+    pub send_from_network: bool,
 }
 
 impl LanSettings {
@@ -39,6 +42,7 @@ impl LanSettings {
             max_clients: None,
             name: None,
             fingerprint: None,
+            send_from_network: false,
         }
     }
 }
@@ -120,6 +124,7 @@ impl Lan {
         if let Some(most) = self.config.max_clients {
             config.max_clients = most;
         }
+        config.send_from_network = self.config.send_from_network;
         match Relay::start(config) {
             Ok(relay) => {
                 self.relay = Some(relay);

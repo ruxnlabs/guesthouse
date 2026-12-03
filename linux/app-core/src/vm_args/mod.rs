@@ -17,6 +17,7 @@ mod nic;
 mod own_linux;
 mod passt_age;
 mod qemu_jail;
+mod remote_view_forward;
 mod serial;
 mod standalone;
 mod throwaway;
@@ -34,6 +35,7 @@ pub use nic::{
 };
 pub use passt_age::PasstAge;
 pub use qemu_jail::{PASST_FD, PID_FILE, TAP_FD};
+pub use remote_view_forward::{REMOTE_VIEW_PORT_FILE, note_passt_remote_view_port, passt_remote_view_port};
 pub use serial::SERIAL_FD;
 pub use standalone::memory_files_in;
 pub use throwaway::{THROWAWAY_FDS, THROWAWAY_MARK, throwaway_disk};
@@ -163,6 +165,9 @@ pub struct VmPlan {
     /// helper. Every Windows machine has it from its start, so its remote view can be switched on while
     /// it runs; nothing but this PC can reach it. QEMU picks the port, and its monitor says which.
     pub remote_view_forward: bool,
+    /// The loopback port passt forwards the guest's remoteman port from, when passt carries the remote
+    /// view's forward rather than QEMU: for a Windows machine on passt. See `remote_view_forward.rs`.
+    pub remote_view_passt_port: Option<u16>,
     pub cores: u32,
     pub ram: String,
     pub screen: String,
@@ -288,6 +293,9 @@ impl VmPlan {
             files_forward: machine.kind == crate::machine::Kind::Windows,
             app_windows_forward: crate::app_windows::is_on(context, machine),
             remote_view_forward: machine.kind == crate::machine::Kind::Windows,
+            remote_view_passt_port: (machine.kind == crate::machine::Kind::Windows && passt)
+                .then(remote_view_forward::free_loopback_udp_port)
+                .flatten(),
             cores: machine.cores,
             ram: format!("{}G", machine.ram_gib),
             // Its device takes any size, where the VGA only has the firmware's.
