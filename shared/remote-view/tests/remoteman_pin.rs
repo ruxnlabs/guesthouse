@@ -8,15 +8,15 @@ use std::path::{Path, PathBuf};
 
 /// The pin as it was when this test was written, the file's whole text.
 const PINNED: &str = r#"{
-  "version": "0.1.10",
+  "version": "0.1.13",
   "base": "https://files.ruxn.com/p/remoteman/",
   "host_setup": {
-    "file": "remoteman-host-setup-0.1.10.exe",
-    "sha256": "9e163215ed120d237bbbc30940360f273a61684a01ad1e23ca33a9872b3477f4"
+    "file": "remoteman-host-setup-0.1.13.exe",
+    "sha256": "e2e70692ab4288ac3c7fa323e33934b3b3c08782e6a4e871c13d8349fb84f6ed"
   },
   "viewer_zip": {
-    "file": "remoteman-viewer-windows-0.1.10.zip",
-    "sha256": "9db08a962c45850553ad4440ece7f25d3d534d7d8959de6d85d5c6f8ad70c9cf"
+    "file": "remoteman-viewer-windows-0.1.13.zip",
+    "sha256": "facc51470ea48fc1d917ad20f4daa0d078e94fe3e5d3f0e5c7ae4babaa0b0c21"
   }
 }
 "#;
