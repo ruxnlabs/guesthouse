@@ -185,7 +185,7 @@ nonisolated struct PresentLatencyStats {
         guard samplesUs.count < Self.maxSamples,
               let startSec = Self.hostTicksToMediaTimeSeconds(hostTime)
         else { return }
-        let deltaUs = presentedTime >= startSec ? UInt64((presentedTime - startSec) * 1_000_000.0) : 0
+        let deltaUs = presentedTime >= startSec ? UInt64(((presentedTime - startSec) * 1_000_000.0).rounded()) : 0
         samplesUs.append(deltaUs)
     }
 
