@@ -49,6 +49,8 @@ fn leaving_the_window_sends_it_away_later_but_not_in_fullscreen_or_with_the_menu
     assert!(bar.shown(fullscreen), "the very top calls it at once in fullscreen");
     bar.pointer_left(start);
     assert!(!bar.tick(fullscreen, start + LEFT * 2));
+    assert!(bar.shown(fullscreen));
+    assert_eq!(bar.next_tick(), None, "nothing left to wait for, so the loop sleeps");
 }
 
 #[test]

@@ -217,11 +217,15 @@ impl Bar {
         }
         if let Some(left) = self.left_at
             && now.duration_since(left) >= LEFT
-            && !situation.fullscreen
-            && !situation.menu_open
         {
-            self.summoned = false;
-            self.left_at = None;
+            // In fullscreen the bar stays until the pointer is back; the timer is done either way,
+            // or the loop would wake at once forever. While the menu is open the loop doesn't run.
+            if situation.fullscreen {
+                self.left_at = None;
+            } else if !situation.menu_open {
+                self.summoned = false;
+                self.left_at = None;
+            }
         }
         self.shown(situation) != before
     }

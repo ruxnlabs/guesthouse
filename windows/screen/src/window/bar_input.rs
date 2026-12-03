@@ -17,7 +17,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HTCAPTION, MF_CHECKED, MF_STRING, MF_UNCHECKED,
     PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SendMessageW, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_TOPALIGN, TrackPopupMenu, WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    TPM_TOPALIGN, TrackPopupMenu, WM_CAPTURECHANGED, WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
     WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_RBUTTONDOWN, WM_XBUTTONDOWN, WindowFromPoint,
 };
 use windows::core::w;
@@ -58,6 +58,11 @@ pub(super) fn handle(window: HWND, message: u32, lparam: LPARAM) -> Option<LRESU
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
             let (x, y) = client();
             pressed(window, message, x, y)
+        }
+        WM_CAPTURECHANGED => {
+            // Capture taken away with a button pressed (no release will come): let go of it.
+            TOLD.with(|told| told.pressed.set(None));
+            None
         }
         WM_LBUTTONUP => {
             // Ups always go on to the guest too: one whose down it didn't get goes nowhere.
