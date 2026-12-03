@@ -203,6 +203,7 @@ final class Library {
         _ = Core.driverStatus(machine: machine.agentID, running: false)
         startedHere.insert(machine.agentID)
         let rmhost = self.rmhost.path
+        let shareProgram = self.shareHelper.path
         let scale = Self.startScale(for: machine)
         let refreshHz = Self.startRefreshHz
         // What the machine's settings show; a machine whose file names none is told nothing.
@@ -210,7 +211,8 @@ final class Library {
         run {
             await self.agent.start(
                 machine, qemu: plan.qemu, rmhost: rmhost, pvgHost: plan.pvgHost,
-                scale: scale, refreshHz: refreshHz, guestGraphics: guestGraphics)
+                scale: scale, refreshHz: refreshHz, guestGraphics: guestGraphics,
+                shareProgram: shareProgram)
         }
     }
 
@@ -228,6 +230,9 @@ final class Library {
 
     /// The program that shares screens with other devices, if it can be found.
     var rmhost: ToolLocation { ToolLocation.find(.rmhost) }
+
+    /// The WebDAV share helper binary for Windows shared folders, if it can be found.
+    var shareHelper: ToolLocation { ToolLocation.find(.share) }
 
     /// `screen` is the machine whose screen window asks, so a failure shows there.
     func shutDown(_ machine: Machine, fromScreen screen: Machine.ID? = nil) {

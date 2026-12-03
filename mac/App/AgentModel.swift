@@ -105,13 +105,14 @@ final class AgentModel {
     /// machine's way to the GPU, `pvg` or `kosm`; nil tells the guest nothing.
     func start(
         _ machine: Machine, qemu: String, rmhost: String?, pvgHost: String?, scale: Int, refreshHz: Int,
-        guestGraphics: String?
+        guestGraphics: String?, shareProgram: String? = nil
     ) async -> String? {
         var request: [String: Any] = ["op": "start", "machine": machine.agentID, "scale": scale, "refresh_hz": refreshHz]
         if let guestGraphics { request["guest_graphics"] = guestGraphics }
         if !qemu.isEmpty { request["qemu"] = qemu }
         if let rmhost { request["rmhost"] = rmhost }
         if let pvgHost { request["pvg_host"] = pvgHost }
+        if let shareProgram, !shareProgram.isEmpty { request["share_program"] = shareProgram }
         return await ask(request).error
     }
 

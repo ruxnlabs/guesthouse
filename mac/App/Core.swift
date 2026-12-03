@@ -39,6 +39,12 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
     /// A Linux machine's way to the GPU, `pvg` or `kosm`, when its machine.json names one. Without
     /// it the guest is not told and keeps its own, which is `pvg` unless changed in the guest.
     let guestGraphics: String?
+    /// Host folder shared with this machine, if any.
+    let sharedFolder: String?
+    /// Whether the shared folder is read-only to the guest.
+    let sharedFolderReadOnly: Bool
+    /// In-guest WebDAV URL for a Windows machine with a shared folder.
+    let shareAddress: String?
 
     /// The way to the GPU the app shows for a Linux machine: what its file says, else `pvg`.
     var shownGuestGraphics: String { guestGraphics ?? "pvg" }
@@ -54,6 +60,9 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
         case graphics
         case remotePort = "remote_port"
         case guestGraphics = "guest_graphics"
+        case sharedFolder = "shared_folder"
+        case sharedFolderReadOnly = "shared_folder_read_only"
+        case shareAddress = "share_address"
         case agentID = "id"
         case memoryMB = "memory_mb"
     }
@@ -80,6 +89,9 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
         graphics = try container.decode(String.self, forKey: .graphics)
         remotePort = try container.decodeIfPresent(Int.self, forKey: .remotePort)
         guestGraphics = try container.decodeIfPresent(String.self, forKey: .guestGraphics)
+        sharedFolder = try container.decodeIfPresent(String.self, forKey: .sharedFolder)
+        sharedFolderReadOnly = try container.decodeIfPresent(Bool.self, forKey: .sharedFolderReadOnly) ?? false
+        shareAddress = try container.decodeIfPresent(String.self, forKey: .shareAddress)
     }
 }
 

@@ -20,12 +20,15 @@ nonisolated enum Tool: String {
     case pvgHost = "pvg-host"
     /// A QEMU that has the protected graphics device.
     case pvgQemu = "pvg-qemu"
+    /// The stdin/stdout WebDAV server for Windows shared folders.
+    case share
 
     var fileName: String {
         switch self {
         case .qemu, .pvgQemu: "qemu-system-aarch64"
         case .rmhost: "rmhost"
         case .pvgHost: "guesthouse-pvg-host"
+        case .share: "guesthouse-share"
         }
     }
 
@@ -36,6 +39,7 @@ nonisolated enum Tool: String {
         case .rmhost: String(localized: "Guesthouse cannot find rmhost, the program that shares a machine's screen.")
         case .pvgHost: String(localized: "Guesthouse cannot find guesthouse-pvg-host, the protected graphics process.")
         case .pvgQemu: String(localized: "Guesthouse cannot find a QEMU with the protected graphics device.")
+        case .share: String(localized: "Guesthouse cannot find guesthouse-share, the program that shares a folder with a Windows machine.")
         }
     }
 }

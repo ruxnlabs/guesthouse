@@ -85,6 +85,16 @@ extension Library {
         reload()
     }
 
+    /// Sets the machine's shared folder and read-only mode; nil on success, else the refusal.
+    @discardableResult
+    func setSharedFolder(_ machine: Machine, folder: String?, readOnly: Bool) -> String? {
+        if let problem = Core.setSharedFolder(machine: machine.agentID, folder: folder, readOnly: readOnly) {
+            return problem
+        }
+        reload()
+        return nil
+    }
+
     /// Sets a Linux machine's way to the GPU, `pvg` or `kosm`. It takes effect when the machine next starts.
     func setGuestGraphics(_ machine: Machine, to way: String) {
         if let problem = Core.setGuestGraphics(machine: machine.agentID, to: way) {

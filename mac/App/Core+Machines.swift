@@ -93,6 +93,26 @@ nonisolated extension Core {
         return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
     }
 
+    /// Sets the machine's shared folder and read-only mode (nil clears it); nil when it worked,
+    /// else why.
+    static func setSharedFolder(machine id: String, folder: String?, readOnly: Bool) -> String? {
+        guard let text = guesthouse_machine_set_shared_folder(id, folder, readOnly) else {
+            return "The core gave no answer."
+        }
+        defer { guesthouse_string_free(text) }
+        return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
+    }
+
+    /// Checks whether `folder` can be safely shared with a guest; nil when allowed, else why.
+    static func sharedFolderProblem(folder: String) -> String? {
+        guard let text = guesthouse_share_folder_problem(folder) else {
+            return "The core gave no answer."
+        }
+        defer { guesthouse_string_free(text) }
+        let reply = try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8))
+        return reply?.problem ?? reply?.error
+    }
+
     /// Sets the way the Linux machine in folder `id` reaches the GPU, `pvg` or `kosm`, in its
     /// machine.json; nil when it worked, else the reason. The guest follows from its next start.
     static func setGuestGraphics(machine id: String, to way: String) -> String? {
@@ -151,6 +171,7 @@ nonisolated extension Core {
     private struct Reply: Decodable {
         var id: String?
         var problems: [String]?
+        var problem: String?
         var error: String?
     }
 

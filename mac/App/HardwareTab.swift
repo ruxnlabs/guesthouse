@@ -77,6 +77,9 @@ struct HardwareTab: View {
                 sizeSection
                 screenSection
                 if machine.clipboard != nil { clipboardSection }
+                if machine.startable && (machine.kind == "windows" || machine.kind == "linux") {
+                    SharedFolderSection(machine: machine)
+                }
                 if machine.startable { soundSection }
                 graphicsSection
             }
