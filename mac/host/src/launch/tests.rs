@@ -157,6 +157,12 @@ fn expected_like_run_sh() -> Vec<&'static str> {
         "usb-tablet",
         "-device",
         "usb-mouse",
+        "-audiodev",
+        "none,id=silent",
+        "-device",
+        "ich9-intel-hda",
+        "-device",
+        "hda-output,audiodev=silent",
         "-drive",
         "if=none,id=hd,format=raw,file=/m/win/win.img,discard=unmap",
         "-device",
@@ -181,8 +187,8 @@ fn matches_run_sh_argument_by_argument() {
 }
 
 /// A Linux machine's line is the Windows one with the clock in UTC and the scale file after
-/// `-rtc`, and the sound card after the mouse, on either path; both get the user-mode network,
-/// `virtio-net-pci` and the clipboard's port at the end.
+/// `-rtc`, on either path; both get the user-mode network, `virtio-net-pci`, the sound card and
+/// the clipboard's port at the end.
 #[test]
 fn a_linux_machine_gets_a_network_its_scale_and_sound_and_nothing_else_changes() {
     for (graphics, windows) in
@@ -196,16 +202,6 @@ fn a_linux_machine_gets_a_network_its_scale_and_sound_and_nothing_else_changes()
         want[rtc + 1] = "base=utc".into();
         let scale = ["-fw_cfg", "name=opt/com.ruxn.guesthouse/scale,string=1"];
         want.splice(rtc + 2..rtc + 2, scale.map(String::from));
-        let mouse = want.iter().position(|arg| arg == "usb-mouse").unwrap();
-        let more = [
-            "-audiodev",
-            "none,id=silent",
-            "-device",
-            "ich9-intel-hda",
-            "-device",
-            "hda-output,audiodev=silent",
-        ];
-        want.splice(mouse + 1..mouse + 1, more.map(String::from));
         for (index, (got, want)) in got.iter().zip(&want).enumerate() {
             assert_eq!(got, want, "argument {index}");
         }
@@ -247,20 +243,20 @@ fn a_linux_machine_is_told_the_mac_s_keyboard_after_its_scale_and_other_kinds_ar
 }
 
 #[test]
-fn sound_plays_on_the_mac_only_through_a_qemu_that_can_and_only_a_linux_machine_has_it() {
+fn sound_plays_on_the_mac_only_through_a_qemu_that_can_for_both_windows_and_linux() {
     let after = |args: &[String], option: &str| {
         args.iter().position(|arg| arg == option).map(|at| args[at + 1].clone())
     };
-    let silent = qemu_args(&Launch { kind: LINUX.into(), ..guarded() });
-    assert_eq!(after(&silent, "-audiodev").as_deref(), Some("none,id=silent"));
-    assert!(silent.contains(&"hda-output,audiodev=silent".to_string()));
-    let playing = qemu_args(&Launch { kind: LINUX.into(), sound: true, ..guarded() });
-    assert_eq!(after(&playing, "-audiodev").as_deref(), Some("coreaudio,id=sound"));
-    assert!(playing.contains(&"hda-output,audiodev=sound".to_string()));
-    // No input on the card: nothing of the machine's asks for the microphone.
-    assert!(!playing.iter().any(|arg| arg.contains("hda-duplex") || arg.contains("hda-micro")));
-    let windows = qemu_args(&Launch { sound: true, ..guarded() });
-    assert!(!windows.iter().any(|arg| arg == "-audiodev" || arg.contains("hda")));
+    for kind in ["windows", LINUX] {
+        let silent = qemu_args(&Launch { kind: kind.into(), ..guarded() });
+        assert_eq!(after(&silent, "-audiodev").as_deref(), Some("none,id=silent"), "{kind}");
+        assert!(silent.contains(&"hda-output,audiodev=silent".to_string()), "{kind}");
+        let playing = qemu_args(&Launch { kind: kind.into(), sound: true, ..guarded() });
+        assert_eq!(after(&playing, "-audiodev").as_deref(), Some("coreaudio,id=sound"), "{kind}");
+        assert!(playing.contains(&"hda-output,audiodev=sound".to_string()), "{kind}");
+        // No input on the card: nothing of the machine's asks for the microphone.
+        assert!(!playing.iter().any(|arg| arg.contains("hda-duplex") || arg.contains("hda-micro")), "{kind}");
+    }
 }
 
 #[test]

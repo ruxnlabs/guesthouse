@@ -9,11 +9,11 @@
 //! process's command line and `qemu_args` makes QEMU's for either path, by `Launch::graphics`.
 //! Lines of run.sh that are only for debugging (the `-trace` options) are left out.
 //!
-//! A Linux machine (`kind` `linux`) gets four things more: QEMU's user-mode network with a
-//! virtio card, which its packages come over; its clock in UTC, as Linux keeps it; the scale its
-//! desktop should draw at, as a firmware file the guest reads (`SCALE_FILE`); and a sound card
-//! (`SOUND_CARD`). A Windows machine's line is run.sh's, plus the relative mouse that both kinds
-//! have beside the tablet, for games (`RELATIVE_MOUSE`). Both get the clipboard's port last.
+//! A Linux machine (`kind` `linux`) gets three things more: QEMU's user-mode network with a
+//! virtio card, which its packages come over; its clock in UTC, as Linux keeps it; and the scale its
+//! desktop should draw at, as a firmware file the guest reads (`SCALE_FILE`). A Windows machine's
+//! line is run.sh's, plus the relative mouse that both kinds have beside the tablet, for games
+//! (`RELATIVE_MOUSE`). Both get a sound card (`SOUND_CARD`) and the clipboard's port last.
 //! A Linux machine whose `machine.json` asks for it runs its processors in x86's memory
 //! ordering (`Launch::tso`), and is told so (`TSO_FILE`). One whose `machine.json` names its way to
 //! the GPU is told that last (`guest_graphics::FILE`).
@@ -72,7 +72,7 @@ pub fn has_clipboard_port(kind: &str) -> bool {
     kind == LINUX || kind == WINDOWS
 }
 
-/// A Linux machine's sound card and what is plugged into it, as the Linux host gives a machine:
+/// A machine's sound card and what is plugged into it, as the Linux host gives a machine:
 /// Intel's HD Audio with a line out and no input, so nothing ever asks for the Mac's microphone.
 pub const SOUND_CARD: &str = "ich9-intel-hda";
 pub const SOUND_OUTPUT: &str = "hda-output";
@@ -144,7 +144,7 @@ pub struct Launch {
     /// The Mac's keyboard layout for a Linux guest, as XKB names it (`KEYBOARD_FILE`), when it is
     /// known: set when the machine starts. Not passed to other guests.
     pub keyboard: Option<String>,
-    /// Whether the QEMU that runs a Linux machine can play on the Mac (`SOUND_BACKEND`), which
+    /// Whether the QEMU that runs a machine can play on the Mac (`SOUND_BACKEND`), which
     /// the agent asks it when the machine starts. The guest has its sound card either way; with
     /// a QEMU that cannot play, what it plays goes nowhere.
     pub sound: bool,
@@ -279,13 +279,11 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     }
     add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd", "-device", "usb-tablet"]);
     add(&["-device", RELATIVE_MOUSE]);
-    if linux {
-        // The card is there whether or not this QEMU can play, so a machine's devices do not
-        // change with the QEMU it is started by.
-        let (backend, id) = if launch.sound { (SOUND_BACKEND, "sound") } else { ("none", "silent") };
-        add(&["-audiodev", &format!("{backend},id={id}")]);
-        add(&["-device", SOUND_CARD, "-device", &format!("{SOUND_OUTPUT},audiodev={id}")]);
-    }
+    // The card is there whether or not this QEMU can play, so a machine's devices do not
+    // change with the QEMU it is started by.
+    let (backend, id) = if launch.sound { (SOUND_BACKEND, "sound") } else { ("none", "silent") };
+    add(&["-audiodev", &format!("{backend},id={id}")]);
+    add(&["-device", SOUND_CARD, "-device", &format!("{SOUND_OUTPUT},audiodev={id}")]);
     add(&["-drive", &format!("if=none,id=hd,format=raw,file={},discard=unmap", value(&launch.disk))]);
     add(&["-device", "nvme,drive=hd,serial=win0,bootindex=1"]);
     // No ramfb: Windows draws into the PV device's own framebuffer.

@@ -518,11 +518,9 @@ impl Agent {
         if !qemu.is_file() {
             return Err(format!("QEMU is not at {}", qemu.display()));
         }
-        // A Linux machine's sound card plays on the Mac when this QEMU was built to.
+        // A machine's sound card plays on the Mac when this QEMU was built to.
         // The person's switch can turn that off, which gives it the silent backend.
-        let sound = launch.kind == launch::LINUX
-            && launch.sound_on
-            && crate::probe::qemu_has_audio(&qemu, launch::SOUND_BACKEND);
+        let sound = launch.sound_on && crate::probe::qemu_has_audio(&qemu, launch::SOUND_BACKEND);
         // A Linux machine's processors in x86's ordering when it asks and this QEMU knows how;
         // otherwise as any other, and the guest is not told.
         let tso = launch.tso && crate::probe::qemu_has_tso(&qemu);

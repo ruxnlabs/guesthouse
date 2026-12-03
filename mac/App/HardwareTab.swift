@@ -67,7 +67,7 @@ struct HardwareTab: View {
                 sizeSection
                 screenSection
                 if machine.clipboard != nil { clipboardSection }
-                if machine.kind == "linux" && machine.startable { soundSection }
+                if machine.startable { soundSection }
                 graphicsSection
             }
             .formStyle(.grouped)
@@ -194,7 +194,7 @@ struct HardwareTab: View {
         }
     }
 
-    /// Only a Linux machine the app starts has the sound card.
+    /// Only a startable machine has the sound card.
     private var soundSection: some View {
         Section("Sound") {
             Toggle(isOn: Binding(

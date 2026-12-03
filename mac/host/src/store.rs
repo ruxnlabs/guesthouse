@@ -99,7 +99,7 @@ struct Settings {
     /// crosses between the Mac's clipboard and a machine's.
     #[serde(default)]
     clipboard: bool,
-    /// Sound for a Linux machine, on unless the person turned it off, as on the Linux host. Off,
+    /// Sound for a machine, on unless the person turned it off, as on the Linux host. Off,
     /// the guest's sound card plays into nothing.
     #[serde(default = "default_on")]
     sound: bool,
