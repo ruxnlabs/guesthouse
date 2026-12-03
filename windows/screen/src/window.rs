@@ -6,6 +6,7 @@
 
 mod bar_input;
 mod frame;
+mod keys;
 
 use std::cell::{Cell, RefCell};
 
@@ -182,6 +183,7 @@ pub(crate) fn make_window(title: &str, width: u32, height: u32) -> windows::core
             None,
         )?;
         frame::prepare(window);
+        keys::keep_for_the_guest();
         // Started by the service, it comes to the front only as the app allowed when asked.
         let _ = SetForegroundWindow(window);
         Ok(window)
