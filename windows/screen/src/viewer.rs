@@ -82,7 +82,15 @@ pub fn run(
     let mut link = Link::connect(vm)?;
     // A Windows guest's session helper, once the guest is known to be one (its first ring): the
     // keyboard, the pointer and the window's size go there, as only the user's session can use them.
-    let mut helper: Option<Link> = None;
+    // Tried at once: a Windows guest's driver sends its first frame only once Windows draws, which
+    // the helper has it do when a viewer comes. A Linux guest has no helper, and says so quickly.
+    let mut helper = match Link::connect_to(vm, SESSION_PORT, Duration::from_millis(500)) {
+        Ok(connected) => {
+            report("the guest's session helper connected");
+            Some(connected)
+        }
+        Err(_) => None,
+    };
     let xrgb = Format { fourcc: u32::from_le_bytes(*b"XR24"), modifier: 0 };
     let argb = Format { fourcc: u32::from_le_bytes(*b"AR24"), modifier: 0 };
     let refresh = display::refresh_millihertz(window);
@@ -158,7 +166,7 @@ pub fn run(
                         ));
                         view.slots_made(wanted, handles);
                         if helper.is_none() {
-                            match Link::connect_to(vm, SESSION_PORT) {
+                            match Link::connect_to(vm, SESSION_PORT, Duration::from_secs(2)) {
                                 Ok(connected) => {
                                     report("the guest's session helper connected");
                                     helper = Some(connected);

@@ -36,12 +36,12 @@ pub struct Link {
 impl Link {
     /// Connects to the guest's screen and starts reading it.
     pub fn connect(vm: u128) -> Result<Self, String> {
-        Self::connect_to(vm, GUEST_PORT)
+        Self::connect_to(vm, GUEST_PORT, Duration::from_secs(5))
     }
 
     /// Connects to another of the guest's ports, as a Windows guest's session helper's.
-    pub fn connect_to(vm: u128, port: u32) -> Result<Self, String> {
-        let stream = HvStream::connect(vm, port, Duration::from_secs(5))
+    pub fn connect_to(vm: u128, port: u32, patience: Duration) -> Result<Self, String> {
+        let stream = HvStream::connect(vm, port, patience)
             .map_err(|error| format!("connecting to the guest's port {port}: {error}"))?;
         // SAFETY: a new auto-reset event, owned by `Event`.
         let event = unsafe { CreateEventW(None, false, false, None) }.map_err(|error| error.to_string())?;

@@ -213,3 +213,31 @@ fn a_frame_and_a_release_are_the_bytes_the_driver_writes_and_reads() {
         concat!("18000000", "47484757", "0100", "0100", "47484652", "0200", "0400", "01000000", "02000000")
     );
 }
+
+/// The cursor's shape, pixels and place as a Windows guest's display driver writes them, which its
+/// C++ (`HostWire.h`) must match.
+#[test]
+fn the_cursor_is_the_bytes_the_driver_writes() {
+    let hex = |packet: Packet| packet.encode().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let shape = crate::CursorShape { shape: 4, width: 2, height: 1, pitch: 8, hot_x: 1, hot_y: 0, size: 8 };
+    assert_eq!(
+        hex(Packet::Message(Message::CursorShape(shape))),
+        concat!(
+            "2c000000", "47484757", "0100", "0100", "47484652", "0200",
+            "0700", // length 44, CURSOR_SHAPE
+            "04000000", "02000000", "01000000", "08000000", "01000000", "00000000", "08000000",
+        )
+    );
+    assert_eq!(
+        hex(Packet::CursorImage(CursorImage { shape: 4, pixels: vec![1, 2, 3, 4, 5, 6, 7, 8] })),
+        concat!("14000000", "47484757", "0100", "0500", "04000000", "0102030405060708")
+    );
+    let moved = crate::CursorMove { x: -3, y: 20, visible: true, sdr_white_nits: 80 };
+    assert_eq!(
+        hex(Packet::Message(Message::CursorMove(moved))),
+        concat!(
+            "1d000000", "47484757", "0100", "0100", "47484652", "0200", "0800", "fdffffff", "14000000", "01",
+            "50000000"
+        )
+    );
+}

@@ -85,8 +85,19 @@ static void WhatTheHostMayNotSendIsBroken()
 	CHECK(other.Next(handles, got) == Reader::Got::Other);
 }
 
+static void TheCursorIsTheRustBytes()
+{
+	CHECK(Hex(CursorShape(4, 2, 1, 8, 1, 0)) == "2c000000" "47484757" "0100" "0100" "47484652" "0200" "0700"
+	                                             "04000000" "02000000" "01000000" "08000000" "01000000" "00000000" "08000000");
+	const std::uint8_t pixels[] = {1, 2, 3, 4, 5, 6, 7, 8};
+	CHECK(Hex(CursorImage(4, pixels, sizeof pixels)) == "14000000" "47484757" "0100" "0500" "04000000" "0102030405060708");
+	CHECK(Hex(CursorMove(-3, 20, true, 80)) ==
+	      "1d000000" "47484757" "0100" "0100" "47484652" "0200" "0800" "fdffffff" "14000000" "01" "50000000");
+}
+
 int main()
 {
+	TheCursorIsTheRustBytes();
 	SlotsWantedIsTheRustBytes();
 	FrameIsTheRustBytes();
 	ReleaseAndHandlesReadInPieces();

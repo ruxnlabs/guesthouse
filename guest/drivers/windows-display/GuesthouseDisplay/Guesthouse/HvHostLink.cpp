@@ -120,6 +120,15 @@ void HvHostLink::Serve(std::uintptr_t hostNumber)
 		m_Handles.clear();
 		m_HandlesTaken = true;
 		m_Free.clear();
+		// The cursor as it is now: its own thread only says when it changes.
+		if (!m_CursorShape.empty())
+		{
+			SendLocked(m_CursorShape);
+		}
+		if (!m_CursorMove.empty())
+		{
+			SendLocked(m_CursorMove);
+		}
 	}
 	m_Connection++;
 	m_Connected = true;
@@ -180,6 +189,11 @@ void HvHostLink::Serve(std::uintptr_t hostNumber)
 bool HvHostLink::Send(const std::vector<std::uint8_t>& bytes)
 {
 	std::lock_guard<std::mutex> lock(m_Lock);
+	return SendLocked(bytes);
+}
+
+bool HvHostLink::SendLocked(const std::vector<std::uint8_t>& bytes)
+{
 	const SOCKET host = static_cast<SOCKET>(m_Host);
 	if (host == INVALID_SOCKET)
 	{
@@ -251,6 +265,25 @@ void HvHostLink::GiveBackSlot(std::uint32_t generation, std::uint32_t slot)
 bool HvHostLink::SendFrame(const Wire::FrameFields& frame)
 {
 	return Send(Wire::Frame(frame));
+}
+
+void HvHostLink::SendCursorShape(std::uint32_t shape, std::uint32_t width, std::uint32_t height, std::uint32_t pitch,
+                                 std::uint32_t hotX, std::uint32_t hotY, const std::uint8_t* pixels)
+{
+	std::vector<std::uint8_t> bytes = Wire::CursorShape(shape, width, height, pitch, hotX, hotY);
+	const std::vector<std::uint8_t> image = Wire::CursorImage(shape, pixels, static_cast<std::size_t>(pitch) * height);
+	bytes.insert(bytes.end(), image.begin(), image.end());
+	std::lock_guard<std::mutex> lock(m_Lock);
+	m_CursorShape = bytes;
+	SendLocked(bytes);
+}
+
+void HvHostLink::SendCursorMove(std::int32_t x, std::int32_t y, bool visible, std::uint32_t sdrWhiteNits)
+{
+	std::vector<std::uint8_t> bytes = Wire::CursorMove(x, y, visible, sdrWhiteNits);
+	std::lock_guard<std::mutex> lock(m_Lock);
+	m_CursorMove = bytes;
+	SendLocked(bytes);
 }
 
 }

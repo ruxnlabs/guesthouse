@@ -30,9 +30,12 @@ constexpr std::uint16_t WireVersion = 1;
 constexpr std::uint16_t MessageVersion = 2;
 constexpr std::uint16_t KindMessage = 1;
 constexpr std::uint16_t KindHandles = 2;
+constexpr std::uint16_t KindCursorImage = 5;
 constexpr std::uint16_t KindSlotsWanted = 7;
 constexpr std::uint16_t MessageFrame = 3;
 constexpr std::uint16_t MessageRelease = 4;
+constexpr std::uint16_t MessageCursorShape = 7;
+constexpr std::uint16_t MessageCursorMove = 8;
 constexpr std::uint32_t MostPacket = 1u << 20;
 constexpr std::uint32_t MostSlots = 16;
 constexpr std::size_t Header = 8;
@@ -118,6 +121,44 @@ inline std::vector<std::uint8_t> Frame(const FrameFields& frame)
 	body.U8(13); // sRGB
 	body.U8(0);  // identity
 	body.U8(1);  // full range
+	return Packet(KindMessage, body.Bytes());
+}
+
+// The cursor's picture: BGRA with straight alpha, `pitch` bytes a row. Its pixels follow in
+// CursorImage, with the same shape number.
+inline std::vector<std::uint8_t> CursorShape(std::uint32_t shape, std::uint32_t width, std::uint32_t height,
+                                             std::uint32_t pitch, std::uint32_t hotX, std::uint32_t hotY)
+{
+	Writer body;
+	body.Text("GHFR");
+	body.U16(MessageVersion);
+	body.U16(MessageCursorShape);
+	for (std::uint32_t number : {shape, width, height, pitch, hotX, hotY, pitch * height})
+	{
+		body.U32(number);
+	}
+	return Packet(KindMessage, body.Bytes());
+}
+
+inline std::vector<std::uint8_t> CursorImage(std::uint32_t shape, const std::uint8_t* pixels, std::size_t size)
+{
+	Writer body;
+	body.U32(shape);
+	body.Bytes().insert(body.Bytes().end(), pixels, pixels + size);
+	return Packet(KindCursorImage, body.Bytes());
+}
+
+// Where the cursor picture's top left corner is on the screen.
+inline std::vector<std::uint8_t> CursorMove(std::int32_t x, std::int32_t y, bool visible, std::uint32_t sdrWhiteNits)
+{
+	Writer body;
+	body.Text("GHFR");
+	body.U16(MessageVersion);
+	body.U16(MessageCursorMove);
+	body.U32(static_cast<std::uint32_t>(x));
+	body.U32(static_cast<std::uint32_t>(y));
+	body.U8(visible ? 1 : 0);
+	body.U32(sdrWhiteNits);
 	return Packet(KindMessage, body.Bytes());
 }
 

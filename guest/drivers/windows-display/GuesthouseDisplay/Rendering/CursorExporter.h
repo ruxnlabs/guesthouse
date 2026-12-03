@@ -4,6 +4,7 @@
 #include "vdd_cursor_shared.h"
 #include "..\Guesthouse\CursorImage.h"
 #include "..\Guesthouse\CursorLink.h"
+#include "..\Guesthouse\HvHostLink.h"
 #include "..\Guesthouse\KernelEscapeChannel.h"
 
 #include <memory>

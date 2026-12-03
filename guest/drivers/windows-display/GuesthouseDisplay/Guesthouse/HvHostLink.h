@@ -42,6 +42,11 @@ public:
 	// A slot taken but not written after all.
 	void GiveBackSlot(std::uint32_t generation, std::uint32_t slot);
 	bool SendFrame(const Wire::FrameFields& frame);
+	// The hardware cursor, from the cursor's own thread. The last shape and place are kept, so a
+	// viewer that comes later is told at once.
+	void SendCursorShape(std::uint32_t shape, std::uint32_t width, std::uint32_t height, std::uint32_t pitch,
+	                     std::uint32_t hotX, std::uint32_t hotY, const std::uint8_t* pixels);
+	void SendCursorMove(std::int32_t x, std::int32_t y, bool visible, std::uint32_t sdrWhiteNits);
 
 private:
 	HvHostLink();
@@ -49,6 +54,7 @@ private:
 	void Run();
 	void Serve(std::uintptr_t host);
 	bool Send(const std::vector<std::uint8_t>& bytes);
+	bool SendLocked(const std::vector<std::uint8_t>& bytes);
 
 	std::thread m_Thread;
 	std::atomic<bool> m_Stopping{false};
@@ -66,6 +72,8 @@ private:
 	bool m_HandlesTaken = true;
 	std::uint32_t m_FreeGeneration = 0;
 	std::vector<bool> m_Free;
+	std::vector<std::uint8_t> m_CursorShape;
+	std::vector<std::uint8_t> m_CursorMove;
 };
 
 }
