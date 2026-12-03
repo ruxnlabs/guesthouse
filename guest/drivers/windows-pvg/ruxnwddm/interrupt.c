@@ -26,6 +26,14 @@ BOOLEAN ruxnwddm_interrupt(RUXNWDDM_ADAPTER *a, ULONG message)
 		}
 		return TRUE;
 	}
+	if (message == RUXNWDDM_MSG_KOSM) {
+		InterlockedIncrement64(&counts->other);
+		if (a->kosm) {
+			kosm_irq(a->kosm);
+			a->dxgk.DxgkCbQueueDpc(a->dxgk.DeviceHandle);
+		}
+		return TRUE;
+	}
 	if (!a->regs)
 		return TRUE;
 
@@ -61,6 +69,8 @@ void ruxnwddm_dpc(RUXNWDDM_ADAPTER *a)
 	ruxnwddm_children_dpc(a);
 	if (a->pvg)
 		pvg_dpc(a->pvg);
+	if (a->kosm)
+		kosm_dpc(a->kosm);
 	if (a->full) {
 		if (InterlockedExchange(&a->flip.immediate_pending, 0))
 			KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);

@@ -49,15 +49,15 @@ void ruxnwddm_record_ulong64(PCWSTR name, ULONG64 value)
 				      &value, sizeof(value));
 }
 
-// Reads a number under Parameters; 0 if it is missing.
-ULONG ruxnwddm_record_read(PCWSTR name)
+// Reads a number under Parameters; `fallback` if it is missing or fails.
+ULONG ruxnwddm_record_read_default(PCWSTR name, ULONG fallback)
 {
 	RTL_QUERY_REGISTRY_TABLE query[2];
-	ULONG value = 0;
-	ULONG none = 0;
+	ULONG value = fallback;
+	ULONG none = fallback;
 
 	if (!parameters.Buffer)
-		return 0;
+		return fallback;
 	RtlZeroMemory(query, sizeof(query));
 	query[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
 	query[0].Name = (PWSTR)name;
@@ -67,8 +67,13 @@ ULONG ruxnwddm_record_read(PCWSTR name)
 	query[0].DefaultLength = sizeof(none);
 	if (!NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, parameters.Buffer, query,
 					       NULL, NULL)))
-		return 0;
+		return fallback;
 	return value;
+}
+
+ULONG ruxnwddm_record_read(PCWSTR name)
+{
+	return ruxnwddm_record_read_default(name, 0);
 }
 
 // Adds one to a counter kept across starts and boots and returns it. A

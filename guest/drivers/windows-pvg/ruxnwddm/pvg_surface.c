@@ -406,6 +406,40 @@ NTSTATUS pvg_surface_import(RUXNWDDM_CLIENT *client, ULONG64 token, struct pvg_s
 	return STATUS_SUCCESS;
 }
 
+// Kernel hold on an exported surface token without requiring a PVG client or
+// rejecting the token's own maker process (used by Kosmodrom SURFACE regions).
+NTSTATUS pvg_surface_hold_token(RUXNWDDM_PVG *pvg, ULONG64 token, struct pvg_surface **out)
+{
+	struct pvg_mapper *mapper = pvg ? pvg->mapper : NULL;
+	struct pvg_surface *found = NULL;
+	PLIST_ENTRY link;
+
+	*out = NULL;
+	if (!token || !mapper)
+		return STATUS_INVALID_PARAMETER;
+	ruxnwddm_lock(&mapper->lock);
+	for (link = mapper->exported.Flink; link != &mapper->exported; link = link->Flink) {
+		struct pvg_surface *surface = CONTAINING_RECORD(link, struct pvg_surface,
+								    exported);
+
+		if (surface->token == token) {
+			found = surface;
+			break;
+		}
+	}
+	if (!found) {
+		ruxnwddm_unlock(&mapper->lock);
+		InterlockedIncrement64(&pvg->screen.imports_refused);
+		return STATUS_NOT_FOUND;
+	}
+	found->holders++;
+	ruxnwddm_unlock(&mapper->lock);
+	InterlockedIncrement64(&pvg->screen.imports);
+	InterlockedIncrement64(&pvg->screen.holders_now);
+	*out = found;
+	return STATUS_SUCCESS;
+}
+
 // The handle lets its hold on the surface go. If it is the maker, the
 // mapping into its process is undone, which must happen in that process.
 // When the last holder lets go, the token stops working, the mapping id is
@@ -413,11 +447,11 @@ NTSTATUS pvg_surface_import(RUXNWDDM_CLIENT *client, ULONG64 token, struct pvg_s
 // held list; one the device would not unmap for another reason, or that a
 // lost task's object still names, or whose user mapping could not be
 // undone, keeps its memory for good.
-void pvg_surface_release(RUXNWDDM_CLIENT *client, struct pvg_surface *surface)
+static void surface_release_common(RUXNWDDM_PVG *pvg, RUXNWDDM_CLIENT *client,
+				   struct pvg_surface *surface)
 {
-	RUXNWDDM_PVG *pvg = client->pvg;
 	struct pvg_mapper *mapper = pvg->mapper;
-	BOOLEAN maker = surface->maker == client, keep;
+	BOOLEAN maker = client != NULL && surface->maker == client, keep;
 	NTSTATUS status;
 
 	if (maker && surface->user) {
@@ -481,6 +515,26 @@ void pvg_surface_release(RUXNWDDM_CLIENT *client, struct pvg_surface *surface)
 	}
 	ruxnwddm_unlock(&mapper->lock);
 	surface_free(pvg, surface);
+}
+
+void pvg_surface_release(RUXNWDDM_CLIENT *client, struct pvg_surface *surface)
+{
+	surface_release_common(client->pvg, client, surface);
+}
+
+void pvg_surface_hold(RUXNWDDM_PVG *pvg, struct pvg_surface *surface)
+{
+	struct pvg_mapper *mapper = pvg->mapper;
+
+	ruxnwddm_lock(&mapper->lock);
+	surface->holders++;
+	InterlockedIncrement64(&pvg->screen.holders_now);
+	ruxnwddm_unlock(&mapper->lock);
+}
+
+void pvg_surface_drop(RUXNWDDM_PVG *pvg, struct pvg_surface *surface)
+{
+	surface_release_common(pvg, NULL, surface);
 }
 
 // Frees the surfaces that were given up while on show and no longer are.

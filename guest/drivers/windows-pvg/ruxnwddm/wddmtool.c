@@ -649,7 +649,172 @@ static int run(void)
 		return klog(words[1], FALSE);
 	if (n == 2 && same(words[0], L"klogfollow"))
 		return klog(words[1], TRUE);
-	put_str("usage: wddmtool adapters | info | ring N | pvg | allocs | klog FILE | klogfollow FILE\r\n");
+	if (n >= 1 && n <= 2 && same(words[0], L"kosm")) {
+		if (n == 1) {
+			struct ruxnwddm_escape_kosm_info ki;
+
+			zero(&ki, sizeof(ki));
+			header(&ki.header, RUXNWDDM_ESCAPE_KOSM_INFO);
+			if (escape(&ki, sizeof(ki)) != 0)
+				return 1;
+			put_line("kosm_ready", ki.ready);
+			put_line("helper_gone", ki.helper_gone);
+			put_line_hex("helper_version", ki.helper_version);
+			put_line("helper_epoch", ki.helper_epoch);
+			put_line_hex("bar4_length", ki.bar4_length);
+			put_line("interrupt_messages", ki.interrupt_messages);
+			put_line("pool_bytes", ki.pool_bytes);
+			put_line("pool_used_bytes", ki.pool_used_bytes);
+			put_line("contexts_open", ki.contexts_open);
+			put_line("kring_head", ki.kring_head);
+			put_line("kring_tail", ki.kring_tail);
+			put_line("irqs", ki.irqs);
+			put_line("woken", ki.woken);
+			put_line("waits", ki.waits);
+			put_line("slept", ki.slept);
+			put_line("timeouts", ki.timeouts);
+			put_line("doorbells", ki.doorbells);
+			put_line("regions", ki.regions);
+			put_line("region_bytes", ki.region_bytes);
+			put_line("region_fails", ki.region_fails);
+			put_line("kring_records", ki.kring_records);
+			put_line("kring_room_waits", ki.kring_room_waits);
+			put_line("event_binds", ki.event_binds);
+			put_line("event_signalled", ki.event_signalled);
+			return 0;
+		}
+		if (same(words[1], L"test")) {
+			ULONG count = enum_adapters(), i;
+			D3DKMT_HANDLE adapter = 0, device = 0;
+
+			for (i = 0; i < count; i++) {
+				struct ruxnwddm_escape_kosm_info ki;
+				D3DKMT_ESCAPE esc;
+
+				if (adapters[i].NumOfSources == 0)
+					continue;
+				zero(&ki, sizeof(ki));
+				header(&ki.header, RUXNWDDM_ESCAPE_KOSM_INFO);
+				zero(&esc, sizeof(esc));
+				esc.hAdapter = adapters[i].hAdapter;
+				esc.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+				esc.pPrivateDriverData = &ki;
+				esc.PrivateDriverDataSize = sizeof(ki);
+				if (D3DKMTEscape(&esc) >= 0 && ki.header.magic == RUXNWDDM_ESCAPE_MAGIC) {
+					adapter = adapters[i].hAdapter;
+					break;
+				}
+			}
+			if (!adapter) {
+				close_adapters(count);
+				put_str("no adapter of ours\r\n");
+				return 1;
+			}
+			{
+				D3DKMT_CREATEDEVICE cd;
+				struct ruxnwddm_escape_kosm_open op;
+				struct ruxnwddm_escape_kosm_region rg;
+				struct ruxnwddm_escape_kosm_wait wt;
+				struct ruxnwddm_escape_kosm_region_free rf;
+				struct ruxnwddm_escape_kosm_close cl;
+				D3DKMT_ESCAPE esc;
+				ULONG64 prev_vseq;
+				unsigned int regions_off;
+				const volatile struct {
+					ULONG64 gpu_base;
+					ULONG64 size;
+					unsigned int serial;
+					unsigned int status;
+					ULONG64 pad;
+				} *rslot;
+				int test_rc = 0;
+
+				zero(&cd, sizeof(cd));
+				cd.hAdapter = adapter;
+				if (D3DKMTCreateDevice(&cd) < 0) {
+					close_adapters(count);
+					put_str("CreateDevice failed\r\n");
+					return 1;
+				}
+				device = cd.hDevice;
+				zero(&op, sizeof(op));
+				header(&op.header, RUXNWDDM_ESCAPE_KOSM_OPEN);
+				op.version = (1u << 16) | 3u;
+				zero(&esc, sizeof(esc));
+				esc.hAdapter = adapter;
+				esc.hDevice = device;
+				esc.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+				esc.pPrivateDriverData = &op;
+				esc.PrivateDriverDataSize = sizeof(op);
+				if (D3DKMTEscape(&esc) < 0 || op.header.status != 0) {
+					put_line_hex("kosm_open_status", op.header.status);
+					D3DKMTDestroyDevice(&(D3DKMT_DESTROYDEVICE){ device });
+					close_adapters(count);
+					// STATUS_DEVICE_DOES_NOT_EXIST when BAR 4 Kosmodrom is absent.
+					return op.header.status == 0xC00000C0u ? 0 : 1;
+				}
+				put_line("ctx_index", op.ctx_index);
+				put_line_hex("device_magic", *(volatile unsigned int *)(ULONG_PTR)op.device_va);
+				put_line_hex("doorbell_va", op.doorbell_va);
+				prev_vseq = *(const volatile ULONG64 *)((const char *)(ULONG_PTR)op.block_va + 520);
+				zero(&rg, sizeof(rg));
+				header(&rg.header, RUXNWDDM_ESCAPE_KOSM_REGION);
+				rg.size = 65536;
+				rg.kind = 1; // KOSM_REGION_GUEST
+				esc.pPrivateDriverData = &rg;
+				esc.PrivateDriverDataSize = sizeof(rg);
+				if (D3DKMTEscape(&esc) < 0 || rg.header.status != 0) {
+					put_line_hex("kosm_region_status", rg.header.status);
+					zero(&cl, sizeof(cl));
+					header(&cl.header, RUXNWDDM_ESCAPE_KOSM_CLOSE);
+					esc.pPrivateDriverData = &cl;
+					esc.PrivateDriverDataSize = sizeof(cl);
+					D3DKMTEscape(&esc);
+					D3DKMTDestroyDevice(&(D3DKMT_DESTROYDEVICE){ device });
+					close_adapters(count);
+					return 1;
+				}
+				*(volatile unsigned int *)(ULONG_PTR)rg.user_va = 0x12345678u;
+				put_line("region_id", rg.region);
+				zero(&wt, sizeof(wt));
+				header(&wt.header, RUXNWDDM_ESCAPE_KOSM_WAIT);
+				wt.what = 8u; // KOSM_WAIT_VALUE (1u << 3)
+				wt.index = 0;
+				wt.value = prev_vseq;
+				wt.timeout_ns = 5000000000LL;
+				esc.pPrivateDriverData = &wt;
+				esc.PrivateDriverDataSize = sizeof(wt);
+				if (D3DKMTEscape(&esc) < 0)
+					wt.header.status = 0xFFFFFFFFu;
+				put_line_hex("wait_status", wt.header.status);
+				regions_off = ((const volatile unsigned int *)(ULONG_PTR)op.block_va)[12];
+				rslot = (const volatile void *)((const char *)(ULONG_PTR)op.block_va +
+								regions_off + (SIZE_T)rg.region * 32u);
+				put_line("region_serial", rslot->serial);
+				put_line_hex("region_status", rslot->status);
+				put_line_hex("region_gpu_base", rslot->gpu_base);
+				if (wt.header.status != 0 || rslot->serial != rg.serial ||
+				    rslot->status != 0 || rslot->gpu_base == 0)
+					test_rc = 1;
+				zero(&rf, sizeof(rf));
+				header(&rf.header, RUXNWDDM_ESCAPE_KOSM_REGION_FREE);
+				rf.region = rg.region;
+				rf.serial = rg.serial;
+				esc.pPrivateDriverData = &rf;
+				esc.PrivateDriverDataSize = sizeof(rf);
+				D3DKMTEscape(&esc);
+				zero(&cl, sizeof(cl));
+				header(&cl.header, RUXNWDDM_ESCAPE_KOSM_CLOSE);
+				esc.pPrivateDriverData = &cl;
+				esc.PrivateDriverDataSize = sizeof(cl);
+				D3DKMTEscape(&esc);
+				D3DKMTDestroyDevice(&(D3DKMT_DESTROYDEVICE){ device });
+				close_adapters(count);
+				return test_rc;
+			}
+		}
+	}
+	put_str("usage: wddmtool adapters | info | ring N | pvg | allocs | klog FILE | klogfollow FILE | kosm [test]\r\n");
 	return 2;
 }
 

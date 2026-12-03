@@ -59,6 +59,9 @@ static void find_resources(RUXNWDDM_ADAPTER *a)
 			} else if (memory_seen == 1) {
 				a->mapper_phys = d->u.Memory.Start;
 				a->mapper_length = d->u.Memory.Length;
+			} else if (memory_seen == 2) {
+				a->kosm_phys = d->u.Memory.Start;
+				a->kosm_length = d->u.Memory.Length;
 			}
 			memory_seen++;
 			break;
@@ -76,6 +79,8 @@ static void find_resources(RUXNWDDM_ADAPTER *a)
 	ruxnwddm_record_ulong(L"Bar0Length", a->regs_length);
 	ruxnwddm_record_ulong64(L"Bar2Address", (ULONG64)a->mapper_phys.QuadPart);
 	ruxnwddm_record_ulong(L"Bar2Length", a->mapper_length);
+	ruxnwddm_record_ulong64(L"Bar4Address", (ULONG64)a->kosm_phys.QuadPart);
+	ruxnwddm_record_ulong(L"Bar4Length", a->kosm_length);
 }
 
 // Reads the bank pvgfb wrote: reads only, the same ones ruxnpvg's display
@@ -169,6 +174,7 @@ NTSTATUS ruxnwddm_start(RUXNWDDM_ADAPTER *a, DXGK_START_INFO *start_info,
 			status = pvg_start(a->pvg);
 		if (!NT_SUCCESS(status))
 			goto fail;
+		(void)kosm_start(a);
 	}
 
 	*views = RUXNWDDM_SOURCES;
@@ -189,6 +195,7 @@ NTSTATUS ruxnwddm_stop(RUXNWDDM_ADAPTER *a)
 	InterlockedExchange(&a->hotplug_connected, 0);
 	if (a->full) {
 		ruxnwddm_flip_stop(a);
+		kosm_stop(a);
 		// The screen and the tasks go while the ring still runs.
 		pvg_power_down(a->pvg);
 	}
@@ -233,11 +240,13 @@ NTSTATUS ruxnwddm_set_power(RUXNWDDM_ADAPTER *a, ULONG uid, DEVICE_POWER_STATE s
 		// runs; then the ring goes off before the device sleeps.
 		if (a->full) {
 			ruxnwddm_flip_power(a, FALSE);
+			kosm_stop(a);
 			pvg_power_down(a->pvg);
 		}
 		ruxnwddm_ring_stop(a);
 	} else if (a->full && a->started) {
 		pvg_power_up(a->pvg);
+		(void)kosm_start(a);
 		ruxnwddm_flip_power(a, TRUE);
 	}
 	a->adapter_power = state;

@@ -402,9 +402,12 @@ NTSTATUS pvg_surface_create(RUXNWDDM_CLIENT *client, ULONG width, ULONG height,
 NTSTATUS pvg_surface_export(RUXNWDDM_CLIENT *client, struct pvg_surface *surface,
 			    ULONG64 *token);
 NTSTATUS pvg_surface_import(RUXNWDDM_CLIENT *client, ULONG64 token, struct pvg_surface **out);
+NTSTATUS pvg_surface_hold_token(RUXNWDDM_PVG *pvg, ULONG64 token, struct pvg_surface **out);
 NTSTATUS pvg_surface_map_user(struct pvg_surface *surface);
 NTSTATUS pvg_surface_map(RUXNWDDM_PVG *pvg, struct pvg_surface *surface);
 void pvg_surface_release(RUXNWDDM_CLIENT *client, struct pvg_surface *surface);
+void pvg_surface_hold(RUXNWDDM_PVG *pvg, struct pvg_surface *surface);
+void pvg_surface_drop(RUXNWDDM_PVG *pvg, struct pvg_surface *surface);
 void pvg_surface_reap(RUXNWDDM_PVG *pvg);
 void pvg_surfaces_unmap_all(RUXNWDDM_PVG *pvg);
 void pvg_surface_forget(RUXNWDDM_PVG *pvg, struct pvg_surface *surface);
@@ -423,5 +426,13 @@ void pvg_display_power_down(RUXNWDDM_PVG *pvg);
 void pvg_display_irq(RUXNWDDM_PVG *pvg, ULONG events);
 void pvg_display_dpc(RUXNWDDM_PVG *pvg);
 void pvg_display_info(RUXNWDDM_PVG *pvg, struct ruxnpvg_display_info *info);
+
+// pvg_kosm.c / pvg_kosm_ctx.c
+NTSTATUS kosm_start(RUXNWDDM_ADAPTER *a);
+void kosm_stop(RUXNWDDM_ADAPTER *a);
+void kosm_irq(struct _RUXNWDDM_KOSM *kosm);
+void kosm_dpc(struct _RUXNWDDM_KOSM *kosm);
+NTSTATUS kosm_escape(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, void *data, UINT size);
+void kosm_device_close(RUXNWDDM_DEVICE *dev);
 
 #endif

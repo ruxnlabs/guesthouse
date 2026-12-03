@@ -21,7 +21,7 @@
 #include "ruxnwddm_escape.h"
 #include "full.h"
 
-#define RUXNWDDM_DRIVER_VERSION		0x0003006du	// 0.3.109
+#define RUXNWDDM_DRIVER_VERSION		0x0003006eu	// 0.3.110
 
 // The device's PCI ids. The driver checks them before it maps anything.
 #define RUXNWDDM_VENDOR_ID		0x106B
@@ -90,10 +90,11 @@ static __forceinline ULONG ruxnwddm_clamp_refresh(ULONG hz)
 	return hz > RUXNWDDM_MAX_REFRESH_HZ ? RUXNWDDM_MAX_REFRESH_HZ : hz;
 }
 
-// The device asks for two MSI messages: 0 for the graphics device, 1 for
-// the mapper.
+// The device asks for four MSI messages when BAR 4 is present: 0 for the
+// graphics device, 1 for the mapper, 2 for Kosmodrom.
 #define RUXNWDDM_MSG_GRAPHICS		0
 #define RUXNWDDM_MSG_MAPPER		1
+#define RUXNWDDM_MSG_KOSM		2
 
 // A block of device memory: zeroed, contiguous, aligned to 16 KiB.
 typedef struct _RUXNWDDM_PAGES {
@@ -279,12 +280,14 @@ struct _RUXNWDDM_ADAPTER {
 	DXGK_DEVICE_INFO device_info;
 	BOOLEAN started;
 
-	// BAR 0 and BAR 2 as assigned. BAR 2 is found, not mapped, for now.
+	// BAR 0, BAR 2, and optional BAR 4 (Kosmodrom) as assigned.
 	PHYSICAL_ADDRESS regs_phys;
 	ULONG regs_length;
 	volatile ULONG *regs;
 	PHYSICAL_ADDRESS mapper_phys;
 	ULONG mapper_length;
+	PHYSICAL_ADDRESS kosm_phys;
+	ULONG kosm_length;
 	ULONG interrupt_messages;
 
 	// The early framebuffer's bank as read at start.
@@ -318,6 +321,7 @@ struct _RUXNWDDM_ADAPTER {
 	// The tasks, surfaces, mapper and display of ruxnpvg (pvg.h), for the
 	// full driver; allocated at add-device.
 	struct _RUXNWDDM_PVG *pvg;
+	struct _RUXNWDDM_KOSM *kosm;
 
 	// The full driver's parts; unused by the display-only one.
 	RUXNWDDM_FENCE fence;
@@ -433,6 +437,7 @@ void ruxnwddm_record_ulong(PCWSTR name, ULONG value);
 void ruxnwddm_record_ulong64(PCWSTR name, ULONG64 value);
 ULONG ruxnwddm_record_count(PCWSTR name);
 ULONG ruxnwddm_record_read(PCWSTR name);
+ULONG ruxnwddm_record_read_default(PCWSTR name, ULONG fallback);
 NTSTATUS ruxnwddm_note(PCWSTR name, NTSTATUS status);
 NTSTATUS ruxnwddm_record_init(PUNICODE_STRING registry_path);
 void ruxnwddm_record_free(void);

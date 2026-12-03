@@ -14,6 +14,8 @@
 typedef struct _RUXNWDDM_ADAPTER RUXNWDDM_ADAPTER;
 typedef struct _RUXNWDDM_DEVICE RUXNWDDM_DEVICE;
 struct _RUXNWDDM_CLIENT;
+struct _RUXNWDDM_KOSM;
+struct _RUXNWDDM_KOSM_CTX;
 struct pvg_surface;
 
 // An allocation as created, or as one device opened it.
@@ -36,6 +38,7 @@ struct _RUXNWDDM_DEVICE {
 	HANDLE runtime_handle;
 	// Its task's client, made at its first task escape (pvg_client.c).
 	struct _RUXNWDDM_CLIENT *volatile client;
+	struct _RUXNWDDM_KOSM_CTX *volatile kosm_ctx;
 };
 
 typedef struct _RUXNWDDM_CONTEXT {
