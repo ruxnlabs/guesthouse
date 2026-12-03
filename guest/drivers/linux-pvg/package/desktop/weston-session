@@ -6,6 +6,9 @@
 set -a
 . /run/guesthouse/session.env
 [ -f /etc/guesthouse/mesa.env ] && . /etc/guesthouse/mesa.env
+# FEX's ordering as fex-ordering set it at boot; weston is not started by the
+# user manager, which reads it from there for the other desktops.
+[ -f /run/environment.d/60-guesthouse-tso.conf ] && . /run/environment.d/60-guesthouse-tso.conf
 set +a
 export LANG=${LANG:-C.UTF-8}
 export GSK_RENDERER=cairo QT_QUICK_BACKEND=software
