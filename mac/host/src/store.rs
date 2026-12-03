@@ -139,6 +139,9 @@ struct Settings {
     /// Extra virtual NVMe disks attached to this machine.
     #[serde(default)]
     extra_disks: Vec<crate::extra_disks::ExtraDisk>,
+    /// Networking mode, port forwards, and optional custom MAC.
+    #[serde(default)]
+    network: crate::network::NetworkSettings,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -195,6 +198,8 @@ pub struct Machine {
     pub disk_folder: Option<String>,
     /// Extra virtual NVMe disks attached to this machine (paths resolved).
     pub extra_disks: Vec<crate::extra_disks::ExtraDisk>,
+    /// Networking mode, port forwards, and optional custom MAC.
+    pub network: crate::network::NetworkSettings,
     #[serde(skip)]
     pub launch: Option<Launch>,
 }
@@ -305,6 +310,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         auto_snapshot: settings.auto_snapshot,
         disk_folder,
         extra_disks,
+        network: settings.network,
         launch,
     })
 }
@@ -495,6 +501,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
             .iter()
             .map(|d| crate::launch::ExtraDiskLaunch { path: resolve(folder, &d.path), read_only: d.read_only })
             .collect(),
+        network: settings.network.clone(),
         run_dir,
     })
 }

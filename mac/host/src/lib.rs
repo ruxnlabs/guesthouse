@@ -28,6 +28,7 @@ pub mod lab;
 pub mod launch;
 pub mod link;
 pub mod machines_ffi;
+pub mod network;
 pub mod probe;
 pub mod process;
 pub mod protocol;

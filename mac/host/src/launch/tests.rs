@@ -32,6 +32,7 @@ fn launch() -> Launch {
         host_control: "/s/Run/win/control.sock".into(),
         shared_folder: None,
         extra_disks: vec![],
+        network: Default::default(),
     }
 }
 
@@ -589,4 +590,43 @@ fn extra_disks_append_nvme_drives_after_existing_devices() {
             "nvme,drive=extra2,serial=extra2",
         ]
     );
+}
+
+#[test]
+fn network_modes_forwards_and_custom_mac_build_expected_args() {
+    use crate::network::{NetworkMode, NetworkSettings, PortForward, Protocol};
+
+    let mut nat = guarded();
+    nat.network = NetworkSettings {
+        mode: NetworkMode::Nat,
+        mac: Some("52:54:00:ab:cd:ef".into()),
+        forwards: vec![
+            PortForward { protocol: Protocol::Tcp, host: 2222, guest: 22 },
+            PortForward { protocol: Protocol::Udp, host: 5000, guest: 5001 },
+        ],
+        bridge_interface: None,
+    };
+    let args = qemu_args(&nat);
+    let netdev = args.windows(2).find(|p| p[0] == "-netdev").unwrap()[1].clone();
+    assert!(netdev.contains("host-loopback=off"), "{netdev}");
+    assert!(netdev.contains("hostfwd=tcp:127.0.0.1:2222-:22"), "{netdev}");
+    assert!(netdev.contains("hostfwd=udp:127.0.0.1:5000-:5001"), "{netdev}");
+    assert!(args.contains(&"virtio-net-pci,netdev=net,romfile=,mac=52:54:00:ab:cd:ef".to_string()));
+
+    let mut bridged = guarded();
+    bridged.network = NetworkSettings {
+        mode: NetworkMode::Bridged,
+        mac: Some("52:54:00:11:22:33".into()),
+        forwards: vec![],
+        bridge_interface: Some("en0".into()),
+    };
+    let b_args = qemu_args(&bridged);
+    assert!(b_args.contains(&"vmnet-bridged,id=net,ifname=en0".to_string()));
+    assert!(b_args.contains(&"virtio-net-pci,netdev=net,romfile=,mac=52:54:00:11:22:33".to_string()));
+
+    let mut offline = guarded();
+    offline.network = NetworkSettings { mode: NetworkMode::None, ..Default::default() };
+    let o_args = qemu_args(&offline);
+    assert!(!o_args.contains(&"-netdev".to_string()));
+    assert!(!o_args.iter().any(|a| a.contains("virtio-net-pci")));
 }

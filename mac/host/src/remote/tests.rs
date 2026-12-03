@@ -33,6 +33,7 @@ fn launch() -> Launch {
         host_control: "/s/Run/w/control.sock".into(),
         shared_folder: None,
         extra_disks: vec![],
+        network: Default::default(),
     }
 }
 

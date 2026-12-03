@@ -224,6 +224,8 @@ pub struct Launch {
     pub shared_folder: Option<SharedFolder>,
     /// Extra virtual NVMe disks attached after the main system disk.
     pub extra_disks: Vec<ExtraDiskLaunch>,
+    /// Networking mode, port forwards, and optional custom MAC.
+    pub network: crate::network::NetworkSettings,
 }
 
 /// Why a socket cannot live at one of `sockets`, if one is too long for a socket address.
@@ -255,11 +257,29 @@ impl Launch {
                 return Some(format!("the shared folder {} is not there", share.path.display()));
             }
             if let ShareWay::WebDav { program, key } = &share.way {
+                if self.network.mode != crate::network::NetworkMode::Nat {
+                    return Some("Windows shared folders require NAT networking.".into());
+                }
                 if !program.is_file() {
                     return Some(format!("the share helper {} is not there", program.display()));
                 }
                 if !crate::share::is_valid_key(key) {
                     return Some("the shared folder key is not valid".into());
+                }
+            }
+        }
+        if let Some(mac) = self.network.mac.as_deref().filter(|s| !s.is_empty())
+            && let Some(problem) = crate::network::mac_problem(mac)
+        {
+            return Some(problem);
+        }
+        if self.network.mode == crate::network::NetworkMode::Bridged {
+            match self.network.bridge_interface.as_deref().filter(|s| !s.is_empty()) {
+                None => return Some("bridged networking needs a host interface".into()),
+                Some(iface) => {
+                    if let Some(problem) = crate::network::interface_name_problem(iface) {
+                        return Some(problem);
+                    }
                 }
             }
         }
@@ -312,17 +332,36 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     add(&["-qmp", &format!("unix:{},server,nowait", value(&launch.control_socket))]);
     // QEMU takes all after `file:` as the path, commas too.
     add(&["-serial", &format!("file:{}", path(&launch.run_dir.join("serial.log")))]);
-    // Every guest gets QEMU's user-mode NAT on virtio-net-pci (host loopback blocked).
-    // Linux has an inbox virtio-net driver; Windows installs WHQL-signed NetKVM at first logon,
-    // which also keeps Windows 11 OOBE offline so unattended local-account setup stays fast.
+    // Networking: user-mode NAT with host loopback disabled by default, vmnet bridged, or disabled.
     let linux = launch.kind == LINUX;
-    let mut net = NETWORK.to_string();
-    if let Some(SharedFolder { way: ShareWay::WebDav { program, .. }, .. }) = &launch.shared_folder {
-        let quoted = guesthouse_basics::text::shell_quote(&program.to_string_lossy());
-        net +=
-            &format!(",guestfwd=tcp:{}:80-cmd:{}", guesthouse_share_core::SHARE_ADDRESS, qemu_value(&quoted));
+    let mut nic_device = NETWORK_DEVICE.to_string();
+    if let Some(mac) = launch.network.mac.as_deref().filter(|s| !s.is_empty()) {
+        nic_device += &format!(",mac={}", qemu_value(mac));
     }
-    add(&["-netdev", &net, "-device", NETWORK_DEVICE]);
+    match launch.network.mode {
+        crate::network::NetworkMode::None => {}
+        crate::network::NetworkMode::Nat => {
+            let mut net = NETWORK.to_string();
+            for fwd in &launch.network.forwards {
+                net += &format!(",hostfwd={}:127.0.0.1:{}-:{}", fwd.protocol.name(), fwd.host, fwd.guest);
+            }
+            if let Some(SharedFolder { way: ShareWay::WebDav { program, .. }, .. }) = &launch.shared_folder
+            {
+                let quoted = guesthouse_basics::text::shell_quote(&program.to_string_lossy());
+                net += &format!(
+                    ",guestfwd=tcp:{}:80-cmd:{}",
+                    guesthouse_share_core::SHARE_ADDRESS,
+                    qemu_value(&quoted)
+                );
+            }
+            add(&["-netdev", &net, "-device", &nic_device]);
+        }
+        crate::network::NetworkMode::Bridged => {
+            let iface = launch.network.bridge_interface.as_deref().unwrap_or("");
+            let net = format!("vmnet-bridged,id=net,ifname={}", qemu_value(iface));
+            add(&["-netdev", &net, "-device", &nic_device]);
+        }
+    }
     // Windows keeps the clock in local time, Linux in UTC.
     add(&["-rtc", if linux { "base=utc" } else { "base=localtime" }]);
     if linux {

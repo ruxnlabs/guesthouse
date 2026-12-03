@@ -8,7 +8,7 @@ use crate::store::{self, MACHINE_FILE};
 use guesthouse_carry_core::{Reader, Writer};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Cursor, Read};
+use std::io::{BufReader, BufWriter, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -319,9 +319,11 @@ fn prepare_imported_settings(
     // Drop host-local network MAC collision if another machine already claims it.
     if let Some(mac) = settings.get("network").and_then(|n| n.get("mac")).and_then(|m| m.as_str())
         && !mac.is_empty()
-        && existing_macs(machines).contains(mac)
     {
-        settings["network"]["mac"] = fresh_mac()?.into();
+        let taken = existing_macs(machines);
+        if taken.contains(mac) {
+            settings["network"]["mac"] = crate::network::new_mac(taken.iter().map(String::as_str)).into();
+        }
     }
     Ok(())
 }
@@ -337,14 +339,6 @@ fn existing_macs(machines: &Path) -> HashSet<String> {
         .filter_map(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
         .filter_map(|v| v["network"]["mac"].as_str().map(str::to_owned))
         .collect()
-}
-
-fn fresh_mac() -> Result<String, String> {
-    let mut bytes = [0u8; 3];
-    File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(|e| format!("Cannot generate a MAC address: {e}"))?;
-    Ok(format!("52:54:00:{:02x}:{:02x}:{:02x}", bytes[0], bytes[1], bytes[2]))
 }
 
 #[cfg(test)]

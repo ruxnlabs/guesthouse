@@ -592,6 +592,10 @@ impl Agent {
         if !qemu.is_file() {
             return Err(format!("QEMU is not at {}", qemu.display()));
         }
+        if launch.network.mode == crate::network::NetworkMode::Bridged && !crate::probe::qemu_has_vmnet(&qemu)
+        {
+            return Err("Bridged networking requires a QEMU built with vmnet support.".into());
+        }
         self.resolve_shared_folder(id, machine, &qemu, share_program, launch)?;
         if let Some(problem) = launch.problem() {
             return Err(problem);

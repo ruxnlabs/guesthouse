@@ -161,6 +161,7 @@ mod tests {
             host_control: PathBuf::from("/tmp/hc.sock"),
             shared_folder: None,
             extra_disks: vec![],
+            network: Default::default(),
         };
 
         prepare_run(&machine, &mut launch).unwrap();

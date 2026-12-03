@@ -282,6 +282,7 @@ mod tests {
             auto_snapshot: false,
             disk_folder: None,
             extra_disks: vec![],
+            network: Default::default(),
             launch: None,
         }];
 

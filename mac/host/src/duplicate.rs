@@ -11,7 +11,6 @@ use crate::snapshots::refuse_unless_stopped;
 use crate::store::{self, MACHINE_FILE};
 use crate::throwaway::DELETE_WHEN_STOPPED;
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 
 const DROP_KEYS: &[&str] = &[
@@ -113,8 +112,9 @@ fn populate_copy(
     if let Some(serde_json::Value::Object(net)) = map.get_mut("network") {
         net.remove("forwards");
         net.remove("port_forwards");
-        if net.get("mac").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
-            net.insert("mac".into(), random_mac()?.into());
+        if let Some(old_mac) = net.get("mac").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            let taken = [old_mac];
+            net.insert("mac".into(), crate::network::new_mac(taken).into());
         }
     }
     if throwaway_copy {
@@ -124,14 +124,6 @@ fn populate_copy(
     }
 
     create::write_settings(dest, &settings).map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
-}
-
-fn random_mac() -> Result<String, String> {
-    let mut bytes = [0u8; 3];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(|e| format!("Cannot generate a MAC address: {e}"))?;
-    Ok(format!("52:54:00:{:02x}:{:02x}:{:02x}", bytes[0], bytes[1], bytes[2]))
 }
 
 #[cfg(test)]

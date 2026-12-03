@@ -107,6 +107,19 @@ pub fn qemu_has_virtfs(program: &Path) -> bool {
     qemu_has_device(program, "virtio-9p-pci")
 }
 
+/// Whether QEMU supports network backend `backend` from `-netdev help`.
+pub fn qemu_has_netdev(program: &Path, backend: &str) -> bool {
+    cached(program, &format!("netdev {backend}"), || {
+        say(program, &["-netdev", "help"])
+            .is_some_and(|text| text.lines().any(|line| line.trim() == backend))
+    })
+}
+
+/// Whether QEMU was built with macOS `vmnet-bridged` support (`--enable-vmnet`).
+pub fn qemu_has_vmnet(program: &Path) -> bool {
+    qemu_has_netdev(program, "vmnet-bridged")
+}
+
 /// Whether QEMU can play through `backend`, from its own list of them (`-audiodev help`), which
 /// has one to a line.
 pub fn qemu_has_audio(program: &Path, backend: &str) -> bool {
@@ -202,6 +215,16 @@ mod tests {
         assert!(!qemu_has_audio(&plays, "audio"));
         assert!(!qemu_has_audio(Path::new("/no/such/program"), "coreaudio"));
         let _ = (std::fs::remove_file(plays), std::fs::remove_file(silent));
+    }
+
+    #[test]
+    fn a_qemu_is_asked_whether_it_supports_vmnet_bridged() {
+        let with = script("vmnet", r#"printf 'Available netdev backend types:\nuser\nvmnet-bridged\n'"#);
+        let without = script("novmnet", r#"printf 'Available netdev backend types:\nuser\nsocket\n'"#);
+        assert!(qemu_has_vmnet(&with));
+        assert!(!qemu_has_vmnet(&without));
+        assert!(!qemu_has_vmnet(Path::new("/no/such/program")));
+        let _ = (std::fs::remove_file(with), std::fs::remove_file(without));
     }
 
     #[test]

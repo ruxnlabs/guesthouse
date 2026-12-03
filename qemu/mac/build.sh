@@ -101,6 +101,7 @@ mkdir -p "$build"
     "$src/configure" --target-list=aarch64-softmmu --without-default-features \
         --enable-hvf --enable-pvg --enable-fdt=internal "$slirp" \
         --enable-virtfs \
+        --enable-vmnet \
         --enable-hmp \
         --enable-coreaudio --audio-drv-list=coreaudio \
         --disable-docs --disable-werror --disable-rust --disable-guest-agent --disable-tools \
@@ -108,7 +109,7 @@ mkdir -p "$build"
         --extra-ldflags=-mmacosx-version-min=27.0
 ) >"$work/configure.log" 2>&1 || { tail -n 40 "$work/configure.log" >&2; exit 1; }
 echo "configured, in $build:"
-grep -E '^ +(HVF support|ParavirtualizedGraphics support|slirp support|virtfs support|fdt support|CoreAudio support|Audio drivers) +:' "$work/configure.log" || true
+grep -E '^ +(HVF support|ParavirtualizedGraphics support|slirp support|virtfs support|vmnet support|fdt support|CoreAudio support|Audio drivers) +:' "$work/configure.log" || true
 [ "$configure_only" = no ] || exit 0
 
 # --- Build -------------------------------------------------------------------------------------
