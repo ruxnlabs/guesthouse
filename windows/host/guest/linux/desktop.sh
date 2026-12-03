@@ -59,8 +59,10 @@ ubuntu)
     gdm_conf=$target/etc/gdm3/custom.conf
     ;;
 fedora)
-    # A desktop's groups bring Fedora's Mesa and the LLVM Guesthouse's Mesa links to.
-    in_target dnf install -y $packages gcc make git
+    # What Guesthouse's Mesa links to (ldd of its libraries on Fedora 45), as a desktop may not bring
+    # all of it; and what gpu.sh builds ghkms and dxgkrnl with.
+    in_target dnf install -y $packages llvm-libs spirv-tools-libs libdisplay-info lm_sensors-libs libedit \
+        libxml2 libxshmfence libX11-xcb libxcb libwayland-client expat zlib-ng-compat libzstd gcc make git
     gdm_conf=$target/etc/gdm/custom.conf
     ;;
 esac
