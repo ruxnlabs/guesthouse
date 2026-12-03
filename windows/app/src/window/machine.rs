@@ -145,8 +145,7 @@ pub fn switcher(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> 
 }
 
 /// What can be done to the machine, at the right of the title bar, after the app's settings: Start,
-/// or Stop while it's on; Open screen for a Windows guest; and More, with Delete and Report a
-/// problem.
+/// or Stop while it's on; Open screen; and More, with Delete and Report a problem.
 pub fn actions(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> View {
     let state = machine.state;
     let mut parts: Vec<View> = vec![super::app_settings::gear(main, context)];
@@ -161,13 +160,8 @@ pub fn actions(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> V
             .is_enabled(stopping || palette::can_ask_to_stop(machine));
         parts.push(stop.into());
     }
-    if machine.system == System::Windows {
-        // remoteman's host is put in the guest at its boots after the first, which set it up.
-        let streams = palette::can_open_screen(machine, app::address(machine).is_some());
-        parts.push(
-            button("Open screen", context.message(Message::Screen), streams).is_enabled(streams).into(),
-        );
-    }
+    let streams = palette::can_open_screen(machine, app::address(machine).is_some());
+    parts.push(button("Open screen", context.message(Message::Screen), streams).is_enabled(streams).into());
     let delete = MenuItem::item(DELETE_KEY, "Delete…")
         .glyph(glyph::DELETE)
         .enabled(state == State::Off)
@@ -185,7 +179,7 @@ pub fn actions(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> V
 
 fn overview(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> View {
     let wide = main.layout.wide;
-    let mut parts: Vec<View> = vec![pair(wide, 2.0, hero(main, machine), facts(main, machine))];
+    let mut parts: Vec<View> = vec![pair(wide, 2.0, hero(main, machine, context), facts(main, machine))];
     let connect = group(connect_rows(main, machine, context));
     parts.push(pair(wide, 1.0, connect, log_card(main, context)));
     ScrollViewer::new()
@@ -198,8 +192,9 @@ fn overview(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> View
 }
 
 /// The big panel, where the machine's screen would be: its name, where it stands, and what that
-/// means, over the app's mark while there's no picture of the screen.
-fn hero(main: &Main, machine: &Machine) -> View {
+/// means, over the app's mark while there's no picture of the screen, and Open screen there as the
+/// first thing to do once it can be.
+fn hero(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> View {
     let state = machine.state;
     let mut status: Vec<View> = vec![pill(state).into()];
     if working(state) {
@@ -238,6 +233,21 @@ fn hero(main: &Main, machine: &Machine) -> View {
         .horizontal_alignment(HorizontalAlignment::Center)
         .vertical_alignment(VerticalAlignment::Center)
         .margin(Thickness::new(0.0, 0.0, 0.0, 24.0));
+    let mut middle: Vec<View> = vec![mark.into()];
+    if palette::can_open_screen(machine, app::address(machine).is_some()) {
+        middle.push(
+            button("Open screen", context.message(Message::Screen), true)
+                .min_width(160.0)
+                .min_height(40.0)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .margin(Thickness::new(0.0, -8.0, 0.0, 24.0))
+                .into(),
+        );
+    }
+    let middle = StackPanel::new()
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Center)
+        .children(middle);
     let height = if main.layout.wide { HERO_HEIGHT } else { HERO_HEIGHT_NARROW };
     Border::new()
         .min_height(height)
@@ -253,7 +263,7 @@ fn hero(main: &Main, machine: &Machine) -> View {
         .content(
             Grid::new()
                 .rows([GridLength::STAR, GridLength::Auto])
-                .children((mark, StackPanel::new().grid_row(1).spacing(2.0).children(words))),
+                .children((middle, StackPanel::new().grid_row(1).spacing(2.0).children(words))),
         )
         .into()
 }
@@ -391,6 +401,9 @@ fn facts(main: &Main, machine: &Machine) -> View {
 /// How to reach the guest: its screen, Remote Desktop or SSH, its console, and its sign-in.
 fn connect_rows(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> Vec<View> {
     let address = app::address(machine);
+    let can_show = palette::can_open_screen(machine, address.is_some());
+    let open_screen =
+        || button("Open screen", context.message(Message::Screen), can_show).is_enabled(can_show);
     let account = main.account.as_ref().filter(|account| account.machine == machine.name);
     let reachable = address.is_some() && machine.state == State::Running;
     let where_words = match address {
@@ -410,11 +423,11 @@ fn connect_rows(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> 
             rows.push(row(
                 "Screen",
                 &[
-                    "The guest's screen at full speed, drawn by its card and streamed by remoteman. Open screen, at the \
-                     top, shows it once it's running and set up.",
+                    "The guest's screen at full speed, drawn by its card, in Guesthouse's own window. \
+                     Open screen, at the top, shows it once it's running and set up.",
                     viewer.as_deref().unwrap_or_default(),
                 ],
-                None,
+                Some(open_screen().into()),
             ));
             let open = button("Remote Desktop", context.message(Message::RemoteDesktop), false)
                 .is_enabled(reachable);
@@ -424,18 +437,28 @@ fn connect_rows(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> 
                 Some(open.into()),
             ));
         }
-        System::Linux => match account {
-            Some(account) => {
-                let lines = app::ssh_lines(machine, &account.user);
-                for (heading, line) in &lines {
-                    rows.push(copy_row(heading, line, context));
-                }
-                if lines.is_empty() {
-                    rows.push(row("SSH", &[&where_words], None));
-                }
+        System::Linux => {
+            // A server has no screen to open; one made with a desktop has it here.
+            if machine.desktop.is_some() {
+                rows.push(row(
+                    "Screen",
+                    &["The guest's desktop at full speed, drawn by its card, in Guesthouse's own window."],
+                    Some(open_screen().into()),
+                ));
             }
-            None => rows.push(row("SSH", &[SSH_NOTE, &where_words], None)),
-        },
+            match account {
+                Some(account) => {
+                    let lines = app::ssh_lines(machine, &account.user);
+                    for (heading, line) in &lines {
+                        rows.push(copy_row(heading, line, context));
+                    }
+                    if lines.is_empty() {
+                        rows.push(row("SSH", &[&where_words], None));
+                    }
+                }
+                None => rows.push(row("SSH", &[SSH_NOTE, &where_words], None)),
+            }
+        }
     }
     rows.push(console_row(main, machine, context));
     match account {
@@ -463,8 +486,19 @@ const SSH_NOTE: &str = "While it runs, its SSH is also on a port of this PC's ow
 /// The machine's console: its own screen, which shows from the firmware on, needing nothing of
 /// the guest, so it's there for setup and a boot that's stuck.
 fn console_row(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> View {
-    let about = "Its own screen from the moment it's on: the firmware, setup and the sign-in screen. \
-                 The keyboard and mouse go to the guest while its window has them.";
+    // The screen is the way in; the console is for when it can't be: before the guest is set up,
+    // and when its desktop won't come.
+    let about = match machine.system {
+        System::Windows => {
+            "For when the screen can't show: the machine's own display from the moment it's on, the \
+             firmware, setup and the sign-in screen. The keyboard and mouse go to the guest while its \
+             window has them."
+        }
+        System::Linux => {
+            "For when the screen can't show: the machine's own text display from the moment it's on, the \
+             firmware and the boot. Once a desktop runs, it's on the screen, not here."
+        }
+    };
     let open = main.console.as_ref().filter(|open| open.machine == machine.name);
     let Some(open) = open else {
         // The service names the console's pipe once the machine runs.

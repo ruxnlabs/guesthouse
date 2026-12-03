@@ -549,6 +549,8 @@ fn status() -> Status {
     let machine = |name: &str, system, state, set_up, card: Option<&str>, address: Option<&str>| Machine {
         name: name.to_owned(),
         system,
+        // The preview's Ubuntu guests show the page of one made with a desktop.
+        desktop: (system == System::Linux).then_some(guesthouse_control::Desktop::Gnome),
         state,
         set_up,
         memory_mb: 16384,

@@ -92,7 +92,7 @@ pub fn pick_image(owner: isize, chosen: impl FnOnce(Option<PathBuf>) + Send + 's
 
 fn open_dialog(owner: isize) -> Option<PathBuf> {
     let filter: Vec<u16> =
-        "Windows or Ubuntu images (*.iso, *.wim, *.esd)\0*.iso;*.wim;*.esd\0All files\0*.*\0\0"
+        "Windows, Ubuntu or Fedora images (*.iso, *.wim, *.esd)\0*.iso;*.wim;*.esd\0All files\0*.*\0\0"
             .encode_utf16()
             .collect();
     let title: Vec<u16> = "Choose the image to make the machine from\0".encode_utf16().collect();

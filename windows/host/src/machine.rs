@@ -30,6 +30,25 @@ pub enum Guest {
     Linux,
 }
 
+/// The desktop a Linux guest is made with, drawn by the host's GPU and shown in Guesthouse's own
+/// viewer. A guest made with none is a server, as every Linux guest was before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Desktop {
+    Gnome,
+    Plasma,
+}
+
+impl Desktop {
+    /// The word the guest's scripts take.
+    pub fn word(self) -> &'static str {
+        match self {
+            Desktop::Gnome => "gnome",
+            Desktop::Plasma => "plasma",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Machine {
     /// HCS's ID for the machine, which starts its pipes' names.

@@ -105,6 +105,10 @@ pub trait Work: Send + Sync + 'static {
     }
     /// How many bytes are free on the drive `folder` is on.
     fn free_space(&self, folder: &Path) -> Result<u64, String>;
+    /// Shows the running machine HCS knows by `id` in Guesthouse's own viewer, in the user's session.
+    fn open_viewer(&self, _id: &str, name: &str, _linux: bool) -> Result<(), String> {
+        Err(format!("{name}'s screen can't be shown here."))
+    }
     /// Writes a line to the service's own log, for what no window may be watching.
     fn log(&self, _text: &str) {}
 }
@@ -253,6 +257,7 @@ impl<W: Work> Service<W> {
             Request::Stop { name } => self.stop(&name),
             Request::End { name } => self.end(&name),
             Request::Screen { name } => self.screen(&name),
+            Request::View { name } => self.view(&name),
             Request::Delete { name } => self.delete(&name),
             Request::Change { name, settings } => self.change(&name, settings, connection),
             Request::Grow { name, size_gb } => self.grow(&name, size_gb),
@@ -344,246 +349,6 @@ impl<W: Work> Service<W> {
     /// Reads what bridging offers again at the next look.
     fn forget_bridging(&self) {
         *self.bridging.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-    }
-
-    /// Why a machine can't be given `memory_mb` and `processors`, if it can't.
-    fn size_refusal(memory_mb: u64, processors: u32) -> Option<String> {
-        let most = thread::available_parallelism().map_or(1, |count| count.get() as u32);
-        if !(MEMORY_MB.0..=MEMORY_MB.1).contains(&memory_mb) {
-            return Some(format!("A machine has {} to {} MB of memory.", MEMORY_MB.0, MEMORY_MB.1));
-        }
-        (!(1..=most).contains(&processors))
-            .then(|| format!("A machine has 1 to {most} processors, as many as this PC has."))
-    }
-
-    /// Why `machine` can't be made, if it can't.
-    fn refusal(&self, machine: &NewMachine, connection: &mut dyn Connection) -> Option<String> {
-        if !usable_name(&machine.name) {
-            return Some(
-                "A machine's name is up to 40 letters, digits, - and _, and not one Windows keeps for a device."
-                    .into(),
-            );
-        }
-        if self.machines.find(&machine.name).is_some() || self.machines.store.folder(&machine.name).exists() {
-            return Some(format!("There is a machine called {} already.", machine.name));
-        }
-        if let Some(reason) = Self::size_refusal(machine.memory_mb, machine.processors) {
-            return Some(reason);
-        }
-        if !(SIZE_GB.0..=SIZE_GB.1).contains(&machine.size_gb) {
-            return Some(format!("A machine's disk is {} to {} GB.", SIZE_GB.0, SIZE_GB.1));
-        }
-        if let Some(problem) = user_problem(&machine.user) {
-            return Some(problem);
-        }
-        if !valid_edition(&machine.edition) {
-            return Some(
-                "An edition is named with letters, digits and spaces, as Windows names them.".into(),
-            );
-        }
-        if let Some(reason) = shares_refusal(&machine.shares) {
-            return Some(reason);
-        }
-        for share in &machine.shares {
-            if let Err(reason) = share_refusal(share, connection) {
-                return Some(reason);
-            }
-        }
-        let image = &machine.image;
-        (!image.is_absolute() || image.to_string_lossy().starts_with(r"\\"))
-            .then(|| format!("{} isn't a file on this PC's own drives.", image.display()))
-    }
-
-    /// Opens `machine`'s image as the user, and has it read from then on by the path that open found,
-    /// held as the user opened it until the machine is made. The service looking for the file itself
-    /// would tell anyone whether a file is there in a folder they can't look in.
-    fn image(machine: &mut NewMachine, connection: &mut dyn Connection) -> Result<Held, String> {
-        let (image, held) = connection.may_read(&machine.image)?;
-        if !image.is_file() {
-            return Err(format!("{} isn't a file.", machine.image.display()));
-        }
-        machine.image = image;
-        Ok(held)
-    }
-
-    fn create(self: &Arc<Self>, mut machine: NewMachine, connection: &mut dyn Connection) {
-        let image =
-            self.refusal(&machine, connection).map_or_else(|| Self::image(&mut machine, connection), Err);
-        let image = match image {
-            Ok(held) => held,
-            Err(reason) => {
-                let _ = connection.send(&Answer::Refused { reason });
-                return;
-            }
-        };
-        let name = machine.name.clone();
-        // The folder it's to be kept in is checked as the user, and held until the machine's own
-        // folder is made in it.
-        let placement = match machine.folder.as_deref().filter(|folder| !folder.as_os_str().is_empty()) {
-            Some(folder) => match self.placement(&name, folder, connection) {
-                Ok(placement) => Some(placement),
-                Err(reason) => {
-                    let _ = connection.send(&Answer::Refused { reason });
-                    return;
-                }
-            },
-            None => None,
-        };
-        {
-            let mut making = self.making.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(other) = &*making {
-                let other = if self.visible(other, &connection.asker()) { other } else { "Another machine" };
-                let reason = format!("{other} is being made. One machine is made at a time, so wait for it.");
-                let _ = connection.send(&Answer::Refused { reason });
-                return;
-            }
-            if self.turning_on() {
-                let reason =
-                    "Windows' Hyper-V feature is being turned on. Make the machine once that's done.";
-                let _ = connection.send(&Answer::Refused { reason: reason.into() });
-                return;
-            }
-            if let Err(reason) = self.machines.store.make(&name) {
-                let _ = connection.send(&Answer::Refused { reason });
-                return;
-            }
-            if let Some((place, _)) = &placement
-                && let Err(reason) = self.make_place(&name, place)
-            {
-                let _ = self.machines.store.remove(&name);
-                let _ = connection.send(&Answer::Refused { reason });
-                return;
-            }
-            *making = Some(name.clone());
-        }
-        let settings = Settings {
-            memory_mb: machine.memory_mb,
-            processors: machine.processors,
-            card: machine.card.clone(),
-            address: None,
-            nvapi_wrapper: true,
-            tpm: machine.tpm,
-            network: machine.network,
-            shares: machine.shares.clone(),
-            network_mode: NetworkMode::Shared,
-            forwards: Vec::new(),
-            nested_virtualization: false,
-            ssh_port: None,
-            size_gb: Some(machine.size_gb),
-            owner: Some(connection.asker().user),
-        };
-        self.machines.lock().insert(name.clone(), Entry::new(settings, State::Installing));
-        let (_, events) = self.machines.watch(&name).expect("the machine was just added");
-        self.machines.tell(&name, Event::State(State::Installing));
-
-        let service = Arc::clone(self);
-        let work = thread::spawn(move || {
-            let _image = image;
-            service.make(machine)
-        });
-        let mut window_gone = false;
-        let mut pass_on = |event: Event, connection: &mut dyn Connection| {
-            if !window_gone && connection.send(&Answer::Event { event }).is_err() {
-                window_gone = true;
-            }
-        };
-        loop {
-            match events.recv_timeout(CHECK) {
-                Ok(event) => pass_on(event, connection),
-                Err(RecvTimeoutError::Timeout) if work.is_finished() => break,
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        while let Ok(event) = events.try_recv() {
-            pass_on(event, connection);
-        }
-        let reason =
-            work.join().unwrap_or_else(|_| Err("Making the machine failed unexpectedly.".into())).err();
-        let _ = connection.send(&Answer::Done { reason });
-    }
-
-    /// Why `folder` can't be where `name`'s disks go, if it can't, or the machine's folder in it, which
-    /// doesn't exist yet, and the folder held open.
-    fn placement(
-        &self,
-        name: &str,
-        folder: &Path,
-        connection: &mut dyn Connection,
-    ) -> Result<(PathBuf, Held), String> {
-        if !folder.is_absolute() || folder.to_string_lossy().starts_with(r"\\") {
-            return Err(format!("{} isn't a folder on this PC's own drives.", folder.display()));
-        }
-        if inside(folder, self.machines.store.root()) {
-            return Err(format!(
-                "{} is the service's own folder, or in it. Leave the place empty to keep a machine there.",
-                folder.display()
-            ));
-        }
-        // Asked as the user first, as for a share.
-        let held = connection.may_place(folder)?;
-        if !folder.is_dir() {
-            return Err(format!("{} isn't a folder.", folder.display()));
-        }
-        // The folder as Windows has it, with its slashes the right way and its dots resolved.
-        let place = std::path::absolute(folder).unwrap_or_else(|_| folder.to_owned()).join(name);
-        if place.exists() {
-            return Err(format!("{} is there already, so {name} isn't made in it.", place.display()));
-        }
-        Ok((place, held))
-    }
-
-    /// Makes `place`, the folder for the disks of the machine `name`, whose own folder is made,
-    /// and gives the machine it.
-    fn make_place(&self, name: &str, place: &Path) -> Result<(), String> {
-        self.work.private_folder(place)?;
-        self.machines.store.locate(name, place).inspect_err(|_| {
-            let _ = fs::remove_dir(place);
-        })
-    }
-
-    /// Makes a new machine's disks, on a thread of its own, as it goes on if the window that asked
-    /// closes. A machine that couldn't be made is deleted, folder and all, so its name is free again.
-    fn make(&self, machine: NewMachine) -> Result<(), String> {
-        let name = machine.name.clone();
-        let sink = self.machines.sink(&name);
-        let store = &self.machines.store;
-        let disk = store.disk(&name);
-        let user = if machine.user.is_empty() { DEFAULT_USER.to_owned() } else { machine.user.clone() };
-        let settings = PrepareSettings {
-            size_gb: machine.size_gb,
-            gpu: gpu_choice(&machine.card),
-            user,
-            edition: machine.edition.trim().to_owned(),
-            ..PrepareSettings::new(disk.clone(), machine.image.clone())
-        };
-        let made = self
-            .work
-            .prepare(&settings, sink.as_ref())
-            .and_then(|()| keep_installer(store, &name, sink.as_ref()));
-        // An Ubuntu guest's SSH port is chosen as it's made, so the app can say it from the start.
-        let made = made.inspect(|()| {
-            if let Some(said) = keep_port(&self.machines, &*self.work, &name).1 {
-                self.work.log(&format!("{name}: {said}"));
-            }
-        });
-        let made = made.and_then(|()| {
-            let settings = self.machines.lock().get(&name).map(|entry| entry.settings.clone());
-            settings.map_or(Ok(()), |settings| store.save(&name, &settings))
-        });
-        match &made {
-            Ok(()) => self.machines.tell(&name, Event::State(State::Off)),
-            Err(error) => {
-                self.machines.tell(&name, Event::Problem(error.clone()));
-                self.machines.lock().remove(&name);
-                if let Err(error) = store.remove(&name) {
-                    // Nothing is watching the machine now, so this is the one place to say it.
-                    eprintln!("The folder of a machine that couldn't be made was left: {error}");
-                }
-            }
-        }
-        *self.making.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        made
     }
 
     /// Holds a machine's place again, if the machine is doing nothing, as what's done to a machine
@@ -758,40 +523,6 @@ impl<W: Work> Service<W> {
         self.machines.tell(&name, Event::Note("Stopping it at once, as asked.".into()));
         self.work.end(&vm_id(&name));
         Answer::Ok
-    }
-
-    fn screen(&self, asked: &str) -> Answer {
-        let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
-        if let Some(refused) = self.unusable(&name) {
-            return refused;
-        }
-        let disk = self.machines.store.disk(&name);
-        let record = Record::load(&disk).unwrap_or_default();
-        let Some(host_fingerprint) = record.screen else {
-            return Answer::Refused {
-                reason: format!(
-                    "{name} has no screen yet. A Windows guest gets one at a boot after remoteman's host's files are beside the service."
-                ),
-            };
-        };
-        let Some(address) = self.machines.lock()[&name].settings.address.clone() else {
-            return Answer::Refused { reason: format!("{name} hasn't said its address yet.") };
-        };
-        let client = guesthouse_host_windows::screen::state_beside(&disk).join("client");
-        let read =
-            |file: &str| fs::read(client.join(file)).map(|bytes| guesthouse_control::screen::hex(&bytes));
-        match (read("cert.der"), read("key.der")) {
-            (Ok(viewer_certificate), Ok(viewer_key)) => Answer::Screen {
-                address,
-                port: guesthouse_host_windows::screen::PORT,
-                host_fingerprint,
-                viewer_certificate,
-                viewer_key,
-            },
-            _ => Answer::Refused {
-                reason: format!("{name}'s viewer identity is missing from {}.", client.display()),
-            },
-        }
     }
 
     fn delete(&self, asked: &str) -> Answer {
@@ -1521,6 +1252,7 @@ use guesthouse_basics::words::size_in_gb_or_mb_down as size_words;
 #[path = "requests/size_words_tests.rs"]
 mod size_words_tests;
 
+mod create;
 mod disk_tree;
 mod forwards;
 mod guest_address;
@@ -1528,6 +1260,7 @@ mod hyper_v;
 mod owners;
 mod pairing;
 mod remote_view;
+mod screens;
 mod status;
 
 #[cfg(test)]

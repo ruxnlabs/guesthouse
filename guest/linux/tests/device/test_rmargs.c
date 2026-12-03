@@ -216,6 +216,99 @@ static void test_an_owned_control_carries_only_the_devices_bytes(void)
     assert(params[0] == 0xab && params[99] == 0xab);
 }
 
+/* What NVENC on the 30 series asks as it opens a session, beside what the 50 series asks. */
+static const struct { uint32_t cmd, size; } nvenc_30_series_controls[] = {
+    { 0x20808165u, 1 },    /* no public name */
+    { 0x2080016du, 12 },   /* NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS */
+    { 0x2080a028u, 2192 }, /* no public name */
+};
+
+static void test_nvenc_on_the_30_series_goes_at_its_sizes_only(void)
+{
+    static const uint32_t wrong[] = { 0, 2, 4, 8, 11, 13, 16, 64, 2191, 2193, UINT32_MAX };
+
+    for (size_t i = 0; i < sizeof(nvenc_30_series_controls) / sizeof(nvenc_30_series_controls[0]); i++) {
+        uint32_t cmd = nvenc_30_series_controls[i].cmd, size = nvenc_30_series_controls[i].size;
+
+        assert(control_of_size_in(cmd, size, 64 + size) == 1);
+        assert(rmargs_control_size_ok(cmd, size));
+        for (size_t j = 0; j < sizeof(wrong) / sizeof(wrong[0]); j++) {
+            if (wrong[j] != size) {
+                assert(control_of_size_in(cmd, wrong[j], sizeof(data)) == -EINVAL);
+                assert(!rmargs_control_size_ok(cmd, wrong[j]));
+            }
+        }
+    }
+    /* 0x20808165's neighbour is still refused by the list, and its size isn't 0x20808165's. */
+    assert(!rmargs_control_size_ok(0x20808165u, CTRL_NO_PUBLIC_SOURCE_BYTES));
+}
+
+/* NVENC's question at 2192 bytes: four words, the same at every size and codec tried, and nothing else goes. */
+static void test_nvencs_owned_question_carries_only_the_devices_bytes(void)
+{
+    static const uint32_t question[][2] = { { 0, 1 }, { 8, 1 }, { 12, 0x100000 }, { 524, 0x100000 } };
+    static uint8_t params[2192], before[2192];
+
+    memset(params, 0xab, sizeof(params));
+    for (size_t i = 0; i < 4; i++) {
+        memcpy(params + question[i][0], &question[i][1], 4);
+    }
+    assert(rmargs_own_request(0x2080a028u, params, sizeof(params)) == 1);
+    for (uint32_t at = 0; at < sizeof(params); at++) {
+        uint8_t want = 0;
+        for (size_t i = 0; i < 4; i++) {
+            if (at >= question[i][0] && at < question[i][0] + 4) {
+                want = ((const uint8_t *)&question[i][1])[at - question[i][0]];
+            }
+        }
+        assert(params[at] == want);
+    }
+
+    for (size_t i = 0; i < 4; i++) {
+        uint32_t other = question[i][1] + 1;
+
+        memcpy(before, params, sizeof(params));
+        memcpy(before + question[i][0], &other, 4);
+        memcpy(params, before, sizeof(params));
+        assert(rmargs_own_request(0x2080a028u, params, sizeof(params)) == -1);
+        assert(!memcmp(params, before, sizeof(params)));
+        memcpy(params + question[i][0], &question[i][1], 4);
+    }
+    assert(rmargs_own_request(0x2080a028u, params, 2191) == -1);
+    assert(rmargs_own_request(0x2080a028u, NULL, sizeof(params)) == -1);
+
+    /* The small one is held to its size, not owned: its byte is the guest's. */
+    params[0] = 0x5a;
+    assert(rmargs_own_request(0x20808165u, params, 1) == 0 && params[0] == 0x5a);
+}
+
+/* NVENC's caps in the form with a pointer: one list of bytes, its count in front, as FB_GET_INFO's. */
+static void test_nvencs_caps_table_is_a_list_behind_its_pointer(void)
+{
+    struct nvfwd_fix fix[2] = {
+        { NVFWD_FIX_PTR, RM_CONTROL_PARAMS, 64, 0 },
+        { NVFWD_FIX_PTR, 64 + 8, 128, 0 },
+    };
+
+    memset(data, 0, sizeof(data));
+    put32(RM_CONTROL_CMD, 0x00801b01u);
+    put32(RM_CONTROL_PARAMS_SIZE, 16);
+    put32(64, 6); /* the table's size in bytes, as the library asks */
+    assert(walk(RM_CMD(ESC_RM_CONTROL, 32), 192, fix, 2) == 2);
+    assert(matched[0] == 0 && matched[1] == 1 && fields[1].at == 72);
+
+    /* The table has to fit behind its pointer. */
+    put32(64, 64);
+    assert(walk(RM_CMD(ESC_RM_CONTROL, 32), 192, fix, 2) == 2);
+    put32(64, 65);
+    assert(walk(RM_CMD(ESC_RM_CONTROL, 32), 192, fix, 2) == -EINVAL);
+    put32(64, 6);
+
+    /* Parameters too short to hold the pointer. */
+    put32(RM_CONTROL_PARAMS_SIZE, 8);
+    assert(walk(RM_CMD(ESC_RM_CONTROL, 32), 192, fix, 2) == -EINVAL);
+}
+
 static void test_xfer_points_at_what_was_read(void)
 {
     struct nvfwd_fix good = { NVFWD_FIX_PTR, RM_XFER_POINTER, RM_XFER_BYTES, 0 };
@@ -421,6 +514,9 @@ int main(void)
     test_the_cuda_runtimes_controls_go_at_their_sizes_only();
     test_an_owned_control_carries_only_the_devices_bytes();
     test_a_wrong_size_is_said_before_anything_is_read();
+    test_nvenc_on_the_30_series_goes_at_its_sizes_only();
+    test_nvencs_owned_question_carries_only_the_devices_bytes();
+    test_nvencs_caps_table_is_a_list_behind_its_pointer();
     test_xfer_points_at_what_was_read();
     test_control();
     test_alloc_and_memory();

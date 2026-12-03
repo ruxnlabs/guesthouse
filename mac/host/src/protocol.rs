@@ -53,6 +53,10 @@ pub enum Op {
         /// The host screen's maximum refresh rate in Hz (1..=240). Left out, machine's default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refresh_hz: Option<u16>,
+        /// A Linux machine's way to the GPU for this start, `pvg` or `kosm`, as the app shows it.
+        /// Left out, what its `machine.json` says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guest_graphics: Option<String>,
     },
     /// Asks the guest to power off.
     Shutdown { machine: String },
@@ -282,6 +286,7 @@ mod tests {
                 pvg_host: None,
                 scale: None,
                 refresh_hz: None,
+                guest_graphics: None,
             }
         );
         let start = parse_request(r#"{"v":1,"op":"start","machine":"win"}"#).unwrap();
@@ -294,6 +299,7 @@ mod tests {
                 pvg_host: None,
                 scale: None,
                 refresh_hz: None,
+                guest_graphics: None,
             }
         );
         assert_eq!(
@@ -321,11 +327,14 @@ mod tests {
                 pvg_host: None,
                 scale: Some(2),
                 refresh_hz: Some(240),
+                guest_graphics: None,
             },
         };
         let text = serde_json::to_string(&request).unwrap();
         assert_eq!(text, r#"{"v":1,"id":8,"op":"start","machine":"deb","scale":2,"refresh_hz":240}"#);
         assert_eq!(parse_request(&text).unwrap(), request);
+        let start = parse_request(r#"{"v":1,"op":"start","machine":"fed","guest_graphics":"kosm"}"#).unwrap();
+        assert!(matches!(start.op, Op::Start { guest_graphics: Some(ref way), .. } if way == "kosm"));
     }
 
     #[test]
@@ -352,6 +361,7 @@ mod tests {
                 pvg_host: None,
                 scale: None,
                 refresh_hz: None,
+                guest_graphics: None,
             },
         };
         let text = serde_json::to_string(&request).unwrap();

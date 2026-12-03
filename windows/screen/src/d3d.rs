@@ -1,0 +1,96 @@
+//! The guest's buffers as D3D11 textures on the host's card. A handle a guest's share puts in this
+//! process opens with `OpenSharedResource1` (D3D11 opened them in the lab's test, as D3D12 did).
+
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11Device1,
+    ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1};
+use windows::core::Interface;
+
+pub struct Device {
+    pub device: ID3D11Device1,
+    pub context: ID3D11DeviceContext,
+    pub adapter: String,
+}
+
+impl Device {
+    /// A device on the card with the most memory of its own, the one a VM gets by default.
+    pub fn on_largest_card() -> windows::core::Result<Self> {
+        // SAFETY: COM calls on interfaces this owns.
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+            let mut best: Option<(IDXGIAdapter1, usize, String)> = None;
+            let mut index = 0;
+            while let Ok(adapter) = factory.EnumAdapters1(index) {
+                let description = adapter.GetDesc1()?;
+                let memory = description.DedicatedVideoMemory;
+                let name =
+                    String::from_utf16_lossy(&description.Description).trim_end_matches('\0').to_owned();
+                if best.as_ref().is_none_or(|(_, most, _)| memory > *most) {
+                    best = Some((adapter, memory, name));
+                }
+                index += 1;
+            }
+            let (adapter, _, name) =
+                best.ok_or_else(|| windows::core::Error::from_hresult(windows::core::HRESULT(-1)))?;
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+            let device: ID3D11Device1 = device.expect("made").cast()?;
+            Ok(Self { device, context: context.expect("made"), adapter: name })
+        }
+    }
+
+    /// A guest's buffer from the handle it arrived as. The handle stays the caller's to close.
+    pub fn open(&self, handle: u64) -> windows::core::Result<ID3D11Texture2D> {
+        // SAFETY: opens a shared resource by a handle in this process.
+        unsafe { self.device.OpenSharedResource1(HANDLE(handle as _)) }
+    }
+
+    /// A hash of a texture's pixels, as the guest-side test tool makes it (FNV-1a over each row's
+    /// width times four bytes). Copies through memory: for checking a path, never for showing frames.
+    pub fn hash(&self, texture: &ID3D11Texture2D) -> windows::core::Result<(u64, u32, u32)> {
+        // SAFETY: a staging copy of the texture, mapped for reading and unmapped.
+        unsafe {
+            let mut description = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut description);
+            let staging_description = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+                ..description
+            };
+            let mut staging: Option<ID3D11Texture2D> = None;
+            self.device.CreateTexture2D(&staging_description, None, Some(&mut staging))?;
+            let staging = staging.expect("made");
+            self.context.CopyResource(&staging, texture);
+            let mut mapped = Default::default();
+            self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let mut hash: u64 = 1_469_598_103_934_665_603;
+            for row in 0..description.Height as usize {
+                let start = mapped.pData.cast::<u8>().add(row * mapped.RowPitch as usize);
+                for byte in std::slice::from_raw_parts(start, description.Width as usize * 4) {
+                    hash ^= u64::from(*byte);
+                    hash = hash.wrapping_mul(1_099_511_628_211);
+                }
+            }
+            self.context.Unmap(&staging, 0);
+            Ok((hash, description.Width, description.Height))
+        }
+    }
+}

@@ -225,9 +225,31 @@ struct HardwareTab: View {
                 Text("QEMU's own device").tag("qemu")
             }
             .disabled(running)
+            if machine.kind == "linux" && machine.startable { guestGraphicsPicker }
             DriverSection(machine: machine)
             if machine.graphics == "qemu" {
                 Text("QEMU's own device runs inside QEMU, without the guard that protects this Mac. Use it to compare, not for everyday work.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// Which way a Linux machine's programs reach the GPU. The guest is told at each start
+    /// (`guest_graphics` in machine.json); it goes to the device when this Mac has no Kosmodrom.
+    private var guestGraphicsPicker: some View {
+        LabeledContent {
+            Picker("Graphics", selection: Binding(
+                get: { machine.shownGuestGraphics },
+                set: { library.setGuestGraphics(machine, to: $0) }
+            )) {
+                Text("Kosmodrom").tag("kosm")
+                Text("PVG").tag("pvg")
+            }
+            .pickerStyle(.segmented).labelsHidden().fixedSize()
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Graphics in the machine")
+                Text("Takes effect the next time the machine starts. Kosmodrom needs this Mac's Kosmodrom; without it the machine uses PVG.")
                     .font(.callout).foregroundStyle(.secondary)
             }
         }

@@ -173,7 +173,7 @@ pub mod linux {
 
     /// Files written to the files disk, by their path on it. The boot menu is in each place
     /// Ubuntu's GRUB may look for it, by the folder it started from or by its own search.
-    pub const FILES: [(&str, &str); 19] = [
+    pub const FILES: [(&str, &str); 29] = [
         (r"EFI\BOOT\grub.cfg", GRUB),
         (r"EFI\ubuntu\grub.cfg", GRUB),
         (r"boot\grub\grub.cfg", GRUB),
@@ -199,6 +199,21 @@ pub mod linux {
             r"guesthouse\dxgkrnl\guesthouse-compat.h",
             include_str!("../guest/linux/dxgkrnl/guesthouse-compat.h"),
         ),
+        // A machine made with a desktop: its setup in the installer, the presenter's unit, and
+        // ghkms, built at each new kernel's first start.
+        (r"guesthouse\desktop.sh", include_str!("../guest/linux/desktop.sh")),
+        (
+            r"guesthouse\guesthouse-presenter.service",
+            include_str!("../guest/linux/guesthouse-presenter.service"),
+        ),
+        (r"guesthouse\ghkms\build.sh", include_str!("../guest/linux/ghkms/build.sh")),
+        (r"guesthouse\ghkms\Kbuild", include_str!("../guest/linux/ghkms/Kbuild")),
+        (r"guesthouse\ghkms\ghkms.h", include_str!("../guest/linux/ghkms/ghkms.h")),
+        (r"guesthouse\ghkms\ghkms_uapi.h", include_str!("../guest/linux/ghkms/ghkms_uapi.h")),
+        (r"guesthouse\ghkms\ghkms_drv.c", include_str!("../guest/linux/ghkms/ghkms_drv.c")),
+        (r"guesthouse\ghkms\ghkms_gem.c", include_str!("../guest/linux/ghkms/ghkms_gem.c")),
+        (r"guesthouse\ghkms\ghkms_kms.c", include_str!("../guest/linux/ghkms/ghkms_kms.c")),
+        (r"guesthouse\ghkms\ghkms_present.c", include_str!("../guest/linux/ghkms/ghkms_present.c")),
     ];
 
     /// The installer's own boot files, from its ISO to the files disk. Shim starts first, as the
@@ -221,12 +236,124 @@ pub mod linux {
     pub fn unix_text(text: &str) -> String {
         text.replace("\r\n", "\n")
     }
+
+    /// Which Linux an installer ISO is, by the kernel its boot menu starts. Both install with no
+    /// questions from the files disk and then run the same scripts (`install.sh`, `gpu.sh`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Distro {
+        Ubuntu,
+        Fedora,
+    }
+
+    impl Distro {
+        #[allow(clippy::disallowed_methods)] // the host's own ISO, not a guest's disk
+        pub fn of(iso_root: &std::path::Path) -> Option<Distro> {
+            if iso_root.join(INSTALLER_KERNEL).is_file() {
+                Some(Distro::Ubuntu)
+            } else if iso_root.join(super::fedora::INSTALLER_KERNEL).is_file() {
+                Some(Distro::Fedora)
+            } else {
+                None
+            }
+        }
+
+        pub fn name(self) -> &'static str {
+            match self {
+                Distro::Ubuntu => "Ubuntu",
+                Distro::Fedora => "Fedora",
+            }
+        }
+
+        pub fn initrd(self) -> &'static str {
+            match self {
+                Distro::Ubuntu => INSTALLER_INITRD,
+                Distro::Fedora => super::fedora::INSTALLER_INITRD,
+            }
+        }
+    }
+}
+
+/// What a Fedora guest's files disk holds besides the scripts it shares with Ubuntu: a boot menu
+/// for Fedora's installer and its kickstart, Fedora's answer file.
+pub mod fedora {
+    pub const INSTALLER_KERNEL: &str = r"images\pxeboot\vmlinuz";
+    pub const INSTALLER_INITRD: &str = r"images\pxeboot\initrd.img";
+    /// The kickstart, which the boot menu names, and the host takes off with the account.
+    pub const KICKSTART: &str = "ks.cfg";
+    pub const KICKSTART_TEXT: &str = include_str!("../guest/fedora/ks.cfg");
+    /// Where Fedora's GRUB, started from the files disk, looks for its menu.
+    pub const MENUS: [&str; 2] = [r"EFI\BOOT\grub.cfg", r"EFI\fedora\grub.cfg"];
+    /// The ISO's own menu, which names where the installer's second stage is.
+    pub const ISO_MENU: &str = r"EFI\BOOT\grub.cfg";
+    const MENU: &str = include_str!("../guest/fedora/grub.cfg");
+
+    /// The boot menu, starting the installer's second stage from `stage2` (`inst.stage2=...`).
+    pub fn menu(stage2: &str) -> String {
+        super::linux::unix_text(MENU).replace("@STAGE2@", stage2)
+    }
+
+    /// The `inst.stage2=...` the ISO's own menu starts its installer with.
+    pub fn stage2(iso_menu: &str) -> Option<String> {
+        iso_menu.split_whitespace().find(|word| word.starts_with("inst.stage2=")).map(str::to_owned)
+    }
+
+    /// The release from `inst.stage2=hd:LABEL=Fedora-S-dvd-x86_64-45`: "45".
+    pub fn release(stage2: &str) -> Option<String> {
+        let last = stage2.rsplit('-').next()?;
+        (!last.is_empty() && last.chars().all(|c| c.is_ascii_digit())).then(|| last.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod fedora_tests {
+    use super::fedora::*;
+
+    #[test]
+    fn the_menu_starts_the_isos_second_stage_with_the_kickstart() {
+        let iso = "menuentry 'Install Fedora 45' {\nlinux /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=Fedora-S-dvd-x86_64-45 quiet\n";
+        let stage2 = stage2(iso).unwrap();
+        assert_eq!(stage2, "inst.stage2=hd:LABEL=Fedora-S-dvd-x86_64-45");
+        assert_eq!(release(&stage2).as_deref(), Some("45"));
+        let menu = menu(&stage2);
+        assert!(
+            menu.contains(
+                "vmlinuz inst.stage2=hd:LABEL=Fedora-S-dvd-x86_64-45 inst.ks=hd:LABEL=CIDATA:/ks.cfg"
+            )
+        );
+        assert!(!menu.contains("@STAGE2@") && !menu.contains('\r'));
+        assert_eq!(stage2_or_none("no stage here"), None);
+    }
+
+    fn stage2_or_none(text: &str) -> Option<String> {
+        stage2(text)
+    }
+
+    #[test]
+    fn the_kickstart_runs_install_sh_and_says_when_it_has_finished() {
+        let words = super::linux::INSTALL_FINISHED;
+        assert!(KICKSTART_TEXT.contains(&format!("echo {words} > /dev/ttyS0")));
+        assert!(KICKSTART_TEXT.contains("guesthouse/install.sh /run/guesthouse-files /mnt/sysroot"));
+        assert!(KICKSTART_TEXT.contains("LABEL=CIDATA"));
+    }
 }
 
 #[cfg(test)]
 mod linux_tests {
     use super::SHUTDOWN_LINE;
     use super::linux::*;
+
+    #[test]
+    fn every_files_disk_path_is_a_plain_path_to_a_file_from_this_tree() {
+        // A path with a control character in it (seen: a backspace for "\b") can't be written, and
+        // then every start of every Linux guest fails at its files disk.
+        for (path, _) in FILES.iter().chain(BOOT_FILES.iter()) {
+            assert!(path.chars().all(|c| !c.is_control()), "{path:?}");
+            assert!(!path.contains('/'), "{path:?} uses Windows' separator");
+        }
+        for name in ["ghkms\\build.sh", "ghkms\\Kbuild", "desktop.sh", "guesthouse-presenter.service"] {
+            assert!(FILES.iter().any(|(path, _)| path.ends_with(name)), "{name}");
+        }
+    }
 
     #[test]
     fn the_answer_file_says_what_boot_waits_for() {

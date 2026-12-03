@@ -1,6 +1,8 @@
 # What goes into a Linux guest keeps Linux's line endings on any checkout, Windows' included, as a
 # script with a carriage return after its first line won't run.
 windows/host/guest/linux/** text eol=lf
+windows/host/guest/fedora/** text eol=lf
+guest/linux/desktop-files/** text eol=lf
 # Golden copies of what a report holds, compared byte for byte, so a checkout keeps them as they are.
 linux/app-core/tests/report-golden/** -text
 shared/control/tests/report-golden/** -text

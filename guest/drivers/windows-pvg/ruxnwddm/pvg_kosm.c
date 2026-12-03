@@ -137,9 +137,28 @@ NTSTATUS kosm_kring_put(RUXNWDDM_KOSM *kosm, const void *record, ULONG bytes)
 
 // ---------- Boot-time contiguous slab pool for KOSM_REGION_GUEST ----------
 
+static ULONG pool_default_mib(void)
+{
+	PPHYSICAL_MEMORY_RANGE ranges = MmGetPhysicalMemoryRanges();
+	ULONG64 total_bytes = 0;
+	ULONG i, mib;
+
+	if (!ranges)
+		return KOSM_POOL_DEFAULT_MIB;
+	for (i = 0; ranges[i].BaseAddress.QuadPart || ranges[i].NumberOfBytes.QuadPart; i++)
+		total_bytes += (ULONG64)ranges[i].NumberOfBytes.QuadPart;
+	ExFreePool(ranges);
+	mib = (((ULONG)(total_bytes >> 20) / 8u) + 32u) & ~63u;
+	if (mib < KOSM_POOL_DEFAULT_MIB)
+		mib = KOSM_POOL_DEFAULT_MIB;
+	if (mib > KOSM_POOL_MAX_MIB)
+		mib = KOSM_POOL_MAX_MIB;
+	return mib;
+}
+
 static void pool_init(RUXNWDDM_KOSM *kosm)
 {
-	ULONG want_mib = ruxnwddm_record_read_default(L"KosmPoolMiB", KOSM_POOL_DEFAULT_MIB);
+	ULONG want_mib = ruxnwddm_record_read_default(L"KosmPoolMiB", pool_default_mib());
 	ULONG64 target, remaining;
 
 	if (want_mib > KOSM_POOL_MAX_MIB)

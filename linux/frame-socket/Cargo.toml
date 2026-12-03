@@ -8,6 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+guesthouse-frames-core.workspace = true
 # SEQPACKET sockets and passing file descriptors, which the standard library doesn't offer.
 rustix = { version = "1", features = ["fs", "net"] }
 

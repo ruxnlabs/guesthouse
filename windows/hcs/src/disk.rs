@@ -9,8 +9,8 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BusTypeFileBackedVirtual, CreateFileW, FILE_DEVICE_CD_ROM, FILE_DEVICE_DISK, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetLogicalDrives,
+    BusTypeFileBackedVirtual, CreateFileW, DeleteVolumeMountPointW, FILE_DEVICE_CD_ROM, FILE_DEVICE_DISK,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetLogicalDrives,
     GetVolumePathNamesForVolumeNameW, OPEN_EXISTING,
 };
 use windows_sys::Win32::Storage::Vhd::{
@@ -353,6 +353,19 @@ const VALUE_NAME_UNITS: usize = 256;
 /// Drive letters that can't be given to a new volume: those in use, a drive with no media in it
 /// included, and those Windows keeps for a volume that isn't attached now. A path test misses both
 /// of the last two, and diskpart refuses such a letter.
+/// Takes the drive letter `letter` off its volume, and out of the letters Windows keeps for it
+/// (MountedDevices). A letter given to a disk while it's written and not taken back stays taken in
+/// the service's own view after the disk is gone, until the PC restarts, and in MountedDevices for
+/// good (seen: no letter left after nine machines were made).
+pub fn release_letter(letter: char) -> std::io::Result<()> {
+    let root = crate::text::wide(format!("{letter}:\\"));
+    // SAFETY: the path ends in a zero.
+    if unsafe { DeleteVolumeMountPointW(root.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub fn letters_taken() -> Vec<char> {
     // SAFETY: GetLogicalDrives only reads which letters are in use.
     let in_use = unsafe { GetLogicalDrives() };

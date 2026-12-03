@@ -86,15 +86,26 @@ The driver takes its part when the device has it: QEMU's `pvg-fwd` gives the fun
 
 ### Which programs use it
 
-A program uses Kosmodrom only when it is started with `guesthouse-kosm`, from `kosm-mesa`:
+`/etc/guesthouse/graphics.conf` (from `pvg-mesa`) says which programs use it:
+
+```
+default = pvg
+kwin_wayland = kosm
+vkcube = kosm
+/home/*/.local/share/Steam/* = pvg
+```
+
+`default` is for every program no line names; `NAME` is a program's file name and `/PATH` its path (both as shell patterns); the first line that names a program wins. `default = kosm` puts the desktop (KWin, Xwayland) on Kosmodrom too. The Vulkan driver file in the loader's folders, `/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json`, names no driver but `/usr/lib/pvg-mesa/libvulkan_route.so`, which at a program's first Vulkan call reads the file, loads the chosen driver and gives the loader that driver's own entry points. Each program so sees one GPU, and Zink takes that one. It holds for programs with capabilities, whose loader ignores `VK_DRIVER_FILES` (KWin has `cap_sys_nice`), and for an x86-64 program under FEX, whose thunk runs the system's loader in the same process: the router names it by the program FEX runs, not by FEX. A program sent to Kosmodrom while it is not up (the function's sysfs file `kosm` says other than `up`) or without `kosm-mesa` goes to the device. A new program follows a changed file at once; KWin and Xwayland at their next session. `GUESTHOUSE_GRAPHICS=pvg` or `kosm` overrides the file for one program (not for one with capabilities), and `GUESTHOUSE_GRAPHICS_DEBUG=1` prints the choice and why. The Mac app sets the `default` line at boot through QEMU's fw_cfg entry `opt/com.ruxn.guesthouse/graphics` (`pvg` or `kosm`; `guesthouse-graphics.service` runs `/usr/lib/pvg-mesa/graphics-from-mac` before anyone signs in); without the entry the file stays as it is.
+
+`guesthouse-kosm`, from `kosm-mesa`, starts one program on Kosmodrom whatever the file says:
 
 ```sh
 guesthouse-kosm vkcube
 ```
 
-In Steam, a game's launch options `guesthouse-kosm %command%` do the same. Everything else, the desktop with it, stays on the device and sees one GPU, the device's: Kosmodrom's Vulkan driver file is `/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json`, in none of the folders the Vulkan loader looks in. `guesthouse-kosm` reads the function's sysfs file `kosm`; when it says `up`, the program gets `VK_DRIVER_FILES` naming Kosmodrom's driver file alone, and sees one GPU, Kosmodrom's. When it says anything else (the graphics process has no `libkosm_host.dylib`, the module has `kosm=0`, the helper has gone), the program starts as it would without it, on the device. Setting `VK_DRIVER_FILES` to that file by hand does the same without the check: with no Kosmodrom up such a program finds no GPU.
+In Steam, a game's launch options `guesthouse-kosm %command%` do the same. Kosmodrom's own Vulkan driver file is `/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json`, in none of the folders the Vulkan loader looks in. `guesthouse-kosm` reads the function's sysfs file `kosm`; when it says `up`, the program gets `VK_DRIVER_FILES` naming Kosmodrom's driver file alone, and sees one GPU, Kosmodrom's. When it says anything else (the graphics process has no `libkosm_host.dylib`, the module has `kosm=0`, the helper has gone), the program starts as it would without it, on the device. Setting `VK_DRIVER_FILES` to that file by hand does the same without the check: with no Kosmodrom up such a program finds no GPU. An x86-64 program under FEX, a Steam game among them, draws through FEX's Vulkan thunk, whose loader reads FEX's host environment; `guesthouse-kosm` sets `FEX_HOSTENV` to the same `VK_DRIVER_FILES`, which FEX takes over a `HostEnv` of an AppConfig, so a game whose AppConfig names the device's driver still goes to Kosmodrom.
 
-Kosmodrom's regions come from CMA, so `kosm-mesa` puts `cma=` on the kernel's command line, from the next boot on: a quarter of the guest's memory, at most 2 GiB (2 GiB from 8 GiB of memory up). Counter-Strike 2 holds up to 1.5 GiB of buffers on Kosmodrom, in regions of 64 MiB it keeps; with too little CMA a program's allocations fail as out of device memory. The kernel lends CMA to movable pages while no region needs it. On Fedora the boot entries are changed with `grubby` (and `/etc/kernel/cmdline` where there is one), on Debian and Ubuntu by `/etc/default/grub.d/90-kosm-mesa.cfg` and `update-grub`. A `cma=` that was there before is left as it is; removing the package takes away only its own. `/usr/lib/kosm-mesa/cma on` sizes it again after the guest's memory changed.
+Kosmodrom's regions come from CMA, so `kosm-mesa` puts `cma=` on the kernel's command line, from the next boot on: 2816 MiB with 8 GiB of guest memory or more, a quarter of the memory with less. Counter-Strike 2 with the desktop on Kosmodrom holds about 2.1 GB of regions (of 64 MiB, which it keeps) and runs out with 2 GiB; with too little CMA a program's allocations fail as out of device memory. 2816 MiB is about the most there is: the kernel puts CMA below 4 GiB, and the Mac's guests have their memory from 1 GiB on. When CMA refuses a region for a moment, though it has room (pages that cannot move just then, under memory pressure), the driver tries again for up to two seconds. A program's regions end with the program, also when a child it forked without exec still has the device open. The kernel lends CMA to movable pages while no region needs it. On Fedora the boot entries are changed with `grubby` (and `/etc/kernel/cmdline` where there is one), on Debian and Ubuntu by `/etc/default/grub.d/90-kosm-mesa.cfg` and `update-grub`. A `cma=` that was there before is left as it is; removing the package takes away only its own. `/usr/lib/kosm-mesa/cma on` sizes it again after the guest's memory changed.
 
 ## Two switches for heavy programs
 
@@ -123,8 +134,8 @@ The app fetches the package by its manifest from `files.ruxn.com/p/guesthouse-li
 |---|---|
 | `install.sh` | Installs the packages below with what they need from Ubuntu's archive, after checking each file against the manifest |
 | `pvg-dkms_V_all.deb` | The module's sources for DKMS, loaded at every start |
-| `pvg-mesa_V_arm64.deb` | Our Mesa in `/opt/pvg-mesa`, used on the pvg device only. Ubuntu's Mesa stays and serves everything else |
-| `kosm-mesa_V_arm64.deb` | Kosmodrom's Vulkan driver in `/opt/kosm-mesa`, for the programs started with `guesthouse-kosm`, and `cma=` on the kernel's command line (below) |
+| `pvg-mesa_V_arm64.deb` | Our Mesa in `/opt/pvg-mesa`, used on the pvg device only. Ubuntu's Mesa stays and serves everything else. Also `/etc/guesthouse/graphics.conf` and the library that sends each program's Vulkan to the device or Kosmodrom by it |
+| `kosm-mesa_V_arm64.deb` | Kosmodrom's Vulkan driver in `/opt/kosm-mesa`, for the programs `graphics.conf` sends there or started with `guesthouse-kosm`, and `cma=` on the kernel's command line (below) |
 | `guesthouse-desktop_V_all.deb` | weston on the pvg device at boot, at the scale and with the keyboard layout the app gives |
 | `guesthouse-gnome_V_all.deb`, `guesthouse-plasma_V_all.deb` | Ubuntu's GNOME or KDE Plasma in weston's place, when the install asked for one |
 | `guesthouse-linux-driver-latest.json` | `{"version": V, "files": [{"name": "guesthouse-linux-driver-V-FILE", "as": FILE, "sha256": HEX}], "signature": HEX}` |

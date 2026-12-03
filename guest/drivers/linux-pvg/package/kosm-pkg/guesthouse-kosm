@@ -11,6 +11,13 @@
 # Up is what the pvg driver's sysfs file kosm says: "up", not "off" (no
 # Kosmodrom on this device, or the module's kosm=0) and not "gone" (the
 # Mac's graphics process has gone since the boot).
+#
+# An x86-64 program under FEX (a Steam game) draws through FEX's Vulkan
+# thunk with the guest's own Vulkan loader, which reads FEX's host
+# environment, not the program's. A FEX AppConfig that names a driver there
+# (HostEnv VK_DRIVER_FILES=...) would take the program back to the device's
+# driver. FEX_HOSTENV names Kosmodrom's there too; FEX takes it over the
+# AppConfig's.
 icd=/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
 if [ $# = 0 ]; then
 	echo "usage: guesthouse-kosm PROGRAM [ARGUMENT...]" >&2
@@ -19,7 +26,8 @@ fi
 for state in /sys/bus/pci/drivers/pvg/*/kosm; do
 	if [ "$(cat "$state" 2>/dev/null)" = up ] && [ -f "$icd" ]; then
 		VK_DRIVER_FILES=$icd
-		export VK_DRIVER_FILES
+		FEX_HOSTENV=VK_DRIVER_FILES=$icd
+		export VK_DRIVER_FILES FEX_HOSTENV
 		break
 	fi
 done

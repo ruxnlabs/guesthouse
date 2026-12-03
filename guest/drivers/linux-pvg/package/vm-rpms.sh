@@ -69,8 +69,23 @@ cp "$t/mesa-pkg/10_pvg.json" "$m/opt/pvg-mesa/share/glvnd/egl_vendor.d/10_pvg.js
 cp "$t/mesa-pkg/egl-vendor" "$m/usr/lib/pvg-mesa/egl-vendor"
 chmod 755 "$m/usr/lib/pvg-mesa/egl-vendor"
 cp "$t/mesa-pkg/71-pvg-mesa.rules" "$m/usr/lib/udev/rules.d/"
-ln -s /opt/pvg-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json \
-	"$m/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json"
+# The Vulkan driver file in the loader's folders names route.c's library,
+# which sends each program to the device's driver or Kosmodrom's, as
+# /etc/guesthouse/graphics.conf says (the Mac app's choice at boot,
+# guesthouse-graphics.service); /opt/pvg-mesa's own file names the device's.
+cc -O2 -Wall -Wextra -fPIC -shared -pthread -Wl,-soname,libvulkan_route.so \
+	-o "$m/usr/lib/pvg-mesa/libvulkan_route.so" "$t/mesa-pkg/route.c" -ldl
+sed 's|"library_path" *: *"[^"]*"|"library_path": "/usr/lib/pvg-mesa/libvulkan_route.so"|' \
+	"$m/opt/pvg-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json" \
+	> "$m/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json"
+grep -q libvulkan_route "$m/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json" ||
+	{ echo "vm-rpms: no library_path in pvg-mesa's Vulkan driver file"; exit 1; }
+cp "$t/mesa-pkg/graphics.conf" "$m/etc/guesthouse/graphics.conf"
+cp "$t/mesa-pkg/graphics-from-mac" "$m/usr/lib/pvg-mesa/"
+chmod 755 "$m/usr/lib/pvg-mesa/graphics-from-mac"
+mkdir -p "$m/usr/lib/systemd/system/multi-user.target.wants"
+cp "$t/mesa-pkg/guesthouse-graphics.service" "$m/usr/lib/systemd/system/"
+ln -s ../guesthouse-graphics.service "$m/usr/lib/systemd/system/multi-user.target.wants/"
 ln -s /opt/pvg-mesa/lib/gbm/dri_gbm.so "$m/usr/lib64/gbm/pvg_gbm.so"
 cp "$t/mesa-pkg/mesa.env" "$m/etc/guesthouse/mesa.env"
 mkdir -p "$m/opt/pvg-mesa/share/drirc.d"
@@ -220,7 +235,7 @@ spec() {
 # pvg-dkms's postinst and prerm are Fedora's own (the deb's use Debian's
 # DKMS helpers).
 spec "$t/dkms" "$d" noarch driver /etc/modprobe.d/pvg.conf
-spec "$t/mesa-pkg" "$m" aarch64 mesa /etc/guesthouse/mesa.env
+spec "$t/mesa-pkg" "$m" aarch64 mesa /etc/guesthouse/mesa.env /etc/guesthouse/graphics.conf
 spec "$t/kosm-pkg" "$q" aarch64 kosm
 spec "$t/desktop" "$g" noarch - /etc/guesthouse/weston.ini /etc/pam.d/guesthouse-desktop
 spec "$t/gnome" "$n" noarch - /etc/dconf/db/guesthouse.d/10-guesthouse

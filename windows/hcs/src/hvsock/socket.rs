@@ -8,8 +8,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use windows_sys::Win32::Networking::WinSock::{
     AF_HYPERV, FIONBIO, INVALID_SOCKET, POLLWRNORM, SD_BOTH, SO_ERROR, SOCK_STREAM, SOCKADDR, SOCKET,
-    SOCKET_ERROR, SOL_SOCKET, WSAGetLastError, WSAPOLLFD, WSAPoll, WSAStartup, closesocket, connect,
-    getsockopt, ioctlsocket, recv, send, shutdown, socket,
+    SOCKET_ERROR, SOL_SOCKET, WSA_FLAG_OVERLAPPED, WSADuplicateSocketW, WSAGetLastError, WSAPOLLFD,
+    WSAPROTOCOL_INFOW, WSAPoll, WSASocketW, WSAStartup, closesocket, connect, getsockopt, ioctlsocket, recv,
+    send, shutdown, socket,
 };
 use windows_sys::Win32::System::Hypervisor::{HV_PROTOCOL_RAW, SOCKADDR_HV};
 use windows_sys::core::GUID;
@@ -80,6 +81,47 @@ impl HvStream {
         }
         set_blocking(raw, true)?;
         Ok(HvStream { socket: owned })
+    }
+
+    /// What process `pid` needs to make its own copy of this connection (`WSADuplicateSocketW`), for
+    /// handing it to a process that may not connect to a VM itself: a medium-integrity process can't
+    /// (lab, `layer4.md`, "The viewer's rights in the product"). The bytes go to that process, which
+    /// gives them to [`HvStream::from_shared`].
+    pub fn share_with(&self, pid: u32) -> io::Result<Vec<u8>> {
+        let mut info = MaybeUninit::<WSAPROTOCOL_INFOW>::zeroed();
+        // SAFETY: the socket is open; `info` is a place of the size Winsock fills.
+        if unsafe { WSADuplicateSocketW(self.socket.0, pid, info.as_mut_ptr()) } != 0 {
+            return Err(last_error());
+        }
+        // SAFETY: filled above; read as its bytes.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(info.as_ptr().cast::<u8>(), size_of::<WSAPROTOCOL_INFOW>()) };
+        Ok(bytes.to_vec())
+    }
+
+    /// A connection another process handed to this one with [`HvStream::share_with`].
+    pub fn from_shared(info: &[u8]) -> io::Result<HvStream> {
+        if info.len() != size_of::<WSAPROTOCOL_INFOW>() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a socket's protocol information"));
+        }
+        start_winsock()?;
+        // SAFETY: the bytes are a WSAPROTOCOL_INFOW (checked by length; Winsock checks the rest),
+        // copied out unaligned; the socket made from it is owned from here.
+        unsafe {
+            let info = std::ptr::read_unaligned(info.as_ptr().cast::<WSAPROTOCOL_INFOW>());
+            let raw = WSASocketW(
+                info.iAddressFamily,
+                info.iSocketType,
+                info.iProtocol,
+                &info,
+                0,
+                WSA_FLAG_OVERLAPPED,
+            );
+            if raw == INVALID_SOCKET {
+                return Err(last_error());
+            }
+            Ok(HvStream { socket: Arc::new(Owned(raw)) })
+        }
     }
 
     /// Ends the connection in both directions, so a read or write waiting on it returns.

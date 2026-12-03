@@ -29,6 +29,22 @@ serde_json = "1"
 [target.'cfg(windows)'.dependencies]
 # Ending a machine left from an earlier run, and the cards a machine can be given.
 guesthouse-hcs.workspace = true
+# The guest's screen ports, for Guesthouse's own viewer.
+guesthouse-frames-core.workspace = true
+# Starting a machine's viewer in the user's session: an S4U logon with the VM group, cut down, and
+# the process started with its sockets on its input (src/windows/session.rs).
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+] }
 
 # The service manager, the pipe and its security, the store's folder, and the console's certificate.
 [target.'cfg(windows)'.dependencies.windows-sys]

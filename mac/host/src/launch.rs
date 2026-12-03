@@ -15,8 +15,10 @@
 //! (`SOUND_CARD`). A Windows machine's line is run.sh's, plus the relative mouse that both kinds
 //! have beside the tablet, for games (`RELATIVE_MOUSE`). Both get the clipboard's port last.
 //! A Linux machine whose `machine.json` asks for it runs its processors in x86's memory
-//! ordering (`Launch::tso`), and is told so (`TSO_FILE`).
+//! ordering (`Launch::tso`), and is told so (`TSO_FILE`). One whose `machine.json` names its way to
+//! the GPU is told that last (`guest_graphics::FILE`).
 
+use crate::guest_graphics::{FILE as GUEST_GRAPHICS_FILE, VALUES as GUEST_GRAPHICS};
 use guesthouse_basics::text::qemu_value;
 use std::path::{Path, PathBuf};
 
@@ -154,6 +156,9 @@ pub struct Launch {
     /// `machine.json`'s `tso`; the agent turns it off again when its QEMU does not know the option.
     /// Not passed to other guests.
     pub tso: bool,
+    /// A Linux machine's way to the GPU, `pvg` or `kosm` (`guest_graphics::VALUES`), from
+    /// `machine.json` or the app's start. None tells the guest nothing. Not passed to other guests.
+    pub guest_graphics: Option<String>,
     pub cores: u32,
     pub memory_mb: u64,
     pub disk: PathBuf,
@@ -207,6 +212,9 @@ impl Launch {
         }
         let sockets: Vec<&Path> = sockets.into_iter().map(PathBuf::as_path).collect();
         if let Some(problem) = socket_problem(&sockets) {
+            return Some(problem);
+        }
+        if let Some(problem) = self.guest_graphics.as_deref().and_then(crate::guest_graphics::problem) {
             return Some(problem);
         }
         for (what, file) in [
@@ -263,6 +271,10 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         }
         if tso {
             add(&["-fw_cfg", &format!("name={TSO_FILE},string=1")]);
+        }
+        // Only a value the guest takes: `problem` refuses the start for any other.
+        if let Some(way) = launch.guest_graphics.as_deref().filter(|way| GUEST_GRAPHICS.contains(way)) {
+            add(&["-fw_cfg", &format!("name={GUEST_GRAPHICS_FILE},string={way}")]);
         }
     }
     add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd", "-device", "usb-tablet"]);
@@ -402,6 +414,7 @@ mod tests {
             sound: false,
             sound_on: true,
             tso: false,
+            guest_graphics: None,
             cores: 4,
             memory_mb: 6144,
             disk: "/m/win/win.img".into(),
@@ -699,6 +712,35 @@ mod tests {
         for kind in ["windows", "Linux", "other"] {
             let other = qemu_args(&Launch { kind: kind.into(), tso: true, ..guarded() });
             assert!(!other.iter().any(|arg| arg.contains("tso")), "{kind}");
+        }
+    }
+
+    /// A Linux machine that names its way to the GPU is told it last of its firmware files, and
+    /// nothing else moves; without one, or for any other kind, the line is as before. A value the
+    /// guest does not take is never passed, and stops the start.
+    #[test]
+    fn a_linux_machine_is_told_its_way_to_the_gpu_last_and_a_wrong_one_is_refused() {
+        let linux = Launch { kind: LINUX.into(), tso: true, ..guarded() };
+        let plain = qemu_args(&linux);
+        assert!(!plain.iter().any(|arg| arg.contains("guesthouse/graphics")));
+        for way in ["pvg", "kosm"] {
+            let told = Launch { guest_graphics: Some(way.into()), ..linux.clone() };
+            assert!(!told.problem().is_some_and(|problem| problem.contains("GPU")), "{way}");
+            let got = qemu_args(&told);
+            let mut want = plain.clone();
+            let tso = want.iter().position(|arg| arg.contains("guesthouse/tso")).unwrap();
+            let file = format!("name=opt/com.ruxn.guesthouse/graphics,string={way}");
+            want.splice(tso + 1..tso + 1, ["-fw_cfg".to_string(), file]);
+            assert_eq!(got, want, "{way}");
+        }
+        for wrong in ["", "Kosm", "zink", "kosm,file=/etc/passwd"] {
+            let told = Launch { guest_graphics: Some(wrong.into()), ..linux.clone() };
+            assert!(told.problem().unwrap().contains("pvg or kosm"), "{wrong:?}");
+            assert_eq!(qemu_args(&told), plain, "{wrong:?}");
+        }
+        for kind in ["windows", "Linux", "other"] {
+            let other = Launch { kind: kind.into(), guest_graphics: Some("kosm".into()), ..guarded() };
+            assert!(!qemu_args(&other).iter().any(|arg| arg.contains("graphics,string")), "{kind}");
         }
     }
 

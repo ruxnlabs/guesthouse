@@ -6,15 +6,18 @@ members = [
     "windows/app",
     "windows/hcs",
     "windows/host",
+    "windows/screen",
     "windows/service",
     "windows/setup",
     "mac/host",
     "mac/pvg-host",
     "mac/pvg-sys",
+    "guest/linux/presenter",
     "guest/nvapi-shim",
     "guest/p9",
     "guest/scripts",
     "guest/share",
+    "guest/windows/screen-helper",
     "tools/card-check",
     "tools/hcs-boot",
 ]
@@ -41,6 +44,7 @@ default-members = [
     "linux/daemon-shell",
     "shared/download",
     "linux/frame-socket",
+    "shared/frames",
     "shared/guest-names",
     "guest/scripts",
     "windows/hcs",
@@ -50,6 +54,7 @@ default-members = [
     "windows/setup",
     "shared/jail",
     "linux/messages",
+    "guest/linux/presenter",
     "guest/p9",
     "shared/recipes",
     "shared/relay",
@@ -62,6 +67,7 @@ default-members = [
     "shared/snapshot",
     "shared/start-checks",
     "guest/share",
+    "guest/windows/screen-helper",
     "shared/state",
     "windows/service",
     "linux/transport",
@@ -91,6 +97,7 @@ guesthouse-daemon = { path = "linux/daemon" }
 guesthouse-daemon-shell = { path = "linux/daemon-shell" }
 guesthouse-app-core = { path = "linux/app-core" }
 guesthouse-frame-socket = { path = "linux/frame-socket" }
+guesthouse-frames-core = { path = "shared/frames" }
 guesthouse-sensors = { path = "linux/sensors" }
 guesthouse-settings-core = { path = "shared/settings" }
 guesthouse-snapshot-core = { path = "shared/snapshot" }

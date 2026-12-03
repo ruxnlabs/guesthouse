@@ -1,0 +1,11 @@
+[package]
+name = "guesthouse-frames-core"
+description = "The messages a frame's producer and its viewer pass: what the viewer can show, a ring of buffers, each finished picture, its release, HDR light and the cursor. Bytes only, with no socket and nothing that calls the system, so every host can build on it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

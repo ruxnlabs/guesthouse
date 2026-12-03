@@ -999,6 +999,7 @@ dependencies = [
  "guesthouse-catalog-core",
  "guesthouse-daemon",
  "guesthouse-download-core",
+ "guesthouse-frames-core",
  "guesthouse-guest-names-core",
  "guesthouse-idle-core",
  "guesthouse-install-steps-core",
@@ -1163,6 +1164,7 @@ version = "0.14.1"
 dependencies = [
  "guesthouse-backend",
  "guesthouse-backend-standin",
+ "guesthouse-frames-core",
  "guesthouse-messages",
  "log",
 ]
@@ -1206,8 +1208,13 @@ dependencies = [
 name = "guesthouse-frame-socket"
 version = "0.14.1"
 dependencies = [
+ "guesthouse-frames-core",
  "rustix",
 ]
+
+[[package]]
+name = "guesthouse-frames-core"
+version = "0.14.1"
 
 [[package]]
 name = "guesthouse-guest-names-core"
@@ -1338,6 +1345,14 @@ name = "guesthouse-p9"
 version = "0.14.1"
 
 [[package]]
+name = "guesthouse-presenter"
+version = "0.14.1"
+dependencies = [
+ "guesthouse-frames-core",
+ "libc",
+]
+
+[[package]]
 name = "guesthouse-pvg-host"
 version = "0.14.1"
 dependencies = [
@@ -1407,6 +1422,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-screen-helper"
+version = "0.14.1"
+dependencies = [
+ "guesthouse-frames-core",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "guesthouse-screen-windows"
+version = "0.14.1"
+dependencies = [
+ "guesthouse-frames-core",
+ "guesthouse-hcs",
+ "windows",
+ "winresource",
+]
+
+[[package]]
 name = "guesthouse-sensors"
 version = "0.14.1"
 dependencies = [
@@ -1423,12 +1456,14 @@ version = "0.14.1"
 dependencies = [
  "guesthouse-basics",
  "guesthouse-control",
+ "guesthouse-frames-core",
  "guesthouse-hcs",
  "guesthouse-host-windows",
  "guesthouse-relay",
  "guesthouse-remote-view-core",
  "serde",
  "serde_json",
+ "windows",
  "windows-sys 0.61.2",
 ]
 

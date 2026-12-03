@@ -4,6 +4,7 @@
 #include "CursorExporter.h"
 #include "SharedFrameExporter.h"
 #include "..\Guesthouse\HostExporter.h"
+#include "..\Guesthouse\HvExporter.h"
 
 #include <memory>
 
@@ -51,6 +52,8 @@ namespace Microsoft
 			unsigned int m_MonitorIndex;
 			std::unique_ptr<SharedFrameExporter> m_Exporter;
 			std::unique_ptr<Guesthouse::HostExporter> m_HostExporter;
+			// The Windows host's viewer, through slots it makes. Does nothing on the Linux host.
+			std::unique_ptr<Guesthouse::HvExporter> m_HvExporter;
 			std::shared_ptr<Guesthouse::CursorImage> m_CursorImage;
 			std::unique_ptr<CursorExporter> m_CursorExporter;
 		};

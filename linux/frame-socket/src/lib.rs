@@ -15,7 +15,10 @@
 // Linux only: SEQPACKET sockets and file descriptors. Other systems get an empty crate.
 #![cfg(target_os = "linux")]
 
-mod message;
+/// The messages are `guesthouse-frames-core`'s; this module keeps their old paths.
+mod message {
+    pub use guesthouse_frames_core::*;
+}
 mod shared;
 mod socket;
 

@@ -1,0 +1,58 @@
+[package]
+name = "guesthouse-screen-windows"
+description = "A guest's screen on a Windows host, copy-free: its buffers as shared D3D textures, announced on a Hyper-V socket in the shared frame messages, for the app's viewer to draw."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# What the service starts for each machine's screen (src/bin/guesthouse-viewer.rs).
+[[bin]]
+name = "guesthouse-viewer"
+path = "src/bin/guesthouse-viewer.rs"
+
+[target.'cfg(windows)'.dependencies]
+# The frame messages and their wire, and the viewer's side of them (`guest_view`).
+guesthouse-frames-core.workspace = true
+# The Hyper-V socket to the guest's screen.
+guesthouse-hcs.workspace = true
+# D3D11 and DXGI for the shared textures and the swap chain, and the shader compiler for the one
+# small shader that draws them; the window, and its monitor's refresh (the display configuration); tokens, processes and gdi32's export for registering as
+# a VM's display process.
+windows = { version = "0.62", features = [
+    "Win32_Devices_Display",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Environment",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+# The viewer's icon (build.rs), as the app embeds its own.
+winresource = "0.1"
+
+[lints]
+workspace = true

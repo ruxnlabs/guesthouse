@@ -495,4 +495,6 @@ void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg)
 	seq_printf(m, "kosm: regions %llu (%llu bytes now, %llu refused), kring records %llu room waits %llu, fences %llu late %llu\n",
 		   c.regions, c.region_bytes, c.region_fails, c.kring_records,
 		   c.kring_room_waits, c.fences, c.fences_late);
+	seq_printf(m, "kosm: allocations retried %llu won %llu, refused at once %llu, contexts ended with their owner %llu\n",
+		   c.alloc_retried, c.alloc_won, c.alloc_full, c.owner_ends);
 }

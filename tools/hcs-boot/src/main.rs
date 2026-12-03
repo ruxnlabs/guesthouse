@@ -122,6 +122,8 @@ impl Options {
             edition: self.edition.clone(),
             size_gb: self.size_gb,
             gpu: self.gpu_choice(),
+            // A Linux guest's desktop is the service's to ask for; this tool makes plain machines.
+            desktop: None,
         }
     }
 

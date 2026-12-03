@@ -323,6 +323,8 @@ void CursorExporter::Run()
 					picture.hotX = static_cast<std::uint32_t>(m_CachedShape.XHot);
 					picture.hotY = static_cast<std::uint32_t>(m_CachedShape.YHot);
 					m_HostLink.SendShape(picture, m_CachedShape.Buffer.data());
+					Guesthouse::HvHostLink::Get().SendCursorShape(picture.shape, picture.width, picture.height, picture.pitch,
+					                                              picture.hotX, picture.hotY, m_CachedShape.Buffer.data());
 				}
 			}
 			else
@@ -361,6 +363,7 @@ void CursorExporter::Run()
 		{
 			m_Image->SetPosition(visibility != 0, m_LastX, m_LastY);
 			m_HostLink.SendMove(m_LastX, m_LastY, visibility != 0, queryResult.SdrWhiteLevelNits);
+			Guesthouse::HvHostLink::Get().SendCursorMove(m_LastX, m_LastY, visibility != 0, queryResult.SdrWhiteLevelNits);
 			m_Image->SetDrawnByViewer(m_HostLink.ViewerDrawsIt());
 		}
 

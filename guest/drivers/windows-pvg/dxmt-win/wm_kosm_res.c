@@ -750,13 +750,14 @@ obj_handle_t wm_kosm_new_texture(struct WMTTextureInfo *info)
 
 	if (!tid)
 		return 0;
-	if (wm_surface_wanted(info)) {
+	if (wm_surface_kosm_wanted(info)) {
 		ULONG sh = 0;
 		ULONG64 token = 0;
 		uint32_t reg = 0, ser = 0, sw = 0, shh = 0, spitch = 0;
 
 		if (!wm_surface_pvg_acquire(info, &sh, &token) ||
-		    !wm_kosm_region_import_surface(token, &reg, &ser, &sw, &shh, &spitch)) {
+		    !wm_kosm_region_import_surface(token, wm_base_format(info->pixel_format),
+						   &reg, &ser, &sw, &shh, &spitch)) {
 			if (sh)
 				wm_surface_release(sh);
 			wm_kosm_free_id(tid);

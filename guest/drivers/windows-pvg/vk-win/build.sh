@@ -119,7 +119,7 @@ setup_arch() {
 	if [ "$arch" = x86 ]; then
 		set -- -Dc_link_args="-static -s -Wl,--kill-at" -Dcpp_link_args="-static -s -Wl,--kill-at"
 	fi
-	bridge=${RUXN_VK_BRIDGE:-pvg}
+	bridge=${RUXN_VK_BRIDGE:-kosm}
 	bridge_tag="$bdir/.ruxn-bridge"
 	if [ -f "$bdir/build.ninja" ] && [ "$(cat "$bridge_tag" 2>/dev/null || true)" != "$bridge" ]; then
 		rm -rf "$bdir"

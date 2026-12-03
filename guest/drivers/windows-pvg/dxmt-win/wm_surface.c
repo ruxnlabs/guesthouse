@@ -135,6 +135,21 @@ bool wm_surface_wanted(const struct WMTTextureInfo *info)
 		fmt == WMTPixelFormatRGB10A2Uint || fmt == WMTPixelFormatBGR10A2Unorm);
 }
 
+bool wm_surface_kosm_wanted(const struct WMTTextureInfo *info)
+{
+	uint32_t fmt;
+
+	if (!wm_surface_wanted(info))
+		return false;
+	fmt = wm_base_format(info->pixel_format);
+	if (fmt == WMTPixelFormatBGRA8Unorm || fmt == WMTPixelFormatBGRA8Unorm_sRGB ||
+	    fmt == WMTPixelFormatRGBA8Unorm || fmt == WMTPixelFormatRGBA8Unorm_sRGB ||
+	    fmt == WMTPixelFormatRGB10A2Unorm || fmt == WMTPixelFormatBGR10A2Unorm)
+		return true;
+	memset(&request, 0, sizeof(request));
+	return false;
+}
+
 // A new surface of this process's, `width` pixels wide, exported: its
 // handle and token.
 static bool new_surface(UINT width, ULONG *handle, ULONG64 *token)

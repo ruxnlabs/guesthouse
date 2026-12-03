@@ -38,8 +38,6 @@ mod preferences;
 mod remote_view;
 #[cfg(windows)]
 mod report;
-#[cfg(windows)]
-mod screen;
 #[cfg(any(windows, test))]
 mod shell;
 #[cfg(windows)]

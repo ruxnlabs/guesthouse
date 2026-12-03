@@ -50,6 +50,9 @@ pub enum Request {
     End { name: String },
     /// What the remoteman viewer needs to show a Windows guest's screen.
     Screen { name: String },
+    /// Shows a running machine's screen in Guesthouse's own viewer, which the service starts in the
+    /// user's session. Refused when the guest has no screen for it (no presenter or display driver).
+    View { name: String },
     /// Deletes a machine that isn't running, with its disks.
     Delete { name: String },
     /// Lets a stopped machine's disk grow to `size_gb`. A disk only grows. The guest's last
@@ -191,6 +194,9 @@ pub struct NewMachine {
     /// than one sends `share`, one or none, which reads as a list of it.
     #[serde(default, alias = "share", deserialize_with = "shares_or_share")]
     pub shares: Vec<Share>,
+    /// An Ubuntu guest's desktop, or none for a server. An older app sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<Desktop>,
 }
 
 /// How a machine's network card reaches the network.
@@ -449,6 +455,10 @@ pub enum Answer {
 pub struct Machine {
     pub name: String,
     pub system: System,
+    /// A Linux guest's desktop, which Open screen shows; none for a server, and a service from
+    /// before desktops doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<Desktop>,
     pub state: State,
     /// Whether its first boot has set it up, after which it boots with its card.
     pub set_up: bool,
@@ -538,6 +548,15 @@ pub struct SnapshotInfo {
 pub enum System {
     Windows,
     Linux,
+}
+
+/// The desktop a Linux guest is made with, drawn by the host's GPU and shown in Guesthouse's own
+/// viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Desktop {
+    Gnome,
+    Plasma,
 }
 
 /// A card that can be shared with a guest.

@@ -242,3 +242,9 @@ class 0x2 NV01_CONTEXT_DMA video encoding wants a window on its own memory. The 
 ctrl 0x20802209 NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO the CUDA runtime reads it as it starts. Read only, one NvU32 the driver writes, and the device forwards it at 4 bytes and no other size
 ctrl 0x20809001 no public name. The CUDA runtime won't start without the driver's answer. The device sends its own copy of the one question NVIDIA's library asks, at 8 bytes, never the guest's bytes
 ctrl 0x2080a026 no public name. The CUDA runtime won't start without the driver's answer. The device sends its own copy of the one question NVIDIA's library asks, at 532 bytes, never the guest's bytes
+ctrl 0x801b01 NV0080_CTRL_CMD_NVENC_GET_CAPS NVENC on the 30 series reads what the card can do in the form with a pointer. Read only, and the device knows its pointer
+ctrl 0x20808165 no public name. NVENC on the 30 series asks it as it opens a session, where the 50 series asks 0x20808163. The device forwards it at 1 byte and no other size
+ctrl 0x2080a028 no public name. NVENC on the 30 series asks it as it opens a session. The device sends its own copy of the one question NVIDIA's library asks, at 2192 bytes, never the guest's bytes
+ctrl 0x2080016d NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS nvidia-smi's encoder readings, and NVENC on the 30 series with driver 615. Read only, three NvU32 the driver writes, and the device forwards it at 12 bytes and no other size
+ctrl 0x3d0c NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD CUDA takes Vulkan memory in with it, as a streaming host that captures with Vulkan and encodes with CUDA does. The device translates the fd
+ctrl 0x410110 NV0041_CTRL_CMD_GET_SURFACE_INFO what a memory object is like, asked as Vulkan memory goes to CUDA. Read only, and the device knows its pointer

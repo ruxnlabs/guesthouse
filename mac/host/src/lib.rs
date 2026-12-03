@@ -15,6 +15,7 @@ pub mod create;
 pub mod driver_update;
 pub mod driver_update_ffi;
 pub mod driver_version;
+pub mod guest_graphics;
 pub mod input;
 pub mod install;
 pub mod keyboard_layout;

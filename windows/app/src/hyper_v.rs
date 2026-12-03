@@ -238,6 +238,7 @@ mod tests {
         Machine {
             name: name.to_owned(),
             system: System::Windows,
+            desktop: None,
             state,
             set_up: true,
             memory_mb: 8192,

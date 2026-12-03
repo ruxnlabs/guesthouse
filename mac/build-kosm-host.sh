@@ -19,8 +19,8 @@ set -eu
 # The commit of ruxnlabs/mesa whose Kosmodrom this Guesthouse speaks: its protocol is
 # bridge/remote/kosm_protocol.h, the same file as guest/drivers/linux-pvg/driver/kosm_protocol.h.
 MESA_URL=https://github.com/ruxnlabs/mesa.git
-MESA_COMMIT=31fff7dab5680c5dfd4c959d562142e48124726a
-MESA_TREE=c1b9d1403eb71972aa6a113690916b5f8d605655
+MESA_COMMIT=9b61e46fe1b28d24c62a57a52bb3feb7eb41ef52
+MESA_TREE=cfd77a3637964cdfcce238057020c68da567de12
 MAKO=1.3.10
 PYYAML=6.0.2
 

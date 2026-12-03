@@ -182,9 +182,9 @@ impl MachineControl for AgentControl {
             self.tools.qemu.as_deref(),
             None,
             self.tools.pvg_host.as_deref(),
-            // The installer is not told; the first start from the app is.
-            None,
-            None,
+            // The installer is not told its scale and rate; the first start from the app is. Its
+            // way to the GPU is what machine.json says.
+            super::StartAsk::default(),
         )
     }
 

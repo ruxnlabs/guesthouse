@@ -10,5 +10,8 @@ Description: Guesthouse: Vulkan and GL for the Mac's graphics device
  /opt/pvg-mesa beside Fedora's Mesa. GBM's backend for the pvg device, the
  Vulkan driver file, and glvnd's vendor file while a card of pvg's is there
  make it the one used on that device; without it Fedora's Mesa answers.
+ The Vulkan driver file names a small library that sends each program
+ to this driver or to Kosmodrom's (kosm-mesa), as
+ /etc/guesthouse/graphics.conf says.
  .
  Built from @SOURCE@.

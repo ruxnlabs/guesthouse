@@ -70,9 +70,21 @@ class AllowList(unittest.TestCase):
         # It asks for this one too, and starts and runs without it.
         self.assertFalse([entry for entry in self.entries() if entry[1] == "0x2080a084"])
 
-    def test_its_two_neighbours_stay_refused(self):
-        for control in ("0x20808164", "0x20808165"):
-            self.assertFalse([entry for entry in self.entries() if entry[1] == control])
+    def test_nvenc_on_the_30_series_has_what_it_needs(self):
+        # An RTX 3080 Ti asks these where a 50 series card doesn't. The device holds each to its size, or sends its
+        # own copy of the question.
+        for control in ("0x801b01", "0x20808165", "0x2080a028", "0x2080016d"):
+            self.assertIn(("ctrl", control), self.entries())
+
+    def test_cuda_can_take_vulkan_memory_in(self):
+        # A streaming host that captures with Vulkan and encodes through CUDA stops without the first, and sends no
+        # frame without the second.
+        for control in ("0x3d0c", "0x410110"):
+            self.assertIn(("ctrl", control), self.entries())
+
+    def test_its_other_neighbour_stays_refused(self):
+        # NVENC asks it on the 30 series too, and runs without it.
+        self.assertFalse([entry for entry in self.entries() if entry[1] == "0x20808164"])
 
 
 class Units(unittest.TestCase):

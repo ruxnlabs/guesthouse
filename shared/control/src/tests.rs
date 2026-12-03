@@ -21,9 +21,16 @@ fn requests_are_tagged_by_what_they_ask() {
         tpm: true,
         network: true,
         shares: Vec::new(),
+        desktop: Some(Desktop::Plasma),
     };
     let value = serde_json::to_value(Request::Create { machine: new }).unwrap();
     assert_eq!(value["machine"]["card"], json!({"card": "named", "name": "NVIDIA GeForce RTX 5090"}));
+    assert_eq!(value["machine"]["desktop"], json!("plasma"));
+    // An older app sends no desktop: a server.
+    let older: NewMachine = serde_json::from_value(json!({"name": "u", "image": "u.iso", "memory_mb": 8192,
+        "processors": 4, "size_gb": 128, "card": {"card": "default"}}))
+    .unwrap();
+    assert_eq!(older.desktop, None);
     let older: Request = serde_json::from_value(json!({"ask": "change", "name": "win", "settings": {
         "memory_mb": 16384, "processors": 8, "card": {"card": "none"}, "nvapi_wrapper": true
     }}))

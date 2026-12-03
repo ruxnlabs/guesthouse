@@ -10,6 +10,8 @@ struct Pretend {
     fail_prepare: bool,
     linux_installer: Option<PathBuf>,
     ended: Mutex<Vec<String>>,
+    /// Each viewer asked for: the machine's ID, and whether it's a Linux guest.
+    viewers: Mutex<Vec<(String, bool)>>,
     booted: Mutex<Vec<BootSettings>>,
     prepared: Mutex<Vec<PrepareSettings>>,
     grown: Mutex<Vec<u64>>,
@@ -187,6 +189,11 @@ impl Work for Pretend {
 
     fn end(&self, id: &str) {
         self.ended.lock().unwrap().push(id.to_owned());
+    }
+
+    fn open_viewer(&self, id: &str, _name: &str, linux: bool) -> Result<(), String> {
+        self.viewers.lock().unwrap().push((id.to_owned(), linux));
+        Ok(())
     }
 
     fn files_owner(&self, path: &Path) -> Option<String> {
@@ -388,6 +395,7 @@ fn new_machine(setup: &Setup, name: &str) -> NewMachine {
         tpm: true,
         network: true,
         shares: Vec::new(),
+        desktop: None,
     }
 }
 
@@ -411,54 +419,6 @@ fn wait_for(service: &Arc<Service<Pretend>>, name: &str, state: State) {
         thread::sleep(Duration::from_millis(5));
     }
     panic!("{name} never became {state:?}");
-}
-
-#[test]
-fn a_new_machine_is_made_with_its_events_then_done() {
-    let setup = setup("create", Pretend::default());
-    let answers = ask(&setup.service, Request::Create { machine: new_machine(&setup, "win") });
-    assert_eq!(answers.first(), Some(&Answer::Event { event: Event::State(State::Installing) }));
-    assert!(answers.contains(&Answer::Event { event: Event::Note("making the disk".into()) }));
-    assert_eq!(answers.last(), Some(&Answer::Done { reason: None }));
-    let machines = status(&setup.service);
-    assert_eq!(machines.len(), 1);
-    assert_eq!(
-        (machines[0].state, machines[0].card.as_deref()),
-        (State::Off, Some("NVIDIA GeForce RTX 5090"))
-    );
-    assert_eq!(setup.service.machines().store.load().len(), 1, "its settings are kept");
-}
-
-#[test]
-fn a_machine_that_couldnt_be_made_is_gone_and_its_name_free() {
-    let setup = setup("failed", Pretend { fail_prepare: true, ..Pretend::default() });
-    let answers = ask(&setup.service, Request::Create { machine: new_machine(&setup, "win") });
-    assert_eq!(answers.last(), Some(&Answer::Done { reason: Some("the image is broken".into()) }));
-    assert!(status(&setup.service).is_empty());
-    assert!(!setup.service.machines().store.folder("win").exists());
-}
-
-#[test]
-fn what_the_app_asks_for_is_kept_to_the_services_rules() {
-    let setup = setup("rules", Pretend::default());
-    let refused = |machine: NewMachine| {
-        matches!(ask(&setup.service, Request::Create { machine }).as_slice(), [Answer::Refused { .. }])
-    };
-    assert!(refused(NewMachine { name: "con".into(), ..new_machine(&setup, "x") }));
-    assert!(refused(NewMachine { memory_mb: 1, ..new_machine(&setup, "x") }));
-    assert!(refused(NewMachine { memory_mb: u64::MAX, ..new_machine(&setup, "x") }));
-    assert!(refused(NewMachine { processors: 0, ..new_machine(&setup, "x") }));
-    assert!(refused(NewMachine { size_gb: u64::MAX, ..new_machine(&setup, "x") }));
-    assert!(refused(NewMachine { image: PathBuf::from("relative.iso"), ..new_machine(&setup, "x") }));
-    assert!(refused(NewMachine {
-        image: PathBuf::from(r"\\server\share\x.iso"),
-        ..new_machine(&setup, "x")
-    }));
-    assert!(refused(NewMachine { image: setup.root.join("missing.iso"), ..new_machine(&setup, "x") }));
-    assert!(status(&setup.service).is_empty());
-
-    ask(&setup.service, Request::Create { machine: new_machine(&setup, "win") });
-    assert!(refused(new_machine(&setup, "WIN")), "names are the same whatever their case");
 }
 
 #[test]
@@ -990,113 +950,6 @@ fn turning_the_network_off_forgets_the_guests_address() {
     assert_eq!(status(service)[0].address, None);
 }
 
-/// A made machine, set up as its first boot would, with nothing going on.
-fn set_up(setup: &Setup, name: &str) {
-    ask(&setup.service, Request::Create { machine: new_machine(setup, name) });
-    let disk = setup.service.machines().store.disk(name);
-    Record { installed: true, ..Record::load(&disk).unwrap() }.save(&disk).unwrap();
-}
-
-/// Waits for the service to finish what it's doing to a machine in the background.
-fn wait_idle(service: &Arc<Service<Pretend>>, name: &str) {
-    for _ in 0..400 {
-        if service.machines().lock()[name].idle() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    panic!("{name} stayed busy");
-}
-
-fn shown_snapshots(service: &Arc<Service<Pretend>>) -> Vec<SnapshotInfo> {
-    status(service)[0].snapshots.clone()
-}
-
-#[test]
-fn a_set_up_machine_has_snapshots_taken_gone_back_to_and_deleted() {
-    let setup = setup("snapshots", Pretend::default());
-    let service = &setup.service;
-    set_up(&setup, "win");
-    let snapshot = |label: &str| ask(service, Request::Snapshot { name: "win".into(), label: label.into() });
-
-    assert_eq!(snapshot(" clean "), [Answer::Ok]);
-    wait_idle(service, "win");
-    let shown = shown_snapshots(service);
-    assert_eq!((shown.len(), shown[0].label.as_str(), shown[0].current), (1, "clean", true));
-    assert!(
-        matches!(
-            ask(service, Request::Grow { name: "win".into(), size_gb: 512 }).as_slice(),
-            [Answer::Refused { .. }]
-        ),
-        "a disk with snapshots doesn't grow"
-    );
-
-    snapshot("later");
-    wait_idle(service, "win");
-    let first = shown_snapshots(service)[0].id;
-    assert_eq!(ask(service, Request::Revert { name: "win".into(), id: first }), [Answer::Ok]);
-    wait_idle(service, "win");
-    let shown = shown_snapshots(service);
-    assert_eq!(shown.iter().map(|s| s.current).collect::<Vec<_>>(), [true, false]);
-
-    for snapshot in shown {
-        assert_eq!(
-            ask(service, Request::DeleteSnapshot { name: "win".into(), id: snapshot.id }),
-            [Answer::Ok]
-        );
-        wait_idle(service, "win");
-    }
-    assert!(shown_snapshots(service).is_empty());
-    assert_eq!(
-        ask(service, Request::Grow { name: "win".into(), size_gb: 512 }),
-        [Answer::Ok],
-        "it grows again"
-    );
-    let (history, _) = service.machines().watch("win").unwrap();
-    assert!(history.contains(&Event::Note("Took the snapshot clean.".into())));
-}
-
-#[test]
-fn snapshots_are_kept_to_the_services_rules() {
-    let setup = setup("snapshot-rules", Pretend::default());
-    let service = &setup.service;
-    ask(service, Request::Create { machine: new_machine(&setup, "new") });
-    let refused = |request| matches!(ask(service, request).as_slice(), [Answer::Refused { .. }]);
-    assert!(refused(Request::Snapshot { name: "new".into(), label: "x".into() }), "not before it's set up");
-
-    set_up(&setup, "win");
-    assert!(refused(Request::Snapshot { name: "win".into(), label: "  ".into() }));
-    assert!(refused(Request::Snapshot { name: "win".into(), label: "a\nb".into() }));
-    assert!(refused(Request::Snapshot { name: "win".into(), label: "x".repeat(61) }));
-    assert!(refused(Request::Revert { name: "win".into(), id: 7 }), "only an ID it has");
-    assert!(refused(Request::DeleteSnapshot { name: "win".into(), id: 0 }));
-
-    ask(service, Request::Start { name: "win".into() });
-    wait_for(service, "win", State::Running);
-    assert!(refused(Request::Snapshot { name: "win".into(), label: "x".into() }), "not while it runs");
-    ask(service, Request::Stop { name: "win".into() });
-    wait_for(service, "win", State::Off);
-}
-
-#[test]
-fn a_busy_machine_says_so_and_does_nothing_else_meanwhile() {
-    let setup = setup("busy", Pretend::default());
-    let service = &setup.service;
-    set_up(&setup, "win");
-    service.machines().lock().get_mut("win").unwrap().busy = Some("Deleting the snapshot x".into());
-    assert_eq!(status(service)[0].working.as_deref(), Some("Deleting the snapshot x"));
-    for request in [
-        Request::Start { name: "win".into() },
-        Request::Delete { name: "win".into() },
-        Request::Snapshot { name: "win".into(), label: "y".into() },
-    ] {
-        match ask(service, request).as_slice() {
-            [Answer::Refused { reason }] => assert!(reason.contains("deleting the snapshot x"), "{reason}"),
-            other => panic!("{other:?}"),
-        }
-    }
-}
-
 /// A report's answers: each file with its text, each file that was missing and why, and every answer.
 type Report = (Vec<(String, String)>, Vec<(String, String)>, Vec<Answer>);
 
@@ -1220,6 +1073,7 @@ fn a_file_that_is_a_link_is_not_followed() {
     assert!(missing.iter().any(|(name, reason)| name == "events.log" && reason.contains("plain file")));
 }
 
+mod create;
 mod hyper_v;
 mod image;
 mod nested;
@@ -1231,6 +1085,9 @@ mod remote_view;
 mod remote_view_ports;
 mod reports;
 mod snapshot_labels;
+mod snapshots;
+mod viewer;
+use snapshots::{set_up, wait_idle};
 mod start_refusals;
 use network::FakeNet;
 

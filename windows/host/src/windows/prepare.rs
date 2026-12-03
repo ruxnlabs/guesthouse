@@ -45,8 +45,14 @@ pub fn prepare(settings: &PrepareSettings, sink: &dyn Sink) -> Result<(), String
     let is_iso = image.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("iso"));
     let (_iso, wim) = if is_iso {
         let (iso, root) = attach_iso(&image)?;
-        if root.join(guest::linux::INSTALLER_KERNEL).is_file() {
-            return linux::prepare(settings, &disk, &image, &root, card.as_ref(), sink);
+        if let Some(distro) = guest::linux::Distro::of(&root) {
+            return linux::prepare(settings, &disk, &image, &root, distro, card.as_ref(), sink);
+        }
+        if settings.desktop.is_some() {
+            return Err(format!(
+                "{} is a Windows image, which has its own desktop: a desktop is chosen for an Ubuntu or Fedora image.",
+                image.display()
+            ));
         }
         let wim = ["install.wim", "install.esd"]
             .iter()
@@ -55,7 +61,7 @@ pub fn prepare(settings: &PrepareSettings, sink: &dyn Sink) -> Result<(), String
             .ok_or_else(|| {
                 format!(
                     "{} is neither a Windows ISO, with sources\\install.wim or install.esd, nor an \
-                     Ubuntu installer, with casper\\vmlinuz.",
+                     Ubuntu or Fedora installer, with casper\\vmlinuz or images\\pxeboot\\vmlinuz.",
                     image.display()
                 )
             })?;
@@ -116,6 +122,7 @@ fn fill(
 ) -> Result<(), String> {
     let (_attached, number) = attach_new(disk_path)?;
     let [system, windows] = free_letters()?;
+    let _letters = HeldLetters(vec![system, windows]);
     diskpart(
         number,
         &format!(
@@ -188,6 +195,18 @@ pub(super) fn write_account(disk: &Path, user: &str, password: &str, sink: &dyn 
         .map_err(|error| format!("{}: {error}", account.display()))?;
     sink.note(format!("Done. The guest's administrator and password are in {}.", account.display()));
     Ok(())
+}
+
+/// Drive letters a make gave the disks it writes, taken back when it ends, done or not, while the
+/// disk is still attached: declare it after the attached disk, so it goes first.
+pub(super) struct HeldLetters(pub Vec<char>);
+
+impl Drop for HeldLetters {
+    fn drop(&mut self) {
+        for letter in &self.0 {
+            let _ = disk::release_letter(*letter);
+        }
+    }
 }
 
 /// Drive letters nothing uses or keeps, from the end of the alphabet, for a new disk's partitions

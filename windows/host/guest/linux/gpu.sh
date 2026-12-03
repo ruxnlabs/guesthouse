@@ -1,8 +1,8 @@
 #!/bin/sh
 # Runs at every start of a Linux guest on a Windows host. It makes sure the network card asks for an
 # address, puts the host's GPU files from the files disk at /usr/lib/wsl, where WSL has them, loads
-# dxgkrnl, the guest's half of GPU-PV, building it first if this kernel has none, and says on the
-# serial port what came of each.
+# dxgkrnl, the guest's half of GPU-PV, building it first if this kernel has none (and ghkms, the
+# desktop's display, on a machine made with one), and says on the serial port what came of each.
 set -u
 here=$(dirname "$0")
 say() {
@@ -35,9 +35,9 @@ printf 'kernel.printk = 3 4 1 3\n' > /etc/sysctl.d/90-guesthouse-console.conf
 sysctl -q -p /etc/sysctl.d/90-guesthouse-console.conf
 
 # Hyper-V's network card, by its driver, so it asks for an address whatever its MAC, which the
-# installer's own settings may be tied to.
+# installer's own settings may be tied to. Fedora's NetworkManager asks on every card as it is.
 netplan=/etc/netplan/90-guesthouse.yaml
-if [ ! -f "$netplan" ]; then
+if command -v netplan > /dev/null && [ ! -f "$netplan" ]; then
     printf 'network:\n  version: 2\n  ethernets:\n    guesthouse:\n      match:\n        driver: hv_netvsc\n      dhcp4: true\n' > "$netplan"
     chmod 600 "$netplan"
     netplan apply 2>&1 | say_each netplan
@@ -114,7 +114,12 @@ if [ -f "$here/ssh-from.sh" ] && [ -d /etc/ssh/sshd_config.d ]; then
         if [ -f "$ssh_from" ]; then cp "$ssh_from" "$ssh_from.old"; fi
         mv "$ssh_from.new" "$ssh_from"
         if said=$(sshd -t 2>&1); then
-            systemctl try-reload-or-restart ssh.service 2>&1 | say_each ssh
+            # sshd is ssh.service on Ubuntu, sshd.service on Fedora.
+            for unit in ssh.service sshd.service; do
+                if systemctl cat "$unit" > /dev/null 2>&1; then
+                    systemctl try-reload-or-restart "$unit" 2>&1 | say_each ssh
+                fi
+            done
         else
             printf '%s\n' "$said" | say_each ssh
             if [ -f "$ssh_from.old" ]; then mv "$ssh_from.old" "$ssh_from"; else rm -f "$ssh_from"; fi
@@ -133,6 +138,19 @@ if ! modprobe dxgkrnl 2> /dev/null; then
         say "dxgkrnl: built"
     else
         say "dxgkrnl: the build failed, and its log's end follows"
+        tail -n 30 "$log" | say_each build
+    fi
+fi
+
+# A machine made with a desktop draws it on ghkms, built for each kernel like dxgkrnl, and after
+# it, which brings the compiler. The display manager and the presenter wait for this script.
+if [ -f /etc/guesthouse/desktop ] && ! modprobe ghkms 2> /dev/null; then
+    say "ghkms: building it for $(uname -r)"
+    log=/var/log/guesthouse-ghkms.log
+    if sh "$here/ghkms/build.sh" > "$log" 2>&1 && modprobe ghkms; then
+        say "ghkms: built"
+    else
+        say "ghkms: the build failed, and its log's end follows"
         tail -n 30 "$log" | say_each build
     fi
 fi

@@ -1,17 +1,15 @@
 //! The keyboard and pointer of an Ubuntu guest on the GPU. Its desktop runs on the forwarded card, where
 //! QEMU's own input has no way in, so these go down a serial port to the guest's session, a line each.
-//! Nothing here ever waits, for the same reason as QEMU's input.
+//! Nothing here ever waits, for the same reason as QEMU's input. The lines are the shared ones
+//! (`guesthouse_frames_core::input`), which the Windows host's viewer sends too.
 
 use std::io::{self, ErrorKind};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
-/// Linux's numbers for the mouse buttons, as the guest's session wants them.
-const BUTTON_LEFT: u32 = 272;
-const BUTTON_RIGHT: u32 = 273;
-const BUTTON_MIDDLE: u32 = 274;
-const BUTTON_SIDE: u32 = 275;
-const BUTTON_EXTRA: u32 = 276;
+use guesthouse_frames_core::input::{
+    AXIS_VERTICAL, BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, Input,
+};
 
 pub struct ForwardedInput {
     stream: UnixStream,
@@ -30,8 +28,8 @@ impl ForwardedInput {
 
     /// A line that can't go now is dropped: the next motion says the same thing, and a late key press
     /// is worse than a lost one.
-    fn send(&mut self, line: &str) {
-        let text = format!("{line}\n");
+    fn send(&mut self, input: Input) {
+        let text = format!("{}\n", input.line());
         let flags = rustix::net::SendFlags::DONTWAIT | rustix::net::SendFlags::NOSIGNAL;
         match rustix::net::send(&self.stream, text.as_bytes(), flags).map_err(io::Error::from) {
             Err(error) if error.kind() != ErrorKind::WouldBlock => self.alive = false,
@@ -41,7 +39,7 @@ impl ForwardedInput {
 
     /// `x` and `y` are in the picture's own pixels.
     pub fn move_to(&mut self, x: f64, y: f64) {
-        self.send(&format!("m {x:.1} {y:.1}"));
+        self.send(Input::MoveTo { x, y });
     }
 
     pub fn button(&mut self, name: &str, down: bool) {
@@ -52,15 +50,15 @@ impl ForwardedInput {
             "extra" => BUTTON_EXTRA,
             _ => BUTTON_LEFT,
         };
-        self.send(&format!("b {code} {}", u8::from(down)));
+        self.send(Input::Button { code, down });
     }
 
     pub fn key(&mut self, code: u32, down: bool) {
-        self.send(&format!("k {code} {}", u8::from(down)));
+        self.send(Input::Key { code, down });
     }
 
     pub fn scroll(&mut self, steps: i32) {
-        self.send(&format!("a 0 {steps}"));
+        self.send(Input::Scroll { axis: AXIS_VERTICAL, steps });
     }
 }
 
