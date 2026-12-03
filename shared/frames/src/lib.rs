@@ -4,10 +4,11 @@
 //! buffer is handed over, is the transport's: `guesthouse-frame-socket` on a Linux host sends each
 //! as one SEQPACKET packet with file descriptors alongside; [`wire`] carries them on a guest's
 //! byte stream (a Hyper-V socket), with the handles of each slot beside the ring. [`slots`] is a
-//! producer's account of who has each slot.
+//! producer's account of who has each slot, and [`viewing`] a viewer's rules for the frames it gets.
 
 mod message;
 pub mod slots;
+pub mod viewing;
 pub mod wire;
 
 pub use message::{
