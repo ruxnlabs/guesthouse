@@ -153,7 +153,8 @@ fn a_request_after_the_host_left_is_not_run() {
 
 /// The reader's C#, from the agent, in a file of its own.
 fn reader_source(scratch: &Scratch) -> PathBuf {
-    let text = fs::read_to_string(guest_script("agent.ps1")).unwrap();
+    // A Windows checkout has the script's lines end in CRLF.
+    let text = fs::read_to_string(guest_script("agent.ps1")).unwrap().replace("\r\n", "\n");
     let start = text.find("$portSource = @'\n").expect("the agent has its reader's source")
         + "$portSource = @'\n".len();
     let end = start + text[start..].find("\n'@").expect("to its end");
