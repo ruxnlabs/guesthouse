@@ -133,6 +133,8 @@ printf '[Daemon]\nAutolock=false\nLockOnResume=false\n' > "$home/.config/kscreen
 # Plasma dims an idle screen and turns it off (seen: a dimmed desktop in the viewer), and sleeps.
 printf '[AC][Display]\nDimDisplayWhenIdle=false\nTurnOffDisplayWhenIdle=false\n\n[AC][SuspendAndShutdown]\nAutoSuspendAction=0\n' \
     > "$home/.config/powerdevilrc"
+# Plasma's Welcome Center opens at the first login unless it has seen this Plasma (seen on Fedora).
+printf '[General]\nLastSeenVersion=99.0.0\nShowUpdatePage=false\n' > "$home/.config/plasma-welcomerc"
 in_target chown -R "$user:$user" "/home/$user/.config"
 # A virtual machine doesn't sleep or lock on its own: the host's own lock covers it.
 in_target systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target

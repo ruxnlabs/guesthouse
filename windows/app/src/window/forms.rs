@@ -65,7 +65,7 @@ pub fn new_page(main: &Main, context: &ViewContext<Main>) -> View {
     ));
     let image_row = row_under(
         "Image",
-        "A Windows 11 ISO, or its install.wim or install.esd, or an Ubuntu Server ISO.",
+        "A Windows 11 ISO, or its install.wim or install.esd, or an Ubuntu Server or Fedora ISO.",
         image.into(),
     );
     let user_problem = guesthouse_control::user_problem(form.user.trim());
@@ -105,7 +105,7 @@ pub fn new_page(main: &Main, context: &ViewContext<Main>) -> View {
         .on_selection_changed(context.callback(Message::Edition));
     let edition_row = row(
         "Edition",
-        &["Which of a Windows image's editions to install. An Ubuntu image has one."],
+        &["Which of a Windows image's editions to install. An Ubuntu or Fedora image has one."],
         Some(edition.into()),
     );
     let desktop = ComboBox::new()
@@ -117,7 +117,7 @@ pub fn new_page(main: &Main, context: &ViewContext<Main>) -> View {
         .on_selection_changed(context.callback(Message::Desktop));
     let desktop_row = row(
         "Desktop",
-        &["An Ubuntu image's desktop, drawn by this PC's card and shown by Open screen. It comes from            Ubuntu's archive as the machine installs. A Windows image has its own."],
+        &["An Ubuntu or Fedora image's desktop, drawn by this PC's card and shown by Open screen. It comes from the distribution's own packages as the machine installs. A Windows image has its own."],
         Some(desktop.into()),
     );
     let location = Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(8.0).children((
