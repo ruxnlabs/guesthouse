@@ -34,6 +34,9 @@ const DISPLAY_DRIVER_FOLDER: &str = "display-driver";
 /// Where the program folder keeps Microsoft's installer of OpenSSH for Windows, which a release brings
 /// for a guest's SSH. A build from source may have none.
 const OPENSSH_INSTALLER: &str = "openssh/OpenSSH-Win64.msi";
+/// Where the program folder keeps virtio-win's serial driver, which a release brings for the agent's
+/// own port in a Windows guest. A build from source may have none.
+const SERIAL_DRIVER_FOLDER: &str = "windows-serial-driver";
 /// A file that tells the repo's guest folder from any other folder of that name.
 const REPO_GUEST_MARK: &str = "setup.ps1";
 /// Where the repo keeps the files that go into a Windows guest, which a program folder keeps as
@@ -253,6 +256,11 @@ impl Paths {
     /// OpenSSH's installer for a Windows guest, if this program folder has it.
     pub fn openssh_installer(&self) -> PathBuf {
         self.program.join(OPENSSH_INSTALLER)
+    }
+
+    /// virtio-win's serial driver for a Windows guest, if this program folder has it.
+    pub fn serial_driver(&self) -> PathBuf {
+        self.program.join(SERIAL_DRIVER_FOLDER)
     }
 
     /// The recipes that come with the app, which may not be there.

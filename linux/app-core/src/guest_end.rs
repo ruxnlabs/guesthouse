@@ -12,11 +12,11 @@ use crate::context::Context;
 use crate::machine::Machine;
 use crate::monitor::{Command, MAIN_SOCKET, ask_with_listener};
 use guesthouse_daemon::slot::Slot;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -70,10 +70,9 @@ impl GuestEnd {
         Ok(stream)
     }
 
-    /// The pid of the slot's QEMU, if it runs this machine, and the port on this PC it forwards to the
-    /// guest's port.
-    fn qemu(&self) -> io::Result<(u32, u16)> {
-        let (pid, answer) = ask_with_listener(&self.monitor, &usernet())
+    /// The pid of the slot's QEMU, if it runs this machine, and its monitor's answer to `command`.
+    pub(crate) fn ask_qemu(&self, command: &Command) -> io::Result<(u32, Value)> {
+        let (pid, answer) = ask_with_listener(&self.monitor, command)
             .ok_or_else(|| refused("no QEMU answers in the slot"))?;
         let words = fs::read(self.processes.join(pid.to_string()).join("cmdline"))?;
         let runs =
@@ -81,6 +80,18 @@ impl GuestEnd {
         if !runs {
             return Err(refused("the slot's QEMU runs another machine"));
         }
+        Ok((pid, answer))
+    }
+
+    /// The slot's run folder, which has QEMU's sockets.
+    pub fn run_folder(&self) -> &Path {
+        self.monitor.parent().unwrap_or(Path::new("/"))
+    }
+
+    /// The pid of the slot's QEMU, if it runs this machine, and the port on this PC it forwards to the
+    /// guest's port.
+    fn qemu(&self) -> io::Result<(u32, u16)> {
+        let (pid, answer) = self.ask_qemu(&usernet())?;
         let table = answer["return"].as_str().unwrap_or_default();
         let port =
             forwarded_port(table, self.guest_port).ok_or_else(|| refused("QEMU has no such forward"))?;

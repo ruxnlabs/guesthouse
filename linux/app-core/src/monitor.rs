@@ -56,13 +56,18 @@ fn connect(socket: &Path) -> Option<(BufReader<UnixStream>, UnixStream)> {
 /// The same, but a monitor whose queue of connections is full refuses at once instead of being
 /// waited for, so a QEMU that has stopped taking them can't hold up whoever asks.
 fn connect_without_waiting(socket: &Path) -> Option<(BufReader<UnixStream>, UnixStream)> {
+    handshake(connect_at_once(socket).ok()?)
+}
+
+/// A connection to a socket of QEMU's, refused at once when its queue of connections is full.
+pub(crate) fn connect_at_once(socket: &Path) -> std::io::Result<UnixStream> {
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, socket_with};
     let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
-    let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None).ok()?;
-    rustix::net::connect(&fd, &SocketAddrUnix::new(socket).ok()?).ok()?;
+    let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None)?;
+    rustix::net::connect(&fd, &SocketAddrUnix::new(socket)?)?;
     let stream = UnixStream::from(fd);
-    stream.set_nonblocking(false).ok()?;
-    handshake(stream)
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 fn handshake(stream: UnixStream) -> Option<(BufReader<UnixStream>, UnixStream)> {

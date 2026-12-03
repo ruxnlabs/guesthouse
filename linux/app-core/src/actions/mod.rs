@@ -33,6 +33,7 @@ mod own_linux;
 mod recipe;
 mod remote_access;
 mod scan_exclusions;
+mod serial_driver;
 mod sign_in;
 mod ubuntu;
 mod window_speed;
@@ -292,11 +293,13 @@ fn boot(task: &mut Task) -> Result<()> {
     ready
 }
 
-/// Guesthouse's own folder and agent in the guest, and its copy of NVIDIA's driver.
+/// Guesthouse's own folder and agent in the guest, the driver of the agent's port, and its copy of
+/// NVIDIA's driver.
 fn keep_guest_current(task: &mut Task) -> Result<()> {
     install::keep_guest_folder(task);
     let said = crate::agent::keep_agent_current(task.context, &task.machine, None);
     let _ = crate::log::write_log(task.context, &format!("{}: {said}", task.machine.id));
+    serial_driver::keep_serial_driver(task);
     // Before anything here uses the GPU, as it may restart Windows.
     nv_store::refresh_driver_store(task)
 }

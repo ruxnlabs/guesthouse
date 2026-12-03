@@ -213,6 +213,29 @@ fn the_answer_disc_holds_this_machines_token_and_is_private() {
     assert!(!vm.folder(&context).join("answer-disc.new").exists(), "the files for the disc are gone");
 }
 
+#[test]
+fn the_answer_disc_has_the_agents_port_driver_when_the_program_folder_has_it() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    with_install_files(&scratch, &context);
+    let vm = machine(&context);
+    let listing = |context: &Context| {
+        make_answer_disc(context, &vm).unwrap();
+        let path = answer_disc_path(context, &vm);
+        let listing = Command::new("isoinfo").args(["-J", "-f", "-i"]).arg(&path).output().unwrap().stdout;
+        String::from_utf8_lossy(&listing).into_owned()
+    };
+    assert!(!listing(&context).contains("windows-serial-driver"), "a build from source has none");
+    for name in ["vioser.inf", "vioser.sys", "vioser.cat", "virtio-win_license.txt"] {
+        scratch.write(&format!("program/windows-serial-driver/{name}"), name);
+    }
+    let listing = listing(&context);
+    for name in ["vioser.inf", "vioser.sys", "vioser.cat", "virtio-win_license.txt"] {
+        let path = format!("/windows-serial-driver/{name}");
+        assert!(listing.lines().any(|line| line == path), "{path} is not on the disc");
+    }
+}
+
 /// As in NixOS's store, where the program folder's files can't be written.
 fn make_read_only(folder: &Path) {
     for entry in fs::read_dir(folder).unwrap().flatten() {

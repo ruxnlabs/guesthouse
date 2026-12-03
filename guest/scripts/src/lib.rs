@@ -11,6 +11,7 @@
 #![cfg(test)]
 
 mod agent;
+mod agent_port;
 mod ctl_channel;
 mod display_settings;
 mod driver_certificate;
@@ -20,6 +21,7 @@ mod nv_files;
 mod nv_store;
 mod pair_answer;
 mod screen;
+mod serial_driver;
 mod take_over;
 
 use std::fs;

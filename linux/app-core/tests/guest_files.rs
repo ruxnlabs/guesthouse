@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-const SENT_TO_THE_GUEST: [&str; 39] = [
+const SENT_TO_THE_GUEST: [&str; 40] = [
     "SetupComplete.cmd",
     "agent-update.ps1",
     "agent.ps1",
@@ -38,6 +38,7 @@ const SENT_TO_THE_GUEST: [&str; 39] = [
     "nv-store.ps1",
     "nvme-ready.ps1",
     "scan-exclusions.ps1",
+    "serial-driver.ps1",
     "setmode.ps1",
     "setup.ps1",
     "share-start.ps1",
@@ -281,6 +282,14 @@ fn only_the_host_reaches_the_agent() {
     assert!(agent.contains("[string]$HostAddress = '10.0.2.2'"));
     assert!(agent.contains("RemoteEndPoint"));
     assert!(agent.contains("$lineMilliseconds = 10000"));
+}
+
+/// The agent opens the port by the name the host gives it.
+#[test]
+fn the_agent_opens_the_port_the_host_gives_it() {
+    let agent = fs::read_to_string(guest_file("agent.ps1")).unwrap();
+    let name = guesthouse_app_core::vm_args::AGENT_PORT_NAME;
+    assert!(agent.contains(&format!("[string]$PortPath = '\\\\.\\Global\\{name}'")), "{name}");
 }
 
 #[test]

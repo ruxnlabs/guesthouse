@@ -60,6 +60,18 @@ OPENSSH_URL=${OPENSSH_URL:-https://github.com/PowerShell/Win32-OpenSSH/releases/
 OPENSSH_SHA256=788d8643464a01eb63640a2fd746f9ed23d106b5a901a35f88dc8cd40e446ac9
 # Where the app looks for it in the program folder, in app-core's paths.rs.
 OPENSSH_FILE=openssh/OpenSSH-Win64.msi
+# virtio-win's serial driver (vioser), which a Windows guest needs for the agent's own port. As the Mac
+# host does, only its files are fetched from virtio-win's ISO, each by its place in the pinned ISO and
+# checked against its SHA-256, rather than the whole ISO. The ISO's licence goes with them, into the
+# guest too. VIRTIO_WIN_URL can name another copy of the same ISO, which the hashes still check.
+VIRTIO_WIN_URL=${VIRTIO_WIN_URL:-https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso}
+# Each: name:offset:size:sha256, from vioserial/w11/amd64/ and the ISO's top folder.
+SERIAL_DRIVER_FILES='vioser.cat:631953408:12069:5ef0e1163ec107405daca1c1703c84c886b114905d086c93cd4eddecd73a4e19
+vioser.inf:631965696:2623:a7bb3cc2482e0e4df281b506efb85ad4c76dd8d5a1522e480e9da354568006c0
+vioser.sys:633194496:93848:a58268785ae06015e70299d75ee1da1a8032c3cf6acbd1fb7bf8a3ff93edc221
+virtio-win_license.txt:40425472:1598:accd84cb35eff899d619ff40e6fea8074305cdf0e7191db71a5d9c3a015e3b02'
+# Where the app looks for it in the program folder, in app-core's paths.rs.
+SERIAL_DRIVER_FOLDER=windows-serial-driver
 
 # What an AppImage starts with: the AppImage project's runtime, which mounts the squashed folder behind it
 # with no FUSE library needed on the host. It's MIT, with libfuse (LGPL), squashfuse and zstd linked in,
@@ -614,6 +626,36 @@ fetch_openssh() {
     say "OpenSSH for Windows is $OUT/stage/$OPENSSH_FILE"
 }
 
+# The same for virtio-win's serial driver. A build without it still works, and its Windows machines reach
+# their agent through QEMU's network only.
+fetch_serial_driver() {
+    target=$OUT/stage/$SERIAL_DRIVER_FOLDER
+    [ ! -d "$target" ] || rm -rf "${target:?}"
+    kept=$OUT/downloads/$SERIAL_DRIVER_FOLDER
+    mkdir -p "$kept"
+    for pinned in $SERIAL_DRIVER_FILES; do
+        name=${pinned%%:*} rest=${pinned#*:}
+        offset=${rest%%:*} rest=${rest#*:}
+        size=${rest%%:*} sha256=${rest#*:}
+        ! has_sha256 "$kept/$name" "$sha256" || continue
+        rm -f "$kept/$name"
+        # A server that sends the whole ISO in place of the part is stopped at the part's size.
+        if ! curl -fsSL --max-filesize "$size" -r "$offset-$((offset + size - 1))" -o "$kept/$name.part" \
+            "$VIRTIO_WIN_URL"; then
+            rm -f "$kept/$name.part"
+            say "virtio-win's serial driver couldn't be downloaded, so this build's Windows machines reach their agent through QEMU's network only"
+            return 0
+        fi
+        mv "$kept/$name.part" "$kept/$name"
+        has_sha256 "$kept/$name" "$sha256" || die "$name from $VIRTIO_WIN_URL isn't the file it should be."
+    done
+    mkdir -p "$target"
+    for pinned in $SERIAL_DRIVER_FILES; do
+        cp "$kept/${pinned%%:*}" "$target/"
+    done
+    say "virtio-win's serial driver is $target"
+}
+
 release_parts() {
     parts=app
     [ ! -d "$OUT/stage/guest" ] || parts="$parts windows"
@@ -633,6 +675,7 @@ stage_payload() {
     stage_nvapi_shim
     copy_display_driver
     fetch_openssh
+    fetch_serial_driver
     cp "$REPO/install.sh" "$REPO/uninstall.sh" "$REPO/LICENSE" "$REPO/THIRD-PARTY.md" "$OUT/stage/"
     {
         printf 'version=%s\n' "$version"
@@ -715,6 +758,8 @@ stage_source() {
         die "a release can't go out without the display driver. Name the build with --display-driver."
     [ -f "$OUT/stage/$OPENSSH_FILE" ] ||
         die "a release can't go out without OpenSSH for Windows, which the payload stage downloads."
+    [ -f "$OUT/stage/$SERIAL_DRIVER_FOLDER/vioser.inf" ] ||
+        die "a release can't go out without virtio-win's serial driver, which the payload stage downloads."
     version=$(release_version)
     name=guesthouse-$version-source
     bundle=$OUT/source-bundle

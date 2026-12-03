@@ -5,6 +5,7 @@
 //! stays out, and so does every other VM. What the network may do follows the machine's mode: NAT
 //! is the internet for the guest, so only binds are held to the forwarded ports.
 
+use super::agent_port::AGENT_SOCKET;
 use super::arguments::{MONITOR_SOCKETS, words};
 use super::forwarding_jail::DEVICES as CARD_NODES;
 use super::ubuntu::{FORWARDED_INPUT_SOCKET, FRAMES_SOCKET};
@@ -466,8 +467,9 @@ impl VmPlan {
     }
 
     /// The unix sockets the launcher opens for QEMU, if it opens them, each at its descriptor. All are
-    /// in the run folder: the monitors, the daemon's for a Windows guest, the virtual TPM's, and for
-    /// the forwarded GPU the guest's input and the socket its frames are offered on.
+    /// in the run folder: the monitors, the daemon's for a Windows guest, the virtual TPM's, for
+    /// the forwarded GPU the guest's input and the socket its frames are offered on, and the Windows
+    /// agent's port.
     fn unix_sockets(&self) -> Vec<UnixSocket> {
         if !self.passes_unix_sockets() {
             return Vec::new();
@@ -488,6 +490,9 @@ impl VmPlan {
                 files.push(listening(FORWARDED_INPUT_SOCKET));
             }
             files.push(listening(FRAMES_SOCKET));
+        }
+        if self.has_agent_port() {
+            files.push(listening(AGENT_SOCKET));
         }
         let at_descriptors = files.into_iter().zip(FIRST_UNIX_FD..);
         at_descriptors

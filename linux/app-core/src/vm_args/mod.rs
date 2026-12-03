@@ -3,6 +3,7 @@
 //! The machine's settings and the state of the PC go in, and [`VmPlan::qemu_command`] gives the words
 //! to run. The order of devices is what the guest has already seen, so it must not change.
 
+mod agent_port;
 mod amd;
 mod android;
 mod arguments;
@@ -22,6 +23,7 @@ mod throwaway;
 mod tpm_jail;
 mod ubuntu;
 
+pub use agent_port::{AGENT_CHARDEV, AGENT_PORT_NAME, AGENT_SOCKET};
 pub use amd::{AmdBoot, RENDER_SERVER};
 pub use android::{AndroidBoot, AndroidCard, LOGCAT_FILE};
 pub use disk_node::names_disk_file;

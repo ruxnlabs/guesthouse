@@ -4,6 +4,7 @@ use super::complete_host_driver;
 use super::desktop::{BOOT_LINE, SERIAL_FILE, count, wait_for_desktop};
 use super::identity::set_up_identity;
 use super::recipe;
+use super::serial_driver;
 use super::{KEY_POLL, Task, plan_for, start_if_there_is_room};
 use crate::agent::{QUICK_SECONDS, guest_script, make_password, make_token};
 use crate::context::Context;
@@ -154,6 +155,15 @@ fn fill_answer_disc(context: &Context, machine: &Machine, files: &Path) -> Resul
     }
     if access.is_on(Service::Ssh) {
         copy_writable(context.paths.openssh_installer(), files.join(INSTALLER_ON_DISC))?;
+    }
+    // Setup puts in the driver of the agent's port, when this program folder has it.
+    let serial_driver = context.paths.serial_driver();
+    if serial_driver::has_driver(&serial_driver) {
+        let on_disc = files.join(serial_driver::DRIVER_ON_DISC);
+        fs::create_dir_all(&on_disc)?;
+        for name in serial_driver::DRIVER_FILES {
+            copy_writable(serial_driver.join(name), on_disc.join(name))?;
+        }
     }
     let password = make_password(context, machine)?;
     let zone = zones::host_zone(zones::HOST_ZONE_LINK);

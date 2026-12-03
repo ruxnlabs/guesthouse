@@ -49,5 +49,13 @@ foreach ($name in 'remote-desktop.ps1', 'ssh.ps1') {
     $script = Join-Path $PSScriptRoot $name
     if (Test-Path $script) { & $script | Out-File -Append C:\gpupv\remote-access.log }
 }
+# virtio-win's serial driver, for the agent's own port, when the disc has it. A start sends it to a
+# guest that has none, as serial-driver.ps1 does there.
+$serialDriver = Join-Path $PSScriptRoot 'windows-serial-driver'
+if (Test-Path (Join-Path $serialDriver 'vioser.inf')) {
+    New-Item -ItemType Directory -Force C:\gpupv\serial-driver | Out-Null
+    Copy-Item (Join-Path $serialDriver '*') C:\gpupv\serial-driver -Force
+    pnputil.exe /add-driver C:\gpupv\serial-driver\vioser.inf /install | Out-File C:\gpupv\serial-driver.log
+}
 Start-ScheduledTask -TaskName 'gpupv-agent'
 'setup done' | Out-File C:\gpupv\setup.log
