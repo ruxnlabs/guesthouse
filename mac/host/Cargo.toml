@@ -35,6 +35,8 @@ guesthouse-state-core.workspace = true
 # The clipboard's rules every host shares: what may pass, the wire lines and the echo state.
 guesthouse-clipboard-core.workspace = true
 guesthouse-basics.workspace = true
+# WebDAV shared folder server and constants, shared with the Linux host.
+guesthouse-share-core.workspace = true
 # A machine's snapshots: their names, how many, and the index of each one's folder of clones.
 guesthouse-snapshot-core.workspace = true
 # Whether a newer Guesthouse is out, for every host.
@@ -44,3 +46,8 @@ guesthouse-update-check.workspace = true
 [[bin]]
 name = "guesthouse-report"
 path = "src/bin/guesthouse_report.rs"
+
+# The WebDAV helper QEMU runs for each guest connection to a Windows shared folder.
+[[bin]]
+name = "guesthouse-share"
+path = "src/bin/guesthouse_share.rs"

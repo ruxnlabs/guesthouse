@@ -53,6 +53,15 @@ targets:
           - $(SRCROOT)/Launchd/com.ruxn.guesthouse.agent.plist
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Library/LaunchAgents/com.ruxn.guesthouse.agent.plist
+      - name: Copy guesthouse-share helper
+        script: |
+          mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
+          cp "$SRCROOT/build/guesthouse-share" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-share"
+          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-share"
+        inputFiles:
+          - $(SRCROOT)/build/guesthouse-share
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-share
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ruxn.guesthouse

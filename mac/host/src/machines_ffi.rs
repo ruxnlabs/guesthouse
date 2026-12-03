@@ -45,8 +45,9 @@ pub unsafe extern "C" fn guesthouse_tool_locate(
         Some("rmhost") => Tool::Rmhost,
         Some("pvg-host") => Tool::PvgHost,
         Some("pvg-qemu") => Tool::PvgQemu,
+        Some("share") => Tool::Share,
         _ => {
-            return into_c_string(error_json("the tool is not qemu, rmhost, pvg-host or pvg-qemu"));
+            return into_c_string(error_json("the tool is not qemu, rmhost, pvg-host, pvg-qemu or share"));
         }
     };
     let places = Places::on_this_mac(tool, setting.map(String::from), bundled.map(PathBuf::from), signed);

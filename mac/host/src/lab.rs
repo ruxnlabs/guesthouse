@@ -24,7 +24,7 @@ mod tests {
 
     #[test]
     fn a_public_build_names_no_place_of_its_own() {
-        for tool in [Tool::Qemu, Tool::Rmhost, Tool::PvgHost, Tool::PvgQemu] {
+        for tool in [Tool::Qemu, Tool::Rmhost, Tool::PvgHost, Tool::PvgQemu, Tool::Share] {
             assert!(builds(tool, Path::new("/h")).is_empty());
         }
         assert!(firmware_dir(Path::new("/h")).is_none());

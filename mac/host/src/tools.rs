@@ -28,6 +28,8 @@ pub enum Tool {
     PvgHost,
     /// A QEMU that has the `pvg-fwd` device, for the guarded path.
     PvgQemu,
+    /// The stdin/stdout WebDAV server for Windows shared folders.
+    Share,
 }
 
 impl Tool {
@@ -38,6 +40,7 @@ impl Tool {
             Tool::Rmhost => "rmhost, the program that shares a machine's screen with other devices",
             Tool::PvgHost => "guesthouse-pvg-host, the protected graphics process",
             Tool::PvgQemu => "a QEMU with the protected graphics device (pvg-fwd)",
+            Tool::Share => "guesthouse-share, the program that shares a folder with a Windows machine",
         }
     }
 
@@ -47,6 +50,7 @@ impl Tool {
             Tool::Qemu | Tool::PvgQemu => "qemu-system-aarch64",
             Tool::Rmhost => "rmhost",
             Tool::PvgHost => "guesthouse-pvg-host",
+            Tool::Share => guesthouse_share_core::SHARE_PROGRAM,
         }
     }
 
@@ -56,6 +60,7 @@ impl Tool {
             Tool::Rmhost => "GUESTHOUSE_RMHOST",
             Tool::PvgHost => "GUESTHOUSE_PVG_HOST",
             Tool::PvgQemu => "GUESTHOUSE_PVG_QEMU",
+            Tool::Share => "GUESTHOUSE_SHARE",
         }
     }
 }
@@ -149,6 +154,7 @@ pub struct Programs {
     pub qemu: Option<PathBuf>,
     pub rmhost: Option<PathBuf>,
     pub pvg_host: Option<PathBuf>,
+    pub share: Option<PathBuf>,
     pub driver_dir: Option<PathBuf>,
     pub firmware_dir: Option<PathBuf>,
     /// Install with a stand-in network and guest.
@@ -168,14 +174,19 @@ impl Programs {
                 qemu: bundled(Tool::Qemu),
                 rmhost: bundled(Tool::Rmhost),
                 pvg_host: bundled(Tool::PvgHost),
+                share: bundled(Tool::Share),
                 ..Programs::default()
             };
         }
         let path = |name: &str| env(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+        let helpers = exe.and_then(helpers_beside);
         Programs {
             qemu: path(Tool::Qemu.environment()),
             rmhost: path(Tool::Rmhost.environment()),
             pvg_host: path(Tool::PvgHost.environment()),
+            share: path(Tool::Share.environment()).or_else(|| {
+                helpers.map(|folder| folder.join(Tool::Share.file_name())).filter(|p| p.is_file())
+            }),
             driver_dir: path("GUESTHOUSE_DRIVER_DIR"),
             firmware_dir: path("GUESTHOUSE_FIRMWARE_DIR"),
             fake_install: env("GUESTHOUSE_INSTALL_FAKE").is_some_and(|value| !value.is_empty()),
@@ -418,6 +429,7 @@ mod tests {
             "GUESTHOUSE_QEMU" => "/e/qemu",
             "GUESTHOUSE_RMHOST" => "/e/rmhost",
             "GUESTHOUSE_PVG_HOST" => "/e/pvg",
+            "GUESTHOUSE_SHARE" => "/e/share",
             "GUESTHOUSE_DRIVER_DIR" => "/e/driver",
             "GUESTHOUSE_FIRMWARE_DIR" => "/e/firmware",
             "GUESTHOUSE_INSTALL_FAKE" => "1",
@@ -437,6 +449,7 @@ mod tests {
                 qemu: Some(helpers.join("qemu-system-aarch64")),
                 rmhost: Some(helpers.join("rmhost")),
                 pvg_host: Some(helpers.join("guesthouse-pvg-host")),
+                share: Some(helpers.join("guesthouse-share")),
                 ..Programs::default()
             }
         );
@@ -457,6 +470,7 @@ mod tests {
         assert_eq!(chosen.qemu, Some(PathBuf::from("/e/qemu")));
         assert_eq!(chosen.rmhost, Some(PathBuf::from("/e/rmhost")));
         assert_eq!(chosen.pvg_host, Some(PathBuf::from("/e/pvg")));
+        assert_eq!(chosen.share, Some(PathBuf::from("/e/share")));
         assert_eq!(chosen.driver_dir, Some(PathBuf::from("/e/driver")));
         assert_eq!(chosen.firmware_dir, Some(PathBuf::from("/e/firmware")));
         assert!(chosen.fake_install);
