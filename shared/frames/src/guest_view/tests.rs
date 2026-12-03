@@ -188,3 +188,44 @@ fn input_goes_out_in_the_order_it_came() {
     view.input(pressed);
     assert_eq!(view.outgoing(), vec![Packet::Input(moved), Packet::Input(pressed)]);
 }
+
+fn wanted(generation: u32) -> SlotsWanted {
+    SlotsWanted { generation, slots: 2, width: 1920, height: 1080, dxgi_format: 87, process_id: 1184 }
+}
+
+#[test]
+fn a_windows_guests_ring_is_made_by_the_host_then_its_frames_show() {
+    let mut view = GuestView::new(vec![XRGB], 60_000, None);
+    view.outgoing();
+    assert_eq!(view.take(Packet::SlotsWanted(wanted(1))), Ok(Change::MakeSlots(wanted(1))));
+    // A frame before the slots exist can't be shown: it goes back at once.
+    view.take(Packet::Message(Message::Frame(frame(1, 0, 1)))).unwrap();
+    assert_eq!(releases(&mut view), vec![Release { generation: 1, slot: 0 }]);
+    view.slots_made(wanted(1), vec![0x724, 0x728]);
+    assert_eq!(
+        view.outgoing(),
+        vec![Packet::Handles(Handles { generation: 1, handles: vec![0x724, 0x728] })]
+    );
+    assert_eq!(view.take(Packet::Message(Message::Frame(frame(1, 1, 2)))), Ok(Change::Frame));
+    assert_eq!(view.next_frame(), Some(frame(1, 1, 2)));
+}
+
+#[test]
+fn a_new_ring_wanted_gives_back_the_frame_not_yet_shown() {
+    let mut view = GuestView::new(vec![XRGB], 60_000, None);
+    view.take(Packet::SlotsWanted(wanted(1))).unwrap();
+    view.slots_made(wanted(1), vec![1, 2]);
+    view.outgoing();
+    view.take(Packet::Message(Message::Frame(frame(1, 0, 1)))).unwrap();
+    view.take(Packet::SlotsWanted(wanted(2))).unwrap();
+    assert_eq!(releases(&mut view), vec![Release { generation: 1, slot: 0 }]);
+    assert_eq!(view.next_frame(), None);
+}
+
+#[test]
+fn a_ring_too_big_to_make_ends_the_stream() {
+    let mut view = GuestView::new(vec![XRGB], 60_000, None);
+    let mut huge = wanted(1);
+    huge.width = MOST_SIDE + 1;
+    assert_eq!(view.take(Packet::SlotsWanted(huge)), Err(Refused::TooBig));
+}

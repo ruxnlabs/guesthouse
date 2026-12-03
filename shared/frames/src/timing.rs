@@ -66,10 +66,7 @@ mod tests {
         assert_eq!(summary.median, Duration::from_millis(11));
         assert_eq!(summary.p95, Duration::from_millis(19));
         assert_eq!(summary.most, Duration::from_millis(20));
-        assert_eq!(
-            summary.to_string(),
-            "20 samples, median 11.00 ms, 95% 19.00 ms, most 20.00 ms"
-        );
+        assert_eq!(summary.to_string(), "20 samples, median 11.00 ms, 95% 19.00 ms, most 20.00 ms");
         assert_eq!(samples.take(), None);
     }
 }

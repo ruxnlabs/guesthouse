@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Colour, Descriptor, Format, Frame, Release, Ring};
+use crate::{Colour, Descriptor, Format, Frame, MOST_SLOTS, Release, Ring};
 
 fn every_kind() -> Vec<Packet> {
     let format = Format { fourcc: 0x3432_5258, modifier: 0 };
@@ -15,6 +15,14 @@ fn every_kind() -> Vec<Packet> {
         Packet::CursorImage(CursorImage { shape: 9, pixels: vec![0xff; 32 * 32 * 4] }),
         Packet::Input(Input::MoveTo { x: 100.5, y: 3.0 }),
         Packet::Input(Input::Key { code: 30, down: false }),
+        Packet::SlotsWanted(SlotsWanted {
+            generation: 2,
+            slots: 3,
+            width: 2560,
+            height: 1440,
+            dxgi_format: 87,
+            process_id: 1184,
+        }),
     ]
 }
 
@@ -128,4 +136,43 @@ fn an_input_line_that_isnt_one_is_malformed() {
     let last = bytes.len() - 1;
     bytes[last] = b'7';
     assert_eq!(Packet::decode(&bytes[4..]), Err(WireError::Malformed));
+}
+
+/// The bytes a Windows guest's display driver writes, which its C++ (`HostWire.h`) must match.
+#[test]
+fn slots_wanted_is_the_bytes_the_driver_writes() {
+    let wanted = SlotsWanted {
+        generation: 1,
+        slots: 3,
+        width: 1920,
+        height: 1080,
+        dxgi_format: 87,
+        process_id: 0x4a0,
+    };
+    let hex: String = Packet::SlotsWanted(wanted).encode().iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(
+        hex,
+        concat!(
+            "24000000",
+            "47484757",
+            "0100",
+            "0700", // length, "GHGW", wire version 1, SLOTS_WANTED
+            "01000000",
+            "03000000",
+            "80070000",
+            "38040000",
+            "57000000",         // generation, slots, 1920, 1080, format 87
+            "a004000000000000", // process 0x4a0
+        )
+    );
+}
+
+#[test]
+fn a_ring_of_no_slots_or_too_many_is_malformed() {
+    for slots in [0, MOST_SLOTS + 1] {
+        let wanted =
+            SlotsWanted { generation: 1, slots, width: 8, height: 8, dxgi_format: 87, process_id: 1 };
+        let bytes = Packet::SlotsWanted(wanted).encode();
+        assert_eq!(Packet::decode(&bytes[4..]), Err(WireError::Malformed));
+    }
 }

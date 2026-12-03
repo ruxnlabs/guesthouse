@@ -10,6 +10,9 @@
 //! - [`Packet::CursorImage`]: right after a [`CursorShape`](crate::CursorShape), its pixels, which
 //!   `frame-socket` passes as a sealed file.
 //! - [`Packet::Input`]: the viewer's keyboard and pointer, one [`Input`] line as its body.
+//! - [`Packet::SlotsWanted`]: from a Windows guest's display driver, which can't share its own
+//!   buffers with the host: the ring it wants the host to make, and the process to put it in. The
+//!   host answers with [`Packet::Handles`], each slot's handle in that process.
 //!
 //! A packet is a little-endian u32 length, then that many bytes: the magic number, the wire's
 //! version, the kind, and the body. A [`Packet::Message`]'s body is the message's own bytes, as
@@ -36,6 +39,7 @@ const NO_PICTURE: u16 = 3;
 const MODE: u16 = 4;
 const CURSOR_IMAGE: u16 = 5;
 const INPUT: u16 = 6;
+const SLOTS_WANTED: u16 = 7;
 const HEADER: usize = 8;
 
 /// The buffers of a ring's slots, in slot order, as handle values in the process that opens them.
@@ -65,6 +69,19 @@ pub struct CursorImage {
     pub pixels: Vec<u8>,
 }
 
+/// A ring a guest wants the host to make: `slots` textures of this size and DXGI format, shared
+/// with a keyed mutex, in the guest process `process_id`. Key 0 is the guest's to write, key 1 the
+/// host's to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotsWanted {
+    pub generation: u32,
+    pub slots: u32,
+    pub width: u32,
+    pub height: u32,
+    pub dxgi_format: u32,
+    pub process_id: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Packet {
     Message(Message),
@@ -73,6 +90,7 @@ pub enum Packet {
     Mode(Mode),
     CursorImage(CursorImage),
     Input(Input),
+    SlotsWanted(SlotsWanted),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +150,16 @@ impl Packet {
                 (CURSOR_IMAGE, body)
             }
             Self::Input(input) => (INPUT, input.line().into_bytes()),
+            Self::SlotsWanted(wanted) => {
+                let mut body = Vec::with_capacity(28);
+                for number in
+                    [wanted.generation, wanted.slots, wanted.width, wanted.height, wanted.dxgi_format]
+                {
+                    body.extend(number.to_le_bytes());
+                }
+                body.extend(wanted.process_id.to_le_bytes());
+                (SLOTS_WANTED, body)
+            }
         };
         let length = (HEADER + body.len()) as u32;
         let mut bytes = Vec::with_capacity(4 + length as usize);
@@ -183,7 +211,21 @@ impl Packet {
                 .and_then(Input::parse)
                 .map(Self::Input)
                 .ok_or(WireError::Malformed),
-            NO_PICTURE | MODE | CURSOR_IMAGE => Err(WireError::Malformed),
+            SLOTS_WANTED if body.len() == 28 => {
+                let slots = u32_at(body, 4)?;
+                if slots == 0 || slots > MOST_SLOTS {
+                    return Err(WireError::Malformed);
+                }
+                Ok(Self::SlotsWanted(SlotsWanted {
+                    generation: u32_at(body, 0)?,
+                    slots,
+                    width: u32_at(body, 8)?,
+                    height: u32_at(body, 12)?,
+                    dxgi_format: u32_at(body, 16)?,
+                    process_id: u64::from_le_bytes(body[20..28].try_into().expect("eight bytes")),
+                }))
+            }
+            NO_PICTURE | MODE | CURSOR_IMAGE | SLOTS_WANTED => Err(WireError::Malformed),
             other => Err(WireError::UnknownKind(other)),
         }
     }

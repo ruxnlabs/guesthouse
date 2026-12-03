@@ -7,10 +7,15 @@
 //! it names, a cursor's pixels must be as long as its shape says, and anything out of order ends the
 //! stream ([`Refused`]). A frame that can't be shown is released straight away, so the guest never
 //! runs out of slots because of this side.
+//!
+//! A Linux guest shares its own buffers and names them in a ring and its handles. A Windows guest
+//! can't, so it asks the host to make its ring ([`Change::MakeSlots`]); the host makes the slots,
+//! puts them in the guest's process and says so with [`GuestView::slots_made`]. From there the two
+//! are the same: frames, releases and the cursor follow one set of rules.
 
 use crate::input::Input;
 use crate::viewing::{Newest, RingCheck, release};
-use crate::wire::{CursorImage, Handles, Mode, Packet};
+use crate::wire::{CursorImage, Handles, Mode, Packet, SlotsWanted};
 use crate::{CursorMove, CursorShape, Format, Frame, Hello, Message};
 
 /// The guest broke the stream's rules. The host ends the stream and says so.
@@ -20,6 +25,8 @@ pub enum Refused {
     StrayHandles,
     /// Cursor pixels with no shape before them, or not as many as the shape says.
     StrayCursorImage,
+    /// A ring of host-made slots too big to make (wider or taller than [`MOST_SIDE`]).
+    TooBig,
     /// A packet a guest never sends (a viewer's own, such as Hello or Mode).
     ViewerPacket,
 }
@@ -45,11 +52,18 @@ pub enum Change {
     CursorMoved(CursorMove),
     /// The guest's screen is off: show nothing, or the last picture dimmed.
     NoPicture,
+    /// A Windows guest wants a ring the host makes: make it, put it in its process, and answer
+    /// with [`GuestView::slots_made`]. The old ring's slots go once their frames are given back.
+    MakeSlots(SlotsWanted),
     Nothing,
 }
 
 /// The largest cursor this side takes, as the Linux host's viewer has it.
 pub const MOST_CURSOR: u32 = 256;
+/// The widest or tallest ring of host-made slots this side makes, as Direct3D's largest texture.
+pub const MOST_SIDE: u32 = 16384;
+/// The most bytes a pixel of a host-made slot takes (16-bit floating point, four channels).
+const MOST_PIXEL: u64 = 8;
 
 #[derive(Debug, Default)]
 pub struct GuestView {
@@ -83,6 +97,21 @@ impl GuestView {
                 Ok(Change::Nothing)
             }
             Packet::Handles(handles) => self.handles(handles),
+            Packet::SlotsWanted(wanted) => {
+                if wanted.width == 0
+                    || wanted.height == 0
+                    || wanted.width > MOST_SIDE
+                    || wanted.height > MOST_SIDE
+                {
+                    return Err(Refused::TooBig);
+                }
+                self.ring = None;
+                self.ready = false;
+                if let Some(unshown) = self.newest.new_ring() {
+                    self.outgoing.push(Packet::Message(Message::Release(unshown)));
+                }
+                Ok(Change::MakeSlots(wanted))
+            }
             Packet::Message(Message::Frame(frame)) => Ok(self.frame(frame)),
             Packet::Message(Message::CursorShape(shape)) => {
                 let small = shape.width <= MOST_CURSOR && shape.height <= MOST_CURSOR;
@@ -144,6 +173,15 @@ impl GuestView {
     /// it was in, so the guest may reuse or free its buffer.
     pub fn shown(&mut self, frame: Frame) {
         self.outgoing.push(Packet::Message(Message::Release(release(frame))));
+    }
+
+    /// The host made the ring a [`Change::MakeSlots`] asked for, and put it in the guest's process:
+    /// `handles` are the slots there, in order. The guest is told, and its frames can be shown.
+    pub fn slots_made(&mut self, wanted: SlotsWanted, handles: Vec<u64>) {
+        let size = u64::from(wanted.width) * u64::from(wanted.height) * MOST_PIXEL;
+        self.ring = Some(RingCheck { generation: wanted.generation, slots: wanted.slots, size });
+        self.ready = true;
+        self.outgoing.push(Packet::Handles(Handles { generation: wanted.generation, handles }));
     }
 
     /// The window wants the guest's screen this size.
