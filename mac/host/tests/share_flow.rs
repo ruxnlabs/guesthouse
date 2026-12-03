@@ -185,6 +185,7 @@ fn the_agent_shares_a_machine_with_a_viewer_and_stops_when_told() {
         qemu: Some(PathBuf::from(FAKE_QEMU)),
         rmhost: None,
         pvg_host: None,
+        share: None,
         install: Default::default(),
         signed: false,
         shutdown_timeout: Duration::from_secs(5),

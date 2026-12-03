@@ -65,6 +65,8 @@ impl RealSteps<'_> {
             ("meta-data", ubuntu::meta_data(&self.setup.id)),
             (ubuntu::DRIVER_SERVICE_FILE, ubuntu::DRIVER_SERVICE.to_string()),
             (ubuntu::DRIVER_RUNNER_FILE, ubuntu::DRIVER_RUNNER.to_string()),
+            (ubuntu::SHARE_SERVICE_FILE, ubuntu::SHARE_SERVICE.to_string()),
+            (ubuntu::SHARE_RUNNER_FILE, ubuntu::SHARE_RUNNER.to_string()),
         ];
         for (name, text) in files {
             fs::write(answers.join(name), text).map_err(|e| StepError::new(e.to_string()))?;
@@ -103,6 +105,8 @@ impl RealSteps<'_> {
             (debian::ACCOUNT_FILE, ubuntu::account_file(account, secret)),
             (ubuntu::DRIVER_SERVICE_FILE, ubuntu::DRIVER_SERVICE.to_string()),
             (ubuntu::DRIVER_RUNNER_FILE, ubuntu::DRIVER_RUNNER.to_string()),
+            (ubuntu::SHARE_SERVICE_FILE, ubuntu::SHARE_SERVICE.to_string()),
+            (ubuntu::SHARE_RUNNER_FILE, ubuntu::SHARE_RUNNER.to_string()),
         ];
         for (name, text) in files {
             fs::write(answers.join(name), text).map_err(|e| StepError::new(e.to_string()))?;

@@ -31,6 +31,7 @@ mod install;
 use install::{Sizes, Tools};
 mod pairing;
 mod share;
+mod shared_folder;
 mod start_over;
 
 /// The pid file in a machine's run folder, which also tells snapshots the machine runs.
@@ -60,6 +61,8 @@ pub(crate) struct StartAsk<'a> {
     pub refresh_hz: Option<u16>,
     /// A Linux machine's way to the GPU (`guest_graphics::VALUES`).
     pub guest_graphics: Option<&'a str>,
+    /// The `guesthouse-share` binary for Windows shared folders.
+    pub share_program: Option<&'a str>,
 }
 
 /// What installing a guest needs that a request does not name.
@@ -85,6 +88,8 @@ pub struct Config {
     pub rmhost: Option<PathBuf>,
     /// The graphics process when a request names none (`GUESTHOUSE_PVG_HOST`).
     pub pvg_host: Option<PathBuf>,
+    /// The WebDAV shared-folder helper when a request names none (`GUESTHOUSE_SHARE`).
+    pub share: Option<PathBuf>,
     /// What installing a guest needs beyond the above.
     pub install: InstallConfig,
     /// The agent's code carries a Developer ID signature: it runs the programs of its own bundle
@@ -122,6 +127,7 @@ impl Config {
                 firmware_dir: programs.firmware_dir,
             },
             pvg_host: programs.pvg_host,
+            share: programs.share,
             signed,
             shutdown_timeout: millis("GUESTHOUSE_SHUTDOWN_TIMEOUT_MS", 60_000),
             second_press_after: SECOND_PRESS_AFTER,
@@ -227,12 +233,26 @@ impl Agent {
                 response.agent = self.shared.build.get().cloned();
                 return response.to_line();
             }
-            Op::Start { machine, qemu, rmhost, pvg_host, scale, refresh_hz, guest_graphics } => self.start(
+            Op::Start {
+                machine,
+                qemu,
+                rmhost,
+                pvg_host,
+                scale,
+                refresh_hz,
+                guest_graphics,
+                share_program,
+            } => self.start(
                 &machine,
                 requested(signed, qemu.as_deref()),
                 requested(signed, rmhost.as_deref()),
                 requested(signed, pvg_host.as_deref()),
-                StartAsk { scale, refresh_hz, guest_graphics: guest_graphics.as_deref() },
+                StartAsk {
+                    scale,
+                    refresh_hz,
+                    guest_graphics: guest_graphics.as_deref(),
+                    share_program: requested(signed, share_program.as_deref()),
+                },
             ),
             Op::Share { machine, on, pairing, pairing_seconds, rmhost } => self.share(
                 &machine,
@@ -397,11 +417,12 @@ impl Agent {
         pvg_host: Option<&str>,
         ask: StartAsk,
     ) -> Result<(), String> {
-        let StartAsk { scale, refresh_hz, guest_graphics } = ask;
+        let StartAsk { scale, refresh_hz, guest_graphics, share_program } = ask;
         let machine = store::find(&self.shared.config.machines, id)?;
         crate::snapshots::finish_going_back(&machine)?;
         let mut launch = machine
             .launch
+            .clone()
             .ok_or("this machine has no firmware files in machine.json, so it cannot be started")?;
         if let Some(scale) = scale {
             if !launch::SCALES.contains(&scale) {
@@ -429,7 +450,7 @@ impl Agent {
         }
         let run = self.begin(id, Event::Start).map_err(|refused| refused.0)?;
         self.remember_rmhost(id, rmhost);
-        if let Err(reason) = self.spawn(id, run, &launch, qemu, pvg_host) {
+        if let Err(reason) = self.spawn(run, &machine, &mut launch, qemu, pvg_host, share_program) {
             let event = Event::StartRefused { reason: reason.clone() };
             self.apply(id, Some(run), event);
             return Err(reason);
@@ -542,12 +563,14 @@ impl Agent {
     /// thread waits for its socket and then starts QEMU, so the request does not wait for it.
     fn spawn(
         &self,
-        id: &str,
         run: u64,
-        launch: &Launch,
+        machine: &store::Machine,
+        launch: &mut Launch,
         qemu: Option<&str>,
         pvg_host: Option<&str>,
+        share_program: Option<&str>,
     ) -> Result<(), String> {
+        let id = machine.id.as_str();
         if let Some(problem) = launch.problem() {
             return Err(problem);
         }
@@ -559,6 +582,10 @@ impl Agent {
         };
         if !qemu.is_file() {
             return Err(format!("QEMU is not at {}", qemu.display()));
+        }
+        self.resolve_shared_folder(id, machine, &qemu, share_program, launch)?;
+        if let Some(problem) = launch.problem() {
+            return Err(problem);
         }
         // A machine's sound card plays on the Mac when this QEMU was built to.
         // The person's switch can turn that off, which gives it the silent backend.
@@ -613,6 +640,7 @@ impl Agent {
         let mut command = Command::new(qemu);
         command
             .args(launch::qemu_args(launch))
+            .envs(launch::qemu_env(launch))
             .current_dir(run_dir)
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(|error| error.to_string())?)

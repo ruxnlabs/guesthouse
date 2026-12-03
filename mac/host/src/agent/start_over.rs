@@ -186,6 +186,7 @@ mod tests {
             qemu: None,
             rmhost: None,
             pvg_host: None,
+            share: None,
             install: InstallConfig { fake: true, driver_dir: None, firmware_dir: None },
             signed: false,
             shutdown_timeout: Duration::from_secs(5),

@@ -56,6 +56,7 @@ impl Support {
             qemu: Some(PathBuf::from(FAKE_QEMU)),
             rmhost: None,
             pvg_host: None,
+            share: None,
             install: Default::default(),
             signed: false,
             shutdown_timeout: Duration::from_millis(1500),

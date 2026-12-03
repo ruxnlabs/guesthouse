@@ -31,6 +31,7 @@ fn launch() -> Launch {
         graphics: crate::launch::Graphics::Qemu,
         host_socket: "/s/Run/w/host.sock".into(),
         host_control: "/s/Run/w/control.sock".into(),
+        shared_folder: None,
     }
 }
 

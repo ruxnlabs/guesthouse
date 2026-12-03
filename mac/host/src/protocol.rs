@@ -57,6 +57,9 @@ pub enum Op {
         /// Left out, what its `machine.json` says.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guest_graphics: Option<String>,
+        /// The guesthouse-share helper binary, for Windows shared folders.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        share_program: Option<String>,
     },
     /// Asks the guest to power off.
     Shutdown { machine: String },
@@ -326,6 +329,7 @@ mod tests {
                 scale: None,
                 refresh_hz: None,
                 guest_graphics: None,
+                share_program: None,
             }
         );
         let start = parse_request(r#"{"v":1,"op":"start","machine":"win"}"#).unwrap();
@@ -339,6 +343,7 @@ mod tests {
                 scale: None,
                 refresh_hz: None,
                 guest_graphics: None,
+                share_program: None,
             }
         );
         assert_eq!(
@@ -367,6 +372,7 @@ mod tests {
                 scale: Some(2),
                 refresh_hz: Some(240),
                 guest_graphics: None,
+                share_program: None,
             },
         };
         let text = serde_json::to_string(&request).unwrap();
@@ -401,6 +407,7 @@ mod tests {
                 scale: None,
                 refresh_hz: None,
                 guest_graphics: None,
+                share_program: None,
             },
         };
         let text = serde_json::to_string(&request).unwrap();

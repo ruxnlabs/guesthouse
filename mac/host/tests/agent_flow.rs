@@ -58,6 +58,7 @@ impl Support {
             qemu: qemu.map(PathBuf::from),
             rmhost: None,
             pvg_host: None,
+            share: None,
             install: Default::default(),
             signed: false,
             shutdown_timeout: Duration::from_millis(2500),

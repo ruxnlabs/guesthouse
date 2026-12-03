@@ -100,6 +100,7 @@ mkdir -p "$build"
     cd "$build"
     "$src/configure" --target-list=aarch64-softmmu --without-default-features \
         --enable-hvf --enable-pvg --enable-fdt=internal "$slirp" \
+        --enable-virtfs \
         --enable-hmp \
         --enable-coreaudio --audio-drv-list=coreaudio \
         --disable-docs --disable-werror --disable-rust --disable-guest-agent --disable-tools \
@@ -107,7 +108,7 @@ mkdir -p "$build"
         --extra-ldflags=-mmacosx-version-min=27.0
 ) >"$work/configure.log" 2>&1 || { tail -n 40 "$work/configure.log" >&2; exit 1; }
 echo "configured, in $build:"
-grep -E '^ +(HVF support|ParavirtualizedGraphics support|slirp support|fdt support|CoreAudio support|Audio drivers) +:' "$work/configure.log" || true
+grep -E '^ +(HVF support|ParavirtualizedGraphics support|slirp support|virtfs support|fdt support|CoreAudio support|Audio drivers) +:' "$work/configure.log" || true
 [ "$configure_only" = no ] || exit 0
 
 # --- Build -------------------------------------------------------------------------------------
@@ -115,6 +116,8 @@ ninja -C "$build" qemu-system-aarch64 pc-bios/edk2-aarch64-code.fd pc-bios/edk2-
     >"$work/build.log" 2>&1 || { tail -n 40 "$work/build.log" >&2; exit 1; }
 "$build/qemu-system-aarch64" -device help | grep -q '"pvg-fwd"' \
     || { echo "build.sh: the build has no pvg-fwd device" >&2; exit 1; }
+"$build/qemu-system-aarch64" -device help | grep -q '"virtio-9p-pci"' \
+    || { echo "build.sh: the build has no virtio-9p-pci device" >&2; exit 1; }
 "$build/qemu-system-aarch64" -audiodev help | grep -qx coreaudio \
     || { echo "build.sh: the build has no CoreAudio" >&2; exit 1; }
 

@@ -56,6 +56,36 @@ pub use super::windows::marker;
 /// The answer disc's two files that the installed system gets, by their names on the disc.
 pub const DRIVER_SERVICE_FILE: &str = "guesthouse-driver.service";
 pub const DRIVER_RUNNER_FILE: &str = "guesthouse-driver.sh";
+pub const SHARE_SERVICE_FILE: &str = "guesthouse-share.service";
+pub const SHARE_RUNNER_FILE: &str = "guesthouse-share.sh";
+
+/// The service that mounts the 9p shared folder at `/mnt/Guesthouse` when present.
+pub const SHARE_SERVICE: &str = "\
+[Unit]
+Description=Guesthouse shared folder (virtio-9p)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh /usr/local/sbin/guesthouse-share
+
+[Install]
+WantedBy=multi-user.target
+";
+
+/// Mounts the QEMU `virtio-9p` shared folder advertised via `fw_cfg` (`launch::SHARE_FILE`).
+pub const SHARE_RUNNER: &str = r#"#!/bin/sh
+fwcfg=/sys/firmware/qemu_fw_cfg/by_name/opt/com.ruxn.guesthouse/share/raw
+[ -r "$fwcfg" ] || exit 0
+tag=$(tr -d '\0\r\n' < "$fwcfg")
+[ -n "$tag" ] || exit 0
+modprobe 9pnet_virtio 2>/dev/null || true
+modprobe 9p 2>/dev/null || true
+mkdir -p /mnt/Guesthouse
+mountpoint -q /mnt/Guesthouse && exit 0
+exec mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576,cache=loose "$tag" /mnt/Guesthouse
+"#;
 
 /// The service that installs the driver from its disk when the system starts.
 pub const DRIVER_SERVICE: &str = "\
@@ -327,6 +357,9 @@ autoinstall:
     - install -D -m 0755 /run/guesthouse-answers/{runner} /target/usr/local/sbin/guesthouse-driver
     - install -D -m 0644 /run/guesthouse-answers/{service} /target/etc/systemd/system/{service}
     - curtin in-target --target=/target -- systemctl enable {service}
+    - install -D -m 0755 /run/guesthouse-answers/{share_runner} /target/usr/local/sbin/guesthouse-share
+    - install -D -m 0644 /run/guesthouse-answers/{share_service} /target/etc/systemd/system/{share_service}
+    - curtin in-target --target=/target -- systemctl enable {share_service}
     - umount /run/guesthouse-answers
 {desktop_lines}    - echo {finished} > /dev/ttyAMA0
 ",
@@ -338,6 +371,8 @@ autoinstall:
         finished = FINISHED,
         runner = DRIVER_RUNNER_FILE,
         service = DRIVER_SERVICE_FILE,
+        share_runner = SHARE_RUNNER_FILE,
+        share_service = SHARE_SERVICE_FILE,
         ssh_install = if ssh { "true" } else { "false" },
         ssh_allow = if ssh { "true" } else { "false" },
     )

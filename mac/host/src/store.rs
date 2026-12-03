@@ -435,6 +435,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         input_socket: run_dir.join("input.sock"),
         remote_socket: run_dir.join("remote.sock"),
         clipboard_socket: run_dir.join("clip.sock"),
+        shared_folder: None,
         run_dir,
     })
 }

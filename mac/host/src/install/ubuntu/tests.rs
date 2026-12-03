@@ -255,4 +255,7 @@ fn ssh_is_enabled_only_when_requested() {
     let on = user_data_with_ssh("nick", "guesthouse", "Europe/Berlin", Desktop::Weston, None, true);
     assert!(on.contains("install-server: true"));
     assert!(on.contains("allow-pw: true"));
+    assert!(on.contains("systemctl enable guesthouse-share.service"));
+    assert!(SHARE_RUNNER.contains("/sys/firmware/qemu_fw_cfg/by_name/opt/com.ruxn.guesthouse/share/raw"));
+    assert!(SHARE_RUNNER.contains("mount -t 9p"));
 }

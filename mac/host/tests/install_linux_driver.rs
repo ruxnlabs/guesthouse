@@ -48,6 +48,7 @@ impl Support {
             qemu: None,
             rmhost: None,
             pvg_host: None,
+            share: None,
             install: InstallConfig {
                 fake: true,
                 driver_dir: Some(self.0.join("linux-driver")),

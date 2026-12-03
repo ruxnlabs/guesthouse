@@ -51,6 +51,11 @@ pub const KEYBOARD_FILE: &str = "opt/com.ruxn.guesthouse/keyboard";
 pub const PORTS_DEVICE: &str = "virtio-serial-pci,id=ports";
 pub const CLIPBOARD_PORT: &str = crate::clipboard::PORT_NAME;
 
+/// The firmware file (QEMU's `-fw_cfg`) a Linux guest reads its shared folder's 9p mount tag from.
+pub const SHARE_FILE: &str = "opt/com.ruxn.guesthouse/share";
+/// Mount tag used for `virtio-9p-pci` in Linux guests.
+pub const SHARE_MOUNT_TAG: &str = "guesthouse-share";
+
 /// The firmware file a Linux guest learns from that its processors run in x86's memory ordering:
 /// `1`, there only when they do. Only then may the guest turn off the ordering FEX makes for x86
 /// programs.
@@ -132,6 +137,23 @@ pub struct InstallerBoot {
     pub command_line: String,
 }
 
+/// How a host folder is exposed to the guest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShareWay {
+    /// Windows guest: WebDAV over QEMU user-mode `guestfwd=tcp:10.0.2.4:80-cmd:...`.
+    WebDav { program: PathBuf, key: String },
+    /// Linux guest: QEMU `virtio-9p-pci` + `-fsdev local`.
+    Virtio9p { mount_tag: String },
+}
+
+/// Shared folder configuration attached to a VM launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedFolder {
+    pub path: PathBuf,
+    pub read_only: bool,
+    pub way: ShareWay,
+}
+
 /// Everything the command line is made of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
@@ -191,6 +213,8 @@ pub struct Launch {
     /// process is controlled and asked its `status` through.
     pub host_socket: PathBuf,
     pub host_control: PathBuf,
+    /// Shared folder exposed to the guest for this run, if configured.
+    pub shared_folder: Option<SharedFolder>,
 }
 
 /// Why a socket cannot live at one of `sockets`, if one is too long for a socket address.
@@ -216,6 +240,19 @@ impl Launch {
         }
         if let Some(problem) = self.guest_graphics.as_deref().and_then(crate::guest_graphics::problem) {
             return Some(problem);
+        }
+        if let Some(share) = &self.shared_folder {
+            if !share.path.is_dir() {
+                return Some(format!("the shared folder {} is not there", share.path.display()));
+            }
+            if let ShareWay::WebDav { program, key } = &share.way {
+                if !program.is_file() {
+                    return Some(format!("the share helper {} is not there", program.display()));
+                }
+                if !crate::share::is_valid_key(key) {
+                    return Some("the shared folder key is not valid".into());
+                }
+            }
         }
         for (what, file) in [
             ("disk image", &self.disk),
@@ -261,7 +298,13 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
     // Linux has an inbox virtio-net driver; Windows installs WHQL-signed NetKVM at first logon,
     // which also keeps Windows 11 OOBE offline so unattended local-account setup stays fast.
     let linux = launch.kind == LINUX;
-    add(&["-netdev", NETWORK, "-device", NETWORK_DEVICE]);
+    let mut net = NETWORK.to_string();
+    if let Some(SharedFolder { way: ShareWay::WebDav { program, .. }, .. }) = &launch.shared_folder {
+        let quoted = guesthouse_basics::text::shell_quote(&program.to_string_lossy());
+        net +=
+            &format!(",guestfwd=tcp:{}:80-cmd:{}", guesthouse_share_core::SHARE_ADDRESS, qemu_value(&quoted));
+    }
+    add(&["-netdev", &net, "-device", NETWORK_DEVICE]);
     // Windows keeps the clock in local time, Linux in UTC.
     add(&["-rtc", if linux { "base=utc" } else { "base=localtime" }]);
     if linux {
@@ -275,6 +318,9 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         // Only a value the guest takes: `problem` refuses the start for any other.
         if let Some(way) = launch.guest_graphics.as_deref().filter(|way| GUEST_GRAPHICS.contains(way)) {
             add(&["-fw_cfg", &format!("name={GUEST_GRAPHICS_FILE},string={way}")]);
+        }
+        if let Some(SharedFolder { way: ShareWay::Virtio9p { mount_tag }, .. }) = &launch.shared_folder {
+            add(&["-fw_cfg", &format!("name={SHARE_FILE},string={}", qemu_value(mount_tag))]);
         }
     }
     add(&["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd", "-device", "usb-tablet"]);
@@ -345,7 +391,35 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         add(&["-chardev", &format!("socket,id=clipboard,path={socket},server=on,wait=off")]);
         add(&["-device", &format!("virtserialport,chardev=clipboard,name={CLIPBOARD_PORT}")]);
     }
+    if let Some(SharedFolder { path: share_path, read_only, way: ShareWay::Virtio9p { mount_tag } }) =
+        &launch.shared_folder
+    {
+        let mut fsdev = format!("local,id=share,path={},security_model=none", value(share_path));
+        if *read_only {
+            fsdev += ",readonly=on";
+        }
+        add(&["-fsdev", &fsdev]);
+        add(&["-device", &format!("virtio-9p-pci,fsdev=share,mount_tag={}", qemu_value(mount_tag))]);
+    }
     args
+}
+
+/// Environment variables passed to the QEMU process for its `guestfwd` share helper.
+pub fn qemu_env(launch: &Launch) -> Vec<(&'static str, String)> {
+    let Some(SharedFolder { path, read_only, way: ShareWay::WebDav { key, .. } }) = &launch.shared_folder
+    else {
+        return Vec::new();
+    };
+    let access = if *read_only {
+        guesthouse_share_core::Access::ReadOnly
+    } else {
+        guesthouse_share_core::Access::ReadWrite
+    };
+    vec![
+        ("SHARE", path.display().to_string()),
+        ("SHARE_KEY", key.clone()),
+        ("SHARE_ACCESS", access.word().to_string()),
+    ]
 }
 
 /// Rewrites each `WxH@R` entry in `modes` to advertise `refresh_hz` (clamped to `1..=240`),

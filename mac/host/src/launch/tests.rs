@@ -30,6 +30,7 @@ fn launch() -> Launch {
         graphics: Graphics::Qemu,
         host_socket: "/s/Run/win/host.sock".into(),
         host_control: "/s/Run/win/control.sock".into(),
+        shared_folder: None,
     }
 }
 
@@ -516,4 +517,51 @@ fn long_socket_paths_and_missing_files_are_reported_before_starting() {
     assert!(long.problem().unwrap().contains("too long"));
     // The files in the fixture do not exist.
     assert!(launch().problem().unwrap().contains("is not there"));
+}
+
+#[test]
+fn windows_shared_folder_adds_guestfwd_keeps_loopback_off_and_passes_key_in_env() {
+    let mut win = guarded();
+    win.shared_folder = Some(SharedFolder {
+        path: PathBuf::from("/Users/alex/Shared Files"),
+        read_only: true,
+        way: ShareWay::WebDav {
+            program: PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-share"),
+            key: "secretkey123".into(),
+        },
+    });
+    let args = qemu_args(&win);
+    let netdev = args.windows(2).find(|p| p[0] == "-netdev").unwrap()[1].clone();
+    assert!(netdev.contains("host-loopback=off"), "{netdev}");
+    assert!(netdev.contains("guestfwd=tcp:10.0.2.4:80-cmd:"), "{netdev}");
+    assert!(!args.iter().any(|arg| arg.contains("secretkey123")));
+
+    let env = qemu_env(&win);
+    assert_eq!(
+        env,
+        vec![
+            ("SHARE", "/Users/alex/Shared Files".to_string()),
+            ("SHARE_KEY", "secretkey123".to_string()),
+            ("SHARE_ACCESS", "read-only".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn linux_shared_folder_adds_fw_cfg_and_virtio_9p_device() {
+    let mut linux = Launch { kind: LINUX.into(), ..guarded() };
+    linux.shared_folder = Some(SharedFolder {
+        path: PathBuf::from("/Users/alex/Work,Temp"),
+        read_only: true,
+        way: ShareWay::Virtio9p { mount_tag: SHARE_MOUNT_TAG.into() },
+    });
+    let args = qemu_args(&linux);
+    assert!(args.contains(&format!("name={SHARE_FILE},string={SHARE_MOUNT_TAG}")));
+    assert!(
+        args.contains(
+            &"local,id=share,path=/Users/alex/Work,,Temp,security_model=none,readonly=on".to_string()
+        )
+    );
+    assert!(args.contains(&format!("virtio-9p-pci,fsdev=share,mount_tag={SHARE_MOUNT_TAG}")));
+    assert!(qemu_env(&linux).is_empty());
 }

@@ -102,6 +102,11 @@ pub fn qemu_has_device(program: &Path, device: &str) -> bool {
     cached(program, device, || say(program, &["-device", "help"]).is_some_and(|text| text.contains(device)))
 }
 
+/// Whether QEMU was built with virtio-9p support (`--enable-virtfs`).
+pub fn qemu_has_virtfs(program: &Path) -> bool {
+    qemu_has_device(program, "virtio-9p-pci")
+}
+
 /// Whether QEMU can play through `backend`, from its own list of them (`-audiodev help`), which
 /// has one to a line.
 pub fn qemu_has_audio(program: &Path, backend: &str) -> bool {
@@ -183,6 +188,7 @@ mod tests {
         let hasnt = script("hasnt", r#"printf 'Misc devices:\nname "apple-gfx-pci"\n'"#);
         assert!(qemu_has_device(&has, "pvg-fwd"));
         assert!(!qemu_has_device(&hasnt, "pvg-fwd"));
+        assert!(!qemu_has_virtfs(&hasnt));
         let _ = (std::fs::remove_file(has), std::fs::remove_file(hasnt));
     }
 

@@ -137,8 +137,11 @@ cat "$here/@ACCOUNT_FILE@" | chpasswd || fail password
 case $(getent shadow "$account" | cut -d: -f2) in '$'*) ;; *) fail password ;; esac
 install -D -m 0755 "$here/@RUNNER@" /usr/local/sbin/guesthouse-driver || fail service
 install -D -m 0644 "$here/@SERVICE@" /etc/systemd/system/@SERVICE@ || fail service
-restorecon -F /usr/local/sbin/guesthouse-driver /etc/systemd/system/@SERVICE@ 2> /dev/null || true
+install -D -m 0755 "$here/@SHARE_RUNNER@" /usr/local/sbin/guesthouse-share || fail service
+install -D -m 0644 "$here/@SHARE_SERVICE@" /etc/systemd/system/@SHARE_SERVICE@ || fail service
+restorecon -F /usr/local/sbin/guesthouse-driver /etc/systemd/system/@SERVICE@ /usr/local/sbin/guesthouse-share /etc/systemd/system/@SHARE_SERVICE@ 2> /dev/null || true
 systemctl enable @SERVICE@ || fail service
+systemctl enable @SHARE_SERVICE@ || fail service
 echo "$account" > /etc/guesthouse/desktop-user
 case $desktop in gnome | plasma) echo "$desktop" > /etc/guesthouse/desktop ;; esac
 localectl set-x11-keymap "$layout" "" "$variant" || echo "setup: localectl did not take $layout $variant"
