@@ -37,9 +37,20 @@ static const u64 ghkms_cursor_modifiers[] = {
 
 /* The crtc: vblank from DRM's own timer at the mode's refresh, with its timestamps. */
 
+/*
+ * A commit the presenter holds hands its flip event to ghkms_present_hold, which sends it once the
+ * replaced buffer is released (or the hold times out); any other goes to the next vblank.
+ */
 static void ghkms_crtc_flush(struct drm_crtc *crtc, struct drm_atomic_state *state)
 {
-	ghkms_present_commit(to_ghkms(crtc->dev), state);
+	struct ghkms_device *gh = to_ghkms(crtc->dev);
+
+	if (ghkms_present_commit(gh, state) && crtc->state->event) {
+		struct drm_pending_vblank_event *event = crtc->state->event;
+
+		crtc->state->event = NULL;
+		ghkms_present_hold(gh, event);
+	}
 	drm_crtc_vblank_atomic_flush(crtc, state);
 }
 

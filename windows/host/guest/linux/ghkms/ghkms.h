@@ -11,6 +11,7 @@
 #include <drm/drm_plane.h>
 #include <linux/eventfd.h>
 #include <linux/mutex.h>
+#include <linux/workqueue.h>
 
 #include "ghkms_uapi.h"
 
@@ -59,6 +60,13 @@ struct ghkms_device {
 	u64 sequence;
 	u32 shown_width, shown_height;
 	struct ghkms_shown primary_shown, cursor_shown;
+
+	/* HOLD: the flip event waiting for the release of buffer wait_id, and its timeout. */
+	bool hold;
+	struct drm_pending_vblank_event *held_event;
+	u64 wait_id, released_id;
+	u64 holds, timeouts;
+	struct delayed_work hold_timeout;
 };
 
 static inline struct ghkms_device *to_ghkms(struct drm_device *drm)
@@ -79,12 +87,15 @@ int ghkms_kms_init(struct ghkms_device *gh);
 void ghkms_kms_fini(struct ghkms_device *gh);
 
 /* ghkms_present.c */
-void ghkms_present_commit(struct ghkms_device *gh, struct drm_atomic_state *state);
+bool ghkms_present_commit(struct ghkms_device *gh, struct drm_atomic_state *state);
+void ghkms_present_hold(struct ghkms_device *gh, struct drm_pending_vblank_event *event);
+void ghkms_present_init(struct ghkms_device *gh);
 void ghkms_present_release(struct ghkms_device *gh, struct drm_file *file);
 void ghkms_present_fini(struct ghkms_device *gh);
 int ghkms_presenter_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int ghkms_scanout_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int ghkms_mode_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int ghkms_info_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
+int ghkms_release_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 
 #endif

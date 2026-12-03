@@ -5,6 +5,10 @@
  * own file. A D3D12 buffer it exports as a dxg fd and shares with the host once; afterwards a
  * commit only says which buffer to show. The presenter also sets the size the compositor is
  * offered, from the viewer's window.
+ *
+ * With HOLD, the compositor gets its flip event for a new buffer only once the presenter has
+ * RELEASEd the one it replaces (or GHKMS_HOLD_MS have passed), so it never draws into a buffer the
+ * host is still reading; the event still waits for the next vblank, so pacing is unchanged.
  */
 #include <drm/drm_atomic.h>
 #include <drm/drm_drv.h>
@@ -13,7 +17,9 @@
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_vblank.h>
 #include <linux/capability.h>
+#include <linux/jiffies.h>
 
 #include "ghkms.h"
 
@@ -50,11 +56,71 @@ static void ghkms_note_plane(struct drm_atomic_state *state, struct drm_plane *p
 	shown->y = new->crtc_y;
 }
 
-void ghkms_present_commit(struct ghkms_device *gh, struct drm_atomic_state *state)
+/* The flip event goes out at the next vblank, or now if the crtc has none to give. */
+static void ghkms_deliver(struct ghkms_device *gh, struct drm_pending_vblank_event *event)
 {
-	struct drm_crtc_state *crtc = drm_atomic_get_new_crtc_state(state, &gh->crtc);
+	if (!event)
+		return;
+	spin_lock_irq(&gh->drm.event_lock);
+	if (drm_crtc_vblank_get(&gh->crtc) == 0)
+		drm_crtc_arm_vblank_event(&gh->crtc, event);
+	else
+		drm_crtc_send_vblank_event(&gh->crtc, event);
+	spin_unlock_irq(&gh->drm.event_lock);
+}
+
+/* Under lock: the held event, if any, no longer held. */
+static struct drm_pending_vblank_event *ghkms_unhold(struct ghkms_device *gh)
+{
+	struct drm_pending_vblank_event *event = gh->held_event;
+
+	gh->held_event = NULL;
+	return event;
+}
+
+static void ghkms_hold_timeout(struct work_struct *work)
+{
+	struct ghkms_device *gh = container_of(to_delayed_work(work), struct ghkms_device, hold_timeout);
+	struct drm_pending_vblank_event *event;
 
 	mutex_lock(&gh->lock);
+	event = ghkms_unhold(gh);
+	if (event)
+		gh->timeouts++;
+	mutex_unlock(&gh->lock);
+	if (event)
+		pr_info_ratelimited("ghkms: buffer %llu not released in %d ms, flip completed anyway\n",
+				    gh->wait_id, GHKMS_HOLD_MS);
+	ghkms_deliver(gh, event);
+}
+
+void ghkms_present_init(struct ghkms_device *gh)
+{
+	INIT_DELAYED_WORK(&gh->hold_timeout, ghkms_hold_timeout);
+}
+
+void ghkms_present_hold(struct ghkms_device *gh, struct drm_pending_vblank_event *event)
+{
+	struct drm_pending_vblank_event *earlier;
+
+	mutex_lock(&gh->lock);
+	earlier = ghkms_unhold(gh);
+	gh->held_event = event;
+	gh->holds++;
+	mod_delayed_work(system_wq, &gh->hold_timeout, msecs_to_jiffies(GHKMS_HOLD_MS));
+	mutex_unlock(&gh->lock);
+	ghkms_deliver(gh, earlier);
+}
+
+/* Whether this commit's flip event must wait for the presenter to release the replaced buffer. */
+bool ghkms_present_commit(struct ghkms_device *gh, struct drm_atomic_state *state)
+{
+	struct drm_crtc_state *crtc = drm_atomic_get_new_crtc_state(state, &gh->crtc);
+	u64 replaced, shown;
+	bool wait;
+
+	mutex_lock(&gh->lock);
+	replaced = gh->primary_shown.object ? ghkms_buffer_id(gh->primary_shown.object) : 0;
 	ghkms_note_plane(state, &gh->primary, &gh->primary_shown);
 	ghkms_note_plane(state, &gh->cursor, &gh->cursor_shown);
 	if (crtc) {
@@ -62,35 +128,50 @@ void ghkms_present_commit(struct ghkms_device *gh, struct drm_atomic_state *stat
 		gh->shown_height = crtc->active ? crtc->mode.vdisplay : 0;
 	}
 	gh->sequence++;
+	shown = gh->primary_shown.object ? ghkms_buffer_id(gh->primary_shown.object) : 0;
+	wait = gh->presenter && gh->hold && replaced && replaced != shown && gh->released_id != replaced;
+	if (wait)
+		gh->wait_id = replaced;
 	if (gh->presenter)
 		eventfd_signal(gh->presenter);
 	mutex_unlock(&gh->lock);
+	return wait;
 }
 
-static void ghkms_detach(struct ghkms_device *gh)
+/* Under lock. A held flip event is handed back, for the caller to send once the lock is let go. */
+static struct drm_pending_vblank_event *ghkms_detach(struct ghkms_device *gh)
 {
 	if (gh->presenter)
 		eventfd_ctx_put(gh->presenter);
 	gh->presenter = NULL;
 	gh->presenter_file = NULL;
 	gh->adapter_luid = 0;
+	gh->hold = false;
+	return ghkms_unhold(gh);
 }
 
 void ghkms_present_release(struct ghkms_device *gh, struct drm_file *file)
 {
+	struct drm_pending_vblank_event *event = NULL;
+
 	mutex_lock(&gh->lock);
 	if (gh->presenter_file == file)
-		ghkms_detach(gh);
+		event = ghkms_detach(gh);
 	mutex_unlock(&gh->lock);
+	ghkms_deliver(gh, event);
 }
 
 void ghkms_present_fini(struct ghkms_device *gh)
 {
+	struct drm_pending_vblank_event *event;
+
+	cancel_delayed_work_sync(&gh->hold_timeout);
 	mutex_lock(&gh->lock);
-	ghkms_detach(gh);
+	event = ghkms_detach(gh);
 	ghkms_forget(&gh->primary_shown);
 	ghkms_forget(&gh->cursor_shown);
 	mutex_unlock(&gh->lock);
+	ghkms_deliver(gh, event);
 }
 
 int ghkms_presenter_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
@@ -102,6 +183,8 @@ int ghkms_presenter_ioctl(struct drm_device *drm, void *data, struct drm_file *f
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EACCES;
+	if (args->flags & ~GHKMS_PRESENTER_HOLD)
+		return -EINVAL;
 	if (args->event_fd == GHKMS_PRESENTER_DETACH) {
 		ghkms_present_release(gh, file);
 		return 0;
@@ -119,6 +202,7 @@ int ghkms_presenter_ioctl(struct drm_device *drm, void *data, struct drm_file *f
 		gh->presenter = event;
 		gh->presenter_file = file;
 		gh->adapter_luid = args->adapter_luid;
+		gh->hold = args->flags & GHKMS_PRESENTER_HOLD;
 		eventfd_signal(event);
 	}
 	mutex_unlock(&gh->lock);
@@ -194,5 +278,28 @@ int ghkms_info_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
 	args->flags = gh->presenter ? GHKMS_INFO_PRESENTER : 0;
 	args->adapter_luid = gh->adapter_luid;
 	mutex_unlock(&gh->lock);
+	return 0;
+}
+
+int ghkms_release_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
+{
+	struct drm_ghkms_release *args = data;
+	struct ghkms_device *gh = to_ghkms(drm);
+	struct drm_pending_vblank_event *event = NULL;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EACCES;
+	mutex_lock(&gh->lock);
+	if (gh->presenter_file != file) {
+		mutex_unlock(&gh->lock);
+		return -EPERM;
+	}
+	gh->released_id = args->buffer_id;
+	if (gh->held_event && gh->wait_id == args->buffer_id) {
+		event = ghkms_unhold(gh);
+		cancel_delayed_work(&gh->hold_timeout);
+	}
+	mutex_unlock(&gh->lock);
+	ghkms_deliver(gh, event);
 	return 0;
 }

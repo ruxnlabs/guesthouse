@@ -7,7 +7,8 @@
  * Who uses what:
  *   Mesa (any process, render node too): IMPORT a dxg resource fd as a GEM handle, EXPORT it back.
  *   The presenter (root, one at a time): PRESENTER to be told of each commit, SCANOUT to read
- *   what is on the screen, MODE to set the screen's size from the viewer's window.
+ *   what is on the screen, RELEASE when the host is done with a buffer, MODE to set the screen's
+ *   size from the viewer's window.
  *   Anyone: INFO.
  */
 #ifndef GHKMS_UAPI_H
@@ -47,11 +48,24 @@ struct drm_ghkms_export {
 
 #define GHKMS_PRESENTER_DETACH (-1)
 
+/*
+ * With HOLD, a commit that replaces the primary plane's buffer completes (its page-flip event)
+ * only once the presenter has RELEASEd the buffer it replaces, or GHKMS_HOLD_MS have passed, and
+ * never before the next vblank: the compositor can't draw into a buffer the host still reads.
+ */
+#define GHKMS_PRESENTER_HOLD (1 << 0)
+#define GHKMS_HOLD_MS 100
+
 /* PRESENTER: an eventfd signalled after each commit and each mode change; -1 lets go. */
 struct drm_ghkms_presenter {
 	__s32 event_fd;
-	__u32 pad;
+	__u32 flags;		/* GHKMS_PRESENTER_* */
 	__u64 adapter_luid;	/* the adapter the host shows, reported by INFO */
+};
+
+/* RELEASE: the host is done with this buffer (a plane's buffer_id from SCANOUT). */
+struct drm_ghkms_release {
+	__u64 buffer_id;
 };
 
 #define GHKMS_BUFFER_NONE 0
@@ -102,6 +116,7 @@ struct drm_ghkms_info {
 #define DRM_GHKMS_SCANOUT	0x03
 #define DRM_GHKMS_MODE		0x04
 #define DRM_GHKMS_INFO		0x05
+#define DRM_GHKMS_RELEASE	0x06
 
 #define DRM_IOCTL_GHKMS_IMPORT \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_GHKMS_IMPORT, struct drm_ghkms_import)
@@ -115,6 +130,8 @@ struct drm_ghkms_info {
 	DRM_IOW(DRM_COMMAND_BASE + DRM_GHKMS_MODE, struct drm_ghkms_mode)
 #define DRM_IOCTL_GHKMS_INFO \
 	DRM_IOR(DRM_COMMAND_BASE + DRM_GHKMS_INFO, struct drm_ghkms_info)
+#define DRM_IOCTL_GHKMS_RELEASE \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_GHKMS_RELEASE, struct drm_ghkms_release)
 
 #if defined(__cplusplus)
 }

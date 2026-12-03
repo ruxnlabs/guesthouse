@@ -30,6 +30,7 @@ static const struct drm_ioctl_desc ghkms_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(GHKMS_SCANOUT, ghkms_scanout_ioctl, 0),
 	DRM_IOCTL_DEF_DRV(GHKMS_MODE, ghkms_mode_ioctl, 0),
 	DRM_IOCTL_DEF_DRV(GHKMS_INFO, ghkms_info_ioctl, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(GHKMS_RELEASE, ghkms_release_ioctl, 0),
 };
 
 DEFINE_DRM_GEM_FOPS(ghkms_fops);
@@ -66,6 +67,7 @@ static int __init ghkms_init(void)
 		goto fail;
 	}
 	mutex_init(&gh->lock);
+	ghkms_present_init(gh);
 	gh->mode_width = 1920;
 	gh->mode_height = 1080;
 	gh->mode_refresh = 60;
