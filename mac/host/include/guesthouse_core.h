@@ -167,6 +167,51 @@ char *guesthouse_share_folder_problem(const char *folder);
  * Answers {"ok": true} or {"error": "..."}. The guest follows from its next start. */
 char *guesthouse_machine_set_guest_graphics(const char *id, const char *way);
 
+/* Duplicates stopped machine `id` under `name`. If `throwaway_copy` is true, marks it to delete
+ * itself when stopped. Answers {"id": "..."} or {"error": "..."}. */
+char *guesthouse_machine_duplicate(const char *id, const char *name, bool throwaway_copy);
+
+/* Turns throwaway mode on or off for stopped machine `id`. Answers {"ok": true} or {"error": "..."}. */
+char *guesthouse_machine_set_throwaway(const char *id, bool on);
+
+/* Exports stopped machine `id` into a `.guesthouse` archive at `destination`.
+ * Answers {"ok": true} or {"error": "..."}. */
+char *guesthouse_machine_export(const char *id, const char *destination);
+
+/* Imports a `.guesthouse` archive, using `name_override` and fallback `firmware_dir` when non-null.
+ * Answers {"id": "..."} or {"error": "..."}. */
+char *guesthouse_machine_import(const char *archive, const char *name_override, const char *firmware_dir);
+
+/* Enables or disables automatic pre-change snapshots for machine `id`.
+ * Answers {"ok": true} or {"error": "..."}. */
+char *guesthouse_machine_set_auto_snapshot(const char *id, bool on);
+
+/* Returns {"snapshot": {...}|null} for machine `id`'s latest automatic snapshot, or {"error": "..."}. */
+char *guesthouse_machine_latest_auto_snapshot(const char *id);
+
+/* Creates a sparse raw extra disk of `size_gb` GiB (`disk_folder` and `label` may be NULL)
+ * and attaches it to stopped machine `id`. Answers {"disk": {...}} or {"error": "..."}. */
+char *guesthouse_machine_extra_disk_create(const char *id, uint64_t size_gb,
+                                           const char *disk_folder, const char *label);
+
+/* Attaches existing raw disk `path` to stopped machine `id` (`label` may be NULL).
+ * Answers {"disk": {...}} or {"error": "..."}. */
+char *guesthouse_machine_extra_disk_attach(const char *id, const char *path, bool read_only, const char *label);
+
+/* Detaches the extra disk at `index` from stopped machine `id`, optionally deleting owned files.
+ * Answers {"ok": true} or {"error": "..."}. */
+char *guesthouse_machine_extra_disk_detach(const char *id, uint32_t index, bool delete_file);
+
+/* Validates and saves `network_json` for stopped machine `id`.
+ * Answers {"ok": true}, {"problems": [...]}, or {"error": "..."}. */
+char *guesthouse_machine_set_network(const char *id, const char *network_json);
+
+/* Returns {"interfaces": [...]} listing active non-loopback host interfaces for bridging. */
+char *guesthouse_network_interfaces(void);
+
+/* Returns {"mac": "52:54:00:..."} with a fresh unused unicast MAC address. */
+char *guesthouse_network_new_mac(void);
+
 /* Frees a string the core returned. NULL is allowed. */
 void guesthouse_string_free(char *text);
 
