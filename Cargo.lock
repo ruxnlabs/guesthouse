@@ -1421,6 +1421,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-screen-windows"
+version = "0.14.1"
+dependencies = [
+ "guesthouse-frames-core",
+ "guesthouse-hcs",
+ "windows",
+]
+
+[[package]]
 name = "guesthouse-sensors"
 version = "0.14.1"
 dependencies = [

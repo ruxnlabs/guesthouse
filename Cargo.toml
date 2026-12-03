@@ -6,6 +6,7 @@ members = [
     "windows/app",
     "windows/hcs",
     "windows/host",
+    "windows/screen",
     "windows/service",
     "windows/setup",
     "mac/host",

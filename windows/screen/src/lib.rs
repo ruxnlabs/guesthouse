@@ -1,0 +1,12 @@
+//! A guest's screen on a Windows host, with no copy on the way: the guest's own GPU buffers, opened
+//! here as shared D3D textures, and the frames in them announced on a Hyper-V socket in the shared
+//! frame messages (`guesthouse-frames-core`, its `wire` and `guest_view`).
+//!
+//! A Linux guest shares its compositor's buffers with the host (dxgkrnl's share-with-host), which
+//! puts their handles in the process registered as the VM's display process ([`vail`]). A Windows
+//! guest gets buffers the host makes and pushes into its display driver's process instead.
+
+#[cfg(windows)]
+pub mod d3d;
+#[cfg(windows)]
+pub mod vail;
