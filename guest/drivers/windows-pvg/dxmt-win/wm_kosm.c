@@ -89,15 +89,36 @@ static ULONG64 align_up_u64(ULONG64 v, ULONG64 a)
 	return (v + a - 1) & ~(a - 1);
 }
 
-static bool env_equals_1(const char *name)
+static bool env_equals_char(const char *name, char ch)
 {
 	char v[8];
 	DWORD n = GetEnvironmentVariableA(name, v, sizeof(v));
 
-	return n == 1 && v[0] == '1';
+	return n == 1 && v[0] == ch;
 }
 
-static bool is_dwm_process(void)
+static bool is_system_ui_process(const WCHAR *path)
+{
+	WCHAR sysroot[MAX_PATH];
+	DWORD s = GetEnvironmentVariableW(L"SystemRoot", sysroot, MAX_PATH - 1);
+	const WCHAR *p;
+
+	if (s && s < MAX_PATH - 1) {
+		if (sysroot[s - 1] != L'\\') {
+			sysroot[s++] = L'\\';
+			sysroot[s] = 0;
+		}
+		if (_wcsnicmp(path, sysroot, s) == 0)
+			return true;
+	}
+	for (p = path; *p; p++) {
+		if (_wcsnicmp(p, L"\\WindowsApps\\", 13) == 0)
+			return true;
+	}
+	return false;
+}
+
+static bool kosm_process_skipped(void)
 {
 	WCHAR path[MAX_PATH], *base;
 	DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
@@ -106,7 +127,15 @@ static bool is_dwm_process(void)
 		return false;
 	base = wcsrchr(path, L'\\');
 	base = base ? base + 1 : path;
-	return _wcsicmp(base, L"dwm.exe") == 0;
+	if (_wcsicmp(base, L"dwm.exe") == 0 && !env_equals_char("RUXN_KOSM_DWM", '1')) {
+		pvg_log("kosm: skipping dwm.exe (set RUXN_KOSM_DWM=1 to override)");
+		return true;
+	}
+	if (is_system_ui_process(path) && !env_equals_char("RUXN_KOSM", '1')) {
+		pvg_log("kosm: skipping Windows shell process (set RUXN_KOSM=1 to override)");
+		return true;
+	}
+	return false;
 }
 
 uint64_t wm_kosm_working_set(void)
@@ -517,7 +546,8 @@ bool wm_kosm_region_alloc_guest(uint64_t size, bool wc, bool streams,
 	return true;
 }
 
-bool wm_kosm_region_import_surface(ULONG64 token, uint32_t *region_out, uint32_t *serial_out,
+bool wm_kosm_region_import_surface(ULONG64 token, uint32_t pixel_format,
+				   uint32_t *region_out, uint32_t *serial_out,
 				   uint32_t *w_out, uint32_t *h_out, uint32_t *pitch_out)
 {
 	struct ruxnwddm_escape_kosm_region reg;
@@ -527,6 +557,7 @@ bool wm_kosm_region_import_surface(ULONG64 token, uint32_t *region_out, uint32_t
 	memset(&reg, 0, sizeof(reg));
 	reg.kind = KOSM_REGION_SURFACE;
 	reg.flags = KOSM_REGION_IMPORTED;
+	reg.surface_format = pixel_format;
 	reg.surface_token = token;
 	if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_REGION, &reg, sizeof(reg), &st)) {
 		pvg_log("FAILED: kosm surface import token %016llx: status 0x%08lx",
@@ -916,12 +947,8 @@ bool wm_kosm_try_open(void)
 
 	if (wm_kosm_on)
 		return true;
-	if (!env_equals_1("RUXN_KOSM"))
+	if (env_equals_char("RUXN_KOSM", '0') || kosm_process_skipped())
 		return false;
-	if (is_dwm_process() && !env_equals_1("RUXN_KOSM_DWM")) {
-		pvg_log("kosm: skipping dwm.exe (set RUXN_KOSM_DWM=1 to override)");
-		return false;
-	}
 	memset(&esc, 0, sizeof(esc));
 	esc.version = KOSM_VERSION;
 	esc.queues = 1;

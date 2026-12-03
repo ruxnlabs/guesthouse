@@ -443,7 +443,13 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	rec.width = surface->width;
 	rec.height = surface->height;
 	rec.pitch = surface->pitch;
-	rec.format = KOSM_SURFACE_FORMAT;
+	{
+		ULONG fmt = req->surface_format;
+		if (fmt != 70u && fmt != 71u && fmt != 80u && fmt != 81u &&
+		    fmt != 90u && fmt != 94u)
+			fmt = KOSM_SURFACE_FORMAT;
+		rec.format = fmt;
+	}
 	st = kosm_kring_put(kosm, &rec, sizeof(rec));
 	if (!NT_SUCCESS(st)) {
 		ruxnwddm_unlock(&ctx->lock);

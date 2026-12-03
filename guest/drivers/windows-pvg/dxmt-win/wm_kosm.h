@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 //
 // Kosmodrom BAR 4 bypass backend for winemetal.dll (Protocol 1.4).
-// Active only when RUXN_KOSM=1 (and not in dwm.exe unless RUXN_KOSM_DWM=1);
-// keeps the existing ruxnpvg backend untouched when off.
+// On by default for apps/games when the host offers Protocol 1.4 (set
+// RUXN_KOSM=0 to opt out; dwm.exe and Windows shell/%SystemRoot%/WindowsApps
+// processes stay on ruxnpvg unless RUXN_KOSM_DWM=1 / RUXN_KOSM=1); falls
+// back to ruxnpvg otherwise.
 
 #ifndef WM_KOSM_H
 #define WM_KOSM_H
@@ -124,7 +126,8 @@ bool wm_kosm_has_error(char *why, size_t size);
 bool wm_kosm_region_alloc_guest(uint64_t size, bool wc, bool streams,
 				uint32_t *region_out, uint32_t *serial_out,
 				uint64_t *gpu_base_out, void **va_out);
-bool wm_kosm_region_import_surface(ULONG64 token, uint32_t *region_out, uint32_t *serial_out,
+bool wm_kosm_region_import_surface(ULONG64 token, uint32_t pixel_format,
+				   uint32_t *region_out, uint32_t *serial_out,
 				   uint32_t *w_out, uint32_t *h_out, uint32_t *pitch_out);
 void wm_kosm_region_free_deferred(uint32_t region, uint32_t serial, uint64_t after_commit);
 
