@@ -7,13 +7,23 @@
  * interface) or of a pvg surface buffer; mmap gives a process the context
  * block, the regions, the device page and the doorbell page. What the helper
  * still holds after the guest let go waits in pvg_kosm.c's reaper.
+ *
+ * A context belongs to the address space that opened it, and ends when that
+ * ends or the file is closed, whichever comes first. A program that forks
+ * without exec (a crash handler cloned from a render thread, say) leaves
+ * the file open in the child, and the child may outlive the program: its
+ * regions, hundreds of MiB of CMA, would stay until the child ends. The
+ * child has none of the mappings (VM_DONTCOPY) and may not use the context
+ * (kosm_file_ctx), so ending it with the program takes nothing from anyone.
  */
 
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/log2.h>
 #include <linux/mm.h>
+#include <linux/mmu_notifier.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 
@@ -113,6 +123,127 @@ static struct page *kosm_alloc_pages(struct pvg_kosm *kosm, size_t size, dma_add
 }
 
 /* ------------------------------------------------------------------------ */
+/* The owner: the address space that opened the context. */
+
+static void kosm_region_let_go(struct pvg_kosm_ctx *ctx, struct pvg_kosm_region *region);
+
+/*
+ * Ends the file's context, from whichever comes first: the file's close or
+ * the end of the address space that opened it. Either may find it ended.
+ * Returns the device whose context it ended, or NULL.
+ */
+static struct pvg_kosm *kosm_ctx_end(struct pvg_file *priv)
+{
+	struct pvg_kosm_ctx *ctx;
+	struct pvg_kosm *kosm;
+	struct kosm_k_ctx_close record;
+	unsigned long flags;
+	unsigned int i;
+
+	mutex_lock(&priv->lock);
+	ctx = priv->kosm;
+	WRITE_ONCE(priv->kosm, NULL);
+	mutex_unlock(&priv->lock);
+	if (!ctx)
+		return NULL;
+	kosm = ctx->kosm;
+	spin_lock_irqsave(&kosm->ctx_lock, flags);
+	kosm->ctx[ctx->index] = NULL;
+	spin_unlock_irqrestore(&kosm->ctx_lock, flags);
+	kosm_ctx_wake(ctx, -ECANCELED);
+
+	mutex_lock(&ctx->lock);
+	ctx->closed = true;
+	kosm_ctx_drop_gates(ctx);
+	for (i = 1; i < KOSM_REGIONS; i++)
+		if (ctx->regions[i])
+			kosm_region_let_go(ctx, ctx->regions[i]);
+	mutex_unlock(&ctx->lock);
+	WRITE_ONCE(ctx->hdr->state, KOSM_STATE_CLOSED);
+	WRITE_ONCE(kosm->kb->ctx_wait[ctx->index], KOSM_WAIT_CLOSE);
+
+	record.hdr = KOSM_HDR(KOSM_OP_K_CTX_CLOSE, KOSM_WORDS(record), ctx->index);
+	record.open_serial = ctx->open_serial;
+	if (!kosm_kring_put(kosm, &record, sizeof(record), NULL) || kosm_helper_gone(kosm)) {
+		kref_get(&ctx->ref);			/* the helper's hold */
+		kosm_reap_add(kosm, &ctx->reap);
+	} else {
+		kref_get(&ctx->ref);			/* never told: the helper's for good */
+	}
+	kref_put(&ctx->ref, kosm_ctx_free);		/* the file's */
+	return kosm;
+}
+
+#if IS_ENABLED(CONFIG_MMU_NOTIFIER)
+/*
+ * The owner's address space ends (its last task exited or exec'd), before
+ * the file's close where a forked child still has the file. Runs at the
+ * start of exit_mmap, without mmap_lock; the mappings go right after. Also
+ * runs from kosm_owner_let_go's unregistering (kosm_mn_on false by then),
+ * when the file is closed first.
+ */
+static void kosm_owner_release(struct mmu_notifier *mn, struct mm_struct *mm)
+{
+	struct pvg_file *priv = container_of(mn, struct pvg_file, kosm_mn);
+	bool owner_end = READ_ONCE(priv->kosm_mn_on);
+	struct pvg_kosm *kosm = kosm_ctx_end(priv);
+
+	if (kosm && owner_end)
+		kosm_count(kosm, &kosm->counts.owner_ends, 1);
+}
+
+static const struct mmu_notifier_ops kosm_owner_ops = {
+	.release = kosm_owner_release,
+};
+#endif
+
+/*
+ * Makes the calling address space the file's owner, once in the file's
+ * life: -EBUSY when it has one. Not under priv->lock: registering takes
+ * mmap_lock, and mmap takes priv's context under it.
+ */
+static int kosm_owner_take(struct pvg_file *priv)
+{
+	struct mm_struct *mm = current->mm;
+
+	if (!mm)
+		return -EINVAL;
+	if (cmpxchg(&priv->kosm_mm, NULL, mm))
+		return -EBUSY;
+	mmgrab(mm);
+#if IS_ENABLED(CONFIG_MMU_NOTIFIER)
+	priv->kosm_mn.ops = &kosm_owner_ops;
+	if (mmu_notifier_register(&priv->kosm_mn, mm))
+		pr_warn_ratelimited("pvg: kosm: a context will end with its file only\n");
+	else
+		priv->kosm_mn_on = true;
+#endif
+	return 0;
+}
+
+/*
+ * Lets go of the owner: the notifier (which ends the context now, through
+ * its release, if the address space still lives) and the hold on it. Not
+ * under priv->lock or a context's lock: unregistering waits for a release
+ * that may be running, and that takes them.
+ */
+static void kosm_owner_let_go(struct pvg_file *priv)
+{
+	struct mm_struct *mm = priv->kosm_mm;
+
+	if (!mm)
+		return;
+#if IS_ENABLED(CONFIG_MMU_NOTIFIER)
+	if (priv->kosm_mn_on) {
+		WRITE_ONCE(priv->kosm_mn_on, false);
+		mmu_notifier_unregister(&priv->kosm_mn, mm);
+	}
+#endif
+	WRITE_ONCE(priv->kosm_mm, NULL);
+	mmdrop(mm);
+}
+
+/* ------------------------------------------------------------------------ */
 /* Contexts. */
 
 static struct pvg_kosm *kosm_of(struct drm_device *drm)
@@ -152,9 +283,14 @@ int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 	minor = min(args->version & 0xffff, kosm->helper_version & 0xffff);
 	minor = min(minor, KOSM_VERSION_MINOR);
 
+	ret = kosm_owner_take(priv);
+	if (ret)
+		return ret;
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
-	if (!ctx)
+	if (!ctx) {
+		kosm_owner_let_go(priv);
 		return -ENOMEM;
+	}
 	kref_init(&ctx->ref);
 	ctx->kosm = kosm;
 	mutex_init(&ctx->lock);
@@ -182,6 +318,7 @@ int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 		ctx->pages = kosm_alloc_pages(kosm, ctx->size, &ctx->dma);
 		if (!ctx->pages) {
 			kfree(ctx);
+			kosm_owner_let_go(priv);
 			return -ENOMEM;
 		}
 		if (page_to_phys(ctx->pages) & (KOSM_HOST_PAGE - 1)) {
@@ -261,6 +398,7 @@ int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 		kosm->ctx[index] = NULL;
 		spin_unlock_irqrestore(&kosm->ctx_lock, flags);
 		mutex_unlock(&priv->lock);
+		kosm_owner_let_go(priv);
 		/* The helper may have the record: the block is not given back. */
 		return ret;
 	}
@@ -287,6 +425,7 @@ err_unlock:
 err_pages:
 	dma_free_pages(&kosm->pvg->pdev->dev, ctx->size, ctx->pages, ctx->dma, DMA_BIDIRECTIONAL);
 	kfree(ctx);
+	kosm_owner_let_go(priv);
 	return ret;
 }
 
@@ -321,43 +460,17 @@ static void kosm_region_let_go(struct pvg_kosm_ctx *ctx, struct pvg_kosm_region 
 	kref_put(&region->ref, kosm_region_free);		/* the table's */
 }
 
+/*
+ * The file's close (twice: DRM's release, then postclose). The notifier's
+ * unregistering ends a context whose owner still lives; one whose owner
+ * ended, or that had no notifier, ends here.
+ */
 void pvg_kosm_file_close(struct drm_file *file)
 {
 	struct pvg_file *priv = file->driver_priv;
-	struct pvg_kosm_ctx *ctx = priv->kosm;
-	struct pvg_kosm *kosm;
-	struct kosm_k_ctx_close record;
-	unsigned long flags;
-	unsigned int i;
 
-	if (!ctx)
-		return;
-	kosm = ctx->kosm;
-	priv->kosm = NULL;
-	spin_lock_irqsave(&kosm->ctx_lock, flags);
-	kosm->ctx[ctx->index] = NULL;
-	spin_unlock_irqrestore(&kosm->ctx_lock, flags);
-	kosm_ctx_wake(ctx, -ECANCELED);
-
-	mutex_lock(&ctx->lock);
-	ctx->closed = true;
-	kosm_ctx_drop_gates(ctx);
-	for (i = 1; i < KOSM_REGIONS; i++)
-		if (ctx->regions[i])
-			kosm_region_let_go(ctx, ctx->regions[i]);
-	mutex_unlock(&ctx->lock);
-	WRITE_ONCE(ctx->hdr->state, KOSM_STATE_CLOSED);
-	WRITE_ONCE(kosm->kb->ctx_wait[ctx->index], KOSM_WAIT_CLOSE);
-
-	record.hdr = KOSM_HDR(KOSM_OP_K_CTX_CLOSE, KOSM_WORDS(record), ctx->index);
-	record.open_serial = ctx->open_serial;
-	if (!kosm_kring_put(kosm, &record, sizeof(record), NULL) || kosm_helper_gone(kosm)) {
-		kref_get(&ctx->ref);			/* the helper's hold */
-		kosm_reap_add(kosm, &ctx->reap);
-	} else {
-		kref_get(&ctx->ref);			/* never told: the helper's for good */
-	}
-	kref_put(&ctx->ref, kosm_ctx_free);		/* the file's */
+	kosm_owner_let_go(priv);
+	kosm_ctx_end(priv);
 }
 
 /* ------------------------------------------------------------------------ */

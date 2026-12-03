@@ -16,6 +16,7 @@
 #include <linux/io.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
+#include <linux/mmu_notifier.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/ratelimit.h>
@@ -604,6 +605,16 @@ struct pvg_file {
 	struct mutex lock;		/* the task's making, and the Kosmodrom context */
 	struct pvg_task *task;
 	struct pvg_kosm_ctx *kosm;	/* the file's Kosmodrom context, if opened */
+	/*
+	 * The address space that opened the context (held by mmgrab), the only
+	 * one that may use it. The context ends with it, not only with the
+	 * file: a child forked without exec keeps the file (pvg_kosm_file.c).
+	 */
+	struct mm_struct *kosm_mm;
+#if IS_ENABLED(CONFIG_MMU_NOTIFIER)
+	struct mmu_notifier kosm_mn;
+	bool kosm_mn_on;
+#endif
 };
 
 #define PVG_IOCTL_COUNT	(DRM_PVG_BYPASS_GATE + 1)
