@@ -4,6 +4,7 @@ fn machine() -> Machine {
     Machine {
         name: "win".to_owned(),
         system: System::Windows,
+        desktop: None,
         state: State::Off,
         set_up: true,
         memory_mb: 8192,

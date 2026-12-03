@@ -18,7 +18,7 @@ use std::time::Duration;
 use guesthouse_control::client::Unreached;
 use guesthouse_control::report::{ProblemKind, issue_link};
 use guesthouse_control::{
-    Answer, Bridging, Card, CardInfo, Event, Forward, HyperV, Machine, MachineSettings, NetworkMode,
+    Answer, Bridging, Card, CardInfo, Desktop, Event, Forward, HyperV, Machine, MachineSettings, NetworkMode,
     NewMachine, Share, State, System, forwards_refusal, shares_refusal, user_problem, valid_name,
 };
 use windows_reactor::*;
@@ -61,6 +61,10 @@ pub const EDITIONS: [&str; 6] = [
     "Windows 11 Education",
     "Windows 11 Enterprise",
 ];
+
+/// The desktops the form offers a Linux guest, as the form names them. The first is a server.
+pub const DESKTOPS: [(&str, Option<Desktop>); 3] =
+    [("None, a server", None), ("GNOME", Some(Desktop::Gnome)), ("KDE Plasma", Some(Desktop::Plasma))];
 
 /// Where a folder chosen in the picker goes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -223,6 +227,8 @@ pub struct Form {
     pub card: Card,
     /// The place in `EDITIONS` of the edition chosen.
     pub edition: usize,
+    /// The place in `DESKTOPS` of the desktop chosen.
+    pub desktop: usize,
     /// The guest's administrator. Empty is the service's default.
     pub user: String,
     pub tpm: bool,
@@ -244,6 +250,7 @@ impl Default for Form {
             size_gb: Some(SIZE_GB),
             card: Card::Default,
             edition: 0,
+            desktop: 0,
             user: String::new(),
             tpm: true,
             network: true,
@@ -279,6 +286,7 @@ impl Form {
             tpm: self.tpm,
             network: self.network,
             shares: share_of(&self.share_folder, self.share_read_only).into_iter().collect(),
+            desktop: DESKTOPS.get(self.desktop).and_then(|(_, desktop)| *desktop),
         })
     }
 }
@@ -684,6 +692,8 @@ pub enum Message {
     Card(Option<usize>),
     /// An edition was chosen, by its place in `EDITIONS`.
     Edition(Option<usize>),
+    /// A desktop was chosen, by its place in `DESKTOPS`.
+    Desktop(Option<usize>),
     User(String),
     Tpm(bool),
     Network(bool),
@@ -2101,6 +2111,8 @@ impl Component for Main {
             Message::Card(None) => {}
             Message::Edition(Some(index)) if index < EDITIONS.len() => self.form.edition = index,
             Message::Edition(_) => {}
+            Message::Desktop(Some(index)) if index < DESKTOPS.len() => self.form.desktop = index,
+            Message::Desktop(_) => {}
             Message::User(user) => self.form.user = user,
             Message::Tpm(on) => self.form.tpm = on,
             Message::Network(on) => self.form.network = on,

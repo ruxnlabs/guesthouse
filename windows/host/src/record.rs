@@ -24,6 +24,9 @@ pub struct Record {
     /// The fingerprint of the remoteman host in a Windows guest, as the guest last said it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen: Option<String>,
+    /// The desktop a Linux guest was made with; none for a server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<crate::machine::Desktop>,
 }
 
 impl Record {
@@ -96,10 +99,12 @@ mod tests {
             installed: false,
             mac: Some("00-15-5D-00-00-01".into()),
             screen: Some("ab".repeat(32)),
+            desktop: Some(crate::machine::Desktop::Plasma),
         };
         record.save(&disk).unwrap();
         assert_eq!(Record::load(&disk).unwrap(), record);
-        assert!(fs::read_to_string(Record::path(&disk)).unwrap().contains("\"guest\": \"linux\""));
+        let text = fs::read_to_string(Record::path(&disk)).unwrap();
+        assert!(text.contains("\"guest\": \"linux\"") && text.contains("\"desktop\": \"plasma\""));
         let _ = fs::remove_dir_all(folder);
     }
 

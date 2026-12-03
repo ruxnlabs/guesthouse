@@ -1,0 +1,123 @@
+#!/bin/sh
+# Run by install.sh inside Ubuntu's installer when the machine was made with a desktop: the new
+# system gets GNOME or KDE Plasma, drawn by the host's GPU through ghkms and Guesthouse's Mesa, and
+# shown in the Windows host's own viewer by the presenter. The installer's network fetches the
+# packages, so the machine is "Installing" until this is done, and a failure fails the install.
+#
+# ghkms itself is built at the first start by gpu.sh, like dxgkrnl (it needs the running kernel's
+# headers); the display manager waits for that (gdm's drop-in below). Hyper-V's own display stays
+# for the console, hidden from the compositors.
+#
+# Usage: desktop.sh gnome|plasma FILES_DISK TARGET USER
+set -eu
+desktop=$1
+files=$2
+target=$3
+user=$4
+payload=$files/guesthouse/desktop-files
+
+say() {
+    printf 'guesthouse: desktop: %s\n' "$*" > /dev/ttyS0
+    printf 'desktop: %s\n' "$*"
+}
+in_target() {
+    curtin in-target --target="$target" -- "$@"
+}
+
+case $desktop in
+gnome) packages="ubuntu-desktop-minimal" session=ubuntu ;;
+plasma) packages="kde-plasma-desktop" session=plasma ;;
+*)
+    say "unknown desktop '$desktop'"
+    exit 1
+    ;;
+esac
+[ -f "$payload/ghkms-mesa.tar.gz" ] && [ -f "$payload/guesthouse-presenter" ] || {
+    say "the files disk has no desktop files"
+    exit 1
+}
+
+# gdm3 for both: it's the display manager seen working on ghkms (Plasma's sddm isn't yet).
+say "installing $desktop ($packages) from Ubuntu's archive"
+in_target sh -c 'echo "gdm3 shared/default-x-display-manager select gdm3" | debconf-set-selections'
+# What Guesthouse's Mesa links to (ldd of its libraries on Ubuntu 26.04), as a desktop may not bring
+# all of it; and what gpu.sh builds ghkms and dxgkrnl with.
+in_target env DEBIAN_FRONTEND=noninteractive apt-get update -q
+in_target env DEBIAN_FRONTEND=noninteractive apt-get install -y -q gdm3 $packages \
+    libllvm22 libz3-4 libdisplay-info3 libsensors5 libxml2-16 libedit2 libxshmfence1 libx11-xcb1 \
+    libxcb-dri3-0 libxcb-present0 libxcb-randr0 libxcb-sync1 libxcb-xfixes0 libwayland-client0 \
+    libdrm2 libexpat1 libzstd1 build-essential git
+in_target sh -c 'echo "gdm3 shared/default-x-display-manager select gdm3" | debconf-set-selections'
+in_target env DEBIAN_FRONTEND=noninteractive dpkg-reconfigure gdm3 || true
+echo /usr/sbin/gdm3 > "$target/etc/X11/default-display-manager"
+
+say "Guesthouse's Mesa into /opt/ghkms-mesa"
+rm -rf "$target/opt/ghkms-mesa"
+tar -xzf "$payload/ghkms-mesa.tar.gz" -C "$target/opt"
+# First in the loader's cache, so every program (kwin_wayland included, which ignores
+# LD_LIBRARY_PATH) gets it, and Vulkan programs Dozen.
+echo /opt/ghkms-mesa/lib/x86_64-linux-gnu > "$target/etc/ld.so.conf.d/00-ghkms-mesa.conf"
+chroot "$target" ldconfig
+mkdir -p "$target/etc/vulkan/icd.d"
+cp "$target/opt/ghkms-mesa/share/vulkan/icd.d/dzn_icd.x86_64.json" "$target/etc/vulkan/icd.d/"
+
+say "ghkms as the desktop's display"
+echo ghkms > "$target/etc/modules-load.d/ghkms.conf"
+cat > "$target/etc/udev/rules.d/70-ghkms.rules" << 'EOF'
+# ghkms is the desktop's display; Hyper-V's own stays for the console only.
+SUBSYSTEM=="drm", KERNEL=="card*", KERNELS=="ghkms", SYMLINK+="dri/ghkms"
+SUBSYSTEM=="drm", KERNEL=="card*", DRIVERS=="hyperv_drm", TAG+="mutter-device-ignore"
+EOF
+mkdir -p "$target/etc/environment.d"
+echo KWIN_DRM_DEVICES=/dev/dri/ghkms > "$target/etc/environment.d/90-ghkms.conf"
+mkdir -p "$target/etc/guesthouse"
+echo "$desktop" > "$target/etc/guesthouse/desktop"
+
+say "the presenter, for the host's viewer"
+install -m 0755 "$payload/guesthouse-presenter" "$target/usr/lib/guesthouse/guesthouse-presenter"
+cp "$files/guesthouse/guesthouse-presenter.service" "$target/etc/systemd/system/"
+chroot "$target" systemctl enable guesthouse-presenter.service
+rm -rf "$target/usr/lib/guesthouse/desktop-files"
+
+# The display manager starts once gpu.sh has loaded dxgkrnl and ghkms (built at the first start).
+mkdir -p "$target/etc/systemd/system/gdm.service.d"
+cat > "$target/etc/systemd/system/gdm.service.d/guesthouse.conf" << 'EOF'
+[Unit]
+Wants=guesthouse-gpu.service
+After=guesthouse-gpu.service
+EOF
+
+say "signing $user in at start, in the $session session"
+mkdir -p "$target/etc/gdm3"
+cat > "$target/etc/gdm3/custom.conf" << EOF
+[daemon]
+AutomaticLoginEnable=true
+AutomaticLogin=$user
+WaylandEnable=true
+EOF
+mkdir -p "$target/var/lib/AccountsService/users"
+printf '[User]\nSession=%s\nSystemAccount=false\n' "$session" > "$target/var/lib/AccountsService/users/$user"
+home=$target/home/$user
+mkdir -p "$home/.config"
+echo yes > "$home/.config/gnome-initial-setup-done"
+chroot "$target" chown -R "$user:$user" "/home/$user/.config"
+# A virtual machine doesn't sleep or lock on its own: the host's own lock covers it.
+chroot "$target" systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+mkdir -p "$target/etc/dconf/db/local.d" "$target/etc/dconf/profile"
+printf 'user-db:user\nsystem-db:local\n' > "$target/etc/dconf/profile/user"
+cat > "$target/etc/dconf/db/local.d/00-guesthouse" << 'EOF'
+[org/gnome/desktop/session]
+idle-delay=uint32 0
+
+[org/gnome/desktop/screensaver]
+lock-enabled=false
+
+[org/gnome/settings-daemon/plugins/power]
+sleep-inactive-ac-type='nothing'
+EOF
+chroot "$target" dconf update 2> /dev/null || true
+mkdir -p "$home/.config"
+printf '[Daemon]\nAutolock=false\nLockOnResume=false\n' > "$home/.config/kscreenlockerrc"
+chroot "$target" chown "$user:$user" "/home/$user/.config/kscreenlockerrc"
+chroot "$target" systemctl set-default graphical.target
+say "done"

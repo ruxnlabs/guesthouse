@@ -28,3 +28,9 @@ cp "$files/guesthouse/guesthouse-ssh.socket" "$files/guesthouse/guesthouse-ssh.s
     "$target/etc/systemd/system/"
 cp "$files/guesthouse/guesthouse-hv_sock.conf" "$target/etc/modules-load.d/"
 chroot "$target" systemctl enable guesthouse-ssh.socket
+
+# A machine made with a desktop says which in its files disk's guesthouse\desktop.
+if [ -f "$files/guesthouse/desktop" ]; then
+    sh "$files/guesthouse/desktop.sh" "$(cat "$files/guesthouse/desktop")" "$files" "$target" "$user"
+fi
+rm -rf "$target/usr/lib/guesthouse/desktop-files"

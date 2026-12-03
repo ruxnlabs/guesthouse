@@ -394,6 +394,7 @@ fn new_machine(setup: &Setup, name: &str) -> NewMachine {
         tpm: true,
         network: true,
         shares: Vec::new(),
+        desktop: None,
     }
 }
 
@@ -452,6 +453,11 @@ fn what_the_app_asks_for_is_kept_to_the_services_rules() {
     };
     assert!(refused(NewMachine { name: "con".into(), ..new_machine(&setup, "x") }));
     assert!(refused(NewMachine { memory_mb: 1, ..new_machine(&setup, "x") }));
+    assert!(refused(NewMachine {
+        desktop: Some(guesthouse_control::Desktop::Gnome),
+        network: false,
+        ..new_machine(&setup, "x")
+    }));
     assert!(refused(NewMachine { memory_mb: u64::MAX, ..new_machine(&setup, "x") }));
     assert!(refused(NewMachine { processors: 0, ..new_machine(&setup, "x") }));
     assert!(refused(NewMachine { size_gb: u64::MAX, ..new_machine(&setup, "x") }));

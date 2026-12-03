@@ -1,8 +1,8 @@
 #!/bin/sh
 # Runs at every start of a Linux guest on a Windows host. It makes sure the network card asks for an
 # address, puts the host's GPU files from the files disk at /usr/lib/wsl, where WSL has them, loads
-# dxgkrnl, the guest's half of GPU-PV, building it first if this kernel has none, and says on the
-# serial port what came of each.
+# dxgkrnl, the guest's half of GPU-PV, building it first if this kernel has none (and ghkms, the
+# desktop's display, on a machine made with one), and says on the serial port what came of each.
 set -u
 here=$(dirname "$0")
 say() {
@@ -133,6 +133,19 @@ if ! modprobe dxgkrnl 2> /dev/null; then
         say "dxgkrnl: built"
     else
         say "dxgkrnl: the build failed, and its log's end follows"
+        tail -n 30 "$log" | say_each build
+    fi
+fi
+
+# A machine made with a desktop draws it on ghkms, built for each kernel like dxgkrnl, and after
+# it, which brings the compiler. The display manager and the presenter wait for this script.
+if [ -f /etc/guesthouse/desktop ] && ! modprobe ghkms 2> /dev/null; then
+    say "ghkms: building it for $(uname -r)"
+    log=/var/log/guesthouse-ghkms.log
+    if sh "$here/ghkms/build.sh" > "$log" 2>&1 && modprobe ghkms; then
+        say "ghkms: built"
+    else
+        say "ghkms: the build failed, and its log's end follows"
         tail -n 30 "$log" | say_each build
     fi
 fi

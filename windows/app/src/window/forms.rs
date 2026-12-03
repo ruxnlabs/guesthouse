@@ -8,7 +8,7 @@ use windows_reactor::*;
 
 use super::parts::*;
 use super::settings::{CARD_NOTE, card_box, tpm_words};
-use crate::app::{EDITIONS, FolderFor, Main, Message, Ready, ReportStage};
+use crate::app::{DESKTOPS, EDITIONS, FolderFor, Main, Message, Ready, ReportStage};
 
 /// The widest a form is.
 const FORM_WIDTH: f64 = 900.0;
@@ -108,6 +108,18 @@ pub fn new_page(main: &Main, context: &ViewContext<Main>) -> View {
         &["Which of a Windows image's editions to install. An Ubuntu image has one."],
         Some(edition.into()),
     );
+    let desktop = ComboBox::new()
+        .items_source(DESKTOPS.iter().map(|(name, _)| (*name).to_owned()).collect::<Vec<_>>())
+        .selected_index(Some(form.desktop))
+        .is_enabled(!busy)
+        .width(280.0)
+        .automation_name("Desktop")
+        .on_selection_changed(context.callback(Message::Desktop));
+    let desktop_row = row(
+        "Desktop",
+        &["An Ubuntu image's desktop, drawn by this PC's card and shown by Open screen. It comes from            Ubuntu's archive as the machine installs. A Windows image has its own."],
+        Some(desktop.into()),
+    );
     let location = Grid::new().columns([GridLength::STAR, GridLength::Auto]).column_spacing(8.0).children((
         TextBox::new()
             .placeholder_text("Empty keeps it where the service keeps machines")
@@ -124,7 +136,7 @@ pub fn new_page(main: &Main, context: &ViewContext<Main>) -> View {
         "A folder on one of this PC's own drives. Its disks go in a folder of the machine's name there, and can be moved later.",
         location.into(),
     );
-    sections.push(titled("Machine", vec![name_row, image_row, location_row, user_row, edition_row]));
+    sections.push(titled("Machine", vec![name_row, image_row, location_row, user_row, edition_row, desktop_row]));
 
     let number = |name: &str, value: Option<f64>, step: f64, changed: Callback<Option<f64>>| -> View {
         number_box(name, value, step, !busy, changed).into()

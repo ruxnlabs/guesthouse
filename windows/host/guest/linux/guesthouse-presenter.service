@@ -1,0 +1,14 @@
+# The guest's side of the Windows host's viewer: the desktop on ghkms to the host, the host's
+# keyboard and pointer back. Put in place by desktop.sh for a machine made with a desktop.
+[Unit]
+Description=Guesthouse presenter (the desktop to the Windows host's viewer)
+Wants=guesthouse-gpu.service
+After=guesthouse-gpu.service
+
+[Service]
+ExecStart=/usr/lib/guesthouse/guesthouse-presenter
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

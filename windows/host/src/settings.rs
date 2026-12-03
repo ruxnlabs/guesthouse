@@ -53,6 +53,9 @@ pub struct PrepareSettings {
     /// The disk's largest size.
     pub size_gb: u64,
     pub gpu: GpuChoice,
+    /// A Linux guest's desktop, or none for a server.
+    #[serde(default)]
+    pub desktop: Option<crate::machine::Desktop>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +116,7 @@ impl PrepareSettings {
             edition: "Windows 11 Pro".into(),
             size_gb: 128,
             gpu: GpuChoice::Default,
+            desktop: None,
         }
     }
 }

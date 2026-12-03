@@ -12,7 +12,7 @@ use crate::guest::linux::{
     ACCOUNT, BOOT_FILES, FILES, HOSTS, INSTALLER_INITRD, LABEL, USER_DATA, WSL_DRIVERS, WSL_LIB, account,
     unix_text,
 };
-use crate::machine::Guest;
+use crate::machine::{Desktop, Guest};
 use crate::record::{Record, files_disk};
 use crate::settings::{PrepareSettings, Share};
 use guesthouse_account_core::common::linux_name_problem;
@@ -43,6 +43,11 @@ const GUEST_SCRIPTS: &str = "guesthouse\\";
 /// Room on the files disk beyond the GPU files, for a driver update that's larger.
 const HEADROOM_BYTES: u64 = BYTES_PER_GB;
 const SMALLEST_FILES_DISK_GB: u64 = 2;
+/// Where the desktop files are beside the service, and which they are.
+const DESKTOP_FILES: &str = r"guest\linux-desktop";
+const DESKTOP_PAYLOAD: [&str; 2] = ["ghkms-mesa.tar.gz", "guesthouse-presenter"];
+/// The desktop chosen, for the installer's install.sh.
+const DESKTOP_CHOICE: &str = r"guesthouse\desktop";
 /// The file system the files disk is made with, which has no links.
 const FILE_SYSTEM: &str = "FAT32";
 /// diskpart formats FAT32 up to this size.
@@ -120,18 +125,61 @@ fn make(
     for (path, text) in FILES {
         write(&guest, path, &unix_text(text))?;
     }
+    if let Some(desktop) = settings.desktop {
+        desktop_files(&guest, desktop, iso_root, sink)?;
+    }
     let password = new_password()?;
     write(&guest, ACCOUNT, &account(&settings.user, &password))?;
     refresh(&guest, card, &[], sink)?;
     drop(guest);
 
-    Record { guest: Guest::Linux, installer: Some(iso.to_owned()), ..Record::default() }.save(disk_path)?;
+    Record { guest: Guest::Linux, installer: Some(iso.to_owned()), desktop: settings.desktop, ..Record::default() }
+        .save(disk_path)?;
     write_account(disk_path, &settings.user, &password, sink)?;
     sink.note(
         "It's ready. The first boot installs Ubuntu, which takes a while, and then the machine turns \
          itself off. The boot after that starts it.",
     );
     Ok(())
+}
+
+/// What a desktop needs that Ubuntu's archive hasn't: Guesthouse's Mesa and the presenter, built for
+/// one Ubuntu release, beside the service in `guest\linux-desktop\ubuntu-RELEASE`. The installer
+/// copies them in (`desktop.sh`) and they're taken off the files disk with the account.
+#[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
+fn desktop_files(guest: &GuestVolume, desktop: Desktop, iso_root: &Path, sink: &dyn Sink) -> Result<(), String> {
+    let info = fs::read_to_string(iso_root.join(r".disk\info")).unwrap_or_default();
+    let release = ubuntu_release(&info).ok_or_else(|| {
+        format!("The image doesn't say which Ubuntu it is ({:?}), so it can't have a desktop.", info.trim())
+    })?;
+    let folder = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(DESKTOP_FILES).join(format!("ubuntu-{release}"))))
+        .filter(|folder| DESKTOP_PAYLOAD.iter().all(|name| folder.join(name).is_file()))
+        .ok_or_else(|| {
+            format!("Ubuntu {release} can't have a desktop yet: no desktop files for it are beside the service.")
+        })?;
+    for name in DESKTOP_PAYLOAD {
+        guest
+            .copy_in(&folder.join(name), Path::new(GUEST_SCRIPTS).join("desktop-files").join(name))
+            .map_err(|error| error.to_string())?;
+    }
+    write(guest, DESKTOP_CHOICE, &format!("{}\n", desktop.word()))?;
+    let name = match desktop {
+        Desktop::Gnome => "GNOME",
+        Desktop::Plasma => "KDE Plasma",
+    };
+    sink.note(format!("It will have {name} on Ubuntu {release}, from Ubuntu's archive as it installs."));
+    Ok(())
+}
+
+/// The release in an Ubuntu ISO's `.disk\info`: "26.04" from "Ubuntu-Server 26.04.1 LTS ...".
+fn ubuntu_release(info: &str) -> Option<String> {
+    let version = info.split_whitespace().nth(1)?;
+    let mut parts = version.split('.');
+    let (year, month) = (parts.next()?, parts.next()?);
+    let digits = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
+    (digits(year) && digits(month)).then(|| format!("{year}.{month}"))
 }
 
 /// Brings the host's GPU files on the files disk up to date with the host's, while no machine has
@@ -285,6 +333,15 @@ fn size_of_folder(folder: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_release_comes_from_the_isos_disk_info() {
+        let server = "Ubuntu-Server 26.04.1 LTS \"Resolute Raccoon\" - Release amd64 (20260801)";
+        assert_eq!(ubuntu_release(server).as_deref(), Some("26.04"));
+        assert_eq!(ubuntu_release("Ubuntu 24.04 LTS").as_deref(), Some("24.04"));
+        assert_eq!(ubuntu_release("Guesthouse's files disk"), None);
+        assert_eq!(ubuntu_release(""), None);
+    }
 
     #[test]
     fn the_files_disk_is_never_smaller_or_larger_than_fat32_allows() {

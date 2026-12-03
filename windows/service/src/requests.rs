@@ -389,6 +389,10 @@ impl<W: Work> Service<W> {
         if let Some(reason) = shares_refusal(&machine.shares) {
             return Some(reason);
         }
+        // A desktop's packages come from Ubuntu's archive as it installs.
+        if machine.desktop.is_some() && !machine.network {
+            return Some("A machine with a desktop needs its network, which brings the desktop as it installs.".into());
+        }
         for share in &machine.shares {
             if let Err(reason) = share_refusal(share, connection) {
                 return Some(reason);
@@ -560,6 +564,10 @@ impl<W: Work> Service<W> {
             gpu: gpu_choice(&machine.card),
             user,
             edition: machine.edition.trim().to_owned(),
+            desktop: machine.desktop.map(|desktop| match desktop {
+                guesthouse_control::Desktop::Gnome => guesthouse_host_windows::machine::Desktop::Gnome,
+                guesthouse_control::Desktop::Plasma => guesthouse_host_windows::machine::Desktop::Plasma,
+            }),
             ..PrepareSettings::new(disk.clone(), machine.image.clone())
         };
         let made = self

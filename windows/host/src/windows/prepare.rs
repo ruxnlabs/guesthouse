@@ -48,6 +48,12 @@ pub fn prepare(settings: &PrepareSettings, sink: &dyn Sink) -> Result<(), String
         if root.join(guest::linux::INSTALLER_KERNEL).is_file() {
             return linux::prepare(settings, &disk, &image, &root, card.as_ref(), sink);
         }
+        if settings.desktop.is_some() {
+            return Err(format!(
+                "{} is a Windows image, which has its own desktop: a desktop is chosen for an Ubuntu image.",
+                image.display()
+            ));
+        }
         let wim = ["install.wim", "install.esd"]
             .iter()
             .map(|name| root.join("sources").join(name))

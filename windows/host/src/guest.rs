@@ -173,7 +173,7 @@ pub mod linux {
 
     /// Files written to the files disk, by their path on it. The boot menu is in each place
     /// Ubuntu's GRUB may look for it, by the folder it started from or by its own search.
-    pub const FILES: [(&str, &str); 19] = [
+    pub const FILES: [(&str, &str); 29] = [
         (r"EFI\BOOT\grub.cfg", GRUB),
         (r"EFI\ubuntu\grub.cfg", GRUB),
         (r"boot\grub\grub.cfg", GRUB),
@@ -199,6 +199,21 @@ pub mod linux {
             r"guesthouse\dxgkrnl\guesthouse-compat.h",
             include_str!("../guest/linux/dxgkrnl/guesthouse-compat.h"),
         ),
+        // A machine made with a desktop: its setup in the installer, the presenter's unit, and
+        // ghkms, built at each new kernel's first start.
+        (r"guesthouse\desktop.sh", include_str!("../guest/linux/desktop.sh")),
+        (
+            r"guesthouse\guesthouse-presenter.service",
+            include_str!("../guest/linux/guesthouse-presenter.service"),
+        ),
+        (r"guesthouse\ghkmsuild.sh", include_str!("../guest/linux/ghkms/build.sh")),
+        (r"guesthouse\ghkms\Kbuild", include_str!("../guest/linux/ghkms/Kbuild")),
+        (r"guesthouse\ghkms\ghkms.h", include_str!("../guest/linux/ghkms/ghkms.h")),
+        (r"guesthouse\ghkms\ghkms_uapi.h", include_str!("../guest/linux/ghkms/ghkms_uapi.h")),
+        (r"guesthouse\ghkms\ghkms_drv.c", include_str!("../guest/linux/ghkms/ghkms_drv.c")),
+        (r"guesthouse\ghkms\ghkms_gem.c", include_str!("../guest/linux/ghkms/ghkms_gem.c")),
+        (r"guesthouse\ghkms\ghkms_kms.c", include_str!("../guest/linux/ghkms/ghkms_kms.c")),
+        (r"guesthouse\ghkms\ghkms_present.c", include_str!("../guest/linux/ghkms/ghkms_present.c")),
     ];
 
     /// The installer's own boot files, from its ISO to the files disk. Shim starts first, as the

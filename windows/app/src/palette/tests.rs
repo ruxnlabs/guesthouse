@@ -8,6 +8,7 @@ fn machine(name: &str, system: System, state: State) -> Machine {
     Machine {
         name: name.to_owned(),
         system,
+        desktop: (system == System::Linux).then_some(guesthouse_control::Desktop::Gnome),
         state,
         set_up: true,
         memory_mb: 8192,
@@ -228,6 +229,8 @@ fn the_buttons_and_the_palette_agree_on_what_can_be_done() {
         // A Linux guest's screen is Guesthouse's viewer's alone, which needs no address.
         let linux = machine("l", System::Linux, state);
         assert_eq!(can_open_screen(&linux, false), state == State::Running, "{state:?}");
+        let server = Machine { desktop: None, ..machine("s", System::Linux, state) };
+        assert!(!can_open_screen(&server, true), "a server has no screen to open");
     }
 }
 
