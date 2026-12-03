@@ -1,4 +1,5 @@
 use super::*;
+use guesthouse_control::{Forward, Share};
 
 fn machine() -> Machine {
     Machine {
