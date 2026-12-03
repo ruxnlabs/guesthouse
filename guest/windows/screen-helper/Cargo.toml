@@ -12,7 +12,7 @@ license.workspace = true
 name = "guesthouse-screen-helper"
 path = "src/main.rs"
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 # The wire, the input lines and the scan code tables every host and guest share.
 guesthouse-frames-core.workspace = true
 
