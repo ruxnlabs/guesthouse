@@ -189,7 +189,7 @@ mod tests {
     fn ioctl_numbers_match_the_header() {
         assert_eq!(std::mem::size_of::<Plane>(), 56);
         assert_eq!(std::mem::size_of::<Scanout>(), 128);
-        assert_eq!(IOCTL_SCANOUT, 0x8070_6443);
+        assert_eq!(IOCTL_SCANOUT, 0x8080_6443);
         assert_eq!(IOCTL_PRESENTER, 0x4010_6442);
         assert_eq!(IOCTL_RELEASE, 0x4008_6446);
         assert_eq!(IOCTL_EXPORT, 0xc008_6441);
