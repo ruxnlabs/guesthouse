@@ -12,6 +12,7 @@ fn every_kind() -> Vec<Packet> {
         Packet::Message(Message::Release(Release { generation: 3, slot: 0 })),
         Packet::NoPicture,
         Packet::Mode(Mode { width: 2560, height: 1440, refresh_millihertz: 144_000 }),
+        Packet::CursorImage(CursorImage { shape: 9, pixels: vec![0xff; 32 * 32 * 4] }),
     ]
 }
 
@@ -102,4 +103,19 @@ fn a_bad_message_inside_says_what_was_wrong_with_it() {
     let at = 4 + HEADER;
     bytes[at..at + 4].copy_from_slice(b"XXXX");
     assert_eq!(Packet::decode(&bytes[4..]), Err(WireError::Message(DecodeError::NotOurs)));
+}
+
+#[test]
+fn the_largest_cursor_a_viewer_takes_fits_in_one_packet() {
+    let image = CursorImage { shape: 1, pixels: vec![0; 256 * 256 * 4] };
+    let bytes = Packet::CursorImage(image.clone()).encode();
+    assert!(bytes.len() as u32 - 4 <= MOST_PACKET);
+    assert_eq!(Packet::decode(&bytes[4..]), Ok(Packet::CursorImage(image)));
+}
+
+#[test]
+fn a_cursor_image_with_no_shape_number_is_malformed() {
+    let mut bytes = Packet::CursorImage(CursorImage { shape: 1, pixels: Vec::new() }).encode();
+    bytes.truncate(bytes.len() - 4);
+    assert_eq!(Packet::decode(&bytes[4..]), Err(WireError::Malformed));
 }

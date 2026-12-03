@@ -7,6 +7,8 @@
 //!   handle values; for a Windows guest the host makes the buffers and the handles go the other way.
 //! - [`Packet::NoPicture`]: the guest's screen is off or blanked, so there is no frame to show.
 //! - [`Packet::Mode`]: the size and refresh the viewer's window wants the guest's screen to be.
+//! - [`Packet::CursorImage`]: right after a [`CursorShape`](crate::CursorShape), its pixels, which
+//!   `frame-socket` passes as a sealed file.
 //!
 //! A packet is a little-endian u32 length, then that many bytes: the magic number, the wire's
 //! version, the kind, and the body. A [`Packet::Message`]'s body is the message's own bytes, as
@@ -27,6 +29,7 @@ const MESSAGE: u16 = 1;
 const HANDLES: u16 = 2;
 const NO_PICTURE: u16 = 3;
 const MODE: u16 = 4;
+const CURSOR_IMAGE: u16 = 5;
 const HEADER: usize = 8;
 
 /// The buffers of a ring's slots, in slot order, as handle values in the process that opens them.
@@ -45,12 +48,24 @@ pub struct Mode {
     pub refresh_millihertz: u32,
 }
 
+/// A cursor's pixels: BGRA, straight alpha, `pitch * height` bytes of the [`CursorShape`] with
+/// the same `shape`, which came just before. The viewer checks the shape (`fits`) and that the
+/// pixels are as long as it says before it draws them.
+///
+/// [`CursorShape`]: crate::CursorShape
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorImage {
+    pub shape: u32,
+    pub pixels: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Packet {
     Message(Message),
     Handles(Handles),
     NoPicture,
     Mode(Mode),
+    CursorImage(CursorImage),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +118,12 @@ impl Packet {
                 body.extend(mode.refresh_millihertz.to_le_bytes());
                 (MODE, body)
             }
+            Self::CursorImage(image) => {
+                let mut body = Vec::with_capacity(4 + image.pixels.len());
+                body.extend(image.shape.to_le_bytes());
+                body.extend(&image.pixels);
+                (CURSOR_IMAGE, body)
+            }
         };
         let length = (HEADER + body.len()) as u32;
         let mut bytes = Vec::with_capacity(4 + length as usize);
@@ -146,7 +167,10 @@ impl Packet {
                 height: u32_at(body, 4)?,
                 refresh_millihertz: u32_at(body, 8)?,
             })),
-            NO_PICTURE | MODE => Err(WireError::Malformed),
+            CURSOR_IMAGE if body.len() >= 4 => {
+                Ok(Self::CursorImage(CursorImage { shape: u32_at(body, 0)?, pixels: body[4..].to_vec() }))
+            }
+            NO_PICTURE | MODE | CURSOR_IMAGE => Err(WireError::Malformed),
             other => Err(WireError::UnknownKind(other)),
         }
     }
