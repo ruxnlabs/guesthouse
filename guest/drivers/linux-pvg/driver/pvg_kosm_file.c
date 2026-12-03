@@ -14,6 +14,7 @@
 #include <linux/log2.h>
 #include <linux/mm.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
 
 #include <drm/drm_drv.h>
@@ -31,6 +32,7 @@ void kosm_ctx_free(struct kref *ref)
 
 	dma_free_pages(&kosm->pvg->pdev->dev, ctx->size, ctx->pages, ctx->dma,
 		       DMA_BIDIRECTIONAL);
+	WRITE_ONCE(kosm->alloc_full, false);
 	mutex_lock(&kosm->lock);
 	clear_bit(ctx->index, kosm->used);
 	mutex_unlock(&kosm->lock);
@@ -48,10 +50,66 @@ void kosm_region_free(struct kref *ref)
 	} else {
 		dma_free_pages(&kosm->pvg->pdev->dev, region->size, region->pages,
 			       region->dma, DMA_BIDIRECTIONAL);
+		WRITE_ONCE(kosm->alloc_full, false);
 		kosm_count(kosm, &kosm->counts.region_bytes, -region->size);
 	}
 	kfree(region);
 	kref_put(&ctx->ref, kosm_ctx_free);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Contiguous memory. */
+
+/*
+ * Contiguous pages for a region or a context block, from CMA through the DMA
+ * interface. CMA refuses now and then for a moment although it has room:
+ * every window it tries holds a page that cannot move just then (under
+ * writeback, locked, a huge page being split), mostly under memory pressure
+ * and while page cache fills CMA. cma_alloc tries each window once and gives
+ * up. A driver has no call to make such pages movable (alloc_contig_range
+ * drains the per-CPU lists and migrates already, and dropping caches is the
+ * administrator's), so the refusal is tried again after a pause, for
+ * KOSM_ALLOC_RETRY_MS at most, and not once a fatal signal is pending (the
+ * pause is killable; other signals wait the two seconds). When a whole round
+ * failed, CMA is most likely full for real: refusals then fail at once until
+ * a region or context block is freed or KOSM_ALLOC_FULL_MS passed, so that a
+ * program that has run out does not wait at each of its allocations.
+ */
+static struct page *kosm_alloc_pages(struct pvg_kosm *kosm, size_t size, dma_addr_t *dma)
+{
+	struct device *dev = &kosm->pvg->pdev->dev;
+	unsigned long end = jiffies + msecs_to_jiffies(KOSM_ALLOC_RETRY_MS);
+	unsigned int pause = KOSM_ALLOC_PAUSE_MS;
+	bool retried = false;
+	struct page *pages;
+
+	for (;;) {
+		pages = dma_alloc_pages(dev, size, dma, DMA_BIDIRECTIONAL,
+					GFP_KERNEL | __GFP_NOWARN);
+		if (pages)
+			break;
+		if (!retried && READ_ONCE(kosm->alloc_full) &&
+		    time_before(jiffies, READ_ONCE(kosm->alloc_full_at) +
+				msecs_to_jiffies(KOSM_ALLOC_FULL_MS))) {
+			kosm_count(kosm, &kosm->counts.alloc_full, 1);
+			return NULL;
+		}
+		if (fatal_signal_pending(current))
+			return NULL;
+		if (time_after(jiffies + msecs_to_jiffies(pause), end)) {
+			WRITE_ONCE(kosm->alloc_full_at, jiffies);
+			WRITE_ONCE(kosm->alloc_full, true);
+			return NULL;
+		}
+		if (!retried)
+			kosm_count(kosm, &kosm->counts.alloc_retried, 1);
+		retried = true;
+		schedule_timeout_killable(msecs_to_jiffies(pause));
+		pause = min(pause * 2, (unsigned int)KOSM_ALLOC_PAUSE_MOST_MS);
+	}
+	if (retried)
+		kosm_count(kosm, &kosm->counts.alloc_won, 1);
+	return pages;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -121,8 +179,7 @@ int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 		u32 ring_off = ALIGN(values_off + values * (u32)sizeof(struct kosm_value_slot), KOSM_HOST_PAGE);
 
 		ctx->size = ALIGN(ring_off + ring, KOSM_HOST_PAGE);
-		ctx->pages = dma_alloc_pages(&kosm->pvg->pdev->dev, ctx->size, &ctx->dma,
-					     DMA_BIDIRECTIONAL, GFP_KERNEL | __GFP_NOWARN);
+		ctx->pages = kosm_alloc_pages(kosm, ctx->size, &ctx->dma);
 		if (!ctx->pages) {
 			kfree(ctx);
 			return -ENOMEM;
@@ -430,8 +487,7 @@ int pvg_kosm_region_ioctl(struct drm_device *drm, void *data, struct drm_file *f
 	region->reap.kind = KOSM_REAP_REGION;
 	region->size = args->size;
 	region->flags = args->flags;
-	region->pages = dma_alloc_pages(&kosm->pvg->pdev->dev, region->size, &region->dma,
-					DMA_BIDIRECTIONAL, GFP_KERNEL | __GFP_NOWARN);
+	region->pages = kosm_alloc_pages(kosm, region->size, &region->dma);
 	if (!region->pages || (page_to_phys(region->pages) & (KOSM_HOST_PAGE - 1))) {
 		if (region->pages)
 			dma_free_pages(&kosm->pvg->pdev->dev, region->size, region->pages,

@@ -72,6 +72,16 @@
 #define KOSM_ROOM_WAIT_MS	1000
 /* An exported fence still unsignalled after this is signalled with an error. */
 #define KOSM_FENCE_LIMIT_MS	(KOSM_FENCE_TIMEOUT_NS / NSEC_PER_MSEC)
+/*
+ * A refused allocation of contiguous memory is tried again for this long
+ * (kosm_alloc_pages), pausing from KOSM_ALLOC_PAUSE_MS up to
+ * KOSM_ALLOC_PAUSE_MOST_MS between tries. After a round failed, refusals
+ * fail at once for KOSM_ALLOC_FULL_MS or until a region is let go.
+ */
+#define KOSM_ALLOC_RETRY_MS	2000
+#define KOSM_ALLOC_PAUSE_MS	10
+#define KOSM_ALLOC_PAUSE_MOST_MS	250
+#define KOSM_ALLOC_FULL_MS	10000
 /* How often the reaper looks for what the helper has let go. */
 #define KOSM_REAP_MS		20
 
@@ -100,6 +110,9 @@ struct pvg_kosm_counts {
 	u64 region_fails;
 	u64 kring_records;
 	u64 kring_room_waits;
+	u64 alloc_retried;	/* allocations CMA refused at first and tried again */
+	u64 alloc_won;		/* of them, those a later try got */
+	u64 alloc_full;		/* refused at once: the last round of tries failed */
 };
 
 struct pvg_kosm {
@@ -134,6 +147,10 @@ struct pvg_kosm {
 
 	spinlock_t counts_lock;
 	struct pvg_kosm_counts counts;
+
+	/* A round of tries failed at alloc_full_at (kosm_alloc_pages). */
+	bool alloc_full;
+	unsigned long alloc_full_at;
 };
 
 struct pvg_kosm_region {
