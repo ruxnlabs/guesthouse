@@ -1,0 +1,249 @@
+//! A guest's screen in a window of its own, on the thread that calls [`run`]: the guest's frames
+//! drawn as they come ([`crate::draw`]), each given back once the GPU has read it, and the guest
+//! asked for the window's size when the person has finished resizing it. The window's messages and
+//! the guest's packets are waited on together, so nothing polls.
+
+use std::cell::Cell;
+use std::time::{Duration, Instant};
+
+use guesthouse_frames_core::guest_view::{Change, GuestView};
+use guesthouse_frames_core::wire::Mode;
+use guesthouse_frames_core::{Format, Frame};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::ValidateRect;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AdjustWindowRect, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
+    DispatchMessageW, GetClientRect, IDC_ARROW, LoadCursorW, MSG, MsgWaitForMultipleObjects, PM_REMOVE,
+    PeekMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SIZE_MAXIMIZED, SIZE_MINIMIZED,
+    TranslateMessage, WINDOW_EX_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_PAINT, WM_QUIT,
+    WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+};
+use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::d3d::Device;
+use crate::draw::{Draw, Picture};
+use crate::link::Link;
+
+/// What the window's procedure tells the loop.
+#[derive(Default)]
+struct Told {
+    /// The client area changed size.
+    resized: Cell<bool>,
+    /// The person let go of the window's edge, or maximised or restored it.
+    settled: Cell<bool>,
+    /// The window wants drawing again.
+    repaint: Cell<bool>,
+    /// Inside a drag of the window's edge.
+    sizing: Cell<bool>,
+}
+
+thread_local! {
+    static TOLD: Told = Told::default();
+}
+
+/// What a viewer saw, for its log.
+pub type Report<'a> = &'a mut dyn FnMut(&str);
+
+/// Shows VM `vm`'s screen in a window titled `title` until the window is closed or the guest's
+/// stream ends. `width` and `height` are the window's first client size and the size the guest is
+/// asked for.
+pub fn run(vm: u128, title: &str, width: u32, height: u32, report: Report) -> Result<(), String> {
+    let device = Device::on_largest_card().map_err(|error| format!("d3d11: {error}"))?;
+    report(&format!("drawing on {}", device.adapter));
+    let window = make_window(title, width, height).map_err(|error| format!("the window: {error}"))?;
+    let mut draw = Draw::new(&device, window).map_err(|error| format!("the swap chain: {error}"))?;
+    let mut link = Link::connect(vm)?;
+    let xrgb = Format { fourcc: u32::from_le_bytes(*b"XR24"), modifier: 0 };
+    let argb = Format { fourcc: u32::from_le_bytes(*b"AR24"), modifier: 0 };
+    let mode = Mode { width, height, refresh_millihertz: 0 };
+    let mut view = GuestView::new(vec![xrgb, argb], 60_000, Some(mode));
+    let mut pictures: Vec<Option<Picture>> = Vec::new();
+    // The newest frame drawn, kept for drawing again when the window changes, and the frames
+    // drawn whose reading the GPU hasn't finished yet.
+    let mut current: Option<Frame> = None;
+    let mut reading: Vec<(u64, Frame)> = Vec::new();
+    let mut counted = (0u64, Instant::now());
+    loop {
+        link.send(view.outgoing()).map_err(|error| format!("writing to the guest: {error}"))?;
+        // SAFETY: waits on two events this owns and the thread's messages.
+        unsafe {
+            MsgWaitForMultipleObjects(Some(&[link.arrived(), draw.passed]), false, u32::MAX, QS_ALLINPUT)
+        };
+        if !pump() {
+            return Ok(());
+        }
+        let mut redraw = TOLD.with(|told| told.repaint.take());
+        if TOLD.with(|told| told.resized.take()) {
+            draw.fit().map_err(|error| format!("resizing the swap chain: {error}"))?;
+            redraw = true;
+        }
+        if TOLD.with(|told| told.settled.take() && !told.sizing.get()) {
+            let (width, height) = client_size(window);
+            if width > 0 && height > 0 {
+                view.resize(Mode { width, height, refresh_millihertz: 0 });
+            }
+        }
+        for packet in link.take() {
+            match view.take(packet?) {
+                Ok(Change::Buffers { generation, handles }) => {
+                    pictures = handles.iter().map(|handle| open(&draw, &device, *handle, report)).collect();
+                    let opened = pictures.iter().flatten().count();
+                    report(&format!("ring {generation}: {} buffers, {opened} opened", handles.len()));
+                    current = None;
+                }
+                Ok(Change::NoPicture) => {
+                    current = None;
+                    redraw = true;
+                }
+                Ok(_) => {}
+                Err(refused) => report(&format!("refused a packet: {refused:?}")),
+            }
+        }
+        let fresh = view.next_frame();
+        if let Some(frame) = &fresh {
+            current = Some(*frame);
+            counted.0 += 1;
+            redraw = true;
+        }
+        if redraw {
+            let picture = current.as_ref().and_then(|frame| pictures.get(frame.slot as usize)?.as_ref());
+            let value = draw.show(picture).map_err(|error| format!("drawing: {error}"))?;
+            if let Some(frame) = fresh {
+                reading.push((value, frame));
+            }
+        }
+        // A frame goes back to the guest as soon as the GPU has read it. Drawing it again later,
+        // when the window changes, is still right: the guest doesn't draw into the buffer it last
+        // put on screen, and a newer frame comes once it has put another there.
+        let passed = draw.passed_value();
+        let (done, waiting): (Vec<_>, Vec<_>) = reading.drain(..).partition(|(value, _)| *value <= passed);
+        reading = waiting;
+        for (_, frame) in done {
+            view.shown(frame);
+        }
+        if let Some((value, _)) = reading.first() {
+            draw.wake_at(*value).map_err(|error| format!("the fence: {error}"))?;
+        }
+        if counted.1.elapsed() >= Duration::from_secs(5) {
+            let rate = counted.0 as f64 / counted.1.elapsed().as_secs_f64();
+            report(&format!("{rate:.1} frames a second"));
+            counted = (0, Instant::now());
+        }
+    }
+}
+
+fn open(draw: &Draw, device: &Device, handle: u64, report: Report) -> Option<Picture> {
+    match draw.picture(device, handle) {
+        Ok(picture) => {
+            report(&format!(
+                "buffer {handle:#x}: {}x{} format {} bind {:#x}",
+                picture.width, picture.height, picture.format.0, picture.bind_flags
+            ));
+            Some(picture)
+        }
+        Err(error) => {
+            report(&format!("buffer {handle:#x} didn't open: {error}"));
+            None
+        }
+    }
+}
+
+/// Handles the thread's waiting messages. False once the window has gone.
+fn pump() -> bool {
+    let mut message = MSG::default();
+    // SAFETY: the thread's own message queue.
+    unsafe {
+        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+            if message.message == WM_QUIT {
+                return false;
+            }
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    true
+}
+
+fn client_size(window: HWND) -> (u32, u32) {
+    let mut client = RECT::default();
+    // SAFETY: the window is this thread's.
+    let _ = unsafe { GetClientRect(window, &mut client) };
+    ((client.right - client.left).max(0) as u32, (client.bottom - client.top).max(0) as u32)
+}
+
+fn make_window(title: &str, width: u32, height: u32) -> windows::core::Result<HWND> {
+    let class = w!("GuesthouseGuestScreen");
+    // SAFETY: registers the class (again is harmless) and makes a window on this thread.
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let description = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(procedure),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassExW(&description);
+        let mut outer = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
+        AdjustWindowRect(&mut outer, WS_OVERLAPPEDWINDOW, false)?;
+        let title = HSTRING::from(title);
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            PCWSTR(title.as_ptr()),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            outer.right - outer.left,
+            outer.bottom - outer.top,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+    }
+}
+
+extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        WM_SIZE => {
+            if wparam.0 as u32 != SIZE_MINIMIZED {
+                TOLD.with(|told| {
+                    told.resized.set(true);
+                    if !told.sizing.get() || wparam.0 as u32 == SIZE_MAXIMIZED {
+                        told.settled.set(true);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_EXITSIZEMOVE => {
+            TOLD.with(|told| {
+                told.sizing.set(false);
+                told.settled.set(true);
+            });
+            LRESULT(0)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_ENTERSIZEMOVE => {
+            TOLD.with(|told| told.sizing.set(true));
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            // SAFETY: the window is this thread's.
+            let _ = unsafe { ValidateRect(Some(window), None) };
+            TOLD.with(|told| told.repaint.set(true));
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_DESTROY => {
+            // SAFETY: ends this thread's loop.
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        // SAFETY: the default for everything else.
+        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}

@@ -7,28 +7,32 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[dependencies]
+# The frame messages and their wire, and the viewer's side of them (`guest_view`).
+guesthouse-frames-core.workspace = true
+
 [target.'cfg(windows)'.dependencies]
-# D3D11 and DXGI for the shared textures; tokens, processes and gdi32's export for registering as
+# The Hyper-V socket to the guest's screen.
+guesthouse-hcs.workspace = true
+# D3D11 and DXGI for the shared textures and the swap chain, and the shader compiler for the one
+# small shader that draws them; the window; tokens, processes and gdi32's export for registering as
 # a VM's display process.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
 ] }
-
-[dev-dependencies]
-# The probe example: the shared viewer side and the Hyper-V socket.
-guesthouse-frames-core.workspace = true
-
-[target.'cfg(windows)'.dev-dependencies]
-guesthouse-hcs.workspace = true
 
 [lints]
 workspace = true
