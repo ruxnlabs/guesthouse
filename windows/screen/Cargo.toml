@@ -12,11 +12,9 @@ license.workspace = true
 name = "guesthouse-viewer"
 path = "src/bin/guesthouse-viewer.rs"
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 # The frame messages and their wire, and the viewer's side of them (`guest_view`).
 guesthouse-frames-core.workspace = true
-
-[target.'cfg(windows)'.dependencies]
 # The Hyper-V socket to the guest's screen.
 guesthouse-hcs.workspace = true
 # D3D11 and DXGI for the shared textures and the swap chain, and the shader compiler for the one
