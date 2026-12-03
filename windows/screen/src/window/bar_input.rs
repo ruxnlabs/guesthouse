@@ -100,8 +100,11 @@ fn moved(window: HWND, x: i32, y: i32, in_client: bool) -> bool {
     let now = Instant::now();
     let (on_bar, cursor_changed, held) = TOLD.with(|told| {
         let situation = told.situation();
-        let bottom = told.layout.borrow().bottom().ceil() as i32;
-        let changed = told.bar.borrow_mut().pointer_at(y, bottom, situation, now);
+        // The bar's rules are in pixels at 96 DPI.
+        let scale = told.scale.get().max(1.0);
+        let bottom = (told.layout.borrow().bottom() / scale).ceil() as i32;
+        let at = (y as f32 / scale).floor() as i32;
+        let changed = told.bar.borrow_mut().pointer_at(at, bottom, situation, now);
         let hit = if in_client && told.bar_shown() { told.layout.borrow().hit(x as f32, y as f32) } else { None };
         if changed || told.hover.replace(hit) != hit {
             told.bar_changed.set(true);

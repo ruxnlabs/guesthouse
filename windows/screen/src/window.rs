@@ -52,6 +52,8 @@ pub(crate) struct Told {
     /// The machine's setting: the bar is kept shown.
     pub(crate) kept: Cell<bool>,
     pub(crate) has_picture: Cell<bool>,
+    /// The window's DPI over 96, which the bar's sizes are reckoned in.
+    pub(crate) scale: Cell<f32>,
     pub(crate) menu_open: Cell<bool>,
     /// The bar's part under the pointer.
     pub(crate) hover: Cell<Option<Hit>>,

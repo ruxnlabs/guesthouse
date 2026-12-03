@@ -2,6 +2,11 @@
 //! the buffer sampled by a small shader into the largest rectangle of its shape that fits (black
 //! around it), and a fence that passes once the GPU has read the buffer, so the viewer can give it
 //! back to the guest then and not a frame later. Nothing goes through the CPU.
+//!
+//! A Windows guest's HDR desktop comes as FP16 in scRGB (linear light, 1.0 at 80 nits), as Windows'
+//! own desktops are; the swap chain then turns FP16 in scRGB too and the light goes through as it is,
+//! for Windows to show on an HDR monitor or bring into SDR. An 8-bit picture is sRGB, in an 8-bit
+//! swap chain. (Seen before: FP16 drawn into the 8-bit chain, blown out.)
 
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D;
@@ -17,13 +22,15 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM,
     DXGI_FORMAT_B8G8R8X8_TYPELESS, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_R8G8B8A8_TYPELESS,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_TYPELESS,
+    DXGI_FORMAT_R10G10B10A2_UNORM,
     DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_FRAME_STATISTICS, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
-    IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain3,
 };
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{Interface, Result, s};
@@ -72,6 +79,10 @@ pub struct Draw {
     signalled: u64,
     /// The bar, drawn over the picture in the same back buffer.
     painter: Painter,
+    /// The swap chain is FP16 scRGB, for an HDR picture.
+    hdr: bool,
+    /// The window's monitor's SDR white over 80 nits, for the bar in scRGB.
+    pub sdr_white: f32,
     /// Set when the fence passes the value last asked of [`Draw::wake_at`].
     pub passed: HANDLE,
 }
@@ -119,6 +130,8 @@ impl Draw {
                 fence,
                 signalled: 0,
                 painter,
+                hdr: false,
+                sdr_white: 1.0,
                 passed,
             };
             draw.fit()?;
@@ -161,11 +174,33 @@ impl Draw {
 
     /// The swap chain to the window's size, after the window changed size.
     pub fn fit(&mut self) -> Result<()> {
+        self.remake(DXGI_FORMAT_UNKNOWN)
+    }
+
+    /// The swap chain in FP16 scRGB for an HDR picture, or 8-bit sRGB, if it isn't already.
+    fn light(&mut self, hdr: bool) -> Result<()> {
+        if hdr == self.hdr {
+            return Ok(());
+        }
+        let (format, space) = if hdr {
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+        } else {
+            (DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+        };
+        self.remake(format)?;
+        // SAFETY: a plain setting of our swap chain, after its buffers took the format.
+        unsafe { self.swap_chain.cast::<IDXGISwapChain3>()?.SetColorSpace1(space)? };
+        self.hdr = hdr;
+        Ok(())
+    }
+
+    /// The back buffers made again at the window's size, in `format` (unknown keeps theirs).
+    fn remake(&mut self, format: DXGI_FORMAT) -> Result<()> {
         // SAFETY: the old view of the back buffer goes before the buffers are resized.
         unsafe {
             self.target = None;
             self.painter.let_go();
-            self.swap_chain.ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+            self.swap_chain.ResizeBuffers(0, 0, 0, format, DXGI_SWAP_CHAIN_FLAG(0))?;
             let description = self.swap_chain.GetDesc1()?;
             self.size = (description.Width, description.Height);
             let back: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
@@ -184,6 +219,9 @@ impl Draw {
     /// Draws `picture`, or black for `None`, and the bar over it when it shows, and shows them.
     /// Returns the fence value that passes once the GPU has finished reading the picture.
     pub fn show(&mut self, picture: Option<&Picture>, bar: Option<(&Layout, &Content)>) -> Result<u64> {
+        if let Some(picture) = picture {
+            self.light(is_hdr(picture.format))?;
+        }
         let Some(target) = self.target.clone() else { return Ok(self.signalled) };
         // SAFETY: draws with resources this owns into the swap chain's back buffer, then unbinds
         // the picture so the guest's buffer isn't left bound.
@@ -207,7 +245,8 @@ impl Draw {
             if let Some((layout, content)) = bar {
                 // Buffer 0 of a flip-model swap chain is always the one being drawn.
                 let back: IDXGISurface = self.swap_chain.GetBuffer(0)?;
-                self.painter.draw(&back, layout, content)?;
+                let white = self.hdr.then_some(self.sdr_white);
+                self.painter.draw(&back, white, layout, content)?;
             }
             self.signalled += 1;
             context.Signal(&self.fence, self.signalled)?;
@@ -293,9 +332,15 @@ fn fitted(window: (u32, u32), picture: (u32, u32)) -> (D3D11_VIEWPORT, bool) {
     (place, shown_width == width && shown_height == height)
 }
 
+/// Whether a picture of this format is HDR: FP16, which a Windows desktop fills in scRGB.
+pub fn is_hdr(format: DXGI_FORMAT) -> bool {
+    format == DXGI_FORMAT_R16G16B16A16_FLOAT || format == DXGI_FORMAT_R16G16B16A16_TYPELESS
+}
+
 /// A format a view can be made with, for a buffer made typeless.
 fn typed(format: DXGI_FORMAT) -> DXGI_FORMAT {
     match format {
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
         DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
         DXGI_FORMAT_B8G8R8X8_TYPELESS => DXGI_FORMAT_B8G8R8X8_UNORM,
         DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,

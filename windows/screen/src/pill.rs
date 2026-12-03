@@ -18,7 +18,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::core::{Interface, Result, w};
@@ -143,14 +143,19 @@ impl Painter {
         Ok(Layout::new(width, scale, name_width + 8.0 * scale, typical + 24.0 * scale))
     }
 
-    /// Draws the bar into `back`, the swap chain's back buffer, after the picture.
-    pub fn draw(&mut self, back: &IDXGISurface, layout: &Layout, content: &Content) -> Result<()> {
+    /// Draws the bar into `back`, the swap chain's back buffer, after the picture. `white` is set
+    /// when the back buffer is FP16 scRGB: the monitor's SDR white over 80 nits, which the bar's
+    /// colours, made linear, are scaled to, so it looks as it does over an SDR picture.
+    pub fn draw(&mut self, back: &IDXGISurface, white: Option<f32>, layout: &Layout, content: &Content) -> Result<()> {
         // SAFETY: Direct2D drawing into the back buffer between BeginDraw and EndDraw; brushes made
         // per draw (the bar is drawn only while it shows).
         unsafe {
             if self.target.is_none() {
                 let properties = D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: if white.is_some() { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_B8G8R8A8_UNORM },
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    },
                     dpiX: 96.0,
                     dpiY: 96.0,
                     bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
@@ -163,7 +168,9 @@ impl Painter {
                 self.target.as_ref().expect("made").cast()?;
             context.SetTarget(&image);
             context.BeginDraw();
-            let brush = |colour: D2D1_COLOR_F| -> Result<ID2D1SolidColorBrush> { context.CreateSolidColorBrush(&colour, None) };
+            let brush = |colour: D2D1_COLOR_F| -> Result<ID2D1SolidColorBrush> {
+                context.CreateSolidColorBrush(&lit(colour, white), None)
+            };
             let rounded = |rect: Rect, radius: f32| D2D1_ROUNDED_RECT { rect: d2d(rect), radiusX: radius, radiusY: radius };
             let pill = layout.pill;
             let radius = (pill.bottom - pill.top) / 2.0;
@@ -215,6 +222,15 @@ impl Painter {
             context.EndDraw(None, None)
         }
     }
+}
+
+/// A colour for the back buffer: as it is in sRGB, or made linear and scaled to SDR white in scRGB.
+fn lit(colour: D2D1_COLOR_F, white: Option<f32>) -> D2D1_COLOR_F {
+    let Some(white) = white else { return colour };
+    let linear = |value: f32| {
+        if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+    };
+    D2D1_COLOR_F { r: linear(colour.r) * white, g: linear(colour.g) * white, b: linear(colour.b) * white, a: colour.a }
 }
 
 fn d2d(rect: Rect) -> D2D_RECT_F {

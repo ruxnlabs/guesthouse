@@ -8,8 +8,10 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// How near the window's top the pointer rests to call the bar, and for how long.
-pub const WINDOW_TOP_EDGE: i32 = 6;
+/// How near the window's top the pointer rests to call the bar, and for how long, in pixels at 96
+/// DPI as all the bar's sizes. Wider than the Linux viewer's 6: here the window's top 4 pixels are
+/// its resizing edge, so 6 left the bar a sliver (seen: it came only on the resizing edge).
+pub const WINDOW_TOP_EDGE: i32 = 16;
 pub const REST: Duration = Duration::from_millis(300);
 /// In fullscreen the very top calls it at once.
 pub const FULLSCREEN_TOP_EDGE: i32 = 2;
@@ -179,8 +181,8 @@ impl Bar {
         !hides || !situation.has_picture || situation.menu_open || self.summoned
     }
 
-    /// The pointer is at `y` in the window; the bar, when shown, reaches down to `bar_bottom`. True
-    /// when the bar changed.
+    /// The pointer is at `y` in the window; the bar, when shown, reaches down to `bar_bottom`, both
+    /// in pixels at 96 DPI. True when the bar changed.
     pub fn pointer_at(&mut self, y: i32, bar_bottom: i32, situation: Situation, now: Instant) -> bool {
         let before = self.shown(situation);
         self.left_at = None;

@@ -66,6 +66,8 @@ pub fn run(
     report(&format!("drawing on {}", device.adapter));
     let window = make_window(title, width, height).map_err(|error| format!("the window: {error}"))?;
     let mut draw = Draw::new(&device, window).map_err(|error| format!("the swap chain: {error}"))?;
+    draw.sdr_white = display::sdr_white(window);
+    report(&format!("the window's monitor shows SDR white at {:.0} nits", draw.sdr_white * 80.0));
     // The bar over the picture: this machine's setting, and the window width and scale it's laid
     // out for.
     let settings = std::env::var_os("LOCALAPPDATA").map(|base| std::path::PathBuf::from(base).join("Guesthouse"));
@@ -139,7 +141,10 @@ pub fn run(
                 let pill = layout.pill;
                 report(&format!("the bar: {}..{} x {}..{}", pill.left, pill.right, pill.top, pill.bottom));
             }
-            TOLD.with(|told| *told.layout.borrow_mut() = layout);
+            TOLD.with(|told| {
+                *told.layout.borrow_mut() = layout;
+                told.scale.set(window_scale);
+            });
             laid_out = (client_width, window_scale);
             redraw = true;
         }
@@ -159,6 +164,7 @@ pub fn run(
         if TOLD.with(|told| told.settled.take() && !told.sizing.get()) {
             // The window's size, and its monitor's refresh: it may have moved to another monitor.
             let (width, height) = client_size(window);
+            draw.sdr_white = display::sdr_white(window);
             let mode = Mode { width, height, refresh_millihertz: display::refresh_millihertz(window) };
             if width > 0 && height > 0 && mode != asked {
                 report(&format!(
@@ -180,8 +186,8 @@ pub fn run(
                 Ok(Change::MakeSlots(wanted)) => match GuestSlots::make(&device, &draw, vm, wanted) {
                     Ok((made, handles)) => {
                         report(&format!(
-                            "ring {}: {} slots of {}x{} made in guest process {}",
-                            wanted.generation, wanted.slots, wanted.width, wanted.height, wanted.process_id
+                            "ring {}: {} slots of {}x{} (DXGI format {}) made in guest process {}",
+                            wanted.generation, wanted.slots, wanted.width, wanted.height, wanted.dxgi_format, wanted.process_id
                         ));
                         view.slots_made(wanted, handles);
                         old_slots = guest_slots.replace(made);
