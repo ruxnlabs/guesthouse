@@ -152,6 +152,23 @@ static int ghkms_get_modes(struct drm_connector *connector)
 	return count;
 }
 
+/*
+ * The mode the host's window offers is the one to use, over a size the compositor saved for this
+ * screen: mutter reads the connector property "hotplug_mode_update" by name (seen keeping a saved
+ * 1920x1440 without it). DRM made it for qxl and vmwgfx; 7.0 has no such property of its own, so
+ * ghkms makes it as DRM did, an immutable range of 0 to 1, set.
+ */
+static int ghkms_hotplug_mode_update(struct drm_device *drm, struct drm_connector *connector)
+{
+	struct drm_property *property;
+
+	property = drm_property_create_range(drm, DRM_MODE_PROP_IMMUTABLE, "hotplug_mode_update", 0, 1);
+	if (!property)
+		return -ENOMEM;
+	drm_object_attach_property(&connector->base, property, 1);
+	return 0;
+}
+
 static const struct drm_connector_helper_funcs ghkms_connector_helpers = {
 	.get_modes = ghkms_get_modes,
 };
@@ -220,9 +237,9 @@ int ghkms_kms_init(struct ghkms_device *gh)
 	if (ret)
 		return ret;
 	drm_connector_helper_add(&gh->connector, &ghkms_connector_helpers);
-	/* As qxl and vmwgfx: the mode the host's window offers is the one to use, over a size the
-	 * compositor saved for this screen (mutter reads this; seen ignoring the window without it). */
-	drm_object_attach_property(&gh->connector.base, drm->mode_config.hotplug_mode_update_property, 1);
+	ret = ghkms_hotplug_mode_update(drm, &gh->connector);
+	if (ret)
+		return ret;
 	ret = drm_connector_attach_encoder(&gh->connector, &gh->encoder);
 	if (ret)
 		return ret;
