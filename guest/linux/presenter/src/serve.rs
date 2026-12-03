@@ -16,6 +16,7 @@ use guesthouse_frames_core::{
     Colour, CursorMove, CursorShape, Descriptor, Format, Frame, Message, Ring as RingMessage,
 };
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::time::Instant;
@@ -238,8 +239,8 @@ fn frame(ghkms: &Ghkms, devices: &[Dxg], screen: &mut Screen, plane: &Plane) -> 
         format: plane.format,
         modifier: plane.modifier,
     };
-    if !screen.files.contains_key(&plane.buffer_id) {
-        screen.files.insert(plane.buffer_id, ghkms.export(plane.handle)?);
+    if let Entry::Vacant(entry) = screen.files.entry(plane.buffer_id) {
+        entry.insert(ghkms.export(plane.handle)?);
     }
     let mut packets = Vec::new();
     let (generation, slot) = match screen.ring.shown(shown) {
@@ -309,24 +310,25 @@ fn cursor(ghkms: &Ghkms, screen: &mut Screen, plane: &Plane) -> Vec<Packet> {
     }
     let hot = screen.hotspot.now(now);
     let sent = Some((plane.buffer_id, hot));
-    if visible && sent != screen.cursor_sent {
-        if let Some(pixels) = read_cursor(ghkms, plane) {
-            screen.cursor_sent = sent;
-            screen.cursor_shapes = screen.cursor_shapes.wrapping_add(1);
-            let shape = screen.cursor_shapes;
-            let size = plane.pitch * plane.height;
-            let hot = CursorShape {
-                shape,
-                width: plane.width,
-                height: plane.height,
-                pitch: plane.pitch,
-                hot_x: hot.0,
-                hot_y: hot.1,
-                size,
-            };
-            packets.push(Packet::Message(Message::CursorShape(hot)));
-            packets.push(Packet::CursorImage(CursorImage { shape, pixels }));
-        }
+    if visible
+        && sent != screen.cursor_sent
+        && let Some(pixels) = read_cursor(ghkms, plane)
+    {
+        screen.cursor_sent = sent;
+        screen.cursor_shapes = screen.cursor_shapes.wrapping_add(1);
+        let shape = screen.cursor_shapes;
+        let size = plane.pitch * plane.height;
+        let hot = CursorShape {
+            shape,
+            width: plane.width,
+            height: plane.height,
+            pitch: plane.pitch,
+            hot_x: hot.0,
+            hot_y: hot.1,
+            size,
+        };
+        packets.push(Packet::Message(Message::CursorShape(hot)));
+        packets.push(Packet::CursorImage(CursorImage { shape, pixels }));
     }
     let at = visible.then_some((plane.x, plane.y));
     if at != screen.cursor_at {
