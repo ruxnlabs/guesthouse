@@ -139,8 +139,6 @@ impl Options {
             network: self.network,
             jail: self.jail,
             gpu: self.gpu_choice(),
-            // A Linux guest's desktop is the service's to ask for; this tool makes plain machines.
-            desktop: None,
             for_minutes: self.for_minutes,
             until_report: self.until_report,
             // The console is the service's, for the app; from the command line there's the serial
