@@ -125,6 +125,9 @@ release=$(. "$target/etc/os-release" && echo "${VERSION_ID:-}")
 mkdir -p "$home/.config/gnome-initial-setup"
 touch "$home/.config/gnome-initial-setup/upgrade-$release-done"
 printf '[Daemon]\nAutolock=false\nLockOnResume=false\n' > "$home/.config/kscreenlockerrc"
+# Plasma dims an idle screen and turns it off (seen: a dimmed desktop in the viewer), and sleeps.
+printf '[AC][Display]\nDimDisplayWhenIdle=false\nTurnOffDisplayWhenIdle=false\n\n[AC][SuspendAndShutdown]\nAutoSuspendAction=0\n' \
+    > "$home/.config/powerdevilrc"
 in_target chown -R "$user:$user" "/home/$user/.config"
 # A virtual machine doesn't sleep or lock on its own: the host's own lock covers it.
 in_target systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
