@@ -50,6 +50,11 @@ struct Screen {
 }
 
 pub fn serve(ghkms: &Ghkms, devices: &[Dxg], mut stream: Stream) -> io::Result<()> {
+    // Nothing is shared until the host has spoken: the host's viewer registers as the VM's display
+    // process before it sends anything, and a share before that fails on the host (-22, c0000001).
+    // The service connects and hands the socket to a viewer that starts after, so the first commit
+    // came about 60 ms too early (seen 2026-12-03).
+    wait_for_host(&stream)?;
     // SAFETY: an eventfd this owns.
     let event =
         unsafe { OwnedFd::from_raw_fd(check(libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK))?) };
@@ -57,6 +62,21 @@ pub fn serve(ghkms: &Ghkms, devices: &[Dxg], mut stream: Stream) -> io::Result<(
     let result = run(ghkms, devices, &mut stream, &event);
     ghkms.stop_presenting();
     result
+}
+
+/// Waits until the host has sent something or gone, reading nothing.
+fn wait_for_host(stream: &Stream) -> io::Result<()> {
+    loop {
+        let mut watched = libc::pollfd { fd: stream.raw(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one pollfd of our own.
+        if unsafe { libc::poll(&mut watched, 1, -1) } >= 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 fn check(result: libc::c_int) -> io::Result<libc::c_int> {
