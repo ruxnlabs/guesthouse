@@ -76,10 +76,17 @@ if (Test-Published $installer) { throw "$base/$installer is published already, a
 $out = Join-Path $root "target\windows-release\$version"
 New-Item -ItemType Directory -Force $out | Out-Null
 Invoke-Native 'the app build' { cargo build --release --locked -p guesthouse-app-windows }
-# A release always has the display driver: the build named, or one made here.
-$driver = if ($DisplayDriver) { @('-DisplayDriver', $DisplayDriver) } else { @('-BuildDisplayDriver') }
+# A release always has the display driver: the build named, or one made here. Each is written out,
+# as Windows PowerShell hands a splatted '-BuildDisplayDriver' to powershell.exe in a form -File
+# can't bind ("the value of argument "name" is not valid").
+$setupScript = Join-Path $PSScriptRoot 'windows-setup.ps1'
+$driverFolder = $DisplayDriver
 Invoke-Native 'the installer build' {
-    powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'windows-setup.ps1') -Version $version -Out $out @driver
+    if ($driverFolder) {
+        powershell -NoProfile -ExecutionPolicy Bypass -File $setupScript -Version $version -Out $out -DisplayDriver $driverFolder
+    } else {
+        powershell -NoProfile -ExecutionPolicy Bypass -File $setupScript -Version $version -Out $out -BuildDisplayDriver
+    }
 }
 $setup = Join-Path $out $installer
 $sums = "$setup.sha256"
