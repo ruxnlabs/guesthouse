@@ -46,6 +46,8 @@ const SMALLEST_FILES_DISK_GB: u64 = 2;
 /// Where the desktop files are beside the service, and which they are.
 const DESKTOP_FILES: &str = r"guest\linux-desktop";
 const DESKTOP_PAYLOAD: [&str; 2] = ["ghkms-mesa.tar.gz", "guesthouse-presenter"];
+/// Where they go on the files disk, under the scripts' folder, until the install is done.
+const DESKTOP_FOLDER: &str = "desktop-files";
 /// The desktop chosen, for the installer's install.sh.
 const DESKTOP_CHOICE: &str = r"guesthouse\desktop";
 /// The file system the files disk is made with, which has no links.
@@ -203,7 +205,7 @@ fn desktop_files(
         })?;
     for name in DESKTOP_PAYLOAD {
         guest
-            .copy_in(&folder.join(name), Path::new(GUEST_SCRIPTS).join("desktop-files").join(name))
+            .copy_in(&folder.join(name), Path::new(GUEST_SCRIPTS).join(DESKTOP_FOLDER).join(name))
             .map_err(|error| error.to_string())?;
     }
     write(guest, DESKTOP_CHOICE, &format!("{}\n", desktop.word()))?;
@@ -265,6 +267,11 @@ pub fn refresh_disk(
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.to_string()),
                 _ => {}
             }
+        }
+        // The desktop's files were for the install alone (about 25 MB).
+        match guest.remove_tree(Path::new(GUEST_SCRIPTS).join(DESKTOP_FOLDER)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.to_string()),
+            _ => {}
         }
     }
     // Who may sign in by SSH besides the loopback. With nothing to tell, the file goes, and only the

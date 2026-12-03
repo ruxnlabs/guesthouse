@@ -65,7 +65,7 @@ pub fn new_page(main: &Main, context: &ViewContext<Main>) -> View {
     ));
     let image_row = row_under(
         "Image",
-        "A Windows 11 ISO, or its install.wim or install.esd, or an Ubuntu Server or Fedora ISO.",
+        "A Windows 11 ISO, or its install.wim or install.esd, or an Ubuntu Server or Fedora Server ISO.",
         image.into(),
     );
     let user_problem = guesthouse_control::user_problem(form.user.trim());

@@ -438,12 +438,14 @@ fn connect_rows(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> 
             ));
         }
         System::Linux => {
-            rows.push(row(
-                "Screen",
-                &["The guest's desktop at full speed, drawn by its card, in Guesthouse's own window, once the \
-                   guest is running with a desktop."],
-                Some(open_screen().into()),
-            ));
+            // A server has no screen to open; one made with a desktop has it here.
+            if machine.desktop.is_some() {
+                rows.push(row(
+                    "Screen",
+                    &["The guest's desktop at full speed, drawn by its card, in Guesthouse's own window."],
+                    Some(open_screen().into()),
+                ));
+            }
             match account {
                 Some(account) => {
                     let lines = app::ssh_lines(machine, &account.user);
