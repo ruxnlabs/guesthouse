@@ -31,7 +31,7 @@ static void ghkms_forget(struct ghkms_shown *shown)
 }
 
 /* What a plane in this commit shows now; a plane not in it keeps what it showed. */
-static void ghkms_note_plane(struct drm_atomic_state *state, struct drm_plane *plane,
+static void ghkms_note_plane(ghkms_atomic *state, struct drm_plane *plane,
 			     struct ghkms_shown *shown)
 {
 	struct drm_plane_state *new = drm_atomic_get_new_plane_state(state, plane);
@@ -113,7 +113,7 @@ void ghkms_present_hold(struct ghkms_device *gh, struct drm_pending_vblank_event
 }
 
 /* Whether this commit's flip event must wait for the presenter to release the replaced buffer. */
-bool ghkms_present_commit(struct ghkms_device *gh, struct drm_atomic_state *state)
+bool ghkms_present_commit(struct ghkms_device *gh, ghkms_atomic *state)
 {
 	struct drm_crtc_state *crtc = drm_atomic_get_new_crtc_state(state, &gh->crtc);
 	u64 replaced, shown;

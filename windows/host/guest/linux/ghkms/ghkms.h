@@ -13,6 +13,14 @@
 #include <linux/mutex.h>
 #include <linux/workqueue.h>
 
+/* Linux 7.2 calls the atomic state a commit (struct drm_atomic_commit); Kbuild says which this
+ * kernel's headers have, by GHKMS_ATOMIC_COMMIT. */
+#ifdef GHKMS_ATOMIC_COMMIT
+#define ghkms_atomic struct drm_atomic_commit
+#else
+#define ghkms_atomic struct drm_atomic_state
+#endif
+
 #include "ghkms_uapi.h"
 
 #define GHKMS_NAME "ghkms"
@@ -89,7 +97,7 @@ int ghkms_kms_init(struct ghkms_device *gh);
 void ghkms_kms_fini(struct ghkms_device *gh);
 
 /* ghkms_present.c */
-bool ghkms_present_commit(struct ghkms_device *gh, struct drm_atomic_state *state);
+bool ghkms_present_commit(struct ghkms_device *gh, ghkms_atomic *state);
 void ghkms_present_hold(struct ghkms_device *gh, struct drm_pending_vblank_event *event);
 void ghkms_present_init(struct ghkms_device *gh);
 void ghkms_present_release(struct ghkms_device *gh, struct drm_file *file);

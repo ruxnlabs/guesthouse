@@ -41,7 +41,7 @@ static const u64 ghkms_cursor_modifiers[] = {
  * A commit the presenter holds hands its flip event to ghkms_present_hold, which sends it once the
  * replaced buffer is released (or the hold times out); any other goes to the next vblank.
  */
-static void ghkms_crtc_flush(struct drm_crtc *crtc, struct drm_atomic_state *state)
+static void ghkms_crtc_flush(struct drm_crtc *crtc, ghkms_atomic *state)
 {
 	struct ghkms_device *gh = to_ghkms(crtc->dev);
 
@@ -72,7 +72,7 @@ static const struct drm_crtc_funcs ghkms_crtc_funcs = {
 
 /* Planes: nothing to program, only checked. */
 
-static int ghkms_plane_check(struct drm_plane *plane, struct drm_atomic_state *state)
+static int ghkms_plane_check(struct drm_plane *plane, ghkms_atomic *state)
 {
 	struct drm_plane_state *new = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_crtc_state *crtc_state;
@@ -96,7 +96,7 @@ static bool ghkms_cursor_takes(struct drm_plane *plane, u32 format, u64 modifier
 }
 
 /* The commit helpers call this for every plane; what a plane shows is read in the crtc's flush. */
-static void ghkms_plane_update(struct drm_plane *plane, struct drm_atomic_state *state)
+static void ghkms_plane_update(struct drm_plane *plane, ghkms_atomic *state)
 {
 }
 
