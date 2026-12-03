@@ -1,0 +1,105 @@
+use super::*;
+use crate::{Colour, Descriptor, Format, Frame, Release, Ring};
+
+fn every_kind() -> Vec<Packet> {
+    let format = Format { fourcc: 0x3432_5258, modifier: 0 };
+    let descriptor =
+        Descriptor { width: 1920, height: 1080, stride: 7680, offset: 0, format, colour: Colour::SRGB };
+    vec![
+        Packet::Message(Message::Ring(Ring { generation: 3, slots: 2, size: 8_294_400 })),
+        Packet::Handles(Handles { generation: 3, handles: vec![0x5f8, 0x604] }),
+        Packet::Message(Message::Frame(Frame { generation: 3, slot: 1, sequence: 42, descriptor })),
+        Packet::Message(Message::Release(Release { generation: 3, slot: 0 })),
+        Packet::NoPicture,
+        Packet::Mode(Mode { width: 2560, height: 1440, refresh_millihertz: 144_000 }),
+    ]
+}
+
+#[test]
+fn every_packet_comes_back_as_it_went() {
+    for packet in every_kind() {
+        let bytes = packet.encode();
+        let mut stream = Reassembly::default();
+        stream.feed(&bytes);
+        assert_eq!(stream.take(), Ok(Some(packet)));
+        assert_eq!(stream.take(), Ok(None));
+    }
+}
+
+#[test]
+fn packets_split_anywhere_and_run_together_are_read_in_order() {
+    let packets = every_kind();
+    let bytes: Vec<u8> = packets.iter().flat_map(Packet::encode).collect();
+    for piece in [1, 3, 7, 64] {
+        let mut stream = Reassembly::default();
+        let mut read = Vec::new();
+        for chunk in bytes.chunks(piece) {
+            stream.feed(chunk);
+            while let Some(packet) = stream.take().unwrap() {
+                read.push(packet);
+            }
+        }
+        assert_eq!(read, packets, "in pieces of {piece}");
+    }
+}
+
+#[test]
+fn a_length_past_the_cap_is_refused_before_anything_is_held() {
+    let mut stream = Reassembly::default();
+    stream.feed(&(MOST_PACKET + 1).to_le_bytes());
+    assert_eq!(stream.take(), Err(WireError::BadLength(MOST_PACKET + 1)));
+}
+
+#[test]
+fn a_packet_shorter_than_its_header_is_refused() {
+    let mut stream = Reassembly::default();
+    stream.feed(&3u32.to_le_bytes());
+    stream.feed(&[0, 0, 0]);
+    assert_eq!(stream.take(), Err(WireError::BadLength(3)));
+}
+
+#[test]
+fn more_handles_than_slots_can_be_is_malformed() {
+    let too_many = Handles { generation: 1, handles: vec![1; MOST_SLOTS as usize + 1] };
+    let bytes = Packet::Handles(too_many).encode();
+    assert_eq!(Packet::decode(&bytes[4..]), Err(WireError::Malformed));
+}
+
+#[test]
+fn a_handle_count_that_disagrees_with_the_body_is_malformed() {
+    let mut bytes = Packet::Handles(Handles { generation: 1, handles: vec![7, 8] }).encode();
+    bytes.truncate(bytes.len() - 8);
+    assert_eq!(Packet::decode(&bytes[4..]), Err(WireError::Malformed));
+}
+
+#[test]
+fn other_streams_versions_and_kinds_are_told_apart() {
+    let good = Packet::NoPicture.encode();
+    let mut other = good.clone();
+    other[4..8].copy_from_slice(b"XXXX");
+    assert_eq!(Packet::decode(&other[4..]), Err(WireError::NotOurs));
+    let mut newer = good.clone();
+    newer[8..10].copy_from_slice(&(WIRE_VERSION + 1).to_le_bytes());
+    assert_eq!(Packet::decode(&newer[4..]), Err(WireError::OtherVersion(WIRE_VERSION + 1)));
+    let mut unknown = good;
+    unknown[10..12].copy_from_slice(&99u16.to_le_bytes());
+    assert_eq!(Packet::decode(&unknown[4..]), Err(WireError::UnknownKind(99)));
+}
+
+#[test]
+fn a_mode_or_no_picture_with_a_wrong_body_is_malformed() {
+    let mut mode = Packet::Mode(Mode { width: 1, height: 2, refresh_millihertz: 3 }).encode();
+    mode.push(0);
+    assert_eq!(Packet::decode(&mode[4..]), Err(WireError::Malformed));
+    let mut none = Packet::NoPicture.encode();
+    none.push(0);
+    assert_eq!(Packet::decode(&none[4..]), Err(WireError::Malformed));
+}
+
+#[test]
+fn a_bad_message_inside_says_what_was_wrong_with_it() {
+    let mut bytes = Packet::Message(Message::CursorWanted).encode();
+    let at = 4 + HEADER;
+    bytes[at..at + 4].copy_from_slice(b"XXXX");
+    assert_eq!(Packet::decode(&bytes[4..]), Err(WireError::Message(DecodeError::NotOurs)));
+}

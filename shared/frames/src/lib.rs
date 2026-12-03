@@ -2,9 +2,11 @@
 //! ([`Hello`]), a ring of buffers ([`Ring`]), each finished picture ([`Frame`]), its [`Release`], an
 //! HDR picture's [`Light`] and the cursor ([`CursorShape`], [`CursorMove`]). How they travel, and how a
 //! buffer is handed over, is the transport's: `guesthouse-frame-socket` on a Linux host sends each
-//! as one SEQPACKET packet with file descriptors alongside.
+//! as one SEQPACKET packet with file descriptors alongside; [`wire`] carries them on a guest's
+//! byte stream (a Hyper-V socket), with the handles of each slot beside the ring.
 
 mod message;
+pub mod wire;
 
 pub use message::{
     Colour, CursorMove, CursorShape, DecodeError, Descriptor, Format, Frame, Hello, Light, MOST_FORMATS,
