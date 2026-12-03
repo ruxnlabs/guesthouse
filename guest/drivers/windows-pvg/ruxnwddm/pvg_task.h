@@ -13,8 +13,14 @@
 #define POOL_TAG_TEMP	'mxur'
 
 // How long a command that hands the GPU work is waited for: its stamp
-// comes when the work is done.
-#define TASK_TIMEOUT_MS		20000
+// comes when the work is done. Long, because the device compiles a
+// pipeline when it is first used and answers nothing meanwhile: when a
+// level loads, hundreds are first used at once (the Mac logged 632 shader
+// compiles in 100 s for the Wukong benchmark), and a wait given up after
+// 20 s left an object the guest took for never made while the device made
+// it a little later; every command buffer naming it was then held back and
+// the load stood still.
+#define TASK_TIMEOUT_MS		600000
 
 // Task ids run from 0 to 255, and 0 is the kernel task.
 #define TASK_FIRST_ID		1
@@ -141,7 +147,7 @@ NTSTATUS pvg_task_queue(RUXNWDDM_CLIENT *client, const struct ruxnpvg_queue *arg
 			struct ruxnpvg_queue_out *out);
 NTSTATUS pvg_task_wait(RUXNWDDM_CLIENT *client, const struct ruxnpvg_wait *args);
 NTSTATUS pvg_task_sync(RUXNWDDM_CLIENT *client, const struct ruxnpvg_sync *args, const ULONG *ids);
-BOOLEAN pvg_surface_texture_fits(const UCHAR *tail, ULONG surface_width);
+BOOLEAN pvg_surface_texture_fits(const UCHAR *tail, ULONG surface_width, ULONG surface_pixel_bytes);
 void pvg_view_note_texture(struct pvg_object *object, const UCHAR *tail, ULONG size);
 NTSTATUS pvg_view_check(struct pvg_task *task, const struct pvg_object *self, ULONG id, const UCHAR *tail,
 			ULONG size);

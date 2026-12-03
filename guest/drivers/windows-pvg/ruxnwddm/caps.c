@@ -46,6 +46,8 @@ static void fill_caps(RUXNWDDM_ADAPTER *a, DXGK_DRIVERCAPS *caps, UINT size)
 	caps->MemoryManagementCaps.SectionBackedPrimary = 1;
 	caps->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_NONE;
 	caps->PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_NONE;
+	caps->ColorTransformCaps.Gamma_Rgb256x3x16 = 1;
+	caps->ColorTransformCaps.Gamma_Dxgi1 = 1;
 	// Windows 26100 refuses a WDDM 2 render adapter without MMIO flips;
 	// flips arrive as SetVidPnSourceAddress, see flip.c.
 	caps->FlipCaps.FlipOnVSyncMmIo = 1;
@@ -57,6 +59,11 @@ static void fill_caps(RUXNWDDM_ADAPTER *a, DXGK_DRIVERCAPS *caps, UINT size)
 	caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
 	// Means "implements StopDeviceAndReleasePostDisplayOwnership".
 	caps->SupportNonVGA = 1;
+	caps->MaxPointerWidth = 256;
+	caps->MaxPointerHeight = 256;
+	caps->PointerCaps.Color = 1;
+	caps->PointerCaps.Monochrome = 1;
+	caps->PointerCaps.MaskedColor = 1;
 	if (size >= RTL_SIZEOF_THROUGH_FIELD(DXGK_DRIVERCAPS, SupportDirectFlip))
 		caps->SupportDirectFlip = TRUE;
 }
@@ -219,9 +226,21 @@ NTSTATUS ruxnwddm_query_adapter_info_full(RUXNWDDM_ADAPTER *a, const DXGKARG_QUE
 		return STATUS_SUCCESS;
 	}
 	case DXGKQAITYPE_64BITONLYCAPS:
-	case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION:
-		// All zero: not 64-bit only, no display extensions.
 		if (args->OutputDataSize < sizeof(UINT))
+			return STATUS_BUFFER_TOO_SMALL;
+		RtlZeroMemory(args->pOutputData, args->OutputDataSize);
+		return STATUS_SUCCESS;
+	case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION: {
+		DXGK_DISPLAY_DRIVERCAPS_EXTENSION *ext = args->pOutputData;
+
+		if (args->OutputDataSize < sizeof(*ext))
+			return STATUS_BUFFER_TOO_SMALL;
+		RtlZeroMemory(args->pOutputData, args->OutputDataSize);
+		ext->Value = 0x04 | 0x08;	// HdrFP16ScanoutSupport | HdrARGB10ScanoutSupport
+		return STATUS_SUCCESS;
+	}
+	case DXGKQAITYPE_QUERYCOLORIMETRYOVERRIDES:
+		if (args->OutputDataSize < sizeof(DXGK_COLORIMETRY))
 			return STATUS_BUFFER_TOO_SMALL;
 		RtlZeroMemory(args->pOutputData, args->OutputDataSize);
 		return STATUS_SUCCESS;

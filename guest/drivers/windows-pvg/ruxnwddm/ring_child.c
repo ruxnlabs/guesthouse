@@ -11,7 +11,7 @@
 // A queue call waiting for room looks again this often with no wake: the
 // device's read position moves with no interrupt of its own.
 #define CHILD_ROOM_RECHECK_MS	2
-#define CHILD_SPACE_MS		15000
+#define CHILD_SPACE_MS		600000	// as long as TASK_TIMEOUT_MS: the device reads nothing while it compiles
 #define CHILD_TICKS_PER_MS	10000LL
 #define CHILD_MAX_WORDS		15000
 

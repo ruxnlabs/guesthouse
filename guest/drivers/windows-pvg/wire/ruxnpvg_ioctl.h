@@ -162,8 +162,10 @@ struct ruxnpvg_get_param {
 // With RUXNPVG_BO_SURFACE: the surface is mapped into no process, so only
 // the GPU writes it; user_address is 0.
 #define RUXNPVG_BO_NO_CPU		2
-// At most this many bytes and pixels a side; Linux takes 64 MiB and 8192.
-#define RUXNPVG_SURFACE_MAX_BYTES	(16ULL << 20)
+// With RUXNPVG_BO_SURFACE: 64-bit IEEE half-float ('RGhA', 8 bytes/pixel).
+#define RUXNPVG_BO_RGBA16F		4
+// Up to 128 MiB so 4K/5K FP16 HDR scanouts fit.
+#define RUXNPVG_SURFACE_MAX_BYTES	(128ULL << 20)
 #define RUXNPVG_SURFACE_MAX_SIDE	8192
 // How many surfaces one handle can have.
 #define RUXNPVG_MAX_SURFACES		16

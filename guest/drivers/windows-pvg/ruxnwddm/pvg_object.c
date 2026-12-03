@@ -96,13 +96,16 @@ static NTSTATUS surface_create(RUXNWDDM_CLIENT *client, struct ruxnpvg_bo_create
 	NTSTATUS status;
 
 	ULONG handle;
+	BOOLEAN hdr = (args->flags & RUXNPVG_BO_RGBA16F) != 0;
 
 	if (client->dead || !pvg->mapper_regs)
 		return E_NODEV;
 	handle = free_surface_handle(client);
 	if (!handle)
 		return E_NOSPC;
-	status = pvg_surface_create(client, args->width, args->height, &surface);
+	status = pvg_surface_create(client, args->width, args->height,
+				    hdr ? PVG_FORMAT_RGHA : PVG_FORMAT_BGRA,
+				    hdr ? 8u : 4u, &surface);
 	if (!NT_SUCCESS(status))
 		return status;
 	if (!(args->flags & RUXNPVG_BO_NO_CPU)) {
@@ -132,11 +135,11 @@ static NTSTATUS bo_create(RUXNWDDM_CLIENT *client, struct ruxnpvg_bo_create *arg
 	ULONG slot;
 	NTSTATUS status;
 
-	if (args->pad || (args->flags & ~(RUXNPVG_BO_SURFACE | RUXNPVG_BO_NO_CPU)))
+	if (args->pad || (args->flags & ~(RUXNPVG_BO_SURFACE | RUXNPVG_BO_NO_CPU | RUXNPVG_BO_RGBA16F)))
 		return E_INVAL;
 	if (args->flags & RUXNPVG_BO_SURFACE)
 		return surface_create(client, args);
-	if (args->flags & RUXNPVG_BO_NO_CPU)
+	if (args->flags & (RUXNPVG_BO_NO_CPU | RUXNPVG_BO_RGBA16F))
 		return E_INVAL;
 	if (args->width || args->height || !args->size || args->size > RUXNPVG_BO_MAX_BYTES)
 		return E_INVAL;
@@ -288,7 +291,7 @@ static NTSTATUS object_create(RUXNWDDM_CLIENT *client, const struct ruxnpvg_obje
 		if (!surface)
 			return E_NOENT;
 		// Its rows are the surface's: as many bytes, over all of them.
-		if (!pvg_surface_texture_fits(tail, surface->width) ||
+		if (!pvg_surface_texture_fits(tail, surface->width, surface->pixel_bytes) ||
 		    get_le32(tail + OP_SURFACE_HEIGHT) != surface->height)
 			return E_INVAL;
 		status = pvg_surface_map(client->pvg, surface);

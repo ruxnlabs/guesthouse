@@ -23,9 +23,11 @@
 
 #include "pvg.h"
 
-// DXGI_FORMAT numbers of the one-byte formats; the kernel has no dxgiformat.h.
-#define FORMAT_R8_UNORM	61
-#define FORMAT_A8_UNORM	65
+// DXGI_FORMAT numbers of the non-32-bpp surface formats; the kernel has no dxgiformat.h.
+#define FORMAT_R16G16B16A16_TYPELESS	9
+#define FORMAT_R16G16B16A16_FLOAT	10
+#define FORMAT_R8_UNORM			61
+#define FORMAT_A8_UNORM			65
 
 #define POOL_TAG		'awxR'
 #define APERTURE_SEGMENT_SET	0x1	// segment 1, the only one
@@ -86,28 +88,28 @@ static void hold_surface(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 	struct pvg_surface *surface = NULL;
 	NTSTATUS status = STATUS_NOT_FOUND;
 	BOOLEAN one_byte;
+	ULONG expected_bpp;
 
 	al->maker_process = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
 	if (!(al->info.flags & RUXNWDDM_ALLOC_SURFACE))
 		return;
-	// The hold also keeps a shared surface alive for as long as the
-	// allocation, after its maker lets its texture go (run rn16: two
-	// one-byte surfaces left unheld were gone when the compositor opened
-	// them). A texture of one byte a pixel lies over a surface a quarter
-	// as wide and is never shown, so only its width is checked.
 	one_byte = al->info.format == FORMAT_A8_UNORM || al->info.format == FORMAT_R8_UNORM;
+	expected_bpp = (al->info.format == FORMAT_R16G16B16A16_FLOAT ||
+			al->info.format == FORMAT_R16G16B16A16_TYPELESS) ? 8u : 4u;
 	if (display) {
 		ruxnwddm_lock(&display->lock);
 		status = pvg_surface_import(display, al->info.surface_token, &surface);
 		if (NT_SUCCESS(status) && one_byte &&
 		    (surface->width != RUXNWDDM_SURFACE_WIDTH_ONE_BYTE(al->info.width) ||
-		     surface->height != al->info.height)) {
+		     surface->height != al->info.height ||
+		     surface->pixel_bytes != 4u)) {
 			pvg_surface_release(display, surface);
 			status = STATUS_INVALID_PARAMETER;
 		} else if (NT_SUCCESS(status) && !one_byte &&
 			   (surface->width != RUXNWDDM_SURFACE_WIDTH(al->info.width) ||
 			    surface->height != al->info.height ||
-			    surface->pitch != al->info.pitch)) {
+			    surface->pitch != al->info.pitch ||
+			    surface->pixel_bytes != expected_bpp)) {
 			pvg_surface_release(display, surface);
 			status = STATUS_INVALID_PARAMETER;
 		}
@@ -240,7 +242,7 @@ NTSTATUS ruxnwddm_standard_allocation(RUXNWDDM_ADAPTER *a,
 				      DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *args)
 {
 	struct ruxnwddm_alloc_info *info = args->pAllocationPrivateDriverData;
-	UINT width, height;
+	UINT width, height, bpp = BYTES_PER_PIXEL;
 
 	UNREFERENCED_PARAMETER(a);
 	// First call: sizes only.
@@ -258,12 +260,20 @@ NTSTATUS ruxnwddm_standard_allocation(RUXNWDDM_ADAPTER *a,
 	case D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE:
 		width = args->pCreateSharedPrimarySurfaceData->Width;
 		height = args->pCreateSharedPrimarySurfaceData->Height;
+		if (args->pCreateSharedPrimarySurfaceData->Format == D3DDDIFMT_A16B16G16R16F) {
+			info->format = FORMAT_R16G16B16A16_FLOAT;
+			bpp = 8;
+		}
 		info->flags = RUXNWDDM_ALLOC_PRIMARY | RUXNWDDM_ALLOC_SHARED;
 		break;
 	case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE:
 		width = args->pCreateShadowSurfaceData->Width;
 		height = args->pCreateShadowSurfaceData->Height;
-		args->pCreateShadowSurfaceData->Pitch = width * BYTES_PER_PIXEL;
+		if (args->pCreateShadowSurfaceData->Format == D3DDDIFMT_A16B16G16R16F) {
+			info->format = FORMAT_R16G16B16A16_FLOAT;
+			bpp = 8;
+		}
+		args->pCreateShadowSurfaceData->Pitch = width * bpp;
 		info->flags = RUXNWDDM_ALLOC_CPU_READ;
 		break;
 	case D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE:
@@ -277,7 +287,7 @@ NTSTATUS ruxnwddm_standard_allocation(RUXNWDDM_ADAPTER *a,
 	}
 	info->width = width;
 	info->height = height;
-	info->pitch = width * BYTES_PER_PIXEL;
+	info->pitch = width * bpp;
 	info->size = (unsigned long long)info->pitch * height;
 	return STATUS_SUCCESS;
 }

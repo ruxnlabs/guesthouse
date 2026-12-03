@@ -21,7 +21,7 @@
 #include "ruxnwddm_escape.h"
 #include "full.h"
 
-#define RUXNWDDM_DRIVER_VERSION		0x0003006eu	// 0.3.110
+#define RUXNWDDM_DRIVER_VERSION		0x000300d0u	// 0.3.208
 
 // The device's PCI ids. The driver checks them before it maps anything.
 #define RUXNWDDM_VENDOR_ID		0x106B
@@ -54,6 +54,7 @@
 #define REG_EFB_BYTES			0x1214
 #define REG_EFB_DEPTH			0x1218
 #define REG_EFB_MODE			0x121c	// height above width, 16 bits each
+#define REG_CURSOR_LOOK			0x1220
 
 // The device counts memory in 16 KiB pages.
 #define RUXNWDDM_PAGE_SHIFT		14
@@ -424,6 +425,7 @@ NTSTATUS ruxnwddm_child_wait_counted(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c
 				     ULONG64 stamp, ULONG timeout_ms);
 NTSTATUS ruxnwddm_child_wait(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *child, LONG generation,
 			    ULONG64 stamp, ULONG timeout_ms);
+void ruxnwddm_child_rings_fill(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_child_rings *out);
 
 // ring_child_refusal.c
 void ruxnwddm_child_refusals_reset(RUXNWDDM_CHILD_RING *child);

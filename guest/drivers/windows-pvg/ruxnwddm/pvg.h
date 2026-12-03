@@ -45,6 +45,8 @@
 #define RUXNPVG_CMD_TASK_EXEC		67
 #define RUXNPVG_CMD_DISPLAY_STATE_PAGE	1
 #define RUXNPVG_CMD_DISPLAY_ACK		2
+#define RUXNPVG_CMD_CURSOR_GLYPH	4
+#define RUXNPVG_CMD_CURSOR_SHOW		5
 #define RUXNPVG_CMD_DISPLAY_SWAP	8
 
 // The page table has two levels. A page of the table holds 4096 entries, so
@@ -66,7 +68,9 @@ ULONG64 pvg_task_bytes(void);
 // Object numbers run from 1 to this less one. The device took lists of
 // 4,096 and 16,384 entries each over several pages (harness scenes
 // object-3000 and object-16000); a list of one count with the other at one
-// page was refused.
+// page was refused. Lists of 32,768 and 65,536 entries (and placement lists
+// as long) were taken too and drew right (harness tess scenes ol32768 and
+// ol65536, 2026-12-01; only low numbers used in them).
 #define TASK_MAX_OBJECTS	32768
 // The object list has 12 bytes an object number and the placement list 16,
 // each over whole pages of its own, page by page (not one block).
@@ -213,6 +217,8 @@ struct pvg_surface {
 	ULONG width;
 	ULONG height;
 	ULONG pitch;
+	ULONG format;		// PVG_FORMAT_* ("BGRA" or "RGhA")
+	ULONG pixel_bytes;	// 4 or 8
 	ULONG64 bytes;		// a whole number of device pages
 	ULONG id;		// the mapping id, 0 while not mapped
 	LIST_ENTRY link;	// on the mapper's mapped or held list while mapped
@@ -252,6 +258,22 @@ struct pvg_display {
 	// as it was when the screen is given back.
 	BOOLEAN bank_off;
 	ULONG bank[4];		// page, bytes, depth, mode
+
+	// Hardware cursor state synchronized between DxgkDdiSetPointer* and
+	// the copy worker (cursor_lock guards staging buffer and dirty flags).
+	KSPIN_LOCK cursor_lock;
+	ULONG *cursor_staging;
+	ULONG cursor_w;
+	ULONG cursor_h;
+	ULONG cursor_hot_x;
+	ULONG cursor_hot_y;
+	ULONG cursor_checksum;
+	INT cursor_x;
+	INT cursor_y;
+	BOOLEAN cursor_visible;
+	BOOLEAN cursor_glyph_dirty;
+	BOOLEAN cursor_show_dirty;
+	BOOLEAN cursor_pos_dirty;
 };
 
 // What the tasks have done, for the PVG_INFO escape. Bumped with
@@ -396,9 +418,12 @@ void pvg_mapper_irq(RUXNWDDM_PVG *pvg);
 void pvg_mapper_release(RUXNWDDM_PVG *pvg);
 void pvg_mapper_power_down(RUXNWDDM_PVG *pvg);
 
+#define PVG_FORMAT_BGRA		0x42475241u	// "BGRA"
+#define PVG_FORMAT_RGHA		0x52476841u	// "RGhA" (RGBA16Float)
+
 // pvg_surface.c
 NTSTATUS pvg_surface_create(RUXNWDDM_CLIENT *client, ULONG width, ULONG height,
-			    struct pvg_surface **out);
+			    ULONG format, ULONG pixel_bytes, struct pvg_surface **out);
 NTSTATUS pvg_surface_export(RUXNWDDM_CLIENT *client, struct pvg_surface *surface,
 			    ULONG64 *token);
 NTSTATUS pvg_surface_import(RUXNWDDM_CLIENT *client, ULONG64 token, struct pvg_surface **out);
@@ -414,6 +439,10 @@ void pvg_surface_forget(RUXNWDDM_PVG *pvg, struct pvg_surface *surface);
 
 // pvg_display.c
 void pvg_display_init(RUXNWDDM_PVG *pvg);
+void pvg_display_free(RUXNWDDM_PVG *pvg);
+NTSTATUS pvg_display_set_pointer_shape(RUXNWDDM_PVG *pvg, const DXGKARG_SETPOINTERSHAPE *args);
+NTSTATUS pvg_display_set_pointer_position(RUXNWDDM_PVG *pvg, const DXGKARG_SETPOINTERPOSITION *args);
+void pvg_display_flush_cursor(RUXNWDDM_PVG *pvg);
 NTSTATUS pvg_efb_read(RUXNWDDM_PVG *pvg, struct ruxnpvg_efb *out);
 NTSTATUS pvg_efb_off(RUXNWDDM_CLIENT *client, struct ruxnpvg_efb *out);
 NTSTATUS pvg_display_take(RUXNWDDM_CLIENT *client);

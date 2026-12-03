@@ -229,13 +229,144 @@ static NTSTATUS query_child_status(PVOID context, PDXGK_CHILD_STATUS status, BOO
 	return ruxnwddm_note(L"FailChildStatus", ruxnwddm_query_child_status(context, status));
 }
 
-// No EDID: the monitor's modes come from recommend_monitor_modes instead.
+#ifndef STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA
+#define STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA	((NTSTATUS)0xC01D0008L)
+#endif
+
+static UCHAR edid_checksum(const UCHAR *block)
+{
+	ULONG sum = 0, i;
+
+	for (i = 0; i < 127; i++)
+		sum += block[i];
+	return (UCHAR)((256u - (sum & 0xffu)) & 0xffu);
+}
+
+static void build_hdr_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
+{
+	static const UCHAR cta_hdr[] = {
+		0x02, 0x03, 0x0f, 0x00,
+		0xe3, 0x05, 0x80, 0x00,			// CTA Colorimetry: BT.2020 RGB
+		0xe6, 0x06, 0x05, 0x01, 0x8a, 0x60, 0x08	// HDR Static Metadata: SDR + PQ, 1000 nits
+	};
+	static const UCHAR range_desc[18] = {
+		0x00, 0x00, 0x00, 0xfd, 0x00,
+		24, 240, 15, 255, 60, 0x00, 0x0a,
+		0x20, 0x20, 0x20, 0x20, 0x20, 0x20
+	};
+	static const UCHAR name_desc[18] = {
+		0x00, 0x00, 0x00, 0xfc, 0x00,
+		'G', 'u', 'e', 's', 't', 'h', 'o', 'u', 's', 'e', '\n', ' ', ' '
+	};
+	static const UCHAR dummy_desc[18] = {
+		0x00, 0x00, 0x00, 0x10, 0x00
+	};
+	ULONG w = 1280, h = 720, hz = 60, hblank = 160, vblank = 45, pclk;
+	KIRQL irql;
+	UCHAR *dtd = edid + 54;
+	ULONG i;
+
+	RtlZeroMemory(edid, 256);
+	KeAcquireSpinLock(&a->mode_lock, &irql);
+	if (a->mode_count && a->modes[0].width && a->modes[0].height) {
+		w = a->modes[0].width;
+		h = a->modes[0].height;
+		hz = a->modes[0].refresh_hz ? a->modes[0].refresh_hz : 60;
+	} else if (a->scanout.width && a->scanout.height) {
+		w = a->scanout.width;
+		h = a->scanout.height;
+	}
+	KeReleaseSpinLock(&a->mode_lock, irql);
+	if (w > 4095u)
+		w = 4095u;
+	if (h > 4095u)
+		h = 4095u;
+	pclk = (ULONG)(((ULONG64)(w + hblank) * (h + vblank) * hz) / 10000ULL);
+	if (pclk > 65535u)
+		pclk = (ULONG)(((ULONG64)(w + hblank) * (h + vblank) * 60u) / 10000ULL);
+	if (pclk > 65535u)
+		pclk = 65535u;
+
+	// EDID 1.4 Base Block: digital 10-bit DisplayPort, Display-P3 chromaticity.
+	edid[0] = 0x00;
+	for (i = 1; i <= 6; i++)
+		edid[i] = 0xff;
+	edid[7] = 0x00;
+	edid[8] = 0x4b;		// "RXN"
+	edid[9] = 0x0e;
+	edid[10] = 0x01;
+	edid[16] = 1;
+	edid[17] = 36;		// 2026
+	edid[18] = 1;
+	edid[19] = 4;
+	edid[20] = 0xb5;	// digital, 10 bpc, DisplayPort
+	edid[21] = 60;
+	edid[22] = 34;
+	edid[23] = 120;		// gamma 2.2
+	edid[24] = 0x02;	// preferred timing native
+	{
+		const ULONG rx = 696, ry = 328, gx = 271, gy = 707;
+		const ULONG bx = 154, by = 61, wx = 320, wy = 337;
+
+		edid[25] = (UCHAR)(((rx & 3u) << 6) | ((ry & 3u) << 4) | ((gx & 3u) << 2) | (gy & 3u));
+		edid[26] = (UCHAR)(((bx & 3u) << 6) | ((by & 3u) << 4) | ((wx & 3u) << 2) | (wy & 3u));
+		edid[27] = (UCHAR)(rx >> 2);
+		edid[28] = (UCHAR)(ry >> 2);
+		edid[29] = (UCHAR)(gx >> 2);
+		edid[30] = (UCHAR)(gy >> 2);
+		edid[31] = (UCHAR)(bx >> 2);
+		edid[32] = (UCHAR)(by >> 2);
+		edid[33] = (UCHAR)(wx >> 2);
+		edid[34] = (UCHAR)(wy >> 2);
+	}
+	for (i = 38; i < 54; i++)
+		edid[i] = 0x01;
+
+	dtd[0] = (UCHAR)(pclk & 0xffu);
+	dtd[1] = (UCHAR)(pclk >> 8);
+	dtd[2] = (UCHAR)(w & 0xffu);
+	dtd[3] = (UCHAR)(hblank & 0xffu);
+	dtd[4] = (UCHAR)(((w >> 8) & 0x0fu) << 4 | ((hblank >> 8) & 0x0fu));
+	dtd[5] = (UCHAR)(h & 0xffu);
+	dtd[6] = (UCHAR)(vblank & 0xffu);
+	dtd[7] = (UCHAR)(((h >> 8) & 0x0fu) << 4 | ((vblank >> 8) & 0x0fu));
+	dtd[8] = 48;
+	dtd[9] = 32;
+	dtd[10] = (3u << 4) | 6u;
+	dtd[12] = 0x58;
+	dtd[13] = 0x54;
+	dtd[14] = 0x21;
+	dtd[17] = 0x18;
+
+	RtlCopyMemory(edid + 72, range_desc, sizeof(range_desc));
+	RtlCopyMemory(edid + 90, name_desc, sizeof(name_desc));
+	RtlCopyMemory(edid + 108, dummy_desc, sizeof(dummy_desc));
+	edid[126] = 1;
+	edid[127] = edid_checksum(edid);
+
+	RtlCopyMemory(edid + 128, cta_hdr, sizeof(cta_hdr));
+	edid[255] = edid_checksum(edid + 128);
+}
+
+// Synthesize an EDID 1.4 + CTA-861-G HDR extension for the full adapter so
+// Windows discovers BT.2020 / ST 2084 HDR capability alongside dynamic modes.
 static NTSTATUS query_device_descriptor(PVOID context, ULONG child, PDXGK_DEVICE_DESCRIPTOR descriptor)
 {
-	UNREFERENCED_PARAMETER(context);
-	UNREFERENCED_PARAMETER(child);
-	UNREFERENCED_PARAMETER(descriptor);
-	return STATUS_GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED;
+	RUXNWDDM_ADAPTER *a = (RUXNWDDM_ADAPTER *)context;
+	UCHAR edid[256];
+	ULONG avail;
+
+	if (!a->full || child != RUXNWDDM_TARGET_ID)
+		return STATUS_GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED;
+	if (!descriptor || !descriptor->DescriptorBuffer || !descriptor->DescriptorLength)
+		return STATUS_INVALID_PARAMETER;
+	if (descriptor->DescriptorOffset >= sizeof(edid))
+		return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
+	build_hdr_edid(a, edid);
+	avail = min(descriptor->DescriptorLength, (ULONG)sizeof(edid) - descriptor->DescriptorOffset);
+	RtlCopyMemory(descriptor->DescriptorBuffer, edid + descriptor->DescriptorOffset, avail);
+	descriptor->DescriptorLength = avail;
+	return STATUS_SUCCESS;
 }
 
 static NTSTATUS set_power_state(PVOID context, ULONG uid, DEVICE_POWER_STATE state, POWER_ACTION action)
@@ -267,20 +398,24 @@ static NTSTATUS query_adapter_info(const HANDLE context, const DXGKARG_QUERYADAP
 	return status;
 }
 
-// The cursor is drawn into the desktop by Windows: no pointer caps are
-// reported, so these are not expected to be called.
+// Forward pointer shape and position changes to the PVG display device when
+// running as the full driver.
 static NTSTATUS set_pointer_position(const HANDLE context, const DXGKARG_SETPOINTERPOSITION *args)
 {
-	UNREFERENCED_PARAMETER(context);
-	UNREFERENCED_PARAMETER(args);
-	return STATUS_NOT_SUPPORTED;
+	RUXNWDDM_ADAPTER *a = (RUXNWDDM_ADAPTER *)context;
+
+	if (!a->full || !a->pvg)
+		return STATUS_NOT_SUPPORTED;
+	return pvg_display_set_pointer_position(a->pvg, args);
 }
 
 static NTSTATUS set_pointer_shape(const HANDLE context, const DXGKARG_SETPOINTERSHAPE *args)
 {
-	UNREFERENCED_PARAMETER(context);
-	UNREFERENCED_PARAMETER(args);
-	return STATUS_NOT_SUPPORTED;
+	RUXNWDDM_ADAPTER *a = (RUXNWDDM_ADAPTER *)context;
+
+	if (!a->full || !a->pvg)
+		return STATUS_NOT_SUPPORTED;
+	return pvg_display_set_pointer_shape(a->pvg, args);
 }
 
 static NTSTATUS escape(const HANDLE context, const DXGKARG_ESCAPE *args)

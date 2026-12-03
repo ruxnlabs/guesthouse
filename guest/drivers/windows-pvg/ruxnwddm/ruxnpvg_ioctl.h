@@ -136,8 +136,12 @@ struct ruxnpvg_task_info {
 #define RUXNPVG_UAPI_VERSION		2
 // The device counts memory in pages of this size, whatever the guest's is.
 #define RUXNPVG_DEVICE_PAGE_SIZE	0x4000
-// The largest buffer object. Linux takes up to 256 MiB.
-#define RUXNPVG_BO_MAX_BYTES		(256ULL << 20)
+// The largest buffer object. Linux takes up to 256 MiB; here a Direct3D 12
+// heap is one buffer object, and an engine's texture pool is one heap: the
+// Wukong benchmark asks for 576 MiB when its level loads, and without it
+// nothing placed in that heap exists. Its pages need not lie together
+// (pvg_bo.c), so the bound is the task's size, not memory in one piece.
+#define RUXNPVG_BO_MAX_BYTES		(1024ULL << 20)
 // How many buffer objects one handle can have.
 #define RUXNPVG_MAX_BOS			8192
 
@@ -176,8 +180,10 @@ struct ruxnpvg_get_param {
 // With RUXNPVG_BO_SURFACE: the surface is mapped into no process, so only
 // the GPU writes it; user_address is 0.
 #define RUXNPVG_BO_NO_CPU		2
-// At most this many bytes and pixels a side; Linux takes 64 MiB and 8192.
-#define RUXNPVG_SURFACE_MAX_BYTES	(64ULL << 20)
+// With RUXNPVG_BO_SURFACE: 64-bit IEEE half-float ('RGhA', 8 bytes/pixel).
+#define RUXNPVG_BO_RGBA16F		4
+// Up to 128 MiB so 4K/5K FP16 HDR scanouts fit.
+#define RUXNPVG_SURFACE_MAX_BYTES	(128ULL << 20)
 #define RUXNPVG_SURFACE_MAX_SIDE	8192
 // How many surfaces one handle can have.
 #define RUXNPVG_MAX_SURFACES		512

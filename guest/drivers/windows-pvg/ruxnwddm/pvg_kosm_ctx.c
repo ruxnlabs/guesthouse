@@ -447,8 +447,9 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 		ULONG fmt = req->surface_format;
 		if (fmt != 70u && fmt != 71u && fmt != 80u && fmt != 81u &&
 		    fmt != 90u && fmt != 94u)
-			fmt = KOSM_SURFACE_FORMAT;
-		rec.format = fmt;
+			fmt = 0;
+		rec.format = (surface->format == PVG_FORMAT_RGHA) ? KOSM_SURFACE_FORMAT_F16 :
+								    (fmt ? fmt : KOSM_SURFACE_FORMAT);
 	}
 	st = kosm_kring_put(kosm, &rec, sizeof(rec));
 	if (!NT_SUCCESS(st)) {

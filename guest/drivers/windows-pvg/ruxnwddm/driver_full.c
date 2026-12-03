@@ -268,6 +268,121 @@ static NTSTATUS get_scan_line(const HANDLE adapter, DXGKARG_GETSCANLINE *args)
 	return ruxnwddm_get_scan_line(adapter, args);
 }
 
+static NTSTATUS exchange_pre_start_info(const HANDLE adapter, DXGK_PRE_START_INFO *args)
+{
+	UNREFERENCED_PARAMETER(adapter);
+	args->Output = 0;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS control_mode_behavior(const HANDLE adapter, DXGKARG_CONTROLMODEBEHAVIOR *args)
+{
+	UNREFERENCED_PARAMETER(adapter);
+	ruxnwddm_record_count(L"ControlModeBehavior");
+	args->Satisfied.Value = args->Request.Value;
+	args->NotSatisfied.Value = 0;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS update_monitor_link_info(const HANDLE adapter, DXGKARG_UPDATEMONITORLINKINFO *args)
+{
+	UNREFERENCED_PARAMETER(adapter);
+	ruxnwddm_record_count(L"UpdateMonitorLinkInfo");
+	if (args->VideoPresentTargetId != RUXNWDDM_TARGET_ID)
+		return STATUS_INVALID_PARAMETER;
+	args->MonitorLinkInfo.Capabilities.WideColorSpace = 1;
+	args->MonitorLinkInfo.Capabilities.HighColorSpace = 1;
+	args->MonitorLinkInfo.Capabilities.DynamicColorSpace = 1;
+	args->MonitorLinkInfo.Capabilities.DynamicBitsPerColorChannel = 1;
+	args->MonitorLinkInfo.Capabilities.DynamicColorEncodingFormat = 1;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS set_target_adjusted_colorimetry(const HANDLE adapter,
+						D3DDDI_VIDEO_PRESENT_TARGET_ID target,
+						DXGK_COLORIMETRY colorimetry)
+{
+	UNREFERENCED_PARAMETER(adapter);
+	UNREFERENCED_PARAMETER(colorimetry);
+	ruxnwddm_record_count(L"SetTargetColorimetry");
+	if (target != RUXNWDDM_TARGET_ID)
+		return STATUS_INVALID_PARAMETER;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS set_target_gamma(const HANDLE adapter, const DXGKARG_SETTARGETGAMMA *args)
+{
+	UNREFERENCED_PARAMETER(adapter);
+	if (args->TargetId != RUXNWDDM_TARGET_ID)
+		return STATUS_INVALID_PARAMETER;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS set_target_content_type(const HANDLE adapter, const DXGKARG_SETTARGETCONTENTTYPE *args)
+{
+	UNREFERENCED_PARAMETER(adapter);
+	if (args->TargetId != RUXNWDDM_TARGET_ID)
+		return STATUS_INVALID_PARAMETER;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS set_target_analog_copy_protection(const HANDLE adapter,
+						   const DXGKARG_SETTARGETANALOGCOPYPROTECTION *args)
+{
+	UNREFERENCED_PARAMETER(adapter);
+	if (args->TargetId != RUXNWDDM_TARGET_ID)
+		return STATUS_INVALID_PARAMETER;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS display_detect_control(const HANDLE adapter,
+					  const DXGKARG_DISPLAYDETECTCONTROL *args)
+{
+	UNREFERENCED_PARAMETER(adapter);
+	UNREFERENCED_PARAMETER(args);
+	ruxnwddm_record_count(L"DisplayDetectControl");
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS query_connection_change(const HANDLE adapter,
+					   DXGKARG_QUERYCONNECTIONCHANGE *args)
+{
+	UNREFERENCED_PARAMETER(adapter);
+	ruxnwddm_record_count(L"QueryConnectionChange");
+	RtlZeroMemory(&args->ConnectionChange, sizeof(args->ConnectionChange));
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS set_timings_from_vidpn(const HANDLE adapter, DXGKARG_SETTIMINGSFROMVIDPN *args)
+{
+	RUXNWDDM_ADAPTER *a = (RUXNWDDM_ADAPTER *)adapter;
+	DXGKARG_COMMITVIDPN commit;
+	UINT i;
+
+	ruxnwddm_record_count(L"SetTimingsFromVidPn");
+	if (args->pResultsFlags)
+		args->pResultsFlags->Value = 0;
+	for (i = 0; i < args->PathCount; i++) {
+		DXGK_SET_TIMING_PATH_INFO *path = &args->pSetTimingPathInfo[i];
+
+		path->OutputFlags = 0;
+		RtlZeroMemory(&path->TargetState, sizeof(path->TargetState));
+		path->DiagnosticInfo = 0x00ffffffu;
+	}
+	if (!args->hFunctionalVidPn || (args->PathCount > 0 && !args->pSetTimingPathInfo[0].Input.Active)) {
+		KIRQL irql;
+
+		KeAcquireSpinLock(&a->mode_lock, &irql);
+		a->mode_set = FALSE;
+		KeReleaseSpinLock(&a->mode_lock, irql);
+		return STATUS_SUCCESS;
+	}
+	RtlZeroMemory(&commit, sizeof(commit));
+	commit.hFunctionalVidPn = args->hFunctionalVidPn;
+	commit.AffectedVidPnSourceId = D3DDDI_ID_ALL;
+	return ruxnwddm_commit_vidpn(a, &commit);
+}
+
 void ruxnwddm_fill_full(DRIVER_INITIALIZATION_DATA *init)
 {
 	init->Version = DXGKDDI_INTERFACE_VERSION_WDDM2_2;
@@ -306,4 +421,14 @@ void ruxnwddm_fill_full(DRIVER_INITIALIZATION_DATA *init)
 	init->DxgkDdiSetVidPnSourceAddress = set_source_address;
 	init->DxgkDdiControlInterrupt = control_interrupt;
 	init->DxgkDdiGetScanLine = get_scan_line;
+	init->DxgkDdiExchangePreStartInfo = exchange_pre_start_info;
+	init->DxgkDdiControlModeBehavior = control_mode_behavior;
+	init->DxgkDdiUpdateMonitorLinkInfo = update_monitor_link_info;
+	init->DxgkDdiSetTimingsFromVidPn = set_timings_from_vidpn;
+	init->DxgkDdiSetTargetGamma = set_target_gamma;
+	init->DxgkDdiSetTargetContentType = set_target_content_type;
+	init->DxgkDdiSetTargetAnalogCopyProtection = set_target_analog_copy_protection;
+	init->DxgkDdiSetTargetAdjustedColorimetry = set_target_adjusted_colorimetry;
+	init->DxgkDdiDisplayDetectControl = display_detect_control;
+	init->DxgkDdiQueryConnectionChange = query_connection_change;
 }

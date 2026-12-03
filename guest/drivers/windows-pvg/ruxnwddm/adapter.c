@@ -292,7 +292,8 @@ NTSTATUS ruxnwddm_query_child_relations(RUXNWDDM_ADAPTER *a, DXGK_CHILD_DESCRIPT
 	// the VGA one. Run rm2 showed Windows keeping an "internal" output
 	// off while the basic display driver's own output was on.
 	children[0].ChildCapabilities.HpdAwareness = HpdAwarenessInterruptible;
-	children[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology = D3DKMDT_VOT_HD15;
+	children[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology =
+		a->full ? D3DKMDT_VOT_DISPLAYPORT_EXTERNAL : D3DKMDT_VOT_HD15;
 	children[0].ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness = D3DKMDT_MOA_NONE;
 	children[0].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
 	children[0].AcpiUid = 0;

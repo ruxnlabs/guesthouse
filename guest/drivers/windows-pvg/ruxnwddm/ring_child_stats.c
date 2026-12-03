@@ -82,3 +82,72 @@ NTSTATUS ruxnwddm_child_wait_counted(RUXNWDDM_ADAPTER *a, RUXNWDDM_CHILD_RING *c
 	stat_max(&s->wait_max_us, us);
 	return status;
 }
+
+static ULONG child_read_word(const RUXNWDDM_CHILD_RING *c, ULONG byte_off)
+{
+	ULONG within = byte_off % RUXNWDDM_CHILD_BYTES;
+	ULONG page_idx = within >> RUXNWDDM_PAGE_SHIFT;
+	ULONG word_idx = (within & (RUXNWDDM_PAGE_SIZE - 1)) >> 2;
+
+	if (!c->ring_pages[page_idx].va)
+		return 0;
+	return ((const volatile ULONG *)c->ring_pages[page_idx].va)[word_idx];
+}
+
+// Snapshots every defined child ring and its unstamped jobs for wddmtool rings.
+void ruxnwddm_child_rings_fill(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_child_rings *out)
+{
+	ULONG i;
+
+	RtlZeroMemory((UCHAR *)out + sizeof(out->header), sizeof(*out) - sizeof(out->header));
+	out->ring0_written = a->ring.written;
+	out->ring0_waited = a->ring.waited;
+	out->ring0_last_stamp = a->ring.last_stamp;
+	out->ring0_irq_stamp = (ULONG)a->ring.irq_stamp;
+	out->ring0_cell = a->ring.mem ? a->ring.mem[0] : 0;
+
+	for (i = 1; i <= RUXNWDDM_CHILD_MAX_ID && out->count < 63; i++) {
+		const RUXNWDDM_CHILD_RING *c = &a->ring.children[i];
+		struct ruxnwddm_escape_child_ring *r;
+		ULONG64 last, completed, stamp;
+		ULONG d;
+
+		if (!c->defined)
+			continue;
+		r = &out->rings[out->count++];
+		r->id = c->id;
+		r->written = c->written;
+		if (a->ring.root.va) {
+			const volatile ULONG *desc = (const volatile ULONG *)
+				((const volatile UCHAR *)a->ring.root.va +
+				 RUXNWDDM_CHILD_DESC_AT + (i - 1) * RUXNWDDM_CHILD_DESC_BYTES);
+			for (d = 0; d < 5; d++)
+				r->desc[d] = desc[d];
+		}
+		r->cell_stamp = a->ring.mem ? a->ring.mem[i] : 0;
+		last = (ULONG64)c->last_stamp;
+		completed = (ULONG64)c->completed_stamp;
+		r->last_stamp = last;
+		r->completed_stamp = completed;
+		r->irq_stamp = (ULONG)c->irq_stamp;
+		r->resumed_at = c->resumed_at;
+		r->refusal_count = c->refusal_count;
+		for (stamp = completed + 1; stamp <= last && r->job_count < 8; stamp++) {
+			const RUXNWDDM_CHILD_JOB *job;
+			struct ruxnwddm_escape_child_job *j;
+			ULONG w;
+
+			if ((ULONG)stamp == 0)
+				continue;
+			job = &c->jobs[stamp % RUXNWDDM_CHILD_JOBS];
+			if (job->stamp != stamp)
+				continue;
+			j = &r->jobs[r->job_count++];
+			j->stamp = stamp;
+			j->start = job->start;
+			j->length = job->length;
+			for (w = 0; w < 6; w++)
+				j->words[w] = child_read_word(c, job->start + w * 4);
+		}
+	}
+}

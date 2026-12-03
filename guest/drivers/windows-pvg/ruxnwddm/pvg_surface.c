@@ -114,7 +114,7 @@ void pvg_surface_forget(RUXNWDDM_PVG *pvg, struct pvg_surface *surface)
 // Zeroed memory for width by height pixels and its list page, not yet
 // mapped anywhere, held by the handle that makes it.
 NTSTATUS pvg_surface_create(RUXNWDDM_CLIENT *client, ULONG width, ULONG height,
-				struct pvg_surface **out)
+			    ULONG format, ULONG pixel_bytes, struct pvg_surface **out)
 {
 	RUXNWDDM_PVG *pvg = client->pvg;
 	struct pvg_surface *surface;
@@ -126,9 +126,10 @@ NTSTATUS pvg_surface_create(RUXNWDDM_CLIENT *client, ULONG width, ULONG height,
 
 	*out = NULL;
 	if (!width || !height || width > RUXNPVG_SURFACE_MAX_SIDE ||
-	    height > RUXNPVG_SURFACE_MAX_SIDE)
+	    height > RUXNPVG_SURFACE_MAX_SIDE ||
+	    (pixel_bytes != 4 && pixel_bytes != 8))
 		return STATUS_INVALID_PARAMETER;
-	bytes = ((ULONG64)width * PIXEL_BYTES * height + RUXNWDDM_PAGE_SIZE - 1) &
+	bytes = ((ULONG64)width * pixel_bytes * height + RUXNWDDM_PAGE_SIZE - 1) &
 		~((ULONG64)RUXNWDDM_PAGE_SIZE - 1);
 	if (bytes > RUXNPVG_SURFACE_MAX_BYTES)
 		return STATUS_INVALID_PARAMETER;
@@ -138,7 +139,9 @@ NTSTATUS pvg_surface_create(RUXNWDDM_CLIENT *client, ULONG width, ULONG height,
 		return STATUS_INSUFFICIENT_RESOURCES;
 	surface->width = width;
 	surface->height = height;
-	surface->pitch = width * PIXEL_BYTES;
+	surface->pitch = width * pixel_bytes;
+	surface->format = format;
+	surface->pixel_bytes = pixel_bytes;
 	surface->bytes = bytes;
 	surface->maker = client;
 	surface->holders = 1;
@@ -257,12 +260,12 @@ NTSTATUS pvg_surface_map(RUXNWDDM_PVG *pvg, struct pvg_surface *surface)
 	for (i = 0; i < MAPPER_DESCRIPTOR / 4; i++)
 		descriptor[i] = 0;
 	descriptor[DESC_PAGE_LIST] = map_entry(ruxnwddm_page_number(&surface->list));
-	descriptor[DESC_FORMAT] = FORMAT_BGRA;
+	descriptor[DESC_FORMAT] = surface->format;
 	descriptor[DESC_BYTES] = (ULONG)surface->bytes;
 	descriptor[DESC_WIDTH] = surface->width << SIDE_SHIFT | ELEMENT_SIDE;
 	descriptor[DESC_HEIGHT] = surface->height << SIDE_SHIFT | ELEMENT_SIDE;
 	descriptor[DESC_PITCH] = surface->pitch;
-	descriptor[DESC_PIXEL_BYTES] = PIXEL_BYTES;
+	descriptor[DESC_PIXEL_BYTES] = surface->pixel_bytes;
 	KeMemoryBarrier();
 
 	status = pvg_mapper_command(pvg, MAPPER_CMD_MAP, id, &outcome);

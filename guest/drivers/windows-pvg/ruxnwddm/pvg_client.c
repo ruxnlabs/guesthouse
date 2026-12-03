@@ -117,6 +117,7 @@ void pvg_stop(RUXNWDDM_PVG *pvg)
 	RUXNWDDM_ADAPTER *a = pvg->adapter;
 
 	pvg_mapper_release(pvg);
+	pvg_display_free(pvg);
 	if (pvg->mapper_regs) {
 		MmUnmapIoSpace((PVOID)pvg->mapper_regs, a->mapper_length);
 		pvg->mapper_regs = NULL;

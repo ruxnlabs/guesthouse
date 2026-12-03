@@ -305,6 +305,16 @@ NTSTATUS ruxnwddm_escape(RUXNWDDM_ADAPTER *a, const DXGKARG_ESCAPE *args)
 		ruxnwddm_my_surfaces_fill(a, (struct ruxnwddm_escape_my_surfaces *)header);
 		status = STATUS_SUCCESS;
 		break;
+	case RUXNWDDM_ESCAPE_CHILD_RINGS:
+		if (size < sizeof(struct ruxnwddm_escape_child_rings))
+			return STATUS_BUFFER_TOO_SMALL;
+		if (!caller_is_admin()) {
+			status = STATUS_ACCESS_DENIED;
+			break;
+		}
+		ruxnwddm_child_rings_fill(a, (struct ruxnwddm_escape_child_rings *)header);
+		status = STATUS_SUCCESS;
+		break;
 	case RUXNWDDM_ESCAPE_PVG_INFO: {
 		// As much as the caller has room for: fields are only ever added
 		// at the end, and winemetal finds the adapter with this escape, so

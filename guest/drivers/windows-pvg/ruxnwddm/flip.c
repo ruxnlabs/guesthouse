@@ -129,7 +129,24 @@ static void vsync_arm(RUXNWDDM_ADAPTER *a)
 	if (InterlockedExchange(&a->flip.rate_reset, 0)) {
 		a->flip.next_due = now + period;
 	} else {
+		LONGLONG last_done = InterlockedCompareExchange64(&a->flip.last_swap_done_it, 0, 0);
+
 		a->flip.next_due += period;
+		if (last_done > 0 && now - last_done < 10 * period) {
+			LONGLONG phase = (a->flip.next_due - last_done) % period;
+			LONGLONG nudge;
+
+			if (phase < 0)
+				phase += period;
+			if (phase > period / 2)
+				phase -= period;
+			nudge = phase;
+			if (nudge > period / 32)
+				nudge = period / 32;
+			else if (nudge < -(period / 32))
+				nudge = -(period / 32);
+			a->flip.next_due -= nudge;
+		}
 		if (a->flip.next_due + 2 * period <= now || a->flip.next_due > now + 2 * period) {
 			a->flip.next_due = now + period;
 			a->flip.vsyncs_resynced++;
@@ -321,6 +338,8 @@ static void copy_thread(PVOID context)
 			}
 		}
 		InterlockedExchangePointer((PVOID volatile *)&a->flip.copying, NULL);
+		if (a->pvg)
+			pvg_display_flush_cursor(a->pvg);
 		if (a->pvg && a->pvg->display_client &&
 		    InterlockedCompareExchange(&a->pvg->display->modes_waiting, 0, 0))
 			pvg_display_poll_modes(a->pvg->display_client);
@@ -392,10 +411,12 @@ void ruxnwddm_flip_stop(RUXNWDDM_ADAPTER *a)
 	a->flip.running = FALSE;
 }
 
-// DXGI's four-byte blue-green-red formats, which the display takes as it is.
-static BOOLEAN is_bgra(unsigned int format)
+// DXGI surface formats the display scans out directly: BGRA8/BGRX8 (4 BPP)
+// and IEEE half-float RGBA16F ("RGhA", 8 BPP).
+static BOOLEAN is_displayable(unsigned int format)
 {
-	return format == 87 || format == 88 || format == 90 || format == 91;	// B8G8R8A8/X8, typeless, sRGB
+	return format == 87 || format == 88 || format == 90 || format == 91 ||	// B8G8R8A8/X8, typeless, sRGB
+	       format == 9 || format == 10;					// R16G16B16A16 typeless, float
 }
 
 // May come at the interrupt's level for a flip: no lock, no waiting, no
@@ -409,12 +430,10 @@ NTSTATUS ruxnwddm_set_source_address(RUXNWDDM_ADAPTER *a, const DXGKARG_SETVIDPN
 	a->flip.address = args->PrimaryAddress;
 	// Read here, while the allocation is surely alive, so that the DPC
 	// never needs to look inside one that may be going.
-	// Only blue-green-red surfaces are shown as they are; any other (an
-	// RGBA8 shared texture) would come out with red and blue swapped.
-	a->flip.shown_has_surface = al && al->surface && is_bgra(al->info.format);
+	a->flip.shown_has_surface = al && al->surface && is_displayable(al->info.format);
 	InterlockedExchangePointer((PVOID volatile *)&a->flip.shown, al);
 	a->flip.flips++;
-	if (args->Flags.FlipImmediate && a->flip.shown_has_surface) {
+	if (a->flip.shown_has_surface) {
 		if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
 			KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
 		} else {
@@ -447,12 +466,40 @@ NTSTATUS ruxnwddm_control_interrupt(RUXNWDDM_ADAPTER *a, DXGK_INTERRUPT_TYPE typ
 	return STATUS_SUCCESS;
 }
 
-// Always just past the blank: the timer is the only clock there is.
 NTSTATUS ruxnwddm_get_scan_line(RUXNWDDM_ADAPTER *a, DXGKARG_GETSCANLINE *args)
 {
-	UNREFERENCED_PARAMETER(a);
-	args->InVerticalBlank = FALSE;
-	args->ScanLine = 0;
+	LONGLONG now = (LONGLONG)KeQueryInterruptTime();
+	LONGLONG period = vsync_period_100ns(a);
+	LONGLONG due = a->flip.next_due;
+	LONGLONG elapsed, active;
+	ULONG height;
+	KIRQL irql;
+
+	KeAcquireSpinLock(&a->mode_lock, &irql);
+	height = a->mode_set && a->active_mode.height ? a->active_mode.height : a->scanout.height;
+	KeReleaseSpinLock(&a->mode_lock, irql);
+	if (!height)
+		height = 720;
+
+	if (!a->flip.running || period <= 0) {
+		args->InVerticalBlank = FALSE;
+		args->ScanLine = 0;
+		return STATUS_SUCCESS;
+	}
+	elapsed = period - (due - now);
+	while (elapsed < 0)
+		elapsed += period;
+	elapsed %= period;
+	active = period - period / 20;
+	if (elapsed >= active) {
+		args->InVerticalBlank = TRUE;
+		args->ScanLine = 0;
+	} else {
+		args->InVerticalBlank = FALSE;
+		args->ScanLine = (UINT)((elapsed * (LONGLONG)height) / active);
+		if (args->ScanLine >= height)
+			args->ScanLine = height - 1;
+	}
 	return STATUS_SUCCESS;
 }
 

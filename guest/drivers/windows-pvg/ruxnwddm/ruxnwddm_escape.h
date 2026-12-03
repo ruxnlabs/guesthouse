@@ -30,7 +30,7 @@
 #define RUXNWDDM_ESCAPE_LOG		9	// a line of a process that cannot write a log (klog.c)
 #define RUXNWDDM_ESCAPE_LOG_READ	10	// those lines read back; administrators only
 #define RUXNWDDM_ESCAPE_MY_SURFACES	11	// live surface tokens of the calling process (alloc_list.c)
-// 12 reserved
+#define RUXNWDDM_ESCAPE_CHILD_RINGS	12	// active child rings and their unstamped jobs; administrators only
 #define RUXNWDDM_ESCAPE_KOSM_INFO	13	// Kosmodrom BAR 4 & kernel transport counters
 #define RUXNWDDM_ESCAPE_KOSM_OPEN	14	// open Kosmodrom context + map blocks/doorbell
 #define RUXNWDDM_ESCAPE_KOSM_REGION	15	// allocate/import GUEST or SURFACE Kosmodrom region
@@ -246,6 +246,41 @@ struct ruxnwddm_escape_my_surfaces {
 	unsigned int total;		// total matching live surfaces of this process
 	unsigned int count;		// returned entries in entries[]
 	struct ruxnwddm_my_surface entries[RUXNWDDM_MY_SURFACES_MOST];
+};
+
+// RUXNWDDM_ESCAPE_CHILD_RINGS: live child rings, their descriptors, stamp
+// cells, and up to 8 unstamped jobs each (ring_child_stats.c).
+struct ruxnwddm_escape_child_job {
+	unsigned long long stamp;
+	unsigned int start;
+	unsigned int length;
+	unsigned int words[6];
+};
+
+struct ruxnwddm_escape_child_ring {
+	unsigned int id;
+	unsigned int written;
+	unsigned int desc[5];
+	unsigned int cell_stamp;
+	unsigned long long last_stamp;
+	unsigned long long completed_stamp;
+	unsigned int irq_stamp;
+	unsigned int resumed_at;
+	unsigned long long refusal_count;
+	unsigned int job_count;
+	unsigned int reserved;
+	struct ruxnwddm_escape_child_job jobs[8];
+};
+
+struct ruxnwddm_escape_child_rings {
+	struct ruxnwddm_escape_header header;
+	unsigned int ring0_written;
+	unsigned int ring0_waited;
+	unsigned int ring0_last_stamp;
+	unsigned int ring0_irq_stamp;
+	unsigned int ring0_cell;
+	unsigned int count;
+	struct ruxnwddm_escape_child_ring rings[63];
 };
 
 // Kosmodrom BAR 4 bypass escapes (pvg_kosm.c / pvg_kosm_ctx.c / pvg_kosm_wait.c).

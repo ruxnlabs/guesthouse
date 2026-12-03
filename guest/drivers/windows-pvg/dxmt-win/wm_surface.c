@@ -132,7 +132,8 @@ bool wm_surface_wanted(const struct WMTTextureInfo *info)
 	       (fmt == WMTPixelFormatBGRA8Unorm || fmt == WMTPixelFormatBGRA8Unorm_sRGB ||
 		one_byte(fmt) || fmt == WMTPixelFormatRGBA8Unorm ||
 		fmt == WMTPixelFormatRGBA8Unorm_sRGB || fmt == WMTPixelFormatRGB10A2Unorm ||
-		fmt == WMTPixelFormatRGB10A2Uint || fmt == WMTPixelFormatBGR10A2Unorm);
+		fmt == WMTPixelFormatRGB10A2Uint || fmt == WMTPixelFormatBGR10A2Unorm ||
+		fmt == WMTPixelFormatRGBA16Float);
 }
 
 bool wm_surface_kosm_wanted(const struct WMTTextureInfo *info)
@@ -152,13 +153,13 @@ bool wm_surface_kosm_wanted(const struct WMTTextureInfo *info)
 
 // A new surface of this process's, `width` pixels wide, exported: its
 // handle and token.
-static bool new_surface(UINT width, ULONG *handle, ULONG64 *token)
+static bool new_surface(UINT width, ULONG extra_flags, ULONG *handle, ULONG64 *token)
 {
 	struct ruxnpvg_bo_create bo;
 	struct ruxnpvg_surface_export exp;
 
 	memset(&bo, 0, sizeof(bo));
-	bo.flags = RUXNPVG_BO_SURFACE | RUXNPVG_BO_NO_CPU;
+	bo.flags = RUXNPVG_BO_SURFACE | RUXNPVG_BO_NO_CPU | extra_flags;
 	bo.width = width;
 	bo.height = request.height;
 	if (!wm_control("surface_create", RUXNPVG_IOCTL_BO_CREATE, &bo, sizeof(bo), &bo, sizeof(bo)))
@@ -234,7 +235,10 @@ bool wm_surface_pvg_acquire(const struct WMTTextureInfo *info, ULONG *handle_out
 	request.pending = false;
 	request.token = 0;
 	ok = request.import ? imported_surface(token, surface_width(info), &handle) :
-			      new_surface(surface_width(info), &handle, &token);
+			      new_surface(surface_width(info),
+					  wm_base_format(info->pixel_format) == WMTPixelFormatRGBA16Float
+						  ? RUXNPVG_BO_RGBA16F : 0,
+					  &handle, &token);
 	if (!ok)
 		return false;
 	request.token = token;
