@@ -72,6 +72,26 @@ final class Library {
             self?.repairInstalls()
             self?.autoStartAtLoginIfNeeded()
         }
+        agent.onMachineTransition = { [weak self] id, oldState, newStatus in
+            guard let self else { return }
+            let name = self.machines.first { $0.agentID == id }?.name ?? id
+            if let notice = NotificationRules.machineNotice(
+                enabled: Notifications.enabled, appActive: NSApp.isActive,
+                name: name, oldState: oldState, newStatus: newStatus)
+            {
+                Notifications.post(notice)
+            }
+        }
+        agent.onInstallTransition = { [weak self] id, oldState, newInstall in
+            guard let self else { return }
+            let name = self.machines.first { $0.agentID == id }?.name ?? id
+            if let notice = NotificationRules.installNotice(
+                enabled: Notifications.enabled, appActive: NSApp.isActive,
+                name: name, oldState: oldState, newInstall: newInstall)
+            {
+                Notifications.post(notice)
+            }
+        }
         agent.onOlderAgent = { [weak self] older in
             guard let self else { return }
             let name = { (id: String) in self.machines.first { $0.agentID == id }?.name ?? id }
@@ -370,4 +390,8 @@ enum SettingsKey {
     static let updateFound = "updateFound"
     /// The ids of installs whose "ready" screen has been shown.
     static let installsSeen = "installsSeen"
+    /// Whether desktop notifications are shown while Guesthouse is in the background.
+    static let notifications = "notifications"
+    /// Version last notified as available so the same update isn't posted repeatedly.
+    static let notifiedUpdateVersion = "notifiedUpdateVersion"
 }

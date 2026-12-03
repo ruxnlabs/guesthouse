@@ -50,7 +50,16 @@ enum UpdateCheck {
         }.value
         UserDefaults.standard.set(answer, forKey: SettingsKey.updateFound)
         UserDefaults.standard.set(Date.now.timeIntervalSince1970, forKey: SettingsKey.updateCheckedAt)
-        return UpdateState(json: answer)
+        let parsed = UpdateState(json: answer)
+        if case .newer(let version, _) = parsed,
+           Notifications.enabled,
+           !NSApp.isActive,
+           UserDefaults.standard.string(forKey: SettingsKey.notifiedUpdateVersion) != version
+        {
+            UserDefaults.standard.set(version, forKey: SettingsKey.notifiedUpdateVersion)
+            Notifications.post(.updateAvailable(version: version))
+        }
+        return parsed
     }
 
     /// At launch: looks if the person has not turned it off and it has been a day.

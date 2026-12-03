@@ -56,6 +56,10 @@ final class AgentModel {
     @ObservationIgnored var onOlderAgent: (OlderAgent) -> Void = { _ in }
     /// Told when launchd cannot start the agent and registering it again did not help.
     @ObservationIgnored var onAgentStuck: () -> Void = {}
+    /// Told when a live machine changes state (`oldState` -> `newStatus`).
+    @ObservationIgnored var onMachineTransition: (_ id: String, _ oldState: String?, _ newStatus: MachineStatus) -> Void = { _, _, _ in }
+    /// Told when an install changes state (`oldState` -> `newInstall`).
+    @ObservationIgnored var onInstallTransition: (_ id: String, _ oldState: String?, _ newInstall: InstallStatus) -> Void = { _, _, _ in }
 
     @ObservationIgnored private var link: AgentLink?
     @ObservationIgnored private var nextID = 0
@@ -444,8 +448,10 @@ final class AgentModel {
         guard let object = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { return }
         if object["event"] as? String == "install" {
             if let install = InstallStatus(json: object) {
+                let oldState = installs[install.machine]?.state
                 installs[install.machine] = install
                 if LaunchOptions.printStates { print(install.printLine()) }
+                onInstallTransition(install.machine, oldState, install)
                 onChange()
             }
             return
@@ -460,10 +466,12 @@ final class AgentModel {
         }
         if object["event"] as? String == "state" {
             if let machine = object["machine"] as? String, let status = Self.status(from: object) {
+                let oldState = statuses[machine]?.state ?? "off"
                 statuses[machine] = status == .off ? nil : status
                 if LaunchOptions.printStates {
                     print("state: \(machine) \(status.state)\(status.reason.map { ": \($0)" } ?? "")")
                 }
+                onMachineTransition(machine, oldState, status)
                 onChange()
             }
             return
