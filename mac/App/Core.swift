@@ -30,6 +30,8 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
     let clipboardShared: Bool
     /// Whether the machine's sound plays on the Mac (on unless the person turned it off).
     let sound: Bool
+    /// Whether the machine starts when Guesthouse opens at login.
+    let startWithPC: Bool
     /// Where the graphics device lives: `guarded` (its own process) or `qemu` (QEMU's own).
     let graphics: String
     /// The port the screen is shared on, once one has been chosen.
@@ -48,11 +50,36 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
         case remoteView = "remote_view"
         case clipboardShared = "clipboard_shared"
         case sound
+        case startWithPC = "start_with_pc"
         case graphics
         case remotePort = "remote_port"
         case guestGraphics = "guest_graphics"
         case agentID = "id"
         case memoryMB = "memory_mb"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        agentID = try container.decode(String.self, forKey: .agentID)
+        name = try container.decode(String.self, forKey: .name)
+        kind = try container.decode(String.self, forKey: .kind)
+        cores = try container.decode(Int.self, forKey: .cores)
+        memoryMB = try container.decode(Int.self, forKey: .memoryMB)
+        disk = try container.decode(String.self, forKey: .disk)
+        frames = try container.decodeIfPresent(String.self, forKey: .frames)
+        qmp = try container.decodeIfPresent(String.self, forKey: .qmp)
+        clipboard = try container.decodeIfPresent(String.self, forKey: .clipboard)
+        state = try container.decode(String.self, forKey: .state)
+        folder = try container.decode(String.self, forKey: .folder)
+        startable = try container.decode(Bool.self, forKey: .startable)
+        modes = try container.decode([String].self, forKey: .modes)
+        remoteView = try container.decode(Bool.self, forKey: .remoteView)
+        clipboardShared = try container.decode(Bool.self, forKey: .clipboardShared)
+        sound = try container.decode(Bool.self, forKey: .sound)
+        startWithPC = try container.decodeIfPresent(Bool.self, forKey: .startWithPC) ?? false
+        graphics = try container.decode(String.self, forKey: .graphics)
+        remotePort = try container.decodeIfPresent(Int.self, forKey: .remotePort)
+        guestGraphics = try container.decodeIfPresent(String.self, forKey: .guestGraphics)
     }
 }
 

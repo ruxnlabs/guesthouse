@@ -56,6 +56,9 @@ nonisolated enum LaunchOptions {
     /// `--unregister-agent`: take the agent out of launchd and leave.
     static let unregisterAgent = CommandLine.arguments.contains("--unregister-agent")
 
+    /// `--at-login`: behave as if launched as a macOS login item (starts machines with `start_with_pc`).
+    static let atLogin = CommandLine.arguments.contains("--at-login")
+
     private static func value(after flag: String) -> String? {
         let arguments = CommandLine.arguments
         guard let index = arguments.firstIndex(of: flag), index + 1 < arguments.count else { return nil }

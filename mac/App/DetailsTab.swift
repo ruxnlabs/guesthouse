@@ -19,6 +19,7 @@ struct DetailsTab: View {
         VStack(spacing: 16) {
             Form {
                 about
+                if machine.startable { startingSection }
                 trouble
                 Section {
                     LabeledContent {
@@ -64,6 +65,23 @@ struct DetailsTab: View {
                     Text(usage.map { String(localized: "\(MachineFormat.fileSize($0.onDisk)) in Guesthouse's folder on this Mac") } ?? "—")
                     Button("Show in Finder") {
                         NSWorkspace.shared.activateFileViewerSelecting([URL(filePath: machine.folder)])
+                    }
+                }
+            }
+        }
+    }
+
+    private var startingSection: some View {
+        Section("Starting") {
+            Toggle(isOn: Binding(
+                get: { machine.startWithPC },
+                set: { library.setStartWithPC(machine, on: $0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Start when Guesthouse opens at login")
+                    if !LoginItem.isOn {
+                        Text("Turn on \"Open Guesthouse when you log in\" in Settings for this to run at sign-in.")
+                            .font(.callout).foregroundStyle(.secondary)
                     }
                 }
             }

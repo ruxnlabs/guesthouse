@@ -38,6 +38,7 @@ pub mod snapshots;
 pub mod snapshots_ffi;
 pub mod sound;
 pub mod start_checks;
+pub mod startup;
 pub mod state;
 pub mod store;
 pub mod tools;

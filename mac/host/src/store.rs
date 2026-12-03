@@ -103,6 +103,9 @@ struct Settings {
     /// the guest's sound card plays into nothing.
     #[serde(default = "default_on")]
     sound: bool,
+    /// Whether the machine starts when Guesthouse opens at login.
+    #[serde(default)]
+    start_with_pc: bool,
     /// Where the graphics device lives. A file without the key means the guarded path, which is
     /// what every machine is meant to use; `qemu` is chosen on purpose.
     #[serde(default)]
@@ -150,6 +153,8 @@ pub struct Machine {
     pub clipboard_shared: bool,
     /// Whether the machine's sound plays on the Mac (`sound`, on unless turned off).
     pub sound: bool,
+    /// Whether the machine starts when Guesthouse opens at login (`start_with_pc`, off unless turned on).
+    pub start_with_pc: bool,
     /// `guarded` (the graphics process behind QEMU's pvg-fwd) or `qemu` (QEMU's own device).
     pub graphics: String,
     /// A Linux machine's way to the GPU as its file says (`guest_graphics`), if it says one.
@@ -237,6 +242,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         remote_view: settings.allow_remote_view,
         clipboard_shared: settings.clipboard,
         sound: settings.sound,
+        start_with_pc: settings.start_with_pc,
         graphics: settings.graphics.name().to_string(),
         guest_graphics,
         remote_port: settings.remote_port,

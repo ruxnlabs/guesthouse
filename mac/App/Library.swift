@@ -44,6 +44,10 @@ final class Library {
     let agent = AgentModel()
     /// Machines this run has already asked the agent to share.
     @ObservationIgnored private var askedToShare = Set<String>()
+    /// Whether Guesthouse was opened as a login item (or with `--at-login`).
+    @ObservationIgnored var launchedAtLogin = false
+    /// Whether login auto-start has already run for this app launch.
+    @ObservationIgnored private var autoStartedAtLogin = false
     /// What each running protected machine's graphics process last said, read every few seconds
     /// while the machine runs (not only while a tab that shows it is open).
     private(set) var graphics: [String: GraphicsCounts] = [:]
@@ -66,6 +70,7 @@ final class Library {
             self?.syncInstalls()
             self?.watchStarts()
             self?.repairInstalls()
+            self?.autoStartAtLoginIfNeeded()
         }
         agent.onOlderAgent = { [weak self] older in
             guard let self else { return }
@@ -108,6 +113,30 @@ final class Library {
             problem = error.localizedDescription
         }
         syncSharing()
+        autoStartAtLoginIfNeeded()
+    }
+
+    private func autoStartAtLoginIfNeeded() {
+        guard launchedAtLogin, !autoStartedAtLogin, agent.connected else { return }
+        autoStartedAtLogin = true
+        let entries = machines.map {
+            StartupPlan.Entry(id: $0.agentID, startable: $0.startable,
+                              startWithPC: $0.startWithPC, state: status(of: $0).state)
+        }
+        let ids = StartupPlan.machineIDsToAutoStart(launchedAtLogin: true, machines: entries)
+        for id in ids {
+            guard let machine = machines.first(where: { $0.agentID == id }) else { continue }
+            let (plan, problem) = startPlan(for: machine)
+            if plan == nil {
+                log.warning("Skipping login auto-start for \(machine.name, privacy: .public): \(problem ?? "missing tools", privacy: .public)")
+                continue
+            }
+            if startProblem(for: machine, ignoring: []) != nil {
+                log.warning("Skipping login auto-start for \(machine.name, privacy: .public): start check refused")
+                continue
+            }
+            start(machine)
+        }
     }
 
     /// The machine's one screen session, which the screen window, the preview and the sidebar's

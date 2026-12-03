@@ -76,6 +76,15 @@ extension Library {
         reload()
     }
 
+    /// Turns starting the machine when Guesthouse opens at login on or off.
+    func setStartWithPC(_ machine: Machine, on: Bool) {
+        if let problem = Core.setStartWithPC(machine: machine.agentID, on: on) {
+            requestProblem = problem
+            return
+        }
+        reload()
+    }
+
     /// Sets a Linux machine's way to the GPU, `pvg` or `kosm`. It takes effect when the machine next starts.
     func setGuestGraphics(_ machine: Machine, to way: String) {
         if let problem = Core.setGuestGraphics(machine: machine.agentID, to: way) {

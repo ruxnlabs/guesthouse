@@ -86,6 +86,13 @@ nonisolated extension Core {
         return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
     }
 
+    /// Turns starting the machine in folder `id` when Guesthouse opens at login on or off.
+    static func setStartWithPC(machine id: String, on: Bool) -> String? {
+        guard let text = guesthouse_machine_set_start_with_pc(id, on) else { return "The core gave no answer." }
+        defer { guesthouse_string_free(text) }
+        return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
+    }
+
     /// Sets the way the Linux machine in folder `id` reaches the GPU, `pvg` or `kosm`, in its
     /// machine.json; nil when it worked, else the reason. The guest follows from its next start.
     static func setGuestGraphics(machine id: String, to way: String) -> String? {

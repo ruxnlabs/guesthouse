@@ -190,6 +190,24 @@ pub unsafe extern "C" fn guesthouse_machine_set_sound(id: *const c_char, on: boo
     })
 }
 
+/// Turns starting machine `id` with this Mac on or off (the `start_with_pc` key of its
+/// `machine.json`, off unless turned on). Answers `{"ok": true}` or `{"error": "..."}`.
+///
+/// # Safety
+/// `id` is null or points to a nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_machine_set_start_with_pc(id: *const c_char, on: bool) -> *mut c_char {
+    // SAFETY: passed on from the caller.
+    let id = unsafe { text(id) };
+    into_c_string(match (store::default_folder(), id) {
+        (Some(machines), Some(id)) => match crate::startup::set_start_with_pc(&machines, id, on) {
+            Ok(()) => json!({ "ok": true }).to_string(),
+            Err(error) => error_json(&error),
+        },
+        _ => error_json("no machines folder, or the machine is not text"),
+    })
+}
+
 /// Sets the way a Linux machine `id` reaches the GPU, `pvg` or `kosm` (the `guest_graphics` key of
 /// its `machine.json`). Answers `{"ok": true}` or `{"error": "..."}`. The guest follows from its
 /// next start.

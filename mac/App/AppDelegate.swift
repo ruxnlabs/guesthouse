@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import AppKit
+import Carbon
 import SwiftUI
 
 /// Quitting: machines belong to the agent, so by default they carry on. With some running, the
@@ -14,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task.detached {
             for tool in [Tool.pvgQemu, .pvgHost] { _ = ToolLocation.find(tool, setting: setting) }
         }
+        library.launchedAtLogin = LaunchOptions.atLogin || Self.launchedAsLoginItem
         library.reload()
         library.agent.maintain()
         library.runLaunchActions()
@@ -40,6 +42,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// How long the scene set-up gets to make the first window before the app makes it.
     private static let windowGrace: TimeInterval = 2
+
+    private static var launchedAsLoginItem: Bool {
+        NSAppleEventManager.shared()
+            .currentAppleEvent?
+            .paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?
+            .enumCodeValue == OSType(keyAELaunchedAsLogInItem)
+    }
 
     /// Windows made by hand, kept for as long as the app runs.
     private var fallbackWindows: [NSWindow] = []

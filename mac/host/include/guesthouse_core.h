@@ -151,6 +151,10 @@ char *guesthouse_machine_set_sound(const char *id, bool on);
 /* Whether the sound of machine `id` is on. */
 bool guesthouse_machine_sound(const char *id);
 
+/* Turns starting machine `id` when Guesthouse opens at login on or off (`start_with_pc`).
+ * Answers {"ok": true} or {"error": "..."}. */
+char *guesthouse_machine_set_start_with_pc(const char *id, bool on);
+
 /* Sets the way Linux machine `id` reaches the GPU: "pvg" or "kosm" (its `guest_graphics`).
  * Answers {"ok": true} or {"error": "..."}. The guest follows from its next start. */
 char *guesthouse_machine_set_guest_graphics(const char *id, const char *way);

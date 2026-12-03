@@ -115,6 +115,7 @@ targets:
       - App/ScreenCursor.swift
       - App/ScreenSizing.swift
       - App/SnapshotText.swift
+      - App/StartupPlan.swift
       - App/ProblemText.swift
       - App/LaunchdJob.swift
       - App/ReportText.swift
