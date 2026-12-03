@@ -117,6 +117,11 @@ fn serve(mut stream: impl std::io::Read) {
     let start = std::time::Instant::now();
     let found = display::our_monitor().is_some();
     log!("screen helper: a viewer came (monitor found {found} in {:?})", start.elapsed());
+    // New windows open on the main display, which the viewer's has to be.
+    system::follow_input_desktop();
+    if let Some(said) = display::make_main() {
+        log!("screen helper: {said}");
+    }
     // The driver asks for its ring on one frame and fills it on a later one.
     nudge::frames_soon();
     // When Windows moves to another desktop (the sign-in screen, a UAC prompt, and back), the

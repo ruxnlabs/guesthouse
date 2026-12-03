@@ -12,9 +12,10 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Graphics::Gdi::{
-    CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
-    DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
-    ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsW,
+    CDS_NORESET, CDS_SET_PRIMARY, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
+    DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE,
+    DISPLAY_DEVICEW, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS,
+    EnumDisplayDevicesW, EnumDisplaySettingsW,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -114,6 +115,71 @@ pub fn our_monitor() -> Option<(Rect, Rect)> {
         }
     };
     Some((monitor, desktop))
+}
+
+/// Makes the driver's monitor the desktop's main display when another one is: on a Windows host
+/// the guest also has Hyper-V's basic screen, which starts as the main one, so windows opened
+/// where the viewer doesn't show. The others stay on the desktop, to the right of ours, each where
+/// the one before it ends. Windows keeps the arrangement for this set of monitors, so it's done
+/// once. Says what it did, or `None` when ours is the main display already or isn't there.
+pub fn make_main() -> Option<String> {
+    let ours = our_display()?;
+    let mut others = Vec::new();
+    for index in 0.. {
+        let mut adapter = device();
+        // SAFETY: fills the struct given.
+        if unsafe { EnumDisplayDevicesW(std::ptr::null(), index, &mut adapter, 0) } == 0 {
+            break;
+        }
+        if adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP == 0 {
+            continue;
+        }
+        if adapter.DeviceName == ours[..] {
+            if adapter.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE != 0 {
+                return None;
+            }
+        } else {
+            others.push(adapter);
+        }
+    }
+    let change = |display: &[u16], mode: &DEVMODEW, flags| {
+        // SAFETY: a display's own name and a mode that outlives the call; nothing is applied yet.
+        unsafe {
+            ChangeDisplaySettingsExW(display.as_ptr(), mode, std::ptr::null_mut(), flags, std::ptr::null())
+        }
+    };
+    // The main display is the one at the desktop's origin. Its size goes with its place, as a
+    // place alone leaves ours at its smallest mode.
+    let mut next = current(&ours)?;
+    next.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    next.Anonymous1.Anonymous2.dmPosition.x = 0;
+    next.Anonymous1.Anonymous2.dmPosition.y = 0;
+    let mut right = next.dmPelsWidth as i32;
+    let mut said = format!(
+        "the driver's monitor is the main display now: {}",
+        change(&ours, &next, CDS_SET_PRIMARY | CDS_UPDATEREGISTRY | CDS_NORESET)
+    );
+    for other in &others {
+        let Some(mut moved) = current(&other.DeviceName) else { continue };
+        moved.dmFields = DM_POSITION;
+        moved.Anonymous1.Anonymous2.dmPosition.x = right;
+        moved.Anonymous1.Anonymous2.dmPosition.y = 0;
+        right += moved.dmPelsWidth as i32;
+        let result = change(&other.DeviceName, &moved, CDS_UPDATEREGISTRY | CDS_NORESET);
+        said.push_str(&format!(", {} beside it {result}", text(&other.DeviceString)));
+    }
+    // SAFETY: applies what was set above.
+    let applied = unsafe {
+        ChangeDisplaySettingsExW(
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        )
+    };
+    said.push_str(&format!(", applied {applied}"));
+    Some(said)
 }
 
 /// Every mode the display lists, as `WIDTHxHEIGHTxHZ`.
