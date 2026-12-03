@@ -1,17 +1,21 @@
 //! The helper as the system, so it reaches every desktop of the session: the sign-in screen and a
 //! UAC prompt are Windows' secure desktop, which a program of the user's, even elevated, can't
 //! type into or see (seen 2026-12-03: the viewer stopped taking clicks at both). Started at boot as
-//! the system by a scheduled task with `--follow-session`, it starts itself again in the console
-//! session as the system, and again whenever that session changes (a sign-out, a switch of
-//! user). Each thread that types or draws follows the input desktop first ([`follow_input_desktop`]).
+//! the system by a scheduled task with `--follow-session`, it listens for the viewer in session 0
+//! and passes each viewer's packets to a copy of itself started as the system in the console
+//! session ([`relay`]), a new one whenever that session changes (a sign-in that joins another
+//! session, a switch of user), so the viewer's connection outlives it. Each thread that types or draws follows the input desktop first ([`follow_input_desktop`]).
 
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-use windows_sys::Win32::Security::{
-    DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS, TokenPrimary,
-    TokenSessionId,
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
 };
+use windows_sys::Win32::Security::{
+    DuplicateTokenEx, SECURITY_ATTRIBUTES, SecurityImpersonation, SetTokenInformation, TOKEN_ALL_ACCESS,
+    TokenPrimary, TokenSessionId,
+};
+use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_ACCESS_FLAGS, GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop,
@@ -19,13 +23,15 @@ use windows_sys::Win32::System::StationsAndDesktops::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, PROCESS_INFORMATION,
-    STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
 /// What follows the session: the helper's own path with this, as the scheduled task starts it.
 pub const FOLLOW_SESSION: &str = "--follow-session";
-/// How often the console session is looked at, and how soon a helper that ended is started again.
-const LOOK: Duration = Duration::from_millis(500);
+/// What serves one viewer from its standard input, in the console session.
+pub const SERVE: &str = "--serve";
+/// How often the console session, and whether the helper in it still runs, is looked at.
+const LOOK: Duration = Duration::from_millis(300);
 /// No console session (between a sign-out and the sign-in screen).
 const NO_SESSION: u32 = 0xFFFF_FFFF;
 /// Everything a thread may do with a desktop: read and write it, inject into it, switch to it.
@@ -82,59 +88,138 @@ pub fn desktop_name() -> Option<String> {
     })
 }
 
-/// Keeps one helper running as the system in the console session, for as long as this runs.
-pub fn follow_session(log: &dyn Fn(&str)) -> ! {
-    let mut running: Option<(u32, HANDLE)> = None;
-    loop {
-        // SAFETY: a plain query.
-        let session = unsafe { WTSGetActiveConsoleSessionId() };
-        if let Some((in_session, process)) = running {
-            // SAFETY: waits on a process handle this owns.
-            let ended = unsafe { WaitForSingleObject(process, LOOK.as_millis() as u32) } == WAIT_OBJECT_0;
-            if !ended && in_session == session {
-                continue;
+/// A helper serving one viewer in one session: its process, and its standard input.
+struct Serving {
+    session: u32,
+    process: HANDLE,
+    input: std::fs::File,
+}
+
+impl Serving {
+    fn ended(&self) -> bool {
+        // SAFETY: looks at a process handle this owns, without waiting.
+        unsafe { WaitForSingleObject(self.process, 0) == WAIT_OBJECT_0 }
+    }
+
+    /// Closes its input, at which it lets go of held keys and ends; ended if it doesn't.
+    fn finish(self) {
+        let Self { process, input, .. } = self;
+        drop(input);
+        // SAFETY: waits for, then ends if need be, the helper this started, and closes its handle.
+        unsafe {
+            if WaitForSingleObject(process, 2000) != WAIT_OBJECT_0 {
+                TerminateProcess(process, 0);
             }
-            if !ended {
-                log(&format!("the console session is now {session}: the helper in {in_session} goes"));
-                // SAFETY: ends and waits for the helper this started, then lets go of its handle.
-                unsafe {
-                    TerminateProcess(process, 0);
-                    WaitForSingleObject(process, 5000);
-                }
-            } else {
-                log(&format!("the helper in session {in_session} ended"));
-            }
-            // SAFETY: the handle is this one's own.
-            unsafe { CloseHandle(process) };
-            running = None;
-        }
-        if session == NO_SESSION {
-            std::thread::sleep(LOOK);
-            continue;
-        }
-        match start_in(session) {
-            Ok(process) => {
-                log(&format!("a helper started in session {session}"));
-                running = Some((session, process));
-            }
-            Err(error) => {
-                log(&format!("a helper couldn't start in session {session}: {error}"));
-                std::thread::sleep(LOOK * 4);
-            }
+            CloseHandle(process);
         }
     }
 }
 
-/// Starts this program, with no arguments, as the system in `session` on its interactive desktop.
-fn start_in(session: u32) -> Result<HANDLE, String> {
+// SAFETY: a process handle and a pipe, which any thread may use.
+unsafe impl Send for Serving {}
+
+/// Makes sure a helper runs in the console session as it is now: the one in another session, or
+/// one that has ended, goes, and a new one starts.
+fn keep(serving: &mut Option<Serving>, log: &(dyn Fn(&str) + Sync)) {
+    // SAFETY: a plain query.
+    let session = unsafe { WTSGetActiveConsoleSessionId() };
+    if serving.as_ref().is_some_and(|helper| helper.session != session || helper.ended())
+        && let Some(old) = serving.take()
+    {
+        log(&format!("the helper in session {} goes (the console session is {session})", old.session));
+        old.finish();
+    }
+    if serving.is_none() && session != NO_SESSION {
+        match start_in(session) {
+            Ok((process, input)) => {
+                log(&format!("a helper started in session {session}"));
+                *serving = Some(Serving { session, process, input });
+            }
+            Err(error) => log(&format!("a helper couldn't start in session {session}: {error}")),
+        }
+    }
+}
+
+/// Passes one viewer's packets to a helper in the console session, as the system, starting a new
+/// one whenever that session changes (a sign-in that joins another session, a switch of user) or
+/// the helper has ended, until the viewer's stream ends. Whole packets only, so a new helper
+/// starts at a packet's start.
+pub fn relay(mut viewer: crate::listen::Stream, log: &(dyn Fn(&str) + Sync)) {
+    use guesthouse_frames_core::wire::Reassembly;
+    use std::io::{Read, Write};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    log("a viewer came");
+    let serving: Mutex<Option<Serving>> = Mutex::new(None);
+    let over = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // The session is watched apart from the viewer's stream, which may say nothing for long.
+        scope.spawn(|| {
+            while !over.load(Ordering::Relaxed) {
+                keep(&mut serving.lock().unwrap_or_else(std::sync::PoisonError::into_inner), log);
+                std::thread::sleep(LOOK);
+            }
+        });
+        let mut incoming = Reassembly::default();
+        let mut bytes = vec![0u8; 64 * 1024];
+        'viewer: loop {
+            let read = match viewer.read(&mut bytes) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            incoming.feed(&bytes[..read]);
+            loop {
+                match incoming.take() {
+                    Ok(Some(packet)) => {
+                        // A helper that has gone is replaced by the watcher; its packet is lost.
+                        let mut serving = serving.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(helper) = serving.as_mut() {
+                            let _ = helper.input.write_all(&packet.encode());
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        log(&format!("the viewer's stream: {error}"));
+                        break 'viewer;
+                    }
+                }
+            }
+        }
+        over.store(true, Ordering::Relaxed);
+    });
+    if let Some(helper) = serving.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        helper.finish();
+    }
+    log("the viewer went");
+}
+
+/// Starts this program with [`SERVE`] as the system in `session` on its interactive desktop, and
+/// gives its process and the writing end of its standard input.
+fn start_in(session: u32) -> Result<(HANDLE, std::fs::File), String> {
+    use std::os::windows::io::FromRawHandle;
+
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut line: Vec<u16> = format!("\"{}\"", program.display()).encode_utf16().chain([0]).collect();
+    let mut line: Vec<u16> = format!("\"{}\" {SERVE}", program.display()).encode_utf16().chain([0]).collect();
     let mut desktop: Vec<u16> = "winsta0\\default".encode_utf16().chain([0]).collect();
-    // SAFETY: this process's token duplicated as a primary token, moved to `session` (the system
-    // may), a process started with it, and every handle but the process's closed.
+    // SAFETY: a pipe whose reading end alone the child inherits; this process's token duplicated
+    // as a primary token and moved to `session` (the system may); a process started with both;
+    // and every handle closed but the process's and the pipe's writing end, which are returned.
     unsafe {
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 1,
+        };
+        let (mut read, mut write): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
+        if CreatePipe(&mut read, &mut write, &attributes, 0) == 0 {
+            return Err(format!("a pipe: {}", std::io::Error::last_os_error()));
+        }
+        let input = std::fs::File::from_raw_handle(write.cast());
+        SetHandleInformation(write, HANDLE_FLAG_INHERIT, 0);
         let mut own: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own) == 0 {
+            CloseHandle(read);
             return Err(format!("this process's token: {}", std::io::Error::last_os_error()));
         }
         let mut token: HANDLE = std::ptr::null_mut();
@@ -148,6 +233,7 @@ fn start_in(session: u32) -> Result<HANDLE, String> {
         );
         CloseHandle(own);
         if duplicated == 0 {
+            CloseHandle(read);
             return Err(format!("a copy of the token: {}", std::io::Error::last_os_error()));
         }
         let moved =
@@ -155,11 +241,14 @@ fn start_in(session: u32) -> Result<HANDLE, String> {
         if moved == 0 {
             let error = std::io::Error::last_os_error();
             CloseHandle(token);
+            CloseHandle(read);
             return Err(format!("the token's session: {error}"));
         }
         let mut startup: STARTUPINFOW = std::mem::zeroed();
         startup.cb = size_of::<STARTUPINFOW>() as u32;
         startup.lpDesktop = desktop.as_mut_ptr();
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdInput = read;
         let mut information: PROCESS_INFORMATION = std::mem::zeroed();
         let started = CreateProcessAsUserW(
             token,
@@ -167,7 +256,7 @@ fn start_in(session: u32) -> Result<HANDLE, String> {
             line.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
-            0,
+            1,
             CREATE_NO_WINDOW,
             std::ptr::null(),
             std::ptr::null(),
@@ -176,10 +265,11 @@ fn start_in(session: u32) -> Result<HANDLE, String> {
         );
         let error = std::io::Error::last_os_error();
         CloseHandle(token);
+        CloseHandle(read);
         if started == 0 {
             return Err(format!("starting it: {error}"));
         }
         CloseHandle(information.hThread);
-        Ok(information.hProcess)
+        Ok((information.hProcess, input))
     }
 }
