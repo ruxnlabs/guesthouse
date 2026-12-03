@@ -155,7 +155,20 @@ pub struct Translate {
 /// A wheel's notch in Windows' units.
 const NOTCH: i32 = 120;
 
+/// The keys of the viewer's own shortcut, Ctrl+Alt+Enter (fullscreen), as the guest's key codes.
+const CTRLS: [u32; 2] = [29, 97];
+const ALTS: [u32; 2] = [56, 100];
+const ENTERS: [u32; 2] = [28, 96];
+
 impl Translate {
+    /// Whether `raw` is Enter pressed with a Ctrl and an Alt held: the viewer's fullscreen key,
+    /// which the guest never gets (its release then goes nowhere, as its press was never held).
+    /// The held keys are the ones the guest got, so the Ctrl Windows makes up for AltGr isn't one.
+    pub fn is_fullscreen_key(&self, raw: Raw) -> bool {
+        let held = |codes: [u32; 2]| codes.iter().any(|code| self.held_keys.contains(code));
+        matches!(raw, Raw::Key { code, down: true } if ENTERS.contains(&code)) && held(CTRLS) && held(ALTS)
+    }
+
     pub fn take(&mut self, raw: Raw, place: Option<Place>) -> Vec<Input> {
         match raw {
             Raw::At(x, y) => place
@@ -242,6 +255,19 @@ mod tests {
             translate.take(Raw::Wheel { axis: AXIS_HORIZONTAL, delta: 240 }, None),
             vec![Input::Scroll { axis: AXIS_HORIZONTAL, steps: 2 }]
         );
+    }
+
+    #[test]
+    fn ctrl_alt_enter_is_the_viewers_and_its_release_goes_nowhere() {
+        let mut translate = Translate::default();
+        let enter = Raw::Key { code: 28, down: true };
+        assert!(!translate.is_fullscreen_key(enter));
+        translate.take(Raw::Key { code: 29, down: true }, None);
+        assert!(!translate.is_fullscreen_key(enter), "Ctrl alone");
+        translate.take(Raw::Key { code: 100, down: true }, None);
+        assert!(translate.is_fullscreen_key(enter));
+        assert!(!translate.is_fullscreen_key(Raw::Key { code: 28, down: false }));
+        assert!(translate.take(Raw::Key { code: 28, down: false }, None).is_empty(), "never held");
     }
 
     #[test]

@@ -37,7 +37,8 @@ const CLOSE: &str = "\u{E8BB}";
 const fn colour(red: u8, green: u8, blue: u8, alpha: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: red as f32 / 255.0, g: green as f32 / 255.0, b: blue as f32 / 255.0, a: alpha }
 }
-const PILL: D2D1_COLOR_F = colour(10, 11, 14, 0.94);
+// Nearly opaque: at the Linux bar's 0.94 a guest's own window buttons showed through.
+const PILL: D2D1_COLOR_F = colour(10, 11, 14, 0.98);
 const OUTLINE: D2D1_COLOR_F = colour(255, 255, 255, 0.1);
 const TEXT: D2D1_COLOR_F = colour(244, 245, 247, 1.0);
 const HINT: D2D1_COLOR_F = colour(255, 255, 255, 0.08);

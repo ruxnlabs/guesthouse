@@ -23,12 +23,14 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     DXGI_FRAME_STATISTICS, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
-    IDXGIFactory2, IDXGISwapChain1,
+    IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{Interface, Result, s};
 
+use crate::bar::Layout;
 use crate::d3d::Device;
+use crate::pill::{Content, Painter};
 use crate::window_input::Place;
 
 /// One triangle that covers the viewport, and the buffer's colour with alpha made opaque: a guest's
@@ -68,6 +70,8 @@ pub struct Draw {
     point: ID3D11SamplerState,
     fence: ID3D11Fence,
     signalled: u64,
+    /// The bar, drawn over the picture in the same back buffer.
+    painter: Painter,
     /// Set when the fence passes the value last asked of [`Draw::wake_at`].
     pub passed: HANDLE,
 }
@@ -101,6 +105,7 @@ impl Draw {
             device5.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut fence)?;
             let fence = fence.expect("made");
             let passed = CreateEventW(None, false, false, None)?;
+            let painter = Painter::new(&device.device)?;
             let mut draw = Self {
                 linear: sampler(&device5, true)?,
                 point: sampler(&device5, false)?,
@@ -113,6 +118,7 @@ impl Draw {
                 pixel: pixel.expect("made"),
                 fence,
                 signalled: 0,
+                painter,
                 passed,
             };
             draw.fit()?;
@@ -158,6 +164,7 @@ impl Draw {
         // SAFETY: the old view of the back buffer goes before the buffers are resized.
         unsafe {
             self.target = None;
+            self.painter.let_go();
             self.swap_chain.ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
             let description = self.swap_chain.GetDesc1()?;
             self.size = (description.Width, description.Height);
@@ -169,9 +176,14 @@ impl Draw {
         Ok(())
     }
 
-    /// Draws `picture`, or black for `None`, and shows it. Returns the fence value that passes once
-    /// the GPU has finished reading the picture.
-    pub fn show(&mut self, picture: Option<&Picture>) -> Result<u64> {
+    /// Where the bar's parts are in a window `width` wide at `scale`, for the machine `name`.
+    pub fn bar_layout(&mut self, width: f32, scale: f32, name: &str) -> Result<Layout> {
+        self.painter.layout(width, scale, name)
+    }
+
+    /// Draws `picture`, or black for `None`, and the bar over it when it shows, and shows them.
+    /// Returns the fence value that passes once the GPU has finished reading the picture.
+    pub fn show(&mut self, picture: Option<&Picture>, bar: Option<(&Layout, &Content)>) -> Result<u64> {
         let Some(target) = self.target.clone() else { return Ok(self.signalled) };
         // SAFETY: draws with resources this owns into the swap chain's back buffer, then unbinds
         // the picture so the guest's buffer isn't left bound.
@@ -191,6 +203,11 @@ impl Draw {
                 context.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
                 context.Draw(3, 0);
                 context.PSSetShaderResources(0, Some(&[None]));
+            }
+            if let Some((layout, content)) = bar {
+                // Buffer 0 of a flip-model swap chain is always the one being drawn.
+                let back: IDXGISurface = self.swap_chain.GetBuffer(0)?;
+                self.painter.draw(&back, layout, content)?;
             }
             self.signalled += 1;
             context.Signal(&self.fence, self.signalled)?;

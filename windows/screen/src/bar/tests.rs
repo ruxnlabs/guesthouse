@@ -74,3 +74,16 @@ fn edges_and_corners() {
     assert_eq!(edge(1599, 890, 1600, 900), Some(Edge::BottomRight));
     assert_eq!(edge(500, 500, 1600, 900), None);
 }
+
+#[test]
+fn the_setting_is_kept_per_machine_and_hidden_until_kept() {
+    let folder = std::env::temp_dir().join(format!("guesthouse-bar-{}", std::process::id()));
+    assert!(!read_kept(&folder, "win 11"));
+    write_kept(&folder, "win 11", true).unwrap();
+    assert!(read_kept(&folder, "win 11"));
+    assert!(!read_kept(&folder, "gpudesk"));
+    assert!(folder.join("viewer-win_11.bar").exists());
+    write_kept(&folder, "win 11", false).unwrap();
+    assert!(!read_kept(&folder, "win 11"));
+    let _ = std::fs::remove_dir_all(&folder);
+}

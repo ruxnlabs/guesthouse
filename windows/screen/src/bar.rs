@@ -5,6 +5,7 @@
 //! it always shows; otherwise it comes when the pointer rests at the top edge and goes when the
 //! pointer moves below it or leaves the window. In fullscreen it comes at once at the very top.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// How near the window's top the pointer rests to call the bar, and for how long.
@@ -235,12 +236,36 @@ impl Bar {
         }
     }
 
+    /// Shown now until the pointer moves below it or leaves (the setting just turned off under the
+    /// pointer).
+    pub fn summon(&mut self) {
+        self.summoned = true;
+    }
+
     /// The bar goes now (a click on the picture, fullscreen changing).
     pub fn dismiss(&mut self) {
         self.summoned = false;
         self.resting_since = None;
         self.left_at = None;
     }
+}
+
+/// The machine's setting, kept in `folder` (the viewer's, `%LOCALAPPDATA%\Guesthouse`) as
+/// `viewer-NAME.bar`, which says `kept` or `hidden`. Hidden until the person keeps it.
+pub fn read_kept(folder: &Path, name: &str) -> bool {
+    std::fs::read_to_string(folder.join(setting_file(name))).is_ok_and(|said| said.trim() == "kept")
+}
+
+pub fn write_kept(folder: &Path, name: &str, kept: bool) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    std::fs::write(folder.join(setting_file(name)), if kept { "kept
+" } else { "hidden
+" })
+}
+
+fn setting_file(name: &str) -> String {
+    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    format!("viewer-{safe}.bar")
 }
 
 #[cfg(test)]

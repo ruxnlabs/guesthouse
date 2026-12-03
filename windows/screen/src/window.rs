@@ -1,6 +1,11 @@
 //! The viewer's window: its shared state with the frame loop ([`TOLD`]), its making, its procedure
 //! (input to the guest, the cursor, the size settling) and its message pump. The frame loop that
-//! draws into it is [`crate::viewer`].
+//! draws into it is [`crate::viewer`]. It draws no frame of its own ([`frame`]): the guest's picture
+//! is the whole window, and the bar over its top edge ([`bar_input`], [`crate::bar`]) has the
+//! window's buttons.
+
+mod bar_input;
+mod frame;
 
 use std::cell::{Cell, RefCell};
 
@@ -8,18 +13,21 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRect, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DispatchMessageW, GetClientRect, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage,
     RegisterClassExW, SIZE_MAXIMIZED, SIZE_MINIMIZED, TranslateMessage, WINDOW_EX_STYLE, WM_DESTROY,
     WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_PAINT, WM_QUIT, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, HCURSOR, HTCLIENT, SetCursor, SetForegroundWindow, WM_KILLFOCUS, WM_SETCURSOR,
+    GetCursorPos, HCURSOR, HTCLIENT, SetCursor, SetForegroundWindow, WM_KILLFOCUS, WM_SETCURSOR, WM_SETFOCUS,
     WM_XBUTTONDOWN, WM_XBUTTONUP, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::bar::{Bar, Hit, Layout, Situation};
 use crate::window_input::{Raw, raw_from_message};
+
+pub(crate) use frame::{is_fullscreen, is_maximized, scale, toggle_fullscreen};
 
 /// What the window's procedure tells the loop.
 #[derive(Default)]
@@ -38,6 +46,46 @@ pub(crate) struct Told {
     /// before the guest has sent one.
     pub(crate) cursor: Cell<Option<HCURSOR>>,
     pub(crate) cursor_hidden: Cell<bool>,
+    /// The bar: when it shows, and where its parts are (the loop lays it out for the window).
+    pub(crate) bar: RefCell<Bar>,
+    pub(crate) layout: RefCell<Layout>,
+    /// The machine's setting: the bar is kept shown.
+    pub(crate) kept: Cell<bool>,
+    pub(crate) has_picture: Cell<bool>,
+    pub(crate) menu_open: Cell<bool>,
+    /// The bar's part under the pointer.
+    pub(crate) hover: Cell<Option<Hit>>,
+    /// The window has the keyboard.
+    pub(crate) focused: Cell<bool>,
+    /// The bar looks different now: shown, hidden, hovered, or its setting changed.
+    pub(crate) bar_changed: Cell<bool>,
+    /// The person changed the setting, for the loop to save.
+    pub(crate) kept_changed: Cell<bool>,
+    /// The pointer is on the shown bar, so it's the arrow and the guest doesn't get it.
+    on_bar: Cell<bool>,
+    /// The bar's button pressed and not yet let go of.
+    pressed: Cell<Option<Hit>>,
+    /// Which leaves Windows was asked to tell: bit 1 the client area's, bit 2 the edges'.
+    tracking: Cell<u8>,
+    /// When the bar's empty part was last pressed, for a double press to maximize.
+    last_drag_press: Cell<Option<std::time::Instant>>,
+    /// The window's style and place before fullscreen, while it's fullscreen.
+    fullscreen: Cell<Option<frame::Restore>>,
+}
+
+impl Told {
+    pub(crate) fn situation(&self) -> Situation {
+        Situation {
+            kept: self.kept.get(),
+            fullscreen: self.fullscreen.get().is_some(),
+            has_picture: self.has_picture.get(),
+            menu_open: self.menu_open.get(),
+        }
+    }
+
+    pub(crate) fn bar_shown(&self) -> bool {
+        self.bar.borrow().shown(self.situation())
+    }
 }
 
 thread_local! {
@@ -61,10 +109,11 @@ pub(crate) fn show_cursor(window: HWND) {
 }
 
 pub(crate) fn set_window_cursor() {
-    let (cursor, hidden) = TOLD.with(|told| (told.cursor.get(), told.cursor_hidden.get()));
+    let (cursor, hidden, on_bar) = TOLD.with(|told| (told.cursor.get(), told.cursor_hidden.get(), told.on_bar.get()));
     // SAFETY: a cursor this thread made, or the system's arrow.
     unsafe {
         match cursor {
+            _ if on_bar => SetCursor(LoadCursorW(None, IDC_ARROW).ok()),
             Some(_) if hidden => SetCursor(None),
             Some(cursor) => SetCursor(Some(cursor)),
             None => SetCursor(LoadCursorW(None, IDC_ARROW).ok()),
@@ -113,8 +162,7 @@ pub(crate) fn make_window(title: &str, width: u32, height: u32) -> windows::core
             ..Default::default()
         };
         RegisterClassExW(&description);
-        let mut outer = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
-        AdjustWindowRect(&mut outer, WS_OVERLAPPEDWINDOW, false)?;
+        // The client is the whole window (no frame), so the window is the size asked.
         let title = HSTRING::from(title);
         let window = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -123,13 +171,14 @@ pub(crate) fn make_window(title: &str, width: u32, height: u32) -> windows::core
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            outer.right - outer.left,
-            outer.bottom - outer.top,
+            width as i32,
+            height as i32,
             None,
             None,
             Some(instance.into()),
             None,
         )?;
+        frame::prepare(window);
         // Started by the service, it comes to the front only as the app allowed when asked.
         let _ = SetForegroundWindow(window);
         Ok(window)
@@ -144,11 +193,18 @@ fn icon(
     use windows::Win32::UI::WindowsAndMessaging::{HICON, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW};
     let flags = if size == 0 { LR_DEFAULTSIZE | LR_SHARED } else { LR_SHARED };
     // SAFETY: loads an icon resource of this module by its number.
-    unsafe { LoadImageW(Some(instance), PCWSTR(1 as *const u16), IMAGE_ICON, size, size, flags) }
+    unsafe { LoadImageW(Some(instance), PCWSTR(std::ptr::without_provenance(1)), IMAGE_ICON, size, size, flags) }
         .map_or(HICON::default(), |image| HICON(image.0))
 }
 
 pub(crate) extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if let Some(result) = frame::handle(window, message, wparam, lparam) {
+        return result;
+    }
+    // The pointer on the bar is the bar's, not the guest's.
+    if let Some(result) = bar_input::handle(window, message, lparam) {
+        return result;
+    }
     if let Some(raw) = raw_from_message(window, message, wparam, lparam) {
         TOLD.with(|told| told.input.borrow_mut().push(raw));
     }
@@ -163,7 +219,14 @@ pub(crate) extern "system" fn procedure(window: HWND, message: u32, wparam: WPAR
             set_window_cursor();
             LRESULT(1)
         }
-        WM_KILLFOCUS => LRESULT(0),
+        WM_KILLFOCUS | WM_SETFOCUS => {
+            // The bar's hint says where the keys go.
+            TOLD.with(|told| {
+                told.focused.set(message == WM_SETFOCUS);
+                told.bar_changed.set(true);
+            });
+            LRESULT(0)
+        }
         WM_SIZE => {
             if wparam.0 as u32 != SIZE_MINIMIZED {
                 TOLD.with(|told| {

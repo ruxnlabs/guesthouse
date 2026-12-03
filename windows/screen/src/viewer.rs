@@ -13,6 +13,7 @@ use guesthouse_frames_core::{Format, Frame};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjects, QS_ALLINPUT};
 
+use crate::bar;
 use crate::cursor::Cursor;
 use crate::d3d::Device;
 use crate::display;
@@ -20,7 +21,10 @@ use crate::draw::{Draw, Picture};
 use crate::guest_slots::GuestSlots;
 use crate::link::Link;
 use crate::measure::Measure;
-use crate::window::{TOLD, client_size, make_window, pump, show_cursor};
+use crate::pill::Content;
+use crate::window::{
+    TOLD, client_size, is_fullscreen, is_maximized, make_window, pump, scale, show_cursor, toggle_fullscreen,
+};
 use crate::window_input::Translate;
 
 
@@ -62,6 +66,11 @@ pub fn run(
     report(&format!("drawing on {}", device.adapter));
     let window = make_window(title, width, height).map_err(|error| format!("the window: {error}"))?;
     let mut draw = Draw::new(&device, window).map_err(|error| format!("the swap chain: {error}"))?;
+    // The bar over the picture: this machine's setting, and the window width and scale it's laid
+    // out for.
+    let settings = std::env::var_os("LOCALAPPDATA").map(|base| std::path::PathBuf::from(base).join("Guesthouse"));
+    TOLD.with(|told| told.kept.set(settings.as_deref().is_some_and(|folder| bar::read_kept(folder, title))));
+    let mut laid_out = (0u32, 0.0f32);
     let Connection { screen: mut link, mut helper } = connection;
     // A Windows guest's session helper: the keyboard, the pointer and the window's size go there,
     // as only the user's session can use them. It's there from the start: a Windows guest's driver
@@ -97,13 +106,18 @@ pub fn run(
     send(&mut view, &mut link, &mut helper, report)?;
     loop {
         // SAFETY: waits on two events this owns and the thread's messages.
-        let timeout = if key_wait {
+        let mut timeout = if key_wait {
             1
         } else {
             measure.as_ref().map_or(u32::MAX, |measure| {
                 measure.wait(Instant::now()).as_millis().min(u128::from(u32::MAX - 1)) as u32
             })
         };
+        // The bar's timers: the pointer resting at the top edge, or gone off the window.
+        if let Some(at) = TOLD.with(|told| told.bar.borrow().next_tick()) {
+            let until = at.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000);
+            timeout = timeout.min(until.min(u128::from(u32::MAX - 1)) as u32);
+        }
         unsafe {
             MsgWaitForMultipleObjects(Some(&[link.arrived(), draw.passed]), false, timeout, QS_ALLINPUT)
         };
@@ -114,6 +128,33 @@ pub fn run(
         if TOLD.with(|told| told.resized.take()) {
             draw.fit().map_err(|error| format!("resizing the swap chain: {error}"))?;
             redraw = true;
+        }
+        let (client_width, _) = client_size(window);
+        let window_scale = scale(window);
+        if (client_width, window_scale) != laid_out {
+            let layout = draw
+                .bar_layout(client_width as f32, window_scale, title)
+                .map_err(|error| format!("the bar: {error}"))?;
+            if laid_out.0 == 0 {
+                let pill = layout.pill;
+                report(&format!("the bar: {}..{} x {}..{}", pill.left, pill.right, pill.top, pill.bottom));
+            }
+            TOLD.with(|told| *told.layout.borrow_mut() = layout);
+            laid_out = (client_width, window_scale);
+            redraw = true;
+        }
+        TOLD.with(|told| {
+            let situation = told.situation();
+            if told.bar.borrow_mut().tick(situation, Instant::now()) {
+                told.bar_changed.set(true);
+            }
+        });
+        redraw |= TOLD.with(|told| told.bar_changed.take());
+        if TOLD.with(|told| told.kept_changed.take())
+            && let Some(folder) = &settings
+            && let Err(error) = bar::write_kept(folder, title, TOLD.with(|told| told.kept.get()))
+        {
+            report(&format!("saving the bar's setting: {error}"));
         }
         if TOLD.with(|told| told.settled.take() && !told.sizing.get()) {
             // The window's size, and its monitor's refresh: it may have moved to another monitor.
@@ -184,6 +225,11 @@ pub fn run(
                 measure.frame_arrived(Instant::now());
             }
         }
+        // Until the guest's picture comes, the bar shows and says so.
+        let has_picture = current.is_some();
+        if TOLD.with(|told| told.has_picture.replace(has_picture)) != has_picture {
+            redraw = true;
+        }
         redraw |= std::mem::take(&mut key_wait);
         if redraw {
             let made_here = |frame: &Frame| {
@@ -202,7 +248,16 @@ pub fn run(
                 if let Some(picture) = picture {
                     picture_size = Some((picture.width, picture.height));
                 }
-                draw.show(picture).map_err(|error| drawing_failed(&draw, error))?;
+                let shown = TOLD.with(|told| told.bar_shown().then(|| told.layout.borrow().clone()));
+                let content = Content {
+                    name: title,
+                    hint: hint(),
+                    hover: TOLD.with(|told| told.hover.get()),
+                    fullscreen: is_fullscreen(),
+                    maximized: is_maximized(window),
+                };
+                let bar = shown.as_ref().map(|layout| (layout, &content));
+                draw.show(picture, bar).map_err(|error| drawing_failed(&draw, error))?;
                 if let (Some(measure), Some(arrived), Some(count)) =
                     (&mut measure, arrived, draw.present_count())
                 {
@@ -240,6 +295,10 @@ pub fn run(
         }
         let place = picture_size.map(|size| draw.place(size));
         for raw in TOLD.with(|told| told.input.take()) {
+            if translate.is_fullscreen_key(raw) {
+                toggle_fullscreen(window);
+                continue;
+            }
             for input in translate.take(raw, place) {
                 view.input(input);
             }
@@ -274,6 +333,15 @@ fn send(
         *helper = None;
     }
     Ok(())
+}
+
+/// What the bar's hint says: where the keys go.
+fn hint() -> &'static str {
+    TOLD.with(|told| match (told.has_picture.get(), told.focused.get()) {
+        (false, _) => "Waiting for the screen",
+        (true, true) => "Keys go to the guest until you switch away",
+        (true, false) => "Click the screen to send it keys",
+    })
 }
 
 fn qpc_frequency() -> i64 {
