@@ -23,9 +23,8 @@ const HELPER_PATIENCE: Duration = Duration::from_millis(500);
 /// starts, and a socket handed over closes if every copy has gone before then.
 const KEPT: Duration = Duration::from_secs(30);
 
-/// Shows the running machine HCS knows by `id` in a viewer of its own, titled `name`; a Linux
-/// guest's viewer has the user's whole token ([`session::start_viewer`]).
-pub fn open(id: &str, name: &str, linux: bool) -> Result<(), String> {
+/// Shows the running machine HCS knows by `id` in a viewer of its own, titled `name`.
+pub fn open(id: &str, name: &str) -> Result<(), String> {
     let machine = ComputeSystem::open(id).ok_or_else(|| format!("{name} isn't running."))?;
     let properties =
         machine.properties().map_err(|error| format!("{name}'s runtime ID can't be read: {error}"))?;
@@ -42,7 +41,7 @@ pub fn open(id: &str, name: &str, linux: bool) -> Result<(), String> {
         .ok_or_else(|| format!("Guesthouse's viewer ({VIEWER}) isn't beside the service."))?;
     let name_owned = name.to_owned();
     let given = (screen.clone(), helper.clone());
-    session::start_viewer(&program, &[], linux, move |pid| {
+    session::start_viewer(&program, &[], move |pid| {
         let shared = |stream: &HvStream| {
             stream.share_with(pid).map_err(|error| format!("handing a socket over: {error}"))
         };

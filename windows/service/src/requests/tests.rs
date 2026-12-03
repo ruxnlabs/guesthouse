@@ -190,7 +190,7 @@ impl Work for Pretend {
         self.ended.lock().unwrap().push(id.to_owned());
     }
 
-    fn open_viewer(&self, id: &str, _name: &str, _linux: bool) -> Result<(), String> {
+    fn open_viewer(&self, id: &str, _name: &str) -> Result<(), String> {
         self.viewers.lock().unwrap().push(id.to_owned());
         Ok(())
     }

@@ -40,9 +40,7 @@ fn main() -> std::process::ExitCode {
     };
     // SAFETY: sets this process's own DPI handling before any window is made.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    // A Linux guest's buffers arrive in the registered process, put there by the VM's worker; a
-    // Windows guest needs none.
-    report(&format!("the VM's worker let in: {:?}", vail::allow_worker(handoff.vm)));
+    // A Linux guest's buffers arrive in the registered process; a Windows guest needs none.
     report(&format!(
         "register: {:?}",
         vail::register(handoff.vm).map_err(|status| format!("{status:#010x}"))

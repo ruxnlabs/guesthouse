@@ -106,8 +106,7 @@ pub trait Work: Send + Sync + 'static {
     /// How many bytes are free on the drive `folder` is on.
     fn free_space(&self, folder: &Path) -> Result<u64, String>;
     /// Shows the running machine HCS knows by `id` in Guesthouse's own viewer, in the user's session.
-    /// A Linux guest's viewer needs more of the user's rights than a Windows guest's.
-    fn open_viewer(&self, _id: &str, name: &str, _linux: bool) -> Result<(), String> {
+    fn open_viewer(&self, _id: &str, name: &str) -> Result<(), String> {
         Err(format!("{name}'s screen can't be shown here."))
     }
     /// Writes a line to the service's own log, for what no window may be watching.
@@ -771,8 +770,7 @@ impl<W: Work> Service<W> {
         if self.machines.lock()[&name].stop.is_none() {
             return Answer::Refused { reason: format!("{name} isn't running.") };
         }
-        let linux = Record::load(&self.machines.store.disk(&name)).unwrap_or_default().guest == Guest::Linux;
-        match self.work.open_viewer(&vm_id(&name), &name, linux) {
+        match self.work.open_viewer(&vm_id(&name), &name) {
             Ok(()) => Answer::Ok,
             Err(reason) => Answer::Refused { reason },
         }

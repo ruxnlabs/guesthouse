@@ -111,11 +111,8 @@ fn session_user() -> Result<(u32, Owned), String> {
 }
 
 /// The user's token for the viewer: S4U, the VM group and the session's logon SID added, cut down,
-/// medium integrity, in `session`; or not cut down when `full`, for a Linux guest's viewer: the host
-/// refuses to share a Linux guest's buffers into a cut-down process (registered, yet every share
-/// "failed": -22, c0000001 in the guest), and shares into the user's full token (measured
-/// 2026-12-03; `notes/linux-desktop-windows-host/` in the lab). Which right it wants isn't known.
-fn viewer_token(user_token: HANDLE, session: u32, full: bool) -> Result<Owned, String> {
+/// medium integrity, in `session`.
+fn viewer_token(user_token: HANDLE, session: u32) -> Result<Owned, String> {
     // SAFETY: Windows calls in order, each checked; buffers live past the calls that use them.
     unsafe {
         let user = token_bytes(user_token, TokenUser)?;
@@ -213,15 +210,10 @@ fn viewer_token(user_token: HANDLE, session: u32, full: bool) -> Result<Owned, S
             Ok(Owned(token))
         })();
         let _ = LsaDeregisterLogonProcess(lsa);
-        let whole = result?;
-        if full {
-            SetTokenInformation(whole.0, TokenSessionId, (&raw const session).cast(), size_of::<u32>() as u32)
-                .map_err(|error| format!("the viewer's session: {error}"))?;
-            return Ok(whole);
-        }
+        let full = result?;
 
         let mut cut = HANDLE::default();
-        CreateRestrictedToken(whole.0, LUA_TOKEN, None, None, None, &mut cut)
+        CreateRestrictedToken(full.0, LUA_TOKEN, None, None, None, &mut cut)
             .map_err(|error| format!("cutting the viewer's token down: {error}"))?;
         let cut = Owned(cut);
         let medium = Sid::parse("S-1-16-8192")?;
@@ -241,17 +233,15 @@ fn viewer_token(user_token: HANDLE, session: u32, full: bool) -> Result<Owned, S
     }
 }
 
-/// Starts `program` with `arguments` in the user's session as the viewer (with the user's whole
-/// token when `full`, see [`viewer_token`]), and writes what `input(process ID)` makes to its
-/// standard input before it runs. Returns its process ID.
+/// Starts `program` with `arguments` in the user's session as the viewer, and writes what
+/// `input(process ID)` makes to its standard input before it runs. Returns its process ID.
 pub fn start_viewer(
     program: &Path,
     arguments: &[&str],
-    full: bool,
     input: impl FnOnce(u32) -> Result<Vec<u8>, String>,
 ) -> Result<u32, String> {
     let (session, user_token) = session_user()?;
-    let token = viewer_token(user_token.0, session, full)?;
+    let token = viewer_token(user_token.0, session)?;
     // SAFETY: a pipe whose read end only the child inherits; the child started suspended, given its
     // input, then let run, or ended if that fails; every handle closed.
     unsafe {
