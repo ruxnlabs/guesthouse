@@ -11904,3 +11904,76 @@ index 4e3ec98..a2a7d7f 100644
 -- 
 2.56.1
 
+From 2d4f66adea01077222df9e0cb18489508e2626fe Mon Sep 17 00:00:00 2001
+From: s3k000 <144541403+s3k000@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 10:04:14 +0100
+Subject: [PATCH] hw/misc/nvfwd: NVENC on the 30 series
+
+NVENC on an RTX 3080 Ti asks four things a 50 series card doesn't, and
+without any one of them it won't open a session.
+
+NV0080_CTRL_CMD_NVENC_GET_CAPS is the form with a pointer to the caps
+table. The driver takes it through the same deprecated converter as the
+four controls already hand added, so it gets a row of its own beside
+them. NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS is public, three NvU32
+out, and goes at its 12 bytes only.
+
+The other two have no public layout. 0x20808165 is asked at 1 byte,
+where the 50 series asks 0x20808163 at 4, and goes at that size only.
+0x2080a028 is 2192 bytes, so it is owned like the CUDA runtime's: the
+device sends its own copy of the one question the library asks, four
+words, and nothing else of the guest's.
+---
+ hw/misc/nvfwd/nv_tables_extra.h |  1 +
+ hw/misc/nvfwd/rmargs.c          | 13 +++++++++----
+ 2 files changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/hw/misc/nvfwd/nv_tables_extra.h b/hw/misc/nvfwd/nv_tables_extra.h
+index c703dfb..3889410 100644
+--- a/hw/misc/nvfwd/nv_tables_extra.h
++++ b/hw/misc/nvfwd/nv_tables_extra.h
+@@ -25,3 +25,4 @@
+ { 0x00000101, 8, 0, 4, 1 }, /* NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION.pDriverVersionBuffer (deprecated, hand added) */
+ { 0x00000101, 16, 0, 4, 1 }, /* NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION.pVersionBuffer (deprecated, hand added) */
+ { 0x00000101, 24, 0, 4, 1 }, /* NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION.pTitleBuffer (deprecated, hand added) */
++{ 0x00801b01, 8, 0, 4, 1 }, /* NV0080_CTRL_CMD_NVENC_GET_CAPS.capsTbl (deprecated, hand added) */
+diff --git a/hw/misc/nvfwd/rmargs.c b/hw/misc/nvfwd/rmargs.c
+index 8d58ae6..8536363 100644
+--- a/hw/misc/nvfwd/rmargs.c
++++ b/hw/misc/nvfwd/rmargs.c
+@@ -45,16 +45,20 @@ static const struct control_size pinned_controls[] = {
+     { 0x20802209, 4 },   /* NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO, which is public: one NvU32 out */
+     { 0x20809001, 8 },   /* the CUDA runtime's, see owned_requests */
+     { 0x2080a026, 532 }, /* likewise */
++    { 0x20808165, 1 },    /* NVENC on the 30 series asks this one where the 50 series asks 0x20808163 */
++    { 0x2080016d, 12 },   /* NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_STATS, which is public: three NvU32 out */
++    { 0x2080a028, 2192 }, /* NVENC on the 30 series, see owned_requests */
+ };
+ 
+ /*
+- * Controls with no public layout that the CUDA runtime won't start without. The host never reads the
+- * guest's bytes for them: the guest has to ask the one question NVIDIA's own library was seen to ask,
+- * and the device sends that question, written by the device, in its place. Bytes not named here are
++ * Controls with no public layout that the CUDA runtime or NVENC won't start without. The host never
++ * reads the guest's bytes for them: the guest has to ask the one question NVIDIA's own library was seen
++ * to ask, and the device sends that question, written by the device, in its place. Bytes not named here are
+  * zero on the way to the host, whatever the guest put there: a call that differs only outside the named
+  * fields is answered, as the host is asked the same thing either way. That is by design, not a hole: no
+  * byte of the guest's parameters ever reaches the host's driver for these. Seen from libcuda 620.73.04
+- * on an RTX 5090.
++ * on an RTX 5090. NVENC on the 30 series asks 0x2080a028 as it opens a session, the same at every size
++ * and codec tried: seen from driver 620.70.06 on an RTX 3080 Ti.
+  */
+ #define OWNED_FIELDS_MAX 4
+ struct owned_request {
+@@ -64,6 +68,7 @@ struct owned_request {
+ static const struct owned_request owned_requests[] = {
+     { 0x20809001, 8, 0, { { 0, 0 } } },
+     { 0x2080a026, 532, 4, { { 0, 0x400 }, { 16, 2 }, { 20, 1 }, { 36, 0x10 } } },
++    { 0x2080a028, 2192, 4, { { 0, 1 }, { 8, 1 }, { 12, 0x100000 }, { 524, 0x100000 } } },
+ };
+ 
+ struct class_size {
+-- 
+2.56.1
+

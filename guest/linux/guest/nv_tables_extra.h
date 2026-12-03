@@ -25,3 +25,4 @@
 { 0x00000101, 8, 0, 4, 1 }, /* NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION.pDriverVersionBuffer (deprecated, hand added) */
 { 0x00000101, 16, 0, 4, 1 }, /* NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION.pVersionBuffer (deprecated, hand added) */
 { 0x00000101, 24, 0, 4, 1 }, /* NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION.pTitleBuffer (deprecated, hand added) */
+{ 0x00801b01, 8, 0, 4, 1 }, /* NV0080_CTRL_CMD_NVENC_GET_CAPS.capsTbl (deprecated, hand added) */
