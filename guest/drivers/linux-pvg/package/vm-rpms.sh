@@ -98,7 +98,7 @@ kosm_ours=$(own_libraries "$q/opt/kosm-mesa/lib")
 g=$work/desktop
 mkdir -p "$g/usr/lib/systemd/system" "$g/usr/libexec/guesthouse" "$g/etc/guesthouse" "$g/etc/pam.d"
 cp "$t/desktop/guesthouse-desktop@.service" "$g/usr/lib/systemd/system/"
-for f in desktop-prepare weston-session first-start clipboard; do
+for f in desktop-prepare weston-session first-start clipboard fex-ordering; do
 	cp "$t/desktop/$f" "$g/usr/libexec/guesthouse/"
 	chmod 755 "$g/usr/libexec/guesthouse/$f"
 done
@@ -108,6 +108,11 @@ mkdir -p "$g/usr/lib/udev/rules.d" "$g/usr/lib/systemd/user/graphical-session.ta
 cp "$t/desktop/72-guesthouse-clipboard.rules" "$g/usr/lib/udev/rules.d/"
 cp "$t/desktop/guesthouse-clipboard.service" "$g/usr/lib/systemd/user/"
 ln -s ../guesthouse-clipboard.service "$g/usr/lib/systemd/user/graphical-session.target.wants/"
+# FEX's ordering as the Mac's processors run, set before anyone signs in, whichever desktop: on
+# at every boot without asking, as the clipboard's helper is.
+mkdir -p "$g/usr/lib/systemd/system/multi-user.target.wants"
+cp "$t/desktop/guesthouse-fex-ordering.service" "$g/usr/lib/systemd/system/"
+ln -s ../guesthouse-fex-ordering.service "$g/usr/lib/systemd/system/multi-user.target.wants/"
 cp "$t/desktop/weston.ini" "$g/etc/guesthouse/weston.ini"
 cp "$(script "$t/desktop" pam)" "$g/etc/pam.d/guesthouse-desktop"
 copyright "$g" guesthouse-desktop

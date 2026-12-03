@@ -1,0 +1,15 @@
+# Guesthouse: FEX's own x86 ordering off exactly when the Mac runs this
+# machine's processors in x86's (fw_cfg opt/com.ruxn.guesthouse/tso), for
+# every session: before anyone signs in, so systemd's user manager reads it.
+# Wanted by multi-user.target through the link the package ships beside it, so
+# it runs whether or not anyone enabled it: no [Install], and systemctl calls it
+# static.
+[Unit]
+Description=Guesthouse: FEX's x86 ordering as the Mac's processors run
+Before=systemd-user-sessions.service display-manager.service
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/guesthouse/fex-ordering

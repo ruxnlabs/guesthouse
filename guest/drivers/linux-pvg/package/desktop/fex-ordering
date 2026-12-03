@@ -1,0 +1,30 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# At every boot, before anyone signs in, as root: whether the Mac runs this
+# machine's processors in x86's memory ordering (the Mac app's machine.json
+# key "tso", QEMU's -accel hvf,tso=on, told by fw_cfg as
+# opt/com.ruxn.guesthouse/tso = 1), and FEX told for every session through
+# systemd's user manager: its own ordering for x86 programs off when they do,
+# on when they do not. The file is under /run, so it is made anew at every
+# boot: a disk started by a host that does not say 1 (another Mac, an app of
+# before, a QEMU without the option) has FEX's ordering on, also against a
+# TSOEnabled of 0 that someone wrote into a FEX config by hand.
+set -u
+say() { echo "guesthouse-tso: $*"; }
+dir=/run/environment.d
+file=$dir/60-guesthouse-tso.conf
+modprobe qemu_fw_cfg 2>/dev/null
+fw=/sys/firmware/qemu_fw_cfg/by_name/opt/com.ruxn.guesthouse/tso/raw
+said=
+[ -r "$fw" ] && said=$(tr -d ' \n' < "$fw")
+case $said in
+1) value=0 why="the host runs the processors in x86's ordering" ;;
+'') value=1 why="the host says nothing of x86's ordering" ;;
+*) value=1 why="the host's \"$said\" is not 1" ;;
+esac
+mkdir -p "$dir"
+printf '# Guesthouse (fex-ordering, at boot): %s.\nFEX_TSOENABLED=%s\n' "$why" "$value" > "$file.new" &&
+	chmod 644 "$file.new" && mv -f "$file.new" "$file" || { say "cannot write $file"; exit 0; }
+say "$why: FEX_TSOENABLED=$value for every session"
+exit 0
