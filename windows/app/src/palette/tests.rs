@@ -106,7 +106,8 @@ fn only_what_can_be_done_now_is_offered() {
     for entry in &list {
         assert!(!entry.name.contains("Delete") && !entry.name.contains("Stop now"), "{}", entry.name);
     }
-    // A Windows guest's screen needs it running, set up, and an address; an Ubuntu guest has none.
+    // A Windows guest's screen needs it running, set up, and an address; an Ubuntu guest's, which only
+    // Guesthouse's viewer shows, no address.
     machines[0].state = State::Running;
     machines[0].set_up = false;
     let nowhere = |_: &Machine| false;
@@ -123,6 +124,7 @@ fn only_what_can_be_done_now_is_offered() {
     assert_eq!(
         keys(&list),
         [
+            "screen:u",
             "stop:u",
             "section Overview:u",
             "section Network:u",
@@ -132,7 +134,7 @@ fn only_what_can_be_done_now_is_offered() {
             "settings",
             "report"
         ],
-        "an Ubuntu guest has no screen and no Remote View"
+        "an Ubuntu guest has a screen and no Remote View"
     );
     // A failed machine starts again, as its button does.
     let failed = [machine("f", System::Windows, State::Failed)];
@@ -218,11 +220,14 @@ fn the_buttons_and_the_palette_agree_on_what_can_be_done() {
         State::StoppingStalled,
         State::Failed,
     ] {
-        let machine = machine("m", System::Windows, state);
-        assert_eq!(can_start(&machine), matches!(state, State::Off | State::Failed), "{state:?}");
-        assert_eq!(can_ask_to_stop(&machine), matches!(state, State::Starting | State::Running), "{state:?}");
-        assert_eq!(can_open_screen(&machine, true), state == State::Running, "{state:?}");
-        assert!(!can_open_screen(&machine, false));
+        let windows = machine("m", System::Windows, state);
+        assert_eq!(can_start(&windows), matches!(state, State::Off | State::Failed), "{state:?}");
+        assert_eq!(can_ask_to_stop(&windows), matches!(state, State::Starting | State::Running), "{state:?}");
+        assert_eq!(can_open_screen(&windows, true), state == State::Running, "{state:?}");
+        assert!(!can_open_screen(&windows, false));
+        // A Linux guest's screen is Guesthouse's viewer's alone, which needs no address.
+        let linux = machine("l", System::Linux, state);
+        assert_eq!(can_open_screen(&linux, false), state == State::Running, "{state:?}");
     }
 }
 

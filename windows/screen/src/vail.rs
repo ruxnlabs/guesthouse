@@ -41,6 +41,78 @@ pub fn register(vm: u128) -> Result<(), i32> {
     }
 }
 
+/// Lets the VM's worker (vmwp.exe, running as the VM's own SID) at this process, which a guest's
+/// shared buffers are put into. A process started with the user's token grants the VM's SID
+/// nothing, and then the registration succeeds but every share fails on the host ("Host failed to
+/// share object with host: -22 c0000001" in the guest; seen 2026-12-03 with the service's viewer,
+/// while one registered as the worker shared). Call before [`register`].
+pub fn allow_worker(vm: u128) -> Result<(), String> {
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, SE_KERNEL_OBJECT,
+        SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    };
+    use windows::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSECURITY_DESCRIPTOR, PSID};
+    use windows::Win32::System::Threading::{
+        PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+    };
+    let sid_text = windows::core::HSTRING::from(vm_sid(vm));
+    // SAFETY: this process's own DACL read, an entry added, and set back; every buffer Windows
+    // allocates here is freed before returning.
+    unsafe {
+        let mut sid = PSID::default();
+        ConvertStringSidToSidW(&sid_text, &mut sid).map_err(|error| format!("the VM's SID: {error}"))?;
+        let mut old: *mut ACL = std::ptr::null_mut();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let read = GetSecurityInfo(
+            GetCurrentProcess(),
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut old),
+            None,
+            Some(&mut descriptor),
+        );
+        let result = if read != ERROR_SUCCESS {
+            Err(format!("reading this process's access: {read:?}"))
+        } else {
+            let access = PROCESS_DUP_HANDLE
+                | PROCESS_QUERY_INFORMATION
+                | PROCESS_QUERY_LIMITED_INFORMATION
+                | PROCESS_VM_OPERATION
+                | PROCESS_VM_READ
+                | PROCESS_VM_WRITE
+                | PROCESS_SYNCHRONIZE;
+            let entry = EXPLICIT_ACCESS_W {
+                grfAccessPermissions: access.0,
+                grfAccessMode: GRANT_ACCESS,
+                grfInheritance: NO_INHERITANCE,
+                Trustee: TRUSTEE_W {
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_USER,
+                    ptstrName: PWSTR(sid.0.cast()),
+                    ..Default::default()
+                },
+            };
+            let mut new: *mut ACL = std::ptr::null_mut();
+            let made = SetEntriesInAclW(Some(&[entry]), Some(old), &mut new);
+            let result = if made != ERROR_SUCCESS {
+                Err(format!("adding the VM to this process's access: {made:?}"))
+            } else {
+                let set = SetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, None, None, Some(new), None);
+                if set == ERROR_SUCCESS { Ok(()) } else { Err(format!("setting this process's access: {set:?}")) }
+            };
+            let _ = LocalFree(Some(HLOCAL(new.cast())));
+            result
+        };
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        let _ = LocalFree(Some(HLOCAL(sid.0)));
+        result
+    }
+}
+
 /// As [`register`], while impersonating the VM's worker (vmwp.exe running as the VM's own SID),
 /// whose token has the VM group. Opening the worker's token needs SYSTEM, which is borrowed from
 /// winlogon.exe; both impersonations end before this returns.

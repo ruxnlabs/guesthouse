@@ -145,8 +145,7 @@ pub fn switcher(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> 
 }
 
 /// What can be done to the machine, at the right of the title bar, after the app's settings: Start,
-/// or Stop while it's on; Open screen for a Windows guest; and More, with Delete and Report a
-/// problem.
+/// or Stop while it's on; Open screen; and More, with Delete and Report a problem.
 pub fn actions(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> View {
     let state = machine.state;
     let mut parts: Vec<View> = vec![super::app_settings::gear(main, context)];
@@ -161,13 +160,8 @@ pub fn actions(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> V
             .is_enabled(stopping || palette::can_ask_to_stop(machine));
         parts.push(stop.into());
     }
-    if machine.system == System::Windows {
-        // remoteman's host is put in the guest at its boots after the first, which set it up.
-        let streams = palette::can_open_screen(machine, app::address(machine).is_some());
-        parts.push(
-            button("Open screen", context.message(Message::Screen), streams).is_enabled(streams).into(),
-        );
-    }
+    let streams = palette::can_open_screen(machine, app::address(machine).is_some());
+    parts.push(button("Open screen", context.message(Message::Screen), streams).is_enabled(streams).into());
     let delete = MenuItem::item(DELETE_KEY, "Delete…")
         .glyph(glyph::DELETE)
         .enabled(state == State::Off)
@@ -410,8 +404,8 @@ fn connect_rows(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> 
             rows.push(row(
                 "Screen",
                 &[
-                    "The guest's screen at full speed, drawn by its card and streamed by remoteman. Open screen, at the \
-                     top, shows it once it's running and set up.",
+                    "The guest's screen at full speed, drawn by its card, in Guesthouse's own window (or remoteman's, \
+                     while the guest has none for it). Open screen, at the top, shows it once it's running and set up.",
                     viewer.as_deref().unwrap_or_default(),
                 ],
                 None,
@@ -424,18 +418,26 @@ fn connect_rows(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> 
                 Some(open.into()),
             ));
         }
-        System::Linux => match account {
-            Some(account) => {
-                let lines = app::ssh_lines(machine, &account.user);
-                for (heading, line) in &lines {
-                    rows.push(copy_row(heading, line, context));
+        System::Linux => {
+            rows.push(row(
+                "Screen",
+                &["The guest's desktop at full speed, drawn by its card, in Guesthouse's own window. Open screen, at \
+                   the top, shows it once the guest is running with a desktop."],
+                None,
+            ));
+            match account {
+                Some(account) => {
+                    let lines = app::ssh_lines(machine, &account.user);
+                    for (heading, line) in &lines {
+                        rows.push(copy_row(heading, line, context));
+                    }
+                    if lines.is_empty() {
+                        rows.push(row("SSH", &[&where_words], None));
+                    }
                 }
-                if lines.is_empty() {
-                    rows.push(row("SSH", &[&where_words], None));
-                }
+                None => rows.push(row("SSH", &[SSH_NOTE, &where_words], None)),
             }
-            None => rows.push(row("SSH", &[SSH_NOTE, &where_words], None)),
-        },
+        }
     }
     rows.push(console_row(main, machine, context));
     match account {

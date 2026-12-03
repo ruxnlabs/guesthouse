@@ -1450,10 +1450,19 @@ impl Main {
         match (job, answer) {
             (Job::View(_), Ok(Answer::Ok)) => {}
             (Job::View(name), Ok(Answer::Refused { reason })) => {
-                // A guest whose screen Guesthouse's viewer can't show yet is shown by remoteman's.
-                self.tell(format!("{reason} Showing {name} in remoteman's viewer instead."), false);
-                if self.live {
-                    let _ = self.jobs.send(Job::Screen(name));
+                // A Windows guest whose screen Guesthouse's viewer can't show yet is shown by
+                // remoteman's; a Linux guest has no other.
+                let system = self
+                    .status()
+                    .and_then(|status| status.machines.iter().find(|machine| machine.name == name))
+                    .map(|machine| machine.system);
+                if system == Some(System::Linux) {
+                    self.tell(reason, true);
+                } else {
+                    self.tell(format!("{reason} Showing {name} in remoteman's viewer instead."), false);
+                    if self.live {
+                        let _ = self.jobs.send(Job::Screen(name));
+                    }
                 }
             }
             (Job::Change(name, _), Ok(Answer::Ok)) => {

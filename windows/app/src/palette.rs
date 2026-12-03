@@ -33,11 +33,12 @@ pub fn can_ask_to_stop(machine: &Machine) -> bool {
     matches!(machine.state, State::Starting | State::Running) && !machine.needs_owner
 }
 
-/// Whether a machine's screen can be opened now: a Windows guest that's running and set up, with
-/// an address, as remoteman's host is put in at the boots after its first.
+/// Whether a machine's screen can be opened now: running and set up. Guesthouse's viewer reaches
+/// the guest without the network; a Windows guest also needs an address, for remoteman's viewer,
+/// which shows it while it has no screen for Guesthouse's (its host is put in at the boots after
+/// its first).
 pub fn can_open_screen(machine: &Machine, has_address: bool) -> bool {
-    machine.system == System::Windows
-        && has_address
+    (machine.system == System::Linux || has_address)
         && machine.state == State::Running
         && machine.set_up
         && !machine.needs_owner

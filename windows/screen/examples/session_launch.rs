@@ -5,7 +5,8 @@
 //! is cut down as UAC cuts an administrator's (LUA) and set to medium integrity, so a guest that
 //! breaks the viewer gets no more than the user has. The program's output goes to OUT.
 //!
-//! `session_launch [--full] OUT PROGRAM [ARGS...]`, as SYSTEM (a scheduled task as SYSTEM will do).
+//! `session_launch [--full] OUT PROGRAM [ARGS...]`, as SYSTEM (a scheduled task as SYSTEM will do);
+//! `GH_INTEGRITY` set to an integrity SID cuts it down at that level instead of medium.
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
@@ -235,7 +236,9 @@ mod launch {
             } else {
                 CreateRestrictedToken(token, LUA_TOKEN, None, None, None, &mut primary)
                     .map_err(|error| format!("cutting the token down: {error}"))?;
-                let medium = sid("S-1-16-8192")?;
+                // GH_INTEGRITY picks another level, for trying which one a path needs (S-1-16-12288 is high).
+                let level = std::env::var("GH_INTEGRITY").unwrap_or_else(|_| "S-1-16-8192".to_owned());
+                let medium = sid(&level)?;
                 let label = TOKEN_MANDATORY_LABEL {
                     Label: SID_AND_ATTRIBUTES { Sid: medium, Attributes: SE_GROUP_INTEGRITY },
                 };
