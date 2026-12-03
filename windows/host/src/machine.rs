@@ -172,8 +172,10 @@ impl Machine {
                     }),
                     // Virtual SMB is not used for guests: a real test found its share unreachable from Windows.
                     virtual_smb: None,
-                    // The service reaches a Linux guest's sshd over a Hyper-V socket (`ssh.rs`).
-                    hv_socket: (!windows).then(HvSocket::system_and_administrators),
+                    // The service reaches into the guest over Hyper-V sockets: a Linux guest's sshd
+                    // (`ssh.rs`), and either guest's screen and a Windows guest's session helper for
+                    // the viewer. Without these settings every connect fails with 10049.
+                    hv_socket: Some(HvSocket::system_and_administrators()),
                 },
                 guest_state: Some(GuestState {
                     guest_state_file_path: text(&self.guest_state_path()),
@@ -348,6 +350,16 @@ mod tests {
                 document["VirtualMachine"]["ComputeTopology"]["Processor"],
                 json!({"Count": 4, "ExposeVirtualizationExtensions": true})
             );
+        }
+    }
+
+    #[test]
+    fn either_system_lets_the_service_connect_into_it_over_hyper_v_sockets() {
+        for guest in [Guest::Windows, Guest::Linux] {
+            let document = serde_json::to_value(Machine { guest, ..machine() }.document()).unwrap();
+            let config = &document["VirtualMachine"]["Devices"]["HvSocket"]["HvSocketConfig"];
+            assert!(config["DefaultConnectSecurityDescriptor"].is_string(), "{guest:?}");
+            assert!(config["DefaultBindSecurityDescriptor"].is_string(), "{guest:?}");
         }
     }
 
