@@ -121,6 +121,7 @@ fn make(
     disk::create_vhdx(files, size).map_err(|error| error.to_string())?;
     let (_attached, number) = attach_new(files)?;
     let [letter] = free_letters()?;
+    let _letter = super::prepare::HeldLetters(vec![letter]);
     diskpart(
         number,
         &format!("create partition efi\nformat quick fs=fat32 label=\"{LABEL}\"\nassign letter={letter}\n"),
