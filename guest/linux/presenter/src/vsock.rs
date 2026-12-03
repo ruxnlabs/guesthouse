@@ -27,6 +27,11 @@ impl Listener {
         }
     }
 
+    /// Its descriptor, which polls readable while a newer viewer waits.
+    pub fn raw(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+
     pub fn accept(&self) -> io::Result<Stream> {
         // SAFETY: accept on the listener; the new descriptor is owned at once.
         let fd = check(unsafe {

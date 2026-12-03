@@ -94,6 +94,9 @@ install -D -m 0755 "$payload/guesthouse-presenter" "$target/usr/lib/guesthouse/g
 cp "$target/usr/lib/guesthouse/guesthouse-presenter.service" "$target/etc/systemd/system/"
 in_target systemctl enable guesthouse-presenter.service
 
+# gdm is the display manager. A package's own enabling doesn't take inside the installer (seen: gdm
+# installed, disabled, no display-manager.service), so it's enabled here, which makes that alias too.
+in_target systemctl enable gdm.service
 # The display manager starts once gpu.sh has loaded dxgkrnl and ghkms (built at the first start).
 mkdir -p "$target/etc/systemd/system/gdm.service.d"
 cat > "$target/etc/systemd/system/gdm.service.d/guesthouse.conf" << 'EOF'

@@ -1,5 +1,6 @@
 //! `guesthouse-presenter`: a Linux guest's screen for the Windows host. It waits for the host on a
-//! Hyper-V socket (vsock port [`GUEST_PORT`]), one viewer at a time, and for each serves `ghkms`'s
+//! Hyper-V socket (vsock port [`GUEST_PORT`]), one viewer at a time (a newer one takes over, as a
+//! Windows guest's display driver lets it), and for each serves `ghkms`'s
 //! commits as the shared frame messages: the compositor's own buffers, shared with the host as they
 //! are, with no copy. Runs as root, as only root may be ghkms's presenter.
 
@@ -56,7 +57,7 @@ fn main() -> std::process::ExitCode {
         match listener.accept() {
             Ok(stream) => {
                 eprintln!("presenter: a viewer came");
-                match serve::serve(&ghkms, &devices, stream) {
+                match serve::serve(&ghkms, &devices, stream, listener.raw()) {
                     Ok(()) => eprintln!("presenter: the viewer went"),
                     Err(error) => eprintln!("presenter: the viewer's stream ended: {error}"),
                 }

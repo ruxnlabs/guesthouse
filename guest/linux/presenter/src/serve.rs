@@ -18,7 +18,7 @@ use guesthouse_frames_core::{
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Instant;
 
 /// What is known of the screen as the host last heard it.
@@ -50,28 +50,38 @@ struct Screen {
     input: Option<Injector>,
 }
 
-pub fn serve(ghkms: &Ghkms, devices: &[Dxg], mut stream: Stream) -> io::Result<()> {
+/// Serves one viewer until it goes, or until a newer one waits on `newer` (the listener), which then
+/// takes over: a viewer the person closed may not have said so yet, and a second Open screen
+/// would otherwise wait behind it (seen).
+pub fn serve(ghkms: &Ghkms, devices: &[Dxg], mut stream: Stream, newer: RawFd) -> io::Result<()> {
     // Nothing is shared until the host has spoken: the host's viewer registers as the VM's display
     // process before it sends anything, and a share before that fails on the host (-22, c0000001).
     // The service connects and hands the socket to a viewer that starts after, so the first commit
     // came about 60 ms too early (seen 2026-12-03).
-    wait_for_host(&stream)?;
+    if !wait_for_host(&stream, newer)? {
+        eprintln!("presenter: a newer viewer came first");
+        return Ok(());
+    }
     // SAFETY: an eventfd this owns.
     let event =
         unsafe { OwnedFd::from_raw_fd(check(libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK))?) };
     ghkms.present(event.as_raw_fd(), 0)?;
-    let result = run(ghkms, devices, &mut stream, &event);
+    let result = run(ghkms, devices, &mut stream, &event, newer);
     ghkms.stop_presenting();
     result
 }
 
-/// Waits until the host has sent something or gone, reading nothing.
-fn wait_for_host(stream: &Stream) -> io::Result<()> {
+/// Waits until the host has sent something or gone, reading nothing: true; or false when a newer
+/// viewer comes first.
+fn wait_for_host(stream: &Stream, newer: RawFd) -> io::Result<bool> {
     loop {
-        let mut watched = libc::pollfd { fd: stream.raw(), events: libc::POLLIN, revents: 0 };
-        // SAFETY: one pollfd of our own.
-        if unsafe { libc::poll(&mut watched, 1, -1) } >= 0 {
-            return Ok(());
+        let mut watched = [
+            libc::pollfd { fd: stream.raw(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: newer, events: libc::POLLIN, revents: 0 },
+        ];
+        // SAFETY: two pollfds of our own.
+        if unsafe { libc::poll(watched.as_mut_ptr(), 2, -1) } >= 0 {
+            return Ok(watched[0].revents != 0 || watched[1].revents == 0);
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -84,7 +94,7 @@ fn check(result: libc::c_int) -> io::Result<libc::c_int> {
     if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result) }
 }
 
-fn run(ghkms: &Ghkms, devices: &[Dxg], stream: &mut Stream, event: &OwnedFd) -> io::Result<()> {
+fn run(ghkms: &Ghkms, devices: &[Dxg], stream: &mut Stream, event: &OwnedFd, newer: RawFd) -> io::Result<()> {
     let mut screen = Screen {
         ring: Ring::default(),
         files: HashMap::new(),
@@ -105,7 +115,7 @@ fn run(ghkms: &Ghkms, devices: &[Dxg], stream: &mut Stream, event: &OwnedFd) -> 
             .inspect_err(|error| eprintln!("presenter: no keyboard or pointer for the viewer: {error}"))
             .ok(),
     };
-    let result = serve_screen(ghkms, devices, stream, event, &mut screen);
+    let result = serve_screen(ghkms, devices, stream, event, newer, &mut screen);
     if let Some(input) = &mut screen.input {
         input.release_all();
     }
@@ -117,6 +127,7 @@ fn serve_screen(
     devices: &[Dxg],
     stream: &mut Stream,
     event: &OwnedFd,
+    newer: RawFd,
     screen: &mut Screen,
 ) -> io::Result<()> {
     let mut incoming = Reassembly::default();
@@ -125,15 +136,20 @@ fn serve_screen(
         let mut watched = [
             libc::pollfd { fd: event.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: stream.raw(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: newer, events: libc::POLLIN, revents: 0 },
         ];
-        // SAFETY: two pollfds of our own.
+        // SAFETY: three pollfds of our own.
         let timeout = screen.hotspot.wait(Instant::now()).map_or(1000, |left| left.as_millis() as i32 + 1);
-        if unsafe { libc::poll(watched.as_mut_ptr(), 2, timeout) } < 0 {
+        if unsafe { libc::poll(watched.as_mut_ptr(), 3, timeout) } < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             return Err(error);
+        }
+        if watched[2].revents != 0 {
+            eprintln!("presenter: a newer viewer came, which takes over");
+            return Ok(());
         }
         if screen.reported.elapsed() >= std::time::Duration::from_secs(5) {
             screen.reported = Instant::now();
