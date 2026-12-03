@@ -81,5 +81,24 @@ function Set-DisplayHelper {
     if ($right) { 'helper in place' } else { 'helper set to start with Windows' }
 }
 
+# What the screen stands on now, in a line: the driver's device, the monitors Windows has, and the
+# helper. A viewer that waits for the screen is explained by this.
+function Get-DisplayState {
+    $devices = @(Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
+        (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName DEVPKEY_Device_HardwareIds -ErrorAction SilentlyContinue).Data -contains $displayHardwareId
+    } | ForEach-Object { "$($_.Status) problem $([int]$_.ConfigManagerErrorCode)" })
+    $monitors = @(Get-PnpDevice -Class Monitor -PresentOnly -ErrorAction SilentlyContinue |
+        ForEach-Object { "$(($_.InstanceId -split '\\')[1]) $($_.Status)" })
+    $helpers = @(Get-Process -Name 'guesthouse-screen-helper' -ErrorAction SilentlyContinue | ForEach-Object { "session $($_.SessionId)" })
+    $task = Get-ScheduledTask -TaskName $helperTask -ErrorAction SilentlyContinue
+    $last = if ($task) { '0x{0:x}' -f ($task | Get-ScheduledTaskInfo).LastTaskResult } else { 'none' }
+    "device: $(if ($devices) { $devices -join ', ' } else { 'none' }); monitors: $($monitors -join ', '); " +
+        "helper task: $(if ($task) { $task.State } else { 'none' }), last result $last, running in: $($helpers -join ', ')"
+}
+
 try { Send-Line "display: $(Install-Display)" } catch { Send-Line "display: driver failed: $($_.Exception.Message)" }
 try { Send-Line "display: $(Set-DisplayHelper)" } catch { Send-Line "display: helper failed: $($_.Exception.Message)" }
+Start-Sleep -Seconds 3
+try { Send-Line "display: $(Get-DisplayState)" } catch { Send-Line "display: state unknown: $($_.Exception.Message)" }
+$helperLog = Join-Path $env:ProgramData 'Guesthouse\screen-helper-session.log'
+foreach ($line in @(Get-Content -LiteralPath $helperLog -Tail 4 -ErrorAction SilentlyContinue)) { Send-Line "display: helper said: $line" }

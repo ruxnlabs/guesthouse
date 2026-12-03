@@ -79,6 +79,21 @@ fn handoff(
     })
 }
 
+/// One try of the guest's `port`. Why it didn't answer goes in the log when the reason is a new
+/// one (kept in `why`), so a guest that never answers says what stood in the way, once.
+fn tried(name: &str, what: &str, port: u32, vm: u128, why: &mut Option<i32>) -> Option<HvStream> {
+    match HvStream::connect(vm, port, HELPER_PATIENCE) {
+        Ok(stream) => Some(stream),
+        Err(error) => {
+            let code = error.raw_os_error().unwrap_or(-1);
+            if why.replace(code) != Some(code) {
+                super::log(&format!("{name}'s viewer: the guest's {what} doesn't answer yet: {error}"));
+            }
+            None
+        }
+    }
+}
+
 /// Tries the sockets that didn't answer until each has or the viewer has closed, handing each to
 /// the viewer as it answers, and keeps every socket given for [`KEPT`] after it went. Only a
 /// Windows guest has a helper (`wants_helper`).
@@ -94,14 +109,15 @@ fn keep_trying(
     let mut kept: Vec<(Instant, HvStream)> =
         [screen.clone(), helper.clone()].into_iter().flatten().map(|stream| (started, stream)).collect();
     let (mut has_screen, mut has_helper) = (screen.is_some(), helper.is_some() || !wants_helper);
+    let mut why = [None, None];
     while !(has_screen && has_helper) && started.elapsed() < KEEP_TRYING {
         if viewer.ended_within(BETWEEN_TRIES) {
             break;
         }
         kept.retain(|(given, _)| given.elapsed() < KEPT);
-        let screen = (!has_screen).then(|| HvStream::connect(vm, GUEST_PORT, HELPER_PATIENCE).ok()).flatten();
+        let screen = (!has_screen).then(|| tried(name, "screen", GUEST_PORT, vm, &mut why[0])).flatten();
         let helper =
-            (!has_helper).then(|| HvStream::connect(vm, SESSION_PORT, HELPER_PATIENCE).ok()).flatten();
+            (!has_helper).then(|| tried(name, "session helper", SESSION_PORT, vm, &mut why[1])).flatten();
         if screen.is_none() && helper.is_none() {
             continue;
         }
