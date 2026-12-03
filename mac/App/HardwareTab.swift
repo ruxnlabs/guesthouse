@@ -36,11 +36,21 @@ struct HardwareTab: View {
     @State private var growingDisk = false
     @AppStorage private var follows: Bool
     @AppStorage private var sharp: Bool
+    @AppStorage private var opensFullscreen: Bool
+    @AppStorage private var hideBar: Bool
+    @AppStorage private var fixedResolution: String
+    @AppStorage private var fixedRefreshHz: Int
+    @State private var usingCustomHz = false
+    @State private var customHzText = ""
 
     init(machine: Machine) {
         self.machine = machine
         _follows = AppStorage(wrappedValue: true, ScreenPrefs.followsKey(machine.id))
         _sharp = AppStorage(wrappedValue: true, ScreenPrefs.sharpKey(machine.id))
+        _opensFullscreen = AppStorage(wrappedValue: false, ScreenPrefs.opensFullscreenKey(machine.id))
+        _hideBar = AppStorage(wrappedValue: false, ScreenPrefs.hideBarKey(machine.id))
+        _fixedResolution = AppStorage(wrappedValue: WantedScreen.defaultResolution, ScreenPrefs.fixedResolutionKey(machine.id))
+        _fixedRefreshHz = AppStorage(wrappedValue: WantedScreen.defaultRefreshHz, ScreenPrefs.fixedRefreshHzKey(machine.id))
     }
 
     private var running: Bool { library.status(of: machine).isAlive }
@@ -166,14 +176,58 @@ struct HardwareTab: View {
                     Text("Standard").tag(false)
                 }
                 .pickerStyle(.segmented).labelsHidden().fixedSize()
-                .disabled(!follows)
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("On a Retina display")
                     Text("Sharp draws every pixel. Standard is lighter on the GPU.").font(.callout).foregroundStyle(.secondary)
                 }
             }
+            if !follows {
+                Picker("Resolution", selection: $fixedResolution) {
+                    ForEach(WantedScreen.presetResolutions, id: \.self) { Text($0).tag($0) }
+                }
+                LabeledContent("Refresh rate") {
+                    HStack {
+                        Picker("Refresh rate", selection: Binding(
+                            get: { usingCustomHz || !WantedScreen.presetRefreshRates.contains(fixedRefreshHz) ? -1 : fixedRefreshHz },
+                            set: { picked in
+                                if picked == -1 {
+                                    usingCustomHz = true
+                                    customHzText = "\(fixedRefreshHz)"
+                                } else {
+                                    usingCustomHz = false
+                                    fixedRefreshHz = picked
+                                }
+                            }
+                        )) {
+                            ForEach(WantedScreen.presetRefreshRates, id: \.self) { Text("\($0) Hz").tag($0) }
+                            Text("Custom").tag(-1)
+                        }
+                        .labelsHidden().fixedSize()
+                        if usingCustomHz || !WantedScreen.presetRefreshRates.contains(fixedRefreshHz) {
+                            TextField("Hz", text: $customHzText)
+                                .frame(width: 64)
+                                .onSubmit { applyCustomHz() }
+                            Button("Apply", action: applyCustomHz)
+                        }
+                    }
+                }
+            }
+            Toggle(isOn: $opensFullscreen) {
+                Text("Open in fullscreen")
+            }
+            Toggle(isOn: $hideBar) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Hide the toolbar")
+                    Text("Move the pointer to the top edge of the screen window to show controls.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
         }
+        .onChange(of: fixedResolution) { _, _ in applyFixedIfNeeded() }
+        .onChange(of: fixedRefreshHz) { _, _ in applyFixedIfNeeded() }
+        .onChange(of: sharp) { _, _ in applyFixedIfNeeded() }
+        .onChange(of: follows) { _, _ in applyFixedIfNeeded() }
     }
 
     /// Only a Linux or Windows machine the app starts has the clipboard's port. A Windows machine
@@ -261,6 +315,24 @@ struct HardwareTab: View {
         cores = machine.cores
         memoryGB = machine.memoryMB / 1024
         problems = []
+        usingCustomHz = !WantedScreen.presetRefreshRates.contains(fixedRefreshHz)
+        customHzText = "\(fixedRefreshHz)"
+    }
+
+    private func applyCustomHz() {
+        guard let parsed = Int(customHzText.trimmingCharacters(in: .whitespaces)) else { return }
+        let clamped = WantedScreen.clampedFixedRefreshHz(parsed)
+        fixedRefreshHz = clamped
+        customHzText = "\(clamped)"
+        usingCustomHz = !WantedScreen.presetRefreshRates.contains(clamped)
+    }
+
+    private func applyFixedIfNeeded() {
+        guard running, !follows, machine.graphics == "guarded",
+              let wanted = WantedScreen.fixed(resolution: fixedResolution, refreshHz: fixedRefreshHz, sharp: sharp)
+        else { return }
+        let id = machine.agentID
+        Task.detached { _ = Core.setWantedScreen(machine: id, wanted) }
     }
 
     private func save() {

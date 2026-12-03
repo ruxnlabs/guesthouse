@@ -394,4 +394,6 @@ enum SettingsKey {
     static let notifications = "notifications"
     /// Version last notified as available so the same update isn't posted repeatedly.
     static let notifiedUpdateVersion = "notifiedUpdateVersion"
+    /// Whether desktop Command shortcuts go to the guest while a screen window has keyboard focus.
+    static let shortcutsOnFocus = ScreenPrefs.shortcutsOnFocusKey
 }

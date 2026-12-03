@@ -78,7 +78,7 @@ nonisolated enum NotificationRules {
         case "done":
             return .installDone(name: name)
         case "failed":
-            return .installFailed(name: name, reason: newInstall.failureReason ?? "")
+            return .installFailed(name: name, reason: newInstall.failure?.reason ?? "")
         default:
             return nil
         }

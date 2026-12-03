@@ -562,6 +562,9 @@ final class ScreenView: NSView {
             return
         }
         let flag = Self.modifierFlag(forKey: event.keyCode)
+        if flag == .command, !ScreenPrefs.shortcutsOnFocus(), !session.pointerTaken {
+            return
+        }
         session.input?.modifier(event.keyCode, flagOn: event.modifierFlags.contains(flag))
     }
 
@@ -576,6 +579,9 @@ final class ScreenView: NSView {
         let modifiers = event.modifierFlags.intersection([.control, .option, .command, .shift])
         if modifiers == [.control, .command],
            let key = event.charactersIgnoringModifiers?.lowercased(), key == "f" || key == Self.pointerKey {
+            return super.performKeyEquivalent(with: event)
+        }
+        if !ScreenPrefs.shortcutsOnFocus(), !session.pointerTaken, modifiers.contains(.command) {
             return super.performKeyEquivalent(with: event)
         }
         session.input?.key(event.keyCode, down: true)

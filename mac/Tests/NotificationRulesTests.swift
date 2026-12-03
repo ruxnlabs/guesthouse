@@ -35,11 +35,12 @@ final class NotificationRulesTests: XCTestCase {
     }
 
     func testInstallTransitions() {
-        let done = InstallStatus(
-            machine: "win", guest: "windows", state: "done", step: nil, stepLabel: nil,
-            percent: 100, secondsLeft: nil, stepIndex: nil, stepTotal: nil,
-            needsInstaller: false, installerNote: nil, failureCode: nil,
-            failureReason: nil, choices: [], account: "", needsPassword: false)
+        let done = InstallStatus(json: [
+            "machine": "win",
+            "guest": "windows",
+            "state": "done",
+            "steps": [],
+        ])!
         XCTAssertEqual(
             NotificationRules.installNotice(
                 enabled: true, appActive: false, name: "Win", oldState: "running", newInstall: done),
@@ -48,11 +49,13 @@ final class NotificationRulesTests: XCTestCase {
             NotificationRules.installNotice(
                 enabled: true, appActive: false, name: "Win", oldState: nil, newInstall: done))
 
-        let failed = InstallStatus(
-            machine: "win", guest: "windows", state: "failed", step: nil, stepLabel: nil,
-            percent: 40, secondsLeft: nil, stepIndex: nil, stepTotal: nil,
-            needsInstaller: false, installerNote: nil, failureCode: nil,
-            failureReason: "No space", choices: [], account: "", needsPassword: false)
+        let failed = InstallStatus(json: [
+            "machine": "win",
+            "guest": "windows",
+            "state": "failed",
+            "steps": [],
+            "failure": ["step": "fetch", "code": "no_space", "reason": "No space", "choices": []],
+        ])!
         XCTAssertEqual(
             NotificationRules.installNotice(
                 enabled: true, appActive: false, name: "Win", oldState: "running", newInstall: failed),
