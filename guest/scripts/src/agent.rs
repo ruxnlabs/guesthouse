@@ -69,6 +69,12 @@ impl Agent {
             assert!(Instant::now() < until, "the agent never listened");
             thread::sleep(Duration::from_millis(100));
         }
+        // It listens before it compiles its port's reader, which can take seconds on a busy PC, and
+        // serves nothing until then. A test that times a request starts once it has answered, as
+        // the host does.
+        while agent.ask(TOKEN, "'up'").trim() != "up" {
+            assert!(Instant::now() < until, "the agent never answered");
+        }
         agent
     }
 
