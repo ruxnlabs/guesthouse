@@ -1436,6 +1436,7 @@ dependencies = [
  "guesthouse-frames-core",
  "guesthouse-hcs",
  "windows",
+ "winresource",
 ]
 
 [[package]]

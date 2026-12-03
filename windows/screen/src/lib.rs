@@ -6,6 +6,8 @@
 //! puts their handles in the process registered as the VM's display process ([`vail`]). A Windows
 //! guest gets buffers the host makes and pushes into its display driver's process instead.
 
+// No Windows in it: the bar's rules and layout, tested anywhere.
+pub mod bar;
 #[cfg(windows)]
 pub mod cursor;
 #[cfg(windows)]
@@ -21,8 +23,12 @@ pub mod link;
 #[cfg(windows)]
 pub mod measure;
 #[cfg(windows)]
+pub mod pill;
+#[cfg(windows)]
 pub mod vail;
 #[cfg(windows)]
 pub mod viewer;
+#[cfg(windows)]
+mod window;
 #[cfg(windows)]
 pub mod window_input;
