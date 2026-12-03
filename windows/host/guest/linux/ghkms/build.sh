@@ -8,11 +8,15 @@ here=$(dirname "$0")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-export DEBIAN_FRONTEND=noninteractive
-[ -d "/lib/modules/$kernel/build" ] || {
-    apt-get update
-    apt-get install -y --no-install-recommends build-essential "linux-headers-$kernel"
-}
+if [ ! -d "/lib/modules/$kernel/build" ]; then
+    if command -v apt-get > /dev/null; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update
+        apt-get install -y --no-install-recommends build-essential "linux-headers-$kernel"
+    else
+        dnf install -y gcc make elfutils-libelf-devel "kernel-devel-$kernel"
+    fi
+fi
 cp "$here"/Kbuild "$here"/*.c "$here"/*.h "$work/"
 make -C "/lib/modules/$kernel/build" M="$work" modules
 install -D -m 0644 "$work/ghkms.ko" "/lib/modules/$kernel/updates/ghkms.ko"

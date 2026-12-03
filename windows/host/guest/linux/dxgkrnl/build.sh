@@ -10,9 +10,14 @@ here=$(dirname "$0")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y --no-install-recommends build-essential git "linux-headers-$kernel"
+if command -v apt-get > /dev/null; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends build-essential git "linux-headers-$kernel"
+else
+    # Fedora: its kernel's headers are kernel-devel, at this kernel's own version.
+    dnf install -y gcc make git elfutils-libelf-devel "kernel-devel-$kernel"
+fi
 
 major=$(echo "$kernel" | cut -d. -f1)
 minor=$(echo "$kernel" | cut -d. -f2)

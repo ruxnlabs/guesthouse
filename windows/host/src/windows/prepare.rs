@@ -45,12 +45,12 @@ pub fn prepare(settings: &PrepareSettings, sink: &dyn Sink) -> Result<(), String
     let is_iso = image.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("iso"));
     let (_iso, wim) = if is_iso {
         let (iso, root) = attach_iso(&image)?;
-        if root.join(guest::linux::INSTALLER_KERNEL).is_file() {
-            return linux::prepare(settings, &disk, &image, &root, card.as_ref(), sink);
+        if let Some(distro) = guest::linux::Distro::of(&root) {
+            return linux::prepare(settings, &disk, &image, &root, distro, card.as_ref(), sink);
         }
         if settings.desktop.is_some() {
             return Err(format!(
-                "{} is a Windows image, which has its own desktop: a desktop is chosen for an Ubuntu image.",
+                "{} is a Windows image, which has its own desktop: a desktop is chosen for an Ubuntu or Fedora image.",
                 image.display()
             ));
         }
@@ -61,7 +61,7 @@ pub fn prepare(settings: &PrepareSettings, sink: &dyn Sink) -> Result<(), String
             .ok_or_else(|| {
                 format!(
                     "{} is neither a Windows ISO, with sources\\install.wim or install.esd, nor an \
-                     Ubuntu installer, with casper\\vmlinuz.",
+                     Ubuntu or Fedora installer, with casper\\vmlinuz or images\\pxeboot\\vmlinuz.",
                     image.display()
                 )
             })?;

@@ -163,7 +163,7 @@ fn run(
                 sink.as_ref(),
             )?;
             if !record.installed {
-                sink.note("This boot installs Ubuntu. The machine turns itself off when it's done.");
+                sink.note("This boot installs Linux from its installer. The machine turns itself off when it's done.");
             }
         }
     }

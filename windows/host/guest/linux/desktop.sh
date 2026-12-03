@@ -1,63 +1,79 @@
 #!/bin/sh
-# Run by install.sh inside Ubuntu's installer when the machine was made with a desktop: the new
-# system gets GNOME or KDE Plasma, drawn by the host's GPU through ghkms and Guesthouse's Mesa, and
-# shown in the Windows host's own viewer by the presenter. The installer's network fetches the
+# Run as a machine made with a desktop installs: the new system gets GNOME or KDE Plasma, drawn by
+# the host's GPU through ghkms and Guesthouse's Mesa, and shown in the Windows host's own viewer by
+# the presenter. Ubuntu's install.sh runs it from the installer, on the new system at /target;
+# Fedora's kickstart runs it inside the new system, at /. The installer's network fetches the
 # packages, so the machine is "Installing" until this is done, and a failure fails the install.
 #
 # ghkms itself is built at the first start by gpu.sh, like dxgkrnl (it needs the running kernel's
 # headers); the display manager waits for that (gdm's drop-in below). Hyper-V's own display stays
 # for the console, hidden from the compositors.
 #
-# Usage: desktop.sh gnome|plasma FILES_DISK TARGET USER
+# Usage: desktop.sh gnome|plasma PAYLOAD TARGET USER
+#   PAYLOAD holds ghkms-mesa.tar.gz (Guesthouse's Mesa, built for this release) and the presenter.
 set -eu
 desktop=$1
-files=$2
+payload=$2
 target=$3
 user=$4
-payload=$files/guesthouse/desktop-files
 
 say() {
     printf 'guesthouse: desktop: %s\n' "$*" > /dev/ttyS0
     printf 'desktop: %s\n' "$*"
 }
 in_target() {
-    curtin in-target --target="$target" -- "$@"
+    if [ "$target" = / ]; then "$@"; else chroot "$target" "$@"; fi
 }
 
-case $desktop in
-gnome) packages="ubuntu-desktop-minimal" session=ubuntu ;;
-plasma) packages="kde-plasma-desktop" session=plasma ;;
+distro=$(. "$target/etc/os-release" && echo "$ID")
+case $distro/$desktop in
+ubuntu/gnome) packages="gdm3 ubuntu-desktop-minimal" session=ubuntu ;;
+ubuntu/plasma) packages="gdm3 kde-plasma-desktop" session=plasma ;;
+fedora/gnome) packages="gdm @gnome-desktop" session=gnome ;;
+fedora/plasma) packages="gdm @kde-desktop" session=plasma ;;
 *)
-    say "unknown desktop '$desktop'"
+    say "no desktop '$desktop' for $distro"
     exit 1
     ;;
 esac
 [ -f "$payload/ghkms-mesa.tar.gz" ] && [ -f "$payload/guesthouse-presenter" ] || {
-    say "the files disk has no desktop files"
+    say "no desktop files at $payload"
     exit 1
 }
 
-# gdm3 for both: it's the display manager seen working on ghkms (Plasma's sddm isn't yet).
-say "installing $desktop ($packages) from Ubuntu's archive"
-in_target sh -c 'echo "gdm3 shared/default-x-display-manager select gdm3" | debconf-set-selections'
-# What Guesthouse's Mesa links to (ldd of its libraries on Ubuntu 26.04), as a desktop may not bring
-# all of it; and what gpu.sh builds ghkms and dxgkrnl with.
-in_target env DEBIAN_FRONTEND=noninteractive apt-get update -q
-in_target env DEBIAN_FRONTEND=noninteractive apt-get install -y -q gdm3 $packages \
-    libllvm22 libz3-4 libdisplay-info3 libsensors5 libxml2-16 libedit2 libxshmfence1 libx11-xcb1 \
-    libxcb-dri3-0 libxcb-present0 libxcb-randr0 libxcb-sync1 libxcb-xfixes0 libwayland-client0 \
-    libdrm2 libexpat1 libzstd1 build-essential git
-in_target sh -c 'echo "gdm3 shared/default-x-display-manager select gdm3" | debconf-set-selections'
-in_target env DEBIAN_FRONTEND=noninteractive dpkg-reconfigure gdm3 || true
-echo /usr/sbin/gdm3 > "$target/etc/X11/default-display-manager"
+# gdm for both desktops: it's the display manager seen working on ghkms (sddm isn't yet).
+say "installing $desktop ($packages) on $distro"
+case $distro in
+ubuntu)
+    # What Guesthouse's Mesa links to (ldd of its libraries on Ubuntu 26.04), as a desktop may not
+    # bring all of it; and what gpu.sh builds ghkms and dxgkrnl with.
+    curtin in-target --target="$target" -- sh -c \
+        'echo "gdm3 shared/default-x-display-manager select gdm3" | debconf-set-selections'
+    curtin in-target --target="$target" -- env DEBIAN_FRONTEND=noninteractive apt-get update -q
+    curtin in-target --target="$target" -- env DEBIAN_FRONTEND=noninteractive apt-get install -y -q \
+        $packages libllvm22 libz3-4 libdisplay-info3 libsensors5 libxml2-16 libedit2 libxshmfence1 \
+        libx11-xcb1 libxcb-dri3-0 libxcb-present0 libxcb-randr0 libxcb-sync1 libxcb-xfixes0 \
+        libwayland-client0 libdrm2 libexpat1 libzstd1 build-essential git
+    curtin in-target --target="$target" -- env DEBIAN_FRONTEND=noninteractive dpkg-reconfigure gdm3 || true
+    echo /usr/sbin/gdm3 > "$target/etc/X11/default-display-manager"
+    gdm_conf=$target/etc/gdm3/custom.conf
+    ;;
+fedora)
+    # A desktop's groups bring Fedora's Mesa and the LLVM Guesthouse's Mesa links to.
+    in_target dnf install -y $packages gcc make git
+    gdm_conf=$target/etc/gdm/custom.conf
+    ;;
+esac
 
 say "Guesthouse's Mesa into /opt/ghkms-mesa"
 rm -rf "$target/opt/ghkms-mesa"
+mkdir -p "$target/opt"
 tar -xzf "$payload/ghkms-mesa.tar.gz" -C "$target/opt"
 # First in the loader's cache, so every program (kwin_wayland included, which ignores
-# LD_LIBRARY_PATH) gets it, and Vulkan programs Dozen.
-echo /opt/ghkms-mesa/lib/x86_64-linux-gnu > "$target/etc/ld.so.conf.d/00-ghkms-mesa.conf"
-chroot "$target" ldconfig
+# LD_LIBRARY_PATH) gets it, and Vulkan programs Dozen. Ubuntu's is lib/x86_64-linux-gnu, Fedora's lib64.
+libdir=$(cd "$target/opt/ghkms-mesa" && ls -d lib/x86_64-linux-gnu lib64 2> /dev/null | head -n 1)
+echo "/opt/ghkms-mesa/$libdir" > "$target/etc/ld.so.conf.d/00-ghkms-mesa.conf"
+in_target ldconfig
 mkdir -p "$target/etc/vulkan/icd.d"
 cp "$target/opt/ghkms-mesa/share/vulkan/icd.d/dzn_icd.x86_64.json" "$target/etc/vulkan/icd.d/"
 
@@ -74,10 +90,9 @@ mkdir -p "$target/etc/guesthouse"
 echo "$desktop" > "$target/etc/guesthouse/desktop"
 
 say "the presenter, for the host's viewer"
-install -m 0755 "$payload/guesthouse-presenter" "$target/usr/lib/guesthouse/guesthouse-presenter"
-cp "$files/guesthouse/guesthouse-presenter.service" "$target/etc/systemd/system/"
-chroot "$target" systemctl enable guesthouse-presenter.service
-rm -rf "$target/usr/lib/guesthouse/desktop-files"
+install -D -m 0755 "$payload/guesthouse-presenter" "$target/usr/lib/guesthouse/guesthouse-presenter"
+cp "$target/usr/lib/guesthouse/guesthouse-presenter.service" "$target/etc/systemd/system/"
+in_target systemctl enable guesthouse-presenter.service
 
 # The display manager starts once gpu.sh has loaded dxgkrnl and ghkms (built at the first start).
 mkdir -p "$target/etc/systemd/system/gdm.service.d"
@@ -88,8 +103,8 @@ After=guesthouse-gpu.service
 EOF
 
 say "signing $user in at start, in the $session session"
-mkdir -p "$target/etc/gdm3"
-cat > "$target/etc/gdm3/custom.conf" << EOF
+mkdir -p "$(dirname "$gdm_conf")"
+cat > "$gdm_conf" << EOF
 [daemon]
 AutomaticLoginEnable=true
 AutomaticLogin=$user
@@ -100,9 +115,10 @@ printf '[User]\nSession=%s\nSystemAccount=false\n' "$session" > "$target/var/lib
 home=$target/home/$user
 mkdir -p "$home/.config"
 echo yes > "$home/.config/gnome-initial-setup-done"
-chroot "$target" chown -R "$user:$user" "/home/$user/.config"
+printf '[Daemon]\nAutolock=false\nLockOnResume=false\n' > "$home/.config/kscreenlockerrc"
+in_target chown -R "$user:$user" "/home/$user/.config"
 # A virtual machine doesn't sleep or lock on its own: the host's own lock covers it.
-chroot "$target" systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+in_target systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
 mkdir -p "$target/etc/dconf/db/local.d" "$target/etc/dconf/profile"
 printf 'user-db:user\nsystem-db:local\n' > "$target/etc/dconf/profile/user"
 cat > "$target/etc/dconf/db/local.d/00-guesthouse" << 'EOF'
@@ -115,9 +131,6 @@ lock-enabled=false
 [org/gnome/settings-daemon/plugins/power]
 sleep-inactive-ac-type='nothing'
 EOF
-chroot "$target" dconf update 2> /dev/null || true
-mkdir -p "$home/.config"
-printf '[Daemon]\nAutolock=false\nLockOnResume=false\n' > "$home/.config/kscreenlockerrc"
-chroot "$target" chown "$user:$user" "/home/$user/.config/kscreenlockerrc"
-chroot "$target" systemctl set-default graphical.target
+in_target dconf update 2> /dev/null || true
+in_target systemctl set-default graphical.target
 say "done"

@@ -35,9 +35,9 @@ printf 'kernel.printk = 3 4 1 3\n' > /etc/sysctl.d/90-guesthouse-console.conf
 sysctl -q -p /etc/sysctl.d/90-guesthouse-console.conf
 
 # Hyper-V's network card, by its driver, so it asks for an address whatever its MAC, which the
-# installer's own settings may be tied to.
+# installer's own settings may be tied to. Fedora's NetworkManager asks on every card as it is.
 netplan=/etc/netplan/90-guesthouse.yaml
-if [ ! -f "$netplan" ]; then
+if command -v netplan > /dev/null && [ ! -f "$netplan" ]; then
     printf 'network:\n  version: 2\n  ethernets:\n    guesthouse:\n      match:\n        driver: hv_netvsc\n      dhcp4: true\n' > "$netplan"
     chmod 600 "$netplan"
     netplan apply 2>&1 | say_each netplan

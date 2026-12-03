@@ -1,5 +1,5 @@
-//! A Linux guest: Ubuntu, installed by Ubuntu's own installer on the machine's first boot, with no
-//! questions and no screen. Beside the guest's disk goes a small FAT disk, its files disk, which does
+//! A Linux guest: Ubuntu or Fedora, installed by its own installer on the machine's first boot, with
+//! no questions and no screen (Ubuntu's autoinstall, Fedora's kickstart). Beside the guest's disk goes a small FAT disk, its files disk, which does
 //! three jobs. Its UEFI fallback is the installer's own Shim and GRUB, which start the installer from
 //! the ISO with a menu of ours. Its label, CIDATA, makes it the installer's answer file. And once the
 //! guest runs, it holds the host's GPU files, which the guest mounts at /usr/lib/wsl as WSL has them:
@@ -8,9 +8,9 @@
 use super::prepare::{BYTES_PER_GB, attach_new, diskpart, free_letters, new_password, write, write_account};
 use super::volumes;
 use crate::events::Sink;
+use crate::guest::fedora;
 use crate::guest::linux::{
-    ACCOUNT, BOOT_FILES, FILES, HOSTS, INSTALLER_INITRD, LABEL, USER_DATA, WSL_DRIVERS, WSL_LIB, account,
-    unix_text,
+    ACCOUNT, BOOT_FILES, Distro, FILES, HOSTS, LABEL, USER_DATA, WSL_DRIVERS, WSL_LIB, account, unix_text,
 };
 use crate::machine::{Desktop, Guest};
 use crate::record::{Record, files_disk};
@@ -61,22 +61,33 @@ pub fn prepare(
     disk_path: &Path,
     iso: &Path,
     iso_root: &Path,
+    distro: Distro,
     card: Option<&Card>,
     sink: &dyn Sink,
 ) -> Result<(), String> {
     if let Some(problem) = linux_name_problem(&settings.user) {
         return Err(problem);
     }
-    for needed in [INSTALLER_INITRD, BOOT_FILES[0].0, BOOT_FILES[1].0] {
+    for needed in [distro.initrd(), BOOT_FILES[0].0, BOOT_FILES[1].0] {
         if !iso_root.join(needed).is_file() {
             return Err(format!("{} has no {needed}, which the install starts from.", iso.display()));
         }
     }
+    // Fedora's installer finds its second stage as the ISO's own menu says.
+    let stage2 = match distro {
+        Distro::Ubuntu => None,
+        Distro::Fedora => Some(
+            fs::read_to_string(iso_root.join(fedora::ISO_MENU))
+                .ok()
+                .and_then(|menu| fedora::stage2(&menu))
+                .ok_or_else(|| format!("{}'s menu doesn't say where its installer is.", iso.display()))?,
+        ),
+    };
     let files = files_disk(disk_path);
     if files.exists() {
         return Err(format!("{} is there already, and prepare never writes over a disk.", files.display()));
     }
-    let made = make(settings, disk_path, &files, iso, iso_root, card, sink);
+    let made = make(settings, disk_path, &files, (iso, iso_root), (distro, stage2.as_deref()), card, sink);
     if made.is_err() {
         // Half-made disks would only be refused by the next run, so they go.
         let _ = fs::remove_file(disk_path);
@@ -90,13 +101,14 @@ fn make(
     settings: &PrepareSettings,
     disk_path: &Path,
     files: &Path,
-    iso: &Path,
-    iso_root: &Path,
+    (iso, iso_root): (&Path, &Path),
+    (distro, stage2): (Distro, Option<&str>),
     card: Option<&Card>,
     sink: &dyn Sink,
 ) -> Result<(), String> {
+    let name = distro.name();
     sink.note(format!(
-        "Making {} ({} GB at most), for Ubuntu's installer to fill.",
+        "Making {} ({} GB at most), for {name}'s installer to fill.",
         disk_path.display(),
         settings.size_gb
     ));
@@ -122,24 +134,44 @@ fn make(
             guest.copy_in(&source, to).map_err(|error| error.to_string())?;
         }
     }
+    // The scripts are both's; Ubuntu's menu and answer file are the rest of FILES, Fedora's its own.
     for (path, text) in FILES {
-        write(&guest, path, &unix_text(text))?;
+        if distro == Distro::Ubuntu || path.starts_with(GUEST_SCRIPTS) {
+            write(&guest, path, &unix_text(text))?;
+        }
+    }
+    if let Some(stage2) = stage2 {
+        for menu in fedora::MENUS {
+            write(&guest, menu, &fedora::menu(stage2))?;
+        }
+        write(&guest, fedora::KICKSTART, &unix_text(fedora::KICKSTART_TEXT))?;
     }
     if let Some(desktop) = settings.desktop {
-        desktop_files(&guest, desktop, iso_root, sink)?;
+        let release = match distro {
+            Distro::Ubuntu => {
+                ubuntu_release(&fs::read_to_string(iso_root.join(r".disk\info")).unwrap_or_default())
+            }
+            Distro::Fedora => stage2.and_then(fedora::release),
+        };
+        desktop_files(&guest, desktop, distro, release, sink)?;
     }
     let password = new_password()?;
     write(&guest, ACCOUNT, &account(&settings.user, &password))?;
     refresh(&guest, card, &[], sink)?;
     drop(guest);
 
-    Record { guest: Guest::Linux, installer: Some(iso.to_owned()), desktop: settings.desktop, ..Record::default() }
-        .save(disk_path)?;
+    Record {
+        guest: Guest::Linux,
+        installer: Some(iso.to_owned()),
+        desktop: settings.desktop,
+        ..Record::default()
+    }
+    .save(disk_path)?;
     write_account(disk_path, &settings.user, &password, sink)?;
-    sink.note(
-        "It's ready. The first boot installs Ubuntu, which takes a while, and then the machine turns \
-         itself off. The boot after that starts it.",
-    );
+    sink.note(format!(
+        "It's ready. The first boot installs {name}, which takes a while, and then the machine turns \
+         itself off. The boot after that starts it."
+    ));
     Ok(())
 }
 
@@ -147,17 +179,27 @@ fn make(
 /// one Ubuntu release, beside the service in `guest\linux-desktop\ubuntu-RELEASE`. The installer
 /// copies them in (`desktop.sh`) and they're taken off the files disk with the account.
 #[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
-fn desktop_files(guest: &GuestVolume, desktop: Desktop, iso_root: &Path, sink: &dyn Sink) -> Result<(), String> {
-    let info = fs::read_to_string(iso_root.join(r".disk\info")).unwrap_or_default();
-    let release = ubuntu_release(&info).ok_or_else(|| {
-        format!("The image doesn't say which Ubuntu it is ({:?}), so it can't have a desktop.", info.trim())
+fn desktop_files(
+    guest: &GuestVolume,
+    desktop: Desktop,
+    distro: Distro,
+    release: Option<String>,
+    sink: &dyn Sink,
+) -> Result<(), String> {
+    let distro_name = distro.name();
+    let release = release.ok_or_else(|| {
+        format!("The image doesn't say which {distro_name} it is, so it can't have a desktop.")
     })?;
     let folder = std::env::current_exe()
         .ok()
-        .and_then(|exe| Some(exe.parent()?.join(DESKTOP_FILES).join(format!("ubuntu-{release}"))))
+        .and_then(|exe| {
+            Some(exe.parent()?.join(DESKTOP_FILES).join(format!("{}-{release}", distro_name.to_lowercase())))
+        })
         .filter(|folder| DESKTOP_PAYLOAD.iter().all(|name| folder.join(name).is_file()))
         .ok_or_else(|| {
-            format!("Ubuntu {release} can't have a desktop yet: no desktop files for it are beside the service.")
+            format!(
+                "{distro_name} {release} can't have a desktop yet: no desktop files for it are beside the service."
+            )
         })?;
     for name in DESKTOP_PAYLOAD {
         guest
@@ -169,7 +211,9 @@ fn desktop_files(guest: &GuestVolume, desktop: Desktop, iso_root: &Path, sink: &
         Desktop::Gnome => "GNOME",
         Desktop::Plasma => "KDE Plasma",
     };
-    sink.note(format!("It will have {name} on Ubuntu {release}, from Ubuntu's archive as it installs."));
+    sink.note(format!(
+        "It will have {name} on {distro_name} {release}, from {distro_name}'s own packages as it installs."
+    ));
     Ok(())
 }
 
@@ -216,7 +260,7 @@ pub fn refresh_disk(
         ));
     }
     if installed {
-        for path in [ACCOUNT, USER_DATA] {
+        for path in [ACCOUNT, USER_DATA, fedora::KICKSTART] {
             match guest.remove_file(path) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.to_string()),
                 _ => {}
