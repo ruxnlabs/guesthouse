@@ -176,3 +176,40 @@ fn a_ring_of_no_slots_or_too_many_is_malformed() {
         assert_eq!(Packet::decode(&bytes[4..]), Err(WireError::Malformed));
     }
 }
+
+/// A frame and a release as a Windows guest's display driver writes and reads them, which its C++
+/// (`HostWire.h`) must match.
+#[test]
+fn a_frame_and_a_release_are_the_bytes_the_driver_writes_and_reads() {
+    let format = Format { fourcc: u32::from_le_bytes(*b"AR24"), modifier: 0 };
+    let descriptor =
+        Descriptor { width: 1920, height: 1080, stride: 7680, offset: 0, format, colour: Colour::SRGB };
+    let frame = Frame { generation: 1, slot: 2, sequence: 5, descriptor };
+    let hex = |packet: Packet| packet.encode().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    assert_eq!(
+        hex(Packet::Message(Message::Frame(frame))),
+        concat!(
+            "44000000",
+            "47484757",
+            "0100",
+            "0100", // length 68, "GHGW", wire version 1, MESSAGE
+            "47484652",
+            "0200",
+            "0300", // "GHFR", message version 2, FRAME
+            "01000000",
+            "02000000",
+            "0500000000000000", // generation, slot, sequence
+            "80070000",
+            "38040000",
+            "001e0000",
+            "0000000000000000", // 1920, 1080, stride 7680, offset 0
+            "41523234",
+            "0000000000000000",
+            "010d0001", // "AR24", modifier 0, BT.709, sRGB, identity, full
+        )
+    );
+    assert_eq!(
+        hex(Packet::Message(Message::Release(Release { generation: 1, slot: 2 }))),
+        concat!("18000000", "47484757", "0100", "0100", "47484652", "0200", "0400", "01000000", "02000000")
+    );
+}
