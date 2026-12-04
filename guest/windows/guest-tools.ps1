@@ -74,7 +74,15 @@ function Move-OldFolder {
     $copied = 0
     foreach ($file in @(Get-ChildItem -LiteralPath $old -Recurse -File -Force)) {
         $to = Get-NewPlace $file.FullName.Substring($old.Length).TrimStart('\', '/')
-        if (Test-Path -LiteralPath $to) { continue }
+        if (Test-Path -LiteralPath $to) {
+            # One a start made empty first, as guest-rights.ps1 does the session scripts' results,
+            # takes what was in the old one, and keeps its own rules.
+            if ((Get-Item -LiteralPath $to).Length -eq 0 -and $file.Length -gt 0) {
+                [IO.File]::WriteAllBytes($to, [IO.File]::ReadAllBytes($file.FullName))
+                $copied++
+            }
+            continue
+        }
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
         Copy-Item -LiteralPath $file.FullName -Destination $to -Force
         $copied++

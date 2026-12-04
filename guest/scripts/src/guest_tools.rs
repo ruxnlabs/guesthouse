@@ -396,11 +396,12 @@ fn older_guest(tools: &Tools) -> Guest {
         ("idd/take-over-display.ps1", "an older take-over"),
         ("idd/pkg/GuesthouseDisplay.inf", "the driver"),
         ("cap/display.log", "taken over"),
+        ("cap/setmode.txt", "the mode"),
         ("serial-driver/vioser.inf", "the serial driver"),
     ] {
         tools.put_old(name, text);
     }
-    // The start's guest-rights.ps1 makes the results folder first.
+    // The start's guest-rights.ps1 makes the results folder first, with the session scripts' files empty.
     fs::create_dir_all(tools.data().join("cap")).unwrap();
     fs::write(tools.data().join("cap").join("setmode.txt"), "").unwrap();
     let old = tools.old();
@@ -469,7 +470,7 @@ fn an_older_guests_folder_moves_first() {
         (&program, "idd/pkg/GuesthouseDisplay.inf", "the driver"),
         (&data, "setup.log", "setup done"),
         (&data, "serial-driver/vioser.inf", "the serial driver"),
-        (&data, "cap/setmode.txt", ""),
+        (&data, "cap/setmode.txt", "the mode"),
         (&data, "cap/display.log", "taken over"),
     ] {
         assert_eq!(fs::read_to_string(place.join(name)).unwrap(), text, "{name}: {said}");
@@ -498,7 +499,7 @@ fn an_older_guests_folder_moves_first() {
     assert!(!did_any(&said, "task gpupv-agent") && !did_any(&said, "task someone-elses"), "{said}");
     let answer = answer(&said);
     assert!(
-        answer.starts_with(&format!("handing over; moved 8 from {}; moved the task ", old.display())),
+        answer.starts_with(&format!("handing over; moved 9 from {}; moved the task ", old.display())),
         "{said}"
     );
     assert!(
