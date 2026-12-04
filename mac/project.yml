@@ -138,6 +138,7 @@ targets:
       - App/Phase3Text.swift
       - App/Phase4Text.swift
       - App/Phase5Text.swift
+      - App/Phase6Text.swift
       - App/StartupPlan.swift
       - App/ProblemText.swift
       - App/LaunchdJob.swift
