@@ -213,4 +213,9 @@ void wm_kosm_cb_wait(obj_handle_t cmdbuf);
 enum WMTCommandBufferStatus wm_kosm_cb_status(obj_handle_t cmdbuf);
 obj_handle_t wm_kosm_cb_error(obj_handle_t cmdbuf);
 
+// wm_kosm_who.c: an environment variable that is exactly one character, and
+// whether this program stays off Kosmodrom.
+bool wm_kosm_env_is(const char *name, char ch);
+bool wm_kosm_process_skipped(void);
+
 #endif

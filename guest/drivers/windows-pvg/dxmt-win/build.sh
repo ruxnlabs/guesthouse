@@ -154,7 +154,7 @@ include="-I$src -I$src/../ruxnwddm -I$out/gen -I$out/pinned -I$out/src/src/winem
 wm_objs=
 wm_ec_objs=
 wm_x86_objs=
-for file in "$src/winemetal_pvg.c" "$src/wm_objects.c" "$src/wm_resources.c" "$src/wm_views.c" "$src/wm_pipelines.c" "$src/wm_commands.c" "$src/wm_memory.c" "$src/wm_residency.c" "$src/wm_heap.c" "$src/wm_helpers.c" "$src/translate.c" "$src/translate_blit.c" "$src/pvg_kmt.c" "$src/wm_shader.c" "$src/wm_surface.c" "$src/wm_place.c" "$src/wm_refused.c" "$src/pvg_wire_more.c" "$src/wm_kosm.c" "$src/wm_kosm_res.c" "$src/wm_kosm_state.c" "$src/wm_kosm_cb.c" "$src/wm_kosm_enc.c" "$out/gen/stubs.c" \
+for file in "$src/winemetal_pvg.c" "$src/wm_objects.c" "$src/wm_resources.c" "$src/wm_views.c" "$src/wm_pipelines.c" "$src/wm_commands.c" "$src/wm_memory.c" "$src/wm_residency.c" "$src/wm_heap.c" "$src/wm_helpers.c" "$src/translate.c" "$src/translate_blit.c" "$src/pvg_kmt.c" "$src/wm_shader.c" "$src/wm_surface.c" "$src/wm_place.c" "$src/wm_refused.c" "$src/pvg_wire_more.c" "$src/wm_kosm.c" "$src/wm_kosm_res.c" "$src/wm_kosm_state.c" "$src/wm_kosm_cb.c" "$src/wm_kosm_enc.c" "$src/wm_kosm_who.c" "$out/gen/stubs.c" \
 		"$out/pinned/pvg_wire.c"; do
 	base=$(basename "$file" .c)
 	# shellcheck disable=SC2086
