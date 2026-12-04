@@ -185,11 +185,7 @@ fn guest_logs_are_collected_over_agent_socket_when_asked_and_noted_when_declined
     fs::write(support.join("Machines/win/machine.json"), r#"{"name":"W","kind":"windows"}"#).unwrap();
     let places = Places { support: support.clone(), home: root.clone() };
 
-    let mut opted_out = Request {
-        machine: Some("win".into()),
-        include_guest_logs: false,
-        ..request()
-    };
+    let mut opted_out = Request { machine: Some("win".into()), include_guest_logs: false, ..request() };
     let found = collect::collect(&opted_out, &places);
     assert!(found.missing.iter().any(|(name, _)| name == "guest/logs"));
 
@@ -211,6 +207,8 @@ fn guest_logs_are_collected_over_agent_socket_when_asked_and_noted_when_declined
     opted_out.include_guest_logs = true;
     let found = collect::collect(&opted_out, &places);
     handle.join().unwrap();
-    assert!(found.items.iter().any(|(name, text)| name == "guest/guesthouse-driver.log" && text == "wddm ok\n"));
+    assert!(
+        found.items.iter().any(|(name, text)| name == "guest/guesthouse-driver.log" && text == "wddm ok\n")
+    );
     let _ = fs::remove_dir_all(root);
 }

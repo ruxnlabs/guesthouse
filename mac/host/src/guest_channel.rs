@@ -32,8 +32,8 @@ pub fn call(socket: &Path, request: &Value, timeout: Duration) -> Result<Value, 
     if !socket.exists() {
         return Err("The guest channel is not ready (machine may be stopped or pre-Phase 4).".into());
     }
-    let mut stream = UnixStream::connect(socket)
-        .map_err(|e| format!("Could not reach the guest agent: {e}"))?;
+    let mut stream =
+        UnixStream::connect(socket).map_err(|e| format!("Could not reach the guest agent: {e}"))?;
     let _ = stream.set_read_timeout(Some(timeout.max(CONNECT_TIMEOUT)));
     let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
 
@@ -47,13 +47,11 @@ pub fn call(socket: &Path, request: &Value, timeout: Duration) -> Result<Value, 
     let line = read_capped_line(&mut reader, LINE_CAP)
         .map_err(|e| format!("Guest agent response failed: {e}"))?
         .ok_or_else(|| "Guest agent closed the connection without answering.".to_owned())?;
-    let reply: Value = serde_json::from_str(line.trim())
-        .map_err(|_| "Guest agent sent a malformed reply.".to_owned())?;
+    let reply: Value =
+        serde_json::from_str(line.trim()).map_err(|_| "Guest agent sent a malformed reply.".to_owned())?;
     if reply.get("ok").and_then(Value::as_bool) != Some(true) {
-        let reason = reply
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("The guest agent refused the request.");
+        let reason =
+            reply.get("error").and_then(Value::as_str).unwrap_or("The guest agent refused the request.");
         return Err(reason.to_owned());
     }
     Ok(reply)
@@ -62,12 +60,7 @@ pub fn call(socket: &Path, request: &Value, timeout: Duration) -> Result<Value, 
 /// Checks whether the guest agent is running inside the guest (`windows` or `linux`).
 pub fn ping(socket: &Path) -> Result<String, String> {
     let reply = call(socket, &json!({ "op": "hello" }), RPC_TIMEOUT)?;
-    Ok(reply
-        .get("guest")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("guest")
-        .to_owned())
+    Ok(reply.get("guest").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("guest").to_owned())
 }
 
 /// Fetches recent guest-side logs for bug reports, keeping filenames safe and total bytes bounded.
@@ -107,10 +100,7 @@ pub fn collect_logs(socket: &Path) -> Result<Vec<(String, String)>, String> {
 
 fn sanitize_log_name(raw: &str) -> String {
     let file = Path::new(raw).file_name().and_then(|n| n.to_str()).unwrap_or("");
-    file.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .take(64)
-        .collect()
+    file.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).take(64).collect()
 }
 
 #[cfg(test)]
