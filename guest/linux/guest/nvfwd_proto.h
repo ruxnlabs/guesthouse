@@ -16,7 +16,7 @@
 
 enum { NVFWD_OP_OPEN = 1, NVFWD_OP_CLOSE, NVFWD_OP_IOCTL, NVFWD_OP_MMAP, NVFWD_OP_MUNMAP, NVFWD_OP_POLL,
        NVFWD_OP_SHOW_BUFFER, NVFWD_OP_SHOW_NEXT, NVFWD_OP_SHOW_FRAME, NVFWD_OP_SHOW_SURFACE, NVFWD_OP_SHOW_READING, NVFWD_OP_SHOW_RATE,
-       NVFWD_OP_REFUSED, NVFWD_OP_PIN_HELD };
+       NVFWD_OP_REFUSED, NVFWD_OP_PIN_HELD, NVFWD_OP_POLL_ARM };
 /*
  * MMAP of a file other than UVM's answers in a2 how the host maps that memory, so the guest can map it
  * the same way: NVFWD_MAP_KNOWN with one of the NVFWD_MAP_ values. A QEMU from before this leaves a2 as
@@ -25,6 +25,19 @@ enum { NVFWD_OP_OPEN = 1, NVFWD_OP_CLOSE, NVFWD_OP_IOCTL, NVFWD_OP_MMAP, NVFWD_O
 #define NVFWD_MAP_KNOWN (1ull << 63)
 #define NVFWD_MAP_CACHING_MASK 0xffull
 enum { NVFWD_MAP_CACHED = 1, NVFWD_MAP_UNCACHED, NVFWD_MAP_WRITE_COMBINED };
+/*
+ * BAR0 registers after the kick. A QEMU from before a register reads it as 0, so a guest that finds no
+ * feature there does as it always did.
+ */
+#define NVFWD_REG_FEATURES 16u
+/*
+ * The device wakes a file that waits, so the guest needn't ask again and again. POLL_ARM is POLL, and if
+ * nothing is ready the device watches the host's file and, once it is, sets the file's bit in BAR1 and
+ * sends MSI vector 0. The guest clears the bits it has read.
+ */
+#define NVFWD_FEATURE_WAKE 1u
+#define NVFWD_WAKE_BAR 1
+#define NVFWD_WAKE_FILES 4096u /* one bit for each file id the device hands out */
 /* What REFUSED answers: up to this many lines, one per kind of call the device turned down since it started. */
 #define NVFWD_REFUSED_MAX 64u
 #define NVFWD_REFUSED_LINE 48u

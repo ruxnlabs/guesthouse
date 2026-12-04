@@ -12297,3 +12297,337 @@ index 7df016e..aa1bcc5 100644
 -- 
 2.56.1
 
+From 31a5ea42b778d1aee38298305979b8225a2c75de Mon Sep 17 00:00:00 2001
+From: s3k000 <144541403+s3k000@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 18:12:44 +0100
+Subject: [PATCH] hw/misc/nvfwd: wake a guest's file when the host's is ready
+
+A guest's poll() on a driver file could only ask the device, and when
+nothing was ready ask again after 20 us. Each ask is a VM exit. An idle
+KDE desktop has half a dozen threads in poll() on the driver, and they
+kept about six host cores busy asking.
+
+Now the guest can leave a file with the device. POLL_ARM answers as POLL
+does, and if nothing is ready it hands the host's file to a thread that
+waits on all of them with epoll. When one is ready the thread sets the
+file's bit in a page in BAR1 and sends an MSI, and the guest wakes only
+the waiters on that file. Each file is watched once per ask, so a file
+that stays ready doesn't wake the guest over and over, and it is taken
+out of epoll before it is closed, as the driver can hold it longer.
+
+A guest finds this in a new register, NVFWD_REG_FEATURES. An older QEMU
+reads it as 0, so a new guest there asks on its timer as before, and an
+older guest here never sends POLL_ARM or turns the MSI on. If the host
+can't set it up, the register says no and the log says why.
+---
+ hw/misc/nvfwd/fds.c         |   2 +
+ hw/misc/nvfwd/meson.build   |   1 +
+ hw/misc/nvfwd/nvfwd.c       |   7 ++
+ hw/misc/nvfwd/nvfwd.h       |  13 +++-
+ hw/misc/nvfwd/nvfwd_proto.h |  15 +++-
+ hw/misc/nvfwd/wake.c        | 151 ++++++++++++++++++++++++++++++++++++
+ 6 files changed, 187 insertions(+), 2 deletions(-)
+ create mode 100644 hw/misc/nvfwd/wake.c
+
+diff --git a/hw/misc/nvfwd/fds.c b/hw/misc/nvfwd/fds.c
+index 667ac13..ec791f1 100644
+--- a/hw/misc/nvfwd/fds.c
++++ b/hw/misc/nvfwd/fds.c
+@@ -39,6 +39,7 @@ void fd_release(NvfwdState *s, uint32_t id)
+     }
+     qemu_mutex_unlock(&s->lock);
+     if (closing >= 0) {
++        wake_forget(s, closing);
+         close(closing);
+     }
+ }
+@@ -56,6 +57,7 @@ void fd_close(NvfwdState *s, uint32_t id)
+     }
+     qemu_mutex_unlock(&s->lock);
+     if (fd >= 0) {
++        wake_forget(s, fd);
+         close(fd);
+     }
+ }
+diff --git a/hw/misc/nvfwd/meson.build b/hw/misc/nvfwd/meson.build
+index 4a84020..6e94e46 100644
+--- a/hw/misc/nvfwd/meson.build
++++ b/hw/misc/nvfwd/meson.build
+@@ -18,6 +18,7 @@ nvfwd_ss = files(
+   'forward.c',
+   'window.c',
+   'show.c',
++  'wake.c',
+   'nvfwd.c',
+ )
+ system_ss.add(when: 'CONFIG_PCI', if_true: nvfwd_ss)
+diff --git a/hw/misc/nvfwd/nvfwd.c b/hw/misc/nvfwd/nvfwd.c
+index 96aa48b..a8ca66b 100644
+--- a/hw/misc/nvfwd/nvfwd.c
++++ b/hw/misc/nvfwd/nvfwd.c
+@@ -105,6 +105,9 @@ static void handle(NvfwdState *s, uint32_t slot)
+         r->ret = rc > 0 ? p.revents : 0;
+         break;
+     }
++    case NVFWD_OP_POLL_ARM:
++        do_poll_arm(s, r);
++        break;
+     default:
+         r->ret = -ENOSYS;
+     }
+@@ -123,6 +126,8 @@ static uint64_t mmio_read(void *opaque, hwaddr addr, unsigned size)
+         return NVFWD_MAGIC;
+     case 8:
+         return s->win_size;
++    case NVFWD_REG_FEATURES:
++        return s->wake_on ? NVFWD_FEATURE_WAKE : 0;
+     }
+     return 0;
+ }
+@@ -184,6 +189,7 @@ static void nvfwd_realize(PCIDevice *pdev, Error **errp)
+     for (i = 0; i < MAX_FDS; i++) {
+         s->fds[i] = s->fd_closing[i] = -1;
+     }
++    s->wake_epoll = -1;
+     for (i = 0; i < NVFWD_SLOTS; i++) {
+         if (!bounce_init(&s->bounce[i])) {
+             error_setg_errno(errp, errno, "nvfwd private buffers");
+@@ -242,6 +248,7 @@ static void nvfwd_realize(PCIDevice *pdev, Error **errp)
+                      PCI_BASE_ADDRESS_MEM_PREFETCH, &s->slots);
+     pci_register_bar(pdev, 4, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_TYPE_64 |
+                      PCI_BASE_ADDRESS_MEM_PREFETCH, &s->window);
++    wake_init(s);
+ }
+ 
+ static const Property nvfwd_props[] = {
+diff --git a/hw/misc/nvfwd/nvfwd.h b/hw/misc/nvfwd/nvfwd.h
+index b04a918..3745b98 100644
+--- a/hw/misc/nvfwd/nvfwd.h
++++ b/hw/misc/nvfwd/nvfwd.h
+@@ -3,7 +3,7 @@
+  * nvfwd: forwards NVIDIA driver calls from a Linux guest to the host's kernel driver.
+  *
+  * BAR0 is a kick register, BAR2 the call slots, BAR4 a window of guest physical space in which host
+- * mappings of /dev/nvidia* appear. A call runs on the vCPU thread that made it, without the BQL, so
++ * mappings of /dev/nvidia* appear. BAR1, with an MSI, says which of a guest's files are ready. A call runs on the vCPU thread that made it, without the BQL, so
+  * there is no hop to another process or thread. This header is what the parts of the device share.
+  */
+ #ifndef HW_MISC_NVFWD_H
+@@ -97,6 +97,12 @@ struct NvfwdState {
+     uint64_t max_vram, max_sysmem, max_uvm;
+     FILE *log;
+     uint64_t counters[8];
++    /* wake.c: files a guest waits on, and how it hears that they are ready */
++    MemoryRegion wake_region;
++    uint64_t *wake_bits; /* BAR1, NVFWD_WAKE_FILES bits */
++    int wake_epoll;
++    bool wake_on;
++    QemuThread wake_thread;
+ };
+ 
+ enum { K_IOCTL = 1, K_CTRL = 2, K_CLASS = 3, K_UVM = 4, K_MEMCLASS = 5, K_EMUCTRL = 6, K_LIMIT = 7, K_CLIENT = 8,
+@@ -122,6 +128,11 @@ void fd_release(NvfwdState *s, uint32_t id);
+ void fd_close(NvfwdState *s, uint32_t id);
+ void do_open(NvfwdState *s, struct nvfwd_req *r);
+ 
++/* wake.c */
++void wake_init(NvfwdState *s);
++void do_poll_arm(NvfwdState *s, struct nvfwd_req *r);
++void wake_forget(NvfwdState *s, int fd);
++
+ /* host_card.c */
+ bool host_card_open(NvfwdState *s, Error **errp);
+ 
+diff --git a/hw/misc/nvfwd/nvfwd_proto.h b/hw/misc/nvfwd/nvfwd_proto.h
+index a099270..dd8212c 100644
+--- a/hw/misc/nvfwd/nvfwd_proto.h
++++ b/hw/misc/nvfwd/nvfwd_proto.h
+@@ -16,7 +16,7 @@
+ 
+ enum { NVFWD_OP_OPEN = 1, NVFWD_OP_CLOSE, NVFWD_OP_IOCTL, NVFWD_OP_MMAP, NVFWD_OP_MUNMAP, NVFWD_OP_POLL,
+        NVFWD_OP_SHOW_BUFFER, NVFWD_OP_SHOW_NEXT, NVFWD_OP_SHOW_FRAME, NVFWD_OP_SHOW_SURFACE, NVFWD_OP_SHOW_READING, NVFWD_OP_SHOW_RATE,
+-       NVFWD_OP_REFUSED, NVFWD_OP_PIN_HELD };
++       NVFWD_OP_REFUSED, NVFWD_OP_PIN_HELD, NVFWD_OP_POLL_ARM };
+ /*
+  * MMAP of a file other than UVM's answers in a2 how the host maps that memory, so the guest can map it
+  * the same way: NVFWD_MAP_KNOWN with one of the NVFWD_MAP_ values. A QEMU from before this leaves a2 as
+@@ -25,6 +25,19 @@ enum { NVFWD_OP_OPEN = 1, NVFWD_OP_CLOSE, NVFWD_OP_IOCTL, NVFWD_OP_MMAP, NVFWD_O
+ #define NVFWD_MAP_KNOWN (1ull << 63)
+ #define NVFWD_MAP_CACHING_MASK 0xffull
+ enum { NVFWD_MAP_CACHED = 1, NVFWD_MAP_UNCACHED, NVFWD_MAP_WRITE_COMBINED };
++/*
++ * BAR0 registers after the kick. A QEMU from before a register reads it as 0, so a guest that finds no
++ * feature there does as it always did.
++ */
++#define NVFWD_REG_FEATURES 16u
++/*
++ * The device wakes a file that waits, so the guest needn't ask again and again. POLL_ARM is POLL, and if
++ * nothing is ready the device watches the host's file and, once it is, sets the file's bit in BAR1 and
++ * sends MSI vector 0. The guest clears the bits it has read.
++ */
++#define NVFWD_FEATURE_WAKE 1u
++#define NVFWD_WAKE_BAR 1
++#define NVFWD_WAKE_FILES 4096u /* one bit for each file id the device hands out */
+ /* What REFUSED answers: up to this many lines, one per kind of call the device turned down since it started. */
+ #define NVFWD_REFUSED_MAX 64u
+ #define NVFWD_REFUSED_LINE 48u
+diff --git a/hw/misc/nvfwd/wake.c b/hw/misc/nvfwd/wake.c
+new file mode 100644
+index 0000000..e99cd35
+--- /dev/null
++++ b/hw/misc/nvfwd/wake.c
+@@ -0,0 +1,151 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Waking a guest's file when the host's is ready. Without this a guest's poll() can only ask again
++ * and again, each time a VM exit, and an idle desktop with half a dozen waiters keeps several host
++ * cores busy doing it. With it, a waiter asks once and leaves its file here: a thread of its own
++ * waits on every such file with epoll, and tells the guest which are ready through a bitmap in BAR1
++ * and an MSI. See nvfwd.h.
++ */
++#include "qemu/osdep.h"
++#include "qemu/main-loop.h"
++#include "qapi/error.h"
++#include "hw/pci/msi.h"
++#include <poll.h>
++#include <sys/epoll.h>
++#include <sys/mman.h>
++#include "nvfwd.h"
++
++#define WAKE_VECTOR 0
++#define WAKE_BITS_BYTES 4096 /* a page, the least a BAR of RAM can be */
++#define WAKE_BATCH 64        /* files taken from one epoll_wait, all told with one interrupt */
++#define BITS_PER_WORD 64
++
++QEMU_BUILD_BUG_ON(MAX_FDS > NVFWD_WAKE_FILES);
++QEMU_BUILD_BUG_ON(NVFWD_WAKE_FILES / 8 > WAKE_BITS_BYTES);
++
++static void *wake_watch(void *opaque)
++{
++    NvfwdState *s = opaque;
++    struct epoll_event ready[WAKE_BATCH];
++
++    for (;;) {
++        int n = epoll_wait(s->wake_epoll, ready, WAKE_BATCH, -1);
++        int i;
++
++        if (n < 0) {
++            if (errno == EINTR) {
++                continue;
++            }
++            /* Nothing would wake a waiting guest from here on, so say so where someone will look. */
++            fprintf(s->log, "wake: epoll_wait failed, errno %d\n", errno);
++            fflush(s->log);
++            return NULL;
++        }
++        for (i = 0; i < n; i++) {
++            uint32_t id = ready[i].data.u32;
++
++            qatomic_or(&s->wake_bits[id / BITS_PER_WORD], 1ULL << (id % BITS_PER_WORD));
++        }
++        /*
++         * The bits go before the interrupt, and qatomic_or is a full barrier: a guest that has just
++         * cleared a word gets another interrupt for anything set after that.
++         */
++        bql_lock();
++        if (msi_enabled(&s->pdev)) {
++            msi_notify(&s->pdev, WAKE_VECTOR);
++        }
++        bql_unlock();
++    }
++}
++
++/*
++ * The device works without this, as it did before: a guest that finds no NVFWD_FEATURE_WAKE asks again
++ * on a timer. So a host that can't do it gets a line in the log and nothing worse.
++ */
++void wake_init(NvfwdState *s)
++{
++    Error *err = NULL;
++
++    s->wake_epoll = epoll_create1(EPOLL_CLOEXEC);
++    if (s->wake_epoll < 0) {
++        fprintf(s->log, "wake: off, epoll_create1 failed, errno %d\n", errno);
++        fflush(s->log);
++        return;
++    }
++    s->wake_bits = mmap(NULL, WAKE_BITS_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (s->wake_bits == MAP_FAILED) {
++        fprintf(s->log, "wake: off, no memory for the bitmap\n");
++        fflush(s->log);
++        close(s->wake_epoll);
++        s->wake_epoll = -1;
++        return;
++    }
++    if (msi_init(&s->pdev, 0, 1, true, false, &err)) {
++        fprintf(s->log, "wake: off, %s\n", error_get_pretty(err));
++        fflush(s->log);
++        error_free(err);
++        munmap(s->wake_bits, WAKE_BITS_BYTES);
++        close(s->wake_epoll);
++        s->wake_epoll = -1;
++        return;
++    }
++    memory_region_init_ram_ptr(&s->wake_region, OBJECT(s), "nvfwd-wake", WAKE_BITS_BYTES, s->wake_bits);
++    /* 32 bits, as BAR2 starts right after it. Plain memory, so prefetchable like the slots. */
++    pci_register_bar(&s->pdev, NVFWD_WAKE_BAR, PCI_BASE_ADDRESS_SPACE_MEMORY | PCI_BASE_ADDRESS_MEM_PREFETCH,
++                     &s->wake_region);
++    qemu_thread_create(&s->wake_thread, "nvfwd-wake", wake_watch, s, QEMU_THREAD_DETACHED);
++    s->wake_on = true;
++}
++
++/*
++ * The file is held by the caller, so no close can come between the check and the watch. A file that
++ * is ready goes back at once, as POLL would. Otherwise it is watched once: EPOLLONESHOT, because the
++ * guest asks again after each wake, and a file that stays ready would wake it over and over.
++ */
++void do_poll_arm(NvfwdState *s, struct nvfwd_req *r)
++{
++    int fd = host_fd(s, r->fdid);
++    struct pollfd p = { .fd = fd, .events = r->a0 };
++    struct epoll_event watch = { .events = (r->a0 & (EPOLLIN | EPOLLPRI | EPOLLOUT)) | EPOLLONESHOT,
++                                 .data.u32 = r->fdid };
++    int rc;
++
++    if (!s->wake_on) {
++        r->ret = -ENOSYS;
++        return;
++    }
++    if (fd < 0) {
++        r->ret = -EBADF;
++        return;
++    }
++    rc = poll(&p, 1, 0);
++    if (rc > 0) {
++        r->ret = p.revents;
++        return;
++    }
++    /* Another vCPU may arm the same file at the same time, so either can find the other's entry. */
++    for (;;) {
++        if (!epoll_ctl(s->wake_epoll, EPOLL_CTL_MOD, fd, &watch)) {
++            break;
++        }
++        if (errno == ENOENT && !epoll_ctl(s->wake_epoll, EPOLL_CTL_ADD, fd, &watch)) {
++            break;
++        }
++        if (errno != ENOENT && errno != EEXIST) {
++            r->ret = -errno;
++            return;
++        }
++    }
++    r->ret = 0;
++}
++
++/*
++ * Before a file is closed. epoll forgets a file only once nothing holds it, and the host's driver can
++ * hold one past its close, so it is taken out here, before its id goes to another file.
++ */
++void wake_forget(NvfwdState *s, int fd)
++{
++    if (s->wake_epoll >= 0) {
++        epoll_ctl(s->wake_epoll, EPOLL_CTL_DEL, fd, NULL);
++    }
++}
+-- 
+2.56.1
+
