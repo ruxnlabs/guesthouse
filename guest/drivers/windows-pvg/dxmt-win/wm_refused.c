@@ -215,8 +215,8 @@ void wm_refused_dump(const char *what, const uint32_t *ids, const uint32_t *flag
 		char line[160];
 
 		// Said in the driver's log too, which a run collects.
-		snprintf(line, sizeof(line), "%s: a command buffer, as %s (beside the driver's log, or C:\\ruxnlog in "
-			 "lab builds, or as keptbin lines in winemetal's log)", ok ? "kept" : "not kept", name);
+		snprintf(line, sizeof(line), "%s: a command buffer, as %s (beside the driver's log, or as keptbin lines in winemetal's log)",
+			 ok ? "kept" : "not kept", name);
 		wm_umd_line(line);
 	}
 }
@@ -244,7 +244,11 @@ static HANDLE open_inflight_file(const char *prefix, const char *ext)
 		swprintf(slash + 1, MAX_PATH - (size_t)(slash + 1 - path), L"%hs-%lu.%hs",
 			 prefix, GetCurrentProcessId(), ext);
 	} else {
+#ifdef RUXN_LAB_LOG
 		swprintf(path, MAX_PATH, L"C:\\ruxnlog\\%hs-%lu.%hs", prefix, GetCurrentProcessId(), ext);
+#else
+		return INVALID_HANDLE_VALUE;
+#endif
 	}
 	return CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
 			   FILE_ATTRIBUTE_NORMAL, NULL);

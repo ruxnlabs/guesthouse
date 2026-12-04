@@ -710,7 +710,7 @@ static bool exec_cb(struct command_buffer *cb, bool queue, uint64_t *stamp_out)
 			wm_say_listed_non_resources(cb);
 		if (!sent && !cb->why[0])
 			snprintf(cb->why, sizeof(cb->why), "the device refused the %s of %u segments and %u resources "
-				 "(status 0x%08lx; the first refused ones are kept as C:\\ruxnlog\\refused-PID-N.bin when that folder exists)",
+				 "(status 0x%08lx; the first refused ones are kept as refused-PID-N.bin beside the driver's log)",
 				 op, cb->segments, cb->resources.count, (unsigned long)wm_last_status);
 		wm_refused_dump(sent ? op : "refused", cb->resources.ids, cb->resources.flags,
 				cb->resources.count, segments, sizes, cb->segments);
