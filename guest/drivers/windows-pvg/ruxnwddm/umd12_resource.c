@@ -151,6 +151,7 @@ static HRESULT allocate_kernel12(UMD12_DEVICE *dev, UMD12_RESOURCE *r, BOOL shar
 	info.width = (UINT)r->desc.Width;
 	info.height = r->desc.Height ? r->desc.Height : 1;
 	info.pitch = RUXNWDDM_SURFACE_WIDTH(info.width) * (r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 1u : bpp);
+	info.api_format = r->display ? r->desc.Format : 0;
 	info.size = (UINT64)info.width * info.height * bpp;
 	if (!info.size)
 		info.size = BYTES_PER_PIXEL;

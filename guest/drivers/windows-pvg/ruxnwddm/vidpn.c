@@ -223,6 +223,12 @@ static NTSTATUS add_source_mode(const RUXNWDDM_ADAPTER *a,
 	status = add_source_mode_fmt(set_if, set, width, height, D3DDDIFMT_A8R8G8B8,
 				     RUXNWDDM_BYTES_PER_PIXEL, D3DKMDT_CB_SCRGB);
 	if (NT_SUCCESS(status) && a->full)
+		status = add_source_mode_fmt(set_if, set, width, height, D3DDDIFMT_A8B8G8R8,
+					     RUXNWDDM_BYTES_PER_PIXEL, D3DKMDT_CB_SCRGB);
+	if (NT_SUCCESS(status) && a->full)
+		status = add_source_mode_fmt(set_if, set, width, height, D3DDDIFMT_A2B10G10R10,
+					     RUXNWDDM_BYTES_PER_PIXEL, D3DKMDT_CB_SCRGB);
+	if (NT_SUCCESS(status) && a->full)
 		status = add_source_mode_fmt(set_if, set, width, height, D3DDDIFMT_A16B16G16R16F,
 					     8, D3DKMDT_CB_SCRGB);
 	return status;

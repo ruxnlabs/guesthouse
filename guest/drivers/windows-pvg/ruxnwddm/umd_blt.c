@@ -38,6 +38,18 @@ static const char shader_text[] =
 	"}\n"
 	"float4 ps(v i) : SV_Target { return float4(picture.Sample(sampled, i.uv).rgb, 1); }\n";
 
+#define UMD_BLT_CACHE	8
+
+struct umd_blt_pair {
+	ULONG64 src_token, dst_token;
+	ID3D11Texture2D *src, *dst;
+	ID3D11ShaderResourceView *srv;
+	ID3D11RenderTargetView *rtv;
+	UINT src_width, src_height, src_format;
+	UINT width, height, dst_format;
+	ULONG last_used;
+};
+
 struct umd_blt {
 	ID3D11Device1 *device;
 	ID3D11DeviceContext1 *context;
@@ -46,12 +58,9 @@ struct umd_blt {
 	ID3D11SamplerState *sampler;
 	ID3D11Buffer *cb;
 	BOOL broken;			// something could not be made: no more tries
-	ULONG64 src_token, dst_token;
-	ID3D11Texture2D *src, *dst;
-	ID3D11ShaderResourceView *srv;
-	ID3D11RenderTargetView *rtv;
-	UINT src_width, src_height, src_format;
-	UINT width, height, dst_format;
+	struct umd_blt_pair pairs[UMD_BLT_CACHE];
+	struct umd_blt_pair *copy_pair;
+	ULONG use_clock;
 	ULONG presents;
 };
 
@@ -71,6 +80,26 @@ static UINT concrete_format(UINT fmt)
 	}
 }
 
+static UINT primary_read_format(UINT fmt)
+{
+	switch (fmt) {
+	case DXGI_FORMAT_R8G8B8A8_UNORM:
+	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+	case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+		return DXGI_FORMAT_R8G8B8A8_UNORM;
+	case DXGI_FORMAT_R10G10B10A2_UNORM:
+	case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+		return DXGI_FORMAT_R10G10B10A2_UNORM;
+	default:
+		return concrete_format(fmt);
+	}
+}
+
+static ULONG64 inner_token_of(const UMD_RESOURCE *r)
+{
+	return r->inner_token ? r->inner_token : r->surface_token;
+}
+
 static void release(IUnknown **u)
 {
 	if (*u) {
@@ -79,15 +108,23 @@ static void release(IUnknown **u)
 	}
 }
 
+static void drop_pair(struct umd_blt *b, struct umd_blt_pair *p)
+{
+	release((IUnknown **)&p->srv);
+	release((IUnknown **)&p->rtv);
+	release((IUnknown **)&p->src);
+	release((IUnknown **)&p->dst);
+	if (b->copy_pair == p)
+		b->copy_pair = NULL;
+	umd_zero(p, sizeof(*p));
+}
+
 static void drop_surfaces(struct umd_blt *b)
 {
-	release((IUnknown **)&b->srv);
-	release((IUnknown **)&b->rtv);
-	release((IUnknown **)&b->src);
-	release((IUnknown **)&b->dst);
-	b->src_token = b->dst_token = 0;
-	b->src_width = b->src_height = b->src_format = 0;
-	b->width = b->height = b->dst_format = 0;
+	UINT i;
+
+	for (i = 0; i < UMD_BLT_CACHE; i++)
+		drop_pair(b, &b->pairs[i]);
 }
 
 // The kernel driver's note of where this surface was last blt to.
@@ -204,45 +241,71 @@ static HRESULT surface_texture(struct umd_blt *b, ULONG64 token, UINT width, UIN
 	return ID3D11Device1_CreateTexture2D(b->device, &d, NULL, out);
 }
 
-static HRESULT take_surfaces_direct(struct umd_blt *b, ULONG64 src_tok, UINT sw, UINT sh, UINT sf,
-				    ULONG64 dst_tok, UINT dw, UINT dh, UINT df)
+static HRESULT take_surfaces_direct(struct umd_blt *b, struct umd_blt_pair *p, ULONG64 src_tok, UINT sw, UINT sh,
+				    UINT sf, ULONG64 dst_tok, UINT dw, UINT dh, UINT df)
 {
 	HRESULT hr;
 
-	drop_surfaces(b);
-	hr = surface_texture(b, src_tok, sw, sh, sf, D3D11_BIND_SHADER_RESOURCE, &b->src);
+	drop_pair(b, p);
+	hr = surface_texture(b, src_tok, sw, sh, sf, D3D11_BIND_SHADER_RESOURCE, &p->src);
 	if (SUCCEEDED(hr))
-		hr = surface_texture(b, dst_tok, dw, dh, df, D3D11_BIND_RENDER_TARGET, &b->dst);
+		hr = surface_texture(b, dst_tok, dw, dh, df, D3D11_BIND_RENDER_TARGET, &p->dst);
 	if (SUCCEEDED(hr))
-		hr = ID3D11Device1_CreateShaderResourceView(b->device, (ID3D11Resource *)b->src, NULL, &b->srv);
+		hr = ID3D11Device1_CreateShaderResourceView(b->device, (ID3D11Resource *)p->src, NULL, &p->srv);
 	if (SUCCEEDED(hr))
-		hr = ID3D11Device1_CreateRenderTargetView(b->device, (ID3D11Resource *)b->dst, NULL, &b->rtv);
+		hr = ID3D11Device1_CreateRenderTargetView(b->device, (ID3D11Resource *)p->dst, NULL, &p->rtv);
 	if (FAILED(hr)) {
-		drop_surfaces(b);
+		drop_pair(b, p);
 		return hr;
 	}
-	b->src_token = src_tok;
-	b->dst_token = dst_tok;
-	b->src_width = sw;
-	b->src_height = sh;
-	b->src_format = sf;
-	b->width = dw;
-	b->height = dh;
-	b->dst_format = df;
+	p->src_token = src_tok;
+	p->dst_token = dst_tok;
+	p->src_width = sw;
+	p->src_height = sh;
+	p->src_format = sf;
+	p->width = dw;
+	p->height = dh;
+	p->dst_format = df;
 	return S_OK;
 }
 
-// The program's surface and the compositor's, when the kernel names a new
-// destination for it.
-static HRESULT take_surfaces(struct umd_blt *b, const UMD_RESOURCE *src, const struct ruxnwddm_escape_blt_dest *q)
+static struct umd_blt_pair *get_pair(struct umd_blt *b, ULONG64 src_tok, UINT sw, UINT sh, UINT sf,
+				     ULONG64 dst_tok, UINT dw, UINT dh, UINT df)
 {
-	return take_surfaces_direct(b, src->surface_token, src->width, src->height, concrete_format(src->format),
-				    q->dst_token, q->width, q->height, concrete_format(q->format));
+	struct umd_blt_pair *slot = NULL;
+	HRESULT hr;
+	UINT i;
+
+	for (i = 0; i < UMD_BLT_CACHE; i++) {
+		struct umd_blt_pair *p = &b->pairs[i];
+
+		if (p->src_token == src_tok && p->dst_token == dst_tok && p->src_width == sw && p->src_height == sh &&
+		    p->src_format == sf && p->width == dw && p->height == dh && p->dst_format == df) {
+			p->last_used = ++b->use_clock;
+			return p;
+		}
+		if (!p->dst && !slot)
+			slot = p;
+	}
+	if (!slot) {
+		slot = &b->pairs[0];
+		for (i = 1; i < UMD_BLT_CACHE; i++) {
+			if (b->pairs[i].last_used < slot->last_used)
+				slot = &b->pairs[i];
+		}
+	}
+	hr = take_surfaces_direct(b, slot, src_tok, sw, sh, sf, dst_tok, dw, dh, df);
+	if (FAILED(hr)) {
+		umd_log("blt: the surfaces could not be taken", (ULONG)hr);
+		return NULL;
+	}
+	slot->last_used = ++b->use_clock;
+	return slot;
 }
 
 // The draw, waited for: what is written next is ready for the display or compositor.
-static void draw_rect(struct umd_blt *b, float u0, float v0, float u1, float v1, float dx, float dy, float dw,
-		      float dh)
+static void draw_rect(struct umd_blt *b, struct umd_blt_pair *p, float u0, float v0, float u1, float v1, float dx,
+		      float dy, float dw, float dh)
 {
 	D3D11_VIEWPORT vp = { dx, dy, dw, dh, 0, 1 };
 	D3D11_QUERY_DESC qd = { D3D11_QUERY_EVENT, 0 };
@@ -257,13 +320,13 @@ static void draw_rect(struct umd_blt *b, float u0, float v0, float u1, float v1,
 		umd_copy(m.pData, rect, sizeof(rect));
 		ID3D11DeviceContext1_Unmap(b->context, (ID3D11Resource *)b->cb, 0);
 	}
-	ID3D11DeviceContext1_OMSetRenderTargets(b->context, 1, &b->rtv, NULL);
+	ID3D11DeviceContext1_OMSetRenderTargets(b->context, 1, &p->rtv, NULL);
 	ID3D11DeviceContext1_RSSetViewports(b->context, 1, &vp);
 	ID3D11DeviceContext1_IASetPrimitiveTopology(b->context, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	ID3D11DeviceContext1_VSSetShader(b->context, b->vs, NULL, 0);
 	ID3D11DeviceContext1_VSSetConstantBuffers(b->context, 0, 1, &b->cb);
 	ID3D11DeviceContext1_PSSetShader(b->context, b->ps, NULL, 0);
-	ID3D11DeviceContext1_PSSetShaderResources(b->context, 0, 1, &b->srv);
+	ID3D11DeviceContext1_PSSetShaderResources(b->context, 0, 1, &p->srv);
 	ID3D11DeviceContext1_PSSetSamplers(b->context, 0, 1, &b->sampler);
 	ID3D11DeviceContext1_Draw(b->context, 3, 0);
 	if (SUCCEEDED(ID3D11Device1_CreateQuery(b->device, &qd, &query))) {
@@ -282,24 +345,73 @@ void umd_blt_copy(UMD_DEVICE *dev, UMD_RESOURCE *src)
 {
 	struct ruxnwddm_escape_blt_dest q;
 	struct umd_blt *b;
+	ULONG64 src_tok;
 
 	if (!dev->inner || !src || !src->surface_token)
 		return;
+	src_tok = inner_token_of(src);
+	umd_lock(dev);
 	b = ensure_copier(dev);
-	if (!b || b->broken)
+	if (!b || b->broken) {
+		umd_unlock(dev);
 		return;
-	if ((!b->dst || b->src_token != src->surface_token || ++b->presents % ASK_EVERY == 0) &&
+	}
+	if ((!b->copy_pair || b->copy_pair->src_token != src_tok || ++b->presents % ASK_EVERY == 0) &&
 	    ask(dev, src->surface_token, &q) &&
-	    (q.dst_token != b->dst_token || src->surface_token != b->src_token)) {
-		HRESULT hr = take_surfaces(b, src, &q);
-
+	    (!b->copy_pair || q.dst_token != b->copy_pair->dst_token || src_tok != b->copy_pair->src_token)) {
+		b->copy_pair = get_pair(b, src_tok, src->width, src->height, concrete_format(src->format), q.dst_token,
+					q.width, q.height, concrete_format(q.format));
 		umd_log("blt: destination token, and the result of taking it", q.dst_token);
 		umd_log("blt: destination format, width, height", (ULONG64)q.format << 32 | q.width << 16 | q.height);
-		if (FAILED(hr))
-			umd_log("blt: the surfaces could not be taken", (ULONG)hr);
 	}
-	if (b->dst)
-		draw_rect(b, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, (float)b->width, (float)b->height);
+	if (b->copy_pair) {
+		b->copy_pair->last_used = ++b->use_clock;
+		draw_rect(b, b->copy_pair, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, (float)b->copy_pair->width,
+			  (float)b->copy_pair->height);
+	}
+	umd_unlock(dev);
+}
+
+// Before flipping a non-BGRA primary: GPU-only format conversion into its BGRA8 display surface.
+void umd_blt_convert_primary(UMD_DEVICE *dev, UMD_RESOURCE *src)
+{
+	struct umd_blt *b;
+	struct umd_blt_pair *p;
+
+	if (!dev || !dev->inner || !src || !src->inner_token || !src->surface_token || !src->width || !src->height)
+		return;
+	umd_lock(dev);
+	b = ensure_copier(dev);
+	if (b && !b->broken) {
+		p = get_pair(b, src->inner_token, src->width, src->height, primary_read_format(src->format),
+			     src->surface_token, src->width, src->height, DXGI_FORMAT_B8G8R8A8_UNORM);
+		if (p)
+			draw_rect(b, p, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, (float)src->width, (float)src->height);
+	}
+	umd_unlock(dev);
+}
+
+void umd_blt_forget(UMD_DEVICE *dev, ULONG64 tok1, ULONG64 tok2)
+{
+	struct umd_blt *b;
+	UINT i;
+
+	if (!dev || (!tok1 && !tok2))
+		return;
+	umd_lock(dev);
+	b = dev->blt;
+	if (b) {
+		for (i = 0; i < UMD_BLT_CACHE; i++) {
+			struct umd_blt_pair *p = &b->pairs[i];
+
+			if (!p->dst && !p->src)
+				continue;
+			if ((tok1 && (p->src_token == tok1 || p->dst_token == tok1)) ||
+			    (tok2 && (p->src_token == tok2 || p->dst_token == tok2)))
+				drop_pair(b, p);
+		}
+	}
+	umd_unlock(dev);
 }
 
 // GPU-only DXGI Blt/Blt1 between two resources (format conversion and sub-rect scaling).
@@ -358,26 +470,23 @@ HRESULT umd_blt_resources(UMD_DEVICE *dev, UMD_RESOURCE *src, UINT src_sub, cons
 		umd_unlock(dev);
 		return S_OK;
 	}
-	if (src->surface_token && dst->surface_token && src_sub == 0 && dst_sub == 0) {
+	if (inner_token_of(src) && inner_token_of(dst) && src_sub == 0 && dst_sub == 0) {
+		ULONG64 src_tok = inner_token_of(src);
+		ULONG64 dst_tok = inner_token_of(dst);
+		struct umd_blt_pair *p;
 		struct umd_blt *b;
 
 		umd_inner_wait(dev);
+		umd_lock(dev);
 		b = ensure_copier(dev);
-		if (!b || b->broken)
-			return S_OK;
-		if (!b->dst || b->src_token != src->surface_token || b->dst_token != dst->surface_token ||
-		    b->src_width != src->width || b->src_height != src->height || b->src_format != sf ||
-		    b->width != dst->width || b->height != dst->height || b->dst_format != df) {
-			HRESULT hr = take_surfaces_direct(b, src->surface_token, src->width, src->height, sf,
-							  dst->surface_token, dst->width, dst->height, df);
-
-			if (FAILED(hr))
-				umd_log("dxgi blt: take_surfaces failed", (ULONG)hr);
+		if (b && !b->broken) {
+			p = get_pair(b, src_tok, src->width, src->height, sf, dst_tok, dst->width, dst->height, df);
+			if (p)
+				draw_rect(b, p, (float)sr.left / src->width, (float)sr.top / src->height,
+					  (float)sr.right / src->width, (float)sr.bottom / src->height, (float)dr.left,
+					  (float)dr.top, (float)dw, (float)dh);
 		}
-		if (b->dst)
-			draw_rect(b, (float)sr.left / src->width, (float)sr.top / src->height,
-				  (float)sr.right / src->width, (float)sr.bottom / src->height, (float)dr.left,
-				  (float)dr.top, (float)dw, (float)dh);
+		umd_unlock(dev);
 		return S_OK;
 	}
 	if (!logged_skip) {

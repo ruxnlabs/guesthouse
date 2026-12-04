@@ -26,8 +26,13 @@
 // DXGI_FORMAT numbers of the non-32-bpp surface formats; the kernel has no dxgiformat.h.
 #define FORMAT_R16G16B16A16_TYPELESS	9
 #define FORMAT_R16G16B16A16_FLOAT	10
+#define FORMAT_R10G10B10A2_TYPELESS	23
+#define FORMAT_R10G10B10A2_UNORM	24
+#define FORMAT_R8G8B8A8_TYPELESS	27
+#define FORMAT_R8G8B8A8_UNORM		28
 #define FORMAT_R8_UNORM			61
 #define FORMAT_A8_UNORM			65
+#define FORMAT_B8G8R8A8_UNORM		87
 
 #define POOL_TAG		'awxR'
 #define APERTURE_SEGMENT_SET	0x1	// segment 1, the only one
@@ -200,10 +205,12 @@ static D3DDDIFORMAT ddi_format(unsigned int dxgi)
 	case 88:	// DXGI_FORMAT_B8G8R8X8_UNORM
 	case 93:	// DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
 		return D3DDDIFMT_X8R8G8B8;
-	case 28:	// DXGI_FORMAT_R8G8B8A8_UNORM
+	case FORMAT_R8G8B8A8_TYPELESS:
+	case FORMAT_R8G8B8A8_UNORM:
 	case 29:	// DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
 		return D3DDDIFMT_A8B8G8R8;
-	case 24:	// DXGI_FORMAT_R10G10B10A2_UNORM
+	case FORMAT_R10G10B10A2_TYPELESS:
+	case FORMAT_R10G10B10A2_UNORM:
 		return D3DDDIFMT_A2B10G10R10;
 	case 10:	// DXGI_FORMAT_R16G16B16A16_FLOAT
 		return D3DDDIFMT_A16B16G16R16F;
@@ -227,13 +234,29 @@ NTSTATUS ruxnwddm_describe_allocation(RUXNWDDM_ADAPTER *a, DXGKARG_DESCRIBEALLOC
 	hz = (ULONG)InterlockedCompareExchange(&a->active_refresh_hz, 0, 0);
 	args->Width = al->info.width;
 	args->Height = al->info.height;
-	args->Format = ddi_format(al->info.format);
+	args->Format = ddi_format(al->info.api_format ? al->info.api_format : al->info.format);
 	args->MultisampleMethod.NumSamples = 1;
 	args->MultisampleMethod.NumQualityLevels = 0;
 	args->RefreshRate.Numerator = hz ? hz : RUXNWDDM_REFRESH_HZ;
 	args->RefreshRate.Denominator = 1;
 	args->PrivateDriverFormatAttribute = 0;
 	return STATUS_SUCCESS;
+}
+
+static unsigned int standard_alloc_format(D3DDDIFORMAT ddi_fmt, UINT *bpp)
+{
+	*bpp = BYTES_PER_PIXEL;
+	switch (ddi_fmt) {
+	case D3DDDIFMT_A16B16G16R16F:
+		*bpp = 8;
+		return FORMAT_R16G16B16A16_FLOAT;
+	case D3DDDIFMT_A8B8G8R8:
+		return FORMAT_R8G8B8A8_UNORM;
+	case D3DDDIFMT_A2B10G10R10:
+		return FORMAT_R10G10B10A2_UNORM;
+	default:
+		return FORMAT_B8G8R8A8_UNORM;
+	}
 }
 
 // Windows' own allocations for the desktop: a primary the size of the mode,
@@ -254,25 +277,19 @@ NTSTATUS ruxnwddm_standard_allocation(RUXNWDDM_ADAPTER *a,
 	RtlZeroMemory(info, sizeof(*info));
 	info->magic = RUXNWDDM_UMD_MAGIC;
 	info->kind = RUXNWDDM_ALLOC_TEXTURE;
-	info->format = 87;	// DXGI_FORMAT_B8G8R8A8_UNORM
+	info->format = FORMAT_B8G8R8A8_UNORM;
 
 	switch (args->StandardAllocationType) {
 	case D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE:
 		width = args->pCreateSharedPrimarySurfaceData->Width;
 		height = args->pCreateSharedPrimarySurfaceData->Height;
-		if (args->pCreateSharedPrimarySurfaceData->Format == D3DDDIFMT_A16B16G16R16F) {
-			info->format = FORMAT_R16G16B16A16_FLOAT;
-			bpp = 8;
-		}
+		info->format = standard_alloc_format(args->pCreateSharedPrimarySurfaceData->Format, &bpp);
 		info->flags = RUXNWDDM_ALLOC_PRIMARY | RUXNWDDM_ALLOC_SHARED;
 		break;
 	case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE:
 		width = args->pCreateShadowSurfaceData->Width;
 		height = args->pCreateShadowSurfaceData->Height;
-		if (args->pCreateShadowSurfaceData->Format == D3DDDIFMT_A16B16G16R16F) {
-			info->format = FORMAT_R16G16B16A16_FLOAT;
-			bpp = 8;
-		}
+		info->format = standard_alloc_format(args->pCreateShadowSurfaceData->Format, &bpp);
 		args->pCreateShadowSurfaceData->Pitch = width * bpp;
 		info->flags = RUXNWDDM_ALLOC_CPU_READ;
 		break;

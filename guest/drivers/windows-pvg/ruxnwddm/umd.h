@@ -89,8 +89,10 @@ typedef struct umd_resource {
 	// The drawing way: the inner resource, its shape, and its views.
 	struct ID3D11Resource *inner;
 	struct ID3D11Resource *inner_uv;	// UV plane (R8G8) for planar NV12
+	struct ID3D11Resource *display;	// BGRA8 surface copy for non-BGRA primaries
 	UINT mip_levels, array_size, depth, samples;
-	ULONG64 surface_token;		// its pixels are a device surface (ruxnwddm_umd.h)
+	ULONG64 surface_token;		// displayed surface (ruxnwddm_umd.h)
+	ULONG64 inner_token;		// inner surface token when display != NULL
 	BOOL opened;			// another process made it (OpenResource)
 	struct umd_view *views;
 } UMD_RESOURCE;

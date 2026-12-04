@@ -103,14 +103,51 @@ static BOOL fits_surface(const UMD_RESOURCE *r, const D3D11DDIARG_CREATERESOURCE
 		r->format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || r->format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
 		r->format == DXGI_FORMAT_R16G16B16A16_FLOAT || r->format == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
 		r->format == DXGI_FORMAT_A8_UNORM || r->format == DXGI_FORMAT_R8_UNORM ||
-		r->format == DXGI_FORMAT_R10G10B10A2_UNORM || r->format == DXGI_FORMAT_R10G10B10A2_TYPELESS ||
-		// RGBA8 shares the same four bytes a pixel, read the same way
-		// by maker and opener; never a primary, which the display would
-		// show with red and blue swapped (helper scene surface-rgba; run
-		// rn30: Notepad's tab row is such a shared texture).
+		// RGBA8 / R10G10B10A2 share 4 bytes/pixel read identically by
+		// maker and opener, never directly as a primary which the
+		// display reads as BGRA8 (converted via r->display instead).
 		(!r->primary && (r->format == DXGI_FORMAT_R8G8B8A8_UNORM ||
 				 r->format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
-				 r->format == DXGI_FORMAT_R8G8B8A8_TYPELESS)));
+				 r->format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
+				 r->format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+				 r->format == DXGI_FORMAT_R10G10B10A2_TYPELESS)));
+}
+
+static BOOL convertible_primary(const UMD_RESOURCE *r, const D3D11DDIARG_CREATERESOURCE *args)
+{
+	return r->primary && r->type == D3D10DDIRESOURCE_TEXTURE2D && r->mip_levels == 1 && r->array_size == 1 &&
+	       args->SampleDesc.Count <= 1 &&
+	       (r->format == DXGI_FORMAT_R8G8B8A8_UNORM || r->format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+		r->format == DXGI_FORMAT_R8G8B8A8_TYPELESS || r->format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+		r->format == DXGI_FORMAT_R10G10B10A2_TYPELESS);
+}
+
+static HRESULT make_primary_display(UMD_DEVICE *dev, UMD_RESOURCE *r)
+{
+	D3D11_TEXTURE2D_DESC d = { 0 };
+	HRESULT hr;
+
+	d.Width = r->width;
+	d.Height = r->height;
+	d.MipLevels = 1;
+	d.ArraySize = 1;
+	d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+	d.SampleDesc.Count = 1;
+	d.Usage = D3D11_USAGE_DEFAULT;
+	d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+	if (!umd_inner_surface_next(r->width, r->height))
+		return E_FAIL;
+	hr = umd_inner_checked(ID3D11Device1_CreateTexture2D(dev->inner, &d, NULL,
+							     (ID3D11Texture2D **)&r->display),
+			       (void **)&r->display);
+	if (SUCCEEDED(hr))
+		r->surface_token = umd_inner_surface_token();
+	if (SUCCEEDED(hr) && !r->surface_token) {
+		ID3D11Resource_Release(r->display);
+		r->display = NULL;
+		hr = E_FAIL;
+	}
+	return hr;
 }
 
 static UINT nv12_pitch(UINT width)
@@ -293,7 +330,7 @@ static HRESULT allocate(UMD_DEVICE *dev, UMD_RESOURCE *r, const D3D11DDIARG_CREA
 	struct ruxnwddm_alloc_info info;
 	D3DDDI_ALLOCATIONINFO ai;
 	D3DDDICB_ALLOCATE cb;
-	UINT bpp = surface_bpp(r->format);
+	UINT bpp = surface_bpp(r->display ? DXGI_FORMAT_B8G8R8A8_UNORM : r->format);
 	HRESULT hr;
 
 	umd_zero(&info, sizeof(info));
@@ -302,11 +339,12 @@ static HRESULT allocate(UMD_DEVICE *dev, UMD_RESOURCE *r, const D3D11DDIARG_CREA
 	info.flags = (r->primary ? RUXNWDDM_ALLOC_PRIMARY : 0) |
 		     ((r->misc & D3D10_DDI_RESOURCE_MISC_SHARED) ? RUXNWDDM_ALLOC_SHARED : 0) |
 		     (r->surface_token ? RUXNWDDM_ALLOC_SURFACE : 0);
-	info.format = r->format;
+	info.format = r->display ? DXGI_FORMAT_B8G8R8A8_UNORM : r->format;
 	info.width = r->width;
 	info.height = r->height;
 	info.pitch = RUXNWDDM_SURFACE_WIDTH(r->width) * bpp;
-	info.size = r->bytes;
+	info.api_format = r->display ? r->format : 0;
+	info.size = r->display ? ((SIZE_T)r->width * r->height * bpp) : r->bytes;
 	info.surface_token = r->surface_token;
 
 	umd_zero(&ai, sizeof(ai));
@@ -358,7 +396,23 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREAT
 	umd_lock(dev);
 	// Asked just before the texture is made, in this thread: winemetal
 	// takes the request with the next texture of this size.
-	if (needs_kernel(r) && fits_surface(r, args) && umd_inner_surface_next(r->width, r->height)) {
+	if (convertible_primary(r, args) && umd_inner_surface_next(r->width, r->height)) {
+		umd_inner_clear_failures();
+		hr = umd_inner_checked(make_inner(dev, r, args), (void **)&r->inner);
+		r->inner_token = umd_inner_surface_token();
+		if (SUCCEEDED(hr) && r->inner_token) {
+			umd_inner_clear_failures();
+			hr = make_primary_display(dev, r);
+		} else if (SUCCEEDED(hr)) {
+			hr = E_FAIL;
+		}
+		if (FAILED(hr) && r->inner) {
+			ID3D11Resource_Release(r->inner);
+			r->inner = NULL;
+			r->inner_token = 0;
+		}
+		umd_log("CreateResource primary convert fmt/hr", ((ULONG64)r->format << 32) | (ULONG)hr);
+	} else if (needs_kernel(r) && fits_surface(r, args) && umd_inner_surface_next(r->width, r->height)) {
 		umd_inner_clear_failures();
 		hr = umd_inner_checked(make_inner(dev, r, args), (void **)&r->inner);
 		r->surface_token = umd_inner_surface_token();
@@ -458,8 +512,14 @@ static void APIENTRY destroy_resource(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hre
 	UMD_RESOURCE *r = resource_of(hres);
 	D3DDDICB_DEALLOCATE cb;
 
-	if (r->inner || r->inner_uv) {
+	if (r->inner_token || r->surface_token)
+		umd_blt_forget(dev, r->inner_token, r->surface_token);
+	if (r->inner || r->inner_uv || r->display) {
 		umd_lock(dev);
+		if (r->display) {
+			ID3D11Resource_Release(r->display);
+			r->display = NULL;
+		}
 		if (r->inner_uv) {
 			ID3D11Resource_Release(r->inner_uv);
 			r->inner_uv = NULL;

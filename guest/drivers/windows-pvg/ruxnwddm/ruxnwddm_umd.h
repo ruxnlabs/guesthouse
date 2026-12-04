@@ -50,7 +50,7 @@ struct ruxnwddm_alloc_info {
 	unsigned int flags;
 	unsigned int format;		// DXGI_FORMAT for textures, 0 for buffers
 	unsigned int width, height, pitch;
-	unsigned int reserved;
+	unsigned int api_format;	// original DXGI_FORMAT when converted to BGRA8 for display; 0 = same as format
 	unsigned long long size;	// bytes
 	unsigned long long surface_token;	// with RUXNWDDM_ALLOC_SURFACE
 };

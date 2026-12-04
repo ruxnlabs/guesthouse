@@ -54,8 +54,13 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 
 	if (!dev->dxgi || !dev->dxgi->pfnPresentCb)
 		return E_FAIL;
-	if (dev->inner)
+	if (dev->inner) {
+		UMD_RESOURCE *shown = (dst && dst->display) ? dst : src;
+
 		umd_inner_wait(dev);
+		if (shown && shown->display && shown->inner_token && shown->surface_token)
+			umd_blt_convert_primary(dev, shown);
+	}
 	umd_zero(&cb, sizeof(cb));
 	cb.hSrcAllocation = src ? src->allocation : 0;
 	cb.hDstAllocation = dst ? dst->allocation : 0;
@@ -106,10 +111,12 @@ static HRESULT APIENTRY present(DXGI_DDI_ARG_PRESENT *args)
 // The newer present: several surfaces, of which the first is shown.
 static HRESULT APIENTRY present1(DXGI_DDI_ARG_PRESENT1 *args)
 {
+	UMD_DEVICE *dev = device_of(args->hDevice);
 	UMD_RESOURCE *src = NULL;
+	UMD_RESOURCE *dst = (UMD_RESOURCE *)args->hDstResource;
 
-	if (!device_of(args->hDevice)->presents) {
-		const UMD_RESOURCE *d = (const UMD_RESOURCE *)args->hDstResource;
+	if (!dev->presents) {
+		const UMD_RESOURCE *d = dst;
 
 		// Whether there is a destination, and whether it has an inner
 		// resource (bit 1) and a surface (bit 2); the flags at bit 8.
@@ -118,8 +125,6 @@ static HRESULT APIENTRY present1(DXGI_DDI_ARG_PRESENT1 *args)
 				(ULONG64)args->Flags.Value << 8);
 	}
 	if (args->SurfacesToPresent && args->phSurfacesToPresent) {
-		UMD_DEVICE *dev = device_of(args->hDevice);
-
 		src = (UMD_RESOURCE *)args->phSurfacesToPresent[0].hSurface;
 		// A blt with no destination given: the kernel's, copied here
 		// on the device once the program's frame is done (umd_blt.c).
@@ -127,11 +132,10 @@ static HRESULT APIENTRY present1(DXGI_DDI_ARG_PRESENT1 *args)
 			umd_inner_wait(dev);
 			umd_blt_copy(dev, src);
 		}
-		copy_to_destination(device_of(args->hDevice), src, args->phSurfacesToPresent[0].SubResourceIndex,
-				    (UMD_RESOURCE *)args->hDstResource, args->DstSubResourceIndex);
+		copy_to_destination(dev, src, args->phSurfacesToPresent[0].SubResourceIndex,
+				    dst, args->DstSubResourceIndex);
 	}
-	return submit_present(device_of(args->hDevice), src, (UMD_RESOURCE *)args->hDstResource,
-			      args->pDXGIContext);
+	return submit_present(dev, src, dst, args->pDXGIContext);
 }
 
 // Resource i takes the identity of resource i + 1, the last that of the
@@ -154,13 +158,17 @@ static HRESULT APIENTRY rotate_identities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIE
 		to->kernel_resource = from->kernel_resource;
 		to->cpu = from->cpu;
 		to->inner = from->inner;
+		to->display = from->display;
 		to->surface_token = from->surface_token;
+		to->inner_token = from->inner_token;
 	}
 	((UMD_RESOURCE *)args->pResources[i])->allocation = first.allocation;
 	((UMD_RESOURCE *)args->pResources[i])->kernel_resource = first.kernel_resource;
 	((UMD_RESOURCE *)args->pResources[i])->cpu = first.cpu;
 	((UMD_RESOURCE *)args->pResources[i])->inner = first.inner;
+	((UMD_RESOURCE *)args->pResources[i])->display = first.display;
 	((UMD_RESOURCE *)args->pResources[i])->surface_token = first.surface_token;
+	((UMD_RESOURCE *)args->pResources[i])->inner_token = first.inner_token;
 	// Each resource's views follow its new inner resource.
 	if (dev->inner) {
 		umd_lock(dev);
