@@ -319,4 +319,48 @@ struct FramePipelineTests {
         #expect(layer.pixelFormat == .bgra8Unorm)
         #expect(!layer.wantsExtendedDynamicRangeContent)
     }
+
+    @Test func idleRingAndGpuTrackerHandoffPreservesLatestShownSlot() {
+        var ring = FrameSlotRing()
+        _ = ring.arrived(token(0), immediate: false)
+        _ = ring.refresh() // token(0) is now shown
+        _ = ring.arrived(token(1), immediate: false) // token(1) is waiting
+
+        // takeLatest picks waiting over shown and returns older slots for release.
+        let latest = ring.takeLatest()
+        #expect(latest.latest == token(1))
+        #expect(latest.release == [token(0)])
+        #expect(ring.heldCount == 0)
+
+        // When waiting is nil, takeLatest falls back to shown.
+        _ = ring.arrived(token(2), immediate: false)
+        _ = ring.refresh()
+        let fromShown = ring.takeLatest()
+        #expect(fromShown.latest == token(2))
+        #expect(fromShown.release.isEmpty)
+        #expect(ring.heldCount == 0)
+
+        // Metal adopts latest slot for immediate open-screen redraws.
+        var tracker = GpuSlotTracker()
+        #expect(tracker.adoptShown(token(1)).isEmpty)
+        #expect(tracker.shown == token(1))
+        #expect(tracker.adoptShown(token(2)) == [token(1)])
+        #expect(tracker.shown == token(2))
+
+        // While token(3) is reading in-flight alongside shown token(2), closing the Metal window
+        // preserves token(2) for Overview without double-releasing it on late GPU completion.
+        tracker.addGpuRead(token(2))
+        tracker.addGpuRead(token(3))
+        let preserved = tracker.drainAllPreservingShown()
+        #expect(preserved.shown == token(2))
+        #expect(preserved.release == [token(3)])
+        #expect(tracker.heldCount == 0)
+        #expect(tracker.finishGpuRead(token(2)) == nil)
+
+        // Overview adopts preserved token and releases previous ring slots cleanly.
+        _ = ring.arrived(token(0), immediate: false)
+        #expect(ring.adoptShown(token(2)) == [token(0)])
+        #expect(ring.shown == token(2))
+        #expect(ring.heldCount == 1)
+    }
 }

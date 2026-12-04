@@ -144,11 +144,25 @@ nonisolated final class FrameEngine: @unchecked Sendable {
                 MetalScreenPresenter.configure(layer: layer, device: presenter.device, format: format)
             }
             let target = MetalTarget(layer: layer, drawableSize: drawableSize)
-            let shown = self.withPresentLock { () -> FrameSlotToken? in
+            let handoff = self.layerTargets.isEmpty
+                ? self.slotRing.takeLatest()
+                : (latest: nil, release: [])
+            let (shown, toRelease) = self.withPresentLock { () -> (FrameSlotToken?, [FrameSlotToken]) in
                 self.metalTargets[id] = target
-                return self.gpuSlots.shown
+                var rel = handoff.release
+                if let latest = handoff.latest {
+                    if self.gpuSlots.shown == nil, latest.generation == self.activeGeneration {
+                        rel.append(contentsOf: self.gpuSlots.adoptShown(latest))
+                    } else if latest != self.gpuSlots.shown {
+                        rel.append(latest)
+                    }
+                }
+                return (self.gpuSlots.shown, Array(Set(rel)))
             }
-            if let shown {
+            for old in toRelease {
+                self.reader.release(generation: old.generation, slot: old.slot)
+            }
+            if let shown, drawableSize.width >= 1, drawableSize.height >= 1 {
                 self.presentQueue.async { [weak self] in
                     self?.redraw(shown, targetID: id)
                 }
@@ -159,14 +173,16 @@ nonisolated final class FrameEngine: @unchecked Sendable {
     }
 
     func updateMetalDrawableSize(_ id: UUID, drawableSize: CGSize) {
-        let shown = withPresentLock { () -> FrameSlotToken? in
-            guard let target = metalTargets[id] else { return nil }
-            target.drawableSize = drawableSize
-            return gpuSlots.shown
-        }
-        if let shown {
-            presentQueue.async { [weak self] in
-                self?.redraw(shown, targetID: id)
+        queue.async {
+            let shown = self.withPresentLock { () -> FrameSlotToken? in
+                guard let target = self.metalTargets[id] else { return nil }
+                target.drawableSize = drawableSize
+                return self.gpuSlots.shown
+            }
+            if let shown, drawableSize.width >= 1, drawableSize.height >= 1 {
+                self.presentQueue.async { [weak self] in
+                    self?.redraw(shown, targetID: id)
+                }
             }
         }
     }
@@ -185,16 +201,36 @@ nonisolated final class FrameEngine: @unchecked Sendable {
 
     func removeWindowTarget(_ id: UUID) {
         queue.async {
-            let (removedMetal, drainedMetal) = self.withPresentLock { () -> (Bool, [FrameSlotToken]) in
+            let keepForOverview = !self.slowPresenters.isEmpty && self.layerTargets.isEmpty
+            let (removedMetal, keptForOverview, drainedMetal) = self.withPresentLock {
+                () -> (Bool, FrameSlotToken?, [FrameSlotToken]) in
                 let removed = self.metalTargets.removeValue(forKey: id) != nil
-                guard removed, self.metalTargets.isEmpty else { return (removed, []) }
-                var toRelease = self.gpuSlots.drainAll()
-                if let pending = self.mailbox.clearPending() {
+                guard removed, self.metalTargets.isEmpty else { return (removed, nil, []) }
+                var toRelease: [FrameSlotToken]
+                var kept: FrameSlotToken?
+                if keepForOverview {
+                    let outcome = self.gpuSlots.drainAllPreservingShown()
+                    kept = outcome.shown
+                    toRelease = outcome.release
+                } else {
+                    toRelease = self.gpuSlots.drainAll()
+                }
+                if let pending = self.mailbox.clearPending(), pending != kept {
                     toRelease.append(pending)
                 }
-                return (true, Array(Set(toRelease)))
+                return (true, kept, Array(Set(toRelease)))
             }
-            for old in drainedMetal {
+            var toRelease = Set(drainedMetal)
+            if let keptForOverview {
+                if keptForOverview.generation == self.activeGeneration {
+                    for old in self.slotRing.adoptShown(keptForOverview) where old != keptForOverview {
+                        toRelease.insert(old)
+                    }
+                } else {
+                    toRelease.insert(keptForOverview)
+                }
+            }
+            for old in toRelease {
                 self.reader.release(generation: old.generation, slot: old.slot)
             }
             let removedLayer = self.layerTargets.removeValue(forKey: id) != nil

@@ -95,6 +95,43 @@ nonisolated struct FrameSlotRing {
         if let s = shown { release.append(s); shown = nil }
         return release
     }
+
+    /// Transfers the latest held frame to another presenter and returns older slots for release.
+    mutating func takeLatest() -> (latest: FrameSlotToken?, release: [FrameSlotToken]) {
+        let picked = waiting ?? shown
+        var release: [FrameSlotToken] = []
+        if let w = waiting {
+            if w != picked { release.append(w) }
+            waiting = nil
+        }
+        if let s = shown {
+            if s != picked { release.append(s) }
+            shown = nil
+        }
+        if let l = leaving {
+            if l != picked { release.append(l) }
+            leaving = nil
+        }
+        return (picked, release)
+    }
+
+    /// Adopts a frame already shown elsewhere when returning to idle presentation.
+    mutating func adoptShown(_ token: FrameSlotToken) -> [FrameSlotToken] {
+        var release: [FrameSlotToken] = []
+        if let w = waiting {
+            if w != token { release.append(w) }
+            waiting = nil
+        }
+        if let l = leaving {
+            if l != token { release.append(l) }
+            leaving = nil
+        }
+        if let s = shown, s != token {
+            release.append(s)
+        }
+        shown = token
+        return release
+    }
 }
 
 /// Collects per-second `host_time -> CATransaction.flush()` commit latency samples in microseconds.
@@ -287,6 +324,27 @@ nonisolated struct GpuSlotTracker {
         if let shown { unique.insert(shown) }
         resetForNewGeneration()
         return unique.sorted { ($0.generation, $0.slot) < ($1.generation, $1.slot) }
+    }
+
+    /// Adopts a frame handed off from another presenter so resize/open redraws can show it immediately.
+    mutating func adoptShown(_ token: FrameSlotToken) -> [FrameSlotToken] {
+        let oldShown = shown
+        shown = token
+        guard let oldShown, oldShown != token, (inFlightReads[oldShown] ?? 0) == 0 else {
+            return []
+        }
+        return [oldShown]
+    }
+
+    /// Drains GPU tracking when Metal windows close while preserving the last `shown` slot for fallback presenters.
+    mutating func drainAllPreservingShown() -> (shown: FrameSlotToken?, release: [FrameSlotToken]) {
+        let kept = shown
+        var unique = Set(inFlightReads.keys)
+        if let kept {
+            unique.remove(kept)
+        }
+        resetForNewGeneration()
+        return (kept, unique.sorted { ($0.generation, $0.slot) < ($1.generation, $1.slot) })
     }
 }
 
