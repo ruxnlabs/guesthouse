@@ -191,8 +191,10 @@ irqreturn_t nvf_wake_irq(int irq, void *unused)
 		for (; ready; ready &= ready - 1) {
 			struct nvf_file *nf = xa_load(&wake_files, word * WAKE_WORD_BITS + __ffs64(ready));
 
-			if (nf)
+			if (nf) {
+				atomic_inc(&nf->wakes);
 				wake_up_all(&nf->pollq);
+			}
 		}
 		xa_unlock(&wake_files);
 	}
@@ -205,11 +207,27 @@ static __poll_t nvf_poll(struct file *file, poll_table *pt)
 	struct nvf_file *nf = file->private_data;
 	int slot, rc;
 	struct nvfwd_req *r;
+	unsigned int wakes = 0;
 
 	/* A file the device wakes waits on the shared queue as well, for when the device can't watch it. */
 	if (nf->woken)
 		poll_wait(file, &nf->pollq, pt);
 	poll_wait(file, &nv.pollq, pt);
+	if (nf->woken) {
+		/*
+		 * The device has watched the file since an ask that found nothing, and hasn't woken it
+		 * since, so nothing has come. Asking again would be a VM exit for the same answer, and a
+		 * program with many files in one poll() has all of them asked each time one wakes.
+		 * The wait is on the queue already, so a wake from here on still reaches it.
+		 */
+		if (READ_ONCE(nf->armed)) {
+			smp_rmb();
+			if (READ_ONCE(nf->armed_at) == (unsigned int)atomic_read(&nf->wakes))
+				return 0;
+		}
+		/* Before the ask: a wake while it runs makes this count stale, and the next poll asks. */
+		wakes = atomic_read_acquire(&nf->wakes);
+	}
 	slot = slot_get();
 	r = slot_req(slot);
 	r->op = nf->woken ? NVFWD_OP_POLL_ARM : NVFWD_OP_POLL;
@@ -219,6 +237,13 @@ static __poll_t nvf_poll(struct file *file, poll_table *pt)
 	rc = r->ret;
 	slot_put(slot);
 	/* For a woken file 0 means the device watches it now, and an error that it couldn't. */
+	if (nf->woken && rc == 0) {
+		WRITE_ONCE(nf->armed_at, wakes);
+		smp_wmb();
+		WRITE_ONCE(nf->armed, true);
+	} else if (nf->woken) {
+		WRITE_ONCE(nf->armed, false);
+	}
 	if (rc < 0 || (rc == 0 && !nf->woken))
 		hrtimer_start(&nv.poll_timer, ns_to_ktime(poll_ns), HRTIMER_MODE_REL);
 	return rc > 0 ? (__force __poll_t)rc : 0;

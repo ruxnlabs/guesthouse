@@ -38,6 +38,10 @@ struct nvf_file {
 	int uvm_process; /* its place in uvm_processes */
 	wait_queue_head_t pollq; /* woken by the device's interrupt, when nv.wake */
 	bool woken; /* the interrupt can find this file, see nvf_wake_irq() */
+	atomic_t wakes; /* the interrupt's wakes of this file so far */
+	/* An ask found nothing and left the device watching, at this many wakes: see nvf_poll(). */
+	bool armed;
+	unsigned int armed_at;
 };
 
 struct nvf_map {
