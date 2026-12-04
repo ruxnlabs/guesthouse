@@ -59,7 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !NSApp.windows.contains(where: { $0.styleMask.contains(.titled) }) else { return }
         library.reload()
         // Its own appearing opens the screen window of `--screen NAME`, as it would in a scene.
-        let made = [Self.hostWindow(title: "Guesthouse", size: CGSize(width: 1100, height: 720),
+        let made = [Self.hostWindow(title: "Guesthouse", size: CGSize(width: 1280, height: 720),
                                     content: LibraryView().environment(library).guesthouseLook())]
         fallbackWindows = made
         made.forEach { $0.makeKeyAndOrderFront(nil) }
@@ -68,6 +68,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private static func hostWindow<Content: View>(title: String, size: CGSize, content: Content) -> NSWindow {
         let window = NSWindow(contentViewController: NSHostingController(rootView: content))
+        window.styleMask.insert(.fullSizeContentView)
+        window.toolbarStyle = .unified
         window.title = title
         window.setContentSize(size)
         window.isReleasedWhenClosed = false
