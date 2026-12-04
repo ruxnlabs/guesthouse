@@ -65,10 +65,11 @@ static void test_bounce(void)
     assert(!memcmp(b->data + 8, &host_value, 8));
     b->data[0] = 0x42; /* an answer from the driver */
     b->req.ret = 0;
+    b->req.a2 = 66;
     b->req.a3 = 77;
     bounce_give_call(b, slot);
     assert(guest_data[0] == 0x42 && !memcmp(guest_data + 8, &guest_value, 8));
-    assert(req->ret == 0 && req->a3 == 77);
+    assert(req->ret == 0 && req->a2 == 66 && req->a3 == 77);
     assert(!memmem(slot, sizeof(slot), &host_value, 8));
     assert(!memmem(b->data, 64, &host_value, 8));
 

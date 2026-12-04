@@ -11977,3 +11977,323 @@ index 8d58ae6..8536363 100644
 -- 
 2.56.1
 
+From 233df1c42a6354bef0056a25435835dbf937b293 Mon Sep 17 00:00:00 2001
+From: s3k000 <144541403+s3k000@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 19:58:33 +0100
+Subject: [PATCH] hw/misc/nvfwd: tell the guest how the host maps a file's
+ memory
+
+A guest maps the host's mappings through the window, and the memory
+type there comes from the guest's page tables too. The guest took it
+from a field of the map call that the driver doesn't fill in any more,
+so it mapped everything cached. On a card file that is the card's
+memory, which KVM then makes uncached: writes from the guest ran at
+0.43 GB/s, against 10.67 GB/s on the host, on an RTX 3080 Ti.
+
+The driver maps a card file write combined when it is the card's
+memory, and uncached when it is the card's registers, and the address
+the map call answers with says which: memory sits in a prefetchable
+BAR, registers in one that is not. The device reads the card's BARs
+from sysfs once, notes each map call's answer for its file, and MMAP
+now answers in a2 how the host maps it. The control file maps system
+memory, which the driver maps cached.
+
+A2 carries a flag with it. A QEMU from before this leaves a2 as the
+page offset the guest sent, which never has the flag, so a newer guest
+there does as it did before, and an older guest never looks.
+---
+ hw/misc/nvfwd/bars.c        | 46 +++++++++++++++++++++++++++++++++++++
+ hw/misc/nvfwd/bars.h        | 38 ++++++++++++++++++++++++++++++
+ hw/misc/nvfwd/bounce.c      |  1 +
+ hw/misc/nvfwd/fds.c         |  1 +
+ hw/misc/nvfwd/forward.c     |  4 ++++
+ hw/misc/nvfwd/host_card.c   | 25 ++++++++++++++++++++
+ hw/misc/nvfwd/meson.build   |  1 +
+ hw/misc/nvfwd/nvfwd.h       |  3 +++
+ hw/misc/nvfwd/nvfwd_proto.h |  8 +++++++
+ hw/misc/nvfwd/rm_layout.h   |  1 +
+ hw/misc/nvfwd/window.c      |  4 ++++
+ 11 files changed, 132 insertions(+)
+ create mode 100644 hw/misc/nvfwd/bars.c
+ create mode 100644 hw/misc/nvfwd/bars.h
+
+diff --git a/hw/misc/nvfwd/bars.c b/hw/misc/nvfwd/bars.c
+new file mode 100644
+index 0000000..f3e343a
+--- /dev/null
++++ b/hw/misc/nvfwd/bars.c
+@@ -0,0 +1,46 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* How the host's driver maps the card's memory for a program. See bars.h. */
++#include "bars.h"
++
++#include <inttypes.h>
++#include <stdio.h>
++#include <string.h>
++#include "nvfwd_proto.h"
++
++#define RESOURCE_MEM 0x200ull       /* IORESOURCE_MEM in the kernel's resource flags */
++#define RESOURCE_PREFETCH 0x2000ull /* IORESOURCE_PREFETCH */
++
++bool bars_parse(const char *text, CardBars *bars)
++{
++    const char *line = text;
++
++    memset(bars, 0, sizeof(*bars));
++    while (bars->count < CARD_BARS && line && *line) {
++        uint64_t start, end, flags;
++        uint32_t i = bars->count;
++
++        if (sscanf(line, "%" SCNx64 " %" SCNx64 " %" SCNx64, &start, &end, &flags) != 3) {
++            return false;
++        }
++        /* An unused BAR is all zeros, and an I/O port BAR is never mapped by a program. */
++        if (flags & RESOURCE_MEM && end > start) {
++            bars->start[i] = start;
++            bars->end[i] = end;
++            bars->prefetchable[i] = flags & RESOURCE_PREFETCH;
++        }
++        bars->count++;
++        line = strchr(line, '\n');
++        line = line ? line + 1 : NULL;
++    }
++    return bars->count == CARD_BARS;
++}
++
++uint32_t bars_caching(const CardBars *bars, uint64_t address)
++{
++    for (uint32_t i = 0; i < bars->count; i++) {
++        if (bars->end[i] > bars->start[i] && address >= bars->start[i] && address <= bars->end[i]) {
++            return bars->prefetchable[i] ? NVFWD_MAP_WRITE_COMBINED : NVFWD_MAP_UNCACHED;
++        }
++    }
++    return NVFWD_MAP_UNCACHED;
++}
+diff --git a/hw/misc/nvfwd/bars.h b/hw/misc/nvfwd/bars.h
+new file mode 100644
+index 0000000..a148a12
+--- /dev/null
++++ b/hw/misc/nvfwd/bars.h
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * How the host's driver maps the card's memory for a program, so the guest can map it the same way.
++ *
++ * The guest maps a host mapping through the window, and the CPU's memory type there comes from the
++ * guest's page tables as much as from the host's: on Intel, KVM makes a page of a device uncached and
++ * the guest's write combining still counts, and on AMD the guest's type counts for RAM as well. A guest
++ * that maps the card's memory cached gets it uncached, which writes many times slower.
++ *
++ * A program's mapping of a card file is the card's memory or its registers, at the bus address the map
++ * call answered with. The driver maps the card's memory write combined, and its registers uncached,
++ * as the PCI spec has them: memory in a prefetchable BAR, registers in one that is not. So a BAR's
++ * flag in sysfs says it, with no table of the driver's choices to keep up with.
++ */
++#ifndef NVFWD_BARS_H
++#define NVFWD_BARS_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define CARD_BARS 6 /* a PCI device's standard BARs, the first lines of its sysfs resource file */
++
++typedef struct CardBars {
++    uint64_t start[CARD_BARS], end[CARD_BARS]; /* end is the last byte, as sysfs has it */
++    bool prefetchable[CARD_BARS];
++    uint32_t count;
++} CardBars;
++
++/* From the text of the card's sysfs resource file. False if it doesn't read as one. */
++bool bars_parse(const char *text, CardBars *bars);
++
++/*
++ * NVFWD_MAP_WRITE_COMBINED for an address in a prefetchable BAR, and NVFWD_MAP_UNCACHED for any other,
++ * which is also what a guest gets when it can't be told.
++ */
++uint32_t bars_caching(const CardBars *bars, uint64_t address);
++
++#endif
+diff --git a/hw/misc/nvfwd/bounce.c b/hw/misc/nvfwd/bounce.c
+index ec69c7b..6fc017c 100644
+--- a/hw/misc/nvfwd/bounce.c
++++ b/hw/misc/nvfwd/bounce.c
+@@ -78,6 +78,7 @@ void bounce_give_result(Bounce *b, void *slot)
+ {
+     struct nvfwd_req *to = slot;
+ 
++    to->a2 = b->req.a2;
+     to->a3 = b->req.a3;
+     __atomic_store_n(&to->ret, b->req.ret, __ATOMIC_RELEASE);
+ }
+diff --git a/hw/misc/nvfwd/fds.c b/hw/misc/nvfwd/fds.c
+index dedd3b5..667ac13 100644
+--- a/hw/misc/nvfwd/fds.c
++++ b/hw/misc/nvfwd/fds.c
+@@ -111,6 +111,7 @@ void do_open(NvfwdState *s, struct nvfwd_req *r)
+         if (s->fds[i] < 0 && !s->fd_holds[i]) {
+             s->fds[i] = fd;
+             s->fd_kind[i] = r->a0;
++            s->fd_map_caching[i] = NVFWD_MAP_UNCACHED;
+             break;
+         }
+     }
+diff --git a/hw/misc/nvfwd/forward.c b/hw/misc/nvfwd/forward.c
+index d47cb75..d8331e7 100644
+--- a/hw/misc/nvfwd/forward.c
++++ b/hw/misc/nvfwd/forward.c
+@@ -353,7 +353,11 @@ static void note_map_access(NvfwdState *s, const struct nvfwd_req *r, const uint
+     memcpy(&flags, arg + RM_MAP_FLAGS, sizeof(flags));
+     memcpy(&status, arg + RM_MAP_STATUS, sizeof(status));
+     if (status == STATUS_OK && file < MAX_FDS) {
++        uint64_t address;
++
++        memcpy(&address, arg + RM_MAP_LINEAR, sizeof(address));
+         s->fd_read_only[file] = (flags & MAP_ACCESS_MASK) == MAP_ACCESS_READ_ONLY;
++        s->fd_map_caching[file] = bars_caching(&s->card_bars, address);
+     }
+ }
+ 
+diff --git a/hw/misc/nvfwd/host_card.c b/hw/misc/nvfwd/host_card.c
+index 0a01901..539e263 100644
+--- a/hw/misc/nvfwd/host_card.c
++++ b/hw/misc/nvfwd/host_card.c
+@@ -19,6 +19,8 @@
+ #define STATUS_INSUFFICIENT_PERMISSIONS 0x1b
+ #define DRIVER_VERSION_FILE "/sys/module/nvidia/version"
+ #define MOST_VERSION_BYTES 32
++#define RESOURCE_FILE "/sys/bus/pci/devices/%s/resource"
++#define MOST_RESOURCE_BYTES 4096 /* 6 BARs, a ROM and the rest, each a line of 57 bytes */
+ 
+ typedef struct LookupClient {
+     int control_fd;
+@@ -147,6 +149,28 @@ static bool use_host_driver(NvfwdState *s, Error **errp)
+     return true;
+ }
+ 
++/*
++ * The card's BARs, for how its memory maps: see bars.h. A host where they can't be read still runs,
++ * with every mapping of the card uncached in the guest, as it was before this.
++ */
++static void read_bars(NvfwdState *s)
++{
++    g_autofree char *path = g_strdup_printf(RESOURCE_FILE, s->card_sysfs);
++    char text[MOST_RESOURCE_BYTES] = "";
++    FILE *f = s->card_text ? fopen(path, "r") : NULL;
++    size_t got = f ? fread(text, 1, sizeof(text) - 1, f) : 0;
++
++    if (f) {
++        fclose(f);
++    }
++    text[got] = 0;
++    if (!bars_parse(text, &s->card_bars)) {
++        memset(&s->card_bars, 0, sizeof(s->card_bars));
++        fprintf(s->log, "card BARs unknown, so its memory maps uncached in the guest\n");
++        fflush(s->log);
++    }
++}
++
+ bool host_card_open(NvfwdState *s, Error **errp)
+ {
+     CardAddress address;
+@@ -177,6 +201,7 @@ bool host_card_open(NvfwdState *s, Error **errp)
+     }
+     fprintf(s->log, "card %s, device file %s, GPU %#x, device instance %u\n",
+             s->card_text ? s->card_sysfs : "(the only one)", s->card_path, s->card.gpu_id, s->card.instance);
++    read_bars(s);
+     fflush(s->log);
+     return true;
+ }
+diff --git a/hw/misc/nvfwd/meson.build b/hw/misc/nvfwd/meson.build
+index 860ad36..4a84020 100644
+--- a/hw/misc/nvfwd/meson.build
++++ b/hw/misc/nvfwd/meson.build
+@@ -9,6 +9,7 @@ nvfwd_ss = files(
+   'clients.c',
+   'accounting.c',
+   'card.c',
++  'bars.c',
+   'host_card.c',
+   'sensors.c',
+   'refused.c',
+diff --git a/hw/misc/nvfwd/nvfwd.h b/hw/misc/nvfwd/nvfwd.h
+index c647b51..b04a918 100644
+--- a/hw/misc/nvfwd/nvfwd.h
++++ b/hw/misc/nvfwd/nvfwd.h
+@@ -19,6 +19,7 @@
+ #include "card.h"
+ #include "maps.h"
+ #include "nvfwd_proto.h"
++#include "bars.h"
+ #include "refused.h"
+ #include "objects.h"
+ #include "sensors.h"
+@@ -49,11 +50,13 @@ struct NvfwdState {
+     char card_sysfs[CARD_ADDRESS_TEXT]; /* the address as sysfs writes it, or empty */
+     int card_fd;               /* the card's device file, open while the VM is */
+     NvfwdCard card;
++    CardBars card_bars; /* none known when it can't be read, so its memory maps uncached */
+ 
+     QemuMutex lock;
+     int fds[MAX_FDS];
+     uint8_t fd_kind[MAX_FDS];
+     bool fd_read_only[MAX_FDS]; /* the next mapping of this file was asked for without write */
++    uint8_t fd_map_caching[MAX_FDS]; /* how the host maps the next mapping of a card file, NVFWD_MAP_ */
+     uint32_t fd_holds[MAX_FDS]; /* calls using this entry now */
+     int fd_closing[MAX_FDS];    /* closed by the guest, and to go when the last of those ends */
+     Bounce bounce[NVFWD_SLOTS];
+diff --git a/hw/misc/nvfwd/nvfwd_proto.h b/hw/misc/nvfwd/nvfwd_proto.h
+index 8153cf5..a099270 100644
+--- a/hw/misc/nvfwd/nvfwd_proto.h
++++ b/hw/misc/nvfwd/nvfwd_proto.h
+@@ -17,6 +17,14 @@
+ enum { NVFWD_OP_OPEN = 1, NVFWD_OP_CLOSE, NVFWD_OP_IOCTL, NVFWD_OP_MMAP, NVFWD_OP_MUNMAP, NVFWD_OP_POLL,
+        NVFWD_OP_SHOW_BUFFER, NVFWD_OP_SHOW_NEXT, NVFWD_OP_SHOW_FRAME, NVFWD_OP_SHOW_SURFACE, NVFWD_OP_SHOW_READING, NVFWD_OP_SHOW_RATE,
+        NVFWD_OP_REFUSED, NVFWD_OP_PIN_HELD };
++/*
++ * MMAP of a file other than UVM's answers in a2 how the host maps that memory, so the guest can map it
++ * the same way: NVFWD_MAP_KNOWN with one of the NVFWD_MAP_ values. A QEMU from before this leaves a2 as
++ * the page offset the guest sent, which never has that bit.
++ */
++#define NVFWD_MAP_KNOWN (1ull << 63)
++#define NVFWD_MAP_CACHING_MASK 0xffull
++enum { NVFWD_MAP_CACHED = 1, NVFWD_MAP_UNCACHED, NVFWD_MAP_WRITE_COMBINED };
+ /* What REFUSED answers: up to this many lines, one per kind of call the device turned down since it started. */
+ #define NVFWD_REFUSED_MAX 64u
+ #define NVFWD_REFUSED_LINE 48u
+diff --git a/hw/misc/nvfwd/rm_layout.h b/hw/misc/nvfwd/rm_layout.h
+index ca21401..011c439 100644
+--- a/hw/misc/nvfwd/rm_layout.h
++++ b/hw/misc/nvfwd/rm_layout.h
+@@ -34,6 +34,7 @@
+ #define RM_MAP_BYTES 56u
+ #define RM_MAP_CLIENT 0
+ #define RM_MAP_HMEMORY 8
++#define RM_MAP_LINEAR 32 /* on a card file, the bus address the program's mapping starts at */
+ #define RM_MAP_STATUS 40
+ #define RM_MAP_FLAGS 44
+ #define RM_MAP_FD 48
+diff --git a/hw/misc/nvfwd/window.c b/hw/misc/nvfwd/window.c
+index 7df016e..aa1bcc5 100644
+--- a/hw/misc/nvfwd/window.c
++++ b/hw/misc/nvfwd/window.c
+@@ -136,6 +136,7 @@ static void do_map_sensors(NvfwdState *s, struct nvfwd_req *r)
+         win_release(s, off, r->a0);
+         return;
+     }
++    r->a2 = NVFWD_MAP_KNOWN | NVFWD_MAP_CACHED; /* a page of QEMU's own */
+     r->a3 = off;
+     r->ret = 0;
+ }
+@@ -234,6 +235,9 @@ void do_mmap(NvfwdState *s, struct nvfwd_req *r)
+         win_release(s, off, len);
+         return;
+     }
++    /* The control file maps system memory, which the driver maps cached unless asked otherwise. */
++    r->a2 = NVFWD_MAP_KNOWN |
++            (s->fd_kind[r->fdid] == NVFWD_DEV_CTL ? NVFWD_MAP_CACHED : s->fd_map_caching[r->fdid]);
+     r->a3 = off;
+     r->ret = 0;
+ }
+-- 
+2.56.1
+

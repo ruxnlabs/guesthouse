@@ -17,6 +17,14 @@
 enum { NVFWD_OP_OPEN = 1, NVFWD_OP_CLOSE, NVFWD_OP_IOCTL, NVFWD_OP_MMAP, NVFWD_OP_MUNMAP, NVFWD_OP_POLL,
        NVFWD_OP_SHOW_BUFFER, NVFWD_OP_SHOW_NEXT, NVFWD_OP_SHOW_FRAME, NVFWD_OP_SHOW_SURFACE, NVFWD_OP_SHOW_READING, NVFWD_OP_SHOW_RATE,
        NVFWD_OP_REFUSED, NVFWD_OP_PIN_HELD };
+/*
+ * MMAP of a file other than UVM's answers in a2 how the host maps that memory, so the guest can map it
+ * the same way: NVFWD_MAP_KNOWN with one of the NVFWD_MAP_ values. A QEMU from before this leaves a2 as
+ * the page offset the guest sent, which never has that bit.
+ */
+#define NVFWD_MAP_KNOWN (1ull << 63)
+#define NVFWD_MAP_CACHING_MASK 0xffull
+enum { NVFWD_MAP_CACHED = 1, NVFWD_MAP_UNCACHED, NVFWD_MAP_WRITE_COMBINED };
 /* What REFUSED answers: up to this many lines, one per kind of call the device turned down since it started. */
 #define NVFWD_REFUSED_MAX 64u
 #define NVFWD_REFUSED_LINE 48u
