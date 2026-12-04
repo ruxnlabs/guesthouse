@@ -79,6 +79,8 @@ pub struct Setup {
     pub desktop: crate::install::ubuntu::Desktop,
     /// Remote Desktop / SSH options to enable during install.
     pub remote_access: RemoteAccess,
+    /// Whether to install Lean Windows (debloated apps & policies).
+    pub lean: bool,
 }
 
 mod linux;
@@ -396,9 +398,18 @@ impl RealSteps<'_> {
                     edition: WINDOWS_EDITION,
                     ui_language: ui_language.as_deref(),
                     time_zone: Some(windows::host_time_zone()),
+                    lean: self.setup.lean,
                 });
                 fs::write(answers.join("autounattend.xml"), text)
                     .map_err(|e| StepError::new(e.to_string()))?;
+                if self.setup.lean {
+                    fs::write(answers.join(crate::lean::SCRIPT), crate::lean::LEAN_SCRIPT)
+                        .and_then(|()| {
+                            fs::write(answers.join(crate::lean::DATA_ON_DISC), crate::lean::guest_data())
+                        })
+                        .map_err(|e| StepError::new(e.to_string()))?;
+                    crate::lean::write_lean(&folder, true).map_err(|e| StepError::new(e.to_string()))?;
+                }
                 let dir = self
                     .lab_folder(driver::SCRIPT)
                     .or_else(|| driver::kept_package(&self.setup.downloads))
@@ -485,8 +496,7 @@ impl RealSteps<'_> {
                     .then_some(self.setup.remote_access.remote_desktop),
                 ssh: Some(self.setup.remote_access.ssh),
             };
-            crate::guest_manage::write_remote_access(&folder, &state)
-                .map_err(StepError::new)?;
+            crate::guest_manage::write_remote_access(&folder, &state).map_err(StepError::new)?;
         }
         self.control
             .make_disc(&answers, label, &folder.join("answers.iso"))

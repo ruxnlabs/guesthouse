@@ -54,10 +54,8 @@ pub fn set_remote_access(
 
     let folder = Path::new(&machine.folder);
     let mut state = read_remote_access(folder);
-    if is_windows {
-        if let Some(rdp) = remote_desktop {
-            state.remote_desktop = Some(rdp);
-        }
+    if is_windows && let Some(rdp) = remote_desktop {
+        state.remote_desktop = Some(rdp);
     }
     if let Some(s) = ssh {
         state.ssh = Some(s);
@@ -97,8 +95,9 @@ pub fn update_account(
         return Err(format!("Unsupported account action: {action}"));
     }
     let machine = store::find(machines, id)?;
-    let guest = Guest::from_name(&machine.kind)
-        .ok_or_else(|| "Account management is only supported for managed Windows or Linux guests.".to_owned())?;
+    let guest = Guest::from_name(&machine.kind).ok_or_else(|| {
+        "Account management is only supported for managed Windows or Linux guests.".to_owned()
+    })?;
     let trimmed = account.trim();
     password::check_account(guest, trimmed)?;
     password::check(password_text)?;

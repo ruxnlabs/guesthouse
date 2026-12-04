@@ -77,22 +77,14 @@ pub fn sample_qemu_cpu_cores(machines: &Path, id: &str, window: Duration) -> Sig
     Ok(delta_cpu / (elapsed_ns as f64))
 }
 
-fn parse_guest_idle(
-    socket: &Path,
-) -> (Signal<Input>, Signal<u32>, Signal<Vec<PowerRequest>>) {
+fn parse_guest_idle(socket: &Path) -> (Signal<Input>, Signal<u32>, Signal<Vec<PowerRequest>>) {
     match guest_channel::call(socket, &json!({ "op": "idle" }), RPC_TIMEOUT) {
         Ok(reply) => parse_guest_reply(&reply),
-        Err(why) => (
-            Err(Unread::new(&why)),
-            Err(Unread::new(&why)),
-            Err(Unread::new(&why)),
-        ),
+        Err(why) => (Err(Unread::new(&why)), Err(Unread::new(&why)), Err(Unread::new(&why))),
     }
 }
 
-fn parse_guest_reply(
-    reply: &Value,
-) -> (Signal<Input>, Signal<u32>, Signal<Vec<PowerRequest>>) {
+fn parse_guest_reply(reply: &Value) -> (Signal<Input>, Signal<u32>, Signal<Vec<PowerRequest>>) {
     let input = if reply.get("nobody_logged_in").and_then(Value::as_bool) == Some(true) {
         Ok(Input::NobodyLoggedIn)
     } else if let Some(secs) = reply.get("input_seconds").and_then(Value::as_i64) {
@@ -106,8 +98,7 @@ fn parse_guest_reply(
     };
 
     let sessions_text = reply.get("sessions").and_then(Value::as_str).unwrap_or("");
-    let session_lines: Vec<&str> =
-        sessions_text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let session_lines: Vec<&str> = sessions_text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let sessions = parse_sessions(&session_lines);
 
     let power_text = reply.get("power").and_then(Value::as_str).unwrap_or("");
@@ -205,8 +196,9 @@ mod tests {
             r#"{"name":"Windows 11","kind":"windows","cores":4,"memory_mb":4096,"disk":"win.img"}"#,
         )
         .unwrap();
-        let me = process::identify(std::process::id() as i32).unwrap();
-        process::write_file(&run.join(PID_FILE), &me).unwrap();
+        let mut sleeper = std::process::Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let child_pid = process::identify(sleeper.id() as i32).unwrap();
+        process::write_file(&run.join(PID_FILE), &child_pid).unwrap();
 
         let sock = run.join("agent.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -240,6 +232,8 @@ mod tests {
         assert!(summary2.lines.iter().any(|l| l.contains("keyboard or mouse")));
         assert!(summary2.lines.iter().any(|l| l.contains("remote desktop")));
         server.join().unwrap();
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
     }
 
     #[test]
@@ -254,11 +248,14 @@ mod tests {
             r#"{"name":"Ubuntu","kind":"ubuntu","cores":4,"memory_mb":4096,"disk":"lin.img"}"#,
         )
         .unwrap();
-        let me = process::identify(std::process::id() as i32).unwrap();
-        process::write_file(&run.join(PID_FILE), &me).unwrap();
+        let mut sleeper = std::process::Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let child_pid = process::identify(sleeper.id() as i32).unwrap();
+        process::write_file(&run.join(PID_FILE), &child_pid).unwrap();
 
         let summary = check_idle(&machines, "lin", Duration::from_millis(30)).unwrap();
         assert!(summary.state == "cannot_tell" || summary.state == "busy", "{summary:?}");
         assert!(!summary.limits.is_empty());
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
     }
 }

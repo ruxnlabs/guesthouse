@@ -62,6 +62,7 @@ impl World {
             firmware_dirs: vec![self.root.join("firmware")],
             desktop: Default::default(),
             remote_access: Default::default(),
+            lean: false,
         }
     }
 

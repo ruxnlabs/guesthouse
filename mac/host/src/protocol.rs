@@ -104,6 +104,9 @@ pub enum Op {
         /// Optional custom folder where the machine's main disk image should live.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         disk_folder: Option<String>,
+        /// Whether to build a Lean Windows install (debloat apps/policies during setup).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lean: Option<bool>,
     },
     /// What the person chose at a failure: `try_again`, `choose_installer` (with `path`) or
     /// `open_without_driver`.
@@ -149,6 +152,8 @@ pub enum Op {
         remote_desktop: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ssh: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lean: Option<bool>,
     },
     /// Closes an open pairing at once (rmhost's `pair close`); a device waiting is declined.
     PairClose { machine: String },

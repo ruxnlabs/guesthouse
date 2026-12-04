@@ -160,6 +160,7 @@ pub fn import(
         prepare_imported_settings(machines, &mut settings, &chosen_name, &staging)?;
         create::write_settings(&staging, &settings)
             .map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))?;
+        let _ = crate::lean::remake_imported(&staging);
 
         let target = machines.join(&new_id);
         fs::rename(&staging, &target).map_err(|e| format!("Cannot save imported machine: {e}"))?;

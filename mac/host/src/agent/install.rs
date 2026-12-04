@@ -47,6 +47,8 @@ pub(super) struct Tools {
     pub remote_access: RemoteAccess,
     /// Optional custom directory where the main disk image should be stored.
     pub disk_folder: Option<PathBuf>,
+    /// Whether to install Lean Windows.
+    pub lean: bool,
 }
 
 /// What Customise changed; each left out is the guest's default.
@@ -260,6 +262,7 @@ pub(super) fn prepare_install_info(
     info.desktop = tools.desktop.clone();
     info.remote_desktop = guest == Guest::Windows && tools.remote_access.remote_desktop;
     info.ssh = tools.remote_access.ssh;
+    info.lean = guest == Guest::Windows && tools.lean;
     info
 }
 
@@ -447,6 +450,7 @@ impl Agent {
                 remote_desktop: info.remote_desktop || tools.remote_access.remote_desktop,
                 ssh: info.ssh || tools.remote_access.ssh,
             },
+            lean: info.lean || tools.lean,
         };
         let real_clock = Arc::new(RealClock::default());
         let clock = {

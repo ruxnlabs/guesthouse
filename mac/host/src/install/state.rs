@@ -121,6 +121,8 @@ pub struct InstallInfo {
     pub remote_desktop: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub ssh: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lean: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -177,6 +179,7 @@ impl InstallInfo {
             quiet_minutes: None,
             remote_desktop: false,
             ssh: false,
+            lean: false,
         };
         info.refresh();
         info

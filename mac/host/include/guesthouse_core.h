@@ -212,6 +212,18 @@ char *guesthouse_network_interfaces(void);
 /* Returns {"mac": "52:54:00:..."} with a fresh unused unicast MAC address. */
 char *guesthouse_network_new_mac(void);
 
+/* Phase 4 guest channel, file transfer, idle detection, remote/account updates, Lean Windows,
+ * and Defender scan exclusions. All returned strings must be freed with guesthouse_string_free. */
+char *guesthouse_guest_ping(const char *id);
+char *guesthouse_guest_drop_files(const char *id, const char *paths_json);
+char *guesthouse_guest_idle(const char *id);
+char *guesthouse_guest_set_remote_access(const char *id, int32_t remote_desktop, int32_t ssh);
+char *guesthouse_guest_account(const char *id, const char *action, const char *account, const char *password);
+char *guesthouse_machine_lean_status(const char *id);
+char *guesthouse_machine_apply_lean(const char *id);
+char *guesthouse_machine_scan_exclusions(const char *id);
+char *guesthouse_machine_set_scan_exclusions(const char *id, const char *folders_json);
+
 /* Frees a string the core returned. NULL is allowed. */
 void guesthouse_string_free(char *text);
 

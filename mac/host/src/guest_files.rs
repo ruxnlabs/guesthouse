@@ -77,8 +77,7 @@ fn walk_path(
     total_bytes: &mut u64,
     out: &mut Vec<Entry>,
 ) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("Cannot inspect {}: {e}", path.display()))?;
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("Cannot inspect {}: {e}", path.display()))?;
     if meta.file_type().is_symlink() {
         return Err(format!("Symlinks cannot be transferred for safety: {}", path.display()));
     }
@@ -103,9 +102,7 @@ fn walk_path(
         return Err(format!("Too many files dropped at once (limit is {MAX_FILES})."));
     }
     let size = meta.len();
-    *total_bytes = total_bytes
-        .checked_add(size)
-        .ok_or_else(|| "Total dropped size overflows.".to_owned())?;
+    *total_bytes = total_bytes.checked_add(size).ok_or_else(|| "Total dropped size overflows.".to_owned())?;
     if *total_bytes > MAX_TOTAL_BYTES {
         return Err(format!(
             "Dropped files exceed the {} MiB per-drop limit.",
@@ -152,12 +149,11 @@ pub fn send_files(socket: &Path, paths: &[PathBuf]) -> Result<TransferReport, St
             &json!({ "op": "drop_begin", "id": tid, "name": entry.guest_name }),
             RPC_TIMEOUT,
         )?;
-        let mut file = File::open(&entry.source)
-            .map_err(|e| format!("Cannot read {}: {e}", entry.source.display()))?;
+        let mut file =
+            File::open(&entry.source).map_err(|e| format!("Cannot read {}: {e}", entry.source.display()))?;
         loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|e| format!("Failed reading {}: {e}", entry.source.display()))?;
+            let n =
+                file.read(&mut buf).map_err(|e| format!("Failed reading {}: {e}", entry.source.display()))?;
             if n == 0 {
                 break;
             }
@@ -232,7 +228,7 @@ mod tests {
         };
         let bytes = s.as_bytes();
         let mut out = Vec::new();
-        for chunk in bytes.chunks_exact(4) {
+        for chunk in bytes.as_chunks::<4>().0 {
             let triple = ((val(chunk[0]) as u32) << 18)
                 | ((val(chunk[1]) as u32) << 12)
                 | ((val(chunk[2]) as u32) << 6)
