@@ -636,6 +636,7 @@ fn network_modes_forwards_and_custom_mac_build_expected_args() {
     let mut offline = guarded();
     offline.network = NetworkSettings { mode: NetworkMode::None, ..Default::default() };
     let o_args = qemu_args(&offline);
+    assert!(o_args.windows(2).any(|p| p == ["-nic", "none"]));
     assert!(!o_args.contains(&"-netdev".to_string()));
     assert!(!o_args.iter().any(|a| a.contains("virtio-net-pci")));
 }

@@ -32,9 +32,11 @@ cargo metadata --format-version 1 --manifest-path "$manifest" \
 cp "$(cat build/wording.path)" build/wording.json
 rm build/wording.path
 
-cargo build --release --manifest-path host/Cargo.toml --target "$target" --lib --bin guesthouse-share
+cargo build --release --manifest-path host/Cargo.toml --target "$target" --lib --bin guesthouse-share --bin guesthouse-vm
 cp "../target/$target/release/guesthouse-share" build/guesthouse-share
 chmod +x build/guesthouse-share
+cp "../target/$target/release/guesthouse-vm" build/guesthouse-vm
+chmod +x build/guesthouse-vm
 xcodebuild -create-xcframework \
     -library "../target/$target/release/libguesthouse_core.a" -headers "$headers" \
     -output "$out"

@@ -348,7 +348,7 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         nic_device += &format!(",mac={}", qemu_value(mac));
     }
     match launch.network.mode {
-        crate::network::NetworkMode::None => {}
+        crate::network::NetworkMode::None => add(&["-nic", "none"]),
         crate::network::NetworkMode::Nat => {
             let mut net = NETWORK.to_string();
             for fwd in &launch.network.forwards {

@@ -359,4 +359,9 @@ void guesthouse_connection_close(GuesthouseConnection *connection);
 /* The process id of the agent at the other end of an open connection, or 0. */
 int32_t guesthouse_connection_peer_pid(const GuesthouseConnection *connection);
 
+/* Downloads, verifies SHA-256 & signature, stages the update beside `app_bundle`, and launches a
+ * detached swapper waiting on `current_pid`. Answers {"version","app_bundle","relaunching"} or
+ * {"error"}. Runs network & hdiutil calls synchronously, so call off the main thread. */
+char *guesthouse_update_install(const char *current, bool nightly, const char *app_bundle, uint32_t current_pid);
+
 #endif
