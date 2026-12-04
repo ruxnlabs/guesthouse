@@ -21,6 +21,24 @@ bool vrr = true;
 module_param(vrr, bool, 0444);
 MODULE_PARM_DESC(vrr, "Offer adaptive sync (VRR): flips end as soon as the frame is out while the compositor enables it, no faster than the mode's rate (default on)");
 
+/*
+ * The mode's rate until a viewer ticks. Without one, a program in the guest that takes the screen's frames, as a
+ * stream does, gets them at no more than this rate. A value written while the module runs is taken at the next rate
+ * check that finds no viewer ticking.
+ */
+unsigned int refresh_hz = 60;
+module_param(refresh_hz, uint, 0644);
+MODULE_PARM_DESC(refresh_hz, "The monitor's refresh rate in Hz while no viewer is ticking (default 60)");
+
+/* The mode's pixel clock has 32 bits, which at 2200 by 1125 dots a frame holds a little over 1700 frames a second. */
+#define REFRESH_HZ_MIN 1u
+#define REFRESH_HZ_MAX 1000u
+
+u64 refresh_period_ns(unsigned int hz)
+{
+	return NSEC_PER_SEC / clamp(hz, REFRESH_HZ_MIN, REFRESH_HZ_MAX);
+}
+
 static u32 attached_gpu(struct NvKmsKapiDevice *d)
 {
 	static NV0000_CTRL_GPU_GET_ATTACHED_IDS_PARAMS ids;
@@ -120,7 +138,8 @@ struct NvKmsKapiDevice *allocateDevice(const struct NvKmsKapiAllocateDeviceParam
 	d->private_data = params->privateData;
 	d->event = params->eventCallback;
 	d->next_handle = HANDLE_MEMORY;
-	d->period_ns = 1000000000 / 60;
+	d->refresh_hz = READ_ONCE(refresh_hz);
+	d->period_ns = refresh_period_ns(d->refresh_hz);
 	INIT_DELAYED_WORK(&d->rate_work, rate_check);
 	INIT_WORK(&d->flip_work, flip_done);
 	INIT_WORK(&d->held_work, held_done);

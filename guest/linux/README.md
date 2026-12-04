@@ -78,11 +78,12 @@ What's tested: Fedora 45 Workstation and Fedora 45 KDE Plasma, installed by hand
 
 ## Flips and adaptive sync
 
-The guest has one monitor, and its frames go to the viewer. A flip ends as the viewer takes the frame, so at the rate of the viewer's monitor, and the monitor's mode follows that rate within a second. With no viewer there, flips end on a grid at the last rate seen, which is 60 Hz until a viewer has ticked. The stand-in for `nvidia-modeset` has three module parameters for this; `modinfo nvidia-modeset` lists them, and all but `vrr` can be written in `/sys/module/nvidia_modeset/parameters/` while it runs.
+The guest has one monitor, and its frames go to the viewer. A flip ends as the viewer takes the frame, so at the rate of the viewer's monitor, and the monitor's mode follows that rate within a second. With no viewer there, flips end on a grid at the last rate seen, which is `refresh_hz` until a viewer has ticked. The stand-in for `nvidia-modeset` has four module parameters for this; `modinfo nvidia-modeset` lists them, and all but `vrr` can be written in `/sys/module/nvidia_modeset/parameters/` while it runs.
 
 | Parameter | Default | What |
 |---|---|---|
 | `follow_viewer` | `1` | Flips end as the viewer takes each frame, and the mode follows the viewer's rate. `0` leaves them to the grid |
+| `refresh_hz` | `60` | The mode's rate while no viewer has ticked, kept within 1 to 1000. A program in the guest that takes the screen's frames, as a stream does, gets no more than this many a second. Written while the module runs, it is taken within a second once no viewer ticks. `options nvidia-modeset refresh_hz=120` in `/etc/modprobe.d` sets it from boot |
 | `log_flips` | `0` | Logs each flip as it is committed and shown, with `vrr` at the end while adaptive sync is on |
 | `vrr` | `1` | The connector offers adaptive sync (`vrr_capable`). While the compositor sets `VRR_ENABLED` on the CRTC, a flip with no viewer there ends as soon as its frame is out, never sooner than one frame time of the mode after the last one, instead of at the grid's next point. With a viewer a flip still ends as it takes the frame, and the mode follows a faster viewer but waits for adaptive sync to be off before it follows a slower one. Read once, at load: `nvidia-modeset.vrr=0` on the kernel's command line, or `options nvidia-modeset vrr=0` in a file of your own in `/etc/modprobe.d`, as the setup writes `nvfwd.conf` again |
 

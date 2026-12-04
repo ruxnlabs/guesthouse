@@ -78,25 +78,36 @@ void held_done(struct work_struct *w)
 		flip_event_at_vblank(d);
 }
 
+/* A change of rate is a change of mode, for the compositor's pacing. */
+static void mode_rate_set(struct NvKmsKapiDevice *d, u64 period)
+{
+	struct NvKmsKapiEvent e = { .type = NVKMS_EVENT_TYPE_DPY_CHANGED, .device = d, .privateData = d->private_data };
+
+	d->period_ns = period;
+	e.u.displayChanged.display = DISPLAY_HANDLE;
+	d->event(&e);
+}
+
 /*
- * Once a second: is a viewer ticking, and at what rate? A change of rate is a change of mode, for the compositor's
- * pacing. With adaptive sync the mode's rate is only a ceiling, and flips with a viewer end at its word anyway, so a
- * slower viewer is no reason for a new mode then: the mode follows it up, and down only once adaptive sync is off.
+ * Once a second: is a viewer ticking, and at what rate? With adaptive sync the mode's rate is only a ceiling, and
+ * flips with a viewer end at its word anyway, so a slower viewer is no reason for a new mode then: the mode follows
+ * it up, and down only once adaptive sync is off. With no viewer the last rate stays, unless refresh_hz was written.
  */
 void rate_check(struct work_struct *w)
 {
 	struct NvKmsKapiDevice *d = container_of(to_delayed_work(w), struct NvKmsKapiDevice, rate_work);
 	u64 rate = nvfwd_show_rate();
 	u32 period = (u32)rate, ticks = rate >> 32;
+	u32 hz = READ_ONCE(refresh_hz);
 
 	d->viewer = follow_viewer && period && ticks != d->viewer_ticks;
 	d->viewer_ticks = ticks;
 	if (d->viewer && abs((s64)period - (s64)d->period_ns) * 100 > d->period_ns && !(d->vrr_on && period > d->period_ns)) {
-		struct NvKmsKapiEvent e = { .type = NVKMS_EVENT_TYPE_DPY_CHANGED, .device = d, .privateData = d->private_data };
-
-		d->period_ns = period;
-		e.u.displayChanged.display = DISPLAY_HANDLE;
-		d->event(&e);
+		mode_rate_set(d, period);
+	} else if (!d->viewer && hz != d->refresh_hz) {
+		d->refresh_hz = hz;
+		if (refresh_period_ns(hz) != d->period_ns)
+			mode_rate_set(d, refresh_period_ns(hz));
 	}
 	schedule_delayed_work(&d->rate_work, HZ);
 }
