@@ -152,7 +152,8 @@ static bool is_depth_or_stencil(uint32_t format)
 // (scene depth-stencil-260). Pipelines name the two formats.
 uint32_t wm_base_format(uint32_t format)
 {
-	return (format & ~(uint32_t)0xfff) == WMTPixelFormatAlphaIsOne ? (format & 0xfff) : format;
+	/* Strip DXMT custom-swizzle bits (0xfff000) above the base Metal format. */
+	return (format & 0xff000000u) == 0 ? (format & 0xfffu) : format;
 }
 
 uint32_t wm_depth_format(uint32_t format)

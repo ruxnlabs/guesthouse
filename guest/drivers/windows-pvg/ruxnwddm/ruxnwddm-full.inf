@@ -14,7 +14,7 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ruxn%
 CatalogFile = ruxnwddm-full.cat
-DriverVer = 12/03/2026,0.3.212.0
+DriverVer = 12/04/2026,0.3.213.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -103,7 +103,7 @@ AddReg = ruxnwddm_Msi
 HKR, "Interrupt Management", , 0x00000010
 HKR, "Interrupt Management\MessageSignaledInterruptProperties", , 0x00000010
 HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
-HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 2
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 4 ; 0 graphics, 1 mapper, 2 Kosmodrom
 
 [ruxnwddm_Install.NT.Services]
 AddService = ruxnwddm, 0x00000002, ruxnwddm_Service

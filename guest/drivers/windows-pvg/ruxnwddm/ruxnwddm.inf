@@ -48,7 +48,7 @@ AddReg = ruxnwddm_Msi
 HKR, "Interrupt Management", , 0x00000010
 HKR, "Interrupt Management\MessageSignaledInterruptProperties", , 0x00000010
 HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
-HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 2
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 4 ; 0 graphics, 1 mapper, 2 Kosmodrom
 
 [ruxnwddm_Install.NT.Services]
 AddService = ruxnwddm, 0x00000002, ruxnwddm_Service
