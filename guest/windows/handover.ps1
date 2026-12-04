@@ -83,6 +83,7 @@ try {
     if (-not $up) { throw "the service's agent did not listen within $UpSeconds s" }
     Set-Service -Name $serviceName -StartupType Automatic
     if ($task) { Unregister-ScheduledTask -TaskName $oldTask -Confirm:$false }
+    if ($swapped) { Move-Item -LiteralPath "$serviceProgram.source.new" -Destination "$serviceProgram.source" -Force -ErrorAction SilentlyContinue }
     Remove-Item -LiteralPath "$serviceProgram.old" -Force -ErrorAction SilentlyContinue
     Write-Line 'handed over'
     # A file still in use keeps it, and a later start takes it away.
@@ -91,6 +92,7 @@ try {
     $why = $_.Exception.Message
     try { Stop-Service -Name $serviceName -Force -ErrorAction SilentlyContinue } catch { }
     if ($swapped) { Move-Item -LiteralPath "$serviceProgram.old" -Destination $serviceProgram -Force -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath "$serviceProgram.source.new" -Force -ErrorAction SilentlyContinue
     if ($task) {
         try {
             Set-Service -Name $serviceName -StartupType Disabled -ErrorAction SilentlyContinue

@@ -27,9 +27,10 @@ const SETMODE: &str = "setmode.ps1";
 const TAKE_OVER: &str = "take-over-display.ps1";
 /// The service's program is compiled in the guest, which takes a few seconds.
 const TOOLS_SECONDS: u64 = 120;
-/// How the script answers when nothing has to change, and when a hand-over is under way.
-const CURRENT: &str = "tools current";
+/// The answers after which another agent takes over: a hand-over this start began, one a start
+/// before began, and a new agent the service's will end itself for.
 const HANDING_OVER: &str = "handing over";
+const NEW_AGENT_COMING: [&str; 3] = [HANDING_OVER, "handover running", "agent updated"];
 /// What follows every answer: the process of the agent that ran it.
 const AGENT_MARK: &str = "(agent ";
 /// The hand-over gives the service's agent 90 seconds to listen before it gives the task's agent
@@ -46,7 +47,7 @@ const MOST_SAID: usize = 400;
 pub(super) fn keep_guest_tools(task: &Task) {
     let said = send(task).unwrap_or_else(|failure| failure.0);
     note(task, &said);
-    if said.trim().starts_with(CURRENT) {
+    if !NEW_AGENT_COMING.iter().any(|answer| said.trim().starts_with(answer)) {
         return;
     }
     let Some(old) = agent_process(&said) else { return };
@@ -54,7 +55,7 @@ pub(super) fn keep_guest_tools(task: &Task) {
         note(task, &format!("no agent answered within {} s", NEW_AGENT_WAIT.as_secs()));
         return;
     }
-    if said.contains(HANDING_OVER) {
+    if said.trim().starts_with(HANDING_OVER) {
         let verdict = task.ask_guest(&verdict_script(), VERDICT_SECONDS);
         note(
             task,

@@ -771,12 +771,9 @@ fn the_display_is_named_by_the_vendor_number_windows_sees() {
     let scratch = Scratch::new();
     let mut context = plain_task_context(&scratch);
     scratch.write("program/guest/display-name.ps1", "name it");
-    scratch.write("program/guest/setmode.ps1", "set the mode");
     let agent = Arc::new(ScriptedAgent::answering(&[
         "kept RDPUDD Chained DD\r\n",
-        "script placed\r\n",
         "named Guesthouse Display from the next start (was RDPUDD Chained DD)\r\n",
-        "script placed\r\n",
         "FAILED display name: denied\r\n",
     ]));
     context.agent = agent.clone();
@@ -791,9 +788,7 @@ fn the_display_is_named_by_the_vendor_number_windows_sees() {
     assert!(task.error.contains("display's name"), "{}", task.error);
     let asked = agent.requests.lock().unwrap();
     assert_eq!(asked[0].2, "$name = 'RDPUDD Chained DD'\nname it");
-    // The renamed display needs the logon task's script that knows the new name.
-    assert!(asked[1].2.contains("C:\\Program Files\\Guesthouse\\setmode.ps1"), "{}", asked[1].2);
-    assert_eq!(asked[2].2, "$name = 'Guesthouse Display'\nname it");
+    assert_eq!(asked[1].2, "$name = 'Guesthouse Display'\nname it");
 }
 
 #[test]

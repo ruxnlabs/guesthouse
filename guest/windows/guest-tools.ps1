@@ -36,6 +36,8 @@ function Set-FileBytes([string]$Path, [byte[]]$Bytes) {
     if ((Test-Path -LiteralPath $Path) -and
         [Convert]::ToBase64String([IO.File]::ReadAllBytes($Path)) -eq [Convert]::ToBase64String($Bytes)) { return $false }
     [IO.File]::WriteAllBytes("$Path.new", $Bytes)
+    # A copy from the install disc keeps the disc's read-only mark.
+    if (Test-Path -LiteralPath $Path) { (Get-Item -LiteralPath $Path).IsReadOnly = $false }
     Move-Item -LiteralPath "$Path.new" -Destination $Path -Force
     $true
 }
@@ -90,10 +92,12 @@ function Move-OldFolder {
     }
 }
 
-# The script a task's action runs with -File, or nothing.
+# The agent a task's action runs: with -File as setup made it, by the hand-over's guard, or nothing.
 function Get-TaskScript($Task) {
     foreach ($action in @($Task.Actions)) {
-        if ("$($action.Arguments)" -match '-File\s+(?:"([^"]+)"|(\S+))') {
+        $arguments = "$($action.Arguments)"
+        if ($arguments -match "& '([^']+)'") { return $Matches[1] }
+        if ($arguments -match '-File\s+(?:"([^"]+)"|(\S+))') {
             if ($Matches[1]) { return $Matches[1] }
             return $Matches[2]
         }
@@ -137,8 +141,9 @@ try {
         Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
         Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString($source)) -ReferencedAssemblies System.ServiceProcess `
             -OutputAssembly $target -OutputType ConsoleApplication -IgnoreWarnings
-        [IO.File]::WriteAllText($made, (Get-Hash $source))
         $newProgram = $target -ne $serviceProgram
+        # A new program's source counts as built once the hand-over has it in, so a failed one is made again.
+        [IO.File]::WriteAllText($(if ($newProgram) { "$made.new" } else { $made }), (Get-Hash $source))
     }
 
     $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue

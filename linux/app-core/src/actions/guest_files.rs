@@ -36,11 +36,6 @@ const TRANSFORMS_SECONDS: u64 = 30;
 const TRANSFORMS_UNCHANGED: [&str; 2] = ["kept", "nothing to register"];
 const DISPLAY_NAME_SCRIPT: &str = "display-name.ps1";
 const DISPLAY_NAME_SECONDS: u64 = 20;
-const SETMODE_SCRIPT: &str = "setmode.ps1";
-const SCRIPT_PLACED: &str = "script placed";
-const TAKE_OVER_SCRIPT: &str = "take-over-display.ps1";
-/// Where the display driver's install leaves its take-over script.
-const TAKE_OVER_IN_GUEST: &str = r"C:\Program Files\Guesthouse\idd\take-over-display.ps1";
 /// The name the display driver's INF gives the device.
 const INF_DISPLAY_NAME: &str = "RDPUDD Chained DD";
 /// The name the guest's scripts also know it by, see display-name.ps1.
@@ -211,38 +206,11 @@ pub(super) fn give_display_its_name(task: &Task) -> Result<bool> {
         }
     };
     let name = display_name(read_state(task.context, &task.machine).shown);
-    // The logon task's script and the display driver's take-over script find our display by its
-    // name too, and a guest keeps the copies it was installed with, which know only the INF's.
-    if name != INF_DISPLAY_NAME {
-        let setmode = task.context.paths.guest_files().join(SETMODE_SCRIPT);
-        refresh_guest_script(task, &setmode, &in_program(SETMODE_SCRIPT))?;
-        let take_over = task.context.paths.display_driver().join(TAKE_OVER_SCRIPT);
-        if take_over.is_file() {
-            refresh_guest_script(task, &take_over, TAKE_OVER_IN_GUEST)?;
-        }
-    }
     let said = task.ask_guest(&format!("$name = '{name}'\n{script}"), DISPLAY_NAME_SECONDS);
     if !all_kept(&said) {
         write_log(task.context, &format!("display name: {}", said.trim()))?;
     }
     Ok(said.contains(FAILED_MARK))
-}
-
-/// Writes a guest's copy of one of our scripts again, where the guest has one. The install copied
-/// some from read-only media, and those kept the read-only mark.
-fn refresh_guest_script(task: &Task, local: &std::path::Path, path: &str) -> Result<()> {
-    let data = base64_encode(&fs::read(local)?);
-    let said = task.ask_guest(
-        &format!(
-            "$file = '{path}'; if (Test-Path -LiteralPath $file) {{ (Get-Item -LiteralPath $file).IsReadOnly = $false; \
-             [IO.File]::WriteAllBytes($file, [Convert]::FromBase64String('{data}')) }}; '{SCRIPT_PLACED}'"
-        ),
-        DISPLAY_NAME_SECONDS,
-    );
-    if !said.contains(SCRIPT_PLACED) {
-        write_log(task.context, &format!("display name: {path} stayed as it was: {}", said.trim()))?;
-    }
-    Ok(())
 }
 
 /// Whether the script said something, and every line of it is about something left as it was.

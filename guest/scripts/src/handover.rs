@@ -211,6 +211,8 @@ fn a_new_service_program_goes_in() {
     let exe = handover.program().join("guesthouse-agent.exe");
     fs::write(&exe, "service 1").unwrap();
     fs::write(handover.program().join("guesthouse-agent.exe.new"), "service 2").unwrap();
+    fs::write(handover.program().join("guesthouse-agent.exe.source"), "source 1").unwrap();
+    fs::write(handover.program().join("guesthouse-agent.exe.source.new"), "source 2").unwrap();
     let said = handover.run(&Guest { service_running: true, listens: true, ..Guest::default() });
     assert_eq!(
         did(&said),
@@ -224,9 +226,12 @@ fn a_new_service_program_goes_in() {
         "{said}"
     );
     assert_eq!(fs::read_to_string(&exe).unwrap(), "service 2");
-    let left: Vec<_> =
+    let source = handover.program().join("guesthouse-agent.exe.source");
+    assert_eq!(fs::read_to_string(source).unwrap(), "source 2", "its source counts as built");
+    let mut left: Vec<_> =
         fs::read_dir(handover.program()).unwrap().flatten().map(|entry| entry.file_name()).collect();
-    assert_eq!(left, ["guesthouse-agent.exe"], "{left:?}");
+    left.sort();
+    assert_eq!(left, ["guesthouse-agent.exe", "guesthouse-agent.exe.source"], "{left:?}");
 }
 
 /// A new program whose agent never listens is taken out again, and the service runs the one it had.
@@ -239,6 +244,8 @@ fn a_new_service_program_that_fails_is_taken_out() {
     let exe = handover.program().join("guesthouse-agent.exe");
     fs::write(&exe, "service 1").unwrap();
     fs::write(handover.program().join("guesthouse-agent.exe.new"), "service 2").unwrap();
+    fs::write(handover.program().join("guesthouse-agent.exe.source"), "source 1").unwrap();
+    fs::write(handover.program().join("guesthouse-agent.exe.source.new"), "source 2").unwrap();
     let said = handover.run(&Guest { service_running: true, ..Guest::default() });
     assert_eq!(
         did(&said)[3..],
@@ -251,5 +258,8 @@ fn a_new_service_program_that_fails_is_taken_out() {
         "{said}"
     );
     assert_eq!(fs::read_to_string(&exe).unwrap(), "service 1");
+    let source = handover.program().join("guesthouse-agent.exe.source");
+    assert_eq!(fs::read_to_string(&source).unwrap(), "source 1", "the next start makes it again");
+    assert!(!source.with_extension("source.new").exists());
     assert!(handover.log().contains("; the service runs the program it had"), "{}", handover.log());
 }

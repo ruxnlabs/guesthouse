@@ -11,6 +11,8 @@ use std::path::PathBuf;
 struct Guest {
     /// The gpupv-agent task an older guest has, which runs the agent in its old folder.
     old_task: bool,
+    /// Whether that task runs its agent behind the guard of a hand-over that was cut short.
+    task_guarded: bool,
     /// Its other tasks, by name, and what they run.
     other_tasks: Vec<(String, String)>,
     /// Whether icacls fails.
@@ -65,6 +67,14 @@ impl Tools {
         let script = self.scratch.path("guest-tools.ps1");
         fs::write(&script, text).unwrap();
         let agent = self.old().join("agent.ps1");
+        let agent = agent.display();
+        let task_arguments = if guest.task_guarded {
+            format!(
+                "-NoProfile -ExecutionPolicy Bypass -Command \"if ((Get-Service GuesthouseAgent -ea 0).StartType -eq 'Automatic') {{ exit }}; & '{agent}'\""
+            )
+        } else {
+            format!("-NoProfile -ExecutionPolicy Bypass -File {agent}")
+        };
         let bytes = |list: &[(&str, &str)]| -> String {
             list.iter()
                 .map(|(name, text)| format!("'{name}' = [Text.Encoding]::UTF8.GetBytes('{text}'); "))
@@ -89,7 +99,7 @@ impl Tools {
                 function Note([string]$Text) {{ [void]$global:did.Add($Text) }}
                 $global:tasks = @{{}}
                 if (${old_task}) {{
-                    $global:tasks['gpupv-agent'] = [pscustomobject]@{{ TaskName = 'gpupv-agent'; TaskPath = '\\'; State = 'Ready'; Actions = @([pscustomobject]@{{ Arguments = '-NoProfile -ExecutionPolicy Bypass -File {agent}' }}) }}
+                    $global:tasks['gpupv-agent'] = [pscustomobject]@{{ TaskName = 'gpupv-agent'; TaskPath = '\\'; State = 'Ready'; Actions = @([pscustomobject]@{{ Arguments = '{task_arguments}' }}) }}
                 }}
                 if (${hand_over_running}) {{ $global:tasks['guesthouse-handover'] = [pscustomobject]@{{ TaskName = 'guesthouse-handover'; TaskPath = '\\'; State = 'Running' }} }}
                 {others}                function Get-ScheduledTask {{ [CmdletBinding()] param([string]$TaskName) if ($TaskName) {{ $global:tasks[$TaskName] }} else {{ $global:tasks.Values }} }}
@@ -121,7 +131,7 @@ impl Tools {
                 files = bytes(files),
                 refresh = bytes(refresh),
                 old_task = guest.old_task,
-                agent = agent.display(),
+                task_arguments = task_arguments.replace('\'', "''"),
                 hand_over_running = guest.hand_over_running,
                 service = guest.service,
                 compiler_refuses = guest.compiler_refuses,
@@ -199,6 +209,21 @@ fn an_older_guest_gets_the_service_and_a_hand_over() {
     assert_eq!(did[did.len() - 2..], [hand_over.as_str(), "start guesthouse-handover"], "{said}");
 }
 
+/// A hand-over cut short leaves the task running its agent behind a guard, and that agent is the
+/// one that serves until the next hand-over, so it is kept up to date too.
+#[test]
+fn a_guarded_tasks_agent_is_kept_up_to_date() {
+    if shell().is_none() {
+        return;
+    }
+    let tools = Tools::new();
+    tools.put_old("agent.ps1", "an older agent");
+    let said =
+        tools.run(&Guest { old_task: true, task_guarded: true, service: true, ..Guest::default() }, &FIRST);
+    assert!(answer(&said).starts_with("handing over"), "{said}");
+    assert_eq!(fs::read_to_string(tools.old().join("agent.ps1")).unwrap(), "agent 1", "the task's agent");
+}
+
 /// A new guest's setup makes the service to start with Windows, and starts nothing itself. The next
 /// start finds everything as it was sent and changes nothing.
 #[test]
@@ -256,12 +281,20 @@ fn new_service_source_is_made_beside_and_handed_over() {
     assert_eq!(fs::read_to_string(tools.program().join("guesthouse-agent.exe")).unwrap(), "service 1");
     assert_eq!(fs::read_to_string(tools.program().join("guesthouse-agent.exe.new")).unwrap(), "service 2");
     assert!(!did_any(&said, "new service"), "{said}");
+    // Until the hand-over has it in, the new source isn't built: a hand-over that failed and took
+    // the new program out again is followed by another.
+    let source = tools.program().join("guesthouse-agent.exe.source");
+    fs::remove_file(tools.program().join("guesthouse-agent.exe.new")).unwrap();
+    fs::remove_file(source.with_extension("source.new")).unwrap();
+    let said = tools.run(&Guest { service: true, ..Guest::default() }, &files);
+    assert!(answer(&said).starts_with("handing over (agent "), "{said}");
     // Once it is in, the same source is current.
     fs::rename(
         tools.program().join("guesthouse-agent.exe.new"),
         tools.program().join("guesthouse-agent.exe"),
     )
     .unwrap();
+    fs::rename(source.with_extension("source.new"), &source).unwrap();
     let said = tools.run(&Guest { service: true, ..Guest::default() }, &files);
     assert!(answer(&said).starts_with("tools current"), "{said}");
 }

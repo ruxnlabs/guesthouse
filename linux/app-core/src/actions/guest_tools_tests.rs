@@ -91,10 +91,11 @@ fn an_agent_that_never_comes_back_is_logged() {
     assert!(log.contains("guest tools: no agent answered within 150 s"), "{log}");
 }
 
-/// An old agent, a failure or no answer: nothing to wait for.
+/// An old agent, a failure, a service installed to start with Windows, or no answer: no other
+/// agent comes, so nothing to wait for.
 #[test]
-fn an_answer_without_the_agents_process_ends_the_step() {
-    for said in ["", "FAILED: the compiler said no", "agent updated"] {
+fn an_answer_that_brings_no_new_agent_ends_the_step() {
+    for said in ["", "FAILED: the compiler said no (agent 7)", "tools installed (agent 7)", "agent updated"] {
         let scratch = Scratch::new();
         let (asked, _) = kept(&scratch, &[said]);
         assert_eq!(asked.len(), 1, "{said}: {asked:?}");
