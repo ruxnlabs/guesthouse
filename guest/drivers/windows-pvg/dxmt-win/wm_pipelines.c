@@ -40,6 +40,23 @@ obj_handle_t MTLDevice_newSamplerState(obj_handle_t dev, struct WMTSamplerInfo *
 	s.argument_buffers = info->support_argument_buffers;
 	s.lod_min = info->lod_min_clamp;
 	s.lod_max = info->lod_max_clamp;
+	{
+		// One task object per distinct sampler (wm_statecache.c).
+		uint64_t id = 0;
+
+		number = wm_state_shared(K_SAMPLER, &s, sizeof(s), &id);
+		if (number) {
+			h = new_object(K_SAMPLER);
+			if (h) {
+				objects[h].u.state.number = number;
+				info->gpu_resource_id = id;
+			} else if (wm_state_release(number)) {
+				wm_destroy_task_object(number);
+			}
+			LeaveCriticalSection(&lock);
+			return h;
+		}
+	}
 	number = wm_take_number();
 	length = pvg_wire_sampler(description, sizeof(description), number, &s);
 	if (number && length &&
@@ -53,6 +70,7 @@ obj_handle_t MTLDevice_newSamplerState(obj_handle_t dev, struct WMTSamplerInfo *
 		if (h) {
 			objects[h].u.state.number = number;
 			info->gpu_resource_id = id;
+			wm_state_made(K_SAMPLER, &s, sizeof(s), number, id);
 		}
 	}
 	LeaveCriticalSection(&lock);
@@ -99,13 +117,26 @@ obj_handle_t MTLDevice_newDepthStencilState(obj_handle_t dev, const struct WMTDe
 		s.has_back = true;
 		stencil(&s.back, &info->back_stencil);
 	}
+	// One task object per distinct depth-stencil state (wm_statecache.c).
+	number = wm_state_shared(K_DEPTH_STENCIL, &s, sizeof(s), NULL);
+	if (number) {
+		h = new_object(K_DEPTH_STENCIL);
+		if (h)
+			objects[h].u.state.number = number;
+		else if (wm_state_release(number))
+			wm_destroy_task_object(number);
+		LeaveCriticalSection(&lock);
+		return h;
+	}
 	number = wm_take_number();
 	length = pvg_wire_depth_stencil(description, sizeof(description), number, &s);
 	if (number && length &&
 	    create_object(number, RUXNPVG_OBJECT_STATE, NULL, 0, description, (ULONG)length)) {
 		h = new_object(K_DEPTH_STENCIL);
-		if (h)
+		if (h) {
 			objects[h].u.state.number = number;
+			wm_state_made(K_DEPTH_STENCIL, &s, sizeof(s), number, 0);
+		}
 	}
 	LeaveCriticalSection(&lock);
 	if (!h)
@@ -136,6 +167,54 @@ obj_handle_t DispatchData_alloc_init(uint64_t native_ptr, uint64_t length)
 	if (!h)
 		free(copy);
 	return h;
+}
+
+static bool has_bytes(const void *hay, size_t hay_len, const char *needle)
+{
+	size_t nlen = strlen(needle), i;
+	const unsigned char *p = hay;
+
+	if (!nlen || hay_len < nlen)
+		return false;
+	for (i = 0; i <= hay_len - nlen; i++)
+		if (p[i] == (unsigned char)needle[0] && memcmp(p + i, needle, nlen) == 0)
+			return true;
+	return false;
+}
+
+static bool is_persistent_compute(const void *data, size_t len)
+{
+	return has_bytes(data, len, "air.load.device_coherent") &&
+	       has_bytes(data, len, "air.wg.barrier") &&
+	       !has_bytes(data, len, "threadgroup_position_in_grid") &&
+	       !has_bytes(data, len, "thread_position_in_grid");
+}
+
+uint32_t wm_persistent_max_groups(void)
+{
+	static int max_groups = -1;
+
+	if (max_groups < 0) {
+		char value[16];
+		DWORD n = GetEnvironmentVariableA("RUXN_PERSISTENT_GROUPS", value, sizeof(value));
+
+		if (n && n < sizeof(value)) {
+			if (n == 1 && value[0] == '0') {
+				max_groups = 0;
+			} else {
+				int v = atoi(value);
+
+				if (v < 1)
+					v = 1;
+				if (v > 65535)
+					v = 65535;
+				max_groups = v;
+			}
+		} else {
+			max_groups = 128;
+		}
+	}
+	return (uint32_t)max_groups;
 }
 
 obj_handle_t MTLDevice_newLibrary(obj_handle_t dev, obj_handle_t data, obj_handle_t *err_out)
@@ -169,12 +248,20 @@ obj_handle_t MTLDevice_newLibrary(obj_handle_t dev, obj_handle_t data, obj_handl
 	} else if (allocate(d->u.data.length, WM_USE_LIBRARY, &m)) {
 		memcpy(address(&m), d->u.data.data, d->u.data.length);
 		h = new_object(K_LIBRARY);
-		if (h)
+		if (h) {
 			objects[h].u.library.memory = m;
+			objects[h].u.library.name = wm_passprof_name(d->u.data.data, d->u.data.length);
+			objects[h].u.library.persistent_compute =
+				is_persistent_compute(d->u.data.data, (size_t)d->u.data.length);
+		}
 	}
 	LeaveCriticalSection(&lock);
 	return h;
 }
+
+// The last function object the device refused, for a pipeline left
+// without it (under winemetal's lock).
+static char last_function_refusal[96] = "none";
 
 obj_handle_t MTLLibrary_newFunction(obj_handle_t library, const char *name)
 {
@@ -184,7 +271,7 @@ obj_handle_t MTLLibrary_newFunction(obj_handle_t library, const char *name)
 	uint32_t number = 0;
 	size_t length = 0;
 	struct memory lib_mem;
-	bool ok = false;
+	bool ok = false, persistent = false;
 
 	CALLED();
 	if (wm_kosm_on) {
@@ -195,6 +282,8 @@ obj_handle_t MTLLibrary_newFunction(obj_handle_t library, const char *name)
 	}
 	EnterCriticalSection(&lock);
 	l = get(library, K_LIBRARY);
+	if (l)
+		persistent = l->u.library.persistent_compute;
 	if (!l) {
 		pvg_log("FAILED: newFunction %s: no library", name);
 	} else if (l->u.library.placeholder) {
@@ -210,18 +299,32 @@ obj_handle_t MTLLibrary_newFunction(obj_handle_t library, const char *name)
 				snprintf(objects[h].u.function.placeholder_name,
 					 sizeof(objects[h].u.function.placeholder_name), "%s", name);
 		}
+	} else if (wm_lazy_on()) {
+		// Made on the device when a pipeline of it is first used (wm_lazy.c).
+		h = wm_lazy_function(library);
+		if (h)
+			objects[h].u.function.persistent_compute = persistent;
 	} else if (l->u.library.function) {
 		h = new_object(K_FUNCTION);
-		if (h)
+		if (h) {
 			objects[h].u.function.number = l->u.library.function;
+			objects[h].u.function.persistent_compute = persistent;
+			wm_fn_handle_added(l->u.library.function);
+		}
 	} else {
 		// A library holds one function; its name is not on the wire.
 		number = wm_take_number();
+		if (!number)
+			snprintf(last_function_refusal, sizeof(last_function_refusal),
+				 "no task object number left for it");
 		lib_mem = l->u.library.memory;
 		length = number ? pvg_wire_function(description, sizeof(description), number, 0,
 						    (uint32_t)lib_mem.length)
 				: 0;
 		if (number && length) {
+			// Kept under RUXNUMD_SHADER_DUMP, before the library can go.
+			wm_pipelog_library(number, address(&lib_mem), (size_t)lib_mem.length);
+			wm_passprof_function(number, l->u.library.name);
 			objects[library].references++;
 			LeaveCriticalSection(&lock);
 			ok = create_object(number, RUXNPVG_OBJECT_FUNCTION, &lib_mem, 0,
@@ -235,17 +338,28 @@ obj_handle_t MTLLibrary_newFunction(obj_handle_t library, const char *name)
 				if (l->u.library.function) {
 					wm_destroy_task_object(number);
 					h = new_object(K_FUNCTION);
-					if (h)
+					if (h) {
 						objects[h].u.function.number = l->u.library.function;
+						objects[h].u.function.persistent_compute = persistent;
+						wm_fn_handle_added(l->u.library.function);
+					}
 				} else {
 					l->u.library.function = number;
+					wm_fn_made(number, library);
 					h = new_object(K_FUNCTION);
-					if (h)
+					if (h) {
 						objects[h].u.function.number = number;
+						objects[h].u.function.persistent_compute = persistent;
+						wm_fn_handle_added(number);
+					}
 				}
 			} else if (ok) {
 				wm_destroy_task_object(number);
 			}
+			if (!ok)
+				snprintf(last_function_refusal, sizeof(last_function_refusal),
+					 "object %u, library of %llu bytes, status 0x%08lx", number,
+					 (unsigned long long)lib_mem.length, (unsigned long)wm_last_status);
 		}
 	}
 	LeaveCriticalSection(&lock);
@@ -270,7 +384,7 @@ obj_handle_t MTLDevice_newComputePipelineState(obj_handle_t dev, const struct WM
 	UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
 	uint32_t number = 0, fn_number = 0;
 	size_t length = 0;
-	bool ok = false;
+	bool ok = false, persistent = false;
 
 	CALLED();
 	(void)dev;
@@ -282,10 +396,22 @@ obj_handle_t MTLDevice_newComputePipelineState(obj_handle_t dev, const struct WM
 	}
 	EnterCriticalSection(&lock);
 	f = get(info->compute_function, K_FUNCTION);
+	if (f)
+		persistent = f->u.function.persistent_compute;
 	if (f && f->u.function.placeholder) {
 		h = placeholder(f->u.function.placeholder_name);
+	} else if (f && !f->u.function.number && f->u.function.library) {
+		h = wm_lazy_compute(info->compute_function);
+		if (h)
+			objects[h].u.pipeline.persistent_compute = persistent;
+		else
+			set_error(err_out, "newComputePipelineState: no handle or guest memory for it");
 	} else if (!f || !f->u.function.number) {
-		set_error(err_out, "newComputePipelineState: no function");
+		char text[160];
+
+		snprintf(text, sizeof(text), "newComputePipelineState: no function (the last function the device "
+			 "refused: %s)", last_function_refusal);
+		set_error(err_out, text);
 	} else {
 		// Operation 11 with the function's number, a state object as the
 		// render pipeline is; the threads of a group come with each
@@ -303,16 +429,37 @@ obj_handle_t MTLDevice_newComputePipelineState(obj_handle_t dev, const struct WM
 		}
 		if (ok) {
 			h = new_object(K_COMPUTE_PIPELINE);
-			if (h)
+			if (h) {
 				objects[h].u.pipeline.number = number;
-			else
+				objects[h].u.pipeline.persistent_compute = persistent;
+				objects[h].u.pipeline.functions[0] = fn_number;
+				wm_passprof_pipeline(number, fn_number, 0);
+				wm_fn_pipeline_made(objects[h].u.pipeline.functions);
+			} else {
 				wm_destroy_task_object(number);
+			}
 		} else {
-			set_error(err_out, "newComputePipelineState: the device's object not made");
+			char text[160];
+
+			snprintf(text, sizeof(text), "newComputePipelineState: the device refused the object (function %u, "
+				 "status 0x%08lx; the last function the device refused: %s)", fn_number,
+				 (unsigned long)wm_last_status, last_function_refusal);
+			set_error(err_out, text);
 		}
 	}
 	LeaveCriticalSection(&lock);
 	return h;
+}
+
+static bool input_topology_wanted(void)
+{
+	static int wanted = -1;
+	char value[4];
+
+	if (wanted < 0)
+		wanted = !(GetEnvironmentVariableA("RUXN_INPUT_TOPOLOGY", value, sizeof(value)) == 1 &&
+			   value[0] == '0');
+	return wanted != 0;
 }
 
 obj_handle_t MTLDevice_newRenderPipelineState(obj_handle_t dev, const struct WMTRenderPipelineInfo *info,
@@ -342,14 +489,37 @@ obj_handle_t MTLDevice_newRenderPipelineState(obj_handle_t dev, const struct WMT
 		h = placeholder(vertex->u.function.placeholder_name);
 		goto out;
 	}
-	if (!vertex || (fragment && fragment->u.function.placeholder) || !info->rasterization_enabled ||
-	    (info->raster_sample_count > 1 && info->raster_sample_count != 2 && info->raster_sample_count != 4 &&
-	     info->raster_sample_count != 8) ||
-	    info->logic_operation_enabled) {
-		set_error(err_out, "newRenderPipelineState: only a vertex and optional fragment function of ours, "
-				   "1, 2, 4 or 8 samples, no logic operation");
-		goto out;
+	{
+		// What the wire cannot take, each said with its value.
+		char why[160] = "";
+
+		if (!vertex)
+			snprintf(why, sizeof(why), "no vertex function (handle %llu; the last function the device "
+				 "refused: %s)", (unsigned long long)info->vertex_function, last_function_refusal);
+		else if (info->fragment_function && !fragment)
+			snprintf(why, sizeof(why), "the fragment function is not one of ours (handle %llu; the last "
+				 "function the device refused: %s)", (unsigned long long)info->fragment_function,
+				 last_function_refusal);
+		else if (fragment && fragment->u.function.placeholder)
+			snprintf(why, sizeof(why), "the fragment function is a placeholder (%s)",
+				 fragment->u.function.placeholder_name);
+		else if (!info->rasterization_enabled)
+			snprintf(why, sizeof(why), "rasterization is off (no pipeline without it on the wire)");
+		else if (info->raster_sample_count > 1 && info->raster_sample_count != 2 &&
+			 info->raster_sample_count != 4 && info->raster_sample_count != 8)
+			snprintf(why, sizeof(why), "%u samples (1, 2, 4 or 8)", (unsigned)info->raster_sample_count);
+		if (why[0]) {
+			wm_pipelog_refused(err_out, why, info, vertex ? vertex->u.function.number : 0,
+					   fragment ? fragment->u.function.number : 0, NULL, 0);
+			goto out;
+		}
 	}
+	// The wire has no logic operation (Metal's is private API). The D3D11
+	// driver reports logic ops so that a blend state with one can be made
+	// at all (Unreal's D3D11 renderer makes an XOR one at start-up); a
+	// pipeline using it draws as if the operation were COPY. A stand-in.
+	if (info->logic_operation_enabled)
+		note_once("render pipeline logic operation: drawn as COPY (the wire has none)");
 	if (info->alpha_to_coverage_enabled)
 		note_once("render pipeline alpha-to-coverage: ignored");
 	pvg_wire_render_pipeline_init(&pipeline);
@@ -375,11 +545,45 @@ obj_handle_t MTLDevice_newRenderPipelineState(obj_handle_t dev, const struct WMT
 			blending = true;
 		}
 	}
+	// A pipeline with no target at all is drawn in a pass with no
+	// attachment, which gets a throwaway R8 colour target (wm_noattach.c);
+	// the pipeline names it with nothing written and no blending, or the
+	// device refuses the mismatch. A fragment function writing no colour
+	// is fine with that. One writing colour 0 as an integer would not
+	// match R8Unorm: the device then refuses the pipeline (its reason in
+	// the log), and passes drawing it fail as before.
+	for (i = 0; i < PVG_WIRE_MOST_COLOURS && !info->colors[i].pixel_format; i++)
+		;
+	if (i == PVG_WIRE_MOST_COLOURS && !info->depth_pixel_format && !info->stencil_pixel_format) {
+		pipeline.colours[0].format = WMTPixelFormatR8Unorm;
+		pipeline.colours[0].write_mask = 0;
+	}
 	// Setting 4 of the descriptor (helper scene msaa-small); 1 is Metal's default.
 	if (info->raster_sample_count > 1)
 		pipeline.raster_sample_count = info->raster_sample_count;
+	// Metal's inputPrimitiveTopology, setting 11: required of a vertex
+	// function that writes the render target array or viewport index.
+	// RUXN_INPUT_TOPOLOGY=0 leaves it out, as before 0.3.130.
+	if (input_topology_wanted())
+		pipeline.input_topology = info->input_primitive_topology;
+	// Metal's own tessellation (a post-tessellation vertex function): the
+	// settings when one differs from Metal's default, as its serializer.
+	if (info->tessellation_partition_mode || info->tessellation_factor_step ||
+	    info->tessellation_output_winding_order) {
+		pipeline.tessellated = true;
+		pipeline.partition_mode = info->tessellation_partition_mode;
+		pipeline.max_factor = info->max_tessellation_factor ? info->max_tessellation_factor : 64;
+		pipeline.factor_step = info->tessellation_factor_step;
+		pipeline.output_winding = info->tessellation_output_winding_order;
+	}
 	pipeline.depth_format = wm_depth_format(info->depth_pixel_format);
 	pipeline.stencil_format = wm_stencil_format(info->stencil_pixel_format);
+	if (wm_lazy_on()) {
+		// Kept guest-side until a command buffer names it (wm_lazy.c).
+		pipeline.vertex_function = pipeline.fragment_function = 0;
+		h = wm_lazy_render(info, &pipeline, blending, err_out);
+		goto out;
+	}
 	number = wm_take_number();
 	length = number ? pvg_wire_render_pipeline(description, sizeof(description), number, &pipeline) : 0;
 	if (number && length) {
@@ -399,11 +603,22 @@ obj_handle_t MTLDevice_newRenderPipelineState(obj_handle_t dev, const struct WMT
 		if (h) {
 			objects[h].u.pipeline.number = number;
 			objects[h].u.pipeline.blending = blending;
+			objects[h].u.pipeline.functions[0] = pipeline.vertex_function;
+			objects[h].u.pipeline.functions[1] = pipeline.fragment_function;
+			wm_passprof_pipeline(number, pipeline.vertex_function, pipeline.fragment_function);
+			wm_fn_pipeline_made(objects[h].u.pipeline.functions);
 		} else {
 			wm_destroy_task_object(number);
 		}
+	} else if (!number) {
+		wm_pipelog_refused(err_out, "no task object number left (every number of the task is taken)", info, pipeline.vertex_function,
+				   pipeline.fragment_function, NULL, 0);
+	} else if (!length) {
+		wm_pipelog_refused(err_out, "the description did not fit the wire", info, pipeline.vertex_function,
+				   pipeline.fragment_function, NULL, 0);
 	} else {
-		set_error(err_out, "newRenderPipelineState: the object was not made");
+		wm_pipelog_refused(err_out, "the device refused the pipeline object", info, pipeline.vertex_function,
+				   pipeline.fragment_function, description, length);
 	}
 out:
 	LeaveCriticalSection(&lock);

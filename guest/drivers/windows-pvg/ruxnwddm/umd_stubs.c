@@ -18,20 +18,26 @@ static ULONG_PTR slot_called(ULONG slot)
 	return 0;
 }
 
-#define STUB(n) static ULONG_PTR APIENTRY stub_##n(void) { return slot_called(n); }
-#define STUB8(n) STUB(n##0) STUB(n##1) STUB(n##2) STUB(n##3) STUB(n##4) STUB(n##5) STUB(n##6) STUB(n##7)
-#define STUB32(n) STUB8(n##0) STUB8(n##1) STUB8(n##2) STUB8(n##3)
+// A stub's number is written as three octal digits a, b, c (slot a*64 +
+// b*8 + c), so each function knows its own slot. (Until 0.3.120 the digits
+// were pasted into one octal literal, which skipped 32 to 63 in every 64:
+// the slot logged for table entry i was (i / 32) * 64 + i % 32.)
+#define STUB(a, b, c) \
+	static ULONG_PTR APIENTRY stub_##a##b##c(void) { return slot_called(a * 64 + b * 8 + c); }
+#define STUB8(a, b) STUB(a, b, 0) STUB(a, b, 1) STUB(a, b, 2) STUB(a, b, 3) \
+	STUB(a, b, 4) STUB(a, b, 5) STUB(a, b, 6) STUB(a, b, 7)
+#define STUB64(a) STUB8(a, 0) STUB8(a, 1) STUB8(a, 2) STUB8(a, 3) \
+	STUB8(a, 4) STUB8(a, 5) STUB8(a, 6) STUB8(a, 7)
 
-// Slots 0000 to 0377 in octal, 256 in all.
-STUB32(00) STUB32(01) STUB32(02) STUB32(03) STUB32(04) STUB32(05) STUB32(06) STUB32(07)
+STUB64(0) STUB64(1) STUB64(2) STUB64(3)
 
-#define REF(n) (void *)stub_##n,
-#define REF8(n) REF(n##0) REF(n##1) REF(n##2) REF(n##3) REF(n##4) REF(n##5) REF(n##6) REF(n##7)
-#define REF32(n) REF8(n##0) REF8(n##1) REF8(n##2) REF8(n##3)
+#define REF(a, b, c) (void *)stub_##a##b##c,
+#define REF8(a, b) REF(a, b, 0) REF(a, b, 1) REF(a, b, 2) REF(a, b, 3) \
+	REF(a, b, 4) REF(a, b, 5) REF(a, b, 6) REF(a, b, 7)
+#define REF64(a) REF8(a, 0) REF8(a, 1) REF8(a, 2) REF8(a, 3) \
+	REF8(a, 4) REF8(a, 5) REF8(a, 6) REF8(a, 7)
 
-static void *const stubs[MOST_SLOTS] = {
-	REF32(00) REF32(01) REF32(02) REF32(03) REF32(04) REF32(05) REF32(06) REF32(07)
-};
+static void *const stubs[MOST_SLOTS] = { REF64(0) REF64(1) REF64(2) REF64(3) };
 
 // Fills a table of function pointers with the stubs; first is the slot
 // number the table's first entry gets in the log.

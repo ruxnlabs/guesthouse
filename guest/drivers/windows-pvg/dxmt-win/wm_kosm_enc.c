@@ -377,6 +377,9 @@ static void handle_render_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *c
 		r->stages = wmt_render_stages_to_mtl(c->stages);
 		break;
 	}
+	case WMTRenderCommandSetTessellationFactorBuffer:
+	case WMTRenderCommandDrawPatches:
+	case WMTRenderCommandDrawPatchesIndirect:
 	case WMTRenderCommandSetMeshBuffer:
 	case WMTRenderCommandSetMeshBufferOffset:
 	case WMTRenderCommandSetObjectBuffer:
@@ -656,28 +659,6 @@ static void handle_blit_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd
 	}
 }
 
-static uint32_t kosm_persistent_max_groups(void)
-{
-	static int max_groups = -1;
-
-	if (max_groups < 0) {
-		char value[16];
-		DWORD n = GetEnvironmentVariableA("RUXN_PERSISTENT_GROUPS", value, sizeof(value));
-
-		if (n && n < sizeof(value)) {
-			if (n == 1 && value[0] == '0') {
-				max_groups = 0;
-			} else {
-				int v = atoi(value);
-				max_groups = v < 1 ? 1 : (v > 65535 ? 65535 : v);
-			}
-		} else {
-			max_groups = 128;
-		}
-	}
-	return (uint32_t)max_groups;
-}
-
 static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *cmd)
 {
 	struct wm_kosm_cb *cb = e->cb;
@@ -750,7 +731,7 @@ static void handle_compute_cmd(struct wm_kosm_enc *e, const struct wmtcmd_base *
 		uint32_t g1 = (uint32_t)(c->size.height ? c->size.height : 1);
 		uint32_t g2 = (uint32_t)(c->size.depth ? c->size.depth : 1);
 		if (!by_threads && e->persistent_compute && g1 == 1 && g2 == 1) {
-			uint32_t max_g = kosm_persistent_max_groups();
+			uint32_t max_g = wm_persistent_max_groups();
 			if (max_g && g0 > max_g)
 				g0 = max_g;
 		}

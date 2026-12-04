@@ -203,6 +203,7 @@ bool wm_destroy_task_object(uint32_t number)
 		return false;
 	if (!number || !wm_control("object_destroy", RUXNPVG_IOCTL_OBJECT_DESTROY, &d, sizeof(d), NULL, 0))
 		return false;
+	wm_census_deleted(number);
 	if (free_number_count < TASK_NUMBERS_KEPT)
 		free_numbers[free_number_count++] = number;
 	return true;
@@ -319,14 +320,30 @@ void wm_destroy_object(obj_handle_t h)
 		goto left;
 	case K_SAMPLER:
 	case K_DEPTH_STENCIL:
+		// Shared by every handle made for the same descriptor
+		// (wm_statecache.c): it goes with the last of them.
+		if (!wm_state_release(o->u.state.number))
+			break;
 		if (wm_destroy_task_object(o->u.state.number))
 			break;
 		goto left;
 	case K_RENDER_PIPELINE:
 	case K_COMPUTE_PIPELINE:
-		if (o->u.pipeline.number && wm_destroy_task_object(o->u.pipeline.number))
+		// Destroyed before any command buffer used it: its functions do
+		// not wait for it (wm_fndelete.c). One that never reached the
+		// device has no number and lets go of its function handles.
+		if (!o->u.pipeline.used)
+			wm_fn_pipeline_done(o->u.pipeline.functions);
+		wm_lazy_destroyed(o);
+		if (!o->u.pipeline.number)
+			break;
+		if (wm_destroy_task_object(o->u.pipeline.number))
 			break;
 		goto left;
+	case K_LIBRARY:
+		if (!o->u.library.placeholder && o->u.library.memory.chunk)
+			wm_fn_library_gone(h, &o->u.library.memory, o->u.library.function);
+		break;
 	case K_BUFFER:
 		if (InterlockedExchange(&o->u.buffer.fresh, 0) == 1)
 			InterlockedDecrement(&fresh_buffer_count);
@@ -343,6 +360,11 @@ void wm_destroy_object(obj_handle_t h)
 		wm_residency_destroy(o);
 		break;
 	case K_FUNCTION:
+		if (o->u.function.library)
+			release_locked(o->u.function.library);	// a lazy function (wm_lazy.c)
+		else if (!o->u.function.placeholder)
+			wm_fn_handle_gone(o->u.function.number);
+		break;
 	left:
 		if (++objects_left_on_task % 256 == 0)
 			pvg_log("%llu objects given up whose task objects stay on the device",
@@ -379,6 +401,11 @@ static void release_locked(obj_handle_t h)
 	}
 }
 
+void wm_release(obj_handle_t h)
+{
+	release_locked(h);
+}
+
 // A command buffer holds what its commands name (wm_internal.h). Under
 // winemetal's lock.
 void wm_hold(struct command_buffer *cb, obj_handle_t h)
@@ -409,8 +436,18 @@ void wm_let_go(struct command_buffer *cb)
 
 	cb->held = NULL;
 	cb->held_count = cb->held_room = 0;
-	for (i = 0; i < count; i++)
+	for (i = 0; i < count; i++) {
+		struct object *o = &objects[held[i]];
+
+		// A pipeline the device has now made (it took a command buffer
+		// that names it): its functions no longer wait for it.
+		if (cb->status == WMTCommandBufferStatusCompleted &&
+		    (o->kind == K_RENDER_PIPELINE || o->kind == K_COMPUTE_PIPELINE) && !o->u.pipeline.used) {
+			o->u.pipeline.used = true;
+			wm_fn_pipeline_done(o->u.pipeline.functions);
+		}
 		release_locked(held[i]);
+	}
 	free(held);
 }
 

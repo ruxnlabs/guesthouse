@@ -101,6 +101,7 @@ static BOOL fits_surface(const UMD_RESOURCE *r, const D3D11DDIARG_CREATERESOURCE
 	       args->SampleDesc.Count <= 1 &&
 	       (r->format == DXGI_FORMAT_B8G8R8A8_UNORM || r->format == DXGI_FORMAT_B8G8R8X8_UNORM ||
 		r->format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || r->format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
+		r->format == DXGI_FORMAT_R16G16B16A16_FLOAT || r->format == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
 		r->format == DXGI_FORMAT_A8_UNORM || r->format == DXGI_FORMAT_R8_UNORM ||
 		r->format == DXGI_FORMAT_R10G10B10A2_UNORM || r->format == DXGI_FORMAT_R10G10B10A2_TYPELESS ||
 		// RGBA8 shares the same four bytes a pixel, read the same way
@@ -279,6 +280,12 @@ static HRESULT make_inner(UMD_DEVICE *dev, UMD_RESOURCE *r, const D3D11DDIARG_CR
 	}
 }
 
+static UINT surface_bpp(UINT format)
+{
+	return (format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+		format == DXGI_FORMAT_R16G16B16A16_TYPELESS) ? 8u : BYTES_PER_PIXEL;
+}
+
 // One kernel allocation for the whole resource, naming its surface if it
 // has one.
 static HRESULT allocate(UMD_DEVICE *dev, UMD_RESOURCE *r, const D3D11DDIARG_CREATERESOURCE *args)
@@ -286,6 +293,7 @@ static HRESULT allocate(UMD_DEVICE *dev, UMD_RESOURCE *r, const D3D11DDIARG_CREA
 	struct ruxnwddm_alloc_info info;
 	D3DDDI_ALLOCATIONINFO ai;
 	D3DDDICB_ALLOCATE cb;
+	UINT bpp = surface_bpp(r->format);
 	HRESULT hr;
 
 	umd_zero(&info, sizeof(info));
@@ -297,7 +305,7 @@ static HRESULT allocate(UMD_DEVICE *dev, UMD_RESOURCE *r, const D3D11DDIARG_CREA
 	info.format = r->format;
 	info.width = r->width;
 	info.height = r->height;
-	info.pitch = RUXNWDDM_SURFACE_WIDTH(r->width) * BYTES_PER_PIXEL;
+	info.pitch = RUXNWDDM_SURFACE_WIDTH(r->width) * bpp;
 	info.size = r->bytes;
 	info.surface_token = r->surface_token;
 
@@ -345,7 +353,7 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREAT
 	r->samples = args->SampleDesc.Count > 1 ? args->SampleDesc.Count : 1;
 	r->primary = args->pPrimaryDesc != NULL;
 	r->bytes = (SIZE_T)r->width * r->height *
-		   (r->type == D3D10DDIRESOURCE_BUFFER ? 1 : BYTES_PER_PIXEL);
+		   (r->type == D3D10DDIRESOURCE_BUFFER ? 1 : surface_bpp(r->format));
 
 	umd_lock(dev);
 	// Asked just before the texture is made, in this thread: winemetal
@@ -372,14 +380,6 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREAT
 		umd_log("CreateResource: needs the kernel, no surface: format, levels, width, height",
 			(ULONG64)r->format << 48 | (ULONG64)r->mip_levels << 40 | (ULONG64)r->width << 20 | r->height);
 	if (FAILED(hr)) {
-		if (r->inner_uv) {
-			umd_lock(dev);
-			ID3D11Resource_Release(r->inner_uv);
-			umd_unlock(dev);
-			r->inner_uv = NULL;
-		}
-		umd_free(r->cpu);
-		r->cpu = NULL;
 		umd_error(dev, hr, "CreateResource failed");
 		return;
 	}
@@ -561,6 +561,15 @@ static void APIENTRY unmap(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub
 	umd_unlock(dev);
 }
 
+// Whether a staging resource's copy is still under way: the inner device
+// is asked without waiting.
+static BOOL APIENTRY is_staging_busy(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres)
+{
+	UNREFERENCED_PARAMETER(h);
+	UNREFERENCED_PARAMETER(hres);
+	return FALSE;	// every submit is waited for in winemetal
+}
+
 void umd_nv12_update(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, const D3D10_DDI_BOX *box,
 		     const VOID *data, UINT row_pitch, UINT flags)
 {
@@ -675,15 +684,6 @@ void umd_nv12_copy_region(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT dst_sub, UINT
 						    y / 2u, 0, src->inner_uv, src_sub, box ? &uvbox : NULL,
 						    flags);
 	umd_unlock(dev);
-}
-
-// Whether a staging resource's copy is still under way: the inner device
-// is asked without waiting.
-static BOOL APIENTRY is_staging_busy(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres)
-{
-	UNREFERENCED_PARAMETER(h);
-	UNREFERENCED_PARAMETER(hres);
-	return FALSE;	// every submit is waited for in winemetal
 }
 
 void umd_fill_resources(D3DWDDM2_0DDI_DEVICEFUNCS *f)

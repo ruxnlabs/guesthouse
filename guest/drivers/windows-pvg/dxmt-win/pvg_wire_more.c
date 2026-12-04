@@ -193,6 +193,131 @@ pvg_wire_set_viewports(struct pvg_wire *wire, const double (*viewports)[PVG_WIRE
 }
 
 void
+pvg_wire_set_default_raster_samples(struct pvg_wire *wire, uint32_t samples)
+{
+   uint8_t *at = render_command(wire, 30, 8 + 4);
+
+   if (at)
+      put32(at + 8, samples);
+}
+
+void
+pvg_wire_render_memory_barrier(struct pvg_wire *wire, uint32_t scope, uint32_t after, uint32_t before)
+{
+   uint8_t *at = render_command(wire, 23, 8 + 4);
+
+   if (!at)
+      return;
+   put16(at + 8, scope);
+   at[10] = (uint8_t)after;
+   at[11] = (uint8_t)before;
+}
+
+void
+pvg_wire_set_tessellation_factor_buffer(struct pvg_wire *wire, uint32_t buffer, uint64_t offset,
+                                        uint64_t instance_stride)
+{
+   uint8_t *at = render_command(wire, 122, 8 + 20);
+
+   if (!at)
+      return;
+   put32(at + 8, buffer);
+   put64(at + 12, offset);
+   put64(at + 20, instance_stride);
+}
+
+void
+pvg_wire_draw_patches(struct pvg_wire *wire, uint32_t control_points, uint64_t start, uint64_t count,
+                      uint64_t instances, uint64_t base_instance)
+{
+   uint8_t *at;
+
+   if (((start | count | instances | base_instance) >> 16) == 0) {
+      at = render_command(wire, 13, 8 + 16);
+      if (!at)
+         return;
+      put16(at + 8, (uint32_t)start);
+      put16(at + 10, (uint32_t)count);
+      /* at + 12: no patch index buffer, at + 16 its offset */
+      put16(at + 18, (uint32_t)instances);
+      put16(at + 20, (uint32_t)base_instance);
+      put16(at + 22, control_points);
+   } else {
+      at = render_command(wire, 12, 8 + 48);
+      if (!at)
+         return;
+      put64(at + 8, start);
+      put64(at + 16, count);
+      put64(at + 36, instances);
+      put64(at + 44, base_instance);
+      put16(at + 52, control_points);
+   }
+}
+
+void
+pvg_wire_draw_patches_indirect(struct pvg_wire *wire, uint32_t control_points, uint32_t buffer, uint64_t offset)
+{
+   uint8_t *at = render_command(wire, 18, 8 + 28);
+
+   if (!at)
+      return;
+   /* at + 8: no patch index buffer, at + 16 its offset */
+   put32(at + 12, buffer);
+   put64(at + 24, offset);
+   put32(at + 32, control_points);
+}
+
+bool
+pvg_wire_draw_indexed_patches(struct pvg_wire *wire, uint32_t control_points, uint64_t start, uint64_t count,
+                              uint32_t index_buffer, uint64_t index_offset, uint64_t instances,
+                              uint64_t base_instance)
+{
+   uint8_t *at;
+
+   if ((start | count | index_offset | instances | base_instance) >> 16)
+      return false;
+   at = render_command(wire, 15, 8 + 24);
+   if (!at)
+      return true;
+   put16(at + 8, (uint32_t)start);
+   put16(at + 10, (uint32_t)count);
+   put32(at + 18, index_buffer);
+   put16(at + 22, (uint32_t)index_offset);
+   put16(at + 24, (uint32_t)instances);
+   put16(at + 26, (uint32_t)base_instance);
+   put16(at + 28, control_points);
+   return true;
+}
+
+void
+pvg_wire_draw_base(struct pvg_wire *wire, uint32_t primitive, uint64_t start, uint64_t count, uint64_t instances,
+                   uint64_t base_instance)
+{
+   uint8_t *at;
+
+   /* Short: four u16 and the primitive; long: four u64 and the primitive. */
+   if (((start | count | instances | base_instance) >> 16) == 0) {
+      at = render_command(wire, 5, 8 + 12);
+      if (!at)
+         return;
+      put16(at + 8, (uint32_t)start);
+      put16(at + 10, (uint32_t)count);
+      put16(at + 12, (uint32_t)instances);
+      put16(at + 14, (uint32_t)base_instance);
+      put16(at + 16, primitive);
+   } else {
+      at = render_command(wire, 4, 8 + 36);
+      if (!at)
+         return;
+      put64(at + 8, start);
+      put64(at + 16, count);
+      put64(at + 24, instances);
+      put64(at + 32, base_instance);
+      put16(at + 40, primitive);
+   }
+}
+
+void
 pvg_wire_draw_indirect(struct pvg_wire *wire, uint32_t primitive, uint32_t buffer, uint64_t offset)
 {
    uint8_t *at = render_command(wire, PVG_WIRE_DRAW_INDIRECT, DRAW_INDIRECT_BYTES);
@@ -263,4 +388,17 @@ pvg_wire_set_scissors(struct pvg_wire *wire, const uint64_t (*rects)[PVG_WIRE_SC
    for (uint32_t r = 0; r < count; ++r)
       for (unsigned i = 0; i < PVG_WIRE_SCISSOR_WORDS; ++i)
          put64(at + SCISSORS_HEAD_BYTES + SCISSOR_BYTES * r + WORD_BYTES * i, rects[r][i]);
+}
+
+enum { VISIBILITY_MODE_BYTES = 24, VISIBILITY_OFFSET_AT = 8, VISIBILITY_MODE_AT = 16 };
+
+void
+pvg_wire_set_visibility_result_mode(struct pvg_wire *wire, uint32_t mode, uint64_t offset)
+{
+   uint8_t *at = render_command(wire, PVG_WIRE_SET_VISIBILITY_RESULT_MODE, VISIBILITY_MODE_BYTES);
+
+   if (!at)
+      return;
+   put64(at + VISIBILITY_OFFSET_AT, offset);
+   put16(at + VISIBILITY_MODE_AT, mode);
 }

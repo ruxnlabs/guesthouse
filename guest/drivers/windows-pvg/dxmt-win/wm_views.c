@@ -151,8 +151,56 @@ static obj_handle_t range_view(const struct object *t, uint32_t format, uint32_t
 	objects[h].u.texture.own_view = true;	// deleted with its handle
 	if (out_id)
 		*out_id = id;
-	note_once(type == base_info->type && type == WMTTextureType2D ? "a view of some levels of a texture: kind 8"
+	note_first(type == base_info->type && type == WMTTextureType2D ? "a view of some levels of a texture: kind 8"
 								      : "a view of slices or of another type: kind 8");
+	return h;
+}
+
+// The stencil plane of a depth-and-stencil texture as a shader reads it:
+// DXGI's X32_TYPELESS_G8X24_UINT, which DXMT asks for as X32_Stencil8 with
+// the 0R01 swizzle (the stencil value in green; r144: "newTextureView of
+// type 2 format 260: format 9773317", that is 0x952105). Our
+// Depth32Float_Stencil8 is two textures (wm_resources.c), so the view is
+// one of the stencil half (Stencil8) with that swizzle. Under the lock.
+// Not yet run on the device: the first one is said.
+static obj_handle_t stencil_view(const struct object *t, uint32_t type, uint16_t first_slice, uint16_t slices,
+				  uint64_t *out_id)
+{
+	static const uint8_t zero_red_zero_one[4] = { WMTTextureSwizzleZero, WMTTextureSwizzleRed, WMTTextureSwizzleZero,
+						      WMTTextureSwizzleOne };
+	UCHAR description[PVG_WIRE_MOST_DESCRIPTION];
+	uint32_t base = t->u.texture.stencil_number, number = wm_take_number();
+	uint64_t id = 0;
+	obj_handle_t h;
+	size_t length;
+
+	length = pvg_wire_texture_view_range(description, sizeof(description), number, base,
+					     wm_depth_format(WMTPixelFormatStencil8), type, 0, 1, first_slice, slices, zero_red_zero_one);
+	if (!number || !length ||
+	    !wm_create_bare_object(number, RUXNPVG_OBJECT_TEXTURE_VIEW, 0, description, (ULONG)length))
+		return 0;
+	if (!wm_place(number, WM_PLACE_VIEW, base, &id))
+		pvg_log("FAILED: the placement of the stencil view %u of texture %u", number, base);
+	h = new_object(K_TEXTURE);
+	if (!h) {
+		wm_destroy_task_object(number);
+		return 0;
+	}
+	objects[h].u.texture.number = number;
+	objects[h].u.texture.listed = base;
+	objects[h].u.texture.base = base;
+	objects[h].u.texture.base_slice = first_slice;
+	objects[h].u.texture.device_levels = 1;
+	objects[h].u.texture.resource_id = id;
+	objects[h].u.texture.info = t->u.texture.info;
+	objects[h].u.texture.info.pixel_format = WMTPixelFormatX32G8X32;
+	objects[h].u.texture.info.mipmap_level_count = 1;
+	objects[h].u.texture.info.type = type;
+	objects[h].u.texture.view = true;
+	objects[h].u.texture.own_view = true;
+	if (out_id)
+		*out_id = id;
+	note_first("a view of a depth-and-stencil texture's stencil (X32_Stencil8, 0R01): the stencil half's view");
 	return h;
 }
 
@@ -231,7 +279,11 @@ obj_handle_t MTLTexture_newTextureView(obj_handle_t texture, enum WMTPixelFormat
 		note_once("a view with alpha one (BGRX): a view with that swizzle");
 	}
 
-	if (t && !swizzle_bytes && format == t->u.texture.info.pixel_format && texture_type == t->u.texture.info.type &&
+	if (t && format == WMTPixelFormatX32G8X32 && t->u.texture.stencil_number && !t->u.texture.view &&
+	    level_start == 0 && slice_start + slice_count <= slices_of(&t->u.texture.info) &&
+	    swizzle_is_identity(swizzle)) {
+		h = stencil_view(t, texture_type, slice_start, slice_count, out_gpu_resource_id);
+	} else if (t && !swizzle_bytes && format == t->u.texture.info.pixel_format && texture_type == t->u.texture.info.type &&
 	    level_start == 0 && level_count == t->u.texture.info.mipmap_level_count && slice_start == 0 &&
 	    slice_count == slices_of(&t->u.texture.info) && swizzle_is_identity(swizzle)) {
 		h = same_texture(texture, t, out_gpu_resource_id);

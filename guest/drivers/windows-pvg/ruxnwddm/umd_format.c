@@ -197,6 +197,42 @@ static DXGI_FORMAT family(DXGI_FORMAT format)
 	}
 }
 
+// Typed UAV loads: R32 always, and the "additional formats" set the
+// driver reports with D3D11DDICAPS_SHADER_TYPED_UAV_LOAD_ADDITIONAL_FORMATS
+// (Metal's read-write texture tier 2 reads exactly these). BGRA8 and BGRX8
+// are added because the runtime gives no typed UAV to BGRA8 with writes
+// alone; the inner DXMT reports typed loads for them as well (its format
+// table), but Metal does not promise a read of BGRA8 through a read-write
+// texture, so a shader that loads one may read wrong values (never a fault).
+static BOOL supports_uav_reads(DXGI_FORMAT format)
+{
+	switch (format) {
+	case DXGI_FORMAT_B8G8R8A8_UNORM:
+	case DXGI_FORMAT_B8G8R8X8_UNORM:
+	case DXGI_FORMAT_R32_FLOAT:
+	case DXGI_FORMAT_R32_UINT:
+	case DXGI_FORMAT_R32_SINT:
+	case DXGI_FORMAT_R32G32B32A32_FLOAT:
+	case DXGI_FORMAT_R32G32B32A32_UINT:
+	case DXGI_FORMAT_R32G32B32A32_SINT:
+	case DXGI_FORMAT_R16G16B16A16_FLOAT:
+	case DXGI_FORMAT_R16G16B16A16_UINT:
+	case DXGI_FORMAT_R16G16B16A16_SINT:
+	case DXGI_FORMAT_R8G8B8A8_UNORM:
+	case DXGI_FORMAT_R8G8B8A8_UINT:
+	case DXGI_FORMAT_R8G8B8A8_SINT:
+	case DXGI_FORMAT_R16_FLOAT:
+	case DXGI_FORMAT_R16_UINT:
+	case DXGI_FORMAT_R16_SINT:
+	case DXGI_FORMAT_R8_UNORM:
+	case DXGI_FORMAT_R8_UINT:
+	case DXGI_FORMAT_R8_SINT:
+		return TRUE;
+	default:
+		return FALSE;
+	}
+}
+
 static BOOL supports_uav_writes(DXGI_FORMAT format)
 {
 	switch (format) {
@@ -282,6 +318,8 @@ void APIENTRY umd_check_format_support(D3D10DDI_HDEVICE h, DXGI_FORMAT format, U
 		*caps |= D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER;
 	if (supports_uav_writes(format))
 		*caps |= D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES;
+	if (supports_uav_reads(format))
+		*caps |= D3DWDDM2_0DDI_FORMAT_SUPPORT_UAV_READS;
 	if (umd_multisamples(format, 4) && (*caps & D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET))
 		*caps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET | D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
 	if ((UINT)format < LOGGED_FORMATS && !InterlockedExchange(&asked[format], 1))

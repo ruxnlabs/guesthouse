@@ -89,7 +89,6 @@ static ULONG64 align_up_u64(ULONG64 v, ULONG64 a)
 	return (v + a - 1) & ~(a - 1);
 }
 
-
 uint64_t wm_kosm_working_set(void)
 {
 	return dp ? dp->caps.recommended_working_set : (8ull << 30);

@@ -225,6 +225,9 @@ static void APIENTRY query_begin_end(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
 	UNREFERENCED_PARAMETER(hq);
 }
 
+// What an occlusion query answers: many samples passed.
+#define OCCLUSION_VISIBLE_SAMPLES	0x10000ull
+
 static ULONG64 now_ns(void)
 {
 	LARGE_INTEGER t, f;
@@ -254,6 +257,17 @@ static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void
 	case D3D10DDI_QUERY_TIMESTAMP:
 		if (bytes >= sizeof(ULONG64))
 			*(ULONG64 *)data = now_ns();
+		break;
+	// Occlusion: always visible, the stand-in Direct3D 12 uses too, so
+	// occlusion culling draws everything rather than hiding what is in
+	// view (until 0.3.127 every occlusion query here read 0, "occluded").
+	case D3D10DDI_QUERY_OCCLUSION:
+		if (bytes >= sizeof(ULONG64))
+			*(ULONG64 *)data = OCCLUSION_VISIBLE_SAMPLES;
+		break;
+	case D3D10DDI_QUERY_OCCLUSIONPREDICATE:
+		if (bytes >= sizeof(BOOL))
+			*(BOOL *)data = TRUE;
 		break;
 	case D3D10DDI_QUERY_TIMESTAMPDISJOINT:
 		if (bytes >= sizeof(D3D10_DDI_QUERY_DATA_TIMESTAMP_DISJOINT))

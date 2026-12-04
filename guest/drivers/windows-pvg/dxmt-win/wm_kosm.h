@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 //
 // Kosmodrom BAR 4 bypass backend for winemetal.dll (Protocol 1.4).
-// On by default for games (programs in a Steam, Epic, GOG or Xbox library
-// folder) when the host offers Protocol 1.4; RUXN_KOSM=0 keeps a game off it
-// and RUXN_KOSM=1 puts any other program on it. dwm.exe stays on ruxnpvg
-// unless RUXN_KOSM_DWM=1. Falls back to ruxnpvg otherwise.
+// On by default for apps/games when the host offers Protocol 1.4 (set
+// RUXN_KOSM=0 to opt out; dwm.exe and Windows shell/%SystemRoot%/WindowsApps
+// processes stay on ruxnpvg unless RUXN_KOSM_DWM=1 / RUXN_KOSM=1); falls
+// back to ruxnpvg otherwise.
 
 #ifndef WM_KOSM_H
 #define WM_KOSM_H
@@ -213,8 +213,7 @@ void wm_kosm_cb_wait(obj_handle_t cmdbuf);
 enum WMTCommandBufferStatus wm_kosm_cb_status(obj_handle_t cmdbuf);
 obj_handle_t wm_kosm_cb_error(obj_handle_t cmdbuf);
 
-// wm_kosm_who.c: an environment variable that is exactly one character, and
-// whether this program stays off Kosmodrom.
+// Process allowlist for Kosmodrom (wm_kosm_who.c).
 bool wm_kosm_env_is(const char *name, char ch);
 bool wm_kosm_process_skipped(void);
 

@@ -43,6 +43,15 @@ void wm_refused_dump(const char *what, const uint32_t *ids, const uint32_t *flag
 // written out before the first refused one.
 void wm_recent_keep(const uint32_t *ids, const uint32_t *flags, unsigned resources,
 		    const UCHAR *const *segments, const uint32_t *sizes, unsigned count);
+// Overwrites inflight-{cb,meta}-PID.* right before submitting so a permanent
+// hang in the device still leaves the last submitted command buffer on disk.
+void wm_stuck_keep(uint64_t stamp, const uint32_t *ids, const uint32_t *flags, unsigned resources,
+		   const UCHAR *const *segments, const uint32_t *sizes, unsigned count);
+void wm_stuck_write(uint64_t waited, unsigned long status, uint64_t last_submitted, unsigned in_flight);
+void wm_inflight_cb(unsigned seq, const char *op, const uint32_t *ids, const uint32_t *flags,
+		    unsigned resources, const UCHAR *const *segments, const uint32_t *sizes,
+		    unsigned count);
+void wm_inflight_place(uint32_t number, int how, uint32_t base, const UCHAR *seg, uint32_t size);
 // Whether this process's log goes anywhere (a file, or the kernel's log).
 bool wm_lab_log_on(void);
 // Whether its lines go to the kernel driver's log (a sandboxed process).

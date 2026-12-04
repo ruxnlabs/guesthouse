@@ -53,6 +53,7 @@ INTERPOLATION_LINEAR = 2  # opcode bits 14:11 of dcl_input_ps
 NAME_UNDEFINED = 0
 NAME_POSITION = 1
 NAME_VERTEX_ID = 6
+NAME_RENDER_TARGET_ARRAY_INDEX = 4
 NAME_TARGET = 64          # signatures only
 
 # Operand types (D3D10_SB_OPERAND_TYPE).
@@ -248,6 +249,52 @@ def quad_pixel_program():
     return [0x00000040, 2 + len(body)] + body
 
 
+# A whole-target triangle (its corners past the target's edges).
+FULL_CORNERS = [(-1.0, -1.0), (-1.0, 3.0), (3.0, -1.0)]
+LAYER = 2
+
+
+def layered_vertex_program():
+    """vs_5_0 for d3d12more's layered test: the whole-target triangle from
+    the vertex's index, and SV_RenderTargetArrayIndex = 2 from the vertex
+    shader itself (no geometry shader)."""
+    icb = []
+    for x, y in FULL_CORNERS:
+        icb += [f32(x), f32(y), f32(0.0), f32(1.0)]
+    body = [
+        CUSTOMDATA | (ICB_CLASS << 11), 2 + len(icb), *icb,
+        # dcl_input_sgv v0.x, vertex_id
+        opcode(DCL_INPUT_SGV, 4), mask_operand(INPUT, 0x1), 0, NAME_VERTEX_ID,
+        # dcl_output_siv o0.xyzw, position
+        opcode(DCL_OUTPUT_SIV, 4), mask_operand(OUTPUT, 0xF), 0, NAME_POSITION,
+        # dcl_output_siv o1.x, rendertarget_array_index
+        opcode(DCL_OUTPUT_SIV, 4), mask_operand(OUTPUT, 0x1), 1, NAME_RENDER_TARGET_ARRAY_INDEX,
+        # dcl_temps 1
+        opcode(DCL_TEMPS, 2), 1,
+        # mov r0.x, v0.x
+        opcode(MOV, 5), mask_operand(TEMP, 0x1), 0, select_operand(INPUT, 'x'), 0,
+        # mov o0.xyzw, icb[r0.x].xyzw
+        opcode(MOV, 6), mask_operand(OUTPUT, 0xF), 0,
+        swizzle_operand(ICB, 'xyzw', relative=True), select_operand(TEMP, 'x'), 0,
+        # mov o1.x, l(2)
+        opcode(MOV, 5), mask_operand(OUTPUT, 0x1), 1, IMM32, LAYER,
+        opcode(RET, 1),
+    ]
+    return [0x00010050, 2 + len(body)] + body
+
+
+def red_pixel_program():
+    """ps_5_0: o0 = (1, 0, 0, 1)."""
+    body = [
+        # dcl_output o0.xyzw
+        opcode(DCL_OUTPUT, 3), mask_operand(OUTPUT, 0xF), 0,
+        # mov o0.xyzw, l(1.0, 0, 0, 1.0)
+        opcode(MOV, 8), mask_operand(OUTPUT, 0xF), 0, IMM32X4, f32(1.0), f32(0.0), f32(0.0), f32(1.0),
+        opcode(RET, 1),
+    ]
+    return [0x00000050, 2 + len(body)] + body
+
+
 def signature(elements):
     """ISGN or OSGN: count, 8 (where the elements start), then 24 bytes an
     element (name offset from the chunk's start, semantic index, system value,
@@ -331,6 +378,20 @@ COMPUTE = container([
 ])
 
 
+LAYERED_VERTEX = container([
+    (b'ISGN', signature([('SV_VertexID', 0, NAME_VERTEX_ID, UINT, 0, 0x1, 0x1)])),
+    (b'OSGN', signature([('SV_Position', 0, NAME_POSITION, FLOAT, 0, 0xF, 0x0),
+                         ('SV_RenderTargetArrayIndex', 0, NAME_RENDER_TARGET_ARRAY_INDEX, UINT, 1, 0x1, 0xE)])),
+    (b'SHDR', tokens(layered_vertex_program())),
+])
+
+RED_PIXEL = container([
+    (b'ISGN', signature([('SV_Position', 0, NAME_POSITION, FLOAT, 0, 0xF, 0x0)])),
+    (b'OSGN', signature([('SV_Target', 0, NAME_TARGET, FLOAT, 0, 0xF, 0x0)])),
+    (b'SHDR', tokens(red_pixel_program())),
+])
+
+
 def c_array(name, data):
     lines = ['static const unsigned char %s[%d] = {' % (name, len(data))]
     for i in range(0, len(data), 12):
@@ -352,6 +413,8 @@ def main():
         f.write(c_array('quad_vs_dxbc', QUAD_VERTEX) + '\n')
         f.write(c_array('quad_ps_dxbc', QUAD_PIXEL) + '\n')
         f.write(c_array('compute_cs_dxbc', COMPUTE) + '\n')
+        f.write(c_array('layered_vs_dxbc', LAYERED_VERTEX) + '\n')
+        f.write(c_array('red_ps_dxbc', RED_PIXEL) + '\n')
     with open(out + '/quad-vs.dxbc', 'wb') as f:
         f.write(QUAD_VERTEX)
     with open(out + '/quad-ps.dxbc', 'wb') as f:

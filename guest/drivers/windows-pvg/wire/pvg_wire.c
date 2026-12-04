@@ -629,6 +629,12 @@ enum {
    RENDER_COLOURS = 8,
    RENDER_DEPTH_FORMAT = 9,
    RENDER_STENCIL_FORMAT = 10,
+   RENDER_INPUT_TOPOLOGY = 11,
+   RENDER_PARTITION_MODE = 12,
+   RENDER_MAX_TESSELLATION_FACTOR = 13,
+   RENDER_CONTROL_POINT_INDEX_TYPE = 16,
+   RENDER_FACTOR_STEP_FUNCTION = 17,
+   RENDER_OUTPUT_WINDING = 18,
    RENDER_VERTEX_FUNCTION = 1,
    RENDER_FRAGMENT_FUNCTION = 2,
    /* A vertex descriptor's. */
@@ -803,7 +809,12 @@ pvg_wire_render_pipeline(void *out, size_t size, uint32_t number, const struct p
    settings_open(&settings, &wire,
                  (attributes != 0) + (pipeline->raster_sample_count != 0) + (colours != 0) +
                     (pipeline->depth_format != 0) +
-                    (pipeline->stencil_format != 0) + (pipeline->vertex_function != 0) +
+                    (pipeline->stencil_format != 0) + (pipeline->input_topology != 0) +
+                    (pipeline->tessellated ? (pipeline->partition_mode != 0) + 1 +
+                                                (pipeline->control_point_index_type != 0) +
+                                                (pipeline->factor_step != 0) + (pipeline->output_winding != 0)
+                                          : 0) +
+                    (pipeline->vertex_function != 0) +
                     (pipeline->fragment_function != 0));
    if (attributes)
       vertex_slot = settings_put(&settings, RENDER_VERTEX_DESCRIPTOR, 0);
@@ -815,6 +826,19 @@ pvg_wire_render_pipeline(void *out, size_t size, uint32_t number, const struct p
       settings_put(&settings, RENDER_DEPTH_FORMAT, pipeline->depth_format);
    if (pipeline->stencil_format)
       settings_put(&settings, RENDER_STENCIL_FORMAT, pipeline->stencil_format);
+   if (pipeline->input_topology)
+      settings_put(&settings, RENDER_INPUT_TOPOLOGY, pipeline->input_topology);
+   if (pipeline->tessellated) {
+      if (pipeline->partition_mode)
+         settings_put(&settings, RENDER_PARTITION_MODE, pipeline->partition_mode);
+      settings_put(&settings, RENDER_MAX_TESSELLATION_FACTOR, pipeline->max_factor ? pipeline->max_factor : 64);
+      if (pipeline->control_point_index_type)
+         settings_put(&settings, RENDER_CONTROL_POINT_INDEX_TYPE, pipeline->control_point_index_type);
+      if (pipeline->factor_step)
+         settings_put(&settings, RENDER_FACTOR_STEP_FUNCTION, pipeline->factor_step);
+      if (pipeline->output_winding)
+         settings_put(&settings, RENDER_OUTPUT_WINDING, pipeline->output_winding);
+   }
    if (pipeline->vertex_function)
       settings_put(&settings, RENDER_VERTEX_FUNCTION, pipeline->vertex_function);
    if (pipeline->fragment_function)

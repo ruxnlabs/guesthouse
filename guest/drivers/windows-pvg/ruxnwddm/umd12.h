@@ -14,6 +14,13 @@
 #include <dxgi1_4.h>
 
 #define UMD12_MOST_ELEMENTS	32
+#ifndef RUXNUMD_VERSION
+#define RUXNUMD_VERSION	"unknown"
+#endif
+// The feature level the inner DXMT device is made at.
+#define UMD12_INNER_FEATURE_LEVEL	D3D_FEATURE_LEVEL_12_0
+#define UMD12_FOURCC_DXBC	0x43425844u	// "DXBC", a whole container
+#define UMD12_ASYNC_QUEUES	16	// queues of a device a present waits on (umd12_async.c)
 
 typedef struct umd12_adapter {
 	D3D12DDI_HRTADAPTER runtime;
@@ -33,9 +40,17 @@ typedef struct umd12_device {
 	BOOL lock_ready;
 	BOOL removed;
 	struct umd12_command_queue *last_queue;
+	ID3D12Resource *query_answers;	// umd12_query.c
+	// Queues that complete fences without a drain (umd12_async.c), for a
+	// present to wait on; under async_lock.
+	SRWLOCK async_lock;
+	struct umd12_command_queue *async_queues[UMD12_ASYNC_QUEUES];
 } UMD12_DEVICE;
 
+#define UMD12_HEAP_MAGIC	0x50414548u	// "HEAP", first word of a UMD12_HEAP
+
 typedef struct umd12_heap {
+	UINT magic;
 	ID3D12Heap *inner;
 	ID3D12Resource *mapped_buf;
 	struct umd12_resource *committed_res;
@@ -56,6 +71,9 @@ typedef struct umd12_resource {
 	ULONG64 surface_token;
 	BOOL primary;
 	BOOL owns_inner;
+	// A swap chain buffer the display cannot show as it is: the BGRA8
+	// texture over its surface, drawn at each present (umd12_present_convert.c).
+	ID3D12Resource *display;
 } UMD12_RESOURCE;
 
 typedef struct umd12_descriptor_heap {
@@ -68,11 +86,14 @@ typedef struct umd12_descriptor_heap {
 
 typedef struct umd12_root_signature {
 	ID3D12RootSignature *inner;
+	ULONG64 hash;	// of the serialized blob, as the dump names it
+	struct umd12_tr_rs *trace;	// its tables, under RUXNUMD_TRACE_FRAME (umd12_trace_pso.c)
 } UMD12_ROOT_SIGNATURE;
 
 typedef struct umd12_shader {
 	void *dxbc;
 	SIZE_T bytes;
+	ULONG64 hash;	// of the runtime's code, as the log and the dump name it
 } UMD12_SHADER;
 
 typedef struct umd12_blend_state {
@@ -95,6 +116,7 @@ typedef struct umd12_element_layout {
 
 typedef struct umd12_pipeline_state {
 	ID3D12PipelineState *inner;
+	struct umd12_tr_pso *trace;	// what it was made with, under RUXNUMD_TRACE_FRAME
 } UMD12_PIPELINE_STATE;
 
 typedef struct umd12_command_allocator {
@@ -107,9 +129,24 @@ typedef struct umd12_command_list {
 	UMD12_DEVICE *dev;
 	D3D12DDI_HRTCOMMANDLIST runtime;
 	D3D12_COMMAND_LIST_TYPE type;
+	UINT node_mask;
 	BOOL has_present;
 	BOOL closed;
+	struct umd12_tr_list *trace;	// its record and targets (umd12_trace_rec.c)
 } UMD12_COMMAND_LIST;
+
+// DDI 0040 and later: a command pool is what an allocator was, without a
+// list type; it holds an inner allocator per type, made when a list of
+// that type first records into it. A recorder points a list at a pool.
+#define UMD12_LIST_TYPES	4	// direct, bundle, compute, copy
+
+typedef struct umd12_command_pool {
+	ID3D12CommandAllocator *by_type[UMD12_LIST_TYPES];
+} UMD12_COMMAND_POOL;
+
+typedef struct umd12_command_recorder {
+	UMD12_COMMAND_POOL *pool;
+} UMD12_COMMAND_RECORDER;
 
 typedef struct umd12_command_queue {
 	ID3D12CommandQueue *inner;
@@ -119,6 +156,7 @@ typedef struct umd12_command_queue {
 	HANDLE kernel_ctx;
 	D3D12DDI_HRTCOMMANDQUEUE runtime;
 	UMD12_DEVICE *dev;
+	struct umd12_async *async;	// NULL: drained after every submit (umd12_async.c)
 } UMD12_COMMAND_QUEUE;
 
 typedef struct umd12_fence {
@@ -128,11 +166,96 @@ typedef struct umd12_fence {
 
 typedef struct umd12_query_heap {
 	ID3D12QueryHeap *inner;
+	UINT64 *stamps;		// a timestamp heap's values (umd12_query.c)
+	UINT count;
 } UMD12_QUERY_HEAP;
 
 typedef struct umd12_command_signature {
 	ID3D12CommandSignature *inner;
 } UMD12_COMMAND_SIGNATURE;
+
+// umd12_stubs.c: the tables' "nothing" entries, logged by name.
+enum umd12_stub_table {
+	UMD12_STUBS_CORE,
+	UMD12_STUBS_CL3D,
+	UMD12_STUBS_QUEUE,
+	UMD12_STUBS_OTHER,
+};
+void umd12_fill_stubs(void *table, SIZE_T bytes, enum umd12_stub_table t);
+const char *umd12_caps_name(UINT type);
+
+// umd12_diag.c: what RUXNUMD_LOG and RUXNUMD_SHADER_DUMP ask for.
+HRESULT umd12_ret(const char *ddi, HRESULT hr);
+ULONG64 umd12_note_rootsig(const void *blob, SIZE_T bytes);
+// umd12_tiled.c: bytes per texel, or per block with *block its width.
+UINT umd12_element_bytes(DXGI_FORMAT f, UINT *block);
+
+// umd12_stats.c: per-frame counts (RUXNUMD_FRAME_STATS=1) and first-use
+// lines (RUXNUMD_LOG), both written to the RUXNUMD_LOG log.
+enum umd12_stat {
+	UMD12_ST_EXECUTE, UMD12_ST_LISTS, UMD12_ST_DRAW, UMD12_ST_DRAW_INDEXED, UMD12_ST_DISPATCH,
+	UMD12_ST_INDIRECT, UMD12_ST_RT_SETS, UMD12_ST_RT_MOST, UMD12_ST_CLEAR_RTV, UMD12_ST_CLEAR_DSV,
+	UMD12_ST_CLEAR_UAV, UMD12_ST_BARRIERS, UMD12_ST_BARRIERS_DROPPED, UMD12_ST_COPY_BUFFER,
+	UMD12_ST_COPY_TEXTURE, UMD12_ST_COPY_RESOURCE, UMD12_ST_RESOLVE, UMD12_ST_SET_HEAPS,
+	UMD12_ST_TABLES, UMD12_ST_PSO_SETS, UMD12_ST_DESC_COPY_CALLS, UMD12_ST_DESC_COPIED,
+	UMD12_ST_SIGNALS, UMD12_ST_WAITS, UMD12_ST_DRAIN_US, UMD12_ST_VIEW_ONE_SLICE,
+	UMD12_ST_MARKS, UMD12_ST_MARKS_MOST, UMD12_ST_BOUND_WAITS, UMD12_ST_BOUND_US, UMD12_ST_MARK_TIMEOUTS,
+	UMD12_ST_PRESENT_ORDERS,
+	UMD12_STATS
+};
+extern BOOL umd12_stats_on;
+extern volatile LONG umd12_stat_counts[UMD12_STATS];
+void umd12_stats_init(void);
+void umd12_stat_most(enum umd12_stat s, UINT value);
+void umd12_first(enum umd12_stat s, const char *what, ULONG64 a, ULONG64 b);
+// Returns whether this present's line was written; *frame its number.
+BOOL umd12_stats_frame(LONG *frame);
+// umd12_probe.c: the presented resource and five of its texels, every 60th
+// present (RUXNUMD_FRAME_STATS=1), copied by a command list of the
+// driver's own, which the frame trace's readback uses too.
+void umd12_probe_present(UMD12_COMMAND_LIST *cl, struct umd12_command_queue *q, UMD12_RESOURCE *src);
+ID3D12GraphicsCommandList *umd12_own_list_begin(UMD12_DEVICE *dev);
+BOOL umd12_own_list_run(struct umd12_command_queue *q);
+// Runs it without waiting when the queue completes fences on its own
+// (umd12_async.c); its slot is waited for when it comes round again.
+BOOL umd12_own_list_run_marked(struct umd12_command_queue *q);
+UINT umd12_own_list_slot(void);
+void umd12_own_list_forget_queue(struct umd12_command_queue *q);
+#define UMD12_OWN_SLOTS	3	// own lists in flight under RUXNUMD_ASYNC_SUBMIT=1, one otherwise
+
+static inline void umd12_count(enum umd12_stat s, UINT n)
+{
+	if (umd12_stats_on)
+		InterlockedExchangeAdd(&umd12_stat_counts[s], (LONG)n);
+}
+
+// umd12_heaplog.c: every CreateHeapAndResource and its size query, raw.
+void umd12_log_heap_res_sizes(const D3D12DDIARG_CREATEHEAP_0001 *heap_args,
+			      const D3D12DDIARG_CREATERESOURCE_0003 *res_args,
+			      D3D12DDI_HEAP_AND_RESOURCE_SIZES sizes);
+void umd12_log_heap_res_call(const D3D12DDIARG_CREATEHEAP_0001 *heap_args, D3D12DDI_HHEAP hheap,
+			     D3D12DDI_HRTRESOURCE hrt, const D3D12DDIARG_CREATERESOURCE_0003 *res_args,
+			     D3D12DDI_HRESOURCE hres);
+void umd12_log_heap_res_result(const UMD12_HEAP *heap, const UMD12_RESOURCE *r,
+			       const UMD12_HEAP *placement, HRESULT hr);
+
+// umd12_psolog.c: a pipeline the inner device refused, described in the log.
+void umd12_log_compute_made(const UMD12_ROOT_SIGNATURE *rs, const UMD12_SHADER *cs);
+void umd12_log_graphics_made(const UMD12_ROOT_SIGNATURE *rs, const UMD12_SHADER *const stages[5]);
+// The FAIL lines end with the inner device's reason (umd_inner_error_take).
+void umd12_log_compute_fail(HRESULT hr, const UMD12_ROOT_SIGNATURE *rs, const UMD12_SHADER *cs);
+void umd12_log_graphics_fail(HRESULT hr, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *gd,
+			     const UMD12_ROOT_SIGNATURE *rs, const UMD12_SHADER *const stages[5]);
+void umd12_log_caps(const D3D12DDIARG_GETCAPS *args, HRESULT hr);
+
+// umd12_standin.c: RUXNUMD_PSO_STANDIN=1, a pipeline that draws nothing in
+// place of one the inner device refused.
+extern volatile LONG umd12_standin_count;
+BOOL umd12_standin_on(void);
+HRESULT umd12_standin_compute(UMD12_DEVICE *dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC *failed,
+			      ID3D12PipelineState **out);
+HRESULT umd12_standin_graphics(UMD12_DEVICE *dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *failed,
+			       ID3D12PipelineState **out);
 
 // umd12_adapter.c
 __declspec(dllexport) HRESULT APIENTRY OpenAdapter12(D3D12DDIARG_OPENADAPTER *args);
@@ -160,18 +283,75 @@ SIZE_T APIENTRY umd12_calc_private_device_size(D3D12DDI_HADAPTER adapter,
 HRESULT APIENTRY umd12_create_device(D3D12DDI_HADAPTER adapter,
 				     const D3D12DDIARG_CREATEDEVICE_0003 *args);
 void APIENTRY umd12_destroy_device(D3D12DDI_HDEVICE h);
+HRESULT APIENTRY umd12_create_queue(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATECOMMANDQUEUE_0001 *args);
 
 // umd12_resource.c
 void umd12_fill_resource_funcs(D3D12DDI_DEVICE_FUNCS_CORE_0022 *f);
+void APIENTRY umd12_check_res_alloc_info(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATERESOURCE_0003 *res,
+					 D3D12DDI_RESOURCE_OPTIMIZATION_FLAGS flags, UINT32 align_rest,
+					 UINT node_mask, D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 *out);
+D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY umd12_calc_heap_res_sizes(
+	D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP_0001 *heap_args,
+	const D3D12DDIARG_CREATERESOURCE_0003 *res_args);
+HRESULT APIENTRY umd12_create_heap_res(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP_0001 *heap_args,
+				       D3D12DDI_HHEAP hheap, D3D12DDI_HRTRESOURCE hrt,
+				       const D3D12DDIARG_CREATERESOURCE_0003 *res_args,
+				       const D3D12DDI_CLEAR_VALUES *cv, D3D12DDI_HRESOURCE hres);
+D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY umd12_calc_opened_sizes(D3D12DDI_HDEVICE h,
+								  const D3D12DDIARG_OPENHEAP_0003 *args);
+HRESULT APIENTRY umd12_open_heap_res(D3D12DDI_HDEVICE h, const D3D12DDIARG_OPENHEAP_0003 *args,
+				     D3D12DDI_HHEAP hheap, D3D12DDI_HRTRESOURCE hrt, D3D12DDI_HRESOURCE hres);
 
 // umd12_state.c
 void umd12_fill_state_funcs(D3D12DDI_DEVICE_FUNCS_CORE_0022 *f);
+void umd12_create_shader(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_SHADER_0010 *args,
+			 D3D12DDI_HSHADER hs, BOOL is_pixel, const char *ddi);
+HRESULT APIENTRY umd12_create_pso(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_PIPELINE_STATE_0010 *args,
+				  D3D12DDI_HPIPELINESTATE hpso, D3D12DDI_HRTPIPELINESTATE hrt);
 
 // umd12_cmdlist.c
 void umd12_fill_cmdlist_device_funcs(D3D12DDI_DEVICE_FUNCS_CORE_0022 *f);
+D3D12_COMMAND_LIST_TYPE umd12_cl_type(D3D12DDI_COMMAND_LIST_TYPE t, D3D12DDI_COMMAND_QUEUE_FLAGS qf);
+void APIENTRY umd12_destroy_cl(D3D12DDI_HDEVICE h, D3D12DDI_HCOMMANDLIST hcl);
 void umd12_fill_cmdlist_3d(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *f);
 void umd12_fill_cmdqueue_core(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *f);
 void umd12_queue_drain(UMD12_COMMAND_QUEUE *q);
+
+// umd12_async.c: RUXNUMD_ASYNC_SUBMIT=1, fences completed without a drain.
+extern BOOL umd12_async_on;
+void umd12_async_init(void);
+void umd12_async_queue_start(UMD12_COMMAND_QUEUE *q);
+void umd12_async_queue_stop(UMD12_COMMAND_QUEUE *q);
+UINT64 umd12_async_mark(UMD12_COMMAND_QUEUE *q);
+void umd12_async_wait(UMD12_COMMAND_QUEUE *q, UINT64 value, HANDLE event);
+BOOL umd12_async_order_present(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q);
+
+// umd12_pipelib.c: pipeline libraries, kept empty.
+void umd12_fill_pipeline_library(D3D12DDI_DEVICE_FUNCS_CORE_0022 *f);
+
+// umd12_tiled.c: tiled resources tier 2 over fully committed memory.
+HRESULT umd12_create_reserved(UMD12_DEVICE *dev, UMD12_RESOURCE *r,
+			      const D3D12DDIARG_CREATERESOURCE_0003 *res_args);
+void umd12_fill_tiled_device(D3D12DDI_DEVICE_FUNCS_CORE_0022 *f);
+void umd12_fill_tiled_queue(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *f);
+
+// umd12_ddi0082.c and umd12_cmdpool.c: the DDI 0082 tables.
+void umd12_fill_device_core_0080(D3D12DDI_DEVICE_FUNCS_CORE_0080 *f);
+void umd12_fill_cmdlist_3d_0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *f);
+void umd12_fill_pools_0080(D3D12DDI_DEVICE_FUNCS_CORE_0080 *f);
+void umd12_fill_reset_0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *f);
+
+// umd12_query.c: queries and the newer tables' smaller list calls.
+HRESULT umd12_query_init(UMD12_DEVICE *dev);
+void umd12_query_destroy(UMD12_DEVICE *dev);
+void umd12_fill_queries(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *f);
+void umd12_fill_cmdlist_extras_0074(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 *f);
+
+// umd12_present_convert.c: buffers of other formats shown through BGRA8.
+BOOL umd12_present_convertible(const D3D12_RESOURCE_DESC *rd);
+HRESULT umd12_present_make_display(UMD12_DEVICE *dev, UMD12_RESOURCE *r);
+BOOL umd12_present_convert(UMD12_DEVICE *dev, struct umd12_command_queue *q, UMD12_RESOURCE *src);
+void umd12_present_forget(ID3D12Resource *display);
 
 // umd12_present.c
 void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE hq,

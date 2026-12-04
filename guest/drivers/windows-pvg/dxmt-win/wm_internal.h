@@ -125,9 +125,15 @@ struct memory {
 
 struct command_buffer {
 	obj_handle_t queue;
+	char why[192];	// why it was not submitted, when an encoder of ours failed
 	struct memory memory;
 	struct pvg_wire wire;
 	struct pvgx_resources resources;
+	// The names its segments have declared since the last submit, each
+	// one's flags the usage declared (wm_residency.c). Cleared with the list.
+	struct pvgx_resources names;
+	uint32_t last_pipeline;		// of the pass encoded last (wm_passprof.c)
+	int last_kind;			// its kind (enum encoder_kind)
 	ULONG64 segment_offset[MOST_SEGMENTS], segment_size[MOST_SEGMENTS];
 	unsigned segments;
 	obj_handle_t signal_event[MOST_SIGNALS];
@@ -136,6 +142,7 @@ struct command_buffer {
 	obj_handle_t open_encoder;
 	bool failed, committed;
 	bool in_flight;
+	bool needs_global_residency;
 	uint64_t stamp;
 	uint64_t inline_low;	// bytes commands carry lie from here to the end (translate.c)
 	enum WMTCommandBufferStatus status;
@@ -155,6 +162,7 @@ struct encoder {
 	struct pvg_wire before;   // the writer as it was before the segment began
 	ULONG64 segment;
 	bool ended;
+	bool residency_done;
 };
 
 struct object {
@@ -185,9 +193,14 @@ struct object {
 			struct WMTTextureInfo info;
 			bool surface;
 			ULONG surface_handle;	// over a surface: the driver's handle of it
+			bool named_once;	// a pass has declared it (wm_residency.c)
+			// The submit that carries the last command that wrote it
+			// (a copy into it); UINT64_MAX until that submit has a stamp.
+			uint64_t written_stamp;
 		} texture;
 		struct {
-			struct memory memory;
+			struct memory memory;	// the heap, from its aligned start
+			struct memory given;	// what was allocated, given back
 			uint32_t number;
 			ULONG64 gpu_address;
 			obj_handle_t *children;
@@ -196,9 +209,24 @@ struct object {
 		struct { obj_handle_t *items; unsigned count, room; bool dirty; } residency;
 		struct { obj_handle_t *sets; unsigned set_count, set_room; } queue;
 		struct { const void *data; uint64_t length; } data;
-		struct { struct memory memory; bool placeholder; uint32_t function; } library;
-		struct { uint32_t number; bool placeholder; char placeholder_name[48]; } function;
-		struct { uint32_t number; bool blending; } pipeline;
+		struct { struct memory memory; bool placeholder; bool persistent_compute; uint32_t function; uint64_t name; } library;	// name: wm_passprof.c
+		// A function has a number (made at creation, or a helper), or under
+		// lazy pipelines only the library it is made from when needed.
+		struct {
+			uint32_t number;
+			bool placeholder;
+			bool persistent_compute;
+			char placeholder_name[48];
+			obj_handle_t library;	// held (wm_lazy.c)
+		} function;
+		struct {
+			uint32_t number;	// 0 while it waits for its first use (wm_lazy.c)
+			bool blending;
+			bool used;
+			bool persistent_compute;
+			uint32_t functions[2];
+			struct wm_lazy *lazy;	// the description kept until then
+		} pipeline;
 		char placeholder_name[48];
 		struct { uint32_t number; } state;
 		struct { uint64_t value; } event;
@@ -235,7 +263,16 @@ void wm_drain_in_flight(void);
 void wm_destroy_object(obj_handle_t h);
 bool wm_process_ending(void);	// the process is shutting down its DLLs
 void note_once(const char *what);
+void note_first(const char *what);
+void wm_note_refused(const char *kind, const char *why);
+void wm_umd_line(const char *line);
+// wm_trace.c: the driver's frame trace (every drop and refusal of the frame).
+bool wm_tracing(void);
+void wm_trace_place(const char *where);
+void wm_trace_say(const char *kind, const char *what);
 bool allocate(ULONG64 length, enum wm_use use, struct memory *out);
+bool allocate_alone(ULONG64 length, enum wm_use use, struct memory *out);
+bool allocate_aligned(ULONG64 length, enum wm_use use, ULONG64 align, struct memory *out);
 void *address(const struct memory *m);
 void wm_give_back(struct memory *m);
 void wm_hold(struct command_buffer *cb, obj_handle_t h);
@@ -245,6 +282,35 @@ uint32_t wm_stencil_format(uint32_t format);
 uint64_t wm_allocated_bytes(void);
 void wm_memory_say_live(void);
 bool wm_destroy_task_object(uint32_t number);
+// wm_census.c: live task objects by kind.
+void wm_census_made(uint32_t number, ULONG kind, const void *tail, ULONG tail_size);
+void wm_census_deleted(uint32_t number);
+void wm_census(char *out, size_t size);
+const char *wm_census_not_resource(uint32_t number);
+// wm_statecache.c: one task object per distinct sampler or depth-stencil state.
+uint32_t wm_state_shared(unsigned kind, const void *descriptor, size_t size, uint64_t *resource_id);
+void wm_state_made(unsigned kind, const void *descriptor, size_t size, uint32_t number, uint64_t resource_id);
+bool wm_state_release(uint32_t number);
+// wm_lazy.c: pipelines and functions put on the device at first use.
+struct wm_lazy;
+bool wm_lazy_on(void);
+unsigned wm_lazy_waiting(void);
+obj_handle_t wm_lazy_function(obj_handle_t library);
+obj_handle_t wm_lazy_render(const struct WMTRenderPipelineInfo *info, const struct pvg_wire_render_pipeline *pipeline,
+			    bool blending, obj_handle_t *err_out);
+obj_handle_t wm_lazy_compute(obj_handle_t function);
+obj_handle_t wm_no_attachment_target(void *context, uint32_t width, uint32_t height, const char **why);
+bool wm_lazy_make(obj_handle_t h);
+void wm_lazy_destroyed(struct object *o);
+void wm_release(obj_handle_t h);	// NSObject_release under the lock
+// wm_fndelete.c: function objects deleted once no pipeline needs them.
+void wm_fn_made(uint32_t number, obj_handle_t library);
+void wm_fn_handle_added(uint32_t number);
+void wm_fn_handle_gone(uint32_t number);
+void wm_fn_pipeline_made(const uint32_t functions[2]);
+void wm_fn_pipeline_done(const uint32_t functions[2]);
+void wm_fn_library_gone(obj_handle_t library, struct memory *memory, uint32_t function);
+uint32_t wm_numbers_taken(void);	// the highest number handed out so far
 unsigned wm_chunk_index(const struct chunk *c);
 void wm_memory_report(void);
 bool create_object(uint32_t number, ULONG kind, const struct memory *m, ULONG flags, const void *tail,
@@ -257,6 +323,12 @@ obj_handle_t new_object(enum kind kind);
 struct object *get(obj_handle_t handle, enum kind kind);
 obj_handle_t new_string(const char *text);
 void set_error(obj_handle_t *out, const char *text);
+// wm_pipelog.c: refused pipelines described and kept (RUXNUMD_SHADER_DUMP).
+extern LONG wm_last_status;	// the status of the last control that failed
+struct WMTRenderPipelineInfo;
+void wm_pipelog_library(uint32_t number, const void *library, size_t length);
+void wm_pipelog_refused(obj_handle_t *err_out, const char *why, const struct WMTRenderPipelineInfo *info,
+			uint32_t vertex, uint32_t fragment, const void *description, size_t length);
 extern struct memory command_memory[MOST_POOLED_COMMAND_MEMORY];
 extern unsigned command_memory_count;
 void give_back_command_memory(struct command_buffer *cb);
@@ -284,7 +356,32 @@ void wm_heap_destroy(struct object *o);
 void wm_residency_destroy(struct object *o);
 void wm_queue_destroy(struct object *o);
 void wm_residency_apply(struct command_buffer *cb);
-void wm_residency_encode_compute(struct command_buffer *cb, struct pvgx_encoder *enc);
-void wm_residency_encode_render(struct command_buffer *cb, struct pvgx_encoder *enc);
+void wm_residency_submitted(uint64_t stamp);
+void wm_residency_retired(uint64_t stamp);
+void wm_residency_say(void);
+// wm_passprof.c: the device's time by pipeline (RUXN_PASS_PROFILE=FILE).
+void wm_passprof_compiled(const void *library, size_t length, uint64_t dxbc1, uint64_t dxbc2);
+uint64_t wm_passprof_name(const void *library, size_t length);
+void wm_passprof_function(uint32_t number, uint64_t library_name);
+void wm_passprof_pipeline(uint32_t number, uint32_t function0, uint32_t function1);
+uint64_t wm_passprof_shader(uint32_t number);
+// wm_capture.c: one dispatch of a compute shader kept as files (RUXN_CAPTURE_CS).
+bool wm_capture_compute(struct encoder *e, const struct wmtcmd_base *head);
+// wm_commands.c, for it: what is encoded goes to the device and is waited for; a new compute segment begins.
+void wm_commands_cut(struct encoder *e);
+UCHAR *wm_memory_at(ULONG64 gpu_address, ULONG64 *room);
+struct encoder;
+uint32_t wm_passprof_pass(const struct encoder *e);
+void wm_passprof_queued(uint64_t stamp, uint32_t pipeline);
+void wm_passprof_retired(uint64_t stamp);
+void wm_passprof_say(void);
+bool wm_passprof_alone(void);
+unsigned wm_residency_passes_a_submit(void);
+bool wm_submit_is_full(const struct command_buffer *cb, int next);	// next: enum encoder_kind
+void wm_residency_encode_pass(struct command_buffer *cb, struct encoder *e,
+			      const struct wmtcmd_base *cmd_head);
+void wm_say_before_sending(const struct command_buffer *cb);
+void wm_say_listed_non_resources(const struct command_buffer *cb);
+uint32_t wm_persistent_max_groups(void);
 
 #endif

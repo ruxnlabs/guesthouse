@@ -3,7 +3,7 @@
 // WDDM Direct3D 12 heaps, committed/placed/opened resources, MapHeap, and
 // kernel allocations (surface-backed for primary/shared swapchain buffers).
 
-#include "umd12.h"
+#include "umd12_trace.h"
 
 #define BYTES_PER_PIXEL 4
 
@@ -112,6 +112,8 @@ static BOOL fits_surface12(const D3D12_RESOURCE_DESC *rd, BOOL primary)
 		rd->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
 		rd->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
 		rd->Format == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
+		rd->Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+		rd->Format == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
 		rd->Format == DXGI_FORMAT_A8_UNORM ||
 		rd->Format == DXGI_FORMAT_R8_UNORM ||
 		(!primary && (rd->Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
@@ -119,11 +121,18 @@ static BOOL fits_surface12(const D3D12_RESOURCE_DESC *rd, BOOL primary)
 			      rd->Format == DXGI_FORMAT_R8G8B8A8_TYPELESS)));
 }
 
+static UINT surface_bpp12(DXGI_FORMAT format)
+{
+	return (format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+		format == DXGI_FORMAT_R16G16B16A16_TYPELESS) ? 8u : BYTES_PER_PIXEL;
+}
+
 static HRESULT allocate_kernel12(UMD12_DEVICE *dev, UMD12_RESOURCE *r, BOOL shared)
 {
 	struct ruxnwddm_alloc_info info;
 	D3D12DDI_ALLOCATION_INFO_0022 ai;
 	D3D12DDICB_ALLOCATE_0022 cb;
+	UINT bpp;
 	HRESULT hr;
 
 	if (!dev->core || !dev->core->pfnAllocateCb)
@@ -135,12 +144,14 @@ static HRESULT allocate_kernel12(UMD12_DEVICE *dev, UMD12_RESOURCE *r, BOOL shar
 	info.flags = (r->primary ? RUXNWDDM_ALLOC_PRIMARY : 0) |
 		     (shared ? RUXNWDDM_ALLOC_SHARED : 0) |
 		     (r->surface_token ? RUXNWDDM_ALLOC_SURFACE : 0);
-	info.format = r->desc.Format;
+	// A converted swap chain uses a BGRA8 display resource; otherwise keep the
+	// resource's own format (including RGBA16F for native 'RGhA' HDR scanout).
+	info.format = r->display ? DXGI_FORMAT_B8G8R8A8_UNORM : r->desc.Format;
+	bpp = r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 1u : surface_bpp12(info.format);
 	info.width = (UINT)r->desc.Width;
 	info.height = r->desc.Height ? r->desc.Height : 1;
-	info.pitch = RUXNWDDM_SURFACE_WIDTH(info.width) * BYTES_PER_PIXEL;
-	info.size = (UINT64)info.width * info.height *
-		    (r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 1 : BYTES_PER_PIXEL);
+	info.pitch = RUXNWDDM_SURFACE_WIDTH(info.width) * (r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 1u : bpp);
+	info.size = (UINT64)info.width * info.height * bpp;
 	if (!info.size)
 		info.size = BYTES_PER_PIXEL;
 	info.surface_token = r->surface_token;
@@ -169,7 +180,43 @@ static HRESULT allocate_kernel12(UMD12_DEVICE *dev, UMD12_RESOURCE *r, BOOL shar
 	return hr;
 }
 
-static void APIENTRY check_res_alloc_info12(D3D12DDI_HDEVICE h,
+// Placement alignments Direct3D 12 knows: 4 KiB (small resources, only
+// when asked for), 64 KiB, 4 MiB (multisampled). The inner device answers
+// in the device's 16 KiB pages, which is none of them.
+static UINT64 placement_alignment(UINT64 inner, UINT64 asked, BOOL multisampled)
+{
+	UINT64 a = inner;
+
+	if (asked == 4096 && a <= 4096)
+		return 4096;
+	if (a < 65536)
+		a = 65536;
+	if (a > 65536 || multisampled || asked == 4194304)
+		a = 4194304;
+	return a;
+}
+
+// A texture's allocation answer: layout UNDEFINED, and the two additional
+// data alignments set to the resource's alignment though there is no
+// additional data. Measured (r137, d3d12more placedtex with each shape the
+// header allows): with those alignments 0 the runtime turned every
+// texture's answer into ~0 bytes and refused every placement (the game's
+// E_INVALIDARG at D3D12Resources.cpp:718); with them set all 14 kinds
+// placed and neighbours kept their own texels. Layout and swizzle
+// transition bytes made no difference.
+static void shape_texture_info(D3D12DDI_RESOURCE_ALLOCATION_INFO_0022 *out)
+{
+	out->Layout = D3D12DDI_TL_UNDEFINED;
+	out->AdditionalDataHeaderAlignment = out->ResourceDataAlignment;
+	out->AdditionalDataAlignment = out->ResourceDataAlignment;
+}
+
+// What GetResourceAllocationInfo and CreatePlacedResource rely on: the
+// size and alignment of a resource of this description. The inner
+// device's answer, made a placement alignment, with the size a multiple
+// of it; a description the inner device cannot make answers the D3D12
+// way, ~0 bytes, logged as FAIL (the runtime then refuses the placement).
+void APIENTRY umd12_check_res_alloc_info(D3D12DDI_HDEVICE h,
 					    const D3D12DDIARG_CREATERESOURCE_0003 *res,
 					    D3D12DDI_RESOURCE_OPTIMIZATION_FLAGS flags,
 					    UINT32 align_rest, UINT node_mask,
@@ -178,9 +225,9 @@ static void APIENTRY check_res_alloc_info12(D3D12DDI_HDEVICE h,
 	UMD12_DEVICE *dev = dev_of(h);
 	D3D12_RESOURCE_DESC rd;
 	D3D12_RESOURCE_ALLOCATION_INFO rai;
+	UINT64 align, size;
 
 	UNREFERENCED_PARAMETER(flags);
-	UNREFERENCED_PARAMETER(align_rest);
 	if (!out)
 		return;
 	umd_zero(out, sizeof(*out));
@@ -188,10 +235,27 @@ static void APIENTRY check_res_alloc_info12(D3D12DDI_HDEVICE h,
 		return;
 	translate_res_desc(res, &rd);
 	ID3D12Device_GetResourceAllocationInfo(dev->inner, &rai, node_mask ? node_mask : 1, 1, &rd);
-	out->ResourceDataSize = rai.SizeInBytes;
-	out->ResourceDataAlignment = (UINT32)rai.Alignment;
-	out->Layout = res->ResourceType == D3D12DDI_RT_BUFFER
-		      ? D3D12DDI_TL_ROW_MAJOR : D3D12DDI_TL_UNDEFINED;
+	align = placement_alignment(rai.Alignment, align_rest, rd.SampleDesc.Count > 1);
+	if (rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+		align = 65536;
+	size = rai.SizeInBytes;
+	if (size && size != ~0ull)
+		size = (size + align - 1) & ~(align - 1);
+	out->ResourceDataSize = size;
+	out->ResourceDataAlignment = (UINT32)align;
+	if (res->ResourceType == D3D12DDI_RT_BUFFER)
+		out->Layout = D3D12DDI_TL_ROW_MAJOR;
+	else
+		shape_texture_info(out);
+	umd_logf("umd12 AllocationInfo type %u %X x %u x %u mips %u format %u samples %u flags %x asked %x -> "
+		 "%X bytes align %x layout %x (described %x) (inner %X align %X)",
+		 (ULONG64)res->ResourceType, (ULONG64)res->Width, (ULONG64)res->Height, (ULONG64)res->DepthOrArraySize,
+		 (ULONG64)res->MipLevels, (ULONG64)res->Format, (ULONG64)res->SampleDesc.Count, (ULONG64)res->Flags,
+		 (ULONG64)align_rest, size, (ULONG64)align, (ULONG64)out->Layout, (ULONG64)res->Layout,
+		 (ULONG64)rai.SizeInBytes, (ULONG64)rai.Alignment);
+	if (!size || size == ~0ull)
+		umd_logf("umd12 FAIL AllocationInfo: the inner device has no size for type %u format %u",
+			 (ULONG64)res->ResourceType, (ULONG64)res->Format);
 }
 
 static void APIENTRY check_existing_res_alloc_info12(D3D12DDI_HDEVICE h, D3D12DDI_HRESOURCE hres,
@@ -207,10 +271,18 @@ static void APIENTRY check_existing_res_alloc_info12(D3D12DDI_HDEVICE h, D3D12DD
 	if (!r)
 		return;
 	ID3D12Device_GetResourceAllocationInfo(dev->inner, &rai, 1, 1, &r->desc);
-	out->ResourceDataSize = rai.SizeInBytes;
-	out->ResourceDataAlignment = (UINT32)rai.Alignment;
-	out->Layout = r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
-		      ? D3D12DDI_TL_ROW_MAJOR : D3D12DDI_TL_UNDEFINED;
+	// As the answer for a description of it (umd12_check_res_alloc_info).
+	out->ResourceDataAlignment = (UINT32)placement_alignment(rai.Alignment, 0, r->desc.SampleDesc.Count > 1);
+	if (r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+		out->ResourceDataAlignment = 65536;
+	out->ResourceDataSize = rai.SizeInBytes && rai.SizeInBytes != ~0ull
+					? (rai.SizeInBytes + out->ResourceDataAlignment - 1) &
+						  ~(UINT64)(out->ResourceDataAlignment - 1)
+					: rai.SizeInBytes;
+	if (r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+		out->Layout = D3D12DDI_TL_ROW_MAJOR;
+	else
+		shape_texture_info(out);
 }
 
 static void APIENTRY check_subresource_info12(D3D12DDI_HDEVICE h, D3D12DDI_HRESOURCE hres,
@@ -248,7 +320,7 @@ static D3DKMT_HANDLE APIENTRY check_res_alloc_handle12(D3D12DDI_HDEVICE h, D3D10
 	return r ? r->allocation : 0;
 }
 
-static D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY calc_heap_res_sizes12(
+D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY umd12_calc_heap_res_sizes(
 	D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATEHEAP_0001 *heap_args,
 	const D3D12DDIARG_CREATERESOURCE_0003 *res_args)
 {
@@ -257,7 +329,43 @@ static D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY calc_heap_res_sizes12(
 	UNREFERENCED_PARAMETER(h);
 	s.Heap = heap_args ? sizeof(UMD12_HEAP) : 0;
 	s.Resource = res_args ? sizeof(UMD12_RESOURCE) : 0;
+	umd12_log_heap_res_sizes(heap_args, res_args, s);
 	return s;
+}
+
+// An application heap arrives as heap arguments (size ~0) together with a
+// buffer as wide as the heap, and placed resources then name that buffer
+// with an offset (r129's raw lines). So a buffer made with its heap, 64 KiB
+// wide or a multiple, gets a real inner heap and is placed at 0 in it: the
+// placements alias it and a map of the heap sees their data. A committed
+// buffer of such a width takes the same path, which changes nothing for
+// it. Failure falls back to a committed buffer.
+static HRESULT create_heap_backing(UMD12_DEVICE *dev, UMD12_HEAP *heap, UMD12_RESOURCE *r,
+				   const D3D12DDIARG_CREATERESOURCE_0003 *res_args)
+{
+	HRESULT hr;
+
+	heap->desc.SizeInBytes = r->desc.Width;
+	hr = ID3D12Device_CreateHeap(dev->inner, &heap->desc, &IID_ID3D12Heap, (void **)&heap->inner);
+	if (SUCCEEDED(hr)) {
+		hr = ID3D12Device_CreatePlacedResource(
+			dev->inner, heap->inner, 0, &r->desc,
+			umd12_res_states(res_args->InitialResourceState), NULL,
+			&IID_ID3D12Resource, (void **)&r->inner);
+		if (FAILED(hr)) {
+			ID3D12Heap_Release(heap->inner);
+			heap->inner = NULL;
+		}
+	}
+	if (FAILED(hr)) {
+		umd_logf("umd12 FAIL heap with its buffer: %u bytes type %u hr=%x, made committed instead",
+			 (ULONG64)r->desc.Width, (ULONG64)heap->desc.Properties.Type, (ULONG64)(ULONG)hr);
+		return hr;
+	}
+	r->owns_inner = TRUE;
+	heap->committed_res = r;
+	heap->next_offset = r->desc.Width;
+	return S_OK;
 }
 
 static HRESULT create_committed_res(UMD12_DEVICE *dev, UMD12_HEAP *heap, UMD12_RESOURCE *r,
@@ -276,6 +384,9 @@ static HRESULT create_committed_res(UMD12_DEVICE *dev, UMD12_HEAP *heap, UMD12_R
 	BOOL need_kernel = primary || shared;
 	HRESULT hr;
 
+	if (is_buf && !need_kernel && r->desc.Width && !(r->desc.Width & 0xffff) &&
+	    SUCCEEDED(create_heap_backing(dev, heap, r, res_args)))
+		return S_OK;
 	r->primary = primary;
 	if (cv && (res_args->Flags & (D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET |
 				      D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL))) {
@@ -296,6 +407,11 @@ static HRESULT create_committed_res(UMD12_DEVICE *dev, UMD12_HEAP *heap, UMD12_R
 			dev->inner, &heap->desc.Properties, D3D12_HEAP_FLAG_NONE, &r->desc,
 			umd12_res_states(res_args->InitialResourceState), pcv,
 			&IID_ID3D12Resource, (void **)&r->inner);
+		// A swap chain buffer the display cannot show (R10G10B10A2 and
+		// the like): a BGRA8 texture over a surface beside it, drawn at
+		// each present (umd12_present_convert.c).
+		if (SUCCEEDED(hr) && primary && umd12_present_convertible(&r->desc))
+			umd12_present_make_display(dev, r);
 	}
 	umd12_unlock(dev);
 	if (SUCCEEDED(hr)) {
@@ -307,13 +423,23 @@ static HRESULT create_committed_res(UMD12_DEVICE *dev, UMD12_HEAP *heap, UMD12_R
 				(r->surface_token & 0xffffffffu));
 			hr = allocate_kernel12(dev, r, shared);
 		}
+		// Each swap chain buffer's route to the display, at a glance.
+		if (primary)
+			umd_logf("umd12 swap chain buffer res %X inner %X: %u x %u format %u, %s, surface token %X",
+				 (ULONG64)(ULONG_PTR)r, (ULONG64)(ULONG_PTR)r->inner, r->desc.Width,
+				 (ULONG64)r->desc.Height, (ULONG64)r->desc.Format,
+				 UMD_S(r->display ? "shown through a BGRA8 companion texture over a surface" :
+				       r->surface_token ? "over a surface directly" : "over NO surface (not shown)"),
+				 r->surface_token);
 	}
 	return hr;
 }
 
+// at: the offset in the heap the application chose, or ~0 to take the
+// heap's next free range.
 static HRESULT create_placed_res(UMD12_DEVICE *dev, UMD12_HEAP *heap, UMD12_RESOURCE *r,
 				 const D3D12DDIARG_CREATERESOURCE_0003 *res_args,
-				 const D3D12DDI_CLEAR_VALUES *cv)
+				 const D3D12DDI_CLEAR_VALUES *cv, UINT64 at)
 {
 	D3D12_CLEAR_VALUE api_cv;
 	const D3D12_CLEAR_VALUE *pcv = NULL;
@@ -328,19 +454,31 @@ static HRESULT create_placed_res(UMD12_DEVICE *dev, UMD12_HEAP *heap, UMD12_RESO
 		pcv = &api_cv;
 	}
 	ID3D12Device_GetResourceAllocationInfo(dev->inner, &rai, 1, 1, &r->desc);
-	off = align_up64(heap->next_offset, rai.Alignment);
-	if (heap->inner && off + rai.SizeInBytes <= heap->desc.SizeInBytes) {
+	off = at != ~0ull ? at : align_up64(heap->next_offset, rai.Alignment);
+	// At the application's offset the inner device judges the fit itself:
+	// our allocation size (rounded up to 64 KiB) made a 1 KiB buffer at 0
+	// of a 64 KiB heap look too big, and the committed fallback then held
+	// the data where a map of the heap never looked (d3d12more "queues").
+	if (heap->inner && (at != ~0ull || off + rai.SizeInBytes <= heap->desc.SizeInBytes)) {
 		hr = ID3D12Device_CreatePlacedResource(
 			dev->inner, heap->inner, off, &r->desc,
 			umd12_res_states(res_args->InitialResourceState), pcv,
 			&IID_ID3D12Resource, (void **)&r->inner);
+		umd_logf("umd12 placed in heap %X at %u (%u bytes) hr=%x", (ULONG64)(ULONG_PTR)heap, (ULONG64)off,
+			 (ULONG64)rai.SizeInBytes, (ULONG64)(ULONG)hr);
 		if (SUCCEEDED(hr)) {
-			heap->next_offset = off + rai.SizeInBytes;
+			if (off + rai.SizeInBytes > heap->next_offset)
+				heap->next_offset = off + rai.SizeInBytes;
 			r->owns_inner = TRUE;
 			return S_OK;
 		}
 	}
-	// Fallback to committed resource on matching heap properties if heap suballocation is exhausted.
+	// Fallback to committed resource on matching heap properties if heap
+	// suballocation is exhausted. It does not alias the heap: a map of the
+	// heap does not see it.
+	umd_logf("umd12 FAIL placed resource: heap %X (inner %u) at %u of %u bytes, made committed instead",
+		 (ULONG64)(ULONG_PTR)heap, (ULONG64)(heap->inner != NULL), (ULONG64)off,
+		 (ULONG64)heap->desc.SizeInBytes);
 	hr = ID3D12Device_CreateCommittedResource(
 		dev->inner, &heap->desc.Properties, D3D12_HEAP_FLAG_NONE, &r->desc,
 		umd12_res_states(res_args->InitialResourceState), pcv,
@@ -350,7 +488,22 @@ static HRESULT create_placed_res(UMD12_DEVICE *dev, UMD12_HEAP *heap, UMD12_RESO
 	return hr;
 }
 
-static HRESULT APIENTRY create_heap_res12(D3D12DDI_HDEVICE h,
+// The heap a placement names: the placement is the buffer made with the
+// heap (create_heap_backing), whose record names its heap; a heap record
+// itself is taken too. A heap without an inner heap (its buffer could not
+// be placed) gives a committed resource, logged as FAIL.
+static UMD12_HEAP *find_placement_heap(void *p)
+{
+	UMD12_RESOURCE *r = p;
+
+	if (((UMD12_HEAP *)p)->magic == UMD12_HEAP_MAGIC)
+		return p;
+	if (r->heap && r->heap->magic == UMD12_HEAP_MAGIC)
+		return r->heap;
+	return NULL;
+}
+
+HRESULT APIENTRY umd12_create_heap_res(D3D12DDI_HDEVICE h,
 					  const D3D12DDIARG_CREATEHEAP_0001 *heap_args,
 					  D3D12DDI_HHEAP hheap, D3D12DDI_HRTRESOURCE hrt,
 					  const D3D12DDIARG_CREATERESOURCE_0003 *res_args,
@@ -360,11 +513,21 @@ static HRESULT APIENTRY create_heap_res12(D3D12DDI_HDEVICE h,
 	UMD12_DEVICE *dev = dev_of(h);
 	UMD12_HEAP *heap = hheap.pDrvPrivate;
 	UMD12_RESOURCE *r = hres.pDrvPrivate;
+	UMD12_HEAP *placement = NULL;
 	HRESULT hr = S_OK;
 
+	umd12_log_heap_res_call(heap_args, hheap, hrt, res_args, hres);
 	if (heap && heap_args) {
 		umd_zero(heap, sizeof(*heap));
+		heap->magic = UMD12_HEAP_MAGIC;
 		translate_heap_desc(heap_args, &heap->desc);
+	}
+	// A placed resource names its heap in the placement, not in hheap.
+	if (!heap && !heap_args && res_args && res_args->ReuseBufferGPUVA.BaseAddress.UMD.hResource.pDrvPrivate) {
+		placement = find_placement_heap(res_args->ReuseBufferGPUVA.BaseAddress.UMD.hResource.pDrvPrivate);
+		umd_logf("umd12 placed resource: placement %X offset %u heap %X",
+			 (ULONG64)(ULONG_PTR)res_args->ReuseBufferGPUVA.BaseAddress.UMD.hResource.pDrvPrivate,
+			 (ULONG64)res_args->ReuseBufferGPUVA.BaseAddress.UMD.Offset, (ULONG64)(ULONG_PTR)placement);
 	}
 	if (r && res_args) {
 		umd_zero(r, sizeof(*r));
@@ -383,13 +546,34 @@ static HRESULT APIENTRY create_heap_res12(D3D12DDI_HDEVICE h,
 	} else if (heap_args && heap) {
 		hr = ID3D12Device_CreateHeap(dev->inner, &heap->desc, &IID_ID3D12Heap,
 					     (void **)&heap->inner);
+		// The resource part of a heap's creation names the heap, for the
+		// placements that point at it.
+		if (r) {
+			umd_zero(r, sizeof(*r));
+			r->heap = heap;
+			r->runtime = hrt;
+		}
+		umd_logf("umd12 CreateHeap %X (resource part %X) %u bytes type %u flags %x hr=%x",
+			 (ULONG64)(ULONG_PTR)heap, (ULONG64)(ULONG_PTR)r, (ULONG64)heap->desc.SizeInBytes,
+			 (ULONG64)heap->desc.Properties.Type, (ULONG64)heap->desc.Flags, (ULONG64)(ULONG)hr);
 	} else if (res_args && r && heap) {
 		if (heap->desc.Properties.Type == D3D12_HEAP_TYPE_UPLOAD ||
 		    heap->desc.Properties.Type == D3D12_HEAP_TYPE_READBACK)
 			r->desc.Flags &= ~(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
 					   D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
 					   D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
-		hr = create_placed_res(dev, heap, r, res_args, cv);
+		hr = create_placed_res(dev, heap, r, res_args, cv, ~0ull);
+	} else if (res_args && r && placement) {
+		r->heap = placement;
+		if (placement->desc.Properties.Type == D3D12_HEAP_TYPE_UPLOAD ||
+		    placement->desc.Properties.Type == D3D12_HEAP_TYPE_READBACK)
+			r->desc.Flags &= ~(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+					   D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+					   D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+		hr = create_placed_res(dev, placement, r, res_args, cv, res_args->ReuseBufferGPUVA.BaseAddress.UMD.Offset);
+	} else if (res_args && r && !heap_args && !heap &&
+		   !res_args->ReuseBufferGPUVA.BaseAddress.UMD.hResource.pDrvPrivate) {
+		hr = umd12_create_reserved(dev, r, res_args);
 	} else {
 		hr = E_INVALIDARG;
 	}
@@ -406,7 +590,8 @@ static HRESULT APIENTRY create_heap_res12(D3D12DDI_HDEVICE h,
 				((ULONG64)res_args->Flags << 24) |
 				(ULONG)(res_args->InitialResourceState & 0xffffffu));
 	}
-	return hr;
+	umd12_log_heap_res_result(heap, r, placement, hr);
+	return umd12_ret("CreateHeapAndResource", hr);
 }
 
 static void APIENTRY destroy_heap_res12(D3D12DDI_HDEVICE h, D3D12DDI_HHEAP hheap,
@@ -417,6 +602,7 @@ static void APIENTRY destroy_heap_res12(D3D12DDI_HDEVICE h, D3D12DDI_HHEAP hheap
 	UMD12_RESOURCE *r = hres.pDrvPrivate;
 
 	if (r) {
+		umd12_tr_resource_gone(r);
 		if (r->allocation && dev && dev->core && dev->core->pfnDeallocateCb) {
 			D3D12DDICB_DEALLOCATE_0022 de;
 			D3D12DDI_HRTDEVICE hrt = { dev->runtime.handle };
@@ -435,6 +621,11 @@ static void APIENTRY destroy_heap_res12(D3D12DDI_HDEVICE h, D3D12DDI_HHEAP hheap
 			ID3D12Resource_Release(r->inner);
 			r->inner = NULL;
 		}
+		if (r->display && r->owns_inner) {
+			umd12_present_forget(r->display);
+			ID3D12Resource_Release(r->display);
+			r->display = NULL;
+		}
 	}
 	if (heap) {
 		if (heap->mapped_buf) {
@@ -448,6 +639,8 @@ static void APIENTRY destroy_heap_res12(D3D12DDI_HDEVICE h, D3D12DDI_HHEAP hheap
 	}
 }
 
+static volatile LONG map_logged;	// the first maps only, maps happen every frame
+
 static HRESULT APIENTRY map_heap12(D3D12DDI_HDEVICE h, D3D12DDI_HHEAP hheap, void **data)
 {
 	UMD12_DEVICE *dev = dev_of(h);
@@ -455,13 +648,17 @@ static HRESULT APIENTRY map_heap12(D3D12DDI_HDEVICE h, D3D12DDI_HHEAP hheap, voi
 	HRESULT hr;
 
 	if (!heap || !data)
-		return E_INVALIDARG;
+		return umd12_ret("MapHeap", E_INVALIDARG);
 	*data = NULL;
+	if (InterlockedIncrement(&map_logged) <= 64)
+		umd_logf("umd12 MapHeap %X: committed %u, mapped %u, inner %u", (ULONG64)(ULONG_PTR)heap,
+			 (ULONG64)(heap->committed_res != NULL), (ULONG64)(heap->mapped != NULL),
+			 (ULONG64)(heap->inner != NULL));
 	if (heap->committed_res && heap->committed_res->inner) {
 		hr = ID3D12Resource_Map(heap->committed_res->inner, 0, NULL, data);
 		if (FAILED(hr))
 			umd_log("umd12 MapHeap committed failed", (ULONG)hr);
-		return hr;
+		return umd12_ret("MapHeap", hr);
 	}
 	if (heap->mapped) {
 		heap->map_refs++;
@@ -492,9 +689,9 @@ static HRESULT APIENTRY map_heap12(D3D12DDI_HDEVICE h, D3D12DDI_HHEAP hheap, voi
 				return S_OK;
 			}
 		}
-		return hr;
+		return umd12_ret("MapHeap", hr);
 	}
-	return E_FAIL;
+	return umd12_ret("MapHeap", E_FAIL);
 }
 
 static void APIENTRY unmap_heap12(D3D12DDI_HDEVICE h, D3D12DDI_HHEAP hheap)
@@ -514,7 +711,7 @@ static void APIENTRY unmap_heap12(D3D12DDI_HDEVICE h, D3D12DDI_HHEAP hheap)
 	}
 }
 
-static D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY calc_opened_sizes12(
+D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY umd12_calc_opened_sizes(
 	D3D12DDI_HDEVICE h, const D3D12DDIARG_OPENHEAP_0003 *args)
 {
 	D3D12DDI_HEAP_AND_RESOURCE_SIZES s;
@@ -526,7 +723,7 @@ static D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY calc_opened_sizes12(
 	return s;
 }
 
-static HRESULT APIENTRY open_heap_res12(D3D12DDI_HDEVICE h, const D3D12DDIARG_OPENHEAP_0003 *args,
+HRESULT APIENTRY umd12_open_heap_res(D3D12DDI_HDEVICE h, const D3D12DDIARG_OPENHEAP_0003 *args,
 					D3D12DDI_HHEAP hheap, D3D12DDI_HRTRESOURCE hrt,
 					D3D12DDI_HRESOURCE hres)
 {
@@ -536,7 +733,7 @@ static HRESULT APIENTRY open_heap_res12(D3D12DDI_HDEVICE h, const D3D12DDIARG_OP
 	const struct ruxnwddm_alloc_info *info = NULL;
 
 	if (!args || !r)
-		return E_INVALIDARG;
+		return umd12_ret("OpenHeapAndResource", E_INVALIDARG);
 	if (heap)
 		umd_zero(heap, sizeof(*heap));
 	umd_zero(r, sizeof(*r));
@@ -625,7 +822,7 @@ static HRESULT APIENTRY make_resident12(D3D12DDI_HDEVICE h, D3D12DDIARG_MAKERESI
 		} else if (FAILED(hr)) {
 			umd_log("umd12 MakeResident failed", (ULONG)hr);
 		}
-		return hr;
+		return umd12_ret("MakeResident", hr);
 	}
 }
 
@@ -656,15 +853,15 @@ void umd12_fill_resource_funcs(D3D12DDI_DEVICE_FUNCS_CORE_0022 *f)
 {
 	f->pfnMapHeap = map_heap12;
 	f->pfnUnmapHeap = unmap_heap12;
-	f->pfnCalcPrivateHeapAndResourceSizes = calc_heap_res_sizes12;
-	f->pfnCreateHeapAndResource = create_heap_res12;
+	f->pfnCalcPrivateHeapAndResourceSizes = umd12_calc_heap_res_sizes;
+	f->pfnCreateHeapAndResource = umd12_create_heap_res;
 	f->pfnDestroyHeapAndResource = destroy_heap_res12;
 	f->pfnMakeResident = make_resident12;
 	f->pfnEvict = evict12;
-	f->pfnCalcPrivateOpenedHeapAndResourceSizes = calc_opened_sizes12;
-	f->pfnOpenHeapAndResource = open_heap_res12;
+	f->pfnCalcPrivateOpenedHeapAndResourceSizes = umd12_calc_opened_sizes;
+	f->pfnOpenHeapAndResource = umd12_open_heap_res;
 	f->pfnCheckResourceVirtualAddress = check_res_va12;
-	f->pfnCheckResourceAllocationInfo = check_res_alloc_info12;
+	f->pfnCheckResourceAllocationInfo = umd12_check_res_alloc_info;
 	f->pfnCheckSubresourceInfo = check_subresource_info12;
 	f->pfnCheckExistingResourceAllocationInfo = check_existing_res_alloc_info12;
 	f->pfnCheckResourceAllocationHandle = check_res_alloc_handle12;

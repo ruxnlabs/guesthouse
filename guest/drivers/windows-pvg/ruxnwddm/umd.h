@@ -143,8 +143,28 @@ void umd_fill_dxgi_stubs(void *table, SIZE_T bytes);
 // umd_video.c
 void umd_video_init(D3D10DDIARG_CREATEDEVICE *args);
 
+// umd12_diag.c: a shader handed over, logged and dumped when asked for;
+// returns its hash.
+ULONG64 umd12_note_shader(const char *ddi, const UINT *code, const void *container, SIZE_T bytes);
+#define umd_note_shader umd12_note_shader
+
 // umd_log.c
 void umd_log(const char *what, ULONG64 value);
+BOOL umd_log_on(void);
+void umd_log_text(const char *text, UINT bytes);
+// A formatted line: %s, %u, %x (8 hex digits), %X (16). Every argument is a
+// ULONG64, text passed through UMD_S. A macro over an array rather than a
+// variadic function, which arm64ec builds cannot link without the CRT.
+void umd_log_args(const char *format, const ULONG64 *args);
+#define UMD_S(text)	((ULONG64)(ULONG_PTR)(const char *)(text))
+#define umd_logf(format, ...)	umd_log_args(format, (const ULONG64[]){ 0, ##__VA_ARGS__ })
+UINT umd_format_args(char *line, UINT cap, const char *format, const ULONG64 *args);
+UINT umd_sformat_args(char *out, UINT size, const char *format, const ULONG64 *args);
+// The same format into a buffer, terminated; returns the length.
+#define umd_sformat(out, size, format, ...)	umd_sformat_args(out, size, format, (const ULONG64[]){ 0, ##__VA_ARGS__ })
+// The inner device's last error line on this thread (RuxnUmdInnerError),
+// then forgotten; empty if there was none.
+void umd_inner_error_take(char *to, UINT size);
 // The sample counts a format is drawn into (umd_format.c).
 BOOL umd_multisamples(DXGI_FORMAT format, UINT samples);
 

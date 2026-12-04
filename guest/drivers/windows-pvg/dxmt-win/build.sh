@@ -67,8 +67,8 @@ done
 if [ ! -d "$out/src" ]; then
 	test "$(git -C "$dxmt_clone" rev-parse --short=7 HEAD)" = "$dxmt_commit"
 	cp -c -R "$dxmt_clone" "$out/src"
-	git -C "$out/src" apply "$src/dxmt-faa73e4.diff"
-	git -C "$out/src" add -N src/dxmt/pvg/dxmt_command.h build-aarch64-llvm-mingw.txt src/dxgi/dxgi32.def src/d3d11/d3d11_32.def src/d3d12/d3d12_32.def
+	# New files of the diff marked intent-to-add, so that git diff sees them.
+	git -C "$out/src" apply --intent-to-add "$src/dxmt-faa73e4.diff"
 fi
 git -C "$out/src" diff "$dxmt_commit" > "$out/dxmt.diff.now"
 # The diff's first line is its SPDX line, which git diff does not write.
@@ -128,14 +128,47 @@ clang++ -std=c++17 -O1 -w -I"$llvm_mac/include" -I"$root/.tools/airconv-src/src/
 	"$src/helpers/air2metallib.cpp" "$root/.tools/airconv-mac/lib/libairconv.a" -L"$llvm_mac/lib" \
 	$("$llvm_mac/bin/llvm-config" --libs irreader bitwriter core support asmparser bitreader) \
 	-lz -lcurses -lm -o "$out/host/air2metallib"
+helper_names=
 for helper in "$src"/helpers/*.ll; do
 	"$out/host/air2metallib" "$helper" "$out/gen/$(basename "$helper" .ll).metallib"
+	helper_names="$helper_names $(basename "$helper" .ll)"
 done
-python3 - "$out/gen" "$src"/helpers/*.ll <<'PY'
+# The rest of DXMT's own helper library (dxmt_command.metal), compiled by
+# Xcode's Metal compiler as DXMT's meson does, each function made into a
+# library of its own. Ours above win where both have a name. Left out:
+# tile_barrier (tile shading) and the mesh path's two draw-argument
+# marshals (no mesh stage on the device); they stay placeholders.
+dxmt_metal=$out/src/src/dxmt/dxmt_command.metal
+if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+	xcrun -sdk macosx metal -std=metal3.1 --target=air64-apple-macos14.0 -c "$dxmt_metal" \
+		-o "$out/gen/dxmt_command.air"
+	for name in $(grep -oE '^\[\[(kernel|vertex|fragment)\]\] *[a-z_0-9]+ +[a-z_0-9]+ *\(' "$dxmt_metal" |
+			sed -E 's/.* ([a-z_0-9]+) *\($/\1/'); do
+		case " $helper_names tile_barrier gs_draw_arguments_marshal ts_draw_arguments_marshal " in
+		*" $name "*) continue ;;
+		esac
+		"$out/host/air2metallib" "$out/gen/dxmt_command.air" "$out/gen/$name.metallib" "$name"
+		helper_names="$helper_names $name"
+	done
+	# Our own helpers written in Metal (helpers/*.metal), split the same way.
+	for metal in "$src"/helpers/*.metal; do
+		air="$out/gen/$(basename "$metal" .metal).air"
+		xcrun -sdk macosx metal -std=metal3.1 --target=air64-apple-macos14.0 -c "$metal" -o "$air"
+		for name in $(grep -oE '^\[\[kernel\]\] *[a-z_0-9]+ +[a-z_0-9]+ *\(' "$metal" |
+				sed -E 's/.* ([a-z_0-9]+) *\($/\1/'); do
+			"$out/host/air2metallib" "$air" "$out/gen/$name.metallib" "$name"
+			helper_names="$helper_names $name"
+		done
+	done
+else
+	echo "WARNING: xcrun metal is not available: DXMT's own helper library is NOT built;" >&2
+	echo "WARNING: its functions other than helpers/*.ll stay placeholders that FAIL when used." >&2
+fi
+# shellcheck disable=SC2086
+python3 - "$out/gen" $helper_names <<'PY'
 import os, sys
-gen, sources = sys.argv[1], sys.argv[2:]
-names = [os.path.basename(p)[:-3] for p in sources]
-lines = ["/* Made by build.sh from the AIR in helpers through air2metallib. */", ""]
+gen, names = sys.argv[1], sys.argv[2:]
+lines = ["/* Made by build.sh: helpers (.ll) and DXMT's dxmt_command.metal, through air2metallib. */", ""]
 for i, n in enumerate(names):
     data = open(os.path.join(gen, n + ".metallib"), "rb").read()
     lines.append("static const unsigned char helper_%d[%d] = {%s};" % (i, len(data), ",".join(str(b) for b in data)))
@@ -146,7 +179,7 @@ lines.append("static const unsigned long helper_sizes[HELPER_COUNT] = {%s};" % "
 open(os.path.join(gen, "helper_libraries.h"), "w").write("\n".join(lines) + "\n")
 PY
 
-wm_parts="winemetal_pvg wm_objects wm_resources wm_views wm_pipelines wm_commands wm_memory wm_residency wm_heap"
+wm_parts="winemetal_pvg wm_objects wm_resources wm_views wm_pipelines wm_commands wm_memory wm_residency wm_passprof wm_heap"
 # shellcheck disable=SC2086,SC2046
 python3 "$src/gen_stubs.py" "$out/src/src/winemetal/winemetal.h" "$out/gen/stubs.c" \
 	$(for part in $wm_parts; do echo "$src/$part.c"; done)
@@ -154,7 +187,7 @@ include="-I$src -I$src/../ruxnwddm -I$out/gen -I$out/pinned -I$out/src/src/winem
 wm_objs=
 wm_ec_objs=
 wm_x86_objs=
-for file in "$src/winemetal_pvg.c" "$src/wm_objects.c" "$src/wm_resources.c" "$src/wm_views.c" "$src/wm_pipelines.c" "$src/wm_commands.c" "$src/wm_memory.c" "$src/wm_residency.c" "$src/wm_heap.c" "$src/wm_helpers.c" "$src/translate.c" "$src/translate_blit.c" "$src/pvg_kmt.c" "$src/wm_shader.c" "$src/wm_surface.c" "$src/wm_place.c" "$src/wm_refused.c" "$src/pvg_wire_more.c" "$src/wm_kosm.c" "$src/wm_kosm_res.c" "$src/wm_kosm_state.c" "$src/wm_kosm_cb.c" "$src/wm_kosm_enc.c" "$src/wm_kosm_who.c" "$out/gen/stubs.c" \
+for file in "$src/winemetal_pvg.c" "$src/wm_objects.c" "$src/wm_resources.c" "$src/wm_views.c" "$src/wm_pipelines.c" "$src/wm_commands.c" "$src/wm_memory.c" "$src/wm_residency.c" "$src/wm_passprof.c" "$src/wm_capture.c" "$src/wm_heap.c" "$src/wm_helpers.c" "$src/translate.c" "$src/translate_blit.c" "$src/pvg_kmt.c" "$src/wm_shader.c" "$src/wm_surface.c" "$src/wm_place.c" "$src/wm_refused.c" "$src/wm_pipelog.c" "$src/wm_census.c" "$src/wm_fndelete.c" "$src/wm_statecache.c" "$src/wm_lazy.c" "$src/wm_noattach.c" "$src/wm_trace.c" "$src/pvg_wire_more.c" "$src/wm_kosm.c" "$src/wm_kosm_res.c" "$src/wm_kosm_state.c" "$src/wm_kosm_cb.c" "$src/wm_kosm_enc.c" "$src/wm_kosm_who.c" "$out/gen/stubs.c" \
 		"$out/pinned/pvg_wire.c"; do
 	base=$(basename "$file" .c)
 	# shellcheck disable=SC2086
@@ -179,9 +212,12 @@ done
 airconv_lib=$root/.tools/airconv-win-arm64/lib/libairconv.a
 llvm_lib=$root/.tools/llvm15-win-arm64/lib
 renames=
-for name in Initialize Destroy Compile GetCompiledBitcode DestroyBitcode GetErrorMessage FreeError \
+for name in Initialize InitializeFoldedVertex InitializeFoldedVertexEx Destroy Compile GetCompiledBitcode DestroyBitcode GetErrorMessage FreeError \
 		CompileTessellationPipelineHull CompileTessellationPipelineDomain \
-		CompileGeometryPipelineVertex CompileGeometryPipelineGeometry GetArgumentsInfo; do
+		CompileGeometryPipelineVertex CompileGeometryPipelineGeometry GetArgumentsInfo \
+		CompileGeometryPipelineComputeVertex CompileGeometryPipelineComputeGeometry CompileGeometryPipelineDrawVertex \
+		GetGeometryComputeLayout CompileTessellationPipelineHullKernel \
+		CompileTessellationPipelineDomainPostTessellation GetTessellationKernelLayout CompileFoldedVertexDXBC; do
 	renames="$renames --redefine-sym SM50$name=airconv_SM50$name"
 done
 # shellcheck disable=SC2086
@@ -198,9 +234,12 @@ if [ "$arm64x" = 1 ]; then
 	airconv_ec_lib=$root/.tools/airconv-win-arm64ec/lib/libairconv.a
 	llvm_lib_ec=$root/.tools/llvm15-win-arm64ec/lib
 	ec_renames=$renames
-	for name in Initialize Destroy Compile GetCompiledBitcode DestroyBitcode GetErrorMessage FreeError \
+	for name in Initialize InitializeFoldedVertex InitializeFoldedVertexEx Destroy Compile GetCompiledBitcode DestroyBitcode GetErrorMessage FreeError \
 			CompileTessellationPipelineHull CompileTessellationPipelineDomain \
-			CompileGeometryPipelineVertex CompileGeometryPipelineGeometry GetArgumentsInfo; do
+			CompileGeometryPipelineVertex CompileGeometryPipelineGeometry GetArgumentsInfo \
+		CompileGeometryPipelineComputeVertex CompileGeometryPipelineComputeGeometry CompileGeometryPipelineDrawVertex \
+		GetGeometryComputeLayout CompileTessellationPipelineHullKernel \
+		CompileTessellationPipelineDomainPostTessellation GetTessellationKernelLayout CompileFoldedVertexDXBC; do
 		ec_renames="$ec_renames --redefine-sym #SM50$name=#airconv_SM50$name"
 	done
 	# shellcheck disable=SC2086
@@ -225,9 +264,12 @@ if [ "$wow64" = 1 ]; then
 	airconv_x86_lib=$root/.tools/airconv-win-x86/lib/libairconv.a
 	llvm_lib_x86=$root/.tools/llvm15-win-x86/lib
 	x86_renames=
-	for name in Initialize Destroy Compile GetCompiledBitcode DestroyBitcode GetErrorMessage FreeError \
+	for name in Initialize InitializeFoldedVertex InitializeFoldedVertexEx Destroy Compile GetCompiledBitcode DestroyBitcode GetErrorMessage FreeError \
 			CompileTessellationPipelineHull CompileTessellationPipelineDomain \
-			CompileGeometryPipelineVertex CompileGeometryPipelineGeometry GetArgumentsInfo; do
+			CompileGeometryPipelineVertex CompileGeometryPipelineGeometry GetArgumentsInfo \
+		CompileGeometryPipelineComputeVertex CompileGeometryPipelineComputeGeometry CompileGeometryPipelineDrawVertex \
+		GetGeometryComputeLayout CompileTessellationPipelineHullKernel \
+		CompileTessellationPipelineDomainPostTessellation GetTessellationKernelLayout CompileFoldedVertexDXBC; do
 		x86_renames="$x86_renames --redefine-sym _SM50$name=_airconv_SM50$name"
 	done
 	# shellcheck disable=SC2086
@@ -466,23 +508,41 @@ EOF_X86_CROSS
 fi
 
 # The test programs.
-"$cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d11tri.c" -o "$out/obj/d3d11tri.exe" \
+"$cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d11tri.c" "$src/d3d11occl.c" -o "$out/obj/d3d11tri.exe" \
 	-ldxgi -ld3d11 -ldxguid
-"$x64_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d11tri.c" -o "$out/obj/d3d11tri-x64.exe" \
+"$x64_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d11tri.c" "$src/d3d11occl.c" -o "$out/obj/d3d11tri-x64.exe" \
 	-ldxgi -ld3d11 -ldxguid
 "$cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d12tri.c" -o "$out/obj/d3d12tri.exe" \
 	-ldxgi -ld3d12 -ldxguid -luser32
 "$x64_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d12tri.c" -o "$out/obj/d3d12tri-x64.exe" \
 	-ldxgi -ld3d12 -ldxguid -luser32
+# Feature level 12_0 and shader model 6.0 (DXIL from sm6/sm6_shaders.h).
+for arch in arm64 x64; do
+	if [ "$arch" = arm64 ]; then arch_cc=$cc; suffix=; else arch_cc=$x64_cc; suffix=-x64; fi
+	"$arch_cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12caps.c" -o "$out/obj/d3d12caps$suffix.exe" \
+		-ldxgi -ld3d12 -ldxguid
+	"$arch_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$src" "$src/d3d12sm6.c" "$src/d3d12sm6_66.c" -o "$out/obj/d3d12sm6$suffix.exe" \
+		-ldxgi -ld3d12 -ldxguid
+	[ "$arch" != arm64 ] || "$arch_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$src" "$src/d3d12cs.c" -o "$out/obj/d3d12cs.exe" \
+		-ldxgi -ld3d12 -ldxguid
+	"$arch_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$src" -I"$out/gen" "$src/d3d12more.c" "$src/d3d12more_sync.c" "$src/d3d12more_occlusion.c" "$src/d3d12more_layered.c" "$src/d3d12more_draws.c" "$src/d3d12more_textures.c" "$src/d3d12more_placed.c" "$src/d3d12more_pool.c" "$src/d3d12more_bufva.c" "$src/d3d12more_route.c" "$src/d3d12more_churn.c" "$src/d3d12more_pipechurn.c" "$src/d3d12more_present.c" "$src/d3d12more_zero.c" "$src/d3d12more_tess.c" "$src/d3d12more_fence.c" \
+		-o "$out/obj/d3d12more$suffix.exe" -ldxgi -ld3d12 -ldxguid
+done
 "$cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d9tri.c" -o "$out/obj/d3d9tri.exe" \
 	-ld3d9 -lgdi32 -luser32
 "$x64_cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d9tri.c" -o "$out/obj/d3d9tri-x64.exe" \
 	-ld3d9 -lgdi32 -luser32
 if [ "$wow64" = 1 ]; then
-	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d11tri.c" -o "$out/obj/d3d11tri-x86.exe" \
+	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d11tri.c" "$src/d3d11occl.c" -o "$out/obj/d3d11tri-x86.exe" \
 		-ldxgi -ld3d11 -ldxguid
 	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d12tri.c" -o "$out/obj/d3d12tri-x86.exe" \
 		-ldxgi -ld3d12 -ldxguid -luser32
+	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12caps.c" -o "$out/obj/d3d12caps-x86.exe" \
+		-ldxgi -ld3d12 -ldxguid
+	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$src" "$src/d3d12sm6.c" "$src/d3d12sm6_66.c" \
+		-o "$out/obj/d3d12sm6-x86.exe" -ldxgi -ld3d12 -ldxguid
+	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$src" -I"$out/gen" "$src/d3d12more.c" "$src/d3d12more_sync.c" \
+		"$src/d3d12more_occlusion.c" "$src/d3d12more_layered.c" "$src/d3d12more_draws.c" "$src/d3d12more_textures.c" "$src/d3d12more_placed.c" "$src/d3d12more_pool.c" "$src/d3d12more_bufva.c" "$src/d3d12more_route.c" "$src/d3d12more_churn.c" "$src/d3d12more_pipechurn.c" "$src/d3d12more_present.c" "$src/d3d12more_zero.c" "$src/d3d12more_tess.c" "$src/d3d12more_fence.c" -o "$out/obj/d3d12more-x86.exe" -ldxgi -ld3d12 -ldxguid
 	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d9tri.c" -o "$out/obj/d3d9tri-x86.exe" \
 		-ld3d9 -lgdi32 -luser32
 fi
@@ -499,12 +559,15 @@ fi
 
 cp "$d3d11_dll" "$d3d12_dll" "$dxgi_dll" "$out/obj/winemetal.dll" \
 	"$out/obj/d3d11tri.exe" "$out/obj/d3d11tri-x64.exe" "$out/obj/d3d12tri.exe" "$out/obj/d3d12tri-x64.exe" \
+	"$out/obj/d3d12caps.exe" "$out/obj/d3d12caps-x64.exe" "$out/obj/d3d12cs.exe" "$out/obj/d3d12sm6.exe" "$out/obj/d3d12sm6-x64.exe" \
+	"$out/obj/d3d12more.exe" "$out/obj/d3d12more-x64.exe" \
 	"$out/obj/d3d9tri.exe" "$out/obj/d3d9tri-x64.exe" \
 	"$out/obj/spin.exe" "$out/obj/memgrow.exe" "$out/obj/videoprobe.exe" "$out/obj/outprobe.exe" "$out/obj/kmtprobe.exe" \
 	"$out/stick/"
 if [ "$wow64" = 1 ]; then
 	cp "$winemetal32_dll" "$dxgi32_dll" "$d3d11_32_dll" "$d3d12_32_dll" \
-		"$out/obj/d3d11tri-x86.exe" "$out/obj/d3d12tri-x86.exe" "$out/obj/d3d9tri-x86.exe" "$out/stick/"
+		"$out/obj/d3d11tri-x86.exe" "$out/obj/d3d12tri-x86.exe" "$out/obj/d3d9tri-x86.exe" \
+		"$out/obj/d3d12caps-x86.exe" "$out/obj/d3d12sm6-x86.exe" "$out/obj/d3d12more-x86.exe" "$out/stick/"
 fi
 # The lab's run step for the stick, where the tree has one.
 if [ -f "$src/dxmttri.cmd" ]; then cp "$src/dxmttri.cmd" "$out/stick/"; fi

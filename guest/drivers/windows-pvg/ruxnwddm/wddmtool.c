@@ -629,6 +629,77 @@ static int klog(const WCHAR *path, BOOL follow)
 	return 0;
 }
 
+static int rings(void)
+{
+	static struct ruxnwddm_escape_child_rings in;
+	unsigned int i, j, w;
+
+	zero(&in, sizeof(in));
+	header(&in.header, RUXNWDDM_ESCAPE_CHILD_RINGS);
+	if (escape(&in, sizeof(in)) != 0)
+		return 1;
+	put_str("ring0 written ");
+	put_hex(in.ring0_written, 8);
+	put_str(" waited ");
+	put_hex(in.ring0_waited, 8);
+	put_str(" last ");
+	put_dec(in.ring0_last_stamp);
+	put_str(" irq ");
+	put_dec(in.ring0_irq_stamp);
+	put_str(" cell ");
+	put_dec(in.ring0_cell);
+	put_str("\r\n");
+	put_line("child_rings", in.count);
+	for (i = 0; i < in.count; i++) {
+		const struct ruxnwddm_escape_child_ring *r = &in.rings[i];
+
+		put_str("ring ");
+		put_dec(r->id);
+		put_str(" written ");
+		put_hex(r->written, 8);
+		put_str(" desc ");
+		put_hex(r->desc[0], 8);
+		put_char(' ');
+		put_hex(r->desc[1], 8);
+		put_char(' ');
+		put_hex(r->desc[2], 8);
+		put_char(' ');
+		put_hex(r->desc[3], 8);
+		put_char(' ');
+		put_hex(r->desc[4], 8);
+		put_str(" cell ");
+		put_dec(r->cell_stamp);
+		put_str(" last ");
+		put_dec(r->last_stamp);
+		put_str(" done ");
+		put_dec(r->completed_stamp);
+		put_str(" irq ");
+		put_dec(r->irq_stamp);
+		put_str(" resumed_at ");
+		put_hex(r->resumed_at, 8);
+		put_str(" refusals ");
+		put_dec(r->refusal_count);
+		put_str("\r\n");
+		for (j = 0; j < r->job_count; j++) {
+			const struct ruxnwddm_escape_child_job *jb = &r->jobs[j];
+
+			put_str("  job stamp ");
+			put_dec(jb->stamp);
+			put_str(" start ");
+			put_hex(jb->start, 8);
+			put_str(" len ");
+			put_dec(jb->length);
+			put_str(" words");
+			for (w = 0; w < 6; w++) {
+				put_char(' ');
+				put_hex(jb->words[w], 8);
+			}
+			put_str("\r\n");
+		}
+	}
+	return 0;
+}
+
 static int run(void)
 {
 	WCHAR *words[3];
@@ -643,6 +714,8 @@ static int run(void)
 		return ring(count);
 	if (n == 1 && same(words[0], L"pvg"))
 		return pvg();
+	if (n == 1 && same(words[0], L"rings"))
+		return rings();
 	if (n == 1 && same(words[0], L"allocs"))
 		return allocs();
 	if (n == 2 && same(words[0], L"klog"))
@@ -814,7 +887,7 @@ static int run(void)
 			}
 		}
 	}
-	put_str("usage: wddmtool adapters | info | ring N | pvg | allocs | klog FILE | klogfollow FILE | kosm [test]\r\n");
+	put_str("usage: wddmtool adapters | info | ring N | pvg | rings | allocs | klog FILE | klogfollow FILE | kosm [test]\r\n");
 	return 2;
 }
 

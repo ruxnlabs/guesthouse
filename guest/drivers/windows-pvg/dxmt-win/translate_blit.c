@@ -238,7 +238,10 @@ void pvgx_compute_commands(struct pvgx_encoder *encoder, const struct wmtcmd_bas
 {
 	struct pvgx_info info;
 
-	for (; cmd && !encoder->failed; cmd = NEXT(cmd)) {
+	for (; cmd && cmd != encoder->stop_at && !encoder->failed; cmd = NEXT(cmd)) {
+		if (encoder->state_only && (cmd->type == WMTComputeCommandDispatch || cmd->type == WMTComputeCommandDispatchIndirect ||
+					    cmd->type == WMTComputeCommandDispatchThreads))
+			continue;
 		switch (cmd->type) {
 		case WMTComputeCommandNop:
 			break;
@@ -248,6 +251,11 @@ void pvgx_compute_commands(struct pvgx_encoder *encoder, const struct wmtcmd_bas
 			if (!pvgx_look(encoder, c->pso, PVGX_COMPUTE_PIPELINE, &info))
 				break;
 			pvg_wire_set_compute_pipeline(encoder->wire, info.number);
+			encoder->compute_pipeline = info.number;
+			encoder->persistent_compute = info.persistent_compute;
+			if (encoder->compute_pipeline_count < 8)
+				encoder->compute_pipelines[encoder->compute_pipeline_count] = info.number;
+			encoder->compute_pipeline_count++;
 			encoder->group_threads[0] = c->threadgroup_size.width;
 			encoder->group_threads[1] = c->threadgroup_size.height;
 			encoder->group_threads[2] = c->threadgroup_size.depth;
@@ -307,26 +315,40 @@ void pvgx_compute_commands(struct pvgx_encoder *encoder, const struct wmtcmd_bas
 			}
 			if (!encoder->lookup(encoder->context, c->resource, &info) ||
 			    (info.kind != PVGX_BUFFER && info.kind != PVGX_TEXTURE)) {
-				pvgx_fail(encoder, "use of a resource not ours", 0);
+				if (c->reserved[0] != 0x5245u)
+					pvgx_fail(encoder, "use of a resource not ours", 0);
 				break;
 			}
 			pvgx_use(encoder->resources, pvgx_listed(&info),
 				 (c->usage & WMTResourceUsageWrite) ? PVGX_RESOURCE_WRITTEN : 0);
+			if (info.stencil)
+				pvgx_use(encoder->resources, info.stencil,
+					 (c->usage & WMTResourceUsageWrite) ? PVGX_RESOURCE_WRITTEN : 0);
 			pvg_wire_compute_use_resource(encoder->wire, info.number, c->usage);
-			if (info.view)
+			if (info.view && info.view != info.number)
 				pvg_wire_compute_use_resource(encoder->wire, info.view, c->usage);
-			if (info.listed)
+			if (info.listed && info.listed != info.number && info.listed != info.view)
 				pvg_wire_compute_use_resource(encoder->wire, info.listed, c->usage);
+			if (info.stencil && info.stencil != info.number &&
+			    info.stencil != info.view && info.stencil != info.listed)
+				pvg_wire_compute_use_resource(encoder->wire, info.stencil, c->usage);
 			encoder->commands++;
 			break;
 		}
 		case WMTComputeCommandDispatch: {
 			const struct wmtcmd_compute_dispatch *c = (const void *)cmd;
-			const uint64_t groups[3] = { c->size.width, c->size.height, c->size.depth };
+			uint64_t groups[3] = { c->size.width, c->size.height, c->size.depth };
 
 			if (!encoder->group_threads[0]) {
 				pvgx_fail(encoder, "a dispatch with no pipeline set", 0);
 				break;
+			}
+			if (encoder->persistent_compute && encoder->persistent_max_groups &&
+			    groups[1] == 1 && groups[2] == 1 && groups[0] > encoder->persistent_max_groups) {
+				groups[0] = encoder->persistent_max_groups;
+				if (encoder->note)
+					encoder->note(encoder->context,
+						      "clamped a persistent compute dispatch to fit host GPU resident groups (RUXN_PERSISTENT_GROUPS)");
 			}
 			pvg_wire_dispatch(encoder->wire, groups, encoder->group_threads);
 			encoder->commands++;

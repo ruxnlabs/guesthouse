@@ -7,6 +7,30 @@
 
 #define GPU_VA_BITS 48
 
+// Feature level 12_0: resource binding tier 2, tiled resources tier 2 (a
+// stand-in over fully committed memory, umd12_tiled.c) and typed UAV loads
+// of the additional formats (Metal's read-write texture tier 2 is exactly
+// that set). It inherits 11_1's output-merger logic ops, which Metal does
+// not have; OutputMergerLogicOp stays FALSE and is reported as such.
+#define FEATURE_LEVEL		D3D12DDI_3DPIPELINELEVEL_12_0
+#define SIMD_WIDTH		32	// Host GPU SIMD group
+
+// Shader models, lowest first: DXBC up to 5.1, DXIL through airconv's DXIL
+// front end, 6.6's resource handles and heap indexing by airconv-sm66.diff.
+// A runtime that agreed on DDI 0022 knows nothing past 6.0 and ignores the
+// rest. Not every operation of 6.1 to 6.6 converts yet (64-bit atomics among
+// them): such a shader fails its pipeline's creation with a logged error.
+static const D3D12DDI_SHADER_MODEL shader_models[] = {
+	D3D12DDI_SHADER_MODEL_5_1_RELEASE_0011,
+	D3D12DDI_SHADER_MODEL_6_0_RELEASE_0011,
+	D3D12DDI_SHADER_MODEL_6_1_RELEASE_0033,
+	D3D12DDI_SHADER_MODEL_6_2_RELEASE_0042,
+	D3D12DDI_SHADER_MODEL_6_3_RELEASE_0054,
+	D3D12DDI_SHADER_MODEL_6_4_RELEASE_0062,
+	D3D12DDI_SHADER_MODEL_6_5_RELEASE_0071,
+	D3D12DDI_SHADER_MODEL_6_6_RELEASE_0082,
+};
+
 static HRESULT APIENTRY close_adapter12(D3D12DDI_HADAPTER h)
 {
 	UMD12_ADAPTER *a = h.pDrvPrivate;
@@ -16,7 +40,10 @@ static HRESULT APIENTRY close_adapter12(D3D12DDI_HADAPTER h)
 	return S_OK;
 }
 
+// Newest first. 0082 is the first with shader model 6.6; 0022 stays for a
+// runtime that does not know 0082.
 static UINT64 offered_versions12[] = {
+	D3D12DDI_SUPPORTED_0082,
 	D3D12DDI_SUPPORTED_0022,
 };
 
@@ -29,41 +56,78 @@ static HRESULT APIENTRY get_supported_versions12(D3D12DDI_HADAPTER adapter, UINT
 	UNREFERENCED_PARAMETER(adapter);
 	umd_log("umd12 GetSupportedVersions entries", entries ? *entries : 0);
 	if (!entries)
-		return E_INVALIDARG;
+		return umd12_ret("GetSupportedVersions", E_INVALIDARG);
 	if (!versions) {
 		*entries = count;
 		return S_OK;
 	}
-	for (i = 0; i < count && i < *entries; i++)
+	for (i = 0; i < count && i < *entries; i++) {
 		versions[i] = offered_versions12[i];
+		umd_logf("umd12 DDI version offered %X", (ULONG64)versions[i]);
+	}
 	*entries = i;
-	umd_log("umd12 GetSupportedVersions gave", i);
 	return S_OK;
 }
 
-static HRESULT APIENTRY get_caps12(D3D12DDI_HADAPTER adapter, const D3D12DDIARG_GETCAPS *args)
+
+// 64-bit atomics on typed resources and groupshared memory are reported
+// unless RUXN_ATOMIC64=0 is in the process's environment. Unreal Engine 5
+// turns Nanite on when a driver reports them, and Nanite here draws its
+// meshes torn into loose triangles and keeps the GPU's tiler at 100 % (Black
+// Myth Wukong, 2026-12-02: 0 to 1 frames a second with it, about 10 and a
+// right picture with r.Nanite=0 in the game's Engine.ini). Not reporting them
+// is no cure: that game ends at its start without them (0.3.173.0).
+// Wave operations are reported unless RUXN_WAVEOPS=0: a switch to find out
+// whether an engine's faults are in their conversion (Unreal 5 picks shader
+// variants without them when a driver does not report them).
+static BOOL wave_ops_reported(void)
 {
-	UNREFERENCED_PARAMETER(adapter);
-	if (!args)
-		return E_INVALIDARG;
-	umd_log("umd12 GetCaps type and size", (ULONG64)args->DataSize << 32 | (ULONG)args->Type);
+	static int on = -1;
+
+	if (on < 0) {
+		char value[4];
+
+		on = !(GetEnvironmentVariableA("RUXN_WAVEOPS", value, sizeof(value)) == 1 && value[0] == '0');
+	}
+	return on;
+}
+
+static BOOL atomic64_reported(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		char value[4];
+
+		on = !(GetEnvironmentVariableA("RUXN_ATOMIC64", value, sizeof(value)) == 1 && value[0] == '0');
+	}
+	return on;
+}
+
+static HRESULT answer_caps12(const D3D12DDIARG_GETCAPS *args)
+{
 	if (!args->pData || !args->DataSize)
 		return S_OK;
 
 	// D3D12DDICAPS_TYPE_0011_SHADER_MODELS passes input pointers inside pData.
 	if (args->Type == D3D12DDICAPS_TYPE_0011_SHADER_MODELS) {
 		D3D12DDI_D3D12_SHADER_MODELS_DATA_0011 *sm = args->pData;
+		UINT i, n = ARRAYSIZE(shader_models);
 
 		if (args->DataSize < sizeof(*sm) || !sm->pNumShaderModelsSupported)
 			return E_INVALIDARG;
 		if (!sm->pShaderModelsSupported) {
-			*sm->pNumShaderModelsSupported = 1;
+			*sm->pNumShaderModelsSupported = n;
+			umd_logf("umd12 GetCaps SHADER_MODELS count asked, gave %u", (ULONG64)n);
 			return S_OK;
 		}
-		if (*sm->pNumShaderModelsSupported > 0) {
-			sm->pShaderModelsSupported[0] = D3D12DDI_SHADER_MODEL_5_1_RELEASE_0011;
-			*sm->pNumShaderModelsSupported = 1;
+		if (n > *sm->pNumShaderModelsSupported)
+			n = *sm->pNumShaderModelsSupported;
+		for (i = 0; i < n; i++) {
+			sm->pShaderModelsSupported[i] = shader_models[i];
+			umd_logf("umd12 GetCaps SHADER_MODELS gave %x", (ULONG64)shader_models[i]);
 		}
+		*sm->pNumShaderModelsSupported = n;
 		return S_OK;
 	}
 
@@ -73,7 +137,13 @@ static HRESULT APIENTRY get_caps12(D3D12DDI_HADAPTER adapter, const D3D12DDIARG_
 
 		if (args->DataSize < sizeof(*p))
 			return E_INVALIDARG;
-		p->MaximumDriverSupportedFeatureLevel = D3D12DDI_3DPIPELINELEVEL_11_0;
+		p->MaximumDriverSupportedFeatureLevel = FEATURE_LEVEL;
+		if (p->HighestRuntimeSupportedFeatureLevel &&
+		    p->HighestRuntimeSupportedFeatureLevel < FEATURE_LEVEL)
+			p->MaximumDriverSupportedFeatureLevel = p->HighestRuntimeSupportedFeatureLevel;
+		umd_logf("umd12 feature level: runtime's highest %u, ours %u",
+			 (ULONG64)p->HighestRuntimeSupportedFeatureLevel,
+			 (ULONG64)p->MaximumDriverSupportedFeatureLevel);
 		return S_OK;
 	}
 
@@ -116,26 +186,37 @@ static HRESULT APIENTRY get_caps12(D3D12DDI_HADAPTER adapter, const D3D12DDIARG_
 		break;
 	}
 	case D3D12DDICAPS_TYPE_SHADER: {
+		if (args->DataSize >= sizeof(D3D12DDI_SHADER_CAPS_0082)) {
+			D3D12DDI_SHADER_CAPS_0082 *c = args->pData;
+
+			// 16-bit types convert (the corpus). 64-bit atomics: airconv's
+			// native min/max, split halves and lock table, measured in the
+			// guest (d3d12sm6 test 6, the host device takes the atomic
+			// texture usage on the RG32Uint backing of R64 UAVs).
+			c->Native16BitOps = TRUE;
+			c->AtomicInt64OnTypedResource = atomic64_reported();
+			c->AtomicInt64OnGroupShared = atomic64_reported();
+		}
 		if (args->DataSize >= sizeof(D3D12DDI_SHADER_CAPS_0015)) {
 			D3D12DDI_SHADER_CAPS_0015 *c = args->pData;
 
 			c->MinPrecision = D3D12DDI_SHADER_MIN_PRECISION_16_BIT;
 			c->DoubleOps = FALSE;
 			c->ShaderSpecifiedStencilRef = TRUE;
-			c->TypedUAVLoadAdditionalFormats = FALSE;
+			c->TypedUAVLoadAdditionalFormats = TRUE;
 			c->ROVs = TRUE;
-			c->WaveOps = FALSE;
-			c->WaveLaneCountMin = 32;
-			c->WaveLaneCountMax = 32;
-			c->TotalLaneCount = 32;
-			c->Int64Ops = FALSE;
+			c->WaveOps = wave_ops_reported();
+			c->WaveLaneCountMin = SIMD_WIDTH;
+			c->WaveLaneCountMax = SIMD_WIDTH;
+			c->TotalLaneCount = SIMD_WIDTH;
+			c->Int64Ops = TRUE;	// 64-bit integers, as 64-bit atomics need
 		} else if (args->DataSize >= sizeof(D3D12DDI_SHADER_CAPS_0003)) {
 			D3D12DDI_SHADER_CAPS_0003 *c = args->pData;
 
 			c->MinPrecision = D3D12DDI_SHADER_MIN_PRECISION_16_BIT;
 			c->Doubles = FALSE;
 			c->ShaderSpecifiedStencilRef = TRUE;
-			c->TypedUAVLoadAdditionalFormats = FALSE;
+			c->TypedUAVLoadAdditionalFormats = TRUE;
 			c->ROVs = TRUE;
 		}
 		break;
@@ -147,19 +228,29 @@ static HRESULT APIENTRY get_caps12(D3D12DDI_HADAPTER adapter, const D3D12DDIARG_
 		if (args->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0003)) {
 			D3D12DDI_D3D12_OPTIONS_DATA_0003 *c = args->pData;
 
-			c->ResourceBindingTier = D3D12DDI_RESOURCE_BINDING_TIER_2;
+			// Tier 3: whole heaps bindable and directly indexed (SM 6.6),
+			// the heap's base in the root arguments (dxmt-faa73e4.diff).
+			c->ResourceBindingTier = D3D12DDI_RESOURCE_BINDING_TIER_3;
 			c->ConservativeRasterizationTier = D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
-			c->TiledResourcesTier = D3D12DDI_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+			c->TiledResourcesTier = D3D12DDI_TILED_RESOURCES_TIER_2;
 			c->CrossNodeSharingTier = D3D12DDI_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
 			c->VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = TRUE;
 			c->OutputMergerLogicOp = FALSE;
 			c->ResourceHeapTier = D3D12DDI_RESOURCE_HEAP_TIER_2;
 		}
+		// WriteBufferImmediate, on every queue (DDI 0032 and later).
+		if (args->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0032)) {
+			D3D12DDI_D3D12_OPTIONS_DATA_0032 *c = args->pData;
+
+			c->WriteBufferImmediateQueueFlags = D3D12DDI_COMMAND_QUEUE_FLAG_3D |
+							    D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE |
+							    D3D12DDI_COMMAND_QUEUE_FLAG_COPY;
+		}
 		break;
 	}
 	case D3D12DDICAPS_TYPE_3DPIPELINESUPPORT: {
 		if (args->DataSize >= sizeof(D3D12DDI_3DPIPELINELEVEL))
-			*(D3D12DDI_3DPIPELINELEVEL *)args->pData = D3D12DDI_3DPIPELINELEVEL_11_0;
+			*(D3D12DDI_3DPIPELINELEVEL *)args->pData = FEATURE_LEVEL;
 		break;
 	}
 	case D3D12DDICAPS_TYPE_GPUVA_CAPS: {
@@ -171,13 +262,32 @@ static HRESULT APIENTRY get_caps12(D3D12DDI_HADAPTER adapter, const D3D12DDIARG_
 		break;
 	}
 	case D3D12DDICAPS_TYPE_0022_CPU_PAGE_TABLE_FALSE_POSITIVES:
-		// FALSE (zeroed).
+	// Asked under DDI 0082; zero says "none" or "not supported" for each.
+	case D3D12DDICAPS_TYPE_0023_UMD_BASED_COMMAND_QUEUE_PRIORITY:
+	case D3D12DDICAPS_TYPE_0030_PROTECTED_RESOURCE_SESSION_SUPPORT:
+	case D3D12DDICAPS_TYPE_0033_ADAPTER_COMPUTE_ONLY:
+	case D3D12DDICAPS_TYPE_0050_HARDWARE_SCHEDULING_CAPS:
+	case D3D12DDICAPS_TYPE_EXECUTECOMMANDLISTS_PARALLELISM:
+	case D3D12DDICAPS_TYPE_SAMPLER_FEEDBACK_0073:
+	case D3D12DDICAPS_TYPE_0073_SUPPORT_BATCHED_MARKERS:
+	case D3D12DDICAPS_TYPE_0074_PROTECTED_RESOURCE_SESSION_TYPE_COUNT:
 		break;
 	default:
-		umd_log("umd12 GetCaps unhandled type", (ULONG64)args->Type);
 		return DXGI_ERROR_UNSUPPORTED;
 	}
 	return S_OK;
+}
+
+static HRESULT APIENTRY get_caps12(D3D12DDI_HADAPTER adapter, const D3D12DDIARG_GETCAPS *args)
+{
+	HRESULT hr;
+
+	UNREFERENCED_PARAMETER(adapter);
+	if (!args)
+		return umd12_ret("GetCaps", E_INVALIDARG);
+	hr = answer_caps12(args);
+	umd12_log_caps(args, hr);
+	return hr;
 }
 
 static HRESULT APIENTRY get_optional_ddi_tables12(D3D12DDI_HADAPTER adapter, UINT32 *entries,
@@ -187,7 +297,7 @@ static HRESULT APIENTRY get_optional_ddi_tables12(D3D12DDI_HADAPTER adapter, UIN
 	UNREFERENCED_PARAMETER(requests);
 	umd_log("umd12 GetOptionalDDITables entries", entries ? *entries : 0);
 	if (!entries)
-		return E_INVALIDARG;
+		return umd12_ret("GetOptionalDDITables", E_INVALIDARG);
 	*entries = 0;
 	return S_OK;
 }
@@ -220,8 +330,8 @@ static HRESULT APIENTRY enable_ext_feature12(D3D12DDI_HDEVICE h, D3D12DDI_FEATUR
 					       UINT32 version)
 {
 	UNREFERENCED_PARAMETER(h);
-	UNREFERENCED_PARAMETER(feature);
-	UNREFERENCED_PARAMETER(version);
+	umd_logf("umd12 EnableExtendedFeature %u version %u refused", (ULONG64)feature,
+		 (ULONG64)version);
 	return DXGI_ERROR_UNSUPPORTED;
 }
 
@@ -241,22 +351,30 @@ static HRESULT APIENTRY fill_ddi_table12(D3D12DDI_HADAPTER adapter, D3D12DDI_TAB
 {
 	UMD12_ADAPTER *a = adapter.pDrvPrivate;
 
-	umd_log("umd12 FillDDITable type/version/size",
-		((ULONG64)type << 48) | ((ULONG64)(version & 0xffffu) << 32) | (ULONG)size);
+	umd_logf("umd12 FillDDITable type %u version %x bytes %u", (ULONG64)type, (ULONG64)version,
+		 (ULONG64)size);
 	if (!table || !size)
 		return S_OK;
 
 	switch (type) {
+	// The version agreed is told by the table's size: 0022 or 0082's.
 	case D3D12DDI_TABLE_TYPE_DEVICE_CORE:
-		umd_fill_stubs(table, size, 0);
-		if (size >= sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0022))
+		umd12_fill_stubs(table, size, UMD12_STUBS_CORE);
+		if (size >= sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0080)) {
+			umd12_fill_device_core_0080(table);
+			umd_logf("umd12 device table: 0080 layout (DDI 0082)");
+		} else if (size >= sizeof(D3D12DDI_DEVICE_FUNCS_CORE_0022)) {
 			umd12_fill_device_core((D3D12DDI_DEVICE_FUNCS_CORE_0022 *)table);
-		else
+			umd_logf("umd12 device table: 0022 layout");
+		} else {
 			umd_log("umd12 FillDDITable CORE size smaller than 0022", (ULONG64)size);
+		}
 		return S_OK;
 	case D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D:
-		umd_fill_stubs(table, size, 128);
-		if (size >= sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022))
+		umd12_fill_stubs(table, size, UMD12_STUBS_CL3D);
+		if (size >= sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074))
+			umd12_fill_cmdlist_3d_0074(table);
+		else if (size >= sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022))
 			umd12_fill_cmdlist_3d((D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *)table);
 		else
 			umd_log("umd12 FillDDITable CL3D size smaller than 0022", (ULONG64)size);
@@ -266,7 +384,7 @@ static HRESULT APIENTRY fill_ddi_table12(D3D12DDI_HADAPTER adapter, D3D12DDI_TAB
 			((ULONG64)version << 48) | ((ULONG_PTR)rt_table.handle & 0xffffffffffffULL));
 		return S_OK;
 	case D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D:
-		umd_fill_stubs(table, size, 200);
+		umd12_fill_stubs(table, size, UMD12_STUBS_QUEUE);
 		if (size >= sizeof(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001))
 			umd12_fill_cmdqueue_core((D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *)table);
 		return S_OK;
@@ -289,8 +407,8 @@ static HRESULT APIENTRY fill_ddi_table12(D3D12DDI_HADAPTER adapter, D3D12DDI_TAB
 		return S_OK;
 	}
 	default:
-		umd_log("umd12 FillDDITable unhandled type", (ULONG64)type);
-		return E_NOTIMPL;
+		umd_logf("umd12 FillDDITable unhandled type %u", (ULONG64)type);
+		return umd12_ret("FillDDITable", E_NOTIMPL);
 	}
 }
 
@@ -299,11 +417,11 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter12(D3D12DDIARG_OPENADAPTER *ar
 	UMD12_ADAPTER *a;
 
 	if (!args || !args->pAdapterFuncs)
-		return E_INVALIDARG;
-	umd_log("umd12 OpenAdapter12", 1);
+		return umd12_ret("OpenAdapter12", E_INVALIDARG);
+	umd_logf("umd12 OpenAdapter12, ruxnumd %s", UMD_S(RUXNUMD_VERSION));
 	a = umd_alloc(sizeof(*a));
 	if (!a)
-		return E_OUTOFMEMORY;
+		return umd12_ret("OpenAdapter12", E_OUTOFMEMORY);
 	a->runtime = args->hRTAdapter;
 	if (args->pAdapterCallbacks)
 		a->callbacks = *args->pAdapterCallbacks;

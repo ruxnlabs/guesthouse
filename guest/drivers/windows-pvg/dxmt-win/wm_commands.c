@@ -72,7 +72,10 @@ static bool lookup(void *context, obj_handle_t handle, struct pvgx_info *info)
 	// (run rn54: a dynamic vertex buffer given back while a draw still
 	// named it served the next one, and the draw read the next one's
 	// vertices).
-	if (context && (o->kind == K_BUFFER || o->kind == K_TEXTURE))
+	// A pipeline no command buffer has used yet is held too: when this one
+	// completes, its functions may go (wm_fndelete.c).
+	if (context && (o->kind == K_BUFFER || o->kind == K_TEXTURE ||
+			((o->kind == K_RENDER_PIPELINE || o->kind == K_COMPUTE_PIPELINE) && !o->u.pipeline.used)))
 		wm_hold(context, handle);
 	switch (o->kind) {
 	case K_BUFFER:
@@ -95,13 +98,22 @@ static bool lookup(void *context, obj_handle_t handle, struct pvgx_info *info)
 		info->stencil = o->u.texture.stencil_number;
 		return true;
 	case K_RENDER_PIPELINE:
+	case K_COMPUTE_PIPELINE:
+		// Put on the device now if it waited for its first use (wm_lazy.c).
+		if (!wm_lazy_make(handle)) {
+			info->kind = PVGX_UNMADE;
+			return true;
+		}
+		o = &objects[handle];
+		if (o->kind == K_COMPUTE_PIPELINE) {
+			info->kind = PVGX_COMPUTE_PIPELINE;
+			info->number = o->u.pipeline.number;
+			info->persistent_compute = o->u.pipeline.persistent_compute;
+			return true;
+		}
 		info->kind = PVGX_RENDER_PIPELINE;
 		info->number = o->u.pipeline.number;
 		info->blending = o->u.pipeline.blending;
-		return true;
-	case K_COMPUTE_PIPELINE:
-		info->kind = PVGX_COMPUTE_PIPELINE;
-		info->number = o->u.pipeline.number;
 		return true;
 	case K_DEPTH_STENCIL:
 		info->kind = PVGX_DEPTH_STENCIL;
@@ -111,9 +123,17 @@ static bool lookup(void *context, obj_handle_t handle, struct pvgx_info *info)
 		info->kind = PVGX_SAMPLER;
 		info->number = o->u.state.number;
 		return true;
-	case K_PLACEHOLDER:
+	case K_PLACEHOLDER: {
+		char line[160];
+
+		// A pipeline of a DXMT helper function we do not carry: its
+		// name, once, in the driver's log too (r132's "(7)").
 		pvg_log("FAILED: placeholder pipeline '%s' used", o->u.placeholder_name);
+		snprintf(line, sizeof(line), "a placeholder pipeline used (DXMT helper '%s', not carried)",
+			 o->u.placeholder_name);
+		note_once(line);
 		info->kind = PVGX_PLACEHOLDER;
+	}
 		return true;
 	default:
 		info->kind = PVGX_OTHER;
@@ -121,10 +141,29 @@ static bool lookup(void *context, obj_handle_t handle, struct pvgx_info *info)
 	}
 }
 
+// Where in its command buffer an encoder is, for the frame trace's lines.
+static void trace_place(struct command_buffer *cb)
+{
+	struct object *o;
+	char where[160];
+
+	if (!wm_tracing() || !cb)
+		return;
+	o = cb->open_encoder ? get(cb->open_encoder, K_ENCODER) : NULL;
+	if (o)
+		snprintf(where, sizeof(where), "%s encoder, segment %u of its command buffer, after %u commands written",
+			 o->u.encoder->kind == E_RENDER ? "render" : o->u.encoder->kind == E_BLIT ? "blit" : "compute",
+			 cb->segments + 1, o->u.encoder->x.commands);
+	else
+		snprintf(where, sizeof(where), "command buffer with %u segments, no encoder open", cb->segments);
+	wm_trace_place(where);
+}
+
 static void note(void *context, const char *what)
 {
-	(void)context;
+	trace_place(context);
 	note_once(what);
+	wm_trace_place(NULL);
 }
 
 
@@ -156,7 +195,7 @@ static bool ensure_retire_thread(void);
 
 static void clear_fresh_buffers(const struct command_buffer *cb)
 {
-	unsigned i, j;
+	unsigned i;
 
 	if (fresh_buffer_count == 0)
 		return;
@@ -164,13 +203,9 @@ static void clear_fresh_buffers(const struct command_buffer *cb)
 	for (i = 1; i < object_count && fresh_buffer_count > 0; i++) {
 		if (objects[i].kind != K_BUFFER || !objects[i].u.buffer.fresh)
 			continue;
-		for (j = 0; j < cb->resources.count; j++) {
-			if (cb->resources.ids[j] == objects[i].u.buffer.number) {
-				if (InterlockedExchange(&objects[i].u.buffer.fresh, 0) == 1)
-					InterlockedDecrement(&fresh_buffer_count);
-				break;
-			}
-		}
+		if (pvgx_find(&cb->resources, objects[i].u.buffer.number) != PVGX_NOT_LISTED &&
+		    InterlockedExchange(&objects[i].u.buffer.fresh, 0) == 1)
+			InterlockedDecrement(&fresh_buffer_count);
 	}
 }
 
@@ -218,12 +253,13 @@ static void flush_pending(struct command_buffer *cb)
 			if (next_mem.chunk) {
 				uint64_t stamp = 0;
 
-				while (in_flight_count == MOST_IN_FLIGHT)
+				while (in_flight_count == MOST_IN_FLIGHT || (in_flight_count && wm_passprof_alone()))
 					SleepConditionVariableCS(&retire_cv, &lock, INFINITE);
 				if (exec_cb(cb, true, &stamp)) {
 					unsigned tail = (in_flight_head + in_flight_count) % MOST_IN_FLIGHT;
 
 					last_submitted_stamp = stamp;
+					wm_residency_submitted(stamp);
 					in_flight[tail].cb = NULL;
 					in_flight[tail].handle = 0;
 					in_flight[tail].stamp = stamp;
@@ -249,6 +285,8 @@ static void flush_pending(struct command_buffer *cb)
 	}
 reset_wire:
 	memset(&cb->resources, 0, sizeof(cb->resources));
+	memset(&cb->names, 0, sizeof(cb->names));
+	cb->needs_global_residency = false;
 	pvg_wire_init(&cb->wire, address(&cb->memory), COMMAND_BYTES);
 	cb->inline_low = COMMAND_BYTES;
 }
@@ -272,6 +310,8 @@ static bool close_segment(struct command_buffer *cb, struct encoder *e)
 		cb->failed = true;
 		return false;
 	}
+	cb->last_pipeline = wm_passprof_pass(e);
+	cb->last_kind = e->kind;
 	cb->segment_offset[cb->segments] = cb->memory.offset + e->segment;
 	cb->segment_size[cb->segments] = size;
 	cb->segments++;
@@ -283,17 +323,17 @@ static void init_encoder_segment(struct command_buffer *cb, struct encoder *e, e
 {
 	e->before = cb->wire;
 	e->segment = cb->wire.used;
+	e->residency_done = false;
 	pvgx_encoder_init(&e->x, &cb->wire, lookup, note, cb, &cb->resources);
 	e->x.inline_bytes = inline_bytes;
-	if (kind == E_RENDER) {
+	e->x.no_attachment_target = wm_no_attachment_target;
+	e->x.persistent_max_groups = wm_persistent_max_groups();
+	if (kind == E_RENDER)
 		pvgx_begin_render(&e->x, pass);
-		wm_residency_encode_render(cb, &e->x);
-	} else if (kind == E_BLIT) {
+	else if (kind == E_BLIT)
 		pvg_wire_begin_blit(&cb->wire);
-	} else {
+	else
 		pvg_wire_begin_compute(&cb->wire);
-		wm_residency_encode_compute(cb, &e->x);
-	}
 }
 
 static obj_handle_t begin_encoder(obj_handle_t command_buffer, enum encoder_kind kind,
@@ -320,7 +360,7 @@ static obj_handle_t begin_encoder(obj_handle_t command_buffer, enum encoder_kind
 	// A submit takes 16 command buffers at most, and so many resources:
 	// what the command buffer holds so far goes to the device now, and the
 	// rest follows at commit. Each submit is waited for, so the order holds.
-	if (cb->segments == MOST_SEGMENTS || cb->resources.count > PVGX_MOST_RESOURCES / 2)
+	if (wm_submit_is_full(cb, kind))
 		flush_pending(cb);
 	e->command_buffer = command_buffer;
 	e->kind = kind;
@@ -379,8 +419,12 @@ void MTLRenderCommandEncoder_encodeCommands(obj_handle_t encoder, const struct w
 	}
 	EnterCriticalSection(&lock);
 	e = encoder_of(encoder);
-	if (e && e->kind == E_RENDER)
+	if (e && e->kind == E_RENDER) {
+		struct command_buffer *cb = objects[e->command_buffer].u.command_buffer;
+
+		wm_residency_encode_pass(cb, e, cmd_head);
 		pvgx_render_commands(&e->x, cmd_head);
+	}
 	LeaveCriticalSection(&lock);
 }
 
@@ -420,6 +464,17 @@ void MTLBlitCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmt
 	LeaveCriticalSection(&lock);
 }
 
+void wm_commands_cut(struct encoder *e)
+{
+	struct command_buffer *cb = objects[e->command_buffer].u.command_buffer;
+
+	if (close_segment(cb, e))
+		flush_pending(cb);
+	while (in_flight_count > 0)
+		SleepConditionVariableCS(&retire_cv, &lock, INFINITE);
+	init_encoder_segment(cb, e, E_COMPUTE, NULL);
+}
+
 void MTLComputeCommandEncoder_encodeCommands(obj_handle_t encoder, const struct wmtcmd_base *cmd_head)
 {
 	struct encoder *e;
@@ -431,8 +486,12 @@ void MTLComputeCommandEncoder_encodeCommands(obj_handle_t encoder, const struct 
 	}
 	EnterCriticalSection(&lock);
 	e = encoder_of(encoder);
-	if (e && e->kind == E_COMPUTE)
+	if (e && e->kind == E_COMPUTE && !wm_capture_compute(e, cmd_head)) {
+		struct command_buffer *cb = objects[e->command_buffer].u.command_buffer;
+
+		wm_residency_encode_pass(cb, e, cmd_head);
 		pvgx_compute_commands(&e->x, cmd_head);
+	}
 	LeaveCriticalSection(&lock);
 }
 
@@ -453,9 +512,35 @@ void MTLCommandEncoder_endEncoding(obj_handle_t encoder)
 	e->ended = true;
 	cb = objects[e->command_buffer].u.command_buffer;
 	cb->open_encoder = 0;
+	if (e->x.failed && e->x.left_out) {
+		// Only this encoder's commands are taken back; the command
+		// buffer keeps its other segments and is submitted.
+		static unsigned left_out;
+
+		left_out++;
+		if (left_out <= 16 || !(left_out & (left_out - 1)))
+			pvg_log("FAILED: an encoder left out, the rest of its command buffer goes on (%u so far): %s",
+				left_out, e->x.why);
+		cb->wire = e->before;
+		// The bytes commands carry stay below the writer's room.
+		cb->wire.size = cb->inline_low;
+		goto out;
+	}
 	if (e->x.failed) {
-		pvg_log("FAILED: %s encoder: %s; the command buffer will not be submitted",
-			e->kind == E_RENDER ? "render" : e->kind == E_BLIT ? "blit" : "compute", e->x.why);
+		const char *kind = e->kind == E_RENDER ? "render" : e->kind == E_BLIT ? "blit" : "compute";
+
+		if (wm_tracing()) {
+			char where[96];
+
+			snprintf(where, sizeof(where), "segment %u of its command buffer, after %u commands written",
+				 cb->segments + 1, e->x.commands);
+			wm_trace_place(where);
+		}
+		pvg_log("FAILED: %s encoder: %s; the command buffer will not be submitted", kind, e->x.why);
+		wm_note_refused(kind, e->x.why);
+		wm_trace_place(NULL);
+		if (!cb->why[0])
+			snprintf(cb->why, sizeof(cb->why), "%s encoder: %s", kind, e->x.why);
 		cb->failed = true;
 		cb->wire = e->before;
 		// The bytes commands carry stay below the writer's room.
@@ -521,33 +606,6 @@ static unsigned keep_submit_number(void)
 	return n && n < sizeof(value) ? (unsigned)strtoul(value, NULL, 10) : 0;
 }
 
-// A line before each command buffer goes out, for a process whose log goes
-// to the kernel driver (wddmtool klogfollow puts it on the disk at once):
-// if the GPU faults on it, the guest may be ended before its refusal comes
-// back, and this line still names it (run rn76). Its number, its resources
-// (the first eight), its segments' sizes and an FNV-1a of their bytes.
-static void say_before_sending(const struct command_buffer *cb)
-{
-	static unsigned sending;
-	char ids[96];
-	uint32_t hash = 2166136261u;
-	unsigned i, n = 0;
-	size_t j;
-
-	for (i = 0; i < cb->resources.count && i < 8 && n < sizeof(ids) - 12; i++)
-		n += (unsigned)snprintf(ids + n, sizeof(ids) - n, "%u%s ", cb->resources.ids[i],
-					cb->resources.flags[i] ? "w" : "");
-	ids[n] = 0;
-	for (i = 0; i < cb->segments; i++) {
-		const UCHAR *at = cb->memory.chunk->user + cb->segment_offset[i];
-
-		for (j = 0; j < cb->segment_size[i]; j++)
-			hash = (hash ^ at[j]) * 16777619u;
-	}
-	pvg_log("sending %u: %u resources (%s), %u segments, first %llu bytes, fnv %08x", ++sending,
-		cb->resources.count, ids, cb->segments, (unsigned long long)cb->segment_size[0], hash);
-}
-
 static bool exec_cb(struct command_buffer *cb, bool queue, uint64_t *stamp_out)
 {
 	static unsigned keep_submit;
@@ -563,6 +621,8 @@ static bool exec_cb(struct command_buffer *cb, bool queue, uint64_t *stamp_out)
 	    (max_buffers && cb->segments > max_buffers)) {
 		pvg_log("FAILED: a submit of %u resources and %u command buffers is too big", cb->resources.count,
 			cb->segments);
+		snprintf(cb->why, sizeof(cb->why), "too big for one submit: %u resources and %u segments",
+			 cb->resources.count, cb->segments);
 		return false;
 	}
 	// A guard of our own: a command buffer naming an object the device
@@ -577,6 +637,8 @@ static bool exec_cb(struct command_buffer *cb, bool queue, uint64_t *stamp_out)
 			if (++held_back <= 16 || !(held_back % 256))
 				pvg_log("FAILED: a command buffer names object %u, which the device never made: "
 					"not sent (%u so far)", bad, held_back);
+			snprintf(cb->why, sizeof(cb->why), "it names object %u, which the device never made (%u "
+				 "command buffers held back so far)", bad, held_back);
 			return false;
 		}
 	}
@@ -611,30 +673,45 @@ static bool exec_cb(struct command_buffer *cb, bool queue, uint64_t *stamp_out)
 		s->pad = 0;
 	}
 	if (wm_log_in_kernel())
-		say_before_sending(cb);
+		wm_say_before_sending(cb);
 	wm_say_live_now_and_then();
 	{
 		struct ruxnpvg_queue_out qout = { 0 };
 		DWORD ioctl = queue ? RUXNPVG_IOCTL_QUEUE : RUXNPVG_IOCTL_SUBMIT;
 		const char *op = queue ? "queue" : "submit";
-		bool sent = wm_control(op, ioctl, in, (DWORD)((UCHAR *)(b + cb->segments) - in),
-				       queue ? &qout : NULL, queue ? sizeof(qout) : 0);
 		static unsigned submits;
 		const UCHAR *segments[MOST_SEGMENTS];
 		uint32_t sizes[MOST_SEGMENTS];
+		bool sent;
 
-		if (stamp_out)
-			*stamp_out = qout.stamp;
-		submits++;
 		for (i = 0; i < cb->segments; i++) {
 			segments[i] = cb->memory.chunk->user + cb->segment_offset[i];
 			sizes[i] = (uint32_t)cb->segment_size[i];
 		}
+		wm_inflight_cb(submits + 1, op, cb->resources.ids, cb->resources.flags, cb->resources.count,
+			       segments, sizes, cb->segments);
+		sent = wm_control(op, ioctl, in, (DWORD)((UCHAR *)(b + cb->segments) - in),
+				  queue ? &qout : NULL, queue ? sizeof(qout) : 0);
+
+		if (stamp_out)
+			*stamp_out = qout.stamp;
+		if (sent && queue)
+			wm_passprof_queued(qout.stamp, cb->segments == 1 ? cb->last_pipeline : 0);
+		if (sent && queue)
+			wm_stuck_keep(qout.stamp, cb->resources.ids, cb->resources.flags, cb->resources.count,
+				      segments, sizes, cb->segments);
+		submits++;
 		if (sent)
 			wm_recent_keep(cb->resources.ids, cb->resources.flags, cb->resources.count, segments, sizes,
 				       cb->segments);
 		if (sent && submits != keep_submit)
 			return true;
+		if (!sent)
+			wm_say_listed_non_resources(cb);
+		if (!sent && !cb->why[0])
+			snprintf(cb->why, sizeof(cb->why), "the device refused the %s of %u segments and %u resources "
+				 "(status 0x%08lx; the first refused ones are kept as C:\\ruxnlog\\refused-PID-N.bin when that folder exists)",
+				 op, cb->segments, cb->resources.count, (unsigned long)wm_last_status);
 		wm_refused_dump(sent ? op : "refused", cb->resources.ids, cb->resources.flags,
 				cb->resources.count, segments, sizes, cb->segments);
 		return sent;
@@ -672,7 +749,18 @@ static DWORD WINAPI retire_thread_proc(PVOID param)
 
 		wait_arg.stamp = item.stamp;
 		wait_arg.timeout_ns = 10000000000ULL;
-		ok = pvg_kmt_control(RUXNPVG_IOCTL_WAIT, &wait_arg, sizeof(wait_arg), NULL, 0, &wait_status);
+		// A submit not finished in ten seconds is not finished: its
+		// command memory is still the device's to read, so it is
+		// waited for again and not given back (before 0.3.172.0 a
+		// timeout ended the wait and the memory went to the next
+		// submit). The capture is written with no lock: the thread
+		// that holds it may be waiting for room on the ring.
+		for (;;) {
+			ok = pvg_kmt_control(RUXNPVG_IOCTL_WAIT, &wait_arg, sizeof(wait_arg), NULL, 0, &wait_status);
+			if (ok || (ULONG)wait_status != 0xC00000B5u /* STATUS_IO_TIMEOUT */ || wm_process_ending())
+				break;
+			wm_stuck_write(item.stamp, (unsigned long)wait_status, last_submitted_stamp, in_flight_count);
+		}
 
 		EnterCriticalSection(&lock);
 		in_flight_head = (in_flight_head + 1) % MOST_IN_FLIGHT;
@@ -684,6 +772,10 @@ static DWORD WINAPI retire_thread_proc(PVOID param)
 				item.cb->status = WMTCommandBufferStatusCompleted;
 			} else {
 				item.cb->status = WMTCommandBufferStatusError;
+				if (!item.cb->why[0])
+					snprintf(item.cb->why, sizeof(item.cb->why), "the device did not finish it (waiting "
+						 "for stamp %llu: status 0x%08lx)", (unsigned long long)item.stamp,
+						 (unsigned long)wait_status);
 				if (!wm_process_ending())
 					pvg_log("FAILED: async wait stamp %llu status 0x%08lx",
 						(unsigned long long)item.stamp, (unsigned long)wait_status);
@@ -703,6 +795,8 @@ static DWORD WINAPI retire_thread_proc(PVOID param)
 				wm_give_back(&item.flushed_mem);
 		}
 		wm_retire_deferred(item.stamp);
+		wm_residency_retired(item.stamp);
+		wm_passprof_retired(item.stamp);
 		WakeAllConditionVariable(&retire_cv);
 		LeaveCriticalSection(&lock);
 	}
@@ -781,7 +875,7 @@ void MTLCommandBuffer_commit(obj_handle_t cmdbuf)
 	}
 	wm_residency_apply(cb);
 	if (wm_own_ring && ensure_retire_thread()) {
-		while (in_flight_count == MOST_IN_FLIGHT)
+		while (in_flight_count == MOST_IN_FLIGHT || (in_flight_count && wm_passprof_alone()))
 			SleepConditionVariableCS(&retire_cv, &lock, INFINITE);
 		if (exec_cb(cb, true, &stamp)) {
 			unsigned tail = (in_flight_head + in_flight_count) % MOST_IN_FLIGHT;
@@ -790,6 +884,7 @@ void MTLCommandBuffer_commit(obj_handle_t cmdbuf)
 				pvg_log("queued: %u segments, %u resources (stamp %llu)", cb->segments,
 					cb->resources.count, (unsigned long long)stamp);
 			last_submitted_stamp = stamp;
+			wm_residency_submitted(stamp);
 			cb->status = WMTCommandBufferStatusCommitted;
 			cb->stamp = stamp;
 			cb->in_flight = true;
@@ -868,13 +963,23 @@ enum WMTCommandBufferStatus MTLCommandBuffer_status(obj_handle_t cmdbuf)
 obj_handle_t MTLCommandBuffer_error(obj_handle_t cmdbuf)
 {
 	obj_handle_t h = 0;
+	struct object *o;
+	char text[224];
 
 	CALLED();
 	if (wm_kosm_on)
 		return wm_kosm_cb_error(cmdbuf);
 	if (MTLCommandBuffer_status(cmdbuf) == WMTCommandBufferStatusError) {
 		EnterCriticalSection(&lock);
-		h = new_string("the command buffer was not submitted, or the device refused it");
+		// The reason, when it was ours (an encoder winemetal could not
+		// carry), for DXMT's "Device error:" line.
+		o = get(cmdbuf, K_COMMAND_BUFFER);
+		if (o && o->u.command_buffer->why[0])
+			snprintf(text, sizeof(text), "the command buffer was not submitted: %s",
+				 o->u.command_buffer->why);
+		else
+			snprintf(text, sizeof(text), "the command buffer was not submitted, or the device refused it");
+		h = new_string(text);
 		if (h)
 			objects[h].kind = K_ERROR;
 		LeaveCriticalSection(&lock);

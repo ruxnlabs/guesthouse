@@ -10,6 +10,10 @@
 #include "translate_internal.h"
 #include "pvg_wire_more.h"
 
+// What the host device writes of a visibility buffer, from its start
+// (the contributor's measurement, 2026-12-01): 32768 results.
+#define VISIBILITY_WINDOW_BYTES (256u * 1024u)
+
 enum {
 	PVGX_MOST_VIEWPORTS = 16,
 	PVGX_MOST_SCISSORS = 16,
@@ -26,23 +30,40 @@ void pvgx_encoder_init(struct pvgx_encoder *encoder, struct pvg_wire *wire, pvgx
 	encoder->resources = resources;
 }
 
-void pvgx_use(struct pvgx_resources *resources, uint32_t id, uint32_t flags)
+// The list's index: open addressing over the id's hash, entries never leave.
+static uint32_t resource_slot(const struct pvgx_resources *resources, uint32_t id)
 {
-	uint32_t i;
+	uint32_t slot = (id * 2654435761u) >> 18;	// the top 14 bits: PVGX_RESOURCE_SLOTS
 
-	for (i = 0; i < resources->count; i++) {
-		if (resources->ids[i] == id) {
-			resources->flags[i] |= flags;
-			return;
-		}
+	while (resources->slots[slot] && resources->ids[resources->slots[slot] - 1] != id)
+		slot = (slot + 1) & (PVGX_RESOURCE_SLOTS - 1);
+	return slot;
+}
+
+uint32_t pvgx_find(const struct pvgx_resources *resources, uint32_t id)
+{
+	uint32_t entry = resources->slots[resource_slot(resources, id)];
+
+	return entry ? entry - 1 : PVGX_NOT_LISTED;
+}
+
+uint32_t pvgx_use(struct pvgx_resources *resources, uint32_t id, uint32_t flags)
+{
+	uint32_t slot = resource_slot(resources, id);
+	uint32_t entry = resources->slots[slot];
+
+	if (entry) {
+		resources->flags[entry - 1] |= flags;
+		return entry - 1;
 	}
 	if (resources->count == PVGX_MOST_RESOURCES) {
 		resources->overflow = true;
-		return;
+		return PVGX_NOT_LISTED;
 	}
 	resources->ids[resources->count] = id;
 	resources->flags[resources->count] = flags;
-	resources->count++;
+	resources->slots[slot] = (uint16_t)++resources->count;
+	return resources->count - 1;
 }
 
 void pvgx_fail(struct pvgx_encoder *encoder, const char *what, unsigned value)
@@ -105,6 +126,8 @@ bool pvgx_look(struct pvgx_encoder *encoder, obj_handle_t handle, enum pvgx_kind
 			      kind == PVGX_BUFFER ? "not a buffer of ours" :
 			      kind == PVGX_RENDER_PIPELINE ? "not a render pipeline of ours (a placeholder?)" :
 			      kind == PVGX_DEPTH_STENCIL ? "not a depth and stencil state of ours" :
+			      info->kind == PVGX_PLACEHOLDER ? "a placeholder pipeline (a DXMT helper we do not carry)" :
+			      info->kind == PVGX_UNMADE ? "a pipeline not put on the device at its first use (see its FAILED line)" :
 			      "not an object of ours", info->kind);
 		return false;
 	}
@@ -203,10 +226,19 @@ void pvgx_begin_render(struct pvgx_encoder *encoder, const struct WMTRenderPassI
 		}
 		pass.stencil.clear_stencil = info->stencil.clear_stencil;
 	}
-	if (info->visibility_buffer)
-		pvgx_fail(encoder, "a visibility buffer", 0);
-	if (info->default_raster_sample_count > 1)
-		pvgx_fail(encoder, "a raster sample count", info->default_raster_sample_count);
+	// The device writes visibility results only within 256 KiB of the
+	// start of the object the pass names, so a visibility buffer is a
+	// whole chunk of its own (RuxnVisibilityBufferNext, wm_resources.c).
+	if (info->visibility_buffer) {
+		struct pvgx_info vis;
+
+		if (!pvgx_look(encoder, info->visibility_buffer, PVGX_BUFFER, &vis) || vis.offset)
+			pvgx_fail(encoder, "a visibility buffer not at the start of its own object", 0);
+		else {
+			pvgx_use(encoder->resources, pvgx_listed(&vis), PVGX_RESOURCE_WRITTEN);
+			pass.visibility_buffer = vis.number;
+		}
+	}
 	/*
 	 * The pass's own size and layer count: with an attachment Metal takes
 	 * them from it, so a size equal to the attachment's is the default.
@@ -229,21 +261,55 @@ void pvgx_begin_render(struct pvgx_encoder *encoder, const struct WMTRenderPassI
 	if (info->render_target_array_length > 1)
 		pass.array_length = info->render_target_array_length;
 	/*
-	 * A pass with no attachment at all is DXMT's for a target that was
-	 * never made; the device refuses it, and a refusal spoils the task's
-	 * next commands (run rn16: 40 such, after two shared textures could
-	 * not be had). Not sent.
+	 * A pass with no attachment. Without a size it is DXMT's for a target
+	 * that was never made (run rn16: 40 such, after two shared textures
+	 * could not be had), and it is left out. With a size it is a pass that
+	 * only writes UAVs (Unreal's shadow maps, d3d12more "noattach"); the
+	 * device failed a command buffer holding such a pass bare (r133:
+	 * "Command buffer failed ... Code=1"), so it gets a throwaway R8 colour
+	 * target, neither loaded nor stored, and the pipelines drawn in it name
+	 * that target with nothing written (wm_noattach.c, wm_pipelines.c).
+	 * Later work depends on what the pass writes: left out, a level load
+	 * stood still (r150).
+	 *
+	 * When the target cannot be had, only the pass is left out. The command
+	 * buffer it is in goes on: an engine puts such a pass in one buffer with
+	 * a level's uploads and copies (r149), and dropping the buffer lost all
+	 * of those.
 	 */
 	if (!pass.depth.texture && !pass.stencil.texture) {
 		for (i = 0; i < PVG_WIRE_MOST_COLOURS && !pass.colours[i].texture; i++)
 			;
-		if (i == PVG_WIRE_MOST_COLOURS)
-			pvgx_fail(encoder, "a pass with no attachment", 0);
+		if (i == PVG_WIRE_MOST_COLOURS) {
+			const char *why = "a pass with no attachment and no size (the device fails it)";
+			obj_handle_t target = 0;
+
+			if (!pass.width || !pass.height)
+				;
+			else if (!encoder->no_attachment_target)
+				why = "a pass with no attachment (no throwaway target here; the device fails it bare)";
+			else if (info->default_raster_sample_count > 1)
+				why = "a multisample pass with no attachment (the throwaway target has one sample)";
+			else if (pass.array_length > 1)
+				why = "a layered pass with no attachment (the throwaway target has one layer)";
+			else
+				target = encoder->no_attachment_target(encoder->context, (uint32_t)pass.width,
+								       (uint32_t)pass.height, &why);
+			if (target)
+				attachment(encoder, &pass.colours[0], target, WMTLoadActionDontCare,
+					   WMTStoreActionDontCare, 0, 0, 0);
+			if (!pass.colours[0].texture) {
+				encoder->left_out = true;
+				pvgx_fail(encoder, why, (unsigned)pass.width);
+			}
+		}
 	}
 	if (encoder->failed)
 		return;
 	/* pvgtri and pvgcube: render command 26. */
 	pvg_wire_begin_render(encoder->wire, &pass);
+	if (info->default_raster_sample_count > 1)
+		pvg_wire_set_default_raster_samples(encoder->wire, info->default_raster_sample_count);
 }
 
 
@@ -322,6 +388,15 @@ static void set_buffer_offset(struct pvgx_encoder *encoder, bool fragment, uint6
  * whole command buffer (rn121: refused-PID-N.bin with a draw and no command
  * 116). Such a draw is dropped, said once; the rest of the buffer goes.
  */
+static void pvgx_count_draw(struct pvgx_encoder *encoder, uint32_t instances, uint32_t elements)
+{
+	encoder->draws++;
+	if (instances > encoder->most_instances)
+		encoder->most_instances = instances;
+	if (elements > encoder->most_elements)
+		encoder->most_elements = elements;
+}
+
 static bool has_pipeline(struct pvgx_encoder *encoder)
 {
 	if (encoder->pipeline.kind == PVGX_RENDER_PIPELINE)
@@ -362,11 +437,15 @@ void pvgx_render_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base
 			}
 			if (!encoder->lookup(encoder->context, c->resource, &info) ||
 			    (info.kind != PVGX_BUFFER && info.kind != PVGX_TEXTURE)) {
-				pvgx_fail(encoder, "use of a resource not ours", 0);
+				if (c->reserved[0] != 0x5245u)
+					pvgx_fail(encoder, "use of a resource not ours", 0);
 				break;
 			}
 			pvgx_use(encoder->resources, pvgx_listed(&info),
 				 (c->usage & WMTResourceUsageWrite) ? PVGX_RESOURCE_WRITTEN : 0);
+			if (info.stencil)
+				pvgx_use(encoder->resources, info.stencil,
+					 (c->usage & WMTResourceUsageWrite) ? PVGX_RESOURCE_WRITTEN : 0);
 			{
 				/*
 				 * A texture over a surface is reached by its
@@ -375,14 +454,17 @@ void pvgx_render_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base
 				 * view-draw). It stays out of the list, its base
 				 * is in it.
 				 */
-				uint32_t used[3] = { info.number };
+				uint32_t used[4] = { info.number };
 				uint32_t count = 1;
 
-				if (info.view)
+				if (info.view && info.view != info.number)
 					used[count++] = info.view;
 				/* A texture over a buffer reads the buffer's memory. */
-				if (info.listed)
+				if (info.listed && info.listed != info.number && info.listed != info.view)
 					used[count++] = info.listed;
+				if (info.stencil && info.stencil != info.number &&
+				    info.stencil != info.view && info.stencil != info.listed)
+					used[count++] = info.stencil;
 				uint32_t stages = c->stages & (WMTRenderStageVertex | WMTRenderStageFragment);
 
 				if (stages) {
@@ -633,10 +715,10 @@ void pvgx_render_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base
 		case WMTRenderCommandSetVisibilityMode: {
 			const struct wmtcmd_render_setvisibilitymode *c = (const void *)cmd;
 
-			if (c->mode == WMTVisibilityResultModeDisabled)
-				pvgx_drop(encoder, "visibility results off, Metal's default");
-			else
-				pvgx_fail(encoder, "visibility results", c->mode);
+			if (c->offset + 8 > VISIBILITY_WINDOW_BYTES)
+				pvgx_drop(encoder, "a visibility result past the 256 KiB the device writes (it reads 0)");
+			pvg_wire_set_visibility_result_mode(encoder->wire, c->mode, c->offset);
+			encoder->commands++;
 			break;
 		}
 		case WMTRenderCommandDraw: {
@@ -644,8 +726,11 @@ void pvgx_render_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base
 
 			if (!has_pipeline(encoder))
 				break;
+			pvgx_count_draw(encoder, (uint32_t)c->instance_count, (uint32_t)c->vertex_count);
 			if (c->base_instance) {
-				pvgx_fail(encoder, "a draw with a base instance", (unsigned)c->base_instance);
+				pvg_wire_draw_base(encoder->wire, c->primitive_type, c->vertex_start, c->vertex_count,
+						   c->instance_count, c->base_instance);
+				encoder->commands++;
 				break;
 			}
 			/* pvgtri: the draw. */
@@ -664,6 +749,7 @@ void pvgx_render_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base
 
 			if (!has_pipeline(encoder))
 				break;
+			pvgx_count_draw(encoder, (uint32_t)c->instance_count, (uint32_t)c->index_count);
 			if (c->instance_count != 1 || c->base_instance || c->base_vertex) {
 				number = pvgx_buffer_number(encoder, c->index_buffer, &base);
 				if (number)
@@ -692,6 +778,8 @@ void pvgx_render_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base
 			number = pvgx_buffer_number(encoder, c->indirect_args_buffer, &base);
 			if (!number)
 				break;
+			encoder->draws++;
+			encoder->indirect_draws++;
 			pvg_wire_draw_indirect(encoder->wire, c->primitive_type, number,
 					       base + c->indirect_args_offset);
 			encoder->commands++;
@@ -710,9 +798,84 @@ void pvgx_render_commands(struct pvgx_encoder *encoder, const struct wmtcmd_base
 			ind_num = pvgx_buffer_number(encoder, c->indirect_args_buffer, &ind_base);
 			if (!ind_num)
 				break;
+			encoder->draws++;
+			encoder->indirect_draws++;
 			pvg_wire_draw_indexed_indirect(encoder->wire, c->primitive_type, c->index_type,
 						       idx_num, idx_base + c->index_buffer_offset, ind_num,
 						       ind_base + c->indirect_args_offset);
+			encoder->commands++;
+			break;
+		}
+		case WMTRenderCommandSetTessellationFactorBuffer: {
+			const struct wmtcmd_render_settessellationfactorbuffer *c = (const void *)cmd;
+			uint32_t number;
+			uint64_t base;
+
+			/* Render 122: a buffer of ours, or the encoder fails. */
+			number = pvgx_buffer_number(encoder, c->buffer, &base);
+			if (!number)
+				break;
+			pvgx_use(encoder->resources, number, 0);
+			pvg_wire_set_tessellation_factor_buffer(encoder->wire, number, base + c->offset,
+								c->instance_stride);
+			encoder->commands++;
+			break;
+		}
+		case WMTRenderCommandDrawPatches: {
+			const struct wmtcmd_render_draw_patches *c = (const void *)cmd;
+
+			if (!has_pipeline(encoder))
+				break;
+			/* Metal's patches have 1 to 32 control points. */
+			if (!c->control_points || c->control_points > 32) {
+				pvgx_fail(encoder, "a patch draw's control points", c->control_points);
+				break;
+			}
+			if (c->control_point_index_buffer) {
+				uint64_t base;
+				uint32_t number = pvgx_buffer_number(encoder, c->control_point_index_buffer, &base);
+
+				if (!number)
+					break;
+				pvgx_use(encoder->resources, number, 0);
+				if (!pvg_wire_draw_indexed_patches(encoder->wire, c->control_points, c->patch_start,
+								   c->patch_count, number, base + c->control_point_index_offset,
+								   c->instance_count, c->base_instance)) {
+					pvgx_fail(encoder, "an indexed patch draw with a number past 16 bits", c->patch_count);
+					break;
+				}
+			} else {
+				pvg_wire_draw_patches(encoder->wire, c->control_points, c->patch_start, c->patch_count,
+						      c->instance_count, c->base_instance);
+			}
+			encoder->commands++;
+			break;
+		}
+		case WMTRenderCommandDrawPatchesIndirect: {
+			const struct wmtcmd_render_draw_patches_indirect *c = (const void *)cmd;
+			uint32_t number;
+			uint64_t base;
+
+			if (!has_pipeline(encoder))
+				break;
+			if (!c->control_points || c->control_points > 32) {
+				pvgx_fail(encoder, "a patch draw's control points", c->control_points);
+				break;
+			}
+			number = pvgx_buffer_number(encoder, c->indirect_args_buffer, &base);
+			if (!number)
+				break;
+			pvg_wire_draw_patches_indirect(encoder->wire, c->control_points, number,
+						       base + c->indirect_args_offset);
+			encoder->commands++;
+			break;
+		}
+		case WMTRenderCommandMemoryBarrier: {
+			const struct wmtcmd_render_memory_barrier *c = (const void *)cmd;
+
+			/* A UAV barrier between draws of one pass (DXMT's D3D11):
+			 * render 23. Not yet seen on the device. */
+			pvg_wire_render_memory_barrier(encoder->wire, c->scope, c->stages_after, c->stages_before);
 			encoder->commands++;
 			break;
 		}

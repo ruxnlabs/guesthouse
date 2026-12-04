@@ -47,6 +47,8 @@ static void create_shader(D3D10DDI_HDEVICE h, UINT stage, const UINT *code, D3D1
 	umd_zero(s, sizeof(*s));
 	s->stage = stage;
 	dxbc = umd_dxbc_build(code, sig, stage == UMD_STAGE_PIXEL, &bytes);
+	// RUXNUMD_LOG and RUXNUMD_SHADER_DUMP, as for Direct3D 12 (umd12_diag.c).
+	umd_note_shader("D3D11 CreateShader", code, dxbc, bytes);
 	if (!dxbc) {
 		umd_error(dev, E_OUTOFMEMORY, "CreateShader: no memory");
 		return;

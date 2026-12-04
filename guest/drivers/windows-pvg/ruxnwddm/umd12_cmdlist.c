@@ -2,7 +2,7 @@
 //
 // WDDM Direct3D 12 command lists, command queues, and fence synchronization.
 
-#include "umd12.h"
+#include "umd12_trace.h"
 
 static UMD12_DEVICE *dev_of(D3D12DDI_HDEVICE h)
 {
@@ -14,7 +14,7 @@ static UMD12_COMMAND_LIST *cl_of(D3D12DDI_HCOMMANDLIST h)
 	return h.pDrvPrivate;
 }
 
-static D3D12_COMMAND_LIST_TYPE translate_cl_type(D3D12DDI_COMMAND_LIST_TYPE t,
+D3D12_COMMAND_LIST_TYPE umd12_cl_type(D3D12DDI_COMMAND_LIST_TYPE t,
 						 D3D12DDI_COMMAND_QUEUE_FLAGS qf)
 {
 	if (t == D3D12DDI_COMMAND_LIST_TYPE_BUNDLE)
@@ -46,16 +46,16 @@ static HRESULT APIENTRY create_cl12(D3D12DDI_HDEVICE h,
 	HRESULT hr;
 
 	if (!args || !args->hDrvCommandList.pDrvPrivate)
-		return E_INVALIDARG;
+		return umd12_ret("CreateCommandList", E_INVALIDARG);
 	cl = args->hDrvCommandList.pDrvPrivate;
 	ca = args->hDrvCommandAllocator.pDrvPrivate;
 	umd_zero(cl, sizeof(*cl));
 	cl->dev = dev;
 	cl->runtime = args->hRTCommandList;
-	type = translate_cl_type(args->Type, args->QueueFlags);
+	type = umd12_cl_type(args->Type, args->QueueFlags);
 	cl->type = type;
 	if (!ca || !ca->inner)
-		return E_INVALIDARG;
+		return umd12_ret("CreateCommandList", E_INVALIDARG);
 	hr = ID3D12Device_CreateCommandList(dev->inner, args->NodeMask ? args->NodeMask : 0, type,
 					    ca->inner, NULL, &IID_ID3D12GraphicsCommandList,
 					    (void **)&cl->inner);
@@ -67,11 +67,12 @@ static HRESULT APIENTRY create_cl12(D3D12DDI_HDEVICE h,
 	return S_OK;
 }
 
-static void APIENTRY destroy_cl12(D3D12DDI_HDEVICE h, D3D12DDI_HCOMMANDLIST hcl)
+void APIENTRY umd12_destroy_cl(D3D12DDI_HDEVICE h, D3D12DDI_HCOMMANDLIST hcl)
 {
 	UMD12_COMMAND_LIST *cl = cl_of(hcl);
 
 	UNREFERENCED_PARAMETER(h);
+	umd12_tr_list_gone(cl);
 	if (cl && cl->inner) {
 		ID3D12GraphicsCommandList_Release(cl->inner);
 		cl->inner = NULL;
@@ -82,7 +83,7 @@ void umd12_fill_cmdlist_device_funcs(D3D12DDI_DEVICE_FUNCS_CORE_0022 *f)
 {
 	f->pfnCalcPrivateCommandListSize = calc_cl_size12;
 	f->pfnCreateCommandList = create_cl12;
-	f->pfnDestroyCommandList = destroy_cl12;
+	f->pfnDestroyCommandList = umd12_destroy_cl;
 }
 
 static void APIENTRY cl_close12(D3D12DDI_HCOMMANDLIST hcl)
@@ -112,6 +113,8 @@ static void APIENTRY cl_reset12(D3D12DDI_HCOMMANDLIST hcl,
 	ca = args->hDrvCommandAllocator.pDrvPrivate;
 	cl->has_present = FALSE;
 	cl->closed = FALSE;
+	if (umd12_views_on)
+		umd12_tr_reset(cl);
 	hr = ID3D12GraphicsCommandList_Reset(cl->inner, ca ? ca->inner : NULL, NULL);
 	if (SUCCEEDED(hr) && cl->dev && cl->dev->core && cl->dev->core->pfnSetCommandListDDITableCb &&
 	    cl->dev->adapter && cl->dev->adapter->cl_table.handle)
@@ -123,6 +126,9 @@ static void APIENTRY cl_reset12(D3D12DDI_HCOMMANDLIST hcl,
 static void APIENTRY cl_draw12(D3D12DDI_HCOMMANDLIST hcl, UINT vtx_count, UINT inst_count,
 			       UINT start_vtx, UINT start_inst)
 {
+	umd12_count(UMD12_ST_DRAW, 1);
+	if (umd12_views_on)
+		umd12_tr_draw(cl_of(hcl), FALSE, vtx_count, inst_count, start_vtx, 0, start_inst);
 	ID3D12GraphicsCommandList_DrawInstanced(cl_of(hcl)->inner, vtx_count, inst_count,
 						start_vtx, start_inst);
 }
@@ -130,12 +136,18 @@ static void APIENTRY cl_draw12(D3D12DDI_HCOMMANDLIST hcl, UINT vtx_count, UINT i
 static void APIENTRY cl_draw_indexed12(D3D12DDI_HCOMMANDLIST hcl, UINT idx_count, UINT inst_count,
 				       UINT start_idx, INT base_vtx, UINT start_inst)
 {
+	umd12_count(UMD12_ST_DRAW_INDEXED, 1);
+	if (umd12_views_on)
+		umd12_tr_draw(cl_of(hcl), TRUE, idx_count, inst_count, start_idx, base_vtx, start_inst);
 	ID3D12GraphicsCommandList_DrawIndexedInstanced(cl_of(hcl)->inner, idx_count, inst_count,
 						       start_idx, base_vtx, start_inst);
 }
 
 static void APIENTRY cl_dispatch12(D3D12DDI_HCOMMANDLIST hcl, UINT x, UINT y, UINT z)
 {
+	umd12_count(UMD12_ST_DISPATCH, 1);
+	if (umd12_views_on)
+		umd12_tr_dispatch(cl_of(hcl), x, y, z);
 	ID3D12GraphicsCommandList_Dispatch(cl_of(hcl)->inner, x, y, z);
 }
 
@@ -147,6 +159,7 @@ static void APIENTRY cl_clear_uav_uint12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_GPU
 	D3D12_GPU_DESCRIPTOR_HANDLE hgpu = { gpu.ptr };
 	D3D12_CPU_DESCRIPTOR_HANDLE hcpu = { cpu.ptr };
 
+	umd12_count(UMD12_ST_CLEAR_UAV, 1);
 	ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint(
 		cl_of(hcl)->inner, hgpu, hcpu, r ? r->inner : NULL, vals, num_rects, rects);
 }
@@ -159,6 +172,7 @@ static void APIENTRY cl_clear_uav_float12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_GP
 	D3D12_GPU_DESCRIPTOR_HANDLE hgpu = { gpu.ptr };
 	D3D12_CPU_DESCRIPTOR_HANDLE hcpu = { cpu.ptr };
 
+	umd12_count(UMD12_ST_CLEAR_UAV, 1);
 	ID3D12GraphicsCommandList_ClearUnorderedAccessViewFloat(
 		cl_of(hcl)->inner, hgpu, hcpu, r ? r->inner : NULL, vals, num_rects, rects);
 }
@@ -168,6 +182,10 @@ static void APIENTRY cl_clear_rtv12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_CPU_DESC
 {
 	D3D12_CPU_DESCRIPTOR_HANDLE hcpu = { cpu.ptr };
 
+	umd12_count(UMD12_ST_CLEAR_RTV, 1);
+	if (umd12_views_on)
+		umd12_tr_clear_rtv(cl_of(hcl), (SIZE_T)cpu.ptr, color, num_rects);
+	umd12_first(UMD12_ST_CLEAR_RTV, "ClearRenderTargetView rects", num_rects, 0);
 	ID3D12GraphicsCommandList_ClearRenderTargetView(cl_of(hcl)->inner, hcpu, color,
 							num_rects, rects);
 }
@@ -178,6 +196,10 @@ static void APIENTRY cl_clear_dsv12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_CPU_DESC
 {
 	D3D12_CPU_DESCRIPTOR_HANDLE hcpu = { cpu.ptr };
 
+	umd12_count(UMD12_ST_CLEAR_DSV, 1);
+	if (umd12_views_on)
+		umd12_tr_clear_dsv(cl_of(hcl), (SIZE_T)cpu.ptr, flags, depth, stencil, num_rects);
+	umd12_first(UMD12_ST_CLEAR_DSV, "ClearDepthStencilView flags, rects", flags, num_rects);
 	ID3D12GraphicsCommandList_ClearDepthStencilView(cl_of(hcl)->inner, hcpu,
 							(D3D12_CLEAR_FLAGS)flags, depth, stencil,
 							num_rects, rects);
@@ -210,11 +232,17 @@ static void fill_copy_loc(const D3D12DDIARG_BUFFER_PLACEMENT *bp, D3D12DDIARG_PL
 	umd_zero(loc, sizeof(*loc));
 	loc->pResource = r ? r->inner : NULL;
 	if (pr.Layout == D3D12DDI_RL_SELECT_SUBRESOURCE) {
+		// d3d12umddi.h: for D3D12DDI_RL_SELECT_SUBRESOURCE the placement's
+		// Offset is the subresource (pLayout is not used). Reading
+		// pLayout copied subresource 0 for every one (r132's layered
+		// readback: every slice of a 2D array read as slice 0).
 		loc->Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-		loc->SubresourceIndex = (UINT)(ULONG_PTR)pr.pLayout;
+		loc->SubresourceIndex = bp ? (UINT)bp->BaseAddress.UMD.Offset : 0;
 	} else if (pr.Layout == D3D12DDI_RL_PLACED_PHYSICAL_SUBRESOURCE_PITCHED && pr.pLayout) {
 		const D3D12DDIARG_PHYSICAL_SUBRESOURCE_PITCHED_LAYOUT *l = pr.pLayout;
 
+		// d3d12core.dll passes block-aligned texel dimensions in PhysicalWidth/Height
+		// (e.g. 4x4 for a 4x4 BC1 texture), matching D3D12_SUBRESOURCE_FOOTPRINT.
 		loc->Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 		loc->PlacedFootprint.Offset = bp ? bp->BaseAddress.UMD.Offset : 0;
 		loc->PlacedFootprint.Footprint.Format = l->Format;
@@ -246,10 +274,16 @@ static void APIENTRY cl_copy_tex12(D3D12DDI_HCOMMANDLIST hcl,
 	D3D12_TEXTURE_COPY_LOCATION dloc, sloc;
 	D3D12_BOX box;
 
+	umd12_count(UMD12_ST_COPY_TEXTURE, 1);
 	fill_copy_loc(dst_bp, dst_pr, &dloc);
 	fill_copy_loc(src_bp, src_pr, &sloc);
-	if (!dloc.pResource || !sloc.pResource)
-		return;
+	// Both sides placed footprints (buffer to buffer) is an abort in DXMT
+	// (IMPLEMENT_ME): the first such copy is named here before it.
+	if (dloc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT && sloc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
+		umd12_first(UMD12_ST_COPY_BUFFER, "CopyTextureRegion between two footprints (DXMT aborts)",
+			    dloc.PlacedFootprint.Footprint.Format, sloc.PlacedFootprint.Footprint.Format);
+	umd12_first(UMD12_ST_COPY_TEXTURE, "CopyTextureRegion dst layout/type, src layout/type",
+		    ((ULONG64)dst_pr.Layout << 32) | dloc.Type, ((ULONG64)src_pr.Layout << 32) | sloc.Type);
 	if (src_box) {
 		box.left = (UINT)src_box->Left;
 		box.top = (UINT)src_box->Top;
@@ -257,6 +291,19 @@ static void APIENTRY cl_copy_tex12(D3D12DDI_HCOMMANDLIST hcl,
 		box.right = (UINT)src_box->Right;
 		box.bottom = (UINT)src_box->Bottom;
 		box.back = (UINT)src_box->Back;
+	}
+	if (umd12_views_on)
+		umd12_tr_copy_texture(cl_of(hcl), &dloc, &sloc, dst_bp ? dst_bp->BaseAddress.UMD.hResource.pDrvPrivate : NULL,
+				      src_bp ? src_bp->BaseAddress.UMD.hResource.pDrvPrivate : NULL, dst_x, dst_y, dst_z,
+				      src_box ? &box : NULL);
+	if (!dloc.pResource || !sloc.pResource)
+		return;
+	// Footprint to footprint is a buffer copy with pitches, which DXMT's
+	// CopyTextureRegion aborts on; logged and left out.
+	if (dloc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT &&
+	    sloc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+		umd_logf("umd12 CopyTextureRegion: buffer footprint to buffer footprint left out");
+		return;
 	}
 	ID3D12GraphicsCommandList_CopyTextureRegion(cl_of(hcl)->inner, &dloc, dst_x, dst_y, dst_z,
 						    &sloc, src_box ? &box : NULL);
@@ -268,6 +315,9 @@ static void APIENTRY cl_res_copy12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE
 	UMD12_RESOURCE *dst = hdst.pDrvPrivate;
 	UMD12_RESOURCE *src = hsrc.pDrvPrivate;
 
+	umd12_count(UMD12_ST_COPY_RESOURCE, 1);
+	if (umd12_views_on)
+		umd12_tr_copy_resource(cl_of(hcl), "CopyResource", dst, 0, src, 0, 0);
 	if (dst && dst->inner && src && src->inner)
 		ID3D12GraphicsCommandList_CopyResource(cl_of(hcl)->inner, dst->inner, src->inner);
 }
@@ -278,6 +328,9 @@ static void APIENTRY cl_copy_buf12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDIARG_BUFFER
 	UMD12_RESOURCE *dr = dst.BaseAddress.UMD.hResource.pDrvPrivate;
 	UMD12_RESOURCE *sr = src.BaseAddress.UMD.hResource.pDrvPrivate;
 
+	umd12_count(UMD12_ST_COPY_BUFFER, 1);
+	if (umd12_views_on)
+		umd12_tr_copy_buffer(cl_of(hcl), dr, dst.BaseAddress.UMD.Offset, sr, src.BaseAddress.UMD.Offset, bytes);
 	if (dr && dr->inner && sr && sr->inner)
 		ID3D12GraphicsCommandList_CopyBufferRegion(
 			cl_of(hcl)->inner, dr->inner, dst.BaseAddress.UMD.Offset,
@@ -290,17 +343,25 @@ static void APIENTRY cl_resolve12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE 
 	UMD12_RESOURCE *dst = hdst.pDrvPrivate;
 	UMD12_RESOURCE *src = hsrc.pDrvPrivate;
 
+	umd12_count(UMD12_ST_RESOLVE, 1);
+	if (umd12_views_on)
+		umd12_tr_copy_resource(cl_of(hcl), "ResolveSubresource", dst, dst_sub, src, src_sub, fmt);
 	if (dst && dst->inner && src && src->inner)
 		ID3D12GraphicsCommandList_ResolveSubresource(
 			cl_of(hcl)->inner, dst->inner, dst_sub, src->inner, src_sub, fmt);
 }
 
+static volatile LONG bundle_logged;
+
 static void APIENTRY cl_exec_bundle12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDLIST hbundle)
 {
-	UMD12_COMMAND_LIST *b = cl_of(hbundle);
-
-	if (b && b->inner)
-		ID3D12GraphicsCommandList_ExecuteBundle(cl_of(hcl)->inner, b->inner);
+	UNREFERENCED_PARAMETER(hbundle);
+	if (umd12_views_on)
+		umd12_tr_note(cl_of(hcl), "ExecuteBundle: left out (bundles are not carried out yet)");
+	// DXMT's ExecuteBundle aborts the process (IMPLEMENT_ME); a bundle's
+	// commands are left out instead, logged once.
+	if (!InterlockedExchange(&bundle_logged, 1))
+		umd_logf("umd12 ExecuteBundle: bundles are not carried out yet");
 }
 
 static void APIENTRY cl_exec_indirect12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDSIGNATURE hcs,
@@ -311,6 +372,9 @@ static void APIENTRY cl_exec_indirect12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOM
 	UMD12_RESOURCE *ar = arg_bp.BaseAddress.UMD.hResource.pDrvPrivate;
 	UMD12_RESOURCE *cr = cnt_bp.BaseAddress.UMD.hResource.pDrvPrivate;
 
+	umd12_count(UMD12_ST_INDIRECT, 1);
+	if (umd12_views_on)
+		umd12_tr_indirect(cl_of(hcl), max_cnt);
 	if (!cs || !cs->inner || !ar || !ar->inner)
 		return;
 	ID3D12GraphicsCommandList_ExecuteIndirect(
@@ -326,6 +390,8 @@ static void APIENTRY cl_barrier12(D3D12DDI_HCOMMANDLIST hcl, UINT count,
 
 	if (!count || !barriers)
 		return;
+	if (umd12_views_on)
+		umd12_tr_barriers(cl_of(hcl), count, barriers);
 	if (count > ARRAYSIZE(stack_b)) {
 		b = umd_alloc(count * sizeof(*b));
 		if (!b)
@@ -356,43 +422,16 @@ static void APIENTRY cl_barrier12(D3D12DDI_HCOMMANDLIST hcl, UINT count,
 			valid++;
 		}
 	}
+	umd12_count(UMD12_ST_BARRIERS, count);
+	if (valid < count) {
+		// Aliasing barriers, and transitions of resources without an inner one.
+		umd12_count(UMD12_ST_BARRIERS_DROPPED, count - valid);
+		umd12_first(UMD12_ST_BARRIERS_DROPPED, "barrier type, flags", barriers[0].Type, barriers[0].Flags);
+	}
 	if (valid)
 		ID3D12GraphicsCommandList_ResourceBarrier(cl_of(hcl)->inner, valid, b);
 	if (b != stack_b)
 		umd_free(b);
-}
-
-static void APIENTRY cl_begin_query12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEAP hqh,
-				      D3D12DDI_QUERY_TYPE type, UINT idx)
-{
-	UMD12_QUERY_HEAP *qh = hqh.pDrvPrivate;
-
-	if (qh && qh->inner)
-		ID3D12GraphicsCommandList_BeginQuery(cl_of(hcl)->inner, qh->inner,
-						     (D3D12_QUERY_TYPE)type, idx);
-}
-
-static void APIENTRY cl_end_query12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEAP hqh,
-				    D3D12DDI_QUERY_TYPE type, UINT idx)
-{
-	UMD12_QUERY_HEAP *qh = hqh.pDrvPrivate;
-
-	if (qh && qh->inner)
-		ID3D12GraphicsCommandList_EndQuery(cl_of(hcl)->inner, qh->inner,
-						   (D3D12_QUERY_TYPE)type, idx);
-}
-
-static void APIENTRY cl_resolve_query12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HQUERYHEAP hqh,
-					D3D12DDI_QUERY_TYPE type, UINT start, UINT count,
-					D3D12DDI_HRESOURCE hdst, UINT64 offset)
-{
-	UMD12_QUERY_HEAP *qh = hqh.pDrvPrivate;
-	UMD12_RESOURCE *dst = hdst.pDrvPrivate;
-
-	if (qh && qh->inner && dst && dst->inner)
-		ID3D12GraphicsCommandList_ResolveQueryData(
-			cl_of(hcl)->inner, qh->inner, (D3D12_QUERY_TYPE)type,
-			start, count, dst->inner, offset);
 }
 
 static void APIENTRY cl_set_predication12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE hres,
@@ -406,10 +445,14 @@ static void APIENTRY cl_set_predication12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HR
 	// DXMT's SetPredication hits IMPLEMENT_ME even when clearing with NULL on Reset/ClearState.
 	if (r && r->inner)
 		umd_log("umd12 cl SetPredication ignored", (ULONG64)op);
+	if (r && r->inner && umd12_views_on)
+		umd12_tr_note(cl_of(hcl), "SetPredication: ignored (predicated work runs)");
 }
 
 static void APIENTRY cl_ia_topology12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_PRIMITIVE_TOPOLOGY topo)
 {
+	if (umd12_views_on)
+		umd12_tr_topology(cl_of(hcl), (UINT)topo);
 	ID3D12GraphicsCommandList_IASetPrimitiveTopology(cl_of(hcl)->inner,
 							 (D3D12_PRIMITIVE_TOPOLOGY)topo);
 }
@@ -418,6 +461,8 @@ static void APIENTRY cl_rs_viewports12(D3D12DDI_HCOMMANDLIST hcl, UINT count,
 				       const D3D12DDI_VIEWPORT *vps)
 {
 	_Static_assert(sizeof(D3D12DDI_VIEWPORT) == sizeof(D3D12_VIEWPORT), "viewport size");
+	if (umd12_views_on)
+		umd12_tr_viewports(cl_of(hcl), count, (const D3D12_VIEWPORT *)vps);
 	ID3D12GraphicsCommandList_RSSetViewports(cl_of(hcl)->inner, count,
 						 (const D3D12_VIEWPORT *)vps);
 }
@@ -425,6 +470,8 @@ static void APIENTRY cl_rs_viewports12(D3D12DDI_HCOMMANDLIST hcl, UINT count,
 static void APIENTRY cl_rs_scissors12(D3D12DDI_HCOMMANDLIST hcl, UINT count,
 				      const D3D12DDI_RECT *rects)
 {
+	if (umd12_views_on)
+		umd12_tr_scissors(cl_of(hcl), count, (const D3D12_RECT *)rects);
 	ID3D12GraphicsCommandList_RSSetScissorRects(cl_of(hcl)->inner, count, rects);
 }
 
@@ -442,6 +489,9 @@ static void APIENTRY cl_set_pso12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HPIPELINES
 {
 	UMD12_PIPELINE_STATE *pso = hpso.pDrvPrivate;
 
+	umd12_count(UMD12_ST_PSO_SETS, 1);
+	if (umd12_views_on)
+		umd12_tr_pso_set(cl_of(hcl), pso);
 	if (pso && pso->inner)
 		ID3D12GraphicsCommandList_SetPipelineState(cl_of(hcl)->inner, pso->inner);
 }
@@ -452,6 +502,9 @@ static void APIENTRY cl_set_descheaps12(D3D12DDI_HCOMMANDLIST hcl, UINT count,
 	ID3D12DescriptorHeap *inner[4];
 	UINT i, n = count > 4 ? 4 : count;
 
+	umd12_count(UMD12_ST_SET_HEAPS, 1);
+	if (umd12_views_on)
+		umd12_tr_heaps(cl_of(hcl), count, heaps);
 	for (i = 0; i < n; i++) {
 		UMD12_DESCRIPTOR_HEAP *dh = heaps[i].pDrvPrivate;
 
@@ -464,6 +517,8 @@ static void APIENTRY cl_set_cs_rs12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HROOTSIG
 {
 	UMD12_ROOT_SIGNATURE *rs = hrs.pDrvPrivate;
 
+	if (umd12_views_on)
+		umd12_tr_root_sig(cl_of(hcl), TRUE, rs);
 	if (rs && rs->inner)
 		ID3D12GraphicsCommandList_SetComputeRootSignature(cl_of(hcl)->inner, rs->inner);
 }
@@ -472,6 +527,8 @@ static void APIENTRY cl_set_gfx_rs12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HROOTSI
 {
 	UMD12_ROOT_SIGNATURE *rs = hrs.pDrvPrivate;
 
+	if (umd12_views_on)
+		umd12_tr_root_sig(cl_of(hcl), FALSE, rs);
 	if (rs && rs->inner)
 		ID3D12GraphicsCommandList_SetGraphicsRootSignature(cl_of(hcl)->inner, rs->inner);
 }
@@ -481,6 +538,9 @@ static void APIENTRY cl_set_cs_table12(D3D12DDI_HCOMMANDLIST hcl, UINT idx,
 {
 	D3D12_GPU_DESCRIPTOR_HANDLE hgpu = { gpu.ptr };
 
+	umd12_count(UMD12_ST_TABLES, 1);
+	if (umd12_views_on)
+		umd12_tr_table(cl_of(hcl), TRUE, idx, gpu.ptr);
 	ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(cl_of(hcl)->inner, idx, hgpu);
 }
 
@@ -489,6 +549,9 @@ static void APIENTRY cl_set_gfx_table12(D3D12DDI_HCOMMANDLIST hcl, UINT idx,
 {
 	D3D12_GPU_DESCRIPTOR_HANDLE hgpu = { gpu.ptr };
 
+	umd12_count(UMD12_ST_TABLES, 1);
+	if (umd12_views_on)
+		umd12_tr_table(cl_of(hcl), FALSE, idx, gpu.ptr);
 	ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cl_of(hcl)->inner, idx, hgpu);
 }
 
@@ -585,6 +648,14 @@ static void APIENTRY cl_om_rtvs12(D3D12DDI_HCOMMANDLIST hcl, UINT count,
 
 	if (dsv)
 		hdsv.ptr = dsv->ptr;
+	umd12_count(UMD12_ST_RT_SETS, 1);
+	umd12_stat_most(UMD12_ST_RT_MOST, count);
+	umd12_first(UMD12_ST_RT_SETS, "OMSetRenderTargets count, single handle / depth", count,
+		    ((ULONG64)single_handle << 32) | (dsv != NULL));
+	if (count > 4)
+		umd12_first(UMD12_ST_RT_MOST, "OMSetRenderTargets with more than 4 targets", count, 0);
+	if (umd12_views_on)
+		umd12_tr_targets(cl_of(hcl), count, rtvs, single_handle, dsv);
 	ID3D12GraphicsCommandList_OMSetRenderTargets(
 		cl_of(hcl)->inner, count, (const D3D12_CPU_DESCRIPTOR_HANDLE *)rtvs,
 		single_handle, dsv ? &hdsv : NULL);
@@ -623,9 +694,7 @@ void umd12_fill_cmdlist_3d(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *f)
 	f->pfnResourceBarrier = cl_barrier12;
 	f->pfnBlt = umd12_cl_blt;
 	f->pfnPresent = umd12_cl_present;
-	f->pfnBeginQuery = cl_begin_query12;
-	f->pfnEndQuery = cl_end_query12;
-	f->pfnResolveQueryData = cl_resolve_query12;
+	umd12_fill_queries(f);
 	f->pfnSetPredication = cl_set_predication12;
 	f->pfnIaSetTopology = cl_ia_topology12;
 	f->pfnRsSetViewports = cl_rs_viewports12;
@@ -658,12 +727,17 @@ void umd12_fill_cmdlist_3d(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *f)
 
 // --- Command Queue ---
 
+// Every ExecuteCommandLists and Signal waits here until the queue is idle
+// (the CPU waits on the GPU): RUXNUMD_FRAME_STATS counts the time.
 void umd12_queue_drain(UMD12_COMMAND_QUEUE *q)
 {
+	LARGE_INTEGER start = { 0 };
 	UINT64 v;
 
 	if (!q || !q->inner || !q->internal_fence || !q->internal_event)
 		return;
+	if (umd12_stats_on)
+		QueryPerformanceCounter(&start);
 	v = ++q->internal_value;
 	if (FAILED(ID3D12CommandQueue_Signal(q->inner, q->internal_fence, v)))
 		return;
@@ -672,6 +746,34 @@ void umd12_queue_drain(UMD12_COMMAND_QUEUE *q)
 							       q->internal_event)))
 			WaitForSingleObject(q->internal_event, 10000);
 	}
+	if (umd12_stats_on) {
+		LARGE_INTEGER end, f;
+
+		QueryPerformanceCounter(&end);
+		QueryPerformanceFrequency(&f);
+		// MulDiv: no 64-bit division in the 32-bit build (no CRT helpers).
+		umd12_count(UMD12_ST_DRAIN_US, (UINT)MulDiv((int)(end.QuadPart - start.QuadPart), 1000000,
+							      (int)f.QuadPart));
+	}
+}
+
+static BOOL traced_execute(UMD12_COMMAND_QUEUE *q, UINT count, const D3D12DDI_HCOMMANDLIST *lists)
+{
+	UMD12_COMMAND_LIST *stack_l[16], **cls = stack_l;
+	BOOL done;
+	UINT i;
+
+	if (count > ARRAYSIZE(stack_l)) {
+		cls = umd_alloc(count * sizeof(*cls));
+		if (!cls)
+			return FALSE;
+	}
+	for (i = 0; i < count; i++)
+		cls[i] = cl_of(lists[i]);
+	done = umd12_tr_execute(q, count, cls);
+	if (cls != stack_l)
+		umd_free(cls);
+	return done;
 }
 
 static void APIENTRY q_execute12(D3D12DDI_HCOMMANDQUEUE hq, UINT count,
@@ -694,18 +796,28 @@ static void APIENTRY q_execute12(D3D12DDI_HCOMMANDQUEUE hq, UINT count,
 		if (cl && cl->inner)
 			inner[n++] = (ID3D12CommandList *)cl->inner;
 	}
+	umd12_count(UMD12_ST_EXECUTE, 1);
+	umd12_count(UMD12_ST_LISTS, n);
+	// The lists' targets into the frame's; in a traced frame they are
+	// written and executed one by one there (umd12_trace.c).
+	if (umd12_views_on && traced_execute(q, count, lists))
+		n = 0;
 	if (n)
 		ID3D12CommandQueue_ExecuteCommandLists(q->inner, n, inner);
 	if (inner != stack_l)
 		umd_free(inner);
-	// D3D12Core may satisfy Queue::Signal on monitored fences before async Metal work completes.
-	umd12_queue_drain(q);
+	// The runtime signals its fences through the queue's kernel context,
+	// which this work does not pass through: drained here, or, under
+	// RUXNUMD_ASYNC_SUBMIT=1, marked in that context (umd12_async.c).
+	if (!umd12_async_mark(q))
+		umd12_queue_drain(q);
 }
 
 static void APIENTRY q_signal_fence12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDIARG_FENCE_OPERATION *op)
 {
 	UMD12_COMMAND_QUEUE *q = hq.pDrvPrivate;
 
+	umd12_count(UMD12_ST_SIGNALS, 1);
 	umd12_queue_drain(q);
 	if (op) {
 		UMD12_FENCE *f = op->Fence.pDrvPrivate;
@@ -716,9 +828,12 @@ static void APIENTRY q_signal_fence12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDIARG_FEN
 	}
 }
 
+// Nothing to wait for: every queue is idle after each submit and signal
+// (umd12_queue_drain), so a wait on another queue's fence is already met.
 static void APIENTRY q_wait_fence12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDIARG_FENCE_OPERATION *op)
 {
 	UNREFERENCED_PARAMETER(hq);
+	umd12_count(UMD12_ST_WAITS, 1);
 	if (op)
 		op->PhysicalAdapterMask = 1;
 }
@@ -728,4 +843,5 @@ void umd12_fill_cmdqueue_core(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *f)
 	f->pfnExecuteCommandLists = q_execute12;
 	f->pfnSignalFence = q_signal_fence12;
 	f->pfnWaitForFence = q_wait_fence12;
+	umd12_fill_tiled_queue(f);
 }

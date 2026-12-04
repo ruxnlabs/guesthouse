@@ -147,6 +147,7 @@ bool wm_place(uint32_t number, enum wm_place_how how, uint32_t base, uint64_t *w
 	b->handle = scratch_handle;
 	b->offset = 0;
 	b->size = length;
+	wm_inflight_place(number, (int)how, base, scratch, (uint32_t)length);
 	if (!wm_control("submit (placement)", RUXNPVG_IOCTL_SUBMIT, in, (DWORD)((UCHAR *)(b + 1) - in), NULL, 0)) {
 		// The device refused the object, or its base for a view.
 		broken_set(number, true);

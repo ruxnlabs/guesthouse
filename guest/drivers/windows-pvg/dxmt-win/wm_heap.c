@@ -49,7 +49,8 @@ void wm_heap_destroy(struct object *o)
 	free(o->u.heap.children);
 	o->u.heap.children = NULL;
 	o->u.heap.child_count = o->u.heap.child_room = 0;
-	wm_give_back(&o->u.heap.memory);
+	wm_give_back(&o->u.heap.given);
+	o->u.heap.memory.chunk = NULL;
 }
 
 struct WMTSizeAndAlign MTLDevice_heapBufferSizeAndAlign(obj_handle_t dev, uint64_t length,
@@ -90,9 +91,32 @@ struct WMTSizeAndAlign MTLDevice_heapTextureSizeAndAlign(obj_handle_t dev, struc
 	return sa;
 }
 
+// The GPU address a heap starts at: Direct3D 12 places resources at
+// offsets that are multiples of 64 KiB (4 MiB for multisampled ones) and
+// gives a buffer's address as the heap's plus its offset, so the heap's
+// own address has to be a multiple of that too (r141: the runtime refused
+// a placement at heap offset 32768 an engine derived from our address).
+// The host's addresses of buffer objects are only 32 KiB apart (measured:
+// chunk lines of runs r121 to r128, e.g. 0x10000518000). A heap bigger
+// than a chunk gets 4 MiB, a smaller one 64 KiB (the alignment Direct3D
+// asked for is not passed down).
+static bool allocate_heap(ULONG64 size, struct memory *given, struct memory *heap)
+{
+	if (!allocate_aligned(size, WM_USE_HEAP, size > CHUNK_BYTES ? (4ull << 20) : (64ull << 10), given))
+		return false;
+	// A heap reads zero when it is made (Direct3D 12), also over a range
+	// used before: zeroed here once.
+	if (!given->zeroed) {
+		memset(address(given), 0, given->length);
+		given->zeroed = true;
+	}
+	*heap = *given;
+	return true;
+}
+
 obj_handle_t MTLDevice_newHeap(obj_handle_t dev, const struct WMTHeapInfo *info)
 {
-	struct memory m;
+	struct memory m, given;
 	obj_handle_t h = 0;
 	ULONG64 size;
 
@@ -108,14 +132,15 @@ obj_handle_t MTLDevice_newHeap(obj_handle_t dev, const struct WMTHeapInfo *info)
 	}
 	size = info->size ? info->size : PAGE;
 	EnterCriticalSection(&lock);
-	if (allocate(size, WM_USE_HEAP, &m)) {
+	if (allocate_heap(size, &given, &m)) {
 		h = new_object(K_HEAP);
 		if (h) {
 			objects[h].u.heap.memory = m;
+			objects[h].u.heap.given = given;
 			objects[h].u.heap.number = m.chunk->number;
 			objects[h].u.heap.gpu_address = m.chunk->gpu_address + m.offset;
 		} else {
-			wm_give_back(&m);
+			wm_give_back(&given);
 		}
 	}
 	LeaveCriticalSection(&lock);

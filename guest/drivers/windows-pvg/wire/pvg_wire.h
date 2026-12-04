@@ -246,6 +246,24 @@ struct pvg_wire_render_pipeline {
     * is scene msaa-resolve's question.
     */
    uint32_t raster_sample_count;
+   /*
+    * MTLPrimitiveTopologyClass (1 point, 2 line, 3 triangle), 0 for Metal's
+    * unspecified. Setting 11, after the stencil format and before the
+    * functions, as Metal's own serializer writes it (serializeRenderPipeline-
+    * Descriptor: on this Mac, 2026-12-01). Metal requires it of a vertex
+    * function that writes the render target array or viewport index.
+    */
+   uint32_t input_topology;
+   /*
+    * Tessellation, written only when `tessellated` (settings 12 partition
+    * mode, 13 most factor, 16 control point index type, 17 factor step
+    * function, 18 output winding; Metal's numbers, read from Metal's own
+    * serializer on the Mac, 2026-12-01: it writes the most factor once any
+    * of the others differs from its default, and a setting at its default
+    * not at all).
+    */
+   bool tessellated;
+   uint32_t partition_mode, max_factor, control_point_index_type, factor_step, output_winding;
 };
 
 void pvg_wire_render_pipeline_init(struct pvg_wire_render_pipeline *pipeline);

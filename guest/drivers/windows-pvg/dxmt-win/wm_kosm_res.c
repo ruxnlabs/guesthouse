@@ -11,7 +11,6 @@
 #define MOST_PRIV_SLABS		128u
 #define MOST_PRIV_FREE		512u
 #define MOST_PRIV_RETIRE	1024u
-#define WM_KOSM_GPU_ADDR_64K	(1u << 20)
 
 struct priv_block {
 	uint64_t offset;
@@ -337,7 +336,7 @@ struct WMTSizeAndAlign wm_kosm_heap_buf_size_align(uint64_t length, enum WMTReso
 	uint64_t aligned = align_up(length ? length : 256, 256);
 
 	sa.size = aligned > 0xffffffffULL ? 0xffffffffu : (uint32_t)aligned;
-	sa.align = (options & WM_KOSM_GPU_ADDR_64K) ? 65536u : 4096u;
+	sa.align = (options & WMTResourceRuxnGpuAddress64K) ? 65536u : 4096u;
 	return sa;
 }
 
@@ -563,32 +562,20 @@ obj_handle_t wm_kosm_heap_new_texture(obj_handle_t heap_h, struct WMTTextureInfo
 	uint32_t tid = wm_kosm_alloc_id(true);
 	uint64_t res_id = 0;
 	uint32_t levels = 1;
-	bool on_heap = false;
 	obj_handle_t h;
+
+	(void)offset;
 
 	if (!heap || heap->u.kosm.subkind != WK_HEAP || !tid) {
 		if (tid)
 			wm_kosm_free_id(tid);
 		return 0;
 	}
-	if (heap->u.kosm.is_private) {
-		if (send_create_texture(tid, info, heap->u.kosm.id,
-					(uint32_t)(heap->u.kosm.heap_shift + offset),
-					info->width, info->height,
-					KOSM_TEXTURE_OPTIMIZED | KOSM_TEXTURE_HEAP, 0,
-					&res_id, &levels)) {
-			on_heap = true;
-		} else {
-			wm_kosm_defer_id_destroy(tid, wm_kosm_last_commit());
-			tid = wm_kosm_alloc_id(true);
-		}
-	}
-	if (!on_heap && (!tid || !send_create_texture(tid, info, KOSM_REGION_PRIVATE, 0,
-						      info->width, info->height,
-						      KOSM_TEXTURE_OPTIMIZED, 0,
-						      &res_id, &levels))) {
-		if (tid)
-			wm_kosm_defer_id_destroy(tid, wm_kosm_last_commit());
+	if (!send_create_texture(tid, info, KOSM_REGION_PRIVATE, 0,
+				 info->width, info->height,
+				 KOSM_TEXTURE_OPTIMIZED, 0,
+				 &res_id, &levels)) {
+		wm_kosm_defer_id_destroy(tid, wm_kosm_last_commit());
 		return 0;
 	}
 	h = new_object(K_TEXTURE);
@@ -605,10 +592,6 @@ obj_handle_t wm_kosm_heap_new_texture(obj_handle_t heap_h, struct WMTTextureInfo
 	k->tex_info.pixel_format = wm_base_format(info->pixel_format);
 	k->tex_levels = levels;
 	k->resource_id = res_id;
-	if (on_heap) {
-		k->over = heap_h;
-		objects[heap_h].references++;
-	}
 	info->gpu_resource_id = res_id;
 	return h;
 }
@@ -616,7 +599,7 @@ obj_handle_t wm_kosm_heap_new_texture(obj_handle_t heap_h, struct WMTTextureInfo
 obj_handle_t wm_kosm_new_buffer(struct WMTBufferInfo *info, bool visibility_next)
 {
 	bool want_priv = !visibility_next && (info->options & 0xf0) == WMTResourceStorageModePrivate;
-	bool gpu64k = (info->options & WM_KOSM_GPU_ADDR_64K) != 0;
+	bool gpu64k = (info->options & WMTResourceRuxnGpuAddress64K) != 0;
 	obj_handle_t h;
 	struct wm_kosm_obj *k;
 
@@ -660,7 +643,7 @@ obj_handle_t wm_kosm_new_buffer(struct WMTBufferInfo *info, bool visibility_next
 		k->is_private = true;
 		k->size = info->length;
 		k->gpu_address = gpu;
-		k->fresh = true;
+		k->fresh = (alen == 0);
 		if (hid && alen) {
 			k->region_id = hid;
 			k->slab_offset = (uint32_t)hoff;

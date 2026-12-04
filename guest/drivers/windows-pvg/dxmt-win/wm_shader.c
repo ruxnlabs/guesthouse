@@ -38,6 +38,8 @@
 #include "airconv_public.h"
 #include "winemetal_pvg.h"
 
+void wm_passprof_compiled(const void *library, size_t length, uint64_t dxbc1, uint64_t dxbc2);	// wm_internal.h
+
 #include "triangle_dxbc.h"
 // Built without the stand-in (build.sh with RUXN_STANDIN=0), there are no
 // libraries to answer the triangle with, and RUXN_SHADERS=standin refuses.
@@ -75,6 +77,11 @@ static inline void *from_sm50_ptr64(sm50_ptr64_t p)
 // airconv's functions, under the names build.sh gives them.
 int airconv_SM50Initialize(const void *, size_t, sm50_shader_t *, struct MTL_SHADER_REFLECTION *,
 			   sm50_error_t *);
+static int standin_none(const char *what, sm50_error_t *error);
+int airconv_SM50InitializeFoldedVertex(const void *, size_t, const void *, size_t, sm50_shader_t *,
+				       struct MTL_SHADER_REFLECTION *, sm50_error_t *);
+int airconv_SM50InitializeFoldedVertexEx(const void *, size_t, const void *, size_t, sm50_shader_t *,
+					 struct MTL_SHADER_REFLECTION *, sm50_error_t *, uint32_t *);
 void airconv_SM50Destroy(sm50_shader_t);
 int airconv_SM50Compile(sm50_shader_t, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *, const char *,
 			sm50_bitcode_t *, sm50_error_t *);
@@ -106,7 +113,10 @@ static volatile LONG cache_hits;
 static volatile LONG cache_misses;
 
 #define AIR_CACHE_MAGIC		0x43415852u	// "RXAC"
-#define AIR_CACHE_VERSION	1u
+// Raised with every change to what the translator makes of the same shader
+// (2: DXIL shift amounts taken modulo the width, 2026-12-02): a cached
+// library of an older translator must not be used.
+#define AIR_CACHE_VERSION	3u
 #define AIR_CACHE_MAX_BYTES	(64u * 1024u * 1024u)
 
 static void ensure_cache_dir(void)
@@ -404,6 +414,7 @@ static void sha256_bytes(const void *data, size_t len, uint8_t out[32])
 
 struct wm_shader_wrap {
 	sm50_shader_t inner;
+	uint64_t dxbc_fnv;	// the name its DXBC has in a dump (wm_passprof.c)
 	uint8_t dxbc_sha[32];
 	size_t dxbc_size;
 };
@@ -532,7 +543,7 @@ static bool hash_compile_key(const char *tag, const struct wm_shader_wrap *s1,
 			     struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *args,
 			     const char *fn, char key_hex[33])
 {
-	static const char schema[] = "ruxn-air-cache-v1";
+	static const char schema[] = "ruxn-air-cache-v3";	// with AIR_CACHE_VERSION
 	struct wm_sha256 ctx;
 	uint8_t digest[32];
 	uint32_t fn_len;
@@ -658,10 +669,71 @@ SHADER_API int SM50Initialize(const void *pBytecode, size_t BytecodeSize, sm50_s
 	}
 	w->inner = inner;
 	w->dxbc_size = BytecodeSize;
+	w->dxbc_fnv = hash;
 	sha256_bytes(pBytecode, BytecodeSize, w->dxbc_sha);
 	*ppShader = to_sm50_ptr64(w);
 	dump(hash, ".dxbc", pBytecode, BytecodeSize);
 	return 0;
+}
+
+// A vertex shader with a pass-through geometry shader folded in (airconv;
+// the device has no mesh stage). Cached by the pair: the key is the SHA-256
+// of the two shaders' own SHA-256s.
+// The N-layer kind too (SM50InitializeFoldedVertexEx: *pMultiplier = N).
+SHADER_API int SM50InitializeFoldedVertexEx(const void *pVertex, size_t VertexSize, const void *pGeometry,
+					    size_t GeometrySize, sm50_shader_t *ppShader,
+					    struct MTL_SHADER_REFLECTION *pRefl, sm50_error_t *ppError,
+					    uint32_t *pMultiplier)
+{
+	sm50_shader_t inner = SM50_PTR64_NULL;
+	struct wm_shader_wrap *w;
+	uint8_t pair[64];
+	uint32_t n = 1;
+	int failed;
+
+	if (wm_shader_standin())
+		return standin_none("SM50InitializeFoldedVertex", ppError);
+	failed = airconv_SM50InitializeFoldedVertexEx(pVertex, VertexSize, pGeometry, GeometrySize, &inner, pRefl,
+						      ppError, &n);
+	if (pMultiplier)
+		*pMultiplier = n;
+	pvg_log("SM50InitializeFoldedVertex: vs FNV-1a %016llx, gs FNV-1a %016llx: %s, %u layers",
+		(unsigned long long)fnv1a(pVertex, VertexSize), (unsigned long long)fnv1a(pGeometry, GeometrySize),
+		failed ? "refused" : "folded", n);
+	if (failed)
+		return failed;
+	w = malloc(sizeof(*w));
+	if (!w) {
+		airconv_SM50Destroy(inner);
+		return 1;
+	}
+	w->inner = inner;
+	w->dxbc_size = VertexSize + GeometrySize;
+	w->dxbc_fnv = 0;
+	sha256_bytes(pVertex, VertexSize, pair);
+	sha256_bytes(pGeometry, GeometrySize, pair + 32);
+	sha256_bytes(pair, sizeof(pair), w->dxbc_sha);
+	*ppShader = to_sm50_ptr64(w);
+	return 0;
+}
+
+SHADER_API int SM50InitializeFoldedVertex(const void *pVertex, size_t VertexSize, const void *pGeometry,
+					  size_t GeometrySize, sm50_shader_t *ppShader,
+					  struct MTL_SHADER_REFLECTION *pRefl, sm50_error_t *ppError)
+{
+	sm50_shader_t inner = SM50_PTR64_NULL;
+	int failed;
+
+	if (wm_shader_standin())
+		return standin_none("SM50InitializeFoldedVertex", ppError);
+	// The pass-through kind only: fold, and refuse an N-layer result.
+	failed = airconv_SM50InitializeFoldedVertex(pVertex, VertexSize, pGeometry, GeometrySize, &inner, pRefl,
+						    ppError);
+	if (failed)
+		return failed;
+	airconv_SM50Destroy(inner);
+	return SM50InitializeFoldedVertexEx(pVertex, VertexSize, pGeometry, GeometrySize, ppShader, pRefl, ppError,
+					    NULL);
 }
 
 SHADER_API void SM50Destroy(sm50_shader_t pShader)
@@ -716,6 +788,7 @@ static int compile_with_cache(const char *tag, sm50_shader_t s1, sm50_shader_t s
 					FunctionName ? FunctionName : "", cached_size, (long)hits,
 					(long)cache_misses);
 				dump(fnv1a(cached, cached_size), ".metallib", cached, cached_size);
+				wm_passprof_compiled(cached, cached_size, w1->dxbc_fnv, w2 ? w2->dxbc_fnv : 0);
 				return 0;
 			}
 			free(cached);
@@ -754,6 +827,7 @@ static int compile_with_cache(const char *tag, sm50_shader_t s1, sm50_shader_t s
 			(unsigned long long)fnv1a(out_data, (size_t)out.Size));
 	}
 	dump(fnv1a(out_data, (size_t)out.Size), ".metallib", out_data, (size_t)out.Size);
+	wm_passprof_compiled(out_data, (size_t)out.Size, w1->dxbc_fnv, w2 ? w2->dxbc_fnv : 0);
 	return 0;
 }
 
@@ -859,3 +933,5 @@ SHADER_API void SM50GetArgumentsInfo(sm50_shader_t pShader, struct MTL_SM50_SHAD
 	if (!wm_shader_standin() && w)
 		airconv_SM50GetArgumentsInfo(w->inner, pConstantBuffers, pArguments);
 }
+
+#include "wm_shader_stages.inc"

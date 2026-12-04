@@ -118,6 +118,21 @@ void pvg_log(const char *format, ...)
 	}
 	if (n > (int)sizeof(line) - 3)
 		n = sizeof(line) - 3;
+	// A failure goes to the user-mode driver's log too, which runs collect
+	// (inside a game this log goes to the kernel): the first 256, then
+	// every 256th.
+	if (!strncmp(format, "FAILED", 6) && wm_tracing()) {
+		line[n] = 0;
+		wm_trace_say("failed", line);
+	} else if (!strncmp(format, "FAILED", 6)) {
+		static volatile LONG said;
+		LONG count = InterlockedIncrement(&said);
+
+		if (count <= 256 || !(count % 256)) {
+			line[n] = 0;
+			wm_umd_line(line);
+		}
+	}
 	line[n++] = '\r';
 	line[n++] = '\n';
 	if (log_file != INVALID_HANDLE_VALUE)
@@ -178,20 +193,119 @@ static void open_log(HINSTANCE self)
 			       FILE_ATTRIBUTE_NORMAL, NULL);
 }
 
-// Notes (dropped state and the like) are logged once each.
-static const char *noted[64];
+// A line for the user-mode driver's log (RUXNUMD_LOG) as well: inside a
+// game winemetal's own log goes to the kernel, which no run collects.
+void wm_umd_line(const char *line)
+{
+	static void(WINAPI *umd_line)(const char *);
+	static bool looked;
+
+	if (!looked) {
+		HMODULE umd = GetModuleHandleW(L"ruxnumd.dll");
+
+		if (!umd)
+			umd = GetModuleHandleW(L"ruxnumd32.dll");
+		if (umd)
+			umd_line = (void(WINAPI *)(const char *))(void *)GetProcAddress(umd, "RuxnUmdLogLine");
+		// The 32-bit driver exports it with its stdcall decoration.
+		if (umd && !umd_line)
+			umd_line = (void(WINAPI *)(const char *))(void *)GetProcAddress(umd, "_RuxnUmdLogLine@4");
+		looked = true;
+	}
+	if (umd_line)
+		umd_line(line);
+}
+
+// Notes (dropped state and the like) and refusals (a command buffer not
+// submitted, and why): each distinct one logged the first time, here and
+// in the user-mode driver's log, and counted; the counts go with the
+// "alive" line.
+#define MOST_NOTED 64
+static const char *noted[MOST_NOTED];
+static unsigned noted_times[MOST_NOTED];
 static unsigned noted_count;
+static char refused[MOST_NOTED][160];
+static unsigned refused_times[MOST_NOTED];
+static unsigned refused_count;
 
 void note_once(const char *what)
 {
+	char line[200];
 	unsigned i;
 
+	wm_trace_say("dropped or changed", what);
 	for (i = 0; i < noted_count; i++)
-		if (noted[i] == what || !strcmp(noted[i], what))
+		if (noted[i] == what || !strcmp(noted[i], what)) {
+			noted_times[i]++;
 			return;
-	if (noted_count < 64)
-		noted[noted_count++] = what;
+		}
+	if (noted_count < MOST_NOTED) {
+		// A copy: a note may be made in a caller's buffer.
+		char *copy = _strdup(what);
+
+		noted_times[noted_count] = 1;
+		noted[noted_count++] = copy ? copy : "(no memory for the note)";
+	}
 	pvg_log("dropped: %s", what);
+	snprintf(line, sizeof(line), "dropped (first time): %s", what);
+	wm_umd_line(line);
+}
+
+// The first use of a feature that is carried (a kind of texture, a view):
+// a line once, here and in the user-mode driver's log, not counted as
+// anything dropped.
+void note_first(const char *what)
+{
+	static const char *seen[MOST_NOTED];
+	static unsigned seen_count;
+	char line[200];
+	unsigned i;
+
+	for (i = 0; i < seen_count; i++)
+		if (seen[i] == what || !strcmp(seen[i], what))
+			return;
+	if (seen_count < MOST_NOTED)
+		seen[seen_count++] = what;
+	pvg_log("first: %s", what);
+	snprintf(line, sizeof(line), "first (carried): %s", what);
+	wm_umd_line(line);
+}
+
+void wm_note_refused(const char *kind, const char *why)
+{
+	char line[220];
+	unsigned i;
+
+	snprintf(line, sizeof(line), "%s encoder refused, its command buffer not submitted", kind);
+	wm_trace_say(line, why);
+	for (i = 0; i < refused_count; i++)
+		if (!strcmp(refused[i], why)) {
+			refused_times[i]++;
+			return;
+		}
+	if (refused_count < MOST_NOTED) {
+		snprintf(refused[refused_count], sizeof(refused[0]), "%s", why);
+		refused_times[refused_count++] = 1;
+	}
+	snprintf(line, sizeof(line), "command buffer not submitted (first time), %s encoder: %s", kind, why);
+	wm_umd_line(line);
+}
+
+static void say_noted(void)
+{
+	char line[200];
+	unsigned i;
+
+	for (i = 0; i < refused_count; i++) {
+		snprintf(line, sizeof(line), "refused %u times: %s", refused_times[i], refused[i]);
+		pvg_log("%s", line);
+		wm_umd_line(line);
+	}
+	for (i = 0; i < noted_count; i++) {
+		snprintf(line, sizeof(line), "dropped %u times: %s", noted_times[i], noted[i]);
+		pvg_log("%s", line);
+		wm_umd_line(line);
+	}
 }
 
 
@@ -217,6 +331,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 		open_log(instance);
 		pvg_log("winemetal over ruxnpvg: loaded");
 	} else if (reason == DLL_PROCESS_DETACH) {
+		wm_residency_say();
 		wm_memory_report();
 		pvg_log("winemetal over ruxnpvg: unloaded");
 	}
@@ -258,6 +373,7 @@ BOOL wm_control(const char *what, DWORD code, const void *in, DWORD in_size, voi
 		if (status == TASK_GONE && !InterlockedExchange(&device_lost, 1))
 			pvg_log("the task is gone (a power-down): the device is lost");
 		pvg_log("FAILED: control %s: status 0x%08lx", what, (unsigned long)status);
+		wm_last_status = status;
 		return FALSE;
 	}
 	return TRUE;
@@ -338,6 +454,7 @@ bool create_object(uint32_t number, ULONG kind, const struct memory *m, ULONG fl
 		pvg_log("FAILED: that was object %u of kind %lu", number, kind);
 		return false;
 	}
+	wm_census_made(number, kind, tail, tail_size);
 	return true;
 }
 
@@ -361,6 +478,7 @@ bool wm_create_bare_object(uint32_t number, ULONG kind, ULONG handle, const void
 		pvg_log("FAILED: that was object %u of kind %lu over nothing of its own", number, kind);
 		return false;
 	}
+	wm_census_made(number, kind, tail, tail_size);
 	return true;
 }
 
@@ -380,11 +498,19 @@ void wm_say_live_now_and_then(void)
 		object_count - 1 - wm_free_handle_count(), (unsigned long long)objects_destroyed,
 		(unsigned long long)wm_allocated_bytes());
 	wm_memory_say_live();
+	wm_residency_say();
+	wm_passprof_say();
+	say_noted();
 }
 
 // Object numbers given back by destroyed objects, used again first.
 uint32_t free_numbers[TASK_NUMBERS_KEPT];
 unsigned free_number_count;
+
+uint32_t wm_numbers_taken(void)
+{
+	return next_number - 1;
+}
 
 uint32_t wm_take_number(void)
 {
@@ -404,7 +530,12 @@ retry:
 			retried = true;
 			goto retry;
 		}
-		pvg_log("FAILED: out of object numbers (%llu)", max_objects);
+		{
+			char census[400];
+
+			wm_census(census, sizeof(census));
+			pvg_log("FAILED: out of object numbers (%llu): %s", max_objects, census);
+		}
 		return 0;
 	}
 	// How near the task's table is to full, said when it passes these

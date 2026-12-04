@@ -187,8 +187,9 @@ static BOOLEAN mode_matches_entry(const RUXNWDDM_ADAPTER *a, const RUXNWDDM_MODE
 	return TRUE;
 }
 
-static NTSTATUS add_source_mode(const DXGK_VIDPNSOURCEMODESET_INTERFACE *set_if,
-				D3DKMDT_HVIDPNSOURCEMODESET set, ULONG width, ULONG height)
+static NTSTATUS add_source_mode_fmt(const DXGK_VIDPNSOURCEMODESET_INTERFACE *set_if,
+				    D3DKMDT_HVIDPNSOURCEMODESET set, ULONG width, ULONG height,
+				    D3DDDIFORMAT format, ULONG bpp, D3DKMDT_COLOR_BASIS basis)
 {
 	D3DKMDT_VIDPN_SOURCE_MODE *mode;
 	NTSTATUS status;
@@ -200,9 +201,9 @@ static NTSTATUS add_source_mode(const DXGK_VIDPNSOURCEMODESET_INTERFACE *set_if,
 	mode->Format.Graphics.PrimSurfSize.cx = width;
 	mode->Format.Graphics.PrimSurfSize.cy = height;
 	mode->Format.Graphics.VisibleRegionSize = mode->Format.Graphics.PrimSurfSize;
-	mode->Format.Graphics.Stride = width * RUXNWDDM_BYTES_PER_PIXEL;
-	mode->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
-	mode->Format.Graphics.ColorBasis = D3DKMDT_CB_SCRGB;
+	mode->Format.Graphics.Stride = width * bpp;
+	mode->Format.Graphics.PixelFormat = format;
+	mode->Format.Graphics.ColorBasis = basis;
 	mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
 	status = set_if->pfnAddMode(set, mode);
 	if (!NT_SUCCESS(status)) {
@@ -210,6 +211,20 @@ static NTSTATUS add_source_mode(const DXGK_VIDPNSOURCEMODESET_INTERFACE *set_if,
 		if (status == STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET)
 			status = STATUS_SUCCESS;
 	}
+	return status;
+}
+
+static NTSTATUS add_source_mode(const RUXNWDDM_ADAPTER *a,
+				const DXGK_VIDPNSOURCEMODESET_INTERFACE *set_if,
+				D3DKMDT_HVIDPNSOURCEMODESET set, ULONG width, ULONG height)
+{
+	NTSTATUS status;
+
+	status = add_source_mode_fmt(set_if, set, width, height, D3DDDIFMT_A8R8G8B8,
+				     RUXNWDDM_BYTES_PER_PIXEL, D3DKMDT_CB_SCRGB);
+	if (NT_SUCCESS(status) && a->full)
+		status = add_source_mode_fmt(set_if, set, width, height, D3DDDIFMT_A16B16G16R16F,
+					     8, D3DKMDT_CB_SCRGB);
 	return status;
 }
 
@@ -225,6 +240,8 @@ static NTSTATUS add_target_mode(RUXNWDDM_ADAPTER *a, const DXGK_VIDPNTARGETMODES
 		return status;
 	fill_signal(a, &mode->VideoSignalInfo, m);
 	mode->Preference = preferred ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
+	if (a->full)
+		mode->WireFormatAndPreference.Rgb = 0x02 | 0x04 | 0x20;	// 8, 10, 16 bpc RGB
 	status = set_if->pfnAddMode(set, mode);
 	if (!NT_SUCCESS(status)) {
 		set_if->pfnReleaseModeInfo(set, mode);
@@ -342,7 +359,7 @@ static NTSTATUS cofunc_source(RUXNWDDM_ADAPTER *a, const DXGKARG_ENUMVIDPNCOFUNC
 		return status;
 
 	if (has_tgt) {
-		status = add_source_mode(set_if, set, tw, th);
+		status = add_source_mode(a, set_if, set, tw, th);
 	} else {
 		count = snapshot_modes(a, modes);
 		adopt = InterlockedCompareExchange(&a->adopt_preferred, 0, 0) != 0;
@@ -359,7 +376,7 @@ static NTSTATUS cofunc_source(RUXNWDDM_ADAPTER *a, const DXGKARG_ENUMVIDPNCOFUNC
 				}
 			}
 			if (!seen)
-				status = add_source_mode(set_if, set, modes[i].width, modes[i].height);
+				status = add_source_mode(a, set_if, set, modes[i].width, modes[i].height);
 		}
 	}
 	if (NT_SUCCESS(status))
@@ -597,10 +614,17 @@ NTSTATUS ruxnwddm_recommend_monitor_modes(RUXNWDDM_ADAPTER *a,
 		mode->Origin = D3DKMDT_MCO_DRIVER;
 		mode->Preference = i == 0 ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
 		mode->ColorBasis = D3DKMDT_CB_SRGB;
-		mode->ColorCoeffDynamicRanges.FirstChannel = 8;
-		mode->ColorCoeffDynamicRanges.SecondChannel = 8;
-		mode->ColorCoeffDynamicRanges.ThirdChannel = 8;
-		mode->ColorCoeffDynamicRanges.FourthChannel = 8;
+		if (a->full) {
+			mode->ColorCoeffDynamicRanges.FirstChannel = 10;
+			mode->ColorCoeffDynamicRanges.SecondChannel = 10;
+			mode->ColorCoeffDynamicRanges.ThirdChannel = 10;
+			mode->ColorCoeffDynamicRanges.FourthChannel = 0;
+		} else {
+			mode->ColorCoeffDynamicRanges.FirstChannel = 8;
+			mode->ColorCoeffDynamicRanges.SecondChannel = 8;
+			mode->ColorCoeffDynamicRanges.ThirdChannel = 8;
+			mode->ColorCoeffDynamicRanges.FourthChannel = 8;
+		}
 		status = set_if->pfnAddMode(args->hMonitorSourceModeSet, mode);
 		if (!NT_SUCCESS(status)) {
 			set_if->pfnReleaseModeInfo(args->hMonitorSourceModeSet, mode);

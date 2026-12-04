@@ -137,6 +137,33 @@ static void make(UMD_DEVICE *dev, UMD_VIEW *v, UMD_RESOURCE *r, UINT kind, const
 		umd_error(dev, hr, what);
 }
 
+// A resource opened from another process whose pixels are a display surface
+// is the texture its maker's driver put over that surface, and that texture
+// may be of another format than the one the runtime knows the shared
+// resource by: a 10-bit, RGBA8 or float swap chain buffer is shown through a
+// BGRA8 texture (umd12_present_convert.c). A view of the runtime's format
+// on it is refused by the inner device, and the opener, the desktop
+// compositor, then draws nothing where the window is. Sampling does not
+// depend on how the texels are stored, so the view takes the texture's own
+// format.
+static DXGI_FORMAT opened_surface_view_format(const UMD_RESOURCE *r, DXGI_FORMAT asked)
+{
+	if (!r || !r->opened || !r->surface_token || r->format != DXGI_FORMAT_B8G8R8A8_UNORM)
+		return asked;
+	switch (asked) {
+	case DXGI_FORMAT_B8G8R8A8_UNORM:
+	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+	case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+	case DXGI_FORMAT_B8G8R8X8_UNORM:
+	case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+	case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+		return asked;
+	default:
+		umd_log("view of an opened surface: the texture's own format in place of", (ULONG64)asked);
+		return DXGI_FORMAT_B8G8R8A8_UNORM;
+	}
+}
+
 static void APIENTRY create_rtv(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW *args,
 			       D3D10DDI_HRENDERTARGETVIEW hv, D3D10DDI_HRTRENDERTARGETVIEW rt)
 {
@@ -146,7 +173,7 @@ static void APIENTRY create_rtv(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDIARG_CREAT
 
 	UNREFERENCED_PARAMETER(rt);
 	umd_zero(v, sizeof(*v));
-	d->Format = args->Format;
+	d->Format = opened_surface_view_format(r, args->Format);
 	switch (args->ResourceDimension) {
 	case D3D10DDIRESOURCE_BUFFER:
 		d->ViewDimension = D3D11_RTV_DIMENSION_BUFFER;
@@ -231,7 +258,7 @@ static void APIENTRY create_srv(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDIARG_CREAT
 
 	UNREFERENCED_PARAMETER(rt);
 	umd_zero(v, sizeof(*v));
-	d->Format = args->Format;
+	d->Format = opened_surface_view_format(r, args->Format);
 	switch (args->ResourceDimension) {
 	case D3D10DDIRESOURCE_BUFFER:
 		d->ViewDimension = D3D11_SRV_DIMENSION_BUFFER;

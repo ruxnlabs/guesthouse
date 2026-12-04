@@ -3,7 +3,7 @@
 // WDDM Direct3D 12 shaders, root signatures, input layouts, pipeline state
 // objects (graphics and compute), and fixed-function state objects.
 
-#include "umd12.h"
+#include "umd12_trace.h"
 
 static UMD12_DEVICE *dev_of(D3D12DDI_HDEVICE h)
 {
@@ -269,8 +269,22 @@ static void convert_sig_entries(const D3D12DDIARG_SIGNATURE_ENTRY_0012 *src,
 	}
 }
 
-static void create_shader12(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_SHADER_0010 *args,
-			    D3D12DDI_HSHADER hs, BOOL is_pixel)
+// A whole container (DXBC magic first) is passed on as it is; otherwise
+// the code is DXBC tokens or a DXIL program, wrapped in a container with
+// the runtime's signatures (umd_dxbc.c).
+static void *copy_container(const UINT *code, SIZE_T *bytes)
+{
+	SIZE_T n = code[6];
+	void *copy = umd_alloc(n);
+
+	if (copy)
+		umd_copy(copy, code, n);
+	*bytes = n;
+	return copy;
+}
+
+void umd12_create_shader(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_SHADER_0010 *args,
+			    D3D12DDI_HSHADER hs, BOOL is_pixel, const char *ddi)
 {
 	UMD12_DEVICE *dev = dev_of(h);
 	UMD12_SHADER *sh = hs.pDrvPrivate;
@@ -282,6 +296,13 @@ static void create_shader12(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_SHADER_
 	if (!sh || !args || !args->pShaderCode)
 		return;
 	umd_zero(sh, sizeof(*sh));
+	if (args->pShaderCode[0] == UMD12_FOURCC_DXBC) {
+		sh->dxbc = copy_container(args->pShaderCode, &sh->bytes);
+		sh->hash = umd12_note_shader(ddi, args->pShaderCode, sh->dxbc, sh->bytes);
+		if (!sh->dxbc)
+			umd12_error(dev, E_OUTOFMEMORY, "umd12 CreateShader copy failed");
+		return;
+	}
 	umd_zero(&sig11, sizeof(sig11));
 	if (s) {
 		ni = s->NumInputSignatureEntries;
@@ -304,6 +325,7 @@ static void create_shader12(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_SHADER_
 	sh->dxbc = umd_dxbc_build(args->pShaderCode, &sig11, is_pixel, &sh->bytes);
 	umd_free(in_buf);
 	umd_free(out_buf);
+	sh->hash = umd12_note_shader(ddi, args->pShaderCode, sh->dxbc, sh->bytes);
 	if (!sh->dxbc)
 		umd12_error(dev, E_OUTOFMEMORY, "umd12 CreateShader dxbc_build failed");
 }
@@ -311,20 +333,37 @@ static void create_shader12(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_SHADER_
 static void APIENTRY create_vs12(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_SHADER_0010 *args,
 				 D3D12DDI_HSHADER hs)
 {
-	create_shader12(h, args, hs, FALSE);
+	umd12_create_shader(h, args, hs, FALSE, "CreateVertexShader");
 }
 
 static void APIENTRY create_ps12(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_SHADER_0010 *args,
 				 D3D12DDI_HSHADER hs)
 {
-	create_shader12(h, args, hs, TRUE);
+	umd12_create_shader(h, args, hs, TRUE, "CreatePixelShader");
 }
 
-static void APIENTRY create_other_shader12(D3D12DDI_HDEVICE h,
-					   const D3D12DDIARG_CREATE_SHADER_0010 *args,
-					   D3D12DDI_HSHADER hs)
+static void APIENTRY create_gs12(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_SHADER_0010 *args,
+				 D3D12DDI_HSHADER hs)
 {
-	create_shader12(h, args, hs, FALSE);
+	umd12_create_shader(h, args, hs, FALSE, "CreateGeometryShader");
+}
+
+static void APIENTRY create_cs12(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_SHADER_0010 *args,
+				 D3D12DDI_HSHADER hs)
+{
+	umd12_create_shader(h, args, hs, FALSE, "CreateComputeShader");
+}
+
+static void APIENTRY create_hull12(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_SHADER_0010 *args,
+				 D3D12DDI_HSHADER hs)
+{
+	umd12_create_shader(h, args, hs, FALSE, "CreateHullShader");
+}
+
+static void APIENTRY create_domain12(D3D12DDI_HDEVICE h, const D3D12DDIARG_CREATE_SHADER_0010 *args,
+				 D3D12DDI_HSHADER hs)
+{
+	umd12_create_shader(h, args, hs, FALSE, "CreateDomainShader");
 }
 
 static void APIENTRY destroy_shader12(D3D12DDI_HDEVICE h, D3D12DDI_HSHADER hs)
@@ -365,7 +404,7 @@ static HRESULT APIENTRY create_rootsig12(D3D12DDI_HDEVICE h,
 	HRESULT hr;
 
 	if (!rs || !args || !args->pRootSignature_1_1)
-		return E_INVALIDARG;
+		return umd12_ret("CreateRootSignature", E_INVALIDARG);
 	umd_zero(rs, sizeof(*rs));
 	s = args->pRootSignature_1_1;
 
@@ -376,13 +415,13 @@ static HRESULT APIENTRY create_rootsig12(D3D12DDI_HDEVICE h,
 	if (s->NumParameters) {
 		params = umd_alloc(s->NumParameters * sizeof(*params));
 		if (!params)
-			return E_OUTOFMEMORY;
+			return umd12_ret("CreateRootSignature", E_OUTOFMEMORY);
 	}
 	if (total_ranges) {
 		ranges = umd_alloc(total_ranges * sizeof(*ranges));
 		if (!ranges) {
 			umd_free(params);
-			return E_OUTOFMEMORY;
+			return umd12_ret("CreateRootSignature", E_OUTOFMEMORY);
 		}
 	}
 	if (s->NumStaticSamplers) {
@@ -390,7 +429,7 @@ static HRESULT APIENTRY create_rootsig12(D3D12DDI_HDEVICE h,
 		if (!samplers) {
 			umd_free(ranges);
 			umd_free(params);
-			return E_OUTOFMEMORY;
+			return umd12_ret("CreateRootSignature", E_OUTOFMEMORY);
 		}
 	}
 
@@ -458,18 +497,25 @@ static HRESULT APIENTRY create_rootsig12(D3D12DDI_HDEVICE h,
 
 	hr = umd12_inner_serialize_rootsig(&vd, &blob);
 	if (SUCCEEDED(hr) && blob) {
+		rs->hash = umd12_note_rootsig(ID3D10Blob_GetBufferPointer(blob),
+					      ID3D10Blob_GetBufferSize(blob));
 		hr = ID3D12Device_CreateRootSignature(
 			dev->inner, args->NodeMask ? args->NodeMask : 1,
 			ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob),
 			&IID_ID3D12RootSignature, (void **)&rs->inner);
 		ID3D10Blob_Release(blob);
+		if (SUCCEEDED(hr))
+			umd12_tr_rs_made(rs, &vd.Desc_1_1);
 	}
 	umd_free(samplers);
 	umd_free(ranges);
 	umd_free(params);
 	if (FAILED(hr))
-		umd_log("umd12 CreateRootSignature failed", (ULONG)hr);
-	return hr;
+		umd_logf("umd12 FAIL CreateRootSignature hr=%x rootsig %X parameters %u ranges %u "
+			 "samplers %u flags %x",
+			 (ULONG64)(ULONG)hr, rs->hash, (ULONG64)s->NumParameters, (ULONG64)total_ranges,
+			 (ULONG64)s->NumStaticSamplers, (ULONG64)s->Flags);
+	return umd12_ret("CreateRootSignature", hr);
 }
 
 static void APIENTRY destroy_rootsig12(D3D12DDI_HDEVICE h, D3D12DDI_HROOTSIGNATURE hrs)
@@ -477,6 +523,7 @@ static void APIENTRY destroy_rootsig12(D3D12DDI_HDEVICE h, D3D12DDI_HROOTSIGNATU
 	UMD12_ROOT_SIGNATURE *rs = hrs.pDrvPrivate;
 
 	UNREFERENCED_PARAMETER(h);
+	umd12_tr_rs_gone(rs);
 	if (rs && rs->inner) {
 		ID3D12RootSignature_Release(rs->inner);
 		rs->inner = NULL;
@@ -493,7 +540,7 @@ static SIZE_T APIENTRY calc_pso_size12(D3D12DDI_HDEVICE h,
 	return sizeof(UMD12_PIPELINE_STATE);
 }
 
-static HRESULT APIENTRY create_pso12(D3D12DDI_HDEVICE h,
+HRESULT APIENTRY umd12_create_pso(D3D12DDI_HDEVICE h,
 				     const D3D12DDIARG_CREATE_PIPELINE_STATE_0010 *args,
 				     D3D12DDI_HPIPELINESTATE hpso, D3D12DDI_HRTPIPELINESTATE hrt)
 {
@@ -505,8 +552,14 @@ static HRESULT APIENTRY create_pso12(D3D12DDI_HDEVICE h,
 
 	UNREFERENCED_PARAMETER(hrt);
 	if (!pso || !args)
-		return E_INVALIDARG;
+		return umd12_ret("CreatePipelineState", E_INVALIDARG);
 	umd_zero(pso, sizeof(*pso));
+	{
+		// An inner error line left from an earlier call is not this one's.
+		char stale[4];
+
+		umd_inner_error_take(stale, sizeof(stale));
+	}
 	rs = args->hRootSignature.pDrvPrivate;
 	cs = args->hComputeShader.pDrvPrivate;
 
@@ -520,9 +573,15 @@ static HRESULT APIENTRY create_pso12(D3D12DDI_HDEVICE h,
 		cd.NodeMask = args->NodeMask;
 		hr = ID3D12Device_CreateComputePipelineState(
 			dev->inner, &cd, &IID_ID3D12PipelineState, (void **)&pso->inner);
-		if (FAILED(hr))
-			umd_log("umd12 CreateComputePSO failed", (ULONG)hr);
-		return hr;
+		if (FAILED(hr)) {
+			umd12_log_compute_fail(hr, rs, cs);
+			if (umd12_standin_on())
+				hr = umd12_standin_compute(dev, &cd, &pso->inner);
+		} else
+			umd12_log_compute_made(rs, cs);
+		if (SUCCEEDED(hr))
+			umd12_tr_pso_made(pso, rs, cs, NULL, NULL);
+		return umd12_ret("CreatePipelineState", hr);
 	}
 
 	{
@@ -596,9 +655,19 @@ static HRESULT APIENTRY create_pso12(D3D12DDI_HDEVICE h,
 
 		hr = ID3D12Device_CreateGraphicsPipelineState(
 			dev->inner, &gd, &IID_ID3D12PipelineState, (void **)&pso->inner);
-		if (FAILED(hr))
-			umd_log("umd12 CreateGraphicsPSO failed", (ULONG)hr);
-		return hr;
+		{
+			const UMD12_SHADER *const stages[5] = { vs, ps, gs, hs, ds };
+
+			if (FAILED(hr)) {
+				umd12_log_graphics_fail(hr, &gd, rs, stages);
+				if (umd12_standin_on())
+					hr = umd12_standin_graphics(dev, &gd, &pso->inner);
+			} else
+				umd12_log_graphics_made(rs, stages);
+			if (SUCCEEDED(hr))
+				umd12_tr_pso_made(pso, rs, NULL, &gd, stages);
+		}
+		return umd12_ret("CreatePipelineState", hr);
 	}
 }
 
@@ -607,6 +676,7 @@ static void APIENTRY destroy_pso12(D3D12DDI_HDEVICE h, D3D12DDI_HPIPELINESTATE h
 	UMD12_PIPELINE_STATE *pso = hpso.pDrvPrivate;
 
 	UNREFERENCED_PARAMETER(h);
+	umd12_tr_pso_gone(pso);
 	if (pso && pso->inner) {
 		ID3D12PipelineState_Release(pso->inner);
 		pso->inner = NULL;
@@ -634,11 +704,11 @@ void umd12_fill_state_funcs(D3D12DDI_DEVICE_FUNCS_CORE_0022 *f)
 	f->pfnCalcPrivateShaderSize = calc_shader_size12;
 	f->pfnCreateVertexShader = create_vs12;
 	f->pfnCreatePixelShader = create_ps12;
-	f->pfnCreateGeometryShader = create_other_shader12;
-	f->pfnCreateComputeShader = create_other_shader12;
+	f->pfnCreateGeometryShader = create_gs12;
+	f->pfnCreateComputeShader = create_cs12;
 	f->pfnCalcPrivateTessellationShaderSize = calc_shader_size12;
-	f->pfnCreateHullShader = create_other_shader12;
-	f->pfnCreateDomainShader = create_other_shader12;
+	f->pfnCreateHullShader = create_hull12;
+	f->pfnCreateDomainShader = create_domain12;
 	f->pfnDestroyShader = destroy_shader12;
 
 	f->pfnCalcPrivateRootSignatureSize = calc_rootsig_size12;
@@ -646,6 +716,6 @@ void umd12_fill_state_funcs(D3D12DDI_DEVICE_FUNCS_CORE_0022 *f)
 	f->pfnDestroyRootSignature = destroy_rootsig12;
 
 	f->pfnCalcPrivatePipelineStateSize = calc_pso_size12;
-	f->pfnCreatePipelineState = create_pso12;
+	f->pfnCreatePipelineState = umd12_create_pso;
 	f->pfnDestroyPipelineState = destroy_pso12;
 }

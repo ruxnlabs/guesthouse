@@ -15,8 +15,9 @@
 #   ROOT is a build folder that holds
 #   .tools/llvm-mingw (llvm-mingw, LLVM 23), .venv/bin/{meson,cmake} and
 #   .tools/src/dxmt (DXMT at faa73e4). Everything new goes under ROOT/.tools.
-#   Steps (default: all, in this order): fetch llvm_mac llvm_win llvm_win_ec standin
+#   Steps (default: all, in this order): fetch llvm_mac llvm_win llvm_win_ec helpers
 #   airconv_mac airconv_win airconv_win_ec cleanup
+#   ("standin" can be named instead of "helpers" to force the stand-in.)
 #
 # Inputs
 #   LLVM 15.0.7 source, official release:
@@ -31,8 +32,23 @@
 # Patches (beside this script)
 #   llvm15-mingw.diff    LLVM 15 against llvm-mingw's newer libc++
 #   airconv-faa73e4.diff AIRCONV_STATIC: SM50* without dllimport/dllexport
+#   airconv-sm66.diff    shader model 6.6 handles, heap indexing, mid-block
+#                        discard (also in dxmt-faa73e4.diff, for DXMT's own)
 #   airconv-standin.ll   empty AIR module standing in for the three helper
-#                        shaders DXMT compiles with Xcode's Metal compiler
+#                        shaders DXMT compiles with Xcode's Metal compiler,
+#                        used only when that compiler is missing (helpers)
+#
+# Helper shaders (step helpers)
+#   DXMT's src/airconv/shaders/air_{msad,samplepos,tessellation}.metal,
+#   compiled as DXMT's meson does: xcrun -sdk macosx metal -std=metal3.1
+#   --target=air64-apple-macos14.0 -c, then xxd -i into air_*.h. Needs Xcode
+#   and its Metal toolchain component, which recent Xcode no longer installs
+#   by itself: xcodebuild -downloadComponent MetalToolchain (once per
+#   machine; a CI runner needs it as a setup step). Metal 3.1 AIR for macOS 14
+#   is what airconv's own modules use (air64-apple-macosx14.0.0), so the
+#   helpers link into every shader without a mismatch, and it loads on any
+#   host from macOS 14 on, macOS 27 included. Without the toolchain the
+#   stand-in is used, and tessellation, msad4 and GetSamplePosition fail.
 #
 # Linking airconv into another Windows DLL (no SM50* dllexport; the code
 # that includes airconv_public.h must define AIRCONV_STATIC):
@@ -110,6 +126,7 @@ step_fetch() {
   if [ ! -d "$AIRCONV_SRC" ]; then
     cp -c -R "$DXMT_SRC" "$AIRCONV_SRC" 2>/dev/null || cp -R "$DXMT_SRC" "$AIRCONV_SRC"
     patch -d "$AIRCONV_SRC" -p1 < "$HERE/airconv-faa73e4.diff"
+    patch -d "$AIRCONV_SRC" -p1 < "$HERE/airconv-sm66.diff"
   fi
 }
 
@@ -217,6 +234,26 @@ step_llvm_win_x86() {
   # shellcheck disable=SC2086
   ninja -C "$b" -j"$JOBS" $LLVM_LIBS
   llvm_install "$b" "$LLVM_WIN_X86"
+}
+
+# ---------------------------------------------------------------- helpers
+# The real helper shaders, or the stand-in with a warning when Xcode's Metal
+# compiler is missing.
+step_helpers() {
+  if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+    echo "WARNING: xcrun metal is not available (install Xcode, then: xcodebuild -downloadComponent MetalToolchain)." >&2
+    echo "WARNING: using the EMPTY STAND-IN helper shaders: tessellation (hull/domain), msad4 and GetSamplePosition WILL FAIL." >&2
+    step_standin
+    return
+  fi
+  say "helper shaders (xcrun metal, Metal 3.1, macOS 14)"
+  gen=$TOOLS/airconv-gen
+  mkdir -p "$gen"
+  for n in air_msad air_samplepos air_tessellation; do
+    xcrun -sdk macosx metal -std=metal3.1 --target=air64-apple-macos14.0 \
+      -c "$AIRCONV_SRC/src/airconv/shaders/$n.metal" -o "$gen/$n.air"
+    (cd "$gen" && cp "$n.air" "$n" && xxd -i "$n" > "$n.h" && rm "$n")
+  done
 }
 
 # ---------------------------------------------------------------- standin
@@ -360,7 +397,7 @@ step_cleanup() {
     "$AIRCONV_WIN_EC/obj" "$AIRCONV_WIN_X86/obj" "$AIRCONV_MAC"/*.o "$AIRCONV_WIN"/*.o
 }
 
-[ $# -gt 0 ] || set -- fetch llvm_mac llvm_win llvm_win_ec llvm_win_x86 standin airconv_mac airconv_win airconv_win_ec airconv_win_x86 cleanup
+[ $# -gt 0 ] || set -- fetch llvm_mac llvm_win llvm_win_ec llvm_win_x86 helpers airconv_mac airconv_win airconv_win_ec airconv_win_x86 cleanup
 for s in "$@"; do
   start=$(date +%s)
   "step_$s"

@@ -4,8 +4,9 @@
 // user-mode driver a shader's tokens and its input and output signatures
 // as separate pieces; DXMT, like the Direct3D API, takes a DXBC container.
 // This rebuilds one: an ISGN, an OSGN and the program chunk (SHDR for
-// shader model 4, SHEX for 5), checksummed as fxc does, so that any reader
-// may check it.
+// shader model 4, SHEX for 5, DXIL for 6, whose program the Direct3D 12
+// runtime hands over as the DXIL part's bytes, header first), checksummed
+// as fxc does, so that any reader may check it.
 //
 // The runtime's signatures carry system values and registers but no
 // semantic names, so names are made from them: a system value gets its own
@@ -196,7 +197,8 @@ void *umd_dxbc_build(const UINT *code, const D3D11_1DDIARG_STAGE_IO_SIGNATURES *
 	put32(out + osgn_at + 4, (UINT)osgn);
 	write_signature(out + osgn_at + CHUNK_HEAD_BYTES, out_count ? sig->pOutputSignature : NULL, out_count,
 			TRUE, pixel);
-	put32(out + program_at, major >= 5 ? FOURCC('S', 'H', 'E', 'X') : FOURCC('S', 'H', 'D', 'R'));
+	put32(out + program_at, major >= 6 ? FOURCC('D', 'X', 'I', 'L')
+				: major == 5 ? FOURCC('S', 'H', 'E', 'X') : FOURCC('S', 'H', 'D', 'R'));
 	put32(out + program_at + 4, (UINT)program);
 	umd_copy(out + program_at + CHUNK_HEAD_BYTES, code, program);
 	umd_dxbc_checksum(out, total, out + 4);

@@ -39,6 +39,7 @@
 #include <wchar.h>
 
 #include "triangle_dxbc.h"
+#include "d3d11occl.h"
 
 #define W 256
 #define H 256
@@ -449,5 +450,12 @@ int main(int argc, char **argv)
 	ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)staging, 0);
 	printf("d3d11tri: %lu of %d pixels not the clear colour, %lu of it, written to %s\n", lit, W * H, clear_count,
 	       out);
-	return lit && clear_count ? 0 : 1;
+	if (!lit || !clear_count)
+		return 1;
+	d3d11_uav_formats(device);
+	// Occlusion queries over the same draw, the triangle's pixel count known.
+	if (!quad && !clearview &&
+	    d3d11_occlusion(device, context, (ID3D11Resource *)target, (ID3D11Resource *)staging, lit))
+		return 1;
+	return 0;
 }

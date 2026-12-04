@@ -129,17 +129,27 @@ static HRESULT APIENTRY get_caps(D3D10DDI_HADAPTER adapter, const D3D10_2DDIARG_
 		D3D11DDI_SHADER_CAPS *caps = args->pData;
 
 		// Compute, as the runtime reads it at 11.0 (head of this file).
+		// Stencil reference from the pixel shader, ROVs and typed UAV
+		// loads of the additional formats: what DXMT's own D3D11 device
+		// reports (d3d11_inspection.cpp). Without the last the runtime
+		// refuses any shader flagged as using it, before the driver sees
+		// it (Wukong's -dx11 CreateComputeShader, E_INVALIDARG).
 		if (pipeline_level() >= PIPELINE_11_0)
-			caps->Caps = D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X;
+			caps->Caps = D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X |
+				     D3D11DDICAPS_SHADER_SPECIFIED_STENCIL_REF | D3D11DDICAPS_SHADER_ROVS |
+				     D3D11DDICAPS_SHADER_TYPED_UAV_LOAD_ADDITIONAL_FORMATS;
 		umd_log("GetCaps shader", caps->Caps);
 		break;
 	}
 	case D3D11_1DDICAPS_D3D11_OPTIONS: {
 		D3D11_1DDI_D3D11_OPTIONS_DATA *caps = args->pData;
 
-		// Asked of 11.1; DXMT's device answers it (it reports 11.1).
-		if (pipeline_level() >= PIPELINE_11_1)
-			caps->OutputMergerLogicOp = TRUE;
+		// Logic ops are an optional cap below 11.1. Reported at every
+		// level so that a blend state with one can be made (Unreal's
+		// renderer makes an XOR one and fails start-up without it);
+		// winemetal draws such pipelines as COPY, the wire having no
+		// logic operation. A stand-in.
+		caps->OutputMergerLogicOp = TRUE;
 		umd_log("GetCaps logic op", caps->OutputMergerLogicOp);
 		break;
 	}

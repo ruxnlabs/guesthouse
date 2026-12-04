@@ -105,7 +105,7 @@ HRESULT umd12_inner_create_device(UMD12_DEVICE *dev)
 
 	InitOnceExecuteOnce(&load12_once, load12, NULL, NULL);
 	if (!create_dxgi_factory1 || !create_d3d12_device)
-		return E_FAIL;
+		return umd12_ret("inner device: DLLs not loaded", E_FAIL);
 	hr = create_dxgi_factory1(&IID_IDXGIFactory1, (void **)&factory);
 	if (FAILED(hr) || !factory) {
 		umd_log("umd12 inner: CreateDXGIFactory1 failed", (ULONG)hr);
@@ -117,11 +117,12 @@ HRESULT umd12_inner_create_device(UMD12_DEVICE *dev)
 		IDXGIFactory1_Release(factory);
 		return FAILED(hr) ? hr : E_FAIL;
 	}
-	hr = create_d3d12_device((IUnknown *)adapter, D3D_FEATURE_LEVEL_11_0,
+	hr = create_d3d12_device((IUnknown *)adapter, UMD12_INNER_FEATURE_LEVEL,
 				 &IID_ID3D12Device, (void **)&dev->inner);
 	IDXGIAdapter1_Release(adapter);
 	IDXGIFactory1_Release(factory);
-	umd_log("umd12 inner: D3D12CreateDevice", (ULONG)hr);
+	umd_logf("umd12 inner D3D12CreateDevice at feature level %x hr=%x",
+		 (ULONG64)UMD12_INNER_FEATURE_LEVEL, (ULONG64)(ULONG)hr);
 	return hr;
 }
 
@@ -179,14 +180,16 @@ void umd12_unlock(UMD12_DEVICE *dev)
 
 HRESULT umd12_error(UMD12_DEVICE *dev, HRESULT hr, const char *what)
 {
+	HRESULT inner = hr;
+
 	if (umd12_inner_work_lost(dev))
 		hr = DXGI_ERROR_DEVICE_REMOVED;
 	else if (hr == E_OUTOFMEMORY || hr == E_INVALIDARG)
 		;
 	else
 		hr = E_FAIL;
-	if (what)
-		umd_log(what, (ULONG)hr);
+	umd_logf("umd12 FAIL %s inner hr=%x, runtime told %x", UMD_S(what ? what : "(unnamed)"),
+		 (ULONG64)(ULONG)inner, (ULONG64)(ULONG)hr);
 	if (dev && dev->core && dev->core->pfnSetErrorCb) {
 		D3D10DDI_HRTDEVICE hrt = { dev->runtime.handle };
 

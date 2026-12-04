@@ -213,6 +213,14 @@ static bool allocate_whole(ULONG64 length, enum wm_use use, struct memory *out)
 	return true;
 }
 
+// A buffer at offset 0 of an object of its own (a visibility buffer, which
+// the device writes only near its object's start). Under winemetal's lock.
+bool allocate_alone(ULONG64 length, enum wm_use use, struct memory *out)
+{
+	memset(out, 0, sizeof(*out));
+	return allocate_whole(length, use, out);
+}
+
 // Whole device pages (or 256-byte suballocations for small buffers) of a
 // buffer object: a free range given back before, else the untouched end of
 // a chunk (zeroed by the driver), else a new chunk; whole chunks are never
@@ -270,6 +278,122 @@ retry:
 	hand_out(c, c->used, length, use, true, out);
 	c->used += bytes;
 	return true;
+}
+
+// An aligned range in a chunk's free list: the first range with room for
+// `bytes` from an offset whose GPU address is a multiple of `align`, cut
+// out of it so that what lies before and after stays free.
+static bool take_free_aligned(unsigned index, ULONG64 bytes, ULONG64 align, ULONG64 *offset)
+{
+	struct chunk_free *f = &chunk_free[index];
+	ULONG64 base = chunks[index].gpu_address;
+	unsigned i;
+
+	for (i = 0; i < f->count; i++) {
+		struct range *r = &f->ranges[i];
+		ULONG64 at = ((base + r->offset + align - 1) & ~(align - 1)) - base;
+		ULONG64 end = r->offset + r->length;
+
+		if (at + bytes > end)
+			continue;
+		if (at == r->offset) {
+			r->offset += bytes;
+			r->length -= bytes;
+			if (!r->length) {
+				memmove(r, r + 1, (f->count - i - 1) * sizeof(*r));
+				f->count--;
+			}
+		} else if (at + bytes == end) {
+			r->length = at - r->offset;
+		} else {
+			// Cut from the middle: the part after becomes a range of its own.
+			if (f->count == MOST_FREE_RANGES)
+				continue;
+			memmove(r + 2, r + 1, (f->count - i - 1) * sizeof(*r));
+			f->count++;
+			r[1].offset = at + bytes;
+			r[1].length = end - (at + bytes);
+			r->length = at - r->offset;
+		}
+		*offset = at;
+		reused_bytes += bytes;
+		return true;
+	}
+	return false;
+}
+
+// No new chunk to be had: the allocator's ordinary range (which may drain
+// the GPU's work and try again), its address not aligned, said once.
+static bool unaligned(ULONG64 length, enum wm_use use, struct memory *out)
+{
+	static bool said;
+
+	if (!said) {
+		said = true;
+		pvg_log("FAILED: no chunk for an aligned range of %llu bytes; an unaligned one instead",
+			(unsigned long long)length);
+	}
+	return allocate(length, use, out);
+}
+
+// A buffer whose GPU address is a multiple of `align` (64 KiB for Direct3D
+// 12's buffers), whole pages long (its length is given as that, so that it
+// goes back to the list whole): cut from a chunk at an offset that gives such an address,
+// the pages skipped before it left free for others, so no memory is lost
+// beyond what a chunk's list cannot hold; a bigger one, a whole chunk
+// moved up inside a range that much larger. Under winemetal's lock.
+bool allocate_aligned(ULONG64 length, enum wm_use use, ULONG64 align, struct memory *out)
+{
+	ULONG64 bytes = rounded_for(length, WM_USE_HEAP), offset;
+	unsigned i;
+
+	memset(out, 0, sizeof(*out));
+	if (bytes + align > CHUNK_BYTES) {
+		struct chunk *c = idle_whole(bytes + align - PAGE);
+
+		if (!c)
+			c = new_chunk(bytes + align - PAGE);
+		if (!c)
+			return unaligned(length, use, out);
+		c->whole = true;
+		c->used = c->size;
+		offset = ((c->gpu_address + align - 1) & ~(align - 1)) - c->gpu_address;
+		hand_out(c, offset, length, use, true, out);
+		return true;
+	}
+	for (i = 0; i < chunk_count; i++)
+		if (chunks[i].handle && !chunks[i].whole && !chunks[i].small_buf &&
+		    take_free_aligned(i, bytes, align, &offset)) {
+			hand_out(&chunks[i], offset, bytes, use, false, out);
+			return true;
+		}
+	for (i = 0; i <= chunk_count; i++) {
+		struct chunk *c = i < chunk_count ? &chunks[i] : NULL;
+		ULONG64 at;
+
+		if (!c) {
+			c = new_chunk(CHUNK_BYTES);
+			if (!c)
+				return unaligned(length, use, out);
+		}
+		if (!c->handle || c->whole || c->small_buf)
+			continue;
+		at = ((c->gpu_address + c->used + align - 1) & ~(align - 1)) - c->gpu_address;
+		if (at + bytes > c->size)
+			continue;
+		// The pages skipped go to the free list (no longer known zero).
+		if (at > c->used) {
+			struct memory gap = { 0 };
+
+			hand_out(c, c->used, at - c->used, WM_USE_HEAP, false, &gap);
+			c->used = at;
+			wm_give_back(&gap);
+		}
+		hand_out(c, at, bytes, use, true, out);
+		c->used = at + bytes;
+		return true;
+	}
+	return unaligned(length, use, out);
 }
 
 // Gives an empty chunk back to the driver: its object deleted, then the
@@ -417,4 +541,21 @@ void wm_memory_report(void)
 	pvg_log("memory: %u chunks, %llu bytes; %llu bytes given back, %llu taken again, %llu ranges not kept",
 		chunk_count, (unsigned long long)allocated_bytes, (unsigned long long)given_back_bytes,
 		(unsigned long long)reused_bytes, (unsigned long long)lost_ranges);
+}
+
+// The driver's memory at a GPU address of the host's, and how much of its
+// chunk follows it (wm_capture.c). NULL for an address in no chunk.
+UCHAR *wm_memory_at(ULONG64 gpu_address, ULONG64 *room)
+{
+	unsigned i;
+
+	for (i = 0; i < chunk_count; i++) {
+		const struct chunk *c = &chunks[i];
+
+		if (c->handle && c->user && gpu_address >= c->gpu_address && gpu_address - c->gpu_address < c->size) {
+			*room = c->size - (gpu_address - c->gpu_address);
+			return c->user + (gpu_address - c->gpu_address);
+		}
+	}
+	return NULL;
 }

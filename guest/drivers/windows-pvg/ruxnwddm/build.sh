@@ -137,6 +137,10 @@ if [ "${RUXN_LAB_LOG:-0}" = 1 ] && [ -f "$src/umd_capture.c" ]; then
 	umd_capture=umd_capture
 fi
 mkdir -p "$out/umd-arm64" "$out/umd-arm64ec" "$out/umd-x86"
+# The package's version (DriverVer of ruxnwddm-full.inf), for the DLL's
+# version resource below and the D3D12 log's first line.
+umd_version=$(sed -n 's/^DriverVer *= *[^,]*,\([0-9.]*\).*/\1/p' "$src/ruxnwddm-full.inf")
+umd_version_flag="-DRUXNUMD_VERSION=\"$umd_version\""
 umd_objects=
 umd_ec_objects=
 umd_x86_objects=
@@ -144,18 +148,19 @@ umd_x86_objects=
 for file in umd_adapter umd_device umd_format umd_resource umd_present umd_stubs umd_log umd_util \
 		$umd_capture umd_inner umd_resource_inner umd_view umd_state umd_shader umd_draw umd_compute umd_blt umd_dxbc umd_md5 \
 		umd_residency umd_video \
-		umd12_inner umd12_adapter umd12_device umd12_resource umd12_state umd12_cmdlist umd12_present; do
+		umd12_inner umd12_adapter umd12_device umd12_resource umd12_state umd12_cmdlist umd12_present \
+		umd12_stubs umd12_diag umd12_tiled umd12_ddi0082 umd12_cmdpool umd12_query umd12_pipelib umd12_psolog umd12_heaplog umd12_stats umd12_standin umd12_probe umd12_trace umd12_trace_views umd12_trace_rec umd12_trace_pso umd12_trace_read umd12_present_convert umd12_async; do
 	# shellcheck disable=SC2086
-	"$umd_cc" $umd_arm64 $lab_log -c "$src/$file.c" -o "$out/umd-arm64/$file.o"
+	"$umd_cc" $umd_arm64 $lab_log $umd_version_flag -c "$src/$file.c" -o "$out/umd-arm64/$file.o"
 	umd_objects="$umd_objects $out/umd-arm64/$file.o"
 	if [ "$arm64x" = 1 ]; then
 		# shellcheck disable=SC2086
-		"$umd_cc" $umd_arm64ec $lab_log -c "$src/$file.c" -o "$out/umd-arm64ec/$file.o"
+		"$umd_cc" $umd_arm64ec $lab_log $umd_version_flag -c "$src/$file.c" -o "$out/umd-arm64ec/$file.o"
 		umd_ec_objects="$umd_ec_objects $out/umd-arm64ec/$file.o"
 	fi
 	if [ "$wow64" = 1 ]; then
 		# shellcheck disable=SC2086
-		"$umd_cc" $umd_x86 $lab_log -c "$src/$file.c" -o "$out/umd-x86/$file.o"
+		"$umd_cc" $umd_x86 $lab_log $umd_version_flag -c "$src/$file.c" -o "$out/umd-x86/$file.o"
 		umd_x86_objects="$umd_x86_objects $out/umd-x86/$file.o"
 	fi
 	if [ "${ANALYZE:-0}" = 1 ]; then
@@ -167,7 +172,6 @@ done
 # ruxnwddm-full.inf), so programs that ask the DLL (Edge's GPU page, dxdiag)
 # see the driver's version rather than 0.0.0.0.
 rc=${LLVM_RC:-$mingw_bin/llvm-rc}
-umd_version=$(sed -n 's/^DriverVer *= *[^,]*,\([0-9.]*\).*/\1/p' "$src/ruxnwddm-full.inf")
 umd_commas=$(echo "$umd_version" | tr . ,)
 cat > "$out/ruxnumd.rc" <<EOF_RC
 1 VERSIONINFO

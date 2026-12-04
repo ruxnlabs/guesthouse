@@ -8,17 +8,30 @@
 // ---------------------------------------------------------------------
 // Buffers and textures.
 
+// RuxnVisibilityBufferNext: the calling thread's next newBuffer is a
+// visibility result buffer, put at the start of an object of its own
+// (translate.c: the device writes results only within 256 KiB of it).
+static _Thread_local bool visibility_next;
+
+__declspec(dllexport) void WINAPI RuxnVisibilityBufferNext(void)
+{
+	visibility_next = true;
+}
+
 obj_handle_t MTLDevice_newBuffer(obj_handle_t dev, struct WMTBufferInfo *info)
 {
 	struct memory m;
 	obj_handle_t h = 0;
 	uint32_t number;
+	bool alone = visibility_next;
 
 	CALLED();
 	(void)dev;
 	if (wm_kosm_on) {
 		EnterCriticalSection(&lock);
-		h = wm_kosm_new_buffer(info, false);
+		alone = visibility_next;
+		visibility_next = false;
+		h = wm_kosm_new_buffer(info, alone);
 		LeaveCriticalSection(&lock);
 		return h;
 	}
@@ -31,9 +44,22 @@ obj_handle_t MTLDevice_newBuffer(obj_handle_t dev, struct WMTBufferInfo *info)
 	EnterCriticalSection(&lock);
 	if ((info->options & 0xf0) == WMTResourceStorageModePrivate)
 		note_once("private storage for a buffer: made shared, as pvgtri's are");
+	visibility_next = false;
 	// A range of a chunk: the chunk's object, at the range's offset.
-	if (allocate(info->length, WM_USE_BUFFER, &m)) {
+	// A Direct3D 12 buffer: a GPU address that is a multiple of 64 KiB.
+	if (alone ? allocate_alone(info->length, WM_USE_BUFFER, &m) :
+	    (info->options & WMTResourceRuxnGpuAddress64K) ? allocate_aligned(info->length, WM_USE_BUFFER, 64u << 10, &m) :
+							      allocate(info->length, WM_USE_BUFFER, &m)) {
 		number = m.chunk->number;
+		// A Direct3D 12 buffer reads zero when it is made, also over a
+		// range another object used before (r143: the 64-bit add test's
+		// buffer read the max test's bytes). The range is zeroed here,
+		// once, as a texture's is (wm_texture_memory_zero); a range
+		// handed out for the first time is zero already.
+		if ((info->options & WMTResourceRuxnGpuAddress64K) && !m.zeroed) {
+			memset(address(&m), 0, m.length);
+			m.zeroed = true;
+		}
 		h = new_object(K_BUFFER);
 		if (h) {
 			objects[h].u.buffer.memory = m;
@@ -199,6 +225,21 @@ static uint32_t whole_block_levels(uint32_t width, uint32_t height, uint32_t lev
 	return n;
 }
 
+// RUXN_TEXTURE_ATOMIC: 0 off, 1 on for every texture DXMT asks it for, -1
+// (unset) the default, RG32Uint textures only.
+static int texture_atomics_wanted(void)
+{
+	static int wanted = -2;
+	char value[4];
+
+	if (wanted == -2) {
+		wanted = -1;
+		if (GetEnvironmentVariableA("RUXN_TEXTURE_ATOMIC", value, sizeof(value)) == 1)
+			wanted = value[0] == '1' ? 1 : value[0] == '0' ? 0 : -1;
+	}
+	return wanted;
+}
+
 // The texture the device makes for DXMT's description: 2D, a 2D array, a
 // cube or a 3D texture, each with levels (harness/kinds.sh), or 2D
 // multisample of 2, 4 or 8 samples and one level (scenes msaa-small-clear,
@@ -241,6 +282,15 @@ bool wm_device_texture(const struct WMTTextureInfo *info, struct pvg_wire_textur
 	texture->levels = info->mipmap_level_count ? info->mipmap_level_count : 1;
 	texture->usage = info->usage & (WMTTextureUsageShaderRead | WMTTextureUsageShaderWrite |
 					WMTTextureUsageRenderTarget | WMTTextureUsagePixelFormatView);
+	// Texture atomics: on the RG32Uint backing of 64-bit typed UAVs,
+	// where Metal's 64-bit min/max need them (measured: the host device
+	// takes the bit, d3d12sm6 test 6 in pkg124); RUXN_TEXTURE_ATOMIC=0
+	// turns them off, =1 passes them for every texture DXMT asks them for
+	// (its R32 UAV textures too).
+	if ((info->usage & WMTTextureUsageShaderAtomic) &&
+	    (texture_atomics_wanted() == 1 ||
+	     (texture_atomics_wanted() < 0 && info->pixel_format == WMTPixelFormatRG32Uint)))
+		texture->usage |= WMTTextureUsageShaderAtomic;
 	if (info->options & 0xf0)
 		note_once("a texture's storage mode: kept shared, as pvgtri's (its content is the host's)");
 	// Depth and stencil are private, as the device took them in the
@@ -429,7 +479,7 @@ obj_handle_t MTLDevice_newTexture(obj_handle_t dev, struct WMTTextureInfo *info)
 				pvg_log("FAILED: the stencil half of a %ux%u depth-and-stencil texture", info->width,
 					info->height);
 			else if (split)
-				note_once("a depth-and-stencil texture: made as a depth and a stencil texture");
+				note_first("a depth-and-stencil texture: made as a depth and a stencil texture");
 		}
 	}
 	LeaveCriticalSection(&lock);
@@ -437,9 +487,9 @@ obj_handle_t MTLDevice_newTexture(obj_handle_t dev, struct WMTTextureInfo *info)
 		pvg_log("FAILED: newTexture %ux%u type %u format %u", info->width, info->height, (unsigned)info->type,
 			(unsigned)info->pixel_format);
 	else if (info->type != WMTTextureType2D && info->type != WMTTextureType2DMultisample)
-		note_once("a 2D array, cube or 3D texture");
+		note_first("a 2D array, cube or 3D texture");
 	if (h && block_bytes(info->pixel_format))
-		note_once("a block-compressed texture");
+		note_first("a block-compressed texture");
 	return h;
 }
 

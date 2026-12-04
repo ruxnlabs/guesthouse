@@ -4,7 +4,17 @@
 // swapchain presents cleanly to the inner surface and returns zero-copy
 // kernel allocations to d3d12core/dxgkrnl.
 
-#include "umd12.h"
+#include "umd12_trace.h"
+
+// Before a present: the work it shows done, so the kernel shows a finished
+// frame. A drain; or, when the queue marks its submits (umd12_async.c), its
+// kernel context made to wait on the GPU for every mark, which the present
+// queued after it waits behind: the caller does not wait.
+static void present_ready(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q)
+{
+	if (!umd12_async_order_present(dev, q))
+		umd12_queue_drain(q);
+}
 
 void APIENTRY umd12_cl_blt(D3D12DDI_HCOMMANDLIST hcl, const D3D12DDIARG_BLT *args)
 {
@@ -26,6 +36,8 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 	UMD12_COMMAND_LIST *cl = hcl.pDrvPrivate;
 	UMD12_COMMAND_QUEUE *q = hq.pDrvPrivate;
 	UMD12_RESOURCE *src = NULL, *dst = NULL;
+	BOOL said;
+	LONG frame;
 
 	if (!out)
 		return;
@@ -34,13 +46,26 @@ void APIENTRY umd12_cl_present(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOMMANDQUEUE
 		src = args->phSurfacesToPresent[0].hSurface.pDrvPrivate;
 	if (args)
 		dst = args->hDstResource.pDrvPrivate;
+	said = umd12_stats_frame(&frame);
+	// Draws aimed at what is presented, and the trace's window and
+	// readback (umd12_trace.c), before the present's own copy.
+	if (umd12_views_on)
+		umd12_tr_present(cl, q, src, dst, frame, said);
+	if (src)
+		umd12_first(UMD12_ST_EXECUTE, "Present source width, height/format", src->desc.Width,
+			    ((ULONG64)src->desc.Height << 32) | src->desc.Format);
 
+	umd12_probe_present(cl, q, src);
+	// A buffer of a format the display cannot show: drawn into its BGRA8
+	// texture over the surface first (umd12_present_convert.c).
+	if (src && src->display && cl)
+		umd12_present_convert(cl->dev, q, src);
 	if (dst && dst->inner && src && src->inner && dst != src && cl && cl->inner) {
 		ID3D12GraphicsCommandList_CopyResource(cl->inner, dst->inner, src->inner);
 		cl->has_present = TRUE;
 		out->AddedGpuWork = TRUE;
 	} else {
-		umd12_queue_drain(q);
+		present_ready(cl ? cl->dev : NULL, q);
 		out->AddedGpuWork = FALSE;
 	}
 	out->hSrcAllocation = src ? src->allocation : 0;
@@ -66,7 +91,7 @@ static HRESULT APIENTRY dxgi_present12(DXGI_DDI_ARG_PRESENT *args)
 
 	if (!dev || !dev->kt || !dev->kt->pfnPresentCb)
 		return E_FAIL;
-	umd12_queue_drain(dev->last_queue);
+	present_ready(dev, dev->last_queue);
 	umd_zero(&cb, sizeof(cb));
 	cb.hSrcAllocation = src ? src->allocation : 0;
 	cb.hDstAllocation = dst ? dst->allocation : 0;
@@ -85,7 +110,7 @@ static HRESULT APIENTRY dxgi_present1_12(DXGI_DDI_ARG_PRESENT1 *args)
 		return E_FAIL;
 	if (args->SurfacesToPresent && args->phSurfacesToPresent)
 		src = (UMD12_RESOURCE *)args->phSurfacesToPresent[0].hSurface;
-	umd12_queue_drain(dev->last_queue);
+	present_ready(dev, dev->last_queue);
 	umd_zero(&cb, sizeof(cb));
 	cb.hSrcAllocation = src ? src->allocation : 0;
 	cb.hDstAllocation = dst ? dst->allocation : 0;
@@ -108,6 +133,7 @@ static HRESULT APIENTRY dxgi_rotate12(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a
 		to->allocation = from->allocation;
 		to->kernel_resource = from->kernel_resource;
 		to->inner = from->inner;
+		to->display = from->display;
 		to->surface_token = from->surface_token;
 	}
 	{
@@ -116,8 +142,10 @@ static HRESULT APIENTRY dxgi_rotate12(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *a
 		last->allocation = first.allocation;
 		last->kernel_resource = first.kernel_resource;
 		last->inner = first.inner;
+		last->display = first.display;
 		last->surface_token = first.surface_token;
 	}
+	umd12_tr_rotated(args->Resources, (void *const *)args->pResources);
 	return S_OK;
 }
 
@@ -174,6 +202,24 @@ static HRESULT APIENTRY dxgi_overlay_group_caps12(
 	return S_OK;
 }
 
+// The only place a swap chain's colour space reaches this driver: an
+// ordinary flip-model present carries none (SetColorSpace1 is the
+// compositor's). Said once if anything but sRGB (G22 P709) is asked about;
+// buffers shown through a BGRA8 companion are clamped to 0..1 whatever
+// the colour space (umd12_present_convert.c).
+static HRESULT APIENTRY dxgi_overlay_colour_space12(DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT *args)
+{
+	static volatile LONG said;
+
+	if (!args)
+		return E_INVALIDARG;
+	args->Supported = args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+	if (!args->Supported && !InterlockedExchange(&said, 1))
+		umd_logf("umd12 a colour space other than sRGB asked about: %u, format %u (shown clamped as sRGB)",
+			 (ULONG64)args->ColorSpace, (ULONG64)args->Format);
+	return S_OK;
+}
+
 void umd12_fill_dxgi(void *table, SIZE_T bytes)
 {
 	DXGI_DDI_BASE_FUNCTIONS *f = table;
@@ -193,4 +239,7 @@ void umd12_fill_dxgi(void *table, SIZE_T bytes)
 		((DXGI1_3_DDI_BASE_FUNCTIONS *)table)->pfnGetMultiplaneOverlayGroupCaps =
 			dxgi_overlay_group_caps12;
 	}
+	if (bytes >= RTL_SIZEOF_THROUGH_FIELD(DXGI1_4_DDI_BASE_FUNCTIONS, pfnCheckMultiplaneOverlayColorSpaceSupport))
+		((DXGI1_4_DDI_BASE_FUNCTIONS *)table)->pfnCheckMultiplaneOverlayColorSpaceSupport =
+			dxgi_overlay_colour_space12;
 }

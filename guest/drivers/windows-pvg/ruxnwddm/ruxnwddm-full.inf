@@ -14,7 +14,7 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ruxn%
 CatalogFile = ruxnwddm-full.cat
-DriverVer = 12/04/2026,0.3.213.0
+DriverVer = 12/04/2026,0.3.218.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -94,8 +94,8 @@ HKR,, OpenGLFlagsWow,     0x00010001, 0x00000003
 HKR,, OpenGLVersion,      0x00010001, 0x00001000
 HKR,, OpenGLVersionWow,   0x00010001, 0x00001000
 
-; The device has no interrupt pin, only MSI, so it opts in, with two
-; messages as ruxnpvg asks.
+; The device has no interrupt pin, only MSI, so it opts in, with four
+; messages (0 graphics, 1 mapper, 2 Kosmodrom).
 [ruxnwddm_Install.NT.HW]
 AddReg = ruxnwddm_Msi
 
@@ -103,7 +103,7 @@ AddReg = ruxnwddm_Msi
 HKR, "Interrupt Management", , 0x00000010
 HKR, "Interrupt Management\MessageSignaledInterruptProperties", , 0x00000010
 HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
-HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 4 ; 0 graphics, 1 mapper, 2 Kosmodrom
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 4
 
 [ruxnwddm_Install.NT.Services]
 AddService = ruxnwddm, 0x00000002, ruxnwddm_Service
