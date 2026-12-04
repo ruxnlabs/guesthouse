@@ -132,6 +132,10 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
     let remoteDesktop: Bool?
     /// Saved SSH enabled flag (`remote-access.json`) for Windows or Linux machines.
     let ssh: Bool?
+    /// Whether virtual TPM 2.0 (`swtpm`) is enabled in the machine spec.
+    let tpm: Bool
+    /// Whether UEFI Secure Boot template firmware is enabled in the machine spec.
+    let secureBoot: Bool
 
     /// The way to the GPU the app shows for a Linux machine: what its file says, else `pvg`.
     var shownGuestGraphics: String { guestGraphics ?? "pvg" }
@@ -159,6 +163,8 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
         case guestAgent = "guest_agent"
         case remoteDesktop = "remote_desktop"
         case ssh
+        case tpm
+        case secureBoot = "secure_boot"
         case agentID = "id"
         case memoryMB = "memory_mb"
     }
@@ -197,6 +203,8 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
         guestAgent = try container.decodeIfPresent(String.self, forKey: .guestAgent)
         remoteDesktop = try container.decodeIfPresent(Bool.self, forKey: .remoteDesktop)
         ssh = try container.decodeIfPresent(Bool.self, forKey: .ssh)
+        tpm = try container.decodeIfPresent(Bool.self, forKey: .tpm) ?? false
+        secureBoot = try container.decodeIfPresent(Bool.self, forKey: .secureBoot) ?? false
     }
 }
 

@@ -31,6 +31,7 @@ struct OverviewTab: View {
             }
             OverviewHero(machine: machine)
             FactCards(machine: machine)
+            ResourceMonitorCard()
         }
         .task(id: "\(machine.agentID)-\(machineStatus.state)") {
             guard machine.startable, machineStatus.state == "failed" else {
