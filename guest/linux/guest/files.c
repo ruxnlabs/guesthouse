@@ -7,12 +7,18 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <linux/xarray.h>
 #include "nvfwd_guest.h"
 
 #define NV_MAJOR 195
+#define WAKE_WORD_BITS 64
 
+/* How soon a waiter asks again when the device can't wake it. */
 static unsigned long poll_ns = 20000;
 module_param(poll_ns, ulong, 0644);
+
+/* The files the device's interrupt can wake, by the id the device gave each. */
+static DEFINE_XARRAY_FLAGS(wake_files, XA_FLAGS_LOCK_IRQ);
 
 static long nvf_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
@@ -50,6 +56,10 @@ static int nvf_open_kind(struct file *file, int kind)
 	}
 	nf->fdid = rc;
 	nf->kind = kind;
+	init_waitqueue_head(&nf->pollq);
+	/* A file the interrupt can't find is asked about on the timer, as on a device without the wake. */
+	nf->woken = nv.wake && nf->fdid < NVFWD_WAKE_FILES &&
+		    !xa_err(xa_store_irq(&wake_files, nf->fdid, nf, GFP_KERNEL));
 	file->private_data = nf;
 	if (kind == NVFWD_DEV_UVM) {
 		nf->uvm_process = uvm_process_join();
@@ -136,9 +146,14 @@ static int nvf_open(struct inode *inode, struct file *file)
 static int nvf_release(struct inode *inode, struct file *file)
 {
 	struct nvf_file *nf = file->private_data;
-	int slot = slot_get();
-	struct nvfwd_req *r = slot_req(slot);
+	int slot;
+	struct nvfwd_req *r;
 
+	/* Before the close, as after it the device may give this id to the next file opened. */
+	if (nf->woken)
+		xa_erase_irq(&wake_files, nf->fdid);
+	slot = slot_get();
+	r = slot_req(slot);
 	r->op = NVFWD_OP_CLOSE;
 	r->fdid = nf->fdid;
 	kick(slot);
@@ -157,22 +172,54 @@ enum hrtimer_restart poll_tick(struct hrtimer *t)
 	return HRTIMER_NORESTART;
 }
 
+/*
+ * The device sets a file's bit once the host's file is ready, and then interrupts. Each word is taken
+ * whole, so a bit set while this runs is either in a word taken here or brings another interrupt.
+ */
+irqreturn_t nvf_wake_irq(int irq, void *unused)
+{
+	unsigned int word;
+
+	for (word = 0; word < NVFWD_WAKE_FILES / WAKE_WORD_BITS; word++) {
+		u64 ready;
+
+		if (!READ_ONCE(nv.wake_bits[word]))
+			continue;
+		ready = xchg(&nv.wake_bits[word], 0);
+		/* Held while waking, so a file can't be freed under it: release takes it out first. */
+		xa_lock(&wake_files);
+		for (; ready; ready &= ready - 1) {
+			struct nvf_file *nf = xa_load(&wake_files, word * WAKE_WORD_BITS + __ffs64(ready));
+
+			if (nf)
+				wake_up_all(&nf->pollq);
+		}
+		xa_unlock(&wake_files);
+	}
+	/* The vector is ours alone. One that finds no bits came after an earlier run took them. */
+	return IRQ_HANDLED;
+}
+
 static __poll_t nvf_poll(struct file *file, poll_table *pt)
 {
 	struct nvf_file *nf = file->private_data;
 	int slot, rc;
 	struct nvfwd_req *r;
 
+	/* A file the device wakes waits on the shared queue as well, for when the device can't watch it. */
+	if (nf->woken)
+		poll_wait(file, &nf->pollq, pt);
 	poll_wait(file, &nv.pollq, pt);
 	slot = slot_get();
 	r = slot_req(slot);
-	r->op = NVFWD_OP_POLL;
+	r->op = nf->woken ? NVFWD_OP_POLL_ARM : NVFWD_OP_POLL;
 	r->fdid = nf->fdid;
 	r->a0 = POLLIN | POLLPRI | POLLOUT;
 	kick(slot);
 	rc = r->ret;
 	slot_put(slot);
-	if (rc <= 0)
+	/* For a woken file 0 means the device watches it now, and an error that it couldn't. */
+	if (rc < 0 || (rc == 0 && !nf->woken))
 		hrtimer_start(&nv.poll_timer, ns_to_ktime(poll_ns), HRTIMER_MODE_REL);
 	return rc > 0 ? (__force __poll_t)rc : 0;
 }

@@ -74,6 +74,31 @@ static char *nv_devnode(const struct device *dev, umode_t *mode)
 
 static struct cdev cdev_nv, cdev_uvm;
 
+/*
+ * A device that wakes waiting files has a bitmap in BAR1 and an MSI. Without either, waiters ask again
+ * on a timer, as with a device from before the wake, so nothing here fails the probe.
+ */
+static void wake_setup(struct pci_dev *pdev)
+{
+	resource_size_t len = pci_resource_len(pdev, NVFWD_WAKE_BAR);
+
+	if (!(readl(nv.mmio + NVFWD_REG_FEATURES) & NVFWD_FEATURE_WAKE) || len < NVFWD_WAKE_FILES / 8)
+		return;
+	nv.wake_bits = memremap(pci_resource_start(pdev, NVFWD_WAKE_BAR), len, MEMREMAP_WB);
+	if (!nv.wake_bits)
+		return;
+	/* Bits left from before a reboot name files that are gone. */
+	memset(nv.wake_bits, 0, NVFWD_WAKE_FILES / 8);
+	/* The MSI is a write the device makes, so it has to be a bus master. */
+	pci_set_master(pdev);
+	if (pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI) < 1)
+		return;
+	if (devm_request_irq(&pdev->dev, pci_irq_vector(pdev, 0), nvf_wake_irq, 0, "nvfwd", NULL))
+		return;
+	nv.wake = true;
+	dev_info(&pdev->dev, "the device wakes waiting files\n");
+}
+
 static int nvf_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	dev_t uvm_dev;
@@ -97,6 +122,8 @@ static int nvf_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	spin_lock_init(&nv.lock);
 	init_waitqueue_head(&nv.pollq);
 	hrtimer_setup(&nv.poll_timer, poll_tick, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	/* Before the device nodes, so every file opened knows whether it is woken. */
+	wake_setup(pdev);
 
 	rc = register_chrdev_region(MKDEV(NV_MAJOR, 0), 256, "nvidia-frontend");
 	if (rc)

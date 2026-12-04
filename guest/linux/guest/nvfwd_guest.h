@@ -10,6 +10,7 @@
 
 #include <linux/fs.h>
 #include <linux/hrtimer.h>
+#include <linux/interrupt.h>
 #include <linux/pci.h>
 #include <linux/semaphore.h>
 #include <linux/wait.h>
@@ -35,6 +36,8 @@ struct nvf_file {
 	int kind;
 	u32 map_flags; /* NVOS33 flags of the last mapping aimed at this file */
 	int uvm_process; /* its place in uvm_processes */
+	wait_queue_head_t pollq; /* woken by the device's interrupt, when nv.wake */
+	bool woken; /* the interrupt can find this file, see nvf_wake_irq() */
 };
 
 struct nvf_map {
@@ -51,8 +54,10 @@ struct nvf_state {
 	struct semaphore free;
 	spinlock_t lock;
 	unsigned long used;
-	wait_queue_head_t pollq;
+	wait_queue_head_t pollq; /* every file's waiters, for a device that can't wake them itself */
 	struct hrtimer poll_timer;
+	u64 *wake_bits; /* BAR1: the ids of files the device found ready */
+	bool wake; /* the device wakes waiting files, NVFWD_FEATURE_WAKE */
 	struct class *cls;
 	int uvm_major;
 	struct device *dev;
@@ -119,5 +124,6 @@ void show_kernel_claim(void);
 /* files.c */
 extern const struct file_operations nvf_fops;
 enum hrtimer_restart poll_tick(struct hrtimer *t);
+irqreturn_t nvf_wake_irq(int irq, void *unused);
 
 #endif
