@@ -46,6 +46,7 @@ pub mod rules;
 pub mod scan_exclusions;
 pub mod screen_size;
 pub mod scroll;
+pub mod security;
 pub mod server;
 pub mod share;
 pub mod snapshots;

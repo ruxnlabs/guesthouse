@@ -142,6 +142,12 @@ struct Settings {
     /// Networking mode, port forwards, and optional custom MAC.
     #[serde(default)]
     network: crate::network::NetworkSettings,
+    /// Virtual TPM 2.0 (`swtpm`) enabled for this machine.
+    #[serde(default)]
+    tpm: bool,
+    /// Secure Boot firmware enabled for this machine.
+    #[serde(default)]
+    secure_boot: bool,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -206,6 +212,10 @@ pub struct Machine {
     pub remote_desktop: Option<bool>,
     /// Saved SSH enabled flag (`remote-access.json`) for Windows or Linux guests.
     pub ssh: Option<bool>,
+    /// Virtual TPM 2.0 enabled for this machine.
+    pub tpm: bool,
+    /// Secure Boot firmware enabled for this machine.
+    pub secure_boot: bool,
     #[serde(skip)]
     pub launch: Option<Launch>,
 }
@@ -324,6 +334,8 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         network: settings.network,
         remote_desktop: remote_access.remote_desktop,
         ssh: remote_access.ssh,
+        tpm: settings.tpm,
+        secure_boot: settings.secure_boot,
         launch,
     })
 }
@@ -519,6 +531,9 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
             })
             .collect(),
         network: settings.network.clone(),
+        tpm_state: settings.tpm.then(|| folder.join(crate::security::TPM_DIR)),
+        tpm_socket: settings.tpm.then(|| run_dir.join(crate::security::TPM_SOCKET)),
+        secure_boot: settings.secure_boot,
         run_dir,
     })
 }

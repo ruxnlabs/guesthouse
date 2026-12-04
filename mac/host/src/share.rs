@@ -286,6 +286,8 @@ mod tests {
             network: Default::default(),
             remote_desktop: None,
             ssh: None,
+            tpm: false,
+            secure_boot: false,
             launch: None,
         }];
 
