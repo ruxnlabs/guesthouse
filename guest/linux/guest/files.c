@@ -211,6 +211,15 @@ static const struct vm_operations_struct map_ops = {
 	.close = map_close,
 };
 
+static pgprot_t host_prot(pgprot_t prot, u64 caching)
+{
+	if (caching == NVFWD_MAP_CACHED)
+		return prot;
+	if (caching == NVFWD_MAP_WRITE_COMBINED)
+		return pgprot_writecombine(prot);
+	return pgprot_noncached(prot);
+}
+
 static int nvf_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct nvf_file *nf = file->private_data;
@@ -219,6 +228,7 @@ static int nvf_mmap(struct file *file, struct vm_area_struct *vma)
 	u64 len = vma->vm_end - vma->vm_start, off;
 	u32 caching = (nf->map_flags >> 23) & 7;
 	int slot, rc;
+	u64 host_caching;
 	pgprot_t prot;
 
 	m = kmalloc(sizeof(*m), GFP_KERNEL);
@@ -235,6 +245,7 @@ static int nvf_mmap(struct file *file, struct vm_area_struct *vma)
 	kick(slot);
 	rc = r->ret;
 	off = r->a3;
+	host_caching = r->a2;
 	slot_put(slot);
 	if (rc) {
 		kfree(m);
@@ -255,14 +266,24 @@ static int nvf_mmap(struct file *file, struct vm_area_struct *vma)
 	/* A mapping made without write stays so: the host maps its side with the same protection. */
 	if (!(vma->vm_flags & VM_WRITE))
 		vm_flags_clear(vma, VM_MAYWRITE);
-	/* 0 cached, 1 uncached, 2 write combined, 5 write back, 6 default, 7 uncached weak */
-	if (caching == 2)
+	/*
+	 * Mapped as the host maps it. KVM makes the card's memory uncached for a guest that maps it cached,
+	 * so this is what lets a write to it go at the speed it does on the host.
+	 */
+	if (host_caching & NVFWD_MAP_KNOWN)
+		prot = host_prot(vma->vm_page_prot, host_caching & NVFWD_MAP_CACHING_MASK);
+	/*
+	 * An older QEMU: the map call's flags, 0 cached, 1 uncached, 2 write combined, 5 write back,
+	 * 6 default, 7 uncached weak.
+	 */
+	else if (caching == 2)
 		prot = pgprot_writecombine(vma->vm_page_prot);
 	else if (caching == 0 || caching == 5 || (caching == 6 && nf->kind == NVFWD_DEV_CTL))
 		prot = vma->vm_page_prot;
 	else
 		prot = pgprot_noncached(vma->vm_page_prot);
-	pr_info_ratelimited("nvfwd: mmap kind %d len %llx caching %u flags %x\n", nf->kind, len, caching, nf->map_flags);
+	pr_info_ratelimited("nvfwd: mmap kind %d len %llx caching %u flags %x host %llx\n", nf->kind, len, caching,
+			    nf->map_flags, host_caching);
 	return remap_pfn_range(vma, vma->vm_start, (nv.win_base + off) >> PAGE_SHIFT, len, prot);
 }
 
