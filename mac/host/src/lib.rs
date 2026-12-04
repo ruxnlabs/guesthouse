@@ -58,6 +58,7 @@ pub mod store;
 pub mod throwaway;
 pub mod tools;
 pub mod updates;
+pub mod usb;
 
 use input::{Button, Fit, Input, Pointer};
 use link::Link;
