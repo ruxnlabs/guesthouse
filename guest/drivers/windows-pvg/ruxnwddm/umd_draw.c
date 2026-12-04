@@ -97,7 +97,12 @@ static void APIENTRY draw_indexed_instanced_indirect(D3D10DDI_HDEVICE h, D3D10DD
 static void APIENTRY copy(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, D3D10DDI_HRESOURCE src)
 {
 	UMD_DEVICE *dev = umd_device(h);
+	UMD_RESOURCE *dr = resource_of(dst), *sr = resource_of(src);
 
+	if (dr && sr && (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12)) {
+		umd_nv12_copy(dev, dr, sr);
+		return;
+	}
 	if (!inner_of(dst) || !inner_of(src))
 		return;
 	umd_lock(dev);
@@ -110,7 +115,12 @@ static void APIENTRY copy_region(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UIN
 				 UINT flags)
 {
 	UMD_DEVICE *dev = umd_device(h);
+	UMD_RESOURCE *dr = resource_of(dst), *sr = resource_of(src);
 
+	if (dr && sr && (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12)) {
+		umd_nv12_copy_region(dev, dr, dst_sub, x, y, sr, src_sub, box, flags);
+		return;
+	}
 	if (!inner_of(dst) || !inner_of(src))
 		return;
 	umd_lock(dev);
@@ -124,7 +134,12 @@ static void APIENTRY update(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT sub
 			    const VOID *data, UINT row_pitch, UINT depth_pitch, UINT flags)
 {
 	UMD_DEVICE *dev = umd_device(h);
+	UMD_RESOURCE *dr = resource_of(dst);
 
+	if (dr && dr->format == DXGI_FORMAT_NV12) {
+		umd_nv12_update(dev, dr, sub, box, data, row_pitch, flags);
+		return;
+	}
 	if (!inner_of(dst))
 		return;
 	umd_lock(dev);

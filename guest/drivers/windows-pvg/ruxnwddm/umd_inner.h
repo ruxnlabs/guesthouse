@@ -90,6 +90,11 @@ void umd_error(UMD_DEVICE *dev, HRESULT hr, const char *what);
 
 // umd_resource_inner.c
 void umd_fill_resources(D3DWDDM2_0DDI_DEVICEFUNCS *f);
+void umd_nv12_copy(UMD_DEVICE *dev, UMD_RESOURCE *dst, UMD_RESOURCE *src);
+void umd_nv12_copy_region(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT dst_sub, UINT x, UINT y,
+			  UMD_RESOURCE *src, UINT src_sub, const D3D10_DDI_BOX *box, UINT flags);
+void umd_nv12_update(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, const D3D10_DDI_BOX *box,
+		     const VOID *data, UINT row_pitch, UINT flags);
 
 // umd_view.c
 void umd_fill_views(D3DWDDM2_0DDI_DEVICEFUNCS *f);

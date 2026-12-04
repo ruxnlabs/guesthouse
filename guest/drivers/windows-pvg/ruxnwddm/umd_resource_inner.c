@@ -112,6 +112,127 @@ static BOOL fits_surface(const UMD_RESOURCE *r, const D3D11DDIARG_CREATERESOURCE
 				 r->format == DXGI_FORMAT_R8G8B8A8_TYPELESS)));
 }
 
+static UINT nv12_pitch(UINT width)
+{
+	UINT min_w = width ? width : 16;
+
+	return (min_w + 15u) & ~15u;
+}
+
+static UINT nv12_uv_dim(UINT dim)
+{
+	return dim > 1 ? (dim + 1u) / 2u : 1u;
+}
+
+static SIZE_T nv12_slice_bytes(const UMD_RESOURCE *r)
+{
+	return (SIZE_T)nv12_pitch(r->width) * (r->height + nv12_uv_dim(r->height));
+}
+
+static void nv12_copy_init(UMD_RESOURCE *r, const D3D11_SUBRESOURCE_DATA *data)
+{
+	UINT spitch = nv12_pitch(r->width), uv_h = nv12_uv_dim(r->height), i, row;
+	SIZE_T sbytes = nv12_slice_bytes(r), uv_row = (SIZE_T)nv12_uv_dim(r->width) * 2u;
+
+	if (!data)
+		return;
+	for (i = 0; i < r->array_size; i++) {
+		const BYTE *src = (const BYTE *)data[i].pSysMem;
+		BYTE *dst = (BYTE *)r->cpu + (SIZE_T)i * sbytes;
+		UINT src_pitch = data[i].SysMemPitch;
+
+		if (!src || !src_pitch)
+			continue;
+		for (row = 0; row < r->height; row++)
+			umd_copy(dst + (SIZE_T)row * spitch, src + (SIZE_T)row * src_pitch, r->width);
+		for (row = 0; row < uv_h; row++)
+			umd_copy(dst + (SIZE_T)(r->height + row) * spitch,
+				 src + (SIZE_T)(r->height + row) * src_pitch, uv_row);
+	}
+}
+
+static void nv12_upload_slice(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, const D3D10_DDI_BOX *box,
+			      const VOID *data, UINT row_pitch, UINT flags)
+{
+	D3D11_BOX ybox, uvbox;
+	const BYTE *src = (const BYTE *)data;
+	UINT l = box ? box->left : 0, t = box ? box->top : 0;
+	UINT r = box ? (UINT)box->right : dst->width, b = box ? (UINT)box->bottom : dst->height;
+	const BYTE *uv_src;
+
+	if (!dst->inner || !dst->inner_uv || !src || !row_pitch)
+		return;
+	if (r <= l || b <= t)
+		return;
+	ybox.left = l;
+	ybox.top = t;
+	ybox.front = 0;
+	ybox.right = r;
+	ybox.bottom = b;
+	ybox.back = 1;
+	uvbox.left = l / 2u;
+	uvbox.top = t / 2u;
+	uvbox.front = 0;
+	uvbox.right = (r + 1u) / 2u;
+	uvbox.bottom = (b + 1u) / 2u;
+	uvbox.back = 1;
+	uv_src = src + (SIZE_T)row_pitch * dst->height;
+	ID3D11DeviceContext1_UpdateSubresource1(dev->context_inner, dst->inner, sub, box ? &ybox : NULL, src,
+						row_pitch, 0, flags);
+	ID3D11DeviceContext1_UpdateSubresource1(dev->context_inner, dst->inner_uv, sub, box ? &uvbox : NULL,
+						uv_src, row_pitch, 0, flags);
+}
+
+static HRESULT make_nv12_inner(UMD_DEVICE *dev, UMD_RESOURCE *r, D3D11_USAGE usage, UINT bind, UINT cpu,
+			       const D3D11_SUBRESOURCE_DATA *data)
+{
+	D3D11_TEXTURE2D_DESC y = { 0 }, uv = { 0 };
+	SIZE_T total = nv12_slice_bytes(r) * r->array_size;
+	HRESULT hr;
+	UINT i;
+
+	if (usage == D3D11_USAGE_STAGING || usage == D3D11_USAGE_DYNAMIC || cpu != 0) {
+		r->cpu = umd_alloc(total);
+		if (!r->cpu)
+			return E_OUTOFMEMORY;
+		nv12_copy_init(r, data);
+	}
+	if (usage == D3D11_USAGE_STAGING)
+		return S_OK;
+	// DXMT does not implement DXGI_FORMAT_NV12 directly, so represent an
+	// NV12 resource on the GPU as separate R8_UNORM (Y) and R8G8_UNORM (UV)
+	// textures on the inner device.
+	y.Width = r->width;
+	y.Height = r->height;
+	y.MipLevels = r->mip_levels;
+	y.ArraySize = r->array_size;
+	y.Format = DXGI_FORMAT_R8_UNORM;
+	y.SampleDesc.Count = 1;
+	y.Usage = D3D11_USAGE_DEFAULT;
+	y.BindFlags = (bind & ~D3D11_BIND_DECODER) ? (bind & ~D3D11_BIND_DECODER) : D3D11_BIND_SHADER_RESOURCE;
+	hr = ID3D11Device1_CreateTexture2D(dev->inner, &y, NULL, (ID3D11Texture2D **)&r->inner);
+	if (FAILED(hr))
+		return hr;
+	uv = y;
+	uv.Width = nv12_uv_dim(r->width);
+	uv.Height = nv12_uv_dim(r->height);
+	uv.Format = DXGI_FORMAT_R8G8_UNORM;
+	hr = ID3D11Device1_CreateTexture2D(dev->inner, &uv, NULL, (ID3D11Texture2D **)&r->inner_uv);
+	if (FAILED(hr)) {
+		ID3D11Resource_Release(r->inner);
+		r->inner = NULL;
+		return hr;
+	}
+	if (data) {
+		for (i = 0; i < r->array_size; i++) {
+			if (data[i].pSysMem && data[i].SysMemPitch)
+				nv12_upload_slice(dev, r, i * r->mip_levels, NULL, data[i].pSysMem,
+						  data[i].SysMemPitch, 0);
+		}
+	}
+	return S_OK;
+}
+
 static HRESULT make_inner(UMD_DEVICE *dev, UMD_RESOURCE *r, const D3D11DDIARG_CREATERESOURCE *args)
 {
 	// The runtime's initial data has the API's layout, field for field.
@@ -119,6 +240,9 @@ static HRESULT make_inner(UMD_DEVICE *dev, UMD_RESOURCE *r, const D3D11DDIARG_CR
 	D3D11_USAGE usage = (D3D11_USAGE)args->Usage;	// the DDI's values are the API's
 	UINT bind = bind_flags(args->BindFlags), misc = misc_flags(args->MiscFlags);
 	UINT cpu = cpu_flags(args->MapFlags);
+
+	if (r->type == D3D10DDIRESOURCE_TEXTURE2D && r->format == DXGI_FORMAT_NV12)
+		return make_nv12_inner(dev, r, usage, bind, cpu, data);
 
 	switch (r->type) {
 	case D3D10DDIRESOURCE_BUFFER:
@@ -248,6 +372,14 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREAT
 		umd_log("CreateResource: needs the kernel, no surface: format, levels, width, height",
 			(ULONG64)r->format << 48 | (ULONG64)r->mip_levels << 40 | (ULONG64)r->width << 20 | r->height);
 	if (FAILED(hr)) {
+		if (r->inner_uv) {
+			umd_lock(dev);
+			ID3D11Resource_Release(r->inner_uv);
+			umd_unlock(dev);
+			r->inner_uv = NULL;
+		}
+		umd_free(r->cpu);
+		r->cpu = NULL;
 		umd_error(dev, hr, "CreateResource failed");
 		return;
 	}
@@ -304,7 +436,10 @@ static void APIENTRY open_resource(D3D10DDI_HDEVICE h, const D3D10DDIARG_OPENRES
 	// windows made before it drew this way).
 	umd_lock(dev);
 	umd_inner_clear_failures();
-	if (!r->surface_token)
+	if (r->format == DXGI_FORMAT_NV12)
+		hr = make_nv12_inner(dev, r, D3D11_USAGE_DEFAULT,
+				     D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, NULL);
+	else if (!r->surface_token)
 		hr = ID3D11Device1_CreateTexture2D(dev->inner, &d, NULL, (ID3D11Texture2D **)&r->inner);
 	else if (import_next && import_next(r->surface_token, r->width, r->height))
 		hr = ID3D11Device1_CreateTexture2D(dev->inner, &d, NULL, (ID3D11Texture2D **)&r->inner);
@@ -323,12 +458,20 @@ static void APIENTRY destroy_resource(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hre
 	UMD_RESOURCE *r = resource_of(hres);
 	D3DDDICB_DEALLOCATE cb;
 
-	if (r->inner) {
+	if (r->inner || r->inner_uv) {
 		umd_lock(dev);
-		ID3D11Resource_Release(r->inner);
+		if (r->inner_uv) {
+			ID3D11Resource_Release(r->inner_uv);
+			r->inner_uv = NULL;
+		}
+		if (r->inner) {
+			ID3D11Resource_Release(r->inner);
+			r->inner = NULL;
+		}
 		umd_unlock(dev);
-		r->inner = NULL;
 	}
+	umd_free(r->cpu);
+	r->cpu = NULL;
 	// Made or opened, the resource's allocations are let go here, by the
 	// runtime's handle, as the milestone 2 path does (umd_resource.c).
 	// Opened ones were once left to the runtime, which never closed them:
@@ -357,6 +500,16 @@ static void APIENTRY map(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub, 
 	D3D11_MAPPED_SUBRESOURCE m;
 	HRESULT hr;
 
+	if (r->format == DXGI_FORMAT_NV12 && r->cpu) {
+		UINT pitch = nv12_pitch(r->width);
+		SIZE_T sbytes = nv12_slice_bytes(r);
+		UINT slice = sub < r->array_size ? sub : 0;
+
+		mapped->pData = (BYTE *)r->cpu + (SIZE_T)slice * sbytes;
+		mapped->RowPitch = pitch;
+		mapped->DepthPitch = (UINT)sbytes;
+		return;
+	}
 	if (!r->inner) {
 		umd_error(dev, E_INVALIDARG, "Map: no inner resource");
 		return;
@@ -388,10 +541,139 @@ static void APIENTRY unmap(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub
 	UMD_DEVICE *dev = umd_device(h);
 	UMD_RESOURCE *r = resource_of(hres);
 
+	if (r->format == DXGI_FORMAT_NV12 && r->cpu) {
+		if (r->inner && r->inner_uv) {
+			UINT pitch = nv12_pitch(r->width);
+			SIZE_T sbytes = nv12_slice_bytes(r);
+			UINT slice = sub < r->array_size ? sub : 0;
+
+			umd_lock(dev);
+			nv12_upload_slice(dev, r, sub, NULL, (BYTE *)r->cpu + (SIZE_T)slice * sbytes,
+					  pitch, 0);
+			umd_unlock(dev);
+		}
+		return;
+	}
 	if (!r->inner)
 		return;
 	umd_lock(dev);
 	ID3D11DeviceContext1_Unmap(dev->context_inner, r->inner, sub);
+	umd_unlock(dev);
+}
+
+void umd_nv12_update(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT sub, const D3D10_DDI_BOX *box,
+		     const VOID *data, UINT row_pitch, UINT flags)
+{
+	if (!dst || !data || !row_pitch)
+		return;
+	if (!dst->inner || !dst->inner_uv)
+		return;
+	umd_lock(dev);
+	nv12_upload_slice(dev, dst, sub, box, data, row_pitch, flags);
+	umd_unlock(dev);
+}
+
+void umd_nv12_copy(UMD_DEVICE *dev, UMD_RESOURCE *dst, UMD_RESOURCE *src)
+{
+	UINT i, count;
+
+	if (!dst || !src)
+		return;
+	if (src->cpu && dst->inner && dst->inner_uv) {
+		UINT pitch = nv12_pitch(src->width);
+		SIZE_T sbytes = nv12_slice_bytes(src);
+
+		count = min(dst->array_size, src->array_size);
+		umd_lock(dev);
+		for (i = 0; i < count; i++)
+			nv12_upload_slice(dev, dst, i * dst->mip_levels, NULL,
+					  (const BYTE *)src->cpu + (SIZE_T)i * sbytes, pitch, 0);
+		umd_unlock(dev);
+		return;
+	}
+	if (src->inner && src->inner_uv && dst->inner && dst->inner_uv) {
+		umd_lock(dev);
+		ID3D11DeviceContext1_CopyResource(dev->context_inner, dst->inner, src->inner);
+		ID3D11DeviceContext1_CopyResource(dev->context_inner, dst->inner_uv, src->inner_uv);
+		umd_unlock(dev);
+		return;
+	}
+	if (src->cpu && dst->cpu) {
+		SIZE_T sa = nv12_slice_bytes(src) * src->array_size;
+		SIZE_T da = nv12_slice_bytes(dst) * dst->array_size;
+
+		umd_copy(dst->cpu, src->cpu, min(sa, da));
+	}
+}
+
+void umd_nv12_copy_region(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT dst_sub, UINT x, UINT y,
+			  UMD_RESOURCE *src, UINT src_sub, const D3D10_DDI_BOX *box, UINT flags)
+{
+	D3D11_BOX ybox, uvbox;
+
+	if (!dst || !src)
+		return;
+	if (src->cpu && dst->inner && dst->inner_uv) {
+		UINT spitch = nv12_pitch(src->width);
+		SIZE_T sbytes = nv12_slice_bytes(src);
+		UINT slice = src_sub < src->array_size ? src_sub : 0;
+		const BYTE *src_slice = (const BYTE *)src->cpu + (SIZE_T)slice * sbytes;
+		UINT l = box ? box->left : 0, t = box ? box->top : 0;
+		UINT r = box ? (UINT)box->right : src->width, b = box ? (UINT)box->bottom : src->height;
+		UINT w, h, ul, ut, uw, uh;
+
+		if (r <= l || b <= t)
+			return;
+		w = r - l;
+		h = b - t;
+		ybox.left = x;
+		ybox.top = y;
+		ybox.front = 0;
+		ybox.right = x + w;
+		ybox.bottom = y + h;
+		ybox.back = 1;
+		ul = l / 2u;
+		ut = t / 2u;
+		uw = (r + 1u) / 2u - ul;
+		uh = (b + 1u) / 2u - ut;
+		uvbox.left = x / 2u;
+		uvbox.top = y / 2u;
+		uvbox.front = 0;
+		uvbox.right = x / 2u + uw;
+		uvbox.bottom = y / 2u + uh;
+		uvbox.back = 1;
+		umd_lock(dev);
+		ID3D11DeviceContext1_UpdateSubresource1(dev->context_inner, dst->inner, dst_sub, &ybox,
+							src_slice + (SIZE_T)t * spitch + l, spitch, 0, flags);
+		ID3D11DeviceContext1_UpdateSubresource1(
+			dev->context_inner, dst->inner_uv, dst_sub, &uvbox,
+			src_slice + (SIZE_T)spitch * src->height + (SIZE_T)ut * spitch + (SIZE_T)ul * 2u,
+			spitch, 0, flags);
+		umd_unlock(dev);
+		return;
+	}
+	if (!src->inner || !src->inner_uv || !dst->inner || !dst->inner_uv)
+		return;
+	if (box) {
+		ybox.left = box->left;
+		ybox.top = box->top;
+		ybox.front = box->front;
+		ybox.right = box->right;
+		ybox.bottom = box->bottom;
+		ybox.back = box->back;
+		uvbox.left = box->left / 2u;
+		uvbox.top = box->top / 2u;
+		uvbox.front = 0;
+		uvbox.right = (box->right + 1u) / 2u;
+		uvbox.bottom = (box->bottom + 1u) / 2u;
+		uvbox.back = 1;
+	}
+	umd_lock(dev);
+	ID3D11DeviceContext1_CopySubresourceRegion1(dev->context_inner, dst->inner, dst_sub, x, y, 0,
+						    src->inner, src_sub, box ? &ybox : NULL, flags);
+	ID3D11DeviceContext1_CopySubresourceRegion1(dev->context_inner, dst->inner_uv, dst_sub, x / 2u,
+						    y / 2u, 0, src->inner_uv, src_sub, box ? &uvbox : NULL,
+						    flags);
 	umd_unlock(dev);
 }
 

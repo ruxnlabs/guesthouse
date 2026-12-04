@@ -50,10 +50,42 @@ static void unlink_view(UMD_VIEW *v)
 	v->resource = NULL;
 }
 
+static BOOL is_nv12_uv_format(DXGI_FORMAT format)
+{
+	return format == DXGI_FORMAT_R8G8_UNORM || format == DXGI_FORMAT_R8G8_UINT ||
+	       format == DXGI_FORMAT_R8G8_SNORM || format == DXGI_FORMAT_R8G8_SINT ||
+	       format == DXGI_FORMAT_R8G8_TYPELESS;
+}
+
+static ID3D11Resource *view_inner(const UMD_VIEW *v)
+{
+	DXGI_FORMAT fmt;
+
+	if (!v->resource)
+		return NULL;
+	if (!v->resource->inner_uv)
+		return v->resource->inner;
+	switch (v->kind) {
+	case UMD_VIEW_RENDER_TARGET:
+		fmt = v->desc.rtv.Format;
+		break;
+	case UMD_VIEW_UNORDERED_ACCESS:
+		fmt = v->desc.uav.Format;
+		break;
+	case UMD_VIEW_SHADER_RESOURCE:
+		fmt = v->desc.srv.Format;
+		break;
+	default:
+		fmt = DXGI_FORMAT_UNKNOWN;
+		break;
+	}
+	return is_nv12_uv_format(fmt) ? v->resource->inner_uv : v->resource->inner;
+}
+
 // Makes the inner view from the description kept; also after a rotation.
 HRESULT umd_view_remake(UMD_DEVICE *dev, UMD_VIEW *v)
 {
-	ID3D11Resource *inner = v->resource ? v->resource->inner : NULL;
+	ID3D11Resource *inner = view_inner(v);
 	HRESULT hr;
 
 	if (v->inner) {

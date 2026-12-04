@@ -115,8 +115,28 @@ static UINT support_of(DXGI_FORMAT format)
 	case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
 		return D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
 
-	// The one format the DDI says to refuse this way.
+	// Formats unsupported by DXMT (`dxmt_format.cpp`) must report
+	// D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED rather than 0, or the D3D11
+	// runtime substitutes default video/planar flags.
+	// NV12 is split into Y (R8_UNORM) + UV (R8G8_UNORM) in umd_resource_inner.c.
 	case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
+	case DXGI_FORMAT_AYUV:
+	case DXGI_FORMAT_Y410:
+	case DXGI_FORMAT_Y416:
+	case DXGI_FORMAT_P010:
+	case DXGI_FORMAT_P016:
+	case DXGI_FORMAT_420_OPAQUE:
+	case DXGI_FORMAT_YUY2:
+	case DXGI_FORMAT_Y210:
+	case DXGI_FORMAT_Y216:
+	case DXGI_FORMAT_NV11:
+	case DXGI_FORMAT_AI44:
+	case DXGI_FORMAT_IA44:
+	case DXGI_FORMAT_P8:
+	case DXGI_FORMAT_A8P8:
+	case DXGI_FORMAT_P208:
+	case DXGI_FORMAT_V208:
+	case DXGI_FORMAT_V408:
 		return D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED;
 
 	default:
