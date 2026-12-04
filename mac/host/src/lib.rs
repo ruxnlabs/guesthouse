@@ -56,6 +56,7 @@ pub mod start_checks;
 pub mod startup;
 pub mod state;
 pub mod store;
+pub mod telemetry;
 pub mod throwaway;
 pub mod tools;
 pub mod updates;
