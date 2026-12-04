@@ -11,6 +11,7 @@ nonisolated struct NewMachineRequest: Encodable, Equatable {
     var firmwareCode = ""
     var firmwareVars = ""
     var optionROM = ""
+    var diskFolder = ""
     /// The Mac's own size, for the core's limits.
     var hostMemoryMB = Int(ProcessInfo.processInfo.physicalMemory / 1_048_576)
     var hostCores = ProcessInfo.processInfo.activeProcessorCount
@@ -21,11 +22,12 @@ nonisolated struct NewMachineRequest: Encodable, Equatable {
         case firmwareCode = "firmware_code"
         case firmwareVars = "firmware_vars"
         case optionROM = "option_rom"
+        case diskFolder = "disk_folder"
         case hostMemoryMB = "host_memory_mb"
         case hostCores = "host_cores"
     }
 
-    /// An option ROM that is left empty is not sent at all.
+    /// An option ROM or custom disk folder that is left empty is not sent at all.
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(name, forKey: .name)
@@ -35,6 +37,7 @@ nonisolated struct NewMachineRequest: Encodable, Equatable {
         try container.encode(firmwareCode, forKey: .firmwareCode)
         try container.encode(firmwareVars, forKey: .firmwareVars)
         if !optionROM.isEmpty { try container.encode(optionROM, forKey: .optionROM) }
+        if !diskFolder.isEmpty { try container.encode(diskFolder, forKey: .diskFolder) }
         try container.encode(hostMemoryMB, forKey: .hostMemoryMB)
         try container.encode(hostCores, forKey: .hostCores)
     }

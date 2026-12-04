@@ -34,6 +34,24 @@ struct SnapshotsTab: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Form {
+                if machine.startable {
+                    Section("Automatic Snapshots") {
+                        Toggle(isOn: Binding(
+                            get: { machine.autoSnapshot },
+                            set: { library.setAutoSnapshot(machine, on: $0) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Save an automatic snapshot before changes")
+                                Text(machine.throwaway
+                                    ? "Throwaway machines reset every start, so automatic snapshots are skipped while throwaway mode is on."
+                                    : "Keeps one automatic snapshot before driver updates, settings changes, or growing the disk. Manual snapshots are never touched.")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .disabled(working || whyNot != nil)
+                    }
+                }
                 Section {
                     if loaded && list.snapshots.isEmpty {
                         Text(SnapshotText.none).foregroundStyle(.secondary)

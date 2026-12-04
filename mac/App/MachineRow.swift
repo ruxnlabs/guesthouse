@@ -16,9 +16,19 @@ struct MachineRow: View {
         HStack(spacing: 10) {
             MachineMark(kind: machine.kind)
             VStack(alignment: .leading, spacing: 2) {
-                Text(machine.name)
-                    .fontWeight(.semibold)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(machine.name)
+                        .fontWeight(.semibold)
+                        .lineLimit(1)
+                    if let badge = Phase3Text.machineBadge(throwaway: machine.throwaway, deleteWhenStopped: machine.deleteWhenStopped) {
+                        Text(badge)
+                            .font(.caption2)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.16), in: Capsule())
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 HStack(spacing: 5) {
                     if let install {
                         Text(install.sidebarLine).font(.caption).foregroundStyle(.secondary)

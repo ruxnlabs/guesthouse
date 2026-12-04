@@ -22,6 +22,7 @@ struct InstallConfirmSheet: View {
     @State private var customPassword = ""
     @State private var enableRDP = false
     @State private var enableSSH = false
+    @State private var diskFolder = ""
     @State private var problem: String?
     @State private var starting = false
 
@@ -211,6 +212,18 @@ struct InstallConfirmSheet: View {
                 Text("\(diskGB) GB").frame(width: 70, alignment: .trailing)
             }
             Divider()
+            row("Disk folder") {
+                Text(Phase3Text.displayDiskFolder(diskFolder.isEmpty ? nil : diskFolder))
+                    .foregroundStyle(diskFolder.isEmpty ? .secondary : .primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                Button("Choose…", action: chooseDiskFolder)
+                if !diskFolder.isEmpty {
+                    Button("Default") { diskFolder = "" }
+                }
+            }
+            Divider()
             row("Account") {
                 TextField("Username (optional)", text: $customAccount)
                     .labelsHidden()
@@ -285,6 +298,15 @@ struct InstallConfirmSheet: View {
         if panel.runModal() == .OK, let url = panel.url { installer = url.path(percentEncoded: false) }
     }
 
+    private func chooseDiskFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = String(localized: "Choose where Guesthouse should store the machine's disk image")
+        if panel.runModal() == .OK, let url = panel.url { diskFolder = url.path(percentEncoded: false) }
+    }
+
     private func install() {
         starting = true
         problem = nil
@@ -299,7 +321,8 @@ struct InstallConfirmSheet: View {
                 account: account.isEmpty ? nil : account,
                 customPassword: password,
                 remoteDesktop: guest == .windows && enableRDP,
-                ssh: enableSSH)
+                ssh: enableSSH,
+                diskFolder: diskFolder.isEmpty ? nil : diskFolder)
             starting = false
             if let error {
                 problem = error

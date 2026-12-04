@@ -143,7 +143,8 @@ final class AgentModel {
     func install(
         name: String, guest: String, file: String?, qemu: String?, pvgHost: String?,
         sizes: InstallSizes? = nil, account: String? = nil, password: String? = nil,
-        desktop: String? = nil, remoteDesktop: Bool = false, ssh: Bool = false
+        desktop: String? = nil, remoteDesktop: Bool = false, ssh: Bool = false,
+        diskFolder: String? = nil
     ) async -> (id: String?, error: String?) {
         var request: [String: Any] = ["op": "install", "name": name, "guest": guest]
         if let desktop { request["desktop"] = desktop }
@@ -151,6 +152,7 @@ final class AgentModel {
         if let password { request["password"] = password }
         if remoteDesktop { request["remote_desktop"] = true }
         if ssh { request["ssh"] = true }
+        if let diskFolder, !diskFolder.isEmpty { request["disk_folder"] = diskFolder }
         if let sizes {
             request["cores"] = sizes.cores
             request["memory_mb"] = sizes.memoryGB * 1024

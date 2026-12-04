@@ -2,6 +2,75 @@
 import Foundation
 import GuesthouseCore
 
+/// One extra virtual NVMe disk attached to a machine.
+nonisolated struct ExtraDisk: Codable, Hashable, Identifiable {
+    var path: String
+    var label: String?
+    var readOnly: Bool
+
+    var id: String { path }
+
+    enum CodingKeys: String, CodingKey {
+        case path, label
+        case readOnly = "read_only"
+    }
+
+    init(path: String, label: String? = nil, readOnly: Bool = false) {
+        self.path = path
+        self.label = label
+        self.readOnly = readOnly
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decode(String.self, forKey: .path)
+        label = try c.decodeIfPresent(String.self, forKey: .label)
+        readOnly = try c.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
+    }
+}
+
+/// One loopback port-forwarding rule (`127.0.0.1:host -> guest:guest`).
+nonisolated struct PortForward: Codable, Hashable, Identifiable {
+    var protocolName: String
+    var host: Int
+    var guest: Int
+
+    var id: String { "\(protocolName):\(host)->\(guest)" }
+
+    enum CodingKeys: String, CodingKey {
+        case protocolName = "protocol"
+        case host, guest
+    }
+}
+
+/// Per-machine networking settings in `machine.json`.
+nonisolated struct NetworkSettings: Codable, Hashable {
+    var mode: String
+    var mac: String?
+    var forwards: [PortForward]
+    var bridgeInterface: String?
+
+    enum CodingKeys: String, CodingKey {
+        case mode, mac, forwards
+        case bridgeInterface = "bridge_interface"
+    }
+
+    init(mode: String = "nat", mac: String? = nil, forwards: [PortForward] = [], bridgeInterface: String? = nil) {
+        self.mode = mode
+        self.mac = mac
+        self.forwards = forwards
+        self.bridgeInterface = bridgeInterface
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "nat"
+        mac = try c.decodeIfPresent(String.self, forKey: .mac)
+        forwards = try c.decodeIfPresent([PortForward].self, forKey: .forwards) ?? []
+        bridgeInterface = try c.decodeIfPresent(String.self, forKey: .bridgeInterface)
+    }
+}
+
 /// One machine, as the core lists it.
 nonisolated struct Machine: Decodable, Identifiable, Hashable {
     /// The machine's folder name: how the agent names it.
@@ -45,6 +114,18 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
     let sharedFolderReadOnly: Bool
     /// In-guest WebDAV URL for a Windows machine with a shared folder.
     let shareAddress: String?
+    /// Whether each start runs on disposable clones so changes are discarded on stop.
+    let throwaway: Bool
+    /// Whether this throwaway copy deletes itself once a run finishes and stops.
+    let deleteWhenStopped: Bool
+    /// Whether an automatic snapshot is taken before risky changes.
+    let autoSnapshot: Bool
+    /// Custom folder where the main disk image lives, if chosen.
+    let diskFolder: String?
+    /// Extra NVMe virtual disks attached to this machine.
+    let extraDisks: [ExtraDisk]
+    /// Per-machine networking settings (`nat` / `none` / `bridged`, custom MAC, port forwards).
+    let network: NetworkSettings
 
     /// The way to the GPU the app shows for a Linux machine: what its file says, else `pvg`.
     var shownGuestGraphics: String { guestGraphics ?? "pvg" }
@@ -63,6 +144,12 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
         case sharedFolder = "shared_folder"
         case sharedFolderReadOnly = "shared_folder_read_only"
         case shareAddress = "share_address"
+        case throwaway
+        case deleteWhenStopped = "delete_when_stopped"
+        case autoSnapshot = "auto_snapshot"
+        case diskFolder = "disk_folder"
+        case extraDisks = "extra_disks"
+        case network
         case agentID = "id"
         case memoryMB = "memory_mb"
     }
@@ -92,6 +179,12 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
         sharedFolder = try container.decodeIfPresent(String.self, forKey: .sharedFolder)
         sharedFolderReadOnly = try container.decodeIfPresent(Bool.self, forKey: .sharedFolderReadOnly) ?? false
         shareAddress = try container.decodeIfPresent(String.self, forKey: .shareAddress)
+        throwaway = try container.decodeIfPresent(Bool.self, forKey: .throwaway) ?? false
+        deleteWhenStopped = try container.decodeIfPresent(Bool.self, forKey: .deleteWhenStopped) ?? false
+        autoSnapshot = try container.decodeIfPresent(Bool.self, forKey: .autoSnapshot) ?? false
+        diskFolder = try container.decodeIfPresent(String.self, forKey: .diskFolder)
+        extraDisks = try container.decodeIfPresent([ExtraDisk].self, forKey: .extraDisks) ?? []
+        network = try container.decodeIfPresent(NetworkSettings.self, forKey: .network) ?? NetworkSettings()
     }
 }
 
