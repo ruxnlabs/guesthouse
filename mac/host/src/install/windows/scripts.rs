@@ -135,7 +135,9 @@ const DISPLAY_STAYS_ON: &str = "\
 powercfg /change monitor-timeout-ac 0
 powercfg /change monitor-timeout-dc 0
 # The answer file signs in by itself for its first 3 logons only; without the count it keeps doing so.
-Remove-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -Name AutoLogonCount -ErrorAction SilentlyContinue";
+Remove-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -Name AutoLogonCount -ErrorAction SilentlyContinue
+# Fast startup resumes the last session at the next start, and the start-time task then does not run.
+Set-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power' -Name HiberbootEnabled -Value 0 -Type DWord";
 
 /// What the first logon runs: report system installed, keep the display on, register the
 /// start-time task (`driver_update::windows_task`), trust the driver certificate, run the

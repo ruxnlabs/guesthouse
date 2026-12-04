@@ -145,6 +145,9 @@ pub fn graphics_driver_script(version: &str) -> String {
 param([string]$Drive, [switch]$AfterRestart)
 $Want = '@WANT@'
 $Result = '@RESULT@'
+# Fast startup resumes the last session instead of starting Windows, and then this task does not
+# run at the next start the Mac makes for a driver: off, as a new machine has it.
+Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name HiberbootEnabled -Value 0 -Type DWord -ErrorAction SilentlyContinue
 @VERSION_FUNCTION@
 function Get-DeviceProblem {
   $device = Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue |

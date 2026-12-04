@@ -286,6 +286,13 @@ fn the_first_logon_keeps_automatic_sign_in_on_past_the_answer_files_three_logons
 }
 
 #[test]
+fn the_first_logon_and_a_driver_update_turn_fast_startup_off_so_the_start_time_task_runs() {
+    let power = r"Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name HiberbootEnabled -Value 0";
+    assert!(first_logon_script().contains(power));
+    assert!(crate::driver_update::windows_task::graphics_driver_script("0.3.208").contains(power));
+}
+
+#[test]
 fn the_first_logon_registers_the_start_time_task_before_the_driver_and_the_first_start_says_its_version() {
     use crate::driver_update::{report, windows_task};
     let logon = first_logon_script();
