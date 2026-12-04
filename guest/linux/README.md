@@ -76,6 +76,18 @@ Like Ubuntu's, it uses the card setup chose on a PC with more than one, and gets
 
 What's tested: Fedora 45 Workstation and Fedora 45 KDE Plasma, installed by hand, with SELinux enforcing. The setup, `nvfwd-check`, CUDA, Vulkan and `nvidia-smi` all passed. GDM and GNOME, and Plasma Login and Plasma, came up on the GPU in the viewer, with automatic login and without, a Vulkan window and an X11 GL window drew, and Shut Down worked. After `dnf upgrade kernel` the next boot fetched the new kernel's headers and built for it. The build also passed in Debian 13 and Arch containers against their kernel headers. Debian, Ubuntu, Arch and openSUSE haven't run in a real guest yet, and openSUSE not even in a container.
 
+## Flips and adaptive sync
+
+The guest has one monitor, and its frames go to the viewer. A flip ends as the viewer takes the frame, so at the rate of the viewer's monitor, and the monitor's mode follows that rate within a second. With no viewer there, flips end on a grid at the last rate seen, which is 60 Hz until a viewer has ticked. The stand-in for `nvidia-modeset` has three module parameters for this; `modinfo nvidia-modeset` lists them, and all but `vrr` can be written in `/sys/module/nvidia_modeset/parameters/` while it runs.
+
+| Parameter | Default | What |
+|---|---|---|
+| `follow_viewer` | `1` | Flips end as the viewer takes each frame, and the mode follows the viewer's rate. `0` leaves them to the grid |
+| `log_flips` | `0` | Logs each flip as it is committed and shown, with `vrr` at the end while adaptive sync is on |
+| `vrr` | `1` | The connector offers adaptive sync (`vrr_capable`). While the compositor sets `VRR_ENABLED` on the CRTC, a flip with no viewer there ends as soon as its frame is out, never sooner than one frame time of the mode after the last one, instead of at the grid's next point. With a viewer a flip still ends as it takes the frame, and the mode follows a faster viewer but waits for adaptive sync to be off before it follows a slower one. Read once, at load: `nvidia-modeset.vrr=0` on the kernel's command line, or `options nvidia-modeset vrr=0` in a file of your own in `/etc/modprobe.d`, as the setup writes `nvfwd.conf` again |
+
+Nothing changes until a compositor turns adaptive sync on. KDE Plasma does so for a program in full screen when System Settings, Display, Adaptive sync is Automatic, and for everything when it is Always. GNOME does only with its experimental `variable-refresh-rate` feature. `modetest -M nvidia-drm -c` shows the connector's `vrr_capable`, and `modetest -M nvidia-drm -p` the CRTC's `VRR_ENABLED`.
+
 ## An AMD card
 
 This is experimental. It has only run on one integrated Radeon so far, so a discrete or older card may not work yet; if it doesn't, the guest falls back to Venus or boots without the GPU, and never the NVIDIA path. Reports from real cards are welcome.

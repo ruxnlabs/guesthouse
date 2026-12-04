@@ -13,6 +13,14 @@ bool follow_viewer = true;
 module_param(follow_viewer, bool, 0644);
 MODULE_PARM_DESC(follow_viewer, "Complete flips as the viewer takes them, rather than on a grid");
 
+/*
+ * nvidia-drm sets the connector's vrr_capable from this whenever it probes the monitor, and a compositor reads that
+ * once per output, so it is read at load: nvidia-modeset.vrr=0 on the kernel's command line or in /etc/modprobe.d.
+ */
+bool vrr = true;
+module_param(vrr, bool, 0444);
+MODULE_PARM_DESC(vrr, "Offer adaptive sync (VRR): flips end as soon as the frame is out while the compositor enables it, no faster than the mode's rate (default on)");
+
 static u32 attached_gpu(struct NvKmsKapiDevice *d)
 {
 	static NV0000_CTRL_GPU_GET_ATTACHED_IDS_PARAMS ids;
@@ -203,6 +211,7 @@ NvBool getStaticDisplayInfo(struct NvKmsKapiDevice *d, NvKmsKapiDisplay display,
 NvBool getDynamicDisplayInfo(struct NvKmsKapiDevice *d, struct NvKmsKapiDynamicDisplayParams *params)
 {
 	params->connected = 1;
+	params->vrrSupported = vrr;
 	params->maxWidthInPixels = 16384;
 	params->maxHeightInPixels = 16384;
 	return NV_TRUE;

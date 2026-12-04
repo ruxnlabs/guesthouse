@@ -14,24 +14,46 @@ void flip_done(struct work_struct *w)
 	 */
 	unsigned long limit = jiffies + msecs_to_jiffies(100);
 	u64 newest = d->flip_number;
+	/*
+	 * When the flip counts as ended, for adaptive sync's next one: the time its timer was set for, so that held flips
+	 * keep the mode's pace however late this work runs, or the time the wait below ended, if there was one.
+	 */
+	u64 end = READ_ONCE(d->flip_at_ns);
 
 	while (time_before(jiffies, limit)) {
 		u64 reading = nvfwd_show_reading();
 
 		if (d->viewer ? reading >= newest : !d->outgoing || reading != d->outgoing)
 			break;
+		end = 0;
 		usleep_range(200, 400);
 	}
+	WRITE_ONCE(d->flip_end_ns, end ? end : ktime_get_ns());
 	while (atomic_add_unless(&d->flips, -1, 0))
 		d->event(&e);
 }
 
+/*
+ * A ticking viewer ends a flip as it takes the frame, one a tick of its monitor, whose rate the mode has. Without one
+ * a flip ends at the next point of a grid at the mode's rate, as a display's would at its next vblank. With adaptive
+ * sync there is no vblank to wait for: the flip ends at once, but never sooner than one frame time of the mode after
+ * the last one ended. A program that flips faster than the mode is held to its rate, and one that flips slower is
+ * shown at its own pace, where the grid would round each frame up to a whole number of periods.
+ */
 static void flip_event_at_vblank(struct NvKmsKapiDevice *d)
 {
 	u64 now = ktime_get_ns();
+	u64 at;
 
 	atomic_inc(&d->flips);
-	hrtimer_start(&d->flip_timer, ns_to_ktime(d->viewer ? now : now - now % d->period_ns + d->period_ns), HRTIMER_MODE_ABS);
+	if (d->viewer)
+		at = now;
+	else if (d->vrr_on)
+		at = max(now, READ_ONCE(d->flip_end_ns) + d->period_ns);
+	else
+		at = now - now % d->period_ns + d->period_ns;
+	WRITE_ONCE(d->flip_at_ns, at);
+	hrtimer_start(&d->flip_timer, ns_to_ktime(at), HRTIMER_MODE_ABS);
 }
 
 static void surface_flip(struct NvKmsKapiDevice *d, struct NvKmsKapiSurface *s);
@@ -56,7 +78,11 @@ void held_done(struct work_struct *w)
 		flip_event_at_vblank(d);
 }
 
-/* Once a second: is a viewer ticking, and at what rate? A change of rate is a change of mode, for the compositor's pacing. */
+/*
+ * Once a second: is a viewer ticking, and at what rate? A change of rate is a change of mode, for the compositor's
+ * pacing. With adaptive sync the mode's rate is only a ceiling, and flips with a viewer end at its word anyway, so a
+ * slower viewer is no reason for a new mode then: the mode follows it up, and down only once adaptive sync is off.
+ */
 void rate_check(struct work_struct *w)
 {
 	struct NvKmsKapiDevice *d = container_of(to_delayed_work(w), struct NvKmsKapiDevice, rate_work);
@@ -65,7 +91,7 @@ void rate_check(struct work_struct *w)
 
 	d->viewer = follow_viewer && period && ticks != d->viewer_ticks;
 	d->viewer_ticks = ticks;
-	if (d->viewer && abs((s64)period - (s64)d->period_ns) * 100 > d->period_ns) {
+	if (d->viewer && abs((s64)period - (s64)d->period_ns) * 100 > d->period_ns && !(d->vrr_on && period > d->period_ns)) {
 		struct NvKmsKapiEvent e = { .type = NVKMS_EVENT_TYPE_DPY_CHANGED, .device = d, .privateData = d->private_data };
 
 		d->period_ns = period;
@@ -154,7 +180,8 @@ static void surface_flip(struct NvKmsKapiDevice *d, struct NvKmsKapiSurface *s)
 	d->outgoing = d->flip_number;
 	nvfwd_show_flip(m->show_id - 1, ++d->flip_number);
 	if (log_flips)
-		pr_info("nvidia-modeset stand-in: flip %llu committed %llu shown %llu\n", d->flip_number, d->committed_ns, ktime_get_real_ns());
+		pr_info("nvidia-modeset stand-in: flip %llu committed %llu shown %llu%s\n", d->flip_number, d->committed_ns, ktime_get_real_ns(),
+			d->vrr_on ? " vrr" : "");
 }
 
 NvBool applyModeSetConfig(struct NvKmsKapiDevice *d, const struct NvKmsKapiRequestedModeSetConfig *request,
@@ -171,6 +198,7 @@ NvBool applyModeSetConfig(struct NvKmsKapiDevice *d, const struct NvKmsKapiReque
 	if (!commit)
 		return NV_TRUE;
 	surface = head->layerRequestedConfig[0].config.surface;
+	d->vrr_on = vrr && head->modeSetConfig.bActive && head->modeSetConfig.vrrEnabled;
 	d->committed_ns = ktime_get_real_ns();
 	sync = &head->layerRequestedConfig[0].config.syncParams;
 	memset(reply, 0, sizeof(*reply));
