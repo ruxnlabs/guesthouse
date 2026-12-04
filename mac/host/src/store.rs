@@ -202,6 +202,10 @@ pub struct Machine {
     pub extra_disks: Vec<crate::extra_disks::ExtraDisk>,
     /// Networking mode, port forwards, and optional custom MAC.
     pub network: crate::network::NetworkSettings,
+    /// Saved Remote Desktop enabled flag (`remote-access.json`) for Windows guests.
+    pub remote_desktop: Option<bool>,
+    /// Saved SSH enabled flag (`remote-access.json`) for Windows or Linux guests.
+    pub ssh: Option<bool>,
     #[serde(skip)]
     pub launch: Option<Launch>,
 }
@@ -280,6 +284,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
             read_only: d.read_only,
         })
         .collect();
+    let remote_access = crate::guest_manage::read_remote_access(folder);
     Ok(Machine {
         id,
         name: settings.name,
@@ -317,6 +322,8 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         disk_folder,
         extra_disks,
         network: settings.network,
+        remote_desktop: remote_access.remote_desktop,
+        ssh: remote_access.ssh,
         launch,
     })
 }

@@ -479,6 +479,15 @@ impl RealSteps<'_> {
                 "CIDATA"
             }
         };
+        if self.setup.remote_access.remote_desktop || self.setup.remote_access.ssh {
+            let state = crate::guest_manage::RemoteAccessState {
+                remote_desktop: (self.setup.guest == Guest::Windows)
+                    .then_some(self.setup.remote_access.remote_desktop),
+                ssh: Some(self.setup.remote_access.ssh),
+            };
+            crate::guest_manage::write_remote_access(&folder, &state)
+                .map_err(StepError::new)?;
+        }
         self.control
             .make_disc(&answers, label, &folder.join("answers.iso"))
             .map_err(|m| StepError::coded("disc", m))?;

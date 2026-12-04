@@ -22,6 +22,7 @@ pub mod extra_disks;
 pub mod guest_channel;
 pub mod guest_files;
 pub mod guest_graphics;
+pub mod guest_manage;
 pub mod idle;
 pub mod input;
 pub mod install;

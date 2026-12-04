@@ -284,6 +284,8 @@ mod tests {
             disk_folder: None,
             extra_disks: vec![],
             network: Default::default(),
+            remote_desktop: None,
+            ssh: None,
             launch: None,
         }];
 
