@@ -208,12 +208,62 @@ fn shell_quote(arg: &str) -> String {
     }
 }
 
+fn find_share_program() -> Option<std::path::PathBuf> {
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    for candidate in [
+        exe_dir.map(|d| d.join(guesthouse_share_core::SHARE_PROGRAM)),
+        Some(
+            std::path::PathBuf::from("/Applications/Guesthouse.app/Contents/MacOS")
+                .join(guesthouse_share_core::SHARE_PROGRAM),
+        ),
+        Some(
+            std::path::PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers")
+                .join(guesthouse_share_core::SHARE_PROGRAM),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let bundled = std::path::PathBuf::from("/Applications/Guesthouse.app/Contents/MacOS")
+        .join(guesthouse_share_core::SHARE_PROGRAM);
+    let places = crate::tools::Places::on_this_mac(crate::tools::Tool::Share, None, Some(bundled), false);
+    crate::tools::locate(crate::tools::Tool::Share, &places).ok().map(|f| f.path)
+}
+
+fn populate_share_for_command(machine: &Machine, launch: &mut launch::Launch) {
+    if launch.shared_folder.is_some() {
+        return;
+    }
+    let Some(folder) = machine.shared_folder.as_deref().filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let way = match launch.kind.as_str() {
+        launch::LINUX => launch::ShareWay::Virtio9p { mount_tag: launch::SHARE_MOUNT_TAG.to_owned() },
+        launch::WINDOWS => {
+            let Some(program) = find_share_program() else { return };
+            let Ok(key) = crate::share::share_key(Path::new(&machine.folder)) else { return };
+            launch::ShareWay::WebDav { program, key }
+        }
+        _ => return,
+    };
+    launch.shared_folder = Some(launch::SharedFolder {
+        path: std::path::PathBuf::from(folder),
+        read_only: machine.shared_folder_read_only,
+        way,
+    });
+}
+
 fn show_command(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
-    let launch = machine
+    let mut launch = machine
         .launch
-        .as_ref()
+        .clone()
         .ok_or_else(|| Problem::Failed(format!("{} has no launch configuration.", machine.name)))?;
-    let quoted: Vec<String> = launch::qemu_args(launch).into_iter().map(|a| shell_quote(&a)).collect();
+    populate_share_for_command(machine, &mut launch);
+    let quoted: Vec<String> = launch::qemu_args(&launch).into_iter().map(|a| shell_quote(&a)).collect();
     writeln!(out, "qemu-system-aarch64 \\")?;
     for (idx, arg) in quoted.iter().enumerate() {
         let suffix = if idx + 1 == quoted.len() { "" } else { " \\" };
@@ -360,5 +410,18 @@ mod tests {
         assert!(run_str(&machines, &["remove", "TestCopy"]).is_err());
         run_str(&machines, &["remove", "TestCopy", "--yes"]).unwrap();
         assert!(run_str(&machines, &["status", "TestCopy"]).is_err());
+
+        run_str(&machines, &["forward", "testbox", "remove", "tcp", "2222", "22"]).unwrap();
+        run_str(&machines, &["set", "testbox", "bridge", "en0"]).unwrap();
+        run_str(&machines, &["set", "testbox", "network", "bridged"]).unwrap();
+        let bridged_show = run_str(&machines, &["show", "testbox"]).unwrap();
+        assert!(bridged_show.contains("Network mode:    bridged"));
+        assert!(bridged_show.contains("Bridge iface:    en0"));
+
+        let shared = scratch();
+        run_str(&machines, &["set", "testbox", "network", "nat"]).unwrap();
+        run_str(&machines, &["set", "testbox", "share", shared.0.to_str().unwrap()]).unwrap();
+        let share_cmd = run_str(&machines, &["command", "testbox"]).unwrap();
+        assert!(share_cmd.contains("virtio-9p-pci"), "{share_cmd}");
     }
 }

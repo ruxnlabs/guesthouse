@@ -203,11 +203,12 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
         return Ok(());
     }
 
-    let pid_file = store::run_folder(machines, id).join(crate::agent::PID_FILE);
+    let run_dir = store::run_folder(machines, id);
+    let pid_file = run_dir.join(crate::agent::PID_FILE);
     let Some(pid) = process::read_file(&pid_file).filter(process::is_running) else {
         return Err(fail(format!("{} is not running.", machine.name)));
     };
-    let qmp = store::run_folder(machines, id).join("qmp.sock");
+    let qmp = run_dir.join("qmp.sock");
     if force {
         let _ = control::talk(&qmp, Some("quit"));
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -224,13 +225,22 @@ pub fn stop(machines: &Path, machine: &Machine, force: bool, out: &mut dyn Write
     let deadline = Instant::now() + STOP_WAIT;
     while Instant::now() < deadline {
         if !process::is_running(&pid) {
-            let _ = fs::remove_file(&pid_file);
+            finish_stopped_cleanup(machines, id, &run_dir, &pid_file);
             writeln!(out, "{} stopped.", machine.name)?;
             return Ok(());
         }
         std::thread::sleep(WAIT_POLL);
     }
     Err(fail(format!("Timed out waiting for {} to stop.", machine.name)))
+}
+
+fn finish_stopped_cleanup(machines: &Path, id: &str, run_dir: &Path, pid_file: &Path) {
+    let _ = fs::remove_file(pid_file);
+    let host_pid_file = run_dir.join("host.pid");
+    if process::read_file(&host_pid_file).is_none_or(|p| !process::is_running(&p)) {
+        let _ = fs::remove_file(&host_pid_file);
+    }
+    throwaway::cleanup_after_stop(machines, id, run_dir, true);
 }
 
 /// Deletes a stopped machine folder (requires `--yes`).
@@ -452,4 +462,31 @@ pub(crate) fn status_state_label(machines: &Path, machine: &Machine) -> MachineS
     let running = process::read_file(&pid_file).is_some_and(|p| process::is_running(&p));
     let state = if running { "running" } else { "off" };
     MachineState { machine: machine.id.clone(), state: state.to_owned(), reason: None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_stopped_cleanup_removes_pids_and_delete_when_stopped_throwaway_machine() {
+        let root = std::env::temp_dir().join(format!("gh-ops-stop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let machines = root.join("Machines");
+        let machine_dir = machines.join("throwaway-vm");
+        let run_dir = store::run_folder(&machines, "throwaway-vm");
+        fs::create_dir_all(&machine_dir).unwrap();
+        fs::create_dir_all(run_dir.join(throwaway::RUN_COPY_DIR)).unwrap();
+        fs::write(machine_dir.join(throwaway::DELETE_WHEN_STOPPED), "").unwrap();
+        let pid_file = run_dir.join(crate::agent::PID_FILE);
+        let host_pid_file = run_dir.join("host.pid");
+        fs::write(&pid_file, "999999\n").unwrap();
+        fs::write(&host_pid_file, "999999\n").unwrap();
+
+        finish_stopped_cleanup(&machines, "throwaway-vm", &run_dir, &pid_file);
+
+        assert!(!machine_dir.exists(), "delete-when-stopped folder should be removed");
+        assert!(!run_dir.exists(), "run folder for deleted throwaway copy should be removed");
+        let _ = fs::remove_dir_all(&root);
+    }
 }
