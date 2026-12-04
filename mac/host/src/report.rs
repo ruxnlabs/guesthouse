@@ -33,6 +33,8 @@ pub struct Request {
     pub contact: String,
     /// Whether the guest's serial log goes in.
     pub include_serial: bool,
+    /// Whether logs fetched from the in-guest agent (`run_dir/agent.sock`) go in.
+    pub include_guest_logs: bool,
     /// Whether the machine is running now, which decides what the person is told before sending.
     pub machine_running: bool,
     pub app_version: String,

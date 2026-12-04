@@ -10,6 +10,7 @@ fn sample<'a>(edition: &'a str, ui_language: Option<&'a str>, time_zone: Option<
         edition,
         ui_language,
         time_zone,
+        lean: false,
     }
 }
 
@@ -76,10 +77,17 @@ fn what_a_person_types_cannot_break_the_answers_out_of_their_place() {
         edition: "E",
         ui_language: None,
         time_zone: None,
+        lean: false,
     };
     let text = autounattend(&answers);
     assert!(text.contains("<Name>a&lt;b&gt;&amp;&quot;c</Name>"));
     assert!(!text.contains("a<b>"));
+
+    let mut lean_answers = sample("Windows 11 Pro", None, None);
+    assert!(!autounattend(&lean_answers).contains("lean.ps1"));
+    lean_answers.lean = true;
+    let lean_xml = autounattend(&lean_answers);
+    assert!(lean_xml.contains("lean.ps1") && lean_xml.contains("<Order>3</Order>"));
 }
 
 #[test]

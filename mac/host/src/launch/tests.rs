@@ -27,12 +27,16 @@ fn launch() -> Launch {
         input_socket: "/s/Run/win/input.sock".into(),
         remote_socket: "/s/Run/win/remote.sock".into(),
         clipboard_socket: "/s/Run/win/clip.sock".into(),
+        guest_agent_socket: "/s/Run/win/agent.sock".into(),
         graphics: Graphics::Qemu,
         host_socket: "/s/Run/win/host.sock".into(),
         host_control: "/s/Run/win/control.sock".into(),
         shared_folder: None,
         extra_disks: vec![],
         network: Default::default(),
+        tpm_state: None,
+        tpm_socket: None,
+        secure_boot: false,
     }
 }
 
@@ -40,14 +44,18 @@ fn guarded() -> Launch {
     Launch { graphics: Graphics::Guarded, ..launch() }
 }
 
-/// The clipboard's port, which a Windows or Linux machine gets after everything run.sh has.
-const CLIPBOARD_PORT_ARGS: [&str; 6] = [
+/// The clipboard and guest-agent ports, which a Windows or Linux machine gets after everything run.sh has.
+const CLIPBOARD_PORT_ARGS: [&str; 10] = [
     "-device",
     "virtio-serial-pci,id=ports",
     "-chardev",
     "socket,id=clipboard,path=/s/Run/win/clip.sock,server=on,wait=off",
     "-device",
     "virtserialport,chardev=clipboard,name=com.ruxn.guesthouse.clipboard",
+    "-chardev",
+    "socket,id=guestagent,path=/s/Run/win/agent.sock,server=on,wait=off",
+    "-device",
+    "virtserialport,chardev=guestagent,name=com.ruxn.guesthouse.agent",
 ];
 
 fn with_clipboard_port<T: ToString>(run_sh: &[T]) -> Vec<String> {
@@ -380,6 +388,7 @@ fn a_comma_in_a_path_stays_part_of_the_path() {
         input_socket: at("input.sock"),
         remote_socket: at("remote.sock"),
         clipboard_socket: at("clip.sock"),
+        guest_agent_socket: at("agent.sock"),
         host_socket: at("host.sock"),
         ..guarded()
     };
@@ -627,6 +636,23 @@ fn network_modes_forwards_and_custom_mac_build_expected_args() {
     let mut offline = guarded();
     offline.network = NetworkSettings { mode: NetworkMode::None, ..Default::default() };
     let o_args = qemu_args(&offline);
+    assert!(o_args.windows(2).any(|p| p == ["-nic", "none"]));
     assert!(!o_args.contains(&"-netdev".to_string()));
     assert!(!o_args.iter().any(|a| a.contains("virtio-net-pci")));
+}
+
+#[test]
+fn tpm_adds_emulator_chardev_and_tis_device_last() {
+    let mut with_tpm = launch();
+    with_tpm.tpm_socket = Some("/s/Run/win/tpm.sock".into());
+    with_tpm.tpm_state = Some("/m/win/tpm".into());
+    let args = qemu_args(&with_tpm);
+    assert!(args.ends_with(&[
+        "-chardev".to_owned(),
+        "socket,id=tpm,path=/s/Run/win/tpm.sock".to_owned(),
+        "-tpmdev".to_owned(),
+        "emulator,id=tpm0,chardev=tpm".to_owned(),
+        "-device".to_owned(),
+        "tpm-tis-device,tpmdev=tpm0".to_owned(),
+    ]));
 }

@@ -83,6 +83,10 @@ struct HardwareTab: View {
                     SharedFolderSection(machine: machine)
                 }
                 if machine.startable { soundSection }
+                if machine.startable {
+                    UsbDevicesSection(machine: machine)
+                    SecuritySection(machine: machine)
+                }
                 graphicsSection
             }
             .formStyle(.grouped)

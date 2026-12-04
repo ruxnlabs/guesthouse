@@ -93,9 +93,6 @@ pub fn normalize(mut settings: NetworkSettings) -> NetworkSettings {
         .map(|raw| read_mac(raw).unwrap_or_else(|| raw.to_lowercase()));
     settings.bridge_interface =
         settings.bridge_interface.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-    if settings.mode != NetworkMode::Bridged {
-        settings.bridge_interface = None;
-    }
     settings
 }
 
@@ -113,15 +110,12 @@ pub fn validate(
             problems.push("Another machine already uses this MAC address.".into());
         }
     }
-    if settings.mode == NetworkMode::Bridged {
-        match settings.bridge_interface.as_deref().filter(|s| !s.is_empty()) {
-            None => problems.push("Choose a host network interface to bridge to.".into()),
-            Some(iface) => {
-                if let Some(problem) = interface_name_problem(iface) {
-                    problems.push(problem);
-                }
-            }
+    if let Some(iface) = settings.bridge_interface.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(problem) = interface_name_problem(iface) {
+            problems.push(problem);
         }
+    } else if settings.mode == NetworkMode::Bridged {
+        problems.push("Choose a host network interface to bridge to.".into());
     }
     if settings.mode != NetworkMode::Nat && !settings.forwards.is_empty() {
         problems.push("Port forwarding only applies when NAT networking is selected.".into());
@@ -338,5 +332,20 @@ mod tests {
         set_network(&machines, "win", net.clone()).unwrap();
         let loaded = store::find(&machines, "win").unwrap();
         assert_eq!(loaded.network, net);
+
+        // Setting bridge interface while still in NAT preserves it for a later mode switch to bridged.
+        let staged = NetworkSettings {
+            mode: NetworkMode::Nat,
+            bridge_interface: Some("en0".into()),
+            ..Default::default()
+        };
+        set_network(&machines, "win", staged).unwrap();
+        let mut after_stage = store::find(&machines, "win").unwrap().network;
+        assert_eq!(after_stage.bridge_interface.as_deref(), Some("en0"));
+        after_stage.mode = NetworkMode::Bridged;
+        set_network(&machines, "win", after_stage).unwrap();
+        let bridged = store::find(&machines, "win").unwrap().network;
+        assert_eq!(bridged.mode, NetworkMode::Bridged);
+        assert_eq!(bridged.bridge_interface.as_deref(), Some("en0"));
     }
 }

@@ -126,6 +126,16 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
     let extraDisks: [ExtraDisk]
     /// Per-machine networking settings (`nat` / `none` / `bridged`, custom MAC, port forwards).
     let network: NetworkSettings
+    /// Socket of the virtio-serial guest agent port, when started by the agent.
+    let guestAgent: String?
+    /// Saved Remote Desktop enabled flag (`remote-access.json`) for Windows machines.
+    let remoteDesktop: Bool?
+    /// Saved SSH enabled flag (`remote-access.json`) for Windows or Linux machines.
+    let ssh: Bool?
+    /// Whether virtual TPM 2.0 (`swtpm`) is enabled in the machine spec.
+    let tpm: Bool
+    /// Whether UEFI Secure Boot template firmware is enabled in the machine spec.
+    let secureBoot: Bool
 
     /// The way to the GPU the app shows for a Linux machine: what its file says, else `pvg`.
     var shownGuestGraphics: String { guestGraphics ?? "pvg" }
@@ -150,6 +160,11 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
         case diskFolder = "disk_folder"
         case extraDisks = "extra_disks"
         case network
+        case guestAgent = "guest_agent"
+        case remoteDesktop = "remote_desktop"
+        case ssh
+        case tpm
+        case secureBoot = "secure_boot"
         case agentID = "id"
         case memoryMB = "memory_mb"
     }
@@ -185,6 +200,11 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
         diskFolder = try container.decodeIfPresent(String.self, forKey: .diskFolder)
         extraDisks = try container.decodeIfPresent([ExtraDisk].self, forKey: .extraDisks) ?? []
         network = try container.decodeIfPresent(NetworkSettings.self, forKey: .network) ?? NetworkSettings()
+        guestAgent = try container.decodeIfPresent(String.self, forKey: .guestAgent)
+        remoteDesktop = try container.decodeIfPresent(Bool.self, forKey: .remoteDesktop)
+        ssh = try container.decodeIfPresent(Bool.self, forKey: .ssh)
+        tpm = try container.decodeIfPresent(Bool.self, forKey: .tpm) ?? false
+        secureBoot = try container.decodeIfPresent(Bool.self, forKey: .secureBoot) ?? false
     }
 }
 

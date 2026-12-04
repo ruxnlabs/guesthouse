@@ -58,6 +58,9 @@ pub const DRIVER_SERVICE_FILE: &str = "guesthouse-driver.service";
 pub const DRIVER_RUNNER_FILE: &str = "guesthouse-driver.sh";
 pub const SHARE_SERVICE_FILE: &str = "guesthouse-share.service";
 pub const SHARE_RUNNER_FILE: &str = "guesthouse-share.sh";
+pub use crate::guest_channel::scripts::{
+    LINUX_AGENT_FILE as AGENT_RUNNER_FILE, LINUX_SERVICE_FILE as AGENT_SERVICE_FILE,
+};
 
 /// The service that mounts the 9p shared folder at `/mnt/Guesthouse` when present.
 pub const SHARE_SERVICE: &str = "\
@@ -360,6 +363,9 @@ autoinstall:
     - install -D -m 0755 /run/guesthouse-answers/{share_runner} /target/usr/local/sbin/guesthouse-share
     - install -D -m 0644 /run/guesthouse-answers/{share_service} /target/etc/systemd/system/{share_service}
     - curtin in-target --target=/target -- systemctl enable {share_service}
+    - install -D -m 0755 /run/guesthouse-answers/{agent_runner} /target/usr/local/sbin/{agent_runner}
+    - install -D -m 0644 /run/guesthouse-answers/{agent_service} /target/etc/systemd/system/{agent_service}
+    - curtin in-target --target=/target -- systemctl enable {agent_service}
     - umount /run/guesthouse-answers
 {desktop_lines}    - echo {finished} > /dev/ttyAMA0
 ",
@@ -373,6 +379,8 @@ autoinstall:
         service = DRIVER_SERVICE_FILE,
         share_runner = SHARE_RUNNER_FILE,
         share_service = SHARE_SERVICE_FILE,
+        agent_runner = AGENT_RUNNER_FILE,
+        agent_service = AGENT_SERVICE_FILE,
         ssh_install = if ssh { "true" } else { "false" },
         ssh_allow = if ssh { "true" } else { "false" },
     )

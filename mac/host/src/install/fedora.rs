@@ -139,9 +139,12 @@ install -D -m 0755 "$here/@RUNNER@" /usr/local/sbin/guesthouse-driver || fail se
 install -D -m 0644 "$here/@SERVICE@" /etc/systemd/system/@SERVICE@ || fail service
 install -D -m 0755 "$here/@SHARE_RUNNER@" /usr/local/sbin/guesthouse-share || fail service
 install -D -m 0644 "$here/@SHARE_SERVICE@" /etc/systemd/system/@SHARE_SERVICE@ || fail service
-restorecon -F /usr/local/sbin/guesthouse-driver /etc/systemd/system/@SERVICE@ /usr/local/sbin/guesthouse-share /etc/systemd/system/@SHARE_SERVICE@ 2> /dev/null || true
+install -D -m 0755 "$here/@AGENT_RUNNER@" /usr/local/sbin/@AGENT_RUNNER@ || fail service
+install -D -m 0644 "$here/@AGENT_SERVICE@" /etc/systemd/system/@AGENT_SERVICE@ || fail service
+restorecon -F /usr/local/sbin/guesthouse-driver /etc/systemd/system/@SERVICE@ /usr/local/sbin/guesthouse-share /etc/systemd/system/@SHARE_SERVICE@ /usr/local/sbin/@AGENT_RUNNER@ /etc/systemd/system/@AGENT_SERVICE@ 2> /dev/null || true
 systemctl enable @SERVICE@ || fail service
 systemctl enable @SHARE_SERVICE@ || fail service
+systemctl enable @AGENT_SERVICE@ || fail service
 echo "$account" > /etc/guesthouse/desktop-user
 case $desktop in gnome | plasma) echo "$desktop" > /etc/guesthouse/desktop ;; esac
 localectl set-x11-keymap "$layout" "" "$variant" || echo "setup: localectl did not take $layout $variant"

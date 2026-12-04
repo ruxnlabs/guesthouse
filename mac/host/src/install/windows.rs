@@ -97,6 +97,8 @@ pub struct Answers<'a> {
     pub ui_language: Option<&'a str>,
     /// The Windows time zone name (`Pacific Standard Time`), or `None` for UTC.
     pub time_zone: Option<&'a str>,
+    /// Whether to include the Lean Windows specialize step in `autounattend.xml`.
+    pub lean: bool,
 }
 
 /// Maps an IANA time zone name (`America/Los_Angeles`) to Windows' name through the shared table.
@@ -210,6 +212,15 @@ pub fn autounattend(answers: &Answers) -> String {
     let account = escape(answers.account);
     let script = escape(&scripts::first_logon_command());
     let time_zone = escape(answers.time_zone.unwrap_or(zones::FALLBACK));
+    let lean_step = if answers.lean {
+        r#"
+        <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+          <Order>3</Order>
+          <Path>cmd /c for %i in (D E F G H) do if exist %i:\lean.ps1 powershell -NoProfile -ExecutionPolicy Bypass -File %i:\lean.ps1 -Data %i:\lean.json</Path>
+        </RunSynchronousCommand>"#
+    } else {
+        ""
+    };
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <unattend xmlns="urn:schemas-microsoft-com:unattend">
@@ -267,7 +278,7 @@ pub fn autounattend(answers: &Answers) -> String {
         <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
           <Order>2</Order>
           <Path>bcdedit /set testsigning on</Path>
-        </RunSynchronousCommand>
+        </RunSynchronousCommand>{lean_step}
       </RunSynchronous>
     </component>
   </settings>

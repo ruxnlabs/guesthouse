@@ -79,6 +79,8 @@ pub struct Setup {
     pub desktop: crate::install::ubuntu::Desktop,
     /// Remote Desktop / SSH options to enable during install.
     pub remote_access: RemoteAccess,
+    /// Whether to install Lean Windows (debloated apps & policies).
+    pub lean: bool,
 }
 
 mod linux;
@@ -396,9 +398,18 @@ impl RealSteps<'_> {
                     edition: WINDOWS_EDITION,
                     ui_language: ui_language.as_deref(),
                     time_zone: Some(windows::host_time_zone()),
+                    lean: self.setup.lean,
                 });
                 fs::write(answers.join("autounattend.xml"), text)
                     .map_err(|e| StepError::new(e.to_string()))?;
+                if self.setup.lean {
+                    fs::write(answers.join(crate::lean::SCRIPT), crate::lean::LEAN_SCRIPT)
+                        .and_then(|()| {
+                            fs::write(answers.join(crate::lean::DATA_ON_DISC), crate::lean::guest_data())
+                        })
+                        .map_err(|e| StepError::new(e.to_string()))?;
+                    crate::lean::write_lean(&folder, true).map_err(|e| StepError::new(e.to_string()))?;
+                }
                 let dir = self
                     .lab_folder(driver::SCRIPT)
                     .or_else(|| driver::kept_package(&self.setup.downloads))
@@ -431,12 +442,27 @@ impl RealSteps<'_> {
                 files.push(first_start.clone());
                 files.push(start_task.clone());
                 files.push(status_file.clone());
-                // The clipboard's helper and its entries, which the first logon runs from the stick.
+                // The clipboard's helper and its entries, plus the guest agent scripts, which first logon runs from the stick.
                 let mut helper = Vec::new();
                 for (name, text) in windows::clipboard_files() {
                     let path = folder.join(name);
                     fs::write(&path, text)
                         .map_err(|e| StepError::new(format!("Cannot write the clipboard's helper: {e}")))?;
+                    helper.push(path);
+                }
+                for (name, text) in [
+                    (
+                        crate::guest_channel::scripts::WIN_AGENT_FILE,
+                        crate::guest_channel::scripts::WIN_AGENT_SCRIPT,
+                    ),
+                    (
+                        crate::guest_channel::scripts::WIN_INSTALL_FILE,
+                        crate::guest_channel::scripts::WIN_INSTALL_SCRIPT,
+                    ),
+                ] {
+                    let path = folder.join(name);
+                    fs::write(&path, text)
+                        .map_err(|e| StepError::new(format!("Cannot write the guest agent helper: {e}")))?;
                     helper.push(path);
                 }
                 files.extend(helper.iter().cloned());
@@ -464,6 +490,14 @@ impl RealSteps<'_> {
                 "CIDATA"
             }
         };
+        if self.setup.remote_access.remote_desktop || self.setup.remote_access.ssh {
+            let state = crate::guest_manage::RemoteAccessState {
+                remote_desktop: (self.setup.guest == Guest::Windows)
+                    .then_some(self.setup.remote_access.remote_desktop),
+                ssh: Some(self.setup.remote_access.ssh),
+            };
+            crate::guest_manage::write_remote_access(&folder, &state).map_err(StepError::new)?;
+        }
         self.control
             .make_disc(&answers, label, &folder.join("answers.iso"))
             .map_err(|m| StepError::coded("disc", m))?;

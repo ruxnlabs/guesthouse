@@ -142,6 +142,12 @@ struct Settings {
     /// Networking mode, port forwards, and optional custom MAC.
     #[serde(default)]
     network: crate::network::NetworkSettings,
+    /// Virtual TPM 2.0 (`swtpm`) enabled for this machine.
+    #[serde(default)]
+    tpm: bool,
+    /// Secure Boot firmware enabled for this machine.
+    #[serde(default)]
+    secure_boot: bool,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -159,6 +165,8 @@ pub struct Machine {
     pub qmp: Option<String>,
     /// The socket of a Linux or Windows machine's clipboard port, if the agent starts it.
     pub clipboard: Option<String>,
+    /// The socket of a Linux or Windows machine's guest agent port, if the agent starts it.
+    pub guest_agent: Option<String>,
     /// Where it stands as the store knows it (always off); the agent knows better once it runs.
     pub state: State,
     /// The machine's own folder.
@@ -200,6 +208,14 @@ pub struct Machine {
     pub extra_disks: Vec<crate::extra_disks::ExtraDisk>,
     /// Networking mode, port forwards, and optional custom MAC.
     pub network: crate::network::NetworkSettings,
+    /// Saved Remote Desktop enabled flag (`remote-access.json`) for Windows guests.
+    pub remote_desktop: Option<bool>,
+    /// Saved SSH enabled flag (`remote-access.json`) for Windows or Linux guests.
+    pub ssh: Option<bool>,
+    /// Virtual TPM 2.0 enabled for this machine.
+    pub tpm: bool,
+    /// Secure Boot firmware enabled for this machine.
+    pub secure_boot: bool,
     #[serde(skip)]
     pub launch: Option<Launch>,
 }
@@ -278,6 +294,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
             read_only: d.read_only,
         })
         .collect();
+    let remote_access = crate::guest_manage::read_remote_access(folder);
     Ok(Machine {
         id,
         name: settings.name,
@@ -291,6 +308,10 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
             .as_ref()
             .filter(|launch| crate::launch::has_clipboard_port(&launch.kind))
             .map(|launch| launch.clipboard_socket.display().to_string()),
+        guest_agent: launch
+            .as_ref()
+            .filter(|launch| crate::launch::has_clipboard_port(&launch.kind))
+            .map(|launch| launch.guest_agent_socket.display().to_string()),
         state: State::Off,
         folder: folder.display().to_string(),
         startable: launch.is_some(),
@@ -311,6 +332,10 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         disk_folder,
         extra_disks,
         network: settings.network,
+        remote_desktop: remote_access.remote_desktop,
+        ssh: remote_access.ssh,
+        tpm: settings.tpm,
+        secure_boot: settings.secure_boot,
         launch,
     })
 }
@@ -495,6 +520,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         input_socket: run_dir.join("input.sock"),
         remote_socket: run_dir.join("remote.sock"),
         clipboard_socket: run_dir.join("clip.sock"),
+        guest_agent_socket: run_dir.join("agent.sock"),
         shared_folder: None,
         extra_disks: settings
             .extra_disks
@@ -505,6 +531,9 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
             })
             .collect(),
         network: settings.network.clone(),
+        tpm_state: settings.tpm.then(|| folder.join(crate::security::TPM_DIR)),
+        tpm_socket: settings.tpm.then(|| run_dir.join(crate::security::TPM_SOCKET)),
+        secure_boot: settings.secure_boot,
         run_dir,
     })
 }

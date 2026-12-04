@@ -263,6 +263,7 @@ mod tests {
             frames: None,
             qmp: None,
             clipboard: None,
+            guest_agent: None,
             state: State::Off,
             folder: machine_dir.display().to_string(),
             startable: false,
@@ -283,6 +284,10 @@ mod tests {
             disk_folder: None,
             extra_disks: vec![],
             network: Default::default(),
+            remote_desktop: None,
+            ssh: None,
+            tpm: false,
+            secure_boot: false,
             launch: None,
         }];
 

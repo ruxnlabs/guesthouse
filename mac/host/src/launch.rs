@@ -50,6 +50,7 @@ pub const KEYBOARD_FILE: &str = "opt/com.ruxn.guesthouse/keyboard";
 /// guest with virtio-win's serial driver (`vioser`) as `\\.\Global\NAME`.
 pub const PORTS_DEVICE: &str = "virtio-serial-pci,id=ports";
 pub const CLIPBOARD_PORT: &str = crate::clipboard::PORT_NAME;
+pub const GUEST_AGENT_PORT: &str = crate::guest_channel::PORT_NAME;
 
 /// The firmware file (QEMU's `-fw_cfg`) a Linux guest reads its shared folder's 9p mount tag from.
 pub const SHARE_FILE: &str = "opt/com.ruxn.guesthouse/share";
@@ -216,6 +217,8 @@ pub struct Launch {
     pub remote_socket: PathBuf,
     /// The clipboard's port of a Linux or Windows machine, as a socket the app's window connects to.
     pub clipboard_socket: PathBuf,
+    /// The guest agent's virtio-serial port of a Linux or Windows machine (`run_dir/agent.sock`).
+    pub guest_agent_socket: PathBuf,
     /// Guarded path: where QEMU's `pvg-fwd` finds the graphics process, and the socket that
     /// process is controlled and asked its `status` through.
     pub host_socket: PathBuf,
@@ -226,6 +229,12 @@ pub struct Launch {
     pub extra_disks: Vec<ExtraDiskLaunch>,
     /// Networking mode, port forwards, and optional custom MAC.
     pub network: crate::network::NetworkSettings,
+    /// Persistent `swtpm` state directory inside the machine folder, when vTPM 2.0 is enabled.
+    pub tpm_state: Option<PathBuf>,
+    /// Unix socket for QEMU <-> `swtpm`, inside `run_dir`.
+    pub tpm_socket: Option<PathBuf>,
+    /// Whether to boot using Secure Boot firmware (`edk2-aarch64-secure-code.fd`).
+    pub secure_boot: bool,
 }
 
 /// Why a socket cannot live at one of `sockets`, if one is too long for a socket address.
@@ -241,9 +250,13 @@ impl Launch {
         let mut sockets = vec![&self.control_socket, &self.input_socket, &self.remote_socket];
         if has_clipboard_port(&self.kind) {
             sockets.push(&self.clipboard_socket);
+            sockets.push(&self.guest_agent_socket);
         }
         if self.graphics == Graphics::Guarded {
             sockets.extend([&self.host_socket, &self.host_control]);
+        }
+        if let Some(tpm_socket) = &self.tpm_socket {
+            sockets.push(tpm_socket);
         }
         let sockets: Vec<&Path> = sockets.into_iter().map(PathBuf::as_path).collect();
         if let Some(problem) = socket_problem(&sockets) {
@@ -335,7 +348,7 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         nic_device += &format!(",mac={}", qemu_value(mac));
     }
     match launch.network.mode {
-        crate::network::NetworkMode::None => {}
+        crate::network::NetworkMode::None => add(&["-nic", "none"]),
         crate::network::NetworkMode::Nat => {
             let mut net = NETWORK.to_string();
             for fwd in &launch.network.forwards {
@@ -442,6 +455,9 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         let socket = value(&launch.clipboard_socket);
         add(&["-chardev", &format!("socket,id=clipboard,path={socket},server=on,wait=off")]);
         add(&["-device", &format!("virtserialport,chardev=clipboard,name={CLIPBOARD_PORT}")]);
+        let agent_socket = value(&launch.guest_agent_socket);
+        add(&["-chardev", &format!("socket,id=guestagent,path={agent_socket},server=on,wait=off")]);
+        add(&["-device", &format!("virtserialport,chardev=guestagent,name={GUEST_AGENT_PORT}")]);
     }
     if let Some(SharedFolder { path: share_path, read_only, way: ShareWay::Virtio9p { mount_tag } }) =
         &launch.shared_folder
@@ -461,6 +477,17 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         }
         add(&["-drive", &drive]);
         add(&["-device", &format!("nvme,drive={drive_id},serial={drive_id}")]);
+    }
+    if let Some(tpm_socket) = &launch.tpm_socket {
+        let sock = value(tpm_socket);
+        add(&[
+            "-chardev",
+            &format!("socket,id=tpm,path={sock}"),
+            "-tpmdev",
+            "emulator,id=tpm0,chardev=tpm",
+            "-device",
+            "tpm-tis-device,tpmdev=tpm0",
+        ]);
     }
     args
 }

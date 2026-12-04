@@ -130,6 +130,28 @@ fn machine(found: &mut Collection, request: &Request, places: &Places, id: &str)
             found.has_run_logs = true;
         }
     }
+    guest_logs(found, request, places, id);
+}
+
+fn guest_logs(found: &mut Collection, request: &Request, places: &Places, id: &str) {
+    if !request.include_guest_logs {
+        found.miss("guest/logs", "left out at the person's choice");
+        return;
+    }
+    let machines_dir = places.support.join("Machines");
+    let socket = crate::guest_channel::socket_path(&machines_dir, id);
+    match crate::guest_channel::collect_logs(&socket) {
+        Ok(entries) if entries.is_empty() => {
+            found.miss("guest/logs", "the guest agent had no log files to return");
+        }
+        Ok(entries) => {
+            found.has_run_logs = true;
+            for (name, text) in entries {
+                found.add(&format!("guest/{name}"), text);
+            }
+        }
+        Err(why) => found.miss("guest/logs", &why),
+    }
 }
 
 /// The settings with each private field marked as left out.

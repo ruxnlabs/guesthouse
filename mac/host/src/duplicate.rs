@@ -72,6 +72,10 @@ fn populate_copy(
         create::clone_or_copy(from, &dest.join(target))
             .map_err(|e| format!("Cannot copy {} for the duplicate: {e}", from.display()))?;
     }
+    let source_tpm = Path::new(&source.folder).join(crate::security::TPM_DIR);
+    if source_tpm.is_dir() {
+        crate::security::copy_tpm_state(&source_tpm, &dest.join(crate::security::TPM_DIR))?;
+    }
     let mut cloned_extras = Vec::with_capacity(source.extra_disks.len());
     for (idx, extra) in source.extra_disks.iter().enumerate() {
         let filename = format!("extra-{}.img", idx + 1);

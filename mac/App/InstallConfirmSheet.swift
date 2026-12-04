@@ -22,6 +22,7 @@ struct InstallConfirmSheet: View {
     @State private var customPassword = ""
     @State private var enableRDP = false
     @State private var enableSSH = false
+    @State private var leanWindows = false
     @State private var diskFolder = ""
     @State private var problem: String?
     @State private var starting = false
@@ -243,6 +244,17 @@ struct InstallConfirmSheet: View {
                 }
                 Spacer()
             }
+            if guest == .windows {
+                Divider()
+                row("Lean Windows") {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Toggle("Leave out inbox clutter apps and background policies", isOn: $leanWindows)
+                        Text("Keeps Store, Xbox, Defender, and Update untouched. You can also apply it later.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+            }
         }
     }
 
@@ -322,7 +334,8 @@ struct InstallConfirmSheet: View {
                 customPassword: password,
                 remoteDesktop: guest == .windows && enableRDP,
                 ssh: enableSSH,
-                diskFolder: diskFolder.isEmpty ? nil : diskFolder)
+                diskFolder: diskFolder.isEmpty ? nil : diskFolder,
+                lean: guest == .windows && leanWindows)
             starting = false
             if let error {
                 problem = error

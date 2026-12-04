@@ -196,6 +196,7 @@ pub fn run(
         description: description.clone(),
         contact: options.contact,
         include_serial: !options.no_guest_serial,
+        include_guest_logs: false,
         // Not asked of the agent from here: the tool works with the app closed.
         machine_running: false,
         app_version: app_version.to_owned(),
