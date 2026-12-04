@@ -14,6 +14,7 @@ mod display;
 mod driver_store;
 mod gpu_check;
 mod guest_files;
+mod guest_tools;
 pub(crate) mod guest_upload;
 mod hardware_desktop;
 mod hibernation;
@@ -293,13 +294,13 @@ fn boot(task: &mut Task) -> Result<()> {
     ready
 }
 
-/// Guesthouse's own folder and agent in the guest, the driver of the agent's port, and its copy of
-/// NVIDIA's driver.
+/// Guesthouse's own folder in the guest, the driver of the agent's port, the agent and its service,
+/// and the guest's copy of NVIDIA's driver. The driver goes first, so an agent handed over to the
+/// service takes the port at once.
 fn keep_guest_current(task: &mut Task) -> Result<()> {
     install::keep_guest_folder(task);
-    let said = crate::agent::keep_agent_current(task.context, &task.machine, None);
-    let _ = crate::log::write_log(task.context, &format!("{}: {said}", task.machine.id));
     serial_driver::keep_serial_driver(task);
+    guest_tools::keep_guest_tools(task);
     // Before anything here uses the GPU, as it may restart Windows.
     nv_store::refresh_driver_store(task)
 }
@@ -771,8 +772,6 @@ fn keep_ended_run(context: &Context, action: &str) {
     }
 }
 
-#[cfg(test)]
-mod agent_update_tests;
 #[cfg(test)]
 mod system_drive_tests;
 #[cfg(test)]

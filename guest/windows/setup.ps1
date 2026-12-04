@@ -2,7 +2,6 @@
 # and puts the driver where the guest looks for it. finish.ps1 does the part that needs the account.
 $ErrorActionPreference = 'Continue'
 New-Item -ItemType Directory -Force C:\gpupv, C:\gpupv\cap | Out-Null
-Copy-Item (Join-Path $PSScriptRoot 'agent.ps1') C:\gpupv\agent.ps1 -Force
 Copy-Item (Join-Path $PSScriptRoot 'token.txt') C:\gpupv\token.txt -Force
 Copy-Item (Join-Path $PSScriptRoot 'setmode.ps1') C:\gpupv\setmode.ps1 -Force
 # Only SYSTEM and administrators may change what is in C:\gpupv, as SYSTEM runs it. The host sends
@@ -10,10 +9,26 @@ Copy-Item (Join-Path $PSScriptRoot 'setmode.ps1') C:\gpupv\setmode.ps1 -Force
 . (Join-Path $PSScriptRoot 'logon-secret.ps1')
 & (Join-Path $PSScriptRoot 'guest-rights.ps1')
 New-NetFirewallRule -DisplayName 'gpupv-agent' -Direction Inbound -Protocol TCP -LocalPort 8765 -RemoteAddress 10.0.2.2 -Action Allow | Out-Null
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\gpupv\agent.ps1'
-$trigger = New-ScheduledTaskTrigger -AtStartup
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0
-Register-ScheduledTask -TaskName 'gpupv-agent' -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Settings $settings -Force | Out-Null
+# The agent, the service that runs it and the uninstaller, as a start sends them. A guest whose
+# service could not be made runs the agent from a task at each boot, as before, and a start hands it
+# over to the service once it can.
+$files = @{}
+foreach ($name in 'agent.ps1', 'agent-service.cs', 'handover.ps1', 'uninstall.ps1') {
+    $files[$name] = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot $name))
+}
+$tools = & (Join-Path $PSScriptRoot 'guest-tools.ps1')
+$tools | Out-File C:\gpupv\guest-tools.log
+if (-not (Get-Service -Name 'GuesthouseAgent' -ErrorAction SilentlyContinue)) {
+    $agent = Join-Path $env:ProgramFiles 'Guesthouse\agent.ps1'
+    if (-not (Test-Path -LiteralPath $agent)) {
+        $agent = 'C:\gpupv\agent.ps1'
+        Copy-Item (Join-Path $PSScriptRoot 'agent.ps1') $agent -Force
+    }
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $agent)
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0
+    Register-ScheduledTask -TaskName 'gpupv-agent' -Action $action -Trigger $trigger -User 'SYSTEM' -RunLevel Highest -Settings $settings -Force | Out-Null
+}
 powercfg /change standby-timeout-ac 0
 powercfg /change monitor-timeout-ac 0
 powercfg /hibernate off
@@ -57,5 +72,9 @@ if (Test-Path (Join-Path $serialDriver 'vioser.inf')) {
     Copy-Item (Join-Path $serialDriver '*') C:\gpupv\serial-driver -Force
     pnputil.exe /add-driver C:\gpupv\serial-driver\vioser.inf /install | Out-File C:\gpupv\serial-driver.log
 }
-Start-ScheduledTask -TaskName 'gpupv-agent'
+if (Get-ScheduledTask -TaskName 'gpupv-agent' -ErrorAction SilentlyContinue) {
+    Start-ScheduledTask -TaskName 'gpupv-agent'
+} else {
+    Start-Service -Name 'GuesthouseAgent'
+}
 'setup done' | Out-File C:\gpupv\setup.log

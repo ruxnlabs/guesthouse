@@ -16,6 +16,8 @@ mod ctl_channel;
 mod display_settings;
 mod driver_certificate;
 mod guest_rights;
+mod guest_tools;
+mod handover;
 mod host_rules;
 mod nv_files;
 mod nv_store;
@@ -23,6 +25,7 @@ mod pair_answer;
 mod screen;
 mod serial_driver;
 mod take_over;
+mod uninstall;
 
 use std::fs;
 use std::path::{Path, PathBuf};

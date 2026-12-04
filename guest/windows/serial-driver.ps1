@@ -23,7 +23,7 @@ if ($serialDevices.Count -eq 0) {
     try {
         New-Item -ItemType Directory -Force $serialFolder | Out-Null
         # Setup copied them from the disc, which leaves them read-only, so each is written beside its
-        # place and moved over it, as agent-update.ps1 does.
+        # place and moved over it, as guest-tools.ps1 does.
         foreach ($name in $driverFiles.Keys) {
             $serialFile = Join-Path $serialFolder $name
             [IO.File]::WriteAllBytes("$serialFile.new", [Convert]::FromBase64String($driverFiles[$name]))

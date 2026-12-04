@@ -4,6 +4,7 @@
 use crate::{Scratch, guest_script, quote, shell, shell_command};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Child, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -47,13 +48,18 @@ impl Drop for Agent {
 
 impl Agent {
     fn start(shell: &str) -> Self {
+        Self::start_with(shell, &guest_script("agent.ps1"), "")
+    }
+
+    /// The agent in `script`, started with these switches as well.
+    fn start_with(shell: &str, script: &Path, switches: &str) -> Self {
         let scratch = Scratch::new();
         let token = scratch.path("token.txt");
         std::fs::write(&token, format!("{TOKEN}\r\n")).unwrap();
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
         let command = format!(
-            "& {} -TokenFile {} -HostAddress 127.0.0.1 -ListenAddress 127.0.0.1 -Port {port} -VideoKey '{NO_VIDEO_KEY}'",
-            quote(&guest_script("agent.ps1")),
+            "& {} -TokenFile {} -HostAddress 127.0.0.1 -ListenAddress 127.0.0.1 -Port {port} -VideoKey '{NO_VIDEO_KEY}' {switches}",
+            quote(script),
             quote(&token)
         );
         let child = shell_command(shell)
@@ -140,22 +146,41 @@ fn a_line_of_megabytes_is_read_whole() {
     assert_eq!(agent.ask(TOKEN, &script).trim(), (2 << 20).to_string());
 }
 
-/// guest/windows/agent-update.ps1, which the host sends at every start, on a file of the test's own.
+/// The service runs the agent with -RestartOnChange, and starts it again once it ends. It ends after
+/// the request that changed its file has its answer, and not before.
 #[test]
-fn an_older_agent_is_replaced_and_the_same_one_is_left() {
+fn an_agent_run_by_the_service_ends_once_its_file_has_changed() {
     let Some(shell) = shell() else { return };
     let scratch = Scratch::new();
     let file = scratch.path("agent.ps1");
-    std::fs::write(&file, "an older agent").unwrap();
-    let update = std::fs::read_to_string(guest_script("agent-update.ps1")).unwrap();
-    let new = std::fs::read(guest_script("agent.ps1")).unwrap();
-    let command = format!("$agent = '{}'\n$path = {}\n{update}", base64(&new), quote(&file));
-    let said = crate::run(shell, &command);
-    assert_eq!(said.last(), "agent updated", "{said}");
-    assert_eq!(std::fs::read(&file).unwrap(), new);
-    let said = crate::run(shell, &command);
-    assert_eq!(said.last(), "agent current", "{said}");
-    assert!(!scratch.path("agent.ps1.new").exists());
+    std::fs::copy(guest_script("agent.ps1"), &file).unwrap();
+    let mut agent = Agent::start_with(shell, &file, "-RestartOnChange");
+    let change = format!("Add-Content -LiteralPath {} -Value '# a newer agent'; 'changed'", quote(&file));
+    assert_eq!(agent.ask(TOKEN, &change).trim(), "changed");
+    let until = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = agent.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < until, "the agent didn't end for its new file");
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert!(status.success(), "{status}");
+}
+
+/// The task an older guest runs the agent from starts it once a boot: that agent goes on.
+#[test]
+fn an_agent_without_the_switch_goes_on_after_its_file_changed() {
+    let Some(shell) = shell() else { return };
+    let scratch = Scratch::new();
+    let file = scratch.path("agent.ps1");
+    std::fs::copy(guest_script("agent.ps1"), &file).unwrap();
+    let mut agent = Agent::start_with(shell, &file, "");
+    let change = format!("Add-Content -LiteralPath {} -Value '# a newer agent'; 'changed'", quote(&file));
+    assert_eq!(agent.ask(TOKEN, &change).trim(), "changed");
+    thread::sleep(Duration::from_secs(3));
+    assert!(agent.child.try_wait().unwrap().is_none(), "the agent ended");
+    assert_eq!(agent.ask(TOKEN, "'still here'").trim(), "still here");
 }
 
 #[test]

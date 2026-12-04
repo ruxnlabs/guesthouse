@@ -5,9 +5,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-const SENT_TO_THE_GUEST: [&str; 40] = [
+const SENT_TO_THE_GUEST: [&str; 43] = [
     "SetupComplete.cmd",
-    "agent-update.ps1",
+    "agent-service.cs",
     "agent.ps1",
     "app-windows-start.ps1",
     "app-windows.cs",
@@ -25,6 +25,8 @@ const SENT_TO_THE_GUEST: [&str; 40] = [
     "files.ps1",
     "finish.ps1",
     "guest-rights.ps1",
+    "guest-tools.ps1",
+    "handover.ps1",
     "helper-stop.ps1",
     "idle-input.ps1",
     "idle.ps1",
@@ -42,6 +44,7 @@ const SENT_TO_THE_GUEST: [&str; 40] = [
     "setmode.ps1",
     "setup.ps1",
     "share-start.ps1",
+    "uninstall.ps1",
     "window-size-ask.ps1",
     "window-size-start.ps1",
     "window-size.ps1",
@@ -194,6 +197,17 @@ fn a_stopped_helper_leaves_no_powershell_and_one_that_cannot_listen_leaves() {
     }
 }
 
+/// A finished install runs the agent from its service, or from the task setup falls back to.
+#[test]
+fn the_install_check_looks_for_the_agents_service() {
+    let check = fs::read_to_string(guest_file("check.ps1")).unwrap();
+    assert!(check.contains(
+        "(Get-Service -Name 'GuesthouseAgent' -ea 0).StartType -ne 'Automatic' -and -not (Get-ScheduledTask gpupv-agent -ea 0)"
+    ));
+    let setup = fs::read_to_string(guest_file("setup.ps1")).unwrap();
+    assert!(setup.contains("Register-ScheduledTask -TaskName 'gpupv-agent'"), "the fallback");
+}
+
 #[test]
 fn the_answer_file_holds_no_password() {
     let answers = fs::read_to_string(guest_file("autounattend.xml")).unwrap();
@@ -301,14 +315,19 @@ fn no_token_is_kept_in_the_folder() {
 /// A task in the user's session that starts PowerShell by itself gets a window from the default
 /// terminal, which is Windows Terminal on Windows 11, and Windows Terminal doesn't hide it for
 /// -WindowStyle Hidden: an empty PowerShell window stays open as long as the helper runs. Each one
-/// starts PowerShell in a console with no window instead. The agent runs as SYSTEM, with no desktop.
+/// starts PowerShell in a console with no window instead. The agent and the hand-over to its service
+/// run as SYSTEM, with no desktop.
 #[test]
 fn no_task_in_the_user_s_session_opens_a_window() {
     for name in SENT_TO_THE_GUEST.iter().filter(|name| name.ends_with(".ps1")) {
         let script = fs::read_to_string(guest_file(name)).unwrap();
         for line in script.lines().filter(|line| line.contains("New-ScheduledTaskAction")) {
-            if *name == "setup.ps1" {
+            if ["setup.ps1", "guest-tools.ps1"].contains(name) {
                 assert!(script.contains("-User 'SYSTEM'"), "{line}");
+                continue;
+            }
+            if *name == "handover.ps1" {
+                assert!(script.contains("Set-ScheduledTask -TaskName $oldTask -Action"), "{line}");
                 continue;
             }
             assert!(

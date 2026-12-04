@@ -165,6 +165,9 @@ fn with_install_files(scratch: &Scratch, context: &Context) {
     for name in INSTALL_FILES {
         scratch.write(&format!("program/guest/{name}"), "<TimeZone>UTC</TimeZone>");
     }
+    for name in super::guest_tools::FILES {
+        scratch.write(&format!("program/guest/{name}"), "a tool");
+    }
     scratch.write("program/guest/setmode.ps1", "mode");
     scratch.write("program/guest/guest-rights.ps1", "keep the folder");
     scratch.write("program/guest/logon-secret.ps1", "move it");
@@ -196,7 +199,11 @@ fn the_answer_disc_holds_this_machines_token_and_is_private() {
         "/autounattend.xml",
         "/SetupComplete.cmd",
         "/setup.ps1",
+        "/guest-tools.ps1",
         "/agent.ps1",
+        "/agent-service.cs",
+        "/handover.ps1",
+        "/uninstall.ps1",
         "/setmode.ps1",
         "/guest-rights.ps1",
         "/logon-secret.ps1",

@@ -2,6 +2,7 @@
 
 use super::complete_host_driver;
 use super::desktop::{BOOT_LINE, SERIAL_FILE, count, wait_for_desktop};
+use super::guest_tools;
 use super::identity::set_up_identity;
 use super::recipe;
 use super::serial_driver;
@@ -33,8 +34,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+/// With the agent and its service's files, which setup installs as a start does.
 pub(super) const INSTALL_FILES: [&str; 4] =
-    ["autounattend.xml", "SetupComplete.cmd", "setup.ps1", "agent.ps1"];
+    ["autounattend.xml", "SetupComplete.cmd", "setup.ps1", "guest-tools.ps1"];
 const SYSTEM_FILES_SCRIPT: &str = "nv-files.ps1";
 /// Each wait's length and how often it looks, the rule that a disk which stops growing means Setup is
 /// stuck, the steps said and every sentence, as the Linux host has them in every host's
@@ -135,7 +137,7 @@ pub fn make_answer_disc(context: &Context, machine: &Machine) -> Result<()> {
 /// The copies are made writable: the program folder can be read-only, as in NixOS's store, and the
 /// answer file is written over once it's filled in.
 fn fill_answer_disc(context: &Context, machine: &Machine, files: &Path) -> Result<()> {
-    for name in INSTALL_FILES {
+    for name in INSTALL_FILES.into_iter().chain(guest_tools::FILES) {
         copy_writable(context.paths.guest_files().join(name), files.join(name))?;
     }
     copy_writable(context.paths.guest_files().join(SETMODE_FILE), files.join(SETMODE_FILE))?;

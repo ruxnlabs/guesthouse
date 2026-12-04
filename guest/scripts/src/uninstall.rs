@@ -1,0 +1,93 @@
+//! guest/windows/uninstall.ps1, with Windows' service, tasks, processes and firewall stood in, and
+//! Guesthouse's folders and its Apps & features entry in a scratch folder.
+
+use crate::{Scratch, guest_script, quote, run, shell};
+use std::fs;
+
+/// Everything of Guesthouse's goes, and nothing that isn't: a task of someone else's, a process
+/// that runs from elsewhere, a firewall rule Guesthouse didn't make. The uninstall runs from
+/// Guesthouse's folder too, and neither it nor what started it is stopped.
+#[test]
+fn guesthouses_part_goes_and_nothing_else() {
+    let Some(shell) = shell() else { return };
+    let scratch = Scratch::new();
+    let (program, data, old, key) =
+        (scratch.path("pf/Guesthouse"), scratch.path("data"), scratch.path("gpupv"), scratch.path("key"));
+    for folder in [&program, &data, &old.join("cap"), &key] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(program.join("agent.ps1"), "agent").unwrap();
+    fs::write(data.join("token.txt"), "token").unwrap();
+    fs::write(old.join("cap/setmode.txt"), "mode").unwrap();
+    // The admin check is Windows' own; the test runs as if it said yes.
+    let text = fs::read_to_string(guest_script("uninstall.ps1")).unwrap().replace("\r\n", "\n");
+    let check = "if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {";
+    assert!(text.contains(check));
+    let principal = "$principal = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())\n";
+    assert!(text.contains(principal));
+    let script = scratch.path("uninstall.ps1");
+    fs::write(&script, text.replace(principal, "").replace(check, "if ($false) {")).unwrap();
+    let said = run(
+        shell,
+        &format!(
+            "$env:SystemRoot = {root}
+            $global:did = [System.Collections.ArrayList]::new()
+            function Note([string]$Text) {{ [void]$global:did.Add($Text) }}
+            function Get-Service {{ [CmdletBinding()] param($Name) [pscustomobject]@{{ Name = $Name }} }}
+            function Stop-Service {{ [CmdletBinding()] param($Name, [switch]$Force) Note \"stop service $Name\" }}
+            function sc.exe {{ Note \"sc $args\" }}
+            function Get-ScheduledTask {{
+                [CmdletBinding()] param()
+                $task = {{ param($Name, $Arguments) [pscustomobject]@{{ TaskName = $Name; TaskPath = '\\'; Actions = @([pscustomobject]@{{ Execute = 'powershell.exe'; Arguments = $Arguments }}) }} }}
+                & $task 'gpupv-agent' '-File C:\\gpupv\\agent.ps1'
+                & $task 'guesthouse-display' '-File C:\\gpupv\\idd\\take-over-display.ps1'
+                & $task 'ghsetmode' ('-File ' + {old_in} + '\\setmode.ps1')
+                & $task 'dualboot-guard' '-File C:\\ProgramData\\dualboot\\boot.ps1'
+                & $task 'someone-elses' '-File C:\\Tools\\backup.ps1'
+            }}
+            function Stop-ScheduledTask {{ [CmdletBinding()] param($TaskName, $TaskPath) }}
+            function Unregister-ScheduledTask {{ [CmdletBinding()] param($TaskName, $TaskPath, [switch]$Confirm) Note \"unregister $TaskName\" }}
+            function Get-CimInstance {{
+                [CmdletBinding()] param($ClassName)
+                [pscustomobject]@{{ ProcessId = 40; ParentProcessId = 500; CommandLine = 'powershell.exe -File \"' + {program_in} + '\\agent.ps1\"' }}
+                [pscustomobject]@{{ ProcessId = 41; ParentProcessId = 1; CommandLine = 'notepad.exe C:\\notes.txt' }}
+                [pscustomobject]@{{ ProcessId = 42; ParentProcessId = 1; CommandLine = $null }}
+                [pscustomobject]@{{ ProcessId = $PID; ParentProcessId = 39; CommandLine = 'powershell.exe -File \"' + {program_in} + '\\uninstall.ps1\" -Quiet' }}
+                [pscustomobject]@{{ ProcessId = 39; ParentProcessId = 1; CommandLine = 'cmd.exe /c powershell.exe -File \"' + {program_in} + '\\uninstall.ps1\" -Quiet' }}
+            }}
+            function Stop-Process {{ [CmdletBinding()] param($Id, [switch]$Force) Note \"end process $Id\" }}
+            function Get-NetFirewallRule {{ [CmdletBinding()] param($DisplayName) if ($DisplayName -ne 'gpupv-files') {{ 'rule' }} }}
+            function Remove-NetFirewallRule {{ [CmdletBinding()] param($DisplayName) Note \"remove rule $DisplayName\" }}
+            & {script} -Quiet -Program {program} -Data {data}, {old} -UninstallKey {key}
+            $global:did | ForEach-Object {{ \"did: $_\" }}",
+            root = quote(&scratch.path("")),
+            old_in = quote(&old),
+            program_in = quote(&program),
+            script = quote(&script),
+            program = quote(&program),
+            data = quote(&data),
+            old = quote(&old),
+            key = quote(&key),
+        ),
+    );
+    let lines = said.lines();
+    let did: Vec<_> = lines.iter().filter_map(|line| line.strip_prefix("did: ")).collect();
+    assert_eq!(
+        did,
+        [
+            "stop service GuesthouseAgent",
+            "sc delete GuesthouseAgent",
+            "unregister gpupv-agent",
+            "unregister guesthouse-display",
+            "unregister ghsetmode",
+            "end process 40",
+            "remove rule gpupv-agent",
+            "remove rule gpupv-app-windows",
+        ],
+        "{said}"
+    );
+    for folder in [&program, &data, &old, &key] {
+        assert!(!folder.exists(), "{} is still there: {said}", folder.display());
+    }
+    assert!(lines.contains(&"Guesthouse guest tools are uninstalled"), "{said}");
+}

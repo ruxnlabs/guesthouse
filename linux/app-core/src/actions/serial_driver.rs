@@ -1,8 +1,8 @@
 //! virtio-win's serial driver in a Windows guest, which the agent's own port needs. A guest installed
 //! since the port came gets it from its install disc. One installed before gets it here, through the
-//! agent on QEMU's network, at a start: its agent then takes the port from its next boot, once
-//! `agent-update.ps1` has given it the agent that does. What the guest says goes to the log, and the
-//! start goes on whatever it says.
+//! agent on QEMU's network, at a start, before the agent is handed over to its service, whose agent
+//! takes the port at once (`guest_tools.rs`). What the guest says goes to the log, and the start goes
+//! on whatever it says.
 
 use super::Task;
 use crate::agent::guest_script;
