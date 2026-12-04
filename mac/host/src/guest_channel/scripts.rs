@@ -66,6 +66,27 @@ public static class GhVioPort {
         uint now = (uint)Environment.TickCount;
         return (now - info.dwTime) / 1000;
     }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WTS_SESSION_INFO { public uint SessionId; public string pWinStationName; public int State; }
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    static extern bool WTSEnumerateSessionsW(IntPtr server, uint reserved, uint version, out IntPtr ppSessionInfo, out uint count);
+    [DllImport("wtsapi32.dll")]
+    static extern void WTSFreeMemory(IntPtr memory);
+
+    public static string Sessions() {
+        IntPtr ptr; uint count;
+        if (!WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out ptr, out count)) return "";
+        try {
+            var sb = new System.Text.StringBuilder();
+            int sz = Marshal.SizeOf(typeof(WTS_SESSION_INFO));
+            for (uint i = 0; i < count; i++) {
+                var row = (WTS_SESSION_INFO)Marshal.PtrToStructure(IntPtr.Add(ptr, (int)(i * sz)), typeof(WTS_SESSION_INFO));
+                sb.AppendLine(row.SessionId + "|" + row.State + "|" + (row.pWinStationName ?? ""));
+            }
+            return sb.ToString();
+        } finally { WTSFreeMemory(ptr); }
+    }
 }
 '@
 try { Add-Type -TypeDefinition $code -Language CSharp } catch {}
@@ -103,8 +124,8 @@ function Handle-Request($req) {
         'idle' {
             $secs = [GhVioPort]::IdleSeconds()
             $power = try { (powercfg /requests | Out-String) } catch { '' }
-            $quser = try { (quser 2>$null | Out-String) } catch { '' }
-            return @{ ok = $true; input_seconds = $secs; power = $power; sessions = $quser }
+            $sessions = try { [GhVioPort]::Sessions() } catch { '' }
+            return @{ ok = $true; input_seconds = $secs; power = $power; sessions = $sessions }
         }
         'drop_begin' {
             $id = [string]$req.id
