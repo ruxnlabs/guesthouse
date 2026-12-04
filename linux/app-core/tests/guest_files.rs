@@ -69,7 +69,10 @@ fn each_helper_that_reads_the_token_is_let_read_it() {
         assert!(fs::read_to_string(guest_file(&format!("{helper}.ps1"))).unwrap().contains("token.txt"));
     }
     let rights = fs::read_to_string(guest_file("guest-rights.ps1")).unwrap();
-    assert!(rights.contains("Set-TokenRules (Join-Path $Folder 'token.txt') $ownerSid"));
+    assert!(
+        rights.contains("$token = Join-Path $Folder 'token.txt'")
+            && rights.contains("Set-TokenRules $token $ownerSid")
+    );
 }
 
 #[test]

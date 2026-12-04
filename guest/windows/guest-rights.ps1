@@ -55,8 +55,9 @@ function Test-Inherits($Rules, $Owner) {
 # Everything inside, one level at a time and into no link: a link is taken away, as is a second
 # name for a file, and anything else gets only what the folder gives it, with the folder's owner.
 # With -LinksOnly it only takes links and second names away, which goes first: Windows carries the
-# folder's new rules down to what is in it, and so to a file outside through a second name.
-function Repair-Inside([string]$Folder, $Owner, [switch]$LinksOnly) {
+# folder's new rules down to what is in it, and so to a file outside through a second name. The
+# file it is told to leave keeps its own rules, which were never the folder's: the token's.
+function Repair-Inside([string]$Folder, $Owner, [switch]$LinksOnly, [string]$Leave) {
     foreach ($item in @(Get-ChildItem -LiteralPath $Folder -Force)) {
         if (Test-Link $item) {
             Remove-Link $item
@@ -72,6 +73,7 @@ function Repair-Inside([string]$Folder, $Owner, [switch]$LinksOnly) {
             if ($item.PSIsContainer) { Repair-Inside $item.FullName $Owner -LinksOnly }
             continue
         }
+        if ($item.FullName -eq $Leave) { continue }
         try {
             $rules = Get-Acl -LiteralPath $item.FullName
             if (-not (Test-Inherits $rules $Owner)) {
@@ -122,8 +124,9 @@ function Set-GuestFolder([string]$Folder, [string]$Owner = 'S-1-5-32-544') {
     New-Item -ItemType Directory -Force -Path $Folder | Out-Null
     Repair-Inside $Folder $ownerSid -LinksOnly
     Set-FolderRules $Folder $ownerSid
-    Repair-Inside $Folder $ownerSid
-    Set-TokenRules (Join-Path $Folder 'token.txt') $ownerSid
+    $token = Join-Path $Folder 'token.txt'
+    Repair-Inside $Folder $ownerSid -Leave $token
+    Set-TokenRules $token $ownerSid
 }
 
 # A file a script in the user's session writes to, which SYSTEM makes, and which only the SID's
