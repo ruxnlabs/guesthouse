@@ -154,10 +154,8 @@ pub fn attach_disk(
 pub fn detach_disk(machines: &Path, id: &str, index: usize, delete_file: bool) -> Result<(), String> {
     let machine = store::find(machines, id)?;
     refuse_unless_stopped(machines, &machine)?;
-    let removed = machine
-        .extra_disks
-        .get(index)
-        .ok_or_else(|| format!("No extra disk at position {}.", index + 1))?;
+    let removed =
+        machine.extra_disks.get(index).ok_or_else(|| format!("No extra disk at position {}.", index + 1))?;
     let removed_path = PathBuf::from(&removed.path);
 
     store::update_settings_json(machines, id, |settings| {
@@ -173,8 +171,9 @@ pub fn detach_disk(machines: &Path, id: &str, index: usize, delete_file: bool) -
     })?;
 
     if delete_file && is_owned_disk(&machine, &removed_path) && removed_path.is_file() {
-        fs::remove_file(&removed_path)
-            .map_err(|e| format!("Detached the disk, but could not remove {}: {e}", removed_path.display()))?;
+        fs::remove_file(&removed_path).map_err(|e| {
+            format!("Detached the disk, but could not remove {}: {e}", removed_path.display())
+        })?;
     }
     Ok(())
 }
@@ -201,10 +200,7 @@ fn push_entry(machines: &Path, id: &str, entry: &ExtraDisk) -> Result<(), String
         if !settings.get("extra_disks").is_some_and(serde_json::Value::is_array) {
             settings["extra_disks"] = serde_json::json!([]);
         }
-        settings["extra_disks"]
-            .as_array_mut()
-            .expect("just initialized as array")
-            .push(encoded);
+        settings["extra_disks"].as_array_mut().expect("just initialized as array").push(encoded);
         Ok(())
     })
 }
@@ -277,7 +273,11 @@ mod tests {
         let attached_raw = external_dir.join("games.img");
         fs::write(&attached_raw, b"raw games").unwrap();
         attach_disk(&machines, "win", &attached_raw, true, Some("Games")).unwrap();
-        assert!(attach_disk(&machines, "win", &attached_raw, false, None).unwrap_err().contains("already attached"));
+        assert!(
+            attach_disk(&machines, "win", &attached_raw, false, None)
+                .unwrap_err()
+                .contains("already attached")
+        );
 
         let qcow = external_dir.join("bad.qcow2");
         fs::write(&qcow, b"QFI\xfbbad").unwrap();

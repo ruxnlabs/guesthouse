@@ -148,12 +148,12 @@ pub fn validate(
             ));
         }
         if item.protocol == Protocol::Tcp && remote_port == Some(item.host) {
-            problems.push(format!("Host port {} is already used by screen sharing for this machine.", item.host));
+            problems
+                .push(format!("Host port {} is already used by screen sharing for this machine.", item.host));
         }
-        if let Some((other_name, _)) = others
-            .iter()
-            .find(|(_, other)| other.forwards.iter().any(|f| f.protocol == item.protocol && f.host == item.host))
-        {
+        if let Some((other_name, _)) = others.iter().find(|(_, other)| {
+            other.forwards.iter().any(|f| f.protocol == item.protocol && f.host == item.host)
+        }) {
             problems.push(format!(
                 "{} port {} is already forwarded for {other_name}.",
                 item.protocol.name().to_uppercase(),
@@ -224,11 +224,8 @@ pub fn set_network(machines: &Path, id: &str, settings: NetworkSettings) -> Resu
     refuse_unless_stopped(machines, &machine).map_err(|e| vec![e])?;
     let normalized = normalize(settings);
     let all = store::list(machines).map(|l| l.machines).unwrap_or_default();
-    let others: Vec<(&str, &NetworkSettings)> = all
-        .iter()
-        .filter(|m| m.id != machine.id)
-        .map(|m| (m.name.as_str(), &m.network))
-        .collect();
+    let others: Vec<(&str, &NetworkSettings)> =
+        all.iter().filter(|m| m.id != machine.id).map(|m| (m.name.as_str(), &m.network)).collect();
     let problems = validate(&normalized, &others, machine.remote_port);
     if !problems.is_empty() {
         return Err(problems);

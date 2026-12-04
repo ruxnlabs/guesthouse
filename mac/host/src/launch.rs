@@ -294,11 +294,7 @@ impl Launch {
         }
         for (idx, disk) in self.extra_disks.iter().enumerate() {
             if !disk.path.is_file() {
-                return Some(format!(
-                    "extra disk {} is not there: {}",
-                    idx + 1,
-                    disk.path.display()
-                ));
+                return Some(format!("extra disk {} is not there: {}", idx + 1, disk.path.display()));
             }
         }
         None
@@ -345,8 +341,7 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
             for fwd in &launch.network.forwards {
                 net += &format!(",hostfwd={}:127.0.0.1:{}-:{}", fwd.protocol.name(), fwd.host, fwd.guest);
             }
-            if let Some(SharedFolder { way: ShareWay::WebDav { program, .. }, .. }) = &launch.shared_folder
-            {
+            if let Some(SharedFolder { way: ShareWay::WebDav { program, .. }, .. }) = &launch.shared_folder {
                 let quoted = guesthouse_basics::text::shell_quote(&program.to_string_lossy());
                 net += &format!(
                     ",guestfwd=tcp:{}:80-cmd:{}",

@@ -53,7 +53,12 @@ pub fn export(machines: &Path, id: &str, destination: &Path) -> Result<(), Strin
         serde_json::from_str(&raw).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
 
     let extra_sources = extra_disk_sources(&settings, machine_folder)?;
-    sanitize_settings(&mut settings, launch.firmware_code.is_file(), launch.option_rom.as_ref().is_some_and(|p| p.is_file()), &extra_sources)?;
+    sanitize_settings(
+        &mut settings,
+        launch.firmware_code.is_file(),
+        launch.option_rom.as_ref().is_some_and(|p| p.is_file()),
+        &extra_sources,
+    )?;
     let settings_bytes =
         serde_json::to_vec_pretty(&settings).map_err(|e| format!("Cannot encode {MACHINE_FILE}: {e}"))?;
 
@@ -84,8 +89,7 @@ pub fn export(machines: &Path, id: &str, destination: &Path) -> Result<(), Strin
         stream_file(&mut writer, DISK_FILE, &launch.disk)?;
         let buf = writer.end().map_err(|e| e.0)?;
         drop(buf);
-        fs::rename(&temp, destination)
-            .map_err(|e| format!("Cannot finish {}: {e}", destination.display()))
+        fs::rename(&temp, destination).map_err(|e| format!("Cannot finish {}: {e}", destination.display()))
     })();
 
     if write_res.is_err() {
@@ -128,8 +132,18 @@ pub fn import(
             );
         }
 
-        ensure_firmware_file(&staging.join(VARS_FILE), firmware_dir, "edk2-aarch64-vars.fd", "firmware variables")?;
-        ensure_firmware_file(&staging.join(CODE_FILE), firmware_dir, "edk2-aarch64-code.fd", "firmware code")?;
+        ensure_firmware_file(
+            &staging.join(VARS_FILE),
+            firmware_dir,
+            "edk2-aarch64-vars.fd",
+            "firmware variables",
+        )?;
+        ensure_firmware_file(
+            &staging.join(CODE_FILE),
+            firmware_dir,
+            "edk2-aarch64-code.fd",
+            "firmware code",
+        )?;
 
         let archived_name = settings["name"].as_str().unwrap_or("Imported Machine").trim();
         let chosen_name = match name_override.map(str::trim).filter(|s| !s.is_empty()) {
@@ -192,7 +206,8 @@ fn extract_archive(archive: &Path, staging: &Path) -> Result<(), String> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("Cannot make {}: {e}", parent.display()))?;
         }
-        let mut out = File::create(&target).map_err(|e| format!("Cannot create {}: {e}", target.display()))?;
+        let mut out =
+            File::create(&target).map_err(|e| format!("Cannot create {}: {e}", target.display()))?;
         reader.copy_to(&member, &mut out).map_err(|e| e.0)?;
     }
     Ok(())
@@ -235,9 +250,7 @@ fn extra_disk_sources(settings: &serde_json::Value, folder: &Path) -> Result<Vec
     };
     let mut out = Vec::with_capacity(list.len());
     for (idx, item) in list.iter().enumerate() {
-        let raw = item["path"]
-            .as_str()
-            .ok_or_else(|| format!("extra_disks[{idx}] has no path."))?;
+        let raw = item["path"].as_str().ok_or_else(|| format!("extra_disks[{idx}] has no path."))?;
         let path = folder.join(raw);
         if !path.is_file() {
             return Err(format!("Extra disk {} is missing: {}", idx + 1, path.display()));
@@ -301,7 +314,9 @@ fn prepare_imported_settings(
         .map(|arr| {
             arr.iter()
                 .enumerate()
-                .filter_map(|(i, d)| d["path"].as_str().map(|p| (p.to_owned(), staging.join(format!("extra-{}.img", i + 1)))))
+                .filter_map(|(i, d)| {
+                    d["path"].as_str().map(|p| (p.to_owned(), staging.join(format!("extra-{}.img", i + 1))))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -310,10 +325,8 @@ fn prepare_imported_settings(
             return Err(format!("The archive is missing extra disk {rel}."));
         }
     }
-    let extra_names: Vec<(String, PathBuf)> = extra_paths
-        .into_iter()
-        .map(|(rel, _)| (rel.clone(), staging.join(rel)))
-        .collect();
+    let extra_names: Vec<(String, PathBuf)> =
+        extra_paths.into_iter().map(|(rel, _)| (rel.clone(), staging.join(rel))).collect();
     sanitize_settings(settings, true, staging.join(ROM_FILE).is_file(), &extra_names)?;
     settings["name"] = chosen_name.into();
     // Drop host-local network MAC collision if another machine already claims it.
@@ -407,9 +420,10 @@ mod tests {
         assert_eq!(imported.remote_port, None);
         assert_eq!(fs::read(&imported.disk).unwrap(), b"raw disk contents");
 
-        let raw: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(Path::new(&imported.folder).join(MACHINE_FILE)).unwrap())
-                .unwrap();
+        let raw: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(Path::new(&imported.folder).join(MACHINE_FILE)).unwrap(),
+        )
+        .unwrap();
         assert_eq!(raw["network"]["mode"], "nat");
         assert!(raw["network"]["bridge_interface"].is_null());
         assert_ne!(raw["network"]["mac"].as_str(), Some("52:54:00:aa:bb:cc"));

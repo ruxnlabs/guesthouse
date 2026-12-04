@@ -3,7 +3,9 @@
 //! `.guesthouse` export/import, automatic snapshots, extra virtual disks, and networking.
 
 use crate::machines_ffi::text;
-use crate::{auto_snapshot, carry, duplicate, error_json, extra_disks, into_c_string, network, store, throwaway};
+use crate::{
+    auto_snapshot, carry, duplicate, error_json, extra_disks, into_c_string, network, store, throwaway,
+};
 use serde_json::json;
 use std::ffi::c_char;
 use std::path::{Path, PathBuf};
@@ -202,10 +204,12 @@ pub unsafe extern "C" fn guesthouse_machine_extra_disk_detach(
     // SAFETY: forwarded from C caller.
     let id = unsafe { text(id) };
     into_c_string(match (folder(), id) {
-        (Ok(machines), Some(id)) => match extra_disks::detach_disk(&machines, id, index as usize, delete_file) {
-            Ok(()) => json!({ "ok": true }).to_string(),
-            Err(error) => error_json(&error),
-        },
+        (Ok(machines), Some(id)) => {
+            match extra_disks::detach_disk(&machines, id, index as usize, delete_file) {
+                Ok(()) => json!({ "ok": true }).to_string(),
+                Err(error) => error_json(&error),
+            }
+        }
         (Err(e), _) => error_json(&e),
         _ => error_json("The machine identifier is missing."),
     })

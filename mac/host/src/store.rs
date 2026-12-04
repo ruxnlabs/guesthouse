@@ -499,7 +499,10 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         extra_disks: settings
             .extra_disks
             .iter()
-            .map(|d| crate::launch::ExtraDiskLaunch { path: resolve(folder, &d.path), read_only: d.read_only })
+            .map(|d| crate::launch::ExtraDiskLaunch {
+                path: resolve(folder, &d.path),
+                read_only: d.read_only,
+            })
             .collect(),
         network: settings.network.clone(),
         run_dir,

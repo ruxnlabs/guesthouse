@@ -110,8 +110,7 @@ pub fn qemu_has_virtfs(program: &Path) -> bool {
 /// Whether QEMU supports network backend `backend` from `-netdev help`.
 pub fn qemu_has_netdev(program: &Path, backend: &str) -> bool {
     cached(program, &format!("netdev {backend}"), || {
-        say(program, &["-netdev", "help"])
-            .is_some_and(|text| text.lines().any(|line| line.trim() == backend))
+        say(program, &["-netdev", "help"]).is_some_and(|text| text.lines().any(|line| line.trim() == backend))
     })
 }
 
