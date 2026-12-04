@@ -118,6 +118,34 @@ static bool is_system_ui_process(const WCHAR *path)
 	return false;
 }
 
+// A game: a program in a game store's library folder. Windows has no flag for
+// it, so the folder is the sign: Steam, Epic, GOG and the Xbox app.
+static bool is_game_process(const WCHAR *path)
+{
+	static const WCHAR *const libraries[] = {
+		L"\\steamapps\\common\\",
+		L"\\Epic Games\\",
+		L"\\GOG Galaxy\\Games\\",
+		L"\\GOG Games\\",
+		L"\\XboxGames\\",
+	};
+	const WCHAR *p;
+	size_t i;
+
+	for (p = path; *p; p++) {
+		for (i = 0; i < sizeof(libraries) / sizeof(libraries[0]); i++) {
+			if (_wcsnicmp(p, libraries[i], wcslen(libraries[i])) == 0)
+				return true;
+		}
+	}
+	return false;
+}
+
+// Kosmodrom is on by default for games only. Everything else (the desktop
+// compositor, the shell, browsers and launchers, whose windows the compositor
+// composes) stays on PVG, so the compositor never waits on a Kosmodrom fence.
+// RUXN_KOSM=1 puts any program but dwm.exe on Kosmodrom; RUXN_KOSM=0 keeps a
+// game off it (checked by the caller).
 static bool kosm_process_skipped(void)
 {
 	WCHAR path[MAX_PATH], *base;
@@ -131,8 +159,14 @@ static bool kosm_process_skipped(void)
 		pvg_log("kosm: skipping dwm.exe (set RUXN_KOSM_DWM=1 to override)");
 		return true;
 	}
-	if (is_system_ui_process(path) && !env_equals_char("RUXN_KOSM", '1')) {
+	if (env_equals_char("RUXN_KOSM", '1'))
+		return false;
+	if (is_system_ui_process(path)) {
 		pvg_log("kosm: skipping Windows shell process (set RUXN_KOSM=1 to override)");
+		return true;
+	}
+	if (!is_game_process(path)) {
+		pvg_log("kosm: not in a game library, on PVG (set RUXN_KOSM=1 to override)");
 		return true;
 	}
 	return false;
