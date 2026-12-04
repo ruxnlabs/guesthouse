@@ -133,7 +133,9 @@ pub(super) fn first_logon_command() -> String {
 /// shut Windows down (measured on Windows 11 ARM). The same as `guest/windows/setup.ps1` sets.
 const DISPLAY_STAYS_ON: &str = "\
 powercfg /change monitor-timeout-ac 0
-powercfg /change monitor-timeout-dc 0";
+powercfg /change monitor-timeout-dc 0
+# The answer file signs in by itself for its first 3 logons only; without the count it keeps doing so.
+Remove-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -Name AutoLogonCount -ErrorAction SilentlyContinue";
 
 /// What the first logon runs: report system installed, keep the display on, register the
 /// start-time task (`driver_update::windows_task`), trust the driver certificate, run the
