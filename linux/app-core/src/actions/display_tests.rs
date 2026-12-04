@@ -181,10 +181,18 @@ fn a_machine_with_no_driver_gets_it_and_ends_up_on_our_display() {
     assert_eq!(state.package, "build 1");
     assert_eq!(state.reason, "");
     assert!(state.running.unwrap().on_driver);
-    assert_eq!(guest.asked_for("sign-and-install.ps1 C:"), 1);
-    assert_eq!(guest.asked_for("C:\\gpupv\\idd\\LICENSE-MS-PL"), 1, "the licences go with it");
-    assert_eq!(guest.asked_for("C:\\gpupv\\idd\\LICENSE'"), 1);
-    assert_eq!(guest.asked_for("C:\\gpupv\\idd\\pkg\\LICENSE"), 0, "the catalog covers all of pkg");
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
+    assert_eq!(
+        guest.asked_for("C:\\Program Files\\Guesthouse\\idd\\LICENSE-MS-PL"),
+        1,
+        "the licences go with it"
+    );
+    assert_eq!(guest.asked_for("C:\\Program Files\\Guesthouse\\idd\\LICENSE'"), 1);
+    assert_eq!(
+        guest.asked_for("C:\\Program Files\\Guesthouse\\idd\\pkg\\LICENSE"),
+        0,
+        "the catalog covers all of pkg"
+    );
 }
 
 #[test]
@@ -197,8 +205,10 @@ fn session_tasks_go_to_the_account_at_the_console_and_to_the_record_only_when_no
     let from_windows = "$u=(Get-CimInstance Win32_ComputerSystem -ea 0).UserName; \
          if(-not $u){$u=(Get-Process explorer -IncludeUserName -ea 0 | Sort-Object SessionId | Select -First 1).UserName}; \
          if(-not $u){$u='ana'};";
-    let take_over =
-        asked.iter().find(|script| script.contains("& C:\\gpupv\\idd\\install-take-over.ps1")).unwrap();
+    let take_over = asked
+        .iter()
+        .find(|script| script.contains("& 'C:\\Program Files\\Guesthouse\\idd\\install-take-over.ps1'"))
+        .unwrap();
     assert!(take_over.ends_with("1920 1080 144"), "the task is for whoever logs on: {take_over}");
     let apply = asked.iter().find(|script| script.contains("ghapply-display")).unwrap();
     assert!(apply.contains(from_windows), "{apply}");
@@ -236,12 +246,12 @@ fn a_build_that_failed_isnt_tried_at_every_start_but_can_be_asked_for() {
     fake_package(&rig.scratch, "build 1");
     rig.run(boot_display);
     rig.run(boot_display);
-    assert_eq!(guest.asked_for("sign-and-install.ps1 C:"), 1);
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
     rig.run(install_again);
-    assert_eq!(guest.asked_for("sign-and-install.ps1 C:"), 2);
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 2);
     fake_package(&rig.scratch, "build 2");
     rig.run(boot_display);
-    assert_eq!(guest.asked_for("sign-and-install.ps1 C:"), 3, "a new build gets its own try");
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 3, "a new build gets its own try");
 }
 
 #[test]
@@ -273,7 +283,7 @@ fn a_working_driver_is_left_alone_and_a_newer_build_goes_on_it() {
     assert_eq!(guest.asked_for("sign-and-install"), 0);
     fake_package(&rig.scratch, "build 2");
     assert_eq!(rig.run(boot_display).package, "build 2");
-    assert_eq!(guest.asked_for("sign-and-install.ps1 C:"), 1);
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
 }
 
 #[test]
@@ -440,10 +450,10 @@ fn a_lost_upload_leaves_a_working_driver_as_it_is_and_the_next_boot_tries_again(
         (Driver::Installed, "build 1", "")
     );
     assert!(state.running.unwrap().on_driver);
-    assert_eq!(guest.asked_for("sign-and-install.ps1 C:"), 0);
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 0);
     guest.loses_uploads.store(false, Ordering::Relaxed);
     assert_eq!(rig.run(boot_display).package, "build 2");
-    assert_eq!(guest.asked_for("sign-and-install.ps1 C:"), 1);
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
 }
 
 #[test]
@@ -547,7 +557,7 @@ fn a_driver_file_that_cant_be_read_is_no_package_at_all() {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
     let state = rig.run(boot_display);
     assert!(state.reason.contains("no display driver"), "{}", state.reason);
-    assert_eq!(guest.asked_for("sign-and-install.ps1 C:"), 0);
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 0);
 }
 
 #[test]
@@ -729,11 +739,11 @@ fn the_first_start_after_an_older_app_gives_an_intel_hardware_desktop_its_displa
         guesthouse_backend_intel::stage::Desktop::Hardware
     );
     let state = rig.run(boot_display);
-    assert_eq!(guest.asked_for("sign-and-install.ps1 C:"), 1, "the older app's mark is not kept");
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1, "the older app's mark is not kept");
     assert_eq!(state.failed_package, "build 1", "it failed again, on this version");
     assert_eq!(state.failed_on, crate::updates::VERSION);
     rig.run(boot_display);
-    assert_eq!(guest.asked_for("sign-and-install.ps1 C:"), 1, "once per version, as for any card");
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1, "once per version, as for any card");
 }
 
 #[test]
@@ -744,13 +754,13 @@ fn an_older_apps_mark_gets_one_try_under_this_app_on_any_card() {
     fs::write(crate::display::state_file(&rig.context, &rig.machine), OLDER_APPS_STATE).unwrap();
     guest.sends_frames.store(false, Ordering::Relaxed);
     let state = rig.run(boot_display);
-    assert_eq!(guest.asked_for("sign-and-install.ps1 C:"), 1, "the older app's mark is not kept");
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1, "the older app's mark is not kept");
     assert_eq!(
         (state.failed_package.as_str(), state.failed_on.as_str()),
         ("build 1", crate::updates::VERSION)
     );
     rig.run(boot_display);
-    assert_eq!(guest.asked_for("sign-and-install.ps1 C:"), 1, "once per version");
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1, "once per version");
 }
 
 #[test]

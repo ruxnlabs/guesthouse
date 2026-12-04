@@ -25,7 +25,7 @@ try {
 } catch {
     $missing += "$user as an administrator ($($_.Exception.Message))"
 }
-foreach ($path in 'C:\gpupv\cap', 'C:\gpupv\setmode.ps1') {
+foreach ($path in 'C:\ProgramData\Guesthouse\cap', 'C:\Program Files\Guesthouse\setmode.ps1') {
     if (-not (Test-Path $path)) { $missing += $path }
 }
 if ($missing) { $missing -join ', ' } else { 'all there' }

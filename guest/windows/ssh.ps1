@@ -13,7 +13,7 @@ $rule = 'gpupv-ssh'
 $installersRule = 'OpenSSH SSH Server Preview (sshd)'
 $sshd = Join-Path $env:ProgramFiles 'OpenSSH\sshd.exe'
 $keyFile = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
-$installLog = 'C:\gpupv\openssh-install.log'
+$installLog = 'C:\ProgramData\Guesthouse\openssh-install.log'
 # sshd refuses the key file unless only these two can change it. By SID, as the names are translated.
 $administrators = '*S-1-5-32-544'
 $system = '*S-1-5-18'

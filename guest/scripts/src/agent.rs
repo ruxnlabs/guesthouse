@@ -187,11 +187,13 @@ fn an_agent_without_the_switch_goes_on_after_its_file_changed() {
 fn helper_scripts_clear_quit_file_and_bound_start_waits() {
     let stop = std::fs::read_to_string(guest_script("helper-stop.ps1")).unwrap();
     let stop_process_at = stop.find("Stop-Process").unwrap();
-    let remove_at = stop.rfind("Remove-Item -LiteralPath 'C:\\gpupv\\app-windows.quit'").unwrap();
+    let remove_at =
+        stop.rfind("Remove-Item -LiteralPath 'C:\\ProgramData\\Guesthouse\\app-windows.quit'").unwrap();
     assert!(remove_at > stop_process_at, "helper-stop must remove app-windows.quit after Stop-Process");
 
     let app_start = std::fs::read_to_string(guest_script("app-windows-start.ps1")).unwrap();
-    let clear_at = app_start.find("Remove-Item -LiteralPath 'C:\\gpupv\\app-windows.quit'").unwrap();
+    let clear_at =
+        app_start.find("Remove-Item -LiteralPath 'C:\\ProgramData\\Guesthouse\\app-windows.quit'").unwrap();
     let task_start_at = app_start.find("Start-ScheduledTask -TaskName gpupv-app-windows").unwrap();
     assert!(clear_at < task_start_at, "app-windows-start must remove app-windows.quit before starting task");
     assert!(app_start.contains("ElapsedMilliseconds -lt 20000"), "app-windows-start must bound wait by time");

@@ -35,8 +35,24 @@ fn the_guest_is_sent_every_file_the_apps_version_and_the_script() {
         let data = base64_encode(format!("the {name}").as_bytes());
         sent += &format!("    '{name}' = [Convert]::FromBase64String('{data}')\n");
     }
-    assert_eq!(asked[0], format!("{sent}}}\n$version = '{VERSION}'\nkeep the tools"));
+    assert_eq!(asked[0], format!("{sent}}}\n$refresh = @{{\n}}\n$version = '{VERSION}'\nkeep the tools"));
     assert!(log.contains(": guest tools: tools current (agent 4242)"), "{log}");
+}
+
+/// The sign-in tasks' scripts go too, under their names in the guest's program folder, so a copy a
+/// guest made before keeps writing where this app reads.
+#[test]
+fn the_sign_in_scripts_go_with_them() {
+    let scratch = Scratch::new();
+    scratch.write("program/guest/setmode.ps1", "set the mode");
+    scratch.write("program/display-driver/take-over-display.ps1", "take over");
+    let (asked, _) = kept(&scratch, &["tools current (agent 1)"]);
+    let refresh = format!(
+        "$refresh = @{{\n    'setmode.ps1' = [Convert]::FromBase64String('{}')\n    'idd\\take-over-display.ps1' = [Convert]::FromBase64String('{}')\n}}\n",
+        base64_encode(b"set the mode"),
+        base64_encode(b"take over")
+    );
+    assert!(asked[0].contains(&refresh), "{}", asked[0]);
 }
 
 /// A guest whose agent a task runs is handed over to the service, and the start asks nothing else

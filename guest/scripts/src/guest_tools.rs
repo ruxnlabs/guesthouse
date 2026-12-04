@@ -1,6 +1,6 @@
 //! guest/windows/guest-tools.ps1, which setup runs and every start sends, with Windows' services,
-//! tasks, registry and C# compiler stood in, and Program Files and the guest's folder in a scratch
-//! folder. Also the service's C#, compiled by the shell under test.
+//! tasks, registry and C# compiler stood in, and Program Files, ProgramData and the folder of a guest
+//! from before them in a scratch folder. Also the service's C#, compiled by the shell under test.
 
 use crate::{Said, Scratch, guest_script, quote, run, shell};
 use std::fs;
@@ -9,8 +9,12 @@ use std::path::PathBuf;
 /// What the guest has before a run: its tasks and its service.
 #[derive(Default)]
 struct Guest {
-    /// The gpupv-agent task an older guest has, which runs the agent in the guest's folder.
+    /// The gpupv-agent task an older guest has, which runs the agent in its old folder.
     old_task: bool,
+    /// Its other tasks, by name, and what they run.
+    other_tasks: Vec<(String, String)>,
+    /// Whether icacls fails.
+    icacls_fails: bool,
     service: bool,
     hand_over_running: bool,
     compiler_refuses: bool,
@@ -22,9 +26,7 @@ struct Tools {
 
 impl Tools {
     fn new() -> Self {
-        let tools = Self { scratch: Scratch::new() };
-        fs::create_dir_all(tools.data()).unwrap();
-        tools
+        Self { scratch: Scratch::new() }
     }
 
     fn program(&self) -> PathBuf {
@@ -32,36 +34,67 @@ impl Tools {
     }
 
     fn data(&self) -> PathBuf {
-        self.scratch.path("data")
+        self.scratch.path("pd").join("Guesthouse")
+    }
+
+    /// C:\gpupv.
+    fn old(&self) -> PathBuf {
+        self.scratch.path("gpupv")
+    }
+
+    /// Puts a file in C:\gpupv, as a guest from before has it.
+    fn put_old(&self, name: &str, text: &str) {
+        let path = self.old().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
     }
 
     /// Runs the script as a start sends it, with these files, and says what it said and did.
     fn run(&self, guest: &Guest, files: &[(&str, &str)]) -> Said {
+        self.run_refreshing(guest, files, &[])
+    }
+
+    /// The same, with scripts to write where the guest has them.
+    fn run_refreshing(&self, guest: &Guest, files: &[(&str, &str)], refresh: &[(&str, &str)]) -> Said {
         let Some(shell) = shell() else { panic!("no shell") };
         let text = fs::read_to_string(guest_script("guest-tools.ps1")).unwrap();
-        let text = text.replace("'C:\\gpupv'", &quote(&self.data())).replace(
+        let text = text.replace("'C:\\gpupv'", &quote(&self.old())).replace(
             "'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GuesthouseGuestTools'",
             &quote(&self.scratch.path("key")),
         );
         let script = self.scratch.path("guest-tools.ps1");
         fs::write(&script, text).unwrap();
-        let agent = self.data().join("agent.ps1");
-        let files: String = files
+        let agent = self.old().join("agent.ps1");
+        let bytes = |list: &[(&str, &str)]| -> String {
+            list.iter()
+                .map(|(name, text)| format!("'{name}' = [Text.Encoding]::UTF8.GetBytes('{text}'); "))
+                .collect()
+        };
+        let others: String = guest
+            .other_tasks
             .iter()
-            .map(|(name, text)| format!("'{name}' = [Text.Encoding]::UTF8.GetBytes('{text}'); "))
+            .map(|(name, runs)| {
+                format!(
+                    "$global:tasks['{name}'] = [pscustomobject]@{{ TaskName = '{name}'; TaskPath = '\\'; State = 'Ready'; Actions = @([pscustomobject]@{{ Arguments = '{}' }}) }}\n",
+                    runs.replace('\'', "''")
+                )
+            })
             .collect();
         run(
             shell,
             &format!(
                 "$env:ProgramFiles = {pf}
+                $env:ProgramData = {pd}
                 $global:did = [System.Collections.ArrayList]::new()
                 function Note([string]$Text) {{ [void]$global:did.Add($Text) }}
                 $global:tasks = @{{}}
                 if (${old_task}) {{
-                    $global:tasks['gpupv-agent'] = [pscustomobject]@{{ State = 'Ready'; Actions = @([pscustomobject]@{{ Arguments = '-NoProfile -ExecutionPolicy Bypass -File {agent}' }}) }}
+                    $global:tasks['gpupv-agent'] = [pscustomobject]@{{ TaskName = 'gpupv-agent'; TaskPath = '\\'; State = 'Ready'; Actions = @([pscustomobject]@{{ Arguments = '-NoProfile -ExecutionPolicy Bypass -File {agent}' }}) }}
                 }}
-                if (${hand_over_running}) {{ $global:tasks['guesthouse-handover'] = [pscustomobject]@{{ State = 'Running' }} }}
-                function Get-ScheduledTask {{ [CmdletBinding()] param([string]$TaskName) $global:tasks[$TaskName] }}
+                if (${hand_over_running}) {{ $global:tasks['guesthouse-handover'] = [pscustomobject]@{{ TaskName = 'guesthouse-handover'; TaskPath = '\\'; State = 'Running' }} }}
+                {others}                function Get-ScheduledTask {{ [CmdletBinding()] param([string]$TaskName) if ($TaskName) {{ $global:tasks[$TaskName] }} else {{ $global:tasks.Values }} }}
+                function Set-ScheduledTask {{ [CmdletBinding()] param($TaskName, $TaskPath, $Action) Note \"task $TaskName runs $($Action.Arguments -join ' | ')\" }}
+                function icacls.exe {{ Note \"icacls $(Split-Path -Leaf $args[0]) $($args[1..9] -join ' ')\"; $global:LASTEXITCODE = $(if (${icacls_fails}) {{ 5 }} else {{ 0 }}) }}
                 function Unregister-ScheduledTask {{ [CmdletBinding()] param([string]$TaskName, [switch]$Confirm) Note \"unregister $TaskName\" }}
                 function New-ScheduledTaskAction {{ [CmdletBinding()] param($Execute, $Argument) [pscustomobject]@{{ Execute = $Execute; Arguments = $Argument }} }}
                 function New-ScheduledTaskSettingsSet {{ 'settings' }}
@@ -78,10 +111,15 @@ impl Tools {
                     Note \"compiled $(Split-Path -Leaf $OutputAssembly) as $OutputType with $ReferencedAssemblies\"
                 }}
                 $files = @{{ {files}}}
+                $refresh = @{{ {refresh}}}
                 $version = '9.9.9'
                 . {script}
                 $global:did | ForEach-Object {{ \"did: $_\" }}",
                 pf = quote(&self.scratch.path("pf")),
+                pd = quote(&self.scratch.path("pd")),
+                icacls_fails = guest.icacls_fails,
+                files = bytes(files),
+                refresh = bytes(refresh),
                 old_task = guest.old_task,
                 agent = agent.display(),
                 hand_over_running = guest.hand_over_running,
@@ -119,16 +157,17 @@ fn an_older_guest_gets_the_service_and_a_hand_over() {
         return;
     }
     let tools = Tools::new();
-    fs::write(tools.data().join("agent.ps1"), "an older agent").unwrap();
+    tools.put_old("agent.ps1", "an older agent");
     let said = tools.run(&Guest { old_task: true, ..Guest::default() }, &FIRST);
-    assert!(answer(&said).starts_with("handing over (agent "), "{said}");
+    let moved = format!("handing over; moved 1 from {} (agent ", tools.old().display());
+    assert!(answer(&said).starts_with(&moved), "{said}");
     for (name, text) in FIRST {
         assert_eq!(fs::read_to_string(tools.program().join(name)).unwrap(), text, "{name}");
     }
-    assert_eq!(fs::read_to_string(tools.data().join("agent.ps1")).unwrap(), "agent 1", "the task's agent");
+    assert_eq!(fs::read_to_string(tools.old().join("agent.ps1")).unwrap(), "agent 1", "the task's agent");
     let exe = tools.program().join("guesthouse-agent.exe");
     assert_eq!(fs::read_to_string(&exe).unwrap(), "service 1");
-    let did = did(&said);
+    let did: Vec<_> = did(&said).into_iter().filter(|line| !line.starts_with("icacls")).collect();
     assert_eq!(did[0], "compiled guesthouse-agent.exe as ConsoleApplication with System.ServiceProcess");
     assert_eq!(
         did[1],
@@ -152,9 +191,10 @@ fn an_older_guest_gets_the_service_and_a_hand_over() {
         assert!(did.contains(&entry.as_str()), "{entry}: {said}");
     }
     let hand_over = format!(
-        "register guesthouse-handover powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" -Data \"{}\"",
+        "register guesthouse-handover powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\" -Data \"{}\" -Old \"{}\"",
         tools.program().join("handover.ps1").display(),
-        tools.data().display()
+        tools.data().display(),
+        tools.old().display()
     );
     assert_eq!(did[did.len() - 2..], [hand_over.as_str(), "start guesthouse-handover"], "{said}");
 }
@@ -252,6 +292,163 @@ fn a_running_hand_over_is_left_alone() {
         .run(&Guest { old_task: true, service: true, hand_over_running: true, ..Guest::default() }, &FIRST);
     assert!(answer(&said).starts_with("handover running (agent "), "{said}");
     assert!(!did_any(&said, "register") && !did_any(&said, "unregister"), "{said}");
+}
+
+/// What a guest from before keeps in C:\gpupv, and the tasks that run something there.
+fn older_guest(tools: &Tools) -> Guest {
+    for (name, text) in [
+        ("token.txt", "the token"),
+        ("agent.ps1", "an older agent"),
+        ("setmode.ps1", "an older setmode"),
+        ("nv-store.ps1", "copy the store"),
+        ("setup.log", "setup done"),
+        ("idd/take-over-display.ps1", "an older take-over"),
+        ("idd/pkg/GuesthouseDisplay.inf", "the driver"),
+        ("cap/display.log", "taken over"),
+        ("serial-driver/vioser.inf", "the serial driver"),
+    ] {
+        tools.put_old(name, text);
+    }
+    // The start's guest-rights.ps1 makes the results folder first.
+    fs::create_dir_all(tools.data().join("cap")).unwrap();
+    fs::write(tools.data().join("cap").join("setmode.txt"), "").unwrap();
+    let old = tools.old();
+    let old = old.display();
+    Guest {
+        old_task: true,
+        other_tasks: vec![
+            (
+                "gpupv-setmode".to_owned(),
+                format!(
+                    "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File {old}\\setmode.ps1"
+                ),
+            ),
+            (
+                "guesthouse-display".to_owned(),
+                format!(
+                    "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{old}\\idd\\take-over-display.ps1\" 1920 1080 60"
+                ),
+            ),
+            (
+                "gpupv-nv-store".to_owned(),
+                format!(
+                    "-NoProfile -ExecutionPolicy Bypass -File {old}\\nv-store.ps1 -Status {old}\\nv-store-boot.status"
+                ),
+            ),
+            ("someone-elses".to_owned(), "-File C:\\Tools\\backup.ps1".to_owned()),
+        ],
+        ..Guest::default()
+    }
+}
+
+/// An older guest's folder goes to the new ones before anything else: the token for SYSTEM and
+/// administrators alone before it has the token in it, the programs, the display driver's folder
+/// with them, to Program Files, the rest to ProgramData, but for what is there already. Its tasks
+/// run from the new places, but for the agent's, and the copies the sign-in tasks run are refreshed.
+#[test]
+fn an_older_guests_folder_moves_first() {
+    if shell().is_none() {
+        return;
+    }
+    let tools = Tools::new();
+    let guest = older_guest(&tools);
+    let said = tools.run_refreshing(
+        &guest,
+        &FIRST,
+        &[
+            ("setmode.ps1", "setmode 2"),
+            ("idd\\take-over-display.ps1", "take-over 2"),
+            ("nothing.ps1", "no copy"),
+        ],
+    );
+    let (program, data, old) = (tools.program(), tools.data(), tools.old());
+    let token = data.join("token.txt");
+    assert_eq!(fs::read_to_string(&token).unwrap(), "the token");
+    let did = did(&said);
+    assert_eq!(did[0], "icacls token.txt /inheritance:r /grant:r *S-1-5-18:(F) *S-1-5-32-544:(F)", "{said}");
+    for (place, name, text) in [
+        (&program, "setmode.ps1", "setmode 2"),
+        (&program, "nv-store.ps1", "copy the store"),
+        (&program, "agent.ps1", "agent 1"),
+        (&program, "idd/take-over-display.ps1", "take-over 2"),
+        (&program, "idd/pkg/GuesthouseDisplay.inf", "the driver"),
+        (&data, "setup.log", "setup done"),
+        (&data, "serial-driver/vioser.inf", "the serial driver"),
+        (&data, "cap/setmode.txt", ""),
+    ] {
+        assert_eq!(fs::read_to_string(place.join(name)).unwrap(), text, "{name}: {said}");
+    }
+    assert!(!data.join("cap/display.log").exists(), "the results folder was there already");
+    assert!(!program.join("nothing.ps1").exists(), "only a copy the guest has is refreshed");
+    assert!(old.join("token.txt").exists(), "the old folder stays until the hand-over");
+    // Join-Path puts the separator of the system the test runs on.
+    let at = |place: &PathBuf, name: &str| place.join(name).display().to_string();
+    for task in [
+        format!(
+            "task gpupv-setmode runs --headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
+            at(&program, "setmode.ps1")
+        ),
+        format!(
+            "task guesthouse-display runs -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\" 1920 1080 60",
+            at(&program, "idd/take-over-display.ps1")
+        ),
+        format!(
+            "task gpupv-nv-store runs -NoProfile -ExecutionPolicy Bypass -File \"{}\" -Status \"{}\"",
+            at(&program, "nv-store.ps1"),
+            at(&data, "nv-store-boot.status")
+        ),
+    ] {
+        assert!(did.contains(&task.as_str()), "{task}: {said}");
+    }
+    assert!(!did_any(&said, "task gpupv-agent") && !did_any(&said, "task someone-elses"), "{said}");
+    let answer = answer(&said);
+    assert!(
+        answer.starts_with(&format!("handing over; moved 6 from {}; moved the task ", old.display())),
+        "{said}"
+    );
+    assert!(
+        answer.contains("; refreshed setmode.ps1")
+            && answer.contains("; refreshed idd\\take-over-display.ps1"),
+        "{said}"
+    );
+}
+
+/// A move that fails changes nothing else, so the guest goes on as it was, and the next start tries
+/// again.
+#[test]
+fn a_move_that_fails_leaves_the_guest_as_it_was() {
+    if shell().is_none() {
+        return;
+    }
+    let tools = Tools::new();
+    let guest = Guest { icacls_fails: true, ..older_guest(&tools) };
+    let said = tools.run(&guest, &FIRST);
+    assert!(answer(&said).starts_with("FAILED: the token's rules were not set (5) (agent "), "{said}");
+    assert!(!tools.data().join("token.txt").exists());
+    assert!(!tools.program().join("agent.ps1").exists());
+    assert_eq!(fs::read_to_string(tools.old().join("agent.ps1")).unwrap(), "an older agent");
+    assert!(!did_any(&said, "register") && !did_any(&said, "task "), "{said}");
+}
+
+/// What a hand-over couldn't take away goes at a later start, once no task runs the agent from it,
+/// and nothing that is in the new folders already is taken from it again.
+#[test]
+fn what_is_left_of_the_old_folder_goes_later() {
+    if shell().is_none() {
+        return;
+    }
+    let tools = Tools::new();
+    tools.run(&Guest::default(), &FIRST);
+    fs::write(tools.data().join("token.txt"), "the token").unwrap();
+    tools.put_old("token.txt", "an older token");
+    let said = tools.run(&Guest { service: true, ..Guest::default() }, &FIRST);
+    assert!(
+        answer(&said).starts_with(&format!("tools current; took away {} (agent ", tools.old().display())),
+        "{said}"
+    );
+    assert!(!tools.old().exists());
+    assert_eq!(fs::read_to_string(tools.data().join("token.txt")).unwrap(), "the token");
+    assert!(!did_any(&said, "icacls"), "{said}");
 }
 
 /// Windows PowerShell compiles the service with .NET Framework's C# 5 compiler, which this checks

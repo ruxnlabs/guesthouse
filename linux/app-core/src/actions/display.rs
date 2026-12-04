@@ -2,7 +2,7 @@
 //! stop a machine. If the driver won't come up, Windows goes on with the basic display and the row says why.
 
 use super::Task;
-use super::desktop::{GUEST_FOLDER, SessionScript, apply_screen, put_file, run_in_session_text};
+use super::desktop::{SessionScript, apply_screen, in_program, put_file, run_in_session_text};
 use crate::agent::guest_script;
 use crate::display::{
     DisplayState, Driver, DriverPackage, PACKAGE_FILES, RunningScreen, SUPPORT_FILES, read_state, ring_in,
@@ -152,7 +152,7 @@ const MEMORY_FRAMES_SDR: &str =
     "This screen is on another GPU than the machine's card, so Windows stays in SDR.";
 
 fn guest_file(name: &str) -> String {
-    format!("{GUEST_FOLDER}\\idd\\{name}")
+    in_program(&format!("idd\\{name}"))
 }
 
 /// Goes by the hardware id, as any other indirect display would have the same kind of device name.
@@ -175,7 +175,7 @@ fn device(task: &Task) -> Option<Device> {
 /// Says whether everything got there.
 fn send_package(task: &Task, package: &DriverPackage) -> Result<bool> {
     let folder = guest_file("pkg");
-    let made = format!("New-Item -ItemType Directory -Force {folder} | Out-Null; '{PLACED_MARK}'");
+    let made = format!("New-Item -ItemType Directory -Force '{folder}' | Out-Null; '{PLACED_MARK}'");
     let mut placed = task.ask_guest(&made, FOLDER_SECONDS).contains(PLACED_MARK);
     for name in PACKAGE_FILES {
         placed &= put_file(task, &package.folder.join(name), &format!("{folder}\\{name}"))?;
@@ -208,7 +208,8 @@ fn install(task: &Task, package: &DriverPackage, state: &mut DisplayState, found
         return Ok(());
     }
     let folder = guest_file("").trim_end_matches('\\').to_owned();
-    let said = task.ask_guest(&format!("& {} {folder}", guest_file("sign-and-install.ps1")), INSTALL_SECONDS);
+    let said =
+        task.ask_guest(&format!("& '{}' '{folder}'", guest_file("sign-and-install.ps1")), INSTALL_SECONDS);
     write_log(task.context, &format!("display driver: {}", said.trim()))?;
     if !went_in(&said) {
         take_out(task)?;
@@ -218,7 +219,7 @@ fn install(task: &Task, package: &DriverPackage, state: &mut DisplayState, found
     let wanted = Wanted::of(task);
     let hz = if REFRESH_RATES.contains(&wanted.hz) { wanted.hz } else { SAFE_HZ };
     let (width, height) = (wanted.width, wanted.height);
-    let script = format!("& {} {folder} {width} {height} {hz}", guest_file("install-take-over.ps1"));
+    let script = format!("& '{}' '{folder}' {width} {height} {hz}", guest_file("install-take-over.ps1"));
     task.ask_guest(&script, TAKE_OVER_SECONDS);
     state.driver = Driver::Installed;
     state.package.clone_from(&package.id);

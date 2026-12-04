@@ -2,8 +2,10 @@
 # agent over to that service, and the uninstaller, in Program Files, where only SYSTEM and
 # administrators can change them, with an entry in Apps & features. Setup runs it from the disc, and
 # the host sends it at every start, through the agent. What comes first: $files, each file's name and
-# its bytes, and $version, the app's, which setup doesn't have. Setup starts the service it makes
-# at its own end.
+# its bytes, and $version, the app's, which setup doesn't have; from a start also $refresh, scripts
+# that tasks at sign-in run, which are written only where the guest has a copy. Setup starts the
+# service it makes at its own end. What Guesthouse keeps, the token, logs and results, is in
+# ProgramData.
 #
 # A guest made before this runs the agent from the gpupv-agent task. The agent can't hand itself
 # over while it runs, so the service is set up here and left stopped, and a task of its own runs
@@ -11,9 +13,18 @@
 # agent serves, and it keeps getting the new agent too. The same hand-over puts in a service program
 # made from new source, as a running service holds its own. A new agent alone needs neither: the
 # service's agent ends itself to take it. Says what is to come and the agent's process, or why not.
+#
+# Such a guest also has everything in C:\gpupv, which goes to the new folders first: the token, for
+# SYSTEM and administrators alone before anything is in it, then the rest, each where it now
+# belongs, unless it is there already. The tasks that run something there run it from its new place,
+# but for the agent's own, which stays until the hand-over. The hand-over takes C:\gpupv away once
+# the service runs the agent, and a later start what was left in it. Until then everything from
+# before is where it was, so a guest whose move failed goes on as before, and the next start tries
+# again.
 $ErrorActionPreference = 'Stop'
 $program = Join-Path $env:ProgramFiles 'Guesthouse'
-$data = 'C:\gpupv'
+$data = Join-Path $env:ProgramData 'Guesthouse'
+$old = 'C:\gpupv'
 $serviceName = 'GuesthouseAgent'
 $serviceProgram = Join-Path $program 'guesthouse-agent.exe'
 $oldTask = 'gpupv-agent'
@@ -29,9 +40,54 @@ function Set-FileBytes([string]$Path, [byte[]]$Bytes) {
     $true
 }
 
+# What else this did, after what it says.
+function Get-Notes { if ($notes) { '; ' + ($notes -join '; ') } }
+
 function Get-Hash([byte[]]$Bytes) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try { [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '') } finally { $sha.Dispose() }
+}
+
+# Where something from C:\gpupv belongs now, by its path in there: a program in Program Files, with
+# the display driver's folder, and anything else in ProgramData.
+function Get-NewPlace([string]$Inside) {
+    $first = ($Inside -split '\\')[0]
+    $isProgram = $first -eq 'idd' -or ($first -eq $Inside -and [IO.Path]::GetExtension($first) -in '.ps1', '.cs', '.dll', '.exe')
+    Join-Path $(if ($isProgram) { $program } else { $data }) $Inside
+}
+
+# Moves what a guest from before kept in C:\gpupv, and says what it did.
+function Move-OldFolder {
+    $token = Join-Path $data 'token.txt'
+    $oldToken = Join-Path $old 'token.txt'
+    if (-not (Test-Path -LiteralPath $token) -and (Test-Path -LiteralPath $oldToken)) {
+        [IO.File]::WriteAllText($token, '')
+        & icacls.exe $token /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | Out-Null
+        if ($LASTEXITCODE -ne 0) { Remove-Item -LiteralPath $token -Force; throw "the token's rules were not set ($LASTEXITCODE)" }
+        [IO.File]::WriteAllBytes($token, [IO.File]::ReadAllBytes($oldToken))
+    }
+    $copied = 0
+    foreach ($item in @(Get-ChildItem -LiteralPath $old -Force)) {
+        $to = Get-NewPlace $item.Name
+        if (Test-Path -LiteralPath $to) { continue }
+        Copy-Item -LiteralPath $item.FullName -Destination $to -Recurse -Force
+        $copied++
+    }
+    if ($copied) { "moved $copied from $old" }
+    $pattern = '"?' + [regex]::Escape($old) + '\\([^"\s]+)"?'
+    $evaluator = [Text.RegularExpressions.MatchEvaluator] { param($found) '"' + (Get-NewPlace $found.Groups[1].Value) + '"' }
+    foreach ($task in @(Get-ScheduledTask -ErrorAction SilentlyContinue)) {
+        if ($task.TaskName -in $oldTask, $handoverTask) { continue }
+        $moved = $false
+        foreach ($action in @($task.Actions)) {
+            $arguments = "$($action.Arguments)"
+            $now = [regex]::Replace($arguments, $pattern, $evaluator, 'IgnoreCase')
+            if ($now -ne $arguments) { $action.Arguments = $now; $moved = $true }
+        }
+        if (-not $moved) { continue }
+        Set-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Action $task.Actions | Out-Null
+        "moved the task $($task.TaskName)"
+    }
 }
 
 # The script a task's action runs with -File, or nothing.
@@ -44,11 +100,19 @@ function Get-TaskScript($Task) {
     }
 }
 
+$notes = @()
 try {
     New-Item -ItemType Directory -Force -Path $program, $data | Out-Null
+    if (Test-Path -LiteralPath $old) { $notes += @(Move-OldFolder) }
     $changed = @{}
     foreach ($name in $files.Keys) {
         if (Set-FileBytes (Join-Path $program $name) $files[$name]) { $changed[$name] = $true }
+    }
+    if ($refresh) {
+        foreach ($name in $refresh.Keys) {
+            $copy = Join-Path $program $name
+            if ((Test-Path -LiteralPath $copy) -and (Set-FileBytes $copy $refresh[$name])) { $notes += "refreshed $name" }
+        }
     }
     $task = Get-ScheduledTask -TaskName $oldTask -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($task) {
@@ -59,7 +123,7 @@ try {
         }
     }
     $previous = Get-ScheduledTask -TaskName $handoverTask -ErrorAction SilentlyContinue
-    if ($previous -and $previous.State -eq 'Running') { "handover running (agent $PID)"; return }
+    if ($previous -and $previous.State -eq 'Running') { "handover running$(Get-Notes) (agent $PID)"; return }
     if ($previous) { Unregister-ScheduledTask -TaskName $handoverTask -Confirm:$false }
 
     # The service's program is made again only from new source. Made beside the running one, it goes
@@ -102,20 +166,26 @@ try {
         New-ItemProperty -Path $uninstallKey -Name $entry[0] -Value $entry[1] -PropertyType $entry[2] -Force | Out-Null
     }
 
+    # Left by a hand-over that couldn't take all of it.
+    if (-not $task -and (Test-Path -LiteralPath $old)) {
+        Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction SilentlyContinue
+        $notes += $(if (Test-Path -LiteralPath $old) { "$old is still there" } else { "took away $old" })
+    }
+
     if ($installed -and -not $task) {
-        "tools installed (agent $PID)"
+        "tools installed$(Get-Notes) (agent $PID)"
     } elseif ($task -or $newProgram) {
         $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-            -Argument ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Data "{1}"' -f (Join-Path $program 'handover.ps1'), $data)
+            -Argument ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Data "{1}" -Old "{2}"' -f (Join-Path $program 'handover.ps1'), $data, $old)
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
         Register-ScheduledTask -TaskName $handoverTask -Action $action -User 'SYSTEM' -RunLevel Highest -Settings $settings -Force | Out-Null
         Start-ScheduledTask -TaskName $handoverTask
-        "handing over (agent $PID)"
+        "handing over$(Get-Notes) (agent $PID)"
     } elseif ($changed['agent.ps1']) {
-        "agent updated (agent $PID)"
+        "agent updated$(Get-Notes) (agent $PID)"
     } else {
-        "tools current (agent $PID)"
+        "tools current$(Get-Notes) (agent $PID)"
     }
 } catch {
-    "FAILED: $($_.Exception.Message) (agent $PID)"
+    "FAILED: $($_.Exception.Message)$(Get-Notes) (agent $PID)"
 }

@@ -4,7 +4,7 @@
 # token file, a display key and a port of its own. The guest's service runs it with -RestartOnChange:
 # it then ends, between requests, once this file has changed, and the service starts the new one.
 param(
-    [string]$TokenFile = 'C:\gpupv\token.txt',
+    [string]$TokenFile = 'C:\ProgramData\Guesthouse\token.txt',
     [string]$HostAddress = '10.0.2.2',
     [string]$ListenAddress = '0.0.0.0',
     [int]$Port = 8765,

@@ -496,4 +496,4 @@ public class Helper {
 
 }
 '@
-[Guesthouse.Helper]::Run((Get-Content C:\gpupv\token.txt -Raw).Trim())
+[Guesthouse.Helper]::Run((Get-Content C:\ProgramData\Guesthouse\token.txt -Raw).Trim())

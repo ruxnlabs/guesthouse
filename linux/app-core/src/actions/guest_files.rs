@@ -4,7 +4,7 @@
 //! and for its Media Foundation transforms, which the driver's INF would register.
 
 use super::Task;
-use super::desktop::{GUEST_FOLDER, put_guest_file};
+use super::desktop::{in_data, in_program, put_guest_file};
 use super::driver_store::HOST_DRIVER_STORE;
 use super::guest_upload::{put_big_file, quoted};
 use crate::agent::guest_script;
@@ -40,7 +40,7 @@ const SETMODE_SCRIPT: &str = "setmode.ps1";
 const SCRIPT_PLACED: &str = "script placed";
 const TAKE_OVER_SCRIPT: &str = "take-over-display.ps1";
 /// Where the display driver's install leaves its take-over script.
-const TAKE_OVER_IN_GUEST: &str = "C:\\gpupv\\idd\\take-over-display.ps1";
+const TAKE_OVER_IN_GUEST: &str = r"C:\Program Files\Guesthouse\idd\take-over-display.ps1";
 /// The name the display driver's INF gives the device.
 const INF_DISPLAY_NAME: &str = "RDPUDD Chained DD";
 /// The name the guest's scripts also know it by, see display-name.ps1.
@@ -77,13 +77,9 @@ const SOFTWARE_32: (&str, &str) = (r"SOFTWARE\", r"SOFTWARE\WOW6432Node\");
 const NO_SCRIPT: &str = "Windows lacks some of the driver's files, so a program that looks for them may crash. \
                          This install has no script to place them.";
 
-fn guest_path(name: &str) -> String {
-    format!("{GUEST_FOLDER}\\{name}")
-}
-
 fn send_list(task: &Task, list: &str) {
     let data = base64_encode(list.as_bytes());
-    let path = guest_path(LIST_NAME);
+    let path = in_data(LIST_NAME);
     task.ask_guest(
         &format!("[IO.File]::WriteAllBytes('{path}', [Convert]::FromBase64String('{data}'))"),
         CHECK_SECONDS,
@@ -103,7 +99,7 @@ fn count_to_place(task: &Task, script: &str, store: Option<&str>) -> Option<u32>
 /// Without the script, which only an incomplete program folder lacks, the guest can still say which
 /// files are missing.
 fn count_missing(task: &Task) -> Option<u32> {
-    let list = guest_path(LIST_NAME);
+    let list = in_data(LIST_NAME);
     let script = format!(
         "$count = 0; foreach ($line in Get-Content -LiteralPath '{list}') {{ \
          $folder, $name, $target = $line -split \"`t\"; \
@@ -117,12 +113,12 @@ fn count_missing(task: &Task) -> Option<u32> {
 /// The list, and the driver's folder in the guest's driver store, where NVIDIA's is the script's own.
 fn script_arguments(store: Option<&str>) -> String {
     let store = store.map(|name| format!(" -StoreFolder {name}")).unwrap_or_default();
-    format!("{}{store}", guest_path(LIST_NAME))
+    format!("'{}'{store}", in_data(LIST_NAME))
 }
 
 fn run_placing_script(task: &Task, store: Option<&str>) -> String {
-    let (script, log) = (guest_path(SCRIPT_NAME), guest_path(LOG_NAME));
-    task.ask_guest(&format!("& {script} {} | Tee-Object {log}", script_arguments(store)), PLACE_SECONDS)
+    let (script, log) = (in_program(SCRIPT_NAME), in_data(LOG_NAME));
+    task.ask_guest(&format!("& '{script}' {} | Tee-Object '{log}'", script_arguments(store)), PLACE_SECONDS)
 }
 
 /// The folder NVIDIA's settings store lives in, with the driver's own profile database in it. A guest
@@ -219,7 +215,7 @@ pub(super) fn give_display_its_name(task: &Task) -> Result<bool> {
     // name too, and a guest keeps the copies it was installed with, which know only the INF's.
     if name != INF_DISPLAY_NAME {
         let setmode = task.context.paths.guest_files().join(SETMODE_SCRIPT);
-        refresh_guest_script(task, &setmode, &guest_path(SETMODE_SCRIPT))?;
+        refresh_guest_script(task, &setmode, &in_program(SETMODE_SCRIPT))?;
         let take_over = task.context.paths.display_driver().join(TAKE_OVER_SCRIPT);
         if take_over.is_file() {
             refresh_guest_script(task, &take_over, TAKE_OVER_IN_GUEST)?;
@@ -413,7 +409,7 @@ pub(super) fn place_nvapi_wrapper(task: &mut Task) -> Result<()> {
         return Ok(());
     }
     task.step("Placing the NVAPI wrapper");
-    let staged = guest_path(NVAPI_WRAPPER);
+    let staged = in_program(NVAPI_WRAPPER);
     if !put_big_file(task, &local, &staged)? {
         write_log(task.context, "nvapi wrapper: it didn't reach the guest")?;
         task.error = "The NVAPI wrapper did not reach Windows, so DLSS may not find the card.".to_owned();
@@ -525,7 +521,7 @@ fn place_listed_files(task: &mut Task, list: &str, store: Option<&str>) -> Resul
         return Ok(());
     }
     task.step("Placing the driver's files");
-    put_guest_file(task, SCRIPT_NAME, &guest_path(SCRIPT_NAME))?;
+    put_guest_file(task, SCRIPT_NAME, &in_program(SCRIPT_NAME))?;
     let said = run_placing_script(task, store);
     write_log(task.context, &format!("driver files: {}", said.trim()))?;
     if said.contains(FAILED_MARK) {
@@ -567,11 +563,11 @@ mod tests {
 
     #[test]
     fn the_place_script_moves_the_old_copy_aside_before_copying() {
-        let script = nvapi_place_script(r"C:\gpupv\nvapi64.dll");
+        let script = nvapi_place_script(r"C:\Program Files\Guesthouse\nvapi64.dll");
         let (moved, copied) = (script.find("Move-Item").unwrap(), script.find("Copy-Item").unwrap());
         assert!(moved < copied);
         assert!(script.contains(r"'System32\nvapi64.dll'"));
-        assert!(script.contains(r"-LiteralPath 'C:\gpupv\nvapi64.dll'"));
+        assert!(script.contains(r"-LiteralPath 'C:\Program Files\Guesthouse\nvapi64.dll'"));
     }
 
     #[test]

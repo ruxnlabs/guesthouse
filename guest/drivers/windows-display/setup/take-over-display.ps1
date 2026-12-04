@@ -4,7 +4,7 @@
 # Usage: take-over-display.ps1 WIDTH HEIGHT HZ LOG
 # The log is in the guest's folder, whose file SYSTEM makes for whoever signs in (guest-rights.ps1). One
 # in ProgramData would be the first account's, and nobody else's to write.
-param([int]$Width = 1920, [int]$Height = 1080, [int]$Hz = 60, [string]$Log = 'C:\gpupv\cap\display.log')
+param([int]$Width = 1920, [int]$Height = 1080, [int]$Hz = 60, [string]$Log = 'C:\ProgramData\Guesthouse\cap\display.log')
 # Ours is the adapter whose monitor is the driver's (its EDID's GHS0001). Not the name, as remoteman's
 # display is called "RDPUDD Chained DD" too.
 $ourMonitor = 'MONITOR\GHS0001\*'

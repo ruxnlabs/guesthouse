@@ -129,8 +129,10 @@ mod tests {
         let setup = fs::read_to_string(guest.join("setup.ps1")).unwrap();
         let script = fs::read_to_string(guest.join(SCRIPT)).unwrap();
         assert!(setup.contains(&format!("Join-Path $PSScriptRoot '{DRIVER_ON_DISC}'")));
+        assert!(setup.contains("$data = Join-Path $env:ProgramData 'Guesthouse'"));
+        assert!(setup.contains("$serialFolder = Join-Path $data 'serial-driver'"));
+        assert!(script.contains("C:\\ProgramData\\Guesthouse\\serial-driver"));
         for text in [&setup, &script] {
-            assert!(text.contains("C:\\gpupv\\serial-driver"));
             assert!(text.contains("/add-driver") && text.contains("vioser.inf") && text.contains("/install"));
         }
         assert!(script.contains(&format!("'{NEEDED}'")));

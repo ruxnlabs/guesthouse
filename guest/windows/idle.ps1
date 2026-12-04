@@ -39,7 +39,7 @@ public static class GpupvSessions {
 $idleCharsKept = 150
 $idleWaitSteps = 40
 $idleTask = 'gpupv-idle-input'
-$idleHelper = 'C:\gpupv\idle-input.ps1'
+$idleHelper = 'C:\Program Files\Guesthouse\idle-input.ps1'
 $idleResult = Join-Path ([Environment]::GetFolderPath('CommonDocuments')) 'gpupv-idle-input.txt'
 
 try {
@@ -63,7 +63,7 @@ try {
     if (-not $idleUser) { 'input nobody' } else {
         Remove-Item -LiteralPath $idleResult -ea 0
         [IO.File]::WriteAllBytes($idleHelper, [Convert]::FromBase64String($helper))
-        $idleAction = New-ScheduledTaskAction -Execute conhost.exe -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File $idleHelper -Out $idleResult"
+        $idleAction = New-ScheduledTaskAction -Execute conhost.exe -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$idleHelper`" -Out $idleResult"
         $idlePrincipal = New-ScheduledTaskPrincipal -UserId $idleUser -LogonType Interactive
         $idleSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 1)
         Register-ScheduledTask -TaskName $idleTask -Action $idleAction -Principal $idlePrincipal -Settings $idleSettings -Force | Out-Null

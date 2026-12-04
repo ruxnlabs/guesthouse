@@ -4,8 +4,8 @@
 # in data.json and is only read as data here: a package id is one argument to winget, and a script is
 # a file of its own that PowerShell runs.
 # $Work is this run's folder in the account's profile, where it writes. $Data is the recipe, which
-# SYSTEM put in C:\gpupv\recipe.
-param([string]$Work, [string]$Data = 'C:\gpupv\recipe\data.json')
+# SYSTEM put in C:\ProgramData\Guesthouse\recipe.
+param([string]$Work, [string]$Data = 'C:\ProgramData\Guesthouse\recipe\data.json')
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
 # Earlier runs' folders are this account's own, and go.
 Get-ChildItem -LiteralPath (Split-Path -Parent $Work) -Directory -Force -ErrorAction SilentlyContinue |

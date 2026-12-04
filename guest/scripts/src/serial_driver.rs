@@ -20,9 +20,13 @@ fn files_setup_left_read_only_are_replaced() {
         fs::set_permissions(&file, permissions).unwrap();
     }
     let text = fs::read_to_string(guest_script("serial-driver.ps1")).unwrap();
-    assert!(text.contains("'C:\\gpupv\\serial-driver'"));
+    assert!(text.contains("'C:\\ProgramData\\Guesthouse\\serial-driver'"));
     let script = scratch.path("serial-driver.ps1");
-    fs::write(&script, text.replace("C:\\gpupv\\serial-driver", &folder.display().to_string())).unwrap();
+    fs::write(
+        &script,
+        text.replace("C:\\ProgramData\\Guesthouse\\serial-driver", &folder.display().to_string()),
+    )
+    .unwrap();
     let said = run(
         shell,
         &format!(

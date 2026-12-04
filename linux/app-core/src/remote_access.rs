@@ -24,7 +24,7 @@ const ACCESS_FILE: &str = "remote-access.json";
 /// The task that takes a change to a running guest.
 pub const APPLY_TASK: &str = "remote_access";
 /// Where the guest takes the installer when it comes through the agent.
-pub const GUEST_INSTALLER: &str = r"C:\gpupv\OpenSSH-Win64.msi";
+pub const GUEST_INSTALLER: &str = r"C:\ProgramData\Guesthouse\OpenSSH-Win64.msi";
 /// Its name on the install disc, beside the script.
 pub const INSTALLER_ON_DISC: &str = "OpenSSH-Win64.msi";
 /// The host user's public keys are `~/.ssh/id_` and the kind of key, then `.pub`.
@@ -363,7 +363,9 @@ mod tests {
         let sent = script_for(&context, Service::Ssh, true, Installer::Sent).unwrap();
         assert_eq!(
             sent,
-            format!("$on = $true\n$package = 'C:\\gpupv\\OpenSSH-Win64.msi'\n$keys = '{keys}'\nset it up")
+            format!(
+                "$on = $true\n$package = 'C:\\ProgramData\\Guesthouse\\OpenSSH-Win64.msi'\n$keys = '{keys}'\nset it up"
+            )
         );
         let on_disc = script_for(&context, Service::Ssh, true, Installer::OnDisc).unwrap();
         assert!(on_disc.contains("$package = Join-Path $PSScriptRoot 'OpenSSH-Win64.msi'\n"), "{on_disc}");

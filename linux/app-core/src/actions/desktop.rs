@@ -19,10 +19,23 @@ pub(super) const SERIAL_FILE: &str = "serial.log";
 const SHARE_SCRIPT_SECONDS: u64 = 40;
 /// Where `share-start.ps1` has the share's address, which holds the key it is served under.
 const ADDRESS_MARK: &str = "@SHARE_ADDRESS@";
-/// Where the guest keeps what the app puts there, and the account its desktop runs as.
-pub(super) const GUEST_FOLDER: &str = "C:\\gpupv";
+/// Where the guest keeps the app's programs and scripts. Only SYSTEM and administrators may change
+/// either folder.
+const GUEST_PROGRAM: &str = r"C:\Program Files\Guesthouse";
+/// Where it keeps what they read and write: the token, logs, results and files on their way in.
+const GUEST_DATA: &str = r"C:\ProgramData\Guesthouse";
 const UPLOAD_SECONDS: u64 = 60;
 const PUT_MARK: &str = "file placed";
+
+/// A program or script of the app's, by its name in the guest's program folder.
+pub(super) fn in_program(name: &str) -> String {
+    format!("{GUEST_PROGRAM}\\{name}")
+}
+
+/// What the guest keeps, by its name in the guest's data folder.
+pub(super) fn in_data(name: &str) -> String {
+    format!("{GUEST_DATA}\\{name}")
+}
 
 /// A script for the user's session: its name, and how many seconds it gets.
 #[derive(Clone, Copy)]
@@ -94,7 +107,7 @@ pub(super) fn put_guest_file(task: &Task, local: &str, guest: &str) -> Result<()
 /// Runs a script this app holds as the logged-in user.
 pub(super) fn run_in_session_text(task: &Task, script: SessionScript, text: &str) -> Result<String> {
     let data = base64_encode(text.as_bytes());
-    let file = format!("{GUEST_FOLDER}\\{}.ps1", script.name);
+    let file = in_program(&format!("{}.ps1", script.name));
     task.ask_guest(
         &format!("[IO.File]::WriteAllBytes('{file}', [Convert]::FromBase64String('{data}'))"),
         UPLOAD_SECONDS,
@@ -105,7 +118,7 @@ pub(super) fn run_in_session_text(task: &Task, script: SessionScript, text: &str
 /// Runs one of the app's scripts as the logged-in user, as session 0 has no display, and returns what
 /// it wrote. It's run as a scheduled task, which is the agent's way into that session.
 fn run_in_session(task: &Task, script: SessionScript) -> Result<String> {
-    let file = format!("{GUEST_FOLDER}\\{}.ps1", script.name);
+    let file = in_program(&format!("{}.ps1", script.name));
     put_guest_file(task, &format!("{}.ps1", script.name), &file)?;
     run_placed_script(task, script)
 }
@@ -131,22 +144,23 @@ pub(super) fn console_user_script(task: &Task) -> String {
 /// needs nothing from the desktop.
 const SESSION_HOST: &str = "conhost.exe";
 
-/// The session host's arguments: PowerShell in a console with no window, running `file`.
+/// The session host's arguments: PowerShell in a console with no window, running `file`, whose path
+/// has a space.
 fn session_arguments(file: &str) -> String {
-    format!("--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File {file}")
+    format!("--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{file}\"")
 }
 
 /// The script is in the guest's folder by now.
 fn run_placed_script(task: &Task, script: SessionScript) -> Result<String> {
     let SessionScript { name, patience, answer_seconds } = script;
     let user = console_user_script(task);
-    let (file, result) = (format!("{GUEST_FOLDER}\\{name}.ps1"), format!("{GUEST_FOLDER}\\cap\\{name}.txt"));
+    let (file, result) = (in_program(&format!("{name}.ps1")), in_data(&format!("cap\\{name}.txt")));
     let arguments = session_arguments(&file);
-    // The session can't make files in the guest's folder, so SYSTEM makes its result, empty, and gives
+    // The session can't make files in the guest's folders, so SYSTEM makes its result, empty, and gives
     // that account alone the right to read and write it.
     let run = format!(
         "{user} [IO.File]::WriteAllText('{result}', ''); icacls '{result}' /grant \"${{u}}:(R,W)\" | Out-Null; \
-         $a=New-ScheduledTaskAction -Execute {SESSION_HOST} -Argument \"{arguments}\"; \
+         $a=New-ScheduledTaskAction -Execute {SESSION_HOST} -Argument '{arguments}'; \
          $p=New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive; \
          Register-ScheduledTask -TaskName gh{name} -Action $a -Principal $p -Force | Out-Null; \
          Start-ScheduledTask gh{name}; $t=0; \
@@ -248,8 +262,8 @@ mod tests {
     fn a_session_script_runs_in_a_console_with_no_window() {
         assert_eq!(SESSION_HOST, "conhost.exe");
         assert_eq!(
-            session_arguments(r"C:\gpupv\display.ps1"),
-            r"--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\gpupv\display.ps1"
+            session_arguments(r"C:\Program Files\Guesthouse\display.ps1"),
+            r#"--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Guesthouse\display.ps1""#
         );
     }
 }

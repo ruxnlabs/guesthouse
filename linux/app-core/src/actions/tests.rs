@@ -1,4 +1,4 @@
-use super::desktop::{BOOTS_FILE, SERIAL_FILE};
+use super::desktop::{BOOTS_FILE, SERIAL_FILE, in_program};
 use super::gpu_check::gpu_found;
 use super::guest_files::{
     name_display, place_amd_runtime, place_driver_files, place_nvapi_wrapper, place_profile_store,
@@ -159,7 +159,7 @@ fn a_start_puts_the_guest_folders_rights_right_first() {
     scratch.write("program/guest/guest-rights.ps1", "keep the folder");
     scratch.write("program/guest/logon-secret.ps1", "move the password");
     let agent = Arc::new(ScriptedAgent::answering(&[
-        "C:\\gpupv: SYSTEM and administrators only\r\n",
+        "C:\\Program Files\\Guesthouse: SYSTEM and administrators only\r\n",
         "3\n",
         "gpu working 1\n",
         "device missing",
@@ -184,14 +184,14 @@ fn a_start_puts_the_guest_folders_rights_right_first() {
     assert!(asked[2].2.contains("Win32_VideoController"), "{}", asked[2].2);
     let session = &asked[5].2;
     assert!(session.contains("New-ScheduledTaskPrincipal"), "{session}");
-    let result = "C:\\gpupv\\cap\\apply-display.txt";
+    let result = "C:\\ProgramData\\Guesthouse\\cap\\apply-display.txt";
     let made = session
         .find(&format!("[IO.File]::WriteAllText('{result}', ''); icacls '{result}' /grant \"${{u}}:(R,W)\""));
     let run = session.find("Start-ScheduledTask");
     assert!(made.is_some() && made < run, "{session}");
     assert!(session.contains(&format!("while((Get-Item {result}).Length -eq 0")), "{session}");
     let log = fs::read_to_string(context.paths.log_file()).unwrap_or_default();
-    assert!(log.contains("guest rights: C:\\gpupv: SYSTEM and administrators only"), "{log}");
+    assert!(log.contains("guest rights: C:\\Program Files\\Guesthouse: SYSTEM and admin"), "{log}");
 }
 
 #[test]
@@ -551,7 +551,7 @@ fn a_guest_with_all_the_drivers_files_is_left_alone() {
     assert_eq!(asked.len(), 2, "only the list and the count");
     let check = &asked[1].2;
     assert!(check.contains("copies files"), "the script's own comparison counts: {check}");
-    assert!(check.ends_with(r"C:\gpupv\nv-files.txt -Check"), "{check}");
+    assert!(check.ends_with(r"'C:\ProgramData\Guesthouse\nv-files.txt' -Check"), "{check}");
 }
 
 /// A guest whose files are all there but older than the driver's, as after a driver it had before.
@@ -641,7 +641,7 @@ fn the_wrapper_goes_to_system32_when_the_guest_lacks_this_copy() {
     let mut task = placing_task(&context, &host);
     place_nvapi_wrapper(&mut task).unwrap();
     assert_eq!(task.error, "");
-    assert_eq!(guest.files.lock().unwrap().get(r"C:\gpupv\nvapi64.dll").unwrap(), b"wrapper");
+    assert_eq!(guest.files.lock().unwrap().get(&in_program("nvapi64.dll")).unwrap(), b"wrapper");
     let requests = guest.requests.lock().unwrap();
     assert!(requests[0].contains("Get-FileHash"), "it asks first");
     assert!(requests.last().unwrap().contains("Copy-Item"));
@@ -792,7 +792,7 @@ fn the_display_is_named_by_the_vendor_number_windows_sees() {
     let asked = agent.requests.lock().unwrap();
     assert_eq!(asked[0].2, "$name = 'RDPUDD Chained DD'\nname it");
     // The renamed display needs the logon task's script that knows the new name.
-    assert!(asked[1].2.contains("C:\\gpupv\\setmode.ps1"), "{}", asked[1].2);
+    assert!(asked[1].2.contains("C:\\Program Files\\Guesthouse\\setmode.ps1"), "{}", asked[1].2);
     assert_eq!(asked[2].2, "$name = 'Guesthouse Display'\nname it");
 }
 

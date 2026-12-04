@@ -178,7 +178,7 @@ public class AppWindows : Form
     const string HostAddress = "10.0.2.2";
     const int UnauthenticatedMax = 8;           // connections still sending their token line; a new one over this is closed
     const int TokenWaitMs = 5000, TokenMaxBytes = 256, LineMaxBytes = 1 << 20, WriteTimeoutMs = 5000;
-    const string Dir = @"C:\gpupv\";
+    const string Dir = @"C:\ProgramData\Guesthouse\";
     const string QuitFile = Dir + "app-windows.quit";    // written by the stop script, so the layered style is undone first
     const int ProtocolVersion = 1;
 

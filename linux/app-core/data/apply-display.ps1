@@ -71,7 +71,7 @@ Add-Type $source
 # Our display is the adapter whose monitor is the driver's (its EDID's GHS0001). Not the name, as
 # remoteman's display is called "RDPUDD Chained DD" too.
 $ourMonitor = 'MONITOR\GHS0001\*'
-$takeOver = 'C:\gpupv\idd\take-over-display.ps1'
+$takeOver = 'C:\Program Files\Guesthouse\idd\take-over-display.ps1'
 $current = -1
 $attachedToDesktop = 1
 $primaryDevice = 4
@@ -150,4 +150,4 @@ if ($ours) {
     $now = Current-Mode ([NullString]::Value)
     $said += "screen basic $($now.W)x$($now.H) $($now.Freq) hdr 0"
 }
-$said | Out-File C:\gpupv\cap\apply-display.txt -Encoding ascii
+$said | Out-File C:\ProgramData\Guesthouse\cap\apply-display.txt -Encoding ascii

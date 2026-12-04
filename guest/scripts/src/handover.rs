@@ -1,5 +1,5 @@
 //! guest/windows/handover.ps1, with Windows' tasks, services, processes and network stood in, and
-//! Program Files and the guest's folder in a scratch folder.
+//! Program Files, ProgramData and the folder of a guest from before them in a scratch folder.
 
 use crate::{Said, Scratch, guest_script, quote, run, shell};
 use std::fs;
@@ -24,6 +24,8 @@ impl Handover {
         let handover = Self { scratch: Scratch::new() };
         fs::create_dir_all(handover.program()).unwrap();
         fs::create_dir_all(handover.data()).unwrap();
+        fs::create_dir_all(handover.old()).unwrap();
+        fs::write(handover.old().join("agent.ps1"), "an older agent").unwrap();
         handover
     }
 
@@ -35,8 +37,13 @@ impl Handover {
         self.scratch.path("data")
     }
 
+    /// C:\gpupv, where an older guest's task runs the agent from.
+    fn old(&self) -> PathBuf {
+        self.scratch.path("gpupv")
+    }
+
     fn agent(&self) -> String {
-        self.data().join("agent.ps1").display().to_string()
+        self.old().join("agent.ps1").display().to_string()
     }
 
     fn log(&self) -> String {
@@ -84,7 +91,7 @@ impl Handover {
                     }}
                     if ($Filter -eq 'ProcessId = 600') {{ [pscustomobject]@{{ ParentProcessId = 500 }} }}
                 }}
-                & {script} -Data {data} -AnswerSeconds 0 -UpSeconds 3
+                & {script} -Data {data} -Old {old} -AnswerSeconds 0 -UpSeconds 3
                 $global:did | ForEach-Object {{ \"did: $_\" }}",
                 pf = quote(&self.scratch.path("pf")),
                 running = guest.service_running,
@@ -93,6 +100,7 @@ impl Handover {
                 agent = self.agent(),
                 script = quote(&guest_script("handover.ps1")),
                 data = quote(&self.data()),
+                old = quote(&self.old()),
             ),
         )
     }
@@ -142,6 +150,7 @@ fn an_older_guests_agent_goes_to_the_service() {
         "{said}"
     );
     assert!(handover.log().trim_end().ends_with(" handed over"), "{}", handover.log());
+    assert!(!handover.old().exists(), "the old folder goes once the service has the agent");
 }
 
 /// A hand-over cut short after the task got its guard finds the task's agent in it.
@@ -188,6 +197,7 @@ fn a_service_that_never_listens_gives_the_task_its_agent_back() {
         "{}",
         handover.log()
     );
+    assert!(handover.old().join("agent.ps1").exists(), "the task's agent is where it was");
 }
 
 /// New source for the service: the service stops, its new program goes in, and once the agent it

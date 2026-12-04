@@ -7,7 +7,7 @@
 param(
     [switch]$Quiet,
     [string]$Program = (Join-Path $env:ProgramFiles 'Guesthouse'),
-    [string[]]$Data = @('C:\gpupv'),
+    [string[]]$Data = @((Join-Path $env:ProgramData 'Guesthouse'), 'C:\gpupv'),
     [string]$UninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GuesthouseGuestTools'
 )
 $principal = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())

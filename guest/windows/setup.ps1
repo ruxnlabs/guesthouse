@@ -1,11 +1,13 @@
 # Runs as SYSTEM at the end of Windows setup. It installs the agent, stops the machine going to sleep,
 # and puts the driver where the guest looks for it. finish.ps1 does the part that needs the account.
 $ErrorActionPreference = 'Continue'
-New-Item -ItemType Directory -Force C:\gpupv, C:\gpupv\cap | Out-Null
-Copy-Item (Join-Path $PSScriptRoot 'token.txt') C:\gpupv\token.txt -Force
-Copy-Item (Join-Path $PSScriptRoot 'setmode.ps1') C:\gpupv\setmode.ps1 -Force
-# Only SYSTEM and administrators may change what is in C:\gpupv, as SYSTEM runs it. The host sends
-# the same script at every start, after the sign-in step it uses.
+$program = Join-Path $env:ProgramFiles 'Guesthouse'
+$data = Join-Path $env:ProgramData 'Guesthouse'
+New-Item -ItemType Directory -Force $program, $data, (Join-Path $data 'cap') | Out-Null
+Copy-Item (Join-Path $PSScriptRoot 'token.txt') (Join-Path $data 'token.txt') -Force
+Copy-Item (Join-Path $PSScriptRoot 'setmode.ps1') (Join-Path $program 'setmode.ps1') -Force
+# Only SYSTEM and administrators may change what is in Guesthouse's folders, as SYSTEM runs it. The
+# host sends the same script at every start, after the sign-in step it uses.
 . (Join-Path $PSScriptRoot 'logon-secret.ps1')
 & (Join-Path $PSScriptRoot 'guest-rights.ps1')
 New-NetFirewallRule -DisplayName 'gpupv-agent' -Direction Inbound -Protocol TCP -LocalPort 8765 -RemoteAddress 10.0.2.2 -Action Allow | Out-Null
@@ -17,13 +19,10 @@ foreach ($name in 'agent.ps1', 'agent-service.cs', 'handover.ps1', 'uninstall.ps
     $files[$name] = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot $name))
 }
 $tools = & (Join-Path $PSScriptRoot 'guest-tools.ps1')
-$tools | Out-File C:\gpupv\guest-tools.log
+$tools | Out-File (Join-Path $data 'guest-tools.log')
 if (-not (Get-Service -Name 'GuesthouseAgent' -ErrorAction SilentlyContinue)) {
-    $agent = Join-Path $env:ProgramFiles 'Guesthouse\agent.ps1'
-    if (-not (Test-Path -LiteralPath $agent)) {
-        $agent = 'C:\gpupv\agent.ps1'
-        Copy-Item (Join-Path $PSScriptRoot 'agent.ps1') $agent -Force
-    }
+    $agent = Join-Path $program 'agent.ps1'
+    if (-not (Test-Path -LiteralPath $agent)) { Copy-Item (Join-Path $PSScriptRoot 'agent.ps1') $agent -Force }
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $agent)
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0
@@ -47,7 +46,7 @@ foreach ($maker in $stores.Keys) {
     $list = Join-Path $store 'system-files.txt'
     $placer = Join-Path $PSScriptRoot 'nv-files.ps1'
     if ($maker -eq 'intel' -and (Test-Path $list) -and (Test-Path $placer)) {
-        & $placer $list -StoreFolder $stores[$maker] | Out-File C:\gpupv\system-files.log
+        & $placer $list -StoreFolder $stores[$maker] | Out-File (Join-Path $data 'system-files.log')
     }
 }
 # A machine on an Intel card asks Intel's Direct3D 12 driver to load its classic module, so that what
@@ -62,19 +61,20 @@ if (Test-Path (Join-Path $PSScriptRoot 'intel')) {
 # machine's choice above it, and leaves out the script for one nobody chose.
 foreach ($name in 'remote-desktop.ps1', 'ssh.ps1') {
     $script = Join-Path $PSScriptRoot $name
-    if (Test-Path $script) { & $script | Out-File -Append C:\gpupv\remote-access.log }
+    if (Test-Path $script) { & $script | Out-File -Append (Join-Path $data 'remote-access.log') }
 }
 # virtio-win's serial driver, for the agent's own port, when the disc has it. A start sends it to a
 # guest that has none, as serial-driver.ps1 does there.
 $serialDriver = Join-Path $PSScriptRoot 'windows-serial-driver'
 if (Test-Path (Join-Path $serialDriver 'vioser.inf')) {
-    New-Item -ItemType Directory -Force C:\gpupv\serial-driver | Out-Null
-    Copy-Item (Join-Path $serialDriver '*') C:\gpupv\serial-driver -Force
-    pnputil.exe /add-driver C:\gpupv\serial-driver\vioser.inf /install | Out-File C:\gpupv\serial-driver.log
+    $serialFolder = Join-Path $data 'serial-driver'
+    New-Item -ItemType Directory -Force $serialFolder | Out-Null
+    Copy-Item (Join-Path $serialDriver '*') $serialFolder -Force
+    pnputil.exe /add-driver (Join-Path $serialFolder 'vioser.inf') /install | Out-File (Join-Path $data 'serial-driver.log')
 }
 if (Get-ScheduledTask -TaskName 'gpupv-agent' -ErrorAction SilentlyContinue) {
     Start-ScheduledTask -TaskName 'gpupv-agent'
 } else {
     Start-Service -Name 'GuesthouseAgent'
 }
-'setup done' | Out-File C:\gpupv\setup.log
+'setup done' | Out-File (Join-Path $data 'setup.log')

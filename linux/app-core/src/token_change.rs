@@ -48,6 +48,9 @@ const TOKEN_BYTES: usize = 16;
 const ASK_SECONDS: u64 = crate::agent::QUICK_SECONDS;
 /// What the guest says once its file and its running agent both have the new token.
 const CHANGED: &str = "token changed";
+/// Where the guest keeps its token, and where a guest from before Guesthouse's folders kept it.
+const TOKEN_IN_GUEST: &str = r"C:\ProgramData\Guesthouse\token.txt";
+const OLD_TOKEN_IN_GUEST: &str = r"C:\gpupv\token.txt";
 const UP_SCRIPT: &str = "'up'";
 const UP: &str = "up";
 /// A change and the one it owes, at most, in one go.
@@ -140,17 +143,22 @@ pub fn plan_token_change_at(token_file: &Path) -> Result<()> {
 }
 
 /// The file first, read back, and only then the running agent's own copy, so a guest that
-/// restarts halfway still has a token the host knows. The agent runs what it's sent inside a
-/// function, so its copy is named with its script's scope: a plain `$token` would only be the
-/// request's own, and the agent would refuse the new token until Windows restarts.
+/// restarts halfway still has a token the host knows. A guest moving to its new folders has the
+/// file in its old one too, which its agent may still read, so each the guest has changes. The agent
+/// runs what it's sent inside a function, so its copy is named with its script's scope: a plain
+/// `$token` would only be the request's own, and the agent would refuse the new token until Windows
+/// restarts.
 fn change_script(token: &str) -> String {
     format!(
-        "$file = 'C:\\gpupv\\token.txt'; $item = Get-Item -LiteralPath $file -ErrorAction SilentlyContinue; \
+        "$files = @('{TOKEN_IN_GUEST}', '{OLD_TOKEN_IN_GUEST}' | Where-Object {{ Test-Path -LiteralPath $_ }}); \
+         if (-not $files) {{ $files = @('{TOKEN_IN_GUEST}') }}; $read = @(); \
+         foreach ($file in $files) {{ $item = Get-Item -LiteralPath $file -ErrorAction SilentlyContinue; \
          $wasReadOnly = $item -and $item.IsReadOnly; \
          try {{ if ($wasReadOnly) {{ $item.IsReadOnly = $false }}; \
          Set-Content -LiteralPath $file -Value '{token}' -ErrorAction Stop }} \
          finally {{ if ($wasReadOnly) {{ (Get-Item -LiteralPath $file).IsReadOnly = $true }} }}; \
-         if ((Get-Content $file -Raw).Trim() -eq '{token}') {{ $script:token = '{token}'; '{CHANGED}' }}"
+         $read += (Get-Content $file -Raw).Trim() }}; \
+         if (-not ($read | Where-Object {{ $_ -ne '{token}' }})) {{ $script:token = '{token}'; '{CHANGED}' }}"
     )
 }
 
@@ -322,7 +330,8 @@ mod tests {
             }
             if let Some(new) = token_in_change(script) {
                 if self.refuses || (self.read_only && !script.contains("$item.IsReadOnly = $false")) {
-                    return "ERROR: Access to the path 'C:\\gpupv\\token.txt' is denied.\n".to_owned();
+                    return "ERROR: Access to the path 'C:\\ProgramData\\Guesthouse\\token.txt' is denied.\n"
+                        .to_owned();
                 }
                 // As the real agent: a request that sets a plain `$token` leaves the agent's own.
                 if !script.contains(&format!("$script:token = '{new}'")) {
@@ -408,7 +417,10 @@ mod tests {
         finish_token_change(&context, &machine, &crate::guest_end::GuestEnd::agent(&context, &machine, None));
         let note = refused_note(&context, &machine).unwrap();
         assert!(note.starts_with("Its guest refused a new agent token"), "{note}");
-        assert!(note.ends_with("ERROR: Access to the path 'C:\\gpupv\\token.txt' is denied."), "{note}");
+        assert!(
+            note.ends_with("ERROR: Access to the path 'C:\\ProgramData\\Guesthouse\\token.txt' is denied."),
+            "{note}"
+        );
         context.agent = Guest::with("old", false);
         finish_token_change(&context, &machine, &crate::guest_end::GuestEnd::agent(&context, &machine, None));
         assert_eq!(refused_note(&context, &machine), None);

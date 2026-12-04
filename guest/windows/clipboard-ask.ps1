@@ -4,7 +4,7 @@
     $helper = [System.Net.Sockets.TcpClient]::new('127.0.0.1', 8766)
     $stream = $helper.GetStream()
     $writer = [System.IO.StreamWriter]::new($stream)
-    $writer.WriteLine((Get-Content C:\gpupv\token.txt -Raw).Trim() + ' ' + $request)
+    $writer.WriteLine((Get-Content C:\ProgramData\Guesthouse\token.txt -Raw).Trim() + ' ' + $request)
     $writer.Flush()
     'answer ' + [System.IO.StreamReader]::new($stream).ReadToEnd()
     $helper.Close()

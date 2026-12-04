@@ -15,14 +15,14 @@ $eventDays = 7
 # The logs Guesthouse's guest pieces write: setup, the NVIDIA driver files, the display driver's
 # take-over and the mode and display checks.
 $logs = [ordered]@{
-    'setup-out.log' = 'C:\gpupv\setup-out.log'
-    'setup.log' = 'C:\gpupv\setup.log'
-    'nv-files.log' = 'C:\gpupv\nv-files.log'
-    'display.log' = 'C:\gpupv\cap\display.log'
+    'setup-out.log' = 'C:\ProgramData\Guesthouse\setup-out.log'
+    'setup.log' = 'C:\ProgramData\Guesthouse\setup.log'
+    'nv-files.log' = 'C:\ProgramData\Guesthouse\nv-files.log'
+    'display.log' = 'C:\ProgramData\Guesthouse\cap\display.log'
     # Where the take-over wrote before, as the first account to sign in.
     'display-before.log' = (Join-Path $env:ProgramData 'Guesthouse\display.log')
-    'setmode.txt' = 'C:\gpupv\cap\setmode.txt'
-    'display.txt' = 'C:\gpupv\cap\display.txt'
+    'setmode.txt' = 'C:\ProgramData\Guesthouse\cap\setmode.txt'
+    'display.txt' = 'C:\ProgramData\Guesthouse\cap\display.txt'
 }
 # Who writes about the display stack in the System log. 4101 is a driver that stopped answering and
 # was recovered, the timeout and reset a device-removed error follows from.

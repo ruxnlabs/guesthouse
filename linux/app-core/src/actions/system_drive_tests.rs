@@ -63,7 +63,7 @@ fn a_windows_on_a_drive_has_nvidias_files_compared_and_nothing_placed() {
     assert!(asked[0].contains(DISPLAY_NAME));
     let list = sent_list(&asked[1]);
     assert!(list.contains(NVIDIAS) && list.contains("two.dll"), "NVIDIA's own NVAPI is compared too: {list}");
-    assert!(asked[2].ends_with(r"C:\gpupv\nv-files.txt -Compare"), "{}", asked[2]);
+    assert!(asked[2].ends_with(r"'C:\ProgramData\Guesthouse\nv-files.txt' -Compare"), "{}", asked[2]);
     for request in &asked {
         assert!(!request.contains(PROFILES) && !request.contains(TRANSFORMS), "{request}");
         assert!(!request.contains("-Check") && !request.contains("Copy-Item"), "{request}");
@@ -122,7 +122,7 @@ fn a_machine_on_its_image_still_has_nvidias_files_placed() {
     task.machine.nvapi_wrapper_off = true;
     place_files_for_maker(&mut task).unwrap();
     let asked = asked(&agent);
-    assert!(asked[1].ends_with(r"C:\gpupv\nv-files.txt -Check"), "{}", asked[1]);
+    assert!(asked[1].ends_with(r"'C:\ProgramData\Guesthouse\nv-files.txt' -Check"), "{}", asked[1]);
     assert!(asked[2].contains("Copy-Item -LiteralPath $s"), "NVIDIA's NVAPI is put back: {}", asked[2]);
     assert!(asked[3].contains(PROFILES), "{}", asked[3]);
     assert!(asked[4].contains(TRANSFORMS), "{}", asked[4]);

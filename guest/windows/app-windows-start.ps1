@@ -9,18 +9,18 @@ $user = (Get-Process explorer -IncludeUserName -ea 0 | Select -First 1).UserName
 if (-not $user) { 'nobody is logged in'; return }
 # The helper reads the token as that account, which the token's own rules leave to SYSTEM and
 # administrators until a helper's start adds the account.
-icacls C:\gpupv\token.txt /grant "${user}:(R)" | Out-Null
+icacls C:\ProgramData\Guesthouse\token.txt /grant "${user}:(R)" | Out-Null
 if (-not (Get-NetFirewallRule -DisplayName 'gpupv-app-windows' -ea 0)) {
     New-NetFirewallRule -DisplayName 'gpupv-app-windows' -Direction Inbound -Protocol TCP -LocalPort 8769 -RemoteAddress 10.0.2.2 -Action Allow | Out-Null
 }
-[IO.File]::WriteAllBytes('C:\gpupv\app-windows.cs', [Convert]::FromBase64String($source))
-[IO.File]::WriteAllBytes('C:\gpupv\app-windows.ps1', [Convert]::FromBase64String($helper))
-$action = New-ScheduledTaskAction -Execute conhost.exe -Argument '--headless powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File C:\gpupv\app-windows.ps1'
+[IO.File]::WriteAllBytes('C:\Program Files\Guesthouse\app-windows.cs', [Convert]::FromBase64String($source))
+[IO.File]::WriteAllBytes('C:\Program Files\Guesthouse\app-windows.ps1', [Convert]::FromBase64String($helper))
+$action = New-ScheduledTaskAction -Execute conhost.exe -Argument '--headless powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File "C:\Program Files\Guesthouse\app-windows.ps1"'
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0
 Register-ScheduledTask -TaskName gpupv-app-windows -Action $action -Principal $principal -Settings $settings -Force | Out-Null
-# The helper runs as the user and cannot delete files in C:\gpupv once guest-rights.ps1 has locked it down.
-Remove-Item -LiteralPath 'C:\gpupv\app-windows.quit' -Force -ea 0
+# The helper runs as the user and cannot delete files in C:\ProgramData\Guesthouse once guest-rights.ps1 has locked it down.
+Remove-Item -LiteralPath 'C:\ProgramData\Guesthouse\app-windows.quit' -Force -ea 0
 Start-ScheduledTask -TaskName gpupv-app-windows
 # It compiles the helper before it listens, which takes a few seconds in a guest.
 # Wait by elapsed time: a refused loopback connect on Windows takes ~1-2 s, so a fixed count

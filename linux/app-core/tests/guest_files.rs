@@ -59,7 +59,7 @@ fn guest_file(name: &str) -> PathBuf {
 /// session has its start let that account read it first.
 #[test]
 fn each_helper_that_reads_the_token_is_let_read_it() {
-    let grant = "icacls C:\\gpupv\\token.txt /grant \"${user}:(R)\" | Out-Null";
+    let grant = "icacls C:\\ProgramData\\Guesthouse\\token.txt /grant \"${user}:(R)\" | Out-Null";
     for helper in ["clipboard", "files", "app-windows", "window-size"] {
         let start = fs::read_to_string(guest_file(&format!("{helper}-start.ps1"))).unwrap();
         let granted =
@@ -166,7 +166,7 @@ fn the_app_windows_helper_only_answers_the_host() {
     assert!(helper.contains("> UnauthenticatedMax"), "connections that have not sent the token are capped");
     assert!(helper.contains("if (first != token) return;"));
     let runner = fs::read_to_string(guest_file("app-windows.ps1")).unwrap();
-    assert!(runner.contains("Get-Content C:\\gpupv\\token.txt"));
+    assert!(runner.contains("Get-Content C:\\ProgramData\\Guesthouse\\token.txt"));
 }
 
 /// A helper's task runs conhost, and stopping the task leaves the PowerShell under it holding the
@@ -175,7 +175,9 @@ fn the_app_windows_helper_only_answers_the_host() {
 fn a_stopped_helper_leaves_no_powershell_and_one_that_cannot_listen_leaves() {
     let stop = fs::read_to_string(guest_file("helper-stop.ps1")).unwrap();
     assert!(stop.contains("Stop-ScheduledTask -TaskName \"gpupv-$helperName\""), "{stop}");
-    assert!(stop.contains("C:\\gpupv\\$helperName.ps1") && stop.contains("Stop-Process"), "{stop}");
+    let scripts =
+        "$scripts = \"C:\\Program Files\\Guesthouse\\$helperName.ps1\", \"C:\\gpupv\\$helperName.ps1\"";
+    assert!(stop.contains(scripts) && stop.contains("Stop-Process"), "{stop}");
     for helper in ["clipboard.ps1", "window-size.ps1"] {
         let text = fs::read_to_string(guest_file(helper)).unwrap();
         assert!(text.contains("try { $listener.Start() } catch { exit 1 }"), "{helper}");
@@ -193,7 +195,10 @@ fn a_stopped_helper_leaves_no_powershell_and_one_that_cannot_listen_leaves() {
     }
     for name in ["clipboard", "files", "window-size", "app-windows"] {
         let start = fs::read_to_string(guest_file(&format!("{name}-start.ps1"))).unwrap();
-        assert!(start.contains(&format!("-File C:\\gpupv\\{name}.ps1")), "the stop finds it by this: {name}");
+        assert!(
+            start.contains(&format!("-File \"C:\\Program Files\\Guesthouse\\{name}.ps1\"")),
+            "the stop finds it by this: {name}"
+        );
     }
 }
 
@@ -242,15 +247,15 @@ fn the_logon_tasks_run_for_whoever_signs_in() {
     let rights = fs::read_to_string(guest_file("guest-rights.ps1")).unwrap();
     assert!(!rights.contains("@USER@"), "the rights name no account");
     assert!(rights.contains("foreach ($name in 'gpupv-setmode', 'guesthouse-display')"));
-    assert!(rights.contains("Grant-SessionFile 'C:\\gpupv\\cap\\display.log' $interactive"));
+    assert!(rights.contains("Grant-SessionFile (Join-Path $data 'cap\\display.log') $interactive"));
     let take_over =
         fs::read_to_string(guest_file("../drivers/windows-display/setup/take-over-display.ps1")).unwrap();
     assert!(
-        take_over.contains("[string]$Log = 'C:\\gpupv\\cap\\display.log'"),
+        take_over.contains("[string]$Log = 'C:\\ProgramData\\Guesthouse\\cap\\display.log'"),
         "its log is the one made for it"
     );
     let report = fs::read_to_string(guest_file("report.ps1")).unwrap();
-    assert!(report.contains("'display.log' = 'C:\\gpupv\\cap\\display.log'"));
+    assert!(report.contains("'display.log' = 'C:\\ProgramData\\Guesthouse\\cap\\display.log'"));
     // Windows refuses a task changed with -Principal: it keeps the account beside the group.
     assert!(rights.contains("Set-ScheduledTask -InputObject $task -ErrorAction Stop"));
     assert!(!rights.contains("Set-ScheduledTask -TaskName"));

@@ -35,4 +35,4 @@ for ($i = 0; $i -lt 12; $i++) {
     $out += "   monitor '$($c.Str)' flags 0x$('{0:x}' -f $c.Flags) $($c.Id)"
   }
 }
-$out | Out-File C:\gpupv\cap\display.txt -Encoding ascii
+$out | Out-File C:\ProgramData\Guesthouse\cap\display.txt -Encoding ascii

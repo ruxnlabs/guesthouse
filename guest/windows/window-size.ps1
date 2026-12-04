@@ -142,7 +142,7 @@ function Size-Screen([int]$width, [int]$height, [int]$rate, [string]$modes) {
     $result = [Screen]::Set($display, $width, $height, $rate)
     if ($result -eq 0) { "set ${width}x$height" } else { "refused $result" }
 }
-$token = (Get-Content C:\gpupv\token.txt -Raw).Trim()
+$token = (Get-Content C:\ProgramData\Guesthouse\token.txt -Raw).Trim()
 $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 8768)
 # With the port taken or the listener gone there is nothing to wait for, and a loop that went on
 # would only keep a core busy.

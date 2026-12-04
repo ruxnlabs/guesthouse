@@ -7,7 +7,7 @@
 $ErrorActionPreference = 'Continue'
 $inboxInf = 'C:\Windows\INF\vrd.inf'
 $driverStore = 'C:\Windows\System32\DriverStore\FileRepository'
-$folder = 'C:\gpupv\render-identity'
+$folder = 'C:\ProgramData\Guesthouse\render-identity'
 $package = "$folder\pkg"
 # One package for each vendor number. Packages from before AMD cards are named without it.
 $infName = "guesthouse-render-$vendor.inf"

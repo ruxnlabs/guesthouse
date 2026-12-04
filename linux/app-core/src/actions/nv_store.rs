@@ -12,7 +12,7 @@
 //! start tries again, as the note of the guest's version is only written once the guest has it.
 
 use super::Task;
-use super::desktop::{GUEST_FOLDER, put_file};
+use super::desktop::{in_data, in_program, put_file};
 use super::identity_restart::restart_windows;
 use crate::agent::QUICK_SECONDS;
 use crate::failure::Result;
@@ -41,10 +41,6 @@ const AGENT_POLL: Duration = Duration::from_secs(3);
 const AGENT_MARK: &str = "agent up";
 const KEPT_OLD: &str = "NVIDIA's driver in Windows stays at the version it had";
 
-fn guest_path(name: &str) -> String {
-    format!("{GUEST_FOLDER}\\{name}")
-}
-
 /// The disc for this start, made the first time a version is due. `None` when nothing is due, or
 /// the disc could not be made, which is logged: the guest then keeps its copy, as before.
 pub(super) fn driver_disc_for_start(task: &Task) -> Option<PathBuf> {
@@ -64,12 +60,12 @@ pub(super) fn driver_disc_for_start(task: &Task) -> Option<PathBuf> {
 /// Starts the script in the guest on its own, so the agent answers while it copies, and the status
 /// file it writes has only this run's lines. The boot task goes in beside it, if it isn't there.
 fn launch_script(version: &str) -> String {
-    let (script, status) = (guest_path(SCRIPT), guest_path(STATUS));
+    let (script, status) = (in_program(SCRIPT), in_data(STATUS));
     let arguments = |status: &str, version: &str| {
         let version = if version.is_empty() { String::new() } else { format!(" -Version {version}") };
-        format!("-NoProfile -ExecutionPolicy Bypass -File {script}{version} -Status {status}")
+        format!("-NoProfile -ExecutionPolicy Bypass -File \"{script}\"{version} -Status {status}")
     };
-    let boot = arguments(&guest_path(BOOT_STATUS), "");
+    let boot = arguments(&in_data(BOOT_STATUS), "");
     format!(
         "Remove-Item -LiteralPath '{status}' -Force -ea 0\n\
          if (-not (Get-ScheduledTask -TaskName '{BOOT_TASK}' -ea 0)) {{\n\
@@ -88,7 +84,7 @@ fn run_script(task: &Task, version: &str) -> Option<StoreAnswer> {
     if !task.ask_guest(&launch_script(version), LAUNCH_SECONDS).contains(LAUNCHED) {
         return None;
     }
-    let read = format!("Get-Content -LiteralPath '{}' -ea 0", guest_path(STATUS));
+    let read = format!("Get-Content -LiteralPath '{}' -ea 0", in_data(STATUS));
     let end = task.now() + COPY_WAIT;
     let mut copying = false;
     while task.now() < end {
@@ -154,7 +150,7 @@ pub(super) fn refresh_driver_store(task: &mut Task) -> Result<()> {
     if !local.is_file() {
         return kept(task, "this program folder has no script to copy it");
     }
-    if !put_file(task, &local, &guest_path(SCRIPT))? {
+    if !put_file(task, &local, &in_program(SCRIPT))? {
         return kept(task, "the script that copies it did not reach Windows");
     }
     let mut answer = run_script(task, &version);

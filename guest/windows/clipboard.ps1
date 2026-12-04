@@ -1,7 +1,7 @@
 # Runs in the user's session, which the agent cannot reach as SYSTEM, while a viewer that shares the
 # clipboard is open. It only answers: on loopback, and only requests that start with the agent's token.
 Add-Type -AssemblyName System.Windows.Forms
-$token = (Get-Content C:\gpupv\token.txt -Raw).Trim()
+$token = (Get-Content C:\ProgramData\Guesthouse\token.txt -Raw).Trim()
 $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 8766)
 # With the port taken or the listener gone there is nothing to wait for, and a loop that went on
 # would only keep a core busy.

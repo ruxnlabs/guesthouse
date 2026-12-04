@@ -1,5 +1,5 @@
-//! guest/windows/guest-rights.ps1, which keeps C:\gpupv for SYSTEM and administrators. Its folder
-//! functions run on a folder that stands in for C:\gpupv as a guest made before it has it: a folder
+//! guest/windows/guest-rights.ps1, which keeps Guesthouse's folders for SYSTEM and administrators. Its
+//! folder functions run on a folder that stands in for C:\gpupv as a guest made before it has it: a folder
 //! that takes "Authenticated Users may change" from above, as one made at the top of drive C does, with
 //! a file someone else gave rights on, a link out of it and a second name for a file outside it. The
 //! folder's owner in the test is the account the test runs as, as the test can't give it to the

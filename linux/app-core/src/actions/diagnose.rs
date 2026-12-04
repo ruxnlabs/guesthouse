@@ -11,7 +11,7 @@
 
 use super::Task;
 use super::api_stage;
-use super::desktop::{GUEST_FOLDER, put_file};
+use super::desktop::{in_data, in_program, put_file};
 use super::guest_upload::quoted;
 use crate::daemon::OUTPUT_FILE;
 use crate::failure::{Failure, Result};
@@ -25,7 +25,7 @@ use std::process::Command;
 use std::time::Duration;
 
 /// Where the guest writes the report, and what it's called beside the daemon's log.
-const GUEST_REPORT: &str = r"C:\gpupv\dxdiag.txt";
+const GUEST_REPORT: &str = r"C:\ProgramData\Guesthouse\dxdiag.txt";
 pub const REPORT_FILE: &str = "dxdiag.txt";
 /// The folder in the machine's own folder that a run's files are gathered in, and the file the
 /// host's view of the card goes in. The probe is a program of the Intel backend.
@@ -51,12 +51,9 @@ const STARTED_MARK: &str = "dxdiag started";
 const DONE_MARK: &str = "dxdiag done";
 const REPORT_MARK: &str = "report:";
 
-fn guest_api_path(name: &str) -> String {
-    format!("{GUEST_FOLDER}\\{name}")
-}
-
 fn api_start_script() -> String {
-    let (script, report) = (quoted(&guest_api_path(API_SCRIPT)), quoted(&guest_api_path(API_FILE)));
+    // Start-Process joins its arguments with spaces, and the script's path has one.
+    let (script, report) = (quoted(&format!("\"{}\"", in_program(API_SCRIPT))), quoted(&in_data(API_FILE)));
     format!(
         "Remove-Item -LiteralPath {report} -Force -ErrorAction SilentlyContinue; \
          Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',{script},'-Report',{report} \
@@ -65,7 +62,7 @@ fn api_start_script() -> String {
 }
 
 fn api_poll_script() -> String {
-    let report = quoted(&guest_api_path(API_FILE));
+    let report = quoted(&in_data(API_FILE));
     format!(
         "if ((Test-Path -LiteralPath {report}) -and (Select-String -LiteralPath {report} -Pattern '{API_DONE_MARK}' -Quiet)) \
          {{ '{API_DONE_MARK}' }} else {{ 'waiting' }}"
@@ -135,7 +132,7 @@ fn api_check(task: &mut Task) {
     let note = |why: &str| {
         let _ = fs::write(&saved, format!("The API check did not run: {why}\n"));
     };
-    if !put_file(task, &local, &guest_api_path(API_SCRIPT)).unwrap_or(false) {
+    if !put_file(task, &local, &in_program(API_SCRIPT)).unwrap_or(false) {
         return note(
             "the script could not be put in Windows. If the machine only just started, wait a minute and run this again.",
         );
@@ -156,7 +153,7 @@ fn api_check(task: &mut Task) {
         }
     }
     task.step("Fetching the API report");
-    let answer = task.ask_guest(&fetch_script(&guest_api_path(API_FILE)), FETCH_SECONDS);
+    let answer = task.ask_guest(&fetch_script(&in_data(API_FILE)), FETCH_SECONDS);
     match report_from(&answer) {
         Some(report) if finished => {
             let _ = fs::write(&saved, with_stage(task, report));

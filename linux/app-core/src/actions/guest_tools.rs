@@ -8,7 +8,7 @@
 //! agent answers.
 
 use super::Task;
-use super::desktop::GUEST_FOLDER;
+use super::desktop::in_data;
 use crate::agent::guest_script;
 use crate::failure::Result;
 use crate::log::write_log;
@@ -20,6 +20,11 @@ use std::time::Duration;
 const SCRIPT: &str = "guest-tools.ps1";
 /// What the script puts in Program Files, as the program folder and the install disc keep them.
 pub(super) const FILES: [&str; 4] = ["agent.ps1", "agent-service.cs", "handover.ps1", "uninstall.ps1"];
+/// The scripts that tasks at sign-in run, which a guest keeps a copy of from its install: the one
+/// that sets the basic display's mode, and the display driver's take-over. The script writes each
+/// only where the guest has it, so a guest from before Program Files writes its results there.
+const SETMODE: &str = "setmode.ps1";
+const TAKE_OVER: &str = "take-over-display.ps1";
 /// The service's program is compiled in the guest, which takes a few seconds.
 const TOOLS_SECONDS: u64 = 120;
 /// How the script answers when nothing has to change, and when a hand-over is under way.
@@ -67,6 +72,16 @@ fn send(task: &Task) -> Result<String> {
             base64_encode(&fs::read(folder.join(name))?)
         );
     }
+    script += "}\n$refresh = @{\n";
+    let paths = &task.context.paths;
+    for (name, local) in [
+        (SETMODE.to_owned(), paths.guest_files().join(SETMODE)),
+        (format!("idd\\{TAKE_OVER}"), paths.display_driver().join(TAKE_OVER)),
+    ] {
+        if let Ok(bytes) = fs::read(local) {
+            script += &format!("    '{name}' = [Convert]::FromBase64String('{}')\n", base64_encode(&bytes));
+        }
+    }
     script += &format!("}}\n$version = '{VERSION}'\n{}", guest_script(task.context, SCRIPT)?);
     Ok(task.ask_guest(&script, TOOLS_SECONDS))
 }
@@ -99,7 +114,8 @@ fn wait_for_new_agent(task: &Task, old: u32) -> bool {
 fn verdict_script() -> String {
     format!(
         "for ($i = 0; $i -lt 30 -and (Get-ScheduledTask -TaskName {HANDOVER_TASK} -ea 0); $i++) {{ Start-Sleep 1 }}; \
-         Get-Content -LiteralPath '{GUEST_FOLDER}\\handover.log' -Tail 1 -ea 0"
+         Get-Content -LiteralPath '{}' -Tail 1 -ea 0",
+        in_data("handover.log")
     )
 }
 

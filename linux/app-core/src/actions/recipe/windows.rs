@@ -13,7 +13,7 @@ use std::time::Duration;
 const START_SCRIPT: &str = "recipe-start.ps1";
 const RUN_SCRIPT: &str = "recipe-run.ps1";
 /// The status file the steps write, one line at a time, in the run's folder that `work.txt` names.
-pub(super) const STATUS_ASK: &str = "$work = Get-Content -LiteralPath C:\\gpupv\\recipe\\work.txt -ErrorAction SilentlyContinue | \
+pub(super) const STATUS_ASK: &str = "$work = Get-Content -LiteralPath C:\\ProgramData\\Guesthouse\\recipe\\work.txt -ErrorAction SilentlyContinue | \
      Select-Object -First 1; if ($work) { Get-Content -LiteralPath (Join-Path $work 'status.txt') -Raw -ErrorAction SilentlyContinue }";
 const UP_ASK: &str = "'up'";
 const UP_MARK: &str = "up";

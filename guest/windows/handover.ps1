@@ -4,9 +4,11 @@
 # the agent that started it. The service is taken to work once the agent it started listens on the
 # network, as an agent does once it is up, and only then starts with Windows. Until then the agent
 # from before is the one a boot starts, and a hand-over that fails gives it back, and says why in
-# handover.log. A test sets the port and how long each wait is.
+# handover.log. Once the service has it, C:\gpupv goes, as guest-tools.ps1 moved what the service
+# needs out of it first. A test sets the folders, the port and how long each wait is.
 param(
-    [string]$Data = 'C:\gpupv',
+    [string]$Data = (Join-Path $env:ProgramData 'Guesthouse'),
+    [string]$Old = 'C:\gpupv',
     [int]$AgentPort = 8765,
     [int]$AnswerSeconds = 3,
     [int]$UpSeconds = 90
@@ -83,6 +85,8 @@ try {
     if ($task) { Unregister-ScheduledTask -TaskName $oldTask -Confirm:$false }
     Remove-Item -LiteralPath "$serviceProgram.old" -Force -ErrorAction SilentlyContinue
     Write-Line 'handed over'
+    # A file still in use keeps it, and a later start takes it away.
+    if (Test-Path -LiteralPath $Old) { Remove-Item -LiteralPath $Old -Recurse -Force -ErrorAction SilentlyContinue }
 } catch {
     $why = $_.Exception.Message
     try { Stop-Service -Name $serviceName -Force -ErrorAction SilentlyContinue } catch { }
