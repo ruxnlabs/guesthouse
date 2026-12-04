@@ -58,7 +58,7 @@ impl Agent {
         std::fs::write(&token, format!("{TOKEN}\r\n")).unwrap();
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
         let command = format!(
-            "& {} -TokenFile {} -HostAddress 127.0.0.1 -ListenAddress 127.0.0.1 -Port {port} -VideoKey '{NO_VIDEO_KEY}' {switches}",
+            "& {} -TokenFile {} -HostAddress 127.0.0.1 -ListenAddress 127.0.0.1 -Port {port} -VideoKey '{NO_VIDEO_KEY}' -AnyMachine {switches}",
             quote(script),
             quote(&token)
         );

@@ -55,20 +55,31 @@ fn the_sign_in_scripts_go_with_them() {
     assert!(asked[0].contains(&refresh), "{}", asked[0]);
 }
 
-/// A guest whose agent a task runs is handed over to the service, and the start asks nothing else
-/// until another agent answers, then logs what the hand-over said.
+/// A hand-over is waited for to its end, through whichever agent answers meanwhile, as the first
+/// may be one the hand-over goes on to stop, and what it said last is logged.
 #[test]
-fn a_hand_over_is_waited_for_and_its_word_logged() {
+fn a_hand_over_is_waited_for_to_its_end_and_its_word_logged() {
     let scratch = Scratch::new();
     let (asked, log) = kept(
         &scratch,
-        &["handing over (agent 100)", "100\r\n", "", "", "200\r\n", "2026-12-03T18:00:00 handed over\r\n"],
+        &["handing over (agent 100)", "handover running\r\n", "", "2026-12-03T18:00:00 handed over\r\n"],
     );
-    assert_eq!(asked[1..5], ["$PID", "$PID", "$PID", "$PID"], "{asked:?}");
-    assert!(asked[5].contains("guesthouse-handover") && asked[5].contains("handover.log"), "{}", asked[5]);
-    assert_eq!(asked.len(), 6);
+    assert_eq!(asked.len(), 4, "{asked:?}");
+    for script in &asked[1..] {
+        assert!(script.contains("guesthouse-handover") && script.contains("handover.log"), "{script}");
+    }
     assert!(log.contains("guest tools: handing over (agent 100)"), "{log}");
     assert!(log.contains("guest tools: hand-over: 2026-12-03T18:00:00 handed over"), "{log}");
+}
+
+/// One a start before began is waited for too, and one that doesn't end in time is logged.
+#[test]
+fn a_hand_over_that_does_not_end_is_logged() {
+    let scratch = Scratch::new();
+    let (asked, log) = kept(&scratch, &["handover running (agent 5)"]);
+    let polls = NEW_AGENT_WAIT.as_secs() / NEW_AGENT_POLL.as_secs();
+    assert_eq!(asked.len() as u64, 1 + polls, "{}", asked.len());
+    assert!(log.contains("guest tools: no end of the hand-over within 150 s"), "{log}");
 }
 
 /// The service's agent ends itself to take a new agent, so the next answer must come from another.

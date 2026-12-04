@@ -1,8 +1,9 @@
 # Runs PowerShell sent by the host, on the agent's own serial port, and through QEMU's user network,
 # where the gateway of that network is the only address it talks to. Each request has to carry this
 # machine's token. A guest runs it with what is set here. A test runs it on its own loopback, with a
-# token file, a display key and a port of its own. The guest's service runs it with -RestartOnChange:
-# it then ends, between requests, once this file has changed, and the service starts the new one.
+# token file, a display key and a port of its own, and with -AnyMachine. The guest's service runs it
+# with -RestartOnChange: it then ends, between requests, once this file has changed, and the service
+# starts the new one.
 param(
     [string]$TokenFile = 'C:\ProgramData\Guesthouse\token.txt',
     [string]$HostAddress = '10.0.2.2',
@@ -10,8 +11,16 @@ param(
     [int]$Port = 8765,
     [string]$VideoKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Video',
     [string]$PortPath = '\\.\Global\com.ruxn.guesthouse.agent',
-    [switch]$RestartOnChange
+    [switch]$RestartOnChange,
+    [switch]$AnyMachine
 )
+# Every VM of Guesthouse's has the virtio serial controller the agent's port is on, and a PC that also
+# starts this Windows has none, so there the agent ends before it listens, however it was started.
+# Windows' list of devices has to say so: without the list it goes on.
+if (-not $AnyMachine) {
+    $devices = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue)
+    if ($devices.Count -and -not ($devices | Where-Object { $_.InstanceId -match '^PCI\\VEN_1AF4&DEV_10[04]3&' })) { exit 3 }
+}
 # How long a connection has to send its whole first line. Connections wait for theirs side by side, so
 # one that is slow to send, or sends nothing, holds up no other.
 $lineMilliseconds = 10000
@@ -28,7 +37,9 @@ function Name-Display {
         ForEach-Object { Set-ItemProperty $_ DriverDesc 'Microsoft Basic Display Adapter (RDPUDD Chained DD)' }
 }
 Name-Display $VideoKey
-$token = (Get-Content -LiteralPath $TokenFile -Raw).Trim()
+$token = "$(Get-Content -LiteralPath $TokenFile -Raw -ErrorAction SilentlyContinue)".Trim()
+# Without its token it could only refuse every request, yet would look up to a hand-over.
+if (-not $token) { exit 2 }
 $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Parse($ListenAddress), $Port)
 $listener.Start()
 

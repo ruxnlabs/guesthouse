@@ -27,18 +27,18 @@ const SETMODE: &str = "setmode.ps1";
 const TAKE_OVER: &str = "take-over-display.ps1";
 /// The service's program is compiled in the guest, which takes a few seconds.
 const TOOLS_SECONDS: u64 = 120;
-/// The answers after which another agent takes over: a hand-over this start began, one a start
-/// before began, and a new agent the service's will end itself for.
-const HANDING_OVER: &str = "handing over";
-const NEW_AGENT_COMING: [&str; 3] = [HANDING_OVER, "handover running", "agent updated"];
+/// The answers after which a hand-over runs: one this start began, and one a start before began.
+const HAND_OVER_UNDER_WAY: [&str; 2] = ["handing over", HANDOVER_RUNNING];
+const HANDOVER_RUNNING: &str = "handover running";
+/// The service's agent ends itself for a new one after this answer.
+const AGENT_UPDATED: &str = "agent updated";
 /// What follows every answer: the process of the agent that ran it.
 const AGENT_MARK: &str = "(agent ";
-/// The hand-over gives the service's agent 90 seconds to listen before it gives the task's agent
-/// back, which then starts as well.
+/// The hand-over gives the service's agent 90 seconds to listen before it gives the agent from
+/// before back, which then starts as well.
 const NEW_AGENT_WAIT: Duration = Duration::from_secs(150);
 const NEW_AGENT_POLL: Duration = Duration::from_secs(1);
 const ASK_SECONDS: u64 = 5;
-const VERDICT_SECONDS: u64 = 40;
 const HANDOVER_TASK: &str = "guesthouse-handover";
 /// The most of what the guest says that goes into the log.
 const MOST_SAID: usize = 400;
@@ -47,20 +47,19 @@ const MOST_SAID: usize = 400;
 pub(super) fn keep_guest_tools(task: &Task) {
     let said = send(task).unwrap_or_else(|failure| failure.0);
     note(task, &said);
-    if !NEW_AGENT_COMING.iter().any(|answer| said.trim().starts_with(answer)) {
-        return;
-    }
-    let Some(old) = agent_process(&said) else { return };
-    if !wait_for_new_agent(task, old) {
+    let said = said.trim();
+    // The agent that answers while a hand-over runs may be one it goes on to stop, so only its end
+    // says that an agent serves.
+    if HAND_OVER_UNDER_WAY.iter().any(|answer| said.starts_with(answer)) {
+        match wait_for_hand_over(task) {
+            Some(verdict) => note(task, &format!("hand-over: {verdict}")),
+            None => note(task, &format!("no end of the hand-over within {} s", NEW_AGENT_WAIT.as_secs())),
+        }
+    } else if said.starts_with(AGENT_UPDATED)
+        && let Some(old) = agent_process(said)
+        && !wait_for_new_agent(task, old)
+    {
         note(task, &format!("no agent answered within {} s", NEW_AGENT_WAIT.as_secs()));
-        return;
-    }
-    if said.trim().starts_with(HANDING_OVER) {
-        let verdict = task.ask_guest(&verdict_script(), VERDICT_SECONDS);
-        note(
-            task,
-            &format!("hand-over: {}", if verdict.trim().is_empty() { "nothing said" } else { &verdict }),
-        );
     }
 }
 
@@ -111,11 +110,23 @@ fn wait_for_new_agent(task: &Task, old: u32) -> bool {
     false
 }
 
-/// What the hand-over said last, once it has finished.
+/// What the hand-over said last, once an agent says it has finished.
+fn wait_for_hand_over(task: &Task) -> Option<String> {
+    let end = task.now() + NEW_AGENT_WAIT;
+    while task.now() < end {
+        let said = task.ask_guest(&verdict_script(), ASK_SECONDS);
+        let said = said.trim();
+        if !said.is_empty() && said != HANDOVER_RUNNING {
+            return Some(said.to_owned());
+        }
+        task.sleep(NEW_AGENT_POLL);
+    }
+    None
+}
+
 fn verdict_script() -> String {
     format!(
-        "for ($i = 0; $i -lt 30 -and (Get-ScheduledTask -TaskName {HANDOVER_TASK} -ea 0); $i++) {{ Start-Sleep 1 }}; \
-         Get-Content -LiteralPath '{}' -Tail 1 -ea 0",
+        "if (Get-ScheduledTask -TaskName {HANDOVER_TASK} -ea 0) {{ '{HANDOVER_RUNNING}' }} else {{ Get-Content -LiteralPath '{}' -Tail 1 -ea 0 }}",
         in_data("handover.log")
     )
 }
