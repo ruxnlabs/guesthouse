@@ -16,7 +16,7 @@ with the card maker's own driver inside. Nothing is passed through, and your des
 [![Checks](https://img.shields.io/github/actions/workflow/status/ruxnlabs/guesthouse/checks.yml?branch=main&style=flat-square&label=checks)](https://github.com/ruxnlabs/guesthouse/actions/workflows/checks.yml)
 [![Licence](https://img.shields.io/github/license/ruxnlabs/guesthouse?style=flat-square&color=555)](LICENSE)
 
-**[Website](https://guesthouse.ruxn.com)** · **[Download](https://guesthouse.ruxn.com/#download)** · **[Cards](docs/card-support.md)** · **[How it works](ARCHITECTURE.md)** · **[Discord](https://discord.gg/rN3VARayZV)**
+**[Website](https://guesthouse.ruxn.com)** · **[Download](https://guesthouse.ruxn.com/#download)** · **[Cards](docs/card-support.md)** · **[How it works](ARCHITECTURE.md)** · **[Enterprise](https://ruxn.com/enterprise/)** · **[Discord](https://discord.gg/rN3VARayZV)**
 
 <br>
 
@@ -115,6 +115,10 @@ There are no NVIDIA, AMD, Intel or Microsoft binaries in this repo. You bring yo
 ## Thanks
 
 QEMU; Microsoft's dxgkrnl for Linux, the public source for how GPU-PV talks; NVIDIA's open kernel modules; Mesa, for Zink and the open AMD drivers; gVisor's nvproxy; zako-vdd, which the display driver is a fork of; Microsoft's OpenVMM; and GTK, libadwaita and the Rust crates the app is built on.
+
+## Commercial support
+
+Teams running Guesthouse on workstations, CI runners or GPU servers can arrange paid pilots, support contracts, custom engineering and commercial licensing through [RUXN LLC Enterprise](https://ruxn.com/enterprise/). Reach us at [x@ruxn.com](mailto:x@ruxn.com).
 
 ## Licence
 
