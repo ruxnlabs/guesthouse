@@ -127,6 +127,7 @@ targets:
       - App/SnapshotText.swift
       - App/SharedFolderText.swift
       - App/Phase3Text.swift
+      - App/Phase4Text.swift
       - App/StartupPlan.swift
       - App/ProblemText.swift
       - App/LaunchdJob.swift

@@ -42,6 +42,8 @@ final class ScreenView: NSView {
     /// Told the view's size in points, screen max refresh rate in Hz, and backing scale when a
     /// resize of the window ends, when its screen changes, and once when it first has a size.
     var onSizeSettled: ((CGSize, Int, CGFloat) -> Void)?
+    /// Called when the person drops host files or folders onto the guest's screen.
+    var onDropFiles: (([URL]) -> Void)?
     private var told: CGSize = .zero
     private var toldRefreshHz = 0
     private var toldScale: CGFloat = 0
@@ -98,6 +100,7 @@ final class ScreenView: NSView {
             }
         }
         session.togglePointer = { [weak self] in self?.togglePointer() }
+        registerForDraggedTypes([.fileURL])
     }
 
     @available(*, unavailable)
@@ -114,6 +117,26 @@ final class ScreenView: NSView {
     }
 
     override var isFlipped: Bool { true }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        guard onDropFiles != nil, !droppedFileURLs(from: sender.draggingPasteboard).isEmpty else {
+            return []
+        }
+        return .copy
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        let urls = droppedFileURLs(from: sender.draggingPasteboard)
+        guard !urls.isEmpty, let onDropFiles else { return false }
+        onDropFiles(urls)
+        return true
+    }
+
+    private func droppedFileURLs(from pasteboard: NSPasteboard) -> [URL] {
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        return (pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL] ?? [])
+            .filter(\.isFileURL)
+    }
 
     // MARK: Window, display link and scale
 
@@ -606,18 +629,21 @@ final class ScreenView: NSView {
 struct ScreenViewRepresentable: NSViewRepresentable {
     let session: ScreenSession
     var onSizeSettled: ((CGSize, Int, CGFloat) -> Void)?
+    var onDropFiles: (([URL]) -> Void)?
     /// Changes when the screen preferences do, so the size is told again with the new choice.
     var stamp = 0
 
     func makeNSView(context: Context) -> ScreenView {
         let view = ScreenView(session: session)
         view.onSizeSettled = onSizeSettled
+        view.onDropFiles = onDropFiles
         return view
     }
 
     func updateNSView(_ view: ScreenView, context: Context) {
         _ = (session.state, session.pictureSize, session.hardwareCursorGlyph, session.hardwareCursorShown)
         view.onSizeSettled = onSizeSettled
+        view.onDropFiles = onDropFiles
         view.syncWithSession()
         if view.stamp != stamp {
             view.stamp = stamp

@@ -59,6 +59,8 @@ private struct ScreenContent: View {
     @State private var hostWindow: NSWindow?
     @State private var didAutoFullscreen = false
     @State private var barHovered = false
+    @State private var dropNotice: String?
+    @State private var dropNoticeSeq = 0
     private let log = Logger(subsystem: "com.ruxn.guesthouse", category: "screen-window")
 
     init(machine: Machine) {
@@ -77,35 +79,54 @@ private struct ScreenContent: View {
     private var status: MachineStatus { library.status(of: machine) }
     private var share: ShareStatus { library.agent.share(of: machine) }
 
+    private var dropHandler: (([URL]) -> Void)? {
+        guard machine.guestAgent != nil, status.isAlive else { return nil }
+        return { urls in handleDropFiles(urls) }
+    }
+
+    private var screenSurface: some View {
+        ScreenViewRepresentable(
+            session: session,
+            onSizeSettled: sizeSettled,
+            onDropFiles: dropHandler,
+            stamp: (follows ? 1 : 0) + (sharp ? 2 : 0)
+        )
+        .background(WindowAccessor { window in
+            if hostWindow !== window { hostWindow = window }
+        })
+        .overlay {
+            if session.state == .waiting { emptyScreen }
+        }
+        .overlay(alignment: .topLeading) {
+            if showStatistics { ScreenStatisticsOverlay(session: session) }
+        }
+        // Over the picture, as full screen has no toolbar to say it in.
+        .overlay(alignment: .top) {
+            if let note = session.pointerNote { PointerNote(text: note) }
+        }
+        .overlay(alignment: .top) {
+            if hideBar {
+                Color.clear
+                    .frame(height: 16)
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                    .onHover { barHovered = $0 }
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if share.state == .listening, let viewer = share.viewer {
+                ViewerPill(text: String(localized: "\(viewer) is viewing"))
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let dropNotice {
+                PointerNote(text: dropNotice)
+            }
+        }
+    }
+
     var body: some View {
-        ScreenViewRepresentable(session: session, onSizeSettled: sizeSettled, stamp: (follows ? 1 : 0) + (sharp ? 2 : 0))
-            .background(WindowAccessor { window in
-                if hostWindow !== window { hostWindow = window }
-            })
-            .overlay {
-                if session.state == .waiting { emptyScreen }
-            }
-            .overlay(alignment: .topLeading) {
-                if showStatistics { ScreenStatisticsOverlay(session: session) }
-            }
-            // Over the picture, as full screen has no toolbar to say it in.
-            .overlay(alignment: .top) {
-                if let note = session.pointerNote { PointerNote(text: note) }
-            }
-            .overlay(alignment: .top) {
-                if hideBar {
-                    Color.clear
-                        .frame(height: 16)
-                        .frame(maxWidth: .infinity)
-                        .contentShape(Rectangle())
-                        .onHover { barHovered = $0 }
-                }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if share.state == .listening, let viewer = share.viewer {
-                    ViewerPill(text: String(localized: "\(viewer) is viewing"))
-                }
-            }
+        screenSurface
             .frame(minWidth: 320, minHeight: 180)
             // A window opened while the machine starts settles before its graphics process can
             // take a size, so the size is given again once the first picture comes.
@@ -243,6 +264,32 @@ private struct ScreenContent: View {
             let problem = Core.setWantedScreen(machine: id, wanted)
             if let problem { log.error("The screen size was not taken: \(problem, privacy: .public)") }
             await MainActor.run { sizeNotTaken = problem != nil }
+        }
+    }
+
+    private func handleDropFiles(_ urls: [URL]) {
+        let paths = urls.map { $0.path(percentEncoded: false) }
+        guard !paths.isEmpty else { return }
+        let id = machine.agentID
+        showDropNotice("Sending files to guest Desktop…")
+        Task {
+            let result = await Task.detached { Core.guestDropFiles(machine: id, paths: paths) }.value
+            switch result {
+            case .success(let report):
+                showDropNotice(Phase4Text.dropSummary(sent: report.sent, bytes: report.bytes))
+            case .failure(let error):
+                showDropNotice(error.message)
+            }
+        }
+    }
+
+    private func showDropNotice(_ text: String) {
+        dropNoticeSeq += 1
+        let seq = dropNoticeSeq
+        dropNotice = text
+        Task {
+            try? await Task.sleep(for: .seconds(4))
+            if dropNoticeSeq == seq { dropNotice = nil }
         }
     }
 }

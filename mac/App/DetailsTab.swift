@@ -29,6 +29,7 @@ struct DetailsTab: View {
                     startingSection
                     copiesAndBackupSection
                 }
+                GuestToolsSection(machine: machine)
                 trouble
                 Section {
                     LabeledContent {
