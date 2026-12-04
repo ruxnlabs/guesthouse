@@ -45,6 +45,7 @@ fn install_system(name: &str) -> (PathBuf, FakeGuest, serde_json::Value) {
             firmware_dirs: vec![qemu],
             desktop: Default::default(),
             remote_access: Default::default(),
+            lean: false,
         },
         transport: &mut network,
         control: &mut control,

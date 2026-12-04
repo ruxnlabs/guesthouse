@@ -28,10 +28,16 @@ fn launch() -> Launch {
         input_socket: "/s/Run/w/input.sock".into(),
         remote_socket: "/s/Run/w/remote.sock".into(),
         clipboard_socket: "/s/Run/w/clip.sock".into(),
+        guest_agent_socket: "/s/Run/w/agent.sock".into(),
         graphics: crate::launch::Graphics::Qemu,
         host_socket: "/s/Run/w/host.sock".into(),
         host_control: "/s/Run/w/control.sock".into(),
         shared_folder: None,
+        extra_disks: vec![],
+        network: Default::default(),
+        tpm_state: None,
+        tpm_socket: None,
+        secure_boot: false,
     }
 }
 
@@ -110,6 +116,7 @@ fn machines_with(names: &[&str]) -> (Scratch, PathBuf) {
             firmware_code: source("code"),
             firmware_vars: source("vars"),
             option_rom: None,
+            disk_folder: None,
             host_memory_mb: 16384,
             host_cores: 8,
         };

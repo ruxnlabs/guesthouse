@@ -37,6 +37,14 @@ guesthouse-clipboard-core.workspace = true
 guesthouse-basics.workspace = true
 # WebDAV shared folder server and constants, shared with the Linux host.
 guesthouse-share-core.workspace = true
+# Portable `.guesthouse` machine export/import format.
+guesthouse-carry-core.workspace = true
+# Shared settings validation (MAC addresses, interface names).
+guesthouse-settings-core.workspace = true
+# Shared idle judging, Lean Windows definitions, and Windows exclusion rules.
+guesthouse-idle-core.workspace = true
+guesthouse-recipes-core.workspace = true
+guesthouse-guest-names-core.workspace = true
 # A machine's snapshots: their names, how many, and the index of each one's folder of clones.
 guesthouse-snapshot-core.workspace = true
 # Whether a newer Guesthouse is out, for every host.
@@ -51,3 +59,8 @@ path = "src/bin/guesthouse_report.rs"
 [[bin]]
 name = "guesthouse-share"
 path = "src/bin/guesthouse_share.rs"
+
+# The headless command-line tool for managing machines on macOS.
+[[bin]]
+name = "guesthouse-vm"
+path = "src/bin/guesthouse_vm.rs"

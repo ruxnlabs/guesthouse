@@ -62,6 +62,7 @@ impl World {
             firmware_dirs: vec![self.root.join("firmware")],
             desktop: Default::default(),
             remote_access: Default::default(),
+            lean: false,
         }
     }
 
@@ -190,6 +191,8 @@ fn windows_is_installed_from_a_chosen_file_with_our_answers_and_the_driver_on_a_
     wanted.push(windows::CLIPBOARD_INSTALL_FILE);
     wanted.push(crate::driver_update::carrier::VIRTIO_SERIAL.file);
     wanted.push(crate::driver_update::carrier::CLIPBOARD_HELPER.file);
+    wanted.push(crate::guest_channel::scripts::WIN_AGENT_FILE);
+    wanted.push(crate::guest_channel::scripts::WIN_INSTALL_FILE);
     wanted.sort();
     assert_eq!(files, wanted);
     for name in [
@@ -200,6 +203,8 @@ fn windows_is_installed_from_a_chosen_file_with_our_answers_and_the_driver_on_a_
         windows::CLIPBOARD_INSTALL_FILE,
         crate::driver_update::carrier::VIRTIO_SERIAL.file,
         crate::driver_update::carrier::CLIPBOARD_HELPER.file,
+        crate::guest_channel::scripts::WIN_AGENT_FILE,
+        crate::guest_channel::scripts::WIN_INSTALL_FILE,
     ] {
         assert!(!world.machines.join("m").join(name).exists(), "{name} only on the stick");
     }
@@ -437,6 +442,8 @@ fn without_a_lab_folder_windows_fetches_the_published_package_and_puts_it_on_the
     wanted.push(windows::CLIPBOARD_INSTALL_FILE);
     wanted.push(crate::driver_update::carrier::VIRTIO_SERIAL.file);
     wanted.push(crate::driver_update::carrier::CLIPBOARD_HELPER.file);
+    wanted.push(crate::guest_channel::scripts::WIN_AGENT_FILE);
+    wanted.push(crate::guest_channel::scripts::WIN_INSTALL_FILE);
     wanted.sort();
     assert_eq!(files, wanted);
     for name in [
@@ -447,6 +454,8 @@ fn without_a_lab_folder_windows_fetches_the_published_package_and_puts_it_on_the
         windows::CLIPBOARD_INSTALL_FILE,
         crate::driver_update::carrier::VIRTIO_SERIAL.file,
         crate::driver_update::carrier::CLIPBOARD_HELPER.file,
+        crate::guest_channel::scripts::WIN_AGENT_FILE,
+        crate::guest_channel::scripts::WIN_INSTALL_FILE,
     ] {
         assert!(!world.machines.join("m").join(name).exists(), "{name} only on the stick");
     }

@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! `guesthouse-vm`: headless CLI for managing Guesthouse machines on macOS.
+
+pub mod args;
+mod ops;
+mod settings;
+
+use crate::launch;
+use crate::store::{self, Machine};
+use crate::{telemetry, updates};
+use args::{Command, parse};
+use std::fmt;
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
+
+const DEFAULT_LOG_LINES: usize = 40;
+
+pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
+
+  list                       list machines and current run states
+  status MACHINE             detailed state of one machine
+  start MACHINE [--no-wait]  start a machine via the agent or detached
+  stop MACHINE               ask guest to shut down and wait
+  off MACHINE                power off (QMP quit + SIGTERM fallback)
+  log MACHINE [--lines N]    print QEMU log tail
+  command MACHINE            print the QEMU command line
+  new NAME --disk-image IMG --code CODE --vars VARS [--cores N] [--ram GIB]
+                             [--disk-folder PATH] [--kind windows|linux]
+  remove MACHINE --yes       delete a stopped machine folder
+  duplicate MACHINE [--name NAME] [--throwaway [--delete-when-stopped]]
+  export MACHINE FILE        export a stopped machine to .guesthouse archive
+  import FILE [--name NAME]  import a .guesthouse archive
+
+  snapshots MACHINE          list snapshots
+  take-snapshot MACHINE NAME take a new snapshot
+  go-back MACHINE [SNAP] --yes
+                             restore a snapshot (default: latest auto-snapshot)
+  delete-snapshot MACHINE SNAP --yes
+
+  show MACHINE               show saved settings
+  set MACHINE KEY VALUE      cores, ram, network, bridge, mac, sound, start-with-pc,
+                             auto-snapshot, throwaway, share, share-read-only, tpm,
+                             secure-boot, remote-desktop, ssh
+  forward MACHINE add|remove tcp|udp HOST GUEST
+  disk MACHINE list|add GIB [--folder PATH]|attach PATH|grow GIB|remove N [--delete]
+
+  idle MACHINE               check guest CPU and session activity
+  lean MACHINE               apply Lean Windows debloat to a running guest
+  scan-all MACHINE           clear Defender folder exclusions
+  usb list [MACHINE]         list host USB devices and attachment state
+  usb attach|detach MACHINE ID
+  telemetry                  show host memory, GPU share, and per-VM metrics
+  check-update [--nightly]   check for newer Guesthouse releases
+
+MACHINE may be a machine ID or name (case-insensitive).";
+
+/// CLI error distinguishing argument syntax problems from operational failures.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Problem {
+    Usage(String),
+    Failed(String),
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Problem::Usage(msg) => writeln!(f, "{msg}\n\n{USAGE}"),
+            Problem::Failed(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl From<io::Error> for Problem {
+    fn from(error: io::Error) -> Self {
+        Problem::Failed(error.to_string())
+    }
+}
+
+/// Executes a `guesthouse-vm` invocation against `machines`, writing output to `out`.
+pub fn run(machines: &Path, argv: &[String], out: &mut dyn Write) -> Result<(), Problem> {
+    match parse(argv)? {
+        Command::Help => writeln!(out, "{USAGE}")?,
+        Command::List => list_machines(machines, out)?,
+        Command::Status(name) => show_status(machines, &find_machine(machines, &name)?, out)?,
+        Command::Start { machine, wait } => {
+            ops::start(machines, &find_machine(machines, &machine)?, wait, out)?
+        }
+        Command::Stop(name) => ops::stop(machines, &find_machine(machines, &name)?, false, out)?,
+        Command::Off(name) => ops::stop(machines, &find_machine(machines, &name)?, true, out)?,
+        Command::Log { machine, lines } => {
+            show_log(machines, &find_machine(machines, &machine)?, lines, out)?
+        }
+        Command::ShowCommand(name) => show_command(&find_machine(machines, &name)?, out)?,
+        Command::New { name, options } => settings::new_machine(machines, &name, &options, out)?,
+        Command::Remove { machine, yes } => {
+            ops::remove(machines, &find_machine(machines, &machine)?, yes, out)?
+        }
+        Command::Duplicate { machine, name, throwaway, delete_when_stopped } => {
+            let m = find_machine(machines, &machine)?;
+            ops::duplicate_machine(machines, &m, name.as_deref(), throwaway, delete_when_stopped, out)?;
+        }
+        Command::Export { machine, file } => {
+            ops::export_machine(machines, &find_machine(machines, &machine)?, &file, out)?;
+        }
+        Command::Import { file, name } => ops::import_machine(machines, &file, name.as_deref(), out)?,
+        Command::Snapshots(name) => ops::list_snapshots(machines, &find_machine(machines, &name)?, out)?,
+        Command::TakeSnapshot { machine, name } => {
+            ops::take_snapshot(machines, &find_machine(machines, &machine)?, &name, out)?;
+        }
+        Command::GoBack { machine, snapshot, yes } => {
+            ops::go_back(machines, &find_machine(machines, &machine)?, snapshot.as_deref(), yes, out)?;
+        }
+        Command::DeleteSnapshot { machine, snapshot, yes } => {
+            ops::delete_snapshot(machines, &find_machine(machines, &machine)?, &snapshot, yes, out)?;
+        }
+        Command::Show(name) => settings::show(&find_machine(machines, &name)?, out)?,
+        Command::Set { machine, key, value } => {
+            settings::set(machines, &find_machine(machines, &machine)?, &key, &value, out)?;
+        }
+        Command::Forward { machine, action } => {
+            settings::forward(machines, &find_machine(machines, &machine)?, &action, out)?;
+        }
+        Command::Disk { machine, action } => {
+            settings::disk(machines, &find_machine(machines, &machine)?, &action, out)?;
+        }
+        Command::Idle { machine, minutes } => {
+            ops::idle_check(machines, &find_machine(machines, &machine)?, minutes, out)?;
+        }
+        Command::Lean(name) => ops::lean_apply(machines, &find_machine(machines, &name)?, out)?,
+        Command::ScanAll(name) => ops::scan_all(machines, &find_machine(machines, &name)?, out)?,
+        Command::Usb(action) => ops::usb_cmd(machines, &action, out)?,
+        Command::Telemetry => telemetry_cmd(machines, out)?,
+        Command::CheckUpdate { nightly } => check_update(nightly, out)?,
+    }
+    Ok(())
+}
+
+/// Finds a machine by exact ID or case-insensitive name.
+pub(crate) fn find_machine(machines: &Path, name_or_id: &str) -> Result<Machine, Problem> {
+    let listing = store::list(machines).map_err(|e| Problem::Failed(e.to_string()))?;
+    if let Some(pos) = listing.machines.iter().position(|m| m.id == name_or_id) {
+        return Ok(listing.machines.into_iter().nth(pos).expect("position valid"));
+    }
+    let matches: Vec<usize> = listing
+        .machines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| m.name.eq_ignore_ascii_case(name_or_id).then_some(i))
+        .collect();
+    match matches.len() {
+        1 => Ok(listing.machines.into_iter().nth(matches[0]).expect("index valid")),
+        0 => Err(Problem::Failed(format!("No machine named `{name_or_id}`."))),
+        _ => Err(Problem::Failed(format!("Multiple machines match `{name_or_id}`; pass the machine ID."))),
+    }
+}
+
+fn list_machines(machines: &Path, out: &mut dyn Write) -> Result<(), Problem> {
+    let listing = store::list(machines).map_err(|e| Problem::Failed(e.to_string()))?;
+    if listing.machines.is_empty() {
+        writeln!(out, "No machines yet.")?;
+        return Ok(());
+    }
+    for m in &listing.machines {
+        let state = ops::status_state_label(machines, m);
+        writeln!(out, "{:<24} {:<16} {:<10} {}", m.name, m.id, m.kind, state.state)?;
+    }
+    for skipped in &listing.skipped {
+        writeln!(out, "Skipped {}: {}", skipped.folder, skipped.reason)?;
+    }
+    Ok(())
+}
+
+fn show_status(machines: &Path, machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
+    let st = ops::status_state_label(machines, machine);
+    writeln!(out, "Name:     {}", machine.name)?;
+    writeln!(out, "ID:       {}", machine.id)?;
+    writeln!(out, "Kind:     {}", machine.kind)?;
+    writeln!(out, "State:    {}", st.state)?;
+    writeln!(out, "Folder:   {}", machine.folder)?;
+    writeln!(out, "Disk:     {}", machine.disk)?;
+    writeln!(out, "Cores:    {}", machine.cores)?;
+    writeln!(out, "RAM:      {} MiB", machine.memory_mb)?;
+    Ok(())
+}
+
+fn show_log(machines: &Path, machine: &Machine, lines: usize, out: &mut dyn Write) -> Result<(), Problem> {
+    let log_path = store::run_folder(machines, &machine.id).join("qemu.log");
+    writeln!(out, "Log: {}", log_path.display())?;
+    let Ok(contents) = fs::read_to_string(&log_path) else {
+        writeln!(out, "(no log written yet)")?;
+        return Ok(());
+    };
+    let collected: Vec<&str> = contents.lines().collect();
+    let keep = if lines == 0 { DEFAULT_LOG_LINES } else { lines };
+    let start = collected.len().saturating_sub(keep);
+    for line in &collected[start..] {
+        writeln!(out, "{line}")?;
+    }
+    Ok(())
+}
+
+fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || "/._-=:,@+".contains(c)) {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\"'\"'"))
+    }
+}
+
+fn find_share_program() -> Option<std::path::PathBuf> {
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    for candidate in [
+        exe_dir.map(|d| d.join(guesthouse_share_core::SHARE_PROGRAM)),
+        Some(
+            std::path::PathBuf::from("/Applications/Guesthouse.app/Contents/MacOS")
+                .join(guesthouse_share_core::SHARE_PROGRAM),
+        ),
+        Some(
+            std::path::PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers")
+                .join(guesthouse_share_core::SHARE_PROGRAM),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let bundled = std::path::PathBuf::from("/Applications/Guesthouse.app/Contents/MacOS")
+        .join(guesthouse_share_core::SHARE_PROGRAM);
+    let places = crate::tools::Places::on_this_mac(crate::tools::Tool::Share, None, Some(bundled), false);
+    crate::tools::locate(crate::tools::Tool::Share, &places).ok().map(|f| f.path)
+}
+
+fn populate_share_for_command(machine: &Machine, launch: &mut launch::Launch) {
+    if launch.shared_folder.is_some() {
+        return;
+    }
+    let Some(folder) = machine.shared_folder.as_deref().filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let way = match launch.kind.as_str() {
+        launch::LINUX => launch::ShareWay::Virtio9p { mount_tag: launch::SHARE_MOUNT_TAG.to_owned() },
+        launch::WINDOWS => {
+            let Some(program) = find_share_program() else { return };
+            let Ok(key) = crate::share::share_key(Path::new(&machine.folder)) else { return };
+            launch::ShareWay::WebDav { program, key }
+        }
+        _ => return,
+    };
+    launch.shared_folder = Some(launch::SharedFolder {
+        path: std::path::PathBuf::from(folder),
+        read_only: machine.shared_folder_read_only,
+        way,
+    });
+}
+
+fn show_command(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
+    let mut launch = machine
+        .launch
+        .clone()
+        .ok_or_else(|| Problem::Failed(format!("{} has no launch configuration.", machine.name)))?;
+    populate_share_for_command(machine, &mut launch);
+    let quoted: Vec<String> = launch::qemu_args(&launch).into_iter().map(|a| shell_quote(&a)).collect();
+    writeln!(out, "qemu-system-aarch64 \\")?;
+    for (idx, arg) in quoted.iter().enumerate() {
+        let suffix = if idx + 1 == quoted.len() { "" } else { " \\" };
+        writeln!(out, "  {arg}{suffix}")?;
+    }
+    Ok(())
+}
+
+fn telemetry_cmd(machines: &Path, out: &mut dyn Write) -> Result<(), Problem> {
+    let snap = telemetry::collect(machines).map_err(Problem::Failed)?;
+    let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+    writeln!(
+        out,
+        "Host: {} CPUs, {:.1} / {:.1} GiB available",
+        snap.host_cpu_count,
+        gib(snap.host_available_memory_bytes),
+        gib(snap.host_total_memory_bytes)
+    )?;
+    writeln!(
+        out,
+        "VMs:  {} MiB allocated, {:.1} GiB resident",
+        snap.total_guest_allocated_mb,
+        gib(snap.total_guest_resident_bytes)
+    )?;
+    for m in &snap.machines {
+        let rss = m.resident_memory_bytes.map(|b| format!("{:.2} GiB RSS", gib(b))).unwrap_or_default();
+        let state = if m.running { "running" } else { "off" };
+        writeln!(out, "  {:<24} {:<8} {} MiB  {rss}", m.name, state, m.allocated_memory_mb)?;
+    }
+    Ok(())
+}
+
+fn check_update(nightly: bool, out: &mut dyn Write) -> Result<(), Problem> {
+    let json = updates::check(env!("CARGO_PKG_VERSION"), nightly);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&json).map_err(|e| Problem::Failed(e.to_string()))?;
+    match parsed["state"].as_str() {
+        Some("newer") => writeln!(
+            out,
+            "Update available: {} ({})",
+            parsed["version"].as_str().unwrap_or(""),
+            parsed["where"].as_str().unwrap_or(updates::WEBSITE)
+        )?,
+        Some("latest") => writeln!(out, "Guesthouse {} is up to date.", env!("CARGO_PKG_VERSION"))?,
+        _ => writeln!(out, "Could not determine whether a newer version is available.")?,
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch() -> Scratch {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "gh-cli-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_owned()).collect()
+    }
+
+    fn run_str(machines: &Path, words: &[&str]) -> Result<String, Problem> {
+        let mut buf = Vec::new();
+        run(machines, &argv(words), &mut buf)?;
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    #[test]
+    fn cli_end_to_end_new_settings_forward_disk_snapshots_duplicate_remove() {
+        let dir = scratch();
+        let machines = dir.0.join("Machines");
+        let assets = dir.0.join("Assets");
+        fs::create_dir_all(&assets).unwrap();
+        let disk = assets.join("disk.img");
+        let code = assets.join("code.fd");
+        let vars = assets.join("vars.fd");
+        fs::write(&disk, vec![0u8; 64 * 1024]).unwrap();
+        fs::write(&code, b"code").unwrap();
+        fs::write(&vars, b"vars").unwrap();
+
+        assert!(run_str(&machines, &["list"]).unwrap().contains("No machines yet."));
+        assert!(run_str(&machines, &["help"]).unwrap().contains("usage: guesthouse-vm"));
+
+        let created = run_str(
+            &machines,
+            &[
+                "new",
+                "TestBox",
+                "--disk-image",
+                disk.to_str().unwrap(),
+                "--code",
+                code.to_str().unwrap(),
+                "--vars",
+                vars.to_str().unwrap(),
+                "--cores",
+                "2",
+                "--ram",
+                "4",
+                "--kind",
+                "linux",
+            ],
+        )
+        .unwrap();
+        assert!(created.contains("Created machine `TestBox`"));
+
+        let listed = run_str(&machines, &["list"]).unwrap();
+        assert!(listed.contains("TestBox") && listed.contains("off"));
+
+        run_str(&machines, &["set", "testbox", "tpm", "on"]).unwrap();
+        run_str(&machines, &["forward", "testbox", "add", "tcp", "2222", "22"]).unwrap();
+        run_str(&machines, &["disk", "testbox", "add", "1"]).unwrap();
+
+        let shown = run_str(&machines, &["show", "testbox"]).unwrap();
+        assert!(shown.contains("vTPM 2.0:        on"));
+        assert!(shown.contains("tcp 127.0.0.1:2222 -> 22"));
+        assert!(shown.contains("Extra disks:     1"));
+
+        let cmd_out = run_str(&machines, &["command", "testbox"]).unwrap();
+        assert!(cmd_out.contains("qemu-system-aarch64") && cmd_out.contains("tpmdev"));
+
+        run_str(&machines, &["take-snapshot", "testbox", "clean"]).unwrap();
+        let snaps = run_str(&machines, &["snapshots", "testbox"]).unwrap();
+        assert!(snaps.contains("clean"));
+
+        run_str(&machines, &["duplicate", "testbox", "--name", "TestCopy"]).unwrap();
+        assert!(run_str(&machines, &["status", "TestCopy"]).unwrap().contains("TestCopy"));
+
+        assert!(run_str(&machines, &["remove", "TestCopy"]).is_err());
+        run_str(&machines, &["remove", "TestCopy", "--yes"]).unwrap();
+        assert!(run_str(&machines, &["status", "TestCopy"]).is_err());
+
+        run_str(&machines, &["forward", "testbox", "remove", "tcp", "2222", "22"]).unwrap();
+        run_str(&machines, &["set", "testbox", "bridge", "en0"]).unwrap();
+        run_str(&machines, &["set", "testbox", "network", "bridged"]).unwrap();
+        let bridged_show = run_str(&machines, &["show", "testbox"]).unwrap();
+        assert!(bridged_show.contains("Network mode:    bridged"));
+        assert!(bridged_show.contains("Bridge iface:    en0"));
+
+        let shared = scratch();
+        run_str(&machines, &["set", "testbox", "network", "nat"]).unwrap();
+        run_str(&machines, &["set", "testbox", "share", shared.0.to_str().unwrap()]).unwrap();
+        let share_cmd = run_str(&machines, &["command", "testbox"]).unwrap();
+        assert!(share_cmd.contains("virtio-9p-pci"), "{share_cmd}");
+    }
+}

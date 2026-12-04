@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Drag-and-drop file transfer over the virtio-serial guest agent (`run_dir/agent.sock`).
+
+use crate::guest_channel::{self, RPC_TIMEOUT};
+use serde::Serialize;
+use serde_json::json;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+pub const MAX_FILES: usize = 100;
+pub const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+pub const CHUNK_RAW_BYTES: usize = 48 * 1024;
+const DROP_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TransferReport {
+    pub sent: Vec<String>,
+    pub bytes: u64,
+}
+
+#[derive(Debug)]
+struct Entry {
+    source: PathBuf,
+    guest_name: String,
+    bytes: u64,
+}
+
+static NEXT_TRANSFER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Validates a leaf filename for safe placement on a guest Desktop (Windows or Linux).
+pub fn safe_guest_filename(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err("Dropped file has an empty or invalid name.".to_owned());
+    }
+    if trimmed.len() > 200 {
+        return Err(format!("Filename is too long for the guest Desktop: {trimmed}"));
+    }
+    if trimmed.ends_with(['.', ' ']) {
+        return Err(format!("Invalid filename for guest Desktop: {trimmed}"));
+    }
+    for ch in trimmed.chars() {
+        if ch.is_control() || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            return Err(format!("Filename contains unsupported character '{ch}': {trimmed}"));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn dedup_guest_name(base: &str, used_lower: &mut HashSet<String>) -> String {
+    if used_lower.insert(base.to_ascii_lowercase()) {
+        return base.to_owned();
+    }
+    let (stem, ext) = match base.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (base, None),
+    };
+    for idx in 2.. {
+        let candidate = match ext {
+            Some(e) => format!("{stem} ({idx}).{e}"),
+            None => format!("{stem} ({idx})"),
+        };
+        if used_lower.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn walk_path(
+    path: &Path,
+    used_names: &mut HashSet<String>,
+    total_bytes: &mut u64,
+    out: &mut Vec<Entry>,
+) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("Cannot inspect {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("Symlinks cannot be transferred for safety: {}", path.display()));
+    }
+    if meta.is_dir() {
+        let mut children: Vec<PathBuf> = fs::read_dir(path)
+            .map_err(|e| format!("Cannot open folder {}: {e}", path.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Cannot read folder {}: {e}", path.display()))?
+            .into_iter()
+            .map(|e| e.path())
+            .collect();
+        children.sort();
+        for child in children {
+            walk_path(&child, used_names, total_bytes, out)?;
+        }
+        return Ok(());
+    }
+    if !meta.is_file() {
+        return Err(format!("Only regular files or folders can be dropped: {}", path.display()));
+    }
+    if out.len() >= MAX_FILES {
+        return Err(format!("Too many files dropped at once (limit is {MAX_FILES})."));
+    }
+    let size = meta.len();
+    *total_bytes = total_bytes.checked_add(size).ok_or_else(|| "Total dropped size overflows.".to_owned())?;
+    if *total_bytes > MAX_TOTAL_BYTES {
+        return Err(format!(
+            "Dropped files exceed the {} MiB per-drop limit.",
+            MAX_TOTAL_BYTES / (1024 * 1024)
+        ));
+    }
+    let raw_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("Unsupported filename encoding: {}", path.display()))?;
+    let safe = safe_guest_filename(raw_name)?;
+    let guest_name = dedup_guest_name(&safe, used_names);
+    out.push(Entry { source: path.to_path_buf(), guest_name, bytes: size });
+    Ok(())
+}
+
+fn collect_entries(paths: &[PathBuf]) -> Result<Vec<Entry>, String> {
+    if paths.is_empty() {
+        return Err("No files were dropped.".to_owned());
+    }
+    let mut out = Vec::new();
+    let mut used_names = HashSet::new();
+    let mut total_bytes = 0u64;
+    for path in paths {
+        walk_path(path, &mut used_names, &mut total_bytes, &mut out)?;
+    }
+    if out.is_empty() {
+        return Err("The dropped folder contains no files to send.".to_owned());
+    }
+    Ok(out)
+}
+
+/// Sends `paths` onto the guest's Desktop over `socket`.
+pub fn send_files(socket: &Path, paths: &[PathBuf]) -> Result<TransferReport, String> {
+    let entries = collect_entries(paths)?;
+    let mut sent = Vec::with_capacity(entries.len());
+    let mut total_sent = 0u64;
+    let mut buf = vec![0u8; CHUNK_RAW_BYTES];
+
+    for entry in entries {
+        let tid = format!("drop-{}", NEXT_TRANSFER_ID.fetch_add(1, Ordering::Relaxed));
+        guest_channel::call(
+            socket,
+            &json!({ "op": "drop_begin", "id": tid, "name": entry.guest_name }),
+            RPC_TIMEOUT,
+        )?;
+        let mut file =
+            File::open(&entry.source).map_err(|e| format!("Cannot read {}: {e}", entry.source.display()))?;
+        loop {
+            let n =
+                file.read(&mut buf).map_err(|e| format!("Failed reading {}: {e}", entry.source.display()))?;
+            if n == 0 {
+                break;
+            }
+            guest_channel::call(
+                socket,
+                &json!({ "op": "drop_chunk", "id": tid, "data": encode_base64(&buf[..n]) }),
+                DROP_TIMEOUT,
+            )?;
+        }
+        guest_channel::call(socket, &json!({ "op": "drop_end", "id": tid }), DROP_TIMEOUT)?;
+        sent.push(entry.guest_name);
+        total_sent += entry.bytes;
+    }
+
+    Ok(TransferReport { sent, bytes: total_sent })
+}
+
+pub(crate) fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch() -> Scratch {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "gh-gfiles-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    fn decode_base64(s: &str) -> Vec<u8> {
+        let val = |c: u8| match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 0,
+        };
+        let bytes = s.as_bytes();
+        let mut out = Vec::new();
+        for chunk in bytes.as_chunks::<4>().0 {
+            let triple = ((val(chunk[0]) as u32) << 18)
+                | ((val(chunk[1]) as u32) << 12)
+                | ((val(chunk[2]) as u32) << 6)
+                | (val(chunk[3]) as u32);
+            out.push((triple >> 16) as u8);
+            if chunk[2] != b'=' {
+                out.push((triple >> 8) as u8);
+            }
+            if chunk[3] != b'=' {
+                out.push(triple as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn filename_validation_and_base64_round_trip() {
+        assert_eq!(safe_guest_filename("notes.txt").unwrap(), "notes.txt");
+        assert!(safe_guest_filename("").is_err());
+        assert!(safe_guest_filename("..").is_err());
+        assert!(safe_guest_filename("bad:name.txt").is_err());
+        assert!(safe_guest_filename("trailing.").is_err());
+        let sample = b"Hello Guesthouse guest transfer!";
+        assert_eq!(decode_base64(&encode_base64(sample)), sample);
+    }
+
+    #[test]
+    fn sends_multi_chunk_files_and_dedups_folder_collisions_without_following_symlinks() {
+        let dir = scratch();
+        let sock = dir.0.join("agent.sock");
+        let a_dir = dir.0.join("a");
+        let b_dir = dir.0.join("b");
+        fs::create_dir_all(&a_dir).unwrap();
+        fs::create_dir_all(&b_dir).unwrap();
+        let payload = vec![b'X'; CHUNK_RAW_BYTES + 513];
+        fs::write(a_dir.join("note.txt"), &payload).unwrap();
+        fs::write(b_dir.join("note.txt"), b"second copy").unwrap();
+
+        let sym = dir.0.join("link.txt");
+        symlink(a_dir.join("note.txt"), &sym).unwrap();
+        assert!(send_files(&sock, &[sym]).unwrap_err().contains("Symlinks"));
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let received = thread::spawn(move || {
+            let mut active: HashMap<String, (String, Vec<u8>)> = HashMap::new();
+            let mut finished: Vec<(String, Vec<u8>)> = Vec::new();
+            for stream in listener.incoming().flatten() {
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                match req["op"].as_str().unwrap() {
+                    "drop_begin" => {
+                        active.insert(
+                            req["id"].as_str().unwrap().to_owned(),
+                            (req["name"].as_str().unwrap().to_owned(), Vec::new()),
+                        );
+                    }
+                    "drop_chunk" => {
+                        let data = decode_base64(req["data"].as_str().unwrap());
+                        active.get_mut(req["id"].as_str().unwrap()).unwrap().1.extend(data);
+                    }
+                    "drop_end" => {
+                        let done = active.remove(req["id"].as_str().unwrap()).unwrap();
+                        finished.push(done);
+                    }
+                    _ => {}
+                }
+                let mut writer = stream;
+                writeln!(writer, r#"{{"ok":true}}"#).unwrap();
+                if finished.len() == 2 {
+                    break;
+                }
+            }
+            finished
+        });
+
+        let report = send_files(&sock, &[a_dir, b_dir]).unwrap();
+        assert_eq!(report.sent, vec!["note.txt", "note (2).txt"]);
+        assert_eq!(report.bytes as usize, payload.len() + b"second copy".len());
+        let done = received.join().unwrap();
+        assert_eq!(done[0].0, "note.txt");
+        assert_eq!(done[0].1, payload);
+        assert_eq!(done[1].0, "note (2).txt");
+        assert_eq!(done[1].1, b"second copy");
+    }
+}

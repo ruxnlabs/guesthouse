@@ -1264,9 +1264,14 @@ dependencies = [
  "guesthouse-account-core",
  "guesthouse-answers-core",
  "guesthouse-basics",
+ "guesthouse-carry-core",
  "guesthouse-clipboard-core",
+ "guesthouse-guest-names-core",
+ "guesthouse-idle-core",
+ "guesthouse-recipes-core",
  "guesthouse-remote-view-core",
  "guesthouse-report-core",
+ "guesthouse-settings-core",
  "guesthouse-share-core",
  "guesthouse-snapshot-core",
  "guesthouse-state-core",
@@ -1475,7 +1480,7 @@ version = "0.15.0"
 
 [[package]]
 name = "guesthouse-share-core"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "guesthouse-basics",
  "jiff",

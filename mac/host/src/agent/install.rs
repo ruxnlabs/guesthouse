@@ -10,7 +10,7 @@
 use super::{Agent, lock};
 use crate::install::fake::{FakeGuest, FakeNetwork};
 use crate::install::fetch::CurlTransport;
-use crate::install::machine::{create_machine, default_sizes};
+use crate::install::machine::default_sizes;
 use crate::install::password;
 use crate::install::plan::{Guest, Plan};
 use crate::install::remote_access::RemoteAccess;
@@ -45,6 +45,10 @@ pub(super) struct Tools {
     pub desktop: Option<String>,
     /// Optional Remote Desktop / SSH services to enable at install.
     pub remote_access: RemoteAccess,
+    /// Optional custom directory where the main disk image should be stored.
+    pub disk_folder: Option<PathBuf>,
+    /// Whether to install Lean Windows.
+    pub lean: bool,
 }
 
 /// What Customise changed; each left out is the guest's default.
@@ -258,6 +262,7 @@ pub(super) fn prepare_install_info(
     info.desktop = tools.desktop.clone();
     info.remote_desktop = guest == Guest::Windows && tools.remote_access.remote_desktop;
     info.ssh = tools.remote_access.ssh;
+    info.lean = guest == Guest::Windows && tools.lean;
     info
 }
 
@@ -277,12 +282,13 @@ impl Agent {
         let sizes = tools.sizes;
         let (cores, memory_mb, default_disk) =
             default_sizes(guest, std::thread::available_parallelism().map_or(4, |n| n.get() as u32));
-        let id = create_machine(
+        let id = crate::install::machine::create_machine_in(
             machines,
             name,
             guest,
             sizes.cores.unwrap_or(cores),
             sizes.memory_mb.unwrap_or(memory_mb),
+            tools.disk_folder.as_deref(),
         )?;
         let source = file.map_or(Source::Download, |path| Source::File { path });
         let info = prepare_install_info(
@@ -444,6 +450,7 @@ impl Agent {
                 remote_desktop: info.remote_desktop || tools.remote_access.remote_desktop,
                 ssh: info.ssh || tools.remote_access.ssh,
             },
+            lean: info.lean || tools.lean,
         };
         let real_clock = Arc::new(RealClock::default());
         let clock = {

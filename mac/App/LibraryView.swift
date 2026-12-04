@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The library window: machines in a sidebar, the chosen one on the right.
 struct LibraryView: View {
@@ -8,6 +9,7 @@ struct LibraryView: View {
 
     @Environment(Library.self) private var library
     @Environment(\.openWindow) private var openWindow
+    @State private var importing = false
 
     var body: some View {
         @Bindable var library = library
@@ -64,9 +66,14 @@ struct LibraryView: View {
                 Button("Install Linux…") { library.installing = .lastLinux }
                 Divider()
                 Button("Use a Disk or Installer…") { library.showingNewMachine = true }
+                Button("Import Machine…", action: importArchive)
+                    .disabled(importing)
             } label: {
-                Label("New Machine", systemImage: "plus")
-                    .frame(maxWidth: .infinity)
+                HStack(spacing: 6) {
+                    if importing { ProgressView().controlSize(.small) }
+                    Label(importing ? "Importing…" : "New Machine", systemImage: "plus")
+                }
+                .frame(maxWidth: .infinity)
             }
             .controlSize(.large)
             .padding(12)
@@ -106,6 +113,30 @@ struct LibraryView: View {
         library.reload()
         if library.selection == nil || !library.machines.contains(where: { $0.id == library.selection }) {
             library.selection = library.machines.first?.id
+        }
+    }
+
+    private func importArchive() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "guesthouse")].compactMap { $0 }
+        panel.message = "Choose a .guesthouse archive to import."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let path = url.path(percentEncoded: false)
+        let firmwareDir = Bundle.main.resourceURL?.appending(path: "qemu").path(percentEncoded: false)
+        importing = true
+        Task {
+            let result = await Task.detached { Core.importMachine(archive: path, name: nil, firmwareDir: firmwareDir) }.value
+            importing = false
+            switch result {
+            case .success(let newID):
+                library.reload()
+                library.selection = library.machines.first(where: { $0.agentID == newID })?.id
+            case .failure(let error):
+                library.requestProblem = error.message
+            }
         }
     }
 }

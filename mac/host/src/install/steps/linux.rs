@@ -67,6 +67,8 @@ impl RealSteps<'_> {
             (ubuntu::DRIVER_RUNNER_FILE, ubuntu::DRIVER_RUNNER.to_string()),
             (ubuntu::SHARE_SERVICE_FILE, ubuntu::SHARE_SERVICE.to_string()),
             (ubuntu::SHARE_RUNNER_FILE, ubuntu::SHARE_RUNNER.to_string()),
+            (ubuntu::AGENT_SERVICE_FILE, crate::guest_channel::scripts::LINUX_SERVICE.to_string()),
+            (ubuntu::AGENT_RUNNER_FILE, crate::guest_channel::scripts::LINUX_AGENT_SCRIPT.to_string()),
         ];
         for (name, text) in files {
             fs::write(answers.join(name), text).map_err(|e| StepError::new(e.to_string()))?;
@@ -107,6 +109,8 @@ impl RealSteps<'_> {
             (ubuntu::DRIVER_RUNNER_FILE, ubuntu::DRIVER_RUNNER.to_string()),
             (ubuntu::SHARE_SERVICE_FILE, ubuntu::SHARE_SERVICE.to_string()),
             (ubuntu::SHARE_RUNNER_FILE, ubuntu::SHARE_RUNNER.to_string()),
+            (ubuntu::AGENT_SERVICE_FILE, crate::guest_channel::scripts::LINUX_SERVICE.to_string()),
+            (ubuntu::AGENT_RUNNER_FILE, crate::guest_channel::scripts::LINUX_AGENT_SCRIPT.to_string()),
         ];
         for (name, text) in files {
             fs::write(answers.join(name), text).map_err(|e| StepError::new(e.to_string()))?;
@@ -123,7 +127,9 @@ impl RealSteps<'_> {
         let image = path_key(folder, DISK_IMAGE_KEY).ok_or_else(|| {
             StepError::coded("bad_installer", format!("{title}'s image is not known. Download it again."))
         })?;
-        let part = folder.join("disk.img.part");
+        let mut part_name = disk.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+        part_name.push(".part");
+        let part = disk.with_file_name(part_name);
         let _ = fs::remove_file(&part);
         let made = match self.setup.guest {
             Guest::Fedora => self.control.convert_disk(&image, &part),

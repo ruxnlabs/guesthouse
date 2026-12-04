@@ -47,7 +47,8 @@ extension Library {
     func startInstall(
         guest: InstallGuest, name: String, file: String?, sizes: InstallSizes?,
         desktop: String? = nil, account: String? = nil, customPassword: String? = nil,
-        remoteDesktop: Bool = false, ssh: Bool = false
+        remoteDesktop: Bool = false, ssh: Bool = false, diskFolder: String? = nil,
+        lean: Bool = false
     ) async -> String? {
         let plan = startPlan(forInstall: ())
         // Made here and kept in the Keychain at once, under a token, because the machine's own id
@@ -60,7 +61,7 @@ extension Library {
         let result = await agent.install(
             name: name, guest: guest.rawValue, file: file, qemu: plan.qemu, pvgHost: plan.pvgHost,
             sizes: sizes, account: account, password: password, desktop: desktop,
-            remoteDesktop: remoteDesktop, ssh: ssh)
+            remoteDesktop: remoteDesktop, ssh: ssh, diskFolder: diskFolder, lean: lean)
         if let error = result.error {
             PasswordKeychain.delete(for: token)
             return error

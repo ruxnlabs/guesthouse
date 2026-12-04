@@ -23,7 +23,7 @@ pub const HOST_RESERVE_MB: u64 = 2048;
 /// Largest raw disk size offered when growing an existing machine's disk, in GB.
 pub const MAX_DISK_GB: u64 = 4096;
 
-const GIB: u64 = 1024 * 1024 * 1024;
+pub(crate) const GIB: u64 = 1024 * 1024 * 1024;
 
 /// Long enough to be told apart in Finder, short enough that sockets under it fit.
 const MAX_ID_CHARS: usize = 16;
@@ -32,10 +32,10 @@ const MAX_NAME_CHARS: usize = 60;
 
 /// The file names inside a machine's folder. Fixed, so two machines never depend on the names
 /// of the files they were made from.
-const DISK_FILE: &str = "disk.img";
-const CODE_FILE: &str = "code.fd";
-const VARS_FILE: &str = "vars.fd";
-const ROM_FILE: &str = "option.rom";
+pub(crate) const DISK_FILE: &str = "disk.img";
+pub(crate) const CODE_FILE: &str = "code.fd";
+pub(crate) const VARS_FILE: &str = "vars.fd";
+pub(crate) const ROM_FILE: &str = "option.rom";
 
 /// The first bytes of a qcow2 image. The machine's command line says the disk is raw, so a
 /// qcow2 would show Windows a disk of garbage.
@@ -52,6 +52,8 @@ pub struct NewMachine {
     pub firmware_vars: PathBuf,
     #[serde(default)]
     pub option_rom: Option<PathBuf>,
+    #[serde(default)]
+    pub disk_folder: Option<PathBuf>,
     /// The Mac's memory and processors, for the limits.
     pub host_memory_mb: u64,
     pub host_cores: u32,
@@ -100,6 +102,9 @@ pub fn problems(machines: &Path, request: &NewMachine) -> Vec<String> {
     if let Some(rom) = &request.option_rom {
         found.extend(file_problem("The option ROM", rom));
     }
+    if let Some(dir) = request.disk_folder.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+        found.extend(crate::extra_disks::disk_folder_problem(machines, dir));
+    }
     if let Err(problem) = pick_id(machines, &request.name) {
         found.push(problem);
     }
@@ -132,7 +137,7 @@ fn file_problem(what: &str, path: &Path) -> Option<String> {
     None
 }
 
-fn is_qcow2(path: &Path) -> bool {
+pub(crate) fn is_qcow2(path: &Path) -> bool {
     let mut start = [0u8; 4];
     fs::File::open(path).and_then(|mut file| file.read_exact(&mut start)).is_ok_and(|()| start == QCOW2_MAGIC)
 }
@@ -190,37 +195,57 @@ pub fn create(machines: &Path, request: &NewMachine) -> Result<String, Vec<Strin
     fs::create_dir_all(machines).map_err(|e| vec![format!("Cannot make {}: {e}", machines.display())])?;
     // `create_dir` fails if the folder appeared since the check, so two sheets never share one.
     fs::create_dir(&folder).map_err(|e| vec![format!("Cannot make {}: {e}", folder.display())])?;
-    if let Err(problem) = fill(&folder, request) {
+    let custom_disk = request
+        .disk_folder
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()).join(format!("{id}.img")));
+    if let Some(ref target) = custom_disk
+        && target.exists()
+    {
         let _ = fs::remove_dir_all(&folder);
+        return Err(vec![format!("A disk image already exists at {}", target.display())]);
+    }
+    if let Err(problem) = fill(&folder, request, custom_disk.as_deref()) {
+        let _ = fs::remove_dir_all(&folder);
+        if let Some(ref target) = custom_disk {
+            let _ = fs::remove_file(target);
+        }
         return Err(vec![problem]);
     }
     Ok(id)
 }
 
-fn fill(folder: &Path, request: &NewMachine) -> Result<(), String> {
+fn fill(folder: &Path, request: &NewMachine, custom_disk: Option<&Path>) -> Result<(), String> {
     let mut files = vec![
-        (&request.disk, DISK_FILE),
-        (&request.firmware_code, CODE_FILE),
-        (&request.firmware_vars, VARS_FILE),
+        (&request.firmware_code, folder.join(CODE_FILE)),
+        (&request.firmware_vars, folder.join(VARS_FILE)),
     ];
+    let disk_dest = custom_disk.map_or_else(|| folder.join(DISK_FILE), Path::to_path_buf);
+    files.insert(0, (&request.disk, disk_dest));
     if let Some(rom) = &request.option_rom {
-        files.push((rom, ROM_FILE));
+        files.push((rom, folder.join(ROM_FILE)));
     }
-    for (from, name) in files {
-        clone_or_copy(from, &folder.join(name))
+    for (from, to) in files {
+        clone_or_copy(from, &to)
             .map_err(|e| format!("Cannot copy {} into the machine's folder: {e}", from.display()))?;
     }
+    let disk_entry = custom_disk.map_or_else(|| DISK_FILE.to_string(), |p| p.display().to_string());
     let mut settings = serde_json::json!({
         "name": request.name.trim(),
         "kind": "windows",
         "cores": request.cores,
         "memory_mb": request.memory_mb,
-        "disk": DISK_FILE,
+        "disk": disk_entry,
         "firmware_code": CODE_FILE,
         "firmware_vars": VARS_FILE,
         // New machines use the protected graphics process, as every machine is meant to.
         "graphics": "guarded",
     });
+    if let Some(dir) = request.disk_folder.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+        let real_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        settings["disk_folder"] = real_dir.display().to_string().into();
+    }
     if request.option_rom.is_some() {
         settings["option_rom"] = ROM_FILE.into();
     }
@@ -229,7 +254,7 @@ fn fill(folder: &Path, request: &NewMachine) -> Result<(), String> {
 
 /// An APFS clone: instant, and no space used until one side changes. A copy where the folder
 /// is on another volume or a file system without clones.
-fn clone_or_copy(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn clone_or_copy(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::ffi::CString;
@@ -247,7 +272,7 @@ fn clone_or_copy(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Writes `machine.json` in one step, so a crash never leaves half of one.
-fn write_settings(folder: &Path, settings: &serde_json::Value) -> io::Result<()> {
+pub(crate) fn write_settings(folder: &Path, settings: &serde_json::Value) -> io::Result<()> {
     write_json(&folder.join(MACHINE_FILE), settings)
 }
 
@@ -326,6 +351,7 @@ pub fn grow_disk(machines: &Path, id: &str, size_gb: u64) -> Result<u64, String>
             "The disk is already {current_gb} GB. A disk can only grow to a larger size, not shrink."
         ));
     }
+    crate::auto_snapshot::before_change(machines, id, "growing disk", crate::auto_snapshot::unix_now());
     fs::OpenOptions::new()
         .write(true)
         .open(disk)

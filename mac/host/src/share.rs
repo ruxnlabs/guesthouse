@@ -98,6 +98,9 @@ pub(crate) fn share_problem_with_home(
     }
     for machine in machines {
         let mut protected = vec![PathBuf::from(&machine.disk)];
+        for extra in &machine.extra_disks {
+            protected.push(PathBuf::from(&extra.path));
+        }
         if let Some(launch) = &machine.launch {
             protected.push(launch.firmware_vars.clone());
             protected.push(launch.firmware_code.clone());
@@ -260,6 +263,7 @@ mod tests {
             frames: None,
             qmp: None,
             clipboard: None,
+            guest_agent: None,
             state: State::Off,
             folder: machine_dir.display().to_string(),
             startable: false,
@@ -274,6 +278,16 @@ mod tests {
             shared_folder: None,
             shared_folder_read_only: false,
             share_address: None,
+            throwaway: false,
+            delete_when_stopped: false,
+            auto_snapshot: false,
+            disk_folder: None,
+            extra_disks: vec![],
+            network: Default::default(),
+            remote_desktop: None,
+            ssh: None,
+            tpm: false,
+            secure_boot: false,
             launch: None,
         }];
 

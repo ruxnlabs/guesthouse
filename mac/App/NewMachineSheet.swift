@@ -44,6 +44,18 @@ struct NewMachineSheet: View {
                     TextField("Name", text: $request.name)
                     FileChooserRow(title: "Disk image", message: String(localized: "Choose the raw disk image (.img) of the machine"), path: $request.disk, detail: diskSize)
                     firmwareRow
+                    LabeledContent("Disk folder") {
+                        HStack {
+                            Text(Phase3Text.displayDiskFolder(request.diskFolder.isEmpty ? nil : request.diskFolder))
+                                .foregroundStyle(request.diskFolder.isEmpty ? .secondary : .primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Button("Choose…", action: chooseDiskFolder)
+                            if !request.diskFolder.isEmpty {
+                                Button("Default") { request.diskFolder = "" }
+                            }
+                        }
+                    }
                 }
                 Section {
                     LabeledContent("Processors") {
@@ -152,6 +164,16 @@ struct NewMachineSheet: View {
         panel.message = String(localized: "Choose the firmware code and variables files (and the option ROM, if there is one) together")
         guard panel.runModal() == .OK else { return }
         useFirmware(FirmwareFiles.sorted(panel.urls.map { $0.path(percentEncoded: false) }))
+    }
+
+    private func chooseDiskFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = String(localized: "Choose where Guesthouse should store the machine's disk image")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        request.diskFolder = url.path(percentEncoded: false)
     }
 
     // MARK: The rest

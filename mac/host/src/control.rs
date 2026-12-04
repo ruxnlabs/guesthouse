@@ -21,6 +21,15 @@ pub fn send_key(socket: &Path, qcode: &str) -> io::Result<()> {
     exchange(socket, Some(keys)).map(|_| ())
 }
 
+/// Runs a QMP `command` with optional JSON `arguments` and returns its `return` value.
+pub fn call(socket: &Path, command: &str, arguments: Option<Value>) -> io::Result<Value> {
+    let req = match arguments {
+        Some(args) => json!({ "execute": command, "arguments": args }),
+        None => json!({ "execute": command }),
+    };
+    Ok(exchange(socket, Some(req))?.unwrap_or(Value::Null))
+}
+
 /// The bytes the machine has written to its drive `hd`, from `query-blockstats`: none when QEMU
 /// does not say.
 pub fn bytes_written(socket: &Path) -> io::Result<Option<u64>> {

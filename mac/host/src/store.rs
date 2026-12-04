@@ -127,6 +127,27 @@ struct Settings {
     /// Whether the guest can only read the shared folder.
     #[serde(default)]
     shared_folder_read_only: bool,
+    /// Whether each start runs on disposable APFS clones without keeping changes.
+    #[serde(default)]
+    throwaway: bool,
+    /// Whether an automatic snapshot is taken before risky changes.
+    #[serde(default)]
+    auto_snapshot: bool,
+    /// Optional custom directory where the main disk image was stored.
+    #[serde(default)]
+    disk_folder: Option<String>,
+    /// Extra virtual NVMe disks attached to this machine.
+    #[serde(default)]
+    extra_disks: Vec<crate::extra_disks::ExtraDisk>,
+    /// Networking mode, port forwards, and optional custom MAC.
+    #[serde(default)]
+    network: crate::network::NetworkSettings,
+    /// Virtual TPM 2.0 (`swtpm`) enabled for this machine.
+    #[serde(default)]
+    tpm: bool,
+    /// Secure Boot firmware enabled for this machine.
+    #[serde(default)]
+    secure_boot: bool,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -144,6 +165,8 @@ pub struct Machine {
     pub qmp: Option<String>,
     /// The socket of a Linux or Windows machine's clipboard port, if the agent starts it.
     pub clipboard: Option<String>,
+    /// The socket of a Linux or Windows machine's guest agent port, if the agent starts it.
+    pub guest_agent: Option<String>,
     /// Where it stands as the store knows it (always off); the agent knows better once it runs.
     pub state: State,
     /// The machine's own folder.
@@ -173,6 +196,26 @@ pub struct Machine {
     pub shared_folder_read_only: bool,
     /// WebDAV URL inside Windows (`http://10.0.2.4/<key>/`) when sharing is set up.
     pub share_address: Option<String>,
+    /// Whether each start runs on disposable clones so disk/NVRAM changes are discarded on stop.
+    pub throwaway: bool,
+    /// Whether this throwaway copy deletes itself once a run finishes and stops.
+    pub delete_when_stopped: bool,
+    /// Whether an automatic snapshot is taken before risky changes.
+    pub auto_snapshot: bool,
+    /// Optional custom directory where the main disk image was stored.
+    pub disk_folder: Option<String>,
+    /// Extra virtual NVMe disks attached to this machine (paths resolved).
+    pub extra_disks: Vec<crate::extra_disks::ExtraDisk>,
+    /// Networking mode, port forwards, and optional custom MAC.
+    pub network: crate::network::NetworkSettings,
+    /// Saved Remote Desktop enabled flag (`remote-access.json`) for Windows guests.
+    pub remote_desktop: Option<bool>,
+    /// Saved SSH enabled flag (`remote-access.json`) for Windows or Linux guests.
+    pub ssh: Option<bool>,
+    /// Virtual TPM 2.0 enabled for this machine.
+    pub tpm: bool,
+    /// Secure Boot firmware enabled for this machine.
+    pub secure_boot: bool,
     #[serde(skip)]
     pub launch: Option<Launch>,
 }
@@ -240,6 +283,18 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
     } else {
         None
     };
+    let delete_when_stopped = folder.join(crate::throwaway::DELETE_WHEN_STOPPED).exists();
+    let disk_folder = settings.disk_folder.filter(|p| !p.trim().is_empty());
+    let extra_disks = settings
+        .extra_disks
+        .into_iter()
+        .map(|d| crate::extra_disks::ExtraDisk {
+            path: resolve(folder, &d.path).display().to_string(),
+            label: d.label,
+            read_only: d.read_only,
+        })
+        .collect();
+    let remote_access = crate::guest_manage::read_remote_access(folder);
     Ok(Machine {
         id,
         name: settings.name,
@@ -253,6 +308,10 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
             .as_ref()
             .filter(|launch| crate::launch::has_clipboard_port(&launch.kind))
             .map(|launch| launch.clipboard_socket.display().to_string()),
+        guest_agent: launch
+            .as_ref()
+            .filter(|launch| crate::launch::has_clipboard_port(&launch.kind))
+            .map(|launch| launch.guest_agent_socket.display().to_string()),
         state: State::Off,
         folder: folder.display().to_string(),
         startable: launch.is_some(),
@@ -267,8 +326,34 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         shared_folder,
         shared_folder_read_only: settings.shared_folder_read_only,
         share_address,
+        throwaway: settings.throwaway,
+        delete_when_stopped,
+        auto_snapshot: settings.auto_snapshot,
+        disk_folder,
+        extra_disks,
+        network: settings.network,
+        remote_desktop: remote_access.remote_desktop,
+        ssh: remote_access.ssh,
+        tpm: settings.tpm,
+        secure_boot: settings.secure_boot,
         launch,
     })
+}
+
+/// Reads machine `id`'s `machine.json`, lets `edit` mutate it, and writes it back atomically.
+pub(crate) fn update_settings_json(
+    machines: &Path,
+    id: &str,
+    edit: impl FnOnce(&mut serde_json::Value) -> Result<(), String>,
+) -> Result<(), String> {
+    let machine = find(machines, id)?;
+    let file = Path::new(&machine.folder).join(MACHINE_FILE);
+    let text = fs::read_to_string(&file).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
+    let mut settings: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
+    edit(&mut settings)?;
+    guesthouse_basics::json_file::write_json(&file, &settings)
+        .map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
 }
 
 /// Updates machine `id`'s shared folder and read-only flag in `machine.json`. On Windows machines,
@@ -435,7 +520,20 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         input_socket: run_dir.join("input.sock"),
         remote_socket: run_dir.join("remote.sock"),
         clipboard_socket: run_dir.join("clip.sock"),
+        guest_agent_socket: run_dir.join("agent.sock"),
         shared_folder: None,
+        extra_disks: settings
+            .extra_disks
+            .iter()
+            .map(|d| crate::launch::ExtraDiskLaunch {
+                path: resolve(folder, &d.path),
+                read_only: d.read_only,
+            })
+            .collect(),
+        network: settings.network.clone(),
+        tpm_state: settings.tpm.then(|| folder.join(crate::security::TPM_DIR)),
+        tpm_socket: settings.tpm.then(|| run_dir.join(crate::security::TPM_SOCKET)),
+        secure_boot: settings.secure_boot,
         run_dir,
     })
 }

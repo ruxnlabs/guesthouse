@@ -189,6 +189,12 @@ foreach ($name in {clipboard_entries}) {{
     ForEach-Object {{ [string]$_ }} | Where-Object {{ $_.StartsWith('{says}') }}) | Select-Object -Last 1
   if ($said) {{ Say $d $said }}
 }}
+$agentInstaller = ('{{0}}:\{agent_install}' -f $d)
+if (Test-Path $agentInstaller) {{
+  $said = @(& powershell -NoProfile -ExecutionPolicy Bypass -File $agentInstaller -Drive $d 2>$null |
+    ForEach-Object {{ [string]$_ }} | Where-Object {{ $_.StartsWith('{says}') }}) | Select-Object -Last 1
+  if ($said) {{ Say $d $said }}
+}}
 Say $d '{ok}'
 Copy-Item -Force ("{{0}}:\{first_start}" -f $d) '{guest_path}'
 Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name GuesthouseFirstStart -Value 'powershell -NoProfile -ExecutionPolicy Bypass -File {guest_path}'
@@ -202,6 +208,7 @@ shutdown /r /t 5
         inf = driver::INF,
         virtio_infs = virtio_infs(),
         clipboard_entries = clipboard_entries(),
+        agent_install = crate::guest_channel::scripts::WIN_INSTALL_FILE,
         says = marker::GUEST_SAYS,
         installed = marker::SYSTEM_INSTALLED,
         ok = marker::DRIVER_INSTALLED,

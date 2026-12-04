@@ -21,7 +21,8 @@
 # pkg-config finds them; on a GitHub-hosted Mac, `brew install glib pixman ninja pkgconf`. libslirp,
 # for the machines' network, is pkg-config's if there is one, and otherwise QEMU's own subproject,
 # which QEMU's build fetches at the commit QEMU pins. QEMU_SLIRP=disabled builds without a network.
-# The work folder takes about 700 MB.
+# The work folder takes about 700 MB. Set QEMU_LIBUSB=enabled|disabled|auto (default: auto when
+# pkg-config finds libusb-1.0) for host USB passthrough, and --enable-tpm is always on for vTPM.
 set -eu
 
 # QEMU's master on 2026-11-24, which the patches were made and tried on.
@@ -95,12 +96,26 @@ done
 # asks for the microphone. pvg-fwd is a plain PCI device and needs nothing. The folders of this
 # build are mapped to short names, so the program doesn't carry the building Mac's paths.
 if [ "${QEMU_SLIRP:-enabled}" = disabled ]; then slirp=--disable-slirp; else slirp=--enable-slirp; fi
+case "${QEMU_LIBUSB:-auto}" in
+    enabled)
+        pkg-config --exists libusb-1.0 || { echo "build.sh: QEMU_LIBUSB=enabled requires libusb-1.0" >&2; exit 1; }
+        libusb=--enable-libusb
+        ;;
+    disabled) libusb=--disable-libusb ;;
+    auto)
+        if pkg-config --exists libusb-1.0; then libusb=--enable-libusb; else libusb=--disable-libusb; fi
+        ;;
+    *) echo "build.sh: unknown QEMU_LIBUSB=$QEMU_LIBUSB (want auto|enabled|disabled)" >&2; exit 2 ;;
+esac
 mkdir -p "$build"
 (
     cd "$build"
     "$src/configure" --target-list=aarch64-softmmu --without-default-features \
         --enable-hvf --enable-pvg --enable-fdt=internal "$slirp" \
         --enable-virtfs \
+        --enable-vmnet \
+        --enable-tpm \
+        "$libusb" \
         --enable-hmp \
         --enable-coreaudio --audio-drv-list=coreaudio \
         --disable-docs --disable-werror --disable-rust --disable-guest-agent --disable-tools \
@@ -108,7 +123,7 @@ mkdir -p "$build"
         --extra-ldflags=-mmacosx-version-min=27.0
 ) >"$work/configure.log" 2>&1 || { tail -n 40 "$work/configure.log" >&2; exit 1; }
 echo "configured, in $build:"
-grep -E '^ +(HVF support|ParavirtualizedGraphics support|slirp support|virtfs support|fdt support|CoreAudio support|Audio drivers) +:' "$work/configure.log" || true
+grep -E '^ +(HVF support|ParavirtualizedGraphics support|slirp support|virtfs support|vmnet support|tpm support|libusb support|fdt support|CoreAudio support|Audio drivers) +:' "$work/configure.log" || true
 [ "$configure_only" = no ] || exit 0
 
 # --- Build -------------------------------------------------------------------------------------
@@ -118,6 +133,12 @@ ninja -C "$build" qemu-system-aarch64 pc-bios/edk2-aarch64-code.fd pc-bios/edk2-
     || { echo "build.sh: the build has no pvg-fwd device" >&2; exit 1; }
 "$build/qemu-system-aarch64" -device help | grep -q '"virtio-9p-pci"' \
     || { echo "build.sh: the build has no virtio-9p-pci device" >&2; exit 1; }
+"$build/qemu-system-aarch64" -device help | grep -q '"tpm-tis-device"' \
+    || { echo "build.sh: the build has no tpm-tis-device" >&2; exit 1; }
+if [ "$libusb" = --enable-libusb ]; then
+    "$build/qemu-system-aarch64" -device help | grep -q '"usb-host"' \
+        || { echo "build.sh: the build has no usb-host device" >&2; exit 1; }
+fi
 "$build/qemu-system-aarch64" -audiodev help | grep -qx coreaudio \
     || { echo "build.sh: the build has no CoreAudio" >&2; exit 1; }
 

@@ -167,6 +167,72 @@ char *guesthouse_share_folder_problem(const char *folder);
  * Answers {"ok": true} or {"error": "..."}. The guest follows from its next start. */
 char *guesthouse_machine_set_guest_graphics(const char *id, const char *way);
 
+/* Duplicates stopped machine `id` under `name`. If `throwaway_copy` is true, marks it to delete
+ * itself when stopped. Answers {"id": "..."} or {"error": "..."}. */
+char *guesthouse_machine_duplicate(const char *id, const char *name, bool throwaway_copy);
+
+/* Turns throwaway mode on or off for stopped machine `id`. Answers {"ok": true} or {"error": "..."}. */
+char *guesthouse_machine_set_throwaway(const char *id, bool on);
+
+/* Exports stopped machine `id` into a `.guesthouse` archive at `destination`.
+ * Answers {"ok": true} or {"error": "..."}. */
+char *guesthouse_machine_export(const char *id, const char *destination);
+
+/* Imports a `.guesthouse` archive, using `name_override` and fallback `firmware_dir` when non-null.
+ * Answers {"id": "..."} or {"error": "..."}. */
+char *guesthouse_machine_import(const char *archive, const char *name_override, const char *firmware_dir);
+
+/* Enables or disables automatic pre-change snapshots for machine `id`.
+ * Answers {"ok": true} or {"error": "..."}. */
+char *guesthouse_machine_set_auto_snapshot(const char *id, bool on);
+
+/* Returns {"snapshot": {...}|null} for machine `id`'s latest automatic snapshot, or {"error": "..."}. */
+char *guesthouse_machine_latest_auto_snapshot(const char *id);
+
+/* Creates a sparse raw extra disk of `size_gb` GiB (`disk_folder` and `label` may be NULL)
+ * and attaches it to stopped machine `id`. Answers {"disk": {...}} or {"error": "..."}. */
+char *guesthouse_machine_extra_disk_create(const char *id, uint64_t size_gb,
+                                           const char *disk_folder, const char *label);
+
+/* Attaches existing raw disk `path` to stopped machine `id` (`label` may be NULL).
+ * Answers {"disk": {...}} or {"error": "..."}. */
+char *guesthouse_machine_extra_disk_attach(const char *id, const char *path, bool read_only, const char *label);
+
+/* Detaches the extra disk at `index` from stopped machine `id`, optionally deleting owned files.
+ * Answers {"ok": true} or {"error": "..."}. */
+char *guesthouse_machine_extra_disk_detach(const char *id, uint32_t index, bool delete_file);
+
+/* Validates and saves `network_json` for stopped machine `id`.
+ * Answers {"ok": true}, {"problems": [...]}, or {"error": "..."}. */
+char *guesthouse_machine_set_network(const char *id, const char *network_json);
+
+/* Returns {"interfaces": [...]} listing active non-loopback host interfaces for bridging. */
+char *guesthouse_network_interfaces(void);
+
+/* Returns {"mac": "52:54:00:..."} with a fresh unused unicast MAC address. */
+char *guesthouse_network_new_mac(void);
+
+/* Phase 4 guest channel, file transfer, idle detection, remote/account updates, Lean Windows,
+ * and Defender scan exclusions. All returned strings must be freed with guesthouse_string_free. */
+char *guesthouse_guest_ping(const char *id);
+char *guesthouse_guest_drop_files(const char *id, const char *paths_json);
+char *guesthouse_guest_idle(const char *id);
+char *guesthouse_guest_set_remote_access(const char *id, int32_t remote_desktop, int32_t ssh);
+char *guesthouse_guest_account(const char *id, const char *action, const char *account, const char *password);
+char *guesthouse_machine_lean_status(const char *id);
+char *guesthouse_machine_apply_lean(const char *id);
+char *guesthouse_machine_scan_exclusions(const char *id);
+char *guesthouse_machine_set_scan_exclusions(const char *id, const char *folders_json);
+
+/* Phase 5 USB passthrough, virtual TPM 2.0 / Secure Boot, and host/VM GPU & memory telemetry.
+ * All returned strings must be freed with guesthouse_string_free. */
+char *guesthouse_usb_list(const char *id);
+char *guesthouse_usb_attach(const char *id, uint16_t vendor_id, uint16_t product_id, const char *device_id);
+char *guesthouse_usb_detach(const char *id, const char *device_id);
+char *guesthouse_machine_security_status(const char *id);
+char *guesthouse_machine_set_security(const char *id, bool tpm, bool secure_boot);
+char *guesthouse_telemetry(void);
+
 /* Frees a string the core returned. NULL is allowed. */
 void guesthouse_string_free(char *text);
 
@@ -292,5 +358,10 @@ void guesthouse_connection_close(GuesthouseConnection *connection);
 
 /* The process id of the agent at the other end of an open connection, or 0. */
 int32_t guesthouse_connection_peer_pid(const GuesthouseConnection *connection);
+
+/* Downloads, verifies SHA-256 & signature, stages the update beside `app_bundle`, and launches a
+ * detached swapper waiting on `current_pid`. Answers {"version","app_bundle","relaunching"} or
+ * {"error"}. Runs network & hdiutil calls synchronously, so call off the main thread. */
+char *guesthouse_update_install(const char *current, bool nightly, const char *app_bundle, uint32_t current_pid);
 
 #endif

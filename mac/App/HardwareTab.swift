@@ -75,12 +75,18 @@ struct HardwareTab: View {
         VStack(alignment: .leading, spacing: 12) {
             Form {
                 sizeSection
+                ExtraDisksSection(machine: machine)
+                if machine.startable { NetworkSection(machine: machine) }
                 screenSection
                 if machine.clipboard != nil { clipboardSection }
                 if machine.startable && (machine.kind == "windows" || machine.kind == "linux") {
                     SharedFolderSection(machine: machine)
                 }
                 if machine.startable { soundSection }
+                if machine.startable {
+                    UsbDevicesSection(machine: machine)
+                    SecuritySection(machine: machine)
+                }
                 graphicsSection
             }
             .formStyle(.grouped)

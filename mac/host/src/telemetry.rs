@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Host memory, GPU guard metrics, and per-VM resident memory telemetry.
+
+use crate::agent::PID_FILE;
+use crate::{probe, process, store};
+use serde::Serialize;
+use serde_json::Value;
+use std::path::Path;
+
+const HOST_PID_FILE: &str = "host.pid";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MachineTelemetry {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub running: bool,
+    pub graphics: String,
+    pub allocated_memory_mb: u64,
+    pub resident_memory_bytes: Option<u64>,
+    pub graphics_memory_bytes: Option<u64>,
+    pub frames_published: Option<u64>,
+    pub guard_refused: Option<u64>,
+    pub guard_spoiled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TelemetrySnapshot {
+    pub host_total_memory_bytes: u64,
+    pub host_available_memory_bytes: u64,
+    pub host_cpu_count: u32,
+    pub total_guest_allocated_mb: u64,
+    pub total_guest_resident_bytes: u64,
+    pub machines: Vec<MachineTelemetry>,
+}
+
+fn sysctl_u64(name: &std::ffi::CStr) -> Option<u64> {
+    let mut val = 0u64;
+    let mut len = std::mem::size_of::<u64>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut val as *mut u64).cast::<libc::c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0).then_some(val)
+}
+
+fn sysctl_u32(name: &std::ffi::CStr) -> Option<u32> {
+    let mut val = 0u32;
+    let mut len = std::mem::size_of::<u32>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut val as *mut u32).cast::<libc::c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0).then_some(val)
+}
+
+pub fn host_available_memory_bytes() -> u64 {
+    let mut stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = (std::mem::size_of::<libc::vm_statistics64>() / std::mem::size_of::<libc::integer_t>())
+        as libc::mach_msg_type_number_t;
+    #[allow(deprecated)]
+    let host = unsafe { libc::mach_host_self() };
+    let rc = unsafe {
+        libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            (&mut stats as *mut libc::vm_statistics64).cast::<libc::integer_t>(),
+            &mut count,
+        )
+    };
+    if rc != libc::KERN_SUCCESS {
+        return 0;
+    }
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+    let pages = u64::from(stats.free_count)
+        + u64::from(stats.inactive_count)
+        + u64::from(stats.purgeable_count)
+        + u64::from(stats.speculative_count);
+    pages.saturating_mul(page_size)
+}
+
+pub fn process_phys_footprint(pid: i32) -> Option<u64> {
+    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid as libc::c_int,
+            libc::RUSAGE_INFO_V2,
+            (&mut info as *mut libc::rusage_info_v2).cast::<libc::rusage_info_t>(),
+        )
+    };
+    (rc == 0).then_some(info.ri_phys_footprint)
+}
+
+fn live_pid(path: &Path) -> Option<i32> {
+    let pid = process::read_file(path)?;
+    process::is_running(&pid).then_some(pid.pid)
+}
+
+/// Collects a snapshot of host memory pressure and per-VM memory + guarded frame counters.
+pub fn collect(machines_dir: &Path) -> Result<TelemetrySnapshot, String> {
+    let listing = store::list(machines_dir)
+        .map_err(|e| format!("Cannot list machines in {}: {e}", machines_dir.display()))?;
+    let host_total_memory_bytes = sysctl_u64(c"hw.memsize").unwrap_or(0);
+    let host_cpu_count = sysctl_u32(c"hw.ncpu").unwrap_or(1);
+    let host_available_memory_bytes = host_available_memory_bytes();
+
+    let mut total_guest_allocated_mb = 0u64;
+    let mut total_guest_resident_bytes = 0u64;
+    let mut machines = Vec::with_capacity(listing.machines.len());
+
+    for m in listing.machines {
+        let run_dir = store::run_folder(machines_dir, &m.id);
+        let vm_pid = live_pid(&run_dir.join(PID_FILE));
+        let running = vm_pid.is_some();
+        let resident_memory_bytes = vm_pid.and_then(process_phys_footprint);
+        let graphics_memory_bytes = running
+            .then(|| live_pid(&run_dir.join(HOST_PID_FILE)).and_then(process_phys_footprint))
+            .flatten();
+
+        let (frames_published, guard_refused, guard_spoiled) = if running && m.graphics == "guarded" {
+            let control = run_dir.join("control.sock");
+            if control.exists() {
+                if let Ok(stats) = probe::graphics_status(&control) {
+                    (
+                        stats.get("published").and_then(Value::as_u64),
+                        stats.get("refused").and_then(Value::as_u64),
+                        stats.get("spoiled").and_then(Value::as_bool),
+                    )
+                } else {
+                    (None, None, None)
+                }
+            } else {
+                (None, None, None)
+            }
+        } else {
+            (None, None, None)
+        };
+
+        if running {
+            total_guest_allocated_mb = total_guest_allocated_mb.saturating_add(m.memory_mb);
+            total_guest_resident_bytes = total_guest_resident_bytes
+                .saturating_add(resident_memory_bytes.unwrap_or(0))
+                .saturating_add(graphics_memory_bytes.unwrap_or(0));
+        }
+
+        machines.push(MachineTelemetry {
+            id: m.id,
+            name: m.name,
+            kind: m.kind,
+            running,
+            graphics: m.graphics,
+            allocated_memory_mb: m.memory_mb,
+            resident_memory_bytes,
+            graphics_memory_bytes,
+            frames_published,
+            guard_refused,
+            guard_spoiled,
+        });
+    }
+
+    Ok(TelemetrySnapshot {
+        host_total_memory_bytes,
+        host_available_memory_bytes,
+        host_cpu_count,
+        total_guest_allocated_mb,
+        total_guest_resident_bytes,
+        machines,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch() -> Scratch {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "gh-telem-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    #[test]
+    fn reads_host_memory_and_running_vs_stopped_machine_footprints() {
+        let dir = scratch();
+        let machines = dir.0.join("Machines");
+        let run_win = store::run_folder(&machines, "win");
+        fs::create_dir_all(machines.join("win")).unwrap();
+        fs::create_dir_all(machines.join("lin")).unwrap();
+        fs::create_dir_all(&run_win).unwrap();
+        fs::write(
+            machines.join("win/machine.json"),
+            r#"{"name":"Windows 11","kind":"windows","cores":4,"memory_mb":4096,"disk":"win.img"}"#,
+        )
+        .unwrap();
+        fs::write(
+            machines.join("lin/machine.json"),
+            r#"{"name":"Ubuntu","kind":"ubuntu","cores":2,"memory_mb":2048,"disk":"lin.img"}"#,
+        )
+        .unwrap();
+
+        let me = process::identify(std::process::id() as i32).unwrap();
+        process::write_file(&run_win.join(PID_FILE), &me).unwrap();
+
+        let snap = collect(&machines).unwrap();
+        assert!(snap.host_total_memory_bytes > 0);
+        assert!(snap.host_available_memory_bytes > 0);
+        assert!(snap.host_cpu_count >= 1);
+        assert_eq!(snap.total_guest_allocated_mb, 4096);
+        assert!(snap.total_guest_resident_bytes > 0);
+
+        let win = snap.machines.iter().find(|m| m.id == "win").unwrap();
+        assert!(win.running);
+        assert!(win.resident_memory_bytes.unwrap_or(0) > 0);
+
+        let lin = snap.machines.iter().find(|m| m.id == "lin").unwrap();
+        assert!(!lin.running);
+        assert_eq!(lin.resident_memory_bytes, None);
+    }
+}

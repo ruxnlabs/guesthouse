@@ -50,6 +50,7 @@ fn request() -> Request {
         description: "It went black. k7mn-p3xq-ab9d-w4ht".into(),
         contact: "on the Discord".into(),
         include_serial: true,
+        include_guest_logs: false,
         machine_running: false,
         app_version: "0.1.0".into(),
         driver_version: None,
@@ -169,5 +170,45 @@ fn a_machine_folder_cannot_name_a_way_out() {
     asked.machine = Some("../Machines/windows-11".into());
     let found = collect::collect(&asked, &places);
     assert!(found.items.iter().all(|(name, _)| !name.starts_with("machine/")));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn guest_logs_are_collected_over_agent_socket_when_asked_and_noted_when_declined() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let root = scratch("gl");
+    let support = root.clone();
+    fs::create_dir_all(support.join("Machines/win")).unwrap();
+    fs::create_dir_all(support.join("Run/win")).unwrap();
+    fs::write(support.join("Machines/win/machine.json"), r#"{"name":"W","kind":"windows"}"#).unwrap();
+    let places = Places { support: support.clone(), home: root.clone() };
+
+    let mut opted_out = Request { machine: Some("win".into()), include_guest_logs: false, ..request() };
+    let found = collect::collect(&opted_out, &places);
+    assert!(found.missing.iter().any(|(name, _)| name == "guest/logs"));
+
+    let sock = support.join("Run/win/agent.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let handle = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+            let mut writer = stream;
+            writeln!(
+                writer,
+                r#"{{"ok":true,"logs":[{{"name":"guesthouse-driver.log","text":"wddm ok\n"}}]}}"#
+            )
+            .unwrap();
+        }
+    });
+
+    opted_out.include_guest_logs = true;
+    let found = collect::collect(&opted_out, &places);
+    handle.join().unwrap();
+    assert!(
+        found.items.iter().any(|(name, text)| name == "guest/guesthouse-driver.log" && text == "wddm ok\n")
+    );
     let _ = fs::remove_dir_all(root);
 }

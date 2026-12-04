@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// About the machine: its name, system and how to sign in, then what to do if something is wrong,
 /// then removing it, with the paths and internal names under a disclosure for those who look.
@@ -14,13 +15,21 @@ struct DetailsTab: View {
     @State private var reinstalling = false
     @State private var driverFailure: String?
     @State private var startingOver = false
+    @State private var duplicating = false
+    @State private var exporting = false
+    @State private var backupProblem: String?
     private var graphics: GraphicsCounts? { library.graphics[machine.agentID] }
+    private var running: Bool { library.status(of: machine).isAlive }
 
     var body: some View {
         VStack(spacing: 16) {
             Form {
                 about
-                if machine.startable { startingSection }
+                if machine.startable {
+                    startingSection
+                    copiesAndBackupSection
+                }
+                GuestToolsSection(machine: machine)
                 trouble
                 Section {
                     LabeledContent {
@@ -45,6 +54,70 @@ struct DetailsTab: View {
         .task(id: machine.disk) { usage = DiskUsage.read(path: machine.disk) }
         .task(id: library.status(of: machine).isAlive) { driver = library.driverStatus(machine) }
         .sheet(isPresented: $startingOver) { StartOverSheet(machine: machine) }
+        .sheet(isPresented: $duplicating) { DuplicateSheet(machine: machine) }
+    }
+
+    private var copiesAndBackupSection: some View {
+        Section("Copies & Backup") {
+            LabeledContent {
+                Button("Duplicate…") { duplicating = true }
+                    .disabled(running)
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Duplicate this machine")
+                    Text("Makes an APFS clone you can change or discard independently.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            Toggle(isOn: Binding(
+                get: { machine.throwaway },
+                set: { library.setThrowaway(machine, on: $0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Throwaway mode")
+                    Text(machine.deleteWhenStopped
+                        ? "This temporary copy resets every start and deletes itself once its run stops."
+                        : "Each start runs on disposable clones; disk changes are discarded on shut down.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            .disabled(running)
+            LabeledContent {
+                HStack(spacing: 8) {
+                    if exporting { ProgressView().controlSize(.small) }
+                    Button("Export…", action: exportMachine)
+                        .disabled(running || exporting)
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Export as a .guesthouse archive")
+                    Text("Packages the disk, firmware settings, and hardware setup to move to another Mac.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            if let backupProblem {
+                Label(backupProblem, systemImage: "exclamationmark.circle")
+                    .font(.callout)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    private func exportMachine() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(machine.name).guesthouse"
+        panel.allowedContentTypes = [UTType(filenameExtension: "guesthouse")].compactMap { $0 }
+        panel.message = "Export \(machine.name) to a portable .guesthouse archive"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        exporting = true
+        backupProblem = nil
+        let id = machine.agentID
+        let dest = url.path(percentEncoded: false)
+        Task {
+            let error = await Task.detached { Core.exportMachine(id: id, to: dest) }.value
+            exporting = false
+            backupProblem = error
+        }
     }
 
     private var about: some View {

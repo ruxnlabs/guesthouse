@@ -21,6 +21,7 @@ struct ReportSheet: View {
     @State private var machineID: String?
     @State private var kind: ReportKind = .other
     @State private var includeSerial = true
+    @State private var includeGuestLogs = true
     @State private var description = ""
     @State private var contact = ""
     @State private var phase = Phase.editing
@@ -77,6 +78,13 @@ struct ReportSheet: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Guest's Serial Log")
                             Text(ReportWords.serialNote).font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
+                    Toggle(isOn: $includeGuestLogs) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Guest Agent Logs")
+                            Text("Setup and driver logs collected over the private guest channel while running.")
+                                .font(.callout).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -215,7 +223,8 @@ struct ReportSheet: View {
         phase = .gathering
         var request: [String: Any] = [
             "kind": kind.rawValue, "description": description, "contact": contact,
-            "include_serial": includeSerial, "app_version": AppInfo.version,
+            "include_serial": includeSerial, "include_guest_logs": includeGuestLogs,
+            "app_version": AppInfo.version,
         ]
         if let machineID, let machine = library.machines.first(where: { $0.id == machineID }) {
             request["machine"] = machine.agentID
