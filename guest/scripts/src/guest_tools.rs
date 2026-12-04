@@ -508,7 +508,7 @@ fn an_older_guests_folder_moves_first() {
         ),
         format!(
             "task guesthouse-display runs -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\" 1920 1080 60",
-            at(&program, "idd/take-over-display.ps1")
+            at(&program.join("idd"), "take-over-display.ps1")
         ),
         format!(
             "task gpupv-nv-store runs -NoProfile -ExecutionPolicy Bypass -File \"{}\" -Status \"{}\"",

@@ -94,9 +94,14 @@ foreach ($folder in $folders) {
 }
 if ($left) {
     # What is still in use goes as Windows next starts, files first, then their folders.
-    Add-Type -Namespace Guesthouse -Name Later -MemberDefinition @'
-[DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-public static extern bool MoveFileExW(string from, string to, int flags);
+    Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+namespace Guesthouse {
+    public static class Later {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        public static extern bool MoveFileExW(string from, string to, int flags);
+    }
+}
 '@
     $atRestart = 4
     foreach ($folder in $left) {

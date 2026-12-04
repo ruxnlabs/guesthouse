@@ -17,8 +17,9 @@ $scanned = @('guest\windows', 'shared\remote-view\guest')
 $inCi = $env:GITHUB_ACTIONS -eq 'true'
 $script:problems = 0
 
-# Scripts whose Add-Type source isn't written in them.
-$readFromFile = @{ 'app-windows.ps1' = 'app-windows.cs' }
+# Scripts whose Add-Type source isn't written in them. guest-tools.ps1 compiles the agent's service from
+# the source the host sends it.
+$readFromFile = @{ 'app-windows.ps1' = 'app-windows.cs'; 'guest-tools.ps1' = 'agent-service.cs' }
 $selfChecked = @('api-check.ps1')
 
 function Say-Problem([string]$file, [int]$line, [string]$message) {
