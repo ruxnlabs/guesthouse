@@ -33,7 +33,16 @@ nonisolated struct DriverStatus: Decodable, Equatable {
 
     static let none = DriverStatus(installed: nil, published: nil, offers: [], pending: nil, message: nil, command: nil)
 
+    var isPending: Bool { pending != nil }
+    var isClipboardPending: Bool { clipboard?.pending == true }
+
     func offer(_ action: String) -> Offer? { offers.first { $0.action == action } }
+}
+
+/// Key that triggers re-reading driver/clipboard status when a machine starts/stops or a request changes.
+nonisolated struct DriverRefreshKey: Equatable {
+    let running: Bool
+    let requests: Int
 }
 
 /// The clipboard's serial port driver and helper in a Windows machine, as the core says them: each

@@ -289,11 +289,11 @@ pub mod words {
         // A request is only made while the machine is off, so a running one started with the stick.
         if running {
             format!(
-                "Driver {version} is going in during this start. {title} restarts once by itself to finish."
+                "Driver {version} is going in during this start. {title} restarts once by itself if needed."
             )
         } else {
             format!(
-                "Driver {version} goes in at the machine's next start. {title} restarts once by itself to finish."
+                "Driver {version} goes in at the machine's next start. {title} restarts once by itself if needed."
             )
         }
     }

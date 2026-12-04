@@ -280,4 +280,16 @@ fn a_machine_that_never_reported_shows_no_version() {
     assert!(status(&world.machine(), false)["installed"].is_null());
 }
 
+#[test]
+fn waiting_wording_notes_restart_is_only_if_needed() {
+    assert_eq!(
+        words::waiting("0.3.211", "Windows", true),
+        "Driver 0.3.211 is going in during this start. Windows restarts once by itself if needed."
+    );
+    assert_eq!(
+        words::waiting("0.3.211", "Windows", false),
+        "Driver 0.3.211 goes in at the machine's next start. Windows restarts once by itself if needed."
+    );
+}
+
 mod clipboard;

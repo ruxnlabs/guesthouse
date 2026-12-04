@@ -16,13 +16,6 @@ struct DriverSection: View {
 
     private var running: Bool { library.status(of: machine).isAlive }
 
-    /// Read again when the machine starts or stops, and after any request, the Clipboard
-    /// section's among them.
-    private struct RefreshKey: Equatable {
-        let running: Bool
-        let requests: Int
-    }
-
     var body: some View {
         Group {
             LabeledContent("Guesthouse graphics driver") {
@@ -46,7 +39,14 @@ struct DriverSection: View {
             }
             buttons
         }
-        .task(id: RefreshKey(running: running, requests: library.driverRequests)) { await refresh() }
+        .task(id: DriverRefreshKey(running: running, requests: library.driverRequests)) {
+            await refresh()
+            if running, status.isPending {
+                await library.pollDriverStatus(for: machine, while: { $0.isPending }) { latest in
+                    status = latest
+                }
+            }
+        }
     }
 
     private var buttons: some View {

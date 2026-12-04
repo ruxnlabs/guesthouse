@@ -45,6 +45,31 @@ struct DriverStatusTests {
 
     @Test func aMachineWithNothingToSayHasNoButtonsAndNoVersion() throws {
         let json = #"{"installed": null, "published": null, "offers": [], "pending": null, "message": null, "command": null}"#
-        #expect(try JSONDecoder().decode(DriverStatus.self, from: Data(json.utf8)) == .none)
+        let status = try JSONDecoder().decode(DriverStatus.self, from: Data(json.utf8))
+        #expect(status == .none)
+        #expect(!status.isPending)
+        #expect(!status.isClipboardPending)
+    }
+
+    @Test func pendingHelpersTrackDriverAndClipboardRequests() throws {
+        let driverPending = DriverStatus(
+            installed: "0.3.208",
+            published: "0.3.211",
+            offers: [],
+            pending: .init(action: "update", version: "0.3.211", stage: "waiting"),
+            message: nil,
+            command: nil
+        )
+        #expect(driverPending.isPending)
+        #expect(!driverPending.isClipboardPending)
+
+        let clipboardJson = #"""
+        {"installed": "0.3.211", "published": "0.3.211", "offers": [], "pending": null, "message": null,
+         "command": null,
+         "clipboard": {"parts": [], "offer": null, "pending": true, "take_back": true, "message": null, "command": null}}
+        """#
+        let clipboardPending = try JSONDecoder().decode(DriverStatus.self, from: Data(clipboardJson.utf8))
+        #expect(!clipboardPending.isPending)
+        #expect(clipboardPending.isClipboardPending)
     }
 }

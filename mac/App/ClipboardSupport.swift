@@ -16,11 +16,6 @@ struct ClipboardSupport: View {
 
     private var running: Bool { library.status(of: machine).isAlive }
 
-    private struct RefreshKey: Equatable {
-        let running: Bool
-        let requests: Int
-    }
-
     var body: some View {
         Group {
             if let parts {
@@ -43,8 +38,13 @@ struct ClipboardSupport: View {
                 buttons(parts)
             }
         }
-        .task(id: RefreshKey(running: running, requests: library.driverRequests)) {
+        .task(id: DriverRefreshKey(running: running, requests: library.driverRequests)) {
             parts = library.driverStatus(machine).clipboard
+            if running, parts?.pending == true {
+                await library.pollDriverStatus(for: machine, while: { $0.isClipboardPending }) { latest in
+                    parts = latest.clipboard
+                }
+            }
         }
     }
 

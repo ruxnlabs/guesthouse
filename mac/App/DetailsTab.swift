@@ -52,7 +52,14 @@ struct DetailsTab: View {
         .frame(maxWidth: 760)
         .frame(maxWidth: .infinity)
         .task(id: machine.disk) { usage = DiskUsage.read(path: machine.disk) }
-        .task(id: library.status(of: machine).isAlive) { driver = library.driverStatus(machine) }
+        .task(id: DriverRefreshKey(running: running, requests: library.driverRequests)) {
+            driver = library.driverStatus(machine)
+            if running, driver.isPending {
+                await library.pollDriverStatus(for: machine, while: { $0.isPending }) { latest in
+                    driver = latest
+                }
+            }
+        }
         .sheet(isPresented: $startingOver) { StartOverSheet(machine: machine) }
         .sheet(isPresented: $duplicating) { DuplicateSheet(machine: machine) }
     }
@@ -238,6 +245,7 @@ struct DetailsTab: View {
             driverFailure = await library.askForDriver(machine, action: action)
             reinstalling = false
             driver = library.driverStatus(machine)
+            library.driverRequests += 1
         }
     }
 

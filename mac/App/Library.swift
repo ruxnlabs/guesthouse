@@ -81,6 +81,12 @@ final class Library {
             {
                 Notifications.post(notice)
             }
+            if !newStatus.isAlive {
+                Task { [weak self] in
+                    _ = await Task.detached { Core.driverStatus(machine: id, running: false) }.value
+                    self?.driverRequests += 1
+                }
+            }
         }
         agent.onInstallTransition = { [weak self] id, oldState, newInstall in
             guard let self else { return }
