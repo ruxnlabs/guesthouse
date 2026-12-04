@@ -274,6 +274,8 @@ static void notify_modes_changed(RUXNWDDM_ADAPTER *a)
 	KIRQL irql;
 	BOOLEAN mismatch;
 
+	ULONG w = 0, h = 0, hz = 0;
+
 	if (!a->started || a->flip.stopping || !a->flip.powered ||
 	    !a->dxgk.DxgkCbIndicateChildStatus)
 		return;
@@ -283,9 +285,15 @@ static void notify_modes_changed(RUXNWDDM_ADAPTER *a)
 		    a->modes[0].width != a->active_mode.width ||
 		    a->modes[0].height != a->active_mode.height ||
 		    a->modes[0].refresh_hz != a->active_mode.refresh_hz);
+	if (mismatch) {
+		w = a->modes[0].width;
+		h = a->modes[0].height;
+		hz = a->modes[0].refresh_hz;
+	}
 	KeReleaseSpinLock(&a->mode_lock, irql);
 	if (!mismatch)
 		return;
+	ruxnwddm_klog_event(" hotplug modes w,h,hz", w, h, hz, 0);
 
 	RtlZeroMemory(&child_status, sizeof(child_status));
 	child_status.Type = StatusConnection;

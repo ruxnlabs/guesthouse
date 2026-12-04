@@ -242,10 +242,45 @@ static UCHAR edid_checksum(const UCHAR *block)
 	return (UCHAR)((256u - (sum & 0xffu)) & 0xffu);
 }
 
+static void write_dtd(UCHAR *dtd, ULONG w, ULONG h, ULONG hz)
+{
+	const ULONG hblank = 160, vblank = 45;
+	ULONG pclk;
+
+	if (w > 4095u)
+		w = 4095u;
+	if (h > 4095u)
+		h = 4095u;
+	pclk = (ULONG)(((ULONG64)(w + hblank) * (h + vblank) * hz) / 10000ULL);
+	if (pclk > 65535u)
+		pclk = (ULONG)(((ULONG64)(w + hblank) * (h + vblank) * 60u) / 10000ULL);
+	if (pclk > 65535u)
+		pclk = 65535u;
+
+	dtd[0] = (UCHAR)(pclk & 0xffu);
+	dtd[1] = (UCHAR)(pclk >> 8);
+	dtd[2] = (UCHAR)(w & 0xffu);
+	dtd[3] = (UCHAR)(hblank & 0xffu);
+	dtd[4] = (UCHAR)(((w >> 8) & 0x0fu) << 4 | ((hblank >> 8) & 0x0fu));
+	dtd[5] = (UCHAR)(h & 0xffu);
+	dtd[6] = (UCHAR)(vblank & 0xffu);
+	dtd[7] = (UCHAR)(((h >> 8) & 0x0fu) << 4 | ((vblank >> 8) & 0x0fu));
+	dtd[8] = 48;
+	dtd[9] = 32;
+	dtd[10] = (3u << 4) | 6u;
+	dtd[12] = 0x54;		// 340 mm wide (0x154)
+	dtd[13] = 0xbe;		// 190 mm tall (0x0be)
+	dtd[14] = 0x10;
+	dtd[17] = 0x18;
+}
+
+// Keep Block 0 static so Windows CCD preserves one RXN00010_01_07EA_<edid[127]> monitor
+// identity across window resizes, while updating the CTA-861-G extension Block 1 DTD so
+// Windows re-reads RecommendMonitorModes after a hotplug pulse.
 static void build_hdr_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 {
 	static const UCHAR cta_hdr[] = {
-		0x02, 0x03, 0x0f, 0x00,
+		0x02, 0x03, 0x0f, 0x01,
 		0xe3, 0x05, 0x80, 0x00,			// CTA Colorimetry: BT.2020 RGB
 		0xe6, 0x06, 0x05, 0x01, 0x8a, 0x60, 0x08	// HDR Static Metadata: SDR + PQ, 1000 nits
 	};
@@ -261,9 +296,8 @@ static void build_hdr_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	static const UCHAR dummy_desc[18] = {
 		0x00, 0x00, 0x00, 0x10, 0x00
 	};
-	ULONG w = 1280, h = 720, hz = 60, hblank = 160, vblank = 45, pclk;
+	ULONG w = 1280, h = 800, hz = 60;
 	KIRQL irql;
-	UCHAR *dtd = edid + 54;
 	ULONG i;
 
 	RtlZeroMemory(edid, 256);
@@ -277,15 +311,6 @@ static void build_hdr_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 		h = a->scanout.height;
 	}
 	KeReleaseSpinLock(&a->mode_lock, irql);
-	if (w > 4095u)
-		w = 4095u;
-	if (h > 4095u)
-		h = 4095u;
-	pclk = (ULONG)(((ULONG64)(w + hblank) * (h + vblank) * hz) / 10000ULL);
-	if (pclk > 65535u)
-		pclk = (ULONG)(((ULONG64)(w + hblank) * (h + vblank) * 60u) / 10000ULL);
-	if (pclk > 65535u)
-		pclk = 65535u;
 
 	// EDID 1.4 Base Block: digital 10-bit DisplayPort, Display-P3 chromaticity.
 	edid[0] = 0x00;
@@ -300,8 +325,8 @@ static void build_hdr_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	edid[18] = 1;
 	edid[19] = 4;
 	edid[20] = 0xb5;	// digital, 10 bpc, DisplayPort
-	edid[21] = 60;
-	edid[22] = 34;
+	edid[21] = 34;		// 34 cm wide (~15.3" Retina class)
+	edid[22] = 19;		// 19 cm tall
 	edid[23] = 120;		// gamma 2.2
 	edid[24] = 0x02;	// preferred timing native
 	{
@@ -322,22 +347,7 @@ static void build_hdr_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	for (i = 38; i < 54; i++)
 		edid[i] = 0x01;
 
-	dtd[0] = (UCHAR)(pclk & 0xffu);
-	dtd[1] = (UCHAR)(pclk >> 8);
-	dtd[2] = (UCHAR)(w & 0xffu);
-	dtd[3] = (UCHAR)(hblank & 0xffu);
-	dtd[4] = (UCHAR)(((w >> 8) & 0x0fu) << 4 | ((hblank >> 8) & 0x0fu));
-	dtd[5] = (UCHAR)(h & 0xffu);
-	dtd[6] = (UCHAR)(vblank & 0xffu);
-	dtd[7] = (UCHAR)(((h >> 8) & 0x0fu) << 4 | ((vblank >> 8) & 0x0fu));
-	dtd[8] = 48;
-	dtd[9] = 32;
-	dtd[10] = (3u << 4) | 6u;
-	dtd[12] = 0x58;
-	dtd[13] = 0x54;
-	dtd[14] = 0x21;
-	dtd[17] = 0x18;
-
+	write_dtd(edid + 54, 1280, 800, 60);
 	RtlCopyMemory(edid + 72, range_desc, sizeof(range_desc));
 	RtlCopyMemory(edid + 90, name_desc, sizeof(name_desc));
 	RtlCopyMemory(edid + 108, dummy_desc, sizeof(dummy_desc));
@@ -345,6 +355,7 @@ static void build_hdr_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	edid[127] = edid_checksum(edid);
 
 	RtlCopyMemory(edid + 128, cta_hdr, sizeof(cta_hdr));
+	write_dtd(edid + 128 + sizeof(cta_hdr), w, h, hz);
 	edid[255] = edid_checksum(edid + 128);
 }
 
@@ -366,6 +377,8 @@ static NTSTATUS query_device_descriptor(PVOID context, ULONG child, PDXGK_DEVICE
 	avail = min(descriptor->DescriptorLength, (ULONG)sizeof(edid) - descriptor->DescriptorOffset);
 	RtlCopyMemory(descriptor->DescriptorBuffer, edid + descriptor->DescriptorOffset, avail);
 	descriptor->DescriptorLength = avail;
+	ruxnwddm_klog_event(" ddi QueryDeviceDescriptor off,len,c01", descriptor->DescriptorOffset, avail,
+			    ((ULONG64)edid[127] << 8) | edid[255], STATUS_SUCCESS);
 	return STATUS_SUCCESS;
 }
 
@@ -431,9 +444,11 @@ static NTSTATUS escape(const HANDLE context, const DXGKARG_ESCAPE *args)
 
 static NTSTATUS is_supported_vidpn(const HANDLE context, DXGKARG_ISSUPPORTEDVIDPN *args)
 {
-	NTSTATUS status = ruxnwddm_note(L"FailIsSupportedVidPn", ruxnwddm_is_supported_vidpn((RUXNWDDM_ADAPTER *)context, args));
+	RUXNWDDM_ADAPTER *a = (RUXNWDDM_ADAPTER *)context;
+	NTSTATUS status = ruxnwddm_note(L"FailIsSupportedVidPn", ruxnwddm_is_supported_vidpn(a, args));
 
-	ruxnwddm_klog_event(" ddi IsSupportedVidPn", 0, 0, 0, status);
+	ruxnwddm_klog_event(" ddi IsSupportedVidPn sup,adopt", args->IsVidPnSupported,
+			    (ULONG)InterlockedCompareExchange(&a->adopt_preferred, 0, 0), 0, status);
 	return status;
 }
 
