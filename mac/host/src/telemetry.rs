@@ -66,9 +66,8 @@ fn sysctl_u32(name: &std::ffi::CStr) -> Option<u32> {
 
 pub fn host_available_memory_bytes() -> u64 {
     let mut stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
-    let mut count =
-        (std::mem::size_of::<libc::vm_statistics64>() / std::mem::size_of::<libc::integer_t>())
-            as libc::mach_msg_type_number_t;
+    let mut count = (std::mem::size_of::<libc::vm_statistics64>() / std::mem::size_of::<libc::integer_t>())
+        as libc::mach_msg_type_number_t;
     #[allow(deprecated)]
     let host = unsafe { libc::mach_host_self() };
     let rc = unsafe {

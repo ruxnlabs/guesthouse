@@ -629,16 +629,22 @@ impl Agent {
             if let Some(fw) = &self.shared.config.install.firmware_dir {
                 dirs.push(fw.clone());
             }
-            launch.firmware_code =
-                crate::security::find_secure_boot_firmware(Path::new(&machine.folder), &dirs, self.shared.config.signed)
-                    .ok_or_else(|| {
-                        "Secure Boot is enabled, but edk2-aarch64-secure-code.fd was not found.".to_owned()
-                    })?;
+            launch.firmware_code = crate::security::find_secure_boot_firmware(
+                Path::new(&machine.folder),
+                &dirs,
+                self.shared.config.signed,
+            )
+            .ok_or_else(|| {
+                "Secure Boot is enabled, but edk2-aarch64-secure-code.fd was not found.".to_owned()
+            })?;
         }
         if launch.tpm_socket.is_some() {
             let exe = std::env::current_exe().and_then(fs::canonicalize).ok();
             if crate::security::find_swtpm(exe.as_deref(), self.shared.config.signed).is_none() {
-                return Err("Virtual TPM 2.0 is enabled, but swtpm was not found (install with: brew install swtpm).".to_owned());
+                return Err(
+                    "Virtual TPM 2.0 is enabled, but swtpm was not found (install with: brew install swtpm)."
+                        .to_owned(),
+                );
             }
         }
         let host = match launch.graphics {
@@ -665,8 +671,7 @@ impl Agent {
             return self
                 .start_tpm(&launch)
                 .and_then(|()| {
-                    self.spawn_qemu(id, run, &launch, &qemu)
-                        .inspect_err(|_| self.stop_tpm(&run_dir))
+                    self.spawn_qemu(id, run, &launch, &qemu).inspect_err(|_| self.stop_tpm(&run_dir))
                 })
                 .inspect_err(|_| {
                     crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, &run_dir, false);
@@ -676,11 +681,14 @@ impl Agent {
         let (id, launch) = (id.to_string(), launch);
         thread::spawn(move || {
             let started = agent.start_host(&id, run, &launch, &host).and_then(|()| {
-                agent.start_tpm(&launch).and_then(|()| {
-                    agent.spawn_qemu(&id, run, &launch, &qemu).inspect_err(|_| {
-                        agent.stop_tpm(&launch.run_dir);
+                agent
+                    .start_tpm(&launch)
+                    .and_then(|()| {
+                        agent.spawn_qemu(&id, run, &launch, &qemu).inspect_err(|_| {
+                            agent.stop_tpm(&launch.run_dir);
+                        })
                     })
-                }).inspect_err(|_| agent.stop_host(&id))
+                    .inspect_err(|_| agent.stop_host(&id))
             });
             if let Err(reason) = started {
                 crate::throwaway::cleanup_after_stop(

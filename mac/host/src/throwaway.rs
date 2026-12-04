@@ -57,8 +57,7 @@ pub fn prepare_run(machine: &store::Machine, launch: &mut Launch) -> Result<(), 
         if let Some(tpm_src) = &launch.tpm_state {
             let scratch_tpm = scratch.join(crate::security::TPM_DIR);
             crate::security::copy_tpm_state(tpm_src, &scratch_tpm)?;
-            fs::create_dir_all(&scratch_tpm)
-                .map_err(|e| format!("Cannot make throwaway TPM folder: {e}"))?;
+            fs::create_dir_all(&scratch_tpm).map_err(|e| format!("Cannot make throwaway TPM folder: {e}"))?;
             launch.tpm_state = Some(scratch_tpm);
         }
         Ok(())

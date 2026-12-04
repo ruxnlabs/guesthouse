@@ -38,8 +38,8 @@ impl Agent {
             let _ = fs::remove_file(stale);
         }
 
-        let log = File::create(&log_path)
-            .map_err(|e| format!("Cannot create {}: {e}", log_path.display()))?;
+        let log =
+            File::create(&log_path).map_err(|e| format!("Cannot create {}: {e}", log_path.display()))?;
         let mut child = Command::new(&swtpm)
             .args(security::swtpm_args(state_dir, socket, &log_path))
             .stdin(Stdio::null())
@@ -54,10 +54,7 @@ impl Agent {
 
         let deadline = Instant::now() + SOCKET_WAIT;
         while Instant::now() < deadline {
-            if fs::symlink_metadata(socket)
-                .map(|m| m.file_type().is_socket())
-                .unwrap_or(false)
-            {
+            if fs::symlink_metadata(socket).map(|m| m.file_type().is_socket()).unwrap_or(false) {
                 // Reap swtpm in the background once QEMU exits and --terminate closes it.
                 thread::spawn(move || {
                     let _ = child.wait();

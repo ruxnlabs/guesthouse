@@ -100,9 +100,8 @@ fn default_firmware_dirs(exe: Option<&Path>, signed: bool) -> Vec<PathBuf> {
         dirs.push(contents.join("Resources/qemu"));
     }
     if !signed
-        && let Some(dir) = std::env::var_os("GUESTHOUSE_FIRMWARE_DIR")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
+        && let Some(dir) =
+            std::env::var_os("GUESTHOUSE_FIRMWARE_DIR").filter(|s| !s.is_empty()).map(PathBuf::from)
     {
         dirs.push(dir);
     }
@@ -147,11 +146,8 @@ pub(crate) fn copy_tpm_state(from: &Path, to: &Path) -> Result<(), String> {
     if !from.is_dir() {
         return Ok(());
     }
-    std::fs::create_dir_all(to)
-        .map_err(|e| format!("Cannot make {}: {e}", to.display()))?;
-    for entry in std::fs::read_dir(from)
-        .map_err(|e| format!("Cannot read {}: {e}", from.display()))?
-    {
+    std::fs::create_dir_all(to).map_err(|e| format!("Cannot make {}: {e}", to.display()))?;
+    for entry in std::fs::read_dir(from).map_err(|e| format!("Cannot read {}: {e}", from.display()))? {
         let entry = entry.map_err(|e| e.to_string())?;
         let src = entry.path();
         let dst = to.join(entry.file_name());
@@ -196,7 +192,8 @@ mod tests {
 
     #[test]
     fn swtpm_args_and_round_trip_and_running_refusal() {
-        let args = swtpm_args(Path::new("/m/win/tpm"), Path::new("/r/win/tpm.sock"), Path::new("/r/win/swtpm.log"));
+        let args =
+            swtpm_args(Path::new("/m/win/tpm"), Path::new("/r/win/tpm.sock"), Path::new("/r/win/swtpm.log"));
         assert_eq!(args[0], "socket");
         assert!(args.contains(&"--tpm2".to_owned()));
         assert!(args.iter().any(|a| a == "dir=/m/win/tpm"));

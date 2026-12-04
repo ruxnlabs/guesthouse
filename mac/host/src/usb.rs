@@ -38,19 +38,13 @@ fn parse_hex_u16(raw: &str) -> Option<u16> {
 }
 
 fn clean_id_part(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+    raw.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
 }
 
 fn make_qemu_id(vendor_hex: &str, product_hex: &str, location: &str, seen: &mut HashSet<String>) -> String {
     let loc_token = clean_id_part(location.split('/').next().unwrap_or(""));
-    let loc_suffix: String = if loc_token.is_empty() {
-        "0".to_owned()
-    } else {
-        loc_token.chars().take(12).collect()
-    };
+    let loc_suffix: String =
+        if loc_token.is_empty() { "0".to_owned() } else { loc_token.chars().take(12).collect() };
     let base = format!("usb-{vendor_hex}-{product_hex}-{loc_suffix}");
     let base: String = base.chars().take(32).collect();
     if seen.insert(base.clone()) {
@@ -110,12 +104,10 @@ fn walk_items(items: &[Value], seen_ids: &mut HashSet<String>, out: &mut Vec<Usb
         {
             let vendor_hex = format!("{vendor_id:04x}");
             let product_hex = format!("{product_id:04x}");
-            let location_id = str_field(obj, &["USBKeyLocationID", "location_id"])
-                .unwrap_or("0x0")
-                .to_owned();
+            let location_id =
+                str_field(obj, &["USBKeyLocationID", "location_id"]).unwrap_or("0x0").to_owned();
             let id = make_qemu_id(&vendor_hex, &product_hex, &location_id, seen_ids);
-            let manufacturer =
-                str_field(obj, &["USBDeviceKeyVendorName", "manufacturer"]).map(str::to_owned);
+            let manufacturer = str_field(obj, &["USBDeviceKeyVendorName", "manufacturer"]).map(str::to_owned);
             let serial = str_field(obj, &["USBDeviceKeySerialNumber", "serial_num"]).map(str::to_owned);
             out.push(UsbDevice {
                 id,
@@ -172,7 +164,8 @@ pub fn list_host_devices() -> Result<Vec<UsbDevice>, String> {
 
 /// IDs of `usb-host` devices currently attached to the running VM on `qmp_socket`.
 pub fn attached_ids(qmp_socket: &Path) -> BTreeSet<String> {
-    let Ok(reply) = control::call(qmp_socket, "qom-list", Some(json!({ "path": "/machine/peripheral" }))) else {
+    let Ok(reply) = control::call(qmp_socket, "qom-list", Some(json!({ "path": "/machine/peripheral" })))
+    else {
         return BTreeSet::new();
     };
     reply
@@ -199,9 +192,7 @@ pub fn list_for_machine(machines: &Path, id: &str) -> Result<Vec<UsbDevice>, Str
 }
 
 pub fn valid_device_id(id: &str) -> bool {
-    id.starts_with("usb-")
-        && id.len() <= 48
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    id.starts_with("usb-") && id.len() <= 48 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Attaches a host USB device (by vendor/product ID) to running machine `id` over QMP.
