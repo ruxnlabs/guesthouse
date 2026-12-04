@@ -11,6 +11,7 @@ pub mod agent_api;
 pub mod agent_build;
 pub mod auto_snapshot;
 pub mod carry;
+pub mod cli;
 pub mod clipboard;
 pub mod control;
 pub mod create;

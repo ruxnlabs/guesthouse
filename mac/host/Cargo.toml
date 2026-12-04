@@ -59,3 +59,8 @@ path = "src/bin/guesthouse_report.rs"
 [[bin]]
 name = "guesthouse-share"
 path = "src/bin/guesthouse_share.rs"
+
+# The headless command-line tool for managing machines on macOS.
+[[bin]]
+name = "guesthouse-vm"
+path = "src/bin/guesthouse_vm.rs"
