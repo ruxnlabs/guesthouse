@@ -36,6 +36,7 @@ pub mod machines_ffi;
 pub mod network;
 pub mod phase3_ffi;
 pub mod phase4_ffi;
+pub mod phase5_ffi;
 pub mod probe;
 pub mod process;
 pub mod protocol;

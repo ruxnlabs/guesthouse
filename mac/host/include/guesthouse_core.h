@@ -224,6 +224,15 @@ char *guesthouse_machine_apply_lean(const char *id);
 char *guesthouse_machine_scan_exclusions(const char *id);
 char *guesthouse_machine_set_scan_exclusions(const char *id, const char *folders_json);
 
+/* Phase 5 USB passthrough, virtual TPM 2.0 / Secure Boot, and host/VM GPU & memory telemetry.
+ * All returned strings must be freed with guesthouse_string_free. */
+char *guesthouse_usb_list(const char *id);
+char *guesthouse_usb_attach(const char *id, uint16_t vendor_id, uint16_t product_id, const char *device_id);
+char *guesthouse_usb_detach(const char *id, const char *device_id);
+char *guesthouse_machine_security_status(const char *id);
+char *guesthouse_machine_set_security(const char *id, bool tpm, bool secure_boot);
+char *guesthouse_telemetry(void);
+
 /* Frees a string the core returned. NULL is allowed. */
 void guesthouse_string_free(char *text);
 
