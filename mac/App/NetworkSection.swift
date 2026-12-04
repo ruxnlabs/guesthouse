@@ -25,7 +25,9 @@ struct NetworkSection: View {
             mode: mode,
             mac: macText.trimmingCharacters(in: .whitespaces).isEmpty ? nil : macText.trimmingCharacters(in: .whitespaces),
             forwards: mode == "nat" ? forwards : [],
-            bridgeInterface: mode == "bridged" && !bridgeInterface.isEmpty ? bridgeInterface : nil
+            bridgeInterface: mode == "bridged"
+                ? (bridgeInterface.isEmpty ? nil : bridgeInterface)
+                : machine.network.bridgeInterface
         )
     }
 
@@ -45,9 +47,12 @@ struct NetworkSection: View {
             if mode != "none" {
                 LabeledContent("MAC address") {
                     HStack(spacing: 8) {
-                        TextField("Automatic (QEMU default)", text: $macText)
+                        TextField("", text: $macText, prompt: Text("Automatic"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
                             .font(.body.monospaced())
-                            .frame(minWidth: 160)
+                            .lineLimit(1)
+                            .frame(minWidth: 180)
                             .disabled(running)
                         Button("Generate") {
                             if let generated = Core.generateNewMAC() { macText = generated }
@@ -139,11 +144,17 @@ struct NetworkSection: View {
                 }
                 .labelsHidden()
                 .fixedSize()
-                TextField("Host (≥1024)", text: $newHostPort)
+                TextField("", text: $newHostPort, prompt: Text("Host ≥1024"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(1)
                     .frame(width: 96)
                 Text("→").foregroundStyle(.secondary)
-                TextField("Guest port", text: $newGuestPort)
-                    .frame(width: 88)
+                TextField("", text: $newGuestPort, prompt: Text("Guest"))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(1)
+                    .frame(width: 68)
                 Button("Add", action: addForward)
                     .disabled(running || newHostPort.isEmpty || newGuestPort.isEmpty)
             }

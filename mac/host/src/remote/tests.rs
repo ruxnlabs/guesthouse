@@ -35,6 +35,9 @@ fn launch() -> Launch {
         shared_folder: None,
         extra_disks: vec![],
         network: Default::default(),
+        tpm_state: None,
+        tpm_socket: None,
+        secure_boot: false,
     }
 }
 

@@ -546,4 +546,13 @@ final class AgentModel {
             reason: object["reason"] as? String
         )
     }
+
+    /// Disconnects and retires any idle agent job before an in-app self-update swaps the bundle.
+    func retireBeforeUpdate() async {
+        let pid = link?.peerPID ?? 0
+        link?.close()
+        link = nil
+        connected = false
+        _ = await AgentLauncher.retire(pid: pid)
+    }
 }

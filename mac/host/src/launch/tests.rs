@@ -34,6 +34,9 @@ fn launch() -> Launch {
         shared_folder: None,
         extra_disks: vec![],
         network: Default::default(),
+        tpm_state: None,
+        tpm_socket: None,
+        secure_boot: false,
     }
 }
 
@@ -633,6 +636,23 @@ fn network_modes_forwards_and_custom_mac_build_expected_args() {
     let mut offline = guarded();
     offline.network = NetworkSettings { mode: NetworkMode::None, ..Default::default() };
     let o_args = qemu_args(&offline);
+    assert!(o_args.windows(2).any(|p| p == ["-nic", "none"]));
     assert!(!o_args.contains(&"-netdev".to_string()));
     assert!(!o_args.iter().any(|a| a.contains("virtio-net-pci")));
+}
+
+#[test]
+fn tpm_adds_emulator_chardev_and_tis_device_last() {
+    let mut with_tpm = launch();
+    with_tpm.tpm_socket = Some("/s/Run/win/tpm.sock".into());
+    with_tpm.tpm_state = Some("/m/win/tpm".into());
+    let args = qemu_args(&with_tpm);
+    assert!(args.ends_with(&[
+        "-chardev".to_owned(),
+        "socket,id=tpm,path=/s/Run/win/tpm.sock".to_owned(),
+        "-tpmdev".to_owned(),
+        "emulator,id=tpm0,chardev=tpm".to_owned(),
+        "-device".to_owned(),
+        "tpm-tis-device,tpmdev=tpm0".to_owned(),
+    ]));
 }

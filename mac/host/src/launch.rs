@@ -229,6 +229,12 @@ pub struct Launch {
     pub extra_disks: Vec<ExtraDiskLaunch>,
     /// Networking mode, port forwards, and optional custom MAC.
     pub network: crate::network::NetworkSettings,
+    /// Persistent `swtpm` state directory inside the machine folder, when vTPM 2.0 is enabled.
+    pub tpm_state: Option<PathBuf>,
+    /// Unix socket for QEMU <-> `swtpm`, inside `run_dir`.
+    pub tpm_socket: Option<PathBuf>,
+    /// Whether to boot using Secure Boot firmware (`edk2-aarch64-secure-code.fd`).
+    pub secure_boot: bool,
 }
 
 /// Why a socket cannot live at one of `sockets`, if one is too long for a socket address.
@@ -248,6 +254,9 @@ impl Launch {
         }
         if self.graphics == Graphics::Guarded {
             sockets.extend([&self.host_socket, &self.host_control]);
+        }
+        if let Some(tpm_socket) = &self.tpm_socket {
+            sockets.push(tpm_socket);
         }
         let sockets: Vec<&Path> = sockets.into_iter().map(PathBuf::as_path).collect();
         if let Some(problem) = socket_problem(&sockets) {
@@ -339,7 +348,7 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         nic_device += &format!(",mac={}", qemu_value(mac));
     }
     match launch.network.mode {
-        crate::network::NetworkMode::None => {}
+        crate::network::NetworkMode::None => add(&["-nic", "none"]),
         crate::network::NetworkMode::Nat => {
             let mut net = NETWORK.to_string();
             for fwd in &launch.network.forwards {
@@ -468,6 +477,17 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         }
         add(&["-drive", &drive]);
         add(&["-device", &format!("nvme,drive={drive_id},serial={drive_id}")]);
+    }
+    if let Some(tpm_socket) = &launch.tpm_socket {
+        let sock = value(tpm_socket);
+        add(&[
+            "-chardev",
+            &format!("socket,id=tpm,path={sock}"),
+            "-tpmdev",
+            "emulator,id=tpm0,chardev=tpm",
+            "-device",
+            "tpm-tis-device,tpmdev=tpm0",
+        ]);
     }
     args
 }

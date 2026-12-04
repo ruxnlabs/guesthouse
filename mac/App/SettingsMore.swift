@@ -76,40 +76,72 @@ enum UpdateCheck {
         let at = UserDefaults.standard.double(forKey: SettingsKey.updateCheckedAt)
         return (UpdateState(json: found), at > 0 ? Date(timeIntervalSince1970: at) : nil)
     }
+
+    static var keptInstallInfo: UpdateInstallInfo? {
+        guard let found = UserDefaults.standard.string(forKey: SettingsKey.updateFound) else { return nil }
+        return UpdateInstallInfo(json: found)
+    }
 }
 
-/// Updates: which version this is, whether a newer one is out (the shared check, the same the Linux
-/// and Windows apps use), and where to get it. It does not download or install anything. A machine's
-/// driver is updated from its own page (`DriverSection`).
+/// Updates: which version this is, whether a newer one is out, verified self-update when the
+/// release includes a signed `.dmg`, and the bundled `guesthouse-vm` CLI path.
 struct UpdatesSettings: View {
+    @Environment(Library.self) private var library
     @AppStorage(SettingsKey.autoCheckUpdates) private var auto = true
     @AppStorage(SettingsKey.nightlyChannel) private var nightly = false
     @State private var state = UpdateCheck.kept?.state
+    @State private var installInfo = UpdateCheck.keptInstallInfo
     @State private var checkedAt = UpdateCheck.kept?.at
     @State private var checking = false
+    @State private var installing = false
+    @State private var confirmInstall = false
+    @State private var installError: String?
+    @State private var copiedCLI = false
+
+    private var cliPath: String {
+        Bundle.main.bundleURL
+            .appending(path: "Contents/Helpers/guesthouse-vm")
+            .path(percentEncoded: false)
+    }
+
+    private var cliExists: Bool {
+        FileManager.default.isExecutableFile(atPath: cliPath)
+    }
 
     var body: some View {
         Form {
             Section("Guesthouse") {
                 LabeledContent {
                     HStack {
-                        if checking { ProgressView().controlSize(.small) }
-                        if case .newer(_, let page) = state, let url = URL(string: page) {
-                            Link("Open Its Page", destination: url)
+                        if checking || installing { ProgressView().controlSize(.small) }
+                        if case .newer(let version, let page) = state {
+                            if let info = installInfo, info.canInstall, info.version == version {
+                                Button("Install Update…") {
+                                    installError = nil
+                                    confirmInstall = true
+                                }
+                                .disabled(checking || installing)
+                            }
+                            if let url = URL(string: page) {
+                                Link("Open Its Page", destination: url)
+                            }
                         }
-                        Button("Check Now", action: check).disabled(checking)
+                        Button("Check Now", action: check).disabled(checking || installing)
                     }
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text((state ?? .cantTell).headline(current: AppInfo.version))
                         Text(state.map { $0.detail(lastChecked: checkedAt) }
-                             ?? String(localized: "Not checked yet. Check Now looks once, and nothing is downloaded."))
+                             ?? String(localized: "Not checked yet. Check Now looks once, and nothing is downloaded until you choose Install Update."))
                             .font(.callout).foregroundStyle(.secondary)
                     }
                 }
+                if let installError {
+                    Text(installError).font(.callout).foregroundStyle(.red)
+                }
                 Toggle("Check for updates by itself", isOn: $auto)
                 Toggle("Look for nightly builds", isOn: $nightly)
-                Text("A nightly build is made from the newest source each night. It is for trying what is new, and it may be broken. Nothing is downloaded either way.")
+                Text("A nightly build is made from the newest source each night. It is for trying what is new, and it may be broken.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -118,16 +150,76 @@ struct UpdatesSettings: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
+            Section("Command-line tool") {
+                LabeledContent("guesthouse-vm") {
+                    if cliExists {
+                        Button(copiedCLI ? "Copied" : "Copy PATH Command") {
+                            let cmd = Phase6Text.shellQuotedDirectory(forExecutablePath: cliPath)
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(cmd, forType: .string)
+                            copiedCLI = true
+                        }
+                    } else {
+                        Text("Unavailable in this build").foregroundStyle(.secondary)
+                    }
+                }
+                Text(cliPath)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
+        .confirmationDialog(
+            "Install Guesthouse Update?",
+            isPresented: $confirmInstall,
+            titleVisibility: .visible
+        ) {
+            Button("Install and Relaunch") { performInstall() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            if case .newer(let version, _) = state {
+                Text(Phase6Text.installConfirmationMessage(version: version, size: installInfo?.size))
+            }
+        }
     }
 
     private func check() {
         checking = true
+        installError = nil
         Task {
             state = await UpdateCheck.run()
+            installInfo = UpdateCheck.keptInstallInfo
             checkedAt = .now
             checking = false
+        }
+    }
+
+    private func performInstall() {
+        let runningNames = library.machines
+            .filter { library.status(of: $0).isAlive }
+            .map(\.name)
+        if !runningNames.isEmpty {
+            installError = Phase6Text.runningBlockedMessage(machineNames: runningNames)
+            return
+        }
+        let bundlePath = Bundle.main.bundleURL.path(percentEncoded: false)
+        let current = AppInfo.version
+        let isNightly = nightly
+        installing = true
+        installError = nil
+        Task {
+            let result = await Task.detached {
+                Core.installUpdate(currentVersion: current, nightly: isNightly, bundlePath: bundlePath)
+            }.value
+            installing = false
+            switch result {
+            case .failure(let err):
+                installError = err.message
+            case .success:
+                await library.agent.retireBeforeUpdate()
+                NSApp.terminate(nil)
+            }
         }
     }
 }

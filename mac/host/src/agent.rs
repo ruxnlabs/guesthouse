@@ -33,6 +33,7 @@ mod pairing;
 mod share;
 mod shared_folder;
 mod start_over;
+mod tpm;
 
 /// The pid file in a machine's run folder, which also tells snapshots the machine runs.
 pub const PID_FILE: &str = "machine.pid";
@@ -617,6 +618,35 @@ impl Agent {
             );
         }
         let mut launch = Launch { sound, tso, ..launch.clone() };
+        if launch.secure_boot {
+            let mut dirs = Vec::new();
+            if let Some(qdir) = qemu.parent() {
+                if let Some(contents) = qdir.parent() {
+                    dirs.push(contents.join("Resources/qemu"));
+                }
+                dirs.push(qdir.to_path_buf());
+            }
+            if let Some(fw) = &self.shared.config.install.firmware_dir {
+                dirs.push(fw.clone());
+            }
+            launch.firmware_code = crate::security::find_secure_boot_firmware(
+                Path::new(&machine.folder),
+                &dirs,
+                self.shared.config.signed,
+            )
+            .ok_or_else(|| {
+                "Secure Boot is enabled, but edk2-aarch64-secure-code.fd was not found.".to_owned()
+            })?;
+        }
+        if launch.tpm_socket.is_some() {
+            let exe = std::env::current_exe().and_then(fs::canonicalize).ok();
+            if crate::security::find_swtpm(exe.as_deref(), self.shared.config.signed).is_none() {
+                return Err(
+                    "Virtual TPM 2.0 is enabled, but swtpm was not found (install with: brew install swtpm)."
+                        .to_owned(),
+                );
+            }
+        }
         let host = match launch.graphics {
             Graphics::Qemu => None,
             Graphics::Guarded => Some(self.check_guarded(&qemu, pvg_host)?),
@@ -631,20 +661,34 @@ impl Agent {
             &launch.clipboard_socket,
             &launch.guest_agent_socket,
             &run_dir.join(PID_FILE),
+            &run_dir.join(crate::security::TPM_PID_FILE),
+            &run_dir.join(crate::security::TPM_SOCKET),
         ] {
             let _ = fs::remove_file(stale);
         }
         crate::throwaway::prepare_run(machine, &mut launch)?;
         let Some(host) = host else {
-            return self.spawn_qemu(id, run, &launch, &qemu).inspect_err(|_| {
-                crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, &run_dir, false);
-            });
+            return self
+                .start_tpm(&launch)
+                .and_then(|()| {
+                    self.spawn_qemu(id, run, &launch, &qemu).inspect_err(|_| self.stop_tpm(&run_dir))
+                })
+                .inspect_err(|_| {
+                    crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, &run_dir, false);
+                });
         };
         let agent = self.clone();
         let (id, launch) = (id.to_string(), launch);
         thread::spawn(move || {
             let started = agent.start_host(&id, run, &launch, &host).and_then(|()| {
-                agent.spawn_qemu(&id, run, &launch, &qemu).inspect_err(|_| agent.stop_host(&id))
+                agent
+                    .start_tpm(&launch)
+                    .and_then(|()| {
+                        agent.spawn_qemu(&id, run, &launch, &qemu).inspect_err(|_| {
+                            agent.stop_tpm(&launch.run_dir);
+                        })
+                    })
+                    .inspect_err(|_| agent.stop_host(&id))
             });
             if let Err(reason) = started {
                 crate::throwaway::cleanup_after_stop(
@@ -704,6 +748,7 @@ impl Agent {
         };
         self.share_stop(id);
         self.stop_host(id);
+        self.stop_tpm(run_dir);
         crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, run_dir, true);
         self.apply(id, Some(run), event);
     }
@@ -788,6 +833,7 @@ impl Agent {
         self.share_stop(id);
         self.stop_host(id);
         if let Some(run_dir) = pid_file.parent() {
+            self.stop_tpm(run_dir);
             crate::throwaway::cleanup_after_stop(&self.shared.config.machines, id, run_dir, true);
         }
         self.apply(id, Some(run), Event::Exited { clean: true, reason: String::new() });
