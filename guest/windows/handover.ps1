@@ -130,8 +130,9 @@ if ($task) {
     }
 } elseif ($Program -and (Get-ServiceProgram $serviceName) -ne $Program) {
     # The service keeps its program, and starts with Windows, until the new one's agent has listened.
+    # The program it had stays until the service's own agent has listened with the new one.
+    $had = Get-ServiceProgram $serviceName
     $proven = $false
-    $why = ''
     try {
         Remove-Trial
         if ((Get-Service -Name $serviceName).Status -ne 'Stopped') { Stop-Service -Name $serviceName -Force }
@@ -141,15 +142,23 @@ if ($task) {
         if (-not (Wait-ServiceAgent $trialName $AgentPort)) { throw "the new program's agent did not listen within $UpSeconds s" }
         Remove-Trial
         Set-ServiceProgram $serviceName $Program
+        Start-Service -Name $serviceName
+        if (-not (Wait-ServiceAgent $serviceName $AgentPort)) { throw "the service's agent did not listen with the new program within $UpSeconds s" }
         $proven = $true
     } catch {
         $why = $_.Exception.Message
         Remove-Trial
+        try {
+            if ($had -and (Get-ServiceProgram $serviceName) -ne $had) {
+                Stop-Service -Name $serviceName -Force -ErrorAction SilentlyContinue
+                Set-ServiceProgram $serviceName $had
+            }
+            Start-Service -Name $serviceName
+        } catch { $why += "; the service did not start: $($_.Exception.Message)" }
     }
-    try { Start-Service -Name $serviceName } catch { $why = (@($why, "the service did not start: $($_.Exception.Message)") -ne '') -join '; ' }
     if ($proven) {
         Remove-Before $Old
-        Write-Line $(if ($why) { "handed over, but $why" } else { 'handed over' })
+        Write-Line 'handed over'
     } else {
         Write-Line "FAILED: $why; the service runs the program it had"
     }

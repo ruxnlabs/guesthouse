@@ -72,6 +72,15 @@ fn a_hand_over_is_waited_for_to_its_end_and_its_word_logged() {
     assert!(log.contains("guest tools: hand-over: 2026-12-03T18:00:00 handed over"), "{log}");
 }
 
+/// A hand-over that ended without writing its own word leaves the line written before it began last,
+/// which isn't taken for a word of this one.
+#[test]
+fn a_hand_over_that_wrote_nothing_is_logged_so() {
+    let scratch = Scratch::new();
+    let (_, log) = kept(&scratch, &["handing over (agent 100)", "2026-12-03T18:00:00 handing over\r\n"]);
+    assert!(log.contains("guest tools: hand-over: it ended without saying how it went"), "{log}");
+}
+
 /// One a start before began is waited for too, and one that doesn't end in time is logged.
 #[test]
 fn a_hand_over_that_does_not_end_is_logged() {

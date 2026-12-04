@@ -36,19 +36,19 @@ function Test-Ours([string]$Text) {
     $false
 }
 
-# What runs Guesthouse's programs, or its scripts with -File or &: the agent, and the helpers in
-# people's sessions. Not this, which runs from there too, nor what started it.
+# What runs Guesthouse's programs, or its scripts as PowerShell's own, the first -File or &: the
+# agent, and the helpers in people's sessions. Not this, which runs from there too, nor what started
+# it.
 function Stop-FromFolders {
     $processes = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
     $ours = @()
     for ($id = $PID; $id -and $ours -notcontains $id; $id = ($processes | Where-Object ProcessId -eq $id).ParentProcessId) {
         $ours += $id
     }
-    $runsScript = '(?i)(-File\s+"?|& '')(' + (($folders | ForEach-Object { [regex]::Escape($_.TrimEnd('\') + '\') }) -join '|') + ')'
     $processes |
         Where-Object {
-            $line = "$($_.CommandLine)"
-            $ours -notcontains $_.ProcessId -and ((Test-Ours "$($_.ExecutablePath)") -or ($line -match $runsScript -and (Test-Ours $line)))
+            $script = if ("$($_.CommandLine)" -match '(?i)(?:-File\s+"?|& '')([^"'']+)') { $Matches[1] } else { '' }
+            $ours -notcontains $_.ProcessId -and ((Test-Ours "$($_.ExecutablePath)") -or ($script -and (Test-Ours $script)))
         } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }

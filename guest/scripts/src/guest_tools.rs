@@ -149,6 +149,14 @@ impl Tools {
                     Note \"new service $Name $StartupType $BinaryPathName\"
                 }}
                 function sc.exe {{ Note \"sc $args\" }}
+                function Get-Acl {{
+                    [CmdletBinding()] param($LiteralPath)
+                    $rules = [pscustomobject]@{{ Of = $LiteralPath }}
+                    $rules | Add-Member -MemberType ScriptMethod -Name GetSecurityDescriptorSddlForm -Value {{ \"rules of $(Split-Path -Leaf $this.Of)\" }}
+                    $rules | Add-Member -MemberType ScriptMethod -Name SetSecurityDescriptorSddlForm -Value {{ param($Sddl, $Sections) $this.Of = \"$($this.Of) given $Sddl\" }}
+                    $rules
+                }}
+                function Set-Acl {{ [CmdletBinding()] param($LiteralPath, $AclObject) Note \"set $(Split-Path -Leaf $AclObject.Of)\" }}
                 function New-ItemProperty {{ [CmdletBinding()] param($Path, $Name, $Value, $PropertyType, [switch]$Force) Note \"entry $Name=$Value\" }}
                 function Add-Type {{
                     [CmdletBinding()] param($TypeDefinition, $ReferencedAssemblies, $OutputAssembly, $OutputType, [switch]$IgnoreWarnings)
@@ -462,6 +470,20 @@ fn an_older_guests_folder_moves_first() {
         "{said}"
     );
     assert!(!data.join("token.txt.new").exists());
+    assert!(
+        did.contains(&"set setmode.txt.part given rules of setmode.txt"),
+        "the file it fills keeps its rules: {said}"
+    );
+    let parts = |place: &PathBuf| {
+        fs::read_dir(place.join("cap"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+            .count()
+    };
+    assert_eq!(parts(&data), 0, "{said}");
+    let log = fs::read_to_string(data.join("handover.log")).unwrap();
+    assert!(log.trim_end().ends_with(" handing over"), "the hand-over's own word comes after this: {log}");
     for (place, name, text) in [
         (&program, "setmode.ps1", "setmode 2"),
         (&program, "nv-store.ps1", "copy the store"),

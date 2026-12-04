@@ -5,7 +5,8 @@ use crate::{Scratch, guest_script, quote, run, shell};
 use std::fs;
 
 /// Everything of Guesthouse's goes, and nothing that isn't: a task of someone else's, a process
-/// that runs from elsewhere or only names a file in the folders, a firewall rule Guesthouse didn't
+/// that runs from elsewhere or only names a file in the folders, even after -File as another
+/// script's argument, a firewall rule Guesthouse didn't
 /// make, and what the Mac host keeps in the same folders, with its task and its running helper. The
 /// uninstall runs from Guesthouse's folder too, and neither it nor what started it is stopped.
 #[test]
@@ -56,6 +57,7 @@ fn guesthouses_part_goes_and_nothing_else() {
                 [pscustomobject]@{{ ProcessId = 40; ParentProcessId = 500; CommandLine = 'powershell.exe -File \"' + {program_in} + '\\agent.ps1\"' }}
                 [pscustomobject]@{{ ProcessId = 41; ParentProcessId = 1; CommandLine = 'notepad.exe C:\\notes.txt' }}
                 [pscustomobject]@{{ ProcessId = 43; ParentProcessId = 1; CommandLine = 'notepad.exe ' + {data_in} + '\\handover.log' }}
+                [pscustomobject]@{{ ProcessId = 46; ParentProcessId = 1; CommandLine = 'powershell.exe -File C:\\Tools\\copy.ps1 -File \"' + {program_in} + '\\agent.ps1\"' }}
                 [pscustomobject]@{{ ProcessId = 44; ParentProcessId = 1; ExecutablePath = {program_in} + '\\guesthouse-clipboard.exe' }}
                 [pscustomobject]@{{ ProcessId = 45; ParentProcessId = 1; ExecutablePath = {program_in} + '\\app-windows.exe' }}
                 [pscustomobject]@{{ ProcessId = 42; ParentProcessId = 1; CommandLine = $null }}

@@ -15,11 +15,17 @@ param(
     [switch]$AnyMachine
 )
 # Every VM of Guesthouse's has the virtio serial controller the agent's port is on, and a PC that also
-# starts this Windows has none, so there the agent ends before it listens, however it was started.
-# Windows' list of devices has to say so: without the list it goes on.
+# starts this Windows has none, so the agent listens only once Windows' list of devices has shown it
+# the controller, however it was started. The list is read a few times, as one read can fail. The
+# service starts an agent that ended again, and the tasks start one at the next boot.
 if (-not $AnyMachine) {
-    $devices = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue)
-    if ($devices.Count -and -not ($devices | Where-Object { $_.InstanceId -match '^PCI\\VEN_1AF4&DEV_10[04]3&' })) { exit 3 }
+    $controller = $null
+    for ($try = 0; $try -lt 5 -and -not $controller; $try++) {
+        if ($try) { Start-Sleep -Seconds 2 }
+        $controller = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+            Where-Object { $_.InstanceId -match '^PCI\\VEN_1AF4&DEV_10[04]3&' }
+    }
+    if (-not $controller) { exit 3 }
 }
 # How long a connection has to send its whole first line. Connections wait for theirs side by side, so
 # one that is slow to send, or sends nothing, holds up no other.

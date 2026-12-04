@@ -13,6 +13,8 @@ struct Guest {
     service_running: bool,
     /// The programs whose agents listen on the network, by what is in them.
     listening: Vec<&'static str>,
+    /// Whether the service's own agent, unlike the trial's, doesn't listen with the new program.
+    service_refuses_new: bool,
 }
 
 struct Handover {
@@ -87,6 +89,7 @@ impl Handover {
                 {task}
                 $global:services = @{{ GuesthouseAgent = @{{ Running = ${running}; Path = '\"' + {first} + '\" \"data\"'; Id = 500 }} }}
                 $global:listening = @({listening})
+                $global:refuses = ${refuses}
                 function Start-Sleep {{ [CmdletBinding()] param($Seconds) }}
                 function Get-ScheduledTask {{ [CmdletBinding()] param([string]$TaskName) if ($TaskName -eq 'gpupv-agent') {{ $global:task }} }}
                 function New-ScheduledTaskAction {{ [CmdletBinding()] param($Execute, $Argument) [pscustomobject]@{{ Execute = $Execute; Arguments = $Argument }} }}
@@ -123,7 +126,9 @@ impl Handover {
                 # The agent of a running service whose program is one that works listens, as process 600.
                 function Get-Listening {{
                     foreach ($service in $global:services.Values) {{
-                        if ($service.Running -and $global:listening -contains [IO.File]::ReadAllText(($service.Path -split '\"')[1])) {{ return $service }}
+                        $program = [IO.File]::ReadAllText(($service.Path -split '\"')[1])
+                        if ($global:refuses -and $service.Id -eq 500 -and $program -eq 'service 2') {{ continue }}
+                        if ($service.Running -and $global:listening -contains $program) {{ return $service }}
                     }}
                 }}
                 function Get-NetTCPConnection {{ [CmdletBinding()] param($LocalPort, $State) if (Get-Listening) {{ [pscustomobject]@{{ OwningProcess = 600 }} }} }}
@@ -148,6 +153,7 @@ impl Handover {
                 running = guest.service_running,
                 first = quote(&self.exe(1)),
                 listening = listening.join(", "),
+                refuses = guest.service_refuses_new,
                 agent = self.agent(),
                 script = quote(&guest_script("handover.ps1")),
                 data = quote(&self.data()),
@@ -335,4 +341,41 @@ fn a_new_service_program_that_fails_is_only_tried() {
         "{}",
         handover.log()
     );
+}
+
+/// A new program the trial's agent listened with, but the service's own doesn't: the service gets
+/// the program it had back, and neither program goes.
+#[test]
+fn a_new_program_the_service_itself_fails_with_is_taken_back() {
+    if shell().is_none() {
+        return;
+    }
+    let handover = Handover::new();
+    let guest = Guest {
+        service_running: true,
+        listening: vec!["service 1", "service 2"],
+        service_refuses_new: true,
+        ..Guest::default()
+    };
+    let said = handover.run(&guest, 2);
+    assert_eq!(
+        did(&said)[5..],
+        [
+            "Change GuesthouseAgent",
+            "start GuesthouseAgent with service 2",
+            "stop service GuesthouseAgent",
+            "Change GuesthouseAgent",
+            "start GuesthouseAgent with service 1",
+            "unregister guesthouse-handover"
+        ],
+        "{said}"
+    );
+    assert!(
+        handover.log().contains(
+            "FAILED: the service's agent did not listen with the new program within 3 s; the service runs the program it had"
+        ),
+        "{}",
+        handover.log()
+    );
+    assert_eq!(handover.left(), ["guesthouse-agent-1.exe", "guesthouse-agent-2.exe"]);
 }

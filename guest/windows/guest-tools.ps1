@@ -74,17 +74,20 @@ function Move-OldFolder {
     $copied = 0
     foreach ($file in @(Get-ChildItem -LiteralPath $old -Recurse -File -Force)) {
         $to = Get-NewPlace $file.FullName.Substring($old.Length).TrimStart('\', '/')
-        if (Test-Path -LiteralPath $to) {
-            # One a start made empty first, as guest-rights.ps1 does the session scripts' results,
-            # takes what was in the old one, and keeps its own rules.
-            if ((Get-Item -LiteralPath $to).Length -eq 0 -and $file.Length -gt 0) {
-                [IO.File]::WriteAllBytes($to, [IO.File]::ReadAllBytes($file.FullName))
-                $copied++
-            }
-            continue
-        }
+        # One a start made empty first, as guest-rights.ps1 does the session scripts' results, takes
+        # what was in the old one, with its own rules.
+        $fill = (Test-Path -LiteralPath $to) -and (Get-Item -LiteralPath $to).Length -eq 0 -and $file.Length -gt 0
+        if ((Test-Path -LiteralPath $to) -and -not $fill) { continue }
+        # By way of a copy renamed into place, so a move cut short leaves no part of a file there.
+        $part = "$to.part"
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
-        Copy-Item -LiteralPath $file.FullName -Destination $to -Force
+        Copy-Item -LiteralPath $file.FullName -Destination $part -Force
+        if ($fill) {
+            $rules = Get-Acl -LiteralPath $part
+            $rules.SetSecurityDescriptorSddlForm((Get-Acl -LiteralPath $to).GetSecurityDescriptorSddlForm('Access'), 'Access')
+            Set-Acl -LiteralPath $part -AclObject $rules
+        }
+        Move-Item -LiteralPath $part -Destination $to -Force
         $copied++
     }
     if ($copied) { "moved $copied from $old" }
@@ -203,6 +206,8 @@ try {
         $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
             -Argument ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Data "{1}" -Old "{2}" -Program "{3}"' -f (Join-Path $program 'handover.ps1'), $data, $old, $serviceProgram)
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+        # What the hand-over says comes after this, so a word it couldn't write isn't taken from one before.
+        Add-Content -LiteralPath (Join-Path $data 'handover.log') -Value "$((Get-Date).ToString('s')) handing over"
         Register-ScheduledTask -TaskName $handoverTask -Action $action -User 'SYSTEM' -RunLevel Highest -Settings $settings -Force | Out-Null
         Start-ScheduledTask -TaskName $handoverTask
         "handing over$(Get-Notes) (agent $PID)"

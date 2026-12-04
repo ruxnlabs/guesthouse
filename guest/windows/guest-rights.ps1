@@ -56,7 +56,8 @@ function Test-Inherits($Rules, $Owner) {
 # name for a file, and anything else gets only what the folder gives it, with the folder's owner.
 # With -LinksOnly it only takes links and second names away, which goes first: Windows carries the
 # folder's new rules down to what is in it, and so to a file outside through a second name. The
-# file it is told to leave keeps its own rules, which were never the folder's: the token's.
+# files it is told to leave keep their own rules, which were never the folder's: the token's, and
+# the copy a move writes before it renames it into place.
 function Repair-Inside([string]$Folder, $Owner, [switch]$LinksOnly, [string]$Leave) {
     foreach ($item in @(Get-ChildItem -LiteralPath $Folder -Force)) {
         if (Test-Link $item) {
@@ -73,7 +74,7 @@ function Repair-Inside([string]$Folder, $Owner, [switch]$LinksOnly, [string]$Lea
             if ($item.PSIsContainer) { Repair-Inside $item.FullName $Owner -LinksOnly }
             continue
         }
-        if ($item.FullName -eq $Leave) { continue }
+        if ($Leave -and $item.FullName.StartsWith($Leave, [StringComparison]::OrdinalIgnoreCase)) { continue }
         try {
             $rules = Get-Acl -LiteralPath $item.FullName
             if (-not (Test-Inherits $rules $Owner)) {

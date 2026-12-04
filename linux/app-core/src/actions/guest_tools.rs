@@ -30,6 +30,9 @@ const TOOLS_SECONDS: u64 = 120;
 /// The answers after which a hand-over runs: one this start began, and one a start before began.
 const HAND_OVER_UNDER_WAY: [&str; 2] = ["handing over", HANDOVER_RUNNING];
 const HANDOVER_RUNNING: &str = "handover running";
+/// What guest-tools.ps1 writes in handover.log before it starts a hand-over, which is then the last
+/// line only if the hand-over wrote nothing of its own.
+const HANDOVER_BEGUN: &str = " handing over";
 /// The service's agent ends itself for a new one after this answer.
 const AGENT_UPDATED: &str = "agent updated";
 /// What follows every answer: the process of the agent that ran it.
@@ -52,6 +55,9 @@ pub(super) fn keep_guest_tools(task: &Task) {
     // says that an agent serves.
     if HAND_OVER_UNDER_WAY.iter().any(|answer| said.starts_with(answer)) {
         match wait_for_hand_over(task) {
+            Some(verdict) if verdict.ends_with(HANDOVER_BEGUN) => {
+                note(task, "hand-over: it ended without saying how it went")
+            }
             Some(verdict) => note(task, &format!("hand-over: {verdict}")),
             None => note(task, &format!("no end of the hand-over within {} s", NEW_AGENT_WAIT.as_secs())),
         }

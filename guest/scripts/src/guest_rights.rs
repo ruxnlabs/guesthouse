@@ -138,14 +138,15 @@ fn the_token_keeps_its_rules_when_it_changes() {
 }
 
 /// The folder's repair puts every file under the folder's rules but the token, whose own rules come
-/// after it, so the token never has the folder's for a moment. Windows' rules are stood in.
+/// after it, so the token never has the folder's for a moment, and the copy of it a move cut short
+/// left. Windows' rules are stood in.
 #[test]
 fn the_repair_leaves_the_token_to_its_own_rules() {
     let Some(shell) = shell() else { return };
     let scratch = Scratch::new();
     let root = scratch.path("folder");
     std::fs::create_dir_all(&root).unwrap();
-    for name in ["token.txt", "agent.ps1"] {
+    for name in ["token.txt", "token.txt.new", "agent.ps1"] {
         std::fs::write(root.join(name), name).unwrap();
     }
     let said = run_with(
