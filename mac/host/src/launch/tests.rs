@@ -27,6 +27,7 @@ fn launch() -> Launch {
         input_socket: "/s/Run/win/input.sock".into(),
         remote_socket: "/s/Run/win/remote.sock".into(),
         clipboard_socket: "/s/Run/win/clip.sock".into(),
+        guest_agent_socket: "/s/Run/win/agent.sock".into(),
         graphics: Graphics::Qemu,
         host_socket: "/s/Run/win/host.sock".into(),
         host_control: "/s/Run/win/control.sock".into(),
@@ -40,14 +41,18 @@ fn guarded() -> Launch {
     Launch { graphics: Graphics::Guarded, ..launch() }
 }
 
-/// The clipboard's port, which a Windows or Linux machine gets after everything run.sh has.
-const CLIPBOARD_PORT_ARGS: [&str; 6] = [
+/// The clipboard and guest-agent ports, which a Windows or Linux machine gets after everything run.sh has.
+const CLIPBOARD_PORT_ARGS: [&str; 10] = [
     "-device",
     "virtio-serial-pci,id=ports",
     "-chardev",
     "socket,id=clipboard,path=/s/Run/win/clip.sock,server=on,wait=off",
     "-device",
     "virtserialport,chardev=clipboard,name=com.ruxn.guesthouse.clipboard",
+    "-chardev",
+    "socket,id=guestagent,path=/s/Run/win/agent.sock,server=on,wait=off",
+    "-device",
+    "virtserialport,chardev=guestagent,name=com.ruxn.guesthouse.agent",
 ];
 
 fn with_clipboard_port<T: ToString>(run_sh: &[T]) -> Vec<String> {
@@ -380,6 +385,7 @@ fn a_comma_in_a_path_stays_part_of_the_path() {
         input_socket: at("input.sock"),
         remote_socket: at("remote.sock"),
         clipboard_socket: at("clip.sock"),
+        guest_agent_socket: at("agent.sock"),
         host_socket: at("host.sock"),
         ..guarded()
     };

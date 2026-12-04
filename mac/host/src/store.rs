@@ -159,6 +159,8 @@ pub struct Machine {
     pub qmp: Option<String>,
     /// The socket of a Linux or Windows machine's clipboard port, if the agent starts it.
     pub clipboard: Option<String>,
+    /// The socket of a Linux or Windows machine's guest agent port, if the agent starts it.
+    pub guest_agent: Option<String>,
     /// Where it stands as the store knows it (always off); the agent knows better once it runs.
     pub state: State,
     /// The machine's own folder.
@@ -291,6 +293,10 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
             .as_ref()
             .filter(|launch| crate::launch::has_clipboard_port(&launch.kind))
             .map(|launch| launch.clipboard_socket.display().to_string()),
+        guest_agent: launch
+            .as_ref()
+            .filter(|launch| crate::launch::has_clipboard_port(&launch.kind))
+            .map(|launch| launch.guest_agent_socket.display().to_string()),
         state: State::Off,
         folder: folder.display().to_string(),
         startable: launch.is_some(),
@@ -495,6 +501,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         input_socket: run_dir.join("input.sock"),
         remote_socket: run_dir.join("remote.sock"),
         clipboard_socket: run_dir.join("clip.sock"),
+        guest_agent_socket: run_dir.join("agent.sock"),
         shared_folder: None,
         extra_disks: settings
             .extra_disks

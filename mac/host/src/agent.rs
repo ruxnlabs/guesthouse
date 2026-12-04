@@ -625,6 +625,7 @@ impl Agent {
             &launch.input_socket,
             &launch.remote_socket,
             &launch.clipboard_socket,
+            &launch.guest_agent_socket,
             &run_dir.join(PID_FILE),
         ] {
             let _ = fs::remove_file(stale);

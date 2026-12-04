@@ -182,6 +182,9 @@ systemctl enable @SERVICE@ || fail service
 install -D -m 0755 "$here/@SHARE_RUNNER@" /usr/local/sbin/guesthouse-share || fail service
 install -D -m 0644 "$here/@SHARE_SERVICE@" /etc/systemd/system/@SHARE_SERVICE@ || fail service
 systemctl enable @SHARE_SERVICE@ || fail service
+install -D -m 0755 "$here/@AGENT_RUNNER@" /usr/local/sbin/@AGENT_RUNNER@ || fail service
+install -D -m 0644 "$here/@AGENT_SERVICE@" /etc/systemd/system/@AGENT_SERVICE@ || fail service
+systemctl enable @AGENT_SERVICE@ || fail service
 echo "$account" > /etc/guesthouse/desktop-user
 case $desktop in gnome | plasma) echo "$desktop" > /etc/guesthouse/desktop ;; esac
 cat > /etc/default/keyboard <<EOF
@@ -226,6 +229,8 @@ pub(super) fn fill(script: &str) -> String {
         .replace("@SERVICE@", super::ubuntu::DRIVER_SERVICE_FILE)
         .replace("@SHARE_RUNNER@", super::ubuntu::SHARE_RUNNER_FILE)
         .replace("@SHARE_SERVICE@", super::ubuntu::SHARE_SERVICE_FILE)
+        .replace("@AGENT_RUNNER@", super::ubuntu::AGENT_RUNNER_FILE)
+        .replace("@AGENT_SERVICE@", super::ubuntu::AGENT_SERVICE_FILE)
 }
 
 #[cfg(test)]

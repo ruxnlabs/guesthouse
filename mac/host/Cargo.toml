@@ -41,6 +41,10 @@ guesthouse-share-core.workspace = true
 guesthouse-carry-core.workspace = true
 # Shared settings validation (MAC addresses, interface names).
 guesthouse-settings-core.workspace = true
+# Shared idle judging, Lean Windows definitions, and Windows exclusion rules.
+guesthouse-idle-core.workspace = true
+guesthouse-recipes-core.workspace = true
+guesthouse-guest-names-core.workspace = true
 # A machine's snapshots: their names, how many, and the index of each one's folder of clones.
 guesthouse-snapshot-core.workspace = true
 # Whether a newer Guesthouse is out, for every host.

@@ -263,6 +263,7 @@ mod tests {
             frames: None,
             qmp: None,
             clipboard: None,
+            guest_agent: None,
             state: State::Off,
             folder: machine_dir.display().to_string(),
             startable: false,

@@ -431,12 +431,27 @@ impl RealSteps<'_> {
                 files.push(first_start.clone());
                 files.push(start_task.clone());
                 files.push(status_file.clone());
-                // The clipboard's helper and its entries, which the first logon runs from the stick.
+                // The clipboard's helper and its entries, plus the guest agent scripts, which first logon runs from the stick.
                 let mut helper = Vec::new();
                 for (name, text) in windows::clipboard_files() {
                     let path = folder.join(name);
                     fs::write(&path, text)
                         .map_err(|e| StepError::new(format!("Cannot write the clipboard's helper: {e}")))?;
+                    helper.push(path);
+                }
+                for (name, text) in [
+                    (
+                        crate::guest_channel::scripts::WIN_AGENT_FILE,
+                        crate::guest_channel::scripts::WIN_AGENT_SCRIPT,
+                    ),
+                    (
+                        crate::guest_channel::scripts::WIN_INSTALL_FILE,
+                        crate::guest_channel::scripts::WIN_INSTALL_SCRIPT,
+                    ),
+                ] {
+                    let path = folder.join(name);
+                    fs::write(&path, text)
+                        .map_err(|e| StepError::new(format!("Cannot write the guest agent helper: {e}")))?;
                     helper.push(path);
                 }
                 files.extend(helper.iter().cloned());
