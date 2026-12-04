@@ -1,0 +1,528 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/airconv/dxil_lower_sm66.cpp b/src/airconv/dxil_lower_sm66.cpp
+new file mode 100644
+index 0000000..54e0f1e
+--- /dev/null
++++ b/src/airconv/dxil_lower_sm66.cpp
+@@ -0,0 +1,284 @@
++/*
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++// SM 6.6 resource handles, lowered to the SM 6.0 form the rest of the DXIL front end reads.
++//
++// drop_annotations, lower_bound_handles and lower_heap_handles are adapted from mullion
++// (https://github.com/dttdrv/mullion, src/airconv/dxil_converter.cpp, LGPL-2.1-or-later).
++// Changes here: the entry point's resource list is updated as well as dx.resources (this
++// front end reads the resources from dx.entryPoints), and annotations left on other handle
++// values (selects, phis) are dropped too.
++
++#include "dxil_lower_sm66.hpp"
++#include "dxbc_converter.hpp"
++#include "nt/dxil_constants.hpp"
++
++#include "llvm/ADT/STLExtras.h"
++#include "llvm/IR/Constants.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/Metadata.h"
++#include "llvm/IR/Module.h"
++
++#include <array>
++#include <map>
++#include <tuple>
++#include <vector>
++
++using namespace llvm;
++
++namespace dxmt::dxil {
++
++// defined in nt/dxil_converter_base.cpp
++llvm::Error unsupported(llvm::StringRef what);
++
++namespace {
++
++// dx.resources lists the classes in this order
++enum ClassIndex : uint32_t { kSRV = 0, kUAV = 1, kCBV = 2, kSampler = 3 };
++
++// DXIL ResourceKind values this file needs
++constexpr uint32_t kKindRawBuffer = 11;
++constexpr uint32_t kKindStructuredBuffer = 12;
++constexpr uint32_t kKindCBuffer = 13;
++constexpr uint32_t kKindSampler = 14;
++
++uint64_t
++md_uint(const MDOperand &op) {
++  return mdconst::extract<ConstantInt>(op)->getZExtValue();
++}
++
++uint32_t
++opcode(const CallInst *call) {
++  return (uint32_t)cast<ConstantInt>(call->getArgOperand(0))->getZExtValue();
++}
++
++bool
++is_dx_op(const Value *value) {
++  auto call = dyn_cast<CallInst>(value);
++  return call && call->getCalledFunction() && call->getCalledFunction()->getName().startswith("dx.op.");
++}
++
++bool
++is_annotate(const Value *value) {
++  return is_dx_op(value) && opcode(cast<CallInst>(value)) == kOpAnnotateHandle;
++}
++
++// SM 6.6 annotates every handle with its resource's properties, which the handle's range says
++// already: what uses the annotation uses the handle
++void
++drop_annotations(CallInst *call, Value *handle) {
++  for (auto use : make_early_inc_range(call->users()))
++    if (auto annotate = dyn_cast<CallInst>(use); annotate && is_annotate(annotate)) {
++      annotate->replaceAllUsesWith(handle);
++      annotate->eraseFromParent();
++    }
++}
++
++FunctionCallee
++create_handle(Module &M, Type *handle) {
++  auto &ctx = M.getContext();
++  return M.getOrInsertFunction(
++      "dx.op.createHandle",
++      FunctionType::get(
++          handle,
++          {Type::getInt32Ty(ctx), Type::getInt8Ty(ctx), Type::getInt32Ty(ctx), Type::getInt32Ty(ctx),
++           Type::getInt1Ty(ctx)},
++          false
++      )
++  );
++}
++
++// the tuple of the four class lists that dx.resources (and the entry point) points to
++MDNode *
++resource_lists(Module &M) {
++  auto resources = M.getNamedMetadata("dx.resources");
++  if (!resources || !resources->getNumOperands())
++    return nullptr;
++  return resources->getOperand(0);
++}
++
++// SM 6.6 names a bound resource by its binding (createHandleFromBinding) and types the handle
++// (annotateHandle). Bound ranges are still listed in dx.resources with their types, so each
++// becomes the SM 6.0 createHandle of its range; the index stays the absolute register.
++llvm::Error
++lower_bound_handles(Module &M) {
++  auto from_binding = M.getFunction("dx.op.createHandleFromBinding");
++  if (!from_binding)
++    return Error::success();
++  auto i32 = Type::getInt32Ty(M.getContext()), i8 = Type::getInt8Ty(M.getContext());
++  auto create = create_handle(M, from_binding->getReturnType());
++  auto lists = resource_lists(M);
++  for (auto user : make_early_inc_range(from_binding->users())) {
++    auto call = cast<CallInst>(user);
++    // %dx.types.ResBind: lower bound, upper bound, space, class
++    auto bind = dyn_cast<Constant>(call->getArgOperand(1));
++    if (!bind)
++      return unsupported("dxil: non-constant createHandleFromBinding binding");
++    auto field = [&](unsigned i) { return cast<ConstantInt>(bind->getAggregateElement(i))->getZExtValue(); };
++    auto cls = field(3);
++    // the range is the record of that class starting at that register in that space
++    uint64_t id = ~0ull;
++    if (lists && cls < lists->getNumOperands())
++      if (auto list = dyn_cast_or_null<MDNode>(lists->getOperand(cls).get()))
++        for (auto &op : list->operands()) {
++          auto r = cast<MDNode>(op.get());
++          if (md_uint(r->getOperand(3)) == field(2) && md_uint(r->getOperand(4)) == field(0))
++            id = md_uint(r->getOperand(0));
++        }
++    if (id == ~0ull)
++      return unsupported("dxil: createHandleFromBinding of an undeclared range");
++    auto handle = CallInst::Create(
++        create,
++        {ConstantInt::get(i32, kOpCreateHandle), ConstantInt::get(i8, cls), ConstantInt::get(i32, id),
++         call->getArgOperand(2), call->getArgOperand(3)},
++        "", call
++    );
++    drop_annotations(call, handle);
++    call->replaceAllUsesWith(handle);
++    call->eraseFromParent();
++  }
++  return Error::success();
++}
++
++// SM 6.6 dynamic resources index the bound descriptor heaps (createHandleFromHeap), typed by
++// annotateHandle's DxilResourceProperties. Each distinct type becomes a dx.resources range in
++// kDescriptorHeapSpace that covers the heap from register 0, so the heap index is the register;
++// the root signature binding maps that space to the directly indexed heap.
++llvm::Error
++lower_heap_handles(Module &M) {
++  auto from_heap = M.getFunction("dx.op.createHandleFromHeap");
++  if (!from_heap)
++    return Error::success();
++  auto &ctx = M.getContext();
++  auto i32 = Type::getInt32Ty(ctx), i8 = Type::getInt8Ty(ctx);
++  auto create = create_handle(M, from_heap->getReturnType());
++  auto md = [&](uint64_t v) -> Metadata * { return ConstantAsMetadata::get(ConstantInt::get(i32, v)); };
++  auto old = resource_lists(M);
++
++  // the existing records by class, and the next free range id of each
++  std::array<std::vector<Metadata *>, 4> lists;
++  std::array<uint64_t, 4> next{};
++  for (unsigned cls = kSRV; cls <= kSampler; cls++)
++    if (auto list = old && cls < old->getNumOperands() ? dyn_cast_or_null<MDNode>(old->getOperand(cls).get()) : nullptr)
++      for (auto &op : list->operands()) {
++        lists[cls].push_back(op.get());
++        next[cls] = std::max(next[cls], md_uint(cast<MDNode>(op.get())->getOperand(0)) + 1);
++      }
++
++  std::map<std::tuple<uint32_t, uint64_t, uint64_t>, uint64_t> ranges;
++  for (auto user : make_early_inc_range(from_heap->users())) {
++    auto call = cast<CallInst>(user);
++    for (auto use : make_early_inc_range(call->users())) {
++      auto annotate = dyn_cast<CallInst>(use);
++      if (!annotate || !is_annotate(annotate))
++        continue;
++      // DxilResourceProperties: dword 0 has the kind (byte 0), then after 4 bits of alignment
++      // UAV, ROV, globally coherent and comparison sampler or counter (bits 12 to 15); dword 1
++      // the component type and sample count (typed), stride (structured) or size (CBV)
++      auto props = dyn_cast<Constant>(annotate->getArgOperand(2));
++      if (!props)
++        return unsupported("dxil: non-constant annotateHandle properties");
++      auto dword0 = cast<ConstantInt>(props->getAggregateElement(0u))->getZExtValue();
++      auto dword1 = cast<ConstantInt>(props->getAggregateElement(1u))->getZExtValue();
++      auto kind = dword0 & 0xff;
++      auto bit = [&](unsigned b) { return dword0 >> b & 1; };
++      uint32_t cls = kind == kKindSampler ? kSampler : kind == kKindCBuffer ? kCBV : bit(12) ? kUAV : kSRV;
++      auto [range, added] = ranges.try_emplace({cls, dword0, dword1}, next[cls]);
++      if (added) {
++        next[cls]++;
++        std::vector<Metadata *> r = {
++            md(range->second), ConstantAsMetadata::get(UndefValue::get(i32)), MDString::get(ctx, ""),
++            md(dxbc::kDescriptorHeapSpace), md(0), md(~0u)
++        };
++        auto tags = kind == kKindStructuredBuffer ? MDNode::get(ctx, {md(1), md(dword1)})
++                    : kind == kKindRawBuffer      ? nullptr
++                                                  : MDNode::get(ctx, {md(0), md(dword1 & 0xff)});
++        if (cls == kSRV)
++          r.insert(r.end(), {md(kind), md(dword1 >> 16 & 0xff), tags});
++        else if (cls == kUAV)
++          r.insert(r.end(), {md(kind), md(bit(14)), md(bit(15)), md(bit(13)), tags});
++        else if (cls == kCBV)
++          r.insert(r.end(), {md(dword1), nullptr});
++        else
++          r.insert(r.end(), {md(bit(15)), nullptr});
++        lists[cls].push_back(MDNode::get(ctx, r));
++      }
++      auto handle = CallInst::Create(
++          create,
++          {ConstantInt::get(i32, kOpCreateHandle), ConstantInt::get(i8, cls), ConstantInt::get(i32, range->second),
++           call->getArgOperand(1), call->getArgOperand(3)},
++          "", annotate
++      );
++      annotate->replaceAllUsesWith(handle);
++      annotate->eraseFromParent();
++    }
++    if (!call->use_empty())
++      return unsupported("dxil: createHandleFromHeap used without annotateHandle");
++    call->eraseFromParent();
++  }
++
++  std::vector<Metadata *> classes;
++  for (auto &list : lists)
++    classes.push_back(list.empty() ? nullptr : MDNode::get(ctx, list));
++  auto tuple = MDNode::get(ctx, classes);
++  auto resources = M.getOrInsertNamedMetadata("dx.resources");
++  if (resources->getNumOperands())
++    resources->setOperand(0, tuple);
++  else
++    resources->addOperand(tuple);
++
++  // the entry points name the resource tuple too (operand 3), and that is the one this front end reads
++  if (auto entries = M.getNamedMetadata("dx.entryPoints"))
++    for (unsigned i = 0; i < entries->getNumOperands(); i++) {
++      auto entry = entries->getOperand(i);
++      if (entry->getNumOperands() < 4 || entry->getOperand(0).get() == nullptr)
++        continue;
++      if (entry->getOperand(3).get() != old)
++        continue;
++      SmallVector<Metadata *, 5> ops(entry->op_begin(), entry->op_end());
++      ops[3] = tuple;
++      entries->setOperand(i, MDNode::get(ctx, ops));
++    }
++  return Error::success();
++}
++
++// what is left annotated (a handle chosen by a select or a phi) is typed by its range already
++void
++drop_remaining_annotations(Module &M) {
++  auto annotate = M.getFunction("dx.op.annotateHandle");
++  if (!annotate)
++    return;
++  for (auto user : make_early_inc_range(annotate->users())) {
++    auto call = cast<CallInst>(user);
++    call->replaceAllUsesWith(call->getArgOperand(1));
++    call->eraseFromParent();
++  }
++}
++
++} // namespace
++
++llvm::Error
++lower_sm66_handles(Module &M) {
++  // heap handles first: they need their annotations, which the bound lowering does not
++  if (auto err = lower_heap_handles(M))
++    return err;
++  if (auto err = lower_bound_handles(M))
++    return err;
++  drop_remaining_annotations(M);
++  return Error::success();
++}
++
++} // namespace dxmt::dxil
+diff --git a/src/airconv/dxil_lower_sm66.hpp b/src/airconv/dxil_lower_sm66.hpp
+new file mode 100644
+index 0000000..cb1e509
+--- /dev/null
++++ b/src/airconv/dxil_lower_sm66.hpp
+@@ -0,0 +1,14 @@
++#pragma once
++
++#include "llvm/IR/Module.h"
++#include "llvm/Support/Error.h"
++
++namespace dxmt::dxil {
++
++// Rewrites SM 6.6 handle operations (createHandleFromBinding, createHandleFromHeap,
++// annotateHandle) into SM 6.0 createHandle calls, adding a dx.resources range in
++// dxbc::kDescriptorHeapSpace for each distinct type of heap-indexed resource. Runs on the
++// parsed module before its metadata is read.
++llvm::Error lower_sm66_handles(llvm::Module &M);
++
++} // namespace dxmt::dxil
+diff --git a/src/airconv/dxil_metadata.cpp b/src/airconv/dxil_metadata.cpp
+index 88cfdeb..c3ec824 100644
+--- a/src/airconv/dxil_metadata.cpp
++++ b/src/airconv/dxil_metadata.cpp
+@@ -1,5 +1,6 @@
+ #include "dxil_metadata.hpp"
+ 
++#include "dxil_lower_sm66.hpp"
+ #include "dxil_metadata_reader.hpp"
+ 
+ #include "llvm/IR/LLVMContext.h"
+@@ -404,6 +405,9 @@ parse_bitcode(MemoryBufferRef bitcode) {
+     return metadata_error(os.str());
+   }
+ 
++  if (auto err = lower_sm66_handles(*mod))
++    return std::move(err);
++
+   ParsedModule result;
+   auto info = parse(*mod);
+   if (!info)
+diff --git a/src/airconv/meson.build b/src/airconv/meson.build
+index 6133d85..78eae37 100644
+--- a/src/airconv/meson.build
++++ b/src/airconv/meson.build
+@@ -13,6 +13,7 @@ airconv_src = files([
+  'dxbc_signature.cpp',
+  'dxil_converter.cpp',
+  'dxil_metadata.cpp',
++ 'dxil_lower_sm66.cpp',
+  'dxil_metadata_reader.cpp',
+  'metallib_writer.cpp',
+  'nt/air_builder.cpp',
+@@ -20,6 +21,10 @@ airconv_src = files([
+  'nt/dxbc_converter_base.cpp',
+  'nt/dxbc_io_helper.cpp',
+  'nt/dxil_converter_base.cpp',
++ 'nt/dxil_atomic64.cpp',
++ 'nt/dxil_quad_derivs.cpp',
++ 'nt/dxil_wave_ext.cpp',
++ 'nt/dxil_packed_ops.cpp',
+  'transforms/lower_16bit_texread.cpp',
+  'transforms/simdgroup_implicit_membarrier.cpp',
+ ])
+@@ -111,6 +116,6 @@ executable('airconv', airconv_src + airconv_cli_src,
+ 
+ endif
+ 
+-if cpu_family == 'x86_64' or cpu_family == 'aarch64' or not dxmt_crossbuild
++if pvg_winemetal == '' and (cpu_family == 'x86_64' or cpu_family == 'aarch64' or not dxmt_crossbuild)
+   subdir('darwin')
+ endif
+\ No newline at end of file
+diff --git a/src/airconv/nt/air_builder.cpp b/src/airconv/nt/air_builder.cpp
+index 60a40c6..e22e073 100644
+--- a/src/airconv/nt/air_builder.cpp
++++ b/src/airconv/nt/air_builder.cpp
+@@ -298,6 +298,8 @@ AIRBuilder::getTexelType(const Texture &Texture) {
+     return FixedVectorType::get(Type::getInt16Ty(getContext()), 4);
+   if (Texture.sample_type == Texture::sample_half)
+     return getHalfTy(4);
++  if (Texture.sample_type == Texture::sample_ulong)
++    return FixedVectorType::get(Type::getInt64Ty(getContext()), 4);
+   llvm_unreachable("unhandled sample type");
+ }
+ 
+@@ -2221,4 +2223,60 @@ AIRBuilder::SanitizePosition(llvm::Value *Pos) {
+   return builder.CreateSelect(ValidPos, Pos, PosClipped);
+ }
+ 
++// The two CreateAtomicMinMax64 are adapted from mullion (github.com/dttdrv/mullion,
++// src/airconv/nt/air_builder.cpp, LGPL-2.1-or-later).
++void
++AIRBuilder::CreateAtomicMinMax64(bool Max, Value *Ptr, Value *Val) {
++  auto Fn = getModule()->getOrInsertFunction(
++      Max ? "air.atomic.global.max.u.i64" : "air.atomic.global.min.u.i64",
++      llvm::FunctionType::get(
++          builder.getVoidTy(), {Ptr->getType(), Val->getType(), getIntTy(), getIntTy(), getBoolTy()}, false
++      )
++  );
++  builder.CreateCall(Fn, {Ptr, Val, getInt(0), getInt(2), getBool(true)});
++}
++
++void
++AIRBuilder::CreateAtomicMinMax64(
++    const Texture &Texture, Value *Handle, bool Max, Value *Pos, Value *ArrayIndex, Value *Val
++) {
++  auto &TexInfo = TextureInfo[Texture.kind];
++  SmallVector<Value *> Ops{Handle, Pos};
++  if (TexInfo.is_array)
++    Ops.push_back(ArrayIndex ? ArrayIndex : getInt(0));
++  Ops.push_back(builder.CreateInsertElement(
++      Constant::getNullValue(FixedVectorType::get(builder.getInt64Ty(), 4)), Val, (uint64_t)0
++  ));
++  Ops.push_back(getInt(0)); // memory order relaxed
++  Ops.push_back(getInt(Texture.memory_access));
++  SmallVector<Type *> Tys;
++  for (auto Op : Ops)
++    Tys.push_back(Op->getType());
++  auto Fn = getModule()->getOrInsertFunction(
++      std::string("air.atomic_") + (Max ? "max" : "min") + "_explicit_" + TexInfo.air_symbol_suffix + ".u.v4i64",
++      FunctionType::get(builder.getVoidTy(), Tys, false)
++  );
++  builder.CreateCall(Fn, Ops);
++}
++
++// adapted from mullion (github.com/dttdrv/mullion, src/airconv/nt/air_builder.cpp, LGPL-2.1-or-later)
++Value *
++AIRBuilder::CreateGetVertexValue(Value *VertexValue, Type *Ty, Value *Index) {
++  auto &Context = getContext();
++  auto Attrs = AttributeList::get(
++      Context, {{1U, Attribute::get(Context, Attribute::AttrKind::NoCapture)},
++                {1U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)},
++                {~0U, Attribute::get(Context, Attribute::AttrKind::NoUnwind)},
++                {~0U, Attribute::get(Context, Attribute::AttrKind::WillReturn)},
++                {~0U, Attribute::get(Context, Attribute::AttrKind::ArgMemOnly)},
++                {~0U, Attribute::get(Context, Attribute::AttrKind::ReadOnly)}}
++  );
++  auto Fn = getModule()->getOrInsertFunction(
++      "air.get_vertex_value" +
++          getTypeOverloadSuffix(Ty, Ty->getScalarType()->isFloatingPointTy() ? Signedness::DontCare : Signedness::Unsigned),
++      FunctionType::get(Ty, {VertexValue->getType(), getIntTy()}, false), Attrs
++  );
++  return builder.CreateCall(Fn, {VertexValue, Index});
++}
++
+ } // namespace llvm::air
+\ No newline at end of file
+diff --git a/src/airconv/nt/air_builder.hpp b/src/airconv/nt/air_builder.hpp
+index 9942013..f58bf52 100644
+--- a/src/airconv/nt/air_builder.hpp
++++ b/src/airconv/nt/air_builder.hpp
+@@ -65,6 +65,7 @@ public:
+     sample_half,
+     sample_short,
+     sample_ushort,
++    sample_ulong, // 64-bit texels of an RG32Uint texture (SM 6.6 64-bit typed atomics)
+   };
+ 
+   enum MemoryAccess {
+@@ -416,6 +417,13 @@ public:
+ 
+   Value *CreateAtomicRMW(AtomicRMWInst::BinOp Op, Value *Ptr, Value *Val);
+ 
++  // Metal's 64-bit unsigned atomic minimum and maximum, which return nothing: on an i64 device
++  // pointer, and on a 64-bit texel of an RG32Uint texture (M3+ / GPUFamily9+)
++  void CreateAtomicMinMax64(bool Max, Value *Ptr, Value *Val);
++  // a vertex_value input's value of type `Ty` at the primitive's vertex `Index`
++  Value *CreateGetVertexValue(Value *VertexValue, Type *Ty, Value *Index);
++  void CreateAtomicMinMax64(const Texture &Texture, Value *Handle, bool Max, Value *Pos, Value *ArrayIndex, Value *Val);
++
+   llvm::Value *SanitizePosition(llvm::Value *Pos);
+ 
+   /* Useful Helpers */
+@@ -659,6 +667,7 @@ protected:
+       return Signedness::Signed;
+     case Texture::sample_uint:
+     case Texture::sample_ushort:
++    case Texture::sample_ulong:
+       return Signedness::Unsigned;
+     default:
+       return Signedness::DontCare;
+diff --git a/src/airconv/nt/dxbc_binding_map.hpp b/src/airconv/nt/dxbc_binding_map.hpp
+index c92b050..7743f90 100644
+--- a/src/airconv/nt/dxbc_binding_map.hpp
++++ b/src/airconv/nt/dxbc_binding_map.hpp
+@@ -57,6 +57,15 @@ public:
+   GetUAVBuffer(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) = 0;
+   virtual llvm::Optional<CounterDescriptor>
+   GetUAVCounter(llvm::air::AIRBuilder &Builder, RangeId Range, llvm::Value *Index) = 0;
++  // the device lock table of emulated 64-bit atomics (uint[kAtomic64LockCount], zeroed), if the
++  // binding model has one
++  virtual llvm::Value *
++  GetAtomic64Locks(llvm::air::AIRBuilder &Builder) {
++    return nullptr;
++  }
+ };
+ 
++// entries of the device lock table of 64-bit atomics (dxil_atomic64.cpp)
++constexpr uint32_t kAtomic64LockCount = 4096;
++
+ } // namespace dxmt::dxbc
+\ No newline at end of file
+diff --git a/src/airconv/nt/dxbc_io_helper.cpp b/src/airconv/nt/dxbc_io_helper.cpp
+index 624cba4..2999c7a 100644
+--- a/src/airconv/nt/dxbc_io_helper.cpp
++++ b/src/airconv/nt/dxbc_io_helper.cpp
+@@ -177,6 +177,13 @@ IOHelper::InitializeInput(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask
+   return llvm::Error::success();
+ };
+ 
++llvm::Error
++IOHelper::InitializeVertexValueInput(uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, bool integer) {
++  auto *Ty = integer ? air.getIntTy(4) : air.getFloatTy(4);
++  auto *Value = air.CreateGetVertexValue(function->getArg(with_fnarg_at), Ty, air.getInt(0));
++  return StoreAtVec4ArrayMasked(io.input.ptr_int4, air.getInt(to_reg), ir.CreateBitCast(Value, air.getIntTy(4)), mask);
++}
++
+ llvm::Error
+ IOHelper::InitializeInterpolatedInput(
+     uint32_t with_fnarg_at, uint32_t to_reg, uint32_t mask, air::Interpolation interpolation, uint32_t sampleidx_at
+diff --git a/src/airconv/nt/dxbc_io_helper.hpp b/src/airconv/nt/dxbc_io_helper.hpp
+index deeb400..24b2a18 100644
+--- a/src/airconv/nt/dxbc_io_helper.hpp
++++ b/src/airconv/nt/dxbc_io_helper.hpp
+@@ -35,6 +35,11 @@ public:
+ 
+   llvm::Error InitializeVertexIDInput(uint32_t ToRegister, uint32_t Mask);
+ 
++  // a vertex_value input: its value at the primitive's first vertex (what flat interpolation gives)
++  llvm::Error InitializeVertexValueInput(
++      uint32_t FromFunctionArgumentIndex, uint32_t ToRegister, uint32_t Mask, bool Integer
++  );
++
+   llvm::Error InitializeInstanceIDInput(uint32_t ToRegister, uint32_t Mask);
+ 
+   llvm::Error InitializeInputAttribute(shader::common::InputAttribute Value, uint32_t FromFunctionArgumentIndex);

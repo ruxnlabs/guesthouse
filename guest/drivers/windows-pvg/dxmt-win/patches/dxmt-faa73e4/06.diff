@@ -1,0 +1,917 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/d3d12/d3d12_command_list_gs_compute.inc b/src/d3d12/d3d12_command_list_gs_compute.inc
+new file mode 100644
+index 0000000..0571f7e
+--- /dev/null
++++ b/src/d3d12/d3d12_command_list_gs_compute.inc
+@@ -0,0 +1,158 @@
++// Included inside the command list class (DXMT_PVG): a draw with a
++// pipeline whose geometry shader runs in compute
++// (d3d12_pipeline_gs_compute.inc). A compute pass runs the vertex kernel
++// over the draw's vertices and instances and the geometry kernel over its
++// primitives, into scratch from the GPU heap; the render pass that follows
++// (resumed with load actions, as after any dispatch) draws the result with
++// one indexed indirect draw whose arguments the geometry kernel wrote. Per
++// draw, the scratch is: GS_VS_OUTPUT vertices x instances x VS registers x
++// 16, GS_VERTICES slots x vertices per slot x GS registers x 16,
++// GS_INDICES slots x indices per slot x 4 (each from the allocator's
++// temporary GPU blocks, at most 16 MiB a buffer object on the device), and
++// GS_DRAW 20 bytes from the GPU heap; a draw whose scratch passes 16 MiB in
++// one buffer is left out with a warning.
++
++  // Input primitives of `count` vertices or indices in the current topology;
++  // 0 for one the kernels do not take (adjacency, patches).
++  UINT
++  GeometryInputPrimitives(UINT count) {
++    switch (topology_) {
++    case D3D_PRIMITIVE_TOPOLOGY_POINTLIST:
++      return count;
++    case D3D_PRIMITIVE_TOPOLOGY_LINELIST:
++      return count / 2;
++    case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP:
++      return count > 1 ? count - 1 : 0;
++    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:
++      return count / 3;
++    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
++      return count > 2 ? count - 2 : 0;
++    default:
++      return 0;
++    }
++  }
++
++  void
++  BindComputeScratch(uint64_t offset, uint8_t index) {
++    BindComputeBuffer(allocator_->gpu_heap_buffer_, offset, index);
++  }
++
++  void
++  BindComputeBuffer(WMT::Buffer buffer, uint64_t offset, uint8_t index) {
++    auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
++    cmd.type = WMTComputeCommandSetBuffer;
++    cmd.buffer = buffer;
++    cmd.offset = offset;
++    cmd.index = index;
++  }
++
++  // Scratch of its own for one draw: a temporary GPU block. The device's
++  // buffer objects are at most 16 MiB.
++  static constexpr uint64_t kMostScratch = 16u << 20;
++
++  void
++  DispatchKernel(WMT::ComputePipelineState kernel, WMTSize threads) {
++    auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
++    cmd_setpso.type = WMTComputeCommandSetPSO;
++    cmd_setpso.pso = kernel;
++    cmd_setpso.threadgroup_size = {32, 1, 1};
++    auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
++    cmd.type = WMTComputeCommandDispatchThreads;
++    cmd.size = threads;
++  }
++
++  void
++  DrawGeometryCompute(UINT Count, UINT Instances, UINT Start, INT BaseVertex, UINT StartInstance, bool Indexed) {
++    auto pso = pso_graphics_.ptr();
++    UINT primitives = GeometryInputPrimitives(Count);
++    static bool said_topology, said_room;
++
++    if (!primitives || !Instances) {
++      if (Count && !std::exchange(said_topology, true))
++        WARN("Draw: a geometry shader in compute takes points, lines and triangles, lists and strips; left out");
++      return;
++    }
++    uint64_t slots = (uint64_t)primitives * pso->gs_instances * Instances;
++    uint64_t vs_out = (uint64_t)Count * Instances * pso->gs_vs_registers * 16;
++    uint64_t vertices = slots * pso->gs_vertices_per_slot * pso->gs_registers * 16;
++    uint64_t indices = slots * pso->gs_indices_per_slot * 4;
++    if (vs_out > kMostScratch || vertices > kMostScratch || indices > kMostScratch ||
++        1024 > allocator_->GPUHeapRoom()) {
++      if (!std::exchange(said_room, true))
++        WARN("Draw: a geometry shader in compute needs scratch of ", vs_out, ", ", vertices, " and ", indices,
++             " bytes, past the 16 MiB of a buffer object; draws like it are left out");
++      return;
++    }
++    auto [ArgsPtr, ArgsOffset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
++    auto *args = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(ArgsPtr);
++    args->VertexOrIndexCountPerInstance = Count;
++    args->InstanceCount = Instances;
++    args->StartVertexOrIndexLocation = Start;
++    args->BaseVertexLocation = BaseVertex;
++    args->StartInstanceLocation = StartInstance;
++    args->IndexFormat = !Indexed ? DXGI_FORMAT_UNKNOWN
++                        : index_type == WMTIndexTypeUInt16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
++    args->IndexBuffer = Indexed ? index_buffer_address : 0;
++    auto [VsOutBuffer, VsOutOffset] = allocator_->AllocateTempBuffer(vs_out ? vs_out : 16, 16);
++    auto [VertBuffer, VertOffset] = allocator_->AllocateTempBuffer(vertices ? vertices : 16, 16);
++    auto [IdxBuffer, IdxOffset] = allocator_->AllocateTempBuffer(indices ? indices : 16, 16);
++    auto [DrawPtr, DrawOffset] = allocator_->AllocateGPUHeap(32, 16);
++    memset(DrawPtr, 0, 32);  // 32 bytes of draw arguments, not frame data
++
++    // The compute pass: the application's next dispatch binds its own again.
++    allocator_->InvalidateCurrentPass();
++    auto compute = allocator_->AllocatePass<ComputeEncoderData>();
++    compute->type = EncoderType::Compute;
++    compute->cmd_head.type = WMTComputeCommandNop;
++    compute->cmd_head.reserved[0] = 0;
++    compute->cmd_head.next.set(0);
++    compute->cmd_tail = (wmtcmd_base *)&compute->cmd_head;
++    compute->exact_residency = false;
++    dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
++    dirty_state_.set(DirtyState::ComputePipelineState);
++    if (rootsig_graphics_) {
++      BindComputeScratch(EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_),
++                         SM50_BINDING_INDEX_ROOT_ARGUMENTS);
++      BindComputeScratch(EncodeStaticSamplers(rootsig_graphics_.ptr()), SM50_BINDING_INDEX_STATIC_SAMPLERS);
++    }
++    auto [VbOffset, VbStride] = PopulateVertexBufferTable(1);
++    if (VbStride)
++      BindComputeScratch(VbOffset, SM50_BINDING_INDEX_VERTEX_BUFFER);
++    if (Indexed && index_buffer) {
++      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
++      cmd.type = WMTComputeCommandSetBuffer;
++      cmd.buffer = index_buffer;
++      cmd.offset = index_offset;
++      cmd.index = 3;
++    }
++    BindComputeScratch(ArgsOffset, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
++    BindComputeBuffer(VsOutBuffer, VsOutOffset, SM50_BINDING_INDEX_GS_VS_OUTPUT);
++    BindComputeBuffer(VertBuffer, VertOffset, SM50_BINDING_INDEX_GS_VERTICES);
++    BindComputeBuffer(IdxBuffer, IdxOffset, SM50_BINDING_INDEX_GS_INDICES);
++    BindComputeScratch(DrawOffset, SM50_BINDING_INDEX_GS_DRAW);
++    unsigned strip = is_strip_topology(topology_) ? 1 : 0;
++    DispatchKernel(pso->gs_vertex_kernel[strip], {Count, Instances, 1});
++    auto &barrier = allocator_->EncodeComputeCommand<wmtcmd_compute_memory_barrier>();
++    barrier.type = WMTComputeCommandMemoryBarrier;
++    barrier.scope = WMTBarrierScopeBuffers;
++    DispatchKernel(pso->gs_geometry_kernel[strip], {primitives, pso->gs_instances, Instances});
++
++    // The draw, in a render pass resumed with load actions.
++    if (PreDraw() == DrawCallStatus::Invalid)
++      return;
++    auto &cmd_vb = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++    cmd_vb.type = WMTRenderCommandSetVertexBuffer;
++    cmd_vb.buffer = VertBuffer;
++    cmd_vb.offset = VertOffset;
++    cmd_vb.index = SM50_BINDING_INDEX_GS_VERTICES;
++    auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indexed_indirect>();
++    cmd.type = WMTRenderCommandDrawIndexedIndirect;
++    cmd.primitive_type = pso->gs_output_primitive == 3   ? WMTPrimitiveTypeTriangle
++                         : pso->gs_output_primitive == 1 ? WMTPrimitiveTypeLine
++                                                         : WMTPrimitiveTypePoint;
++    cmd.index_type = WMTIndexTypeUInt32;
++    cmd.index_buffer = IdxBuffer;
++    cmd.index_buffer_offset = IdxOffset;
++    cmd.indirect_args_buffer = allocator_->gpu_heap_buffer_;
++    cmd.indirect_args_offset = DrawOffset;
++  }
+diff --git a/src/d3d12/d3d12_command_list_indirect_routes.inc b/src/d3d12/d3d12_command_list_indirect_routes.inc
+new file mode 100644
+index 0000000..391c277
+--- /dev/null
++++ b/src/d3d12/d3d12_command_list_indirect_routes.inc
+@@ -0,0 +1,321 @@
++// Included inside the command list class (DXMT_PVG): ExecuteIndirect of
++// draws with a pipeline that is not drawn as it stands, a geometry shader
++// folded to N layers, a geometry shader in compute, or hull and domain
++// shaders on Metal's tessellator. The arguments are on the GPU, so a
++// compute pass of our helper (helpers/ruxn_indirect_routes.metal in the
++// driver's tree) first reads them there and writes, per command, a record
++// of 32 words: the multiplied draw (fold), or the kernels' draw arguments,
++// their dispatch sizes and the final draw's arguments (geometry,
++// tessellation). The routes then run from those records with indirect
++// dispatches and draws. Scratch per command is a fixed share of a 16 MiB
++// buffer per kind; a command that needs more, or one past the count
++// buffer's count, draws nothing. Commands that also set root arguments are
++// left out with a warning.
++
++  static constexpr uint32_t kRouteRecordBytes = 128;
++  static constexpr uint64_t kRouteScratch = 16u << 20;
++
++  struct RouteParams {
++    uint32_t stride_words, max_count, use_count, draw_src, indexed, index_format, index_buffer_lo, index_buffer_hi;
++    uint32_t a[10];
++  };
++
++  // Which kind of route the current pipeline needs: 0 none, else 1 fold,
++  // 2 geometry in compute, 3 tessellation.
++  int
++  IndirectRoute() {
++    auto pso = pso_graphics_.ptr();
++    if (!pso)
++      return 0;
++    if (pso->ts_native)
++      return 3;
++    if (pso->gs_compute)
++      return 2;
++    return pso->instance_multiplier > 1 ? 1 : 0;
++  }
++
++  void
++  BeginHelperComputePass() {
++    allocator_->InvalidateCurrentPass();
++    auto compute = allocator_->AllocatePass<ComputeEncoderData>();
++    compute->type = EncoderType::Compute;
++    compute->cmd_head.type = WMTComputeCommandNop;
++    compute->cmd_head.reserved[0] = 0;
++    compute->cmd_head.next.set(0);
++    compute->cmd_tail = (wmtcmd_base *)&compute->cmd_head;
++    compute->exact_residency = false;
++    dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
++    dirty_state_.set(DirtyState::ComputePipelineState);
++  }
++
++  void
++  SetComputeKernel(WMT::ComputePipelineState kernel, WMTSize group) {
++    auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
++    cmd.type = WMTComputeCommandSetPSO;
++    cmd.pso = kernel;
++    cmd.threadgroup_size = group;
++  }
++
++  void
++  DispatchFromRecord(WMT::Buffer records, uint64_t offset) {
++    auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch_indirect>();
++    cmd.type = WMTComputeCommandDispatchIndirect;
++    cmd.indirect_args_buffer = records;
++    cmd.indirect_args_offset = offset;
++  }
++
++  // The graphics root arguments, static samplers, vertex buffers and index
++  // buffer for the kernels of a route, as a draw binds them.
++  void
++  BindDrawStateForKernels() {
++    if (rootsig_graphics_) {
++      BindComputeScratch(EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_),
++                         SM50_BINDING_INDEX_ROOT_ARGUMENTS);
++      BindComputeScratch(EncodeStaticSamplers(rootsig_graphics_.ptr()), SM50_BINDING_INDEX_STATIC_SAMPLERS);
++    }
++    auto [VbOffset, VbStride] = PopulateVertexBufferTable(1);
++    if (VbStride)
++      BindComputeScratch(VbOffset, SM50_BINDING_INDEX_VERTEX_BUFFER);
++    if (index_buffer)
++      BindComputeBuffer(index_buffer, index_offset, 3);
++  }
++
++  // Input primitives of a geometry shader as (vertices per primitive, 0)
++  // for a list or (vertices before the first, 1) for a strip; false for a
++  // topology the kernels do not take.
++  bool
++  GeometryPrimitiveRule(uint32_t &n, uint32_t &strip) {
++    strip = 0;
++    switch (topology_) {
++    case D3D_PRIMITIVE_TOPOLOGY_POINTLIST: n = 1; return true;
++    case D3D_PRIMITIVE_TOPOLOGY_LINELIST: n = 2; return true;
++    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST: n = 3; return true;
++    case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP: n = 1; strip = 1; return true;
++    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP: n = 2; strip = 1; return true;
++    default: return false;
++    }
++  }
++
++  // ExecuteIndirect of draws for a route; false when no route is needed.
++  bool
++  ExecuteIndirectRoute(
++      MTLD3D12CommandSignature *sig, UINT MaxCommandCount, MTLD3D12Resource *arg_buffer, UINT64 ArgBufferOffset,
++      ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset
++  ) {
++    int route = IndirectRoute();
++    bool indexed = sig->CommandType == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
++    if (!route || (sig->CommandType != D3D12_INDIRECT_ARGUMENT_TYPE_DRAW && !indexed))
++      return false;
++    static bool said_roots, said_kernel, said_topology;
++    if (!sig->Expandable || !sig->ExpandOps.empty() || !MaxCommandCount) {
++      if (MaxCommandCount && !std::exchange(said_roots, true))
++        WARN("ExecuteIndirect: commands that set root arguments or buffer views, with a folded, compute "
++             "geometry or tessellation pipeline, are not carried; left out");
++      return true;
++    }
++    static const char *const kernels[4] = {nullptr, "ruxn_indirect_fold", "ruxn_indirect_gs", "ruxn_indirect_ts"};
++    auto setup = device_->GetHelperKernel(kernels[route]);
++    auto spread = route == 3 ? device_->GetHelperKernel("ruxn_tess_factor_spread") : setup;
++    if (!setup || !spread) {
++      if (!std::exchange(said_kernel, true))
++        WARN("ExecuteIndirect: no helper kernel for the route; left out");
++      return true;
++    }
++    auto count_buffer = static_cast<MTLD3D12Resource *>(pCountBuffer);
++    if (count_buffer && !count_buffer->buffer)
++      return true;
++    WMTPrimitiveType primitive_type;
++    uint32_t cp_count;
++    if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
++      return true;
++    auto pso = pso_graphics_.ptr();
++
++    // The parameters, one copy for all commands (a few words of draw
++    // state, not frame data).
++    auto [ParamPtr, ParamOffset] = allocator_->AllocateGPUHeap(sizeof(RouteParams), 16);
++    auto *p = reinterpret_cast<RouteParams *>(ParamPtr);
++    memset(p, 0, sizeof(*p));
++    p->stride_words = sig->ByteStride / 4;
++    p->max_count = MaxCommandCount;
++    p->use_count = count_buffer ? 1 : 0;
++    p->draw_src = sig->DrawSrcWord;
++    p->indexed = indexed;
++    p->index_format = !indexed ? 0 : index_type == WMTIndexTypeUInt16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
++    p->index_buffer_lo = (uint32_t)index_buffer_address;
++    p->index_buffer_hi = (uint32_t)(index_buffer_address >> 32);
++    uint64_t share = kRouteScratch / MaxCommandCount & ~uint64_t(255);
++    uint32_t strip = 0;
++    if (route == 1) {
++      p->a[0] = pso->instance_multiplier;
++    } else if (route == 2) {
++      uint32_t n;
++      if (!GeometryPrimitiveRule(n, strip)) {
++        if (!std::exchange(said_topology, true))
++          WARN("ExecuteIndirect: a geometry shader in compute takes points, lines and triangles; left out");
++        return true;
++      }
++      p->a[0] = pso->gs_vs_registers * 16;
++      p->a[1] = pso->gs_vertices_per_slot * pso->gs_registers * 16;
++      p->a[2] = pso->gs_indices_per_slot * 4;
++      p->a[3] = pso->gs_instances;
++      p->a[4] = n;
++      p->a[5] = strip;
++      p->a[6] = p->a[7] = p->a[8] = (uint32_t)share;
++    } else {
++      // An instance's factors have room for this many patches (the
++      // tessellator's instance stride); at least four instances fit.
++      uint64_t stride_patches = std::min<uint64_t>(4096, share / (pso->ts_factor_size * 4));
++      p->a[0] = cp_count;
++      p->a[1] = pso->ts_patches_per_group;
++      p->a[2] = pso->ts_block_size;
++      p->a[3] = pso->ts_factor_size;
++      p->a[4] = (uint32_t)stride_patches;
++      p->a[5] = p->a[6] = (uint32_t)share;
++    }
++    if (route != 1 && share < 4096) {
++      if (!std::exchange(said_topology, true))
++        WARN("ExecuteIndirect: ", MaxCommandCount, " commands leave too little scratch each; left out");
++      return true;
++    }
++
++    // The records, then the setup kernel over all commands.
++    uint64_t records_bytes = (uint64_t)MaxCommandCount * kRouteRecordBytes;
++    auto [Records, RecordsOffset] = allocator_->AllocateTempBuffer(records_bytes, 256);
++    BeginHelperComputePass();
++    SetComputeKernel(setup, {64, 1, 1});
++    BindComputeBuffer(arg_buffer->buffer->current()->buffer(), ArgBufferOffset, 0);
++    if (count_buffer)
++      BindComputeBuffer(count_buffer->buffer->current()->buffer(), CountBufferOffset, 1);
++    else
++      BindComputeScratch(ParamOffset, 1);
++    BindComputeScratch(ParamOffset, 2);
++    BindComputeBuffer(Records, RecordsOffset, 3);
++    {
++      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
++      cmd.type = WMTComputeCommandDispatch;
++      cmd.size = {(MaxCommandCount + 63) / 64, 1, 1};
++    }
++    auto record = [&](UINT i, uint32_t word) { return RecordsOffset + (uint64_t)i * kRouteRecordBytes + word * 4; };
++
++    if (route == 1) {
++      if (PreDraw() == DrawCallStatus::Invalid)
++        return true;
++      for (UINT i = 0; i < MaxCommandCount; i++)
++        EncodeRecordDraw(primitive_type, indexed, Records, record(i, 0));
++      return true;
++    }
++    if (route == 2) {
++      uint64_t total = share * MaxCommandCount;
++      auto [VsOut, VsOutOffset] = allocator_->AllocateTempBuffer(total, 256);
++      auto [Verts, VertsOffset] = allocator_->AllocateTempBuffer(total, 256);
++      auto [Idx, IdxOffset] = allocator_->AllocateTempBuffer(total, 256);
++      BindDrawStateForKernels();
++      for (UINT i = 0; i < MaxCommandCount; i++) {
++        BindComputeBuffer(Records, record(i, 0), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
++        BindComputeBuffer(VsOut, VsOutOffset + i * share, SM50_BINDING_INDEX_GS_VS_OUTPUT);
++        BindComputeBuffer(Verts, VertsOffset + i * share, SM50_BINDING_INDEX_GS_VERTICES);
++        BindComputeBuffer(Idx, IdxOffset + i * share, SM50_BINDING_INDEX_GS_INDICES);
++        BindComputeBuffer(Records, record(i, 16), SM50_BINDING_INDEX_GS_DRAW);
++        SetComputeKernel(pso->gs_vertex_kernel[strip], {32, 1, 1});
++        DispatchFromRecord(Records, record(i, 8));
++        SetComputeKernel(pso->gs_geometry_kernel[strip], {32, 1, 1});
++        DispatchFromRecord(Records, record(i, 12));
++      }
++      if (PreDraw() == DrawCallStatus::Invalid)
++        return true;
++      for (UINT i = 0; i < MaxCommandCount; i++) {
++        auto &cmd_vb = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++        cmd_vb.type = WMTRenderCommandSetVertexBuffer;
++        cmd_vb.buffer = Verts;
++        cmd_vb.offset = VertsOffset + i * share;
++        cmd_vb.index = SM50_BINDING_INDEX_GS_VERTICES;
++        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indexed_indirect>();
++        cmd.type = WMTRenderCommandDrawIndexedIndirect;
++        cmd.primitive_type = pso->gs_output_primitive == 3   ? WMTPrimitiveTypeTriangle
++                             : pso->gs_output_primitive == 1 ? WMTPrimitiveTypeLine
++                                                             : WMTPrimitiveTypePoint;
++        cmd.index_type = WMTIndexTypeUInt32;
++        cmd.index_buffer = Idx;
++        cmd.index_buffer_offset = IdxOffset + i * share;
++        cmd.indirect_args_buffer = Records;
++        cmd.indirect_args_offset = record(i, 16);
++      }
++      return true;
++    }
++
++    // Tessellation: the hull kernel, its factors spread to the instance
++    // stride, then the patch draws.
++    uint64_t total = share * MaxCommandCount;
++    uint32_t stride_patches = p->a[4];
++    auto [Data, DataOffset] = allocator_->AllocateTempBuffer(total, 256);
++    auto [Packed, PackedOffset] = allocator_->AllocateTempBuffer(total, 256);
++    auto [Spread, SpreadOffset] = allocator_->AllocateTempBuffer(total, 256);
++    auto [SpreadPtr, SpreadParamOffset] = allocator_->AllocateGPUHeap(8, 16);
++    reinterpret_cast<uint32_t *>(SpreadPtr)[0] = pso->ts_factor_size / 4;
++    reinterpret_cast<uint32_t *>(SpreadPtr)[1] = stride_patches;
++    BindDrawStateForKernels();
++    for (UINT i = 0; i < MaxCommandCount; i++) {
++      BindComputeBuffer(Records, record(i, 0), SM50_BINDING_INDEX_DRAW_ARGUMENTS);
++      BindComputeBuffer(Data, DataOffset + i * share, SM50_BINDING_INDEX_TS_PATCH_DATA);
++      BindComputeBuffer(Packed, PackedOffset + i * share, SM50_BINDING_INDEX_TS_FACTORS);
++      SetComputeKernel(pso->ts_hull_kernel, {pso->ts_threads_per_patch, pso->ts_patches_per_group, 1});
++      DispatchFromRecord(Records, record(i, 8));
++      SetComputeKernel(spread, {32, 1, 1});
++      BindComputeBuffer(Packed, PackedOffset + i * share, 0);
++      BindComputeBuffer(Spread, SpreadOffset + i * share, 1);
++      BindComputeBuffer(Records, record(i, 0), 2);
++      BindComputeScratch(SpreadParamOffset, 3);
++      DispatchFromRecord(Records, record(i, 16));
++    }
++    if (PreDraw() == DrawCallStatus::Invalid)
++      return true;
++    {
++      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
++      cmd.type = WMTRenderCommandSetPSO;
++      cmd.pso = pso->ts_instanced_pso;
++      dirty_state_.set(DirtyState::GraphicsPipelineState);
++    }
++    for (UINT i = 0; i < MaxCommandCount; i++) {
++      auto bind = [&](WMT::Buffer buffer, uint64_t offset, uint8_t index) {
++        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++        cmd.type = WMTRenderCommandSetVertexBuffer;
++        cmd.buffer = buffer;
++        cmd.offset = offset;
++        cmd.index = index;
++      };
++      bind(Data, DataOffset + i * share, SM50_BINDING_INDEX_TS_PATCH_DATA);
++      bind(Records, record(i, 11), SM50_BINDING_INDEX_TS_PATCH_COUNT);
++      auto &cmd_factors = allocator_->EncodeRenderCommand<wmtcmd_render_settessellationfactorbuffer>();
++      cmd_factors.type = WMTRenderCommandSetTessellationFactorBuffer;
++      cmd_factors.buffer = Spread;
++      cmd_factors.offset = SpreadOffset + i * share;
++      cmd_factors.instance_stride = (uint64_t)stride_patches * pso->ts_factor_size;
++      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_patches_indirect>();
++      cmd.type = WMTRenderCommandDrawPatchesIndirect;
++      cmd.control_points = cp_count;
++      cmd.indirect_args_buffer = Records;
++      cmd.indirect_args_offset = record(i, 12);
++    }
++    return true;
++  }
++
++  // One draw of the fold route from its record.
++  void
++  EncodeRecordDraw(WMTPrimitiveType primitive_type, bool indexed, WMT::Buffer records, uint64_t offset) {
++    if (!indexed) {
++      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indirect>();
++      cmd.type = WMTRenderCommandDrawIndirect;
++      cmd.primitive_type = primitive_type;
++      cmd.indirect_args_buffer = records;
++      cmd.indirect_args_offset = offset;
++      return;
++    }
++    auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indexed_indirect>();
++    cmd.type = WMTRenderCommandDrawIndexedIndirect;
++    cmd.primitive_type = primitive_type;
++    cmd.index_type = index_type;
++    cmd.index_buffer = index_buffer;
++    cmd.index_buffer_offset = index_offset;
++    cmd.indirect_args_buffer = records;
++    cmd.indirect_args_offset = offset;
++  }
+diff --git a/src/d3d12/d3d12_command_list_ts_native.inc b/src/d3d12/d3d12_command_list_ts_native.inc
+new file mode 100644
+index 0000000..ee50460
+--- /dev/null
++++ b/src/d3d12/d3d12_command_list_ts_native.inc
+@@ -0,0 +1,112 @@
++// Included inside the command list class (DXMT_PVG): a draw with hull and
++// domain shaders on Metal's tessellator (d3d12_pipeline_ts_native.inc). A
++// compute pass runs the hull kernel over groups of patches and instances,
++// writing TS_PATCH_DATA and the half-precision factors; the render pass
++// that follows (resumed with load actions) sets the factor buffer and
++// draws the patches with the domain function. An instanced draw uses the
++// pipeline whose factors step per patch and instance, the buffer's
++// instance stride a whole instance's factors (translator, tsn_inst).
++
++  void
++  DrawTessellationNative(UINT Count, UINT Instances, UINT Start, INT BaseVertex, UINT StartInstance, bool Indexed,
++                         UINT ControlPoints) {
++    auto pso = pso_graphics_.ptr();
++    static bool said_room;
++
++    if (!ControlPoints || Count < ControlPoints || !Instances)
++      return;
++    UINT patches = Count / ControlPoints;
++    UINT groups = (patches + pso->ts_patches_per_group - 1) / pso->ts_patches_per_group;
++    uint64_t patch_data = (uint64_t)groups * Instances * pso->ts_block_size;
++    uint64_t factors = (uint64_t)patches * Instances * pso->ts_factor_size;
++    if (patch_data > kMostScratch || factors > kMostScratch || 1024 > allocator_->GPUHeapRoom()) {
++      if (!std::exchange(said_room, true))
++        WARN("Draw: tessellation needs scratch of ", patch_data, " and ", factors,
++             " bytes, past the 16 MiB of a buffer object; draws like it are left out");
++      return;
++    }
++    auto [ArgsPtr, ArgsOffset] = allocator_->AllocateGPUHeap(sizeof(DXMT_DRAW_DYNAMIC_IB_ARGUMENTS), 32);
++    auto *args = reinterpret_cast<DXMT_DRAW_DYNAMIC_IB_ARGUMENTS *>(ArgsPtr);
++    args->VertexOrIndexCountPerInstance = Count;
++    args->InstanceCount = Instances;
++    args->StartVertexOrIndexLocation = Start;
++    args->BaseVertexLocation = BaseVertex;
++    args->StartInstanceLocation = StartInstance;
++    args->IndexFormat = !Indexed ? DXGI_FORMAT_UNKNOWN
++                        : index_type == WMTIndexTypeUInt16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
++    args->IndexBuffer = Indexed ? index_buffer_address : 0;
++    auto [DataBuffer, DataOffset] = allocator_->AllocateTempBuffer(patch_data ? patch_data : 16, 16);
++    auto [FactorBuffer, FactorOffset] = allocator_->AllocateTempBuffer(factors ? factors : 16, 16);
++    auto [CountPtr, CountOffset] = allocator_->AllocateGPUHeap(4, 4);
++    *reinterpret_cast<uint32_t *>(CountPtr) = patches;  // 4 bytes of draw state, not frame data
++
++    // The hull kernel's compute pass.
++    allocator_->InvalidateCurrentPass();
++    auto compute = allocator_->AllocatePass<ComputeEncoderData>();
++    compute->type = EncoderType::Compute;
++    compute->cmd_head.type = WMTComputeCommandNop;
++    compute->cmd_head.reserved[0] = 0;
++    compute->cmd_head.next.set(0);
++    compute->cmd_tail = (wmtcmd_base *)&compute->cmd_head;
++    compute->exact_residency = false;
++    dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
++    dirty_state_.set(DirtyState::ComputePipelineState);
++    if (rootsig_graphics_) {
++      BindComputeScratch(EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_),
++                         SM50_BINDING_INDEX_ROOT_ARGUMENTS);
++      BindComputeScratch(EncodeStaticSamplers(rootsig_graphics_.ptr()), SM50_BINDING_INDEX_STATIC_SAMPLERS);
++    }
++    auto [VbOffset, VbStride] = PopulateVertexBufferTable(1);
++    if (VbStride)
++      BindComputeScratch(VbOffset, SM50_BINDING_INDEX_VERTEX_BUFFER);
++    if (Indexed && index_buffer) {
++      auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
++      cmd.type = WMTComputeCommandSetBuffer;
++      cmd.buffer = index_buffer;
++      cmd.offset = index_offset;
++      cmd.index = 3;
++    }
++    BindComputeScratch(ArgsOffset, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
++    BindComputeBuffer(DataBuffer, DataOffset, SM50_BINDING_INDEX_TS_PATCH_DATA);
++    BindComputeBuffer(FactorBuffer, FactorOffset, SM50_BINDING_INDEX_TS_FACTORS);
++    auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
++    cmd_setpso.type = WMTComputeCommandSetPSO;
++    cmd_setpso.pso = pso->ts_hull_kernel;
++    cmd_setpso.threadgroup_size = {pso->ts_threads_per_patch, pso->ts_patches_per_group, 1};
++    auto &cmd_dispatch = allocator_->EncodeComputeCommand<wmtcmd_compute_dispatch>();
++    cmd_dispatch.type = WMTComputeCommandDispatch;
++    cmd_dispatch.size = {groups, Instances, 1};
++
++    // The patch draw, in a render pass resumed with load actions.
++    if (PreDraw() == DrawCallStatus::Invalid)
++      return;
++    if (Instances > 1) {
++      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
++      cmd.type = WMTRenderCommandSetPSO;
++      cmd.pso = pso->ts_instanced_pso;
++      dirty_state_.set(DirtyState::GraphicsPipelineState);
++    }
++    auto bind = [&](WMT::Buffer buffer, uint64_t offset, uint8_t index) {
++      auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
++      cmd.type = WMTRenderCommandSetVertexBuffer;
++      cmd.buffer = buffer;
++      cmd.offset = offset;
++      cmd.index = index;
++    };
++    bind(DataBuffer, DataOffset, SM50_BINDING_INDEX_TS_PATCH_DATA);
++    bind(allocator_->gpu_heap_buffer_, CountOffset, SM50_BINDING_INDEX_TS_PATCH_COUNT);
++    auto &cmd_factors = allocator_->EncodeRenderCommand<wmtcmd_render_settessellationfactorbuffer>();
++    cmd_factors.type = WMTRenderCommandSetTessellationFactorBuffer;
++    cmd_factors.buffer = FactorBuffer;
++    cmd_factors.offset = FactorOffset;
++    cmd_factors.instance_stride = Instances > 1 ? (uint64_t)patches * pso->ts_factor_size : 0;
++    auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_draw_patches>();
++    cmd.type = WMTRenderCommandDrawPatches;
++    cmd.control_points = ControlPoints;
++    cmd.patch_start = 0;
++    cmd.patch_count = patches;
++    cmd.instance_count = Instances;
++    cmd.base_instance = 0;
++    cmd.control_point_index_buffer = 0;
++    cmd.control_point_index_offset = 0;
++  }
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 57b0332..ec40d0e 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -23,7 +23,10 @@
+ #include "dxgi_interfaces.h"
+ #include "log/log.hpp"
+ #include "util_env.hpp"
++#include <algorithm>
+ #include <atomic>
++#include <utility>
++#include <vector>
+ #include "d3d10_1.h"
+ #include "d3d11_4.h"
+ 
+@@ -35,6 +38,99 @@ const GUID kD3D12CommandQueueDownlevelUUID = {
+     0x38a8c5ef, 0x7ccb, 0x4e81, {0x91, 0x4f, 0xa6, 0xe9, 0xd0, 0x72, 0xc4, 0x94}
+ };
+ 
++static bool
++CollectPassResources(
++    MTLD3D12Device *device, bool exact, PassBindingSnapshot *binding_head, PassResourceNode *extra_head,
++    std::vector<std::pair<obj_handle_t, uint32_t>> &out
++) {
++  if (!exact)
++    return false;
++  out.clear();
++  if (binding_head) {
++    if (obj_handle_t lock_buf = device->GetLockTableBuffer())
++      out.emplace_back(lock_buf, WMTResourceUsageRead | WMTResourceUsageWrite);
++  }
++  for (auto *n = extra_head; n; n = n->next) {
++    if (n->resource)
++      out.emplace_back(n->resource, n->usage);
++  }
++  for (auto *s = binding_head; s; s = s->next) {
++    auto *rs = s->rootsig;
++    if (rs->HasDirectOrUnbounded)
++      return false;
++    if (rs->SamplerHeapQword != MTLD3D12RootSignature::NoHeapQword && s->sampler_heap_buf)
++      out.emplace_back(s->sampler_heap_buf, WMTResourceUsageRead);
++    for (uint32_t p = 0; p < rs->NumParams; p++) {
++      if (p < 64 && !(s->bound_mask & (1ull << p)))
++        continue;
++      const auto &pm = rs->Params[p];
++      if (pm.qword_offset >= s->num_qwords)
++        continue;
++      uint64_t val = s->qwords[pm.qword_offset];
++      if (pm.type == D3D12_ROOT_PARAMETER_TYPE_CBV || pm.type == D3D12_ROOT_PARAMETER_TYPE_SRV ||
++          pm.type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
++        if (!val)
++          continue;
++        obj_handle_t buf = device->LookupBufferByVAChecked(val);
++        if (!buf)
++          return false;
++        uint32_t u = (pm.type == D3D12_ROOT_PARAMETER_TYPE_UAV)
++                         ? (WMTResourceUsageRead | WMTResourceUsageWrite)
++                         : WMTResourceUsageRead;
++        out.emplace_back(buf, u);
++      } else if (pm.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
++        if (!val)
++          continue;
++        if (pm.is_sampler_table) {
++          obj_handle_t sbuf = device->LookupBufferByVAChecked(val);
++          if (!sbuf)
++            return false;
++          out.emplace_back(sbuf, WMTResourceUsageRead);
++          continue;
++        }
++        uint32_t base_idx = 0;
++        auto *heap = device->LookupDescriptorHeapByVA(val, &base_idx);
++        if (!heap)
++          return false;
++        if (obj_handle_t hbuf = heap->GetHeapBuffer())
++          out.emplace_back(hbuf, WMTResourceUsageRead);
++        UINT heap_count = heap->GetNumDescriptors();
++        for (uint32_t r = 0; r < pm.range_count; r++) {
++          const auto &rm = rs->Ranges[pm.range_start + r];
++          if ((uint64_t)base_idx + rm.offset + rm.count > heap_count)
++            return false;
++          uint32_t u = rm.is_uav ? (WMTResourceUsageRead | WMTResourceUsageWrite) : WMTResourceUsageRead;
++          for (uint32_t k = 0; k < rm.count; k++) {
++            auto dr = heap->GetDescriptorResidency(base_idx + rm.offset + k);
++            if (dr.resource)
++              out.emplace_back(dr.resource, u);
++            if (dr.counter)
++              out.emplace_back(dr.counter, WMTResourceUsageRead | WMTResourceUsageWrite);
++            if (dr.cbv_va) {
++              obj_handle_t cbuf = device->LookupBufferByVAChecked(dr.cbv_va);
++              if (!cbuf)
++                return false;
++              out.emplace_back(cbuf, WMTResourceUsageRead);
++            }
++          }
++        }
++      }
++    }
++  }
++  if (out.size() > 1) {
++    std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
++    size_t write = 0;
++    for (size_t i = 0; i < out.size(); i++) {
++      if (write > 0 && out[write - 1].first == out[i].first)
++        out[write - 1].second |= out[i].second;
++      else
++        out[write++] = out[i];
++    }
++    out.resize(write);
++  }
++  return true;
++}
++
+ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, IMTLSwapChainFactory> {
+ 
+   D3D12_COMMAND_QUEUE_DESC desc_;
+@@ -186,7 +282,8 @@ public:
+       const D3D12_TILE_RANGE_FLAGS *range_flags, const UINT *heap_range_offsets, const UINT *range_tile_counts,
+       D3D12_TILE_MAPPING_FLAGS flags
+   ) {
+-    IMPLEMENT_ME
++    // Reserved resources are fully committed (CreateReservedResource):
++    // nothing to map.
+   };
+ 
+   void STDMETHODCALLTYPE CopyTileMappings(
+@@ -194,7 +291,7 @@ public:
+       ID3D12Resource *src_resource, const D3D12_TILED_RESOURCE_COORDINATE *src_region_start_coordinate,
+       const D3D12_TILE_REGION_SIZE *region_size, D3D12_TILE_MAPPING_FLAGS flags
+   ) {
+-    IMPLEMENT_ME
++    // As UpdateTileMappings: nothing to copy.
+   };
+ 
+   void STDMETHODCALLTYPE
+@@ -294,10 +391,33 @@ public:
+             render_pass_info.render_target_array_length = data->render_target_array_length;
+             render_pass_info.render_target_width = data->render_target_width;
+             render_pass_info.render_target_height = data->render_target_height;
++            render_pass_info.visibility_buffer = data->visibility_buffer;
+           }
+           auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
+           encoder.waitForFence(fence_, WMTRenderStageVertex);
+-          encoder.encodeCommands(&data->cmd_head);
++          std::vector<std::pair<obj_handle_t, uint32_t>> pass_resources;
++          if (CollectPassResources(
++                  device_, data->exact_residency, data->binding_head, data->extra_res_head, pass_resources
++              )) {
++            wmtcmd_render_nop use_head{};
++            use_head.type = WMTRenderCommandNop;
++            use_head.reserved[0] = 0x5245u;
++            std::vector<wmtcmd_render_useresource> use_cmds(pass_resources.size());
++            wmtcmd_base *prev = reinterpret_cast<wmtcmd_base *>(&use_head);
++            for (size_t i = 0; i < pass_resources.size(); i++) {
++              use_cmds[i].type = WMTRenderCommandUseResource;
++              use_cmds[i].reserved[0] = 0x5245u;
++              use_cmds[i].resource = pass_resources[i].first;
++              use_cmds[i].usage = static_cast<WMTResourceUsage>(pass_resources[i].second);
++              use_cmds[i].stages = static_cast<WMTRenderStages>(WMTRenderStageVertex | WMTRenderStageFragment);
++              prev->next.set(&use_cmds[i]);
++              prev = reinterpret_cast<wmtcmd_base *>(&use_cmds[i]);
++            }
++            prev->next.set(data->cmd_head.next.ptr);
++            encoder.encodeCommands(&use_head);
++          } else {
++            encoder.encodeCommands(&data->cmd_head);
++          }
+           encoder.updateFence(fence_, WMTRenderStageFragment);
+           encoder.endEncoding();
+           break;
+@@ -315,7 +435,28 @@ public:
+           auto data = static_cast<ComputeEncoderData *>(current);
+           auto encoder = cmdbuf.computeCommandEncoder(false);
+           encoder.waitForFence(fence_);
+-          encoder.encodeCommands(&data->cmd_head);
++          std::vector<std::pair<obj_handle_t, uint32_t>> pass_resources;
++          if (CollectPassResources(
++                  device_, data->exact_residency, data->binding_head, data->extra_res_head, pass_resources
++              )) {
++            wmtcmd_compute_nop use_head{};
++            use_head.type = WMTComputeCommandNop;
++            use_head.reserved[0] = 0x5245u;
++            std::vector<wmtcmd_compute_useresource> use_cmds(pass_resources.size());
++            wmtcmd_base *prev = reinterpret_cast<wmtcmd_base *>(&use_head);
++            for (size_t i = 0; i < pass_resources.size(); i++) {
++              use_cmds[i].type = WMTComputeCommandUseResource;
++              use_cmds[i].reserved[0] = 0x5245u;
++              use_cmds[i].resource = pass_resources[i].first;
++              use_cmds[i].usage = static_cast<WMTResourceUsage>(pass_resources[i].second);
++              prev->next.set(&use_cmds[i]);
++              prev = reinterpret_cast<wmtcmd_base *>(&use_cmds[i]);
++            }
++            prev->next.set(data->cmd_head.next.ptr);
++            encoder.encodeCommands(&use_head);
++          } else {
++            encoder.encodeCommands(&data->cmd_head);
++          }
+           encoder.updateFence(fence_);
+           encoder.endEncoding();
+           break;
+diff --git a/src/d3d12/d3d12_command_signature.cpp b/src/d3d12/d3d12_command_signature.cpp
+index 0a046e2..7102cd4 100644
+--- a/src/d3d12/d3d12_command_signature.cpp
++++ b/src/d3d12/d3d12_command_signature.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "com/com_pointer.hpp"
++#include <string>
+ #include "d3d12_device.hpp"
+ #include "d3d12_pageable.hpp"
+ 
+@@ -93,8 +94,84 @@ class MTLD3D12CommandSignatureImpl : public MTLD3D12Pageable<MTLD3D12CommandSign
+ public:
+   MTLD3D12CommandSignatureImpl(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12CommandSignature>(pDevice) {}
+ 
++  // Whether our expansion kernel can carry the signature: root constants
++  // and root descriptors, then one draw, indexed draw or dispatch last.
++  bool
++  DescribeExpansion(const D3D12_COMMAND_SIGNATURE_DESC *pDesc, ID3D12RootSignature *pRootSignature) {
++    auto rootsig = static_cast<MTLD3D12RootSignature *>(pRootSignature);
++    uint32_t word = 0;
++
++    Expandable = false;
++    ExpandOps.clear();
++    if (!pDesc->NumArgumentDescs || pDesc->ByteStride % 4)
++      return false;
++    for (unsigned i = 0; i < pDesc->NumArgumentDescs; i++) {
++      auto &arg = pDesc->pArgumentDescs[i];
++      bool last = i + 1 == pDesc->NumArgumentDescs;
++      switch (arg.Type) {
++      case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
++      case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
++      case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
++        if (!last)
++          return false;
++        CommandType = arg.Type;
++        DrawSrcWord = word;
++        DrawWords = arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ? 4
++                    : arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? 5 : 3;
++        break;
++      case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
++        if (!rootsig || arg.Constant.RootParameterIndex >= rootsig->ParameterSlots)
++          return false;
++        ExpandOps.push_back({word, rootsig->SlotQwordOffsets[arg.Constant.RootParameterIndex] * 2 +
++                                       arg.Constant.DestOffsetIn32BitValues,
++                             arg.Constant.Num32BitValuesToSet});
++        word += arg.Constant.Num32BitValuesToSet;
++        break;
++      case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
++      case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
++      case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW: {
++        // ConstantBufferView, ShaderResourceView and UnorderedAccessView
++        // share their one field, RootParameterIndex.
++        UINT index = arg.ConstantBufferView.RootParameterIndex;
++        if (!rootsig || index >= rootsig->ParameterSlots)
++          return false;
++        ExpandOps.push_back({word, rootsig->SlotQwordOffsets[index] * 2, 2});
++        word += 2;
++        break;
++      }
++      default:
++        return false;
++      }
++    }
++    if (word + DrawWords > pDesc->ByteStride / 4)
++      return false;
++    Expandable = true;
++    return true;
++  }
++
+   HRESULT
+   Initialize(const D3D12_COMMAND_SIGNATURE_DESC *pDesc, ID3D12RootSignature *pRootSignature) {
++    Direct = false;
++    ByteStride = pDesc->ByteStride;
++    if (DescribeExpansion(pDesc, pRootSignature)) {
++      Direct = ExpandOps.empty() && DrawSrcWord == 0;
++      UpdateRootArguments = false;
++      UpdateVertexBuffers = false;
++      UpdateIndexBuffer = false;
++      return S_OK;
++    }
++#ifdef DXMT_PVG
++    // Over pvg nothing else can work: the general path below builds its
++    // resolve kernel from Metal source, which the wire cannot compile.
++    {
++      std::string types;
++      for (unsigned i = 0; i < pDesc->NumArgumentDescs; i++)
++        types += (i ? "," : "") + std::to_string((int)pDesc->pArgumentDescs[i].Type);
++      ERR("CreateCommandSignature: not supported over pvg: stride ", pDesc->ByteStride, ", argument types ", types,
++          " (vertex and index buffer views, or a draw not last)");
++      return E_NOTIMPL;
++    }
++#endif
+     std::stringstream source;
+     D3D12_INDIRECT_ARGUMENT_TYPE side_effect = ~(D3D12_INDIRECT_ARGUMENT_TYPE){};
+     UpdateRootArguments = false;
+@@ -323,8 +400,8 @@ public:
+     auto lib = device_->GetMTLDevice().newLibraryWithSource(source.view(), err);
+ 
+     if (!lib) {
+-      ERR("Failed to compile command signature resolve shader: ", err.description().getUTF8String());
+-      return E_FAIL;
++      ERR("Failed to compile command signature resolve shader: ", err ? err.description().getUTF8String() : "unsupported");
++      return E_NOTIMPL;
+     }
+ 
+     auto function = lib.newFunction("resolve_indirect_commands");

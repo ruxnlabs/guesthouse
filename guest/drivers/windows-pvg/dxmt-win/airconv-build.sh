@@ -32,8 +32,9 @@
 # Patches (beside this script)
 #   llvm15-mingw.diff    LLVM 15 against llvm-mingw's newer libc++
 #   airconv-faa73e4.diff AIRCONV_STATIC: SM50* without dllimport/dllexport
-#   airconv-sm66.diff    shader model 6.6 handles, heap indexing, mid-block
-#                        discard (also in dxmt-faa73e4.diff, for DXMT's own)
+#   airconv-sm66         patches/airconv-sm66/*.diff: shader model 6.6 handles,
+#                        heap indexing, mid-block discard (also in
+#                        patches/dxmt-faa73e4/*.diff, for DXMT's own)
 #   airconv-standin.ll   empty AIR module standing in for the three helper
 #                        shaders DXMT compiles with Xcode's Metal compiler,
 #                        used only when that compiler is missing (helpers)
@@ -126,7 +127,9 @@ step_fetch() {
   if [ ! -d "$AIRCONV_SRC" ]; then
     cp -c -R "$DXMT_SRC" "$AIRCONV_SRC" 2>/dev/null || cp -R "$DXMT_SRC" "$AIRCONV_SRC"
     patch -d "$AIRCONV_SRC" -p1 < "$HERE/airconv-faa73e4.diff"
-    patch -d "$AIRCONV_SRC" -p1 < "$HERE/airconv-sm66.diff"
+    for p in "$HERE/patches/airconv-sm66/"*.diff; do
+      patch -d "$AIRCONV_SRC" -p1 < "$p"
+    done
   fi
 }
 

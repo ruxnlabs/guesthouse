@@ -1,0 +1,929 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index 22b5ea5..3f28fb7 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -251,6 +251,40 @@ MTLD3D12PipelineState::InitializeShader(
+   return S_OK;
+ }
+ 
++#ifdef DXMT_PVG
++// A vertex shader with a pass-through geometry shader folded in, or one
++// that copies each triangle to N layers (*pMultiplier = N), or a clean
++// failure: the device has no mesh stage for DXMT's geometry pipeline.
++static HRESULT
++InitializeFoldedVertex(
++    const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl,
++    uint32_t *pMultiplier
++) {
++  SM50Error error;
++  *pMultiplier = 1;
++  if (SM50InitializeFoldedVertexEx(
++          pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength, pDesc->GS.pShaderBytecode, pDesc->GS.BytecodeLength,
++          ppShader, pRefl, &error, pMultiplier
++      )) {
++    ERR("CreatePipelineState: the geometry shader does not fold (vs ",
++        pDesc->VS.BytecodeLength, " bytes, gs ", pDesc->GS.BytecodeLength, " bytes): ", SM50GetErrorMessageString(error));
++    return E_FAIL;
++  }
++  if (*pMultiplier > 1) {
++    // The layer comes from the instance number: an application's own
++    // per-instance data would be read at the wrong instance.
++    for (UINT i = 0; i < pDesc->InputLayout.NumElements; i++) {
++      if (pDesc->InputLayout.pInputElementDescs[i].InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA) {
++        ERR("CreatePipelineState: geometry shader copies to ", *pMultiplier,
++            " layers but the input layout has per-instance data; the compute path for geometry shaders is needed");
++        return E_FAIL;
++      }
++    }
++  }
++  return S_OK;
++}
++#endif
++
+ class MTLD3D12GraphicsPipelineStateImpl : public MTLD3D12Pageable<MTLD3D12GraphicsPipelineState> {
+ protected:
+   MTL_SHADER_REFLECTION ref_vs;
+@@ -471,10 +505,19 @@ public:
+       return E_NOTIMPL;
+     }
+ 
++#ifdef DXMT_PVG
++    // The paravirtual device has no mesh stage: a geometry shader is taken
++    // only when it folds into the vertex shader (a pass-through).
++    if (pDesc->GS.pShaderBytecode && (pDesc->HS.pShaderBytecode || pDesc->DS.pShaderBytecode)) {
++      ERR("CreatePipelineState: geometry shader with tessellation, and the device has no mesh stage");
++      return E_NOTIMPL;
++    }
++#else
+     if (pDesc->GS.pShaderBytecode) {
+       ERR("CreatePipelineState: GS not supported");
+       return E_NOTIMPL;
+     }
++#endif
+ 
+     if (pDesc->HS.pShaderBytecode || pDesc->DS.pShaderBytecode) {
+       ERR("CreatePipelineState: Tess not supported");
+@@ -492,10 +535,16 @@ public:
+     SM50_SHADER_COMMON_DATA common;
+     common.flags = {};
+     common.type = SM50_SHADER_COMMON;
+-    common.metal_version = SM50_SHADER_METAL_310;
++    common.metal_version = (SM50_SHADER_METAL_VERSION)device_->GetMetalVersion();
+     common.next = nullptr;
+ 
+     if (pDesc->VS.pShaderBytecode) {
++#ifdef DXMT_PVG
++      if (pDesc->GS.pShaderBytecode) {
++        if (FAILED(hr = InitializeFoldedVertex(pDesc, &shader_vs, &ref_vs, &instance_multiplier)))
++          return hr;
++      } else
++#endif
+       if (FAILED(hr = InitializeShader(pDesc->VS, &shader_vs, &ref_vs)))
+         return hr;
+       SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
+@@ -730,7 +779,7 @@ public:
+     SM50_SHADER_COMMON_DATA common;
+     common.flags = {};
+     common.type = SM50_SHADER_COMMON;
+-    common.metal_version = SM50_SHADER_METAL_310;
++    common.metal_version = (SM50_SHADER_METAL_VERSION)device_->GetMetalVersion();
+     common.next = nullptr;
+ 
+     if (pDesc->VS.pShaderBytecode && pDesc->GS.pShaderBytecode) {
+@@ -929,6 +978,11 @@ public:
+   }
+ };
+ 
++#ifdef DXMT_PVG
++#include "d3d12_pipeline_gs_compute.inc"
++#include "d3d12_pipeline_ts_native.inc"
++#endif
++
+ class MTLD3D12TessellationGraphicsPipelineStateImpl : public MTLD3D12GraphicsPipelineStateImpl {
+ protected:
+   MTL_SHADER_REFLECTION ref_hs;
+@@ -958,7 +1012,7 @@ public:
+     SM50_SHADER_COMMON_DATA common;
+     common.flags = {};
+     common.type = SM50_SHADER_COMMON;
+-    common.metal_version = SM50_SHADER_METAL_310;
++    common.metal_version = (SM50_SHADER_METAL_VERSION)device_->GetMetalVersion();
+     common.next = nullptr;
+ 
+     if (pDesc->VS.pShaderBytecode && pDesc->HS.pShaderBytecode && pDesc->DS.pShaderBytecode) {
+@@ -1158,6 +1212,23 @@ CreateGraphicsPipelineState(
+ ) {
+   InitReturnPtr(ppPipelineState);
+   Com<MTLD3D12GraphicsPipelineStateImpl> pso;
++#ifdef DXMT_PVG
++  // No mesh stage on the paravirtual device: a geometry shader goes into the
++  // ordinary pipeline, folded into the vertex shader (or refused there).
++  if (pDesc->GS.pShaderBytecode && !pDesc->HS.pShaderBytecode && !pDesc->StreamOutput.NumEntries) {
++    // The folds first; a geometry shader they refuse goes to compute.
++    pso = Com(new MTLD3D12GraphicsPipelineStateImpl(pDevice));
++    if (FAILED(pso->Initialize(pDesc))) {
++      WARN("CreatePipelineState: the geometry shader does not fold; trying it in compute");
++      pso = Com<MTLD3D12GraphicsPipelineStateImpl>(new MTLD3D12GeometryComputePipelineStateImpl(pDevice));
++    } else {
++      return pso->QueryInterface(riid, ppPipelineState);
++    }
++  } else if (pDesc->HS.pShaderBytecode && !pDesc->GS.pShaderBytecode) {
++    // Metal's own tessellator: a hull kernel and patch draws.
++    pso = Com<MTLD3D12GraphicsPipelineStateImpl>(new MTLD3D12TessellationNativePipelineStateImpl(pDevice));
++  } else
++#endif
+   if (pDesc->GS.pShaderBytecode)
+     pso = Com<MTLD3D12GraphicsPipelineStateImpl>(new MTLD3D12GeometryGraphicsPipelineStateImpl(pDevice));
+   else if (pDesc->HS.pShaderBytecode)
+diff --git a/src/d3d12/d3d12_pipeline_gs_compute.inc b/src/d3d12/d3d12_pipeline_gs_compute.inc
+new file mode 100644
+index 0000000..2288a98
+--- /dev/null
++++ b/src/d3d12/d3d12_pipeline_gs_compute.inc
+@@ -0,0 +1,177 @@
++// Included by d3d12_pipeline_graphics.cpp (DXMT_PVG): a pipeline whose
++// geometry shader neither fold takes, without a mesh stage. A vertex kernel
++// and a geometry kernel (one each for list and strip input) write the
++// geometry shader's vertices and indices into scratch buffers; the draw is
++// an indexed indirect draw of them with the draw vertex function and the
++// application's pixel shader (translator part 11,
++// SM50CompileGeometryPipelineCompute*). The command list runs the kernels
++// at draw time (d3d12_command_list_gs_compute.inc).
++
++class MTLD3D12GeometryComputePipelineStateImpl : public MTLD3D12GraphicsPipelineStateImpl {
++public:
++  MTLD3D12GeometryComputePipelineStateImpl(MTLD3D12Device *pDevice) : MTLD3D12GraphicsPipelineStateImpl(pDevice) {}
++
++  virtual HRESULT
++  Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
++    if (pDesc->StreamOutput.NumEntries || pDesc->HS.pShaderBytecode || pDesc->DS.pShaderBytecode ||
++        !pDesc->VS.pShaderBytecode || !pDesc->GS.pShaderBytecode) {
++      ERR("CreatePipelineState: geometry shader in compute: only VS + GS (+ PS), no stream output or tessellation");
++      return E_NOTIMPL;
++    }
++    HRESULT hr;
++    SM50Shader shader_vs, shader_gs, shader_ps;
++    MTL_SHADER_REFLECTION ref_gs;
++    SM50Error sm50_err;
++    auto metal = device_->GetMTLDevice();
++    WMT::Reference<WMT::Error> err;
++
++    if (FAILED(hr = InitializeShader(pDesc->VS, &shader_vs, &ref_vs)) ||
++        FAILED(hr = InitializeShader(pDesc->GS, &shader_gs, &ref_gs)))
++      return hr;
++    SM50_GEOMETRY_COMPUTE_LAYOUT layout;
++    if (SM50GetGeometryComputeLayout(shader_vs, shader_gs, &layout)) {
++      ERR("CreatePipelineState: geometry shader in compute: no layout");
++      return E_FAIL;
++    }
++    gs_vs_registers = layout.VertexShaderRegisters;
++    gs_registers = layout.GeometryRegisters;
++    gs_vertices_per_slot = layout.VerticesPerSlot;
++    gs_indices_per_slot = layout.IndicesPerSlot;
++    gs_instances = layout.GeometryInstances ? layout.GeometryInstances : 1;
++    gs_output_primitive = layout.OutputPrimitive;
++
++    SM50_SHADER_COMMON_DATA common;
++    common.flags = {};
++    common.type = SM50_SHADER_COMMON;
++    common.metal_version = (SM50_SHADER_METAL_VERSION)device_->GetMetalVersion();
++    common.next = nullptr;
++
++    // The IA layout, for both kernels (the geometry kernel finds strip cuts
++    // with it); the index buffer format comes with the draw arguments.
++    SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
++    data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
++    data_ia_layout.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_DYNAMIC;
++    std::vector<SM50_IA_INPUT_ELEMENT> elements(pDesc->InputLayout.NumElements);
++    if (FAILED(hr = ExtractMTLInputLayoutElements(
++                   device_, pDesc->VS.pShaderBytecode, pDesc->InputLayout.pInputElementDescs,
++                   pDesc->InputLayout.NumElements, elements.data(), &data_ia_layout.num_elements
++               )))
++      return hr;
++    elements.resize(data_ia_layout.num_elements);
++    data_ia_layout.elements = elements.data();
++    slot_mask = 0;
++    for (auto &element : elements)
++      slot_mask |= (1 << element.slot);
++    data_ia_layout.slot_mask = slot_mask;
++    data_ia_layout.next = &common;
++
++    SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
++    rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
++    if (pDesc->pRootSignature) {
++      rootsig.bytecode_length = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
++    } else {
++      rootsig.bytecode = pDesc->VS.pShaderBytecode;
++      rootsig.bytecode_length = pDesc->VS.BytecodeLength;
++    }
++    rootsig.next = &data_ia_layout;
++
++    SM50_SHADER_PSO_GEOMETRY_SHADER_DATA geometry;
++    geometry.type = SM50_SHADER_PSO_GEOMETRY_SHADER;
++    geometry.next = &rootsig;
++
++    auto function = [&](int (*compile)(sm50_shader_t, sm50_shader_t, SM50_SHADER_COMPILATION_ARGUMENT_DATA *,
++                                       const char *, sm50_bitcode_t *, sm50_error_t *),
++                        const char *name) -> WMT::Reference<WMT::Function> {
++      SM50ShaderBitcode bitcode;
++      if (compile(shader_vs, shader_gs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&geometry, name, &bitcode, &sm50_err)) {
++        ERR("CreatePipelineState: geometry shader in compute: ", SM50GetErrorMessageString(sm50_err));
++        return {};
++      }
++      SM50_COMPILED_BITCODE compiled;
++      SM50GetCompiledBitcode(bitcode, &compiled);
++      auto lib = metal.newLibrary(WMT::MakeDispatchData(compiled.Data, compiled.Size), err);
++      return lib ? lib.newFunction(name) : WMT::Reference<WMT::Function>{};
++    };
++    auto kernel = [&](WMT::Function fn) -> WMT::Reference<WMT::ComputePipelineState> {
++      WMTComputePipelineInfo info;
++      WMT::InitializeComputePipelineInfo(info);
++      info.compute_function = fn;
++      return metal.newComputePipelineState(info, err);
++    };
++    for (unsigned strip = 0; strip < 2; strip++) {
++      geometry.strip_topology = strip;
++      auto vk = function(SM50CompileGeometryPipelineComputeVertex, "vs_kernel");
++      auto gk = function(SM50CompileGeometryPipelineComputeGeometry, "gs_kernel");
++      if (!vk || !gk || !(gs_vertex_kernel[strip] = kernel(vk)) || !(gs_geometry_kernel[strip] = kernel(gk))) {
++        ERR("CreatePipelineState: geometry shader in compute: the kernels were not made");
++        return E_FAIL;
++      }
++    }
++
++    // The draw vertex function: the geometry shader's vertices.
++    SM50_SHADER_ROOT_SIGNATURE_DATA rootsig_gs = rootsig;
++    rootsig_gs.next = &common;
++    SM50ShaderBitcode dv_bitcode;
++    if (SM50CompileGeometryPipelineDrawVertex(shader_gs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig_gs,
++                                              "gs_draw_vertex", &dv_bitcode, &sm50_err)) {
++      ERR("CreatePipelineState: geometry shader in compute: ", SM50GetErrorMessageString(sm50_err));
++      return E_FAIL;
++    }
++    SM50_COMPILED_BITCODE dv_compiled;
++    SM50GetCompiledBitcode(dv_bitcode, &dv_compiled);
++    auto dv_lib = metal.newLibrary(WMT::MakeDispatchData(dv_compiled.Data, dv_compiled.Size), err);
++    WMT::Reference<WMT::Function> dv_func = dv_lib ? dv_lib.newFunction("gs_draw_vertex") : WMT::Reference<WMT::Function>{};
++
++    WMTRenderPipelineInfo info;
++    WMT::InitializeRenderPipelineInfo(info);
++    bool dual_source_blending = false;
++    if (FAILED(hr = InitializePSO(pDesc, info, dual_source_blending)))
++      return hr;
++    info.input_primitive_topology = gs_output_primitive == 3   ? WMTPrimitiveTopologyClassTriangle
++                                    : gs_output_primitive == 1 ? WMTPrimitiveTopologyClassLine
++                                                               : WMTPrimitiveTopologyClassPoint;
++
++    WMT::Reference<WMT::Function> ps_func;
++    if (pDesc->PS.pShaderBytecode) {
++      std::string ps_name = "ps_main" + Sha1HashState::compute(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength)
++                                            .string()
++                                            .substr(0, 8);
++      if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
++        return hr;
++      SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
++      data_ps.dual_source_blending = dual_source_blending;
++      data_ps.disable_depth_output = false;
++      data_ps.unorm_output_reg_mask = 0;
++      data_ps.sample_mask = pDesc->SampleMask;
++      data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
++      data_ps.next = &common;
++      memset(data_ps.pixel_formats, 0, sizeof(data_ps.pixel_formats));
++      for (unsigned i = 0; i < pDesc->NumRenderTargets; i++)
++        data_ps.pixel_formats[i] = ORIGINAL_FORMAT(info.colors[i].pixel_format);
++      SM50_SHADER_ROOT_SIGNATURE_DATA rootsig_ps = rootsig;
++      rootsig_ps.next = &data_ps;
++      SM50ShaderBitcode ps_bitcode;
++      if (SM50Compile(shader_ps, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig_ps, ps_name.c_str(), &ps_bitcode,
++                      &sm50_err)) {
++        ERR("Failed to compile ps shader: ", SM50GetErrorMessageString(sm50_err));
++        return E_FAIL;
++      }
++      SM50_COMPILED_BITCODE ps_compiled;
++      SM50GetCompiledBitcode(ps_bitcode, &ps_compiled);
++      auto ps_lib = metal.newLibrary(WMT::MakeDispatchData(ps_compiled.Data, ps_compiled.Size), err);
++      ps_func = ps_lib.newFunction(ps_name.c_str());
++    }
++    info.vertex_function = dv_func.handle;
++    info.fragment_function = ps_func.handle;
++    pso = metal.newRenderPipelineState(info, err);
++    if (!pso) {
++      ERR("CreatePipelineState: geometry shader in compute: ",
++          err ? err.description().getUTF8String() : "the draw pipeline was not made");
++      return E_FAIL;
++    }
++    InitializeDSSO(pDesc);
++    InitializeRasterizerState(pDesc);
++    gs_compute = true;
++    return S_OK;
++  }
++};
+diff --git a/src/d3d12/d3d12_pipeline_ts_native.inc b/src/d3d12/d3d12_pipeline_ts_native.inc
+new file mode 100644
+index 0000000..c350d73
+--- /dev/null
++++ b/src/d3d12/d3d12_pipeline_ts_native.inc
+@@ -0,0 +1,175 @@
++// Included by d3d12_pipeline_graphics.cpp (DXMT_PVG): hull and domain
++// shaders with Metal's own tessellator, no mesh stage (translator part 11).
++// A hull kernel (vertex shader and hull shader) writes control points,
++// patch constants and half-precision factors per group of patches; the
++// draw is a patch draw with the domain shader as the post-tessellation
++// vertex function. Two render pipelines: factors per patch, and per patch
++// and instance for an instanced draw. The command list runs the kernel at
++// draw time (d3d12_command_list_ts_native.inc).
++
++class MTLD3D12TessellationNativePipelineStateImpl : public MTLD3D12GraphicsPipelineStateImpl {
++public:
++  MTLD3D12TessellationNativePipelineStateImpl(MTLD3D12Device *pDevice) : MTLD3D12GraphicsPipelineStateImpl(pDevice) {}
++
++  virtual HRESULT
++  Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
++    if (pDesc->StreamOutput.NumEntries || pDesc->GS.pShaderBytecode || !pDesc->VS.pShaderBytecode ||
++        !pDesc->HS.pShaderBytecode || !pDesc->DS.pShaderBytecode) {
++      ERR("CreatePipelineState: tessellation: only VS + HS + DS (+ PS), no geometry shader or stream output");
++      return E_NOTIMPL;
++    }
++    HRESULT hr;
++    SM50Shader shader_vs, shader_hs, shader_ds, shader_ps;
++    MTL_SHADER_REFLECTION ref_hs, ref_ds;
++    SM50Error sm50_err;
++    auto metal = device_->GetMTLDevice();
++    WMT::Reference<WMT::Error> err;
++
++    if (FAILED(hr = InitializeShader(pDesc->VS, &shader_vs, &ref_vs)) ||
++        FAILED(hr = InitializeShader(pDesc->HS, &shader_hs, &ref_hs)) ||
++        FAILED(hr = InitializeShader(pDesc->DS, &shader_ds, &ref_ds)))
++      return hr;
++    SM50_TESSELLATION_KERNEL_LAYOUT layout;
++    if (SM50GetTessellationKernelLayout(shader_hs, &layout)) {
++      ERR("CreatePipelineState: tessellation: no kernel layout");
++      return E_FAIL;
++    }
++    ts_threads_per_patch = layout.ThreadsPerPatch;
++    ts_patches_per_group = layout.PatchesPerGroup ? layout.PatchesPerGroup : 1;
++    ts_block_size = layout.PatchDataBlockSize;
++    ts_factor_size = layout.FactorSize;
++
++    SM50_SHADER_COMMON_DATA common;
++    common.flags = {};
++    common.type = SM50_SHADER_COMMON;
++    common.metal_version = (SM50_SHADER_METAL_VERSION)device_->GetMetalVersion();
++    common.next = nullptr;
++
++    SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
++    data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
++    data_ia_layout.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_DYNAMIC;
++    std::vector<SM50_IA_INPUT_ELEMENT> elements(pDesc->InputLayout.NumElements);
++    if (FAILED(hr = ExtractMTLInputLayoutElements(
++                   device_, pDesc->VS.pShaderBytecode, pDesc->InputLayout.pInputElementDescs,
++                   pDesc->InputLayout.NumElements, elements.data(), &data_ia_layout.num_elements
++               )))
++      return hr;
++    elements.resize(data_ia_layout.num_elements);
++    data_ia_layout.elements = elements.data();
++    slot_mask = 0;
++    for (auto &element : elements)
++      slot_mask |= (1 << element.slot);
++    data_ia_layout.slot_mask = slot_mask;
++    data_ia_layout.next = &common;
++
++    SM50_SHADER_ROOT_SIGNATURE_DATA rootsig, rootsig_vs;
++    rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
++    rootsig_vs.type = SM50_SHADER_ROOT_SIGNATURE2;
++    if (pDesc->pRootSignature) {
++      rootsig.bytecode_length = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
++      rootsig_vs.bytecode_length =
++          static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig_vs.bytecode);
++    } else {
++      rootsig.bytecode = pDesc->HS.pShaderBytecode;
++      rootsig.bytecode_length = pDesc->HS.BytecodeLength;
++      rootsig_vs.bytecode = pDesc->VS.pShaderBytecode;
++      rootsig_vs.bytecode_length = pDesc->VS.BytecodeLength;
++    }
++    rootsig_vs.next = &data_ia_layout;
++    rootsig.next = &rootsig_vs;
++
++    SM50_SHADER_PSO_TESSELLATOR_DATA pso_tess;
++    pso_tess.type = SM50_SHADER_PSO_TESSELLATOR;
++    pso_tess.next = &rootsig;
++    pso_tess.max_potential_tess_factor = 64;
++
++    auto function = [&](int (*compile)(sm50_shader_t, sm50_shader_t, SM50_SHADER_COMPILATION_ARGUMENT_DATA *,
++                                       const char *, sm50_bitcode_t *, sm50_error_t *),
++                        sm50_shader_t a, sm50_shader_t b, const char *name) -> WMT::Reference<WMT::Function> {
++      SM50ShaderBitcode bitcode;
++      if (compile(a, b, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&pso_tess, name, &bitcode, &sm50_err)) {
++        ERR("CreatePipelineState: tessellation: ", SM50GetErrorMessageString(sm50_err));
++        return {};
++      }
++      SM50_COMPILED_BITCODE compiled;
++      SM50GetCompiledBitcode(bitcode, &compiled);
++      auto lib = metal.newLibrary(WMT::MakeDispatchData(compiled.Data, compiled.Size), err);
++      return lib ? lib.newFunction(name) : WMT::Reference<WMT::Function>{};
++    };
++    auto hk = function(SM50CompileTessellationPipelineHullKernel, shader_vs, shader_hs, "hull_kernel");
++    auto dv = function(SM50CompileTessellationPipelineDomainPostTessellation, shader_hs, shader_ds, "domain_vertex");
++    if (!hk || !dv)
++      return E_FAIL;
++    WMTComputePipelineInfo kernel_info;
++    WMT::InitializeComputePipelineInfo(kernel_info);
++    kernel_info.compute_function = hk;
++    if (!(ts_hull_kernel = metal.newComputePipelineState(kernel_info, err))) {
++      ERR("CreatePipelineState: tessellation: the hull kernel was not made");
++      return E_FAIL;
++    }
++
++    WMTRenderPipelineInfo info;
++    WMT::InitializeRenderPipelineInfo(info);
++    bool dual_source_blending = false;
++    if (FAILED(hr = InitializePSO(pDesc, info, dual_source_blending)))
++      return hr;
++    // D3D11_SB_TESSELLATOR_PARTITIONING 1 integer, 2 pow2, 3 odd, 4 even;
++    // D3D's clockwise output is Metal's counter-clockwise (translator,
++    // measured against the mesh path).
++    switch (ref_hs.Tessellator.Partition) {
++    case 1: info.tessellation_partition_mode = WMTTessellationPartitionModeInteger; break;
++    case 3: info.tessellation_partition_mode = WMTTessellationPartitionModeFractionalOdd; break;
++    case 4: info.tessellation_partition_mode = WMTTessellationPartitionModeFractionalEven; break;
++    default: info.tessellation_partition_mode = WMTTessellationPartitionModePow2; break;
++    }
++    info.tessellation_output_winding_order =
++        ref_hs.Tessellator.OutputPrimitive == 4 ? WMTWindingClockwise : WMTWindingCounterClockwise;
++    info.max_tessellation_factor = 64;
++    info.input_primitive_topology = WMTPrimitiveTopologyClassUnspecified;
++    info.vertex_function = dv.handle;
++
++    WMT::Reference<WMT::Function> ps_func;
++    if (pDesc->PS.pShaderBytecode) {
++      std::string ps_name = "ps_main" + Sha1HashState::compute(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength)
++                                            .string()
++                                            .substr(0, 8);
++      if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
++        return hr;
++      SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
++      data_ps.dual_source_blending = dual_source_blending;
++      data_ps.disable_depth_output = false;
++      data_ps.unorm_output_reg_mask = 0;
++      data_ps.sample_mask = pDesc->SampleMask;
++      data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
++      data_ps.next = &common;
++      memset(data_ps.pixel_formats, 0, sizeof(data_ps.pixel_formats));
++      for (unsigned i = 0; i < pDesc->NumRenderTargets; i++)
++        data_ps.pixel_formats[i] = ORIGINAL_FORMAT(info.colors[i].pixel_format);
++      SM50_SHADER_ROOT_SIGNATURE_DATA rootsig_ps = rootsig;
++      rootsig_ps.next = &data_ps;
++      SM50ShaderBitcode ps_bitcode;
++      if (SM50Compile(shader_ps, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig_ps, ps_name.c_str(), &ps_bitcode,
++                      &sm50_err)) {
++        ERR("Failed to compile ps shader: ", SM50GetErrorMessageString(sm50_err));
++        return E_FAIL;
++      }
++      SM50_COMPILED_BITCODE ps_compiled;
++      SM50GetCompiledBitcode(ps_bitcode, &ps_compiled);
++      auto ps_lib = metal.newLibrary(WMT::MakeDispatchData(ps_compiled.Data, ps_compiled.Size), err);
++      ps_func = ps_lib.newFunction(ps_name.c_str());
++    }
++    info.fragment_function = ps_func.handle;
++    info.tessellation_factor_step = WMTTessellationFactorStepFunctionPerPatch;
++    pso = metal.newRenderPipelineState(info, err);
++    info.tessellation_factor_step = WMTTessellationFactorStepFunctionPerPatchAndPerInstance;
++    ts_instanced_pso = metal.newRenderPipelineState(info, err);
++    if (!pso || !ts_instanced_pso) {
++      ERR("CreatePipelineState: tessellation: the patch pipeline was not made");
++      return E_FAIL;
++    }
++    InitializeDSSO(pDesc);
++    InitializeRasterizerState(pDesc);
++    ts_native = true;
++    return S_OK;
++  }
++};
+diff --git a/src/d3d12/d3d12_query_heap.cpp b/src/d3d12/d3d12_query_heap.cpp
+index 904c58f..11ef3c6 100644
+--- a/src/d3d12/d3d12_query_heap.cpp
++++ b/src/d3d12/d3d12_query_heap.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "com/com_pointer.hpp"
+ #include "d3d12_pageable.hpp"
++#include "dxmt_occlusion_query.hpp"
+ 
+ namespace dxmt {
+ 
+@@ -27,9 +28,32 @@ public:
+ 
+   HRESULT
+   Initialize(const D3D12_QUERY_HEAP_DESC *pDesc) {
++    Type = pDesc->Type;
++    Count = pDesc->Count;
++    if (Type != D3D12_QUERY_HEAP_TYPE_OCCLUSION || !Count)
++      return S_OK;
++    for (uint64_t first = 0; first < Count; first += kPvgVisibilityResults) {
++      WMTBufferInfo info{};
++      info.memory.set(nullptr);
++      info.length = std::min<uint64_t>(Count - first, kPvgVisibilityResults) * sizeof(uint64_t);
++      info.options = WMTResourceHazardTrackingModeUntracked;
++      PvgVisibilityBufferNext();
++      WMT::Reference<WMT::Buffer> buffer = device_->GetMTLDevice().newBuffer(info);
++      if (!buffer)
++        return E_OUTOFMEMORY;
++      if (info.memory.get())
++        memset(info.memory.get(), 0, info.length);
++      device_->RegisterResidency(buffer);
++      Visibility.push_back(std::move(buffer));
++    }
+     return S_OK;
+   }
+ 
++  ~MTLD3D12QueryHeapImpl() {
++    for (auto &buffer : Visibility)
++      device_->UnregisterResidency(buffer);
++  }
++
+   HRESULT
+   STDMETHODCALLTYPE
+   QueryInterface(REFIID riid, void **ppvObject) {
+diff --git a/src/d3d12/d3d12_root_signature.cpp b/src/d3d12/d3d12_root_signature.cpp
+index 7a24aac..a04af7d 100644
+--- a/src/d3d12/d3d12_root_signature.cpp
++++ b/src/d3d12/d3d12_root_signature.cpp
+@@ -370,6 +370,8 @@ class MTLD3D12RootSignatureImpl : public MTLD3D12DeviceChild<MTLD3D12RootSignatu
+ 
+   std::vector<uint8_t> blob_;
+   std::vector<uint32_t> qword_offsets_;
++  std::vector<RootParamMeta> params_;
++  std::vector<RootRangeMeta> ranges_;
+ 
+   std::vector<Rc<Sampler>> static_samplers_; // which is not really "static"
+   /**
+@@ -454,10 +456,52 @@ public:
+ 
+     auto [offsets, total_qwords] = CalculateRootSignatureQwordOffsets(desc);
+     qword_offsets_ = offsets;
++    // Resource heap first, then sampler heap, each only with its flag
++    // (airconv's setup_binding_rootsig reads them in this order).
++    if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED)
++      ResourceHeapQword = total_qwords++;
++    if (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED)
++      SamplerHeapQword = total_qwords++;
++    LockTableQword = total_qwords++;
+     UploadQwords = total_qwords;
+     ParameterSlots = qword_offsets_.size();
+     SlotQwordOffsets = qword_offsets_.data();
+ 
++    HasDirectOrUnbounded = (desc.Flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) != 0;
++    params_.resize(desc.NumParameters);
++    for (unsigned i = 0; i < desc.NumParameters; i++) {
++      auto &parameter = desc.pParameters[i];
++      auto &meta = params_[i];
++      meta.type = parameter.ParameterType;
++      meta.qword_offset = qword_offsets_[i];
++      meta.range_start = (uint32_t)ranges_.size();
++      meta.range_count = 0;
++      meta.is_sampler_table = false;
++      if (parameter.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
++        uint32_t cur_offset = 0;
++        for (unsigned j = 0; j < parameter.DescriptorTable.NumDescriptorRanges; j++) {
++          auto &range = parameter.DescriptorTable.pDescriptorRanges[j];
++          if (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) {
++            meta.is_sampler_table = true;
++            continue;
++          }
++          uint32_t off = (range.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)
++                             ? cur_offset
++                             : range.OffsetInDescriptorsFromTableStart;
++          if (range.NumDescriptors == UINT_MAX) {
++            HasDirectOrUnbounded = true;
++            continue;
++          }
++          ranges_.push_back({off, range.NumDescriptors, range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV});
++          meta.range_count++;
++          cur_offset = off + range.NumDescriptors;
++        }
++      }
++    }
++    Params = params_.data();
++    NumParams = (uint32_t)params_.size();
++    Ranges = ranges_.data();
++
+     return S_OK;
+   }
+ 
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index 5d29ca1..bce88b9 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -219,12 +219,12 @@ public:
+ 
+     texture = new Texture(texture_info, device_->GetMTLDevice());
+     Flags<TextureAllocationFlag> flags = {};
+-    if (pHeap) {
+-      texture->rename(texture->allocate(flags, pHeap->heap, HeapOffset));
+-    } else {
+-      texture->rename(texture->allocate(flags));
++    auto alloc = pHeap ? texture->allocate(flags, pHeap->heap, HeapOffset) : texture->allocate(flags);
++    if (!alloc || !alloc->texture())
++      return E_OUTOFMEMORY;
++    texture->rename(std::move(alloc));
++    if (!pHeap)
+       device_->RegisterResidency(texture->current()->texture());
+-    }
+ 
+     return S_OK;
+   };
+diff --git a/src/d3d12/meson.build b/src/d3d12/meson.build
+index ce23ea6..be5b71a 100644
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -23,13 +23,19 @@ d3d12_src = [
+ d3d12_ld_args      = ['-L' + windows_native_install_dir] # a nice trick to force relink
+ d3d12_link_depends = []
+ 
+-d3d12_dll = shared_library('d3d12', d3d12_src,
++d3d12_name = 'd3d12'
++d3d12_def = 'd3d12.def'
++if pvg_winemetal != ''
++  d3d12_name = cpu_family == 'x86' ? 'ruxnd3d12_32' : 'ruxnd3d12'
++  d3d12_def = cpu_family == 'x86' ? 'd3d12_32.def' : 'd3d12.def'
++endif
++d3d12_dll = shared_library(d3d12_name, d3d12_src,
+   name_prefix         : '',
+   dependencies        : [ dxgi_dep, dxmt_dep, airconv_forward_dep, util_dep, winemetal_dep, dxbc_parser_dep ],
+   include_directories : [ dxmt_include_path ],
+   install             : true,
+   install_dir         : windows_native_install_dir,
+-  vs_module_defs      : 'd3d12.def',
++  vs_module_defs      : d3d12_def,
+   link_args           : d3d12_ld_args,
+   link_depends        : [ d3d12_link_depends ],
+ )
+diff --git a/src/dxgi/dxgi.def b/src/dxgi/dxgi.def
+index 6e92e79..d17ee9f 100644
+--- a/src/dxgi/dxgi.def
++++ b/src/dxgi/dxgi.def
+@@ -1,4 +1,4 @@
+-LIBRARY DXGI.DLL
++LIBRARY ruxndxgi.dll
+ EXPORTS  
+     CreateDXGIFactory @9
+     CreateDXGIFactory1 @10
+diff --git a/src/dxgi/dxgi32.def b/src/dxgi/dxgi32.def
+new file mode 100644
+index 0000000..86a5495
+--- /dev/null
++++ b/src/dxgi/dxgi32.def
+@@ -0,0 +1,7 @@
++LIBRARY ruxndxgi32.dll
++EXPORTS  
++    CreateDXGIFactory @9
++    CreateDXGIFactory1 @10
++    CreateDXGIFactory2 @11
++    DXGIDeclareAdapterRemovalSupport @16
++    DXGIGetDebugInterface1 @17
+\ No newline at end of file
+diff --git a/src/dxgi/meson.build b/src/dxgi/meson.build
+index acf8347..c0909b1 100644
+--- a/src/dxgi/meson.build
++++ b/src/dxgi/meson.build
+@@ -11,13 +11,20 @@ dxgi_src = [
+ dxgi_ld_args      = ['-L' + windows_native_install_dir] # a nice trick to force relink
+ dxgi_link_depends = []
+ 
+-dxgi_dll = shared_library('dxgi', dxgi_src, dxgi_res,
++# Under our own name inside the user-mode driver, beside Windows' dxgi.dll.
++dxgi_name = 'dxgi'
++dxgi_def = 'dxgi.def'
++if pvg_winemetal != ''
++  dxgi_name = cpu_family == 'x86' ? 'ruxndxgi32' : 'ruxndxgi'
++  dxgi_def = cpu_family == 'x86' ? 'dxgi32.def' : 'dxgi.def'
++endif
++dxgi_dll = shared_library(dxgi_name, dxgi_src, dxgi_res,
+   name_prefix         : '',
+   dependencies        : [ dxmt_dep, util_dep, winemetal_dep ],
+   include_directories : [ dxmt_include_path ],
+   install             : true,
+   install_dir         : windows_native_install_dir,
+-  vs_module_defs      : 'dxgi.def',
++  vs_module_defs      : dxgi_def,
+   link_args           : dxgi_ld_args,
+   link_depends        : [ dxgi_link_depends ],
+ )
+diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+index 9a4139d..04f416c 100644
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -180,7 +180,12 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags) {
+   if (flags.test(BufferAllocationFlag::GpuManaged)) {
+     options |= WMTResourceStorageModeManaged;
+   }
+-  WMTBufferInfo info;
++#ifdef DXMT_PVG
++  if (flags.test(BufferAllocationFlag::GpuAddress64K)) {
++    options |= WMTResourceRuxnGpuAddress64K;
++  }
++#endif
++  WMTBufferInfo info = {};
+   info.memory.set(0);
+   info.length = length_;
+   info.options = options;
+@@ -199,7 +204,7 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t hea
+   if (flags.test(BufferAllocationFlag::GpuManaged)) {
+     options |= WMTResourceStorageModeManaged;
+   }
+-  WMTBufferInfo info;
++  WMTBufferInfo info = {};
+   info.memory.set(0);
+   info.length = length_;
+   info.options = options;
+diff --git a/src/dxmt/dxmt_buffer.hpp b/src/dxmt/dxmt_buffer.hpp
+index 057e767..0e74c16 100644
+--- a/src/dxmt/dxmt_buffer.hpp
++++ b/src/dxmt/dxmt_buffer.hpp
+@@ -41,6 +41,8 @@ enum class BufferAllocationFlag : uint32_t {
+   SuballocateFromOnePage = 5,
+   CpuPlaced = 6,
+   AllocatedOnHeap = 7,
++  /* winemetal over ruxnpvg: a GPU address that is a multiple of 64 KiB (D3D12 buffers) */
++  GpuAddress64K = 8,
+ };
+ 
+ struct BufferViewKey {
+@@ -110,6 +112,11 @@ public:
+     return gpuAddress_;
+   }
+ 
++  uint64_t
++  length() const noexcept {
++    return info_.length;
++  }
++
+   void
+   useSuballocation(uint32_t suballocation) noexcept {
+     current_suballocation_ = suballocation;
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 7b29f1e..a61bdcf 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -58,6 +58,9 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
+   dummy_cbuffer_host_ = wsi::aligned_malloc(65536, DXMT_PAGE_SIZE);
+   dummy_cbuffer_info_.length = 65536;
+   dummy_cbuffer_info_.memory.set(dummy_cbuffer_host_);
++#ifdef DXMT_PVG
++  dummy_cbuffer_info_.memory.set(nullptr); // the device's memory, see dxmt_ring_bump_allocator.hpp
++#endif
+   dummy_cbuffer_info_.options = WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceStorageModeShared |
+                                 WMTResourceHazardTrackingModeUntracked;
+   dummy_cbuffer_ = device.newBuffer(dummy_cbuffer_info_);
+@@ -758,6 +761,15 @@ ArgumentEncodingContext::endVisibilityResultQuery(Rc<VisibilityResultQuery> &&qu
+ }
+ void
+ ArgumentEncodingContext::bumpVisibilityResultOffset() {
++#ifdef DXMT_PVG
++  // The visible stand-in (the default): nothing counted, no pass names a
++  // visibility buffer; the readback answers visible.
++  if (PvgOcclusionMode() == 1) {
++    uint64_t unused;
++    vro_state_.tryGetNextWriteOffset(active_visibility_query_count_, unused);
++    return;
++  }
++#endif
+   auto render_encoder = currentRenderEncoder();
+   render_encoder->use_visibility_result = render_encoder->use_visibility_result || bool(active_visibility_query_count_);
+ 
+@@ -769,8 +781,15 @@ ArgumentEncodingContext::bumpVisibilityResultOffset() {
+       cmd.mode = WMTVisibilityResultModeDisabled;
+       cmd.offset = 0;
+     } else {
++#ifdef DXMT_PVG
++      // Past the window nothing is written (those results answer visible
++      // at the readback); inside it, from the top down.
++      cmd.mode = offset < kPvgVisibilityResults ? WMTVisibilityResultModeCounting : WMTVisibilityResultModeDisabled;
++      cmd.offset = offset < kPvgVisibilityResults ? PvgVisibilitySlot(offset) << 3 : 0;
++#else
+       cmd.mode = WMTVisibilityResultModeCounting;
+       cmd.offset = offset << 3;
++#endif
+     }
+   }
+ }
+diff --git a/src/dxmt/dxmt_occlusion_query.hpp b/src/dxmt/dxmt_occlusion_query.hpp
+index 56e9e76..b01ddf3 100644
+--- a/src/dxmt/dxmt_occlusion_query.hpp
++++ b/src/dxmt/dxmt_occlusion_query.hpp
+@@ -156,6 +156,58 @@ private:
+   std::atomic<uint32_t> refcount_ = {0u};
+ };
+ 
++#ifdef DXMT_PVG
++// Over pvg the device writes visibility results only within 256 KiB of the
++// start of the object a pass names, so a visibility buffer must start an
++// object of its own: winemetal's RuxnVisibilityBufferNext makes the calling
++// thread's next newBuffer one.
++inline void
++PvgVisibilityBufferNext() {
++#ifdef _WIN64
++  static auto next = (void(WINAPI *)(void))(void *)GetProcAddress(GetModuleHandleW(L"winemetal.dll"),
++                                                                    "RuxnVisibilityBufferNext");
++#else
++  static auto next = (void(WINAPI *)(void))(void *)GetProcAddress(GetModuleHandleW(L"winemetal32.dll"),
++                                                                    "RuxnVisibilityBufferNext");
++#endif
++  if (next)
++    next();
++}
++
++// What the device writes: 32768 results of 8 bytes.
++constexpr uint64_t kPvgVisibilityResults = 32768;
++
++// Measured (pkg126, d3d12more occlusion): at the end of a render pass the
++// device writes the results of a visibility buffer from its start up to
++// the highest offset the pass used, zeros where the pass counted nothing,
++// so a later pass with a higher offset wipes an earlier pass's results.
++// Results are therefore handed out from the top of the window down: a
++// later pass's highest offset is below every earlier one's.
++inline uint64_t
++PvgVisibilitySlot(uint64_t k) {
++  return kPvgVisibilityResults - 1 - k;
++}
++
++// The answer for a query whose samples were not (all) counted: visible, so
++// nothing vanishes for want of a measurement.
++constexpr uint64_t kPvgUnmeasuredVisible = 1ull << 24;
++
++// 1 (the default): every occlusion query answers visible, the stand-in;
++// RUXNUMD_OCCLUSION=real, 0: counted (parked, not right yet); =raw, 2: as
++// real, with no visible answer for queries that span render passes, to
++// measure what the device does with them.
++inline int
++PvgOcclusionMode() {
++  static int mode = -1;
++  if (mode < 0) {
++    char value[16] = {};
++    DWORD n = GetEnvironmentVariableA("RUXNUMD_OCCLUSION", value, sizeof(value));
++    mode = (n == 4 && !lstrcmpiA(value, "real")) ? 0 : (n == 3 && !lstrcmpiA(value, "raw")) ? 2 : 1;
++  }
++  return mode;
++}
++#endif
++
+ class VisibilityResultReadback {
+ public:
+   VisibilityResultReadback(
+@@ -166,17 +218,37 @@ public:
+       queries(queries) {
+         visibility_result_heap_info.options = WMTResourceHazardTrackingModeUntracked;
+         visibility_result_heap_info.memory.set(nullptr);
+-#ifdef __i386__
++#if defined(__i386__) && !defined(DXMT_PVG)
+         visibility_result_heap_info.memory.set(wsi::aligned_malloc(num_results * sizeof(uint64_t), DXMT_PAGE_SIZE));
+ #endif
+         visibility_result_heap_info.length = num_results * sizeof(uint64_t);
++#ifdef DXMT_PVG
++        // The whole window: result k lies at PvgVisibilitySlot(k).
++        visibility_result_heap_info.length = kPvgVisibilityResults * sizeof(uint64_t);
++        PvgVisibilityBufferNext();
++#endif
+         visibility_result_heap = device.newBuffer(visibility_result_heap_info);
+       }
+   ~VisibilityResultReadback() {
++#ifdef DXMT_PVG
++    // Back into draw order; results past the window (never counted) and,
++    // with RUXNUMD_OCCLUSION=visible, all of them answer visible rather than
++    // reading 0, which would be "occluded".
++    std::vector<uint64_t> ordered(num_results, kPvgUnmeasuredVisible);
++    if (auto window = (uint64_t const *)visibility_result_heap_info.memory.get()) {
++      if (PvgOcclusionMode() != 1)
++        for (uint64_t k = 0; k < num_results && k < kPvgVisibilityResults; k++)
++          ordered[k] = window[PvgVisibilitySlot(k)];
++    }
++    for (auto query : queries) {
++      query->issue(seq_id, ordered.data(), num_results);
++    }
++#else
+     for (auto query : queries) {
+       query->issue(seq_id, (uint64_t *)visibility_result_heap_info.memory.get(), num_results);
+     }
+-#ifdef __i386__
++#endif
++#if defined(__i386__) && !defined(DXMT_PVG)
+     wsi::aligned_free(visibility_result_heap_info.memory.get());
+ #endif
+   }
+diff --git a/src/dxmt/dxmt_resource_initializer.hpp b/src/dxmt/dxmt_resource_initializer.hpp
+index 187df0b..446e0a9 100644
+--- a/src/dxmt/dxmt_resource_initializer.hpp
++++ b/src/dxmt/dxmt_resource_initializer.hpp
+@@ -26,7 +26,11 @@
+ namespace dxmt {
+ 
+ constexpr size_t kResourceInitializerCpuCommandHeapSize = 0x100000; // 1MB
++#ifdef DXMT_PVG
++constexpr size_t kResourceInitializerGpuUploadHeapSize = 0x800000; // 8MB, see kStagingBlockSize
++#else
+ constexpr size_t kResourceInitializerGpuUploadHeapSize = 0x2000000; // 32MB
++#endif
+ constexpr size_t kResourceInitializerGpuUploadHeapAlignment = 256;
+ constexpr size_t kResourceInitializerChunks = 2;
+ 

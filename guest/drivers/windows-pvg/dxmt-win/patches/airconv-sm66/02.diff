@@ -1,0 +1,599 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/airconv/dxbc_converter_gs_compute.cpp b/src/airconv/dxbc_converter_gs_compute.cpp
+new file mode 100644
+index 0000000..28c0286
+--- /dev/null
++++ b/src/airconv/dxbc_converter_gs_compute.cpp
+@@ -0,0 +1,592 @@
++/*
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++// Geometry shaders without a mesh stage: two compute kernels and an ordinary indexed draw.
++//
++//   1. vertex kernel (SM50CompileGeometryPipelineComputeVertex): one thread per vertex position of the
++//      draw (x) and instance (y) runs the vertex shader, fetching vertices like the mesh path's object
++//      function (vertex buffer table, index buffer, draw arguments), and stores its output registers:
++//        vs_out[(instance * count + position) * VS_REGS + reg]                 (int4)
++//   2. geometry kernel (SM50CompileGeometryPipelineComputeGeometry): one thread per input primitive
++//      (x), geometry shader instance (y) and draw instance (z) loads the primitive's vertices from
++//      vs_out and runs the geometry shader. Each thread owns a fixed slot:
++//        slot = (instance * PRIMS + primitive) * GS_INSTANCES + gs_instance
++//      of MAXV + 1 vertices (GS_REGS int4 each; the last is a NaN vertex that is always clipped) and
++//      MAXP primitives' indices (MAXP = MAXV - 2 for triangle strips, MAXV - 1 for line strips, MAXV
++//      for points). EmitStream copies the output registers to the next vertex and closes a triangle
++//      (line) of the current strip; CutStream starts a new strip. Index slots not written point at the
++//      NaN vertex. Thread (0, 0, 0) writes the draw's indexed-indirect arguments.
++//   3. draw vertex function (SM50CompileGeometryPipelineDrawVertex): reads vertex [[vertex_id]] of
++//      the vertices buffer back into the geometry shader's output registers and returns them as a
++//      vertex function's outputs (the geometry shader's output signature), so the pixel shader is
++//      unchanged.
++//
++// Fixed slots rather than a prefix sum: the output of every thread has a known place, so no second
++// pass, no atomics and no readback are needed, and primitive order (which D3D defines: input
++// primitive, then emit order) is kept by the index order. The cost is memory for the worst case
++// (MAXV per thread) and degenerate primitives for what a thread did not emit, which the rasterizer
++// drops before any shading.
++
++#include "air_signature.hpp"
++#include "airconv_error.hpp"
++#include "dxbc_converter.hpp"
++#include "dxbc_gs_compute.hpp"
++#include "dxil_converter.hpp"
++#include "nt/air_builder.hpp"
++#include "llvm/IR/Constants.h"
++#include "llvm/Support/raw_ostream.h"
++
++#include <format>
++
++namespace dxmt::dxbc {
++
++using namespace microsoft;
++
++// ------------------------------------------------------------------------------------------ vertex kernel
++
++llvm::Error
++convert_vertex_for_gs_compute(
++    SM50ShaderInternal *vs, const char *name, SM50ShaderInternal *gs, llvm::LLVMContext &context,
++    llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
++) {
++  auto args = common_args(pArgs);
++  if (gs) { // without a geometry shader (stream output of the vertex shader) there is nothing to check
++    auto layout = gs_layout(gs);
++    if (!layout)
++      return layout.takeError();
++  }
++  auto kind = index_kind(args.ia_layout);
++  bool indexed = kind != IndexKind::None;
++
++  auto func_signature = vs->func_signature; // copy
++  auto shader_info = &vs->shader_info;
++  uint32_t max_input_register = vs->max_input_register, max_output_register = vs->max_output_register;
++  Prologues prologue;
++  Epilogues epilogue;
++  io_binding_map resource_map;
++  air::AirType types(context);
++  {
++    SignatureContext sig_ctx(prologue, epilogue, func_signature, resource_map);
++    sig_ctx.ia_layout = args.ia_layout;
++    sig_ctx.skip_vertex_output = true;
++    for (auto &p : vs->signature_handlers)
++      p(sig_ctx);
++  }
++  auto binding_map = args.rootsig ? setup_binding_rootsig(
++                                        shader_info, func_signature, module, D3D10_SB_VERTEX_SHADER,
++                                        args.rootsig->bytecode, args.rootsig->bytecode_length
++                                    )
++                                  : setup_binding_table2(shader_info, func_signature, module);
++  uint32_t tid_idx = func_signature.DefineInput(air::InputThreadPositionInGrid{});
++  uint32_t draw_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
++      .buffer_size = {},
++      .location_index = SM50_BINDING_INDEX_DRAW_ARGUMENTS,
++      .array_size = 0,
++      .memory_access = air::MemoryAccess::read,
++      .address_space = air::AddressSpace::constant,
++      .type = kind == IndexKind::Dynamic
++                  ? air::MSLWhateverStruct{"draw_indexed_dynamic_arguments", types._dxmt_draw_dyn_ib_arguments}
++              : indexed ? air::MSLWhateverStruct{"draw_indexed_arguments", types._dxmt_draw_indexed_arguments}
++                        : air::MSLWhateverStruct{"draw_arguments", types._dxmt_draw_arguments},
++      .arg_name = "draw_arguments",
++      .raster_order_group = {}
++  });
++  uint32_t ib_idx = ~0u;
++  if (kind == IndexKind::U16 || kind == IndexKind::U32)
++    ib_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
++        .buffer_size = {},
++        .location_index = SM50_BINDING_INDEX_INDEX_BUFFER,
++        .array_size = 0,
++        .memory_access = air::MemoryAccess::read,
++        .address_space = air::AddressSpace::device,
++        .type = args.ia_layout->index_buffer_format == 1 ? air::MSLRepresentableType(air::MSLUshort{})
++                                                         : air::MSLRepresentableType(air::MSLUint{}),
++        .raster_order_group = {}
++    });
++  uint32_t out_idx = func_signature.DefineInput(device_buffer(SM50_BINDING_INDEX_GS_VS_OUTPUT, "vs_out", true));
++
++  auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
++  auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
++  auto active = llvm::BasicBlock::Create(context, "active", function);
++  auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
++  auto return_bb = llvm::BasicBlock::Create(context, "return", function);
++  llvm::IRBuilder<> builder(entry_bb);
++  llvm::raw_null_ostream nulldbg{};
++  llvm::air::AIRBuilder air(
++      {.sampleNaNToZero = bool(args.flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
++       .defuseFma = bool(args.flags & SM50_SHADER_FLAG_DEFUSE_FMA)},
++      builder, nulldbg
++  );
++  setup_metal_version(module, args.metal_version);
++
++  auto tid = function->getArg(tid_idx);
++  auto position = builder.CreateExtractElement(tid, (uint64_t)0);
++  auto instance = builder.CreateExtractElement(tid, (uint64_t)1);
++  auto draw = builder.CreateLoad(
++      kind == IndexKind::Dynamic ? types._dxmt_draw_dyn_ib_arguments
++      : indexed                  ? types._dxmt_draw_indexed_arguments
++                                 : types._dxmt_draw_arguments,
++      function->getArg(draw_idx)
++  );
++  auto count = builder.CreateExtractValue(draw, 0);
++  auto instances = builder.CreateExtractValue(draw, 1);
++
++  resource_map.input.ptr_int4 = builder.CreateAlloca(llvm::ArrayType::get(types._int4, max_input_register));
++  resource_map.input.ptr_float4 = builder.CreateBitCast(
++      resource_map.input.ptr_int4, llvm::ArrayType::get(types._float4, max_input_register)->getPointerTo()
++  );
++  resource_map.input_element_count = max_input_register;
++  // the outputs go straight to this vertex's row of vs_out
++  auto regs_ty = llvm::ArrayType::get(types._int4, max_output_register);
++  auto out_base = builder.CreateMul(
++      builder.CreateAdd(builder.CreateMul(instance, count), position), builder.getInt32(max_output_register)
++  );
++  auto out_ptr = builder.CreateGEP(
++      types._int4, builder.CreateBitCast(function->getArg(out_idx), types._int4->getPointerTo(1)), {out_base}
++  );
++  resource_map.output.ptr_int4 = builder.CreateBitCast(out_ptr, regs_ty->getPointerTo(1));
++  resource_map.output.ptr_float4 =
++      builder.CreateBitCast(out_ptr, llvm::ArrayType::get(types._float4, max_output_register)->getPointerTo(1));
++  resource_map.output_element_count = max_output_register;
++  setup_temp_register(shader_info, resource_map, types, module, builder);
++  setup_immediate_constant_buffer(shader_info, resource_map, types, module, builder);
++
++  auto in_range = builder.CreateAnd(builder.CreateICmpULT(position, count), builder.CreateICmpULT(instance, instances));
++  auto fetch_bb = llvm::BasicBlock::Create(context, "fetch", function);
++  builder.CreateCondBr(in_range, fetch_bb, return_bb);
++  builder.SetInsertPoint(fetch_bb);
++  auto start = builder.CreateExtractValue(draw, 2);
++  if (indexed) {
++    auto words = builder.CreateBitCast(function->getArg(draw_idx), types._int->getPointerTo(2));
++    auto index = fetch_index(builder, kind, words, ib_idx != ~0u ? function->getArg(ib_idx) : nullptr, start, position);
++    // a strip cut has no vertex
++    auto vertex_bb = llvm::BasicBlock::Create(context, "vertex", function);
++    builder.CreateCondBr(builder.CreateICmpEQ(index, builder.getInt32(-1)), return_bb, vertex_bb);
++    builder.SetInsertPoint(vertex_bb);
++    resource_map.vertex_id = index;
++    resource_map.base_vertex_id = builder.CreateExtractValue(draw, 3);
++    resource_map.base_instance_id = builder.CreateExtractValue(draw, 4);
++  } else {
++    resource_map.vertex_id = position;
++    resource_map.base_vertex_id = start;
++    resource_map.base_instance_id = builder.CreateExtractValue(draw, 3);
++  }
++  resource_map.vertex_id_with_base = builder.CreateAdd(resource_map.vertex_id, resource_map.base_vertex_id);
++  resource_map.instance_id = instance;
++  resource_map.instance_id_with_base = builder.CreateAdd(instance, resource_map.base_instance_id);
++  builder.CreateBr(active);
++  builder.SetInsertPoint(active);
++
++  struct context ctx{
++      .builder = builder, .air = air, .binding = *binding_map, .llvm = context, .module = module,
++      .function = function, .resource = resource_map, .types = types, .pso_sample_mask = 0xffffffff,
++      .shader_type = vs->shader_type, .metal_version = args.metal_version,
++  };
++  IOHelper io(air, function, types, resource_map);
++  if (auto err = prologue.Run(io))
++    return err;
++  auto real_entry = vs->dxil ? dxil::convert_basicblocks(vs->dxil_entry, ctx, epilogue_bb)
++                             : convert_basicblocks(vs->entry(), ctx, epilogue_bb);
++  if (auto err = real_entry.takeError())
++    return err;
++  builder.CreateBr(*real_entry);
++  builder.SetInsertPoint(epilogue_bb);
++  if (auto r = epilogue.Run(function->getReturnType(), io); !r)
++    return r.takeError();
++  builder.CreateBr(return_bb);
++  builder.SetInsertPoint(return_bb);
++  builder.CreateRetVoid();
++  module.getOrInsertNamedMetadata("air.kernel")->addOperand(function_metadata);
++  return llvm::Error::success();
++}
++
++// ---------------------------------------------------------------------------------------- geometry kernel
++
++llvm::Error
++convert_gs_compute(
++    SM50ShaderInternal *gs, const char *name, SM50ShaderInternal *vs, llvm::LLVMContext &context,
++    llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
++) {
++  auto args = common_args(pArgs);
++  auto layout_ = gs_layout(gs);
++  if (!layout_)
++    return layout_.takeError();
++  auto L = *layout_;
++  auto prim = gs->gs_input_primitive;
++
++  auto func_signature = gs->func_signature; // copy
++  auto shader_info = &gs->shader_info;
++  uint32_t vs_regs = vs->max_output_register, gs_regs = gs->max_output_register;
++  Prologues prologue;
++  Epilogues epilogue;
++  io_binding_map resource_map;
++  air::AirType types(context);
++  {
++    SignatureContext sig_ctx(prologue, epilogue, func_signature, resource_map);
++    for (auto &p : gs->signature_handlers)
++      p(sig_ctx);
++  }
++  auto binding_map = args.rootsig ? setup_binding_rootsig(
++                                        shader_info, func_signature, module, D3D10_SB_GEOMETRY_SHADER,
++                                        args.rootsig->bytecode, args.rootsig->bytecode_length
++                                    )
++                                  : setup_binding_table2(shader_info, func_signature, module);
++  uint32_t tid_idx = func_signature.DefineInput(air::InputThreadPositionInGrid{});
++  uint32_t draw_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
++      .buffer_size = {},
++      .location_index = SM50_BINDING_INDEX_DRAW_ARGUMENTS,
++      .array_size = 0,
++      .memory_access = air::MemoryAccess::read,
++      .address_space = air::AddressSpace::constant,
++      .type = air::MSLUint{},
++      .arg_name = "draw_arguments",
++      .raster_order_group = {}
++  });
++  // strip cuts: the geometry kernel reads the draw's indices too (IA layout data in its arguments)
++  auto kind = index_kind(args.ia_layout);
++  bool cuts = gs_looks_for_cuts(kind, args.strip, prim);
++  uint32_t ib_idx = ~0u;
++  if (cuts && kind != IndexKind::Dynamic)
++    ib_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
++        .buffer_size = {}, .location_index = SM50_BINDING_INDEX_INDEX_BUFFER, .array_size = 0,
++        .memory_access = air::MemoryAccess::read, .address_space = air::AddressSpace::device,
++        .type = kind == IndexKind::U16 ? air::MSLRepresentableType(air::MSLUshort{}) : air::MSLRepresentableType(air::MSLUint{}),
++        .raster_order_group = {}
++    });
++  uint32_t in_idx = func_signature.DefineInput(device_buffer(SM50_BINDING_INDEX_GS_VS_OUTPUT, "vs_out", false));
++  uint32_t vtx_idx = func_signature.DefineInput(device_buffer(SM50_BINDING_INDEX_GS_VERTICES, "gs_vertices", true));
++  uint32_t idx_idx = func_signature.DefineInput(device_buffer(SM50_BINDING_INDEX_GS_INDICES, "gs_indices", true));
++  uint32_t ind_idx = func_signature.DefineInput(device_buffer(SM50_BINDING_INDEX_GS_DRAW, "gs_draw", true));
++  // stream output: this thread's primitives are recorded for the stream output kernels (dxbc_converter_gs_so.cpp)
++  SoLayout so_layout_;
++  uint32_t raster_stream = 0;
++  bool so = args.so != nullptr;
++  uint32_t rec_idx = ~0u;
++  if (so) {
++    auto layout = so_layout(args.so);
++    if (!layout)
++      return layout.takeError();
++    so_layout_ = *layout;
++    raster_stream = so_layout_.raster_stream;
++    rec_idx = func_signature.DefineInput(device_buffer(SM50_BINDING_INDEX_GS_SO_RECORDS, "so_records", true));
++  }
++
++  auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
++  auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
++  auto active = llvm::BasicBlock::Create(context, "active", function);
++  auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
++  auto return_bb = llvm::BasicBlock::Create(context, "return", function);
++  llvm::IRBuilder<> builder(entry_bb);
++  llvm::raw_null_ostream nulldbg{};
++  llvm::air::AIRBuilder air(
++      {.sampleNaNToZero = bool(args.flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
++       .defuseFma = bool(args.flags & SM50_SHADER_FLAG_DEFUSE_FMA)},
++      builder, nulldbg
++  );
++  setup_metal_version(module, args.metal_version);
++  auto &b = builder;
++  auto i32 = [&](uint32_t v) { return b.getInt32(v); };
++
++  auto tid = function->getArg(tid_idx);
++  auto p = b.CreateExtractElement(tid, (uint64_t)0);
++  auto gs_instance = b.CreateExtractElement(tid, (uint64_t)1);
++  auto instance = b.CreateExtractElement(tid, (uint64_t)2);
++  auto draw = function->getArg(draw_idx);
++  auto count = b.CreateLoad(types._int, b.CreateConstGEP1_32(types._int, draw, 0));
++  auto instances = b.CreateLoad(types._int, b.CreateConstGEP1_32(types._int, draw, 1));
++  auto prims = primitive_count(b, prim, args.strip, cuts, count);
++  uint32_t gs_instances = std::max(gs->gs_instance_count, 1u);
++  auto slots = b.CreateMul(b.CreateMul(prims, instances), i32(gs_instances));
++  uint32_t slot_vertices = L.max_vertices + 1, slot_indices = L.max_primitives * L.indices_per_primitive;
++
++  auto vertices = b.CreateBitCast(function->getArg(vtx_idx), types._int4->getPointerTo(1));
++  auto indices = function->getArg(idx_idx);
++
++  // thread (0, 0, 0): the draw's MTLDrawIndexedPrimitivesIndirectArguments
++  {
++    auto write_bb = llvm::BasicBlock::Create(context, "write_draw", function);
++    auto next_bb = llvm::BasicBlock::Create(context, "after_draw", function);
++    b.CreateCondBr(
++        b.CreateICmpEQ(b.CreateOr(b.CreateOr(p, gs_instance), instance), i32(0)), write_bb, next_bb
++    );
++    b.SetInsertPoint(write_bb);
++    auto ind = function->getArg(ind_idx);
++    uint32_t values_at[5] = {0, 1, 2, 3, 4};
++    llvm::Value *values[5] = {b.CreateMul(slots, i32(slot_indices)), i32(1), i32(0), i32(0), i32(0)};
++    for (unsigned k = 0; k < 5; k++)
++      b.CreateStore(values[k], b.CreateConstGEP1_32(types._int, ind, values_at[k]));
++    b.CreateBr(next_bb);
++    b.SetInsertPoint(next_bb);
++  }
++
++  auto in_range = b.CreateAnd(
++      b.CreateICmpULT(p, prims),
++      b.CreateAnd(b.CreateICmpULT(instance, instances), b.CreateICmpULT(gs_instance, i32(gs_instances)))
++  );
++  auto run_bb = llvm::BasicBlock::Create(context, "run", function);
++  b.CreateCondBr(in_range, run_bb, return_bb);
++  b.SetInsertPoint(run_bb);
++
++  auto slot = b.CreateAdd(b.CreateMul(b.CreateAdd(b.CreateMul(instance, prims), p), i32(gs_instances)), gs_instance);
++  auto vertex_base = b.CreateMul(slot, i32(slot_vertices));
++  auto index_base = b.CreateMul(slot, i32(slot_indices));
++  auto nan_vertex = b.CreateAdd(vertex_base, i32(L.max_vertices));
++
++  // the NaN vertex, and every index of the slot pointing at it (what is not emitted is dropped)
++  auto nan4 = llvm::ConstantVector::getSplat(llvm::ElementCount::getFixed(4), b.getInt32(0x7fc00000));
++  for (uint32_t r = 0; r < gs_regs; r++)
++    b.CreateStore(
++        nan4, b.CreateGEP(types._int4, vertices, {b.CreateAdd(b.CreateMul(nan_vertex, i32(gs_regs)), i32(r))})
++    );
++  {
++    auto loop = llvm::BasicBlock::Create(context, "fill", function);
++    auto done = llvm::BasicBlock::Create(context, "filled", function);
++    auto pre = b.GetInsertBlock();
++    b.CreateBr(slot_indices ? loop : done);
++    b.SetInsertPoint(loop);
++    auto k = b.CreatePHI(types._int, 2);
++    k->addIncoming(i32(0), pre);
++    b.CreateStore(nan_vertex, b.CreateGEP(types._int, indices, {b.CreateAdd(index_base, k)}));
++    auto k1 = b.CreateAdd(k, i32(1));
++    k->addIncoming(k1, loop);
++    b.CreateCondBr(b.CreateICmpULT(k1, i32(slot_indices)), loop, done);
++    b.SetInsertPoint(done);
++  }
++
++  // stream output: this slot's records start empty, also for a thread that has no primitive (a strip cut)
++  llvm::Value *records = nullptr;
++  if (so) {
++    records = b.CreateGEP(
++        types._int, function->getArg(rec_idx), {b.CreateMul(slot, i32(so_record_words(L.max_vertices)))}
++    );
++    for (uint32_t k = 0; k < SO_HEADER_WORDS; k++)
++      b.CreateStore(i32(0), b.CreateConstGEP1_32(types._int, records, k));
++  }
++
++  uint32_t vpp = L.vertices_per_primitive;
++  // which vertex positions make up this thread's primitive (threads without one go to return_bb)
++  llvm::Value *primitive_id = p;
++  auto positions = input_positions(
++      b,
++      {prim, args.strip, kind, draw, ib_idx != ~0u ? function->getArg(ib_idx) : nullptr, count,
++       b.CreateLoad(types._int, b.CreateConstGEP1_32(types._int, draw, 2))},
++      p, return_bb, &primitive_id
++  );
++
++  // the primitive's vertices: the vertex shader's output registers
++  auto in_ty = llvm::ArrayType::get(llvm::ArrayType::get(types._int4, vs_regs), vpp);
++  resource_map.input.ptr_int4 = b.CreateAlloca(in_ty);
++  resource_map.input.ptr_float4 = b.CreateBitCast(
++      resource_map.input.ptr_int4,
++      llvm::ArrayType::get(llvm::ArrayType::get(types._float4, vs_regs), vpp)->getPointerTo()
++  );
++  resource_map.input_element_count = vs_regs;
++  auto vs_out = b.CreateBitCast(function->getArg(in_idx), types._int4->getPointerTo(1));
++  for (uint32_t k = 0; k < vpp; k++) {
++    auto pos = positions[k];
++    auto row = b.CreateMul(b.CreateAdd(b.CreateMul(instance, count), pos), i32(vs_regs));
++    for (uint32_t r = 0; r < vs_regs; r++)
++      b.CreateStore(
++          b.CreateLoad(types._int4, b.CreateGEP(types._int4, vs_out, {b.CreateAdd(row, i32(r))})),
++          b.CreateGEP(in_ty, resource_map.input.ptr_int4, {i32(0), i32(k), i32(r)})
++      );
++  }
++  resource_map.output.ptr_int4 = b.CreateAlloca(llvm::ArrayType::get(types._int4, gs_regs));
++  resource_map.output.ptr_float4 = b.CreateBitCast(
++      resource_map.output.ptr_int4, llvm::ArrayType::get(types._float4, gs_regs)->getPointerTo()
++  );
++  resource_map.output_element_count = gs_regs;
++  resource_map.patch_id = primitive_id; // SV_PrimitiveID: the input primitive within the instance
++  resource_map.gs_instance_id = gs_instance;
++  setup_temp_register(shader_info, resource_map, types, module, b);
++  setup_immediate_constant_buffer(shader_info, resource_map, types, module, b);
++
++  // emit and cut: vertices written (all streams), the length of the current strip of each stream, primitives written
++  // for the rasterizer, and (stream output) records written
++  auto written = b.CreateAlloca(types._int);
++  auto strip_len = b.CreateAlloca(llvm::ArrayType::get(types._int, 4));
++  auto prims_written = b.CreateAlloca(types._int);
++  auto records_written = b.CreateAlloca(types._int);
++  b.CreateStore(i32(0), written);
++  for (uint32_t s = 0; s < 4; s++)
++    b.CreateStore(i32(0), b.CreateConstGEP2_32(llvm::ArrayType::get(types._int, 4), strip_len, 0, s));
++  b.CreateStore(i32(0), prims_written);
++  b.CreateStore(i32(0), records_written);
++  uint32_t ipp = L.indices_per_primitive;
++  auto stream_len = [&](uint32_t s) { return b.CreateConstGEP2_32(llvm::ArrayType::get(types._int, 4), strip_len, 0, s); };
++  auto emit_stream = [&](uint32_t s) {
++    auto n = b.CreateLoad(types._int, written);
++    // emits past the declared maximum are dropped, as D3D drops them
++    auto room_bb = llvm::BasicBlock::Create(context, "emit", function);
++    auto after_bb = llvm::BasicBlock::Create(context, "emitted", function);
++    b.CreateCondBr(b.CreateICmpULT(n, i32(L.max_vertices)), room_bb, after_bb);
++    b.SetInsertPoint(room_bb);
++    auto dst = b.CreateMul(b.CreateAdd(vertex_base, n), i32(gs_regs));
++    for (uint32_t r = 0; r < gs_regs; r++)
++      b.CreateStore(
++          b.CreateLoad(types._int4, b.CreateGEP(llvm::ArrayType::get(types._int4, gs_regs), resource_map.output.ptr_int4, {i32(0), i32(r)})),
++          b.CreateGEP(types._int4, vertices, {b.CreateAdd(dst, i32(r))})
++      );
++    auto len = b.CreateAdd(b.CreateLoad(types._int, stream_len(s)), i32(1));
++    b.CreateStore(len, stream_len(s));
++    auto v = b.CreateAdd(vertex_base, n);
++    auto closes = b.CreateICmpUGE(len, i32(ipp));
++    auto close_bb = llvm::BasicBlock::Create(context, "close", function);
++    auto closed_bb = llvm::BasicBlock::Create(context, "closed", function);
++    b.CreateCondBr(closes, close_bb, closed_bb);
++    b.SetInsertPoint(close_bb);
++    // The closed primitive's vertices, as a list, the leading vertex (the one that supplies constant attributes, D3D11
++    // spec 8.14, 13.6) first: triangle i of a strip is (i, i + 1 + (i & 1), i + 2 - (i & 1)), which keeps the winding.
++    llvm::Value *tri[3] = {v, i32(0), i32(0)};
++    if (ipp == 3) {
++      auto odd = b.CreateICmpEQ(b.CreateAnd(b.CreateSub(len, i32(3)), i32(1)), i32(1));
++      auto a = b.CreateSub(v, i32(2)), c = b.CreateSub(v, i32(1));
++      tri[0] = a;
++      tri[1] = b.CreateSelect(odd, v, c);
++      tri[2] = b.CreateSelect(odd, c, v);
++    } else if (ipp == 2) {
++      tri[0] = b.CreateSub(v, i32(1));
++      tri[1] = v;
++    }
++    if (s == raster_stream) {
++      auto pw = b.CreateLoad(types._int, prims_written);
++      auto at = b.CreateAdd(index_base, b.CreateMul(pw, i32(ipp)));
++      for (uint32_t k = 0; k < ipp; k++)
++        b.CreateStore(tri[k], b.CreateGEP(types._int, indices, {b.CreateAdd(at, i32(k))}));
++      b.CreateStore(b.CreateAdd(pw, i32(1)), prims_written);
++    }
++    if (so && so_layout_.stream_used[s]) {
++      auto rw = b.CreateLoad(types._int, records_written);
++      auto rec = b.CreateGEP(types._int, records, {b.CreateAdd(i32(SO_HEADER_WORDS), b.CreateMul(rw, i32(4)))});
++      b.CreateStore(i32(s), rec);
++      for (uint32_t k = 0; k < 3; k++)
++        b.CreateStore(tri[k], b.CreateConstGEP1_32(types._int, rec, 1 + k));
++      auto per_stream = b.CreateConstGEP1_32(types._int, records, s);
++      b.CreateStore(b.CreateAdd(b.CreateLoad(types._int, per_stream), i32(1)), per_stream);
++      b.CreateStore(b.CreateAdd(rw, i32(1)), records_written);
++      b.CreateStore(b.CreateAdd(rw, i32(1)), b.CreateConstGEP1_32(types._int, records, 4));
++    }
++    b.CreateBr(closed_bb);
++    b.SetInsertPoint(closed_bb);
++    b.CreateStore(b.CreateAdd(n, i32(1)), written);
++    b.CreateBr(after_bb);
++    b.SetInsertPoint(after_bb);
++  };
++  resource_map.call_emit = [&]() { emit_stream(0); };
++  resource_map.call_cut = [&]() { b.CreateStore(i32(0), stream_len(0)); };
++  resource_map.call_emit_stream = emit_stream;
++  resource_map.call_cut_stream = [&](uint32_t s) { b.CreateStore(i32(0), stream_len(s & 3)); };
++  b.CreateBr(active);
++  b.SetInsertPoint(active);
++
++  struct context ctx{
++      .builder = builder, .air = air, .binding = *binding_map, .llvm = context, .module = module,
++      .function = function, .resource = resource_map, .types = types, .pso_sample_mask = 0xffffffff,
++      .shader_type = gs->shader_type, .metal_version = args.metal_version,
++  };
++  IOHelper io(air, function, types, resource_map);
++  if (auto err = prologue.Run(io))
++    return err;
++  auto real_entry = gs->dxil ? dxil::convert_basicblocks(gs->dxil_entry, ctx, epilogue_bb)
++                             : convert_basicblocks(gs->entry(), ctx, epilogue_bb);
++  if (auto err = real_entry.takeError())
++    return err;
++  b.CreateBr(*real_entry);
++  b.SetInsertPoint(epilogue_bb);
++  if (auto r = epilogue.Run(function->getReturnType(), io); !r)
++    return r.takeError();
++  b.CreateBr(return_bb);
++  b.SetInsertPoint(return_bb);
++  b.CreateRetVoid();
++  module.getOrInsertNamedMetadata("air.kernel")->addOperand(function_metadata);
++  return llvm::Error::success();
++}
++
++// ------------------------------------------------------------------------------------ draw vertex function
++
++llvm::Error
++convert_gs_draw_vertex(
++    SM50ShaderInternal *gs, const char *name, llvm::LLVMContext &context, llvm::Module &module,
++    SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
++) {
++  auto args = common_args(pArgs);
++  if (gs->gs_vertex_output_handlers.empty())
++    return llvm::make_error<UnsupportedFeature>("gs compute: geometry shader outputs a vertex function cannot");
++  air::FunctionSignatureBuilder func_signature;
++  uint32_t gs_regs = gs->max_output_register;
++  Prologues prologue;
++  Epilogues epilogue;
++  io_binding_map resource_map;
++  air::AirType types(context);
++  {
++    SignatureContext sig_ctx(prologue, epilogue, func_signature, resource_map);
++    for (auto &p : gs->gs_vertex_output_handlers)
++      p(sig_ctx);
++  }
++  uint32_t vid_idx = func_signature.DefineInput(air::InputVertexID{});
++  uint32_t vtx_idx = func_signature.DefineInput(device_buffer(SM50_BINDING_INDEX_GS_VERTICES, "gs_vertices", false));
++  uint32_t clip_idx = ~0u;
++  if (gs->clip_distance_scalars.size())
++    clip_idx = func_signature.DefineOutput(air::OutputClipDistance{gs->clip_distance_scalars.size()});
++
++  auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
++  auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
++  llvm::IRBuilder<> b(entry_bb);
++  llvm::raw_null_ostream nulldbg{};
++  llvm::air::AIRBuilder air({}, b, nulldbg);
++  setup_metal_version(module, args.metal_version);
++
++  auto regs_ty = llvm::ArrayType::get(types._int4, gs_regs);
++  resource_map.output.ptr_int4 = b.CreateAlloca(regs_ty);
++  resource_map.output.ptr_float4 =
++      b.CreateBitCast(resource_map.output.ptr_int4, llvm::ArrayType::get(types._float4, gs_regs)->getPointerTo());
++  resource_map.output_element_count = gs_regs;
++  auto vertices = b.CreateBitCast(function->getArg(vtx_idx), types._int4->getPointerTo(1));
++  auto row = b.CreateMul(function->getArg(vid_idx), b.getInt32(gs_regs));
++  for (uint32_t r = 0; r < gs_regs; r++)
++    b.CreateStore(
++        b.CreateLoad(types._int4, b.CreateGEP(types._int4, vertices, {b.CreateAdd(row, b.getInt32(r))})),
++        b.CreateGEP(regs_ty, resource_map.output.ptr_int4, {b.getInt32(0), b.getInt32(r)})
++    );
++  IOHelper io(air, function, types, resource_map);
++  auto value = epilogue.Run(function->getReturnType(), io);
++  if (!value)
++    return value.takeError();
++  llvm::Value *ret = *value;
++  if (clip_idx != ~0u) {
++    auto ty = llvm::ArrayType::get(types._float, gs->clip_distance_scalars.size());
++    llvm::Value *arr = llvm::ConstantAggregateZero::get(ty);
++    unsigned i = 0;
++    for (auto &s : gs->clip_distance_scalars)
++      arr = b.CreateInsertValue(
++          arr,
++          b.CreateLoad(
++              types._float,
++              b.CreateGEP(
++                  llvm::ArrayType::get(types._float4, gs_regs), resource_map.output.ptr_float4,
++                  {b.getInt32(0), b.getInt32(s.reg), b.getInt32(s.component)}
++              )
++          ),
++          {i++}
++      );
++    ret = b.CreateInsertValue(ret, arr, {clip_idx});
++  }
++  b.CreateRet(ret);
++  module.getOrInsertNamedMetadata("air.vertex")->addOperand(function_metadata);
++  return llvm::Error::success();
++}
++
++} // namespace dxmt::dxbc

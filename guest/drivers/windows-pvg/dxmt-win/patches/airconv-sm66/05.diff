@@ -1,0 +1,838 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/airconv/dxbc_gs_compute_input.cpp b/src/airconv/dxbc_gs_compute_input.cpp
+new file mode 100644
+index 0000000..5e0bf8b
+--- /dev/null
++++ b/src/airconv/dxbc_gs_compute_input.cpp
+@@ -0,0 +1,362 @@
++/*
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++// Geometry shaders without a mesh stage: how the geometry kernel gets its input primitives (primitive
++// counts, vertex order including the adjacency topologies, strip cuts, index fetch) and the pieces the
++// kernels share. The kernels themselves are in dxbc_converter_gs_compute.cpp.
++
++#include "airconv_error.hpp"
++#include "dxbc_gs_compute.hpp"
++
++#include <array>
++#include <format>
++
++namespace dxmt::dxbc {
++
++using namespace microsoft;
++
++llvm::Expected<GsLayout>
++gs_layout(const SM50ShaderInternal *gs) {
++  GsLayout l;
++  switch (gs->gs_input_primitive) {
++  case D3D10_SB_PRIMITIVE_POINT:
++    l.vertices_per_primitive = 1;
++    break;
++  case D3D10_SB_PRIMITIVE_LINE:
++    l.vertices_per_primitive = 2;
++    break;
++  case D3D10_SB_PRIMITIVE_TRIANGLE:
++    l.vertices_per_primitive = 3;
++    break;
++  case D3D10_SB_PRIMITIVE_LINE_ADJ:
++    l.vertices_per_primitive = 4;
++    break;
++  case D3D10_SB_PRIMITIVE_TRIANGLE_ADJ:
++    l.vertices_per_primitive = 6;
++    break;
++  default:
++    return llvm::make_error<UnsupportedFeature>("gs compute: unsupported geometry shader input primitive");
++  }
++  l.max_vertices = gs->gs_max_vertex_output;
++  switch (gs->gs_output_topology) {
++  case D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
++    l.indices_per_primitive = 3;
++    l.max_primitives = l.max_vertices >= 2 ? l.max_vertices - 2 : 0;
++    break;
++  case D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP:
++    l.indices_per_primitive = 2;
++    l.max_primitives = l.max_vertices >= 1 ? l.max_vertices - 1 : 0;
++    break;
++  case D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST:
++    l.indices_per_primitive = 1;
++    l.max_primitives = l.max_vertices;
++    break;
++  default:
++    return llvm::make_error<UnsupportedFeature>("gs compute: unsupported geometry shader output topology");
++  }
++  return l;
++}
++
++Common
++common_args(SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs) {
++  Common c;
++  SM50_SHADER_COMMON_DATA *common = nullptr;
++  if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &common)) {
++    c.metal_version = common->metal_version;
++    c.flags = common->flags;
++  }
++  args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &c.rootsig);
++  args_get_data<SM50_SHADER_IA_INPUT_LAYOUT, SM50_SHADER_IA_INPUT_LAYOUT_DATA>(pArgs, &c.ia_layout);
++  args_get_data<SM50_SHADER_GS_STREAM_OUTPUT, SM50_SHADER_GS_STREAM_OUTPUT_DATA>(
++      pArgs, const_cast<SM50_SHADER_GS_STREAM_OUTPUT_DATA **>(&c.so)
++  );
++  SM50_SHADER_PSO_GEOMETRY_SHADER_DATA *pso = nullptr;
++  if (args_get_data<SM50_SHADER_PSO_GEOMETRY_SHADER, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA>(pArgs, &pso))
++    c.strip = pso->strip_topology;
++  return c;
++}
++
++air::ArgumentBindingBuffer
++device_buffer(uint32_t index, const char *name, bool write) {
++  return air::ArgumentBindingBuffer{
++      .buffer_size = {},
++      .location_index = index,
++      .array_size = 0,
++      .memory_access = write ? air::MemoryAccess::read_write : air::MemoryAccess::read,
++      .address_space = air::AddressSpace::device,
++      .type = air::MSLUint{},
++      .arg_name = name,
++      .raster_order_group = {},
++  };
++}
++
++
++IndexKind
++index_kind(const SM50_SHADER_IA_INPUT_LAYOUT_DATA *ia) {
++  if (!ia || ia->index_buffer_format == 0)
++    return IndexKind::None;
++  if (ia->index_buffer_format == SM50_INDEX_BUFFER_FORMAT_DYNAMIC)
++    return IndexKind::Dynamic;
++  return ia->index_buffer_format == 1 ? IndexKind::U16 : IndexKind::U32;
++}
++
++llvm::Value *
++fetch_index(
++    llvm::IRBuilder<> &b, IndexKind kind, llvm::Value *words, llvm::Value *ib, llvm::Value *start, llvm::Value *position
++) {
++  auto at = b.CreateAdd(start, position);
++  auto load = [&](llvm::Type *ty, llvm::Value *base) {
++    auto v = b.CreateLoad(ty, b.CreateGEP(ty, b.CreatePointerCast(base, ty->getPointerTo(1)), {at}));
++    // so 0xffff becomes 0xffffffff, other values zero-extended
++    return ty->isIntegerTy(16) ? b.CreateSub(b.CreateZExt(b.CreateAdd(v, b.getInt16(1)), b.getInt32Ty()), b.getInt32(1))
++                               : (llvm::Value *)v;
++  };
++  if (kind == IndexKind::U16)
++    return load(b.getInt16Ty(), ib);
++  if (kind == IndexKind::U32)
++    return load(b.getInt32Ty(), ib);
++  // dynamic: choose by the format the draw names
++  auto word = [&](unsigned i) { return b.CreateLoad(b.getInt32Ty(), b.CreateConstGEP1_32(b.getInt32Ty(), words, i)); };
++  auto address = b.CreateOr(b.CreateZExt(word(6), b.getInt64Ty()), b.CreateShl(b.CreateZExt(word(7), b.getInt64Ty()), 32));
++  auto base = b.CreateIntToPtr(address, b.getInt8Ty()->getPointerTo(1));
++  auto format = word(5);
++  auto fn = b.GetInsertBlock()->getParent();
++  auto &ctx = b.getContext();
++  auto r16 = llvm::BasicBlock::Create(ctx, "index_r16", fn), r32 = llvm::BasicBlock::Create(ctx, "index_r32", fn),
++       none = llvm::BasicBlock::Create(ctx, "index_none", fn), done = llvm::BasicBlock::Create(ctx, "index_done", fn);
++  auto sw = b.CreateSwitch(format, none, 2);
++  sw->addCase(b.getInt32(57), r16);
++  sw->addCase(b.getInt32(42), r32);
++  b.SetInsertPoint(r16);
++  auto v16 = load(b.getInt16Ty(), base);
++  auto r16_end = b.GetInsertBlock();
++  b.CreateBr(done);
++  b.SetInsertPoint(r32);
++  auto v32 = load(b.getInt32Ty(), base);
++  auto r32_end = b.GetInsertBlock();
++  b.CreateBr(done);
++  b.SetInsertPoint(none);
++  b.CreateBr(done);
++  b.SetInsertPoint(done);
++  auto phi = b.CreatePHI(b.getInt32Ty(), 3);
++  phi->addIncoming(v16, r16_end);
++  phi->addIncoming(v32, r32_end);
++  phi->addIncoming(position, none);
++  return phi;
++}
++
++llvm::Value *
++primitive_count(llvm::IRBuilder<> &b, D3D10_SB_PRIMITIVE prim, bool strip, bool cuts, llvm::Value *count) {
++  auto sub_clamped = [&](uint32_t n) {
++    return b.CreateSelect(b.CreateICmpUGT(count, b.getInt32(n)), b.CreateSub(count, b.getInt32(n)), b.getInt32(0));
++  };
++  switch (prim) {
++  case D3D10_SB_PRIMITIVE_POINT:
++    return count;
++  case D3D10_SB_PRIMITIVE_LINE:
++    return strip ? sub_clamped(1) : b.CreateUDiv(count, b.getInt32(2));
++  case D3D10_SB_PRIMITIVE_TRIANGLE:
++    return strip ? sub_clamped(2) : b.CreateUDiv(count, b.getInt32(3));
++  case D3D10_SB_PRIMITIVE_LINE_ADJ:
++    return strip ? sub_clamped(3) : b.CreateUDiv(count, b.getInt32(4));
++  default: // triangle with adjacency
++    if (!strip)
++      return b.CreateUDiv(count, b.getInt32(6));
++    if (cuts)
++      return count;
++    // 2 * (triangles + 2) vertices; a last odd vertex is dropped
++    return b.CreateSelect(
++        b.CreateICmpUGE(count, b.getInt32(6)), b.CreateSub(b.CreateUDiv(count, b.getInt32(2)), b.getInt32(2)),
++        b.getInt32(0)
++    );
++  }
++}
++
++uint32_t
++gs_input_primitive_count(D3D10_SB_PRIMITIVE prim, bool strip, bool cuts, uint32_t count) {
++  auto sub = [&](uint32_t n) { return count > n ? count - n : 0u; };
++  switch (prim) {
++  case D3D10_SB_PRIMITIVE_POINT:
++    return count;
++  case D3D10_SB_PRIMITIVE_LINE:
++    return strip ? sub(1) : count / 2;
++  case D3D10_SB_PRIMITIVE_TRIANGLE:
++    return strip ? sub(2) : count / 3;
++  case D3D10_SB_PRIMITIVE_LINE_ADJ:
++    return strip ? sub(3) : count / 4;
++  default:
++    return !strip ? count / 6 : cuts ? count : count >= 6 ? count / 2 - 2 : 0u;
++  }
++}
++
++namespace {
++
++// Vertex positions of the six inputs v[0]..v[5] of triangle `k` of a strip with adjacency, counted from the
++// strip's first vertex (`last`: no further triangle follows in the strip).
++//
++// Direct3D 11.3 Functional Specification, section 8.10 "Primitive Topologies" (the diagram: vertices 0, 2, 4, ...
++// are the strip's triangle vertices, the odd ones the adjacent vertices; leading vertices 0, 2, 4, 6, see 8.14)
++// and section 13.10 "Geometry Shader Input Register Layout", example "GS Invocations From TriStrip w/Adjacency"
++// (10 vertices): v[0] is the leading vertex and the rest follow around the triangle in winding order, so
++//   invocation 0: v[0..5] = 0 1 2 6 4 3      invocation 1: 2 5 6 8 4 0      invocation 2: 4 2 6 9 8 7
++// that is, with k the triangle number:
++//   even k: 2k,  (k == 0 ? 1 : 2k-2),  2k+2,  (last ? 2k+5 : 2k+6),  2k+4,  2k+3
++//   odd  k: 2k,  2k+3,                 2k+4,  (last ? 2k+5 : 2k+6),  2k+2,  2k-2
++// A vertex left over at the end of the strip (an odd count) belongs to no triangle and is dropped (8.13).
++std::array<llvm::Value *, 6>
++strip_adjacency_triangle(llvm::IRBuilder<> &b, llvm::Value *k, llvm::Value *last) {
++  auto c = [&](uint32_t v) { return b.getInt32(v); };
++  auto odd = b.CreateICmpEQ(b.CreateAnd(k, c(1)), c(1));
++  auto k2 = b.CreateMul(k, c(2));
++  auto plus = [&](uint32_t n) { return b.CreateAdd(k2, c(n)); };
++  auto minus2 = b.CreateSub(k2, c(2)); // wraps for k = 0, where it is not used
++  std::array<llvm::Value *, 6> v;
++  v[0] = k2;
++  v[1] = b.CreateSelect(odd, plus(3), b.CreateSelect(b.CreateICmpEQ(k, c(0)), c(1), minus2));
++  v[2] = b.CreateSelect(odd, plus(4), plus(2));
++  v[3] = b.CreateSelect(last, plus(5), plus(6));
++  v[4] = b.CreateSelect(odd, plus(2), plus(4));
++  v[5] = b.CreateSelect(odd, minus2, plus(3));
++  return v;
++}
++
++} // namespace
++
++std::vector<llvm::Value *>
++input_positions(
++    llvm::IRBuilder<> &b, const GsInput &in, llvm::Value *p, llvm::BasicBlock *skip, llvm::Value **primitive_id
++) {
++  auto i32 = [&](uint32_t v) { return b.getInt32(v); };
++  auto &ctx = b.getContext();
++  auto fn = b.GetInsertBlock()->getParent();
++  auto prim = in.prim;
++  uint32_t vpp = prim == D3D10_SB_PRIMITIVE_POINT           ? 1
++                 : prim == D3D10_SB_PRIMITIVE_LINE          ? 2
++                 : prim == D3D10_SB_PRIMITIVE_TRIANGLE      ? 3
++                 : prim == D3D10_SB_PRIMITIVE_LINE_ADJ      ? 4
++                                                            : 6;
++  bool cuts = gs_looks_for_cuts(in.kind, in.strip, prim);
++  *primitive_id = p;
++  std::vector<llvm::Value *> pos(vpp);
++
++  // Lists, and strips without cut indices: the positions follow from p alone.
++  if (!cuts) {
++    if (!in.strip || prim == D3D10_SB_PRIMITIVE_POINT) {
++      for (uint32_t k = 0; k < vpp; k++)
++        pos[k] = b.CreateAdd(b.CreateMul(p, i32(vpp)), i32(k));
++    } else if (prim == D3D10_SB_PRIMITIVE_TRIANGLE) {
++      // primitive n of a strip: {n, n + 1 + (n & 1), n + 2 - (n & 1)} (winding kept)
++      auto odd = b.CreateAnd(p, i32(1));
++      pos[0] = p;
++      pos[1] = b.CreateAdd(b.CreateAdd(p, i32(1)), odd);
++      pos[2] = b.CreateSub(b.CreateAdd(p, i32(2)), odd);
++    } else if (prim == D3D10_SB_PRIMITIVE_TRIANGLE_ADJ) {
++      auto prims = primitive_count(b, prim, true, false, in.count);
++      pos = {};
++      for (auto *v : strip_adjacency_triangle(b, p, b.CreateICmpEQ(b.CreateAdd(p, i32(1)), prims)))
++        pos.push_back(v);
++    } else { // line strip, line strip with adjacency
++      for (uint32_t k = 0; k < vpp; k++)
++        pos[k] = b.CreateAdd(p, i32(k));
++    }
++    return pos;
++  }
++
++  // A strip in an indexed draw: positions are checked against the index buffer. A cut among a primitive's
++  // vertices means there is no primitive (8.13: incomplete primitives are dropped).
++  auto is_cut = [&](llvm::Value *at) {
++    return b.CreateICmpEQ(fetch_index(b, in.kind, in.draw, in.ib, in.start, at), i32(0xffffffffu));
++  };
++  // a position that exists in this draw and is not a cut
++  auto valid = [&](llvm::Value *at) {
++    auto before = b.GetInsertBlock();
++    auto fetch = llvm::BasicBlock::Create(ctx, "valid_fetch", fn), join = llvm::BasicBlock::Create(ctx, "valid", fn);
++    b.CreateCondBr(b.CreateICmpULT(at, in.count), fetch, join);
++    b.SetInsertPoint(fetch);
++    auto ok = b.CreateNot(is_cut(at));
++    auto fetch_end = b.GetInsertBlock();
++    b.CreateBr(join);
++    b.SetInsertPoint(join);
++    auto phi = b.CreatePHI(b.getInt1Ty(), 2);
++    phi->addIncoming(b.getFalse(), before);
++    phi->addIncoming(ok, fetch_end);
++    return (llvm::Value *)phi;
++  };
++  auto require = [&](llvm::Value *ok) {
++    auto next = llvm::BasicBlock::Create(ctx, "no_cut", fn);
++    b.CreateCondBr(ok, next, skip);
++    b.SetInsertPoint(next);
++  };
++
++  // the position of the first vertex of p's strip: back from p to just after the previous cut
++  auto strip_first = [&]() {
++    auto pre = b.GetInsertBlock();
++    auto loop = llvm::BasicBlock::Create(ctx, "strip_start", fn);
++    auto step = llvm::BasicBlock::Create(ctx, "strip_step", fn);
++    auto found = llvm::BasicBlock::Create(ctx, "strip_found", fn);
++    b.CreateBr(loop);
++    b.SetInsertPoint(loop);
++    auto i = b.CreatePHI(b.getInt32Ty(), 2);
++    i->addIncoming(p, pre);
++    b.CreateCondBr(b.CreateICmpEQ(i, i32(0)), found, step);
++    b.SetInsertPoint(step);
++    auto prev = b.CreateSub(i, i32(1));
++    auto cut = is_cut(prev);
++    auto step_end = b.GetInsertBlock();
++    i->addIncoming(prev, step_end);
++    b.CreateCondBr(cut, found, loop);
++    b.SetInsertPoint(found);
++    auto first = b.CreatePHI(b.getInt32Ty(), 2);
++    first->addIncoming(i, loop);
++    first->addIncoming(i, step_end);
++    return (llvm::Value *)first;
++  };
++
++  if (prim == D3D10_SB_PRIMITIVE_TRIANGLE_ADJ) {
++    // Thread p is a vertex position, the leading vertex v[0] of the triangle that starts there (if one does).
++    // Triangles start at every other position of a strip, so count from the strip's first position.
++    auto first = strip_first();
++    auto local = b.CreateSub(p, first);
++    require(b.CreateICmpEQ(b.CreateAnd(local, i32(1)), i32(0)));
++    // the triangle's own six positions must all be in the strip; positions 6 and 7 tell whether it is the last
++    for (uint32_t k = 0; k < 6; k++)
++      require(valid(b.CreateAdd(p, i32(k))));
++    auto more = b.CreateAnd(valid(b.CreateAdd(p, i32(6))), valid(b.CreateAdd(p, i32(7))));
++    auto t = b.CreateLShr(local, i32(1));
++    *primitive_id = t; // the triangle's number in its strip: exact for one strip per instance, not after a cut
++    pos = {};
++    for (auto *v : strip_adjacency_triangle(b, t, b.CreateNot(more)))
++      pos.push_back(b.CreateAdd(first, v));
++    return pos;
++  }
++
++  llvm::Value *in_strip = nullptr; // p counted from its strip's start, for the winding of triangle strips
++  for (uint32_t k = 0; k < vpp; k++)
++    require(b.CreateNot(is_cut(b.CreateAdd(p, i32(k)))));
++  if (prim == D3D10_SB_PRIMITIVE_TRIANGLE)
++    in_strip = b.CreateSub(p, strip_first());
++  for (uint32_t k = 0; k < vpp; k++) {
++    if (prim == D3D10_SB_PRIMITIVE_TRIANGLE) {
++      auto odd = b.CreateAnd(in_strip, i32(1));
++      pos[k] = k == 0 ? p : k == 1 ? b.CreateAdd(b.CreateAdd(p, i32(1)), odd) : b.CreateSub(b.CreateAdd(p, i32(2)), odd);
++    } else {
++      pos[k] = b.CreateAdd(p, i32(k)); // line strip, line strip with adjacency
++    }
++  }
++  return pos;
++}
++
++} // namespace dxmt::dxbc
+diff --git a/src/airconv/dxbc_gs_fold.cpp b/src/airconv/dxbc_gs_fold.cpp
+new file mode 100644
+index 0000000..e196ba5
+--- /dev/null
++++ b/src/airconv/dxbc_gs_fold.cpp
+@@ -0,0 +1,313 @@
++/*
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++// The geometry shader folds (dxil_gs_fold.cpp) for Direct3D 11's DXBC shaders (SM50CompileFoldedVertexDXBC).
++//
++// The same two kinds are recognised, on DXBC instructions: a geometry shader whose single block is N groups of
++// one triangle (3 emits, then a cut), every output component a `mov` of the same input component of vertex k
++// (v[k][r]) or an immediate constant for the group. DXBC stages link by register, so a geometry shader input
++// register is the vertex shader output register of the same number.
++//
++// DXBC shaders are not rewritten: the folded vertex function is generated directly. It runs the vertex shader
++// into its output register file, builds the geometry shader's output register file from it (copies, and the
++// group constants chosen by layer = instance % N), and returns that as a vertex function with the geometry
++// shader's outputs. With N > 1 the draw has N times the instances and the vertex shader sees instance / N.
++
++#include "air_signature.hpp"
++#include "airconv_error.hpp"
++#include "dxbc_converter.hpp"
++#include "nt/air_builder.hpp"
++#include "llvm/IR/Constants.h"
++#include "llvm/Support/raw_ostream.h"
++
++#include <map>
++#include <optional>
++#include <vector>
++
++namespace dxmt::dxbc {
++
++using namespace microsoft;
++
++namespace {
++
++using Comp = std::pair<uint32_t, uint32_t>; // register, component
++
++struct DxbcReplication {
++  uint32_t layers = 0;
++  std::map<Comp, Comp> copies;                         // geometry output <- geometry input (= vertex output)
++  std::map<Comp, std::vector<uint32_t>> constants;      // geometry output <- one 32-bit value per group
++};
++
++llvm::Expected<DxbcReplication>
++analyze(SM50ShaderInternal *gs) {
++  auto fail = [](const char *why) { return llvm::make_error<UnsupportedFeature>(std::string("gs fold: ") + why); };
++  if (gs->dxil)
++    return fail("not a DXBC geometry shader");
++  if (gs->gs_input_primitive != D3D10_SB_PRIMITIVE_TRIANGLE ||
++      gs->gs_output_topology != D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP || gs->gs_instance_count > 1)
++    return fail("not a single-instance triangle-to-triangle geometry shader");
++  // straight-line code: a chain of blocks joined by unconditional branches, ending in a return
++  std::vector<BasicBlock *> chain{gs->entry()};
++  while (!std::holds_alternative<BasicBlockReturn>(chain.back()->target)) {
++    auto next = std::get_if<BasicBlockUnconditionalBranch>(&chain.back()->target);
++    if (!next || chain.size() > 64)
++      return fail("geometry shader has control flow");
++    chain.push_back(next->target);
++  }
++
++  using Source = std::pair<std::optional<Comp>, uint32_t>;
++  std::map<Comp, Source> current, group_first;
++  DxbcReplication r;
++  unsigned in_group = 0;
++  const char *error = nullptr;
++  auto close_group = [&]() {
++    if (in_group == 0 || error)
++      return;
++    if (in_group != 3) {
++      error = "a strip is not exactly one triangle";
++      return;
++    }
++    for (auto &[out, src] : group_first) {
++      if (src.first) {
++        auto [found, added] = r.copies.try_emplace(out, *src.first);
++        if ((!added && found->second != *src.first) || r.constants.count(out))
++          error = "groups copy different inputs to one output";
++      } else {
++        auto &list = r.constants[out];
++        if (r.copies.count(out) || list.size() != r.layers)
++          error = "groups write different outputs";
++        list.push_back(src.second);
++      }
++    }
++    if (r.layers && group_first.size() != r.copies.size() + r.constants.size())
++      error = "groups write different outputs";
++    r.layers++;
++    in_group = 0;
++  };
++  for (auto block : chain) block->instructions.for_each([&](auto &inst) {
++    using T = std::decay_t<decltype(inst)>;
++    if (error)
++      return;
++    if constexpr (std::is_same_v<T, InstNop>) {
++    } else if constexpr (std::is_same_v<T, InstEmit>) {
++      if (in_group == 0)
++        group_first = current;
++      else if (current != group_first)
++        error = "the vertices of a triangle are not copied alike";
++      current.clear();
++      in_group++;
++    } else if constexpr (std::is_same_v<T, InstCut>) {
++      close_group();
++    } else if constexpr (std::is_same_v<T, InstMov>) {
++      auto dst = std::get_if<DstOperandOutput>(&inst.dst);
++      if (!dst || inst._.saturate) {
++        error = "a mov does not write an output plainly";
++        return;
++      }
++      const uint8_t *swz = nullptr;
++      const SrcOperandCommon *common = nullptr;
++      std::optional<uint32_t> reg;
++      const uint32_t *values = nullptr;
++      if (auto in = std::get_if<SrcOperandInputICP>(&inst.src)) {
++        auto vertex = std::get_if<uint32_t>(&in->cpid), r_ = std::get_if<uint32_t>(&in->regid);
++        if (!vertex || !r_ || *vertex != in_group) {
++          error = "an output of vertex k is not taken from input vertex k";
++          return;
++        }
++        common = &in->_;
++        reg = *r_;
++      } else if (auto imm = std::get_if<SrcOperandImmediate32>(&inst.src)) {
++        common = &imm->_;
++        values = imm->uvalue;
++      } else {
++        error = "an output is neither a copied input nor a constant";
++        return;
++      }
++      if (common->abs || common->neg) {
++        error = "a modifier on a copied value";
++        return;
++      }
++      swz = &common->swizzle.x;
++      for (uint32_t c = 0; c < 4; c++) {
++        if (!(dst->_.mask & (1u << c)))
++          continue;
++        uint32_t from = swz[c];
++        current[{dst->regid, c}] = reg ? Source{Comp{*reg, from}, 0} : Source{std::nullopt, values[from]};
++      }
++    } else {
++      error = "geometry shader does more than copy vertices";
++    }
++  });
++  close_group();
++  if (error)
++    return fail(error);
++  if (r.layers == 0)
++    return fail("geometry shader emits no triangle");
++  return r;
++}
++
++} // namespace
++
++llvm::Error
++convert_dxbc_folded_vertex(
++    SM50ShaderInternal *vs, SM50ShaderInternal *gs, const char *name, llvm::LLVMContext &context,
++    llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t *pInstanceMultiplier
++) {
++  auto rep_ = analyze(gs);
++  if (!rep_)
++    return rep_.takeError();
++  auto &rep = *rep_;
++  if (vs->dxil)
++    return llvm::make_error<UnsupportedFeature>("gs fold: not a DXBC vertex shader");
++  if (gs->gs_vertex_output_handlers.empty())
++    return llvm::make_error<UnsupportedFeature>("gs fold: geometry shader outputs a vertex function cannot");
++  if (pInstanceMultiplier)
++    *pInstanceMultiplier = rep.layers;
++
++  SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
++  SM50_SHADER_FLAG flags = {};
++  SM50_SHADER_COMMON_DATA *common = nullptr;
++  if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &common)) {
++    metal_version = common->metal_version;
++    flags = common->flags;
++  }
++  SM50_SHADER_IA_INPUT_LAYOUT_DATA *ia_layout = nullptr;
++  args_get_data<SM50_SHADER_IA_INPUT_LAYOUT, SM50_SHADER_IA_INPUT_LAYOUT_DATA>(pArgs, &ia_layout);
++
++  auto func_signature = vs->func_signature; // copy
++  func_signature.ClearOutputs();               // the vertex shader's own outputs, defined when it was parsed
++  auto shader_info = &vs->shader_info;
++  uint32_t vs_in = vs->max_input_register, vs_out = vs->max_output_register, gs_out = gs->max_output_register;
++  for (auto &out : vs->output_signature)
++    vs_out = std::max(vs_out, out.reg() + 1);
++  Prologues prologue;
++  Epilogues vs_epilogue, epilogue;
++  io_binding_map resource_map;
++  air::AirType types(context);
++  {
++    SignatureContext sig_ctx(prologue, vs_epilogue, func_signature, resource_map);
++    sig_ctx.ia_layout = ia_layout;
++    sig_ctx.skip_vertex_output = true;
++    for (auto &p : vs->signature_handlers)
++      p(sig_ctx);
++    SignatureContext out_ctx(prologue, epilogue, func_signature, resource_map);
++    for (auto &p : gs->gs_vertex_output_handlers)
++      p(out_ctx);
++  }
++  auto binding_map = setup_binding_table2(shader_info, func_signature, module);
++  uint32_t vertex_idx = func_signature.DefineInput(air::InputVertexID{});
++  uint32_t base_vertex_idx = func_signature.DefineInput(air::InputBaseVertex{});
++  uint32_t instance_idx = func_signature.DefineInput(air::InputInstanceID{});
++  uint32_t base_instance_idx = func_signature.DefineInput(air::InputBaseInstance{});
++  uint32_t clip_idx = ~0u;
++  if (gs->clip_distance_scalars.size())
++    clip_idx = func_signature.DefineOutput(air::OutputClipDistance{gs->clip_distance_scalars.size()});
++
++  auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, false);
++  auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
++  auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
++  llvm::IRBuilder<> b(entry_bb);
++  llvm::raw_null_ostream nulldbg{};
++  llvm::air::AIRBuilder air(
++      {.sampleNaNToZero = bool(flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
++       .defuseFma = bool(flags & SM50_SHADER_FLAG_DEFUSE_FMA)},
++      b, nulldbg
++  );
++  setup_metal_version(module, metal_version);
++
++  resource_map.vertex_id_with_base = function->getArg(vertex_idx);
++  resource_map.base_vertex_id = function->getArg(base_vertex_idx);
++  resource_map.base_instance_id = function->getArg(base_instance_idx);
++  resource_map.vertex_id = b.CreateSub(resource_map.vertex_id_with_base, resource_map.base_vertex_id);
++  // the draw has N times the instances: layer = instance % N, the vertex shader's instance = instance / N
++  auto raw_instance = b.CreateSub(function->getArg(instance_idx), resource_map.base_instance_id);
++  auto layer = b.CreateURem(raw_instance, b.getInt32(rep.layers));
++  resource_map.instance_id = b.CreateUDiv(raw_instance, b.getInt32(rep.layers));
++  resource_map.instance_id_with_base = b.CreateAdd(resource_map.instance_id, resource_map.base_instance_id);
++
++  resource_map.input.ptr_int4 = b.CreateAlloca(llvm::ArrayType::get(types._int4, vs_in));
++  resource_map.input.ptr_float4 =
++      b.CreateBitCast(resource_map.input.ptr_int4, llvm::ArrayType::get(types._float4, vs_in)->getPointerTo());
++  resource_map.input_element_count = vs_in;
++  auto vs_ty = llvm::ArrayType::get(types._int4, vs_out);
++  auto vs_regs = b.CreateAlloca(vs_ty);
++  resource_map.output.ptr_int4 = vs_regs;
++  resource_map.output.ptr_float4 = b.CreateBitCast(vs_regs, llvm::ArrayType::get(types._float4, vs_out)->getPointerTo());
++  resource_map.output_element_count = vs_out;
++  setup_temp_register(shader_info, resource_map, types, module, b);
++  setup_immediate_constant_buffer(shader_info, resource_map, types, module, b);
++
++  struct context ctx{
++      .builder = b, .air = air, .binding = *binding_map, .llvm = context, .module = module, .function = function,
++      .resource = resource_map, .types = types, .pso_sample_mask = 0xffffffff, .shader_type = vs->shader_type,
++      .metal_version = metal_version,
++  };
++  IOHelper io(air, function, types, resource_map);
++  if (auto err = prologue.Run(io))
++    return err;
++  auto real_entry = convert_basicblocks(vs->entry(), ctx, epilogue_bb);
++  if (auto err = real_entry.takeError())
++    return err;
++  b.CreateBr(*real_entry);
++  b.SetInsertPoint(epilogue_bb);
++
++  // the geometry shader's output registers from the vertex shader's, and each group's constants
++  auto gs_ty = llvm::ArrayType::get(types._int4, gs_out);
++  auto gs_regs = b.CreateAlloca(gs_ty);
++  auto comp = [&](llvm::Value *regs, llvm::Type *ty, Comp c) {
++    return b.CreateGEP(ty, regs, {b.getInt32(0), b.getInt32(c.first), b.getInt32(c.second)});
++  };
++  for (auto &[out, in] : rep.copies)
++    if (in.first < vs_out && out.first < gs_out)
++      b.CreateStore(b.CreateLoad(types._int, comp(vs_regs, vs_ty, in)), comp(gs_regs, gs_ty, out));
++  for (auto &[out, values] : rep.constants) {
++    if (out.first >= gs_out)
++      continue;
++    llvm::Value *v = b.getInt32(values[0]);
++    for (uint32_t g = 1; g < values.size(); g++)
++      v = b.CreateSelect(b.CreateICmpEQ(layer, b.getInt32(g)), b.getInt32(values[g]), v);
++    b.CreateStore(v, comp(gs_regs, gs_ty, out));
++  }
++  resource_map.output.ptr_int4 = gs_regs;
++  resource_map.output.ptr_float4 = b.CreateBitCast(gs_regs, llvm::ArrayType::get(types._float4, gs_out)->getPointerTo());
++  resource_map.output_element_count = gs_out;
++  auto value = epilogue.Run(function->getReturnType(), io);
++  if (!value)
++    return value.takeError();
++  llvm::Value *ret = *value;
++  if (clip_idx != ~0u) {
++    auto ty = llvm::ArrayType::get(types._float, gs->clip_distance_scalars.size());
++    llvm::Value *arr = llvm::ConstantAggregateZero::get(ty);
++    unsigned i = 0;
++    for (auto &s : gs->clip_distance_scalars)
++      arr = b.CreateInsertValue(
++          arr,
++          b.CreateLoad(
++              types._float, b.CreateGEP(
++                                llvm::ArrayType::get(types._float4, gs_out), resource_map.output.ptr_float4,
++                                {b.getInt32(0), b.getInt32(s.reg), b.getInt32(s.component)}
++                            )
++          ),
++          {i++}
++      );
++    ret = b.CreateInsertValue(ret, arr, {clip_idx});
++  }
++  b.CreateRet(ret);
++  module.getOrInsertNamedMetadata("air.vertex")->addOperand(function_metadata);
++  return llvm::Error::success();
++}
++
++} // namespace dxmt::dxbc
+diff --git a/src/airconv/dxbc_instructions.hpp b/src/airconv/dxbc_instructions.hpp
+index fee440d..c860e44 100644
+--- a/src/airconv/dxbc_instructions.hpp
++++ b/src/airconv/dxbc_instructions.hpp
+@@ -760,9 +760,14 @@ struct InstInterpolateOffset {
+   Swizzle read_swizzle;
+ };
+ 
+-struct InstEmit {};
++// the stream is 0 unless a geometry shader has several (emit_stream, cut_stream, emitThenCut_stream)
++struct InstEmit {
++  uint32_t stream = 0;
++};
+ 
+-struct InstCut {};
++struct InstCut {
++  uint32_t stream = 0;
++};
+ 
+ using InstructionList = PackedVariantList<
+   /* Generic */
+diff --git a/src/airconv/dxbc_signature.cpp b/src/airconv/dxbc_signature.cpp
+index 6a96d42..f60ee93 100644
+--- a/src/airconv/dxbc_signature.cpp
++++ b/src/airconv/dxbc_signature.cpp
+@@ -48,6 +48,18 @@ to_air_interpolation(microsoft::D3D10_SB_INTERPOLATION_MODE mode) {
+   }
+ }
+ 
++// a geometry or domain shader output as a vertex function's (geometry shaders in compute, domain shaders after
++// Metal's tessellator): defined and populated from the output register file
++static std::function<void(SignatureContext &)>
++draw_output(FunctionOutput out, uint32_t reg, uint32_t mask, bool position = false) {
++  return [=](SignatureContext &ctx) {
++    uint32_t index = ctx.func_signature.DefineOutput(out);
++    ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
++      return position ? io.PopulateOutputSanitizePosition(reg, mask, ret, index) : io.PopulateOutput(reg, mask, ret, index);
++    });
++  };
++}
++
+ void handle_signature_vs(
+   CSignatureParser &inputParser, const CSignatureParser &outputParser,
+   D3D10ShaderBinary::CInstruction &Inst, SM50ShaderInternal *sm50_shader,
+@@ -725,7 +737,8 @@ void handle_signature_hs(
+           sm50_shader->patch_constant_scalars.push_back(
+               {.component = (uint8_t)(i),
+                .reg = (uint8_t)reg,
+-               .tess_factor_index = (int8_t)(siv - D3D11_SB_NAME_FINAL_LINE_DETAIL_TESSFACTOR)}
++               // SV_TessFactor[0] is the line density, [1] the line detail (D3D11 spec 10.10.4)
++               .tess_factor_index = (int8_t)(siv == D3D11_SB_NAME_FINAL_LINE_DENSITY_TESSFACTOR ? 0 : 1)}
+           );
+         }
+       }
+@@ -888,6 +901,7 @@ void handle_signature_ds(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
+       });
++      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = std::format("SV_ClipDistance{}", reg), .type = msl_float4}, reg, mask));
+       max_output_register = std::max(reg + 1, max_output_register);
+       break;
+     }
+@@ -908,6 +922,7 @@ void handle_signature_ds(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
+       });
++      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = std::format("SV_CullDistance{}", reg), .type = msl_float4}, reg, mask));
+       max_output_register = std::max(reg + 1, max_output_register);
+       break;
+     }
+@@ -916,6 +931,7 @@ void handle_signature_ds(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputPosition(reg, mask, output.vertex_id);
+       });
++      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputPosition{.type = msl_float4}, reg, mask, true));
+       break;
+     }
+     case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX: {
+@@ -923,6 +939,7 @@ void handle_signature_ds(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputRenderTargetArrayIndex(reg, mask, output.primitive_id);
+       });
++      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputRenderTargetArrayIndex{}, reg, mask));
+       break;
+     }
+     case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX: {
+@@ -930,6 +947,7 @@ void handle_signature_ds(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputViewportArrayIndex(reg, mask, output.primitive_id);
+       });
++      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputViewportArrayIndex{}, reg, mask));
+       break;
+     }
+     default:
+@@ -961,6 +979,7 @@ void handle_signature_ds(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type);
+       });
++      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = sig.consistentAttributeName(), .type = type}, reg, mask));
+       break;
+     }
+     default:
+@@ -1148,6 +1167,7 @@ handle_signature_gs(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
+       });
++      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = std::format("SV_ClipDistance{}", reg), .type = msl_float4}, reg, mask));
+       max_output_register = std::max(reg + 1, max_output_register);
+       break;
+     }
+@@ -1166,6 +1186,7 @@ handle_signature_gs(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
+       });
++      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = std::format("SV_CullDistance{}", reg), .type = msl_float4}, reg, mask));
+       max_output_register = std::max(reg + 1, max_output_register);
+       break;
+     }
+@@ -1174,6 +1195,7 @@ handle_signature_gs(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputPosition(reg, mask, output.vertex_id);
+       });
++      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputPosition{.type = msl_float4}, reg, mask, true));
+       break;
+     }
+     case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX: {
+@@ -1181,6 +1203,7 @@ handle_signature_gs(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputRenderTargetArrayIndex(reg, mask, output.primitive_id);
+       });
++      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputRenderTargetArrayIndex{}, reg, mask));
+       break;
+     }
+     case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX: {
+@@ -1188,6 +1211,7 @@ handle_signature_gs(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputViewportArrayIndex(reg, mask, output.primitive_id);
+       });
++      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputViewportArrayIndex{}, reg, mask));
+       break;
+     }
+     default:
+@@ -1219,6 +1243,7 @@ handle_signature_gs(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type);
+       });
++      sm50_shader->gs_vertex_output_handlers.push_back(draw_output(OutputVertex{.user = sig.consistentAttributeName(), .type = type}, reg, mask));
+       break;
+     }
+     default:

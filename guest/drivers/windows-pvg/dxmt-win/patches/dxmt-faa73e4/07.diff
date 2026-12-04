@@ -1,0 +1,918 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/d3d12/d3d12_descriptor_heap.cpp b/src/d3d12/d3d12_descriptor_heap.cpp
+index 18e2760..0589b5d 100644
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -22,9 +22,75 @@
+ #include "com/com_pointer.hpp"
+ #include "dxmt_sampler.hpp"
+ #include "log/log.hpp"
++#include "thread.hpp"
+ 
+ namespace dxmt {
+ 
++#if !defined(DXMT_USE_EMBEDDED_HEAP_POINTER) && defined(DXMT_PVG)
++namespace {
++// As many heaps as the handle's Heap field can name (16 bits on 64-bit,
++// 10 on 32-bit); searches stop at the highest id ever given.
++#if UINTPTR_MAX == 0xffffffffffffffffULL
++constexpr uint32_t kMaxHeaps32 = 65536;
++#else
++constexpr uint32_t kMaxHeaps32 = 128;
++#endif
++dxmt::mutex g_heap32_mutex;
++const void *g_heaps32[kMaxHeaps32] = {};
++uint32_t g_heaps32_end = 1;
++} // namespace
++
++uint32_t
++RegisterHeap32(const void *heap) {
++  std::lock_guard<dxmt::mutex> lock(g_heap32_mutex);
++  for (uint32_t i = 1; i < g_heaps32_end; i++) {
++    if (g_heaps32[i] == heap)
++      return i;
++  }
++  for (uint32_t i = 1; i < kMaxHeaps32; i++) {
++    if (!g_heaps32[i]) {
++      g_heaps32[i] = heap;
++      if (i >= g_heaps32_end)
++        g_heaps32_end = i + 1;
++      return i;
++    }
++  }
++  ERR("RegisterHeap32: exceeded ", kMaxHeaps32 - 1, " concurrent descriptor heaps");
++  return 0;
++}
++
++void
++UnregisterHeap32(const void *heap) {
++  std::lock_guard<dxmt::mutex> lock(g_heap32_mutex);
++  for (uint32_t i = 1; i < g_heaps32_end; i++) {
++    if (g_heaps32[i] == heap) {
++      g_heaps32[i] = nullptr;
++      return;
++    }
++  }
++}
++
++uint32_t
++LookupHeapId32(const void *heap) {
++  {
++    std::lock_guard<dxmt::mutex> lock(g_heap32_mutex);
++    for (uint32_t i = 1; i < g_heaps32_end; i++) {
++      if (g_heaps32[i] == heap)
++        return i;
++    }
++  }
++  return RegisterHeap32(heap);
++}
++
++void *
++LookupHeapPtr32(uint32_t id) {
++  std::lock_guard<dxmt::mutex> lock(g_heap32_mutex);
++  if (id == 0 || id >= kMaxHeaps32)
++    return nullptr;
++  return const_cast<void *>(g_heaps32[id]);
++}
++#endif
++
+ struct SRVTextureGPUStorage {
+   uint64_t resource_id;
+   uint64_t metadata;
+@@ -77,6 +143,7 @@ class MTLD3D12DescriptorHeapImpl : public MTLD3D12Pageable<MTLD3D12DescriptorHea
+   D3D12_DESCRIPTOR_HEAP_DESC desc_;
+ 
+   std::vector<ShaderVisibleDescriptorCPUStorage> descriptors_;
++  std::vector<DescriptorResidency> residency_;
+   Rc<Buffer> buffer_;
+   ShaderVisibleDescriptorGPUStorage *mapped_argument_buffer_ = nullptr;
+   uint64_t argument_buffer_gpu_address_ = 0;
+@@ -97,12 +164,13 @@ public:
+       return E_INVALIDARG;
+     }
+     descriptors_.resize(pDesc->NumDescriptors);
++    residency_.resize(pDesc->NumDescriptors);
+ 
+     if (pDesc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+       buffer_ = new Buffer(descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage), device_->GetMTLDevice());
+ 
+       Flags<BufferAllocationFlag> flags;
+-#ifdef __i386__
++#if defined(__i386__) && !defined(DXMT_PVG)
+       IMPLEMENT_ME
+ #endif
+       buffer_->rename(buffer_->allocate(flags));
+@@ -110,17 +178,26 @@ public:
+           reinterpret_cast<ShaderVisibleDescriptorGPUStorage *>(buffer_->current()->mappedMemory(0));
+       argument_buffer_gpu_address_ = buffer_->current()->gpuAddress();
+       device_->RegisterResidencyAndVA(buffer_->current());
++      device_->RegisterDescriptorHeapVA(argument_buffer_gpu_address_, buffer_->current()->length(), this);
+     } else {
+       mapped_argument_buffer_ = reinterpret_cast<ShaderVisibleDescriptorGPUStorage *>(
+           malloc(descriptors_.size() * sizeof(ShaderVisibleDescriptorGPUStorage))
+       );
+     }
++#if !defined(DXMT_USE_EMBEDDED_HEAP_POINTER) && defined(DXMT_PVG)
++    if (!RegisterHeap32(static_cast<MTLD3D12DescriptorHeap *>(this)))
++      return E_OUTOFMEMORY;
++#endif
+ 
+     return S_OK;
+   };
+ 
+   ~MTLD3D12DescriptorHeapImpl() {
++#if !defined(DXMT_USE_EMBEDDED_HEAP_POINTER) && defined(DXMT_PVG)
++    UnregisterHeap32(static_cast<MTLD3D12DescriptorHeap *>(this));
++#endif
+     if (buffer_) {
++      device_->UnregisterDescriptorHeapVA(argument_buffer_gpu_address_);
+       device_->UnregisterResidencyAndVA(buffer_->current());
+     } else {
+       free(mapped_argument_buffer_);
+@@ -174,6 +251,7 @@ public:
+     cpu_storage.type = ShaderVisibleDescriptorType::SRVTexture;
+     cpu_storage.SRVTexture.texture = Texture;
+     cpu_storage.SRVTexture.view = View;
++    residency_[Index] = {Texture ? Texture->view(View).texture.handle : 0, 0, 0};
+     if (mapped_argument_buffer_) {
+       auto &texture_view = Texture->view(View);
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+@@ -190,6 +268,7 @@ public:
+     cpu_storage.type = ShaderVisibleDescriptorType::ConstantBuffer;
+     cpu_storage.ConstantBuffer.address = VA;
+     cpu_storage.ConstantBuffer.size = SizeInBytes;
++    residency_[Index] = {0, 0, VA};
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.ConstantBuffer.address = VA;
+@@ -206,6 +285,7 @@ public:
+     cpu_storage.type = ShaderVisibleDescriptorType::UAVTexture;
+     cpu_storage.UAVTexture.texture = Texture; // 
+     cpu_storage.UAVTexture.view = View;
++    residency_[Index] = {Texture ? Texture->view(View).texture.handle : 0, 0, 0};
+     if (mapped_argument_buffer_) {
+       auto &texture_view = Texture->view(View);
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+@@ -224,6 +304,7 @@ public:
+     cpu_storage.UAVTexelBuffer.buffer = UAVBuffer;
+     cpu_storage.UAVTexelBuffer.slice = Slice;
+     cpu_storage.UAVTexelBuffer.view = View;
++    residency_[Index] = {UAVBuffer ? UAVBuffer->view_(View).texture.handle : 0, 0, 0};
+     if (mapped_argument_buffer_) { 
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       if (UAVBuffer) {
+@@ -246,6 +327,11 @@ public:
+     cpu_storage.type = ShaderVisibleDescriptorType::UAVBuffer;
+     cpu_storage.UAVBuffer.buffer = UAVBuffer;
+     cpu_storage.UAVBuffer.slice = Slice;
++    residency_[Index] = {
++        UAVBuffer ? UAVBuffer->current()->buffer().handle : 0,
++        Counter ? Counter->current()->buffer().handle : 0,
++        0
++    };
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       if (UAVBuffer) {
+@@ -269,6 +355,7 @@ public:
+     cpu_storage.SRVTexelBuffer.buffer = Buffer;
+     cpu_storage.SRVTexelBuffer.slice = Slice;
+     cpu_storage.SRVTexelBuffer.view = View;
++    residency_[Index] = {Buffer ? Buffer->view_(View).texture.handle : 0, 0, 0};
+     if (mapped_argument_buffer_) { 
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       if (Buffer) {
+@@ -290,6 +377,7 @@ public:
+     cpu_storage.type = ShaderVisibleDescriptorType::SRVBuffer;
+     cpu_storage.SRVBuffer.buffer = Buffer;
+     cpu_storage.SRVBuffer.slice = Slice;
++    residency_[Index] = {Buffer ? Buffer->current()->buffer().handle : 0, 0, 0};
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       if (Buffer) {
+@@ -314,6 +402,7 @@ public:
+      */
+     auto &cpu_storage = descriptors_[Index];
+     cpu_storage.type = ShaderVisibleDescriptorType::Null;
++    residency_[Index] = {};
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.ZeroFilled = {{}};
+@@ -332,6 +421,7 @@ public:
+      */
+     auto &cpu_storage = descriptors_[Index];
+     cpu_storage.type = ShaderVisibleDescriptorType::Null;
++    residency_[Index] = {};
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.ZeroFilled = {{}};
+@@ -346,12 +436,28 @@ public:
+ 
+   virtual void
+   CopyDescriptors(UINT From, MTLD3D12DescriptorHeap *pHeapTo, UINT DescriptorTo, UINT CopyCount) {
++    auto *dst = static_cast<MTLD3D12DescriptorHeapImpl *>(pHeapTo);
+     for (unsigned i = 0; i < CopyCount; i++) {
+-      static_cast<MTLD3D12DescriptorHeapImpl *>(pHeapTo)->descriptors_[DescriptorTo + i] = descriptors_[From + i];
+-      static_cast<MTLD3D12DescriptorHeapImpl *>(pHeapTo)->mapped_argument_buffer_[DescriptorTo + i] =
+-          mapped_argument_buffer_[From + i];
++      dst->descriptors_[DescriptorTo + i] = descriptors_[From + i];
++      dst->residency_[DescriptorTo + i] = residency_[From + i];
++      dst->mapped_argument_buffer_[DescriptorTo + i] = mapped_argument_buffer_[From + i];
+     }
+   }
++
++  virtual DescriptorResidency
++  GetDescriptorResidency(UINT Index) {
++    return residency_[Index];
++  }
++
++  virtual obj_handle_t
++  GetHeapBuffer() {
++    return buffer_ ? buffer_->current()->buffer().handle : 0;
++  }
++
++  virtual UINT
++  GetNumDescriptors() {
++    return (UINT)descriptors_.size();
++  }
+ };
+ 
+ class MTLD3D12RenderTargetDescriptorHeapImpl : public MTLD3D12Pageable<MTLD3D12RenderTargetDescriptorHeap> {
+@@ -380,9 +486,19 @@ public:
+     default:
+       return E_INVALIDARG;
+     }
++#if !defined(DXMT_USE_EMBEDDED_HEAP_POINTER) && defined(DXMT_PVG)
++    if (!RegisterHeap32(static_cast<MTLD3D12RenderTargetDescriptorHeap *>(this)))
++      return E_OUTOFMEMORY;
++#endif
+     return S_OK;
+   };
+ 
++  ~MTLD3D12RenderTargetDescriptorHeapImpl() {
++#if !defined(DXMT_USE_EMBEDDED_HEAP_POINTER) && defined(DXMT_PVG)
++    UnregisterHeap32(static_cast<MTLD3D12RenderTargetDescriptorHeap *>(this));
++#endif
++  }
++
+   HRESULT
+   STDMETHODCALLTYPE
+   QueryInterface(REFIID riid, void **ppvObject) {
+@@ -486,7 +602,7 @@ public:
+       buffer_ = new Buffer(samplers_.size() * sizeof(SamplerGPUStorage), device_->GetMTLDevice());
+ 
+       Flags<BufferAllocationFlag> flags;
+-#ifdef __i386__
++#if defined(__i386__) && !defined(DXMT_PVG)
+       IMPLEMENT_ME
+ #endif
+       buffer_->rename(buffer_->allocate(flags));
+@@ -498,12 +614,20 @@ public:
+       mapped_argument_buffer_ =
+           reinterpret_cast<SamplerGPUStorage *>(malloc(samplers_.size() * sizeof(SamplerGPUStorage)));
+     }
++#if !defined(DXMT_USE_EMBEDDED_HEAP_POINTER) && defined(DXMT_PVG)
++    if (!RegisterHeap32(static_cast<MTLD3D12SamplerDescriptorHeap *>(this)))
++      return E_OUTOFMEMORY;
++#endif
+ 
+     return S_OK;
+   };
+ 
+   ~MTLD3D12SamplerDescriptorHeapImpl() {
++#if !defined(DXMT_USE_EMBEDDED_HEAP_POINTER) && defined(DXMT_PVG)
++    UnregisterHeap32(static_cast<MTLD3D12SamplerDescriptorHeap *>(this));
++#endif
+      if (buffer_) {
++      device_->UnregisterDescriptorHeapVA(argument_buffer_gpu_address_);
+       device_->UnregisterResidencyAndVA(buffer_->current());
+     } else {
+       free(mapped_argument_buffer_);
+@@ -580,6 +704,11 @@ public:
+           mapped_argument_buffer_[From + i];
+     }
+   }
++
++  virtual obj_handle_t
++  GetHeapBuffer() {
++    return buffer_ ? buffer_->current()->buffer().handle : 0;
++  }
+ };
+ 
+ HRESULT
+@@ -589,8 +718,15 @@ CreateDescriptorHeap(
+   InitReturnPtr(ppDescriptorHeap);
+   if (!pDesc)
+     return E_INVALIDARG;
+-  if (pDesc->NumDescriptors > 0xFFFFF) {
+-    ERR("CreateDescriptorHeap: NumDescriptors is too large");
++  // A CPU handle's index field (EMBEDDED_DESCRIPTOR_HANDLE): 17 bits on
++  // 32-bit; on 64-bit far more than memory allows, so 2^24 as a sanity cap.
++#if UINTPTR_MAX == 0xffffffffffffffffULL
++  constexpr UINT kMostDescriptors = 1u << 24;
++#else
++  constexpr UINT kMostDescriptors = 1u << 20;
++#endif
++  if (pDesc->NumDescriptors > kMostDescriptors) {
++    ERR("CreateDescriptorHeap: NumDescriptors is too large: ", pDesc->NumDescriptors);
+     return E_INVALIDARG;
+   }
+   switch (pDesc->Type) {
+diff --git a/src/d3d12/d3d12_descriptor_heap.hpp b/src/d3d12/d3d12_descriptor_heap.hpp
+index 3d8a1f2..e3ffacd 100644
+--- a/src/d3d12/d3d12_descriptor_heap.hpp
++++ b/src/d3d12/d3d12_descriptor_heap.hpp
+@@ -22,17 +22,49 @@
+ #include "dxmt_texture.hpp"
+ #include <cstdint>
+ 
+-#if UINTPTR_MAX == 0xffffffffffffffffULL
++// Over pvg a CPU descriptor handle names its heap by a registered id, on
++// 64-bit too: a pointer in the handle left 20 bits for the index, and
++// Unreal asks for heaps of 2,000,000 descriptors.
++#if UINTPTR_MAX == 0xffffffffffffffffULL && !defined(DXMT_PVG)
+ #define DXMT_USE_EMBEDDED_HEAP_POINTER
+ #endif
+ 
+ namespace dxmt {
+ 
++#if !defined(DXMT_USE_EMBEDDED_HEAP_POINTER) && defined(DXMT_PVG)
++uint32_t RegisterHeap32(const void *heap);
++void UnregisterHeap32(const void *heap);
++uint32_t LookupHeapId32(const void *heap);
++void *LookupHeapPtr32(uint32_t id);
++#endif
++
+ struct EMBEDDED_DESCRIPTOR_HANDLE {
+ #ifndef DXMT_USE_EMBEDDED_HEAP_POINTER
++#if UINTPTR_MAX == 0xffffffffffffffffULL
++  SIZE_T Tag        : 5;
++  SIZE_T Descriptor : 43;
++  SIZE_T Heap       : 16;
++#else
++  // 32 bits: the low 5 stay zero (the increment is 32, the size of a
++  // descriptor in the GPU heap), 20 for the index (2^20 descriptors, as
++  // 9on12's 1,000,000-descriptor heap needs), 7 for the heap's id.
+   SIZE_T Tag        : 5;
+   SIZE_T Descriptor : 20;
+   SIZE_T Heap       : 7;
++#endif
++#ifdef DXMT_PVG
++  template <typename T>
++  T *
++  extract() {
++    return reinterpret_cast<T *>(LookupHeapPtr32((uint32_t)Heap));
++  }
++
++  EMBEDDED_DESCRIPTOR_HANDLE(const void *heap, SIZE_T index) {
++    Heap = LookupHeapId32(heap);
++    Tag = 0;
++    Descriptor = index;
++  }
++#endif
+ #else
+   SIZE_T Tag        : 5;
+   SIZE_T Descriptor : 20;
+@@ -128,6 +160,12 @@ struct ShaderVisibleDescriptorCPUStorage {
+   ShaderVisibleDescriptorCPUStorage() : type(ShaderVisibleDescriptorType::Null) {}
+ };
+ 
++struct DescriptorResidency {
++  obj_handle_t resource = 0;
++  obj_handle_t counter = 0;
++  uint64_t cbv_va = 0;
++};
++
+ class MTLD3D12DescriptorHeap : public ID3D12DescriptorHeap {
+ public:
+   virtual HRESULT
+@@ -154,6 +192,12 @@ public:
+   virtual ShaderVisibleDescriptorCPUStorage const &GetDescriptor(UINT Index) = 0;
+ 
+   virtual void CopyDescriptors(UINT From, MTLD3D12DescriptorHeap *pHeapTo, UINT DescriptorTo, UINT CopyCount) = 0;
++
++  virtual DescriptorResidency GetDescriptorResidency(UINT Index) = 0;
++
++  virtual obj_handle_t GetHeapBuffer() = 0;
++
++  virtual UINT GetNumDescriptors() = 0;
+ };
+ 
+ class MTLD3D12SamplerDescriptorHeap : public ID3D12DescriptorHeap {
+@@ -161,6 +205,8 @@ public:
+   virtual HRESULT AddSampler(UINT Index, const D3D12_SAMPLER_DESC *Desc) = 0;
+ 
+   virtual void CopyDescriptors(UINT From, MTLD3D12SamplerDescriptorHeap *pHeapTo, UINT DescriptorTo, UINT CopyCount) = 0;
++
++  virtual obj_handle_t GetHeapBuffer() = 0;
+ };
+ 
+ struct MTL_RENDER_TARGET_DESC {
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index 039c106..599afb2 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -43,12 +43,23 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+   dxmt::mutex residency_lock_;
+   WMT::Reference<WMT::ResidencySet> residency_set_;
+   std::map<uint64_t, BufferAllocation *> interval_map_;
++  std::map<uint64_t, std::pair<uint64_t, MTLD3D12DescriptorHeap *>> descriptor_heaps_;
+ 
+   InternalCommandLibrary command_library;
+   FormatCapabilityInspector format_inspector_;
+ 
+   D3D_FEATURE_LEVEL min_feature_level_;
+ 
++  static constexpr uint64_t kLockTableBytes = 4096 * sizeof(uint32_t);
++  WMT::Reference<WMT::Buffer> lock_table_;
++  WMT::Reference<WMT::ComputePipelineState> indirect_expand_;
++  bool indirect_expand_tried_ = false;
++  WMT::Reference<WMT::ComputePipelineState> occlusion_binary_;
++  bool occlusion_binary_tried_ = false;
++  std::map<std::string, WMT::Reference<WMT::ComputePipelineState>> helper_kernels_;
++  uint64_t lock_table_address_ = 0;
++  WMTMetalVersion metal_version_ = WMTMetal310;
++
+ public:
+   MTLD3D12DeviceImpl(IMTLDXGIAdapter *adapter, D3D_FEATURE_LEVEL min_feature_level) :
+       adapter_(adapter),
+@@ -66,14 +77,97 @@ public:
+       return E_FAIL;
+     }
+     format_inspector_.Inspect(GetMTLDevice());
++
++    uint64_t macos_major = 0, macos_minor = 0;
++    WMTGetOSVersion(&macos_major, &macos_minor, nullptr);
++    metal_version_ = (macos_major >= 15 && GetMTLDevice().supportsFamily(WMTGPUFamilyApple7))
++        ? WMTMetal320
++        : WMTMetal310;
+     
+     WMTDepthStencilInfo info{};
+     info.depth_compare_function = WMTCompareFunctionAlways;
+     default_depth_stencil_state = GetMTLDevice().newDepthStencilState(info);
+ 
++    // The lock table: shared memory, zeroed here once, in the residency set.
++    WMTBufferInfo lock_info{};
++    lock_info.memory.set(nullptr);
++    lock_info.length = kLockTableBytes;
++    lock_info.options = WMTResourceHazardTrackingModeUntracked;
++    lock_table_ = GetMTLDevice().newBuffer(lock_info);
++    if (!lock_table_) {
++      ERR("Failed to create the lock table for 64-bit atomics");
++      return E_FAIL;
++    }
++    if (lock_info.memory.get())
++      memset(lock_info.memory.get(), 0, kLockTableBytes);
++    lock_table_address_ = lock_info.gpu_address;
++    RegisterResidency(lock_table_);
++
+     return S_OK;
+   };
+ 
++  uint64_t
++  GetLockTableAddress() {
++    return lock_table_address_;
++  }
++
++  obj_handle_t
++  GetLockTableBuffer() override {
++    return lock_table_.handle;
++  }
++
++  WMTMetalVersion
++  GetMetalVersion() override {
++    return metal_version_;
++  }
++
++  WMT::ComputePipelineState
++  GetOcclusionBinaryPipeline() {
++    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    if (!occlusion_binary_tried_) {
++      occlusion_binary_tried_ = true;
++      WMT::Reference<WMT::Error> error;
++      auto function = command_library.getLibrary().newFunction("dxmt_occlusion_binary");
++      if (function)
++        occlusion_binary_ = GetMTLDevice().newComputePipelineState(function, error);
++      if (!occlusion_binary_)
++        ERR("ResolveQueryData: no dxmt_occlusion_binary pipeline");
++    }
++    return occlusion_binary_;
++  }
++
++  WMT::ComputePipelineState
++  GetHelperKernel(const char *name) {
++    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    auto found = helper_kernels_.find(name);
++    if (found != helper_kernels_.end())
++      return found->second;
++    WMT::Reference<WMT::Error> error;
++    WMT::Reference<WMT::ComputePipelineState> kernel;
++    auto function = command_library.getLibrary().newFunction(name);
++    if (function)
++      kernel = GetMTLDevice().newComputePipelineState(function, error);
++    if (!kernel)
++      ERR("no helper kernel ", name);
++    helper_kernels_.emplace(name, kernel);
++    return kernel;
++  }
++
++  WMT::ComputePipelineState
++  GetIndirectExpandPipeline() {
++    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    if (!indirect_expand_tried_) {
++      indirect_expand_tried_ = true;
++      WMT::Reference<WMT::Error> error;
++      auto function = command_library.getLibrary().newFunction("dxmt_indirect_expand");
++      if (function)
++        indirect_expand_ = GetMTLDevice().newComputePipelineState(function, error);
++      if (!indirect_expand_)
++        ERR("ExecuteIndirect: no dxmt_indirect_expand pipeline");
++    }
++    return indirect_expand_;
++  }
++
+   WMT::Device
+   GetMTLDevice() {
+     return adapter_->GetMTLDevice();
+@@ -243,7 +337,7 @@ public:
+       D3D_FEATURE_LEVEL max_level = {};
+       for (unsigned i = 0; i < out->NumFeatureLevels; i++)
+         max_level = std::max(out->pFeatureLevelsRequested[i], max_level);
+-      out->MaxSupportedFeatureLevel = std::min(max_level, D3D_FEATURE_LEVEL_11_1);
++      out->MaxSupportedFeatureLevel = std::min(max_level, D3D_FEATURE_LEVEL_12_0);
+       return S_OK;
+     }
+     case D3D12_FEATURE_FORMAT_INFO:  {
+@@ -274,9 +368,7 @@ public:
+       if (DataSize != sizeof(D3D12_FEATURE_DATA_SHADER_MODEL))
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_SHADER_MODEL *>(pFeatureData);
+-      if (out->HighestShaderModel > D3D_SHADER_MODEL_6_0)
+-        return E_INVALIDARG;
+-      out->HighestShaderModel = std::min(D3D_SHADER_MODEL_6_0, out->HighestShaderModel);
++      out->HighestShaderModel = std::min(D3D_SHADER_MODEL_6_6, out->HighestShaderModel);
+       return S_OK;
+     }
+     case D3D12_FEATURE_D3D12_OPTIONS: {
+@@ -286,8 +378,9 @@ public:
+       out->DoublePrecisionFloatShaderOps = FALSE;
+       out->OutputMergerLogicOp = FALSE;
+       out->MinPrecisionSupport = D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT;
+-      out->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+-      out->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_2;
++      // Tier 2 as a stand-in: reserved resources are fully committed.
++      out->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_2;
++      out->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
+       out->PSSpecifiedStencilRefSupported = TRUE;
+       out->TypedUAVLoadAdditionalFormats = TRUE;
+       out->ROVsSupported = TRUE;
+@@ -675,7 +768,17 @@ public:
+       const D3D12_RESOURCE_DESC *pDesc, D3D12_RESOURCE_STATES InitialState,
+       const D3D12_CLEAR_VALUE *OptimizedClearValue, REFIID riid, void **resource
+   ) {
+-    return E_NOTIMPL;
++    // A stand-in for tiled resources: the whole resource committed, so
++    // every tile is always mapped and tile mappings change nothing.
++    if (!pDesc)
++      return E_INVALIDARG;
++    D3D12_RESOURCE_DESC desc = *pDesc;
++    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
++      desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
++    D3D12_HEAP_PROPERTIES props = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
++                                   D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
++    return CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, InitialState, OptimizedClearValue,
++                                   riid, resource);
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+@@ -848,7 +951,32 @@ public:
+       D3D12_TILE_SHAPE *StandardTileShape, UINT *SubresourceTilingCount, UINT FirstSubresourceTiling,
+       D3D12_SUBRESOURCE_TILING *SubresourceTilings
+   ) {
+-    IMPLEMENT_ME
++    // Reserved resources are fully committed (CreateReservedResource), so a
++    // simple tiling is enough: a buffer in 64 KB tiles; a texture as one
++    // packed block of all its mips, which applications map as a whole.
++    constexpr UINT tile = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
++    D3D12_RESOURCE_DESC desc;
++    pResource->GetDesc(&desc);
++    bool buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
++    D3D12_RESOURCE_ALLOCATION_INFO info;
++    GetResourceAllocationInfo(&info, 0, 1, &desc);
++    UINT tiles = UINT((buffer ? desc.Width : info.SizeInBytes) + tile - 1) / tile;
++    if (TotalTileCount)
++      *TotalTileCount = tiles;
++    if (PackedMipInfo) {
++      PackedMipInfo->NumStandardMips = buffer ? 1 : 0;
++      PackedMipInfo->NumPackedMips = buffer ? 0 : desc.MipLevels;
++      PackedMipInfo->NumTilesForPackedMips = buffer ? 0 : tiles;
++      PackedMipInfo->StartTileIndexInOverallResource = 0;
++    }
++    if (StandardTileShape)
++      *StandardTileShape = buffer ? D3D12_TILE_SHAPE{tile, 1, 1} : D3D12_TILE_SHAPE{0, 0, 0};
++    if (SubresourceTilingCount) {
++      UINT count = std::min(*SubresourceTilingCount, buffer ? 1u - std::min(FirstSubresourceTiling, 1u) : 0u);
++      if (buffer && count && SubresourceTilings)
++        SubresourceTilings[0] = {tiles, 1, 1, 0};
++      *SubresourceTilingCount = count;
++    }
+   };
+ 
+   LUID *STDMETHODCALLTYPE
+@@ -1147,7 +1275,9 @@ public:
+       const D3D12_CLEAR_VALUE *OptimizedClearValue, ID3D12ProtectedResourceSession *pSession, REFIID riid,
+       void **ppResource
+   ) {
+-    return E_NOTIMPL;
++    if (pSession)
++      return E_NOTIMPL;
++    return CreateReservedResource(pDesc, InitialState, OptimizedClearValue, riid, ppResource);
+   }
+ 
+   D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE
+@@ -1267,6 +1397,45 @@ public:
+     return iter->second;
+   }
+ 
++  obj_handle_t
++  LookupBufferByVAChecked(D3D12_GPU_VIRTUAL_ADDRESS VA) override {
++    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    auto iter = interval_map_.upper_bound(VA);
++    if (iter == interval_map_.begin())
++      return 0;
++    --iter;
++    uint64_t offset = VA - iter->first;
++    if (offset >= iter->second->length())
++      return 0;
++    return iter->second->buffer().handle;
++  }
++
++  void
++  RegisterDescriptorHeapVA(uint64_t va, uint64_t length, MTLD3D12DescriptorHeap *heap) override {
++    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    descriptor_heaps_[va] = {length, heap};
++  }
++
++  void
++  UnregisterDescriptorHeapVA(uint64_t va) override {
++    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    descriptor_heaps_.erase(va);
++  }
++
++  MTLD3D12DescriptorHeap *
++  LookupDescriptorHeapByVA(uint64_t va, uint32_t *out_index) override {
++    std::unique_lock<dxmt::mutex> lock(residency_lock_);
++    auto iter = descriptor_heaps_.upper_bound(va);
++    if (iter == descriptor_heaps_.begin())
++      return nullptr;
++    --iter;
++    uint64_t offset = va - iter->first;
++    if (offset >= iter->second.first || (offset & 31))
++      return nullptr;
++    *out_index = (uint32_t)(offset / 32);
++    return iter->second.second;
++  }
++
+   InternalCommandLibrary &
+   GetLib() {
+     return command_library;
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index 0897a7d..f86acc3 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -104,8 +104,37 @@ public:
+   uint32_t ParameterSlots;
+   uint32_t const *SlotQwordOffsets;
+ 
++  // SM 6.6 directly indexed heaps: the root-argument qword that holds the
++  // GPU address of descriptor 0 of the bound CBV/SRV/UAV (or sampler)
++  // heap, after the parameters' qwords; NoHeapQword when the root
++  // signature has no such flag.
++  static constexpr uint32_t NoHeapQword = ~0u;
++  uint32_t ResourceHeapQword = NoHeapQword;
++  uint32_t SamplerHeapQword = NoHeapQword;
++  // The GPU address of the device's lock table for 64-bit atomics that
++  // Metal has no instruction for (airconv's dxil_atomic64.cpp), after the
++  // heap qwords; every root signature has it, only such shaders read it.
++  uint32_t LockTableQword = NoHeapQword;
++
+   size_t NumStaticSamplers;
+   uint64_t const *EncodedStaticSamplers;
++
++  struct RootRangeMeta {
++    uint32_t offset;
++    uint32_t count;
++    bool is_uav;
++  };
++  struct RootParamMeta {
++    D3D12_ROOT_PARAMETER_TYPE type;
++    uint32_t qword_offset;
++    uint32_t range_start;
++    uint32_t range_count;
++    bool is_sampler_table;
++  };
++  RootParamMeta const *Params = nullptr;
++  uint32_t NumParams = 0;
++  RootRangeMeta const *Ranges = nullptr;
++  bool HasDirectOrUnbounded = false;
+ };
+ 
+ class MTLD3D12CommandSignature : public ID3D12CommandSignature {
+@@ -114,6 +143,26 @@ public:
+   UINT UpdateRootArguments : 1;
+   UINT UpdateVertexBuffers : 1;
+   UINT UpdateIndexBuffer   : 1;
++  // One draw, indexed draw or dispatch argument and nothing else: encoded
++  // as Metal's own indirect draws and dispatches, whose argument layouts
++  // are Direct3D's, with no resolve kernel (which needs a Metal compiler).
++  UINT Direct              : 1;
++  UINT ByteStride;
++
++  // Expanded on the GPU by our dxmt_indirect_expand helper: root
++  // constants and root CBV/SRV/UAV addresses followed by one draw, indexed
++  // draw or dispatch, with or without a count buffer. Each copy op moves
++  // Words uint32s from word SrcWord of a command to word DstWord of that
++  // command's copy of the root arguments.
++  struct ExpandOp {
++    uint32_t SrcWord;
++    uint32_t DstWord;
++    uint32_t Words;
++  };
++  UINT Expandable          : 1;
++  uint32_t DrawSrcWord;
++  uint32_t DrawWords;
++  std::vector<ExpandOp> ExpandOps;
+ 
+   WMT::Reference<WMT::RenderPipelineState> render_resolver;
+   WMT::Reference<WMT::ComputePipelineState> compute_resolver;
+@@ -124,6 +173,12 @@ public:
+ 
+ class MTLD3D12QueryHeap : public ID3D12QueryHeap {
+ public:
++  // Occlusion heaps: visibility result buffers of up to 32768 64-bit
++  // results each (what the device writes of one), query i in buffer
++  // i / 32768, resident while the heap lives.
++  D3D12_QUERY_HEAP_TYPE Type;
++  uint32_t Count;
++  std::vector<WMT::Reference<WMT::Buffer>> Visibility;
+ };
+ 
+ class MTLD3D12PipelineState : public ID3D12PipelineState {
+@@ -134,6 +189,8 @@ public:
+   InitializeShader(D3D12_SHADER_BYTECODE Bytecode, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl);
+ };
+ 
++bool is_strip_topology(D3D12_PRIMITIVE_TOPOLOGY topo);
++
+ class MTLD3D12GraphicsPipelineState : public MTLD3D12PipelineState {
+ public:
+   uint32_t slot_mask = 0;
+@@ -147,6 +204,24 @@ public:
+   uint32_t forced_sample_count;
+   bool is_geometry = 0;
+   bool is_tess = 0;
++  // A geometry shader folded into the vertex shader that copies each
++  // triangle to N layers (DXMT_PVG): every draw has N times the instances
++  // and the start instance.
++  uint32_t instance_multiplier = 1;
++  // A geometry shader in compute (DXMT_PVG, d3d12_pipeline_gs_compute.inc):
++  // the vertex and geometry kernels for list [0] and strip [1] input, and
++  // the scratch layout (SM50_GEOMETRY_COMPUTE_LAYOUT).
++  bool gs_compute = false;
++  WMT::Reference<WMT::ComputePipelineState> gs_vertex_kernel[2], gs_geometry_kernel[2];
++  uint32_t gs_vs_registers = 0, gs_registers = 0, gs_vertices_per_slot = 0, gs_indices_per_slot = 0;
++  uint32_t gs_instances = 1, gs_output_primitive = 3;
++  // Hull and domain shaders with Metal's tessellator (DXMT_PVG,
++  // d3d12_pipeline_ts_native.inc): the hull kernel, the pipeline for an
++  // instanced draw (factors per patch and instance), the kernel's layout.
++  bool ts_native = false;
++  WMT::Reference<WMT::ComputePipelineState> ts_hull_kernel;
++  WMT::Reference<WMT::RenderPipelineState> ts_instanced_pso;
++  uint32_t ts_threads_per_patch = 0, ts_patches_per_group = 1, ts_block_size = 0, ts_factor_size = 0;
+   uint32_t tess_threads_per_patch;
+ 
+   virtual WMT::DepthStencilState GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) = 0;
+@@ -187,10 +262,37 @@ public:
+ 
+   virtual BufferAllocation *LookupBufferByVA(D3D12_GPU_VIRTUAL_ADDRESS VA, uint64_t *pOffset) = 0;
+ 
++  virtual obj_handle_t LookupBufferByVAChecked(D3D12_GPU_VIRTUAL_ADDRESS VA) = 0;
++
++  virtual void RegisterDescriptorHeapVA(uint64_t va, uint64_t length, MTLD3D12DescriptorHeap *heap) = 0;
++
++  virtual void UnregisterDescriptorHeapVA(uint64_t va) = 0;
++
++  virtual MTLD3D12DescriptorHeap *LookupDescriptorHeapByVA(uint64_t va, uint32_t *out_index) = 0;
++
++  virtual obj_handle_t GetLockTableBuffer() = 0;
++
+   virtual InternalCommandLibrary& GetLib() = 0;
+ 
+   virtual FormatCapability GetMTLPixelFormatCapability(WMTPixelFormat Format) = 0;
+ 
++  // 4096 uints, zero, resident for the device's life (64-bit atomics).
++  virtual uint64_t GetLockTableAddress() = 0;
++
++  virtual WMTMetalVersion GetMetalVersion() = 0;
++
++  // Our ExecuteIndirect expansion kernel (helpers/dxmt_indirect_expand.ll),
++  // made on first use; null if this build lacks it.
++  virtual WMT::ComputePipelineState GetIndirectExpandPipeline() = 0;
++
++  // Our binary-occlusion helper (helpers/dxmt_occlusion_binary.ll).
++  virtual WMT::ComputePipelineState GetOcclusionBinaryPipeline() = 0;
++
++  // One of our helper kernels by name (winemetal's helper libraries, e.g.
++  // helpers/ruxn_indirect_routes.metal), made on first use; null if this
++  // build lacks it.
++  virtual WMT::ComputePipelineState GetHelperKernel(const char *name) = 0;
++
+   EventListener event_listener;
+ 
+   WMT::Reference<WMT::DepthStencilState> default_depth_stencil_state;
+@@ -278,7 +380,7 @@ void PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_S
+ 
+ inline std::tuple<MTLD3D12RenderTargetDescriptorHeap *, UINT>
+ GetRenderTargetHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
+-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
++#if defined(DXMT_USE_EMBEDDED_HEAP_POINTER) || defined(DXMT_PVG)
+   EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
+   return {impl.extract<MTLD3D12RenderTargetDescriptorHeap>(), (UINT)impl.Descriptor};
+ #else
+@@ -289,7 +391,7 @@ GetRenderTargetHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle)
+ 
+ inline D3D12_CPU_DESCRIPTOR_HANDLE
+ GetRenderTargetDescriptor(MTLD3D12RenderTargetDescriptorHeap *pHeap, UINT Index) {
+-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
++#if defined(DXMT_USE_EMBEDDED_HEAP_POINTER) || defined(DXMT_PVG)
+   return EMBEDDED_DESCRIPTOR_HANDLE(pHeap, Index);
+ #else
+   IMPLEMENT_ME
+@@ -299,7 +401,7 @@ GetRenderTargetDescriptor(MTLD3D12RenderTargetDescriptorHeap *pHeap, UINT Index)
+ 
+ inline std::tuple<MTLD3D12DescriptorHeap *, UINT>
+ GetShaderVisibleDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
+-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
++#if defined(DXMT_USE_EMBEDDED_HEAP_POINTER) || defined(DXMT_PVG)
+   EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
+   return {impl.extract<MTLD3D12DescriptorHeap>(), (UINT)impl.Descriptor};
+ #else
+@@ -310,7 +412,7 @@ GetShaderVisibleDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HAN
+ 
+ inline D3D12_CPU_DESCRIPTOR_HANDLE
+ GetShaderVisibleDescriptor(MTLD3D12DescriptorHeap *pHeap, UINT Index) {
+-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
++#if defined(DXMT_USE_EMBEDDED_HEAP_POINTER) || defined(DXMT_PVG)
+   return EMBEDDED_DESCRIPTOR_HANDLE(pHeap, Index);
+ #else
+   IMPLEMENT_ME
+@@ -321,7 +423,7 @@ GetShaderVisibleDescriptor(MTLD3D12DescriptorHeap *pHeap, UINT Index) {
+ 
+ inline std::tuple<MTLD3D12SamplerDescriptorHeap *, UINT>
+ GetSamplerDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Handle) {
+-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
++#if defined(DXMT_USE_EMBEDDED_HEAP_POINTER) || defined(DXMT_PVG)
+   EMBEDDED_DESCRIPTOR_HANDLE impl(Handle);
+   return {impl.extract<MTLD3D12SamplerDescriptorHeap>(), (UINT)impl.Descriptor};
+ #else
+@@ -332,7 +434,7 @@ GetSamplerDescriptorHeap(MTLD3D12Device *pDevice, D3D12_CPU_DESCRIPTOR_HANDLE Ha
+ 
+ inline D3D12_CPU_DESCRIPTOR_HANDLE
+ GetSamplerDescriptor(MTLD3D12SamplerDescriptorHeap *pHeap, UINT Index) {
+-#ifdef DXMT_USE_EMBEDDED_HEAP_POINTER
++#if defined(DXMT_USE_EMBEDDED_HEAP_POINTER) || defined(DXMT_PVG)
+   return EMBEDDED_DESCRIPTOR_HANDLE(pHeap, Index);
+ #else
+   IMPLEMENT_ME
+diff --git a/src/d3d12/d3d12_heap.cpp b/src/d3d12/d3d12_heap.cpp
+index eb910d7..2a25dc6 100644
+--- a/src/d3d12/d3d12_heap.cpp
++++ b/src/d3d12/d3d12_heap.cpp
+@@ -81,8 +81,14 @@ public:
+     if (!size_aligned)
+       return E_INVALIDARG;
+ 
+-    WMTHeapInfo info;
++    WMTHeapInfo info = {};
+     info.options = {}; // FIXME: ensure this agrees with {Buffer|Texture}AllocationFlag?
++#ifdef DXMT_PVG
++    if (desc_.Properties.Type == D3D12_HEAP_TYPE_DEFAULT ||
++        (desc_.Properties.Type == D3D12_HEAP_TYPE_CUSTOM &&
++         desc_.Properties.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE))
++      info.options = WMTResourceStorageModePrivate;
++#endif
+     info.size = size_aligned;
+     info.sparse_page_size = WMTSparsePageSize16;
+     info.type = WMTHeapTypePlacement;
+diff --git a/src/d3d12/d3d12_pipeline_compute.cpp b/src/d3d12/d3d12_pipeline_compute.cpp
+index 5d6bb17..24c3f19 100644
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -53,7 +53,7 @@ public:
+     SM50_SHADER_COMMON_DATA common;
+     common.flags = {};
+     common.type = SM50_SHADER_COMMON;
+-    common.metal_version = SM50_SHADER_METAL_310;
++    common.metal_version = (SM50_SHADER_METAL_VERSION)device_->GetMetalVersion();
+     common.next = &rootsig;
+ 
+     if (HRESULT hr = InitializeShader(pDesc->CS, &shader_cs, &ref_cs); FAILED(hr))

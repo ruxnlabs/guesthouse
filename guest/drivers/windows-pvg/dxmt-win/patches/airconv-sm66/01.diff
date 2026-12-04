@@ -1,0 +1,925 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# airconv-sm66.diff: DXMT faa73e4 + airconv-faa73e4.diff, src/airconv/.
+# Shader model 6.6 resource handles (annotateHandle, createHandleFromBinding,
+# createHandleFromHeap), directly indexed descriptor heaps in the root
+# argument buffer, discard that is not last in its block, 64-bit atomics
+# (native 64-bit min/max, split halves, a lock table), and derivatives and
+# implicit-LOD sampling in compute shaders, 64-bit and extended wave
+# operations, barycentrics, packed dot products and pack/unpack, compared
+# sampling at a level and in 1D, hull, domain and geometry shaders, and
+# lifetime, debug and assume calls dropped, and a pass-through geometry
+# shader folded into its vertex shader, also one copying each triangle to N
+# layers (SM50InitializeFoldedVertex, ...Ex), and geometry shaders as compute
+# kernels and an indexed indirect draw (SM50CompileGeometryPipelineCompute*),
+# tessellation as a hull kernel and a post-tessellation domain function,
+# DXBC geometry and domain outputs through the same kernels, and the folds
+# for DXBC (SM50CompileFoldedVertexDXBC); input primitives with adjacency on
+# the geometry compute route, stream output through compute, isolines and
+# points on the isoline domain without Metal's tessellator, and module-level
+# mutable statics (translator part 16, folded whole). Parts
+# are adapted from mullion
+# (https://github.com/dttdrv/mullion, LGPL-2.1-or-later), as the new
+# dxil_lower_sm66.cpp says.
+# Since 2026-12-02 also: a DXIL shift's amount is taken modulo the value's width
+# (dxil_converter_base.cpp), as Direct3D defines it; host GPUs give 0 past it.
+# Apply after airconv-faa73e4.diff: patch -d airconv-src -p1 < airconv-sm66.diff
+diff --git a/src/airconv/air_signature.cpp b/src/airconv/air_signature.cpp
+index b72ab6f..f6adb04 100644
+--- a/src/airconv/air_signature.cpp
++++ b/src/airconv/air_signature.cpp
+@@ -636,11 +636,16 @@ auto FunctionSignatureBuilder::CreateFunction(
+         [&](const InputFragmentStageIn &frag_in) -> llvm::Type * {
+           metadata_field.string("air.fragment_input")
+             ->string(std::string("user(") + frag_in.user + ")");
+-          insert_inteterpolation(metadata_field, frag_in.interpolation, frag_in.pull_mode);
++          if (frag_in.vertex_value)
++            metadata_field.string("air.vertex_value");
++          else
++            insert_inteterpolation(metadata_field, frag_in.interpolation, frag_in.pull_mode);
+           metadata_field.string("air.arg_type_name")
+             ->string(get_name(frag_in.type))
+             ->string("air.arg_name")
+             ->string(frag_in.user);
++          if (frag_in.vertex_value)
++            return getOrCreateStructType("struct._vertex_value_t", context)->getPointerTo(1);
+           if (frag_in.pull_mode)
+             return getOrCreateStructType("struct._interpolant_t", context)->getPointerTo(1);
+           return get_llvm_type(frag_in.type, context);
+@@ -763,6 +768,22 @@ auto FunctionSignatureBuilder::CreateFunction(
+             ->string("mtl_base_vertex");
+           return msl_uint.get_llvm_type(context);
+         },
++        [&](const InputPatchID &) {
++          metadata_field.string("air.patch_id")
++            ->string("air.arg_type_name")
++            ->string("uint")
++            ->string("air.arg_name")
++            ->string("mtl_patch_id");
++          return msl_uint.get_llvm_type(context);
++        },
++        [&](const InputPositionInPatch &p) -> llvm::Type * {
++          metadata_field.string("air.position_in_patch")
++            ->string("air.arg_type_name")
++            ->string(p.dimension == 2 ? "float2" : "float3")
++            ->string("air.arg_name")
++            ->string("mtl_position_in_patch");
++          return llvm::FixedVectorType::get(llvm::Type::getFloatTy(context), p.dimension);
++        },
+         [&](const InputInstanceID &) {
+           metadata_field.string("air.instance_id")
+             ->string("air.arg_type_name")
+@@ -787,6 +808,19 @@ auto FunctionSignatureBuilder::CreateFunction(
+             ->string("mtl_primitive_id");
+           return msl_uint.get_llvm_type(context);
+         },
++        // adapted from mullion (github.com/dttdrv/mullion, src/airconv/air_signature.cpp, LGPL-2.1-or-later)
++        [&](const InputBarycentricCoord &barycentric) -> llvm::Type * {
++          metadata_field.string("air.barycentric_coord");
++          insert_inteterpolation(
++              metadata_field,
++              barycentric.perspective ? Interpolation::center_perspective : Interpolation::center_no_perspective, false
++          );
++          metadata_field.string("air.arg_type_name")
++            ->string("float3")
++            ->string("air.arg_name")
++            ->string(barycentric.perspective ? "barycentric_coord" : "barycentric_coord_no_perspective");
++          return llvm::FixedVectorType::get(llvm::Type::getFloatTy(context), 3);
++        },
+         [&](const InputInputCoverage &) {
+           metadata_field.string("air.sample_mask_in")
+             ->string("air.arg_type_name")
+diff --git a/src/airconv/air_signature.hpp b/src/airconv/air_signature.hpp
+index 5561a6c..e9e629d 100644
+--- a/src/airconv/air_signature.hpp
++++ b/src/airconv/air_signature.hpp
+@@ -509,11 +509,24 @@ struct InputFragmentStageIn {
+   MSLScalerOrVectorType type;
+   Interpolation interpolation;
+   bool pull_mode;
++  // a nointerpolation input also read at each vertex of the primitive (GetAttributeAtVertex):
++  // Metal 4's vertex_value<T>
++  bool vertex_value = false;
++};
++
++// SV_Barycentrics: Metal's barycentric_coord, at the pixel center
++struct InputBarycentricCoord {
++  bool perspective;
+ };
+ 
+ struct InputVertexID {};
+ struct InputBaseVertex {};
+ struct InputInstanceID {};
++// post-tessellation vertex functions ([[patch(quad)]] / [[patch(triangle)]])
++struct InputPatchID {};
++struct InputPositionInPatch {
++  uint32_t dimension; // 2 for quads, 3 for triangles
++};
+ struct InputBaseInstance {};
+ struct InputViewportArrayIndex {};
+ struct InputRenderTargetArrayIndex {};
+@@ -601,13 +614,13 @@ using FunctionInput = template_concat_t<
+   FunctionArguments,
+   std::variant<
+     /* vertex */
+-    InputVertexID, InputInstanceID,     //
++    InputVertexID, InputInstanceID, InputPatchID, InputPositionInPatch, //
+     InputBaseVertex, InputBaseInstance, //
+     InputVertexStageIn,
+     /* fragment */
+     InputPrimitiveID, InputViewportArrayIndex, InputRenderTargetArrayIndex,
+     InputFrontFacing, InputPosition, InputSampleIndex, //
+-    InputFragmentStageIn, InputInputCoverage,
++    InputFragmentStageIn, InputInputCoverage, InputBarycentricCoord,
+     /* object & mesh */
+     InputPayload, InputMeshGridProperties, InputMesh,
+     /* kernel */
+@@ -648,6 +661,9 @@ public:
+     uint64_t sign_mask_unused, bool skip_output
+   ) -> std::pair<llvm::Function *, llvm::MDNode *>;
+ 
++  // drops the outputs defined so far (a stage whose outputs another stage's replace: a folded geometry shader)
++  void ClearOutputs() { outputs.clear(); }
++
+ private:
+   std::vector<FunctionInput> inputs;
+   std::vector<FunctionOutput> outputs;
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index 12c6aae..bb9c61a 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -34,6 +34,22 @@ enum SM50_BINDING_INDEX: uint32_t {
+ 
+   SM50_BINDING_INDEX_ROOT_ARGUMENTS = 0,
+   SM50_BINDING_INDEX_STATIC_SAMPLERS = 1,
++
++  /* geometry shaders in compute (SM50CompileGeometryPipelineCompute*, SM50CompileGeometryPipelineDrawVertex) */
++  SM50_BINDING_INDEX_GS_VS_OUTPUT = 20, /* the vertex kernel's output registers, the geometry kernel's input */
++  SM50_BINDING_INDEX_GS_VERTICES = 21,  /* the geometry kernel's vertices, the draw vertex function's input */
++  SM50_BINDING_INDEX_GS_INDICES = 22,   /* the geometry kernel's uint indices, the draw's index buffer */
++  SM50_BINDING_INDEX_GS_DRAW = 23,      /* MTLDrawIndexedPrimitivesIndirectArguments the geometry kernel writes */
++  /* tessellation with Metal's tessellator (SM50CompileTessellationPipelineHullKernel, ...DomainPostTessellation) */
++  SM50_BINDING_INDEX_TS_PATCH_DATA = 24, /* control points and patch constants, one block per group of patches */
++  SM50_BINDING_INDEX_TS_FACTORS = 25,    /* MTL{Quad,Triangle}TessellationFactorsHalf per patch and instance */
++  SM50_BINDING_INDEX_TS_PATCH_COUNT = 26, /* uint: patches per instance (the post-tessellation function's) */
++  /* stream output through compute (SM50CompileGeometryPipelineComputeStreamOutput*, dxbc_converter_gs_so.cpp) */
++  SM50_BINDING_INDEX_GS_SO_RECORDS = 27, /* per slot: the primitives the geometry shader (or the draw) produced */
++  SM50_BINDING_INDEX_GS_SO_TARGETS = 28, /* 4 x {address lo, address hi, size in bytes, start offset in bytes} */
++  SM50_BINDING_INDEX_GS_SO_STATE = 29,   /* 16 uints: filled bytes[4], written[4], needed[4], capacity[4] */
++  /* tessellation without Metal's tessellator (isolines): the scan kernel's per-patch table */
++  SM50_BINDING_INDEX_TS_OFFSETS = 30,
+ };
+ 
+ enum MTL_SM50_SHADER_ARGUMENT_FLAG : uint32_t {
+@@ -219,6 +235,7 @@ enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE {
+   SM50_SHADER_PSO_TESSELLATOR = 7,
+   SM50_SHADER_ROOT_SIGNATURE = 8,
+   SM50_SHADER_ROOT_SIGNATURE2 = 9,
++  SM50_SHADER_GS_STREAM_OUTPUT = 10,
+   SM50_SHADER_ARGUMENT_TYPE_MAX = 0xffffffff,
+ };
+ 
+@@ -243,6 +260,32 @@ struct SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT_DATA {
+   struct SM50_STREAM_OUTPUT_ELEMENT *elements;
+ };
+ 
++/* A stream output declaration entry (D3D11_SO_DECLARATION_ENTRY with the register resolved): the components
++   [component_start, component_start + component_count) of output register reg_id of stream `stream` go to the
++   next component_count * 4 bytes of output buffer slot `output_slot`; reg_id 0xffffffff skips that many
++   components (a gap, memory left unchanged). Entries of a slot follow each other in the order given. */
++struct SM50_SO_ENTRY {
++  uint32_t stream;
++  uint32_t output_slot;
++  uint32_t reg_id;
++  uint32_t component_start;
++  uint32_t component_count;
++};
++
++/* Stream output through compute (SM50CompileGeometryPipelineComputeStreamOutput*, SM50GetStreamOutputLayout). Also
++   passed to the geometry kernel (SM50CompileGeometryPipelineComputeGeometry) so that it records what to stream out. */
++struct SM50_SHADER_GS_STREAM_OUTPUT_DATA {
++  void *next;
++  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
++  uint32_t num_entries;
++  const struct SM50_SO_ENTRY *entries;
++  uint32_t strides[4];       /* bytes per vertex of each output slot */
++  uint32_t rasterized_stream; /* 0, or 0xffffffff: nothing is rasterized (a stream other than 0 is refused) */
++  /* only without a geometry shader (the vertex shader's output is streamed out): the draw's input topology,
++     D3D10_SB_PRIMITIVE: 1 point, 2 line, 3 triangle, 6 line with adjacency, 7 triangle with adjacency */
++  uint32_t input_primitive;
++};
++
+ enum SM50_SHADER_METAL_VERSION {
+   SM50_SHADER_METAL_310 = 310,
+   SM50_SHADER_METAL_320 = 320,
+@@ -332,6 +375,29 @@ AIRCONV_API int SM50Initialize(
+   struct MTL_SHADER_REFLECTION *pRefl, sm50_error_t *ppError
+ );
+ AIRCONV_API void SM50Destroy(sm50_shader_t pShader);
++/* A DXIL vertex shader with a pass-through geometry shader folded in: when the geometry shader only copies
++   each triangle's vertices (renaming components, e.g. routing a vertex output to SV_RenderTargetArrayIndex
++   or SV_ViewportArrayIndex), the result is an ordinary vertex shader whose outputs are the geometry shader's,
++   to be compiled with SM50Compile and used in a plain render pipeline (no mesh stage). Fails, with the reason
++   in the error, for any other geometry shader; the caller then keeps SM50CompileGeometryPipeline*. Both
++   arguments are whole DXIL containers. */
++AIRCONV_API int SM50InitializeFoldedVertex(
++  const void *pVertexBytecode, size_t VertexBytecodeSize, const void *pGeometryBytecode,
++  size_t GeometryBytecodeSize, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl,
++  sm50_error_t *ppError
++);
++/* SM50InitializeFoldedVertex, also for geometry shaders that send each triangle unchanged to N layers:
++   N groups of one triangle (3 emits, then a cut), each output a copy of the matching input vertex's
++   component or a constant per group (the layer, e.g. SV_RenderTargetArrayIndex = face). *pInstanceMultiplier
++   receives N (1 for a plain pass-through). The draw must then use N times the instance count and N times
++   StartInstanceLocation: the vertex shader takes layer = instance % N and sees instance / N as its own
++   SV_InstanceID. Use it only when the input layout has no per-instance elements (they would be fetched with
++   the multiplied instance). */
++AIRCONV_API int SM50InitializeFoldedVertexEx(
++  const void *pVertexBytecode, size_t VertexBytecodeSize, const void *pGeometryBytecode,
++  size_t GeometryBytecodeSize, sm50_shader_t *ppShader, struct MTL_SHADER_REFLECTION *pRefl,
++  sm50_error_t *ppError, uint32_t *pInstanceMultiplier
++);
+ AIRCONV_API int SM50Compile(
+   sm50_shader_t pShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
+   const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
+@@ -365,6 +431,172 @@ AIRCONV_API int SM50CompileGeometryPipelineGeometry(
+   const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
+ );
+ 
++/* Geometry shaders without a mesh stage (dxbc_converter_gs_compute.cpp): a vertex kernel, a geometry kernel
++   and a draw vertex function. Arguments as SM50CompileGeometryPipelineVertex/Geometry (common data, root
++   signature, IA layout for the vertex kernel, SM50_SHADER_PSO_GEOMETRY_SHADER_DATA.strip_topology for the
++   input topology). SM50GetGeometryComputeLayout gives the sizes the driver allocates. */
++AIRCONV_API int SM50CompileGeometryPipelineComputeVertex(
++  sm50_shader_t pVertexShader, sm50_shader_t pGeometryShader,
++  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++);
++AIRCONV_API int SM50CompileGeometryPipelineComputeGeometry(
++  sm50_shader_t pVertexShader, sm50_shader_t pGeometryShader,
++  struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++);
++AIRCONV_API int SM50CompileGeometryPipelineDrawVertex(
++  sm50_shader_t pGeometryShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++  const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++);
++struct SM50_GEOMETRY_COMPUTE_LAYOUT {
++  uint32_t VertexShaderRegisters;   /* int4 per vertex position in GS_VS_OUTPUT */
++  uint32_t GeometryRegisters;       /* int4 per vertex in GS_VERTICES */
++  uint32_t VerticesPerSlot;         /* max vertex count + 1 (a NaN vertex) */
++  uint32_t IndicesPerSlot;          /* max primitives * indices per primitive */
++  uint32_t InputVerticesPerPrimitive;
++  uint32_t GeometryInstances;
++  uint32_t OutputPrimitive;         /* MTLPrimitiveType of the draw: 0 point, 1 line, 3 triangle */
++};
++AIRCONV_API int SM50GetGeometryComputeLayout(
++  sm50_shader_t pVertexShader, sm50_shader_t pGeometryShader, struct SM50_GEOMETRY_COMPUTE_LAYOUT *pLayout
++);
++
++/* The width of the geometry kernel's dispatch (its first grid dimension) for a draw of VertexCount vertex positions
++   (the draw's IndexCountPerInstance if indexed), also the number of slots per instance and geometry shader instance
++   in GS_VERTICES/GS_INDICES. StripTopology: the draw's input topology is a strip. Indexed: the draw has an index
++   buffer. Lists, and strips without an index buffer: the number of input primitives. A strip in an indexed draw
++   (strip cuts are looked for) also gives the number of primitives, except a triangle strip with adjacency: there
++   it is VertexCount, one thread per vertex position, because a cut can move where triangles start; most threads
++   end at once. The width can be 0 (too few vertices): then skip the geometry kernel and the draw. */
++AIRCONV_API int SM50GetGeometryComputeDispatch(
++  sm50_shader_t pGeometryShader, int StripTopology, int Indexed, uint32_t VertexCount, uint32_t *pPrimitives
++);
++
++/* Stream output through compute (dxbc_converter_gs_so.cpp). See SM50_SHADER_GS_STREAM_OUTPUT_DATA. Four stages per
++   draw, each a dispatch with a buffer memory barrier before the next:
++     with a geometry shader: the vertex kernel, the geometry kernel (compiled with the stream output data in its
++       arguments, plus SM50_BINDING_INDEX_GS_SO_RECORDS bound), then scan and write;
++     without one (a vertex shader's output): the vertex kernel (SM50CompileGeometryPipelineComputeVertex with a NULL
++       geometry shader), records, scan and write.
++   Arguments of each: common data, IA layout (the draw's index buffer format), SM50_SHADER_PSO_GEOMETRY_SHADER_DATA
++   (strip_topology), the stream output data. Bind: draw arguments at SM50_BINDING_INDEX_DRAW_ARGUMENTS (as for the
++   vertex kernel), the static index buffer at SM50_BINDING_INDEX_INDEX_BUFFER for records (strips, no GS) and
++   the geometry kernel, SM50_BINDING_INDEX_GS_SO_RECORDS, _TARGETS, _STATE, and GS_VERTICES (write, with a GS) or
++   GS_VS_OUTPUT (write, without). Dispatch: records and write like the geometry kernel (SM50GetGeometryComputeDispatch /
++   SM50GetPrimitiveDispatch wide, geometry shader instances, instances); scan: one threadgroup, at least 4 threads.
++   The kernels write to the output buffers by address: mark them resident for writing. */
++AIRCONV_API int SM50CompileGeometryPipelineComputeStreamOutputScan(
++  sm50_shader_t pVertexShader, sm50_shader_t pGeometryShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++  const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++);
++AIRCONV_API int SM50CompileGeometryPipelineComputeStreamOutputWrite(
++  sm50_shader_t pVertexShader, sm50_shader_t pGeometryShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++  const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++);
++AIRCONV_API int SM50CompileGeometryPipelineComputeStreamOutputRecords(
++  sm50_shader_t pVertexShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++);
++struct SM50_STREAM_OUTPUT_LAYOUT {
++  uint32_t RecordWordsPerSlot;     /* uints per slot in SO_RECORDS; slots = primitives * instances * GeometryInstances */
++  uint32_t GeometryInstances;      /* 1 without a geometry shader */
++  uint32_t SourceRegisters;        /* int4 per vertex in GS_VERTICES (GS) or GS_VS_OUTPUT (no GS) */
++  uint32_t TargetsBytes;           /* SO_TARGETS: 4 x {address lo, address hi, size, start offset}, 16 bytes each */
++  uint32_t StateBytes;             /* SO_STATE, 16 uints: [0..3] new filled size of each slot's buffer in bytes (start
++                                      offset + written * vertices * stride: what DrawAuto and the next append use),
++                                      [4..7] primitives written per stream, [8..11] primitives needed per stream
++                                      (D3D11_QUERY_DATA_SO_STATISTICS), [12..15] capacity in primitives */
++  uint32_t VerticesPerPrimitive;   /* of a stream: 1 point, 2 line, 3 triangle */
++};
++AIRCONV_API int SM50GetStreamOutputLayout(
++  sm50_shader_t pVertexShader, sm50_shader_t pGeometryShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++  struct SM50_STREAM_OUTPUT_LAYOUT *pLayout
++);
++/* SM50GetGeometryComputeDispatch for a draw without a geometry shader: from the input topology (a
++   D3D10_SB_PRIMITIVE value) */
++AIRCONV_API int SM50GetPrimitiveDispatch(
++  uint32_t InputPrimitive, int StripTopology, int Indexed, uint32_t VertexCount, uint32_t *pPrimitives
++);
++
++/* Tessellation with Metal's tessellator, no mesh stage (dxbc_converter_ts_native.cpp): a vertex + hull compute
++   kernel and the domain shader as a post-tessellation vertex function. Arguments as
++   SM50CompileTessellationPipelineHull/Domain. */
++AIRCONV_API int SM50CompileTessellationPipelineHullKernel(
++  sm50_shader_t pVertexShader, sm50_shader_t pHullShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++  const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++);
++AIRCONV_API int SM50CompileTessellationPipelineDomainPostTessellation(
++  sm50_shader_t pHullShader, sm50_shader_t pDomainShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++  const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++);
++struct SM50_TESSELLATION_KERNEL_LAYOUT {
++  uint32_t ThreadsPerPatch;   /* the hull kernel's threadgroup: (ThreadsPerPatch, PatchesPerGroup, 1) */
++  uint32_t PatchesPerGroup;   /* its grid: (ceil(patches / PatchesPerGroup), instances, 1) groups */
++  uint32_t PatchDataBlockSize; /* bytes of TS_PATCH_DATA per group */
++  uint32_t FactorSize;        /* bytes of TS_FACTORS per patch: 12 quad, 8 triangle */
++  uint32_t Quad;              /* 1: quad domain, 0: triangle */
++};
++AIRCONV_API int SM50GetTessellationKernelLayout(
++  sm50_shader_t pHullShader, struct SM50_TESSELLATION_KERNEL_LAYOUT *pLayout
++);
++
++/* Tessellation without Metal's tessellator (dxbc_converter_ts_compute.cpp): for the isoline domain, whose output is
++   lines (or points), which Metal's tessellator cannot do. SM50GetTessellationRoute(hs): 0 Metal's tessellator
++   (SM50CompileTessellationPipelineHullKernel + ...DomainPostTessellation), 1 this route, 2 not supported (point
++   output of a triangle or quad domain: refused, nothing is converted). Route 1, per draw, each stage a dispatch with
++   a buffer memory barrier after it:
++     hull kernel (SM50CompileTessellationPipelineHullKernel, bound and dispatched as before; TS_FACTORS holds
++       SM50_TESSELLATION_COMPUTE_LAYOUT.FactorSize bytes per patch and instance: two floats, line density and detail);
++     scan (SM50CompileTessellationPipelineScan): bind draw arguments (4), TS_FACTORS (25), TS_OFFSETS (30),
++       GS_DRAW (23); dispatch one threadgroup (any size, thread 0 works). Writes the indexed indirect draw (words 0-4 of
++       GS_DRAW), the domain kernel's indirect dispatch (words 8-10: threadgroups of 64 threads), and the vertex count
++       (word 12);
++     domain kernel (SM50CompileTessellationPipelineDomainKernel): bind draw arguments, TS_PATCH_DATA (24), TS_OFFSETS,
++       GS_VERTICES (21), GS_INDICES (22), GS_DRAW; dispatchThreadgroups(indirectBuffer: GS_DRAW, offset 32 bytes,
++       threadsPerThreadgroup 64);
++     then the draw: drawIndexedPrimitives(OutputPrimitive, uint32 indices from GS_INDICES, indirect buffer GS_DRAW at
++       offset 0) with the vertex function SM50CompileTessellationPipelineDrawVertex(domain shader), which reads
++       GS_VERTICES (21) by vertex id; the pixel shader is unchanged.
++   Buffer sizes: TS_OFFSETS OffsetsBytesPerPatch * patches * instances; GS_VERTICES VertexRegisters * 16 *
++   MaxVerticesPerPatch * patches * instances; GS_INDICES 4 * MaxIndicesPerPatch * patches * instances; GS_DRAW 64
++   bytes (these are worst cases for the hull shader's max tess factor). */
++struct SM50_TESSELLATION_COMPUTE_LAYOUT {
++  uint32_t FactorSize;            /* bytes per patch and instance in TS_FACTORS: 8 */
++  uint32_t OffsetsBytesPerPatch;  /* in TS_OFFSETS: 32 */
++  uint32_t MaxVerticesPerPatch;
++  uint32_t MaxIndicesPerPatch;
++  uint32_t VertexRegisters;       /* int4 per vertex in GS_VERTICES */
++  uint32_t OutputPrimitive;       /* MTLPrimitiveType of the draw: 0 point, 1 line */
++};
++AIRCONV_API int SM50GetTessellationRoute(sm50_shader_t pHullShader);
++AIRCONV_API int SM50CompileTessellationPipelineScan(
++  sm50_shader_t pHullShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++);
++AIRCONV_API int SM50CompileTessellationPipelineDomainKernel(
++  sm50_shader_t pHullShader, sm50_shader_t pDomainShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++  const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++);
++AIRCONV_API int SM50CompileTessellationPipelineDrawVertex(
++  sm50_shader_t pDomainShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++);
++AIRCONV_API int SM50GetTessellationComputeLayout(
++  sm50_shader_t pHullShader, sm50_shader_t pDomainShader, struct SM50_TESSELLATION_COMPUTE_LAYOUT *pLayout
++);
++
++/* The geometry shader folds for Direct3D 11 (DXBC) shaders (dxbc_gs_fold.cpp): when the geometry shader only copies
++   each triangle to N layers (a pass-through for N = 1), compiles the vertex function to use in place of the vertex
++   and geometry shaders: the geometry shader's outputs, from the vertex shader's registers. Arguments as a vertex
++   shader's SM50Compile (common data, IA layout). *pInstanceMultiplier receives N: draw N times the instances and
++   N times StartInstanceLocation (only when the input layout has no per-instance elements). Fails for any other
++   geometry shader, with the reason; the caller then uses the compute path. */
++AIRCONV_API int SM50CompileFoldedVertexDXBC(
++  sm50_shader_t pVertexShader, sm50_shader_t pGeometryShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++  const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError, uint32_t *pInstanceMultiplier
++);
++
+ AIRCONV_API void SM50GetArgumentsInfo(
+   sm50_shader_t pShader, struct MTL_SM50_SHADER_ARGUMENT *pConstantBuffers,
+   struct MTL_SM50_SHADER_ARGUMENT *pArguments
+diff --git a/src/airconv/dxbc_binding_rootsig.cpp b/src/airconv/dxbc_binding_rootsig.cpp
+index ad93df1..7acb1d8 100644
+--- a/src/airconv/dxbc_binding_rootsig.cpp
++++ b/src/airconv/dxbc_binding_rootsig.cpp
+@@ -228,6 +228,11 @@ public:
+       return {}; // root descriptor can only be a buffer
+     auto ResourceKindLogical = air::to_air_resource_type(SRV.resource_type, SRV.compared);
+     auto ResourceKind = air::lowering_texture_1d_to_2d(ResourceKindLogical);
++    // a compared 1D texture is a 2D depth texture of height 1 (Metal has no 1D depth textures)
++    if (SRV.compared && ResourceKind == Texture::texture2d)
++      ResourceKind = Texture::depth2d;
++    else if (SRV.compared && ResourceKind == Texture::texture2d_array)
++      ResourceKind = Texture::depth2d_array;
+     auto SampleType = air::to_air_sample_type(SRV.scaler_type, SRV.compared);
+     auto MemoryAccess = SRV.sampled ? Texture::MemoryAccess::access_sample : Texture::MemoryAccess::access_read;
+ 
+@@ -327,7 +332,15 @@ public:
+     return CounterDescriptor{Pointer};
+   }
+ 
++  llvm::Value *
++  GetAtomic64Locks(llvm::air::AIRBuilder &Builder) override {
++    if (~RootSignatureArgumentIndex == 0 || ~Atomic64LocksIndex == 0)
++      return nullptr;
++    return GetArgument(Builder, RootSignatureArgumentIndex, Atomic64LocksIndex);
++  }
++
+   uint32_t RootSignatureArgumentIndex = ~0u;
++  uint32_t Atomic64LocksIndex = ~0u;
+   uint32_t StaticSamplerArgumentIndex = ~0u;
+ 
+   std::map<RangeId, std::pair<ConstantBufferInfo, uint64_t>> ConstantBuffers;
+@@ -562,6 +575,42 @@ setup_binding_rootsig(
+     }
+   }
+ 
++  // SM 6.6 directly indexed heaps (ResourceDescriptorHeap[i], SamplerDescriptorHeap[i]): one
++  // qword each after the root parameters' qwords, resource heap first, each present only when
++  // the root signature has its flag. Each holds the GPU address of descriptor 0 of the bound
++  // shader-visible heap, so the heap's entries are read exactly like a descriptor table's.
++  // A heap-space range covers its heap from descriptor 0, its register being the heap index.
++  // (Adapted from mullion's dxbc_binding_rootsig.cpp, LGPL-2.1-or-later.)
++  auto bind_heap = [&](auto &binding, auto &ranges, uint32_t heap_index) {
++    for (auto &[_, info] : ranges)
++      if (info.range.space == kDescriptorHeapSpace) {
++        binding[info.range.range_id] = {info, 0};
++        binding[info.range.range_id].first.arg_index = heap_index;
++      }
++  };
++  // D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED and _SAMPLER_HEAP_DIRECTLY_INDEXED
++  constexpr uint32_t kResourceHeapDirectlyIndexed = 0x400, kSamplerHeapDirectlyIndexed = 0x800;
++  if (root_sig.Flags & kResourceHeapDirectlyIndexed) {
++    auto heap_index = builder.DefineBuffer(
++        "resource_heap", AddressSpace::constant, MemoryAccess::read, msl_int, inc_attribute_index++
++    );
++    bind_heap(binding_map->SRVs, shader_info->srvMap, heap_index);
++    bind_heap(binding_map->UAVs, shader_info->uavMap, heap_index);
++    bind_heap(binding_map->ConstantBuffers, shader_info->cbufferMap, heap_index);
++  }
++  if (root_sig.Flags & kSamplerHeapDirectlyIndexed)
++    bind_heap(
++        binding_map->Samplers, shader_info->samplerMap,
++        builder.DefineBuffer("sampler_heap", AddressSpace::constant, MemoryAccess::read, msl_int, inc_attribute_index++)
++    );
++
++  // then the lock table of emulated 64-bit atomics: the GPU address of kAtomic64LockCount zeroed
++  // uints, one qword after the heap qwords; declared only by shaders that use it
++  if (shader_info->use_atomic64_locks)
++    binding_map->Atomic64LocksIndex = builder.DefineBuffer(
++        "atomic64_locks", AddressSpace::device, MemoryAccess::read_write, msl_uint, inc_attribute_index++
++    );
++
+   auto [type, metadata] = builder.Build(module.getContext(), module.getDataLayout());
+ 
+   binding_map->RootSignatureArgumentIndex = func_signature.DefineInput(air::ArgumentBindingIndirectBuffer{
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index ce009f9..73ef1e5 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1,4 +1,5 @@
+ #include "dxbc_converter.hpp"
++#include "dxbc_gs_compute.hpp"
+ #include "DXBCParser/BlobContainer.h"
+ #include "DXBCParser/ShaderBinary.h"
+ #include "airconv_error.hpp"
+@@ -927,6 +928,43 @@ bool CheckGSSignatureIsPassThrough(
+   return true;
+ };
+ 
++AIRCONV_API int SM50InitializeFoldedVertexEx(
++  const void *pVertexBytecode, size_t VertexBytecodeSize, const void *pGeometryBytecode,
++  size_t GeometryBytecodeSize, sm50_shader_t *ppShader, MTL_SHADER_REFLECTION *pRefl, sm50_error_t *ppError,
++  uint32_t *pInstanceMultiplier
++) {
++  using namespace microsoft;
++  using namespace dxmt::dxbc;
++  if (ppError)
++    *ppError = nullptr;
++  auto errorObj = std::make_unique<SM50ErrorInternal>();
++  llvm::raw_svector_ostream errorOut(errorObj->buf);
++  CDXBCParser vs, gs;
++  if (!ppShader || vs.ReadDXBC(pVertexBytecode, VertexBytecodeSize) != S_OK ||
++      gs.ReadDXBC(pGeometryBytecode, GeometryBytecodeSize) != S_OK) {
++    errorOut << "Invalid DXBC bytecode";
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
++  UINT32 vsIdx = vs.FindNextMatchingBlob(DXBC_DXIL, 0), gsIdx = gs.FindNextMatchingBlob(DXBC_DXIL, 0);
++  if (vsIdx == DXBC_BLOB_NOT_FOUND || gsIdx == DXBC_BLOB_NOT_FOUND) {
++    errorOut << "gs fold: both shaders must be DXIL";
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
++  return dxmt::dxil::initialize_folded_vertex(
++    vs.GetBlob(vsIdx), vs.GetBlobSize(vsIdx), gs.GetBlob(gsIdx), gs.GetBlobSize(gsIdx), ppShader, pRefl, ppError,
++    pInstanceMultiplier
++  );
++}
++
++AIRCONV_API int SM50InitializeFoldedVertex(
++  const void *pVertexBytecode, size_t VertexBytecodeSize, const void *pGeometryBytecode,
++  size_t GeometryBytecodeSize, sm50_shader_t *ppShader, MTL_SHADER_REFLECTION *pRefl, sm50_error_t *ppError
++) {
++  return SM50InitializeFoldedVertexEx(
++    pVertexBytecode, VertexBytecodeSize, pGeometryBytecode, GeometryBytecodeSize, ppShader, pRefl, ppError, nullptr
++  );
++}
++
+ AIRCONV_API int SM50Initialize(
+   const void *pBytecode, size_t BytecodeSize, sm50_shader_t *ppShader,
+   MTL_SHADER_REFLECTION *pRefl, sm50_error_t *ppError
+@@ -1607,3 +1645,281 @@ AIRCONV_API void SM50FreeError(sm50_error_t pError) {
+   auto pInternal = (dxmt::dxbc::SM50ErrorInternal *)pError;
+   delete pInternal;
+ }
++
++
++// ---------------------------------------------------------------- geometry shaders in compute
++
++namespace dxmt::dxbc {
++llvm::Error convert_vertex_for_gs_compute(
++    SM50ShaderInternal *vs, const char *name, SM50ShaderInternal *gs, llvm::LLVMContext &context,
++    llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
++);
++llvm::Error convert_gs_compute(
++    SM50ShaderInternal *gs, const char *name, SM50ShaderInternal *vs, llvm::LLVMContext &context,
++    llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
++);
++llvm::Error convert_gs_draw_vertex(
++    SM50ShaderInternal *gs, const char *name, llvm::LLVMContext &context, llvm::Module &module,
++    SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
++);
++llvm::Error convert_domain_post_tessellation(
++    SM50ShaderInternal *ds, const char *name, SM50ShaderInternal *hs, llvm::LLVMContext &context,
++    llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
++);
++std::pair<uint32_t, uint32_t> hull_kernel_group(const SM50ShaderInternal *hs);
++llvm::Error convert_dxbc_folded_vertex(
++    SM50ShaderInternal *vs, SM50ShaderInternal *gs, const char *name, llvm::LLVMContext &context,
++    llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, uint32_t *pInstanceMultiplier
++);
++} // namespace dxmt::dxbc
++
++static uint32_t *g_fold_multiplier = nullptr; // SM50CompileFoldedVertexDXBC's out value, for compile_gs_compute_part
++
++static int
++compile_gs_compute_part(
++    int part, sm50_shader_t pVertexShader, sm50_shader_t pGeometryShader, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++    const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++) {
++  using namespace llvm;
++  using namespace dxmt::dxbc;
++  if (ppError)
++    *ppError = nullptr;
++  auto errorObj = std::make_unique<SM50ErrorInternal>();
++  llvm::raw_svector_ostream errorOut(errorObj->buf);
++  if (!ppBitcode) {
++    errorOut << "ppBitcode can not be null";
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
++  LLVMContext context;
++  context.setOpaquePointers(false);
++  auto vs = (SM50ShaderInternal *)pVertexShader, gs = (SM50ShaderInternal *)pGeometryShader;
++  auto pModule = std::make_unique<Module>("shader.air", context);
++  dxmt::initializeModule(*pModule);
++  // parts 3 and 4: tessellation (vs = vertex/hull shader, gs = hull/domain shader)
++  llvm::Error err = part == 0   ? convert_vertex_for_gs_compute(vs, FunctionName, gs, context, *pModule, pArgs)
++                    : part == 1 ? convert_gs_compute(gs, FunctionName, vs, context, *pModule, pArgs)
++                    : part == 2 ? convert_gs_draw_vertex(gs, FunctionName, context, *pModule, pArgs)
++                    : part == 3 ? convert_dxbc_vertex_hull_shader(vs, gs, FunctionName, context, *pModule, pArgs, true)
++                    : part == 4 ? convert_domain_post_tessellation(gs, FunctionName, vs, context, *pModule, pArgs)
++                    : part == 5 ? convert_so_scan(vs, gs, FunctionName, context, *pModule, pArgs)
++                    : part == 6 ? convert_so_write(vs, gs, FunctionName, context, *pModule, pArgs)
++                    : part == 7 ? convert_so_records(vs, FunctionName, context, *pModule, pArgs)
++                    : part == 9 ? convert_tessellation_scan(vs, FunctionName, context, *pModule, pArgs)
++                    : part == 10 ? convert_tessellation_domain_kernel(gs, FunctionName, vs, context, *pModule, pArgs)
++                                : convert_dxbc_folded_vertex(vs, gs, FunctionName, context, *pModule, pArgs, g_fold_multiplier);
++  if (err) {
++    errorOut << llvm::toString(std::move(err));
++    SM50_RETURN_ERROR(errorObj, ppError, 1);
++  }
++  for (auto stage : {vs, gs}) {
++    if (!stage) // stream output without a geometry shader
++      continue;
++    auto &info = stage->shader_info;
++    if (info.use_msad)
++      dxmt::linkMSAD(*pModule);
++    if (info.use_samplepos)
++      dxmt::linkSamplePos(*pModule);
++  }
++  dxmt::runOptimizationPasses(*pModule);
++  auto compiled = new SM50CompiledBitcodeInternal();
++  raw_svector_ostream OS(compiled->vec);
++  dxmt::metallib::MetallibWriter writer;
++  writer.Write(*pModule, OS);
++  pModule.reset();
++  *ppBitcode = (sm50_bitcode_t)compiled;
++  return 0;
++}
++
++AIRCONV_API int SM50CompileGeometryPipelineComputeVertex(
++  sm50_shader_t pVertexShader, sm50_shader_t pGeometryShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++  const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++) {
++  return compile_gs_compute_part(0, pVertexShader, pGeometryShader, pArgs, FunctionName, ppBitcode, ppError);
++}
++
++AIRCONV_API int SM50CompileGeometryPipelineComputeGeometry(
++  sm50_shader_t pVertexShader, sm50_shader_t pGeometryShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++  const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++) {
++  return compile_gs_compute_part(1, pVertexShader, pGeometryShader, pArgs, FunctionName, ppBitcode, ppError);
++}
++
++AIRCONV_API int SM50CompileGeometryPipelineDrawVertex(
++  sm50_shader_t pGeometryShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++) {
++  return compile_gs_compute_part(2, pGeometryShader, pGeometryShader, pArgs, FunctionName, ppBitcode, ppError);
++}
++
++AIRCONV_API int SM50GetGeometryComputeLayout(
++  sm50_shader_t pVertexShader, sm50_shader_t pGeometryShader, struct SM50_GEOMETRY_COMPUTE_LAYOUT *pLayout
++) {
++  using namespace microsoft;
++  auto vs = (dxmt::dxbc::SM50ShaderInternal *)pVertexShader, gs = (dxmt::dxbc::SM50ShaderInternal *)pGeometryShader;
++  uint32_t vpp = 0, ipp = 0, maxp = 0, maxv = gs->gs_max_vertex_output, type = 0;
++  switch (gs->gs_input_primitive) {
++  case D3D10_SB_PRIMITIVE_POINT: vpp = 1; break;
++  case D3D10_SB_PRIMITIVE_LINE: vpp = 2; break;
++  case D3D10_SB_PRIMITIVE_TRIANGLE: vpp = 3; break;
++  case D3D10_SB_PRIMITIVE_LINE_ADJ: vpp = 4; break;
++  case D3D10_SB_PRIMITIVE_TRIANGLE_ADJ: vpp = 6; break;
++  default: return 1;
++  }
++  switch (gs->gs_output_topology) {
++  case D3D10_SB_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP: ipp = 3; maxp = maxv >= 2 ? maxv - 2 : 0; type = 3; break;
++  case D3D10_SB_PRIMITIVE_TOPOLOGY_LINESTRIP: ipp = 2; maxp = maxv >= 1 ? maxv - 1 : 0; type = 1; break;
++  case D3D10_SB_PRIMITIVE_TOPOLOGY_POINTLIST: ipp = 1; maxp = maxv; type = 0; break;
++  default: return 1;
++  }
++  *pLayout = {vs->max_output_register, gs->max_output_register, maxv + 1, maxp * ipp, vpp,
++              std::max(gs->gs_instance_count, 1u), type};
++  return 0;
++}
++
++AIRCONV_API int SM50GetGeometryComputeDispatch(
++  sm50_shader_t pGeometryShader, int StripTopology, int Indexed, uint32_t VertexCount, uint32_t *pPrimitives
++) {
++  auto gs = (dxmt::dxbc::SM50ShaderInternal *)pGeometryShader;
++  auto prim = gs->gs_input_primitive;
++  bool cuts = Indexed && StripTopology && prim != microsoft::D3D10_SB_PRIMITIVE_POINT;
++  *pPrimitives = dxmt::dxbc::gs_input_primitive_count(prim, StripTopology != 0, cuts, VertexCount);
++  return 0;
++}
++
++AIRCONV_API int SM50CompileGeometryPipelineComputeStreamOutputScan(
++  sm50_shader_t pVertexShader, sm50_shader_t pGeometryShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++  const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++) {
++  return compile_gs_compute_part(5, pVertexShader, pGeometryShader, pArgs, FunctionName, ppBitcode, ppError);
++}
++
++AIRCONV_API int SM50CompileGeometryPipelineComputeStreamOutputWrite(
++  sm50_shader_t pVertexShader, sm50_shader_t pGeometryShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++  const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++) {
++  return compile_gs_compute_part(6, pVertexShader, pGeometryShader, pArgs, FunctionName, ppBitcode, ppError);
++}
++
++AIRCONV_API int SM50CompileGeometryPipelineComputeStreamOutputRecords(
++  sm50_shader_t pVertexShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++) {
++  return compile_gs_compute_part(7, pVertexShader, nullptr, pArgs, FunctionName, ppBitcode, ppError);
++}
++
++AIRCONV_API int SM50GetStreamOutputLayout(
++  sm50_shader_t pVertexShader, sm50_shader_t pGeometryShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++  struct SM50_STREAM_OUTPUT_LAYOUT *pLayout
++) {
++  using namespace dxmt::dxbc;
++  auto vs = (SM50ShaderInternal *)pVertexShader, gs = (SM50ShaderInternal *)pGeometryShader;
++  SM50_SHADER_GS_STREAM_OUTPUT_DATA *so = nullptr;
++  if (!args_get_data<SM50_SHADER_GS_STREAM_OUTPUT, SM50_SHADER_GS_STREAM_OUTPUT_DATA>(pArgs, &so))
++    return 1;
++  auto layout = so_layout(so);
++  if (!layout) {
++    llvm::consumeError(layout.takeError());
++    return 1;
++  }
++  uint32_t vpp = so_vertices_per_primitive(gs, *layout);
++  if (!vpp)
++    return 1;
++  *pLayout = {so_record_words(gs ? gs->gs_max_vertex_output : 1), gs ? std::max(gs->gs_instance_count, 1u) : 1u,
++              gs ? gs->max_output_register : vs->max_output_register, 64, 64, vpp};
++  return 0;
++}
++
++AIRCONV_API int SM50GetPrimitiveDispatch(
++  uint32_t InputPrimitive, int StripTopology, int Indexed, uint32_t VertexCount, uint32_t *pPrimitives
++) {
++  auto prim = (microsoft::D3D10_SB_PRIMITIVE)InputPrimitive;
++  bool cuts = Indexed && StripTopology && prim != microsoft::D3D10_SB_PRIMITIVE_POINT;
++  *pPrimitives = dxmt::dxbc::gs_input_primitive_count(prim, StripTopology != 0, cuts, VertexCount);
++  return 0;
++}
++
++AIRCONV_API int SM50CompileTessellationPipelineHullKernel(
++  sm50_shader_t pVertexShader, sm50_shader_t pHullShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++  const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++) {
++  return compile_gs_compute_part(3, pVertexShader, pHullShader, pArgs, FunctionName, ppBitcode, ppError);
++}
++
++AIRCONV_API int SM50CompileTessellationPipelineDomainPostTessellation(
++  sm50_shader_t pHullShader, sm50_shader_t pDomainShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++  const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++) {
++  return compile_gs_compute_part(4, pHullShader, pDomainShader, pArgs, FunctionName, ppBitcode, ppError);
++}
++
++AIRCONV_API int SM50GetTessellationRoute(sm50_shader_t pHullShader) {
++  return (int)dxmt::dxbc::tessellation_route((dxmt::dxbc::SM50ShaderInternal *)pHullShader);
++}
++
++AIRCONV_API int SM50CompileTessellationPipelineScan(
++  sm50_shader_t pHullShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++) {
++  return compile_gs_compute_part(9, pHullShader, nullptr, pArgs, FunctionName, ppBitcode, ppError);
++}
++
++AIRCONV_API int SM50CompileTessellationPipelineDomainKernel(
++  sm50_shader_t pHullShader, sm50_shader_t pDomainShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++  const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++) {
++  return compile_gs_compute_part(10, pHullShader, pDomainShader, pArgs, FunctionName, ppBitcode, ppError);
++}
++
++AIRCONV_API int SM50CompileTessellationPipelineDrawVertex(
++  sm50_shader_t pDomainShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, const char *FunctionName,
++  sm50_bitcode_t *ppBitcode, sm50_error_t *ppError
++) {
++  return compile_gs_compute_part(2, pDomainShader, pDomainShader, pArgs, FunctionName, ppBitcode, ppError);
++}
++
++AIRCONV_API int SM50GetTessellationComputeLayout(
++  sm50_shader_t pHullShader, sm50_shader_t pDomainShader, struct SM50_TESSELLATION_COMPUTE_LAYOUT *pLayout
++) {
++  auto hs = (dxmt::dxbc::SM50ShaderInternal *)pHullShader, ds = (dxmt::dxbc::SM50ShaderInternal *)pDomainShader;
++  if (dxmt::dxbc::tessellation_route(hs) != 1)
++    return 1;
++  uint32_t vertices = 0, indices = 0;
++  dxmt::dxbc::tessellation_compute_bounds(hs, &vertices, &indices);
++  *pLayout = {8, 32, vertices, indices, ds->max_output_register,
++              hs->tessellator_output_primitive == microsoft::D3D11_SB_TESSELLATOR_OUTPUT_POINT ? 0u : 1u};
++  return 0;
++}
++
++AIRCONV_API int SM50GetTessellationKernelLayout(
++  sm50_shader_t pHullShader, struct SM50_TESSELLATION_KERNEL_LAYOUT *pLayout
++) {
++  auto hs = (dxmt::dxbc::SM50ShaderInternal *)pHullShader;
++  auto [threads, per_group] = dxmt::dxbc::hull_kernel_group(hs);
++  llvm::LLVMContext context;
++  context.setOpaquePointers(false);
++  llvm::Module module("layout", context);
++  dxmt::initializeModule(module);
++  auto i32 = llvm::Type::getInt32Ty(context);
++  auto int4 = llvm::FixedVectorType::get(i32, 4);
++  auto cp = llvm::ArrayType::get(llvm::ArrayType::get(int4, hs->max_output_register), hs->output_control_point_count);
++  auto pc = llvm::ArrayType::get(i32, hs->patch_constant_scalars.size());
++  auto block = llvm::StructType::get(
++      context, {llvm::ArrayType::get(cp, per_group), llvm::ArrayType::get(pc, per_group), i32, llvm::ArrayType::get(i32, 0)}
++  );
++  bool quad = hs->tessellation_domain == microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD;
++  *pLayout = {threads, per_group, (uint32_t)module.getDataLayout().getTypeAllocSize(block), quad ? 12u : 8u, quad};
++  return 0;
++}
++
++AIRCONV_API int SM50CompileFoldedVertexDXBC(
++  sm50_shader_t pVertexShader, sm50_shader_t pGeometryShader, struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs,
++  const char *FunctionName, sm50_bitcode_t *ppBitcode, sm50_error_t *ppError, uint32_t *pInstanceMultiplier
++) {
++  uint32_t multiplier = 1;
++  g_fold_multiplier = &multiplier;
++  int r = compile_gs_compute_part(8, pVertexShader, pGeometryShader, pArgs, FunctionName, ppBitcode, ppError);
++  g_fold_multiplier = nullptr;
++  if (!r && pInstanceMultiplier)
++    *pInstanceMultiplier = multiplier;
++  return r;
++}
+diff --git a/src/airconv/dxbc_converter.hpp b/src/airconv/dxbc_converter.hpp
+index 238ff2d..82aa68e 100644
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -24,6 +24,11 @@
+ 
+ namespace dxmt::dxbc {
+ 
++// register space of the ranges that stand for SM 6.6 heap-indexed resources
++// (ResourceDescriptorHeap[i], SamplerDescriptorHeap[i]); such a range starts at register 0
++// and its register is the heap index
++constexpr uint32_t kDescriptorHeapSpace = ~0u;
++
+ struct ResourceRange {
+   uint32_t range_id;
+   uint32_t lower_bound;
+@@ -104,6 +109,8 @@ public:
+   bool output_control_point_read = false;
+   bool use_msad = false;
+   bool use_samplepos = false;
++  // SM 6.6 64-bit atomics on resources need the device lock table (dxil_atomic64.cpp)
++  bool use_atomic64_locks = false;
+   std::vector<PhaseInfo> phases;
+   uint32_t pull_mode_reg_mask = 0;
+ };
+@@ -147,6 +154,10 @@ struct io_binding_map {
+   std::unordered_map<uint32_t, std::pair<uint32_t, llvm::GlobalVariable *>>
+     tgsm_map{};
+   std::unordered_map<uint32_t, interpolant_descriptor> interpolant_map{};
++  // pixel shader inputs also read per vertex (GetAttributeAtVertex): input register -> argument
++  std::unordered_map<uint32_t, uint32_t> vertex_value_map{};
++  // SV_Barycentrics: the barycentric_coord argument, ~0u if none
++  uint32_t barycentric_arg = ~0u;
+ 
+   register_file input{};
+   register_file output{};
+@@ -198,6 +209,9 @@ struct io_binding_map {
+   llvm::Value *mesh = nullptr;
+   std::function<void()> call_emit;
+   std::function<void()> call_cut;
++  // when set (the geometry compute route), emit and cut of a given stream; call_emit and call_cut are for stream 0
++  std::function<void(uint32_t)> call_emit_stream;
++  std::function<void(uint32_t)> call_cut_stream;
+ };
+ 
+ struct context {
+@@ -374,6 +388,9 @@ public:
+   std::vector<ScalarInfo> cull_distance_scalars;
+   microsoft::D3D10_SB_PRIMITIVE gs_input_primitive = {};
+   std::vector<std::function<void(MeshOutputContext &, IOHelper &)>> mesh_output_handlers;
++  // a geometry or domain shader's outputs as a vertex function's (geometry shaders in compute, domain shaders
++  // after Metal's tessellator)
++  std::vector<std::function<void(SignatureContext &)>> gs_vertex_output_handlers;
+   uint32_t num_mesh_vertex_data = 0;
+   microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY gs_output_topology = {};
+   uint32_t gs_max_vertex_output = 0;
+@@ -452,9 +469,12 @@ llvm::Error convert_dxbc_vertex_for_geometry_shader(
+   SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
+ );
+ 
++// kernel: a compute kernel (no mesh stage) that writes the patch data to SM50_BINDING_INDEX_TS_PATCH_DATA and
++// Metal's half tessellation factors to SM50_BINDING_INDEX_TS_FACTORS, for Metal's own tessellator
++// (dxbc_converter_ts_native.cpp)
+ llvm::Error convert_dxbc_vertex_hull_shader(
+     SM50ShaderInternal *pVertexStage, SM50ShaderInternal *pHullStage, const char *name, llvm::LLVMContext &context,
+-    llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
++    llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs, bool kernel = false
+ );
+ 
+ llvm::Error convert_dxbc_tesselator_domain_shader(
+diff --git a/src/airconv/dxbc_converter_cfg.cpp b/src/airconv/dxbc_converter_cfg.cpp
+index 360e325..35e0ff6 100644
+--- a/src/airconv/dxbc_converter_cfg.cpp
++++ b/src/airconv/dxbc_converter_cfg.cpp
+@@ -636,19 +636,16 @@ read_control_flow(
+       break;
+     }
+     case D3D11_SB_OPCODE_EMIT_STREAM: {
+-      assert(Inst.m_Operands[0].m_Value[0] == 0 && "multiple streams not supported");
+-      bb_current->instructions.push_back(InstEmit{});
++      bb_current->instructions.push_back(InstEmit{Inst.m_Operands[0].m_Value[0]});
+       break;
+     }
+     case D3D11_SB_OPCODE_EMITTHENCUT_STREAM: {
+-      assert(Inst.m_Operands[0].m_Value[0] == 0 && "multiple streams not supported");
+-      bb_current->instructions.push_back(InstEmit{});
+-      bb_current->instructions.push_back(InstCut{});
++      bb_current->instructions.push_back(InstEmit{Inst.m_Operands[0].m_Value[0]});
++      bb_current->instructions.push_back(InstCut{Inst.m_Operands[0].m_Value[0]});
+       break;
+     }
+     case D3D11_SB_OPCODE_CUT_STREAM: {
+-      assert(Inst.m_Operands[0].m_Value[0] == 0 && "multiple streams not supported");
+-      bb_current->instructions.push_back(InstCut{});
++      bb_current->instructions.push_back(InstCut{Inst.m_Operands[0].m_Value[0]});
+       break;
+     }
+     default:

@@ -1,0 +1,305 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/airconv/nt/dxil_wave_ext.cpp b/src/airconv/nt/dxil_wave_ext.cpp
+new file mode 100644
+index 0000000..525c03c
+--- /dev/null
++++ b/src/airconv/nt/dxil_wave_ext.cpp
+@@ -0,0 +1,298 @@
++/*
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++// Wave operations Metal's SIMD-group functions do not have directly:
++//   - 64-bit values in WaveActiveOp/WavePrefixOp/WaveActiveBit/WaveReadLaneFirst/WaveReadLaneAt/
++//     WaveActiveAllEqual (Metal's simd functions stop at 32 bits);
++//   - WaveMatch, WaveMultiPrefix{Sum,Product,And,Or,Xor} and WaveMultiPrefixCountBits (SM 6.5);
++//   - IsHelperLane (SM 6.6).
++// Most are built from a loop over the active lanes: the active mask is the same in every active
++// lane, so the loop is uniform; each step reads one lane's value with simd_shuffle (64-bit values
++// as two 32-bit halves). A SIMD group has 32 lanes on host GPUs; masks use the low 32 bits.
++
++#include "dxil_constants.hpp"
++#include "dxil_converter_base.hpp"
++#include "../dxbc_converter.hpp"
++
++#include "llvm/IR/Constants.h"
++
++using namespace llvm;
++using llvm::air::AIRBuilder;
++
++namespace dxmt::dxil {
++
++std::optional<uint32_t> asU32(Value *value);
++
++namespace {
++// DXIL WaveOpKind / WaveBitOpKind / WaveMultiPrefixOpKind
++enum WaveOp : uint32_t { kSum = 0, kProduct = 1, kMin = 2, kMax = 3 };
++enum WaveBitOp : uint32_t { kAnd = 0, kOr = 1, kXor = 2 };
++enum MultiPrefixOp : uint32_t { kMPSum = 0, kMPAnd = 1, kMPOr = 2, kMPXor = 3, kMPProduct = 4 };
++} // namespace
++
++// whether two i32 vectors are equal, compared word by word as scalars (an <N x i1> compare,
++// or llvm.vector.reduce.and over one, crashes the Metal compiler next to other wave code)
++Value *
++Converter::WordsEqual(Value *A, Value *B) {
++  auto *Ty = cast<FixedVectorType>(A->getType());
++  Value *All = ir.getTrue();
++  for (unsigned i = 0; i < Ty->getNumElements(); i++)
++    All = ir.CreateAnd(All, ir.CreateICmpEQ(ir.CreateExtractElement(A, i), ir.CreateExtractElement(B, i)));
++  return All;
++}
++
++Value *
++Converter::WaveLaneIndex() {
++  return air.CreateGetBuiltinID("get_thread_index_in_simdgroup");
++}
++
++// the value of `V` in lane `Lane` (i32), any type simd_shuffle takes after 64-bit and i1 values are
++// split into 32-bit words
++Value *
++Converter::WaveShuffle(Value *V, Value *Lane) {
++  auto *Ty = V->getType();
++  auto *Lane16 = ir.CreateTrunc(Lane, ir.getInt16Ty());
++  if (Ty->isIntegerTy(1))
++    return ir.CreateTrunc(air.CreateShuffle(ir.CreateZExt(V, ir.getInt32Ty()), Lane16), ir.getInt1Ty());
++  if (Ty->getScalarType()->isIntegerTy(64) || Ty->getScalarType()->isDoubleTy()) {
++    unsigned N = Ty->isVectorTy() ? cast<FixedVectorType>(Ty)->getNumElements() : 1;
++    auto *Words = FixedVectorType::get(ir.getInt32Ty(), N * 2);
++    return ir.CreateBitCast(air.CreateShuffle(ir.CreateBitCast(V, Words), Lane16), Ty);
++  }
++  return air.CreateShuffle(V, Lane16);
++}
++
++// Folds `Step(acc, lane)` over the active lanes, in increasing order: a loop over all 32 lanes
++// with a fixed trip count, the step's result kept only for active lanes. Whether lane L is active
++// is ballot(self == L) != 0. (Two shapes crash the Metal compiler: a loop driven by the lowest set
++// bit of the active mask feeding a scalar simd_shuffle, and an active mask from ballot(true) next
++// to a simd_all: "cannot select ... llvm.agx2.simd.ballot".)
++Value *
++Converter::WaveFoldLanes(Value *Init, function_ref<Value *(Value *Acc, Value *Lane)> Step) {
++  auto *Fn = ir.GetInsertBlock()->getParent();
++  auto *Pre = ir.GetInsertBlock();
++  auto *Self = WaveLaneIndex();
++  auto *Body = BasicBlock::Create(air.getContext(), "wave_lane", Fn);
++  auto *Exit = BasicBlock::Create(air.getContext(), "wave_lanes_done", Fn);
++  ir.CreateBr(Body);
++  ir.SetInsertPoint(Body);
++  auto *Lane = ir.CreatePHI(ir.getInt32Ty(), 2);
++  auto *Acc = ir.CreatePHI(Init->getType(), 2);
++  Lane->addIncoming(ir.getInt32(0), Pre);
++  Acc->addIncoming(Init, Pre);
++  auto *Stepped = Step(Acc, Lane);
++  auto *Active = ir.CreateICmpNE(air.CreateSIMDBallot(ir.CreateICmpEQ(Self, Lane)), ir.getInt64(0));
++  auto *Next = ir.CreateSelect(Active, Stepped, Acc);
++  auto *NextLane = ir.CreateAdd(Lane, ir.getInt32(1));
++  auto *BodyEnd = ir.GetInsertBlock();
++  Lane->addIncoming(NextLane, BodyEnd);
++  Acc->addIncoming(Next, BodyEnd);
++  ir.CreateCondBr(ir.CreateICmpEQ(NextLane, ir.getInt32(32)), Exit, Body);
++  ir.SetInsertPoint(Exit);
++  return Next;
++}
++
++Value *
++Converter::WaveCombine(uint32_t Op, bool Bitwise, bool Signed, Value *A, Value *B) {
++  bool Float = A->getType()->isFPOrFPVectorTy();
++  if (Bitwise) {
++    switch (Op) {
++    case kAnd:
++      return ir.CreateAnd(A, B);
++    case kOr:
++      return ir.CreateOr(A, B);
++    default:
++      return ir.CreateXor(A, B);
++    }
++  }
++  switch (Op) {
++  case kSum:
++    return Float ? ir.CreateFAdd(A, B) : ir.CreateAdd(A, B);
++  case kProduct:
++    return Float ? ir.CreateFMul(A, B) : ir.CreateMul(A, B);
++  case kMin:
++    return ir.CreateSelect(
++        Float ? ir.CreateFCmpOLT(A, B) : Signed ? ir.CreateICmpSLT(A, B) : ir.CreateICmpULT(A, B), A, B
++    );
++  default:
++    return ir.CreateSelect(
++        Float ? ir.CreateFCmpOGT(A, B) : Signed ? ir.CreateICmpSGT(A, B) : ir.CreateICmpUGT(A, B), A, B
++    );
++  }
++}
++
++Value *
++Converter::WaveIdentity(uint32_t Op, bool Bitwise, bool Signed, Type *Ty) {
++  if (Bitwise)
++    return Op == kAnd ? Constant::getAllOnesValue(Ty) : Constant::getNullValue(Ty);
++  bool Float = Ty->isFPOrFPVectorTy();
++  unsigned Bits = Ty->getScalarSizeInBits();
++  switch (Op) {
++  case kProduct:
++    return Float ? ConstantFP::get(Ty, 1.0) : ConstantInt::get(Ty, 1);
++  case kMin:
++    return Float    ? ConstantFP::getInfinity(Ty, false)
++           : Signed ? ConstantInt::get(Ty, APInt::getSignedMaxValue(Bits))
++                    : Constant::getAllOnesValue(Ty);
++  case kMax:
++    return Float    ? ConstantFP::getInfinity(Ty, true)
++           : Signed ? ConstantInt::get(Ty, APInt::getSignedMinValue(Bits))
++                    : Constant::getNullValue(Ty);
++  default: // sum
++    return Constant::getNullValue(Ty);
++  }
++}
++
++// WaveActiveOp/WavePrefixOp on values Metal's simd functions do not take (64-bit): a fold from
++// the operation's identity over the active lanes (below this one, for a prefix)
++Value *
++Converter::WaveReduceByLanes(uint32_t Op, bool Bitwise, bool Signed, bool Prefix, Value *V) {
++  auto *Self = WaveLaneIndex();
++  return WaveFoldLanes(WaveIdentity(Op, Bitwise, Signed, V->getType()), [&](Value *Acc, Value *Lane) -> Value * {
++    auto *Combined = WaveCombine(Op, Bitwise, Signed, Acc, WaveShuffle(V, Lane));
++    return Prefix ? ir.CreateSelect(ir.CreateICmpULT(Lane, Self), Combined, Acc) : Combined;
++  });
++}
++
++llvm::Expected<Value *>
++Converter::EmitWave64(const CallInst &Call, uint32_t OpId) {
++  auto V = Get(Call.getArgOperand(1));
++  if (!V)
++    return V.takeError();
++  auto *Ty = (*V)->getType();
++  auto *Words = FixedVectorType::get(ir.getInt32Ty(), Ty->getPrimitiveSizeInBits() / 32);
++  switch (OpId) {
++  case kOpWaveReadLaneFirst:
++    return ir.CreateBitCast(air.CreateSIMDBroadcastFirst(ir.CreateBitCast(*V, Words)), Ty);
++  case kOpWaveReadLaneAt: {
++    auto Lane = Get(Call.getArgOperand(2));
++    if (!Lane)
++      return Lane.takeError();
++    return WaveShuffle(*V, *Lane);
++  }
++  case kOpWaveActiveAllEqual: {
++    auto *Bits = ir.CreateBitCast(*V, Words);
++    auto *Same = WordsEqual(Bits, air.CreateSIMDBroadcastFirst(Bits));
++    return ir.CreateICmpEQ(air.CreateSIMDBallot(Same), air.CreateSIMDBallot(ir.getTrue()));
++  }
++  case kOpWaveActiveBit: {
++    auto Op = asU32(Call.getArgOperand(2));
++    if (!Op || *Op > 2)
++      return unsupported("dxil: invalid waveActiveBit op");
++    // bitwise operations work word by word
++    auto *R = air.CreateSIMDOp((AIRBuilder::SIMDOp)(AIRBuilder::simd_and + *Op), ir.CreateBitCast(*V, Words), false);
++    return ir.CreateBitCast(R, Ty);
++  }
++  default: { // kOpWaveActiveOp, kOpWavePrefixOp
++    auto Op = asU32(Call.getArgOperand(2));
++    auto Sign = asU32(Call.getArgOperand(3));
++    if (!Op || *Op > 3 || !Sign)
++      return unsupported("dxil: invalid 64-bit wave op");
++    return WaveReduceByLanes(*Op, false, !*Sign, OpId == kOpWavePrefixOp, *V);
++  }
++  }
++}
++
++// WaveMatch: for each lane, the mask of active lanes whose value equals its own (as bits).
++// Each round takes the lowest lane not yet matched, and every lane equal to it learns the mask.
++llvm::Expected<Value *>
++Converter::EmitWaveMatch(const CallInst &Call) {
++  auto V = Get(Call.getArgOperand(1));
++  if (!V)
++    return V.takeError();
++  auto *Ty = (*V)->getType();
++  unsigned Bits = Ty->getPrimitiveSizeInBits();
++  Value *Key = *V;
++  if (Ty->isIntegerTy(1))
++    Key = ir.CreateZExt(Key, ir.getInt32Ty());
++  else if (Bits < 32)
++    Key = ir.CreateZExt(ir.CreateBitCast(Key, ir.getIntNTy(Bits)), ir.getInt32Ty());
++  else if (Bits == 32) // a scalar: Metal's compiler crashes on a one-element vector shuffle
++    Key = ir.CreateBitCast(Key, ir.getInt32Ty());
++  else
++    Key = ir.CreateBitCast(Key, FixedVectorType::get(ir.getInt32Ty(), Bits / 32));
++  auto *Matched = WaveFoldLanes(ir.getInt32(0), [&](Value *Acc, Value *Lane) -> Value * {
++    // lanes already matched skip ahead: the fold visits every active lane, but a lane's mask is
++    // written only in the round of the lowest lane of its value
++    auto *Leader = WaveShuffle(Key, Lane);
++    auto *Equal = Key->getType()->isVectorTy() ? WordsEqual(Key, Leader)
++                                               : ir.CreateICmpEQ(Key, Leader);
++    auto *Mask = ir.CreateTrunc(air.CreateSIMDBallot(Equal), ir.getInt32Ty());
++    return ir.CreateSelect(ir.CreateAnd(Equal, ir.CreateICmpEQ(Acc, ir.getInt32(0))), Mask, Acc);
++  });
++  Value *Result = UndefValue::get(MapType(Call.getType()));
++  Result = ir.CreateInsertValue(Result, Matched, 0);
++  for (unsigned i = 1; i < 4; i++)
++    Result = ir.CreateInsertValue(Result, ir.getInt32(0), i);
++  return Result;
++}
++
++// WaveMultiPrefixOp: the exclusive prefix over the lanes below this one that are in its mask
++llvm::Expected<Value *>
++Converter::EmitWaveMultiPrefix(const CallInst &Call) {
++  auto V = Get(Call.getArgOperand(1));
++  if (!V)
++    return V.takeError();
++  auto Mask = Get(Call.getArgOperand(2));
++  if (!Mask)
++    return Mask.takeError();
++  auto Op = asU32(Call.getArgOperand(6));
++  auto Sign = asU32(Call.getArgOperand(7));
++  if (!Op || !Sign || *Op > 4)
++    return unsupported("dxil: invalid waveMultiPrefixOp");
++  bool Bitwise = *Op == kMPAnd || *Op == kMPOr || *Op == kMPXor;
++  uint32_t Kind = *Op == kMPSum       ? (uint32_t)kSum
++                  : *Op == kMPProduct ? (uint32_t)kProduct
++                  : *Op == kMPAnd     ? (uint32_t)kAnd
++                  : *Op == kMPOr      ? (uint32_t)kOr
++                                      : (uint32_t)kXor;
++  auto *Self = WaveLaneIndex();
++  auto *Below = ir.CreateSub(ir.CreateShl(ir.getInt32(1), Self), ir.getInt32(1));
++  auto *Wanted = ir.CreateAnd(*Mask, Below);
++  return WaveFoldLanes(WaveIdentity(Kind, Bitwise, !*Sign, (*V)->getType()), [&](Value *Acc, Value *Lane) -> Value * {
++    auto *LaneValue = WaveShuffle(*V, Lane);
++    auto *In = ir.CreateICmpNE(ir.CreateAnd(Wanted, ir.CreateShl(ir.getInt32(1), Lane)), ir.getInt32(0));
++    return ir.CreateSelect(In, WaveCombine(Kind, Bitwise, !*Sign, Acc, LaneValue), Acc);
++  });
++}
++
++// WaveMultiPrefixCountBits: lanes below this one, in its mask, whose value is true
++llvm::Expected<Value *>
++Converter::EmitWaveMultiPrefixBitCount(const CallInst &Call) {
++  auto V = Get(Call.getArgOperand(1));
++  if (!V)
++    return V.takeError();
++  auto Mask = Get(Call.getArgOperand(2));
++  if (!Mask)
++    return Mask.takeError();
++  auto *Self = WaveLaneIndex();
++  auto *Below = ir.CreateSub(ir.CreateShl(ir.getInt32(1), Self), ir.getInt32(1));
++  auto *Ballot = ir.CreateTrunc(air.CreateSIMDBallot(*V), ir.getInt32Ty());
++  return air.CreateIntUnOp(AIRBuilder::popcount, ir.CreateAnd(ir.CreateAnd(Ballot, *Mask), Below));
++}
++
++// IsHelperLane: helper invocations exist only in pixel shaders
++llvm::Expected<Value *>
++Converter::EmitIsHelperLane() {
++  if (ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER)
++    return ir.getFalse();
++  auto Fn = air.getModule()->getOrInsertFunction(
++      "air.simd_is_helper_thread", FunctionType::get(ir.getInt1Ty(), {}, false)
++  );
++  return ir.CreateCall(Fn, {});
++}
++
++} // namespace dxmt::dxil

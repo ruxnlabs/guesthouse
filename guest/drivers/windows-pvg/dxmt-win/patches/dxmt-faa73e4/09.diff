@@ -1,0 +1,284 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/dxmt/dxmt_ring_bump_allocator.hpp b/src/dxmt/dxmt_ring_bump_allocator.hpp
+index 5c92d92..ecf9b76 100644
+--- a/src/dxmt/dxmt_ring_bump_allocator.hpp
++++ b/src/dxmt/dxmt_ring_bump_allocator.hpp
+@@ -9,7 +9,12 @@
+ 
+ namespace dxmt {
+ 
++#ifdef DXMT_PVG
++// A buffer object of ruxnpvg is at most 16 MiB of contiguous guest memory.
++constexpr size_t kStagingBlockSize = 0x800000; // 8MB
++#else
+ constexpr size_t kStagingBlockSize = 0x2000000; // 32MB
++#endif
+ constexpr size_t kStagingBlockSizeForDeferredContext = 0x200000; // 2MB
+ constexpr size_t kStagingBlockLifetime = 300;
+ 
+@@ -71,6 +76,9 @@ public:
+   allocate(size_t block_size) {
+     Block block{};
+     buffer_info_.length = block_size;
++    // newBuffer writes the mapping it made into the info; a second block
++    // must not pass the first one's mapping in as memory of its own.
++    buffer_info_.memory.set(nullptr);
+     block.buffer = device_.newBuffer(buffer_info_);
+     block.gpu_address = buffer_info_.gpu_address;
+     return block;
+@@ -94,9 +102,10 @@ public:
+     WMT::Reference<WMT::Buffer> buffer;
+     uint64_t gpu_address;
+     void *mapped_address;
++    bool owned = true;
+ 
+     ~Block() {
+-      if (mapped_address) {
++      if (mapped_address && owned) {
+         free(mapped_address);
+         mapped_address = nullptr;
+       }
+@@ -109,6 +118,7 @@ public:
+       buffer = std::move(move.buffer);
+       gpu_address = move.gpu_address;
+       mapped_address = move.mapped_address;
++      owned = move.owned;
+       move.mapped_address = nullptr;
+     };
+   };
+@@ -116,6 +126,18 @@ public:
+   Block
+   allocate(size_t block_size) {
+     Block block{};
++#ifdef DXMT_PVG
++    // The GPU reads only memory the device's library maps: never the
++    // program's own pages. Its mapping is the block's.
++    WMTBufferInfo info;
++    info.options = buffer_info_;
++    info.memory.set(nullptr);
++    info.length = block_size;
++    block.buffer = device_.newBuffer(info);
++    block.gpu_address = info.gpu_address;
++    block.mapped_address = info.memory.get();
++    block.owned = false;
++#else
+     block.mapped_address = placed_buffer_ ? malloc(block_size) : nullptr;
+     WMTBufferInfo info;
+     info.options = buffer_info_;
+@@ -123,6 +145,7 @@ public:
+     info.length = block_size;
+     block.buffer = device_.newBuffer(info);
+     block.gpu_address = info.gpu_address;
++#endif
+     return block;
+   };
+ 
+diff --git a/src/dxmt/dxmt_staging.cpp b/src/dxmt/dxmt_staging.cpp
+index 80a3d62..9017634 100644
+--- a/src/dxmt/dxmt_staging.cpp
++++ b/src/dxmt/dxmt_staging.cpp
+@@ -77,7 +77,7 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
+   }
+   if (ret == ~0ull) {
+     Flags<BufferAllocationFlag> flags;
+-#ifdef __i386__
++#if defined(__i386__) && !defined(DXMT_PVG)
+     flags.set(BufferAllocationFlag::CpuPlaced);
+ #endif
+     buffer_pool.push_back(buffer_->allocate(flags));
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index 0e5b4bd..265c908 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -90,7 +90,7 @@ TextureAllocation::TextureAllocation(
+ 
+ void
+ TextureAllocation::free(){
+-#ifdef __i386__
++#if defined(__i386__) && !defined(DXMT_PVG)
+   wsi::aligned_free(mappedMemory);
+ #endif
+   delete this;
+@@ -193,7 +193,7 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
+     buffer_info.length = bytes_per_image_;
+     buffer_info.options = options;
+     buffer_info.memory.set(nullptr);
+-#ifdef __i386__
++#if defined(__i386__) && !defined(DXMT_PVG)
+     buffer_info.memory.set(wsi::aligned_malloc(bytes_per_image_, DXMT_PAGE_SIZE));
+ #endif
+     auto buffer = device_.newBuffer(buffer_info);
+diff --git a/src/dxmt/meson.build b/src/dxmt/meson.build
+index 9d5bfe2..3da71f2 100644
+--- a/src/dxmt/meson.build
++++ b/src/dxmt/meson.build
+@@ -29,15 +29,23 @@ dxmt_shaders = [
+   'dxmt_command.metal'
+ ]
+ 
++if pvg_winemetal != ''
++# No helper library: pvg/dxmt_command.h is an empty one, answered by the
++# winemetal over ruxnpvg with placeholders.
++dxmt_shaders_header = []
++dxmt_command_include = [ include_directories('pvg') ]
++else
+ dxmt_shaders_ir = metalir_generator.process(dxmt_shaders)
+ 
+ dxmt_shaders_lib = metallib_generator.process(dxmt_shaders_ir)
+ 
+ dxmt_shaders_header = hexdump_generator.process(dxmt_shaders_lib)
++dxmt_command_include = []
++endif
+ 
+ dxmt_lib = static_library('dxmt', dxmt_src, dxmt_shaders_header, dxmt_version,
+   dependencies        : [ util_dep, airconv_forward_dep, winemetal_dep ],
+-  include_directories : [ dxmt_include_path ],
++  include_directories : [ dxmt_include_path, dxmt_command_include ],
+ )
+ 
+ dxmt_dep = declare_dependency(
+diff --git a/src/dxmt/pvg/dxmt_command.h b/src/dxmt/pvg/dxmt_command.h
+new file mode 100644
+index 0000000..d444bd0
+--- /dev/null
++++ b/src/dxmt/pvg/dxmt_command.h
+@@ -0,0 +1,5 @@
++/* Stands in for the helper library made by xxd from dxmt_command.metal.
++   Empty: the winemetal over ruxnpvg answers a library of length 0 with
++   placeholders that fail if they are ever used. */
++static unsigned char dxmt_command[1] = { 0 };
++static unsigned int dxmt_command_len = 0;
+diff --git a/src/meson.build b/src/meson.build
+index d50bdb4..0aeed0d 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -1,7 +1,13 @@
+ subdir('util')
+ subdir('airconv')
+ 
+-if not dxmt_crossbuild
++if pvg_winemetal != ''
++winemetal_dep = declare_dependency(
++  link_args           : [ pvg_winemetal ],
++  include_directories : [ include_directories('winemetal') ],
++  compile_args        : [ '-DDXMT_PVG' ],
++)
++elif not dxmt_crossbuild
+ subdir('nativemetal')
+ else
+ subdir('winemetal')
+diff --git a/src/util/log/log.cpp b/src/util/log/log.cpp
+index 96ced95..8fb0b95 100644
+--- a/src/util/log/log.cpp
++++ b/src/util/log/log.cpp
+@@ -47,7 +47,33 @@ void Logger::log(LogLevel level, const std::string &message) {
+   s_instance.emitMsg(level, message);
+ }
+ 
++#ifdef _WIN32
++// An error line for the user-mode driver as well (ruxnumd's
++// RuxnUmdInnerError), so that its log says why a call it passed on failed,
++// next to its own line for that call. Nothing when no such driver is loaded.
++static void
++tellUserModeDriver(const std::string &message) {
++  static void (*inner_error)(const char *);
++  static bool looked;
++  if (!looked) {
++    HMODULE umd = GetModuleHandleA("ruxnumd.dll");
++    if (!umd)
++      umd = GetModuleHandleA("ruxnumd32.dll");
++    if (umd)
++      inner_error = reinterpret_cast<void (*)(const char *)>(
++          reinterpret_cast<void *>(GetProcAddress(umd, "RuxnUmdInnerError")));
++    looked = true;
++  }
++  if (inner_error)
++    inner_error(message.c_str());
++}
++#endif
++
+ void Logger::emitMsg(LogLevel level, const std::string &message) {
++#ifdef _WIN32
++  if (level == LogLevel::Error)
++    tellUserModeDriver(message);
++#endif
+   if (level >= m_minLevel) {
+     std::lock_guard<dxmt::mutex> lock(m_mutex);
+ 
+@@ -86,8 +112,10 @@ void Logger::emitMsg(LogLevel level, const std::string &message) {
+           std::cerr << adjusted;
+       }
+ 
++      // Flushed per line: a process that crashes or is killed must not
++      // leave its log empty in the buffer.
+       if (m_fileStream)
+-        m_fileStream << adjusted;
++        m_fileStream << adjusted << std::flush;
+     }
+   }
+ }
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 97fffc7..2848dfd 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -120,6 +120,9 @@ enum WMTResourceOptions : uint64_t {
+   WMTResourceHazardTrackingModeTracked = 512,
+   WMTResourceOptionCPUCacheModeDefault = 0,
+   WMTResourceOptionCPUCacheModeWriteCombined = 1,
++  /* winemetal over ruxnpvg only, never passed to Metal: the buffer's GPU
++     address is a multiple of 64 KiB, as Direct3D 12 promises for buffers */
++  WMTResourceRuxnGpuAddress64K = 1u << 20,
+ };
+ 
+ struct WMTMemoryPointer {
+@@ -1229,6 +1232,10 @@ enum WMTRenderCommandType : uint16_t {
+   WMTRenderCommandSetBlendFactor,
+   WMTRenderCommandSetStencilRef,
+   WMTRenderCommandSetDepthStencilState,
++  /* winemetal over ruxnpvg: Metal's own tessellation (no mesh stage) */
++  WMTRenderCommandSetTessellationFactorBuffer,
++  WMTRenderCommandDrawPatches,
++  WMTRenderCommandDrawPatchesIndirect,
+ };
+ 
+ struct wmtcmd_render_nop {
+@@ -1560,6 +1567,39 @@ struct wmtcmd_render_fence_op {
+   enum WMTRenderStages stages;
+ };
+ 
++struct wmtcmd_render_settessellationfactorbuffer {
++  enum WMTRenderCommandType type;
++  uint16_t reserved[3];
++  struct WMTMemoryPointer next;
++  obj_handle_t buffer;
++  uint64_t offset;
++  uint64_t instance_stride;
++};
++
++/* drawPatches, or drawIndexedPatches with a control point index buffer */
++struct wmtcmd_render_draw_patches {
++  enum WMTRenderCommandType type;
++  uint16_t reserved[3];
++  struct WMTMemoryPointer next;
++  uint32_t control_points;
++  uint32_t patch_start;
++  uint32_t patch_count;
++  uint32_t instance_count;
++  uint32_t base_instance;
++  obj_handle_t control_point_index_buffer; /* 0: none */
++  uint64_t control_point_index_offset;
++};
++
++/* drawPatches with MTLDrawPatchIndirectArguments in a buffer, no patch index buffer */
++struct wmtcmd_render_draw_patches_indirect {
++  enum WMTRenderCommandType type;
++  uint16_t reserved[3];
++  struct WMTMemoryPointer next;
++  uint32_t control_points;
++  obj_handle_t indirect_args_buffer;
++  uint64_t indirect_args_offset;
++};
++
+ struct wmtcmd_render_dxmt_tessellation_mesh_draw {
+   enum WMTRenderCommandType type;
+   uint16_t reserved[3];

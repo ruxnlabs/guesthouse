@@ -54,7 +54,7 @@ PIN=2c629031
 mkdir -p "$out/pinned" "$out/gen" "$out/obj" "$out/obj-ec" "$out/obj-x86" "$out/arm64x" "$out/host" "$out/stick"
 
 # The pinned inputs.
-for file in ruxnpvg_ioctl.h pvg_wire.h pvg_wire.c triangle.vert triangle.frag metalref.m \
+for file in ruxnpvg_ioctl.h pvg_wire.h pvg_wire_internal.h pvg_wire.c pvg_wire_cmd.c triangle.vert triangle.frag metalref.m \
 		cube_math.h scene.h; do
 	if [ -n "$wire" ]; then
 		cp "$wire/$file" "$out/pinned/$file"
@@ -68,12 +68,14 @@ if [ ! -d "$out/src" ]; then
 	test "$(git -C "$dxmt_clone" rev-parse --short=7 HEAD)" = "$dxmt_commit"
 	cp -c -R "$dxmt_clone" "$out/src"
 	# New files of the diff marked intent-to-add, so that git diff sees them.
-	git -C "$out/src" apply --intent-to-add "$src/dxmt-faa73e4.diff"
+	for p in "$src/patches/dxmt-faa73e4/"*.diff; do
+		git -C "$out/src" apply --intent-to-add "$p"
+	done
 fi
 git -C "$out/src" diff "$dxmt_commit" > "$out/dxmt.diff.now"
-# The diff's first line is its SPDX line, which git diff does not write.
-tail -n +2 "$src/dxmt-faa73e4.diff" | cmp -s "$out/dxmt.diff.now" - || {
-	echo "build.sh: the DXMT copy differs from dxmt-faa73e4.diff (see $out/dxmt.diff.now)" >&2
+# Each split diff's first line is its SPDX line, which git diff does not write.
+{ for p in "$src/patches/dxmt-faa73e4/"*.diff; do tail -n +2 "$p"; done; } | cmp -s "$out/dxmt.diff.now" - || {
+	echo "build.sh: the DXMT copy differs from patches/dxmt-faa73e4/*.diff (see $out/dxmt.diff.now)" >&2
 	exit 1
 }
 
@@ -106,7 +108,7 @@ clang++ -std=c++20 -O1 -I"$out/src/include" -I"$out/src/libs" -I"$out/src/libs/D
 
 # The wire bytes against pvgtri's, on the Mac.
 clang -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -I"$src" -I"$out/pinned" \
-	-I"$out/src/src/winemetal" "$src/wiretest.c" "$src/translate.c" "$src/translate_blit.c" "$src/pvg_wire_more.c" "$out/pinned/pvg_wire.c" \
+	-I"$out/src/src/winemetal" "$src/wiretest.c" "$src/translate.c" "$src/translate_blit.c" "$src/pvg_wire_more.c" "$out/pinned/pvg_wire.c" "$out/pinned/pvg_wire_cmd.c" \
 	-o "$out/host/wiretest"
 "$out/host/wiretest" > "$out/host/wiretest.txt"
 
@@ -188,7 +190,7 @@ wm_objs=
 wm_ec_objs=
 wm_x86_objs=
 for file in "$src/winemetal_pvg.c" "$src/wm_objects.c" "$src/wm_resources.c" "$src/wm_views.c" "$src/wm_pipelines.c" "$src/wm_commands.c" "$src/wm_memory.c" "$src/wm_residency.c" "$src/wm_passprof.c" "$src/wm_capture.c" "$src/wm_heap.c" "$src/wm_helpers.c" "$src/translate.c" "$src/translate_blit.c" "$src/pvg_kmt.c" "$src/wm_shader.c" "$src/wm_surface.c" "$src/wm_place.c" "$src/wm_refused.c" "$src/wm_pipelog.c" "$src/wm_census.c" "$src/wm_fndelete.c" "$src/wm_statecache.c" "$src/wm_lazy.c" "$src/wm_noattach.c" "$src/wm_trace.c" "$src/pvg_wire_more.c" "$src/wm_kosm.c" "$src/wm_kosm_res.c" "$src/wm_kosm_state.c" "$src/wm_kosm_cb.c" "$src/wm_kosm_enc.c" "$src/wm_kosm_who.c" "$out/gen/stubs.c" \
-		"$out/pinned/pvg_wire.c"; do
+		"$out/pinned/pvg_wire.c" "$out/pinned/pvg_wire_cmd.c"; do
 	base=$(basename "$file" .c)
 	# shellcheck disable=SC2086
 	"$cc" -O2 -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter $standin_flag $lab_log_flag $include -c "$file" \
