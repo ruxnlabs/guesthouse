@@ -5,8 +5,9 @@ use crate::{Scratch, guest_script, quote, run, shell};
 use std::fs;
 
 /// Everything of Guesthouse's goes, and nothing that isn't: a task of someone else's, a process
-/// that runs from elsewhere, a firewall rule Guesthouse didn't make. The uninstall runs from
-/// Guesthouse's folder too, and neither it nor what started it is stopped.
+/// that runs from elsewhere or only names a file in the folders, a firewall rule Guesthouse didn't
+/// make, and what the Mac host keeps in the same folders, with its task and its running helper. The
+/// uninstall runs from Guesthouse's folder too, and neither it nor what started it is stopped.
 #[test]
 fn guesthouses_part_goes_and_nothing_else() {
     let Some(shell) = shell() else { return };
@@ -19,6 +20,8 @@ fn guesthouses_part_goes_and_nothing_else() {
     fs::write(program.join("agent.ps1"), "agent").unwrap();
     fs::write(data.join("token.txt"), "token").unwrap();
     fs::write(old.join("cap/setmode.txt"), "mode").unwrap();
+    fs::write(program.join("guesthouse-clipboard.exe"), "the Mac's helper").unwrap();
+    fs::write(data.join("guesthouse-start.ps1"), "the Mac's start task").unwrap();
     // The admin check is Windows' own; the test runs as if it said yes.
     let text = fs::read_to_string(guest_script("uninstall.ps1")).unwrap().replace("\r\n", "\n");
     let check = "if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {";
@@ -44,6 +47,7 @@ fn guesthouses_part_goes_and_nothing_else() {
                 & $task 'ghsetmode' ('-File ' + {old_in} + '\\setmode.ps1')
                 & $task 'dualboot-guard' '-File C:\\ProgramData\\dualboot\\boot.ps1'
                 & $task 'someone-elses' '-File C:\\Tools\\backup.ps1'
+                & $task 'GuesthouseStart' ('-File \"' + {data_in} + '\\guesthouse-start.ps1\"')
             }}
             function Stop-ScheduledTask {{ [CmdletBinding()] param($TaskName, $TaskPath) }}
             function Unregister-ScheduledTask {{ [CmdletBinding()] param($TaskName, $TaskPath, [switch]$Confirm) Note \"unregister $TaskName\" }}
@@ -51,6 +55,9 @@ fn guesthouses_part_goes_and_nothing_else() {
                 [CmdletBinding()] param($ClassName)
                 [pscustomobject]@{{ ProcessId = 40; ParentProcessId = 500; CommandLine = 'powershell.exe -File \"' + {program_in} + '\\agent.ps1\"' }}
                 [pscustomobject]@{{ ProcessId = 41; ParentProcessId = 1; CommandLine = 'notepad.exe C:\\notes.txt' }}
+                [pscustomobject]@{{ ProcessId = 43; ParentProcessId = 1; CommandLine = 'notepad.exe ' + {data_in} + '\\handover.log' }}
+                [pscustomobject]@{{ ProcessId = 44; ParentProcessId = 1; ExecutablePath = {program_in} + '\\guesthouse-clipboard.exe' }}
+                [pscustomobject]@{{ ProcessId = 45; ParentProcessId = 1; ExecutablePath = {program_in} + '\\app-windows.exe' }}
                 [pscustomobject]@{{ ProcessId = 42; ParentProcessId = 1; CommandLine = $null }}
                 [pscustomobject]@{{ ProcessId = $PID; ParentProcessId = 39; CommandLine = 'powershell.exe -File \"' + {program_in} + '\\uninstall.ps1\" -Quiet' }}
                 [pscustomobject]@{{ ProcessId = 39; ParentProcessId = 1; CommandLine = 'cmd.exe /c powershell.exe -File \"' + {program_in} + '\\uninstall.ps1\" -Quiet' }}
@@ -63,6 +70,7 @@ fn guesthouses_part_goes_and_nothing_else() {
             root = quote(&scratch.path("")),
             old_in = quote(&old),
             program_in = quote(&program),
+            data_in = quote(&data),
             script = quote(&script),
             program = quote(&program),
             data = quote(&data),
@@ -77,17 +85,24 @@ fn guesthouses_part_goes_and_nothing_else() {
         [
             "stop service GuesthouseAgent",
             "sc delete GuesthouseAgent",
+            "stop service GuesthouseAgentTrial",
+            "sc delete GuesthouseAgentTrial",
             "unregister gpupv-agent",
             "unregister guesthouse-display",
             "unregister ghsetmode",
             "end process 40",
+            "end process 45",
             "remove rule gpupv-agent",
             "remove rule gpupv-app-windows",
         ],
         "{said}"
     );
-    for folder in [&program, &data, &old, &key] {
+    for folder in [&old, &key] {
         assert!(!folder.exists(), "{} is still there: {said}", folder.display());
+    }
+    for (folder, left) in [(&program, "guesthouse-clipboard.exe"), (&data, "guesthouse-start.ps1")] {
+        let names: Vec<_> = fs::read_dir(folder).unwrap().flatten().map(|entry| entry.file_name()).collect();
+        assert_eq!(names, [left], "{said}");
     }
     assert!(lines.contains(&"Guesthouse guest tools are uninstalled"), "{said}");
 }
