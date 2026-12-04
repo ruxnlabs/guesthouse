@@ -12,6 +12,7 @@ on:
       - packaging/packages/make-page.sh
       - packaging/packages/publish-page.sh
       - packaging/packages/ruxn-pkg.asc
+      - install.sh
       - docs/install.md
       - docs/proxmox.md
       - .github/workflows/pkg-page.yml

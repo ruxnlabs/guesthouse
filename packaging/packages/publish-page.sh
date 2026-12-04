@@ -5,8 +5,8 @@
 # Usage: R2_ENDPOINT=... packaging/packages/publish-page.sh FOLDER [LATEST_JSON]
 #
 # FOLDER is the runner's own temporary folder. With no LATEST_JSON, the page names the version in
-# the one the bucket serves now, and none if that can't be read. Only ruxn-pkg.asc, ruxn-pkg.gpg and
-# index.html are written, and bucket.sh's rules about keys apply.
+# the one the bucket serves now, and none if that can't be read. Only ruxn-pkg.asc, ruxn-pkg.gpg,
+# index.html and install.sh are written, and bucket.sh's rules about keys apply.
 set -eu
 
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -27,4 +27,5 @@ if [ -f "$latest" ]; then
 else
     sh "$HERE/make-page.sh" "$folder/index.html"
 fi
+sh "$HERE/bucket.sh" put "$HERE/../../install.sh" install.sh
 sh "$HERE/bucket.sh" put "$folder/index.html" index.html

@@ -1,13 +1,11 @@
 #!/bin/sh
-# Installs or updates Guesthouse for the user who runs it, under their own folders.
+# Installs or updates Guesthouse on Linux (under your home folder) or macOS (/Applications).
 #
-# Read this before you run it. It's meant to be read, and it does nothing until the last line. It checks
-# this PC, downloads one release into a folder of its own and verifies it, then shows you everything it
-# will do and every command that needs root, and waits for you to say yes.
-#
-# It never installs or changes a GPU driver, kernel arguments or services, and it never needs root for
-# anything but packages, QEMU's bridge helper, the card's clock helper and one AppArmor rule for swtpm. --dry-run shows the plan and stops. Everything it puts on this PC is listed in
-# ~/.local/lib/guesthouse/manifest, and uninstall.sh removes that and nothing else.
+# Read this before you run it. It's meant to be read, and it does nothing until the last line. On
+# Linux it checks this PC, downloads one release and verifies it, shows what needs root, and waits
+# for confirmation. On macOS it downloads and verifies the signed nightly DMG for Apple silicon.
+# --os=linux or --os=macos (or --linux / --macos) selects the target OS explicitly; otherwise the
+# script detects uname -s automatically. --dry-run checks everything and stops without changing files.
 #
 # The checksums below only prove that the download is the release this file names. They can't protect
 # you from this file itself: if you don't trust it, read it first.
@@ -28,6 +26,9 @@ LATEST_SCRIPT_URL=https://raw.githubusercontent.com/ruxnlabs/guesthouse/main/ins
 # and an update still takes the hashes from the script on main.
 LATEST_FILE_URL=https://pkg.ruxn.com/guesthouse/latest.json
 LATEST_FILE_BYTES=4096
+
+MAC_NIGHTLY_BASE=https://files.ruxn.com/p/guesthouse-nightly
+MAC_MANIFEST_URL=$MAC_NIGHTLY_BASE/guesthouse-macos-nightly.json
 
 APP_ID=io.github.xnixy.Guesthouse
 ARCH=x86_64
@@ -75,6 +76,11 @@ FROM_SOURCE=no
 PAYLOAD_DIR=""
 # The app's own process, when the app runs this: it's the one thing from this install that may be running.
 FROM_APP=""
+TARGET_OS=""
+INSTALL_DIR=/Applications
+ASSUME_YES=no
+MAC_STAGING=""
+MAC_MOUNT=""
 
 STAGING=""
 CREATED_DIRS=""
@@ -109,17 +115,21 @@ usage() {
     cat <<'EOF'
 Usage: install.sh [OPTION]
 
-With nothing installed this installs the release it names, and with an older release installed it
-updates to that one.
+Installs or updates Guesthouse on Linux (x86_64) or macOS (Apple silicon nightly).
+Without --os, detects the current operating system automatically.
 
-  --update        Bring an install to the latest release, whichever copy of this script you run
-  --check-update  Say whether a newer release exists, and change nothing
-  --from-app=PID  For the app, which is PID: it has asked already, so this doesn't ask, and root's
-                  password is asked for in a window
-  --dry-run       Check everything, download and verify, show the plan, and stop
-  --from-source   Build the release's source on this PC, and install that
-  --payload=DIR   Install the release unpacked in DIR, such as the AppImage's own, with no download
-  --help          Show this
+  --os=OS          Target operating system: linux or macos
+  --linux          Same as --os=linux
+  --macos          Same as --os=macos
+  --update         Bring an existing install to the latest release (Linux) or nightly (macOS)
+  --check-update   Say whether a newer build exists, and change nothing
+  --dry-run        Check everything, download and verify, show the plan, and stop
+  --install-dir=D  macOS destination folder (default: /Applications)
+  --yes, -y        Skip interactive confirmation on macOS
+  --from-app=PID   Linux: for the app, which has already asked
+  --from-source    Linux: build the release's source on this PC and install that
+  --payload=DIR    Linux: install the release unpacked in DIR, with no download
+  --help           Show this
 EOF
 }
 
@@ -130,6 +140,11 @@ parse_arguments() {
             --update) UPDATE=yes ;;
             --check-update) CHECK_UPDATE=yes ;;
             --from-source) FROM_SOURCE=yes ;;
+            --linux) TARGET_OS=linux ;;
+            --macos) TARGET_OS=macos ;;
+            --os=*) TARGET_OS=${argument#--os=} ;;
+            --install-dir=*) INSTALL_DIR=${argument#--install-dir=} ;;
+            --yes | -y) ASSUME_YES=yes ;;
             --payload=*) PAYLOAD_DIR=${argument#--payload=} ;;
             --from-app=*) FROM_APP=${argument#--from-app=} ;;
             --help)
@@ -142,6 +157,11 @@ parse_arguments() {
                 ;;
         esac
     done
+    case $TARGET_OS in
+        "" | linux | macos) ;;
+        mac | darwin) TARGET_OS=macos ;;
+        *) die "unsupported --os '$TARGET_OS'. Expected linux or macos." ;;
+    esac
     case $FROM_APP in
         *[!0-9]*) die "--from-app takes the app's process number." ;;
     esac
@@ -1263,8 +1283,168 @@ stop_if_nothing_changes() {
     fi
 }
 
+resolve_target_os() {
+    host_uname=$(uname -s)
+    case $host_uname in
+        Linux) host_os=linux ;;
+        Darwin) host_os=macos ;;
+        *) die "unsupported host OS '$host_uname'. Guesthouse installer supports Linux and macOS." ;;
+    esac
+    if [ -z "$TARGET_OS" ]; then
+        TARGET_OS=$host_os
+    elif [ "$TARGET_OS" != "$host_os" ]; then
+        die "--os=$TARGET_OS was requested, but this machine is running $host_os ($host_uname)."
+    fi
+}
+
+macos_cleanup() {
+    status=$?
+    trap - EXIT
+    set +e
+    if [ -n "$MAC_MOUNT" ] && mount | grep -q " on $MAC_MOUNT "; then
+        hdiutil detach "$MAC_MOUNT" >/dev/null 2>&1 || hdiutil detach -force "$MAC_MOUNT" >/dev/null 2>&1
+    fi
+    [ -z "$MAC_STAGING" ] || rm -rf -- "${MAC_STAGING:?}"
+    exit "$status"
+}
+
+macos_json_field() {
+    plutil -extract "$2" raw -o - "$1" 2>/dev/null || true
+}
+
+main_macos() {
+    refuse_root
+    [ "$FROM_SOURCE" = no ] || die "--from-source is for Linux builds; on macOS, see docs/mac-host.md and mac/build.sh."
+    [ -z "$PAYLOAD_DIR" ] || die "--payload is only supported for Linux tarball installs."
+    [ "$(uname -m)" = arm64 ] ||
+        die "macOS builds require Apple silicon (arm64); this Mac reports $(uname -m)."
+
+    case $INSTALL_DIR in
+        /*) ;;
+        *) die "--install-dir must be an absolute path: $INSTALL_DIR" ;;
+    esac
+    if [ "$INSTALL_DIR" != "/" ]; then
+        INSTALL_DIR=${INSTALL_DIR%/}
+    fi
+
+    for mac_tool in curl shasum plutil hdiutil ditto mktemp; do
+        command -v "$mac_tool" >/dev/null 2>&1 || die "missing required macOS tool: $mac_tool"
+    done
+
+    MAC_STAGING=$(mktemp -d "${TMPDIR:-/tmp}/guesthouse-mac.XXXXXX")
+    MAC_MOUNT=$MAC_STAGING/dmg
+    trap macos_cleanup EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    manifest=$MAC_STAGING/nightly.json
+    curl -fsSL --max-time "$CURL_SECONDS" "$MAC_MANIFEST_URL" -o "$manifest" ||
+        die "couldn't download $MAC_MANIFEST_URL"
+
+    mac_version=$(macos_json_field "$manifest" version)
+    mac_commit=$(macos_json_field "$manifest" commit)
+    mac_date=$(macos_json_field "$manifest" date)
+    mac_file=$(macos_json_field "$manifest" file)
+    mac_sha256=$(macos_json_field "$manifest" sha256)
+    mac_min_os=$(macos_json_field "$manifest" minimum_macos)
+
+    [ -n "$mac_version" ] || die "nightly manifest has no version."
+    case $mac_file in
+        "" | */* | *..*) die "invalid nightly filename: $mac_file" ;;
+        *.dmg) ;;
+        *) die "expected a .dmg filename in manifest, got: $mac_file" ;;
+    esac
+    echo "$mac_sha256" | grep -Eq '^[0-9a-f]{64}$' ||
+        die "nightly manifest has an invalid sha256."
+
+    dest=$INSTALL_DIR/Guesthouse.app
+    installed_ver=""
+    if [ -f "$dest/Contents/Info.plist" ]; then
+        installed_ver=$(macos_json_field "$dest/Contents/Info.plist" CFBundleShortVersionString)
+    fi
+
+    if [ "$CHECK_UPDATE" = yes ]; then
+        say "Latest macOS nightly: $mac_version ($mac_date, commit $mac_commit)"
+        [ -z "$mac_min_os" ] || say "Minimum macOS: $mac_min_os"
+        say "DMG: $MAC_NIGHTLY_BASE/$mac_file"
+        say "SHA-256: $mac_sha256"
+        if [ -n "$installed_ver" ]; then
+            say "Installed in $dest: $installed_ver"
+        else
+            say "Not currently installed at $dest."
+        fi
+        exit 0
+    fi
+
+    dmg_path=$MAC_STAGING/$mac_file
+    say "Downloading macOS nightly $mac_version ($mac_file)..."
+    curl -fL --progress-bar --max-time 300 "$MAC_NIGHTLY_BASE/$mac_file" -o "$dmg_path" ||
+        die "couldn't download $MAC_NIGHTLY_BASE/$mac_file"
+
+    got_sha=$(shasum -a 256 "$dmg_path" | awk '{print $1}')
+    [ "$got_sha" = "$mac_sha256" ] ||
+        die "SHA-256 mismatch for $mac_file: expected $mac_sha256, got $got_sha"
+
+    say ""
+    say "Guesthouse macOS Nightly plan:"
+    say "  Version:  $mac_version ($mac_date, commit $mac_commit)"
+    [ -z "$mac_min_os" ] || say "  macOS:    $mac_min_os or compatible guarded build"
+    say "  Archive:  $mac_file (SHA-256 verified)"
+    say "  Target:   $dest"
+    if [ -n "$installed_ver" ]; then
+        say "  Replace:  existing $installed_ver"
+    fi
+    say "  Note:     Apple silicon preview using undeclared ParavirtualizedGraphics APIs;"
+    say "            macOS OS updates may break it. Guest driver packages aren't bundled yet."
+
+    if [ "$DRY_RUN" = yes ]; then
+        say ""
+        say "That was a dry run, so nothing was changed."
+        return 0
+    fi
+
+    if [ "$ASSUME_YES" != yes ]; then
+        confirm
+    fi
+
+    mkdir -p "$MAC_MOUNT"
+    hdiutil attach -nobrowse -readonly -mountpoint "$MAC_MOUNT" "$dmg_path" >/dev/null ||
+        die "couldn't mount $mac_file"
+    [ -d "$MAC_MOUNT/Guesthouse.app" ] || die "$mac_file does not contain Guesthouse.app"
+
+    stage_app=$MAC_STAGING/Guesthouse.app
+    ditto "$MAC_MOUNT/Guesthouse.app" "$stage_app" || die "failed to copy Guesthouse.app from DMG"
+
+    if [ ! -d "$INSTALL_DIR" ]; then
+        mkdir -p "$INSTALL_DIR" 2>/dev/null || sudo mkdir -p "$INSTALL_DIR" </dev/tty
+    fi
+    if [ -w "$INSTALL_DIR" ] && { [ ! -e "$dest" ] || [ -w "$dest" ]; }; then
+        rm -rf -- "$dest.new"
+        ditto "$stage_app" "$dest.new" || die "couldn't write $dest.new"
+        rm -rf -- "$dest"
+        mv "$dest.new" "$dest"
+    else
+        say "Administrator permission is needed to install into $INSTALL_DIR."
+        sudo rm -rf -- "$dest.new" </dev/tty
+        sudo ditto "$stage_app" "$dest.new" </dev/tty || die "couldn't write $dest.new"
+        sudo rm -rf -- "$dest" </dev/tty
+        sudo mv "$dest.new" "$dest" </dev/tty
+    fi
+
+    say ""
+    say "Guesthouse macOS nightly $mac_version installed at $dest."
+    say "Nightly manifest: $MAC_MANIFEST_URL"
+    say "Mac host notes:   $REPO_URL/blob/main/docs/mac-host.md"
+}
+
 main() {
     parse_arguments "$@"
+    resolve_target_os
+    if [ "$TARGET_OS" = macos ]; then
+        main_macos
+        return
+    fi
     use_payload_folder
     refuse_root
     check_home

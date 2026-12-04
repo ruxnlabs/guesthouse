@@ -68,7 +68,7 @@ case ${1:-} in
         check_key "$3"
         [ -f "$2" ] || die "there's no file called $2."
         cache=$FILE_CACHE
-        case ${3##*/} in latest.json | SHA256SUMS | index.html) cache=$INDEX_CACHE ;; esac
+        case ${3##*/} in latest.json | SHA256SUMS | index.html | install.sh) cache=$INDEX_CACHE ;; esac
         s3 cp "$2" "s3://$BUCKET/$3" --cache-control "$cache"
         ;;
     has)
