@@ -134,7 +134,7 @@ public partial class AppWindows
             seq++;
             lastLayout = "{\"t\":\"layout\",\"seq\":" + I(seq) + "," + cs + "}";
             Link link = Current();
-            if (link != null) { if (Held(Now())) heldBack = true; else link.SendLayout(lastLayout); }
+            if (link != null && link.Greeted) { if (Held(Now())) heldBack = true; else link.SendLayout(lastLayout); }
         }
         DisplayStep(false);
     }
@@ -175,7 +175,7 @@ public partial class AppWindows
         if (!heldBack || Held(now)) return;
         heldBack = false; greeting = false; scaleSettled = true;
         Link link = Current();
-        if (link == null) return;
+        if (link == null || !link.Greeted) return;
         DisplayStep(false);
         link.SendLayout(lastLayout);
     }
@@ -256,6 +256,11 @@ public partial class AppWindows
             }
             else
             {
+                // A connection the host gave up on can still come through: QEMU goes on knocking for a helper that was not
+                // listening yet and brings the token along once one is (measured: 18 s after a viewer's start, its link was
+                // taken by such a connection, which was over at once, and the viewer had to connect again). The host closed
+                // it long before, so it is at its end as soon as its token is read, and takes nobody's place.
+                if (client.Client.Poll(GhostWaitMs * 1000, SelectMode.SelectRead) && client.Client.Available == 0) return;
                 Link old;
                 lock (linkGate) { old = current; current = link; }
                 hostMaximizes = false;                  // what the last host could do is not what this one can: it says so again
@@ -291,6 +296,7 @@ public partial class AppWindows
     {
         // The host's own connection hears of the windows once its scale is theirs (Held); a command's looks at what there is.
         if (!link.Side) { long now = Now(); greeting = true; greetAt = now; Hold(now + GreetHoldMs); }
+        link.Greeted = true;
         link.Send(HelloLine());
         if (seq == 0) LayoutStep();
         if (link.Side) link.SendLayout(lastLayout);
@@ -345,7 +351,11 @@ public partial class AppWindows
             }
             switch (kind)
             {
-                case "layout": link.SendLayout(lastLayout); Answer(link, n, true, null); break;
+                case "layout":
+                    // The host's own link asks for the layout as it comes up: held back, it hears of it when the wait is over.
+                    if (!link.Side && Held(Now())) heldBack = true; else link.SendLayout(lastLayout);
+                    Answer(link, n, true, null);
+                    break;
                 case "focus": Wait(link, n, "focus", r); break;
                 case "minimize": Wait(link, n, "minimize", r); break;
                 case "restore": Wait(link, n, "restore", r); break;

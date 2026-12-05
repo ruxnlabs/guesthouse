@@ -148,6 +148,7 @@ public partial class AppWindows
         c.CellW = Math.Min(sw, ovW); c.CellH = Math.Min(sh, ovH);
         cells[p.H] = c;
         if (!c.Popup) ReadCaption(c);
+        if (!c.Popup) CutToMonitor(c);
         if (!c.Popup) Cure(c);              // "when it first appears": before it can be covered
         Square(c);
         return c;

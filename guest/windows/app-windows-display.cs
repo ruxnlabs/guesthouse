@@ -80,12 +80,23 @@ public partial class AppWindows
     // taller than the work area and became an overflow cell that hid the others, until the screen grew for it (measured). So
     // the size each window had before is noted, and given back to a window Windows left at another size. Parking does the place.
     // One still owed its size from the change before keeps that one: two changes can follow each other within half a second.
+    //
+    // A size belongs to the scale Windows was at: at another scale every program gives its window another size, and that one
+    // is the window's own. The size from before a change of scale, given back, left every window a fifth larger than it had
+    // been (measured: a helper that started with Windows at 150 % and was asked for 125 %; Notepad stayed 1906x1069 for 1586x893).
+    // So a size is given back only at the scale it was read at. At the scale the host asked for it is dropped; at one Windows
+    // took by itself for a moment (Work) it waits for the scale to be back, SizesWaitMs at most.
+    int readPercent;                            // Windows' scale when the windows' sizes were last read (Work)
+    long sizesWaitSince = -1;                   // since when a size waits for its scale
+    const long SizesWaitMs = 3000;
+
     void NoteSizes()
     {
         foreach (Cell c in cells.Values)
         {
             if (c.AwayW > 0 || c.Popup || !c.Active || c.Iconic || IsZoomed(c.Src)) continue;
             c.AwayW = c.Win.R - c.Win.L; c.AwayH = c.Win.B - c.Win.T; c.AwayUntil = long.MaxValue;
+            c.AwayPercent = readPercent;
         }
     }
 
@@ -97,9 +108,17 @@ public partial class AppWindows
     void PutSizesBack()
     {
         long now = Now();
+        int percent = PercentNow();
+        bool waits = false;
         foreach (Cell c in cells.Values)
         {
             if (c.AwayW <= 0) continue;
+            if (c.AwayPercent != 0 && c.AwayPercent != percent)
+            {
+                bool settled = percent == wantedPercent || wantedPercent == 0 || (sizesWaitSince >= 0 && now - sizesWaitSince >= SizesWaitMs);
+                if (settled) c.AwayW = c.AwayH = 0; else waits = true;
+                continue;
+            }
             RECT w;
             bool owed = !c.Popup && IsWindow(c.Src) && !IsIconic(c.Src) && !IsZoomed(c.Src) && !IsHungAppWindow(c.Src)
                 && GetWindowRect(c.Src, out w) && (w.R - w.L != c.AwayW || w.B - w.T != c.AwayH);
@@ -107,6 +126,7 @@ public partial class AppWindows
             SetWindowPos(c.Src, IntPtr.Zero, 0, 0, c.AwayW, c.AwayH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
             c.AwayUntil = now + PutBackMs;
         }
+        if (!waits) sizesWaitSince = -1; else if (sizesWaitSince < 0) sizesWaitSince = now;
     }
 
     // Windows sizes windows at a change of mode on their own monitor as well, with no moment on another. One that reaches
@@ -437,7 +457,9 @@ public partial class AppWindows
         StringBuilder sb = new StringBuilder("{\"t\":\"display\",\"scale\":" + I(PercentNow()) + ",\"steps\":[");
         for (int i = 0; i < offered.Count; i++) { if (i > 0) sb.Append(','); sb.Append(I(offered[i])); }
         sb.Append(']');
-        string need = NeedJson();
+        // While a scale settles the windows are not at the sizes they will have, and the screen they need is not said: said
+        // as a link came up with Windows at 150 %, it was the largest there is, and the host set it (measured).
+        string need = Now() < holdUntil ? null : NeedJson();
         if (need != null) sb.Append(",\"need\":").Append(need);
         return sb.Append('}').ToString();
     }
@@ -450,7 +472,7 @@ public partial class AppWindows
         if (line == lastDisplay && !always) return;
         lastDisplay = line;
         Link link = Current();
-        if (link != null) link.Send(line);
+        if (link != null && link.Greeted) link.Send(line);
     }
 
     // A change of mode can change the step Windows recommends, and with it the percentage a relative step means. Windows may

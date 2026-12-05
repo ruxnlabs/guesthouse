@@ -38,6 +38,7 @@ public partial class AppWindows
     // a program's start waits for the first of those (Launch).
     const int GreetHoldMs = 400, GreetMostMs = 3000, ScaleSettleMs = 500, ScaleWatchMs = 2000, LaunchWaitMs = 3500;
     const int ClearRetryMs = 250, ClearRetryMaxMs = 2000;   // how often a popup with nothing in it is looked at again (MeasureInsets)
+    const int GhostWaitMs = 100;                // how long a new connection of the host's is looked at before it takes the old one's place (Listen)
     const int PreviewHoldMs = 150;              // how long a popup's second picture stays once its first has moved over its window (Preview)
     const int DebounceMs = 30, TitleMs = 500, ScanMs = 1000, GraceMs = 2000, PopupGraceMs = 300, SettleMs = 400;
     const int PendingStepMs = 40, RestoreRetryMs = 60, FocusRetryMs = 100;
@@ -92,6 +93,7 @@ public partial class AppWindows
         public long BornAt; public bool EverPlaced;   // when the helper first saw it, and whether it has had a place since
         public int AwayW, AwayH;                // its outer size before the screen changed, owed back to it (NoteSizes); 0 when none is
         public long AwayUntil;                  // until when it is waited for (PutSizesBack)
+        public int AwayPercent;                 // Windows' scale when it had that size
         public int CoverW, CoverH; public long CoverAt; public bool Follows;   // the screen it was seen to cover and when, and whether it grew along with the screen (FollowsScreen)
         public int Maximized;                   // how often it was maximized in the guest and handed to the host for that (Unzoom)
         public bool WasZoomed, HeldZoomed; public int UnzoomTries; public long UnzoomAt;   // HeldZoomed: maximized at a cell's size (HoldZoomed)   // maximized when the helper took it out of that, to be put back at the end
@@ -131,6 +133,7 @@ public partial class AppWindows
         string latestLayout;        // only the newest layout matters, the ones it replaced are not sent
         bool closed;
         public bool Side;           // a short look or job beside the host's driving connection: never the current link
+        public volatile bool Greeted;   // it has been told hello: nothing is sent on it before (Greet)
 
         public Link(TcpClient client, NetworkStream stream) { this.client = client; this.stream = stream; }
 

@@ -215,11 +215,45 @@ public partial class AppWindows
         foreach (Cell c in cells.Values) if (c.Overflow && c.Placed && c.Active && !c.Popup) over.Add(c);
         over.Sort(delegate(Cell a, Cell b) { return a.Order.CompareTo(b.Order); });
         foreach (Cell c in over) if (TrySpot(c)) c.ThumbDirty = true;
+        PlaceTodo();
+        if (PackAgain()) PlaceTodo();
+    }
+
+    void PlaceTodo()
+    {
         List<Cell> todo = new List<Cell>();
         foreach (Cell c in cells.Values) if (!c.Placed && c.Active) todo.Add(c);
         if (todo.Count == 0) return;
         todo.Sort(delegate(Cell a, Cell b) { return a.Order.CompareTo(b.Order); });
         foreach (Cell c in todo) { PlaceCell(c); c.ThumbDirty = true; if (c.Placed) c.EverPlaced = true; }
+    }
+
+    // A window with no spot on a screen that has room for all of them, packed anew: the room is in pieces, left by a window
+    // that closed or became smaller. The screen the windows need is worked out for a fresh packing, so it does not grow, and
+    // the window stayed an overflow cell over another, whose host window was gone for good (measured: four windows on a screen
+    // wide enough for them, one hidden). Every window is placed again then, in order, as after a change of mode: once for
+    // the windows and the screen there are, so that one a popup keeps from its spot is not tried over and over.
+    string packedAgainFor = "";
+
+    bool PackAgain()
+    {
+        bool stuck = false;
+        List<Cell> all = new List<Cell>();
+        foreach (Cell c in cells.Values)
+        {
+            if (!c.Active || c.Popup || c.OnSite || c.CellW <= 0 || c.CellH <= 0) continue;
+            all.Add(c);
+            if (c.Owner == IntPtr.Zero && (c.Overflow || !c.Placed)) stuck = true;
+        }
+        if (!stuck) return false;
+        all.Sort(delegate(Cell a, Cell b) { return a.Order.CompareTo(b.Order); });
+        List<int[]> sizes = new List<int[]>();
+        System.Text.StringBuilder what = new System.Text.StringBuilder().Append(packR - packL).Append('x').Append(packB - packT);
+        foreach (Cell c in all) { sizes.Add(new int[] { c.CellW, c.CellH }); what.Append(' ').Append(c.Src.ToInt64()).Append(':').Append(c.CellW).Append('x').Append(c.CellH); }
+        if (what.ToString() == packedAgainFor || !PacksInto(sizes, packR - packL, packB - packT)) return false;
+        packedAgainFor = what.ToString();
+        foreach (Cell c in all) { c.Placed = false; c.Overflow = false; c.ThumbDirty = true; }
+        return true;
     }
 
     // An overflow cell hides (not moves) every cell it lies over; of two overflow cells the one raised last wins.
@@ -391,6 +425,23 @@ public partial class AppWindows
         return true;
     }
 
+    // A window that comes larger than the host's monitor, as one whose program remembers its size from a larger monitor does,
+    // is cut to the monitor before it gets a cell. The host cuts its own window to the monitor a moment later anyway, and
+    // until then the window was an overflow cell over every other, whose host windows closed and opened again, on a screen
+    // grown to the largest there is (measured: System Information came 4850 wide to a monitor of 1920).
+    void CutToMonitor(Cell c)
+    {
+        if (floorW <= 0 || floorH <= 0 || (c.Style & WS_THICKFRAME) == 0 || IsZoomed(c.Src) || IsIconic(c.Src) || IsHungAppWindow(c.Src)) return;
+        int w, h;
+        if (!UnzoomSize(c, out w, out h)) return;
+        int hadW = c.Win.R - c.Win.L, hadH = c.Win.B - c.Win.T;
+        if (w >= hadW && h >= hadH) return;
+        SetWindowPos(c.Src, IntPtr.Zero, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        // Its cell is the size it will have, so the screen is not grown for the one it came with.
+        c.SrcW = Math.Max(MinCellSide, c.SrcW - (hadW - w)); c.SrcH = Math.Max(MinCellSide, c.SrcH - (hadH - h));
+        c.CellW = Math.Min(c.SrcW, ovW); c.CellH = Math.Min(c.SrcH, ovH);
+    }
+
     // A window that keeps going back to maximized is left maximized at the size it would come out at; Park then moves it like the
     // others. Windows makes it cover the screen again at each change of the screen or the work area, and this sizes it again.
     void HoldZoomed(Cell c)
@@ -478,6 +529,7 @@ public partial class AppWindows
         if (shutDown) return;
         if (ScreenAway()) { ArmWork(HeartbeatMs); return; }      // held until the windows' monitor is back (see ScreenAway)
         KeepSizes();                            // before any window is read on a screen of another size
+        if (sizesWaitSince >= 0) PutSizesBack();   // a size waits for its scale to be back
         // Windows keeps its scale as a step from the one it recommends, which grows with the resolution: a larger screen took
         // Windows from 100 % to 150 % by itself (measured, 6144x1300). The scale changes only when the host asks, so the one it had
         // when the helper started is kept until then.
@@ -507,7 +559,8 @@ public partial class AppWindows
         ReleaseHeld(now);
         if (heldBack) { long r = holdUntil > now ? holdUntil - now : 100; if (r < 10) r = 10; if (r < next) next = (int)r; }
         if (waitingLaunches.Count > 0) { long r = launchBy - now; if (r < 10) r = 10; if (r < next) next = (int)r; }
-        if (now < scaleWatchUntil && next > 50) next = 50;
+        if ((now < scaleWatchUntil || sizesWaitSince >= 0) && next > 50) next = 50;
+        readPercent = PercentNow();
         foreach (Cell c in cells.Values)
         {
             if (c.MoveAt != 0) { long r = c.MoveAt - now; if (r < 1) r = 1; if (r < next) next = (int)r; }
