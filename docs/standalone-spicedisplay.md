@@ -23,7 +23,7 @@ What the device does, in short:
 
 - **One display channel.** The console exists from realize, so display channels attach at startup. There is no video device in the domain (libvirt's `<video><model type="none"/></video>`), so this console is the only one: the client has exactly one display, and what it shows follows the machine.
 - **The firmware output too.** The device registers `etc/ramfb`, the same fw_cfg contract as [hw/display/ramfb.c](https://gitlab.com/qemu-project/qemu/-/blob/master/hw/display/ramfb.c). The firmware draws its boot output into guest RAM, and the device paints it on the same console until the first GPU frame arrives. A guest reset brings it back. So the boot screen, the firmware setup, and Windows' boot manager are visible without a second display.
-- **A steady 60 Hz.** The console presents on a fixed cadence and always takes the newest frame; frames in between are dropped, the way a monitor drops whatever the GPU flips while it is scanning out.
+- **A steady refresh rate.** The console presents on a fixed cadence of your choice and always takes the newest frame; frames in between are dropped, the way a monitor drops whatever the GPU flips while it is scanning out.
 - **The cursor.** Shape and position arrive on the socket and go to the console's cursor channel, so the cursor moves at wire latency instead of frame rate.
 
 Input works from the spice or VNC client, through the domain's USB tablet and keyboard as in the example domain. The device itself carries no input. There's no migration, as the device carries no vmstate.

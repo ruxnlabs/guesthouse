@@ -1199,3 +1199,128 @@ index b1d8e43..e7197f5 100644
 2.56.1
 
 
+From 81ed8ef22a40aaa2eb3343e0702ea40672a1b015 Mon Sep 17 00:00:00 2001
+From: avery <tcm4095@gmail.com>
+Date: Sat, 5 Dec 2026 12:31:55 +0700
+Subject: [PATCH] hw/display/gh-frames: make refresh rate configurable
+
+---
+ hw/display/gh-frames.c | 30 ++++++++++++++++++------------
+ 1 file changed, 18 insertions(+), 12 deletions(-)
+
+diff --git a/hw/display/gh-frames.c b/hw/display/gh-frames.c
+index e7197f555..d17a3dcb9 100644
+--- a/hw/display/gh-frames.c
++++ b/hw/display/gh-frames.c
+@@ -56,8 +56,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(GHFramesState, GH_FRAMES)
+ /* the longest row: a 16384 pixel line at four bytes, with room for any alignment */
+ #define GH_MOST_STRIDE (1u << 20)
+ #define GH_MOST_CURSOR_PITCH (64u * 1024)
+-/* the cadence the console presents at (60 Hz) */
+-#define GH_FRAME_INTERVAL_NS 16666667
+ 
+ /* firmware boot framebuffer ("etc/ramfb"): ovmf draws the boot screen
+  * into guest ram, configured through fw_cfg. shown on this console
+@@ -80,7 +78,7 @@ struct GHFramesState {
+ 
+     QemuConsole *con;
+     char *socket_path;
+-    uint32_t width, height;
++    uint32_t width, height, refresh_rate;
+ 
+     /* reader thread state */
+     QemuThread thread;
+@@ -112,6 +110,7 @@ struct GHFramesState {
+      * between are dropped, the same way a monitor drops whatever the
+      * gpu flips while it is scanning out. */
+     QEMUTimer *frame_timer;
++    uint32_t frame_interval_ns;
+     int64_t last_blit_ns;
+     /* stored so unrealize can cancel them; a oneshot-scheduled bh has
+      * no handle and could still fire after the state is freed */
+@@ -150,16 +149,16 @@ static void gh_put_header(uint8_t *buf, size_t *pos, uint16_t kind)
+     buf[(*pos)++] = (kind >> 8) & 0xff;
+ }
+ 
+-static bool gh_send_hello(int fd)
++static bool gh_send_hello(int fd, uint32_t refresh_rate)
+ {
+     uint8_t buf[32];
+     size_t pos = 0;
+-    /* 60 Hz: the daemon feeds this back to the windows display driver,
++    /* The daemon feeds this back to the windows display driver,
+      * whose display mode then paces desktop duplication. without it
+      * the guest reports a 0 Hz mode and captures only a few fps. */
+-    uint32_t refresh = 60000;
++    uint32_t refresh_millihertz = refresh_rate * 1000;
+     gh_put_header(buf, &pos, GH_KIND_HELLO);
+-    memcpy(buf + pos, &refresh, 4); pos += 4;
++    memcpy(buf + pos, &refresh_millihertz, 4); pos += 4;
+     memset(buf + pos, 0, 4); pos += 4;          /* peak nits: SDR */
+     buf[pos++] = 1;                             /* one format, count u16 */
+     buf[pos++] = 0;
+@@ -217,7 +216,7 @@ static void gh_release_slot(GHFramesState *s, uint32_t generation,
+  * Unless force is set (a fresh client asks for a redraw), the copy
+  * waits for the next frame-interval tick: a producer flipping faster
+  * than the display can show then only costs slot releases, and the
+- * console updates at an even 60 Hz rhythm instead of the producer's
++ * console updates at an even rhythm instead of the producer's
+  * uneven flip times. */
+ /* paint the firmware boot framebuffer into the console surface: the
+  * same copy path the gpu frames take. runs under lock. */
+@@ -274,19 +273,19 @@ static void gh_blit(GHFramesState *s, bool force)
+             gh_blit_ramfb(s);
+             timer_mod(s->frame_timer,
+                       qemu_clock_get_ns(QEMU_CLOCK_REALTIME) +
+-                      GH_FRAME_INTERVAL_NS);
++                      s->frame_interval_ns);
+         }
+         qemu_mutex_unlock(&s->lock);
+         return;
+     }
+     if (!force) {
+         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+         int64_t delta = now - s->last_blit_ns;
+-        if (s->last_blit_ns && delta < GH_FRAME_INTERVAL_NS) {
++        if (s->last_blit_ns && delta < s->frame_interval_ns) {
+             /* hold the pending frame until the tick */
+             s->blit_scheduled = true;
+             qemu_mutex_unlock(&s->lock);
+-            timer_mod(s->frame_timer, now + (GH_FRAME_INTERVAL_NS - delta));
++            timer_mod(s->frame_timer, now + (s->frame_interval_ns - delta));
+             return;
+         }
+     }
+@@ -636,7 +635,7 @@ static void *gh_reader_thread(void *opaque)
+         s->sock = fd;
+         qemu_mutex_unlock(&s->sock_lock);
+ 
+-        if (!gh_send_hello(fd)) {
++        if (!gh_send_hello(fd, s->refresh_rate)) {
+             goto reconnect;
+         }
+         {
+@@ -854,6 +853,12 @@ static void gh_frames_realize(DeviceState *dev, Error **errp)
+     GHFramesState *s = GH_FRAMES(dev);
+     FWCfgState *fw;
+ 
++    if (s->refresh_rate < 1 || s->refresh_rate > 1000) {
++        error_setg(errp, "'refresh-rate' out of range [1 - 1000]");
++        return;
++    }
++    s->frame_interval_ns = (1000000000U + s->refresh_rate - 1) / s->refresh_rate;
++
+     if (!s->socket_path) {
+         error_setg(errp, "the 'socket' property is required");
+         return;
+@@ -892,6 +897,7 @@ static const Property gh_frames_properties[] = {
+     DEFINE_PROP_STRING("socket", GHFramesState, socket_path),
+     DEFINE_PROP_UINT32("width", GHFramesState, width, 1920),
+     DEFINE_PROP_UINT32("height", GHFramesState, height, 1080),
++    DEFINE_PROP_UINT32("refresh-rate", GHFramesState, refresh_rate, 60),
+ };
+ 
+ /* a guest reset stops the gpu frames; the next ovmf boot rewrites
+-- 
+2.56.0
+

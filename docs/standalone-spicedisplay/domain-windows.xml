@@ -133,6 +133,6 @@
     <!-- the picture: the daemon's frame socket, one display channel,
          firmware boot output to desktop. width/height: the machine's
          screen size -->
-    <qemu:arg value="-device"/><qemu:arg value="gh-frames,id=ghf,socket=/run/guesthouse/run/frames.sock,width=1920,height=1080"/>
+    <qemu:arg value="-device"/><qemu:arg value="gh-frames,id=ghf,socket=/run/guesthouse/run/frames.sock,width=1920,height=1080,refresh-rate=60"/>
   </qemu:commandline>
 </domain>
