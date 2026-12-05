@@ -516,6 +516,37 @@ pub fn partition_mount_points(disk: u32, partition: u32) -> Vec<PathBuf> {
     found
 }
 
+/// The volume of partition `partition` of disk `disk`, as `\\?\Volume{...}\`, which reaches its
+/// files whether or not it has a drive letter or a folder. None if Windows has no volume for it.
+pub fn partition_volume(disk: u32, partition: u32) -> Option<PathBuf> {
+    let mut name = [0u16; VOLUME_NAME_UNITS];
+    // SAFETY: the buffer is as long as the count given.
+    let search = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
+    if search == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut found = None;
+    loop {
+        let root = from_wide(&name);
+        let here = place_of(&root).is_some_and(|number| {
+            number.DeviceType == FILE_DEVICE_DISK
+                && number.DeviceNumber == disk
+                && number.PartitionNumber == partition
+        });
+        if here {
+            found = Some(PathBuf::from(root));
+            break;
+        }
+        // SAFETY: as above, with the search handle still open.
+        if unsafe { FindNextVolumeW(search, name.as_mut_ptr(), name.len() as u32) } == 0 {
+            break;
+        }
+    }
+    // SAFETY: the search handle is ours and isn't used after this.
+    unsafe { FindVolumeClose(search) };
+    found
+}
+
 /// Whether the host's disk of this number is a file attached as a disk, such as a VHDX. A disk is
 /// only ever wiped after this says yes, as a wrong number there would wipe a real disk.
 pub fn is_file_backed(disk_number: u32) -> Result<bool> {

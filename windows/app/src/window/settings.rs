@@ -515,7 +515,9 @@ pub fn storage(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> V
     let mut parts = vec![heading(main, Section::Storage.label(), None)];
     let Some(draft) = draft_of(main, machine) else { return section(parts) };
     if let Some(source) = &machine.drive {
-        parts.push(group(vec![drive_row(source)]));
+        parts.push(group(
+            [vec![drive_row(source)], super::drive_support::machine_rows(main, machine, context)].concat(),
+        ));
         return section(parts);
     }
     let stopped = machine.state == State::Off;

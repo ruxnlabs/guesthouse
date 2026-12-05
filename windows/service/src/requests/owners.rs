@@ -96,9 +96,15 @@ pub fn named(request: &Request) -> Option<&str> {
         | Request::PairDecline { name }
         | Request::DeviceAllow { name, .. }
         | Request::DeviceRevoke { name, .. }
-        | Request::Assign { name, .. } => Some(name),
+        | Request::Assign { name, .. }
+        | Request::DriveSetupPlan { name, .. }
+        | Request::DriveSetup { name, .. } => Some(name),
         Request::ReportFiles { machine } => machine.as_deref(),
-        Request::Status | Request::Create { .. } | Request::EnableHyperV | Request::Drives => None,
+        Request::Status
+        | Request::Create { .. }
+        | Request::EnableHyperV
+        | Request::Drives
+        | Request::DriveCheck { .. } => None,
     }
 }
 

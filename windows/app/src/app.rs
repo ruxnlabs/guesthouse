@@ -34,6 +34,7 @@ use guesthouse_control::ShareInfo;
 use guesthouse_remote_view_core::share::ShareState;
 
 mod choices;
+mod drive_setup;
 mod forms;
 mod lines;
 mod plan;
@@ -41,6 +42,7 @@ mod plan;
 mod preview;
 
 pub use choices::*;
+pub use drive_setup::{DriveChecks, DriveMessage, Said as DriveSaid, SetupAsk, candidate as drive_candidate};
 pub use forms::*;
 pub use lines::{Kind, Line, new_log, now_ms};
 pub use plan::{desktop_name, downloading, plan};
@@ -253,6 +255,8 @@ pub struct Main {
     pub news: Option<News>,
     /// The machine whose Delete is being asked about.
     pub deleting: Option<String>,
+    /// The drive machine whose setup, or its removal, is being asked about.
+    pub drive_ask: Option<drive_setup::SetupAsk>,
     /// Whether a newer Guesthouse is out, as the file drop last said.
     pub updates: Updates,
     /// What reaches the file drop: the network, or a preview's fake.
@@ -407,6 +411,8 @@ pub enum Message {
     Drives(Result<Vec<guesthouse_control::HostDrive>, String>),
     /// A partition was chosen for the new machine, or not: its drive, its number, and whether.
     DrivePartition(u32, u32, Option<bool>),
+    /// What the service said of a drive's system, and the setup's dialog.
+    Drive(drive_setup::DriveMessage),
     Browse,
     Picked(Option<PathBuf>),
     Memory(Option<f64>),
@@ -1091,6 +1097,7 @@ impl Main {
             self.watch_id += 1;
             self.watch = Some(bridge::watch(self.watch_id, name, self.window.clone()));
         }
+        self.check_machine_drive();
     }
 
     fn take_status(&mut self, seen: Seen) {
@@ -1455,6 +1462,7 @@ impl Main {
     /// Whether a question is being asked in a dialog now, when nothing else may open.
     pub fn asking(&self) -> bool {
         self.deleting.is_some()
+            || self.drive_ask.is_some()
             || self.snapshot_ask.is_some()
             || self.bridge_ask
             || self.install_ask
@@ -1616,6 +1624,7 @@ impl Component for Main {
             account: None,
             news: None,
             deleting: None,
+            drive_ask: None,
             bridge_ask: false,
             hyper_v_ask: false,
             hyper_v_asking: false,
@@ -1825,7 +1834,11 @@ impl Component for Main {
             Message::Name(name) => self.form.type_name(name),
             Message::Image(image) => self.form.image = image,
             Message::Choose(choice) => self.choose(choice),
-            Message::Drives(drives) => self.form.drives = Some(drives),
+            Message::Drives(drives) => {
+                self.form.drives = Some(drives);
+                self.check_drives();
+            }
+            Message::Drive(message) => self.drive_message(message),
             Message::DrivePartition(drive, partition, on) => {
                 self.form.choose_partition(drive, partition, on.unwrap_or(false));
             }

@@ -85,6 +85,13 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
     } else {
         (None, None)
     };
+    #[allow(clippy::disallowed_methods)] // the host's own file beside the machine's record
+    let setup_disk = Some(super::drive_setup::setup_disk(&settings.disk)).filter(|path| path.is_file());
+    if setup_disk.is_some() {
+        sink.note(
+            "This start sets up the system on its partitions for Guesthouse, then turns the machine off.",
+        );
+    }
     let pipe_tag = serial::pipe_tag().map_err(|error| error.to_string())?;
     let machine = Machine {
         name: settings.name.clone(),
@@ -97,7 +104,15 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
         nested_virtualization: false,
         network: adapter,
         guest: Guest::Linux,
-        more_disks: Vec::new(),
+        // The setup's disk, for the one start `drive_setup::arm` readied.
+        more_disks: setup_disk
+            .iter()
+            .map(|path| Attachment {
+                r#type: AttachmentType::VirtualDisk,
+                path: path.to_string_lossy().into_owned(),
+                read_only: None,
+            })
+            .collect(),
         console_access: settings.console_access.clone(),
         shares: Vec::new(),
     };
@@ -111,7 +126,7 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
     let state = [machine.guest_state_path(), machine.runtime_state_path()];
     system::ensure_guest_state_file(&state[0]).map_err(|error| error.to_string())?;
     system::ensure_runtime_state_file(&state[1]).map_err(|error| error.to_string())?;
-    for path in &state {
+    for path in state.iter().chain(setup_disk.iter()) {
         system::grant_vm_access(&machine.name, path).map_err(|error| error.to_string())?;
     }
     // The machine's worker opens the disk itself, as its own account.
@@ -152,6 +167,11 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
     drop(running);
     drop(disk);
     sink.note("The guest's disk is given back: logged out, and its partitions unlocked.");
+    if setup_disk.is_some()
+        && let Err(error) = super::drive_setup::finish(&settings.choice, &settings.disk, sink.as_ref())
+    {
+        sink.problem(format!("After the setup's start: {error}"));
+    }
     waited
 }
 

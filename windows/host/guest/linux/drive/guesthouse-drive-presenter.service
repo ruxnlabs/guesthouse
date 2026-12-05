@@ -1,0 +1,15 @@
+# Guesthouse: the desktop on ghkms to the Windows host's viewer, the host's keyboard and pointer
+# back; only when this system runs as a Hyper-V guest. Put in by drive-setup.sh.
+[Unit]
+Description=Guesthouse presenter (the desktop to the Windows host's viewer)
+ConditionVirtualization=microsoft
+After=guesthouse-guest-mode.service
+Requires=guesthouse-guest-mode.service
+
+[Service]
+ExecStart=/usr/lib/guesthouse/guesthouse-presenter
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

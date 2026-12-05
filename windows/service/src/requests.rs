@@ -119,6 +119,29 @@ pub trait Work: Send + Sync + 'static {
     fn net(&self) -> Option<&dyn crate::fetch::Net> {
         None
     }
+    /// What is on the partitions `source` names, read from Windows without mounting the system.
+    fn drive_check(
+        &self,
+        _source: &guesthouse_control::DriveSource,
+    ) -> Result<guesthouse_host_windows::drive_setup::check::Found, String> {
+        Err("This PC's partitions can't be looked at here.".into())
+    }
+    /// Readies the next start of the machine whose (absent) disk is `disk` to set up the system on
+    /// `source` (or take the setup out): the setup's disk and the one-time boot entry.
+    fn drive_setup(
+        &self,
+        _source: &guesthouse_control::DriveSource,
+        _disk: &Path,
+        _remove: bool,
+        _card: &GpuChoice,
+        _sink: &dyn Sink,
+    ) -> Result<(), String> {
+        Err("This PC's partitions can't be set up here.".into())
+    }
+    /// The manifest the last setup of that machine's system left, as kept beside its record.
+    fn kept_drive_manifest(&self, _disk: &Path) -> Option<String> {
+        None
+    }
 }
 
 /// The app window a request came from.
@@ -265,6 +288,9 @@ impl<W: Work> Service<W> {
         let answer = match request {
             Request::Status => self.status(&asker),
             Request::Drives => self.drives(&asker),
+            Request::DriveCheck { source } => self.drive_check(&source, &asker),
+            Request::DriveSetupPlan { name, remove } => self.drive_setup_plan(&name, remove, &asker),
+            Request::DriveSetup { name, remove } => self.drive_setup(&name, remove, &asker),
             Request::Create { machine } => return self.create(machine, connection),
             Request::Start { name } => self.start(&name, connection),
             Request::Stop { name } => self.stop(&name),
@@ -1272,6 +1298,7 @@ mod size_words_tests;
 mod create;
 mod disk_tree;
 mod drive;
+mod drive_setup;
 mod forwards;
 mod guest_address;
 mod hyper_v;

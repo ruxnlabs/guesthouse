@@ -30,13 +30,17 @@ impl Connection for Admin {
     }
 }
 
-fn ask_admin(service: &Arc<Service<Pretend>>, administrator: bool, request: Request) -> Vec<Answer> {
+pub(super) fn ask_admin(
+    service: &Arc<Service<Pretend>>,
+    administrator: bool,
+    request: Request,
+) -> Vec<Answer> {
     let (answers, received) = channel();
     service.answer(request, &mut Admin { answers, administrator });
     received.try_iter().collect()
 }
 
-fn from_drive(setup: &Setup, name: &str, partitions: &[u32]) -> Request {
+pub(super) fn from_drive(setup: &Setup, name: &str, partitions: &[u32]) -> Request {
     let machine = NewMachine {
         drive: Some(DriveSource { drive: 1, partitions: partitions.to_vec() }),
         ..new_machine(setup, name)
@@ -44,7 +48,7 @@ fn from_drive(setup: &Setup, name: &str, partitions: &[u32]) -> Request {
     Request::Create { machine }
 }
 
-fn refused(answers: &[Answer]) -> String {
+pub(super) fn refused(answers: &[Answer]) -> String {
     match answers {
         [Answer::Refused { reason }] => reason.clone(),
         other => panic!("not refused: {other:?}"),

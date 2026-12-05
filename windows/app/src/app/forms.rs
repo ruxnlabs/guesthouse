@@ -76,6 +76,8 @@ pub struct Form {
     /// The drive the chosen partitions are on, and the partitions, by Windows' numbers.
     pub drive: Option<u32>,
     pub partitions: Vec<u32>,
+    /// Whether the system on each drive's partitions can be set up, as the service checked it.
+    pub drive_checks: super::drive_setup::DriveChecks,
 }
 
 impl Default for Form {
@@ -101,6 +103,7 @@ impl Default for Form {
             drives: None,
             drive: None,
             partitions: Vec::new(),
+            drive_checks: Default::default(),
         }
     }
 }

@@ -1,0 +1,14 @@
+# Guesthouse: GPU-PV's guest half on when this system runs as a Hyper-V guest, off on the bare
+# machine (guest-mode.sh). Put in by drive-setup.sh; drive-remove.sh takes it out.
+[Unit]
+Description=Guesthouse guest mode (GPU-PV only under Hyper-V)
+After=local-fs.target systemd-udevd.service systemd-modules-load.service
+Before=display-manager.service gdm.service sddm.service plasmalogin.service lightdm.service greetd.service systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh /usr/local/lib/guesthouse/guest-mode.sh
+
+[Install]
+WantedBy=multi-user.target

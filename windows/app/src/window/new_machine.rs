@@ -388,6 +388,7 @@ fn drive_rows(form: &Form, busy: bool, context: &ViewContext<Main>) -> Vec<View>
                 .margin(Thickness::new(0.0, 10.0, 0.0, 0.0))
                 .into(),
         );
+        rows.extend(super::drive_support::drive_line(&form.drive_checks, drive));
         if drive.windows {
             rows.push(
                 caption("Windows runs from this drive, so none of its partitions can be chosen.").into(),
