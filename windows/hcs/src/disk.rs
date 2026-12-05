@@ -462,6 +462,11 @@ pub fn volumes_on(device_type: u32, number: u32) -> Result<Vec<Volume>> {
 
 /// The type and number of the device a volume is on, given its GUID path.
 fn device_of(root: &str) -> Option<(u32, u32)> {
+    place_of(root).map(|number| (number.DeviceType, number.DeviceNumber))
+}
+
+/// The device and partition a volume is on, given its GUID path.
+fn place_of(root: &str) -> Option<STORAGE_DEVICE_NUMBER> {
     // A volume opens as a device without its last backslash.
     let device = open_device(root.trim_end_matches('\\'))?;
     let mut number = STORAGE_DEVICE_NUMBER { DeviceType: 0, DeviceNumber: 0, PartitionNumber: 0 };
@@ -479,7 +484,36 @@ fn device_of(root: &str) -> Option<(u32, u32)> {
             null_mut(),
         )
     };
-    (asked != 0).then_some((number.DeviceType, number.DeviceNumber))
+    (asked != 0).then_some(number)
+}
+
+/// Where Windows has mounted partition `partition` of disk `disk`: its drive letters and folders.
+/// Empty for a partition Windows hasn't mounted anywhere, or has no volume for.
+pub fn partition_mount_points(disk: u32, partition: u32) -> Vec<PathBuf> {
+    let mut name = [0u16; VOLUME_NAME_UNITS];
+    // SAFETY: the buffer is as long as the count given.
+    let search = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
+    if search == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    loop {
+        let here = place_of(&from_wide(&name)).is_some_and(|number| {
+            number.DeviceType == FILE_DEVICE_DISK
+                && number.DeviceNumber == disk
+                && number.PartitionNumber == partition
+        });
+        if here {
+            found.extend(mount_points(&name));
+        }
+        // SAFETY: as above, with the search handle still open.
+        if unsafe { FindNextVolumeW(search, name.as_mut_ptr(), name.len() as u32) } == 0 {
+            break;
+        }
+    }
+    // SAFETY: the search handle is ours and isn't used after this.
+    unsafe { FindVolumeClose(search) };
+    found
 }
 
 /// Whether the host's disk of this number is a file attached as a disk, such as a VHDX. A disk is

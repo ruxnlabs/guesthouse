@@ -36,6 +36,9 @@ features = [
     # BCryptGenRandom, for each boot's pipe names.
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    # LoginIScsiTargetW and the rest: Windows' own initiator, logged in to Guesthouse's target on this
+    # host, so a disk made from a drive's partitions can be passed through to a guest.
+    "Win32_Storage_IscsiDisc",
     "Win32_Storage_Vhd",
     "Win32_System_Com",
     "Win32_System_Console",

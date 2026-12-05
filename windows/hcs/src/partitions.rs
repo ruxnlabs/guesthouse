@@ -1,0 +1,266 @@
+//! A host drive's partitions, for a guest to start the system installed on some of them: the
+//! drive's GPT as Windows reads it, and each chosen partition opened through its own volume and
+//! locked for as long as it's held, so nothing else on the host can use it meanwhile. Only these
+//! handles are ever written through, so the drive's other partitions can't be touched from here.
+
+use crate::error::{Error, Result};
+use crate::text::{from_wide, wide};
+use std::fs::File;
+use std::os::windows::fs::FileExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::{
+    DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
+    IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_STORAGE_QUERY_PROPERTY,
+    PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT, PropertyStandardQuery,
+    STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_PROPERTY_QUERY, StorageAccessAlignmentProperty,
+};
+use windows_sys::core::GUID;
+
+/// Room for every partition a GPT can hold.
+const MOST_PARTITIONS: usize = 128;
+
+/// A drive, as a guest's disk made from its partitions needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Drive {
+    pub number: u32,
+    pub block_size: u32,
+    pub physical_block_size: u32,
+    pub size: u64,
+    pub partitions: Vec<DrivePartition>,
+}
+
+/// One of a GPT drive's partitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrivePartition {
+    /// Windows' number for it, as in `\Device\Harddisk1\Partition2`, which counts from 1.
+    pub number: u32,
+    pub offset: u64,
+    pub length: u64,
+    /// Its type and its own GUID as a GPT stores them.
+    pub type_guid: [u8; 16],
+    pub guid: [u8; 16],
+    pub attributes: u64,
+    pub name: String,
+}
+
+/// A GUID's bytes in the order a GPT stores them.
+pub fn guid_bytes(guid: &GUID) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    bytes[0..4].copy_from_slice(&guid.data1.to_le_bytes());
+    bytes[4..6].copy_from_slice(&guid.data2.to_le_bytes());
+    bytes[6..8].copy_from_slice(&guid.data3.to_le_bytes());
+    bytes[8..16].copy_from_slice(&guid.data4);
+    bytes
+}
+
+/// A handle closed when dropped.
+struct Owned(HANDLE);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: the handle is ours and isn't used after this.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+fn open(path: &str, access: u32, flags: u32) -> Result<HANDLE> {
+    let text = wide(path);
+    // SAFETY: the path ends in a zero; the handle is closed by whoever takes it.
+    let handle = unsafe {
+        CreateFileW(
+            text.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            flags,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(Error::last(format!("Opening {path}")));
+    }
+    Ok(handle)
+}
+
+/// Asks `handle` with no input, into `output`. Returns how much it wrote.
+///
+/// # Safety
+/// `output` is the type the control code `code` writes, or room for it.
+unsafe fn ask<T>(handle: HANDLE, code: u32, output: &mut T, doing: &str) -> Result<u32> {
+    let mut written = 0;
+    // SAFETY: the caller says `output` is what `code` writes; its size is given.
+    let asked = unsafe {
+        DeviceIoControl(
+            handle,
+            code,
+            null(),
+            0,
+            (output as *mut T).cast(),
+            size_of::<T>() as u32,
+            &mut written,
+            null_mut(),
+        )
+    };
+    if asked == 0 {
+        return Err(Error::last(doing));
+    }
+    Ok(written)
+}
+
+/// The drive numbered `number`, as in `\\.\PhysicalDrive1`, and its partitions. Only GPT drives.
+pub fn drive(number: u32) -> Result<Drive> {
+    let path = format!(r"\\.\PhysicalDrive{number}");
+    let handle = Owned(open(&path, GENERIC_READ, 0)?);
+    // SAFETY: an all-zero geometry is valid, and the call fills it.
+    let mut geometry: DISK_GEOMETRY_EX = unsafe { std::mem::zeroed() };
+    // SAFETY: IOCTL_DISK_GET_DRIVE_GEOMETRY_EX writes a DISK_GEOMETRY_EX.
+    unsafe {
+        ask(handle.0, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &mut geometry, &format!("Reading {path}'s size"))
+    }?;
+    let block_size = geometry.Geometry.BytesPerSector;
+    let physical_block_size = physical_sector(handle.0).unwrap_or(block_size);
+
+    #[repr(C)]
+    struct Layout {
+        head: DRIVE_LAYOUT_INFORMATION_EX,
+        more: [PARTITION_INFORMATION_EX; MOST_PARTITIONS - 1],
+    }
+    // SAFETY: an all-zero layout is valid, and the call fills what it needs of it.
+    let mut layout: Layout = unsafe { std::mem::zeroed() };
+    // SAFETY: IOCTL_DISK_GET_DRIVE_LAYOUT_EX writes a DRIVE_LAYOUT_INFORMATION_EX whose entries run
+    // on past its own one, into `more`.
+    unsafe {
+        ask(handle.0, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &mut layout, &format!("Reading {path}'s partitions"))
+    }?;
+    if layout.head.PartitionStyle != PARTITION_STYLE_GPT as u32 {
+        return Err(Error::new(format!("{path} isn't a GPT drive"), -1, None));
+    }
+    let count = (layout.head.PartitionCount as usize).min(MOST_PARTITIONS);
+    let entries = std::iter::once(&layout.head.PartitionEntry[0]).chain(layout.more.iter()).take(count);
+    let partitions = entries
+        .filter(|entry| entry.PartitionNumber != 0 && entry.PartitionLength > 0)
+        .map(|entry| {
+            // SAFETY: the drive is GPT, so each entry's GPT half is the one Windows filled.
+            let gpt = unsafe { entry.Anonymous.Gpt };
+            DrivePartition {
+                number: entry.PartitionNumber,
+                offset: entry.StartingOffset as u64,
+                length: entry.PartitionLength as u64,
+                type_guid: guid_bytes(&gpt.PartitionType),
+                guid: guid_bytes(&gpt.PartitionId),
+                attributes: gpt.Attributes,
+                name: from_wide(&gpt.Name),
+            }
+        })
+        .collect();
+    Ok(Drive { number, block_size, physical_block_size, size: geometry.DiskSize as u64, partitions })
+}
+
+fn physical_sector(handle: HANDLE) -> Option<u32> {
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageAccessAlignmentProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    // SAFETY: an all-zero descriptor is valid.
+    let mut descriptor: STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR = unsafe { std::mem::zeroed() };
+    let mut written = 0;
+    // SAFETY: the input is a STORAGE_PROPERTY_QUERY and the output the descriptor it asks for.
+    let asked = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            (&raw mut descriptor).cast(),
+            size_of::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>() as u32,
+            &mut written,
+            null_mut(),
+        )
+    };
+    (asked != 0 && descriptor.BytesPerPhysicalSector != 0).then_some(descriptor.BytesPerPhysicalSector)
+}
+
+/// A partition opened to be read and written past the system's cache, and locked: no one else on
+/// the host can open it to write, nor mount it, until this is dropped.
+pub struct Locked {
+    file: File,
+    pub length: u64,
+}
+
+impl Locked {
+    /// Opens and locks partition `partition` of drive `drive`. Fails if anything on the host has it
+    /// open, as it does a mounted volume in use.
+    pub fn open(drive: u32, partition: &DrivePartition) -> Result<Locked> {
+        let path = format!(r"\\?\GLOBALROOT\Device\Harddisk{drive}\Partition{}", partition.number);
+        let handle =
+            open(&path, GENERIC_READ | GENERIC_WRITE, FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH)?;
+        // SAFETY: the handle was just opened, is valid, and is owned by the file from here on.
+        let file = unsafe { File::from_raw_handle(handle as _) };
+        let control = |code: u32, doing: String| -> Result<()> {
+            let mut written = 0;
+            // SAFETY: both codes take and give nothing.
+            let asked = unsafe {
+                DeviceIoControl(
+                    file.as_raw_handle() as HANDLE,
+                    code,
+                    null(),
+                    0,
+                    null_mut(),
+                    0,
+                    &mut written,
+                    null_mut(),
+                )
+            };
+            if asked == 0 { Err(Error::last(doing)) } else { Ok(()) }
+        };
+        control(
+            FSCTL_LOCK_VOLUME,
+            format!("Locking partition {} of drive {drive}, which may be in use", partition.number),
+        )?;
+        // A file system Windows had mounted on it, idle, goes; the lock keeps it from coming back.
+        control(
+            FSCTL_DISMOUNT_VOLUME,
+            format!("Dismounting partition {} of drive {drive}", partition.number),
+        )?;
+        Ok(Locked { file, length: partition.length })
+    }
+
+    /// Fills `buffer` from `offset` bytes into the partition. Both are whole sectors, and the
+    /// buffer is aligned to one.
+    pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+        let mut done = 0;
+        while done < buffer.len() {
+            let got = self.file.seek_read(&mut buffer[done..], offset + done as u64)?;
+            if got == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            done += got;
+        }
+        Ok(())
+    }
+
+    pub fn write_at(&self, offset: u64, buffer: &[u8]) -> std::io::Result<()> {
+        let mut done = 0;
+        while done < buffer.len() {
+            let wrote = self.file.seek_write(&buffer[done..], offset + done as u64)?;
+            if wrote == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            done += wrote;
+        }
+        Ok(())
+    }
+
+    pub fn flush(&self) -> std::io::Result<()> {
+        self.file.sync_all()
+    }
+}

@@ -313,6 +313,8 @@ pub struct Attachment {
 pub enum AttachmentType {
     VirtualDisk,
     Iso,
+    /// One of the host's own disks, as `\\.\PhysicalDrive3`, offline in the host while it's attached.
+    PassThru,
 }
 
 /// The machine's own display, which shows it from the moment it starts, whatever runs in it.

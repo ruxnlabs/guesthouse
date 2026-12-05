@@ -2,8 +2,10 @@
 
 use crate::error::{Error, Result, check};
 use crate::text::guid_text;
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows_sys::Win32::System::Com::CoCreateGuid;
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
@@ -52,6 +54,22 @@ pub fn catch_ctrl_c() -> Result<&'static AtomicBool> {
         return Err(Error::last("Catching Ctrl+C"));
     }
     Ok(&STOP)
+}
+
+/// Fills `buffer` from the system's random number generator.
+pub fn random_bytes(buffer: &mut [u8]) {
+    for chunk in buffer.chunks_mut(u32::MAX as usize) {
+        // SAFETY: the buffer is as long as the count given; with the system's preferred generator no
+        // algorithm handle is needed. It doesn't fail with these arguments.
+        unsafe {
+            BCryptGenRandom(
+                null_mut(),
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+    }
 }
 
 pub fn new_guid() -> Result<GUID> {

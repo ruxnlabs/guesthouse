@@ -19,6 +19,8 @@
 //! - `worker`: the account a machine's worker process runs as. It builds everywhere.
 //! - `neighbours`: which network card answers at an address. How a card is written builds everywhere.
 //! - `host`: whether this process is elevated, which HCS needs, and Ctrl+C.
+//! - `partitions`: a host drive's GPT, and its partitions opened and locked for a guest's disk.
+//! - `iscsi`: Windows' own iSCSI initiator, which makes Guesthouse's target's disk one Windows has.
 //! - `dns_sd`: announcing a service through Windows' own mDNS responder. What to do after each of
 //!   its answers builds everywhere.
 //!
@@ -49,7 +51,11 @@ pub mod guest_volume;
 #[cfg(windows)]
 pub mod host;
 #[cfg(windows)]
+pub mod iscsi;
+#[cfg(windows)]
 pub mod network;
+#[cfg(windows)]
+pub mod partitions;
 #[cfg(windows)]
 pub mod serial;
 #[cfg(windows)]
