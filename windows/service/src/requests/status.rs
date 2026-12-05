@@ -41,6 +41,7 @@ impl<W: Work> Service<W> {
                         guesthouse_host_windows::machine::Desktop::Plasma => {
                             guesthouse_control::Desktop::Plasma
                         }
+                        guesthouse_host_windows::machine::Desktop::Sway => guesthouse_control::Desktop::Sway,
                     }),
                     state: entry.state,
                     set_up: record.installed,

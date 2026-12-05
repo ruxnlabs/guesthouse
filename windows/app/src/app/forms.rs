@@ -26,8 +26,12 @@ pub const EDITIONS: [&str; 6] = [
 ];
 
 /// The desktops the form offers a Linux guest, as the form names them. The first is a server.
-pub const DESKTOPS: [(&str, Option<Desktop>); 3] =
-    [("None, a server", None), ("GNOME", Some(Desktop::Gnome)), ("KDE Plasma", Some(Desktop::Plasma))];
+pub const DESKTOPS: [(&str, Option<Desktop>); 4] = [
+    ("None, a server", None),
+    ("GNOME", Some(Desktop::Gnome)),
+    ("KDE Plasma", Some(Desktop::Plasma)),
+    ("Sway", Some(Desktop::Sway)),
+];
 
 /// The share a folder field and its read-only box say, once the field holds a path.
 pub(super) fn share_of(folder: &str, read_only: bool) -> Option<Share> {
@@ -121,6 +125,7 @@ impl Form {
             shares: share_of(&self.share_folder, self.share_read_only).into_iter().collect(),
             desktop: DESKTOPS.get(self.desktop).and_then(|(_, desktop)| *desktop),
             drive: None,
+            distro: None,
         })
     }
 
@@ -147,6 +152,7 @@ impl Form {
             shares: Vec::new(),
             desktop: None,
             drive: Some(DriveSource { drive, partitions: self.partitions.clone() }),
+            distro: None,
         })
     }
 

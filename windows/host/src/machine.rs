@@ -37,6 +37,7 @@ pub enum Guest {
 pub enum Desktop {
     Gnome,
     Plasma,
+    Sway,
 }
 
 impl Desktop {
@@ -45,6 +46,7 @@ impl Desktop {
         match self {
             Desktop::Gnome => "gnome",
             Desktop::Plasma => "plasma",
+            Desktop::Sway => "sway",
         }
     }
 }

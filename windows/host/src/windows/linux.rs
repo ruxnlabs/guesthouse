@@ -217,6 +217,7 @@ fn desktop_files(
     let name = match desktop {
         Desktop::Gnome => "GNOME",
         Desktop::Plasma => "KDE Plasma",
+        Desktop::Sway => "Sway",
     };
     sink.note(format!(
         "It will have {name} on {distro_name} {release}, from {distro_name}'s own packages as it installs."

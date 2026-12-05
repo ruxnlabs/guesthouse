@@ -171,7 +171,9 @@ pub struct MachineSettings {
 pub struct NewMachine {
     /// Letters, digits, - and _. It names the machine's folder and its VM.
     pub name: String,
-    /// A Windows ISO, or its install.wim or install.esd, or an Ubuntu Server ISO.
+    /// A Windows ISO, or its install.wim or install.esd, or an Ubuntu or Fedora installer ISO. Empty
+    /// with `distro` set: the service fetches that distribution's own image.
+    #[serde(default)]
     pub image: PathBuf,
     pub memory_mb: u64,
     pub processors: u32,
@@ -204,6 +206,34 @@ pub struct NewMachine {
     /// system installed on them boots as the guest. Only an administrator may make one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive: Option<DriveSource>,
+    /// A Linux the service fetches and checks itself, in place of an image of the user's. An older
+    /// app sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distro: Option<Distro>,
+}
+
+/// A Linux distribution the service fetches, checks against the distribution's signed checksums,
+/// and installs with no questions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Distro {
+    Ubuntu,
+    Fedora,
+    Debian,
+    Arch,
+}
+
+impl Distro {
+    pub const ALL: [Distro; 4] = [Distro::Ubuntu, Distro::Fedora, Distro::Debian, Distro::Arch];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Distro::Ubuntu => "Ubuntu",
+            Distro::Fedora => "Fedora",
+            Distro::Debian => "Debian",
+            Distro::Arch => "Arch Linux",
+        }
+    }
 }
 
 /// Some of the partitions of one of this PC's drives, by Windows' numbers for them, which a Linux
@@ -604,6 +634,8 @@ pub enum System {
 pub enum Desktop {
     Gnome,
     Plasma,
+    /// Sway, the wlroots compositor.
+    Sway,
 }
 
 /// A card that can be shared with a guest.

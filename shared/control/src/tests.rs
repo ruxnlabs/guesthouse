@@ -23,6 +23,7 @@ fn requests_are_tagged_by_what_they_ask() {
         shares: Vec::new(),
         desktop: Some(Desktop::Plasma),
         drive: None,
+        distro: None,
     };
     let value = serde_json::to_value(Request::Create { machine: new }).unwrap();
     assert_eq!(value["machine"]["card"], json!({"card": "named", "name": "NVIDIA GeForce RTX 5090"}));
@@ -32,6 +33,13 @@ fn requests_are_tagged_by_what_they_ask() {
         "processors": 4, "size_gb": 128, "card": {"card": "default"}}))
     .unwrap();
     assert_eq!(older.desktop, None);
+    assert_eq!(older.distro, None);
+    // A fetched distribution: no image, the distribution named.
+    let fetched: NewMachine = serde_json::from_value(json!({"name": "a", "memory_mb": 8192, "processors": 4,
+        "size_gb": 64, "card": {"card": "default"}, "distro": "arch", "desktop": "sway"}))
+    .unwrap();
+    assert_eq!((fetched.distro, fetched.desktop), (Some(Distro::Arch), Some(Desktop::Sway)));
+    assert!(fetched.image.as_os_str().is_empty());
     let older: Request = serde_json::from_value(json!({"ask": "change", "name": "win", "settings": {
         "memory_mb": 16384, "processors": 8, "card": {"card": "none"}, "nvapi_wrapper": true
     }}))

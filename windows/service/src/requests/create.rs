@@ -226,6 +226,7 @@ impl<W: Work> Service<W> {
             desktop: machine.desktop.map(|desktop| match desktop {
                 guesthouse_control::Desktop::Gnome => guesthouse_host_windows::machine::Desktop::Gnome,
                 guesthouse_control::Desktop::Plasma => guesthouse_host_windows::machine::Desktop::Plasma,
+                guesthouse_control::Desktop::Sway => guesthouse_host_windows::machine::Desktop::Sway,
             }),
             ..PrepareSettings::new(disk.clone(), machine.image.clone())
         };

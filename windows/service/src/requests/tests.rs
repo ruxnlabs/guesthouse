@@ -428,6 +428,7 @@ fn new_machine(setup: &Setup, name: &str) -> NewMachine {
         shares: Vec::new(),
         desktop: None,
         drive: None,
+        distro: None,
     }
 }
 

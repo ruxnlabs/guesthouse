@@ -29,8 +29,10 @@ distro=$(. "$target/etc/os-release" && echo "$ID")
 case $distro/$desktop in
 ubuntu/gnome) packages="gdm3 ubuntu-desktop-minimal" session=ubuntu ;;
 ubuntu/plasma) packages="gdm3 kde-plasma-desktop" session=plasma ;;
+ubuntu/sway) packages="gdm3 sway swaybg swayidle foot wmenu" session=sway ;;
 fedora/gnome) packages="gdm @gnome-desktop" session=gnome ;;
 fedora/plasma) packages="gdm @kde-desktop" session=plasma ;;
+fedora/sway) packages="gdm sway swaybg foot wmenu" session=sway ;;
 *)
     say "no desktop '$desktop' for $distro"
     exit 1
@@ -88,6 +90,13 @@ SUBSYSTEM=="drm", KERNEL=="card*", DRIVERS=="hyperv_drm", TAG+="mutter-device-ig
 EOF
 mkdir -p "$target/etc/environment.d"
 echo KWIN_DRM_DEVICES=/dev/dri/ghkms > "$target/etc/environment.d/90-ghkms.conf"
+# Sway (wlroots) takes its display from WLR_DRM_DEVICES. gdm starts it with pam_env, which reads
+# /etc/environment and not environment.d (guess), so it goes in both.
+if [ "$desktop" = sway ]; then
+    echo WLR_DRM_DEVICES=/dev/dri/ghkms >> "$target/etc/environment.d/90-ghkms.conf"
+    grep -q '^WLR_DRM_DEVICES=' "$target/etc/environment" 2> /dev/null ||
+        echo WLR_DRM_DEVICES=/dev/dri/ghkms >> "$target/etc/environment"
+fi
 mkdir -p "$target/etc/guesthouse"
 echo "$desktop" > "$target/etc/guesthouse/desktop"
 
