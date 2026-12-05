@@ -1,6 +1,6 @@
 //! Boots a machine from some of a host drive's partitions (`partition_disk`), with no card and no
 //! network, and prints what the guest writes on COM1 until it stops, its time is up or `stop` is
-//! set: once to ask it to shut down, again to stop it at once. For trying a drive's system as a
+//! set: once to be told to shut it down from inside, again to stop it at once. For trying a drive's system as a
 //! guest before the app has it; the machine's firmware settings are kept in `state_folder`.
 
 use super::need_elevation;
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 const POLL: Duration = Duration::from_secs(1);
 /// How long the serial port may take to appear once the machine starts.
 const SERIAL_WAIT: Duration = Duration::from_secs(30);
-/// How long a guest asked to shut down has before it's stopped.
+/// How long after the warning a guest is stopped once its time is up.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(120);
 /// The longest line kept from the guest before it's printed anyway.
 const LONGEST_LINE: usize = 4096;
@@ -166,13 +166,12 @@ fn wait(
                 return running.terminate().map_err(|error| error.to_string());
             }
             asked = Some(Instant::now());
-            sink.note("Asking the guest to shut down. Asking again stops it at once.");
-            let name = running.id().to_owned();
-            thread::spawn(move || {
-                if let Some(machine) = ComputeSystem::open(&name) {
-                    let _ = machine.shut_down();
-                }
-            });
+            // A system of the user's own has no agent of Guesthouse's to ask, and the machine offers
+            // no shutdown integration service (HCS answers ERROR_NOT_FOUND), so only the guest can
+            // shut itself down cleanly.
+            sink.note(
+                "Shut the guest down from inside it (its menu, or poweroff): from here it can only be stopped                  at once, as pulling its plug would. Asking again does that.",
+            );
         }
         match running.properties() {
             Ok(properties) if properties.stopped() => {
