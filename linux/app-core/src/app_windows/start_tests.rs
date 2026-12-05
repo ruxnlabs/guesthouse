@@ -1,3 +1,4 @@
+use super::source::SOURCE_PARTS;
 use super::stand_in::FakeHelper;
 use super::*;
 use crate::agent::make_token;
@@ -42,11 +43,13 @@ fn rig(scratch: &Scratch, answers: &[&str], on: bool) -> (Arc<Context>, Machine,
     context.app_windows = quick();
     for (name, text) in [
         ("app-windows.ps1", "the helper"),
-        ("app-windows.cs", "the source"),
         ("app-windows-start.ps1", "start it"),
         ("helper-stop.ps1", "stop it"),
     ] {
         scratch.write(&format!("program/guest/{name}"), text);
+    }
+    for name in SOURCE_PARTS {
+        scratch.write(&format!("program/guest/{name}"), format!("part {name}\n"));
     }
     let agent = Arc::new(ScriptedAgent::answering(answers));
     context.agent = agent.clone();
@@ -115,10 +118,11 @@ fn a_helper_that_is_not_running_is_started_with_its_script_its_source_and_its_st
     assert!(link.wait_ready().is_err(), "the pretend start left nothing listening");
     let requests = agent.requests.lock().unwrap().clone();
     let start = &requests[0].2;
+    let source: String = SOURCE_PARTS.iter().map(|name| format!("part {name}\n")).collect();
     let expected = format!(
         "$helperName = 'app-windows'\nstop it\n$helper = '{}'\n$source = '{}'\nstart it",
         base64_encode(b"the helper"),
-        base64_encode(b"the source")
+        base64_encode(source.as_bytes())
     );
     assert_eq!(start, &expected);
     let monitor = context.run_folder(None).join(crate::monitor::MAIN_SOCKET);

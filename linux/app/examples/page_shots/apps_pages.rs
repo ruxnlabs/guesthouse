@@ -60,7 +60,8 @@ pub fn prepare(context: &mut Context, folder: &Path) {
     context.agent = Arc::new(Nobody);
     let guest = PathBuf::from(env::var("GUESTHOUSE_PROGRAM").expect("the script sets it")).join("guest");
     fs::create_dir_all(&guest).unwrap();
-    for name in ["app-windows.ps1", "app-windows.cs", "app-windows-start.ps1", "helper-stop.ps1"] {
+    let sources = guesthouse_app_core::app_windows::source::SOURCE_PARTS;
+    for name in ["app-windows.ps1", "app-windows-start.ps1", "helper-stop.ps1"].into_iter().chain(sources) {
         fs::write(guest.join(name), "script").unwrap();
     }
     let disk = folder.join("win.qcow2");

@@ -176,15 +176,13 @@ pub(crate) fn helper_start(context: &Context, name: &str) -> Result<String> {
 }
 
 /// The same, with more files for the guest to have: each is a variable the start script finds set, and
-/// the file it holds in Base64. A file that is not in the program folder is left out.
-pub(crate) fn helper_start_with(context: &Context, name: &str, more: &[(&str, &str)]) -> Result<String> {
+/// what it holds, in Base64.
+pub(crate) fn helper_start_with(context: &Context, name: &str, more: &[(&str, &[u8])]) -> Result<String> {
     let helper = base64_encode(&fs::read(context.paths.guest_files().join(format!("{name}.ps1")))?);
     let start = guest_script(context, &format!("{name}-start.ps1"))?;
     let mut extra = String::new();
-    for (variable, file) in more {
-        if let Ok(data) = fs::read(context.paths.guest_files().join(file)) {
-            extra += &format!("${variable} = '{}'\n", base64_encode(&data));
-        }
+    for (variable, data) in more {
+        extra += &format!("${variable} = '{}'\n", base64_encode(data));
     }
     Ok(format!("{}\n$helper = '{helper}'\n{extra}{start}", helper_stop(context, name)?))
 }

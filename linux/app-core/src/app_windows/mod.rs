@@ -55,6 +55,7 @@ pub mod open_windows;
 pub mod page;
 #[cfg(test)]
 mod page_tests;
+pub mod source;
 pub mod stand_in;
 mod start;
 #[cfg(test)]

@@ -5,6 +5,7 @@
 use super::client::{Client, Update};
 use super::forward::{forward_word, running_machine_has_forward};
 use super::link::{HelperStarter, LinkConfig, Status};
+use super::source::read_source;
 use super::switch::{is_on, off_text};
 use crate::agent::{helper_start_with, read_token, stop_helper};
 use crate::context::Context;
@@ -21,9 +22,8 @@ use std::time::{Duration, Instant};
 /// The helper's file, start script and task share this name, as the other helpers' do. The task is
 /// found by the file's name, and the helper before it is ended by it.
 pub const HELPER: &str = "app-windows";
-/// The helper's C# source, which goes along with the script for the guest to compile. The start script
-/// finds it as `$source`, in Base64, as it finds the script as `$helper`.
-pub const SOURCE_FILE: &str = "app-windows.cs";
+/// The helper's C# source (`source`), which goes along with the script for the guest to compile. The
+/// start script finds it as `$source`, in Base64, as it finds the script as `$helper`.
 const SOURCE_VARIABLE: &str = "source";
 const SCRIPT_FILE: &str = "app-windows.ps1";
 const START_SCRIPT_FILE: &str = "app-windows-start.ps1";
@@ -95,8 +95,9 @@ impl AgentStarter {
                 "This program folder has no app windows helper for the guest. Update Guesthouse.".into()
             );
         }
-        let script = helper_start_with(context, HELPER, &[(SOURCE_VARIABLE, SOURCE_FILE)])
-            .map_err(|failure| failure.0)?;
+        let source = read_source(&files).ok();
+        let more: Vec<(&str, &[u8])> = source.iter().map(|text| (SOURCE_VARIABLE, text.as_bytes())).collect();
+        let script = helper_start_with(context, HELPER, &more).map_err(|failure| failure.0)?;
         let said = context.ask_guest(machine, &script, START_SECONDS, self.slot);
         if said.contains(STARTED_WORD) {
             return Ok(());

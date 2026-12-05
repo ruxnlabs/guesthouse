@@ -2,15 +2,15 @@
 
 #![cfg(target_os = "linux")]
 
+use guesthouse_app_core::app_windows::source::{SOURCE_PARTS, read_source};
 use std::fs;
 use std::path::PathBuf;
 
-const SENT_TO_THE_GUEST: [&str; 43] = [
+const SENT_TO_THE_GUEST: [&str; 42] = [
     "SetupComplete.cmd",
     "agent-service.cs",
     "agent.ps1",
     "app-windows-start.ps1",
-    "app-windows.cs",
     "app-windows.ps1",
     "api-check.ps1",
     "autounattend.xml",
@@ -55,6 +55,11 @@ fn guest_file(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../guest/windows").join(name)
 }
 
+/// The app windows helper's source as the guest compiles it: its parts, joined as the app joins them.
+fn app_windows_source() -> String {
+    read_source(&guest_file("")).unwrap()
+}
+
 /// The token is for SYSTEM and administrators alone, so every helper that reads it in the user's
 /// session has its start let that account read it first.
 #[test]
@@ -77,7 +82,7 @@ fn each_helper_that_reads_the_token_is_let_read_it() {
 
 #[test]
 fn everything_the_app_sends_is_in_the_repo() {
-    for name in SENT_TO_THE_GUEST {
+    for name in SENT_TO_THE_GUEST.into_iter().chain(SOURCE_PARTS) {
         assert!(guest_file(name).is_file(), "{name} is missing");
     }
 }
@@ -158,7 +163,7 @@ fn the_app_windows_helper_only_answers_the_host() {
     let rules: Vec<&str> = start.lines().filter(|line| line.contains("New-NetFirewallRule")).collect();
     assert_eq!(rules.len(), 1, "{rules:?}");
     assert!(rules[0].contains("-LocalPort 8769 -RemoteAddress 10.0.2.2"), "{}", rules[0]);
-    let helper = fs::read_to_string(guest_file("app-windows.cs")).unwrap();
+    let helper = app_windows_source();
     assert!(helper.contains("const string HostAddress = \"10.0.2.2\";"));
     assert!(helper.contains("if (from.ToString() != HostAddress) return;"));
     assert!(!helper.contains("IsLoopback"), "a program in the guest is not let in");
@@ -186,7 +191,7 @@ fn a_stopped_helper_leaves_no_powershell_and_one_that_cannot_listen_leaves() {
         assert!(text.contains("try { $listener.Start() } catch { exit 1 }"), "{helper}");
         assert!(text.contains("try { $client = $listener.AcceptTcpClient() } catch { exit 1 }"), "{helper}");
     }
-    let windows = fs::read_to_string(guest_file("app-windows.cs")).unwrap();
+    let windows = app_windows_source();
     assert!(windows.contains("try { listener.Start(); } catch { Environment.Exit(1); }"));
     assert!(
         windows
@@ -354,7 +359,7 @@ fn no_task_in_the_user_s_session_opens_a_window() {
 /// popup of its program, and the focus for a window a dialog has disabled goes to the dialog.
 #[test]
 fn the_app_windows_helper_shows_popups_and_dialogs_of_a_window_that_fills_the_screen() {
-    let helper = fs::read_to_string(guest_file("app-windows.cs")).unwrap();
+    let helper = app_windows_source();
     assert!(helper.contains("if (c.Popup || c.Owner != IntPtr.Zero) { if (PlaceOnSite(c)) return; }"));
     assert!(
         helper.contains("c.SiteDX = vx + under.X - under.Frame.L; c.SiteDY = vy + under.Y - under.Frame.T;"),
@@ -394,7 +399,7 @@ fn the_app_windows_helper_shows_popups_and_dialogs_of_a_window_that_fills_the_sc
 
 #[test]
 fn the_app_windows_helper_holds_while_windows_shows_on_another_monitor() {
-    let helper = fs::read_to_string(guest_file("app-windows.cs")).unwrap();
+    let helper = app_windows_source();
     assert!(
         helper.contains("if (ScreenAway()) { ArmWork(HeartbeatMs); return; }"),
         "nothing is placed or sent while the driver's monitor is away"
@@ -416,7 +421,7 @@ fn the_app_windows_helper_holds_while_windows_shows_on_another_monitor() {
 
 #[test]
 fn the_app_windows_helper_counts_windows_steps_from_the_smallest() {
-    let helper = fs::read_to_string(guest_file("app-windows.cs")).unwrap();
+    let helper = app_windows_source();
     assert!(helper.contains("recommendedIndex = -g.Min;"), "the step Windows was last set to is no base");
     assert!(!helper.contains("current - g.Cur"));
     assert!(
@@ -431,7 +436,7 @@ fn the_app_windows_helper_counts_windows_steps_from_the_smallest() {
 
 #[test]
 fn no_app_window_is_left_covering_or_overflowing() {
-    let helper = fs::read_to_string(guest_file("app-windows.cs")).unwrap();
+    let helper = app_windows_source();
     assert!(
         helper.contains("foreach (Cell c in over) if (TrySpot(c)) c.ThumbDirty = true;"),
         "overflow takes a free spot"

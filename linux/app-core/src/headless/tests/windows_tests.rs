@@ -105,7 +105,8 @@ pub(super) fn rig_with(
     let mut context = scratch_context(scratch);
     let agent = Arc::new(ScriptedAgent::answering(answers));
     context.agent = agent.clone();
-    for name in ["app-windows.ps1", "app-windows.cs", "app-windows-start.ps1", "helper-stop.ps1"] {
+    let sources = crate::app_windows::source::SOURCE_PARTS;
+    for name in ["app-windows.ps1", "app-windows-start.ps1", "helper-stop.ps1"].into_iter().chain(sources) {
         scratch.write(&format!("program/guest/{name}"), "script");
     }
     let machine = make(&context, "work", "Office PC", kind);

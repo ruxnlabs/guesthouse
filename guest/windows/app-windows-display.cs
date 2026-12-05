@@ -1,0 +1,417 @@
+// The monitor the windows are on, and Windows' scale and the screen they need.
+// One part of app-windows: the parts are joined in the order the host names, into the one file the
+// guest compiles. See app-windows-native.cs for what the helper is.
+namespace Guesthouse {
+
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public partial class AppWindows
+{
+    // ================================================================ The monitor the windows are on
+    // A size the display driver does not list yet makes it take its monitor away and bring it back with the new list. For that
+    // moment (about a quarter of a second, measured) Windows shows on another monitor, QEMU's own display, at its mode and its
+    // scale, then comes back at the old size and then at the new one. Taken as real, that moment re-placed and re-measured every
+    // window at another size and scale, and the host closed and opened its windows. So while Windows shows on a monitor that is
+    // not the one the windows are laid out on, the helper holds: no layout goes out, nothing is placed, parked or un-maximized,
+    // and no scale is set. When the monitor comes back, every window is placed again on it. One that does not come back within
+    // AwayMostMs was really replaced, and the windows go to the new one.
+    const long AwayMostMs = 3000;
+    string screenMonitor;                       // the monitor the windows are laid out on, as DisplayConfig names its path
+    long awaySince = -1;                        // since when Windows shows on another; -1 while it shows on that one
+    string takenShape;                          // a disagreeing screen taken as it is after AwayMostMs (ScreenAway)
+
+    // The active path's adapter and target, which name the monitor for as long as Windows has it.
+    static string MonitorKey(DcPath path) { return path.T.Adapter.High + ":" + path.T.Adapter.Low + ":" + path.T.Id; }
+
+    // Whether Windows shows on another monitor than the windows' own right now. Looks at Windows each time it is asked.
+    bool ScreenAway()
+    {
+        DcPath path;
+        int sourceW, sourceH;
+        if (!FirstPath(out path, out sourceW, out sourceH))
+        {
+            if (awaySince < 0) { awaySince = Now(); NoteSizes(); }     // no monitor at all: the same moment, as far as the windows go
+            return Now() - awaySince < AwayMostMs;
+        }
+        string key = MonitorKey(path);
+        if (screenMonitor == null) screenMonitor = key;
+        long now = Now();
+        // Back on its own monitor, Windows has the mode a moment before the screen's metrics say it (inferred from a layout at the
+        // other monitor's 1920x1080 that went out with the path ours again): until both agree, it is still away. The moment can be
+        // so short that this is the first look that sees it.
+        int screenW = GetSystemMetrics(SM_CXSCREEN), screenH = GetSystemMetrics(SM_CYSCREEN);   // the main monitor's
+        bool settled = sourceW <= 0 || sourceH <= 0 || (sourceW == screenW && sourceH == screenH);
+        // The work area follows last: it was still the other monitor's 1920x1020 with the screen back at 6216x1300, and every window
+        // packed into it hid the others (inferred from host windows closed at each change of mode). The taskbar takes one edge, so
+        // a work area that is the screen's in neither direction is not this screen's yet.
+        RECT wa;
+        if (!SystemParametersInfo(SPI_GETWORKAREA, 0, out wa, 0)) wa = new RECT();
+        if (settled && wa.R > wa.L && wa.R - wa.L != screenW && wa.B - wa.T != screenH) settled = false;
+        // A screen that never agrees by these rules (bars on two edges, say) is taken as it is once it has stood AwayMostMs, and not
+        // held again while it stays so.
+        string shape = sourceW + "x" + sourceH + " " + screenW + "x" + screenH + " " + wa.L + "," + wa.T + "," + wa.R + "," + wa.B;
+        if (!settled && key == screenMonitor && shape == takenShape) settled = true;
+        if (key == screenMonitor && settled)
+        {
+            if (awaySince >= 0) { awaySince = -1; Back(); }
+            return false;
+        }
+        if (awaySince < 0) { awaySince = now; NoteSizes(); }
+        // The other monitor keeps a scale of its own, and every window was made to follow it there and back (measured: 125 % on
+        // QEMU's display, Paint smaller and a dialog larger after each change of mode). Given the windows' scale, which Windows
+        // keeps for that monitor too, the next moment there changes no window. DisplayConfig cannot set a monitor that is not shown.
+        if (key != screenMonitor && wantedPercent > 0 && PercentNow() != wantedPercent)
+        {
+            SetScale(wantedPercent);
+        }
+        if (now - awaySince < AwayMostMs) return true;
+        if (key == screenMonitor) takenShape = shape;
+        screenMonitor = key;                    // it stayed: this is the windows' monitor now
+        awaySince = -1;
+        Back();
+        return false;
+    }
+
+    // Windows fits every window into the other monitor for that moment and puts them back about, not exactly: Word came back 1 px
+    // taller than the work area and became an overflow cell that hid the others, until the screen grew for it (measured). So
+    // the size each window had before is noted, and given back to a window Windows left at another size. Parking does the place.
+    void NoteSizes()
+    {
+        foreach (Cell c in cells.Values)
+        {
+            c.AwayW = c.AwayH = 0;
+            if (c.Popup || !c.Active || c.Iconic || IsZoomed(c.Src)) continue;
+            c.AwayW = c.Win.R - c.Win.L; c.AwayH = c.Win.B - c.Win.T;
+        }
+    }
+
+    void PutSizesBack()
+    {
+        foreach (Cell c in cells.Values)
+        {
+            if (c.AwayW <= 0 || c.AwayH <= 0 || !IsWindow(c.Src) || IsIconic(c.Src) || IsZoomed(c.Src) || IsHungAppWindow(c.Src)) continue;
+            RECT w;
+            if (GetWindowRect(c.Src, out w) && (w.R - w.L != c.AwayW || w.B - w.T != c.AwayH))
+                SetWindowPos(c.Src, IntPtr.Zero, 0, 0, c.AwayW, c.AwayH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            c.AwayW = c.AwayH = 0;
+        }
+    }
+
+    // Windows shows on the windows' monitor again, at whatever it is now: the overlay, the scale and every cell follow it.
+    // Windows moved windows onto the other monitor meanwhile; parking puts each back under its cell.
+    void Back()
+    {
+        PutSizesBack();
+        FitToScreen();
+        KeepScale();
+        // Windows can maximize again a window that opened maximized when the monitor comes back (measured: Paint 7468x1309 at -1,-8
+        // right after one). That is not the window insisting, so it does not count towards giving up (Unzoom).
+        foreach (Cell c in cells.Values) { c.ParkTries = 0; c.ParkAfter = 0; c.UnzoomTries = 0; if (!c.Popup) ReadCaption(c); }
+        PlaceAgain();
+    }
+
+    // What the helper changed in Windows, undone as far as it can be: each window it moved that is still there and is neither minimized
+    // nor maximized goes back to where it was, and the scale goes back to the one before the host first asked for another.
+    void PutBack()
+    {
+        foreach (Cell c in cells.Values)
+        {
+            try
+            {
+                IntPtr h = c.Src;
+                if (c.HeldZoomed && IsZoomed(h) && !IsHungAppWindow(h)) { ShowWindowAsync(h, SW_RESTORE); ShowWindowAsync(h, SW_MAXIMIZE); continue; }
+                if (c.Popup || !IsWindow(h) || IsIconic(h) || IsZoomed(h) || IsHungAppWindow(h)) continue;
+                if (c.WasZoomed) { ShowWindowAsync(h, SW_MAXIMIZE); continue; }
+                if (!c.HasOrig) continue;
+                SetWindowPos(h, IntPtr.Zero, c.OrigL, c.OrigT, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            }
+            catch { }
+        }
+        try
+        {
+            wantedPercent = 0;
+            if (originalPercent > 0 && PercentNow() != originalPercent) SetScale(originalPercent);
+            PutStepsBack();
+        }
+        catch { }
+    }
+
+    void Shutdown()
+    {
+        if (shutDown) return;
+        shutDown = true;
+        work.Stop(); heartbeat.Stop(); pendingTimer.Stop();
+        foreach (IntPtr hk in hooks) UnhookWinEvent(hk);
+        hooks.Clear();
+        WTSUnRegisterSessionNotification(Handle);
+        PutBack();                              // the windows to where they were, and Windows' scale to what it was
+        ReleaseAll();                           // unregisters thumbnails and undoes the layered cure
+        Link link;
+        lock (linkGate) { link = current; current = null; }
+        if (link != null) link.Close();
+    }
+
+    static long Now() { return Clock.ElapsedMilliseconds; }
+
+    // ================================================================ Windows' scale and the screen the windows need
+    // Windows has one scale for its one monitor. The host asks for a step ("scale"), and the helper sets it live with the undocumented
+    // DisplayConfigSetDeviceInfo type -4 (what Settings uses; no rights needed), which takes the step relative to the step Windows
+    // recommends for the monitor. The recommended step changes with the resolution, so the helper works in percentages and sets the
+    // percentage again after a change of mode. Only Windows' steps can be set live: a custom percentage takes a sign-out.
+    [StructLayout(LayoutKind.Sequential)] struct LUID { public uint Low; public int High; }
+    [StructLayout(LayoutKind.Sequential)] struct DcHeader { public int Type; public int Size; public LUID Adapter; public uint Id; }
+    [StructLayout(LayoutKind.Sequential)] struct DcDpiGet { public DcHeader H; public int Min, Cur, Max; }
+    [StructLayout(LayoutKind.Sequential)] struct DcDpiSet { public DcHeader H; public int Rel; }
+    [StructLayout(LayoutKind.Sequential)] struct DcPathSource { public LUID Adapter; public uint Id, ModeIdx, Flags; }
+    [StructLayout(LayoutKind.Sequential)] struct DcPathTarget { public LUID Adapter; public uint Id, ModeIdx; public int Tech, Rot, Scaling; public uint RateN, RateD; public int Order, Avail; public uint Flags; }
+    [StructLayout(LayoutKind.Sequential)] struct DcPath { public DcPathSource S; public DcPathTarget T; public uint Flags; }
+    [StructLayout(LayoutKind.Sequential)] struct DcMode { public int Type; public uint Id; public LUID Adapter; [MarshalAs(UnmanagedType.ByValArray, SizeConst = 48)] public byte[] Data; }
+    [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
+    [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags, ref uint np, [Out] DcPath[] p, ref uint nm, [Out] DcMode[] m, IntPtr topology);
+    [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref DcDpiGet g);
+    [DllImport("user32.dll")] static extern int DisplayConfigSetDeviceInfo(ref DcDpiSet s);
+    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+    [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint x, out uint y);
+    const int DC_MODE_SOURCE = 1, QDC_ONLY_ACTIVE_PATHS = 2, DC_GET_DPI_SCALE = -3, DC_SET_DPI_SCALE = -4, WM_DPICHANGED = 0x02E0;
+    static readonly int[] DpiSteps = { 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500 };
+
+    int originalPercent;                        // the scale before the host first asked for another, put back when the helper ends
+    // Each monitor's relative step before the helper first set one (SetScale), written back when the helper ends. One that
+    // is not shown then (QEMU's display, set while it stood in) cannot be: DisplayConfig takes only a shown monitor.
+    readonly Dictionary<string, int> originalSteps = new Dictionary<string, int>();
+    bool scaleTaken;                            // wantedPercent was taken from Windows, or from the host before that
+    int wantedPercent;                          // the step the host asked for last, else the one Windows had when the helper
+                                                // started: set again after a change of mode
+    int floorW, floorH, ceilW, ceilH;           // from the host's "screen": the smallest and largest screen it wants
+    string lastDisplay = "";
+
+    // The active path of the windows' monitor when Windows shows on it, else the first active path.
+    bool FirstPath(out DcPath path)
+    {
+        int w, h;
+        return FirstPath(out path, out w, out h);
+    }
+
+    // The same, with the size of its source mode (0 when DisplayConfig does not say).
+    bool FirstPath(out DcPath path, out int sourceW, out int sourceH)
+    {
+        path = new DcPath(); sourceW = sourceH = 0;
+        uint np, nm;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out np, out nm) != 0 || np == 0) return false;
+        DcPath[] paths = new DcPath[np]; DcMode[] modes = new DcMode[nm];
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref np, paths, ref nm, modes, IntPtr.Zero) != 0 || np == 0) return false;
+        path = paths[0];
+        for (int i = 0; i < np; i++) if (MonitorKey(paths[i]) == screenMonitor) { path = paths[i]; break; }
+        uint m = path.S.ModeIdx;
+        if (m < nm && modes[m].Type == DC_MODE_SOURCE && modes[m].Data != null)
+        {
+            sourceW = BitConverter.ToInt32(modes[m].Data, 0); sourceH = BitConverter.ToInt32(modes[m].Data, 4);
+        }
+        return true;
+    }
+
+    // Windows' percentage now, from the monitor (the helper is per-monitor aware). GetDpiForSystem keeps the one of sign-in, and the
+    // overlay's own DPI follows a change only once its WM_DPICHANGED has come.
+    int PercentNow()
+    {
+        uint x, y;
+        if (GetDpiForMonitor(MonitorFromWindow(Handle, 1), 0, out x, out y) != 0) x = GetDpiForWindow(Handle);
+        return (int)Math.Round(x * 100.0 / 96.0);
+    }
+
+    // The steps Windows offers now, from the smallest; empty when DisplayConfig does not say.
+    List<int> OfferedSteps(out int recommendedIndex)
+    {
+        List<int> offered = new List<int>();
+        recommendedIndex = -1;
+        DcPath path;
+        if (!FirstPath(out path)) return offered;
+        DcDpiGet g = new DcDpiGet();
+        g.H.Type = DC_GET_DPI_SCALE; g.H.Size = Marshal.SizeOf(typeof(DcDpiGet)); g.H.Adapter = path.S.Adapter; g.H.Id = path.S.Id;
+        if (DisplayConfigGetDeviceInfo(ref g) != 0) return offered;
+        // The steps count from the one Windows recommends, and the smallest it offers is always 100 %, so the recommended one is
+        // as many steps above 100 % as the smallest lies below it. Cur is no base: Windows keeps the step it was last set to and
+        // clamps it (measured: cur -3 with min 0, at 100 %), so "the percentage now minus cur" offered 175 % and up at 100 %.
+        recommendedIndex = -g.Min;
+        if (recommendedIndex < 0 || recommendedIndex >= DpiSteps.Length) { recommendedIndex = -1; return offered; }
+        for (int rel = g.Min; rel <= g.Max; rel++)
+        {
+            int i = recommendedIndex + rel;
+            if (i >= 0 && i < DpiSteps.Length) offered.Add(DpiSteps[i]);
+        }
+        return offered;
+    }
+
+    // Sets Windows' scale to a step it offers. Null when it took it, else why not.
+    string SetScale(int percent)
+    {
+        int recommended;
+        List<int> offered = OfferedSteps(out recommended);
+        if (!offered.Contains(percent)) return "Windows does not offer " + percent + " % at this resolution (it offers " + string.Join(",", offered) + ")";
+        if (PercentNow() == percent && percent != DpiSteps[0]) return null;   // the smallest is written again as the lowest step
+        DcPath path;
+        if (!FirstPath(out path)) return "no display path";
+        DcDpiSet set = new DcDpiSet();
+        set.H.Type = DC_SET_DPI_SCALE; set.H.Size = Marshal.SizeOf(typeof(DcDpiSet)); set.H.Adapter = path.S.Adapter; set.H.Id = path.S.Id;
+        set.Rel = Array.IndexOf(DpiSteps, percent) - recommended;
+        // Windows keeps the step relative to the one it recommends, which grows with the resolution: 100 % kept as "two below" became
+        // 150 % on a wider screen, by itself, and every window was scaled up and back (measured, 6128x1300). It takes a step below the
+        // smallest it offers and shows the smallest (measured: cur -10 with min -4, at 100 %), so the smallest is kept as the lowest
+        // step there is, which stays 100 % at every resolution.
+        if (percent == DpiSteps[0]) set.Rel = -(DpiSteps.Length - 1);
+        string key = MonitorKey(path);
+        if (!originalSteps.ContainsKey(key))
+        {
+            DcDpiGet g = new DcDpiGet();
+            g.H.Type = DC_GET_DPI_SCALE; g.H.Size = Marshal.SizeOf(typeof(DcDpiGet)); g.H.Adapter = path.S.Adapter; g.H.Id = path.S.Id;
+            if (DisplayConfigGetDeviceInfo(ref g) == 0) originalSteps[key] = g.Cur;
+        }
+        int result = DisplayConfigSetDeviceInfo(ref set);
+        return result == 0 ? null : "Windows refused the scale, error " + result;
+    }
+
+    // Writes back each shown monitor's relative step from before the helper set one.
+    void PutStepsBack()
+    {
+        uint np, nm;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out np, out nm) != 0 || np == 0) return;
+        DcPath[] paths = new DcPath[np]; DcMode[] modes = new DcMode[nm];
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref np, paths, ref nm, modes, IntPtr.Zero) != 0) return;
+        for (int i = 0; i < np; i++)
+        {
+            int rel;
+            if (!originalSteps.TryGetValue(MonitorKey(paths[i]), out rel)) continue;
+            DcDpiSet set = new DcDpiSet();
+            set.H.Type = DC_SET_DPI_SCALE; set.H.Size = Marshal.SizeOf(typeof(DcDpiSet)); set.H.Adapter = paths[i].S.Adapter; set.H.Id = paths[i].S.Id;
+            set.Rel = rel;
+            DisplayConfigSetDeviceInfo(ref set);
+        }
+    }
+
+    // Whether boxes of these sizes, in this order, all find a spot in a pack area of w x h, by the same rule as TrySpot: the first
+    // spot, top to bottom and left to right, among the corners next to boxes already placed.
+    static bool PacksInto(List<int[]> sizes, int w, int h)
+    {
+        List<int[]> placed = new List<int[]>();
+        foreach (int[] size in sizes)
+        {
+            List<int> xs = new List<int>(); List<int> ys = new List<int>();
+            xs.Add(0); ys.Add(0);
+            foreach (int[] b in placed) { xs.Add(b[0] + b[2]); ys.Add(b[1] + b[3]); }
+            xs.Sort(); ys.Sort();
+            bool found = false;
+            foreach (int y in ys)
+            {
+                if (y + size[1] > h) break;
+                foreach (int x in xs)
+                {
+                    if (x + size[0] > w) break;
+                    bool hit = false;
+                    foreach (int[] b in placed) if (Hit(x, y, size[0], size[1], b[0], b[1], b[2], b[3])) { hit = true; break; }
+                    if (!hit) { placed.Add(new int[] { x, y, size[0], size[1] }); found = true; break; }
+                }
+                if (found) break;
+            }
+            if (!found) return false;
+        }
+        return true;
+    }
+
+    // The smallest screen, within the host's floor and ceiling, that holds every window at its own size with none overflowing,
+    // packed as the helper packs them after a change of mode (every cell placed again, in order). The height is the floor's, or
+    // the tallest window's; the width grows from the floor in steps of 16 until all fit. Null until the host has said its floor.
+    string NeedJson()
+    {
+        if (floorW <= 0 || floorH <= 0) return null;
+        int taskbarH = Math.Max(0, ovH - (packB - packT)), taskbarW = Math.Max(0, ovW - (packR - packL));
+        List<Cell> order = new List<Cell>();
+        foreach (Cell c in cells.Values)
+        {
+            if (!c.Active || c.Popup || c.Iconic) continue;
+            // A maximized or screen-sized window takes the screen it is given, and the floor is a monitor's worth:
+            // counting it would make the screen grow to the ceiling and stay there.
+            if ((IsZoomed(c.Src) && !c.HeldZoomed) || CoversScreen(c)) continue;
+            if (c.SrcW - c.InL - c.InR <= 0 || c.SrcH - c.InT - c.InB <= 0) continue;
+            order.Add(c);
+        }
+        order.Sort(delegate(Cell a, Cell b) { return a.Order.CompareTo(b.Order); });
+        List<int[]> sizes = new List<int[]>();
+        int tallest = 0, widest = 0;
+        foreach (Cell c in order)
+        {
+            int w = c.SrcW - c.InL - c.InR, h = c.SrcH - c.InT - c.InB;
+            sizes.Add(new int[] { w, h });
+            tallest = Math.Max(tallest, h); widest = Math.Max(widest, w);
+        }
+        int maxW = ceilW > 0 ? ceilW : 7680, maxH = ceilH > 0 ? ceilH : 4320;
+        int needH = Math.Min(Math.Max(floorH, tallest + taskbarH), maxH);
+        int needW = Math.Min(Math.Max(floorW, widest + taskbarW), maxW);
+        while (needW < maxW && !PacksInto(sizes, needW - taskbarW, needH - taskbarH)) needW = Math.Min(maxW, needW + 16);
+        // Even sizes, rounded up: rounded down, a window of an odd height one short of the screen got a screen 1 px short of it,
+        // and stayed an overflow cell over the others with the need already met (measured: Word 1261 high, 6128x1308).
+        return "{\"w\":" + I((needW + 1) & ~1) + ",\"h\":" + I((needH + 1) & ~1) + "}";
+    }
+
+    string DisplayLine()
+    {
+        int recommended;
+        List<int> offered = OfferedSteps(out recommended);
+        StringBuilder sb = new StringBuilder("{\"t\":\"display\",\"scale\":" + I(PercentNow()) + ",\"steps\":[");
+        for (int i = 0; i < offered.Count; i++) { if (i > 0) sb.Append(','); sb.Append(I(offered[i])); }
+        sb.Append(']');
+        string need = NeedJson();
+        if (need != null) sb.Append(",\"need\":").Append(need);
+        return sb.Append('}').ToString();
+    }
+
+    // Sends the display line when anything in it changed, after each layout.
+    void DisplayStep(bool always)
+    {
+        string line = DisplayLine();
+        if (line == lastDisplay && !always) return;
+        lastDisplay = line;
+        Link link = Current();
+        if (link != null) link.Send(line);
+    }
+
+    // A change of mode can change the step Windows recommends, and with it the percentage a relative step means. Windows may
+    // apply that after WM_DISPLAYCHANGE, so this runs at WM_DPICHANGED too; the host's own asks set wantedPercent first.
+    void KeepScale()
+    {
+        if (wantedPercent <= 0 || PercentNow() == wantedPercent) return;
+        SetScale(wantedPercent);
+    }
+
+    void OnScaleRequest(Link link, long n, Dictionary<string, object> r)
+    {
+        int percent = (int)Num(r, "percent", 0);
+        if (ScreenAway()) { Answer(link, n, false, "Windows shows on another monitor for a moment"); return; }
+        if (originalPercent == 0) originalPercent = PercentNow();
+        // Wanted first: Windows may send WM_DPICHANGED while the scale is set, and KeepScale there would set the old one back.
+        int before = wantedPercent;
+        wantedPercent = percent;
+        string why = SetScale(percent);
+        if (why != null) wantedPercent = before;
+        Answer(link, n, why == null, why);
+        scanDue = true; Kick();
+        DisplayStep(true);
+    }
+
+    void OnScreenRequest(Link link, long n, Dictionary<string, object> r)
+    {
+        Dictionary<string, object> floor = r.ContainsKey("floor") ? r["floor"] as Dictionary<string, object> : null;
+        Dictionary<string, object> ceiling = r.ContainsKey("ceiling") ? r["ceiling"] as Dictionary<string, object> : null;
+        if (floor == null) { Answer(link, n, false, "screen needs a floor"); return; }
+        floorW = (int)Num(floor, "w", 0); floorH = (int)Num(floor, "h", 0);
+        ceilW = ceiling != null ? (int)Num(ceiling, "w", 0) : 0; ceilH = ceiling != null ? (int)Num(ceiling, "h", 0) : 0;
+        Answer(link, n, true, null);
+        if (!ScreenAway()) DisplayStep(true);   // else the next pass after the monitor is back says it
+    }
+}
+
+}
