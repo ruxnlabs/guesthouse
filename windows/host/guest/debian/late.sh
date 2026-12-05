@@ -10,4 +10,6 @@ echo "deb http://deb.debian.org/debian $release-backports main" > "$target/etc/a
 in-target env DEBIAN_FRONTEND=noninteractive apt-get update -q
 in-target env DEBIAN_FRONTEND=noninteractive apt-get install -y -q -t "$release-backports" \
     linux-image-amd64 linux-headers-amd64
+# Root's password from the answer file is nobody's: locked, as on Ubuntu.
+in-target passwd --lock root
 sh "$files/guesthouse/install.sh" "$files" "$target"

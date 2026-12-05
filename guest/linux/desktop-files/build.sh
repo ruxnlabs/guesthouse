@@ -20,7 +20,8 @@ mesa_tag=mesa-26.2.6
 src=/opt/src/ghkms-mesa
 
 . /etc/os-release
-release="$ID-$VERSION_ID"
+# A rolling release (Arch) has no VERSION_ID.
+release="$ID-${VERSION_ID:-rolling}"
 case $ID in
 ubuntu)
     export DEBIAN_FRONTEND=noninteractive
