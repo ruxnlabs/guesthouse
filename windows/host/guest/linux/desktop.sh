@@ -28,6 +28,10 @@ in_target() {
         "$@"
     elif [ "$target" = /target ] && command -v in-target > /dev/null; then
         in-target "$@" # Debian's installer: it mounts what the target needs
+    elif command -v curtin > /dev/null; then
+        # Ubuntu's installer: a plain chroot there has no name resolution (seen: apt can't reach
+        # the archive), curtin's gives it the installer's.
+        curtin in-target --target="$target" -- "$@"
     elif command -v arch-chroot > /dev/null; then
         arch-chroot "$target" "$@"
     else
