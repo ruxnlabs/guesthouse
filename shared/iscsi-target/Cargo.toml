@@ -1,0 +1,13 @@
+[package]
+name = "guesthouse-iscsi-target"
+description = "A small iSCSI target with one disk: enough of RFC 7143 and of SCSI's block commands for an operating system's own initiator to log in and use the disk. Nothing here calls the system: it speaks over any stream it's given, to any block device, so every host can build on it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

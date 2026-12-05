@@ -49,6 +49,7 @@ default-members = [
     "shared/guest-names",
     "guest/scripts",
     "windows/hcs",
+    "shared/iscsi-target",
     "shared/idle",
     "windows/host",
     "shared/install-steps",

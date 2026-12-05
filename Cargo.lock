@@ -1336,6 +1336,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-iscsi-target"
+version = "0.15.0"
+
+[[package]]
 name = "guesthouse-jail"
 version = "0.15.0"
 dependencies = [
