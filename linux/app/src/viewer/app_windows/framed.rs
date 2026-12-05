@@ -5,12 +5,16 @@
 
 use super::cell_picture::CellPicture;
 use super::hub::Hub;
+use crate::viewer::crop::Crop;
 use crate::viewer::own_surface::{NotShown, OwnSurface};
 use crate::viewer::slot_hold::HeldFrame;
 use gtk::gdk;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+
+/// Where a picture goes on GTK's surface, and the rectangle of the frame it shows.
+type Cut = ((i32, i32, i32, i32), Crop);
 
 pub struct Framed {
     /// For the log.
@@ -23,6 +27,11 @@ pub struct Framed {
     behind: Cell<bool>,
     /// The picture was taken off while the window is out of sight, so it holds no slot.
     hidden: Cell<bool>,
+    /// Where the picture last went, and the rectangle of the frame it showed. Between two modes or
+    /// scales the newest frame is of the layout before, and is shown with this: the cell of the new
+    /// layout cuts it wrong (measured at a change of the monitor's scale: each window showed the end of
+    /// itself and the start of its neighbour for a second).
+    cut: Cell<Option<Cut>>,
     /// GTK's surface the compositor couldn't put a surface of the view's own over: not asked again
     /// until GTK makes another, as each try waits on the compositor.
     refused_on: RefCell<Option<gdk::Surface>>,
@@ -38,6 +47,7 @@ impl Framed {
             own: RefCell::default(),
             behind: Cell::new(true),
             hidden: Cell::new(false),
+            cut: Cell::new(None),
             refused_on: RefCell::default(),
             said: RefCell::default(),
         }
@@ -56,11 +66,13 @@ impl Framed {
             return;
         }
         self.hidden.set(false);
-        let Some(((x, y, width, height), crop)) = self.picture.picture_place() else {
+        let kept = if hub.leaves_frames_out() { self.cut.get() } else { None };
+        let Some(((x, y, width, height), crop)) = kept.or_else(|| self.picture.picture_place()) else {
             self.behind.set(true);
             return;
         };
-        if !self.own_surface(hub) {
+        // A frame of another screen than the cell's has something else there: this one waits for its own.
+        if !crop.is_on(frame.size()) || !self.own_surface(hub) {
             self.behind.set(true);
             return;
         }
@@ -69,7 +81,10 @@ impl Framed {
         own.place(x, y, width, height);
         let _ = own.set_crop(Some(crop));
         match own.show(frame.for_reader(), sdr_white_nits) {
-            Ok(()) => self.behind.set(false),
+            Ok(()) => {
+                self.behind.set(false);
+                self.cut.set(Some(((x, y, width, height), crop)));
+            }
             Err(not_shown) => {
                 self.behind.set(not_shown.may_later());
                 if !not_shown.may_later() && self.said.borrow_mut().insert(not_shown) {
@@ -99,9 +114,13 @@ impl Framed {
         if gone {
             self.end();
         }
+        // Between two modes or scales the newest frame is of the layout before, and keeps the cut it
+        // has (`cut`): a view that is behind is given it again with that.
+        let old_layout = hub.leaves_frames_out();
         if let Some((_, own)) = self.own.borrow_mut().as_mut() {
             own.catch_up();
             if !self.hidden.get()
+                && !old_layout
                 && let Some(((x, y, width, height), crop)) = self.picture.picture_place()
             {
                 own.place(x, y, width, height);

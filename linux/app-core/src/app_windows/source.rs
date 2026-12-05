@@ -9,12 +9,13 @@ use std::path::Path;
 /// The parts of the helper's source, in the order they are joined. The first names the base class and
 /// holds the helper's description; the order of the others is the order the helper's code was in before
 /// it was split, which keeps the compiled class as it was.
-pub const SOURCE_PARTS: [&str; 8] = [
+pub const SOURCE_PARTS: [&str; 9] = [
     "app-windows-native.cs",
     "app-windows-state.cs",
     "app-windows-form.cs",
     "app-windows-scan.cs",
     "app-windows-place.cs",
+    "app-windows-popups.cs",
     "app-windows-link.cs",
     "app-windows-display.cs",
     "app-windows-apps.cs",

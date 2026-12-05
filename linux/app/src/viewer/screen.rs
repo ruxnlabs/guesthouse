@@ -84,6 +84,8 @@ pub(super) struct Inner {
     pub(super) pointer_held: Cell<bool>,
     /// Where the pointer went while it was held.
     pub(super) pointer_missed: Cell<Option<(f64, f64)>>,
+    /// What the wheel has turned short of a whole step.
+    pub(super) wheel_rest: Cell<f64>,
     pub(super) lock: RefCell<Option<Box<dyn PointerLock>>>,
     pub(super) capture: Cell<Capture>,
     pub(super) capture_input: RefCell<Vec<gtk::EventController>>,
@@ -201,6 +203,7 @@ impl Screen {
             pointer: Cell::new(None),
             pointer_held: Cell::new(false),
             pointer_missed: Cell::new(None),
+            wheel_rest: Cell::new(0.0),
             lock: RefCell::new(lock),
             capture: Cell::default(),
             capture_input: RefCell::default(),

@@ -5,11 +5,54 @@ use super::super::hub::Hub;
 use super::{GUEST_ANSWER, HOST_SIZE_HOLD, Host, SIZE_STILL, View};
 use gtk::gdk;
 use gtk::prelude::*;
-use guesthouse_app_core::app_windows::Request;
+use guesthouse_app_core::app_windows::{Request, pixel_length};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// How much shorter than its cell a popup is before it counts as cut: less is rounding.
+const POPUP_CUT: i32 = 2;
+/// How long after its cell last had a size a window given that size was given what the view asked for:
+/// the compositor's answer to an ask can come when the cell has moved on. Later than this the size is
+/// one the compositor chose, though the cell once had it (measured on KWin: a script put a window back
+/// at the size it had opened with, and the view made it its cell's size again at once).
+const OWN_SIZE_ECHO: Duration = Duration::from_secs(2);
+
+/// Whether a size the window was given is what the view asked for: its cell's size now, or one its
+/// cell had until a moment ago.
+fn asked_for(size: (i32, i32), wanted: (i32, i32), lately: &[((i32, i32), Instant)], now: Instant) -> bool {
+    size == wanted
+        || lately
+            .iter()
+            .any(|(had, until)| *had == size && now.saturating_duration_since(*until) < OWN_SIZE_ECHO)
+}
 
 impl View {
+    /// A popup the compositor made shorter than its cell fitted on the monitor neither below its
+    /// place nor above it, where a popover may go instead, and what did not fit was cut off its lower
+    /// end (measured on KWin: a menu 438 high, 289 down a monitor of 720, lost 7; from the middle of
+    /// such a monitor it loses its last entries). It is put that much higher instead, whole. Once:
+    /// a popup taller than the monitor stays cut.
+    fn lift_cut_popup(&self) {
+        let Host::Popup(popover) = &self.host else { return };
+        // Not by a size given for the cell before: a popup that grew while up (a list of suggestions)
+        // would be taken for cut by what it grew, and be put that much higher (read, not seen).
+        let (Some((_, height)), (_, wanted)) = (self.frame.given_for_wanted(), self.frame.wanted_size())
+        else {
+            return;
+        };
+        let cut = wanted - height;
+        if cut < POPUP_CUT || self.lift.get() != 0 || !popover.is_visible() {
+            return;
+        }
+        let Some(parent) = self.parent.borrow().upgrade() else { return };
+        self.lift.set(cut);
+        self.place_popup(&parent);
+        // Put up again, as a popup that is up is not always moved by a new place (`show_popup_when_ready`).
+        self.framed.end();
+        popover.popdown();
+        popover.popup();
+    }
+
     /// The window's size against its cell's. A size the compositor chose (a tiling layout, a maximize,
     /// the user's drag of an edge) is asked of the guest once it has stayed; the picture meanwhile is
     /// cut or in the middle, never stretched. A cell that changed size (the guest's own resize, or its
@@ -18,6 +61,7 @@ impl View {
     pub fn keep_size(&self, hub: &Hub) {
         let Host::Window(window) = &self.host else {
             self.show_popup_when_ready();
+            self.lift_cut_popup();
             return;
         };
         let Some(allocated) = self.frame.allocated() else { return };
@@ -58,10 +102,14 @@ impl View {
         }
         {
             let mut lately = self.wanted_lately.borrow_mut();
-            if lately.last() != Some(&wanted) {
-                lately.push(wanted);
-                let extra = lately.len().saturating_sub(4);
-                lately.drain(..extra);
+            let now = Instant::now();
+            match lately.last_mut() {
+                Some((size, until)) if *size == wanted => *until = now,
+                _ => {
+                    lately.push((wanted, now));
+                    let extra = lately.len().saturating_sub(4);
+                    lately.drain(..extra);
+                }
             }
         }
         if !free && allocated != wanted && self.host_size.get().is_none() {
@@ -132,8 +180,12 @@ impl View {
         let weak = Rc::downgrade(self);
         self.frame.connect_size(move |width, height| {
             let Some(view) = weak.upgrade() else { return };
-            let ours = (width, height) == view.frame.wanted_size()
-                || view.wanted_lately.borrow().contains(&(width, height));
+            let ours = asked_for(
+                (width, height),
+                view.frame.wanted_size(),
+                &view.wanted_lately.borrow(),
+                Instant::now(),
+            );
             if !ours {
                 view.host_size.set(Some(((width, height), Instant::now())));
             }
@@ -143,11 +195,11 @@ impl View {
     /// Asks the guest for the window's size, in its pixels at the ratio now, once for each size.
     pub(super) fn ask_size(&self, hub: &Hub, (width, height): (i32, i32)) {
         let cell = self.cell.borrow();
-        if !cell.resizable {
+        if !cell.resizable || hub.scale_pending() {
             return;
         }
         let ratio = self.frame.ratio();
-        let size = ((f64::from(width) * ratio).round() as i32, (f64::from(height) * ratio).round() as i32);
+        let size = (pixel_length(width, ratio), pixel_length(height, ratio));
         let now = (cell.cell.w, cell.cell.h);
         if size == now || self.asked.get().is_some_and(|(asked, then, _)| asked == size && then == now) {
             return;
@@ -174,5 +226,24 @@ impl View {
             | gdk::ToplevelState::LEFT_TILED
             | gdk::ToplevelState::RIGHT_TILED;
         !toplevel.state().intersects(held)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_size_the_cell_had_a_while_ago_is_the_compositors_choice() {
+        let opened = Instant::now();
+        let now = opened + Duration::from_secs(8);
+        let lately =
+            [((1086, 563), opened), ((1536, 864), now - Duration::from_millis(300)), ((700, 450), now)];
+        // The cell's size now, and one it had a moment ago, whose answer comes late.
+        assert!(asked_for((700, 450), (700, 450), &lately, now));
+        assert!(asked_for((1536, 864), (700, 450), &lately, now));
+        // A script puts the window back at the size it opened with, eight seconds after.
+        assert!(!asked_for((1086, 563), (700, 450), &lately, now));
+        assert!(!asked_for((800, 600), (700, 450), &lately, now));
     }
 }

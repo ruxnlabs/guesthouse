@@ -1,7 +1,13 @@
 //! `guesthouse --app`: one step from a click to a program's window. It starts the machine if it is off,
-//! waits for the helper in the guest to answer, starts the program there, and makes sure the machine
-//! has one viewer to show its windows. The viewer is another process, which the caller knows how to
+//! waits for the helper in the guest to answer, makes sure the machine has one viewer to show its
+//! windows, and starts the program there. The viewer is another process, which the caller knows how to
 //! start and this does not, so it is given as a function.
+//!
+//! The viewer comes before the program: as its link to the helper comes up it tells Windows the scale
+//! of this desktop's monitor, and the helper starts the first program of its life once it has that. A
+//! program that Windows starts at another scale and that does not follow a change of it stays drawn at
+//! the old one, and blurred, for as long as it runs; one that does follow changed size before the
+//! user's eyes (measured: a window opened at 200 % and was at 125 % two seconds later).
 //!
 //! Nothing here sleeps for a set time. Each wait ends on what it waits for: the machine running, the
 //! helper answering, the viewer holding its lock. A wait that has a limit says what it waited for.
@@ -16,7 +22,7 @@ use crate::app_windows::modes::{screen_open, screen_open_text};
 use crate::app_windows::open_windows::{open_in, window_count};
 use crate::app_windows::opening::{Stage, Stopped, Why};
 use crate::app_windows::viewer_lock;
-use crate::app_windows::{Launch, connect_side, is_on, off_text, set_on};
+use crate::app_windows::{MachineLink, connect_side, is_on, off_text, set_on};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::machine::{Kind, Machine};
@@ -35,6 +41,8 @@ const START_WAIT: Duration = Duration::from_secs(15 * 60);
 pub trait ViewerProcess {
     /// Why it has ended, if it has.
     fn ended(&mut self) -> Option<String>;
+    /// Asks it to end: the program it was started for could not be started, so it has nothing to show.
+    fn end(&mut self) {}
 }
 
 /// What the caller says: the program to open in the machine, and how to start a viewer for it.
@@ -119,9 +127,17 @@ pub fn open_staged(
     }
     stage(Stage::Reaching);
     let windows_before = window_count(&open_in(context, slot));
+    let mut link = helper_when_ready(context, &machine).map_err(other)?;
+    let mut viewer = ensure_viewer(context, &machine, slot, start_viewer, out).map_err(other)?;
     let launch = launch_of(opening.program, opening.start_menu);
-    launch_when_ready(context, &machine, &launch, out, stage).map_err(other)?;
-    ensure_viewer(context, &machine, slot, start_viewer, out).map_err(other)?;
+    stage(Stage::Asking);
+    let started = start_in(context, &machine, &mut link, &launch, out);
+    if started.is_err()
+        && let Some(viewer) = viewer.as_mut()
+    {
+        viewer.end();
+    }
+    started.map_err(other)?;
     Ok(Opened { slot, windows_before })
 }
 
@@ -196,24 +212,15 @@ fn bring_up(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result
     }
 }
 
-/// Waits for the helper and starts the program. A guest that has only just started has no session or
-/// no agent for a while, and that is waited out; a refusal of any other kind is not.
-fn launch_when_ready(
-    context: &Context,
-    machine: &Machine,
-    launch: &Launch,
-    out: &mut dyn Write,
-    stage: &mut dyn FnMut(Stage),
-) -> Result<()> {
+/// Waits for the helper, and gives the link that reached it. A guest that has only just started has no
+/// session or no agent for a while, and that is waited out; a refusal of any other kind is not.
+fn helper_when_ready(context: &Context, machine: &Machine) -> Result<MachineLink> {
     let slot = running_slot(context, machine, "app windows")?;
     let until = Instant::now() + context.app_windows.patience;
     loop {
         let mut link = connect_side(&Arc::new(context.clone()), machine, Some(slot))?;
         match link.wait_ready() {
-            Ok(()) => {
-                stage(Stage::Asking);
-                return start_in(context, machine, &mut link, launch, out);
-            }
+            Ok(()) => return Ok(link),
             Err(failure) if link.start_may_pass() && Instant::now() < until => {
                 drop(failure);
                 drop(link);
@@ -224,18 +231,19 @@ fn launch_when_ready(
     }
 }
 
-/// One viewer for the machine: none is started if one holds the lock.
+/// One viewer for the machine: none is started if one holds the lock. Gives the one it started.
 fn ensure_viewer(
     context: &Context,
     machine: &Machine,
     slot: Slot,
     start_viewer: StartViewer,
     out: &mut dyn Write,
-) -> Result<()> {
+) -> Result<Option<Box<dyn ViewerProcess>>> {
     let name = &machine.name;
     let held = |context: &Context| viewer_lock::held(context, slot).map_err(Failure::from);
     if held(context)? {
-        return Ok(writeln!(out, "{name}'s app windows are already shown by the viewer that is open.")?);
+        writeln!(out, "{name}'s app windows are already shown by the viewer that is open.")?;
+        return Ok(None);
     }
     let mut viewer = start_viewer(machine)?;
     let until = Instant::now() + context.app_windows.patience;
@@ -243,7 +251,8 @@ fn ensure_viewer(
         // A viewer that lost the race ends at once, and the lock is then the other one's: that is a
         // viewer all the same.
         if held(context)? {
-            return Ok(writeln!(out, "Opened the app windows viewer for {name}.")?);
+            writeln!(out, "Opened the app windows viewer for {name}.")?;
+            return Ok(Some(viewer));
         }
         if let Some(why) = viewer.ended() {
             return Err(Failure(format!(
