@@ -29,6 +29,7 @@ public partial class AppWindows
     const int AlphaForCure = 254;
     const uint SRCCOPY = 0x00CC0020, CAPTUREBLT = 0x40000000;
     const int ShadowMaxLum = 90, StepLum = 12, InsetMax = 40;
+    const int LightMinLum = 110;                // a popup whose picture over the overlay's dark is at least this bright is a light one (Back)
     const int InsetFirstMs = 60, InsetRetryMs = 100, InsetTriesMax = 10;
     const int DebounceMs = 30, TitleMs = 500, ScanMs = 1000, GraceMs = 2000, PopupGraceMs = 300, SettleMs = 400;
     const int PendingStepMs = 40, RestoreRetryMs = 60, FocusRetryMs = 100;
@@ -95,6 +96,8 @@ public partial class AppWindows
         public int InL, InT, InR, InB; public bool InDone; public long InAt; public int InTries;
         public bool HaveCand; public int CandL, CandT, CandR, CandB;   // the margins read last time, to be read again before they count
         public IntPtr Pre;                      // a popup's second picture, over its window, while its margins are measured in a spot of its own
+        public bool Light; public RECT Backed;  // a popup that reads light, and what the overlay has painted white beneath it (Back)
+        public bool Squared;                    // its corners were asked to be square (Square)
     }
 
     class Probe

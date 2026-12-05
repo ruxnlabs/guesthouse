@@ -86,11 +86,11 @@ public partial class AppWindows
         {
             if (IsZoomed(c.Src)) return 0;
             int preference;
-            if (DwmGetWindowAttribute(c.Src, 33, out preference, 4) != 0) return 0;     // DWMWA_WINDOW_CORNER_PREFERENCE: absent before Windows 11
-            if (preference == 1) return 0;                                                // DONOTROUND
+            if (DwmGetWindowAttribute(c.Src, DWMWA_WINDOW_CORNER_PREFERENCE, out preference, 4) != 0) return 0;     // absent before Windows 11
+            if (preference == DWMWCP_DONOTROUND) return 0;
             uint dpi = GetDpiForWindow(c.Src);
             if (dpi == 0) dpi = 96;
-            return (int)Math.Round((preference == 3 ? 4.0 : 8.0) * dpi / 96.0);
+            return (int)Math.Round((preference == DWMWCP_ROUNDSMALL ? 4.0 : 8.0) * dpi / 96.0);
         }
         catch { return 0; }
     }

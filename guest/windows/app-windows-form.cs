@@ -83,6 +83,14 @@ public partial class AppWindows
         base.OnFormClosed(e);
     }
 
+    // The overlay is its dark all over, but for the white beneath a light popup in a spot of its own (Back).
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        foreach (Cell c in cells.Values)
+            if (c.Backed.R > c.Backed.L) e.Graphics.FillRectangle(Brushes.White, c.Backed.L, c.Backed.T, c.Backed.R - c.Backed.L, c.Backed.B - c.Backed.T);
+    }
+
     protected override void WndProc(ref Message m)
     {
         if (m.Msg == WM_DPICHANGED)
