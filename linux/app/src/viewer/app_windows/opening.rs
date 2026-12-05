@@ -123,7 +123,8 @@ impl OpeningWindow {
         body.append(&content);
         body.append(&buttons);
         let page = adw::ToolbarView::new();
-        page.add_top_bar(&adw::HeaderBar::new());
+        // A window this small and short-lived is closed, not put away.
+        page.add_top_bar(&adw::HeaderBar::builder().decoration_layout(":close").build());
         page.set_content(Some(&body));
         let window = adw::ApplicationWindow::builder()
             .application(application)
