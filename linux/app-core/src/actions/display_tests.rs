@@ -106,10 +106,12 @@ impl GuestAgent for Guest {
             *self.device.lock().unwrap() = "missing";
             *self.screen.lock().unwrap() = ON_BASIC;
             "removed".to_owned()
-        } else if script.contains("ghapply-display") {
+        } else if script
+            .contains("Invoke-SessionScript -File 'C:\\Program Files\\Guesthouse\\apply-display.ps1'")
+        {
             self.show_frames();
             (*self.screen.lock().unwrap()).to_owned()
-        } else if script.contains("ghdisplay") {
+        } else if script.contains("Invoke-SessionScript -File 'C:\\Program Files\\Guesthouse\\display.ps1'") {
             "screen 1920x1080".to_owned()
         } else {
             String::new()
@@ -196,26 +198,22 @@ fn a_machine_with_no_driver_gets_it_and_ends_up_on_our_display() {
 }
 
 #[test]
-fn session_tasks_go_to_the_account_at_the_console_and_to_the_record_only_when_nobody_is_there() {
+fn the_sessions_helper_runs_the_display_scripts_and_the_take_over_is_left_for_every_sign_in() {
     let (mut rig, guest) = Rig::new().with(|context| Guest::new(context, "missing", INSTALLED, true));
     rig.machine.user = "ana".to_owned();
     fake_package(&rig.scratch, "build 1");
     rig.run(boot_display);
     let asked = guest.asked.lock().unwrap();
-    let from_windows = "$u=(Get-CimInstance Win32_ComputerSystem -ea 0).UserName; \
-         if(-not $u){$u=(Get-Process explorer -IncludeUserName -ea 0 | Sort-Object SessionId | Select -First 1).UserName}; \
-         if(-not $u){$u='ana'};";
     let take_over = asked
         .iter()
         .find(|script| script.contains("& 'C:\\Program Files\\Guesthouse\\idd\\install-take-over.ps1'"))
         .unwrap();
-    assert!(take_over.ends_with("1920 1080 144"), "the task is for whoever logs on: {take_over}");
-    let apply = asked.iter().find(|script| script.contains("ghapply-display")).unwrap();
-    assert!(apply.contains(from_windows), "{apply}");
-    assert!(apply.contains("-UserId $u -LogonType Interactive"), "{apply}");
+    assert!(take_over.ends_with("install-take-over.ps1' 1920 1080 144"), "{take_over}");
+    let apply = asked.iter().find(|script| script.contains("apply-display.ps1' -Seconds")).unwrap();
+    assert!(apply.starts_with(". 'C:\\Program Files\\Guesthouse\\session.ps1'"), "{apply}");
     assert!(
-        !asked.iter().any(|script| script.contains("-UserId 'ana'")),
-        "no task is for the record's name alone"
+        !asked.iter().any(|script| script.contains("-UserId") || script.contains("explorer")),
+        "no script picks an account"
     );
 }
 
@@ -330,7 +328,7 @@ fn a_rate_the_driver_lacks_is_given_to_it_and_windows_takes_it() {
         assert_eq!(guest.asked_for("x1080x180,"), 1, "the command has the new mode");
         assert!(offered_settings(&guest).contains("<g_refresh_rate>180</g_refresh_rate>"));
         assert_eq!(guest.asked_for("$modeWait = 15"), 1, "Windows gets time to show it");
-        assert_eq!(guest.asked_for("$t -lt 60"), 1, "and the script that long to answer");
+        assert_eq!(guest.asked_for("-Seconds 60"), 1, "and the script that long to answer");
         assert_eq!(state.running.unwrap().hz, 180);
         assert_eq!(state.note, "");
     }
@@ -344,8 +342,8 @@ fn only_a_wait_for_a_new_mode_makes_the_apply_longer() {
     rig.scratch.write("program/display-driver/vdd_settings.xml", SHIPPED_SETTINGS);
     rig.run(boot_display);
     assert_eq!(guest.asked_for("$modeWait = 0"), 1);
-    assert_eq!(guest.asked_for("$t -lt 45"), 1);
-    assert_eq!(guest.asked_for("$t -lt 60"), 0);
+    assert_eq!(guest.asked_for("-Seconds 45"), 1);
+    assert_eq!(guest.asked_for("-Seconds 60"), 0);
 }
 
 #[test]

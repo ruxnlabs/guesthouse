@@ -1,6 +1,7 @@
 //! Guesthouse's own part of a Windows guest, as this app has it, at every start: the agent, the
-//! service that runs it, the script that hands the agent over to that service, and the uninstaller,
-//! with its entry in Apps & features (`guest-tools.ps1`). A guest from before the service runs its
+//! service that runs it, the script that hands the agent over to that service, the helper Windows
+//! starts in each user's session, and the uninstaller, with its entry in Apps & features
+//! (`guest-tools.ps1`). A guest from before the service runs its
 //! agent from a task, and is handed over to the service here, as is one whose service program this
 //! app makes anew. The service's agent takes a new agent by ending itself. Either way the agent that
 //! was asked goes within seconds, so the start waits for another one to answer before it asks the
@@ -18,11 +19,22 @@ use std::fs;
 use std::time::Duration;
 
 const SCRIPT: &str = "guest-tools.ps1";
-/// What the script puts in Program Files, as the program folder and the install disc keep them.
-pub(super) const FILES: [&str; 4] = ["agent.ps1", "agent-service.cs", "handover.ps1", "uninstall.ps1"];
-/// The scripts that tasks at sign-in run, which a guest keeps a copy of from its install: the one
-/// that sets the basic display's mode, and the display driver's take-over. The script writes each
-/// only where the guest has it, so a guest from before Program Files writes its results there.
+/// What the script puts in Program Files, as the program folder and the install disc keep them: the
+/// service is made of two sources, and the session's helper of one, with what the agent's scripts
+/// reach it by and what it runs at a sign-in.
+pub(super) const FILES: [&str; 8] = [
+    "agent.ps1",
+    "agent-service.cs",
+    "session-broker.cs",
+    "session-helper.cs",
+    "session.ps1",
+    "sign-in.ps1",
+    "handover.ps1",
+    "uninstall.ps1",
+];
+/// The scripts that run at sign-in, which a guest keeps a copy of from its install: the one that sets
+/// the basic display's mode, and the display driver's take-over. The script writes each only where
+/// the guest has it.
 const SETMODE: &str = "setmode.ps1";
 const TAKE_OVER: &str = "take-over-display.ps1";
 /// The service's program is compiled in the guest, which takes a few seconds.

@@ -4,7 +4,8 @@
 use crate::{Scratch, guest_script, quote, run, shell};
 use std::fs;
 
-/// Everything of Guesthouse's goes, and nothing that isn't: a task of someone else's, a process
+/// Everything of Guesthouse's goes, and nothing that isn't: the session helper's Run value and the
+/// helpers running in people's sessions, but not the Mac host's value; a task of someone else's, a process
 /// that runs from elsewhere or only names a file in the folders, even after -File as another
 /// script's argument, a firewall rule Guesthouse didn't
 /// make, and what the Mac host keeps in the same folders, with its task and its running helper. The
@@ -60,6 +61,7 @@ fn guesthouses_part_goes_and_nothing_else() {
                 [pscustomobject]@{{ ProcessId = 46; ParentProcessId = 1; CommandLine = 'powershell.exe -File C:\\Tools\\copy.ps1 -File \"' + {program_in} + '\\agent.ps1\"' }}
                 [pscustomobject]@{{ ProcessId = 44; ParentProcessId = 1; ExecutablePath = {program_in} + '\\guesthouse-clipboard.exe' }}
                 [pscustomobject]@{{ ProcessId = 45; ParentProcessId = 1; ExecutablePath = {program_in} + '\\app-windows.exe' }}
+                [pscustomobject]@{{ ProcessId = 47; ParentProcessId = 9; ExecutablePath = {program_in} + '\\guesthouse-session-0123456789ab.exe' }}
                 [pscustomobject]@{{ ProcessId = 42; ParentProcessId = 1; CommandLine = $null }}
                 [pscustomobject]@{{ ProcessId = $PID; ParentProcessId = 39; CommandLine = 'powershell.exe -File \"' + {program_in} + '\\uninstall.ps1\" -Quiet' }}
                 [pscustomobject]@{{ ProcessId = 39; ParentProcessId = 1; CommandLine = 'cmd.exe /c powershell.exe -File \"' + {program_in} + '\\uninstall.ps1\" -Quiet' }}
@@ -67,7 +69,12 @@ fn guesthouses_part_goes_and_nothing_else() {
             function Stop-Process {{ [CmdletBinding()] param($Id, [switch]$Force) Note \"end process $Id\" }}
             function Get-NetFirewallRule {{ [CmdletBinding()] param($DisplayName) if ($DisplayName -ne 'gpupv-files') {{ 'rule' }} }}
             function Remove-NetFirewallRule {{ [CmdletBinding()] param($DisplayName) Note \"remove rule $DisplayName\" }}
-            & {script} -Quiet -Program {program} -Data {data}, {old} -UninstallKey {key}
+            function Get-ItemProperty {{
+                [CmdletBinding()] param($LiteralPath, $Name)
+                if ($LiteralPath -eq 'run key' -and $Name -in 'GuesthouseSession', 'GuesthouseClipboard') {{ [pscustomobject]@{{ $Name = 'a program' }} }}
+            }}
+            function Remove-ItemProperty {{ [CmdletBinding()] param($LiteralPath, $Name, [switch]$Force) Note \"remove value $Name\" }}
+            & {script} -Quiet -Program {program} -Data {data}, {old} -UninstallKey {key} -RunKey 'run key'
             $global:did | ForEach-Object {{ \"did: $_\" }}",
             root = quote(&scratch.path("")),
             old_in = quote(&old),
@@ -89,11 +96,13 @@ fn guesthouses_part_goes_and_nothing_else() {
             "sc delete GuesthouseAgent",
             "stop service GuesthouseAgentTrial",
             "sc delete GuesthouseAgentTrial",
+            "remove value GuesthouseSession",
             "unregister gpupv-agent",
             "unregister guesthouse-display",
             "unregister ghsetmode",
             "end process 40",
             "end process 45",
+            "end process 47",
             "remove rule gpupv-agent",
             "remove rule gpupv-app-windows",
         ],

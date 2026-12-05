@@ -219,7 +219,7 @@ fn install(task: &Task, package: &DriverPackage, state: &mut DisplayState, found
     let wanted = Wanted::of(task);
     let hz = if REFRESH_RATES.contains(&wanted.hz) { wanted.hz } else { SAFE_HZ };
     let (width, height) = (wanted.width, wanted.height);
-    let script = format!("& '{}' '{folder}' {width} {height} {hz}", guest_file("install-take-over.ps1"));
+    let script = format!("& '{}' {width} {height} {hz}", guest_file("install-take-over.ps1"));
     task.ask_guest(&script, TAKE_OVER_SECONDS);
     state.driver = Driver::Installed;
     state.package.clone_from(&package.id);

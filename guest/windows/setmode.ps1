@@ -3,6 +3,7 @@
 # bigger, and a monitor with no EDID always counts as the same monitor. Runs in the user's session.
 # This is only for the basic display, QEMU's VGA: the display driver's screen is set by the app, and a
 # real monitor, when this Windows is started on a real PC as in a dual boot, keeps its own mode.
+# It says what it found and did, which whatever ran it keeps.
 $src = @'
 using System; using System.Runtime.InteropServices;
 public class Mode {
@@ -37,10 +38,10 @@ for ($i = 0; $i -lt 16; $i++) {
     if (-not [Mode]::EnumDisplayDevices($d.Name, $j, [ref]$m, 0)) { break }
     $ours = $m.Id -like $ourMonitor
   }
-  if ($ours) { "left alone: $($d.Name) is the display driver's" | Out-File C:\ProgramData\Guesthouse\cap\setmode.txt -Encoding ascii; return }
+  if ($ours) { "left alone: $($d.Name) is the display driver's"; return }
   if (-not $vga -and ($d.Flags -band $attachedToDesktop) -and $d.Id -like $vgaAdapter) { $vga = $d.Name }
 }
-if (-not $vga) { 'left alone: no display is on QEMU''s VGA' | Out-File C:\ProgramData\Guesthouse\cap\setmode.txt -Encoding ascii; return }
+if (-not $vga) { 'left alone: no display is on QEMU''s VGA'; return }
 $modes = @()
 for ($i = 0; ; $i++) {
   $m = New-Object Mode+DM; $m.Size = [Runtime.InteropServices.Marshal]::SizeOf($m)
@@ -60,4 +61,4 @@ if ($best.W -ne $current.W -or $best.H -ne $current.H) {
 $now = New-Object Mode+DM; $now.Size = [Runtime.InteropServices.Marshal]::SizeOf($now)
 [void][Mode]::EnumDisplaySettings($vga, -1, [ref]$now)
 $out += "now $($now.W)x$($now.H) at $($now.Freq) Hz"
-$out | Out-File C:\ProgramData\Guesthouse\cap\setmode.txt -Encoding ascii
+$out

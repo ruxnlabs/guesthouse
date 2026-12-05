@@ -45,8 +45,10 @@ pub(super) struct SessionScript {
     pub answer_seconds: u64,
 }
 
-/// What the guest says about the account it picked, so the app's log shows whose desktop was asked.
-const CONSOLE_USER_SAID: &str = "\"session user $u\";";
+/// What the agent's scripts reach the users' sessions by, in the guest's program folder.
+pub(super) const SESSION_CLIENT: &str = "session.ps1";
+/// What the guest says when no session has a helper to run a script in.
+const NO_SESSION: &str = "no session to run it in";
 const DISPLAY_SCRIPT: SessionScript = SessionScript { name: "display", patience: 25, answer_seconds: 40 };
 const SET_MODE_SCRIPT: SessionScript = SessionScript { name: "setmode", patience: 40, answer_seconds: 55 };
 const DESKTOP_ATTEMPTS: u32 = 60;
@@ -116,58 +118,28 @@ pub(super) fn run_in_session_text(task: &Task, script: SessionScript, text: &str
 }
 
 /// Runs one of the app's scripts as the logged-in user, as session 0 has no display, and returns what
-/// it wrote. It's run as a scheduled task, which is the agent's way into that session.
+/// it wrote. The helper Windows starts in each session runs it, which the agent reaches through its
+/// service (`session.ps1`).
 fn run_in_session(task: &Task, script: SessionScript) -> Result<String> {
     let file = in_program(&format!("{}.ps1", script.name));
     put_guest_file(task, &format!("{}.ps1", script.name), &file)?;
     run_placed_script(task, script)
 }
 
-/// Names the account at the console in `$u`, as Windows sees it, then one signed in by Remote Desktop,
-/// which the console doesn't count, and the machine's own account only when nobody is signed in. A
-/// task for an account Windows hasn't got is registered and never runs, and a machine's record can
-/// name one: the install made another, the account was renamed or taken away in Windows, or someone
-/// else signs in. The console user is the one whose desktop a session script has to reach, so it
-/// comes first.
-pub(super) fn console_user_script(task: &Task) -> String {
-    let user = task.machine.account();
-    format!(
-        "$u=(Get-CimInstance Win32_ComputerSystem -ea 0).UserName; \
-         if(-not $u){{$u=(Get-Process explorer -IncludeUserName -ea 0 | Sort-Object SessionId | Select -First 1).UserName}}; \
-         if(-not $u){{$u='{user}'}}; {CONSOLE_USER_SAID}"
-    )
-}
-
-/// What starts a session script. A console program started on its own gets a window from the
-/// default terminal, which is Windows Terminal on Windows 11, and the script waits on that window.
-/// While the desktop draws nothing it never comes, so the script hangs. A console with no window
-/// needs nothing from the desktop.
-const SESSION_HOST: &str = "conhost.exe";
-
-/// The session host's arguments: PowerShell in a console with no window, running `file`, whose path
-/// has a space.
-fn session_arguments(file: &str) -> String {
-    format!("--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{file}\"")
-}
-
-/// The script is in the guest's folder by now.
+/// The script is in the guest's folder by now. It runs in the session at Windows' console, or with
+/// nobody there in one signed in by Remote Desktop, and the guest says whose it was, for the log.
 fn run_placed_script(task: &Task, script: SessionScript) -> Result<String> {
     let SessionScript { name, patience, answer_seconds } = script;
-    let user = console_user_script(task);
-    let (file, result) = (in_program(&format!("{name}.ps1")), in_data(&format!("cap\\{name}.txt")));
-    let arguments = session_arguments(&file);
-    // The session can't make files in the guest's folders, so SYSTEM makes its result, empty, and gives
-    // that account alone the right to read and write it.
-    let run = format!(
-        "{user} [IO.File]::WriteAllText('{result}', ''); icacls '{result}' /grant \"${{u}}:(R,W)\" | Out-Null; \
-         $a=New-ScheduledTaskAction -Execute {SESSION_HOST} -Argument '{arguments}'; \
-         $p=New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive; \
-         Register-ScheduledTask -TaskName gh{name} -Action $a -Principal $p -Force | Out-Null; \
-         Start-ScheduledTask gh{name}; $t=0; \
-         while((Get-Item {result}).Length -eq 0 -and $t -lt {patience}){{Start-Sleep 1;$t++}}; \
-         Unregister-ScheduledTask gh{name} -Confirm:$false; Get-Content {result}"
-    );
-    Ok(task.ask_guest(&run, answer_seconds))
+    Ok(task.ask_guest(&session_run(&in_program(&format!("{name}.ps1")), patience), answer_seconds))
+}
+
+/// What has the session's helper run `file`, for up to `patience` seconds.
+fn session_run(file: &str, patience: u32) -> String {
+    format!(
+        ". '{}'\n$r = Invoke-SessionScript -File '{file}' -Seconds {patience}\n\
+         if ($r) {{ \"session user $($r.User)\"; $r.Output }} else {{ '{NO_SESSION}' }}",
+        in_program(SESSION_CLIENT)
+    )
 }
 
 /// Asks the logged-in session, because Windows can stretch an old size over the screen.
@@ -259,11 +231,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_session_script_runs_in_a_console_with_no_window() {
-        assert_eq!(SESSION_HOST, "conhost.exe");
+    fn a_session_script_goes_to_the_sessions_helper_and_says_whose_session_it_ran_in() {
         assert_eq!(
-            session_arguments(r"C:\Program Files\Guesthouse\display.ps1"),
-            r#"--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\Guesthouse\display.ps1""#
+            session_run(r"C:\Program Files\Guesthouse\display.ps1", 25),
+            ". 'C:\\Program Files\\Guesthouse\\session.ps1'\n\
+             $r = Invoke-SessionScript -File 'C:\\Program Files\\Guesthouse\\display.ps1' -Seconds 25\n\
+             if ($r) { \"session user $($r.User)\"; $r.Output } else { 'no session to run it in' }"
         );
     }
 }

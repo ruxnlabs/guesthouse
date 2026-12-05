@@ -24,6 +24,7 @@ mod nv_store;
 mod pair_answer;
 mod screen;
 mod serial_driver;
+mod session;
 mod take_over;
 mod uninstall;
 

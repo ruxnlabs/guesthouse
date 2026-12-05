@@ -85,6 +85,7 @@ impl Tools {
             "'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GuesthouseGuestTools'",
             &quote(&self.scratch.path("key")),
         );
+        assert!(text.contains("$runKey = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run'"));
         let script = self.scratch.path("guest-tools.ps1");
         fs::write(&script, text).unwrap();
         let agent = self.old().join("agent.ps1");
@@ -157,11 +158,20 @@ impl Tools {
                     $rules
                 }}
                 function Set-Acl {{ [CmdletBinding()] param($LiteralPath, $AclObject) Note \"set $(Split-Path -Leaf $AclObject.Of)\" }}
-                function New-ItemProperty {{ [CmdletBinding()] param($Path, $Name, $Value, $PropertyType, [switch]$Force) Note \"entry $Name=$Value\" }}
+                $global:runFile = {run_file}
+                function New-ItemProperty {{
+                    [CmdletBinding()] param($Path, $Name, $Value, $PropertyType, [switch]$Force)
+                    if ($Name -eq 'GuesthouseSession') {{ Set-Content -LiteralPath $global:runFile -Value $Value -NoNewline }}
+                    Note \"entry $Name=$Value\"
+                }}
+                function Get-ItemProperty {{
+                    [CmdletBinding()] param($LiteralPath, $Name)
+                    if ($Name -eq 'GuesthouseSession' -and (Test-Path -LiteralPath $global:runFile)) {{ [pscustomobject]@{{ GuesthouseSession = Get-Content -Raw -LiteralPath $global:runFile }} }}
+                }}
                 function Add-Type {{
-                    [CmdletBinding()] param($TypeDefinition, $ReferencedAssemblies, $OutputAssembly, $OutputType, [switch]$IgnoreWarnings)
+                    [CmdletBinding()] param($Path, $ReferencedAssemblies, $OutputAssembly, $OutputType, [switch]$IgnoreWarnings)
                     if (${compiler_refuses}) {{ throw 'the compiler said no' }}
-                    [IO.File]::WriteAllText($OutputAssembly, $TypeDefinition)
+                    [IO.File]::WriteAllText($OutputAssembly, (($Path | ForEach-Object {{ Get-Content -Raw -LiteralPath $_ }}) -join ' + '))
                     Note \"compiled $(Split-Path -Leaf $OutputAssembly) as $OutputType with $ReferencedAssemblies\"
                 }}
                 $files = @{{ {files}}}
@@ -179,6 +189,7 @@ impl Tools {
                 hand_over_running = guest.hand_over_running,
                 service = guest.service,
                 service_file = quote(&self.scratch.path("service.txt")),
+                run_file = quote(&self.scratch.path("run.txt")),
                 trial_left = guest.trial_left,
                 compiler_refuses = guest.compiler_refuses,
                 script = quote(&script),
@@ -191,13 +202,29 @@ fn did(said: &Said) -> Vec<&str> {
     said.lines().into_iter().filter_map(|line| line.strip_prefix("did: ")).collect()
 }
 
-/// What a start sends, the first time.
-const FIRST: [(&str, &str); 4] = [
+/// What a start sends, the first time. The agent's client of the service only notes what it is asked.
+const FIRST: [(&str, &str); 8] = [
     ("agent.ps1", "agent 1"),
     ("agent-service.cs", "service 1"),
+    ("session-broker.cs", "broker 1"),
+    ("session-helper.cs", "helper 1"),
+    ("session.ps1", "function Send-SessionRequest { Note \"asked $args\" }"),
+    ("sign-in.ps1", "sign in"),
     ("handover.ps1", "hand over"),
     ("uninstall.ps1", "take it out"),
 ];
+
+/// The programs named for their sources that a run left in Program Files.
+fn made(tools: &Tools, name: &str) -> Vec<String> {
+    let mut found: Vec<_> = fs::read_dir(tools.program())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|file| file.starts_with(&format!("{name}-")))
+        .collect();
+    found.sort();
+    found
+}
 
 /// The first line the script says, which comes before what the stand-ins noted.
 fn answer(said: &Said) -> &str {
@@ -215,7 +242,8 @@ fn an_older_guest_gets_the_service_and_a_hand_over() {
     let tools = Tools::new();
     tools.put_old("agent.ps1", "an older agent");
     let said = tools.run(&Guest { old_task: true, ..Guest::default() }, &FIRST);
-    let moved = format!("handing over; moved 1 from {} (agent ", tools.old().display());
+    let moved =
+        format!("handing over; moved 1 from {}; the session helper is new (agent ", tools.old().display());
     assert!(answer(&said).starts_with(&moved), "{said}");
     for (name, text) in FIRST {
         assert_eq!(fs::read_to_string(tools.program().join(name)).unwrap(), text, "{name}");
@@ -229,17 +257,31 @@ fn an_older_guest_gets_the_service_and_a_hand_over() {
         "{programs:?}"
     );
     let exe = tools.program().join(&programs[0]);
-    assert_eq!(fs::read_to_string(&exe).unwrap(), "service 1");
+    assert_eq!(fs::read_to_string(&exe).unwrap(), "service 1 + broker 1", "both sources");
+    let helpers = made(&tools, "guesthouse-session");
+    assert_eq!(helpers.len(), 1, "{helpers:?}");
+    let helper = tools.program().join(&helpers[0]);
+    assert_eq!(fs::read_to_string(&helper).unwrap(), "helper 1");
     let did: Vec<_> = did(&said).into_iter().filter(|line| !line.starts_with("icacls")).collect();
-    assert_eq!(did[0], "compiled guesthouse-agent-new.exe as ConsoleApplication with System.ServiceProcess");
     assert_eq!(
-        did[1],
-        format!("new service GuesthouseAgent Manual \"{}\" \"{}\"", exe.display(), tools.data().display())
+        did[..4],
+        [
+            "compiled guesthouse-agent-new.exe as ConsoleApplication with System.ServiceProcess System.Core",
+            "compiled guesthouse-session-new.exe as WindowsApplication with System.Core",
+            &format!("entry GuesthouseSession=\"{}\"", helper.display()),
+            &format!(
+                "new service GuesthouseAgent Manual \"{}\" \"{}\"",
+                exe.display(),
+                tools.data().display()
+            ),
+        ],
+        "{said}"
     );
     assert_eq!(
-        did[2],
+        did[4],
         "sc failure GuesthouseAgent reset= 86400 actions= restart/5000/restart/10000/restart/30000"
     );
+    assert!(!did_any_of(&did, "asked"), "no helper ran before: {said}");
     let uninstall = format!(
         "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
         tools.program().join("uninstall.ps1").display()
@@ -287,9 +329,9 @@ fn a_new_guest_gets_the_service_and_the_next_start_changes_nothing() {
     }
     let tools = Tools::new();
     let said = tools.run(&Guest::default(), &FIRST);
-    assert!(answer(&said).starts_with("tools installed (agent "), "{said}");
+    assert!(answer(&said).starts_with("tools installed; the session helper is new (agent "), "{said}");
     let did = did(&said);
-    assert!(did[1].starts_with("new service GuesthouseAgent Automatic "), "{said}");
+    assert!(did[3].starts_with("new service GuesthouseAgent Automatic "), "{said}");
     assert!(!did.iter().any(|line| line.contains("guesthouse-handover")), "{said}");
     let said = tools.run(&Guest { service: true, ..Guest::default() }, &FIRST);
     assert!(answer(&said).starts_with("tools current (agent "), "{said}");
@@ -300,7 +342,11 @@ fn a_new_guest_gets_the_service_and_the_next_start_changes_nothing() {
 }
 
 fn did_any(said: &Said, start: &str) -> bool {
-    did(said).iter().any(|line| line.starts_with(start))
+    did_any_of(&did(said), start)
+}
+
+fn did_any_of(did: &[&str], start: &str) -> bool {
+    did.iter().any(|line| line.starts_with(start))
 }
 
 /// A new agent alone is left for the service's agent to take, which it does by ending itself.
@@ -336,7 +382,7 @@ fn new_service_source_is_made_beside_and_handed_over() {
     let programs = tools.programs();
     assert_eq!(programs.len(), 2, "{programs:?}");
     let new = programs.iter().find(|name| !first.contains(name)).unwrap();
-    assert_eq!(fs::read_to_string(tools.program().join(new)).unwrap(), "service 2");
+    assert_eq!(fs::read_to_string(tools.program().join(new)).unwrap(), "service 2 + broker 1");
     let to = format!("-Program \"{}\"", tools.program().join(new).display());
     assert!(
         did(&said).iter().any(|line| line.starts_with("register guesthouse-handover") && line.ends_with(&to)),
@@ -363,6 +409,87 @@ fn a_trial_service_left_behind_goes() {
     assert!(answer(&said).starts_with("tools current"), "{said}");
     let did = did(&said);
     assert_eq!(did[..2], ["stop service GuesthouseAgentTrial", "sc delete GuesthouseAgentTrial"], "{said}");
+}
+
+/// A new program for the session's helper takes the place of the one Windows starts at sign-in, has
+/// the helpers that run the one before end, and that one goes. The same program changes nothing, but
+/// takes away an older one that was left.
+#[test]
+fn a_new_session_helper_has_the_old_ones_end() {
+    if shell().is_none() {
+        return;
+    }
+    let tools = Tools::new();
+    tools.run(&Guest::default(), &FIRST);
+    let first = made(&tools, "guesthouse-session");
+    let said = tools.run(&Guest { service: true, ..Guest::default() }, &FIRST);
+    assert!(answer(&said).starts_with("tools current (agent "), "{said}");
+    assert!(!did_any(&said, "entry GuesthouseSession") && !did_any(&said, "asked"), "{said}");
+    let mut files = FIRST;
+    files[3].1 = "helper 2";
+    let said = tools.run(&Guest { service: true, ..Guest::default() }, &files);
+    assert!(answer(&said).starts_with("tools current; the session helper is new (agent "), "{said}");
+    let now = made(&tools, "guesthouse-session");
+    assert_eq!(now.len(), 1, "the one before goes: {now:?}");
+    assert_ne!(now, first);
+    let helper = tools.program().join(&now[0]);
+    let did = did(&said);
+    let entry = format!("entry GuesthouseSession=\"{}\"", helper.display());
+    let set = did.iter().position(|line| *line == entry).unwrap();
+    assert_eq!(did[set + 1], "asked quit", "{said}");
+    assert!(!did_any_of(&did, "compiled guesthouse-agent"), "the service stays: {said}");
+    // One a helper still held at that start goes at a later one.
+    fs::write(tools.program().join("guesthouse-session-0123456789ab.exe"), "held").unwrap();
+    let said = tools.run(&Guest { service: true, ..Guest::default() }, &files);
+    assert!(answer(&said).starts_with("tools current (agent "), "{said}");
+    assert_eq!(made(&tools, "guesthouse-session"), now, "{said}");
+}
+
+/// The tasks that ran as one account what the session's helper runs now go, at the first start with
+/// the helper, and the size the display driver's take-over ran at is kept for sign-in.ps1. Other
+/// tasks stay.
+#[test]
+fn the_tasks_the_session_helper_replaces_go() {
+    if shell().is_none() {
+        return;
+    }
+    let tools = Tools::new();
+    let take_over = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"C:\\Program Files\\Guesthouse\\idd\\take-over-display.ps1\" 2560 1440 144";
+    let mut guest = Guest { service: true, ..Guest::default() };
+    for (name, runs) in [
+        ("guesthouse-display", take_over),
+        ("gpupv-setmode", "--headless powershell.exe -File \"C:\\Program Files\\Guesthouse\\setmode.ps1\""),
+        (
+            "gpupv-clipboard",
+            "--headless powershell.exe -STA -File \"C:\\Program Files\\Guesthouse\\clipboard.ps1\"",
+        ),
+        (
+            "ghapply-display",
+            "--headless powershell.exe -File \"C:\\Program Files\\Guesthouse\\apply-display.ps1\"",
+        ),
+        ("gpupv-recipe", "--headless powershell.exe -File \"C:\\Program Files\\Guesthouse\\recipe-run.ps1\""),
+        ("someone-elses", "-File C:\\Tools\\backup.ps1"),
+    ] {
+        guest.other_tasks.push((name.to_owned(), runs.to_owned()));
+    }
+    let said = tools.run(&guest, &FIRST);
+    let unregistered: Vec<_> = did(&said).into_iter().filter(|line| line.starts_with("unregister")).collect();
+    assert_eq!(
+        unregistered,
+        [
+            "unregister gpupv-setmode",
+            "unregister guesthouse-display",
+            "unregister gpupv-clipboard",
+            "unregister ghapply-display"
+        ],
+        "{said}"
+    );
+    assert!(answer(&said).contains("; took away the task guesthouse-display; "), "{said}");
+    assert_eq!(fs::read_to_string(tools.data().join("take-over.txt")).unwrap().trim(), "2560 1440 144");
+    // A size the driver's install wrote stays as it is.
+    fs::write(tools.data().join("take-over.txt"), "1920 1080 60").unwrap();
+    tools.run(&guest, &FIRST);
+    assert_eq!(fs::read_to_string(tools.data().join("take-over.txt")).unwrap(), "1920 1080 60");
 }
 
 /// A program that couldn't be made leaves no service, and the agent that serves goes on: the next
@@ -584,31 +711,43 @@ fn what_is_left_of_the_old_folder_goes_later() {
     assert!(!did_any(&said, "icacls"), "{said}");
 }
 
-/// Windows PowerShell compiles the service with .NET Framework's C# 5 compiler, which this checks
-/// under that shell. pwsh has no ServiceBase, so there a stand-in for it checks the rest compiles.
+/// Windows PowerShell compiles the service, of its two sources, and the session's helper with .NET
+/// Framework's C# 5 compiler, which this checks under that shell. pwsh has no ServiceBase, so there a
+/// stand-in for it checks the rest compiles.
 #[test]
-fn the_service_compiles_in_the_guests_shell() {
+fn the_service_and_the_session_helper_compile_in_the_guests_shell() {
     let Some(shell) = shell() else { return };
     let scratch = Scratch::new();
+    let stand = scratch.path("service-base.cs");
+    fs::write(
+        &stand,
+        "namespace System.ServiceProcess { public class ServiceBase { public string ServiceName; public bool CanStop; public bool CanShutdown; \
+         protected virtual void OnStart(string[] args) { } protected virtual void OnStop() { } protected virtual void OnShutdown() { } \
+         public static void Run(ServiceBase service) { } } }",
+    )
+    .unwrap();
     let said = run(
         shell,
         &format!(
             "$ErrorActionPreference = 'Stop'
-            $source = [IO.File]::ReadAllText({source})
+            $service = {service}, {broker}
             if ($PSVersionTable.PSEdition -eq 'Desktop') {{
-                Add-Type -TypeDefinition $source -ReferencedAssemblies System.ServiceProcess -OutputAssembly {exe} -OutputType ConsoleApplication
-                $type = [Reflection.Assembly]::LoadFile({exe}).GetType('Guesthouse.AgentService')
+                Add-Type -Path $service -ReferencedAssemblies System.ServiceProcess, System.Core -OutputAssembly {exe} -OutputType ConsoleApplication
+                Add-Type -Path {helper} -ReferencedAssemblies System.Core -OutputAssembly {helper_exe} -OutputType WindowsApplication
+                $types = [Reflection.Assembly]::LoadFile({exe}).GetType('Guesthouse.AgentService'), [Reflection.Assembly]::LoadFile({helper_exe}).GetType('Guesthouse.SessionHelper')
             }} else {{
-                $stand = 'namespace System.ServiceProcess {{ public class ServiceBase {{ public string ServiceName; public bool CanStop; public bool CanShutdown; ' +
-                    'protected virtual void OnStart(string[] args) {{ }} protected virtual void OnStop() {{ }} protected virtual void OnShutdown() {{ }} ' +
-                    'public static void Run(ServiceBase service) {{ }} }} }}'
-                Add-Type -TypeDefinition ($source + [Environment]::NewLine + $stand)
-                $type = [Guesthouse.AgentService]
+                Add-Type -Path ($service + {stand})
+                Add-Type -Path {helper}
+                $types = [Guesthouse.AgentService], [Guesthouse.SessionHelper]
             }}
-            $type.GetMethod('Main').ToString()",
-            source = quote(&guest_script("agent-service.cs")),
+            $types | ForEach-Object {{ $_.GetMethod('Main').ToString() }}",
+            service = quote(&guest_script("agent-service.cs")),
+            broker = quote(&guest_script("session-broker.cs")),
+            helper = quote(&guest_script("session-helper.cs")),
+            stand = quote(&stand),
             exe = quote(&scratch.path("guesthouse-agent.exe")),
+            helper_exe = quote(&scratch.path("guesthouse-session.exe")),
         ),
     );
-    assert_eq!(said.last(), "Void Main(System.String[])", "{said}");
+    assert_eq!(said.lines(), ["Void Main(System.String[])"; 2], "{said}");
 }

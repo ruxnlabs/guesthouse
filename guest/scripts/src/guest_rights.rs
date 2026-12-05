@@ -171,102 +171,45 @@ fn the_repair_leaves_the_token_to_its_own_rules() {
     assert_eq!(said.lines(), ["rules of agent.ps1"], "{said}");
 }
 
-/// A session script's file: the SID's accounts may read and write it, and not take it away.
-#[cfg(windows)]
+/// A guest from before had the account at the console given the token by a helper's start. Each
+/// start's repair takes every grant of the token's own away and gives it SYSTEM's and the
+/// administrators' alone. Windows' rules are stood in.
 #[test]
-fn a_session_file_is_the_accounts_to_write_and_not_to_take_away() {
+fn a_grant_of_the_token_from_before_goes() {
     let Some(shell) = shell() else { return };
     let scratch = Scratch::new();
-    let file = scratch.path("setmode.txt");
+    let token = scratch.path("token.txt");
+    std::fs::write(&token, "token").unwrap();
     let said = run_with(
         shell,
-        &["Get-Sid", "Get-Rule", "Grant-SessionFile"],
+        &["Set-TokenRules"],
         &format!(
-            "$file = {}
-            $me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-            Grant-SessionFile $file $me.User.Value
-            \"empty $((Get-Item -LiteralPath $file).Length -eq 0)\"
-            foreach ($rule in (Get-Acl -LiteralPath $file).GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier])) {{
-                if ($rule.IdentityReference.Value -ne $me.User.Value) {{ continue }}
-                \"write $([bool]($rule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::WriteData))\"
-                \"delete $([bool]($rule.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::Delete))\"
-            }}",
-            quote(&file)
+            "function Get-Sid([string]$Sid) {{ $Sid }}
+            function Get-Rule($Who, [string]$Rights) {{ \"$Who $Rights\" }}
+            function Get-Acl {{
+                $rules = [pscustomobject]@{{ Rules = [System.Collections.ArrayList]@('S-1-5-21-1-2-3-1001 Read', 'S-1-5-18 FullControl') }}
+                $rules | Add-Member -MemberType ScriptMethod -Name SetOwner -Value {{ }}
+                $rules | Add-Member -MemberType ScriptMethod -Name SetAccessRuleProtection -Value {{ param($Protect, $Keep) \"protected $Protect, kept $Keep\" }}
+                $rules | Add-Member -MemberType ScriptMethod -Name GetAccessRules -Value {{ @($this.Rules) }}
+                $rules | Add-Member -MemberType ScriptMethod -Name RemoveAccessRuleSpecific -Value {{ param($Rule) $this.Rules.Remove($Rule) }}
+                $rules | Add-Member -MemberType ScriptMethod -Name AddAccessRule -Value {{ param($Rule) [void]$this.Rules.Add($Rule) }}
+                $rules
+            }}
+            function Set-Acl {{ param($LiteralPath, $AclObject) $AclObject.Rules }}
+            Set-TokenRules {token} 'S-1-5-32-544'",
+            token = quote(&token)
         ),
     );
-    assert_eq!(said.code, Some(0), "{said}");
-    assert_eq!(said.lines(), ["empty True", "write True", "delete False"], "{said}");
-}
-
-/// Logon tasks as `tasks` has them, with Task Scheduler and the users' group's name stood in, so
-/// nothing here registers one. Every task is looked at twice, as at two starts. A change is said as
-/// `set NAME PATH GROUP TRIGGERS`.
-fn logon_tasks_after(shell: &str, tasks: &str) -> Said {
-    const STAND_INS: &str = r#"
-function Get-Sid([string]$Sid) {
-    if ($Sid -ne 'S-1-5-32-545') { throw "asked for $Sid" }
-    [pscustomobject]@{ Value = $Sid } | Add-Member -PassThru ScriptMethod Translate { [pscustomobject]@{ Value = 'BUILTIN\Users' } }
-}
-function Trigger([string]$Class, [string]$User) {
-    [pscustomobject]@{ CimClass = [pscustomobject]@{ CimClassName = "MSFT_Task${Class}Trigger" }; UserId = $User }
-}
-function Task([string]$Group, $Triggers) {
-    [pscustomobject]@{ TaskPath = '\'; Principal = [pscustomobject]@{ GroupId = $Group }; Triggers = $Triggers }
-}
-function Get-ScheduledTask($TaskName, $ErrorAction) { if ($tasks.ContainsKey($TaskName)) { $tasks[$TaskName] } }
-function New-ScheduledTaskTrigger([switch]$AtLogOn, $ErrorAction) { Trigger 'Logon' '' }
-function New-ScheduledTaskPrincipal($GroupId, $ErrorAction) { [pscustomobject]@{ GroupId = $GroupId } }
-function Set-ScheduledTask($InputObject, $ErrorAction) {
-    if ($ErrorAction -ne 'Stop') { throw 'a failed change would go unseen' }
-    $name = $tasks.Keys | Where-Object { [object]::ReferenceEquals($tasks[$_], $InputObject) }
-    $triggers = @($InputObject.Triggers | ForEach-Object { "$($_.CimClass.CimClassName -replace 'MSFT_Task|Trigger$'):$($_.UserId)" })
-    Write-Host "set $name $($InputObject.TaskPath) $($InputObject.Principal.GroupId) $($triggers -join ',')"
-}
-"#;
-    run(
-        shell,
-        &format!(
-            "$ErrorActionPreference = 'Stop'\n{}{STAND_INS}$tasks = @{{ {tasks} }}\n\
-             foreach ($pass in 1, 2) {{ foreach ($name in 'gpupv-setmode', 'guesthouse-display') {{ Set-LogonTaskForEveryone $name }} }}",
-            functions_from(&rights_script(), &["Set-LogonTaskForEveryone"])
-        ),
-    )
-}
-
-/// A task made for the install's account comes to run for whoever signs in, once, with its other
-/// triggers kept, and so does one half moved. One that already does, one with no logon trigger and
-/// one that isn't there are left alone.
-#[test]
-fn a_logon_task_comes_to_run_for_whoever_signs_in() {
-    let Some(shell) = shell() else { return };
-    let for_one = "Task '' @((Trigger 'Logon' 'PC\\gpupv'), (Trigger 'Boot' ''))";
-    let said = logon_tasks_after(shell, &format!("'gpupv-setmode' = {for_one}"));
-    assert_eq!(said.code, Some(0), "{said}");
     assert_eq!(
         said.lines(),
-        ["set gpupv-setmode \\ BUILTIN\\Users Boot:,Logon:", "gpupv-setmode runs for whoever signs in"],
+        [
+            "protected True, kept False",
+            "S-1-5-18 FullControl",
+            "S-1-5-32-544 FullControl",
+            "S-1-5-32-544 FullControl"
+        ],
         "{said}"
     );
-    for half in ["Task 'Users' @(Trigger 'Logon' 'PC\\gpupv')", "Task '' @(Trigger 'Logon' '')"] {
-        let said = logon_tasks_after(shell, &format!("'guesthouse-display' = {half}"));
-        assert_eq!(said.code, Some(0), "{said}");
-        assert_eq!(
-            said.lines(),
-            [
-                "set guesthouse-display \\ BUILTIN\\Users Logon:",
-                "guesthouse-display runs for whoever signs in"
-            ],
-            "{half}{said}"
-        );
-    }
-    let for_everyone = "Task 'Users' @(Trigger 'Logon' '')";
-    let no_logon = "Task '' @(Trigger 'Boot' '')";
-    let said = logon_tasks_after(
-        shell,
-        &format!("'gpupv-setmode' = {for_everyone}; 'guesthouse-display' = {no_logon}"),
-    );
-    assert_eq!(said.code, Some(0), "{said}");
-    assert!(said.lines().is_empty(), "{said}");
 }
 
 /// Setup's values as Windows keeps them under HKLM\SYSTEM\Setup, made up, so nothing reads the

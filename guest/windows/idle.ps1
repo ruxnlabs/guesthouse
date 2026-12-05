@@ -1,6 +1,6 @@
 # Sent by the host through the agent to read how busy this Windows is, with $helper, the file
-# idle-input.ps1 in Base64, put first. It only reads. The one thing it does is a task in the user's
-# session that lives for a moment and is removed: only a program there can see that session's input.
+# idle-input.ps1 in Base64, put first. It only reads. The one thing it does is have the helper in the
+# user's session run idle-input.ps1 there: only a program there can see that session's input.
 # Everything it says is in lines of our own, as Windows' words change with its language, and the host
 # takes the layout and no word of Windows' own:
 #   sessions ok|failed, then s|ID|STATE|STATION for each session, by Windows' numbers and station names
@@ -37,10 +37,7 @@ public static class GpupvSessions {
 }
 
 $idleCharsKept = 150
-$idleWaitSteps = 40
-$idleTask = 'gpupv-idle-input'
 $idleHelper = 'C:\Program Files\Guesthouse\idle-input.ps1'
-$idleResult = Join-Path ([Environment]::GetFolderPath('CommonDocuments')) 'gpupv-idle-input.txt'
 
 try {
     $idleSessions = [GpupvSessions]::List()
@@ -59,23 +56,11 @@ try {
 } catch { 'power failed' }
 
 try {
-    $idleUser = (Get-Process explorer -IncludeUserName -ea 0 | Sort-Object SessionId | Select-Object -First 1).UserName
-    if (-not $idleUser) { 'input nobody' } else {
-        Remove-Item -LiteralPath $idleResult -ea 0
-        [IO.File]::WriteAllBytes($idleHelper, [Convert]::FromBase64String($helper))
-        $idleAction = New-ScheduledTaskAction -Execute conhost.exe -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$idleHelper`" -Out $idleResult"
-        $idlePrincipal = New-ScheduledTaskPrincipal -UserId $idleUser -LogonType Interactive
-        $idleSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 1)
-        Register-ScheduledTask -TaskName $idleTask -Action $idleAction -Principal $idlePrincipal -Settings $idleSettings -Force | Out-Null
-        Start-ScheduledTask -TaskName $idleTask
-        $idleSeconds = $null
-        for ($idleStep = 0; $idleStep -lt $idleWaitSteps -and -not $idleSeconds; $idleStep++) {
-            Start-Sleep -Milliseconds 250
-            if (Test-Path -LiteralPath $idleResult) { $idleSeconds = (Get-Content -LiteralPath $idleResult -Raw -ea 0).Trim() }
-        }
-        if ($idleSeconds -match '^[0-9]+$') { "input $idleSeconds" } else { 'input failed' }
-    }
+    . 'C:\Program Files\Guesthouse\session.ps1'
+    [IO.File]::WriteAllBytes($idleHelper, [Convert]::FromBase64String($helper))
+    $idleRun = Invoke-SessionScript -File $idleHelper -Seconds 10
+    $idleSeconds = "$($idleRun.Output)".Trim()
+    if (-not $idleRun) { 'input nobody' } elseif ($idleSeconds -match '^[0-9]+$') { "input $idleSeconds" } else { 'input failed' }
 } catch { 'input failed' } finally {
-    Unregister-ScheduledTask -TaskName $idleTask -Confirm:$false -ea 0
-    Remove-Item -LiteralPath $idleResult, $idleHelper -ea 0
+    Remove-Item -LiteralPath $idleHelper -ea 0
 }

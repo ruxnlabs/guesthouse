@@ -6,7 +6,7 @@ use guesthouse_app_core::app_windows::source::{SOURCE_PARTS, read_source};
 use std::fs;
 use std::path::PathBuf;
 
-const SENT_TO_THE_GUEST: [&str; 42] = [
+const SENT_TO_THE_GUEST: [&str; 46] = [
     "SetupComplete.cmd",
     "agent-service.cs",
     "agent.ps1",
@@ -41,9 +41,13 @@ const SENT_TO_THE_GUEST: [&str; 42] = [
     "nvme-ready.ps1",
     "scan-exclusions.ps1",
     "serial-driver.ps1",
+    "session-broker.cs",
+    "session-helper.cs",
+    "session.ps1",
     "setmode.ps1",
     "setup.ps1",
     "share-start.ps1",
+    "sign-in.ps1",
     "uninstall.ps1",
     "window-size-ask.ps1",
     "window-size-start.ps1",
@@ -242,31 +246,30 @@ fn the_account_is_named_by_the_host_everywhere_the_scripts_need_it() {
 
 /// The tasks the guest runs at each sign-in run for whoever signs in, as the users' group: the
 /// install's account may be gone, or never be the one used. guest-rights.ps1 moves older guests' too.
+/// What runs at each sign-in runs from the helper Windows starts in every session, not from tasks
+/// for one account or group, and writes nothing a user may change: what it says goes back to the
+/// helper, and the agent's service keeps it.
 #[test]
-fn the_logon_tasks_run_for_whoever_signs_in() {
+fn what_runs_at_sign_in_is_the_session_helpers() {
     let take_over = guest_file("../drivers/windows-display/setup/install-take-over.ps1");
-    for path in [guest_file("finish.ps1"), take_over] {
+    for path in [guest_file("finish.ps1"), take_over.clone()] {
         let script = fs::read_to_string(&path).unwrap();
-        let name = path.display();
-        assert!(script.contains("New-ScheduledTaskTrigger -AtLogOn\n"), "{name} names whose logon");
-        assert!(script.contains("New-ScheduledTaskPrincipal -GroupId $users"), "{name}");
-        assert!(script.contains("SecurityIdentifier 'S-1-5-32-545'"), "{name} finds the group by its number");
+        assert!(!script.contains("Register-ScheduledTask"), "{} makes a task", path.display());
     }
+    let install = fs::read_to_string(take_over).unwrap();
+    assert!(install.contains("take-over.txt"), "the take-over's size is kept for sign-in.ps1");
+    let sign_in = fs::read_to_string(guest_file("sign-in.ps1")).unwrap();
+    assert!(sign_in.contains("take-over.txt") && sign_in.contains("setmode.ps1"), "{sign_in}");
     let rights = fs::read_to_string(guest_file("guest-rights.ps1")).unwrap();
     assert!(!rights.contains("@USER@"), "the rights name no account");
-    assert!(rights.contains("foreach ($name in 'gpupv-setmode', 'guesthouse-display')"));
-    assert!(rights.contains("Grant-SessionFile (Join-Path $data 'cap\\display.log') $interactive"));
-    let take_over =
+    for gone in ["Grant-SessionFile", "Set-LogonTaskForEveryone", "S-1-5-4"] {
+        assert!(!rights.contains(gone), "the rights still have {gone}");
+    }
+    let shown =
         fs::read_to_string(guest_file("../drivers/windows-display/setup/take-over-display.ps1")).unwrap();
-    assert!(
-        take_over.contains("[string]$Log = 'C:\\ProgramData\\Guesthouse\\cap\\display.log'"),
-        "its log is the one made for it"
-    );
+    assert!(!shown.contains("$Log") && !shown.contains("Out-File"), "the take-over writes no file");
     let report = fs::read_to_string(guest_file("report.ps1")).unwrap();
-    assert!(report.contains("'display.log' = 'C:\\ProgramData\\Guesthouse\\cap\\display.log'"));
-    // Windows refuses a task changed with -Principal: it keeps the account beside the group.
-    assert!(rights.contains("Set-ScheduledTask -InputObject $task -ErrorAction Stop"));
-    assert!(!rights.contains("Set-ScheduledTask -TaskName"));
+    assert!(report.contains("'sign-in.log' = 'C:\\ProgramData\\Guesthouse\\cap\\sign-in.log'"));
 }
 
 /// Windows names its groups in its own language, so a script that asks for one by its English
@@ -329,7 +332,8 @@ fn no_token_is_kept_in_the_folder() {
 /// terminal, which is Windows Terminal on Windows 11, and Windows Terminal doesn't hide it for
 /// -WindowStyle Hidden: an empty PowerShell window stays open as long as the helper runs. Each one
 /// starts PowerShell in a console with no window instead. The agent and the hand-over to its service
-/// run as SYSTEM, with no desktop.
+/// run as SYSTEM, with no desktop, and the task that starts a session's helper late runs the helper,
+/// a Windows program with no window.
 #[test]
 fn no_task_in_the_user_s_session_opens_a_window() {
     for name in SENT_TO_THE_GUEST.iter().filter(|name| name.ends_with(".ps1")) {
@@ -341,6 +345,10 @@ fn no_task_in_the_user_s_session_opens_a_window() {
             }
             if *name == "handover.ps1" {
                 assert!(script.contains("Set-ScheduledTask -TaskName $oldTask -Action"), "{line}");
+                continue;
+            }
+            if *name == "session.ps1" {
+                assert!(line.contains("-Execute $program -Argument '/late'"), "{line}");
                 continue;
             }
             assert!(

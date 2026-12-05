@@ -125,7 +125,7 @@ if ($ours) {
     if ($others.Count -gt 0 -or -not ($ours.Flags -band $primaryDevice)) {
         # Told a mode it hasn't got, Windows leaves ours at 800x600, where a later change fails.
         $firstHz = if (Has-Mode $ours.Name) { $hz } else { $safeHz }
-        & $takeOver $width $height $firstHz
+        $said += @(& $takeOver $width $height $firstHz)
         $ours = Our-Display
     }
     $now = Current-Mode $ours.Name
@@ -150,4 +150,4 @@ if ($ours) {
     $now = Current-Mode ([NullString]::Value)
     $said += "screen basic $($now.W)x$($now.H) $($now.Freq) hdr 0"
 }
-$said | Out-File C:\ProgramData\Guesthouse\cap\apply-display.txt -Encoding ascii
+$said

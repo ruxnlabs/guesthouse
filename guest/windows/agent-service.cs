@@ -13,6 +13,8 @@
 // One that ends any other way is started again after a wait that grows while it keeps ending. The
 // agent is in a job of its own, which ends it when the service goes, so no agent is left holding the
 // port; what the agent starts leaves the job and runs on, as it did under the task before.
+//
+// It also keeps the pipes the agent reaches the users' sessions by (session-broker.cs).
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -37,6 +39,7 @@ namespace Guesthouse
 
         readonly string agent;
         readonly string log;
+        readonly SessionBroker broker;
         readonly ManualResetEvent stopping = new ManualResetEvent(false);
         readonly AutoResetEvent ended = new AutoResetEvent(false);
         readonly object logLock = new object();
@@ -51,6 +54,7 @@ namespace Guesthouse
             CanShutdown = true;
             agent = Path.Combine(programFolder, "agent.ps1");
             log = Path.Combine(dataFolder, "agent-service.log");
+            broker = new SessionBroker(programFolder, dataFolder, Log);
         }
 
         // The service's command line names the folder its log goes in; the agent is beside the program.
@@ -64,6 +68,7 @@ namespace Guesthouse
         protected override void OnStart(string[] args)
         {
             job = Native.MakeJob();
+            broker.Start();
             worker = new Thread(Run);
             worker.IsBackground = true;
             worker.Start();
@@ -73,6 +78,7 @@ namespace Guesthouse
         {
             stopping.Set();
             if (worker != null) worker.Join(StopWaitMs * 2);
+            broker.Stop();
         }
 
         protected override void OnShutdown()

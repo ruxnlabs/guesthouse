@@ -1,6 +1,6 @@
 # Takes Guesthouse's own part out of this Windows: what Apps & features runs for "Guesthouse guest
-# tools". The agent's service, the tasks and firewall rules Guesthouse made, its folders and its entry
-# there go, but for what the Mac host puts in the same folders, which is its own. Drivers stay, as Windows' own devices use them: the serial port's, the display's and
+# tools". The agent's service, the helper Windows starts in each session and its Run value, the
+# tasks and firewall rules Guesthouse made, its folders and its entry there go, but for what the Mac host puts in the same folders, which is its own. Drivers stay, as Windows' own devices use them: the serial port's, the display's and
 # NVIDIA's, and so do Remote Desktop and SSH as the machine was set up. The app can't reach a Windows
 # without its agent, so a VM of it then only starts as a plain one. Runs as an administrator, and asks
 # Windows for one when it isn't. A test names other folders and keys.
@@ -8,7 +8,8 @@ param(
     [switch]$Quiet,
     [string]$Program = (Join-Path $env:ProgramFiles 'Guesthouse'),
     [string[]]$Data = @((Join-Path $env:ProgramData 'Guesthouse'), 'C:\gpupv'),
-    [string]$UninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GuesthouseGuestTools'
+    [string]$UninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GuesthouseGuestTools',
+    [string]$RunKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
 )
 $principal = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -58,6 +59,12 @@ foreach ($name in 'GuesthouseAgent', 'GuesthouseAgentTrial') {
     Stop-Service -Name $name -Force -ErrorAction SilentlyContinue
     & sc.exe delete $name | Out-Null
     if ($name -eq 'GuesthouseAgent') { 'removed the service' }
+}
+
+# The session helper's, so no new session starts one. The Mac host's own value stays.
+if ($null -ne (Get-ItemProperty -LiteralPath $RunKey -Name 'GuesthouseSession' -ErrorAction SilentlyContinue)) {
+    Remove-ItemProperty -LiteralPath $RunKey -Name 'GuesthouseSession' -Force -ErrorAction SilentlyContinue
+    'removed the session helper from sign-in'
 }
 
 # Guesthouse's tasks have its names, or run something in its folders. What they run is stopped with

@@ -146,11 +146,12 @@ fn a_gpu_machine_starts_through_the_same_host_and_sets_up_its_desktop() {
     assert!(asked[1].2.contains("Win32_VideoController"), "the GPU is checked before anything else");
     assert!(asked[2].2.contains("DEVPKEY"), "then the display driver");
     assert!(asked[3].2.contains("WriteAllBytes"), "a script goes to the guest first");
-    assert!(asked[4].2.contains("New-ScheduledTaskPrincipal"), "and runs in the user's session");
+    assert!(asked[4].2.contains("Invoke-SessionScript"), "and runs in the user's session");
 }
 
 /// A guest made before its folder had rights of its own gets them at its next start, as soon as the
-/// agent answers, and a script for the user's session writes only to the file SYSTEM made for it.
+/// agent answers, and a script for the user's session goes to the session's helper, with no file of
+/// the guest's given to the user.
 #[test]
 fn a_start_puts_the_guest_folders_rights_right_first() {
     let scratch = Scratch::new();
@@ -183,13 +184,11 @@ fn a_start_puts_the_guest_folders_rights_right_first() {
     assert_eq!(asked[0].2, "move the password\nkeep the folder", "it names no account");
     assert!(asked[2].2.contains("Win32_VideoController"), "{}", asked[2].2);
     let session = &asked[5].2;
-    assert!(session.contains("New-ScheduledTaskPrincipal"), "{session}");
-    let result = "C:\\ProgramData\\Guesthouse\\cap\\apply-display.txt";
-    let made = session
-        .find(&format!("[IO.File]::WriteAllText('{result}', ''); icacls '{result}' /grant \"${{u}}:(R,W)\""));
-    let run = session.find("Start-ScheduledTask");
-    assert!(made.is_some() && made < run, "{session}");
-    assert!(session.contains(&format!("while((Get-Item {result}).Length -eq 0")), "{session}");
+    assert!(
+        session.contains("Invoke-SessionScript -File 'C:\\Program Files\\Guesthouse\\apply-display.ps1'"),
+        "{session}"
+    );
+    assert!(!session.contains("icacls"), "{session}");
     let log = fs::read_to_string(context.paths.log_file()).unwrap_or_default();
     assert!(log.contains("guest rights: C:\\Program Files\\Guesthouse: SYSTEM and admin"), "{log}");
 }

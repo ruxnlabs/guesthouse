@@ -1,8 +1,5 @@
-# Run once by idle.ps1 in the user's session, as that user, and only there can Windows say when this
-# session last had a key or the mouse. It writes the seconds since then to the file it is given, and
-# leaves nothing else. It writes to a name of its own first, so the file that idle.ps1 waits for is
-# whole when it appears.
-param([string]$Out)
+# Run once by idle.ps1 in the user's session, as that user, by the session's helper, and only there can
+# Windows say when this session last had a key or the mouse. It says the seconds since then.
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -23,8 +20,4 @@ public static class GpupvInput {
 }
 '@
 $milliseconds = [GpupvInput]::Milliseconds()
-if ($milliseconds -ge 0) {
-    $partial = "$Out.part"
-    Set-Content -LiteralPath $partial -Value ([math]::Floor($milliseconds / 1000)) -Encoding Ascii
-    Move-Item -LiteralPath $partial -Destination $Out -Force
-}
+if ($milliseconds -ge 0) { [math]::Floor($milliseconds / 1000) }

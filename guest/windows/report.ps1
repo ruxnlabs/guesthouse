@@ -12,17 +12,14 @@ $mostEvents = 300
 # after the first, so the whole message is kept, up to this many characters.
 $mostMessage = 800
 $eventDays = 7
-# The logs Guesthouse's guest pieces write: setup, the NVIDIA driver files, the display driver's
-# take-over and the mode and display checks.
+# The logs Guesthouse's guest pieces write: setup, the NVIDIA driver files, the agent's service, and
+# what ran at each sign-in, the display driver's take-over and the basic display's mode.
 $logs = [ordered]@{
     'setup-out.log' = 'C:\ProgramData\Guesthouse\setup-out.log'
     'setup.log' = 'C:\ProgramData\Guesthouse\setup.log'
     'nv-files.log' = 'C:\ProgramData\Guesthouse\nv-files.log'
-    'display.log' = 'C:\ProgramData\Guesthouse\cap\display.log'
-    # Where the take-over wrote before, as the first account to sign in.
-    'display-before.log' = (Join-Path $env:ProgramData 'Guesthouse\display.log')
-    'setmode.txt' = 'C:\ProgramData\Guesthouse\cap\setmode.txt'
-    'display.txt' = 'C:\ProgramData\Guesthouse\cap\display.txt'
+    'agent-service.log' = 'C:\ProgramData\Guesthouse\agent-service.log'
+    'sign-in.log' = 'C:\ProgramData\Guesthouse\cap\sign-in.log'
 }
 # Who writes about the display stack in the System log. 4101 is a driver that stopped answering and
 # was recovered, the timeout and reset a device-removed error follows from.

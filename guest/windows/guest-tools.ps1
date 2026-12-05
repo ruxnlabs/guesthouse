@@ -1,6 +1,7 @@
 # Guesthouse's own part of the guest: the agent, the service that runs it, the script that hands the
-# agent over to that service, and the uninstaller, in Program Files, where only SYSTEM and
-# administrators can change them, with an entry in Apps & features. Setup runs it from the disc, and
+# agent over to that service, the helper Windows starts in each user's session, and the uninstaller,
+# in Program Files, where only SYSTEM and administrators can change them, with an entry in Apps &
+# features. Setup runs it from the disc, and
 # the host sends it at every start, through the agent. What comes first: $files, each file's name and
 # its bytes, and $version, the app's, which setup doesn't have; from a start also $refresh, scripts
 # that tasks at sign-in run, which are written only where the guest has a copy. Setup starts the
@@ -21,6 +22,12 @@
 # the service runs the agent, and a later start what was left in it. Until then everything from
 # before is where it was, so a guest whose move failed goes on as before, and the next start tries
 # again.
+#
+# The helper in each session (session-helper.cs) does what tasks registered for one account did
+# before: the sign-in tasks gpupv-setmode and guesthouse-display, the tasks the viewer's helpers ran
+# in, and the ones a start ran its scripts on the desktop with. Those go. Windows starts the helper at
+# each sign-in from the Run key; a new program for it has the old helpers end, and the agent starts
+# the new one in a session that has none when it next needs it.
 $ErrorActionPreference = 'Stop'
 $program = Join-Path $env:ProgramFiles 'Guesthouse'
 $data = Join-Path $env:ProgramData 'Guesthouse'
@@ -30,6 +37,13 @@ $trialName = 'GuesthouseAgentTrial'
 $oldTask = 'gpupv-agent'
 $handoverTask = 'guesthouse-handover'
 $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GuesthouseGuestTools'
+$runKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+$sessionValue = 'GuesthouseSession'
+# The service is made of these two sources together.
+$serviceSources = 'agent-service.cs', 'session-broker.cs'
+# What ran as one account before, and the session's helper does now.
+$replacedTasks = 'gpupv-setmode', 'guesthouse-display', 'gpupv-clipboard', 'gpupv-files', 'gpupv-window-size',
+    'gpupv-app-windows', 'gpupv-idle-input', 'gpupv-share', 'ghdisplay', 'ghsetmode', 'ghapply-display'
 
 # Writes the file when its bytes differ, by way of a new file, as one the disc left is read-only.
 function Set-FileBytes([string]$Path, [byte[]]$Bytes) {
@@ -44,6 +58,20 @@ function Set-FileBytes([string]$Path, [byte[]]$Bytes) {
 
 # What else this did, after what it says.
 function Get-Notes { if ($notes) { '; ' + ($notes -join '; ') } }
+
+# A program compiled from sources in the program folder, named for them, unless it is there already.
+function Get-Program([string]$Name, [string[]]$Sources, [string]$Kind, [string[]]$References) {
+    $bytes = [byte[]]@(foreach ($source in $Sources) { $files[$source] })
+    $made = Join-Path $program ('{0}-{1}.exe' -f $Name, (Get-Hash $bytes).Substring(0, 12).ToLowerInvariant())
+    if (-not (Test-Path -LiteralPath $made)) {
+        $making = Join-Path $program "$Name-new.exe"
+        Remove-Item -LiteralPath $making -Force -ErrorAction SilentlyContinue
+        Add-Type -Path @($Sources | ForEach-Object { Join-Path $program $_ }) -ReferencedAssemblies $References `
+            -OutputAssembly $making -OutputType $Kind -IgnoreWarnings
+        Move-Item -LiteralPath $making -Destination $made -Force
+    }
+    $made
+}
 
 function Get-Hash([byte[]]$Bytes) {
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -119,6 +147,43 @@ function Get-TaskScript($Task) {
     }
 }
 
+# Has Windows start the helper in each session at sign-in. A new program has the helpers that run
+# the one before end, and that one goes once nothing runs it; the agent starts the new one where it
+# needs one. Says so when the program is new.
+function Set-SessionHelper([string]$Made) {
+    $command = '"{0}"' -f $Made
+    $before = (Get-ItemProperty -LiteralPath $runKey -Name $sessionValue -ErrorAction SilentlyContinue).$sessionValue
+    $new = $before -ne $command
+    if ($new) {
+        New-ItemProperty -Path $runKey -Name $sessionValue -Value $command -PropertyType String -Force | Out-Null
+        if ($before) {
+            . (Join-Path $program 'session.ps1')
+            [void](Send-SessionRequest 'quit')
+            # Each ends once it has answered, and its program can only go once it has.
+            for ($i = 0; $i -lt 20 -and @(Get-Process -Name 'guesthouse-session-*' -ErrorAction SilentlyContinue | Where-Object Path -ne $Made).Count; $i++) {
+                Start-Sleep -Milliseconds 250
+            }
+        }
+    }
+    # Also at a later start, for one a helper still held then.
+    foreach ($old in @(Get-ChildItem -LiteralPath $program -Filter 'guesthouse-session-*.exe' -ErrorAction SilentlyContinue)) {
+        if ($old.FullName -ne $Made) { Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue }
+    }
+    if ($new) { 'the session helper is new' }
+}
+
+# The size the display driver's take-over task ran at, which sign-in.ps1 now reads, unless the driver's
+# install wrote it already. A task something else wrapped doesn't show it, and gets the take-over's own.
+function Save-TakeOverSize($Task) {
+    $file = Join-Path $data 'take-over.txt'
+    if (Test-Path -LiteralPath $file) { return }
+    $size = '1920 1080 60'
+    foreach ($action in @($Task.Actions)) {
+        if ("$($action.Arguments)" -match 'take-over-display\.ps1"?\s+(\d+)\s+(\d+)\s+(\d+)') { $size = "$($Matches[1]) $($Matches[2]) $($Matches[3])" }
+    }
+    Set-Content -LiteralPath $file -Value $size -Encoding ascii
+}
+
 # The program a service runs, from its command line: "PROGRAM" "DATA".
 function Get-ServiceProgram([string]$Name) {
     $service = Get-CimInstance Win32_Service -Filter "Name = '$Name'" -ErrorAction SilentlyContinue
@@ -158,14 +223,14 @@ try {
 
     # The service's program is named for its source, so new source makes a program of its own, beside
     # the one the service runs, which the hand-over then has the service run.
-    $source = $files['agent-service.cs']
-    $serviceProgram = Join-Path $program ('guesthouse-agent-{0}.exe' -f (Get-Hash $source).Substring(0, 12).ToLowerInvariant())
-    if (-not (Test-Path -LiteralPath $serviceProgram)) {
-        $making = Join-Path $program 'guesthouse-agent-new.exe'
-        Remove-Item -LiteralPath $making -Force -ErrorAction SilentlyContinue
-        Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString($source)) -ReferencedAssemblies System.ServiceProcess `
-            -OutputAssembly $making -OutputType ConsoleApplication -IgnoreWarnings
-        Move-Item -LiteralPath $making -Destination $serviceProgram -Force
+    $serviceProgram = Get-Program 'guesthouse-agent' $serviceSources ConsoleApplication System.ServiceProcess, System.Core
+    $notes += @(Set-SessionHelper (Get-Program 'guesthouse-session' @('session-helper.cs') WindowsApplication System.Core))
+    foreach ($name in $replacedTasks) {
+        $replaced = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $replaced) { continue }
+        if ($name -eq 'guesthouse-display') { Save-TakeOverSize $replaced }
+        Unregister-ScheduledTask -TaskName $name -Confirm:$false
+        $notes += "took away the task $name"
     }
 
     $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue

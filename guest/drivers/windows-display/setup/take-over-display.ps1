@@ -1,10 +1,10 @@
-# Makes our indirect display the only display. Runs at logon in the user's session, as Windows only lets a session change this.
+# Makes our indirect display the only display. Runs at sign-in in the user's session, as Windows only lets a session change this.
 # It does nothing once that's so: Windows remembers the arrangement, for this set of monitors, in its own database.
 # Nor beside a display on a real GPU: see Is-Real-Gpu.
-# Usage: take-over-display.ps1 WIDTH HEIGHT HZ LOG
-# The log is in the guest's folder, whose file SYSTEM makes for whoever signs in (guest-rights.ps1). One
-# in ProgramData would be the first account's, and nobody else's to write.
-param([int]$Width = 1920, [int]$Height = 1080, [int]$Hz = 60, [string]$Log = 'C:\ProgramData\Guesthouse\cap\display.log')
+# Usage: take-over-display.ps1 WIDTH HEIGHT HZ
+# It says what it did, with the time, and whatever ran it keeps that: the session's helper in the
+# guest's sign-in log, or the host in its own log.
+param([int]$Width = 1920, [int]$Height = 1080, [int]$Hz = 60)
 # Ours is the adapter whose monitor is the driver's (its EDID's GHS0001). Not the name, as remoteman's
 # display is called "RDPUDD Chained DD" too.
 $ourMonitor = 'MONITOR\GHS0001\*'
@@ -33,8 +33,7 @@ public class Screens {
 }
 '@
 Add-Type $source
-New-Item -ItemType Directory -Force (Split-Path $Log) | Out-Null
-function Say($text) { "$(Get-Date -Format s) $text" | Out-File $Log -Append -Encoding ascii }
+function Say($text) { "$(Get-Date -Format s) $text" }
 
 function All-Displays {
     for ($i = 0; $i -lt 16; $i++) {

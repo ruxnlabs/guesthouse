@@ -1,8 +1,10 @@
 # Sent by the host through the agent, which runs as SYSTEM. The host puts $data and $runner, both in
 # Base64, first: the recipe's steps as JSON, and recipe-run.ps1. winget belongs to a user, so the steps
-# run in a task of their own as the account that is logged in, and this returns at once, which leaves
-# the agent free for everything else the host asks while they do.
-$user = (Get-Process explorer -IncludeUserName -ea 0 | Select -First 1).UserName
+# run in a task of their own as the account signed in at the console, or with nobody there by Remote
+# Desktop, which Windows names, with that account's full rights, as installs need them. This returns
+# at once, which leaves the agent free for everything else the host asks while they do.
+. 'C:\Program Files\Guesthouse\session.ps1'
+$user = Get-SessionUser
 if (-not $user) { 'nobody is logged in'; return }
 $folder = 'C:\ProgramData\Guesthouse\recipe'
 $runnerFile = 'C:\Program Files\Guesthouse\recipe-run.ps1'
