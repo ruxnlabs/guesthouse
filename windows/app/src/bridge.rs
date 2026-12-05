@@ -233,6 +233,23 @@ pub fn launch_update(updater: Arc<dyn Updater>, attempt: u64, window: Window) {
     }
 }
 
+/// Asks the service for this PC's drives, on a thread of its own, and sends the window what it said.
+pub fn drives(window: Window) {
+    let failed = window.clone();
+    let spawned = thread::Builder::new().name("drives".into()).spawn(move || {
+        let listed = match client::ask(&Request::Drives) {
+            Ok(Answer::Drives { drives }) => Ok(drives),
+            Ok(Answer::Refused { reason }) => Err(reason),
+            Ok(_) => Err("The service answered something else.".to_owned()),
+            Err(unreached) => Err(unreached.words().to_owned()),
+        };
+        let _ = window.tell(Message::Drives(listed));
+    });
+    if let Err(error) = spawned {
+        let _ = failed.tell(Message::Drives(Err(format!("The app couldn't ask: {error}"))));
+    }
+}
+
 /// Makes a new machine, sending the window each of its events and then how it ended.
 pub fn create(machine: NewMachine, window: Window) {
     let failed = window.clone();

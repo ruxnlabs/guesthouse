@@ -34,8 +34,11 @@ pub fn new_page(main: &Main, context: &ViewContext<Main>) -> View {
     let busy = main.busy();
     let mut sections: Vec<View> = vec![heading(
         "New machine",
-        "The service makes its disk from the image. Its first boot sets it up without the card, and it has its \
-         card from the next boot on.",
+        if form.from_drive {
+            "It starts the system installed on partitions of this PC's own, as a guest, with no disk of its own. The drive's other partitions stay this PC's."
+        } else {
+            "The service makes its disk from the image. Its first boot sets it up without the card, and it has its card from the next boot on."
+        },
     )];
 
     let name_ok = form.name.trim().is_empty() || guesthouse_control::valid_name(form.name.trim());
@@ -138,8 +141,22 @@ pub fn new_page(main: &Main, context: &ViewContext<Main>) -> View {
         "A folder on one of this PC's own drives. Its disks go in a folder of the machine's name there, and can be moved later.",
         location.into(),
     );
-    sections
-        .push(titled("Machine", vec![name_row, image_row, location_row, user_row, edition_row, desktop_row]));
+    let from_drive_row = row(
+        "Start from a drive",
+        &[
+            "Start a system installed on this PC's own partitions, such as a Linux beside Windows, in place of making one from an image.",
+        ],
+        Some(toggle("Start from a drive", form.from_drive, !busy, context.callback(Message::FromDrive))),
+    );
+    if form.from_drive {
+        sections.push(titled("Machine", vec![name_row, from_drive_row]));
+        sections.push(titled("Partitions", drive_rows(form, busy, context)));
+        return drive_tail(main, sections, context);
+    }
+    sections.push(titled(
+        "Machine",
+        vec![name_row, from_drive_row, image_row, location_row, user_row, edition_row, desktop_row],
+    ));
 
     let number = |name: &str, value: Option<f64>, step: f64, changed: Callback<Option<f64>>| -> View {
         number_box(name, value, step, !busy, changed).into()
@@ -240,6 +257,110 @@ pub fn new_page(main: &Main, context: &ViewContext<Main>) -> View {
         );
         // Under the title, where it's seen at once, rather than under the form that started it.
         sections.insert(1, StackPanel::new().spacing(8.0).children(parts).into());
+    }
+    scrolled(sections, FORM_WIDTH)
+}
+
+/// The partitions of each of this PC's drives, to choose from: those Windows has mounted are shown
+/// and can't be chosen.
+fn drive_rows(form: &crate::app::Form, busy: bool, context: &ViewContext<Main>) -> Vec<View> {
+    let drives = match &form.drives {
+        None => return vec![row("Looking at this PC's drives", &[], Some(ring(20.0).into()))],
+        Some(Err(why)) => return vec![row("This PC's drives can't be listed", &[why], None)],
+        Some(Ok(drives)) => drives,
+    };
+    let mut rows: Vec<View> = vec![
+        caption("Choose its EFI partition and its system's partitions, all on one drive. The guest reads and writes them in place while it runs, and Windows can't use them meanwhile. Start it from Guesthouse run as administrator.")
+            .into(),
+    ];
+    for drive in drives {
+        rows.push(
+            strong(&format!("{} (drive {}, {})", drive.name, drive.number, size_words(drive.size))).into(),
+        );
+        for partition in &drive.partitions {
+            let mounted = !partition.mounted.is_empty();
+            let mut words = format!("{}, {}", partition.kind, size_words(partition.size));
+            if !partition.name.is_empty() {
+                words.push_str(&format!(", \"{}\"", partition.name));
+            }
+            if mounted {
+                words.push_str(&format!(
+                    ". Windows has it at {}, so it stays Windows'.",
+                    partition.mounted.join(", ")
+                ));
+            }
+            let chosen = form.drive == Some(drive.number) && form.partitions.contains(&partition.number);
+            let (number, part) = (drive.number, partition.number);
+            let check = CheckBox::new()
+                .is_checked(chosen)
+                .is_enabled(!busy && !mounted)
+                .automation_name(format!("Partition {part} of drive {number}"))
+                .on_is_checked_changed(
+                    context.callback(move |on: Option<bool>| Message::DrivePartition(number, part, on)),
+                );
+            rows.push(row(&format!("Partition {part}"), &[&words], Some(check.into())));
+        }
+    }
+    rows
+}
+
+/// The rest of the form for a machine started from a drive: its size, its network and Make it.
+fn drive_tail(main: &Main, mut sections: Vec<View>, context: &ViewContext<Main>) -> View {
+    let form = &main.form;
+    let busy = main.busy();
+    let number = |name: &str, value: Option<f64>, step: f64, changed: Callback<Option<f64>>| -> View {
+        number_box(name, value, step, !busy, changed).into()
+    };
+    sections.push(titled(
+        "Size",
+        vec![
+            row(
+                "Memory (MB)",
+                &["Taken from this PC while the machine runs."],
+                Some(number("Memory (MB)", form.memory_mb, 1024.0, context.callback(Message::Memory))),
+            ),
+            row(
+                "Processors",
+                &[],
+                Some(number("Processors", form.processors, 1.0, context.callback(Message::Processors))),
+            ),
+        ],
+    ));
+    sections.push(titled(
+        "Devices",
+        vec![row(
+            "Network",
+            &["Through Windows' own network for its machines."],
+            Some(toggle("Network", form.network, !busy, context.callback(Message::Network))),
+        )],
+    ));
+    let ready = form.machine().is_some() && !busy;
+    let mut foot: Vec<View> =
+        vec![button("Make it", context.message(Message::Create), true).is_enabled(ready).into()];
+    if !ready && !busy {
+        foot.push(
+            caption("Give it a name and choose its partitions first.")
+                .vertical_alignment(VerticalAlignment::Center)
+                .into(),
+        );
+    }
+    sections.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(12.0).children(foot).into());
+    if let Some(making) = &main.making
+        && let Some(ended) = &making.ended
+    {
+        sections.insert(
+            1,
+            InfoBar::new()
+                .is_open(true)
+                .is_closable(false)
+                .severity(if ended.is_none() { InfoBarSeverity::Success } else { InfoBarSeverity::Error })
+                .title(if ended.is_none() { "Made" } else { "Not made" })
+                .message(match ended {
+                    None => "It's on Home. Start it there, from Guesthouse run as administrator, and shut it down from inside the guest.",
+                    Some(why) => why.as_str(),
+                })
+                .into(),
+        );
     }
     scrolled(sections, FORM_WIDTH)
 }

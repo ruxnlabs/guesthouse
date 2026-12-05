@@ -395,6 +395,12 @@ pub enum Message {
     WatchAgain,
     Name(String),
     Image(String),
+    /// Start the new machine from this PC's own partitions, or from an image.
+    FromDrive(bool),
+    /// This PC's drives as the service listed them, or why it didn't.
+    Drives(Result<Vec<guesthouse_control::HostDrive>, String>),
+    /// A partition was chosen for the new machine, or not: its drive, its number, and whether.
+    DrivePartition(u32, u32, Option<bool>),
     Browse,
     Picked(Option<PathBuf>),
     Memory(Option<f64>),
@@ -1781,6 +1787,17 @@ impl Component for Main {
             Message::WatchAgain => self.select(self.selected.clone()),
             Message::Name(name) => self.form.name = name,
             Message::Image(image) => self.form.image = image,
+            Message::FromDrive(on) => {
+                self.form.from_drive = on;
+                if on {
+                    self.form.drives = None;
+                    bridge::drives(self.window.clone());
+                }
+            }
+            Message::Drives(drives) => self.form.drives = Some(drives),
+            Message::DrivePartition(drive, partition, on) => {
+                self.form.choose_partition(drive, partition, on.unwrap_or(false));
+            }
             Message::Browse => self.browse(),
             Message::Picked(path) => {
                 if let Some(path) = path {

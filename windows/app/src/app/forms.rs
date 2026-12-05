@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use guesthouse_control::{
-    Card, CardInfo, Desktop, Forward, Machine, MachineSettings, NetworkMode, NewMachine, Share, System,
-    forwards_refusal, shares_refusal, user_problem, valid_name,
+    Card, CardInfo, Desktop, DriveSource, Forward, HostDrive, Machine, MachineSettings, NetworkMode,
+    NewMachine, Share, System, forwards_refusal, shares_refusal, user_problem, valid_name,
 };
 
 /// What a new machine is given unless the person changes it.
@@ -57,6 +57,13 @@ pub struct Form {
     pub share_read_only: bool,
     /// The folder the machine's disks are kept in, as typed or picked. Empty is the service's own.
     pub location: String,
+    /// Started from some of this PC's own partitions, with no image and no disk of its own.
+    pub from_drive: bool,
+    /// This PC's drives as the service listed them, or why it didn't; none while it's being asked.
+    pub drives: Option<Result<Vec<HostDrive>, String>>,
+    /// The drive the chosen partitions are on, and the partitions, by Windows' numbers.
+    pub drive: Option<u32>,
+    pub partitions: Vec<u32>,
 }
 
 impl Default for Form {
@@ -76,6 +83,10 @@ impl Default for Form {
             share_folder: String::new(),
             share_read_only: false,
             location: String::new(),
+            from_drive: false,
+            drives: None,
+            drive: None,
+            partitions: Vec::new(),
         }
     }
 }
@@ -84,6 +95,9 @@ impl Form {
     /// The machine to ask for, once every field holds something that can be sent. Whether the
     /// numbers suit this PC is the service's to say.
     pub fn machine(&self) -> Option<NewMachine> {
+        if self.from_drive {
+            return self.machine_from_drive();
+        }
         let name = self.name.trim();
         let image = self.image.trim().trim_matches('"');
         let user = self.user.trim();
@@ -106,7 +120,48 @@ impl Form {
             network: self.network,
             shares: share_of(&self.share_folder, self.share_read_only).into_iter().collect(),
             desktop: DESKTOPS.get(self.desktop).and_then(|(_, desktop)| *desktop),
+            drive: None,
         })
+    }
+
+    /// A machine started from the chosen partitions: a name, its size and its network are all it's
+    /// given, as the system it boots is on them.
+    fn machine_from_drive(&self) -> Option<NewMachine> {
+        let name = self.name.trim();
+        let drive = self.drive?;
+        if !valid_name(name) || self.partitions.is_empty() {
+            return None;
+        }
+        Some(NewMachine {
+            name: name.to_owned(),
+            image: PathBuf::new(),
+            memory_mb: whole(self.memory_mb)?,
+            processors: u32::try_from(whole(self.processors)?).ok()?,
+            size_gb: whole(self.size_gb)?,
+            card: Card::None,
+            edition: String::new(),
+            user: String::new(),
+            folder: None,
+            tpm: false,
+            network: self.network,
+            shares: Vec::new(),
+            desktop: None,
+            drive: Some(DriveSource { drive, partitions: self.partitions.clone() }),
+        })
+    }
+
+    /// Chooses partition `partition` of drive `drive`, or doesn't (`on`). Partitions are chosen from
+    /// one drive: choosing one of another drive's starts the choice again.
+    pub fn choose_partition(&mut self, drive: u32, partition: u32, on: bool) {
+        if self.drive != Some(drive) {
+            self.drive = Some(drive);
+            self.partitions.clear();
+        }
+        self.partitions.retain(|chosen| *chosen != partition);
+        if on {
+            self.partitions.push(partition);
+            self.partitions.sort_unstable();
+        }
     }
 }
 

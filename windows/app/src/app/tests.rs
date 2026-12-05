@@ -29,6 +29,7 @@ fn machine() -> Machine {
         remote_view: false,
         remote_port: None,
         console_pipe: None,
+        drive: None,
         needs_owner: false,
     }
 }
@@ -191,4 +192,20 @@ fn a_location_is_asked_for_only_when_one_is_typed() {
     assert_eq!(form.machine().unwrap().folder, Some(PathBuf::from("D:\\vms")));
     form.location = "   ".into();
     assert_eq!(form.machine().unwrap().folder, None);
+}
+
+#[test]
+fn a_machine_from_a_drive_needs_a_name_and_partitions_of_one_drive() {
+    let mut form = Form { name: "arch".into(), from_drive: true, ..Form::default() };
+    assert!(form.machine().is_none());
+    form.choose_partition(1, 2, true);
+    form.choose_partition(1, 1, true);
+    let machine = form.machine().unwrap();
+    assert_eq!(machine.drive, Some(guesthouse_control::DriveSource { drive: 1, partitions: vec![1, 2] }));
+    assert_eq!(machine.card, Card::None);
+    // A partition of another drive starts the choice again.
+    form.choose_partition(2, 3, true);
+    assert_eq!((form.drive, form.partitions.clone()), (Some(2), vec![3]));
+    form.choose_partition(2, 3, false);
+    assert!(form.machine().is_none());
 }
