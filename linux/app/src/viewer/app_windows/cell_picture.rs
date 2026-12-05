@@ -48,6 +48,8 @@ mod imp {
         /// The whole cell's size, in guest pixels, which is what the widget is made to hold.
         pub cell: Cell<(i32, i32)>,
         pub guest: RefCell<Guest>,
+        /// For a popup, its parent's picture, whose ratio it is shown at.
+        pub ratio_of: glib::WeakRef<super::CellPicture>,
         /// The ratio the last measure went by, so a change of it resizes the window.
         pub measured_at: Cell<f64>,
         pub watching: RefCell<Option<(gdk::Surface, glib::SignalHandlerId)>>,
@@ -131,8 +133,14 @@ impl CellPicture {
         self.native().and_then(|native| native.surface()).map_or(1.0, |surface| surface.scale())
     }
 
-    /// Guest pixels for each logical unit, as the cell is shown now.
+    /// Guest pixels for each logical unit, as the cell is shown now. A popup is shown at its parent's
+    /// ratio, whatever its own surface says: it lies over the parent's picture, and the compositor
+    /// tells a popup's surface its scale only once it is up, after its size had to be chosen (measured
+    /// on KWin at a scale of 1.3 with Windows at 125 %: a menu 4 % larger than its picture).
     pub fn ratio(&self) -> f64 {
+        if let Some(parent) = self.imp().ratio_of.upgrade() {
+            return parent.ratio();
+        }
         let guest = self.imp().guest.borrow();
         shown_ratio(self.surface_scale(), guest.percent, &guest.offered, guest.fit)
     }
@@ -203,6 +211,11 @@ impl CellPicture {
         if resized {
             self.queue_resize();
         }
+    }
+
+    /// Shows this picture, a popup's, at the ratio of `parent`'s.
+    pub fn follow_ratio_of(&self, parent: &CellPicture) {
+        self.imp().ratio_of.set(Some(parent));
     }
 
     pub fn set_guest(&self, guest: Guest) {

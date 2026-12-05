@@ -85,11 +85,17 @@ fn is_move((from_x, from_y): (f64, f64), (to_x, to_y): (f64, f64)) -> bool {
     (to_x - from_x).hypot(to_y - from_y) > MOVE_AFTER
 }
 
-/// GTK draws nothing in a window or popup: the picture is on the view's own surface over it, and
-/// what the window has past the picture (under a logical unit at the right and bottom) is clear.
+/// GTK draws nothing in a window or popup: the picture is on the view's own surface over it. A window
+/// is black where it has no picture (a window larger than its cell). A popup is as good as clear
+/// there: what it has past its picture (under a logical unit at the right and bottom), and all of it
+/// until its first picture is up, shows what is under it rather than a black box. It is not quite
+/// clear, as GTK gives a surface it draws nothing on no buffer, and the compositor never puts up a
+/// popup that has none (measured on KWin with `background: none`: the menu had no surface at all).
 const STYLE: &str = "window.app-window-view { background: #000000; }
 popover.app-window-popup, popover.app-window-popup > contents {
-  padding: 0; margin: 0; border: none; border-radius: 0; box-shadow: none; background: #000000; min-width: 0; min-height: 0; }
+  padding: 0; margin: 0; border: none; border-radius: 0; box-shadow: none; min-width: 0; min-height: 0; }
+popover.app-window-popup > contents { background: rgba(0, 0, 0, 0.01); }
+popover.app-window-popup { background: none; }
 popover.app-window-popup > arrow { min-width: 0; min-height: 0; }";
 
 /// A press on the title bar that the guest has not been told of: let go where it was, it is a click.
@@ -163,6 +169,9 @@ impl View {
         let frame = CellPicture::default();
         frame.set_focusable(false);
         frame.set_guest(hub.guest());
+        if let Some(parent) = parent {
+            frame.follow_ratio_of(&parent.frame);
+        }
         let host = match parent {
             None => Host::Window(
                 gtk::Window::builder()
@@ -589,6 +598,10 @@ impl View {
         if let Some(parent) = self.parent.borrow().upgrade() {
             parent.children.borrow_mut().retain(|child| *child != self.id);
         }
+        // The picture goes first, and a popup is then as good as clear (see `STYLE`), so a compositor
+        // that fades a closing popup fades nothing. Left on, the picture went on showing the guest's
+        // screen where the menu had been, which by then held nothing or the next menu (measured on
+        // KWin: the old menu's box with the new menu's lines in it, for the length of the fade).
         self.framed.end();
         match &self.host {
             Host::Window(window) => window.destroy(),
