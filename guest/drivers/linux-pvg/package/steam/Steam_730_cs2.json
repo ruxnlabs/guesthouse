@@ -1,0 +1,7 @@
+{
+  "Comment": "Guesthouse: Counter-Strike 2 draws through FEX's Vulkan thunk on Guesthouse's driver; Steam's runtime names its own x86-64 Vulkan drivers, which the host side must not see",
+  "Config": {
+    "ThunkConfig": "/usr/share/guesthouse/steam/vulkan-thunk.json",
+    "HostEnv": "VK_DRIVER_FILES=/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json"
+  }
+}

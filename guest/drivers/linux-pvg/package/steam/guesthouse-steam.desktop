@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Steam
+Comment=Valve's Steam client for x86-64 Linux, under FEX
+Exec=guesthouse-steam %U
+Icon=steam
+Terminal=false
+Type=Application
+Categories=Network;FileTransfer;Game;
+MimeType=x-scheme-handler/steam;x-scheme-handler/steamlink;
+PrefersNonDefaultGPU=true
+X-KDE-RunOnDiscreteGpu=true

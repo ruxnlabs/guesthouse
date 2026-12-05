@@ -1,0 +1,21 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Source: https://github.com/ruxnlabs/guesthouse
+Upstream-Name: guesthouse-steam, Steam under FEX in a Fedora guest of Guesthouse's
+Comment: The command, menu entry and FEX settings of Guesthouse's, in
+ guest/drivers/linux-pvg/package/steam of the repository above. Valve's Steam
+ launcher and client are not part of this package: the command fetches them at
+ its first start from Valve, under Valve's own terms (the Steam Subscriber
+ Agreement).
+
+Files: *
+Copyright: 2026 Guesthouse contributors
+License: GPL-2.0-or-later
+
+License: GPL-2.0-or-later
+ This program is free software; you can redistribute it and/or modify it
+ under the terms of the GNU General Public License as published by the Free
+ Software Foundation; either version 2 of the License, or (at your option) any
+ later version.
+ .
+ On Fedora systems the full text of the GNU General Public License version 2
+ is in /usr/share/licenses/ of the packages that carry it.
