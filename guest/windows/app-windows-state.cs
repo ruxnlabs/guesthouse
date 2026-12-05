@@ -34,6 +34,9 @@ public partial class AppWindows
     const int ShadowMaxLum = 90, StepLum = 12, InsetMax = 40;
     const int LightMinLum = 110;                // a popup whose picture over the overlay's dark is at least this bright is a light one (Back)
     const int InsetFirstMs = 60, InsetRetryMs = 100, InsetTriesMax = 10;
+    // How long the host is not told of the windows after its link came up, a scale was set or a mode came (Held), and how long
+    // a program's start waits for the first of those (Launch).
+    const int GreetHoldMs = 400, GreetMostMs = 3000, ScaleSettleMs = 500, ScaleWatchMs = 2000, LaunchWaitMs = 3500;
     const int ClearRetryMs = 250, ClearRetryMaxMs = 2000;   // how often a popup with nothing in it is looked at again (MeasureInsets)
     const int PreviewHoldMs = 150;              // how long a popup's second picture stays once its first has moved over its window (Preview)
     const int DebounceMs = 30, TitleMs = 500, ScanMs = 1000, GraceMs = 2000, PopupGraceMs = 300, SettleMs = 400;
@@ -189,6 +192,9 @@ public partial class AppWindows
     long workDue, lastTop, lastScan;
     bool scanDue = true, shutDown, quitting;
     string lastCore = "", lastLayout = "";
+    long holdUntil, greetAt, scaleWatchUntil, launchBy;   // see Held, and Launch
+    bool greeting, heldBack, scaleSettled;
+    List<MethodInvoker> waitingLaunches = new List<MethodInvoker>();
     string desktopKind = "normal"; bool sessionLocked;
 }
 

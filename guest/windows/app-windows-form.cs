@@ -98,7 +98,7 @@ public partial class AppWindows
             // The overlay keeps covering the screen in physical pixels: Windows' suggested rectangle is not taken.
             if (ScreenAway()) { m.Result = IntPtr.Zero; return; }
             FitToScreen();
-            KeepScale();
+            KeepScale(); scaleWatchUntil = Now() + ScaleWatchMs;
             foreach (Cell c in cells.Values) { c.ThumbDirty = true; if (!c.Popup) ReadCaption(c); }
             scanDue = true; Kick();
             m.Result = IntPtr.Zero;
@@ -122,7 +122,7 @@ public partial class AppWindows
         if (ScreenAway()) return;
         KeepSizes();
         FitToScreen();
-        KeepScale();
+        KeepScale(); scaleWatchUntil = Now() + ScaleWatchMs;
         PlaceAgain();
     }
 

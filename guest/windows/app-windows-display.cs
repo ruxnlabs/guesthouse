@@ -145,7 +145,7 @@ public partial class AppWindows
         NewScreen();
         PutSizesBack();
         FitToScreen();
-        KeepScale();
+        KeepScale(); scaleWatchUntil = Now() + ScaleWatchMs;
         // Windows can maximize again a window that opened maximized when the monitor comes back (measured: Paint 7468x1309 at -1,-8
         // right after one). That is not the window insisting, so it does not count towards giving up (Unzoom).
         foreach (Cell c in cells.Values) { c.ParkTries = 0; c.ParkAfter = 0; c.UnzoomTries = 0; if (!c.Popup) ReadCaption(c); }
@@ -370,7 +370,14 @@ public partial class AppWindows
     // about its size after a new screen, not exactly.
     string NeedJson()
     {
-        if (floorW <= 0 || floorH <= 0) return null;
+        int w, h;
+        return Need(out w, out h) ? "{\"w\":" + I(w) + ",\"h\":" + I(h) + "}" : null;
+    }
+
+    bool Need(out int w, out int h)
+    {
+        w = h = 0;
+        if (floorW <= 0 || floorH <= 0) return false;
         int taskbarH = Math.Max(0, ovH - (packB - packT)), taskbarW = Math.Max(0, ovW - (packR - packL));
         List<Cell> order = new List<Cell>();
         foreach (Cell c in cells.Values)
@@ -387,9 +394,9 @@ public partial class AppWindows
         int tallest = 0, widest = 0;
         foreach (Cell c in order)
         {
-            int w = c.SrcW - c.InL - c.InR, h = c.SrcH - c.InT - c.InB;
-            sizes.Add(new int[] { w, h });
-            tallest = Math.Max(tallest, h); widest = Math.Max(widest, w);
+            int cw = c.SrcW - c.InL - c.InR, ch = c.SrcH - c.InT - c.InB;
+            sizes.Add(new int[] { cw, ch });
+            tallest = Math.Max(tallest, ch); widest = Math.Max(widest, cw);
         }
         int maxW = ceilW > 0 ? ceilW : 7680, maxH = ceilH > 0 ? ceilH : 4320;
         int needH = Math.Min(Math.Max(floorH, tallest) + taskbarH, maxH);
@@ -397,7 +404,8 @@ public partial class AppWindows
         while (needW < maxW && !PacksInto(sizes, needW - taskbarW, needH - taskbarH)) needW = Math.Min(maxW, needW + 16);
         // Even sizes, rounded up: rounded down, a window of an odd height one short of the screen got a screen 1 px short of it,
         // and stayed an overflow cell over the others with the need already met (measured: Word 1261 high, 6128x1308).
-        return "{\"w\":" + I((needW + 1) & ~1) + ",\"h\":" + I((needH + 1) & ~1) + "}";
+        w = (needW + 1) & ~1; h = (needH + 1) & ~1;
+        return true;
     }
 
     const long FollowWatchMs = 10000;           // a new screen is there within 2 s of the need, and a window that follows it soon after
@@ -437,6 +445,7 @@ public partial class AppWindows
     // Sends the display line when anything in it changed, after each layout.
     void DisplayStep(bool always)
     {
+        if (!always && Now() < holdUntil) return;      // a scale is settling: the host hears of it with the windows (Held)
         string line = DisplayLine();
         if (line == lastDisplay && !always) return;
         lastDisplay = line;
@@ -458,12 +467,17 @@ public partial class AppWindows
         if (ScreenAway()) { Answer(link, n, false, "Windows shows on another monitor for a moment"); return; }
         if (originalPercent == 0) originalPercent = PercentNow();
         // Wanted first: Windows may send WM_DPICHANGED while the scale is set, and KeepScale there would set the old one back.
-        int before = wantedPercent;
+        int before = wantedPercent, had = PercentNow();
         wantedPercent = percent;
         string why = SetScale(percent);
         if (why != null) wantedPercent = before;
         Answer(link, n, why == null, why);
         scanDue = true; Kick();
+        long now = Now();
+        // Every program lays itself out at a new scale: the host hears of the scale and of the windows together, once they
+        // have (Held). A host that asks for the scale Windows has is waited for no longer.
+        if (why == null && PercentNow() != had) { Hold(now + ScaleSettleMs); return; }
+        if (greeting && holdUntil > now) holdUntil = now;
         DisplayStep(true);
     }
 

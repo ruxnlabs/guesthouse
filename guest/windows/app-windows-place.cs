@@ -488,6 +488,11 @@ public partial class AppWindows
             if (wantedPercent == DpiSteps[0]) SetScale(wantedPercent);        // kept as the lowest step (see SetScale)
         }
         long now = Now();
+        // Windows keeps its scale as a step from the one it recommends, and a new mode can move that one: for a moment Windows
+        // is at another scale, and setting it back from inside the message that says so did not always hold (measured: the host
+        // saw 175 % after a wider screen and asked for 125 % again). So it is looked at for a while after, and the host is not
+        // told of the moment between (Held).
+        if (now < scaleWatchUntil && wantedPercent > 0 && PercentNow() != wantedPercent) { KeepScale(); Hold(now + ScaleSettleMs); }
         if (scanDue) { scanDue = false; Scan(now); }
         int next = FastPass(now);
         Settle(now);
@@ -499,6 +504,10 @@ public partial class AppWindows
         ComputeParents();
         ParkAll(now);
         LayoutStep();
+        ReleaseHeld(now);
+        if (heldBack) { long r = holdUntil > now ? holdUntil - now : 100; if (r < 10) r = 10; if (r < next) next = (int)r; }
+        if (waitingLaunches.Count > 0) { long r = launchBy - now; if (r < 10) r = 10; if (r < next) next = (int)r; }
+        if (now < scaleWatchUntil && next > 50) next = 50;
         foreach (Cell c in cells.Values)
         {
             if (c.MoveAt != 0) { long r = c.MoveAt - now; if (r < 1) r = 1; if (r < next) next = (int)r; }

@@ -134,9 +134,50 @@ public partial class AppWindows
             seq++;
             lastLayout = "{\"t\":\"layout\",\"seq\":" + I(seq) + "," + cs + "}";
             Link link = Current();
-            if (link != null) link.SendLayout(lastLayout);
+            if (link != null) { if (Held(Now())) heldBack = true; else link.SendLayout(lastLayout); }
         }
         DisplayStep(false);
+    }
+
+    // ================================================================ What the host is not told for a moment
+    // A host opens a window for every cell it hears of, at the size the cell has. When its link comes up, Windows' scale is
+    // whatever Windows had and the screen whatever it was: the host asks for its own, and every window changed size under the
+    // user's eyes (measured: a window opened at 200 %, 2256x1271, and was 1408x793 two seconds later, with two changes of mode).
+    // So the layout waits: for the host's scale, which it asks for as its link comes up, for the programs to lay themselves
+    // out at it, and for the larger screen the windows then need. Each wait has a limit. A change of scale later, and the scale
+    // Windows takes by itself for a moment at a new mode (Work), are held back the same way. The display line is held only
+    // while a scale settles: the host needs it to ask for the screen.
+    bool Held(long now)
+    {
+        if (now < holdUntil) return true;
+        return greeting && now < greetAt + GreetMostMs && NeedUnmet();
+    }
+
+    // Whether the windows need a larger screen than Windows has: the host sets one when it has heard so.
+    bool NeedUnmet()
+    {
+        int w, h;
+        return Need(out w, out h) && (w > GetSystemMetrics(SM_CXSCREEN) || h > GetSystemMetrics(SM_CYSCREEN));
+    }
+
+    void Hold(long until) { if (until > holdUntil) holdUntil = until; heldBack = true; Kick(); }
+
+    // The wait is over: the host hears what there is now, and a program that waited for the scale is started (Launch).
+    void ReleaseHeld(long now)
+    {
+        if (waitingLaunches.Count > 0 && (scaleSettled || now >= launchBy || (heldBack && !Held(now))))
+        {
+            scaleSettled = true;
+            List<MethodInvoker> go = waitingLaunches;
+            waitingLaunches = new List<MethodInvoker>(); launchBy = 0;
+            foreach (MethodInvoker one in go) one();
+        }
+        if (!heldBack || Held(now)) return;
+        heldBack = false; greeting = false; scaleSettled = true;
+        Link link = Current();
+        if (link == null) return;
+        DisplayStep(false);
+        link.SendLayout(lastLayout);
     }
 
     Link Current() { lock (linkGate) { return current; } }
@@ -248,9 +289,11 @@ public partial class AppWindows
     // On the UI thread, so that what the host is told first is what the helper is in.
     void Greet(Link link)
     {
+        // The host's own connection hears of the windows once its scale is theirs (Held); a command's looks at what there is.
+        if (!link.Side) { long now = Now(); greeting = true; greetAt = now; Hold(now + GreetHoldMs); }
         link.Send(HelloLine());
         if (seq == 0) LayoutStep();
-        link.SendLayout(lastLayout);
+        if (link.Side) link.SendLayout(lastLayout);
         if (desktopKind != "normal") link.Send(DesktopLine());
         lastDisplay = DisplayLine();
         link.Send(lastDisplay);
@@ -449,19 +492,29 @@ public partial class AppWindows
             if (path == null) { Answer(link, n, false, "no program in the Start menu has that id"); return; }
         }
         if (path.Length == 0) { Answer(link, n, false, "launch needs a path or an app"); return; }
-        ThreadPool.QueueUserWorkItem(delegate
+        MethodInvoker go = delegate
         {
-            try
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                ProcessStartInfo start = new ProcessStartInfo(path, args);
-                start.UseShellExecute = true;
-                string folder = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(folder) && Directory.Exists(folder)) start.WorkingDirectory = folder;
-                using (Process started = Process.Start(start)) { }   // the shell starts a packaged app (shell:AppsFolder\ID) and gives no process back
-                Answer(link, n, true, null);
-            }
-            catch (Exception ex) { Answer(link, n, false, ex.Message); }
-        });
+                try
+                {
+                    ProcessStartInfo start = new ProcessStartInfo(path, args);
+                    start.UseShellExecute = true;
+                    string folder = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(folder) && Directory.Exists(folder)) start.WorkingDirectory = folder;
+                    using (Process started = Process.Start(start)) { }   // the shell starts a packaged app (shell:AppsFolder\ID) and gives no process back
+                    Answer(link, n, true, null);
+                }
+                catch (Exception ex) { Answer(link, n, false, ex.Message); }
+            });
+        };
+        // The first program of a helper's life waits for the host's scale (Held), which the host that shows it sets as its
+        // link comes up: a program that Windows starts at one scale and that does not follow a change of it is drawn at that
+        // one, and blurred, for as long as it runs. With no host in LaunchWaitMs the scale Windows has is the one.
+        if (!link.Side || scaleSettled) { go(); return; }
+        waitingLaunches.Add(go);
+        if (launchBy == 0) launchBy = Now() + LaunchWaitMs;
+        Kick();
     }
 }
 
