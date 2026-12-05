@@ -1475,14 +1475,18 @@ name = "guesthouse-service"
 version = "0.15.0"
 dependencies = [
  "guesthouse-basics",
+ "guesthouse-catalog-core",
  "guesthouse-control",
+ "guesthouse-download-core",
  "guesthouse-frames-core",
  "guesthouse-hcs",
  "guesthouse-host-windows",
  "guesthouse-relay",
  "guesthouse-remote-view-core",
+ "guesthouse-update-check",
  "serde",
  "serde_json",
+ "sha2",
  "windows",
  "windows-sys 0.61.2",
 ]

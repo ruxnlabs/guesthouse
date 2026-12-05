@@ -8,8 +8,8 @@ use crate::store::{Settings, Store, empty, usable_name};
 use disk_tree::{copy_tree, remove_disks, tree};
 use guesthouse_control::report::pieces;
 use guesthouse_control::{
-    Answer, Bridging, Card, CardInfo, DEFAULT_USER, Event, HyperV, MachineSettings, NetworkMode, NewMachine,
-    Request, Share, State, forwards_refusal, shares_refusal, user_problem, valid_edition,
+    Answer, Bridging, Card, CardInfo, DEFAULT_USER, Distro, Event, HyperV, MachineSettings, NetworkMode,
+    NewMachine, Request, Share, State, forwards_refusal, shares_refusal, user_problem, valid_edition,
 };
 use guesthouse_host_windows::events::Sink;
 use guesthouse_host_windows::guest_ctl::GuestCtl;
@@ -114,6 +114,10 @@ pub trait Work: Send + Sync + 'static {
     /// This PC's GPT drives and their partitions, for a machine started from some of them.
     fn drives(&self) -> Vec<guesthouse_control::HostDrive> {
         Vec::new()
+    }
+    /// How a Linux distribution's installer is downloaded, if it can be here.
+    fn net(&self) -> Option<&dyn crate::fetch::Net> {
+        None
     }
 }
 

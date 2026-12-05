@@ -4,6 +4,7 @@
 
 mod collect;
 mod console_certificate;
+mod curl;
 mod folder;
 mod pipe;
 mod scm;
@@ -50,6 +51,10 @@ impl Work for HostWork {
 
     fn drives(&self) -> Vec<guesthouse_control::HostDrive> {
         guesthouse_host_windows::windows::partition_disk::host_drives()
+    }
+
+    fn net(&self) -> Option<&dyn crate::fetch::Net> {
+        Some(&curl::Curl)
     }
 
     fn boot(

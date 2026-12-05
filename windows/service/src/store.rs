@@ -24,6 +24,8 @@ const SETTINGS: &str = "machine.json";
 const LOCATION: &str = "location.json";
 /// The copy of a Linux guest's installer, kept until it has installed.
 const INSTALLER: &str = "installer.iso";
+/// The cache of downloaded installers, in the root.
+const IMAGES: &str = "(images)";
 /// A machine's events, a line each, and the log before it when this one grew too long.
 pub const EVENTS: &str = "events.log";
 pub const EVENTS_BEFORE: &str = "events.1.log";
@@ -203,6 +205,13 @@ impl Store {
 
     pub fn installer(&self, name: &str) -> PathBuf {
         self.place(name).join(INSTALLER)
+    }
+
+    /// The cache of Linux installers the service downloaded, a folder for each distribution. It's
+    /// in the root, so only the system and administrators may change it, under a name no machine can
+    /// have, so it's never listed as one.
+    pub fn images(&self) -> PathBuf {
+        self.root.join(IMAGES)
     }
 
     /// The file a machine's events are kept in, which is begun afresh when it grows long.

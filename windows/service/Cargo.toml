@@ -22,6 +22,13 @@ guesthouse-host-windows.workspace = true
 guesthouse-remote-view-core.workspace = true
 # The relay that lets other devices on this PC's network reach a guest's remoteman.
 guesthouse-relay.workspace = true
+# A Linux distribution's installer, fetched when a machine of it is asked for with no image: where
+# each comes from and the rule that picks it, the keys its lists are signed with and the checks of
+# them, the rules of a download, and the SHA-256 it's checked against.
+guesthouse-catalog-core.workspace = true
+guesthouse-download-core.workspace = true
+guesthouse-update-check.workspace = true
+sha2 = "0.11"
 # Each machine's settings, in its folder.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -56,6 +63,8 @@ features = [
     # The certificate a machine's console is served with, and its key.
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    # A download's curl, ended with the service.
+    "Win32_System_JobObjects",
     "Win32_System_Pipes",
     # The profile list, to know whether this PC has one user.
     "Win32_System_Registry",
