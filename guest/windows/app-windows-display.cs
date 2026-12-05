@@ -469,6 +469,7 @@ public partial class AppWindows
     // Sends the display line when anything in it changed, after each layout.
     void DisplayStep(bool always)
     {
+        KeepScale();                                   // a scale Windows took by itself is not said (KeepScale)
         if (!always && Now() < holdUntil) return;      // a scale is settling: the host hears of it with the windows (Held)
         string line = DisplayLine();
         if (line == lastDisplay && !always) return;
@@ -479,11 +480,18 @@ public partial class AppWindows
 
     // A change of mode can change the step Windows recommends, and with it the percentage a relative step means. Windows may
     // apply that after WM_DISPLAYCHANGE, so this runs at WM_DPICHANGED too; the host's own asks set wantedPercent first.
+    // It runs before anything is said to the host as well (Held, DisplayStep): Windows can be at its own scale in the middle
+    // of a pass, before either message has come. Told of 150 % for that moment, the host asked a maximized window to be
+    // 2304x1296 on a screen 1140 high, and the window closed and opened again (measured: a second program started beside it).
+    // A step Windows does not offer, or has not taken after ScaleWatchMs, is left: the host hears what Windows has and asks anew.
+    long strayedAt = -1;                        // since when Windows has been at a scale nobody asked for
     void KeepScale()
     {
-        if (wantedPercent <= 0 || PercentNow() == wantedPercent) return;
-        SetScale(wantedPercent);
-        Hold(Now() + ScaleSettleMs);            // the host is not told of the moment between (Held)
+        if (wantedPercent <= 0 || PercentNow() == wantedPercent) { strayedAt = -1; return; }
+        long now = Now();
+        if (strayedAt < 0) strayedAt = now;
+        if (now - strayedAt > ScaleWatchMs || SetScale(wantedPercent) != null) return;
+        Hold(now + ScaleSettleMs);              // the host is not told of the moment between (Held)
     }
 
     void OnScaleRequest(Link link, long n, Dictionary<string, object> r)

@@ -165,6 +165,7 @@ public partial class AppWindows
     // while a scale settles: the host needs it to ask for the screen.
     bool Held(long now)
     {
+        KeepScale();                            // Windows at a scale of its own is put back before the host hears of its windows
         if (now < holdUntil) return true;
         return greeting && now < greetAt + GreetMostMs && NeedUnmet();
     }
