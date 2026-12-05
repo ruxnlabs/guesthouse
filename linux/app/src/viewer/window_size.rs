@@ -58,6 +58,14 @@ pub fn stepped_width(width: u32, floor: u32, most: u32) -> u32 {
     }
 }
 
+/// A monitor's width or height in its own pixels, from the desktop's size for it and its scale, to
+/// the nearest even number. The desktop's size is a rounded one, so times the scale it is a pixel off
+/// at some scales (worked out, not seen: 3440 wide at 1.75 is 1966, and that is 3440.5). The helper's
+/// need is always even, so over an odd floor by one, and the screen was then a step wider for good.
+pub fn device_pixels(logical: i32, scale: f64) -> i32 {
+    ((f64::from(logical) * scale / 2.0).round() * 2.0) as i32
+}
+
 /// Every stepped size of this height.
 fn steps_of(height: u32) -> impl Iterator<Item = Size> {
     (SMALLEST.0.div_ceil(SCREEN_STEP)..=LARGEST.0 / SCREEN_STEP).map(move |step| (step * SCREEN_STEP, height))
@@ -320,6 +328,17 @@ mod tests {
         assert_eq!(stepped_width(2242, 1920, 7680), 2560);
         assert_eq!(stepped_width(7600, 1920, 7680), 7680);
         assert_eq!(stepped_width(7000, 3440, 6880), 6880, "never past the largest");
+    }
+
+    #[test]
+    fn a_monitors_own_size_is_even_whatever_the_desktop_rounded() {
+        assert_eq!(device_pixels(1920, 1.0), 1920);
+        assert_eq!(device_pixels(1966, 1.75), 3440, "3440.5 by the desktop's 1966");
+        assert_eq!(device_pixels(1662, 1.3), 2160, "2160.6");
+        assert_eq!(device_pixels(1463, 1.75), 2560);
+        assert_eq!(device_pixels(1921, 1.0), 1922, "an odd monitor: up, as the helper's need is");
+        assert_eq!(stepped_width(3442, 3441, 7680), 3520, "what an odd floor cost");
+        assert_eq!(stepped_width(3440, device_pixels(1966, 1.75) as u32, 7680), 3440);
     }
 
     #[test]

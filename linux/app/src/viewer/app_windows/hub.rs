@@ -12,7 +12,7 @@ use super::super_tap::SuperTap;
 use super::view::{View, add_style};
 use crate::viewer::screen::Screen;
 use crate::viewer::slot_hold::HeldFrame;
-use crate::viewer::window_size::{GuestSizer, stepped_width};
+use crate::viewer::window_size::{GuestSizer, device_pixels, stepped_width};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use guesthouse_app_core::app_windows::{
@@ -775,10 +775,7 @@ fn screen_bounds(focused: Option<&View>) -> Option<(Size, Size)> {
     let device = |monitor: &gdk::Monitor| {
         let geometry = monitor.geometry();
         let scale = monitor.scale();
-        Size {
-            w: (f64::from(geometry.width()) * scale).round() as i32,
-            h: (f64::from(geometry.height()) * scale).round() as i32,
-        }
+        Size { w: device_pixels(geometry.width(), scale), h: device_pixels(geometry.height(), scale) }
     };
     let largest = all.iter().map(device).max_by_key(|size| i64::from(size.w) * i64::from(size.h))?;
     let floor = focused.and_then(|view| view.monitor()).map_or(largest, |monitor| device(&monitor));
