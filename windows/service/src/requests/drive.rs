@@ -117,12 +117,13 @@ impl<W: Work> Service<W> {
         let record = Record { guest: Guest::Linux, installed: true, ..Record::default() };
         let settings = Settings {
             network: machine.network,
-            // The system on the partitions has its own; it boots with no TPM and no card.
+            // The system on the partitions has its own; it boots with no TPM. It's given the card
+            // asked for, which it uses only if it has the guest's half of GPU-PV.
             tpm: false,
-            card: Card::None,
+            card: machine.card.clone(),
             owner: Some(connection.asker().user),
             drive: Some(source),
-            ..Settings::basic(machine.memory_mb, machine.processors, Card::None)
+            ..Settings::basic(machine.memory_mb, machine.processors, machine.card.clone())
         };
         let saved = record.save(&disk).and_then(|()| self.machines.store.save(&name, &settings));
         if let Err(reason) = saved {
