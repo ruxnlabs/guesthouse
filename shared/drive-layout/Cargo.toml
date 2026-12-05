@@ -1,0 +1,15 @@
+[package]
+name = "guesthouse-drive-layout"
+description = "A disk of its own made around some partitions of a host's drive: a GPT written for them, and where each block of that disk comes from. Nothing here calls the system, so every host can build on it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+# The GPT's headers and its table each carry a CRC-32.
+crc32fast = "1"
+
+[lints]
+workspace = true

@@ -1206,6 +1206,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-drive-layout"
+version = "0.15.0"
+dependencies = [
+ "crc32fast",
+]
+
+[[package]]
 name = "guesthouse-frame-socket"
 version = "0.15.0"
 dependencies = [

@@ -43,6 +43,7 @@ default-members = [
     "linux/daemon",
     "linux/daemon-shell",
     "shared/download",
+    "shared/drive-layout",
     "linux/frame-socket",
     "shared/frames",
     "shared/guest-names",
