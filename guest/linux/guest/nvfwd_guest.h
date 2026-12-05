@@ -42,6 +42,7 @@ struct nvf_file {
 	/* An ask found nothing and left the device watching, at this many wakes: see nvf_poll(). */
 	bool armed;
 	unsigned int armed_at;
+	bool arm_refused; /* the device doesn't watch this file: POLL and the timer, see nvf_poll() */
 };
 
 struct nvf_map {

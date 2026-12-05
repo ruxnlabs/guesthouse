@@ -57,8 +57,11 @@ static int nvf_open_kind(struct file *file, int kind)
 	nf->fdid = rc;
 	nf->kind = kind;
 	init_waitqueue_head(&nf->pollq);
-	/* A file the interrupt can't find is asked about on the timer, as on a device without the wake. */
-	nf->woken = nv.wake && nf->fdid < NVFWD_WAKE_FILES &&
+	/*
+	 * A file the interrupt can't find is asked about on the timer, as on a device without the wake.
+	 * So is one opened non-blocking, which the device doesn't watch.
+	 */
+	nf->woken = nv.wake && !(file->f_flags & O_NONBLOCK) && nf->fdid < NVFWD_WAKE_FILES &&
 		    !xa_err(xa_store_irq(&wake_files, nf->fdid, nf, GFP_KERNEL));
 	file->private_data = nf;
 	if (kind == NVFWD_DEV_UVM) {
@@ -208,12 +211,14 @@ static __poll_t nvf_poll(struct file *file, poll_table *pt)
 	int slot, rc;
 	struct nvfwd_req *r;
 	unsigned int wakes = 0;
+	/* A file the device turned down once is asked about with POLL and the timer from then on. */
+	bool arm = nf->woken && !READ_ONCE(nf->arm_refused);
 
 	/* A file the device wakes waits on the shared queue as well, for when the device can't watch it. */
 	if (nf->woken)
 		poll_wait(file, &nf->pollq, pt);
 	poll_wait(file, &nv.pollq, pt);
-	if (nf->woken) {
+	if (arm) {
 		/*
 		 * The device has watched the file since an ask that found nothing, and hasn't woken it
 		 * since, so nothing has come. Asking again would be a VM exit for the same answer, and a
@@ -230,21 +235,26 @@ static __poll_t nvf_poll(struct file *file, poll_table *pt)
 	}
 	slot = slot_get();
 	r = slot_req(slot);
-	r->op = nf->woken ? NVFWD_OP_POLL_ARM : NVFWD_OP_POLL;
+	r->op = arm ? NVFWD_OP_POLL_ARM : NVFWD_OP_POLL;
 	r->fdid = nf->fdid;
 	r->a0 = POLLIN | POLLPRI | POLLOUT;
 	kick(slot);
 	rc = r->ret;
 	slot_put(slot);
-	/* For a woken file 0 means the device watches it now, and an error that it couldn't. */
-	if (nf->woken && rc == 0) {
+	/*
+	 * For an armed ask 0 means the device watches the file now, and an error that it couldn't.
+	 * -EOPNOTSUPP is a file the device doesn't watch at all, which it says only when nothing is ready.
+	 */
+	if (arm && rc == 0) {
 		WRITE_ONCE(nf->armed_at, wakes);
 		smp_wmb();
 		WRITE_ONCE(nf->armed, true);
-	} else if (nf->woken) {
+	} else if (arm) {
 		WRITE_ONCE(nf->armed, false);
+		if (rc == -EOPNOTSUPP)
+			WRITE_ONCE(nf->arm_refused, true);
 	}
-	if (rc < 0 || (rc == 0 && !nf->woken))
+	if (rc < 0 || (rc == 0 && !arm))
 		hrtimer_start(&nv.poll_timer, ns_to_ktime(poll_ns), HRTIMER_MODE_REL);
 	return rc > 0 ? (__force __poll_t)rc : 0;
 }

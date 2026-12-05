@@ -92,11 +92,18 @@ static void wake_setup(struct pci_dev *pdev)
 	/* The MSI is a write the device makes, so it has to be a bus master. */
 	pci_set_master(pdev);
 	if (pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI) < 1)
-		return;
-	if (devm_request_irq(&pdev->dev, pci_irq_vector(pdev, 0), nvf_wake_irq, 0, "nvfwd", NULL))
-		return;
+		goto unmap;
+	if (devm_request_irq(&pdev->dev, pci_irq_vector(pdev, 0), nvf_wake_irq, 0, "nvfwd", NULL)) {
+		/* MSI off again, so the device doesn't watch files for a guest that asks on its timer. */
+		pci_free_irq_vectors(pdev);
+		goto unmap;
+	}
 	nv.wake = true;
 	dev_info(&pdev->dev, "the device wakes waiting files\n");
+	return;
+unmap:
+	memunmap(nv.wake_bits);
+	nv.wake_bits = NULL;
 }
 
 static int nvf_probe(struct pci_dev *pdev, const struct pci_device_id *id)
