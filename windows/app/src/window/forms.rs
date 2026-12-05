@@ -339,6 +339,15 @@ fn drive_tail(main: &Main, mut sections: Vec<View>, context: &ViewContext<Main>)
             Some(toggle("Network", form.network, !busy, context.callback(Message::Network))),
         )],
     ));
+    let cards = card_box(main, &main.card_choices(), &form.card, !busy, context.callback(Message::Card));
+    sections.push(titled(
+        "Graphics",
+        vec![row(
+            "Card",
+            &["Given to it by GPU-PV once it runs. The system on the partitions draws with it only if it has Guesthouse's guest drivers; without them it shows its desktop as before, drawn by the processor."],
+            Some(cards),
+        )],
+    ));
     let ready = form.machine().is_some() && !busy;
     let mut foot: Vec<View> =
         vec![button("Make it", context.message(Message::Create), true).is_enabled(ready).into()];

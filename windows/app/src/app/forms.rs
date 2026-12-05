@@ -124,8 +124,8 @@ impl Form {
         })
     }
 
-    /// A machine started from the chosen partitions: a name, its size and its network are all it's
-    /// given, as the system it boots is on them.
+    /// A machine started from the chosen partitions: a name, its size, its card and its network are
+    /// all it's given, as the system it boots is on them.
     fn machine_from_drive(&self) -> Option<NewMachine> {
         let name = self.name.trim();
         let drive = self.drive?;
@@ -138,7 +138,7 @@ impl Form {
             memory_mb: whole(self.memory_mb)?,
             processors: u32::try_from(whole(self.processors)?).ok()?,
             size_gb: whole(self.size_gb)?,
-            card: Card::None,
+            card: self.card.clone(),
             edition: String::new(),
             user: String::new(),
             folder: None,
