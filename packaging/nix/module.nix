@@ -19,43 +19,6 @@ let
   ];
   untestedNvidia =
     config.hardware.nvidia.enabled && !lib.elem (lib.versions.major nvidia.version) testedBranches;
-
-  # QEMU's firmware.json format. The app wants the code with Secure Boot and SMM, in a copy with
-  # Microsoft's keys already in the variables for Windows 11 and in one without.
-  descriptor =
-    { description, variables, enrolled }:
-    builtins.toJSON {
-      inherit description;
-      interface-types = [ "uefi" ];
-      mapping = {
-        device = "flash";
-        mode = "split";
-        executable = {
-          filename = "${firmware}/FV/OVMF_CODE.fd";
-          format = "raw";
-        };
-        nvram-template = {
-          filename = "${firmware}/FV/${variables}";
-          format = "raw";
-        };
-      };
-      targets = [
-        {
-          architecture = "x86_64";
-          machines = [ "pc-q35-*" ];
-        }
-      ];
-      features = [
-        "acpi-s3"
-      ]
-      ++ lib.optional enrolled "enrolled-keys"
-      ++ [
-        "requires-smm"
-        "secure-boot"
-        "verbose-dynamic"
-      ];
-      tags = [ ];
-    };
 in
 {
   options.programs.guesthouse = {
@@ -134,20 +97,21 @@ in
       source = "${cfg.package}/lib/guesthouse/guesthouse-clock-helper";
     };
 
-    environment.etc = {
-      "qemu/bridge.conf" = lib.mkIf (cfg.bridges != [ ]) {
-        text = lib.concatMapStrings (name: "allow ${name}\n") cfg.bridges;
-      };
-      "qemu/firmware/40-guesthouse-ovmf-secure-boot-enrolled.json".text = descriptor {
-        description = "UEFI firmware with Secure Boot and Microsoft's keys enrolled";
-        variables = "OVMF_VARS.ms.fd";
-        enrolled = true;
-      };
-      "qemu/firmware/50-guesthouse-ovmf-secure-boot.json".text = descriptor {
-        description = "UEFI firmware with Secure Boot, and no keys enrolled";
-        variables = "OVMF_VARS.fd";
-        enrolled = false;
-      };
-    };
+    environment.etc = lib.mkMerge (
+      [
+        (lib.mkIf (cfg.bridges != [ ]) {
+          "qemu/bridge.conf".text = lib.concatLines (map (name: "allow ${name}") cfg.bridges);
+        })
+      ]
+      ++
+        map
+          (file: {
+            "qemu/firmware/${file}".source = "${firmware}/share/qemu/firmware/${file}";
+          })
+          [
+            "40-edk2-x86_64-sb-enrolled.json"
+            "50-edk2-x86_64-sb.json"
+          ]
+    );
   };
 }
