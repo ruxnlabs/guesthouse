@@ -348,6 +348,7 @@ public partial class AppWindows
                 // A maximized window takes no size: it comes out of that at the size asked for. A tiling desktop asks for one at once.
                 if (IsZoomed(c.Src)) { if (!Unmaximize(c, outerW, outerH)) { Answer(link, n, false, "the maximized window could not be restored"); return; } }
                 else SetWindowPos(c.Src, IntPtr.Zero, 0, 0, outerW, outerH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                c.AwayW = c.AwayH = 0;          // the host's size stands, not one owed from before the screen changed
                 // Its cell is placed anew at once, not after the wait a user's drag gets.
                 c.MoveAt = now + 1;
                 break;

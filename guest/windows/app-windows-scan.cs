@@ -189,7 +189,21 @@ public partial class AppWindows
         c.Cloaked = cloak != 0;
         if (c.Iconic) return;                           // GetWindowRect says -32000 and the thumbnail size means nothing: keep the last values
         RECT w;
-        if (GetWindowRect(h, out w)) c.Win = w;
+        bool read = GetWindowRect(h, out w);
+        if (read && c.AwayW > 0)
+        {
+            // Its size from before the screen changed is on its way back to it (PutSizesBack). Until it has it, the size Windows
+            // left it at is not taken, only its place: taken, its host window followed it down and up again.
+            if ((w.R - w.L != c.AwayW || w.B - w.T != c.AwayH) && !IsZoomed(h))
+            {
+                int dx = w.L - c.Win.L, dy = w.T - c.Win.T;
+                c.Win.L += dx; c.Win.R += dx; c.Win.T += dy; c.Win.B += dy;
+                c.Frame.L += dx; c.Frame.R += dx; c.Frame.T += dy; c.Frame.B += dy;
+                return;
+            }
+            c.AwayW = c.AwayH = 0;
+        }
+        if (read) c.Win = w;
         RECT f;
         if (DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, out f, 16) == 0) c.Frame = f; else c.Frame = c.Win;
         int sw = 0, sh = 0;

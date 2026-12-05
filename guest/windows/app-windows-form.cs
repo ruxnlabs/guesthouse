@@ -112,6 +112,7 @@ public partial class AppWindows
     void OnDisplayChange()
     {
         if (ScreenAway()) return;
+        KeepSizes();
         FitToScreen();
         KeepScale();
         PlaceAgain();
@@ -122,6 +123,7 @@ public partial class AppWindows
     void OnWorkAreaChange()
     {
         if (ScreenAway()) return;
+        KeepSizes();
         int l = packL, t = packT, r = packR, b = packB;
         FitPackArea();
         if (l != packL || t != packT || r != packR || b != packB) PlaceAgain();
