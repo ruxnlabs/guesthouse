@@ -3,5 +3,8 @@
   "name": "guesthouse-site",
   "dependencies": {
     "cf": "1.0.0-rc.2"
+  },
+  "overrides": {
+    "ws": "8.23.1"
   }
 }
