@@ -17,9 +17,6 @@ use guesthouse_messages::{MessageHeader, Status};
 /// The answer has no status, so an address of zero is how a reservation fails.
 const NO_ADDRESS: u64 = 0;
 
-/// The smallest range whose size is taken to tell which kind of surface a later range is for.
-const SIZE_TELLS_FROM: u64 = 1 << 20;
-
 fn window_of(request: &ReserveRequest) -> Window {
     let to = if request.limit == 0 { u64::MAX } else { request.limit };
     Window { from: request.lowest, to }
@@ -131,10 +128,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// Testers' logs show a description with a range right after it and no link made in the same
     /// process, so the newest description in the session counts too, whichever process made it.
     ///
-    /// The driver describes an image once and may make more like it with no new description. Until
-    /// it is known what marks those, a range of the same size as a described one, in the same
-    /// process, is taken to be for the same kind of surface. Small ranges are left out, as buffers
-    /// of a few pages come in the same sizes as small images.
+    /// The driver describes an image once and may make more like it with no new description. Because
+    /// the guest's range messages carry no kind marker of their own, every range a description covers
+    /// records its size for that process so later ranges of that size in the same process take that
+    /// kind too.
     fn described_surface(&mut self, process: u32, size: u64) -> MemoryKind {
         let own = self.described_surfaces.get(&process).map(|&(_, kind)| kind);
         let described = own.or_else(|| {
@@ -145,13 +142,14 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             Some(kind)
         });
         match described {
-            Some(kind) if size >= SIZE_TELLS_FROM => {
-                if self.surface_range_sizes.len() < super::limits::MOST_KEYED {
+            Some(kind) => {
+                if self.surface_range_sizes.contains_key(&(process, size))
+                    || self.surface_range_sizes.len() < super::limits::MOST_KEYED
+                {
                     self.surface_range_sizes.insert((process, size), kind);
                 }
                 kind
             }
-            Some(kind) => kind,
             None => self.surface_range_sizes.get(&(process, size)).copied().unwrap_or(MemoryKind::PLAIN),
         }
     }

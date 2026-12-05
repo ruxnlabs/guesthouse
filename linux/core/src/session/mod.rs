@@ -236,7 +236,7 @@ pub struct Session<B, M> {
     /// The same for the newest allocation in the whole session: the process, the handle and the kind.
     pub(crate) newest_description: Option<(u32, u32, MemoryKind)>,
     /// The sizes of the ranges a process set aside for a described surface, and the surface's kind.
-    /// A probe, see `described_surface`.
+    /// See `described_surface`.
     pub(crate) surface_range_sizes: HashMap<(u32, u64), MemoryKind>,
 
     pub(crate) copies: VecDeque<CopyJob>,
