@@ -1,6 +1,6 @@
 //! App windows' lines between the host and the guest's helper, held as they are today, so that moving
 //! them can't change a byte: every line the host writes, each line the helper writes as
-//! `guest/windows/app-windows.cs` builds it and how it is read, the lines the stand-in helper writes, every
+//! `guest/windows/app-windows-*.cs` build it and how it is read, the lines the stand-in helper writes, every
 //! line that is refused and why, and what the model, the geometry and `describe` make of them. The
 //! helper's lines in `app_windows_lines/helper-lines.jsonl` were written by hand from the helper's
 //! source; the other golden files were written by today's code.

@@ -1,6 +1,6 @@
 //! App windows with no display: each program of a Windows guest shown as a window of its own on the
 //! host. The guest's half is a helper in the user's session (`guest/windows/app-windows.ps1` and
-//! `guest/windows/app-windows.cs`) that parks each program's window in its own cell of the guest's screen and
+//! `guest/windows/app-windows-*.cs`) that parks each program's window in its own cell of the guest's screen and
 //! reports the cells; a host shows each cell as a window cropped from the guest's one frame. This crate
 //! is the part of the host's half that calls nothing:
 //!
