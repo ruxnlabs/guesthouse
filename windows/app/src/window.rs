@@ -98,7 +98,13 @@ pub fn view(main: &Main, context: &mut ViewContext<Main>) -> View {
     let content = keys(main, context, content);
     let removing = main.viewing.as_ref().and_then(|viewing| viewing.removing.as_ref());
     match (&main.deleting, &main.snapshot_ask) {
-        (Some(name), _) => content.content_dialog(delete_dialog(name, context)),
+        (Some(name), _) => {
+            let from_drive = main
+                .status()
+                .and_then(|status| status.machines.iter().find(|machine| &machine.name == name))
+                .is_some_and(|machine| machine.drive.is_some());
+            content.content_dialog(delete_dialog(name, from_drive, context))
+        }
         (None, Some(ask)) => content.content_dialog(snapshot_dialog(ask, context)),
         (None, None) if main.bridge_ask => content.content_dialog(bridge_dialog(main, context)),
         (None, None) if main.install_ask => content.content_dialog(install_dialog(main, context)),
@@ -449,12 +455,16 @@ fn install_dialog(main: &Main, context: &ViewContext<Main>) -> ContentDialog {
         .on_closed(context.callback(Message::InstallAnswered))
 }
 
-fn delete_dialog(name: &str, context: &ViewContext<Main>) -> ContentDialog {
+fn delete_dialog(name: &str, from_drive: bool, context: &ViewContext<Main>) -> ContentDialog {
     ContentDialog::new()
         .title(format!("Delete {name}?"))
         .content(
             TextBlock::new()
-                .text("Its disks are deleted with it, and that can't be undone.")
+                .text(if from_drive {
+                    "Only Guesthouse's record of it goes: the partitions it starts from, and the system on them, stay as they are."
+                } else {
+                    "Its disks are deleted with it, and that can't be undone."
+                })
                 .text_wrapping(TextWrapping::Wrap),
         )
         .primary_button_text("Delete")

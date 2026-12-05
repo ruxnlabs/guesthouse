@@ -35,7 +35,7 @@ pub fn new_page(main: &Main, context: &ViewContext<Main>) -> View {
     let mut sections: Vec<View> = vec![heading(
         "New machine",
         if form.from_drive {
-            "It starts the system installed on partitions of this PC's own, as a guest, with no disk of its own. The drive's other partitions stay this PC's."
+            "Experimental. It starts the system installed on partitions of this PC's own, as a guest, with no disk of its own. The drive's other partitions stay this PC's. Guesthouse has to run as administrator to make or start one, as it reads and writes the partitions themselves."
         } else {
             "The service makes its disk from the image. Its first boot sets it up without the card, and it has its card from the next boot on."
         },
@@ -142,7 +142,7 @@ pub fn new_page(main: &Main, context: &ViewContext<Main>) -> View {
         location.into(),
     );
     let from_drive_row = row(
-        "Start from a drive",
+        "Start from a drive (experimental)",
         &[
             "Start a system installed on this PC's own partitions, such as a Linux beside Windows, in place of making one from an image.",
         ],

@@ -514,11 +514,31 @@ fn link_button(text: &str, clicked: Callback<()>) -> Button {
 pub fn storage(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> View {
     let mut parts = vec![heading(main, Section::Storage.label(), None)];
     let Some(draft) = draft_of(main, machine) else { return section(parts) };
+    if let Some(source) = &machine.drive {
+        parts.push(group(vec![drive_row(source)]));
+        return section(parts);
+    }
     let stopped = machine.state == State::Off;
     parts.push(group(vec![disk_row(machine, draft, stopped, context), location_row(machine, context)]));
     parts.push(shares(machine.system, draft, stopped && !draft.saving, context));
     parts.push(snapshots(main, machine, context));
     section(parts)
+}
+
+/// A machine started from partitions of this PC's own: which, and what it hasn't as it has no disk
+/// of its own.
+fn drive_row(source: &guesthouse_control::DriveSource) -> View {
+    let parts: Vec<String> = source.partitions.iter().map(u32::to_string).collect();
+    let from =
+        format!("Partitions {} of drive {}, read and written as they are.", parts.join(", "), source.drive);
+    row(
+        "Its system",
+        &[
+            &from,
+            "It has no disk of its own, so no size to grow, nothing to move, no snapshots and no shared folders.",
+        ],
+        None,
+    )
 }
 
 /// The disk's size, which only grows, and is asked for on its own as it can't be undone.

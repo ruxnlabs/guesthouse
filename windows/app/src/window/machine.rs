@@ -211,8 +211,13 @@ fn hero(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> View {
             .text_trimming(TextTrimming::CharacterEllipsis)
             .margin(Thickness::new(0.0, 6.0, 0.0, 0.0))
             .into(),
-        quiet(state_line(state)).into(),
-        caption(&format!("{}. {}", system_words(machine.system), setup_words(machine))).into(),
+        quiet(state_line(state, machine.drive.is_some())).into(),
+        caption(&if machine.drive.is_some() {
+            "Experimental: started from this PC's own partitions. It has its card only if the system on them has Guesthouse's guest drivers.".to_owned()
+        } else {
+            format!("{}. {}", system_words(machine.system), setup_words(machine))
+        })
+        .into(),
     ];
     if let Some(doing) = &machine.working {
         words.push(
@@ -268,8 +273,18 @@ fn hero(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> View {
         .into()
 }
 
-/// What a machine in each state does next, under its name.
-fn state_line(state: State) -> &'static str {
+/// What a machine in each state does next, under its name. One started from this PC's own
+/// partitions has no disk to delete, and nothing of Guesthouse's in its guest to ask to shut down.
+fn state_line(state: State, from_drive: bool) -> &'static str {
+    match (from_drive, state) {
+        (true, State::Off) => {
+            return "Start boots the system on its partitions. Delete, under More, leaves them as they are.";
+        }
+        (true, State::Starting | State::Running) => {
+            return "Shut it down from inside the guest. Stop asks you to; asked again, it turns it off at once, as pulling the plug would.";
+        }
+        _ => {}
+    }
     match state {
         State::Stopping => {
             "Its guest is shutting down. Stop now turns it off at once, as pulling the plug would."
