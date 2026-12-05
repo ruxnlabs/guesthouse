@@ -342,6 +342,15 @@ impl BetweenModes {
         self.scaling = None;
     }
 
+    /// The helper named another screen. The frames of it may all come after this, with none of the
+    /// old screen between, and the first of them was then shown at once: a window that opened just
+    /// then faded in dark, the helper's overlay still at its old width in it (seen once in 20
+    /// screens, a second program at 3840x2160 and 1.3).
+    pub fn screen_changed(&mut self, now: Instant) {
+        self.since.get_or_insert(now);
+        self.agreed = None;
+    }
+
     /// Whether a frame of this size, with the helper's screen as it is, is left out.
     pub fn holds(&mut self, frame: Size, screen: Size, now: Instant) -> bool {
         if frame != screen || self.scaling.is_some() {
@@ -457,6 +466,26 @@ mod tests {
         follow.link_up();
         assert_eq!(follow.look(Some(1.5), 150, &steps, at(2000)), Some(150), "said again to a new link");
         assert_eq!(follow.look(Some(1.5), 150, &steps, at(2015)), None);
+    }
+
+    #[test]
+    fn a_screen_the_helper_names_before_its_frames_come_is_settled_too() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let (old, new) = (Size { w: 3840, h: 2208 }, Size { w: 6080, h: 2220 });
+        let mut between = BetweenModes::default();
+        assert!(!between.holds(old, old, at(0)));
+        assert!(!between.holds(new, new, at(10)), "without the helper's word nothing is between");
+        between.screen_changed(at(20));
+        assert!(between.holds(new, new, at(30)), "the first frame of the new screen is not shown at once");
+        assert!(between.holds(new, new, at(170)));
+        assert!(!between.holds(new, new, at(180)), "settled, 150 ms after the first");
+        assert!(between.is_still());
+        // The frames came first, as they mostly do: the helper's word starts the settling anew.
+        assert!(between.holds(new, old, at(1000)));
+        between.screen_changed(at(1100));
+        assert!(between.holds(new, new, at(1110)));
+        assert!(!between.holds(new, new, at(1260)));
     }
 
     #[test]

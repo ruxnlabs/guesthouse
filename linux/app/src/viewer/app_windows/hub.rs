@@ -31,6 +31,8 @@ const LOOK: Duration = Duration::from_millis(15);
 const CHECK_RUNNING: Duration = Duration::from_secs(2);
 /// How long after the pointer left a view the guest's is taken off what it was over (`pointer_left`).
 const POINTER_REST: Duration = Duration::from_millis(150);
+/// How long a frame left out between two modes has to be the newest before it is shown (`show_left_out`).
+const LEFT_OUT_STILL: Duration = Duration::from_millis(500);
 /// The variable that asks every daemon and viewer of the app for a fuller log.
 const VERBOSE: &str = "GUESTHOUSE_VERBOSE";
 
@@ -75,6 +77,13 @@ pub struct Hub {
     /// The newest frame and the guest's SDR white with it, kept so a window that opens or comes back
     /// into sight shows it at once on a still guest. It holds its slot until the next frame.
     newest: RefCell<Option<(HeldFrame, Option<u32>)>>,
+    /// The newest frame that was left out between two modes (`BetweenModes`) and since when, to show
+    /// after all once the guest has drawn nothing more for `LEFT_OUT_STILL`: then it is the guest's
+    /// screen as it stands, and its windows would keep the picture of the mode before until
+    /// something moved in the guest.
+    left_out: RefCell<Option<(HeldFrame, Option<u32>, Instant)>>,
+    /// The helper's screen at the last look, to see when it names another.
+    screen_was: Slot<Size>,
     /// The one window with the guest's whole frame, while its input desktop is not the normal one.
     secure: RefCell<Option<Rc<SecureWindow>>>,
     /// What waits for a frame of the screen the cells are laid out on: the windows still to be shown.
@@ -121,6 +130,8 @@ impl Hub {
             focus_scale: Slot::new(None),
             screen_seen: Slot::new(None),
             newest: RefCell::default(),
+            left_out: RefCell::default(),
+            screen_was: Slot::new(Size { w: 0, h: 0 }),
             for_a_frame: RefCell::default(),
             secure: RefCell::new(None),
         });
@@ -142,6 +153,7 @@ impl Hub {
         glib::timeout_add_local(LOOK, move || match weak.upgrade() {
             Some(hub) if !hub.ended.get() => {
                 hub.look();
+                hub.show_left_out();
                 glib::ControlFlow::Continue
             }
             _ => glib::ControlFlow::Break,
@@ -441,9 +453,11 @@ impl Hub {
             let held = between.holds(Size { w: size.0, h: size.1 }, screen, Instant::now());
             self.between_modes.set(between);
             if held {
+                self.left_out.replace(Some((frame, sdr_white_nits, Instant::now())));
                 return;
             }
         }
+        self.left_out.replace(None);
         let cursor = self.screen.guest_pointer_cursor();
         let views: Vec<Rc<View>> = self.views.borrow().values().cloned().collect();
         for view in &views {
@@ -457,6 +471,20 @@ impl Hub {
         self.newest.replace(Some((frame, sdr_white_nits)));
         let waiting: Vec<Box<dyn FnOnce()>> = self.for_a_frame.borrow_mut().drain(..).collect();
         waiting.into_iter().for_each(|run| run());
+    }
+
+    /// Offers the frame that was left out between two modes again, once it has been the newest for
+    /// `LEFT_OUT_STILL`. Not sooner: shown the moment the hold ended it was one of the black ones,
+    /// a quarter second before the frame that followed (seen once, 1920x1080 at 1.25).
+    fn show_left_out(&self) {
+        let still =
+            self.left_out.borrow().as_ref().is_some_and(|(_, _, since)| since.elapsed() >= LEFT_OUT_STILL);
+        if !still {
+            return;
+        }
+        if let Some((frame, sdr_white_nits, _)) = self.left_out.take() {
+            self.on_frame(frame, sdr_white_nits);
+        }
     }
 
     /// Whether the newest frame is of the screen the cells are laid out on, so a window that opens
@@ -495,6 +523,14 @@ impl Hub {
             Some(link) => link.client.poll(),
             None => return,
         };
+        // The helper's word of another screen starts the time between two modes (`screen_changed`).
+        let screen = self.screen_size();
+        let was = self.screen_was.replace(screen);
+        if was.w > 0 && was != screen {
+            let mut between = self.between_modes.get();
+            between.screen_changed(Instant::now());
+            self.between_modes.set(between);
+        }
         self.follow_guest();
         self.follow_scale();
         self.follow_screen();
@@ -715,6 +751,7 @@ impl Hub {
             guesthouse_app_core::app_windows::launcher::remove_hidden(&self.context, &machine);
         }
         self.newest.borrow_mut().take();
+        self.left_out.borrow_mut().take();
         self.screen.end_headless();
         self.link.borrow_mut().take();
         self.hold.borrow_mut().take();
