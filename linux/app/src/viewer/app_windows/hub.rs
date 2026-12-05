@@ -213,6 +213,12 @@ impl Hub {
         }
     }
 
+    /// Whether Windows is about to be at another scale, so that a size in its pixels is not asked now.
+    pub fn scale_pending(&self) -> bool {
+        let guest = self.link.borrow().as_ref().map(|link| link.client.model().scale_percent());
+        guest.is_some_and(|guest| self.scale_follow.borrow().pending(guest, Instant::now()))
+    }
+
     /// Tells every view when Windows' scale changed.
     fn follow_guest(&self) {
         let now = self.guest_from_model();

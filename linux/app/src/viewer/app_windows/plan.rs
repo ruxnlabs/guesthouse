@@ -204,6 +204,8 @@ pub fn focus_request(already: Option<&str>, cell: &Cell) -> Option<Request> {
 pub const SCALE_STILL: Duration = Duration::from_millis(1000);
 /// How long an asked step that Windows has not taken is left before it is asked for again.
 pub const SCALE_ASK_AGAIN: Duration = Duration::from_secs(10);
+/// How long a step Windows is not at yet counts as on its way: see [`ScaleFollow::pending`].
+pub const SCALE_PENDING: Duration = Duration::from_secs(5);
 
 /// Windows' scale follows the monitor of the host window that has the focus: it has one scale for its
 /// one screen, and the monitor the user works on is the one it should be right for. The other monitors
@@ -252,6 +254,15 @@ impl ScaleFollow {
     /// have dropped the step asked for before, so it is asked again without the usual wait.
     pub fn screen_changed(&mut self) {
         self.asked = None;
+    }
+
+    /// Whether Windows is on its way to another step: the monitor asks for one it is not at, and has
+    /// not for long. A window's size in the guest's pixels is then about to be another, and one asked
+    /// for now is wrong a second later: as a monitor went from 1.75 to 1.25 its windows got back the
+    /// height they had lost, the guest was asked for that at 175 %, 2669x1496, and with no room for
+    /// such windows the host's closed and opened again (measured).
+    pub fn pending(&self, guest: u32, now: Instant) -> bool {
+        self.wanted.is_some_and(|(step, since)| step != guest && now.duration_since(since) < SCALE_PENDING)
     }
 
     /// The step to ask Windows for now, if any. `focus_scale` is the scale of the surface of the window
@@ -424,6 +435,10 @@ mod tests {
         assert_eq!(follow.look(Some(1.3), 150, &steps, at(2000)), None);
         assert_eq!(follow.look(Some(1.3), 150, &steps, at(3000)), Some(125), "the nearest step");
         assert_eq!(follow.look(Some(1.3), 150, &steps, at(14000)), Some(125), "asked again when not taken");
+        assert!(!follow.pending(150, at(14100)), "a step Windows does not take is not waited for");
+        assert_eq!(follow.look(Some(1.75), 125, &steps, at(20000)), None);
+        assert!(follow.pending(125, at(20500)), "Windows is on its way to 175 %");
+        assert!(!follow.pending(175, at(21500)), "and there");
     }
 
     #[test]

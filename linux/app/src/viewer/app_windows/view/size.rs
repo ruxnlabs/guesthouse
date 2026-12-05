@@ -143,7 +143,7 @@ impl View {
     /// Asks the guest for the window's size, in its pixels at the ratio now, once for each size.
     pub(super) fn ask_size(&self, hub: &Hub, (width, height): (i32, i32)) {
         let cell = self.cell.borrow();
-        if !cell.resizable {
+        if !cell.resizable || hub.scale_pending() {
             return;
         }
         let ratio = self.frame.ratio();
