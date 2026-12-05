@@ -94,6 +94,7 @@ public partial class AppWindows
         // The insets say how much of each side is shadow; the cell and the frame we report are the menu alone.
         public int InL, InT, InR, InB; public bool InDone; public long InAt; public int InTries;
         public bool HaveCand; public int CandL, CandT, CandR, CandB;   // the margins read last time, to be read again before they count
+        public IntPtr Pre;                      // a popup's second picture, over its window, while its margins are measured in a spot of its own
     }
 
     class Probe

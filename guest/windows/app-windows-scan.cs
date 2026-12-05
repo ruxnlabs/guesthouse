@@ -164,12 +164,14 @@ public partial class AppWindows
     // The window stopped qualifying (hidden, cloaked, filtered) but still exists: keep its place for a grace period.
     void Sleep(Cell c, long now)
     {
+        DropPreview(c);
         if (c.Thumb != IntPtr.Zero) { DwmUnregisterThumbnail(c.Thumb); c.Thumb = IntPtr.Zero; }
         c.Active = false; c.DormantAt = now; c.ThumbApplied = false;
     }
 
     void Release(Cell c)
     {
+        DropPreview(c);
         if (c.Thumb != IntPtr.Zero) { DwmUnregisterThumbnail(c.Thumb); c.Thumb = IntPtr.Zero; }
         Uncure(c);
         cells.Remove(c.Src);

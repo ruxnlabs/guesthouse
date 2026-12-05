@@ -190,6 +190,7 @@ public partial class AppWindows
                 if (cells.ContainsKey(hwnd)) { scanDue = true; Kick(); }
                 break;
             default:                                     // show, hide, cloak, uncloak, minimize, restore
+                if ((evt == EV_HIDE || evt == EV_CLOAKED) && cells.TryGetValue(hwnd, out c) && c.Popup && c.Active) HidePictures(c);
                 if (GetAncestor(hwnd, GA_PARENT) == GetDesktopWindow()) { scanDue = true; Kick(); }
                 break;
         }
