@@ -54,7 +54,29 @@ static void ghkms_crtc_flush(struct drm_crtc *crtc, ghkms_atomic *state)
 	drm_crtc_vblank_atomic_flush(crtc, state);
 }
 
+/*
+ * While a viewer's window has asked for a mode, that one alone, listed or not: KWin sets a mode it
+ * saved for this screen even when it isn't offered (seen: 3200x2400@120, saved for another virtual
+ * screen, while the window asked for 2587x1590), and takes the offered one only once its own is
+ * refused. CVT's timings put the refresh a hertz either side of the one asked for.
+ */
+static enum drm_mode_status ghkms_crtc_mode_valid(struct drm_crtc *crtc,
+						  const struct drm_display_mode *mode)
+{
+	struct ghkms_device *gh = to_ghkms(crtc->dev);
+	enum drm_mode_status status = MODE_OK;
+
+	mutex_lock(&gh->lock);
+	if (gh->mode_asked &&
+	    (mode->hdisplay != gh->mode_width || mode->vdisplay != gh->mode_height ||
+	     abs(drm_mode_vrefresh(mode) - (int)gh->mode_refresh) > 1))
+		status = MODE_BAD;
+	mutex_unlock(&gh->lock);
+	return status;
+}
+
 static const struct drm_crtc_helper_funcs ghkms_crtc_helpers = {
+	.mode_valid = ghkms_crtc_mode_valid,
 	.atomic_enable = drm_crtc_vblank_atomic_enable,
 	.atomic_disable = drm_crtc_vblank_atomic_disable,
 	.atomic_flush = ghkms_crtc_flush,
