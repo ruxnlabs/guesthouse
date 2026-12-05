@@ -1,13 +1,13 @@
 //! Home: the machines, a card each with where it stands, to go into. With none yet, it's the first
 //! run's page, which says what a machine is made from.
 
-use guesthouse_control::{Machine, State};
+use guesthouse_control::{Distro, Machine, State};
 use windows_reactor::*;
 
 use super::app_settings::gear;
 use super::machine::NEEDS_AN_OWNER;
 use super::parts::*;
-use crate::app::{Main, Message};
+use crate::app::{Choice, Main, Message};
 
 /// A machine's card's picture, where its screen would be.
 const PICTURE_HEIGHT: f64 = 130.0;
@@ -203,7 +203,7 @@ pub fn short_card(name: &str) -> &str {
 
 /// The first run's page: what a machine is made from, and New machine for either.
 fn first_run(main: &Main, context: &ViewContext<Main>) -> View {
-    let choice = |title: &str, line: &str, glyph: &str, first: bool| -> View {
+    let choice = |title: &str, line: &str, glyph: &str, chosen: Choice, first: bool| -> View {
         let tile = Border::new()
             .width(44.0)
             .height(44.0)
@@ -236,7 +236,7 @@ fn first_run(main: &Main, context: &ViewContext<Main>) -> View {
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .horizontal_content_alignment(HorizontalAlignment::Stretch)
             .automation_name(format!("{title}, {line}"))
-            .on_click(context.message(Message::NewMachine));
+            .on_click(context.message(Message::NewMachineAs(chosen)));
         if first {
             button = button.element_ref(&main.focus);
         }
@@ -245,13 +245,25 @@ fn first_run(main: &Main, context: &ViewContext<Main>) -> View {
     let words = StackPanel::new().spacing(16.0).max_width(FIRST_RUN_WIDTH).vertical_alignment(VerticalAlignment::Center).children((
         display("No machines yet").text_wrapping(TextWrapping::Wrap),
         quiet(
-            "Make one from a Windows 11 or Ubuntu Server image. Its first boot sets it up without the card, \
-             and it has its card from the next boot on.",
+            "Make one from a Windows 11 image, or from a Linux Guesthouse downloads itself. Its first boot \
+             sets it up without the card, and it has its card from the next boot on.",
         )
         .font_size(16.0)
         .line_height(24.0),
-        choice("Windows 11", "A Windows 11 ISO, or its install.wim or install.esd", glyph::WINDOWS, true),
-        choice("Ubuntu Server", "An Ubuntu Server ISO", glyph::TERMINAL, false),
+        choice(
+            "Windows 11",
+            "A Windows 11 ISO, or its install.wim or install.esd",
+            glyph::WINDOWS,
+            Choice::Windows,
+            true,
+        ),
+        choice(
+            "Ubuntu, Fedora, Debian or Arch Linux",
+            "Downloaded and checked by Guesthouse",
+            glyph::DOWNLOAD,
+            Choice::Distro(Distro::Ubuntu),
+            false,
+        ),
         StackPanel::new().children((
             caption("The Guesthouse service runs the machines, so they go on when this window closes."),
             HyperlinkButton::new()

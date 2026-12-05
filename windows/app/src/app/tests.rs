@@ -173,6 +173,7 @@ fn dlss_is_offered_for_a_windows_guest_with_an_nvidia_card_only() {
 #[test]
 fn a_user_either_system_takes_is_sent_and_one_neither_takes_isnt() {
     let form = |user: &str| Form {
+        choice: Some(Choice::Windows),
         name: "win".into(),
         image: "win.iso".into(),
         user: user.into(),
@@ -186,7 +187,12 @@ fn a_user_either_system_takes_is_sent_and_one_neither_takes_isnt() {
 
 #[test]
 fn a_location_is_asked_for_only_when_one_is_typed() {
-    let mut form = Form { name: "win".into(), image: "win.iso".into(), ..Form::default() };
+    let mut form = Form {
+        choice: Some(Choice::Windows),
+        name: "win".into(),
+        image: "win.iso".into(),
+        ..Form::default()
+    };
     assert_eq!(form.machine().unwrap().folder, None, "empty is the service's own folder");
     form.location = "  \"D:\\vms\"  ".into();
     assert_eq!(form.machine().unwrap().folder, Some(PathBuf::from("D:\\vms")));
@@ -196,7 +202,7 @@ fn a_location_is_asked_for_only_when_one_is_typed() {
 
 #[test]
 fn a_machine_from_a_drive_needs_a_name_and_partitions_of_one_drive() {
-    let mut form = Form { name: "arch".into(), from_drive: true, ..Form::default() };
+    let mut form = Form { choice: Some(Choice::Drive), name: "arch".into(), ..Form::default() };
     assert!(form.machine().is_none());
     form.choose_partition(1, 2, true);
     form.choose_partition(1, 1, true);
@@ -208,4 +214,181 @@ fn a_machine_from_a_drive_needs_a_name_and_partitions_of_one_drive() {
     assert_eq!((form.drive, form.partitions.clone()), (Some(2), vec![3]));
     form.choose_partition(2, 3, false);
     assert!(form.machine().is_none());
+}
+
+#[test]
+fn a_distribution_is_asked_for_by_name_with_no_image_and_its_desktop() {
+    use guesthouse_control::{Desktop, Distro};
+    for distro in Distro::ALL {
+        let mut form = Form::default();
+        form.choose(Choice::Distro(distro), &[] as &[&str]);
+        form.choose_desktop(3);
+        form.image = r"D:\left\over.iso".into();
+        form.edition = 2;
+        let machine = form.machine().expect("a distribution needs nothing more");
+        assert_eq!(machine.distro, Some(distro));
+        assert_eq!(machine.image, PathBuf::new(), "the service downloads it, whatever the box held");
+        assert_eq!(machine.desktop, Some(Desktop::Sway));
+        assert_eq!(machine.edition, "", "only Windows has editions");
+        assert!(!machine.tpm, "only a Windows guest is given one");
+        assert_eq!(machine.drive, None);
+    }
+}
+
+#[test]
+fn another_linux_iso_and_windows_send_their_image_and_no_distribution() {
+    use guesthouse_control::Desktop;
+    let mut form = Form::default();
+    form.choose(Choice::LinuxIso, &[] as &[&str]);
+    form.choose_desktop(1);
+    assert!(form.machine().is_none(), "an ISO is needed");
+    form.image = r#""D:\iso\Fedora-Server-dvd-x86_64-45-1.4.iso""#.into();
+    let machine = form.machine().unwrap();
+    assert_eq!(machine.image, PathBuf::from(r"D:\iso\Fedora-Server-dvd-x86_64-45-1.4.iso"));
+    assert_eq!((machine.distro, machine.desktop), (None, Some(Desktop::Gnome)));
+
+    form.choose(Choice::Windows, &[] as &[&str]);
+    form.edition = 1;
+    let machine = form.machine().unwrap();
+    assert_eq!(machine.distro, None);
+    assert_eq!(machine.desktop, None, "Windows has its own, whatever desktop was chosen before");
+    assert_eq!(machine.edition, "Windows 11 Pro");
+    assert!(machine.tpm);
+}
+
+#[test]
+fn nothing_is_asked_for_before_a_choice() {
+    let form = Form { name: "x".into(), image: "win.iso".into(), ..Form::default() };
+    assert!(form.machine().is_none());
+    assert_eq!(form.missing(&[] as &[&str]), ["Choose what to make."]);
+}
+
+#[test]
+fn a_choice_names_the_machine_one_no_other_has_until_a_name_is_typed() {
+    use guesthouse_control::Distro;
+    let taken = ["debian", "Debian-2", "win11"];
+    let mut form = Form::default();
+    form.choose(Choice::Distro(Distro::Debian), &taken);
+    assert_eq!(form.name, "debian-3");
+    form.choose(Choice::Distro(Distro::Arch), &taken);
+    assert_eq!(form.name, "arch", "a name the person didn't type follows the choice");
+    form.choose(Choice::Windows, &taken);
+    assert_eq!(form.name, "win11-2");
+    form.type_name("studio".into());
+    form.choose(Choice::Distro(Distro::Fedora), &taken);
+    assert_eq!(form.name, "studio", "a typed name stays");
+    // The box saying back the name it was given is no typing.
+    let mut quiet = Form::default();
+    quiet.choose(Choice::Drive, &taken);
+    quiet.type_name("drive".into());
+    assert!(!quiet.named);
+    form.type_name("  ".into());
+    form.choose(Choice::Distro(Distro::Ubuntu), &taken);
+    assert_eq!(form.name, "ubuntu", "an emptied name is the choice's again");
+}
+
+#[test]
+fn a_server_starts_smaller_than_a_desktop_until_the_sizes_are_changed() {
+    use guesthouse_control::Distro;
+    let mut form = Form::default();
+    form.choose(Choice::Distro(Distro::Debian), &[] as &[&str]);
+    assert_eq!((form.memory_mb, form.processors, form.size_gb), (Some(4096.0), Some(4.0), Some(64.0)));
+    form.choose_desktop(2);
+    assert_eq!((form.memory_mb, form.size_gb), (Some(8192.0), Some(128.0)));
+    form.choose(Choice::Windows, &[] as &[&str]);
+    assert_eq!(form.memory_mb, Some(8192.0));
+    // The box saying back its value is no change; a new value is.
+    form.type_size(|form| &mut form.memory_mb, Some(8192.0));
+    assert!(!form.sized);
+    form.type_size(|form| &mut form.memory_mb, Some(16384.0));
+    form.choose_desktop(0);
+    form.choose(Choice::Distro(Distro::Arch), &[] as &[&str]);
+    assert_eq!(form.memory_mb, Some(16384.0), "sizes the person changed stay");
+    // A desktop past the list's end changes nothing.
+    form.choose_desktop(DESKTOPS.len());
+    assert_eq!(form.desktop, 0);
+}
+
+#[test]
+fn what_is_missing_is_said_in_the_order_the_form_asks() {
+    let taken = ["win11"];
+    let mut form = Form::default();
+    form.choose(Choice::Windows, &[] as &[&str]);
+    assert_eq!(form.missing(&taken), ["A name no other machine has.", "A Windows image."]);
+    form.type_name("bad name".into());
+    form.user = "a@b".into();
+    form.memory_mb = None;
+    assert_eq!(
+        form.missing(&taken),
+        [
+            "A name of letters, digits, - and _ only, up to 40.",
+            "A Windows image.",
+            "A user name the guest takes.",
+            "Its memory and processors.",
+        ]
+    );
+    form.type_name("studio".into());
+    form.user.clear();
+    form.memory_mb = Some(8192.0);
+    form.image = "win.iso".into();
+    assert!(form.missing(&taken).is_empty());
+    assert!(form.machine().is_some());
+    form.choose(Choice::Drive, &taken);
+    assert_eq!(form.missing(&taken), ["Its partitions, all on one drive."]);
+}
+
+#[test]
+fn the_summary_says_what_is_downloaded_checked_and_installed() {
+    use guesthouse_control::Distro;
+    assert_eq!(plan(&Form::default()), ["Choose what to make, and this says what happens."]);
+    let mut form = Form::default();
+    form.choose(Choice::Distro(Distro::Debian), &[] as &[&str]);
+    form.choose_desktop(3);
+    let steps = plan(&form);
+    assert_eq!(steps[0], "Downloads Debian 13's installer, about 0.8 GB, from cdimage.debian.org.");
+    assert!(steps[1].contains("Debian's signed list"), "{}", steps[1]);
+    assert!(steps[2].contains("on a 128 GB disk") && steps[2].contains("with no questions"), "{}", steps[2]);
+    assert!(steps[3].starts_with("Then Sway from Debian's packages"), "{}", steps[3]);
+    assert!(steps.last().unwrap().starts_with("About"));
+    form.choose(Choice::Distro(Distro::Arch), &[] as &[&str]);
+    form.choose_desktop(0);
+    let steps = plan(&form);
+    assert!(steps[1].contains("Arch's signature"), "{}", steps[1]);
+    assert!(steps.iter().any(|step| step.contains("a server, reached by SSH")));
+    form.choose(Choice::Windows, &[] as &[&str]);
+    assert!(plan(&form)[0].contains("Windows 11 Pro, or the image's first edition"));
+    assert!(!plan(&form).iter().any(|step| step.contains("Mesa")));
+}
+
+#[test]
+fn a_download_is_read_from_its_note_and_anything_else_is_none() {
+    use super::plan::download_of;
+    let download = download_of("Downloading Debian 13.8.0: 312 of 794 MB").unwrap();
+    assert_eq!(download.what, "Debian 13.8.0");
+    assert!((download.done - 312.0 / 794.0).abs() < 1e-9);
+    assert!(download_of("Downloading Fedora 45: 1,024 of 2,712 MB (37%)").is_some());
+    assert!((download_of("Downloading Arch Linux: 1.5 of 1.4 GB.").unwrap().done - 1.0).abs() < 1e-9);
+    for not in [
+        "Downloaded Debian 13.8.0: 794 of 794 MB",
+        "Downloading Debian 13.8.0",
+        "Downloading Debian: 312 of 0 MB",
+        "Downloading Debian: x of 794 MB",
+        "Downloading Debian: 312 from 794 MB",
+        "Downloading Debian: 312 of 794 parsecs",
+        "Downloading Debian: -3 of 794 MB",
+        "Downloading Debian: NaN of 794 MB",
+    ] {
+        assert_eq!(download_of(not), None, "{not}");
+    }
+}
+
+#[test]
+fn a_download_shows_only_while_it_is_the_newest_note() {
+    let mut lines = new_log();
+    lines.push(Line { kind: Kind::Note, text: "Downloading Debian 13.8.0: 312 of 794 MB".into() });
+    assert!(downloading(&lines).is_some());
+    lines.push(Line { kind: Kind::Note, text: "Checking it against Debian's signed list.".into() });
+    assert!(downloading(&lines).is_none());
+    lines.push(Line { kind: Kind::Guest, text: "Downloading Debian: 1 of 2 MB".into() });
+    assert!(downloading(&lines).is_none(), "the guest's words aren't the service's");
 }

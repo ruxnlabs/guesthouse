@@ -11,8 +11,10 @@
 //! The states are `home` (the machines' cards, some running), `running`, `linux`, `starting`,
 //! `empty` (no machines yet), `away`, `refused`, `new`, `making`,
 //! `failed`, `delete`, `settings` (a stopped machine's settings being changed) and `settings-refused`
-//! (the service said no to them), `report-new` (the report page, being written), `report` (a
-//! prepared report, and `report-sent` once it has an ID) and `report-away` (the report page when the
+//! (the service said no to them), `report-new` (the report page, being written), `new-pick`,
+//! `new-debian`, `new-iso`, `new-drive` and `new-download` (New machine's other states, which
+//! `new_machine` says), `report` (a prepared report, and `report-sent` once it has an ID) and
+//! `report-away` (the report page when the
 //! service can't be reached). `update` is Home with a newer Guesthouse out, the dot on the gear, and
 //! the app's Settings page is `app-settings`, with how the updates stand as `updates-newest` (the
 //! same), `updates-looking`, `updates-out`, `updates-unreached` and `updates-repo` (a build of the
@@ -102,7 +104,9 @@ pub fn stage(main: &mut Main) {
         "new" | "making" | "failed" => {
             main.page = Page::New;
             main.form = Form {
+                choice: Some(super::Choice::Windows),
                 name: "studio".to_owned(),
+                named: true,
                 image: r"D:\iso\Win11_25H2_English_x64.iso".to_owned(),
                 // A named card, so the closed list shows a card's memory and its default mark.
                 card: Card::Named("NVIDIA GeForce RTX 5090".to_owned()),
@@ -127,6 +131,7 @@ pub fn stage(main: &mut Main) {
                 ended,
             });
         }
+        new if new.starts_with("new-") => new_machine(main, new),
         "settings" | "settings-refused" => {
             show(main, "win11", State::Off);
             if let Some(draft) = &mut main.draft {
@@ -592,6 +597,7 @@ fn status() -> Status {
         remote_view: false,
         remote_port: None,
         console_pipe: None,
+        drive: None,
         needs_owner: false,
     };
     let card = |name: &str, memory_mb, default| CardInfo { name: name.to_owned(), memory_mb, default };
@@ -700,6 +706,57 @@ fn guest_log() -> Vec<Line> {
         line(Kind::Guest, "guesthouse: address: 172.24.80.31"),
         note("It's running."),
     ]
+}
+
+/// New machine in each of its other states: `new-pick` (nothing chosen yet), `new-debian` (Debian
+/// with Sway, its name taken once), `new-iso` (another Linux ISO, no image yet), `new-drive` (a
+/// machine from a drive, this PC's drives listed), and `new-download` (Debian being made, its
+/// download halfway).
+fn new_machine(main: &mut Main, state: &str) {
+    use super::Choice;
+    use guesthouse_control::{Distro, HostDrive, HostPartition};
+    main.page = Page::New;
+    let taken: Vec<String> = vec!["debian".to_owned()];
+    match state {
+        "new-debian" | "new-download" => {
+            main.form.choose(Choice::Distro(Distro::Debian), &taken);
+            main.form.choose_desktop(3);
+        }
+        "new-iso" => main.form.choose(Choice::LinuxIso, &taken),
+        "new-drive" => {
+            main.form.choose(Choice::Drive, &taken);
+            let partition = |number: u32, size: u64, kind: &str, mounted: &[&str]| HostPartition {
+                number,
+                size,
+                kind: kind.to_owned(),
+                name: String::new(),
+                mounted: mounted.iter().map(|at| (*at).to_owned()).collect(),
+            };
+            main.form.drives = Some(Ok(vec![HostDrive {
+                number: 1,
+                name: "Samsung SSD 990 PRO 2TB".to_owned(),
+                size: 2_000_398_934_016,
+                partitions: vec![
+                    partition(1, 536_870_912, "EFI system", &[]),
+                    partition(2, 1_000_204_886_016, "Linux root", &[]),
+                    partition(3, 999_656_177_664, "Windows data", &["E:"]),
+                ],
+                windows: false,
+            }]));
+            main.form.choose_partition(1, 1, true);
+        }
+        _ => {}
+    }
+    if state == "new-download" {
+        main.making = Some(Making {
+            name: main.form.name.clone(),
+            lines: log(vec![
+                note("Looking up Debian 13's newest netinst disc in Debian's signed list."),
+                note("Downloading Debian 13.8.0: 397 of 794 MB"),
+            ]),
+            ended: None,
+        });
+    }
 }
 
 fn log(lines: Vec<Line>) -> Log<Line> {

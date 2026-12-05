@@ -33,13 +33,17 @@ use crate::update::{self, DownloadError, Fetched, Updater, Updates};
 use guesthouse_control::ShareInfo;
 use guesthouse_remote_view_core::share::ShareState;
 
+mod choices;
 mod forms;
 mod lines;
+mod plan;
 #[cfg(feature = "preview")]
 mod preview;
 
+pub use choices::*;
 pub use forms::*;
 pub use lines::{Kind, Line, new_log, now_ms};
+pub use plan::{desktop_name, downloading, plan};
 
 /// How long after a page opens its focus is moved, by when it has been laid out.
 const FOCUS_AFTER: Duration = Duration::from_millis(100);
@@ -355,6 +359,8 @@ pub enum Message {
     /// Move the keyboard's focus to the page that has opened.
     Focus,
     NewMachine,
+    /// Open New machine with what it's made from chosen, as the first run's choices do.
+    NewMachineAs(Choice),
     /// Open the report page, from the service-away page too.
     OpenReport,
     /// A machine was chosen for the report: 0 is none, then each in the list's order.
@@ -395,8 +401,8 @@ pub enum Message {
     WatchAgain,
     Name(String),
     Image(String),
-    /// Start the new machine from this PC's own partitions, or from an image.
-    FromDrive(bool),
+    /// What the new machine is made from was chosen. Choosing a drive lists this PC's drives.
+    Choose(Choice),
     /// This PC's drives as the service listed them, or why it didn't.
     Drives(Result<Vec<guesthouse_control::HostDrive>, String>),
     /// A partition was chosen for the new machine, or not: its drive, its number, and whether.
@@ -1280,11 +1286,36 @@ impl Main {
         self.log.push(Line { kind: Kind::Problem, text });
     }
 
+    /// Chooses what the new machine is made from, its name one no machine there has. Choosing a
+    /// drive asks the service for this PC's drives again.
+    fn choose(&mut self, choice: Choice) {
+        if self.busy() {
+            return;
+        }
+        let taken = self.machine_names();
+        let was_drive = self.form.starts_from_drive();
+        self.form.choose(choice, &taken);
+        if choice == Choice::Drive && (!was_drive || self.form.drives.is_none()) {
+            self.form.drives = None;
+            bridge::drives(self.window.clone());
+        }
+    }
+
+    /// The names of the machines there are, which a new one can't have.
+    pub fn machine_names(&self) -> Vec<String> {
+        self.status()
+            .map(|status| status.machines.iter().map(|machine| machine.name.clone()).collect())
+            .unwrap_or_default()
+    }
+
     fn create(&mut self) {
         if self.busy() || !self.live {
             return;
         }
         let Some(machine) = self.form.machine() else { return };
+        if !self.form.missing(&self.machine_names()).is_empty() {
+            return;
+        }
         self.making = Some(Making { name: machine.name.clone(), lines: new_log(), ended: None });
         bridge::create(machine, self.window.clone());
     }
@@ -1689,6 +1720,12 @@ impl Component for Main {
                 let _ = self.focus.request_focus();
             }
             Message::NewMachine => self.go(Page::New),
+            Message::NewMachineAs(choice) => {
+                self.go(Page::New);
+                if !self.busy() {
+                    self.choose(choice);
+                }
+            }
             Message::OpenReport => self.open_report(),
             Message::ReportMachine(index) => {
                 let names: Vec<String> = self
@@ -1785,15 +1822,9 @@ impl Component for Main {
                 }
             }
             Message::WatchAgain => self.select(self.selected.clone()),
-            Message::Name(name) => self.form.name = name,
+            Message::Name(name) => self.form.type_name(name),
             Message::Image(image) => self.form.image = image,
-            Message::FromDrive(on) => {
-                self.form.from_drive = on;
-                if on {
-                    self.form.drives = None;
-                    bridge::drives(self.window.clone());
-                }
-            }
+            Message::Choose(choice) => self.choose(choice),
             Message::Drives(drives) => self.form.drives = Some(drives),
             Message::DrivePartition(drive, partition, on) => {
                 self.form.choose_partition(drive, partition, on.unwrap_or(false));
@@ -1804,9 +1835,9 @@ impl Component for Main {
                     self.form.image = path.display().to_string();
                 }
             }
-            Message::Memory(value) => self.form.memory_mb = value,
-            Message::Processors(value) => self.form.processors = value,
-            Message::Size(value) => self.form.size_gb = value,
+            Message::Memory(value) => self.form.type_size(|form| &mut form.memory_mb, value),
+            Message::Processors(value) => self.form.type_size(|form| &mut form.processors, value),
+            Message::Size(value) => self.form.type_size(|form| &mut form.size_gb, value),
             Message::Card(Some(index)) => {
                 if let Some(card) = self.card_choices().get(index) {
                     self.form.card = card.clone();
@@ -1815,8 +1846,8 @@ impl Component for Main {
             Message::Card(None) => {}
             Message::Edition(Some(index)) if index < EDITIONS.len() => self.form.edition = index,
             Message::Edition(_) => {}
-            Message::Desktop(Some(index)) if index < DESKTOPS.len() => self.form.desktop = index,
-            Message::Desktop(_) => {}
+            Message::Desktop(Some(index)) => self.form.choose_desktop(index),
+            Message::Desktop(None) => {}
             Message::User(user) => self.form.user = user,
             Message::Tpm(on) => self.form.tpm = on,
             Message::Network(on) => self.form.network = on,
