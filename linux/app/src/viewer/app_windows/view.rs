@@ -690,6 +690,12 @@ impl View {
                 view.on_motion(&hub, x, y);
             }
         });
+        let this = weak.clone();
+        motion.connect_leave(move |_| {
+            if let Some((_, hub)) = both(&this) {
+                hub.pointer_left();
+            }
+        });
         self.frame.add_controller(motion);
         let click = gtk::GestureClick::builder().button(0).build();
         let this = weak.clone();
@@ -726,6 +732,7 @@ impl View {
     }
 
     fn on_motion(&self, hub: &Hub, x: f64, y: f64) {
+        hub.pointer_here();
         let moved = self.held.borrow().as_ref().map(|held| is_move(held.at, (x, y)));
         match moved {
             // Still a click, which the guest gets whole when it is let go.
@@ -768,6 +775,7 @@ impl View {
     }
 
     fn on_button(&self, hub: &Hub, gesture: &gtk::GestureClick, x: f64, y: f64, down: bool) {
+        hub.pointer_here();
         let button = gesture.current_button();
         if down
             && button == PRIMARY_BUTTON

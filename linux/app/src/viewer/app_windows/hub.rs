@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 const LOOK: Duration = Duration::from_millis(15);
 /// How often the machine is asked whether it still runs.
 const CHECK_RUNNING: Duration = Duration::from_secs(2);
+/// How long after the pointer left a view the guest's is taken off what it was over (`pointer_left`).
+const POINTER_REST: Duration = Duration::from_millis(150);
 /// The variable that asks every daemon and viewer of the app for a fuller log.
 const VERBOSE: &str = "GUESTHOUSE_VERBOSE";
 
@@ -52,6 +54,9 @@ pub struct Hub {
     input_allowed: Slot<bool>,
     /// A Super press held back until the next key says whether it's the desktop's tap.
     super_tap: RefCell<SuperTap>,
+    /// Counts the pointer's moves over the views, and the buttons held down in the guest (`pointer_left`).
+    pointer_moves: Slot<u64>,
+    buttons_held: Slot<u32>,
     /// What the views were last told of Windows' scale.
     guest: RefCell<Guest>,
     scale_follow: RefCell<ScaleFollow>,
@@ -104,6 +109,8 @@ impl Hub {
             between_modes: Slot::default(),
             input_allowed: Slot::new(true),
             super_tap: RefCell::default(),
+            pointer_moves: Slot::new(0),
+            buttons_held: Slot::new(0),
             guest: RefCell::default(),
             scale_follow: RefCell::default(),
             size_follow: RefCell::default(),
@@ -331,6 +338,7 @@ impl Hub {
         }
         self.super_tap.borrow_mut().forget();
         self.screen.release_everything();
+        self.buttons_held.set(0);
     }
 
     pub fn send_pointer(&self, point: Point) {
@@ -338,6 +346,35 @@ impl Hub {
             return;
         }
         self.screen.send_pointer(point, self.screen_size());
+    }
+
+    /// The pointer is over a view, wherever on it.
+    pub fn pointer_here(&self) {
+        self.pointer_moves.set(self.pointer_moves.get().wrapping_add(1));
+    }
+
+    /// The pointer left a view. The guest's pointer stays where it was last sent, and there it goes on
+    /// hovering. Measured: a maximized window was put back by two clicks on its title bar and got smaller,
+    /// the guest's pointer was then over that window's maximize button, and Windows' snap layouts came up
+    /// over the window beside it and took its next click. So when the pointer has come to no other view
+    /// a moment later and no button is held, the guest's is put on its screen's first pixel: a window's
+    /// corner or the desktop, where nothing answers to a pointer that rests.
+    pub fn pointer_left(self: &Rc<Self>) {
+        let moves = self.pointer_moves.get();
+        let hub = Rc::downgrade(self);
+        glib::timeout_add_local_once(POINTER_REST, move || {
+            let Some(hub) = hub.upgrade() else { return };
+            let rests =
+                hub.pointer_moves.get() == moves && hub.buttons_held.get() == 0 && hub.input_allowed.get();
+            hub.trace(&format!(
+                "the pointer left a view: {} buttons held, so the guest's {}",
+                hub.buttons_held.get(),
+                if rests { "rests at 0,0" } else { "stays" }
+            ));
+            if rests {
+                hub.screen.send_pointer(Point::default(), hub.screen_size());
+            }
+        });
     }
 
     pub fn send_button(&self, name: &'static str, down: bool) {
@@ -350,6 +387,8 @@ impl Hub {
                 self.screen.send_key(keycode, down);
             }
         }
+        let held = self.buttons_held.get();
+        self.buttons_held.set(if down { held + 1 } else { held.saturating_sub(1) });
         self.screen.send_button(name, down);
     }
 
