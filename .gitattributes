@@ -25,3 +25,5 @@ guest/linux/setup/seed/** text eol=lf
 shared/answers/data/** text eol=lf
 # The remote-view sentences as data, compared byte for byte with what the Rust wording makes.
 shared/remote-view/wording.json -text
+# Pinned signing keys are key packets, byte for byte.
+shared/catalog/src/*.bin -text
