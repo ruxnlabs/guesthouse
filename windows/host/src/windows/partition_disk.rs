@@ -1,8 +1,9 @@
 //! A guest's disk made from some of a host drive's partitions, so a guest can start the system
 //! installed on them while the host keeps the drive's other partitions, as Hyper-V passes through
 //! only whole disks. The partitions are locked for the run; Guesthouse's iSCSI target serves the
-//! disk made around them (`guesthouse_drive_layout`) on 127.0.0.1 only, to Windows' kernel only,
-//! with a CHAP secret made for the run; Windows' own initiator logs in, so the disk becomes one
+//! disk made around them (`guesthouse_drive_layout`) on 127.0.0.1 only, to Windows' initiator
+//! only (the connection's owner is its service's process, or the kernel), with a CHAP secret made
+//! for the run; Windows' own initiator logs in, so the disk becomes one
 //! Windows has; it's set offline, and only then does it show its partitions, so the host never
 //! finds anything on it to mount. HCS passes that disk through. All of it goes when this is dropped.
 
@@ -194,19 +195,21 @@ pub fn serve(choice: &Choice, machine: &str, note: &dyn Fn(String)) -> Result<Pa
         random,
     };
     let stop = Arc::new(AtomicBool::new(false));
-    let accepting = {
-        let (served, config, stop) = (Arc::clone(&served), config.clone(), Arc::clone(&stop));
-        thread::spawn(move || accept(listener, served, config, stop))
-    };
     let mut disk = PartitionDisk {
         path: String::new(),
         session: None,
         started_service: false,
-        stop,
+        stop: Arc::clone(&stop),
         address,
-        listener: Some(accepting),
+        listener: None,
     };
     disk.started_service = iscsi::start_service().map_err(|error| error.to_string())?;
+    let initiator = iscsi::service_process()
+        .ok_or_else(|| format!("{}, Windows' iSCSI initiator, isn't running.", iscsi::SERVICE))?;
+    disk.listener = Some({
+        let (served, config) = (Arc::clone(&served), config.clone());
+        thread::spawn(move || accept(listener, served, config, stop, initiator))
+    });
     let session = iscsi::log_in(&config.target_name, address.port(), CHAP_USER, &secret)
         .map_err(|error| error.to_string())?;
     let session = disk.session.insert(session);
@@ -218,18 +221,20 @@ pub fn serve(choice: &Choice, machine: &str, note: &dyn Fn(String)) -> Result<Pa
     Ok(disk)
 }
 
-/// Takes connections until stopped, each served on a thread of its own: only Windows' kernel's.
-fn accept(listener: TcpListener, served: Arc<Served>, config: Config, stop: Arc<AtomicBool>) {
+/// Takes connections until stopped, each served on a thread of its own: only those of Windows'
+/// initiator, whose service runs in process `initiator`.
+fn accept(listener: TcpListener, served: Arc<Served>, config: Config, stop: Arc<AtomicBool>, initiator: u32) {
     for stream in listener.incoming() {
         if stop.load(Ordering::SeqCst) {
             return;
         }
         let Ok(stream) = stream else { continue };
         match owner(&stream) {
-            Some(SYSTEM_PROCESS) => {}
+            Some(process) if process == initiator || process == SYSTEM_PROCESS => {}
             other => {
                 eprintln!(
-                    "The guest's disk turned away a connection from process {other:?}: only Windows' kernel may connect."
+                    "The guest's disk turned away a connection from process {other:?}: only Windows' initiator \
+                     (process {initiator}) or the kernel may connect."
                 );
                 continue;
             }
@@ -247,7 +252,7 @@ fn accept(listener: TcpListener, served: Arc<Served>, config: Config, stop: Arc<
     }
 }
 
-/// The process holding the connection's other end: Windows' kernel's initiator shows as process 4.
+/// The process holding the connection's other end.
 fn owner(stream: &TcpStream) -> Option<u32> {
     match (stream.peer_addr(), stream.local_addr()) {
         (Ok(SocketAddr::V4(peer)), Ok(SocketAddr::V4(local))) => {

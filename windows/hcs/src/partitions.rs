@@ -16,9 +16,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
-    DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
-    IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_STORAGE_QUERY_PROPERTY,
-    PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT, PropertyStandardQuery,
+    DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_DISMOUNT_VOLUME,
+    FSCTL_LOCK_VOLUME, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+    IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT, PropertyStandardQuery,
     STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_PROPERTY_QUERY, StorageAccessAlignmentProperty,
 };
 use windows_sys::core::GUID;
@@ -231,6 +231,10 @@ impl Locked {
             FSCTL_DISMOUNT_VOLUME,
             format!("Dismounting partition {} of drive {drive}", partition.number),
         )?;
+        // A volume's handle reads and writes only as far as the file system on it says it runs, and
+        // FAT ends short of its partition: the guest reads the whole partition. A volume with no file
+        // system Windows knows (RAW) refuses the switch, as it already reaches the whole partition.
+        let _ = control(FSCTL_ALLOW_EXTENDED_DASD_IO, String::new());
         Ok(Locked { file, length: partition.length })
     }
 

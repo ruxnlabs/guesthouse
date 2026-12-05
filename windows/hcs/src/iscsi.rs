@@ -29,9 +29,10 @@ use windows_sys::Win32::System::Ioctl::{
     DISK_ATTRIBUTE_OFFLINE, IOCTL_DISK_SET_DISK_ATTRIBUTES, SET_DISK_ATTRIBUTES,
 };
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
-    SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STOP,
-    StartServiceW,
+    CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+    QueryServiceStatusEx, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_CONTROL_STOP,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS, SERVICE_STATUS_PROCESS,
+    SERVICE_STOP, StartServiceW,
 };
 
 /// The initiator's service, which is installed with Windows and starts by hand.
@@ -47,7 +48,7 @@ const OPTION_AUTH_TYPE: u32 = 0x80;
 const ANY_PORT: u32 = u32::MAX;
 /// How many devices a session is asked for at once; a session to this target has one.
 const DEVICE_ROOM: usize = 4;
-/// The process Windows shows a kernel connection as.
+/// The process Windows shows a connection the kernel made of its own as.
 pub const SYSTEM_PROCESS: u32 = 4;
 /// The initiator's own errors, as iscsierr.h numbers them: these aren't Win32 errors.
 const ISCSI_ERRORS: u32 = 0xEFFF_0000;
@@ -125,6 +126,30 @@ pub fn stop_service() -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// The process the initiator's service runs in, while it runs. The connections a login makes are
+/// shown as this process's.
+pub fn service_process() -> Option<u32> {
+    with_service(SERVICE_QUERY_STATUS, |service| {
+        // SAFETY: an all-zero status is valid.
+        let mut status: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+        let mut needed = 0;
+        // SAFETY: the service is open for asking, and the buffer is a SERVICE_STATUS_PROCESS.
+        let asked = unsafe {
+            QueryServiceStatusEx(
+                service,
+                SC_STATUS_PROCESS_INFO,
+                (&raw mut status).cast(),
+                size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                &mut needed,
+            )
+        };
+        let running = asked != 0 && status.dwCurrentState == SERVICE_RUNNING && status.dwProcessId != 0;
+        Ok(running.then_some(status.dwProcessId))
+    })
+    .ok()
+    .flatten()
 }
 
 fn running(service: windows_sys::Win32::System::Services::SC_HANDLE) -> bool {

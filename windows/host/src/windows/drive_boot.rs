@@ -82,6 +82,9 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
     for path in &state {
         system::grant_vm_access(&machine.name, path).map_err(|error| error.to_string())?;
     }
+    // The machine's worker opens the disk itself, as its own account.
+    system::grant_vm_access(&machine.name, std::path::Path::new(&disk.path))
+        .map_err(|error| format!("The machine couldn't be let open {}: {error}", disk.path))?;
     let running = ComputeSystem::create(&machine.name, &document).map_err(|error| {
         let sent = serde_json::to_string_pretty(&document).unwrap_or_default();
         format!("{error}\n\nThe document sent:\n{sent}")
