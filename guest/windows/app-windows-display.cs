@@ -483,6 +483,7 @@ public partial class AppWindows
     {
         if (wantedPercent <= 0 || PercentNow() == wantedPercent) return;
         SetScale(wantedPercent);
+        Hold(Now() + ScaleSettleMs);            // the host is not told of the moment between (Held)
     }
 
     void OnScaleRequest(Link link, long n, Dictionary<string, object> r)
@@ -500,7 +501,10 @@ public partial class AppWindows
         long now = Now();
         // Every program lays itself out at a new scale: the host hears of the scale and of the windows together, once they
         // have (Held). A host that asks for the scale Windows has is waited for no longer.
-        if (why == null && PercentNow() != had) { Hold(now + ScaleSettleMs); return; }
+        // At a larger scale the windows need a larger screen, and until it is there one of them has no place: told of that
+        // moment, the host closed its window and opened it again two seconds later (measured, 125 to 150 % with two windows).
+        // So the host hears of the windows once the screen has grown for them, as at its link's start.
+        if (why == null && PercentNow() != had) { greeting = true; greetAt = now; Hold(now + ScaleSettleMs); return; }
         if (greeting && holdUntil > now) holdUntil = now;
         DisplayStep(true);
     }
