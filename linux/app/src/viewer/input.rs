@@ -59,9 +59,9 @@ impl Screen {
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         scroll.set_propagation_phase(phase);
         let this = self.clone();
-        scroll.connect_scroll(move |_, _, dy| {
+        scroll.connect_scroll(move |scroll, _, dy| {
             let mut rest = this.0.wheel_rest.get();
-            let steps = wheel_steps(&mut rest, dy);
+            let steps = wheel_steps(&mut rest, wheel_turn(dy, scroll.unit() == gdk::ScrollUnit::Surface));
             this.0.wheel_rest.set(rest);
             if let Some(input) = this.0.forwarded.borrow_mut().as_mut() {
                 if steps != 0 {
@@ -268,6 +268,16 @@ fn shortcuts_go_to_guest(focused: bool, on_focus: bool, captured: bool) -> bool 
 
 /// The most steps one turn of the wheel becomes.
 const WHEEL_STEPS_MOST: f64 = 30.0;
+/// How many pixels of a scroll that comes in pixels are one step of a wheel: a wheel's own step is
+/// 15 on that scale (libinput's 15 degrees).
+const WHEEL_STEP_PIXELS: f64 = 15.0;
+
+/// What the desktop reports as steps of a wheel. A touchpad's scroll, and any that comes with no
+/// step of a wheel, is in pixels of the window (GTK 4.24 on Wayland: 30 for what KWin sent as 30),
+/// and each pixel was a step: a short stroke of two fingers scrolled as far as one report may.
+fn wheel_turn(reported: f64, in_pixels: bool) -> f64 {
+    if in_pixels { reported / WHEEL_STEP_PIXELS } else { reported }
+}
 
 /// The whole wheel steps in what the desktop reports, which is one for a step of a plain wheel and
 /// a part of one, many times a second, for a touchpad or a fine wheel. `rest` keeps the part that
@@ -299,6 +309,15 @@ mod tests {
         assert_eq!(wheel_steps(&mut rest, 0.5), 1, "the half that was left is kept");
         assert_eq!(wheel_steps(&mut rest, 400.0), 30, "one report is never a flood");
         assert_eq!(wheel_steps(&mut rest, f64::NAN), 0);
+    }
+
+    #[test]
+    fn a_scroll_in_pixels_is_a_step_for_each_fifteen() {
+        assert_eq!(wheel_turn(1.0, false), 1.0, "a wheel's step is a step");
+        assert_eq!(wheel_turn(30.0, true), 2.0, "30 pixels of a touchpad are two, not thirty");
+        let mut rest = 0.0;
+        let steps: i32 = (0..16).map(|_| wheel_steps(&mut rest, wheel_turn(-3.75, true))).sum();
+        assert_eq!(steps, -4, "a stroke of 60 pixels in sixteen reports");
     }
 
     #[test]
