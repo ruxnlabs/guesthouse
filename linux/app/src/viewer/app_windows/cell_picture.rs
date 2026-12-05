@@ -57,6 +57,8 @@ mod imp {
         /// The size the widget was last given, in logical units: the window's, which the compositor
         /// may have chosen (a tiling layout, a maximize) rather than the cell's.
         pub allocated: Cell<Option<(i32, i32)>>,
+        /// The size the widget would have liked when it was given that one (`given_for_wanted`).
+        pub allocated_wanting: Cell<(i32, i32)>,
         pub on_size: RefCell<Option<SizeSaid>>,
     }
 
@@ -106,6 +108,7 @@ mod imp {
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             self.parent_size_allocate(width, height, baseline);
+            self.allocated_wanting.set(self.obj().wanted_size());
             if self.allocated.replace(Some((width, height))) != Some((width, height))
                 && let Some(said) = self.on_size.borrow().as_ref()
             {
@@ -191,6 +194,14 @@ impl CellPicture {
     /// The size the widget has, once it has been given one.
     pub fn allocated(&self) -> Option<(i32, i32)> {
         self.imp().allocated.get()
+    }
+
+    /// The size the widget has, if it was given it for the size it would like now. After the cell
+    /// changed size and until GTK lays the window out again, the size it has is the answer to the
+    /// cell before and says nothing of this one.
+    pub fn given_for_wanted(&self) -> Option<(i32, i32)> {
+        let imp = self.imp();
+        imp.allocated.get().filter(|_| imp.allocated_wanting.get() == self.wanted_size())
     }
 
     /// How far the picture is from the widget's corner, in logical units: half of what the widget has

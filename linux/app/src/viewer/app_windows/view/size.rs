@@ -20,7 +20,10 @@ impl View {
     /// a popup taller than the monitor stays cut.
     fn lift_cut_popup(&self) {
         let Host::Popup(popover) = &self.host else { return };
-        let (Some((_, height)), (_, wanted)) = (self.frame.allocated(), self.frame.wanted_size()) else {
+        // Not by a size given for the cell before: a popup that grew while up (a list of suggestions)
+        // would be taken for cut by what it grew, and be put that much higher (read, not seen).
+        let (Some((_, height)), (_, wanted)) = (self.frame.given_for_wanted(), self.frame.wanted_size())
+        else {
             return;
         };
         let cut = wanted - height;
