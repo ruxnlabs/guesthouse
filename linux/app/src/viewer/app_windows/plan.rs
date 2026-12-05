@@ -303,6 +303,11 @@ pub struct BetweenModes {
 }
 
 impl BetweenModes {
+    /// Whether the guest is not between two modes, as far as the frames have shown.
+    pub fn is_still(&self) -> bool {
+        self.since.is_none()
+    }
+
     /// Whether a frame of this size, with the helper's screen as it is, is left out.
     pub fn holds(&mut self, frame: Size, screen: Size, now: Instant) -> bool {
         if frame != screen {

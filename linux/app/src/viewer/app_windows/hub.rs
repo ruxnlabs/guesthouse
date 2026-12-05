@@ -72,6 +72,8 @@ pub struct Hub {
     newest: RefCell<Option<(HeldFrame, Option<u32>)>>,
     /// The one window with the guest's whole frame, while its input desktop is not the normal one.
     secure: RefCell<Option<Rc<SecureWindow>>>,
+    /// What waits for a frame of the screen the cells are laid out on: the windows still to be shown.
+    for_a_frame: RefCell<Vec<Box<dyn FnOnce()>>>,
 }
 
 use std::sync::Arc;
@@ -112,6 +114,7 @@ impl Hub {
             focus_scale: Slot::new(None),
             screen_seen: Slot::new(None),
             newest: RefCell::default(),
+            for_a_frame: RefCell::default(),
             secure: RefCell::new(None),
         });
         add_style(&gdk::Display::default().expect("a display"));
@@ -399,6 +402,21 @@ impl Hub {
             secure.set_cursor(cursor.as_ref());
         }
         self.newest.replace(Some((frame, sdr_white_nits)));
+        let waiting: Vec<Box<dyn FnOnce()>> = self.for_a_frame.borrow_mut().drain(..).collect();
+        waiting.into_iter().for_each(|run| run());
+    }
+
+    /// Whether the newest frame is of the screen the cells are laid out on, so a window that opens
+    /// now has its picture. Not while the guest is between two modes, nor before the first frame.
+    pub fn has_frame(&self) -> bool {
+        let screen = self.screen_size();
+        self.between_modes.get().is_still()
+            && self.newest.borrow().as_ref().is_some_and(|(frame, _)| frame.size() == (screen.w, screen.h))
+    }
+
+    /// Runs this once a frame has been shown that is of the screen the cells are laid out on.
+    pub fn once_a_frame(&self, run: Box<dyn FnOnce()>) {
+        self.for_a_frame.borrow_mut().push(run);
     }
 
     /// Each view takes in what the compositor gave back, and one that is behind shows the newest frame.

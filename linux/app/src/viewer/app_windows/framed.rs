@@ -60,7 +60,8 @@ impl Framed {
             self.behind.set(true);
             return;
         };
-        if !self.own_surface(hub) {
+        // A frame of another screen than the cell's has something else there: this one waits for its own.
+        if !crop.is_on(frame.size()) || !self.own_surface(hub) {
             self.behind.set(true);
             return;
         }

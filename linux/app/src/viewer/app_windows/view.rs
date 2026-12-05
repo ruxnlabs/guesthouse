@@ -29,6 +29,8 @@ type Waiting = Box<dyn FnOnce()>;
 
 /// How long a dialog's host window waits for its program's first paint before it is shown anyway.
 const OWNER_MAP_WAIT: Duration = Duration::from_secs(2);
+/// How long a new window waits for a frame of the screen its cell is on before it is shown without.
+const FRAME_WAIT: Duration = Duration::from_secs(2);
 /// How long the guest has to answer a size before the window goes back to its cell's.
 const GUEST_ANSWER: Duration = Duration::from_millis(3000);
 
@@ -246,6 +248,7 @@ impl View {
                 let minimized = cell.state == State::Minimized;
                 match owner {
                     Some(owner) if !owner.painted.get() => view.present_once_painted(hub, owner, minimized),
+                    _ if !hub.has_frame() => view.present_with_a_frame(hub, minimized),
                     _ => view.present(minimized),
                 }
             }
@@ -273,6 +276,29 @@ impl View {
             self.presence.set(Presence::Minimizing);
             window.minimize();
         }
+    }
+
+    /// Shows the host window once there is a frame of the screen its cell is on. A program that opens
+    /// beside another makes the guest's screen grow, its window is heard of as the new screen is, and
+    /// the frames of that moment are left out: shown at once, the window was dark for a quarter of a
+    /// second (measured, 1 of 36 pictures at each start). One whose frame does not come within
+    /// `FRAME_WAIT` is shown anyway, so a guest that sends none still has its windows.
+    fn present_with_a_frame(self: &Rc<Self>, hub: &Rc<Hub>, minimized: bool) {
+        let done = Rc::new(Slot::new(false));
+        let show = {
+            let (weak, done) = (Rc::downgrade(self), done.clone());
+            move || {
+                if !done.replace(true)
+                    && let Some(view) = weak.upgrade()
+                {
+                    view.present(minimized);
+                }
+            }
+        };
+        let show = Rc::new(show);
+        let first = show.clone();
+        hub.once_a_frame(Box::new(move || first()));
+        glib::timeout_add_local_once(FRAME_WAIT, move || show());
     }
 
     /// Notes the host window's first paint, after which the compositor has its first buffer and maps
