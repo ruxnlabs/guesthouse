@@ -300,6 +300,10 @@ pub struct BetweenModes {
     since: Option<Instant>,
     /// Since when they agree again.
     agreed: Option<Instant>,
+    /// The layout the host had when it asked Windows for another scale with windows open. Until
+    /// another comes the cells are those of the old scale, and the frames already of the new one:
+    /// each window showed a part of some other for two seconds (measured, 125 to 150 %).
+    scaling: Option<Option<u64>>,
 }
 
 impl BetweenModes {
@@ -308,12 +312,35 @@ impl BetweenModes {
         self.since.is_none()
     }
 
+    /// Windows was asked for another scale while the host had this layout and windows to show.
+    pub fn scale_asked(&mut self, layout: Option<u64>, now: Instant) {
+        self.scaling = Some(layout);
+        self.since.get_or_insert(now);
+        self.agreed = None;
+    }
+
+    /// The layout the host has now: another than at the ask is the one for the new scale.
+    pub fn layout_is(&mut self, layout: Option<u64>) {
+        if self.scaling.is_some_and(|asked| asked != layout) {
+            self.scaling = None;
+        }
+    }
+
+    /// Windows did not take the scale, so no layout comes for it.
+    pub fn scale_refused(&mut self) {
+        self.scaling = None;
+    }
+
     /// Whether a frame of this size, with the helper's screen as it is, is left out.
     pub fn holds(&mut self, frame: Size, screen: Size, now: Instant) -> bool {
-        if frame != screen {
+        if frame != screen || self.scaling.is_some() {
             self.agreed = None;
             let since = *self.since.get_or_insert(now);
-            return now.duration_since(since) < MODE_MOST;
+            let held = now.duration_since(since) < MODE_MOST;
+            if !held {
+                self.scaling = None;
+            }
+            return held;
         }
         let Some(since) = self.since else { return false };
         let agreed = *self.agreed.get_or_insert(now);
@@ -437,6 +464,35 @@ mod tests {
         assert!(!between.holds(old, new, at(9000)));
         assert!(!between.holds(new, new, at(9100)), "and that wait is not served twice");
         assert!(between.holds(old, new, at(9200)), "the next change is a new one");
+    }
+
+    #[test]
+    fn frames_are_left_out_from_a_new_scale_until_its_layout() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let screen = Size { w: 2880, h: 1140 };
+        let mut between = BetweenModes::default();
+        assert!(!between.holds(screen, screen, at(0)));
+        between.scale_asked(Some(7), at(100));
+        assert!(!between.is_still());
+        between.layout_is(Some(7));
+        assert!(between.holds(screen, screen, at(200)), "the cells are still those of the old scale");
+        assert!(between.holds(screen, screen, at(1900)));
+        between.layout_is(Some(8));
+        assert!(between.holds(screen, screen, at(2000)), "its layout has come, and the pictures settle");
+        assert!(!between.holds(screen, screen, at(2150)));
+        assert!(between.is_still());
+        between.scale_asked(Some(8), at(3000));
+        assert!(between.holds(screen, screen, at(6900)));
+        assert!(
+            !between.holds(screen, screen, at(7000)),
+            "a layout that never comes is not waited for longer"
+        );
+        assert!(!between.holds(screen, screen, at(7100)));
+        between.scale_asked(Some(8), at(8000));
+        between.scale_refused();
+        assert!(between.holds(screen, screen, at(8010)));
+        assert!(!between.holds(screen, screen, at(8200)), "a scale Windows did not take ends it too");
     }
 
     #[test]

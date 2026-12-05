@@ -187,10 +187,11 @@ impl Hub {
         let scale =
             scale_to_follow(focused.and_then(|view| view.known_scale()), &shown, largest_monitor_scale());
         self.focus_scale.set(scale);
-        let (guest, offered, screen) = {
+        let (guest, offered, screen, layout) = {
             let link = self.link.borrow();
             let Some(model) = link.as_ref().map(|link| link.client.model()) else { return };
-            (model.scale_percent(), model.steps().map(<[u32]>::to_vec).unwrap_or_default(), model.screen())
+            let offered = model.steps().map(<[u32]>::to_vec).unwrap_or_default();
+            (model.scale_percent(), offered, model.screen(), model.seq())
         };
         if self.screen_seen.replace(Some(screen)).is_some_and(|seen| seen != screen) {
             self.scale_follow.borrow_mut().screen_changed();
@@ -203,6 +204,12 @@ impl Hub {
                 self.focus_scale.get()
             ));
             self.request(Request::Scale { percent });
+            // The windows that are open keep their pictures until the helper has laid them out anew.
+            if percent != guest && !windows.is_empty() {
+                let mut between = self.between_modes.get();
+                between.scale_asked(layout, Instant::now());
+                self.between_modes.set(between);
+            }
         }
     }
 
@@ -385,6 +392,7 @@ impl Hub {
         }
         if screen.w > 0 {
             let mut between = self.between_modes.get();
+            between.layout_is(self.link.borrow().as_ref().and_then(|link| link.client.model().seq()));
             let held = between.holds(Size { w: size.0, h: size.1 }, screen, Instant::now());
             self.between_modes.set(between);
             if held {
@@ -464,7 +472,11 @@ impl Hub {
                     Err(failure) => self.note(&format!("request {n} failed: {failure:?}")),
                     // What the helper would not do, as a window that keeps its size, is in the log for a report.
                     Ok(answer) if !answer.ok => {
-                        self.note(&format!("request {n} was refused: {}", answer.error))
+                        self.note(&format!("request {n} was refused: {}", answer.error));
+                        // Whatever was refused: if it was a scale, no layout comes for it.
+                        let mut between = self.between_modes.get();
+                        between.scale_refused();
+                        self.between_modes.set(between);
                     }
                     Ok(_) => {}
                 },
