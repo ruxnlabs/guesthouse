@@ -326,6 +326,8 @@ int ghkms_kms_init(struct ghkms_device *gh)
 	if (ret)
 		return ret;
 	drm_connector_helper_add(&gh->connector, &ghkms_connector_helpers);
+	/* The core gives a virtual connector no EDID property; ghkms has an EDID (ghkms_set_edid). */
+	drm_connector_attach_edid_property(&gh->connector);
 	ret = ghkms_hotplug_mode_update(drm, &gh->connector);
 	if (ret)
 		return ret;
