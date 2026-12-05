@@ -24,7 +24,7 @@ public partial class AppWindows
             // program's window and takes no space of its own either, or that window could not have its place back after a change of mode.
             // An overflow cell takes no space either, as a window under it is only hidden; a popup there would never be seen.
             if (o == self || !o.Placed || (o.Overflow && !self.Popup) || o.OnSite || (o.Popup && !o.Active)) continue;
-            if (Hit(x, y, bw, bh, o.X, o.Y, o.CellW, o.CellH)) return true;
+            if (Hit(x, y, bw + CellGap, bh + CellGap, o.X, o.Y, o.CellW + CellGap, o.CellH + CellGap)) return true;
         }
         return false;
     }
@@ -36,6 +36,7 @@ public partial class AppWindows
         c.SrcW = sw; c.SrcH = sh;
         if (!c.Popup) ReadCaption(c);
         else if (c.InDone) { c.InDone = false; c.InTries = 0; c.HaveCand = false; c.InAt = now + InsetFirstMs; c.InL = c.InT = c.InR = c.InB = 0; }   // a new size has new margins
+        else if (c.ClearWait != 0) { c.ClearWait = 0; c.InTries = 0; c.InAt = now + InsetFirstMs; }
         int wantW = Math.Min(sw - c.InL - c.InR, ovW), wantH = Math.Min(sh - c.InT - c.InB, ovH);
         c.ThumbDirty = true;
         if (!c.Placed) { c.CellW = wantW; c.CellH = wantH; return; }
@@ -85,8 +86,8 @@ public partial class AppWindows
         foreach (Cell o in cells.Values)
         {
             if (o == c || !o.Placed || o.Overflow || o.OnSite || (o.Popup && !o.Active)) continue;
-            xs.Add(o.X + o.CellW);
-            ys.Add(o.Y + o.CellH);
+            xs.Add(o.X + o.CellW + CellGap);
+            ys.Add(o.Y + o.CellH + CellGap);
         }
         xs.Sort(); ys.Sort();
         foreach (int y in ys)
@@ -494,6 +495,7 @@ public partial class AppWindows
         UpdateHidden();
         ApplyThumbs();
         MeasureInsets(now);
+        foreach (Cell c in cells.Values) if (c.Pre != IntPtr.Zero && c.InDone && now >= c.PreUntil) DropPreview(c);
         ComputeParents();
         ParkAll(now);
         LayoutStep();
@@ -503,6 +505,7 @@ public partial class AppWindows
             if (c.AwayW > 0) { long r = Math.Min(c.AwayUntil - now, PutBackStepMs); if (r < 1) r = 1; if (r < next) next = (int)r; }
             if (c.ParkAfter > now) { long r = c.ParkAfter - now; if (r < next) next = (int)r; }
             if (c.Active && !c.Placed && Waiting(c, now)) { long r = c.BornAt + NewcomerWaitMs - now; if (r < 1) r = 1; if (r < next) next = (int)r; }
+            if (c.Pre != IntPtr.Zero && c.InDone) { long r = c.PreUntil - now; if (r < 10) r = 10; if (r < next) next = (int)r; }
             if (!c.InDone && c.Active && c.Popup && c.Placed && c.Thumb != IntPtr.Zero) { long r = c.InAt - now; if (r < 10) r = 10; if (r < next) next = (int)r; }   // never a timer of 1 ms for a popup that has no place
         }
         if (next != int.MaxValue) ArmWork(next);

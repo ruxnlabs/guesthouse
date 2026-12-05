@@ -341,7 +341,7 @@ public partial class AppWindows
         {
             List<int> xs = new List<int>(); List<int> ys = new List<int>();
             xs.Add(0); ys.Add(0);
-            foreach (int[] b in placed) { xs.Add(b[0] + b[2]); ys.Add(b[1] + b[3]); }
+            foreach (int[] b in placed) { xs.Add(b[0] + b[2] + CellGap); ys.Add(b[1] + b[3] + CellGap); }
             xs.Sort(); ys.Sort();
             bool found = false;
             foreach (int y in ys)
@@ -351,7 +351,7 @@ public partial class AppWindows
                 {
                     if (x + size[0] > w) break;
                     bool hit = false;
-                    foreach (int[] b in placed) if (Hit(x, y, size[0], size[1], b[0], b[1], b[2], b[3])) { hit = true; break; }
+                    foreach (int[] b in placed) if (Hit(x, y, size[0] + CellGap, size[1] + CellGap, b[0], b[1], b[2] + CellGap, b[3] + CellGap)) { hit = true; break; }
                     if (!hit) { placed.Add(new int[] { x, y, size[0], size[1] }); found = true; break; }
                 }
                 if (found) break;

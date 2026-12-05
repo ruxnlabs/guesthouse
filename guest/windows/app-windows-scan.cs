@@ -158,6 +158,7 @@ public partial class AppWindows
         IntPtr t;
         if (DwmRegisterThumbnail(Handle, c.Src, out t) != 0) return false;
         c.Thumb = t; c.Active = true; c.ThumbDirty = true; c.ThumbApplied = false;
+        if (c.ClearWait != 0) { c.ClearWait = 0; c.InTries = 0; c.InAt = now + InsetFirstMs; }   // shown anew, it may have something in it
         if (c.Popup && c.Placed && Collides(c, c.X, c.Y, c.CellW, c.CellH)) c.Placed = false;   // its place was given to another meanwhile: it is placed again
         return true;
     }

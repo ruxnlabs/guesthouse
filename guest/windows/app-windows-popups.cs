@@ -14,11 +14,14 @@ public partial class AppWindows
     // A new popup's margins are measured in a spot of its own, on the overlay's dark, and until they are known the host is not
     // told of it. That takes as long as the popup takes to open (0.45 s for a menu of Notepad, measured), and all that time
     // its window's picture showed nothing of it, or a grey form of it that was not ours. So a second picture of the popup, whole,
-    // lies over its window's picture meanwhile: where the popup really is, and as far as that picture reaches.
+    // lies over its window's picture meanwhile: where the popup really is, and as far as that picture reaches. It stays a moment
+    // longer than the measuring: the first picture moves over the window then, and DWM took the second away a frame before it
+    // showed the first there (measured: one picture in about fifty of a menu just opened had no menu in it).
     void Preview(Cell c)
     {
         Cell u = null;
-        bool want = c.Popup && c.Active && c.Placed && !c.OnSite && !c.InDone && (u = SiteCell(c)) != null;
+        bool meanwhile = c.InDone ? Now() < c.PreUntil : !c.OnSite;
+        bool want = c.Popup && c.Active && c.Placed && meanwhile && (u = SiteCell(c)) != null;
         RECT d = new RECT(), s = new RECT();
         if (want)
         {
@@ -86,13 +89,24 @@ public partial class AppWindows
             bool sized = w >= 8 && h >= 8 && w <= 4096 && h <= 4096;
             int[] px = sized ? PrintPopup(c, w, h) : null;
             if (px == null && sized && !c.OnSite) px = CaptureOverlay(vx + c.X, vy + c.Y, w, h);
-            bool blank = px == null;
+            bool unread = px == null, blank = unread;
             if (!blank)
             {
                 blank = true;
                 for (int i = 0; i < px.Length && blank; i += 37) if ((px[i] & 0xFFFFFF) != 0) blank = false;
             }
-            if (blank && ++c.InTries < InsetTriesMax) { c.InAt = now + InsetRetryMs; continue; }
+            if (blank && c.ClearWait == 0 && ++c.InTries < InsetTriesMax) { c.InAt = now + InsetRetryMs; continue; }
+            // A popup whose picture was read and still has nothing in it shows nothing. File Explorer keeps such a window over
+            // its right-click menu, as room for a row of buttons that a click on no file does not have: shown, it covered the
+            // menu's upper half with the window beneath it (measured). It gets no cell until something is in it, and is looked
+            // at again, more and more rarely.
+            if (blank && !unread)
+            {
+                c.ClearWait = c.ClearWait == 0 ? ClearRetryMs : Math.Min(c.ClearWait * 2, ClearRetryMaxMs);
+                c.InAt = now + c.ClearWait;
+                continue;
+            }
+            if (c.ClearWait != 0) { c.ClearWait = 0; c.InTries = 0; c.HaveCand = false; }   // something is in it now: read as a popup that just came
             int l = 0, t = 0, r = 0, b = 0;
             if (!blank)
             {
@@ -122,6 +136,7 @@ public partial class AppWindows
             if (c.OnSite) { c.X = SiteX(c); c.Y = SiteY(c); }   // the menu alone, still where it really is
             else PlaceInside(c);                                 // its margins known, it may lie wholly over its window
             c.InDone = true; c.ThumbDirty = true;
+            if (c.Pre != IntPtr.Zero) c.PreUntil = now + PreviewHoldMs;
             ApplyThumbs();
             Update();                                            // what Back painted is on the screen before the host hears of the popup
         }
@@ -181,7 +196,7 @@ public partial class AppWindows
     {
         RECT want = new RECT();
         if (c.Active && c.Popup && c.Light && c.InDone && c.Placed && !c.OnSite && !c.Hidden)
-            want = new RECT { L = c.X, T = c.Y, R = c.X + c.CellW, B = c.Y + c.CellH };
+            want = new RECT { L = c.X, T = c.Y, R = c.X + c.CellW + 1, B = c.Y + c.CellH + 1 };   // and the pixel beyond (CellGap)
         if (want.L == c.Backed.L && want.T == c.Backed.T && want.R == c.Backed.R && want.B == c.Backed.B) return;
         Unback(c);
         c.Backed = want;
