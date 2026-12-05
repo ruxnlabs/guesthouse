@@ -59,7 +59,8 @@ options:
   --edition NAME           prepare: the edition in the image (Pro if it has it, else its first).
   --user NAME              prepare: the guest's administrator (guesthouse). Its password goes in a file
                            beside the disk.
-  --desktop WORD           prepare: a Linux guest's desktop: gnome, plasma, sway or hyprland.";
+  --desktop WORD           prepare: a Linux guest's desktop: gnome, plasma, sway or hyprland.
+  --ssh-port N             boot: an installed Linux guest's SSH on 127.0.0.1:N, through its socket.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Options {
@@ -82,6 +83,7 @@ pub struct Options {
     pub user: String,
     /// prepare: a Linux guest's desktop, by its word (gnome, plasma, sway, hyprland).
     pub desktop: Option<guesthouse_host_windows::machine::Desktop>,
+    pub ssh_port: Option<u16>,
     pub drive: Option<u32>,
     pub partitions: Vec<u32>,
     pub state_folder: Option<PathBuf>,
@@ -119,6 +121,7 @@ impl Default for Options {
             edition: String::new(),
             user: "guesthouse".into(),
             desktop: None,
+            ssh_port: None,
             drive: None,
             partitions: Vec::new(),
             state_folder: None,
@@ -170,7 +173,7 @@ impl Options {
             shares: Vec::new(),
             bridge: None,
             // The loopback's port for SSH is the service's, as it keeps each machine's.
-            ssh_port: None,
+            ssh_port: self.ssh_port,
             // A machine booted by hand keeps its guest's rules as they are.
             host_addresses: None,
             // drive-boot runs apart, with its own settings.
@@ -204,6 +207,9 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options, String>
             "--edition" => options.edition = value()?,
             "--user" => options.user = value()?,
             "--desktop" => options.desktop = Some(desktop(&value()?)?),
+            "--ssh-port" => {
+                options.ssh_port = Some(value()?.parse().map_err(|_| "--ssh-port takes a port number")?)
+            }
             "--no-gpu" => options.no_gpu = true,
             "--no-network" => options.network = false,
             "--no-tpm" => options.tpm = false,
