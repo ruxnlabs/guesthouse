@@ -567,7 +567,8 @@ public partial class AppWindows
             if (c.AwayW > 0) { long r = Math.Min(c.AwayUntil - now, PutBackStepMs); if (r < 1) r = 1; if (r < next) next = (int)r; }
             if (c.ParkAfter > now) { long r = c.ParkAfter - now; if (r < next) next = (int)r; }
             if (c.Active && !c.Placed && Waiting(c, now)) { long r = c.BornAt + NewcomerWaitMs - now; if (r < 1) r = 1; if (r < next) next = (int)r; }
-            if (c.Active && !c.Popup && !c.Told) { long r = c.StillAt + NewSizeStillMs - now; if (r < 10) r = 10; if (r < next) next = (int)r; }
+            // Only as long as Still waits at the most: a window the host is not told of for another reason is not looked at a hundred times a second.
+            if (c.Active && !c.Popup && !c.Told && now - c.BornAt <= NewSizeMostMs) { long r = c.StillAt + NewSizeStillMs - now; if (r < 10) r = 10; if (r < next) next = (int)r; }
             if (c.Pre != IntPtr.Zero && c.InDone) { long r = c.PreUntil - now; if (r < 10) r = 10; if (r < next) next = (int)r; }
             if (!c.InDone && c.Active && c.Popup && c.Placed && c.Thumb != IntPtr.Zero) { long r = c.InAt - now; if (r < 10) r = 10; if (r < next) next = (int)r; }   // never a timer of 1 ms for a popup that has no place
         }
