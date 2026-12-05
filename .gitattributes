@@ -27,3 +27,4 @@ shared/answers/data/** text eol=lf
 shared/remote-view/wording.json -text
 # Pinned signing keys are key packets, byte for byte.
 shared/catalog/src/*.bin -text
+linux/app-core/tests/catalog/** -text
