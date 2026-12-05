@@ -80,12 +80,30 @@ public partial class AppWindows
     // taller than the work area and became an overflow cell that hid the others, until the screen grew for it (measured). So
     // the size each window had before is noted, and given back to a window Windows left at another size. Parking does the place.
     // One still owed its size from the change before keeps that one: two changes can follow each other within half a second.
+    //
+    // A size belongs to the scale Windows was at: at another scale every program gives its window another size, and that one
+    // is the window's own. The size from before a change of scale, given back, left every window a fifth larger than it had
+    // been (measured: a helper that started with Windows at 150 % and was asked for 125 %; Notepad stayed 1906x1069 for 1586x893).
+    // So a size is given back only at the scale it was read at. At the scale the host asked for it is dropped; at one Windows
+    // took by itself for a moment (Work) it waits for the scale to be back, SizesWaitMs at most.
+    //
+    // A scale Windows took by itself and was put back from (KeepScale) reaches each program twice, there and back, when the
+    // program next looks, and a window can take only the way back: a dialog the host had just heard of had its size, then
+    // 150/175 of it (measured: 1755x909 to 1506x779 as the screen grew to 2880 wide; its host window closed and opened). So
+    // for SizesGuardMs after such a scale is put back, a window the host knows keeps its size noted though it has it, and is
+    // given it again whenever it is found at another.
+    int readPercent;                            // Windows' scale when the windows' sizes were last read (Work)
+    long sizesWaitSince = -1;                   // since when a size waits for its scale
+    const long SizesWaitMs = 3000, SizesGuardMs = 1500;
+    long sizesGuardUntil;                       // until when a noted size is kept after a scale of Windows' own
+
     void NoteSizes()
     {
         foreach (Cell c in cells.Values)
         {
             if (c.AwayW > 0 || c.Popup || !c.Active || c.Iconic || IsZoomed(c.Src)) continue;
             c.AwayW = c.Win.R - c.Win.L; c.AwayH = c.Win.B - c.Win.T; c.AwayUntil = long.MaxValue;
+            c.AwayPercent = readPercent;
         }
     }
 
@@ -97,16 +115,25 @@ public partial class AppWindows
     void PutSizesBack()
     {
         long now = Now();
+        int percent = PercentNow();
+        bool waits = false, guard = now < sizesGuardUntil;
         foreach (Cell c in cells.Values)
         {
             if (c.AwayW <= 0) continue;
+            if (c.AwayPercent != 0 && c.AwayPercent != percent)
+            {
+                bool settled = percent == wantedPercent || wantedPercent == 0 || (sizesWaitSince >= 0 && now - sizesWaitSince >= SizesWaitMs);
+                if (settled) c.AwayW = c.AwayH = 0; else waits = true;
+                continue;
+            }
             RECT w;
             bool owed = !c.Popup && IsWindow(c.Src) && !IsIconic(c.Src) && !IsZoomed(c.Src) && !IsHungAppWindow(c.Src)
                 && GetWindowRect(c.Src, out w) && (w.R - w.L != c.AwayW || w.B - w.T != c.AwayH);
-            if (!owed) { c.AwayW = c.AwayH = 0; continue; }
+            if (!owed) { if (guard && c.Told) c.AwayUntil = sizesGuardUntil; else c.AwayW = c.AwayH = 0; continue; }
             SetWindowPos(c.Src, IntPtr.Zero, 0, 0, c.AwayW, c.AwayH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
             c.AwayUntil = now + PutBackMs;
         }
+        if (!waits) sizesWaitSince = -1; else if (sizesWaitSince < 0) sizesWaitSince = now;
     }
 
     // Windows sizes windows at a change of mode on their own monitor as well, with no moment on another. One that reaches
@@ -145,7 +172,7 @@ public partial class AppWindows
         NewScreen();
         PutSizesBack();
         FitToScreen();
-        KeepScale();
+        KeepScale(); scaleWatchUntil = Now() + ScaleWatchMs;
         // Windows can maximize again a window that opened maximized when the monitor comes back (measured: Paint 7468x1309 at -1,-8
         // right after one). That is not the window insisting, so it does not count towards giving up (Unzoom).
         foreach (Cell c in cells.Values) { c.ParkTries = 0; c.ParkAfter = 0; c.UnzoomTries = 0; if (!c.Popup) ReadCaption(c); }
@@ -226,6 +253,7 @@ public partial class AppWindows
     int wantedPercent;                          // the step the host asked for last, else the one Windows had when the helper
                                                 // started: set again after a change of mode
     int floorW, floorH, ceilW, ceilH;           // from the host's "screen": the smallest and largest screen it wants
+    volatile bool hostMaximizes;                   // from the host's "can": it maximizes its own window when one is maximized here (Unzoom)
     string lastDisplay = "";
 
     // The active path of the windows' monitor when Windows shows on it, else the first active path.
@@ -340,7 +368,7 @@ public partial class AppWindows
         {
             List<int> xs = new List<int>(); List<int> ys = new List<int>();
             xs.Add(0); ys.Add(0);
-            foreach (int[] b in placed) { xs.Add(b[0] + b[2]); ys.Add(b[1] + b[3]); }
+            foreach (int[] b in placed) { xs.Add(b[0] + b[2] + CellGap); ys.Add(b[1] + b[3] + CellGap); }
             xs.Sort(); ys.Sort();
             bool found = false;
             foreach (int y in ys)
@@ -350,7 +378,7 @@ public partial class AppWindows
                 {
                     if (x + size[0] > w) break;
                     bool hit = false;
-                    foreach (int[] b in placed) if (Hit(x, y, size[0], size[1], b[0], b[1], b[2], b[3])) { hit = true; break; }
+                    foreach (int[] b in placed) if (Hit(x, y, size[0] + CellGap, size[1] + CellGap, b[0], b[1], b[2] + CellGap, b[3] + CellGap)) { hit = true; break; }
                     if (!hit) { placed.Add(new int[] { x, y, size[0], size[1] }); found = true; break; }
                 }
                 if (found) break;
@@ -369,7 +397,14 @@ public partial class AppWindows
     // about its size after a new screen, not exactly.
     string NeedJson()
     {
-        if (floorW <= 0 || floorH <= 0) return null;
+        int w, h;
+        return Need(out w, out h) ? "{\"w\":" + I(w) + ",\"h\":" + I(h) + "}" : null;
+    }
+
+    bool Need(out int w, out int h)
+    {
+        w = h = 0;
+        if (floorW <= 0 || floorH <= 0) return false;
         int taskbarH = Math.Max(0, ovH - (packB - packT)), taskbarW = Math.Max(0, ovW - (packR - packL));
         List<Cell> order = new List<Cell>();
         foreach (Cell c in cells.Values)
@@ -386,9 +421,9 @@ public partial class AppWindows
         int tallest = 0, widest = 0;
         foreach (Cell c in order)
         {
-            int w = c.SrcW - c.InL - c.InR, h = c.SrcH - c.InT - c.InB;
-            sizes.Add(new int[] { w, h });
-            tallest = Math.Max(tallest, h); widest = Math.Max(widest, w);
+            int cw = c.SrcW - c.InL - c.InR, ch = c.SrcH - c.InT - c.InB;
+            sizes.Add(new int[] { cw, ch });
+            tallest = Math.Max(tallest, ch); widest = Math.Max(widest, cw);
         }
         int maxW = ceilW > 0 ? ceilW : 7680, maxH = ceilH > 0 ? ceilH : 4320;
         int needH = Math.Min(Math.Max(floorH, tallest) + taskbarH, maxH);
@@ -396,7 +431,8 @@ public partial class AppWindows
         while (needW < maxW && !PacksInto(sizes, needW - taskbarW, needH - taskbarH)) needW = Math.Min(maxW, needW + 16);
         // Even sizes, rounded up: rounded down, a window of an odd height one short of the screen got a screen 1 px short of it,
         // and stayed an overflow cell over the others with the need already met (measured: Word 1261 high, 6128x1308).
-        return "{\"w\":" + I((needW + 1) & ~1) + ",\"h\":" + I((needH + 1) & ~1) + "}";
+        w = (needW + 1) & ~1; h = (needH + 1) & ~1;
+        return true;
     }
 
     const long FollowWatchMs = 10000;           // a new screen is there within 2 s of the need, and a window that follows it soon after
@@ -408,11 +444,16 @@ public partial class AppWindows
     // taskbar's strip was added to the need: a program started then was never seen). Counted, the screen grows to hold the
     // next window beside it. One with a title bar that covers the screen again after the screen grew has followed it after
     // all, and is left out from then on (measured with a test window: one step up, one back, then still).
+    // A window that sets its own bounds to the screen's has a frame narrower than the screen by its unseen borders, and
+    // follows the screen as much as one whose frame covers it (measured with a test window: 42 px taller every 1.5 s, on and on).
     bool FollowsScreen(Cell c, long now)
     {
-        if (!CoversScreen(c)) return false;
-        if (c.Follows || (c.Style & WS_CAPTION) != WS_CAPTION) return true;
         int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+        // By its outer rectangle, which is what such a window sets: its picture is narrower than that by the unseen borders, so
+        // by its picture it was never as large as the screen, and the screen grew to the largest there is (measured).
+        bool covers = CoversScreen(c);
+        if (!covers && (c.Win.R - c.Win.L < w || c.Win.B - c.Win.T < h)) return false;
+        if (c.Follows || (covers && (c.Style & WS_CAPTION) != WS_CAPTION)) return true;
         if (c.CoverW == 0 || now - c.CoverAt > FollowWatchMs) { c.CoverW = w; c.CoverH = h; c.CoverAt = now; }
         else if (w > c.CoverW || h > c.CoverH) c.Follows = true;
         return c.Follows;
@@ -425,7 +466,9 @@ public partial class AppWindows
         StringBuilder sb = new StringBuilder("{\"t\":\"display\",\"scale\":" + I(PercentNow()) + ",\"steps\":[");
         for (int i = 0; i < offered.Count; i++) { if (i > 0) sb.Append(','); sb.Append(I(offered[i])); }
         sb.Append(']');
-        string need = NeedJson();
+        // While a scale settles the windows are not at the sizes they will have, and the screen they need is not said: said
+        // as a link came up with Windows at 150 %, it was the largest there is, and the host set it (measured).
+        string need = Now() < holdUntil ? null : NeedJson();
         if (need != null) sb.Append(",\"need\":").Append(need);
         return sb.Append('}').ToString();
     }
@@ -433,19 +476,31 @@ public partial class AppWindows
     // Sends the display line when anything in it changed, after each layout.
     void DisplayStep(bool always)
     {
+        KeepScale();                                   // a scale Windows took by itself is not said (KeepScale)
+        if (!always && Now() < holdUntil) return;      // a scale is settling: the host hears of it with the windows (Held)
         string line = DisplayLine();
         if (line == lastDisplay && !always) return;
         lastDisplay = line;
         Link link = Current();
-        if (link != null) link.Send(line);
+        if (link != null && link.Greeted) link.Send(line);
     }
 
     // A change of mode can change the step Windows recommends, and with it the percentage a relative step means. Windows may
     // apply that after WM_DISPLAYCHANGE, so this runs at WM_DPICHANGED too; the host's own asks set wantedPercent first.
+    // It runs before anything is said to the host as well (Held, DisplayStep): Windows can be at its own scale in the middle
+    // of a pass, before either message has come. Told of 150 % for that moment, the host asked a maximized window to be
+    // 2304x1296 on a screen 1140 high, and the window closed and opened again (measured: a second program started beside it).
+    // A step Windows does not offer, or has not taken after ScaleWatchMs, is left: the host hears what Windows has and asks anew.
+    long strayedAt = -1;                        // since when Windows has been at a scale nobody asked for
     void KeepScale()
     {
-        if (wantedPercent <= 0 || PercentNow() == wantedPercent) return;
-        SetScale(wantedPercent);
+        if (wantedPercent <= 0 || PercentNow() == wantedPercent) { strayedAt = -1; return; }
+        long now = Now();
+        if (strayedAt < 0) strayedAt = now;
+        if (now - strayedAt > ScaleWatchMs || SetScale(wantedPercent) != null) return;
+        Hold(now + ScaleSettleMs);              // the host is not told of the moment between (Held)
+        if (readPercent == wantedPercent) NoteSizes();      // as last read at the scale that is back (PutSizesBack)
+        sizesGuardUntil = now + ScaleSettleMs + SizesGuardMs;
     }
 
     void OnScaleRequest(Link link, long n, Dictionary<string, object> r)
@@ -454,12 +509,20 @@ public partial class AppWindows
         if (ScreenAway()) { Answer(link, n, false, "Windows shows on another monitor for a moment"); return; }
         if (originalPercent == 0) originalPercent = PercentNow();
         // Wanted first: Windows may send WM_DPICHANGED while the scale is set, and KeepScale there would set the old one back.
-        int before = wantedPercent;
+        int before = wantedPercent, had = PercentNow();
         wantedPercent = percent;
         string why = SetScale(percent);
         if (why != null) wantedPercent = before;
         Answer(link, n, why == null, why);
         scanDue = true; Kick();
+        long now = Now();
+        // Every program lays itself out at a new scale: the host hears of the scale and of the windows together, once they
+        // have (Held). A host that asks for the scale Windows has is waited for no longer.
+        // At a larger scale the windows need a larger screen, and until it is there one of them has no place: told of that
+        // moment, the host closed its window and opened it again two seconds later (measured, 125 to 150 % with two windows).
+        // So the host hears of the windows once the screen has grown for them, as at its link's start.
+        if (why == null && PercentNow() != had) { greeting = true; greetAt = now; Hold(now + ScaleSettleMs); return; }
+        if (greeting && holdUntil > now) holdUntil = now;
         DisplayStep(true);
     }
 

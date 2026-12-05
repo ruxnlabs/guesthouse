@@ -62,6 +62,7 @@ fn cell(id: &str, title: &str, popup_of: Option<&str>) -> Cell {
         caption: Caption { h: 32, buttons_w: 138 },
         resizable: true,
         corner: 0,
+        maximized: 0,
     }
 }
 

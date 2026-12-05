@@ -1,4 +1,4 @@
-// Placing, parking and curing cells, the work pass and popup parents.
+// Placing, parking and curing cells, and the work pass.
 // One part of app-windows: the parts are joined in the order the host names, into the one file the
 // guest compiles. See app-windows-native.cs for what the helper is.
 namespace Guesthouse {
@@ -24,7 +24,7 @@ public partial class AppWindows
             // program's window and takes no space of its own either, or that window could not have its place back after a change of mode.
             // An overflow cell takes no space either, as a window under it is only hidden; a popup there would never be seen.
             if (o == self || !o.Placed || (o.Overflow && !self.Popup) || o.OnSite || (o.Popup && !o.Active)) continue;
-            if (Hit(x, y, bw, bh, o.X, o.Y, o.CellW, o.CellH)) return true;
+            if (Hit(x, y, bw + CellGap, bh + CellGap, o.X, o.Y, o.CellW + CellGap, o.CellH + CellGap)) return true;
         }
         return false;
     }
@@ -36,6 +36,7 @@ public partial class AppWindows
         c.SrcW = sw; c.SrcH = sh;
         if (!c.Popup) ReadCaption(c);
         else if (c.InDone) { c.InDone = false; c.InTries = 0; c.HaveCand = false; c.InAt = now + InsetFirstMs; c.InL = c.InT = c.InR = c.InB = 0; }   // a new size has new margins
+        else if (c.ClearWait != 0) { c.ClearWait = 0; c.InTries = 0; c.InAt = now + InsetFirstMs; }
         int wantW = Math.Min(sw - c.InL - c.InR, ovW), wantH = Math.Min(sh - c.InT - c.InB, ovH);
         c.ThumbDirty = true;
         if (!c.Placed) { c.CellW = wantW; c.CellH = wantH; return; }
@@ -85,8 +86,8 @@ public partial class AppWindows
         foreach (Cell o in cells.Values)
         {
             if (o == c || !o.Placed || o.Overflow || o.OnSite || (o.Popup && !o.Active)) continue;
-            xs.Add(o.X + o.CellW);
-            ys.Add(o.Y + o.CellH);
+            xs.Add(o.X + o.CellW + CellGap);
+            ys.Add(o.Y + o.CellH + CellGap);
         }
         xs.Sort(); ys.Sort();
         foreach (int y in ys)
@@ -107,6 +108,7 @@ public partial class AppWindows
     void PlaceCell(Cell c)
     {
         c.OnSite = false;
+        if (c.Popup && c.InDone && PlaceInside(c)) return;
         if (TrySpot(c)) return;
         // A dialog comes up before the screen has grown for it. As an overflow cell it would hide its own program's window,
         // whose host window would go and come back over it. Where it really is, it hides nothing until the screen has grown.
@@ -130,6 +132,26 @@ public partial class AppWindows
     int SiteX(Cell c) { return Math.Max(0, Math.Min(c.Frame.L + c.InL - vx + c.SiteDX, ovW - c.CellW)); }
     int SiteY(Cell c) { return Math.Max(0, Math.Min(c.Frame.T + c.InT - vy + c.SiteDY, ovH - c.CellH)); }
 
+    // The window of its own program a popup belongs to: the one its owners lead to, else the one it lies over the most.
+    Cell SiteCell(Cell c)
+    {
+        for (IntPtr o = c.Owner; o != IntPtr.Zero; o = GetWindow(o, GW_OWNER))
+        {
+            Cell oc;
+            if (cells.TryGetValue(o, out oc) && SiteWindow(c, oc)) return oc;
+        }
+        Cell under = null;
+        long best = 0;
+        foreach (Cell b in cells.Values)
+        {
+            if (!SiteWindow(c, b)) continue;
+            long ix = Math.Min(c.Frame.R, b.Frame.R) - Math.Max(c.Frame.L, b.Frame.L);
+            long iy = Math.Min(c.Frame.B, b.Frame.B) - Math.Max(c.Frame.T, b.Frame.T);
+            if (ix > 0 && iy > 0 && ix * iy > best) { best = ix * iy; under = b; }
+        }
+        return under;
+    }
+
     // A popup with no free spot is shown on site, against the window of its own program it belongs to: the one its owners lead
     // to, else the one it lies over the most. Its picture then sits at the same point of that window's cell as in the window the
     // app drew it over, so the window's host window shows it where the popup's host surface is anyway. A window that covers the
@@ -138,27 +160,30 @@ public partial class AppWindows
     {
         int w = c.CellW, h = c.CellH;
         if (w <= 0 || h <= 0 || w > ovW || h > ovH) return false;
-        Cell under = null;
-        for (IntPtr o = c.Owner; o != IntPtr.Zero && under == null; o = GetWindow(o, GW_OWNER))
-        {
-            Cell oc;
-            if (cells.TryGetValue(o, out oc) && SiteWindow(c, oc)) under = oc;
-        }
-        long best = 0;
-        if (under == null)
-            foreach (Cell b in cells.Values)
-            {
-                if (!SiteWindow(c, b)) continue;
-                long ix = Math.Min(c.Frame.R, b.Frame.R) - Math.Max(c.Frame.L, b.Frame.L);
-                long iy = Math.Min(c.Frame.B, b.Frame.B) - Math.Max(c.Frame.T, b.Frame.T);
-                if (ix > 0 && iy > 0 && ix * iy > best) { best = ix * iy; under = b; }
-            }
+        Cell under = SiteCell(c);
         if (under == null) return false;
         c.SiteDX = vx + under.X - under.Frame.L; c.SiteDY = vy + under.Y - under.Frame.T; c.SiteUnder = under.Src;
         c.X = SiteX(c); c.Y = SiteY(c);
         if (!Hit(c.X, c.Y, w, h, under.X, under.Y, under.CellW, under.CellH)) { c.SiteDX = c.SiteDY = 0; return false; }
         c.Placed = true; c.Overflow = false; c.OnSite = true;
         return true;
+    }
+
+    // A popup that lies wholly over a window of its own program is shown there, over that window's picture, and not on a spot of
+    // its own. DWM then draws it over the window as on a real desktop: what it lets through (a WinUI menu's acrylic, its round
+    // corners, its shadow) has the window behind it and not the overlay's dark (measured: such a menu was grey with dark wedges
+    // at its corners), and when it opens or closes its cell shows the window, never an empty spot. Its margins have to be known
+    // first, as they say where the popup itself lies; until then it has a spot of its own, where they are measured, and a
+    // second picture over its window (Preview).
+    bool PlaceInside(Cell c)
+    {
+        int x = c.X, y = c.Y; bool placed = c.Placed, overflow = c.Overflow;
+        Cell u;
+        if (PlaceOnSite(c) && cells.TryGetValue(c.SiteUnder, out u)
+            && c.X == c.Frame.L + c.InL - vx + c.SiteDX && c.Y == c.Frame.T + c.InT - vy + c.SiteDY      // not moved in from an edge of the screen
+            && c.X >= u.X && c.Y >= u.Y && c.X + c.CellW <= u.X + u.CellW && c.Y + c.CellH <= u.Y + u.CellH) return true;
+        c.X = x; c.Y = y; c.Placed = placed; c.Overflow = overflow; c.OnSite = false; c.SiteDX = c.SiteDY = 0;
+        return false;
     }
 
     // Whether the window a cell on site is shown against is still there, with its cell as far from it as when it was placed.
@@ -190,11 +215,45 @@ public partial class AppWindows
         foreach (Cell c in cells.Values) if (c.Overflow && c.Placed && c.Active && !c.Popup) over.Add(c);
         over.Sort(delegate(Cell a, Cell b) { return a.Order.CompareTo(b.Order); });
         foreach (Cell c in over) if (TrySpot(c)) c.ThumbDirty = true;
+        PlaceTodo();
+        if (PackAgain()) PlaceTodo();
+    }
+
+    void PlaceTodo()
+    {
         List<Cell> todo = new List<Cell>();
         foreach (Cell c in cells.Values) if (!c.Placed && c.Active) todo.Add(c);
         if (todo.Count == 0) return;
         todo.Sort(delegate(Cell a, Cell b) { return a.Order.CompareTo(b.Order); });
         foreach (Cell c in todo) { PlaceCell(c); c.ThumbDirty = true; if (c.Placed) c.EverPlaced = true; }
+    }
+
+    // A window with no spot on a screen that has room for all of them, packed anew: the room is in pieces, left by a window
+    // that closed or became smaller. The screen the windows need is worked out for a fresh packing, so it does not grow, and
+    // the window stayed an overflow cell over another, whose host window was gone for good (measured: four windows on a screen
+    // wide enough for them, one hidden). Every window is placed again then, in order, as after a change of mode: once for
+    // the windows and the screen there are, so that one a popup keeps from its spot is not tried over and over.
+    string packedAgainFor = "";
+
+    bool PackAgain()
+    {
+        bool stuck = false;
+        List<Cell> all = new List<Cell>();
+        foreach (Cell c in cells.Values)
+        {
+            if (!c.Active || c.Popup || c.OnSite || c.CellW <= 0 || c.CellH <= 0) continue;
+            all.Add(c);
+            if (c.Owner == IntPtr.Zero && (c.Overflow || !c.Placed)) stuck = true;
+        }
+        if (!stuck) return false;
+        all.Sort(delegate(Cell a, Cell b) { return a.Order.CompareTo(b.Order); });
+        List<int[]> sizes = new List<int[]>();
+        System.Text.StringBuilder what = new System.Text.StringBuilder().Append(packR - packL).Append('x').Append(packB - packT);
+        foreach (Cell c in all) { sizes.Add(new int[] { c.CellW, c.CellH }); what.Append(' ').Append(c.Src.ToInt64()).Append(':').Append(c.CellW).Append('x').Append(c.CellH); }
+        if (what.ToString() == packedAgainFor || !PacksInto(sizes, packR - packL, packB - packT)) return false;
+        packedAgainFor = what.ToString();
+        foreach (Cell c in all) { c.Placed = false; c.Overflow = false; c.ThumbDirty = true; }
+        return true;
     }
 
     // An overflow cell hides (not moves) every cell it lies over; of two overflow cells the one raised last wins.
@@ -226,106 +285,26 @@ public partial class AppWindows
             int w = Math.Min(c.CellW, c.SrcW - c.InL - c.InR), h = Math.Min(c.CellH, c.SrcH - c.InT - c.InB);
             DWM_THUMBNAIL_PROPERTIES p = new DWM_THUMBNAIL_PROPERTIES();
             p.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY;
-            p.rcDestination = new RECT { L = c.X, T = c.Y, R = c.X + w, B = c.Y + h };
             // The source rectangle is measured from the window rectangle's corner, which on Windows 10 and 11 lies in the
             // invisible resize border, about 7 px left of what DWM calls the frame. Start at the frame, or the picture
             // sits that much to the right with the border's emptiness on its left (seen on a GPU guest).
             int ox = Math.Max(0, c.Frame.L - c.Win.L) + c.InL, oy = Math.Max(0, c.Frame.T - c.Win.T) + c.InT;
-            p.rcSource = new RECT { L = ox, T = oy, R = ox + w, B = oy + h };
+            // A popup on site shows its margins too, as far as they lie over its window: its shadow, in that window's picture.
+            int ml = 0, mt = 0, mr = 0, mb = 0;
+            Cell u;
+            if (c.Popup && c.OnSite && cells.TryGetValue(c.SiteUnder, out u))
+            {
+                ml = Math.Max(0, Math.Min(c.InL, c.X - u.X)); mt = Math.Max(0, Math.Min(c.InT, c.Y - u.Y));
+                mr = Math.Max(0, Math.Min(c.InR, u.X + u.CellW - c.X - w)); mb = Math.Max(0, Math.Min(c.InB, u.Y + u.CellH - c.Y - h));
+            }
+            p.rcDestination = new RECT { L = c.X - ml, T = c.Y - mt, R = c.X + w + mr, B = c.Y + h + mb };
+            p.rcSource = new RECT { L = ox - ml, T = oy - mt, R = ox + w + mr, B = oy + h + mb };
             p.opacity = 255;
             p.fVisible = c.Placed && !c.Hidden;
             p.fSourceClientAreaOnly = false;
             if (DwmUpdateThumbnailProperties(c.Thumb, ref p) == 0) { c.ThumbDirty = false; c.ThumbApplied = true; }
+            Preview(c); Back(c);
         }
-    }
-
-    // ================================================================ Popup margins
-    // A menu of a WinUI program lives in a window that is larger than the menu: around it is room for its shadow, which the
-    // window leaves clear and DWM's thumbnail shows as a dark band. Windows reports no rectangle for the menu alone, so the
-    // picture the overlay shows of the popup is read from the screen, and the margin is where its edge is: the shadow is
-    // dark and smooth, the menu begins at a step. A window whose outer pixels are not dark has no margin.
-    static int Lum(int px) { return ((px >> 16) & 255) * 3 / 10 + ((px >> 8) & 255) * 6 / 10 + (px & 255) / 10; }
-
-    // The distance from one end of a line of pixels to where the menu starts, or -1 if the line says nothing.
-    static int EdgeMargin(int[] line)
-    {
-        int first = Lum(line[0]);
-        if (first > ShadowMaxLum) return 0;
-        int limit = Math.Min(line.Length / 2, InsetMax + 1);
-        for (int i = 1; i < limit; i++)
-            if (Math.Abs(Lum(line[i]) - first) > StepLum) return i;
-        return -1;
-    }
-
-    // Finds the margins of the popups whose picture is up. A picture that is not there yet (all black) is tried again shortly.
-    void MeasureInsets(long now)
-    {
-        foreach (Cell c in cells.Values)
-        {
-            if (c.InDone || !c.Active || !c.Popup || !c.Placed || c.Thumb == IntPtr.Zero || c.ThumbDirty || now < c.InAt) continue;
-            int w = c.SrcW, h = c.SrcH;
-            int[] px = (w >= 8 && h >= 8 && w <= 4096 && h <= 4096) ? CaptureOverlay(vx + c.X, vy + c.Y, w, h) : null;
-            bool blank = px == null;
-            if (!blank)
-            {
-                blank = true;
-                for (int i = 0; i < px.Length && blank; i += 37) if ((px[i] & 0xFFFFFF) != 0) blank = false;
-            }
-            if (blank && ++c.InTries < InsetTriesMax) { c.InAt = now + InsetRetryMs; continue; }
-            int l = 0, t = 0, r = 0, b = 0;
-            if (!blank)
-            {
-                int[] row = new int[w], col = new int[h];
-                int mid = h / 2, cmid = w / 2;
-                for (int x = 0; x < w; x++) row[x] = px[mid * w + x];
-                int[] rrow = new int[w]; for (int x = 0; x < w; x++) rrow[x] = row[w - 1 - x];
-                for (int y = 0; y < h; y++) col[y] = px[y * w + cmid];
-                int[] rcol = new int[h]; for (int y = 0; y < h; y++) rcol[y] = col[h - 1 - y];
-                int ml = EdgeMargin(row), mr = EdgeMargin(rrow), mt = EdgeMargin(col), mb = EdgeMargin(rcol);
-                bool all = ml >= 0 && mr >= 0 && mt >= 0 && mb >= 0;
-                // A WinUI menu opens with an animation, and its picture is not the final one until that is over. Two readings
-                // of the same margins, a beat apart, are taken as the real ones; a menu that never settles is shown whole.
-                bool same = all && c.HaveCand && c.CandL == ml && c.CandT == mt && c.CandR == mr && c.CandB == mb;
-                if (!same && ++c.InTries < InsetTriesMax)
-                {
-                    if (all) { c.HaveCand = true; c.CandL = ml; c.CandT = mt; c.CandR = mr; c.CandB = mb; } else c.HaveCand = false;
-                    c.InAt = now + InsetRetryMs;
-                    continue;
-                }
-                if (same) { l = ml; r = mr; t = mt; b = mb; }
-            }
-            if (l + r >= w - MinCellSide || t + b >= h - MinCellSide) { l = t = r = b = 0; }
-            c.InL = l; c.InT = t; c.InR = r; c.InB = b;
-            c.CellW = Math.Min(w - l - r, ovW); c.CellH = Math.Min(h - t - b, ovH);
-            if (c.OnSite) { c.X = SiteX(c); c.Y = SiteY(c); }   // the menu alone, still where it really is
-            c.InDone = true; c.ThumbDirty = true;
-            ApplyThumbs();
-        }
-    }
-
-    static int[] CaptureOverlay(int x, int y, int w, int h)
-    {
-        IntPtr screen = GetDC(IntPtr.Zero);
-        if (screen == IntPtr.Zero) return null;
-        IntPtr dc = CreateCompatibleDC(screen), bmp = CreateCompatibleBitmap(screen, w, h);
-        int[] bits = null;
-        if (dc != IntPtr.Zero && bmp != IntPtr.Zero)
-        {
-            IntPtr old = SelectObject(dc, bmp);
-            bool copied = BitBlt(dc, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT);
-            SelectObject(dc, old);                      // GetDIBits wants a bitmap that no device context holds
-            if (copied)
-            {
-                BITMAPINFOHEADER info = new BITMAPINFOHEADER();
-                info.biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER)); info.biWidth = w; info.biHeight = -h; info.biPlanes = 1; info.biBitCount = 32;
-                bits = new int[w * h];
-                if (GetDIBits(dc, bmp, 0, (uint)h, bits, ref info, 0) == 0) bits = null;
-            }
-        }
-        if (bmp != IntPtr.Zero) DeleteObject(bmp);
-        if (dc != IntPtr.Zero) DeleteDC(dc);
-        ReleaseDC(IntPtr.Zero, screen);
-        return bits;
     }
 
     // ================================================================ Parking
@@ -404,6 +383,18 @@ public partial class AppWindows
         if (desktopKind != "normal" || IsHungAppWindow(c.Src)) return;
         if ((c.Style & WS_CAPTION) != WS_CAPTION) return;
         if (c.UnzoomTries >= 3) { HoldZoomed(c); return; }
+        // A host that maximizes its own window for it is told, and the window goes back to the size it had: the host's window
+        // is then maximized as its desktop does that, and asks for the size it has there. Taken out at a monitor's size instead,
+        // the window was no maximized one on the host, and came out wider than the screen by what a maximized window's frame
+        // has over a plain one's (measured at 125 %: 3844 on a screen of 3840, so the screen grew for it and shrank again).
+        // One back in maximize as soon as it is out is the program's doing, which the old way below deals with.
+        if (hostMaximizes && now - c.UnzoomAt >= ZoomAgainMs && Unmaximize(c, 0, 0))
+        {
+            c.UnzoomAt = now; c.Maximized++; c.WasZoomed = (c.Maximized & 1) == 1;
+            ReadState(c, now);
+            if (c.Overflow) c.Placed = false;
+            return;
+        }
         c.UnzoomTries++; c.UnzoomAt = now;
         int w, h;
         // Its new size is read at once, so the pass places it at that size: placed at the screen's size it was an overflow
@@ -417,6 +408,7 @@ public partial class AppWindows
     }
 
     const long UnzoomForgetMs = 5000;
+    const long ZoomAgainMs = 700;               // maximized again within this of being taken out: not the user's hand
 
     // The size a window comes out of maximized at: its frame, a monitor's work area at most. False when it would be too small.
     bool UnzoomSize(Cell c, out int w, out int h)
@@ -433,6 +425,23 @@ public partial class AppWindows
         return true;
     }
 
+    // A window that comes larger than the host's monitor, as one whose program remembers its size from a larger monitor does,
+    // is cut to the monitor before it gets a cell. The host cuts its own window to the monitor a moment later anyway, and
+    // until then the window was an overflow cell over every other, whose host windows closed and opened again, on a screen
+    // grown to the largest there is (measured: System Information came 4850 wide to a monitor of 1920).
+    void CutToMonitor(Cell c)
+    {
+        if (floorW <= 0 || floorH <= 0 || (c.Style & WS_THICKFRAME) == 0 || IsZoomed(c.Src) || IsIconic(c.Src) || IsHungAppWindow(c.Src)) return;
+        int w, h;
+        if (!UnzoomSize(c, out w, out h)) return;
+        int hadW = c.Win.R - c.Win.L, hadH = c.Win.B - c.Win.T;
+        if (w >= hadW && h >= hadH) return;
+        SetWindowPos(c.Src, IntPtr.Zero, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        // Its cell is the size it will have, so the screen is not grown for the one it came with.
+        c.SrcW = Math.Max(MinCellSide, c.SrcW - (hadW - w)); c.SrcH = Math.Max(MinCellSide, c.SrcH - (hadH - h));
+        c.CellW = Math.Min(c.SrcW, ovW); c.CellH = Math.Min(c.SrcH, ovH);
+    }
+
     // A window that keeps going back to maximized is left maximized at the size it would come out at; Park then moves it like the
     // others. Windows makes it cover the screen again at each change of the screen or the work area, and this sizes it again.
     void HoldZoomed(Cell c)
@@ -446,18 +455,20 @@ public partial class AppWindows
         c.MoveAt = Now() + 1;
     }
 
-    // Takes a maximized window out of that, at an outer size of w x h, without the focus. Its place is the helper's to set, as for any.
+    // Takes a maximized window out of that, at an outer size of w x h, or with none given at the size it had before it was
+    // maximized, without the focus. Its place is the helper's to set, as for any.
     bool Unmaximize(Cell c, int w, int h)
     {
         WINDOWPLACEMENT wp = new WINDOWPLACEMENT();
         wp.length = Marshal.SizeOf(typeof(WINDOWPLACEMENT));
         if (!GetWindowPlacement(c.Src, ref wp)) return false;
-        wp.normal.R = wp.normal.L + w; wp.normal.B = wp.normal.T + h;
+        bool sized = w > 0 && h > 0;
+        if (sized) { wp.normal.R = wp.normal.L + w; wp.normal.B = wp.normal.T + h; }
         wp.showCmd = SW_SHOWNOACTIVATE;
         wp.flags = 0;
         if (!SetWindowPlacement(c.Src, ref wp)) return false;
         // Some windows come back at a size they keep themselves (WinForms does, measured), so the size is set again.
-        SetWindowPos(c.Src, IntPtr.Zero, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        if (sized) SetWindowPos(c.Src, IntPtr.Zero, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         c.WasZoomed = true;
         c.AwayW = c.AwayH = 0;                  // a size owed from before the screen changed is not this one
         c.WantW = c.WantH = 0;                  // Settle takes the picture's size then, not one wanted before (see Settle)
@@ -487,12 +498,38 @@ public partial class AppWindows
         if ((ex & WS_EX_LAYERED) != 0) SetWindowLongPtr(h, GWL_EXSTYLE, new IntPtr(ex & ~WS_EX_LAYERED));
     }
 
+    // ================================================================ Square corners
+    // Windows 11 rounds a window's corners, and what lies outside the round is the overlay's dark in the window's picture: four
+    // dark wedges at the corners of its host window (measured). A host window has the corners its own desktop gives it, so the
+    // guest's window is asked to have square ones, and is given its rounding back when the helper lets it go. A program that
+    // has a wish of its own keeps it.
+    void Square(Cell c)
+    {
+        if (c.Popup || c.Squared) return;
+        int had, square = DWMWCP_DONOTROUND;
+        try
+        {
+            if (DwmGetWindowAttribute(c.Src, DWMWA_WINDOW_CORNER_PREFERENCE, out had, 4) != 0 || had != DWMWCP_DEFAULT) return;
+            if (DwmSetWindowAttribute(c.Src, DWMWA_WINDOW_CORNER_PREFERENCE, ref square, 4) == 0) c.Squared = true;
+        }
+        catch { }                                       // a dwmapi.dll from before these attributes
+    }
+
+    void Unsquare(Cell c)
+    {
+        if (!c.Squared) return;
+        c.Squared = false;
+        int round = DWMWCP_DEFAULT;
+        if (IsWindow(c.Src)) DwmSetWindowAttribute(c.Src, DWMWA_WINDOW_CORNER_PREFERENCE, ref round, 4);
+    }
+
     // ================================================================ Work: one coalesced pass
     void Work()
     {
         if (shutDown) return;
         if (ScreenAway()) { ArmWork(HeartbeatMs); return; }      // held until the windows' monitor is back (see ScreenAway)
         KeepSizes();                            // before any window is read on a screen of another size
+        if (sizesWaitSince >= 0 || Now() < sizesGuardUntil) PutSizesBack();   // a size waits for its scale to be back, or is kept after
         // Windows keeps its scale as a step from the one it recommends, which grows with the resolution: a larger screen took
         // Windows from 100 % to 150 % by itself (measured, 6144x1300). The scale changes only when the host asks, so the one it had
         // when the helper started is kept until then.
@@ -503,6 +540,11 @@ public partial class AppWindows
             if (wantedPercent == DpiSteps[0]) SetScale(wantedPercent);        // kept as the lowest step (see SetScale)
         }
         long now = Now();
+        // Windows keeps its scale as a step from the one it recommends, and a new mode can move that one: for a moment Windows
+        // is at another scale, and setting it back from inside the message that says so did not always hold (measured: the host
+        // saw 175 % after a wider screen and asked for 125 % again). So it is looked at for a while after, and the host is not
+        // told of the moment between (Held).
+        if (now < scaleWatchUntil && wantedPercent > 0 && PercentNow() != wantedPercent) { KeepScale(); Hold(now + ScaleSettleMs); }
         if (scanDue) { scanDue = false; Scan(now); }
         int next = FastPass(now);
         Settle(now);
@@ -510,15 +552,24 @@ public partial class AppWindows
         UpdateHidden();
         ApplyThumbs();
         MeasureInsets(now);
+        foreach (Cell c in cells.Values) if (c.Pre != IntPtr.Zero && c.InDone && now >= c.PreUntil) DropPreview(c);
         ComputeParents();
         ParkAll(now);
         LayoutStep();
+        ReleaseHeld(now);
+        if (heldBack) { long r = holdUntil > now ? holdUntil - now : 100; if (r < 10) r = 10; if (r < next) next = (int)r; }
+        if (waitingLaunches.Count > 0) { long r = launchBy - now; if (r < 10) r = 10; if (r < next) next = (int)r; }
+        if ((now < scaleWatchUntil || sizesWaitSince >= 0 || now < sizesGuardUntil) && next > 50) next = 50;
+        readPercent = PercentNow();
         foreach (Cell c in cells.Values)
         {
             if (c.MoveAt != 0) { long r = c.MoveAt - now; if (r < 1) r = 1; if (r < next) next = (int)r; }
-            if (c.AwayW > 0) { long r = Math.Min(c.AwayUntil - now, PutBackStepMs); if (r < 1) r = 1; if (r < next) next = (int)r; }
+            if (c.AwayW > 0) { long r = Math.Min(c.AwayUntil - now, PutBackStepMs); if (r < 10) r = 10; if (r < next) next = (int)r; }   // not 1 ms: a size noted for a window that is not looked at stays past its time
             if (c.ParkAfter > now) { long r = c.ParkAfter - now; if (r < next) next = (int)r; }
             if (c.Active && !c.Placed && Waiting(c, now)) { long r = c.BornAt + NewcomerWaitMs - now; if (r < 1) r = 1; if (r < next) next = (int)r; }
+            // Only as long as Still waits at the most: a window the host is not told of for another reason is not looked at a hundred times a second.
+            if (c.Active && !c.Popup && !c.Told && now - c.BornAt <= NewSizeMostMs) { long r = c.StillAt + NewSizeStillMs - now; if (r < 10) r = 10; if (r < next) next = (int)r; }
+            if (c.Pre != IntPtr.Zero && c.InDone) { long r = c.PreUntil - now; if (r < 10) r = 10; if (r < next) next = (int)r; }
             if (!c.InDone && c.Active && c.Popup && c.Placed && c.Thumb != IntPtr.Zero) { long r = c.InAt - now; if (r < 10) r = 10; if (r < next) next = (int)r; }   // never a timer of 1 ms for a popup that has no place
         }
         if (next != int.MaxValue) ArmWork(next);
@@ -558,53 +609,6 @@ public partial class AppWindows
         return IntPtr.Zero;
     }
 
-    // ================================================================ Popup parents
-    // Owner chain first: the outermost owner that is an app window here. An owner the user never sees (a toolkit's hidden
-    // window that owns every window of the program) has no cell and would leave the popup with nothing to hang on. Failing
-    // that, the app window the popup lies over the most, windows of the same process before others.
-    void ComputeParents()
-    {
-        foreach (Cell c in cells.Values)
-        {
-            if (!c.Active) continue;
-            c.Parent = IntPtr.Zero; c.HasRel = false;
-            c.OwnerCell = c.Popup ? IntPtr.Zero : OwnerCellOf(c);
-            if (!c.Popup) continue;
-            IntPtr root = IntPtr.Zero, o = c.Owner;
-            for (int depth = 0; o != IntPtr.Zero && depth < 8; depth++)
-            {
-                Cell oc;
-                if (cells.TryGetValue(o, out oc) && oc.Active) root = o;
-                o = GetWindow(o, GW_OWNER);
-            }
-            if (root != IntPtr.Zero) c.Parent = root;
-            else
-            {
-                long best = 0; IntPtr bestH = IntPtr.Zero;
-                foreach (Cell b in cells.Values)
-                {
-                    if (b == c || !b.Active || b.Popup || b.Iconic) continue;
-                    if (c.Stray && b.Pid != c.Pid && b.AppPid != c.Pid) continue;
-                    long ix = Math.Min(c.Frame.R, b.Frame.R) - Math.Max(c.Frame.L, b.Frame.L);
-                    long iy = Math.Min(c.Frame.B, b.Frame.B) - Math.Max(c.Frame.T, b.Frame.T);
-                    if (ix <= 0 || iy <= 0) continue;
-                    long score = ix * iy + (b.Pid == c.Pid ? (1L << 40) : 0);
-                    if (score > best || (score == best && b.Z < ZOf(bestH))) { best = score; bestH = b.Src; }
-                }
-                if (bestH != IntPtr.Zero) c.Parent = bestH;
-            }
-            if (c.Parent != IntPtr.Zero)
-            {
-                RECT pf;
-                Cell pc;
-                if (cells.TryGetValue(c.Parent, out pc) && !pc.Iconic) pf = pc.Frame;
-                else if (DwmGetWindowAttribute(c.Parent, DWMWA_EXTENDED_FRAME_BOUNDS, out pf, 16) != 0 && !GetWindowRect(c.Parent, out pf)) continue;
-                c.HasRel = true; c.RelX = c.Frame.L + c.InL - pf.L; c.RelY = c.Frame.T + c.InT - pf.T;
-            }
-        }
-    }
-
-    int ZOf(IntPtr h) { Cell c; return cells.TryGetValue(h, out c) ? c.Z : int.MaxValue; }
 }
 
 }

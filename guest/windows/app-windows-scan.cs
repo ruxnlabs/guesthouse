@@ -148,7 +148,9 @@ public partial class AppWindows
         c.CellW = Math.Min(sw, ovW); c.CellH = Math.Min(sh, ovH);
         cells[p.H] = c;
         if (!c.Popup) ReadCaption(c);
+        if (!c.Popup) CutToMonitor(c);
         if (!c.Popup) Cure(c);              // "when it first appears": before it can be covered
+        Square(c);
         return c;
     }
 
@@ -157,6 +159,7 @@ public partial class AppWindows
         IntPtr t;
         if (DwmRegisterThumbnail(Handle, c.Src, out t) != 0) return false;
         c.Thumb = t; c.Active = true; c.ThumbDirty = true; c.ThumbApplied = false;
+        if (c.ClearWait != 0) { c.ClearWait = 0; c.InTries = 0; c.InAt = now + InsetFirstMs; }   // shown anew, it may have something in it
         if (c.Popup && c.Placed && Collides(c, c.X, c.Y, c.CellW, c.CellH)) c.Placed = false;   // its place was given to another meanwhile: it is placed again
         return true;
     }
@@ -164,14 +167,16 @@ public partial class AppWindows
     // The window stopped qualifying (hidden, cloaked, filtered) but still exists: keep its place for a grace period.
     void Sleep(Cell c, long now)
     {
+        DropPreview(c); Unback(c);
         if (c.Thumb != IntPtr.Zero) { DwmUnregisterThumbnail(c.Thumb); c.Thumb = IntPtr.Zero; }
         c.Active = false; c.DormantAt = now; c.ThumbApplied = false;
     }
 
     void Release(Cell c)
     {
+        DropPreview(c); Unback(c);
         if (c.Thumb != IntPtr.Zero) { DwmUnregisterThumbnail(c.Thumb); c.Thumb = IntPtr.Zero; }
-        Uncure(c);
+        Uncure(c); Unsquare(c);
         cells.Remove(c.Src);
     }
 
@@ -201,7 +206,7 @@ public partial class AppWindows
                 c.Frame.L += dx; c.Frame.R += dx; c.Frame.T += dy; c.Frame.B += dy;
                 return;
             }
-            c.AwayW = c.AwayH = 0;
+            if (!(c.Told && now < sizesGuardUntil)) c.AwayW = c.AwayH = 0;     // kept a while after a scale of Windows' own
         }
         if (read) c.Win = w;
         RECT f;

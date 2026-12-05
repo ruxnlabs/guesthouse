@@ -83,6 +83,14 @@ public partial class AppWindows
         base.OnFormClosed(e);
     }
 
+    // The overlay is its dark all over, but for the white beneath a light popup in a spot of its own (Back).
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        foreach (Cell c in cells.Values)
+            if (c.Backed.R > c.Backed.L) e.Graphics.FillRectangle(Brushes.White, c.Backed.L, c.Backed.T, c.Backed.R - c.Backed.L, c.Backed.B - c.Backed.T);
+    }
+
     protected override void WndProc(ref Message m)
     {
         if (m.Msg == WM_DPICHANGED)
@@ -90,7 +98,7 @@ public partial class AppWindows
             // The overlay keeps covering the screen in physical pixels: Windows' suggested rectangle is not taken.
             if (ScreenAway()) { m.Result = IntPtr.Zero; return; }
             FitToScreen();
-            KeepScale();
+            KeepScale(); scaleWatchUntil = Now() + ScaleWatchMs;
             foreach (Cell c in cells.Values) { c.ThumbDirty = true; if (!c.Popup) ReadCaption(c); }
             scanDue = true; Kick();
             m.Result = IntPtr.Zero;
@@ -114,7 +122,7 @@ public partial class AppWindows
         if (ScreenAway()) return;
         KeepSizes();
         FitToScreen();
-        KeepScale();
+        KeepScale(); scaleWatchUntil = Now() + ScaleWatchMs;
         PlaceAgain();
     }
 
@@ -190,6 +198,7 @@ public partial class AppWindows
                 if (cells.ContainsKey(hwnd)) { scanDue = true; Kick(); }
                 break;
             default:                                     // show, hide, cloak, uncloak, minimize, restore
+                if ((evt == EV_HIDE || evt == EV_CLOAKED) && cells.TryGetValue(hwnd, out c) && c.Popup && c.Active) HidePictures(c);
                 if (GetAncestor(hwnd, GA_PARENT) == GetDesktopWindow()) { scanDue = true; Kick(); }
                 break;
         }

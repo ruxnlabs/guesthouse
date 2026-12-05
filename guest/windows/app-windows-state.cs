@@ -26,10 +26,20 @@ public partial class AppWindows
 
     const int HeartbeatMs = 250;                // quit file, input desktop, dormant expiry; not a layout poll
     const int MinCellSide = 8;                  // the smallest window picture that gets a cell
+    // Clear pixels to the right of and below every cell. On a monitor whose scale is not a whole number the host's window can be
+    // a pixel larger than a cell whose size the guest chose (a menu, a dialog of a fixed size), and shows the pixel beyond it.
+    const int CellGap = 2;
     const int AlphaForCure = 254;
     const uint SRCCOPY = 0x00CC0020, CAPTUREBLT = 0x40000000;
     const int ShadowMaxLum = 90, StepLum = 12, InsetMax = 40;
+    const int LightMinLum = 110;                // a popup whose picture over the overlay's dark is at least this bright is a light one (Back)
     const int InsetFirstMs = 60, InsetRetryMs = 100, InsetTriesMax = 10;
+    // How long the host is not told of the windows after its link came up, a scale was set or a mode came (Held), and how long
+    // a program's start waits for the first of those (Launch).
+    const int GreetHoldMs = 400, GreetMostMs = 3000, ScaleSettleMs = 500, ScaleWatchMs = 2000, LaunchWaitMs = 3500;
+    const int ClearRetryMs = 250, ClearRetryMaxMs = 2000;   // how often a popup with nothing in it is looked at again (MeasureInsets)
+    const int GhostWaitMs = 100;                // how long a new connection of the host's is looked at before it takes the old one's place (Listen)
+    const int PreviewHoldMs = 150;              // how long a popup's second picture stays once its first has moved over its window (Preview)
     const int DebounceMs = 30, TitleMs = 500, ScanMs = 1000, GraceMs = 2000, PopupGraceMs = 300, SettleMs = 400;
     const int PendingStepMs = 40, RestoreRetryMs = 60, FocusRetryMs = 100;
     const int MinimizeWaitMs = 1500, RestoreWaitMs = 3000, FocusWaitMs = 800, ResizeWaitMs = 1000;
@@ -81,9 +91,12 @@ public partial class AppWindows
         public RECT Frame, Win;                 // last known real rectangles (screen coordinates)
         public bool Cured; public int CureTries;
         public long BornAt; public bool EverPlaced;   // when the helper first saw it, and whether it has had a place since
+        public bool Told; public int StillW, StillH; public long StillAt;   // whether the host has heard of it, and the size it is watched at until then (Still)
         public int AwayW, AwayH;                // its outer size before the screen changed, owed back to it (NoteSizes); 0 when none is
         public long AwayUntil;                  // until when it is waited for (PutSizesBack)
+        public int AwayPercent;                 // Windows' scale when it had that size
         public int CoverW, CoverH; public long CoverAt; public bool Follows;   // the screen it was seen to cover and when, and whether it grew along with the screen (FollowsScreen)
+        public int Maximized;                   // how often it was maximized in the guest and handed to the host for that (Unzoom)
         public bool WasZoomed, HeldZoomed; public int UnzoomTries; public long UnzoomAt;   // HeldZoomed: maximized at a cell's size (HoldZoomed)   // maximized when the helper took it out of that, to be put back at the end
         public bool NameDirty, LocDirty, ThumbDirty, ThumbApplied;
         public long TitleAt;
@@ -91,8 +104,11 @@ public partial class AppWindows
         public int ParkTries; public long ParkAfter;
         // A popup's window has an invisible margin around the menu for its shadow, which DWM thumbnails as a dark band.
         // The insets say how much of each side is shadow; the cell and the frame we report are the menu alone.
-        public int InL, InT, InR, InB; public bool InDone; public long InAt; public int InTries;
+        public int InL, InT, InR, InB; public bool InDone; public long InAt; public int InTries, ClearWait;
         public bool HaveCand; public int CandL, CandT, CandR, CandB;   // the margins read last time, to be read again before they count
+        public IntPtr Pre; public long PreUntil;   // a popup's second picture, over its window, while its margins are measured in a spot of its own, and until when it stays after
+        public bool Light; public RECT Backed;  // a popup that reads light, and what the overlay has painted white beneath it (Back)
+        public bool Squared;                    // its corners were asked to be square (Square)
     }
 
     class Probe
@@ -118,6 +134,7 @@ public partial class AppWindows
         string latestLayout;        // only the newest layout matters, the ones it replaced are not sent
         bool closed;
         public bool Side;           // a short look or job beside the host's driving connection: never the current link
+        public volatile bool Greeted;   // it has been told hello: nothing is sent on it before (Greet)
 
         public Link(TcpClient client, NetworkStream stream) { this.client = client; this.stream = stream; }
 
@@ -179,6 +196,9 @@ public partial class AppWindows
     long workDue, lastTop, lastScan;
     bool scanDue = true, shutDown, quitting;
     string lastCore = "", lastLayout = "";
+    long holdUntil, greetAt, scaleWatchUntil, launchBy;   // see Held, and Launch
+    bool greeting, heldBack, scaleSettled;
+    List<MethodInvoker> waitingLaunches = new List<MethodInvoker>();
     string desktopKind = "normal"; bool sessionLocked;
 }
 

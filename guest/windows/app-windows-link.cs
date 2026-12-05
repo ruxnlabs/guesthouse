@@ -73,7 +73,8 @@ public partial class AppWindows
         sb.Append(",\"focus\":").Append(B(c.Fg));
         sb.Append(",\"caption\":{\"h\":").Append(I(c.CaptionH)).Append(",\"buttons_w\":").Append(I(c.ButtonsW)).Append('}');
         sb.Append(",\"resizable\":").Append(B(!c.Popup && (c.Style & WS_THICKFRAME) != 0));
-        sb.Append(",\"corner\":").Append(I(CornerOf(c))).Append('}');
+        sb.Append(",\"corner\":").Append(I(CornerOf(c)));
+        sb.Append(",\"maximized\":").Append(I(c.Maximized)).Append('}');
     }
 
     // The radius of the rounded corners Windows 11 draws on a window, in pixels: 8 at 100 %, scaled with the window's dpi,
@@ -85,11 +86,11 @@ public partial class AppWindows
         {
             if (IsZoomed(c.Src)) return 0;
             int preference;
-            if (DwmGetWindowAttribute(c.Src, 33, out preference, 4) != 0) return 0;     // DWMWA_WINDOW_CORNER_PREFERENCE: absent before Windows 11
-            if (preference == 1) return 0;                                                // DONOTROUND
+            if (DwmGetWindowAttribute(c.Src, DWMWA_WINDOW_CORNER_PREFERENCE, out preference, 4) != 0) return 0;     // absent before Windows 11
+            if (preference == DWMWCP_DONOTROUND) return 0;
             uint dpi = GetDpiForWindow(c.Src);
             if (dpi == 0) dpi = 96;
-            return (int)Math.Round((preference == 3 ? 4.0 : 8.0) * dpi / 96.0);
+            return (int)Math.Round((preference == DWMWCP_ROUNDSMALL ? 4.0 : 8.0) * dpi / 96.0);
         }
         catch { return 0; }
     }
@@ -108,7 +109,8 @@ public partial class AppWindows
         List<Cell> list = new List<Cell>();
         // A popup waits until its margins are known, and a window until it has had a place (see Waiting): one the host heard of
         // first with no place opened as a 1x1 host window, and stayed so (measured with Word).
-        foreach (Cell c in cells.Values) if (c.Active && c.InDone && c.IdSettled && (c.Popup || c.EverPlaced)) list.Add(c);
+        long now = Now();
+        foreach (Cell c in cells.Values) if (c.Active && c.InDone && c.IdSettled && (c.Popup || (c.EverPlaced && Still(c, now)))) list.Add(c);
         // A popup goes only with the window it belongs to, directly or through other popups: one of a program with no
         // app window here (the shell's own tips and menus) would be a host popup with no window to hang on.
         for (bool dropped = true; dropped; )
@@ -133,9 +135,69 @@ public partial class AppWindows
             seq++;
             lastLayout = "{\"t\":\"layout\",\"seq\":" + I(seq) + "," + cs + "}";
             Link link = Current();
-            if (link != null) link.SendLayout(lastLayout);
+            if (link != null && link.Greeted) { if (Held(Now())) heldBack = true; else link.SendLayout(lastLayout); }
         }
         DisplayStep(false);
+    }
+
+    // A window is told of once its size has stood for a moment and its cell holds all of it. The dialog that opens a file
+    // comes at one size and takes the size it had last time 0.1 s later, and its cell keeps the first size until it has been
+    // moved to where the second fits. The host opened its window at the first, its desktop placed it by that, and at the
+    // second it reached out over the screen's edge (measured on KWin: 742x668, then 1468x1012, 12 px left of the screen).
+    const long NewSizeStillMs = 200, NewSizeMostMs = 1500;
+    bool Still(Cell c, long now)
+    {
+        if (c.Told) return true;
+        if (c.SrcW != c.StillW || c.SrcH != c.StillH) { c.StillW = c.SrcW; c.StillH = c.SrcH; c.StillAt = now; }
+        bool whole = c.MoveAt == 0 && c.CellW == Math.Min(c.SrcW - c.InL - c.InR, ovW) && c.CellH == Math.Min(c.SrcH - c.InT - c.InB, ovH);
+        if ((now - c.StillAt < NewSizeStillMs || !whole) && now - c.BornAt < NewSizeMostMs) return false;
+        c.Told = true;
+        return true;
+    }
+
+    // ================================================================ What the host is not told for a moment
+    // A host opens a window for every cell it hears of, at the size the cell has. When its link comes up, Windows' scale is
+    // whatever Windows had and the screen whatever it was: the host asks for its own, and every window changed size under the
+    // user's eyes (measured: a window opened at 200 %, 2256x1271, and was 1408x793 two seconds later, with two changes of mode).
+    // So the layout waits: for the host's scale, which it asks for as its link comes up, for the programs to lay themselves
+    // out at it, and for the larger screen the windows then need. Each wait has a limit. A change of scale later, and the scale
+    // Windows takes by itself for a moment at a new mode (Work), are held back the same way. The display line is held only
+    // while a scale settles: the host needs it to ask for the screen.
+    bool Held(long now)
+    {
+        KeepScale();                            // Windows at a scale of its own is put back before the host hears of its windows
+        if (now < holdUntil) return true;
+        return greeting && now < greetAt + GreetMostMs && NeedUnmet();
+    }
+
+    // Whether the windows need a larger screen than the one the cells are packed into: the host sets one when it has heard so.
+    // Not the screen Windows has by now: Windows has the new size before this form is told of it, and a pass between the two
+    // let go of a layout packed into the old screen, with one window laid over the others. The host closed their windows and
+    // opened them again a second later (measured: three windows, the monitor's scale from 1 to 1.25).
+    bool NeedUnmet()
+    {
+        int w, h;
+        return Need(out w, out h) && (w > ovW || h > ovH);
+    }
+
+    void Hold(long until) { if (until > holdUntil) holdUntil = until; heldBack = true; Kick(); }
+
+    // The wait is over: the host hears what there is now, and a program that waited for the scale is started (Launch).
+    void ReleaseHeld(long now)
+    {
+        if (waitingLaunches.Count > 0 && (scaleSettled || now >= launchBy || (heldBack && !Held(now))))
+        {
+            scaleSettled = true;
+            List<MethodInvoker> go = waitingLaunches;
+            waitingLaunches = new List<MethodInvoker>(); launchBy = 0;
+            foreach (MethodInvoker one in go) one();
+        }
+        if (!heldBack || Held(now)) return;
+        heldBack = false; greeting = false; scaleSettled = true;
+        Link link = Current();
+        if (link == null || !link.Greeted) return;
+        DisplayStep(false);
+        link.SendLayout(lastLayout);
     }
 
     Link Current() { lock (linkGate) { return current; } }
@@ -214,8 +276,14 @@ public partial class AppWindows
             }
             else
             {
+                // A connection the host gave up on can still come through: QEMU goes on knocking for a helper that was not
+                // listening yet and brings the token along once one is (measured: 18 s after a viewer's start, its link was
+                // taken by such a connection, which was over at once, and the viewer had to connect again). The host closed
+                // it long before, so it is at its end as soon as its token is read, and takes nobody's place.
+                if (client.Client.Poll(GhostWaitMs * 1000, SelectMode.SelectRead) && client.Client.Available == 0) return;
                 Link old;
                 lock (linkGate) { old = current; current = link; }
+                hostMaximizes = false;                  // what the last host could do is not what this one can: it says so again
                 if (old != null) old.Close();
             }
             Thread writing = new Thread(link.WriteLoop);
@@ -246,9 +314,12 @@ public partial class AppWindows
     // On the UI thread, so that what the host is told first is what the helper is in.
     void Greet(Link link)
     {
+        // The host's own connection hears of the windows once its scale is theirs (Held); a command's looks at what there is.
+        if (!link.Side) { long now = Now(); greeting = true; greetAt = now; Hold(now + GreetHoldMs); }
+        link.Greeted = true;
         link.Send(HelloLine());
         if (seq == 0) LayoutStep();
-        link.SendLayout(lastLayout);
+        if (link.Side) link.SendLayout(lastLayout);
         if (desktopKind != "normal") link.Send(DesktopLine());
         lastDisplay = DisplayLine();
         link.Send(lastDisplay);
@@ -293,14 +364,18 @@ public partial class AppWindows
         {
             string kind = Str(r, "t");
             // A side connection looks and starts programs. What changes a window belongs to the driving connection.
-            if (link.Side && (kind == "focus" || kind == "minimize" || kind == "restore" || kind == "resize" || kind == "close" || kind == "scale" || kind == "screen"))
+            if (link.Side && (kind == "focus" || kind == "minimize" || kind == "restore" || kind == "resize" || kind == "close" || kind == "scale" || kind == "screen" || kind == "can"))
             {
                 Answer(link, n, false, "a side connection cannot " + kind + " a window");
                 return;
             }
             switch (kind)
             {
-                case "layout": link.SendLayout(lastLayout); Answer(link, n, true, null); break;
+                case "layout":
+                    // The host's own link asks for the layout as it comes up: held back, it hears of it when the wait is over.
+                    if (!link.Side && Held(Now())) heldBack = true; else link.SendLayout(lastLayout);
+                    Answer(link, n, true, null);
+                    break;
                 case "focus": Wait(link, n, "focus", r); break;
                 case "minimize": Wait(link, n, "minimize", r); break;
                 case "restore": Wait(link, n, "restore", r); break;
@@ -311,6 +386,7 @@ public partial class AppWindows
                 case "icon": IconOf(link, n, r); break;
                 case "scale": OnScaleRequest(link, n, r); break;
                 case "screen": OnScreenRequest(link, n, r); break;
+                case "can": hostMaximizes = Str(r, "maximize") == "True"; Answer(link, n, true, null); break;
                 default: Answer(link, n, false, "this helper does not know the request " + Str(r, "t")); break;
             }
         }
@@ -446,19 +522,29 @@ public partial class AppWindows
             if (path == null) { Answer(link, n, false, "no program in the Start menu has that id"); return; }
         }
         if (path.Length == 0) { Answer(link, n, false, "launch needs a path or an app"); return; }
-        ThreadPool.QueueUserWorkItem(delegate
+        MethodInvoker go = delegate
         {
-            try
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                ProcessStartInfo start = new ProcessStartInfo(path, args);
-                start.UseShellExecute = true;
-                string folder = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(folder) && Directory.Exists(folder)) start.WorkingDirectory = folder;
-                using (Process started = Process.Start(start)) { }   // the shell starts a packaged app (shell:AppsFolder\ID) and gives no process back
-                Answer(link, n, true, null);
-            }
-            catch (Exception ex) { Answer(link, n, false, ex.Message); }
-        });
+                try
+                {
+                    ProcessStartInfo start = new ProcessStartInfo(path, args);
+                    start.UseShellExecute = true;
+                    string folder = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(folder) && Directory.Exists(folder)) start.WorkingDirectory = folder;
+                    using (Process started = Process.Start(start)) { }   // the shell starts a packaged app (shell:AppsFolder\ID) and gives no process back
+                    Answer(link, n, true, null);
+                }
+                catch (Exception ex) { Answer(link, n, false, ex.Message); }
+            });
+        };
+        // The first program of a helper's life waits for the host's scale (Held), which the host that shows it sets as its
+        // link comes up: a program that Windows starts at one scale and that does not follow a change of it is drawn at that
+        // one, and blurred, for as long as it runs. With no host in LaunchWaitMs the scale Windows has is the one.
+        if (!link.Side || scaleSettled) { go(); return; }
+        waitingLaunches.Add(go);
+        if (launchBy == 0) launchBy = Now() + LaunchWaitMs;
+        Kick();
     }
 }
 

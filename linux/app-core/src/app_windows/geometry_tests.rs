@@ -22,6 +22,7 @@ fn cell(cell: Rect, frame: Rect) -> Cell {
         caption: Caption { h: 32, buttons_w: 138 },
         resizable: true,
         corner: 0,
+        maximized: 0,
     }
 }
 
@@ -168,17 +169,29 @@ fn a_cell_is_one_pixel_a_pixel_where_windows_is_at_the_monitors_step() {
 }
 
 #[test]
-fn a_logical_length_holds_every_pixel_and_is_under_a_unit_over() {
-    for ratio in [1.0, 1.25, 1.3, 1.5, 1.75, 2.0, 1.45, 121.0 / 120.0] {
+fn a_logical_length_is_the_shortest_whose_pixels_hold_every_pixel() {
+    for ratio in [1.0, 1.25, 1.3, 1.5, 1.75, 2.0, 2.25, 1.45, 121.0 / 120.0] {
         for pixels in 1..1500 {
             let length = logical_length(pixels, ratio);
-            let device = f64::from(length) * ratio;
-            assert!(device + 1e-6 >= f64::from(pixels), "{ratio} {pixels}");
-            assert!(device - f64::from(pixels) < ratio + 1e-6, "{ratio} {pixels}");
+            assert!(pixel_length(length, ratio) >= pixels, "{ratio} {pixels}");
+            assert!(length == 1 || pixel_length(length - 1, ratio) < pixels, "{ratio} {pixels}");
         }
     }
     assert_eq!(logical_length(1300, 1.3), 1000);
     assert_eq!(logical_length(1301, 1.3), 1001);
+    assert_eq!(logical_length(648, 1.25), 518, "518 units are 647.5 pixels, which a compositor makes 648");
+}
+
+#[test]
+fn a_size_the_host_chose_comes_back_from_the_guest_as_that_size() {
+    // The host asks the guest for a window of its own pixels and then wants the window that holds
+    // them. A unit more each time is a window that grows at every maximize and back.
+    for ratio in [1.0, 1.25, 1.3, 1.5, 1.75, 2.0, 2.25, 1.45] {
+        for length in 1..3000 {
+            assert_eq!(logical_length(pixel_length(length, ratio), ratio), length, "{ratio} {length}");
+        }
+    }
+    assert_eq!([pixel_length(518, 1.25), pixel_length(5, 1.3), pixel_length(10, 1.0)], [648, 7, 10]);
 }
 
 #[test]

@@ -40,6 +40,8 @@ pub struct Fields {
     pub caption: bool,
     /// The program, the class, the overflow and resizable marks.
     pub other: bool,
+    /// The window was maximized in the guest once more, and handed to the host for that.
+    pub maximized: bool,
 }
 
 impl Fields {
@@ -76,6 +78,8 @@ impl Fields {
                 new.resizable,
                 new.corner,
             ),
+            // Only up: a helper that started again counts from nothing, and that is no maximize.
+            maximized: new.maximized > old.maximized,
         }
     }
 }

@@ -71,15 +71,15 @@ fn a_running_machine_gets_the_program_and_one_viewer_that_a_second_launch_reuses
     assert_eq!(result, Ok(()));
     assert_eq!(
         out,
-        "C:\\Windows\\notepad.exe was started in Office PC.\nOpened the app windows viewer for Office PC.\n"
+        "Opened the app windows viewer for Office PC.\nC:\\Windows\\notepad.exe was started in Office PC.\n"
     );
     // The viewer is still alive, so the lock is held, and nothing opens a second one.
     let (out, result) = open_counting(&rig, r"C:\Windows\calc.exe", false, &started);
     assert_eq!(result, Ok(()));
     assert_eq!(
         out,
-        "C:\\Windows\\calc.exe was started in Office PC.\n\
-         Office PC's app windows are already shown by the viewer that is open.\n"
+        "Office PC's app windows are already shown by the viewer that is open.\n\
+         C:\\Windows\\calc.exe was started in Office PC.\n"
     );
     assert_eq!(*started.borrow(), 1);
     let paths: Vec<String> =
@@ -291,7 +291,7 @@ fn a_viewer_that_ends_at_once_is_reported_with_its_reason() {
         "The app windows viewer for Office PC ended before it showed anything: exit status: 1. \
          guesthouse --app-windows work says why on its own."
     );
-    assert_eq!(rig.helper.requests().len(), 1, "the program was started all the same");
+    assert!(rig.helper.requests().is_empty(), "and the program, which nothing would show, is not started");
 }
 
 #[test]
@@ -307,7 +307,48 @@ fn a_viewer_that_loses_a_race_for_the_lock_is_not_a_failure() {
     };
     let (out, result) = open_with(&rig, &mut start);
     assert_eq!(result, Ok(()));
-    assert!(out.ends_with("Opened the app windows viewer for Office PC.\n"), "{out}");
+    assert!(out.starts_with("Opened the app windows viewer for Office PC.\n"), "{out}");
+    assert_eq!(rig.helper.requests().len(), 1, "and the program is started for the viewer that won");
+}
+
+#[test]
+fn a_program_that_cannot_be_started_ends_the_viewer_opened_for_it() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// A viewer that holds the lock and notes that it was asked to end.
+    struct Asked(Arc<AtomicBool>);
+    impl ViewerProcess for Asked {
+        fn ended(&mut self) -> Option<String> {
+            None
+        }
+        fn end(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let scratch = Scratch::new();
+    let rig = rig(&scratch, Kind::Windows, true, &[]);
+    rig.helper.respond_with(|request, _| {
+        vec![crate::app_windows::answer_line(request["n"].as_u64().unwrap(), false, "no such file")]
+    });
+    let asked = Arc::new(AtomicBool::new(false));
+    let (context, flag) = (rig.context.clone(), asked.clone());
+    let mut start = |_: &Machine| -> Result<Box<dyn ViewerProcess>> {
+        let lock = viewer_lock::take(&context, crate::slots::first()).unwrap().expect("no viewer yet");
+        HELD.with(|held| held.borrow_mut().push(lock));
+        Ok(Box::new(Asked(flag.clone())))
+    };
+    let (_, result) = open_with(&rig, &mut start);
+    assert_eq!(result.unwrap_err().0, "Office PC could not start C:\\Windows\\notepad.exe: no such file.");
+    assert!(asked.load(Ordering::SeqCst), "it has nothing to show");
+
+    // A viewer that was open before is another program's too, and stays.
+    let before = Arc::new(AtomicBool::new(false));
+    let flag = before.clone();
+    let mut again = |_: &Machine| -> Result<Box<dyn ViewerProcess>> { Ok(Box::new(Asked(flag.clone()))) };
+    let (out, result) = open_with(&rig, &mut again);
+    assert!(result.is_err());
+    assert!(out.contains("already shown"), "{out}");
+    assert!(!before.load(Ordering::SeqCst));
 }
 
 #[test]

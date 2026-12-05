@@ -12,6 +12,8 @@ const SET_MODES: &str = "SETMODES";
 pub const MOST_MODES: usize = 96;
 /// The longest command the driver's control device reads whole.
 pub const MOST_COMMAND_LETTERS: usize = 2047;
+/// A mode as the command names it at its longest, `7680x4320x240`.
+const LONGEST_MODE_LETTERS: usize = 13;
 const GLOBAL_END: &str = "</global>";
 const RATE_TAG: &str = "g_refresh_rate";
 const COMMENT_START: &str = "<!--";
@@ -65,6 +67,29 @@ impl DriverModes {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// These modes with more sizes after them, each at `hz`, for a caller that will ask for those
+    /// sizes in turn: the driver takes its monitor away to list a size it has not had, for about a
+    /// second, and switches to one it lists in a third of that (measured). A size it has is left out,
+    /// and so are those past what the driver and its command hold, less `spare` modes that are left for
+    /// whoever adds to the list after.
+    #[must_use]
+    pub fn with_sizes(&self, sizes: impl IntoIterator<Item = (u32, u32)>, hz: u32, spare: usize) -> Self {
+        let mut modes = self.clone();
+        for (width, height) in sizes {
+            let mode = (width, height, hz);
+            if modes.has(mode) {
+                continue;
+            }
+            modes.0.push(mode);
+            let room = spare * (LONGEST_MODE_LETTERS + 1);
+            if modes.len() + spare > MOST_MODES || modes.command().len() + room > MOST_COMMAND_LETTERS {
+                modes.0.pop();
+                break;
+            }
+        }
+        modes
     }
 
     /// The driver's command to take these modes, as they are.
@@ -171,6 +196,19 @@ mod tests {
             assert!(modes.len() <= MOST_MODES, "{hz} makes {}", modes.len());
             assert!(modes.command().len() <= MOST_COMMAND_LETTERS, "{hz}");
         }
+    }
+
+    #[test]
+    fn more_sizes_are_listed_after_the_drivers_own_as_far_as_it_takes() {
+        let shipped = DriverModes::read(&with_rate(SHIPPED, 60));
+        let more = shipped.with_sizes([(1920, 1080), (2240, 1140), (2560, 1140)], 60, 2);
+        assert_eq!(more.len(), shipped.len() + 2, "the one the driver has is not listed twice");
+        assert!(more.command().starts_with(&shipped.command()), "the driver's own come first, in its order");
+        assert!(more.command().ends_with(",2240x1140x60,2560x1140x60"));
+        let many = shipped.with_sizes((0..400).map(|step| (2000 + step * 2, 1140)), 60, 2);
+        assert!(many.len() + 2 <= MOST_MODES);
+        assert!(many.command().len() + 2 * 14 <= MOST_COMMAND_LETTERS);
+        assert!(many.len() > shipped.len() + 20, "and there is room for a ladder of them");
     }
 
     #[test]

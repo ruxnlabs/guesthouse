@@ -137,6 +137,41 @@ fn a_helper_that_is_not_running_is_started_with_its_script_its_source_and_its_st
 }
 
 #[test]
+fn a_look_beside_a_viewer_starts_no_helper_and_so_ends_none() {
+    let scratch = Scratch::new();
+    let (context, machine, agent) = rig(&scratch, &["started\r\n", ""], true);
+    let _viewer = viewer_lock::take_in(&context.run_folder(None)).unwrap().unwrap();
+    // Nothing answers, as when the viewer's helper is busy for longer than a hello may take.
+    let mut link = connect_side(&context, &machine, None).unwrap();
+    assert!(link.wait_ready().is_err());
+    link.end_if_started();
+    assert!(agent.requests.lock().unwrap().is_empty(), "no start, which would end the viewer's helper");
+}
+
+#[test]
+fn a_viewer_starts_its_helper_whatever_holds_its_lock() {
+    let scratch = Scratch::new();
+    let (context, machine, agent) = rig(&scratch, &["started\r\n", ""], true);
+    let _viewer = viewer_lock::take_in(&context.run_folder(None)).unwrap().unwrap();
+    let mut link = connect(&context, &machine, None).unwrap();
+    assert!(link.wait_ready().is_err(), "the pretend start left nothing listening");
+    assert!(!agent.requests.lock().unwrap().is_empty(), "the viewer's own link starts the helper");
+}
+
+#[test]
+fn a_helper_a_look_started_is_left_to_the_viewer_that_took_it_up() {
+    let scratch = Scratch::new();
+    let (context, machine, agent) = rig(&scratch, &["started\r\n", ""], true);
+    let mut link = connect_side(&context, &machine, None).unwrap();
+    assert!(link.wait_ready().is_err(), "the pretend start left nothing listening");
+    let asked = agent.requests.lock().unwrap().len();
+    assert!(asked > 0, "with no viewer a look starts the helper");
+    let _viewer = viewer_lock::take_in(&context.run_folder(None)).unwrap().unwrap();
+    link.end_if_started();
+    assert_eq!(agent.requests.lock().unwrap().len(), asked, "no stop: the helper is the viewer's now");
+}
+
+#[test]
 fn a_start_that_cannot_be_done_says_why_at_once() {
     let scratch = Scratch::new();
     for (said, words) in [

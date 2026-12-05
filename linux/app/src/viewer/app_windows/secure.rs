@@ -53,6 +53,7 @@ fn cell_of(region: Rect) -> Cell {
         app: String::new(),
         name: String::new(),
         corner: 0,
+        maximized: 0,
     }
 }
 

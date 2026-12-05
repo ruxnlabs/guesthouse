@@ -17,6 +17,8 @@ use std::cell::{Cell as Slot, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
+mod size;
+
 /// How long the window's size must stay before the guest is asked for it: a drag or a layout gives many.
 const SIZE_STILL: Duration = Duration::from_millis(250);
 /// How long after the compositor last gave the window a size of its own choosing the window is left at
@@ -27,6 +29,8 @@ type Waiting = Box<dyn FnOnce()>;
 
 /// How long a dialog's host window waits for its program's first paint before it is shown anyway.
 const OWNER_MAP_WAIT: Duration = Duration::from_secs(2);
+/// How long a new window waits for a frame of the screen its cell is on before it is shown without.
+const FRAME_WAIT: Duration = Duration::from_secs(2);
 /// How long the guest has to answer a size before the window goes back to its cell's.
 const GUEST_ANSWER: Duration = Duration::from_millis(3000);
 
@@ -83,11 +87,17 @@ fn is_move((from_x, from_y): (f64, f64), (to_x, to_y): (f64, f64)) -> bool {
     (to_x - from_x).hypot(to_y - from_y) > MOVE_AFTER
 }
 
-/// GTK draws nothing in a window or popup: the picture is on the view's own surface over it, and
-/// what the window has past the picture (under a logical unit at the right and bottom) is clear.
+/// GTK draws nothing in a window or popup: the picture is on the view's own surface over it. A window
+/// is black where it has no picture (a window larger than its cell). A popup is as good as clear
+/// there: what it has past its picture (under a logical unit at the right and bottom), and all of it
+/// until its first picture is up, shows what is under it rather than a black box. It is not quite
+/// clear, as GTK gives a surface it draws nothing on no buffer, and the compositor never puts up a
+/// popup that has none (measured on KWin with `background: none`: the menu had no surface at all).
 const STYLE: &str = "window.app-window-view { background: #000000; }
 popover.app-window-popup, popover.app-window-popup > contents {
-  padding: 0; margin: 0; border: none; border-radius: 0; box-shadow: none; background: #000000; min-width: 0; min-height: 0; }
+  padding: 0; margin: 0; border: none; border-radius: 0; box-shadow: none; min-width: 0; min-height: 0; }
+popover.app-window-popup > contents { background: rgba(0, 0, 0, 0.01); }
+popover.app-window-popup { background: none; }
 popover.app-window-popup > arrow { min-width: 0; min-height: 0; }";
 
 /// A press on the title bar that the guest has not been told of: let go where it was, it is a click.
@@ -121,10 +131,11 @@ pub struct View {
     /// The guest size last asked for, the cell's size then, and when: a size the guest would not
     /// take is not asked for again while the cell stays, and the window waits for the answer.
     asked: Slot<Option<Asked>>,
-    /// The sizes the cell lately had at the ratio of the moment, newest last. A window given one of
-    /// them was given what it asked for when it asked (its size when it opened, before the compositor
-    /// said its scale), not a size the compositor chose.
-    wanted_lately: RefCell<Vec<(i32, i32)>>,
+    /// The sizes the cell lately had at the ratio of the moment, newest last, each with when the cell
+    /// last had it. A window given one of them a moment after was given what it asked for when it
+    /// asked (its size when it opened, before the compositor said its scale), not a size the
+    /// compositor chose (`size::asked_for`).
+    wanted_lately: RefCell<Vec<((i32, i32), Instant)>>,
     /// Whether the window was free to be sized at the last look, and its size then: a window that is
     /// no longer maximized, full screen or tiled goes back to it, and the guest's with it.
     free_size: Slot<Option<(i32, i32)>>,
@@ -138,6 +149,9 @@ pub struct View {
     popup_waiting: Slot<bool>,
     /// The parent's size when the popup was placed: a parent that changes size moves its picture.
     placed_against: Slot<Option<(i32, i32)>>,
+    /// How far above its place a popup is shown, so that the monitor's lower edge cuts nothing off it
+    /// (`lift_cut_popup`).
+    lift: Slot<i32>,
     /// The host window has painted once, so its first buffer has gone to the compositor.
     painted: Rc<Slot<bool>>,
     /// What waits for that (`when_painted`).
@@ -161,6 +175,9 @@ impl View {
         let frame = CellPicture::default();
         frame.set_focusable(false);
         frame.set_guest(hub.guest());
+        if let Some(parent) = parent {
+            frame.follow_ratio_of(&parent.frame);
+        }
         let host = match parent {
             None => Host::Window(
                 gtk::Window::builder()
@@ -205,6 +222,7 @@ impl View {
             parent: RefCell::new(Weak::new()),
             popup_waiting: Slot::new(false),
             placed_against: Slot::new(None),
+            lift: Slot::new(0),
             painted: Rc::default(),
             on_painted: Rc::default(),
         });
@@ -235,6 +253,7 @@ impl View {
                 let minimized = cell.state == State::Minimized;
                 match owner {
                     Some(owner) if !owner.painted.get() => view.present_once_painted(hub, owner, minimized),
+                    _ if !hub.has_frame() => view.present_with_a_frame(hub, minimized),
                     _ => view.present(minimized),
                 }
             }
@@ -262,6 +281,29 @@ impl View {
             self.presence.set(Presence::Minimizing);
             window.minimize();
         }
+    }
+
+    /// Shows the host window once there is a frame of the screen its cell is on. A program that opens
+    /// beside another makes the guest's screen grow, its window is heard of as the new screen is, and
+    /// the frames of that moment are left out: shown at once, the window was dark for a quarter of a
+    /// second (measured, 1 of 36 pictures at each start). One whose frame does not come within
+    /// `FRAME_WAIT` is shown anyway, so a guest that sends none still has its windows.
+    fn present_with_a_frame(self: &Rc<Self>, hub: &Rc<Hub>, minimized: bool) {
+        let done = Rc::new(Slot::new(false));
+        let show = {
+            let (weak, done) = (Rc::downgrade(self), done.clone());
+            move || {
+                if !done.replace(true)
+                    && let Some(view) = weak.upgrade()
+                {
+                    view.present(minimized);
+                }
+            }
+        };
+        let show = Rc::new(show);
+        let first = show.clone();
+        hub.once_a_frame(Box::new(move || first()));
+        glib::timeout_add_local_once(FRAME_WAIT, move || show());
     }
 
     /// Notes the host window's first paint, after which the compositor has its first buffer and maps
@@ -372,109 +414,6 @@ impl View {
             == Some(false)
     }
 
-    /// The window's size against its cell's. A size the compositor chose (a tiling layout, a maximize,
-    /// the user's drag of an edge) is asked of the guest once it has stayed; the picture meanwhile is
-    /// cut or in the middle, never stretched. A cell that changed size (the guest's own resize, or its
-    /// answer) makes the window that size when the window is its own to size: not maximized, full
-    /// screen or tiled, and not just sized by the compositor.
-    pub fn keep_size(&self, hub: &Hub) {
-        let Host::Window(window) = &self.host else {
-            self.show_popup_when_ready();
-            return;
-        };
-        let Some(allocated) = self.frame.allocated() else { return };
-        let wanted = self.frame.wanted_size();
-        let free = self.free(window);
-        let cell = {
-            let cell = self.cell.borrow();
-            (cell.cell.w, cell.cell.h)
-        };
-        // The guest took the size asked for, so that size may be asked for again when its window
-        // has lost it: what is held back is a second ask for a size the guest would not take.
-        if self.asked.get().is_some_and(|(asked, _, _)| asked == cell) {
-            self.asked.set(None);
-        }
-        if self.was_free.get() != free {
-            hub.trace(&format!("view {}: free to be sized {free}, at {allocated:?}", self.id));
-        }
-        if self.was_free.replace(free) != free && free {
-            // Back from a maximize, full screen or tiling: the size the compositor gave back (most put
-            // the window back as it was), else the size it had before, for both windows.
-            let back = if allocated != wanted {
-                Some(allocated)
-            } else {
-                self.free_size.get().filter(|size| *size != allocated)
-            };
-            if let Some(size) = back {
-                hub.trace(&format!("view {}: free again, at {size:?}", self.id));
-                if size != allocated {
-                    window.set_default_size(size.0, size.1);
-                }
-                self.host_size.set(Some((size, Instant::now())));
-                self.ask_size(hub, size);
-                return;
-            }
-        }
-        if free && self.host_size.get().is_none() && allocated == wanted {
-            self.free_size.set(Some(allocated));
-        }
-        {
-            let mut lately = self.wanted_lately.borrow_mut();
-            if lately.last() != Some(&wanted) {
-                lately.push(wanted);
-                let extra = lately.len().saturating_sub(4);
-                lately.drain(..extra);
-            }
-        }
-        if !free && allocated != wanted && self.host_size.get().is_none() {
-            // Held by the compositor at a size its cell does not have, with no size of the compositor's
-            // noted: the guest's window lost it by itself (Windows gives one another size at a new
-            // screen), or the size is one the cell had lately, which `watch_size` takes for the
-            // view's own (a second maximize). Both measured. The guest is asked for it.
-            hub.trace(&format!("view {}: held at {allocated:?}, its cell is {wanted:?} now", self.id));
-            self.host_size.set(Some((allocated, Instant::now())));
-        }
-        if let Some((size, since)) = self.host_size.get() {
-            if size != allocated || allocated == wanted {
-                self.host_size.set((allocated != wanted).then(|| (allocated, Instant::now())));
-                return;
-            }
-            if since.elapsed() >= SIZE_STILL {
-                self.ask_size(hub, allocated);
-            }
-            let answering =
-                self.asked.get().is_some_and(|(_, then, at)| then == cell && at.elapsed() < GUEST_ANSWER);
-            if since.elapsed() < HOST_SIZE_HOLD || answering || !self.free(window) {
-                return;
-            }
-            // The compositor's size has stood long enough: the cell, which follows it as far as the
-            // guest would go, is the window's size from here on.
-            self.host_size.set(None);
-        }
-        if allocated != wanted && free {
-            match self.set_size.get() {
-                Some((size, at)) if size == wanted => {
-                    if at.elapsed() >= HOST_SIZE_HOLD {
-                        // The compositor kept the window at its own size: the guest follows that.
-                        hub.trace(&format!(
-                            "view {}: the compositor kept {allocated:?}, not {wanted:?}",
-                            self.id
-                        ));
-                        self.host_size.set(Some((allocated, Instant::now())));
-                    }
-                }
-                _ => {
-                    hub.trace(&format!(
-                        "view {}: the window is made its cell's size {wanted:?}, from {allocated:?}",
-                        self.id
-                    ));
-                    self.set_size.set(Some((wanted, Instant::now())));
-                    window.set_default_size(wanted.0, wanted.1);
-                }
-            }
-        }
-    }
-
     /// Shows a popup still to be shown once its parent has its size (see `open`).
     fn show_popup_when_ready(&self) {
         let Host::Popup(popover) = &self.host else { return };
@@ -501,55 +440,6 @@ impl View {
         self.popup_waiting.set(false);
         self.place_popup(&parent);
         popover.popup();
-    }
-
-    /// Notes a size the widget was given that is not its cell's.
-    fn watch_size(self: &Rc<Self>) {
-        let weak = Rc::downgrade(self);
-        self.frame.connect_size(move |width, height| {
-            let Some(view) = weak.upgrade() else { return };
-            let ours = (width, height) == view.frame.wanted_size()
-                || view.wanted_lately.borrow().contains(&(width, height));
-            if !ours {
-                view.host_size.set(Some(((width, height), Instant::now())));
-            }
-        });
-    }
-
-    /// Asks the guest for the window's size, in its pixels at the ratio now, once for each size.
-    fn ask_size(&self, hub: &Hub, (width, height): (i32, i32)) {
-        let cell = self.cell.borrow();
-        if !cell.resizable {
-            return;
-        }
-        let ratio = self.frame.ratio();
-        let size = ((f64::from(width) * ratio).round() as i32, (f64::from(height) * ratio).round() as i32);
-        let now = (cell.cell.w, cell.cell.h);
-        if size == now || self.asked.get().is_some_and(|(asked, then, _)| asked == size && then == now) {
-            return;
-        }
-        self.asked.set(Some((size, now, Instant::now())));
-        hub.note(&format!(
-            "view {}: the window is {width}x{height}, so the guest's is asked to be {}x{}",
-            self.id, size.0, size.1
-        ));
-        hub.request(Request::Resize { id: self.id.clone(), w: size.0, h: size.1 });
-    }
-
-    /// Whether the window's size is its own to choose: not maximized, full screen or tiled.
-    fn free(&self, window: &gtk::Window) -> bool {
-        let Some(toplevel) = window.surface().and_then(|surface| surface.downcast::<gdk::Toplevel>().ok())
-        else {
-            return false;
-        };
-        let held = gdk::ToplevelState::MAXIMIZED
-            | gdk::ToplevelState::FULLSCREEN
-            | gdk::ToplevelState::TILED
-            | gdk::ToplevelState::TOP_TILED
-            | gdk::ToplevelState::BOTTOM_TILED
-            | gdk::ToplevelState::LEFT_TILED
-            | gdk::ToplevelState::RIGHT_TILED;
-        !toplevel.state().intersects(held)
     }
 
     /// Windows' scale or the steps it offers changed.
@@ -656,6 +546,14 @@ impl View {
 
     /// The helper changed something of the cell. `now` is how it stands.
     pub fn update(self: &Rc<Self>, hub: &Rc<Hub>, now: &Cell, what: Fields, parent: Option<&Rc<View>>) {
+        // A popup of another size or at another place is judged anew for what the compositor cut.
+        let moved = {
+            let had = self.cell.borrow();
+            (had.cell.w, had.cell.h, had.rel) != (now.cell.w, now.cell.h, now.rel)
+        };
+        if moved {
+            self.lift.set(0);
+        }
         *self.cell.borrow_mut() = now.clone();
         if what.cell {
             self.recrop(hub.screen_size());
@@ -688,6 +586,9 @@ impl View {
                     Order::Nothing => {}
                 }
             }
+            if what.maximized {
+                self.toggle_maximized(hub, window);
+            }
         }
         if (what.cell || what.popup_link)
             && let Some(parent) = parent
@@ -705,7 +606,7 @@ impl View {
         // The parent's picture may sit in the middle of a window larger than its cell.
         let (shift_x, shift_y) = parent.frame.picture_shift();
         place.x += shift_x;
-        place.y += shift_y;
+        place.y += shift_y - self.lift.get();
         // The popup's top left corner is at `place`: its top edge is the bottom of an empty rectangle
         // there, as wide as the popup, so the centres agree. GTK keeps that rectangle inside the parent
         // widget (measured on sway and mutter: a menu reaching past its window's right edge landed half
@@ -739,6 +640,10 @@ impl View {
         if let Some(parent) = self.parent.borrow().upgrade() {
             parent.children.borrow_mut().retain(|child| *child != self.id);
         }
+        // The picture goes first, and a popup is then as good as clear (see `STYLE`), so a compositor
+        // that fades a closing popup fades nothing. Left on, the picture went on showing the guest's
+        // screen where the menu had been, which by then held nothing or the next menu (measured on
+        // KWin: the old menu's box with the new menu's lines in it, for the length of the fade).
         self.framed.end();
         match &self.host {
             Host::Window(window) => window.destroy(),
@@ -786,6 +691,12 @@ impl View {
                 view.on_motion(&hub, x, y);
             }
         });
+        let this = weak.clone();
+        motion.connect_leave(move |_| {
+            if let Some((_, hub)) = both(&this) {
+                hub.pointer_left();
+            }
+        });
         self.frame.add_controller(motion);
         let click = gtk::GestureClick::builder().button(0).build();
         let this = weak.clone();
@@ -822,6 +733,7 @@ impl View {
     }
 
     fn on_motion(&self, hub: &Hub, x: f64, y: f64) {
+        hub.pointer_here();
         let moved = self.held.borrow().as_ref().map(|held| is_move(held.at, (x, y)));
         match moved {
             // Still a click, which the guest gets whole when it is let go.
@@ -864,6 +776,7 @@ impl View {
     }
 
     fn on_button(&self, hub: &Hub, gesture: &gtk::GestureClick, x: f64, y: f64, down: bool) {
+        hub.pointer_here();
         let button = gesture.current_button();
         if down
             && button == PRIMARY_BUTTON
