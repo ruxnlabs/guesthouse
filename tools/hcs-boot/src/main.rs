@@ -58,7 +58,8 @@ options:
   --size-gb N              prepare: the disk's largest size (128).
   --edition NAME           prepare: the edition in the image (Pro if it has it, else its first).
   --user NAME              prepare: the guest's administrator (guesthouse). Its password goes in a file
-                           beside the disk.";
+                           beside the disk.
+  --desktop WORD           prepare: a Linux guest's desktop: gnome, plasma, sway or hyprland.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Options {
@@ -79,6 +80,8 @@ pub struct Options {
     pub size_gb: u64,
     pub edition: String,
     pub user: String,
+    /// prepare: a Linux guest's desktop, by its word (gnome, plasma, sway, hyprland).
+    pub desktop: Option<guesthouse_host_windows::machine::Desktop>,
     pub drive: Option<u32>,
     pub partitions: Vec<u32>,
     pub state_folder: Option<PathBuf>,
@@ -115,6 +118,7 @@ impl Default for Options {
             size_gb: 128,
             edition: String::new(),
             user: "guesthouse".into(),
+            desktop: None,
             drive: None,
             partitions: Vec::new(),
             state_folder: None,
@@ -140,8 +144,7 @@ impl Options {
             edition: self.edition.clone(),
             size_gb: self.size_gb,
             gpu: self.gpu_choice(),
-            // A Linux guest's desktop is the service's to ask for; this tool makes plain machines.
-            desktop: None,
+            desktop: self.desktop,
         }
     }
 
@@ -200,6 +203,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options, String>
             "--size-gb" => options.size_gb = number(&flag, &value()?)?,
             "--edition" => options.edition = value()?,
             "--user" => options.user = value()?,
+            "--desktop" => options.desktop = Some(desktop(&value()?)?),
             "--no-gpu" => options.no_gpu = true,
             "--no-network" => options.network = false,
             "--no-tpm" => options.tpm = false,
@@ -267,6 +271,15 @@ fn run(options: &Options) -> ExitCode {
 fn run(_options: &Options) -> ExitCode {
     eprintln!("guesthouse-hcs-boot runs on a Windows host only.");
     ExitCode::FAILURE
+}
+
+/// A desktop by the word the guest's scripts take.
+fn desktop(word: &str) -> Result<guesthouse_host_windows::machine::Desktop, String> {
+    use guesthouse_host_windows::machine::Desktop;
+    [Desktop::Gnome, Desktop::Plasma, Desktop::Sway, Desktop::Hyprland]
+        .into_iter()
+        .find(|desktop| desktop.word() == word)
+        .ok_or_else(|| format!("--desktop takes gnome, plasma, sway or hyprland, not {word}"))
 }
 
 #[cfg(test)]
