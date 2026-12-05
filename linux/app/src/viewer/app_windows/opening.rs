@@ -117,6 +117,8 @@ impl OpeningWindow {
             None => (request.machine.clone(), request.machine.clone()),
         };
         let content = gtk::Box::new(gtk::Orientation::Vertical, SPACING);
+        // The window is never lower than libadwaita's least, so what is over lies above the buttons.
+        content.set_vexpand(true);
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, SPACING);
         buttons.set_halign(gtk::Align::End);
         let body = gtk::Box::new(gtk::Orientation::Vertical, MARGIN);
