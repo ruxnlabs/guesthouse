@@ -206,7 +206,7 @@ public partial class AppWindows
                 c.Frame.L += dx; c.Frame.R += dx; c.Frame.T += dy; c.Frame.B += dy;
                 return;
             }
-            c.AwayW = c.AwayH = 0;
+            if (!(c.Told && now < sizesGuardUntil)) c.AwayW = c.AwayH = 0;     // kept a while after a scale of Windows' own
         }
         if (read) c.Win = w;
         RECT f;

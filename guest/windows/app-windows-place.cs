@@ -529,7 +529,7 @@ public partial class AppWindows
         if (shutDown) return;
         if (ScreenAway()) { ArmWork(HeartbeatMs); return; }      // held until the windows' monitor is back (see ScreenAway)
         KeepSizes();                            // before any window is read on a screen of another size
-        if (sizesWaitSince >= 0) PutSizesBack();   // a size waits for its scale to be back
+        if (sizesWaitSince >= 0 || Now() < sizesGuardUntil) PutSizesBack();   // a size waits for its scale to be back, or is kept after
         // Windows keeps its scale as a step from the one it recommends, which grows with the resolution: a larger screen took
         // Windows from 100 % to 150 % by itself (measured, 6144x1300). The scale changes only when the host asks, so the one it had
         // when the helper started is kept until then.
@@ -559,7 +559,7 @@ public partial class AppWindows
         ReleaseHeld(now);
         if (heldBack) { long r = holdUntil > now ? holdUntil - now : 100; if (r < 10) r = 10; if (r < next) next = (int)r; }
         if (waitingLaunches.Count > 0) { long r = launchBy - now; if (r < 10) r = 10; if (r < next) next = (int)r; }
-        if ((now < scaleWatchUntil || sizesWaitSince >= 0) && next > 50) next = 50;
+        if ((now < scaleWatchUntil || sizesWaitSince >= 0 || now < sizesGuardUntil) && next > 50) next = 50;
         readPercent = PercentNow();
         foreach (Cell c in cells.Values)
         {

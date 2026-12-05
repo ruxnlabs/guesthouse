@@ -86,9 +86,16 @@ public partial class AppWindows
     // been (measured: a helper that started with Windows at 150 % and was asked for 125 %; Notepad stayed 1906x1069 for 1586x893).
     // So a size is given back only at the scale it was read at. At the scale the host asked for it is dropped; at one Windows
     // took by itself for a moment (Work) it waits for the scale to be back, SizesWaitMs at most.
+    //
+    // A scale Windows took by itself and was put back from (KeepScale) reaches each program twice, there and back, when the
+    // program next looks, and a window can take only the way back: a dialog the host had just heard of had its size, then
+    // 150/175 of it (measured: 1755x909 to 1506x779 as the screen grew to 2880 wide; its host window closed and opened). So
+    // for SizesGuardMs after such a scale is put back, a window the host knows keeps its size noted though it has it, and is
+    // given it again whenever it is found at another.
     int readPercent;                            // Windows' scale when the windows' sizes were last read (Work)
     long sizesWaitSince = -1;                   // since when a size waits for its scale
-    const long SizesWaitMs = 3000;
+    const long SizesWaitMs = 3000, SizesGuardMs = 1500;
+    long sizesGuardUntil;                       // until when a noted size is kept after a scale of Windows' own
 
     void NoteSizes()
     {
@@ -109,7 +116,7 @@ public partial class AppWindows
     {
         long now = Now();
         int percent = PercentNow();
-        bool waits = false;
+        bool waits = false, guard = now < sizesGuardUntil;
         foreach (Cell c in cells.Values)
         {
             if (c.AwayW <= 0) continue;
@@ -122,7 +129,7 @@ public partial class AppWindows
             RECT w;
             bool owed = !c.Popup && IsWindow(c.Src) && !IsIconic(c.Src) && !IsZoomed(c.Src) && !IsHungAppWindow(c.Src)
                 && GetWindowRect(c.Src, out w) && (w.R - w.L != c.AwayW || w.B - w.T != c.AwayH);
-            if (!owed) { c.AwayW = c.AwayH = 0; continue; }
+            if (!owed) { if (guard && c.Told) c.AwayUntil = sizesGuardUntil; else c.AwayW = c.AwayH = 0; continue; }
             SetWindowPos(c.Src, IntPtr.Zero, 0, 0, c.AwayW, c.AwayH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
             c.AwayUntil = now + PutBackMs;
         }
@@ -492,6 +499,8 @@ public partial class AppWindows
         if (strayedAt < 0) strayedAt = now;
         if (now - strayedAt > ScaleWatchMs || SetScale(wantedPercent) != null) return;
         Hold(now + ScaleSettleMs);              // the host is not told of the moment between (Held)
+        if (readPercent == wantedPercent) NoteSizes();      // as last read at the scale that is back (PutSizesBack)
+        sizesGuardUntil = now + ScaleSettleMs + SizesGuardMs;
     }
 
     void OnScaleRequest(Link link, long n, Dictionary<string, object> r)
