@@ -84,6 +84,7 @@ public partial class AppWindows
         public int AwayW, AwayH;                // its outer size before the screen changed, owed back to it (NoteSizes); 0 when none is
         public long AwayUntil;                  // until when it is waited for (PutSizesBack)
         public int CoverW, CoverH; public long CoverAt; public bool Follows;   // the screen it was seen to cover and when, and whether it grew along with the screen (FollowsScreen)
+        public int Maximized;                   // how often it was maximized in the guest and handed to the host for that (Unzoom)
         public bool WasZoomed, HeldZoomed; public int UnzoomTries; public long UnzoomAt;   // HeldZoomed: maximized at a cell's size (HoldZoomed)   // maximized when the helper took it out of that, to be put back at the end
         public bool NameDirty, LocDirty, ThumbDirty, ThumbApplied;
         public long TitleAt;

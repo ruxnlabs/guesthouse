@@ -26,6 +26,7 @@ fn window(id: &str, title: &str) -> Cell {
         caption: Caption { h: 32, buttons_w: 138 },
         resizable: true,
         corner: 0,
+        maximized: 0,
     }
 }
 
@@ -86,6 +87,24 @@ fn what_changed_in_a_cell_is_named() {
     let applied = model.layout(&layout(3, vec![moved_back]));
     let Change::Changed { what, .. } = &applied.changes[0] else { panic!("{applied:?}") };
     assert_eq!(*what, Fields { title: true, focus: true, state: true, ..Fields::default() });
+}
+
+#[test]
+fn a_window_maximized_in_the_guest_once_more_is_named_and_a_count_from_nothing_is_not() {
+    let counted = |count| Cell { maximized: count, ..window("w", "A") };
+    let mut model = ready();
+    let applied = model.layout(&layout(1, vec![counted(2)]));
+    assert_eq!(ids(&applied.changes), ["+w"]);
+    let applied = model.layout(&layout(2, vec![counted(3)]));
+    assert_eq!(
+        applied.changes,
+        [Change::Changed { id: "w".into(), what: Fields { maximized: true, ..Fields::default() } }]
+    );
+    // A helper that kept its session and lost its count says nothing new of the window.
+    assert_eq!(model.layout(&layout(3, vec![counted(0)])).changes, []);
+    let applied = model.layout(&layout(4, vec![counted(1)]));
+    let Change::Changed { what, .. } = &applied.changes[0] else { panic!("{applied:?}") };
+    assert!(what.maximized);
 }
 
 #[test]

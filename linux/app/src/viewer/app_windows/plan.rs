@@ -429,6 +429,7 @@ mod tests {
             caption: Caption { h: 32, buttons_w: 138 },
             resizable: true,
             corner: 0,
+            maximized: 0,
         }
     }
 
