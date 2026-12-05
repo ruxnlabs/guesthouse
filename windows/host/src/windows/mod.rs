@@ -3,6 +3,7 @@
 pub mod boot;
 mod display;
 pub mod drive_boot;
+pub mod drive_setup;
 pub mod hyper_v;
 pub mod linux;
 mod linux_boot;

@@ -10,6 +10,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 pub mod announce;
+pub mod drive_setup;
 pub mod events;
 pub mod guest;
 pub mod guest_ctl;

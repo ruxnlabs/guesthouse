@@ -239,6 +239,27 @@ fn physical_sector(handle: HANDLE) -> Option<u32> {
     (asked != 0 && descriptor.BytesPerPhysicalSector != 0).then_some(descriptor.BytesPerPhysicalSector)
 }
 
+/// The first `bytes` of partition `partition` of drive `drive`, read through the system's cache
+/// and without locking it or writing anything: enough for a file system's signature. A partition
+/// another holds locked (a machine running from it) can't be read.
+pub fn read_head(drive: u32, partition: u32, bytes: usize) -> Result<Vec<u8>> {
+    let path = format!(r"\\?\GLOBALROOT\Device\Harddisk{drive}\Partition{partition}");
+    let handle = open(&path, GENERIC_READ, 0)?;
+    // SAFETY: the handle was just opened, is valid, and is owned by the file from here on.
+    let file = unsafe { File::from_raw_handle(handle as _) };
+    let mut head = vec![0u8; bytes];
+    let mut done = 0;
+    while done < head.len() {
+        match file.seek_read(&mut head[done..], done as u64) {
+            Ok(0) => break,
+            Ok(got) => done += got,
+            Err(error) => return Err(Error::io(format!("Reading the start of {path}"), error)),
+        }
+    }
+    head.truncate(done);
+    Ok(head)
+}
+
 /// A partition opened to be read and written past the system's cache, and locked: no one else on
 /// the host can open it to write, nor mount it, until this is dropped.
 pub struct Locked {

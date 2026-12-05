@@ -1,0 +1,94 @@
+//! A drive machine's system checked and set up: administrators only, never while it runs, the
+//! changes listed before they're made, and the setup readied only for a system that can take it.
+
+use super::drive::{ask_admin, from_drive, refused};
+use super::*;
+use guesthouse_control::{DriveSource, Support};
+use guesthouse_host_windows::drive_setup::check::{EspTree, Found, Fs, FsFacts, PartFacts, classify};
+
+/// What the Pretend work finds on any partitions: the owner's Arch, with systemd-boot and ext4.
+pub(super) fn owners_arch(source: &DriveSource) -> Found {
+    let mut esp = EspTree::default();
+    esp.add("loader/loader.conf", Some("default arch.conf\n".into()));
+    esp.add(
+        "loader/entries/arch.conf",
+        Some("title Arch Linux\nlinux /vmlinuz-linux\ninitrd /initramfs-linux.img\noptions root=UUID=0a-1 rw\n".into()),
+    );
+    let part = |number: u32| PartFacts {
+        number,
+        kind: if number == 1 { "EFI system" } else { "Linux root" }.into(),
+        part_uuid: format!("p{number}"),
+        fs: Some(if number == 1 {
+            FsFacts { kind: Fs::Vfat, uuid: String::new() }
+        } else {
+            FsFacts { kind: Fs::Ext("ext4"), uuid: "0a-1".into() }
+        }),
+    };
+    let parts: Vec<PartFacts> = source.partitions.iter().map(|number| part(*number)).collect();
+    classify(Some(&esp), &parts)
+}
+
+#[test]
+fn a_drives_system_is_checked_only_for_an_administrator_and_said_in_a_line() {
+    let setup = setup("drive-check", Pretend::default());
+    let source = DriveSource { drive: 1, partitions: vec![1, 2] };
+    let asked = ask_admin(&setup.service, false, Request::DriveCheck { source: source.clone() });
+    assert!(refused(&asked).contains("administrator"));
+    match ask_admin(&setup.service, true, Request::DriveCheck { source }).as_slice() {
+        [Answer::DriveCheck { check }] => {
+            assert_eq!(check.line(), "Arch Linux, systemd-boot, ext4: Guesthouse can set it up");
+        }
+        other => panic!("{other:?}"),
+    }
+    // A partition Windows has mounted isn't looked at.
+    let mounted = DriveSource { drive: 1, partitions: vec![3] };
+    assert!(
+        refused(&ask_admin(&setup.service, true, Request::DriveCheck { source: mounted }))
+            .contains("mounted")
+    );
+}
+
+#[test]
+fn the_setups_changes_are_listed_then_readied_for_the_next_start() {
+    let setup = setup("drive-setup", Pretend::default());
+    let made = ask_admin(&setup.service, true, from_drive(&setup, "arch", &[1, 2]));
+    assert!(matches!(made.as_slice(), [Answer::Done { reason: None }]), "{made:?}");
+    let ask = |remove| Request::DriveSetupPlan { name: "arch".into(), remove };
+    assert!(refused(&ask_admin(&setup.service, false, ask(false))).contains("administrator"));
+    let plan = match ask_admin(&setup.service, true, ask(false)).as_slice() {
+        [Answer::DriveSetupPlan { plan }] => plan.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(plan.check.support, Support::Supported);
+    assert!(plan.boot_changes[0].contains("loader/entries/guesthouse-setup.conf"), "{:?}", plan.boot_changes);
+    assert!(plan.system_changes.iter().any(|line| line.contains("/etc/mkinitcpio.conf.d/guesthouse.conf")));
+    // With no copy of the setup's list, the removal says what it does in general.
+    match ask_admin(&setup.service, true, ask(true)).as_slice() {
+        [Answer::DriveSetupPlan { plan }] => {
+            assert!(plan.system_changes[0].contains("/var/lib/guesthouse/manifest"))
+        }
+        other => panic!("{other:?}"),
+    }
+    let armed = ask_admin(&setup.service, true, Request::DriveSetup { name: "arch".into(), remove: false });
+    assert!(matches!(armed.as_slice(), [Answer::Done { reason: None }]), "{armed:?}");
+    assert_eq!(
+        *setup.service.work.drive_setups.lock().unwrap(),
+        [(DriveSource { drive: 1, partitions: vec![1, 2] }, false)]
+    );
+}
+
+#[test]
+fn a_machine_with_a_disk_of_its_own_or_one_running_isnt_set_up() {
+    let setup = setup("drive-setup-refused", Pretend::default());
+    ask_admin(&setup.service, true, from_drive(&setup, "arch", &[1, 2]));
+    setup.service.machines.lock().get_mut("arch").unwrap().state = State::Running;
+    let asked = ask_admin(&setup.service, true, Request::DriveSetup { name: "arch".into(), remove: false });
+    assert!(refused(&asked).contains("has to be off"), "{asked:?}");
+    let asked = ask_admin(
+        &setup.service,
+        true,
+        Request::DriveCheck { source: DriveSource { drive: 1, partitions: vec![2] } },
+    );
+    assert!(refused(&asked).contains("running from those partitions"), "{asked:?}");
+    assert!(setup.service.work.drive_setups.lock().unwrap().is_empty());
+}

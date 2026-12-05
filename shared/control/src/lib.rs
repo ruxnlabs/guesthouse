@@ -12,12 +12,14 @@
 //! tested anywhere.
 
 pub mod client;
+pub mod drive_setup;
 pub mod events;
 pub mod protocol;
 pub mod report;
 pub mod screen;
 pub mod updates;
 
+pub use drive_setup::{DriveCheck, DriveSetupPlan, Support};
 pub use events::{Event, State};
 pub use guesthouse_remote_view_core::share::ShareInfo;
 
@@ -47,6 +49,28 @@ pub enum Request {
     /// This PC's own GPT drives and their partitions, for a machine started from some of them.
     /// Answered with `Drives`, to administrators only.
     Drives,
+    /// What the system on `source`'s partitions is and whether Guesthouse can set it up, read from
+    /// its EFI partition and its file systems' first blocks. Answered with `DriveCheck`, to
+    /// administrators only; refused while a machine started from them runs. A service from before
+    /// this answers it with `protocol::NOT_A_REQUEST`.
+    DriveCheck { source: DriveSource },
+    /// What `DriveSetup` would change in the system machine `name` starts from, answered with
+    /// `DriveSetupPlan`. Administrators only.
+    DriveSetupPlan {
+        name: String,
+        #[serde(default)]
+        remove: bool,
+    },
+    /// Readies machine `name`, which starts from a drive and is off, to set up the system on its
+    /// partitions at its next start (or with `remove`, to take Guesthouse's changes back out): a
+    /// one-time boot entry on its EFI partition and a small disk with the setup's files. That start
+    /// runs the setup as root and turns the machine off; the service then takes the entry away.
+    /// Answered with `Done`. Administrators only.
+    DriveSetup {
+        name: String,
+        #[serde(default)]
+        remove: bool,
+    },
     /// Asks a running machine's guest to shut down. Asked again, the machine is stopped at once.
     Stop { name: String },
     /// Stops a running machine at once, as pulling its power would, with no shutdown in the guest.
@@ -479,6 +503,14 @@ pub enum Answer {
     /// This PC's drives, for `Drives`.
     Drives {
         drives: Vec<HostDrive>,
+    },
+    /// What `DriveCheck` found.
+    DriveCheck {
+        check: DriveCheck,
+    },
+    /// What `DriveSetupPlan` would change.
+    DriveSetupPlan {
+        plan: DriveSetupPlan,
     },
     /// Not done, and why, in words for the person.
     Refused {

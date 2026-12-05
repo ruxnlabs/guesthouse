@@ -1,0 +1,17 @@
+# Every change drive-setup.sh makes to the system it sets up, for the person to read before it's
+# made (the app's "Set up for Guesthouse" dialog). A line is the families it's made on (all, or a
+# list such as ubuntu,debian), a tab, and the words. The host's tests check that every path the
+# script writes is named here.
+all	Installs the packages the build needs, from the system's own repositories (arch: base-devel git linux-headers dkms and Mesa's build tools, with pacman as dependencies; fedora: gcc make git kernel-devel dkms elfutils-libelf-devel and Mesa's build tools; ubuntu, debian: build-essential git linux-headers dkms and Mesa's build tools). Nothing else is upgraded.
+all	Fetches dxgkrnl, the guest's half of GPU-PV, from Microsoft's WSL kernel on GitHub at a fixed commit, into /usr/src/dxgkrnl-VERSION, and builds it with DKMS for each installed kernel, so a new kernel gets it too.
+all	Puts ghkms, Guesthouse's display driver, into /usr/src/ghkms-VERSION and builds it with DKMS the same way.
+all	Puts Guesthouse's Mesa into /opt/ghkms-mesa: the host's build for this release, or one built here from Mesa and Guesthouse's patches.
+ubuntu,debian	When Mesa is built here: turns on source packages in /etc/apt/sources.list.d/ubuntu.sources, /etc/apt/sources.list.d/debian.sources or /etc/apt/sources.list, for Mesa's build dependencies (put back as they were by the removal).
+all	Copies the host's GPU libraries and its card's driver files into /usr/lib/wsl, as WSL has them.
+all	Adds /usr/local/lib/guesthouse/guest-mode.sh and /etc/systemd/system/guesthouse-guest-mode.service: at each start, only under Hyper-V, they load dxgkrnl and ghkms, put Guesthouse's Mesa first and point the desktop at ghkms; on the bare machine they take that away again.
+all	Adds the presenter, /usr/lib/guesthouse/guesthouse-presenter, and /etc/systemd/system/guesthouse-drive-presenter.service, which runs only under Hyper-V.
+all	Adds /etc/udev/rules.d/70-guesthouse-ghkms.rules, which names ghkms's display and hides Hyper-V's own from GNOME.
+all	Adds /etc/profile.d/guesthouse-guest.sh, which gives a desktop started from a console the same display settings, only under Hyper-V.
+arch	Adds /etc/mkinitcpio.conf.d/guesthouse.conf, so the initramfs has Hyper-V's bus, disk and network drivers, and rebuilds the initramfs.
+fedora	Adds /etc/dracut.conf.d/guesthouse.conf, so the initramfs has Hyper-V's bus, disk and network drivers, and rebuilds the initramfs.
+all	Keeps a list of every change, with a copy of each file it changes, in /var/lib/guesthouse, and adds /usr/local/lib/guesthouse/drive-remove.sh and /usr/local/lib/guesthouse/drive-manifest.sh, which undo exactly that list.

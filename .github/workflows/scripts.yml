@@ -41,6 +41,8 @@ jobs:
         run: bash tests/android/keys.sh
       - name: The Linux graphics driver's sources
         run: sh tests/linux-pvg/check-driver-sources.sh
+      - name: The drive setup's manifest and its undo, on a made-up system
+        run: sh tests/windows/drive-manifest.sh && bash tests/windows/drive-manifest.sh
       - name: Release notes, on a made-up repo
         run: python3 tests/release-notes/test.py
       - name: Credits, with odd titles

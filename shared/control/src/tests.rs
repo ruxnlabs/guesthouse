@@ -432,3 +432,46 @@ fn a_machine_that_needs_an_owner_is_listed_so_and_assigned_by_name_and_account()
         json!({"ask": "assign", "name": "win", "owner": "S-1-5-21-1-2-3-1001"})
     );
 }
+
+#[test]
+fn a_drive_check_is_asked_for_by_its_partitions_and_answered_in_a_line() {
+    let ask = Request::DriveCheck { source: DriveSource { drive: 1, partitions: vec![1, 2] } };
+    assert_eq!(
+        serde_json::to_value(&ask).unwrap(),
+        json!({"ask": "drive_check", "source": {"drive": 1, "partitions": [1, 2]}})
+    );
+    // An app that leaves out `remove` asks to set up.
+    let setup: Request = serde_json::from_value(json!({"ask": "drive_setup", "name": "arch"})).unwrap();
+    assert_eq!(setup, Request::DriveSetup { name: "arch".into(), remove: false });
+    let check = DriveCheck {
+        system: "Arch Linux".into(),
+        family: "arch".into(),
+        loader: "systemd-boot".into(),
+        file_system: "ext4".into(),
+        support: Support::Supported,
+        reason: String::new(),
+    };
+    assert_eq!(check.line(), "Arch Linux, systemd-boot, ext4: Guesthouse can set it up");
+    let answer = serde_json::to_value(Answer::DriveCheck { check: check.clone() }).unwrap();
+    assert_eq!(answer["check"]["support"], json!("supported"));
+    let luks = DriveCheck {
+        file_system: "LUKS".into(),
+        support: Support::NotSupported,
+        reason: "Its system is encrypted, which Guesthouse can't set up yet.".into(),
+        ..check.clone()
+    };
+    assert_eq!(
+        luks.line(),
+        "Arch Linux, systemd-boot, LUKS: Guesthouse can't set it up. Its system is encrypted, which Guesthouse can't set up yet."
+    );
+    let nothing = DriveCheck {
+        system: String::new(),
+        family: "other".into(),
+        loader: String::new(),
+        file_system: String::new(),
+        support: Support::Unknown,
+        reason: String::new(),
+    };
+    assert_eq!(nothing.line(), "Nothing known: Guesthouse doesn't know whether it can set it up");
+    assert_eq!(nothing.badge(), "Not known");
+}

@@ -1,0 +1,44 @@
+#!/bin/sh
+# Guesthouse, on a system that also starts as a guest from its own drive: at every boot, before the
+# display manager, turns GPU-PV's guest half on when it runs under Hyper-V, and off when it doesn't,
+# so the system on the bare machine is as it was. On: dxgkrnl and ghkms loaded, Guesthouse's Mesa
+# and the host's GPU libraries first in the loader's cache, Dozen as a Vulkan driver, and every
+# compositor pointed at ghkms. Off: each of those files is taken away again. Put in by
+# drive-setup.sh as /usr/local/lib/guesthouse/guest-mode.sh, run by guesthouse-guest-mode.service.
+mesa=/etc/ld.so.conf.d/00-ghkms-mesa.conf
+wsl=/etc/ld.so.conf.d/ld.wsl.conf
+env=/etc/environment.d/90-guesthouse.conf
+vulkan=/etc/vulkan/icd.d/guesthouse-dzn.json
+say() {
+    printf 'guesthouse: guest mode: %s\n' "$*"
+    [ -w /dev/ttyS0 ] && printf 'guesthouse: guest mode: %s\n' "$*" > /dev/ttyS0
+}
+
+if [ "$(systemd-detect-virt --vm)" = microsoft ] && [ -d /opt/ghkms-mesa ]; then
+    # Debian's and Ubuntu's Mesa is in lib/x86_64-linux-gnu, Fedora's lib64, Arch's lib.
+    libdir=$(cd /opt/ghkms-mesa && ls -d lib/x86_64-linux-gnu lib64 lib 2> /dev/null | head -n 1)
+    echo "/opt/ghkms-mesa/$libdir" > "$mesa"
+    echo /usr/lib/wsl/lib > "$wsl"
+    mkdir -p /etc/environment.d /etc/vulkan/icd.d
+    # KWin, wlroots (Sway) and aquamarine (Hyprland) each take the display from their own variable;
+    # mutter skips Hyper-V's own display by the udev tag in 70-guesthouse-ghkms.rules. KWin's
+    # buffer age and direct scanout give trails on ghkms (seen on the owner's Arch).
+    cat > "$env" << 'EOF'
+KWIN_DRM_DEVICES=/dev/dri/ghkms
+WLR_DRM_DEVICES=/dev/dri/ghkms
+AQ_DRM_DEVICES=/dev/dri/ghkms
+NODEVICE_SELECT=1
+KWIN_USE_BUFFER_AGE=0
+KWIN_DRM_NO_DIRECT_SCANOUT=1
+EOF
+    dzn=/opt/ghkms-mesa/share/vulkan/icd.d/dzn_icd.x86_64.json
+    [ -f "$dzn" ] && cp "$dzn" "$vulkan"
+    modprobe dxgkrnl || say "dxgkrnl didn't load"
+    modprobe ghkms || say "ghkms didn't load"
+    udevadm settle -t 10 || true
+    [ -e /dev/dxg ] && say "dxg: present" || say "dxg: missing (no card given?)"
+    [ -e /dev/dri/ghkms ] && say "ghkms: $(readlink -f /dev/dri/ghkms)" || say "ghkms: no device"
+else
+    rm -f "$mesa" "$wsl" "$env" "$vulkan"
+fi
+ldconfig

@@ -32,6 +32,8 @@ struct Pretend {
     /// Who owns which file, where a test says; nobody's else. The profiles this PC keeps.
     owners: Vec<(PathBuf, String)>,
     profiles: Vec<String>,
+    /// Each drive machine readied to be set up (or have the setup taken out).
+    drive_setups: Mutex<Vec<(guesthouse_control::DriveSource, bool)>>,
 }
 
 /// The user who asks, in these tests, but where one says otherwise.
@@ -170,6 +172,25 @@ impl Work for Pretend {
                 windows: true,
             },
         ]
+    }
+
+    fn drive_check(
+        &self,
+        source: &guesthouse_control::DriveSource,
+    ) -> Result<guesthouse_host_windows::drive_setup::check::Found, String> {
+        Ok(drive_setup::owners_arch(source))
+    }
+
+    fn drive_setup(
+        &self,
+        source: &guesthouse_control::DriveSource,
+        _: &Path,
+        remove: bool,
+        _: &GpuChoice,
+        _: &dyn Sink,
+    ) -> Result<(), String> {
+        self.drive_setups.lock().unwrap().push((source.clone(), remove));
+        Ok(())
     }
 
     fn prepare(&self, settings: &PrepareSettings, sink: &dyn Sink) -> Result<(), String> {
@@ -1108,6 +1129,7 @@ fn a_file_that_is_a_link_is_not_followed() {
 
 mod create;
 mod drive;
+mod drive_setup;
 mod hyper_v;
 mod image;
 mod nested;
