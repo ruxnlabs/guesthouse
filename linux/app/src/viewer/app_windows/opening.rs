@@ -18,6 +18,7 @@ use guesthouse_app_core::log::write_log;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Another id than the app's, or a running app would be asked to activate and this process would end.
@@ -69,7 +70,8 @@ struct Inner {
     /// Counts the openings begun, so that what an earlier one still says is not taken for the newest.
     round: Cell<u32>,
     over: Cell<bool>,
-    opened: Rc<Cell<bool>>,
+    /// Set by the opening's thread once the program was asked for, whatever becomes of the window.
+    opened: Arc<AtomicBool>,
     hold: RefCell<Option<gio::ApplicationHoldGuard>>,
 }
 
@@ -101,7 +103,7 @@ impl OpeningWindow {
         application: &adw::Application,
         context: Arc<Context>,
         request: Request,
-        opened: Rc<Cell<bool>>,
+        opened: Arc<AtomicBool>,
     ) -> Self {
         let machine = super::find_machine(&context, &request.machine).ok();
         let program_name = match &machine {
@@ -179,8 +181,8 @@ impl OpeningWindow {
         self.show_lines(&[(opening::title(&inner.program_name), StepState::Now)]);
         let (sender, receiver) = async_channel::unbounded::<Event>();
         let (context, request) = (inner.context.clone(), inner.request.clone());
-        let machine_name = inner.machine_name.clone();
-        std::thread::spawn(move || work(&context, &request, &machine_name, first, &sender));
+        let (machine_name, opened) = (inner.machine_name.clone(), inner.opened.clone());
+        std::thread::spawn(move || work(&context, &request, &machine_name, first, &opened, &sender));
         let this = self.clone();
         glib::spawn_future_local(async move {
             while let Ok(event) = receiver.recv().await {
@@ -212,10 +214,7 @@ impl OpeningWindow {
                     steps.into_iter().map(|step| (step.text, step.state)).collect();
                 self.show_lines(&lines);
             }
-            Event::Shown => {
-                inner.opened.set(true);
-                self.end();
-            }
+            Event::Shown => self.end(),
             Event::Stopped(stopped) => self.stopped(&stopped),
         }
     }
@@ -306,6 +305,7 @@ fn work(
     request: &Request,
     machine_name: &str,
     first: First,
+    opened: &AtomicBool,
     sender: &async_channel::Sender<Event>,
 ) {
     let say = |event: Event| {
@@ -331,8 +331,10 @@ fn work(
         open_staged(context, &opening, &mut start_viewer, &mut out, &mut |stage| say(Event::Stage(stage)))
     });
     match result {
-        Ok(opened) => {
-            opened.wait_shown(context, SHOWN_WAIT);
+        Ok(asked) => {
+            // The step is done here: a window closed during the wait below takes nothing back.
+            opened.store(true, Ordering::Relaxed);
+            asked.wait_shown(context, SHOWN_WAIT);
             say(Event::Shown);
         }
         Err(stopped) => {
@@ -352,12 +354,12 @@ pub fn run(context: Arc<Context>, request: Request) -> glib::ExitCode {
         .build();
     let icons = context.paths.runtime.join("icons");
     application.connect_startup(move |_| use_built_in_icons(&icons));
-    let opened = Rc::new(Cell::new(false));
+    let opened = Arc::new(AtomicBool::new(false));
     let pieces = RefCell::new(Some((context, request, opened.clone())));
     application.connect_activate(move |application| {
         let Some((context, request, opened)) = pieces.borrow_mut().take() else { return };
         OpeningWindow::new(application, context, request, opened).begin(First::Nothing);
     });
     application.run_with_args::<&str>(&[]);
-    if opened.get() { glib::ExitCode::SUCCESS } else { glib::ExitCode::FAILURE }
+    if opened.load(Ordering::Relaxed) { glib::ExitCode::SUCCESS } else { glib::ExitCode::FAILURE }
 }
