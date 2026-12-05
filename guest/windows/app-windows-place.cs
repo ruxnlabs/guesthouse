@@ -131,6 +131,26 @@ public partial class AppWindows
     int SiteX(Cell c) { return Math.Max(0, Math.Min(c.Frame.L + c.InL - vx + c.SiteDX, ovW - c.CellW)); }
     int SiteY(Cell c) { return Math.Max(0, Math.Min(c.Frame.T + c.InT - vy + c.SiteDY, ovH - c.CellH)); }
 
+    // The window of its own program a popup belongs to: the one its owners lead to, else the one it lies over the most.
+    Cell SiteCell(Cell c)
+    {
+        for (IntPtr o = c.Owner; o != IntPtr.Zero; o = GetWindow(o, GW_OWNER))
+        {
+            Cell oc;
+            if (cells.TryGetValue(o, out oc) && SiteWindow(c, oc)) return oc;
+        }
+        Cell under = null;
+        long best = 0;
+        foreach (Cell b in cells.Values)
+        {
+            if (!SiteWindow(c, b)) continue;
+            long ix = Math.Min(c.Frame.R, b.Frame.R) - Math.Max(c.Frame.L, b.Frame.L);
+            long iy = Math.Min(c.Frame.B, b.Frame.B) - Math.Max(c.Frame.T, b.Frame.T);
+            if (ix > 0 && iy > 0 && ix * iy > best) { best = ix * iy; under = b; }
+        }
+        return under;
+    }
+
     // A popup with no free spot is shown on site, against the window of its own program it belongs to: the one its owners lead
     // to, else the one it lies over the most. Its picture then sits at the same point of that window's cell as in the window the
     // app drew it over, so the window's host window shows it where the popup's host surface is anyway. A window that covers the
@@ -139,21 +159,7 @@ public partial class AppWindows
     {
         int w = c.CellW, h = c.CellH;
         if (w <= 0 || h <= 0 || w > ovW || h > ovH) return false;
-        Cell under = null;
-        for (IntPtr o = c.Owner; o != IntPtr.Zero && under == null; o = GetWindow(o, GW_OWNER))
-        {
-            Cell oc;
-            if (cells.TryGetValue(o, out oc) && SiteWindow(c, oc)) under = oc;
-        }
-        long best = 0;
-        if (under == null)
-            foreach (Cell b in cells.Values)
-            {
-                if (!SiteWindow(c, b)) continue;
-                long ix = Math.Min(c.Frame.R, b.Frame.R) - Math.Max(c.Frame.L, b.Frame.L);
-                long iy = Math.Min(c.Frame.B, b.Frame.B) - Math.Max(c.Frame.T, b.Frame.T);
-                if (ix > 0 && iy > 0 && ix * iy > best) { best = ix * iy; under = b; }
-            }
+        Cell under = SiteCell(c);
         if (under == null) return false;
         c.SiteDX = vx + under.X - under.Frame.L; c.SiteDY = vy + under.Y - under.Frame.T; c.SiteUnder = under.Src;
         c.X = SiteX(c); c.Y = SiteY(c);
@@ -166,7 +172,8 @@ public partial class AppWindows
     // its own. DWM then draws it over the window as on a real desktop: what it lets through (a WinUI menu's acrylic, its round
     // corners, its shadow) has the window behind it and not the overlay's dark (measured: such a menu was grey with dark wedges
     // at its corners), and when it opens or closes its cell shows the window, never an empty spot. Its margins have to be known
-    // first, as they say where the popup itself lies; until then it has a spot of its own, where they are measured.
+    // first, as they say where the popup itself lies; until then it has a spot of its own, where they are measured, and a
+    // second picture over its window (Preview).
     bool PlaceInside(Cell c)
     {
         int x = c.X, y = c.Y; bool placed = c.Placed, overflow = c.Overflow;
@@ -261,7 +268,51 @@ public partial class AppWindows
             p.fVisible = c.Placed && !c.Hidden;
             p.fSourceClientAreaOnly = false;
             if (DwmUpdateThumbnailProperties(c.Thumb, ref p) == 0) { c.ThumbDirty = false; c.ThumbApplied = true; }
+            Preview(c);
         }
+    }
+
+    // A new popup's margins are measured in a spot of its own, on the overlay's dark, and until they are known the host is not
+    // told of it. That takes as long as the popup takes to open (0.45 s for a menu of Notepad, measured), and all that time
+    // its window's picture showed nothing of it, or a grey form of it that was not ours. So a second picture of the popup, whole,
+    // lies over its window's picture meanwhile: where the popup really is, and as far as that picture reaches.
+    void Preview(Cell c)
+    {
+        Cell u = null;
+        bool want = c.Popup && c.Active && c.Placed && !c.OnSite && !c.InDone && (u = SiteCell(c)) != null;
+        RECT d = new RECT(), s = new RECT();
+        if (want)
+        {
+            int bx = Math.Max(0, c.Frame.L - c.Win.L), by = Math.Max(0, c.Frame.T - c.Win.T);
+            int l = u.X + c.Frame.L - u.Frame.L, t = u.Y + c.Frame.T - u.Frame.T;
+            d.L = Math.Max(l, u.X); d.T = Math.Max(t, u.Y);
+            d.R = Math.Min(l + c.SrcW - bx, u.X + u.CellW); d.B = Math.Min(t + c.SrcH - by, u.Y + u.CellH);
+            s.L = bx + d.L - l; s.T = by + d.T - t; s.R = s.L + d.R - d.L; s.B = s.T + d.B - d.T;
+            want = d.R > d.L && d.B > d.T;
+        }
+        if (!want) { DropPreview(c); return; }
+        if (c.Pre == IntPtr.Zero && DwmRegisterThumbnail(Handle, c.Src, out c.Pre) != 0) { c.Pre = IntPtr.Zero; return; }
+        DWM_THUMBNAIL_PROPERTIES p = new DWM_THUMBNAIL_PROPERTIES();
+        p.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY;
+        p.rcDestination = d; p.rcSource = s; p.opacity = 255; p.fVisible = true; p.fSourceClientAreaOnly = false;
+        DwmUpdateThumbnailProperties(c.Pre, ref p);
+    }
+
+    void DropPreview(Cell c)
+    {
+        if (c.Pre != IntPtr.Zero) { DwmUnregisterThumbnail(c.Pre); c.Pre = IntPtr.Zero; }
+    }
+
+    // A popup that hid has no picture from that moment. Until the next pass took its picture away, DWM drew in its place what it
+    // draws for a window with nothing to show: a grey box with the program's icon (measured, for a frame or two).
+    void HidePictures(Cell c)
+    {
+        DropPreview(c);
+        if (c.Thumb == IntPtr.Zero) return;
+        DWM_THUMBNAIL_PROPERTIES p = new DWM_THUMBNAIL_PROPERTIES();
+        p.dwFlags = DWM_TNP_VISIBLE; p.fVisible = false;
+        DwmUpdateThumbnailProperties(c.Thumb, ref p);
+        c.ThumbDirty = true;                    // one that shows again before the pass has its picture again
     }
 
     // ================================================================ Popup margins
