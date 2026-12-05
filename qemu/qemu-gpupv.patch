@@ -12890,3 +12890,159 @@ index e99cd35..9b791c0 100644
 -- 
 2.56.1
 
+
+From ce17245dcf55e6bf8c844d97e2452013dab5a59b Mon Sep 17 00:00:00 2001
+From: s3k000 <144541403+s3k000@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:10:35 +0100
+Subject: [PATCH] hw/misc/nvfwd: answer POLL_ARM for an unwatched file, and
+ drop a closed file's events
+
+POLL_ARM on a file that epoll doesn't watch (opened non-blocking, or one
+epoll couldn't take) answered -EOPNOTSUPP without asking the host's file,
+so a guest that kept asking with POLL_ARM never saw it ready. Now it is
+answered as POLL when something is ready, and -EOPNOTSUPP only when
+nothing is.
+
+A file's id could go to the next open between the close's unlock and its
+EPOLL_CTL_DEL, and an event epoll had found for the old file, EPOLLHUP or
+EPOLLERR say, could land in the new file's wake_ready. Now the file leaves
+epoll under the lock, before its id is free, and each open under an id
+gets a generation in the epoll event's data: the watch thread drops, under
+the same lock, an event whose generation isn't the id's now or whose file
+is no longer watched.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hw/misc/nvfwd/fds.c   |  9 +++++++--
+ hw/misc/nvfwd/nvfwd.h |  1 +
+ hw/misc/nvfwd/wake.c  | 31 +++++++++++++++++++++++++------
+ 3 files changed, 33 insertions(+), 8 deletions(-)
+
+diff --git a/hw/misc/nvfwd/fds.c b/hw/misc/nvfwd/fds.c
+index 5285f42..d8bb396 100644
+--- a/hw/misc/nvfwd/fds.c
++++ b/hw/misc/nvfwd/fds.c
+@@ -36,10 +36,13 @@ void fd_release(NvfwdState *s, uint32_t id)
+     if (!--s->fd_holds[id]) {
+         closing = s->fd_closing[id];
+         s->fd_closing[id] = -1;
++        /* Out of epoll before the id is free for the next open. */
++        if (closing >= 0) {
++            wake_forget(s, closing);
++        }
+     }
+     qemu_mutex_unlock(&s->lock);
+     if (closing >= 0) {
+-        wake_forget(s, closing);
+         close(closing);
+     }
+ }
+@@ -55,10 +58,12 @@ void fd_close(NvfwdState *s, uint32_t id)
+     if (s->fd_holds[id]) {
+         s->fd_closing[id] = fd;
+         fd = -1;
++    } else if (fd >= 0) {
++        /* Out of epoll before the id is free for the next open. */
++        wake_forget(s, fd);
+     }
+     qemu_mutex_unlock(&s->lock);
+     if (fd >= 0) {
+-        wake_forget(s, fd);
+         close(fd);
+     }
+ }
+diff --git a/hw/misc/nvfwd/nvfwd.h b/hw/misc/nvfwd/nvfwd.h
+index 120b68e..31a9db5 100644
+--- a/hw/misc/nvfwd/nvfwd.h
++++ b/hw/misc/nvfwd/nvfwd.h
+@@ -106,6 +106,7 @@ struct NvfwdState {
+     bool wake_watched[MAX_FDS]; /* in wake_epoll since its open */
+     bool wake_armed[MAX_FDS];   /* a guest waits on it, so its next readiness sends the MSI */
+     uint32_t wake_ready[MAX_FDS]; /* what epoll found ready and no POLL has handed the guest yet */
++    uint32_t wake_gen[MAX_FDS];   /* counts the opens under an id, so a closed file's events are dropped */
+ };
+ 
+ enum { K_IOCTL = 1, K_CTRL = 2, K_CLASS = 3, K_UVM = 4, K_MEMCLASS = 5, K_EMUCTRL = 6, K_LIMIT = 7, K_CLIENT = 8,
+diff --git a/hw/misc/nvfwd/wake.c b/hw/misc/nvfwd/wake.c
+index 9b791c0..76683d8 100644
+--- a/hw/misc/nvfwd/wake.c
++++ b/hw/misc/nvfwd/wake.c
+@@ -42,9 +42,19 @@ static void *wake_watch(void *opaque)
+             fflush(s->log);
+             return NULL;
+         }
++        /*
++         * Under the lock that opens and closes take: an event that epoll found for a file before its
++         * close, or for a file that had its id before, is dropped rather than told to the file that
++         * has the id now.
++         */
++        qemu_mutex_lock(&s->lock);
+         for (i = 0; i < n; i++) {
+-            uint32_t id = ready[i].data.u32;
++            uint32_t id = (uint32_t)ready[i].data.u64;
++            uint32_t gen = ready[i].data.u64 >> 32;
+ 
++            if (id >= MAX_FDS || !s->wake_watched[id] || s->wake_gen[id] != gen) {
++                continue;
++            }
+             /*
+              * Kept for the guest's next POLL, as the driver's poll can clear what it reports: asking
+              * the host's file again could find nothing. Before the arm is taken, see do_poll_arm().
+@@ -55,6 +65,7 @@ static void *wake_watch(void *opaque)
+                 tell = true;
+             }
+         }
++        qemu_mutex_unlock(&s->lock);
+         /*
+          * The bits go before the interrupt, and qatomic_or is a full barrier: a guest that has just
+          * cleared a word gets another interrupt for anything set after that.
+@@ -120,7 +131,7 @@ void wake_init(NvfwdState *s)
+  */
+ void wake_open(NvfwdState *s, uint32_t id, int fd, bool nonblocking)
+ {
+-    struct epoll_event watch = { .events = EPOLLIN | EPOLLPRI | EPOLLOUT | EPOLLET, .data.u32 = id };
++    struct epoll_event watch = { .events = EPOLLIN | EPOLLPRI | EPOLLOUT | EPOLLET };
+ 
+     /* msi_enabled() reads config space without the BQL. The guest turns the MSI on once, at probe. */
+     if (!s->wake_on || nonblocking || !msi_enabled(&s->pdev)) {
+@@ -129,6 +140,7 @@ void wake_open(NvfwdState *s, uint32_t id, int fd, bool nonblocking)
+     /* What a file closed under this id left, or a wake it never took. */
+     qatomic_set(&s->wake_armed[id], false);
+     qatomic_set(&s->wake_ready[id], 0);
++    watch.data.u64 = id | (uint64_t)++s->wake_gen[id] << 32;
+     qatomic_set(&s->wake_watched[id], !epoll_ctl(s->wake_epoll, EPOLL_CTL_ADD, fd, &watch));
+ }
+ 
+@@ -166,9 +178,15 @@ void do_poll_arm(NvfwdState *s, struct nvfwd_req *r)
+         r->ret = -EBADF;
+         return;
+     }
+-    /* Not one epoll watches, so the guest asks on its timer, as it would without the wake. */
++    /*
++     * Not one epoll watches (opened non-blocking, or epoll couldn't take it): answered as POLL when
++     * something is ready, and otherwise the guest is told to ask on its timer, as it would without the
++     * wake.
++     */
+     if (!qatomic_read(&s->wake_watched[r->fdid])) {
+-        r->ret = -EOPNOTSUPP;
++        uint32_t ready = ready_now(s, r->fdid, fd, r->a0);
++
++        r->ret = ready ? (int32_t)ready : -EOPNOTSUPP;
+         return;
+     }
+     qatomic_xchg(&s->wake_armed[r->fdid], true);
+@@ -176,8 +194,9 @@ void do_poll_arm(NvfwdState *s, struct nvfwd_req *r)
+ }
+ 
+ /*
+- * Before a file is closed. epoll forgets a file only once nothing holds it, and the host's driver can
+- * hold one past its close, so it is taken out here, before its id goes to another file.
++ * Before a file is closed, with s->lock held. epoll forgets a file only once nothing holds it, and the
++ * host's driver can hold one past its close, so it is taken out here, before its id can go to another
++ * file. An event epoll had already found for it is dropped by its generation, see wake_watch().
+  */
+ void wake_forget(NvfwdState *s, int fd)
+ {
+-- 
+2.56.1
+
