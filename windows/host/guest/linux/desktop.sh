@@ -173,6 +173,11 @@ for other in plasmalogin.service sddm.service; do
     in_target systemctl disable "$other" 2> /dev/null || true
 done
 in_target systemctl enable --force gdm.service
+# Debian's gdm.service has no [Install] (its package links the alias from its own script, which
+# doesn't run here), so enabling it links nothing (seen): the alias is made here.
+if [ ! -L "$target/etc/systemd/system/display-manager.service" ]; then
+    ln -sf /usr/lib/systemd/system/gdm.service "$target/etc/systemd/system/display-manager.service"
+fi
 # The display manager starts once gpu.sh has loaded dxgkrnl and ghkms (built at the first start).
 mkdir -p "$target/etc/systemd/system/gdm.service.d"
 cat > "$target/etc/systemd/system/gdm.service.d/guesthouse.conf" << 'EOF'
