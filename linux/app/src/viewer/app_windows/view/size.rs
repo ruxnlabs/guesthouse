@@ -7,10 +7,24 @@ use gtk::gdk;
 use gtk::prelude::*;
 use guesthouse_app_core::app_windows::{Request, pixel_length};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// How much shorter than its cell a popup is before it counts as cut: less is rounding.
 const POPUP_CUT: i32 = 2;
+/// How long after its cell last had a size a window given that size was given what the view asked for:
+/// the compositor's answer to an ask can come when the cell has moved on. Later than this the size is
+/// one the compositor chose, though the cell once had it (measured on KWin: a script put a window back
+/// at the size it had opened with, and the view made it its cell's size again at once).
+const OWN_SIZE_ECHO: Duration = Duration::from_secs(2);
+
+/// Whether a size the window was given is what the view asked for: its cell's size now, or one its
+/// cell had until a moment ago.
+fn asked_for(size: (i32, i32), wanted: (i32, i32), lately: &[((i32, i32), Instant)], now: Instant) -> bool {
+    size == wanted
+        || lately
+            .iter()
+            .any(|(had, until)| *had == size && now.saturating_duration_since(*until) < OWN_SIZE_ECHO)
+}
 
 impl View {
     /// A popup the compositor made shorter than its cell fitted on the monitor neither below its
@@ -88,10 +102,14 @@ impl View {
         }
         {
             let mut lately = self.wanted_lately.borrow_mut();
-            if lately.last() != Some(&wanted) {
-                lately.push(wanted);
-                let extra = lately.len().saturating_sub(4);
-                lately.drain(..extra);
+            let now = Instant::now();
+            match lately.last_mut() {
+                Some((size, until)) if *size == wanted => *until = now,
+                _ => {
+                    lately.push((wanted, now));
+                    let extra = lately.len().saturating_sub(4);
+                    lately.drain(..extra);
+                }
             }
         }
         if !free && allocated != wanted && self.host_size.get().is_none() {
@@ -162,8 +180,12 @@ impl View {
         let weak = Rc::downgrade(self);
         self.frame.connect_size(move |width, height| {
             let Some(view) = weak.upgrade() else { return };
-            let ours = (width, height) == view.frame.wanted_size()
-                || view.wanted_lately.borrow().contains(&(width, height));
+            let ours = asked_for(
+                (width, height),
+                view.frame.wanted_size(),
+                &view.wanted_lately.borrow(),
+                Instant::now(),
+            );
             if !ours {
                 view.host_size.set(Some(((width, height), Instant::now())));
             }
@@ -204,5 +226,24 @@ impl View {
             | gdk::ToplevelState::LEFT_TILED
             | gdk::ToplevelState::RIGHT_TILED;
         !toplevel.state().intersects(held)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_size_the_cell_had_a_while_ago_is_the_compositors_choice() {
+        let opened = Instant::now();
+        let now = opened + Duration::from_secs(8);
+        let lately =
+            [((1086, 563), opened), ((1536, 864), now - Duration::from_millis(300)), ((700, 450), now)];
+        // The cell's size now, and one it had a moment ago, whose answer comes late.
+        assert!(asked_for((700, 450), (700, 450), &lately, now));
+        assert!(asked_for((1536, 864), (700, 450), &lately, now));
+        // A script puts the window back at the size it opened with, eight seconds after.
+        assert!(!asked_for((1086, 563), (700, 450), &lately, now));
+        assert!(!asked_for((800, 600), (700, 450), &lately, now));
     }
 }

@@ -131,10 +131,11 @@ pub struct View {
     /// The guest size last asked for, the cell's size then, and when: a size the guest would not
     /// take is not asked for again while the cell stays, and the window waits for the answer.
     asked: Slot<Option<Asked>>,
-    /// The sizes the cell lately had at the ratio of the moment, newest last. A window given one of
-    /// them was given what it asked for when it asked (its size when it opened, before the compositor
-    /// said its scale), not a size the compositor chose.
-    wanted_lately: RefCell<Vec<(i32, i32)>>,
+    /// The sizes the cell lately had at the ratio of the moment, newest last, each with when the cell
+    /// last had it. A window given one of them a moment after was given what it asked for when it
+    /// asked (its size when it opened, before the compositor said its scale), not a size the
+    /// compositor chose (`size::asked_for`).
+    wanted_lately: RefCell<Vec<((i32, i32), Instant)>>,
     /// Whether the window was free to be sized at the last look, and its size then: a window that is
     /// no longer maximized, full screen or tiled goes back to it, and the guest's with it.
     free_size: Slot<Option<(i32, i32)>>,
