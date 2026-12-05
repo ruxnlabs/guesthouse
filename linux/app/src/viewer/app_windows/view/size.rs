@@ -9,7 +9,33 @@ use guesthouse_app_core::app_windows::{Request, pixel_length};
 use std::rc::Rc;
 use std::time::Instant;
 
+/// How much shorter than its cell a popup is before it counts as cut: less is rounding.
+const POPUP_CUT: i32 = 2;
+
 impl View {
+    /// A popup the compositor made shorter than its cell fitted on the monitor neither below its
+    /// place nor above it, where a popover may go instead, and what did not fit was cut off its lower
+    /// end (measured on KWin: a menu 438 high, 289 down a monitor of 720, lost 7; from the middle of
+    /// such a monitor it loses its last entries). It is put that much higher instead, whole. Once:
+    /// a popup taller than the monitor stays cut.
+    fn lift_cut_popup(&self) {
+        let Host::Popup(popover) = &self.host else { return };
+        let (Some((_, height)), (_, wanted)) = (self.frame.allocated(), self.frame.wanted_size()) else {
+            return;
+        };
+        let cut = wanted - height;
+        if cut < POPUP_CUT || self.lift.get() != 0 || !popover.is_visible() {
+            return;
+        }
+        let Some(parent) = self.parent.borrow().upgrade() else { return };
+        self.lift.set(cut);
+        self.place_popup(&parent);
+        // Put up again, as a popup that is up is not always moved by a new place (`show_popup_when_ready`).
+        self.framed.end();
+        popover.popdown();
+        popover.popup();
+    }
+
     /// The window's size against its cell's. A size the compositor chose (a tiling layout, a maximize,
     /// the user's drag of an edge) is asked of the guest once it has stayed; the picture meanwhile is
     /// cut or in the middle, never stretched. A cell that changed size (the guest's own resize, or its
@@ -18,6 +44,7 @@ impl View {
     pub fn keep_size(&self, hub: &Hub) {
         let Host::Window(window) = &self.host else {
             self.show_popup_when_ready();
+            self.lift_cut_popup();
             return;
         };
         let Some(allocated) = self.frame.allocated() else { return };

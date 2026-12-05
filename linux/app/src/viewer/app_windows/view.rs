@@ -148,6 +148,9 @@ pub struct View {
     popup_waiting: Slot<bool>,
     /// The parent's size when the popup was placed: a parent that changes size moves its picture.
     placed_against: Slot<Option<(i32, i32)>>,
+    /// How far above its place a popup is shown, so that the monitor's lower edge cuts nothing off it
+    /// (`lift_cut_popup`).
+    lift: Slot<i32>,
     /// The host window has painted once, so its first buffer has gone to the compositor.
     painted: Rc<Slot<bool>>,
     /// What waits for that (`when_painted`).
@@ -218,6 +221,7 @@ impl View {
             parent: RefCell::new(Weak::new()),
             popup_waiting: Slot::new(false),
             placed_against: Slot::new(None),
+            lift: Slot::new(0),
             painted: Rc::default(),
             on_painted: Rc::default(),
         });
@@ -541,6 +545,14 @@ impl View {
 
     /// The helper changed something of the cell. `now` is how it stands.
     pub fn update(self: &Rc<Self>, hub: &Rc<Hub>, now: &Cell, what: Fields, parent: Option<&Rc<View>>) {
+        // A popup of another size or at another place is judged anew for what the compositor cut.
+        let moved = {
+            let had = self.cell.borrow();
+            (had.cell.w, had.cell.h, had.rel) != (now.cell.w, now.cell.h, now.rel)
+        };
+        if moved {
+            self.lift.set(0);
+        }
         *self.cell.borrow_mut() = now.clone();
         if what.cell {
             self.recrop(hub.screen_size());
@@ -593,7 +605,7 @@ impl View {
         // The parent's picture may sit in the middle of a window larger than its cell.
         let (shift_x, shift_y) = parent.frame.picture_shift();
         place.x += shift_x;
-        place.y += shift_y;
+        place.y += shift_y - self.lift.get();
         // The popup's top left corner is at `place`: its top edge is the bottom of an empty rectangle
         // there, as wide as the popup, so the centres agree. GTK keeps that rectangle inside the parent
         // widget (measured on sway and mutter: a menu reaching past its window's right edge landed half
