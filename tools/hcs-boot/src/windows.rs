@@ -53,9 +53,8 @@ fn run_drive_boot(options: &Options) -> Result<(), String> {
         memory_mb: options.memory_mb,
         processors: options.processors,
         for_minutes: options.for_minutes,
-        // From the command line the guest is seen on COM1 only, with no network.
-        console_access: Vec::new(),
-        network: false,
+        console_access: options.console.clone(),
+        network: options.network,
         bridge: None,
     };
     drive_boot::boot(&settings, Arc::new(Printed), ctrl_c_stop()?)

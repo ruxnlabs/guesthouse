@@ -119,6 +119,7 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
     running.start().map_err(|error| error.to_string())?;
     sink.note(format!("{} started from {}.", machine.name, disk.path));
     if !machine.console_access.is_empty() {
+        sink.note(format!("Its console is {}.", machine.console_pipe()));
         sink.console(&machine.console_pipe());
     }
     sink.state(State::Running);

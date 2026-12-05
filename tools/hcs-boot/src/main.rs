@@ -35,7 +35,9 @@ usage: guesthouse-hcs-boot COMMAND [OPTIONS]
                            (Windows' numbers, as Get-Partition shows them), which Windows mustn't
                            have mounted, with no card and no network, as a disk made around them;
                            the drive's other partitions stay the host's. Prints COM1. Its firmware
-                           settings are kept in DIR. Needs an elevated prompt.
+                           settings are kept in DIR. Needs an elevated prompt. --console SID
+                           (again for more) lets that account open its console, whose pipe it
+                           prints; --no-network leaves its network card out.
 
 options:
   --name NAME              The machine's name in HCS (guesthouse-windows).
@@ -80,6 +82,8 @@ pub struct Options {
     pub drive: Option<u32>,
     pub partitions: Vec<u32>,
     pub state_folder: Option<PathBuf>,
+    /// Accounts, by SID, that may open a drive-boot machine's console.
+    pub console: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +118,7 @@ impl Default for Options {
             drive: None,
             partitions: Vec::new(),
             state_folder: None,
+            console: Vec::new(),
         }
     }
 }
@@ -208,6 +213,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options, String>
                     value()?.split(',').map(|part| number(&flag, part)).collect::<Result<_, _>>()?
             }
             "--state-folder" => options.state_folder = Some(PathBuf::from(value()?)),
+            "--console" => options.console.push(value()?),
             _ => return Err(format!("{flag} is not an option")),
         }
     }
