@@ -62,6 +62,10 @@ impl ViewerProcess for Started {
             Err(error) => Some(error.to_string()),
         }
     }
+
+    fn end(&mut self) {
+        let _ = guesthouse_app_core::app_windows::modes::terminate(self.0.id());
+    }
 }
 
 /// Starts this program again as the machine's viewer, in a process group of its own and with no
