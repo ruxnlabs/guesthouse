@@ -42,6 +42,61 @@ const LARGEST: Size = (7680, 4320);
 
 pub type Size = (u32, u32);
 
+/// The widths the guest's screen takes for app windows are whole multiples of this. The display
+/// driver takes its monitor away for a size it does not list, for more than a second each time a
+/// program opened or closed (measured); a size it lists is a third of that and no monitor goes. So
+/// the sizes app windows ask for are few, and all of one height are listed with the first.
+pub const SCREEN_STEP: u32 = 320;
+
+/// The width app windows ask for when their windows need this one. Up to the monitor's own (`floor`)
+/// it is the width needed, so that one window has the screen it would have on that monitor; past it,
+/// the next step up, at most `most`.
+pub fn stepped_width(width: u32, floor: u32, most: u32) -> u32 {
+    match width <= floor {
+        true => width,
+        false => (width.div_ceil(SCREEN_STEP) * SCREEN_STEP).min(most.max(floor)),
+    }
+}
+
+/// Every stepped size of this height.
+fn steps_of(height: u32) -> impl Iterator<Item = Size> {
+    (SMALLEST.0.div_ceil(SCREEN_STEP)..=LARGEST.0 / SCREEN_STEP).map(move |step| (step * SCREEN_STEP, height))
+}
+
+/// How many modes the guest's script adds to the list it is given: the size asked for and the one before.
+const SCRIPTS_OWN_MODES: usize = 2;
+/// The heights whose steps are listed, and the sizes that are no step. A height changes when a window
+/// taller than the monitor comes and goes, and the monitor's own size is no step: both are few, and
+/// with these the driver's list has room for all.
+const LADDER_HEIGHTS: usize = 2;
+const LADDER_OWN: usize = 6;
+
+/// The sizes app windows asked for of late, which the driver is to list besides its own, so that it
+/// has the size the screen is at when a new list is sent and the ones the screen goes back to.
+#[derive(Debug, Default)]
+struct Ladder {
+    heights: Vec<u32>,
+    own: Vec<Size>,
+}
+
+impl Ladder {
+    fn note(&mut self, (width, height): Size) {
+        self.heights.retain(|known| *known != height);
+        self.heights.insert(0, height);
+        self.heights.truncate(LADDER_HEIGHTS);
+        if width % SCREEN_STEP != 0 {
+            self.own.retain(|known| *known != (width, height));
+            self.own.insert(0, (width, height));
+            self.own.truncate(LADDER_OWN);
+        }
+    }
+
+    /// The newest first, as the list may end before the last of them.
+    fn sizes(&self) -> impl Iterator<Item = Size> + '_ {
+        self.own.iter().copied().chain(self.heights.iter().flat_map(|height| steps_of(*height)))
+    }
+}
+
 /// The size the guest is asked for: within what Windows takes, and even both ways, as video
 /// formats that halve the colour planes need.
 fn fit((width, height): Size) -> Size {
@@ -91,7 +146,15 @@ impl Watch {
 
 /// A guest that restarted has lost its helper, so one that doesn't answer is started again. A size
 /// a fullscreen app held back is asked for again until the app lets go, or a newer size comes.
-fn run(context: &Context, machine: &Machine, slot: Option<Slot>, modes: &DriverModes, wake: &Receiver<Size>) {
+fn run(
+    context: &Context,
+    machine: &Machine,
+    slot: Option<Slot>,
+    modes: &DriverModes,
+    stepped: bool,
+    wake: &Receiver<Size>,
+) {
+    let mut ladder = Ladder::default();
     let mut started = false;
     let mut wanted: Option<Size> = None;
     // What the log last said, so a size that waits, or a helper that stays away, is one line.
@@ -103,8 +166,13 @@ fn run(context: &Context, machine: &Machine, slot: Option<Slot>, modes: &DriverM
             started = start_guest_window_size(context, machine, slot).unwrap_or(false);
         }
         let mode = (width, height, machine.refresh_hz);
+        ladder.note((width, height));
+        let listed = match stepped {
+            true => &modes.with_sizes(ladder.sizes(), machine.refresh_hz, SCRIPTS_OWN_MODES),
+            false => modes,
+        };
         let outcome = match started {
-            true => size_guest_screen(context, machine, mode, modes, slot).unwrap_or(Sized::NoHelper),
+            true => size_guest_screen(context, machine, mode, listed, slot).unwrap_or(Sized::NoHelper),
             false => Sized::NoHelper,
         };
         wanted = None;
@@ -174,7 +242,7 @@ impl GuestSizer {
     pub fn start(context: Arc<Context>, machine: Machine, slot: Option<Slot>) -> Option<Self> {
         let modes = machine_modes(&context, &machine)?;
         let (sizes, wake) = channel();
-        thread::spawn(move || run(&context, &machine, slot, &modes, &wake));
+        thread::spawn(move || run(&context, &machine, slot, &modes, true, &wake));
         Some(Self { sizes })
     }
 
@@ -199,7 +267,7 @@ impl WindowSize {
     pub fn new(screen: Screen, context: Arc<Context>, machine: Machine, slot: Option<Slot>) -> Option<Self> {
         let modes = machine_modes(&context, &machine)?;
         let (sizes, wake) = channel();
-        thread::spawn(move || run(&context, &machine, slot, &modes, &wake));
+        thread::spawn(move || run(&context, &machine, slot, &modes, false, &wake));
         let for_guest = sizes.clone();
         let mut watch = Watch::default();
         // Held until the app has looked at the machine's tasks, as a start may be setting the screen.
@@ -241,6 +309,41 @@ mod tests {
         assert_eq!(fit((1283, 733)), (1282, 732));
         assert_eq!(fit((300, 200)), SMALLEST);
         assert_eq!(fit((9000, 5001)), (7680, 4320));
+    }
+
+    #[test]
+    fn a_screen_for_app_windows_is_the_monitors_or_a_step_past_it() {
+        assert_eq!(stepped_width(1920, 1920, 7680), 1920, "the monitor's own");
+        assert_eq!(stepped_width(3440, 3440, 7680), 3440, "also when that is no step");
+        assert_eq!(stepped_width(1936, 1920, 7680), 2240);
+        assert_eq!(stepped_width(2240, 1920, 7680), 2240);
+        assert_eq!(stepped_width(2242, 1920, 7680), 2560);
+        assert_eq!(stepped_width(7600, 1920, 7680), 7680);
+        assert_eq!(stepped_width(7000, 3440, 6880), 6880, "never past the largest");
+    }
+
+    #[test]
+    fn the_driver_is_to_list_the_steps_and_the_sizes_asked_for() {
+        let mut ladder = Ladder::default();
+        ladder.note((3440, 1440));
+        let sizes: Vec<Size> = ladder.sizes().collect();
+        assert_eq!(sizes[0], (3440, 1440), "the monitor's own, which is no step");
+        assert!(
+            sizes.contains(&(960, 1440)) && sizes.contains(&(3520, 1440)) && sizes.contains(&(7680, 1440))
+        );
+        assert_eq!(sizes.len(), 1 + 22);
+        ladder.note((3520, 1440));
+        assert_eq!(ladder.sizes().count(), 1 + 22, "a step is in the list already");
+        ladder.note((3840, 1500));
+        ladder.note((3840, 1560));
+        let sizes: Vec<Size> = ladder.sizes().collect();
+        assert_eq!(sizes[1], (960, 1560), "the newest height first");
+        assert!(!sizes.iter().any(|size| size.1 == 1440 && size.0 != 3440), "two heights at the most");
+        let shipped = DriverModes::read(
+            "<resolution><width>1920</width><height>1080</height></resolution><g_refresh_rate>60</g_refresh_rate>",
+        );
+        let listed = shipped.with_sizes(ladder.sizes(), 60, SCRIPTS_OWN_MODES);
+        assert_eq!(listed.len(), 1 + 1 + 44, "all of them fit beside a driver's own");
     }
 
     #[test]

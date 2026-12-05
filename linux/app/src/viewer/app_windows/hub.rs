@@ -12,7 +12,7 @@ use super::super_tap::SuperTap;
 use super::view::{View, add_style};
 use crate::viewer::screen::Screen;
 use crate::viewer::slot_hold::HeldFrame;
-use crate::viewer::window_size::GuestSizer;
+use crate::viewer::window_size::{GuestSizer, stepped_width};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use guesthouse_app_core::app_windows::{
@@ -241,6 +241,10 @@ impl Hub {
             let Some(model) = link.as_ref().map(|link| link.client.model()) else { return };
             (model.need(), model.screen())
         };
+        // In steps past the monitor's own width: a size the driver lists already costs a third of a new one.
+        let step =
+            |width: i32| stepped_width(width.max(0) as u32, floor.w.max(0) as u32, ceiling.w.max(0) as u32);
+        let need = need.map(|need| Size { w: step(need.w) as i32, ..need });
         let Some(size) = self.size_follow.borrow_mut().look(need, screen, Instant::now()) else { return };
         self.note(&format!("the guest's windows need a screen of {}x{}", size.w, size.h));
         self.sizer.ask(&self.context, size);
