@@ -48,7 +48,9 @@
 #    desktop on, named DISTRO-RELEASE (ubuntu-26.04, fedora-45), each with ghkms-mesa.tar.gz
 #    (Guesthouse's Mesa, built on that release) and guesthouse-presenter. Without it New machine
 #    says a desktop can't be had on that release yet. guest/linux/desktop-files/build.sh makes
-#    them in a plain guest of that release.
+#    them in a plain guest of that release. guest\linux-desktop\source is added too, for every other
+#    release (Debian, Arch): the presenter (it needs glibc 2.34 at most), build.sh and the Mesa
+#    patches, with which the guest builds Guesthouse's Mesa as it installs.
 # -DisplayDriver FOLDER is a build of guest\drivers\windows-display, its GuesthouseDisplay.dll and
 #    GuesthouseDisplay.inf, which aren't in git (that folder's BUILDING.md says how they're built).
 #    -BuildDisplayDriver builds them here instead, with a Visual Studio that has the WDK. With
@@ -381,13 +383,21 @@ try {
         Copy-Item (Join-Path $release 'guesthouse-screen-helper.exe') (Join-Path $Payload 'guest')
         if ($shareExe) { Copy-Item $shareExe (Join-Path $Payload 'guest') }
         if ($DesktopFiles) {
-            foreach ($release in Get-ChildItem -Directory $DesktopFiles) {
+            $presenter = $null
+            foreach ($release in Get-ChildItem -Directory $DesktopFiles | Where-Object Name -ne 'source') {
                 foreach ($file in 'ghkms-mesa.tar.gz', 'guesthouse-presenter') {
                     if (-not (Test-Path (Join-Path $release.FullName $file))) { throw "$($release.FullName) has no $file" }
                 }
                 $to = Join-Path $Payload "guest\linux-desktop\$($release.Name)"
                 New-Item -ItemType Directory -Force $to | Out-Null
                 Copy-Item (Join-Path $release.FullName '*') $to
+                $presenter = Join-Path $release.FullName 'guesthouse-presenter'
+            }
+            if ($presenter) {
+                $source = Join-Path $Payload 'guest\linux-desktop\source'
+                New-Item -ItemType Directory -Force (Join-Path $source 'mesa-patches') | Out-Null
+                Copy-Item $presenter, (Join-Path $root 'guest\linux\desktop-files\build.sh') $source
+                Copy-Item (Join-Path $root 'guest\linux\desktop-files\mesa-patches\*.patch') (Join-Path $source 'mesa-patches')
             }
         }
         Add-Winfsp $winfspPin $Payload

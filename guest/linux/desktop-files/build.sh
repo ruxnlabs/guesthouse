@@ -40,16 +40,29 @@ debian)
     # Debian has no build of it beside the service: a Debian guest's desktop.sh runs this as it installs.
     export DEBIAN_FRONTEND=noninteractive
     sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources 2> /dev/null || true
-    if [ -f /etc/apt/sources.list ]; then sed -i 's/^deb \(.*\)$/deb \1\ndeb-src \1/' /etc/apt/sources.list; fi
+    # Debian's installer writes deb-src lines already (seen: apt warns of each twice once more are added).
+    if [ -f /etc/apt/sources.list ] && ! grep -q '^deb-src ' /etc/apt/sources.list; then
+        sed -i 's/^deb \(.*\)$/deb \1\ndeb-src \1/' /etc/apt/sources.list
+    fi
     apt-get update -q
-    apt-get build-dep -y -q mesa
+    # With backports' kernel, libelf comes from backports and stable's libelf-dev can't go beside it
+    # (seen on Debian 13): the build dependencies from backports where it has them.
+    codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
+    if grep -rqs "$codename-backports" /etc/apt/sources.list /etc/apt/sources.list.d; then
+        apt-get build-dep -y -q -t "$codename-backports" mesa
+    else
+        apt-get build-dep -y -q mesa
+    fi
     apt-get install -y -q git meson ninja-build
     libdir=lib/x86_64-linux-gnu
     ;;
 arch)
     # A rolling release: its Mesa is built on the guest as it installs, against its own LLVM, as a
     # build made ahead would stop loading at Arch's next LLVM.
-    pacman -S --needed --noconfirm base-devel git meson ninja python-mako python-packaging python-yaml         glslang libclc llvm clang spirv-llvm-translator spirv-tools wayland wayland-protocols libdrm         libglvnd libx11 libxcb libxext libxfixes libxrandr libxshmfence libxxf86vm libxdamage expat zstd         elfutils lm_sensors libdisplay-info
+    pacman -S --needed --noconfirm base-devel git meson ninja python-mako python-packaging python-yaml \
+        glslang libclc llvm clang spirv-llvm-translator spirv-tools wayland wayland-protocols libdrm \
+        libglvnd libx11 libxcb libxext libxfixes libxrandr libxshmfence libxxf86vm libxdamage expat zstd \
+        elfutils lm_sensors libdisplay-info
     libdir=lib
     ;;
 *)
