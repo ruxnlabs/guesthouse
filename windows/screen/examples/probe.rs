@@ -3,8 +3,9 @@
 //! (`guesthouse_frames_core::guest_view`), opening each ring's buffers with D3D11 and releasing each
 //! frame as soon as it's taken. Prints what came, and a hash of the first frame of each ring.
 //!
-//! `probe VM-RUNTIME-GUID [SECONDS] [--as-worker]`. `--as-worker` borrows the VM's worker's token to
-//! register, which needs an elevated administrator.
+//! `probe VM-RUNTIME-GUID [SECONDS] [--as-worker] [--save FILE.bmp]`. `--as-worker` borrows the VM's
+//! worker's token to register, which needs an elevated administrator. `--save` writes the first frame
+//! as a picture.
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
@@ -18,10 +19,12 @@ fn main() -> std::process::ExitCode {
 
     let arguments: Vec<String> = std::env::args().collect();
     let Some(vm) = arguments.get(1).and_then(|text| parse_guid(text)) else {
-        eprintln!("usage: probe VM-RUNTIME-GUID [SECONDS] [--as-worker]");
+        eprintln!("usage: probe VM-RUNTIME-GUID [SECONDS] [--as-worker] [--save FILE.bmp]");
         return std::process::ExitCode::FAILURE;
     };
     let seconds: u64 = arguments.get(2).and_then(|text| text.parse().ok()).unwrap_or(10);
+    let save =
+        arguments.iter().position(|argument| argument == "--save").and_then(|at| arguments.get(at + 1));
     let registered = if arguments.iter().any(|argument| argument == "--as-worker") {
         vail::register_as_worker(vm)
     } else {
@@ -107,6 +110,18 @@ fn main() -> std::process::ExitCode {
                                 Err(error) => println!("hash: {error}"),
                             }
                             hashed = true;
+                            if let Some(path) = save {
+                                match device
+                                    .pixels(texture)
+                                    .map(|(pixels, width, height)| bmp(&pixels, width, height))
+                                {
+                                    Ok(picture) => match std::fs::write(path, picture) {
+                                        Ok(()) => println!("saved {path}"),
+                                        Err(error) => println!("save {path}: {error}"),
+                                    },
+                                    Err(error) => println!("pixels: {error}"),
+                                }
+                            }
                         }
                         view.shown(frame);
                     }
@@ -130,6 +145,26 @@ fn main() -> std::process::ExitCode {
         println!("ended: {failed}");
     }
     std::process::ExitCode::SUCCESS
+}
+
+/// A 32-bit top-down BMP of BGRX rows.
+#[cfg(windows)]
+fn bmp(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut file = Vec::with_capacity(54 + pixels.len());
+    let size = 54 + pixels.len() as u32;
+    file.extend_from_slice(b"BM");
+    for value in [size, 0, 54, 40] {
+        file.extend_from_slice(&value.to_le_bytes());
+    }
+    file.extend_from_slice(&(width as i32).to_le_bytes());
+    file.extend_from_slice(&(-(height as i32)).to_le_bytes());
+    file.extend_from_slice(&1u16.to_le_bytes());
+    file.extend_from_slice(&32u16.to_le_bytes());
+    for value in [0u32, pixels.len() as u32, 2835, 2835, 0, 0] {
+        file.extend_from_slice(&value.to_le_bytes());
+    }
+    file.extend_from_slice(pixels);
+    file
 }
 
 #[cfg(not(windows))]

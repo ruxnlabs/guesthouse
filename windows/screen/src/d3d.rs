@@ -61,9 +61,9 @@ impl Device {
         unsafe { self.device.OpenSharedResource1(HANDLE(handle as _)) }
     }
 
-    /// A hash of a texture's pixels, as the guest-side test tool makes it (FNV-1a over each row's
-    /// width times four bytes). Copies through memory: for checking a path, never for showing frames.
-    pub fn hash(&self, texture: &ID3D11Texture2D) -> windows::core::Result<(u64, u32, u32)> {
+    /// A texture's pixels, each row its width times four bytes, through a staging copy: for
+    /// checking a path, never for showing frames.
+    pub fn pixels(&self, texture: &ID3D11Texture2D) -> windows::core::Result<(Vec<u8>, u32, u32)> {
         // SAFETY: a staging copy of the texture, mapped for reading and unmapped.
         unsafe {
             let mut description = D3D11_TEXTURE2D_DESC::default();
@@ -81,16 +81,26 @@ impl Device {
             self.context.CopyResource(&staging, texture);
             let mut mapped = Default::default();
             self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let mut hash: u64 = 1_469_598_103_934_665_603;
+            let row_bytes = description.Width as usize * 4;
+            let mut pixels = Vec::with_capacity(row_bytes * description.Height as usize);
             for row in 0..description.Height as usize {
                 let start = mapped.pData.cast::<u8>().add(row * mapped.RowPitch as usize);
-                for byte in std::slice::from_raw_parts(start, description.Width as usize * 4) {
-                    hash ^= u64::from(*byte);
-                    hash = hash.wrapping_mul(1_099_511_628_211);
-                }
+                pixels.extend_from_slice(std::slice::from_raw_parts(start, row_bytes));
             }
             self.context.Unmap(&staging, 0);
-            Ok((hash, description.Width, description.Height))
+            Ok((pixels, description.Width, description.Height))
         }
+    }
+
+    /// A hash of a texture's pixels, as the guest-side test tool makes it (FNV-1a over each row's
+    /// width times four bytes). Copies through memory: for checking a path, never for showing frames.
+    pub fn hash(&self, texture: &ID3D11Texture2D) -> windows::core::Result<(u64, u32, u32)> {
+        let (pixels, width, height) = self.pixels(texture)?;
+        let mut hash: u64 = 1_469_598_103_934_665_603;
+        for byte in pixels {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(1_099_511_628_211);
+        }
+        Ok((hash, width, height))
     }
 }
