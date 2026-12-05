@@ -409,11 +409,14 @@ public partial class AppWindows
     // taskbar's strip was added to the need: a program started then was never seen). Counted, the screen grows to hold the
     // next window beside it. One with a title bar that covers the screen again after the screen grew has followed it after
     // all, and is left out from then on (measured with a test window: one step up, one back, then still).
+    // A window that sets its own bounds to the screen's has a frame narrower than the screen by its unseen borders, and
+    // follows the screen as much as one whose frame covers it (measured with a test window: 42 px taller every 1.5 s, on and on).
     bool FollowsScreen(Cell c, long now)
     {
-        if (!CoversScreen(c)) return false;
-        if (c.Follows || (c.Style & WS_CAPTION) != WS_CAPTION) return true;
         int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+        bool covers = CoversScreen(c);
+        if (!covers && (c.SrcW < w || c.SrcH < h)) return false;
+        if (c.Follows || (covers && (c.Style & WS_CAPTION) != WS_CAPTION)) return true;
         if (c.CoverW == 0 || now - c.CoverAt > FollowWatchMs) { c.CoverW = w; c.CoverH = h; c.CoverAt = now; }
         else if (w > c.CoverW || h > c.CoverH) c.Follows = true;
         return c.Follows;
