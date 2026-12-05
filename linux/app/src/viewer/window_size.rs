@@ -66,6 +66,21 @@ pub fn device_pixels(logical: i32, scale: f64) -> i32 {
     ((f64::from(logical) * scale / 2.0).round() * 2.0) as i32
 }
 
+/// The largest screen the display driver can set at this refresh rate, for a monitor of this width
+/// and windows that need this height. The driver keeps a mode's pixel clock in 32 bits: its pixels,
+/// with 4 more each way, times the rate (`dispinfo` in the driver, read). A mode past that it does
+/// not offer at that rate, and Windows refuses the size: at 240 Hz 7360x2976 and 7680x2976 were
+/// "refused -2" and 5440x2976 was set (seen), and the windows that needed them were asked for again
+/// every 15 s. The height is the most at the monitor's own width; the width is the most at the
+/// height needed, in whole steps and never under the monitor's own.
+pub fn largest_at(refresh_hz: u32, floor_width: u32, need_height: u32) -> Size {
+    let pixels = u64::from(u32::MAX) / u64::from(refresh_hz.max(1));
+    let side = |other: u32| (pixels / (u64::from(other) + 4)).saturating_sub(4);
+    let height = (side(floor_width).min(u64::from(LARGEST.1)) as u32) & !1;
+    let width = side(need_height.clamp(1, height.max(1))).min(u64::from(LARGEST.0)) as u32;
+    ((width / SCREEN_STEP * SCREEN_STEP).max(floor_width), height)
+}
+
 /// Every stepped size of this height.
 fn steps_of(height: u32) -> impl Iterator<Item = Size> {
     (SMALLEST.0.div_ceil(SCREEN_STEP)..=LARGEST.0 / SCREEN_STEP).map(move |step| (step * SCREEN_STEP, height))
@@ -328,6 +343,24 @@ mod tests {
         assert_eq!(stepped_width(2242, 1920, 7680), 2560);
         assert_eq!(stepped_width(7600, 1920, 7680), 7680);
         assert_eq!(stepped_width(7000, 3440, 6880), 6880, "never past the largest");
+    }
+
+    #[test]
+    fn the_largest_screen_is_what_the_driver_can_set_at_the_refresh_rate() {
+        assert_eq!(largest_at(60, 1920, 1140), (7680, 4320), "at 60 Hz all of it");
+        assert_eq!(largest_at(240, 3840, 2220), (7680, 4320), "a 4K monitor at 240 Hz, two side by side");
+        assert_eq!(largest_at(240, 5120, 2976), (5760, 3488), "5K at 240 Hz: 7360x2976 was refused");
+        assert_eq!(largest_at(240, 7680, 4320), (7680, 2324), "never under the monitor's own width");
+        assert_eq!(largest_at(0, 1920, 1140), (7680, 4320));
+        // What is said can be set: the pixel clock of the largest stays in 32 bits.
+        for (rate, floor, need) in
+            [(240u64, 5120u32, 2976u32), (240, 3840, 2330), (165, 5120, 3000), (144, 3840, 4320)]
+        {
+            let (width, height) = largest_at(rate as u32, floor, need);
+            let clock = |w: u32, h: u32| (u64::from(w) + 4) * (u64::from(h) + 4) * rate;
+            assert!(clock(width, need.min(height)) <= u64::from(u32::MAX), "{width}x{need} at {rate}");
+            assert!(clock(floor, height) <= u64::from(u32::MAX), "{floor}x{height} at {rate}");
+        }
     }
 
     #[test]

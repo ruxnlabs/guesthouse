@@ -12,7 +12,7 @@ use super::super_tap::SuperTap;
 use super::view::{View, add_style};
 use crate::viewer::screen::Screen;
 use crate::viewer::slot_hold::HeldFrame;
-use crate::viewer::window_size::{GuestSizer, device_pixels, stepped_width};
+use crate::viewer::window_size::{GuestSizer, device_pixels, largest_at, stepped_width};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use guesthouse_app_core::app_windows::{
@@ -84,6 +84,8 @@ pub struct Hub {
     left_out: RefCell<Option<(HeldFrame, Option<u32>, Instant)>>,
     /// The helper's screen at the last look, to see when it names another.
     screen_was: Slot<Size>,
+    /// The machine's refresh rate, which bounds the screen its display driver can set (`largest_at`).
+    refresh_hz: u32,
     /// The one window with the guest's whole frame, while its input desktop is not the normal one.
     secure: RefCell<Option<Rc<SecureWindow>>>,
     /// What waits for a frame of the screen the cells are laid out on: the windows still to be shown.
@@ -102,7 +104,10 @@ impl Hub {
         sizer: Sizer,
         running: impl Fn() -> bool + 'static,
     ) -> Rc<Self> {
+        let refresh_hz =
+            guesthouse_app_core::machine::load(&context, &machine).map_or(60, |machine| machine.refresh_hz);
         let hub = Rc::new(Self {
+            refresh_hz,
             application: application.clone(),
             context,
             machine,
@@ -262,7 +267,15 @@ impl Hub {
             self.request(Request::Can { maximize: true });
         }
         let focused = self.views.borrow().values().find(|view| view.is_active()).cloned();
-        let Some((floor, ceiling)) = screen_bounds(focused.as_deref()) else { return };
+        let Some(floor) = screen_floor(focused.as_deref()) else { return };
+        let (need, screen) = {
+            let link = self.link.borrow();
+            let Some(model) = link.as_ref().map(|link| link.client.model()) else { return };
+            (model.need(), model.screen())
+        };
+        let height = need.map_or(screen.h.max(floor.h), |need| need.h);
+        let (most_w, most_h) = largest_at(self.refresh_hz, floor.w.max(0) as u32, height.max(0) as u32);
+        let ceiling = Size { w: most_w as i32, h: most_h as i32 };
         if *self.screen_said.borrow() != Some((floor, ceiling)) {
             self.screen_said.replace(Some((floor, ceiling)));
             self.note(&format!(
@@ -271,11 +284,6 @@ impl Hub {
             ));
             self.request(Request::Screen { floor, ceiling });
         }
-        let (need, screen) = {
-            let link = self.link.borrow();
-            let Some(model) = link.as_ref().map(|link| link.client.model()) else { return };
-            (model.need(), model.screen())
-        };
         // In steps past the monitor's own width: a size the driver lists already costs a third of a new one.
         let step =
             |width: i32| stepped_width(width.max(0) as u32, floor.w.max(0) as u32, ceiling.w.max(0) as u32);
@@ -799,7 +807,7 @@ fn largest_monitor_scale() -> Option<f64> {
 /// on that monitor. The helper packs every window beside the others at its own size, and asks for no
 /// more screen than they need, so the screen outgrows the monitors only to hold more windows than fit
 /// on them: two of a monitor's size need two monitors' worth, on a PC with one.
-fn screen_bounds(focused: Option<&View>) -> Option<(Size, Size)> {
+fn screen_floor(focused: Option<&View>) -> Option<Size> {
     let display = gdk::Display::default()?;
     let monitors = display.monitors();
     let mut all = Vec::new();
@@ -815,9 +823,5 @@ fn screen_bounds(focused: Option<&View>) -> Option<(Size, Size)> {
         Size { w: device_pixels(geometry.width(), scale), h: device_pixels(geometry.height(), scale) }
     };
     let largest = all.iter().map(device).max_by_key(|size| i64::from(size.w) * i64::from(size.h))?;
-    let floor = focused.and_then(|view| view.monitor()).map_or(largest, |monitor| device(&monitor));
-    Some((floor, LARGEST_SCREEN))
+    Some(focused.and_then(|view| view.monitor()).map_or(largest, |monitor| device(&monitor)))
 }
-
-/// What the display driver and Windows take at the most.
-const LARGEST_SCREEN: Size = Size { w: 7680, h: 4320 };
