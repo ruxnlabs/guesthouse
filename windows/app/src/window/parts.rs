@@ -177,25 +177,23 @@ pub struct Tile<'a> {
 
 impl Tile<'_> {
     pub fn view(&self, enabled: bool, clicked: Callback<()>, focus: Option<&ElementRef>) -> Border {
-        let mut top: Vec<View> = vec![
-            icon(self.glyph, 20.0)
-                .foreground(ThemeBrush::AccentText)
-                .vertical_alignment(VerticalAlignment::Center)
-                .into(),
-            strong(self.name).vertical_alignment(VerticalAlignment::Center).into(),
-        ];
+        // The glyph, and the badge at the far side, over the name, so a long name has the width.
+        let mut top: Vec<View> = vec![icon(self.glyph, 20.0).foreground(ThemeBrush::AccentText).into()];
         if let Some(badge) = self.badge {
             top.push(
                 Border::new()
+                    .grid_column(1)
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .vertical_alignment(VerticalAlignment::Center)
                     .border_brush(ThemeBrush::AccentText)
                     .border_thickness(1.0)
                     .corner_radius(8.0)
                     .padding(Thickness::new(6.0, 0.0, 6.0, 1.0))
-                    .vertical_alignment(VerticalAlignment::Center)
                     .content(TextBlock::new().text(badge).font_size(11.0).foreground(ThemeBrush::AccentText))
                     .into(),
             );
         }
+        let top = Grid::new().columns([GridLength::Auto, GridLength::STAR]).children(top);
         let mut name = vec![self.name.to_owned()];
         name.extend(self.badge.map(str::to_owned));
         name.push(self.line.to_owned());
@@ -203,16 +201,15 @@ impl Tile<'_> {
             name.push("chosen".to_owned());
         }
         let mut button = Button::new()
-            .content(
-                StackPanel::new()
-                    .spacing(4.0)
-                    .margin(Thickness::new(2.0, 4.0, 2.0, 4.0))
-                    .children((side_by_side(top), caption(self.line))),
-            )
+            .content(StackPanel::new().spacing(4.0).margin(Thickness::new(2.0, 4.0, 2.0, 4.0)).children((
+                top,
+                strong(self.name),
+                caption(self.line),
+            )))
             .style(ButtonStyle::Subtle)
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
-            .horizontal_content_alignment(HorizontalAlignment::Left)
+            .horizontal_content_alignment(HorizontalAlignment::Stretch)
             .vertical_content_alignment(VerticalAlignment::Top)
             .is_enabled(enabled)
             .automation_name(name.join(", "))

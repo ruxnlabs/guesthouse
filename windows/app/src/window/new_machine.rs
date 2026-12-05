@@ -48,11 +48,19 @@ pub fn page(main: &Main, context: &ViewContext<Main>) -> View {
         parts.push(summary(main, context));
         return scrolled(parts, FORM_WIDTH);
     }
-    let side = ScrollViewer::new()
-        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-        .content(Border::new().margin(Thickness::new(0.0, 20.0, SIDE, 32.0)).content(summary(main, context)));
+    let side = ScrollViewer::new().horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled).content(
+        Border::new()
+            .margin(Thickness::new(0.0, 20.0, SIDE, 32.0))
+            .vertical_alignment(VerticalAlignment::Top)
+            .content(summary(main, context)),
+    );
     Grid::new()
-        .columns([GridLength::STAR, GridLength::Pixel(SUMMARY_WIDTH)])
+        // The summary beside the form however wide the window is, and the room past it empty.
+        .columns([
+            GridLength::STAR.max(FORM_WIDTH + 2.0 * SIDE),
+            GridLength::Pixel(SUMMARY_WIDTH),
+            GridLength::Auto,
+        ])
         .children((Border::new().content(scrolled(parts, FORM_WIDTH)), side.grid_column(1)))
         .into()
 }
@@ -420,7 +428,10 @@ fn summary(main: &Main, context: &ViewContext<Main>) -> View {
     let steps: Vec<View> = plan(form)
         .iter()
         .enumerate()
-        .map(|(n, step)| {
+        .map(|(n, step)| -> View {
+            if form.choice.is_none() {
+                return quiet(step).into();
+            }
             Grid::new()
                 .columns([GridLength::Pixel(20.0), GridLength::STAR])
                 .children((
@@ -451,7 +462,7 @@ fn summary(main: &Main, context: &ViewContext<Main>) -> View {
         .horizontal_alignment(HorizontalAlignment::Stretch);
     body.push(make.into());
     if busy {
-        body.push(caption("Making it. The log above says how it goes.").into());
+        body.push(caption("Making it. Its log is at the top of the form.").into());
     }
     panel(title.trim(), Some("What happens"), None, body)
 }

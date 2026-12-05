@@ -1,7 +1,7 @@
 //! Home: the machines, a card each with where it stands, to go into. With none yet, it's the first
 //! run's page, which says what a machine is made from.
 
-use guesthouse_control::{Distro, Machine, State};
+use guesthouse_control::{Machine, State};
 use windows_reactor::*;
 
 use super::app_settings::gear;
@@ -203,7 +203,7 @@ pub fn short_card(name: &str) -> &str {
 
 /// The first run's page: what a machine is made from, and New machine for either.
 fn first_run(main: &Main, context: &ViewContext<Main>) -> View {
-    let choice = |title: &str, line: &str, glyph: &str, chosen: Choice, first: bool| -> View {
+    let choice = |title: &str, line: &str, glyph: &str, chosen: Option<Choice>, first: bool| -> View {
         let tile = Border::new()
             .width(44.0)
             .height(44.0)
@@ -236,7 +236,7 @@ fn first_run(main: &Main, context: &ViewContext<Main>) -> View {
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .horizontal_content_alignment(HorizontalAlignment::Stretch)
             .automation_name(format!("{title}, {line}"))
-            .on_click(context.message(Message::NewMachineAs(chosen)));
+            .on_click(context.message(chosen.map_or(Message::NewMachine, Message::NewMachineAs)));
         if first {
             button = button.element_ref(&main.focus);
         }
@@ -254,14 +254,14 @@ fn first_run(main: &Main, context: &ViewContext<Main>) -> View {
             "Windows 11",
             "A Windows 11 ISO, or its install.wim or install.esd",
             glyph::WINDOWS,
-            Choice::Windows,
+            Some(Choice::Windows),
             true,
         ),
         choice(
             "Ubuntu, Fedora, Debian or Arch Linux",
             "Downloaded and checked by Guesthouse",
             glyph::DOWNLOAD,
-            Choice::Distro(Distro::Ubuntu),
+            None,
             false,
         ),
         StackPanel::new().children((
