@@ -195,6 +195,15 @@ pub fn not_signed(distribution: &str, list: &str) -> String {
     )
 }
 
+/// What is said when the signature beside an installer that's signed itself isn't one the
+/// distribution's key could have made.
+pub fn bad_signature(distribution: &str) -> String {
+    format!(
+        "The signature beside {distribution}'s ISO isn't one by {distribution}'s release key, so the ISO \
+         isn't downloaded. Try again later; if it keeps happening, the download may be tampered with."
+    )
+}
+
 /// What is said when the distribution's list has no installer the service takes.
 pub fn not_listed(distribution: &str, what: &str) -> String {
     format!("{distribution}'s list has no {what}, so there is nothing to download.")

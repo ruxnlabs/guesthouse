@@ -53,9 +53,33 @@ impl<W: Work> Service<W> {
                 return Some(reason);
             }
         }
+        if let Some(distro) = machine.distro {
+            return self.distro_refusal(distro, machine);
+        }
         let image = &machine.image;
         (!image.is_absolute() || image.to_string_lossy().starts_with(r"\\"))
             .then(|| format!("{} isn't a file on this PC's own drives.", image.display()))
+    }
+
+    /// Why a machine of `distro`, which the service fetches, can't be made, if it can't.
+    fn distro_refusal(&self, distro: Distro, machine: &NewMachine) -> Option<String> {
+        let name = distro.name();
+        if !machine.image.as_os_str().is_empty() {
+            return Some(format!(
+                "{name}'s installer is downloaded by Guesthouse, so it isn't given an image too. Choose \
+                 {name}, or an image of your own, not both."
+            ));
+        }
+        if machine.drive.is_some() {
+            return Some(format!(
+                "A machine started from this PC's own drive has its system there already, so it isn't \
+                 given {name}'s installer."
+            ));
+        }
+        self.work
+            .net()
+            .is_none()
+            .then(|| format!("This service can't download {name}'s installer. Choose an image of your own."))
     }
 
     /// Opens `machine`'s image as the user, and has it read from then on by the path that open found,
@@ -71,11 +95,23 @@ impl<W: Work> Service<W> {
     }
 
     pub(super) fn create(self: &Arc<Self>, mut machine: NewMachine, connection: &mut dyn Connection) {
+        if let (Some(distro), Some(_)) = (machine.distro, &machine.drive)
+            && let Some(reason) = self.distro_refusal(distro, &machine)
+        {
+            let _ = connection.send(&Answer::Refused { reason });
+            return;
+        }
         if machine.drive.is_some() {
             return self.create_from_drive(machine, connection);
         }
-        let image =
-            self.refusal(&machine, connection).map_or_else(|| Self::image(&mut machine, connection), Err);
+        // A distribution's installer is the service's own download, which no user's file stands for.
+        let image = self.refusal(&machine, connection).map_or_else(
+            || match machine.distro {
+                Some(_) => Ok(Box::new(()) as Held),
+                None => Self::image(&mut machine, connection),
+            },
+            Err,
+        );
         let image = match image {
             Ok(held) => held,
             Err(reason) => {
@@ -210,6 +246,16 @@ impl<W: Work> Service<W> {
         })
     }
 
+    /// `distro`'s installer, from the service's cache or downloaded into it now, and checked.
+    fn fetch(&self, distro: Distro, sink: &dyn Sink) -> Result<PathBuf, String> {
+        let net = self
+            .work
+            .net()
+            .ok_or_else(|| format!("This service can't download {}'s installer.", distro.name()))?;
+        let free = |folder: &Path| self.work.free_space(folder);
+        crate::fetch::fetch(distro, &self.machines.store.images(), net, sink, &free)
+    }
+
     /// Makes a new machine's disks, on a thread of its own, as it goes on if the window that asked
     /// closes. A machine that couldn't be made is deleted, folder and all, so its name is free again.
     pub(super) fn make(&self, machine: NewMachine) -> Result<(), String> {
@@ -218,23 +264,30 @@ impl<W: Work> Service<W> {
         let store = &self.machines.store;
         let disk = store.disk(&name);
         let user = if machine.user.is_empty() { DEFAULT_USER.to_owned() } else { machine.user.clone() };
-        let settings = PrepareSettings {
-            size_gb: machine.size_gb,
-            gpu: gpu_choice(&machine.card),
-            user,
-            edition: machine.edition.trim().to_owned(),
-            desktop: machine.desktop.map(|desktop| match desktop {
-                guesthouse_control::Desktop::Gnome => guesthouse_host_windows::machine::Desktop::Gnome,
-                guesthouse_control::Desktop::Plasma => guesthouse_host_windows::machine::Desktop::Plasma,
-                guesthouse_control::Desktop::Sway => guesthouse_host_windows::machine::Desktop::Sway,
-                guesthouse_control::Desktop::Hyprland => guesthouse_host_windows::machine::Desktop::Hyprland,
-            }),
-            ..PrepareSettings::new(disk.clone(), machine.image.clone())
+        // A distribution's installer is downloaded first, into the service's cache, and checked.
+        let image = match machine.distro {
+            Some(distro) => self.fetch(distro, sink.as_ref()),
+            None => Ok(machine.image.clone()),
         };
-        let made = self
-            .work
-            .prepare(&settings, sink.as_ref())
-            .and_then(|()| keep_installer(store, &name, sink.as_ref()));
+        let prepare = |image: PathBuf| {
+            let settings = PrepareSettings {
+                size_gb: machine.size_gb,
+                gpu: gpu_choice(&machine.card),
+                user,
+                edition: machine.edition.trim().to_owned(),
+                desktop: machine.desktop.map(|desktop| match desktop {
+                    guesthouse_control::Desktop::Gnome => guesthouse_host_windows::machine::Desktop::Gnome,
+                    guesthouse_control::Desktop::Plasma => guesthouse_host_windows::machine::Desktop::Plasma,
+                    guesthouse_control::Desktop::Sway => guesthouse_host_windows::machine::Desktop::Sway,
+                    guesthouse_control::Desktop::Hyprland => {
+                        guesthouse_host_windows::machine::Desktop::Hyprland
+                    }
+                }),
+                ..PrepareSettings::new(disk.clone(), image)
+            };
+            self.work.prepare(&settings, sink.as_ref())
+        };
+        let made = image.and_then(prepare).and_then(|()| keep_installer(store, &name, sink.as_ref()));
         // An Ubuntu guest's SSH port is chosen as it's made, so the app can say it from the start.
         let made = made.inspect(|()| {
             if let Some(said) = keep_port(&self.machines, &*self.work, &name).1 {

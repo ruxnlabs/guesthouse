@@ -16,6 +16,8 @@ struct Pretend {
     prepared: Mutex<Vec<PrepareSettings>>,
     grown: Mutex<Vec<u64>>,
     net: FakeNet,
+    /// The way to distributions' servers, where a test gives one.
+    downloads: Option<Box<dyn crate::fetch::Net>>,
     /// A guest that says nothing of its address.
     silent: AtomicBool,
     /// Ports another program has.
@@ -301,6 +303,10 @@ impl Work for Pretend {
 
     fn free_space(&self, _: &Path) -> Result<u64, String> {
         Ok(self.free_space.unwrap_or(u64::MAX))
+    }
+
+    fn net(&self) -> Option<&dyn crate::fetch::Net> {
+        self.downloads.as_deref()
     }
 }
 
@@ -1108,6 +1114,7 @@ fn a_file_that_is_a_link_is_not_followed() {
 
 mod create;
 mod drive;
+mod fetch;
 mod hyper_v;
 mod image;
 mod nested;
