@@ -40,7 +40,9 @@ use std::time::Duration;
 use steps::Steps;
 
 pub use apps_page::look;
-pub use open::{Opening, StartViewer, ViewerProcess, open_program};
+pub use open::{
+    Opened, Opening, StartViewer, ViewerProcess, open_program, open_staged, runs, turn_on, wait_screen_closed,
+};
 
 /// How often a running task is looked at.
 const POLL: Duration = Duration::from_millis(300);

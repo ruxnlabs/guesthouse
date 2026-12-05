@@ -3,7 +3,7 @@
 use crate::gpu_reset::{self, Restart};
 use crate::window::Window;
 use adw::prelude::*;
-use gtk::glib;
+use gtk::{gio, glib};
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::log::log_panics;
 use std::cell::RefCell;
@@ -14,6 +14,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub const APP_ID: &str = "io.github.xnixy.Guesthouse";
+/// Closes the open screen of the machine whose id it is given. `guesthouse --app` is another process and
+/// asks for it by this name when the screen is in the way of the machine's app windows.
+pub const CLOSE_SCREEN_ACTION: &str = "close-screen";
 /// Built in, so the app has its icon however it was started. GTK only reads icons from a folder.
 const ICONS: [(&str, &[u8]); 10] = [
     (
@@ -94,6 +97,16 @@ pub fn application(
     let icons = context.paths.runtime.join("icons");
     let window: Rc<RefCell<Option<Window>>> = Rc::default();
     let context_for_quit = context.clone();
+    let close_screen = gio::SimpleAction::new(CLOSE_SCREEN_ACTION, Some(glib::VariantTy::STRING));
+    let shown = window.clone();
+    close_screen.connect_activate(move |_, machine_id| {
+        if let (Some(window), Some(machine_id)) =
+            (shown.borrow().as_ref(), machine_id.and_then(|id| id.str()))
+        {
+            window.close_screen_of(machine_id);
+        }
+    });
+    application.add_action(&close_screen);
     application.connect_activate(move |application| {
         let mut slot = window.borrow_mut();
         let window = slot.get_or_insert_with(|| {

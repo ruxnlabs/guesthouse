@@ -52,6 +52,9 @@ mod model;
 mod model_tests;
 pub mod modes;
 pub mod open_windows;
+pub mod opening;
+#[cfg(test)]
+mod opening_tests;
 pub mod page;
 #[cfg(test)]
 mod page_tests;

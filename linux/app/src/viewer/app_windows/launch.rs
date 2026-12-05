@@ -1,8 +1,8 @@
 //! `guesthouse --app NAME PROGRAM [--start-menu]`: one step from a launcher entry or a terminal to a
 //! program's window. It starts the machine if it is off, waits for the helper in the guest, starts the
-//! program, and makes sure one viewer (`guesthouse --app-windows`) is running for the machine. It needs
-//! no display itself, so what it has to say goes to the terminal and to the app's log, as a launcher
-//! entry has no terminal to show it in.
+//! program, and makes sure one viewer (`guesthouse --app-windows`) is running for the machine. What it
+//! has to say goes to the terminal and to the app's log. A launcher entry has no terminal, so on a
+//! desktop a small window says it too (`opening`); with no display the step is the same without one.
 //!
 //! The viewer is another process of this program, started detached so that it outlives this one. One
 //! viewer per machine holds because the viewer takes a lock of the machine's (see
@@ -27,7 +27,7 @@ started if it is off. PROGRAM is a path or name in the guest, such as C:\\Window
 --start-menu the id of a Start menu program (guesthouse-vm apps NAME lists them). App windows has to
 be on for the machine (guesthouse-vm set NAME app-windows on).";
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub machine: String,
     pub program: String,
@@ -89,6 +89,10 @@ pub fn run(request: Request) -> glib::ExitCode {
         }
     };
     log_panics(&context);
+    // A desktop to show it on: the opening gets its window. GTK says no where there is none.
+    if gtk::init().is_ok() {
+        return super::opening::run(std::sync::Arc::new(context), request);
+    }
     let opening =
         Opening { machine: &request.machine, program: &request.program, start_menu: request.start_menu };
     let mut out = std::io::stdout();

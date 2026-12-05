@@ -5,13 +5,18 @@
 //!
 //! Nothing here sleeps for a set time. Each wait ends on what it waits for: the machine running, the
 //! helper answering, the viewer holding its lock. A wait that has a limit says what it waited for.
+//!
+//! [`open_staged`] is the same step for a caller that shows it to a person: it says how far the
+//! opening has come, and when it stops it says why in a way that a button can be chosen by.
 
 use super::app::{launch_of, start_in};
 use super::pick::find;
 use super::windows::running_slot;
 use crate::app_windows::modes::{screen_open, screen_open_text};
+use crate::app_windows::open_windows::{open_in, window_count};
+use crate::app_windows::opening::{Stage, Stopped, Why};
 use crate::app_windows::viewer_lock;
-use crate::app_windows::{Launch, connect_side, is_on, off_text};
+use crate::app_windows::{Launch, connect_side, is_on, off_text, set_on};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::machine::{Kind, Machine};
@@ -44,32 +49,114 @@ pub struct Opening<'a> {
 /// Starts a viewer for the machine, as a process of its own that outlives this one.
 pub type StartViewer<'a> = &'a mut dyn FnMut(&Machine) -> Result<Box<dyn ViewerProcess>>;
 
+/// An opening that got as far as the program being asked for and a viewer being there to show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Opened {
+    slot: Slot,
+    /// How many windows the machine's viewer showed before the program was asked for.
+    windows_before: u32,
+}
+
+impl Opened {
+    /// Waits until the viewer shows a window more than it did before the program was asked for, and
+    /// says whether it came within `most`. A program that only brings its one window to the front
+    /// adds none, so the limit is how long that case is waited for.
+    pub fn wait_shown(&self, context: &Context, most: Duration) -> bool {
+        let until = Instant::now() + most;
+        loop {
+            if window_count(&open_in(context, self.slot)) > self.windows_before {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            context.clock.sleep(LOOK);
+        }
+    }
+}
+
 pub fn open_program(
     context: &Context,
     opening: &Opening,
     start_viewer: StartViewer,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let machine = find(context, opening.machine)?;
+    match open_staged(context, opening, start_viewer, out, &mut |_| {}) {
+        Ok(_) => Ok(()),
+        Err(stopped) => Err(Failure(stopped.text)),
+    }
+}
+
+/// [`open_program`] for a caller that shows the opening: `stage` is told each stage as it begins, and
+/// an opening that stops says why.
+pub fn open_staged(
+    context: &Context,
+    opening: &Opening,
+    start_viewer: StartViewer,
+    out: &mut dyn Write,
+    stage: &mut dyn FnMut(Stage),
+) -> std::result::Result<Opened, Stopped> {
+    let other = |failure: Failure| Stopped::new(Why::Other, failure.0);
+    let machine = find(context, opening.machine).map_err(other)?;
     let name = &machine.name;
     // Before anything is started: a machine that cannot do this is not turned on for it.
     if machine.kind != Kind::Windows {
-        return Err(Failure(format!(
-            "{name} is not a Windows machine, and only Windows has a helper for this."
-        )));
+        let text = format!("{name} is not a Windows machine, and only Windows has a helper for this.");
+        return Err(Stopped::new(Why::NotWindows, text));
     }
     if !is_on(context, &machine) {
-        return Err(Failure(off_text(&machine)));
+        return Err(Stopped::new(Why::Off, off_text(&machine)));
     }
-    bring_up(context, &machine, out)?;
-    let slot = running_slot(context, &machine, "app windows")?;
+    if status(context, &machine).state != State::Running {
+        stage(Stage::Starting);
+    }
+    bring_up(context, &machine, out).map_err(|failure| Stopped::new(Why::NotStarted, failure.0))?;
+    let slot = running_slot(context, &machine, "app windows").map_err(other)?;
     // The screen and the app windows each take the machine's one connection from the other, so the
     // one that is open is not fought: the app's own Open closes the screen first, and a command says so.
-    if screen_open(context, slot)? {
-        return Err(Failure(screen_open_text(&machine)));
+    if screen_open(context, slot).map_err(|error| other(error.into()))? {
+        return Err(Stopped::new(Why::ScreenOpen, screen_open_text(&machine)));
     }
-    launch_when_ready(context, &machine, &launch_of(opening.program, opening.start_menu), out)?;
-    ensure_viewer(context, &machine, slot, start_viewer, out)
+    stage(Stage::Reaching);
+    let windows_before = window_count(&open_in(context, slot));
+    let launch = launch_of(opening.program, opening.start_menu);
+    launch_when_ready(context, &machine, &launch, out, stage).map_err(other)?;
+    ensure_viewer(context, &machine, slot, start_viewer, out).map_err(other)?;
+    Ok(Opened { slot, windows_before })
+}
+
+/// Whether the machine of this id or name runs now. One that is not found does not.
+pub fn runs(context: &Context, machine: &str) -> bool {
+    find(context, machine).is_ok_and(|machine| status(context, &machine).state == State::Running)
+}
+
+/// Turns app windows on for the machine. One that runs is shut down, as the switch counts from a
+/// start, and the opening that follows starts it again.
+pub fn turn_on(context: &Context, machine: &str, out: &mut dyn Write) -> Result<()> {
+    let machine = find(context, machine)?;
+    set_on(context, &machine, true)?;
+    if status(context, &machine).state == State::Running {
+        super::stop(context, &machine, "stop", out)?;
+    }
+    Ok(())
+}
+
+/// Waits until the machine's screen is no longer open in the app, for a caller that asked the app to
+/// close it. A machine that is not running has no screen open.
+pub fn wait_screen_closed(context: &Context, machine: &str, most: Duration) -> Result<()> {
+    let machine = find(context, machine)?;
+    let Some(slot) = status(context, &machine).slot.map(crate::slots::number) else { return Ok(()) };
+    let until = Instant::now() + most;
+    while screen_open(context, slot)? {
+        if Instant::now() >= until {
+            return Err(Failure(format!(
+                "The screen of {} did not close, so the app was not opened.",
+                machine.name
+            )));
+        }
+        context.clock.sleep(LOOK);
+    }
+    Ok(())
 }
 
 /// Starts the machine if it is off, and waits until it is running. A machine another start is
@@ -116,13 +203,17 @@ fn launch_when_ready(
     machine: &Machine,
     launch: &Launch,
     out: &mut dyn Write,
+    stage: &mut dyn FnMut(Stage),
 ) -> Result<()> {
     let slot = running_slot(context, machine, "app windows")?;
     let until = Instant::now() + context.app_windows.patience;
     loop {
         let mut link = connect_side(&Arc::new(context.clone()), machine, Some(slot))?;
         match link.wait_ready() {
-            Ok(()) => return start_in(context, machine, &mut link, launch, out),
+            Ok(()) => {
+                stage(Stage::Asking);
+                return start_in(context, machine, &mut link, launch, out);
+            }
             Err(failure) if link.start_may_pass() && Instant::now() < until => {
                 drop(failure);
                 drop(link);

@@ -1,7 +1,11 @@
 use super::windows_tests::{Rig, rig, rig_with, start_process};
+
 use super::*;
+use crate::app_windows::modes::mark_screen;
+use crate::app_windows::open_windows::{self, OpenProgram};
+use crate::app_windows::opening::{Stage, Stopped, Why};
 use crate::app_windows::viewer_lock::{self, ViewerLock};
-use crate::testing::Scratch;
+use crate::testing::{ActingQemu, Scratch};
 use std::cell::RefCell;
 use std::fs;
 use std::time::Duration;
@@ -96,12 +100,10 @@ fn a_start_menu_program_is_launched_by_its_id() {
     assert!(seen[0]["path"].is_null());
 }
 
-#[test]
-fn a_machine_that_is_off_is_started_and_then_waited_for() {
-    let scratch = Scratch::new();
-    let rig = rig_with(&scratch, Kind::Windows, true, &[], true, false);
-    let asked = scratch.path("asked");
-    let go = scratch.path("go");
+/// A pretend `guesthouse-task` that writes what it was asked to the file `asked`, and a thread that is
+/// its work: once it was asked, the machine is there.
+fn starts_when_asked(scratch: &Scratch, rig: &Rig) -> std::thread::JoinHandle<Option<ActingQemu>> {
+    let (asked, go) = (scratch.path("asked"), scratch.path("go"));
     scratch.program(
         "program/guesthouse-task",
         &format!(
@@ -110,20 +112,26 @@ fn a_machine_that_is_off_is_started_and_then_waited_for() {
             go.display()
         ),
     );
-    // The pretend task's work: once it was asked, the machine is there.
     let (context, machine, port) = (rig.context.clone(), rig.machine.clone(), rig.port);
-    let (asked_file, go_file) = (asked.clone(), go.clone());
-    let worker = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         for _ in 0..200 {
-            if asked_file.exists() {
+            if asked.exists() {
                 let qemu = start_process(&context, &machine, port);
-                fs::write(&go_file, "").unwrap();
+                fs::write(&go, "").unwrap();
                 return Some(qemu);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         None
-    });
+    })
+}
+
+#[test]
+fn a_machine_that_is_off_is_started_and_then_waited_for() {
+    let scratch = Scratch::new();
+    let rig = rig_with(&scratch, Kind::Windows, true, &[], true, false);
+    let asked = scratch.path("asked");
+    let worker = starts_when_asked(&scratch, &rig);
     let started = RefCell::new(0);
     let (out, result) = open_counting(&rig, r"C:\Windows\notepad.exe", false, &started);
     let _qemu = worker.join().unwrap();
@@ -132,6 +140,92 @@ fn a_machine_that_is_off_is_started_and_then_waited_for() {
     assert!(out.contains("Office PC is running."), "{out}");
     assert_eq!(rig.helper.requests().len(), 1, "then the program was started");
     assert_eq!(*started.borrow(), 1);
+}
+
+/// Opens a program as the window does: the stages as they began, and what the opening came to.
+fn open_staged_in(rig: &Rig, program: &str) -> (Vec<Stage>, std::result::Result<Opened, Stopped>) {
+    let context = rig.context.clone();
+    let mut start = |_: &Machine| -> Result<Box<dyn ViewerProcess>> {
+        let lock = viewer_lock::take(&context, crate::slots::first()).unwrap().expect("no viewer yet");
+        HELD.with(|held| held.borrow_mut().push(lock));
+        Ok(Box::new(Holding))
+    };
+    let mut stages = Vec::new();
+    let result =
+        open_staged(&rig.context, &opening(program, false), &mut start, &mut Vec::new(), &mut |stage| {
+            stages.push(stage);
+        });
+    (stages, result)
+}
+
+#[test]
+fn the_stages_are_told_as_they_begin() {
+    let scratch = Scratch::new();
+    let running = rig(&scratch, Kind::Windows, true, &[]);
+    let (stages, result) = open_staged_in(&running, r"C:\Windows\notepad.exe");
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(stages, [Stage::Reaching, Stage::Asking], "nothing was started, so no stage says so");
+
+    let other = Scratch::new();
+    let off = rig_with(&other, Kind::Windows, true, &[], true, false);
+    let worker = starts_when_asked(&other, &off);
+    let (stages, result) = open_staged_in(&off, r"C:\Windows\notepad.exe");
+    let _qemu = worker.join().unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(stages, [Stage::Starting, Stage::Reaching, Stage::Asking]);
+}
+
+#[test]
+fn an_opening_that_stops_says_why() {
+    let scratch = Scratch::new();
+    let off = rig_with(&scratch, Kind::Windows, false, &[], true, false);
+    let (stages, result) = open_staged_in(&off, "x");
+    assert_eq!((result.unwrap_err().why, stages), (Why::Off, vec![]));
+
+    let other = Scratch::new();
+    let plain = rig_with(&other, Kind::Plain, true, &[], true, false);
+    assert_eq!(open_staged_in(&plain, "x").1.unwrap_err().why, Why::NotWindows);
+
+    // A start that comes to nothing: the task ends and the machine is as off as it was.
+    let third = Scratch::new();
+    let dead = rig_with(&third, Kind::Windows, true, &[], true, false);
+    third.program("program/guesthouse-task", "#!/bin/sh\nexit 0\n");
+    let (stages, result) = open_staged_in(&dead, "x");
+    assert_eq!((result.unwrap_err().why, stages), (Why::NotStarted, vec![Stage::Starting]));
+
+    let fourth = Scratch::new();
+    let shown = rig(&fourth, Kind::Windows, true, &[]);
+    let _mark = mark_screen(&shown.context, crate::slots::first()).unwrap().expect("no screen open yet");
+    let (stages, result) = open_staged_in(&shown, "x");
+    let stopped = result.unwrap_err();
+    assert_eq!((stopped.why, stages), (Why::ScreenOpen, vec![]), "the helper was not reached for");
+    assert_eq!(shown.helper.connections(), 0);
+    assert!(wait_screen_closed(&shown.context, "work", Duration::from_millis(30)).is_err());
+}
+
+#[test]
+fn a_window_more_than_before_ends_the_wait_for_it() {
+    let scratch = Scratch::new();
+    let rig = rig(&scratch, Kind::Windows, true, &[]);
+    let opened = open_staged_in(&rig, r"C:\Windows\notepad.exe").1.unwrap();
+    assert!(!opened.wait_shown(&rig.context, Duration::from_millis(30)), "no window came");
+    // What the viewer writes when the program's window is there. Its lock is held, so it counts.
+    let program = OpenProgram { key: "notepad.exe".into(), name: "Notepad".into(), windows: 1, icon: None };
+    open_windows::write_to(&rig.context.run_folder(Some(crate::slots::first())), &[program]).unwrap();
+    assert!(opened.wait_shown(&rig.context, Duration::from_secs(5)));
+}
+
+#[test]
+fn turning_it_on_leaves_a_machine_that_is_off_alone() {
+    let scratch = Scratch::new();
+    let rig = rig_with(&scratch, Kind::Windows, false, &[], true, false);
+    let asked = scratch.path("asked");
+    scratch.program("program/guesthouse-task", &format!("#!/bin/sh\necho \"$@\" > '{}'\n", asked.display()));
+    assert!(!runs(&rig.context, "work"));
+    assert_eq!(turn_on(&rig.context, "work", &mut Vec::new()), Ok(()));
+    assert!(crate::app_windows::is_on(&rig.context, &rig.machine));
+    assert!(!asked.exists(), "nothing was stopped or started");
+    assert!(wait_screen_closed(&rig.context, "work", Duration::ZERO).is_ok(), "no screen without a machine");
 }
 
 #[test]
