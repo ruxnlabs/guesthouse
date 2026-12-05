@@ -442,8 +442,10 @@ public partial class AppWindows
     bool FollowsScreen(Cell c, long now)
     {
         int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+        // By its outer rectangle, which is what such a window sets: its picture is narrower than that by the unseen borders, so
+        // by its picture it was never as large as the screen, and the screen grew to the largest there is (measured).
         bool covers = CoversScreen(c);
-        if (!covers && (c.SrcW < w || c.SrcH < h)) return false;
+        if (!covers && (c.Win.R - c.Win.L < w || c.Win.B - c.Win.T < h)) return false;
         if (c.Follows || (covers && (c.Style & WS_CAPTION) != WS_CAPTION)) return true;
         if (c.CoverW == 0 || now - c.CoverAt > FollowWatchMs) { c.CoverW = w; c.CoverH = h; c.CoverAt = now; }
         else if (w > c.CoverW || h > c.CoverH) c.Follows = true;
