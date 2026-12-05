@@ -206,7 +206,7 @@ else
     out=$work/mesa-out
     step bash "$files/desktop/source/build.sh" "$files/desktop/source/mesa-patches" "$out" &&
         tar -xzf "$out"/*/ghkms-mesa.tar.gz -C /opt || finish "failed: Mesa didn't build (see drive-setup.log)"
-    rm -rf /opt/src/ghkms-mesa
+    rm -rf /opt/src/ghkms-mesa /opt/src/libdrm
     rmdir /opt/src 2> /dev/null
 fi
 

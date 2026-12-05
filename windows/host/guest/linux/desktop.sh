@@ -50,6 +50,8 @@ arch/gnome) packages="gnome-shell gnome-session gnome-control-center gnome-conso
 ubuntu/plasma | debian/plasma) packages="kde-plasma-desktop" session=plasma ;;
 fedora/plasma) packages="@kde-desktop" session=plasma ;;
 arch/plasma) packages="plasma-desktop konsole dolphin" session=plasma ;;
+# Debian and Ubuntu keep the wallpaper Sway's own config names in a package of its own (seen: black).
+ubuntu/sway | debian/sway) packages="sway swaybg sway-backgrounds foot wmenu" session=sway ;;
 */sway) packages="sway swaybg foot wmenu" session=sway ;;
 */hyprland) packages="hyprland kitty" session=hyprland ;;
 *)
@@ -119,12 +121,15 @@ else
         exit 1
     fi
     tar -xzf "$target"/var/tmp/guesthouse-mesa/out/*/ghkms-mesa.tar.gz -C "$target/opt"
-    rm -rf "$target/var/tmp/guesthouse-mesa" "$target/opt/src/ghkms-mesa"
+    rm -rf "$target/var/tmp/guesthouse-mesa" "$target/opt/src/ghkms-mesa" "$target/opt/src/libdrm"
 fi
 # First in the loader's cache, so every program (kwin_wayland included, which ignores
 # LD_LIBRARY_PATH) gets it, and Vulkan programs Dozen. Debian's and Ubuntu's is lib/x86_64-linux-gnu,
-# Fedora's lib64, Arch's lib.
-libdir=$(cd "$target/opt/ghkms-mesa" && ls -d lib/x86_64-linux-gnu lib64 lib 2> /dev/null | head -n 1)
+# Fedora's lib64, Arch's lib: the first, in that order, that holds Mesa (ls sorts, so lib came first
+# on Debian, which holds only the folder; seen).
+for libdir in lib/x86_64-linux-gnu lib64 lib; do
+    [ -e "$target/opt/ghkms-mesa/$libdir/libgbm.so.1" ] && break
+done
 echo "/opt/ghkms-mesa/$libdir" > "$target/etc/ld.so.conf.d/00-ghkms-mesa.conf"
 in_target ldconfig
 mkdir -p "$target/etc/vulkan/icd.d"

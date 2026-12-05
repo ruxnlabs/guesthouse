@@ -92,6 +92,19 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 DESTDIR=$stage ninja -C build install
 
+# ghkms is on the faux bus, which libdrm knows from 2.4.126 on (its d870a12c): with an older one,
+# drmGetDevice2 refuses its node and wlroots can't start (seen on Debian 13, which has 2.4.124).
+# A newer libdrm then goes beside Mesa, first in the loader's cache with it.
+if ! pkg-config --atleast-version=2.4.126 libdrm; then
+    drm_src=$(dirname "$src")/libdrm
+    [ -d "$drm_src/.git" ] || git clone -q --depth 1 -b libdrm-2.4.134 https://gitlab.freedesktop.org/mesa/libdrm.git "$drm_src"
+    rm -rf "$drm_src/build"
+    meson setup --prefix=/opt/ghkms-mesa --libdir="$libdir" --buildtype=release -D tests=false \
+        -D man-pages=disabled -D valgrind=disabled -D cairo-tests=disabled "$drm_src/build" "$drm_src"
+    ninja -C "$drm_src/build"
+    DESTDIR=$stage ninja -C "$drm_src/build" install
+fi
+
 mkdir -p "$out/$release"
 tar -czf "$out/$release/ghkms-mesa.tar.gz" -C "$stage/opt" ghkms-mesa
 if [ -n "$presenter" ]; then

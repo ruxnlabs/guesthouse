@@ -16,7 +16,10 @@ say() {
 
 if [ "$(systemd-detect-virt --vm)" = microsoft ] && [ -d /opt/ghkms-mesa ]; then
     # Debian's and Ubuntu's Mesa is in lib/x86_64-linux-gnu, Fedora's lib64, Arch's lib.
-    libdir=$(cd /opt/ghkms-mesa && ls -d lib/x86_64-linux-gnu lib64 lib 2> /dev/null | head -n 1)
+    # The first, in that order, that holds Mesa: ls sorts, and lib alone holds only the folder there.
+    for libdir in lib/x86_64-linux-gnu lib64 lib; do
+        [ -e "/opt/ghkms-mesa/$libdir/libgbm.so.1" ] && break
+    done
     echo "/opt/ghkms-mesa/$libdir" > "$mesa"
     echo /usr/lib/wsl/lib > "$wsl"
     mkdir -p /etc/environment.d /etc/vulkan/icd.d
