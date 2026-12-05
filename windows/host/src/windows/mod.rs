@@ -5,6 +5,7 @@ mod display;
 pub mod drive_boot;
 pub mod hyper_v;
 pub mod linux;
+mod linux_boot;
 pub mod network;
 pub mod partition_disk;
 pub mod prepare;

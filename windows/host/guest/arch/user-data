@@ -1,0 +1,10 @@
+#cloud-config
+# Arch's live system reads this from the files disk with cloud-init and runs the install, which
+# Arch's ISO has no installer of its own for: install.sh of Guesthouse's (arch-install.sh) partitions
+# the machine's disk, installs Arch with pacstrap, then runs install.sh as on the other releases. The
+# guest's administrator comes from a file of its own, so no password is written here.
+runcmd:
+  - mkdir -p /run/guesthouse-files
+  - mount -o ro LABEL=CIDATA /run/guesthouse-files
+  - sh /run/guesthouse-files/guesthouse/arch-install.sh /run/guesthouse-files > /dev/ttyS0 2>&1 && echo guesthouse-install-finished > /dev/ttyS0 || echo guesthouse-install-failed > /dev/ttyS0
+  - poweroff

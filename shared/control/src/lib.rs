@@ -636,6 +636,7 @@ pub enum Desktop {
     Plasma,
     /// Sway, the wlroots compositor.
     Sway,
+    Hyprland,
 }
 
 /// A card that can be shared with a guest.

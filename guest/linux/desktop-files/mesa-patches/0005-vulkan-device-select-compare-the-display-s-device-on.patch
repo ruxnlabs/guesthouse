@@ -1,0 +1,50 @@
+From 04b3de6f82aa0cabfd254dd80129f566750034a4 Mon Sep 17 00:00:00 2001
+From: xnixy <x@ruxn.com>
+Date: Wed, 2 Dec 2026 18:18:28 -0800
+Subject: [PATCH 5/5] vulkan/device-select: compare the display's device only
+ when it is on PCI
+
+Both the Wayland and the X11 paths read the compositor's or X server's
+device's PCI bus and ids without checking its bus. A device on another bus
+has no PCI information; for one on a bus libdrm doesn't know, such as Linux's
+faux bus (vkms since 6.14, and ghkms), the pointer is NULL, and every Vulkan
+program crashes in vkEnumeratePhysicalDevices (seen: Nautilus and vulkaninfo
+under GNOME on ghkms).
+---
+ src/vulkan/device-select-layer/device_select_wayland.c | 5 ++++-
+ src/vulkan/device-select-layer/device_select_x11.c     | 3 ++-
+ 2 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/vulkan/device-select-layer/device_select_wayland.c b/src/vulkan/device-select-layer/device_select_wayland.c
+index 29ead33ecb3..d0036aaed52 100644
+--- a/src/vulkan/device-select-layer/device_select_wayland.c
++++ b/src/vulkan/device-select-layer/device_select_wayland.c
+@@ -235,7 +235,10 @@ device_select_find_wayland_pci_default(struct device_pci_info *devices, uint32_t
+       target = info.drm_dev_info;
+    }
+ #endif
+-   if (target == NULL) {
++   /* The comparisons below read the device's PCI information, which a device on another bus
++    * (a platform device, or one on a bus libdrm doesn't know, such as Linux's faux bus that
++    * vkms sits on) doesn't have: its pointer may be NULL. */
++   if (target == NULL || target->bustype != DRM_BUS_PCI) {
+       goto done;
+    }
+ 
+diff --git a/src/vulkan/device-select-layer/device_select_x11.c b/src/vulkan/device-select-layer/device_select_x11.c
+index 44313aa7416..40e35d8543a 100644
+--- a/src/vulkan/device-select-layer/device_select_x11.c
++++ b/src/vulkan/device-select-layer/device_select_x11.c
+@@ -95,7 +95,8 @@ device_select_find_xcb_pci_default(struct device_pci_info *devices, uint32_t dev
+ 
+    int ret = drmGetDevice2(dri3_fd, 0, &xdev);
+    close(dri3_fd);
+-   if (ret < 0)
++   /* Only a PCI device has the information compared below; see device_select_wayland.c. */
++   if (ret < 0 || xdev->bustype != DRM_BUS_PCI)
+       goto out;
+ 
+    for (unsigned i = 0; i < device_count; i++) {
+-- 
+2.56.0.windows.4
+

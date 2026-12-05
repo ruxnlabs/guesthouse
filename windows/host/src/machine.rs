@@ -38,6 +38,7 @@ pub enum Desktop {
     Gnome,
     Plasma,
     Sway,
+    Hyprland,
 }
 
 impl Desktop {
@@ -47,6 +48,7 @@ impl Desktop {
             Desktop::Gnome => "gnome",
             Desktop::Plasma => "plasma",
             Desktop::Sway => "sway",
+            Desktop::Hyprland => "hyprland",
         }
     }
 }

@@ -1,0 +1,32 @@
+From f72999807d9dd97a709dfc00240b12fe71abaa2a Mon Sep 17 00:00:00 2001
+From: xnixy <x@ruxn.com>
+Date: Wed, 2 Dec 2026 16:32:56 -0800
+Subject: [PATCH 4/5] d3d12/ghkms: log each end-of-frame wait and how long it
+ took
+
+---
+ src/gallium/drivers/d3d12/d3d12_ghkms.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/d3d12/d3d12_ghkms.cpp b/src/gallium/drivers/d3d12/d3d12_ghkms.cpp
+index 7926b6666d5..c62955af7d9 100644
+--- a/src/gallium/drivers/d3d12/d3d12_ghkms.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_ghkms.cpp
+@@ -362,8 +362,12 @@ ghkms_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence, unsigne
+    }
+    struct pipe_fence_handle *done = NULL;
+    c->flush(pctx, &done, flags & ~PIPE_FLUSH_DEFERRED);
+-   if (done)
+-      pscreen->fence_finish(pscreen, pctx, done, OS_TIMEOUT_INFINITE);
++   int64_t start = os_time_get_nano();
++   bool finished = done && pscreen->fence_finish(pscreen, pctx, done, OS_TIMEOUT_INFINITE);
++   struct d3d12_ghkms *gh = ghkms_of(pscreen);
++   if (gh->debug)
++      fprintf(stderr, "ghkms: end of frame, fence %s, waited %.3f ms\n",
++              done ? (finished ? "done" : "not done") : "none", (os_time_get_nano() - start) / 1e6);
+    if (fence)
+       pscreen->fence_reference(pscreen, fence, done);
+    pscreen->fence_reference(pscreen, &done, NULL);
+-- 
+2.56.0.windows.4
+

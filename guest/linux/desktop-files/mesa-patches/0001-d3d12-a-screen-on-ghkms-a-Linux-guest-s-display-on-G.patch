@@ -1,0 +1,675 @@
+From 868d17052b906e15d927932a55be089ffdbe60ba Mon Sep 17 00:00:00 2001
+From: xnixy <x@ruxn.com>
+Date: Wed, 2 Dec 2026 16:13:37 -0800
+Subject: [PATCH 1/5] d3d12: a screen on ghkms, a Linux guest's display on
+ Guesthouse's Windows host
+
+ghkms's buffers are D3D12 resources shared through dxgkrnl. A screen opened on a ghkms fd is a
+d3d12 screen whose DRM handles stand for dxg resource fds: a GEM handle comes from IMPORTing the
+resource's dxg fd, a dma-buf is PRIME of it, and an incoming dma-buf is EXPORTed back to a dxg fd
+that d3d12 opens. Scanout buffers are made shared instead of row-major. A D3D12 fence can't leave
+its process on stock dxgkrnl, so an end-of-frame flush waits for the GPU.
+---
+ include/drm-uapi/ghkms_drm.h                  | 123 ++++++
+ .../auxiliary/pipe-loader/pipe_loader_drm.c   |   1 +
+ .../auxiliary/target-helpers/drm_helper.h     |  16 +
+ .../target-helpers/drm_helper_public.h        |   1 +
+ src/gallium/drivers/d3d12/d3d12_ghkms.cpp     | 417 ++++++++++++++++++
+ src/gallium/drivers/d3d12/d3d12_public.h      |   7 +
+ src/gallium/drivers/d3d12/d3d12_screen.h      |   1 +
+ src/gallium/drivers/d3d12/meson.build         |   4 +
+ 8 files changed, 570 insertions(+)
+ create mode 100644 include/drm-uapi/ghkms_drm.h
+ create mode 100644 src/gallium/drivers/d3d12/d3d12_ghkms.cpp
+
+diff --git a/include/drm-uapi/ghkms_drm.h b/include/drm-uapi/ghkms_drm.h
+new file mode 100644
+index 00000000000..7fd5c8f7e25
+--- /dev/null
++++ b/include/drm-uapi/ghkms_drm.h
+@@ -0,0 +1,123 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * ghkms: the display of a Linux guest on Guesthouse's Windows host. Its buffers are D3D12
++ * resources shared through dxgkrnl (each one a "dxgresource" file), so a compositor draws on the
++ * host's GPU and the presenter hands the same buffers to the host, with nothing copied.
++ *
++ * Who uses what:
++ *   Mesa (any process, render node too): IMPORT a dxg resource fd as a GEM handle, EXPORT it back.
++ *   The presenter (root, one at a time): PRESENTER to be told of each commit, SCANOUT to read
++ *   what is on the screen, MODE to set the screen's size from the viewer's window.
++ *   Anyone: INFO.
++ */
++#ifndef GHKMS_DRM_H
++#define GHKMS_DRM_H
++
++#include "drm.h"
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++#define GHKMS_VERSION 1
++
++/*
++ * A buffer that lives on the GPU as a D3D12 resource, laid out as D3D12 chose: the CPU can't read
++ * it, and only another D3D12 user of the same adapter can. Vendor 0xf7 is not one the kernel
++ * assigns; this modifier never leaves the guest.
++ */
++#define GHKMS_FORMAT_MOD_D3D12 ((((__u64)0xf7) << 56) | 1)
++
++/* IMPORT: a dxg resource fd (D3D12 CreateSharedHandle) -> a GEM handle. The fd stays the caller's. */
++struct drm_ghkms_import {
++	__s32 fd;
++	__u32 width;
++	__u32 height;
++	__u32 format;		/* DRM_FORMAT_* */
++	__u32 pitch;		/* bytes a row, as the CPU would see it; used for the object's size */
++	__u32 handle;		/* out */
++	__u64 modifier;		/* GHKMS_FORMAT_MOD_D3D12 */
++};
++
++/* EXPORT: a GEM handle made by IMPORT -> a new fd to the same dxg resource. */
++struct drm_ghkms_export {
++	__u32 handle;
++	__s32 fd;		/* out, close-on-exec */
++};
++
++#define GHKMS_PRESENTER_DETACH (-1)
++
++/* PRESENTER: an eventfd signalled after each commit and each mode change; -1 lets go. */
++struct drm_ghkms_presenter {
++	__s32 event_fd;
++	__u32 pad;
++	__u64 adapter_luid;	/* the adapter the host shows, reported by INFO */
++};
++
++#define GHKMS_BUFFER_NONE 0
++#define GHKMS_BUFFER_D3D12 1	/* EXPORT gives its dxg fd */
++#define GHKMS_BUFFER_MEMORY 2	/* a dumb buffer: PRIME gives a dma-buf the CPU can map */
++
++struct drm_ghkms_plane {
++	__u64 buffer_id;	/* the same buffer has the same id for as long as it lives */
++	__u32 kind;		/* GHKMS_BUFFER_* */
++	__u32 handle;		/* a new GEM handle in the caller's file, or 0; the caller closes it */
++	__u32 width;
++	__u32 height;
++	__u32 format;
++	__u32 pitch;
++	__u64 modifier;
++	__s32 x;		/* where it is on the screen */
++	__s32 y;
++};
++
++/* SCANOUT: what the last commit put on the screen. */
++struct drm_ghkms_scanout {
++	__u64 sequence;		/* counts commits */
++	__u32 width;		/* the mode's */
++	__u32 height;
++	struct drm_ghkms_plane primary;
++	struct drm_ghkms_plane cursor;
++};
++
++/* MODE: the size and refresh the compositor is offered first. A hotplug event follows. */
++struct drm_ghkms_mode {
++	__u32 width;
++	__u32 height;
++	__u32 refresh;		/* Hz */
++	__u32 pad;
++};
++
++#define GHKMS_INFO_PRESENTER (1 << 0)
++
++struct drm_ghkms_info {
++	__u32 version;		/* GHKMS_VERSION */
++	__u32 flags;		/* GHKMS_INFO_* */
++	__u64 adapter_luid;	/* 0 until a presenter says */
++};
++
++#define DRM_GHKMS_IMPORT	0x00
++#define DRM_GHKMS_EXPORT	0x01
++#define DRM_GHKMS_PRESENTER	0x02
++#define DRM_GHKMS_SCANOUT	0x03
++#define DRM_GHKMS_MODE		0x04
++#define DRM_GHKMS_INFO		0x05
++
++#define DRM_IOCTL_GHKMS_IMPORT \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_GHKMS_IMPORT, struct drm_ghkms_import)
++#define DRM_IOCTL_GHKMS_EXPORT \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_GHKMS_EXPORT, struct drm_ghkms_export)
++#define DRM_IOCTL_GHKMS_PRESENTER \
++	DRM_IOW(DRM_COMMAND_BASE + DRM_GHKMS_PRESENTER, struct drm_ghkms_presenter)
++#define DRM_IOCTL_GHKMS_SCANOUT \
++	DRM_IOR(DRM_COMMAND_BASE + DRM_GHKMS_SCANOUT, struct drm_ghkms_scanout)
++#define DRM_IOCTL_GHKMS_MODE \
++	DRM_IOW(DRM_COMMAND_BASE + DRM_GHKMS_MODE, struct drm_ghkms_mode)
++#define DRM_IOCTL_GHKMS_INFO \
++	DRM_IOR(DRM_COMMAND_BASE + DRM_GHKMS_INFO, struct drm_ghkms_info)
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif
+diff --git a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
+index dc631b4c86d..53c83d111b3 100644
+--- a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
++++ b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
+@@ -89,6 +89,7 @@ static const struct drm_driver_descriptor *driver_descriptors[] = {
+    &tegra_driver_descriptor,
+    &lima_driver_descriptor,
+    &zink_driver_descriptor,
++   &ghkms_driver_descriptor,
+    &kmsro_driver_descriptor,
+ };
+ 
+diff --git a/src/gallium/auxiliary/target-helpers/drm_helper.h b/src/gallium/auxiliary/target-helpers/drm_helper.h
+index 65481b37ce3..7908db48a14 100644
+--- a/src/gallium/auxiliary/target-helpers/drm_helper.h
++++ b/src/gallium/auxiliary/target-helpers/drm_helper.h
+@@ -434,6 +434,22 @@ DRM_DRIVER_DESCRIPTOR(zink, zink_driconf, ARRAY_SIZE(zink_driconf))
+ DRM_DRIVER_DESCRIPTOR_STUB(zink)
+ #endif
+ 
++#if defined(GALLIUM_D3D12) && !defined(_WIN32)
++#include "d3d12/d3d12_public.h"
++
++/* ghkms: a Linux guest's display on Guesthouse's Windows host, drawn by d3d12 through dxgkrnl. */
++static struct pipe_screen *
++pipe_ghkms_create_screen(int fd, const struct pipe_screen_config *config)
++{
++   struct pipe_screen *screen = d3d12_ghkms_screen_create(fd, config);
++   return screen ? debug_screen_wrap(screen) : NULL;
++}
++DRM_DRIVER_DESCRIPTOR(ghkms, NULL, 0)
++
++#else
++DRM_DRIVER_DESCRIPTOR_STUB(ghkms)
++#endif
++
+ #ifdef GALLIUM_ROCKET
+ #include "rocket/drm/rkt_drm_public.h"
+ 
+diff --git a/src/gallium/auxiliary/target-helpers/drm_helper_public.h b/src/gallium/auxiliary/target-helpers/drm_helper_public.h
+index fe0e12280f6..e8d88c52638 100644
+--- a/src/gallium/auxiliary/target-helpers/drm_helper_public.h
++++ b/src/gallium/auxiliary/target-helpers/drm_helper_public.h
+@@ -27,6 +27,7 @@ extern const struct drm_driver_descriptor ethosu_driver_descriptor;
+ extern const struct drm_driver_descriptor tegra_driver_descriptor;
+ extern const struct drm_driver_descriptor lima_driver_descriptor;
+ extern const struct drm_driver_descriptor zink_driver_descriptor;
++extern const struct drm_driver_descriptor ghkms_driver_descriptor;
+ extern const struct drm_driver_descriptor kmsro_driver_descriptor;
+ 
+ #endif /* _DRM_HELPER_PUBLIC_H */
+diff --git a/src/gallium/drivers/d3d12/d3d12_ghkms.cpp b/src/gallium/drivers/d3d12/d3d12_ghkms.cpp
+new file mode 100644
+index 00000000000..0041727bf7a
+--- /dev/null
++++ b/src/gallium/drivers/d3d12/d3d12_ghkms.cpp
+@@ -0,0 +1,417 @@
++/*
++ * Copyright © Guesthouse contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * d3d12 on ghkms, the display of a Linux guest on Guesthouse's Windows host. ghkms's buffers are
++ * D3D12 resources shared through dxgkrnl, so this screen is an ordinary d3d12 screen whose DRM
++ * handles are translated: a GEM handle or a dma-buf on the ghkms fd stands for a dxg resource fd,
++ * which d3d12 already makes (CreateSharedHandle) and opens (OpenSharedHandle) as its "FD" handle.
++ *
++ *  - get_handle(KMS or FD): the resource's dxg fd is IMPORTed into ghkms once; the GEM handle is
++ *    kept for the resource's life, and a dma-buf is PRIME of it.
++ *  - from_handle(FD, a dma-buf): PRIME gives the GEM handle, ghkms EXPORTs its dxg fd, d3d12 opens it.
++ *  - Scanout buffers are made shared instead of row-major: nothing on the CPU reads them.
++ *  - A D3D12 fence can't leave its process on stock dxgkrnl, so an end-of-frame flush waits for
++ *    the GPU before a buffer is handed to the display or to another process. A wait, not a copy.
++ */
++
++#include "d3d12_public.h"
++#include "d3d12_screen.h"
++
++#include "frontend/sw_winsys.h"
++#include "frontend/winsys_handle.h"
++#include "pipe/p_context.h"
++#include "pipe/p_screen.h"
++#include "pipe/p_state.h"
++#include "util/format/u_format.h"
++#include "util/hash_table.h"
++#include "util/os_time.h"
++#include "util/simple_mtx.h"
++#include "util/u_memory.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <xf86drm.h>
++
++#include "drm-uapi/drm_fourcc.h"
++#include "drm-uapi/ghkms_drm.h"
++
++struct ghkms_winsys {
++   struct sw_winsys base;
++   int fd;
++};
++
++/* A GEM handle on the ghkms fd and how many resources stand on it. */
++struct ghkms_handle {
++   uint32_t handle;
++   unsigned users;
++};
++
++struct d3d12_ghkms {
++   int fd;
++   struct ghkms_winsys *winsys;
++   simple_mtx_t lock;
++   struct hash_table *of_resource;   /* pipe_resource -> ghkms_handle */
++   struct hash_table *by_handle;     /* GEM handle -> ghkms_handle */
++   struct hash_table *contexts;      /* pipe_context -> its own flush and destroy */
++
++   void (*destroy)(struct pipe_screen *);
++   struct pipe_context *(*context_create)(struct pipe_screen *, void *, unsigned);
++   struct pipe_resource *(*resource_create)(struct pipe_screen *, const struct pipe_resource *);
++   struct pipe_resource *(*resource_from_handle)(struct pipe_screen *, const struct pipe_resource *,
++                                                 struct winsys_handle *, unsigned);
++   bool (*resource_get_handle)(struct pipe_screen *, struct pipe_context *, struct pipe_resource *,
++                               struct winsys_handle *, unsigned);
++   void (*resource_destroy)(struct pipe_screen *, struct pipe_resource *);
++};
++
++struct ghkms_context {
++   void (*flush)(struct pipe_context *, struct pipe_fence_handle **, unsigned);
++   void (*destroy)(struct pipe_context *);
++};
++
++static struct d3d12_ghkms *
++ghkms_of(struct pipe_screen *pscreen)
++{
++   return d3d12_screen(pscreen)->ghkms;
++}
++
++/* The winsys d3d12 asks about display targets and the screen's fd: none, and ghkms's. */
++
++static bool
++ghkms_ws_displaytarget_format_supported(struct sw_winsys *ws, unsigned usage, enum pipe_format format)
++{
++   return false;
++}
++
++static int
++ghkms_ws_get_fd(struct sw_winsys *ws)
++{
++   return ((struct ghkms_winsys *)ws)->fd;
++}
++
++static void
++ghkms_ws_destroy(struct sw_winsys *ws)
++{
++   FREE(ws);
++}
++
++/* Handles */
++
++static uint32_t
++ghkms_fourcc(enum pipe_format format)
++{
++   switch (format) {
++   case PIPE_FORMAT_B8G8R8A8_UNORM: return DRM_FORMAT_ARGB8888;
++   case PIPE_FORMAT_B8G8R8X8_UNORM: return DRM_FORMAT_XRGB8888;
++   case PIPE_FORMAT_R8G8B8A8_UNORM: return DRM_FORMAT_ABGR8888;
++   case PIPE_FORMAT_R8G8B8X8_UNORM: return DRM_FORMAT_XBGR8888;
++   default: return 0;
++   }
++}
++
++static uint32_t
++ghkms_pitch(struct pipe_resource *res)
++{
++   return res->width0 * MAX2(util_format_get_blocksize(res->format), 1);
++}
++
++/* Under lock: one more user of a GEM handle, made known if it's new. */
++static struct ghkms_handle *
++ghkms_hold(struct d3d12_ghkms *gh, uint32_t handle)
++{
++   struct hash_entry *e = _mesa_hash_table_search(gh->by_handle, (void *)(uintptr_t)handle);
++   struct ghkms_handle *h;
++   if (e) {
++      h = (struct ghkms_handle *)e->data;
++   } else {
++      h = CALLOC_STRUCT(ghkms_handle);
++      if (!h)
++         return NULL;
++      h->handle = handle;
++      _mesa_hash_table_insert(gh->by_handle, (void *)(uintptr_t)handle, h);
++   }
++   h->users++;
++   return h;
++}
++
++/* Under lock: one user fewer; the last closes the handle. */
++static void
++ghkms_release(struct d3d12_ghkms *gh, struct ghkms_handle *h)
++{
++   if (--h->users)
++      return;
++   _mesa_hash_table_remove_key(gh->by_handle, (void *)(uintptr_t)h->handle);
++   drmCloseBufferHandle(gh->fd, h->handle);
++   FREE(h);
++}
++
++/* The resource's GEM handle on the ghkms fd, imported the first time. 0 if it can't be. */
++static uint32_t
++ghkms_handle_of(struct pipe_screen *pscreen, struct pipe_resource *res)
++{
++   struct d3d12_ghkms *gh = ghkms_of(pscreen);
++   uint32_t handle = 0;
++
++   simple_mtx_lock(&gh->lock);
++   struct hash_entry *e = _mesa_hash_table_search(gh->of_resource, res);
++   if (e) {
++      handle = ((struct ghkms_handle *)e->data)->handle;
++      simple_mtx_unlock(&gh->lock);
++      return handle;
++   }
++
++   struct winsys_handle dxg = {};
++   dxg.type = WINSYS_HANDLE_TYPE_FD;
++   if (gh->resource_get_handle(pscreen, NULL, res, &dxg, 0)) {
++      struct drm_ghkms_import import = {};
++      import.fd = (int)dxg.handle;
++      import.width = res->width0;
++      import.height = res->height0;
++      import.format = ghkms_fourcc(res->format);
++      import.pitch = ghkms_pitch(res);
++      import.modifier = GHKMS_FORMAT_MOD_D3D12;
++      if (drmIoctl(gh->fd, DRM_IOCTL_GHKMS_IMPORT, &import) == 0) {
++         struct ghkms_handle *h = ghkms_hold(gh, import.handle);
++         if (h) {
++            _mesa_hash_table_insert(gh->of_resource, res, h);
++            handle = import.handle;
++         } else {
++            drmCloseBufferHandle(gh->fd, import.handle);
++         }
++      }
++      close((int)dxg.handle);
++   }
++   simple_mtx_unlock(&gh->lock);
++   return handle;
++}
++
++static bool
++ghkms_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
++                          struct pipe_resource *res, struct winsys_handle *whandle, unsigned usage)
++{
++   struct d3d12_ghkms *gh = ghkms_of(pscreen);
++
++   if (whandle->type != WINSYS_HANDLE_TYPE_KMS && whandle->type != WINSYS_HANDLE_TYPE_FD)
++      return gh->resource_get_handle(pscreen, pctx, res, whandle, usage);
++
++   uint32_t handle = ghkms_handle_of(pscreen, res);
++   if (!handle)
++      return false;
++   if (whandle->type == WINSYS_HANDLE_TYPE_FD) {
++      int dmabuf = -1;
++      if (drmPrimeHandleToFD(gh->fd, handle, DRM_CLOEXEC | DRM_RDWR, &dmabuf))
++         return false;
++      whandle->handle = dmabuf;
++   } else {
++      whandle->handle = handle;
++   }
++   whandle->stride = ghkms_pitch(res);
++   whandle->offset = 0;
++   whandle->format = res->format;
++   /* The layout is D3D12's own; nothing outside asks for it by name, so it stays implicit. */
++   whandle->modifier = DRM_FORMAT_MOD_INVALID;
++   return true;
++}
++
++static struct pipe_resource *
++ghkms_resource_from_handle(struct pipe_screen *pscreen, const struct pipe_resource *templ,
++                           struct winsys_handle *whandle, unsigned usage)
++{
++   struct d3d12_ghkms *gh = ghkms_of(pscreen);
++   uint32_t handle;
++
++   if (whandle->type == WINSYS_HANDLE_TYPE_FD) {
++      if (drmPrimeFDToHandle(gh->fd, (int)whandle->handle, &handle))
++         return NULL;
++   } else if (whandle->type == WINSYS_HANDLE_TYPE_KMS) {
++      handle = whandle->handle;
++   } else {
++      return gh->resource_from_handle(pscreen, templ, whandle, usage);
++   }
++
++   struct drm_ghkms_export exported = {};
++   exported.handle = handle;
++   if (drmIoctl(gh->fd, DRM_IOCTL_GHKMS_EXPORT, &exported))
++      return NULL;
++
++   struct winsys_handle dxg = *whandle;
++   dxg.type = WINSYS_HANDLE_TYPE_FD;
++   dxg.handle = exported.fd;
++   struct pipe_resource *res = gh->resource_from_handle(pscreen, templ, &dxg, usage);
++   close(exported.fd);
++   if (!res)
++      return NULL;
++
++   simple_mtx_lock(&gh->lock);
++   struct ghkms_handle *h = ghkms_hold(gh, handle);
++   if (h)
++      _mesa_hash_table_insert(gh->of_resource, res, h);
++   simple_mtx_unlock(&gh->lock);
++   return res;
++}
++
++static struct pipe_resource *
++ghkms_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *templ)
++{
++   struct d3d12_ghkms *gh = ghkms_of(pscreen);
++   struct pipe_resource t = *templ;
++
++   if (t.bind & PIPE_BIND_SCANOUT)
++      t.bind = (t.bind & ~PIPE_BIND_SCANOUT) | PIPE_BIND_SHARED;
++   return gh->resource_create(pscreen, &t);
++}
++
++static void
++ghkms_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *res)
++{
++   struct d3d12_ghkms *gh = ghkms_of(pscreen);
++
++   simple_mtx_lock(&gh->lock);
++   struct hash_entry *e = _mesa_hash_table_search(gh->of_resource, res);
++   if (e) {
++      struct ghkms_handle *h = (struct ghkms_handle *)e->data;
++      _mesa_hash_table_remove(gh->of_resource, e);
++      ghkms_release(gh, h);
++   }
++   simple_mtx_unlock(&gh->lock);
++   gh->resource_destroy(pscreen, res);
++}
++
++/* Contexts: an end-of-frame flush returns once the GPU has done the frame. */
++
++static struct ghkms_context *
++ghkms_context_of(struct pipe_context *pctx)
++{
++   struct d3d12_ghkms *gh = ghkms_of(pctx->screen);
++   simple_mtx_lock(&gh->lock);
++   struct hash_entry *e = _mesa_hash_table_search(gh->contexts, pctx);
++   simple_mtx_unlock(&gh->lock);
++   return e ? (struct ghkms_context *)e->data : NULL;
++}
++
++static void
++ghkms_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence, unsigned flags)
++{
++   struct ghkms_context *c = ghkms_context_of(pctx);
++   struct pipe_screen *pscreen = pctx->screen;
++
++   if (!(flags & PIPE_FLUSH_END_OF_FRAME)) {
++      c->flush(pctx, fence, flags);
++      return;
++   }
++   struct pipe_fence_handle *done = NULL;
++   c->flush(pctx, &done, flags & ~PIPE_FLUSH_DEFERRED);
++   if (done)
++      pscreen->fence_finish(pscreen, pctx, done, OS_TIMEOUT_INFINITE);
++   if (fence)
++      pscreen->fence_reference(pscreen, fence, done);
++   pscreen->fence_reference(pscreen, &done, NULL);
++}
++
++static void
++ghkms_context_destroy(struct pipe_context *pctx)
++{
++   struct d3d12_ghkms *gh = ghkms_of(pctx->screen);
++   struct ghkms_context *c = ghkms_context_of(pctx);
++   void (*destroy)(struct pipe_context *) = c->destroy;
++
++   simple_mtx_lock(&gh->lock);
++   _mesa_hash_table_remove_key(gh->contexts, pctx);
++   simple_mtx_unlock(&gh->lock);
++   FREE(c);
++   destroy(pctx);
++}
++
++static struct pipe_context *
++ghkms_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
++{
++   struct d3d12_ghkms *gh = ghkms_of(pscreen);
++   struct pipe_context *pctx = gh->context_create(pscreen, priv, flags);
++   if (!pctx)
++      return NULL;
++
++   struct ghkms_context *c = CALLOC_STRUCT(ghkms_context);
++   if (!c) {
++      pctx->destroy(pctx);
++      return NULL;
++   }
++   c->flush = pctx->flush;
++   c->destroy = pctx->destroy;
++   simple_mtx_lock(&gh->lock);
++   _mesa_hash_table_insert(gh->contexts, pctx, c);
++   simple_mtx_unlock(&gh->lock);
++   pctx->flush = ghkms_flush;
++   pctx->destroy = ghkms_context_destroy;
++   return pctx;
++}
++
++static void
++ghkms_screen_destroy(struct pipe_screen *pscreen)
++{
++   struct d3d12_ghkms *gh = ghkms_of(pscreen);
++
++   gh->destroy(pscreen);
++   hash_table_foreach(gh->by_handle, e)
++      FREE(e->data);
++   _mesa_hash_table_destroy(gh->by_handle, NULL);
++   _mesa_hash_table_destroy(gh->of_resource, NULL);
++   _mesa_hash_table_destroy(gh->contexts, NULL);
++   simple_mtx_destroy(&gh->lock);
++   ghkms_ws_destroy(&gh->winsys->base);
++   FREE(gh);
++}
++
++struct pipe_screen *
++d3d12_ghkms_screen_create(int fd, const struct pipe_screen_config *config)
++{
++   struct drm_ghkms_info info = {};
++   if (drmIoctl(fd, DRM_IOCTL_GHKMS_INFO, &info) || info.version != GHKMS_VERSION)
++      return NULL;
++
++   struct ghkms_winsys *ws = CALLOC_STRUCT(ghkms_winsys);
++   struct d3d12_ghkms *gh = CALLOC_STRUCT(d3d12_ghkms);
++   if (!ws || !gh) {
++      FREE(ws);
++      FREE(gh);
++      return NULL;
++   }
++   ws->base.is_displaytarget_format_supported = ghkms_ws_displaytarget_format_supported;
++   ws->base.get_fd = ghkms_ws_get_fd;
++   ws->base.destroy = ghkms_ws_destroy;
++   ws->fd = fd;
++
++   /* The adapter the presenter shows; before there is one, the first hardware adapter. */
++   LUID luid = {};
++   luid.LowPart = (DWORD)(info.adapter_luid & 0xffffffff);
++   luid.HighPart = (LONG)(info.adapter_luid >> 32);
++   struct pipe_screen *pscreen = d3d12_create_dxcore_screen(&ws->base, info.adapter_luid ? &luid : NULL);
++   if (!pscreen) {
++      FREE(ws);
++      FREE(gh);
++      return NULL;
++   }
++
++   gh->fd = fd;
++   gh->winsys = ws;
++   simple_mtx_init(&gh->lock, mtx_plain);
++   gh->of_resource = _mesa_pointer_hash_table_create(NULL);
++   gh->by_handle = _mesa_pointer_hash_table_create(NULL);
++   gh->contexts = _mesa_pointer_hash_table_create(NULL);
++   d3d12_screen(pscreen)->ghkms = gh;
++
++   gh->destroy = pscreen->destroy;
++   gh->context_create = pscreen->context_create;
++   gh->resource_create = pscreen->resource_create;
++   gh->resource_from_handle = pscreen->resource_from_handle;
++   gh->resource_get_handle = pscreen->resource_get_handle;
++   gh->resource_destroy = pscreen->resource_destroy;
++   pscreen->destroy = ghkms_screen_destroy;
++   pscreen->context_create = ghkms_context_create;
++   pscreen->resource_create = ghkms_resource_create;
++   pscreen->resource_from_handle = ghkms_resource_from_handle;
++   pscreen->resource_get_handle = ghkms_resource_get_handle;
++   pscreen->resource_destroy = ghkms_resource_destroy;
++   return pscreen;
++}
+diff --git a/src/gallium/drivers/d3d12/d3d12_public.h b/src/gallium/drivers/d3d12/d3d12_public.h
+index 95b6a61552f..0b4628ac46c 100644
+--- a/src/gallium/drivers/d3d12/d3d12_public.h
++++ b/src/gallium/drivers/d3d12/d3d12_public.h
+@@ -48,6 +48,13 @@ d3d12_create_dxcore_screen_from_d3d12_device(struct sw_winsys *winsys, IUnknown*
+ struct pipe_screen *
+ d3d12_create_dxcore_screen(struct sw_winsys *winsys, LUID *adapter_luid);
+ 
++#ifndef _WIN32
++struct pipe_screen_config;
++
++struct pipe_screen *
++d3d12_ghkms_screen_create(int fd, const struct pipe_screen_config *config);
++#endif
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/gallium/drivers/d3d12/d3d12_screen.h b/src/gallium/drivers/d3d12/d3d12_screen.h
+index d5d8e902642..088c2b419fb 100644
+--- a/src/gallium/drivers/d3d12/d3d12_screen.h
++++ b/src/gallium/drivers/d3d12/d3d12_screen.h
+@@ -70,6 +70,7 @@ struct d3d12_memory_info {
+ struct d3d12_screen {
+    struct pipe_screen base;
+    struct sw_winsys *winsys;
++   struct d3d12_ghkms *ghkms;   /* set on a ghkms screen, d3d12_ghkms.cpp */
+    LUID adapter_luid;
+    char driver_uuid[PIPE_UUID_SIZE];
+    char device_uuid[PIPE_UUID_SIZE];
+diff --git a/src/gallium/drivers/d3d12/meson.build b/src/gallium/drivers/d3d12/meson.build
+index d0ad7b3a75c..a03474a56d0 100644
+--- a/src/gallium/drivers/d3d12/meson.build
++++ b/src/gallium/drivers/d3d12/meson.build
+@@ -149,6 +149,10 @@ if is_xbox == false
+ endif
+ 
+ libd3d12_deps = [dep_dxheaders, idep_mesautil]
++if host_machine.system() != 'windows'
++  files_libd3d12 += files('d3d12_ghkms.cpp')
++  libd3d12_deps += dep_libdrm
++endif
+ if with_gallium_d3d12_graphics
+   libd3d12_deps += [idep_nir_headers, idep_libdxil_compiler]
+ endif
+-- 
+2.56.0.windows.4
+

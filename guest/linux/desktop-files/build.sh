@@ -1,6 +1,6 @@
 #!/bin/bash
-# Builds a Linux release's desktop files for the Windows host, in a guest of that release (Ubuntu or
-# Fedora), as root: Guesthouse's Mesa (upstream Mesa with the ghkms patches, d3d12 and Dozen) packed
+# Builds a Linux release's desktop files for the Windows host, in a guest of that release (Ubuntu,
+# Fedora, Debian or Arch), as root: Guesthouse's Mesa (upstream Mesa with the ghkms patches, d3d12 and Dozen) packed
 # as ghkms-mesa.tar.gz, beside the presenter if one is given. They go in OUT/DISTRO-RELEASE, the
 # folder windows-setup.ps1 -DesktopFiles packs and the service looks in for a machine made with a
 # desktop on that release (guest\linux-desktop\DISTRO-RELEASE beside it).
@@ -35,8 +35,24 @@ fedora)
     dnf builddep -y mesa
     libdir=lib64
     ;;
+debian)
+    # Debian has no build of it beside the service: a Debian guest's desktop.sh runs this as it installs.
+    export DEBIAN_FRONTEND=noninteractive
+    sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources 2> /dev/null || true
+    if [ -f /etc/apt/sources.list ]; then sed -i 's/^deb \(.*\)$/deb \1\ndeb-src \1/' /etc/apt/sources.list; fi
+    apt-get update -q
+    apt-get build-dep -y -q mesa
+    apt-get install -y -q git meson ninja-build
+    libdir=lib/x86_64-linux-gnu
+    ;;
+arch)
+    # A rolling release: its Mesa is built on the guest as it installs, against its own LLVM, as a
+    # build made ahead would stop loading at Arch's next LLVM.
+    pacman -S --needed --noconfirm base-devel git meson ninja python-mako python-packaging python-yaml         glslang libclc llvm clang spirv-llvm-translator spirv-tools wayland wayland-protocols libdrm         libglvnd libx11 libxcb libxext libxfixes libxrandr libxshmfence libxxf86vm libxdamage expat zstd         elfutils lm_sensors libdisplay-info
+    libdir=lib
+    ;;
 *)
-    echo "build.sh: $ID isn't a release Guesthouse's desktops are made for (Ubuntu, Fedora)." >&2
+    echo "build.sh: $ID isn't a release Guesthouse's desktops are made for (Ubuntu, Fedora, Debian, Arch)." >&2
     exit 1
     ;;
 esac

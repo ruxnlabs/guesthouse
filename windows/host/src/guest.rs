@@ -237,23 +237,31 @@ pub mod linux {
         text.replace("\r\n", "\n")
     }
 
-    /// Which Linux an installer ISO is, by the kernel its boot menu starts. Both install with no
-    /// questions from the files disk and then run the same scripts (`install.sh`, `gpu.sh`).
+    /// Which Linux an installer ISO is, by the kernel its boot menu starts. Each installs with no
+    /// questions from the files disk and then runs the same scripts (`install.sh`, `gpu.sh`).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Distro {
         Ubuntu,
         Fedora,
+        Debian,
+        Arch,
     }
 
     impl Distro {
+        pub const ALL: [Distro; 4] = [Distro::Ubuntu, Distro::Fedora, Distro::Debian, Distro::Arch];
+
         #[allow(clippy::disallowed_methods)] // the host's own ISO, not a guest's disk
         pub fn of(iso_root: &std::path::Path) -> Option<Distro> {
-            if iso_root.join(INSTALLER_KERNEL).is_file() {
-                Some(Distro::Ubuntu)
-            } else if iso_root.join(super::fedora::INSTALLER_KERNEL).is_file() {
-                Some(Distro::Fedora)
-            } else {
-                None
+            Self::ALL.into_iter().find(|distro| iso_root.join(distro.kernel()).is_file())
+        }
+
+        /// The installer's kernel on its ISO.
+        pub fn kernel(self) -> &'static str {
+            match self {
+                Distro::Ubuntu => INSTALLER_KERNEL,
+                Distro::Fedora => super::fedora::INSTALLER_KERNEL,
+                Distro::Debian => super::debian::INSTALLER_KERNEL,
+                Distro::Arch => super::arch::INSTALLER_KERNEL,
             }
         }
 
@@ -261,6 +269,18 @@ pub mod linux {
             match self {
                 Distro::Ubuntu => "Ubuntu",
                 Distro::Fedora => "Fedora",
+                Distro::Debian => "Debian",
+                Distro::Arch => "Arch Linux",
+            }
+        }
+
+        /// Its `ID` in os-release, which also names its desktop files' folder.
+        pub fn word(self) -> &'static str {
+            match self {
+                Distro::Ubuntu => "ubuntu",
+                Distro::Fedora => "fedora",
+                Distro::Debian => "debian",
+                Distro::Arch => "arch",
             }
         }
 
@@ -268,10 +288,15 @@ pub mod linux {
             match self {
                 Distro::Ubuntu => INSTALLER_INITRD,
                 Distro::Fedora => super::fedora::INSTALLER_INITRD,
+                Distro::Debian => super::debian::INSTALLER_INITRD,
+                Distro::Arch => super::arch::INSTALLER_INITRD,
             }
         }
     }
 }
+
+pub mod arch;
+pub mod debian;
 
 /// What a Fedora guest's files disk holds besides the scripts it shares with Ubuntu: a boot menu
 /// for Fedora's installer and its kickstart, Fedora's answer file.

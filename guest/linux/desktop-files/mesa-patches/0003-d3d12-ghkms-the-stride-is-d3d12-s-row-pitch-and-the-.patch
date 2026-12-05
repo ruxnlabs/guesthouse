@@ -1,0 +1,88 @@
+From 5ef104dc01d6ce4ffcfe9a831de627afcbde72ce Mon Sep 17 00:00:00 2001
+From: xnixy <x@ruxn.com>
+Date: Wed, 2 Dec 2026 16:28:20 -0800
+Subject: [PATCH 3/5] d3d12/ghkms: the stride is d3d12's row pitch, and the
+ handles are logged
+
+An importer checks that stride * height fits the dma-buf (KWin refused a client's buffer with
+"invalid buffer stride of height for plane 0"): the pitch given to ghkms, and so the dma-buf's
+size, is now the row pitch d3d12 reports, which is also the stride the client sends.
+---
+ src/gallium/drivers/d3d12/d3d12_ghkms.cpp | 29 +++++++++++++++++++----
+ 1 file changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/src/gallium/drivers/d3d12/d3d12_ghkms.cpp b/src/gallium/drivers/d3d12/d3d12_ghkms.cpp
+index 051d80b4ec7..7926b6666d5 100644
+--- a/src/gallium/drivers/d3d12/d3d12_ghkms.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_ghkms.cpp
+@@ -116,9 +116,18 @@ ghkms_fourcc(enum pipe_format format)
+    }
+ }
+ 
++/*
++ * The row pitch d3d12 reports for the resource (its copyable footprint, rows aligned to 256
++ * bytes), so the size ghkms gives the dma-buf covers stride * height as importers check it.
++ */
+ static uint32_t
+-ghkms_pitch(struct pipe_resource *res)
++ghkms_pitch(struct pipe_screen *pscreen, struct pipe_resource *res)
+ {
++   uint64_t stride = 0;
++   if (pscreen->resource_get_param &&
++       pscreen->resource_get_param(pscreen, NULL, res, 0, 0, 0, PIPE_RESOURCE_PARAM_STRIDE, 0, &stride) &&
++       stride)
++      return (uint32_t)stride;
+    return res->width0 * MAX2(util_format_get_blocksize(res->format), 1);
+ }
+ 
+@@ -175,7 +184,7 @@ ghkms_handle_of(struct pipe_screen *pscreen, struct pipe_resource *res)
+       import.width = res->width0;
+       import.height = res->height0;
+       import.format = ghkms_fourcc(res->format);
+-      import.pitch = ghkms_pitch(res);
++      import.pitch = ghkms_pitch(pscreen, res);
+       import.modifier = GHKMS_FORMAT_MOD_D3D12;
+       if (drmIoctl(gh->fd, DRM_IOCTL_GHKMS_IMPORT, &import) == 0) {
+          struct ghkms_handle *h = ghkms_hold(gh, import.handle);
+@@ -212,9 +221,13 @@ ghkms_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx
+    } else {
+       whandle->handle = handle;
+    }
+-   whandle->stride = ghkms_pitch(res);
++   whandle->stride = ghkms_pitch(pscreen, res);
+    whandle->offset = 0;
+    whandle->format = res->format;
++   if (gh->debug)
++      fprintf(stderr, "ghkms: get_handle %s %s %ux%u -> handle %u\n",
++              whandle->type == WINSYS_HANDLE_TYPE_FD ? "dma-buf" : "kms",
++              util_format_short_name(res->format), res->width0, res->height0, handle);
+    /* The layout is D3D12's own; nothing outside asks for it by name, so it stays implicit. */
+    whandle->modifier = DRM_FORMAT_MOD_INVALID;
+    return true;
+@@ -238,14 +251,22 @@ ghkms_resource_from_handle(struct pipe_screen *pscreen, const struct pipe_resour
+ 
+    struct drm_ghkms_export exported = {};
+    exported.handle = handle;
+-   if (drmIoctl(gh->fd, DRM_IOCTL_GHKMS_EXPORT, &exported))
++   if (drmIoctl(gh->fd, DRM_IOCTL_GHKMS_EXPORT, &exported)) {
++      if (gh->debug)
++         fprintf(stderr, "ghkms: from_handle: EXPORT of handle %u failed (%d)\n", handle, errno);
+       return NULL;
++   }
+ 
+    struct winsys_handle dxg = *whandle;
+    dxg.type = WINSYS_HANDLE_TYPE_FD;
+    dxg.handle = exported.fd;
+    struct pipe_resource *res = gh->resource_from_handle(pscreen, templ, &dxg, usage);
+    close(exported.fd);
++   if (gh->debug)
++      fprintf(stderr, "ghkms: from_handle handle %u as %s (templ %s %ux%u) -> %p\n", handle,
++              util_format_short_name((enum pipe_format)whandle->format),
++              templ ? util_format_short_name(templ->format) : "none", templ ? templ->width0 : 0,
++              templ ? templ->height0 : 0, (void *)res);
+    if (!res)
+       return NULL;
+ 
+-- 
+2.56.0.windows.4
+

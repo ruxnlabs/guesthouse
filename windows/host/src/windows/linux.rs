@@ -6,11 +6,11 @@
 //! the libraries from WSL and from the GPU's driver, and the driver's folder from the driver store.
 
 use super::prepare::{BYTES_PER_GB, attach_new, diskpart, new_password, write, write_account};
-use super::volumes;
+use super::{linux_boot, volumes};
 use crate::events::Sink;
 use crate::guest::fedora;
 use crate::guest::linux::{
-    ACCOUNT, BOOT_FILES, Distro, FILES, HOSTS, LABEL, USER_DATA, WSL_DRIVERS, WSL_LIB, account, unix_text,
+    ACCOUNT, Distro, FILES, HOSTS, LABEL, USER_DATA, WSL_DRIVERS, WSL_LIB, account, unix_text,
 };
 use crate::machine::{Desktop, Guest};
 use crate::record::{Record, files_disk};
@@ -46,6 +46,11 @@ const SMALLEST_FILES_DISK_GB: u64 = 2;
 /// Where the desktop files are beside the service, and which they are.
 const DESKTOP_FILES: &str = r"guest\linux-desktop";
 const DESKTOP_PAYLOAD: [&str; 2] = ["ghkms-mesa.tar.gz", "guesthouse-presenter"];
+/// For a release with no build of Guesthouse's Mesa: the presenter, Mesa's patches and the script
+/// that builds it, beside the service in this folder of the desktop files.
+const DESKTOP_SOURCE: &str = "source";
+const MESA_PATCHES: &str = "mesa-patches";
+const MESA_BUILD: &str = "build.sh";
 /// Where they go on the files disk, under the scripts' folder, until the install is done.
 const DESKTOP_FOLDER: &str = "desktop-files";
 /// The desktop chosen, for the installer's install.sh.
@@ -70,14 +75,14 @@ pub fn prepare(
     if let Some(problem) = linux_name_problem(&settings.user) {
         return Err(problem);
     }
-    for needed in [distro.initrd(), BOOT_FILES[0].0, BOOT_FILES[1].0] {
+    for needed in linux_boot::needed(distro) {
         if !iso_root.join(needed).is_file() {
             return Err(format!("{} has no {needed}, which the install starts from.", iso.display()));
         }
     }
     // Fedora's installer finds its second stage as the ISO's own menu says.
     let stage2 = match distro {
-        Distro::Ubuntu => None,
+        Distro::Ubuntu | Distro::Debian | Distro::Arch => None,
         Distro::Fedora => Some(
             fs::read_to_string(iso_root.join(fedora::ISO_MENU))
                 .ok()
@@ -134,32 +139,8 @@ fn make(
     let root = volume.root.clone();
     let guest = GuestVolume::open(&root).map_err(|error| format!("{}: {error}", root.display()))?;
 
-    for (from, to) in BOOT_FILES {
-        let source = iso_root.join(from);
-        // MokManager is only needed to enrol keys, which this never does, so an ISO without it is fine.
-        if source.is_file() {
-            guest.copy_in(&source, to).map_err(|error| error.to_string())?;
-        }
-    }
-    // The scripts are both's; Ubuntu's menu and answer file are the rest of FILES, Fedora's its own.
-    for (path, text) in FILES {
-        if distro == Distro::Ubuntu || path.starts_with(GUEST_SCRIPTS) {
-            write(&guest, path, &unix_text(text))?;
-        }
-    }
-    if let Some(stage2) = stage2 {
-        for menu in fedora::MENUS {
-            write(&guest, menu, &fedora::menu(stage2))?;
-        }
-        write(&guest, fedora::KICKSTART, &unix_text(fedora::KICKSTART_TEXT))?;
-    }
+    let release = linux_boot::installer_files(&guest, distro, iso_root, stage2)?;
     if let Some(desktop) = settings.desktop {
-        let release = match distro {
-            Distro::Ubuntu => {
-                ubuntu_release(&fs::read_to_string(iso_root.join(r".disk\info")).unwrap_or_default())
-            }
-            Distro::Fedora => stage2.and_then(fedora::release),
-        };
         desktop_files(&guest, desktop, distro, release, sink)?;
     }
     let password = new_password()?;
@@ -197,41 +178,56 @@ fn desktop_files(
     let release = release.ok_or_else(|| {
         format!("The image doesn't say which {distro_name} it is, so it can't have a desktop.")
     })?;
-    let folder = std::env::current_exe()
-        .ok()
-        .and_then(|exe| {
-            Some(exe.parent()?.join(DESKTOP_FILES).join(format!("{}-{release}", distro_name.to_lowercase())))
-        })
-        .filter(|folder| DESKTOP_PAYLOAD.iter().all(|name| folder.join(name).is_file()))
-        .ok_or_else(|| {
-            format!(
-                "{distro_name} {release} can't have a desktop yet: no desktop files for it are beside the service."
-            )
-        })?;
-    for name in DESKTOP_PAYLOAD {
-        guest
-            .copy_in(&folder.join(name), Path::new(GUEST_SCRIPTS).join(DESKTOP_FOLDER).join(name))
-            .map_err(|error| error.to_string())?;
+    let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(DESKTOP_FILES)));
+    let built = beside
+        .as_ref()
+        .map(|files| files.join(format!("{}-{release}", distro.word())))
+        .filter(|folder| DESKTOP_PAYLOAD.iter().all(|name| folder.join(name).is_file()));
+    let to = Path::new(GUEST_SCRIPTS).join(DESKTOP_FOLDER);
+    let copy = |from: &Path, name: &str| {
+        guest.copy_in(&from.join(name), to.join(name)).map_err(|error| error.to_string())
+    };
+    if let Some(folder) = built {
+        for name in DESKTOP_PAYLOAD {
+            copy(&folder, name)?;
+        }
+    } else {
+        // No build of Guesthouse's Mesa for this release: the guest builds it as it installs, from
+        // upstream Mesa and the patches, with the script the release builds are made with.
+        let source = beside
+            .map(|files| files.join(DESKTOP_SOURCE))
+            .filter(|folder| folder.join(DESKTOP_PAYLOAD[1]).is_file() && folder.join(MESA_BUILD).is_file())
+            .ok_or_else(|| {
+                format!("{distro_name} {release} can't have a desktop yet: no desktop files for it are beside the service.")
+            })?;
+        copy(&source, DESKTOP_PAYLOAD[1])?;
+        copy(&source, MESA_BUILD)?;
+        let patches = source.join(MESA_PATCHES);
+        let mut names: Vec<_> = fs::read_dir(&patches)
+            .map_err(|error| format!("{}: {error}", patches.display()))?
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".patch"))
+            .collect();
+        names.sort();
+        for name in names {
+            guest
+                .copy_in(&patches.join(&name), to.join(MESA_PATCHES).join(&name))
+                .map_err(|error| error.to_string())?;
+        }
+        sink.note(format!("Guesthouse's Mesa is built on the guest as it installs, as {distro_name} {release} has no build of it here."));
     }
     write(guest, DESKTOP_CHOICE, &format!("{}\n", desktop.word()))?;
     let name = match desktop {
         Desktop::Gnome => "GNOME",
         Desktop::Plasma => "KDE Plasma",
         Desktop::Sway => "Sway",
+        Desktop::Hyprland => "Hyprland",
     };
     sink.note(format!(
         "It will have {name} on {distro_name} {release}, from {distro_name}'s own packages as it installs."
     ));
     Ok(())
-}
-
-/// The release in an Ubuntu ISO's `.disk\info`: "26.04" from "Ubuntu-Server 26.04.1 LTS ...".
-fn ubuntu_release(info: &str) -> Option<String> {
-    let version = info.split_whitespace().nth(1)?;
-    let mut parts = version.split('.');
-    let (year, month) = (parts.next()?, parts.next()?);
-    let digits = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
-    (digits(year) && digits(month)).then(|| format!("{year}.{month}"))
 }
 
 /// Brings the host's GPU files on the files disk up to date with the host's, while no machine has
@@ -394,10 +390,10 @@ mod tests {
     #[test]
     fn the_release_comes_from_the_isos_disk_info() {
         let server = "Ubuntu-Server 26.04.1 LTS \"Resolute Raccoon\" - Release amd64 (20260801)";
-        assert_eq!(ubuntu_release(server).as_deref(), Some("26.04"));
-        assert_eq!(ubuntu_release("Ubuntu 24.04 LTS").as_deref(), Some("24.04"));
-        assert_eq!(ubuntu_release("Guesthouse's files disk"), None);
-        assert_eq!(ubuntu_release(""), None);
+        assert_eq!(super::linux_boot::ubuntu_release(server).as_deref(), Some("26.04"));
+        assert_eq!(super::linux_boot::ubuntu_release("Ubuntu 24.04 LTS").as_deref(), Some("24.04"));
+        assert_eq!(super::linux_boot::ubuntu_release("Guesthouse's files disk"), None);
+        assert_eq!(super::linux_boot::ubuntu_release(""), None);
     }
 
     #[test]

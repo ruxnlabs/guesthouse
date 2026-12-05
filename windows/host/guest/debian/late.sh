@@ -1,0 +1,13 @@
+#!/bin/sh
+# Run by Debian's installer once it has installed (preseed.cfg's late_command): trixie-backports'
+# kernel, which GPU-PV's module builds on, then install.sh as on the other releases.
+# Usage: late.sh FILES_DISK TARGET
+set -eu
+files=$1
+target=$2
+release=$(. "$target/etc/os-release" && echo "$VERSION_CODENAME")
+echo "deb http://deb.debian.org/debian $release-backports main" > "$target/etc/apt/sources.list.d/backports.list"
+in-target env DEBIAN_FRONTEND=noninteractive apt-get update -q
+in-target env DEBIAN_FRONTEND=noninteractive apt-get install -y -q -t "$release-backports" \
+    linux-image-amd64 linux-headers-amd64
+sh "$files/guesthouse/install.sh" "$files" "$target"

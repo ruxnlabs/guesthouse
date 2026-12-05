@@ -14,6 +14,9 @@ if command -v apt-get > /dev/null; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
     apt-get install -y --no-install-recommends build-essential git "linux-headers-$kernel"
+elif command -v pacman > /dev/null; then
+    # Arch: the headers of its one kernel, which the install put in with the compiler.
+    [ -d "/lib/modules/$kernel/build" ] || pacman -S --needed --noconfirm base-devel git linux-headers
 else
     # Fedora: its kernel's headers are kernel-devel, at this kernel's own version.
     dnf install -y gcc make git elfutils-libelf-devel "kernel-devel-$kernel"

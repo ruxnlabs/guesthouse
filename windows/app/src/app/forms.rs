@@ -26,11 +26,12 @@ pub const EDITIONS: [&str; 6] = [
 ];
 
 /// The desktops the form offers a Linux guest, as the form names them. The first is a server.
-pub const DESKTOPS: [(&str, Option<Desktop>); 4] = [
+pub const DESKTOPS: [(&str, Option<Desktop>); 5] = [
     ("None, a server", None),
     ("GNOME", Some(Desktop::Gnome)),
     ("KDE Plasma", Some(Desktop::Plasma)),
     ("Sway", Some(Desktop::Sway)),
+    ("Hyprland", Some(Desktop::Hyprland)),
 ];
 
 /// The share a folder field and its read-only box say, once the field holds a path.

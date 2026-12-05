@@ -227,6 +227,7 @@ impl<W: Work> Service<W> {
                 guesthouse_control::Desktop::Gnome => guesthouse_host_windows::machine::Desktop::Gnome,
                 guesthouse_control::Desktop::Plasma => guesthouse_host_windows::machine::Desktop::Plasma,
                 guesthouse_control::Desktop::Sway => guesthouse_host_windows::machine::Desktop::Sway,
+                guesthouse_control::Desktop::Hyprland => guesthouse_host_windows::machine::Desktop::Hyprland,
             }),
             ..PrepareSettings::new(disk.clone(), machine.image.clone())
         };

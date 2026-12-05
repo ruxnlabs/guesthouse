@@ -1,0 +1,148 @@
+From b7c0915b7ae6f59e851cbcfd94c5bbd749f1dc94 Mon Sep 17 00:00:00 2001
+From: xnixy <x@ruxn.com>
+Date: Wed, 2 Dec 2026 16:20:07 -0800
+Subject: [PATCH 2/5] d3d12/ghkms: say dma-bufs go both ways, treat display
+ targets as shared, GHKMS_DEBUG
+
+GBM and EGL use images only when the screen reports dma-buf import and export. DRI picks its
+visuals by display-target support, and ghkms has no display targets (a buffer reaches the screen
+by its handle), so refusing them left no visuals and GBM fell back to software: on ghkms a
+display-target or scanout buffer is a shared one. GHKMS_DEBUG=1 logs what the screen did.
+---
+ src/gallium/drivers/d3d12/d3d12_ghkms.cpp | 55 +++++++++++++++++++++--
+ 1 file changed, 51 insertions(+), 4 deletions(-)
+
+diff --git a/src/gallium/drivers/d3d12/d3d12_ghkms.cpp b/src/gallium/drivers/d3d12/d3d12_ghkms.cpp
+index 0041727bf7a..051d80b4ec7 100644
+--- a/src/gallium/drivers/d3d12/d3d12_ghkms.cpp
++++ b/src/gallium/drivers/d3d12/d3d12_ghkms.cpp
+@@ -10,7 +10,7 @@
+  *  - get_handle(KMS or FD): the resource's dxg fd is IMPORTed into ghkms once; the GEM handle is
+  *    kept for the resource's life, and a dma-buf is PRIME of it.
+  *  - from_handle(FD, a dma-buf): PRIME gives the GEM handle, ghkms EXPORTs its dxg fd, d3d12 opens it.
+- *  - Scanout buffers are made shared instead of row-major: nothing on the CPU reads them.
++ *  - Scanout and display-target buffers are made shared, not row-major: nothing on the CPU reads them.
+  *  - A D3D12 fence can't leave its process on stock dxgkrnl, so an end-of-frame flush waits for
+  *    the GPU before a buffer is handed to the display or to another process. A wait, not a copy.
+  */
+@@ -25,12 +25,14 @@
+ #include "pipe/p_state.h"
+ #include "util/format/u_format.h"
+ #include "util/hash_table.h"
++#include "util/os_misc.h"
+ #include "util/os_time.h"
+ #include "util/simple_mtx.h"
+ #include "util/u_memory.h"
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <stdio.h>
+ #include <unistd.h>
+ #include <xf86drm.h>
+ 
+@@ -50,6 +52,7 @@ struct ghkms_handle {
+ 
+ struct d3d12_ghkms {
+    int fd;
++   bool debug;                       /* GHKMS_DEBUG=1: say what each call did, on stderr */
+    struct ghkms_winsys *winsys;
+    simple_mtx_t lock;
+    struct hash_table *of_resource;   /* pipe_resource -> ghkms_handle */
+@@ -64,6 +67,8 @@ struct d3d12_ghkms {
+    bool (*resource_get_handle)(struct pipe_screen *, struct pipe_context *, struct pipe_resource *,
+                                struct winsys_handle *, unsigned);
+    void (*resource_destroy)(struct pipe_screen *, struct pipe_resource *);
++   bool (*is_format_supported)(struct pipe_screen *, enum pipe_format, enum pipe_texture_target,
++                               unsigned, unsigned, unsigned);
+ };
+ 
+ struct ghkms_context {
+@@ -252,15 +257,48 @@ ghkms_resource_from_handle(struct pipe_screen *pscreen, const struct pipe_resour
+    return res;
+ }
+ 
++/*
++ * On ghkms a buffer reaches the screen by its handle, never through the winsys: scanout and
++ * display-target buffers are just shared ones. (DRI picks its visuals by display-target support;
++ * refusing it would leave no visuals, and GBM would fall back to software.)
++ */
++static unsigned
++ghkms_bind(unsigned bind)
++{
++   if (bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET))
++      bind = (bind & ~(PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) | PIPE_BIND_SHARED;
++   return bind;
++}
++
+ static struct pipe_resource *
+ ghkms_resource_create(struct pipe_screen *pscreen, const struct pipe_resource *templ)
+ {
+    struct d3d12_ghkms *gh = ghkms_of(pscreen);
+    struct pipe_resource t = *templ;
+ 
+-   if (t.bind & PIPE_BIND_SCANOUT)
+-      t.bind = (t.bind & ~PIPE_BIND_SCANOUT) | PIPE_BIND_SHARED;
+-   return gh->resource_create(pscreen, &t);
++   t.bind = ghkms_bind(t.bind);
++   struct pipe_resource *res = gh->resource_create(pscreen, &t);
++   if (gh->debug)
++      fprintf(stderr, "ghkms: resource_create %ux%u %s bind 0x%x (asked 0x%x) -> %p\n", t.width0,
++              t.height0, util_format_short_name(t.format), t.bind, templ->bind, (void *)res);
++   return res;
++}
++
++/* The same question resource_create would ask d3d12. */
++static bool
++ghkms_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
++                          enum pipe_texture_target target, unsigned samples,
++                          unsigned storage_samples, unsigned bind)
++{
++   struct d3d12_ghkms *gh = ghkms_of(pscreen);
++   unsigned asked = bind;
++
++   bind = ghkms_bind(bind);
++   bool yes = gh->is_format_supported(pscreen, format, target, samples, storage_samples, bind);
++   if (gh->debug && !yes)
++      fprintf(stderr, "ghkms: %s bind 0x%x (asked 0x%x) not supported\n",
++              util_format_short_name(format), bind, asked);
++   return yes;
+ }
+ 
+ static void
+@@ -394,6 +432,7 @@ d3d12_ghkms_screen_create(int fd, const struct pipe_screen_config *config)
+    }
+ 
+    gh->fd = fd;
++   gh->debug = os_get_option("GHKMS_DEBUG") != NULL;
+    gh->winsys = ws;
+    simple_mtx_init(&gh->lock, mtx_plain);
+    gh->of_resource = _mesa_pointer_hash_table_create(NULL);
+@@ -401,17 +440,25 @@ d3d12_ghkms_screen_create(int fd, const struct pipe_screen_config *config)
+    gh->contexts = _mesa_pointer_hash_table_create(NULL);
+    d3d12_screen(pscreen)->ghkms = gh;
+ 
++   /* Buffers travel as dma-bufs both ways; GBM and EGL look here before they use images. */
++   ((struct pipe_caps *)&pscreen->caps)->dmabuf = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT;
++
+    gh->destroy = pscreen->destroy;
+    gh->context_create = pscreen->context_create;
+    gh->resource_create = pscreen->resource_create;
+    gh->resource_from_handle = pscreen->resource_from_handle;
+    gh->resource_get_handle = pscreen->resource_get_handle;
+    gh->resource_destroy = pscreen->resource_destroy;
++   gh->is_format_supported = pscreen->is_format_supported;
+    pscreen->destroy = ghkms_screen_destroy;
+    pscreen->context_create = ghkms_context_create;
+    pscreen->resource_create = ghkms_resource_create;
+    pscreen->resource_from_handle = ghkms_resource_from_handle;
+    pscreen->resource_get_handle = ghkms_resource_get_handle;
+    pscreen->resource_destroy = ghkms_resource_destroy;
++   pscreen->is_format_supported = ghkms_is_format_supported;
++   if (gh->debug)
++      fprintf(stderr, "ghkms: d3d12 screen on fd %d, adapter LUID 0x%llx\n", fd,
++              (unsigned long long)info.adapter_luid);
+    return pscreen;
+ }
+-- 
+2.56.0.windows.4
+

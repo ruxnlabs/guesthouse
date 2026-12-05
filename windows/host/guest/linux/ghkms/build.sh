@@ -13,6 +13,8 @@ if [ ! -d "/lib/modules/$kernel/build" ]; then
         export DEBIAN_FRONTEND=noninteractive
         apt-get update
         apt-get install -y --no-install-recommends build-essential "linux-headers-$kernel"
+    elif command -v pacman > /dev/null; then
+        pacman -S --needed --noconfirm base-devel linux-headers
     else
         dnf install -y gcc make elfutils-libelf-devel "kernel-devel-$kernel"
     fi
