@@ -17,6 +17,7 @@
 //! `palette.rs` the command palette, Ctrl+K, and `parts.rs` the pieces they're all made of.
 
 mod app_settings;
+mod drive_support;
 mod forms;
 mod home;
 mod machine;
@@ -106,6 +107,10 @@ pub fn view(main: &Main, context: &mut ViewContext<Main>) -> View {
             content.content_dialog(delete_dialog(name, from_drive, context))
         }
         (None, Some(ask)) => content.content_dialog(snapshot_dialog(ask, context)),
+        (None, None) if main.drive_ask.is_some() => content.content_dialog(drive_support::setup_dialog(
+            main.drive_ask.as_ref().expect("just seen"),
+            context,
+        )),
         (None, None) if main.bridge_ask => content.content_dialog(bridge_dialog(main, context)),
         (None, None) if main.install_ask => content.content_dialog(install_dialog(main, context)),
         (None, None) if main.hyper_v_ask => content.content_dialog(hyper_v_dialog(context)),

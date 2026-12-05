@@ -277,6 +277,7 @@ fn drive_rows(form: &crate::app::Form, busy: bool, context: &ViewContext<Main>) 
         rows.push(
             strong(&format!("{} (drive {}, {})", drive.name, drive.number, size_words(drive.size))).into(),
         );
+        rows.extend(super::drive_support::drive_line(&form.drive_checks, drive));
         if drive.windows {
             rows.push(
                 caption("Windows runs from this drive, so none of its partitions can be chosen.").into(),
