@@ -46,9 +46,16 @@ public static class Session {
   [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out Rect r);
   [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
   [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr m, ref MonitorInfo info);
+  [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr(IntPtr h, int index);
+  // GWL_STYLE and WS_CAPTION in winuser.h.
+  const int Style = -16; const long Caption = 0x00C00000;
   // Busy is also what Windows says while the app windows helper's overlay, a topmost window over the
   // whole screen that never takes the foreground, is up. So busy counts only when the foreground
-  // window itself covers its monitor, as a game in borderless fullscreen does.
+  // window itself covers its monitor and has no title bar, as a game in borderless fullscreen does.
+  // One with a title bar is a window like any other that happens to be as large as the monitor, and a
+  // new size under it does it no harm. App windows sizes a window so when its host window is
+  // maximized on a monitor with no panel: held back for it, the screen never grew for a program
+  // started beside it, which then was never seen (measured).
   public static bool AppFullscreen() {
     int state;
     if (SHQueryUserNotificationState(out state) != 0) return false;
@@ -57,6 +64,7 @@ public static class Session {
     IntPtr front = GetForegroundWindow();
     Rect r; MonitorInfo info = new MonitorInfo(); info.Size = Marshal.SizeOf(typeof(MonitorInfo));
     if (front == IntPtr.Zero || !GetWindowRect(front, out r) || !GetMonitorInfo(MonitorFromWindow(front, 2), ref info)) return true;
+    if ((GetWindowLongPtr(front, Style).ToInt64() & Caption) == Caption) return false;
     return r.L <= info.Monitor.L && r.T <= info.Monitor.T && r.R >= info.Monitor.R && r.B >= info.Monitor.B;
   }
 }

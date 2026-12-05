@@ -325,6 +325,10 @@ public partial class AppWindows
     // The smallest screen, within the host's floor and ceiling, that holds every window at its own size with none overflowing,
     // packed as the helper packs them after a change of mode (every cell placed again, in order). The height is the floor's, or
     // the tallest window's; the width grows from the floor in steps of 16 until all fit. Null until the host has said its floor.
+    // The taskbar's strip is on top of that, so that the room left for windows is a monitor's worth: a window the host sized
+    // to its monitor (maximized there, or tiled) then fits as it is. With the taskbar inside the floor, a window as tall as
+    // the monitor cost a new screen 48 px taller and one back after (measured with a tile), and Windows gives a window back
+    // about its size after a new screen, not exactly.
     string NeedJson()
     {
         if (floorW <= 0 || floorH <= 0) return null;
@@ -333,9 +337,9 @@ public partial class AppWindows
         foreach (Cell c in cells.Values)
         {
             if (!c.Active || c.Popup || c.Iconic) continue;
-            // A maximized or screen-sized window takes the screen it is given, and the floor is a monitor's worth:
-            // counting it would make the screen grow to the ceiling and stay there.
-            if ((IsZoomed(c.Src) && !c.HeldZoomed) || CoversScreen(c)) continue;
+            // A maximized window, and one that follows the screen's size, takes the screen it is given, and the floor is a
+            // monitor's worth: counting it would make the screen grow to the ceiling and stay there.
+            if ((IsZoomed(c.Src) && !c.HeldZoomed) || FollowsScreen(c, Now())) continue;
             if (c.SrcW - c.InL - c.InR <= 0 || c.SrcH - c.InT - c.InB <= 0) continue;
             order.Add(c);
         }
@@ -349,12 +353,31 @@ public partial class AppWindows
             tallest = Math.Max(tallest, h); widest = Math.Max(widest, w);
         }
         int maxW = ceilW > 0 ? ceilW : 7680, maxH = ceilH > 0 ? ceilH : 4320;
-        int needH = Math.Min(Math.Max(floorH, tallest + taskbarH), maxH);
-        int needW = Math.Min(Math.Max(floorW, widest + taskbarW), maxW);
+        int needH = Math.Min(Math.Max(floorH, tallest) + taskbarH, maxH);
+        int needW = Math.Min(Math.Max(floorW, widest) + taskbarW, maxW);
         while (needW < maxW && !PacksInto(sizes, needW - taskbarW, needH - taskbarH)) needW = Math.Min(maxW, needW + 16);
         // Even sizes, rounded up: rounded down, a window of an odd height one short of the screen got a screen 1 px short of it,
         // and stayed an overflow cell over the others with the need already met (measured: Word 1261 high, 6128x1308).
         return "{\"w\":" + I((needW + 1) & ~1) + ",\"h\":" + I((needH + 1) & ~1) + "}";
+    }
+
+    const long FollowWatchMs = 10000;           // a new screen is there within 2 s of the need, and a window that follows it soon after
+
+    // Whether a window is as large as the screen because it follows the screen, as a game in borderless full screen does, and
+    // not because it was sized so. The host sizes a window to its monitor when it is maximized there with no panel in the way,
+    // and in a guest whose taskbar hides itself that is the whole screen. Such a window has a title bar and keeps its size.
+    // Left out of the need, the need is met without it and the next program never gets room beside it (measured before the
+    // taskbar's strip was added to the need: a program started then was never seen). Counted, the screen grows to hold the
+    // next window beside it. One with a title bar that covers the screen again after the screen grew has followed it after
+    // all, and is left out from then on (measured with a test window: one step up, one back, then still).
+    bool FollowsScreen(Cell c, long now)
+    {
+        if (!CoversScreen(c)) return false;
+        if (c.Follows || (c.Style & WS_CAPTION) != WS_CAPTION) return true;
+        int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+        if (c.CoverW == 0 || now - c.CoverAt > FollowWatchMs) { c.CoverW = w; c.CoverH = h; c.CoverAt = now; }
+        else if (w > c.CoverW || h > c.CoverH) c.Follows = true;
+        return c.Follows;
     }
 
     string DisplayLine()
