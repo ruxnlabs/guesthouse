@@ -1,8 +1,8 @@
 //! The place of a cell's part of the guest's frame in a host window, at a ratio of guest pixels to
 //! logical units that follows the scale the compositor gives the surface it is on.
 //!
-//! GTK draws nothing of the picture. The widget only holds the cell's size, the next whole logical
-//! size up from `pixels / ratio`, and says where the picture goes: the frame's buffer goes on a
+//! GTK draws nothing of the picture. The widget only holds the cell's size, the shortest whole logical
+//! size whose pixels hold the cell's, and says where the picture goes: the frame's buffer goes on a
 //! surface of the view's own over the window (`OwnSurface`), its viewport's source the cell and its
 //! destination the widget's size. The compositor does the scaling, so a source of the destination's
 //! size in the monitor's pixels is each guest pixel on one pixel of the monitor.
@@ -13,7 +13,7 @@ use gtk::glib;
 use gtk::graphene;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
-use guesthouse_app_core::app_windows::{Fit, Point, Rect, logical_length, shown_ratio};
+use guesthouse_app_core::app_windows::{Fit, Point, Rect, logical_length, pixel_length, shown_ratio};
 use std::cell::{Cell, RefCell};
 
 /// What decides the ratio: Windows' percentage and the steps it offers, and the rule for a monitor
@@ -175,7 +175,7 @@ impl CellPicture {
         let (room_w, room_h) = imp.allocated.get().unwrap_or((i32::MAX, i32::MAX));
         let width = logical_length(source.w, ratio).min(room_w - shift_x - left).max(1);
         let height = logical_length(source.h, ratio).min(room_h - shift_y - top).max(1);
-        let covered = |logical: i32| ((f64::from(logical) * scale).round() * ratio / scale).round() as i32;
+        let covered = |logical: i32| (f64::from(pixel_length(logical, scale)) * ratio / scale).round() as i32;
         let crop = Crop { x: source.x, y: source.y, width: covered(width), height: covered(height) };
         let place = ((x, y, width, height), crop);
         Some(place)

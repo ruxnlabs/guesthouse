@@ -5,7 +5,7 @@ use super::super::hub::Hub;
 use super::{GUEST_ANSWER, HOST_SIZE_HOLD, Host, SIZE_STILL, View};
 use gtk::gdk;
 use gtk::prelude::*;
-use guesthouse_app_core::app_windows::Request;
+use guesthouse_app_core::app_windows::{Request, pixel_length};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -147,7 +147,7 @@ impl View {
             return;
         }
         let ratio = self.frame.ratio();
-        let size = ((f64::from(width) * ratio).round() as i32, (f64::from(height) * ratio).round() as i32);
+        let size = (pixel_length(width, ratio), pixel_length(height, ratio));
         let now = (cell.cell.w, cell.cell.h);
         if size == now || self.asked.get().is_some_and(|(asked, then, _)| asked == size && then == now) {
             return;
