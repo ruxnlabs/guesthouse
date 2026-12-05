@@ -111,6 +111,10 @@ pub trait Work: Send + Sync + 'static {
     }
     /// Writes a line to the service's own log, for what no window may be watching.
     fn log(&self, _text: &str) {}
+    /// This PC's GPT drives and their partitions, for a machine started from some of them.
+    fn drives(&self) -> Vec<guesthouse_control::HostDrive> {
+        Vec::new()
+    }
 }
 
 /// The app window a request came from.
@@ -250,8 +254,13 @@ impl<W: Work> Service<W> {
             let _ = connection.send(&answer);
             return;
         }
+        if let Some(answer) = self.drive_refusal(&request, &asker) {
+            let _ = connection.send(&answer);
+            return;
+        }
         let answer = match request {
             Request::Status => self.status(&asker),
+            Request::Drives => self.drives(&asker),
             Request::Create { machine } => return self.create(machine, connection),
             Request::Start { name } => self.start(&name, connection),
             Request::Stop { name } => self.stop(&name),
@@ -451,6 +460,10 @@ impl<W: Work> Service<W> {
             },
             // Only this PC may reach the guest's screen, whichever network it's on.
             host_addresses: Some(host_addresses.clone()),
+            drive: entry_settings.drive.as_ref().map(|source| host_settings::DriveChoice {
+                drive: source.drive,
+                partitions: source.partitions.clone(),
+            }),
             ..BootSettings::new(&vm_id(&name), disk)
         };
         if settings.bridge.is_some() && !entry_settings.forwards.is_empty() {
@@ -1254,6 +1267,7 @@ mod size_words_tests;
 
 mod create;
 mod disk_tree;
+mod drive;
 mod forwards;
 mod guest_address;
 mod hyper_v;

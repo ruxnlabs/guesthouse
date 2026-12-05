@@ -71,6 +71,9 @@ impl<W: Work> Service<W> {
     }
 
     pub(super) fn create(self: &Arc<Self>, mut machine: NewMachine, connection: &mut dyn Connection) {
+        if machine.drive.is_some() {
+            return self.create_from_drive(machine, connection);
+        }
         let image =
             self.refusal(&machine, connection).map_or_else(|| Self::image(&mut machine, connection), Err);
         let image = match image {
@@ -135,6 +138,7 @@ impl<W: Work> Service<W> {
             ssh_port: None,
             size_gb: Some(machine.size_gb),
             owner: Some(connection.asker().user),
+            drive: None,
         };
         self.machines.lock().insert(name.clone(), Entry::new(settings, State::Installing));
         let (_, events) = self.machines.watch(&name).expect("the machine was just added");

@@ -63,6 +63,7 @@ impl<W: Work> Service<W> {
                     size_gb: entry.settings.size_gb,
                     folder: self.machines.store.recorded(name),
                     problem: self.machines.store.problem(name),
+                    drive: entry.settings.drive.clone(),
                     snapshots: snapshots::list(&self.machines.store.disk(name))
                         .unwrap_or_default()
                         .into_iter()
@@ -152,6 +153,7 @@ fn only_what_it_is(machine: Machine) -> Machine {
         ssh_port: None,
         folder: PathBuf::new(),
         problem: None,
+        drive: None,
         snapshots: Vec::new(),
         working: None,
         address: None,

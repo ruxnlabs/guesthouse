@@ -101,6 +101,17 @@ pub struct BootSettings {
     /// port, and no other. With None the guest knows none, and those rules let nobody in.
     #[serde(default)]
     pub host_addresses: Option<Vec<std::net::Ipv4Addr>>,
+    /// The host's partitions the machine starts from, for a machine with no disk of its own. Only
+    /// on a Windows host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<DriveChoice>,
+}
+
+/// Which partitions of which of the host's drives, by Windows' numbers for them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveChoice {
+    pub drive: u32,
+    pub partitions: Vec<u32>,
 }
 
 fn on() -> bool {
@@ -141,6 +152,7 @@ impl BootSettings {
             bridge: None,
             ssh_port: None,
             host_addresses: None,
+            drive: None,
         }
     }
 }

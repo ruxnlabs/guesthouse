@@ -48,6 +48,10 @@ impl Work for HostWork {
         prepare::prepare(settings, sink)
     }
 
+    fn drives(&self) -> Vec<guesthouse_control::HostDrive> {
+        guesthouse_host_windows::windows::partition_disk::host_drives()
+    }
+
     fn boot(
         &self,
         settings: &BootSettings,

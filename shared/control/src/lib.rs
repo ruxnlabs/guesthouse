@@ -44,6 +44,9 @@ pub enum Request {
     Create { machine: NewMachine },
     /// Boots a machine. The answer comes once it's begun; `Watch` follows it.
     Start { name: String },
+    /// This PC's own GPT drives and their partitions, for a machine started from some of them.
+    /// Answered with `Drives`, to administrators only.
+    Drives,
     /// Asks a running machine's guest to shut down. Asked again, the machine is stopped at once.
     Stop { name: String },
     /// Stops a running machine at once, as pulling its power would, with no shutdown in the guest.
@@ -197,6 +200,39 @@ pub struct NewMachine {
     /// An Ubuntu guest's desktop, or none for a server. An older app sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<Desktop>,
+    /// Started from some of this PC's own partitions, with no disk of its own and no image: the
+    /// system installed on them boots as the guest. Only an administrator may make one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<DriveSource>,
+}
+
+/// Some of the partitions of one of this PC's drives, by Windows' numbers for them, which a Linux
+/// machine starts from in place of a disk of its own. The drive's other partitions stay this PC's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveSource {
+    pub drive: u32,
+    pub partitions: Vec<u32>,
+}
+
+/// One of this PC's GPT drives, as `Drives` lists them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDrive {
+    pub number: u32,
+    pub name: String,
+    pub size: u64,
+    pub partitions: Vec<HostPartition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPartition {
+    pub number: u32,
+    pub size: u64,
+    /// What its GPT type says it is, in words: "EFI system", "Linux root", "Windows data" and so on.
+    pub kind: String,
+    /// Its GPT name, which may be empty.
+    pub name: String,
+    /// Where Windows has it mounted. A mounted partition can't be given to a machine.
+    pub mounted: Vec<String>,
 }
 
 /// How a machine's network card reaches the network.
@@ -406,6 +442,10 @@ pub enum Answer {
     },
     /// Done as asked.
     Ok,
+    /// This PC's drives, for `Drives`.
+    Drives {
+        drives: Vec<HostDrive>,
+    },
     /// Not done, and why, in words for the person.
     Refused {
         reason: String,
@@ -502,6 +542,9 @@ pub struct Machine {
     /// service's own any more. It can't be started, snapshotted or moved until it's put right.
     #[serde(default)]
     pub problem: Option<String>,
+    /// The partitions it starts from, for a machine with no disk of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<DriveSource>,
     /// Its snapshots, oldest first.
     #[serde(default)]
     pub snapshots: Vec<SnapshotInfo>,

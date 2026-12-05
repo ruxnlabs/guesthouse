@@ -82,6 +82,9 @@ pub struct Settings {
     /// before this has none until it's given one (see `requests::owners`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// The host's partitions it starts from, for a machine with no disk of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<guesthouse_control::DriveSource>,
 }
 
 fn on() -> bool {
@@ -110,6 +113,7 @@ impl Settings {
             ssh_port: None,
             size_gb: None,
             owner: None,
+            drive: None,
         }
     }
 }

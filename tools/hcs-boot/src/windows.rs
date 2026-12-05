@@ -49,10 +49,14 @@ fn run_drive_boot(options: &Options) -> Result<(), String> {
     let settings = DriveBootSettings {
         name: options.name.clone(),
         choice: Choice { drive: options.drive.unwrap_or_default(), partitions: options.partitions.clone() },
-        state_folder: options.state_folder.clone().unwrap_or_default(),
+        disk: options.state_folder.clone().unwrap_or_default().join(format!("{}.vhdx", options.name)),
         memory_mb: options.memory_mb,
         processors: options.processors,
         for_minutes: options.for_minutes,
+        // From the command line the guest is seen on COM1 only, with no network.
+        console_access: Vec::new(),
+        network: false,
+        bridge: None,
     };
     drive_boot::boot(&settings, Arc::new(Printed), ctrl_c_stop()?)
 }

@@ -98,7 +98,7 @@ pub fn named(request: &Request) -> Option<&str> {
         | Request::DeviceRevoke { name, .. }
         | Request::Assign { name, .. } => Some(name),
         Request::ReportFiles { machine } => machine.as_deref(),
-        Request::Status | Request::Create { .. } | Request::EnableHyperV => None,
+        Request::Status | Request::Create { .. } | Request::EnableHyperV | Request::Drives => None,
     }
 }
 

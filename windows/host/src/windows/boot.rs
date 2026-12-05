@@ -73,6 +73,25 @@ pub fn boot_with(
     stop: Arc<AtomicBool>,
     ctl: GuestCtl,
 ) -> Result<(), String> {
+    // A machine started from the host's own partitions has no disk of its own, and boots apart.
+    if let Some(choice) = &settings.drive {
+        sink.state(State::Starting);
+        let drive = super::drive_boot::DriveBootSettings {
+            name: settings.name.clone(),
+            choice: choice.clone(),
+            disk: settings.disk.clone(),
+            memory_mb: settings.memory_mb,
+            processors: settings.processors,
+            for_minutes: settings.for_minutes,
+            console_access: settings.console_access.clone(),
+            network: settings.network,
+            bridge: settings.bridge.clone(),
+        };
+        let ran = super::drive_boot::boot(&drive, Arc::clone(&sink), stop);
+        ctl.end();
+        sink.state(State::Off);
+        return ran;
+    }
     // A Windows guest's first boot ends once it's set up and the machine boots again, as only a
     // boot that starts with the guest set up has the card, and so a screen in the viewer.
     let ran = loop {
@@ -334,7 +353,7 @@ fn run(
 
 /// An endpoint on Guesthouse's network, or on the network bridged onto the adapter `bridge` names,
 /// deleted when dropped, and the card with this MAC that plugs into it.
-fn plug_in(
+pub(super) fn plug_in(
     mac: &str,
     bridge: Option<&str>,
     sink: &dyn Sink,

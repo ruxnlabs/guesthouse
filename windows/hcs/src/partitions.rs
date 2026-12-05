@@ -19,7 +19,8 @@ use windows_sys::Win32::System::Ioctl::{
     DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_DISMOUNT_VOLUME,
     FSCTL_LOCK_VOLUME, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
     IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT, PropertyStandardQuery,
-    STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_PROPERTY_QUERY, StorageAccessAlignmentProperty,
+    STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
+    StorageAccessAlignmentProperty, StorageDeviceProperty,
 };
 use windows_sys::core::GUID;
 
@@ -162,6 +163,55 @@ pub fn drive(number: u32) -> Result<Drive> {
         })
         .collect();
     Ok(Drive { number, block_size, physical_block_size, size: geometry.DiskSize as u64, partitions })
+}
+
+/// The drive's maker and model, as it tells them, such as "Samsung SSD 9100 PRO 2TB".
+pub fn drive_name(number: u32) -> Option<String> {
+    let handle = Owned(open(&format!(r"\\.\PhysicalDrive{number}"), 0, 0).ok()?);
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut buffer = vec![0u8; 1024];
+    let mut written = 0;
+    // SAFETY: the input is a STORAGE_PROPERTY_QUERY; the output is a buffer of the size given, which
+    // the call fills with a STORAGE_DEVICE_DESCRIPTOR and the strings it points into.
+    let asked = unsafe {
+        DeviceIoControl(
+            handle.0,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+            &mut written,
+            null_mut(),
+        )
+    };
+    if asked == 0 || (written as usize) < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+        return None;
+    }
+    // SAFETY: the buffer holds a descriptor at its start, read unaligned.
+    let descriptor: STORAGE_DEVICE_DESCRIPTOR = unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast()) };
+    let text = |offset: u32| -> String {
+        let start = offset as usize;
+        if start == 0 || start >= written as usize {
+            return String::new();
+        }
+        let end = buffer[start..written as usize]
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(written as usize, |at| start + at);
+        String::from_utf8_lossy(&buffer[start..end]).trim().to_owned()
+    };
+    let (vendor, product) = (text(descriptor.VendorIdOffset), text(descriptor.ProductIdOffset));
+    let name = if vendor.is_empty() || product.starts_with(&vendor) {
+        product
+    } else {
+        format!("{vendor} {product}")
+    };
+    (!name.is_empty()).then_some(name)
 }
 
 fn physical_sector(handle: HANDLE) -> Option<u32> {

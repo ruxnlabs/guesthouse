@@ -22,6 +22,7 @@ fn requests_are_tagged_by_what_they_ask() {
         network: true,
         shares: Vec::new(),
         desktop: Some(Desktop::Plasma),
+        drive: None,
     };
     let value = serde_json::to_value(Request::Create { machine: new }).unwrap();
     assert_eq!(value["machine"]["card"], json!({"card": "named", "name": "NVIDIA GeForce RTX 5090"}));

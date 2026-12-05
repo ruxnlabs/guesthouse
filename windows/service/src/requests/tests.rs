@@ -141,6 +141,27 @@ impl LineWriter for Port {
 }
 
 impl Work for Pretend {
+    /// One drive like the owner's: an EFI and a Linux partition, and Windows' own mounted at X:.
+    fn drives(&self) -> Vec<guesthouse_control::HostDrive> {
+        let partition = |number: u32, kind: &str, mounted: &[&str]| guesthouse_control::HostPartition {
+            number,
+            size: 1 << 30,
+            kind: kind.into(),
+            name: String::new(),
+            mounted: mounted.iter().map(|point| point.to_string()).collect(),
+        };
+        vec![guesthouse_control::HostDrive {
+            number: 1,
+            name: "Some SSD".into(),
+            size: 2 << 40,
+            partitions: vec![
+                partition(1, "EFI system", &[]),
+                partition(2, "Linux root", &[]),
+                partition(3, "Windows data", &["X:\\"]),
+            ],
+        }]
+    }
+
     fn prepare(&self, settings: &PrepareSettings, sink: &dyn Sink) -> Result<(), String> {
         sink.note("making the disk");
         self.prepared.lock().unwrap().push(settings.clone());
@@ -396,6 +417,7 @@ fn new_machine(setup: &Setup, name: &str) -> NewMachine {
         network: true,
         shares: Vec::new(),
         desktop: None,
+        drive: None,
     }
 }
 
@@ -1074,6 +1096,7 @@ fn a_file_that_is_a_link_is_not_followed() {
 }
 
 mod create;
+mod drive;
 mod hyper_v;
 mod image;
 mod nested;

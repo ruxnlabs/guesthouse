@@ -26,10 +26,52 @@ const SECRET_CHARACTERS: usize = 16;
 const DISK_WAIT: Duration = Duration::from_secs(20);
 
 /// Which partitions of which drive, by Windows' numbers for them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Choice {
-    pub drive: u32,
-    pub partitions: Vec<u32>,
+pub use crate::settings::DriveChoice as Choice;
+
+/// The most drives looked at for `host_drives`.
+const MOST_DRIVES: u32 = 32;
+
+/// What a partition's GPT type says it is, in words.
+pub fn kind(type_guid: &[u8; 16]) -> &'static str {
+    // The first four bytes as a GPT stores them (little-endian), which tell the common types apart.
+    match u32::from_le_bytes([type_guid[0], type_guid[1], type_guid[2], type_guid[3]]) {
+        0xC12A_7328 => "EFI system",
+        0x4F68_BCE3 => "Linux root",
+        0x0FC6_3DAF => "Linux data",
+        0x933A_C7E1 => "Linux home",
+        0x0657_FD6D => "Linux swap",
+        0xBC13_C2FF => "Linux boot",
+        0xEBD0_A0A2 => "Windows data",
+        0xE3C9_E316 => "Microsoft reserved",
+        0xDE94_BBA4 => "Windows recovery",
+        _ => "Other",
+    }
+}
+
+/// This host's GPT drives and their partitions, for the app to choose from.
+pub fn host_drives() -> Vec<guesthouse_control::HostDrive> {
+    (0..MOST_DRIVES)
+        .filter_map(|number| partitions::drive(number).ok())
+        .map(|drive| guesthouse_control::HostDrive {
+            number: drive.number,
+            name: partitions::drive_name(drive.number).unwrap_or_else(|| format!("Drive {}", drive.number)),
+            size: drive.size,
+            partitions: drive
+                .partitions
+                .iter()
+                .map(|part| guesthouse_control::HostPartition {
+                    number: part.number,
+                    size: part.length,
+                    kind: kind(&part.type_guid).to_owned(),
+                    name: part.name.clone(),
+                    mounted: guesthouse_hcs::disk::partition_mount_points(drive.number, part.number)
+                        .iter()
+                        .map(|point| point.display().to_string())
+                        .collect(),
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 /// The chosen partitions, locked, as the layout reads and writes them.

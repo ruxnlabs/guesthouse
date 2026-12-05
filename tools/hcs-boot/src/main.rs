@@ -165,6 +165,8 @@ impl Options {
             ssh_port: None,
             // A machine booted by hand keeps its guest's rules as they are.
             host_addresses: None,
+            // drive-boot runs apart, with its own settings.
+            drive: None,
         }
     }
 }

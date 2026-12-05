@@ -1,13 +1,18 @@
 //! Boots a machine from some of a host drive's partitions (`partition_disk`), with no card and no
 //! network, and prints what the guest writes on COM1 until it stops, its time is up or `stop` is
 //! set: once to be told to shut it down from inside, again to stop it at once. For trying a drive's system as a
-//! guest before the app has it; the machine's firmware settings are kept in `state_folder`.
+//! guest; the machine's record and firmware settings are kept beside `disk`, which isn't there: a
+//! drive's machine has no disk of its own. The app's machines boot here through the service, with a
+//! console the viewer shows and a network card.
 
 use super::need_elevation;
 use super::partition_disk::{self, Choice};
-use crate::events::{Event, Sink};
+use crate::events::{Event, Sink, State};
 use crate::machine::{Guest, Machine};
+use crate::record::Record;
+use guesthouse_hcs::host;
 use guesthouse_hcs::hvsock::parse_guid;
+use guesthouse_hcs::network;
 use guesthouse_hcs::schema::{Attachment, AttachmentType};
 use guesthouse_hcs::serial::{self, SerialPort, Server};
 use guesthouse_hcs::services;
@@ -31,17 +36,29 @@ const LONGEST_LINE: usize = 4096;
 pub struct DriveBootSettings {
     pub name: String,
     pub choice: Choice,
-    /// Where the machine's firmware settings are kept between boots.
-    pub state_folder: PathBuf,
+    /// Where a disk of its own would be: its record and firmware settings are kept beside it.
+    pub disk: PathBuf,
     pub memory_mb: u64,
     pub processors: u32,
     pub for_minutes: Option<u64>,
+    /// Who may open its console, which the viewer shows. With nobody, it has none.
+    pub console_access: Vec<String>,
+    pub network: bool,
+    /// The adapter its network is bridged onto, or none for Guesthouse's shared network.
+    pub bridge: Option<String>,
 }
 
 pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicBool>) -> Result<(), String> {
     need_elevation()?;
-    #[allow(clippy::disallowed_methods)] // the host's own folder for the machine's firmware settings
-    std::fs::create_dir_all(&settings.state_folder).map_err(|error| error.to_string())?;
+    if let Some(folder) = settings.disk.parent() {
+        #[allow(clippy::disallowed_methods)] // the host's own folder for the machine's record and firmware
+        std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    }
+    let mut record = Record::load(&settings.disk)?;
+    if record.guest != Guest::Linux || !record.installed {
+        record = Record { guest: Guest::Linux, installed: true, ..record };
+        record.save(&settings.disk)?;
+    }
     if let Some(earlier) = ComputeSystem::open(&settings.name) {
         sink.note(format!(
             "A machine called {} is still there from an earlier run. Stopping it.",
@@ -53,20 +70,30 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
     }
     let note_sink = Arc::clone(&sink);
     let disk = partition_disk::serve(&settings.choice, &settings.name, &move |text| note_sink.note(text))?;
+    let (_endpoint, adapter) = if settings.network {
+        if record.mac.is_none() {
+            record.mac = Some(network::mac_from(&host::new_guid().map_err(|error| error.to_string())?));
+            record.save(&settings.disk)?;
+        }
+        let mac = record.mac.clone().expect("given just now");
+        super::boot::plug_in(&mac, settings.bridge.as_deref(), sink.as_ref())?
+    } else {
+        (None, None)
+    };
     let pipe_tag = serial::pipe_tag().map_err(|error| error.to_string())?;
     let machine = Machine {
         name: settings.name.clone(),
         pipe_tag,
-        // Not a disk of its own: only where its firmware settings go, beside it.
-        disk: settings.state_folder.join(format!("{}.vhdx", settings.name)),
+        // Not a disk of its own: only where its record and firmware settings go, beside it.
+        disk: settings.disk.clone(),
         memory_mb: settings.memory_mb,
         processors: settings.processors,
         tpm: false,
         nested_virtualization: false,
-        network: None,
+        network: adapter,
         guest: Guest::Linux,
         more_disks: Vec::new(),
-        console_access: Vec::new(),
+        console_access: settings.console_access.clone(),
         shares: Vec::new(),
     };
     let mut document = machine.document();
@@ -91,6 +118,10 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
     })?;
     running.start().map_err(|error| error.to_string())?;
     sink.note(format!("{} started from {}.", machine.name, disk.path));
+    if !machine.console_access.is_empty() {
+        sink.console(&machine.console_pipe());
+    }
+    sink.state(State::Running);
 
     let ended = Arc::new(AtomicBool::new(false));
     match running.properties().map_err(|error| error.to_string()).and_then(|properties| {
