@@ -170,11 +170,14 @@ public partial class AppWindows
         return greeting && now < greetAt + GreetMostMs && NeedUnmet();
     }
 
-    // Whether the windows need a larger screen than Windows has: the host sets one when it has heard so.
+    // Whether the windows need a larger screen than the one the cells are packed into: the host sets one when it has heard so.
+    // Not the screen Windows has by now: Windows has the new size before this form is told of it, and a pass between the two
+    // let go of a layout packed into the old screen, with one window laid over the others. The host closed their windows and
+    // opened them again a second later (measured: three windows, the monitor's scale from 1 to 1.25).
     bool NeedUnmet()
     {
         int w, h;
-        return Need(out w, out h) && (w > GetSystemMetrics(SM_CXSCREEN) || h > GetSystemMetrics(SM_CYSCREEN));
+        return Need(out w, out h) && (w > ovW || h > ovH);
     }
 
     void Hold(long until) { if (until > holdUntil) holdUntil = until; heldBack = true; Kick(); }
