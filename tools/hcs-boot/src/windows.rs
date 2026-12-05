@@ -56,6 +56,7 @@ fn run_drive_boot(options: &Options) -> Result<(), String> {
         console_access: options.console.clone(),
         network: options.network,
         bridge: None,
+        gpu: options.gpu_choice(),
     };
     drive_boot::boot(&settings, Arc::new(Printed), ctrl_c_stop()?)
 }

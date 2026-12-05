@@ -124,7 +124,7 @@ impl Default for Options {
 }
 
 impl Options {
-    fn gpu_choice(&self) -> GpuChoice {
+    pub fn gpu_choice(&self) -> GpuChoice {
         match (&self.gpu, self.no_gpu) {
             (_, true) => GpuChoice::None,
             (Some(text), false) => GpuChoice::Matching(text.clone()),

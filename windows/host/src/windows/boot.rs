@@ -86,6 +86,7 @@ pub fn boot_with(
             console_access: settings.console_access.clone(),
             network: settings.network,
             bridge: settings.bridge.clone(),
+            gpu: settings.gpu.clone(),
         };
         let ran = super::drive_boot::boot(&drive, Arc::clone(&sink), stop);
         ctl.end();

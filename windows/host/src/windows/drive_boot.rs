@@ -10,10 +10,11 @@ use super::partition_disk::{self, Choice};
 use crate::events::{Event, Sink, State};
 use crate::machine::{Guest, Machine};
 use crate::record::Record;
+use crate::settings::GpuChoice;
 use guesthouse_hcs::host;
 use guesthouse_hcs::hvsock::parse_guid;
 use guesthouse_hcs::network;
-use guesthouse_hcs::schema::{Attachment, AttachmentType};
+use guesthouse_hcs::schema::{Attachment, AttachmentType, Gpu, ModifySettingRequest};
 use guesthouse_hcs::serial::{self, SerialPort, Server};
 use guesthouse_hcs::services;
 use guesthouse_hcs::system::{self, ComputeSystem};
@@ -46,6 +47,9 @@ pub struct DriveBootSettings {
     pub network: bool,
     /// The adapter its network is bridged onto, or none for Guesthouse's shared network.
     pub bridge: Option<String>,
+    /// The card it's given by GPU-PV once it runs. The system on the partitions uses it only if it
+    /// has the guest's half (dxgkrnl and Guesthouse's display driver); without them it's unused.
+    pub gpu: GpuChoice,
 }
 
 pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicBool>) -> Result<(), String> {
@@ -68,6 +72,7 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
             sink.problem(error.to_string());
         }
     }
+    let card = super::chosen_card(&settings.gpu)?;
     let note_sink = Arc::clone(&sink);
     let disk = partition_disk::serve(&settings.choice, &settings.name, &move |text| note_sink.note(text))?;
     let (_endpoint, adapter) = if settings.network {
@@ -118,6 +123,13 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
     })?;
     running.start().map_err(|error| error.to_string())?;
     sink.note(format!("{} started from {}.", machine.name, disk.path));
+    // HCS gives a GPU only to a running machine.
+    if let Some(card) = &card {
+        match running.modify(&ModifySettingRequest::gpu(&Gpu::list([card.interface_path.as_str()]))) {
+            Ok(()) => sink.note(format!("It has {} by GPU-PV.", card.name)),
+            Err(error) => sink.problem(format!("It runs without its card, as HCS refused it: {error}")),
+        }
+    }
     if !machine.console_access.is_empty() {
         sink.note(format!("Its console is {}.", machine.console_pipe()));
         sink.console(&machine.console_pipe());
