@@ -107,6 +107,7 @@ public partial class AppWindows
     void PlaceCell(Cell c)
     {
         c.OnSite = false;
+        if (c.Popup && c.InDone && PlaceInside(c)) return;
         if (TrySpot(c)) return;
         // A dialog comes up before the screen has grown for it. As an overflow cell it would hide its own program's window,
         // whose host window would go and come back over it. Where it really is, it hides nothing until the screen has grown.
@@ -159,6 +160,22 @@ public partial class AppWindows
         if (!Hit(c.X, c.Y, w, h, under.X, under.Y, under.CellW, under.CellH)) { c.SiteDX = c.SiteDY = 0; return false; }
         c.Placed = true; c.Overflow = false; c.OnSite = true;
         return true;
+    }
+
+    // A popup that lies wholly over a window of its own program is shown there, over that window's picture, and not on a spot of
+    // its own. DWM then draws it over the window as on a real desktop: what it lets through (a WinUI menu's acrylic, its round
+    // corners, its shadow) has the window behind it and not the overlay's dark (measured: such a menu was grey with dark wedges
+    // at its corners), and when it opens or closes its cell shows the window, never an empty spot. Its margins have to be known
+    // first, as they say where the popup itself lies; until then it has a spot of its own, where they are measured.
+    bool PlaceInside(Cell c)
+    {
+        int x = c.X, y = c.Y; bool placed = c.Placed, overflow = c.Overflow;
+        Cell u;
+        if (PlaceOnSite(c) && cells.TryGetValue(c.SiteUnder, out u)
+            && c.X == c.Frame.L + c.InL - vx + c.SiteDX && c.Y == c.Frame.T + c.InT - vy + c.SiteDY      // not moved in from an edge of the screen
+            && c.X >= u.X && c.Y >= u.Y && c.X + c.CellW <= u.X + u.CellW && c.Y + c.CellH <= u.Y + u.CellH) return true;
+        c.X = x; c.Y = y; c.Placed = placed; c.Overflow = overflow; c.OnSite = false; c.SiteDX = c.SiteDY = 0;
+        return false;
     }
 
     // Whether the window a cell on site is shown against is still there, with its cell as far from it as when it was placed.
@@ -226,12 +243,20 @@ public partial class AppWindows
             int w = Math.Min(c.CellW, c.SrcW - c.InL - c.InR), h = Math.Min(c.CellH, c.SrcH - c.InT - c.InB);
             DWM_THUMBNAIL_PROPERTIES p = new DWM_THUMBNAIL_PROPERTIES();
             p.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY;
-            p.rcDestination = new RECT { L = c.X, T = c.Y, R = c.X + w, B = c.Y + h };
             // The source rectangle is measured from the window rectangle's corner, which on Windows 10 and 11 lies in the
             // invisible resize border, about 7 px left of what DWM calls the frame. Start at the frame, or the picture
             // sits that much to the right with the border's emptiness on its left (seen on a GPU guest).
             int ox = Math.Max(0, c.Frame.L - c.Win.L) + c.InL, oy = Math.Max(0, c.Frame.T - c.Win.T) + c.InT;
-            p.rcSource = new RECT { L = ox, T = oy, R = ox + w, B = oy + h };
+            // A popup on site shows its margins too, as far as they lie over its window: its shadow, in that window's picture.
+            int ml = 0, mt = 0, mr = 0, mb = 0;
+            Cell u;
+            if (c.Popup && c.OnSite && cells.TryGetValue(c.SiteUnder, out u))
+            {
+                ml = Math.Max(0, Math.Min(c.InL, c.X - u.X)); mt = Math.Max(0, Math.Min(c.InT, c.Y - u.Y));
+                mr = Math.Max(0, Math.Min(c.InR, u.X + u.CellW - c.X - w)); mb = Math.Max(0, Math.Min(c.InB, u.Y + u.CellH - c.Y - h));
+            }
+            p.rcDestination = new RECT { L = c.X - ml, T = c.Y - mt, R = c.X + w + mr, B = c.Y + h + mb };
+            p.rcSource = new RECT { L = ox - ml, T = oy - mt, R = ox + w + mr, B = oy + h + mb };
             p.opacity = 255;
             p.fVisible = c.Placed && !c.Hidden;
             p.fSourceClientAreaOnly = false;
@@ -298,6 +323,7 @@ public partial class AppWindows
             c.InL = l; c.InT = t; c.InR = r; c.InB = b;
             c.CellW = Math.Min(w - l - r, ovW); c.CellH = Math.Min(h - t - b, ovH);
             if (c.OnSite) { c.X = SiteX(c); c.Y = SiteY(c); }   // the menu alone, still where it really is
+            else PlaceInside(c);                                 // its margins known, it may lie wholly over its window
             c.InDone = true; c.ThumbDirty = true;
             ApplyThumbs();
         }
