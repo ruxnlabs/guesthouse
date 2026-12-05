@@ -564,7 +564,7 @@ public partial class AppWindows
         foreach (Cell c in cells.Values)
         {
             if (c.MoveAt != 0) { long r = c.MoveAt - now; if (r < 1) r = 1; if (r < next) next = (int)r; }
-            if (c.AwayW > 0) { long r = Math.Min(c.AwayUntil - now, PutBackStepMs); if (r < 1) r = 1; if (r < next) next = (int)r; }
+            if (c.AwayW > 0) { long r = Math.Min(c.AwayUntil - now, PutBackStepMs); if (r < 10) r = 10; if (r < next) next = (int)r; }   // not 1 ms: a size noted for a window that is not looked at stays past its time
             if (c.ParkAfter > now) { long r = c.ParkAfter - now; if (r < next) next = (int)r; }
             if (c.Active && !c.Placed && Waiting(c, now)) { long r = c.BornAt + NewcomerWaitMs - now; if (r < 1) r = 1; if (r < next) next = (int)r; }
             // Only as long as Still waits at the most: a window the host is not told of for another reason is not looked at a hundred times a second.
