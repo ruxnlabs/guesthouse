@@ -50,7 +50,10 @@ pub fn kind(type_guid: &[u8; 16]) -> &'static str {
 
 /// This host's GPT drives and their partitions, for the app to choose from.
 pub fn host_drives() -> Vec<guesthouse_control::HostDrive> {
-    (0..MOST_DRIVES)
+    let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_uppercase();
+    let system =
+        format!("{}{}", system.trim_end_matches(std::path::MAIN_SEPARATOR), std::path::MAIN_SEPARATOR);
+    let mut drives: Vec<guesthouse_control::HostDrive> = (0..MOST_DRIVES)
         .filter_map(|number| partitions::drive(number).ok())
         .map(|drive| guesthouse_control::HostDrive {
             number: drive.number,
@@ -70,8 +73,16 @@ pub fn host_drives() -> Vec<guesthouse_control::HostDrive> {
                         .collect(),
                 })
                 .collect(),
+            windows: false,
         })
-        .collect()
+        .collect();
+    for drive in &mut drives {
+        drive.windows = drive
+            .partitions
+            .iter()
+            .any(|part| part.mounted.iter().any(|point| point.eq_ignore_ascii_case(&system)));
+    }
+    drives
 }
 
 /// The chosen partitions, locked, as the layout reads and writes them.
@@ -197,6 +208,18 @@ pub fn serve(choice: &Choice, machine: &str, note: &dyn Fn(String)) -> Result<Pa
             .iter()
             .find(|part| part.number == *number)
             .ok_or_else(|| format!("Drive {} has no partition {number}.", choice.drive))?;
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let windows_here = drive.partitions.iter().any(|other| {
+            guesthouse_hcs::disk::partition_mount_points(choice.drive, other.number).iter().any(|point| {
+                point.to_string_lossy().to_ascii_uppercase().starts_with(&system.to_ascii_uppercase())
+            })
+        });
+        if windows_here {
+            return Err(format!(
+                "Windows runs from drive {}, so none of its partitions can be given to a guest.",
+                choice.drive
+            ));
+        }
         let mounted = guesthouse_hcs::disk::partition_mount_points(choice.drive, *number);
         if !mounted.is_empty() {
             return Err(format!(

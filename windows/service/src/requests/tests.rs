@@ -150,16 +150,26 @@ impl Work for Pretend {
             name: String::new(),
             mounted: mounted.iter().map(|point| point.to_string()).collect(),
         };
-        vec![guesthouse_control::HostDrive {
-            number: 1,
-            name: "Some SSD".into(),
-            size: 2 << 40,
-            partitions: vec![
-                partition(1, "EFI system", &[]),
-                partition(2, "Linux root", &[]),
-                partition(3, "Windows data", &["X:\\"]),
-            ],
-        }]
+        vec![
+            guesthouse_control::HostDrive {
+                number: 1,
+                name: "Some SSD".into(),
+                size: 2 << 40,
+                partitions: vec![
+                    partition(1, "EFI system", &[]),
+                    partition(2, "Linux root", &[]),
+                    partition(3, "Windows data", &["X:\\"]),
+                ],
+                windows: false,
+            },
+            guesthouse_control::HostDrive {
+                number: 0,
+                name: "Windows' SSD".into(),
+                size: 2 << 40,
+                partitions: vec![partition(1, "EFI system", &[]), partition(3, "Windows data", &["C:\\"])],
+                windows: true,
+            },
+        ]
     }
 
     fn prepare(&self, settings: &PrepareSettings, sink: &dyn Sink) -> Result<(), String> {

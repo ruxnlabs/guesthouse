@@ -56,7 +56,7 @@ fn only_an_administrator_lists_drives_or_makes_a_machine_from_one() {
     let setup = setup("drive-admin", Pretend::default());
     assert!(refused(&ask_admin(&setup.service, false, Request::Drives)).contains("administrator"));
     assert!(
-        matches!(ask_admin(&setup.service, true, Request::Drives).as_slice(), [Answer::Drives { drives }] if drives.len() == 1)
+        matches!(ask_admin(&setup.service, true, Request::Drives).as_slice(), [Answer::Drives { drives }] if drives.len() == 2)
     );
     let asked = ask_admin(&setup.service, false, from_drive(&setup, "arch", &[1, 2]));
     assert!(refused(&asked).contains("administrator"));
@@ -98,6 +98,10 @@ fn a_mounted_missing_or_taken_partition_is_refused() {
         refused(&ask_admin(&setup.service, true, from_drive(&setup, "a", &[9]))).contains("no partition 9")
     );
     assert!(refused(&ask_admin(&setup.service, true, from_drive(&setup, "a", &[]))).contains("Choose"));
+    let windows_efi =
+        NewMachine { drive: Some(DriveSource { drive: 0, partitions: vec![1] }), ..new_machine(&setup, "a") };
+    let asked = ask_admin(&setup.service, true, Request::Create { machine: windows_efi });
+    assert!(refused(&asked).contains("Windows runs from"));
     assert!(matches!(
         ask_admin(&setup.service, true, from_drive(&setup, "a", &[1, 2])).as_slice(),
         [Answer::Done { reason: None }]

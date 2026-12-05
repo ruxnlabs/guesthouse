@@ -56,6 +56,12 @@ impl<W: Work> Service<W> {
         let Some(drive) = drives.iter().find(|drive| drive.number == source.drive) else {
             return Some(format!("This PC has no GPT drive {}.", source.drive));
         };
+        if drive.windows {
+            return Some(format!(
+                "Windows runs from {}, so none of its partitions can be given to a machine.",
+                drive.name
+            ));
+        }
         for number in &source.partitions {
             let Some(partition) = drive.partitions.iter().find(|partition| partition.number == *number)
             else {

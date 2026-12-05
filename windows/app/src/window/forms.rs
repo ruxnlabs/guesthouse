@@ -277,6 +277,11 @@ fn drive_rows(form: &crate::app::Form, busy: bool, context: &ViewContext<Main>) 
         rows.push(
             strong(&format!("{} (drive {}, {})", drive.name, drive.number, size_words(drive.size))).into(),
         );
+        if drive.windows {
+            rows.push(
+                caption("Windows runs from this drive, so none of its partitions can be chosen.").into(),
+            );
+        }
         for partition in &drive.partitions {
             let mounted = !partition.mounted.is_empty();
             let mut words = format!("{}, {}", partition.kind, size_words(partition.size));
@@ -293,7 +298,7 @@ fn drive_rows(form: &crate::app::Form, busy: bool, context: &ViewContext<Main>) 
             let (number, part) = (drive.number, partition.number);
             let check = CheckBox::new()
                 .is_checked(chosen)
-                .is_enabled(!busy && !mounted)
+                .is_enabled(!busy && !mounted && !drive.windows)
                 .automation_name(format!("Partition {part} of drive {number}"))
                 .on_is_checked_changed(
                     context.callback(move |on: Option<bool>| Message::DrivePartition(number, part, on)),

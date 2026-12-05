@@ -221,6 +221,10 @@ pub struct HostDrive {
     pub name: String,
     pub size: u64,
     pub partitions: Vec<HostPartition>,
+    /// Whether Windows runs from it: none of its partitions can be given to a machine, as its EFI
+    /// partition is the one this PC boots from.
+    #[serde(default)]
+    pub windows: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
