@@ -91,6 +91,7 @@ public partial class AppWindows
         public RECT Frame, Win;                 // last known real rectangles (screen coordinates)
         public bool Cured; public int CureTries;
         public long BornAt; public bool EverPlaced;   // when the helper first saw it, and whether it has had a place since
+        public bool Told; public int StillW, StillH; public long StillAt;   // whether the host has heard of it, and the size it is watched at until then (Still)
         public int AwayW, AwayH;                // its outer size before the screen changed, owed back to it (NoteSizes); 0 when none is
         public long AwayUntil;                  // until when it is waited for (PutSizesBack)
         public int AwayPercent;                 // Windows' scale when it had that size

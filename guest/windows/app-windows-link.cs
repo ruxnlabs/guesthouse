@@ -109,7 +109,8 @@ public partial class AppWindows
         List<Cell> list = new List<Cell>();
         // A popup waits until its margins are known, and a window until it has had a place (see Waiting): one the host heard of
         // first with no place opened as a 1x1 host window, and stayed so (measured with Word).
-        foreach (Cell c in cells.Values) if (c.Active && c.InDone && c.IdSettled && (c.Popup || c.EverPlaced)) list.Add(c);
+        long now = Now();
+        foreach (Cell c in cells.Values) if (c.Active && c.InDone && c.IdSettled && (c.Popup || (c.EverPlaced && Still(c, now)))) list.Add(c);
         // A popup goes only with the window it belongs to, directly or through other popups: one of a program with no
         // app window here (the shell's own tips and menus) would be a host popup with no window to hang on.
         for (bool dropped = true; dropped; )
@@ -137,6 +138,21 @@ public partial class AppWindows
             if (link != null && link.Greeted) { if (Held(Now())) heldBack = true; else link.SendLayout(lastLayout); }
         }
         DisplayStep(false);
+    }
+
+    // A window is told of once its size has stood for a moment and its cell holds all of it. The dialog that opens a file
+    // comes at one size and takes the size it had last time 0.1 s later, and its cell keeps the first size until it has been
+    // moved to where the second fits. The host opened its window at the first, its desktop placed it by that, and at the
+    // second it reached out over the screen's edge (measured on KWin: 742x668, then 1468x1012, 12 px left of the screen).
+    const long NewSizeStillMs = 200, NewSizeMostMs = 1500;
+    bool Still(Cell c, long now)
+    {
+        if (c.Told) return true;
+        if (c.SrcW != c.StillW || c.SrcH != c.StillH) { c.StillW = c.SrcW; c.StillH = c.SrcH; c.StillAt = now; }
+        bool whole = c.MoveAt == 0 && c.CellW == Math.Min(c.SrcW - c.InL - c.InR, ovW) && c.CellH == Math.Min(c.SrcH - c.InT - c.InB, ovH);
+        if ((now - c.StillAt < NewSizeStillMs || !whole) && now - c.BornAt < NewSizeMostMs) return false;
+        c.Told = true;
+        return true;
     }
 
     // ================================================================ What the host is not told for a moment
