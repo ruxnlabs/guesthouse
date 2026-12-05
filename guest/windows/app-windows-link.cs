@@ -73,7 +73,8 @@ public partial class AppWindows
         sb.Append(",\"focus\":").Append(B(c.Fg));
         sb.Append(",\"caption\":{\"h\":").Append(I(c.CaptionH)).Append(",\"buttons_w\":").Append(I(c.ButtonsW)).Append('}');
         sb.Append(",\"resizable\":").Append(B(!c.Popup && (c.Style & WS_THICKFRAME) != 0));
-        sb.Append(",\"corner\":").Append(I(CornerOf(c))).Append('}');
+        sb.Append(",\"corner\":").Append(I(CornerOf(c)));
+        sb.Append(",\"maximized\":").Append(I(c.Maximized)).Append('}');
     }
 
     // The radius of the rounded corners Windows 11 draws on a window, in pixels: 8 at 100 %, scaled with the window's dpi,
@@ -216,6 +217,7 @@ public partial class AppWindows
             {
                 Link old;
                 lock (linkGate) { old = current; current = link; }
+                hostMaximizes = false;                  // what the last host could do is not what this one can: it says so again
                 if (old != null) old.Close();
             }
             Thread writing = new Thread(link.WriteLoop);
@@ -293,7 +295,7 @@ public partial class AppWindows
         {
             string kind = Str(r, "t");
             // A side connection looks and starts programs. What changes a window belongs to the driving connection.
-            if (link.Side && (kind == "focus" || kind == "minimize" || kind == "restore" || kind == "resize" || kind == "close" || kind == "scale" || kind == "screen"))
+            if (link.Side && (kind == "focus" || kind == "minimize" || kind == "restore" || kind == "resize" || kind == "close" || kind == "scale" || kind == "screen" || kind == "can"))
             {
                 Answer(link, n, false, "a side connection cannot " + kind + " a window");
                 return;
@@ -311,6 +313,7 @@ public partial class AppWindows
                 case "icon": IconOf(link, n, r); break;
                 case "scale": OnScaleRequest(link, n, r); break;
                 case "screen": OnScreenRequest(link, n, r); break;
+                case "can": hostMaximizes = Str(r, "maximize") == "True"; Answer(link, n, true, null); break;
                 default: Answer(link, n, false, "this helper does not know the request " + Str(r, "t")); break;
             }
         }

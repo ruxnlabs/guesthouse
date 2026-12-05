@@ -430,6 +430,18 @@ public partial class AppWindows
         if (desktopKind != "normal" || IsHungAppWindow(c.Src)) return;
         if ((c.Style & WS_CAPTION) != WS_CAPTION) return;
         if (c.UnzoomTries >= 3) { HoldZoomed(c); return; }
+        // A host that maximizes its own window for it is told, and the window goes back to the size it had: the host's window
+        // is then maximized as its desktop does that, and asks for the size it has there. Taken out at a monitor's size instead,
+        // the window was no maximized one on the host, and came out wider than the screen by what a maximized window's frame
+        // has over a plain one's (measured at 125 %: 3844 on a screen of 3840, so the screen grew for it and shrank again).
+        // One back in maximize as soon as it is out is the program's doing, which the old way below deals with.
+        if (hostMaximizes && now - c.UnzoomAt >= ZoomAgainMs && Unmaximize(c, 0, 0))
+        {
+            c.UnzoomAt = now; c.Maximized++; c.WasZoomed = (c.Maximized & 1) == 1;
+            ReadState(c, now);
+            if (c.Overflow) c.Placed = false;
+            return;
+        }
         c.UnzoomTries++; c.UnzoomAt = now;
         int w, h;
         // Its new size is read at once, so the pass places it at that size: placed at the screen's size it was an overflow
@@ -443,6 +455,7 @@ public partial class AppWindows
     }
 
     const long UnzoomForgetMs = 5000;
+    const long ZoomAgainMs = 700;               // maximized again within this of being taken out: not the user's hand
 
     // The size a window comes out of maximized at: its frame, a monitor's work area at most. False when it would be too small.
     bool UnzoomSize(Cell c, out int w, out int h)
@@ -472,18 +485,20 @@ public partial class AppWindows
         c.MoveAt = Now() + 1;
     }
 
-    // Takes a maximized window out of that, at an outer size of w x h, without the focus. Its place is the helper's to set, as for any.
+    // Takes a maximized window out of that, at an outer size of w x h, or with none given at the size it had before it was
+    // maximized, without the focus. Its place is the helper's to set, as for any.
     bool Unmaximize(Cell c, int w, int h)
     {
         WINDOWPLACEMENT wp = new WINDOWPLACEMENT();
         wp.length = Marshal.SizeOf(typeof(WINDOWPLACEMENT));
         if (!GetWindowPlacement(c.Src, ref wp)) return false;
-        wp.normal.R = wp.normal.L + w; wp.normal.B = wp.normal.T + h;
+        bool sized = w > 0 && h > 0;
+        if (sized) { wp.normal.R = wp.normal.L + w; wp.normal.B = wp.normal.T + h; }
         wp.showCmd = SW_SHOWNOACTIVATE;
         wp.flags = 0;
         if (!SetWindowPlacement(c.Src, ref wp)) return false;
         // Some windows come back at a size they keep themselves (WinForms does, measured), so the size is set again.
-        SetWindowPos(c.Src, IntPtr.Zero, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        if (sized) SetWindowPos(c.Src, IntPtr.Zero, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         c.WasZoomed = true;
         c.AwayW = c.AwayH = 0;                  // a size owed from before the screen changed is not this one
         c.WantW = c.WantH = 0;                  // Settle takes the picture's size then, not one wanted before (see Settle)

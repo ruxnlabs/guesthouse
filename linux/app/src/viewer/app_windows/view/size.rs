@@ -113,6 +113,20 @@ impl View {
         }
     }
 
+    /// The window was maximized in the guest (its own button, a double click on its title bar): the
+    /// host window is maximized as its desktop does that, or taken out of maximize when it is in it,
+    /// as that button does in Windows. The guest's window stayed the size it was, and is asked for
+    /// the host window's new size as after any maximize (`keep_size`).
+    pub(super) fn toggle_maximized(&self, hub: &Hub, window: &gtk::Window) {
+        if window.is_maximized() {
+            hub.note(&format!("view {}: maximized in the guest, so the window leaves maximize", self.id));
+            window.unmaximize();
+        } else {
+            hub.note(&format!("view {}: maximized in the guest, so the window is maximized", self.id));
+            window.maximize();
+        }
+    }
+
     /// Notes a size the widget was given that is not its cell's.
     pub(super) fn watch_size(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);

@@ -547,6 +547,9 @@ impl View {
                     Order::Nothing => {}
                 }
             }
+            if what.maximized {
+                self.toggle_maximized(hub, window);
+            }
         }
         if (what.cell || what.popup_link)
             && let Some(parent) = parent

@@ -56,6 +56,8 @@ pub struct Hub {
     sizer: Sizer,
     /// The floor and ceiling the helper was last told, cleared when the link comes up again.
     screen_said: RefCell<Option<(Size, Size)>>,
+    /// Whether the helper was told what this host does by itself (`can`), cleared with the above.
+    can_said: Slot<bool>,
     /// The window that last had the focus.
     focus_id: RefCell<Option<String>>,
     /// The monitor scale Windows was last made to follow, for the log.
@@ -101,6 +103,7 @@ impl Hub {
             size_follow: RefCell::default(),
             sizer,
             screen_said: RefCell::default(),
+            can_said: Slot::new(false),
             focus_id: RefCell::default(),
             focus_scale: Slot::new(None),
             screen_seen: Slot::new(None),
@@ -216,6 +219,9 @@ impl Hub {
     /// Tells the helper the smallest and largest screen the host wants, when they change, and sets the
     /// screen it then says its windows need.
     fn follow_screen(&self) {
+        if !self.can_said.replace(true) {
+            self.request(Request::Can { maximize: true });
+        }
         let focused = self.views.borrow().values().find(|view| view.is_active()).cloned();
         let Some((floor, ceiling)) = screen_bounds(focused.as_deref()) else { return };
         if *self.screen_said.borrow() != Some((floor, ceiling)) {
@@ -409,6 +415,7 @@ impl Hub {
         for update in updates {
             if matches!(update, Update::Status(_)) {
                 self.screen_said.replace(None);
+                self.can_said.set(false);
             }
             match update {
                 Update::Status(status) => self.note(&format!("the link is {status:?}")),

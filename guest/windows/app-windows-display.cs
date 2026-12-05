@@ -226,6 +226,7 @@ public partial class AppWindows
     int wantedPercent;                          // the step the host asked for last, else the one Windows had when the helper
                                                 // started: set again after a change of mode
     int floorW, floorH, ceilW, ceilH;           // from the host's "screen": the smallest and largest screen it wants
+    volatile bool hostMaximizes;                   // from the host's "can": it maximizes its own window when one is maximized here (Unzoom)
     string lastDisplay = "";
 
     // The active path of the windows' monitor when Windows shows on it, else the first active path.
