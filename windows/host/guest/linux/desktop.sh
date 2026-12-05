@@ -109,7 +109,15 @@ else
     say "building Guesthouse's Mesa on $distro (this takes a while)"
     mkdir -p "$target/var/tmp/guesthouse-mesa"
     cp -r "$payload/mesa-patches" "$payload/build.sh" "$target/var/tmp/guesthouse-mesa/"
-    in_target bash /var/tmp/guesthouse-mesa/build.sh /var/tmp/guesthouse-mesa/mesa-patches /var/tmp/guesthouse-mesa/out
+    # Its output goes to the build's log; on a failure the end of it goes to the serial port too, as
+    # an installer may keep what its commands print out of sight (subiquity: the journal).
+    if ! in_target bash /var/tmp/guesthouse-mesa/build.sh /var/tmp/guesthouse-mesa/mesa-patches \
+        /var/tmp/guesthouse-mesa/out > "$target/var/tmp/guesthouse-mesa/build.log" 2>&1; then
+        say "the Mesa build failed; its log ends:"
+        tail -n 40 "$target/var/tmp/guesthouse-mesa/build.log" | sed 's/^/guesthouse: mesa: /' > /dev/ttyS0
+        tail -n 40 "$target/var/tmp/guesthouse-mesa/build.log"
+        exit 1
+    fi
     tar -xzf "$target"/var/tmp/guesthouse-mesa/out/*/ghkms-mesa.tar.gz -C "$target/opt"
     rm -rf "$target/var/tmp/guesthouse-mesa" "$target/opt/src/ghkms-mesa"
 fi
