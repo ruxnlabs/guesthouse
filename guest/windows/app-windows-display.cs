@@ -79,32 +79,70 @@ public partial class AppWindows
     // Windows fits every window into the other monitor for that moment and puts them back about, not exactly: Word came back 1 px
     // taller than the work area and became an overflow cell that hid the others, until the screen grew for it (measured). So
     // the size each window had before is noted, and given back to a window Windows left at another size. Parking does the place.
+    // One still owed its size from the change before keeps that one: two changes can follow each other within half a second.
     void NoteSizes()
     {
         foreach (Cell c in cells.Values)
         {
-            c.AwayW = c.AwayH = 0;
-            if (c.Popup || !c.Active || c.Iconic || IsZoomed(c.Src)) continue;
-            c.AwayW = c.Win.R - c.Win.L; c.AwayH = c.Win.B - c.Win.T;
+            if (c.AwayW > 0 || c.Popup || !c.Active || c.Iconic || IsZoomed(c.Src)) continue;
+            c.AwayW = c.Win.R - c.Win.L; c.AwayH = c.Win.B - c.Win.T; c.AwayUntil = long.MaxValue;
         }
     }
 
+    // The size is given back without waiting for the window, which takes it when its program next looks (350 ms later, measured
+    // with Notepad). Until it has it, or PutBackMs is over, the size Windows left it at is not taken as its own (ReadState).
+    const long PutBackMs = 1500;
+    const int PutBackStepMs = 100;
+
     void PutSizesBack()
     {
+        long now = Now();
         foreach (Cell c in cells.Values)
         {
-            if (c.AwayW <= 0 || c.AwayH <= 0 || !IsWindow(c.Src) || IsIconic(c.Src) || IsZoomed(c.Src) || IsHungAppWindow(c.Src)) continue;
+            if (c.AwayW <= 0) continue;
             RECT w;
-            if (GetWindowRect(c.Src, out w) && (w.R - w.L != c.AwayW || w.B - w.T != c.AwayH))
-                SetWindowPos(c.Src, IntPtr.Zero, 0, 0, c.AwayW, c.AwayH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-            c.AwayW = c.AwayH = 0;
+            bool owed = !c.Popup && IsWindow(c.Src) && !IsIconic(c.Src) && !IsZoomed(c.Src) && !IsHungAppWindow(c.Src)
+                && GetWindowRect(c.Src, out w) && (w.R - w.L != c.AwayW || w.B - w.T != c.AwayH);
+            if (!owed) { c.AwayW = c.AwayH = 0; continue; }
+            SetWindowPos(c.Src, IntPtr.Zero, 0, 0, c.AwayW, c.AwayH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            c.AwayUntil = now + PutBackMs;
         }
+    }
+
+    // Windows sizes windows at a change of mode on their own monitor as well, with no moment on another. One that reaches
+    // past the new screen is cut to the work area less a pixel on each side, and a window as wide as the host's monitor
+    // always does, by its invisible borders (measured: 2560x1440 was 2548x1433 after a second program closed and the screen
+    // shrank; other times it was given a size it had had before). Windows has done so before WM_DISPLAYCHANGE is here, and
+    // a pass can run before the message (16 ms before, measured). So whoever first sees a screen of another size, the
+    // message or a pass, gives the sizes last read back, before any is read again. The work area counts as the screen
+    // here: it is what Windows fits the windows into, and the taskbar can settle after the change of mode.
+    int seenW, seenH;                           // the screen's size and its work area when the windows' sizes were last looked after
+    RECT seenWork;
+
+    void KeepSizes()
+    {
+        bool first = seenW == 0;
+        if (!NewScreen() || first) return;
+        NoteSizes();
+        PutSizesBack();
+    }
+
+    // Whether the screen or its work area is another than at the last call.
+    bool NewScreen()
+    {
+        int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+        RECT wa;
+        if (!SystemParametersInfo(SPI_GETWORKAREA, 0, out wa, 0)) wa = seenWork;
+        if (w == seenW && h == seenH && wa.L == seenWork.L && wa.T == seenWork.T && wa.R == seenWork.R && wa.B == seenWork.B) return false;
+        seenW = w; seenH = h; seenWork = wa;
+        return true;
     }
 
     // Windows shows on the windows' monitor again, at whatever it is now: the overlay, the scale and every cell follow it.
     // Windows moved windows onto the other monitor meanwhile; parking puts each back under its cell.
     void Back()
     {
+        NewScreen();
         PutSizesBack();
         FitToScreen();
         KeepScale();

@@ -442,7 +442,7 @@ public partial class AppWindows
         if (!UnzoomSize(c, out w, out h)) return;
         if (c.Win.R - c.Win.L == w && c.Win.B - c.Win.T == h) return;
         SetWindowPos(c.Src, IntPtr.Zero, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-        c.WantW = c.WantH = 0;
+        c.WantW = c.WantH = 0; c.AwayW = c.AwayH = 0;
         c.MoveAt = Now() + 1;
     }
 
@@ -459,6 +459,7 @@ public partial class AppWindows
         // Some windows come back at a size they keep themselves (WinForms does, measured), so the size is set again.
         SetWindowPos(c.Src, IntPtr.Zero, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         c.WasZoomed = true;
+        c.AwayW = c.AwayH = 0;                  // a size owed from before the screen changed is not this one
         c.WantW = c.WantH = 0;                  // Settle takes the picture's size then, not one wanted before (see Settle)
         c.MoveAt = Now() + 1;
         return true;
@@ -491,6 +492,7 @@ public partial class AppWindows
     {
         if (shutDown) return;
         if (ScreenAway()) { ArmWork(HeartbeatMs); return; }      // held until the windows' monitor is back (see ScreenAway)
+        KeepSizes();                            // before any window is read on a screen of another size
         // Windows keeps its scale as a step from the one it recommends, which grows with the resolution: a larger screen took
         // Windows from 100 % to 150 % by itself (measured, 6144x1300). The scale changes only when the host asks, so the one it had
         // when the helper started is kept until then.
@@ -514,6 +516,7 @@ public partial class AppWindows
         foreach (Cell c in cells.Values)
         {
             if (c.MoveAt != 0) { long r = c.MoveAt - now; if (r < 1) r = 1; if (r < next) next = (int)r; }
+            if (c.AwayW > 0) { long r = Math.Min(c.AwayUntil - now, PutBackStepMs); if (r < 1) r = 1; if (r < next) next = (int)r; }
             if (c.ParkAfter > now) { long r = c.ParkAfter - now; if (r < next) next = (int)r; }
             if (c.Active && !c.Placed && Waiting(c, now)) { long r = c.BornAt + NewcomerWaitMs - now; if (r < 1) r = 1; if (r < next) next = (int)r; }
             if (!c.InDone && c.Active && c.Popup && c.Placed && c.Thumb != IntPtr.Zero) { long r = c.InAt - now; if (r < 10) r = 10; if (r < next) next = (int)r; }   // never a timer of 1 ms for a popup that has no place
@@ -530,6 +533,7 @@ public partial class AppWindows
         {
             if (!c.Active) continue;
             c.Fg = (c.Src == fg);
+            if (c.AwayW > 0) { if (now >= c.AwayUntil) c.AwayW = c.AwayH = 0; c.LocDirty = true; }   // owed its size: looked at each pass, until the wait is over
             if (c.LocDirty) { c.LocDirty = false; ReadState(c, now); if (!c.Popup) Unzoom(c); }   // maximized: out of it before it is placed
             if (c.NameDirty)
             {
