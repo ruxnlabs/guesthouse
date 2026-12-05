@@ -46,13 +46,13 @@ debian)
     fi
     apt-get update -q
     # With backports' kernel, libelf comes from backports and stable's libelf-dev can't go beside it
-    # (seen on Debian 13): the build dependencies from backports where it has them.
+    # (seen on Debian 13): backports' libelf-dev first. Backports has no Mesa source, so build-dep
+    # can't be pointed at it (seen: "Unable to find a source package for mesa").
     codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
     if grep -rqs "$codename-backports" /etc/apt/sources.list /etc/apt/sources.list.d; then
-        apt-get build-dep -y -q -t "$codename-backports" mesa
-    else
-        apt-get build-dep -y -q mesa
+        apt-get install -y -q -t "$codename-backports" libelf-dev
     fi
+    apt-get build-dep -y -q mesa
     apt-get install -y -q git meson ninja-build
     libdir=lib/x86_64-linux-gnu
     ;;
