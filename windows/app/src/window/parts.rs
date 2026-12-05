@@ -49,6 +49,11 @@ pub mod glyph {
     pub const SETTINGS: &str = "\u{E713}";
     pub const SEARCH: &str = "\u{E721}";
     pub const PERSON: &str = "\u{E77B}";
+    pub const DOWNLOAD: &str = "\u{E896}";
+    pub const DISC: &str = "\u{E958}";
+    pub const DRIVE: &str = "\u{EDA2}";
+    pub const MONITOR: &str = "\u{E7F4}";
+    pub const TILES: &str = "\u{ECA5}";
 }
 
 pub fn logo() -> EncodedImage {
@@ -154,6 +159,92 @@ pub fn side_by_side(children: impl IntoViews) -> StackPanel {
         .spacing(8.0)
         .vertical_alignment(VerticalAlignment::Center)
         .children(children)
+}
+
+// ---- Tiles ----
+
+/// A large choice: a glyph, a name and a line under it, a card that's a button as a whole, its
+/// edge the accent's while it's the one chosen. `badge` is a short word beside the name, as "new"
+/// is. A screen reader hears its words and whether it's chosen; Tab reaches it, and Enter or Space
+/// picks it, as any button.
+pub struct Tile<'a> {
+    pub glyph: &'a str,
+    pub name: &'a str,
+    pub line: &'a str,
+    pub badge: Option<&'a str>,
+    pub chosen: bool,
+}
+
+impl Tile<'_> {
+    pub fn view(&self, enabled: bool, clicked: Callback<()>, focus: Option<&ElementRef>) -> Border {
+        // The glyph, and the badge at the far side, over the name, so a long name has the width.
+        let mut top: Vec<View> = vec![icon(self.glyph, 20.0).foreground(ThemeBrush::AccentText).into()];
+        if let Some(badge) = self.badge {
+            top.push(
+                Border::new()
+                    .grid_column(1)
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .border_brush(ThemeBrush::AccentText)
+                    .border_thickness(1.0)
+                    .corner_radius(8.0)
+                    .padding(Thickness::new(6.0, 0.0, 6.0, 1.0))
+                    .content(TextBlock::new().text(badge).font_size(11.0).foreground(ThemeBrush::AccentText))
+                    .into(),
+            );
+        }
+        let top = Grid::new().columns([GridLength::Auto, GridLength::STAR]).children(top);
+        let mut name = vec![self.name.to_owned()];
+        name.extend(self.badge.map(str::to_owned));
+        name.push(self.line.to_owned());
+        if self.chosen {
+            name.push("chosen".to_owned());
+        }
+        let mut button = Button::new()
+            .content(StackPanel::new().spacing(4.0).margin(Thickness::new(2.0, 4.0, 2.0, 4.0)).children((
+                top,
+                strong(self.name),
+                caption(self.line),
+            )))
+            .style(ButtonStyle::Subtle)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .horizontal_content_alignment(HorizontalAlignment::Stretch)
+            .vertical_content_alignment(VerticalAlignment::Top)
+            .is_enabled(enabled)
+            .automation_name(name.join(", "))
+            .on_click(clicked);
+        if let Some(focus) = focus {
+            button = button.element_ref(focus);
+        }
+        let (brush, edge, inside) =
+            if self.chosen { (ThemeBrush::Accent, 2.0, 2.0) } else { (ThemeBrush::CardStroke, 1.0, 3.0) };
+        Border::new()
+            .background(if self.chosen { ThemeBrush::SubtleSecondary } else { ThemeBrush::CardBackground })
+            .border_brush(brush)
+            .border_thickness(edge)
+            .corner_radius(CARD_RADIUS)
+            .padding(inside)
+            .content(button)
+    }
+}
+
+/// Tiles in rows of `columns`, each as wide as the others and each row as tall as its tallest.
+pub fn tiles(tiles: Vec<Border>, columns: usize) -> View {
+    let columns = columns.max(1);
+    let rows = tiles.len().div_ceil(columns);
+    let placed: Vec<View> = tiles
+        .into_iter()
+        .enumerate()
+        .map(|(n, tile)| tile.grid_row((n / columns) as i32).grid_column((n % columns) as i32).into())
+        .collect();
+    Grid::new()
+        .columns(vec![GridLength::STAR; columns])
+        .rows(vec![GridLength::Auto; rows])
+        .column_spacing(10.0)
+        .row_spacing(10.0)
+        .children(placed)
+        .into()
 }
 
 // ---- Cards and their rows ----

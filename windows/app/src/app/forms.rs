@@ -9,6 +9,8 @@ use guesthouse_control::{
     NewMachine, Share, System, forwards_refusal, shares_refusal, user_problem, valid_name,
 };
 
+use super::choices::{Choice, sizes, suggested_name};
+
 /// What a new machine is given unless the person changes it.
 pub(super) const MEMORY_MB: f64 = 8192.0;
 pub(super) const PROCESSORS: f64 = 4.0;
@@ -43,7 +45,14 @@ pub(super) fn share_of(folder: &str, read_only: bool) -> Option<Share> {
 /// The new machine's form, as the person has filled it in so far.
 #[derive(Clone, PartialEq)]
 pub struct Form {
+    /// What it's made from, once that's chosen. The rest of the form shows only then.
+    pub choice: Option<Choice>,
     pub name: String,
+    /// Whether the person typed the name, which a choice then leaves alone: one they didn't is
+    /// the choice's own, made again with each choice.
+    pub named: bool,
+    /// Whether the person changed the memory, processors or disk, which a choice then leaves alone.
+    pub sized: bool,
     pub image: String,
     pub memory_mb: Option<f64>,
     pub processors: Option<f64>,
@@ -62,8 +71,6 @@ pub struct Form {
     pub share_read_only: bool,
     /// The folder the machine's disks are kept in, as typed or picked. Empty is the service's own.
     pub location: String,
-    /// Started from some of this PC's own partitions, with no image and no disk of its own.
-    pub from_drive: bool,
     /// This PC's drives as the service listed them, or why it didn't; none while it's being asked.
     pub drives: Option<Result<Vec<HostDrive>, String>>,
     /// The drive the chosen partitions are on, and the partitions, by Windows' numbers.
@@ -74,7 +81,10 @@ pub struct Form {
 impl Default for Form {
     fn default() -> Self {
         Form {
+            choice: None,
             name: String::new(),
+            named: false,
+            sized: false,
             image: String::new(),
             memory_mb: Some(MEMORY_MB),
             processors: Some(PROCESSORS),
@@ -88,7 +98,6 @@ impl Default for Form {
             share_folder: String::new(),
             share_read_only: false,
             location: String::new(),
-            from_drive: false,
             drives: None,
             drive: None,
             partitions: Vec::new(),
@@ -97,18 +106,82 @@ impl Default for Form {
 }
 
 impl Form {
+    /// Whether it's started from some of this PC's own partitions, with no image and no disk of
+    /// its own.
+    pub fn starts_from_drive(&self) -> bool {
+        self.choice == Some(Choice::Drive)
+    }
+
+    /// The desktop chosen, for a Linux guest the form installs; none for any other.
+    pub fn desktop(&self) -> Option<Desktop> {
+        let linux = self.choice.is_some_and(Choice::linux);
+        DESKTOPS.get(self.desktop).and_then(|(_, desktop)| *desktop).filter(|_| linux)
+    }
+
+    /// Chooses what it's made from. A name the person didn't type becomes the choice's, one none
+    /// of `taken` has, and sizes they didn't change become the choice's.
+    pub fn choose<S: AsRef<str>>(&mut self, choice: Choice, taken: &[S]) {
+        self.choice = Some(choice);
+        if !self.named {
+            self.name = suggested_name(choice, taken);
+        }
+        self.size_for_choice();
+    }
+
+    /// Chooses the desktop, by its place in `DESKTOPS`, and the sizes it suits if the person
+    /// hasn't changed them.
+    pub fn choose_desktop(&mut self, index: usize) {
+        if index < DESKTOPS.len() {
+            self.desktop = index;
+            self.size_for_choice();
+        }
+    }
+
+    fn size_for_choice(&mut self) {
+        let Some(choice) = self.choice.filter(|_| !self.sized) else { return };
+        let (memory, processors, size) = sizes(choice, self.desktop());
+        self.memory_mb = Some(memory);
+        self.processors = Some(processors);
+        self.size_gb = Some(size);
+    }
+
+    /// The name as the person typed it: once typed, a choice leaves it alone, until it's emptied.
+    pub fn type_name(&mut self, name: String) {
+        if name != self.name {
+            self.named = !name.trim().is_empty();
+            self.name = name;
+        }
+    }
+
+    /// A size the person changed, which a choice then leaves alone. The box saying back the value
+    /// it was given is no change.
+    pub fn type_size(&mut self, field: fn(&mut Form) -> &mut Option<f64>, value: Option<f64>) {
+        let now = field(self);
+        if *now != value {
+            *now = value;
+            self.sized = true;
+        }
+    }
+
     /// The machine to ask for, once every field holds something that can be sent. Whether the
     /// numbers suit this PC is the service's to say.
     pub fn machine(&self) -> Option<NewMachine> {
-        if self.from_drive {
+        let choice = self.choice?;
+        if choice == Choice::Drive {
             return self.machine_from_drive();
         }
         let name = self.name.trim();
         let image = self.image.trim().trim_matches('"');
         let user = self.user.trim();
-        if !valid_name(name) || image.is_empty() || user_problem(user).is_some() {
+        let image = match choice {
+            Choice::Distro(_) => "",
+            _ if image.is_empty() => return None,
+            _ => image,
+        };
+        if !valid_name(name) || user_problem(user).is_some() {
             return None;
         }
+        let windows = choice == Choice::Windows;
         Some(NewMachine {
             name: name.to_owned(),
             image: PathBuf::from(image),
@@ -116,18 +189,57 @@ impl Form {
             processors: u32::try_from(whole(self.processors)?).ok()?,
             size_gb: whole(self.size_gb)?,
             card: self.card.clone(),
-            edition: EDITIONS.get(self.edition).copied().unwrap_or_default().to_owned(),
+            edition: if windows { EDITIONS.get(self.edition).copied().unwrap_or_default() } else { "" }
+                .to_owned(),
             user: user.to_owned(),
             folder: Some(self.location.trim().trim_matches('"'))
                 .filter(|folder| !folder.is_empty())
                 .map(PathBuf::from),
-            tpm: self.tpm,
+            // Only a Windows guest is given one.
+            tpm: self.tpm && windows,
             network: self.network,
             shares: share_of(&self.share_folder, self.share_read_only).into_iter().collect(),
-            desktop: DESKTOPS.get(self.desktop).and_then(|(_, desktop)| *desktop),
+            desktop: self.desktop(),
             drive: None,
-            distro: None,
+            distro: match choice {
+                Choice::Distro(distro) => Some(distro),
+                _ => None,
+            },
         })
+    }
+
+    /// What's still needed before Make it, a line each, in the order the form asks for them.
+    /// `taken` are the names of the machines there are.
+    pub fn missing<S: AsRef<str>>(&self, taken: &[S]) -> Vec<&'static str> {
+        let Some(choice) = self.choice else { return vec!["Choose what to make."] };
+        let mut missing = Vec::new();
+        let name = self.name.trim();
+        if name.is_empty() {
+            missing.push("A name.");
+        } else if !valid_name(name) {
+            missing.push("A name of letters, digits, - and _ only, up to 40.");
+        } else if taken.iter().any(|other| other.as_ref().eq_ignore_ascii_case(name)) {
+            missing.push("A name no other machine has.");
+        }
+        if choice == Choice::Drive {
+            if self.partitions.is_empty() {
+                missing.push("Its partitions, all on one drive.");
+            }
+        } else {
+            if choice.takes_image() && self.image.trim().trim_matches('"').is_empty() {
+                missing.push(if choice == Choice::Windows { "A Windows image." } else { "A Linux ISO." });
+            }
+            if user_problem(self.user.trim()).is_some() {
+                missing.push("A user name the guest takes.");
+            }
+            if whole(self.size_gb).is_none() {
+                missing.push("A disk size.");
+            }
+        }
+        if whole(self.memory_mb).is_none() || whole(self.processors).is_none() {
+            missing.push("Its memory and processors.");
+        }
+        missing
     }
 
     /// A machine started from the chosen partitions: a name, its size, its card and its network are

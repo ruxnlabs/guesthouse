@@ -12,7 +12,7 @@
 //! so light and dark both follow Windows, and the accent is the system's.
 //!
 //! `home.rs` is Home, `machine.rs` a machine's page and its Overview, `settings.rs` its Hardware,
-//! Network and Storage, `remote_view.rs` its Remote View, `forms.rs` New machine and Report a
+//! Network and Storage, `remote_view.rs` its Remote View, `new_machine.rs` New machine, `forms.rs` Report a
 //! problem, `app_settings.rs` the app's own Settings, from the gear in the title bar,
 //! `palette.rs` the command palette, Ctrl+K, and `parts.rs` the pieces they're all made of.
 
@@ -20,6 +20,7 @@ mod app_settings;
 mod forms;
 mod home;
 mod machine;
+mod new_machine;
 mod palette;
 mod parts;
 mod remote_view;
@@ -72,7 +73,7 @@ pub fn view(main: &Main, context: &mut ViewContext<Main>) -> View {
             Some(machine) => machine::page(main, machine, context),
             None => home::page(main, context),
         },
-        (Ok(_), Page::New) => forms::new_page(main, context),
+        (Ok(_), Page::New) => new_machine::page(main, context),
         (Ok(_), Page::Report) => forms::report_page(main, context),
     };
     let news = InfoBar::new()
