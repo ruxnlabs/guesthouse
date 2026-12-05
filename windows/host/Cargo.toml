@@ -21,6 +21,10 @@ guesthouse-answers-core.workspace = true
 # The events it says what it does in, as the service sends them on to the app.
 guesthouse-control.workspace = true
 guesthouse-hcs.workspace = true
+# A guest's disk made from some of a host drive's partitions, and the iSCSI target that gives it to
+# Windows so HCS can pass it through.
+guesthouse-drive-layout = { path = "../../shared/drive-layout" }
+guesthouse-iscsi-target = { path = "../../shared/iscsi-target" }
 # A Windows guest's screen, through remoteman: the part that no host differs in.
 guesthouse-remote-view-core.workspace = true
 # What a shared folder is called in the guest.

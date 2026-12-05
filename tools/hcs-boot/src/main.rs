@@ -30,6 +30,12 @@ usage: guesthouse-hcs-boot COMMAND [OPTIONS]
                            machine, gives it the card, and prints what the guest says on COM1
                            until it stops. Ctrl+C asks the guest to shut down, and a second
                            Ctrl+C stops it at once. Needs an elevated prompt.
+  drive-boot --drive N --partitions A,B --state-folder DIR
+                           Boots a Linux machine from partitions A and B of the host's drive N
+                           (Windows' numbers, as Get-Partition shows them), which Windows mustn't
+                           have mounted, with no card and no network, as a disk made around them;
+                           the drive's other partitions stay the host's. Prints COM1. Its firmware
+                           settings are kept in DIR. Needs an elevated prompt.
 
 options:
   --name NAME              The machine's name in HCS (guesthouse-windows).
@@ -71,6 +77,9 @@ pub struct Options {
     pub size_gb: u64,
     pub edition: String,
     pub user: String,
+    pub drive: Option<u32>,
+    pub partitions: Vec<u32>,
+    pub state_folder: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +88,7 @@ pub enum Command {
     Document,
     Prepare,
     Boot,
+    DriveBoot,
 }
 
 impl Default for Options {
@@ -101,6 +111,9 @@ impl Default for Options {
             size_gb: 128,
             edition: String::new(),
             user: "guesthouse".into(),
+            drive: None,
+            partitions: Vec::new(),
+            state_folder: None,
         }
     }
 }
@@ -163,6 +176,7 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options, String>
         Some("document") => Command::Document,
         Some("prepare") => Command::Prepare,
         Some("boot") => Command::Boot,
+        Some("drive-boot") => Command::DriveBoot,
         Some(other) => return Err(format!("{other} is not a command")),
         None => return Err("no command".into()),
     };
@@ -186,10 +200,21 @@ fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Options, String>
             "--no-jail" => options.jail = false,
             "--for-minutes" => options.for_minutes = Some(number(&flag, &value()?)?),
             "--until-report" => options.until_report = true,
+            "--drive" => options.drive = Some(number(&flag, &value()?)?),
+            "--partitions" => {
+                options.partitions =
+                    value()?.split(',').map(|part| number(&flag, part)).collect::<Result<_, _>>()?
+            }
+            "--state-folder" => options.state_folder = Some(PathBuf::from(value()?)),
             _ => return Err(format!("{flag} is not an option")),
         }
     }
-    let needs_disk = command != Command::Gpus;
+    if command == Command::DriveBoot
+        && (options.drive.is_none() || options.partitions.is_empty() || options.state_folder.is_none())
+    {
+        return Err("drive-boot needs --drive, --partitions and --state-folder".into());
+    }
+    let needs_disk = !matches!(command, Command::Gpus | Command::DriveBoot);
     if needs_disk && options.disk.is_none() {
         return Err("--disk is needed".into());
     }
@@ -242,6 +267,15 @@ mod tests {
 
     fn parsed(text: &str) -> Result<Options, String> {
         parse(text.split_whitespace().map(str::to_owned))
+    }
+
+    #[test]
+    fn drive_boot_takes_a_drive_and_its_partitions() {
+        let options =
+            parsed("drive-boot --drive 1 --partitions 1,2 --state-folder C:/s --name arch").unwrap();
+        assert_eq!(options.command, Command::DriveBoot);
+        assert_eq!((options.drive, options.partitions.clone()), (Some(1), vec![1, 2]));
+        assert!(parsed("drive-boot --drive 1 --state-folder C:/s").is_err());
     }
 
     #[test]

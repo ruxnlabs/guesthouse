@@ -8,6 +8,8 @@ use guesthouse_hcs::schema::{Gpu, ModifySettingRequest};
 use guesthouse_hcs::serial::pipe_tag;
 use guesthouse_host_windows::events::{Event, Sink};
 use guesthouse_host_windows::record::Record;
+use guesthouse_host_windows::windows::drive_boot::{self, DriveBootSettings};
+use guesthouse_host_windows::windows::partition_disk::Choice;
 use guesthouse_host_windows::windows::{absolute, boot, chosen_card, machine, prepare};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +25,7 @@ pub fn run(options: &Options) -> Result<(), String> {
         Command::Document => print_document(options),
         Command::Prepare => prepare::prepare(&options.prepare_settings(), &Printed),
         Command::Boot => run_boot(options),
+        Command::DriveBoot => run_drive_boot(options),
     }
 }
 
@@ -40,6 +43,35 @@ impl Sink for Printed {
             Event::State(_) => {}
         }
     }
+}
+
+fn run_drive_boot(options: &Options) -> Result<(), String> {
+    let settings = DriveBootSettings {
+        name: options.name.clone(),
+        choice: Choice { drive: options.drive.unwrap_or_default(), partitions: options.partitions.clone() },
+        state_folder: options.state_folder.clone().unwrap_or_default(),
+        memory_mb: options.memory_mb,
+        processors: options.processors,
+        for_minutes: options.for_minutes,
+    };
+    drive_boot::boot(&settings, Arc::new(Printed), ctrl_c_stop()?)
+}
+
+/// A stop flag Ctrl+C sets, each time it's pressed.
+fn ctrl_c_stop() -> Result<Arc<AtomicBool>, String> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let ctrl_c = host::catch_ctrl_c().map_err(|error| error.to_string())?;
+    let passed = Arc::clone(&stop);
+    thread::spawn(move || {
+        loop {
+            thread::sleep(CTRL_C_POLL);
+            if ctrl_c.swap(false, Ordering::SeqCst) {
+                println!("Ctrl+C: asking once asks the guest to shut down, and again stops it at once.");
+                passed.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+    Ok(stop)
 }
 
 fn run_boot(options: &Options) -> Result<(), String> {

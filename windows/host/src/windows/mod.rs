@@ -2,9 +2,11 @@
 
 pub mod boot;
 mod display;
+pub mod drive_boot;
 pub mod hyper_v;
 pub mod linux;
 pub mod network;
+pub mod partition_disk;
 pub mod prepare;
 pub mod ssh;
 
