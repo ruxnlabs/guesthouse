@@ -385,6 +385,15 @@ impl View {
         let Some(allocated) = self.frame.allocated() else { return };
         let wanted = self.frame.wanted_size();
         let free = self.free(window);
+        let cell = {
+            let cell = self.cell.borrow();
+            (cell.cell.w, cell.cell.h)
+        };
+        // The guest took the size asked for, so that size may be asked for again when its window
+        // has lost it: what is held back is a second ask for a size the guest would not take.
+        if self.asked.get().is_some_and(|(asked, _, _)| asked == cell) {
+            self.asked.set(None);
+        }
         if self.was_free.get() != free {
             hub.trace(&format!("view {}: free to be sized {free}, at {allocated:?}", self.id));
         }
@@ -417,6 +426,14 @@ impl View {
                 lately.drain(..extra);
             }
         }
+        if !free && allocated != wanted && self.host_size.get().is_none() {
+            // Held by the compositor at a size its cell does not have, with no size of the compositor's
+            // noted: the guest's window lost it by itself (Windows gives one another size at a new
+            // screen), or the size is one the cell had lately, which `watch_size` takes for the
+            // view's own (a second maximize). Both measured. The guest is asked for it.
+            hub.trace(&format!("view {}: held at {allocated:?}, its cell is {wanted:?} now", self.id));
+            self.host_size.set(Some((allocated, Instant::now())));
+        }
         if let Some((size, since)) = self.host_size.get() {
             if size != allocated || allocated == wanted {
                 self.host_size.set((allocated != wanted).then(|| (allocated, Instant::now())));
@@ -425,10 +442,6 @@ impl View {
             if since.elapsed() >= SIZE_STILL {
                 self.ask_size(hub, allocated);
             }
-            let cell = {
-                let cell = self.cell.borrow();
-                (cell.cell.w, cell.cell.h)
-            };
             let answering =
                 self.asked.get().is_some_and(|(_, then, at)| then == cell && at.elapsed() < GUEST_ANSWER);
             if since.elapsed() < HOST_SIZE_HOLD || answering || !self.free(window) {
