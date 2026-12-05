@@ -323,6 +323,15 @@ impl BetweenModes {
         self.since.is_none()
     }
 
+    /// Whether the frame the windows have is of the layout before this one: the time between two
+    /// modes or scales, in which frames are left out. A cell of the new layout cuts that frame wrong
+    /// (measured at a change of the monitor's scale: each window showed the end of itself and the
+    /// start of its neighbour for a second), so its cut stays until a frame is shown again. Not
+    /// for longer than `MODE_MOST`, whether or not a frame comes to end that time.
+    pub fn leaves_out(&self, now: Instant) -> bool {
+        self.since.is_some_and(|since| now.duration_since(since) < MODE_MOST)
+    }
+
     /// Windows was asked for another scale while the host had this layout and windows to show.
     pub fn scale_asked(&mut self, layout: Option<u64>, now: Instant) {
         self.scaling = Some(layout);
@@ -537,6 +546,28 @@ mod tests {
         between.scale_refused();
         assert!(between.holds(screen, screen, at(8010)));
         assert!(!between.holds(screen, screen, at(8200)), "a scale Windows did not take ends it too");
+    }
+
+    #[test]
+    fn a_frame_of_the_layout_before_keeps_its_cut_for_that_time_and_no_longer() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let (old, new) = (Size { w: 4480, h: 1140 }, Size { w: 5440, h: 1152 });
+        let mut between = BetweenModes::default();
+        assert!(!between.leaves_out(at(0)));
+        between.scale_asked(Some(7), at(100));
+        assert!(between.leaves_out(at(100)));
+        between.layout_is(Some(8));
+        between.screen_changed(at(900));
+        assert!(between.holds(old, new, at(1000)));
+        assert!(between.leaves_out(at(1900)), "the layout is the new scale's and the frame the old one's");
+        assert!(between.holds(new, new, at(2000)));
+        assert!(!between.holds(new, new, at(2150)));
+        assert!(!between.leaves_out(at(2150)), "a frame has been shown again");
+        // With no frame at all to end it, that time ends by itself.
+        between.screen_changed(at(3000));
+        assert!(between.leaves_out(at(6900)));
+        assert!(!between.leaves_out(at(7000)));
     }
 
     #[test]

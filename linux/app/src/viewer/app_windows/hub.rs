@@ -495,6 +495,11 @@ impl Hub {
         }
     }
 
+    /// Whether the frame the views have is of the layout before this one (`BetweenModes::leaves_out`).
+    pub fn leaves_frames_out(&self) -> bool {
+        self.between_modes.get().leaves_out(Instant::now())
+    }
+
     /// Whether the newest frame is of the screen the cells are laid out on, so a window that opens
     /// now has its picture. Not while the guest is between two modes, nor before the first frame.
     pub fn has_frame(&self) -> bool {
