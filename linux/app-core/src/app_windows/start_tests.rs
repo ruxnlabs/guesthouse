@@ -1,9 +1,10 @@
 use super::source::SOURCE_PARTS;
 use super::stand_in::FakeHelper;
 use super::*;
-use crate::agent::make_token;
 use crate::agent::stand_in::ScriptedAgent;
+use crate::agent::{make_token, read_token};
 use crate::context::Context;
+use crate::helper_key::HelperKey;
 use crate::machine::{Kind, Machine};
 use crate::processes::stand_in::fake_process;
 use crate::testing::{Scratch, scratch_context};
@@ -33,8 +34,9 @@ fn acting(context: &Context, machine: &Machine, port: u16) -> crate::testing::Ac
     crate::testing::act_as_qemu(context, machine, None, &[(crate::network::GUEST_APP_WINDOWS_PORT, port)])
 }
 
-fn token_of(context: &Context, machine: &Machine) -> String {
-    fs::read_to_string(machine.token_file(context)).unwrap().trim().to_owned()
+/// The key an earlier start gave the helper, which it answers to.
+fn started_key(context: &Context) -> String {
+    HelperKey::of(context, None, HELPER).renew().unwrap()
 }
 
 /// A Windows machine with a token, whose agent answers from a list.
@@ -100,7 +102,7 @@ fn only_a_windows_machine_gets_a_link() {
 fn a_helper_that_is_running_is_never_started() {
     let scratch = Scratch::new();
     let (context, machine, agent) = rig(&scratch, &[], true);
-    let helper = FakeHelper::start(&token_of(&context, &machine));
+    let helper = FakeHelper::start(&started_key(&context));
     let _qemu = acting(&context, &machine, helper.port);
     let mut link = connect(&context, &machine, None).unwrap();
     link.wait_ready().unwrap();
@@ -119,12 +121,16 @@ fn a_helper_that_is_not_running_is_started_with_its_script_its_source_and_its_st
     let requests = agent.requests.lock().unwrap().clone();
     let start = &requests[0].2;
     let source: String = SOURCE_PARTS.iter().map(|name| format!("part {name}\n")).collect();
+    // A new key each start, which the link may have made again since.
+    let key = start.split("$key = '").nth(1).unwrap().split('\'').next().unwrap();
+    assert_eq!(key.len(), 32, "{start}");
     let expected = format!(
-        "$helperName = 'app-windows'\nstop it\n$helper = '{}'\n$source = '{}'\nstart it",
+        "$helperName = 'app-windows'\nstop it\n$helper = '{}'\n$key = '{key}'\n$source = '{}'\nstart it",
         base64_encode(b"the helper"),
         base64_encode(source.as_bytes())
     );
     assert_eq!(start, &expected);
+    assert_ne!(key, read_token(&context, &machine).unwrap(), "the helper is never given the agent's token");
     let monitor = context.run_folder(None).join(crate::monitor::MAIN_SOCKET);
     assert_eq!(requests[0].0, monitor, "through the agent of the machine's slot");
     link.end_if_started();
@@ -234,7 +240,7 @@ fn a_machine_with_no_token_is_refused_in_words() {
 fn a_layout_that_cannot_be_read_is_said_and_not_waited_out() {
     let scratch = Scratch::new();
     let (context, machine, _) = rig(&scratch, &[], true);
-    let helper = FakeHelper::start(&token_of(&context, &machine));
+    let helper = FakeHelper::start(&started_key(&context));
     let _qemu = acting(&context, &machine, helper.port);
     // The helper's cells lack the fields the contract names.
     helper.with(|inner| {

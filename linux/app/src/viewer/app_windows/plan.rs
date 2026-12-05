@@ -912,7 +912,7 @@ mod tests {
         });
         let mut client = Client::start(LinkConfig {
             end: helper.end(),
-            token: "tok".into(),
+            key: helper.key(),
             side: false,
             starter: None,
             timing: Timing::default(),

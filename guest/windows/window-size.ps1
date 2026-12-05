@@ -1,40 +1,14 @@
-# Runs in the user's session, with the user's full rights, while a viewer that sizes the screen to its
-# window is open. It only answers: on loopback, and only requests that start with the agent's token.
-# A request is a width, a height, a rate and the driver's list of modes. A size the driver's monitor
-# doesn't list is added to those, which makes the driver show Windows the monitor again, and then
-# Windows is switched to it. Both need this session, and the first needs an administrator.
+# Runs in the user's session, with the user's ordinary rights, while a viewer that sizes the screen to
+# its window is open. It only answers: on loopback, and only requests that start with the key its start
+# wrote it first, which is new at each start. A request is a width, a height, a rate and the driver's
+# list of modes. A size the driver's monitor doesn't list has to be added to those, which makes the
+# driver show Windows the monitor again, and only an administrator may tell the driver: so the helper
+# answers with the modes to give it, the agent (window-size-ask.ps1) gives them, and asks again with
+# `listed` after the modes, when the helper waits for Windows to list the size and switches to it.
 # While an app has the screen in fullscreen, the screen is left alone: a game whose resolution
 # changes under it can close, so the size waits until the app leaves fullscreen.
 $source = @'
-using System; using System.Runtime.InteropServices; using System.Text;
-using Microsoft.Win32.SafeHandles;
-public static class DriverControl {
-  // CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_WRITE_DATA), IOCTL_VDD_COMMAND in the
-  // driver's vdd_control_ioctl.h, which also has the interface's GUID.
-  const uint Command = 0x22A000;
-  const uint ListPresent = 0, GenericReadWrite = 0xC0000000, ShareReadWrite = 3, OpenExisting = 3;
-  static Guid Interface = new Guid("DA9F8C2B-7E4F-49A1-9D4E-6F2B0E1A0C4D");
-  [DllImport("cfgmgr32.dll", CharSet=CharSet.Unicode)] static extern int CM_Get_Device_Interface_List_SizeW(out uint size, ref Guid g, string id, uint flags);
-  [DllImport("cfgmgr32.dll", CharSet=CharSet.Unicode)] static extern int CM_Get_Device_Interface_ListW(ref Guid g, string id, [Out] char[] list, uint size, uint flags);
-  [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
-  [DllImport("kernel32.dll", SetLastError=true)] static extern bool DeviceIoControl(SafeFileHandle device, uint code, byte[] input, int inputSize, IntPtr output, int outputSize, out int returned, IntPtr overlapped);
-  public static string Send(string command) {
-    uint size;
-    if (CM_Get_Device_Interface_List_SizeW(out size, ref Interface, null, ListPresent) != 0 || size <= 1) return "no control device";
-    char[] list = new char[size];
-    if (CM_Get_Device_Interface_ListW(ref Interface, null, list, size, ListPresent) != 0) return "no control device";
-    string path = new string(list).Split('\0')[0];
-    using (SafeFileHandle device = CreateFileW(path, GenericReadWrite, ShareReadWrite, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero)) {
-      if (device.IsInvalid) return "not opened, error " + Marshal.GetLastWin32Error();
-      byte[] words = Encoding.Unicode.GetBytes(command + "\0");
-      int returned;
-      if (!DeviceIoControl(device, Command, words, words.Length, IntPtr.Zero, 0, out returned, IntPtr.Zero)) {
-        return "refused, error " + Marshal.GetLastWin32Error();
-      }
-      return "sent";
-    }
-  }
-}
+using System; using System.Runtime.InteropServices;
 public static class Session {
   // QUNS_BUSY and QUNS_RUNNING_D3D_FULL_SCREEN in shellapi.h: what Windows itself goes by to hold
   // back notifications while an app is fullscreen, borderless or exclusive.
@@ -128,29 +102,32 @@ $listWaitMilliseconds = 4000
 # The size before this one stays in the list, so that Windows comes back to it, and not to some other
 # size first, when the monitor returns.
 $before = ''
-function Size-Screen([int]$width, [int]$height, [int]$rate, [string]$modes) {
+function Size-Screen([int]$width, [int]$height, [int]$rate, [string]$modes, [bool]$listed) {
+    $mode = "${width}x${height}x$rate"
     $display = [Screen]::Find()
-    if (-not $display) { return 'no driver display' }
-    if ([Screen]::Is($display, $width, $height, $rate)) { return "set ${width}x$height" }
-    if ([Session]::AppFullscreen()) { return 'held by a fullscreen app' }
-    if (-not [Screen]::Lists($display, $width, $height, $rate)) {
-        $mode = "${width}x${height}x$rate"
-        $extra = @($script:before, $mode) | Where-Object { $_ -and $modes -notmatch "(^|,)$_(,|$)" } | Select-Object -Unique
-        $sent = [DriverControl]::Send('SETMODES ' + (@($modes) + $extra -join ','))
-        if ($sent -ne 'sent') { return "modes $sent" }
+    if ($listed) {
+        # The driver was just given the modes, and its monitor is away for a moment.
         $clock = [Diagnostics.Stopwatch]::StartNew()
-        do {
+        while (-not ($display -and [Screen]::Lists($display, $width, $height, $rate)) -and $clock.ElapsedMilliseconds -lt $listWaitMilliseconds) {
             Start-Sleep -Milliseconds 30
             $display = [Screen]::Find()
-        } until (($display -and [Screen]::Lists($display, $width, $height, $rate)) -or $clock.ElapsedMilliseconds -gt $listWaitMilliseconds)
+        }
         if (-not $display) { return 'no driver display' }
         if (-not [Screen]::Lists($display, $width, $height, $rate)) { return 'not listed' }
         $script:before = $mode
     }
+    if (-not $display) { return 'no driver display' }
+    if ([Screen]::Is($display, $width, $height, $rate)) { return "set ${width}x$height" }
+    if ([Session]::AppFullscreen()) { return 'held by a fullscreen app' }
+    if (-not [Screen]::Lists($display, $width, $height, $rate)) {
+        $extra = @($script:before, $mode) | Where-Object { $_ -and $modes -notmatch "(^|,)$_(,|$)" } | Select-Object -Unique
+        return 'modes ' + (@($modes) + $extra -join ',')
+    }
     $result = [Screen]::Set($display, $width, $height, $rate)
     if ($result -eq 0) { "set ${width}x$height" } else { "refused $result" }
 }
-$token = (Get-Content C:\ProgramData\Guesthouse\token.txt -Raw).Trim()
+$key = "$([Console]::In.ReadLine())".Trim()
+if ($key.Length -lt 32) { exit 1 }
 $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 8768)
 # With the port taken or the listener gone there is nothing to wait for, and a loop that went on
 # would only keep a core busy.
@@ -160,9 +137,10 @@ while ($true) {
     try {
         $stream = $client.GetStream()
         $parts = [System.IO.StreamReader]::new($stream).ReadLine().Split(' ')
-        if ($parts[0] -eq $token -and $parts.Count -eq 5) {
+        $listed = $parts.Count -eq 6 -and $parts[5] -eq 'listed'
+        if ($parts[0] -eq $key -and ($parts.Count -eq 5 -or $listed)) {
             $writer = [System.IO.StreamWriter]::new($stream)
-            $writer.Write((Size-Screen $parts[1] $parts[2] $parts[3] $parts[4]))
+            $writer.Write((Size-Screen $parts[1] $parts[2] $parts[3] $parts[4] $listed))
             $writer.Flush()
         }
     } catch {

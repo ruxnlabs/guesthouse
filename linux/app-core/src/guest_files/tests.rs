@@ -1,5 +1,6 @@
 use super::names::{for_windows, is_one_name, not_among};
 use super::*;
+use crate::helper_key::HelperKey;
 use crate::testing::{QemuStandIn, Scratch};
 use std::fs;
 use std::io::BufRead;
@@ -9,10 +10,11 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
-const TOKEN: &str = "secret";
+const KEY: &str = "secret";
 
-/// A helper that gives each connection the next answer, and passes on what it was sent.
-fn fake_helper(answers: &[&[u8]]) -> (Helper, Receiver<Vec<u8>>, QemuStandIn) {
+/// A helper that gives each connection the next answer, and passes on what it was sent. It was
+/// started with the key `secret`, which the scratch folder keeps.
+fn fake_helper(answers: &[&[u8]]) -> (Helper, Receiver<Vec<u8>>, (QemuStandIn, Scratch)) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let answers: Vec<Vec<u8>> = answers.iter().map(|answer| answer.to_vec()).collect();
@@ -36,7 +38,17 @@ fn fake_helper(answers: &[&[u8]]) -> (Helper, Receiver<Vec<u8>>, QemuStandIn) {
         }
     });
     let qemu = QemuStandIn::forwarding(crate::network::GUEST_FILES_PORT, port);
-    (Helper::new(qemu.end(), TOKEN), requests, qemu)
+    let scratch = Scratch::new();
+    let key = scratch.write("files.key", format!("{KEY}\n"));
+    (Helper::new(qemu.end(), HelperKey::in_file(key)), requests, (qemu, scratch))
+}
+
+#[test]
+fn a_helper_no_start_gave_a_key_is_not_asked() {
+    let (helper, requests, (_qemu, scratch)) = fake_helper(&[b"Guesthouse\n"]);
+    fs::remove_file(scratch.path("files.key")).unwrap();
+    assert!(!helper.answers());
+    assert!(requests.try_recv().is_err(), "nothing was sent");
 }
 
 fn text(request: &[u8]) -> String {

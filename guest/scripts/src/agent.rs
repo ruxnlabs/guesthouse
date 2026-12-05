@@ -186,16 +186,22 @@ fn an_agent_without_the_switch_goes_on_after_its_file_changed() {
 #[test]
 fn helper_scripts_clear_quit_file_and_bound_start_waits() {
     let stop = std::fs::read_to_string(guest_script("helper-stop.ps1")).unwrap();
-    let stop_process_at = stop.find("Stop-Process").unwrap();
+    let stop_process_at = stop.find("Stop-SessionScript $helperName 2000").unwrap();
     let remove_at =
         stop.rfind("Remove-Item -LiteralPath 'C:\\ProgramData\\Guesthouse\\app-windows.quit'").unwrap();
-    assert!(remove_at > stop_process_at, "helper-stop must remove app-windows.quit after Stop-Process");
+    assert!(
+        remove_at > stop_process_at,
+        "helper-stop must remove app-windows.quit after the helper is stopped"
+    );
 
     let app_start = std::fs::read_to_string(guest_script("app-windows-start.ps1")).unwrap();
     let clear_at =
         app_start.find("Remove-Item -LiteralPath 'C:\\ProgramData\\Guesthouse\\app-windows.quit'").unwrap();
-    let task_start_at = app_start.find("Start-ScheduledTask -TaskName gpupv-app-windows").unwrap();
-    assert!(clear_at < task_start_at, "app-windows-start must remove app-windows.quit before starting task");
+    let task_start_at = app_start.find("Start-SessionScript -Name app-windows").unwrap();
+    assert!(
+        clear_at < task_start_at,
+        "app-windows-start must remove app-windows.quit before starting the helper"
+    );
     assert!(app_start.contains("ElapsedMilliseconds -lt 20000"), "app-windows-start must bound wait by time");
 
     let size_start = std::fs::read_to_string(guest_script("window-size-start.ps1")).unwrap();
@@ -208,7 +214,15 @@ fn helper_scripts_clear_quit_file_and_bound_start_waits() {
 #[test]
 fn helper_start_and_stop_scripts_parse_cleanly() {
     let Some(shell) = shell() else { return };
-    for name in ["helper-stop.ps1", "app-windows-start.ps1", "window-size-start.ps1"] {
+    for name in [
+        "helper-stop.ps1",
+        "app-windows-start.ps1",
+        "window-size-start.ps1",
+        "clipboard-start.ps1",
+        "files-start.ps1",
+        "clipboard-ask.ps1",
+        "window-size-ask.ps1",
+    ] {
         let script = guest_script(name);
         let command = format!(
             "$errors = $null; [void][System.Management.Automation.Language.Parser]::ParseFile({}, [ref]$null, [ref]$errors); \

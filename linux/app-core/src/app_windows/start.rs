@@ -12,6 +12,7 @@ use crate::agent::{helper_start_with, read_token, stop_helper};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::guest_end::GuestEnd;
+use crate::helper_key::HelperKey;
 use crate::log::write_log;
 use crate::machine::{Kind, Machine};
 use guesthouse_daemon::slot::Slot;
@@ -107,7 +108,7 @@ impl AgentStarter {
         }
         let source = read_source(&files).ok();
         let more: Vec<(&str, &[u8])> = source.iter().map(|text| (SOURCE_VARIABLE, text.as_bytes())).collect();
-        let script = helper_start_with(context, HELPER, &more).map_err(|failure| failure.0)?;
+        let script = helper_start_with(context, self.slot, HELPER, &more).map_err(|failure| failure.0)?;
         let said = context.ask_guest(machine, &script, START_SECONDS, self.slot);
         if said.contains(STARTED_WORD) {
             return Ok(());
@@ -182,12 +183,12 @@ fn connect_as(
     if !is_on(context, machine) {
         return Err(Failure(off_text(machine)));
     }
-    let token = read_token(context, machine)
+    read_token(context, machine)
         .ok_or_else(|| Failure(format!("{name} has no token, so there is no agent to start the helper.")))?;
     let starter = Arc::new(AgentStarter::new(context.clone(), machine.clone(), slot, side));
     let config = LinkConfig {
         end: GuestEnd::new(context, machine, slot, crate::network::GUEST_APP_WINDOWS_PORT),
-        token,
+        key: HelperKey::of(context, slot, HELPER),
         side,
         starter: Some(starter.clone()),
         timing: context.app_windows.timing,

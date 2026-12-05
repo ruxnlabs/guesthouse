@@ -14,6 +14,7 @@ use guesthouse_app_core::app_windows::{
     Caption, Cell as WindowCell, Layout, LinkSettings, Point, Rect, Size, State as WindowState, Timing,
     answer_line, forward_word,
 };
+use guesthouse_app_core::helper_key::HelperKey;
 use guesthouse_app_core::tasks::{State, Status};
 use guesthouse_app_core::text::base64_encode;
 
@@ -44,7 +45,6 @@ fn helper() -> Rc<FakeHelper> {
 
 /// Called before the context is shared: the pretend helper, the stub agent, quick timings.
 pub fn prepare(context: &mut Context, folder: &Path) {
-    let helper = FakeHelper::start(TOKEN);
     let timing = Timing {
         connect: Duration::from_millis(800),
         hello: Duration::from_millis(600),
@@ -78,6 +78,10 @@ pub fn prepare(context: &mut Context, folder: &Path) {
     fs::create_dir_all(machine.folder(context)).unwrap();
     machine.save(context).unwrap();
     fs::write(machine.token_file(context), format!("{TOKEN}\n")).unwrap();
+    // The pretend helper answers to the key a start of it would have left.
+    let helper = FakeHelper::start(
+        &HelperKey::of(context, None, guesthouse_app_core::app_windows::HELPER).renew().unwrap(),
+    );
     HELPER.with(|slot| *slot.borrow_mut() = Some(Rc::new(helper)));
 }
 

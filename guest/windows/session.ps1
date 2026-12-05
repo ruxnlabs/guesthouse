@@ -120,7 +120,7 @@ function Get-SessionUser {
 }
 
 # Starts a script that goes on running in a user's session, under a name, after ending one of that
-# name there. $Text is what it reads first, as a helper's key.
+# name there. $Text is what it reads first, as the key the host gave a helper.
 function Start-SessionScript([string]$Name, [string]$File, [string]$More = '', [string]$Target = 'console', [string]$Text = '', [switch]$Sta) {
     Send-SessionWork 'start' $Target $Name (Get-SessionArguments $File $More -Sta:$Sta) $Text
 }
@@ -128,12 +128,4 @@ function Start-SessionScript([string]$Name, [string]$File, [string]$More = '', [
 # Ends the scripts of that name in every session, each after its grace if it doesn't end by itself.
 function Stop-SessionScript([string]$Name, [int]$GraceMilliseconds = 0) {
     Send-SessionRequest "stop $Name $GraceMilliseconds"
-}
-
-# A key for a helper that listens for the host: random, and new at each start.
-function New-SessionKey {
-    $bytes = [byte[]]::new(16)
-    $random = [Security.Cryptography.RandomNumberGenerator]::Create()
-    try { $random.GetBytes($bytes) } finally { $random.Dispose() }
-    -join ($bytes | ForEach-Object { $_.ToString('x2') })
 }

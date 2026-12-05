@@ -3,7 +3,7 @@
 //!
 //! A helper in the guest user's session does the guest's half, as only a program there can start a
 //! drag or see one. It listens on a port of its own that QEMU forwards from loopback, and takes one
-//! request a connection: a line that starts with the machine's token, then a file's bytes if the
+//! request a connection: a line that starts with the key of the helper's start, then a file's bytes if the
 //! request carries any. Files go straight from where they are to where they are wanted, so there is
 //! no folder both sides share, and no limit on a file's size.
 
@@ -17,6 +17,7 @@ pub use fetching::{Entry, fetch};
 pub use sending::{DroppedFile, dropped_files, send};
 
 use crate::guest_end::GuestEnd;
+use crate::helper_key::HelperKey;
 use crate::text::{base64_decode, base64_encode};
 use guesthouse_basics::capped_line::read_capped_line;
 use std::io::{self, BufReader, ErrorKind, Read, Write};
@@ -92,7 +93,7 @@ pub enum Until {
 #[derive(Clone)]
 pub struct Helper {
     end: GuestEnd,
-    token: String,
+    key: HelperKey,
 }
 
 fn refused(answer: &str) -> io::Error {
@@ -100,21 +101,23 @@ fn refused(answer: &str) -> io::Error {
 }
 
 impl Helper {
-    pub fn new(end: GuestEnd, token: &str) -> Self {
-        Self { end, token: token.to_owned() }
+    pub fn new(end: GuestEnd, key: HelperKey) -> Self {
+        Self { end, key }
     }
 
+    /// Asks with the key of the helper's last start, as one that none made is none of this app's.
     fn ask(&self, request: &str, patience: Duration) -> io::Result<TcpStream> {
+        let key = self.key.read().ok_or(ErrorKind::NotFound)?;
         let mut stream = self.end.connect(CONNECT)?;
         stream.set_read_timeout(Some(patience))?;
         stream.set_write_timeout(Some(PATIENCE))?;
-        writeln!(stream, "{} {request}", self.token)?;
+        writeln!(stream, "{key} {request}")?;
         Ok(stream)
     }
 
     fn answer(stream: impl Read) -> io::Result<String> {
         let line = read_capped_line(&mut BufReader::new(stream), LONGEST_LINE)?;
-        // The helper closes without a word on a wrong token, and QEMU does when nothing listens.
+        // The helper closes without a word on a wrong key, and QEMU does when nothing listens.
         let line = line.filter(|line| !line.is_empty()).ok_or(ErrorKind::ConnectionRefused)?;
         Ok(line.trim_end().to_owned())
     }

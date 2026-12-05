@@ -254,14 +254,32 @@ fn the_session_user_is_the_consoles_or_else_the_lowest_sessions_in_use() {
     assert_eq!(answers, ["PC\\ana", "PC\\bo", "PC\\cy", "nobody True"], "{said}");
 }
 
-/// A helper's key is new each time, and 32 hex digits.
+/// A script that goes on running is started under its name in the console's session, with its key as
+/// what it reads first, and is ended by that name in every session, after its grace.
 #[test]
-fn a_helpers_key_is_random() {
-    let Some(said) = client("", "New-SessionKey; New-SessionKey") else { return };
-    let keys = said.lines();
-    assert_eq!(keys.len(), 2, "{said}");
-    assert_ne!(keys[0], keys[1]);
-    assert!(keys.iter().all(|key| key.len() == 32 && key.chars().all(|c| c.is_ascii_hexdigit())), "{said}");
+fn a_helper_is_started_by_name_with_its_key_and_stopped_by_name() {
+    let answer = format!("ok 1 {} 4242 {}", base64("PC\\ana"), base64("started"));
+    let Some(said) = client(
+        &format!("$global:answers.Enqueue('{answer}'); $global:answers.Enqueue('stopped 1')"),
+        "$r = Start-SessionScript -Name clipboard -File 'C:\\Program Files\\Guesthouse\\clipboard.ps1' -Text 'k3y' -Sta
+        \"process $($r.Code)\"
+        Stop-SessionScript clipboard 2000",
+    ) else {
+        return;
+    };
+    let arguments = base64(
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -STA -File \"C:\\Program Files\\Guesthouse\\clipboard.ps1\"",
+    );
+    assert_eq!(
+        said.lines(),
+        [
+            format!("asked start console clipboard {arguments} {}", base64("k3y")),
+            "process 4242".to_owned(),
+            "asked stop clipboard 2000".to_owned(),
+            "stopped 1".to_owned(),
+        ],
+        "{said}"
+    );
 }
 
 /// PowerShell writes its errors and its progress on a redirected error stream as CLIXML: what a script

@@ -112,8 +112,9 @@ pub(super) fn rig_with(
     }
     let machine = make(&context, "work", "Office PC", kind);
     make_token(&context, &machine).unwrap();
-    let token = std::fs::read_to_string(machine.token_file(&context)).unwrap();
-    let helper = FakeHelper::start(token.trim());
+    // The helper answers to the key its last start gave it, as one a viewer started would.
+    let key = crate::helper_key::HelperKey::of(&context, None, crate::app_windows::HELPER).renew().unwrap();
+    let helper = FakeHelper::start(&key);
     context.app_windows = quick();
     let port = if listening { helper.port } else { spare_port() };
     if on && kind == Kind::Windows {

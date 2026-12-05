@@ -1,7 +1,8 @@
 # Runs in the user's session while a viewer is open, as only a program there can start a drag or see
 # one. It takes files dropped on the viewer and starts a real Windows drag of them under the pointer,
 # and it hands over the files of a drag that leaves the screen. It only answers the host, on QEMU's
-# private network, and only requests that start with the agent's token.
+# private network, and only requests that start with the key its start wrote it first, which is new
+# at each start.
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
 using System;
@@ -496,4 +497,6 @@ public class Helper {
 
 }
 '@
-[Guesthouse.Helper]::Run((Get-Content C:\ProgramData\Guesthouse\token.txt -Raw).Trim())
+$key = "$([Console]::In.ReadLine())".Trim()
+if ($key.Length -lt 32) { exit 1 }
+[Guesthouse.Helper]::Run($key)
