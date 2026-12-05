@@ -283,6 +283,43 @@ impl ScaleFollow {
     }
 }
 
+/// How long the windows keep the frame they have once the guest's frames and the screen the helper laid
+/// its cells out on agree again, and how long at most: see [`BetweenModes`].
+pub const MODE_SETTLE: Duration = Duration::from_millis(150);
+pub const MODE_MOST: Duration = Duration::from_secs(4);
+
+/// The guest between two modes of its screen. Windows takes its monitor away for the change, and the
+/// frames of that time are black or of a screen the cells were not laid out on: every app window was
+/// black for a second and a half each time a program opened beside another (measured, 6 of 40 pictures
+/// taken 240 ms apart). A frame whose size is not the helper's screen is one of those, and is left out,
+/// so each window stands still with the frame it has; so are the frames of the moment after they agree
+/// again, in which the helper puts its pictures in place.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BetweenModes {
+    /// Since when the frames and the helper's screen disagree.
+    since: Option<Instant>,
+    /// Since when they agree again.
+    agreed: Option<Instant>,
+}
+
+impl BetweenModes {
+    /// Whether a frame of this size, with the helper's screen as it is, is left out.
+    pub fn holds(&mut self, frame: Size, screen: Size, now: Instant) -> bool {
+        if frame != screen {
+            self.agreed = None;
+            let since = *self.since.get_or_insert(now);
+            return now.duration_since(since) < MODE_MOST;
+        }
+        let Some(since) = self.since else { return false };
+        let agreed = *self.agreed.get_or_insert(now);
+        if now.duration_since(agreed) >= MODE_SETTLE || now.duration_since(since) >= MODE_MOST {
+            *self = Self::default();
+            return false;
+        }
+        true
+    }
+}
+
 /// How long the screen the guest needs must stay the same before a larger one is set: a window being
 /// dragged larger in the guest asks for many.
 pub const GROW_STILL: Duration = Duration::from_millis(500);
@@ -373,6 +410,28 @@ mod tests {
         follow.link_up();
         assert_eq!(follow.look(Some(1.5), 150, &steps, at(2000)), Some(150), "said again to a new link");
         assert_eq!(follow.look(Some(1.5), 150, &steps, at(2015)), None);
+    }
+
+    #[test]
+    fn the_frames_between_two_modes_are_left_out_and_no_others() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let (old, new) = (Size { w: 1920, h: 1140 }, Size { w: 3072, h: 1140 });
+        let mut between = BetweenModes::default();
+        assert!(!between.holds(old, old, at(0)), "nothing changes");
+        assert!(between.holds(new, old, at(100)), "the frames are the new mode's, the cells the old one's");
+        assert!(between.holds(old, new, at(200)), "or the other way round");
+        assert!(between.holds(new, new, at(300)), "they agree, and the helper places its pictures");
+        assert!(between.holds(new, new, at(440)));
+        assert!(!between.holds(new, new, at(450)), "settled");
+        assert!(!between.holds(new, new, at(460)));
+        // A helper and frames that never agree are shown all the same after a while.
+        assert!(between.holds(old, new, at(1000)));
+        assert!(between.holds(old, new, at(4900)));
+        assert!(!between.holds(old, new, at(5000)));
+        assert!(!between.holds(old, new, at(9000)));
+        assert!(!between.holds(new, new, at(9100)), "and that wait is not served twice");
+        assert!(between.holds(old, new, at(9200)), "the next change is a new one");
     }
 
     #[test]

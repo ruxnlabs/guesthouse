@@ -4,7 +4,8 @@
 
 use super::cell_picture::Guest;
 use super::plan::{
-    ScaleFollow, SizeFollow, Step, focus_request, owned_windows, owner_window, scale_to_follow, steps,
+    BetweenModes, ScaleFollow, SizeFollow, Step, focus_request, owned_windows, owner_window, scale_to_follow,
+    steps,
 };
 use super::secure::SecureWindow;
 use super::super_tap::SuperTap;
@@ -45,6 +46,8 @@ pub struct Hub {
     ended: Slot<bool>,
     hold: RefCell<Option<gio::ApplicationHoldGuard>>,
     mismatch_said: Slot<bool>,
+    /// Whether the guest is between two modes of its screen, whose frames no window shows.
+    between_modes: Slot<BetweenModes>,
     /// The guest's input desktop is the normal one, where the cells mean what they say.
     input_allowed: Slot<bool>,
     /// A Super press held back until the next key says whether it's the desktop's tap.
@@ -96,6 +99,7 @@ impl Hub {
             ended: Slot::new(false),
             hold: RefCell::new(Some(application.hold())),
             mismatch_said: Slot::new(false),
+            between_modes: Slot::default(),
             input_allowed: Slot::new(true),
             super_tap: RefCell::default(),
             guest: RefCell::default(),
@@ -363,11 +367,22 @@ impl Hub {
     fn on_frame(&self, frame: HeldFrame, sdr_white_nits: Option<u32>) {
         let screen = self.screen_size();
         let size = frame.size();
-        if screen.w > 0 && size != (screen.w, screen.h) && !self.mismatch_said.replace(true) {
+        let agree = screen.w <= 0 || size == (screen.w, screen.h);
+        if agree {
+            self.mismatch_said.set(false);
+        } else if !self.mismatch_said.replace(true) {
             self.note(&format!(
                 "the frames are {}x{} and the helper says the screen is {}x{}",
                 size.0, size.1, screen.w, screen.h
             ));
+        }
+        if screen.w > 0 {
+            let mut between = self.between_modes.get();
+            let held = between.holds(Size { w: size.0, h: size.1 }, screen, Instant::now());
+            self.between_modes.set(between);
+            if held {
+                return;
+            }
         }
         let cursor = self.screen.guest_pointer_cursor();
         let views: Vec<Rc<View>> = self.views.borrow().values().cloned().collect();
