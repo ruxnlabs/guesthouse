@@ -215,6 +215,8 @@ pub struct ScaleFollow {
     wanted: Option<(u32, Instant)>,
     /// The step last asked for, and when.
     asked: Option<(u32, Instant)>,
+    /// The link to the helper has just come up and nothing was asked on it yet.
+    fresh: bool,
 }
 
 /// The monitor scale Windows is to follow: that of the window that has, or last had, the focus; with
@@ -238,6 +240,14 @@ pub fn scale_to_follow(focused: Option<f64>, windows: &[f64], largest_monitor: O
 }
 
 impl ScaleFollow {
+    /// The link to the helper came up. The first step is then asked for with no wait, and also when
+    /// Windows has it already: the helper holds the windows back until it has heard the host's step, so
+    /// that each opens at the size it keeps, and it keeps Windows at a step it was told.
+    pub fn link_up(&mut self) {
+        self.fresh = true;
+        self.asked = None;
+    }
+
     /// The guest's screen changed: Windows works its percentage out again for the new mode, and may
     /// have dropped the step asked for before, so it is asked again without the usual wait.
     pub fn screen_changed(&mut self) {
@@ -259,11 +269,14 @@ impl ScaleFollow {
             self.wanted = Some((step, now));
         }
         let (_, since) = self.wanted?;
-        if step == guest || now.duration_since(since) < SCALE_STILL {
-            return None;
-        }
-        if self.asked.is_some_and(|(asked, at)| asked == step && now.duration_since(at) < SCALE_ASK_AGAIN) {
-            return None;
+        if !std::mem::take(&mut self.fresh) {
+            if step == guest || now.duration_since(since) < SCALE_STILL {
+                return None;
+            }
+            if self.asked.is_some_and(|(asked, at)| asked == step && now.duration_since(at) < SCALE_ASK_AGAIN)
+            {
+                return None;
+            }
         }
         self.asked = Some((step, now));
         Some(step)
@@ -342,6 +355,24 @@ mod tests {
         assert_eq!(follow.look(Some(1.3), 150, &steps, at(2000)), None);
         assert_eq!(follow.look(Some(1.3), 150, &steps, at(3000)), Some(125), "the nearest step");
         assert_eq!(follow.look(Some(1.3), 150, &steps, at(14000)), Some(125), "asked again when not taken");
+    }
+
+    #[test]
+    fn the_first_step_of_a_link_is_asked_for_at_once_and_also_when_windows_has_it() {
+        let steps = [100, 125, 150, 175, 200];
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut follow = ScaleFollow::default();
+        follow.link_up();
+        assert_eq!(follow.look(Some(1.3), 200, &[], at(0)), None, "the helper has not said its steps");
+        assert_eq!(follow.look(Some(1.3), 200, &steps, at(15)), Some(125), "no wait");
+        assert_eq!(follow.look(Some(1.3), 200, &steps, at(30)), None, "asked once");
+        assert_eq!(follow.look(Some(1.3), 125, &steps, at(600)), None, "taken");
+        assert_eq!(follow.look(Some(1.5), 125, &steps, at(700)), None, "another monitor waits as ever");
+        assert_eq!(follow.look(Some(1.5), 125, &steps, at(1700)), Some(150));
+        follow.link_up();
+        assert_eq!(follow.look(Some(1.5), 150, &steps, at(2000)), Some(150), "said again to a new link");
+        assert_eq!(follow.look(Some(1.5), 150, &steps, at(2015)), None);
     }
 
     #[test]

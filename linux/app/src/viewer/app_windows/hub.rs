@@ -15,7 +15,7 @@ use crate::viewer::window_size::GuestSizer;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use guesthouse_app_core::app_windows::{
-    Cell, Desktop, Fit, MachineLink, Point, Request, Size, Update, WINDOWS_STEPS,
+    Cell, Desktop, Fit, MachineLink, Point, Request, Size, Status, Update, WINDOWS_STEPS,
 };
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::log::write_log;
@@ -413,9 +413,12 @@ impl Hub {
             view.keep_size(self);
         }
         for update in updates {
-            if matches!(update, Update::Status(_)) {
+            if let Update::Status(status) = &update {
                 self.screen_said.replace(None);
                 self.can_said.set(false);
+                if matches!(status, Status::Up) {
+                    self.scale_follow.borrow_mut().link_up();
+                }
             }
             match update {
                 Update::Status(status) => self.note(&format!("the link is {status:?}")),
