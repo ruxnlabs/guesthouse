@@ -191,6 +191,15 @@ printf '[AC][Display]\nDimDisplayWhenIdle=false\nTurnOffDisplayWhenIdle=false\n\
     > "$home/.config/powerdevilrc"
 # Plasma's Welcome Center opens at the first login unless it has seen this Plasma (seen on Fedora).
 printf '[General]\nLastSeenVersion=99.0.0\nShowUpdatePage=false\n' > "$home/.config/plasma-welcomerc"
+# Hyprland writes a config of its own with a warning across the top when the user has none (seen on
+# Arch); the example it ships is the same with no warning.
+for example in hyprland.lua hyprland.conf; do
+    if [ -f "$target/usr/share/hypr/$example" ]; then
+        mkdir -p "$home/.config/hypr"
+        cp "$target/usr/share/hypr/$example" "$home/.config/hypr/$example"
+        break
+    fi
+done
 in_target chown -R "$user:$user" "/home/$user/.config"
 # A virtual machine doesn't sleep or lock on its own: the host's own lock covers it.
 in_target systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
