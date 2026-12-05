@@ -23,8 +23,10 @@ use std::time::Duration;
 
 /// Another id than the app's, or a running app would be asked to activate and this process would end.
 const APP_ID_SUFFIX: &str = ".Opening";
-/// An opening that is over sooner than this shows no window.
-const SHOW_AFTER: Duration = Duration::from_millis(700);
+/// An opening that is over sooner than this shows no window. A program on a machine that runs has its
+/// window about 3 s after the click (measured), and a window that came and went within that time was
+/// only a flicker; a machine that has to start takes most of a minute.
+const SHOW_AFTER: Duration = Duration::from_secs(3);
 /// How long the program's own window is waited for once the program was asked for. A program that only
 /// brings the window it has to the front opens none, and the window here goes after this long.
 const SHOWN_WAIT: Duration = Duration::from_secs(12);
