@@ -104,8 +104,9 @@ packages_now > /run/guesthouse-packages-before
 # needed; another installed kernel's are put in if its distribution still has them.
 kernel=$(uname -r)
 kernels=$kernel
-for k in $(ls /lib/modules); do
-    [ "$k" != "$kernel" ] && { [ -e "/lib/modules/$k/vmlinuz" ] || [ -e "/boot/vmlinuz-$k" ]; } && kernels="$kernels $k"
+for folder in /lib/modules/*; do
+    k=${folder##*/}
+    [ -d "$folder" ] && [ "$k" != "$kernel" ] && { [ -e "/lib/modules/$k/vmlinuz" ] || [ -e "/boot/vmlinuz-$k" ]; } && kernels="$kernels $k"
 done
 case $family in
 arch)
