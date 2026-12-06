@@ -14,3 +14,6 @@ Description: Guesthouse: a weston desktop on the Mac's graphics device
  glmark2-es2-wayland come with it. At every boot it tells FEX, for every
  session, to leave its own x86 ordering off when the Mac app runs the
  machine's processors in x86's ordering, and on otherwise.
+ Under Plasma a KWin script minimizes Steam's windows while a game runs (its
+ web view keeps drawing behind the game) and brings them back after it;
+ guesthouse-steam-quiet off keeps them as they are.

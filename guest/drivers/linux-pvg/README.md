@@ -207,4 +207,4 @@ Both fetch our Mesa at the commit `package/lib.sh` pins, Kosmodrom's at the comm
 
 ### Our Mesa
 
-The Vulkan driver is KosmicKrisp with a bridge to this driver, and GL is Zink over it. That's s3k000's branch of Mesa, `pvg-air` in [ruxnlabs/mesa](https://github.com/ruxnlabs/mesa). `vm-mesa.sh` builds it for the package: no LLVM linked, through glvnd under the vendor name `pvg`, every library with the run path `/opt/pvg-mesa/lib`.
+The Vulkan driver is KosmicKrisp with a bridge to this driver, and GL is Zink over it. That's s3k000's branch of Mesa, `pvg-air` in [ruxnlabs/mesa](https://github.com/ruxnlabs/mesa). `vm-mesa.sh` builds it for the package: no LLVM linked, through glvnd under the vendor name `pvg`, every library with the run path `/opt/pvg-mesa/lib`. EGL finds the vendor through glvnd's vendor file; GLX through `libGLX_pvg.so.0` in the system's library folder, which the Plasma and GNOME sessions ask for by name (`__GLX_VENDOR_LIBRARY_NAME=pvg`), because Xwayland names `mesa` to every client. Both lead to `/run/pvg-mesa`, which `egl-vendor` fills only while a card of the pvg driver is there; otherwise glvnd takes the system's Mesa.

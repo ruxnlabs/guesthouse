@@ -61,6 +61,8 @@ m=$work/mesa
 mkdir -p "$m/usr/share/vulkan/icd.d" "$m/usr/lib64/gbm" "$m/etc/guesthouse" \
 	"$m/usr/lib/pvg-mesa" "$m/usr/lib/udev/rules.d" "$m/etc/glvnd/egl_vendor.d"
 ln -s /run/pvg-mesa/10_pvg.json "$m/etc/glvnd/egl_vendor.d/10_pvg.json"
+# GLX's vendor where glvnd opens it, through /run as the EGL vendor file (egl-vendor).
+ln -s /run/pvg-mesa/libGLX_pvg.so.0 "$m/usr/lib64/libGLX_pvg.so.0"
 cp -a "$in/stage/opt" "$m/"
 rm -f "$m"/opt/pvg-mesa/lib/libgbm.so*
 rm -rf "$m/opt/pvg-mesa/include" "$m/opt/pvg-mesa/lib/pkgconfig" "$m/opt/pvg-mesa/share/pkgconfig"
@@ -130,6 +132,12 @@ ln -s ../guesthouse-clipboard.service "$g/usr/lib/systemd/user/graphical-session
 mkdir -p "$g/usr/lib/systemd/system/multi-user.target.wants"
 cp "$t/desktop/guesthouse-fex-ordering.service" "$g/usr/lib/systemd/system/"
 ln -s ../guesthouse-fex-ordering.service "$g/usr/lib/systemd/system/multi-user.target.wants/"
+# Steam quiet while a game runs, whichever Plasma: a KWin script for every account (on unless the
+# account turns it off) and the account's switch for it. Without KWin it is never read.
+mkdir -p "$g/usr/share/kwin/scripts" "$g/usr/bin"
+cp -R "$t/desktop/steam-quiet" "$g/usr/share/kwin/scripts/guesthouse-steam-quiet"
+cp "$t/desktop/steam-quiet.sh" "$g/usr/bin/guesthouse-steam-quiet"
+chmod 755 "$g/usr/bin/guesthouse-steam-quiet"
 cp "$t/desktop/weston.ini" "$g/etc/guesthouse/weston.ini"
 cp "$(script "$t/desktop" pam)" "$g/etc/pam.d/guesthouse-desktop"
 copyright "$g" guesthouse-desktop
@@ -216,6 +224,10 @@ spec() {
 		scriptlet %post "$(script "$s_dir" postinst)" "$post"
 		scriptlet %preun "$(script "$s_dir" prerm)" "$pre_un"
 		scriptlet %postun "$(script "$s_dir" postrm)" "$post_un"
+		# The old package's scriptlets of an upgrade run after the new %post;
+		# from 0.1.12 and older they leave /run/pvg-mesa empty until the next
+		# boot. Look for the card once more at the end of the transaction.
+		[ "$name" = pvg-mesa ] && scriptlet %posttrans "$(script "$s_dir" postinst)" "$post"
 		# Chromium installed after kosm-mesa: its chromium.conf gets the line then.
 		[ "$name" = kosm-mesa ] && printf '\n%s\n%s\n' '%triggerin -p /bin/sh -- chromium' \
 			'/usr/lib/kosm-mesa/chromium on || true'
@@ -224,7 +236,7 @@ spec() {
 		echo '%defattr(-,root,root,-)'
 		# Our own folders; the system's (/usr/lib/systemd/system and the like) stay its own.
 		(cd "$s_tree" && find . -type d | sed 's|^\.||' | grep -E \
-			'^/opt/pvg-mesa|^/opt/kosm-mesa|^/usr/src/pvg-|^/usr/lib/pvg-mesa$|^/usr/lib/kosm-mesa$|^/etc/guesthouse$|^/usr/libexec/guesthouse$|^/etc/dconf/db/guesthouse\.d$|^/usr/share/doc/' |
+			'^/opt/pvg-mesa|^/opt/kosm-mesa|^/usr/src/pvg-|^/usr/lib/pvg-mesa$|^/usr/lib/kosm-mesa$|^/etc/guesthouse$|^/usr/libexec/guesthouse$|^/etc/dconf/db/guesthouse\.d$|^/usr/share/kwin/scripts/guesthouse-|^/usr/share/doc/' |
 			grep -v '^/usr/share/doc$' | sed 's/^/%dir /')
 		(cd "$s_tree" && find . ! -type d | sed 's|^\.||' | sort) | while read -r p; do
 			case " $* " in

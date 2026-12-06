@@ -19,8 +19,8 @@ set -eu
 # The commit of ruxnlabs/mesa whose Kosmodrom this Guesthouse speaks: its protocol is
 # bridge/remote/kosm_protocol.h, the same file as guest/drivers/linux-pvg/driver/kosm_protocol.h.
 MESA_URL=https://github.com/ruxnlabs/mesa.git
-MESA_COMMIT=240f49bd274a6f6bfa6a20a0d757457d8db6ca71
-MESA_TREE=666d8af3eaf96ca7077c62a9dee20e8db9601fa4
+MESA_COMMIT=b48cd34cb0883907e9954b31e549c0b870e59704
+MESA_TREE=65976c9676c8ba328d4b79c40ec5e4c4e2cc401e
 MAKO=1.3.10
 PYYAML=6.0.2
 
@@ -98,7 +98,8 @@ set -- -arch arm64 -std=c11 -O2 -DNDEBUG -fvisibility=hidden -Wall -Wno-unguarde
     -I"$gen/src/util" -I"$gen/src/util/format" -ffile-prefix-map="$src/=mesa/"
 # The pipeline module is written for ARC; the rest is not.
 xcrun clang "$@" -fobjc-arc -c "$host/kosm_host_pipeline.m" -o "$obj/kosm_host_pipeline.o"
-for file in "$host/kosm_host_decode.c" "$host/kosm_host_extra.m" "$host/kosm_host_ring.c" \
+for file in "$host/kosm_host_decode.c" "$host/kosm_host_extra.m" "$host/kosm_host_pieces.c" \
+    "$host/kosm_host_ring.c" \
     "$host/kosm_host_surface.m" "$bridge/mtl_argument_table.m" "$bridge/mtl_bridge.m" \
     "$bridge/mtl_buffer.m" "$bridge/mtl_command_buffer.m" "$bridge/mtl_command_queue.m" \
     "$bridge/mtl_compiler.m" "$bridge/mtl_device.m" "$bridge/mtl_encoder.m" "$bridge/mtl_heap.m" \

@@ -385,8 +385,18 @@ int pvg_object_create_ioctl(struct drm_device *drm, void *data,
 			goto out;
 		}
 		surface = pvg_gem_surface(surface_obj);
+		/*
+		 * As high as the surface and as wide, or up to three pixels
+		 * narrower (PVG_FEATURE_SURFACE_TEXTURE_WIDTH): the host maps
+		 * only a surface whose rows are width * 4 apart and Metal takes
+		 * only rows of a multiple of 16 bytes, so a picture of another
+		 * width lies in a wider surface, and its texture has to be as
+		 * wide as the picture for a shader's coordinates to count in
+		 * the picture's width.
+		 */
 		if (!surface ||
-		    get_unaligned_le32(tail + RUXNPVG_OP_SURFACE_TEXTURE_WIDTH) != surface->width ||
+		    get_unaligned_le32(tail + RUXNPVG_OP_SURFACE_TEXTURE_WIDTH) > surface->width ||
+		    get_unaligned_le32(tail + RUXNPVG_OP_SURFACE_TEXTURE_WIDTH) + 3 < surface->width ||
 		    get_unaligned_le32(tail + RUXNPVG_OP_SURFACE_TEXTURE_HEIGHT) != surface->height)
 			goto out;
 		if (!drm_dev_enter(drm, &idx)) {

@@ -8,13 +8,21 @@
 # nowhere; "on" (udev's rule 71-pvg-mesa.rules, when such a card comes)
 # makes that a link to our vendor file. /run is new at each boot, so a boot
 # without the device has Ubuntu's Mesa alone.
+#
+# GLX the same way: Xwayland names the vendor "mesa" to every client, so a
+# desktop session asks for ours by name (__GLX_VENDOR_LIBRARY_NAME=pvg in
+# its environment.d file), and glvnd opens libGLX_pvg.so.0 from the
+# system's library folder. The package puts it there as a link to
+# /run/pvg-mesa/libGLX_pvg.so.0; while that leads nowhere glvnd cannot open
+# it and takes the vendor Xwayland names, as without the variable.
 case $1 in
 on)
 	mkdir -p /run/pvg-mesa
 	ln -sfn /opt/pvg-mesa/share/glvnd/egl_vendor.d/10_pvg.json /run/pvg-mesa/10_pvg.json
+	ln -sfn /opt/pvg-mesa/lib/libGLX_pvg.so.0 /run/pvg-mesa/libGLX_pvg.so.0
 	;;
 off)
-	rm -f /run/pvg-mesa/10_pvg.json
+	rm -f /run/pvg-mesa/10_pvg.json /run/pvg-mesa/libGLX_pvg.so.0
 	;;
 *)
 	echo "usage: egl-vendor on|off" >&2

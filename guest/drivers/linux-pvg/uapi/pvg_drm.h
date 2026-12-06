@@ -101,6 +101,13 @@ extern "C" {
  * early framebuffer off before its ring was set up.
  */
 #define PVG_FEATURE_FIRMWARE_SCREEN	(1 << 8)
+/*
+ * OBJECT_CREATE takes a texture of kind 11 that is up to three pixels narrower
+ * than its surface: the picture in a surface that was made wider, to the next
+ * multiple of four pixels, for its rows to lie width * 4 apart. Before, the
+ * texture was as wide as the surface or EINVAL.
+ */
+#define PVG_FEATURE_SURFACE_TEXTURE_WIDTH	(1 << 9)
 
 struct drm_pvg_get_param {
 	__u32 param;
