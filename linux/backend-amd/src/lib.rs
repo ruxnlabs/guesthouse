@@ -569,6 +569,19 @@ impl AmdBackend {
         Ok(Ib { address: copy_ib::ADDRESS, bytes })
     }
 
+    /// Reads a video command buffer's dwords from either guest RAM or a CPU-accessible VRAM buffer.
+    fn read_video_commands(&mut self, space: SpaceId, ib: &Ib, room: &mut [u32]) -> Option<()> {
+        let at = self.cpu_address(space, ib.address, u64::from(ib.bytes)).ok()?;
+        let bytes = size_of_val(room);
+        if bytes > ib.bytes as usize {
+            return None;
+        }
+        // SAFETY: `cpu_address` gave an address good for `ib.bytes`, and `bytes <= ib.bytes`.
+        // The guest can write them meanwhile, which a copy of bytes takes as it finds them.
+        unsafe { std::ptr::copy_nonoverlapping(at, room.as_mut_ptr().cast::<u8>(), bytes) };
+        Some(())
+    }
+
     /// Gets a guest's video work ready for the card's video ring, without waiting for anything: its
     /// command buffers are copied into a free place of the space's video buffer, as the ring is
     /// never given the guest's own (see [`video_ib`] for why), and its doorbell sends them. The
@@ -577,20 +590,25 @@ impl AmdBackend {
     fn start_video(&mut self, work: &Work<'_>, ibs: &[Ib]) -> WorkStart {
         let card = self.device.info();
         let (start_alignment, alignment) = (card.ib_alignment.video.start, card.va_alignment);
-        let Some(space) = self.spaces.get_mut(&work.space) else {
+        if !self.spaces.contains_key(&work.space) {
             log::warn!("video work for a space that isn't here");
             return WorkStart::QueueFailed;
-        };
-        let copied = &mut self.video_commands;
-        let read = |ib: &Ib, room: &mut [u32]| read_guest_commands(&self.memory, &space.vm, ib, room);
+        }
+        let mut copied = std::mem::take(&mut self.video_commands);
+        let copy_result = copy_video_commands(ibs, start_alignment, &mut copied, |ib, room| {
+            self.read_video_commands(work.space, ib, room)
+        });
+        self.video_commands = copied;
         let run =
             traffic::VideoRun { queue: work.queue, fence_value: Some(work.fence_value), space: work.space };
-        if let Err(error) = copy_video_commands(ibs, start_alignment, copied, read) {
+        if let Err(error) = copy_result {
             log::warn!("video work on queue {:#x} not run: {error}", work.queue);
             traffic::video_sent(run, &[], &Err(error));
             return WorkStart::QueueFailed;
         }
+        let copied = &self.video_commands;
         traffic::video_commands(work, copied);
+        let space = self.spaces.get_mut(&work.space).expect("checked above");
         let slot = match space.vm.place_video(alignment, copied) {
             Ok(Some(slot)) => slot,
             // Every place's run is still on the card, so the submission comes again shortly.
@@ -1097,24 +1115,6 @@ fn guest_commands(memory: &HashMap<MemoryId, Bo>, space: &SpaceVm, ib: &Ib) -> O
         )
     };
     Some(commands)
-}
-
-/// Reads a command buffer's dwords into `commands`, which holds no more of them than the buffer
-/// has. `None`, with nothing read, for a buffer that doesn't lie in guest pages.
-fn read_guest_commands(
-    memory: &HashMap<MemoryId, Bo>,
-    space: &SpaceVm,
-    ib: &Ib,
-    commands: &mut [u32],
-) -> Option<()> {
-    let at = guest_command_bytes(memory, space, ib)?;
-    let bytes = size_of_val(commands);
-    if bytes > ib.bytes as usize {
-        return None;
-    }
-    // SAFETY: as in `guest_commands`, and no more is read than the buffer's bytes.
-    unsafe { std::ptr::copy_nonoverlapping(at, commands.as_mut_ptr().cast::<u8>(), bytes) };
-    Some(())
 }
 
 /// Copies a submission's video command buffers into `copied`, laid out for the daemon's buffer.
