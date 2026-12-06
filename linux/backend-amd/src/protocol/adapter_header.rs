@@ -5,13 +5,15 @@
 //! [`super::adapter_info`]. The user-mode driver asks for the header alone when it opens the adapter,
 //! and stops there if the query fails.
 //!
-//! For a guest, the kernel fills only a few fields: the version, the card's PCI ids, which adapter
-//! of the driver's this is, the WDDM version, a flag, the size asked for, and a checksum over the
-//! whole header. Everything else stays zero.
+//! For a guest, the kernel fills only a few fields: the version, the PCI ids (the device number as the
+//! guest's bus shows it, see [`show_bus_device`]), which adapter of the driver's this is, the WDDM
+//! version, a flag, the size asked for, and a checksum over the whole header. Everything else stays
+//! zero.
 
 use super::bytes::{index_xor_sum, put_dword, put_word};
 use crate::info::DeviceInfo;
 use crate::ioctl::AMD_VENDOR;
+use std::sync::OnceLock;
 
 /// The header's size, which is also the shortest buffer the query takes.
 pub const HEADER_SIZE: usize = 0x960;
@@ -42,6 +44,26 @@ const WDDM_VERSION_VALUE: u32 = 0x3200;
 /// The size of the buffer the guest gave, header and all.
 const ASKED_SIZE: usize = 0x95C;
 
+/// The device number the guest's bus shows for the render device, when the daemon was told it: see
+/// [`show_bus_device`].
+static BUS_DEVICE: OnceLock<u16> = OnceLock::new();
+
+/// Has the header give `device` as the card's device number, the one the guest's bus shows for its
+/// render device. The kernel reads the header's ids from the adapter's hardware id, so on a real
+/// machine they are the ones DXGI gives. A guest's render device shows a device number of its own
+/// (Guesthouse's 0x7FFE for AMD, so AMD's own driver never claims it), and FSR 4's GPU check compares
+/// DXGI's device number with the header's and offers no FSR 4 when they differ. The rest of the
+/// adapter block keeps the card's own number. Set once, before the guest starts: a daemon serves one
+/// guest. A later call is ignored.
+pub fn show_bus_device(device: u16) {
+    let _ = BUS_DEVICE.set(device);
+}
+
+/// The device number the header gives: the bus's when one was given, or the card's.
+fn header_device(shown: Option<u16>, card: u16) -> u16 {
+    shown.unwrap_or(card)
+}
+
 /// The header for a buffer of `asked` bytes.
 pub fn build(info: &DeviceInfo, asked: usize) -> Vec<u8> {
     let mut header = vec![0u8; HEADER_SIZE];
@@ -50,7 +72,7 @@ pub fn build(info: &DeviceInfo, asked: usize) -> Vec<u8> {
     put_dword(&mut header, LINKED_COUNT, ONE_ADAPTER);
     let subsystem = info.details.subsystem;
     put_word(&mut header, VENDOR_ID, AMD_VENDOR);
-    put_word(&mut header, DEVICE_ID, info.device_id);
+    put_word(&mut header, DEVICE_ID, header_device(BUS_DEVICE.get().copied(), info.device_id));
     put_word(&mut header, SUBSYSTEM_ID, (subsystem >> 16) as u16);
     put_word(&mut header, SUBSYSTEM_VENDOR_ID, subsystem as u16);
     put_dword(&mut header, ADAPTER_INDEX, FIRST_ADAPTER);
@@ -85,6 +107,12 @@ mod tests {
         assert_eq!(header[SUBSYSTEM_VENDOR_ID..SUBSYSTEM_VENDOR_ID + 2], 0x1043u16.to_le_bytes());
         assert_eq!(dword(&header, ASKED_SIZE), Some(HEADER_SIZE as u32));
         assert_eq!(dword(&header, CHECKSUM), Some(index_xor_sum(&header, HEADER_SIZE / 4, CHECKSUM)));
+    }
+
+    #[test]
+    fn the_device_is_the_buses_when_one_was_given_and_the_cards_otherwise() {
+        assert_eq!(header_device(None, 0x7551), 0x7551);
+        assert_eq!(header_device(Some(0x7FFE), 0x7551), 0x7FFE);
     }
 
     #[test]

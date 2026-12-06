@@ -3,6 +3,7 @@
 
 use crate::context::{Context, SLOT_VARIABLE};
 use crate::failure::Result;
+use crate::gpu_identity::PciIdentity;
 use crate::gpu_maker::GpuMaker;
 use crate::guest_memory::GuestMemory;
 use guesthouse_backend_intel::stage::{DESKTOP_VARIABLE, Desktop};
@@ -92,6 +93,15 @@ impl DaemonStart {
     /// [`crate::intel_desktop`]. The daemon follows the app's choice rather than its own environment.
     pub fn with_intel_desktop(mut self, desktop: Desktop) -> Self {
         self.environment.insert(DESKTOP_VARIABLE.to_owned(), desktop.value().to_owned());
+        self
+    }
+
+    /// The vendor and device numbers the guest's bus shows for its render device this start, which
+    /// AMD's daemon gives in its adapter header so DXGI and AMD's driver agree on the card (FSR 4's
+    /// GPU check compares them).
+    pub fn with_render_identity(mut self, identity: PciIdentity) -> Self {
+        let value = format!("{:04x}:{:04x}", identity.vendor, identity.device);
+        self.environment.insert(card_choice::RENDER_ID_VARIABLE.to_owned(), value);
         self
     }
 
@@ -217,6 +227,15 @@ mod tests {
         assert!(!start.environment.contains_key("GUESTHOUSE_AMD_CARD"));
         let start = start.on_card(GpuMaker::Amd, "0000:7c:00.0").unwrap();
         assert_eq!(start.environment["GUESTHOUSE_AMD_CARD"], "0000:7c:00.0");
+    }
+
+    #[test]
+    fn the_render_identity_is_given_as_two_hex_numbers() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let start = DaemonStart::new(&context, slots::first(), "16G", None)
+            .with_render_identity(crate::gpu_identity::AMD_RENDER);
+        assert_eq!(start.environment["GUESTHOUSE_RENDER_ID"], "1002:7ffe");
     }
 
     #[test]

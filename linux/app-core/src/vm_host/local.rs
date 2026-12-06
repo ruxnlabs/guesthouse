@@ -378,6 +378,9 @@ impl LocalHost<'_> {
         }
         if let Some(maker) = machine.windows_maker() {
             start = start.on_card(maker, &machine.amd_gpu)?;
+            if maker == GpuMaker::Amd {
+                start = start.with_render_identity(plan.render_identity);
+            }
             if maker == GpuMaker::Intel {
                 start = start.with_intel_desktop(intel_desktop::for_start(self.context, machine));
             }

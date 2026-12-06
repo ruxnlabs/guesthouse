@@ -6,6 +6,7 @@ use crate::actions::plan_for;
 use crate::context::Context;
 use crate::daemon::{self, DaemonStart};
 use crate::failure::{Failure, Result};
+use crate::gpu_maker::GpuMaker;
 use crate::machine::{Kind, Machine};
 use crate::network::Mode;
 use crate::setup::checks::machine_gpu_warning;
@@ -101,6 +102,9 @@ fn daemon_steps(context: &Context, plan: &VmPlan, machine: &Machine) -> Result<(
     }
     if let Some(maker) = machine.windows_maker() {
         start = start.on_card(maker, &machine.amd_gpu)?;
+        if maker == GpuMaker::Amd {
+            start = start.with_render_identity(plan.render_identity);
+        }
     }
     let environment: Vec<_> = start.environment.into_iter().collect();
     let command = [start.program.to_string_lossy().into_owned(), start.base.to_string_lossy().into_owned()];

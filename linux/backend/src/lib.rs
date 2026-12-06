@@ -257,6 +257,13 @@ pub trait Backend: Sized {
     /// The GPU's clock, in nanoseconds.
     fn gpu_clock(&mut self) -> Result<u64, BackendError>;
 
+    /// The GPU's clock as the guest's timestamps count it, for the guest's clock calibration. A
+    /// card whose timestamp queries count nanoseconds keeps this default; one whose counter ticks
+    /// at its own rate gives that rate and the raw counter.
+    fn gpu_timestamp_clock(&mut self) -> Result<GpuClock, BackendError> {
+        Ok(GpuClock::nanoseconds(self.gpu_clock()?))
+    }
+
     /// Hands out memory as a file another process can use where it lies, for frames that stay in
     /// video memory. `size` is what [`Backend::allocate_video_memory`] said it really has.
     fn export_memory(&mut self, _memory: MemoryId, _size: u64) -> Result<OwnedFd, BackendError> {

@@ -407,3 +407,22 @@ pub struct StagingCopy {
     /// The daemon's own address space, where the two addresses above are.
     pub own_space: SpaceId,
 }
+
+/// The GPU clock the guest's timestamps count in: what Direct3D's `GetTimestampFrequency` gives
+/// applications, and the clock's value now, in the ticks the GPU itself writes into timestamp
+/// queries. The two must be in the same units, or every GPU time an application measures is off
+/// by their ratio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuClock {
+    /// Ticks per second.
+    pub hertz: u64,
+    /// The clock now, in those ticks.
+    pub ticks: u64,
+}
+
+impl GpuClock {
+    /// A clock that counts nanoseconds.
+    pub const fn nanoseconds(now: u64) -> Self {
+        Self { hertz: 1_000_000_000, ticks: now }
+    }
+}
