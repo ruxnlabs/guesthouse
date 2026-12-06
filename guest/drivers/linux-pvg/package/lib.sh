@@ -7,9 +7,12 @@
 # and the manifest the Mac app reads.
 
 # Our Mesa: KosmicKrisp with the pvg bridge, and Zink. The package is built
-# from this commit unless PVG_MESA_TREE names a tree of one's own.
+# from this commit unless PVG_MESA_TREE names a tree of one's own. It is the
+# pvg-cs2 branch with one commit of pvg-air's on it (d0dda127ec7), which lets
+# Zink offer GL 3 and later and GLES 3 on KosmicKrisp, that has no transform
+# feedback: GL 4.6 and GLES 3.1 instead of GL 2.1 and GLES 2.0.
 PVG_MESA_REPO=https://github.com/ruxnlabs/mesa.git
-PVG_MESA_PIN=7a870fa71e34cc942b9c3f758e481e64efd02a37
+PVG_MESA_PIN=194c329b371ac01c1d03f8f5a1bf89c0713b8b52
 
 # Kosmodrom's Vulkan driver (kosm-mesa): KosmicKrisp with the bridge kosm, in
 # /opt/kosm-mesa, from the commit of ruxnlabs/mesa the Mac app's
