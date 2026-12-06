@@ -203,6 +203,31 @@ fn the_one_interface_is_refused_where_it_cannot_work_or_is_not_a_name() {
 }
 
 #[test]
+fn virtios_card_is_a_plain_machines_to_choose_while_it_is_off() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    make(&context, "work", "Office PC", Kind::Plain);
+    make(&context, "win", "Win", Kind::Windows);
+    make(&context, "desk", "Desk", Kind::Linux);
+    assert!(said(&context, "show work").0.contains("virtio-net off\nnetwork   NAT\n"));
+    assert_eq!(said(&context, "set work virtio-net on"), ("virtio-net is now on.\n".to_owned(), Ok(())));
+    assert!(load(&context, "work").unwrap().virtio_net);
+    assert!(said(&context, "show work").0.contains("virtio-net on\nnetwork   NAT\n"));
+    assert_eq!(said(&context, "set work virtio-net off").1, Ok(()));
+    assert!(!load(&context, "work").unwrap().virtio_net);
+    assert!(refused(&context, "set win virtio-net on").starts_with("virtio-net is for a plain machine"));
+    assert!(!load(&context, "win").unwrap().virtio_net);
+    assert!(!said(&context, "show win").0.contains("virtio-net"));
+    assert_eq!(
+        refused(&context, "set desk virtio-net on"),
+        "An Ubuntu machine's network is fixed, with its SSH port forwarded."
+    );
+    let machine = make(&context, "busy", "Busy", Kind::Plain);
+    running(&context, &machine, 42);
+    assert_eq!(refused(&context, "set busy virtio-net on"), "The VM must be off to change this.");
+}
+
+#[test]
 fn show_lists_what_the_kind_of_machine_has() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);

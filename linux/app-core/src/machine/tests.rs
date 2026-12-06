@@ -199,6 +199,15 @@ fn the_screen_sizes_to_the_window_unless_the_file_says_not_to() {
 }
 
 #[test]
+fn the_card_is_intels_unless_the_file_says_virtio() {
+    let text = serde_json::to_string(&sample()).unwrap();
+    assert!(!text.contains("virtio_net"), "an older build refuses a field it doesn't know: {text}");
+    assert!(!serde_json::from_str::<Machine>(&text).unwrap().virtio_net);
+    let on = serde_json::to_string(&Machine { virtio_net: true, ..sample() }).unwrap();
+    assert!(serde_json::from_str::<Machine>(&on).unwrap().virtio_net);
+}
+
+#[test]
 fn the_viewer_opens_in_a_window_unless_the_file_says_fullscreen() {
     let text = serde_json::to_string(&sample()).unwrap();
     assert!(!text.contains("opens_fullscreen"), "an older build refuses a field it doesn't know: {text}");

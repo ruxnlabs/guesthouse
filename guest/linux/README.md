@@ -71,7 +71,7 @@ With GDM, the login screen and your desktop go on the GPU too, the way Ubuntu's 
 
 The viewer shows the GPU's frames once there are some, and the plain screen until then or when the guest says its desktop is there. The keyboard and mouse are QEMU's either way, and a Linux machine has the relative mouse that capturing it needs. The app's Shut Down is the VM's power button, so the setup makes that button shut down: logind acts on it, GNOME does by itself in a VM, and Plasma is told to in `/etc/xdg/powerdevilrc` unless you have one.
 
-`nvfwd-check` says which parts work, and while the VM runs its row in the app says whether the guest brought its GPU up, and where its desktop is. Every network mode and a shared folder work with the GPU, in the same jail as Ubuntu's. A disc you put in the drive while it runs can't be read in the jail.
+`nvfwd-check` says which parts work, and while the VM runs its row in the app says whether the guest brought its GPU up, and where its desktop is. Every network mode and a shared folder work with the GPU, in the same jail as Ubuntu's. The network card is the plain machine's Intel e1000e. With the machine off, `guesthouse-vm set MACHINE virtio-net on` makes it a virtio card in the same slot, which is several times faster into the guest and costs the host about half at the same rate. Every Linux has the driver, and the card keeps its name where the name comes from the slot. A disc you put in the drive while it runs can't be read in the jail.
 
 Like Ubuntu's, it uses the card setup chose on a PC with more than one, and gets only that card's device files: see [Which card](#which-card).
 

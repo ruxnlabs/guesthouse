@@ -237,8 +237,14 @@ impl VmPlan {
         }
     }
 
+    /// The first network card: a plain machine can have virtio's in the e1000e's place, in the same
+    /// slot. The second card stays as it is, so the private link never waits for a driver.
+    fn first_card(&self) -> &'static str {
+        if self.network.virtio_card { MACOS_CARD } else { self.nic_card() }
+    }
+
     fn first_nic_model(&self) -> String {
-        format!("model={}{}", self.nic_card(), self.mac_word())
+        format!("model={}{}", self.first_card(), self.mac_word())
     }
 
     /// The only NIC of an Ubuntu guest, through QEMU's own NAT whatever the machine's network says,

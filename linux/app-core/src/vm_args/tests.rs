@@ -240,6 +240,32 @@ fn bridged_goes_through_the_helper_and_adds_the_private_link_last() {
 }
 
 #[test]
+fn a_plain_machine_that_asked_has_virtios_card_first_and_the_second_stays() {
+    let bridged = Machine {
+        network_mode: Mode::Bridged,
+        mac: "52:54:00:aa:bb:cc".into(),
+        virtio_net: true,
+        ..plain_machine()
+    };
+    let arguments = plan(&bridged, plain_boot()).1.qemu_arguments();
+    let first = value_after(&arguments, "-nic");
+    assert!(first.starts_with("bridge,model=virtio-net-pci,mac=52:54:00:aa:bb:cc,br=br0,"), "{first}");
+    assert!(has(&arguments, "e1000e,netdev=link,mac=52:54:00:67:68:01,bus=pcie.0,addr=0x1e"));
+    let nat = Machine { virtio_net: true, ..plain_machine() };
+    let first = value_after(&plan(&nat, plain_boot()).1.qemu_arguments(), "-nic");
+    assert!(first.starts_with("user,model=virtio-net-pci,host-loopback=off,"), "{first}");
+    let unasked = value_after(&plan(&plain_machine(), plain_boot()).1.qemu_arguments(), "-nic");
+    assert!(unasked.starts_with("user,model=e1000e,"), "{unasked}");
+}
+
+#[test]
+fn a_windows_machine_keeps_the_card_it_has_a_driver_for_whatever_its_file_says() {
+    let machine = Machine { virtio_net: true, ..windows() };
+    let first = value_after(&plan(&machine, Boot::Gpu).1.qemu_arguments(), "-nic");
+    assert!(first.starts_with("user,model=e1000e,"), "{first}");
+}
+
+#[test]
 fn passt_has_its_own_addresses_and_the_private_link() {
     let (_scratch, mut plan) = plan(&windows(), Boot::Gpu);
     plan.network.passt = true;
