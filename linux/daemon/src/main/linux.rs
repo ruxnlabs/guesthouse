@@ -298,11 +298,23 @@ fn start_publisher(maker: Maker, card: Option<&guesthouse_backend::PciAddress>) 
 #[cfg(feature = "nvidia")]
 const SHARED_CONTEXT_TIMESLICE_MICROS: u64 = 250;
 
-/// The session's settings: the defaults, and `GUESTHOUSE_UNMAP_AT_UNLOCK`.
+/// The session's settings: the defaults, `GUESTHOUSE_UNMAP_AT_UNLOCK` and `GUESTHOUSE_ASYNC_MESSAGES`.
 #[cfg(any(feature = "stand-in", feature = "nvidia", feature = "amd", feature = "intel"))]
 fn session_config(limits: guesthouse_core::MemoryLimits) -> guesthouse_core::Config {
-    use guesthouse_daemon::environment::keep_cpu_views;
+    use guesthouse_daemon::environment::{async_messages, keep_cpu_views};
     let mut config = guesthouse_core::Config::new(limits);
+    config.async_messages = async_messages(env::var("GUESTHOUSE_ASYNC_MESSAGES").ok().as_deref());
+    config.lab_vram_lock = env::var("GUESTHOUSE_LAB_VRAM_LOCK").as_deref() == Ok("1");
+    if config.lab_vram_lock {
+        log::warn!(
+            "GUESTHOUSE_LAB_VRAM_LOCK is set: locked allocations stay in video memory (needs the lab QEMU)"
+        );
+    }
+    if config.async_messages {
+        log::warn!(
+            "GUESTHOUSE_ASYNC_MESSAGES is set: the guest sends submissions and signals without waiting"
+        );
+    }
     config.keep_cpu_views = keep_cpu_views(env::var("GUESTHOUSE_UNMAP_AT_UNLOCK").ok().as_deref());
     if !config.keep_cpu_views {
         log::warn!("GUESTHOUSE_UNMAP_AT_UNLOCK is set: the guest takes a CPU view away at each last unlock");

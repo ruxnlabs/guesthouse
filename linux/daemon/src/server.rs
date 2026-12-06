@@ -84,6 +84,60 @@ impl FrameSink for Connections<'_> {
         write_or_close(port, self.scratch);
         Ok(())
     }
+
+    fn send_with_file(
+        &mut self,
+        channel: Channel,
+        header: FrameHeader,
+        payload: &[u8],
+        file: std::os::fd::BorrowedFd<'_>,
+    ) -> io::Result<()> {
+        let mut bytes = header.encode().to_vec();
+        bytes.extend_from_slice(payload);
+        self.send_file(channel, &bytes, file)
+    }
+}
+
+impl Connections<'_> {
+    /// One frame in one `sendmsg`, with `file` passed as SCM_RIGHTS on its first byte.
+    fn send_file(
+        &mut self,
+        channel: Channel,
+        bytes: &[u8],
+        file: std::os::fd::BorrowedFd<'_>,
+    ) -> io::Result<()> {
+        let port =
+            self.ports.iter_mut().find(|port| port.channel == channel).expect("every channel has a port");
+        let Some(connection) = &mut port.connection else { return Ok(()) };
+        let fd = file.as_raw_fd();
+        let mut iov = libc::iovec { iov_base: bytes.as_ptr() as *mut libc::c_void, iov_len: bytes.len() };
+        // SAFETY: plain arithmetic on a constant.
+        let space = unsafe { libc::CMSG_SPACE(size_of::<i32>() as u32) } as usize;
+        let mut control = vec![0u8; space];
+        // SAFETY: an all-zero msghdr is valid, and every pointer set below outlives the call.
+        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+        message.msg_iov = &raw mut iov;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = space;
+        // SAFETY: the control buffer has room for one header with one descriptor, sized above.
+        let sent = unsafe {
+            let header = libc::CMSG_FIRSTHDR(&raw const message);
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = libc::CMSG_LEN(size_of::<i32>() as u32) as usize;
+            ptr::write_unaligned(libc::CMSG_DATA(header).cast::<i32>(), fd);
+            libc::sendmsg(connection.stream.as_raw_fd(), &raw const message, libc::MSG_NOSIGNAL)
+        };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let sent = sent as usize;
+        if sent < bytes.len() {
+            connection.stream.write_all(&bytes[sent..])?;
+        }
+        Ok(())
+    }
 }
 
 /// Writes a frame. A connection that can't take it is closed, as a failed read closes one, and the

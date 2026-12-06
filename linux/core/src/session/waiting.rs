@@ -159,7 +159,9 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         if let Some(view) = freed.view {
             self.memory.unmap_pages(view);
         }
-        if let Some((address, size)) = freed.shared {
+        if let Some((address, size)) = freed.shared
+            && !self.window_kept.contains(&address)
+        {
             self.guest_ranges.release(address, size);
         }
     }

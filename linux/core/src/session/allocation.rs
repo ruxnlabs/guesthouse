@@ -239,7 +239,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             // the guest's kernel would otherwise look for a display adapter behind each one, and a
             // render-only adapter has none.
             let primary = if self.display_driver_seen { 0 } else { entry.flags & PRIMARY };
-            let flags = primary | CACHED_FOR_CPU;
+            // Video memory laid into the window is reached through the card's BAR, which only a
+            // write-combined guest mapping makes quick: see `window_lock`.
+            let cached = if self.config.lab_vram_lock && !guest_backed { 0 } else { CACHED_FOR_CPU };
+            let flags = primary | cached;
             CreateAllocationAnswer::set_entry(index, handle, entry.private_size, flags, allocation.size, out);
             if let Some(surface) = shape.surface {
                 let fields = [
@@ -453,6 +456,9 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             return Ok(());
         }
         let size = allocation.size;
+        if self.config.lab_vram_lock && !allocation.spilled {
+            return self.lock_in_vram(handle, memory, size, out);
+        }
         let preserve = self.work_started > 0 && !allocation.mappings.is_empty();
         if preserve && !self.first_locks_waited.remove(&handle) && self.wait_for_first_lock(handle, message) {
             return Ok(());
