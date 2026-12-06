@@ -90,7 +90,8 @@ impl Handover {
                 $global:services = @{{ GuesthouseAgent = @{{ Running = ${running}; Path = '\"' + {first} + '\" \"data\"'; Id = 500 }} }}
                 $global:listening = @({listening})
                 $global:refuses = ${refuses}
-                function Start-Sleep {{ [CmdletBinding()] param($Seconds) }}
+                # Only a moment, as the waits for an agent go by the clock.
+                function Start-Sleep {{ [CmdletBinding()] param($Seconds) [Threading.Thread]::Sleep(20) }}
                 function Get-ScheduledTask {{ [CmdletBinding()] param([string]$TaskName) if ($TaskName -eq 'gpupv-agent') {{ $global:task }} }}
                 function New-ScheduledTaskAction {{ [CmdletBinding()] param($Execute, $Argument) [pscustomobject]@{{ Execute = $Execute; Arguments = $Argument }} }}
                 function Set-ScheduledTask {{ [CmdletBinding()] param($TaskName, $Action) $global:task.Actions = @($Action); Note \"task runs $($Action.Execute) $($Action.Arguments)\" }}
@@ -147,7 +148,7 @@ impl Handover {
                     }}
                     if ($Filter -eq 'ProcessId = 600') {{ [pscustomobject]@{{ ParentProcessId = (Get-Listening).Id }} }}
                 }}
-                & {script} -Data {data} -Old {old} -Program {to} -AnswerSeconds 0 -UpSeconds 3
+                & {script} -Data {data} -Old {old} -Program {to} -AnswerSeconds 0 -UpSeconds 1
                 $global:did | ForEach-Object {{ \"did: $_\" }}",
                 pf = quote(&self.scratch.path("pf")),
                 running = guest.service_running,
@@ -253,7 +254,7 @@ fn a_service_that_never_listens_gives_the_task_its_agent_back() {
     assert!(
         handover
             .log()
-            .contains("FAILED: the service's agent did not listen within 3 s; the task runs the agent"),
+            .contains("FAILED: the service's agent did not listen within 1 s; the task runs the agent"),
         "{}",
         handover.log()
     );
@@ -336,7 +337,7 @@ fn a_new_service_program_that_fails_is_only_tried() {
     );
     assert!(
         handover.log().contains(
-            "FAILED: the new program's agent did not listen within 3 s; the service runs the program it had"
+            "FAILED: the new program's agent did not listen within 1 s; the service runs the program it had"
         ),
         "{}",
         handover.log()
@@ -372,7 +373,7 @@ fn a_new_program_the_service_itself_fails_with_is_taken_back() {
     );
     assert!(
         handover.log().contains(
-            "FAILED: the service's agent did not listen with the new program within 3 s; the service runs the program it had"
+            "FAILED: the service's agent did not listen with the new program within 1 s; the service runs the program it had"
         ),
         "{}",
         handover.log()

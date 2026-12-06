@@ -18,17 +18,19 @@
 # SYSTEM and administrators alone before anything is in it, and in its place only once it is all
 # there, then the rest, file by file, each where it now belongs, unless it is there already. The
 # tasks that run something there run it from its new place, but for the agent's own, which stays
-# until the hand-over, and the ones this takes away below. The hand-over takes C:\gpupv away once
-# the service runs the agent, and a later start what was left in it. Until then everything from
-# before is where it was, so a guest whose move failed goes on as before, and the next start tries
-# again.
+# until the hand-over. The hand-over takes C:\gpupv away once the service runs the agent, and a
+# later start what was left in it. Until then everything from before is where it was, so a guest
+# whose move failed goes on as before, and the next start tries again.
 #
 # The helper in each session (session-helper.cs) does what tasks registered for one account did
 # before: the sign-in tasks gpupv-setmode and guesthouse-display, the tasks the viewer's helpers ran
 # in, and the ones a start ran its scripts on the desktop with. Those go, and the viewer's helpers
 # they started with them. Windows starts the helper at each sign-in from the Run key; a new program
 # for it has the old helpers end, and the service starts the new one in a session that has none when
-# a request needs it there.
+# a request needs it there. The helper has only the service to reach, so it takes the tasks' place
+# once the service runs the program made from these sources: at once where it does, and otherwise
+# when the host sends this again after the hand-over has the service run it. Until then the tasks do
+# what they did, so an update that fails or is cut short leaves the guest working as it was.
 $ErrorActionPreference = 'Stop'
 $program = Join-Path $env:ProgramFiles 'Guesthouse'
 $data = Join-Path $env:ProgramData 'Guesthouse'
@@ -91,6 +93,28 @@ function Get-NewPlace([string]$Inside) {
     Join-Path $(if ($isProgram) { $program } else { $data }) $Inside
 }
 
+# A task's arguments with each path in C:\gpupv put where it belongs now. A path in quotes keeps
+# them. One with none gets double quotes, as the new place may have a space, but not inside double
+# quotes, as a -Command's, where quotes of either kind would change what the command does: there a
+# place with a space can't go, which it throws for, and the task is left as it was.
+function Get-MovedArguments([string]$Arguments) {
+    $pattern = '(["'']?)' + [regex]::Escape($old) + '\\([^"''\s]+)\1'
+    $now = $Arguments
+    $found = [regex]::Matches($Arguments, $pattern, 'IgnoreCase')
+    for ($i = $found.Count - 1; $i -ge 0; $i--) {
+        $path = $found[$i]
+        $quote = $path.Groups[1].Value
+        $place = Get-NewPlace $path.Groups[2].Value
+        $inQuotes = ($Arguments.Substring(0, $path.Index).Split('"').Count - 1) % 2 -eq 1
+        if ($quote) { $with = $quote + $place + $quote }
+        elseif (-not $inQuotes) { $with = '"' + $place + '"' }
+        elseif ($place -notmatch '\s') { $with = $place }
+        else { throw "$place has a space" }
+        $now = $now.Substring(0, $path.Index) + $with + $now.Substring($path.Index + $path.Length)
+    }
+    $now
+}
+
 # Moves what a guest from before kept in C:\gpupv, and says what it did.
 function Move-OldFolder {
     $token = Join-Path $data 'token.txt'
@@ -124,15 +148,14 @@ function Move-OldFolder {
         $copied++
     }
     if ($copied) { "moved $copied from $old" }
-    $pattern = '"?' + [regex]::Escape($old) + '\\([^"\s]+)"?'
-    $evaluator = [Text.RegularExpressions.MatchEvaluator] { param($found) '"' + (Get-NewPlace $found.Groups[1].Value) + '"' }
     foreach ($task in @(Get-ScheduledTask -ErrorAction SilentlyContinue)) {
-        if ($task.TaskName -in @($oldTask, $handoverTask) + $replacedTasks) { continue }
+        if ($task.TaskName -in $oldTask, $handoverTask) { continue }
+        $actions = @($task.Actions)
+        try { $now = @(foreach ($action in $actions) { Get-MovedArguments "$($action.Arguments)" }) }
+        catch { "the task $($task.TaskName) still runs from $old"; continue }
         $moved = $false
-        foreach ($action in @($task.Actions)) {
-            $arguments = "$($action.Arguments)"
-            $now = [regex]::Replace($arguments, $pattern, $evaluator, 'IgnoreCase')
-            if ($now -ne $arguments) { $action.Arguments = $now; $moved = $true }
+        for ($i = 0; $i -lt $actions.Count; $i++) {
+            if ($now[$i] -ne "$($actions[$i].Arguments)") { $actions[$i].Arguments = $now[$i]; $moved = $true }
         }
         if (-not $moved) { continue }
         # Someone else's task, which the files' move doesn't wait for.
@@ -250,18 +273,10 @@ try {
     }
 
     # The service's program is named for its source, so new source makes a program of its own, beside
-    # the one the service runs, which the hand-over then has the service run.
+    # the one the service runs, which the hand-over then has the service run. Both programs are made
+    # before anything else changes, so one that can't be made leaves everything as it was.
     $serviceProgram = Get-Program 'guesthouse-agent' $serviceSources ConsoleApplication System.ServiceProcess, System.Core
-    $notes += @(Set-SessionHelper (Get-Program 'guesthouse-session' $helperSources WindowsApplication System.Core))
-    foreach ($name in $replacedTasks) {
-        $replaced = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $replaced) { continue }
-        if ($name -eq 'guesthouse-display') { Save-TakeOverSize $replaced }
-        if ($replaced.State -eq 'Running') { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
-        Unregister-ScheduledTask -TaskName $name -Confirm:$false
-        $notes += "took away the task $name"
-    }
-    $notes += @(Stop-LegacyHelpers)
+    $helperProgram = Get-Program 'guesthouse-session' $helperSources WindowsApplication System.Core
 
     $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
     $installed = -not $service
@@ -273,6 +288,20 @@ try {
             -Description "Runs the agent of the Guesthouse app while Windows runs in its VM. It does nothing when Windows starts on a PC." `
             -StartupType $start | Out-Null
         & sc.exe failure $serviceName reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
+    }
+
+    # The service runs the program made from these sources, or will from its first start.
+    if (-not $task -and -not $newProgram) {
+        $notes += @(Set-SessionHelper $helperProgram)
+        foreach ($name in $replacedTasks) {
+            $replaced = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $replaced) { continue }
+            if ($name -eq 'guesthouse-display') { Save-TakeOverSize $replaced }
+            if ($replaced.State -eq 'Running') { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
+            Unregister-ScheduledTask -TaskName $name -Confirm:$false
+            $notes += "took away the task $name"
+        }
+        $notes += @(Stop-LegacyHelpers)
     }
 
     New-Item -Path $uninstallKey -Force | Out-Null

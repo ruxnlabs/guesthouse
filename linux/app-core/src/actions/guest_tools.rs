@@ -5,8 +5,11 @@
 //! agent from a task, and is handed over to the service here, as is one whose service program this
 //! app makes anew. The service's agent takes a new agent by ending itself. Either way the agent that
 //! was asked goes within seconds, so the start waits for another one to answer before it asks the
-//! guest anything else. What the guest says goes to the log, and the start goes on with whichever
-//! agent answers.
+//! guest anything else. The session's helper reaches only the service, so it takes the place of the
+//! guest's older tasks once the service runs the new program: after a hand-over the script is sent
+//! again for that. What the guest says goes to the log, and the start goes on with whichever agent
+//! answers. One whose tools couldn't be brought up to date keeps the ones it had, and the start
+//! says so.
 
 use super::Task;
 use super::desktop::in_data;
@@ -51,39 +54,105 @@ const HANDOVER_RUNNING: &str = "handover running";
 /// What guest-tools.ps1 writes in handover.log before it starts a hand-over, which is then the last
 /// line only if the hand-over wrote nothing of its own.
 const HANDOVER_BEGUN: &str = " handing over";
+/// What the hand-over writes last once the service runs the new program.
+const HANDED_OVER: &str = " handed over";
+/// The answers of a guest whose tools are this app's now.
+const UP_TO_DATE: [&str; 3] = ["tools installed", "tools current", AGENT_UPDATED];
 /// The service's agent ends itself for a new one after this answer.
 const AGENT_UPDATED: &str = "agent updated";
 /// What follows every answer: the process of the agent that ran it.
 const AGENT_MARK: &str = "(agent ";
-/// The hand-over gives the service's agent 90 seconds to listen before it gives the agent from
-/// before back, which then starts as well.
+/// The service starts its agent again at once when it has ended itself to take its new file.
 const NEW_AGENT_WAIT: Duration = Duration::from_secs(150);
+/// handover.ps1's own waits, its `-AnswerSeconds` and `-UpSeconds`, which a test holds to the
+/// script's: first for the request that started it to answer, then up to twice for an agent to
+/// listen, a new program's under a service of its own and then the service's with it.
+const HAND_OVER_ANSWER_SECONDS: u64 = 3;
+const HAND_OVER_UP_SECONDS: u64 = 90;
+/// What else a hand-over does: stopping and starting services, and giving a program back.
+const HAND_OVER_SPARE_SECONDS: u64 = 60;
+/// The longest a hand-over takes.
+const HAND_OVER_WAIT: Duration =
+    Duration::from_secs(HAND_OVER_ANSWER_SECONDS + 2 * HAND_OVER_UP_SECONDS + HAND_OVER_SPARE_SECONDS);
+/// A start can find one hand-over a start before began, and then need one of its own.
+const MOST_HAND_OVERS: usize = 2;
 const NEW_AGENT_POLL: Duration = Duration::from_secs(1);
 const ASK_SECONDS: u64 = 5;
 const HANDOVER_TASK: &str = "guesthouse-handover";
 /// The most of what the guest says that goes into the log.
 const MOST_SAID: usize = 400;
 
-/// Brings the guest's tools to this app's, and waits for the agent that comes of it.
-pub(super) fn keep_guest_tools(task: &Task) {
-    let said = send(task).unwrap_or_else(|failure| failure.0);
-    note(task, &said);
-    let said = said.trim();
+/// What a start says when the guest's tools couldn't be brought up to date. The guest keeps the ones
+/// it had, which this app's session work doesn't reach.
+pub(super) const NOT_UPDATED: &str = "Guesthouse's tools in Windows could not be brought up to date, so \
+     sharing the clipboard and files, app windows, the window's size and setting up the display may not \
+     work. The log says why, and the next start tries again.";
+
+/// Brings the guest's tools to this app's, and waits for the agent that comes of it. A guest left
+/// with the tools it had is noted on the task, to be said once the start is done. A script this app
+/// couldn't make is only logged, as the other steps' are: the guest never had it.
+pub(super) fn keep_guest_tools(task: &mut Task) {
+    let Some(mut said) = ask(task) else { return };
     // The agent that answers while a hand-over runs may be one it goes on to stop, so only its end
-    // says that an agent serves.
-    if HAND_OVER_UNDER_WAY.iter().any(|answer| said.starts_with(answer)) {
-        match wait_for_hand_over(task) {
-            Some(verdict) if verdict.ends_with(HANDOVER_BEGUN) => {
-                note(task, "hand-over: it ended without saying how it went")
-            }
-            Some(verdict) => note(task, &format!("hand-over: {verdict}")),
-            None => note(task, &format!("no end of the hand-over within {} s", NEW_AGENT_WAIT.as_secs())),
+    // says that an agent serves, and nothing else is asked of the guest before it. Once the service
+    // runs the new program, the script goes again, for the session's helper to take the old tasks'
+    // place, and that run may find a hand-over still to do.
+    let mut hand_overs = 0;
+    while HAND_OVER_UNDER_WAY.iter().any(|answer| said.starts_with(answer)) {
+        hand_overs += 1;
+        let handed_over = hand_over_ended(task);
+        let next = if handed_over && hand_overs <= MOST_HAND_OVERS { ask(task) } else { None };
+        let Some(next) = next else {
+            task.tools_behind = true;
+            return;
+        };
+        said = next;
+    }
+    task.tools_behind = !settled(task, &said);
+}
+
+/// Sends the script, logs the answer and gives it back trimmed, or logs why it couldn't be sent.
+fn ask(task: &Task) -> Option<String> {
+    match send(task) {
+        Ok(said) => {
+            note(task, &said);
+            Some(said.trim().to_owned())
         }
-    } else if said.starts_with(AGENT_UPDATED)
+        Err(failure) => {
+            note(task, &failure.0);
+            None
+        }
+    }
+}
+
+/// Whether the answer says the tools are this app's, and, after an agent that ends itself for its
+/// new file, another has answered.
+fn settled(task: &Task, said: &str) -> bool {
+    if said.starts_with(AGENT_UPDATED)
         && let Some(old) = agent_process(said)
         && !wait_for_new_agent(task, old)
     {
         note(task, &format!("no agent answered within {} s", NEW_AGENT_WAIT.as_secs()));
+        return false;
+    }
+    UP_TO_DATE.iter().any(|answer| said.starts_with(answer))
+}
+
+/// Waits for the hand-over, logs how it ended, and says whether the service runs the new program.
+fn hand_over_ended(task: &Task) -> bool {
+    match wait_for_hand_over(task) {
+        Some(verdict) if verdict.ends_with(HANDOVER_BEGUN) => {
+            note(task, "hand-over: it ended without saying how it went");
+            false
+        }
+        Some(verdict) => {
+            note(task, &format!("hand-over: {verdict}"));
+            verdict.ends_with(HANDED_OVER)
+        }
+        None => {
+            note(task, &format!("no end of the hand-over within {} s", HAND_OVER_WAIT.as_secs()));
+            false
+        }
     }
 }
 
@@ -136,7 +205,7 @@ fn wait_for_new_agent(task: &Task, old: u32) -> bool {
 
 /// What the hand-over said last, once an agent says it has finished.
 fn wait_for_hand_over(task: &Task) -> Option<String> {
-    let end = task.now() + NEW_AGENT_WAIT;
+    let end = task.now() + HAND_OVER_WAIT;
     while task.now() < end {
         let said = task.ask_guest(&verdict_script(), ASK_SECONDS);
         let said = said.trim();

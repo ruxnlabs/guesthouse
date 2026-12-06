@@ -124,6 +124,8 @@ pub struct Task<'a> {
     desktop_owed: bool,
     /// What a start's snapshot before it has to finish, and tell.
     pub(crate) auto: AutoStart,
+    /// The guest's tools could not be brought to this app's, which the start says once it is done.
+    tools_behind: bool,
     /// Every step said, in order, as the log has them.
     #[cfg(test)]
     pub(crate) said: std::sync::Mutex<Vec<String>>,
@@ -141,6 +143,7 @@ impl<'a> Task<'a> {
             watch_after_start: false,
             desktop_owed: false,
             auto: AutoStart::default(),
+            tools_behind: false,
             #[cfg(test)]
             said: std::sync::Mutex::default(),
         }
@@ -290,6 +293,9 @@ fn boot(task: &mut Task) -> Result<()> {
     // Windows is up and only waits for a password or PIN, so the VM stays on for someone to sign in.
     if ready.is_ok() && task.desktop_owed {
         task.error = [START_SIGN_IN_NOTE, &task.error].join(" ").trim().to_owned();
+    }
+    if ready.is_ok() && task.tools_behind {
+        task.error = [guest_tools::NOT_UPDATED, &task.error].join(" ").trim().to_owned();
     }
     ready
 }

@@ -54,9 +54,11 @@ function Set-ServiceProgram([string]$Name, [string]$Exe) {
     if ($result.ReturnValue -ne 0) { throw "the service's program was not set ($($result.ReturnValue))" }
 }
 
-# Whether the agent a service started listens on its port, within the time it has.
+# Whether the agent a service started listens on its port, within the time it has, by the clock,
+# as each look takes time of its own. The host waits as long as all of this can take.
 function Wait-ServiceAgent([string]$Name, [int]$Port) {
-    for ($waited = 0; $waited -lt $UpSeconds; $waited++) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($clock.Elapsed.TotalSeconds -lt $UpSeconds) {
         $service = Get-CimInstance Win32_Service -Filter "Name = '$Name'" -ErrorAction SilentlyContinue
         if ($service -and $service.ProcessId) {
             foreach ($listening in @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) {

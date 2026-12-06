@@ -10,6 +10,12 @@ use std::sync::Arc;
 
 /// Runs the step with the guest answering so, and says what the guest was asked and what the log says.
 fn kept(scratch: &Scratch, answers: &[&str]) -> (Vec<String>, String) {
+    let (asked, log, _) = kept_saying(scratch, answers);
+    (asked, log)
+}
+
+/// The same, and whether the start is to say the tools are behind.
+fn kept_saying(scratch: &Scratch, answers: &[&str]) -> (Vec<String>, String, bool) {
     let mut context = plain_task_context(scratch);
     scratch.write("program/guest/guest-tools.ps1", "keep the tools");
     for name in FILES {
@@ -20,9 +26,10 @@ fn kept(scratch: &Scratch, answers: &[&str]) -> (Vec<String>, String) {
     let vm = machine(&context);
     crate::agent::make_token(&context, &vm).unwrap();
     let host = RecordingHost::default();
-    keep_guest_tools(&Task::new(&context, &host, "start", vm));
+    let mut task = Task::new(&context, &host, "start", vm);
+    keep_guest_tools(&mut task);
     let asked = agent.requests.lock().unwrap().iter().map(|(_, _, script)| script.clone()).collect();
-    (asked, fs::read_to_string(context.paths.log_file()).unwrap_or_default())
+    (asked, fs::read_to_string(context.paths.log_file()).unwrap_or_default(), task.tools_behind)
 }
 
 #[test]
@@ -56,20 +63,63 @@ fn the_sign_in_scripts_go_with_them() {
 }
 
 /// A hand-over is waited for to its end, through whichever agent answers meanwhile, as the first
-/// may be one the hand-over goes on to stop, and what it said last is logged.
+/// may be one the hand-over goes on to stop, and what it said last is logged. Once the service runs
+/// the new program, the script goes again, for the session's helper to take the old tasks' place.
 #[test]
 fn a_hand_over_is_waited_for_to_its_end_and_its_word_logged() {
     let scratch = Scratch::new();
-    let (asked, log) = kept(
+    let (asked, log, behind) = kept_saying(
         &scratch,
-        &["handing over (agent 100)", "handover running\r\n", "", "2026-12-03T18:00:00 handed over\r\n"],
+        &[
+            "handing over (agent 100)",
+            "handover running\r\n",
+            "",
+            "2026-12-03T18:00:00 handed over\r\n",
+            "tools current; the session helper is new (agent 101)\r\n",
+        ],
     );
-    assert_eq!(asked.len(), 4, "{asked:?}");
-    for script in &asked[1..] {
+    assert_eq!(asked.len(), 5, "{asked:?}");
+    for script in &asked[1..4] {
         assert!(script.contains("guesthouse-handover") && script.contains("handover.log"), "{script}");
     }
+    assert_eq!(asked[4], asked[0], "the same script again");
     assert!(log.contains("guest tools: handing over (agent 100)"), "{log}");
     assert!(log.contains("guest tools: hand-over: 2026-12-03T18:00:00 handed over"), "{log}");
+    assert!(log.contains("guest tools: tools current; the session helper is new (agent 101)"), "{log}");
+    assert!(!behind);
+}
+
+/// A hand-over that failed gave the service its program back, so the guest keeps the tools it had,
+/// which the start says, and nothing is sent again.
+#[test]
+fn a_failed_hand_over_leaves_the_tools_behind() {
+    let scratch = Scratch::new();
+    let failed = "2026-12-03T18:00:00 FAILED: the new program's agent did not listen within 90 s; the service runs the program it had";
+    let (asked, log, behind) = kept_saying(&scratch, &["handing over (agent 100)", failed]);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(log.contains(&format!("guest tools: hand-over: {failed}")), "{log}");
+    assert!(behind);
+}
+
+/// What the start is to say: tools the guest couldn't make, no answer, a hand-over that ended
+/// without a word, or a second run that didn't finish the change. Tools that are this app's say
+/// nothing.
+#[test]
+fn the_start_says_when_the_tools_are_behind() {
+    for (answers, behind) in [
+        (&["FAILED: the compiler said no (agent 7)"][..], true),
+        (&[""], true),
+        (&["handing over (agent 100)", "2026-12-03T18:00:00 handing over"], true),
+        (&["handing over (agent 100)", "2026-12-03T18:00:00 handed over", "FAILED: no (agent 101)"], true),
+        (&["handing over (agent 100)", "2026-12-03T18:00:00 handed over", "handing over (agent 101)"], true),
+        (&["tools installed (agent 7)"], false),
+        (&["tools current (agent 7)"], false),
+        (&["agent updated (agent 7)", "8"], false),
+    ] {
+        let scratch = Scratch::new();
+        let (_, log, said) = kept_saying(&scratch, answers);
+        assert_eq!(said, behind, "{answers:?}: {log}");
+    }
 }
 
 /// A hand-over that ended without writing its own word leaves the line written before it began last,
@@ -85,10 +135,59 @@ fn a_hand_over_that_wrote_nothing_is_logged_so() {
 #[test]
 fn a_hand_over_that_does_not_end_is_logged() {
     let scratch = Scratch::new();
-    let (asked, log) = kept(&scratch, &["handover running (agent 5)"]);
-    let polls = NEW_AGENT_WAIT.as_secs() / NEW_AGENT_POLL.as_secs();
+    let (asked, log, behind) = kept_saying(&scratch, &["handover running (agent 5)"]);
+    let polls = HAND_OVER_WAIT.as_secs() / NEW_AGENT_POLL.as_secs();
     assert_eq!(asked.len() as u64, 1 + polls, "{}", asked.len());
-    assert!(log.contains("guest tools: no end of the hand-over within 150 s"), "{log}");
+    let said = format!("guest tools: no end of the hand-over within {} s", HAND_OVER_WAIT.as_secs());
+    assert!(log.contains(&said), "{log}");
+    assert!(behind);
+}
+
+/// A hand-over a start before began may end with a program older than this app's, so the run after
+/// it starts one of its own, which is waited for as well before the start goes on, and then the run
+/// that makes the change. A third isn't started.
+#[test]
+fn a_hand_over_after_one_from_before_is_waited_for_too() {
+    let scratch = Scratch::new();
+    let handed = "2026-12-03T18:00:00 handed over";
+    let (asked, log, behind) = kept_saying(
+        &scratch,
+        &[
+            "handover running (agent 5)",
+            handed,
+            "handing over (agent 6)",
+            handed,
+            "tools current; the session helper is new (agent 7)",
+        ],
+    );
+    assert_eq!(asked.len(), 5, "{asked:?}");
+    assert_eq!([&asked[2], &asked[4]], [&asked[0], &asked[0]], "the script again after each");
+    assert!(log.contains("guest tools: tools current; the session helper is new (agent 7)"), "{log}");
+    assert!(!behind);
+    let scratch = Scratch::new();
+    let (asked, _, behind) = kept_saying(
+        &scratch,
+        &[
+            "handover running (agent 5)",
+            handed,
+            "handing over (agent 6)",
+            handed,
+            "handing over (agent 7)",
+            handed,
+        ],
+    );
+    assert_eq!(asked.len(), 6, "waited for, and nothing sent after: {asked:?}");
+    assert!(behind);
+}
+
+/// The host waits for a hand-over as long as handover.ps1 can take, by its own waits.
+#[test]
+fn the_wait_for_a_hand_over_is_the_scripts_own() {
+    let path = format!("{}/../../guest/windows/handover.ps1", env!("CARGO_MANIFEST_DIR"));
+    let script = fs::read_to_string(path).unwrap();
+    assert!(script.contains(&format!("[int]$AnswerSeconds = {HAND_OVER_ANSWER_SECONDS},")), "{script}");
+    assert!(script.contains(&format!("[int]$UpSeconds = {HAND_OVER_UP_SECONDS}\n")), "{script}");
+    assert!(HAND_OVER_WAIT.as_secs() > HAND_OVER_ANSWER_SECONDS + 2 * HAND_OVER_UP_SECONDS);
 }
 
 /// The service's agent ends itself to take a new agent, so the next answer must come from another.
@@ -101,14 +200,15 @@ fn a_new_agent_is_waited_for_and_no_verdict_is_asked() {
     assert!(!log.contains("hand-over"), "{log}");
 }
 
-/// No agent after it: the start goes on and the log says so.
+/// No agent after it: the start goes on, the log says so, and the start says the tools are behind.
 #[test]
 fn an_agent_that_never_comes_back_is_logged() {
     let scratch = Scratch::new();
-    let (asked, log) = kept(&scratch, &["agent updated (agent 7)"]);
+    let (asked, log, behind) = kept_saying(&scratch, &["agent updated (agent 7)"]);
     let polls = NEW_AGENT_WAIT.as_secs() / NEW_AGENT_POLL.as_secs();
     assert_eq!(asked.len() as u64, 1 + polls, "{}", asked.len());
     assert!(log.contains("guest tools: no agent answered within 150 s"), "{log}");
+    assert!(behind);
 }
 
 /// An old agent, a failure, a service installed to start with Windows, or no answer: no other
@@ -164,4 +264,56 @@ fn a_start_keeps_the_tools_first() {
     let asked = agent.requests.lock().unwrap();
     assert!(asked[0].2.ends_with("keep the tools"), "{}", asked[0].2);
     assert!(asked[2].2.contains("Win32_VideoController"), "{}", asked[2].2);
+}
+
+/// A script this app couldn't make never reached the guest, which keeps what it had: the log says why,
+/// and the start nothing.
+#[test]
+fn a_script_that_cant_be_made_is_only_logged() {
+    let scratch = Scratch::new();
+    let mut context = plain_task_context(&scratch);
+    let agent = Arc::new(ScriptedAgent::answering(&[]));
+    context.agent = agent.clone();
+    let vm = machine(&context);
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "start", vm);
+    keep_guest_tools(&mut task);
+    assert!(agent.requests.lock().unwrap().is_empty());
+    assert!(!task.tools_behind);
+    let log = fs::read_to_string(context.paths.log_file()).unwrap_or_default();
+    assert!(log.contains(": guest tools: "), "{log}");
+}
+
+/// A start whose guest couldn't take this app's tools goes on with the ones it has, and says so once
+/// it is done.
+#[test]
+fn a_start_says_the_tools_are_behind() {
+    let scratch = Scratch::new();
+    let mut context = plain_task_context(&scratch);
+    scratch.write("program/guest/display.ps1", "what the session sees");
+    scratch.write("program/guest/guest-tools.ps1", "keep the tools");
+    for name in FILES {
+        scratch.write(&format!("program/guest/{name}"), "a tool");
+    }
+    let agent = Arc::new(ScriptedAgent::answering(&[
+        "FAILED: the compiler said no (agent 1)\r\n",
+        "3\n",
+        "gpu working 1\n",
+        "device missing",
+        "",
+        "screen basic 1920x1080 64 hdr 0",
+        "",
+        "screen 1920x1080\n",
+        "",
+        "screen basic 1920x1080 64 hdr 0",
+    ]));
+    context.agent = agent.clone();
+    let vm = machine(&context);
+    crate::agent::make_token(&context, &vm).unwrap();
+    fs::create_dir_all(context.run_folder(None)).unwrap();
+    with_vm_running(&context);
+    let host = RecordingHost::default();
+    let mut task = Task::new(&context, &host, "start", vm.clone());
+    boot(&mut task).unwrap();
+    assert_eq!(task.error, NOT_UPDATED);
 }
