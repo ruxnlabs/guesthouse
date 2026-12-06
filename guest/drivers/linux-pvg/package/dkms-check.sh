@@ -23,6 +23,10 @@ fail() {
 	tail -20 "$log"
 	exit 1
 }
+# A package tool as root, its words in the log, which stays this account's.
+root() {
+	{ sudo "$@"; } >> "$log" 2>&1
+}
 case $kind in
 rpm) before=$(rpm -q pvg-dkms 2> /dev/null | grep -v 'not installed' | paste -sd ' ' -) ;;
 deb) before=$(dpkg-query -W -f '${db:Status-Abbrev}${Version}\n' pvg-dkms 2> /dev/null | sed -n 's/^ii *//p') ;;
@@ -31,20 +35,20 @@ esac
 if [ -n "$before" ]; then
 	echo "make-package: the build VM had pvg-dkms $before; it is removed for the check"
 	case $kind in
-	rpm) sudo rpm -e --nodeps --allmatches pvg-dkms >> "$log" 2>&1 ;;
-	deb) sudo dpkg -r --force-depends pvg-dkms >> "$log" 2>&1 ;;
+	rpm) root rpm -e --nodeps --allmatches pvg-dkms ;;
+	deb) root dpkg -r --force-depends pvg-dkms ;;
 	esac
 fi
 for old in $(dkms status -m pvg 2> /dev/null | sed -n 's|^pvg/\([^,:]*\)[,:].*|\1|p' | sort -u); do
 	echo "make-package: DKMS kept pvg $old; removed for the check"
-	sudo dkms remove -m pvg -v "$old" --all >> "$log" 2>&1
+	root dkms remove -m pvg -v "$old" --all
 done
 dkms status -m pvg | grep -q . && fail "pvg is still in DKMS before the install: $(dkms status -m pvg)"
 
 # rpm itself takes no package without a signature (dnf takes local files).
 case $kind in
-rpm) sudo rpm -i --nodeps --nosignature "$file" >> "$log" 2>&1 || fail "rpm -i $file" ;;
-deb) sudo dpkg -i "$file" >> "$log" 2>&1 || fail "dpkg -i $file" ;;
+rpm) root rpm -i --nodeps --nosignature "$file" || fail "rpm -i $file" ;;
+deb) root dpkg -i "$file" || fail "dpkg -i $file" ;;
 esac
 status=$(dkms status -m pvg -v "$version" -k "$kernel")
 echo "$status"
@@ -63,8 +67,8 @@ case $module in
 esac
 # Out again whatever needs it (a VM with the desktop packages has them).
 case $kind in
-rpm) sudo rpm -e --nodeps "pvg-dkms-$version" >> "$log" 2>&1 || fail "rpm -e pvg-dkms-$version" ;;
-deb) sudo dpkg -r --force-depends pvg-dkms >> "$log" 2>&1 || fail "dpkg -r pvg-dkms" ;;
+rpm) root rpm -e --nodeps "pvg-dkms-$version" || fail "rpm -e pvg-dkms-$version" ;;
+deb) root dpkg -r --force-depends pvg-dkms || fail "dpkg -r pvg-dkms" ;;
 esac
 dkms status -m pvg | grep -q . && fail "removing pvg-dkms left $(dkms status -m pvg)"
 echo "make-package: DKMS built and installed pvg $version for $kernel, and removed it again"
