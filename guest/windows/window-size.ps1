@@ -1,6 +1,6 @@
 # Runs in the user's session, with the user's ordinary rights, while a viewer that sizes the screen to
-# its window is open. It only answers: on loopback, and only requests that start with the key its start
-# wrote it first, which is new at each start. A request is a width, a height, a rate and the driver's
+# its window is open. It only answers: on loopback, and only a caller that shows it has the key its
+# start wrote it first, which is new at each start (helper-link.ps1). A request is a width, a height, a rate and the driver's
 # list of modes. A size the driver's monitor doesn't list has to be added to those, which makes the
 # driver show Windows the monitor again, and only an administrator may tell the driver: so the helper
 # answers with the modes to give it, the agent (window-size-ask.ps1) gives them, and asks again with
@@ -126,6 +126,7 @@ function Size-Screen([int]$width, [int]$height, [int]$rate, [string]$modes, [boo
     $result = [Screen]::Set($display, $width, $height, $rate)
     if ($result -eq 0) { "set ${width}x$height" } else { "refused $result" }
 }
+. (Join-Path $PSScriptRoot 'helper-link.ps1')
 $key = "$([Console]::In.ReadLine())".Trim()
 if ($key.Length -lt 32) { exit 1 }
 $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 8768)
@@ -135,13 +136,14 @@ try { $listener.Start() } catch { exit 1 }
 while ($true) {
     try { $client = $listener.AcceptTcpClient() } catch { exit 1 }
     try {
-        $stream = $client.GetStream()
-        $parts = [System.IO.StreamReader]::new($stream).ReadLine().Split(' ')
-        $listed = $parts.Count -eq 6 -and $parts[5] -eq 'listed'
-        if ($parts[0] -eq $key -and ($parts.Count -eq 5 -or $listed)) {
-            $writer = [System.IO.StreamWriter]::new($stream)
-            $writer.Write((Size-Screen $parts[1] $parts[2] $parts[3] $parts[4] $listed))
-            $writer.Flush()
+        # The request, Windows' four seconds at most and the answer.
+        $link = New-HelperLink $client 10000
+        if (Confirm-HelperCaller $link $key) {
+            $parts = "$(Read-HelperLine $link 4KB)".Split(' ')
+            $listed = $parts.Count -eq 5 -and $parts[4] -eq 'listed'
+            if ($parts.Count -eq 4 -or $listed) {
+                [void](Send-HelperText $link (Size-Screen $parts[0] $parts[1] $parts[2] $parts[3] $listed))
+            }
         }
     } catch {
         # A request that makes no sense gets no answer, and the next one is heard.

@@ -6,9 +6,10 @@
 // click at a point of a cell is a click at the same point of the real window. A thumbnail is still
 // what is shown, because a popup of one window can lie over a neighbour's real window.
 //
-// The host talks to it on TCP port 8769: the key its start gave it, a line, and then one JSON object a line both
-// ways. The messages are described in the app's notes on app windows. Everything that touches a
-// window runs on the UI thread. The threads that read and write the socket only hand it work.
+// The host talks to it on TCP port 8769: first each end shows the other it has the key its start gave it
+// (HelperProof, in helper-proof.cs, which app-windows.ps1 compiles with these parts), and then one JSON
+// object a line both ways. The messages are described in the app's notes on app windows. Everything that
+// touches a window runs on the UI thread. The threads that read and write the socket only hand it work.
 //
 // C# 5 only, as the compiler that ships with Windows speaks no more.
 namespace Guesthouse {

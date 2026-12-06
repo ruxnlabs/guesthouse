@@ -10,10 +10,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 
-const KEY: &str = "secret";
+const KEY: &str = "0123456789abcdef0123456789abcdef";
 
-/// A helper that gives each connection the next answer, and passes on what it was sent. It was
-/// started with the key `secret`, which the scratch folder keeps.
+/// A helper that gives each connection the next answer, and passes on what it was sent once the
+/// caller has shown it has the key, which the scratch folder keeps; a caller that doesn't gets nothing.
 fn fake_helper(answers: &[&[u8]]) -> (Helper, Receiver<Vec<u8>>, (QemuStandIn, Scratch)) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -22,14 +22,17 @@ fn fake_helper(answers: &[&[u8]]) -> (Helper, Receiver<Vec<u8>>, (QemuStandIn, S
     thread::spawn(move || {
         for answer in answers {
             let (mut stream, _) = listener.accept().unwrap();
+            if crate::helper_key::stand_in::answer(&mut stream, KEY).is_none() {
+                continue;
+            }
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut request = Vec::new();
             reader.read_until(b'\n', &mut request).unwrap();
             // A put's last word is how many bytes follow.
             let line = String::from_utf8_lossy(&request).into_owned();
             let words: Vec<&str> = line.split_whitespace().collect();
-            if words.get(1) == Some(&"put") {
-                let mut body = vec![0; words[4].parse().unwrap()];
+            if words.first() == Some(&"put") {
+                let mut body = vec![0; words[3].parse().unwrap()];
                 reader.read_exact(&mut body).unwrap();
                 request.extend(body);
             }
@@ -41,6 +44,14 @@ fn fake_helper(answers: &[&[u8]]) -> (Helper, Receiver<Vec<u8>>, (QemuStandIn, S
     let scratch = Scratch::new();
     let key = scratch.write("files.key", format!("{KEY}\n"));
     (Helper::new(qemu.end(), HelperKey::in_file(key)), requests, (qemu, scratch))
+}
+
+#[test]
+fn a_helper_with_another_key_is_told_nothing() {
+    let (helper, requests, (_qemu, scratch)) = fake_helper(&[b"files 1\n"]);
+    scratch.write("files.key", "ffffffffffffffffffffffffffffffff\n");
+    assert!(!helper.answers());
+    assert!(requests.recv_timeout(Duration::from_millis(500)).is_err(), "nothing was asked");
 }
 
 #[test]
@@ -116,8 +127,8 @@ fn sending_makes_the_folders_and_puts_the_files_with_the_token_first() {
     let (helper, requests, _qemu) = fake_helper(&[b"ok\n", b"ok\n"]);
     let files = dropped_files(&[scratch.path("trip")]);
     send(&helper, "d1", &files, &AtomicBool::new(false)).unwrap();
-    assert_eq!(text(&requests.recv().unwrap()), "secret folder d1 dHJpcA==\n");
-    assert_eq!(text(&requests.recv().unwrap()), "secret put d1 dHJpcC9hLnR4dA== 5\nhello");
+    assert_eq!(text(&requests.recv().unwrap()), "folder d1 dHJpcA==\n");
+    assert_eq!(text(&requests.recv().unwrap()), "put d1 dHJpcC9hLnR4dA== 5\nhello");
 }
 
 #[test]
@@ -139,7 +150,7 @@ fn the_drag_says_whether_a_press_can_reach_it_and_how_it_ended() {
     assert!(helper.drag("d1").unwrap());
     assert!(!helper.drag("d1").unwrap());
     assert_eq!(helper.wait(Until::Ended, Duration::from_millis(250)).unwrap(), DragState::OnDesktop);
-    assert_eq!(text(&requests.iter().nth(2).unwrap()), "secret wait ended 250\n");
+    assert_eq!(text(&requests.iter().nth(2).unwrap()), "wait ended 250\n");
     // A helper that isn't there closes without a word, and an older app's says so.
     assert!(!helper.answers());
     assert!(!helper.answers());
@@ -157,7 +168,7 @@ fn a_caught_drag_lists_its_files_and_they_land_under_the_folder() {
     assert_eq!(dragged, [scratch.path("out/trip"), scratch.path("out/b.txt")]);
     assert_eq!(fs::read_to_string(scratch.path("out/trip/a.txt")).unwrap(), "hello");
     assert_eq!(fs::read_to_string(scratch.path("out/b.txt")).unwrap(), "hi");
-    assert_eq!(text(&requests.iter().nth(1).unwrap()), "secret get dHJpcC9hLnR4dA==\n");
+    assert_eq!(text(&requests.iter().nth(1).unwrap()), "get dHJpcC9hLnR4dA==\n");
 }
 
 #[test]

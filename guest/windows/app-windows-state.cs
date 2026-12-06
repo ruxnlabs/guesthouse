@@ -18,8 +18,8 @@ public partial class AppWindows
     const int Port = 8769;
     // The host's end of QEMU's private network. Only it is let in, as with the agent's and the files helper's ports: a program in the guest is not.
     const string HostAddress = "10.0.2.2";
-    const int UnauthenticatedMax = 8;           // connections still sending their token line; a new one over this is closed
-    const int TokenWaitMs = 5000, TokenMaxBytes = 256, LineMaxBytes = 1 << 20, WriteTimeoutMs = 5000;
+    const int UnauthenticatedMax = 8;           // connections still showing they have the key; a new one over this is closed
+    const int ProofWaitMs = 5000, ProofMaxBytes = 256, LineMaxBytes = 1 << 20, WriteTimeoutMs = 5000;
     const string Dir = @"C:\ProgramData\Guesthouse\";
     const string QuitFile = Dir + "app-windows.quit";    // written by the stop script, so the layered style is undone first
     const int ProtocolVersion = 1;
@@ -185,7 +185,7 @@ public partial class AppWindows
     JavaScriptSerializer json = new JavaScriptSerializer();
     List<Pending> pending = new List<Pending>();
 
-    readonly string token;
+    readonly string key;
     readonly string session = Guid.NewGuid().ToString("N");
     readonly object linkGate = new object();
     int sideLinks; const int SideLinksMax = 4;

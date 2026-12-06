@@ -4,8 +4,8 @@
 use crate::{Scratch, guest_script, quote, run, shell};
 use std::fs;
 
-/// Everything of Guesthouse's goes, and nothing that isn't: the session helper's Run value and the
-/// helpers running in people's sessions, but not the Mac host's value; a task of someone else's, a process
+/// Everything of Guesthouse's goes, and nothing that isn't: the session helper's Run value, where the
+/// service named its pipes, the helpers' keys and the helpers running in people's sessions, but not the Mac host's value; a task of someone else's, a process
 /// that runs from elsewhere or only names a file in the folders, even after -File as another
 /// script's argument, a firewall rule Guesthouse didn't
 /// make, and what the Mac host keeps in the same folders, with its task and its running helper. The
@@ -16,11 +16,14 @@ fn guesthouses_part_goes_and_nothing_else() {
     let scratch = Scratch::new();
     let (program, data, old, key) =
         (scratch.path("pf/Guesthouse"), scratch.path("data"), scratch.path("gpupv"), scratch.path("key"));
-    for folder in [&program, &data, &old.join("cap"), &key] {
+    let session = scratch.path("session");
+    for folder in [&program, &data, &old.join("cap"), &key, &session, &data.join("keys")] {
         fs::create_dir_all(folder).unwrap();
     }
     fs::write(program.join("agent.ps1"), "agent").unwrap();
     fs::write(data.join("token.txt"), "token").unwrap();
+    fs::write(data.join("keys/files.key"), "key").unwrap();
+    fs::write(session.join("Pipe"), "Guesthouse-0123").unwrap();
     fs::write(old.join("cap/setmode.txt"), "mode").unwrap();
     fs::write(program.join("guesthouse-clipboard.exe"), "the Mac's helper").unwrap();
     fs::write(data.join("guesthouse-start.ps1"), "the Mac's start task").unwrap();
@@ -74,7 +77,7 @@ fn guesthouses_part_goes_and_nothing_else() {
                 if ($LiteralPath -eq 'run key' -and $Name -in 'GuesthouseSession', 'GuesthouseClipboard') {{ [pscustomobject]@{{ $Name = 'a program' }} }}
             }}
             function Remove-ItemProperty {{ [CmdletBinding()] param($LiteralPath, $Name, [switch]$Force) Note \"remove value $Name\" }}
-            & {script} -Quiet -Program {program} -Data {data}, {old} -UninstallKey {key} -RunKey 'run key'
+            & {script} -Quiet -Program {program} -Data {data}, {old} -UninstallKey {key} -RunKey 'run key' -SessionKey {session}
             $global:did | ForEach-Object {{ \"did: $_\" }}",
             root = quote(&scratch.path("")),
             old_in = quote(&old),
@@ -85,6 +88,7 @@ fn guesthouses_part_goes_and_nothing_else() {
             data = quote(&data),
             old = quote(&old),
             key = quote(&key),
+            session = quote(&session),
         ),
     );
     let lines = said.lines();
@@ -108,7 +112,7 @@ fn guesthouses_part_goes_and_nothing_else() {
         ],
         "{said}"
     );
-    for folder in [&old, &key] {
+    for folder in [&old, &key, &session] {
         assert!(!folder.exists(), "{} is still there: {said}", folder.display());
     }
     for (folder, left) in [(&program, "guesthouse-clipboard.exe"), (&data, "guesthouse-start.ps1")] {

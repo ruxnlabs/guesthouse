@@ -1,5 +1,6 @@
-# Has take-over-display.ps1 run at each sign-in, for the installer to call once. Runs as SYSTEM. The
-# helper Windows starts in each session at sign-in runs it there (sign-in.ps1), with the size this
+# Has take-over-display.ps1 run in the session at the console, for the installer to call once. Runs
+# as SYSTEM. The helper in the session at Windows' console runs it there (console.ps1), as that
+# session comes to the console, with the size this
 # writes, readable by everyone and changed only by SYSTEM and administrators. A task did this before,
 # which goes.
 # Usage: install-take-over.ps1 WIDTH HEIGHT HZ
@@ -8,4 +9,4 @@ $data = Join-Path $env:ProgramData 'Guesthouse'
 New-Item -ItemType Directory -Force -Path $data | Out-Null
 Set-Content -LiteralPath (Join-Path $data 'take-over.txt') -Value "$Width $Height $Hz" -Encoding ascii
 Unregister-ScheduledTask -TaskName 'guesthouse-display' -Confirm:$false -ErrorAction SilentlyContinue
-"the take-over runs at each sign-in at ${Width}x$Height $Hz Hz"
+"the take-over runs at the console at ${Width}x$Height $Hz Hz"

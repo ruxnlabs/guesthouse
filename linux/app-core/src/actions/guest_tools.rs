@@ -20,19 +20,25 @@ use std::time::Duration;
 
 const SCRIPT: &str = "guest-tools.ps1";
 /// What the script puts in Program Files, as the program folder and the install disc keep them: the
-/// service is made of two sources, and the session's helper of one, with what the agent's scripts
-/// reach it by and what it runs at a sign-in.
-pub(super) const FILES: [&str; 8] = [
+/// service's sources and the session's helper's, which share how either tells the VM from a PC, with
+/// what the agent's scripts reach the sessions by, what the viewer's helpers and the agent show each
+/// other their key with, and what the helper runs in the session at the console.
+pub(super) const FILES: [&str; 13] = [
     "agent.ps1",
     "agent-service.cs",
     "session-broker.cs",
+    "session-pipes.cs",
+    "session-windows.cs",
+    "serial-controller.cs",
     "session-helper.cs",
     "session.ps1",
-    "sign-in.ps1",
+    "helper-link.ps1",
+    "helper-proof.cs",
+    "console.ps1",
     "handover.ps1",
     "uninstall.ps1",
 ];
-/// The scripts that run at sign-in, which a guest keeps a copy of from its install: the one that sets
+/// The scripts the console's work runs, which a guest keeps a copy of from its install: the one that sets
 /// the basic display's mode, and the display driver's take-over. The script writes each only where
 /// the guest has it.
 const SETMODE: &str = "setmode.ps1";

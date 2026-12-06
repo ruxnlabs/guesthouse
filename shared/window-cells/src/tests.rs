@@ -72,8 +72,6 @@ fn every_line_the_host_writes_is_as_it_was() {
         text.push_str(&format!("{} {} {}\n", request.kind(), request.answer_is_long(), request.line(n)));
     }
     same("host-lines.txt", &text);
-    assert_eq!(token_line("0123456789abcdef"), "0123456789abcdef\n");
-    assert_eq!(side_token_line("0123456789abcdef"), "0123456789abcdef side\n");
     assert_eq!(SIDE_WORD, "side");
     assert_eq!((PROTOCOL_VERSION, MOST_LINE_BYTES, MOST_APPS_LINE_BYTES), (1, 1 << 20, 16 << 20));
 }

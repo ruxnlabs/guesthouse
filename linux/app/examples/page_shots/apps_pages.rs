@@ -79,9 +79,9 @@ pub fn prepare(context: &mut Context, folder: &Path) {
     machine.save(context).unwrap();
     fs::write(machine.token_file(context), format!("{TOKEN}\n")).unwrap();
     // The pretend helper answers to the key a start of it would have left.
-    let helper = FakeHelper::start(
-        &HelperKey::of(context, None, guesthouse_app_core::app_windows::HELPER).renew().unwrap(),
-    );
+    let key = "00112233445566778899aabbccddeeff";
+    HelperKey::of(context, None, guesthouse_app_core::app_windows::HELPER).keep(key).unwrap();
+    let helper = FakeHelper::start(key);
     HELPER.with(|slot| *slot.borrow_mut() = Some(Rc::new(helper)));
 }
 

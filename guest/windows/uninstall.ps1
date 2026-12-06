@@ -9,7 +9,8 @@ param(
     [string]$Program = (Join-Path $env:ProgramFiles 'Guesthouse'),
     [string[]]$Data = @((Join-Path $env:ProgramData 'Guesthouse'), 'C:\gpupv'),
     [string]$UninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GuesthouseGuestTools',
-    [string]$RunKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+    [string]$RunKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
+    [string]$SessionKey = 'HKLM:\SOFTWARE\Guesthouse\Session'
 )
 $principal = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -60,6 +61,10 @@ foreach ($name in 'GuesthouseAgent', 'GuesthouseAgentTrial') {
     & sc.exe delete $name | Out-Null
     if ($name -eq 'GuesthouseAgent') { 'removed the service' }
 }
+
+# Where the service named its pipes, which it takes away as it stops, and Windows at a restart, but
+# not if the service was ended.
+Remove-Item -LiteralPath $SessionKey -Recurse -Force -ErrorAction SilentlyContinue
 
 # The session helper's, so no new session starts one. The Mac host's own value stays.
 if ($null -ne (Get-ItemProperty -LiteralPath $RunKey -Name 'GuesthouseSession' -ErrorAction SilentlyContinue)) {

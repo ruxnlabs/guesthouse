@@ -60,7 +60,8 @@ try {
     [IO.File]::WriteAllBytes($idleHelper, [Convert]::FromBase64String($helper))
     $idleRun = Invoke-SessionScript -File $idleHelper -Seconds 10
     $idleSeconds = "$($idleRun.Output)".Trim()
-    if (-not $idleRun) { 'input nobody' } elseif ($idleSeconds -match '^[0-9]+$') { "input $idleSeconds" } else { 'input failed' }
+    # Only nobody signed in is 'nobody': a session whose helper couldn't be reached may have someone in it.
+    if ($idleRun.Nobody) { 'input nobody' } elseif ($idleRun.Ran -and $idleSeconds -match '^[0-9]+$') { "input $idleSeconds" } else { 'input failed' }
 } catch { 'input failed' } finally {
     Remove-Item -LiteralPath $idleHelper -ea 0
 }

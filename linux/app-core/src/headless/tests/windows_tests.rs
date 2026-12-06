@@ -113,7 +113,8 @@ pub(super) fn rig_with(
     let machine = make(&context, "work", "Office PC", kind);
     make_token(&context, &machine).unwrap();
     // The helper answers to the key its last start gave it, as one a viewer started would.
-    let key = crate::helper_key::HelperKey::of(&context, None, crate::app_windows::HELPER).renew().unwrap();
+    let key = "00112233445566778899aabbccddeeff".to_string();
+    crate::helper_key::HelperKey::of(&context, None, crate::app_windows::HELPER).keep(&key).unwrap();
     let helper = FakeHelper::start(&key);
     context.app_windows = quick();
     let port = if listening { helper.port } else { spare_port() };
@@ -181,7 +182,10 @@ fn a_helper_that_was_started_for_the_look_is_ended_after() {
     let requests = rig.agent.requests.lock().unwrap().clone();
     assert!(requests[0].2.contains("$helperName = 'app-windows'"), "{}", requests[0].2);
     let last = requests.last().unwrap();
-    assert_eq!(last.2, "$helperName = 'app-windows'\nscript", "what it started is ended after the look");
+    assert_eq!(
+        last.2, "$helperName = 'app-windows'\n$helperSeconds = 10\nscript",
+        "what it started is ended after the look"
+    );
 }
 
 #[test]

@@ -58,7 +58,10 @@ fn a_viewer_is_ended_and_waited_for_and_then_the_helper_is_stopped() {
     assert!(!viewer_lock::held(&rig.context, crate::slots::first()).unwrap());
     let requests = rig.agent.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].2, "$helperName = 'app-windows'\nscript", "the helper in the guest is ended");
+    assert_eq!(
+        requests[0].2, "$helperName = 'app-windows'\n$helperSeconds = 10\nscript",
+        "the helper in the guest is ended"
+    );
 }
 
 #[test]

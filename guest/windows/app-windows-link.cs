@@ -257,15 +257,13 @@ public partial class AppWindows
             waiting = true;
             client.NoDelay = true;
             NetworkStream stream = client.GetStream();
-            stream.ReadTimeout = TokenWaitMs;
+            stream.ReadTimeout = ProofWaitMs;
             stream.WriteTimeout = WriteTimeoutMs;
-            string first = ReadLine(stream, TokenMaxBytes, TokenWaitMs);
-            if (first == null) return;
-            // "TOKEN side": a command's connection, which does not take the viewer's.
-            bool side = false;
-            int space = first.IndexOf(' ');
-            if (space > 0 && first.Substring(space + 1) == "side") { side = true; first = first.Substring(0, space); }
-            if (first != token) return;
+            string[] more = HelperProof.Answer(stream, key, delegate { return ReadLine(stream, ProofMaxBytes, ProofWaitMs); });
+            if (more == null) return;
+            // "side" after the caller's proof: a command's connection, which does not take the viewer's.
+            bool side = more.Length == 1 && more[0] == "side";
+            if (more.Length > 1 || (more.Length == 1 && !side)) return;
             waiting = false; Interlocked.Decrement(ref unauthenticated);
             stream.ReadTimeout = Timeout.Infinite;
             link = new Link(client, stream);

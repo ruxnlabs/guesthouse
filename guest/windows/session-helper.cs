@@ -1,17 +1,17 @@
 // Guesthouse's helper in a user's session. Windows starts it at each sign-in, for whoever signs in,
-// from the GuesthouseSession value of HKLM's Run key, and it runs as that user, with that user's
-// ordinary rights. It connects to the agent's service (session-broker.cs) and runs what the service
-// sends it in this session: a PowerShell script whose output goes back, or one that goes on running,
-// as the clipboard's helper does, until it is stopped. That is how the agent, which runs as SYSTEM in
-// a session of its own, reaches a user's desktop. guest-tools.ps1 compiles it in the guest with the
-// C# compiler that comes with Windows, which takes C# 5, so nothing newer goes in here.
+// from the GuesthouseSession value of HKLM's Run key, and the agent's service starts it in a session
+// that has none when the agent needs one there; it runs as that user, with that user's ordinary
+// rights. It connects to the agent's service (session-broker.cs) and runs what the service sends it
+// in this session: a PowerShell script whose output goes back, or one that goes on running, as the
+// clipboard's helper does, until it is stopped. That is how the agent, which runs as SYSTEM in a
+// session of its own, reaches a user's desktop. guest-tools.ps1 compiles it in the guest, with
+// serial-controller.cs, with the C# compiler that comes with Windows, which takes C# 5, so nothing
+// newer goes in here.
 //
-// It talks only to the service: the pipe's owner has to be SYSTEM, which no other program a user
-// starts can be, so a pipe someone else made first under that name gets nothing from it. Everything it
-// starts is in a job that ends it when the helper ends, as at sign-out. With /late it was started
-// after the sign-in, by a start of the app's for a session that had none, and the service then has
-// nothing run for the sign-in. On a PC, where the service runs no agent, it waits on the pipe and
-// is never sent anything.
+// It talks only to the service: it finds the pipe by the name the service gives it in the registry,
+// where only SYSTEM and administrators may write, and the pipe's owner has to be SYSTEM, which no other
+// program a user starts can be. Everything it starts is in a job that ends it when the helper ends, as
+// at sign-out. On a PC, where the VM's serial controller isn't, it ends at once.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -21,6 +21,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Guesthouse session helper")]
@@ -29,33 +30,35 @@ namespace Guesthouse
 {
     public static class SessionHelper
     {
-        const string PipeName = "GuesthouseSession";
+        const string RendezvousKey = @"SOFTWARE\Guesthouse\Session";
         const string SystemSid = "S-1-5-18";
         // The most of what a script says that goes back.
         const int MostOutput = 1 << 20;
         // How long it waits between tries for the pipe: briefly at first, as the service may be
-        // starting with Windows, then seldom.
+        // starting with Windows, then less often, but soon enough that a service back from an update
+        // finds it within the few seconds it waits for a session's helper. A try that finds no pipe
+        // named is one registry read.
         const int SoonMs = 2000;
         const int SoonTries = 15;
-        const int SeldomMs = 30000;
+        const int SeldomMs = 5000;
 
         static readonly object writing = new object();
         static readonly Children children = new Children();
 
         public static void Main(string[] args)
         {
-            bool late = Array.IndexOf(args, "/late") >= 0;
+            if (SerialController.Here() == 0) return;
             string sid = WindowsIdentity.GetCurrent().User.Value;
             bool mine;
-            // One a session for this account; another, as from Run and a late start both, ends here.
+            // One a session for this account; another, as from Run and the service both, ends here.
             using (var one = new Mutex(true, @"Local\GuesthouseSession-" + sid, out mine))
             {
                 if (!mine) return;
-                string hello = late ? "late" : "first";
+                string hello = "first";
                 int tries = 0;
                 while (true)
                 {
-                    Stream pipe = PipeClient.Open(PipeName, SystemSid);
+                    Stream pipe = PipeClient.Open(PipeName(), SystemSid);
                     if (pipe == null)
                     {
                         tries++;
@@ -71,6 +74,22 @@ namespace Guesthouse
                     // service is told this isn't a sign-in.
                     hello = "again";
                 }
+            }
+        }
+
+        // Where the service said its pipe is, or null while it hasn't.
+        static string PipeName()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(RendezvousKey))
+                {
+                    return key == null ? null : key.GetValue("Pipe") as string;
+                }
+            }
+            catch (Exception)
+            {
+                return null;
             }
         }
 
@@ -175,6 +194,7 @@ namespace Guesthouse
     sealed class Children : IDisposable
     {
         readonly Dictionary<string, Process> named = new Dictionary<string, Process>();
+        readonly Dictionary<string, object> turns = new Dictionary<string, object>();
         readonly IntPtr job = Job.Make();
 
         static string PowerShell()
@@ -262,18 +282,39 @@ namespace Guesthouse
             }
         }
 
+        // The commands come each on a thread of its own, and a start and a stop of one name are done
+        // one at a time: a stop that comes while a start launches waits for it, and ends what it
+        // started, so a start the agent gave up on leaves nothing running.
+        object Turn(string name)
+        {
+            lock (turns)
+            {
+                object turn;
+                if (!turns.TryGetValue(name, out turn)) turns[name] = turn = new object();
+                return turn;
+            }
+        }
+
         // Starts a script that goes on running, under a name, after ending one of that name. Its
         // input is given and closed. Says its process number, or 0.
         public int Start(string name, string arguments, string input)
         {
-            Stop(name, 0);
-            Process process = Launch(arguments, input, false);
-            lock (named) named[name] = process;
-            return process.Id;
+            lock (Turn(name))
+            {
+                StopNow(name, 0);
+                Process process = Launch(arguments, input, false);
+                lock (named) named[name] = process;
+                return process.Id;
+            }
         }
 
         // Gives the one of that name its time to end by itself, and then ends it. Says whether one ran.
         public bool Stop(string name, int graceMs)
+        {
+            lock (Turn(name)) return StopNow(name, graceMs);
+        }
+
+        bool StopNow(string name, int graceMs)
         {
             Process process;
             lock (named)
@@ -362,6 +403,7 @@ namespace Guesthouse
         // The pipe, once its owner is shown to be the account the service runs as; null otherwise.
         public static Stream Open(string name, string ownerSid)
         {
+            if (string.IsNullOrEmpty(name) || name.IndexOfAny(new[] { '\\', '/' }) >= 0) return null;
             string path = @"\\.\pipe\" + name;
             SafeFileHandle handle = CreateFileW(path, Access, 0, IntPtr.Zero, OpenExisting, Overlapped | Identification, IntPtr.Zero);
             if (handle.IsInvalid && Marshal.GetLastWin32Error() == PipeBusy && WaitNamedPipeW(path, 2000))

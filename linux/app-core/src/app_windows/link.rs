@@ -1,5 +1,6 @@
 //! The connection to one machine's helper, kept by a thread of its own so that nothing waits for it.
-//! The thread connects, sends the key of the helper's start, waits for `hello`, passes on what the helper says, sends
+//! The thread connects, shows the helper it has the key of the helper's start and checks the helper has it too, waits
+//! for `hello`, passes on what the helper says, sends
 //! requests and matches their answers, and when the connection goes it connects again. A forward
 //! through QEMU accepts a connection whether or not anything listens behind it, so "nothing is
 //! there" and "the key was wrong" look the same: the connection closes, or says nothing. Either
@@ -8,11 +9,9 @@
 //! [`super::Client`] is the end that the rest of the program holds. This is the thread behind it.
 
 use super::message::{Answer, parse_guest_line};
-use super::message::{
-    GuestMessage, LineProblem, MOST_APPS_LINE_BYTES, MOST_LINE_BYTES, Request, side_token_line, token_line,
-};
+use super::message::{GuestMessage, LineProblem, MOST_APPS_LINE_BYTES, MOST_LINE_BYTES, Request, SIDE_WORD};
 use crate::guest_end::GuestEnd;
-use crate::helper_key::HelperKey;
+use crate::helper_key::{HelperKey, prove};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpStream};
@@ -413,12 +412,13 @@ impl Link {
     fn connect(&mut self) {
         let timing = self.config.timing;
         let Some(key) = self.config.key.read() else { return self.lost("no start of it gave it a key") };
-        let opened = self.config.end.connect(timing.connect).and_then(|stream| {
+        let side = self.config.side.then_some(SIDE_WORD);
+        let opened = self.config.end.connect(timing.connect).and_then(|mut stream| {
             stream.set_write_timeout(Some(timing.write))?;
             stream.set_nodelay(true)?;
-            let mut writer = stream.try_clone()?;
-            let first = if self.config.side { side_token_line(&key) } else { token_line(&key) };
-            writer.write_all(first.as_bytes())?;
+            stream.set_read_timeout(Some(timing.hello))?;
+            prove(&mut stream, &key, side)?;
+            stream.set_read_timeout(None)?;
             Ok(stream)
         });
         let stream = match opened {

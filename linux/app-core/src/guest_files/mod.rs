@@ -17,7 +17,7 @@ pub use fetching::{Entry, fetch};
 pub use sending::{DroppedFile, dropped_files, send};
 
 use crate::guest_end::GuestEnd;
-use crate::helper_key::HelperKey;
+use crate::helper_key::{HelperKey, prove};
 use crate::text::{base64_decode, base64_encode};
 use guesthouse_basics::capped_line::read_capped_line;
 use std::io::{self, BufReader, ErrorKind, Read, Write};
@@ -105,13 +105,16 @@ impl Helper {
         Self { end, key }
     }
 
-    /// Asks with the key of the helper's last start, as one that none made is none of this app's.
+    /// Asks once each end has shown the other it has the key of the helper's last start, as one that
+    /// none made is none of this app's.
     fn ask(&self, request: &str, patience: Duration) -> io::Result<TcpStream> {
         let key = self.key.read().ok_or(ErrorKind::NotFound)?;
         let mut stream = self.end.connect(CONNECT)?;
-        stream.set_read_timeout(Some(patience))?;
+        stream.set_read_timeout(Some(SOON))?;
         stream.set_write_timeout(Some(PATIENCE))?;
-        writeln!(stream, "{key} {request}")?;
+        prove(&mut stream, &key, None)?;
+        stream.set_read_timeout(Some(patience))?;
+        writeln!(stream, "{request}")?;
         Ok(stream)
     }
 

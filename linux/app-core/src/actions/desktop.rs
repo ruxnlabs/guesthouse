@@ -137,7 +137,8 @@ fn run_placed_script(task: &Task, script: SessionScript) -> Result<String> {
 fn session_run(file: &str, patience: u32) -> String {
     format!(
         ". '{}'\n$r = Invoke-SessionScript -File '{file}' -Seconds {patience}\n\
-         if ($r) {{ \"session user $($r.User)\"; $r.Output }} else {{ '{NO_SESSION}' }}",
+         if ($r.Ran) {{ \"session user $($r.User)\"; $r.Output }} elseif ($r.Nobody) {{ '{NO_SESSION}' }} \
+         else {{ \"not run: $($r.Trouble)\" }}",
         in_program(SESSION_CLIENT)
     )
 }
@@ -236,7 +237,8 @@ mod tests {
             session_run(r"C:\Program Files\Guesthouse\display.ps1", 25),
             ". 'C:\\Program Files\\Guesthouse\\session.ps1'\n\
              $r = Invoke-SessionScript -File 'C:\\Program Files\\Guesthouse\\display.ps1' -Seconds 25\n\
-             if ($r) { \"session user $($r.User)\"; $r.Output } else { 'no session to run it in' }"
+             if ($r.Ran) { \"session user $($r.User)\"; $r.Output } elseif ($r.Nobody) { 'no session to run it in' } \
+             else { \"not run: $($r.Trouble)\" }"
         );
     }
 }

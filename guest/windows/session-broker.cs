@@ -1,57 +1,79 @@
 // The agent's way into the users' sessions, in the agent's service. Each session has a helper of its
-// own, session-helper.cs, which Windows starts at sign-in for whoever signs in and which runs as that
-// user. Helpers connect to the session pipe; the agent, which runs as SYSTEM, asks on the control pipe
-// for something to run in a session, and the service passes that on to the session's helper and its
-// answer back. guest-tools.ps1 compiles this with agent-service.cs.
+// own, session-helper.cs, which Windows starts at sign-in for whoever signs in, or the service starts
+// when the agent asks for a session that has none, and which runs as that user. Helpers connect to
+// the session pipe; the agent, which runs as SYSTEM, asks on the control pipe for something to run in
+// a session, and the service passes that on to the session's helper and its answer back. guest-tools.ps1
+// compiles this with agent-service.cs, which keeps the pipes only while the VM's serial controller is
+// there, so on a PC there are none.
 //
 // The session pipe is open to anyone signed in, so whom it serves is settled by Windows and not by
 // what a helper says: the session Windows records for the connection, and the account of the
 // connecting process, which has to be the one signed in to that session. A helper is only ever sent
 // work; nothing a helper says makes the service do anything but pass its answer on. The control pipe
-// is SYSTEM's alone. Both pipes are made by the service with SYSTEM as their owner, the first instance
-// with FILE_FLAG_FIRST_PIPE_INSTANCE, and another instance is made before one is served, so the names
-// stay the service's; a helper and the agent each check that owner before they say anything.
+// is SYSTEM's alone. Each start of the pipes gives them new names no one can guess, which the service
+// makes with SYSTEM as their owner, first, and then tells in a key of the registry only SYSTEM and
+// administrators may change, which is gone at the next restart; a helper and the agent each check the
+// owner before they say anything. Nothing a user does keeps the pipes from being made, and nothing
+// a user makes under another name is taken for them.
+//
+// The service's pipes and its links to the helpers are in session-pipes.cs, and what it asks
+// Windows in session-windows.cs; guest-tools.ps1 compiles the three together.
 using System;
 using System.Collections.Generic;
-using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
-using System.Runtime.InteropServices;
-using System.Security.Principal;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
 namespace Guesthouse
 {
     public sealed class SessionBroker
     {
-        public const string SessionPipe = "GuesthouseSession";
-        public const string ControlPipe = "GuesthouseControl";
         // SYSTEM owns both and may do anything with them. Interactive users may read and write the
         // session pipe (FILE_GENERIC_READ | FILE_WRITE_DATA) and not make an instance of it, which for
         // a pipe is appending to it. The protection keeps rules from above out.
         public const string SessionSecurity = "O:SYG:SYD:P(A;;GA;;;SY)(A;;0x12008b;;;IU)";
         public const string ControlSecurity = "O:SYG:SYD:P(A;;GA;;;SY)";
         public const string SystemSid = "S-1-5-18";
-        // The script the service has a helper run when it first connects at a sign-in.
-        public const string SignInScript = "sign-in.ps1";
-        // How long a helper or the agent has to send its first line, and the most one may be.
+        // The script the service has a helper run in the session at Windows' console, as that session
+        // comes there (ConsoleTurns).
+        public const string ConsoleScript = "console.ps1";
+        // How long a helper or the agent has to send its whole first line, and the most it may be.
         const int FirstLineMs = 10000;
-        const int MostLine = 8 << 20;
+        const int MostHello = 256;
+        const int MostLine = 4 << 20;
+        // How many connections from one session may be waiting to say who they are, and from all.
+        const int MostWaitingFromOne = 2;
+        const int MostWaiting = 32;
         // How many of the agent's requests are served at once.
         const int MostControl = 16;
-        const int SignInMs = 120000;
-        const int AgainMs = 2000;
+        const int ConsoleWorkMs = 120000;
+        // How long a request waits for the console's work in its session before it goes ahead.
+        const int ReadyMs = 45000;
+        // How long a request waits for the helper the service started in a session to connect.
+        const int LaunchMs = 15000;
+        const string RunKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+        const string RunValue = "GuesthouseSession";
 
         readonly string program;
         readonly string data;
         readonly Action<string> log;
         readonly object gate = new object();
+        readonly object lifecycle = new object();
         readonly Dictionary<int, HelperLink> helpers = new Dictionary<int, HelperLink>();
-        readonly List<Thread> listeners = new List<Thread>();
-        volatile bool stopping;
-        int controlServed;
+        // Which session the console's work is due in, under gate.
+        readonly ConsoleTurns turns = new ConsoleTurns();
+        // The console's work runs one at a time.
+        readonly object consoleWork = new object();
+        // When the service last started a helper in a session, so one start is waited for.
+        readonly Dictionary<int, DateTime> launched = new Dictionary<int, DateTime>();
+        readonly Dictionary<int, int> waitingFrom = new Dictionary<int, int>();
+        Endpoint sessionEnd;
+        Endpoint controlEnd;
 
         public SessionBroker(string programFolder, string dataFolder, Action<string> log)
         {
@@ -60,123 +82,130 @@ namespace Guesthouse
             this.log = log;
         }
 
+        // Makes both pipes, if they aren't there, under new names, and says where they are.
         public void Start()
         {
-            Listen(SessionPipe, SessionSecurity, ServeHelper);
-            Listen(ControlPipe, ControlSecurity, ServeControl);
+            lock (lifecycle)
+            {
+                if (sessionEnd != null) return;
+                try
+                {
+                    var session = new Endpoint(PipeName(), SessionSecurity, MostWaiting, ServeHelper, log);
+                    Endpoint control;
+                    try
+                    {
+                        control = new Endpoint(PipeName(), ControlSecurity, MostControl, ServeControl, log);
+                    }
+                    catch (Exception)
+                    {
+                        session.Stop();
+                        throw;
+                    }
+                    try
+                    {
+                        Rendezvous.Publish(session.Name, control.Name);
+                    }
+                    catch (Exception)
+                    {
+                        // Unpublished pipes would only wait for clients that can't find them; the
+                        // next look makes both anew.
+                        session.Stop();
+                        control.Stop();
+                        throw;
+                    }
+                    sessionEnd = session;
+                    controlEnd = control;
+                    log("the sessions' pipes are made");
+                }
+                catch (Exception e)
+                {
+                    log("the sessions' pipes could not be made: " + e.Message);
+                }
+            }
         }
 
         public void Stop()
         {
-            stopping = true;
-            // A listener waits in ConnectNamedPipe; a connection of our own lets it see it should end.
-            foreach (string name in new[] { SessionPipe, ControlPipe })
+            lock (lifecycle)
             {
-                try
+                if (sessionEnd == null) return;
+                Rendezvous.Withdraw();
+                sessionEnd.Stop();
+                controlEnd.Stop();
+                sessionEnd = null;
+                controlEnd = null;
+                lock (gate)
                 {
-                    using (var poke = new NamedPipeClientStream(".", name, PipeDirection.InOut))
-                    {
-                        poke.Connect(500);
-                    }
+                    foreach (HelperLink link in helpers.Values) link.Close();
+                    helpers.Clear();
+                    turns.Clear();
+                    launched.Clear();
                 }
-                catch (Exception)
-                {
-                }
-            }
-            lock (gate)
-            {
-                foreach (HelperLink link in helpers.Values) link.Close();
-                helpers.Clear();
+                log("the sessions' pipes are gone");
             }
         }
 
-        void Listen(string name, string security, Action<NamedPipeServerStream> serve)
+        static string PipeName()
         {
-            var thread = new Thread(delegate () { ListenLoop(name, security, serve); });
-            thread.IsBackground = true;
-            thread.Start();
-            listeners.Add(thread);
-        }
-
-        void ListenLoop(string name, string security, Action<NamedPipeServerStream> serve)
-        {
-            NamedPipeServerStream waiting = null;
-            bool said = false;
-            while (!stopping)
-            {
-                try
-                {
-                    if (waiting == null) waiting = PipeNative.Make(name, security, true);
-                    said = false;
-                    waiting.WaitForConnection();
-                    // The next one is there before this one is served, so the name stays ours.
-                    NamedPipeServerStream connected = waiting;
-                    waiting = PipeNative.Make(name, security, false);
-                    if (stopping)
-                    {
-                        connected.Dispose();
-                        break;
-                    }
-                    var worker = new Thread(delegate () { Serve(connected, serve); });
-                    worker.IsBackground = true;
-                    worker.Start();
-                }
-                catch (Exception e)
-                {
-                    if (waiting != null) waiting.Dispose();
-                    waiting = null;
-                    // A name someone else took first can't be made ours; the pipe is tried again.
-                    if (!said) log("the pipe " + name + " could not be made: " + e.Message);
-                    said = true;
-                    Thread.Sleep(AgainMs);
-                }
-            }
-            if (waiting != null) waiting.Dispose();
-        }
-
-        void Serve(NamedPipeServerStream pipe, Action<NamedPipeServerStream> serve)
-        {
-            try
-            {
-                serve(pipe);
-            }
-            catch (Exception e)
-            {
-                log("a connection ended: " + e.Message);
-                pipe.Dispose();
-            }
+            var bytes = new byte[16];
+            using (var random = RandomNumberGenerator.Create()) random.GetBytes(bytes);
+            return "Guesthouse-" + BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();
         }
 
         // A helper: its first line, then whom it is, by Windows' word, and from then on its answers.
-        void ServeHelper(NamedPipeServerStream pipe)
+        void ServeHelper(NamedPipeServerStream pipe, Action admitted)
         {
-            var reader = new LineReader(pipe, MostLine);
-            string hello = reader.ReadLine(FirstLineMs);
-            int session;
-            string sid;
-            string why = Identify(pipe, hello, out session, out sid);
-            string user = SessionNative.SessionUserSid(session);
-            if (why == null && (user == null || !string.Equals(user, sid, StringComparison.OrdinalIgnoreCase)))
+            uint found;
+            if (!PipeNative.GetNamedPipeClientSessionId(pipe.SafePipeHandle, out found))
+            {
+                pipe.Dispose();
+                return;
+            }
+            int session = (int)found;
+            if (!CountWaiting(session, 1))
+            {
+                pipe.Dispose();
+                return;
+            }
+            var reader = new LineReader(pipe);
+            string hello, sid, why;
+            try
+            {
+                hello = reader.ReadLine(FirstLineMs, MostHello);
+                why = Identify(pipe, hello, out sid);
+            }
+            finally
+            {
+                CountWaiting(session, -1);
+                admitted();
+            }
+            string user = null;
+            long logon = 0;
+            if (why == null && !(SessionNative.User(session, out user, out logon) && string.Equals(user, sid, StringComparison.OrdinalIgnoreCase)))
             {
                 why = "its account isn't the one signed in to session " + session;
             }
+            string word = Protocol.Word(hello, 1);
+            if (why == null && (Protocol.Word(hello, 0) != "hello" || (word != "first" && word != "again"))) why = "it didn't say hello";
             if (why != null)
             {
                 log("a helper was turned away: " + why);
                 pipe.Dispose();
                 return;
             }
-            var link = new HelperLink(session, sid, pipe, reader);
+            var link = new HelperLink(session, sid, logon, pipe, reader);
             HelperLink before;
+            int turn;
             lock (gate)
             {
                 helpers.TryGetValue(session, out before);
                 helpers[session] = link;
+                turn = turns.Hello(session, logon, word == "first", SessionNative.ConsoleSession()) ? BeginConsoleWork(link) : 0;
+                Monitor.PulseAll(gate);
             }
             if (before != null) before.Close();
-            log(string.Format("the helper of session {0} connected ({1})", session, Protocol.Word(hello, 1)));
-            // On a PC, with no serial controller, nothing is run at a sign-in.
-            if (Protocol.Word(hello, 1) == "first" && Native.SerialControllerHere() == 1) RunSignIn(link);
+            log(string.Format("the helper of session {0} connected ({1})", session, word));
+            if (turn != 0) RunConsoleWork(link, "signed in at the console", turn);
             link.Pump();
             lock (gate)
             {
@@ -186,71 +215,135 @@ namespace Guesthouse
             log(string.Format("the helper of session {0} went", session));
         }
 
-        // Says why a connection can't be served, or null: no line, or no session or account to be had.
-        static string Identify(NamedPipeServerStream pipe, string first, out int session, out string sid)
+        // Counts a connection from a session waiting to say who it is, or that it no longer waits.
+        // False when that session has too many waiting already.
+        bool CountWaiting(int session, int change)
         {
-            session = -1;
+            lock (gate)
+            {
+                int now;
+                waitingFrom.TryGetValue(session, out now);
+                if (change > 0 && now >= MostWaitingFromOne) return false;
+                now += change;
+                if (now > 0) waitingFrom[session] = now;
+                else waitingFrom.Remove(session);
+                return true;
+            }
+        }
+
+        // Says why a connection can't be served, or null: no line, or no account to be had.
+        static string Identify(NamedPipeServerStream pipe, string first, out string sid)
+        {
             sid = null;
             if (first == null) return "it said nothing";
-            uint found;
-            if (!PipeNative.GetNamedPipeClientSessionId(pipe.SafePipeHandle, out found)) return "Windows didn't say its session";
-            session = (int)found;
             sid = PipeNative.ClientSid(pipe.SafePipeHandle);
             if (sid == null) return "Windows didn't say its account";
             return null;
         }
 
-        void RunSignIn(HelperLink link)
+        // Windows says a session came to its console, by a switch of user or moved there, as by tscon
+        // or a Remote Desktop session taken up again at the console. The service's own event.
+        // A helper whose link has closed, and which is about to go from the helpers, counts as none.
+        public void ConsoleConnected(int session)
         {
-            string script = Path.Combine(program, SignInScript);
-            if (!File.Exists(script)) return;
+            HelperLink link;
+            int turn;
+            lock (gate)
+            {
+                helpers.TryGetValue(session, out link);
+                if (link != null && link.Closed) link = null;
+                turn = turns.Connected(session, link != null, link == null ? 0 : link.Logon) ? BeginConsoleWork(link) : 0;
+            }
+            if (turn != 0) RunConsoleWork(link, "came to the console", turn);
+        }
+
+        // Windows says a session left the console.
+        public void ConsoleDisconnected(int session)
+        {
+            lock (gate) turns.Disconnected(session);
+        }
+
+        // Under gate: the turn just given, with the console's work begun in the helper, so requests
+        // to its session wait for it; or 0, with the turn left for the session's next helper, when
+        // that helper's link has closed.
+        int BeginConsoleWork(HelperLink link)
+        {
+            if (link.BeginWork()) return turns.Given;
+            turns.Missed(turns.Given);
+            return 0;
+        }
+
+        // The console's work in the session at it, which requests to that session wait for. Begun by
+        // BeginConsoleWork, under gate, so no request slips in before it. When the helper goes before
+        // it answers, the turn goes to the session's next helper, at once if one is there already.
+        void RunConsoleWork(HelperLink link, string why, int turn)
+        {
+            string script = Path.Combine(program, ConsoleScript);
+            if (!File.Exists(script))
+            {
+                link.EndWork();
+                return;
+            }
             var thread = new Thread(delegate ()
             {
-                Reply reply = link.Ask("run " + SignInMs + " " + Protocol.FileArguments(script) + " -", SignInMs + 5000);
-                string said = reply == null ? "no answer" : reply.Output.Trim();
-                string line = string.Format("{0} session {1}: {2}", DateTime.Now.ToString("s"), link.Session, said);
-                Logs.Append(Path.Combine(Path.Combine(data, "cap"), "sign-in.log"), line);
+                Reply reply;
+                lock (consoleWork) reply = link.Ask("run " + ConsoleWorkMs + " " + Protocol.FileArguments(script) + " -", ConsoleWorkMs + 5000);
+                link.EndWork();
+                string said = reply == null ? (link.Closed ? "its helper went first" : "no answer") : reply.Output.Trim();
+                string line = string.Format("{0} session {1}, {2}: {3}", DateTime.Now.ToString("s"), link.Session, why, said);
+                Logs.Append(Path.Combine(Path.Combine(data, "cap"), "console.log"), line);
+                if (reply == null && link.Closed) GiveLostTurn(link, why, turn);
             });
             thread.IsBackground = true;
             thread.Start();
         }
 
+        void GiveLostTurn(HelperLink lost, string why, int turn)
+        {
+            HelperLink now;
+            int next = 0;
+            lock (gate)
+            {
+                turns.Missed(turn);
+                if (helpers.TryGetValue(lost.Session, out now) && now != lost && !now.Closed &&
+                    turns.Hello(now.Session, now.Logon, false, SessionNative.ConsoleSession()))
+                {
+                    next = BeginConsoleWork(now);
+                }
+            }
+            if (next != 0) RunConsoleWork(now, why, next);
+        }
+
         // The agent: one request, its answer, and the connection ends.
-        void ServeControl(NamedPipeServerStream pipe)
+        void ServeControl(NamedPipeServerStream pipe, Action admitted)
         {
             using (pipe)
             {
-                if (Interlocked.Increment(ref controlServed) > MostControl)
-                {
-                    Interlocked.Decrement(ref controlServed);
-                    return;
-                }
                 try
                 {
-                    var reader = new LineReader(pipe, MostLine);
-                    string line = reader.ReadLine(FirstLineMs);
-                    int session;
+                    string line = new LineReader(pipe).ReadLine(FirstLineMs, MostLine);
                     string sid;
-                    string why = Identify(pipe, line, out session, out sid);
+                    string why = Identify(pipe, line, out sid);
                     if (why == null && sid != SystemSid) why = "it isn't SYSTEM";
                     if (why != null)
                     {
                         log("a request was turned away: " + why);
                         return;
                     }
-                    string answer = Answer(line);
-                    byte[] bytes = Encoding.UTF8.GetBytes(answer + "\n");
-                    pipe.Write(bytes, 0, bytes.Length);
-                    pipe.Flush();
-                    pipe.WaitForPipeDrain();
+                    byte[] bytes = Encoding.UTF8.GetBytes(Answer(line) + "\n");
+                    if (Streams.Write(pipe, bytes, FirstLineMs)) pipe.WaitForPipeDrain();
                 }
                 finally
                 {
-                    Interlocked.Decrement(ref controlServed);
+                    admitted();
                 }
             }
         }
 
+        // For a run or a start: "ok SESSION ACCOUNT CODE OUTPUT"; "none" when nobody is signed in to
+        // the session meant; "unreached WHY" when its helper couldn't be started or didn't connect;
+        // "late" when the request's time ran out before it went on, so nothing was done; "lost" when
+        // it went on and no answer came. "refused" for a request this doesn't take.
         string Answer(string line)
         {
             Request request = Protocol.Parse(line);
@@ -258,9 +351,13 @@ namespace Guesthouse
             if (request.Verb == "sessions") return Sessions();
             if (request.Verb == "quit") return "quit " + Everyone("quit", 5000);
             if (request.Verb == "stop") return "stopped " + Everyone(request.Command, request.Wait + 5000);
-            HelperLink target = Target(request.Target);
-            if (target == null) return "none";
-            return Relay(target, request.Command, request.Wait + 5000);
+            var clock = Stopwatch.StartNew();
+            int session = Target(request.Target);
+            if (session < 0) return "none";
+            string trouble;
+            HelperLink link = HelperOf(session, request.Within, clock, out trouble);
+            if (link == null) return trouble;
+            return Relay(link, request, clock);
         }
 
         // Sends every helper the same command, and says how many answered.
@@ -276,31 +373,103 @@ namespace Guesthouse
             return answered;
         }
 
-        string Relay(HelperLink link, string command, int waitMs)
+        // Passes the request on once the console's work in the session, if any, has ended, and only
+        // while the agent still waits for it: what it no longer waits for, as a start of a helper
+        // whose key it would never keep, isn't done.
+        string Relay(HelperLink link, Request request, Stopwatch clock)
         {
-            Reply reply = link.Ask(command, waitMs);
+            link.Ready.WaitOne(Math.Max(0, Math.Min(ReadyMs, request.Within - (int)clock.ElapsedMilliseconds)));
+            int left = request.Within - (int)clock.ElapsedMilliseconds;
+            if (left <= 0) return "late";
+            Reply reply = link.Ask(request.Command, Math.Min(request.Wait + 5000, left));
             if (reply == null) return "lost";
             return string.Format("ok {0} {1} {2} {3}", link.Session, Protocol.Encode(SessionNative.AccountName(link.Sid)), reply.Code,
                 Protocol.Encode(reply.Output));
         }
 
-        // The helper of the session the host means: a number names one, and "console" the one at
-        // Windows' console, or, with nobody there, the helper of the lowest-numbered session someone
-        // is using, as by Remote Desktop, before one that was left disconnected.
-        HelperLink Target(string which)
+        // The session the host means, by Windows' list of sessions and whether or not it has a helper:
+        // a number names one, and "console" the one at Windows' console, or, with nobody there, the
+        // lowest-numbered session someone is using, as by Remote Desktop, before one that was left
+        // disconnected. -1 for none.
+        int Target(string which)
         {
+            var signed = new List<int>();
+            var active = new List<int>();
+            foreach (SessionNative.Entry entry in SessionNative.List())
+            {
+                if (string.IsNullOrEmpty(entry.User)) continue;
+                signed.Add(entry.Id);
+                if (entry.State == "active") active.Add(entry.Id);
+            }
+            return Protocol.Choose(which, signed, active, SessionNative.ConsoleSession());
+        }
+
+        // The session's helper, which the service starts as the session's user if it has none, and
+        // waits for, up to 15 seconds from its start and only while the request's time lasts. Null,
+        // with the answer that says why, when none comes: "late" when the request's time ran out, or
+        // "unreached" and the reason when the helper couldn't be started or didn't connect.
+        HelperLink HelperOf(int session, int within, Stopwatch clock, out string trouble)
+        {
+            HelperLink link;
+            DateTime at;
+            bool start;
+            trouble = null;
             lock (gate)
             {
-                var sessions = new List<int>(helpers.Keys);
-                var active = new List<int>();
-                foreach (SessionNative.Entry entry in SessionNative.List())
-                {
-                    if (entry.State == "active") active.Add(entry.Id);
-                }
-                int chosen = Protocol.Choose(which, sessions, active, SessionNative.ConsoleSession());
-                HelperLink link;
-                return chosen >= 0 && helpers.TryGetValue(chosen, out link) ? link : null;
+                if (helpers.TryGetValue(session, out link)) return link;
+                start = !(launched.TryGetValue(session, out at) && DateTime.UtcNow - at < TimeSpan.FromMilliseconds(LaunchMs));
+                if (start) launched[session] = at = DateTime.UtcNow;
             }
+            if (start)
+            {
+                string why = Launch(session);
+                if (why != null)
+                {
+                    lock (gate) launched.Remove(session);
+                    log(string.Format("no helper could be started in session {0}: {1}", session, why));
+                    trouble = "unreached " + Protocol.Encode("its helper couldn't be started: " + why);
+                    return null;
+                }
+                log(string.Format("started a helper in session {0}", session));
+            }
+            lock (gate)
+            {
+                while (!helpers.TryGetValue(session, out link))
+                {
+                    long forLaunch = LaunchMs - (long)(DateTime.UtcNow - at).TotalMilliseconds;
+                    long forRequest = within - clock.ElapsedMilliseconds;
+                    if (forRequest <= 0)
+                    {
+                        trouble = "late";
+                        return null;
+                    }
+                    if (forLaunch <= 0)
+                    {
+                        trouble = "unreached " + Protocol.Encode("its helper didn't connect");
+                        return null;
+                    }
+                    Monitor.Wait(gate, (int)Math.Min(forLaunch, forRequest));
+                }
+                return link;
+            }
+        }
+
+        // Starts the helper Windows starts at sign-in, which the Run value names, in the session.
+        string Launch(int session)
+        {
+            string command;
+            using (RegistryKey run = Registry.LocalMachine.OpenSubKey(RunKey))
+            {
+                command = run == null ? null : run.GetValue(RunValue) as string;
+            }
+            if (command == null || command.Length < 3 || command[0] != '"' || command[command.Length - 1] != '"') return "no helper at sign-in";
+            string helper = command.Substring(1, command.Length - 2);
+            string folder = Path.GetDirectoryName(helper) ?? "";
+            if (!string.Equals(folder.TrimEnd('\\'), program.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) || !File.Exists(helper))
+            {
+                return "the helper at sign-in isn't Guesthouse's";
+            }
+            return SessionNative.Launch(session, helper);
         }
 
         // One line a session that has someone in it: its number, state, account, whether it is at
@@ -322,545 +491,69 @@ namespace Guesthouse
         }
     }
 
-    // One of the agent's requests: what it asks, of which session, the command for the helper, and how
-    // long the helper may take.
-    public sealed class Request
+    // When the console's work is due, and in which session: each time a session comes to Windows'
+    // console, once, in that session, as soon as its helper is there to run it. A session signed in to
+    // at the console comes there with its sign-in, and its helper's first hello is the turn; one that
+    // comes later, by a switch of user or moved there, has its turn when Windows says so. A session
+    // that isn't at the console never has it, so nothing it is asked waits for it. A session's time at
+    // the console ends when Windows says it left: until then, neither a hello nor Windows' word of the
+    // same arrival, whichever comes second, gives it another turn.
+    public sealed class ConsoleTurns
     {
-        public string Verb;
-        public string Target;
-        public string Command;
-        public int Wait;
-    }
+        // The session that came to the console before its helper was there, or -1.
+        int waiting = -1;
+        // The session and logon the work was last due in during their time at the console.
+        int doneSession = -1;
+        long doneLogon;
+        // How many turns were given, so a turn lost with its helper is known as the last one.
+        public int Given { get; private set; }
 
-    // What travels on both pipes: a line of words, with anything that may have spaces or any bytes in
-    // it in Base64.
-    public static class Protocol
-    {
-        // How long a helper has to start something.
-        const int StartMs = 25000;
-
-        // The agent's request, or null for one this doesn't take:
-        //   sessions | quit
-        //   run TARGET MS ARGUMENTS INPUT    a script in a session, for up to MS
-        //   start TARGET NAME ARGUMENTS INPUT    one that goes on running, by a name
-        //   stop NAME MS    those of that name in every session, each after MS of grace
-        // and the command it makes for a helper, which gets its number when it is sent.
-        public static Request Parse(string line)
+        // A session's helper said hello: first from a helper just started, by Windows or the service,
+        // and not from one that connects again after the service started again, which was there when
+        // its session came to the console. True when the work is due now.
+        public bool Hello(int session, long logon, bool first, int console)
         {
-            string[] words = (line ?? "").Split(' ');
-            var request = new Request();
-            request.Verb = words[0];
-            int wait;
-            if ((request.Verb == "sessions" || request.Verb == "quit") && words.Length == 1) return request;
-            if (request.Verb == "stop" && words.Length == 3 && IsName(words[1]) && int.TryParse(words[2], out wait) && wait >= 0)
-            {
-                request.Command = "stop " + words[1] + " " + wait;
-                request.Wait = wait;
-                return request;
-            }
-            if (words.Length != 5 || !IsWord(words[3]) || !IsWord(words[4])) return null;
-            request.Target = words[1];
-            if (request.Verb == "start" && IsName(words[2]))
-            {
-                request.Command = "start " + words[2] + " " + words[3] + " " + words[4];
-                request.Wait = StartMs;
-                return request;
-            }
-            if (request.Verb == "run" && int.TryParse(words[2], out wait) && wait >= 0)
-            {
-                request.Command = "run " + wait + " " + words[3] + " " + words[4];
-                request.Wait = wait;
-                return request;
-            }
-            return null;
+            if (session != console || (session == doneSession && logon == doneLogon)) return false;
+            bool due = first || waiting == session;
+            waiting = -1;
+            doneSession = session;
+            doneLogon = logon;
+            if (due) Given++;
+            return due;
         }
 
-        static bool IsName(string word)
+        // Windows says the session came to the console. True when the work is due now, in the helper
+        // the session has; without one it waits for that helper's hello.
+        public bool Connected(int session, bool helper, long logon)
         {
-            if (word.Length == 0 || word.Length > 64) return false;
-            foreach (char letter in word)
-            {
-                if (!char.IsLetterOrDigit(letter) && letter != '-') return false;
-            }
-            return true;
+            if (helper && session == doneSession && logon == doneLogon) return false;
+            waiting = helper ? -1 : session;
+            doneSession = helper ? session : -1;
+            doneLogon = logon;
+            if (helper) Given++;
+            return helper;
         }
 
-        // Base64, or a dash for nothing.
-        static bool IsWord(string word)
+        // Windows says the session left the console: its next arrival is a turn again.
+        public void Disconnected(int session)
         {
-            return word == "-" || (word.Length > 0 && Decode(word) != null);
+            if (doneSession == session) doneSession = -1;
+            if (waiting == session) waiting = -1;
         }
 
-        public static string Encode(string text)
+        // The helper of the last turn given went before the work ran: the turn waits for the session's
+        // next helper. Of an earlier turn, nothing.
+        public void Missed(int turn)
         {
-            return Convert.ToBase64String(Encoding.UTF8.GetBytes(text ?? ""));
+            if (turn != Given || doneSession < 0) return;
+            waiting = doneSession;
+            doneSession = -1;
         }
 
-        public static string Decode(string text)
+        public void Clear()
         {
-            try
-            {
-                return Encoding.UTF8.GetString(Convert.FromBase64String(text ?? ""));
-            }
-            catch (FormatException)
-            {
-                return null;
-            }
-        }
-
-        public static string Word(string line, int index)
-        {
-            if (line == null) return "";
-            string[] words = line.Split(' ');
-            return index < words.Length ? words[index] : "";
-        }
-
-        // PowerShell's arguments to run a file with, in Base64.
-        public static string FileArguments(string file)
-        {
-            return Encode("-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + file + "\"");
-        }
-
-        // The session asked for, from those with a helper: a number names itself, if it has one;
-        // "console" names the console's, or else the lowest that someone is using, as by Remote
-        // Desktop, or else the lowest. -1 when there is none.
-        public static int Choose(string which, List<int> withHelper, List<int> active, int console)
-        {
-            int named;
-            if (int.TryParse(which, out named)) return withHelper.Contains(named) ? named : -1;
-            if (which != "console" || withHelper.Count == 0) return -1;
-            if (withHelper.Contains(console)) return console;
-            int lowest = int.MaxValue, lowestActive = int.MaxValue;
-            foreach (int session in withHelper)
-            {
-                lowest = Math.Min(lowest, session);
-                if (active.Contains(session)) lowestActive = Math.Min(lowestActive, session);
-            }
-            return lowestActive != int.MaxValue ? lowestActive : lowest;
-        }
-    }
-
-    public sealed class Reply
-    {
-        public int Code;
-        public string Output;
-    }
-
-    // A connected helper: commands go out with a number, and each answer comes back with its own.
-    sealed class HelperLink
-    {
-        public readonly int Session;
-        public readonly string Sid;
-        readonly NamedPipeServerStream pipe;
-        readonly LineReader reader;
-        readonly object writing = new object();
-        readonly Dictionary<int, Waiting> waiting = new Dictionary<int, Waiting>();
-        int next;
-        volatile bool closed;
-
-        sealed class Waiting
-        {
-            public readonly ManualResetEvent Done = new ManualResetEvent(false);
-            public Reply Reply;
-        }
-
-        public HelperLink(int session, string sid, NamedPipeServerStream pipe, LineReader reader)
-        {
-            Session = session;
-            Sid = sid;
-            this.pipe = pipe;
-            this.reader = reader;
-        }
-
-        // Sends a command, VERB REST as VERB ID REST, and waits for its answer: null when none comes in
-        // time or the helper goes.
-        public Reply Ask(string command, int waitMs)
-        {
-            var wait = new Waiting();
-            int id;
-            lock (waiting)
-            {
-                if (closed) return null;
-                id = ++next;
-                waiting[id] = wait;
-            }
-            try
-            {
-                int space = command.IndexOf(' ');
-                string line = space < 0 ? command + " " + id : command.Substring(0, space) + " " + id + command.Substring(space);
-                byte[] bytes = Encoding.UTF8.GetBytes(line + "\n");
-                lock (writing)
-                {
-                    pipe.Write(bytes, 0, bytes.Length);
-                    pipe.Flush();
-                }
-                wait.Done.WaitOne(waitMs);
-                return wait.Reply;
-            }
-            catch (Exception)
-            {
-                return null;
-            }
-            finally
-            {
-                lock (waiting) waiting.Remove(id);
-            }
-        }
-
-        // Reads answers until the helper goes: "done ID CODE OUTPUT".
-        public void Pump()
-        {
-            while (true)
-            {
-                string line;
-                try
-                {
-                    line = reader.ReadLine(Timeout.Infinite);
-                }
-                catch (Exception)
-                {
-                    line = null;
-                }
-                if (line == null) break;
-                string[] words = line.Split(' ');
-                int id, code;
-                if (words.Length != 4 || words[0] != "done" || !int.TryParse(words[1], out id) || !int.TryParse(words[2], out code)) continue;
-                string output = Protocol.Decode(words[3]);
-                lock (waiting)
-                {
-                    Waiting wait;
-                    if (!waiting.TryGetValue(id, out wait)) continue;
-                    wait.Reply = new Reply { Code = code, Output = output ?? "" };
-                    wait.Done.Set();
-                }
-            }
-            Close();
-        }
-
-        public void Close()
-        {
-            lock (waiting)
-            {
-                if (closed) return;
-                closed = true;
-                foreach (Waiting wait in waiting.Values) wait.Done.Set();
-            }
-            try
-            {
-                pipe.Dispose();
-            }
-            catch (Exception)
-            {
-            }
-        }
-    }
-
-    // Lines from a pipe, each up to a limit, with a wait for the first one.
-    public sealed class LineReader
-    {
-        readonly Stream stream;
-        readonly int most;
-        readonly byte[] buffer = new byte[64 * 1024];
-        int have;
-        int at;
-
-        public LineReader(Stream stream, int most)
-        {
-            this.stream = stream;
-            this.most = most;
-        }
-
-        // The next line, or null once the other end has gone, the line is too long, or nothing
-        // came within the wait.
-        public string ReadLine(int waitMs)
-        {
-            var line = new MemoryStream();
-            while (true)
-            {
-                if (at == have)
-                {
-                    at = 0;
-                    have = ReadSome(waitMs);
-                    if (have <= 0) return null;
-                }
-                int end = Array.IndexOf(buffer, (byte)'\n', at, have - at);
-                int upTo = end < 0 ? have : end;
-                line.Write(buffer, at, upTo - at);
-                if (line.Length > most) return null;
-                at = end < 0 ? have : end + 1;
-                if (end >= 0) return Encoding.UTF8.GetString(line.ToArray()).TrimEnd('\r');
-            }
-        }
-
-        int ReadSome(int waitMs)
-        {
-            if (waitMs == Timeout.Infinite) return stream.Read(buffer, 0, buffer.Length);
-            var read = stream.BeginRead(buffer, 0, buffer.Length, null, null);
-            if (!read.AsyncWaitHandle.WaitOne(waitMs))
-            {
-                stream.Dispose();
-                return -1;
-            }
-            return stream.EndRead(read);
-        }
-    }
-
-    public static class Logs
-    {
-        const int MostBytes = 256 * 1024;
-        static readonly object gate = new object();
-
-        // Adds a line, after cutting the file to its newer half once it has grown past the most.
-        public static void Append(string file, string line)
-        {
-            lock (gate)
-            {
-                try
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(file));
-                    var info = new FileInfo(file);
-                    if (info.Exists && info.Length > MostBytes)
-                    {
-                        string text = File.ReadAllText(file);
-                        File.WriteAllText(file, text.Substring(text.Length / 2));
-                    }
-                    File.AppendAllText(file, line + "\r\n", Encoding.UTF8);
-                }
-                catch (Exception)
-                {
-                }
-            }
-        }
-    }
-
-    static class PipeNative
-    {
-        const uint AccessDuplex = 0x3;
-        const uint FirstInstance = 0x80000;
-        const uint Overlapped = 0x40000000;
-        const uint RejectRemote = 0x8;
-        const uint Unlimited = 255;
-        const int Buffer = 64 * 1024;
-        const uint TokenQuery = 0x8;
-        const int TokenUser = 1;
-
-        [StructLayout(LayoutKind.Sequential)]
-        struct SecurityAttributes
-        {
-            public int Length;
-            public IntPtr Descriptor;
-            public bool Inherit;
-        }
-
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        static extern SafePipeHandle CreateNamedPipeW(string name, uint openMode, uint pipeMode, uint instances, int outBuffer, int inBuffer, uint timeout, ref SecurityAttributes security);
-
-        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, int revision, out IntPtr descriptor, IntPtr size);
-
-        [DllImport("kernel32.dll")]
-        static extern IntPtr LocalFree(IntPtr memory);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        public static extern bool GetNamedPipeClientSessionId(SafePipeHandle pipe, out uint session);
-
-        [DllImport("advapi32.dll", SetLastError = true)]
-        static extern bool ImpersonateNamedPipeClient(SafePipeHandle pipe);
-
-        [DllImport("advapi32.dll")]
-        static extern bool RevertToSelf();
-
-        [DllImport("advapi32.dll", SetLastError = true)]
-        static extern bool OpenThreadToken(IntPtr thread, uint access, bool asSelf, out IntPtr token);
-
-        [DllImport("kernel32.dll")]
-        static extern IntPtr GetCurrentThread();
-
-        [DllImport("kernel32.dll")]
-        public static extern bool CloseHandle(IntPtr handle);
-
-        [DllImport("advapi32.dll", SetLastError = true)]
-        static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr information, int size, out int needed);
-
-        // An instance of the pipe with these rules; the first with FILE_FLAG_FIRST_PIPE_INSTANCE,
-        // which fails if any program has the name already.
-        public static NamedPipeServerStream Make(string name, string sddl, bool first)
-        {
-            IntPtr descriptor;
-            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out descriptor, IntPtr.Zero))
-            {
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-            }
-            try
-            {
-                var security = new SecurityAttributes();
-                security.Length = Marshal.SizeOf(typeof(SecurityAttributes));
-                security.Descriptor = descriptor;
-                uint mode = AccessDuplex | Overlapped | (first ? FirstInstance : 0);
-                SafePipeHandle handle = CreateNamedPipeW(@"\\.\pipe\" + name, mode, RejectRemote, Unlimited, Buffer, Buffer, 0, ref security);
-                if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
-                return new NamedPipeServerStream(PipeDirection.InOut, true, false, handle);
-            }
-            finally
-            {
-                LocalFree(descriptor);
-            }
-        }
-
-        // The account of the process at the other end, through its token, which a pipe has after
-        // the server has read from it.
-        public static string ClientSid(SafePipeHandle pipe)
-        {
-            if (!ImpersonateNamedPipeClient(pipe)) return null;
-            IntPtr token;
-            bool opened;
-            try
-            {
-                opened = OpenThreadToken(GetCurrentThread(), TokenQuery, true, out token);
-            }
-            finally
-            {
-                RevertToSelf();
-            }
-            if (!opened) return null;
-            try
-            {
-                return TokenSid(token);
-            }
-            finally
-            {
-                CloseHandle(token);
-            }
-        }
-
-        public static string TokenSid(IntPtr token)
-        {
-            int size;
-            GetTokenInformation(token, TokenUser, IntPtr.Zero, 0, out size);
-            if (size <= 0) return null;
-            IntPtr information = Marshal.AllocHGlobal(size);
-            try
-            {
-                if (!GetTokenInformation(token, TokenUser, information, size, out size)) return null;
-                return new SecurityIdentifier(Marshal.ReadIntPtr(information)).Value;
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(information);
-            }
-        }
-    }
-
-    static class SessionNative
-    {
-        const int UserName = 5;
-        const int DomainName = 7;
-        static readonly string[] States = { "active", "connected", "connect-query", "shadow", "disconnected", "idle", "listen", "reset", "down", "init" };
-
-        public struct Entry
-        {
-            public int Id;
-            public string State;
-            public string User;
-        }
-
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        struct SessionInfo
-        {
-            public int SessionId;
-            public string StationName;
-            public int State;
-        }
-
-        [DllImport("wtsapi32.dll", SetLastError = true)]
-        static extern bool WTSQueryUserToken(int session, out IntPtr token);
-
-        [DllImport("kernel32.dll")]
-        static extern int WTSGetActiveConsoleSessionId();
-
-        [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        static extern bool WTSEnumerateSessionsW(IntPtr server, int reserved, int version, out IntPtr sessions, out int count);
-
-        [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        static extern bool WTSQuerySessionInformationW(IntPtr server, int session, int kind, out IntPtr buffer, out int size);
-
-        [DllImport("wtsapi32.dll")]
-        static extern void WTSFreeMemory(IntPtr memory);
-
-        public static int ConsoleSession()
-        {
-            return WTSGetActiveConsoleSessionId();
-        }
-
-        // The account signed in to a session, by Windows' own token for it; null when nobody is.
-        public static string SessionUserSid(int session)
-        {
-            if (session < 0) return null;
-            IntPtr token;
-            if (!WTSQueryUserToken(session, out token)) return null;
-            try
-            {
-                return PipeNative.TokenSid(token);
-            }
-            finally
-            {
-                PipeNative.CloseHandle(token);
-            }
-        }
-
-        public static string AccountName(string sid)
-        {
-            try
-            {
-                return new SecurityIdentifier(sid).Translate(typeof(NTAccount)).Value;
-            }
-            catch (Exception)
-            {
-                return sid;
-            }
-        }
-
-        public static List<Entry> List()
-        {
-            var found = new List<Entry>();
-            IntPtr sessions;
-            int count;
-            if (!WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out sessions, out count)) return found;
-            try
-            {
-                int size = Marshal.SizeOf(typeof(SessionInfo));
-                for (int i = 0; i < count; i++)
-                {
-                    var info = (SessionInfo)Marshal.PtrToStructure(new IntPtr(sessions.ToInt64() + i * size), typeof(SessionInfo));
-                    string user = Query(info.SessionId, UserName);
-                    string domain = Query(info.SessionId, DomainName);
-                    var entry = new Entry();
-                    entry.Id = info.SessionId;
-                    entry.State = info.State >= 0 && info.State < States.Length ? States[info.State] : info.State.ToString();
-                    entry.User = string.IsNullOrEmpty(user) ? "" : (string.IsNullOrEmpty(domain) ? user : domain + "\\" + user);
-                    found.Add(entry);
-                }
-            }
-            finally
-            {
-                WTSFreeMemory(sessions);
-            }
-            return found;
-        }
-
-        static string Query(int session, int kind)
-        {
-            IntPtr buffer;
-            int size;
-            if (!WTSQuerySessionInformationW(IntPtr.Zero, session, kind, out buffer, out size)) return "";
-            try
-            {
-                return Marshal.PtrToStringUni(buffer);
-            }
-            finally
-            {
-                WTSFreeMemory(buffer);
-            }
+            waiting = -1;
+            doneSession = -1;
         }
     }
 }

@@ -2,10 +2,12 @@
 # Add-Type, which runs the .NET Framework's own C# 5 compiler. Each piece compiles in a PowerShell of its
 # own, as in the guest, where no two of them share one. Nothing is run.
 #   app-windows-*.cs    the parts of the app windows helper's source, which the host joins into one file
-#                       for the guest. With csc as a library at warning level 4, warnings as errors, and
-#                       then joined, with app-windows.ps1's own Add-Type line. csc's messages carry each
-#                       part's lines; Add-Type's carry the joined text's.
-#   Add-Type's sources  in the other scripts, found in each script's syntax tree.
+#                       for the guest, with helper-proof.cs, which app-windows.ps1 puts after it. With
+#                       csc as a library at warning level 4, warnings as errors, and then joined, with
+#                       app-windows.ps1's own Add-Type line. csc's messages carry each file's lines;
+#                       Add-Type's carry the joined text's.
+#   Add-Type's sources  in the other scripts, found in each script's syntax tree, with what a script
+#                       puts after its own ($appended).
 #   api-check.ps1       by its own -SelfCheck, which compiles every probe and checks the struct sizes.
 # CI runs it on Windows. With -ListOnly it says what it would compile and compiles nothing, which works
 # under pwsh on any system.
@@ -25,12 +27,15 @@ $script:problems = 0
 $appWindowsParts = @([regex]::Matches((Get-Content -Raw -LiteralPath (Join-Path $repo 'linux\app-core\src\app_windows\source.rs')), '"(app-windows-[a-z]+\.cs)"') | ForEach-Object { $_.Groups[1].Value })
 $appWindowsJoined = 'app-windows-*.cs'
 $readFromFile = @{ 'app-windows.ps1' = $appWindowsParts }
+# Scripts that put another file's C# after their own before Add-Type: the viewer's helpers, with how
+# each end of a connection shows the other it has the key.
+$appended = @{ 'app-windows.ps1' = @('helper-proof.cs'); 'files.ps1' = @('helper-proof.cs') }
 # Scripts that compile programs from sources the host sends them, which their Add-Type names only by
-# variables: guest-tools.ps1 makes the agent's service, of two sources, and the helper in each session.
+# variables: guest-tools.ps1 makes the agent's service, of five sources, and the helper in each session.
 $programs = @{
     'guest-tools.ps1' = @(
-        @{ Files = @('agent-service.cs', 'session-broker.cs'); References = @('System.ServiceProcess', 'System.Core') },
-        @{ Files = @('session-helper.cs'); References = @('System.Core') }
+        @{ Files = @('agent-service.cs', 'session-broker.cs', 'session-pipes.cs', 'session-windows.cs', 'serial-controller.cs'); References = @('System.ServiceProcess', 'System.Core') },
+        @{ Files = @('session-helper.cs', 'serial-controller.cs'); References = @('System.Core') }
     )
 }
 $selfChecked = @('api-check.ps1')
@@ -128,12 +133,17 @@ function Get-GuestSources {
                         }, $true)
                     if ($assigned) { $argument = $assigned.Right.Expression }
                 }
+                # SOURCE + more, when the script puts more after it: the source is the first.
+                while ($argument -is [Management.Automation.Language.BinaryExpressionAst]) { $argument = $argument.Left }
                 if ($argument -is [Management.Automation.Language.StringConstantExpressionAst]) {
                     $source = $argument.Value
                     # A here-string's text starts on the line after its @'.
                     $offset = $argument.Extent.StartLineNumber
                     if ($argument.StringConstantType -eq 'SingleQuoted' -or $argument.StringConstantType -eq 'DoubleQuoted') { $offset-- }
                 }
+            }
+            if ($null -ne $source -and $appended.ContainsKey($file.Name)) {
+                foreach ($more in $appended[$file.Name]) { $source += "`n" + [IO.File]::ReadAllText((Join-Path $guest $more), [Text.Encoding]::UTF8) }
             }
             if ($null -eq $source -or $null -eq $references) {
                 Say-Problem $script $line 'Add-Type compiles something this check cannot find in the script. Teach tests/windows/compile-guest.ps1 where it is.'
@@ -174,13 +184,14 @@ if (-not $appWindowsParts) {
     $arguments = @('/nologo', '/target:library', '/warn:4', '/warnaserror+', "/out:$(Join-Path $work 'app-windows.dll')")
     $arguments += $appWindows.References | ForEach-Object { "/reference:$_" -replace '(?<!\.dll)$', '.dll' }
     $arguments += $appWindowsParts | ForEach-Object { Join-Path $guest $_ }
+    $arguments += $appended['app-windows.ps1'] | ForEach-Object { Join-Path $guest $_ }
     "$csc $($arguments -join ' ')"
     $said = Invoke-Native $csc $arguments
     $code = $LASTEXITCODE
     $said
     Stop-Group
     foreach ($message in $said) {
-        if ($message -match '(app-windows-[a-z]+\.cs)\((\d+),\d+\): (error|warning) (.*)$') { Say-Problem "guest/windows/$($Matches[1])" ([int]$Matches[2]) "$($Matches[3]) $($Matches[4])" }
+        if ($message -match '([\w-]+\.cs)\((\d+),\d+\): (error|warning) (.*)$') { Say-Problem "guest/windows/$($Matches[1])" ([int]$Matches[2]) "$($Matches[3]) $($Matches[4])" }
     }
     if ($code -ne 0 -and -not ($said -match '\(\d+,\d+\): (error|warning)')) { Say-Problem "guest/windows/$appWindowsJoined" 0 "csc stopped with exit code $code" }
     if ($code -eq 0) { "ok   csc guest/windows/$appWindowsJoined" }

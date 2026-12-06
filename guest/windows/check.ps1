@@ -14,7 +14,8 @@ if (-not ($names -match 'RDPUDD Chained DD|Guesthouse Display')) { $missing += '
 if ((Get-Service -Name 'GuesthouseAgent' -ea 0).StartType -ne 'Automatic' -and -not (Get-ScheduledTask gpupv-agent -ea 0)) {
     $missing += "the agent's service"
 }
-# The helper Windows starts in each session at sign-in, which also sets the basic display's mode.
+# The helper Windows starts in each session at sign-in, which also sets the basic display's mode at
+# the console.
 $helper = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' -Name GuesthouseSession -ea 0).GuesthouseSession
 if ($helper -notmatch '^"([^"]+)"$' -or -not (Test-Path -LiteralPath $Matches[1])) { $missing += 'the session helper' }
 # The group is found by its number, as its name is in Windows' own language: Administratoren,
@@ -27,7 +28,7 @@ try {
 } catch {
     $missing += "$user as an administrator ($($_.Exception.Message))"
 }
-foreach ($path in 'C:\ProgramData\Guesthouse\cap', 'C:\Program Files\Guesthouse\setmode.ps1', 'C:\Program Files\Guesthouse\sign-in.ps1') {
+foreach ($path in 'C:\ProgramData\Guesthouse\cap', 'C:\Program Files\Guesthouse\setmode.ps1', 'C:\Program Files\Guesthouse\console.ps1') {
     if (-not (Test-Path $path)) { $missing += $path }
 }
 if ($missing) { $missing -join ', ' } else { 'all there' }

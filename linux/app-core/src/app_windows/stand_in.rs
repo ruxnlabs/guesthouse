@@ -1,5 +1,5 @@
 //! A pretend helper for tests: a TCP server on loopback that speaks the guest's side of the contract
-//! from what a test tells it. It checks the token the way the real one does, says hello and the layout,
+//! from what a test tells it. It checks the key the way the real one does, says hello and the layout,
 //! answers requests, and can be made to do what a real one does when things go wrong: close without a
 //! word, say nothing, speak another version, drop the connection, or be replaced by a second client.
 
@@ -195,20 +195,15 @@ impl Drop for FakeHelper {
 /// The longest line a connection is read for.
 const MOST_LINE: usize = 1 << 16;
 
-fn serve(stream: TcpStream, token: &str, inner: &Mutex<Inner>, responder: &Mutex<Responder>) {
-    let Ok(reading) = stream.try_clone() else { return };
-    let mut reader = BufReader::new(reading);
-    let read = read_capped_line(&mut reader, MOST_LINE);
-    let first = read.as_ref().ok().cloned().flatten().unwrap_or_default();
-    let (given, side) = match first.trim_end().split_once(' ') {
-        Some((given, word)) if word == SIDE_WORD => (given, true),
-        _ => (first.trim_end(), false),
-    };
-    if read.is_err() || given != token {
+fn serve(mut stream: TcpStream, token: &str, inner: &Mutex<Inner>, responder: &Mutex<Responder>) {
+    let Some(more) = crate::helper_key::stand_in::answer(&mut stream, token) else {
         inner.lock().unwrap().tokens_refused += 1;
         let _ = stream.shutdown(Shutdown::Both);
         return;
-    }
+    };
+    let side = more == [SIDE_WORD];
+    let Ok(reading) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(reading);
     let mut writer = stream.try_clone().unwrap();
     let welcome = {
         let mut inner = inner.lock().unwrap();

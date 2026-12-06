@@ -16,7 +16,8 @@ New-NetFirewallRule -DisplayName 'gpupv-agent' -Direction Inbound -Protocol TCP 
 # service could not be made runs the agent from a task at each boot, as before, and a start hands it
 # over to the service once it can.
 $files = @{}
-foreach ($name in 'agent.ps1', 'agent-service.cs', 'session-broker.cs', 'session-helper.cs', 'session.ps1', 'sign-in.ps1', 'handover.ps1', 'uninstall.ps1') {
+foreach ($name in 'agent.ps1', 'agent-service.cs', 'session-broker.cs', 'session-pipes.cs', 'session-windows.cs', 'serial-controller.cs',
+    'session-helper.cs', 'session.ps1', 'helper-link.ps1', 'helper-proof.cs', 'console.ps1', 'handover.ps1', 'uninstall.ps1') {
     $files[$name] = [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot $name))
 }
 $tools = & (Join-Path $PSScriptRoot 'guest-tools.ps1')

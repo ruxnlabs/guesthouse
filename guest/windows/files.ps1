@@ -1,10 +1,10 @@
 # Runs in the user's session while a viewer is open, as only a program there can start a drag or see
 # one. It takes files dropped on the viewer and starts a real Windows drag of them under the pointer,
 # and it hands over the files of a drag that leaves the screen. It only answers the host, on QEMU's
-# private network, and only requests that start with the key its start wrote it first, which is new
-# at each start.
+# private network, once the host has shown it has the key its start wrote it first, which is new at
+# each start (helper-link.ps1), with the C# both ends of that share, helper-proof.cs, beside this.
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
+$source = @'
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -320,18 +320,18 @@ public class Helper {
         return GetGUIThreadInfo(0, ref front) && (front.Flags & MovingOrSizing) != 0;
     }
 
-    readonly string token;
+    readonly string key;
     readonly Pad pad = new Pad();
     readonly Catcher catcher = new Catcher();
     volatile Offer offer;
 
-    Helper(string token) { this.token = token; }
+    Helper(string key) { this.key = key; }
 
-    public static void Run(string token) {
+    public static void Run(string key) {
         // Windows then gives the pointer's place in the screen's own pixels, whatever its scale.
         SetProcessDPIAware();
         Dropped.RemoveOld();
-        Helper helper = new Helper(token);
+        Helper helper = new Helper(key);
         // A window can only be asked to do something from another thread once Windows knows it.
         IntPtr made = helper.pad.Handle;
         made = helper.catcher.Handle;
@@ -356,8 +356,8 @@ public class Helper {
             if (((IPEndPoint)client.Client.RemoteEndPoint).Address.ToString() != HostAddress) return;
             NetworkStream stream = client.GetStream();
             stream.ReadTimeout = ReadMilliseconds;
+            if (HelperProof.Answer(stream, key, delegate { return Wire.ReadLine(stream); }) == null) return;
             string[] words = Wire.ReadLine(stream).Split(' ');
-            if (words.Length < 2 || words[0] != token) return;
             string answer;
             try { answer = Answer(words, stream); } catch (Exception problem) { answer = "failed " + problem.Message; }
             if (answer != null) Wire.Write(stream, answer + "\n");
@@ -376,17 +376,17 @@ public class Helper {
 
     // Null once the answer has gone out already.
     string Answer(string[] words, Stream stream) {
-        switch (words[1]) {
+        switch (words[0]) {
             case "hello": return Version;
-            case "put": return Put(words[2], Wire.Unpack(words[3]), long.Parse(words[4]), stream);
+            case "put": return Put(words[1], Wire.Unpack(words[2]), long.Parse(words[3]), stream);
             case "folder":
-                Directory.CreateDirectory(Dropped.Inside(words[2], Wire.Unpack(words[3])));
+                Directory.CreateDirectory(Dropped.Inside(words[1], Wire.Unpack(words[2])));
                 return "ok";
-            case "drag": return StartDrag(Dropped.Folder(words[2]));
-            case "wait": return Wait(words[2], int.Parse(words[3]));
+            case "drag": return StartDrag(Dropped.Folder(words[1]));
+            case "wait": return Wait(words[1], int.Parse(words[2]));
             case "keep":
                 TakeBackPad();
-                Dropped.MoveToDesktop(Dropped.Folder(words[2]));
+                Dropped.MoveToDesktop(Dropped.Folder(words[1]));
                 return Drag.OnDesktop;
             case "cancel":
                 // A drag that has started ends when the pointer next moves, and removes its files.
@@ -395,10 +395,10 @@ public class Helper {
                     return "ok";
                 }
                 TakeBackPad();
-                Dropped.Remove(Dropped.Folder(words[2]));
+                Dropped.Remove(Dropped.Folder(words[1]));
                 return "ok";
-            case "catch": return Catch(int.Parse(words[2]));
-            case "get": return Get(Wire.Unpack(words[2]), stream);
+            case "catch": return Catch(int.Parse(words[1]));
+            case "get": return Get(Wire.Unpack(words[1]), stream);
             default: return "unknown";
         }
     }
@@ -496,7 +496,8 @@ public class Helper {
 }
 
 }
-'@
+'@ + "`n" + [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'helper-proof.cs'), [Text.Encoding]::UTF8)
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition $source
 $key = "$([Console]::In.ReadLine())".Trim()
 if ($key.Length -lt 32) { exit 1 }
 [Guesthouse.Helper]::Run($key)

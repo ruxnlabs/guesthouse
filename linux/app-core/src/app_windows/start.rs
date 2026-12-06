@@ -8,7 +8,7 @@ use super::link::{HelperStarter, LinkConfig, Status};
 use super::source::read_source;
 use super::switch::{is_on, off_text};
 use super::viewer_lock;
-use crate::agent::{helper_start_with, read_token, stop_helper};
+use crate::agent::{HelperStart, read_token, start_helper, stop_helper};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::guest_end::GuestEnd;
@@ -32,8 +32,6 @@ const START_SCRIPT_FILE: &str = "app-windows-start.ps1";
 /// The helper compiles its calls to Windows before it listens, and the first start also opens the
 /// port in the firewall.
 const START_SECONDS: u64 = 30;
-const STARTED_WORD: &str = "started";
-const NOBODY_WORD: &str = "nobody is logged in";
 /// How often a command that waits looks at the link.
 /// What the link says of a line it could not use, which a log shows and a command quotes.
 const LEFT_OUT: &str = "was left out";
@@ -108,15 +106,20 @@ impl AgentStarter {
         }
         let source = read_source(&files).ok();
         let more: Vec<(&str, &[u8])> = source.iter().map(|text| (SOURCE_VARIABLE, text.as_bytes())).collect();
-        let script = helper_start_with(context, self.slot, HELPER, &more).map_err(|failure| failure.0)?;
-        let said = context.ask_guest(machine, &script, START_SECONDS, self.slot);
-        if said.contains(STARTED_WORD) {
-            return Ok(());
-        }
-        self.may_pass.store(said.contains(NOBODY_WORD) || said.trim().is_empty(), Ordering::Relaxed);
-        Err(if said.contains(NOBODY_WORD) {
-            format!("Nobody is logged in to {name}, so there is no session for the app windows helper.")
-        } else if said.trim().is_empty() {
+        let started = start_helper(context, machine, self.slot, HELPER, &more, START_SECONDS)
+            .map_err(|failure| failure.0)?;
+        let said = match started {
+            HelperStart::Started => return Ok(()),
+            HelperStart::Nobody => {
+                self.may_pass.store(true, Ordering::Relaxed);
+                return Err(format!(
+                    "Nobody is logged in to {name}, so there is no session for the app windows helper."
+                ));
+            }
+            HelperStart::Failed(said) => said,
+        };
+        self.may_pass.store(said.trim().is_empty(), Ordering::Relaxed);
+        Err(if said.trim().is_empty() {
             let _ = write_log(context, "app windows: guest agent did not answer when starting helper");
             format!("{name}'s agent did not answer, so the app windows helper could not be started.")
         } else {

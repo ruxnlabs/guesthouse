@@ -19,7 +19,7 @@ fn run_with(shell: &str, functions: &[&str], command: &str) -> Said {
 }
 
 #[cfg(windows)]
-const FOLDER_FUNCTIONS: [&str; 9] = [
+const FOLDER_FUNCTIONS: [&str; 10] = [
     "Get-Sid",
     "Get-Rule",
     "Test-Link",
@@ -28,6 +28,7 @@ const FOLDER_FUNCTIONS: [&str; 9] = [
     "Test-Inherits",
     "Repair-Inside",
     "Set-TokenRules",
+    "Set-KeysRules",
     "Set-GuestFolder",
 ];
 
@@ -139,14 +140,15 @@ fn the_token_keeps_its_rules_when_it_changes() {
 
 /// The folder's repair puts every file under the folder's rules but the token, whose own rules come
 /// after it, so the token never has the folder's for a moment, and the copy of it a move cut short
-/// left. Windows' rules are stood in.
+/// left, and the keys' folder, which keeps its own. Windows' rules are stood in.
 #[test]
 fn the_repair_leaves_the_token_to_its_own_rules() {
     let Some(shell) = shell() else { return };
     let scratch = Scratch::new();
     let root = scratch.path("folder");
     std::fs::create_dir_all(&root).unwrap();
-    for name in ["token.txt", "token.txt.new", "agent.ps1"] {
+    std::fs::create_dir_all(root.join("keys")).unwrap();
+    for name in ["token.txt", "token.txt.new", "agent.ps1", "keys/clipboard.key", "keys.txt"] {
         std::fs::write(root.join(name), name).unwrap();
     }
     let said = run_with(
@@ -164,11 +166,13 @@ fn the_repair_leaves_the_token_to_its_own_rules() {
             }}
             function Set-Acl {{ param($LiteralPath, $AclObject) \"rules of $(Split-Path -Leaf $LiteralPath)\" }}
             $root = {root}
-            Repair-Inside $root 'owner' -Leave (Join-Path $root 'token.txt')",
+            Repair-Inside $root 'owner' -Leave (Join-Path $root 'token.txt') -LeaveFolder (Join-Path $root 'keys')",
             root = quote(&root)
         ),
     );
-    assert_eq!(said.lines(), ["rules of agent.ps1"], "{said}");
+    let mut lines = said.lines();
+    lines.sort_unstable();
+    assert_eq!(lines, ["rules of agent.ps1", "rules of keys.txt"], "{said}");
 }
 
 /// A guest from before had the account at the console given the token by a helper's start. Each
@@ -207,6 +211,51 @@ fn a_grant_of_the_token_from_before_goes() {
             "S-1-5-18 FullControl",
             "S-1-5-32-544 FullControl",
             "S-1-5-32-544 FullControl"
+        ],
+        "{said}"
+    );
+}
+
+/// The keys' folder is for SYSTEM and administrators alone, whatever it was given, and what is in it
+/// has only what it gives. Windows' rules are stood in.
+#[test]
+fn the_keys_folder_is_for_system_and_administrators_alone() {
+    let Some(shell) = shell() else { return };
+    let scratch = Scratch::new();
+    let keys = scratch.path("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    std::fs::write(keys.join("files.key"), "key").unwrap();
+    let said = run_with(
+        shell,
+        &["Set-KeysRules"],
+        &format!(
+            "function Get-Sid([string]$Sid) {{ $Sid }}
+            function Get-Rule($Who, [string]$Rights, [string]$Inherit) {{ \"$Who $Rights $Inherit\" }}
+            function Get-Acl {{
+                $rules = [pscustomobject]@{{ Rules = [System.Collections.ArrayList]@('S-1-5-32-545 Read', 'S-1-5-18 FullControl') }}
+                $rules | Add-Member -MemberType ScriptMethod -Name SetOwner -Value {{ }}
+                $rules | Add-Member -MemberType ScriptMethod -Name SetAccessRuleProtection -Value {{ param($Protect, $Keep) \"protected $Protect, kept $Keep\" }}
+                $rules | Add-Member -MemberType ScriptMethod -Name GetAccessRules -Value {{ @($this.Rules) }}
+                $rules | Add-Member -MemberType ScriptMethod -Name RemoveAccessRuleSpecific -Value {{ param($Rule) $this.Rules.Remove($Rule) }}
+                $rules | Add-Member -MemberType ScriptMethod -Name AddAccessRule -Value {{ param($Rule) [void]$this.Rules.Add($Rule) }}
+                $rules
+            }}
+            function Set-Acl {{ param($LiteralPath, $AclObject) $AclObject.Rules }}
+            function Repair-Inside($Folder, $Owner) {{ \"repair inside $(Split-Path -Leaf $Folder)\" }}
+            Set-KeysRules {keys} 'S-1-5-32-544'
+            Set-KeysRules {missing} 'S-1-5-32-544'",
+            keys = quote(&keys),
+            missing = quote(&scratch.path("missing")),
+        ),
+    );
+    assert_eq!(
+        said.lines(),
+        [
+            "protected True, kept False",
+            "S-1-5-18 FullControl ContainerInherit, ObjectInherit",
+            "S-1-5-32-544 FullControl ContainerInherit, ObjectInherit",
+            "S-1-5-32-544 FullControl ContainerInherit, ObjectInherit",
+            "repair inside keys",
         ],
         "{said}"
     );

@@ -2,7 +2,8 @@
 # sets itself up, so a guest made before this has it from its next start. SYSTEM runs what is in
 # Guesthouse's folders, its programs in Program Files and what they keep in ProgramData, and in
 # C:\gpupv on a guest from before those, so only SYSTEM and administrators may change anything
-# there. Everyone may read them, but the token, which is for SYSTEM and administrators alone. Nothing
+# there. Everyone may read them, but the token and the keys of the viewer's helpers' starts (session.ps1),
+# which are for SYSTEM and administrators alone. Nothing
 # in the users' sessions writes there: what runs in a session says what it did to the helper that ran
 # it, and the agent's service keeps that. A guest from before this gave the account at the console
 # the token, and whoever signs in a file or two, and each repair here takes that away again.
@@ -54,8 +55,8 @@ function Test-Inherits($Rules, $Owner) {
 # With -LinksOnly it only takes links and second names away, which goes first: Windows carries the
 # folder's new rules down to what is in it, and so to a file outside through a second name. The
 # files it is told to leave keep their own rules, which were never the folder's: the token's, and
-# the copy a move writes before it renames it into place.
-function Repair-Inside([string]$Folder, $Owner, [switch]$LinksOnly, [string]$Leave) {
+# the copy a move writes before it renames it into place; and so does the folder it is told to leave.
+function Repair-Inside([string]$Folder, $Owner, [switch]$LinksOnly, [string]$Leave, [string]$LeaveFolder) {
     foreach ($item in @(Get-ChildItem -LiteralPath $Folder -Force)) {
         if (Test-Link $item) {
             Remove-Link $item
@@ -71,7 +72,8 @@ function Repair-Inside([string]$Folder, $Owner, [switch]$LinksOnly, [string]$Lea
             if ($item.PSIsContainer) { Repair-Inside $item.FullName $Owner -LinksOnly }
             continue
         }
-        if ($Leave -and $item.FullName.StartsWith($Leave, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ($Leave -and -not $item.PSIsContainer -and $item.FullName.StartsWith($Leave, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ($LeaveFolder -and $item.PSIsContainer -and $item.FullName -eq $LeaveFolder) { continue }
         try {
             $rules = Get-Acl -LiteralPath $item.FullName
             if (-not (Test-Inherits $rules $Owner)) {
@@ -111,6 +113,24 @@ function Set-TokenRules([string]$File, $Owner) {
     Set-Acl -LiteralPath $File -AclObject $rules
 }
 
+# The keys of the viewer's helpers' starts, which the agent asks them with: a folder for SYSTEM and
+# administrators alone, whose files have only what it gives them.
+function Set-KeysRules([string]$Folder, $Owner) {
+    if (-not (Test-Path -LiteralPath $Folder -PathType Container)) { return }
+    $all = 'ContainerInherit, ObjectInherit'
+    $rules = Get-Acl -LiteralPath $Folder
+    $rules.SetOwner($Owner)
+    $rules.SetAccessRuleProtection($true, $false)
+    foreach ($rule in @($rules.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
+        [void]$rules.RemoveAccessRuleSpecific($rule)
+    }
+    $rules.AddAccessRule((Get-Rule (Get-Sid 'S-1-5-18') 'FullControl' $all))
+    $rules.AddAccessRule((Get-Rule (Get-Sid 'S-1-5-32-544') 'FullControl' $all))
+    $rules.AddAccessRule((Get-Rule $Owner 'FullControl' $all))
+    Set-Acl -LiteralPath $Folder -AclObject $rules
+    Repair-Inside $Folder $Owner
+}
+
 # The guest's folder as SYSTEM keeps it.
 function Set-GuestFolder([string]$Folder, [string]$Owner = 'S-1-5-32-544') {
     $ownerSid = Get-Sid $Owner
@@ -123,8 +143,10 @@ function Set-GuestFolder([string]$Folder, [string]$Owner = 'S-1-5-32-544') {
     Repair-Inside $Folder $ownerSid -LinksOnly
     Set-FolderRules $Folder $ownerSid
     $token = Join-Path $Folder 'token.txt'
-    Repair-Inside $Folder $ownerSid -Leave $token
+    $keys = Join-Path $Folder 'keys'
+    Repair-Inside $Folder $ownerSid -Leave $token -LeaveFolder $keys
     Set-TokenRules $token $ownerSid
+    Set-KeysRules $keys $ownerSid
 }
 
 # Windows' copy of the answer file it was set up with, which has the account's password in it. It is

@@ -16,4 +16,4 @@ $address = '@SHARE_ADDRESS@'
 $key = ($address.TrimEnd('/') -split '/')[-1]
 $map = "if (-not (net use | Select-String -SimpleMatch '$key')) { net use * $address /persistent:no }"
 $result = Invoke-SessionCommand $map -Seconds 20
-if (-not $result) { 'nobody is logged in' } elseif ($result.Code -eq 0) { 'mapped' } else { 'not mapped' }
+if ($result.Nobody) { 'nobody is logged in' } elseif (-not $result.Ran) { "not mapped: $($result.Trouble)" } elseif ($result.Code -eq 0) { 'mapped' } else { 'not mapped' }

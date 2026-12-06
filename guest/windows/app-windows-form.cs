@@ -24,9 +24,9 @@ public partial class AppWindows
     }
     protected override bool ShowWithoutActivation { get { return true; } }
 
-    AppWindows(string token)
+    AppWindows(string key)
     {
-        this.token = token;
+        this.key = key;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
@@ -277,11 +277,11 @@ public partial class AppWindows
     string DesktopLine() { return "{\"t\":\"desktop\",\"kind\":\"" + desktopKind + "\"}"; }
 
     // Runs until the form closes, which the stop script asks for with the quit file.
-    public static void Run(string token)
+    public static void Run(string key)
     {
         SetProcessDpiAwarenessContext(new IntPtr(-4));      // per-monitor v2, before any window exists
         Application.EnableVisualStyles();
-        Application.Run(new AppWindows(token));
+        Application.Run(new AppWindows(key));
     }
 }
 

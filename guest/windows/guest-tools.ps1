@@ -1,11 +1,10 @@
 # Guesthouse's own part of the guest: the agent, the service that runs it, the script that hands the
 # agent over to that service, the helper Windows starts in each user's session, and the uninstaller,
 # in Program Files, where only SYSTEM and administrators can change them, with an entry in Apps &
-# features. Setup runs it from the disc, and
-# the host sends it at every start, through the agent. What comes first: $files, each file's name and
-# its bytes, and $version, the app's, which setup doesn't have; from a start also $refresh, scripts
-# that tasks at sign-in run, which are written only where the guest has a copy. Setup starts the
-# service it makes at its own end. What Guesthouse keeps, the token, logs and results, is in
+# features. Setup runs it from the disc, and the host sends it at every start, through the agent.
+# What comes first: $files, each file's name and its bytes, and $version, the app's, which setup
+# doesn't have; from a start also $refresh, scripts that the console's work runs (console.ps1), which
+# are written only where the guest has a copy. Setup starts the service it makes at its own end. What Guesthouse keeps, the token, logs and results, is in
 # ProgramData.
 #
 # A guest made before this runs the agent from the gpupv-agent task. The agent can't hand itself
@@ -17,17 +16,19 @@
 #
 # Such a guest also has everything in C:\gpupv, which goes to the new folders first: the token, for
 # SYSTEM and administrators alone before anything is in it, and in its place only once it is all
-# there, then the rest, file by file, each where it now belongs, unless it is there already. The tasks that run something there run it from its new place,
-# but for the agent's own, which stays until the hand-over. The hand-over takes C:\gpupv away once
+# there, then the rest, file by file, each where it now belongs, unless it is there already. The
+# tasks that run something there run it from its new place, but for the agent's own, which stays
+# until the hand-over, and the ones this takes away below. The hand-over takes C:\gpupv away once
 # the service runs the agent, and a later start what was left in it. Until then everything from
 # before is where it was, so a guest whose move failed goes on as before, and the next start tries
 # again.
 #
 # The helper in each session (session-helper.cs) does what tasks registered for one account did
 # before: the sign-in tasks gpupv-setmode and guesthouse-display, the tasks the viewer's helpers ran
-# in, and the ones a start ran its scripts on the desktop with. Those go. Windows starts the helper at
-# each sign-in from the Run key; a new program for it has the old helpers end, and the agent starts
-# the new one in a session that has none when it next needs it.
+# in, and the ones a start ran its scripts on the desktop with. Those go, and the viewer's helpers
+# they started with them. Windows starts the helper at each sign-in from the Run key; a new program
+# for it has the old helpers end, and the service starts the new one in a session that has none when
+# a request needs it there.
 $ErrorActionPreference = 'Stop'
 $program = Join-Path $env:ProgramFiles 'Guesthouse'
 $data = Join-Path $env:ProgramData 'Guesthouse'
@@ -39,11 +40,15 @@ $handoverTask = 'guesthouse-handover'
 $uninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GuesthouseGuestTools'
 $runKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
 $sessionValue = 'GuesthouseSession'
-# The service is made of these two sources together.
-$serviceSources = 'agent-service.cs', 'session-broker.cs'
+# The service and the session's helper are made of these sources, which share how either tells the VM
+# from a PC.
+$serviceSources = 'agent-service.cs', 'session-broker.cs', 'session-pipes.cs', 'session-windows.cs', 'serial-controller.cs'
+$helperSources = 'session-helper.cs', 'serial-controller.cs'
 # What ran as one account before, and the session's helper does now.
 $replacedTasks = 'gpupv-setmode', 'guesthouse-display', 'gpupv-clipboard', 'gpupv-files', 'gpupv-window-size',
     'gpupv-app-windows', 'gpupv-idle-input', 'gpupv-share', 'ghdisplay', 'ghsetmode', 'ghapply-display'
+# The viewer's helpers, which those tasks ran and which go on listening once their task has gone.
+$viewerHelpers = 'clipboard', 'files', 'window-size', 'app-windows'
 
 # Writes the file when its bytes differ, by way of a new file, as one the disc left is read-only.
 function Set-FileBytes([string]$Path, [byte[]]$Bytes) {
@@ -122,7 +127,7 @@ function Move-OldFolder {
     $pattern = '"?' + [regex]::Escape($old) + '\\([^"\s]+)"?'
     $evaluator = [Text.RegularExpressions.MatchEvaluator] { param($found) '"' + (Get-NewPlace $found.Groups[1].Value) + '"' }
     foreach ($task in @(Get-ScheduledTask -ErrorAction SilentlyContinue)) {
-        if ($task.TaskName -in $oldTask, $handoverTask) { continue }
+        if ($task.TaskName -in @($oldTask, $handoverTask) + $replacedTasks) { continue }
         $moved = $false
         foreach ($action in @($task.Actions)) {
             $arguments = "$($action.Arguments)"
@@ -130,8 +135,13 @@ function Move-OldFolder {
             if ($now -ne $arguments) { $action.Arguments = $now; $moved = $true }
         }
         if (-not $moved) { continue }
-        Set-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Action $task.Actions | Out-Null
-        "moved the task $($task.TaskName)"
+        # Someone else's task, which the files' move doesn't wait for.
+        try {
+            Set-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Action $task.Actions | Out-Null
+            "moved the task $($task.TaskName)"
+        } catch {
+            "the task $($task.TaskName) still runs from $old"
+        }
     }
 }
 
@@ -172,7 +182,25 @@ function Set-SessionHelper([string]$Made) {
     if ($new) { 'the session helper is new' }
 }
 
-# The size the display driver's take-over task ran at, which sign-in.ps1 now reads, unless the driver's
+# Ends the viewer's helpers that a task of a guest from before started, in either folder: the ones no
+# session's helper started. Each takes its port until it ends, which this waits for. A later start
+# ends any that is left, as it finds them by their script and not by their task.
+function Stop-LegacyHelpers {
+    $script = '\\(Guesthouse|gpupv)\\(' + (($viewerHelpers | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\.ps1"?(\s|$)'
+    $sessionHelpers = @(Get-Process -Name 'guesthouse-session-*' -ErrorAction SilentlyContinue | ForEach-Object Id)
+    $legacy = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match $script -and $_.ParentProcessId -notin $sessionHelpers })
+    if (-not $legacy) { return }
+    foreach ($process in $legacy) { Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (($left = @($legacy | Where-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue })).Count -and $clock.ElapsedMilliseconds -lt 5000) {
+        Start-Sleep -Milliseconds 100
+    }
+    "ended $($legacy.Count - $left.Count) helper$(if ($legacy.Count - $left.Count -ne 1) { 's' }) from before"
+    if ($left.Count) { "$($left.Count) from before did not end" }
+}
+
+# The size the display driver's take-over task ran at, which console.ps1 now reads, unless the driver's
 # install wrote it already. A task something else wrapped doesn't show it, and gets the take-over's own.
 function Save-TakeOverSize($Task) {
     $file = Join-Path $data 'take-over.txt'
@@ -224,14 +252,16 @@ try {
     # The service's program is named for its source, so new source makes a program of its own, beside
     # the one the service runs, which the hand-over then has the service run.
     $serviceProgram = Get-Program 'guesthouse-agent' $serviceSources ConsoleApplication System.ServiceProcess, System.Core
-    $notes += @(Set-SessionHelper (Get-Program 'guesthouse-session' @('session-helper.cs') WindowsApplication System.Core))
+    $notes += @(Set-SessionHelper (Get-Program 'guesthouse-session' $helperSources WindowsApplication System.Core))
     foreach ($name in $replacedTasks) {
         $replaced = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $replaced) { continue }
         if ($name -eq 'guesthouse-display') { Save-TakeOverSize $replaced }
+        if ($replaced.State -eq 'Running') { Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue }
         Unregister-ScheduledTask -TaskName $name -Confirm:$false
         $notes += "took away the task $name"
     }
+    $notes += @(Stop-LegacyHelpers)
 
     $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
     $installed = -not $service

@@ -1,13 +1,14 @@
-# Makes our indirect display the only display. Runs at sign-in in the user's session, as Windows only lets a session change this.
+# Makes our indirect display the only display. Runs in the session at the console, as its user, as Windows only lets a session change this.
 # It does nothing once that's so: Windows remembers the arrangement, for this set of monitors, in its own database.
 # Nor beside a display on a real GPU: see Is-Real-Gpu.
 # Usage: take-over-display.ps1 WIDTH HEIGHT HZ
 # It says what it did, with the time, and whatever ran it keeps that: the session's helper in the
-# guest's sign-in log, or the host in its own log.
+# guest's console log, or the host in its own log.
 param([int]$Width = 1920, [int]$Height = 1080, [int]$Hz = 60)
 # Ours is the adapter whose monitor is the driver's (its EDID's GHS0001). Not the name, as remoteman's
 # display is called "RDPUDD Chained DD" too.
 $ourMonitor = 'MONITOR\GHS0001\*'
+$hardwareId = 'Root\GuesthouseDisplay'
 $tries = 30
 $pauseSeconds = 1
 $attachedToDesktop = 1
@@ -58,6 +59,24 @@ function Has-Our-Monitor($adapter) {
 # Then this Windows was started on a real PC, as in a dual boot, where nothing shows our display. A display
 # with no PCI adapter, as remoteman's, is the VM's. Not by name: a real GPU with no driver is Basic Display too.
 function Is-Real-Gpu($adapterId) { $adapterId -like 'PCI\*' -and $adapterId -notlike 'PCI\VEN_1234&DEV_1111&*' }
+
+# What Windows has of our display's device: 'none' when the driver isn't in, 'off' when someone
+# disabled it, a problem code when Windows couldn't start it, or 'up'. Only then can its monitor come.
+function Get-OurDevice {
+    $device = @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass = 'Display'" -ErrorAction SilentlyContinue |
+            Where-Object { @($_.HardwareID) -contains $hardwareId }) | Select-Object -First 1
+    if (-not $device) { return 'none' }
+    $disabled = 22
+    switch ($device.ConfigManagerErrorCode) {
+        0 { 'up' }
+        $disabled { 'off' }
+        default { "problem $($device.ConfigManagerErrorCode)" }
+    }
+}
+
+# Waiting for a monitor that can't come would only hold up the rest of the console's work.
+$device = Get-OurDevice
+if ($device -ne 'up') { Say "our display's device is $device, leaving things as they are"; return }
 
 $ours = $null
 for ($try = 0; $try -lt $tries -and -not $ours; $try++) {

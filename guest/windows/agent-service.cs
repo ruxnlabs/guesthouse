@@ -2,25 +2,24 @@
 // it in the guest with the C# compiler that comes with Windows, which takes C# 5, so nothing newer
 // goes in here.
 //
-// The agent runs only while the VM's virtio-serial controller is there, the device its own port is
-// on, which the app gives every Windows machine. On a PC, as when the same Windows starts from its
-// drive without the VM, there's no such device: the service then runs no agent and so listens on
-// nothing, and only looks for the device again every few seconds. It goes by the controller and not
-// by the port, as a controller whose driver isn't in yet has no port, and the agent then serves the
-// network, which is how the app sends that driver. A controller someone disabled counts as gone.
+// The agent runs only while the VM's virtio-serial controller is there (serial-controller.cs). On a
+// PC, as when the same Windows starts from its drive without the VM, there's no such device: the
+// service then runs no agent and keeps no pipes, so nothing listens, and it only looks for the device
+// again every few seconds. A controller whose driver isn't in yet still counts, and the agent then
+// serves the network, which is how the app sends that driver.
 //
 // The agent ends itself, between requests, when its file has changed, and is started again at once.
 // One that ends any other way is started again after a wait that grows while it keeps ending. The
 // agent is in a job of its own, which ends it when the service goes, so no agent is left holding the
 // port; what the agent starts leaves the job and runs on, as it did under the task before.
 //
-// It also keeps the pipes the agent reaches the users' sessions by (session-broker.cs).
+// It also keeps, while the controller is there, the pipes the agent reaches the users' sessions by
+// (session-broker.cs), and tells it when a session comes to Windows' console.
 using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.ServiceProcess;
-using System.Text;
 using System.Threading;
 
 namespace Guesthouse
@@ -34,15 +33,12 @@ namespace Guesthouse
         const int SteadyMs = 60000;
         const int MostWaitMs = 60000;
         const int StopWaitMs = 5000;
-        // The log is cut to its newer half once it grows past this.
-        const int LogMostBytes = 256 * 1024;
 
         readonly string agent;
         readonly string log;
         readonly SessionBroker broker;
         readonly ManualResetEvent stopping = new ManualResetEvent(false);
         readonly AutoResetEvent ended = new AutoResetEvent(false);
-        readonly object logLock = new object();
         Thread worker;
         Process child;
         IntPtr job = IntPtr.Zero;
@@ -52,6 +48,7 @@ namespace Guesthouse
             ServiceName = Name;
             CanStop = true;
             CanShutdown = true;
+            CanHandleSessionChangeEvent = true;
             agent = Path.Combine(programFolder, "agent.ps1");
             log = Path.Combine(dataFolder, "agent-service.log");
             broker = new SessionBroker(programFolder, dataFolder, Log);
@@ -68,7 +65,6 @@ namespace Guesthouse
         protected override void OnStart(string[] args)
         {
             job = Native.MakeJob();
-            broker.Start();
             worker = new Thread(Run);
             worker.IsBackground = true;
             worker.Start();
@@ -84,6 +80,14 @@ namespace Guesthouse
         protected override void OnShutdown()
         {
             OnStop();
+        }
+
+        // A session that comes to the console has the console's work done there, once until it leaves
+        // (session-broker.cs).
+        protected override void OnSessionChange(SessionChangeDescription change)
+        {
+            if (change.Reason == SessionChangeReason.ConsoleConnect) broker.ConsoleConnected(change.SessionId);
+            else if (change.Reason == SessionChangeReason.ConsoleDisconnect) broker.ConsoleDisconnected(change.SessionId);
         }
 
         void Run()
@@ -115,12 +119,14 @@ namespace Guesthouse
                         Log(string.Format("the agent ended with {0}; again in {1} s", code, wait / 1000));
                     }
                 }
-                int here = Native.SerialControllerHere();
+                int here = SerialController.Here();
                 if (here != known && here >= 0)
                 {
                     Log(here == 1 ? "the serial controller is here" : "no serial controller: no agent");
                     known = here;
                 }
+                if (here == 1) broker.Start();
+                if (here == 0) broker.Stop();
                 if (here == 0 && child != null)
                 {
                     StopAgent();
@@ -187,50 +193,15 @@ namespace Guesthouse
 
         void Log(string line)
         {
-            lock (logLock)
-            {
-                try
-                {
-                    var info = new FileInfo(log);
-                    if (info.Exists && info.Length > LogMostBytes)
-                    {
-                        string text = File.ReadAllText(log);
-                        File.WriteAllText(log, text.Substring(text.Length / 2));
-                    }
-                    File.AppendAllText(log, DateTime.Now.ToString("s") + " " + line + "\r\n", Encoding.UTF8);
-                }
-                catch (Exception)
-                {
-                }
-            }
+            Logs.Append(log, DateTime.Now.ToString("s") + " " + line);
         }
     }
 
     static class Native
     {
-        // The VM's virtio-serial controller, in its transitional and its modern PCI form.
-        static readonly string[] Controllers = { @"PCI\VEN_1AF4&DEV_1003&", @"PCI\VEN_1AF4&DEV_1043&" };
-        const int CrSuccess = 0;
-        const int CrBufferSmall = 0x1A;
-        const int FilterEnumerator = 0x1;
-        const int FilterPresent = 0x100;
-        const int HasProblem = 0x400;
-        const int ProblemDisabled = 22;
         const int JobExtendedLimits = 9;
         const uint KillOnJobClose = 0x2000;
         const uint SilentBreakawayOk = 0x1000;
-
-        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-        static extern int CM_Get_Device_ID_List_SizeW(out int size, string filter, int flags);
-
-        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-        static extern int CM_Get_Device_ID_ListW(string filter, char[] buffer, int size, int flags);
-
-        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-        static extern int CM_Locate_DevNodeW(out int node, string id, int flags);
-
-        [DllImport("cfgmgr32.dll")]
-        static extern int CM_Get_DevNode_Status(out int status, out int problem, int node, int flags);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
         static extern IntPtr CreateJobObjectW(IntPtr security, string name);
@@ -281,43 +252,6 @@ namespace Guesthouse
             limits.Basic.LimitFlags = KillOnJobClose | SilentBreakawayOk;
             SetInformationJobObject(job, JobExtendedLimits, ref limits, Marshal.SizeOf(typeof(ExtendedLimits)));
             return job;
-        }
-
-        // 1 when the controller is there and not disabled, 0 when it isn't, -1 when Windows didn't say.
-        public static int SerialControllerHere()
-        {
-            for (int attempt = 0; attempt < 2; attempt++)
-            {
-                int size;
-                if (CM_Get_Device_ID_List_SizeW(out size, "PCI", FilterEnumerator | FilterPresent) != CrSuccess) return -1;
-                var buffer = new char[size + 1];
-                int listed = CM_Get_Device_ID_ListW("PCI", buffer, buffer.Length, FilterEnumerator | FilterPresent);
-                if (listed == CrBufferSmall) continue;
-                if (listed != CrSuccess) return -1;
-                foreach (string id in new string(buffer).Split('\0'))
-                {
-                    if (IsController(id) && Enabled(id)) return 1;
-                }
-                return 0;
-            }
-            return -1;
-        }
-
-        static bool IsController(string id)
-        {
-            foreach (string start in Controllers)
-            {
-                if (id.StartsWith(start, StringComparison.OrdinalIgnoreCase)) return true;
-            }
-            return false;
-        }
-
-        static bool Enabled(string id)
-        {
-            int node, status, problem;
-            if (CM_Locate_DevNodeW(out node, id, 0) != CrSuccess) return false;
-            if (CM_Get_DevNode_Status(out status, out problem, node, 0) != CrSuccess) return true;
-            return (status & HasProblem) == 0 || problem != ProblemDisabled;
         }
     }
 }

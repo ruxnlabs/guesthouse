@@ -1,22 +1,42 @@
-# Sent by the host through the agent, with $key, the key of the helper's start, and $request first: a
-# width, a height, a rate and the driver's modes. When the helper answers with the modes the driver
-# has to be given for the size, this gives them, as only an administrator may, and asks again. In a
-# scope of its own, as the agent runs this among its own $client and $writer.
+# Sent by the host through the agent, with $request first: a width, a height, a rate and the driver's
+# modes. The agent has the key of the helper's start, which shows the helper who asks. When the helper
+# answers with the modes the driver has to be given for the size, this gives them, as only an
+# administrator may, and asks again. What reaches the driver is only ever modes: the host's, the size
+# asked for, and the one the helper keeps listed while it is the screen's. In a scope of its own, as
+# the agent runs this among its own $client and $writer.
 & {
+    . 'C:\Program Files\Guesthouse\session.ps1'
+    . 'C:\Program Files\Guesthouse\helper-link.ps1'
+    $key = Get-ViewerHelperKey window-size
+    # Each ask within 5 seconds, so both and the driver's fit in the host's wait; the helper itself gives
+    # up on Windows after four.
     function Ask([string]$line) {
-        $helper = [System.Net.Sockets.TcpClient]::new('127.0.0.1', 8768)
+        $helper = Connect-ViewerHelper 8768 $key 5000
+        if (-not $helper) { return '' }
         try {
-            $stream = $helper.GetStream()
-            $writer = [System.IO.StreamWriter]::new($stream)
-            $writer.WriteLine("$key $line")
-            $writer.Flush()
-            [System.IO.StreamReader]::new($stream).ReadToEnd()
+            if (-not (Send-HelperText $helper "$line`n")) { return '' }
+            "$(Read-HelperRest $helper 4KB)"
         } finally {
-            $helper.Close()
+            $helper.Client.Dispose()
         }
     }
+    # The modes the helper asked the driver to have, if they are such: the host's own, the size
+    # asked for, and at most one more, each a width, a height and a rate, with nothing else in the
+    # list, as it goes to the driver as it is.
+    function Test-Modes([string]$Asked, [string]$Modes) {
+        $words = $Asked.Split(' ')
+        $own = @($words[3].Split(',') | Where-Object { $_ })
+        $wanted = '{0}x{1}x{2}' -f $words[0], $words[1], $words[2]
+        $listed = @($Modes.Split(','))
+        $more = @($listed | Where-Object { $_ -notin $own -and $_ -ne $wanted })
+        $wanted -in $listed -and $more.Count -le 1 -and $listed.Count -le $own.Count + 2 -and
+            -not @($listed | Where-Object { $_ -notmatch '^\d{2,5}x\d{2,5}x\d{1,3}$' }).Count
+    }
+    if (-not $key) { return }
     $said = Ask $request
-    if ($said.StartsWith('modes ')) {
+    if ($said.StartsWith('modes ') -and -not (Test-Modes $request $said.Substring(6))) {
+        $said = 'modes not given: the helper asked for others'
+    } elseif ($said.StartsWith('modes ')) {
         if (-not ('Guesthouse.WindowSizeDriver' -as [type])) {
             Add-Type -TypeDefinition @'
 using System; using System.Runtime.InteropServices; using System.Text;

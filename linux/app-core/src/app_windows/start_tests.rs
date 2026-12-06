@@ -1,8 +1,8 @@
 use super::source::SOURCE_PARTS;
 use super::stand_in::FakeHelper;
 use super::*;
+use crate::agent::make_token;
 use crate::agent::stand_in::ScriptedAgent;
-use crate::agent::{make_token, read_token};
 use crate::context::Context;
 use crate::helper_key::HelperKey;
 use crate::machine::{Kind, Machine};
@@ -34,9 +34,12 @@ fn acting(context: &Context, machine: &Machine, port: u16) -> crate::testing::Ac
     crate::testing::act_as_qemu(context, machine, None, &[(crate::network::GUEST_APP_WINDOWS_PORT, port)])
 }
 
-/// The key an earlier start gave the helper, which it answers to.
+/// The key an earlier start's answer gave, which the helper answers to.
+const KEY: &str = "00112233445566778899aabbccddeeff";
+
 fn started_key(context: &Context) -> String {
-    HelperKey::of(context, None, HELPER).renew().unwrap()
+    HelperKey::of(context, None, HELPER).keep(KEY).unwrap();
+    KEY.to_string()
 }
 
 /// A Windows machine with a token, whose agent answers from a list.
@@ -114,30 +117,32 @@ fn a_helper_that_is_running_is_never_started() {
 #[test]
 fn a_helper_that_is_not_running_is_started_with_its_script_its_source_and_its_start_script() {
     let scratch = Scratch::new();
-    let (context, machine, agent) = rig(&scratch, &["started\r\n", ""], true);
+    let (context, machine, agent) =
+        rig(&scratch, &["started 0123456789abcdef0123456789abcdef\r\n", ""], true);
     // Nothing listens on the port, so the link asks the agent, which says it started and ends it.
     let mut link = connect(&context, &machine, None).unwrap();
     assert!(link.wait_ready().is_err(), "the pretend start left nothing listening");
     let requests = agent.requests.lock().unwrap().clone();
     let start = &requests[0].2;
     let source: String = SOURCE_PARTS.iter().map(|name| format!("part {name}\n")).collect();
-    // A new key each start, which the link may have made again since.
-    let key = start.split("$key = '").nth(1).unwrap().split('\'').next().unwrap();
-    assert_eq!(key.len(), 32, "{start}");
     let expected = format!(
-        "$helperName = 'app-windows'\nstop it\n$helper = '{}'\n$key = '{key}'\n$source = '{}'\nstart it",
+        "$helperName = 'app-windows'\n$helperSeconds = 30\nstop it\n$helper = '{}'\n$source = '{}'\nstart it",
         base64_encode(b"the helper"),
         base64_encode(source.as_bytes())
     );
-    assert_eq!(start, &expected);
-    assert_ne!(key, read_token(&context, &machine).unwrap(), "the helper is never given the agent's token");
+    assert_eq!(start, &expected, "no key goes to the guest");
+    assert_eq!(
+        HelperKey::of(&context, None, HELPER).read().as_deref(),
+        Some("0123456789abcdef0123456789abcdef"),
+        "the key is the one the start's answer gave"
+    );
     let monitor = context.run_folder(None).join(crate::monitor::MAIN_SOCKET);
     assert_eq!(requests[0].0, monitor, "through the agent of the machine's slot");
     link.end_if_started();
     let requests = agent.requests.lock().unwrap().clone();
     assert_eq!(
         requests.last().unwrap().2,
-        "$helperName = 'app-windows'\nstop it",
+        "$helperName = 'app-windows'\n$helperSeconds = 10\nstop it",
         "a helper this link started is ended"
     );
 }

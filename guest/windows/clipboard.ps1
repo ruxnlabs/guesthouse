@@ -1,7 +1,8 @@
 # Runs in the user's session, which the agent cannot reach as SYSTEM, while a viewer that shares the
-# clipboard is open. It only answers: on loopback, and only requests that start with the key its
-# start wrote it first, which is new at each start.
+# clipboard is open. It only answers: on loopback, and only a caller that shows it has the key its
+# start wrote it first, which is new at each start (helper-link.ps1).
 Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $PSScriptRoot 'helper-link.ps1')
 $key = "$([Console]::In.ReadLine())".Trim()
 if ($key.Length -lt 32) { exit 1 }
 $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 8766)
@@ -11,17 +12,15 @@ try { $listener.Start() } catch { exit 1 }
 while ($true) {
     try { $client = $listener.AcceptTcpClient() } catch { exit 1 }
     try {
-        $stream = $client.GetStream()
-        $parts = [System.IO.StreamReader]::new($stream).ReadLine().Split(' ')
-        if ($parts[0] -eq $key) {
-            $writer = [System.IO.StreamWriter]::new($stream)
-            if ($parts[1] -eq 'get') {
-                $writer.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([Windows.Forms.Clipboard]::GetText())))
-            } else {
-                [Windows.Forms.Clipboard]::SetText([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[1])))
-                $writer.Write('set')
+        $link = New-HelperLink $client 5000
+        if (Confirm-HelperCaller $link $key) {
+            $request = Read-HelperLine $link 4MB
+            if ($request -eq 'get') {
+                [void](Send-HelperText $link ([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([Windows.Forms.Clipboard]::GetText()))))
+            } elseif ($request) {
+                [Windows.Forms.Clipboard]::SetText([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($request)))
+                [void](Send-HelperText $link 'set')
             }
-            $writer.Flush()
         }
     } catch {
         # Another program has the clipboard open. The next request tries again.

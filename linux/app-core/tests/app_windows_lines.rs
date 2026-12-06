@@ -12,7 +12,7 @@ use guesthouse_app_core::app_windows::{
     Launch, Layout, LineProblem, MOST_APPS_LINE_BYTES, MOST_LINE_BYTES, Model, PROTOCOL_VERSION, Point, Rect,
     Request, SIDE_WORD, Size, State, Surface, WINDOWS_STEPS, answer_line, crop, describe, desktop_line,
     display_line, drag_strip, guest_point, hello_line, layout_line, logical_length, nearest_step,
-    on_drag_strip, parse_guest_line, popup_place, shown_ratio, side_token_line, token_line,
+    on_drag_strip, parse_guest_line, popup_place, shown_ratio,
 };
 use std::fs;
 use std::path::Path;
@@ -83,8 +83,6 @@ fn every_line_the_host_writes_is_as_it_was() {
         text.push_str(&format!("{} {} {}\n", request.kind(), request.answer_is_long(), request.line(n)));
     }
     same("host-lines.txt", &text);
-    assert_eq!(token_line("0123456789abcdef"), "0123456789abcdef\n");
-    assert_eq!(side_token_line("0123456789abcdef"), "0123456789abcdef side\n");
     assert_eq!(SIDE_WORD, "side");
     assert_eq!((PROTOCOL_VERSION, MOST_LINE_BYTES, MOST_APPS_LINE_BYTES), (1, 1 << 20, 16 << 20));
 }
