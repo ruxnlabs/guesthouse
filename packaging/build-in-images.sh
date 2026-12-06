@@ -3,7 +3,7 @@
 # libraries take the glibc of their image, so they're built on the oldest system a release runs on. The
 # app calls little of glibc but wants a recent GTK to build with, so it's built on something newer.
 #
-# Usage: packaging/build-in-images.sh [--out FOLDER] [--display-driver FOLDER] [STAGE...]
+# Usage: packaging/build-in-images.sh [--out FOLDER] [--display-driver FOLDER] [--mcp-dir FOLDER] [STAGE...]
 # The stages are build-release.sh's. It needs podman or docker and no root, and publishes nothing.
 # A release needs the built display driver, and build-release.sh says what that is.
 set -eu
@@ -14,6 +14,7 @@ GLIBC_CEILING=2.39
 REPO=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 OUT=$REPO/build/release
 DISPLAY_DRIVER=${GUESTHOUSE_DISPLAY_DRIVER:-}
+MCP_DIR=${GUESTHOUSE_MCP_DIR:-}
 
 die() {
     printf 'build-in-images: %s\n' "$*" >&2
@@ -55,9 +56,15 @@ in_image() {
         driver_mount="-v $DISPLAY_DRIVER:$DISPLAY_DRIVER:ro"
         driver_flag="--display-driver $DISPLAY_DRIVER"
     fi
+    mcp_mount=
+    mcp_env=
+    if [ -n "$MCP_DIR" ]; then
+        mcp_mount="-v $MCP_DIR:$MCP_DIR:ro"
+        mcp_env="-e GUESTHOUSE_MCP_DIR=$MCP_DIR"
+    fi
     # shellcheck disable=SC2086 # empty, or a flag and its value, and no folder here has a space
     "$ENGINE" run --rm --security-opt label=disable "$AS_USER" -e "HOME=$OUT/home" \
-        -e "CARGO_TARGET_DIR=$OUT/target" -v "$OUT:$OUT" -v "$TREE:$TREE" $driver_mount -w "$TREE" "$1" \
+        -e "CARGO_TARGET_DIR=$OUT/target" -v "$OUT:$OUT" -v "$TREE:$TREE" $driver_mount $mcp_mount $mcp_env -w "$TREE" "$1" \
         nice -n 19 sh packaging/build-release.sh --out "$OUT" $driver_flag "$2"
 }
 
@@ -96,14 +103,28 @@ refuse_a_release_with_no_driver() {
 }
 
 main() {
-    if [ "${1:-}" = --out ]; then
-        OUT=$2
-        shift 2
-    fi
-    if [ "${1:-}" = --display-driver ]; then
-        [ -d "$2" ] || die "there's no folder called $2."
-        DISPLAY_DRIVER=$(CDPATH='' cd -- "$2" && pwd)
-        shift 2
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --out)
+                OUT=$2
+                shift 2
+                ;;
+            --display-driver)
+                [ -d "$2" ] || die "there's no folder called $2."
+                DISPLAY_DRIVER=$(CDPATH='' cd -- "$2" && pwd)
+                shift 2
+                ;;
+            --mcp-dir)
+                [ -d "$2" ] || die "there's no folder called $2."
+                MCP_DIR=$(CDPATH='' cd -- "$2" && pwd)
+                shift 2
+                ;;
+            *) break ;;
+        esac
+    done
+    if [ -n "$MCP_DIR" ]; then
+        MCP_DIR=$(CDPATH='' cd -- "$MCP_DIR" && pwd)
+        [ -f "$MCP_DIR/ruxn-mcp" ] || die "$MCP_DIR has no ruxn-mcp binary."
     fi
     # The bundled source has the install window's libraries' too, so it comes after them.
     [ $# -gt 0 ] || set -- qemu app installer-libs bundled payload appimage source
