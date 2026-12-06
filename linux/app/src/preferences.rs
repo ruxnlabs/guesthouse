@@ -3,13 +3,16 @@
 
 use crate::login;
 use crate::notify;
-use crate::rows::{choice_row, explain};
+use crate::rows::{choice_row, explain, row_button};
 use crate::theme::{self, Look};
 use crate::viewer::{self, CAPTURE_KEYS};
 use crate::window::{TRAY, Window};
 use adw::prelude::*;
+use gtk::gdk;
 use guesthouse_app_core::settings::read_prefs;
+use guesthouse_mcp_core::config::{bundled_mcp_binary_name, find_bundled_mcp, mcp_config_json};
 use serde_json::{Value, json};
+use std::path::PathBuf;
 
 /// The colour schemes to choose from, and what the preference holds for each. The first follows the
 /// desktop, and is what anything else in the preference means too.
@@ -123,13 +126,53 @@ pub fn show(window: &Window) {
     });
     let screens = adw::PreferencesGroup::builder().title("Machine Screens").build();
     screens.add(&shortcuts);
+    let mcp = mcp_group(window);
     let page = adw::PreferencesPage::new();
     page.add(&look);
     page.add(&background);
     page.add(&screens);
+    page.add(&mcp);
     let view = adw::ToolbarView::new();
     view.add_top_bar(&adw::HeaderBar::new());
     view.set_content(Some(&page));
     let dialog = adw::Dialog::builder().title("Preferences").child(&view).content_width(WIDTH).build();
     dialog.present(Some(window.widget()));
+}
+
+fn mcp_group(window: &Window) -> adw::PreferencesGroup {
+    let paths = &window.context().paths;
+    let bin = bundled_mcp_binary_name();
+    let binary = paths.binary(bin);
+    let helper = paths.helper(bin);
+    let path = if binary.is_file() {
+        binary
+    } else if helper.is_file() {
+        helper
+    } else {
+        find_bundled_mcp(None).unwrap_or_else(|| PathBuf::from(bin))
+    };
+    let group = adw::PreferencesGroup::builder().title("AI / MCP").build();
+    let row = adw::ActionRow::builder()
+        .title("ruxn-mcp Server")
+        .subtitle(&gtk::glib::markup_escape_text(&path.display().to_string()))
+        .build();
+    explain(
+        &row,
+        "Generates an mcpServers config snippet for AI clients such as Claude Desktop, Cursor, or \
+         Windsurf. Each VM still stays inaccessible until \"Allow MCP control\" is turned on in its settings.",
+    );
+    let copy = row_button("Copy MCP config");
+    let telling = window.clone();
+    copy.connect_clicked(move |btn| {
+        let cfg = mcp_config_json(&path);
+        if let Some(display) = gdk::Display::default() {
+            display.clipboard().set_text(&cfg);
+            btn.set_label("Copied");
+        } else {
+            telling.problem("No display clipboard was available to copy the MCP config.");
+        }
+    });
+    row.add_suffix(&copy);
+    group.add(&row);
+    group
 }

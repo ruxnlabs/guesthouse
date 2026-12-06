@@ -529,6 +529,12 @@ stage_app() {
         guesthouse-report guesthouse-remote-view guesthouse-clock-helper; do
         cp "$target_folder/release/$program" "$OUT/stage/"
     done
+    if [ -n "${GUESTHOUSE_MCP_DIR:-}" ]; then
+        [ -f "$GUESTHOUSE_MCP_DIR/ruxn-mcp" ] || die "GUESTHOUSE_MCP_DIR has no ruxn-mcp binary: $GUESTHOUSE_MCP_DIR"
+        cp "$GUESTHOUSE_MCP_DIR/ruxn-mcp" "$OUT/stage/ruxn-mcp"
+        chmod +x "$OUT/stage/ruxn-mcp"
+        say "bundled ruxn-mcp from $GUESTHOUSE_MCP_DIR"
+    fi
     # install.sh makes the clock helper setuid root, and a setuid program ignores $ORIGIN.
     ! readelf -d "$OUT/stage/guesthouse-clock-helper" | grep -Eq 'RPATH|RUNPATH' || die "the clock helper has an rpath."
     # A build with HDR won't load on GTK older than 4.16, so a second one goes along for those, and
@@ -677,6 +683,9 @@ stage_payload() {
     fetch_openssh
     fetch_serial_driver
     cp "$REPO/install.sh" "$REPO/uninstall.sh" "$REPO/LICENSE" "$REPO/THIRD-PARTY.md" "$OUT/stage/"
+    if [ -f "$OUT/stage/ruxn-mcp" ]; then
+        printf '\n## ruxn-mcp\n\nThis release carries ruxn-mcp (https://github.com/ruxnlabs/ruxn-mcp), RUXN LLC, under MIT OR Apache-2.0.\n' >>"$OUT/stage/THIRD-PARTY.md"
+    fi
     {
         printf 'version=%s\n' "$version"
         printf 'commit=%s\n' "$(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo source-bundle)"

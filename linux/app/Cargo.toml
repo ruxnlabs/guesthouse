@@ -22,6 +22,7 @@ preview = []
 [dependencies]
 guesthouse-app-core.workspace = true
 guesthouse-basics.workspace = true
+guesthouse-mcp-core.workspace = true
 # What viewing from other devices looks like, and the words for it.
 guesthouse-remote-view-core.workspace = true
 # The UI. These are the oldest that do: what Ubuntu 24.04 has.

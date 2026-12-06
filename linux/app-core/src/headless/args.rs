@@ -82,8 +82,11 @@ pub(super) enum DiskChange<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Command<'a> {
     Help,
-    List,
+    List {
+        json: bool,
+    },
     Share,
+    McpScreen(&'a str),
     Status(&'a str),
     Show(&'a str),
     Start {
@@ -254,9 +257,18 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Command<'_>, Pr
     let machine = "a machine";
     match command {
         "help" | "-h" | "--help" => Ok(Command::Help),
-        "list" | "share" => {
+        "list" => {
+            let split = Split::new(command, rest, &[], &[JSON])?;
+            split.exactly(command, "", 0)?;
+            Ok(Command::List { json: split.has(JSON) })
+        }
+        "share" => {
             Split::new(command, rest, &[], &[])?.exactly(command, "", 0)?;
-            Ok(if command == "list" { Command::List } else { Command::Share })
+            Ok(Command::Share)
+        }
+        "mcp-screen" => {
+            let split = Split::new(command, rest, &[], &[])?;
+            Ok(Command::McpScreen(split.exactly(command, machine, 1)?[0]))
         }
         "status" | "show" | "stop" | "off" | "log" | "command" | "refresh-clean" => {
             let split = Split::new(command, rest, &[], &[])?;

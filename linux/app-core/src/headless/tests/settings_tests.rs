@@ -470,3 +470,24 @@ fn a_shared_folder_can_be_read_only_and_show_gives_its_address() {
     assert!(shown.contains(&format!("share-address http://10.0.2.4/{key}/\n")), "{shown}");
     assert_eq!(refused(&context, "set work share-read-only maybe"), "share-read-only is on or off.");
 }
+
+#[test]
+fn allow_mcp_is_off_by_default_and_list_json_reports_it() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    make(&context, "work", "Office PC", Kind::Plain);
+    assert!(!load(&context, "work").unwrap().allow_mcp);
+    assert!(said(&context, "show work").0.contains("allow-mcp off\n"));
+    let (before, status) = said(&context, "list --json");
+    assert_eq!(status, Ok(()));
+    let parsed: Vec<serde_json::Value> = serde_json::from_str(&before).unwrap();
+    assert_eq!(parsed[0]["id"], "work");
+    assert_eq!(parsed[0]["allow_mcp"], false);
+
+    assert_eq!(said(&context, "set work allow-mcp on"), ("allow-mcp is now on.\n".to_owned(), Ok(())));
+    assert!(load(&context, "work").unwrap().allow_mcp);
+    let (after, status) = said(&context, "list --json");
+    assert_eq!(status, Ok(()));
+    let parsed: Vec<serde_json::Value> = serde_json::from_str(&after).unwrap();
+    assert_eq!(parsed[0]["allow_mcp"], true);
+}

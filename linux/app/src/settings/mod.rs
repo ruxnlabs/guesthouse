@@ -23,6 +23,7 @@ mod jail;
 mod lean;
 mod linux_gpu;
 mod macos;
+mod mcp;
 mod network;
 mod nvapi_wrapper;
 mod recipe;
@@ -503,6 +504,7 @@ impl SettingsDialog {
         let remote_access = remote_access::RemoteAccess::new(&shared, &pages.network);
         let remote_view = remote_view_group(&shared, &pages.network);
         let sharing = sharing::Sharing::new(&shared, &pages.devices);
+        let _mcp = mcp::Mcp::new(&shared, &pages.devices);
         let usb = usb::Usb::new(&shared, &pages.devices);
         let apps = apps::Apps::new(&shared, &pages.apps);
         let jail = jail::Jail::new(&shared, &advanced.security);

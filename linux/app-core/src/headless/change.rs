@@ -25,7 +25,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
-const SETTINGS: [&str; 27] = [
+const SETTINGS: [&str; 28] = [
     "cores",
     "ram",
     "vram",
@@ -53,6 +53,7 @@ const SETTINGS: [&str; 27] = [
     "vendor-id",
     "backing-files",
     crate::system_drive::SETTING,
+    "allow-mcp",
 ];
 use guesthouse_remote_view_core::stream_clocks::SETTING as STREAM_CLOCKS;
 const FIXED_NETWORK: &str = "An Ubuntu machine's network is fixed, with its SSH port forwarded.";
@@ -208,6 +209,9 @@ pub(super) fn set(
         "start-unjailed" => {
             must_be_off(context, &machine)?;
             machine.start_without_jail = on_or_off(key, value)?;
+        }
+        "allow-mcp" => {
+            machine.allow_mcp = on_or_off(key, value)?;
         }
         "remote-desktop" | "ssh" => {
             let service = if key == "ssh" { Service::Ssh } else { Service::RemoteDesktop };
@@ -468,6 +472,7 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
         line(out, "defender", &crate::scan_exclusions::show_text(context, machine))?;
     }
     line(out, "start-unjailed", &switch(machine.start_without_jail))?;
+    line(out, "allow-mcp", &switch(machine.allow_mcp))?;
     line(out, "throwaway", &switch(machine.throwaway))?;
     if machine.kind != Kind::Linux {
         line(out, "network", &machine.network_mode.name())?;

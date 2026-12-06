@@ -340,6 +340,10 @@ pub struct Machine {
     /// with it, so it can't start the machine from that image instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_drive: Option<Drive>,
+    /// Allows `ruxn-mcp` to list and control this machine (`guesthouse-vm mcp-screen`). Left out
+    /// of the file when off, so an older build can still read it.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub allow_mcp: bool,
 }
 
 impl Machine {
@@ -401,6 +405,7 @@ impl Machine {
             auto_snapshot: None,
             throwaway: false,
             system_drive: None,
+            allow_mcp: false,
         }
     }
 

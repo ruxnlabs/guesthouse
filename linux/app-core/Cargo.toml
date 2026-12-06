@@ -63,6 +63,10 @@ guesthouse-daemon.workspace = true
 guesthouse-jail.workspace = true
 # The part of card-check that reads the NVIDIA driver's files without opening the card, for bug reports.
 guesthouse-card-check.workspace = true
+# Shared MCP wire/encoding/input contract for `guesthouse-vm mcp-screen`.
+guesthouse-mcp-core.workspace = true
+# Reading `frames.sock` memfd buffers on explicit `screenshot` RPCs.
+guesthouse-frame-socket.workspace = true
 # The UDP relay that puts a machine's remote view on the network, which guesthouse-remote-view runs.
 guesthouse-relay.workspace = true
 # What a machine's remote view shows and how its pairing goes, which every host shares.

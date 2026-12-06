@@ -9,6 +9,7 @@ mod copies;
 mod disks;
 mod idle;
 mod make;
+mod mcp_screen;
 mod open;
 mod pick;
 mod plain;
@@ -50,7 +51,7 @@ const LOG_LINES: usize = 40;
 
 pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
 
-  list                       each machine and what it is doing
+  list [--json]              each machine and what it is doing
   status MACHINE             one machine in full
   start MACHINE [--no-wait]  start it, saying each step until it is ready
   stop MACHINE               ask the guest to shut down, and wait for it
@@ -83,6 +84,8 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              the machine's programs in this desktop's menu, one entry each, which
                              start with guesthouse --app. add takes a Start menu id or name, or a
                              program's path or name. The entries go when the machine is removed
+  allow-mcp                  (via set MACHINE allow-mcp on|off)
+  mcp-screen MACHINE         local stdio screenshot & input handler for ruxn-mcp
   share                      how each card with a running machine is shared, as the library
                              page shows it. It changes nothing
 
@@ -115,9 +118,9 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
 
   show MACHINE               its settings
   set MACHINE SETTING VALUE  cores, ram, vram, screen, refresh, network, passt, bridge, only-through,
-                             dns, sound, share, window-speed, dlss, start-unjailed, remote-desktop, ssh,
-                             app-windows, remote-view, auto-snapshot, share-read-only, iso,
-                             throwaway, vendor-id, system-drive
+                             dns, sound, share, window-speed, dlss, start-unjailed, allow-mcp,
+                             remote-desktop, ssh, app-windows, remote-view, auto-snapshot,
+                             share-read-only, iso, throwaway, vendor-id, system-drive
                              only-through is an interface's name, such as wg0, or off. dns is an
                              IPv4 address, or auto. iso is an ISO path, or none. vendor-id takes
                              retry: a Windows machine kept on Microsoft's vendor ID has its card
@@ -168,8 +171,9 @@ pub fn run(context: &Context, arguments: &[String], out: &mut dyn Write) -> std:
     let out: &mut dyn Write = &mut plain;
     match parse(arguments)? {
         Command::Help => writeln!(out, "{USAGE}")?,
-        Command::List => list(context, out)?,
+        Command::List { json } => list(context, json, out)?,
         Command::Share => share::run(context, out)?,
+        Command::McpScreen(name) => mcp_screen::run(context, &find(context, name)?)?,
         Command::Status(name) => show_status(context, &find(context, name)?, out)?,
         Command::Show(name) => change::show(context, &find(context, name)?, out)?,
         Command::Start { name, wait } => start(context, &find(context, name)?, wait, out)?,
@@ -240,12 +244,37 @@ fn state_text(found: &Status) -> String {
     }
 }
 
-fn list(context: &Context, out: &mut dyn Write) -> Result<()> {
+fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
     crate::duplicate::sweep_abandoned(context);
-    for id in crate::throwaway::delete_finished(context) {
-        writeln!(out, "{id} had run and stopped, and was deleted, as it was made to be.")?;
+    let gone = crate::throwaway::delete_finished(context);
+    if !json {
+        for id in gone {
+            writeln!(out, "{id} had run and stopped, and was deleted, as it was made to be.")?;
+        }
     }
     let (machines, unreadable) = load_all(context);
+    if json {
+        let items: Vec<serde_json::Value> = machines
+            .iter()
+            .map(|machine| {
+                let st = status(context, machine);
+                let remote = crate::remote_view::allowed(context, machine).then(|| {
+                    let info = crate::remote_view::info(context, machine);
+                    serde_json::json!({ "port": info.port })
+                });
+                serde_json::json!({
+                    "id": machine.id,
+                    "name": machine.name,
+                    "os": kind_word(machine.kind),
+                    "running": st.state == State::Running,
+                    "allow_mcp": machine.allow_mcp,
+                    "remote_view": remote,
+                })
+            })
+            .collect();
+        writeln!(out, "{}", serde_json::to_string(&items)?)?;
+        return Ok(());
+    }
     let rows: Vec<[String; 4]> = machines
         .iter()
         .map(|machine| {
