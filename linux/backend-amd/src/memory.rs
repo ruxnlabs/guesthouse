@@ -16,6 +16,9 @@ const CREATE_CPU_ACCESS_REQUIRED: u64 = 1 << 0;
 /// The kernel fills a new buffer with zeros. WDDM promises a guest that new memory is, and AMD's
 /// driver counts on it: a command buffer's first packet waits on a word it never wrote.
 const CREATE_VRAM_CLEARED: u64 = 1 << 3;
+/// The buffer belongs to the VM of the file that made it and is always valid there, so no
+/// submission needs to list it. It can't be exported to another file.
+pub const CREATE_VM_ALWAYS_VALID: u64 = 1 << 6;
 
 // GEM_USERPTR flags. REGISTER keeps the pages tracked so the GPU sees the mapping the process has,
 // and VALIDATE faults them in now. ANONONLY is left off, as the guest's RAM is file-backed.
@@ -26,6 +29,8 @@ const USERPTR_REGISTER: u32 = 1 << 3;
 // GEM_VA operations and page flags.
 const VA_OP_MAP: u32 = 1;
 const VA_OP_UNMAP: u32 = 2;
+/// Maps over whatever is mapped in the range, in one step.
+const VA_OP_REPLACE: u32 = 4;
 pub const VM_PAGE_READABLE: u32 = 1 << 1;
 pub const VM_PAGE_WRITEABLE: u32 = 1 << 2;
 pub const VM_PAGE_EXECUTABLE: u32 = 1 << 3;
@@ -110,11 +115,23 @@ pub fn create(
     domain: u64,
     cpu: CpuAccess,
 ) -> io::Result<GemHandle> {
+    create_with(file, size, align, domain, cpu, 0)
+}
+
+/// As [`create`], with `extra` creation flags on top, such as [`CREATE_VM_ALWAYS_VALID`].
+pub fn create_with(
+    file: &impl AsRawFd,
+    size: u64,
+    align: u64,
+    domain: u64,
+    cpu: CpuAccess,
+    extra: u64,
+) -> io::Result<GemHandle> {
     let mut request = [0u8; CREATE_REQUEST_SIZE];
     put64(&mut request, CREATE_BO_SIZE, size);
     put64(&mut request, CREATE_ALIGNMENT, align.max(1));
     put64(&mut request, CREATE_DOMAINS, domain);
-    put64(&mut request, CREATE_DOMAIN_FLAGS, create_flags(domain, cpu));
+    put64(&mut request, CREATE_DOMAIN_FLAGS, create_flags(domain, cpu) | extra);
     ioctl::drm_ioctl(file, call::gem_create(), &mut request)?;
     Ok(GemHandle(get32(&request, CREATE_OUT_HANDLE)))
 }
@@ -194,6 +211,19 @@ pub fn map(
     flags: MapFlags,
 ) -> io::Result<()> {
     gem_va(file, handle, VA_OP_MAP, address, offset, size, flags.bits())
+}
+
+/// Maps a buffer over the range at `address`, taking whatever was mapped there out in the same
+/// call.
+pub fn replace(
+    file: &impl AsRawFd,
+    handle: GemHandle,
+    address: u64,
+    offset: u64,
+    size: u64,
+    flags: MapFlags,
+) -> io::Result<()> {
+    gem_va(file, handle, VA_OP_REPLACE, address, offset, size, flags.bits())
 }
 
 /// Takes a buffer's GPU address back.

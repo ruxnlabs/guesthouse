@@ -122,6 +122,8 @@ When enabled, the AMD driver will list hardware decoders (`hevc` and `h264` via 
 | `GUESTHOUSE_AMD_VIDEO_REST=x` | Holds a encode session first call until the video engine has been idle x milliseconds. This makes RustDesk's codec probe run out of time and misses encoders. |
 | `GUESTHOUSE_AMD_GL_COPY=1` | Makes copying OpenGL frames slower by not calling DXGI via the AMD driver, can fix broken applications. This only applies to windows guests. |
 | `GUESTHOUSE_AMD_GIVE_WAY=1` | Gives away the card when other applications or virtual machines on the host request it, can prevent waiting if a lot of work is being requested. |
+| `GUESTHOUSE_AMD_ALWAYS_VALID=1` | Makes video memory that only one guest process uses always valid in that process's GPU address space, so its submissions don't list it. Cuts the daemon's time per submission in games that hold hundreds of buffers. Memory that later has to be shared, exported or read by the CPU is first copied to a plain buffer. |
+| `GUESTHOUSE_AMD_PACK_GUEST_PAGES=1` | Packs the guest-RAM buffers each process maps into a few dma-bufs, so its submissions list a few buffers instead of one per buffer. Needs `/dev/udmabuf`. |
 
 ## Intel
 
