@@ -72,6 +72,8 @@ m=$work/mesa
 mkdir -p "$m/DEBIAN" "$m/usr/share/vulkan/icd.d" "$m/usr/lib/aarch64-linux-gnu/gbm" "$m/etc/guesthouse" \
 	"$m/usr/lib/pvg-mesa" "$m/usr/lib/udev/rules.d" "$m/etc/glvnd/egl_vendor.d"
 ln -s /run/pvg-mesa/10_pvg.json "$m/etc/glvnd/egl_vendor.d/10_pvg.json"
+# GLX's vendor where glvnd opens it, through /run as the EGL vendor file (egl-vendor).
+ln -s /run/pvg-mesa/libGLX_pvg.so.0 "$m/usr/lib/aarch64-linux-gnu/libGLX_pvg.so.0"
 cp -a "$in/stage/opt" "$m/"
 # Ubuntu's libgbm serves every process (vm-mesa.sh); headers and pkg-config
 # files are for builds, which the guest does not do against ours.

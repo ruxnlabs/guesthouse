@@ -61,6 +61,8 @@ m=$work/mesa
 mkdir -p "$m/usr/share/vulkan/icd.d" "$m/usr/lib64/gbm" "$m/etc/guesthouse" \
 	"$m/usr/lib/pvg-mesa" "$m/usr/lib/udev/rules.d" "$m/etc/glvnd/egl_vendor.d"
 ln -s /run/pvg-mesa/10_pvg.json "$m/etc/glvnd/egl_vendor.d/10_pvg.json"
+# GLX's vendor where glvnd opens it, through /run as the EGL vendor file (egl-vendor).
+ln -s /run/pvg-mesa/libGLX_pvg.so.0 "$m/usr/lib64/libGLX_pvg.so.0"
 cp -a "$in/stage/opt" "$m/"
 rm -f "$m"/opt/pvg-mesa/lib/libgbm.so*
 rm -rf "$m/opt/pvg-mesa/include" "$m/opt/pvg-mesa/lib/pkgconfig" "$m/opt/pvg-mesa/share/pkgconfig"
