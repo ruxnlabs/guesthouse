@@ -274,6 +274,7 @@ mod tests {
             start_with_pc: false,
             graphics: "guarded".into(),
             guest_graphics: None,
+            memory_give_back: false,
             remote_port: None,
             shared_folder: None,
             shared_folder_read_only: false,

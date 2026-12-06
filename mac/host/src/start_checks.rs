@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 pub const TIGHT_LEFTOVER_MB: i64 = 4096;
 /// What the Mac keeps free when a machine starts (against what is free now).
 pub const HEADROOM_MB: i64 = 1024;
+/// The least a machine that gives its free memory back is judged to need next to the machines that
+/// run: it takes memory from the Mac only as its guest touches it, and gives back what the guest
+/// frees.
+pub const GIVE_BACK_BASE_MB: i64 = 4096;
 /// Margin on top of what a disk can still grow by.
 const DISK_MARGIN_BYTES: i64 = 2_000_000_000;
 /// Below this much free space on the Mac a machine does not start at all. Above it, a disk that
@@ -29,20 +33,28 @@ const BYTES_PER_GB: i64 = 1_000_000_000;
 #[serde(tag = "check", rename_all = "snake_case")]
 pub enum Check {
     /// Starting `machine` while others run: against the host's memory less theirs and the Mac's own.
+    /// A machine that gives its free memory back (`give_back`) is judged by its base need
+    /// (`base_need_mb`), not its whole size.
     Memory {
         machine: String,
         wanted_mb: i64,
         host_mb: i64,
         #[serde(default)]
         running: Vec<Running>,
+        #[serde(default)]
+        give_back: bool,
     },
-    /// Against what is free now. `available_mb` is none when the Mac would not say.
+    /// Against what is free now. `available_mb` is none when the Mac would not say. A machine
+    /// that gives its free memory back (`give_back`) is not judged here: it takes memory only as
+    /// its guest touches it, and macOS makes room for that the way it does for any program.
     MemoryNow {
         machine: String,
         wanted_mb: i64,
         available_mb: Option<i64>,
         #[serde(default)]
         running_mb: i64,
+        #[serde(default)]
+        give_back: bool,
     },
     /// The disk can grow from `on_disk_bytes` to `size_bytes`; `free_bytes` is what the Mac has.
     Disk { machine: String, size_bytes: i64, on_disk_bytes: i64, free_bytes: i64 },
@@ -62,26 +74,48 @@ pub fn memory_words(mb: i64) -> String {
     if (gb - gb.round()).abs() < 0.05 { format!("{} GB", gb.round() as i64) } else { format!("{gb:.1} GB") }
 }
 
+/// What a machine set to `memory_mb` that gives its free memory back is judged to need next to the
+/// machines that run: half of it, at least `GIVE_BACK_BASE_MB`, and never more than all of it.
+pub fn base_need_mb(memory_mb: i64) -> i64 {
+    (memory_mb / 2).max(GIVE_BACK_BASE_MB).min(memory_mb)
+}
+
 fn spare_mb(host_mb: i64, running_mb: i64) -> i64 {
     (host_mb - running_mb - TIGHT_LEFTOVER_MB).max(0)
 }
 
+/// `set_mb` is the machine's whole size when it gives its free memory back and `wanted_mb` is only
+/// its base need; the sentence then says both.
 fn memory_problem(
     machine: &str,
     wanted_mb: i64,
+    set_mb: Option<i64>,
     spare: i64,
     running: Option<&str>,
     running_mb: i64,
     start_anyway: bool,
 ) -> Value {
-    let message = match running {
-        Some(other) => format!(
+    let message = match (running, set_mb) {
+        (Some(other), Some(set)) => format!(
+            "{machine} is set to {} and gives back what it does not use, but needs at least {}, and this Mac has {} to spare, because {other} is running with {}. Shut {other} down, or give {machine} less.",
+            memory_words(set),
+            memory_words(wanted_mb),
+            memory_words(spare),
+            memory_words(running_mb)
+        ),
+        (None, Some(set)) => format!(
+            "{machine} is set to {} and gives back what it does not use, but needs at least {}, and this Mac has {} to spare. Shut a machine down, or give {machine} less.",
+            memory_words(set),
+            memory_words(wanted_mb),
+            memory_words(spare)
+        ),
+        (Some(other), None) => format!(
             "{machine} is set to {} and this Mac has {} to spare, because {other} is running with {}. Shut {other} down, or give {machine} less.",
             memory_words(wanted_mb),
             memory_words(spare),
             memory_words(running_mb)
         ),
-        None => format!(
+        (None, None) => format!(
             "{machine} is set to {} and this Mac has {} to spare. Give {machine} less.",
             memory_words(wanted_mb),
             memory_words(spare)
@@ -99,28 +133,33 @@ fn memory_problem(
 /// `{"warning": null | "..."}`.
 pub fn judge(check: &Check) -> Value {
     match check {
-        Check::Memory { machine, wanted_mb, host_mb, running } => {
+        Check::Memory { machine, wanted_mb, host_mb, running, give_back } => {
             let running_mb: i64 = running.iter().map(|r| r.memory_mb).sum();
             // Alone, the core's own limit is the one that matters.
             if running_mb <= 0 {
                 return json!({"problem": null});
             }
             let spare = spare_mb(*host_mb, running_mb);
-            if *wanted_mb <= spare {
+            let needed = if *give_back { base_need_mb(*wanted_mb) } else { *wanted_mb };
+            if needed <= spare {
                 return json!({"problem": null});
             }
             let name = (running.len() == 1).then(|| running[0].name.as_str());
-            memory_problem(machine, *wanted_mb, spare, name, running_mb, false)
+            let set = give_back.then_some(*wanted_mb);
+            memory_problem(machine, needed, set, spare, name, running_mb, false)
         }
-        Check::MemoryNow { machine, wanted_mb, available_mb, running_mb } => {
+        Check::MemoryNow { machine, wanted_mb, available_mb, running_mb, give_back } => {
             let Some(available) = available_mb else {
                 return json!({"problem": null});
             };
+            if *give_back {
+                return json!({"problem": null});
+            }
             let spare = (available - HEADROOM_MB).max(0);
             if *wanted_mb <= spare {
                 return json!({"problem": null});
             }
-            memory_problem(machine, *wanted_mb, spare, None, *running_mb, true)
+            memory_problem(machine, *wanted_mb, None, spare, None, *running_mb, true)
         }
         Check::Disk { machine, size_bytes, on_disk_bytes, free_bytes } => {
             let free_gb = free_bytes / BYTES_PER_GB;

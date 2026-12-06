@@ -121,3 +121,51 @@ fn memory_is_said_in_whole_gigabytes_or_one_decimal() {
 fn a_request_that_is_not_a_check_is_an_error_not_a_guess() {
     assert!(run(json!({"check": "nothing"}))["error"].is_string());
 }
+
+#[test]
+fn a_machine_that_gives_memory_back_is_judged_by_its_base_need_next_to_others() {
+    assert_eq!(base_need_mb(16384), 8192);
+    assert_eq!(base_need_mb(8192), 4096);
+    assert_eq!(base_need_mb(6144), 4096);
+    assert_eq!(base_need_mb(2048), 2048);
+    let check = |wanted: i64, give_back: bool| {
+        run(json!({"check": "memory", "machine": "F", "wanted_mb": wanted, "host_mb": 24576,
+            "running": [{"name": "W", "memory_mb": 12288}], "give_back": give_back}))["problem"]
+            .clone()
+    };
+    // 24 GB Mac, 12 GB held by W, 8 GB to spare: 16 GB set does not fit, its base need of 8 GB does.
+    assert!(check(16384, false).is_object());
+    assert_eq!(check(16384, true), Value::Null);
+    // 20 GB set: its base need of 10 GB does not fit; the sentence says both numbers.
+    let tight = check(20480, true);
+    assert_eq!(tight["wanted_mb"], 10240);
+    assert_eq!(tight["spare_mb"], 8192);
+    assert_eq!(tight["start_anyway"], false, "still a stop, as for any machine");
+    let message = tight["message"].as_str().unwrap();
+    assert!(message.contains("set to 20 GB and gives back"));
+    assert!(message.contains("needs at least 10 GB"));
+    assert!(message.contains("because W is running with 12 GB"));
+    // Alone it is not judged here, as before.
+    assert_eq!(
+        run(
+            json!({"check": "memory", "machine": "F", "wanted_mb": 65536, "host_mb": 16384, "give_back": true})
+        )["problem"],
+        Value::Null
+    );
+}
+
+#[test]
+fn a_machine_that_gives_memory_back_is_not_held_to_what_is_free_now() {
+    let check = |available: i64, give_back: bool| {
+        run(json!({"check": "memory_now", "machine": "F", "wanted_mb": 16384, "available_mb": available,
+            "give_back": give_back}))["problem"]
+            .clone()
+    };
+    assert_eq!(check(2048, true), Value::Null);
+    assert_eq!(check(0, true), Value::Null);
+    // Without the switch, or without the key, as before.
+    assert!(check(2048, false).is_object());
+    let before = run(json!({"check": "memory_now", "machine": "F", "wanted_mb": 8192, "available_mb": 6144}));
+    assert!(before["problem"].is_object());
+    assert!(!before["problem"]["message"].as_str().unwrap().contains("gives back"));
+}

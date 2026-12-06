@@ -10,6 +10,7 @@ fn launch() -> Launch {
         sound_on: true,
         tso: false,
         guest_graphics: None,
+        memory_give_back: false,
         cores: 4,
         memory_mb: 6144,
         disk: "/m/win/win.img".into(),
@@ -655,4 +656,30 @@ fn tpm_adds_emulator_chardev_and_tis_device_last() {
         "-device".to_owned(),
         "tpm-tis-device,tpmdev=tpm0".to_owned(),
     ]));
+}
+
+/// A Linux machine that asks for its memory to be given back gets the balloon after every other
+/// device, so no device before it moves on the bus; without the key, and for any other kind, the
+/// line is as before.
+#[test]
+fn a_linux_machine_that_gives_memory_back_gets_the_balloon_last_and_nothing_moves() {
+    let linux = Launch {
+        kind: LINUX.into(),
+        tso: true,
+        guest_graphics: Some("kosm".into()),
+        tpm_socket: Some("/s/Run/win/tpm.sock".into()),
+        extra_disks: vec![ExtraDiskLaunch { path: "/m/win/extra.img".into(), read_only: false }],
+        ..guarded()
+    };
+    let plain = qemu_args(&linux);
+    assert!(!plain.iter().any(|arg| arg.contains("balloon")));
+    let given = qemu_args(&Launch { memory_give_back: true, ..linux.clone() });
+    let mut want = plain.clone();
+    want.extend(["-device", BALLOON_DEVICE].map(String::from));
+    assert_eq!(given, want);
+    assert_eq!(BALLOON_DEVICE, "virtio-balloon-pci,id=balloon,free-page-reporting=on,deflate-on-oom=on");
+    for kind in ["windows", "Linux", "other"] {
+        let other = Launch { kind: kind.into(), memory_give_back: true, ..guarded() };
+        assert!(!qemu_args(&other).iter().any(|arg| arg.contains("balloon")), "{kind}");
+    }
 }

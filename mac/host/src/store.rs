@@ -121,6 +121,10 @@ struct Settings {
     /// guest is told nothing and keeps its own; a value that is neither stops the start.
     #[serde(default)]
     guest_graphics: Option<String>,
+    /// A Linux machine gives the memory its guest has free back to the Mac
+    /// (`launch::BALLOON_DEVICE`). Off without the key; no window sets it yet.
+    #[serde(default)]
+    memory_give_back: bool,
     /// Host folder shared with this machine, or absent for none.
     #[serde(default)]
     shared_folder: Option<String>,
@@ -191,6 +195,9 @@ pub struct Machine {
     pub graphics: String,
     /// A Linux machine's way to the GPU as its file says (`guest_graphics`), if it says one.
     pub guest_graphics: Option<String>,
+    /// Whether a Linux machine gives its guest's free memory back to the Mac (`memory_give_back`):
+    /// its start then needs less memory free than its whole size.
+    pub memory_give_back: bool,
     /// The port the screen is shared on, once one has been chosen for this machine.
     pub remote_port: Option<u16>,
     /// Host folder shared with this machine, if set.
@@ -282,6 +289,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
     };
     // Only a Linux machine has a way to the GPU.
     let guest_graphics = settings.guest_graphics.filter(|_| settings.kind == crate::launch::LINUX);
+    let memory_give_back = settings.kind == crate::launch::LINUX && settings.memory_give_back;
     let shared_folder = settings.shared_folder.filter(|path| !path.is_empty());
     let share_address = if shared_folder.is_some() && settings.kind == crate::launch::WINDOWS {
         crate::share::existing_share_key(folder).map(|key| guesthouse_share_core::share_address(&key))
@@ -327,6 +335,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         start_with_pc: settings.start_with_pc,
         graphics: settings.graphics.name().to_string(),
         guest_graphics,
+        memory_give_back,
         remote_port: settings.remote_port,
         shared_folder,
         shared_folder_read_only: settings.shared_folder_read_only,
@@ -516,6 +525,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         // Asked for here; the agent leaves it off when its QEMU does not know it.
         tso: settings.kind == crate::launch::LINUX && settings.tso,
         guest_graphics: settings.guest_graphics.clone().filter(|_| settings.kind == crate::launch::LINUX),
+        memory_give_back: settings.kind == crate::launch::LINUX && settings.memory_give_back,
         host_socket: run_dir.join("host.sock"),
         host_control: run_dir.join("control.sock"),
         cores: settings.cores,
@@ -858,6 +868,35 @@ mod tests {
         assert!(!tso("off"));
         assert!(!tso("none"));
         assert!(!tso("win"));
+    }
+
+    #[test]
+    fn only_a_linux_machine_whose_file_says_memory_give_back_true_gets_the_balloon() {
+        let store = scratch();
+        let machines = store.join("Machines");
+        for (id, kind, key) in [
+            ("on", "linux", r#", "memory_give_back": true"#),
+            ("off", "linux", r#", "memory_give_back": false"#),
+            ("none", "linux", ""),
+            ("win", "windows", r#", "memory_give_back": true"#),
+        ] {
+            add_machine(
+                &machines,
+                id,
+                &format!(
+                    r#"{{"name": "{id}", "kind": "{kind}", "cores": 1, "memory_mb": 1, "disk": "d",
+                        "firmware_code": "c", "firmware_vars": "v"{key}}}"#
+                ),
+            );
+        }
+        let both = |id: &str| {
+            let machine = find(&machines, id).unwrap();
+            (machine.memory_give_back, machine.launch.unwrap().memory_give_back)
+        };
+        assert_eq!(both("on"), (true, true));
+        assert_eq!(both("off"), (false, false));
+        assert_eq!(both("none"), (false, false));
+        assert_eq!(both("win"), (false, false));
     }
 
     #[test]

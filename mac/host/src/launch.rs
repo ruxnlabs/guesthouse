@@ -16,7 +16,9 @@
 //! (`RELATIVE_MOUSE`). Both get a sound card (`SOUND_CARD`) and the clipboard's port last.
 //! A Linux machine whose `machine.json` asks for it runs its processors in x86's memory
 //! ordering (`Launch::tso`), and is told so (`TSO_FILE`). One whose `machine.json` names its way to
-//! the GPU is told that last (`guest_graphics::FILE`).
+//! the GPU is told that last (`guest_graphics::FILE`). One whose `machine.json` says
+//! `"memory_give_back": true` gets a balloon that reports the guest's free memory
+//! (`BALLOON_DEVICE`), after every other device.
 
 use crate::guest_graphics::{FILE as GUEST_GRAPHICS_FILE, VALUES as GUEST_GRAPHICS};
 use guesthouse_basics::text::qemu_value;
@@ -61,6 +63,13 @@ pub const SHARE_MOUNT_TAG: &str = "guesthouse-share";
 /// `1`, there only when they do. Only then may the guest turn off the ordering FEX makes for x86
 /// programs.
 pub const TSO_FILE: &str = "opt/com.ruxn.guesthouse/tso";
+
+/// A Linux machine's balloon, when its `machine.json` asks for memory to be given back
+/// (`Launch::memory_give_back`). The guest reports blocks of memory it has free (free page
+/// reporting, 2 MiB blocks in Linux), and QEMU gives them back to the Mac
+/// (qemu/mac/patches/0014-physmem-darwin-discard.patch). With deflate-on-oom the guest takes
+/// back from the balloon what it needs before it runs out, so an inflated balloon never starves it.
+pub const BALLOON_DEVICE: &str = "virtio-balloon-pci,id=balloon,free-page-reporting=on,deflate-on-oom=on";
 
 /// QEMU's accelerator, and the same with every processor in the Mac's TSO mode, x86's ordering of
 /// loads and stores (qemu/mac/patches/0013-hvf-tso.patch).
@@ -189,6 +198,10 @@ pub struct Launch {
     /// A Linux machine's way to the GPU, `pvg` or `kosm` (`guest_graphics::VALUES`), from
     /// `machine.json` or the app's start. None tells the guest nothing. Not passed to other guests.
     pub guest_graphics: Option<String>,
+    /// Whether a Linux machine gets the balloon (`BALLOON_DEVICE`) that gives the memory its guest
+    /// has free back to the Mac, from `machine.json`'s `memory_give_back`. Not passed to other
+    /// guests.
+    pub memory_give_back: bool,
     pub cores: u32,
     pub memory_mb: u64,
     pub disk: PathBuf,
@@ -488,6 +501,11 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
             "-device",
             "tpm-tis-device,tpmdev=tpm0",
         ]);
+    }
+    // After every other device, so that turning it on moves none of them on the bus: a Linux
+    // guest names its network card by its slot.
+    if linux && launch.memory_give_back {
+        add(&["-device", BALLOON_DEVICE]);
     }
     args
 }

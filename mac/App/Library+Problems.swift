@@ -24,13 +24,13 @@ extension Library {
         let running = machines.filter { $0.id != machine.id && status(of: $0).isAlive }
         let held = Problem.from(core: Core.startCheck([
             "check": "memory", "machine": machine.name, "wanted_mb": machine.memoryMB, "host_mb": ThisMac.memoryMB,
-            "running": running.map { ["name": $0.name, "memory_mb": $0.memoryMB] },
+            "running": running.map { ["name": $0.name, "memory_mb": $0.memoryMB] }, "give_back": machine.memoryGiveBack,
         ]))
         if let held { return held }
         return Problem.from(core: Core.startCheck([
             "check": "memory_now", "machine": machine.name, "wanted_mb": machine.memoryMB,
             "available_mb": ThisMac.availableMB as Any? ?? NSNull(),
-            "running_mb": running.reduce(0) { $0 + $1.memoryMB },
+            "running_mb": running.reduce(0) { $0 + $1.memoryMB }, "give_back": machine.memoryGiveBack,
         ]))
     }
 
