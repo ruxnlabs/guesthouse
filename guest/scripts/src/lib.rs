@@ -20,6 +20,7 @@ mod guest_tools;
 mod handover;
 mod host_rules;
 mod nv_files;
+mod nv_profiles;
 mod nv_store;
 mod pair_answer;
 mod screen;
