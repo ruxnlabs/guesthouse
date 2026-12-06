@@ -74,6 +74,9 @@ pub struct Config {
     pub limits: MemoryLimits,
     /// Tell the guest it may send without waiting. The guest reads this once, as it boots.
     pub async_messages: bool,
+    /// Lab only: a first CPU lock keeps the allocation in video memory and lays it into the window.
+    /// See `session/window_lock.rs`.
+    pub lab_vram_lock: bool,
     /// Tell the guest to keep a locked allocation's CPU view until the allocation is destroyed.
     /// A lock's address never changes here, so this costs the host nothing.
     pub keep_cpu_views: bool,
@@ -90,6 +93,7 @@ impl Config {
         Self {
             limits,
             async_messages: false,
+            lab_vram_lock: false,
             keep_cpu_views: true,
             frame_wait: Self::FRAME_WAIT,
             copy_order: CopyOrder::Blocking,

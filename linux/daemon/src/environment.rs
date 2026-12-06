@@ -27,9 +27,23 @@ pub fn keep_cpu_views(value: Option<&str>) -> bool {
     value != Some("1")
 }
 
+/// Whether the guest is told it may send submissions, GPU waits and signals without waiting for a
+/// reply each, from `GUESTHOUSE_ASYNC_MESSAGES`. Only `1` turns it on.
+pub fn async_messages(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn async_messages_only_with_one() {
+        assert!(async_messages(Some("1")));
+        assert!(!async_messages(None));
+        assert!(!async_messages(Some("0")));
+        assert!(!async_messages(Some("yes")));
+    }
 
     #[test]
     fn ram_defaults_when_unset_or_unreadable() {
