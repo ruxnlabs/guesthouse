@@ -254,6 +254,8 @@ impl Resource {
             surface: self.surface(),
             gpu_cached: false,
             kind: MemoryKind(self.usage),
+            // Taken up only with GUESTHOUSE_INTEL_VRAM_LOCK=1, which no Intel card has been tried with.
+            cpu_in_video: true,
         }
     }
 

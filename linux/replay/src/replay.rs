@@ -92,6 +92,8 @@ fn build_session(recording: &Recording<'_>) -> Result<ReplaySession, BadRecordin
         // A replay has no GPU to wait for, and its fences move only when the recording says.
         frame_wait: Duration::ZERO,
         copy_order: CopyOrder::Blocking,
+        // A replay has no QEMU to lay video memory into the window.
+        vram_lock: false,
     };
     let memory = SparseMemory::new(WINDOW_BASE + recording.number("window_size")?);
     Ok(Session::new(RecordedAnswers::new(facts), memory, config))

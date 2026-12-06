@@ -88,6 +88,8 @@ pub struct StandIn {
     pub memory_starts: HashMap<MemoryId, Vec<u8>>,
     /// Set to make every export fail.
     pub refuse_exports: bool,
+    /// What [`Backend::describe_allocation`] says of `cpu_in_video` for every allocation.
+    pub cpu_in_video: bool,
     /// Memory adopted from host pages: its size, and the file's ranges when it came with its file.
     pub adopted: Vec<(u64, Option<Vec<FileRange>>)>,
     /// The memory of those that every space maps, which a real backend gives each space its own of.
@@ -214,6 +216,7 @@ impl StandIn {
             slot_copy_status: Status::SUCCESS,
             memory_starts: HashMap::new(),
             refuse_exports: false,
+            cpu_in_video: false,
             adopted: Vec::new(),
             adopted_for_every_space: Vec::new(),
             ring_tiling: None,
@@ -533,6 +536,7 @@ impl Backend for StandIn {
             surface,
             gpu_cached: private.get(16).is_some_and(|&byte| byte != 0),
             kind: MemoryKind(field(private, KIND_FIELD)),
+            cpu_in_video: self.cpu_in_video,
         }
     }
 

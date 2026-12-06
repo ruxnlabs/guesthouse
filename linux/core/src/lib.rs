@@ -39,6 +39,7 @@ pub use guest_ranges::{GUEST_RANGE_GRAIN, GuestRanges};
 pub use handles::HandleCounter;
 pub use pending::Waiting;
 pub use session::{
-    Answer, HeldReply, ReplyTicket, Session, TableSizes, VideoUse, WINDOW_MAP_EVENT, WindowMap,
+    Answer, HeldReply, OPEN_FLAG_WINDOW_MAPS, ReplyTicket, Session, TableSizes, VideoUse,
+    WINDOW_RESTORED_EVENT, WindowEvent,
 };
 pub use timing::{HeldFor, Stage, Timings};

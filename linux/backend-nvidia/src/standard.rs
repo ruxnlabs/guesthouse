@@ -143,6 +143,7 @@ pub fn shape(surface: &StandardSurface) -> Option<AllocationShape> {
         }),
         gpu_cached: false,
         kind: MemoryKind::PLAIN,
+        cpu_in_video: false,
     })
 }
 

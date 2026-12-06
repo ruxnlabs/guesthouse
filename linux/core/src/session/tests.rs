@@ -725,6 +725,7 @@ mod allocations {
             surface: Some(tiled),
             gpu_cached: false,
             kind: MemoryKind::PLAIN,
+            cpu_in_video: false,
         };
         session.backend_mut().standard_shape = Some(shape);
         let mut describe = message(Command::DescribeStandardAllocation, 0x40);

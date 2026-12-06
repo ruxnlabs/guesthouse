@@ -27,10 +27,13 @@ pub fn keep_cpu_views(value: Option<&str>) -> bool {
     value != Some("1")
 }
 
-/// Whether the guest is told it may send submissions, GPU waits and signals without waiting for a
-/// reply each, from `GUESTHOUSE_ASYNC_MESSAGES`. Only `1` turns it on.
-pub fn async_messages(value: Option<&str>) -> bool {
-    value == Some("1")
+/// A switch with a default: `1` turns it on, `0` off, and anything else leaves the default.
+pub fn switch(value: Option<&str>, default: bool) -> bool {
+    match value {
+        Some("1") => true,
+        Some("0") => false,
+        _ => default,
+    }
 }
 
 #[cfg(test)]
@@ -38,11 +41,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn async_messages_only_with_one() {
-        assert!(async_messages(Some("1")));
-        assert!(!async_messages(None));
-        assert!(!async_messages(Some("0")));
-        assert!(!async_messages(Some("yes")));
+    fn a_switch_is_its_default_unless_one_or_zero() {
+        assert!(switch(Some("1"), false));
+        assert!(!switch(Some("0"), true));
+        assert!(switch(None, true));
+        assert!(!switch(None, false));
+        assert!(switch(Some("yes"), true));
+        assert!(!switch(Some("yes"), false));
     }
 
     #[test]

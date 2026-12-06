@@ -69,6 +69,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     pub(super) fn destroy_process(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
         let process = MessageHeader::process_of(message)?;
         self.end_process(process);
+        self.note_window_counts(&format!("as process {process:#x} ended"));
         answer_status(Status::SUCCESS, out);
         Ok(())
     }

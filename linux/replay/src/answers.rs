@@ -203,6 +203,7 @@ impl Backend for RecordedAnswers {
                 surface: None,
                 gpu_cached: false,
                 kind: MemoryKind::PLAIN,
+                cpu_in_video: false,
             };
         }
         let (_, index) = self.vendor_entries[self.next_described % self.vendor_entries.len()];
@@ -214,6 +215,7 @@ impl Backend for RecordedAnswers {
                 surface: None,
                 gpu_cached: false,
                 kind: MemoryKind::PLAIN,
+                cpu_in_video: false,
             };
         }
         let size = CreateAllocationAnswer::size_of_entry(&self.expected, index).unwrap_or(0);
@@ -232,7 +234,14 @@ impl Backend for RecordedAnswers {
                 colour: 0,
             }
         });
-        AllocationShape { size, exact_size: size, surface, gpu_cached: false, kind: MemoryKind::PLAIN }
+        AllocationShape {
+            size,
+            exact_size: size,
+            surface,
+            gpu_cached: false,
+            kind: MemoryKind::PLAIN,
+            cpu_in_video: false,
+        }
     }
 
     fn finish_allocation_data(&mut self, private: &mut [u8], _size: u64) {

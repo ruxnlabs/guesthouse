@@ -52,6 +52,9 @@ const HEAP_TYPES: usize = 0x20;
 // type picks a memory domain here.
 /// Each heap type is a number below this.
 const HEAP_TYPE_LIMIT: u8 = 0xA;
+/// The heap type of segment 0, the CPU-visible local video memory. An allocation that asks for it
+/// first is one the guest's driver means its CPU to reach through the BAR.
+const HEAP_CPU_VISIBLE_VIDEO: u8 = 1;
 const SIZE_64: usize = 0x68;
 const SURFACE_COUNT: usize = 0x88;
 /// The guest's [`index_xor_sum`] over the claimed size. Zero means the guest sent none.
@@ -245,6 +248,7 @@ pub fn shape(data: &[u8]) -> AllocationShape {
             surface: None,
             gpu_cached: false,
             kind: MemoryKind::PLAIN,
+            cpu_in_video: false,
         };
     };
     let grain = u64::from(allocation.alignment).max(PAGE);
@@ -269,7 +273,17 @@ pub fn shape(data: &[u8]) -> AllocationShape {
         gpu_cached: true,
         // The swizzle mode, so the allocation path can tile the host buffer to match.
         kind: first.map_or(MemoryKind::PLAIN, |surface| MemoryKind(surface.swizzle_mode)),
+        // The guest's driver put it where its CPU reaches video memory through the BAR, as on a PC,
+        // so a CPU lock can leave it there. See the core's `window_lock`.
+        cpu_in_video: allocation.heap_types.first() == Some(&HEAP_CPU_VISIBLE_VIDEO),
     }
+}
+
+/// [`shape`] for a card: an APU's video memory is system RAM with no BAR to lay into the window.
+pub fn shape_on(data: &[u8], is_apu: bool) -> AllocationShape {
+    let mut shape = shape(data);
+    shape.cpu_in_video &= !is_apu;
+    shape
 }
 
 #[cfg(test)]
@@ -402,6 +416,19 @@ mod tests {
     fn the_wide_size_is_used_when_the_flag_says() {
         let data = Builder { size: 0x2_0000_0000, wide_size: true, ..Builder::default() }.build();
         assert_eq!(parse(&data).unwrap().size, 0x2_0000_0000);
+    }
+
+    #[test]
+    fn only_cpu_visible_video_memory_first_and_not_on_an_apu_stays_in_video_for_the_cpu() {
+        let visible = Builder { heap_types: vec![1, 3], ..Builder::default() }.build();
+        let system_first = Builder { heap_types: vec![3, 1], ..Builder::default() }.build();
+        let none = Builder { heap_types: vec![], ..Builder::default() }.build();
+        assert!(shape(&visible).cpu_in_video);
+        assert!(shape_on(&visible, false).cpu_in_video);
+        assert!(!shape_on(&visible, true).cpu_in_video);
+        assert!(!shape(&system_first).cpu_in_video);
+        assert!(!shape(&none).cpu_in_video);
+        assert!(!shape(&[0; 4]).cpu_in_video, "data the kernel would refuse");
     }
 
     #[test]

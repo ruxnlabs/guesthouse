@@ -155,14 +155,19 @@ pub trait GuestMemory {
     /// Unmaps a buffer from [`Self::host_buffer`]. The file stays for whoever still holds it.
     fn release_host_buffer(&mut self, _address: u64, _size: u64) {}
 
-    /// Lab only: lays `length` bytes of `file` over this process's view of the window at `address`,
-    /// so reads and writes there reach the file from then on. See the core's `window_lock`.
+    /// Lays `length` bytes of `file` over this process's view of the window at `address`, so reads
+    /// and writes there reach the file from then on. See the core's `window_lock`.
     fn overlay_window(
         &mut self,
         _address: u64,
         _length: u64,
         _file: std::os::fd::BorrowedFd<'_>,
     ) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Puts the window's own pages back over a range [`Self::overlay_window`] laid a file over.
+    fn restore_window(&mut self, _address: u64, _length: u64) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
 }

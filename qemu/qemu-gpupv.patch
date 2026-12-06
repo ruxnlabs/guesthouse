@@ -13046,9 +13046,9 @@ index 9b791c0..76683d8 100644
 -- 
 2.56.1
 
-From ec014bcd793bf1807379c9e9bc9dc3717f5c22f1 Mon Sep 17 00:00:00 2001
+From 1708092d191e7654218e12490b4fbc620bb3f828 Mon Sep 17 00:00:00 2001
 From: xnixy <x@ruxn.com>
-Date: Sun, 6 Dec 2026 06:36:06 -0800
+Date: Sun, 6 Dec 2026 07:03:59 -0800
 Subject: [PATCH] hw/hyperv: lay a backend's file over the GPU-PV window
 
 The backend can keep memory the guest locks for its CPU in video memory
@@ -13058,77 +13058,156 @@ SCM_RIGHTS. QEMU maps the file over its own mapping of the window there
 with MAP_FIXED, so KVM shows the guest the file's pages from then on.
 The event is handled in channel order, so the reply that follows it
 reaches the guest after the pages are in place.
+
+GPUPV_EVT_WINDOW_RESTORE puts the window's own pages back over a range
+when the backend frees the memory, and QEMU answers it with
+GPUPV_EVT_WINDOW_RESTORED, after which the backend may hand the range
+out again. GPUPV_OPEN_WINDOW_MAPS on the channel open event tells the
+backend QEMU knows these, so a backend never keeps memory in the window
+with a QEMU that doesn't.
 ---
- hw/hyperv/gpupv.c | 54 +++++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 54 insertions(+)
+ hw/hyperv/gpupv.c | 127 +++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 126 insertions(+), 1 deletion(-)
 
 diff --git a/hw/hyperv/gpupv.c b/hw/hyperv/gpupv.c
-index 48897fb..ba6b192 100644
+index 48897fb..5047a31 100644
 --- a/hw/hyperv/gpupv.c
 +++ b/hw/hyperv/gpupv.c
-@@ -56,6 +56,15 @@
+@@ -40,6 +40,7 @@
+ #include "hw/pci/pci_device.h"
+ #include "system/address-spaces.h"
+ #include "system/hostmem.h"
++#include "system/ramblock.h"
+ #include "qom/object.h"
+ 
+ #define GPUPV_GLOBAL_GUID   "dde9cbc0-5060-4436-9448-ea1254a5d177"
+@@ -56,6 +57,25 @@
  #define GPUPV_EVT_CLOSE     0xf002
  #define GPUPV_EVT_RESET     0xf003
  #define GPUPV_EVT_ARENA     0xf010
 +/*
-+ * GPUPV_EVT_WINDOW_MAP, from the backend only, carries {uint64 guest
-+ * physical address, uint64 length} inside the shared window and a file
-+ * descriptor (a dma-buf of video memory). Its pages are laid over QEMU's own
-+ * mapping of the window there with MAP_FIXED, so KVM shows the guest the file's
-+ * pages from then on. Handled in channel order, so a lock's reply that follows
-+ * it on the same channel reaches the guest after the pages are in place.
++ * GPUPV_EVT_WINDOW_MAP, from the backend only, carries {uint64 guest physical
++ * address, uint64 length} inside the shared window and a file descriptor (a
++ * dma-buf of video memory). Its pages are laid over QEMU's own mapping of the
++ * window there with MAP_FIXED, so KVM shows the guest the file's pages from
++ * then on. Handled in channel order, so a lock's reply that follows it on the
++ * same channel reaches the guest after the pages are in place.
++ *
++ * GPUPV_EVT_WINDOW_RESTORE, from the backend only, carries {uint64 address,
++ * uint64 length} and puts the window's own pages back over the range. QEMU
++ * answers it on the same channel with GPUPV_EVT_WINDOW_RESTORED {uint64
++ * address}, after which the backend may hand the range out again.
++ *
++ * GPUPV_OPEN_WINDOW_MAPS on GPUPV_EVT_OPEN tells the backend QEMU knows these.
 + */
-+#define GPUPV_EVT_WINDOW_MAP 0xf011
++#define GPUPV_EVT_WINDOW_MAP      0xf011
++#define GPUPV_EVT_WINDOW_RESTORE  0xf012
++#define GPUPV_EVT_WINDOW_RESTORED 0xf013
++#define GPUPV_OPEN_WINDOW_MAPS    0x100
  
  #define GPUPV_MAX_FRAME     (4 * 1024 * 1024)
  /* The most of the backend's frames held for the guest. Past it the socket is not read. */
-@@ -255,6 +264,45 @@ static void gpupv_map_arena(GpupvChannel *s, const uint8_t *data, uint32_t len)
+@@ -255,6 +275,99 @@ static void gpupv_map_arena(GpupvChannel *s, const uint8_t *data, uint32_t len)
      info_report("gpupv: arena of 0x%" PRIx64 " bytes at 0x%" PRIx64, size, base);
  }
  
 +/* The channel with the shared window, which GPUPV_EVT_WINDOW_MAP lays files over. */
 +static GpupvChannel *gpupv_window_owner;
 +
-+static void gpupv_window_map(GpupvChannel *s, const uint8_t *data, uint32_t len)
++/* The window's memory, if QEMU can lay files over it and put its pages back. */
++static MemoryRegion *gpupv_window_region(void)
 +{
 +    GpupvChannel *w = gpupv_window_owner;
-+    uint64_t address, length, offset;
 +    MemoryRegion *mr;
-+    uint8_t *base;
++
++    if (!w || !w->iomem) {
++        return NULL;
++    }
++    mr = host_memory_backend_get_memory(w->iomem);
++    return memory_region_get_fd(mr) >= 0 ? mr : NULL;
++}
++
++/* The range's offset in the window, or -1 when it isn't whole pages inside it. */
++static int64_t gpupv_window_offset(MemoryRegion *mr, const uint8_t *data, uint32_t len,
++                                   uint64_t *length)
++{
++    uint64_t base = gpupv_window_owner->iomem_base;
++    uint64_t address;
++
++    if (len != 16) {
++        return -1;
++    }
++    address = ldq_le_p(data);
++    *length = ldq_le_p(data + 8);
++    if (address < base || *length == 0 || (*length & 0xfff) || (address & 0xfff) ||
++        address - base + *length > memory_region_size(mr)) {
++        error_report("gpupv: window range at 0x%" PRIx64 " of 0x%" PRIx64 " bytes is outside the window",
++                     address, *length);
++        return -1;
++    }
++    return address - base;
++}
++
++static void gpupv_window_map(GpupvChannel *s, const uint8_t *data, uint32_t len)
++{
++    MemoryRegion *mr = gpupv_window_region();
++    uint64_t length;
++    int64_t offset;
 +    void *ptr;
 +    int fd = s->arena_fd;
 +
 +    s->arena_fd = -1;
-+    if (fd < 0 || len != 16 || !w || !w->iomem) {
-+        error_report("gpupv: window map with no file, the wrong size or no window");
++    if (fd < 0 || !mr) {
++        error_report("gpupv: window map with no file or no window");
 +        if (fd >= 0) {
 +            close(fd);
 +        }
 +        return;
 +    }
-+    address = ldq_le_p(data);
-+    length = ldq_le_p(data + 8);
-+    mr = host_memory_backend_get_memory(w->iomem);
-+    if (address < w->iomem_base || length == 0 || (length & 0xfff) || (address & 0xfff) ||
-+        address - w->iomem_base + length > memory_region_size(mr)) {
-+        error_report("gpupv: window map at 0x%" PRIx64 " of 0x%" PRIx64 " bytes is outside the window",
-+                     address, length);
++    offset = gpupv_window_offset(mr, data, len, &length);
++    if (offset < 0) {
 +        close(fd);
 +        return;
 +    }
-+    offset = address - w->iomem_base;
-+    base = memory_region_get_ram_ptr(mr);
-+    ptr = mmap(base + offset, length, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
++    ptr = mmap((uint8_t *)memory_region_get_ram_ptr(mr) + offset, length, PROT_READ | PROT_WRITE,
++               MAP_SHARED | MAP_FIXED, fd, 0);
 +    close(fd);
 +    if (ptr == MAP_FAILED) {
-+        error_report("gpupv: window map at 0x%" PRIx64 ": %s", address, strerror(errno));
++        error_report("gpupv: window map at offset 0x%" PRIx64 ": %s", offset, strerror(errno));
 +    }
++}
++
++static void gpupv_window_restore(GpupvChannel *s, const uint8_t *data, uint32_t len)
++{
++    MemoryRegion *mr = gpupv_window_region();
++    uint64_t length, address;
++    int64_t offset;
++    void *ptr;
++
++    if (!mr) {
++        error_report("gpupv: window restore with no window");
++        return;
++    }
++    offset = gpupv_window_offset(mr, data, len, &length);
++    if (offset < 0) {
++        return;
++    }
++    ptr = mmap((uint8_t *)memory_region_get_ram_ptr(mr) + offset, length, PROT_READ | PROT_WRITE,
++               MAP_SHARED | MAP_FIXED, memory_region_get_fd(mr),
++               qemu_ram_get_fd_offset(mr->ram_block) + offset);
++    if (ptr == MAP_FAILED) {
++        /* Not answered, so the backend never hands the range out again. */
++        error_report("gpupv: window restore at offset 0x%" PRIx64 ": %s", offset, strerror(errno));
++        return;
++    }
++    address = cpu_to_le64(ldq_le_p(data));
++    gpupv_send_frame(s, GPUPV_EVT_WINDOW_RESTORED, 0, 0, &address, sizeof(address), NULL, 0);
 +}
 +
  static int gpupv_chr_can_read(void *opaque)
  {
      GpupvChannel *s = opaque;
-@@ -341,6 +389,11 @@ static void gpupv_chr_read(void *opaque, const uint8_t *buf, int size)
+@@ -341,6 +454,16 @@ static void gpupv_chr_read(void *opaque, const uint8_t *buf, int size)
              break;
          }
  
@@ -13137,10 +13216,25 @@ index 48897fb..ba6b192 100644
 +            g_byte_array_remove_range(s->rx, 0, sizeof(f) + len);
 +            continue;
 +        }
++        if (le16_to_cpu(f.type) == GPUPV_EVT_WINDOW_RESTORE) {
++            gpupv_window_restore(s, s->rx->data + sizeof(f), len);
++            g_byte_array_remove_range(s->rx, 0, sizeof(f) + len);
++            continue;
++        }
          if (le16_to_cpu(f.type) == GPUPV_EVT_ARENA) {
              gpupv_map_arena(s, s->rx->data + sizeof(f), len);
              g_byte_array_remove_range(s->rx, 0, sizeof(f) + len);
-@@ -408,6 +461,7 @@ static void gpupv_vmdev_realize(VMBusDevice *vdev, Error **errp)
+@@ -377,7 +500,8 @@ static int gpupv_open_channel(VMBusChannel *chan)
+ {
+     GpupvChannel *s = GPUPV_CHANNEL(vmbus_channel_device(chan));
+ 
+-    gpupv_send_frame(s, GPUPV_EVT_OPEN, 0, 0, NULL, 0, NULL, 0);
++    gpupv_send_frame(s, GPUPV_EVT_OPEN, gpupv_window_region() ? GPUPV_OPEN_WINDOW_MAPS : 0, 0,
++                     NULL, 0, NULL, 0);
+     return 0;
+ }
+ 
+@@ -408,6 +532,7 @@ static void gpupv_vmdev_realize(VMBusDevice *vdev, Error **errp)
  
          host_memory_backend_set_mapped(s->iomem, true);
          memory_region_add_subregion_overlap(get_system_memory(), s->iomem_base, mr, 1);

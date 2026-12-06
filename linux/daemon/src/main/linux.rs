@@ -126,7 +126,7 @@ fn serve_amd(
         memory_device,
     );
     let run_folder = slot.run_folder(&project);
-    serve_on_render_node::<AmdBackend>(slot, project, &setup, needs, |backend| {
+    serve_on_render_node::<AmdBackend>(slot, project, &setup, needs, Vendor::Amd, |backend| {
         if env::var_os(guesthouse_backend_amd::IB_DUMP_VARIABLE).is_some() {
             backend.keep_command_buffers(&run_folder, guesthouse_daemon::logger::started());
         }
@@ -186,7 +186,7 @@ fn serve_intel(
         );
     }
     let run_folder = slot.run_folder(&project);
-    serve_on_render_node::<IntelBackend>(slot, project, &setup, needs, |backend| {
+    serve_on_render_node::<IntelBackend>(slot, project, &setup, needs, Vendor::Intel, |backend| {
         let why = backend.set_desktop(desktop);
         if let Err(error) = guesthouse_daemon::desktop_note::write_note(&run_folder, why.as_deref()) {
             log::warn!("The note on the guest's desktop couldn't be written: {error}");
@@ -203,6 +203,7 @@ fn serve_on_render_node<B: guesthouse_backend::Backend>(
     project: PathBuf,
     setup: &guesthouse_backend::Setup,
     needs: guesthouse_daemon::jail::Needs,
+    vendor: Vendor,
     configure: impl FnOnce(&mut B),
 ) -> Result<(), Box<dyn std::error::Error>> {
     use guesthouse_core::{MemoryLimits, Session};
@@ -222,7 +223,7 @@ fn serve_on_render_node<B: guesthouse_backend::Backend>(
     configure(&mut backend);
     let limits = MemoryLimits::new(backend.facts(), video_cap(cap.as_deref()), guest_ram(ram.as_deref()))
         .within_the_card(backend.video_memory_cap());
-    let config = session_config(limits);
+    let config = session_config(limits, vendor);
     let mut session = Session::new(backend, memory, config);
     session.timings_mut().set_enabled(env::var_os("GUESTHOUSE_TIMING").is_some());
     let mut server = Server::bind(&run_folder, Router::new(session))?;
@@ -271,7 +272,7 @@ fn serve_nvidia(
     let shared = timeslice("GUESTHOUSE_SHARED_CONTEXT_TIMESLICE_US", shared.as_deref());
     backend.set_shared_context_timeslice(shared.unwrap_or(SHARED_CONTEXT_TIMESLICE_MICROS));
     let limits = MemoryLimits::new(backend.facts(), video_cap(cap.as_deref()), guest_ram(ram.as_deref()));
-    let config = session_config(limits);
+    let config = session_config(limits, Vendor::Other);
     let mut session = Session::new(backend, memory, config);
     session.timings_mut().set_enabled(env::var_os("GUESTHOUSE_TIMING").is_some());
     if env::var_os("GUESTHOUSE_HELD_COPIES").is_some() {
@@ -298,22 +299,41 @@ fn start_publisher(maker: Maker, card: Option<&guesthouse_backend::PciAddress>) 
 #[cfg(feature = "nvidia")]
 const SHARED_CONTEXT_TIMESLICE_MICROS: u64 = 250;
 
-/// The session's settings: the defaults, `GUESTHOUSE_UNMAP_AT_UNLOCK` and `GUESTHOUSE_ASYNC_MESSAGES`.
+/// Whose card the session drives, for the settings that differ by vendor.
 #[cfg(any(feature = "stand-in", feature = "nvidia", feature = "amd", feature = "intel"))]
-fn session_config(limits: guesthouse_core::MemoryLimits) -> guesthouse_core::Config {
-    use guesthouse_daemon::environment::{async_messages, keep_cpu_views};
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Vendor {
+    Amd,
+    Intel,
+    Other,
+}
+
+/// The session's settings: the defaults, `GUESTHOUSE_UNMAP_AT_UNLOCK`, `GUESTHOUSE_ASYNC_MESSAGES`
+/// (on for AMD, off for the others) and the CPU locks left in video memory: on for AMD unless
+/// `GUESTHOUSE_AMD_VRAM_LOCK=0`, on for Intel only with `GUESTHOUSE_INTEL_VRAM_LOCK=1`, which no
+/// Intel card has been tested with.
+#[cfg(any(feature = "stand-in", feature = "nvidia", feature = "amd", feature = "intel"))]
+fn session_config(limits: guesthouse_core::MemoryLimits, vendor: Vendor) -> guesthouse_core::Config {
+    use guesthouse_daemon::environment::{keep_cpu_views, switch};
     let mut config = guesthouse_core::Config::new(limits);
-    config.async_messages = async_messages(env::var("GUESTHOUSE_ASYNC_MESSAGES").ok().as_deref());
-    config.lab_vram_lock = env::var("GUESTHOUSE_LAB_VRAM_LOCK").as_deref() == Ok("1");
-    if config.lab_vram_lock {
+    let async_default = vendor == Vendor::Amd;
+    config.async_messages = switch(env::var("GUESTHOUSE_ASYNC_MESSAGES").ok().as_deref(), async_default);
+    if config.async_messages != async_default {
         log::warn!(
-            "GUESTHOUSE_LAB_VRAM_LOCK is set: locked allocations stay in video memory (needs the lab QEMU)"
+            "GUESTHOUSE_ASYNC_MESSAGES is set: the guest sends without waiting: {}",
+            config.async_messages
         );
     }
-    if config.async_messages {
-        log::warn!(
-            "GUESTHOUSE_ASYNC_MESSAGES is set: the guest sends submissions and signals without waiting"
-        );
+    let vram_lock = match vendor {
+        Vendor::Amd => Some(("GUESTHOUSE_AMD_VRAM_LOCK", true)),
+        Vendor::Intel => Some(("GUESTHOUSE_INTEL_VRAM_LOCK", false)),
+        Vendor::Other => None,
+    };
+    if let Some((name, default)) = vram_lock {
+        config.vram_lock = switch(env::var(name).ok().as_deref(), default);
+        if config.vram_lock != default {
+            log::warn!("{name} is set: CPU locks leave video memory in place: {}", config.vram_lock);
+        }
     }
     config.keep_cpu_views = keep_cpu_views(env::var("GUESTHOUSE_UNMAP_AT_UNLOCK").ok().as_deref());
     if !config.keep_cpu_views {
@@ -369,7 +389,7 @@ fn serve(slot: Slot, project: PathBuf) -> Result<(), Box<dyn std::error::Error>>
     let backend = StandIn::new();
     let limits = MemoryLimits::new(backend.facts(), video_cap(cap.as_deref()), guest_ram(ram.as_deref()));
     let memory = SparseMemory::new(WINDOW_BASE + WINDOW_SIZE);
-    let router = Router::new(Session::new(backend, memory, session_config(limits)));
+    let router = Router::new(Session::new(backend, memory, session_config(limits, Vendor::Other)));
     log::warn!("serving {} with a stand-in GPU: this will not run a guest", run_folder.display());
     let mut server = Server::bind(&run_folder, router)?;
     lock_calls(locked)?;

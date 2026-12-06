@@ -184,6 +184,7 @@ pub fn shape(layout: &AllocationLayout, data: &[u8], depth: DepthKinds) -> Alloc
         surface: surface_shape(layout, data),
         gpu_cached: asks_gpu_cached(layout, data),
         kind: memory_kind(layout, data, depth),
+        cpu_in_video: false,
     }
 }
 

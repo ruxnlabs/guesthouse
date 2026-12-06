@@ -94,6 +94,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             allocation.memory = Some(grown);
             allocation.size = size;
             allocation.spilled = spilled;
+            // Host system memory has no BAR to lay into the window.
+            allocation.in_video_for_cpu &= !spilled;
             memory = grown;
         }
         if request.address != 0 {

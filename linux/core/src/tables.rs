@@ -59,13 +59,15 @@ pub struct Allocation {
     /// The card had no room, so its memory is host system memory the card reaches, as Windows
     /// moves memory out of a full card. It doesn't count as on the card.
     pub spilled: bool,
+    /// A CPU lock leaves it in video memory, laid into the window. See `session/window_lock.rs`.
+    pub in_video_for_cpu: bool,
 }
 
 impl Allocation {
     /// Whether system memory is behind it: the guest's own pages, or the shared pages a lock moved
     /// it to.
     pub fn in_system_memory(&self) -> bool {
-        self.view.is_some() || self.guest_address.is_some()
+        self.view.is_some() || (self.guest_address.is_some() && !self.in_video_for_cpu)
     }
 }
 

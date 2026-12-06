@@ -1589,7 +1589,7 @@ impl Backend for AmdBackend {
     }
 
     fn describe_allocation(&mut self, private: &[u8]) -> AllocationShape {
-        protocol::allocation::shape(private)
+        protocol::allocation::shape_on(private, self.device.info().is_apu)
     }
 
     /// AMD's user-mode driver reads a shared primary's data in its own layout when a fullscreen

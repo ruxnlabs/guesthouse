@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 
 /// Stands in for a window of many gigabytes without taking the memory.
 #[derive(Debug)]
@@ -19,6 +19,8 @@ pub struct SparseMemory {
     pub views: Vec<PagesView>,
     /// Host buffers still mapped, by (address, size), for the same reason.
     pub host_buffers: Vec<(u64, u64)>,
+    /// Window ranges a file is laid over, by (address, length), until they are restored.
+    pub overlays: Vec<(u64, u64)>,
     /// Stands in for the window's file, whose pages the core may hand over by their place in it.
     window_file: File,
 }
@@ -36,6 +38,7 @@ impl SparseMemory {
             next_view: FIRST_VIEW,
             views: Vec::new(),
             host_buffers: Vec::new(),
+            overlays: Vec::new(),
             window_file: File::open("/dev/null").expect("/dev/null opens"),
         }
     }
@@ -154,6 +157,22 @@ impl GuestMemory for SparseMemory {
     fn release_host_buffer(&mut self, address: u64, size: u64) {
         let at = self.host_buffers.iter().position(|&buffer| buffer == (address, size));
         self.host_buffers.remove(at.expect("a host buffer released twice or never made"));
+    }
+
+    fn overlay_window(&mut self, address: u64, length: u64, _file: BorrowedFd<'_>) -> io::Result<()> {
+        self.check(address, length, PAGE_SIZE).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        assert!(
+            !self.overlays.iter().any(|&(at, size)| address < at + size && at < address + length),
+            "a file laid over a range that already has one"
+        );
+        self.overlays.push((address, length));
+        Ok(())
+    }
+
+    fn restore_window(&mut self, address: u64, length: u64) -> io::Result<()> {
+        let at = self.overlays.iter().position(|&overlay| overlay == (address, length));
+        self.overlays.remove(at.expect("a window range restored twice or never laid over"));
+        Ok(())
     }
 }
 

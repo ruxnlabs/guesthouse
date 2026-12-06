@@ -20,7 +20,7 @@ mod sync;
 mod tests;
 mod waiting;
 mod window_lock;
-pub use window_lock::{WINDOW_MAP_EVENT, WindowMap};
+pub use window_lock::{OPEN_FLAG_WINDOW_MAPS, WINDOW_RESTORED_EVENT, WindowEvent};
 
 use crate::config::Config;
 use crate::deferred::Deferred;
@@ -257,10 +257,8 @@ pub struct Session<B, M> {
     pub(crate) pending: Vec<Pending>,
     pub(crate) pending_spare: Vec<Pending>,
     pub(crate) notices: Vec<Notice>,
-    /// Lab only: window maps for QEMU, sent before the reply. See `window_lock`.
-    pub(crate) window_maps: Vec<WindowMap>,
-    /// Lab only: window addresses held by video memory, which are never handed out again.
-    pub(crate) window_kept: std::collections::HashSet<u64>,
+    /// Window ranges video memory holds, and what QEMU must do to them. See `window_lock`.
+    pub(crate) window: window_lock::WindowLocks,
     /// While a message is handled for [`Session::handle_message_reply_first`]: doorbells wait in
     /// `rings_after_reply` until the reply has gone.
     pub(crate) reply_first: bool,
@@ -350,8 +348,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             pending: Vec::new(),
             pending_spare: Vec::new(),
             notices: Vec::new(),
-            window_maps: Vec::new(),
-            window_kept: std::collections::HashSet::new(),
+            window: window_lock::WindowLocks::default(),
             reply_first: false,
             rings_after_reply: Vec::new(),
         }
@@ -480,11 +477,6 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// Messages the host starts by itself, waiting to go out on the global channel.
     pub fn take_notices(&mut self) -> impl Iterator<Item = Notice> + '_ {
         self.notices.drain(..)
-    }
-
-    /// Lab only: the window maps QEMU must make before the reply goes. See `window_lock`.
-    pub fn take_window_maps(&mut self) -> Vec<WindowMap> {
-        std::mem::take(&mut self.window_maps)
     }
 
     /// Replies that were held and now can go.

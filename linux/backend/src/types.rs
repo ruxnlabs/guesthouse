@@ -234,6 +234,10 @@ pub struct AllocationShape {
     /// The vendor's driver asked for the GPU's cache to hold it.
     pub gpu_cached: bool,
     pub kind: MemoryKind,
+    /// The vendor's driver asked for video memory the CPU reaches through the card's BAR, as it
+    /// would on a PC. A CPU lock may then leave it there, laid into the window (the core's
+    /// `window_lock`), rather than move it to guest pages.
+    pub cpu_in_video: bool,
 }
 
 /// An adapter query offered to the vendor first.

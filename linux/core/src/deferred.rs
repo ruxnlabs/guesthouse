@@ -24,12 +24,14 @@ pub struct FreedAllocation {
     pub view: Option<PagesView>,
     /// Its place in the shared window, and its size.
     pub shared: Option<(u64, u64)>,
+    /// As [`crate::tables::Allocation::in_video_for_cpu`].
+    pub in_video_for_cpu: bool,
 }
 
 impl FreedAllocation {
     /// As [`crate::tables::Allocation::in_system_memory`].
     pub fn in_system_memory(&self) -> bool {
-        self.view.is_some() || self.shared.is_some()
+        self.view.is_some() || (self.shared.is_some() && !self.in_video_for_cpu)
     }
 }
 
