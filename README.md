@@ -32,7 +32,7 @@ Windows, Ubuntu, Android, and macOS guests running real 3D, compute, and hardwar
 | **Ubuntu guests** · `nvidia-smi`, CUDA, and Vulkan via `nvfwd` | **Windows 11 host** · RTX 5090 shared via Virtual Machine Platform |
 
 > [!NOTE]
-> **Early days.** Linux 0.15.0 is out, Windows 0.15.2 is a preview, and macOS has signed nightlies. NVIDIA cards work best, AMD is newer, Intel Arc is experimental, and Android / macOS guests on Linux are previews ([Android](docs/android.md), [macOS](docs/macos.md)). Tested GPUs and known limits live in [docs/card-support.md](docs/card-support.md).
+> **Early days.** Linux 0.16.2 is out, Windows 0.15.2 is a preview, and macOS has signed nightlies. NVIDIA cards work best, AMD is newer, Intel Arc is experimental, and Android / macOS guests on Linux are previews ([Android](docs/android.md), [macOS](docs/macos.md)). Tested GPUs and known limits live in [docs/card-support.md](docs/card-support.md).
 
 ## Install
 
