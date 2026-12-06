@@ -18,7 +18,7 @@
 # compiler commits the line lacked (output stores, stencil output, packing,
 # sample positions, four-wide colour outputs).
 PVG_MESA_REPO=https://github.com/ruxnlabs/mesa.git
-PVG_MESA_PIN=2b1296f45d2904525228528a4131e261cac7b51a
+PVG_MESA_PIN=eb9807fbd632a0aa4d6dc37e8e1470b9d95ed1da
 
 # Kosmodrom's Vulkan driver (kosm-mesa): KosmicKrisp with the bridge kosm, in
 # /opt/kosm-mesa, from the commit of ruxnlabs/mesa the Mac app's
