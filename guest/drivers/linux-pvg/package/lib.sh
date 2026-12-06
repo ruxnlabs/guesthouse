@@ -13,9 +13,10 @@
 # feedback: GL 4.6 and GLES 3.1 instead of GL 2.1 and GLES 2.0; and one more,
 # with which an RGBA8 image goes out as a dma-buf on the device's bridge too,
 # as Chromium's buffers on Wayland need, and so does an image for an opaque
-# fd (an image that leaves the bridge is no storage image).
+# fd (an image that leaves the bridge is no storage image); and the compiler
+# writes constant boolean vectors so that Metal can read them.
 PVG_MESA_REPO=https://github.com/ruxnlabs/mesa.git
-PVG_MESA_PIN=9d93f26324becbd03d405d2ff29b1367403de624
+PVG_MESA_PIN=98057541e716678c673c54f26e471f81c1630250
 
 # Kosmodrom's Vulkan driver (kosm-mesa): KosmicKrisp with the bridge kosm, in
 # /opt/kosm-mesa, from the commit of ruxnlabs/mesa the Mac app's
