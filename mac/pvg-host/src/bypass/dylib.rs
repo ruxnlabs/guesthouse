@@ -259,7 +259,8 @@ fn bundled() -> Option<std::path::PathBuf> {
 /// The pipeline archive's path: the environment's; for the dylib beside this program with no
 /// variable, `kosm/kosm-pipelines.mtl4archive` in the app's support folder (`GUESTHOUSE_SUPPORT_DIR`,
 /// else `~/Library/Application Support/Guesthouse`), its folder made if need be; else none here
-/// (the dylib's own default).
+/// (the dylib's own default). The dylib keeps its archives in the folder of that name without the
+/// extension (`kosm/kosm-pipelines/`), capped and cleaned by itself.
 fn archive(path: &std::ffi::OsStr) -> Option<CString> {
     if let Some(value) = std::env::var_os(ENV_ARCHIVE) {
         return CString::new(value.as_bytes()).ok();
