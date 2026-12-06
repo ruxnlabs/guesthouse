@@ -20,7 +20,7 @@
 # commit mac/build-kosm-host.sh pins). Each Mesa is built in
 # the build VM when its stage is not given (build-mesa.sh); the .deb
 # files are made there too, and the DKMS package is built and installed there
-# once as a check. build-here.sh does the same on Ubuntu itself, with no VM.
+# once as a check (dkms-check.sh). build-here.sh does the same on Ubuntu itself, with no VM.
 #
 # Usage: make-package.sh PROJECT_ROOT OUT_DIR
 # Environment:
@@ -120,21 +120,18 @@ COPYFILE_DISABLE=1 tar -C "$in" -cf - . | $vm ssh 'tar -C ~/pkg-in -xf - 2>/dev/
 rm -rf "$in"
 if [ -n "$pvg_rpm_release" ]; then
 	$vm ssh sh -s < "$here/vm-rpms.sh"
-	# The same check with rpm: the module for the VM's running kernel. rpm
-	# itself takes no package without a signature (dnf takes local files).
-	$vm ssh "sudo rpm -i --nodeps --nosignature ~/pkg-out/pvg-dkms-$version-$pvg_rpm_release.noarch.rpm > ~/dkms-check.log 2>&1; \
-		dkms status -m pvg; modinfo -k \$(uname -r) -F vermagic pvg; sudo rpm -e pvg-dkms >> ~/dkms-check.log 2>&1; \
-		dkms status -m pvg | grep -q . && echo 'make-package: dkms remove left something' || true"
+	check="rpm $version pkg-out/pvg-dkms-$version-$pvg_rpm_release.noarch.rpm"
 else
 	$vm ssh sh -s < "$here/vm-debs.sh"
-
-	# A check in the build VM: the DKMS package builds and installs the module
-	# for the VM's kernel, which is the one the guest runs (Debian 13: backports').
-	# Debian's PATH for an account has no sbin, where dkms and modinfo are.
-	$vm ssh "PATH=\$PATH:/usr/sbin:/sbin; sudo dpkg -i ~/pkg-out/pvg-dkms_${version}_all.deb > ~/dkms-check.log 2>&1; \
-		dkms status -m pvg; modinfo -F vermagic pvg; sudo dpkg -r pvg-dkms >> ~/dkms-check.log 2>&1; \
-		dkms status -m pvg | grep -q . && echo 'make-package: dkms remove left something' || true"
+	check="deb $version pkg-out/pvg-dkms_${version}_all.deb"
 fi
+# A check in the build VM: the DKMS package builds and installs the module
+# of this version for the VM's kernel, which is the one the guest runs
+# (dkms-check.sh; a pvg-dkms the VM had before is removed first, so that
+# it does not answer in this one's place). The packages are not taken out
+# when it fails.
+# shellcheck disable=SC2086
+$vm ssh sh -s $check < "$here/dkms-check.sh"
 
 rm -rf "$out"
 mkdir -p "$out"
