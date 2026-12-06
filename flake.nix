@@ -1,7 +1,7 @@
 {
   description = "Guesthouse: Windows and Linux machines on KVM, with the real GPU driver";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
   outputs =
     { self, nixpkgs }:
