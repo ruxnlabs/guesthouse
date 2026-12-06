@@ -1,8 +1,7 @@
-//! Hardware video for a Windows guest: an experiment, off unless the daemon is started with
-//! `GUESTHOUSE_AMD_VIDEO=1`. Without it nothing here is used, and the guest's driver decodes and
-//! encodes on the CPU as before.
+//! Hardware video for a Windows guest, on unless the daemon is started with `GUESTHOUSE_AMD_VIDEO=0`.
+//! With it off nothing here is used, and the guest's driver decodes and encodes on the CPU.
 //!
-//! With it the guest is told three things more, and its driver then offers its hardware decoders
+//! With it on the guest is told three things more, and its driver then offers its hardware decoders
 //! and its encoder:
 //!
 //! - a node after the card's others with AMD's number for its first video codec engine, which has
@@ -14,10 +13,9 @@
 //! The guest's driver writes its video commands in the form the card's firmware takes, and the
 //! daemon runs them as they are, from a copy: see [`crate::video_ib`]. Nothing here reads them.
 //!
-//! It is a switch because of what a mistake costs. Video work the firmware doesn't take can hang
-//! the video ring, amdgpu then resets it, and that reaches every program on the host that is using
-//! the card's video engine, not only this guest. So it is for a person to turn on, on a host where
-//! that is acceptable.
+//! A mistake here costs more than the guest: video work the firmware doesn't take can hang the video
+//! ring, amdgpu then resets it, and that reaches every program on the host using the card's video
+//! engine. So a person can turn it off for a host where that isn't acceptable.
 //!
 //! A run isn't waited for. Its doorbell sends it, and the host writes the queue's fence when the
 //! kernel says it has retired, as the video ring writes none of its own: see [`crate::video_runs`].
@@ -45,8 +43,10 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 
-/// The daemon's switch.
+/// The daemon's switch for video itself, which is on unless it is [`OFF_VALUE`].
 pub const VARIABLE: &str = "GUESTHOUSE_AMD_VIDEO";
+/// The value of [`VARIABLE`] that turns video off.
+const OFF_VALUE: &str = "0";
 /// The one value that turns a video switch on.
 const ON: &str = "1";
 /// The values that leave it off without a word, as leaving the variable out does.
@@ -61,6 +61,16 @@ pub fn switch_is_on(name: &str, value: Option<&OsStr>) -> bool {
         log::warn!("{name} is {}, which isn't {ON}, so it is left off", value.display());
     }
     value == ON
+}
+
+/// Whether video is offered, by [`VARIABLE`]'s value in the daemon's environment: always, unless it
+/// is [`OFF_VALUE`]. A value that is neither that nor [`ON`] is said in a warning, and video stays on.
+pub fn video_is_on(value: Option<&OsStr>) -> bool {
+    let Some(value) = value else { return true };
+    if value != ON && value != OFF_VALUE && !value.is_empty() {
+        log::warn!("{VARIABLE} is {}, which isn't {OFF_VALUE}, so video stays on", value.display());
+    }
+    value != OFF_VALUE
 }
 
 /// amdgpu's family numbers for the chips whose most throughput AMD's kernel driver knows, which
@@ -336,6 +346,19 @@ mod tests {
         let warnings = crate::watch::lines::at(log::Level::Warn, &lines);
         assert_eq!(warnings.len(), 3, "{lines:?}");
         assert_eq!(warnings[0], "GUESTHOUSE_AMD_VIDEO is yes, which isn't 1, so it is left off");
+    }
+
+    #[test]
+    fn video_is_on_unless_its_switch_is_zero_and_any_other_word_is_said() {
+        let is_on = |value: Option<&str>| video_is_on(value.map(OsStr::new));
+        let lines = crate::watch::lines::logged(|| {
+            assert!(is_on(None) && is_on(Some("1")) && is_on(Some("")));
+            assert!(!is_on(Some("0")));
+        });
+        assert!(lines.is_empty(), "{lines:?}");
+        let lines = crate::watch::lines::logged(|| assert!(is_on(Some("no"))));
+        let warnings = crate::watch::lines::at(log::Level::Warn, &lines);
+        assert_eq!(warnings, ["GUESTHOUSE_AMD_VIDEO is no, which isn't 0, so video stays on"]);
     }
 
     fn card(family: u32, video_ring: bool) -> DeviceInfo {

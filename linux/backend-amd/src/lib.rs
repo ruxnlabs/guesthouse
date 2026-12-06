@@ -70,7 +70,7 @@ pub use share::VARIABLE as GIVE_WAY_VARIABLE;
 pub use share::{OwnEnds, RunTimes, Share};
 pub use submit::{Context, Ib, Syncobj, sdma_write_ib, submit, submit_after, submit_all, wait_eventfd};
 pub use udmabuf::Udmabuf;
-pub use video::{VARIABLE as VIDEO_VARIABLE, switch_is_on as video_switch_is_on};
+pub use video::{VARIABLE as VIDEO_VARIABLE, switch_is_on as video_switch_is_on, video_is_on};
 pub use video_close::{
     CLOSE_VARIABLE as VIDEO_CLOSE_VARIABLE, HOLD_VARIABLE as VIDEO_HOLD_FREED_VARIABLE,
     REST_VARIABLE as VIDEO_REST_VARIABLE,
@@ -329,10 +329,10 @@ impl AmdBackend {
         self.video_wake = make_wake()
             .inspect_err(|error| log::debug!("no eventfd for video runs ({error}), so they are polled"))
             .ok();
-        log::warn!(
-            "{VIDEO_VARIABLE} is on, which is an experiment: the guest is offered the card's video engine. \
-             Video work of the guest's that the engine doesn't take can have amdgpu reset it, and a reset \
-             reaches every program on this host that is using the engine"
+        log::info!(
+            "the guest is offered the card's video engine ({VIDEO_VARIABLE}=0 turns it off). Video work \
+             the engine doesn't take can have amdgpu reset it, and a reset reaches every program on this \
+             host that is using the engine"
         );
         true
     }
