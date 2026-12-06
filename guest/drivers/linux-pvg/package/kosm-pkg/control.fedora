@@ -14,6 +14,7 @@ Description: Guesthouse: Kosmodrom, Vulkan straight to the Mac's GPU, for progra
  pvg-mesa. The package puts
  cma= on the kernel's command line (2816 MiB with 8 GiB of memory or
  more, a quarter of the memory with less),
- from the next boot on.
+ from the next boot on. Chromium on Kosmodrom gets --use-angle=vulkan,
+ so that it draws on the GPU (GL over Zink is only GL 2.1 there).
  .
  Built from @SOURCE@.
