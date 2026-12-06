@@ -1,15 +1,16 @@
-//! What AMD's INF puts in Windows' system folders for the media runtime, so a program that loads AMF
-//! by name finds it. A guest has only the driver's folder in its host driver store.
+//! What AMD's INF puts in Windows' system folders for the media runtime and Direct3D 11 extension
+//! stubs, so programs loading AMF or AMD's Media Foundation encoders find them by name. A guest has
+//! only the driver's folder in its host driver store.
 //!
-//! A normal install copies `amfrt64.dll` to System32 and `amfrt32.dll` to SysWOW64, and the INF says
-//! so twice: in the sections it copies from, and in the `CopyToVmOverwrite` values it keeps for a
-//! virtual machine that is lent the driver. The second names the files a guest needs, and nothing
-//! else of what the INF copies, so that is what this reads. Names come from the user's own driver,
-//! and a later driver that renames or adds a file is followed without a change here.
+//! A normal install copies `amfrt64.dll` to System32 and `amfrt32.dll` to SysWOW64 (listed in the
+//! INF's `CopyToVmOverwrite` keys for a VM lent the driver), and also places `atidxx64.dll` and
+//! `atidxx32.dll` from the INF's `[DestinationDirs]` copy sections. Names come from the user's own
+//! driver, and a later driver that renames or adds a file is followed without a change here.
 
 use super::amd_package::display_inf;
 use super::guest_files::{GuestFile, file_list};
 use super::inf::latin1;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -17,11 +18,65 @@ use std::path::Path;
 const RUNTIME_VALUE: &str = "amdadvancedmediaframework";
 /// The keys by the folder the file goes to: 64-bit programs find System32, and 32-bit ones SysWOW64.
 const KEYS: [(&str, &str); 2] = [("copytovmoverwrite", "System32"), ("copytovmoverwritewow64", "SysWOW64")];
+/// System-folder files from `[DestinationDirs]` copy sections needed by AMD's Media Foundation
+/// encoders (each is the installed name for the stub in the driver folder).
+const EXTENSION_STUBS: [(&str, &str); 2] = [("System32", "atidxx64.dll"), ("SysWOW64", "atidxx32.dll")];
 
-/// The media runtime's files the INF in `text` has a guest given, as the folder, the file in the
-/// driver's folder and the name it gets there.
+/// Normalizes an INF `[DestinationDirs]` destination string to the Windows folder it names.
+fn destination_folder(raw: &str) -> Option<&'static str> {
+    let clean: String = raw.split(';').next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+    if clean == "11" {
+        Some("System32")
+    } else if clean.eq_ignore_ascii_case("10,syswow64") {
+        Some("SysWOW64")
+    } else {
+        None
+    }
+}
+
+/// Parses INF copy lines in `[DestinationDirs]`-mapped sections for `EXTENSION_STUBS`.
+fn extension_stub_files(text: &str) -> Vec<GuestFile> {
+    let mut section = String::new();
+    let mut destinations: HashMap<String, &'static str> = HashMap::new();
+    let mut entries: Vec<(String, GuestFile)> = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.split(';').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = name.trim().to_ascii_lowercase();
+            continue;
+        }
+        if section == "destinationdirs" {
+            if let Some((copy_sec, dest)) = line.split_once('=')
+                && let Some(folder) = destination_folder(dest)
+            {
+                destinations.insert(copy_sec.trim().to_ascii_lowercase(), folder);
+            }
+            continue;
+        }
+        let Some(&folder) = destinations.get(&section) else { continue };
+        let fields: Vec<&str> = line.split(',').map(|f| f.trim().trim_matches('"')).collect();
+        let Some(name) = fields.first().copied().filter(|n| !n.is_empty()) else { continue };
+        if !EXTENSION_STUBS.iter().any(|(f, n)| *f == folder && name.eq_ignore_ascii_case(n)) {
+            continue;
+        }
+        let source = fields.get(1).copied().filter(|s| !s.is_empty()).unwrap_or(name);
+        let source = source.rsplit('\\').next().unwrap_or(source);
+        entries.push((
+            section.clone(),
+            GuestFile { folder: folder.to_owned(), source: source.to_owned(), name: name.to_owned() },
+        ));
+    }
+    entries.into_iter().map(|(_, file)| file).collect()
+}
+
+/// The media runtime's files (and D3D11 extension stubs) the INF in `text` has a guest given, as
+/// the folder, the file in the driver's folder and the name it gets there.
 pub fn runtime_files(text: &str) -> Vec<GuestFile> {
     let mut found = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
     for line in text.lines().map(str::trim) {
         let fields: Vec<&str> = line.split(',').map(|field| field.trim().trim_matches('"')).collect();
         let [register, key, value, _kind, from, to] = fields[..] else { continue };
@@ -30,11 +85,18 @@ pub fn runtime_files(text: &str) -> Vec<GuestFile> {
             continue;
         }
         let (Some((_, folder)), Some(source)) = (folder, from.rsplit('\\').next()) else { continue };
-        found.push(GuestFile {
-            folder: (*folder).to_owned(),
-            source: source.to_owned(),
-            name: to.to_owned(),
-        });
+        if seen.insert((folder.to_ascii_lowercase(), to.to_ascii_lowercase())) {
+            found.push(GuestFile {
+                folder: (*folder).to_owned(),
+                source: source.to_owned(),
+                name: to.to_owned(),
+            });
+        }
+    }
+    for file in extension_stub_files(text) {
+        if seen.insert((file.folder.to_ascii_lowercase(), file.name.to_ascii_lowercase())) {
+            found.push(file);
+        }
     }
     found
 }
@@ -143,5 +205,48 @@ mod tests {
         lay_out_driver(&scratch, "Display/WT6A_INF", "B026716", false);
         let folder = scratch.path("Display/WT6A_INF/B026716");
         assert!(runtime_file_list(&folder).unwrap_err().contains("without its INF"));
+    }
+
+    #[test]
+    fn extension_stubs_are_read_from_destination_dirs_and_followed_when_present() {
+        let text = format!(
+            "{RUNTIME_LINES}\n\
+             [DestinationDirs]\n\
+             DS.System32 = 11\n\
+             DS.SysWow64 = 10, SysWOW64\n\
+             [DS.System32]\n\
+             amdxc64.dll,amdxcstub64.dll,,0x00004000\n\
+             atidxx64.dll,atidxxstub64.dll,,0x00004000\n\
+             [DS.SysWow64]\n\
+             atidxx32.dll,atidxxstub32.dll,,0x00004000\n"
+        );
+        let found: Vec<_> = runtime_files(&text);
+        assert_eq!(
+            found.iter().map(place).collect::<Vec<_>>(),
+            [
+                ("System32", "amfrt64.dll", "amfrt64.dll"),
+                ("SysWOW64", "amfrt32.dll", "amfrt32.dll"),
+                ("System32", "atidxxstub64.dll", "atidxx64.dll"),
+                ("SysWOW64", "atidxxstub32.dll", "atidxx32.dll"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_extension_stub_on_disk_is_left_out_without_failing() {
+        let scratch = Scratch::new();
+        let folder = driver_with_runtime(&scratch, &["amfrt64.dll", "atidxxstub64.dll"]);
+        let inf_path = folder.parent().unwrap().join(crate::setup::amd_package::stand_in::INF_NAME);
+        let mut text = fs::read_to_string(&inf_path).unwrap();
+        text.push_str(
+            "\n[DestinationDirs]\nDS.System32 = 11\nDS.SysWow64 = 10, SysWOW64\n\
+             [DS.System32]\natidxx64.dll,atidxxstub64.dll,,0x00004000\n\
+             [DS.SysWow64]\natidxx32.dll,atidxxstub32.dll,,0x00004000\n",
+        );
+        fs::write(&inf_path, text).unwrap();
+        assert_eq!(
+            runtime_file_list(&folder).unwrap(),
+            "System32\tamfrt64.dll\tamfrt64.dll\nSystem32\tatidxxstub64.dll\tatidxx64.dll\n"
+        );
     }
 }

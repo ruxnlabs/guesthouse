@@ -9,6 +9,7 @@ pub mod access;
 pub mod amd;
 pub mod amd_driver;
 pub mod amd_guest_folder;
+pub mod amd_media_foundation;
 pub mod amd_package;
 pub mod amd_system_files;
 pub mod cards;

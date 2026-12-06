@@ -2,6 +2,7 @@
 //! the app watches the small file it leaves.
 
 mod amd_files;
+mod amd_media_foundation;
 mod amd_package;
 mod amd_start;
 pub mod android;
@@ -40,6 +41,7 @@ mod ubuntu;
 mod window_speed;
 
 use amd_files::{bring_amd_driver_up_to_date, complete_host_driver};
+use amd_media_foundation::register_amd_media_transforms;
 use amd_package::register_amd_package;
 use desktop::{RESTART_SIGN_IN_NOTE, START_SIGN_IN_NOTE, note_boot, set_up_desktop, wait_for_windows};
 pub use desktop::{apply_share, boots, rebooted};
@@ -439,6 +441,7 @@ fn place_files_for_maker(task: &mut Task) -> Result<()> {
         Some(GpuMaker::Amd) => {
             bring_amd_driver_up_to_date(task)?;
             place_amd_runtime(task)?;
+            register_amd_media_transforms(task)?;
             register_amd_package(task)
         }
         // Intel's support is new, so there is no earlier layout of its driver to bring up to date. The

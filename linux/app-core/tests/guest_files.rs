@@ -6,10 +6,11 @@ use guesthouse_app_core::app_windows::source::{SOURCE_PARTS, read_source};
 use std::fs;
 use std::path::PathBuf;
 
-const SENT_TO_THE_GUEST: [&str; 51] = [
+const SENT_TO_THE_GUEST: [&str; 52] = [
     "SetupComplete.cmd",
     "agent-service.cs",
     "agent.ps1",
+    "amd-media-foundation.ps1",
     "app-windows-start.ps1",
     "app-windows.ps1",
     "api-check.ps1",
@@ -170,6 +171,25 @@ fn the_transforms_script_leaves_the_switch_as_someone_set_it() {
     assert!(!before.contains("Write-Entry $entry"), "it is left before anything is written");
     assert!(after.trim_start().starts_with("$left++"), "and counted, so the start says so");
     assert!(script.contains("if (-not ($written -or $failed -or $left)) { return \"kept $all in "));
+}
+
+#[test]
+fn the_amd_transforms_script_holds_no_ids_deletes_nothing_and_leaves_the_switch_alone() {
+    let script = fs::read_to_string(guest_file("amd-media-foundation.ps1")).unwrap();
+    let code: Vec<&str> = script.lines().filter(|line| !line.trim_start().starts_with('#')).collect();
+    let id = regex::Regex::new("[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}").unwrap();
+    for line in &code {
+        assert!(!id.is_match(line), "a transform's ID is in the script: {line}");
+        assert!(!line.to_lowercase().contains(".dll"), "a driver file is named in the script: {line}");
+    }
+    for removal in ["Remove-Item", "DeleteSubKey", "DeleteValue"] {
+        assert!(!script.contains(removal), "nothing in the registry is removed: {removal}");
+    }
+    let left = "if ($has -eq 'other' -and $entry.key -match $switchKey) {";
+    let (before, after) = script.split_once(left).expect("a switch value with other data is left");
+    assert!(!before.contains("Write-Entry $entry"), "it is left before anything is written");
+    assert!(after.trim_start().starts_with("$left++"), "and counted, so the start says so");
+    assert!(script.contains("if (-not ($written -or $failed -or $left)) { \"kept $all in "));
 }
 
 /// The helper for dragged files listens on the guest's network, so both the firewall rule and the
