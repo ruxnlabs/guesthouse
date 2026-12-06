@@ -10,9 +10,11 @@
 # from this commit unless PVG_MESA_TREE names a tree of one's own. It is the
 # pvg-cs2 branch with one commit of pvg-air's on it (d0dda127ec7), which lets
 # Zink offer GL 3 and later and GLES 3 on KosmicKrisp, that has no transform
-# feedback: GL 4.6 and GLES 3.1 instead of GL 2.1 and GLES 2.0.
+# feedback: GL 4.6 and GLES 3.1 instead of GL 2.1 and GLES 2.0; and one more,
+# with which an RGBA8 image goes out as a dma-buf on the device's bridge too,
+# as Chromium's buffers on Wayland need.
 PVG_MESA_REPO=https://github.com/ruxnlabs/mesa.git
-PVG_MESA_PIN=194c329b371ac01c1d03f8f5a1bf89c0713b8b52
+PVG_MESA_PIN=94ce92c3c563ae9691245c43279d5bef7050776b
 
 # Kosmodrom's Vulkan driver (kosm-mesa): KosmicKrisp with the bridge kosm, in
 # /opt/kosm-mesa, from the commit of ruxnlabs/mesa the Mac app's
