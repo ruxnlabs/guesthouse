@@ -126,6 +126,13 @@ fn serve_amd(
         memory_device,
     );
     let run_folder = slot.run_folder(&project);
+    // The header of AMD's adapter block gives the device number the guest's bus shows, as DXGI does.
+    if let Some((guesthouse_backend_amd::AMD_VENDOR, device)) = guesthouse_daemon::card_choice::render_id() {
+        log::info!(
+            "the guest's bus shows the render device as {device:#06x}, which the adapter header gives"
+        );
+        guesthouse_backend_amd::protocol::adapter_header::show_bus_device(device);
+    }
     serve_on_render_node::<AmdBackend>(slot, project, &setup, needs, Vendor::Amd, |backend| {
         if env::var_os(guesthouse_backend_amd::IB_DUMP_VARIABLE).is_some() {
             backend.keep_command_buffers(&run_folder, guesthouse_daemon::logger::started());
@@ -137,7 +144,8 @@ fn serve_amd(
         if on(guesthouse_backend_amd::GL_COPY_VARIABLE) {
             backend.keep_gl_copies();
         }
-        if on(guesthouse_backend_amd::VIDEO_VARIABLE) {
+        if guesthouse_backend_amd::video_is_on(env::var_os(guesthouse_backend_amd::VIDEO_VARIABLE).as_deref())
+        {
             backend.offer_video();
         }
         let rest = env::var(guesthouse_backend_amd::VIDEO_REST_VARIABLE).ok();

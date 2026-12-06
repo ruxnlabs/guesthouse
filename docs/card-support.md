@@ -80,13 +80,14 @@ On iGPUs, a portion of the hardware reserved memory (acting as VRAM) will be giv
 
 ##### Hardware Decoding/Encoding AMD
 
-Experimental, it can be enabled by passing `GUESTHOUSE_AMD_VIDEO=1` in the environment. This is for Phoenix and Strix iGPUs **only** right now.
+On by default on the families AMD's driver knows (RDNA1 to RDNA4 cards, Rembrandt, Phoenix, Raphael and Strix) with one video engine. Pass `GUESTHOUSE_AMD_VIDEO=0` in the environment to turn it off.
 
-When enabled, the AMD driver will list hardware decoders (`hevc` and `h264` via Direct3D 11) and encoders (`hevc_amf`, `h264_amf`, and `av1_amf`). Please keep in mind that video encoding might cause the video ring to reset on `amdgpu`, taking down everything on the ring. Current builds are more stable, but please keep this in mind.
+The AMD driver lists hardware decoders (H.264, HEVC, VP9 and AV1 through Direct3D 11 and Direct3D 12) and encoders (`h264_amf`, `hevc_amf`, `av1_amf`, and Direct3D 12's H.264 and HEVC). Media Foundation's AMD encoders aren't there in a guest. Video work the card's firmware refuses can reset `amdgpu`'s video ring, which reaches everything on the host using it.
 
 | Testing Card | Results | Driver |
 |---|---|---|
 | Radeon 780M, RDNA3 | Works, 1080p 2ms | 32.0.32015.12012 |
+| Radeon AI PRO R9700, RDNA4 | Decode of five codecs bit-exact, AMF and Direct3D 12 encode | 32.0.32015.12012 |
 
 ---
 

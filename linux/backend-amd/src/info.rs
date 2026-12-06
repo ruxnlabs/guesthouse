@@ -488,9 +488,43 @@ pub fn read_device_info(file: &impl AsRawFd, device_folder: Option<&Path>) -> io
 
 /// The GPU's clock in nanoseconds, from the timestamp counter and the tick rate read at open time.
 pub fn read_gpu_clock(file: &impl AsRawFd, counter_freq_khz: u32) -> io::Result<u64> {
+    Ok(ticks_to_nanoseconds(read_gpu_ticks(file)?, counter_freq_khz))
+}
+
+/// The GPU's timestamp counter as it is, in the ticks the GPU also writes into timestamp queries
+/// (100 MHz on the R9700, seen 2026-12-06 against the CPU clock in a guest).
+pub fn read_gpu_ticks(file: &impl AsRawFd) -> io::Result<u64> {
     let mut reply = [0u8; 8];
     query(file, TIMESTAMP, &mut reply)?;
-    let ticks = u64::from_le_bytes(reply);
-    let hz = u64::from(counter_freq_khz).max(1) * 1000;
-    Ok((ticks as u128 * 1_000_000_000 / u128::from(hz)) as u64)
+    Ok(u64::from_le_bytes(reply))
+}
+
+/// The counter's rate in hertz. A card that reported no rate is taken as 1 kHz, never zero.
+pub fn counter_hertz(counter_freq_khz: u32) -> u64 {
+    u64::from(counter_freq_khz).max(1) * 1000
+}
+
+fn ticks_to_nanoseconds(ticks: u64, counter_freq_khz: u32) -> u64 {
+    (ticks as u128 * 1_000_000_000 / u128::from(counter_hertz(counter_freq_khz))) as u64
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::{counter_hertz, ticks_to_nanoseconds};
+
+    #[test]
+    fn the_counter_rate_is_in_hertz_and_never_zero() {
+        assert_eq!(counter_hertz(100_000), 100_000_000);
+        assert_eq!(counter_hertz(0), 1000);
+    }
+
+    #[test]
+    fn a_100_megahertz_counter_gives_ten_nanoseconds_a_tick() {
+        assert_eq!(ticks_to_nanoseconds(544_403_373_957, 100_000), 5_444_033_739_570);
+        assert_eq!(
+            ticks_to_nanoseconds(u64::MAX / 20, 100_000),
+            u64::MAX / 20 * 10,
+            "no overflow on the way"
+        );
+    }
 }

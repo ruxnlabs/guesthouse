@@ -25,8 +25,6 @@ const CARD_MARGIN: u64 = 512 << 20;
 use guesthouse_messages::{MessageHeader, Status};
 use std::collections::HashMap;
 
-/// GPU timestamps count nanoseconds.
-const GPU_CLOCK_HERTZ: u64 = 1_000_000_000;
 /// The guest's CPU clock ticks in units of 100 ns.
 const CPU_CLOCK_TICK_NANOS: u128 = 100;
 const ESCAPE_ALIGN: u64 = 8;
@@ -192,9 +190,12 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     }
 
     /// The two clocks agree in speed but not in where they start, which is all the guest needs.
+    /// The GPU's rate and value are in the ticks its timestamp queries count, as the backend says:
+    /// the guest's `GetTimestampFrequency` is this rate.
     pub(super) fn query_clock(&mut self, out: &mut Vec<u8>) -> Handled {
         let cpu_clock = self.started.elapsed().as_nanos() / CPU_CLOCK_TICK_NANOS;
-        clock_answer(GPU_CLOCK_HERTZ, self.backend.gpu_clock()?, cpu_clock as u64, out);
+        let gpu = self.backend.gpu_timestamp_clock()?;
+        clock_answer(gpu.hertz, gpu.ticks, cpu_clock as u64, out);
         Ok(())
     }
 
