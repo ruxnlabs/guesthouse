@@ -109,6 +109,10 @@ pub trait Work: Send + Sync + 'static {
     fn open_viewer(&self, _id: &str, name: &str, _linux: bool) -> Result<(), String> {
         Err(format!("{name}'s screen can't be shown here."))
     }
+    /// Starts the headless MCP screen helper for `id` and returns its named-pipe path.
+    fn open_mcp_screen(&self, _id: &str, name: &str, _linux: bool) -> Result<String, String> {
+        Err(format!("{name}'s screen can't be shown here."))
+    }
     /// Writes a line to the service's own log, for what no window may be watching.
     fn log(&self, _text: &str) {}
     /// This PC's GPT drives and their partitions, for a machine started from some of them.
@@ -322,6 +326,8 @@ impl<W: Work> Service<W> {
             Request::DeviceRevoke { name, fingerprint } => self.revoke_device(&name, &fingerprint),
             Request::EnableHyperV => return self.enable_hyper_v(connection),
             Request::Assign { name, owner } => self.assign(&name, &owner, &asker),
+            Request::SetAllowMcp { name, on } => self.set_allow_mcp(&name, on),
+            Request::McpScreen { name } => self.mcp_screen(&name),
         };
         let _ = connection.send(&answer);
     }
@@ -954,6 +960,7 @@ mod drive_setup;
 mod forwards;
 mod guest_address;
 mod hyper_v;
+pub(crate) mod mcp;
 mod moving;
 mod owners;
 mod pairing;

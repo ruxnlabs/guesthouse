@@ -38,6 +38,10 @@ const KEPT: Duration = Duration::from_secs(30);
 /// guest's screen hasn't answered yet, which it gets once it does. Only a Windows guest (not
 /// `linux`) has a session helper.
 pub fn open(id: &str, name: &str, linux: bool) -> Result<(), String> {
+    open_with_args(id, name, linux, &[])
+}
+
+pub(super) fn open_with_args(id: &str, name: &str, linux: bool, args: &[&str]) -> Result<(), String> {
     let machine = ComputeSystem::open(id).ok_or_else(|| format!("{name} isn't running."))?;
     let properties =
         machine.properties().map_err(|error| format!("{name}'s runtime ID can't be read: {error}"))?;
@@ -52,7 +56,7 @@ pub fn open(id: &str, name: &str, linux: bool) -> Result<(), String> {
         .ok_or_else(|| format!("Guesthouse's viewer ({VIEWER}) isn't beside the service."))?;
     let first = (screen.clone(), helper.clone());
     let name_owned = name.to_owned();
-    let viewer = session::start_viewer(&program, &[], move |pid| {
+    let viewer = session::start_viewer(&program, args, move |pid| {
         Ok(handoff(vm, &name_owned, pid, first.0.as_ref(), first.1.as_ref())?.record())
     })?;
     let name = name.to_owned();

@@ -554,6 +554,8 @@ pub enum Message {
     /// Ask about removing the paired device with this fingerprint.
     RemoveDevice(String),
     RemoveAnswered(ContentDialogResult),
+    /// Turn local MCP control (`ruxn-mcp`) on or off for the selected machine.
+    SetAllowMcp(bool),
 }
 
 impl Main {
@@ -987,6 +989,15 @@ impl Main {
                     ),
                     false,
                 );
+            }
+            (Job::SetAllowMcp(name, on), Ok(Answer::Ok)) => {
+                if let Ok(status) = &mut self.seen
+                    && let Some(machine) = status.machines.iter_mut().find(|m| m.name == name)
+                {
+                    machine.allow_mcp = on;
+                }
+                let word = if on { "on" } else { "off" };
+                self.tell(format!("MCP control for {name} is {word}."), false);
             }
             (_, Ok(Answer::Ok)) => {}
             (_, Ok(Answer::Refused { reason })) => self.tell(reason, true),
@@ -1908,6 +1919,11 @@ impl Component for Main {
             Message::PaletteClosed => self.palette = None,
             Message::PaletteFocus => {
                 let _ = self.palette_box.request_focus();
+            }
+            Message::SetAllowMcp(on) => {
+                if self.machine().is_some_and(|m| m.allow_mcp != on) {
+                    self.ask(|name| Job::SetAllowMcp(name, on));
+                }
             }
             Message::RemoteView(ask) => self.ask_remote_view(ask),
             Message::RemoteViewAnswered(id, ask, answer) if id == self.looking_id => {

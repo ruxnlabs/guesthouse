@@ -329,6 +329,10 @@ impl Work for Pretend {
     fn net(&self) -> Option<&dyn crate::fetch::Net> {
         self.downloads.as_deref()
     }
+
+    fn open_mcp_screen(&self, id: &str, _name: &str, _linux: bool) -> Result<String, String> {
+        Ok(format!(r"\\.\pipe\guesthouse-mcp-{id}"))
+    }
 }
 
 /// A pretend relay, which says in the double's calls when it closes.
@@ -887,6 +891,7 @@ mod drive_setup;
 mod fetch;
 mod hyper_v;
 mod image;
+mod mcp;
 mod nested;
 mod network;
 mod owners;

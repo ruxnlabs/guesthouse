@@ -31,6 +31,7 @@ fn machine() -> Machine {
         console_pipe: None,
         drive: None,
         needs_owner: false,
+        allow_mcp: false,
     }
 }
 

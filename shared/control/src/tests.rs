@@ -475,3 +475,28 @@ fn a_drive_check_is_asked_for_by_its_partitions_and_answered_in_a_line() {
     assert_eq!(nothing.line(), "Nothing known: Guesthouse doesn't know whether it can set it up");
     assert_eq!(nothing.badge(), "Not known");
 }
+
+#[test]
+fn mcp_requests_and_machine_flag_round_trip_with_backward_compat() {
+    let older = json!({
+        "name": "win", "system": "windows", "state": "off", "set_up": true, "memory_mb": 8192,
+        "processors": 4, "card": null, "address": null
+    });
+    let machine: Machine = serde_json::from_value(older).unwrap();
+    assert!(!machine.allow_mcp, "allow_mcp defaults to false when absent");
+
+    let set = Request::SetAllowMcp { name: "win".into(), on: true };
+    let set_json = serde_json::to_value(&set).unwrap();
+    assert_eq!(set_json, json!({"ask": "set_allow_mcp", "name": "win", "on": true}));
+    assert_eq!(serde_json::from_value::<Request>(set_json).unwrap(), set);
+
+    let screen = Request::McpScreen { name: "win".into() };
+    let screen_json = serde_json::to_value(&screen).unwrap();
+    assert_eq!(screen_json, json!({"ask": "mcp_screen", "name": "win"}));
+    assert_eq!(serde_json::from_value::<Request>(screen_json).unwrap(), screen);
+
+    let ans = Answer::McpScreen { pipe: r"\\.\pipe\guesthouse-mcp-0123".into() };
+    let ans_json = serde_json::to_value(&ans).unwrap();
+    assert_eq!(ans_json, json!({"answer": "mcp_screen", "pipe": r"\\.\pipe\guesthouse-mcp-0123"}));
+    assert_eq!(serde_json::from_value::<Answer>(ans_json).unwrap(), ans);
+}

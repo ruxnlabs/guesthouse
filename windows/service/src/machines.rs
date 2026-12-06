@@ -55,6 +55,8 @@ pub struct Entry {
     /// Whether this run's guest has been told again to stop trusting each device removed from it,
     /// which its view waits for.
     pub removed_told: bool,
+    /// Whether local MCP clients (`ruxn-mcp`) may inspect and control this machine.
+    pub allow_mcp: bool,
     history: VecDeque<Event>,
     watchers: Vec<SyncSender<Event>>,
 }
@@ -74,6 +76,7 @@ impl Entry {
             view: ViewStanding::default(),
             view_answered: None,
             removed_told: false,
+            allow_mcp: false,
             history: VecDeque::new(),
             watchers: Vec::new(),
         }
@@ -106,6 +109,7 @@ impl Machines {
             .map(|(name, settings)| {
                 let mut entry = Entry::new(settings, State::Off);
                 entry.remote_view = read_switch(&store, &name);
+                entry.allow_mcp = crate::requests::mcp::read_allow_mcp(&store, &name);
                 (name, entry)
             })
             .collect();

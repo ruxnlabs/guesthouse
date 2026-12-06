@@ -37,6 +37,8 @@ sha2 = "0.11"
 windows-reactor = { path = "../../vendor/windows-reactor" }
 # Remote View's states, wording and limits, the same as every host shows them.
 guesthouse-remote-view-core.workspace = true
+# Shared MCP pinning manifest, binary discovery, and client config JSON.
+guesthouse-mcp-core.workspace = true
 # This PC's address on its network, which a device types in to view a machine.
 guesthouse-relay.workspace = true
 # The few calls WinUI doesn't make for us: the file dialog, the clipboard, cancelling a read that

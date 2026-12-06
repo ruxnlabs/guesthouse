@@ -1072,6 +1072,7 @@ version = "0.15.0"
 dependencies = [
  "guesthouse-basics",
  "guesthouse-control",
+ "guesthouse-mcp-core",
  "guesthouse-relay",
  "guesthouse-remote-view-core",
  "serde",
@@ -1506,6 +1507,8 @@ version = "0.15.0"
 dependencies = [
  "guesthouse-frames-core",
  "guesthouse-hcs",
+ "guesthouse-mcp-core",
+ "serde_json",
  "windows",
  "winresource",
 ]

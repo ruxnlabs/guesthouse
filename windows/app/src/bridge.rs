@@ -68,6 +68,8 @@ pub enum Job {
     DeleteSnapshot(String, u64),
     /// Move a stopped machine's disks to a folder, or with an empty one back to the service's own.
     Move(String, PathBuf),
+    /// Turn local MCP control (`ruxn-mcp`) on or off for this machine.
+    SetAllowMcp(String, bool),
 }
 
 impl Job {
@@ -84,6 +86,7 @@ impl Job {
             Job::Revert(name, id) => Request::Revert { name, id },
             Job::DeleteSnapshot(name, id) => Request::DeleteSnapshot { name, id },
             Job::Move(name, folder) => Request::Move { name, folder },
+            Job::SetAllowMcp(name, on) => Request::SetAllowMcp { name, on },
         }
     }
 }

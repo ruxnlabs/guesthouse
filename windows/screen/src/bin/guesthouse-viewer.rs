@@ -14,7 +14,7 @@
 fn main() -> std::process::ExitCode {
     use guesthouse_hcs::hvsock::handoff::Handoff;
     use guesthouse_screen_windows::handed::{self, Later};
-    use guesthouse_screen_windows::{vail, viewer};
+    use guesthouse_screen_windows::{mcp_pipe, vail, viewer};
     use std::io::Write;
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -62,13 +62,30 @@ fn main() -> std::process::ExitCode {
         }
     };
     let connection = viewer::Connection { screen, helper, later };
-    match viewer::run(handoff.vm, connection, &handoff.name, 1600, 900, false, &mut report) {
+    let mcp_pipe = mcp_pipe_arg();
+    let ran = if let Some(pipe) = mcp_pipe {
+        mcp_pipe::run(handoff.vm, connection, &pipe, &mut report)
+    } else {
+        viewer::run(handoff.vm, connection, &handoff.name, 1600, 900, false, &mut report)
+    };
+    match ran {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             report(&format!("ended: {error}"));
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(windows)]
+fn mcp_pipe_arg() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--mcp-pipe" {
+            return args.next();
+        }
+    }
+    None
 }
 
 #[cfg(not(windows))]

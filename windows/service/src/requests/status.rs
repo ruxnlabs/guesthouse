@@ -84,6 +84,7 @@ impl<W: Work> Service<W> {
                     remote_port: entry.remote_view.values().1,
                     console_pipe: entry.console_pipe.clone(),
                     needs_owner: entry.settings.owner.is_none(),
+                    allow_mcp: entry.allow_mcp,
                 };
                 if asker.may_use(entry) { machine } else { only_what_it_is(machine) }
             })
@@ -164,6 +165,7 @@ fn only_what_it_is(machine: Machine) -> Machine {
         remote_view: false,
         remote_port: None,
         console_pipe: None,
+        allow_mcp: false,
         ..machine
     }
 }

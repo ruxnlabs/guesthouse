@@ -15,6 +15,10 @@ path = "src/bin/guesthouse-viewer.rs"
 [target.'cfg(windows)'.dependencies]
 # The frame messages and their wire, and the viewer's side of them (`guest_view`).
 guesthouse-frames-core.workspace = true
+# Shared MCP wire loop, screenshot encoder, and evdev input translator.
+guesthouse-mcp-core.workspace = true
+# JSON values for MCP status responses.
+serde_json = "1"
 # The Hyper-V socket to the guest's screen.
 guesthouse-hcs.workspace = true
 # D3D11 and DXGI for the shared textures and the swap chain, and the shader compiler for the one
@@ -40,8 +44,10 @@ windows = { version = "0.62", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Environment",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
+    "Win32_System_Pipes",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
     "Win32_UI_Controls",

@@ -23,6 +23,8 @@ pub mod handed;
 #[cfg(windows)]
 pub mod link;
 #[cfg(windows)]
+pub mod mcp_pipe;
+#[cfg(windows)]
 pub mod measure;
 #[cfg(windows)]
 pub mod pill;

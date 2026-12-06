@@ -154,6 +154,11 @@ pub enum Request {
     /// administrator asking elevated may, so the app asks it from a helper that Windows asks the
     /// person to allow. `owner` is the app's own user, whoever allows it.
     Assign { name: String, owner: String },
+    /// Turns local MCP control (`ruxn-mcp`) on or off for `name`, persisted beside its settings.
+    SetAllowMcp { name: String, on: bool },
+    /// Starts a headless local screen helper for `name` (when `allow_mcp` is on) and answers with
+    /// `McpScreen { pipe }`.
+    McpScreen { name: String },
 }
 
 /// The Windows feature `EnableHyperV` turns on, with its parents, as Microsoft's own instructions
@@ -555,6 +560,10 @@ pub enum Answer {
     Share {
         info: ShareInfo,
     },
+    /// The per-session named pipe served by a headless local screen helper for `McpScreen`.
+    McpScreen {
+        pipe: String,
+    },
 }
 
 /// A machine as the service sees it.
@@ -640,6 +649,9 @@ pub struct Machine {
     /// but `Assign`, unless they ask elevated.
     #[serde(default)]
     pub needs_owner: bool,
+    /// Whether local MCP clients (`ruxn-mcp`) may inspect and control this machine. Off by default.
+    #[serde(default)]
+    pub allow_mcp: bool,
 }
 
 /// One of a machine's snapshots.

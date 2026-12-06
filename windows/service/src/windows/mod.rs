@@ -6,6 +6,7 @@ mod collect;
 mod console_certificate;
 mod curl;
 mod folder;
+mod mcp_screen;
 mod pipe;
 mod scm;
 mod security;
@@ -191,6 +192,15 @@ impl Work for HostWork {
         log(&format!(
             "{name}'s viewer: {}",
             opened.as_ref().map_or_else(|error| error.as_str(), |()| "started")
+        ));
+        opened
+    }
+
+    fn open_mcp_screen(&self, id: &str, name: &str, linux: bool) -> Result<String, String> {
+        let opened = mcp_screen::open(id, name, linux);
+        log(&format!(
+            "{name}'s mcp screen: {}",
+            opened.as_ref().map_or_else(|error| error.as_str(), String::as_str)
         ));
         opened
     }

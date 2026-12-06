@@ -56,10 +56,12 @@
 #    -BuildDisplayDriver builds them here instead, with a Visual Studio that has the WDK. With
 #    neither the installer has no display driver, and this says so: the Windows guests of a PC it is
 #    installed on have no screen in the app.
+# -McpFrom FOLDER is a folder holding ruxn-mcp.exe (built from ruxnlabs/ruxn-mcp) to bundle
+#    into the install folder. When omitted, the installer builds without ruxn-mcp.exe.
 # docs/windows-host.md says how to try the result.
 param([string]$Version = '', [string]$Out = '', [string]$App = '', [string]$Payload = '', [switch]$NoApp,
       [string]$RemotemanFrom = '', [switch]$RemotemanUnpinned, [switch]$NoScreen, [string]$DesktopFiles = '',
-      [string]$DisplayDriver = '', [switch]$BuildDisplayDriver)
+      [string]$DisplayDriver = '', [switch]$BuildDisplayDriver, [string]$McpFrom = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 if (-not $Out) { $Out = Join-Path $root 'target\installer' }
@@ -228,6 +230,20 @@ function Add-Remoteman($Pin, [string]$To) {
     Add-Content -Path (Join-Path $To 'THIRD-PARTY.md') -Value $lines -Encoding UTF8
 }
 
+# Copies ruxn-mcp.exe into the payload root beside the service and viewer, and notes it in THIRD-PARTY.md.
+function Add-Mcp([string]$From, [string]$To) {
+    $src = Join-Path $From 'ruxn-mcp.exe'
+    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "$From has no ruxn-mcp.exe" }
+    Copy-Item -LiteralPath $src $To
+    $lines = @(
+        '',
+        '## ruxn-mcp in this installer',
+        '',
+        'This installer carries `ruxn-mcp.exe` (https://github.com/ruxnlabs/ruxn-mcp), RUXN LLC, under MIT OR Apache-2.0.'
+    )
+    Add-Content -Path (Join-Path $To 'THIRD-PARTY.md') -Value $lines -Encoding UTF8
+}
+
 # windows\winfsp.json: the version of WinFsp this installer carries, and its installer's name, URL
 # and SHA-256.
 function Read-WinfspPin {
@@ -295,6 +311,20 @@ function Add-Winfsp($Pin, [string]$To) {
         '## WinFsp in this installer',
         '',
         "This installer carries WinFsp $($Pin.version) ($(Split-Path -Leaf $msi)), WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos, https://github.com/winfsp/winfsp, as its project released it and unmodified, as ``guest\winfsp.msi``. It is under the GNU General Public License, version 3, and passed on under the GPLv3's own terms; ``guest\WinFsp-License.txt`` is its licence. Its complete source, the source of WinFsp $($Pin.version) as its project tagged it (v$($Pin.version)), is at $sourceAt (SHA-256 $($Pin.source.sha256)) and beside this installer in its GitHub release, at no charge, for as long as this installer is offered. ``guest\guesthouse-guest-share.exe``, which loads WinFsp's DLL in the guest, is Guesthouse's own, under GPL-2.0-or-later, and is passed on under the GPLv3; its source is Guesthouse's repository, https://github.com/ruxnlabs/guesthouse. The service puts these in a Windows guest that has a shared folder, which installs WinFsp and mounts the folder as a drive."
+    )
+    Add-Content -Path (Join-Path $To 'THIRD-PARTY.md') -Value $lines -Encoding UTF8
+}
+
+# Copies ruxn-mcp.exe into the payload root beside the service and viewer, and notes it in THIRD-PARTY.md.
+function Add-Mcp([string]$From, [string]$To) {
+    $src = Join-Path $From 'ruxn-mcp.exe'
+    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "$From has no ruxn-mcp.exe" }
+    Copy-Item -LiteralPath $src $To
+    $lines = @(
+        '',
+        '## ruxn-mcp in this installer',
+        '',
+        'This installer carries `ruxn-mcp.exe` (https://github.com/ruxnlabs/ruxn-mcp), RUXN LLC, under MIT OR Apache-2.0.'
     )
     Add-Content -Path (Join-Path $To 'THIRD-PARTY.md') -Value $lines -Encoding UTF8
 }
@@ -412,6 +442,7 @@ try {
             Copy-Item (Join-Path $root 'windows\installer\GPL-3.0.txt') $Payload
             Add-Remoteman $pin $Payload
         }
+        if ($McpFrom) { Add-Mcp $McpFrom $Payload }
     }
     if (-not (Test-Path (Join-Path $Payload 'setup.ps1'))) { throw "$Payload has no setup.ps1" }
 

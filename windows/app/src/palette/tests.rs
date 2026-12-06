@@ -34,6 +34,7 @@ fn machine(name: &str, system: System, state: State) -> Machine {
         console_pipe: None,
         drive: None,
         needs_owner: false,
+        allow_mcp: false,
     }
 }
 

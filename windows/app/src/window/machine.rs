@@ -476,6 +476,11 @@ fn connect_rows(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> 
         }
     }
     rows.push(console_row(main, machine, context));
+    rows.push(row(
+        "Allow MCP control",
+        &["Lets local AI agents via ruxn-mcp view and control this machine when running."],
+        Some(toggle("Allow MCP control", machine.allow_mcp, true, context.callback(Message::SetAllowMcp))),
+    ));
     match account {
         Some(Account { user, password, .. }) => {
             rows.push(copy_row("User", user, context));

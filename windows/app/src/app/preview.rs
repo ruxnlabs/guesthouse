@@ -599,6 +599,7 @@ fn status() -> Status {
         console_pipe: None,
         drive: None,
         needs_owner: false,
+        allow_mcp: false,
     };
     let card = |name: &str, memory_mb, default| CardInfo { name: name.to_owned(), memory_mb, default };
     Status {

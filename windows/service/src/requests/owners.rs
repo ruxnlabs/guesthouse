@@ -97,6 +97,8 @@ pub fn named(request: &Request) -> Option<&str> {
         | Request::DeviceAllow { name, .. }
         | Request::DeviceRevoke { name, .. }
         | Request::Assign { name, .. }
+        | Request::SetAllowMcp { name, .. }
+        | Request::McpScreen { name }
         | Request::DriveSetupPlan { name, .. }
         | Request::DriveSetup { name, .. } => Some(name),
         Request::ReportFiles { machine } => machine.as_deref(),

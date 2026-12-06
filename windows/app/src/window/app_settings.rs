@@ -67,6 +67,7 @@ pub fn page(main: &Main, context: &ViewContext<Main>) -> View {
     let mut parts: Vec<View> = vec![heading.into()];
     parts.push(titled("Updates", update_rows(main, context)));
     parts.push(titled("This app", app_rows(main, context)));
+    parts.push(titled("AI / MCP", mcp_rows(main, context)));
     parts.push(titled("Help and about", about_rows(main, context)));
     scrolled(parts, PAGE_WIDTH)
 }
@@ -344,6 +345,33 @@ fn app_rows(main: &Main, context: &ViewContext<Main>) -> Vec<View> {
         ));
     }
     rows
+}
+
+// ---- AI / MCP ----
+
+fn mcp_rows(_main: &Main, context: &ViewContext<Main>) -> Vec<View> {
+    let bundled = guesthouse_mcp_core::config::find_bundled_mcp(None);
+    let (status_line, cmd_path) = match &bundled {
+        Some(path) => (format!("Bundled helper: {}", path.display()), path.clone()),
+        None => {
+            let ver = guesthouse_mcp_core::config::pinned_version().unwrap_or_else(|| "0.1.0".into());
+            (
+                format!("ruxn-mcp.exe ({ver}) is not beside Guesthouse yet. Copy config uses PATH."),
+                std::path::PathBuf::from(guesthouse_mcp_core::config::bundled_mcp_binary_name()),
+            )
+        }
+    };
+    let config = guesthouse_mcp_core::config::mcp_config_json(&cmd_path);
+    let copy = button("Copy MCP config", context.message(Message::Copy(config)), false)
+        .automation_name("Copy MCP client configuration");
+    vec![row(
+        "MCP server",
+        &[
+            &status_line,
+            "Machines stay hidden from MCP clients until you turn on Allow MCP control on each machine.",
+        ],
+        Some(copy.into()),
+    )]
 }
 
 // ---- Help and about ----

@@ -83,6 +83,8 @@ fn every_request_naming(name: &str, settings: MachineSettings) -> Vec<Request> {
         Request::DeviceAllow { name: name.clone(), fingerprint: "ab".into(), what: "input".into(), on: true },
         Request::DeviceRevoke { name: name.clone(), fingerprint: "ab".into() },
         Request::Assign { name: name.clone(), owner: SOMEONE_ELSE.into() },
+        Request::SetAllowMcp { name: name.clone(), on: true },
+        Request::McpScreen { name: name.clone() },
         Request::Delete { name },
     ]
 }
