@@ -25,6 +25,8 @@ allow = [
     "Zlib",
     # ksni, which speaks the tray's protocol for the app's icon.
     "Unlicense",
+    # jpeg-encoder, for on-demand JPEG screenshots in guesthouse-mcp-core.
+    "IJG",
 ]
 
 [bans]

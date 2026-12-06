@@ -118,9 +118,9 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
 
   show MACHINE               its settings
   set MACHINE SETTING VALUE  cores, ram, vram, screen, refresh, network, passt, bridge, only-through,
-                             dns, sound, share, window-speed, dlss, start-unjailed, allow-mcp,
-                             remote-desktop, ssh, app-windows, remote-view, auto-snapshot,
-                             share-read-only, iso, throwaway, vendor-id, system-drive
+                             dns, sound, share, window-speed, dlss, start-unjailed, remote-desktop, ssh,
+                             app-windows, remote-view, auto-snapshot, share-read-only, iso,
+                             throwaway, vendor-id, system-drive, allow-mcp
                              only-through is an interface's name, such as wg0, or off. dns is an
                              IPv4 address, or auto. iso is an ISO path, or none. vendor-id takes
                              retry: a Windows machine kept on Microsoft's vendor ID has its card
@@ -272,7 +272,7 @@ fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
                 })
             })
             .collect();
-        writeln!(out, "{}", serde_json::to_string(&items)?)?;
+        writeln!(out, "{}", serde_json::to_string(&items).map_err(|err| Failure(err.to_string()))?)?;
         return Ok(());
     }
     let rows: Vec<[String; 4]> = machines

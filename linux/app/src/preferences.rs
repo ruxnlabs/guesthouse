@@ -154,7 +154,7 @@ fn mcp_group(window: &Window) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder().title("AI / MCP").build();
     let row = adw::ActionRow::builder()
         .title("ruxn-mcp Server")
-        .subtitle(&gtk::glib::markup_escape_text(&path.display().to_string()))
+        .subtitle(gtk::glib::markup_escape_text(&path.display().to_string()))
         .build();
     explain(
         &row,
