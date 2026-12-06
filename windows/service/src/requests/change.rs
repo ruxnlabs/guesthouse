@@ -1,0 +1,177 @@
+//! Changing a stopped machine's settings: kept to the service's rules, its shares checked as the
+//! user asking, and given to it from its next start.
+
+use super::*;
+
+impl<W: Work> Service<W> {
+    /// Gives a stopped machine what `wanted` says from its next start. A Windows guest's disk
+    /// isn't touched: each boot puts the driver of the card it's given on it, and picks the screen's
+    /// encoder for that card. An Ubuntu guest's files disk was made only as large as its card's
+    /// driver needed, so its card can't change to another.
+    pub(super) fn change(
+        &self,
+        asked: &str,
+        wanted: MachineSettings,
+        connection: &mut dyn Connection,
+    ) -> Answer {
+        let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
+        if let Some(reason) = Self::size_refusal(wanted.memory_mb, wanted.processors) {
+            return Answer::Refused { reason };
+        }
+        if let Some(reason) = forwards_refusal(&wanted.forwards) {
+            return Answer::Refused { reason };
+        }
+        if let Some(reason) = shares_refusal(&wanted.shares) {
+            return Answer::Refused { reason };
+        }
+        let (before, shared_before, mode_before) = {
+            let entries = self.machines.lock();
+            let settings = &entries[&name].settings;
+            (settings.card.clone(), settings.shares.clone(), settings.network_mode.clone())
+        };
+        // A mode is checked only when it changes, as a card is: an adapter that's gone since needn't
+        // stop a change of memory.
+        if wanted.network_mode != mode_before
+            && let NetworkMode::Bridged { adapter } = &wanted.network_mode
+        {
+            let bridging = self.bridging();
+            if !bridging.available {
+                return Answer::Refused {
+                    reason: bridging.reason.unwrap_or_else(|| "This PC can't bridge a machine.".into()),
+                };
+            }
+            if !bridging.adapters.iter().any(|known| known.name == *adapter) {
+                return Answer::Refused {
+                    reason: format!(
+                        "This PC has no Ethernet or Wi-Fi adapter called {adapter} that's up to bridge onto."
+                    ),
+                };
+            }
+        }
+        // A share is checked only when it's new, or read-only before and writable now: the user
+        // who shared one that's kept may not be the one asking, and needn't be for its memory to
+        // change. A share can always go.
+        for share in wanted.shares.iter().filter(|share| !shared_before.contains(share)) {
+            if let Err(reason) = share_refusal(share, connection) {
+                return Answer::Refused { reason };
+            }
+        }
+        if wanted.card != before {
+            // Asked before the machines are held, as the cards can take a moment to read.
+            let cards = self.cards();
+            if let Card::Named(card) = &wanted.card
+                && !cards.iter().any(|known| known.name == *card)
+            {
+                return Answer::Refused { reason: format!("This PC has no card called {card} to share.") };
+            }
+            let record = Record::load(&self.machines.store.disk(&name)).unwrap_or_default();
+            if record.guest == Guest::Linux && resolved(&wanted.card, &cards) != resolved(&before, &cards) {
+                return Answer::Refused {
+                    reason: format!(
+                        "{name}'s files disk was made for the driver of the card it had, so an Ubuntu \
+                         guest's card can't change to another yet. Its memory and processors can."
+                    ),
+                };
+            }
+        }
+        let saved = {
+            let mut entries = self.machines.lock();
+            // This PC's ports are the machines' together: one is one machine's forward only.
+            let asker = connection.asker();
+            for (other, entry) in entries.iter().filter(|(other, _)| **other != name) {
+                let other = if asker.may_use(entry) { other.as_str() } else { "another machine" };
+                if let Some(taken) = wanted.forwards.iter().find(|forward| {
+                    entry.settings.forwards.iter().any(|kept| kept.host_port == forward.host_port)
+                }) {
+                    return Answer::Refused {
+                        reason: format!(
+                            "This PC's port {} is forwarded to {other} already.",
+                            taken.host_port
+                        ),
+                    };
+                }
+            }
+            let entry = entries.get_mut(&name).expect("found just now");
+            if !entry.idle() {
+                return Answer::Refused {
+                    reason: format!("{name} is {}. Its settings change while it's off.", busy_words(entry)),
+                };
+            }
+            let changed = Settings {
+                memory_mb: wanted.memory_mb,
+                processors: wanted.processors,
+                card: wanted.card,
+                nvapi_wrapper: wanted.nvapi_wrapper,
+                tpm: wanted.tpm,
+                network: wanted.network,
+                shares: wanted.shares,
+                // With no network, or on another one, the guest's last address leads nowhere.
+                address: entry
+                    .settings
+                    .address
+                    .clone()
+                    .filter(|_| wanted.network && wanted.network_mode == mode_before),
+                network_mode: wanted.network_mode,
+                forwards: wanted.forwards,
+                nested_virtualization: wanted.nested_virtualization,
+                ..entry.settings.clone()
+            };
+            if changed == entry.settings {
+                return Answer::Ok;
+            }
+            // Kept on disk first, so what the service says is what the next start of the service
+            // reads.
+            if let Err(error) = self.machines.store.save(&name, &changed) {
+                return Answer::Refused { reason: format!("The change couldn't be kept: {error}") };
+            }
+            entry.settings = changed.clone();
+            changed
+        };
+        let card = match &saved.card {
+            Card::Default => "the default card".to_owned(),
+            Card::Named(card) => card.clone(),
+            Card::None => "no card".to_owned(),
+        };
+        let mut words = format!(
+            "Changed: from its next start it has {} MB of memory, {} processors and {card}",
+            saved.memory_mb, saved.processors
+        );
+        if !saved.nvapi_wrapper {
+            words.push_str(", NVIDIA's own NVAPI in place of the wrapper DLSS needs");
+        }
+        if !saved.tpm {
+            words.push_str(", no TPM");
+        }
+        if !saved.network {
+            words.push_str(", no network");
+        } else if let NetworkMode::Bridged { adapter } = &saved.network_mode {
+            words.push_str(&format!(", a place on this PC's network through {adapter}"));
+        }
+        if !saved.forwards.is_empty() {
+            let ports: Vec<String> = saved
+                .forwards
+                .iter()
+                .map(|forward| format!("{} to {}", forward.host_port, forward.guest_port))
+                .collect();
+            words.push_str(&format!(", ports forwarded ({})", ports.join(", ")));
+        }
+        if saved.nested_virtualization {
+            words.push_str(", nested virtualization");
+        }
+        if saved.shares.is_empty() {
+            words.push_str(", and no shared folder.");
+        } else {
+            let shared: Vec<String> = saved
+                .shares
+                .iter()
+                .map(|share| {
+                    let how = if share.read_only { "read-only" } else { "to read and write" };
+                    format!("{} shared {how}", share.folder.display())
+                })
+                .collect();
+            words.push_str(&format!(", and {}.", shared.join(", ")));
+        }
+        self.machines.tell(&name, Event::Note(words));
+        Answer::Ok
+    }
+}
