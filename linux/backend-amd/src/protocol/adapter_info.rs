@@ -13,16 +13,17 @@
 //! Every field not named below is zero. The last dword folded into [`CHECKSUM`] covers the whole
 //! block, so the zeros are part of the answer too.
 
-use super::adapter_header;
-use super::adapter_records::{ADAPTER_RECORD_SIZE, DIRECTORY_SIZE, adapter_record, directory};
+use super::adapter_video;
 use super::allocation::SURFACE_SIZE;
-use super::bytes::{first_dwords, index_xor_sum, put_dword, put_qword, put_word};
+use super::bytes::{index_xor_sum, put_dword, put_qword, put_word};
 use crate::info::{CardDetails, DeviceInfo};
 use crate::nodes::nodes;
-use guesthouse_backend::{GPU_RANGES, Status, VendorQuery};
+use guesthouse_backend::GPU_RANGES;
 
 /// The adapter query type that asks for the block, DXGKQAITYPE_UMDRIVERPRIVATE.
 pub const QUERY_TYPE: u32 = 0;
+
+pub use super::adapter_query::answer;
 /// The block's size. It follows the header in the query's answer.
 pub const BLOCK_SIZE: usize = 0x3A00;
 
@@ -243,53 +244,11 @@ const CHECKSUM: usize = 0x2E20;
 const CHECKSUM_VERSION: usize = 0x35E0;
 pub const SUBMISSION_CHECKSUM_VERSION: u32 = 1;
 
-/// Two dwords the guest's driver wants set before it offers any video: with either left zero it
-/// lists no hardware decoder and finds no encoder, whatever nodes it is given. What they mean isn't
-/// known. The values are the ones a Radeon 890M's own driver has in its block, and the only ones
-/// that were tried. They are filled in only when the video ring is offered: see [`crate::video`].
-const VIDEO_FIRST: usize = 0x366C;
-const VIDEO_FIRST_AS_SEEN: u32 = 4;
-const VIDEO_SECOND: usize = 0x36EC;
-const VIDEO_SECOND_AS_SEEN: u32 = 1;
-
 /// The family union's arrays have room for four shader engines with two arrays each.
 const ENGINES_IN_BLOCK: usize = 4;
 const ARRAYS_IN_BLOCK: usize = 2;
 /// From GFX10 a workgroup processor is two compute units, and the block counts processors.
 const FIRST_GFX_WITH_WGPS: u32 = 10;
-
-/// Answers the adapter query, if it is the one for this block.
-pub fn answer(query: &VendorQuery<'_>, info: &DeviceInfo, out: &mut Vec<u8>) -> Option<Status> {
-    if query.kind != QUERY_TYPE {
-        return None;
-    }
-    let header = adapter_header::HEADER_SIZE;
-    // The kernel's answer is the header, then the block if there is room for it. The user-mode
-    // driver opens the adapter with the header alone. A buffer of just the block is answered with
-    // the block, as an older path of the kernel answers it.
-    let answer = match query.size {
-        size if size == header => adapter_header::build(info, size),
-        size if size == header + BLOCK_SIZE => [adapter_header::build(info, size), build(info)].concat(),
-        BLOCK_SIZE => build(info),
-        size if size == header + ADAPTER_RECORD_SIZE => {
-            [adapter_header::build(info, size), adapter_record(&info.details)].concat()
-        }
-        size if size == header + DIRECTORY_SIZE => [adapter_header::build(info, size), directory()].concat(),
-        _ => Vec::new(),
-    };
-    if answer.is_empty() {
-        log::info!(
-            "adapter block refused: the guest asked for {} bytes, with {} bytes of input ({})",
-            query.size,
-            query.data.len(),
-            first_dwords(query.data, 4)
-        );
-        return Some(Status::INVALID_PARAMETER);
-    }
-    log::debug!("answered the adapter block, {} bytes", query.size);
-    out.extend_from_slice(&answer);
-    Some(Status::SUCCESS)
-}
 
 /// The whole block for this card.
 pub fn build(info: &DeviceInfo) -> Vec<u8> {
@@ -308,8 +267,7 @@ pub fn build(info: &DeviceInfo) -> Vec<u8> {
     put_dword(&mut block, SOFTWARE_FEATURES, FEATURES);
     put_dword(&mut block, CHECKSUM_VERSION, SUBMISSION_CHECKSUM_VERSION);
     if info.engines.video {
-        put_dword(&mut block, VIDEO_FIRST, VIDEO_FIRST_AS_SEEN);
-        put_dword(&mut block, VIDEO_SECOND, VIDEO_SECOND_AS_SEEN);
+        adapter_video::fill(&mut block, info);
     }
     let sum = index_xor_sum(&block, BLOCK_SIZE / 4, CHECKSUM);
     put_dword(&mut block, CHECKSUM, sum);
@@ -549,6 +507,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::info::{EngineSet, Firmware, IbAlignment, IbAlignments};
 
+    mod video;
+
     const VERSION_FLAGS: usize = 0x008;
     const DISPLAY_ALIGNMENT_FLAGS: usize = 0x2D50;
 
@@ -657,45 +617,6 @@ pub(crate) mod tests {
         assert!(block[NODE_ENGINES + 3..NODE_ENGINES + NODE_SLOTS].iter().all(|&byte| byte == NO_ENGINE));
         let words: Vec<u32> = (0..8).map(|index| dword_at(&block, NODE_IB_ALIGNMENT + index * 4)).collect();
         assert_eq!(words, [32, 32, 32, 32, 256, 4, 0, 0]);
-    }
-
-    /// [`small_card`] with its video ring offered to the guest.
-    fn card_offering_video() -> DeviceInfo {
-        let mut card = small_card();
-        card.video_ring = true;
-        card.engines.video = true;
-        card
-    }
-
-    #[test]
-    fn a_card_that_offers_video_names_the_codec_node_and_sets_the_two_video_dwords() {
-        let block = build(&card_offering_video());
-        assert_eq!(&block[NODE_ENGINES..NODE_ENGINES + 5], &[0, 5, 4, 41, NO_ENGINE]);
-        let at = NODE_IB_ALIGNMENT + 3 * NODE_IB_ALIGNMENT_STRIDE;
-        assert_eq!((dword_at(&block, at), dword_at(&block, at + 4)), (256, 4));
-        assert_eq!((dword_at(&block, VIDEO_FIRST), dword_at(&block, VIDEO_SECOND)), (4, 1));
-        assert!(KeyFields::read(&block).unwrap().checksum_holds);
-    }
-
-    /// The sum the block of [`small_card`] held before there was any video to offer. The sum is
-    /// over every dword of the block, so it stands for the whole of it.
-    const SUM_BEFORE_VIDEO: u32 = 0x4655_C071;
-
-    #[test]
-    fn a_card_that_offers_no_video_is_told_as_it_was_before() {
-        let block = build(&small_card());
-        assert_eq!(dword_at(&block, CHECKSUM), SUM_BEFORE_VIDEO);
-        assert!(KeyFields::read(&block).unwrap().checksum_holds);
-        assert_eq!((dword_at(&block, VIDEO_FIRST), dword_at(&block, VIDEO_SECOND)), (0, 0));
-        // The ring being there changes nothing by itself: the guest hears of it only when it is offered.
-        let with_a_ring = DeviceInfo { video_ring: true, ..small_card() };
-        assert_eq!(build(&with_a_ring), block);
-        // Offered, the block differs in the node's two places, the two dwords and the sum, and nowhere else.
-        let offered = build(&card_offering_video());
-        let changed: Vec<usize> =
-            (0..BLOCK_SIZE).step_by(4).filter(|&at| block[at..at + 4] != offered[at..at + 4]).collect();
-        let node = NODE_IB_ALIGNMENT + 3 * NODE_IB_ALIGNMENT_STRIDE;
-        assert_eq!(changed, [NODE_ENGINES, CHECKSUM, node, node + 4, VIDEO_FIRST, VIDEO_SECOND]);
     }
 
     #[test]
@@ -936,76 +857,6 @@ pub(crate) mod tests {
         assert_eq!(masks[0], 0b1);
         assert_eq!(&masks[10..12], &[0b11, 0b100]);
         assert!(masks[1..10].iter().all(|&mask| mask == 0));
-    }
-
-    #[test]
-    fn only_the_block_query_is_answered() {
-        let info = small_card();
-        let mut out = Vec::new();
-        let other =
-            VendorQuery { kind: 7, size: BLOCK_SIZE, data: &[], process_is_32_bit: false, program: "" };
-        assert_eq!(answer(&other, &info, &mut out), None);
-        let short =
-            VendorQuery { kind: QUERY_TYPE, size: 0x100, data: &[], process_is_32_bit: false, program: "" };
-        assert_eq!(answer(&short, &info, &mut out), Some(Status::INVALID_PARAMETER));
-        assert!(out.is_empty());
-        let too_big = VendorQuery {
-            kind: QUERY_TYPE,
-            size: BLOCK_SIZE + 4,
-            data: &[],
-            process_is_32_bit: false,
-            program: "",
-        };
-        assert_eq!(answer(&too_big, &info, &mut out), Some(Status::INVALID_PARAMETER));
-        assert!(out.is_empty());
-        let right = VendorQuery {
-            kind: QUERY_TYPE,
-            size: BLOCK_SIZE,
-            data: &[],
-            process_is_32_bit: false,
-            program: "",
-        };
-        assert_eq!(answer(&right, &info, &mut out), Some(Status::SUCCESS));
-        assert_eq!(out.len(), BLOCK_SIZE);
-        out.clear();
-        let header_size = adapter_header::HEADER_SIZE;
-        let header = VendorQuery {
-            kind: QUERY_TYPE,
-            size: header_size,
-            data: &[],
-            process_is_32_bit: false,
-            program: "",
-        };
-        assert_eq!(answer(&header, &info, &mut out), Some(Status::SUCCESS));
-        assert_eq!(out, adapter_header::build(&info, header_size));
-        out.clear();
-        let both_size = header_size + BLOCK_SIZE;
-        let both = VendorQuery {
-            kind: QUERY_TYPE,
-            size: both_size,
-            data: &[],
-            process_is_32_bit: false,
-            program: "",
-        };
-        assert_eq!(answer(&both, &info, &mut out), Some(Status::SUCCESS));
-        assert_eq!(out[..header_size], adapter_header::build(&info, both_size)[..]);
-        assert_eq!(out[header_size..], build(&info)[..]);
-    }
-
-    #[test]
-    fn the_record_and_the_directory_follow_the_header_by_the_size_asked() {
-        let info = small_card();
-        let header_size = adapter_header::HEADER_SIZE;
-        for (tail, body) in
-            [(ADAPTER_RECORD_SIZE, adapter_record(&info.details)), (DIRECTORY_SIZE, directory())]
-        {
-            let mut out = Vec::new();
-            let size = header_size + tail;
-            let query =
-                VendorQuery { kind: QUERY_TYPE, size, data: &[], process_is_32_bit: false, program: "" };
-            assert_eq!(answer(&query, &info, &mut out), Some(Status::SUCCESS));
-            assert_eq!(out[header_size..], body[..]);
-        }
     }
 
     #[test]

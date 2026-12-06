@@ -1,8 +1,7 @@
-//! Hardware video for a Windows guest: an experiment, off unless the daemon is started with
-//! `GUESTHOUSE_AMD_VIDEO=1`. Without it nothing here is used, and the guest's driver decodes and
-//! encodes on the CPU as before.
+//! Hardware video for a Windows guest, on unless the daemon is started with `GUESTHOUSE_AMD_VIDEO=0`.
+//! With it off nothing here is used, and the guest's driver decodes and encodes on the CPU.
 //!
-//! With it the guest is told three things more, and its driver then offers its hardware decoders
+//! With it on the guest is told three things more, and its driver then offers its hardware decoders
 //! and its encoder:
 //!
 //! - a node after the card's others with AMD's number for its first video codec engine, which has
@@ -14,10 +13,9 @@
 //! The guest's driver writes its video commands in the form the card's firmware takes, and the
 //! daemon runs them as they are, from a copy: see [`crate::video_ib`]. Nothing here reads them.
 //!
-//! It is a switch because of what a mistake costs. Video work the firmware doesn't take can hang
-//! the video ring, amdgpu then resets it, and that reaches every program on the host that is using
-//! the card's video engine, not only this guest. So it is for a person to turn on, on a host where
-//! that is acceptable.
+//! A mistake here costs more than the guest: video work the firmware doesn't take can hang the video
+//! ring, amdgpu then resets it, and that reaches every program on the host using the card's video
+//! engine. So a person can turn it off for a host where that isn't acceptable.
 //!
 //! A run isn't waited for. Its doorbell sends it, and the host writes the queue's fence when the
 //! kernel says it has retired, as the video ring writes none of its own: see [`crate::video_runs`].
@@ -31,7 +29,8 @@
 //! in it. A process that ends without ending its sessions has them ended here, so what it booked
 //! doesn't stay in the sum.
 //!
-//! The most a chip takes is fixed by its family, and it is known for two. On any other card the
+//! The most a chip takes is fixed by its family, and it is known for those AMD's kernel driver
+//! knows, from RDNA1 cards to RDNA4 cards and their APUs. On any other card the
 //! switch is refused with a warning, as a made-up number would have the guest's driver plan by it.
 //! It is refused too on a card with more than one video instance, where the copy isn't all that
 //! amdgpu reads: see [`most_throughput`].
@@ -44,8 +43,10 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 
-/// The daemon's switch.
+/// The daemon's switch for video itself, which is on unless it is [`OFF_VALUE`].
 pub const VARIABLE: &str = "GUESTHOUSE_AMD_VIDEO";
+/// The value of [`VARIABLE`] that turns video off.
+const OFF_VALUE: &str = "0";
 /// The one value that turns a video switch on.
 const ON: &str = "1";
 /// The values that leave it off without a word, as leaving the variable out does.
@@ -62,12 +63,24 @@ pub fn switch_is_on(name: &str, value: Option<&OsStr>) -> bool {
     value == ON
 }
 
-/// amdgpu's family numbers, AMDGPU_FAMILY_GC_11_0_1 and AMDGPU_FAMILY_GC_11_5_0, for the chips
-/// whose most throughput is known: Phoenix and Strix, as AMD names them.
-const FAMILY_PHOENIX: u32 = 148;
-const FAMILY_STRIX: u32 = 150;
+/// Whether video is offered, by [`VARIABLE`]'s value in the daemon's environment: always, unless it
+/// is [`OFF_VALUE`]. A value that is neither that nor [`ON`] is said in a warning, and video stays on.
+pub fn video_is_on(value: Option<&OsStr>) -> bool {
+    let Some(value) = value else { return true };
+    if value != ON && value != OFF_VALUE && !value.is_empty() {
+        log::warn!("{VARIABLE} is {}, which isn't {OFF_VALUE}, so video stays on", value.display());
+    }
+    value != OFF_VALUE
+}
+
+/// amdgpu's family numbers for the chips whose most throughput AMD's kernel driver knows, which
+/// are its own numbers for them too: NV (RDNA1 and RDNA2 cards), GC 11.0.0 (RDNA3 cards), YC
+/// (Rembrandt), GC 11.0.1 (Phoenix), GC 10.3.6 (Raphael), GC 11.5.0 (Strix), GC 12.0.0 (RDNA4
+/// cards), and the two after it. Van Gogh (144) and Mendocino (151) aren't among them, and AMD's
+/// driver answers zero for those, which its encoder reads as having no room.
+const KNOWN_FAMILIES: [u32; 9] = [143, 145, 146, 148, 149, 150, 152, 153, 154];
 /// The most video work those chips take at once, in macroblocks a second: 1920x1088 at 360 frames
-/// a second. AMD's driver gives the same figure for both.
+/// a second. AMD's driver gives the same figure for each, not scaled by clocks or instances.
 const MOST_THROUGHPUT: u32 = 2_937_600;
 
 /// The first session's ID. Zero is never one.
@@ -102,7 +115,7 @@ impl fmt::Display for NotOffered {
             Self::UnknownFamily(family) => write!(
                 f,
                 "how much video work this card's chip takes isn't known (amdgpu's family {family}; it is known \
-                 for {FAMILY_PHOENIX} and {FAMILY_STRIX}, Phoenix and Strix)"
+                 for {KNOWN_FAMILIES:?})"
             ),
         }
     }
@@ -127,7 +140,7 @@ pub fn most_throughput(info: &DeviceInfo) -> Result<u32, NotOffered> {
         return Err(NotOffered::Instances(info.video_instances));
     }
     match info.family {
-        FAMILY_PHOENIX | FAMILY_STRIX => Ok(MOST_THROUGHPUT),
+        family if KNOWN_FAMILIES.contains(&family) => Ok(MOST_THROUGHPUT),
         family => Err(NotOffered::UnknownFamily(family)),
     }
 }
@@ -335,17 +348,34 @@ mod tests {
         assert_eq!(warnings[0], "GUESTHOUSE_AMD_VIDEO is yes, which isn't 1, so it is left off");
     }
 
+    #[test]
+    fn video_is_on_unless_its_switch_is_zero_and_any_other_word_is_said() {
+        let is_on = |value: Option<&str>| video_is_on(value.map(OsStr::new));
+        let lines = crate::watch::lines::logged(|| {
+            assert!(is_on(None) && is_on(Some("1")) && is_on(Some("")));
+            assert!(!is_on(Some("0")));
+        });
+        assert!(lines.is_empty(), "{lines:?}");
+        let lines = crate::watch::lines::logged(|| assert!(is_on(Some("no"))));
+        let warnings = crate::watch::lines::at(log::Level::Warn, &lines);
+        assert_eq!(warnings, ["GUESTHOUSE_AMD_VIDEO is no, which isn't 0, so video stays on"]);
+    }
+
     fn card(family: u32, video_ring: bool) -> DeviceInfo {
         DeviceInfo { family, video_ring, video_instances: 1, ..DeviceInfo::default() }
     }
 
     #[test]
-    fn the_most_a_chip_takes_is_given_for_phoenix_and_strix_only() {
-        assert_eq!(most_throughput(&card(148, true)), Ok(2_937_600));
-        assert_eq!(most_throughput(&card(150, true)), Ok(2_937_600));
+    fn the_most_a_chip_takes_is_given_for_the_families_amds_driver_knows_only() {
+        // Phoenix and Strix, where it was first tried, an RDNA4 card such as the R9700, Raphael's
+        // 610M, and the RDNA1 to RDNA3 cards.
+        for family in [148, 150, 152, 149, 143, 145, 146, 153, 154] {
+            assert_eq!(most_throughput(&card(family, true)), Ok(2_937_600), "family {family}");
+        }
         // 1080p, which is 1088 lines of macroblocks, 360 times a second.
         assert_eq!(MOST_THROUGHPUT, (1920 / 16) * (1088 / 16) * 360);
-        for family in [0, 143, 145, 146, 149, 151, 152] {
+        // Before NV, Van Gogh, Mendocino, and past the list.
+        for family in [0, 141, 142, 144, 147, 151, 155] {
             assert_eq!(most_throughput(&card(family, true)), Err(NotOffered::UnknownFamily(family)));
         }
     }
@@ -353,12 +383,12 @@ mod tests {
     #[test]
     fn a_card_with_no_video_ring_is_not_offered_whatever_its_family() {
         assert_eq!(most_throughput(&card(148, false)), Err(NotOffered::NoRing));
-        assert_eq!(most_throughput(&card(149, false)), Err(NotOffered::NoRing));
+        assert_eq!(most_throughput(&card(151, false)), Err(NotOffered::NoRing));
     }
 
     #[test]
     fn a_card_with_other_than_one_video_instance_is_not_offered_whatever_its_family() {
-        for family in [148, 150, 149] {
+        for family in [148, 150, 152, 151] {
             for count in [0, 2, 4] {
                 let info = DeviceInfo { video_instances: count, ..card(family, true) };
                 assert_eq!(most_throughput(&info), Err(NotOffered::Instances(count)));
@@ -383,9 +413,9 @@ mod tests {
             "amdgpu didn't say how many video instances this card has, and video is offered only on a card with one"
         );
         assert_eq!(
-            NotOffered::UnknownFamily(149).to_string(),
-            "how much video work this card's chip takes isn't known (amdgpu's family 149; it is known for 148 \
-             and 150, Phoenix and Strix)"
+            NotOffered::UnknownFamily(151).to_string(),
+            "how much video work this card's chip takes isn't known (amdgpu's family 151; it is known for [143, \
+             145, 146, 148, 149, 150, 152, 153, 154])"
         );
     }
 

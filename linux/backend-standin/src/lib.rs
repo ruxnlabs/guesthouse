@@ -18,10 +18,10 @@ mod random_messages;
 
 use guesthouse_backend::{
     AdapterFacts, AllocationShape, Backend, BackendError, CardLabel, CommandBuffer, Doorbell, DriverFound,
-    DriverSurvey, FilePages, FileRange, GpuRange, GuestBooks, HostServices, MapRequest, MemoryId, MemoryKind,
-    PciCard, RangeView, Refusal, RegistryName, RegistryValue, RingTiling, Setup, SlotCopy, SpaceId,
-    StagingCopy, StagingStart, StandardSurface, Status, SurfaceShape, UnmapRequest, VendorQuery, Work,
-    WorkStart,
+    DriverSurvey, FilePages, FileRange, GpuClock, GpuRange, GuestBooks, HostServices, MapRequest, MemoryId,
+    MemoryKind, PciCard, RangeView, Refusal, RegistryName, RegistryValue, RingTiling, Setup, SlotCopy,
+    SpaceId, StagingCopy, StagingStart, StandardSurface, Status, SurfaceShape, UnmapRequest, VendorQuery,
+    Work, WorkStart,
 };
 pub use memory::SparseMemory;
 pub use random_messages::RandomMessages;
@@ -97,6 +97,9 @@ pub struct StandIn {
     /// Set to refuse every allocation's, context's and queue's private data, as a vendor's driver
     /// would refuse data it can't read.
     pub refuse_private_data: bool,
+    /// The rate the timestamp clock ticks at, for a test of a card whose counter is not in
+    /// nanoseconds. `None` keeps the trait's nanosecond clock.
+    pub timestamp_hertz: Option<u64>,
     /// Set to describe the guest kernel's own surfaces in this private data, as a vendor whose
     /// user-mode driver reads them does.
     pub standard_data: Option<Vec<u8>>,
@@ -218,6 +221,7 @@ impl StandIn {
             adopted_for_every_space: Vec::new(),
             ring_tiling: None,
             refuse_private_data: false,
+            timestamp_hertz: None,
             standard_data: None,
             standard_shape: None,
             fail_rings: false,
@@ -583,6 +587,11 @@ impl Backend for StandIn {
 
     fn gpu_clock(&mut self) -> Result<u64, BackendError> {
         Ok(self.next_id * 1000)
+    }
+
+    fn gpu_timestamp_clock(&mut self) -> Result<GpuClock, BackendError> {
+        let now = self.gpu_clock()?;
+        Ok(self.timestamp_hertz.map_or(GpuClock::nanoseconds(now), |hertz| GpuClock { hertz, ticks: now }))
     }
 
     fn start_work(&mut self, host: &mut dyn HostServices, work: &Work<'_>) -> WorkStart {

@@ -50,6 +50,7 @@ mod video;
 mod video_close;
 mod video_ib;
 mod video_runs;
+mod wake;
 mod watch;
 
 pub use device::{Device, Mapping};
@@ -70,7 +71,7 @@ pub use share::VARIABLE as GIVE_WAY_VARIABLE;
 pub use share::{OwnEnds, RunTimes, Share};
 pub use submit::{Context, Ib, Syncobj, sdma_write_ib, submit, submit_after, submit_all, wait_eventfd};
 pub use udmabuf::Udmabuf;
-pub use video::{VARIABLE as VIDEO_VARIABLE, switch_is_on as video_switch_is_on};
+pub use video::{VARIABLE as VIDEO_VARIABLE, switch_is_on as video_switch_is_on, video_is_on};
 pub use video_close::{
     CLOSE_VARIABLE as VIDEO_CLOSE_VARIABLE, HOLD_VARIABLE as VIDEO_HOLD_FREED_VARIABLE,
     REST_VARIABLE as VIDEO_REST_VARIABLE,
@@ -89,8 +90,8 @@ use facts::facts_from;
 use guest_dma::Reach;
 use guesthouse_backend::{
     AdapterFacts, AllocationShape, Backend, BackendError, CardLabel, Doorbell, DriverFound, DriverSurvey,
-    FilePages, FileRange, GpuRange, GuestBooks, HostServices, MapRequest, MemoryId, MemoryKind, PciCard,
-    Refusal, RegistryName, RegistryValue, Setup, SlotCopy, SpaceId, StagingCopy, StagingStart,
+    FilePages, FileRange, GpuClock, GpuRange, GuestBooks, HostServices, MapRequest, MemoryId, MemoryKind,
+    PciCard, Refusal, RegistryName, RegistryValue, Setup, SlotCopy, SpaceId, StagingCopy, StagingStart,
     StandardSurface, Status, SurfaceShape, UnmapRequest, VendorQuery, Work, WorkStart,
 };
 use lost_runs::stand_in_for_lost_runs;
@@ -101,8 +102,9 @@ use sdma_copy::{EngineForm, LinearCopy, TiledCopy};
 use space_vm::{GuestFence, Origin, Ran, SpaceVm};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
+use wake::{drain_wake, make_wake};
 
 /// How this backend names the host driver's branch. There is no Windows-style branch here: the host
 /// side is the Linux kernel's amdgpu.
@@ -329,10 +331,10 @@ impl AmdBackend {
         self.video_wake = make_wake()
             .inspect_err(|error| log::debug!("no eventfd for video runs ({error}), so they are polled"))
             .ok();
-        log::warn!(
-            "{VIDEO_VARIABLE} is on, which is an experiment: the guest is offered the card's video engine. \
-             Video work of the guest's that the engine doesn't take can have amdgpu reset it, and a reset \
-             reaches every program on this host that is using the engine"
+        log::info!(
+            "the guest is offered the card's video engine ({VIDEO_VARIABLE}=0 turns it off). Video work \
+             the engine doesn't take can have amdgpu reset it, and a reset reaches every program on this \
+             host that is using the engine"
         );
         true
     }
@@ -1015,24 +1017,6 @@ fn whole_millis(wait: Duration) -> i32 {
     i32::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(i32::MAX)
 }
 
-/// A fresh eventfd that doesn't block, for sync objects to post to.
-fn make_wake() -> io::Result<OwnedFd> {
-    // SAFETY: eventfd returns a fresh descriptor or -1.
-    let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the descriptor is fresh and owned here.
-    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
-}
-
-/// Empties an eventfd that doesn't block, so it sleeps again until something new is posted.
-fn drain_wake(event: &OwnedFd) {
-    let mut count = [0u8; 8];
-    // SAFETY: the buffer is eight bytes, as an eventfd's read wants. One read empties it.
-    unsafe { libc::read(event.as_raw_fd(), count.as_mut_ptr().cast(), count.len()) };
-}
-
 /// Writes the fence of each retired video run that has one, unless the fence is already past it, as
 /// when the core gave up waiting for the run and wrote it itself.
 fn write_retired_video_fences(host: &mut dyn HostServices, retired: &[video_runs::Retired]) {
@@ -1635,6 +1619,14 @@ impl Backend for AmdBackend {
 
     fn gpu_clock(&mut self) -> Result<u64, BackendError> {
         self.device.gpu_clock().map_err(|error| BackendError::new(format!("timestamp: {error}")))
+    }
+
+    /// The guest's AMD driver writes the counter's own ticks into timestamp queries, so the
+    /// calibration gives those and their rate, not nanoseconds.
+    fn gpu_timestamp_clock(&mut self) -> Result<GpuClock, BackendError> {
+        let (ticks, hertz) =
+            self.device.gpu_ticks().map_err(|error| BackendError::new(format!("timestamp: {error}")))?;
+        Ok(GpuClock { hertz, ticks })
     }
 
     fn export_memory(&mut self, memory: MemoryId, _size: u64) -> Result<OwnedFd, BackendError> {

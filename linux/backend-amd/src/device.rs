@@ -59,6 +59,11 @@ impl Device {
         info::read_gpu_clock(&self.file, self.info.counter_freq_khz)
     }
 
+    /// The GPU's timestamp counter in its own ticks, and their rate in hertz.
+    pub fn gpu_ticks(&self) -> io::Result<(u64, u64)> {
+        Ok((info::read_gpu_ticks(&self.file)?, info::counter_hertz(self.info.counter_freq_khz)))
+    }
+
     /// Maps a buffer's bytes into this process so the CPU can read what the GPU wrote, or fill an IB.
     pub fn map_cpu(&self, handle: GemHandle, size: usize) -> io::Result<Mapping> {
         Mapping::of(&self.file, handle, size)
