@@ -15,6 +15,7 @@ pub mod adapter_info;
 pub mod adapter_query;
 pub mod adapter_records;
 pub mod adapter_registry;
+pub mod adapter_video;
 pub mod allocation;
 pub mod api_drivers;
 pub(crate) mod bytes;

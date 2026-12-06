@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# shellcheck shell=sh
+#
+# Sourced by Chromium's own start script (Fedora's chromium-browser.sh
+# through /etc/chromium/chromium.conf, Debian's chromium through
+# /etc/chromium.d; /usr/lib/kosm-mesa/chromium puts the line there). When
+# Chromium's Vulkan will go to Kosmodrom, it adds --use-angle=vulkan to
+# CHROMIUM_FLAGS. GL over Zink is only GL 2.1 there, so Chromium's own GL
+# path finds no GLES 3 and draws everything in software; with ANGLE over
+# Vulkan it draws its canvases, WebGL 2.0 and video on the GPU. On the
+# graphics device's driver nothing changes.
+#
+# Chromium goes where libvulkan_route.so would send it: GUESTHOUSE_GRAPHICS
+# in the environment, else the first line of /etc/guesthouse/graphics.conf
+# that names its program (by file name or, with a slash, by path), else the
+# file's default; kosm only while the pvg function's sysfs file kosm says
+# "up" and Kosmodrom's driver is installed. A --use-angle= of the user's
+# own is left as it is. Only sh here: the start scripts are sh and bash.
+kosm_chromium_route() {
+	kc_prog=
+	for kc_p in /usr/lib64/chromium-browser/chromium-browser /usr/lib/chromium/chromium; do
+		if [ -x "$kc_p" ]; then
+			kc_prog=$kc_p
+			break
+		fi
+	done
+	[ -n "$kc_prog" ] || return 1
+	case ${GUESTHOUSE_GRAPHICS:-} in
+	pvg | kosm)
+		echo "$GUESTHOUSE_GRAPHICS"
+		return 0
+		;;
+	esac
+	kc_def=pvg kc_own=
+	[ -r /etc/guesthouse/graphics.conf ] || {
+		echo pvg
+		return 0
+	}
+	while IFS= read -r kc_line || [ -n "$kc_line" ]; do
+		kc_line=${kc_line%%#*}
+		case $kc_line in *=*) ;; *) continue ;; esac
+		kc_key=$(printf '%s' "${kc_line%%=*}" | tr -d ' \t\r')
+		kc_val=$(printf '%s' "${kc_line#*=}" | tr -d ' \t\r')
+		case $kc_val in pvg | kosm) ;; *) continue ;; esac
+		[ -n "$kc_key" ] || continue
+		if [ "$kc_key" = default ]; then
+			kc_def=$kc_val
+		elif [ -z "$kc_own" ]; then
+			case $kc_key in
+			*/*) kc_name=$kc_prog ;;
+			*) kc_name=${kc_prog##*/} ;;
+			esac
+			# shellcheck disable=SC2254 # the key is a shell pattern, as fnmatch's
+			case $kc_name in $kc_key) kc_own=$kc_val ;; esac
+		fi
+	done < /etc/guesthouse/graphics.conf
+	echo "${kc_own:-$kc_def}"
+}
+
+kosm_chromium_up() {
+	[ -f /opt/kosm-mesa/lib/libvulkan_kosmickrisp.so ] || return 1
+	for kc_state in /sys/bus/pci/drivers/pvg/*/kosm; do
+		[ "$(cat "$kc_state" 2>/dev/null)" = up ] && return 0
+	done
+	return 1
+}
+
+case " ${CHROMIUM_FLAGS:-} " in
+*" --use-angle="*) ;;
+*)
+	if [ "$(kosm_chromium_route)" = kosm ] && kosm_chromium_up; then
+		CHROMIUM_FLAGS="${CHROMIUM_FLAGS:+$CHROMIUM_FLAGS }--use-angle=vulkan"
+	fi
+	;;
+esac
+unset -f kosm_chromium_route kosm_chromium_up
+unset kc_prog kc_p kc_def kc_own kc_line kc_key kc_val kc_name kc_state

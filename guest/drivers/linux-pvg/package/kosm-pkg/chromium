@@ -1,0 +1,40 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Usage: chromium on|off. "on" has Chromium's start script read
+# /usr/lib/kosm-mesa/chromium-flags, which gives Chromium --use-angle=vulkan
+# when it runs on Kosmodrom: on Debian a file in /etc/chromium.d, which
+# Chromium's start script sources whole, whether Chromium is installed yet
+# or not; on Fedora a line in /etc/chromium/chromium.conf, chromium's own
+# file, which its start script sources (only where the file is: kosm-mesa's
+# rpm runs this again when chromium is installed later). "off" takes away
+# what "on" put there. Ubuntu's Chromium is a snap and reads neither.
+set -eu
+flags=/usr/lib/kosm-mesa/chromium-flags
+line="[ ! -f $flags ] || . $flags # kosm-mesa"
+conf=/etc/chromium/chromium.conf
+dropin=/etc/chromium.d/guesthouse-kosm
+
+case ${1:-} in
+on)
+	if [ -f /etc/debian_version ]; then
+		mkdir -p "${dropin%/*}"
+		printf '# Chromium on Kosmodrom: see %s\n%s\n' "$flags" "$line" > "$dropin"
+	elif [ -f "$conf" ] && ! grep -qxF "$line" "$conf"; then
+		printf '%s\n' "$line" >> "$conf"
+	fi
+	;;
+off)
+	rm -f "$dropin"
+	rmdir "${dropin%/*}" 2>/dev/null || true
+	if [ -f "$conf" ] && grep -qxF "$line" "$conf"; then
+		grep -vxF "$line" "$conf" > "$conf.kosm-mesa" || true
+		cat "$conf.kosm-mesa" > "$conf"
+		rm -f "$conf.kosm-mesa"
+	fi
+	;;
+*)
+	echo "usage: chromium on|off" >&2
+	exit 2
+	;;
+esac

@@ -1,6 +1,8 @@
 #!/bin/sh
-# cma= on the kernel's command line, or its size anew for the guest's memory.
+# cma= on the kernel's command line, or its size anew for the guest's memory;
+# Chromium's start script told of chromium-flags.
 set -e
 [ "$1" = configure ] || exit 0
 /usr/lib/kosm-mesa/cma on || echo "kosm-mesa: cma= not set" >&2
+/usr/lib/kosm-mesa/chromium on || echo "kosm-mesa: Chromium's flags not set" >&2
 exit 0

@@ -97,14 +97,16 @@ ours=$(own_libraries "$m/opt/pvg-mesa/lib")
 [ -n "$ours" ] || { echo "vm-rpms: no libraries in /opt/pvg-mesa/lib"; exit 1; }
 
 # kosm-mesa: Kosmodrom's Vulkan driver in /opt/kosm-mesa, its driver file
-# there alone (in none of the loader's folders), guesthouse-kosm, and cma.
+# there alone (in none of the loader's folders), guesthouse-kosm, cma, and
+# Chromium's flag for Kosmodrom (chromium, chromium-flags).
 q=$work/kosm
 mkdir -p "$q/usr/bin" "$q/usr/lib/kosm-mesa"
 cp -a "$in/kosm-stage/opt" "$q/"
 rm -rf "$q/opt/kosm-mesa/include" "$q/opt/kosm-mesa/lib/pkgconfig" "$q/opt/kosm-mesa/share/pkgconfig"
 cp "$t/kosm-pkg/guesthouse-kosm" "$q/usr/bin/"
-cp "$t/kosm-pkg/cma" "$q/usr/lib/kosm-mesa/"
-chmod 755 "$q/usr/bin/guesthouse-kosm" "$q/usr/lib/kosm-mesa/cma"
+cp "$t/kosm-pkg/cma" "$t/kosm-pkg/chromium" "$t/kosm-pkg/chromium-flags" "$q/usr/lib/kosm-mesa/"
+chmod 755 "$q/usr/bin/guesthouse-kosm" "$q/usr/lib/kosm-mesa/cma" "$q/usr/lib/kosm-mesa/chromium"
+chmod 644 "$q/usr/lib/kosm-mesa/chromium-flags"
 mesa_copyright "$q" kosm-mesa "$in/sources-kosm" "$in/kosm-licences"
 kosm_ours=$(own_libraries "$q/opt/kosm-mesa/lib")
 [ -n "$kosm_ours" ] || { echo "vm-rpms: no libraries in /opt/kosm-mesa/lib"; exit 1; }
@@ -214,6 +216,9 @@ spec() {
 		scriptlet %post "$(script "$s_dir" postinst)" "$post"
 		scriptlet %preun "$(script "$s_dir" prerm)" "$pre_un"
 		scriptlet %postun "$(script "$s_dir" postrm)" "$post_un"
+		# Chromium installed after kosm-mesa: its chromium.conf gets the line then.
+		[ "$name" = kosm-mesa ] && printf '\n%s\n%s\n' '%triggerin -p /bin/sh -- chromium' \
+			'/usr/lib/kosm-mesa/chromium on || true'
 		echo
 		echo '%files'
 		echo '%defattr(-,root,root,-)'
