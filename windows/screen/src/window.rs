@@ -43,8 +43,8 @@ pub(crate) struct Told {
     pub(crate) sizing: Cell<bool>,
     /// The person's input since the loop last looked.
     pub(crate) input: RefCell<Vec<Raw>>,
-    /// The cursor over the picture: the guest's, none while the guest hides it, or the arrow
-    /// before the guest has sent one.
+    /// The guest's cursor from its cursor plane, and whether the plane is empty now; see `over` for
+    /// what the window shows.
     pub(crate) cursor: Cell<Option<HCURSOR>>,
     pub(crate) cursor_hidden: Cell<bool>,
     /// The bar: when it shows, and where its parts are (the loop lays it out for the window).
@@ -111,16 +111,36 @@ pub(crate) fn show_cursor(window: HWND) {
     }
 }
 
+/// The pointer the window shows where the person's pointer is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Over<C> {
+    Arrow,
+    Nothing,
+    Guest(C),
+}
+
+/// Over the bar, or before the guest's picture comes, the arrow. Over the picture, the guest's cursor
+/// only while its cursor plane holds one, and nothing otherwise: a compositor that doesn't use the
+/// plane (KWin, Sway, Hyprland) draws the pointer into its frames, and the arrow on top of that was a
+/// second pointer (seen: the owner's Arch under KWin).
+fn over<C>(cursor: Option<C>, hidden: bool, on_bar: bool, has_picture: bool) -> Over<C> {
+    match cursor {
+        _ if on_bar || !has_picture => Over::Arrow,
+        Some(cursor) if !hidden => Over::Guest(cursor),
+        _ => Over::Nothing,
+    }
+}
+
 pub(crate) fn set_window_cursor() {
-    let (cursor, hidden, on_bar) =
-        TOLD.with(|told| (told.cursor.get(), told.cursor_hidden.get(), told.on_bar.get()));
+    let (cursor, hidden, on_bar, has_picture) = TOLD.with(|told| {
+        (told.cursor.get(), told.cursor_hidden.get(), told.on_bar.get(), told.has_picture.get())
+    });
     // SAFETY: a cursor this thread made, or the system's arrow.
     unsafe {
-        match cursor {
-            _ if on_bar => SetCursor(LoadCursorW(None, IDC_ARROW).ok()),
-            Some(_) if hidden => SetCursor(None),
-            Some(cursor) => SetCursor(Some(cursor)),
-            None => SetCursor(LoadCursorW(None, IDC_ARROW).ok()),
+        match over(cursor, hidden, on_bar, has_picture) {
+            Over::Arrow => SetCursor(LoadCursorW(None, IDC_ARROW).ok()),
+            Over::Nothing => SetCursor(None),
+            Over::Guest(cursor) => SetCursor(Some(cursor)),
         };
     }
 }
@@ -280,5 +300,23 @@ pub(crate) extern "system" fn procedure(
         }
         // SAFETY: the default for everything else.
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Over, over};
+
+    #[test]
+    fn the_picture_has_the_guests_cursor_only_while_its_plane_holds_one() {
+        // A compositor that never uses the plane (KWin, Sway): no shape ever comes, so no second pointer.
+        assert_eq!(over::<u8>(None, false, false, true), Over::Nothing);
+        assert_eq!(over::<u8>(None, true, false, true), Over::Nothing);
+        // GNOME: its shape, and nothing while it hides the cursor.
+        assert_eq!(over(Some(7), false, false, true), Over::Guest(7));
+        assert_eq!(over(Some(7), true, false, true), Over::Nothing);
+        // The bar, and the wait before the first picture, have the arrow.
+        assert_eq!(over(Some(7), false, true, true), Over::Arrow);
+        assert_eq!(over::<u8>(None, false, false, false), Over::Arrow);
     }
 }

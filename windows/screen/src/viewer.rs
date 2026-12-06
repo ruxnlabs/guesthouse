@@ -279,6 +279,8 @@ pub fn run(
         let has_picture = current.is_some();
         if TOLD.with(|told| told.has_picture.replace(has_picture)) != has_picture {
             redraw = true;
+            // The arrow of the wait gives way to the guest's pointer, or to none.
+            show_cursor(window);
         }
         redraw |= std::mem::take(&mut key_wait);
         if redraw {
