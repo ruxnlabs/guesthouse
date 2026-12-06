@@ -148,6 +148,12 @@ ln -s ../guesthouse-clipboard.service "$g/usr/lib/systemd/user/graphical-session
 mkdir -p "$g/usr/lib/systemd/system/multi-user.target.wants"
 cp "$t/desktop/guesthouse-fex-ordering.service" "$g/usr/lib/systemd/system/"
 ln -s ../guesthouse-fex-ordering.service "$g/usr/lib/systemd/system/multi-user.target.wants/"
+# Steam quiet while a game runs, whichever Plasma: a KWin script for every account (on unless the
+# account turns it off) and the account's switch for it. Without KWin it is never read.
+mkdir -p "$g/usr/share/kwin/scripts" "$g/usr/bin"
+cp -R "$t/desktop/steam-quiet" "$g/usr/share/kwin/scripts/guesthouse-steam-quiet"
+cp "$t/desktop/steam-quiet.sh" "$g/usr/bin/guesthouse-steam-quiet"
+chmod 755 "$g/usr/bin/guesthouse-steam-quiet"
 cp "$t/desktop/weston.ini" "$g/etc/guesthouse/weston.ini"
 cp "$t/desktop/pam" "$g/etc/pam.d/guesthouse-desktop"
 fill "$t/desktop/control" "" > "$g/DEBIAN/control"

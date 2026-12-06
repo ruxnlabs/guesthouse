@@ -1,0 +1,13 @@
+{
+    "KPlugin": {
+        "Id": "guesthouse-steam-quiet",
+        "Name": "Guesthouse: Steam quiet while a game runs",
+        "Description": "Minimizes Steam's windows 20 s after a game window opens and brings them back when the last one closes, so Steam's web helper stops drawing under FEX.",
+        "License": "GPL-2.0-or-later",
+        "Version": "1",
+        "EnabledByDefault": true
+    },
+    "X-Plasma-API": "declarativescript",
+    "X-Plasma-MainScript": "ui/main.qml",
+    "KPackageStructure": "KWin/Script"
+}
