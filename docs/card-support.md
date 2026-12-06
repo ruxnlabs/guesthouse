@@ -122,6 +122,8 @@ When enabled, the AMD driver will list hardware decoders (`hevc` and `h264` via 
 | `GUESTHOUSE_AMD_VIDEO_REST=x` | Holds a encode session first call until the video engine has been idle x milliseconds. This makes RustDesk's codec probe run out of time and misses encoders. |
 | `GUESTHOUSE_AMD_GL_COPY=1` | Makes copying OpenGL frames slower by not calling DXGI via the AMD driver, can fix broken applications. This only applies to windows guests. |
 | `GUESTHOUSE_AMD_GIVE_WAY=1` | Gives away the card when other applications or virtual machines on the host request it, can prevent waiting if a lot of work is being requested. |
+| `GUESTHOUSE_AMD_VRAM_LOCK=0` | Moves memory the guest locks for its CPU to guest pages, the old way. By default it stays in video memory when the guest's driver asked for it there and the QEMU in use can map it into the window. |
+| `GUESTHOUSE_ASYNC_MESSAGES=0` | Makes the guest wait for each submission and signal to be answered. On by default for AMD only; `=1` turns it on for other cards. |
 
 ## Intel
 
@@ -129,6 +131,12 @@ When enabled, the AMD driver will list hardware decoders (`hevc` and `h264` via 
 > Very experimental, prone to causing hangs and GPU driver resets. Many things remain untested.
 
 Highly unfinished and unstable, and has only run on a singular card at the moment. The target driver version for a windows guest is 32.0.101.9175.
+
+#### Intel Additional environment variables
+
+| Variable | Action |
+|---|---|
+| `GUESTHOUSE_INTEL_VRAM_LOCK=1` | Keeps memory the guest locks for its CPU in video memory, as on AMD. Untested: it hasn't run on any Intel card yet. |
 
 All cards and iGPUs starting from Lunar Lake fall into the supported range. On linux hosts, Alchemist, Meteor Lake and Arrow Lake are possible but require kernel parameters to change from the `i915` driver to the `xe` driver, which guesthouse will offer.
 
