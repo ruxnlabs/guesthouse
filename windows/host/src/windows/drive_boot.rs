@@ -74,7 +74,14 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
     }
     let card = super::chosen_card(&settings.gpu)?;
     let note_sink = Arc::clone(&sink);
-    let disk = partition_disk::serve(&settings.choice, &settings.name, &move |text| note_sink.note(text))?;
+    #[allow(clippy::disallowed_methods)] // the host's own file beside the machine's record
+    let setup_disk = Some(super::drive_setup::setup_disk(&settings.disk)).filter(|path| path.is_file());
+    // The setup's start boots from the setup's disk and doesn't see the EFI partition at all.
+    let served = match &setup_disk {
+        Some(_) => super::drive_setup::setup_choice(&settings.choice)?,
+        None => settings.choice.clone(),
+    };
+    let disk = partition_disk::serve(&served, &settings.name, &move |text| note_sink.note(text))?;
     let (_endpoint, adapter) = if settings.network {
         if record.mac.is_none() {
             record.mac = Some(network::mac_from(&host::new_guid().map_err(|error| error.to_string())?));
@@ -85,11 +92,9 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
     } else {
         (None, None)
     };
-    #[allow(clippy::disallowed_methods)] // the host's own file beside the machine's record
-    let setup_disk = Some(super::drive_setup::setup_disk(&settings.disk)).filter(|path| path.is_file());
     if setup_disk.is_some() {
         sink.note(
-            "This start sets up the system on its partitions for Guesthouse, then turns the machine off.",
+            "This start boots from Guesthouse's setup disk, sets up the system on its partitions for Guesthouse, then turns the machine off. Its EFI partition is left out of it.",
         );
     }
     let pipe_tag = serial::pipe_tag().map_err(|error| error.to_string())?;
@@ -104,15 +109,7 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
         nested_virtualization: false,
         network: adapter,
         guest: Guest::Linux,
-        // The setup's disk, for the one start `drive_setup::arm` readied.
-        more_disks: setup_disk
-            .iter()
-            .map(|path| Attachment {
-                r#type: AttachmentType::VirtualDisk,
-                path: path.to_string_lossy().into_owned(),
-                read_only: None,
-            })
-            .collect(),
+        more_disks: Vec::new(),
         console_access: settings.console_access.clone(),
         shares: Vec::new(),
     };
@@ -122,6 +119,10 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
             "0".to_owned(),
             Attachment { r#type: AttachmentType::PassThru, path: disk.path.clone(), read_only: None },
         );
+    }
+    // The setup's disk, for the one start `drive_setup::arm` readied, booted first.
+    if let Some(path) = &setup_disk {
+        crate::drive_setup::setup_disk::boot_setup_disk(&mut document, &path.to_string_lossy());
     }
     let state = [machine.guest_state_path(), machine.runtime_state_path()];
     system::ensure_guest_state_file(&state[0]).map_err(|error| error.to_string())?;
@@ -168,7 +169,7 @@ pub fn boot(settings: &DriveBootSettings, sink: Arc<dyn Sink>, stop: Arc<AtomicB
     drop(disk);
     sink.note("The guest's disk is given back: logged out, and its partitions unlocked.");
     if setup_disk.is_some()
-        && let Err(error) = super::drive_setup::finish(&settings.choice, &settings.disk, sink.as_ref())
+        && let Err(error) = super::drive_setup::finish(&settings.disk, sink.as_ref())
     {
         sink.problem(format!("After the setup's start: {error}"));
     }

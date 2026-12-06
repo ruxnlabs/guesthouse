@@ -1,7 +1,8 @@
 //! The changes the setup makes, in words, from `drive-setup.list` beside the script, and the
 //! manifest the setup leaves, as the host reads it back from the setup's disk.
 
-use super::entry::{Boot, ESP_UNDO, GrubPlan, LOADER_CONF, SYSTEMD_BOOT_ENTRY};
+use super::SETUP_LABEL;
+use super::entry::Boot;
 
 /// The setup's own list of its changes, a line each: families, a tab, the words.
 pub const LIST: &str = include_str!("../../guest/linux/drive/drive-setup.list");
@@ -16,33 +17,27 @@ pub fn system_changes(family: &str) -> Vec<String> {
         .collect()
 }
 
-/// What the host changes on the EFI partition before the boot that sets the system up, and takes
-/// back after it.
+/// How the boot that sets the system up is made, in words: on Guesthouse's own disk, with the EFI
+/// partition only read.
 pub fn boot_changes(boot: &Boot) -> Vec<String> {
-    let mut changes = match boot {
-        Boot::SystemdBoot(plan) => vec![
-            format!(
-                "Adds {SYSTEMD_BOOT_ENTRY}, a copy of {} that also runs the setup and then powers off.",
-                plan.from
-            ),
-            format!(
-                "Makes it the default in {LOADER_CONF} for that one boot (a copy of it is kept beside it)."
-            ),
-        ],
-        Boot::Grub(GrubPlan::Stub { path, .. }) => vec![format!(
-            "Puts {path} aside for that one boot, for one that starts the system's newest kernel with the setup and then powers off."
-        )],
-        Boot::Grub(GrubPlan::OnEsp { path, .. }) => vec![format!(
-            "Puts {path} aside for that one boot, for one that starts its first entry with the setup and then powers off."
-        )],
+    let copied = match boot {
+        Boot::SystemdBoot(plan) => format!(
+            "Copies the system's systemd-boot, kernel ({}) and initramfs onto it, with an entry like {} that also runs the setup and then powers off.",
+            plan.linux.trim_start_matches('/'),
+            plan.from
+        ),
+        Boot::Grub(plan) => format!(
+            "Copies the system's GRUB ({}) onto it, with settings that start the system's newest kernel with the setup and then power off.",
+            plan.image
+        ),
     };
-    changes.push(format!(
-        "Adds guesthouse/setup-boot.sh and {ESP_UNDO}. The boot's first step takes all of this off the EFI partition again, and Guesthouse checks it's gone after the boot."
-    ));
-    changes.push(
-        "Attaches a small disk (GHSETUP) with the setup's files and the host's GPU files, for that boot only.".into(),
-    );
-    changes
+    vec![
+        format!(
+            "The EFI partition isn't changed: Guesthouse only reads it. The setup's boot starts from a small disk of Guesthouse's own ({SETUP_LABEL}) instead, which is attached for that boot only."
+        ),
+        copied,
+        "The disk also holds the setup's files and the host's GPU files. For that boot the machine doesn't see the EFI partition; the disk stands in for it where the system mounts it.".into(),
+    ]
 }
 
 /// One line of the setup's manifest (`drive-manifest.sh`).

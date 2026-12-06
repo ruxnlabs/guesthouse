@@ -122,6 +122,7 @@ impl Machine {
                         console: Some(UefiConsole::Default),
                         apply_secure_boot_template: windows.then_some(SecureBootTemplate::Apply),
                         secure_boot_template_id: windows.then(|| SECURE_BOOT_WINDOWS.to_owned()),
+                        boot_this: None,
                     }),
                 },
                 compute_topology: ComputeTopology {

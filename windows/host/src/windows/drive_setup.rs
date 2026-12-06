@@ -1,15 +1,15 @@
 //! The reading and writing behind `drive_setup` (Windows host, "Start from a drive"): what is on a
 //! drive machine's partitions, read without mounting the system's root (the EFI partition's files
-//! through its volume, which needs no drive letter, and the first blocks of the others); the one-time
-//! boot entry written on the EFI partition and taken off again; the small FAT disk (GHSETUP) with the
-//! setup's files, attached to that one boot. Not yet run against a real drive.
+//! through its volume, which needs no drive letter, and the first blocks of the others); and the
+//! small FAT disk (GHSETUP) the setup's one boot starts from, with copies of the system's boot files
+//! and the setup's files. The EFI partition is only read. Not yet run against a real drive.
 
 use super::prepare::{BYTES_PER_GB, attach_new, diskpart, write};
 use super::{partition_disk, volumes};
 use crate::drive_setup::check::{self, EspTree, Found, HEAD_BYTES, PartFacts};
-use crate::drive_setup::entry::{self, BEFORE, ESP_UNDO};
-use crate::drive_setup::plan;
-use crate::drive_setup::{BOOTSTRAP_SCRIPT, SCRIPTS, SETUP_LABEL};
+use crate::drive_setup::entry::Boot;
+use crate::drive_setup::setup_disk::{self, Content};
+use crate::drive_setup::{BOOTSTRAP_SCRIPT, SCRIPTS, SETUP_LABEL, grub_image, plan};
 use crate::events::Sink;
 use crate::guest::linux::FILES;
 use guesthouse_control::Support;
@@ -17,8 +17,7 @@ use guesthouse_hcs::disk::{self, VirtualDisk};
 use guesthouse_hcs::drivers::copy_folder;
 use guesthouse_hcs::gpu::Card;
 use guesthouse_hcs::guest_volume::{Entry, GuestVolume};
-use guesthouse_hcs::partitions;
-use std::io;
+use guesthouse_hcs::partitions::{self, Locked};
 use std::path::{Path, PathBuf};
 
 pub use partition_disk::Choice;
@@ -26,6 +25,8 @@ pub use partition_disk::Choice;
 /// How deep the EFI partition is read, and the most of a settings file kept.
 const ESP_DEPTH: usize = 4;
 const TEXT_BYTES: u64 = 64 * 1024;
+/// The most of a GRUB image read to see what it carries: a distribution's is a few MiB.
+const GRUB_BYTES: u64 = 16 << 20;
 /// The setup's disk: the GPU files are most of it, as on a normal guest's files disk.
 const SETUP_DISK_GB: u64 = 8;
 
@@ -78,7 +79,8 @@ fn with_esp<T>(
     work(&volume)
 }
 
-/// Every path on the EFI partition to `ESP_DEPTH`, with the text of its settings files.
+/// Every path on the EFI partition to `ESP_DEPTH`, with the text of its settings files and what its
+/// GRUB images carry.
 fn read_esp(volume: &GuestVolume) -> EspTree {
     let mut tree = EspTree::default();
     let mut folders = vec![(PathBuf::new(), 0)];
@@ -98,6 +100,13 @@ fn read_esp(volume: &GuestVolume) -> EspTree {
                         .flatten()
                         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
                     tree.add(&shown, text);
+                    if lower.ends_with("grubx64.efi") && len <= GRUB_BYTES {
+                        let image =
+                            volume.read(&path, GRUB_BYTES).ok().and_then(|bytes| grub_image::read(&bytes));
+                        if let Some(image) = image {
+                            tree.add_grub(&shown, image);
+                        }
+                    }
                 }
             }
         }
@@ -105,10 +114,23 @@ fn read_esp(volume: &GuestVolume) -> EspTree {
     tree
 }
 
+/// The chosen partitions the machine sees in the setup's start: all but the EFI partition, which
+/// the setup's disk stands in for, so nothing in that boot can write it.
+pub fn setup_choice(choice: &Choice) -> Result<Choice, String> {
+    let drive = partitions::drive(choice.drive).map_err(|error| error.to_string())?;
+    let kinds: Vec<(u32, &str)> =
+        drive.partitions.iter().map(|part| (part.number, partition_disk::kind(&part.type_guid))).collect();
+    let served = setup_disk::served_partitions(&choice.partitions, &kinds);
+    if served.is_empty() {
+        return Err("Only the EFI partition is chosen, and the setup's boot leaves it out.".into());
+    }
+    Ok(Choice { partitions: served, ..choice.clone() })
+}
+
 /// Readies the next start of the machine that starts from `choice` to set its system up (or, with
-/// `remove`, to take the setup out): the setup's disk beside `disk`, then the one-time entry on the
-/// EFI partition. Refused unless the check says Guesthouse can set it up (or, to remove, finds the
-/// system's boot). The machine must be off, as its partitions are then free.
+/// `remove`, to take the setup out): the setup's disk beside `disk`, which that start boots from.
+/// The EFI partition is only read. Refused unless the check says Guesthouse can set it up (or, to
+/// remove, finds the system's boot). The machine must be off, as its partitions are then free.
 #[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
 pub fn arm(
     choice: &Choice,
@@ -124,99 +146,35 @@ pub fn arm(
     if !remove && found.check.support != Support::Supported {
         return Err(found.check.line());
     }
+    let Some(serial) = found.esp_serial else {
+        return Err("The EFI partition's FAT serial couldn't be read.".into());
+    };
     let files = setup_disk(disk);
-    make_setup_disk(&files, &found.check.family, remove, card, sink)?;
-    let written = with_esp(choice.drive, esp, |volume| {
-        let loader_conf = volume
-            .read(entry::LOADER_CONF, TEXT_BYTES)
-            .ok()
-            .map(|b| String::from_utf8_lossy(&b).into_owned());
-        write_esp(volume, &entry::esp_files(boot, loader_conf.as_deref(), &unix(BOOTSTRAP_SCRIPT)))
+    let kept = kept_manifest(disk);
+    let made = with_esp(choice.drive, esp, |esp_volume| {
+        let setup =
+            SetupDisk { boot, esp: esp_volume, serial, family: &found.check.family, remove, kept: &kept };
+        make_setup_disk(&files, &setup, card, sink)
     });
-    if let Err(error) = written {
-        let _ = with_esp(choice.drive, esp, undo_esp);
+    if let Err(error) = made {
         let _ = std::fs::remove_file(&files);
         return Err(error);
     }
     sink.note(format!(
-        "The next start {} {}'s system and then turns the machine off. Its EFI partition has a one-time entry for that boot, taken off again by the boot itself and checked after.",
+        "The next start {} {}'s system and then turns the machine off. It boots from Guesthouse's own disk ({SETUP_LABEL}); the EFI partition isn't changed.",
         if remove { "takes Guesthouse's setup out of" } else { "sets up" },
         found.check.system
     ));
     Ok(())
 }
 
-/// Writes the one-time boot's files: the undo list and the script first, so a boot that comes after
-/// any of it can take it off again; each file put aside as `PATH.before-guesthouse` first.
-fn write_esp(volume: &GuestVolume, files: &[(String, String)]) -> Result<(), String> {
-    let undo =
-        files.iter().find(|(path, _)| path == ESP_UNDO).map(|(_, text)| text.as_str()).unwrap_or_default();
-    let mut ordered: Vec<&(String, String)> =
-        files.iter().filter(|(path, _)| path == ESP_UNDO || path == entry::BOOTSTRAP).collect();
-    ordered.extend(files.iter().filter(|(path, _)| path != ESP_UNDO && path != entry::BOOTSTRAP));
-    for (path, text) in ordered {
-        if undo.lines().any(|line| line == format!("restore {path}")) {
-            let original = volume.read(path, TEXT_BYTES).map_err(|error| format!("{path}: {error}"))?;
-            let kept = format!("{path}{BEFORE}");
-            if !volume.is_file(&kept) {
-                volume.write(&kept, &original).map_err(|error| format!("{kept}: {error}"))?;
-            }
-        }
-        write(volume, path, &unix(text))?;
-    }
-    Ok(())
-}
-
-/// Takes the one-time boot's changes off the EFI partition, as its undo list says, if they're still
-/// there: the boot's own first step does the same.
-fn undo_esp(volume: &GuestVolume) -> Result<bool, String> {
-    let Ok(undo) = volume.read(ESP_UNDO, TEXT_BYTES) else { return Ok(false) };
-    for line in String::from_utf8_lossy(&undo).lines() {
-        let Some((what, path)) = line.split_once(' ') else { continue };
-        if path.starts_with('/') || path.contains("..") {
-            continue;
-        }
-        match what {
-            "restore" => {
-                let kept = format!("{path}{BEFORE}");
-                if let Ok(original) = volume.read(&kept, TEXT_BYTES) {
-                    volume.write(path, &original).map_err(|error| format!("{path}: {error}"))?;
-                    let _ = volume.remove_file(&kept);
-                }
-            }
-            "remove" => match volume.remove_file(path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    return Err(format!("{path}: {error}"));
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-    let _ = volume.remove_file(entry::BOOTSTRAP);
-    let _ = volume.remove_file(ESP_UNDO);
-    let _ = volume.remove_tree("guesthouse");
-    Ok(true)
-}
-
-/// After a start with the setup's disk: the one-time entry off the EFI partition if the boot didn't
-/// take it off, how the setup went from its disk, the manifest kept beside the record, and the disk
-/// gone. Nothing to do when the start had no setup's disk.
+/// After a start with the setup's disk: how the setup went, from its disk; the manifest kept beside
+/// the record; and the disk gone. Nothing to do when the start had no setup's disk.
 #[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
-pub fn finish(choice: &Choice, disk: &Path, sink: &dyn Sink) -> Result<(), String> {
+pub fn finish(disk: &Path, sink: &dyn Sink) -> Result<(), String> {
     let files = setup_disk(disk);
     if !files.is_file() {
         return Ok(());
-    }
-    let esp = check(choice).ok().and_then(|found| found.esp);
-    if let Some(esp) = esp {
-        match with_esp(choice.drive, esp, undo_esp) {
-            Ok(true) => sink
-                .problem("The one-time boot entry was still on the EFI partition; Guesthouse took it off."),
-            Ok(false) => {}
-            Err(error) => sink
-                .problem(format!("The one-time boot entry couldn't be taken off the EFI partition: {error}")),
-        }
     }
     let mut attached = VirtualDisk::open(&files, disk::Kind::Vhdx).map_err(|error| error.to_string())?;
     attached.attach(false).map_err(|error| error.to_string())?;
@@ -251,37 +209,58 @@ pub fn finish(choice: &Choice, disk: &Path, sink: &dyn Sink) -> Result<(), Strin
     std::fs::remove_file(&files).map_err(|error| format!("{}: {error}", files.display()))
 }
 
-/// Makes the setup's disk: one FAT32 volume labelled GHSETUP with the scripts, `action`, dxgkrnl's
-/// and ghkms's sources, the desktop files beside the service, and the host's GPU files.
+/// What goes on the setup's disk besides this build's own files.
+struct SetupDisk<'a> {
+    boot: &'a Boot,
+    /// The system's EFI partition, which its boot files are copied from.
+    esp: &'a GuestVolume,
+    /// The EFI partition's FAT serial, which the disk takes.
+    serial: u32,
+    family: &'a str,
+    remove: bool,
+    /// The manifest the last setup left, kept beside the record.
+    kept: &'a Path,
+}
+
+/// Makes the setup's disk: one FAT32 volume labelled GHSETUP, in a partition of the EFI type so the
+/// firmware boots it, with the system's boot files copied from its EFI partition, the scripts,
+/// `action`, dxgkrnl's and ghkms's sources, the desktop files beside the service and the host's GPU
+/// files; then the EFI partition's FAT serial given to it.
 #[allow(clippy::disallowed_methods)] // the host's own files, not a guest's disk
 fn make_setup_disk(
     path: &Path,
-    family: &str,
-    remove: bool,
+    setup: &SetupDisk,
     card: Option<&Card>,
     sink: &dyn Sink,
 ) -> Result<(), String> {
     let _ = std::fs::remove_file(path);
     disk::create_vhdx(path, SETUP_DISK_GB * BYTES_PER_GB).map_err(|error| error.to_string())?;
-    let made = (|| {
-        let (attached, number) = attach_new(path)?;
-        diskpart(
-            number,
-            &format!("create partition primary\nformat quick fs=fat32 label=\"{SETUP_LABEL}\"\n"),
-            &[],
-        )?;
-        let found = volumes(&attached)?;
-        let [volume] = found.as_slice() else {
-            return Err(format!("{} has no single volume.", path.display()));
-        };
-        let volume = GuestVolume::open(&volume.root).map_err(|error| error.to_string())?;
-        for (name, text) in SCRIPTS {
-            write(&volume, name, &unix(text))?;
+    let (attached, number) = attach_new(path)?;
+    diskpart(number, &format!("create partition efi\nformat quick fs=fat32 label=\"{SETUP_LABEL}\"\n"), &[])?;
+    let found = volumes(&attached)?;
+    let [volume] = found.as_slice() else {
+        return Err(format!("{} has no single volume.", path.display()));
+    };
+    let volume = GuestVolume::open(&volume.root).map_err(|error| error.to_string())?;
+    for (to, content) in setup_disk::setup_files(setup.boot, &unix(BOOTSTRAP_SCRIPT)) {
+        match content {
+            Content::Text(text) => write(&volume, &to, &unix(&text))?,
+            Content::Esp(from) => {
+                let source = setup.esp.path().join(from.replace('/', "\\"));
+                volume.copy_in(&source, &to).map_err(|error| format!("{}: {error}", source.display()))?;
+            }
         }
-        write(&volume, "action", if remove { "remove\n" } else { "install\n" })?;
-        if remove {
-            return Ok(());
+    }
+    for (name, text) in SCRIPTS {
+        write(&volume, name, &unix(text))?;
+    }
+    write(&volume, "action", if setup.remove { "remove\n" } else { "install\n" })?;
+    if setup.remove {
+        // The system keeps its own manifest; this copy is for a system that lost it.
+        if let Ok(kept) = std::fs::read_to_string(setup.kept) {
+            write(&volume, "manifest-kept", &kept)?;
         }
+    } else {
         for (from, text) in FILES.iter() {
             for (prefix, to) in [(r"guesthouse\dxgkrnl\", "dxgkrnl"), (r"guesthouse\ghkms\", "ghkms")] {
                 if let Some(name) = from.strip_prefix(prefix) {
@@ -289,13 +268,31 @@ fn make_setup_disk(
                 }
             }
         }
-        desktop_files(&volume, family, sink)?;
-        gpu_files(&volume, card, sink)
-    })();
-    if made.is_err() {
-        let _ = std::fs::remove_file(path);
+        desktop_files(&volume, setup.family, sink)?;
+        gpu_files(&volume, card, sink)?;
     }
-    made
+    drop(volume);
+    give_serial(number, setup.serial)?;
+    drop(attached);
+    Ok(())
+}
+
+/// Gives the setup's disk (attached as disk `number`, its one partition FAT32) the volume serial
+/// `serial`: its partition is locked and dismounted, its boot sectors rewritten, and Windows mounts
+/// it again when it's next opened. Only the setup's own new disk is written.
+fn give_serial(number: u32, serial: u32) -> Result<(), String> {
+    /// Sectors are read past the system's cache, into memory aligned as the disk needs.
+    #[repr(C, align(4096))]
+    struct Sectors([u8; 64 * 1024]);
+    let drive = partitions::drive(number).map_err(|error| error.to_string())?;
+    let [partition] = drive.partitions.as_slice() else {
+        return Err(format!("Disk {number} isn't the setup's disk, with one partition."));
+    };
+    let locked = Locked::open(number, partition).map_err(|error| error.to_string())?;
+    let mut sectors = Box::new(Sectors([0; 64 * 1024]));
+    locked.read_at(0, &mut sectors.0).map_err(|error| format!("Reading the setup's disk: {error}"))?;
+    setup_disk::with_fat_serial(&mut sectors.0, serial)?;
+    locked.write_at(0, &sectors.0).map_err(|error| format!("Writing the setup's disk: {error}"))
 }
 
 /// The presenter, Mesa's build script and patches, and any of the host's Mesa builds for `family`,

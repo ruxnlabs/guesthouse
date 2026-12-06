@@ -10,6 +10,9 @@ use guesthouse_host_windows::drive_setup::check::{EspTree, Found, Fs, FsFacts, P
 pub(super) fn owners_arch(source: &DriveSource) -> Found {
     let mut esp = EspTree::default();
     esp.add("loader/loader.conf", Some("default arch.conf\n".into()));
+    for file in ["EFI/systemd/systemd-bootx64.efi", "vmlinuz-linux", "initramfs-linux.img"] {
+        esp.add(file, None);
+    }
     esp.add(
         "loader/entries/arch.conf",
         Some("title Arch Linux\nlinux /vmlinuz-linux\ninitrd /initramfs-linux.img\noptions root=UUID=0a-1 rw\n".into()),
@@ -19,7 +22,7 @@ pub(super) fn owners_arch(source: &DriveSource) -> Found {
         kind: if number == 1 { "EFI system" } else { "Linux root" }.into(),
         part_uuid: format!("p{number}"),
         fs: Some(if number == 1 {
-            FsFacts { kind: Fs::Vfat, uuid: String::new() }
+            FsFacts { kind: Fs::Vfat, uuid: "ABCD-1234".into() }
         } else {
             FsFacts { kind: Fs::Ext("ext4"), uuid: "0a-1".into() }
         }),
@@ -60,7 +63,7 @@ fn the_setups_changes_are_listed_then_readied_for_the_next_start() {
         other => panic!("{other:?}"),
     };
     assert_eq!(plan.check.support, Support::Supported);
-    assert!(plan.boot_changes[0].contains("loader/entries/guesthouse-setup.conf"), "{:?}", plan.boot_changes);
+    assert!(plan.boot_changes[0].starts_with("The EFI partition isn't changed"), "{:?}", plan.boot_changes);
     assert!(plan.system_changes.iter().any(|line| line.contains("/etc/mkinitcpio.conf.d/guesthouse.conf")));
     // With no copy of the setup's list, the removal says what it does in general.
     match ask_admin(&setup.service, true, ask(true)).as_slice() {

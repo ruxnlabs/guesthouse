@@ -1,9 +1,10 @@
 #!/bin/sh
 # Sets up a Linux system that starts from the host's own drive (Windows host, "Start from a drive")
 # to draw with the host's card by GPU-PV, or takes that back out. Run as root, inside that system
-# booted as a guest, once: the host puts a one-time boot entry on its EFI partition whose kernel
-# command line runs this (systemd.run=, then powers off), and a small FAT disk labelled GHSETUP with
-# this script, the files below and `action` (install or remove).
+# booted as a guest, once: the machine boots from a small FAT disk of the host's labelled GHSETUP,
+# with a copy of the system's boot loader whose kernel command line runs this (through
+# guesthouse/setup-boot.sh, then powers off), this script, the files below and `action` (install or
+# remove). The system's EFI partition isn't part of that boot, and nothing here writes it.
 #
 # install, on Arch, Fedora, Ubuntu or Debian: dxgkrnl and ghkms built with DKMS for every installed
 # kernel; Guesthouse's Mesa in /opt/ghkms-mesa; the host's GPU files in /usr/lib/wsl; guest-mode.sh
@@ -13,9 +14,8 @@
 # changes; drive-setup.list says the same in words, for the person before it's done.
 # remove: drive-remove.sh, which undoes exactly the manifest.
 #
-# Its first step takes the one-time entry off the EFI partition again (guesthouse/esp-undo there),
-# so the next boot is the system's own whatever happens; on the bare machine it does only that and
-# restarts. What it did goes to the files disk (drive-setup.log, result, manifest) for the host.
+# On the bare machine it does nothing and restarts. What it did goes to the setup's disk
+# (drive-setup.log, result, manifest) for the host.
 #
 # Usage: drive-setup.sh [install|remove] [FILES]   (FILES: the files disk, default this folder)
 set -u
@@ -44,25 +44,6 @@ step() {
     "$@" >> "$log" 2>&1
 }
 
-# ---- The one-time entry off the EFI partition, first, whatever comes after.
-undo_esp() {
-    for esp in /boot/efi /efi /boot; do
-        undo=$esp/guesthouse/esp-undo
-        [ -f "$undo" ] || continue
-        while read -r what path; do
-            case $path in /* | *..*) continue ;; esac # paths on the partition, relative, never up
-            case $what in
-            restore) [ -f "$esp/$path.before-guesthouse" ] && mv -f "$esp/$path.before-guesthouse" "$esp/$path" ;;
-            remove) rm -f "$esp/$path" ;;
-            esac
-        done < "$undo"
-        rm -f "$undo"
-        rmdir "$esp/guesthouse" 2> /dev/null
-        say "the one-time boot entry is off $esp"
-    done
-}
-undo_esp
-sync
 if [ "$(systemd-detect-virt --vm 2> /dev/null)" != microsoft ]; then
     say "not running under Hyper-V: nothing set up; restarting into the system as it was"
     systemctl reboot
@@ -73,6 +54,11 @@ fi
 if [ "$action" = remove ]; then
     remover=/usr/local/lib/guesthouse/drive-remove.sh
     [ -f "$remover" ] || remover=$here/drive-remove.sh
+    # The system keeps its own list; the host's copy of it is for a system that lost it.
+    if [ ! -f /var/lib/guesthouse/manifest ] && [ -f "$files/manifest-kept" ]; then
+        mkdir -p /var/lib/guesthouse && cp "$files/manifest-kept" /var/lib/guesthouse/manifest
+        say "the system's list of changes was gone: the host's copy is used"
+    fi
     say "removing Guesthouse's changes"
     sh "$remover" >> "$log" 2>&1 && finish ok
     finish "failed: some changes couldn't be undone (see drive-setup.log)"
@@ -253,7 +239,9 @@ arch)
     gh_file /etc/mkinitcpio.conf.d/guesthouse.conf
     echo "MODULES+=($hv)" > /etc/mkinitcpio.conf.d/guesthouse.conf
     gh_rebuild initramfs
-    step mkinitcpio -P || finish "failed: the initramfs didn't rebuild (see drive-setup.log)" ;;
+    step mkinitcpio -P || finish "failed: the initramfs didn't rebuild (see drive-setup.log)"
+    # Where /boot is the EFI partition, this boot has the setup's disk there instead.
+    [ -f /boot/drive-setup.sh ] && say "the initramfs was made on the setup's disk, which stands in for the EFI partition in this boot; the EFI partition's own is made with Hyper-V's drivers at the next kernel update" ;;
 fedora)
     gh_file /etc/dracut.conf.d/guesthouse.conf
     echo "add_drivers+=\" $hv \"" > /etc/dracut.conf.d/guesthouse.conf

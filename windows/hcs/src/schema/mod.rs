@@ -81,6 +81,30 @@ pub struct Uefi {
     pub apply_secure_boot_template: Option<SecureBootTemplate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secure_boot_template_id: Option<String>,
+    /// The device the firmware boots this start, before its own boot order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot_this: Option<UefiBootEntry>,
+}
+
+/// One device for the firmware to boot. For a SCSI disk, by the schema's names (read from HCS's
+/// schema reference, which says no more of them; not yet seen working): `DevicePath` the controller's
+/// name in `Devices.Scsi` and `DiskNumber` the disk's slot on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct UefiBootEntry {
+    pub device_type: UefiBootDevice,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_number: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UefiBootDevice {
+    ScsiDrive,
+    VmbFs,
+    Network,
+    File,
 }
 
 /// Where the firmware writes. `Default` is the screen, which is also where a guest's own boot
