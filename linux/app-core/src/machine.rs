@@ -213,6 +213,11 @@ pub struct Machine {
     /// NAT through passt, if it's installed. It gives the guest a second adapter.
     #[serde(default)]
     pub passt: bool,
+    /// A plain machine's first network card is virtio's rather than Intel's, for a guest that has
+    /// the driver, as every Linux does. Left out of the file when off, so an older build can still
+    /// read it.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub virtio_net: bool,
     /// The first NIC's. Empty is QEMU's default, which older machines keep until told otherwise.
     #[serde(default)]
     pub mac: String,
@@ -377,6 +382,7 @@ impl Machine {
             window_size_off: false,
             network_mode: Mode::Nat,
             passt: false,
+            virtio_net: false,
             mac: String::new(),
             bridge: default_bridge(),
             only_through: String::new(),

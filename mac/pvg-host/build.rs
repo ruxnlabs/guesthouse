@@ -79,4 +79,14 @@ fn main() {
     for framework in FRAMEWORKS {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
+    // The program's own identity (Info.plist, in the program's __TEXT,__info_plist): a program in
+    // the app's Helpers folder has none of its own, and Metal then keeps what it compiled for the
+    // program (Kosmodrom's pipelines) in the cache every program without an identity shares, where
+    // any of them can push it out. With one, the cache is the program's own folder.
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
+    println!("cargo:rerun-if-changed=Info.plist");
+    println!(
+        "cargo:rustc-link-arg-bins=-Wl,-sectcreate,__TEXT,__info_plist,{}",
+        manifest.join("Info.plist").display()
+    );
 }

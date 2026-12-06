@@ -25,7 +25,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
-const SETTINGS: [&str; 28] = [
+const SETTINGS: [&str; 29] = [
     "cores",
     "ram",
     "vram",
@@ -33,6 +33,7 @@ const SETTINGS: [&str; 28] = [
     "refresh",
     "network",
     "passt",
+    VIRTIO_NET,
     "bridge",
     "only-through",
     "dns",
@@ -56,6 +57,9 @@ const SETTINGS: [&str; 28] = [
     "allow-mcp",
 ];
 use guesthouse_remote_view_core::stream_clocks::SETTING as STREAM_CLOCKS;
+const VIRTIO_NET: &str = "virtio-net";
+const VIRTIO_NET_IS_PLAIN: &str =
+    "virtio-net is for a plain machine, whose guest has the driver. Windows has none built in.";
 const FIXED_NETWORK: &str = "An Ubuntu machine's network is fixed, with its SSH port forwarded.";
 
 fn whole_number(key: &str, text: &str) -> Result<u32> {
@@ -272,6 +276,14 @@ pub(super) fn set(
             }
             machine.passt = wanted;
         }
+        VIRTIO_NET => {
+            not_for_ubuntu(&machine)?;
+            must_be_off(context, &machine)?;
+            if machine.kind != Kind::Plain {
+                return Err(Failure::new(VIRTIO_NET_IS_PLAIN));
+            }
+            machine.virtio_net = on_or_off(key, value)?;
+        }
         "bridge" => {
             not_for_ubuntu(&machine)?;
             must_be_off(context, &machine)?;
@@ -474,6 +486,9 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
     line(out, "start-unjailed", &switch(machine.start_without_jail))?;
     line(out, "allow-mcp", &switch(machine.allow_mcp))?;
     line(out, "throwaway", &switch(machine.throwaway))?;
+    if machine.kind == Kind::Plain {
+        line(out, VIRTIO_NET, &switch(machine.virtio_net))?;
+    }
     if machine.kind != Kind::Linux {
         line(out, "network", &machine.network_mode.name())?;
         if machine.network_mode == Mode::Nat {

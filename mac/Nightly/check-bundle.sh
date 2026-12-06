@@ -13,7 +13,8 @@
 #     its libraries;
 #   - QEMU has the hypervisor entitlement and nothing else (in an ad hoc build also the one that
 #     lets it load its libraries with no team), and the graphics process and rmhost have no entitlements;
-#   - the bundled QEMU starts and lists the pvg-fwd device, and the graphics process says --frames;
+#   - the bundled QEMU starts and lists the pvg-fwd device, and the graphics process says --frames
+#     and carries its own identity (mac/pvg-host/Info.plist), by which Metal keeps its cache;
 #   - with --lookup, the app's own lookup (the core's tools and firmware search, the one the app calls)
 #     finds all of it inside the bundle.
 set -eu
@@ -90,6 +91,7 @@ done
 
 check "the bundled QEMU starts and has the pvg-fwd device" sh -c '"$1" -device help | grep -q "\"pvg-fwd\""' sh "$qemu"
 check "the graphics process says --frames" sh -c '"$1" 2>&1 | grep -q -- --frames' sh "$helpers/guesthouse-pvg-host"
+check "the graphics process has its own identity (Info.plist in the program)" sh -c 'codesign -dv "$1" 2>&1 | grep -q "^Identifier=com.ruxn.guesthouse.pvg-host$"' sh "$helpers/guesthouse-pvg-host"
 check "rmhost says what it is" sh -c '"$1" 2>&1 | grep -qi rmhost' sh "$helpers/rmhost"
 
 if [ "$lookup" = yes ]; then

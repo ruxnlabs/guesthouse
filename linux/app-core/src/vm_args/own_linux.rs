@@ -123,6 +123,23 @@ mod tests {
     }
 
     #[test]
+    fn a_virtio_card_is_the_plain_lines_and_stays_with_the_gpu() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let machine = Machine {
+            kind: Kind::Plain,
+            linux_gpu: true,
+            virtio_net: true,
+            ..Machine::new("fedora", "Fedora", "/m/fedora/disk.qcow2", "/m/fedora/vars.fd")
+        };
+        let of = |boot| VmPlan::new(&context, &machine, boot, slots::first(), 0).qemu_arguments();
+        let plain = of(Boot::Plain { iso: "/iso/Fedora.iso".into() });
+        assert!(plain.iter().any(|word| word.starts_with("user,model=virtio-net-pci,")), "{plain:?}");
+        let with_gpu = of(own(with_gpu()));
+        assert_eq!(&with_gpu[..plain.len()], &plain[..], "the card is where the guest saw it");
+    }
+
+    #[test]
     fn the_device_is_told_the_chosen_card_as_on_ubuntu() {
         let scratch = Scratch::new();
         let arguments = plan(&scratch_context(&scratch), own(with_gpu())).qemu_arguments();

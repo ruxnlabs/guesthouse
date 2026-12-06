@@ -146,6 +146,7 @@ A Windows machine gets Remote Desktop and no SSH, as the dialog starts it. `--re
 | `refresh` | Hz | Windows |
 | `network` | nat, none or bridged | not Ubuntu |
 | `passt` | on or off, with NAT | not Ubuntu |
+| `virtio-net` | on or off: on makes the machine's network card a virtio one in place of the Intel e1000e, in the same slot. It's faster and costs the host less, and the guest needs the driver, which every Linux has. Only while it's off | plain |
 | `bridge` | the bridge's name | not Ubuntu |
 | `only-through` | an interface's name such as wg0, or off, with NAT | not Ubuntu |
 | `dns` | an IPv4 address, or auto | not Ubuntu |

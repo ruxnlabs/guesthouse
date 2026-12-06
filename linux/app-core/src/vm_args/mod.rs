@@ -130,6 +130,8 @@ pub struct NetworkPlan {
     pub mode: Mode,
     /// NAT through passt, rather than QEMU's own.
     pub passt: bool,
+    /// The first NIC is virtio's card: a plain machine that asked for it.
+    pub virtio_card: bool,
     pub bridge: String,
     pub mac: String,
     pub forwards: Vec<Forward>,
@@ -331,6 +333,7 @@ impl VmPlan {
             network: NetworkPlan {
                 mode: machine.network_mode,
                 passt,
+                virtio_card: machine.kind == Kind::Plain && machine.virtio_net,
                 bridge: machine.bridge.clone(),
                 mac,
                 forwards: machine.forwards.clone(),
