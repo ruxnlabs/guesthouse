@@ -14,9 +14,11 @@
 # with which an RGBA8 image goes out as a dma-buf on the device's bridge too,
 # as Chromium's buffers on Wayland need, and so does an image for an opaque
 # fd (an image that leaves the bridge is no storage image); and the compiler
-# writes constant boolean vectors so that Metal can read them.
+# writes constant boolean vectors so that Metal can read them; and pvg-air's
+# compiler commits the line lacked (output stores, stencil output, packing,
+# sample positions, four-wide colour outputs).
 PVG_MESA_REPO=https://github.com/ruxnlabs/mesa.git
-PVG_MESA_PIN=98057541e716678c673c54f26e471f81c1630250
+PVG_MESA_PIN=5545a90717f5a252bb18db9d7a62810edfaf3da0
 
 # Kosmodrom's Vulkan driver (kosm-mesa): KosmicKrisp with the bridge kosm, in
 # /opt/kosm-mesa, from the commit of ruxnlabs/mesa the Mac app's
