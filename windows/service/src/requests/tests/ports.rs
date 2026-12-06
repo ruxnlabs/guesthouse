@@ -66,7 +66,6 @@ fn a_port_found_busy_at_a_start_is_chosen_again_and_said() {
     wait_for(service, "one", State::Running);
     assert_eq!(service.work.booted.lock().unwrap()[0].ssh_port, Some(2203));
     assert_eq!(ports(service), [("one".to_owned(), Some(2203)), ("two".to_owned(), Some(2202))]);
-    assert_eq!(service.machines().store.load()[0].1.ssh_port, Some(2203), "kept");
     let said: Vec<Event> = events
         .try_iter()
         .filter(|event| matches!(event, Event::Note(text) if text.contains("2201")))
@@ -74,6 +73,9 @@ fn a_port_found_busy_at_a_start_is_chosen_again_and_said() {
     assert_eq!(said.len(), 1, "{said:?}");
     ask(service, Request::Stop { name: "one".into() });
     wait_for(service, "one", State::Off);
+    // Read once it's off: as it starts running, the guest's address is written to the same file, and
+    // a file read half written is no machine to `load` (seen: the second machine's 2202 read here).
+    assert_eq!(service.machines().store.load()[0].1.ssh_port, Some(2203), "kept");
 }
 
 #[test]
