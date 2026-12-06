@@ -113,14 +113,16 @@ printf '/etc/guesthouse/mesa.env\n/etc/guesthouse/graphics.conf\n' > "$m/DEBIAN/
 mesa_copyright "$m" pvg-mesa "$in/sources-mesa" "$in/mesa-licences"
 
 # kosm-mesa: Kosmodrom's Vulkan driver in /opt/kosm-mesa, its driver file
-# there alone (in none of the loader's folders), guesthouse-kosm, and cma.
+# there alone (in none of the loader's folders), guesthouse-kosm, cma, and
+# Chromium's flag for Kosmodrom (chromium, chromium-flags).
 q=$work/kosm
 mkdir -p "$q/DEBIAN" "$q/usr/bin" "$q/usr/lib/kosm-mesa"
 cp -a "$in/kosm-stage/opt" "$q/"
 rm -rf "$q/opt/kosm-mesa/include" "$q/opt/kosm-mesa/lib/pkgconfig" "$q/opt/kosm-mesa/share/pkgconfig"
 cp "$t/kosm-pkg/guesthouse-kosm" "$q/usr/bin/"
-cp "$t/kosm-pkg/cma" "$q/usr/lib/kosm-mesa/"
-chmod 755 "$q/usr/bin/guesthouse-kosm" "$q/usr/lib/kosm-mesa/cma"
+cp "$t/kosm-pkg/cma" "$t/kosm-pkg/chromium" "$t/kosm-pkg/chromium-flags" "$q/usr/lib/kosm-mesa/"
+chmod 755 "$q/usr/bin/guesthouse-kosm" "$q/usr/lib/kosm-mesa/cma" "$q/usr/lib/kosm-mesa/chromium"
+chmod 644 "$q/usr/lib/kosm-mesa/chromium-flags"
 for s in postinst prerm; do cp "$t/kosm-pkg/$s" "$q/DEBIAN/$s"; chmod 755 "$q/DEBIAN/$s"; done
 depends=$(shlib_depends "$q/opt/kosm-mesa/lib")
 [ -n "$depends" ] || { echo "vm-debs: dpkg-shlibdeps found nothing for kosm-mesa"; exit 1; }
