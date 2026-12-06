@@ -4,18 +4,19 @@
 
 use super::cell_picture::Guest;
 use super::plan::{
-    ScaleFollow, SizeFollow, Step, focus_request, owned_windows, owner_window, scale_to_follow, steps,
+    BetweenModes, ScaleFollow, SizeFollow, Step, focus_request, owned_windows, owner_window, scale_to_follow,
+    steps,
 };
 use super::secure::SecureWindow;
 use super::super_tap::SuperTap;
 use super::view::{View, add_style};
 use crate::viewer::screen::Screen;
 use crate::viewer::slot_hold::HeldFrame;
-use crate::viewer::window_size::GuestSizer;
+use crate::viewer::window_size::{GuestSizer, device_pixels, largest_at, stepped_width};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use guesthouse_app_core::app_windows::{
-    Cell, Desktop, Fit, MachineLink, Point, Request, Size, Update, WINDOWS_STEPS,
+    Cell, Desktop, Fit, MachineLink, Point, Request, Size, Status, Update, WINDOWS_STEPS,
 };
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::log::write_log;
@@ -28,6 +29,10 @@ use std::time::{Duration, Instant};
 const LOOK: Duration = Duration::from_millis(15);
 /// How often the machine is asked whether it still runs.
 const CHECK_RUNNING: Duration = Duration::from_secs(2);
+/// How long after the pointer left a view the guest's is taken off what it was over (`pointer_left`).
+const POINTER_REST: Duration = Duration::from_millis(150);
+/// How long a frame left out between two modes has to be the newest before it is shown (`show_left_out`).
+const LEFT_OUT_STILL: Duration = Duration::from_millis(500);
 /// The variable that asks every daemon and viewer of the app for a fuller log.
 const VERBOSE: &str = "GUESTHOUSE_VERBOSE";
 
@@ -45,10 +50,15 @@ pub struct Hub {
     ended: Slot<bool>,
     hold: RefCell<Option<gio::ApplicationHoldGuard>>,
     mismatch_said: Slot<bool>,
+    /// Whether the guest is between two modes of its screen, whose frames no window shows.
+    between_modes: Slot<BetweenModes>,
     /// The guest's input desktop is the normal one, where the cells mean what they say.
     input_allowed: Slot<bool>,
     /// A Super press held back until the next key says whether it's the desktop's tap.
     super_tap: RefCell<SuperTap>,
+    /// Counts the pointer's moves over the views, and the buttons held down in the guest (`pointer_left`).
+    pointer_moves: Slot<u64>,
+    buttons_held: Slot<u32>,
     /// What the views were last told of Windows' scale.
     guest: RefCell<Guest>,
     scale_follow: RefCell<ScaleFollow>,
@@ -56,6 +66,8 @@ pub struct Hub {
     sizer: Sizer,
     /// The floor and ceiling the helper was last told, cleared when the link comes up again.
     screen_said: RefCell<Option<(Size, Size)>>,
+    /// Whether the helper was told what this host does by itself (`can`), cleared with the above.
+    can_said: Slot<bool>,
     /// The window that last had the focus.
     focus_id: RefCell<Option<String>>,
     /// The monitor scale Windows was last made to follow, for the log.
@@ -65,8 +77,19 @@ pub struct Hub {
     /// The newest frame and the guest's SDR white with it, kept so a window that opens or comes back
     /// into sight shows it at once on a still guest. It holds its slot until the next frame.
     newest: RefCell<Option<(HeldFrame, Option<u32>)>>,
+    /// The newest frame that was left out between two modes (`BetweenModes`) and since when, to show
+    /// after all once the guest has drawn nothing more for `LEFT_OUT_STILL`: then it is the guest's
+    /// screen as it stands, and its windows would keep the picture of the mode before until
+    /// something moved in the guest.
+    left_out: RefCell<Option<(HeldFrame, Option<u32>, Instant)>>,
+    /// The helper's screen at the last look, to see when it names another.
+    screen_was: Slot<Size>,
+    /// The machine's refresh rate, which bounds the screen its display driver can set (`largest_at`).
+    refresh_hz: u32,
     /// The one window with the guest's whole frame, while its input desktop is not the normal one.
     secure: RefCell<Option<Rc<SecureWindow>>>,
+    /// What waits for a frame of the screen the cells are laid out on: the windows still to be shown.
+    for_a_frame: RefCell<Vec<Box<dyn FnOnce()>>>,
 }
 
 use std::sync::Arc;
@@ -81,7 +104,10 @@ impl Hub {
         sizer: Sizer,
         running: impl Fn() -> bool + 'static,
     ) -> Rc<Self> {
+        let refresh_hz =
+            guesthouse_app_core::machine::load(&context, &machine).map_or(60, |machine| machine.refresh_hz);
         let hub = Rc::new(Self {
+            refresh_hz,
             application: application.clone(),
             context,
             machine,
@@ -94,17 +120,24 @@ impl Hub {
             ended: Slot::new(false),
             hold: RefCell::new(Some(application.hold())),
             mismatch_said: Slot::new(false),
+            between_modes: Slot::default(),
             input_allowed: Slot::new(true),
             super_tap: RefCell::default(),
+            pointer_moves: Slot::new(0),
+            buttons_held: Slot::new(0),
             guest: RefCell::default(),
             scale_follow: RefCell::default(),
             size_follow: RefCell::default(),
             sizer,
             screen_said: RefCell::default(),
+            can_said: Slot::new(false),
             focus_id: RefCell::default(),
             focus_scale: Slot::new(None),
             screen_seen: Slot::new(None),
             newest: RefCell::default(),
+            left_out: RefCell::default(),
+            screen_was: Slot::new(Size { w: 0, h: 0 }),
+            for_a_frame: RefCell::default(),
             secure: RefCell::new(None),
         });
         add_style(&gdk::Display::default().expect("a display"));
@@ -125,6 +158,7 @@ impl Hub {
         glib::timeout_add_local(LOOK, move || match weak.upgrade() {
             Some(hub) if !hub.ended.get() => {
                 hub.look();
+                hub.show_left_out();
                 glib::ControlFlow::Continue
             }
             _ => glib::ControlFlow::Break,
@@ -177,10 +211,11 @@ impl Hub {
         let scale =
             scale_to_follow(focused.and_then(|view| view.known_scale()), &shown, largest_monitor_scale());
         self.focus_scale.set(scale);
-        let (guest, offered, screen) = {
+        let (guest, offered, screen, layout) = {
             let link = self.link.borrow();
             let Some(model) = link.as_ref().map(|link| link.client.model()) else { return };
-            (model.scale_percent(), model.steps().map(<[u32]>::to_vec).unwrap_or_default(), model.screen())
+            let offered = model.steps().map(<[u32]>::to_vec).unwrap_or_default();
+            (model.scale_percent(), offered, model.screen(), model.seq())
         };
         if self.screen_seen.replace(Some(screen)).is_some_and(|seen| seen != screen) {
             self.scale_follow.borrow_mut().screen_changed();
@@ -193,7 +228,19 @@ impl Hub {
                 self.focus_scale.get()
             ));
             self.request(Request::Scale { percent });
+            // The windows that are open keep their pictures until the helper has laid them out anew.
+            if percent != guest && !windows.is_empty() {
+                let mut between = self.between_modes.get();
+                between.scale_asked(layout, Instant::now());
+                self.between_modes.set(between);
+            }
         }
+    }
+
+    /// Whether Windows is about to be at another scale, so that a size in its pixels is not asked now.
+    pub fn scale_pending(&self) -> bool {
+        let guest = self.link.borrow().as_ref().map(|link| link.client.model().scale_percent());
+        guest.is_some_and(|guest| self.scale_follow.borrow().pending(guest, Instant::now()))
     }
 
     /// Tells every view when Windows' scale changed.
@@ -216,8 +263,19 @@ impl Hub {
     /// Tells the helper the smallest and largest screen the host wants, when they change, and sets the
     /// screen it then says its windows need.
     fn follow_screen(&self) {
+        if !self.can_said.replace(true) {
+            self.request(Request::Can { maximize: true });
+        }
         let focused = self.views.borrow().values().find(|view| view.is_active()).cloned();
-        let Some((floor, ceiling)) = screen_bounds(focused.as_deref()) else { return };
+        let Some(floor) = screen_floor(focused.as_deref()) else { return };
+        let (need, screen) = {
+            let link = self.link.borrow();
+            let Some(model) = link.as_ref().map(|link| link.client.model()) else { return };
+            (model.need(), model.screen())
+        };
+        let height = need.map_or(screen.h.max(floor.h), |need| need.h);
+        let (most_w, most_h) = largest_at(self.refresh_hz, floor.w.max(0) as u32, height.max(0) as u32);
+        let ceiling = Size { w: most_w as i32, h: most_h as i32 };
         if *self.screen_said.borrow() != Some((floor, ceiling)) {
             self.screen_said.replace(Some((floor, ceiling)));
             self.note(&format!(
@@ -226,11 +284,10 @@ impl Hub {
             ));
             self.request(Request::Screen { floor, ceiling });
         }
-        let (need, screen) = {
-            let link = self.link.borrow();
-            let Some(model) = link.as_ref().map(|link| link.client.model()) else { return };
-            (model.need(), model.screen())
-        };
+        // In steps past the monitor's own width: a size the driver lists already costs a third of a new one.
+        let step =
+            |width: i32| stepped_width(width.max(0) as u32, floor.w.max(0) as u32, ceiling.w.max(0) as u32);
+        let need = need.map(|need| Size { w: step(need.w) as i32, ..need });
         let Some(size) = self.size_follow.borrow_mut().look(need, screen, Instant::now()) else { return };
         self.note(&format!("the guest's windows need a screen of {}x{}", size.w, size.h));
         self.sizer.ask(&self.context, size);
@@ -301,6 +358,7 @@ impl Hub {
         }
         self.super_tap.borrow_mut().forget();
         self.screen.release_everything();
+        self.buttons_held.set(0);
     }
 
     pub fn send_pointer(&self, point: Point) {
@@ -308,6 +366,35 @@ impl Hub {
             return;
         }
         self.screen.send_pointer(point, self.screen_size());
+    }
+
+    /// The pointer is over a view, wherever on it.
+    pub fn pointer_here(&self) {
+        self.pointer_moves.set(self.pointer_moves.get().wrapping_add(1));
+    }
+
+    /// The pointer left a view. The guest's pointer stays where it was last sent, and there it goes on
+    /// hovering. Measured: a maximized window was put back by two clicks on its title bar and got smaller,
+    /// the guest's pointer was then over that window's maximize button, and Windows' snap layouts came up
+    /// over the window beside it and took its next click. So when the pointer has come to no other view
+    /// a moment later and no button is held, the guest's is put on its screen's first pixel: a window's
+    /// corner or the desktop, where nothing answers to a pointer that rests.
+    pub fn pointer_left(self: &Rc<Self>) {
+        let moves = self.pointer_moves.get();
+        let hub = Rc::downgrade(self);
+        glib::timeout_add_local_once(POINTER_REST, move || {
+            let Some(hub) = hub.upgrade() else { return };
+            let rests =
+                hub.pointer_moves.get() == moves && hub.buttons_held.get() == 0 && hub.input_allowed.get();
+            hub.trace(&format!(
+                "the pointer left a view: {} buttons held, so the guest's {}",
+                hub.buttons_held.get(),
+                if rests { "rests at 0,0" } else { "stays" }
+            ));
+            if rests {
+                hub.screen.send_pointer(Point::default(), hub.screen_size());
+            }
+        });
     }
 
     pub fn send_button(&self, name: &'static str, down: bool) {
@@ -320,6 +407,8 @@ impl Hub {
                 self.screen.send_key(keycode, down);
             }
         }
+        let held = self.buttons_held.get();
+        self.buttons_held.set(if down { held + 1 } else { held.saturating_sub(1) });
         self.screen.send_button(name, down);
     }
 
@@ -357,12 +446,26 @@ impl Hub {
     fn on_frame(&self, frame: HeldFrame, sdr_white_nits: Option<u32>) {
         let screen = self.screen_size();
         let size = frame.size();
-        if screen.w > 0 && size != (screen.w, screen.h) && !self.mismatch_said.replace(true) {
+        let agree = screen.w <= 0 || size == (screen.w, screen.h);
+        if agree {
+            self.mismatch_said.set(false);
+        } else if !self.mismatch_said.replace(true) {
             self.note(&format!(
                 "the frames are {}x{} and the helper says the screen is {}x{}",
                 size.0, size.1, screen.w, screen.h
             ));
         }
+        if screen.w > 0 {
+            let mut between = self.between_modes.get();
+            between.layout_is(self.link.borrow().as_ref().and_then(|link| link.client.model().seq()));
+            let held = between.holds(Size { w: size.0, h: size.1 }, screen, Instant::now());
+            self.between_modes.set(between);
+            if held {
+                self.left_out.replace(Some((frame, sdr_white_nits, Instant::now())));
+                return;
+            }
+        }
+        self.left_out.replace(None);
         let cursor = self.screen.guest_pointer_cursor();
         let views: Vec<Rc<View>> = self.views.borrow().values().cloned().collect();
         for view in &views {
@@ -374,6 +477,40 @@ impl Hub {
             secure.set_cursor(cursor.as_ref());
         }
         self.newest.replace(Some((frame, sdr_white_nits)));
+        let waiting: Vec<Box<dyn FnOnce()>> = self.for_a_frame.borrow_mut().drain(..).collect();
+        waiting.into_iter().for_each(|run| run());
+    }
+
+    /// Offers the frame that was left out between two modes again, once it has been the newest for
+    /// `LEFT_OUT_STILL`. Not sooner: shown the moment the hold ended it was one of the black ones,
+    /// a quarter second before the frame that followed (seen once, 1920x1080 at 1.25).
+    fn show_left_out(&self) {
+        let still =
+            self.left_out.borrow().as_ref().is_some_and(|(_, _, since)| since.elapsed() >= LEFT_OUT_STILL);
+        if !still {
+            return;
+        }
+        if let Some((frame, sdr_white_nits, _)) = self.left_out.take() {
+            self.on_frame(frame, sdr_white_nits);
+        }
+    }
+
+    /// Whether the frame the views have is of the layout before this one (`BetweenModes::leaves_out`).
+    pub fn leaves_frames_out(&self) -> bool {
+        self.between_modes.get().leaves_out(Instant::now())
+    }
+
+    /// Whether the newest frame is of the screen the cells are laid out on, so a window that opens
+    /// now has its picture. Not while the guest is between two modes, nor before the first frame.
+    pub fn has_frame(&self) -> bool {
+        let screen = self.screen_size();
+        self.between_modes.get().is_still()
+            && self.newest.borrow().as_ref().is_some_and(|(frame, _)| frame.size() == (screen.w, screen.h))
+    }
+
+    /// Runs this once a frame has been shown that is of the screen the cells are laid out on.
+    pub fn once_a_frame(&self, run: Box<dyn FnOnce()>) {
+        self.for_a_frame.borrow_mut().push(run);
     }
 
     /// Each view takes in what the compositor gave back, and one that is behind shows the newest frame.
@@ -399,6 +536,14 @@ impl Hub {
             Some(link) => link.client.poll(),
             None => return,
         };
+        // The helper's word of another screen starts the time between two modes (`screen_changed`).
+        let screen = self.screen_size();
+        let was = self.screen_was.replace(screen);
+        if was.w > 0 && was != screen {
+            let mut between = self.between_modes.get();
+            between.screen_changed(Instant::now());
+            self.between_modes.set(between);
+        }
         self.follow_guest();
         self.follow_scale();
         self.follow_screen();
@@ -407,8 +552,12 @@ impl Hub {
             view.keep_size(self);
         }
         for update in updates {
-            if matches!(update, Update::Status(_)) {
+            if let Update::Status(status) = &update {
                 self.screen_said.replace(None);
+                self.can_said.set(false);
+                if matches!(status, Status::Up) {
+                    self.scale_follow.borrow_mut().link_up();
+                }
             }
             match update {
                 Update::Status(status) => self.note(&format!("the link is {status:?}")),
@@ -417,7 +566,11 @@ impl Hub {
                     Err(failure) => self.note(&format!("request {n} failed: {failure:?}")),
                     // What the helper would not do, as a window that keeps its size, is in the log for a report.
                     Ok(answer) if !answer.ok => {
-                        self.note(&format!("request {n} was refused: {}", answer.error))
+                        self.note(&format!("request {n} was refused: {}", answer.error));
+                        // Whatever was refused: if it was a scale, no layout comes for it.
+                        let mut between = self.between_modes.get();
+                        between.scale_refused();
+                        self.between_modes.set(between);
                     }
                     Ok(_) => {}
                 },
@@ -611,6 +764,7 @@ impl Hub {
             guesthouse_app_core::app_windows::launcher::remove_hidden(&self.context, &machine);
         }
         self.newest.borrow_mut().take();
+        self.left_out.borrow_mut().take();
         self.screen.end_headless();
         self.link.borrow_mut().take();
         self.hold.borrow_mut().take();
@@ -658,7 +812,7 @@ fn largest_monitor_scale() -> Option<f64> {
 /// on that monitor. The helper packs every window beside the others at its own size, and asks for no
 /// more screen than they need, so the screen outgrows the monitors only to hold more windows than fit
 /// on them: two of a monitor's size need two monitors' worth, on a PC with one.
-fn screen_bounds(focused: Option<&View>) -> Option<(Size, Size)> {
+fn screen_floor(focused: Option<&View>) -> Option<Size> {
     let display = gdk::Display::default()?;
     let monitors = display.monitors();
     let mut all = Vec::new();
@@ -671,15 +825,8 @@ fn screen_bounds(focused: Option<&View>) -> Option<(Size, Size)> {
     let device = |monitor: &gdk::Monitor| {
         let geometry = monitor.geometry();
         let scale = monitor.scale();
-        Size {
-            w: (f64::from(geometry.width()) * scale).round() as i32,
-            h: (f64::from(geometry.height()) * scale).round() as i32,
-        }
+        Size { w: device_pixels(geometry.width(), scale), h: device_pixels(geometry.height(), scale) }
     };
     let largest = all.iter().map(device).max_by_key(|size| i64::from(size.w) * i64::from(size.h))?;
-    let floor = focused.and_then(|view| view.monitor()).map_or(largest, |monitor| device(&monitor));
-    Some((floor, LARGEST_SCREEN))
+    Some(focused.and_then(|view| view.monitor()).map_or(largest, |monitor| device(&monitor)))
 }
-
-/// What the display driver and Windows take at the most.
-const LARGEST_SCREEN: Size = Size { w: 7680, h: 4320 };

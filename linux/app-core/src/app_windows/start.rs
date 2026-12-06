@@ -7,6 +7,7 @@ use super::forward::{forward_word, running_machine_has_forward};
 use super::link::{HelperStarter, LinkConfig, Status};
 use super::source::read_source;
 use super::switch::{is_on, off_text};
+use super::viewer_lock;
 use crate::agent::{helper_start_with, read_token, stop_helper};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
@@ -42,6 +43,8 @@ pub struct AgentStarter {
     context: Arc<Context>,
     machine: Machine,
     slot: Option<Slot>,
+    /// The starter of a link beside a viewer's ([`connect_side`]).
+    side: bool,
     started: AtomicBool,
     /// Whether the last start failed for a reason that time can mend: a guest that is still starting
     /// has no session yet and an agent that is not up.
@@ -50,11 +53,12 @@ pub struct AgentStarter {
 }
 
 impl AgentStarter {
-    fn new(context: Arc<Context>, machine: Machine, slot: Option<Slot>) -> Self {
+    fn new(context: Arc<Context>, machine: Machine, slot: Option<Slot>, side: bool) -> Self {
         Self {
             context,
             machine,
             slot,
+            side,
             started: AtomicBool::new(false),
             may_pass: AtomicBool::new(false),
             last: Mutex::new(None),
@@ -64,6 +68,12 @@ impl AgentStarter {
     /// Whether this starter started a helper that was not running.
     pub fn did_start(&self) -> bool {
         self.started.load(Ordering::Relaxed)
+    }
+
+    /// Whether a viewer shows the machine's app windows now. It starts its helper itself, and the
+    /// helper that runs is its own, with every window it shows.
+    fn viewer_runs(&self) -> bool {
+        viewer_lock::held_in(&self.context.run_folder(self.slot)).unwrap_or(false)
     }
 
     /// Why the last start failed, if it did.
@@ -118,6 +128,12 @@ impl AgentStarter {
 
 impl HelperStarter for AgentStarter {
     fn start(&self) -> std::result::Result<(), String> {
+        // A start ends the helper that runs. Beside a viewer that is the viewer's own, which is only
+        // slow to answer (it is changing the guest's screen, say): the link tries it again, and
+        // nothing is started.
+        if self.side && self.viewer_runs() {
+            return Ok(());
+        }
         let result = self.try_start();
         if result.is_ok() {
             self.started.store(true, Ordering::Relaxed);
@@ -168,7 +184,7 @@ fn connect_as(
     }
     let token = read_token(context, machine)
         .ok_or_else(|| Failure(format!("{name} has no token, so there is no agent to start the helper.")))?;
-    let starter = Arc::new(AgentStarter::new(context.clone(), machine.clone(), slot));
+    let starter = Arc::new(AgentStarter::new(context.clone(), machine.clone(), slot, side));
     let config = LinkConfig {
         end: GuestEnd::new(context, machine, slot, crate::network::GUEST_APP_WINDOWS_PORT),
         token,
@@ -236,10 +252,11 @@ impl MachineLink {
     }
 
     /// Ends the helper if this link started it, so that no helper a look started is left running. What
-    /// the helper did to the guest's windows while it ran is not undone by this.
+    /// the helper did to the guest's windows while it ran is not undone by this. A helper that a viewer
+    /// has taken up since is the viewer's to end.
     pub fn end_if_started(self) {
         let (context, machine, slot) = (self.context.clone(), self.machine.clone(), self.slot);
-        let started = self.starter.did_start();
+        let started = self.starter.did_start() && !self.starter.viewer_runs();
         drop(self);
         if started {
             stop_helper(&context, &machine, slot, HELPER);

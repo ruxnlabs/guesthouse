@@ -103,6 +103,7 @@ fn cell(id: &str, exe: &str, popup: bool) -> WindowCell {
         caption: Caption::default(),
         resizable: true,
         corner: 0,
+        maximized: 0,
     }
 }
 

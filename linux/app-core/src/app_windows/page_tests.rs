@@ -39,6 +39,7 @@ fn cell(id: &str, exe: &str, popup: bool) -> Cell {
         caption: Caption::default(),
         resizable: true,
         corner: 0,
+        maximized: 0,
     }
 }
 

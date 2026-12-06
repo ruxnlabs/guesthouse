@@ -60,6 +60,7 @@ fn requests() -> Vec<Request> {
         Request::Layout,
         Request::Scale { percent: 150 },
         Request::Screen { floor: Size { w: 1280, h: 720 }, ceiling: Size { w: 7680, h: 4320 } },
+        Request::Can { maximize: true },
     ]
 }
 
@@ -122,7 +123,10 @@ fn what_a_line_may_leave_out_or_add_is_as_it_was() {
         r#"{{"t":"layout","seq":2,"screen":{{"w":800,"h":600}},"cells":[{bare_cell}],"more":1}}"#
     ));
     let cell = &layout_of(&layout).cells[0];
-    assert_eq!((cell.app.as_str(), cell.name.as_str(), cell.owner.as_str(), cell.corner), ("", "", "", 0));
+    assert_eq!(
+        (cell.app.as_str(), cell.name.as_str(), cell.owner.as_str(), cell.corner, cell.maximized),
+        ("", "", "", 0, 0)
+    );
     let extra = bare_cell.replacen("{\"id\"", "{\"later\":[1,2],\"id\"", 1);
     let layout = read(&format!(r#"{{"t":"layout","seq":2,"screen":{{"w":800,"h":600}},"cells":[{extra}]}}"#));
     assert_eq!(&layout_of(&layout).cells[0], cell);

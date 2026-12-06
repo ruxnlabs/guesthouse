@@ -13,3 +13,4 @@ icon true {"id":"65814","n":1,"size":48,"t":"icon"}
 layout false {"n":2,"t":"layout"}
 scale false {"n":41,"percent":150,"t":"scale"}
 screen false {"ceiling":{"h":4320,"w":7680},"floor":{"h":720,"w":1280},"n":18446744073709551615,"t":"screen"}
+can false {"maximize":true,"n":0,"t":"can"}

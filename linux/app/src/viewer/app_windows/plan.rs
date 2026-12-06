@@ -204,6 +204,8 @@ pub fn focus_request(already: Option<&str>, cell: &Cell) -> Option<Request> {
 pub const SCALE_STILL: Duration = Duration::from_millis(1000);
 /// How long an asked step that Windows has not taken is left before it is asked for again.
 pub const SCALE_ASK_AGAIN: Duration = Duration::from_secs(10);
+/// How long a step Windows is not at yet counts as on its way: see [`ScaleFollow::pending`].
+pub const SCALE_PENDING: Duration = Duration::from_secs(5);
 
 /// Windows' scale follows the monitor of the host window that has the focus: it has one scale for its
 /// one screen, and the monitor the user works on is the one it should be right for. The other monitors
@@ -215,6 +217,8 @@ pub struct ScaleFollow {
     wanted: Option<(u32, Instant)>,
     /// The step last asked for, and when.
     asked: Option<(u32, Instant)>,
+    /// The link to the helper has just come up and nothing was asked on it yet.
+    fresh: bool,
 }
 
 /// The monitor scale Windows is to follow: that of the window that has, or last had, the focus; with
@@ -238,10 +242,27 @@ pub fn scale_to_follow(focused: Option<f64>, windows: &[f64], largest_monitor: O
 }
 
 impl ScaleFollow {
+    /// The link to the helper came up. The first step is then asked for with no wait, and also when
+    /// Windows has it already: the helper holds the windows back until it has heard the host's step, so
+    /// that each opens at the size it keeps, and it keeps Windows at a step it was told.
+    pub fn link_up(&mut self) {
+        self.fresh = true;
+        self.asked = None;
+    }
+
     /// The guest's screen changed: Windows works its percentage out again for the new mode, and may
     /// have dropped the step asked for before, so it is asked again without the usual wait.
     pub fn screen_changed(&mut self) {
         self.asked = None;
+    }
+
+    /// Whether Windows is on its way to another step: the monitor asks for one it is not at, and has
+    /// not for long. A window's size in the guest's pixels is then about to be another, and one asked
+    /// for now is wrong a second later: as a monitor went from 1.75 to 1.25 its windows got back the
+    /// height they had lost, the guest was asked for that at 175 %, 2669x1496, and with no room for
+    /// such windows the host's closed and opened again (measured).
+    pub fn pending(&self, guest: u32, now: Instant) -> bool {
+        self.wanted.is_some_and(|(step, since)| step != guest && now.duration_since(since) < SCALE_PENDING)
     }
 
     /// The step to ask Windows for now, if any. `focus_scale` is the scale of the surface of the window
@@ -259,14 +280,104 @@ impl ScaleFollow {
             self.wanted = Some((step, now));
         }
         let (_, since) = self.wanted?;
-        if step == guest || now.duration_since(since) < SCALE_STILL {
-            return None;
-        }
-        if self.asked.is_some_and(|(asked, at)| asked == step && now.duration_since(at) < SCALE_ASK_AGAIN) {
-            return None;
+        if !std::mem::take(&mut self.fresh) {
+            if step == guest || now.duration_since(since) < SCALE_STILL {
+                return None;
+            }
+            if self.asked.is_some_and(|(asked, at)| asked == step && now.duration_since(at) < SCALE_ASK_AGAIN)
+            {
+                return None;
+            }
         }
         self.asked = Some((step, now));
         Some(step)
+    }
+}
+
+/// How long the windows keep the frame they have once the guest's frames and the screen the helper laid
+/// its cells out on agree again, and how long at most: see [`BetweenModes`].
+pub const MODE_SETTLE: Duration = Duration::from_millis(150);
+pub const MODE_MOST: Duration = Duration::from_secs(4);
+
+/// The guest between two modes of its screen. Windows takes its monitor away for the change, and the
+/// frames of that time are black or of a screen the cells were not laid out on: every app window was
+/// black for a second and a half each time a program opened beside another (measured, 6 of 40 pictures
+/// taken 240 ms apart). A frame whose size is not the helper's screen is one of those, and is left out,
+/// so each window stands still with the frame it has; so are the frames of the moment after they agree
+/// again, in which the helper puts its pictures in place.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BetweenModes {
+    /// Since when the frames and the helper's screen disagree.
+    since: Option<Instant>,
+    /// Since when they agree again.
+    agreed: Option<Instant>,
+    /// The layout the host had when it asked Windows for another scale with windows open. Until
+    /// another comes the cells are those of the old scale, and the frames already of the new one:
+    /// each window showed a part of some other for two seconds (measured, 125 to 150 %).
+    scaling: Option<Option<u64>>,
+}
+
+impl BetweenModes {
+    /// Whether the guest is not between two modes, as far as the frames have shown.
+    pub fn is_still(&self) -> bool {
+        self.since.is_none()
+    }
+
+    /// Whether the frame the windows have is of the layout before this one: the time between two
+    /// modes or scales, in which frames are left out. A cell of the new layout cuts that frame wrong
+    /// (measured at a change of the monitor's scale: each window showed the end of itself and the
+    /// start of its neighbour for a second), so its cut stays until a frame is shown again. Not
+    /// for longer than `MODE_MOST`, whether or not a frame comes to end that time.
+    pub fn leaves_out(&self, now: Instant) -> bool {
+        self.since.is_some_and(|since| now.duration_since(since) < MODE_MOST)
+    }
+
+    /// Windows was asked for another scale while the host had this layout and windows to show.
+    pub fn scale_asked(&mut self, layout: Option<u64>, now: Instant) {
+        self.scaling = Some(layout);
+        self.since.get_or_insert(now);
+        self.agreed = None;
+    }
+
+    /// The layout the host has now: another than at the ask is the one for the new scale.
+    pub fn layout_is(&mut self, layout: Option<u64>) {
+        if self.scaling.is_some_and(|asked| asked != layout) {
+            self.scaling = None;
+        }
+    }
+
+    /// Windows did not take the scale, so no layout comes for it.
+    pub fn scale_refused(&mut self) {
+        self.scaling = None;
+    }
+
+    /// The helper named another screen. The frames of it may all come after this, with none of the
+    /// old screen between, and the first of them was then shown at once: a window that opened just
+    /// then faded in dark, the helper's overlay still at its old width in it (seen once in 20
+    /// screens, a second program at 3840x2160 and 1.3).
+    pub fn screen_changed(&mut self, now: Instant) {
+        self.since.get_or_insert(now);
+        self.agreed = None;
+    }
+
+    /// Whether a frame of this size, with the helper's screen as it is, is left out.
+    pub fn holds(&mut self, frame: Size, screen: Size, now: Instant) -> bool {
+        if frame != screen || self.scaling.is_some() {
+            self.agreed = None;
+            let since = *self.since.get_or_insert(now);
+            let held = now.duration_since(since) < MODE_MOST;
+            if !held {
+                self.scaling = None;
+            }
+            return held;
+        }
+        let Some(since) = self.since else { return false };
+        let agreed = *self.agreed.get_or_insert(now);
+        if now.duration_since(agreed) >= MODE_SETTLE || now.duration_since(since) >= MODE_MOST {
+            *self = Self::default();
+            return false;
+        }
+        true
     }
 }
 
@@ -342,6 +453,121 @@ mod tests {
         assert_eq!(follow.look(Some(1.3), 150, &steps, at(2000)), None);
         assert_eq!(follow.look(Some(1.3), 150, &steps, at(3000)), Some(125), "the nearest step");
         assert_eq!(follow.look(Some(1.3), 150, &steps, at(14000)), Some(125), "asked again when not taken");
+        assert!(!follow.pending(150, at(14100)), "a step Windows does not take is not waited for");
+        assert_eq!(follow.look(Some(1.75), 125, &steps, at(20000)), None);
+        assert!(follow.pending(125, at(20500)), "Windows is on its way to 175 %");
+        assert!(!follow.pending(175, at(21500)), "and there");
+    }
+
+    #[test]
+    fn the_first_step_of_a_link_is_asked_for_at_once_and_also_when_windows_has_it() {
+        let steps = [100, 125, 150, 175, 200];
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut follow = ScaleFollow::default();
+        follow.link_up();
+        assert_eq!(follow.look(Some(1.3), 200, &[], at(0)), None, "the helper has not said its steps");
+        assert_eq!(follow.look(Some(1.3), 200, &steps, at(15)), Some(125), "no wait");
+        assert_eq!(follow.look(Some(1.3), 200, &steps, at(30)), None, "asked once");
+        assert_eq!(follow.look(Some(1.3), 125, &steps, at(600)), None, "taken");
+        assert_eq!(follow.look(Some(1.5), 125, &steps, at(700)), None, "another monitor waits as ever");
+        assert_eq!(follow.look(Some(1.5), 125, &steps, at(1700)), Some(150));
+        follow.link_up();
+        assert_eq!(follow.look(Some(1.5), 150, &steps, at(2000)), Some(150), "said again to a new link");
+        assert_eq!(follow.look(Some(1.5), 150, &steps, at(2015)), None);
+    }
+
+    #[test]
+    fn a_screen_the_helper_names_before_its_frames_come_is_settled_too() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let (old, new) = (Size { w: 3840, h: 2208 }, Size { w: 6080, h: 2220 });
+        let mut between = BetweenModes::default();
+        assert!(!between.holds(old, old, at(0)));
+        assert!(!between.holds(new, new, at(10)), "without the helper's word nothing is between");
+        between.screen_changed(at(20));
+        assert!(between.holds(new, new, at(30)), "the first frame of the new screen is not shown at once");
+        assert!(between.holds(new, new, at(170)));
+        assert!(!between.holds(new, new, at(180)), "settled, 150 ms after the first");
+        assert!(between.is_still());
+        // The frames came first, as they mostly do: the helper's word starts the settling anew.
+        assert!(between.holds(new, old, at(1000)));
+        between.screen_changed(at(1100));
+        assert!(between.holds(new, new, at(1110)));
+        assert!(!between.holds(new, new, at(1260)));
+    }
+
+    #[test]
+    fn the_frames_between_two_modes_are_left_out_and_no_others() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let (old, new) = (Size { w: 1920, h: 1140 }, Size { w: 3072, h: 1140 });
+        let mut between = BetweenModes::default();
+        assert!(!between.holds(old, old, at(0)), "nothing changes");
+        assert!(between.holds(new, old, at(100)), "the frames are the new mode's, the cells the old one's");
+        assert!(between.holds(old, new, at(200)), "or the other way round");
+        assert!(between.holds(new, new, at(300)), "they agree, and the helper places its pictures");
+        assert!(between.holds(new, new, at(440)));
+        assert!(!between.holds(new, new, at(450)), "settled");
+        assert!(!between.holds(new, new, at(460)));
+        // A helper and frames that never agree are shown all the same after a while.
+        assert!(between.holds(old, new, at(1000)));
+        assert!(between.holds(old, new, at(4900)));
+        assert!(!between.holds(old, new, at(5000)));
+        assert!(!between.holds(old, new, at(9000)));
+        assert!(!between.holds(new, new, at(9100)), "and that wait is not served twice");
+        assert!(between.holds(old, new, at(9200)), "the next change is a new one");
+    }
+
+    #[test]
+    fn frames_are_left_out_from_a_new_scale_until_its_layout() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let screen = Size { w: 2880, h: 1140 };
+        let mut between = BetweenModes::default();
+        assert!(!between.holds(screen, screen, at(0)));
+        between.scale_asked(Some(7), at(100));
+        assert!(!between.is_still());
+        between.layout_is(Some(7));
+        assert!(between.holds(screen, screen, at(200)), "the cells are still those of the old scale");
+        assert!(between.holds(screen, screen, at(1900)));
+        between.layout_is(Some(8));
+        assert!(between.holds(screen, screen, at(2000)), "its layout has come, and the pictures settle");
+        assert!(!between.holds(screen, screen, at(2150)));
+        assert!(between.is_still());
+        between.scale_asked(Some(8), at(3000));
+        assert!(between.holds(screen, screen, at(6900)));
+        assert!(
+            !between.holds(screen, screen, at(7000)),
+            "a layout that never comes is not waited for longer"
+        );
+        assert!(!between.holds(screen, screen, at(7100)));
+        between.scale_asked(Some(8), at(8000));
+        between.scale_refused();
+        assert!(between.holds(screen, screen, at(8010)));
+        assert!(!between.holds(screen, screen, at(8200)), "a scale Windows did not take ends it too");
+    }
+
+    #[test]
+    fn a_frame_of_the_layout_before_keeps_its_cut_for_that_time_and_no_longer() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let (old, new) = (Size { w: 4480, h: 1140 }, Size { w: 5440, h: 1152 });
+        let mut between = BetweenModes::default();
+        assert!(!between.leaves_out(at(0)));
+        between.scale_asked(Some(7), at(100));
+        assert!(between.leaves_out(at(100)));
+        between.layout_is(Some(8));
+        between.screen_changed(at(900));
+        assert!(between.holds(old, new, at(1000)));
+        assert!(between.leaves_out(at(1900)), "the layout is the new scale's and the frame the old one's");
+        assert!(between.holds(new, new, at(2000)));
+        assert!(!between.holds(new, new, at(2150)));
+        assert!(!between.leaves_out(at(2150)), "a frame has been shown again");
+        // With no frame at all to end it, that time ends by itself.
+        between.screen_changed(at(3000));
+        assert!(between.leaves_out(at(6900)));
+        assert!(!between.leaves_out(at(7000)));
     }
 
     #[test]
@@ -429,6 +655,7 @@ mod tests {
             caption: Caption { h: 32, buttons_w: 138 },
             resizable: true,
             corner: 0,
+            maximized: 0,
         }
     }
 

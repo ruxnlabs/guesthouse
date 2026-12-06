@@ -54,12 +54,31 @@ pub fn shown_ratio(surface_scale: f64, guest_percent: u32, offered: &[u32], fit:
     if served { surface_scale } else { guest }
 }
 
-/// The logical length a surface needs to show `pixels` guest pixels at `ratio`: whole, and never
-/// short, so the last pixel is not cut. What it has over is under one logical unit.
+/// The pixels a compositor gives `length` logical units at `ratio`: rounded, a half upward, with the
+/// scale in 120ths, as the fractional scale protocol has both.
+pub fn pixel_length(length: i32, ratio: f64) -> i32 {
+    let parts = ((ratio * SCALE_PARTS as f64).round() as i64).max(1);
+    ((i64::from(length.max(0)) * parts * 2 + SCALE_PARTS) / (SCALE_PARTS * 2)) as i32
+}
+
+/// A scale is sent as this many parts to a whole.
+const SCALE_PARTS: i64 = 120;
+
+/// The logical length a surface needs to show `pixels` guest pixels at `ratio`: the shortest whole
+/// one whose own pixels ([`pixel_length`]) hold them all, so the last pixel is not cut. It is the
+/// inverse of that rule: a length the host chose, asked of the guest as its pixels, comes back as
+/// that length. Rounded up from `pixels / ratio` it came back a unit longer whenever the pixels had
+/// been rounded up, and a window grew at every maximize and back (measured at 1.25 and at 1.3).
 pub fn logical_length(pixels: i32, ratio: f64) -> i32 {
-    let exact = f64::from(pixels.max(0)) / ratio;
-    // A float a hair over a whole number is that number.
-    (exact - 1e-6).ceil().max(1.0) as i32
+    let pixels = pixels.max(0);
+    let mut length = ((f64::from(pixels) - 0.5) / ratio).ceil().max(1.0) as i32;
+    while length > 1 && pixel_length(length - 1, ratio) >= pixels {
+        length -= 1;
+    }
+    while pixel_length(length, ratio) < pixels && length < i32::MAX / 2 {
+        length += 1;
+    }
+    length
 }
 
 /// The size of a host surface, in the units its pointer events come in.

@@ -93,6 +93,12 @@ pub struct Cell {
     /// corners (a maximized window, a popup, a system that does not round).
     #[serde(default)]
     pub corner: i32,
+    /// How often the window was maximized in the guest (its own button, a double click on its title
+    /// bar, the program itself) and handed to the host for that: the helper took it back to the size
+    /// it had, and a host that sees the number go up maximizes its own window, or takes it out of
+    /// that. Counted only for a host that said it does (`can`); 0 from a helper that does not count.
+    #[serde(default)]
+    pub maximized: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,6 +346,13 @@ pub enum Request {
         floor: Size,
         ceiling: Size,
     },
+    /// What this host does by itself, said once a connection is up. `maximize`: a window maximized in
+    /// the guest is maximized by the host's desktop, so the helper hands it over (a cell's
+    /// `maximized`) instead of sizing it to a monitor. A helper that does not know the request
+    /// refuses it and goes on as before.
+    Can {
+        maximize: bool,
+    },
 }
 
 impl Request {
@@ -357,6 +370,7 @@ impl Request {
             Self::Layout => "layout",
             Self::Scale { .. } => "scale",
             Self::Screen { .. } => "screen",
+            Self::Can { .. } => "can",
         }
     }
 
@@ -380,6 +394,7 @@ impl Request {
             Self::Layout => json!({"t": t, "n": n}),
             Self::Scale { percent } => json!({"t": t, "n": n, "percent": percent}),
             Self::Screen { floor, ceiling } => json!({"t": t, "n": n, "floor": floor, "ceiling": ceiling}),
+            Self::Can { maximize } => json!({"t": t, "n": n, "maximize": maximize}),
         };
         value.to_string()
     }
