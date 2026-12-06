@@ -470,6 +470,48 @@ const struct attribute_group *pvg_kosm_groups[] = {
 /* ------------------------------------------------------------------------ */
 /* debugfs' lines (the file kosm). */
 
+/* A context's regions by kind: what a program holds, and of what. */
+static void kosm_show_ctx(struct seq_file *m, struct pvg_kosm *kosm, unsigned int index)
+{
+	u64 data = 0, streams = 0, pieces = 0, surfaces = 0;
+	unsigned int count = 0, runs = 0, i;
+	struct pvg_kosm_ctx *ctx;
+	unsigned long flags;
+
+	spin_lock_irqsave(&kosm->ctx_lock, flags);
+	ctx = kosm->ctx[index];
+	if (ctx)
+		kref_get(&ctx->ref);
+	spin_unlock_irqrestore(&kosm->ctx_lock, flags);
+	if (!ctx)
+		return;
+	mutex_lock(&ctx->lock);
+	for (i = 1; i < KOSM_REGIONS; i++) {
+		struct pvg_kosm_region *region = ctx->regions[i];
+
+		if (!region)
+			continue;
+		count++;
+		if (region->obj) {
+			surfaces += region->size;
+			continue;
+		}
+		if (region->flags & KOSM_REGION_STREAMS)
+			streams += region->size;
+		else
+			data += region->size;
+		if (region->pieces.count) {
+			pieces += region->size;
+			runs += region->pieces.count;
+		}
+	}
+	mutex_unlock(&ctx->lock);
+	seq_printf(m, "kosm: context %u pid %d: %u regions, data %llu streams %llu surfaces %llu bytes; in pieces %llu bytes in %u runs; block %u bytes in %u runs\n",
+		   index, ctx->pid, count, data, streams, surfaces, pieces, runs, ctx->size,
+		   ctx->pieces.count);
+	kref_put(&ctx->ref, kosm_ctx_free);
+}
+
 void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg)
 {
 	struct pvg_kosm *kosm = pvg->kosm;
@@ -497,4 +539,10 @@ void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg)
 		   c.kring_room_waits, c.fences, c.fences_late);
 	seq_printf(m, "kosm: allocations retried %llu won %llu, refused at once %llu, contexts ended with their owner %llu\n",
 		   c.alloc_retried, c.alloc_won, c.alloc_full, c.owner_ends);
+	seq_printf(m, "kosm: in pieces %llu bytes now in %llu runs (%llu regions so far), pieces not had %llu\n",
+		   c.piece_bytes, c.pieces, c.piece_regions, c.piece_fails);
+	seq_printf(m, "kosm: the Mac holds %llu bytes for all contexts, %llu of them private\n",
+		   READ_ONCE(kosm->dev->allocated_bytes), READ_ONCE(kosm->dev->private_bytes));
+	for (open = 0; open < KOSM_MAX_CONTEXTS; open++)
+		kosm_show_ctx(m, kosm, open);
 }

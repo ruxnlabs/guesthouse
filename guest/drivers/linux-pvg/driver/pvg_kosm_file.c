@@ -3,8 +3,9 @@
  * Kosmodrom, the second way to the Mac's GPU (pvg_kosm.c): a file's context
  * and its regions. BYPASS_OPEN gives a file its context block, announced to
  * the helper on the kernel ring; BYPASS_REGION and BYPASS_REGION_FREE make
- * and let go of regions of contiguous guest memory (CMA through the DMA
- * interface) or of a pvg surface buffer; mmap gives a process the context
+ * and let go of regions of guest memory (in pieces, pvg_kosm_pieces.c, or
+ * for a helper that takes none contiguous, CMA through the DMA interface)
+ * or of a pvg surface buffer; mmap gives a process the context
  * block, the regions, the device page and the doorbell page. What the helper
  * still holds after the guest let go waits in pvg_kosm.c's reaper.
  *
@@ -26,6 +27,7 @@
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
 
 #include <drm/drm_drv.h>
 #include <drm/drm_gem.h>
@@ -35,13 +37,24 @@
 /* ------------------------------------------------------------------------ */
 /* Lifetimes. */
 
+/* A context block's memory: pieces and the kernel's view of them, or contiguous. */
+static void kosm_block_free(struct pvg_kosm *kosm, struct pvg_kosm_ctx *ctx)
+{
+	if (ctx->pieces.count) {
+		vunmap(ctx->hdr);
+		kosm_pieces_free(&ctx->pieces);
+	} else {
+		dma_free_pages(&kosm->pvg->pdev->dev, ctx->size, ctx->pages, ctx->dma,
+			       DMA_BIDIRECTIONAL);
+	}
+}
+
 void kosm_ctx_free(struct kref *ref)
 {
 	struct pvg_kosm_ctx *ctx = container_of(ref, struct pvg_kosm_ctx, ref);
 	struct pvg_kosm *kosm = ctx->kosm;
 
-	dma_free_pages(&kosm->pvg->pdev->dev, ctx->size, ctx->pages, ctx->dma,
-		       DMA_BIDIRECTIONAL);
+	kosm_block_free(kosm, ctx);
 	WRITE_ONCE(kosm->alloc_full, false);
 	mutex_lock(&kosm->lock);
 	clear_bit(ctx->index, kosm->used);
@@ -58,8 +71,14 @@ void kosm_region_free(struct kref *ref)
 	if (region->obj) {
 		drm_gem_object_put(region->obj);
 	} else {
-		dma_free_pages(&kosm->pvg->pdev->dev, region->size, region->pages,
-			       region->dma, DMA_BIDIRECTIONAL);
+		if (region->pieces.count) {
+			kosm_count(kosm, &kosm->counts.piece_bytes, -region->size);
+			kosm_count(kosm, &kosm->counts.pieces, -(u64)region->pieces.count);
+			kosm_pieces_free(&region->pieces);
+		} else {
+			dma_free_pages(&kosm->pvg->pdev->dev, region->size, region->pages,
+				       region->dma, DMA_BIDIRECTIONAL);
+		}
 		WRITE_ONCE(kosm->alloc_full, false);
 		kosm_count(kosm, &kosm->counts.region_bytes, -region->size);
 	}
@@ -315,17 +334,26 @@ int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 		u32 ring_off = ALIGN(values_off + values * (u32)sizeof(struct kosm_value_slot), KOSM_HOST_PAGE);
 
 		ctx->size = ALIGN(ring_off + ring, KOSM_HOST_PAGE);
-		ctx->pages = kosm_alloc_pages(kosm, ctx->size, &ctx->dma);
-		if (!ctx->pages) {
-			kfree(ctx);
-			kosm_owner_let_go(priv);
-			return -ENOMEM;
+		/* In pieces (4 MiB and more in one stretch only CMA has), seen
+		 * by the kernel in a row; else contiguous as before. */
+		if (kosm_pieces_wanted(kosm) >= 2 && !kosm_pieces_alloc(ctx->size, &ctx->pieces)) {
+			hdr = kosm_pieces_vmap(&ctx->pieces, ctx->size);
+			if (!hdr)
+				kosm_pieces_free(&ctx->pieces);
 		}
-		if (page_to_phys(ctx->pages) & (KOSM_HOST_PAGE - 1)) {
-			ret = -ENOMEM;
-			goto err_pages;
+		if (!ctx->pieces.count) {
+			ctx->pages = kosm_alloc_pages(kosm, ctx->size, &ctx->dma);
+			if (!ctx->pages) {
+				kfree(ctx);
+				kosm_owner_let_go(priv);
+				return -ENOMEM;
+			}
+			if (page_to_phys(ctx->pages) & (KOSM_HOST_PAGE - 1)) {
+				ret = -ENOMEM;
+				goto err_pages;
+			}
+			hdr = page_address(ctx->pages);
 		}
-		hdr = page_address(ctx->pages);
 		hdr->ring_offset = ring_off;
 		hdr->ring_size = ring;
 		hdr->compl_offset = compl_off;
@@ -376,9 +404,17 @@ int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 
 	record.hdr = KOSM_HDR(KOSM_OP_K_CTX_OPEN, KOSM_WORDS(record), index);
 	record.version = hdr->version;
-	record.gpa = kosm_u64_make(page_to_phys(ctx->pages));
+	if (ctx->pieces.count) {
+		record.kind = KOSM_REGION_PAGES;
+		record.gpa = kosm_u64_make(page_to_phys(ctx->pieces.table_pages));
+		record.pad = ctx->pieces.count;
+	} else {
+		record.kind = KOSM_REGION_GUEST;
+		record.gpa = kosm_u64_make(page_to_phys(ctx->pages));
+	}
 	record.size = ctx->size;
-	record.pid = task_tgid_nr(current);
+	ctx->pid = task_tgid_nr(current);
+	record.pid = ctx->pid;
 	record.open_serial = ctx->open_serial;
 	record.queues = queues;
 	record.ring_offset = hdr->ring_offset;
@@ -391,7 +427,6 @@ int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 	record.events_count = hdr->events_count;
 	record.regions_offset = hdr->regions_offset;
 	record.regions_count = hdr->regions_count;
-	record.kind = KOSM_REGION_GUEST;
 	ret = kosm_kring_put(kosm, &record, sizeof(record), NULL);
 	if (ret) {
 		spin_lock_irqsave(&kosm->ctx_lock, flags);
@@ -423,7 +458,8 @@ int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 err_unlock:
 	mutex_unlock(&priv->lock);
 err_pages:
-	dma_free_pages(&kosm->pvg->pdev->dev, ctx->size, ctx->pages, ctx->dma, DMA_BIDIRECTIONAL);
+	ctx->hdr = hdr;
+	kosm_block_free(kosm, ctx);
 	kfree(ctx);
 	kosm_owner_let_go(priv);
 	return ret;
@@ -600,8 +636,14 @@ int pvg_kosm_region_ioctl(struct drm_device *drm, void *data, struct drm_file *f
 	region->reap.kind = KOSM_REAP_REGION;
 	region->size = args->size;
 	region->flags = args->flags;
-	region->pages = kosm_alloc_pages(kosm, region->size, &region->dma);
-	if (!region->pages || (page_to_phys(region->pages) & (KOSM_HOST_PAGE - 1))) {
+	/* In pieces where the helper takes them; else, or when the pages are
+	 * not to be had, contiguous as before (which a reservation may hold). */
+	if (kosm_pieces_wanted(kosm) && kosm_pieces_alloc(region->size, &region->pieces))
+		kosm_count(kosm, &kosm->counts.piece_fails, 1);
+	if (!region->pieces.count)
+		region->pages = kosm_alloc_pages(kosm, region->size, &region->dma);
+	if (!region->pieces.count &&
+	    (!region->pages || (page_to_phys(region->pages) & (KOSM_HOST_PAGE - 1)))) {
 		if (region->pages)
 			dma_free_pages(&kosm->pvg->pdev->dev, region->size, region->pages,
 				       region->dma, DMA_BIDIRECTIONAL);
@@ -628,10 +670,16 @@ int pvg_kosm_region_ioctl(struct drm_device *drm, void *data, struct drm_file *f
 	record.hdr = KOSM_HDR(KOSM_OP_K_REGION_NEW, KOSM_WORDS(record), ctx->index);
 	record.region = id;
 	record.serial = region->serial;
-	record.kind = KOSM_REGION_GUEST;
 	record.flags = region->flags;
 	record.size = region->size;
-	record.where = kosm_u64_make(page_to_phys(region->pages));
+	if (region->pieces.count) {
+		record.kind = KOSM_REGION_PAGES;
+		record.where = kosm_u64_make(page_to_phys(region->pieces.table_pages));
+		record.mapping_id = region->pieces.count;
+	} else {
+		record.kind = KOSM_REGION_GUEST;
+		record.where = kosm_u64_make(page_to_phys(region->pages));
+	}
 	ret = kosm_kring_put(kosm, &record, sizeof(record), NULL);
 	if (ret) {
 		mutex_unlock(&ctx->lock);
@@ -643,14 +691,22 @@ int pvg_kosm_region_ioctl(struct drm_device *drm, void *data, struct drm_file *f
 
 	kosm_count(kosm, &kosm->counts.regions, 1);
 	kosm_count(kosm, &kosm->counts.region_bytes, region->size);
+	if (region->pieces.count) {
+		kosm_count(kosm, &kosm->counts.piece_regions, 1);
+		kosm_count(kosm, &kosm->counts.piece_bytes, region->size);
+		kosm_count(kosm, &kosm->counts.pieces, region->pieces.count);
+	}
 	args->region = id;
 	args->serial = region->serial;
 	args->mmap_offset = KOSM_MMAP_REGION(id);
 	return 0;
 
 err:
-	dma_free_pages(&kosm->pvg->pdev->dev, region->size, region->pages, region->dma,
-		       DMA_BIDIRECTIONAL);
+	if (region->pieces.count)
+		kosm_pieces_free(&region->pieces);
+	else
+		dma_free_pages(&kosm->pvg->pdev->dev, region->size, region->pages, region->dma,
+			       DMA_BIDIRECTIONAL);
 	kfree(region);
 	return ret;
 }
@@ -752,8 +808,11 @@ int pvg_kosm_mmap(struct file *filp, struct vm_area_struct *vma)
 	if (offset == KOSM_MMAP_CONTEXT) {
 		if (bytes > ctx->size)
 			return -EINVAL;
-		ret = remap_pfn_range(vma, vma->vm_start, page_to_pfn(ctx->pages), bytes,
-				      vma->vm_page_prot);
+		if (ctx->pieces.count)
+			ret = kosm_pieces_mmap(&ctx->pieces, vma, bytes, vma->vm_page_prot);
+		else
+			ret = remap_pfn_range(vma, vma->vm_start, page_to_pfn(ctx->pages), bytes,
+					      vma->vm_page_prot);
 		if (ret)
 			return ret;
 		vma->vm_private_data = ctx;
@@ -769,13 +828,17 @@ int pvg_kosm_mmap(struct file *filp, struct vm_area_struct *vma)
 
 		mutex_lock(&ctx->lock);
 		region = ctx->regions[id];
-		if (!region || !region->pages || bytes > region->size) {
+		if (!region || (!region->pages && !region->pieces.count) || bytes > region->size) {
 			mutex_unlock(&ctx->lock);
 			return -EINVAL;
 		}
 		if (region->flags & KOSM_REGION_WRITE_COMBINED)
 			prot = pgprot_writecombine(prot);
-		ret = remap_pfn_range(vma, vma->vm_start, page_to_pfn(region->pages), bytes, prot);
+		if (region->pieces.count)
+			ret = kosm_pieces_mmap(&region->pieces, vma, bytes, prot);
+		else
+			ret = remap_pfn_range(vma, vma->vm_start, page_to_pfn(region->pages),
+					      bytes, prot);
 		if (!ret) {
 			vma->vm_private_data = region;
 			vma->vm_ops = &kosm_region_vm_ops;

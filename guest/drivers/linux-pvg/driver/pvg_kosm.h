@@ -114,6 +114,10 @@ struct pvg_kosm_counts {
 	u64 alloc_won;		/* of them, those a later try got */
 	u64 alloc_full;		/* refused at once: the last round of tries failed */
 	u64 owner_ends;		/* contexts ended by their address space's end */
+	u64 piece_regions;	/* regions made of pieces (pvg_kosm_pieces.c) */
+	u64 piece_bytes;	/* now */
+	u64 pieces;		/* now */
+	u64 piece_fails;	/* pieces not had: contiguous memory tried instead */
 };
 
 struct pvg_kosm {
@@ -154,12 +158,21 @@ struct pvg_kosm {
 	unsigned long alloc_full_at;
 };
 
+/* Memory in runs of pages, and the table that tells the helper of them. */
+struct kosm_pieces {
+	struct kosm_region_piece *table;	/* count entries, the kernel's alone */
+	struct page *table_pages;
+	unsigned int table_order;
+	u32 count;				/* 0: none */
+};
+
 struct pvg_kosm_region {
 	struct kref ref;		/* the table, mappings, the helper */
 	struct pvg_kosm_ctx *ctx;	/* holds a reference on ctx */
 	struct drm_gem_object *obj;	/* SURFACE: the buffer, held */
 	struct page *pages;		/* GUEST */
 	dma_addr_t dma;
+	struct kosm_pieces pieces;	/* PAGES */
 	u64 size;
 	u32 id;
 	u32 serial;
@@ -185,13 +198,15 @@ struct pvg_kosm_ctx {
 	struct kref ref;		/* the file, mappings, regions, the helper */
 	struct pvg_kosm *kosm;
 	u32 index;
-	struct page *pages;
+	struct page *pages;		/* the block, contiguous */
 	dma_addr_t dma;
+	struct kosm_pieces pieces;	/* or in pieces, hdr then a vmap of them */
 	u32 size;
 	struct kosm_ctx_header *hdr;
 	struct kosm_kernel_ctx *kctx;
 	u32 queues, events_count, events_offset;
 	u32 open_serial;
+	pid_t pid;			/* who opened it, for debugfs */
 
 	struct mutex lock;		/* regions */
 	struct pvg_kosm_region *regions[KOSM_REGIONS];
@@ -260,6 +275,14 @@ void kosm_reap_add(struct pvg_kosm *kosm, struct kosm_reap *entry);
 /* pvg_kosm_file.c: the lifetimes of contexts and regions. */
 void kosm_ctx_free(struct kref *ref);
 void kosm_region_free(struct kref *ref);
+
+/* pvg_kosm_pieces.c: a region's memory in runs of pages. */
+unsigned int kosm_pieces_wanted(struct pvg_kosm *kosm);
+int kosm_pieces_alloc(u64 size, struct kosm_pieces *out);
+void kosm_pieces_free(struct kosm_pieces *pieces);
+int kosm_pieces_mmap(const struct kosm_pieces *pieces, struct vm_area_struct *vma,
+		     unsigned long bytes, pgprot_t prot);
+void *kosm_pieces_vmap(const struct kosm_pieces *pieces, u64 size);
 
 /* pvg_kosm_wait.c: who waits, fences and gates. */
 void kosm_ctx_wait_bits(struct pvg_kosm_ctx *ctx);
