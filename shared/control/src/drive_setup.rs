@@ -72,8 +72,8 @@ pub struct DriveSetupPlan {
     pub check: DriveCheck,
     /// Whether this takes Guesthouse's changes back out, rather than putting them in.
     pub remove: bool,
-    /// The changes on the EFI partition, made by the service before the boot that sets it up and
-    /// taken back after it.
+    /// How the boot that sets it up is made: from a small disk of Guesthouse's own, with the EFI
+    /// partition only read.
     pub boot_changes: Vec<String>,
     /// The changes the setup makes inside the system, as the setup script lists them.
     pub system_changes: Vec<String>,

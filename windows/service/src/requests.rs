@@ -127,7 +127,7 @@ pub trait Work: Send + Sync + 'static {
         Err("This PC's partitions can't be looked at here.".into())
     }
     /// Readies the next start of the machine whose (absent) disk is `disk` to set up the system on
-    /// `source` (or take the setup out): the setup's disk and the one-time boot entry.
+    /// `source` (or take the setup out): the setup's disk, which that start boots from.
     fn drive_setup(
         &self,
         _source: &guesthouse_control::DriveSource,
