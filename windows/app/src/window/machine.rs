@@ -453,8 +453,8 @@ fn connect_rows(main: &Main, machine: &Machine, context: &ViewContext<Main>) -> 
             ));
         }
         System::Linux => {
-            // A server has no screen to open; one made with a desktop has it here.
-            if machine.desktop.is_some() {
+            // A server has no screen to open; one made with a desktop, or started from a drive, has it.
+            if palette::linux_has_screen(machine) {
                 rows.push(row(
                     "Screen",
                     &["The guest's desktop at full speed, drawn by its card, in Guesthouse's own window."],

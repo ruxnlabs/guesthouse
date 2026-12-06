@@ -33,12 +33,17 @@ pub fn can_ask_to_stop(machine: &Machine) -> bool {
     matches!(machine.state, State::Starting | State::Running) && !machine.needs_owner
 }
 
-/// Whether a machine's screen can be opened now: running and set up, and a Linux guest made with a
-/// desktop. Guesthouse's viewer reaches the guest without the network; a Windows guest still waits
-/// for an address, the sign that it's up.
+/// Whether a Linux guest has a screen to open: one made with a desktop, or one started from this PC's
+/// own partitions, which is the user's own system and not a server Guesthouse made.
+pub fn linux_has_screen(machine: &Machine) -> bool {
+    machine.desktop.is_some() || machine.drive.is_some()
+}
+
+/// Whether a machine's screen can be opened now: running and set up, and a Linux guest with a screen
+/// (`linux_has_screen`). Guesthouse's viewer reaches the guest without the network; a Windows guest
+/// still waits for an address, the sign that it's up.
 pub fn can_open_screen(machine: &Machine, has_address: bool) -> bool {
-    // A Linux guest's screen is its desktop's: only one whose record says it has a desktop offers it.
-    (if machine.system == System::Linux { machine.desktop.is_some() } else { has_address })
+    (if machine.system == System::Linux { linux_has_screen(machine) } else { has_address })
         && machine.state == State::Running
         && machine.set_up
         && !machine.needs_owner
