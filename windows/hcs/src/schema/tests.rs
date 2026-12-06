@@ -13,6 +13,7 @@ fn machine() -> ComputeSystem {
                     console: Some(UefiConsole::Default),
                     apply_secure_boot_template: Some(SecureBootTemplate::Apply),
                     secure_boot_template_id: Some(SECURE_BOOT_WINDOWS.into()),
+                    boot_this: None,
                 }),
             },
             compute_topology: ComputeTopology {

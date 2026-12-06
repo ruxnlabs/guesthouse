@@ -4,6 +4,7 @@
 //! is `windows::drive_setup`'s.
 
 use super::entry::Boot;
+use super::grub_image::GrubImage;
 use guesthouse_control::{DriveCheck, Support};
 use std::collections::BTreeMap;
 
@@ -11,15 +12,26 @@ use std::collections::BTreeMap;
 pub const HEAD_BYTES: usize = 0x10000 + 0x1000;
 
 /// The files of an EFI partition that were read: every path seen (with `/` between its parts, as
-/// on the partition), and the text of the small settings files among them.
+/// on the partition), the text of the small settings files among them, and what its GRUB images
+/// carry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EspTree {
     files: BTreeMap<String, Option<String>>,
+    grub: BTreeMap<String, GrubImage>,
 }
 
 impl EspTree {
     pub fn add(&mut self, path: &str, text: Option<String>) {
         self.files.insert(path.trim_start_matches('/').replace('\\', "/"), text);
+    }
+
+    /// What the GRUB image at `path` carries, as `grub_image::read` found it.
+    pub fn add_grub(&mut self, path: &str, image: GrubImage) {
+        self.grub.insert(path.trim_start_matches('/').replace('\\', "/").to_ascii_lowercase(), image);
+    }
+
+    pub fn grub_image(&self, path: &str) -> Option<&GrubImage> {
+        self.grub.get(&path.to_ascii_lowercase())
     }
 
     /// The path as the partition spells it, found without regard to case, as FAT keeps it.
@@ -133,6 +145,20 @@ fn uuid_words(bytes: &[u8]) -> String {
     )
 }
 
+/// A FAT volume serial as `blkid` writes it.
+pub fn serial_words(serial: u32) -> String {
+    format!("{:04X}-{:04X}", serial >> 16, serial & 0xFFFF)
+}
+
+/// A FAT UUID (`ABCD-1234`) as its volume serial.
+pub fn serial_of(uuid: &str) -> Option<u32> {
+    let (high, low) = uuid.split_once('-')?;
+    if high.len() != 4 || low.len() != 4 {
+        return None;
+    }
+    Some(u32::from_str_radix(high, 16).ok()? << 16 | u32::from_str_radix(low, 16).ok()?)
+}
+
 /// The file system whose signature is in `head`, a partition's first `HEAD_BYTES` (or fewer).
 pub fn file_system(head: &[u8]) -> Option<FsFacts> {
     let at = |offset: usize, length: usize| head.get(offset..offset + length);
@@ -159,8 +185,18 @@ pub fn file_system(head: &[u8]) -> Option<FsFacts> {
         };
         return Some(FsFacts { kind: Fs::Ext(name), uuid: uuid_words(at(1024 + 104, 16)?) });
     }
-    if at(82, 5) == Some(b"FAT32") || at(54, 3) == Some(b"FAT") {
-        return Some(FsFacts { kind: Fs::Vfat, uuid: String::new() });
+    // FAT's volume serial, which `blkid` writes as its UUID (`ABCD-1234`), is at 67 in FAT32's boot
+    // sector and at 39 in FAT12's and FAT16's.
+    let serial = if at(82, 5) == Some(b"FAT32") {
+        Some(67)
+    } else if at(54, 3) == Some(b"FAT") {
+        Some(39)
+    } else {
+        None
+    };
+    if let Some(offset) = serial {
+        let uuid = at(offset, 4).map(|b| serial_words(u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+        return Some(FsFacts { kind: Fs::Vfat, uuid: uuid.unwrap_or_default() });
     }
     None
 }
@@ -170,8 +206,11 @@ pub fn file_system(head: &[u8]) -> Option<FsFacts> {
 pub struct Found {
     pub check: DriveCheck,
     pub boot: Option<Boot>,
-    /// The number of the EFI partition, where the one-time entry goes.
+    /// The number of the EFI partition, which the setup's boot copies from and leaves out.
     pub esp: Option<u32>,
+    /// Its FAT volume serial, which the setup's disk takes for that boot, so the system's own
+    /// `UUID=` line for its EFI partition mounts the setup's disk in its place.
+    pub esp_serial: Option<u32>,
 }
 
 /// The distributions the setup knows, with the words for each.
@@ -274,12 +313,17 @@ pub fn classify(esp: Option<&EspTree>, parts: &[PartFacts]) -> Found {
             Support::NotSupported,
             "No EFI partition is among the chosen partitions, and the machine boots from it.",
         );
-        return Found { check, boot: None, esp: None };
+        return Found { check, boot: None, esp: None, esp_serial: None };
     };
+    let esp_serial = parts
+        .iter()
+        .find(|part| part.kind == "EFI system")
+        .and_then(|part| part.fs.as_ref())
+        .and_then(|fs| serial_of(&fs.uuid));
     let found = super::entry::boot_of(esp, parts);
     let (loader, boot, title) = match &found {
         Ok((boot, title)) => (boot.loader_words(), Some(boot.clone()), title.clone()),
-        Err(problem) => (problem.loader, None, String::new()),
+        Err(problem) => (problem.loader, None, problem.title.clone()),
     };
     let folders = esp.efi_folders();
     let named = distribution_in(&title).or_else(|| folders.iter().find_map(|folder| distribution_in(folder)));
@@ -324,13 +368,15 @@ pub fn classify(esp: Option<&EspTree>, parts: &[PartFacts]) -> Found {
         check(Support::Supported, "")
     };
     let boot = boot.map(|boot| boot.with_root(fs));
-    Found { check, boot, esp: esp_number }
+    Found { check, boot, esp: esp_number, esp_serial }
 }
 
-/// Why no one-time entry can be made, as `entry::boot_of` finds.
+/// Why the setup's boot can't be made, as `entry::boot_of` finds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoBoot {
     pub loader: &'static str,
     pub support: Support,
     pub reason: String,
+    /// The title of the entry it would have copied, which may name the distribution.
+    pub title: String,
 }

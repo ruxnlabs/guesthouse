@@ -5,7 +5,7 @@
 # packages it installed marked as no longer needed, the initramfs and the loader's cache made again.
 # Guest mode's files are taken away first, as guest-mode.sh would on the bare machine. Then this
 # script and drive-manifest.sh go too, as the manifest lists them. Run as root, in the guest by the
-# host's one-time boot entry (drive-setup.sh remove) or by hand on the bare machine.
+# setup's boot from the host's disk (drive-setup.sh remove) or by hand on the bare machine.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" = 0 ] || [ -n "${GH_ROOT:-}" ] || {

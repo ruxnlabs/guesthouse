@@ -86,8 +86,8 @@ fn row_with_views(heading: &str, lines: Vec<View>) -> View {
         .into()
 }
 
-/// The setup's dialog: every change, on the EFI partition for one boot and in the system, before
-/// it's made.
+/// The setup's dialog: how its one boot is made (the EFI partition only read) and every change in
+/// the system, before it's made.
 pub fn setup_dialog(ask: &SetupAsk, context: &ViewContext<Main>) -> ContentDialog {
     let title = if ask.remove {
         format!("Take Guesthouse out of {}'s system?", ask.name)
@@ -102,7 +102,7 @@ pub fn setup_dialog(ask: &SetupAsk, context: &ViewContext<Main>) -> ContentDialo
         Some(Err(why)) => parts.push(bad(why).into()),
         Some(Ok(plan)) => {
             parts.push(quiet(&plan.check.line()).into());
-            parts.push(strong("On its EFI partition, for one boot").into());
+            parts.push(strong("Its boot: the EFI partition isn't changed").into());
             parts.extend(plan.boot_changes.iter().map(|line| caption(&format!("• {line}")).into()));
             parts.push(
                 strong(if plan.remove { "In the system, last change first" } else { "In the system" }).into(),

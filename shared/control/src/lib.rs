@@ -63,8 +63,9 @@ pub enum Request {
     },
     /// Readies machine `name`, which starts from a drive and is off, to set up the system on its
     /// partitions at its next start (or with `remove`, to take Guesthouse's changes back out): a
-    /// one-time boot entry on its EFI partition and a small disk with the setup's files. That start
-    /// runs the setup as root and turns the machine off; the service then takes the entry away.
+    /// small disk with a copy of the system's boot files and the setup's, which that start boots
+    /// from; the EFI partition is only read. That start runs the setup as root and turns the machine
+    /// off; the service then reads how it went and takes the disk away.
     /// Answered with `Done`. Administrators only.
     DriveSetup {
         name: String,
