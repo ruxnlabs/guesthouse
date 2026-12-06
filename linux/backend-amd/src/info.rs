@@ -30,6 +30,7 @@ const FW_SMC: u32 = 0x0a;
 const FW_SDMA: u32 = 0x0b;
 const FW_SOS: u32 = 0x0c;
 const FW_MES: u32 = 0x1a;
+const FW_VCN: u32 = 0x0e;
 
 /// GB_ADDR_CONFIG, at the dword offset the kernel accepts for it on GFX9 and later, the same one
 /// libdrm reads. It says how the card interleaves memory across pipes, which a tiled frame's
@@ -157,6 +158,9 @@ pub struct DeviceInfo {
     /// How many video instances amdgpu says the card has, harvested ones included, or 0 if it
     /// wouldn't say. [`crate::video`] offers video only on a card with one.
     pub video_instances: u32,
+    /// The video engine's version as amdgpu discovered it, major and minor, such as (4, 0) for a
+    /// Phoenix's VCN 4.0.2 and (5, 0) for an RDNA4 card's VCN 5.0.0. Zero if it wouldn't say.
+    pub video_version: (u32, u32),
     /// How each engine family wants its command buffers aligned.
     pub ib_alignment: IbAlignments,
     /// The rest of what the card reports, which the guest's adapter block is built from.
@@ -221,6 +225,9 @@ pub struct Firmware {
     pub sos: u32,
     pub memory_controller: u32,
     pub mes: u32,
+    /// The video engine's, which the guest is given only with video: see
+    /// [`crate::protocol::adapter_video`].
+    pub vcn: u32,
 }
 
 /// Which engine rings the card offers. A submission must name a family that has a ring, or the
@@ -365,6 +372,7 @@ fn read_firmware(file: &impl AsRawFd) -> Firmware {
         sos: query_firmware(file, FW_SOS, 0),
         memory_controller: query_firmware(file, FW_GMC, 0),
         mes: query_firmware(file, FW_MES, 0),
+        vcn: query_firmware(file, FW_VCN, 0),
     }
 }
 
@@ -467,6 +475,7 @@ pub fn read_device_info(file: &impl AsRawFd, device_folder: Option<&Path>) -> io
         engines,
         video_ring: video.rings != 0,
         video_instances: query_hw_ip_count(file, HW_IP_VCN_ENC).unwrap_or(0),
+        video_version: video.version,
         ib_alignment: IbAlignments {
             graphics: gfx.ib_alignment,
             compute: compute.ib_alignment,
