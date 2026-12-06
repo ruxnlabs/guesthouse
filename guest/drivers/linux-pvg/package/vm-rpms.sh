@@ -216,6 +216,10 @@ spec() {
 		scriptlet %post "$(script "$s_dir" postinst)" "$post"
 		scriptlet %preun "$(script "$s_dir" prerm)" "$pre_un"
 		scriptlet %postun "$(script "$s_dir" postrm)" "$post_un"
+		# The old package's scriptlets of an upgrade run after the new %post;
+		# from 0.1.12 and older they leave /run/pvg-mesa empty until the next
+		# boot. Look for the card once more at the end of the transaction.
+		[ "$name" = pvg-mesa ] && scriptlet %posttrans "$(script "$s_dir" postinst)" "$post"
 		echo
 		echo '%files'
 		echo '%defattr(-,root,root,-)'
