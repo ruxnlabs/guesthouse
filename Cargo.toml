@@ -55,6 +55,7 @@ default-members = [
     "shared/install-steps",
     "windows/setup",
     "shared/jail",
+    "shared/mcp",
     "linux/messages",
     "guest/linux/presenter",
     "guest/p9",
@@ -107,6 +108,7 @@ guesthouse-snapshot-core = { path = "shared/snapshot" }
 guesthouse-start-checks-core = { path = "shared/start-checks" }
 guesthouse-state-core = { path = "shared/state" }
 guesthouse-jail = { path = "shared/jail" }
+guesthouse-mcp-core = { path = "shared/mcp" }
 guesthouse-card-check = { path = "tools/card-check" }
 guesthouse-control = { path = "shared/control" }
 guesthouse-update-check = { path = "shared/update-check" }
