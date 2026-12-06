@@ -205,6 +205,21 @@ The Mac app fetches it from a project of its own on the file site (`driver::LINU
 
 Both fetch our Mesa at the commit `package/lib.sh` pins, Kosmodrom's at the commit `mac/build-kosm-host.sh` pins (so that the guest's library and the Mac's `libkosm_host.dylib` are one commit's), and wayland-protocols 1.50 at the sum Mesa's own wrap file names, and check all three. `PVG_MESA_TREE` (and `PVG_MESA_COMMIT`) builds from a Mesa tree of your own instead, `PVG_KOSM_TREE` (and `PVG_KOSM_COMMIT`) Kosmodrom's. Nothing in the package is signed and it holds no key.
 
+### Steam, as an option (Fedora)
+
+`package/steam/` makes, apart from the driver's package, what a Fedora 45 guest needs to run Valve's Steam client for x86-64 Linux under FEX: `guesthouse-steam` (the command `guesthouse-steam`, also as `steam`, a menu entry, an AppConfig of FEX's that puts Counter-Strike 2 on FEX's Vulkan thunk to our driver, FEX's settings for every account naming Fedora's x86-64 root file system, and masks for QEMU's x86 entries in binfmt_misc, which would otherwise take x86 programs from FEX) and our build of `fex-emu`. Steam is not in the package: at its first start the command fetches Valve's launcher 1.0.0.87 from repo.steampowered.com, checked by its SHA-256, into `~/.local/share/guesthouse-steam`, and Valve's launcher fetches the client. Steam's own windows are drawn in software by FEX's x86-64 Mesa.
+
+Our `fex-emu` is Fedora's packaging of FEX (its dist-git pull request 24, brought to 2611.1) with one patch, `fex-thunk-fast-fpcr.patch`: eleven Vulkan functions whose code in our driver has no floating-point instruction that FPCR's AFP bits change cross the thunk without FEX's two FPCR writes (`FEX_THUNKFASTFPCR=0` turns it off). **This patch was written with an AI assistant (Claude) and is not part of FEX. FEX takes no AI-written code: do not send it, or anything made from it, to FEX.** Its release, `1.1.guesthouse`, sorts above Fedora's `1` of the same version and below Fedora's next release or version, so Fedora's next FEX replaces ours on `dnf upgrade`.
+
+```sh
+export PVG_VM=/tmp/ghfed PVG_VM_PORT=22651
+sh guest/drivers/linux-pvg/package/vm.sh $PWD start 3600
+PVG_VM_UP=yes sh guest/drivers/linux-pvg/package/steam/make-steam.sh $PWD target/linux-pvg/fedora/steam
+sh guest/drivers/linux-pvg/package/vm.sh $PWD stop
+```
+
+In the guest, after the driver's package: `dnf install ./fex-emu-2611.1-*.rpm ./fex-emu-filesystem-*.rpm ./fex-emu-thunks-*.rpm ./guesthouse-steam-*.rpm`. The Mac app does not offer it yet.
+
 ### Our Mesa
 
 The Vulkan driver is KosmicKrisp with a bridge to this driver, and GL is Zink over it. That's s3k000's branch of Mesa, `pvg-air` in [ruxnlabs/mesa](https://github.com/ruxnlabs/mesa). `vm-mesa.sh` builds it for the package: no LLVM linked, through glvnd under the vendor name `pvg`, every library with the run path `/opt/pvg-mesa/lib`.
