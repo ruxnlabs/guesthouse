@@ -225,11 +225,13 @@ impl<W: Work> Service<W> {
             if let Err(error) = snapshots::repair(&machines.store.disk(&name)) {
                 eprintln!("{name}'s snapshots couldn't be put right: {error}");
             }
-            // A machine from before its disk's size was kept has it read once.
+            // A machine from before its disk's size was kept has it read once. One started from a
+            // drive has no disk of its own (seen: a failed read logged at each start).
             {
                 let mut entries = machines.lock();
                 let entry = entries.get_mut(&name).expect("listed just now");
                 if entry.settings.size_gb.is_none()
+                    && entry.settings.drive.is_none()
                     && let Some(size_gb) = work.disk_size_gb(&machines.store.disk(&name))
                 {
                     entry.settings.size_gb = Some(size_gb);
