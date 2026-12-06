@@ -155,6 +155,10 @@ bool guesthouse_machine_sound(const char *id);
  * Answers {"ok": true} or {"error": "..."}. */
 char *guesthouse_machine_set_start_with_pc(const char *id, bool on);
 
+/* Turns local MCP control of machine `id` (`allow_mcp`, off by default) on or off.
+ * Answers {"ok": true} or {"error": "..."}. */
+char *guesthouse_machine_set_allow_mcp(const char *id, bool on);
+
 /* Sets machine `id`'s shared folder and read-only mode (NULL or empty `folder` clears it).
  * Answers {"ok": true} or {"error": "..."}. */
 char *guesthouse_machine_set_shared_folder(const char *id, const char *folder, bool read_only);

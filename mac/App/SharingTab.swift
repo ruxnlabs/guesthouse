@@ -14,6 +14,7 @@ struct SharingTab: View {
 
     var body: some View {
         VStack(spacing: 16) {
+            McpCard(machine: machine)
             AllowViewingCard(machine: machine)
             // Shown for as long as the share is live, whatever the machine's state is called: a
             // machine that was asked to stop and has not stopped is still up and still shared.

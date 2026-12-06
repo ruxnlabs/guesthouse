@@ -95,6 +95,8 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
     let modes: [String]
     /// Whether the person allowed other devices to view this machine's screen.
     let remoteView: Bool
+    /// Whether `ruxn-mcp` may capture screenshots and send input to this machine.
+    let allowMcp: Bool
     /// Whether the person turned on sharing copied text with this machine (off unless they did).
     let clipboardShared: Bool
     /// Whether the machine's sound plays on the Mac (on unless the person turned it off).
@@ -145,6 +147,7 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
     enum CodingKeys: String, CodingKey {
         case name, kind, cores, disk, frames, qmp, clipboard, state, folder, startable, modes
         case remoteView = "remote_view"
+        case allowMcp = "allow_mcp"
         case clipboardShared = "clipboard_shared"
         case sound
         case startWithPC = "start_with_pc"
@@ -205,6 +208,7 @@ nonisolated struct Machine: Decodable, Identifiable, Hashable {
         ssh = try container.decodeIfPresent(Bool.self, forKey: .ssh)
         tpm = try container.decodeIfPresent(Bool.self, forKey: .tpm) ?? false
         secureBoot = try container.decodeIfPresent(Bool.self, forKey: .secureBoot) ?? false
+        allowMcp = try container.decodeIfPresent(Bool.self, forKey: .allowMcp) ?? false
     }
 }
 

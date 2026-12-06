@@ -73,6 +73,13 @@ nonisolated extension Core {
         return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
     }
 
+    /// Allows or forbids local MCP control (`ruxn-mcp`) for machine `id`.
+    static func setAllowMcp(machine id: String, on: Bool) -> String? {
+        guard let text = guesthouse_machine_set_allow_mcp(id, on) else { return "The core gave no answer." }
+        defer { guesthouse_string_free(text) }
+        return (try? JSONDecoder().decode(Reply.self, from: Data(String(cString: text).utf8)))?.error
+    }
+
     /// Turns sharing copied text with the machine in folder `id` on or off, in its machine.json; nil
     /// when it worked, else the reason. The core passes no text while it is off.
     static func setClipboard(machine id: String, on: Bool) -> String? {

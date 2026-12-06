@@ -50,6 +50,7 @@ struct GeneralSettings: View {
     @AppStorage(SettingsKey.shortcutsOnFocus) private var shortcutsOnFocus = true
     @State private var opensAtLogin = LoginItem.isOn
     @State private var loginProblem: String?
+    @State private var mcpCopied = false
     private let folder = Core.machinesFolder
 
     var body: some View {
@@ -140,6 +141,17 @@ struct GeneralSettings: View {
                         .textSelection(.enabled)
                 }
             }
+            Section("AI / MCP") {
+                LabeledContent("ruxn-mcp server") {
+                    Text(mcpHelperPath)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .truncationMode(.middle)
+                }
+                LabeledContent("MCP client configuration") {
+                    Button(mcpCopied ? "Copied" : "Copy MCP config", action: copyMcpConfig)
+                }
+            }
         }
         .formStyle(.grouped)
     }
@@ -163,6 +175,29 @@ struct GeneralSettings: View {
         if panel.runModal() == .OK, let url = panel.url {
             qemuPath = url.path(percentEncoded: false)
         }
+    }
+
+    private var mcpHelperPath: String {
+        let bundled = Bundle.main.bundleURL.appending(path: "Contents/Helpers/ruxn-mcp").path(percentEncoded: false)
+        if FileManager.default.isExecutableFile(atPath: bundled) { return bundled }
+        return "ruxn-mcp"
+    }
+
+    private func copyMcpConfig() {
+        let payload: [String: Any] = [
+            "mcpServers": [
+                "ruxn": [
+                    "command": mcpHelperPath,
+                    "args": ["--transport", "stdio"],
+                ]
+            ]
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+              let json = String(data: data, encoding: .utf8)
+        else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(json, forType: .string)
+        mcpCopied = true
     }
 }
 

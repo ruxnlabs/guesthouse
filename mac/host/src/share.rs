@@ -288,6 +288,7 @@ mod tests {
             ssh: None,
             tpm: false,
             secure_boot: false,
+            allow_mcp: false,
             launch: None,
         }];
 

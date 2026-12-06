@@ -209,6 +209,24 @@ pub unsafe extern "C" fn guesthouse_machine_set_start_with_pc(id: *const c_char,
     })
 }
 
+/// Turns MCP control of machine `id` on or off (`allow_mcp`, off by default). Answers
+/// `{"ok": true}` or `{"error": "..."}`.
+///
+/// # Safety
+/// `id` is null or points to a nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_machine_set_allow_mcp(id: *const c_char, on: bool) -> *mut c_char {
+    // SAFETY: passed on from the caller.
+    let id = unsafe { text(id) };
+    into_c_string(match (store::default_folder(), id) {
+        (Some(machines), Some(id)) => match store::set_allow_mcp(&machines, id, on) {
+            Ok(()) => json!({ "ok": true }).to_string(),
+            Err(error) => error_json(&error),
+        },
+        _ => error_json("no machines folder, or the machine is not text"),
+    })
+}
+
 /// Sets machine `id`'s shared folder and read-only mode (`folder` null or empty clears it).
 /// Returns `{"ok": true}` or `{"error": "..."}`.
 ///

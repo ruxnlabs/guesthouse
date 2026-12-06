@@ -71,6 +71,22 @@ targets:
           - $(SRCROOT)/build/guesthouse-vm
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-vm
+      - name: Copy guesthouse-frame-snap CLI
+        script: |
+          mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
+          cp "$SRCROOT/build/guesthouse-frame-snap" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-frame-snap"
+          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-frame-snap"
+        inputFiles:
+          - $(SRCROOT)/build/guesthouse-frame-snap
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-frame-snap
+      - name: Copy optional ruxn-mcp helper
+        script: |
+          if [ -f "$SRCROOT/build/ruxn-mcp" ]; then
+            mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
+            cp "$SRCROOT/build/ruxn-mcp" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/ruxn-mcp"
+            chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/ruxn-mcp"
+          fi
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ruxn.guesthouse

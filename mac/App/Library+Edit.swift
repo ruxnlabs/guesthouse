@@ -58,6 +58,15 @@ extension Library {
         run { await self.agent.shareScreen(of: machine, on: allowed, rmhost: rmhost) }
     }
 
+    /// Allows or forbids local `ruxn-mcp` control for `machine`.
+    func setAllowMcp(_ machine: Machine, allowed: Bool) {
+        if let problem = Core.setAllowMcp(machine: machine.agentID, on: allowed) {
+            requestProblem = problem
+            return
+        }
+        reload()
+    }
+
     /// Turns sharing copied text with the machine on or off. A window that is open follows at once.
     func setClipboard(_ machine: Machine, shared: Bool) {
         if let problem = Core.setClipboard(machine: machine.agentID, on: shared) {

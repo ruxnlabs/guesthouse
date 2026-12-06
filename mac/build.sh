@@ -6,6 +6,12 @@
 set -e
 cd "$(dirname "$0")"
 ./build-core.sh
+rm -f build/ruxn-mcp
+if [ -n "${GUESTHOUSE_MCP_DIR:-}" ]; then
+    [ -f "$GUESTHOUSE_MCP_DIR/ruxn-mcp" ] || { echo "GUESTHOUSE_MCP_DIR has no ruxn-mcp binary" >&2; exit 1; }
+    cp "$GUESTHOUSE_MCP_DIR/ruxn-mcp" build/ruxn-mcp
+    chmod +x build/ruxn-mcp
+fi
 # The icon's pictures are kept in the tree; they are drawn again only if they are missing (and by
 # hand, with Icon/make-icon.swift, when the drawing changes).
 if [ ! -f App/Assets.xcassets/AppIcon.appiconset/icon_512x512@2x.png ]; then

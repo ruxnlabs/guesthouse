@@ -63,6 +63,7 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     }
     writeln!(out, "Sound:           {}", on_off(machine.sound))?;
     writeln!(out, "Start with Mac:  {}", on_off(machine.start_with_pc))?;
+    writeln!(out, "Allow MCP:       {}", on_off(machine.allow_mcp))?;
     writeln!(out, "Auto-snapshot:   {}", on_off(machine.auto_snapshot))?;
     writeln!(out, "Throwaway:       {}", on_off(machine.throwaway))?;
     writeln!(out, "vTPM 2.0:        {}", on_off(machine.tpm))?;
@@ -135,6 +136,7 @@ pub fn set(
         }
         "sound" => sound::set_enabled(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "start-with-pc" => startup::set_start_with_pc(machines, id, parse_bool(value, key)?).map_err(fail)?,
+        "allow-mcp" => store::set_allow_mcp(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "auto-snapshot" => auto_snapshot::set_enabled(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "throwaway" => throwaway::set_enabled(machines, id, parse_bool(value, key)?).map_err(fail)?,
         "share" => {

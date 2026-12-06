@@ -8,8 +8,9 @@ use crate::network::Protocol;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Help,
-    List,
+    List { json: bool },
     Status(String),
+    McpScreen(String),
     Start { machine: String, wait: bool },
     Stop(String),
     Off(String),
@@ -120,7 +121,16 @@ pub fn parse(args: &[String]) -> Result<Command, Problem> {
     let rest = &args[1..];
     match cmd {
         "-h" | "--help" | "help" => Ok(Command::Help),
-        "list" | "ls" => exact_no_extra(rest, Command::List),
+        "list" | "ls" => {
+            if rest.is_empty() {
+                Ok(Command::List { json: false })
+            } else if rest.len() == 1 && rest[0] == "--json" {
+                Ok(Command::List { json: true })
+            } else {
+                Err(usage_err("list accepts only optional `--json`."))
+            }
+        }
+        "mcp-screen" => one_arg(rest, "machine", Command::McpScreen),
         "status" => one_arg(rest, "machine", Command::Status),
         "show" => one_arg(rest, "machine", Command::Show),
         "command" => one_arg(rest, "machine", Command::ShowCommand),
@@ -522,7 +532,9 @@ mod tests {
     #[test]
     fn parses_lifecycle_and_snapshot_commands() {
         assert_eq!(parse(&[]).unwrap(), Command::Help);
-        assert_eq!(parse(&s(&["list"])).unwrap(), Command::List);
+        assert_eq!(parse(&s(&["list"])).unwrap(), Command::List { json: false });
+        assert_eq!(parse(&s(&["list", "--json"])).unwrap(), Command::List { json: true });
+        assert_eq!(parse(&s(&["mcp-screen", "win11"])).unwrap(), Command::McpScreen("win11".into()));
         assert_eq!(
             parse(&s(&["start", "win11", "--no-wait"])).unwrap(),
             Command::Start { machine: "win11".into(), wait: false }

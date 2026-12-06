@@ -49,6 +49,8 @@ guesthouse-guest-names-core.workspace = true
 guesthouse-snapshot-core.workspace = true
 # Whether a newer Guesthouse is out, for every host.
 guesthouse-update-check.workspace = true
+# Shared MCP wire/encoding/input contract for `guesthouse-vm mcp-screen`.
+guesthouse-mcp-core.workspace = true
 
 # The report tool for when the app will not open, named and used as the Linux host's is.
 [[bin]]

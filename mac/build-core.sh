@@ -37,6 +37,11 @@ cp "../target/$target/release/guesthouse-share" build/guesthouse-share
 chmod +x build/guesthouse-share
 cp "../target/$target/release/guesthouse-vm" build/guesthouse-vm
 chmod +x build/guesthouse-vm
+clang -O2 -Wall -Wextra -Irmframes \
+    rmframes/rmf_snap.c rmframes/rmframes_sub.c rmframes/rmframes_peer.c \
+    -framework CoreFoundation -framework IOSurface -framework Security \
+    -o build/guesthouse-frame-snap
+chmod +x build/guesthouse-frame-snap
 xcodebuild -create-xcframework \
     -library "../target/$target/release/libguesthouse_core.a" -headers "$headers" \
     -output "$out"

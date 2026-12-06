@@ -2,6 +2,7 @@
 //! `guesthouse-vm`: headless CLI for managing Guesthouse machines on macOS.
 
 pub mod args;
+mod mcp_screen;
 mod ops;
 mod settings;
 
@@ -18,7 +19,7 @@ const DEFAULT_LOG_LINES: usize = 40;
 
 pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
 
-  list                       list machines and current run states
+  list [--json]              list machines and current run states
   status MACHINE             detailed state of one machine
   start MACHINE [--no-wait]  start a machine via the agent or detached
   stop MACHINE               ask guest to shut down and wait
@@ -39,9 +40,11 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   delete-snapshot MACHINE SNAP --yes
 
   show MACHINE               show saved settings
+  allow-mcp                  (via set MACHINE allow-mcp on|off)
+  mcp-screen MACHINE         local stdio screenshot & input handler for ruxn-mcp
   set MACHINE KEY VALUE      cores, ram, network, bridge, mac, sound, start-with-pc,
                              auto-snapshot, throwaway, share, share-read-only, tpm,
-                             secure-boot, remote-desktop, ssh
+                             secure-boot, remote-desktop, ssh, allow-mcp
   forward MACHINE add|remove tcp|udp HOST GUEST
   disk MACHINE list|add GIB [--folder PATH]|attach PATH|grow GIB|remove N [--delete]
 
@@ -81,7 +84,8 @@ impl From<io::Error> for Problem {
 pub fn run(machines: &Path, argv: &[String], out: &mut dyn Write) -> Result<(), Problem> {
     match parse(argv)? {
         Command::Help => writeln!(out, "{USAGE}")?,
-        Command::List => list_machines(machines, out)?,
+        Command::List { json } => list_machines(machines, json, out)?,
+        Command::McpScreen(name) => mcp_screen::run(machines, &find_machine(machines, &name)?)?,
         Command::Status(name) => show_status(machines, &find_machine(machines, &name)?, out)?,
         Command::Start { machine, wait } => {
             ops::start(machines, &find_machine(machines, &machine)?, wait, out)?
@@ -155,8 +159,28 @@ pub(crate) fn find_machine(machines: &Path, name_or_id: &str) -> Result<Machine,
     }
 }
 
-fn list_machines(machines: &Path, out: &mut dyn Write) -> Result<(), Problem> {
+fn list_machines(machines: &Path, json: bool, out: &mut dyn Write) -> Result<(), Problem> {
     let listing = store::list(machines).map_err(|e| Problem::Failed(e.to_string()))?;
+    if json {
+        let items: Vec<serde_json::Value> = listing
+            .machines
+            .iter()
+            .map(|m| {
+                let state = ops::status_state_label(machines, m);
+                let remote = m.remote_view.then(|| serde_json::json!({ "port": m.remote_port }));
+                serde_json::json!({
+                    "id": m.id,
+                    "name": m.name,
+                    "os": m.kind,
+                    "running": state.state.eq_ignore_ascii_case("running"),
+                    "allow_mcp": m.allow_mcp,
+                    "remote_view": remote,
+                })
+            })
+            .collect();
+        writeln!(out, "{}", serde_json::to_string(&items).map_err(|e| Problem::Failed(e.to_string()))?)?;
+        return Ok(());
+    }
     if listing.machines.is_empty() {
         writeln!(out, "No machines yet.")?;
         return Ok(());

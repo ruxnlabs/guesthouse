@@ -148,6 +148,9 @@ struct Settings {
     /// Secure Boot firmware enabled for this machine.
     #[serde(default)]
     secure_boot: bool,
+    /// Allows `ruxn-mcp` to list and control this machine (`guesthouse-vm mcp-screen`).
+    #[serde(default)]
+    allow_mcp: bool,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -216,6 +219,8 @@ pub struct Machine {
     pub tpm: bool,
     /// Secure Boot firmware enabled for this machine.
     pub secure_boot: bool,
+    /// Whether `ruxn-mcp` is allowed to list and control this machine.
+    pub allow_mcp: bool,
     #[serde(skip)]
     pub launch: Option<Launch>,
 }
@@ -336,6 +341,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         ssh: remote_access.ssh,
         tpm: settings.tpm,
         secure_boot: settings.secure_boot,
+        allow_mcp: settings.allow_mcp,
         launch,
     })
 }
@@ -354,6 +360,14 @@ pub(crate) fn update_settings_json(
     edit(&mut settings)?;
     guesthouse_basics::json_file::write_json(&file, &settings)
         .map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
+}
+
+/// Allows or forbids `ruxn-mcp` from listing and controlling machine `id`.
+pub fn set_allow_mcp(machines: &Path, id: &str, on: bool) -> Result<(), String> {
+    update_settings_json(machines, id, |settings| {
+        settings["allow_mcp"] = on.into();
+        Ok(())
+    })
 }
 
 /// Updates machine `id`'s shared folder and read-only flag in `machine.json`. On Windows machines,
