@@ -6,6 +6,8 @@ pub mod areas;
 mod client_frame;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod components;
+#[cfg(target_os = "linux")]
+mod desktop;
 #[cfg(any(windows, target_os = "linux"))]
 mod fields;
 #[cfg(any(windows, target_os = "linux"))]
@@ -43,6 +45,8 @@ pub mod theme;
 pub mod titlebar;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod view;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod window_buttons;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod window_placement;
 
@@ -99,7 +103,12 @@ pub fn run_window(launch: WindowLaunch) {
     Application::new().run(move |cx| {
         let (display_id, bounds) =
             window_placement::centered_window_bounds(Size::new(px(1160.0), px(740.0)), cx);
-        let backdrop = initial.backdrop.window_background();
+        // Frosted Glass and Subtle need the compositor's blur; without it the window is Solid.
+        #[cfg(target_os = "linux")]
+        let blur = desktop::blur_offered();
+        #[cfg(windows)]
+        let blur = true;
+        let backdrop = if blur { initial.backdrop } else { theme::BackdropMode::Solid }.window_background();
         let initial_clone = initial.clone();
 
         let window = cx
@@ -131,7 +140,13 @@ pub fn run_window(launch: WindowLaunch) {
                     {
                         cb(hwnd);
                     }
-                    let view = cx.new(|cx| GuesthouseView::new(initial_clone, on_action.clone(), cx));
+                    let view = cx.new(|cx| {
+                        let mut view = GuesthouseView::new(initial_clone, on_action.clone(), cx);
+                        view.blur = blur;
+                        view
+                    });
+                    #[cfg(target_os = "linux")]
+                    follow_button_layout(&view, cx);
                     let focus = view.read(cx).focus_handle(cx);
                     window.focus(&focus);
                     // The desktop's light or dark comes from the settings portal after the first
@@ -191,4 +206,37 @@ fn extract_win32_hwnd(window: &gpui::Window) -> Option<isize> {
         RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
         _ => None,
     }
+}
+
+/// The titlebar's buttons follow the desktop's layout, from the Settings portal, and its changes.
+/// With no portal, or none within a second, they are minimize, maximize and close on the right.
+#[cfg(target_os = "linux")]
+fn follow_button_layout(view: &gpui::Entity<GuesthouseView>, cx: &mut gpui::App) {
+    use window_buttons::ButtonLayout;
+    view.update(cx, |_, cx| {
+        cx.spawn(async move |this, cx| {
+            desktop::watch_button_layout(|layout| {
+                let _ = this.update(cx, |view, cx| {
+                    view.buttons = Some(ButtonLayout::parse(&layout));
+                    cx.notify();
+                });
+            })
+            .await;
+            let _ = this.update(cx, |view, cx| {
+                view.buttons.get_or_insert_with(ButtonLayout::default);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.buttons.is_none() {
+                    view.buttons = Some(ButtonLayout::default());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    });
 }

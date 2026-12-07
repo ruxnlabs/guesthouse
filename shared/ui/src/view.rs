@@ -16,7 +16,8 @@ use crate::tabs::{render_hardware, render_network, render_sharing, render_storag
 use crate::text_field::FieldLayout;
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::{BackdropMode, Palette};
-use crate::titlebar::render_titlebar;
+use crate::titlebar::{Chrome, render_titlebar};
+use crate::window_buttons::ButtonLayout;
 use gpui::{
     ClipboardItem, Context, Div, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
@@ -37,6 +38,11 @@ pub struct GuesthouseView {
     pub(crate) field_layout: Option<FieldLayout>,
     pub(crate) dragging: bool,
     last_backdrop: BackdropMode,
+    /// The compositor blurs what is behind the window. Without it, Frosted Glass and Subtle draw
+    /// as Solid: a see-through window with nothing blurred reads as a mistake.
+    pub(crate) blur: bool,
+    /// The titlebar's buttons by the desktop's layout; `None` until it is known (Linux).
+    pub(crate) buttons: Option<ButtonLayout>,
 }
 
 impl GuesthouseView {
@@ -57,6 +63,8 @@ impl GuesthouseView {
             field_layout: None,
             dragging: false,
             last_backdrop,
+            blur: true,
+            buttons: if cfg!(windows) { Some(ButtonLayout::default()) } else { None },
         }
     }
 
@@ -68,7 +76,7 @@ impl GuesthouseView {
         }
         if next.backdrop != self.last_backdrop {
             self.last_backdrop = next.backdrop;
-            window.set_background_appearance(next.backdrop.window_background());
+            window.set_background_appearance(self.shown(next.backdrop).window_background());
         }
 
         // What was typed stays until the field loses the caret; until then the host's value shows.
@@ -109,6 +117,11 @@ impl GuesthouseView {
         }
 
         self.model = next;
+    }
+
+    /// The backdrop as drawn: the chosen one where the compositor blurs, else Solid.
+    pub(crate) fn shown(&self, backdrop: BackdropMode) -> BackdropMode {
+        if self.blur { backdrop } else { BackdropMode::Solid }
     }
 
     /// Gives `field` the caret, at the end of its value in `model`. Nothing if it has it already.
@@ -170,7 +183,7 @@ impl GuesthouseView {
             UiAction::SetBackdrop(b) => {
                 self.model.backdrop = *b;
                 self.last_backdrop = *b;
-                window.set_background_appearance(b.window_background());
+                window.set_background_appearance(self.shown(*b).window_background());
                 cx.notify();
             }
             UiAction::OpenPalette => {
@@ -266,7 +279,7 @@ impl Render for GuesthouseView {
         let p = Palette::build(
             self.model.theme,
             self.model.accent,
-            self.model.backdrop,
+            self.shown(self.model.backdrop),
             &self.model.custom_theme,
             os_appearance,
         );
@@ -308,7 +321,12 @@ impl Render for GuesthouseView {
             emit: &emit_factory,
         };
 
-        let titlebar = render_titlebar(&self.model, &p, &|_, _, _| {}, emit_factory);
+        let no_buttons = ButtonLayout { left: Vec::new(), right: Vec::new() };
+        let chrome = Chrome {
+            buttons: self.buttons.as_ref().unwrap_or(&no_buttons),
+            maximized: window.is_maximized(),
+        };
+        let titlebar = render_titlebar(&self.model, &p, &chrome, emit_factory);
 
         let mut content = div()
             .id("main-scroll")

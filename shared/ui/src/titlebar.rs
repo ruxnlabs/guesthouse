@@ -3,6 +3,7 @@
 use crate::components::{BtnKind, DivWhenExt, clickable_btn};
 use crate::model::{AppModel, UiAction};
 use crate::theme::Palette;
+use crate::window_buttons::{ButtonLayout, WindowButton, window_buttons};
 use gpui::{
     CursorStyle, Div, FontWeight, InteractiveElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, WindowControlArea, div, px,
@@ -10,6 +11,49 @@ use gpui::{
 
 const SIDEBAR_WIDTH: f32 = 244.0;
 const TITLEBAR_HEIGHT: f32 = 44.0;
+
+/// Windows keeps its caption strip (`win_caption_btn`). Making this `true` gives it the app's own
+/// buttons (`window_buttons.rs`) instead, still Windows' hit-test regions, so Snap Layouts work.
+#[cfg(windows)]
+const APP_BUTTONS_ON_WINDOWS: bool = false;
+
+/// What the titlebar's buttons are: which, on which side, and whether maximize shows restore.
+pub struct Chrome<'a> {
+    pub buttons: &'a ButtonLayout,
+    pub maximized: bool,
+}
+
+/// The window's buttons for one side, pressed the way this OS's window takes it.
+fn side_buttons(
+    side: &[WindowButton],
+    chrome: &Chrome,
+    p: &Palette,
+    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
+) -> Option<Div> {
+    if side.is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    let hook = |button: WindowButton, el: StatefulDiv| {
+        let _ = emit_clone;
+        el.window_control_area(match button {
+            WindowButton::Minimize => WindowControlArea::Min,
+            WindowButton::Maximize => WindowControlArea::Max,
+            WindowButton::Close => WindowControlArea::Close,
+        })
+    };
+    #[cfg(target_os = "linux")]
+    let hook = |button: WindowButton, el: gpui::Stateful<Div>| {
+        let emit = emit_clone();
+        let action = match button {
+            WindowButton::Minimize => UiAction::MinimizeWindow,
+            WindowButton::Maximize => UiAction::MaximizeOrRestoreWindow,
+            WindowButton::Close => UiAction::CloseWindow,
+        };
+        el.on_click(move |_, w, cx| emit(action.clone(), w, cx))
+    };
+    Some(window_buttons(side, chrome.maximized, p, &hook))
+}
 
 #[cfg(windows)]
 fn win_caption_btn(
@@ -44,7 +88,7 @@ type StatefulDiv = gpui::Stateful<Div>;
 pub fn render_titlebar(
     model: &AppModel,
     p: &Palette,
-    _emit: &impl Fn(UiAction, &mut gpui::Window, &mut gpui::App),
+    chrome: &Chrome,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
 ) -> Div {
     let current = model.current_machine();
@@ -52,8 +96,17 @@ pub fn render_titlebar(
     let e_search = emit_clone();
     let e_more = emit_clone();
 
+    #[cfg(windows)]
+    let left_buttons =
+        APP_BUTTONS_ON_WINDOWS.then(|| side_buttons(&chrome.buttons.left, chrome, p, emit_clone)).flatten();
+    #[cfg(target_os = "linux")]
+    let left_buttons = side_buttons(&chrome.buttons.left, chrome, p, emit_clone);
+    // Buttons on the left share the sidebar's width with the name: the version gives way first.
+    let crowded = model.sidebar_open && chrome.buttons.left.len() >= 2 && left_buttons.is_some();
+
     let mut brand_drag = div()
         .flex_1()
+        .min_w_0()
         .h_full()
         .flex()
         .items_center()
@@ -61,13 +114,15 @@ pub fn render_titlebar(
         .window_control_area(WindowControlArea::Drag)
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text)
                 .child("Guesthouse"),
         );
 
-    if !model.title_version.is_empty() {
+    if !model.title_version.is_empty() && !crowded {
         brand_drag = brand_drag.child(
             div()
                 .px(px(6.0))
@@ -94,6 +149,7 @@ pub fn render_titlebar(
         .items_center()
         .gap(px(8.0))
         .when(model.sidebar_open, |d| d.w(px(SIDEBAR_WIDTH)).flex_shrink_0().border_r_1())
+        .children(left_buttons)
         .child(
             div()
                 .id("toggle-sidebar")
@@ -112,14 +168,17 @@ pub fn render_titlebar(
         )
         .child(brand_drag);
 
+    // The tabs give way when the window is narrow: they scroll, and the buttons stay on screen.
     let mut tabs_strip = div()
+        .id("tabs-strip")
+        .min_w_0()
+        .overflow_x_scroll()
         .h(px(30.0))
         .p(px(3.0))
         .rounded(px(8.0))
         .bg(p.surface0)
         .border_1()
         .border_color(p.border)
-        .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(2.0));
@@ -131,6 +190,7 @@ pub fn render_titlebar(
         tabs_strip = tabs_strip.child(
             div()
                 .id(SharedString::from(format!("tab-{}", tab.label())))
+                .flex_shrink_0()
                 .h(px(22.0))
                 .px(px(10.0))
                 .rounded(px(6.0))
@@ -230,16 +290,24 @@ pub fn render_titlebar(
     }
 
     #[cfg(windows)]
-    let caption_group = div()
-        .flex()
-        .items_center()
-        .ml(px(6.0))
-        .child(win_caption_btn("win-min", "—", WindowControlArea::Min, false, p))
-        .child(win_caption_btn("win-max", "□", WindowControlArea::Max, false, p))
-        .child(win_caption_btn("win-close", "×", WindowControlArea::Close, true, p));
-
+    let caption_group = if APP_BUTTONS_ON_WINDOWS {
+        side_buttons(&chrome.buttons.right, chrome, p, emit_clone).map(|d| d.ml(px(10.0)).mr(px(6.0)))
+    } else {
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .ml(px(6.0))
+                .child(win_caption_btn("win-min", "—", WindowControlArea::Min, false, p))
+                .child(win_caption_btn("win-max", "□", WindowControlArea::Max, false, p))
+                .child(win_caption_btn("win-close", "×", WindowControlArea::Close, true, p)),
+        )
+    };
     #[cfg(target_os = "linux")]
-    let caption_group = crate::client_frame::caption_buttons(p, emit_clone);
+    let caption_group =
+        side_buttons(&chrome.buttons.right, chrome, p, emit_clone).map(|d| d.ml(px(10.0)).mr(px(6.0)));
+    // With no buttons on the right, the actions keep the same distance from the window's edge.
+    let right_edge = if caption_group.is_none() { px(12.0) } else { px(0.0) };
 
     let mid_drag = div().flex_1().min_w(px(24.0)).h_full().window_control_area(WindowControlArea::Drag);
     #[cfg(target_os = "linux")]
@@ -257,7 +325,15 @@ pub fn render_titlebar(
         .items_center()
         .child(tabs_strip)
         .child(mid_drag)
-        .child(div().flex_shrink_0().flex().items_center().child(right_actions).child(caption_group));
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .pr(right_edge)
+                .child(right_actions)
+                .children(caption_group),
+        );
 
     div().w_full().h(px(TITLEBAR_HEIGHT)).flex().items_center().child(left_pane).child(main_pane)
 }

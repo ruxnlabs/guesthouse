@@ -1,22 +1,16 @@
 //! Linux window frame drawn by the app: a shadow and resize edges around the window, the titlebar's
-//! move and maximize, and its caption buttons. Wayland compositors such as GNOME's draw no frame for
-//! a window, and GPUI's `WindowControlArea` is a Windows hit test that does nothing here, so the
+//! move and maximize (its buttons are `window_buttons.rs`). Wayland compositors such as GNOME's draw
+//! no frame for a window, and GPUI's `WindowControlArea` is a Windows hit test that does nothing here, so the
 //! window does it all itself, as GPUI's `window_shadow` example does.
 
-use crate::model::UiAction;
 use crate::theme::Palette;
 use gpui::{
     Bounds, CursorStyle, Decorations, Div, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, Point, ResizeEdge, Size, StatefulInteractiveElement, Styled, Window,
-    canvas, div, point, px,
+    MouseButton, ParentElement, Pixels, Point, ResizeEdge, Size, Styled, Window, canvas, div, point, px,
 };
 
 /// Width of the shadow around a floating window, which is also where a drag resizes it.
 const INSET: f32 = 10.0;
-const TITLEBAR_HEIGHT: f32 = 44.0;
-
-/// How the view's actions reach it from an element's handler.
-type WindowEmit = Box<dyn Fn(UiAction, &mut Window, &mut gpui::App)>;
 
 /// Makes a titlebar area move the window on a drag, maximize it on a double click, and open the
 /// compositor's window menu on a right click.
@@ -29,43 +23,6 @@ pub fn drag_to_move(area: Div) -> Div {
         }
     })
     .on_mouse_down(MouseButton::Right, |event, window, _| window.show_window_menu(event.position))
-}
-
-/// Minimize, maximize and close, each sending the action the window's own buttons send.
-pub fn caption_buttons(p: &Palette, emit_clone: impl Fn() -> WindowEmit + Copy) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .ml(px(6.0))
-        .child(caption_button("win-min", "—", UiAction::MinimizeWindow, false, p, emit_clone()))
-        .child(caption_button("win-max", "□", UiAction::MaximizeOrRestoreWindow, false, p, emit_clone()))
-        .child(caption_button("win-close", "×", UiAction::CloseWindow, true, p, emit_clone()))
-}
-
-fn caption_button(
-    id: &'static str,
-    label: &'static str,
-    action: UiAction,
-    is_close: bool,
-    p: &Palette,
-    emit: WindowEmit,
-) -> impl IntoElement {
-    let hover_bg = if is_close { p.red } else { p.hover_bg };
-    let hover_fg = if is_close { p.on_accent } else { p.text };
-
-    div()
-        .id(id)
-        .w(px(36.0))
-        .h(px(TITLEBAR_HEIGHT - 1.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor(CursorStyle::PointingHand)
-        .text_size(px(12.0))
-        .text_color(p.subtext)
-        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-        .on_click(move |_, w, cx| emit(action.clone(), w, cx))
-        .child(label)
 }
 
 /// Puts the window's content inside the frame. With server decorations (an X11 session without a
