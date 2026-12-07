@@ -1,13 +1,15 @@
 # Releases the Windows host, on Windows, from a clean checkout of main whose windows\version.txt
 # has been raised to the new version:
-#   powershell -ExecutionPolicy Bypass -File scripts\windows-release.ps1 [-DryRun] [-DisplayDriver FOLDER]
+#   powershell -ExecutionPolicy Bypass -File scripts\windows-release.ps1 [-DryRun] [-DisplayDriver FOLDER] [-DesktopFiles FOLDER] [-McpFrom FOLDER]
 # 1. checks the tree is clean, and that neither the tag windows-vVERSION nor the installer of this
 #    version is published yet, as a published file never changes;
 # 2. builds the app, then the installer with scripts\windows-setup.ps1, into
 #    target\windows-release\VERSION\, and checks the installer against its .sha256. A release always
 #    carries the display driver a Windows guest's screen comes from: -DisplayDriver FOLDER names a
 #    build of it (GuesthouseDisplay.dll and .inf), and without that it is built here, which needs a
-#    Visual Studio with the WDK, as the runner has;
+#    Visual Studio with the WDK, as the runner has. -DesktopFiles FOLDER forwards prebuilt Linux
+#    desktop files to scripts\windows-setup.ps1. -McpFrom FOLDER bundles ruxn-mcp.exe from that
+#    folder; when omitted, shared\mcp\mcp.json's pinned Windows binary is fetched and checked;
 # 3. writes guesthouse-windows-latest.json beside them, which the app reads to offer the update, and
 #    signs it with the release key from GUESTHOUSE_RELEASE_KEY (the key's private half, in hex),
 #    which the app checks against the public halves built into it before it offers anything;
@@ -26,7 +28,7 @@
 # release-windows.yml: the tag being on GitHub is what it expects, so only that check is left out. It
 # still wants the key; with -DryRun as well it builds without it, and the latest file is signed after.
 # It needs git, cargo, gh and cf on PATH, each signed in.
-param([switch]$DryRun, [switch]$BuildOnly, [string]$DisplayDriver = '')
+param([switch]$DryRun, [switch]$BuildOnly, [string]$DisplayDriver = '', [string]$DesktopFiles = '', [string]$McpFrom = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 Set-Location $root
@@ -51,6 +53,36 @@ $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
 function Test-Published([string]$Name) {
     & $curl --head --fail --silent --proto =https --output NUL "$base/$Name"
     return $LASTEXITCODE -eq 0
+}
+
+# Resolves the folder holding ruxn-mcp.exe: -McpFrom if given, otherwise shared\mcp\mcp.json when pinned.
+function Resolve-McpFolder([string]$Explicit) {
+    if ($Explicit) {
+        $exe = Join-Path $Explicit 'ruxn-mcp.exe'
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "$Explicit has no ruxn-mcp.exe" }
+        return $Explicit
+    }
+    $pinPath = Join-Path $root 'shared\mcp\mcp.json'
+    if (-not (Test-Path -LiteralPath $pinPath -PathType Leaf)) { return '' }
+    $pin = Get-Content -Raw -LiteralPath $pinPath | ConvertFrom-Json
+    $entry = $pin.targets.windows_x86_64.mcp
+    if (-not $entry -or $entry.sha256 -notmatch '^[0-9a-fA-F]{64}$') { return '' }
+    $want = $entry.sha256.ToLowerInvariant()
+    $cache = Join-Path $root "target\mcp-cache\$($pin.version)"
+    New-Item -ItemType Directory -Force $cache | Out-Null
+    $exe = Join-Path $cache 'ruxn-mcp.exe'
+    if ((Test-Path -LiteralPath $exe -PathType Leaf) -and ((Get-Sha256 $exe) -eq $want)) {
+        return $cache
+    }
+    $url = "$($pin.base)$($entry.file)"
+    Invoke-Native "downloading $($entry.file)" {
+        & $curl --fail --silent --location --proto =https --output $exe $url
+    }
+    if ((Get-Sha256 $exe) -ne $want) {
+        Remove-Item -ErrorAction SilentlyContinue -LiteralPath $exe
+        throw "$url isn't the ruxn-mcp binary shared\mcp\mcp.json pins ($want)."
+    }
+    return $cache
 }
 
 # The release key, taken out of the environment so that only the signing below sees it, not the builds.
@@ -82,13 +114,16 @@ Invoke-Native 'the app build' { cargo build --release --locked -p guesthouse-app
 # can't bind ("the value of argument "name" is not valid").
 $setupScript = Join-Path $PSScriptRoot 'windows-setup.ps1'
 $driverFolder = $DisplayDriver
-Invoke-Native 'the installer build' {
-    if ($driverFolder) {
-        powershell -NoProfile -ExecutionPolicy Bypass -File $setupScript -Version $version -Out $out -DisplayDriver $driverFolder
-    } else {
-        powershell -NoProfile -ExecutionPolicy Bypass -File $setupScript -Version $version -Out $out -BuildDisplayDriver
-    }
+$mcpFolder = Resolve-McpFolder $McpFrom
+$setupArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $setupScript, '-Version', $version, '-Out', $out)
+if ($driverFolder) {
+    $setupArgs += @('-DisplayDriver', $driverFolder)
+} else {
+    $setupArgs += '-BuildDisplayDriver'
 }
+if ($DesktopFiles) { $setupArgs += @('-DesktopFiles', $DesktopFiles) }
+if ($mcpFolder) { $setupArgs += @('-McpFrom', $mcpFolder) }
+Invoke-Native 'the installer build' { & powershell @setupArgs }
 $setup = Join-Path $out $installer
 $sums = "$setup.sha256"
 $sha = Get-Sha256 $setup

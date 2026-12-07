@@ -4,8 +4,8 @@
   "targets": {
     "windows_x86_64": {
       "mcp": {
-        "file": "ruxn-mcp-0.1.0-windows-x86_64.exe",
-        "sha256": "pending-release"
+        "file": "ruxn-mcp-0.1.0-windows_x86_64.exe",
+        "sha256": "5c51b69d6eababe6bd7ecff4231cd94d0649ef9df2a8fc2fe91444709ac1cfde"
       },
       "remoteman_ctl": {
         "file": "remoteman-ctl-0.1.0-windows-x86_64.exe",

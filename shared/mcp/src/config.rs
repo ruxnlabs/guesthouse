@@ -59,6 +59,14 @@ pub fn find_bundled_mcp(beside: Option<&Path>) -> Option<PathBuf> {
                 return Some(helpers);
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(parent) = dir.parent().map(|root| root.join(bin))
+                && parent.is_file()
+            {
+                return Some(parent);
+            }
+        }
     }
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {

@@ -414,14 +414,14 @@ try {
         if ($shareExe) { Copy-Item $shareExe (Join-Path $Payload 'guest') }
         if ($DesktopFiles) {
             $presenter = $null
-            foreach ($release in Get-ChildItem -Directory $DesktopFiles | Where-Object Name -ne 'source') {
+            foreach ($distro in Get-ChildItem -Directory $DesktopFiles | Where-Object Name -ne 'source') {
                 foreach ($file in 'ghkms-mesa.tar.gz', 'guesthouse-presenter') {
-                    if (-not (Test-Path (Join-Path $release.FullName $file))) { throw "$($release.FullName) has no $file" }
+                    if (-not (Test-Path (Join-Path $distro.FullName $file))) { throw "$($distro.FullName) has no $file" }
                 }
-                $to = Join-Path $Payload "guest\linux-desktop\$($release.Name)"
+                $to = Join-Path $Payload "guest\linux-desktop\$($distro.Name)"
                 New-Item -ItemType Directory -Force $to | Out-Null
-                Copy-Item (Join-Path $release.FullName '*') $to
-                $presenter = Join-Path $release.FullName 'guesthouse-presenter'
+                Copy-Item (Join-Path $distro.FullName '*') $to
+                $presenter = Join-Path $distro.FullName 'guesthouse-presenter'
             }
             if ($presenter) {
                 $source = Join-Path $Payload 'guest\linux-desktop\source'
