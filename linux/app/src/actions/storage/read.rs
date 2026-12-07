@@ -1,0 +1,142 @@
+//! What the Storage area reads off the disk and the PC, on a job's thread: the disk's size, the extra
+//! disks' sizes, the snapshots, whether the disk can hold one, this PC's drives with what keeps a
+//! machine's from being used, and whether a throwaway's clean state is behind. The GTK modules read
+//! the same when their page is built and again when a task starts or ends; here, the shown machine's
+//! is read when it is on Overview or Storage and something it depends on changed (`keep_up`).
+
+use super::StorageMsg;
+use crate::app::{App, Entry, Message};
+use guesthouse_app_core::auto_snapshot::disk_can_hold;
+use guesthouse_app_core::context::Context;
+use guesthouse_app_core::disk_image::disk_size_gib;
+use guesthouse_app_core::guest_driver_store::clean_state_behind;
+use guesthouse_app_core::host_drives::{HostDrive, OtherMachines, can_open, drive_note, host_drives};
+use guesthouse_app_core::machine::{Kind, Machine};
+use guesthouse_app_core::run_files::local_time;
+use guesthouse_app_core::snapshots::{Snapshot, list_snapshots};
+use guesthouse_app_core::tasks::{State, Status};
+use guesthouse_ui::TabId;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, SystemTime};
+
+/// What a read depends on: when any of it changes, the machine is read again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Key {
+    pub busy: bool,
+    pub off: bool,
+    pub disk: String,
+    pub extra: Vec<String>,
+    pub drives: Vec<String>,
+    pub throwaway: bool,
+}
+
+impl Key {
+    pub fn of(entry: &Entry) -> Self {
+        let machine = &entry.machine;
+        Self {
+            busy: entry.status.busy,
+            off: is_off(&entry.status),
+            disk: size_file(machine).to_owned(),
+            extra: machine.extra_disks.iter().map(|disk| disk.path.clone()).collect(),
+            drives: machine.drives.iter().map(|drive| drive.id.clone()).collect(),
+            throwaway: machine.throwaway,
+        }
+    }
+}
+
+/// One machine's storage as last read.
+#[derive(Debug, Clone, Default)]
+pub struct Read {
+    pub key: Key,
+    /// The disk's size in GiB, or why it couldn't be read. None for a machine on a drive.
+    pub disk: Option<Result<f64, String>>,
+    /// Each extra disk's size, by its path; none where it is missing.
+    pub extra: BTreeMap<String, Option<f64>>,
+    /// Oldest first, each with when it was taken in words.
+    pub snapshots: Vec<(Snapshot, String)>,
+    pub can_hold: bool,
+    /// This PC's drives.
+    pub listed: Vec<HostDrive>,
+    /// Why a drive of this machine can't be used now, by its id.
+    pub notes: BTreeMap<String, String>,
+    /// The drives of this machine this user can't open.
+    pub closed: BTreeSet<String>,
+    pub clean_behind: bool,
+}
+
+/// Whether the VM is off, with nothing going on: the GTK settings' `is_off`.
+pub fn is_off(status: &Status) -> bool {
+    status.state == State::Off && !status.busy
+}
+
+/// The file whose size the Disk row shows: an Android machine's is its data disk, where its apps go.
+fn size_file(machine: &Machine) -> &str {
+    if machine.android() { &machine.android_data } else { &machine.disk }
+}
+
+/// Reads the shown machine's storage if it is on a tab that shows it and what was read is out of
+/// date. Called after each look at the machines and after the area's own answers.
+pub fn keep_up(app: &mut App) {
+    if !matches!(app.tab, TabId::Overview | TabId::Storage) {
+        return;
+    }
+    let Some(entry) = app.current() else { return };
+    let (id, key) = (entry.machine.id.clone(), Key::of(entry));
+    let (machine, status) = (entry.machine.clone(), entry.status.clone());
+    let state = &mut app.areas.storage;
+    let fresh = state.reads.get(&id).is_some_and(|read| read.key == key) && !state.stale.contains(&id);
+    if fresh || state.reading.contains(&id) {
+        return;
+    }
+    state.stale.remove(&id);
+    state.reading.insert(id.clone());
+    app.jobs.spawn(format!("read storage {id}"), move |context| {
+        Message::Storage(StorageMsg::Read(id, Box::new(read(context, &machine, &status, key))))
+    });
+}
+
+pub fn read(context: &Context, machine: &Machine, status: &Status, key: Key) -> Read {
+    let disk = machine
+        .system_drive
+        .is_none()
+        .then(|| disk_size_gib(size_file(machine)).map_err(|failure| failure.0));
+    let extra =
+        machine.extra_disks.iter().map(|disk| (disk.path.clone(), disk_size_gib(&disk.path).ok())).collect();
+    let snapshots = list_snapshots(context, machine)
+        .into_iter()
+        .map(|snapshot| {
+            let when = u64::try_from(snapshot.taken)
+                .map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
+            let when = when.map(local_time).unwrap_or_default();
+            (snapshot, when)
+        })
+        .collect();
+    // Ubuntu's machine has no controller for drives, and Android has no driver for one.
+    let has_drives = machine.kind != Kind::Linux && !machine.android();
+    let listed = if has_drives { host_drives(context) } else { Vec::new() };
+    let mut notes = BTreeMap::new();
+    let mut closed = BTreeSet::new();
+    if has_drives && !machine.drives.is_empty() {
+        let others = OtherMachines::read(context, machine);
+        for drive in &machine.drives {
+            if let Some(note) = drive_note(context, drive, &listed, &others) {
+                notes.insert(drive.id.clone(), note);
+            }
+            if !can_open(context, drive) && context.drive_ids.join(&drive.id).exists() {
+                closed.insert(drive.id.clone());
+            }
+        }
+    }
+    Read {
+        key,
+        disk,
+        extra,
+        snapshots,
+        can_hold: disk_can_hold(machine),
+        listed,
+        notes,
+        closed,
+        // Only read while it is off, as a start or a refresh changes it.
+        clean_behind: is_off(status) && clean_state_behind(context, machine),
+    }
+}

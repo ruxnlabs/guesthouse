@@ -276,7 +276,11 @@ impl App {
             Message::WindowClosed => self.window_closed(),
             Message::Tick => self.tick(),
             Message::Loaded(machines, errors) => self.loaded(machines, errors),
-            Message::Looked(report) => self.took_look(*report),
+            Message::Looked(report) => {
+                self.took_look(*report);
+                // The Storage area reads the shown machine's disk again when it changed.
+                crate::actions::storage::keep_up(self);
+            }
             Message::Saved(id, saved) => self.saved(&id, saved),
             Message::Done(Err(problem)) => self.problem(problem),
             Message::Done(Ok(())) => {}
