@@ -59,6 +59,9 @@ pub struct AppModel {
     pub areas: AppAreas,
     /// A file or folder chooser the host wants open (`model/paths.rs`).
     pub path_request: Option<PathRequest>,
+    /// Every tab but Overview shows only what the areas put on it, as the Linux app's do; `false`
+    /// draws the Windows app's own Sharing, Hardware, Network and Storage cards first.
+    pub areas_only: bool,
 }
 
 impl AppModel {

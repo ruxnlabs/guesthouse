@@ -205,6 +205,9 @@ impl GuesthouseView {
     fn emit_action(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
         match &action {
             UiAction::CloseWindow => window.remove_window(),
+            // The Windows app copies through its own controller.
+            #[cfg(target_os = "linux")]
+            UiAction::CopyText(text) => cx.write_to_clipboard(ClipboardItem::new_string(text.clone())),
             UiAction::MinimizeWindow => window.minimize_window(),
             UiAction::MaximizeOrRestoreWindow => window.zoom_window(),
             UiAction::ToggleSidebar => {
@@ -454,7 +457,9 @@ impl Render for GuesthouseView {
             ServiceView::Ready => {
                 if let Some(m) = self.model.current_machine() {
                     let tab = self.model.shown_tab();
+                    let areas_only = self.model.areas_only && tab != TabId::Overview;
                     let tab_el = match tab {
+                        _ if areas_only => page_column(),
                         TabId::Overview => render_overview(&self.model, m, &p, emit_factory),
                         TabId::Sharing => render_sharing(&self.model.host, m, &p, emit_factory),
                         TabId::Hardware => render_hardware(m, &p, emit_factory),
@@ -465,7 +470,13 @@ impl Render for GuesthouseView {
                         // Pages only other hosts have: what is on them comes from the areas.
                         TabId::Display | TabId::Devices | TabId::Apps | TabId::Advanced => page_column(),
                     };
-                    content.child(tab_el.children(areas::machine_sections(tab, m, &page_cx)))
+                    let sections = areas::machine_sections(tab, m, &page_cx);
+                    let own_page = !areas_only && TabId::ALL.contains(&tab);
+                    if sections.is_empty() && !own_page {
+                        content.child(tab_el.child(empty_page(&p)))
+                    } else {
+                        content.child(tab_el.children(sections))
+                    }
                 } else {
                     let e_new = emit_factory();
                     content.child(
@@ -611,6 +622,11 @@ impl Render for GuesthouseView {
 /// A machine's page: its cards in a column.
 fn page_column() -> Div {
     div().w_full().min_w_0().flex().flex_col().gap(px(12.0))
+}
+
+/// A page with nothing on it yet.
+fn empty_page(p: &Palette) -> Div {
+    card(p).child(div().text_size(px(13.0)).text_color(p.subtext).child("This page isn't in this build yet."))
 }
 
 /// On Windows the window's frame is Windows' own, through the titlebar's `WindowControlArea`s.

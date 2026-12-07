@@ -67,6 +67,11 @@ pub use std::sync::Arc;
 pub fn jpeg_image(bytes: Vec<u8>) -> Arc<gpui::Image> {
     Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, bytes))
 }
+/// A PNG, such as the thumbnail a Linux screen leaves, as an image the window can draw.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn png_image(bytes: Vec<u8>) -> Arc<gpui::Image> {
+    Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes))
+}
 #[cfg(any(windows, target_os = "linux"))]
 pub use text_input::TextFieldId;
 pub use theme::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
