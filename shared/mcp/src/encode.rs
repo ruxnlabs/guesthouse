@@ -140,41 +140,124 @@ fn extract_and_scale_rgb(
     dst_w: u32,
     dst_h: u32,
 ) -> Vec<u8> {
+    if fmt == PixelFormat::Rgba16F {
+        return extract_and_scale_hdr(pixels, src_w, src_h, stride, dst_w, dst_h);
+    }
     let mut out = Vec::with_capacity(dst_w as usize * dst_h as usize * 3);
     let bpp = fmt.bytes_per_pixel();
     for dy in 0..dst_h {
-        let sy = ((dy as u64 * src_h as u64) / dst_h as u64) as usize;
-        let row = &pixels[sy * stride..];
+        let sy0 = ((dy as u64 * src_h as u64) / dst_h as u64) as usize;
+        let sy1 = ((((dy as u64 + 1) * src_h as u64).div_ceil(dst_h as u64)) as usize)
+            .max(sy0 + 1)
+            .min(src_h as usize);
         for dx in 0..dst_w {
-            let sx = ((dx as u64 * src_w as u64) / dst_w as u64) as usize;
-            let px = &row[sx * bpp..sx * bpp + bpp];
-            let [r, g, b] = sample_rgb(px, fmt);
-            out.push(r);
-            out.push(g);
-            out.push(b);
+            let sx0 = ((dx as u64 * src_w as u64) / dst_w as u64) as usize;
+            let sx1 = ((((dx as u64 + 1) * src_w as u64).div_ceil(dst_w as u64)) as usize)
+                .max(sx0 + 1)
+                .min(src_w as usize);
+            let (mut r_sum, mut g_sum, mut b_sum, mut count) = (0u32, 0u32, 0u32, 0u32);
+            for sy in sy0..sy1 {
+                let row = &pixels[sy * stride..];
+                for sx in sx0..sx1 {
+                    let px = &row[sx * bpp..sx * bpp + bpp];
+                    let [r, g, b] = sample_8bit_rgb(px, fmt);
+                    r_sum += r as u32;
+                    g_sum += g as u32;
+                    b_sum += b as u32;
+                    count += 1;
+                }
+            }
+            let c = count.max(1);
+            out.push((r_sum / c) as u8);
+            out.push((g_sum / c) as u8);
+            out.push((b_sum / c) as u8);
         }
     }
     out
 }
 
+fn extract_and_scale_hdr(
+    pixels: &[u8],
+    src_w: u32,
+    src_h: u32,
+    stride: usize,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let total = dst_w as usize * dst_h as usize;
+    let mut linear = Vec::with_capacity(total);
+    let mut peak_samples = Vec::new();
+    let sample_step = (total / 16_384).max(1);
+
+    for dy in 0..dst_h {
+        let sy0 = ((dy as u64 * src_h as u64) / dst_h as u64) as usize;
+        let sy1 = ((((dy as u64 + 1) * src_h as u64).div_ceil(dst_h as u64)) as usize)
+            .max(sy0 + 1)
+            .min(src_h as usize);
+        for dx in 0..dst_w {
+            let sx0 = ((dx as u64 * src_w as u64) / dst_w as u64) as usize;
+            let sx1 = ((((dx as u64 + 1) * src_w as u64).div_ceil(dst_w as u64)) as usize)
+                .max(sx0 + 1)
+                .min(src_w as usize);
+            let (mut r_sum, mut g_sum, mut b_sum, mut count) = (0.0f32, 0.0f32, 0.0f32, 0u32);
+            for sy in sy0..sy1 {
+                let row = &pixels[sy * stride..];
+                for sx in sx0..sx1 {
+                    let px = &row[sx * 8..sx * 8 + 8];
+                    let r = f16_to_f32(u16::from_le_bytes([px[0], px[1]]));
+                    let g = f16_to_f32(u16::from_le_bytes([px[2], px[3]]));
+                    let b = f16_to_f32(u16::from_le_bytes([px[4], px[5]]));
+                    r_sum += if r.is_finite() { r.max(0.0) } else { 0.0 };
+                    g_sum += if g.is_finite() { g.max(0.0) } else { 0.0 };
+                    b_sum += if b.is_finite() { b.max(0.0) } else { 0.0 };
+                    count += 1;
+                }
+            }
+            let inv = 1.0 / (count.max(1) as f32);
+            let rgb = [r_sum * inv, g_sum * inv, b_sum * inv];
+            let idx = linear.len();
+            if idx % sample_step == 0 {
+                peak_samples.push(rgb[0].max(rgb[1]).max(rgb[2]));
+            }
+            linear.push(rgb);
+        }
+    }
+
+    let white = if peak_samples.is_empty() {
+        1.0
+    } else {
+        peak_samples.sort_by(f32::total_cmp);
+        let p99_idx = ((peak_samples.len() - 1) * 99) / 100;
+        let p99 = peak_samples[p99_idx];
+        if p99 > 1.05 { p99.clamp(1.0, 12.0) } else { 1.0 }
+    };
+
+    let mut out = Vec::with_capacity(total * 3);
+    for [r, g, b] in linear {
+        out.push(linear_to_srgb8(r / white));
+        out.push(linear_to_srgb8(g / white));
+        out.push(linear_to_srgb8(b / white));
+    }
+    out
+}
+
 #[inline]
-fn sample_rgb(px: &[u8], fmt: PixelFormat) -> [u8; 3] {
+fn sample_8bit_rgb(px: &[u8], fmt: PixelFormat) -> [u8; 3] {
     match fmt {
         PixelFormat::Bgra8 | PixelFormat::Bgrx8 => [px[2], px[1], px[0]],
-        PixelFormat::Rgba8 => [px[0], px[1], px[2]],
-        PixelFormat::Rgba16F => {
-            let r = f16_to_srgb8(u16::from_le_bytes([px[0], px[1]]));
-            let g = f16_to_srgb8(u16::from_le_bytes([px[2], px[3]]));
-            let b = f16_to_srgb8(u16::from_le_bytes([px[4], px[5]]));
-            [r, g, b]
-        }
+        PixelFormat::Rgba8 | PixelFormat::Rgba16F => [px[0], px[1], px[2]],
     }
 }
 
-/// Converts IEEE 754 binary16 scRGB linear component to clamped 8-bit sRGB.
-fn f16_to_srgb8(bits: u16) -> u8 {
-    let lin = f16_to_f32(bits).clamp(0.0, 1.0);
-    let srgb = if lin <= 0.003_130_8 { lin * 12.92 } else { 1.055 * lin.powf(1.0 / 2.4) - 0.055 };
+/// Converts normalized linear RGB component (`0.0..=1.0`) to 8-bit sRGB.
+#[inline]
+fn linear_to_srgb8(lin: f32) -> u8 {
+    let clamped = lin.clamp(0.0, 1.0);
+    let srgb = if clamped <= 0.003_130_8 {
+        clamped * 12.92
+    } else {
+        1.055 * clamped.powf(1.0 / 2.4) - 0.055
+    };
     (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
@@ -269,5 +352,31 @@ mod tests {
         assert_eq!((img.width, img.height), (1, 1));
         let transcoded = transcode_png(&img.bytes, "jpeg", 90, None).unwrap();
         assert_eq!(transcoded.format, "jpeg");
+    }
+
+    #[test]
+    fn hdr_scrgb_white_above_one_normalizes_without_clipping() {
+        // Windows HDR SDR white at 240 nits -> 3.0 in scRGB (0x4200), mid-tone 1.5 (0x3e00).
+        let white = 0x4200u16.to_le_bytes();
+        let mid = 0x3e00u16.to_le_bytes();
+        let zero = 0x0000u16.to_le_bytes();
+        let mut px = Vec::new();
+        for i in 0..200 {
+            let c = if i % 2 == 0 { mid } else { white };
+            px.extend_from_slice(&[c[0], c[1], c[0], c[1], zero[0], zero[1], white[0], white[1]]);
+        }
+        let img = encode_screenshot(
+            FrameView { pixels: &px, width: 200, height: 1, stride: 1600, format: PixelFormat::Rgba16F },
+            EncodeOptions { format: "png", quality: 85, max_width: None },
+        )
+        .unwrap();
+        let decoder = png::Decoder::new(std::io::Cursor::new(&img.bytes));
+        let mut reader = decoder.read_info().unwrap();
+        let mut decoded = vec![0u8; reader.output_buffer_size()];
+        reader.next_frame(&mut decoded).unwrap();
+        let mid_r = decoded[0];
+        let white_r = decoded[3];
+        assert!(mid_r < 210 && mid_r > 150, "expected mid-tone around 187, got {mid_r}");
+        assert_eq!(white_r, 255);
     }
 }

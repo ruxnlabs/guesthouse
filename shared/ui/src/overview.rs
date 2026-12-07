@@ -6,9 +6,8 @@ use crate::components::{
 use crate::model::{AppModel, MachineStatus, MachineVm, UiAction};
 use crate::theme::{Palette, with_alpha};
 use gpui::{
-    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img, px,
-    rgba,
+    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img, px, rgba,
 };
 
 fn stat_tile(label: &str, value: &str, detail: &str, p: &Palette) -> Div {
@@ -289,199 +288,107 @@ fn render_hero_preview(
     let e_cancel = emit_clone();
 
     if m.status.is_active() {
-        let preview_fg = rgba(0xf2f4f8ff);
-        let preview_sub = rgba(0xb8bcc8ff);
-        let glass_win = rgba(0x161824d8);
-        let glass_bar = rgba(0x0d0f18e8);
-        let glass_border = rgba(0xffffff22);
-        let desktop_body = if m.is_windows {
-            div()
-                .flex_1()
-                .w_full()
-                .px(px(18.0))
-                .py(px(8.0))
-                .flex()
-                .flex_col()
-                .justify_between()
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_start()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .w(px(240.0))
-                                .rounded(px(8.0))
-                                .bg(glass_win)
-                                .border_1()
-                                .border_color(glass_border)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h(px(20.0))
-                                        .px(px(8.0))
-                                        .bg(glass_bar)
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(p.green))
-                                        .child(div().text_size(px(10.0)).text_color(preview_sub).child("GPU-PV Display")),
-                                )
-                                .child(
-                                    div()
-                                        .p(px(10.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(3.0))
-                                        .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(preview_fg).child(m.graphics_summary.clone()))
-                                        .child(div().text_size(px(10.5)).text_color(preview_sub).child(m.graphics_detail.clone())),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w(px(210.0))
-                                .rounded(px(8.0))
-                                .bg(glass_win)
-                                .border_1()
-                                .border_color(glass_border)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h(px(20.0))
-                                        .px(px(8.0))
-                                        .bg(glass_bar)
-                                        .flex()
-                                        .items_center()
-                                        .child(div().text_size(px(10.0)).text_color(preview_sub).child("Session")),
-                                )
-                                .child(
-                                    div()
-                                        .p(px(10.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(3.0))
-                                        .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(preview_fg).child(m.compute_summary.clone()))
-                                        .child(div().text_size(px(10.5)).text_color(preview_sub).child(m.network_detail.clone())),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .child(
-                            div()
-                                .h(px(16.0))
-                                .px(px(12.0))
-                                .rounded_full()
-                                .bg(rgba(0x11121acc))
-                                .border_1()
-                                .border_color(glass_border)
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(div().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(p.accent))
-                                .child(div().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(rgba(0xffffff44)))
-                                .child(div().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(rgba(0xffffff44))),
-                        ),
-                )
+        let mut status_row = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.0))
+            .child(pill_badge(&m.status.label(), p.green, p.green_bg, true));
+        if let Some(age) = &m.preview_age {
+            status_row = status_row.child(
+                div()
+                    .px(px(9.0))
+                    .py(px(3.0))
+                    .rounded_full()
+                    .bg(p.surface0)
+                    .border_1()
+                    .border_color(p.border)
+                    .text_size(px(11.0))
+                    .text_color(p.subtext)
+                    .child(age.clone()),
+            );
+        }
+
+        let mut screen_frame = div()
+            .id("hero-preview-frame")
+            .w(px(368.0))
+            .h(px(207.0))
+            .flex_shrink_0()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(p.border_strong)
+            .overflow_hidden()
+            .bg(if m.is_windows {
+                rgba(0x0b1020ff)
+            } else {
+                rgba(0x0d1720ff)
+            })
+            .when(m.can_screen, |d| {
+                d.cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.border_color(p.accent).opacity(0.95))
+                    .on_click(move |_, w, cx| e_card(UiAction::OpenScreen(name_card.clone()), w, cx))
+            });
+
+        if let Some(preview) = &m.preview_image {
+            screen_frame = screen_frame.child(
+                div()
+                    .size_full()
+                    .bg(rgba(0x050608ff))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(img(preview.clone()).size_full().object_fit(ObjectFit::Cover)),
+            );
         } else {
-            div()
-                .flex_1()
-                .w_full()
-                .px(px(18.0))
-                .py(px(8.0))
-                .flex()
-                .items_center()
-                .child(
-                    div()
-                        .w(px(320.0))
-                        .rounded(px(8.0))
-                        .bg(glass_win)
-                        .border_1()
-                        .border_color(glass_border)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h(px(20.0))
-                                .px(px(8.0))
-                                .bg(glass_bar)
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(p.green))
-                                .child(div().text_size(px(10.0)).text_color(preview_sub).child(format!("{} — Desktop", m.name))),
-                        )
-                        .child(
-                            div()
-                                .p(px(10.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.0))
-                                .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(preview_fg).child(m.system_label.clone()))
-                                .child(div().text_size(px(10.5)).text_color(preview_sub).child(format!("{} · {}", m.graphics_summary, m.compute_summary))),
-                        ),
-                )
-        };
-
-        let top_bar = {
-            let mut left = div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(pill_badge(&m.status.label(), p.green, rgba(0x111820dd), true));
-            if let Some(age) = &m.preview_age {
-                left = left.child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded_full()
-                        .bg(rgba(0x11111bcc))
-                        .border_1()
-                        .border_color(glass_border)
-                        .text_size(px(10.5))
-                        .text_color(preview_sub)
-                        .child(age.clone()),
-                );
-            }
-            div()
-                .w_full()
-                .px(px(16.0))
-                .pt(px(12.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(left)
-                .when(m.can_screen, |d| {
-                    d.child(
+            screen_frame = screen_frame.child(
+                div()
+                    .size_full()
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(
                         div()
-                            .px(px(9.0))
-                            .py(px(3.5))
-                            .rounded_full()
-                            .bg(rgba(0x11111bcc))
+                            .w(px(180.0))
+                            .rounded(px(7.0))
+                            .bg(rgba(0x161824d8))
                             .border_1()
-                            .border_color(glass_border)
-                            .text_size(px(11.0))
-                            .text_color(preview_fg)
-                            .child("Click to open screen ↗"),
+                            .border_color(rgba(0xffffff22))
+                            .p(px(10.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgba(0xf2f4f8ff))
+                                    .child(m.graphics_summary.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgba(0xb8bcc8ff))
+                                    .child(m.compute_summary.clone()),
+                            ),
                     )
-                })
-        };
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgba(0x9095a5ff))
+                            .child(if m.can_screen {
+                                "Waiting for screen preview…"
+                            } else {
+                                "Screen connects once guest setup finishes"
+                            }),
+                    ),
+            );
+        }
 
-        let btns = div()
-            .id("ov-hero-btns")
+        let action_row = div()
             .flex()
             .items_center()
             .gap(px(8.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .when(m.can_stop, |d| {
-                d.child(clickable_btn("ov-stop", &m.stop_label, BtnKind::Secondary, true, p, move |_, w, cx| {
-                    e_stop(UiAction::StopMachine(name_stop.clone()), w, cx)
-                }))
-            })
             .child(clickable_btn(
                 "ov-open-screen",
                 "Open Screen",
@@ -489,84 +396,66 @@ fn render_hero_preview(
                 m.can_screen,
                 p,
                 move |_, w, cx| e_screen(UiAction::OpenScreen(name_screen.clone()), w, cx),
-            ));
+            ))
+            .when(m.can_stop, |d| {
+                d.child(clickable_btn(
+                    "ov-stop",
+                    &m.stop_label,
+                    BtnKind::Secondary,
+                    true,
+                    p,
+                    move |_, w, cx| e_stop(UiAction::StopMachine(name_stop.clone()), w, cx),
+                ))
+            });
 
-        let bottom_bar = div()
-            .w_full()
-            .bg(rgba(0x08090fe6))
-            .border_t_1()
-            .border_color(glass_border)
-            .px(px(16.0))
-            .py(px(11.0))
+        let info_col = div()
+            .flex_1()
+            .min_w_0()
+            .h(px(207.0))
+            .py(px(4.0))
             .flex()
-            .items_end()
+            .flex_col()
             .justify_between()
+            .child(status_row)
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(1.5))
-                    .child(div().text_size(px(22.0)).font_weight(FontWeight::BOLD).text_color(preview_fg).child(m.name.clone()))
-                    .child(div().text_size(px(12.5)).text_color(preview_sub).child(format!("{} · {}", m.system_label, m.graphics_summary))),
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(24.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.text)
+                            .child(m.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(p.subtext)
+                            .child(format!("{} · {}", m.system_label, m.graphics_summary)),
+                    )
+                    .when(m.can_screen, |d| {
+                        d.child(
+                            div()
+                                .pt(px(2.0))
+                                .text_size(px(11.5))
+                                .text_color(p.muted)
+                                .child("Click preview or Open Screen to interact"),
+                        )
+                    }),
             )
-            .child(btns);
+            .child(action_row);
 
-        let mut card_box = div()
-            .id("hero-preview-card")
-            .relative()
-            .w_full()
-            .h(px(244.0))
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(p.border_strong)
-            .overflow_hidden()
-            .bg(if m.preview_image.is_some() {
-                rgba(0x050608ff)
-            } else if m.is_windows {
-                rgba(0x0b1020ff)
-            } else {
-                rgba(0x0d1720ff)
-            })
-            .when(m.can_screen, |d| {
-                d.cursor(CursorStyle::PointingHand)
-                    .on_click(move |_, w, cx| e_card(UiAction::OpenScreen(name_card.clone()), w, cx))
-            });
-
-        if let Some(preview) = &m.preview_image {
-            card_box = card_box
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .bg(rgba(0x050608ff))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(img(preview.clone()).size_full().object_fit(ObjectFit::Contain)),
-                )
-                .child(
-                    div()
-                        .relative()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .justify_between()
-                        .child(top_bar)
-                        .child(bottom_bar),
-                );
-        } else {
-            card_box = card_box.child(
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .child(top_bar)
-                    .child(desktop_body)
-                    .child(bottom_bar),
-            );
-        }
-        return div().child(card_box);
+        return card(p).child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(20.0))
+                .child(screen_frame)
+                .child(info_col),
+        );
     }
 
     if let MachineStatus::Installing { percent, label } = &m.status {

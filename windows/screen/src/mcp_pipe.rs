@@ -209,8 +209,8 @@ pub fn snapshot_once(
 
     let ask = ScreenshotAsk {
         format: "jpeg".into(),
-        quality: 78,
-        max_width: Some(640),
+        quality: 85,
+        max_width: Some(1280),
         out_path: None,
     };
     let deadline = Instant::now() + Duration::from_secs(4);

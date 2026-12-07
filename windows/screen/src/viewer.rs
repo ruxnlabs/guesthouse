@@ -193,7 +193,7 @@ pub fn run(
                 };
                 if let Some(pic) = pic
                     && let Ok(encoded) =
-                        crate::mcp_pipe::readback_texture(&device, &pic.texture, "jpeg", 78, Some(640))
+                        crate::mcp_pipe::readback_texture(&device, &pic.texture, "jpeg", 85, Some(1280))
                 {
                     let _ = crate::preview::write_atomic(folder, title, &encoded.bytes);
                 }
@@ -462,7 +462,7 @@ pub fn run(
                     && let (Some(folder), Some(pic)) = (&settings, picture)
                     && last_preview.is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL)
                     && let Ok(encoded) =
-                        crate::mcp_pipe::readback_texture(&device, &pic.texture, "jpeg", 78, Some(640))
+                        crate::mcp_pipe::readback_texture(&device, &pic.texture, "jpeg", 85, Some(1280))
                 {
                     let _ = crate::preview::write_atomic(folder, title, &encoded.bytes);
                     last_preview = Some(Instant::now());
