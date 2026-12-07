@@ -16,6 +16,7 @@ use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod busy;
 mod claims;
 
 pub use claims::{OtherMachines, drive_note, drive_problems, why_not_offered};
@@ -252,10 +253,6 @@ fn cannot_open(id: &str) -> String {
     format!("This user cannot open the drive {id}. Give yourself access to it in the machine's settings.")
 }
 
-fn busy(id: &str) -> String {
-    format!("The drive {id} is in use on this PC. Unmount it, or stop what else has it, and start again.")
-}
-
 pub(crate) fn not_a_drive(id: &str) -> String {
     format!("{id} is not a drive.")
 }
@@ -350,7 +347,7 @@ fn open_drive(context: &Context, drive: &Drive) -> Result<OwnedFd> {
         .custom_flags((OFlags::EXCL | OFlags::DIRECT).bits() as i32)
         .open(node(context, drive));
     let file = opened.map_err(|error| match Errno::from_io_error(&error) {
-        Some(Errno::BUSY) => Failure(busy(&drive.id)),
+        Some(Errno::BUSY) => Failure(busy::busy(context, drive)),
         Some(Errno::ACCESS | Errno::PERM) => Failure(cannot_open(&drive.id)),
         Some(Errno::NOENT) => Failure(missing(&drive.id)),
         _ => Failure(format!("Could not open the drive {}: {error}.", drive.id)),
