@@ -51,12 +51,12 @@ gpg --show-keys --with-colons "$key" | grep -q '^fpr:::::::::80BE19F31995110352B
 rm -f "$key"
 printf '%s\n' 'Types: deb' 'URIs: https://pkg.ruxn.com/proxmox' 'Suites: stable' 'Components: main' \
   'Signed-By: /etc/apt/keyrings/ruxn-pkg.gpg' >/etc/apt/sources.list.d/guesthouse-gpupv.sources
-printf '%s\n' 'Package: pve-qemu-kvm' 'Pin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm' 'Pin-Priority: 1001' \
-  >/etc/apt/preferences.d/guesthouse-gpupv
+printf '%s\n' 'Package: pve-qemu-kvm' 'Pin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm' 'Pin-Priority: 1001' '' \
+  'Package: pve-qemu-kvm' 'Pin: release o=Proxmox' 'Pin-Priority: -1' >/etc/apt/preferences.d/guesthouse-gpupv
 apt update && apt install pve-qemu-kvm
 ```
 
-For `testing`, write `testing` in place of `stable`. The pin takes the place of the hold. It keeps `pve-qemu-kvm` to this repository's builds, even when Proxmox's is newer, and `apt upgrade` still takes each new build here. A package that's held already needs `apt-mark unhold pve-qemu-kvm` first. To go back to Proxmox's own, remove the two files, then `apt update && apt install --allow-downgrades pve-qemu-kvm=VERSION` with Proxmox's version.
+For `testing`, write `testing` in place of `stable`. The pin takes the place of the hold. It keeps `pve-qemu-kvm` to this repository's builds, even when Proxmox's is newer, and `apt upgrade` still takes each new build here. Its second part keeps Proxmox's own out even when this repository is no longer among apt's sources, as when its file is removed or turned off. Without that, the next `apt upgrade` after a newer Proxmox release would take Proxmox's, and VMs with the GPU wouldn't start on it. A package that's held already needs `apt-mark unhold pve-qemu-kvm` first. To go back to Proxmox's own on purpose, remove the two files, the source and the pin with both its parts, then `apt update && apt install --allow-downgrades pve-qemu-kvm=VERSION` with Proxmox's version.
 
 Between a new Proxmox release and its build here, `apt list --upgradable` shows nothing for `pve-qemu-kvm`, as the pin keeps Proxmox's out. A `qemu-server` that asks for a newer `pve-qemu-kvm` waits for that build too.
 
