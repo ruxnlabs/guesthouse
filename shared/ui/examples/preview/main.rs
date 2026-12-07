@@ -21,6 +21,10 @@ fn main() {
     use std::sync::Arc;
     use std::sync::mpsc;
 
+    if let Err(why) = guesthouse_ui::check_window() {
+        eprintln!("The window can't open: {why}");
+        std::process::exit(1);
+    }
     let initial = fixture::model_from_env();
     // The sender stays alive for as long as the window: a closed channel ends the window's updates.
     let (_keep, updates) = mpsc::channel();

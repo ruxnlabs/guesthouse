@@ -30,6 +30,8 @@ ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
 futures = "0.3"
 # Whether the compositor offers blur: its Wayland globals, with GPUI's own wayland-client.
 wayland-client = "0.31"
+# Whether a Vulkan device can draw the window, asked as GPUI asks it, before GPUI panics on it.
+blade-graphics = "0.7"
 
 [lints]
 workspace = true

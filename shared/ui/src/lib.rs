@@ -47,6 +47,8 @@ pub mod titlebar;
 pub mod view;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod window_buttons;
+#[cfg(target_os = "linux")]
+mod window_check;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod window_placement;
 
@@ -90,6 +92,46 @@ pub struct WindowLaunch {
     pub on_action: Arc<dyn Fn(UiAction) + Send + Sync>,
     #[cfg(windows)]
     pub on_hwnd: Option<Box<dyn FnOnce(isize) + Send>>,
+}
+
+/// Why the window can't open here.
+#[derive(Debug)]
+pub enum NoWindow {
+    /// Neither `WAYLAND_DISPLAY` nor `DISPLAY` is set.
+    NoDisplay,
+    /// The display named doesn't answer.
+    NoCompositor(String),
+    /// No Vulkan device that can draw to a window: no driver, or none for this GPU.
+    NoVulkan(String),
+}
+
+impl std::fmt::Display for NoWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoDisplay => {
+                write!(f, "no display to open the window on (neither WAYLAND_DISPLAY nor DISPLAY is set)")
+            }
+            Self::NoCompositor(why) => write!(f, "can't reach the display: {why}"),
+            Self::NoVulkan(why) => write!(
+                f,
+                "no Vulkan device can draw the window ({why}); the window draws with Vulkan, so this \
+                 PC needs a Vulkan driver for its GPU (Mesa's, or the GPU maker's)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NoWindow {}
+
+/// Whether `run_window` can open its window here. Call it first: where it can't, GPUI panics, and
+/// this says why instead. On Linux it asks for the display and a Vulkan device as GPUI will, which
+/// costs about 0.2 s at start (measured on a desktop with two GPUs); on Windows it is always `Ok`.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn check_window() -> Result<(), NoWindow> {
+    #[cfg(target_os = "linux")]
+    return window_check::check();
+    #[cfg(windows)]
+    Ok(())
 }
 
 /// Runs the GPUI desktop window loop on the current thread until the window closes.

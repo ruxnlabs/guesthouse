@@ -37,7 +37,7 @@ pub fn blur_offered() -> bool {
 }
 
 /// The interface names the Wayland compositor offers, or `None` when it can't be reached.
-fn wayland_globals() -> Option<Vec<String>> {
+pub(crate) fn wayland_globals() -> Option<Vec<String>> {
     use wayland_client::globals::{GlobalListContents, registry_queue_init};
     use wayland_client::protocol::wl_registry::{self, WlRegistry};
     use wayland_client::{Connection, Dispatch, QueueHandle};
