@@ -19,7 +19,8 @@
  *  - the reaper, the time limit of exported fences, sysfs' kosm and
  *    debugfs' lines.
  *
- * pvg_kosm_display.c has the display's flips over the kernel ring.
+ * pvg_kosm_display.c has the display over the kernel ring: its flips, and
+ * with protocol 1.8 its cursor, its mode list and the rest of its frames.
  *
  * pvg_kosm_file.c has the ioctls that open a context and make regions of
  * contiguous guest memory (CMA through the DMA interface), and mmap of the
@@ -31,8 +32,9 @@
  * kosm_kernel_ctx completed[], values_seq, consumed, state and the two
  * answers free_done and closed (compared, never an index or a size), and
  * the device page's magic, version, helper_state and helper_epoch, at probe
- * its caps' features for the display's bit, and for the display shown_seq
- * and show_refused of the kernel block (compared only). Event
+ * its caps' features for the display's bits, and for the display shown_seq
+ * and show_refused of the kernel block (compared only) and its mode list
+ * (each mode checked). Event
  * slots and compl_head are read from the process's own block, for that
  * process's waits only.
  */
@@ -410,11 +412,11 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 			 KOSM_VERSION_MAJOR, KOSM_VERSION_MINOR);
 		goto none;
 	}
-	kosm->display = READ_ONCE(kosm->dev->caps.features) & KOSM_FEATURE_DISPLAY;
-	kosm->show_refused = READ_ONCE(kosm->kb->show_refused);
+	pvg_kosm_display_init(kosm);
 	pvg->kosm = kosm;
 	dev_info(&pdev->dev, "kosm: up, helper %u.%u, epoch %u%s, answered in %u ms\n",
 		 kosm->helper_version >> 16, kosm->helper_version & 0xffff, kosm->helper_epoch,
+		 kosm->display_all ? ", can be the whole display" :
 		 kosm->display ? ", shows surfaces" : "",
 		 jiffies_to_msecs(jiffies - (until - msecs_to_jiffies(KOSM_MAGIC_WAIT_MS))));
 	return 0;
@@ -434,6 +436,7 @@ void pvg_kosm_remove(struct pvg_device *pvg)
 	free_irq(kosm->irq, kosm);
 	cancel_delayed_work_sync(&kosm->fence_work);
 	cancel_delayed_work_sync(&kosm->reap_work);
+	pvg_kosm_display_exit(kosm);
 	/*
 	 * Files are closed by now (DRM keeps the module while one is open).
 	 * What the helper still held stays: it may write it.

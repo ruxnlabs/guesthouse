@@ -16,6 +16,7 @@
 #include <linux/io-64-nonatomic-lo-hi.h>
 #include <linux/jiffies.h>
 #include <linux/mm.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
@@ -202,6 +203,22 @@ void pvg_mapper_held_counts(struct pvg_device *pvg, u64 *freed_late,
 	*freed_swap = mapper->held_freed_swap;
 	*refused = mapper->held_refused;
 	*swaps_asked = mapper->held_swaps_asked;
+	mutex_unlock(&mapper->lock);
+}
+
+/* For the debugfs instrument: each surface given up that is still held. */
+void pvg_mapper_held_show(struct seq_file *m, struct pvg_device *pvg)
+{
+	struct pvg_mapper *mapper = pvg->mapper;
+	struct pvg_surface *surface;
+
+	if (!mapper)
+		return;
+	mutex_lock(&mapper->lock);
+	list_for_each_entry(surface, &mapper->held, link)
+		seq_printf(m, "surface held: id %u, %ux%u, %s through Kosmodrom, asked again every %u ms now\n",
+			   surface->id, surface->width, surface->height,
+			   surface->kosm_shown ? "shown" : "not shown", surface->held_pause);
 	mutex_unlock(&mapper->lock);
 }
 
@@ -473,7 +490,9 @@ static void pvg_surface_held_arm(struct pvg_mapper *mapper, unsigned long at)
  * leave what was given up meanwhile held, memory and all, until the next
  * frame the device shows. One the device refuses again waits twice as long
  * as it did, so a surface that stays refused costs a command now and then,
- * not one a frame, and one frame of the device's, once.
+ * not one a frame, and one frame of the device's, once. While the display is
+ * all Kosmodrom's no frame of the device's is asked for: the helper was told
+ * of the surface given up (pvg_surface_destroy()) and lets go by itself.
  */
 static void pvg_surface_held_work(struct work_struct *work)
 {
@@ -505,7 +524,8 @@ static void pvg_surface_held_work(struct work_struct *work)
 						    PVG_HELD_RETRY_MAX_MS);
 			surface->held_retry = jiffies + msecs_to_jiffies(surface->held_pause);
 			if (ret == -EBUSY && !surface->held_swap &&
-			    surface->held_pause >= PVG_HELD_SWAP_MS) {
+			    surface->held_pause >= PVG_HELD_SWAP_MS &&
+			    !pvg_kosm_display_all(mapper->pvg)) {
 				surface->held_swap = true;
 				mapper->held_swaps_asked++;
 				WRITE_ONCE(mapper->want_swap, true);
@@ -530,7 +550,7 @@ bool pvg_surface_wants_swap(struct pvg_device *pvg)
 {
 	struct pvg_mapper *mapper = pvg->mapper;
 
-	return mapper && READ_ONCE(mapper->want_swap);
+	return mapper && READ_ONCE(mapper->want_swap) && !pvg_kosm_display_all(pvg);
 }
 
 /*
@@ -551,6 +571,9 @@ void pvg_surface_destroy(struct pvg_device *pvg, struct pvg_surface *surface)
 		cmpxchg(&pvg->kosm_shown, surface->id, 0);
 	/* Without the mapper nothing is mapped: its end unmapped what was. */
 	if (surface->id && mapper) {
+		/* The helper lets go of what it keeps of a surface it showed. */
+		if (READ_ONCE(surface->kosm_shown))
+			pvg_kosm_display_unshow(pvg, surface);
 		mutex_lock(&mapper->lock);
 		ret = pvg_surface_unmap_locked(pvg, surface);
 		if (ret) {

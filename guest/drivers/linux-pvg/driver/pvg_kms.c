@@ -247,12 +247,21 @@ static int pvg_cursor_atomic_check(struct drm_plane *plane,
 	return 0;
 }
 
+/*
+ * Who the cursor is told to: Kosmodrom while the display is all its
+ * (pvg_kosm_display.c), else the device.
+ */
+enum { PVG_CURSOR_NOBODY, PVG_CURSOR_DEVICE, PVG_CURSOR_KOSM };
+
 static void pvg_cursor_hide(struct pvg_device *pvg)
 {
-	if (pvg->cursor_shown) {
+	if (!pvg->cursor_shown)
+		return;
+	if (pvg->cursor_path == PVG_CURSOR_KOSM)
+		pvg_kosm_display_cursor(pvg, false, 0, 0, NULL, 0, 0, 0, 0, 0);
+	else
 		pvg_display_cursor_show(pvg, false);
-		pvg->cursor_shown = false;
-	}
+	pvg->cursor_shown = false;
 }
 
 static void pvg_cursor_atomic_update(struct drm_plane *plane,
@@ -266,8 +275,10 @@ static void pvg_cursor_atomic_update(struct drm_plane *plane,
 	struct drm_shadow_plane_state *shadow =
 		to_drm_shadow_plane_state(plane_state);
 	struct drm_framebuffer *fb = plane_state->fb;
+	u8 path = pvg_kosm_display_all(pvg) ? PVG_CURSOR_KOSM : PVG_CURSOR_DEVICE;
+	const void *pixels;
 	bool changed;
-	int idx;
+	int idx, x, y;
 
 	if (!drm_dev_enter(plane->dev, &idx))
 		return;
@@ -277,23 +288,48 @@ static void pvg_cursor_atomic_update(struct drm_plane *plane,
 		return;
 	}
 
-	/* A move alone leaves the picture as the device has it. */
+	/*
+	 * A move alone leaves the picture as it was told. Whoever was not told
+	 * last has an old picture or none, and is not showing the cursor.
+	 */
 	changed = fb != old_plane_state->fb ||
 		  drm_plane_get_damage_clips_count(plane_state) ||
 		  plane_state->hotspot_x != old_plane_state->hotspot_x ||
 		  plane_state->hotspot_y != old_plane_state->hotspot_y;
-	if (changed &&
-	    pvg_display_cursor_glyph(pvg, shadow->data[0].vaddr + fb->offsets[0],
+	if (pvg->cursor_path != path) {
+		pvg_cursor_hide(pvg);
+		changed = true;
+	}
+	pixels = shadow->data[0].vaddr + fb->offsets[0];
+	/* The cursor's place is where its hot spot is on the screen. */
+	x = max(plane_state->crtc_x + max(plane_state->hotspot_x, 0), 0);
+	y = max(plane_state->crtc_y + max(plane_state->hotspot_y, 0), 0);
+
+	/* Kosmodrom takes place, picture and show in one record. */
+	if (path == PVG_CURSOR_KOSM &&
+	    !pvg_kosm_display_cursor(pvg, true, x, y, changed ? pixels : NULL,
 				     fb->pitches[0], fb->width, fb->height,
+				     max(plane_state->hotspot_x, 0),
+				     max(plane_state->hotspot_y, 0))) {
+		pvg->cursor_path = PVG_CURSOR_KOSM;
+		pvg->cursor_shown = true;
+		drm_dev_exit(idx);
+		return;
+	}
+	/* The device, also for a record that did not go out. */
+	if (path == PVG_CURSOR_KOSM) {
+		pvg_cursor_hide(pvg);
+		changed = true;
+	}
+	pvg->cursor_path = PVG_CURSOR_DEVICE;
+	if (changed &&
+	    pvg_display_cursor_glyph(pvg, pixels, fb->pitches[0], fb->width, fb->height,
 				     max(plane_state->hotspot_x, 0),
 				     max(plane_state->hotspot_y, 0)))
 		pvg_report(pvg, 0, PVG_PICTURE_MEMORY, 2, 0, 0,
 			   "the cursor's picture was not taken\n");
 
-	/* The cursor's place is where its hot spot is on the screen. */
-	pvg_display_cursor_move(pvg,
-				max(plane_state->crtc_x + max(plane_state->hotspot_x, 0), 0),
-				max(plane_state->crtc_y + max(plane_state->hotspot_y, 0), 0));
+	pvg_display_cursor_move(pvg, x, y);
 	if (!pvg->cursor_shown) {
 		pvg_display_cursor_show(pvg, true);
 		pvg->cursor_shown = true;

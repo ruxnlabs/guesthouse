@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Kosmodrom's real consumer: `libkosm_host.dylib`, built from Mesa's
 //! `src/kosmickrisp/bridge/remote/host/` (its C interface is `kosm_host.h` there, ABI 2, with the
-//! display's `show` and `kosm_host_shown` where the dylib has them). A
+//! display's `show` and `kosm_host_shown`, and since protocol 1.8 `display` and `kosm_host_modes`,
+//! where the dylib has them). A
 //! `libkosm_host.dylib` beside this program (an app's `Contents/Helpers/`) is taken, since the
 //! app's agent starts this program with launchd's environment, where no variable of ours can be
 //! put for one machine; its pipeline archive is then `kosm/kosm-pipelines.mtl4archive` in the app's
@@ -14,12 +15,12 @@
 //! ([`memory::host_pointer`]) and one to raise vector 2. The dylib runs its own threads (one ring
 //! thread, one encode thread a context queue) until [`Running`] is dropped.
 
-use super::Raise;
 use super::memory;
 use super::surface::RetainFn;
 use super::transport::Setup;
+use super::{Raise, Taken};
 use crate::export::{Show, ShowTold, Shown};
-use guesthouse_pvg_sys::{GuestMemory, ShownSurface};
+use guesthouse_pvg_sys::{Glyph, GuestMemory, Mode, ShownSurface};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -46,6 +47,33 @@ type UnmapFn = unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_void, u64);
 type IrqFn = unsafe extern "C" fn(*mut c_void);
 type LogFn = unsafe extern "C" fn(*mut c_void, c_int, *const c_char);
 type ShowFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u32, u64);
+type DisplayFn = unsafe extern "C" fn(*mut c_void, *const DisplayEvent);
+
+/// `struct kosm_host_display_event` of kosm_host.h: what the guest's kernel says of the display
+/// besides its frames (protocol 1.8).
+#[repr(C)]
+struct DisplayEvent {
+    kind: u32,
+    flags: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    hot_x: u32,
+    hot_y: u32,
+    mapping_id: u32,
+    pad: u32,
+    glyph: *const u8,
+}
+
+const DISPLAY_TAKE: u32 = 1;
+const DISPLAY_CURSOR: u32 = 2;
+const DISPLAY_UNSHOW: u32 = 3;
+const CURSOR_SHOWN: u32 = 1;
+const CURSOR_GLYPH: u32 = 2;
+/// `KOSM_CURSOR_MOST_SIDE` and `KOSM_MODES_MOST` of kosm_protocol.h.
+const CURSOR_MOST_SIDE: u32 = 256;
+const MODES_MOST: usize = 12;
 
 /// `struct kosm_host_config` of kosm_host.h, field for field.
 #[repr(C)]
@@ -72,6 +100,8 @@ struct Config {
     retain_surface: Option<unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void>,
     /// The display (protocol 1.7). A dylib from before it reads the structure up to here.
     show: Option<ShowFn>,
+    /// The rest of the display (protocol 1.8), for a dylib that has `kosm_host_modes`.
+    display: Option<DisplayFn>,
 }
 
 /// `struct kosm_host_stats` of kosm_host.h.
@@ -100,6 +130,7 @@ type StartFn = unsafe extern "C" fn(*const Config) -> *mut c_void;
 type StopFn = unsafe extern "C" fn(*mut c_void);
 type StatsFn = unsafe extern "C" fn(*mut c_void, *mut Stats);
 type ShownFn = unsafe extern "C" fn(*mut c_void, u64, c_int);
+type ModesFn = unsafe extern "C" fn(*mut c_void, *const u64, u32);
 
 /// The way an answer to a shown surface takes to the dylib (`kosm_host_shown`), open while the
 /// dylib runs. The export's thread answers through it, and may still hold it when the dylib has
@@ -127,12 +158,16 @@ struct Shared {
     /// The frame export's thread, which shows a surface, and the way back for its answer.
     export: Option<Mutex<Sender<Shown>>>,
     gate: Arc<Gate>,
+    /// Whether the guest has made Kosmodrom all of its display (protocol 1.8).
+    taken: Arc<Taken>,
 }
 
 /// The dylib running; dropping it stops the dylib's threads first.
 pub struct Running {
     host: *mut c_void,
     stop: StopFn,
+    /// `kosm_host_modes`, if the dylib has it and the display is offered whole.
+    modes: Option<ModesFn>,
     _shared: Box<Shared>,
     _doorbell: Option<OwnedFd>,
     _archive: Option<CString>,
@@ -192,6 +227,23 @@ fn report(
 
 // SAFETY: the dylib's handle may be used from any thread (kosm_host.h); the rest is owned.
 unsafe impl Send for Running {}
+
+impl Running {
+    /// Writes the display's mode list where a guest that took the display reads it (the kernel
+    /// block), the first mode the window's size. `false` if this dylib has no such display.
+    pub fn modes(&self, list: &[Mode]) -> bool {
+        let Some(modes) = self.modes else { return false };
+        let words: Vec<u64> = list
+            .iter()
+            .take(MODES_MOST)
+            .map(|mode| u64::from(mode.width) | u64::from(mode.height) << 16 | u64::from(mode.hertz) << 32)
+            .collect();
+        // SAFETY: the host is live until `self` drops, the words are as many as the count says,
+        // and this is the one thread that calls it (the device's own).
+        unsafe { modes(self.host, words.as_ptr(), words.len() as u32) };
+        true
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
@@ -262,6 +314,44 @@ unsafe extern "C" fn show(
     });
     if !sent {
         told(seq, false);
+    }
+}
+
+/// `kosm_host_display_fn`: the guest's kernel says whose the display is, where its cursor is, or
+/// that it gives a surface up. The dylib has checked the record's own words; the glyph is its copy
+/// and lives for the call.
+unsafe extern "C" fn display(user: *mut c_void, event: *const DisplayEvent) {
+    // SAFETY: as in `map`; the event is the dylib's for the call.
+    let (shared, event) = unsafe { (&*(user as *const Shared), &*event) };
+    let tell = |word: Shown| {
+        if let Some(export) = &shared.export {
+            let _ = export.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).send(word);
+        }
+    };
+    match event.kind {
+        DISPLAY_TAKE => shared.taken.set(event.flags == 1),
+        DISPLAY_CURSOR => {
+            let sides = 1..=CURSOR_MOST_SIDE;
+            if event.flags & CURSOR_GLYPH != 0
+                && !event.glyph.is_null()
+                && sides.contains(&event.width)
+                && sides.contains(&event.height)
+            {
+                let bytes = event.width as usize * event.height as usize * 4;
+                // SAFETY: the dylib's copy is width * height * 4 bytes (kosm_host.h).
+                let pixels = unsafe { std::slice::from_raw_parts(event.glyph, bytes) }.to_vec();
+                tell(Shown::CursorGlyph(Glyph {
+                    width: event.width,
+                    height: event.height,
+                    hot_x: event.hot_x,
+                    hot_y: event.hot_y,
+                    pixels,
+                }));
+            }
+            tell(Shown::Cursor { x: event.x, y: event.y, shown: event.flags & CURSOR_SHOWN != 0 });
+        }
+        DISPLAY_UNSHOW => tell(Shown::Forget(event.mapping_id)),
+        _ => {}
     }
 }
 
@@ -345,6 +435,9 @@ struct Symbols {
     stats: StatsFn,
     /// `kosm_host_shown`, which a dylib has since protocol 1.7: without it there is no display.
     shown: Option<ShownFn>,
+    /// `kosm_host_modes`, which a dylib has since protocol 1.8: without it the display is not
+    /// offered whole.
+    modes: Option<ModesFn>,
 }
 
 /// Loads the dylib at `path` (again: the loader hands back the same one) and checks its interface.
@@ -369,6 +462,7 @@ fn load(path: &std::ffi::OsStr) -> Result<Symbols, String> {
         stop: symbol(handle, c"kosm_host_stop")?,
         stats: symbol(handle, c"kosm_host_stats")?,
         shown: symbol(handle, c"kosm_host_shown").ok(),
+        modes: symbol(handle, c"kosm_host_modes").ok(),
     })
 }
 
@@ -393,6 +487,7 @@ pub fn start(
     helper_epoch: u32,
     surfaces: Option<(RetainFn, *mut c_void)>,
     export: Option<Sender<Shown>>,
+    taken: Arc<Taken>,
 ) -> Result<Running, String> {
     if setup.kernel_block_bytes < HOST_PAGE || setup.kernel_block_bytes > 1 << 20 {
         return Err(format!("a kernel block of {:#x} bytes", setup.kernel_block_bytes));
@@ -402,13 +497,16 @@ pub fn start(
     let kernel_block = memory::host_pointer(memory, setup.kernel_block, setup.kernel_block_bytes)
         .ok_or("the kernel block is no guest memory")?;
 
-    let Symbols { start, stop, stats, shown } = load(path)?;
+    let Symbols { start, stop, stats, shown, modes } = load(path)?;
     let gate = Arc::new(Gate::default());
     // Only with both ends: someone to show a surface, and a dylib that takes the answer.
     let export = export.filter(|_| shown.is_some()).map(Mutex::new);
     let shows = export.is_some();
+    // The whole display only where frames are shown, the dylib takes a mode list and the device's
+    // thread can hear that the guest took it.
+    let modes = modes.filter(|_| shows && taken.heard());
     let shared =
-        Box::new(Shared { memory: memory.clone(), raise, surfaces, export, gate: Arc::clone(&gate) });
+        Box::new(Shared { memory: memory.clone(), raise, surfaces, export, gate: Arc::clone(&gate), taken });
     let archive = archive(path);
     let config = Config {
         struct_size: std::mem::size_of::<Config>() as u32,
@@ -432,6 +530,7 @@ pub fn start(
         archive_path: archive.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
         retain_surface: Some(retain_surface),
         show: shows.then_some(show as ShowFn),
+        display: modes.map(|_| display as DisplayFn),
     };
     // SAFETY: `config` and everything it points to live through the call; the pages stay mapped
     // by `shared.memory`, the doorbell by `Running`, until stop.
@@ -441,7 +540,8 @@ pub fn start(
     }
     if let Some(shown) = shown.filter(|_| shows) {
         *gate.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((shown, Handle(host)));
-        eprintln!("pvg-host: kosm: the display is offered");
+        let whole = if modes.is_some() { ", whole (frames, cursor, modes)" } else { "" };
+        eprintln!("pvg-host: kosm: the display is offered{whole}");
     }
     let every = std::env::var(ENV_STATS_MS).ok().and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
     let reporter = (every > 0).then(|| {
@@ -449,7 +549,7 @@ pub fn start(
         let thread = report(Handle(host), stats, Duration::from_millis(every), Arc::clone(&flag));
         (flag, thread)
     });
-    Ok(Running { host, stop, _shared: shared, _doorbell: doorbell, _archive: archive, reporter, gate })
+    Ok(Running { host, stop, modes, _shared: shared, _doorbell: doorbell, _archive: archive, reporter, gate })
 }
 
 #[cfg(test)]
@@ -477,8 +577,11 @@ mod tests {
     #[test]
     fn config_is_kosm_host_config() {
         // kosm_host.h (ABI 2) on aarch64 and x86_64 macOS: retain_surface at 120 ends what every
-        // dylib reads (128 bytes), and show at 128 is the display's.
-        assert_eq!(std::mem::size_of::<Config>(), 136);
+        // dylib reads (128 bytes), show at 128 is the display's and display at 136 the rest of it.
+        assert_eq!(std::mem::size_of::<Config>(), 144);
+        assert_eq!(std::mem::offset_of!(Config, display), 136);
+        assert_eq!(std::mem::size_of::<DisplayEvent>(), 48);
+        assert_eq!(std::mem::offset_of!(DisplayEvent, glyph), 40);
         assert_eq!(std::mem::offset_of!(Config, archive_path), 112);
         assert_eq!(std::mem::offset_of!(Config, retain_surface), 120);
         assert_eq!(std::mem::offset_of!(Config, show), 128);

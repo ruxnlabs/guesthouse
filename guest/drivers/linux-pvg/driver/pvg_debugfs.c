@@ -94,6 +94,7 @@ static int pvg_counts_show(struct seq_file *m, void *unused)
 	pvg_mapper_held_counts(pvg, &held_late, &held_swap, &held_refused, &held_asked);
 	seq_printf(m, "surfaces held: freed after a wait %llu, at a swap %llu, asked for again and refused %llu, frames asked of the device %llu\n",
 		   held_late, held_swap, held_refused, held_asked);
+	pvg_mapper_held_show(m, pvg);
 	seq_printf(m, "tasks: %d, submits %lld, refused %lld\n",
 		   atomic_read(&pvg->tasks), (long long)atomic64_read(&pvg->submits),
 		   (long long)atomic64_read(&pvg->submits_refused));

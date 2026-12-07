@@ -125,6 +125,34 @@ pvg_frame_source_show_surface_async_event(void *source, uint32_t mapping, uint32
    }
 }
 
+// Lets go of the texture kept over the mapper's surface under `mapping`, if there is one: the guest
+// gives that surface up (protocol 1.8, K_UNSHOW), and the mapper unmaps none that is still in use.
+// A copy on its way keeps its own hold until the GPU is done with it.
+void
+pvg_frame_source_forget_surface(void *source, uint32_t mapping)
+{
+   @autoreleasepool {
+      IOSurfaceRef surface = (IOSurfaceRef)pvg_frame_source_retain_surface(source, mapping);
+      if (!surface)
+         return;
+      uint32_t surface_id = IOSurfaceGetID(surface);
+      CFRelease(surface);
+      id<MTLTexture> gone[SHOWN_KEPT];
+      os_unfair_lock_lock(&shown_lock);
+      for (uint32_t i = 0; i < SHOWN_KEPT; ++i) {
+         gone[i] = nil;
+         if (shown_textures[i] && shown_surfaces[i] == surface_id) {
+            gone[i] = shown_textures[i];
+            shown_textures[i] = nil;
+            shown_surfaces[i] = 0;
+         }
+      }
+      os_unfair_lock_unlock(&shown_lock);
+      for (uint32_t i = 0; i < SHOWN_KEPT; ++i)
+         gone[i] = nil;
+   }
+}
+
 // Lets the kept textures go, and with them their hold on the guest's surfaces: when the
 // device's display shows frames again, the picture's size changes, or the frames end.
 void

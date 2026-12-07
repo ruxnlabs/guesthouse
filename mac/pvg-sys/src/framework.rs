@@ -131,6 +131,7 @@ unsafe extern "C" {
         done_context: *mut c_void,
     ) -> i32;
     fn pvg_frame_source_forget_shown(source: *mut c_void);
+    fn pvg_frame_source_forget_surface(source: *mut c_void, mapping: u32);
     fn pvg_frame_source_draw_texture_async(
         source: *mut c_void,
         texture: *mut c_void,
@@ -542,6 +543,14 @@ impl FrameSource {
     pub fn forget_shown(&self) {
         // SAFETY: the source is live.
         unsafe { pvg_frame_source_forget_shown(self.source) };
+    }
+
+    /// Lets go of the texture [`FrameSource::show_surface_async`] keeps over the guest surface
+    /// under `mapping`, if it keeps one: the guest gives the surface up, and the mapper unmaps
+    /// none that is still in use. A copy on its way keeps its own hold until the GPU is done.
+    pub fn forget_surface(&self, mapping: u32) {
+        // SAFETY: the source is live; the call reads the mapper and lets go of its own texture.
+        unsafe { pvg_frame_source_forget_surface(self.source, mapping) };
     }
 }
 

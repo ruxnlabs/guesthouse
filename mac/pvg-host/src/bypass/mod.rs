@@ -3,7 +3,9 @@
 //! memory this process reads in place (Mesa's `src/kosmickrisp/bridge/remote/PROTOCOL.md`; the
 //! bytes are its `kosm_protocol.h`). The desktop and the display stay on the device, and Kosmodrom
 //! runs beside it; since protocol 1.7 a guest may also show its frames through Kosmodrom, which
-//! then reach the frame export (`crate::export`) without the device's display.
+//! then reach the frame export (`crate::export`) without the device's display, and since 1.8 make
+//! Kosmodrom all of its display: every frame, the cursor, and the mode list ([`Taken`],
+//! [`Bypass::modes`]).
 //!
 //! When it is on, for every guest, with no switch for a person to set:
 //!
@@ -38,14 +40,56 @@ pub mod transport;
 
 use crate::export::Shown;
 use crate::wire::MESSAGE_BYTES;
-use guesthouse_pvg_sys::{FrameSource, GuestMemory};
+use guesthouse_pvg_sys::{FrameSource, GuestMemory, Mode};
 use std::ffi::OsString;
-use std::os::fd::OwnedFd;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
 /// Raises Kosmodrom's MSI vector in the guest (through QEMU's socket).
 pub type Raise = Arc<dyn Fn() + Send + Sync>;
+
+/// Whether the guest has made Kosmodrom all of its display (protocol 1.8, `K_DISPLAY`): its mode
+/// list is then the kernel block's and the device's display is handed none. The guest's kernel
+/// says so on the dylib's ring thread; the device's thread, which hands out mode lists, hears of a
+/// change through a socket it polls.
+pub struct Taken {
+    taken: AtomicBool,
+    /// Written when `taken` changed, and read by the device's thread. None if the pair could not
+    /// be made: the display is then not offered whole, as nobody would hear of it.
+    words: Option<(UnixStream, UnixStream)>,
+}
+
+impl Taken {
+    fn new() -> Self {
+        let words = UnixStream::pair().ok().filter(|(changed, heard)| {
+            changed.set_nonblocking(true).is_ok() && heard.set_nonblocking(true).is_ok()
+        });
+        Self { taken: AtomicBool::new(false), words }
+    }
+
+    /// Whether the device's thread can hear of a change.
+    pub fn heard(&self) -> bool {
+        self.words.is_some()
+    }
+
+    /// The guest's word, or `false` for a guest that set up anew or was reset.
+    pub fn set(&self, taken: bool) {
+        if self.taken.swap(taken, Ordering::AcqRel) != taken
+            && let Some((changed, _)) = &self.words
+        {
+            // A full socket has a word waiting already.
+            let _ = (&*changed).write(&[1]);
+        }
+    }
+
+    pub fn get(&self) -> bool {
+        self.taken.load(Ordering::Acquire)
+    }
+}
 
 /// What takes the guest's side of Kosmodrom in this process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +119,7 @@ pub fn offered() -> Option<Taker> {
 /// The consumer that runs: dropped, it stops.
 enum Consumer {
     Stub(#[allow(dead_code)] stub::Running),
-    Dylib(#[allow(dead_code)] dylib::Running),
+    Dylib(dylib::Running),
 }
 
 /// Kosmodrom's state in this process: what QEMU handed over, and the consumer while one runs.
@@ -92,6 +136,8 @@ pub struct Bypass {
     export: Option<Sender<Shown>>,
     /// +1 at each start of a consumer, for the device page's helper_epoch (the dylib's).
     epoch: u32,
+    /// Whether the guest took the whole display.
+    taken: Arc<Taken>,
 }
 
 impl Bypass {
@@ -103,7 +149,9 @@ impl Bypass {
         export: Option<Sender<Shown>>,
     ) -> Self {
         let surfaces = surface::Surfaces::new(source);
+        let taken = Arc::new(Taken::new());
         Self {
+            taken,
             taker,
             memory,
             raise,
@@ -131,8 +179,10 @@ impl Bypass {
             return true;
         }
         let Some(setup) = transport::setup(message) else { return false };
-        // A second SETUP is a guest that started again: what ran goes first.
+        // A second SETUP is a guest that started again: what ran goes first, and it has taken
+        // nothing.
         self.running = None;
+        self.taken.set(false);
         let doorbell = self.doorbell.as_ref().and_then(|file| file.try_clone().ok());
         let raise = Arc::clone(&self.raise);
         self.epoch = self.epoch.wrapping_add(1).max(1);
@@ -147,6 +197,7 @@ impl Bypass {
                 self.epoch,
                 Some(self.surfaces.callback()),
                 self.export.clone(),
+                Arc::clone(&self.taken),
             )
             .map(Consumer::Dylib),
             Taker::Stub => {
@@ -170,5 +221,31 @@ impl Bypass {
     /// The guest was reset: its pages are no longer Kosmodrom's.
     pub fn reset(&mut self) {
         self.running = None;
+        self.taken.set(false);
+    }
+
+    /// The descriptor that is readable when the guest took the whole display or gave it back, for
+    /// the device's thread to poll; -1 if there is none.
+    pub fn display_fd(&self) -> RawFd {
+        self.taken.words.as_ref().map_or(-1, |(_, heard)| heard.as_raw_fd())
+    }
+
+    /// Takes the words that waited on [`Bypass::display_fd`] and says whether the guest has the
+    /// whole display on Kosmodrom now.
+    pub fn display_taken(&self) -> bool {
+        if let Some((_, heard)) = &self.taken.words {
+            let mut words = [0u8; 64];
+            while matches!((&*heard).read(&mut words), Ok(count) if count > 0) {}
+        }
+        self.taken.get()
+    }
+
+    /// Hands a guest that took the whole display its mode list, through the kernel block. `false`
+    /// if the guest has not, or nothing runs that could: the list is then the device's to hand.
+    pub fn modes(&self, list: &[Mode]) -> bool {
+        match &self.running {
+            Some(Consumer::Dylib(running)) if self.taken.get() => running.modes(list),
+            _ => false,
+        }
     }
 }

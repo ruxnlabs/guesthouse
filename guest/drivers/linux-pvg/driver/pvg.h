@@ -271,6 +271,8 @@ struct pvg_device {
 	struct drm_plane plane;
 	struct drm_plane cursor;
 	bool cursor_shown;
+	/* Who was last told of the cursor: 0 nobody, 1 the device, 2 Kosmodrom. */
+	u8 cursor_path;
 	struct drm_crtc crtc;
 	struct drm_encoder encoder;
 	struct drm_connector connector;
@@ -556,6 +558,7 @@ struct pvg_surface {
 	void *vaddr;		/* all of it in one piece, for the kernel */
 	struct page *list_page;	/* names the device pages for the device */
 	u32 id;			/* the mapping id, 0 while not mapped */
+	bool kosm_shown;	/* shown through Kosmodrom: the helper may keep a use of it */
 	struct list_head link;	/* among the mapper's surfaces while mapped */
 	/*
 	 * Given up while the device would not unmap it: when to ask again, in
@@ -655,7 +658,12 @@ void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg);
 /* The display's flips over Kosmodrom's kernel ring (pvg_kosm_display.c). */
 void pvg_kosm_display_attach(struct pvg_device *pvg);
 void pvg_kosm_display_detach(struct pvg_device *pvg);
-int pvg_kosm_display_show(struct pvg_device *pvg, const struct pvg_surface *surface);
+bool pvg_kosm_display_all(struct pvg_device *pvg);
+int pvg_kosm_display_show(struct pvg_device *pvg, struct pvg_surface *surface, bool any);
+int pvg_kosm_display_cursor(struct pvg_device *pvg, bool shown, s32 x, s32 y,
+			    const void *pixels, unsigned int pitch, u32 width,
+			    u32 height, u32 hot_x, u32 hot_y);
+void pvg_kosm_display_unshow(struct pvg_device *pvg, const struct pvg_surface *surface);
 extern const struct attribute_group *pvg_kosm_groups[];
 int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int pvg_kosm_region_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
@@ -670,6 +678,7 @@ void pvg_task_unplace(struct pvg_task *task, struct pvg_bo *bo);
 void __iomem *pvg_mapper_regs(struct pvg_device *pvg);
 void pvg_mapper_counts(struct pvg_device *pvg, unsigned int *mapped,
 		       unsigned int *held);
+void pvg_mapper_held_show(struct seq_file *m, struct pvg_device *pvg);
 void pvg_mapper_held_counts(struct pvg_device *pvg, u64 *freed_late,
 			    u64 *freed_swap, u64 *refused, u64 *swaps_asked);
 __le32 *pvg_display_state(struct pvg_device *pvg);
