@@ -360,3 +360,111 @@ pvg_export_close(void *opaque)
       (void)export;
    }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Surfaces Kosmodrom's library keeps itself (Mesa's bridge/remote/PROTOCOL.md section 7, protocol
+// 1.9): the library hands out a texture over the guest's pages, and what is here copies it into a
+// slot's texture, on a queue of its own on the system's default Metal device, which is the
+// library's device and the one the slots are made on. No device of Apple's framework is asked.
+
+enum {
+   OWN_COMMITTED = 0,
+   // The textures are not of one size, one device and four bytes a pixel, blue first.
+   OWN_MISMATCH = 2,
+   OWN_FAILED = 3,
+};
+
+// A command queue for such copies, retained for the caller, or NULL.
+void *
+pvg_own_queue_new(void)
+{
+   @autoreleasepool {
+      id<MTLDevice> metal = MTLCreateSystemDefaultDevice();
+      id<MTLCommandQueue> queue = [metal newCommandQueue];
+      queue.label = @"guesthouse.frame-export.kosm";
+      return queue ? (void *)CFBridgingRetain(queue) : NULL;
+   }
+}
+
+// The queue's device, which lives as long as the queue.
+void *
+pvg_own_queue_device(void *queue)
+{
+   return (__bridge void *)((__bridge id<MTLCommandQueue>)queue).device;
+}
+
+// Lets go of a queue of pvg_own_queue_new or of a texture the library handed out.
+void
+pvg_own_release(void *object)
+{
+   if (object)
+      CFRelease(object);
+}
+
+// Copies `from`, a texture over a surface the library keeps, into a slot's texture on `queue`, on
+// the GPU, without waiting, as the display's frame is drawn into one. Both textures are checked
+// first; nothing is touched otherwise. `ready` and `event` may be NULL. Returns OWN_COMMITTED if
+// the copy was committed; otherwise neither `ready` nor `done` is called.
+int
+pvg_own_show_texture(void *opaque_queue, void *opaque_from, void *opaque_texture, void *opaque_event,
+                     uint64_t signal_value, void (*ready)(void *context), void *ready_context,
+                     void (*done)(void *context, bool completed), void *done_context)
+{
+   id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)opaque_queue;
+   id<MTLTexture> from = (__bridge id<MTLTexture>)opaque_from;
+   id<MTLTexture> texture = (__bridge id<MTLTexture>)opaque_texture;
+   id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>)opaque_event;
+   @autoreleasepool {
+      @try {
+         if (!queue || !from || !texture || from.width != texture.width || from.height != texture.height ||
+             from.pixelFormat != MTLPixelFormatBGRA8Unorm || texture.pixelFormat != MTLPixelFormatBGRA8Unorm ||
+             from.device != texture.device || queue.device != texture.device)
+            return OWN_MISMATCH;
+         id<MTLCommandBuffer> commands = [queue commandBuffer];
+         id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+         if (!blit)
+            return OWN_FAILED;
+         [blit copyFromTexture:from toTexture:texture];
+         [blit endEncoding];
+         if (event && signal_value > 0)
+            [commands encodeSignalEvent:event value:signal_value];
+         [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            done(done_context, completed.status == MTLCommandBufferStatusCompleted);
+         }];
+         if (ready)
+            ready(ready_context);
+         [commands commit];
+         return OWN_COMMITTED;
+      } @catch (id thrown) {
+         return OWN_FAILED;
+      }
+   }
+}
+
+// Copies a picture in memory into a slot's surface, with the processor: `width` by `height`
+// pixels of four bytes, blue first, rows with no gap. For the firmware's framebuffer on a machine
+// with no device of Apple's (src/export/early.rs); the alpha byte, which a firmware leaves at 0,
+// is written as opaque. `false` if the slot is not of that size.
+bool
+pvg_export_fill_slot(void *opaque, int32_t slot, const uint8_t *pixels, uint32_t width, uint32_t height)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   if (slot < 0 || (uint32_t)slot >= export->count || !pixels)
+      return false;
+   IOSurfaceRef surface = export->surfaces[slot];
+   if (IOSurfaceGetWidth(surface) != width || IOSurfaceGetHeight(surface) != height ||
+       IOSurfaceGetBytesPerElement(surface) != BYTES_PER_PIXEL)
+      return false;
+   if (IOSurfaceLock(surface, 0, NULL) != kIOReturnSuccess)
+      return false;
+   uint8_t *base = IOSurfaceGetBaseAddress(surface);
+   size_t row = IOSurfaceGetBytesPerRow(surface);
+   for (size_t y = 0; y < height; ++y) {
+      const uint32_t *from = (const uint32_t *)(const void *)(pixels + y * (size_t)width * BYTES_PER_PIXEL);
+      uint32_t *to = (uint32_t *)(void *)(base + y * row);
+      for (size_t x = 0; x < width; ++x)
+         to[x] = from[x] | 0xff000000u;
+   }
+   IOSurfaceUnlock(surface, 0, NULL);
+   return true;
+}

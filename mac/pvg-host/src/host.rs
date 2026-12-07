@@ -39,6 +39,8 @@ pub struct Options {
     pub monitor: Option<PathBuf>,
     /// The bootstrap name to publish the guest's frames under, for other processes, if any.
     pub frames: Option<String>,
+    /// The machine's device has Kosmodrom's part alone: no device of Apple's is made (`kosm_only`).
+    pub kosm_only: bool,
 }
 
 /// The first of each kind of line is worth reading. A guest can make any number.
@@ -101,9 +103,15 @@ struct Drawer {
 
 /// The frame export's thread, which also holds the display's picture: ended and joined before
 /// the device drops, as the window's drawing thread is.
-struct Exporter {
+pub(crate) struct Exporter {
     shown: Sender<Shown>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Exporter {
+    pub(crate) fn new(shown: Sender<Shown>, thread: std::thread::JoinHandle<()>) -> Self {
+        Self { shown, thread: Some(thread) }
+    }
 }
 
 impl Drop for Exporter {
@@ -220,12 +228,12 @@ fn modes_for_window(width: u32, height: u32, list: &[ModeText]) -> Vec<Mode> {
     std::iter::once(first).chain(rest).collect()
 }
 
-fn modes(list: &[ModeText]) -> Vec<Mode> {
+pub(crate) fn modes(list: &[ModeText]) -> Vec<Mode> {
     list.iter().map(|&(width, height, hertz)| Mode { width, height, hertz }).collect()
 }
 
 /// Modes as the control socket writes them: `1920x1080@60,1280x800@60`.
-fn modes_text(list: &[Mode]) -> String {
+pub(crate) fn modes_text(list: &[Mode]) -> String {
     let each: Vec<_> =
         list.iter().map(|mode| format!("{}x{}@{}", mode.width, mode.height, mode.hertz)).collect();
     each.join(",")
@@ -329,7 +337,7 @@ fn display_changed(
     }
 }
 
-fn send(to_qemu: &Mutex<UnixStream>, answer: Answer) -> io::Result<()> {
+pub(crate) fn send(to_qemu: &Mutex<UnixStream>, answer: Answer) -> io::Result<()> {
     let mut stream = to_qemu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     stream.write_all(&answer.write())
 }
@@ -339,7 +347,7 @@ fn send(to_qemu: &Mutex<UnixStream>, answer: Answer) -> io::Result<()> {
 /// takes its mode from the umask at the bind, so the mask is narrowed for the bind and the mode
 /// set after: the socket is never open to others. The mask is the process's; a file another
 /// thread makes meanwhile is made private too, never more open.
-fn bind_private(path: &Path) -> io::Result<UnixListener> {
+pub(crate) fn bind_private(path: &Path) -> io::Result<UnixListener> {
     let _ = fs::remove_file(path);
     // SAFETY: umask only swaps the process's mask, and the old one is put back.
     let before = unsafe { libc::umask(0o077) };
@@ -480,7 +488,7 @@ fn greet(
         Arc::new(move || {
             let _ = send(&raising, Answer::Interrupt(bypass::transport::VECTOR));
         }),
-        device.frame_source(),
+        Some(device.frame_source()),
         to_show,
     );
     kosm.doorbell(file);
@@ -513,7 +521,7 @@ fn write(device: &mut Device, access: Access, value: u64, odd: &AtomicU64) {
 }
 
 /// Writes a picture to a PPM file, whole or not at all.
-fn save_pixels(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<(), String> {
+pub(crate) fn save_pixels(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<(), String> {
     let partial = path.with_extension("partial");
     let written = File::create(&partial).and_then(|file| {
         let mut file = BufWriter::new(file);
@@ -676,7 +684,7 @@ fn start_trace(device: &Device, control: &Path, seconds: u64) -> io::Result<Stri
 
 /// The mode list for a control socket's `modes`: one mode is a size, as a window's would be,
 /// offered first with the started list's smaller modes behind it; several are the list itself.
-fn modes_asked(rest: &str, started: &[ModeText]) -> Result<Vec<Mode>, String> {
+pub(crate) fn modes_asked(rest: &str, started: &[ModeText]) -> Result<Vec<Mode>, String> {
     match picture::read_modes(rest)?.as_slice() {
         &[(width, height, hertz)] => {
             let mut list = modes_for_window(width.into(), height.into(), started);
@@ -750,8 +758,9 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
     // Declared after the device, so dropped before it.
     let (export_counts, _exporter) = match publisher {
         Some(publisher) => {
-            let (counts, thread) = export::start(publisher, device.frame_source(), wake_export, exported);
-            (Some(counts), Some(Exporter { shown: stop_export, thread: Some(thread) }))
+            let (counts, thread) =
+                export::start(publisher, Some(device.frame_source()), wake_export, exported);
+            (Some(counts), Some(Exporter::new(stop_export, thread)))
         }
         None => (None, None),
     };

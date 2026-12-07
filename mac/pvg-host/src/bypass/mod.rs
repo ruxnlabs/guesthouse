@@ -130,7 +130,9 @@ pub struct Bypass {
     doorbell: Option<OwnedFd>,
     counter_offset: u64,
     running: Option<Consumer>,
-    surfaces: surface::Surfaces,
+    /// The mapper's surfaces, where the process has Apple's device; without it the dylib keeps
+    /// the guest's surfaces itself (protocol 1.9).
+    surfaces: Option<surface::Surfaces>,
     /// The frame export's thread, if the process publishes frames: it is what shows a surface for
     /// Kosmodrom's display (protocol 1.7), so without it the display is not offered.
     export: Option<Sender<Shown>>,
@@ -145,10 +147,10 @@ impl Bypass {
         taker: Taker,
         memory: GuestMemory,
         raise: Raise,
-        source: FrameSource,
+        source: Option<FrameSource>,
         export: Option<Sender<Shown>>,
     ) -> Self {
-        let surfaces = surface::Surfaces::new(source);
+        let surfaces = source.map(surface::Surfaces::new);
         let taken = Arc::new(Taken::new());
         Self {
             taken,
@@ -195,7 +197,7 @@ impl Bypass {
                 raise,
                 self.counter_offset,
                 self.epoch,
-                Some(self.surfaces.callback()),
+                self.surfaces.as_ref().map(surface::Surfaces::callback),
                 self.export.clone(),
                 Arc::clone(&self.taken),
             )

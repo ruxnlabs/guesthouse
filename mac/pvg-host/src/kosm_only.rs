@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! The process's work for a machine whose graphics device has Kosmodrom's part alone
+//! (`--kosm-only`, QEMU's `pvg-fwd` with `kosm-only=on`): no device of Apple's framework is made.
+//!
+//! What a guest of such a machine needs of this process is all Kosmodrom's (Mesa's
+//! `bridge/remote/PROTOCOL.md`, protocol 1.9): its programs' contexts, its surfaces, which the
+//! library keeps itself, and its whole display, frames, cursor and mode list. So there are no
+//! registers to serve: QEMU sends the greeting, the doorbell, SETUP and CLOCK, a reset, and where
+//! the firmware's framebuffer is, and gets interrupts on Kosmodrom's vector back. The frames go to
+//! the frame export (`--frames`), which is the only way such a machine's picture leaves this
+//! process: there is no window.
+//!
+//! The control socket takes `frame PATH`, `modes ...` and `status`, in the words a process with a
+//! device answers them.
+
+use crate::bypass::{self, Bypass, memory, transport};
+use crate::export::{self, Shown, early};
+use crate::guest_ram::{self, Shared};
+use crate::host::{Options, bind_private, modes, modes_asked, modes_text, save_pixels, send};
+use crate::wire::{self, Answer, MESSAGE_BYTES, Request};
+use guesthouse_basics::capped_line::read_capped_line;
+use guesthouse_pvg_sys::{GuestMemory, Mode};
+use std::fs;
+use std::io::{self, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const CONTROL_PATIENCE: Duration = Duration::from_millis(250);
+const LONGEST_REQUEST: usize = 64 * 1024;
+
+/// Waits for QEMU, takes the guest's memory from it and says that Kosmodrom alone is served.
+fn greet(
+    options: &Options,
+    to_show: Sender<Shown>,
+    interrupts: &Arc<AtomicU64>,
+) -> io::Result<(UnixStream, Arc<Mutex<UnixStream>>, GuestMemory, Bypass)> {
+    let taker = bypass::offered()
+        .ok_or_else(|| io::Error::other("--kosm-only, but no libkosm_host.dylib that could be offered"))?;
+    let listener = bind_private(&options.socket)?;
+    eprintln!("pvg-host: waiting for QEMU on {}", options.socket.display());
+    let (mut from_qemu, _) = listener.accept()?;
+    drop(listener);
+    let _ = fs::remove_file(&options.socket);
+
+    let (message, _) = guest_ram::receive(&mut from_qemu)?;
+    let Some(Request::Hello { protocol: wire::PROTOCOL, ranges }) = Request::read(&message) else {
+        return Err(io::Error::other("QEMU's first message is no greeting this process knows"));
+    };
+    if ranges == 0 || ranges > wire::MOST_RANGES {
+        return Err(io::Error::other(format!("QEMU names {ranges} ranges of guest memory")));
+    }
+    let mut shared = Vec::new();
+    for _ in 0..ranges {
+        let (message, file) = guest_ram::receive(&mut from_qemu)?;
+        let (Some(Request::Range { guest_address, length, file_offset }), Some(file)) =
+            (Request::read(&message), file)
+        else {
+            return Err(io::Error::other("a range of guest memory came without its numbers or its file"));
+        };
+        eprintln!("pvg-host: guest memory at {guest_address:#x}, {length:#x} bytes");
+        shared.push(Shared { guest_address, length, file_offset, file });
+    }
+    let memory = guest_ram::map(shared)?;
+    let to_qemu = Arc::new(Mutex::new(from_qemu.try_clone()?));
+    // The firmware may show a picture of the first mode's size.
+    let (width, height) = options.modes.first().map_or((0, 0), |&(width, height, _)| (width, height));
+    to_qemu
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .write_all(&transport::ready_alone(width.into(), height.into()))?;
+    let (message, file) = guest_ram::receive(&mut from_qemu)?;
+    let (true, Some(file)) = (transport::is_doorbell(&message), file) else {
+        return Err(io::Error::other(
+            "QEMU's answer to READY is no doorbell: its device was not made with kosm-only=on",
+        ));
+    };
+    let (raising, raised) = (Arc::clone(&to_qemu), Arc::clone(interrupts));
+    let mut kosm = Bypass::new(
+        taker,
+        memory.clone(),
+        Arc::new(move || {
+            raised.fetch_add(1, Ordering::Relaxed);
+            let _ = send(&raising, Answer::Interrupt(transport::VECTOR));
+        }),
+        None,
+        Some(to_show),
+    );
+    kosm.doorbell(file);
+    Ok((from_qemu, to_qemu, memory, kosm))
+}
+
+/// The firmware's framebuffer as the guest named it, if all of it is guest memory.
+fn early_picture(memory: &GuestMemory, fb: transport::EarlyFb) -> Option<early::Picture> {
+    let bytes = u64::from(fb.width) * u64::from(fb.height) * 4;
+    if !export::Publisher::takes(fb.width, fb.height) || bytes > fb.bytes {
+        return None;
+    }
+    let base = memory::host_pointer(memory, fb.address, bytes)?;
+    Some(early::Picture { base, width: fb.width, height: fb.height, _memory: memory.clone() })
+}
+
+/// Hands the guest a mode list through the kernel block if it has taken the display, and keeps
+/// it as the one wanted either way: a guest that takes the display later is handed it then.
+fn tell_modes(kosm: &Bypass, list: Vec<Mode>, wanted: &mut Vec<Mode>) -> String {
+    let text = format!("{} modes: {}", list.len(), modes_text(&list));
+    let told = kosm.modes(&list);
+    *wanted = list;
+    if told { format!("ok {text}, through Kosmodrom") } else { format!("ok {text}, kept for the guest") }
+}
+
+struct Control<'a> {
+    listener: &'a UnixListener,
+    export: &'a export::Counts,
+    to_export: &'a Sender<Shown>,
+    interrupts: &'a AtomicU64,
+    started: &'a [crate::picture::ModeText],
+}
+
+fn serve_control(control: &Control, kosm: &Bypass, wanted: &mut Vec<Mode>) {
+    let Ok((stream, _)) = control.listener.accept() else { return };
+    let _ = stream.set_read_timeout(Some(CONTROL_PATIENCE));
+    let _ = stream.set_write_timeout(Some(CONTROL_PATIENCE));
+    let Ok(Some(line)) = read_capped_line(&mut BufReader::new(&stream), LONGEST_REQUEST) else { return };
+    let (word, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
+    let answer = match word {
+        "" => return,
+        "frame" if !rest.is_empty() => {
+            let (answer, copied) = mpsc::channel();
+            match control
+                .to_export
+                .send(Shown::Copy(answer))
+                .ok()
+                .and_then(|()| copied.recv_timeout(CONTROL_PATIENCE).ok())
+            {
+                Some(Some((width, height, pixels))) => save_pixels(Path::new(rest), width, height, &pixels)
+                    .map_or_else(|why| format!("error {why}"), |()| format!("ok {width} {height}")),
+                _ => "none: the guest has shown no picture yet".to_owned(),
+            }
+        }
+        "modes" => match modes_asked(rest, control.started) {
+            Ok(list) => tell_modes(kosm, list, wanted),
+            Err(why) => format!("error {why}"),
+        },
+        "status" => {
+            let size = control.export.size.load(Ordering::Relaxed);
+            format!(
+                "ok picture {}x{} presented 0 read 0 frames {} drawn 0 interrupts {} refused 0 spoiled false{} device none",
+                size >> 32,
+                size & u64::from(u32::MAX),
+                control.export.shown.load(Ordering::Relaxed),
+                control.interrupts.load(Ordering::Relaxed),
+                control.export.line(),
+            )
+        }
+        _ => "error the commands are: frame PATH, modes WxH@R[,WxH@R...], status".to_owned(),
+    };
+    let _ = writeln!(&stream, "{answer}");
+}
+
+/// Runs until QEMU goes, which is a guest's ordinary end.
+pub fn run(options: &Options) -> io::Result<()> {
+    // The name first: one another process has already is a mistake to hear of before QEMU starts.
+    let Some(name) = options.frames.as_deref() else {
+        return Err(io::Error::other("--kosm-only wants --frames: the frames are its only picture"));
+    };
+    let publisher = export::Publisher::open(name).map_err(io::Error::other)?;
+    eprintln!("pvg-host: frames are published as {name}");
+    let (to_export, exported) = mpsc::channel();
+    let interrupts = Arc::new(AtomicU64::new(0));
+    let (mut from_qemu, to_qemu, memory, mut kosm) = greet(options, to_export.clone(), &interrupts)?;
+    eprintln!("pvg-host: no device of Apple's is made: this machine's device has Kosmodrom alone");
+    let (counts, thread) = export::start(publisher, None, to_export.clone(), exported);
+    // Ended and joined when the loop ends, before Kosmodrom goes.
+    let _exporter = crate::host::Exporter::new(to_export.clone(), thread);
+    let control_listener = match &options.control {
+        Some(path) => Some(bind_private(path)?),
+        None => None,
+    };
+    let mut wanted = modes(&options.modes);
+    let mut waiting = [
+        libc::pollfd { fd: from_qemu.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        libc::pollfd {
+            fd: control_listener.as_ref().map_or(-1, |listener| listener.as_raw_fd()),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd { fd: kosm.display_fd(), events: libc::POLLIN, revents: 0 },
+    ];
+    loop {
+        // SAFETY: the array holds its entries for as long as the call runs, and a descriptor of
+        // -1 is one `poll` skips.
+        let ready = unsafe { libc::poll(waiting.as_mut_ptr(), waiting.len() as _, -1) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if waiting[1].revents != 0
+            && let Some(listener) = &control_listener
+        {
+            let control = Control {
+                listener,
+                export: &counts,
+                to_export: &to_export,
+                interrupts: &interrupts,
+                started: &options.modes,
+            };
+            serve_control(&control, &kosm, &mut wanted);
+        }
+        if waiting[2].revents != 0 && kosm.display_taken() {
+            let told = kosm.modes(&wanted);
+            eprintln!(
+                "pvg-host: kosm: the guest's display is all Kosmodrom's: {} modes {}",
+                wanted.len(),
+                if told { "written for it" } else { "NOT written" }
+            );
+        }
+        if waiting[0].revents == 0 {
+            continue;
+        }
+        let mut message = [0u8; MESSAGE_BYTES];
+        match from_qemu.read_exact(&mut message) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                eprintln!("pvg-host: QEMU has gone");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        }
+        if let Some(fb) = transport::early_fb(&message) {
+            // The guest's words: a framebuffer that is not all guest memory is none.
+            let picture = fb.and_then(|fb| early_picture(&memory, fb));
+            eprintln!(
+                "pvg-host: the firmware's picture: {}",
+                match (&picture, fb) {
+                    (Some(picture), _) => format!("{} by {}", picture.width, picture.height),
+                    (None, Some(fb)) => format!("{fb:?} is not taken"),
+                    (None, None) => "over".to_owned(),
+                }
+            );
+            let _ = to_export.send(Shown::Early(picture));
+            continue;
+        }
+        match Request::read(&message) {
+            Some(Request::Reset) => {
+                kosm.reset();
+                let _ = to_export.send(Shown::Early(None));
+                send(&to_qemu, Answer::Reply(0))?;
+            }
+            // This device has no registers of its own to read or write.
+            Some(Request::Read(_) | Request::Write(..)) => send(&to_qemu, Answer::Reply(0))?,
+            None if kosm.message(&message) => {}
+            _ => return Err(io::Error::other("QEMU sent a message this process doesn't know")),
+        }
+    }
+}

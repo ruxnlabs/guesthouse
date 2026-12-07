@@ -16,8 +16,12 @@ const READY: u32 = 0x82;
 const DOORBELL: u32 = 6;
 const SETUP: u32 = 7;
 const CLOCK: u32 = 8;
+const EARLY_FB: u32 = 9;
 /// READY's third number: this process takes Kosmodrom.
 const READY_KOSM: u64 = 1;
+/// READY's third number, with the bit above: this process has no device, Kosmodrom alone (QEMU's
+/// patch 0015, `kosm-only=on`).
+const READY_ONLY: u64 = 2;
 /// Kosmodrom's MSI vector.
 pub const VECTOR: u32 = 2;
 
@@ -45,6 +49,39 @@ pub fn ready(device_bytes: u64, mapper_bytes: u64, kosm: bool) -> [u8; MESSAGE_B
     bytes[16..24].copy_from_slice(&mapper_bytes.to_le_bytes());
     bytes[24..32].copy_from_slice(&(if kosm { READY_KOSM } else { 0 }).to_le_bytes());
     bytes
+}
+
+/// READY of a process that has no device of Apple's and serves Kosmodrom alone: no register
+/// bytes, and in their place the size of the picture the firmware may show (0 by 0 for none).
+pub fn ready_alone(width: u32, height: u32) -> [u8; MESSAGE_BYTES] {
+    let mut bytes = [0; MESSAGE_BYTES];
+    bytes[0..4].copy_from_slice(&READY.to_le_bytes());
+    bytes[8..16].copy_from_slice(&(u64::from(width) | u64::from(height) << 32).to_le_bytes());
+    bytes[24..32].copy_from_slice(&(READY_KOSM | READY_ONLY).to_le_bytes());
+    bytes
+}
+
+/// The firmware's framebuffer on a device with Kosmodrom alone, as the guest named it: where it
+/// is in guest memory, its size and its bytes. All of it is the guest's word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EarlyFb {
+    pub address: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+}
+
+/// EARLY_FB: `Some(None)` says the firmware's picture is over, `None` another message.
+pub fn early_fb(message: &[u8; MESSAGE_BYTES]) -> Option<Option<EarlyFb>> {
+    (word32(message, 0) == EARLY_FB).then(|| {
+        let (address, size) = (word64(message, 8), word64(message, 16));
+        (address != 0).then_some(EarlyFb {
+            address,
+            width: size as u32,
+            height: (size >> 32) as u32,
+            bytes: word64(message, 24),
+        })
+    })
 }
 
 /// Whether a message is DOORBELL (its file comes with it).
@@ -87,6 +124,14 @@ mod tests {
         );
         assert!(!is_doorbell(&message));
         assert_eq!(word64(&ready(1, 2, true), 24), 1);
+        let alone = ready_alone(1280, 800);
+        assert_eq!((word64(&alone, 8), word64(&alone, 16), word64(&alone, 24)), (800 << 32 | 1280, 0, 3));
+        message[0..4].copy_from_slice(&EARLY_FB.to_le_bytes());
+        message[16..24].copy_from_slice(&(800u64 << 32 | 1280).to_le_bytes());
+        let shown = EarlyFb { address: 0x1_2345_c000, width: 1280, height: 800, bytes: 0x8000 };
+        assert_eq!(early_fb(&message), Some(Some(shown)));
+        message[8..16].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(early_fb(&message), Some(None));
         assert_eq!(word64(&ready(1, 2, false), 24), 0);
     }
 }

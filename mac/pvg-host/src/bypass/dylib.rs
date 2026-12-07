@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Kosmodrom's real consumer: `libkosm_host.dylib`, built from Mesa's
 //! `src/kosmickrisp/bridge/remote/host/` (its C interface is `kosm_host.h` there, ABI 2, with the
-//! display's `show` and `kosm_host_shown`, and since protocol 1.8 `display` and `kosm_host_modes`,
-//! where the dylib has them). A
+//! display's `show` and `kosm_host_shown`, since protocol 1.8 `display` and `kosm_host_modes`, and
+//! since 1.9 `kosm_host_own_surface_texture` for surfaces the dylib keeps itself, where the dylib
+//! has them). A
 //! `libkosm_host.dylib` beside this program (an app's `Contents/Helpers/`) is taken, since the
 //! app's agent starts this program with launchd's environment, where no variable of ours can be
 //! put for one machine; its pipeline archive is then `kosm/kosm-pipelines.mtl4archive` in the app's
@@ -20,6 +21,7 @@ use super::surface::RetainFn;
 use super::transport::Setup;
 use super::{Raise, Taken};
 use crate::export::{Show, ShowTold, Shown};
+use crate::own;
 use guesthouse_pvg_sys::{Glyph, GuestMemory, Mode, ShownSurface};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -131,20 +133,39 @@ type StopFn = unsafe extern "C" fn(*mut c_void);
 type StatsFn = unsafe extern "C" fn(*mut c_void, *mut Stats);
 type ShownFn = unsafe extern "C" fn(*mut c_void, u64, c_int);
 type ModesFn = unsafe extern "C" fn(*mut c_void, *const u64, u32);
+type OwnTextureFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32) -> *mut c_void;
 
 /// The way an answer to a shown surface takes to the dylib (`kosm_host_shown`), open while the
 /// dylib runs. The export's thread answers through it, and may still hold it when the dylib has
 /// been stopped: the answer then goes nowhere.
 #[derive(Default)]
-struct Gate(Mutex<Option<(ShownFn, Handle)>>);
+struct Gate(Mutex<Option<(ShownFn, Option<OwnTextureFn>, Handle)>>);
 
 impl Gate {
     fn tell(&self, seq: u64, shown: bool) {
         let open = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((told, host)) = &*open {
+        if let Some((told, _, host)) = &*open {
             // SAFETY: the host is live while the gate holds it: `Running` shuts the gate, under
             // this lock, before it stops the dylib.
             unsafe { told(host.0, seq, c_int::from(shown)) };
+        }
+    }
+
+    /// The dylib's texture over a surface it keeps itself (protocol 1.9), if it keeps one under
+    /// this id with these words; the dylib has checked them against the surface.
+    fn texture(&self, surface: ShownSurface) -> Option<own::Texture> {
+        let open = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (_, Some(texture), host) = open.as_ref()? else { return None };
+        // SAFETY: the host is live while the gate holds it, and the call hands back a hold of the
+        // caller's own or null.
+        unsafe {
+            own::Texture::from_retained(texture(
+                host.0,
+                surface.mapping,
+                surface.width,
+                surface.height,
+                surface.pitch,
+            ))
         }
     }
 }
@@ -306,12 +327,17 @@ unsafe extern "C" fn show(
     // SAFETY: as in `map`.
     let shared = unsafe { &*(user as *const Shared) };
     let gate = Arc::clone(&shared.gate);
-    let told: ShowTold = Arc::new(move |seq, shown| gate.tell(seq, shown));
     let surface = ShownSurface { mapping, width, height, pitch };
-    let sent = shared.export.as_ref().is_some_and(|export| {
-        let export = export.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        export.send(Shown::Surface(Show { surface, seq, told: Arc::clone(&told) })).is_ok()
-    });
+    // One the dylib keeps itself comes with the dylib's texture over it; without that texture
+    // there is nothing to show it from.
+    let texture = (mapping & own::OWN != 0).then(|| gate.texture(surface).map(Arc::new));
+    let told: ShowTold = Arc::new(move |seq, shown| gate.tell(seq, shown));
+    let sent = !matches!(texture, Some(None))
+        && shared.export.as_ref().is_some_and(|export| {
+            let export = export.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let show = Show { surface, seq, told: Arc::clone(&told), texture: texture.flatten() };
+            export.send(Shown::Surface(show)).is_ok()
+        });
     if !sent {
         told(seq, false);
     }
@@ -438,6 +464,9 @@ struct Symbols {
     /// `kosm_host_modes`, which a dylib has since protocol 1.8: without it the display is not
     /// offered whole.
     modes: Option<ModesFn>,
+    /// `kosm_host_own_surface_texture`, which a dylib has since protocol 1.9: without it a surface
+    /// the dylib keeps itself cannot be shown.
+    own_texture: Option<OwnTextureFn>,
 }
 
 /// Loads the dylib at `path` (again: the loader hands back the same one) and checks its interface.
@@ -463,6 +492,7 @@ fn load(path: &std::ffi::OsStr) -> Result<Symbols, String> {
         stats: symbol(handle, c"kosm_host_stats")?,
         shown: symbol(handle, c"kosm_host_shown").ok(),
         modes: symbol(handle, c"kosm_host_modes").ok(),
+        own_texture: symbol(handle, c"kosm_host_own_surface_texture").ok(),
     })
 }
 
@@ -497,7 +527,7 @@ pub fn start(
     let kernel_block = memory::host_pointer(memory, setup.kernel_block, setup.kernel_block_bytes)
         .ok_or("the kernel block is no guest memory")?;
 
-    let Symbols { start, stop, stats, shown, modes } = load(path)?;
+    let Symbols { start, stop, stats, shown, modes, own_texture } = load(path)?;
     let gate = Arc::new(Gate::default());
     // Only with both ends: someone to show a surface, and a dylib that takes the answer.
     let export = export.filter(|_| shown.is_some()).map(Mutex::new);
@@ -528,7 +558,9 @@ pub fn start(
         naps: tuning("GUESTHOUSE_KOSM_NAPS"),
         pad0: 0,
         archive_path: archive.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
-        retain_surface: Some(retain_surface),
+        // Without a mapper a surface of its is refused, and the dylib keeps the guest's itself.
+        retain_surface: surfaces
+            .map(|_| retain_surface as unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void),
         show: shows.then_some(show as ShowFn),
         display: modes.map(|_| display as DisplayFn),
     };
@@ -539,7 +571,8 @@ pub fn start(
         return Err("kosm_host_start refused (its log says why)".into());
     }
     if let Some(shown) = shown.filter(|_| shows) {
-        *gate.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((shown, Handle(host)));
+        *gate.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((shown, own_texture, Handle(host)));
         let whole = if modes.is_some() { ", whole (frames, cursor, modes)" } else { "" };
         eprintln!("pvg-host: kosm: the display is offered{whole}");
     }

@@ -45,6 +45,9 @@
 //!   then never made the Mac's active app. `--power SOCKET` gives a window without input QEMU's
 //!   monitor socket for its close button alone: in every mode the close presses the guest's power
 //!   button, and the window stays until QEMU has gone.
+//! - `kosm_only`: with `--kosm-only`, a machine whose device has Kosmodrom's part alone (QEMU's
+//!   `pvg-fwd` with `kosm-only=on`): no device of Apple's framework is made, and the picture goes
+//!   out through `--frames` only.
 //! - `bypass`: Kosmodrom, a second way for a Linux guest's Vulkan to the GPU, beside the device;
 //!   on when `libkosm_host.dylib` lies beside this program.
 //! - `export`: the guest's pictures for other processes, with `--frames`, from a thread of
@@ -77,6 +80,12 @@ mod host;
 mod input;
 #[cfg(target_os = "macos")]
 mod keys;
+/// The process's work for a machine whose device has Kosmodrom's part alone.
+#[cfg(target_os = "macos")]
+mod kosm_only;
+/// Surfaces Kosmodrom's library keeps itself, copied for the frame export with no device.
+#[cfg(target_os = "macos")]
+mod own;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod picture;
 #[cfg(target_os = "macos")]
@@ -114,7 +123,7 @@ pub fn options(arguments: impl IntoIterator<Item = String>) -> Result<(Options, 
     let mut arguments = arguments.into_iter();
     let (mut socket, mut control, mut name) = (None, None, "Guesthouse".to_owned());
     let (mut window, mut input, mut test, mut power) = (false, None, false, None);
-    let mut frames = None;
+    let (mut frames, mut kosm_only) = (None, false);
     let mut modes = picture::read_modes(DEFAULT_MODES)?;
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or_else(|| format!("{argument} wants a value\n{USAGE}"));
@@ -128,6 +137,7 @@ pub fn options(arguments: impl IntoIterator<Item = String>) -> Result<(Options, 
             "--input-test" => test = true,
             "--power" => power = Some(value()?.into()),
             "--frames" => frames = Some(value()?),
+            "--kosm-only" => kosm_only = true,
             _ => return Err(USAGE.to_owned()),
         }
     }
@@ -145,7 +155,10 @@ pub fn options(arguments: impl IntoIterator<Item = String>) -> Result<(Options, 
         (true, None, true) => return Err(format!("--input-test wants --input\n{USAGE}")),
     };
     let monitor = input.or(power);
-    Ok((Options { socket: socket.ok_or(USAGE)?, control, name, modes, monitor, frames }, taking))
+    if kosm_only && (taking.is_some() || frames.is_none()) {
+        return Err(format!("--kosm-only shows its picture through --frames alone, with no window\n{USAGE}"));
+    }
+    Ok((Options { socket: socket.ok_or(USAGE)?, control, name, modes, monitor, frames, kosm_only }, taking))
 }
 
 /// Serves one guest until QEMU goes, with no window or with one that takes no input, as the
@@ -160,6 +173,9 @@ pub fn run(options: Options, with_window: bool) -> Result<(), String> {
 /// button asked the guest to power down. On a Mac a window wants the process's first thread.
 #[cfg(target_os = "macos")]
 pub fn serve(options: Options, taking: Option<Taking>) -> Result<(), String> {
+    if options.kosm_only {
+        return kosm_only::run(&options).map_err(|error| error.to_string());
+    }
     let Some(taking) = taking else {
         return host::run(&options, None).map_err(|error| error.to_string());
     };
