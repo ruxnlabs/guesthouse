@@ -3352,6 +3352,7 @@ dependencies = [
 name = "guesthouse-screen-windows"
 version = "0.16.2"
 dependencies = [
+ "guesthouse-basics",
  "guesthouse-frames-core",
  "guesthouse-hcs",
  "guesthouse-mcp-core",

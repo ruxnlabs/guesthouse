@@ -12,6 +12,10 @@ license.workspace = true
 name = "guesthouse-viewer"
 path = "src/bin/guesthouse-viewer.rs"
 
+[dependencies]
+# Where the viewer's window opens and how big, per machine (`window_state`), which the hosts share.
+guesthouse-basics.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 # The frame messages and their wire, and the viewer's side of them (`guest_view`).
 guesthouse-frames-core.workspace = true
