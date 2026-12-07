@@ -98,6 +98,25 @@ test_a_script_as_guesthouse_prints_it_gives_this_vms_words() {
         { expect "the global channel doesn't name its owner"; return 1; }
 }
 
+# Guesthouse makes the run folder's notes folder on the same line, as it prints it since 0.13.0.
+test_a_run_folder_made_with_its_notes_folder_is_found() {
+    make_words_of "$(printed_script /run/user/1000/guesthouse/run /dev/shm/gpupv-ram /dev/shm/gpupv-window |
+        sed 's|^mkdir -p \(.*\)$|mkdir -p \1 \1-notes|')"
+    [ "$status" -eq 0 ] || { expect "exit $status, not 0"; return 1; }
+    grep -qx -e '-chardev socket,id=gpv,path=/run/user/1000/guesthouse/run-1/vgpu.sock,reconnect-ms=500' "$T/out" ||
+        { expect "the run folder isn't this slot's"; return 1; }
+}
+
+# Only the run folder's own notes folder beside it, and nothing more on the line.
+test_a_run_folder_made_with_another_folder_is_refused() {
+    for second in /run/user/1000/guesthouse/run-2 '/run/user/1000/guesthouse/run-notes /tmp/x' '-notes'; do
+        make_words_of "$(printed_script /run/user/1000/guesthouse/run /dev/shm/r /dev/shm/w |
+            sed "s|^mkdir -p \\(.*\\)\$|mkdir -p \\1 $second|")"
+        [ "$status" -ne 0 ] || { expect "it took mkdir -p with $second"; return 1; }
+        grep -q "printed a script this doesn't know" "$T/out" || { expect "it didn't say why, with $second"; return 1; }
+    done
+}
+
 # Each of the three values with something in it that is no part of a path, which would end a pattern of sed's
 # and begin a command of its own.
 test_a_run_folder_with_more_in_it_is_refused() {

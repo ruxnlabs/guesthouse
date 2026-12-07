@@ -209,7 +209,10 @@ free_slot() {
 
 # The GPU's words from the printed script, with this VM's run folder and memory files in place of the printed ones.
 make_words() {
-    printed_run=$(printf '%s\n' "$printed" | sed -n 's|^mkdir -p \(/.*/guesthouse/run[-0-9]*\)$|\1|p' | head -n 1)
+    # Since 0.13.0 Guesthouse makes the run folder's notes folder on the same line: mkdir -p RUN RUN-notes.
+    printed_run=$(printf '%s\n' "$printed" |
+        sed -n -e 's|^mkdir -p \(/.*/guesthouse/run[-0-9]*\)$|\1|p' \
+            -e 's|^mkdir -p \(/[^ ]*/guesthouse/run[-0-9]*\) \1-notes$|\1|p' | head -n 1)
     printed_ram_file=$(printf '%s\n' "$printed" | sed -n 's/^ *GUESTHOUSE_RAM_FILE=\([^ ]*\) \\$/\1/p')
     printed_window_file=$(printf '%s\n' "$printed" | sed -n 's/^ *GUESTHOUSE_WINDOW_FILE=\([^ ]*\) \\$/\1/p')
     printed_ram=$(printf '%s\n' "$printed" | sed -n 's/^ *GUESTHOUSE_RAM=\([^ ]*\) \\$/\1/p')
