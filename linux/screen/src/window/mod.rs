@@ -7,6 +7,7 @@ mod look;
 mod opening;
 mod screen_hdr;
 mod screen_id;
+mod size;
 mod start_over;
 mod watch;
 
@@ -22,9 +23,10 @@ use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::screen::app_request::{AppRequest, ask_app};
 use guesthouse_app_core::screen::open_mark::OpenMark;
-use guesthouse_app_core::settings::{Fields, read_prefs, write_prefs};
+use guesthouse_app_core::settings::{read_prefs, write_prefs};
 use guesthouse_app_core::tasks::launch;
-use serde_json::{Value, json};
+use guesthouse_basics::window_state::SavedWindow;
+use serde_json::Value;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -33,18 +35,8 @@ use std::thread;
 /// The machine the screen shows, which its parts share and change.
 pub type MachineHandle = Rc<RefCell<Machine>>;
 
-const DEFAULT_SIZE: (i32, i32) = (1120, 720);
-const SMALLEST_WINDOW: (i32, i32) = (360, 300);
 const TOAST_SECONDS: u32 = 6;
 const PROBLEM_SECONDS: u32 = 10;
-/// The preferences that say how the screen's window was last, apart from the app's own window.
-const WIDTH: &str = "screen_width";
-const HEIGHT: &str = "screen_height";
-const MAXIMIZED: &str = "screen_maximized";
-/// The app's own window's size, which a screen's window takes until it has a size of its own: the
-/// screen was a page of that window once.
-const APP_WIDTH: &str = "width";
-const APP_HEIGHT: &str = "height";
 
 struct Inner {
     context: Arc<Context>,
@@ -54,6 +46,8 @@ struct Inner {
     /// The machine's file as last read or saved, which a change is saved onto.
     known: RefCell<Machine>,
     page: RefCell<Option<ScreenPage>>,
+    /// How the window opened, which its size and state are saved onto as it closes.
+    opened: SavedWindow,
     /// Held while the window is open, for the app to see it is (`guesthouse_app_core::screen`).
     open_mark: RefCell<Option<OpenMark>>,
     /// Held while the screen has the machine's frames, so that no app windows viewer starts.
@@ -67,11 +61,6 @@ struct Inner {
 #[derive(Clone)]
 pub struct Window(Rc<Inner>);
 
-fn saved_size(prefs: &Fields, names: [&str; 2], smallest: i32, default: i32) -> i32 {
-    let saved = names.iter().find_map(|name| prefs.get(*name).and_then(Value::as_i64));
-    saved.map_or(default, |size| (size as i32).max(smallest))
-}
-
 impl Window {
     /// The window for this machine, not shown yet. `open_mark` says the screen is open, and goes with
     /// the window.
@@ -82,12 +71,14 @@ impl Window {
         open_mark: Option<OpenMark>,
     ) -> Self {
         let prefs = read_prefs(&context);
+        let (opened, words) = size::opening(&context, &machine.id, &prefs);
+        let _ = write_log(&context, &words);
         let window = adw::ApplicationWindow::builder()
             .application(application)
             .title(&machine.name)
-            .default_width(saved_size(&prefs, [WIDTH, APP_WIDTH], SMALLEST_WINDOW.0, DEFAULT_SIZE.0))
-            .default_height(saved_size(&prefs, [HEIGHT, APP_HEIGHT], SMALLEST_WINDOW.1, DEFAULT_SIZE.1))
-            .maximized(prefs.get(MAXIMIZED) == Some(&Value::Bool(true)))
+            .default_width(opened.width as i32)
+            .default_height(opened.height as i32)
+            .maximized(opened.maximized)
             .build();
         let toasts = adw::ToastOverlay::new();
         window.set_content(Some(&toasts));
@@ -98,6 +89,7 @@ impl Window {
             known: RefCell::new(machine.clone()),
             machine: Rc::new(RefCell::new(machine)),
             page: RefCell::default(),
+            opened,
             open_mark: RefCell::new(open_mark),
             screen_mark: RefCell::default(),
             host_key_down: Cell::new(false),
@@ -136,15 +128,13 @@ impl Window {
     }
 
     fn remember_size(&self) {
-        let window = &self.0.window;
-        if !window.is_fullscreen() {
-            let maximized = window.is_maximized();
-            let mut fields = json!({ MAXIMIZED: maximized });
-            if !maximized {
-                fields[WIDTH] = window.width().into();
-                fields[HEIGHT] = window.height().into();
-            }
-            self.remember(fields);
+        let window = self.0.window.upcast_ref::<gtk::Window>();
+        let id = self.0.machine.borrow().id.clone();
+        if let Err(failure) = size::remember(&self.0.context, &id, window, self.0.opened) {
+            let _ = write_log(
+                &self.0.context,
+                &format!("screen: could not remember the window's size: {failure}"),
+            );
         }
     }
 
