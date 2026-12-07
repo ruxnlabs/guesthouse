@@ -37,4 +37,4 @@ pub mod viewer;
 mod window;
 #[cfg(windows)]
 pub mod window_input;
-pub mod window_state;
+pub use guesthouse_basics::window_state;
