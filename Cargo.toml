@@ -23,8 +23,8 @@ members = [
 ]
 # A copy of a crate with a fix of ours, used in place of the published one (see [patch.crates-io]).
 exclude = ["vendor/xattr"]
-# The app and the screen need GTK's development files, which nothing else here does. Build them with
-# `-p guesthouse-app -p guesthouse-screen`.
+# The app needs GPUI's development files and the screen and the GTK app GTK's, which nothing else here
+# does. Build them with `-p guesthouse-app -p guesthouse-screen -p guesthouse-app-gtk`.
 default-members = [
     "shared/account",
     "shared/answers",

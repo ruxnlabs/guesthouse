@@ -5,8 +5,8 @@
 //! (`automatic`, `tide`, `kde` or `system`):
 //!
 //! ```sh
-//! cargo build -p guesthouse-app --features preview
-//! GUESTHOUSE_APP_PREVIEW=home GUESTHOUSE_APP_LOOK=tide target/debug/guesthouse
+//! cargo build -p guesthouse-app-gtk --features preview
+//! GUESTHOUSE_APP_PREVIEW=home GUESTHOUSE_APP_LOOK=tide target/debug/guesthouse-gtk
 //! ```
 //!
 //! `home` is the library with a machine in each state: running, needing the user, failed and off.

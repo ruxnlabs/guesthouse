@@ -1,10 +1,10 @@
 //! `guesthouse`: the desktop app.
 
-use guesthouse_app::application;
-use guesthouse_app::{gpu_reset, installer};
 use guesthouse_app_core::paths::Paths;
 use guesthouse_app_core::screen::app_request::AppRequest;
 use guesthouse_app_core::screen::{FORWARDED, PROGRAM};
+use guesthouse_app_gtk::application;
+use guesthouse_app_gtk::{gpu_reset, installer};
 use guesthouse_screen::gdk_flags;
 use std::env;
 use std::os::unix::process::CommandExt;

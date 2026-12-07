@@ -128,7 +128,9 @@ mod tests {
     /// `-symbolic` file whatever it says, so the one file needs both.
     #[test]
     fn the_icon_takes_the_panels_colour() {
-        let svg = include_str!("../data/icons/hicolor/symbolic/apps/io.github.xnixy.Guesthouse-symbolic.svg");
+        let svg = include_str!(
+            "../../app/data/icons/hicolor/symbolic/apps/io.github.xnixy.Guesthouse-symbolic.svg"
+        );
         assert!(svg.contains(r#"id="current-color-scheme""#));
         assert_eq!(
             svg.matches("<path").count(),

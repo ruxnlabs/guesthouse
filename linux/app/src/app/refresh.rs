@@ -1,0 +1,111 @@
+//! The look at what is running, each second, on a job's thread: each machine's status, what tasks or
+//! `guesthouse-vm` saved, the pictures the screens left, and every third second the checks for a VM
+//! left paused, rebooted, or leaving things behind. The GTK app's `window/refresh.rs`, without GTK.
+//! What the controller does with it is `library.rs`.
+
+use guesthouse_app_core::actions::rebooted;
+use guesthouse_app_core::app_windows::open_windows::{OpenProgram, open_in};
+use guesthouse_app_core::context::Context;
+use guesthouse_app_core::machine::{Kind, Machine, load_all};
+use guesthouse_app_core::process_stat::Seen;
+use guesthouse_app_core::processes::all_leftovers;
+use guesthouse_app_core::screen::thumbnail_file;
+use guesthouse_app_core::slots;
+use guesthouse_app_core::tasks::{State, Status, free_slot, is_paused, status_since};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::time::SystemTime;
+
+/// Seconds between looks at QEMU's run state and at what a VM left behind.
+pub const CHECK_TICKS: u32 = 3;
+
+/// What the controller keeps between looks.
+#[derive(Default)]
+pub struct Watch {
+    pub reading: bool,
+    pub ticks: u32,
+    pub paused_before: BTreeSet<String>,
+    /// The machines that were up at the last look, their slots and their QEMUs.
+    pub running_before: BTreeMap<String, (u8, Seen)>,
+    pub leftovers_before: BTreeMap<u8, u64>,
+    /// Whether the machines have been looked at once. What a machine said before the app started is
+    /// old news: it shows, and nothing announces it again.
+    pub looked: bool,
+    /// The count of the app's own machine saves when the look began.
+    pub writes_at_look: u64,
+}
+
+/// What was asked of the look.
+pub struct Asked {
+    pub machines: Vec<Machine>,
+    pub running_before: BTreeMap<String, (u8, Seen)>,
+    pub checked: bool,
+    /// When each machine's picture was written, as last seen; a newer one is read.
+    pub pictures_before: BTreeMap<String, SystemTime>,
+    pub writes_at_look: u64,
+}
+
+pub struct Report {
+    pub statuses: BTreeMap<String, Status>,
+    pub paused: Vec<Machine>,
+    pub left: BTreeMap<u8, u64>,
+    pub rebooted: Vec<Machine>,
+    pub checked: bool,
+    pub saved: Vec<Machine>,
+    pub vm_running: bool,
+    /// Throwaway copies that had run and stopped, and were deleted as they were made to be.
+    pub deleted: Vec<String>,
+    /// The programs with app windows open, of each running Windows machine that has any.
+    pub open_windows: BTreeMap<String, Vec<OpenProgram>>,
+    /// Each picture written since the last look: when, and its PNG.
+    pub pictures: BTreeMap<String, (SystemTime, Vec<u8>)>,
+    pub writes_at_look: u64,
+}
+
+pub fn look(context: &Context, asked: Asked) -> Report {
+    let Asked { machines, running_before, checked, pictures_before, writes_at_look } = asked;
+    let status = |machine: &Machine| status_since(context, machine, running_before.get(&machine.id).copied());
+    let statuses: BTreeMap<String, Status> =
+        machines.iter().map(|machine| (machine.id.clone(), status(machine))).collect();
+    let slot_of = |machine: &Machine| statuses[&machine.id].slot.map(slots::number);
+    let is_idle_gpu = |machine: &&Machine| {
+        let found = &statuses[&machine.id];
+        found.state == State::Running && !found.busy && machine.has_gpu()
+    };
+    let running: Vec<&Machine> = machines.iter().filter(is_idle_gpu).collect();
+    let paused = |machine: &&&Machine| {
+        checked && context.run_state(slot_of(machine)).is_some_and(|state| is_paused(&state))
+    };
+    let restarted = |machine: &&&Machine| checked && rebooted(context, slot_of(machine));
+    let idle = !statuses.values().any(|found| found.busy);
+    let open_windows = machines
+        .iter()
+        .filter(|machine| machine.kind == Kind::Windows)
+        .filter_map(|machine| {
+            let found = statuses.get(&machine.id).filter(|found| found.state == State::Running)?;
+            let open = open_in(context, slots::number(found.slot?));
+            (!open.is_empty()).then(|| (machine.id.clone(), open))
+        })
+        .collect();
+    let new_picture = |machine: &Machine| {
+        let file = thumbnail_file(context, machine);
+        let written = fs::metadata(&file).and_then(|found| found.modified()).ok()?;
+        if pictures_before.get(&machine.id) == Some(&written) {
+            return None;
+        }
+        Some((machine.id.clone(), (written, fs::read(&file).ok()?)))
+    };
+    Report {
+        pictures: machines.iter().filter_map(new_picture).collect(),
+        open_windows,
+        paused: running.iter().filter(paused).map(|machine| (**machine).clone()).collect(),
+        rebooted: running.iter().filter(restarted).map(|machine| (**machine).clone()).collect(),
+        left: if checked && idle && !machines.is_empty() { all_leftovers(context) } else { BTreeMap::new() },
+        deleted: guesthouse_app_core::throwaway::delete_finished(context),
+        saved: load_all(context).0,
+        vm_running: free_slot(context).is_none(),
+        checked,
+        statuses,
+        writes_at_look,
+    }
+}

@@ -3,7 +3,7 @@
 # Nothing appears on the desktop and nothing touches the GPU. Usage: page-shots.sh FOLDER [HOME]
 # HOME is a folder whose files go into the scratch home first: a desktop's gtk.css, say, or the
 # app's preferences (.config/guesthouse/app.json).
-# Needs a build first: cargo build -p guesthouse-app --example page_shots --bins
+# Needs a build first: cargo build -p guesthouse-app-gtk --example page_shots --bins
 set -e
 FOLDER=$(realpath -m "${1:?usage: page-shots.sh FOLDER}")
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)

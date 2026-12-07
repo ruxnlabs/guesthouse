@@ -1,5 +1,5 @@
 //! Walks the app's pages on a scratch store, and saves a picture of each. It's for checking pages by
-//! eye on a backend that draws in software: see `linux/app/page-shots.sh`. Each check prints PASS or FAIL.
+//! eye on a backend that draws in software: see `linux/app-gtk/page-shots.sh`. Each check prints PASS or FAIL.
 //!
 //! Usage: `page_shots FOLDER`, with the store and the XDG folders already pointing somewhere harmless.
 
@@ -12,12 +12,12 @@ mod screen_here;
 
 use adw::prelude::*;
 use gtk::glib;
-use guesthouse_app::application::application;
-use guesthouse_app::settings::SettingsDialog;
-use guesthouse_app::window::{MachineHandle, Window};
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::library::{NewMachine, create};
 use guesthouse_app_core::machine::{Drive, Kind, Machine};
+use guesthouse_app_gtk::application::application;
+use guesthouse_app_gtk::settings::SettingsDialog;
+use guesthouse_app_gtk::window::{MachineHandle, Window};
 use std::cell::Cell;
 use std::env;
 use std::fs;
@@ -725,7 +725,7 @@ async fn update_banner(window: Window, context: Arc<Context>, folder: PathBuf, f
 /// Every look's stylesheet, dark and light, with glass and without, is read by GTK whole: a
 /// property GTK doesn't have would be an error here.
 fn every_look_parses(failures: &Cell<u32>) {
-    for (name, text) in guesthouse_app::theme::stylesheet::every_look() {
+    for (name, text) in guesthouse_app_gtk::theme::stylesheet::every_look() {
         let provider = gtk::CssProvider::new();
         let errors = Rc::new(Cell::new(0));
         let counting = errors.clone();
@@ -744,7 +744,7 @@ fn every_look_parses(failures: &Cell<u32>) {
 async fn library_looks(window: &Window, folder: &Path, failures: &Cell<u32>) {
     for (look, name) in [("tide", "06c-library-tide"), ("kde", "06d-library-kde")] {
         let prefs = serde_json::from_value(serde_json::json!({ "look": look })).unwrap();
-        guesthouse_app::theme::follow(&prefs);
+        guesthouse_app_gtk::theme::follow(&prefs);
         glib::timeout_future(SETTLE).await;
         let lists = all_of::<gtk::ListBox>(window);
         let listed = lists.iter().any(|list| list.has_css_class("machine-list") && list.is_mapped());
@@ -752,7 +752,7 @@ async fn library_looks(window: &Window, folder: &Path, failures: &Cell<u32>) {
         shot_after_paint(window, folder, name).await;
     }
     let prefs = serde_json::from_value(serde_json::json!({ "look": "system" })).unwrap();
-    guesthouse_app::theme::follow(&prefs);
+    guesthouse_app_gtk::theme::follow(&prefs);
     glib::timeout_future(SETTLE).await;
     let rails = all_of::<gtk::FlowBox>(window);
     let railed = rails.iter().any(|rail| rail.has_css_class("rail") && rail.is_mapped());

@@ -1,6 +1,6 @@
 //! The viewer's bar, with no Windows in it: when it shows over the guest's picture, where its parts
 //! are, and what a point in the window hits. The same rules as the Linux viewer's bar
-//! (`linux/app/src/viewer/mod.rs`, `pill.rs`): a pill along the top edge with the machine's name, a
+//! (`linux/app-gtk/src/viewer/mod.rs`, `pill.rs`): a pill along the top edge with the machine's name, a
 //! hint, fullscreen, More, and the window's own buttons. While it's kept (the per-machine setting)
 //! it always shows; otherwise it comes when the pointer rests at the top edge and goes when the
 //! pointer moves below it or leaves the window. In fullscreen it comes at once at the very top.

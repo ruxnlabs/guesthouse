@@ -1,6 +1,6 @@
 //! The Display area: the screen's size, rate and HDR, the GPU a machine gets, the Linux guest's GPU, the Windows card, the NVAPI wrapper and the stream clocks.
 //!
-//! GTK source to match: `linux/app/src/settings/` display, gpu_choice, gpu_preview, linux_gpu, windows_card, nvapi_wrapper, stream_clocks; `window/screen_hdr/`. The view is `display_view.rs`; `shared/ui/README.md` says how to add to
+//! GTK source to match: `linux/app-gtk/src/settings/` display, gpu_choice, gpu_preview, linux_gpu, windows_card, nvapi_wrapper, stream_clocks; `window/screen_hdr/`. The view is `display_view.rs`; `shared/ui/README.md` says how to add to
 //! both.
 
 use crate::model::{AppModel, UiAction};

@@ -3,7 +3,7 @@
 
 use super::walk;
 use adw::prelude::*;
-use guesthouse_app::window::{MachineHandle, Window};
+use guesthouse_app_gtk::window::{MachineHandle, Window};
 use guesthouse_screen::window::Window as ScreenWindow;
 
 pub fn open(window: &Window, machine: &MachineHandle) -> ScreenWindow {

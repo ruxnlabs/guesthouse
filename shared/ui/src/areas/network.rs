@@ -1,6 +1,6 @@
 //! The Network and access area: the network, port forwards, Remote Desktop and SSH, Remote View pairing, MCP, the token, shared folders, and the card-share panel.
 //!
-//! GTK source to match: `linux/app/src/settings/` network, forwards, remote_access, remote_view, mcp, token, sharing; `window/share_panel.rs`. The view is `network_view.rs`; `shared/ui/README.md` says how to add to
+//! GTK source to match: `linux/app-gtk/src/settings/` network, forwards, remote_access, remote_view, mcp, token, sharing; `window/share_panel.rs`. The view is `network_view.rs`; `shared/ui/README.md` says how to add to
 //! both.
 
 use crate::model::{AppModel, UiAction};

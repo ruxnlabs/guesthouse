@@ -1,0 +1,312 @@
+//! The controller: one thread owns the app's state (`App`), takes `Message`s in order, and after each
+//! batch builds a new `AppModel` for the window (`view_model::build`). Anything slow is a job
+//! (`jobs.rs`) that answers with a message. `app-core` is called in this process, as the GTK app does:
+//! there is no service on Linux.
+//!
+//! The window is the main thread's (`window.rs`): it opens one when the controller asks, and tells it
+//! when that window has closed. The controller decides what a close means: with the icon in the tray
+//! the app stays, otherwise it ends.
+
+mod jobs;
+mod library;
+mod message;
+mod palette;
+mod questions;
+pub mod refresh;
+mod requests;
+pub mod updates;
+
+pub use jobs::Jobs;
+pub use message::Message;
+pub use questions::Question;
+
+use crate::actions::AreaState;
+use crate::shell::notify::Notifier;
+use crate::shell::prefs::{self, Look};
+use crate::shell::tray::Tray;
+use guesthouse_app_core::app_windows::open_windows::OpenProgram;
+use guesthouse_app_core::context::Context;
+use guesthouse_app_core::log::write_log;
+use guesthouse_app_core::machine::{Machine, load};
+use guesthouse_app_core::settings::{Fields, read_prefs, write_prefs};
+use guesthouse_app_core::tasks::Status;
+use guesthouse_ui::{AppModel, TabId, UiImage};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+/// One machine in the library, as the app knows it.
+pub struct Entry {
+    /// As its file was last read or saved.
+    pub machine: Machine,
+    pub status: Status,
+    /// The programs with app windows open, as its viewer says.
+    pub open: Vec<OpenProgram>,
+    /// The last picture its screen left, and when it was written.
+    pub picture: Option<(SystemTime, Arc<UiImage>)>,
+}
+
+impl Entry {
+    pub fn new(machine: Machine) -> Self {
+        Self { machine, status: Status::default(), open: Vec::new(), picture: None }
+    }
+}
+
+/// A message at the window's corner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toast {
+    pub text: String,
+    pub bad: bool,
+}
+
+/// What the main thread is asked to do with the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainAsk {
+    Open,
+    Quit,
+}
+
+/// The window as the controller sees it.
+#[derive(Debug, Default)]
+pub struct WindowState {
+    pub open: bool,
+    /// The main thread was asked for a window and hasn't said it opened yet.
+    pub asked: bool,
+    /// The model says the window should close.
+    pub closing: bool,
+    /// Once it has closed, a new one opens: how a window is brought to the front (`requests.rs`).
+    pub reopen: bool,
+}
+
+pub struct App {
+    pub context: Arc<Context>,
+    pub jobs: Jobs,
+    /// The store's machines, in the order they were found.
+    pub machines: Vec<Entry>,
+    /// False until the first read of the store answers.
+    pub loaded: bool,
+    pub load_errors: Vec<String>,
+    /// The id of the machine the window shows.
+    pub selected: Option<String>,
+    pub tab: TabId,
+    pub sidebar_open: bool,
+    pub more_menu_open: bool,
+    pub settings_open: bool,
+    pub palette: Option<palette::Palette>,
+    pub look: Look,
+    pub toast: Option<Toast>,
+    /// The banner over the page: a newer release, machines that couldn't be read.
+    pub news: Option<String>,
+    pub question: Option<Question>,
+    /// The machine whose account Overview shows, once asked.
+    pub sign_in_shown: Option<String>,
+    /// A VM runs in every slot, so no machine can start.
+    pub vm_running: bool,
+    pub watch: refresh::Watch,
+    /// The app's own saves of machine files, so a look begun before one isn't taken over it.
+    pub writes: u64,
+    pub updates: updates::Updates,
+    pub at_login: bool,
+    login_started: bool,
+    pub starts_at_login: bool,
+    pub window: WindowState,
+    quitting: bool,
+    /// Set once the controller is to stop.
+    pub done: bool,
+    pub tray: Option<Tray>,
+    notifier: Option<Notifier>,
+    /// Where the tray's clicks are sent.
+    tray_inbox: Option<Sender<Message>>,
+    /// Where the main thread hears `MainAsk`; none in tests.
+    main: Option<Sender<MainAsk>>,
+    /// The machine shown, for a start over after the GPU was lost (`gpu_loss.rs`).
+    shown: Arc<Mutex<Option<String>>>,
+    /// What each area keeps (`actions/AREA.rs`).
+    pub areas: AreaState,
+}
+
+/// What `App::new` needs from the process around it.
+pub struct Start {
+    pub context: Arc<Context>,
+    pub jobs: Jobs,
+    pub at_login: bool,
+    /// The machine to show first, after a start over.
+    pub machine: Option<String>,
+    pub main: Option<Sender<MainAsk>>,
+    pub shown: Arc<Mutex<Option<String>>>,
+}
+
+impl App {
+    pub fn new(start: Start) -> Self {
+        let prefs = read_prefs(&start.context);
+        Self {
+            look: prefs::look(&prefs),
+            starts_at_login: crate::shell::login::starts_at_login(&start.context.paths),
+            context: start.context,
+            jobs: start.jobs,
+            machines: Vec::new(),
+            loaded: false,
+            load_errors: Vec::new(),
+            selected: start.machine,
+            tab: TabId::Overview,
+            sidebar_open: true,
+            more_menu_open: false,
+            settings_open: false,
+            palette: None,
+            toast: None,
+            news: None,
+            question: None,
+            sign_in_shown: None,
+            vm_running: false,
+            watch: refresh::Watch::default(),
+            writes: 0,
+            updates: updates::Updates::default(),
+            at_login: start.at_login,
+            login_started: false,
+            window: WindowState::default(),
+            quitting: false,
+            done: false,
+            tray: None,
+            notifier: None,
+            tray_inbox: None,
+            main: start.main,
+            shown: start.shown,
+            areas: AreaState::default(),
+        }
+    }
+
+    /// A test's app: no store read, no tray, no window thread, jobs held.
+    #[cfg(test)]
+    pub fn for_tests(context: Arc<Context>, machines: Vec<Machine>) -> Self {
+        let mut app = Self::new(Start {
+            context,
+            jobs: Jobs::held(),
+            at_login: false,
+            machine: None,
+            main: None,
+            shown: Arc::default(),
+        });
+        app.loaded(machines, Vec::new());
+        app.window.open = true;
+        app
+    }
+
+    pub fn prefs(&self) -> Fields {
+        read_prefs(&self.context)
+    }
+
+    /// Saves these fields into the preferences, keeping the rest.
+    pub fn remember(&self, fields: Fields) {
+        if let Err(failure) = write_prefs(&self.context, fields) {
+            let _ = write_log(&self.context, &format!("app: could not remember a setting: {failure}"));
+        }
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast { text: text.into(), bad: false });
+    }
+
+    /// Tells the user about a failure, and leaves it in the log with the rest of the story.
+    pub fn problem(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        let _ = write_log(&self.context, &format!("app: {text}"));
+        self.toast = Some(Toast { text, bad: true });
+    }
+
+    pub fn entry(&self, id: &str) -> Option<&Entry> {
+        self.machines.iter().find(|entry| entry.machine.id == id)
+    }
+
+    pub fn entry_mut(&mut self, id: &str) -> Option<&mut Entry> {
+        self.machines.iter_mut().find(|entry| entry.machine.id == id)
+    }
+
+    /// The machine the window shows: the chosen one, or the first.
+    pub fn current(&self) -> Option<&Entry> {
+        self.selected.as_deref().and_then(|id| self.entry(id)).or_else(|| self.machines.first())
+    }
+
+    /// Changes a machine's file on a job's thread: `change` is made to the file as it is now, so a
+    /// change made meanwhile by a task or `guesthouse-vm` stays. The window shows the file as saved
+    /// once it answers (`Message::Saved`). This is how a page saves a setting.
+    pub fn change_machine(
+        &mut self,
+        id: &str,
+        what: &str,
+        change: impl FnOnce(&mut Machine) + Send + 'static,
+    ) {
+        self.writes += 1;
+        let id = id.to_owned();
+        self.jobs.spawn(format!("{what} {id}"), move |context| {
+            let saved = load(context, &id).and_then(|known| {
+                let mut changed = known.clone();
+                change(&mut changed);
+                changed.save_changes(context, &known)
+            });
+            Message::Saved(id, saved.map(Box::new).map_err(|failure| failure.0))
+        });
+    }
+
+    fn saved(&mut self, id: &str, saved: Result<Box<Machine>, String>) {
+        self.writes += 1;
+        match saved {
+            Ok(machine) => {
+                if let Some(entry) = self.entry_mut(id) {
+                    entry.machine = *machine;
+                }
+            }
+            Err(problem) => self.problem(problem),
+        }
+    }
+
+    /// Applies one message.
+    pub fn update(&mut self, message: Message) {
+        match message {
+            Message::Ui(action) => crate::actions::act(self, action),
+            Message::Asked(asked) => self.asked(asked),
+            Message::Tray(ask) => self.tray_asked(ask),
+            Message::NotificationClicked => self.present(),
+            Message::WindowOpened => self.window_opened(),
+            Message::WindowClosed => self.window_closed(),
+            Message::Tick => self.tick(),
+            Message::Loaded(machines, errors) => self.loaded(machines, errors),
+            Message::Looked(report) => self.took_look(*report),
+            Message::Saved(id, saved) => self.saved(&id, saved),
+            Message::Done(Err(problem)) => self.problem(problem),
+            Message::Done(Ok(())) => {}
+            Message::Updates(msg) => self.updates_took(msg),
+            area => crate::actions::took(self, area),
+        }
+        if let Ok(mut shown) = self.shown.lock() {
+            *shown = self.current().map(|entry| entry.machine.id.clone());
+        }
+    }
+
+    fn tell_main(&mut self, ask: MainAsk) {
+        if let Some(main) = &self.main {
+            let _ = main.send(ask);
+        }
+    }
+}
+
+/// Runs the controller on this thread until the app ends, sending each new model to the window that
+/// is open (`models` holds its channel while it is).
+pub fn run(mut app: App, inbox: Receiver<Message>, models: Arc<Mutex<Option<Sender<AppModel>>>>) {
+    app.start();
+    while let Ok(message) = inbox.recv() {
+        app.update(message);
+        while let Ok(more) = inbox.try_recv() {
+            app.update(more);
+        }
+        if app.window.open || app.window.asked {
+            let model = crate::view_model::build(&app);
+            if let Some(window) = models.lock().ok().and_then(|slot| slot.clone()) {
+                let _ = window.send(model);
+            }
+        }
+        if app.done {
+            break;
+        }
+    }
+    app.stop();
+}

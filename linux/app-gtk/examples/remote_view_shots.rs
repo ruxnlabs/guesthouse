@@ -6,8 +6,8 @@
 
 use adw::prelude::*;
 use gtk::{gdk, glib};
-use guesthouse_app::settings::remote_view::RemoteView;
-use guesthouse_app::settings::remote_view::fixture::Fixture;
+use guesthouse_app_gtk::settings::remote_view::RemoteView;
+use guesthouse_app_gtk::settings::remote_view::fixture::Fixture;
 use guesthouse_remote_view_core::share::{
     CloseReason, DeviceInfo, Pending, Permissions, ShareInfo, ShareState,
 };

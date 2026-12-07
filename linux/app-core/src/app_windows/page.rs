@@ -1,6 +1,6 @@
 //! What a machine's Apps page shows, as plain values: which of its bodies it has for the machine's state,
 //! the rows of programs with how many windows each has open, and every sentence the page says. The
-//! page itself (`linux/app/src/settings/apps.rs`) only draws these, so each state can be tested here
+//! page itself (`linux/app-gtk/src/settings/apps.rs`) only draws these, so each state can be tested here
 //! without a display.
 //!
 //! Where the programs come from depends on the machine. Only a running machine whose helper can be

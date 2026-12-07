@@ -1,6 +1,6 @@
 //! The Dialogs area: the problem report, the log, About, Preferences, keyboard shortcuts, and the main menu's entries.
 //!
-//! GTK source to match: `linux/app/src/` report_dialog/, log_dialog.rs, about.rs, preferences.rs; `window/actions.rs`, `window/library_page.rs`'s menu. The view is `dialogs_view.rs`; `shared/ui/README.md` says how to add to
+//! GTK source to match: `linux/app-gtk/src/` report_dialog/, log_dialog.rs, about.rs, preferences.rs; `window/actions.rs`, `window/library_page.rs`'s menu. The view is `dialogs_view.rs`; `shared/ui/README.md` says how to add to
 //! both.
 
 use crate::model::{AppModel, UiAction};

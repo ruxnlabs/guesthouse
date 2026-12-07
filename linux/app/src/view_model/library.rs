@@ -1,0 +1,158 @@
+//! One machine as the sidebar and its Overview show it: its state, the words the GTK app's card says
+//! (`window/machine_card.rs`, `lines`), what can be done to it now, and the picture its screen left.
+
+use crate::app::{App, Entry};
+use guesthouse_app_core::machine::{Kind, Machine};
+use guesthouse_app_core::start_checks::SECOND_INSTANCE_REFUSAL;
+use guesthouse_app_core::tasks::{State, Status, no_slot_text};
+use guesthouse_ui::{CredentialsVm, MachineStatus, MachineVm};
+use std::time::SystemTime;
+
+pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
+    let (machine, status) = (&entry.machine, &entry.status);
+    let off = status.state == State::Off;
+    let blocked = off && app.vm_running;
+    let second = off && app.context.second_instance() && machine.has_gpu();
+    let mut lines = lines(machine, status);
+    if blocked {
+        lines.push(no_slot_text(&app.context));
+    }
+    if second {
+        lines.push(SECOND_INSTANCE_REFUSAL.to_owned());
+    }
+    let has_screen = matches!(status.state, State::Starting | State::Installing | State::Running);
+    let windows = machine.kind == Kind::Windows;
+    MachineVm {
+        name: machine.name.clone(),
+        system_label: machine.kind_name().to_owned(),
+        short_tag: short_tag(machine),
+        is_windows: windows,
+        status: machine_status(machine, status),
+        can_start: off && !status.busy && !blocked && !second,
+        can_stop: !off,
+        // A busy machine, or one starting or stopping, can only have its power cut, which asks first.
+        stop_label: if status.state == State::Running && !status.busy { "Shut Down" } else { "Force Off" }
+            .to_owned(),
+        can_screen: has_screen,
+        can_rdp: false,
+        rdp_note: "Not in this build yet.".to_owned(),
+        credentials: (app.sign_in_shown.as_deref() == Some(&machine.id))
+            .then(|| app.sign_in(&machine.id))
+            .flatten()
+            .map(|(user, password)| CredentialsVm { user, password }),
+        graphics_summary: graphics(machine),
+        graphics_detail: if status.screen.is_empty() {
+            machine_screen(machine)
+        } else {
+            status.screen.clone()
+        },
+        compute_summary: format!("{} cores, {} GiB", machine.cores, machine.ram_gib),
+        compute_detail: machine.kind_name().to_owned(),
+        network_summary: network(machine).to_owned(),
+        network_detail: String::new(),
+        access_summary: if entry.open.is_empty() {
+            "Screen".to_owned()
+        } else {
+            format!("{} app windows open", entry.open.iter().map(|program| program.windows).sum::<u32>())
+        },
+        access_detail: String::new(),
+        install_step: (status.state == State::Installing && !status.step.is_empty())
+            .then(|| status.step.clone()),
+        preview_image: entry.picture.as_ref().map(|(_, image)| image.clone()),
+        preview_age: entry.picture.as_ref().and_then(|(written, _)| age(*written)),
+        activity_lines: lines,
+        log_problem_count: usize::from(!status.error.is_empty()),
+        ..MachineVm::default()
+    }
+}
+
+/// The words about the machine: the first is its state, the rest are notes. The GTK card's own.
+pub fn lines(machine: &Machine, status: &Status) -> Vec<String> {
+    let state = status.state.name();
+    let mut lines = vec![if !status.step.is_empty() {
+        format!("{state}: {}", status.step)
+    } else if status.screen.is_empty() {
+        format!("{state}. {}", machine.summary())
+    } else {
+        format!("{state}. {}", machine.summary_showing(&status.screen))
+    }];
+    if machine.installing && status.state == State::Off {
+        lines[0] = "The install did not finish. Start runs it again from the beginning.".to_owned();
+    }
+    let notes = [
+        &status.card_note,
+        &status.error,
+        &status.display_problem,
+        &status.identity_note,
+        &status.token_note,
+        &status.jail_note,
+        &status.guest_gpu,
+    ];
+    lines.extend(notes.into_iter().filter(|note| !note.is_empty()).cloned());
+    if let Some(point) = &status.restore_point {
+        let before = if point.automatic {
+            "A snapshot was taken before the last start"
+        } else {
+            "The last start began from the snapshot it had gone back to"
+        };
+        lines.push(format!("{before}: {}. Settings, Storage, Snapshots goes back to it.", point.name));
+    }
+    lines
+}
+
+fn machine_status(machine: &Machine, status: &Status) -> MachineStatus {
+    match status.state {
+        State::Off if machine.installing => {
+            MachineStatus::NeedsSetup { label: "Install unfinished".to_owned() }
+        }
+        State::Off | State::Failed => MachineStatus::Off,
+        State::Starting => MachineStatus::Starting,
+        State::Installing => MachineStatus::Installing { percent: None, label: "Installing".to_owned() },
+        State::Running => MachineStatus::Running,
+        State::Stopping | State::StoppingStalled => MachineStatus::Stopping,
+    }
+}
+
+fn short_tag(machine: &Machine) -> String {
+    match machine.kind {
+        Kind::Windows => "WIN",
+        Kind::Linux => "LNX",
+        Kind::Plain if machine.macos() => "MAC",
+        Kind::Plain if machine.android() => "AND",
+        Kind::Plain => "ISO",
+    }
+    .to_owned()
+}
+
+fn graphics(machine: &Machine) -> String {
+    match machine.kind {
+        Kind::Windows => "GPU-PV",
+        Kind::Linux if machine.gpu_preview => "GPU preview",
+        Kind::Plain if machine.linux_gpu || machine.macos() || machine.android() => "GPU preview",
+        _ => "No GPU",
+    }
+    .to_owned()
+}
+
+fn machine_screen(machine: &Machine) -> String {
+    format!("{}, {} Hz", machine.screen, machine.refresh_hz)
+}
+
+fn network(machine: &Machine) -> &'static str {
+    use guesthouse_app_core::network::Mode;
+    match machine.network_mode {
+        Mode::None => "Off",
+        Mode::Bridged => "Bridged",
+        Mode::Nat => "Shared",
+    }
+}
+
+/// "Updated 12 s ago", for the picture over the hero.
+fn age(written: SystemTime) -> Option<String> {
+    let seconds = SystemTime::now().duration_since(written).ok()?.as_secs();
+    Some(match seconds {
+        0..60 => format!("Updated {seconds} s ago"),
+        60..3600 => format!("Updated {} min ago", seconds / 60),
+        _ => "Updated over an hour ago".to_owned(),
+    })
+}

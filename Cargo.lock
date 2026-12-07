@@ -2818,19 +2818,16 @@ version = "0.16.2"
 name = "guesthouse-app"
 version = "0.16.2"
 dependencies = [
- "async-channel 2.5.0",
- "gtk4",
  "guesthouse-app-core",
+ "guesthouse-basics",
  "guesthouse-daemon",
- "guesthouse-frame-socket",
  "guesthouse-mcp-core",
- "guesthouse-remote-view-core",
- "guesthouse-screen",
- "jiff",
+ "guesthouse-ui",
  "ksni",
- "libadwaita",
  "rustix 1.1.6",
+ "serde",
  "serde_json",
+ "zbus",
 ]
 
 [[package]]
@@ -2876,6 +2873,25 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+]
+
+[[package]]
+name = "guesthouse-app-gtk"
+version = "0.16.2"
+dependencies = [
+ "async-channel 2.5.0",
+ "gtk4",
+ "guesthouse-app-core",
+ "guesthouse-daemon",
+ "guesthouse-frame-socket",
+ "guesthouse-mcp-core",
+ "guesthouse-remote-view-core",
+ "guesthouse-screen",
+ "jiff",
+ "ksni",
+ "libadwaita",
+ "rustix 1.1.6",
+ "serde_json",
 ]
 
 [[package]]

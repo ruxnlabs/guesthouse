@@ -1,0 +1,145 @@
+//! Made-up machines in place of the store's, for looking at the window in each state without a VM, a
+//! store or a task. Only a build with the `preview` feature has it, and only when asked:
+//!
+//! ```sh
+//! GUESTHOUSE_APP_PREVIEW=running GUESTHOUSE_APP_THEME=light GUESTHOUSE_APP_SECTION=Display \
+//!     cargo run -p guesthouse-app --features preview
+//! ```
+//!
+//! The variables are the Windows app's: `GUESTHOUSE_APP_PREVIEW` names a stage (`STAGES`),
+//! `GUESTHOUSE_APP_THEME` is `dark`, `light`, `custom` or `system`, `GUESTHOUSE_APP_SECTION` the tab
+//! (`Overview`, `Display`, `Storage`, `Network`, `Devices`, `Apps`, `Advanced`).
+//!
+//! The model is the app's own: the controller's state is set up as a stage says and built by
+//! `view_model::build`, and what is pressed goes to the controller as in the app. Its jobs are held
+//! and never run, and it lives in a scratch folder, so nothing reads or changes the store, starts a
+//! task or opens a screen. Each area adds its own stages in `preview/AREA.rs`.
+
+mod devices;
+mod dialogs;
+mod display;
+mod network;
+mod new_machine;
+mod storage;
+
+use crate::app::{App, Message, Start};
+use guesthouse_app_core::machine::{Kind, Machine};
+use guesthouse_app_core::tasks::{State, Status};
+use guesthouse_app_core::testing::{Scratch, scratch_context};
+use guesthouse_ui::{TabId, ThemeFlavor, UiAction, WindowLaunch, run_window};
+use std::process::ExitCode;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+
+const PREVIEW: &str = "GUESTHOUSE_APP_PREVIEW";
+const THEME: &str = "GUESTHOUSE_APP_THEME";
+const SECTION: &str = "GUESTHOUSE_APP_SECTION";
+
+/// A stage: its name, and what it does to an app that has the three made-up machines.
+pub type Stage = (&'static str, fn(&mut App));
+
+/// The shell's stages, then each area's.
+fn stages() -> Vec<Stage> {
+    let mut all: Vec<Stage> = vec![
+        ("home", |_| {}),
+        ("running", |app| set_state(app, "w11", State::Running)),
+        ("starting", |app| set_state(app, "w11", State::Starting)),
+        ("failed", |app| {
+            let status = &mut app.entry_mut("w11").expect("w11").status;
+            status.error = "The VM stopped before Windows started: QEMU said the card is in use.".into();
+        }),
+        ("empty", |app| app.machines.clear()),
+        ("settings", |app| app.settings_open = true),
+        ("palette", |app| app.palette = Some(Default::default())),
+        ("not-here", |app| app.ask(crate::app::Question::NotHereYet("New Machine"))),
+        ("newer", |app| app.news = Some("Guesthouse 9.9 is out. Settings, Updates installs it.".into())),
+    ];
+    all.extend_from_slice(display::STAGES);
+    all.extend_from_slice(storage::STAGES);
+    all.extend_from_slice(network::STAGES);
+    all.extend_from_slice(devices::STAGES);
+    all.extend_from_slice(new_machine::STAGES);
+    all.extend_from_slice(dialogs::STAGES);
+    all
+}
+
+pub fn machines() -> Vec<Machine> {
+    let made = |id: &str, name: &str, kind: Kind| {
+        let mut machine = Machine::new(id, name, &format!("{id}.qcow2"), &format!("{id}.vars"));
+        machine.kind = kind;
+        machine
+    };
+    vec![
+        made("w11", "Windows 11", Kind::Windows),
+        made("ubuntu", "Ubuntu", Kind::Linux),
+        made("plain", "FreeBSD", Kind::Plain),
+    ]
+}
+
+fn set_state(app: &mut App, id: &str, state: State) {
+    if let Some(entry) = app.entry_mut(id) {
+        entry.status = Status { state, slot: Some(1), ..Status::default() };
+    }
+}
+
+/// Runs the preview window if `GUESTHOUSE_APP_PREVIEW` is set; `None` if it isn't.
+pub fn run_if_asked() -> Option<ExitCode> {
+    let name = std::env::var(PREVIEW).ok()?;
+    let Some((_, stage)) = stages().into_iter().find(|(stage, _)| *stage == name) else {
+        let names: Vec<_> = stages().into_iter().map(|(stage, _)| stage).collect();
+        eprintln!("No preview stage {name}. There are: {names:?}");
+        return Some(ExitCode::from(2));
+    };
+    if let Err(why) = guesthouse_ui::check_window() {
+        eprintln!("The window can't open here: {why}");
+        return Some(ExitCode::FAILURE);
+    }
+    let scratch = Scratch::new();
+    let context = Arc::new(scratch_context(&scratch));
+    let mut app = App::new(Start {
+        context,
+        jobs: crate::app::Jobs::held(),
+        at_login: false,
+        machine: None,
+        main: None,
+        shown: Arc::default(),
+    });
+    app.update(Message::Loaded(machines(), Vec::new()));
+    app.update(Message::WindowOpened);
+    if let Some(theme) = std::env::var(THEME).ok().and_then(|theme| ThemeFlavor::from_id(&theme)) {
+        app.look.theme = theme;
+    }
+    if let Ok(section) = std::env::var(SECTION) {
+        app.tab =
+            crate::view_model::TABS.into_iter().find(|tab| tab.label() == section).unwrap_or(TabId::Overview);
+    }
+    stage(&mut app);
+    let initial = crate::view_model::build(&app);
+    let app = Arc::new(Mutex::new(app));
+    let (models, updates) = mpsc::channel();
+    let on_action = Arc::new(move |action: UiAction| {
+        eprintln!("action: {action:?}");
+        if let Ok(mut app) = app.lock() {
+            app.update(Message::Ui(action));
+            let _ = models.send(crate::view_model::build(&app));
+        }
+    });
+    run_window(WindowLaunch { initial, updates, on_action });
+    drop(scratch);
+    Some(ExitCode::SUCCESS)
+}
+
+/// Whether every stage builds a model: the preview's own check, run with the model tests.
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_stage_builds() {
+        for (name, stage) in super::stages() {
+            let scratch = super::Scratch::new();
+            let mut app = crate::tests::app_with(&scratch, crate::tests::machines(&scratch));
+            stage(&mut app);
+            let model = crate::view_model::build(&app);
+            assert!(model.areas_only, "{name}");
+        }
+    }
+}

@@ -1,6 +1,6 @@
 //! The Devices, apps and advanced area: USB, processors and memory, app windows, the recipe, the jail, lean machines, Defender exclusions, macOS, Android, the account, starting with the PC, and removing a machine.
 //!
-//! GTK source to match: `linux/app/src/settings/` usb, hardware, apps, recipe, jail, lean, scan_exclusions, macos, android, account, starting, remove. The view is `devices_view.rs`; `shared/ui/README.md` says how to add to
+//! GTK source to match: `linux/app-gtk/src/settings/` usb, hardware, apps, recipe, jail, lean, scan_exclusions, macos, android, account, starting, remove. The view is `devices_view.rs`; `shared/ui/README.md` says how to add to
 //! both.
 
 use crate::model::{AppModel, UiAction};

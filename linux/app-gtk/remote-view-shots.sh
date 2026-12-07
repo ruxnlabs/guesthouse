@@ -1,7 +1,7 @@
 #!/bin/bash
 # Pictures of the Remote View group in each state, on GTK's Broadway backend, which draws in software:
 # nothing appears on the desktop and nothing touches the GPU. Usage: remote-view-shots.sh FOLDER
-# Needs a build first: cargo build -p guesthouse-app --example remote_view_shots
+# Needs a build first: cargo build -p guesthouse-app-gtk --example remote_view_shots
 set -e
 FOLDER=$(realpath -m "${1:?usage: remote-view-shots.sh FOLDER}")
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)

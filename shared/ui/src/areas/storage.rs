@@ -1,6 +1,6 @@
 //! The Storage area: the disk, extra disks, host drives, snapshots, and copies (duplicate, throwaway, export), and import.
 //!
-//! GTK source to match: `linux/app/src/settings/` disk, extra_disks, drives, snapshots, copies; `import.rs`. The view is `storage_view.rs`; `shared/ui/README.md` says how to add to
+//! GTK source to match: `linux/app-gtk/src/settings/` disk, extra_disks, drives, snapshots, copies; `import.rs`. The view is `storage_view.rs`; `shared/ui/README.md` says how to add to
 //! both.
 
 use crate::model::{AppModel, UiAction};

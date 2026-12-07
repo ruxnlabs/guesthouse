@@ -1,0 +1,66 @@
+//! The `AppModel` the window draws, built from the app's state after each batch of messages. Nothing
+//! here reads a file or waits: what it shows was read by a job. Each area fills its own part
+//! (`view_model/AREA.rs`), registered once in the lists below.
+
+pub mod devices;
+pub mod dialogs;
+pub mod display;
+mod library;
+mod modals;
+pub mod network;
+pub mod new_machine;
+pub mod storage;
+
+use crate::app::App;
+use guesthouse_app_core::updates::VERSION;
+use guesthouse_ui::{AppModel, HostText, ServiceView, TabId, ToastVm};
+
+/// The tabs of a machine's page on Linux, in their order (the plan's Phase 4 table).
+pub const TABS: [TabId; 7] = [
+    TabId::Overview,
+    TabId::Display,
+    TabId::Storage,
+    TabId::Network,
+    TabId::Devices,
+    TabId::Apps,
+    TabId::Advanced,
+];
+
+pub fn build(app: &App) -> AppModel {
+    let mut machines: Vec<_> = app.machines.iter().map(|entry| library::machine_vm(app, entry)).collect();
+    // Each machine area fills its part of each machine.
+    for (vm, entry) in machines.iter_mut().zip(&app.machines) {
+        display::fill(app, entry, &mut vm.areas.display);
+        storage::fill(app, entry, &mut vm.areas.storage);
+        network::fill(app, entry, &mut vm.areas.network);
+        devices::fill(app, entry, &mut vm.areas.devices);
+    }
+    let mut model = AppModel {
+        title_version: format!("v{VERSION}"),
+        sidebar_open: app.sidebar_open,
+        active_tab: app.tab,
+        selected_machine: app.current().map(|entry| entry.machine.name.clone()),
+        service: if app.loaded { ServiceView::Ready } else { ServiceView::Connecting },
+        machines,
+        news: app.news.clone(),
+        more_menu_open: app.more_menu_open,
+        theme: app.look.theme,
+        accent: app.look.accent,
+        backdrop: app.look.backdrop,
+        custom_theme: app.look.custom.clone(),
+        toast: app.toast.as_ref().map(|toast| ToastVm { message: toast.text.clone(), is_error: toast.bad }),
+        palette: modals::palette(app),
+        settings: modals::settings(app),
+        dialog: modals::dialog(app),
+        should_close: app.window.closing,
+        host: HostText::linux(),
+        tabs: Some(TABS.to_vec()),
+        path_request: app.areas.path.as_ref().map(|(request, _)| request.clone()),
+        areas_only: true,
+        ..AppModel::default()
+    };
+    // Each app area fills its part of the model.
+    new_machine::fill(app, &mut model.areas.new_machine);
+    dialogs::fill(app, &mut model.areas.dialogs);
+    model
+}

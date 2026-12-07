@@ -1,6 +1,6 @@
 //! The New Machine and first run area: New Machine's kinds, recipes, macOS and Android, and first-run setup with its checks and the NVIDIA driver.
 //!
-//! GTK source to match: `linux/app/src/` new_machine.rs, wizard/, recipe_dialog.rs, driver_row.rs, disk_place_row.rs. The view is `new_machine_view.rs`; `shared/ui/README.md` says how to add to
+//! GTK source to match: `linux/app-gtk/src/` new_machine/, wizard/, recipe_dialog.rs, driver_row.rs, disk_place_row.rs. The view is `new_machine_view.rs`; `shared/ui/README.md` says how to add to
 //! both.
 
 use crate::model::{AppModel, UiAction};

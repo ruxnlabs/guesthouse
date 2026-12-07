@@ -1,6 +1,6 @@
 [package]
-name = "guesthouse-app"
-description = "The desktop app: a library of machines, their settings and first-run setup. Each machine's screen is guesthouse-screen."
+name = "guesthouse-app-gtk"
+description = "The GTK desktop app that the GPUI app in linux/app replaces, kept to read and run beside it until its pages are ported, and for the AppImage's install window until that is ported too."
 version.workspace = true
 edition.workspace = true
 # GTK's bindings and guesthouse-app-core (rar-rs) need this.
@@ -9,7 +9,8 @@ publish.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "guesthouse"
+# `guesthouse` is the GPUI app's. It hands the AppImage's install run over to this one.
+name = "guesthouse-gtk"
 path = "src/main.rs"
 
 [features]

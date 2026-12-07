@@ -102,7 +102,7 @@ tab's Screen Size row was added this way; read it alongside (`display.rs`, `disp
 5. **Preview.** Fill it in `examples/preview/fixture.rs`'s `linux_host`, then look at it:
    `GUESTHOUSE_APP_PREVIEW=linux-host GUESTHOUSE_APP_SECTION=Display`.
 
-Use the words of the GTK app's row (`linux/app/src/settings/`) where there is one.
+Use the words of the GTK app's row (`linux/app-gtk/src/settings/`) where there is one.
 
 The Windows app matches `UiAction::Display(_)` and `TextFieldId::Display(_)` with one arm that does
 nothing, so a new variant needs no change there. A new area (rare) is a new pair of files and one

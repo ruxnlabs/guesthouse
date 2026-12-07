@@ -1,7 +1,7 @@
 //! A viewer's rules for the frames that come to it, with no window and no buffers in them: keep
 //! only the newest frame, give a passed-over one straight back, and show a frame only if it is
 //! really in a slot of the ring it names. They are the Linux host's GTK viewer's rules
-//! (`linux/app/src/viewer/socket_frames.rs`, `catch_up` and `take_messages`; `ring.rs`,
+//! (`linux/app-gtk/src/viewer/socket_frames.rs`, `catch_up` and `take_messages`; `ring.rs`,
 //! `Buffers::slot`), here for every host's viewer to use; the Linux viewer itself still has its own
 //! copy, to be swapped for this in a step of its own.
 

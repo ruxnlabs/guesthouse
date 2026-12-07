@@ -1,0 +1,128 @@
+//! What the app remembers of itself, in app-core's preferences file (`app.json` in the config
+//! folder), which the GTK app wrote and the screen reads too. The look is the shared window's theme,
+//! accent and backdrop; a choice the GTK app saved that still means something is read as before.
+
+use guesthouse_app_core::settings::Fields;
+use guesthouse_ui::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
+use serde_json::{Value, json};
+
+/// The shared window's own keys.
+const THEME: &str = "theme";
+const THEME_ACCENT: &str = "theme_accent";
+const BACKDROP: &str = "backdrop";
+const CUSTOM_THEME: &str = "custom_theme";
+/// The GTK app's colour scheme: "" follows the desktop, "light", "dark". The screen's bar still
+/// follows it, so a choice made here is written there too.
+const SCHEME: &str = "scheme";
+/// The GTK app's switches, which mean the same here.
+pub const TRAY: &str = "tray";
+pub const NOTIFICATIONS: &str = "notifications";
+
+/// How the window looks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Look {
+    pub theme: ThemeFlavor,
+    pub accent: AccentColor,
+    pub backdrop: BackdropMode,
+    pub custom: CustomThemeColors,
+}
+
+fn parsed<T: serde::de::DeserializeOwned>(prefs: &Fields, key: &str) -> Option<T> {
+    serde_json::from_value(prefs.get(key)?.clone()).ok()
+}
+
+/// The look the preferences ask for. Before the shared window had saved one, the GTK app's scheme
+/// says light or dark; its accent ("desktop") and its looks (KDE, Tide, glass) have no match and are
+/// left at the shared window's own.
+pub fn look(prefs: &Fields) -> Look {
+    let theme = parsed(prefs, THEME).unwrap_or(match prefs.get(SCHEME).and_then(Value::as_str) {
+        Some("light") => ThemeFlavor::Light,
+        Some("dark") => ThemeFlavor::Dark,
+        _ => ThemeFlavor::System,
+    });
+    Look {
+        theme,
+        accent: parsed(prefs, THEME_ACCENT).unwrap_or_default(),
+        backdrop: parsed(prefs, BACKDROP).unwrap_or_default(),
+        custom: parsed(prefs, CUSTOM_THEME).unwrap_or_default(),
+    }
+}
+
+/// The fields that save `look`.
+pub fn fields(look: &Look) -> Fields {
+    let scheme = match look.theme {
+        ThemeFlavor::Light => "light",
+        ThemeFlavor::Dark => "dark",
+        ThemeFlavor::System | ThemeFlavor::Custom => "",
+    };
+    let value = json!({
+        THEME: look.theme,
+        THEME_ACCENT: look.accent,
+        BACKDROP: look.backdrop,
+        CUSTOM_THEME: look.custom,
+        SCHEME: scheme,
+    });
+    match value {
+        Value::Object(fields) => fields,
+        _ => Fields::new(),
+    }
+}
+
+/// Whether the icon goes in the tray, so closing the window keeps the app. Off unless asked, as in
+/// the GTK app.
+pub fn wants_tray(prefs: &Fields) -> bool {
+    prefs.get(TRAY) == Some(&Value::Bool(true))
+}
+
+/// Whether notifications are sent. On unless turned off, as in the GTK app.
+pub fn wants_notifications(prefs: &Fields) -> bool {
+    prefs.get(NOTIFICATIONS) != Some(&Value::Bool(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prefs(value: Value) -> Fields {
+        match value {
+            Value::Object(fields) => fields,
+            _ => Fields::new(),
+        }
+    }
+
+    #[test]
+    fn the_gtk_apps_scheme_carries_over() {
+        assert_eq!(look(&prefs(json!({ "scheme": "dark" }))).theme, ThemeFlavor::Dark);
+        assert_eq!(look(&prefs(json!({ "scheme": "light" }))).theme, ThemeFlavor::Light);
+        assert_eq!(look(&prefs(json!({ "scheme": "" }))).theme, ThemeFlavor::System);
+        assert_eq!(look(&prefs(json!({}))), Look::default());
+        // The desktop's accent and the GTK looks have no match.
+        let gtk = look(&prefs(json!({ "accent": "desktop", "look": "tide" })));
+        assert_eq!((gtk.accent, gtk.backdrop), (AccentColor::Blue, BackdropMode::FrostedGlass));
+    }
+
+    #[test]
+    fn a_saved_look_comes_back_and_tells_the_screen_its_scheme() {
+        let chosen = Look {
+            theme: ThemeFlavor::Light,
+            accent: AccentColor::Mauve,
+            backdrop: BackdropMode::Solid,
+            custom: CustomThemeColors::light_preset(),
+        };
+        let saved = fields(&chosen);
+        assert_eq!(saved.get("scheme"), Some(&json!("light")));
+        assert_eq!(look(&saved), chosen);
+        // The shared window's own choice wins over the scheme it also wrote.
+        let custom = fields(&Look { theme: ThemeFlavor::Custom, ..Look::default() });
+        assert_eq!(custom.get("scheme"), Some(&json!("")));
+        assert_eq!(look(&custom).theme, ThemeFlavor::Custom);
+    }
+
+    #[test]
+    fn the_tray_is_off_and_notifications_on_unless_said() {
+        assert!(!wants_tray(&Fields::new()));
+        assert!(wants_tray(&prefs(json!({ "tray": true }))));
+        assert!(wants_notifications(&Fields::new()));
+        assert!(!wants_notifications(&prefs(json!({ "notifications": false }))));
+    }
+}
