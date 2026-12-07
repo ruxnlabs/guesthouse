@@ -2,12 +2,12 @@
 
 use crate::components::{BtnKind, DivWhenExt, card, clickable_btn, notice_banner};
 use crate::modals::{
-    render_confirm_dialog, render_more_menu, render_palette_modal, render_report_modal,
-    render_settings_modal,
+    render_confirm_dialog, render_more_menu, render_palette_modal, render_settings_modal,
 };
 use crate::model::{AppModel, ServiceView, TabId, UiAction};
 use crate::new_machine_modal::render_new_machine_modal;
 use crate::overview::render_overview;
+use crate::report_modal::render_report_modal;
 use crate::sidebar::render_sidebar;
 use crate::tabs::{render_hardware, render_network, render_sharing, render_storage};
 use crate::text_input::{FieldFocus, KeyEditOutcome, TextFieldId, apply_key_edit};
@@ -88,6 +88,7 @@ impl GuesthouseView {
                         | TextFieldId::NewMachineLocation
                         | TextFieldId::NewMachineShareFolder
                         | TextFieldId::ReportNote
+                        | TextFieldId::ReportContact
                 )
             )
         {
@@ -533,6 +534,7 @@ fn read_field_from_model(model: &AppModel, field: TextFieldId) -> String {
         TextFieldId::NewMachineLocation => model.new_machine.location.clone(),
         TextFieldId::NewMachineShareFolder => model.new_machine.share_folder.clone(),
         TextFieldId::ReportNote => model.report.note.clone(),
+        TextFieldId::ReportContact => model.report.contact.clone(),
         TextFieldId::SnapshotName => model
             .current_machine()
             .map(|m| m.storage.snapshot_name_input.clone())
@@ -557,6 +559,7 @@ fn write_field_in_model(model: &mut AppModel, field: TextFieldId, value: String)
         TextFieldId::NewMachineLocation => model.new_machine.location = value,
         TextFieldId::NewMachineShareFolder => model.new_machine.share_folder = value,
         TextFieldId::ReportNote => model.report.note = value,
+        TextFieldId::ReportContact => model.report.contact = value,
         TextFieldId::SnapshotName => {
             if let Some(m) = selected_machine_mut(model) {
                 m.storage.snapshot_name_input = value;

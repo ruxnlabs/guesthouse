@@ -1,9 +1,9 @@
 //! Command palette, Settings, Problem Report, Confirmation Dialog, and More menu overlays.
 
 use crate::components::{
-    BtnKind, DivWhenExt, clickable_btn, notice_banner, setting_row, text_field_box, toggle_switch,
+    BtnKind, DivWhenExt, clickable_btn, setting_row, text_field_box, toggle_switch,
 };
-use crate::model::{AppModel, DialogVm, PaletteVm, ReportVm, SettingsVm, UiAction};
+use crate::model::{AppModel, DialogVm, PaletteVm, SettingsVm, UiAction};
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::{AccentColor, BackdropMode, Palette, ThemeFlavor};
 use gpui::{
@@ -147,7 +147,15 @@ pub fn render_settings_modal(
 ) -> Div {
     let e_close = emit_clone();
     let e_auto = emit_clone();
+    let e_auto_upd = emit_clone();
     let e_look = emit_clone();
+    let e_cancel_upd = emit_clone();
+    let e_later_upd = emit_clone();
+    let e_notes = emit_clone();
+    let e_mcp = emit_clone();
+    let e_licences = emit_clone();
+    let e_report = emit_clone();
+    let mcp_cfg = st.mcp_config_json.clone();
 
     let mut theme_row = div().flex().items_center().justify_end().gap(px(4.0));
     for fl in [
@@ -224,9 +232,119 @@ pub fn render_settings_modal(
         }),
     };
 
+    let update_ctrl = {
+        let mut row = div().flex().items_center().gap(px(6.0));
+        row = row.child(update_btn);
+        if st.can_cancel_update {
+            row = row.child(clickable_btn("st-upd-cancel", "Cancel", BtnKind::Ghost, true, p, move |_, w, cx| {
+                e_cancel_upd(UiAction::CancelUpdate, w, cx)
+            }));
+        }
+        if st.can_later_update {
+            row = row.child(clickable_btn("st-upd-later", "Later", BtnKind::Ghost, true, p, move |_, w, cx| {
+                e_later_upd(UiAction::LaterUpdate, w, cx)
+            }));
+        }
+        if st.release_notes_version.is_some() {
+            row = row.child(clickable_btn(
+                "st-upd-notes",
+                "Release Notes",
+                BtnKind::Secondary,
+                true,
+                p,
+                move |_, w, cx| e_notes(UiAction::OpenReleaseNotes, w, cx),
+            ));
+        }
+        row
+    };
+
+    let mut scroll = div()
+        .id("settings-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .overflow_x_hidden()
+        .pr(px(4.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(setting_row("Theme", "Palette across sidebar and cards", theme_row.into_any_element(), p))
+        .child(setting_row("Accent", "Active highlight color", accent_row.into_any_element(), p))
+        .child(setting_row("Backdrop", "Desktop frosted glass translucency", backdrop_row.into_any_element(), p))
+        .child(setting_row(
+            "Launch with Windows",
+            "Start Guesthouse automatically when signing in",
+            toggle_switch("st-autostart", st.autostart, true, p, move |_, w, cx| {
+                e_auto(UiAction::ToggleAppAutostart, w, cx)
+            })
+            .into_any_element(),
+            p,
+        ))
+        .child(setting_row("Updates", &st.update_status, update_ctrl.into_any_element(), p));
+
+    if st.installed {
+        scroll = scroll
+            .child(setting_row(
+                "Look for updates automatically",
+                if st.look_env_disabled {
+                    "Turned off by GUESTHOUSE_UPDATE_CHECK=0."
+                } else {
+                    "Check on startup and once a day while open."
+                },
+                toggle_switch(
+                    "st-auto-upd",
+                    st.look_by_itself,
+                    !st.look_env_disabled,
+                    p,
+                    move |_, w, cx| e_auto_upd(UiAction::ToggleAutoUpdate, w, cx),
+                )
+                .into_any_element(),
+                p,
+            ))
+            .child(setting_row(
+                "When an update is out",
+                "Never installs or stops running machines without asking.",
+                when_row.into_any_element(),
+                p,
+            ));
+    }
+
+    scroll = scroll
+        .child(setting_row(
+            "MCP server",
+            "Copy configuration JSON for local MCP clients (enable per machine in Sharing).",
+            clickable_btn(
+                "st-copy-mcp",
+                "Copy MCP Config",
+                BtnKind::Secondary,
+                !mcp_cfg.is_empty(),
+                p,
+                move |_, w, cx| e_mcp(UiAction::CopyText(mcp_cfg.clone()), w, cx),
+            )
+            .into_any_element(),
+            p,
+        ))
+        .child(setting_row(
+            "About & Help",
+            &st.app_version,
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(clickable_btn("st-licences", "Licences", BtnKind::Secondary, true, p, move |_, w, cx| {
+                    e_licences(UiAction::OpenLicences, w, cx)
+                }))
+                .child(clickable_btn("st-report", "Send Report...", BtnKind::Secondary, true, p, move |_, w, cx| {
+                    e_report(UiAction::OpenReport, w, cx)
+                }))
+                .into_any_element(),
+            p,
+        ));
+
     let sheet = div()
         .id("modal-settings")
         .w(px(740.0))
+        .max_h(px(620.0))
         .rounded(px(14.0))
         .bg(p.modal_bg)
         .shadow_xl()
@@ -255,114 +373,7 @@ pub fn render_settings_modal(
                     e_close(UiAction::CloseModal, w, cx)
                 })),
         )
-        .child(setting_row("Theme", "Palette across sidebar and cards", theme_row.into_any_element(), p))
-        .child(setting_row("Accent", "Active highlight color", accent_row.into_any_element(), p))
-        .child(setting_row("Backdrop", "Desktop frosted glass translucency", backdrop_row.into_any_element(), p))
-        .child(setting_row(
-            "Launch with Windows",
-            "Start Guesthouse automatically when signing in",
-            toggle_switch("st-autostart", st.autostart, true, p, move |_, w, cx| {
-                e_auto(UiAction::ToggleAppAutostart, w, cx)
-            })
-            .into_any_element(),
-            p,
-        ))
-        .child(setting_row("When a machine stops unexpectedly", &st.app_version, when_row.into_any_element(), p))
-        .child(setting_row("Updates", &st.update_status, update_btn.into_any_element(), p));
-
-    div().child(sheet)
-}
-
-/// Renders the Problem Report modal sheet.
-pub fn render_report_modal(
-    rep: &ReportVm,
-    focus: FieldFocus,
-    p: &Palette,
-    on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
-    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
-) -> Div {
-    let e_close = emit_clone();
-    let e_submit = emit_clone();
-
-    let mut sheet = div()
-        .id("modal-report")
-        .w(px(540.0))
-        .rounded(px(14.0))
-        .bg(p.modal_bg)
-        .shadow_xl()
-        .border_1()
-        .border_color(p.border_strong)
-        .p(px(20.0))
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(|_, _, cx| cx.stop_propagation())
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(16.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.text)
-                        .child("Send Problem Report"),
-                )
-                .child(clickable_btn("rep-close", "×", BtnKind::Ghost, true, p, move |_, w, cx| {
-                    e_close(UiAction::CloseModal, w, cx)
-                })),
-        )
-        .child(
-            div()
-                .text_size(px(12.5))
-                .text_color(p.subtext)
-                .child(format!("Diagnostics bundle · {}", rep.stage_label)),
-        )
-        .child(text_field_box(
-            "rep-note",
-            TextFieldId::ReportNote,
-            &rep.note,
-            "Briefly describe what happened...",
-            focus,
-            p,
-            on_focus_field,
-        ));
-
-    if !rep.logs_preview.is_empty() {
-        sheet = sheet.child(
-            div()
-                .rounded(px(8.0))
-                .bg(p.surface0)
-                .p(px(10.0))
-                .text_size(px(11.5))
-                .text_color(p.subtext)
-                .child(rep.logs_preview.clone()),
-        );
-    }
-    if let Some(done) = &rep.done_message {
-        sheet = sheet.child(notice_banner(done, false, p));
-    }
-    if let Some(err) = &rep.error {
-        sheet = sheet.child(notice_banner(err, true, p));
-    }
-
-    let sheet = sheet.child(
-        div()
-            .w_full()
-            .flex()
-            .justify_end()
-            .child(clickable_btn(
-                "rep-submit",
-                if rep.busy { "Saving..." } else { "Save Report Bundle" },
-                BtnKind::Primary,
-                !rep.busy,
-                p,
-                move |_, w, cx| e_submit(UiAction::SubmitReport, w, cx),
-            )),
-    );
+        .child(scroll);
 
     div().child(sheet)
 }
@@ -440,11 +451,7 @@ pub fn render_more_menu(
     let Some(m) = model.current_machine() else {
         return div();
     };
-    let name_re = m.name.clone();
-    let name_ej = m.name.clone();
     let name_del = m.name.clone();
-    let e_re = emit_clone();
-    let e_ej = emit_clone();
     let e_del = emit_clone();
     let e_rep = emit_clone();
     let e_set = emit_clone();
@@ -464,16 +471,6 @@ pub fn render_more_menu(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation());
 
-    if m.can_eject_installer {
-        menu = menu.child(clickable_btn("more-eject", "Eject Installer ISO", BtnKind::Ghost, true, p, move |_, w, cx| {
-            e_ej(UiAction::EjectInstaller(name_ej.clone()), w, cx)
-        }));
-    }
-    if m.can_reinstall {
-        menu = menu.child(clickable_btn("more-reinstall", "Reinstall System...", BtnKind::Ghost, true, p, move |_, w, cx| {
-            e_re(UiAction::ReinstallMachine(name_re.clone()), w, cx)
-        }));
-    }
     if m.can_delete {
         menu = menu.child(clickable_btn("more-delete", "Delete Machine...", BtnKind::Danger, true, p, move |_, w, cx| {
             e_del(UiAction::AskDeleteMachine(name_del.clone()), w, cx)

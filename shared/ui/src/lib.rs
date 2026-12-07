@@ -6,7 +6,12 @@ pub mod model;
 pub mod new_machine_modal;
 pub mod new_machine_sections;
 pub mod overview;
+pub mod report_modal;
 pub mod sidebar;
+pub mod tab_hardware;
+pub mod tab_network;
+pub mod tab_sharing;
+pub mod tab_storage;
 pub mod tabs;
 pub mod text_input;
 pub mod theme;
@@ -14,10 +19,10 @@ pub mod titlebar;
 pub mod view;
 
 pub use model::{
-    AppModel, DialogKind, DialogVm, DriveOptionVm, DrivePartitionVm, HardwareDraftVm,
-    MachineStatus, MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption, PaletteEntryVm,
-    PaletteVm, PortForwardVm, ReportVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm,
-    SnapshotVm, StorageVm, TabId, ToastVm, UiAction,
+    AppModel, ConsoleVm, CredentialsVm, DialogKind, DialogVm, DriveOptionVm, DrivePartitionVm,
+    HardwareDraftVm, MachineStatus, MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption,
+    PaletteEntryVm, PaletteVm, PortForwardVm, RemoteDeviceVm, ReportVm, ServiceView, SettingsVm,
+    SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId, ToastVm, UiAction,
 };
 pub use text_input::TextFieldId;
 pub use theme::{AccentColor, BackdropMode, Palette, ThemeFlavor, resolve_flavor};

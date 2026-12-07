@@ -1,19 +1,18 @@
 //! Maps live backend [`Main`] state into pure [`guesthouse_ui::AppModel`] snapshots.
 
 use guesthouse_basics::words::memory_as_given as say_memory;
-use guesthouse_control::{Card, HyperV, Machine, NetworkMode, State, System};
+use guesthouse_control::{Card, HyperV, Machine, NetworkMode, State, Support, System};
 use guesthouse_ui::{
-    AppModel, DialogKind, DialogVm, HardwareDraftVm, MachineStatus, MachineVm, NetworkDraftVm,
-    PaletteEntryVm, PaletteVm, PortForwardVm, ReportVm, ServiceView, SettingsVm, SharedFolderVm,
-    SharingVm, SnapshotVm, StorageVm, ToastVm,
+    AppModel, ConsoleVm, CredentialsVm, HardwareDraftVm, MachineStatus, MachineVm, NetworkDraftVm,
+    PortForwardVm, RemoteDeviceVm, ServiceView, SharedFolderVm, SharingVm, SnapshotVm, StorageVm,
+    ToastVm,
 };
 
+use super::app_modals_vm::{dialog_vm, palette_vm, report_vm, settings_vm};
 use super::ui_actions::tab_for_section;
-use super::{Main, Page, ReportStage};
+use super::{ConsoleState, Kind, Main, now_ms};
 use crate::palette;
-use crate::preferences::WhenOut;
-use crate::remote_view::PairingShown;
-use crate::update::Phase;
+use crate::remote_view::{PairingShown, pairing_left, proposed, waiting_left};
 
 /// Sorts VM states so running machines appear first, transitioning next, and stopped/failed last.
 pub(super) fn state_sort_rank(state: State) -> u8 {
@@ -51,9 +50,10 @@ pub fn build(main: &Main) -> AppModel {
         title_version,
         sidebar_open: main.sidebar_open,
         active_tab: tab_for_section(main.section),
-        selected_machine: main.selected.clone().or_else(|| {
-            machines.first().map(|m| m.name.clone())
-        }),
+        selected_machine: main
+            .selected
+            .clone()
+            .or_else(|| machines.first().map(|m| m.name.clone())),
         service,
         machines,
         news,
@@ -116,7 +116,9 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
             percent: dl.as_ref().map(|d| (d.done * 100.0).round() as u8),
             label: dl.map(|d| d.what).unwrap_or_else(|| "Installing".into()),
         },
-        State::Failed => MachineStatus::NeedsSetup { label: "Needs attention".into() },
+        State::Failed => MachineStatus::NeedsSetup {
+            label: "Needs attention".into(),
+        },
     };
 
     let system_label = match m.system {
@@ -150,11 +152,74 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
     } else {
         Vec::new()
     };
+    let log_problem_count = if is_selected {
+        main.log.iter().filter(|l| l.kind == Kind::Problem).count()
+    } else {
+        0
+    };
+
+    let addr = super::address(m);
+    let can_rdp = m.system == System::Windows && addr.is_some() && m.state == State::Running;
+    let rdp_note = match addr {
+        Some(ip) => format!("Address {ip} (available on Pro editions)."),
+        None => "No IP address yet; appears once running on the network.".to_owned(),
+    };
+    let account = main.account.as_ref().filter(|a| a.machine == m.name);
+    let credentials = account.map(|a| CredentialsVm {
+        user: a.user.clone(),
+        password: a.password.clone(),
+    });
+    let ssh_lines = if m.system == System::Linux {
+        account
+            .map(|a| {
+                super::ssh_lines(m, &a.user)
+                    .into_iter()
+                    .map(|(h, cmd)| (h.to_owned(), cmd))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let console_about = match m.system {
+        System::Windows => "Built-in firmware/setup display for when Screen cannot connect.".to_owned(),
+        System::Linux => "Built-in text console for firmware and boot troubleshooting.".to_owned(),
+    };
+    let console = match main.console.as_ref().filter(|c| c.machine == m.name) {
+        Some(open) => {
+            let (status_s, ended) = match &open.state {
+                ConsoleState::Waiting => ("Waiting for display...".into(), false),
+                ConsoleState::Connecting => ("Connecting...".into(), false),
+                ConsoleState::Connected => ("Open in its own window.".into(), false),
+                ConsoleState::Ended(why) => (why.clone(), true),
+            };
+            ConsoleVm {
+                open: true,
+                can_open: true,
+                status: status_s,
+                ended,
+                about: console_about,
+            }
+        }
+        None => ConsoleVm {
+            open: false,
+            can_open: m.console_pipe.is_some()
+                && matches!(
+                    m.state,
+                    State::Starting | State::Running | State::Stopping | State::StoppingStalled
+                ),
+            status: String::new(),
+            ended: false,
+            about: console_about,
+        },
+    };
 
     MachineVm {
         name: m.name.clone(),
         system_label,
         short_tag,
+        is_windows: m.system == System::Windows,
         status,
         is_drive: m.drive.is_some(),
         can_start: palette::can_start(m),
@@ -164,7 +229,12 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         } else {
             "Shut Down".into()
         },
-        can_screen: palette::can_open_screen(m, super::address(m).is_some()),
+        can_screen: palette::can_open_screen(m, addr.is_some()),
+        can_rdp,
+        rdp_note,
+        ssh_lines,
+        credentials,
+        console,
         graphics_summary: gfx_sum,
         graphics_detail: gfx_det,
         compute_summary: format!("{} · {} vCPU", say_memory(m.memory_mb), m.processors),
@@ -174,9 +244,12 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
             .unwrap_or_else(|| "Physical drive".into()),
         network_summary: net_sum,
         network_detail: net_det,
-        access_summary: if m.remote_view { "Remote View On".into() } else { "Remote View Off".into() },
+        access_summary: if m.remote_view {
+            "Remote View On".into()
+        } else {
+            "Remote View Off".into()
+        },
         access_detail: if m.allow_mcp { "MCP Allowed".into() } else { "MCP Off".into() },
-        autostart: main.opens_at_sign_in,
         needs_restart_banner: m.problem.clone().or_else(|| {
             (!main.restart_line_closed && matches!(main.hyper_v(), HyperV::RestartPending))
                 .then(|| crate::hyper_v::HOME_LINE.to_owned())
@@ -184,11 +257,11 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         install_step: if m.state == State::Installing { m.working.clone() } else { None },
         install_detail: None,
         can_cancel_install: m.state == State::Installing,
-        can_eject_installer: false,
-        can_reinstall: m.state == State::Off && !m.needs_owner,
         can_delete: m.state == State::Off && !m.needs_owner,
         can_assign_owner: m.needs_owner,
         activity_lines,
+        log_problem_count,
+        can_watch_again: is_selected && main.rewatch,
         sharing: sharing_vm(main, m),
         hardware: hardware_vm(main, m),
         network: network_vm(main, m),
@@ -210,15 +283,44 @@ fn sharing_vm(main: &Main, m: &Machine) -> SharingVm {
         None
     };
     let shown = viewing.map(|v| v.shown(&facts));
-    let pin = shown.as_ref().and_then(|s| match &s.pairing {
-        Some(PairingShown::Waiting { code, .. }) => Some(code.clone()),
-        Some(PairingShown::Open { .. }) => Some("Pairing open — enter code on client".into()),
-        _ => None,
-    });
-    let dev = shown
+    let now = now_ms();
+
+    let (rv_pairing_open, rv_can_open_pairing, rv_pairing_status, rv_pending_device) =
+        match shown.as_ref().and_then(|s| s.pairing.as_ref()) {
+            Some(PairingShown::Open { until_ms }) => {
+                (true, false, Some(pairing_left(*until_ms, now)), None)
+            }
+            Some(PairingShown::Waiting { name, code, until_ms }) => (
+                true,
+                false,
+                Some(waiting_left(*until_ms, now)),
+                Some((name.clone(), code.clone())),
+            ),
+            Some(PairingShown::Closed { text, can_open }) => {
+                (false, *can_open, (!text.is_empty()).then(|| text.clone()), None)
+            }
+            None => (false, is_windows && m.state == State::Running && m.remote_view, None, None),
+        };
+
+    let rv_devices: Vec<RemoteDeviceVm> = shown
         .as_ref()
-        .and_then(|s| s.devices.first())
-        .map(|d| d.name.clone());
+        .map(|s| {
+            s.devices
+                .iter()
+                .map(|d| RemoteDeviceVm {
+                    fingerprint: d.fingerprint.clone(),
+                    name: d.name.clone(),
+                    line: d.line.clone(),
+                    permissions: d
+                        .permissions
+                        .iter()
+                        .map(|perm| (perm.what.to_owned(), perm.label.to_owned(), perm.on))
+                        .collect(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mcp_cfg = if m.allow_mcp {
         let exe = guesthouse_mcp_core::config::find_bundled_mcp(None).unwrap_or_else(|| {
             std::path::PathBuf::from(guesthouse_mcp_core::config::bundled_mcp_binary_name())
@@ -240,14 +342,31 @@ fn sharing_vm(main: &Main, m: &Machine) -> SharingVm {
         } else {
             "Off".into()
         },
-        rv_pin_code: pin,
+        rv_pin_code: None,
         rv_pin_busy: false,
-        rv_device_name: dev,
+        rv_device_name: shown.as_ref().and_then(|s| s.devices.first()).map(|d| d.name.clone()),
         rv_can_unpair: shown.as_ref().is_some_and(|s| !s.devices.is_empty()),
         rv_address: shown.as_ref().and_then(|s| s.address.clone()),
-        rv_note: shown
+        rv_fingerprint: shown.as_ref().and_then(|s| s.fingerprint.clone()),
+        rv_viewer_note: shown
             .as_ref()
-            .and_then(|s| s.refused.clone().or_else(|| s.note.clone())),
+            .and_then(|s| s.viewer.as_deref())
+            .map(proposed::takes_screen),
+        rv_held_note: shown
+            .as_ref()
+            .filter(|s| s.held)
+            .map(|_| proposed::HELD.to_owned()),
+        rv_pairing_open,
+        rv_can_open_pairing,
+        rv_pairing_status,
+        rv_pending_device,
+        rv_devices,
+        rv_note: shown.as_ref().and_then(|s| {
+            s.refused
+                .clone()
+                .or_else(|| s.note.clone())
+                .or_else(|| s.bridged.then(|| proposed::BRIDGED.to_owned()))
+        }),
         mcp_enabled: m.allow_mcp,
         mcp_can_toggle: !m.needs_owner,
         mcp_status: if m.allow_mcp { "Enabled".into() } else { "Off".into() },
@@ -267,11 +386,6 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         .and_then(|d| d.processors)
         .map(|c| c.round() as u32)
         .unwrap_or(m.processors);
-    let disk_gb = draft
-        .and_then(|d| d.size_gb)
-        .map(|g| g.round() as u32)
-        .or(m.size_gb.map(|g| g as u32))
-        .unwrap_or(128);
     let card = draft.map(|d| &d.card).unwrap_or(&m.chosen_card);
     let gpu_mode = match card {
         Card::Default => "Auto".to_owned(),
@@ -291,12 +405,14 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         cpus,
         cpus_min: 1,
         cpus_max: 32,
-        disk_gb,
-        disk_min_gb: 24,
-        disk_max_gb: 1024,
         gpu_mode,
         gpu_modes,
         gpu_name: m.card.clone().unwrap_or_else(|| "Automatic host GPU".into()),
+        show_dlss: super::offers_dlss(m.system, card, main.cards()),
+        dlss: draft.map_or(m.nvapi_wrapper, |d| d.nvapi_wrapper),
+        show_tpm: m.system == System::Windows,
+        tpm: draft.map_or(m.tpm, |d| d.tpm),
+        nested_virtualization: draft.map_or(m.nested_virtualization, |d| d.nested_virtualization),
         dirty: draft.is_some_and(|d| d.changed(m)),
         saving: draft.is_some_and(|d| d.saving),
         can_edit,
@@ -344,6 +460,7 @@ fn network_vm(main: &Main, m: &Machine) -> NetworkDraftVm {
     };
 
     NetworkDraftVm {
+        enabled: draft.map_or(m.network, |d| d.network),
         selected_mode,
         modes,
         forwards,
@@ -351,8 +468,12 @@ fn network_vm(main: &Main, m: &Machine) -> NetworkDraftVm {
         new_guest_port: main.pending_fwd_guest.clone(),
         new_protocol: main.pending_fwd_proto.clone(),
         hyper_v_needed: matches!(main.hyper_v(), HyperV::Off),
+        restart_pending: matches!(main.hyper_v(), HyperV::RestartPending),
         hyper_v_note: main.bridging().and_then(|b| b.reason.clone()),
         hyper_v_busy: main.hyper_v_asking || matches!(main.hyper_v(), HyperV::TurningOn { .. }),
+        forwards_problem: draft.and_then(|d| {
+            (!d.forwards.is_empty()).then(|| d.forwards_problem()).flatten()
+        }),
         dirty: draft.is_some_and(|d| d.changed(m)),
         saving: draft.is_some_and(|d| d.saving),
         can_edit: m.state == State::Off && !m.needs_owner,
@@ -361,11 +482,13 @@ fn network_vm(main: &Main, m: &Machine) -> NetworkDraftVm {
 
 fn storage_vm(main: &Main, m: &Machine) -> StorageVm {
     let draft = main.draft.as_ref().filter(|d| d.machine == m.name);
+    let can_edit = m.state == State::Off && !m.needs_owner;
     let shares = if let Some(d) = draft {
         d.shares
             .iter()
             .enumerate()
             .map(|(i, s)| SharedFolderVm {
+                index: i,
                 name: format!("Share {}", i + 1),
                 host_path: s.folder.clone(),
                 read_only: s.read_only,
@@ -376,6 +499,7 @@ fn storage_vm(main: &Main, m: &Machine) -> StorageVm {
             .iter()
             .enumerate()
             .map(|(i, s)| SharedFolderVm {
+                index: i,
                 name: format!("Share {}", i + 1),
                 host_path: s.folder.display().to_string(),
                 read_only: s.read_only,
@@ -387,13 +511,93 @@ fn storage_vm(main: &Main, m: &Machine) -> StorageVm {
         .iter()
         .map(|s| SnapshotVm {
             name: s.label.clone(),
-            created_label: if s.current { "Current state".into() } else { format!("ID {}", s.id) },
+            created_label: if s.current {
+                "Current state".into()
+            } else {
+                format!("ID {}", s.id)
+            },
             size_label: "Snapshot".into(),
         })
         .collect();
 
+    let disk_current_gb = m.size_gb.map(|g| g as u32);
+    let disk_gb = draft
+        .and_then(|d| d.size_gb)
+        .map(|g| g.round() as u32)
+        .or(disk_current_gb)
+        .unwrap_or(128);
+    let disk_current_label = match m.size_gb {
+        Some(gb) => format!("Now {gb} GB at most (disks only grow; guest expands at next start)."),
+        None => "Virtual disk size unavailable.".to_owned(),
+    };
+    let disk_folder = if m.folder.as_os_str().is_empty() {
+        "Where the service keeps its machines.".to_owned()
+    } else {
+        m.folder.display().to_string()
+    };
+
+    let (drive_summary, drive_check_badge, drive_check_line, drive_check_tone, drive_can_setup, drive_can_remove, drive_can_recheck) =
+        if let Some(source) = &m.drive {
+            let parts: Vec<String> = source.partitions.iter().map(u32::to_string).collect();
+            let summary = format!(
+                "Partitions {} of drive {}, read and written in place.",
+                parts.join(", "),
+                source.drive
+            );
+            let off = can_edit && m.working.is_none();
+            let found = main.form.drive_checks.of(source);
+            let (badge, line, tone, supported, known) = match found {
+                Some(None) => (
+                    Some("Checking...".to_owned()),
+                    Some("Looking at what's installed on it...".to_owned()),
+                    0,
+                    false,
+                    false,
+                ),
+                Some(Some(Ok(check))) => {
+                    let t = match check.support {
+                        Support::Supported => 1,
+                        Support::Unknown => 2,
+                        Support::NotSupported => 3,
+                    };
+                    (
+                        Some(check.badge().to_owned()),
+                        Some(check.line()),
+                        t,
+                        check.support == Support::Supported,
+                        true,
+                    )
+                }
+                Some(Some(Err(why))) => (
+                    Some("Error".to_owned()),
+                    Some(format!("What's installed on it couldn't be checked: {why}")),
+                    3,
+                    false,
+                    false,
+                ),
+                None => (None, Some("Not checked yet.".to_owned()), 0, false, false),
+            };
+            (
+                Some(summary),
+                badge,
+                line,
+                tone,
+                off && supported,
+                off && known,
+                off,
+            )
+        } else {
+            (None, None, None, 0, false, false, false)
+        };
+
     StorageVm {
+        can_edit,
+        dirty: draft.is_some_and(|d| d.changed(m)),
+        saving: draft.is_some_and(|d| d.saving),
         shares,
+        shares_problem: draft.and_then(|d| {
+            (!d.shares.is_empty()).then(|| d.shares_problem()).flatten()
+        }),
         snapshots,
         snapshot_name_input: if main.selected.as_deref() == Some(&m.name) {
             main.snapshot_label.clone()
@@ -401,211 +605,21 @@ fn storage_vm(main: &Main, m: &Machine) -> StorageVm {
             String::new()
         },
         snapshot_busy: m.working.is_some(),
-        can_snapshot: m.state == State::Off && !m.needs_owner && !main.snapshot_label.trim().is_empty(),
-        can_rollback: m.state == State::Off && !m.needs_owner,
-        installer_iso: None,
-        can_attach_installer: false,
+        can_snapshot: can_edit && !main.snapshot_label.trim().is_empty(),
+        can_rollback: can_edit,
+        disk_gb,
+        disk_current_gb,
+        disk_current_label,
+        can_grow: can_edit && m.working.is_none() && draft.is_some_and(|d| d.growth(m).is_some()),
+        disk_folder,
+        disk_problem: m.problem.clone(),
+        can_move: can_edit && m.working.is_none() && m.problem.is_none(),
+        drive_summary,
+        drive_check_badge,
+        drive_check_line,
+        drive_check_tone,
+        drive_can_setup,
+        drive_can_remove,
+        drive_can_recheck,
     }
-}
-
-fn palette_vm(main: &Main) -> PaletteVm {
-    let Some(pal) = &main.palette else {
-        return PaletteVm::default();
-    };
-    let (found, _) = main.palette_found();
-    let entries = found
-        .into_iter()
-        .map(|e| PaletteEntryVm {
-            key: e.key.clone(),
-            group: e.group.heading(),
-            title: e.name,
-            subtitle: e.hint,
-            shortcut: String::new(),
-            enabled: true,
-        })
-        .collect();
-    PaletteVm {
-        open: true,
-        query: pal.query.clone(),
-        selected: pal.at,
-        entries,
-    }
-}
-
-fn settings_vm(main: &Main) -> SettingsVm {
-    let (update_status, update_action, update_busy) = match &main.updates.phase {
-        Phase::NotInstalled => ("Repo build (updates disabled)".into(), None, false),
-        Phase::NotLooked => ("Up to date".into(), None, false),
-        Phase::Looking => ("Checking for updates...".into(), None, true),
-        Phase::Newest { .. } => ("You're up to date".into(), None, false),
-        Phase::Newer { latest, .. } => (format!("{} available", latest.version), Some("download".into()), false),
-        Phase::Downloading { latest, .. } => (format!("Downloading {}...", latest.version), None, true),
-        Phase::Verifying { .. } => ("Verifying download...".into(), None, true),
-        Phase::Ready { latest, .. } => (format!("{} ready to install", latest.version), Some("apply".into()), false),
-        Phase::Installing { latest } => (format!("Installing {}...", latest.version), None, true),
-        Phase::Installed { latest } => (format!("Installed {}", latest.version), None, false),
-        Phase::CantTell { why, .. } => (why.words().to_owned(), None, false),
-        Phase::Failed { failure, .. } => (failure.words(), Some("download".into()), false),
-    };
-    SettingsVm {
-        open: main.page == Page::AppSettings,
-        autostart: main.opens_at_sign_in,
-        when_out: if main.preferences.when_out == WhenOut::Tell {
-            "tell".into()
-        } else {
-            "download".into()
-        },
-        when_out_options: vec![
-            ("download".into(), "Download automatically".into()),
-            ("tell".into(), "Tell me only".into()),
-        ],
-        update_status,
-        update_action,
-        update_busy,
-        app_version: format!("Version {}", guesthouse_control::WINDOWS_VERSION),
-    }
-}
-
-fn report_vm(main: &Main) -> ReportVm {
-    let r = &main.report;
-    let (stage_label, busy, done_message, error, logs_preview) = match &r.stage {
-        ReportStage::Writing { problem } => ("Write details".into(), false, None, problem.clone(), String::new()),
-        ReportStage::Preparing => ("Preparing diagnostics...".into(), true, None, None, String::new()),
-        ReportStage::Ready(ready) => (
-            "Bundle ready".into(),
-            ready.sending,
-            ready.saved.as_ref().map(|p| format!("Saved to {p}")),
-            ready.problem.clone(),
-            format!("Archive ready: {}", ready.prepared.archive.display()),
-        ),
-    };
-    ReportVm {
-        open: page_is_report(main),
-        stage_label,
-        note: r.what.clone(),
-        logs_preview,
-        busy,
-        done_message,
-        error,
-    }
-}
-
-fn page_is_report(main: &Main) -> bool {
-    main.page == Page::Report
-}
-
-fn dialog_vm(main: &Main) -> Option<DialogVm> {
-    if let Some(name) = &main.deleting {
-        return Some(DialogVm {
-            title: format!("Delete {name}?"),
-            body: format!("This permanently deletes {name} and its virtual disk."),
-            confirm_label: "Delete Machine".into(),
-            cancel_label: "Cancel".into(),
-            destructive: true,
-            confirm_enabled: true,
-            kind: DialogKind::DeleteMachine(name.clone()),
-        });
-    }
-    if let Some(ask) = &main.snapshot_ask {
-        return Some(DialogVm {
-            title: if ask.revert {
-                format!("Restore {}?", ask.label)
-            } else {
-                format!("Delete {}?", ask.label)
-            },
-            body: if ask.revert {
-                format!("Revert {} back to snapshot {}? Later disk changes will be lost.", ask.machine, ask.label)
-            } else {
-                format!("Permanently delete snapshot {} of {}?", ask.label, ask.machine)
-            },
-            confirm_label: if ask.revert { "Restore" } else { "Delete" }.into(),
-            cancel_label: "Cancel".into(),
-            destructive: true,
-            confirm_enabled: true,
-            kind: DialogKind::RollbackSnapshot {
-                machine: ask.machine.clone(),
-                snapshot: ask.label.clone(),
-            },
-        });
-    }
-    if main.hyper_v_ask {
-        return Some(DialogVm {
-            title: "Turn on Hyper-V?".into(),
-            body: "Bridged networking uses Windows Hyper-V. Enabling it takes a few minutes and requires a restart.".into(),
-            confirm_label: "Turn On Hyper-V".into(),
-            cancel_label: "Cancel".into(),
-            destructive: false,
-            confirm_enabled: true,
-            kind: DialogKind::RestartComputer,
-        });
-    }
-    if main.restart_ask {
-        return Some(DialogVm {
-            title: "Restart Windows now?".into(),
-            body: "Close your open work first. Any unsaved files will be lost.".into(),
-            confirm_label: "Restart Now".into(),
-            cancel_label: "Cancel".into(),
-            destructive: true,
-            confirm_enabled: true,
-            kind: DialogKind::RestartComputer,
-        });
-    }
-    if main.install_ask {
-        return Some(DialogVm {
-            title: "Install update and stop running machines?".into(),
-            body: "Installing the update stops the Guesthouse service and shuts down running machines.".into(),
-            confirm_label: "Install Update".into(),
-            cancel_label: "Cancel".into(),
-            destructive: false,
-            confirm_enabled: true,
-            kind: DialogKind::RestartComputer,
-        });
-    }
-    if let Some(ask) = &main.drive_ask {
-        let ready = matches!(ask.plan, Some(Ok(_)));
-        let body = match &ask.plan {
-            None => "Inspecting drive partitions...".into(),
-            Some(Err(why)) => why.clone(),
-            Some(Ok(_)) => if ask.remove {
-                format!("Remove Guesthouse driver setup from {}?", ask.name)
-            } else {
-                format!("Configure {} partitions for GPU-PV boot?", ask.name)
-            },
-        };
-        return Some(DialogVm {
-            title: if ask.remove { "Remove drive setup?" } else { "Set up drive machine?" }.into(),
-            body,
-            confirm_label: "Continue".into(),
-            cancel_label: "Cancel".into(),
-            destructive: false,
-            confirm_enabled: ready,
-            kind: DialogKind::DriveSetup {
-                name: ask.name.clone(),
-                take_out: ask.remove,
-            },
-        });
-    }
-    if main.bridge_ask {
-        return Some(DialogVm {
-            title: "Switch to bridged networking?".into(),
-            body: "Binding the bridge switch to your network adapter can briefly interrupt host networking.".into(),
-            confirm_label: "Save & Bridge".into(),
-            cancel_label: "Cancel".into(),
-            destructive: false,
-            confirm_enabled: true,
-            kind: DialogKind::RestartComputer,
-        });
-    }
-    if let Some((_, dev_name)) = main.viewing.as_ref().and_then(|v| v.removing.as_ref()) {
-        return Some(DialogVm {
-            title: format!("Unpair {dev_name}?"),
-            body: "This device will need a new PIN to connect again.".into(),
-            confirm_label: "Unpair".into(),
-            cancel_label: "Cancel".into(),
-            destructive: true,
-            confirm_enabled: true,
-            kind: DialogKind::UnpairRemoteView(dev_name.clone()),
-        });
-    }
-    None
 }

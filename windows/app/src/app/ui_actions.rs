@@ -69,43 +69,62 @@ impl Main {
             UiAction::SetAccent(accent) => self.prefer(|p| p.accent = accent),
             UiAction::SetBackdrop(backdrop) => self.prefer(|p| p.backdrop = backdrop),
             UiAction::ToggleAppAutostart => self.set_sign_in(!self.opens_at_sign_in),
+            UiAction::ToggleAutoUpdate => {
+                let next = !self.preferences.look_by_itself;
+                self.prefer(|p| p.look_by_itself = next);
+            }
             UiAction::SetWhenOut(id) => {
                 let wo = if id == "tell" { WhenOut::Tell } else { WhenOut::Download };
                 self.prefer(|p| p.when_out = wo);
             }
             UiAction::LookForUpdate => self.updates_step(update::Input::Look),
             UiAction::DownloadUpdate => self.updates_step(update::Input::Download),
+            UiAction::CancelUpdate => self.updates_step(update::Input::Cancel),
+            UiAction::LaterUpdate => self.updates_step(update::Input::PutAside),
             UiAction::ApplyUpdate => self.install(false),
+            UiAction::OpenReleaseNotes => {
+                let ver = self
+                    .updates
+                    .newer()
+                    .map(|l| l.version.clone())
+                    .unwrap_or_else(|| guesthouse_control::WINDOWS_VERSION.to_owned());
+                self.update(Message::ReleaseNotes(ver));
+            }
+            UiAction::OpenLicences => self.update(Message::Licences),
             UiAction::RunAssignOwner => self.make_mine(),
             UiAction::RetryService => self.retry_service(),
-            UiAction::ToggleMachineAutostart(_) => {
-                self.tell("Global Windows autostart can be changed in Settings.", false);
-            }
-            UiAction::EjectInstaller(_) => {
-                self.tell("Installer media is detached automatically once setup finishes.", false);
-            }
+            UiAction::OpenConsole => self.open_console(),
+            UiAction::ReconnectConsole => self.update(Message::Reconnect),
+            UiAction::CloseConsole => self.update(Message::CloseConsole),
+            UiAction::OpenRemoteDesktop => self.remote_desktop(),
+            UiAction::ShowSignIn => self.ask(Job::Account),
+            UiAction::WatchAgainLog => self.select(self.selected.clone()),
             UiAction::AskDeleteMachine(name) => {
                 self.more_menu_open = false;
                 self.deleting = Some(name);
             }
             UiAction::CancelInstall(_) => self.ask(Job::Stop),
-            UiAction::ReinstallMachine(_) => {
-                self.more_menu_open = false;
-                self.go(Page::New);
-            }
             UiAction::ToggleRemoteView(_) => self.toggle_remote_view(),
             UiAction::RequestRemotePin(_) => self.ask_remote_view(Ask::OpenPairing),
-            UiAction::UnpairRemoteView(_) => {
-                if let Some(fp) = self
-                    .viewing
-                    .as_ref()
-                    .and_then(|v| v.info.as_ref())
-                    .and_then(|info| info.devices.first())
-                    .map(|d| d.fingerprint.clone())
+            UiAction::StopRemotePairing => self.ask_remote_view(Ask::StopPairing),
+            UiAction::AcceptRemotePairing => self.ask_remote_view(Ask::Accept),
+            UiAction::DeclineRemotePairing => self.ask_remote_view(Ask::Decline),
+            UiAction::ToggleRemotePermission {
+                fingerprint,
+                what,
+                on,
+            } => {
+                if let Some(&static_what) =
+                    guesthouse_remote_view_core::share::PERMISSIONS.iter().find(|&&w| w == what)
                 {
-                    self.ask_remove(fp);
+                    self.ask_remote_view(Ask::Allow {
+                        fingerprint,
+                        what: static_what,
+                        on,
+                    });
                 }
             }
+            UiAction::RemoveRemoteDevice(fp) => self.ask_remove(fp),
             UiAction::ToggleMcp(_) => {
                 if let Some(on) = self.machine().map(|m| !m.allow_mcp) {
                     self.ask(|name| Job::SetAllowMcp(name, on));
@@ -113,9 +132,15 @@ impl Main {
             }
             UiAction::HardwareDeltaMemory(delta_gb) => self.delta_hw_memory(delta_gb),
             UiAction::HardwareDeltaCpu(delta) => self.delta_hw_cpu(delta),
-            UiAction::HardwareDeltaDisk(delta_gb) => self.delta_hw_disk(delta_gb),
             UiAction::HardwareSelectGpuMode(mode) => self.select_hw_gpu_mode(&mode),
+            UiAction::HardwareToggleDlss => self.edit(|d| d.nvapi_wrapper = !d.nvapi_wrapper),
+            UiAction::HardwareToggleTpm => self.edit(|d| d.tpm = !d.tpm),
+            UiAction::HardwareToggleNested => {
+                self.edit(|d| d.nested_virtualization = !d.nested_virtualization)
+            }
+            UiAction::UndoMachineSettings => self.update(Message::UndoSettings),
             UiAction::SaveHardware => self.save_settings(),
+            UiAction::ToggleNetworkEnabled => self.edit(|d| d.network = !d.network),
             UiAction::SelectNetworkMode(mode_id) => self.select_network_mode(&mode_id),
             UiAction::CycleForwardProtocol => {
                 self.pending_fwd_proto = if self.pending_fwd_proto == "tcp" { "udp" } else { "tcp" }.into();
@@ -132,6 +157,11 @@ impl Main {
             }
             UiAction::SaveNetwork => self.save_settings(),
             UiAction::EnableHyperV => self.hyper_v_ask = true,
+            UiAction::RestartWindows => self.restart_ask = true,
+            UiAction::StorageDeltaDisk(delta_gb) => self.delta_storage_disk(delta_gb),
+            UiAction::GrowDisk => self.grow(),
+            UiAction::MoveDisks => self.browse_folder(FolderFor::Move),
+            UiAction::MoveDisksDefault => self.update(Message::MoveDefault),
             UiAction::AddSharedFolder => {
                 let mut target_idx = None;
                 self.edit(|d| {
@@ -144,6 +174,14 @@ impl Main {
                     self.browse_folder(FolderFor::Machine(idx));
                 }
             }
+            UiAction::BrowseShareRow(idx) => self.browse_folder(FolderFor::Machine(idx)),
+            UiAction::ToggleShareReadOnly(idx) => {
+                self.edit(|d| {
+                    if let Some(row) = d.shares.get_mut(idx) {
+                        row.read_only = !row.read_only;
+                    }
+                });
+            }
             UiAction::RemoveSharedFolder(label_or_idx) => {
                 self.edit(|d| {
                     if let Ok(idx) = label_or_idx.parse::<usize>()
@@ -154,7 +192,17 @@ impl Main {
                         d.shares.retain(|s| s.folder != label_or_idx);
                     }
                 });
-                self.save_settings();
+            }
+            UiAction::SaveStorage => self.save_settings(),
+            UiAction::AskDriveSetup { remove } => {
+                if let Some(name) = self.selected.clone() {
+                    self.drive_message(drive_setup::DriveMessage::Ask(name, remove));
+                }
+            }
+            UiAction::RecheckDrive => {
+                if let Some(src) = self.machine().and_then(|m| m.drive.clone()) {
+                    self.drive_message(drive_setup::DriveMessage::CheckAgain(src));
+                }
             }
             UiAction::TakeSnapshot => self.update(Message::TakeSnapshot),
             UiAction::RestoreSnapshot(label) => self.prompt_snapshot(&label, true),
@@ -217,11 +265,13 @@ impl Main {
             }
             UiAction::PaletteRunKey(key) => self.run_palette(&key),
             UiAction::PaletteRunSelected => self.palette_key(Key::Run),
-            UiAction::SubmitReport => match &self.report.stage {
-                ReportStage::Writing { .. } => self.prepare_report(),
-                ReportStage::Ready(_) => self.save_report(),
-                ReportStage::Preparing => {}
-            },
+            UiAction::SelectReportMachine(idx) => self.update(Message::ReportMachine(Some(idx))),
+            UiAction::SelectReportKind(idx) => self.update(Message::ReportKind(Some(idx))),
+            UiAction::PrepareReport => self.prepare_report(),
+            UiAction::SendReport => self.send_report(),
+            UiAction::SaveReportFile => self.save_report(),
+            UiAction::OpenReportIssue => self.open_issue(),
+            UiAction::ResetReport => self.start_over(),
             UiAction::ConfirmDialog => self.answer_active_dialog(true),
             UiAction::CancelDialog => self.answer_active_dialog(false),
             UiAction::TextChanged { field, value } => self.apply_text_change(field, value),
@@ -291,10 +341,15 @@ impl Main {
         });
     }
 
-    fn delta_hw_disk(&mut self, delta_gb: i32) {
+    fn delta_storage_disk(&mut self, delta_gb: i32) {
+        let min_gb = self
+            .machine()
+            .and_then(|m| m.size_gb)
+            .map(|g| g.max(16) as i32)
+            .unwrap_or(24);
         self.edit(|d| {
-            let cur = d.size_gb.unwrap_or(128.0).round() as i32;
-            let next = (cur + delta_gb).clamp(24, 1024);
+            let cur = d.size_gb.unwrap_or(f64::from(min_gb)).round() as i32;
+            let next = (cur + delta_gb).clamp(min_gb, 2048);
             d.size_gb = Some(f64::from(next));
         });
     }
@@ -369,6 +424,7 @@ impl Main {
             TextFieldId::PortForwardHost => self.pending_fwd_host = value,
             TextFieldId::PortForwardGuest => self.pending_fwd_guest = value,
             TextFieldId::ReportNote => self.report.what = value,
+            TextFieldId::ReportContact => self.report.contact = value,
         }
     }
 

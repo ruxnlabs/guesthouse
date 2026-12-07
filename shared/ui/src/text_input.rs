@@ -13,6 +13,7 @@ pub enum TextFieldId {
     PortForwardHost,
     PortForwardGuest,
     ReportNote,
+    ReportContact,
 }
 
 /// Active focus and selection state passed to text-field renderers.

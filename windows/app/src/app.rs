@@ -26,6 +26,7 @@ use crate::remote_view::{Ask, Facts, Viewing};
 use crate::report::{self, Prepared};
 use crate::update::{self, Updater, Updates};
 
+mod app_modals_vm;
 mod choices;
 mod command_palette;
 mod dispatch;
@@ -206,7 +207,7 @@ pub struct Main {
     pub log: Log<Line>,
     watch: Option<Watch>,
     watch_id: u64,
-    rewatch: bool,
+    pub(super) rewatch: bool,
     pub account: Option<Account>,
     pub news: Option<News>,
     pub deleting: Option<String>,

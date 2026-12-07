@@ -143,7 +143,7 @@ pub fn render_graphics_and_devices(
     let e_browse_share = emit_clone();
     let e_ro = emit_clone();
 
-    let mut card_row = div().flex().flex_wrap().items_center().justify_end().gap(px(4.0));
+    let mut card_row = div().w_full().flex().flex_wrap().items_center().gap(px(6.0));
     for (idx, card_name) in nm.cards.iter().enumerate() {
         let active = nm.card_index == idx;
         let e_c = emit_clone();
@@ -162,12 +162,36 @@ pub fn render_graphics_and_devices(
         .flex()
         .flex_col()
         .gap(px(4.0))
-        .child(setting_row(
-            "Graphics card",
-            "GPU-PV device shared when starting",
-            card_row.into_any_element(),
-            p,
-        ));
+        .child(
+            div()
+                .w_full()
+                .py(px(8.0))
+                .border_t_1()
+                .border_color(p.border)
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .child("Graphics card"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(p.subtext)
+                                .child("GPU-PV device shared when starting"),
+                        ),
+                )
+                .child(card_row),
+        );
 
     if nm.is_windows && !nm.drive_mode {
         col = col.child(setting_row(
