@@ -760,6 +760,14 @@ pvg_frame_source_metal(void *source)
    return (__bridge void *)host->metal;
 }
 
+// The queue the frames for other processes are drawn on (pvg_show.m copies a surface on it too).
+void *
+pvg_frame_source_export_queue(void *source)
+{
+   PVGHost *host = (__bridge PVGHost *)source;
+   return (__bridge void *)host->export_queue;
+}
+
 // What a texture the frame is drawn into has to allow, as an MTLTextureUsage.
 uint64_t
 pvg_frame_source_texture_usage(void *source)

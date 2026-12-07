@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Kosmodrom's real consumer: `libkosm_host.dylib`, built from Mesa's
-//! `src/kosmickrisp/bridge/remote/host/` (its C interface is `kosm_host.h` there, ABI 2). A
+//! `src/kosmickrisp/bridge/remote/host/` (its C interface is `kosm_host.h` there, ABI 2, with the
+//! display's `show` and `kosm_host_shown` where the dylib has them). A
 //! `libkosm_host.dylib` beside this program (an app's `Contents/Helpers/`) is taken, since the
 //! app's agent starts this program with launchd's environment, where no variable of ours can be
 //! put for one machine; its pipeline archive is then `kosm/kosm-pipelines.mtl4archive` in the app's
@@ -17,13 +18,15 @@ use super::Raise;
 use super::memory;
 use super::surface::RetainFn;
 use super::transport::Setup;
-use guesthouse_pvg_sys::GuestMemory;
+use crate::export::{Show, ShowTold, Shown};
+use guesthouse_pvg_sys::{GuestMemory, ShownSurface};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The environment variable that names the dylib.
@@ -42,6 +45,7 @@ type MapFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u64, u64) -> *mut 
 type UnmapFn = unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_void, u64);
 type IrqFn = unsafe extern "C" fn(*mut c_void);
 type LogFn = unsafe extern "C" fn(*mut c_void, c_int, *const c_char);
+type ShowFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u32, u64);
 
 /// `struct kosm_host_config` of kosm_host.h, field for field.
 #[repr(C)]
@@ -66,6 +70,8 @@ struct Config {
     pad0: u32,
     archive_path: *const c_char,
     retain_surface: Option<unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void>,
+    /// The display (protocol 1.7). A dylib from before it reads the structure up to here.
+    show: Option<ShowFn>,
 }
 
 /// `struct kosm_host_stats` of kosm_host.h.
@@ -93,6 +99,24 @@ type AbiFn = unsafe extern "C" fn() -> u32;
 type StartFn = unsafe extern "C" fn(*const Config) -> *mut c_void;
 type StopFn = unsafe extern "C" fn(*mut c_void);
 type StatsFn = unsafe extern "C" fn(*mut c_void, *mut Stats);
+type ShownFn = unsafe extern "C" fn(*mut c_void, u64, c_int);
+
+/// The way an answer to a shown surface takes to the dylib (`kosm_host_shown`), open while the
+/// dylib runs. The export's thread answers through it, and may still hold it when the dylib has
+/// been stopped: the answer then goes nowhere.
+#[derive(Default)]
+struct Gate(Mutex<Option<(ShownFn, Handle)>>);
+
+impl Gate {
+    fn tell(&self, seq: u64, shown: bool) {
+        let open = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((told, host)) = &*open {
+            // SAFETY: the host is live while the gate holds it: `Running` shuts the gate, under
+            // this lock, before it stops the dylib.
+            unsafe { told(host.0, seq, c_int::from(shown)) };
+        }
+    }
+}
 
 /// What the callbacks reach: kept in a box whose address the dylib holds until it stopped.
 struct Shared {
@@ -100,6 +124,9 @@ struct Shared {
     raise: Raise,
     /// The mapper's callback and its own `user` (`surface::Surfaces::callback`).
     surfaces: Option<(RetainFn, *mut c_void)>,
+    /// The frame export's thread, which shows a surface, and the way back for its answer.
+    export: Option<Mutex<Sender<Shown>>>,
+    gate: Arc<Gate>,
 }
 
 /// The dylib running; dropping it stops the dylib's threads first.
@@ -110,11 +137,13 @@ pub struct Running {
     _doorbell: Option<OwnedFd>,
     _archive: Option<CString>,
     reporter: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
+    gate: Arc<Gate>,
 }
 
-/// The host handle for the reporter thread; it is joined before the dylib stops.
+/// The host handle for another thread: the reporter's, joined before the dylib stops, and the
+/// gate's, shut before it does.
 struct Handle(*mut c_void);
-// SAFETY: kosm_host_stats may be called from any thread while the host runs.
+// SAFETY: kosm_host_stats and kosm_host_shown may be called from any thread while the host runs.
 unsafe impl Send for Handle {}
 
 /// One line of the counters every `every` while they move, until `stop`.
@@ -170,6 +199,8 @@ impl Drop for Running {
             stop.store(true, Ordering::Relaxed);
             let _ = thread.join();
         }
+        // No answer reaches the dylib from here on.
+        *self.gate.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         // SAFETY: `host` came from kosm_host_start and is stopped once; after it returns the
         // dylib calls none of the callbacks, so `_shared` may go.
         unsafe { (self.stop)(self.host) }
@@ -205,6 +236,32 @@ unsafe extern "C" fn retain_surface(user: *mut c_void, mapping_id: u32) -> *mut 
     match shared.surfaces {
         Some((retain, surfaces)) => retain(surfaces, mapping_id),
         None => ptr::null_mut(),
+    }
+}
+
+/// `kosm_host_show_fn`: the guest's kernel says the display shows this surface from now on. The
+/// words are the guest's; the export's thread checks them against the mapper before it reads
+/// anything, and answers through the gate. With no export thread left the answer is "not shown".
+unsafe extern "C" fn show(
+    user: *mut c_void,
+    mapping: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    _format: u32,
+    seq: u64,
+) {
+    // SAFETY: as in `map`.
+    let shared = unsafe { &*(user as *const Shared) };
+    let gate = Arc::clone(&shared.gate);
+    let told: ShowTold = Arc::new(move |seq, shown| gate.tell(seq, shown));
+    let surface = ShownSurface { mapping, width, height, pitch };
+    let sent = shared.export.as_ref().is_some_and(|export| {
+        let export = export.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        export.send(Shown::Surface(Show { surface, seq, told: Arc::clone(&told) })).is_ok()
+    });
+    if !sent {
+        told(seq, false);
     }
 }
 
@@ -286,6 +343,8 @@ struct Symbols {
     start: StartFn,
     stop: StopFn,
     stats: StatsFn,
+    /// `kosm_host_shown`, which a dylib has since protocol 1.7: without it there is no display.
+    shown: Option<ShownFn>,
 }
 
 /// Loads the dylib at `path` (again: the loader hands back the same one) and checks its interface.
@@ -309,6 +368,7 @@ fn load(path: &std::ffi::OsStr) -> Result<Symbols, String> {
         start: symbol(handle, c"kosm_host_start")?,
         stop: symbol(handle, c"kosm_host_stop")?,
         stats: symbol(handle, c"kosm_host_stats")?,
+        shown: symbol(handle, c"kosm_host_shown").ok(),
     })
 }
 
@@ -319,7 +379,9 @@ pub fn check(path: &std::ffi::OsStr) -> Result<(), String> {
 }
 
 /// Loads the dylib at `path` and starts it on the guest's kosm memory from SETUP. `surfaces` is
-/// `surface::Surfaces::callback()`, whose `Surfaces` must outlive the returned [`Running`].
+/// `surface::Surfaces::callback()`, whose `Surfaces` must outlive the returned [`Running`]. With
+/// `export`, the frame export's thread, and a dylib that has it, the guest is offered Kosmodrom's
+/// display.
 #[allow(clippy::too_many_arguments)]
 pub fn start(
     path: &std::ffi::OsStr,
@@ -330,6 +392,7 @@ pub fn start(
     counter_offset: u64,
     helper_epoch: u32,
     surfaces: Option<(RetainFn, *mut c_void)>,
+    export: Option<Sender<Shown>>,
 ) -> Result<Running, String> {
     if setup.kernel_block_bytes < HOST_PAGE || setup.kernel_block_bytes > 1 << 20 {
         return Err(format!("a kernel block of {:#x} bytes", setup.kernel_block_bytes));
@@ -339,8 +402,13 @@ pub fn start(
     let kernel_block = memory::host_pointer(memory, setup.kernel_block, setup.kernel_block_bytes)
         .ok_or("the kernel block is no guest memory")?;
 
-    let Symbols { start, stop, stats } = load(path)?;
-    let shared = Box::new(Shared { memory: memory.clone(), raise, surfaces });
+    let Symbols { start, stop, stats, shown } = load(path)?;
+    let gate = Arc::new(Gate::default());
+    // Only with both ends: someone to show a surface, and a dylib that takes the answer.
+    let export = export.filter(|_| shown.is_some()).map(Mutex::new);
+    let shows = export.is_some();
+    let shared =
+        Box::new(Shared { memory: memory.clone(), raise, surfaces, export, gate: Arc::clone(&gate) });
     let archive = archive(path);
     let config = Config {
         struct_size: std::mem::size_of::<Config>() as u32,
@@ -363,6 +431,7 @@ pub fn start(
         pad0: 0,
         archive_path: archive.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
         retain_surface: Some(retain_surface),
+        show: shows.then_some(show as ShowFn),
     };
     // SAFETY: `config` and everything it points to live through the call; the pages stay mapped
     // by `shared.memory`, the doorbell by `Running`, until stop.
@@ -370,13 +439,17 @@ pub fn start(
     if host.is_null() {
         return Err("kosm_host_start refused (its log says why)".into());
     }
+    if let Some(shown) = shown.filter(|_| shows) {
+        *gate.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((shown, Handle(host)));
+        eprintln!("pvg-host: kosm: the display is offered");
+    }
     let every = std::env::var(ENV_STATS_MS).ok().and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
     let reporter = (every > 0).then(|| {
         let flag = Arc::new(AtomicBool::new(false));
         let thread = report(Handle(host), stats, Duration::from_millis(every), Arc::clone(&flag));
         (flag, thread)
     });
-    Ok(Running { host, stop, _shared: shared, _doorbell: doorbell, _archive: archive, reporter })
+    Ok(Running { host, stop, _shared: shared, _doorbell: doorbell, _archive: archive, reporter, gate })
 }
 
 #[cfg(test)]
@@ -403,10 +476,12 @@ mod tests {
 
     #[test]
     fn config_is_kosm_host_config() {
-        // kosm_host.h (ABI 2) on aarch64 and x86_64 macOS: 128 bytes, retain_surface last at 120.
-        assert_eq!(std::mem::size_of::<Config>(), 128);
+        // kosm_host.h (ABI 2) on aarch64 and x86_64 macOS: retain_surface at 120 ends what every
+        // dylib reads (128 bytes), and show at 128 is the display's.
+        assert_eq!(std::mem::size_of::<Config>(), 136);
         assert_eq!(std::mem::offset_of!(Config, archive_path), 112);
         assert_eq!(std::mem::offset_of!(Config, retain_surface), 120);
+        assert_eq!(std::mem::offset_of!(Config, show), 128);
         assert_eq!(std::mem::offset_of!(Config, user), 48);
         assert_eq!(std::mem::size_of::<Stats>(), 15 * 8);
     }

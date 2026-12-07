@@ -323,6 +323,34 @@ pvg_export_readers(void *opaque)
    return rmf_pub_readers(export->publisher);
 }
 
+// Copies a slot's picture out, for the control socket's `frame` while Kosmodrom's display shows:
+// four bytes a pixel, blue first, rows from the top with no gap. Returns false, with nothing
+// written, if there is no such slot or `room` is too small. The slot may be drawn into meanwhile;
+// the copy is then of two frames, as any reader's could be.
+bool
+pvg_export_copy_slot(void *opaque, int32_t slot, uint8_t *pixels, size_t room, uint32_t *width,
+                     uint32_t *height)
+{
+   PVGExport *export = (__bridge PVGExport *)opaque;
+   if (slot < 0 || (uint32_t)slot >= export->count)
+      return false;
+   IOSurfaceRef surface = export->surfaces[slot];
+   size_t wide = IOSurfaceGetWidth(surface), high = IOSurfaceGetHeight(surface);
+   if (IOSurfaceGetBytesPerElement(surface) != BYTES_PER_PIXEL || !wide || !high ||
+       wide * high * BYTES_PER_PIXEL > room)
+      return false;
+   if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess)
+      return false;
+   const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+   size_t row = IOSurfaceGetBytesPerRow(surface);
+   for (size_t y = 0; y < high; ++y)
+      memcpy(pixels + y * wide * BYTES_PER_PIXEL, base + y * row, wide * BYTES_PER_PIXEL);
+   IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
+   *width = (uint32_t)wide;
+   *height = (uint32_t)high;
+   return true;
+}
+
 // Gives the name up and lets the slots go. Readers are told the publisher has gone.
 void
 pvg_export_close(void *opaque)

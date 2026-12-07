@@ -116,6 +116,21 @@ unsafe extern "C" {
     fn pvg_frame_source_texture_usage(source: *mut c_void) -> u64;
     fn pvg_frame_source_draw_texture(source: *mut c_void, texture: *mut c_void) -> bool;
     fn pvg_frame_source_retain_surface(source: *mut c_void, mapping: u32) -> *mut c_void;
+    fn pvg_frame_source_show_surface_async_event(
+        source: *mut c_void,
+        mapping: u32,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        texture: *mut c_void,
+        event: *mut c_void,
+        signal_value: u64,
+        ready: Option<extern "C" fn(*mut c_void)>,
+        ready_context: *mut c_void,
+        done: extern "C" fn(*mut c_void, bool),
+        done_context: *mut c_void,
+    ) -> i32;
+    fn pvg_frame_source_forget_shown(source: *mut c_void);
     fn pvg_frame_source_draw_texture_async(
         source: *mut c_void,
         texture: *mut c_void,
@@ -440,6 +455,93 @@ impl FrameSource {
             drop(unsafe { Box::from_raw(raw_done.cast::<FrameDone>()) });
         }
         committed
+    }
+}
+
+/// A guest surface for Kosmodrom's display, as the guest's kernel named it: the mapper's mapping
+/// id and what the surface is said to be. All of it is the guest's word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShownSurface {
+    pub mapping: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Bytes a row.
+    pub pitch: u32,
+}
+
+/// How [`FrameSource::show_surface_async`] went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Showing {
+    /// The copy is on its way; `done` will be called.
+    Committed,
+    /// The mapper has no such surface, it is not what the guest said, or the texture is not of
+    /// its size: nothing was read or written.
+    Refused,
+    /// Metal gave no command buffer.
+    Failed,
+}
+
+impl FrameSource {
+    /// Kosmodrom's display: copies the guest surface the mapper has under `surface.mapping` into
+    /// `texture` on the export queue, as [`FrameSource::draw_into_async_event`] draws the
+    /// display's frame. The shim checks the guest's words against the mapper's IOSurface and the
+    /// texture before anything is touched. With `event` it signals the shared event and runs
+    /// `ready` right before the commit. Unless it returns [`Showing::Committed`], neither `ready`
+    /// nor `done` is called.
+    ///
+    /// # Safety
+    ///
+    /// `texture` must be a live `MTLTexture` of [`FrameSource::metal_device`], `event` if given a
+    /// live `MTLSharedEvent` of that device, and both must stay alive until `done` runs.
+    pub unsafe fn show_surface_async(
+        &self,
+        surface: ShownSurface,
+        texture: *mut c_void,
+        event: Option<(*mut c_void, u64, FrameReady)>,
+        done: FrameDone,
+    ) -> Showing {
+        let raw_done = Box::into_raw(Box::new(done)).cast();
+        let (event, signal_value, raw_ready): (_, _, *mut c_void) = match event {
+            Some((event, value, ready)) => (event, value, Box::into_raw(Box::new(ready)).cast()),
+            None => (std::ptr::null_mut(), 0, std::ptr::null_mut()),
+        };
+        // SAFETY: the source is live and the caller vouches for the texture and the event;
+        // `frame_ready` and `frame_done` take their boxes back when the copy is committed, and
+        // both are reclaimed below when it is not.
+        let outcome = unsafe {
+            pvg_frame_source_show_surface_async_event(
+                self.source,
+                surface.mapping,
+                surface.width,
+                surface.height,
+                surface.pitch,
+                texture,
+                event,
+                signal_value,
+                (!raw_ready.is_null()).then_some(frame_ready as extern "C" fn(*mut c_void)),
+                raw_ready,
+                frame_done,
+                raw_done,
+            )
+        };
+        if outcome == 0 {
+            return Showing::Committed;
+        }
+        // SAFETY: nothing was committed, so neither box was handed on.
+        unsafe {
+            if !raw_ready.is_null() {
+                drop(Box::from_raw(raw_ready.cast::<FrameReady>()));
+            }
+            drop(Box::from_raw(raw_done.cast::<FrameDone>()));
+        }
+        if outcome == 3 { Showing::Failed } else { Showing::Refused }
+    }
+
+    /// Lets go of the textures [`FrameSource::show_surface_async`] keeps over the guest's
+    /// surfaces: when the display's own frames are shown again, or the picture's size changes.
+    pub fn forget_shown(&self) {
+        // SAFETY: the source is live.
+        unsafe { pvg_frame_source_forget_shown(self.source) };
     }
 }
 

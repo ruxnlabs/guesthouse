@@ -361,7 +361,9 @@ fn greet(
             let _ = view.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).send(event);
         }
     };
-    // The frame export's thread hears of pictures and their size, the same way.
+    // The frame export's thread hears of pictures and their size, the same way. Kosmodrom tells it
+    // of the surfaces a guest shows without the device's display.
+    let to_show = export.clone();
     let export = export.map(Mutex::new);
     let publish = move |event: Shown| {
         if let Some(export) = &export {
@@ -436,6 +438,7 @@ fn greet(
             let _ = send(&raising, Answer::Interrupt(bypass::transport::VECTOR));
         }),
         device.frame_source(),
+        to_show,
     );
     kosm.doorbell(file);
     eprintln!("pvg-host: kosm is offered, with a doorbell");
@@ -478,8 +481,21 @@ fn save_pixels(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<()
     written.map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// Writes the display's picture to a file, whole or not at all.
-fn save_picture(device: &mut Device, path: &Path) -> Result<String, String> {
+/// Writes the guest's picture to a file, whole or not at all: the display's, or while a guest
+/// shows its frames through Kosmodrom the one last copied for the frame export, since the display
+/// then still has the picture before them.
+fn save_picture(device: &mut Device, extras: Extras, path: &Path) -> Result<String, String> {
+    if let (Some(counts), Some(export)) = (extras.export, extras.to_export)
+        && counts.by_kosm.load(Ordering::Relaxed)
+    {
+        let (answer, copied) = mpsc::channel();
+        if export.send(Shown::Copy(answer)).is_ok()
+            && let Ok(Some((width, height, pixels))) = copied.recv_timeout(CONTROL_PATIENCE)
+        {
+            save_pixels(path, width, height, &pixels)?;
+            return Ok(format!("ok {width} {height}"));
+        }
+    }
     let frame = device.frame().map_err(|error| error.to_string())?;
     let Some(frame) = frame else {
         return Ok("none: the guest has shown no picture yet".to_owned());
@@ -495,6 +511,7 @@ struct Extras<'a> {
     window: Option<&'a window::Handle>,
     view: Option<&'a Sender<View>>,
     export: Option<&'a export::Counts>,
+    to_export: Option<&'a Sender<Shown>>,
     control: &'a Path,
 }
 
@@ -503,7 +520,7 @@ fn control(device: &mut Device, told: &Told, extras: Extras, line: &str) -> Stri
     let (window, view) = (extras.window, extras.view);
     let (word, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
     let answer = match word {
-        "frame" if !rest.is_empty() => save_picture(device, Path::new(rest)),
+        "frame" if !rest.is_empty() => save_picture(device, extras, Path::new(rest)),
         // What the window shows, from its own layer, written by the thread that draws into it a
         // moment later.
         "shown" if !rest.is_empty() => match view {
@@ -675,6 +692,7 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
     let (to_export, exported) = mpsc::channel();
     let stop_export = to_export.clone();
     let wake_export = to_export.clone();
+    let ask_export = to_export.clone();
     let (mut from_qemu, to_qemu, mut device, mut kosm) =
         greet(options, &told, window.map(|_| view), publisher.as_ref().map(|_| to_export))?;
     eprintln!("pvg-host: the device is made, {} bytes of registers", device.register_bytes());
@@ -756,6 +774,7 @@ pub fn run(options: &Options, window: Option<&Arc<window::Handle>>) -> io::Resul
                 window: window.map(|window| &**window),
                 view: to_view.as_ref(),
                 export: export_counts.as_deref(),
+                to_export: export_counts.as_ref().map(|_| &ask_export),
                 control,
             };
             let modes = (options.modes.as_slice(), &offered);

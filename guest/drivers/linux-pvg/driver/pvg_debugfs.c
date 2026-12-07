@@ -65,7 +65,7 @@ static int pvg_counts_show(struct seq_file *m, void *unused)
 	struct pvg_device *pvg = m->private;
 	struct pvg_irq_counts counts;
 	unsigned int mapped, held, rings;
-	u64 queued, refused;
+	u64 queued, refused, held_late, held_swap, held_refused, held_asked;
 
 	spin_lock_irq(&pvg->counts_lock);
 	counts = pvg->counts;
@@ -90,6 +90,10 @@ static int pvg_counts_show(struct seq_file *m, void *unused)
 		   pvg->cursors.glyphs, pvg->cursors.shows, pvg->cursors.moves);
 	pvg_mapper_counts(pvg, &mapped, &held);
 	seq_printf(m, "surfaces: mapped %u, given up and still held %u\n", mapped, held);
+	/* A line of its own: scripts read the one above to its end. */
+	pvg_mapper_held_counts(pvg, &held_late, &held_swap, &held_refused, &held_asked);
+	seq_printf(m, "surfaces held: freed after a wait %llu, at a swap %llu, asked for again and refused %llu, frames asked of the device %llu\n",
+		   held_late, held_swap, held_refused, held_asked);
 	seq_printf(m, "tasks: %d, submits %lld, refused %lld\n",
 		   atomic_read(&pvg->tasks), (long long)atomic64_read(&pvg->submits),
 		   (long long)atomic64_read(&pvg->submits_refused));

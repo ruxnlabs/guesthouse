@@ -334,6 +334,13 @@ struct pvg_device {
 	unsigned int vectors;		/* MSI vectors granted */
 	/* Kosmodrom, where the device has it (pvg_kosm.c), else NULL. */
 	struct pvg_kosm *kosm;
+	/*
+	 * The mapping id of the surface Kosmodrom's display shows, or 0 while
+	 * the device's display has the current picture (pvg_mapper.c). Here,
+	 * not in the scanout path's own state, since a surface that is freed
+	 * takes its id out (pvg_surface.c), which may be after the path ended.
+	 */
+	u32 kosm_shown;
 	struct pvg_ring ring;
 	/* The mapper's device and the display, where the mapper's path runs. */
 	struct pvg_mapper *mapper;
@@ -522,6 +529,7 @@ void pvg_child_irq(struct pvg_device *pvg);
 extern const struct drm_driver pvg_drm_driver;
 extern const struct pvg_scanout_ops pvg_efb_ops;
 extern const struct pvg_scanout_ops pvg_mapper_ops;
+void pvg_mapper_scanout_resume(struct pvg_device *pvg);
 int pvg_kms_init(struct pvg_device *pvg, const char *path);
 void pvg_kms_exit(struct pvg_device *pvg);
 void pvg_kms_frame_kicked(struct pvg_device *pvg);
@@ -549,6 +557,13 @@ struct pvg_surface {
 	struct page *list_page;	/* names the device pages for the device */
 	u32 id;			/* the mapping id, 0 while not mapped */
 	struct list_head link;	/* among the mapper's surfaces while mapped */
+	/*
+	 * Given up while the device would not unmap it: when to ask again, in
+	 * jiffies, and the pause before that in milliseconds.
+	 */
+	unsigned long held_retry;
+	unsigned int held_pause;
+	bool held_swap;		/* it has asked for a frame of the device's */
 };
 
 int pvg_mapper_init(struct pvg_device *pvg);
@@ -559,6 +574,7 @@ void pvg_surface_destroy(struct pvg_device *pvg, struct pvg_surface *surface);
 int pvg_surface_map(struct pvg_device *pvg, struct pvg_surface *surface);
 int pvg_surface_unmap(struct pvg_device *pvg, struct pvg_surface *surface);
 void pvg_surface_reap(struct pvg_device *pvg);
+bool pvg_surface_wants_swap(struct pvg_device *pvg);
 
 /* Buffers whose memory is a surface. */
 int pvg_gem_dumb_create(struct drm_file *file, struct drm_device *drm,
@@ -636,6 +652,10 @@ void pvg_kosm_file_close(struct drm_file *file);
 bool pvg_kosm_owns_mmap(struct vm_area_struct *vma);
 int pvg_kosm_mmap(struct file *filp, struct vm_area_struct *vma);
 void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg);
+/* The display's flips over Kosmodrom's kernel ring (pvg_kosm_display.c). */
+void pvg_kosm_display_attach(struct pvg_device *pvg);
+void pvg_kosm_display_detach(struct pvg_device *pvg);
+int pvg_kosm_display_show(struct pvg_device *pvg, const struct pvg_surface *surface);
 extern const struct attribute_group *pvg_kosm_groups[];
 int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int pvg_kosm_region_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
@@ -650,6 +670,8 @@ void pvg_task_unplace(struct pvg_task *task, struct pvg_bo *bo);
 void __iomem *pvg_mapper_regs(struct pvg_device *pvg);
 void pvg_mapper_counts(struct pvg_device *pvg, unsigned int *mapped,
 		       unsigned int *held);
+void pvg_mapper_held_counts(struct pvg_device *pvg, u64 *freed_late,
+			    u64 *freed_swap, u64 *refused, u64 *swaps_asked);
 __le32 *pvg_display_state(struct pvg_device *pvg);
 int pvg_display_init(struct pvg_device *pvg);
 void pvg_display_fini(struct pvg_device *pvg);

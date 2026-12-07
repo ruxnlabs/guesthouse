@@ -42,7 +42,10 @@ mod trace;
 pub use device::{Config, Device, Event, Frame, Mode, Source};
 pub use error::Error;
 #[cfg(target_os = "macos")]
-pub use framework::{FrameSource, ModesDone, display_look, draw_step, host_build, option_rom, watch_reasons};
+pub use framework::{
+    FrameSource, ModesDone, Showing, ShownSurface, display_look, draw_step, host_build, option_rom,
+    watch_reasons,
+};
 pub use guard::{Glyph, Guard, Refusal};
 pub use memory::{GuestMemory, Range};
 pub use profile::Profile;

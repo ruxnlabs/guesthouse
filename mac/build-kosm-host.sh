@@ -19,8 +19,8 @@ set -eu
 # The commit of ruxnlabs/mesa whose Kosmodrom this Guesthouse speaks: its protocol is
 # bridge/remote/kosm_protocol.h, the same file as guest/drivers/linux-pvg/driver/kosm_protocol.h.
 MESA_URL=https://github.com/ruxnlabs/mesa.git
-MESA_COMMIT=b48cd34cb0883907e9954b31e549c0b870e59704
-MESA_TREE=65976c9676c8ba328d4b79c40ec5e4c4e2cc401e
+MESA_COMMIT=d22bc6352894f6fb37850d9d7fe0b02d80a526da
+MESA_TREE=a7f78eb9c4e3c9440b9db5fafba30d1435931a80
 MAKO=1.3.10
 PYYAML=6.0.2
 
@@ -114,7 +114,7 @@ xcrun clang -arch arm64 -dynamiclib -install_name @rpath/libkosm_host.dylib \
     "$obj"/*.o -o "$work/libkosm_host.dylib"
 
 # What the graphics process looks up, and nothing it doesn't know.
-for symbol in abi start kick stop stats; do
+for symbol in abi start kick stop stats shown; do
     nm -gU "$work/libkosm_host.dylib" | grep -q " _kosm_host_$symbol\$" \
         || { echo "build-kosm-host.sh: the dylib has no kosm_host_$symbol" >&2; exit 1; }
 done

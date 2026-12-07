@@ -3,7 +3,7 @@
  * Kosmodrom, the second way to the Mac's GPU: a process's KosmicKrisp
  * writes its records into memory the Mac's helper reads in place (Mesa's
  * src/kosmickrisp/bridge/remote/PROTOCOL.md; the bytes are kosm_protocol.h
- * beside this file, a copy of Mesa's, protocol version 1.3). The guest
+ * beside this file, a copy of Mesa's, protocol version 1.7). The guest
  * kernel's part is pvg_kosm*.c; this file is the device:
  *
  *  - at probe, BAR 4 of the PCI function (QEMU's pvg-fwd has it when the
@@ -19,6 +19,8 @@
  *  - the reaper, the time limit of exported fences, sysfs' kosm and
  *    debugfs' lines.
  *
+ * pvg_kosm_display.c has the display's flips over the kernel ring.
+ *
  * pvg_kosm_file.c has the ioctls that open a context and make regions of
  * contiguous guest memory (CMA through the DMA interface), and mmap of the
  * context block, the regions, the device page and the doorbell page;
@@ -28,7 +30,9 @@
  * since 1.1): kring_tail (checked against its own head and tail), in
  * kosm_kernel_ctx completed[], values_seq, consumed, state and the two
  * answers free_done and closed (compared, never an index or a size), and
- * the device page's magic, version, helper_state and helper_epoch. Event
+ * the device page's magic, version, helper_state and helper_epoch, at probe
+ * its caps' features for the display's bit, and for the display shown_seq
+ * and show_refused of the kernel block (compared only). Event
  * slots and compl_head are read from the process's own block, for that
  * process's waits only.
  */
@@ -185,6 +189,7 @@ static irqreturn_t pvg_kosm_irq(int irq, void *data)
 		kosm_mark_gone(kosm);
 		return IRQ_HANDLED;
 	}
+	pvg_kosm_display_irq(kosm);
 	if (!list_empty(&kosm->reap))
 		mod_delayed_work(system_wq, &kosm->reap_work, 0);
 	spin_lock(&kosm->ctx_lock);
@@ -405,9 +410,12 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 			 KOSM_VERSION_MAJOR, KOSM_VERSION_MINOR);
 		goto none;
 	}
+	kosm->display = READ_ONCE(kosm->dev->caps.features) & KOSM_FEATURE_DISPLAY;
+	kosm->show_refused = READ_ONCE(kosm->kb->show_refused);
 	pvg->kosm = kosm;
-	dev_info(&pdev->dev, "kosm: up, helper %u.%u, epoch %u, answered in %u ms\n",
+	dev_info(&pdev->dev, "kosm: up, helper %u.%u, epoch %u%s, answered in %u ms\n",
 		 kosm->helper_version >> 16, kosm->helper_version & 0xffff, kosm->helper_epoch,
+		 kosm->display ? ", shows surfaces" : "",
 		 jiffies_to_msecs(jiffies - (until - msecs_to_jiffies(KOSM_MAGIC_WAIT_MS))));
 	return 0;
 
@@ -543,6 +551,7 @@ void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg)
 		   c.piece_bytes, c.pieces, c.piece_regions, c.piece_fails);
 	seq_printf(m, "kosm: the Mac holds %llu bytes for all contexts, %llu of them private\n",
 		   READ_ONCE(kosm->dev->allocated_bytes), READ_ONCE(kosm->dev->private_bytes));
+	pvg_kosm_display_debug(m, kosm);
 	for (open = 0; open < KOSM_MAX_CONTEXTS; open++)
 		kosm_show_ctx(m, kosm, open);
 }

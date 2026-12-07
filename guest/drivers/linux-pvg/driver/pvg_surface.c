@@ -18,6 +18,7 @@
 #include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 
 #include "pvg.h"
 
@@ -35,7 +36,32 @@
 
 #define PVG_MAP_TIMEOUT		msecs_to_jiffies(RUXNPVG_MAP_TIMEOUT_MS)
 
+/*
+ * A surface the device would not unmap when it was given up is asked for
+ * again after PVG_HELD_RETRY_MS, and after twice as long each time it is
+ * refused again, up to PVG_HELD_RETRY_MAX_MS. Observed: the device refuses
+ * not only the mapping its display shows but any whose surface the host
+ * still has a use of, a texture of a task's or of Kosmodrom's over it or the
+ * copy of a frame shown through Kosmodrom, and the host lets go of those in
+ * its own time, a moment after the guest was told so.
+ *
+ * What stays refused may wait for the display: the mapping the device's
+ * display is on does, and the host's copies of frames shown through
+ * Kosmodrom are let go of when the device shows a frame again. So a surface
+ * still refused when its pause has grown to PVG_HELD_SWAP_MS asks, once in
+ * its life, for the next frame to be the device's (pvg_surface_wants_swap(),
+ * which the scanout path asks before it shows a frame through Kosmodrom):
+ * that frame's swap reaps. One refused after that as well is asked for at
+ * the longest pause, one command in forty seconds, so that many of them cost
+ * little while nothing swaps the display: a swap's reap asks for all of them
+ * whatever their pause.
+ */
+#define PVG_HELD_RETRY_MS	20
+#define PVG_HELD_RETRY_MAX_MS	40960
+#define PVG_HELD_SWAP_MS	320
+
 struct pvg_mapper {
+	struct pvg_device *pvg;
 	void __iomem *regs;
 	int irq;
 
@@ -53,8 +79,21 @@ struct pvg_mapper {
 	wait_queue_head_t wait;
 	DECLARE_BITMAP(ids, PVG_MAP_IDS);
 	struct list_head mapped;	/* surfaces that have a mapping id */
-	/* Surfaces given up while a display showed them, which keeps them mapped. */
+	/*
+	 * Surfaces given up while the device would not unmap them: a display
+	 * showed them, or the host still had a use of them. They stay mapped
+	 * and keep their memory until a swap's reap or the work below finds
+	 * the device willing.
+	 */
 	struct list_head held;
+	struct delayed_work held_work;	/* asks again, each surface in its own time */
+	bool held_armed;		/* the work is queued, for held_at */
+	unsigned long held_at;
+	u64 held_freed_late;		/* freed by the work */
+	u64 held_freed_swap;		/* freed by a swap's reap */
+	u64 held_refused;		/* the work's unmaps the device refused */
+	bool want_swap;			/* a held surface asks for a frame of the device's */
+	u64 held_swaps_asked;
 
 	u64 irqs;
 	u64 commands;
@@ -146,11 +185,33 @@ void pvg_mapper_counts(struct pvg_device *pvg, unsigned int *mapped,
 	mutex_unlock(&mapper->lock);
 }
 
+/* For the debugfs instrument: how the surfaces given up while held went on. */
+void pvg_mapper_held_counts(struct pvg_device *pvg, u64 *freed_late,
+			    u64 *freed_swap, u64 *refused, u64 *swaps_asked)
+{
+	struct pvg_mapper *mapper = pvg->mapper;
+
+	*freed_late = 0;
+	*freed_swap = 0;
+	*refused = 0;
+	*swaps_asked = 0;
+	if (!mapper)
+		return;
+	mutex_lock(&mapper->lock);
+	*freed_late = mapper->held_freed_late;
+	*freed_swap = mapper->held_freed_swap;
+	*refused = mapper->held_refused;
+	*swaps_asked = mapper->held_swaps_asked;
+	mutex_unlock(&mapper->lock);
+}
+
 /* For the debugfs instrument: the mapper's registers, if it is there. */
 void __iomem *pvg_mapper_regs(struct pvg_device *pvg)
 {
 	return pvg->mapper ? pvg->mapper->regs : NULL;
 }
+
+static void pvg_surface_held_work(struct work_struct *work);
 
 int pvg_mapper_init(struct pvg_device *pvg)
 {
@@ -172,6 +233,8 @@ int pvg_mapper_init(struct pvg_device *pvg)
 	init_waitqueue_head(&mapper->wait);
 	INIT_LIST_HEAD(&mapper->mapped);
 	INIT_LIST_HEAD(&mapper->held);
+	INIT_DELAYED_WORK(&mapper->held_work, pvg_surface_held_work);
+	mapper->pvg = pvg;
 	mapper->irq = -1;
 
 	mapper->regs = pci_iomap(pdev, RUXNPVG_BAR_MAPPER, 0);
@@ -261,6 +324,8 @@ void pvg_mapper_fini(struct pvg_device *pvg)
 	}
 	mutex_unlock(&mapper->lock);
 	pvg->mapper = NULL;
+	/* Nothing is held any more, so the work does not queue itself again. */
+	cancel_delayed_work_sync(&mapper->held_work);
 
 	if (mapper->irq >= 0)
 		free_irq(mapper->irq, mapper);
@@ -388,10 +453,91 @@ static void pvg_surface_free(struct pvg_surface *surface)
 	kfree(surface);
 }
 
+/* Queues the work for `at`, if it is not queued for a time before that. */
+static void pvg_surface_held_arm(struct pvg_mapper *mapper, unsigned long at)
+{
+	unsigned long now = jiffies;
+
+	lockdep_assert_held(&mapper->lock);
+	if (mapper->held_armed && !time_before(at, mapper->held_at))
+		return;
+	mapper->held_armed = true;
+	mapper->held_at = at;
+	mod_delayed_work(system_wq, &mapper->held_work,
+			 time_after(at, now) ? at - now : 0);
+}
+
+/*
+ * Asks the device again for each held surface whose time has come. A flip
+ * through Kosmodrom sends the device nothing, so a swap's reap alone would
+ * leave what was given up meanwhile held, memory and all, until the next
+ * frame the device shows. One the device refuses again waits twice as long
+ * as it did, so a surface that stays refused costs a command now and then,
+ * not one a frame, and one frame of the device's, once.
+ */
+static void pvg_surface_held_work(struct work_struct *work)
+{
+	struct pvg_mapper *mapper = container_of(to_delayed_work(work),
+						 struct pvg_mapper, held_work);
+	struct pvg_surface *surface, *next;
+	unsigned long now, at = 0;
+	bool more = false, silent = false;
+	int ret;
+
+	mutex_lock(&mapper->lock);
+	mapper->held_armed = false;
+	now = jiffies;
+	list_for_each_entry_safe(surface, next, &mapper->held, link) {
+		if (!time_after(surface->held_retry, now)) {
+			/* A device that does not answer is not waited for twice. */
+			ret = silent ? -ETIMEDOUT :
+				pvg_surface_unmap_locked(mapper->pvg, surface);
+			if (!ret) {
+				pvg_surface_free(surface);
+				mapper->held_freed_late++;
+				continue;
+			}
+			if (ret == -EBUSY || ret == -EIO)
+				mapper->held_refused++;
+			else
+				silent = true;
+			surface->held_pause = min_t(unsigned int, surface->held_pause * 2,
+						    PVG_HELD_RETRY_MAX_MS);
+			surface->held_retry = jiffies + msecs_to_jiffies(surface->held_pause);
+			if (ret == -EBUSY && !surface->held_swap &&
+			    surface->held_pause >= PVG_HELD_SWAP_MS) {
+				surface->held_swap = true;
+				mapper->held_swaps_asked++;
+				WRITE_ONCE(mapper->want_swap, true);
+			}
+		}
+		if (!more || time_before(surface->held_retry, at))
+			at = surface->held_retry;
+		more = true;
+	}
+	if (more)
+		pvg_surface_held_arm(mapper, at);
+	else
+		WRITE_ONCE(mapper->want_swap, false);
+	mutex_unlock(&mapper->lock);
+}
+
+/*
+ * Whether a held surface waits for the device's display to be swapped: the
+ * next frame is then not shown through Kosmodrom.
+ */
+bool pvg_surface_wants_swap(struct pvg_device *pvg)
+{
+	struct pvg_mapper *mapper = pvg->mapper;
+
+	return mapper && READ_ONCE(mapper->want_swap);
+}
+
 /*
  * Gives the surface's memory back. The device will not unmap a surface a
- * display shows, and the host goes on reading its pages. Such a surface is
- * kept until pvg_surface_reap() finds the display on another.
+ * display shows or the host still has a use of, and the host goes on
+ * reading its pages. Such a surface is kept until pvg_surface_reap() finds
+ * the display on another, or the mapper's work finds the host done with it.
  */
 void pvg_surface_destroy(struct pvg_device *pvg, struct pvg_surface *surface)
 {
@@ -400,12 +546,20 @@ void pvg_surface_destroy(struct pvg_device *pvg, struct pvg_surface *surface)
 
 	if (!surface)
 		return;
+	/* Kosmodrom's display is not swapped back to an id that is gone. */
+	if (surface->id)
+		cmpxchg(&pvg->kosm_shown, surface->id, 0);
 	/* Without the mapper nothing is mapped: its end unmapped what was. */
 	if (surface->id && mapper) {
 		mutex_lock(&mapper->lock);
 		ret = pvg_surface_unmap_locked(pvg, surface);
-		if (ret)
+		if (ret) {
 			list_move(&surface->link, &mapper->held);
+			surface->held_pause = PVG_HELD_RETRY_MS;
+			surface->held_swap = false;
+			surface->held_retry = jiffies + msecs_to_jiffies(PVG_HELD_RETRY_MS);
+			pvg_surface_held_arm(mapper, surface->held_retry);
+		}
 		mutex_unlock(&mapper->lock);
 		if (ret)
 			return;
@@ -413,7 +567,11 @@ void pvg_surface_destroy(struct pvg_device *pvg, struct pvg_surface *surface)
 	pvg_surface_free(surface);
 }
 
-/* Frees the surfaces that were given up while on show and no longer are. */
+/*
+ * Frees the surfaces that were given up while on show and no longer are.
+ * Called when the display has been swapped, which is when the one it was on
+ * can be unmapped, so each held surface is asked for whatever its pause.
+ */
 void pvg_surface_reap(struct pvg_device *pvg)
 {
 	struct pvg_mapper *mapper = pvg->mapper;
@@ -422,9 +580,12 @@ void pvg_surface_reap(struct pvg_device *pvg)
 	if (!mapper || list_empty_careful(&mapper->held))
 		return;
 	mutex_lock(&mapper->lock);
+	WRITE_ONCE(mapper->want_swap, false);
 	list_for_each_entry_safe(surface, next, &mapper->held, link) {
-		if (!pvg_surface_unmap_locked(pvg, surface))
+		if (!pvg_surface_unmap_locked(pvg, surface)) {
 			pvg_surface_free(surface);
+			mapper->held_freed_swap++;
+		}
 	}
 	mutex_unlock(&mapper->lock);
 }

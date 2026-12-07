@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Kosmodrom, the second way to the Mac's GPU: a Linux guest's KosmicKrisp writes its records into
 //! memory this process reads in place (Mesa's `src/kosmickrisp/bridge/remote/PROTOCOL.md`; the
-//! bytes are its `kosm_protocol.h`). The display and the desktop stay on the device; Kosmodrom runs
-//! beside it.
+//! bytes are its `kosm_protocol.h`). The desktop and the display stay on the device, and Kosmodrom
+//! runs beside it; since protocol 1.7 a guest may also show its frames through Kosmodrom, which
+//! then reach the frame export (`crate::export`) without the device's display.
 //!
 //! When it is on, for every guest, with no switch for a person to set:
 //!
@@ -35,11 +36,13 @@ mod stub;
 pub mod surface;
 pub mod transport;
 
+use crate::export::Shown;
 use crate::wire::MESSAGE_BYTES;
 use guesthouse_pvg_sys::{FrameSource, GuestMemory};
 use std::ffi::OsString;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 
 /// Raises Kosmodrom's MSI vector in the guest (through QEMU's socket).
 pub type Raise = Arc<dyn Fn() + Send + Sync>;
@@ -84,14 +87,33 @@ pub struct Bypass {
     counter_offset: u64,
     running: Option<Consumer>,
     surfaces: surface::Surfaces,
+    /// The frame export's thread, if the process publishes frames: it is what shows a surface for
+    /// Kosmodrom's display (protocol 1.7), so without it the display is not offered.
+    export: Option<Sender<Shown>>,
     /// +1 at each start of a consumer, for the device page's helper_epoch (the dylib's).
     epoch: u32,
 }
 
 impl Bypass {
-    pub fn new(taker: Taker, memory: GuestMemory, raise: Raise, source: FrameSource) -> Self {
+    pub fn new(
+        taker: Taker,
+        memory: GuestMemory,
+        raise: Raise,
+        source: FrameSource,
+        export: Option<Sender<Shown>>,
+    ) -> Self {
         let surfaces = surface::Surfaces::new(source);
-        Self { taker, memory, raise, doorbell: None, counter_offset: 0, running: None, surfaces, epoch: 0 }
+        Self {
+            taker,
+            memory,
+            raise,
+            doorbell: None,
+            counter_offset: 0,
+            running: None,
+            surfaces,
+            export,
+            epoch: 0,
+        }
     }
 
     /// The doorbell's read end, from QEMU's DOORBELL.
@@ -124,6 +146,7 @@ impl Bypass {
                 self.counter_offset,
                 self.epoch,
                 Some(self.surfaces.callback()),
+                self.export.clone(),
             )
             .map(Consumer::Dylib),
             Taker::Stub => {

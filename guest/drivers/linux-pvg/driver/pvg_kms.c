@@ -864,6 +864,8 @@ int pvg_kms_init(struct pvg_device *pvg, const char *path)
 	memcpy(pvg->settled, scanout->modes, sizeof(pvg->settled));
 	pvg->settled_count = scanout->mode_count;
 	pvg->kms = true;
+	if (ops->surfaces)
+		pvg_kosm_display_attach(pvg);
 	drm_client_setup(drm, NULL);
 	return 0;
 
@@ -875,6 +877,7 @@ err_scanout:
 void pvg_kms_exit(struct pvg_device *pvg)
 {
 	pvg->kms = false;
+	pvg_kosm_display_detach(pvg);
 	drm_dev_unplug(&pvg->drm);
 	drm_atomic_helper_shutdown(&pvg->drm);
 	/* No probe is left to put the connector back later. */
