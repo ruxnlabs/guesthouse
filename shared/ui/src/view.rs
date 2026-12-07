@@ -1,8 +1,10 @@
 //! Root GPUI view uniting titlebar, sidebar, machine tabs, service banners, and modals.
 
+use crate::areas::{self, PageCx};
 #[cfg(target_os = "linux")]
 use crate::client_frame::framed;
 use crate::components::{BtnKind, DivWhenExt, card, clickable_btn, notice_banner};
+use crate::fields;
 use crate::modals::{render_confirm_dialog, render_more_menu, render_palette_modal, render_settings_modal};
 use crate::model::{AppModel, ServiceView, TabId, UiAction};
 use crate::new_machine_modal::render_new_machine_modal;
@@ -64,7 +66,7 @@ impl GuesthouseView {
         if let Some(field) = self.active_field
             && let Some(local) = self.local_texts.get(&field)
         {
-            write_field_in_model(&mut next, field, local.clone());
+            fields::write(&mut next, field, local.clone());
         } else {
             self.local_texts.clear();
         }
@@ -185,7 +187,7 @@ impl GuesthouseView {
 
         if let Some(field) = self.active_field {
             let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
-            let mut buf = read_field_from_model(&self.model, field);
+            let mut buf = fields::read(&self.model, field);
             match apply_key_edit(
                 &mut buf,
                 &mut self.select_all,
@@ -197,7 +199,7 @@ impl GuesthouseView {
             ) {
                 KeyEditOutcome::Changed => {
                     self.local_texts.insert(field, buf.clone());
-                    write_field_in_model(&mut self.model, field, buf.clone());
+                    fields::write(&mut self.model, field, buf.clone());
                     (self.on_action)(UiAction::TextChanged { field, value: buf });
                     cx.notify();
                 }
@@ -205,10 +207,8 @@ impl GuesthouseView {
                     cx.notify();
                 }
                 KeyEditOutcome::Submit => {
-                    if field == TextFieldId::SnapshotName {
-                        self.emit_action(UiAction::TakeSnapshot, window, cx);
-                    } else if field == TextFieldId::NewMachineName {
-                        self.emit_action(UiAction::SubmitNewMachine, window, cx);
+                    if let Some(action) = fields::submit(field) {
+                        self.emit_action(action, window, cx);
                     }
                 }
                 KeyEditOutcome::Escape => {
@@ -263,6 +263,15 @@ impl Render for GuesthouseView {
         let focus_cb = {
             let f = Arc::clone(&on_focus_field);
             move |field: TextFieldId, win: &mut Window, app: &mut gpui::App| f(field, win, app)
+        };
+
+        // What the areas draw with (`areas/`).
+        let page_cx = PageCx {
+            model: &self.model,
+            p: &p,
+            focus: &focus,
+            on_focus: on_focus_field.clone(),
+            emit: &emit_factory,
         };
 
         let titlebar = render_titlebar(&self.model, &p, &|_, _, _| {}, emit_factory);
@@ -336,7 +345,8 @@ impl Render for GuesthouseView {
             }
             ServiceView::Ready => {
                 if let Some(m) = self.model.current_machine() {
-                    let tab_el = match self.model.shown_tab() {
+                    let tab = self.model.shown_tab();
+                    let tab_el = match tab {
                         TabId::Overview => render_overview(&self.model, m, &p, emit_factory),
                         TabId::Sharing => render_sharing(&self.model.host, m, &p, emit_factory),
                         TabId::Hardware => render_hardware(m, &p, emit_factory),
@@ -347,7 +357,7 @@ impl Render for GuesthouseView {
                         // Pages only other hosts have: what is on them comes from the areas.
                         TabId::Display | TabId::Devices | TabId::Apps | TabId::Advanced => page_column(),
                     };
-                    content.child(tab_el)
+                    content.child(tab_el.children(areas::machine_sections(tab, m, &page_cx)))
                 } else {
                     let e_new = emit_factory();
                     content.child(
@@ -396,7 +406,7 @@ impl Render for GuesthouseView {
         } else if self.model.report.open {
             Some(render_report_modal(&self.model.report, focus, &p, focus_cb, emit_factory))
         } else {
-            None
+            areas::modal(&self.model, &page_cx)
         };
 
         let body = div()
@@ -494,71 +504,4 @@ fn page_column() -> Div {
 #[cfg(windows)]
 fn framed(root: Div, _p: &Palette, _window: &mut Window) -> Div {
     root
-}
-
-fn read_field_from_model(model: &AppModel, field: TextFieldId) -> String {
-    match field {
-        TextFieldId::PaletteSearch => model.palette.query.clone(),
-        TextFieldId::NewMachineName => model.new_machine.name.clone(),
-        TextFieldId::NewMachineInstaller => model.new_machine.installer_path.clone(),
-        TextFieldId::NewMachineUser => model.new_machine.user.clone(),
-        TextFieldId::NewMachineLocation => model.new_machine.location.clone(),
-        TextFieldId::NewMachineShareFolder => model.new_machine.share_folder.clone(),
-        TextFieldId::ReportNote => model.report.note.clone(),
-        TextFieldId::ReportContact => model.report.contact.clone(),
-        TextFieldId::CustomBgColor => model.custom_theme.bg.clone(),
-        TextFieldId::CustomSurfaceColor => model.custom_theme.surface.clone(),
-        TextFieldId::CustomTextColor => model.custom_theme.text.clone(),
-        TextFieldId::CustomAccentColor => model.custom_theme.accent.clone(),
-        TextFieldId::SnapshotName => {
-            model.current_machine().map(|m| m.storage.snapshot_name_input.clone()).unwrap_or_default()
-        }
-        TextFieldId::PortForwardHost => {
-            model.current_machine().map(|m| m.network.new_host_port.clone()).unwrap_or_default()
-        }
-        TextFieldId::PortForwardGuest => {
-            model.current_machine().map(|m| m.network.new_guest_port.clone()).unwrap_or_default()
-        }
-    }
-}
-
-fn write_field_in_model(model: &mut AppModel, field: TextFieldId, value: String) {
-    match field {
-        TextFieldId::PaletteSearch => model.palette.query = value,
-        TextFieldId::NewMachineName => model.new_machine.name = value,
-        TextFieldId::NewMachineInstaller => model.new_machine.installer_path = value,
-        TextFieldId::NewMachineUser => model.new_machine.user = value,
-        TextFieldId::NewMachineLocation => model.new_machine.location = value,
-        TextFieldId::NewMachineShareFolder => model.new_machine.share_folder = value,
-        TextFieldId::ReportNote => model.report.note = value,
-        TextFieldId::ReportContact => model.report.contact = value,
-        TextFieldId::CustomBgColor => model.custom_theme.bg = value,
-        TextFieldId::CustomSurfaceColor => model.custom_theme.surface = value,
-        TextFieldId::CustomTextColor => model.custom_theme.text = value,
-        TextFieldId::CustomAccentColor => model.custom_theme.accent = value,
-        TextFieldId::SnapshotName => {
-            if let Some(m) = selected_machine_mut(model) {
-                m.storage.snapshot_name_input = value;
-            }
-        }
-        TextFieldId::PortForwardHost => {
-            if let Some(m) = selected_machine_mut(model) {
-                m.network.new_host_port = value;
-            }
-        }
-        TextFieldId::PortForwardGuest => {
-            if let Some(m) = selected_machine_mut(model) {
-                m.network.new_guest_port = value;
-            }
-        }
-    }
-}
-
-fn selected_machine_mut(model: &mut AppModel) -> Option<&mut crate::model::MachineVm> {
-    if let Some(name) = model.selected_machine.clone()
-        && let Some(idx) = model.machines.iter().position(|m| m.name == name)
-    {
-        return model.machines.get_mut(idx);
-    }
-    model.machines.first_mut()
 }

@@ -1,6 +1,7 @@
 //! The service, the machine list and a machine's Overview: what every host shows.
 
 use super::{HardwareDraftVm, NetworkDraftVm, SharingVm, StorageVm};
+use crate::areas::MachineAreas;
 use std::sync::Arc;
 
 /// Overall backend service connection state.
@@ -118,4 +119,6 @@ pub struct MachineVm {
     pub hardware: HardwareDraftVm,
     pub network: NetworkDraftVm,
     pub storage: StorageVm,
+    /// What the areas show for this machine; `Default` shows nothing.
+    pub areas: MachineAreas,
 }

@@ -1,6 +1,10 @@
 //! What the window asks of its host.
 
 use super::TabId;
+use crate::areas::{
+    devices::DevicesAction, dialogs::DialogsAction, display::DisplayAction, network::NetworkAction,
+    new_machine::NewMachineAction, storage::StorageAction,
+};
 use crate::text_input::TextFieldId;
 use crate::theme::{AccentColor, BackdropMode, ThemeFlavor};
 
@@ -57,7 +61,11 @@ pub enum UiAction {
     StopRemotePairing,
     AcceptRemotePairing,
     DeclineRemotePairing,
-    ToggleRemotePermission { fingerprint: String, what: String, on: bool },
+    ToggleRemotePermission {
+        fingerprint: String,
+        what: String,
+        on: bool,
+    },
     RemoveRemoteDevice(String),
     ToggleMcp(String),
     HardwareDeltaMemory(i32),
@@ -85,7 +93,9 @@ pub enum UiAction {
     ToggleShareReadOnly(usize),
     RemoveSharedFolder(String),
     SaveStorage,
-    AskDriveSetup { remove: bool },
+    AskDriveSetup {
+        remove: bool,
+    },
     RecheckDrive,
     TakeSnapshot,
     RestoreSnapshot(String),
@@ -99,7 +109,11 @@ pub enum UiAction {
     ToggleNewShareReadOnly,
     BrowseNewLocation,
     BrowseNewShareFolder,
-    ToggleNewDrivePartition { drive: u32, partition: u32, selected: bool },
+    ToggleNewDrivePartition {
+        drive: u32,
+        partition: u32,
+        selected: bool,
+    },
     DeltaNewMemory(i32),
     DeltaNewCpu(i32),
     DeltaNewDisk(i32),
@@ -116,5 +130,15 @@ pub enum UiAction {
     ResetReport,
     ConfirmDialog,
     CancelDialog,
-    TextChanged { field: TextFieldId, value: String },
+    TextChanged {
+        field: TextFieldId,
+        value: String,
+    },
+    /// Each area's own actions (`areas/`): an area adds variants to its enum, never here.
+    Display(DisplayAction),
+    Storage(StorageAction),
+    Network(NetworkAction),
+    Devices(DevicesAction),
+    NewMachine(NewMachineAction),
+    Dialogs(DialogsAction),
 }

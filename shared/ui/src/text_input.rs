@@ -1,5 +1,10 @@
 //! Lightweight single-line text editing helpers for GPUI keystrokes.
 
+use crate::areas::{
+    devices::DevicesField, dialogs::DialogsField, display::DisplayField, network::NetworkField,
+    new_machine::NewMachineField, storage::StorageField,
+};
+
 /// Stable identifier for every editable text field rendered by the shared UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextFieldId {
@@ -18,6 +23,13 @@ pub enum TextFieldId {
     CustomSurfaceColor,
     CustomTextColor,
     CustomAccentColor,
+    /// Each area's own fields (`areas/`): an area adds variants to its enum, never here.
+    Display(DisplayField),
+    Storage(StorageField),
+    Network(NetworkField),
+    Devices(DevicesField),
+    NewMachine(NewMachineField),
+    Dialogs(DialogsField),
 }
 
 /// Active focus and selection state passed to text-field renderers.

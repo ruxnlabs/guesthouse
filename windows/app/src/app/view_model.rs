@@ -239,6 +239,8 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         hardware: hardware_vm(main, m),
         network: network_vm(main, m),
         storage: storage_vm(main, m),
+        // What other hosts add (the areas): this app shows none of it.
+        ..MachineVm::default()
     }
 }
 

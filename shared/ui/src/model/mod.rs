@@ -24,6 +24,7 @@ pub use sharing::{RemoteDeviceVm, SharingVm};
 pub use storage::{SharedFolderVm, SnapshotVm, StorageVm};
 pub use tabs::TabId;
 
+use crate::areas::AppAreas;
 use crate::theme::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
 
 /// Complete root snapshot pushed from the backend into the GPUI view.
@@ -52,6 +53,8 @@ pub struct AppModel {
     pub host: HostText,
     /// The tabs of a machine's page, in their order; `None` is `TabId::ALL`, the Windows app's five.
     pub tabs: Option<Vec<TabId>>,
+    /// What the app-level areas show; `Default` shows nothing.
+    pub areas: AppAreas,
 }
 
 impl AppModel {
@@ -61,6 +64,16 @@ impl AppModel {
             .as_deref()
             .and_then(|name| self.machines.iter().find(|m| m.name == name))
             .or_else(|| self.machines.first())
+    }
+
+    /// The machine a page shows, to change what the window keeps of it.
+    pub fn current_machine_mut(&mut self) -> Option<&mut MachineVm> {
+        let at = self
+            .selected_machine
+            .as_deref()
+            .and_then(|name| self.machines.iter().position(|m| m.name == name))
+            .unwrap_or(0);
+        self.machines.get_mut(at)
     }
 
     /// The tabs a machine's page has, in their order.

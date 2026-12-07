@@ -271,6 +271,13 @@ impl Main {
             UiAction::ConfirmDialog => self.answer_active_dialog(true),
             UiAction::CancelDialog => self.answer_active_dialog(false),
             UiAction::TextChanged { field, value } => self.apply_text_change(field, value),
+            // The areas' actions: this app shows none of the areas.
+            UiAction::Display(_)
+            | UiAction::Storage(_)
+            | UiAction::Network(_)
+            | UiAction::Devices(_)
+            | UiAction::NewMachine(_)
+            | UiAction::Dialogs(_) => {}
         }
         self.follow_remote_view();
     }
@@ -418,6 +425,13 @@ impl Main {
             TextFieldId::CustomSurfaceColor => self.prefer(|p| p.custom_theme.surface = value),
             TextFieldId::CustomTextColor => self.prefer(|p| p.custom_theme.text = value),
             TextFieldId::CustomAccentColor => self.prefer(|p| p.custom_theme.accent = value),
+            // The areas' fields: this app shows none of the areas.
+            TextFieldId::Display(_)
+            | TextFieldId::Storage(_)
+            | TextFieldId::Network(_)
+            | TextFieldId::Devices(_)
+            | TextFieldId::NewMachine(_)
+            | TextFieldId::Dialogs(_) => {}
         }
     }
 

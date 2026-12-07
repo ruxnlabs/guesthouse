@@ -1,9 +1,13 @@
 //! Shared GPUI desktop UI for Guesthouse.
 
+#[cfg(any(windows, target_os = "linux"))]
+pub mod areas;
 #[cfg(target_os = "linux")]
 mod client_frame;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod components;
+#[cfg(any(windows, target_os = "linux"))]
+mod fields;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod modals;
 #[cfg(any(windows, target_os = "linux"))]
