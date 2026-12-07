@@ -11,6 +11,7 @@ use gpui::{
 const SIDEBAR_WIDTH: f32 = 244.0;
 const TITLEBAR_HEIGHT: f32 = 44.0;
 
+#[cfg(windows)]
 fn win_caption_btn(
     id: &'static str,
     label: &'static str,
@@ -36,6 +37,7 @@ fn win_caption_btn(
         .child(label)
 }
 
+#[cfg(windows)]
 type StatefulDiv = gpui::Stateful<Div>;
 
 /// Builds the full-width top titlebar with dedicated drag spacers and clickable controls.
@@ -78,6 +80,9 @@ pub fn render_titlebar(
                 .child(model.title_version.clone()),
         );
     }
+
+    #[cfg(target_os = "linux")]
+    let brand_drag = crate::client_frame::drag_to_move(brand_drag);
 
     let left_pane = div()
         .h_full()
@@ -223,6 +228,7 @@ pub fn render_titlebar(
         );
     }
 
+    #[cfg(windows)]
     let caption_group = div()
         .flex()
         .items_center()
@@ -231,7 +237,12 @@ pub fn render_titlebar(
         .child(win_caption_btn("win-max", "□", WindowControlArea::Max, false, p))
         .child(win_caption_btn("win-close", "×", WindowControlArea::Close, true, p));
 
+    #[cfg(target_os = "linux")]
+    let caption_group = crate::client_frame::caption_buttons(p, emit_clone);
+
     let mid_drag = div().flex_1().min_w(px(24.0)).h_full().window_control_area(WindowControlArea::Drag);
+    #[cfg(target_os = "linux")]
+    let mid_drag = crate::client_frame::drag_to_move(mid_drag);
 
     let main_pane = div()
         .flex_1()

@@ -20,5 +20,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# On Linux GPUI draws with Vulkan (blade) and talks Wayland or X11, whichever the session has.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
+
 [lints]
 workspace = true

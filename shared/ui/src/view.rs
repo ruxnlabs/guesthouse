@@ -1,5 +1,7 @@
 //! Root GPUI view uniting titlebar, sidebar, machine tabs, service banners, and modals.
 
+#[cfg(target_os = "linux")]
+use crate::client_frame::framed;
 use crate::components::{BtnKind, DivWhenExt, card, clickable_btn, notice_banner};
 use crate::modals::{render_confirm_dialog, render_more_menu, render_palette_modal, render_settings_modal};
 use crate::model::{AppModel, ServiceView, TabId, UiAction};
@@ -474,8 +476,15 @@ impl Render for GuesthouseView {
             );
         }
 
-        div().size_full().flex().flex_col().text_color(p.text).child(titlebar).child(workspace)
+        let root = div().size_full().flex().flex_col().text_color(p.text).child(titlebar).child(workspace);
+        framed(root, &p, window)
     }
+}
+
+/// On Windows the window's frame is Windows' own, through the titlebar's `WindowControlArea`s.
+#[cfg(windows)]
+fn framed(root: Div, _p: &Palette, _window: &mut Window) -> Div {
+    root
 }
 
 fn read_field_from_model(model: &AppModel, field: TextFieldId) -> String {

@@ -1,86 +1,92 @@
 //! Shared GPUI desktop UI for Guesthouse.
 
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+mod client_frame;
+#[cfg(any(windows, target_os = "linux"))]
 pub mod components;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod modals;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod model;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod new_machine_modal;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod new_machine_sections;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod overview;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod report_modal;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod sidebar;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod tab_hardware;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod tab_network;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod tab_sharing;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod tab_storage;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod tabs;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod text_input;
 pub mod theme;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod titlebar;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod view;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod window_placement;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use gpui::Image as UiImage;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use model::{
     AppModel, ConsoleVm, CredentialsVm, DialogKind, DialogVm, DriveOptionVm, DrivePartitionVm,
     HardwareDraftVm, MachineStatus, MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption, PaletteEntryVm,
     PaletteVm, PortForwardVm, RemoteDeviceVm, ReportVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm,
     SnapshotVm, StorageVm, TabId, ToastVm, UiAction,
 };
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use std::sync::Arc;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn jpeg_image(bytes: Vec<u8>) -> Arc<gpui::Image> {
     Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, bytes))
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use text_input::TextFieldId;
 pub use theme::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use theme::{Palette, resolve_flavor};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub use view::GuesthouseView;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use gpui::{AppContext, Application, Focusable, Size, TitlebarOptions, WindowBounds, WindowOptions, px};
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::mpsc;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::time::Duration;
 
 /// Options controlling the native GPUI window creation and callbacks.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub struct WindowLaunch {
     pub initial: AppModel,
     pub updates: mpsc::Receiver<AppModel>,
     pub on_action: Arc<dyn Fn(UiAction) + Send + Sync>,
+    #[cfg(windows)]
     pub on_hwnd: Option<Box<dyn FnOnce(isize) + Send>>,
 }
 
 /// Runs the GPUI desktop window loop on the current thread until the window closes.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn run_window(launch: WindowLaunch) {
+    #[cfg(windows)]
     let WindowLaunch { initial, updates, on_action, mut on_hwnd } = launch;
+    #[cfg(target_os = "linux")]
+    let WindowLaunch { initial, updates, on_action } = launch;
 
     Application::new().run(move |cx| {
         let (display_id, bounds) =
@@ -100,11 +106,18 @@ pub fn run_window(launch: WindowLaunch) {
                     window_background: backdrop,
                     display_id,
                     window_min_size: Some(Size::new(px(900.0), px(580.0))),
+                    // The compositor draws no frame: the app draws its own (client_frame.rs).
+                    #[cfg(target_os = "linux")]
+                    window_decorations: Some(gpui::WindowDecorations::Client),
+                    // The GTK app's id, which the desktop file and the icon are named by.
+                    #[cfg(target_os = "linux")]
+                    app_id: Some("io.github.xnixy.Guesthouse".into()),
                     ..Default::default()
                 },
                 |window, cx| {
                     window.set_window_title("Guesthouse");
                     window_placement::place_window_centered_on_cursor_monitor(window, 1160.0, 740.0);
+                    #[cfg(windows)]
                     if let Some(cb) = on_hwnd.take()
                         && let Some(hwnd) = extract_win32_hwnd(window)
                     {
@@ -113,6 +126,12 @@ pub fn run_window(launch: WindowLaunch) {
                     let view = cx.new(|cx| GuesthouseView::new(initial_clone, on_action.clone(), cx));
                     let focus = view.read(cx).focus_handle(cx);
                     window.focus(&focus);
+                    // The desktop's light or dark comes from the settings portal after the first
+                    // frame, and again whenever it changes: the System theme has to draw again then.
+                    #[cfg(target_os = "linux")]
+                    view.update(cx, |_, cx| {
+                        cx.observe_window_appearance(window, |_, window, _| window.refresh()).detach();
+                    });
                     view
                 },
             )
