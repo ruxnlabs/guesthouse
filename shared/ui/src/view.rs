@@ -264,8 +264,10 @@ impl GuesthouseView {
         let m = &event.keystroke.modifiers;
         let mods = EditMods { ctrl: m.control, shift: m.shift, alt: m.alt };
 
+        // Ctrl+K opens the palette, and closes it again.
         if mods.ctrl && !mods.alt && key == "k" {
-            self.emit_action(UiAction::OpenPalette, window, cx);
+            let action = if self.model.palette.open { UiAction::CloseModal } else { UiAction::OpenPalette };
+            self.emit_action(action, window, cx);
             cx.stop_propagation();
             return;
         }
