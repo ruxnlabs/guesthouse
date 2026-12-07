@@ -7,6 +7,7 @@ mod library;
 mod modals;
 mod network;
 mod new_machine;
+mod paths;
 mod sharing;
 mod storage;
 mod tabs;
@@ -20,6 +21,7 @@ pub use library::{ConsoleVm, CredentialsVm, MachineStatus, MachineVm, ServiceVie
 pub use modals::{DialogKind, DialogVm, PaletteEntryVm, PaletteVm, ReportVm, SettingsVm, ToastVm};
 pub use network::{NetworkDraftVm, PortForwardVm};
 pub use new_machine::{DriveOptionVm, DrivePartitionVm, NewMachineVm, NewSystemOption};
+pub use paths::{PathKind, PathRequest};
 pub use sharing::{RemoteDeviceVm, SharingVm};
 pub use storage::{SharedFolderVm, SnapshotVm, StorageVm};
 pub use tabs::TabId;
@@ -55,6 +57,8 @@ pub struct AppModel {
     pub tabs: Option<Vec<TabId>>,
     /// What the app-level areas show; `Default` shows nothing.
     pub areas: AppAreas,
+    /// A file or folder chooser the host wants open (`model/paths.rs`).
+    pub path_request: Option<PathRequest>,
 }
 
 impl AppModel {

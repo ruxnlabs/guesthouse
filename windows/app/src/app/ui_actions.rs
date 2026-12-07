@@ -271,6 +271,8 @@ impl Main {
             UiAction::ConfirmDialog => self.answer_active_dialog(true),
             UiAction::CancelDialog => self.answer_active_dialog(false),
             UiAction::TextChanged { field, value } => self.apply_text_change(field, value),
+            // This app opens its own file dialogs (Browse...), so it never asks the window for one.
+            UiAction::PathsChosen { .. } => {}
             // The areas' actions: this app shows none of the areas.
             UiAction::Display(_)
             | UiAction::Storage(_)

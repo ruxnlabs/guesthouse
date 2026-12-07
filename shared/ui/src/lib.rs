@@ -58,8 +58,8 @@ pub use gpui::Image as UiImage;
 pub use model::{
     AppModel, ConsoleVm, CredentialsVm, DialogKind, DialogVm, DriveOptionVm, DrivePartitionVm,
     HardwareDraftVm, HostText, MachineStatus, MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption,
-    PaletteEntryVm, PaletteVm, PortForwardVm, RemoteDeviceVm, ReportVm, ServiceView, SettingsVm,
-    SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId, ToastVm, UiAction,
+    PaletteEntryVm, PaletteVm, PathKind, PathRequest, PortForwardVm, RemoteDeviceVm, ReportVm, ServiceView,
+    SettingsVm, SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId, ToastVm, UiAction,
 };
 #[cfg(any(windows, target_os = "linux"))]
 pub use std::sync::Arc;
@@ -223,7 +223,7 @@ pub fn run_window(launch: WindowLaunch) {
                         if let Some(next_model) = latest {
                             let _ = cx.update(|window, app| {
                                 entity.update(app, |view, view_cx| {
-                                    view.apply_model(next_model, window);
+                                    view.apply_model(next_model, window, view_cx);
                                     view_cx.notify();
                                 });
                             });

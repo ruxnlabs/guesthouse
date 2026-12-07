@@ -134,6 +134,11 @@ pub enum UiAction {
         field: TextFieldId,
         value: String,
     },
+    /// The chooser of `AppModel::path_request` closed: what was chosen, nothing if it was cancelled.
+    PathsChosen {
+        id: u64,
+        paths: Vec<std::path::PathBuf>,
+    },
     /// Each area's own actions (`areas/`): an area adds variants to its enum, never here.
     Display(DisplayAction),
     Storage(StorageAction),

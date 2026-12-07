@@ -7,7 +7,7 @@ use crate::components::{BtnKind, DivWhenExt, card, clickable_btn, notice_banner}
 use crate::fields;
 use crate::line_edit::{EditMods, KeyEditOutcome, LineEdit};
 use crate::modals::{render_confirm_dialog, render_more_menu, render_palette_modal, render_settings_modal};
-use crate::model::{AppModel, ServiceView, TabId, UiAction};
+use crate::model::{AppModel, PathKind, PathRequest, ServiceView, TabId, UiAction};
 use crate::new_machine_modal::render_new_machine_modal;
 use crate::overview::render_overview;
 use crate::report_modal::render_report_modal;
@@ -19,9 +19,11 @@ use crate::theme::{BackdropMode, Palette};
 use crate::titlebar::{Chrome, render_titlebar};
 use crate::window_buttons::ButtonLayout;
 use gpui::{
-    ClipboardItem, Context, Div, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
+    AsyncApp, ClipboardItem, Context, Div, FocusHandle, Focusable, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
 };
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Main root entity rendered inside the GPUI window.
@@ -43,6 +45,8 @@ pub struct GuesthouseView {
     pub(crate) blur: bool,
     /// The titlebar's buttons by the desktop's layout; `None` until it is known (Linux).
     pub(crate) buttons: Option<ButtonLayout>,
+    /// The last `PathRequest` a chooser was opened for.
+    path_asked: Option<u64>,
 }
 
 impl GuesthouseView {
@@ -52,8 +56,9 @@ impl GuesthouseView {
         on_action: Arc<dyn Fn(UiAction) + Send + Sync>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let asked = initial.path_request.clone();
         let last_backdrop = initial.backdrop;
-        Self {
+        let mut view = Self {
             model: initial,
             on_action,
             focus_handle: cx.focus_handle(),
@@ -65,11 +70,17 @@ impl GuesthouseView {
             last_backdrop,
             blur: true,
             buttons: if cfg!(windows) { Some(ButtonLayout::default()) } else { None },
+            path_asked: None,
+        };
+        if let Some(request) = asked {
+            view.path_asked = Some(request.id);
+            view.choose_paths(request, cx);
         }
+        view
     }
 
     /// Replaces the displayed snapshot while preserving in-progress text field buffers.
-    pub fn apply_model(&mut self, mut next: AppModel, window: &mut Window) {
+    pub fn apply_model(&mut self, mut next: AppModel, window: &mut Window, cx: &mut Context<Self>) {
         if next.should_close {
             window.remove_window();
             return;
@@ -116,7 +127,45 @@ impl GuesthouseView {
             self.end_edit();
         }
 
+        if let Some(request) = &next.path_request
+            && self.path_asked != Some(request.id)
+        {
+            self.path_asked = Some(request.id);
+            self.choose_paths(request.clone(), cx);
+        }
+
         self.model = next;
+    }
+
+    /// Opens the desktop's chooser for `request`, and tells the host what was chosen.
+    fn choose_paths(&mut self, request: PathRequest, cx: &mut Context<Self>) {
+        let id = request.id;
+        let answer = move |this: WeakEntity<Self>, cx: &mut AsyncApp, paths: Vec<PathBuf>| {
+            let _ = this.update(cx, |view, _| (view.on_action)(UiAction::PathsChosen { id, paths }));
+        };
+        match request.kind {
+            PathKind::Open { folders, multiple, accept } => {
+                let chosen = cx.prompt_for_paths(PathPromptOptions {
+                    files: !folders,
+                    directories: folders,
+                    multiple,
+                    prompt: accept.map(SharedString::from),
+                });
+                cx.spawn(async move |this, cx| {
+                    let paths = chosen.await.ok().and_then(Result::ok).flatten().unwrap_or_default();
+                    answer(this, cx, paths);
+                })
+                .detach();
+            }
+            PathKind::Save { folder, name } => {
+                let chosen = cx.prompt_for_new_path(&folder, name.as_deref());
+                cx.spawn(async move |this, cx| {
+                    let path = chosen.await.ok().and_then(Result::ok).flatten();
+                    answer(this, cx, path.into_iter().collect());
+                })
+                .detach();
+            }
+        }
     }
 
     /// The backdrop as drawn: the chosen one where the compositor blurs, else Solid.

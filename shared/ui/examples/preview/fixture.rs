@@ -8,14 +8,15 @@
 //! - `settings`: the app's settings. `report`: the problem report.
 //! - `palette`: the command palette. `delete`: the question before a machine is deleted.
 //! - `more`: the machine's menu. `toast`: a message at the bottom. `news`: a newer release's banner.
+//! - `choose-folder`: the host asks for a folder; the desktop's chooser opens over the window.
 //! - `linux-host`: the running machine as the Linux app would show it: its words, its tabs, no
 //!   console, and what the areas have so far (the Display tab's Screen Size); opens on Display.
 
 use guesthouse_ui::{
     AppModel, BackdropMode, ConsoleVm, CredentialsVm, DialogKind, DialogVm, HardwareDraftVm, HostText,
     MachineStatus, MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption, PaletteEntryVm, PaletteVm,
-    PortForwardVm, RemoteDeviceVm, ReportVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm, SnapshotVm,
-    StorageVm, TabId, ThemeFlavor, ToastVm, areas::display::ScreenSizeVm,
+    PathKind, PathRequest, PortForwardVm, RemoteDeviceVm, ReportVm, ServiceView, SettingsVm, SharedFolderVm,
+    SharingVm, SnapshotVm, StorageVm, TabId, ThemeFlavor, ToastVm, areas::display::ScreenSizeVm,
 };
 
 const STATE: &str = "GUESTHOUSE_APP_PREVIEW";
@@ -117,6 +118,12 @@ fn stage(model: &mut AppModel, state: &str) {
         }
         "news" => model.news = Some("Guesthouse 0.17.1 is out.".to_owned()),
         "linux-host" => linux_host(model),
+        "choose-folder" => {
+            model.path_request = Some(PathRequest {
+                id: 1,
+                kind: PathKind::Open { folders: true, multiple: false, accept: Some("Share".to_owned()) },
+            })
+        }
         _ => {}
     }
 }
