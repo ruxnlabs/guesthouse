@@ -159,6 +159,8 @@ pub enum Request {
     /// Starts a headless local screen helper for `name` (when `allow_mcp` is on) and answers with
     /// `McpScreen { pipe }`.
     McpScreen { name: String },
+    /// Saves a single fresh JPEG preview thumbnail for `name` (only when no live viewer is open).
+    CapturePreview { name: String },
 }
 
 /// The Windows feature `EnableHyperV` turns on, with its parents, as Microsoft's own instructions

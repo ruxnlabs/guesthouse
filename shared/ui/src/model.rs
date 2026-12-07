@@ -2,6 +2,7 @@
 
 use crate::text_input::TextFieldId;
 use crate::theme::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
+use std::sync::Arc;
 
 /// Top segmented tabs for a selected machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -149,6 +150,8 @@ pub struct MachineVm {
     pub console: ConsoleVm,
     pub graphics_summary: String,
     pub graphics_detail: String,
+    pub preview_image: Option<Arc<gpui::Image>>,
+    pub preview_age: Option<String>,
     pub compute_summary: String,
     pub compute_detail: String,
     pub network_summary: String,

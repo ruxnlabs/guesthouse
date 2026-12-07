@@ -6,8 +6,9 @@ use crate::components::{
 use crate::model::{AppModel, MachineStatus, MachineVm, UiAction};
 use crate::theme::{Palette, with_alpha};
 use gpui::{
-    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px, rgba,
+    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img, px,
+    rgba,
 };
 
 fn stat_tile(label: &str, value: &str, detail: &str, p: &Palette) -> Div {
@@ -425,47 +426,49 @@ fn render_hero_preview(
                 )
         };
 
-        let mut card_box = div()
-            .id("hero-preview-card")
-            .w_full()
-            .h(px(244.0))
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(p.border_strong)
-            .overflow_hidden()
-            .bg(if m.is_windows { rgba(0x0b1020ff) } else { rgba(0x0d1720ff) })
-            .flex()
-            .flex_col()
-            .justify_between()
-            .when(m.can_screen, |d| {
-                d.cursor(CursorStyle::PointingHand)
-                    .on_click(move |_, w, cx| e_card(UiAction::OpenScreen(name_card.clone()), w, cx))
-            })
-            .child(
-                div()
-                    .w_full()
-                    .px(px(16.0))
-                    .pt(px(12.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(pill_badge(&m.status.label(), p.green, rgba(0x111820dd), true))
-                    .when(m.can_screen, |d| {
-                        d.child(
-                            div()
-                                .px(px(9.0))
-                                .py(px(3.5))
-                                .rounded_full()
-                                .bg(rgba(0x11111bcc))
-                                .border_1()
-                                .border_color(glass_border)
-                                .text_size(px(11.0))
-                                .text_color(preview_fg)
-                                .child("Click to open screen ↗"),
-                        )
-                    }),
-            )
-            .child(desktop_body);
+        let top_bar = {
+            let mut left = div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(pill_badge(&m.status.label(), p.green, rgba(0x111820dd), true));
+            if let Some(age) = &m.preview_age {
+                left = left.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .bg(rgba(0x11111bcc))
+                        .border_1()
+                        .border_color(glass_border)
+                        .text_size(px(10.5))
+                        .text_color(preview_sub)
+                        .child(age.clone()),
+                );
+            }
+            div()
+                .w_full()
+                .px(px(16.0))
+                .pt(px(12.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(left)
+                .when(m.can_screen, |d| {
+                    d.child(
+                        div()
+                            .px(px(9.0))
+                            .py(px(3.5))
+                            .rounded_full()
+                            .bg(rgba(0x11111bcc))
+                            .border_1()
+                            .border_color(glass_border)
+                            .text_size(px(11.0))
+                            .text_color(preview_fg)
+                            .child("Click to open screen ↗"),
+                    )
+                })
+        };
 
         let btns = div()
             .id("ov-hero-btns")
@@ -488,27 +491,81 @@ fn render_hero_preview(
                 move |_, w, cx| e_screen(UiAction::OpenScreen(name_screen.clone()), w, cx),
             ));
 
-        card_box = card_box.child(
-            div()
-                .w_full()
-                .bg(rgba(0x08090fe6))
-                .border_t_1()
-                .border_color(glass_border)
-                .px(px(16.0))
-                .py(px(11.0))
-                .flex()
-                .items_end()
-                .justify_between()
+        let bottom_bar = div()
+            .w_full()
+            .bg(rgba(0x08090fe6))
+            .border_t_1()
+            .border_color(glass_border)
+            .px(px(16.0))
+            .py(px(11.0))
+            .flex()
+            .items_end()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.5))
+                    .child(div().text_size(px(22.0)).font_weight(FontWeight::BOLD).text_color(preview_fg).child(m.name.clone()))
+                    .child(div().text_size(px(12.5)).text_color(preview_sub).child(format!("{} · {}", m.system_label, m.graphics_summary))),
+            )
+            .child(btns);
+
+        let mut card_box = div()
+            .id("hero-preview-card")
+            .relative()
+            .w_full()
+            .h(px(244.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(p.border_strong)
+            .overflow_hidden()
+            .bg(if m.preview_image.is_some() {
+                rgba(0x050608ff)
+            } else if m.is_windows {
+                rgba(0x0b1020ff)
+            } else {
+                rgba(0x0d1720ff)
+            })
+            .when(m.can_screen, |d| {
+                d.cursor(CursorStyle::PointingHand)
+                    .on_click(move |_, w, cx| e_card(UiAction::OpenScreen(name_card.clone()), w, cx))
+            });
+
+        if let Some(preview) = &m.preview_image {
+            card_box = card_box
                 .child(
                     div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x050608ff))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(img(preview.clone()).size_full().object_fit(ObjectFit::Contain)),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .size_full()
                         .flex()
                         .flex_col()
-                        .gap(px(1.5))
-                        .child(div().text_size(px(22.0)).font_weight(FontWeight::BOLD).text_color(preview_fg).child(m.name.clone()))
-                        .child(div().text_size(px(12.5)).text_color(preview_sub).child(format!("{} · {}", m.system_label, m.graphics_summary))),
-                )
-                .child(btns),
-        );
+                        .justify_between()
+                        .child(top_bar)
+                        .child(bottom_bar),
+                );
+        } else {
+            card_box = card_box.child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(top_bar)
+                    .child(desktop_body)
+                    .child(bottom_bar),
+            );
+        }
         return div().child(card_box);
     }
 

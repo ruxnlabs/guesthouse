@@ -85,6 +85,7 @@ fn every_request_naming(name: &str, settings: MachineSettings) -> Vec<Request> {
         Request::Assign { name: name.clone(), owner: SOMEONE_ELSE.into() },
         Request::SetAllowMcp { name: name.clone(), on: true },
         Request::McpScreen { name: name.clone() },
+        Request::CapturePreview { name: name.clone() },
         Request::Delete { name },
     ]
 }

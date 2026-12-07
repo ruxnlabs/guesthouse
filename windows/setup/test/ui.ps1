@@ -36,9 +36,7 @@ function Ui-Pid([int]$seconds = 20) {
   Ui-Say "no pages process"; 0
 }
 function Ui-Window {
-  $c = New-Object System.Windows.Automation.AndCondition(
-    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $script:UiPid)),
-    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, 'WinUIDesktopWin32WindowClass')))
+  $c = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, $script:UiPid)
   $UiRoot.FindFirst([System.Windows.Automation.TreeScope]::Children, $c)
 }
 function Ui-Find([string]$name) {

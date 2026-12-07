@@ -160,6 +160,8 @@ pub enum Message {
     SetAllowMcp(bool),
     /// User interaction originating from the shared GPUI view.
     Ui(UiAction),
+    /// Periodic tick to reload overwriting guest preview thumbnails and refresh stale ones.
+    PreviewTick,
     /// The GPUI window closed; terminates the controller loop cleanly.
     Closed,
 }

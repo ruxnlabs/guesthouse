@@ -95,8 +95,8 @@ fn open_app(install_dir: &Path, dry_run: bool) {
     log::say(&format!("started {}: {started:?}", exe.display()));
 }
 
-/// The elevated part: the pages from a private folder with the runtime beside them, or with
-/// `--silent` the steps here. Its exit code is the pages' (src/ui.rs).
+/// The elevated part: the pages from a private folder, or with `--silent` the steps here. Its exit
+/// code is the pages' (src/ui.rs).
 ///
 /// It first copies its own file, read once from a handle that keeps it as it is, into a new
 /// folder only Administrators and SYSTEM may change, and everything after reads that copy only.
@@ -219,8 +219,8 @@ fn stage2_inner(args: &Args, source: &Path, elevated: bool) -> i32 {
         return if outcome.ok { EXIT_DONE } else { EXIT_FAILED };
     }
 
-    // The pages, with the Windows App Runtime beside them, in a folder nobody unelevated can
-    // write to, so that no DLL in it is anyone else's.
+    // The pages run from a folder nobody unelevated can write to, so that no DLL or copy in it is
+    // anyone else's.
     let archive = match Archive::open(source) {
         Ok(a) => a,
         Err(e) => return fail(&e.to_string()),
@@ -231,14 +231,18 @@ fn stage2_inner(args: &Args, source: &Path, elevated: bool) -> i32 {
     };
     let started = std::time::Instant::now();
     let exe = dir.join("guesthouse-setup.exe");
-    let unpacked = archive
-        .unpack(&archive.index.ui, &dir, &mut |_| {})
-        .and_then(|files| archive.write_exe(&exe).map(|()| files));
+    let unpacked = if archive.index.ui.is_empty() {
+        archive.write_exe(&exe).map(|()| Vec::new())
+    } else {
+        archive
+            .unpack(&archive.index.ui, &dir, &mut |_| {})
+            .and_then(|files| archive.write_exe(&exe).map(|()| files))
+    };
     let code = match unpacked {
         Err(e) => fail(&format!("Guesthouse setup couldn't unpack itself into {}: {e}", dir.display())),
         Ok(files) => {
             log::say(&format!(
-                "unpacked the pages' runtime into {}: {} files in {:.1} s",
+                "prepared pages in {}: {} extra files in {:.1} s",
                 dir.display(),
                 files.len(),
                 started.elapsed().as_secs_f64()

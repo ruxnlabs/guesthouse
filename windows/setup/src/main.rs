@@ -4,12 +4,11 @@
 //!                      [--theme light|dark] [--log FILE]
 //!
 //! The downloadable `guesthouse-setup-VERSION.exe` is this program with an archive appended
-//! (src/archive.rs): the Windows App Runtime its pages need, and the files it installs. The
-//! uninstaller, `uninstall.exe` in the install folder, is this program with the runtime only.
+//! (src/archive.rs): the files it installs. The uninstaller, `uninstall.exe` in the install
+//! folder, is the self-contained bare exe with an empty payload index.
 //!
-//! One run is three processes of this one exe, so that the pages draw on a PC that never
-//! installed the Windows App Runtime and nothing elevated loads code from a folder the user can
-//! write to:
+//! One run is three processes of this one exe, so that nothing elevated loads code from a folder
+//! the user can write to:
 //!
 //! 1. **the starter** (src/launch.rs), what was opened: asks Windows to run the same file
 //!    elevated (the one UAC prompt; with `--dry-run`, not elevated), waits, and returns its exit
@@ -18,14 +17,13 @@
 //! 2. **the elevated part** (`--stage2`, src/launch.rs): copies its own file, read once, into a
 //!    new folder that only Administrators and SYSTEM can write to; from then on that copy is the
 //!    only file it reads. Run from the install folder, it hands over to that copy
-//!    (`--temp-copy`) and ends, so that the folder can be deleted. It unpacks the runtime and the
-//!    bare exe into another such folder, runs the pages from there and waits; deletes the
-//!    folders after. With `--silent` it runs the steps itself, with no pages and no runtime. The
-//!    DLLs the exe imports come from System32 only (build.rs), and so does every DLL it loads.
-//! 3. **the pages** (`--ui --source FILE`, src/ui.rs): WinUI 3 through windows-reactor, the
-//!    runtime beside it (the manifest `windows-reactor-setup` embeds finds it there), the steps
-//!    (src/engine.rs) on a thread of their own, the files read from FILE, the elevated part's
-//!    copy.
+//!    (`--temp-copy`) and ends, so that the folder can be deleted. It unpacks any optional extra UI
+//!    files and the bare exe into another such folder, runs the pages from there and waits; deletes
+//!    the folders after. With `--silent` it runs the steps itself, with no pages. The DLLs the exe
+//!    imports come from System32 only (build.rs), and so does every DLL it loads.
+//! 3. **the pages** (`--ui --source FILE`, src/ui.rs): GPUI desktop UI (`guesthouse-ui`), the
+//!    steps (src/engine.rs) on a thread of their own, the files read from FILE, the elevated
+//!    part's copy.
 //!
 //! `--dry-run` shows every page and walks every step without elevation and without changing
 //! the system: what would be done is logged, and the files are unpacked into
@@ -39,7 +37,7 @@
 //!
 //! Also, for the build (scripts/windows-setup.ps1):
 //!
-//!     guesthouse-setup --pack --runtime DIR --payload DIR --version V --out FILE
+//!     guesthouse-setup --pack [--runtime DIR] --payload DIR --version V --out FILE
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -55,6 +53,8 @@ mod log;
 mod system;
 #[cfg(windows)]
 mod ui;
+#[cfg(windows)]
+mod ui_pages;
 
 #[cfg(not(windows))]
 fn main() {
@@ -148,10 +148,8 @@ impl Args {
 fn main() {
     let args = Args::parse(std::env::args().skip(1));
     // Nothing loaded by name later comes from the folder the exe is in (Downloads, say), only
-    // from System32. Not in the pages, whose folder is their own and holds the runtime.
-    if !args.ui {
-        system::safe_dll_search();
-    }
+    // from System32. GPUI is self-contained and only loads System32 / WinSxS libraries.
+    system::safe_dll_search();
     // The parts the starter hands over to keep to the stricter rule for its log, whose path they
     // were given; the starter's own command line named it.
     log::init(args.log.clone(), system::is_elevated() && (args.stage2 || args.ui));

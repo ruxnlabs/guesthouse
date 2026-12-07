@@ -216,6 +216,12 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         },
     };
 
+    let (preview_image, preview_age) = if m.state == State::Running {
+        main.previews.cached(&m.name)
+    } else {
+        (None, None)
+    };
+
     MachineVm {
         name: m.name.clone(),
         system_label,
@@ -238,6 +244,8 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         console,
         graphics_summary: gfx_sum,
         graphics_detail: gfx_det,
+        preview_image,
+        preview_age,
         compute_summary: format!("{} · {} vCPU", say_memory(m.memory_mb), m.processors),
         compute_detail: m
             .size_gb

@@ -24,8 +24,8 @@ use crate::link::Link;
 use crate::measure::Measure;
 use crate::pill::Content;
 use crate::window::{
-    TOLD, client_size, is_fullscreen, is_maximized, is_minimized, make_window, make_window_placed,
-    primary_work_area, pump, scale, show_cursor, toggle_fullscreen, window_rect, work_area_for,
+    TOLD, active_work_area, client_size, is_fullscreen, is_maximized, is_minimized, make_window,
+    make_window_placed, pump, scale, show_cursor, toggle_fullscreen, window_rect, work_area_for,
 };
 use crate::window_input::{Raw, Translate};
 use crate::window_state::{self, SavedWindow};
@@ -74,7 +74,7 @@ pub fn run(
     let (window, mut last_normal, mut last_saved) = if remember {
         let initial = match settings.as_deref().and_then(|folder| window_state::read(folder, title)) {
             Some(saved) => window_state::clamp_to_work(saved, work_area_for(saved)),
-            None => window_state::default_window(primary_work_area()),
+            None => window_state::default_window(active_work_area()),
         };
         let window = make_window_placed(title, initial).map_err(|error| format!("the window: {error}"))?;
         (
@@ -129,7 +129,10 @@ pub fn run(
     let mut retiring: Vec<(u64, Frame)> = Vec::new();
     let mut counted = (0u64, Instant::now());
     let mut translate = Translate::default();
+    let is_measuring = measure;
     let mut measure = measure.then(|| Measure::new(qpc_frequency()));
+    let mut last_preview: Option<Instant> = None;
+    const PREVIEW_INTERVAL: Duration = Duration::from_secs(8);
     let mut guest_cursor: Option<Cursor> = None;
     // The size of the picture last drawn, which the pointer's place is reckoned in.
     let mut picture_size: Option<(u32, u32)> = None;
@@ -178,6 +181,23 @@ pub fn run(
         events.extend(later.as_ref().map(Later::arrived));
         unsafe { MsgWaitForMultipleObjects(Some(&events), false, timeout, QS_ALLINPUT) };
         if !pump() {
+            if !is_measuring
+                && last_preview.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                && let (Some(folder), Some(frame)) = (&settings, current.as_ref())
+            {
+                let mine = guest_slots.as_ref().is_some_and(|s| s.wanted.generation == frame.generation);
+                let pic = if mine {
+                    guest_slots.as_ref().and_then(|s| s.picture(frame.slot))
+                } else {
+                    pictures.get(frame.slot as usize).and_then(Option::as_ref)
+                };
+                if let Some(pic) = pic
+                    && let Ok(encoded) =
+                        crate::mcp_pipe::readback_texture(&device, &pic.texture, "jpeg", 78, Some(640))
+                {
+                    let _ = crate::preview::write_atomic(folder, title, &encoded.bytes);
+                }
+            }
             save_window_state(&mut last_normal, &mut last_saved);
             return Ok(());
         }
@@ -283,7 +303,17 @@ pub fn run(
                         draw =
                             Draw::new(&device, window).map_err(|error| format!("the swap chain: {error}"))?;
                         draw.sdr_white = sdr_white;
-                        laid_out = (0, 0.0);
+                        let (cw, _) = client_size(window);
+                        let ws = scale(window);
+                        if let Ok(layout) = draw.bar_layout(cw as f32, ws, title) {
+                            TOLD.with(|told| {
+                                *told.layout.borrow_mut() = layout;
+                                told.scale.set(ws);
+                            });
+                            laid_out = (cw, ws);
+                        } else {
+                            laid_out = (0, 0.0);
+                        }
                         pictures =
                             handles.iter().map(|handle| open(&draw, &device, *handle, report)).collect();
                     }
@@ -323,7 +353,17 @@ pub fn run(
                                     draw = Draw::new(&device, window)
                                         .map_err(|e| format!("the swap chain: {e}"))?;
                                     draw.sdr_white = sdr_white;
-                                    laid_out = (0, 0.0);
+                                    let (cw, _) = client_size(window);
+                                    let ws = scale(window);
+                                    if let Ok(layout) = draw.bar_layout(cw as f32, ws, title) {
+                                        TOLD.with(|told| {
+                                            *told.layout.borrow_mut() = layout;
+                                            told.scale.set(ws);
+                                        });
+                                        laid_out = (cw, ws);
+                                    } else {
+                                        laid_out = (0, 0.0);
+                                    }
                                     let made = GuestSlots::from_raw(&draw, wanted, raw)?;
                                     report(&format!(
                                         "ring {}: {} slots of {}x{} (DXGI format {}) made in guest process {}",
@@ -418,6 +458,15 @@ pub fn run(
                 };
                 let bar = shown.as_ref().map(|layout| (layout, &content));
                 draw.show(picture, bar).map_err(|error| drawing_failed(&draw, error))?;
+                if !is_measuring
+                    && let (Some(folder), Some(pic)) = (&settings, picture)
+                    && last_preview.is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL)
+                    && let Ok(encoded) =
+                        crate::mcp_pipe::readback_texture(&device, &pic.texture, "jpeg", 78, Some(640))
+                {
+                    let _ = crate::preview::write_atomic(folder, title, &encoded.bytes);
+                    last_preview = Some(Instant::now());
+                }
                 if let (Some(measure), Some(arrived), Some(count)) =
                     (&mut measure, arrived, draw.present_count())
                 {

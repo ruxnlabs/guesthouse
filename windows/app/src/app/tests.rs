@@ -457,6 +457,7 @@ fn test_main(machines: Vec<Machine>) -> Main {
         viewing: None,
         looking: None,
         looking_id: 0,
+        previews: preview_cache::PreviewCache::default(),
     };
     let status = crate::bridge::Status {
         version: guesthouse_control::WINDOWS_VERSION.to_owned(),

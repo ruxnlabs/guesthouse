@@ -24,6 +24,7 @@ impl Main {
             }
             Message::Hwnd(hwnd) => self.hwnd.store(hwnd, Ordering::Relaxed),
             Message::Status(seen) => self.take_status(seen),
+            Message::PreviewTick => self.refresh_selected_preview(true),
             Message::Answered(job, answer) => self.answered(job, answer),
             Message::Watched(id, events) if id == self.watch_id && self.watch.is_some() => {
                 self.watched(events)
@@ -54,6 +55,9 @@ impl Main {
                     && section.offered(system)
                 {
                     self.section = section;
+                    if section == Section::Overview {
+                        self.refresh_selected_preview(true);
+                    }
                 }
             }
             Message::Layout(layout) => self.layout = layout,

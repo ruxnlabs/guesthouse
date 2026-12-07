@@ -1024,7 +1024,7 @@ mod tests {
         let source = build.join("setup.exe");
         crate::archive::pack(
             &build.join("stub.exe"),
-            &build.join("runtime"),
+            Some(&build.join("runtime")),
             &build.join("payload"),
             "9.9.9",
             &source,
@@ -1064,7 +1064,7 @@ mod tests {
         let plain = build.join("plain.exe");
         crate::archive::pack(
             &build.join("stub.exe"),
-            &build.join("runtime"),
+            Some(&build.join("runtime")),
             &build.join("payload"),
             "9.9.9",
             &plain,

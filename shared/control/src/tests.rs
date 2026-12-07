@@ -499,4 +499,9 @@ fn mcp_requests_and_machine_flag_round_trip_with_backward_compat() {
     let ans_json = serde_json::to_value(&ans).unwrap();
     assert_eq!(ans_json, json!({"answer": "mcp_screen", "pipe": r"\\.\pipe\guesthouse-mcp-0123"}));
     assert_eq!(serde_json::from_value::<Answer>(ans_json).unwrap(), ans);
+
+    let cap = Request::CapturePreview { name: "win".into() };
+    let cap_json = serde_json::to_value(&cap).unwrap();
+    assert_eq!(cap_json, json!({"ask": "capture_preview", "name": "win"}));
+    assert_eq!(serde_json::from_value::<Request>(cap_json).unwrap(), cap);
 }

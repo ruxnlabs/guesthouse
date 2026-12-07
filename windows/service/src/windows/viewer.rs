@@ -10,7 +10,14 @@
 //! what answered, says it's waiting, and the service keeps trying the rest and hands each socket
 //! over as it answers, until the viewer closes or [`KEEP_TRYING`] has passed.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 use guesthouse_frames_core::wire::{GUEST_PORT, SESSION_PORT};
 use guesthouse_hcs::hvsock::handoff::Handoff;
@@ -34,14 +41,75 @@ const BETWEEN_TRIES: Duration = Duration::from_secs(1);
 /// is given them, and a socket handed over closes if every copy has gone before then.
 const KEPT: Duration = Duration::from_secs(30);
 
+static LIVE_VIEWERS: Mutex<Option<HashMap<String, Vec<u32>>>> = Mutex::new(None);
+static LAST_SNAPSHOT: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+
+fn process_alive(pid: u32) -> bool {
+    // SAFETY: queries exit status of a viewer process we previously launched.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(handle, &mut code) != 0 && code == STILL_ACTIVE as u32;
+        CloseHandle(handle);
+        alive
+    }
+}
+
+fn record_live_viewer(name: &str, pid: u32) {
+    let mut guard = LIVE_VIEWERS.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    let list = map.entry(name.to_owned()).or_default();
+    list.retain(|&p| process_alive(p));
+    if !list.contains(&pid) {
+        list.push(pid);
+    }
+}
+
+fn has_live_viewer(name: &str) -> bool {
+    let mut guard = LIVE_VIEWERS.lock().unwrap();
+    let Some(map) = guard.as_mut() else {
+        return false;
+    };
+    let Some(list) = map.get_mut(name) else {
+        return false;
+    };
+    list.retain(|&p| process_alive(p));
+    !list.is_empty()
+}
+
 /// Shows the running machine HCS knows by `id` in a viewer of its own, titled `name`, even when the
 /// guest's screen hasn't answered yet, which it gets once it does. Only a Windows guest (not
 /// `linux`) has a session helper.
 pub fn open(id: &str, name: &str, linux: bool) -> Result<(), String> {
-    open_with_args(id, name, linux, &[])
+    let pid = open_with_args(id, name, linux, &[])?;
+    record_live_viewer(name, pid);
+    Ok(())
 }
 
-pub(super) fn open_with_args(id: &str, name: &str, linux: bool, args: &[&str]) -> Result<(), String> {
+/// Saves a one-shot preview JPEG for `name` when no live viewer window is open for it.
+pub fn capture_preview(id: &str, name: &str, linux: bool) -> Result<(), String> {
+    if has_live_viewer(name) {
+        return Ok(());
+    }
+    {
+        let mut guard = LAST_SNAPSHOT.lock().unwrap();
+        let map = guard.get_or_insert_with(HashMap::new);
+        if map
+            .get(name)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(6))
+        {
+            return Ok(());
+        }
+        map.insert(name.to_owned(), Instant::now());
+    }
+    open_with_args(id, name, linux, &["--snapshot"])?;
+    Ok(())
+}
+
+pub(super) fn open_with_args(id: &str, name: &str, linux: bool, args: &[&str]) -> Result<u32, String> {
     let machine = ComputeSystem::open(id).ok_or_else(|| format!("{name} isn't running."))?;
     let properties =
         machine.properties().map_err(|error| format!("{name}'s runtime ID can't be read: {error}"))?;
@@ -59,10 +127,11 @@ pub(super) fn open_with_args(id: &str, name: &str, linux: bool, args: &[&str]) -
     let viewer = session::start_viewer(&program, args, move |pid| {
         Ok(handoff(vm, &name_owned, pid, first.0.as_ref(), first.1.as_ref())?.record())
     })?;
+    let pid = viewer.pid;
     let name = name.to_owned();
     let wants_helper = !linux;
     std::thread::spawn(move || keep_trying(&viewer, vm, &name, screen, helper, wants_helper));
-    Ok(())
+    Ok(pid)
 }
 
 /// The record for the viewer of process `pid`, with the sockets given shared with it.
@@ -146,6 +215,6 @@ fn keep_trying(
     }
     // The viewer's input closes when `viewer` goes: nothing more will come.
     if let Some(last) = kept.iter().map(|(given, _)| *given).max() {
-        std::thread::sleep(KEPT.saturating_sub(last.elapsed()));
+        while last.elapsed() < KEPT && !viewer.ended_within(BETWEEN_TRIES) {}
     }
 }

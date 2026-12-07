@@ -6,20 +6,20 @@ license.workspace = true
 publish.workspace = true
 
 # Guesthouse's installer for Windows: one downloadable file, guesthouse-setup-VERSION.exe, and
-# the uninstaller Settings > Apps runs. Its pages are WinUI 3 through Microsoft's windows-reactor
-# (vendor/windows-reactor); the files it installs, and the Windows App Runtime its pages need,
-# are packed into the exe itself (src/archive.rs). It holds no rule of the product's: the system
-# steps are windows/installer/setup.ps1's, which it only runs. src/main.rs says how the one
-# file becomes the three processes it runs as. Everything it needs is Windows-only, so on other
-# systems this crate builds to a stub.
+# the uninstaller Settings > Apps runs. Its pages render with GPUI through `guesthouse-ui`
+# (`shared/ui`); the files it installs are packed into the exe itself (src/archive.rs). It holds
+# no rule of the product's: the system steps are windows/installer/setup.ps1's, which it only runs.
+# src/main.rs says how the one file becomes the three processes it runs as. Everything it needs is
+# Windows-only, so on other systems this crate builds to a stub.
 [[bin]]
 name = "guesthouse-setup"
 path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
-windows-reactor = { path = "../../vendor/windows-reactor" }
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
+guesthouse-ui.workspace = true
 # What the installer asks of Windows: elevation, processes, the service manager, the registry, the shell
-# (shortcuts, the UAC prompt) and Temp. The pages' own types come from windows-reactor.
+# (shortcuts, the UAC prompt) and Temp.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -45,10 +45,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(windows)'.build-dependencies]
-# Stages the Windows App Runtime beside the exe and embeds the manifest that finds it there; the
-# installer packs those files into itself (scripts/windows-setup.ps1).
-windows-reactor-setup = { path = "../../vendor/windows-rs/reactor-setup" }
-# The exe's icon and its name in Windows (the UAC prompt shows it).
+# The exe's icon, manifest, and its name in Windows (the UAC prompt shows it).
 winresource = "0.1"
 
 [lints]

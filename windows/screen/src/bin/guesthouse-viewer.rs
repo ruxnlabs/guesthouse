@@ -33,7 +33,21 @@ fn main() -> std::process::ExitCode {
     let _ = std::fs::create_dir_all(&folder);
     let safe: String =
         handoff.name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
-    let mut log = std::fs::File::create(folder.join(format!("viewer-{safe}.log"))).ok();
+    let snapshot_only = has_arg("--snapshot");
+    let mcp_pipe = mcp_pipe_arg();
+    let log_name = if snapshot_only {
+        format!("viewer-{safe}-preview.log")
+    } else {
+        format!("viewer-{safe}.log")
+    };
+    let log_path = folder.join(log_name);
+    let mut log = std::fs::File::create(&log_path).ok();
+    let panic_path = log_path.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&panic_path) {
+            let _ = writeln!(f, "panic: {info}");
+        }
+    }));
     let mut report = |line: &str| {
         if let Some(log) = &mut log {
             let _ = writeln!(log, "{line}");
@@ -62,9 +76,10 @@ fn main() -> std::process::ExitCode {
         }
     };
     let connection = viewer::Connection { screen, helper, later };
-    let mcp_pipe = mcp_pipe_arg();
     let ran = if let Some(pipe) = mcp_pipe {
         mcp_pipe::run(handoff.vm, connection, &pipe, &mut report)
+    } else if snapshot_only {
+        mcp_pipe::snapshot_once(handoff.vm, connection, &handoff.name, &folder, &mut report)
     } else {
         viewer::run(handoff.vm, connection, &handoff.name, 0, 0, false, &mut report)
     };
@@ -75,6 +90,11 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(windows)]
+fn has_arg(flag: &str) -> bool {
+    std::env::args().skip(1).any(|arg| arg == flag)
 }
 
 #[cfg(windows)]

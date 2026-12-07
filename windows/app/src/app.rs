@@ -38,6 +38,7 @@ mod new_machine_vm;
 mod plan;
 #[cfg(feature = "preview")]
 mod preview;
+mod preview_cache;
 mod remote_view_asks;
 mod report_steps;
 mod service_ops;
@@ -252,6 +253,7 @@ pub struct Main {
     pub viewing: Option<Viewing>,
     looking: Option<Looking>,
     looking_id: u64,
+    pub(super) previews: preview_cache::PreviewCache,
 }
 
 impl Drop for Main {
@@ -337,6 +339,7 @@ impl Main {
             viewing: None,
             looking: None,
             looking_id: 0,
+            previews: preview_cache::PreviewCache::default(),
         };
         main.updates.download_by_itself = main.preferences.when_out == WhenOut::Download;
         main.schedule_daily_look();

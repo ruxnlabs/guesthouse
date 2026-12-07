@@ -205,6 +205,10 @@ impl Work for HostWork {
         opened
     }
 
+    fn capture_preview(&self, id: &str, name: &str, linux: bool) -> Result<(), String> {
+        viewer::capture_preview(id, name, linux)
+    }
+
     fn end(&self, id: &str) {
         if let Some(machine) = ComputeSystem::open(id) {
             log(&format!("{id} was still running, with nothing watching it, so it's stopped."));

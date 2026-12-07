@@ -173,6 +173,10 @@ impl Painter {
     ) -> Result<()> {
         // SAFETY: Direct2D drawing into the back buffer between BeginDraw and EndDraw; brushes made
         // per draw (the bar is drawn only while it shows).
+        if self.name_format.is_none() {
+            let scale = if self.scale > 0.0 { self.scale } else { 1.0 };
+            self.formats(scale)?;
+        }
         unsafe {
             if self.target.is_none() {
                 let properties = D2D1_BITMAP_PROPERTIES1 {

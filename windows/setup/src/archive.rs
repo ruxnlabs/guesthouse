@@ -2,13 +2,12 @@
 //!
 //!     [the exe] [stream 0] [stream 1] [index] [padding] [trailer]
 //!
-//! Each file's content is a blob, kept once however many paths have it (the Windows App Runtime
-//! the pages need is the same as the one beside Guesthouse in `app\`, so it is carried
-//! once). Stream 0 has the blobs the pages need (the runtime), stream 1 the rest; each is one XZ
-//! stream (LZMA2, preset 9, behind the x86 branch filter), its blobs one after the other, ordered
-//! by file name so that alike files (a DLL's strings in each language) sit together. The index
-//! (JSON) lists the streams with their blobs (size, SHA-256) and the two sets of paths: `ui`,
-//! the runtime the pages are unpacked with, and `payload`, the install folder's files. Every
+//! Each file's content is a blob, kept once however many paths have it (any shared files
+//! in optional `ui` and `payload` are deduplicated). Stream 0 has optional `ui` blobs when provided,
+//! and the remaining stream has the payload blobs; each is one XZ stream (LZMA2, preset 9, behind
+//! the x86 branch filter), its blobs one after the other, ordered by file name so that alike files
+//! sit together. The index (JSON) lists the streams with their blobs (size, SHA-256) and the two
+//! sets of paths: `ui` (optional extra UI files) and `payload` (the install folder's files). Every
 //! file unpacked is checked against its SHA-256 as it is written.
 //!
 //! The trailer is the last 32 bytes before a code signature, if the file is ever signed (a
@@ -358,12 +357,17 @@ pub struct PackReport {
     pub payload_bytes: u64,
 }
 
-/// Packs `runtime` (the pages' Windows App Runtime) and `payload` (the install folder's files)
-/// onto `exe`, as `out`.
+/// Packs optional `runtime` and `payload` (the install folder's files) onto `exe`, as `out`.
 /// A blob to pack: its size, a file that has it, and that file's name.
 type Source = (u64, PathBuf, String);
 
-pub fn pack(exe: &Path, runtime: &Path, payload: &Path, version: &str, out: &Path) -> io::Result<PackReport> {
+pub fn pack(
+    exe: &Path,
+    runtime: Option<&Path>,
+    payload: &Path,
+    version: &str,
+    out: &Path,
+) -> io::Result<PackReport> {
     let mut blobs: BTreeMap<String, Source> = BTreeMap::new(); // by SHA-256
     let mut collect = |root: &Path| -> io::Result<Vec<Entry>> {
         let mut entries = Vec::new();
@@ -376,7 +380,7 @@ pub fn pack(exe: &Path, runtime: &Path, payload: &Path, version: &str, out: &Pat
         }
         Ok(entries)
     };
-    let ui = collect(runtime)?;
+    let ui = if let Some(runtime) = runtime { collect(runtime)? } else { Vec::new() };
     let payload_entries = collect(payload)?;
     if !payload_entries.iter().any(|e| e.path.eq_ignore_ascii_case("setup.ps1")) {
         return Err(io::Error::other(format!("{} has no setup.ps1", payload.display())));
@@ -463,15 +467,13 @@ impl<W: Write> Write for Counter<'_, W> {
 /// `--pack`: the build's command. Prints what went where.
 pub fn pack_command(args: &crate::Args) -> i32 {
     crate::system::attach_console();
-    let (Some(runtime), Some(payload), Some(version), Some(out)) =
-        (&args.runtime, &args.payload, &args.version, &args.out)
-    else {
-        println!("usage: guesthouse-setup --pack --runtime DIR --payload DIR --version V --out FILE");
+    let (Some(payload), Some(version), Some(out)) = (&args.payload, &args.version, &args.out) else {
+        println!("usage: guesthouse-setup --pack [--runtime DIR] --payload DIR --version V --out FILE");
         return 2;
     };
     let exe = std::env::current_exe().expect("this exe");
     let started = std::time::Instant::now();
-    match pack(&exe, runtime, payload, version, out) {
+    match pack(&exe, args.runtime.as_deref(), payload, version, out) {
         Ok(r) => {
             let mb = |b: u64| b as f64 / 1_048_576.0;
             println!(
@@ -482,10 +484,11 @@ pub fn pack_command(args: &crate::Args) -> i32 {
                 r.total
             );
             println!("  the program: {:.1} MB", mb(r.exe));
-            let names = [
-                "the Windows App Runtime (the pages', and the app's, carried once)",
-                "the rest of the files to install",
-            ];
+            let names: &[&str] = if r.ui_files == 0 {
+                &["the files to install"]
+            } else {
+                &["the extra runtime files", "the rest of the files to install"]
+            };
             for (i, (files, bytes, packed)) in r.streams.iter().enumerate() {
                 println!(
                     "  {}: {files} files, {:.1} MB packed into {:.1} MB",
@@ -495,7 +498,7 @@ pub fn pack_command(args: &crate::Args) -> i32 {
                 );
             }
             println!(
-                "  {} runtime files for the pages; {} files to install, {:.1} MB",
+                "  {} extra UI files; {} files to install, {:.1} MB",
                 r.ui_files,
                 r.payload_files,
                 mb(r.payload_bytes)
@@ -539,7 +542,7 @@ mod tests {
         tree(&dir, &[("stub.exe", b"MZ not really an exe")]);
         // Without remoteman's two sets there's no screen.
         let plain = dir.join("plain.exe");
-        pack(&dir.join("stub.exe"), &dir.join("runtime"), &dir.join("payload"), "9.9.9", &plain).unwrap();
+        pack(&dir.join("stub.exe"), Some(&dir.join("runtime")), &dir.join("payload"), "9.9.9", &plain).unwrap();
         assert!(!Archive::open(&plain).unwrap().has_screen());
         tree(
             &dir.join("payload"),
@@ -551,7 +554,7 @@ mod tests {
         );
         let out = dir.join("setup.exe");
         let report =
-            pack(&dir.join("stub.exe"), &dir.join("runtime"), &dir.join("payload"), "9.9.9", &out).unwrap();
+            pack(&dir.join("stub.exe"), Some(&dir.join("runtime")), &dir.join("payload"), "9.9.9", &out).unwrap();
         // The shared DLL is in the runtime's stream only, though the app and the viewer have it too.
         assert_eq!(report.streams.len(), 2);
         assert_eq!(report.streams[0].0, 2);
@@ -587,6 +590,28 @@ mod tests {
         std::fs::write(&out, &bytes).unwrap();
         let damaged = Archive::open(&out).unwrap();
         assert!(damaged.unpack(&damaged.index.payload, &dir.join("into2"), &mut |_| {}).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn packs_and_unpacks_without_runtime() {
+        let dir = std::env::temp_dir().join(format!("rm-archive-noruntime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        tree(&dir.join("payload"), &[("setup.ps1", b"param()"), (r"app\guesthouse-app.exe", b"app")]);
+        tree(&dir, &[("stub.exe", b"MZ bare")]);
+        let out = dir.join("setup.exe");
+        let report = pack(&dir.join("stub.exe"), None, &dir.join("payload"), "1.0.0", &out).unwrap();
+        assert_eq!(report.ui_files, 0);
+        assert_eq!(report.streams.len(), 1);
+        let archive = Archive::open(&out).unwrap();
+        assert!(archive.index.ui.is_empty());
+        assert!(archive.has_app());
+        let uninstaller = dir.join("uninstall.exe");
+        archive.write_uninstaller(&uninstaller).unwrap();
+        let small = Archive::open(&uninstaller).unwrap();
+        assert!(small.index.ui.is_empty());
+        assert!(small.index.payload.is_empty());
+        assert!(small.index.streams.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

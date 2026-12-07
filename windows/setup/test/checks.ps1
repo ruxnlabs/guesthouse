@@ -8,9 +8,8 @@
 #    waits, moved out);
 # 4. the uninstaller again, with its pages: the starter ends at once, the pages remove the folder,
 #    and the copy they ran from is deleted after it;
-# 5. the pages' Windows App Runtime: every Microsoft.UI* / WindowsAppRuntime / WinUI DLL the pages
-#    have loaded is from their own folder, none from the runtime installed on the PC (WindowsApps,
-#    SystemApps), and without Microsoft.ui.xaml.dll beside it the window doesn't open at all.
+# 5. the pages' DLLs: self-contained GPUI exe with zero Microsoft.UI* / WindowsAppRuntime /
+#    WindowsApps / SystemApps DLLs loaded.
 # The checks are "ok" or "FAIL" lines in OUT\checks.log.
 param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Payload, [string]$Out = "$env:TEMP\guesthouse-setup-shots")
 $here = $PSScriptRoot
@@ -82,45 +81,19 @@ if ($copy) {
   Check (-not (Test-Path $copyDir)) "the copy it ran from ($copyDir) was deleted after it ended"
 }
 
-# 5. The pages' runtime.
+# 5. Self-contained GPUI pages (no WinUI / Windows App Runtime DLLs).
 $log = "$Out\checks-runtime.log"; Remove-Item $log -ErrorAction SilentlyContinue
 $p = Start-Process -PassThru $Exe -ArgumentList "--dry-run --log `"$log`""
 $script:UiPid = Ui-Pid
 $null = Ui-Wait "Install"
 $own = Split-Path (Get-Process -Id $script:UiPid).Path
 $modules = Ui-Modules
-# The runtime's DLLs are the ones in the pages' folder; whichever of those names is loaded must
-# be loaded from there.
-$runtimeNames = Get-ChildItem $own -Filter *.dll | ForEach-Object { $_.Name.ToLowerInvariant() }
-$winui = $modules | Where-Object { $runtimeNames -contains $_.ModuleName.ToLowerInvariant() }
-Ui-Say "the pages ($script:UiPid) run from $own and have loaded, of the runtime's $($runtimeNames.Count) DLLs:"
-$winui | ForEach-Object { Ui-Say ("   " + $_.FileName) }
-Ui-Say "and these Microsoft.* DLLs of Windows itself:"
-$modules | Where-Object { $_.ModuleName -like 'Microsoft.*' -and $runtimeNames -notcontains $_.ModuleName.ToLowerInvariant() } | ForEach-Object { Ui-Say ("   " + $_.FileName) }
-Check ($winui.Count -ge 10) "the pages loaded $($winui.Count) of the runtime's DLLs"
-Check (-not ($winui | Where-Object { -not $_.FileName.StartsWith($own, [StringComparison]::OrdinalIgnoreCase) })) "each from the pages' own folder"
-Check (-not ($modules | Where-Object { $_.FileName -match '\\(WindowsApps|SystemApps)\\' })) "nothing from WindowsApps or SystemApps (the runtime installed on the PC)"
-Get-AppxPackage Microsoft.WindowsAppRuntime* | ForEach-Object { Ui-Say ("   installed on the PC, not used: {0} {1}" -f $_.Name, $_.Version) }
-# Without Microsoft.ui.xaml.dll beside it, the window doesn't open (nothing falls back to the
-# installed runtime). A copy of the pages' folder, with and without it.
-$with = "$Out\pages-with"; $without = "$Out\pages-without"
-foreach ($d in $with, $without) { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue; Copy-Item -Recurse $own $d }
-Remove-Item "$without\Microsoft.ui.xaml.dll"
+$winui = $modules | Where-Object { $_.ModuleName -match '^(Microsoft\.UI|Microsoft\.WindowsAppRuntime|WinUI)' -or $_.FileName -match '\\(WindowsApps|SystemApps)\\' }
+Ui-Say "the pages ($script:UiPid) run from $own with $($modules.Count) loaded modules"
+Check ($winui.Count -eq 0) "no WinUI / WindowsApps / SystemApps DLLs loaded ($($winui.Count))"
+Check ((Get-ChildItem $own -Filter *.dll).Count -eq 0) "no bundled runtime DLLs needed beside the pages exe"
 Ui-Invoke "Cancel"
 $null = $p.WaitForExit(15000)
-foreach ($case in @(@{ d = $with; name = 'with' }, @{ d = $without; name = 'without' })) {
-  $l = "$Out\checks-runtime-$($case.name).log"; Remove-Item $l -ErrorAction SilentlyContinue
-  $q = Start-Process -PassThru "$($case.d)\guesthouse-setup.exe" -ArgumentList "--ui --dry-run --source `"$Exe`" --log `"$l`""
-  $null = $q.Handle
-  $script:UiPid = $q.Id
-  $opened = [bool](Ui-Wait "Install" 12)
-  Ui-Say "pages $($case.name) Microsoft.ui.xaml.dll: window opened: $opened"
-  if ($opened) { Ui-Invoke "Cancel"; $null = $q.WaitForExit(10000) } else { if (-not $q.HasExited) { Stop-Process -Id $q.Id -Force }; $null = $q.WaitForExit(5000) }
-  Ui-Say ("   exit code {0}; its log: {1}" -f $q.ExitCode, ((Get-Content $l -ErrorAction SilentlyContinue) -join ' | '))
-  if ($case.name -eq 'with') { Check $opened "a copy of the pages' folder opens the window" } else { Check (-not $opened) "without Microsoft.ui.xaml.dll the window doesn't open" }
-}
-# Tidy up: the copies of the pages' folder, the dry run's folder, and what the uninstaller moved
-# out of its folder into %TEMP% (deleted at restart only when it is elevated).
-Remove-Item -Recurse -Force $with, $without -ErrorAction SilentlyContinue
+# Tidy up the dry run's folders.
 Get-ChildItem $env:TEMP -Directory -Filter 'guesthouse-setup-*' | Where-Object { $_.FullName -ne (Resolve-Path $Out).Path } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 Ui-Say "checks done"

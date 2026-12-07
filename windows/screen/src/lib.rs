@@ -28,6 +28,7 @@ pub mod mcp_pipe;
 pub mod measure;
 #[cfg(windows)]
 pub mod pill;
+pub mod preview;
 #[cfg(windows)]
 pub mod vail;
 #[cfg(windows)]

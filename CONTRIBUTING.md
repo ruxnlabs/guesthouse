@@ -25,7 +25,7 @@ A real VM also needs QEMU with the patch in `qemu/`, which `qemu/README.md` says
 
 ### On Windows
 
-You need Windows 11, Rust 1.95 or newer, as windows-reactor asks for it, and Visual Studio's C++ build tools.
+You need Windows 11, Rust 1.88 or newer, and Visual Studio's C++ build tools.
 
 ```powershell
 cargo test
@@ -33,7 +33,7 @@ cargo build --release -p guesthouse-service -p guesthouse-host-windows
 cargo build --release -p guesthouse-app-windows
 ```
 
-`cargo test` leaves the app out here too. The app's first build downloads the Windows App Runtime from NuGet. The app does nothing to a machine itself and only asks the service, so to make or start one, turn on Virtual Machine Platform and run `.\target\release\guesthouse-service.exe run` in an elevated prompt. A build with `--features preview` shows the window with made-up machines and no service. `scripts\windows-setup.ps1` packs it all into the installer. [docs/windows-host.md](docs/windows-host.md) has the details.
+`cargo test` leaves the app out here too. The app does nothing to a machine itself and only asks the service, so to make or start one, turn on Virtual Machine Platform and run `.\target\release\guesthouse-service.exe run` in an elevated prompt. A build with `--features preview` shows the window with made-up machines and no service. `scripts\windows-setup.ps1` packs it all into the installer. [docs/windows-host.md](docs/windows-host.md) has the details.
 
 The checks on pull requests run on Linux only, so build a Windows change on Windows before you send it.
 

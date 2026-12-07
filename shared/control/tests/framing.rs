@@ -93,7 +93,7 @@ impl Write for Flushes {
 #[test]
 fn a_value_is_written_as_one_compact_line_and_flushed() {
     let mut out = Flushes(Vec::new(), 0);
-    write_line(&mut out, &json!({"b": [1, 2], "a": "x\ny", "c": null})).unwrap();
+    write_line(&mut out, &json!({"a": "x\ny", "b": [1, 2], "c": null})).unwrap();
     assert_eq!(String::from_utf8(out.0.clone()).unwrap(), "{\"a\":\"x\\ny\",\"b\":[1,2],\"c\":null}\n");
     assert_eq!(out.1, 1);
     write_line(&mut out, &"é").unwrap();

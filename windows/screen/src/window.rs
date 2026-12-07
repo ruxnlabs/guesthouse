@@ -241,6 +241,29 @@ pub(crate) fn primary_work_area() -> RectPx {
     }
 }
 
+pub(crate) fn active_work_area() -> RectPx {
+    // SAFETY: queries monitor work area under the current cursor position.
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return RectPx {
+                    left: info.rcWork.left,
+                    top: info.rcWork.top,
+                    right: info.rcWork.right,
+                    bottom: info.rcWork.bottom,
+                };
+            }
+        }
+    }
+    primary_work_area()
+}
+
 pub(crate) fn work_area_for(saved: SavedWindow) -> RectPx {
     let rect = RECT {
         left: saved.x,

@@ -319,6 +319,32 @@ impl Main {
             self.watch = Some(bridge::watch(self.watch_id, name, self.window.clone()));
         }
         self.check_machine_drive();
+        self.refresh_selected_preview(true);
+    }
+
+    pub(super) fn refresh_selected_preview(&mut self, request_if_stale: bool) {
+        if !self.live {
+            return;
+        }
+        let Some(machine) = self.machine().cloned() else {
+            return;
+        };
+        if machine.state != State::Running {
+            return;
+        }
+        self.previews.refresh_from_disk(&machine.name);
+        if request_if_stale
+            && self.page == Page::Machine
+            && self.section == Section::Overview
+            && palette::can_open_screen(&machine, address(&machine).is_some())
+            && !preview_cache::live_viewer_window_open(&machine.name)
+            && self
+                .previews
+                .needs_capture(&machine.name, Duration::from_secs(12))
+        {
+            self.previews.mark_asked(&machine.name);
+            let _ = self.jobs.send(Job::CapturePreview(machine.name));
+        }
     }
 
     pub(super) fn take_status(&mut self, seen: Seen) {
@@ -361,6 +387,7 @@ impl Main {
             }
         }
         self.follow_draft();
+        self.refresh_selected_preview(true);
     }
 
     pub(super) fn answered(&mut self, job: Job, answer: Result<Answer, Unreached>) {
@@ -384,7 +411,14 @@ impl Main {
                     self.account = Some(Account { machine, user, password });
                 }
             }
-            (Job::Delete(name), Ok(Answer::Ok)) => self.tell(format!("{name} is deleted."), false),
+            (Job::Delete(name), Ok(Answer::Ok)) => {
+                self.previews.remove(&name);
+                self.tell(format!("{name} is deleted."), false);
+            }
+            (Job::CapturePreview(name), Ok(Answer::Ok)) => {
+                self.previews.refresh_from_disk(&name);
+            }
+            (Job::CapturePreview(_), _) => {}
             (Job::Snapshot(name, label), Ok(Answer::Ok)) => {
                 if self.selected.as_deref() == Some(name.as_str()) {
                     self.snapshot_label.clear();

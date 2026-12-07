@@ -77,4 +77,26 @@ impl<W: Work> Service<W> {
             Err(reason) => Answer::Refused { reason },
         }
     }
+
+    pub(super) fn capture_preview(&self, asked: &str) -> Answer {
+        let Some(name) = self.machines.find(asked) else { return no_machine(asked) };
+        let running = {
+            let entries = self.machines.lock();
+            entries.get(&name).is_some_and(|e| e.stop.is_some())
+        };
+        if !running {
+            return Answer::Refused { reason: format!("{name} isn't running.") };
+        }
+        let record = Record::load(&self.machines.store.disk(&name)).unwrap_or_default();
+        let linux = record.guest == Guest::Linux;
+        if !linux && !record.installed {
+            return Answer::Refused {
+                reason: format!("{name} is still setting Windows up; its screen isn't ready yet."),
+            };
+        }
+        match self.work.capture_preview(&vm_id(&name), &name, linux) {
+            Ok(()) => Answer::Ok,
+            Err(reason) => Answer::Refused { reason },
+        }
+    }
 }

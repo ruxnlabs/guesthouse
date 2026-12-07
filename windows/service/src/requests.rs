@@ -113,6 +113,10 @@ pub trait Work: Send + Sync + 'static {
     fn open_mcp_screen(&self, _id: &str, name: &str, _linux: bool) -> Result<String, String> {
         Err(format!("{name}'s screen can't be shown here."))
     }
+    /// Captures a single overwriting JPEG preview thumbnail for `id`.
+    fn capture_preview(&self, _id: &str, name: &str, _linux: bool) -> Result<(), String> {
+        Err(format!("{name}'s preview isn't available here."))
+    }
     /// Writes a line to the service's own log, for what no window may be watching.
     fn log(&self, _text: &str) {}
     /// This PC's GPT drives and their partitions, for a machine started from some of them.
@@ -328,6 +332,7 @@ impl<W: Work> Service<W> {
             Request::Assign { name, owner } => self.assign(&name, &owner, &asker),
             Request::SetAllowMcp { name, on } => self.set_allow_mcp(&name, on),
             Request::McpScreen { name } => self.mcp_screen(&name),
+            Request::CapturePreview { name } => self.capture_preview(&name),
         };
         let _ = connection.send(&answer);
     }

@@ -99,6 +99,7 @@ pub fn named(request: &Request) -> Option<&str> {
         | Request::Assign { name, .. }
         | Request::SetAllowMcp { name, .. }
         | Request::McpScreen { name }
+        | Request::CapturePreview { name }
         | Request::DriveSetupPlan { name, .. }
         | Request::DriveSetup { name, .. } => Some(name),
         Request::ReportFiles { machine } => machine.as_deref(),

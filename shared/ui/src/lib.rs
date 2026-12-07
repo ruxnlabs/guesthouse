@@ -17,23 +17,28 @@ pub mod text_input;
 pub mod theme;
 pub mod titlebar;
 pub mod view;
+pub mod window_placement;
 
+pub use gpui::Image as UiImage;
 pub use model::{
     AppModel, ConsoleVm, CredentialsVm, DialogKind, DialogVm, DriveOptionVm, DrivePartitionVm,
     HardwareDraftVm, MachineStatus, MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption,
     PaletteEntryVm, PaletteVm, PortForwardVm, RemoteDeviceVm, ReportVm, ServiceView, SettingsVm,
     SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId, ToastVm, UiAction,
 };
+pub use std::sync::Arc;
+pub fn jpeg_image(bytes: Vec<u8>) -> Arc<gpui::Image> {
+    Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, bytes))
+}
 pub use text_input::TextFieldId;
 pub use theme::{AccentColor, BackdropMode, CustomThemeColors, Palette, ThemeFlavor, resolve_flavor};
 pub use view::GuesthouseView;
 
 use gpui::{
-    AppContext, Application, Bounds, Focusable, Size, TitlebarOptions, WindowBounds,
-    WindowOptions, px,
+    AppContext, Application, Focusable, Size, TitlebarOptions, WindowBounds, WindowOptions, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::time::Duration;
 
 /// Options controlling the native GPUI window creation and callbacks.
@@ -54,7 +59,8 @@ pub fn run_window(launch: WindowLaunch) {
     } = launch;
 
     Application::new().run(move |cx| {
-        let bounds = Bounds::centered(None, Size::new(px(1160.0), px(740.0)), cx);
+        let (display_id, bounds) =
+            window_placement::centered_window_bounds(Size::new(px(1160.0), px(740.0)), cx);
         let backdrop = initial.backdrop.window_background();
         let initial_clone = initial.clone();
 
@@ -68,11 +74,13 @@ pub fn run_window(launch: WindowLaunch) {
                         traffic_light_position: None,
                     }),
                     window_background: backdrop,
+                    display_id,
                     window_min_size: Some(Size::new(px(900.0), px(580.0))),
                     ..Default::default()
                 },
                 |window, cx| {
                     window.set_window_title("Guesthouse");
+                    window_placement::place_window_centered_on_cursor_monitor(window, 1160.0, 740.0);
                     if let Some(cb) = on_hwnd.take()
                         && let Some(hwnd) = extract_win32_hwnd(window)
                     {

@@ -7,9 +7,8 @@
 #                                                                      [-DisplayDriver FOLDER] [-BuildDisplayDriver]
 # 1. builds the service, the serial relay and hcs-boot (cargo, release);
 # 2. finds the app's files, unless -NoApp says not to: -App FOLDER if given, else what
-#    windows\app\stage.ps1 makes if that is there, else guesthouse-app.exe in target\release
-#    with the Windows App Runtime beside it. With none of those the installer is built without the
-#    app, and this says so;
+#    windows\app\stage.ps1 makes if that is there, else guesthouse-app.exe in target\release.
+#    With none of those the installer is built without the app, and this says so;
 # 3. gets remoteman, for a Windows guest's screen, unless -NoScreen says not to: the two release
 #    files shared\remote-view\remoteman.json pins, remoteman's host's installer (remoteman-host-setup-V.exe)
 #    and its Windows viewer (remoteman-viewer-windows-V.zip), downloaded from the pin's base into
@@ -29,7 +28,7 @@
 #      guesthouse-viewer.exe (beside the service too: it starts it, for each machine's own screen),
 #      guesthouse-hcs-boot.exe, setup.ps1 (windows\installer), LICENSE, THIRD-PARTY.md (with the
 #      remoteman files this installer carries added at its end), GPL-3.0.txt (the GPL 3 that
-#      FFmpeg's LGPL 3 builds on), app\ (the app and the Windows App Runtime beside it),
+#      FFmpeg's LGPL 3 builds on), app\ (guesthouse-app.exe),
 #      screen\remoteman-host-setup.exe (as it is: the service runs it in each Windows guest),
 #      viewer\ (the viewer's zip unpacked, remoteman.exe in it: the app starts that), and
 #      guest\nvapi64.dll (the NVAPI wrapper the service gives a guest on an NVIDIA card),
@@ -38,11 +37,10 @@
 #      licences: see -DisplayDriver),
 #      guest\guesthouse-guest-share.exe and guest\winfsp.msi (as it is) with guest\WinFsp-License.txt
 #      (what the service gives a guest with a shared folder), and WinFsp's licence in THIRD-PARTY.md;
-# 5. builds the installer (windows\setup) and packs the Windows App Runtime its pages
-#    need and the payload into it (guesthouse-setup --pack): the runtime is the same as the
-#    app's and is carried once. It's the out folder's guesthouse-setup-VERSION.exe (VERSION is
-#    the Windows host's, from windows\version.txt, unless -Version says otherwise), with
-#    guesthouse-setup-VERSION.exe.sha256 beside it ("<hex>  <file>"): the two files to publish.
+# 5. builds the installer (windows\setup) and packs the payload into it (guesthouse-setup --pack).
+#    It's the out folder's guesthouse-setup-VERSION.exe (VERSION is the Windows host's, from
+#    windows\version.txt, unless -Version says otherwise), with guesthouse-setup-VERSION.exe.sha256
+#    beside it ("<hex>  <file>"): the two files to publish.
 # -Payload FOLDER packs that folder as the payload instead of steps 1 to 4 (it must have setup.ps1).
 # -DesktopFiles FOLDER adds guest\linux-desktop: a folder for each Linux release a guest may have a
 #    desktop on, named DISTRO-RELEASE (ubuntu-26.04, fedora-45), each with ghkms-mesa.tar.gz
@@ -331,21 +329,9 @@ function Add-Mcp([string]$From, [string]$To) {
 
 Push-Location $root
 try {
-    # The Windows App Runtime the pages (and the app) need: what windows-reactor-setup staged beside
-    # the installer in target\release, the files its runtime.txt lists (not the WebView2 DLL it also
-    # stages, which only Reactor's WebView2 control loads). Known once the installer is built, so
-    # its build comes first: it also stages the runtime the app is given below.
     Invoke-Native 'the installer build' { cargo build --release --locked -p guesthouse-installer-windows }
     $meta = & cargo metadata --format-version 1 --locked | ConvertFrom-Json
-    $setupCrate = $meta.packages | Where-Object { $_.name -eq 'windows-reactor-setup' } | Select-Object -First 1
-    $list = Get-Content (Join-Path (Split-Path $setupCrate.manifest_path) 'assets\runtime.txt') | Where-Object { $_.Trim() }
     $release = Join-Path $meta.target_directory 'release'
-    $runtime = Join-Path $Out 'runtime'
-    if (Test-Path $runtime) { Remove-Item -Recurse -Force $runtime }
-    New-Item -ItemType Directory -Force $runtime | Out-Null
-    $staged = Get-ChildItem $release | Where-Object { $list -contains $_.Name.ToLowerInvariant() }
-    if ($staged.Count -ne $list.Count) { throw "runtime.txt lists $($list.Count) entries, target\release has $($staged.Count) of them" }
-    foreach ($entry in $staged) { Copy-Item -Recurse $entry.FullName $runtime }
 
     if (-not $Payload) {
         # The pin is read first: a pin with no hashes stops the build before anything is built.
@@ -392,14 +378,13 @@ try {
             if (Test-Path $appFolder) { Remove-Item -Recurse -Force $appFolder }
             New-Item -ItemType Directory -Force $appFolder | Out-Null
             Copy-Item (Join-Path $release 'guesthouse-app.exe') $appFolder
-            Copy-Item -Recurse (Join-Path $runtime '*') $appFolder
         }
         if ($appFolder) {
             Write-Output "The app comes from $appFolder."
         } else {
             Write-Warning ('No app files were found, so this installer has the service and the tools only. ' +
                 'Build the app (windows\app), then run this again, or give -App FOLDER, a folder with ' +
-                'guesthouse-app.exe and the Windows App Runtime beside it.')
+                'guesthouse-app.exe.')
         }
         $Payload = Join-Path $Out 'payload'
         if (Test-Path $Payload) { Remove-Item -Recurse -Force $Payload }
@@ -450,7 +435,7 @@ try {
     $exe = Join-Path $release 'guesthouse-setup.exe'
     $report = Join-Path $Out 'pack.txt'
     # The installer is a windowed program: started this way so that it is waited for.
-    $p = Start-Process -FilePath $exe -ArgumentList @('--pack', '--runtime', "`"$runtime`"", '--payload', "`"$Payload`"", '--version', $Version, '--out', "`"$setup`"") `
+    $p = Start-Process -FilePath $exe -ArgumentList @('--pack', '--payload', "`"$Payload`"", '--version', $Version, '--out', "`"$setup`"") `
         -NoNewWindow -Wait -PassThru -RedirectStandardOutput $report
     Get-Content $report
     if ($p.ExitCode -ne 0) { throw "packing failed ($($p.ExitCode))" }
