@@ -5,45 +5,87 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Guesthouse: share your GPU with virtual machines</title>
   <meta name="description" content="Run Windows, Ubuntu, Android, and macOS guests with real hardware GPU acceleration while keeping your host desktop intact. Open source, GPL-2.0-or-later.">
-  <meta name="theme-color" content="#070b1a">
+  <meta name="theme-color" content="#07070a" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#eff1f5" media="(prefers-color-scheme: light)">
+  <meta name="color-scheme" content="dark light">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<div class="sky" aria-hidden="true"></div>
-
-<header class="top">
-  <div class="wrap top-inner">
+<header class="site-tb">
+  <div class="wrap site-tb-inner">
     <a class="brand" href="/">
-      <img src="/icon.svg" alt="" width="30" height="30">
+      <img src="/icon.svg" alt="" width="22" height="22">
       <span>Guesthouse</span>
     </a>
-    <nav aria-label="Primary">
+    <span class="chip">0.16.2</span>
+    <nav class="tb-tabs" aria-label="Primary">
       <a href="#hosts">Hosts</a>
+      <a href="#architecture">Architecture</a>
       <a href="#showcase">Screenshots</a>
       <a href="#hardware">Hardware</a>
       <a href="https://pkg.ruxn.com">Packages</a>
-      <a href="https://github.com/ruxnlabs/guesthouse">GitHub</a>
-      <a href="https://discord.gg/rN3VARayZV">Discord</a>
-      <a class="nav-dl" href="#download">Download</a>
     </nav>
+    <div class="tb-actions">
+      <a class="btn btn-secondary" href="https://github.com/ruxnlabs/guesthouse">GitHub</a>
+      <a class="btn btn-secondary" href="https://discord.gg/rN3VARayZV">Discord</a>
+      <a class="btn btn-primary" href="#download">Download</a>
+    </div>
   </div>
 </header>
 
-<main>
-  <section class="hero">
-    <div class="wrap">
-      <div class="eyebrow-row">
-        <span class="eyebrow">Linux <b>0.16.2</b> · Windows <b>0.16.0</b></span>
-        <span class="eyebrow-ext">· macOS <b>Nightly</b></span>
-      </div>
-      <h1>One GPU across your host and every VM.</h1>
-      <p class="hero-lead">Guesthouse puts real 3D graphics, compute, and hardware video inside virtual machines without VFIO passthrough, blacking out your monitor, or buying a second card. Built for Linux, Windows, and Apple silicon hosts.</p>
+<main class="wrap">
+  <section class="gpui-hero-card" aria-label="Overview">
+    <div class="gpui-hero-left stage">
+      <input type="radio" name="hero-shot" id="shot-1" checked>
+      <input type="radio" name="hero-shot" id="shot-2">
+      <input type="radio" name="hero-shot" id="shot-3">
+      <input type="radio" name="hero-shot" id="shot-4">
+      <input type="radio" name="hero-shot" id="shot-5">
 
+      <div class="seg-tabs" role="tablist" aria-label="Featured screenshots">
+        <label for="shot-1">Windows App</label>
+        <label for="shot-2">macOS Guest</label>
+        <label for="shot-3">macOS App</label>
+        <label for="shot-4">Superposition</label>
+        <label for="shot-5">CUDA Ubuntu</label>
+      </div>
+
+      <div class="stage-panels">
+        <figure class="stage-panel panel-1">
+          <img src="/shots/windows-app.jpg" width="1368" height="874" alt="Guesthouse native Windows GPUI app running a Windows 11 guest on an NVIDIA GeForce RTX 5090.">
+          <figcaption><strong>Guesthouse native Windows desktop app</strong>Hardware GPU partitioning, system status tiles, and activity log</figcaption>
+        </figure>
+        <figure class="stage-panel panel-2">
+          <img src="/shots/mac-windows-screen.jpg" width="1800" height="1139" alt="Windows 11 ARM running inside Guesthouse on Apple silicon at 2x Retina DPI, showing Task Manager GPU 0 as ruxn PV Graphics Display with DirectX 12.">
+          <figcaption><strong>Windows 11 ARM inside Guesthouse on Apple silicon</strong>2x Retina DPI scaling, live resize, and guarded ParavirtualizedGraphics acceleration</figcaption>
+        </figure>
+        <figure class="stage-panel panel-3">
+          <img src="/shots/mac-app-hardware.jpg" width="1800" height="1237" alt="Native Guesthouse macOS app with sidebar, toolbar tabs, and Hardware settings for Windows 11 on ARM.">
+          <figcaption><strong>Native macOS app managing Windows 11 ARM</strong>Unified toolbar tabs, Retina display modes, and per-VM CPU and memory sizing</figcaption>
+        </figure>
+        <figure class="stage-panel panel-4">
+          <img src="/shots/superposition-running.jpg" width="1600" height="900" alt="Unigine Superposition benchmarking inside a Windows guest at 122 FPS.">
+          <figcaption><strong>Unigine Superposition at 122 FPS inside Windows on Linux</strong>Unmodified NVIDIA driver talking GPU-PV over VMBus</figcaption>
+        </figure>
+        <figure class="stage-panel panel-5">
+          <img src="/shots/nvidia-smi-in-ubuntu.jpg" width="1920" height="1080" alt="nvidia-smi reporting an RTX 5090 and passing a CUDA check inside an Ubuntu guest.">
+          <figcaption><strong>CUDA and NVIDIA tooling inside an Ubuntu guest</strong>Forwarded over nvfwd on Linux with RTX 5090 compute access</figcaption>
+        </figure>
+      </div>
+    </div>
+
+    <div class="gpui-hero-meta">
+      <div class="pill-row">
+        <span class="pill pill-green"><span class="pill-dot"></span>Linux 0.16.2 · Windows 0.16.0</span>
+        <span class="pill pill-amber">macOS Nightly</span>
+      </div>
+      <h1 class="hero-h1">One GPU across your host and every VM.</h1>
+      <p class="hero-lead">Guesthouse puts real 3D graphics, compute, and hardware video inside virtual machines without VFIO passthrough, blacking out your monitor, or buying a second card. Built for Linux, Windows, and Apple silicon hosts.</p>
       <div class="hero-actions">
-        <a class="btn primary" href="#download">Download Guesthouse</a>
-        <a class="btn" href="https://pkg.ruxn.com">Native Linux Packages</a>
-        <a class="btn" href="https://github.com/ruxnlabs/guesthouse">Source on GitHub</a>
+        <a class="btn btn-lg btn-primary" href="#download">Download Guesthouse</a>
+        <a class="btn btn-lg btn-secondary" href="https://pkg.ruxn.com">Linux Packages</a>
+        <a class="btn btn-lg btn-secondary" href="https://github.com/ruxnlabs/guesthouse">Source</a>
       </div>
 
       <div class="inst-box">
@@ -52,146 +94,87 @@
         <input type="radio" name="hero-inst" id="inst-3">
         <input type="radio" name="hero-inst" id="inst-4">
 
-        <div class="inst-tabs" role="tablist" aria-label="Quick install by platform">
-          <label for="inst-1">Auto (Linux / macOS)</label>
-          <label for="inst-2">Linux Packages</label>
-          <label for="inst-3">macOS Nightly</label>
+        <div class="seg-tabs" role="tablist" aria-label="Quick install by platform">
+          <label for="inst-1">Auto</label>
+          <label for="inst-2">Packages</label>
+          <label for="inst-3">macOS</label>
           <label for="inst-4">Windows 11</label>
         </div>
 
         <div class="inst-panel inst-p1">
-          <div class="inst-cmd">curl -fsSL https://pkg.ruxn.com/install.sh | sh</div>
+          <div class="cmd-well">curl -fsSL https://pkg.ruxn.com/install.sh | sh</div>
           <p class="inst-sub">Detects Linux or macOS automatically. Pin with <code>--os=linux</code> or <code>--os=macos</code>, or preview with <code>--dry-run</code>.</p>
         </div>
         <div class="inst-panel inst-p2">
-          <div class="inst-cmd">https://pkg.ruxn.com</div>
+          <div class="cmd-well">https://pkg.ruxn.com</div>
           <p class="inst-sub">Signed native <code>apt</code> (Debian 13 / Ubuntu 24.04+), <code>dnf</code> (Fedora), <code>pacman</code> (Arch), and Proxmox VE repositories.</p>
         </div>
         <div class="inst-panel inst-p3">
-          <div class="inst-cmd">curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos</div>
+          <div class="cmd-well">curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos</div>
           <p class="inst-sub">Downloads and SHA-256 verifies the signed, notarized Apple silicon nightly DMG into <code>/Applications</code>.</p>
         </div>
         <div class="inst-panel inst-p4">
-          <div class="inst-cmd">https://files.ruxn.com/p/guesthouse/guesthouse-setup-0.15.2.exe</div>
-          <p class="inst-sub">Windows 11 Home or Pro (x64) via Virtual Machine Platform. <a href="#download">Installer &amp; SHA-256 below ↓</a></p>
-        </div>
-      </div>
-
-      <div class="stage">
-        <input type="radio" name="hero-shot" id="shot-1" checked>
-        <input type="radio" name="hero-shot" id="shot-2">
-        <input type="radio" name="hero-shot" id="shot-3">
-        <input type="radio" name="hero-shot" id="shot-4">
-
-        <div class="stage-tabs" role="tablist" aria-label="Featured screenshots">
-          <label for="shot-1">Windows 11 on macOS</label>
-          <label for="shot-2">macOS App · Hardware</label>
-          <label for="shot-3">Superposition · 122 FPS</label>
-          <label for="shot-4">CUDA in Ubuntu</label>
-        </div>
-
-        <div class="stage-panels">
-          <figure class="stage-panel panel-1">
-            <img src="/shots/mac-windows-screen.jpg" width="1800" height="1139" alt="Windows 11 ARM running inside Guesthouse on Apple silicon at 2x Retina DPI, showing Task Manager GPU 0 as ruxn PV Graphics Display with DirectX 12.">
-            <figcaption>
-              <strong>Windows 11 ARM inside Guesthouse on Apple silicon</strong>
-              <span>2x Retina DPI scaling, live window resize, and guarded ParavirtualizedGraphics acceleration</span>
-            </figcaption>
-          </figure>
-          <figure class="stage-panel panel-2">
-            <img src="/shots/mac-app-hardware.jpg" width="1800" height="1237" alt="Native Guesthouse macOS app with Liquid Glass sidebar, toolbar tabs, and Hardware settings for Windows 11 on ARM.">
-            <figcaption>
-              <strong>Native macOS app managing a running Windows 11 ARM VM</strong>
-              <span>Native sidebar, unified toolbar tabs, Retina display modes, and per-VM CPU/memory sizing</span>
-            </figcaption>
-          </figure>
-          <figure class="stage-panel panel-3">
-            <img src="/shots/superposition-running.jpg" width="1600" height="900" alt="Unigine Superposition benchmarking inside a Windows guest at 122 FPS.">
-            <figcaption>
-              <strong>Unigine Superposition at 122 FPS inside a Windows VM on Linux</strong>
-              <span>Unmodified NVIDIA driver talking GPU-PV over VMBus</span>
-            </figcaption>
-          </figure>
-          <figure class="stage-panel panel-4">
-            <img src="/shots/nvidia-smi-in-ubuntu.jpg" width="1920" height="1080" alt="nvidia-smi reporting an RTX 5090 and passing a CUDA check inside an Ubuntu guest.">
-            <figcaption>
-              <strong>CUDA and NVIDIA tooling inside an Ubuntu guest</strong>
-              <span>Forwarded over nvfwd on Linux with full RTX 5090 compute access</span>
-            </figcaption>
-          </figure>
+          <div class="cmd-well">https://files.ruxn.com/p/guesthouse/guesthouse-setup-0.16.0.exe</div>
+          <p class="inst-sub">Windows 11 Home or Pro (x64) via Virtual Machine Platform. <a href="#download">Installer &amp; SHA-256 below</a></p>
         </div>
       </div>
     </div>
+  </section>
+
+  <section class="stat-grid" aria-label="Capabilities">
+    <div class="stat-tile"><h4>Zero-copy display</h4><strong>4K · HDR · VRR</strong><p>Frames stay in GPU memory via DMA-BUF, DXGI, or IOSurface up to 4K, HDR, and high refresh rates.</p></div>
+    <div class="stat-tile"><h4>Hardware video</h4><strong>NVENC · NVDEC</strong><p>NVENC and NVDEC on NVIDIA guests, experimental AMF video on Ryzen iGPUs, and accelerated browsers.</p></div>
+    <div class="stat-tile"><h4>Snapshots &amp; clones</h4><strong>Copy-on-write</strong><p>Instant snapshots, rollback points before driver upgrades, fast cloning, throwaway boots, and single-file export.</p></div>
+    <div class="stat-tile"><h4>LAN Remote View</h4><strong>remoteman ready</strong><p>Stream guest screens to <a href="https://remoteman.ruxn.com">remoteman</a> or break out Windows apps onto Linux Wayland.</p></div>
   </section>
 
   <section id="hosts">
-    <div class="wrap">
-      <div class="sec-head">
-        <p class="sec-label">Three Hosts</p>
-        <h2>Native apps on every desktop. Shared GPU everywhere.</h2>
-        <p>Each host uses its platform's hypervisor and a native desktop frontend: no Electron wrappers, no cloud accounts, and no exclusive hardware lock-in.</p>
-      </div>
+    <div class="sec-head">
+      <p class="sec-label">Three Hosts</p>
+      <h2>Native apps on every desktop. Shared GPU everywhere.</h2>
+      <p>Each host uses its platform's hypervisor and a native desktop frontend: no Electron wrappers, no cloud accounts, and no exclusive hardware lock-in.</p>
+    </div>
 
-      <div class="hosts">
-        <article class="host-card">
-          <div class="host-head">
-            <h3>Linux</h3>
-            <span class="badge live">0.15.0</span>
-          </div>
-          <p>KVM, QEMU, and a native GTK4/libadwaita app plus the <code>guesthouse-vm</code> CLI. Implements Hyper-V GPU-PV for Windows guests and <code>nvfwd</code> / virtio-gpu for Ubuntu, Android, and macOS guests.</p>
-          <div class="host-meta">x86_64 · Native apt/dnf/pacman repos, AppImage, NixOS flake, Proxmox</div>
-        </article>
-        <article class="host-card">
-          <div class="host-head">
-            <h3>Windows 11</h3>
-            <span class="badge warm">0.15.2 Preview</span>
-          </div>
-          <p>Runs on Windows 11 Home or Pro through Virtual Machine Platform, with no Hyper-V Pro license required. Windows and Ubuntu guests share your NVIDIA, AMD, or experimental Intel Arc card.</p>
-          <div class="host-meta">x64 · Native desktop app, system service, WinFsp folder sharing</div>
-        </article>
-        <article class="host-card">
-          <div class="host-head">
-            <h3>macOS</h3>
-            <span class="badge warm">Nightly Preview</span>
-          </div>
-          <p>Native SwiftUI app for Apple silicon running Windows 11 ARM and Ubuntu on Metal. Isolates Apple's ParavirtualizedGraphics framework inside a validated out-of-process guard (<code>guesthouse-pvg-host</code>).</p>
-          <div class="host-meta">Apple silicon · Signed &amp; notarized nightlies · <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/mac-host.md">Status &amp; caveats</a></div>
-        </article>
-      </div>
-
-      <div class="facts-grid">
-        <div class="fact">
-          <h4>Zero-copy display</h4>
-          <p>Frames stay in GPU memory via DMA-BUF, DXGI, or IOSurface up to 4K, HDR, and high refresh rates.</p>
+    <div class="grid-3">
+      <article class="g-card">
+        <div class="host-head">
+          <h3>Linux</h3>
+          <span class="pill pill-green"><span class="pill-dot"></span>0.16.2</span>
         </div>
-        <div class="fact">
-          <h4>Hardware video</h4>
-          <p>NVENC and NVDEC on NVIDIA guests, experimental AMF video on Ryzen iGPUs, and accelerated browsers.</p>
+        <p class="host-body">KVM, QEMU, and a native GTK4/libadwaita app plus the <code>guesthouse-vm</code> CLI. Implements Hyper-V GPU-PV for Windows guests and <code>nvfwd</code> / virtio-gpu for Ubuntu, Android, and macOS guests.</p>
+        <div class="host-meta">x86_64 · Native apt/dnf/pacman repos, AppImage, NixOS flake, Proxmox</div>
+      </article>
+      <article class="g-card">
+        <div class="host-head">
+          <h3>Windows 11</h3>
+          <span class="pill pill-amber">0.16.0 Preview</span>
         </div>
-        <div class="fact">
-          <h4>Snapshots &amp; clones</h4>
-          <p>Instant snapshots, rollback points before driver upgrades, fast cloning, throwaway boots, and single-file export.</p>
+        <p class="host-body">Runs on Windows 11 Home or Pro through Virtual Machine Platform, with no Hyper-V Pro license required. Windows and Ubuntu guests share your NVIDIA, AMD, or experimental Intel Arc card.</p>
+        <div class="host-meta">x64 · Native desktop app, system service, WinFsp folder sharing</div>
+      </article>
+      <article class="g-card">
+        <div class="host-head">
+          <h3>macOS</h3>
+          <span class="pill pill-amber">Nightly Preview</span>
         </div>
-        <div class="fact">
-          <h4>LAN Remote View</h4>
-          <p>Stream guest screens to <a href="https://remoteman.ruxn.com">remoteman</a> or break out Windows apps onto Linux Wayland.</p>
-        </div>
-      </div>
+        <p class="host-body">Native SwiftUI app for Apple silicon running Windows 11 ARM and Ubuntu on Metal. Isolates Apple's ParavirtualizedGraphics framework inside a validated out-of-process guard (<code>guesthouse-pvg-host</code>).</p>
+        <div class="host-meta">Apple silicon · Signed &amp; notarized nightlies · <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/mac-host.md">Status &amp; caveats</a></div>
+      </article>
     </div>
   </section>
 
-  <section id="how">
-    <div class="wrap arch">
+  <section id="architecture" class="g-card">
+    <div class="arch">
       <div>
         <p class="sec-label">Architecture</p>
-        <h2>Hyper-V's GPU protocol, implemented outside Hyper-V.</h2>
-        <p style="color: var(--ink-2);">Windows already knows how to share a single card safely across the host and guests through GPU-PV (the mechanism behind WSL2's GPU). On Linux, Guesthouse presents that interface to QEMU over VMBus, so Windows loads the vendor's unmodified driver with zero API translation.</p>
+        <h2 style="margin:6px 0 10px;font-size:20px;font-weight:650;letter-spacing:-0.02em;">Hyper-V's GPU protocol, implemented outside Hyper-V.</h2>
+        <p style="margin:0;font-size:13.5px;color:var(--subtext);">Windows already knows how to share a single card safely across the host and guests through GPU-PV (the mechanism behind WSL2's GPU). On Linux, Guesthouse presents that interface to QEMU over VMBus, so Windows loads the vendor's unmodified driver with zero API translation.</p>
         <ul class="checks">
           <li>Per-process GPU page tables keep guest workloads isolated from host and sibling memory.</li>
           <li>On Linux, QEMU and the GPU daemon run sandboxed under Landlock and seccomp.</li>
           <li>On macOS, every guest ring command passes through an explicit validation guard before reaching ParavirtualizedGraphics.</li>
         </ul>
-        <a href="https://github.com/ruxnlabs/guesthouse/blob/main/ARCHITECTURE.md">Read the architecture docs →</a>
+        <a class="btn btn-secondary" href="https://github.com/ruxnlabs/guesthouse/blob/main/ARCHITECTURE.md">Read the architecture docs</a>
       </div>
 
       <div class="wire-box" role="img" aria-label="Architecture diagram: Guest apps talk through the vendor driver and dxgkrnl over VMBus to the Guesthouse daemon, which dispatches work to the host GPU driver.">
@@ -213,54 +196,40 @@
   </section>
 
   <section id="showcase">
-    <div class="wrap">
-      <div class="sec-head">
-        <p class="sec-label">Screenshots</p>
-        <h2>From native Mac management to RTX 5090 workloads.</h2>
-        <p>Unretouched captures from live Linux, Windows, and Apple silicon hosts.</p>
-      </div>
+    <div class="sec-head">
+      <p class="sec-label">Screenshots</p>
+      <h2>From native Mac management to RTX 5090 workloads.</h2>
+      <p>Unretouched captures from live Linux, Windows, and Apple silicon hosts.</p>
+    </div>
 
-      <div class="shots-grid">
-        <figure class="shot-card">
-          <img src="/shots/mac-app-hardware.jpg" width="1800" height="1237" loading="lazy" alt="Guesthouse Mac app Hardware tab with native sidebar and segmented toolbar.">
-          <figcaption>
-            <strong>Native macOS machine controls</strong>
-            Configure CPU cores, memory, disk sizing, network port forwarding, and Retina screen modes per VM.
-          </figcaption>
-        </figure>
-        <figure class="shot-card">
-          <img src="/shots/windows-guest-gpu.jpg" width="1920" height="1080" loading="lazy" alt="Task Manager inside a Windows 11 guest on a Windows host showing an RTX 5090.">
-          <figcaption>
-            <strong>RTX 5090 partitioned on a Windows 11 host</strong>
-            Windows 11 Home or Pro sharing 31.5 GB dedicated VRAM through Virtual Machine Platform.
-          </figcaption>
-        </figure>
-        <figure class="shot-card">
-          <img src="/shots/superposition-running.jpg" width="1600" height="900" loading="lazy" alt="Unigine Superposition running at 122 FPS inside a Windows VM on Linux.">
-          <figcaption>
-            <strong>Full 3D benchmarks inside KVM</strong>
-            Desktop Linux stays smooth on the same physical card while guests run D3D11/12, Vulkan, and OpenGL.
-          </figcaption>
-        </figure>
-        <figure class="shot-card">
-          <img src="/shots/nvidia-smi-in-ubuntu.jpg" width="1920" height="1080" loading="lazy" alt="nvidia-smi and CUDA running inside an Ubuntu guest on Linux.">
-          <figcaption>
-            <strong>NVIDIA compute inside Ubuntu guests</strong>
-            Standard NVIDIA Linux driver and CUDA tooling inside a VM via <code>nvfwd</code>.
-          </figcaption>
-        </figure>
-      </div>
+    <div class="grid-2">
+      <figure class="shot-card">
+        <img src="/shots/mac-app-hardware.jpg" width="1800" height="1237" loading="lazy" alt="Guesthouse Mac app Hardware tab with native sidebar and segmented toolbar.">
+        <figcaption><strong>Native macOS machine controls</strong>Configure CPU cores, memory, disk sizing, network port forwarding, and Retina screen modes per VM.</figcaption>
+      </figure>
+      <figure class="shot-card">
+        <img src="/shots/windows-guest-gpu.jpg" width="1920" height="1080" loading="lazy" alt="Task Manager inside a Windows 11 guest on a Windows host showing an RTX 5090.">
+        <figcaption><strong>RTX 5090 partitioned on a Windows 11 host</strong>Windows 11 Home or Pro sharing 31.5 GB dedicated VRAM through Virtual Machine Platform.</figcaption>
+      </figure>
+      <figure class="shot-card">
+        <img src="/shots/superposition-running.jpg" width="1600" height="900" loading="lazy" alt="Unigine Superposition running at 122 FPS inside a Windows VM on Linux.">
+        <figcaption><strong>Full 3D benchmarks inside KVM</strong>Desktop Linux stays smooth on the same physical card while guests run D3D11/12, Vulkan, and OpenGL.</figcaption>
+      </figure>
+      <figure class="shot-card">
+        <img src="/shots/nvidia-smi-in-ubuntu.jpg" width="1920" height="1080" loading="lazy" alt="nvidia-smi and CUDA running inside an Ubuntu guest on Linux.">
+        <figcaption><strong>NVIDIA compute inside Ubuntu guests</strong>Standard NVIDIA Linux driver and CUDA tooling inside a VM via <code>nvfwd</code>.</figcaption>
+      </figure>
     </div>
   </section>
 
   <section id="hardware">
-    <div class="wrap">
-      <div class="sec-head">
-        <p class="sec-label">Hardware Support</p>
-        <h2>Tested cards &amp; backends.</h2>
-        <p>Turing through Blackwell on NVIDIA, RDNA1 through RDNA4 on AMD, Lunar Lake / Battlemage experiments on Intel, and Apple silicon Macs.</p>
-      </div>
+    <div class="sec-head">
+      <p class="sec-label">Hardware Support</p>
+      <h2>Tested cards &amp; backends.</h2>
+      <p>Turing through Blackwell on NVIDIA, RDNA1 through RDNA4 on AMD, Lunar Lake / Battlemage experiments on Intel, and Apple silicon Macs.</p>
+    </div>
 
+    <div class="table-wrap">
       <table class="hw-table">
         <thead>
           <tr>
@@ -273,94 +242,92 @@
         <tbody>
           <tr>
             <td><strong>NVIDIA</strong></td>
-            <td>Stable</td>
+            <td><span class="pill pill-green"><span class="pill-dot"></span>Stable</span></td>
             <td>GTX 1650 through RTX 5090 (desktop, laptop, RTX A-series workstation). Uses <code>nvidia-open</code> on Linux.</td>
             <td>Desktop, HDR, D3D11/12, Vulkan, OpenGL, OpenCL, CUDA, NVENC/NVDEC</td>
           </tr>
           <tr>
             <td><strong>AMD</strong></td>
-            <td>Experimental</td>
-            <td>RDNA1 to RDNA4 desktop GPUs (RX 5700 XT – RX 9070 XT) and Phoenix/Strix Ryzen iGPUs via <code>amdgpu</code>.</td>
+            <td><span class="pill pill-amber">Experimental</span></td>
+            <td>RDNA1 to RDNA4 desktop GPUs (RX 5700 XT - RX 9070 XT) and Phoenix/Strix Ryzen iGPUs via <code>amdgpu</code>.</td>
             <td>Desktop, HDR, D3D11/12, Vulkan, OpenGL (experimental AMF video on iGPUs)</td>
           </tr>
           <tr>
             <td><strong>Intel</strong></td>
-            <td>Early experiment</td>
+            <td><span class="pill pill-muted">Early experiment</span></td>
             <td>Arc B580 (Battlemage) and Lunar Lake+ on Linux <code>xe</code> or Windows hosts.</td>
             <td>Desktop, D3D11/12, Vulkan, OpenCL (host hangs still under investigation)</td>
           </tr>
           <tr>
             <td><strong>Apple silicon</strong></td>
-            <td>Nightly preview</td>
+            <td><span class="pill pill-amber">Nightly preview</span></td>
             <td>M-series Macs running macOS 27 (27.2.1 guarded profile).</td>
             <td>Metal-backed Windows 11 ARM &amp; Ubuntu ARM (PVG + DXMT / Kosmodrom)</td>
           </tr>
         </tbody>
       </table>
-      <p class="hw-note">See the full tested card list, driver versions, and environment variables in <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/card-support.md">docs/card-support.md</a>.</p>
     </div>
+    <p class="hw-note">See the full tested card list, driver versions, and environment variables in <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/card-support.md">docs/card-support.md</a>.</p>
   </section>
 
   <section id="download">
-    <div class="wrap">
-      <div class="sec-head">
-        <p class="sec-label">Download</p>
-        <h2>Free, open source, bring your own OS.</h2>
-        <p>Zero proprietary NVIDIA, AMD, Intel, or Microsoft files are shipped inside Guesthouse. Supply your own Windows or Ubuntu installer ISO.</p>
-      </div>
+    <div class="sec-head">
+      <p class="sec-label">Download</p>
+      <h2>Free, open source, bring your own OS.</h2>
+      <p>Zero proprietary NVIDIA, AMD, Intel, or Microsoft files are shipped inside Guesthouse. Supply your own Windows or Ubuntu installer ISO.</p>
+    </div>
 
-      <div class="dl-grid">
-        <article class="platform">
-          <header>
-            <h3>Linux</h3>
-            <span class="badge live">0.15.0</span>
-          </header>
-          <p class="req">x86_64 Linux with KVM. Install via signed native packages (Debian/Ubuntu <code>apt</code>, Fedora <code>dnf</code>, Arch <code>pacman</code>), the universal script, the GUI AppImage, or NixOS / Proxmox.</p>
-          <div class="cmd">curl -fsSL https://pkg.ruxn.com/install.sh | sh</div>
-          <div class="files">
-            <a class="file" href="https://pkg.ruxn.com"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Native Packages</span><span class="meta">apt · dnf · pacman</span></a>
-            <a class="file" href="https://files.ruxn.com/p/guesthouse/guesthouse-installer-0.16.2.AppImage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Installer 0.16.2</span><span class="meta">AppImage · 206 MB</span></a>
-            <a class="file" href="https://github.com/ruxnlabs/guesthouse/releases/tag/v0.16.2"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Release 0.16.2</span><span class="meta">x86_64 · 142 MB</span></a>
-            <a class="file" href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/nixos.md"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">NixOS Flake</span><span class="meta">Docs</span></a>
-            <a class="file" href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/proxmox.md"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Proxmox VE</span><span class="meta">Docs</span></a>
-          </div>
-          <p class="sums">Verify: <a href="https://files.ruxn.com/p/guesthouse/guesthouse-installer-0.16.2.AppImage.sha256">AppImage SHA-256</a> · <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/install.md#packages">Package repos</a> · <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/headless.md">Headless CLI</a></p>
-        </article>
+    <div class="grid-3">
+      <article class="g-card">
+        <div class="host-head">
+          <h3>Linux</h3>
+          <span class="pill pill-green"><span class="pill-dot"></span>0.16.2</span>
+        </div>
+        <p class="host-body">x86_64 Linux with KVM. Install via signed native packages (Debian/Ubuntu <code>apt</code>, Fedora <code>dnf</code>, Arch <code>pacman</code>), the universal script, the GUI AppImage, or NixOS / Proxmox.</p>
+        <div class="cmd-well">curl -fsSL https://pkg.ruxn.com/install.sh | sh</div>
+        <div class="files">
+          <a class="file" href="https://pkg.ruxn.com"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Native Packages</span><span class="meta">apt · dnf · pacman</span></a>
+          <a class="file" href="https://files.ruxn.com/p/guesthouse/guesthouse-installer-0.16.2.AppImage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Installer 0.16.2</span><span class="meta">AppImage · 206 MB</span></a>
+          <a class="file" href="https://github.com/ruxnlabs/guesthouse/releases/tag/v0.16.2"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Release 0.16.2</span><span class="meta">x86_64 · 142 MB</span></a>
+          <a class="file" href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/nixos.md"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">NixOS Flake</span><span class="meta">Docs</span></a>
+          <a class="file" href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/proxmox.md"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Proxmox VE</span><span class="meta">Docs</span></a>
+        </div>
+        <p class="sums">Verify: <a href="https://files.ruxn.com/p/guesthouse/guesthouse-installer-0.16.2.AppImage.sha256">AppImage SHA-256</a> · <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/install.md#packages">Package repos</a> · <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/headless.md">Headless CLI</a></p>
+      </article>
 
-        <article class="platform">
-          <header>
-            <h3>Windows 11</h3>
-            <span class="badge warm">0.15.2 Preview</span>
-          </header>
-          <p class="req">Windows 11 Home or Pro (x64) with Virtual Machine Platform enabled. Unsigned preview installer: choose <em>More info → Run anyway</em> in SmartScreen if prompted.</p>
-          <div class="files">
-            <a class="file" href="https://files.ruxn.com/p/guesthouse/guesthouse-setup-0.16.0.exe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Guesthouse 0.16.0</span><span class="meta">Installer · 111.9 MB</span></a>
-            <a class="file" href="https://remoteman.ruxn.com"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">remoteman</span><span class="meta">Remote viewer</span></a>
-            <a class="file" href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/windows-host.md"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Windows Host Guide</span><span class="meta">Docs</span></a>
-          </div>
-          <p class="sums">Verify: <a href="https://files.ruxn.com/p/guesthouse/guesthouse-setup-0.16.0.exe.sha256">Setup SHA-256</a>. Bundles remoteman and <a href="https://github.com/winfsp/winfsp">WinFsp</a> (GPLv3, <a href="https://files.ruxn.com/p/guesthouse/winfsp-2.2-source.tar.gz">source tarball</a>).</p>
-        </article>
+      <article class="g-card">
+        <div class="host-head">
+          <h3>Windows 11</h3>
+          <span class="pill pill-amber">0.16.0 Preview</span>
+        </div>
+        <p class="host-body">Windows 11 Home or Pro (x64) with Virtual Machine Platform enabled. Unsigned preview installer: choose <em>More info -> Run anyway</em> in SmartScreen if prompted.</p>
+        <div class="files">
+          <a class="file" href="https://files.ruxn.com/p/guesthouse/guesthouse-setup-0.16.0.exe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Guesthouse 0.16.0</span><span class="meta">Installer · 111.9 MB</span></a>
+          <a class="file" href="https://remoteman.ruxn.com"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">remoteman</span><span class="meta">Remote viewer</span></a>
+          <a class="file" href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/windows-host.md"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Windows Host Guide</span><span class="meta">Docs</span></a>
+        </div>
+        <p class="sums">Verify: <a href="https://files.ruxn.com/p/guesthouse/guesthouse-setup-0.16.0.exe.sha256">Setup SHA-256</a>. Bundles remoteman and <a href="https://github.com/winfsp/winfsp">WinFsp</a> (GPLv3, <a href="https://files.ruxn.com/p/guesthouse/winfsp-2.2-source.tar.gz">source tarball</a>).</p>
+      </article>
 
-        <article class="platform">
-          <header>
-            <h3>macOS</h3>
-            <span class="badge warm">Nightly</span>
-          </header>
-          <p class="req">Apple silicon Macs on macOS 27 (currently 27.2.1). Install via the script below or download the signed, notarized DMG. Guest driver packages aren't bundled yet.</p>
-          <div class="cmd">curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos</div>
-          <div class="files">
-            <a class="file" href="https://files.ruxn.com/p/guesthouse-nightly/Guesthouse-nightly.dmg"><img src="/mac-icon.svg" width="16" height="16" alt=""><span class="name">Nightly DMG</span><span class="meta">Signed &amp; notarized</span></a>
-            <a class="file" href="https://files.ruxn.com/p/guesthouse-nightly/guesthouse-macos-nightly.json"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Nightly Manifest</span><span class="meta">Commit &amp; SHA-256</span></a>
-            <a class="file" href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/mac-host.md"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Mac Host Docs</span><span class="meta">Build &amp; limits</span></a>
-          </div>
-          <p class="sums">Uses undeclared Apple ParavirtualizedGraphics APIs (as QEMU's patch does), so macOS updates may break it. Not affiliated with Apple or distributed via the App Store.</p>
-        </article>
-      </div>
+      <article class="g-card">
+        <div class="host-head">
+          <h3>macOS</h3>
+          <span class="pill pill-amber">Nightly</span>
+        </div>
+        <p class="host-body">Apple silicon Macs on macOS 27 (currently 27.2.1). Install via the script below or download the signed, notarized DMG. Guest driver packages aren't bundled yet.</p>
+        <div class="cmd-well">curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos</div>
+        <div class="files">
+          <a class="file" href="https://files.ruxn.com/p/guesthouse-nightly/Guesthouse-nightly.dmg"><img src="/mac-icon.svg" width="15" height="15" alt=""><span class="name">Nightly DMG</span><span class="meta">Signed &amp; notarized</span></a>
+          <a class="file" href="https://files.ruxn.com/p/guesthouse-nightly/guesthouse-macos-nightly.json"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Nightly Manifest</span><span class="meta">Commit &amp; SHA-256</span></a>
+          <a class="file" href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/mac-host.md"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Mac Host Docs</span><span class="meta">Build &amp; limits</span></a>
+        </div>
+        <p class="sums">Uses undeclared Apple ParavirtualizedGraphics APIs (as QEMU's patch does), so macOS updates may break it. Not affiliated with Apple or distributed via the App Store.</p>
+      </article>
     </div>
   </section>
 </main>
 
-<footer class="foot">
+<footer class="site-foot">
   <div class="wrap">
     <div class="foot-top">
       <span>© 2026 <a href="https://ruxn.com">RUXN LLC</a> and contributors · Free software under <a href="https://github.com/ruxnlabs/guesthouse/blob/main/LICENSE">GPL-2.0-or-later</a></span>
@@ -369,6 +336,7 @@
         <a href="https://ruxn.com/enterprise/">Enterprise</a>
         <a href="https://remoteman.ruxn.com">remoteman</a>
         <a href="https://pkg.ruxn.com">Packages</a>
+        <a href="https://files.ruxn.com">Files</a>
         <a href="https://github.com/ruxnlabs/guesthouse">Source</a>
         <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/card-support.md">Card Support</a>
         <a href="https://discord.gg/rN3VARayZV">Discord</a>
@@ -378,6 +346,5 @@
     <p class="marks">A RUXN LLC project, not made, endorsed, or supported by NVIDIA, AMD, Intel, Microsoft, Apple, Google, the LineageOS project, or Canonical. NVIDIA, GeForce, and CUDA are trademarks of NVIDIA Corporation. AMD and Radeon are trademarks of Advanced Micro Devices, Inc. Intel and Arc are trademarks of Intel Corporation. Microsoft, Windows, and Direct3D are trademarks of the Microsoft group of companies. Apple and macOS are trademarks of Apple Inc. Google, Android, and Google Play are trademarks of Google LLC. LineageOS is a trademark of LineageOS. Ubuntu is a trademark of Canonical Ltd. Linux is the registered trademark of Linus Torvalds. Vulkan and OpenGL ES are trademarks of the Khronos Group Inc. Other names are trademarks of their owners.</p>
   </div>
 </footer>
-
 </body>
 </html>

@@ -3,87 +3,234 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#07070a" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#eff1f5" media="(prefers-color-scheme: light)">
 <meta name="color-scheme" content="dark light">
 <title>pkg.ruxn.com: Guesthouse packages</title>
 <meta name="description" content="Signed apt, rpm and pacman repositories for Guesthouse, a Proxmox repository, and a mirror of its releases.">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect x='16' y='16' width='96' height='96' rx='22' fill='%232f7ae5'/%3E%3Crect x='46' y='50' width='36' height='40' rx='6' fill='%23f6c42d'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Cpath d='M64 26 106 62V110H22V62Z' fill='none' stroke='%23154f9e' stroke-width='12' stroke-linejoin='round'/%3E%3Cpath d='M64 22 106 58V106H22V58Z' fill='%23e4effc' stroke='%231c63c4' stroke-width='12' stroke-linejoin='round'/%3E%3Cpath d='M64 58 83 74V89H45V74Z' fill='%23f6c42d' stroke='%23f6c42d' stroke-width='8' stroke-linejoin='round'/%3E%3C/svg%3E">
 <style>
   :root {
-    --bg: #070b1a; --ink: #eef1fb; --ink-2: #aab3cf; --ink-3: #7480a3;
-    --blue: #2f7ae5; --blue-2: #6aa6ff; --gold: #f6c42d;
-    --line: rgba(160, 178, 230, 0.16); --card: rgba(255, 255, 255, 0.035); --code: #050813;
-    --glow: rgba(47, 122, 229, 0.35);
-    --font: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI Variable Display", "Segoe UI", Roboto, sans-serif;
-    --mono: ui-monospace, "Cascadia Code", "SF Mono", Consolas, monospace;
+    --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI Variable Display", "Segoe UI", Roboto, sans-serif;
+    --font-mono: ui-monospace, "Cascadia Code", "SF Mono", Consolas, monospace;
+    --radius-card: 12px;
+    --radius-tile: 10px;
+    --radius-btn: 7px;
+    color-scheme: dark;
+    --mantle: #040406;
+    --bg: #07070a;
+    --surface0: #121218;
+    --text: #f2f4f8;
+    --subtext: #c8ccd8;
+    --muted: #9095a5;
+    --border: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --hover-bg: rgba(255, 255, 255, 0.07);
+    --nav-bg: rgba(4, 4, 6, 0.84);
+    --card-surface: rgba(12, 12, 16, 0.78);
+    --well-bg: rgba(5, 5, 7, 0.85);
+    --accent: #89b4fa;
+    --on-accent: #050507;
+    --green: #a6e3a1;
+    --green-bg: rgba(166, 227, 161, 0.14);
   }
   @media (prefers-color-scheme: light) {
     :root {
-      --bg: #f5f7fc; --ink: #11162b; --ink-2: #475070; --ink-3: #6b7594;
-      --blue: #1f63c4; --blue-2: #1f63c4; --gold: #9a6b00;
-      --line: rgba(40, 60, 120, 0.16); --card: #ffffff; --code: #eef2fb;
-      --glow: rgba(47, 122, 229, 0.18);
+      color-scheme: light;
+      --mantle: #e6e9ef;
+      --bg: #eff1f5;
+      --surface0: #dce0e8;
+      --text: #4c4f69;
+      --subtext: #5c5f77;
+      --muted: #6c6f85;
+      --border: rgba(0, 0, 0, 0.10);
+      --border-strong: rgba(0, 0, 0, 0.18);
+      --hover-bg: rgba(0, 0, 0, 0.06);
+      --nav-bg: rgba(230, 233, 239, 0.78);
+      --card-surface: rgba(255, 255, 255, 0.78);
+      --well-bg: rgba(220, 224, 232, 0.78);
+      --accent: #1e66f5;
+      --on-accent: #ffffff;
+      --green: #40a02b;
+      --green-bg: rgba(64, 160, 43, 0.14);
     }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; background: radial-gradient(900px 420px at 50% -120px, var(--glow), transparent 70%) no-repeat, var(--bg); color: var(--ink); font: 16px/1.6 var(--font); -webkit-font-smoothing: antialiased; }
-  a { color: var(--blue-2); }
-  a:focus-visible { outline: 2px solid var(--gold); outline-offset: 3px; border-radius: 6px; }
-  main { max-width: 820px; margin: 0 auto; padding: 56px 24px 72px; }
-  .eyebrow { display: inline-block; padding: 4px 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--ink-2); font-size: 13px; }
-  .eyebrow b { color: var(--gold); font-weight: 600; }
-  h1 { font-size: clamp(34px, 6vw, 52px); line-height: 1.08; letter-spacing: -0.04em; margin: 18px 0 14px; font-weight: 750; }
-  h2 { font-size: 22px; letter-spacing: -0.02em; margin: 44px 0 6px; }
-  p { margin: 0 0 12px; color: var(--ink-2); }
-  .lede { font-size: 19px; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 18px 20px; margin: 0 0 14px; }
-  .card h3 { margin: 0 0 2px; font-size: 16px; }
-  .card p { font-size: 14.5px; color: var(--ink-3); margin-bottom: 10px; }
-  pre { margin: 0; padding: 14px 16px; border-radius: 12px; background: var(--code); border: 1px solid var(--line); font: 13px/1.55 var(--mono); color: var(--ink); overflow-x: auto; scrollbar-color: var(--ink-3) transparent; }
-  code { font-family: var(--mono); font-size: .92em; color: var(--ink); }
-  .key { word-break: break-all; }
-  ul { margin: 0; padding-left: 20px; color: var(--ink-2); }
-  li { margin: 4px 0; }
-  footer { margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--line); color: var(--ink-3); font-size: 14px; }
+  body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; background: var(--bg); color: var(--text); font: 14px/1.55 var(--font-sans); -webkit-font-smoothing: antialiased; overflow-x: hidden; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+  code, pre, .mono { font-family: var(--font-mono); }
+  code { font-size: 0.9em; color: var(--text); background: var(--surface0); border: 1px solid var(--border); padding: 1px 6px; border-radius: 5px; }
+  .wrap { width: 100%; max-width: 1040px; margin: 0 auto; padding: 0 20px; }
+
+  .site-tb { position: sticky; top: 0; z-index: 20; min-height: 48px; background: var(--nav-bg); border-bottom: 1px solid var(--border); backdrop-filter: blur(14px) saturate(140%); -webkit-backdrop-filter: blur(14px) saturate(140%); }
+  .site-tb-inner { min-height: 48px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding-block: 6px; }
+  .brand { display: inline-flex; align-items: center; gap: 9px; color: var(--text); font-weight: 600; font-size: 13.5px; }
+  .brand:hover { text-decoration: none; }
+  .brand svg { width: 22px; height: 22px; display: block; border-radius: 5px; flex: none; }
+  .chip { padding: 2px 7px; border-radius: 5px; background: var(--surface0); border: 1px solid var(--border); font: 500 11px/1.3 var(--font-mono); color: var(--subtext); white-space: nowrap; }
+  .chip b { color: var(--green); font-weight: 600; }
+  .tb-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; }
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: var(--radius-btn); font: 500 12.5px/1 var(--font-sans); border: 1px solid transparent; white-space: nowrap; }
+  .btn:hover { text-decoration: none; }
+  .btn-primary { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+  .btn-primary:hover { filter: brightness(1.06); color: var(--on-accent); }
+  .btn-secondary { background: var(--surface0); color: var(--text); border-color: var(--border-strong); }
+  .btn-secondary:hover { background: var(--hover-bg); color: var(--text); }
+
+  main { flex: 1; padding-block: 28px 44px; display: flex; flex-direction: column; gap: 18px; }
+  .g-card { background: var(--card-surface); border: 1px solid var(--border); border-radius: var(--radius-card); padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .hero { padding: 24px; }
+  .eyebrow-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; font: 600 11px/1.45 var(--font-sans); white-space: nowrap; background: var(--green-bg); color: var(--green); }
+  .pill b { font-weight: 700; }
+  .pill-muted { background: var(--surface0); color: var(--subtext); border: 1px solid var(--border); }
+  h1 { margin: 0; font-size: clamp(24px, 3.6vw, 34px); line-height: 1.1; letter-spacing: -0.028em; font-weight: 700; color: var(--text); }
+  .lede { margin: 0; font-size: 14.5px; color: var(--subtext); max-width: 62ch; }
+
+  .stat-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .stat-tile { background: var(--card-surface); border: 1px solid var(--border); border-radius: var(--radius-tile); padding: 14px 16px; display: flex; flex-direction: column; gap: 3px; color: var(--text); }
+  .stat-tile:hover { text-decoration: none; background: var(--hover-bg); border-color: var(--border-strong); }
+  .stat-label { font: 600 10.5px/1 var(--font-sans); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+  .stat-val { font: 700 16px/1.25 var(--font-sans); color: var(--text); }
+  .stat-detail { font-size: 12px; color: var(--muted); }
+
+  .card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  h2 { margin: 0; font-size: 16.5px; font-weight: 650; letter-spacing: -0.015em; color: var(--text); }
+  .card-note { margin: 0; font-size: 13px; color: var(--subtext); }
+  pre { margin: 0; padding: 12px 14px; border-radius: 8px; background: var(--well-bg); border: 1px solid var(--border); font: 12.5px/1.55 var(--font-mono); color: var(--text); overflow-x: auto; scrollbar-color: var(--muted) transparent; }
+  .key-box { margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--well-bg); border: 1px solid var(--border); font-size: 12.5px; color: var(--text); }
+  .key { word-break: break-all; background: none; border: 0; padding: 0; }
+  .s-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding-top: 10px; border-top: 1px solid var(--border); flex-wrap: wrap; }
+  .s-row-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 240px; }
+  .s-row-title { font: 500 13px/1.3 var(--font-mono); color: var(--text); }
+  .s-row-sub { font-size: 12px; color: var(--muted); }
+
+  .site-foot { border-top: 1px solid var(--border); background: var(--mantle); padding: 20px 0 28px; font-size: 12px; color: var(--muted); }
+  .foot-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 18px; }
+  .foot-links { display: flex; flex-wrap: wrap; gap: 16px; }
+  .foot-links a { color: var(--subtext); }
+
+  @media (max-width: 780px) { .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 480px) { .stat-grid { grid-template-columns: minmax(0, 1fr); } }
 </style>
 </head>
 <body>
-<main>
-  <span class="eyebrow">{{LATEST}}</span>
-  <h1>Guesthouse packages</h1>
-  <p class="lede">This is where Guesthouse's signed package repositories live, with a copy of each release. One key signs them all.</p>
+<header class="site-tb">
+  <div class="wrap site-tb-inner">
+    <a class="brand" href="/">
+      <svg viewBox="0 0 128 128" aria-hidden="true">
+        <path d="M64 26 106 62V110H22V62Z" fill="none" stroke="#154f9e" stroke-width="12" stroke-linejoin="round"/>
+        <path d="M64 22 106 58V106H22V58Z" fill="#e4effc" stroke="#1c63c4" stroke-width="12" stroke-linejoin="round"/>
+        <path d="M64 58 83 74V89H45V74Z" fill="#f6c42d" stroke="#f6c42d" stroke-width="8" stroke-linejoin="round"/>
+        <rect x="60" y="80" width="8" height="13" rx="2" fill="#e5a50a"/>
+      </svg>
+      <span>pkg.ruxn.com</span>
+    </a>
+    <span class="chip">GPG signed</span>
+    <div class="tb-actions">
+      <a class="btn btn-secondary" href="https://files.ruxn.com">files.ruxn.com</a>
+      <a class="btn btn-primary" href="https://guesthouse.ruxn.com">Guesthouse</a>
+    </div>
+  </div>
+</header>
 
-  <h2>Debian and Ubuntu</h2>
-  <p>Debian 13, and Ubuntu 24.04 or newer.</p>
-  <pre>{{APT}}</pre>
+<main class="wrap">
+  <section class="g-card hero">
+    <div class="eyebrow-row">
+      <span class="pill">{{LATEST}}</span>
+      <span class="pill pill-muted">Signed apt · dnf · pacman · Proxmox</span>
+    </div>
+    <h1>Guesthouse packages</h1>
+    <p class="lede">This is where Guesthouse's signed package repositories live, with a copy of each release. One key signs them all.</p>
+  </section>
 
-  <h2>Fedora</h2>
-  <pre>{{DNF}}</pre>
-  <p style="margin-top:10px">dnf asks once whether to trust the key, and shows its fingerprint.</p>
+  <section class="stat-grid" aria-label="Supported distributions">
+    <a class="stat-tile" href="#apt"><span class="stat-label">apt</span><strong class="stat-val">Debian &amp; Ubuntu</strong><span class="stat-detail">Debian 13, Ubuntu 24.04+</span></a>
+    <a class="stat-tile" href="#dnf"><span class="stat-label">dnf</span><strong class="stat-val">Fedora</strong><span class="stat-detail">Fedora signed repository</span></a>
+    <a class="stat-tile" href="#pacman"><span class="stat-label">pacman</span><strong class="stat-val">Arch</strong><span class="stat-detail">Arch Linux repository</span></a>
+    <a class="stat-tile" href="#proxmox"><span class="stat-label">apt</span><strong class="stat-val">Proxmox VE</strong><span class="stat-detail">GPU-PV pve-qemu-kvm builds</span></a>
+  </section>
 
-  <h2>Arch</h2>
-  <pre>{{PACMAN}}</pre>
+  <section class="g-card" id="apt">
+    <div class="card-head">
+      <h2>Debian and Ubuntu</h2>
+      <span class="chip">apt</span>
+    </div>
+    <p class="card-note">Debian 13, and Ubuntu 24.04 or newer.</p>
+    <pre>{{APT}}</pre>
+  </section>
 
-  <h2>Proxmox VE</h2>
-  <p>A <code>pve-qemu-kvm</code> with the GPU-PV devices, as root on the host. This is the <code>stable</code> suite. Write <code>testing</code> in its place for the newest build.</p>
-  <pre>{{PROXMOX}}</pre>
+  <section class="g-card" id="dnf">
+    <div class="card-head">
+      <h2>Fedora</h2>
+      <span class="chip">dnf</span>
+    </div>
+    <pre>{{DNF}}</pre>
+    <p class="card-note">dnf asks once whether to trust the key, and shows its fingerprint.</p>
+  </section>
 
-  <h2>The signing key</h2>
-  <p>Its fingerprint is</p>
-  <p><code class="key">{{FINGERPRINT}}</code></p>
-  <ul>
-    <li><a href="/ruxn-pkg.asc">ruxn-pkg.asc</a>, the public key, armored.</li>
-    <li><a href="/ruxn-pkg.gpg">ruxn-pkg.gpg</a>, the same key in the form apt reads.</li>
-  </ul>
-  <p style="margin-top:12px">Every package also has a build attestation. <code>gh attestation verify FILE --repo ruxnlabs/guesthouse</code> checks it was built by Guesthouse's own workflow.</p>
+  <section class="g-card" id="pacman">
+    <div class="card-head">
+      <h2>Arch</h2>
+      <span class="chip">pacman</span>
+    </div>
+    <pre>{{PACMAN}}</pre>
+  </section>
 
-  <h2>Releases</h2>
-  <p>Each release's files are copied to <code>/guesthouse/releases/vVERSION/</code>. The newest version is named in <a href="/guesthouse/latest.json">latest.json</a>.</p>
+  <section class="g-card" id="proxmox">
+    <div class="card-head">
+      <h2>Proxmox VE</h2>
+      <span class="chip">pve-qemu-kvm</span>
+    </div>
+    <p class="card-note">A <code>pve-qemu-kvm</code> with the GPU-PV devices, as root on the host. This is the <code>stable</code> suite. Write <code>testing</code> in its place for the newest build.</p>
+    <pre>{{PROXMOX}}</pre>
+  </section>
 
-  <footer>
-    <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/install.md">Install docs</a> &middot;
-    <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/proxmox.md">Proxmox docs</a> &middot;
-    <a href="https://guesthouse.ruxn.com">guesthouse.ruxn.com</a>
-  </footer>
+  <section class="g-card" id="signing-key">
+    <div class="card-head">
+      <h2>The signing key</h2>
+      <span class="chip">Attested</span>
+    </div>
+    <p class="card-note">Its fingerprint is</p>
+    <p class="key-box"><code class="key">{{FINGERPRINT}}</code></p>
+    <div class="s-row">
+      <div class="s-row-text">
+        <span class="s-row-title">ruxn-pkg.asc</span>
+        <span class="s-row-sub">The public key, armored.</span>
+      </div>
+      <a class="btn btn-secondary" href="/ruxn-pkg.asc">Download .asc</a>
+    </div>
+    <div class="s-row">
+      <div class="s-row-text">
+        <span class="s-row-title">ruxn-pkg.gpg</span>
+        <span class="s-row-sub">The same key in the form apt reads.</span>
+      </div>
+      <a class="btn btn-secondary" href="/ruxn-pkg.gpg">Download .gpg</a>
+    </div>
+    <p class="card-note">Every package also has a build attestation. <code>gh attestation verify FILE --repo ruxnlabs/guesthouse</code> checks it was built by Guesthouse's own workflow.</p>
+  </section>
+
+  <section class="g-card" id="releases">
+    <div class="card-head">
+      <h2>Releases</h2>
+      <span class="chip">Mirror</span>
+    </div>
+    <p class="card-note">Each release's files are copied to <code>/guesthouse/releases/vVERSION/</code>. The newest version is named in <a href="/guesthouse/latest.json">latest.json</a>.</p>
+  </section>
 </main>
+
+<footer class="site-foot">
+  <div class="wrap foot-row">
+    <span>© 2026 <a href="https://ruxn.com">RUXN LLC</a> and contributors · pkg.ruxn.com</span>
+    <div class="foot-links">
+      <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/install.md">Install docs</a>
+      <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/proxmox.md">Proxmox docs</a>
+      <a href="https://guesthouse.ruxn.com">guesthouse.ruxn.com</a>
+      <a href="https://ruxn.com">ruxn.com</a>
+    </div>
+  </div>
+</footer>
 </body>
 </html>
