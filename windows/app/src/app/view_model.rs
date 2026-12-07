@@ -130,7 +130,7 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
 
     let activity_lines: Vec<String> = if is_selected {
         let all: Vec<String> = main.log.iter().map(|l| l.text.clone()).collect();
-        all[all.len().saturating_sub(8)..].to_vec()
+        all[all.len().saturating_sub(200)..].to_vec()
     } else {
         Vec::new()
     };

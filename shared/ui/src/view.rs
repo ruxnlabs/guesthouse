@@ -396,53 +396,6 @@ impl Render for GuesthouseView {
             }
         };
 
-        let body = div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .overflow_hidden()
-            .when(self.model.sidebar_open, |d| {
-                d.child(render_sidebar(&self.model, &p, emit_factory))
-            })
-            .child(content);
-
-        let mut root = div()
-            .id("root-shell")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .flex()
-            .flex_col()
-            .relative()
-            .text_color(p.text)
-            .on_key_down(cx.listener(Self::on_key_down))
-            .child(titlebar)
-            .child(body);
-
-        if self.model.more_menu_open {
-            let e_bg = emit_factory();
-            root = root.child(
-                div()
-                    .id("more-scrim")
-                    .absolute()
-                    .top(px(44.0))
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .on_click(move |_, w, cx| e_bg(UiAction::CloseMoreMenu, w, cx))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .justify_end()
-                            .pr(px(116.0))
-                            .pt(px(6.0))
-                            .child(render_more_menu(&self.model, &p, emit_factory)),
-                    ),
-            );
-        }
-
         let modal_node: Option<Div> = if let Some(dlg) = &self.model.dialog {
             Some(render_confirm_dialog(dlg, &p, emit_factory))
         } else if self.model.palette.open {
@@ -475,16 +428,60 @@ impl Render for GuesthouseView {
             None
         };
 
+        let has_modal = modal_node.is_some();
+        let body = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .overflow_hidden()
+            .when(has_modal, |d| d.opacity(0.20))
+            .when(self.model.sidebar_open, |d| {
+                d.child(render_sidebar(&self.model, &p, emit_factory))
+            })
+            .child(content);
+
+        // Keep `titlebar` outside `track_focus` so GPUI does not mark titlebar clicks handled.
+        let mut workspace = div()
+            .id("workspace-area")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .w_full()
+            .relative()
+            .flex()
+            .child(body);
+
+        if self.model.more_menu_open {
+            let e_bg = emit_factory();
+            workspace = workspace.child(
+                div()
+                    .id("more-scrim")
+                    .absolute()
+                    .inset_0()
+                    .on_click(move |_, w, cx| e_bg(UiAction::CloseMoreMenu, w, cx))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_end()
+                            .pr(px(116.0))
+                            .pt(px(6.0))
+                            .child(render_more_menu(&self.model, &p, emit_factory)),
+                    ),
+            );
+        }
+
         if let Some(sheet) = modal_node {
             let e_scrim = emit_factory();
-            root = root.child(
+            workspace = workspace.child(
                 div()
                     .id("modal-scrim")
                     .absolute()
-                    .top(px(44.0))
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
+                    .inset_0()
                     .bg(p.modal_scrim)
                     .flex()
                     .items_center()
@@ -496,7 +493,7 @@ impl Render for GuesthouseView {
 
         if let Some(toast) = &self.model.toast {
             let e_toast = emit_factory();
-            root = root.child(
+            workspace = workspace.child(
                 div()
                     .id("toast-banner")
                     .absolute()
@@ -516,7 +513,13 @@ impl Render for GuesthouseView {
             );
         }
 
-        root
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_color(p.text)
+            .child(titlebar)
+            .child(workspace)
     }
 }
 

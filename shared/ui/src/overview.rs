@@ -6,7 +6,10 @@ use crate::components::{
 };
 use crate::model::{AppModel, MachineVm, UiAction};
 use crate::theme::Palette;
-use gpui::{Div, FontWeight, IntoElement, ParentElement, Styled, div, px};
+use gpui::{
+    Div, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled, div, px,
+};
 
 fn stat_tile(label: &str, value: &str, detail: &str, p: &Palette) -> Div {
     div()
@@ -181,11 +184,14 @@ pub fn render_overview(
         .child(stat_tile("Access", &m.access_summary, &m.access_detail, p));
 
     let mut log_body = div()
+        .id("activity-log-scroll")
         .w_full()
         .min_w_0()
-        .overflow_hidden()
+        .h(px(200.0))
+        .overflow_y_scroll()
+        .overflow_x_hidden()
         .rounded(px(8.0))
-        .bg(gpui::rgba(0x090a10cc))
+        .bg(gpui::rgba(0x050507cc))
         .border_1()
         .border_color(p.border)
         .p(px(12.0))
@@ -201,9 +207,10 @@ pub fn render_overview(
                 .child("No recent machine activity yet."),
         );
     } else {
-        for line in m.activity_lines.iter().take(6) {
+        for line in &m.activity_lines {
             log_body = log_body.child(
                 div()
+                    .flex_shrink_0()
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()

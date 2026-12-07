@@ -116,7 +116,7 @@ pub fn setting_row(
                         .child(subtitle.to_string()),
                 ),
         )
-        .child(right)
+        .child(div().flex_shrink_0().child(right))
 }
 
 /// Styled button supporting Primary, Secondary, Danger, and Ghost tones.
@@ -138,8 +138,9 @@ pub fn action_btn(
 
     let mut btn = div()
         .id(id.into())
+        .flex_shrink_0()
         .h(px(30.0))
-        .px(px(12.0))
+        .px(px(11.0))
         .rounded(px(7.0))
         .bg(bg)
         .border_1()
@@ -147,6 +148,7 @@ pub fn action_btn(
         .flex()
         .items_center()
         .justify_center()
+        .whitespace_nowrap()
         .text_size(px(12.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
@@ -183,8 +185,9 @@ pub fn clickable_btn(
 
     let mut btn = div()
         .id(id.into())
+        .flex_shrink_0()
         .h(px(30.0))
-        .px(px(12.0))
+        .px(px(11.0))
         .rounded(px(7.0))
         .bg(bg)
         .border_1()
@@ -192,6 +195,7 @@ pub fn clickable_btn(
         .flex()
         .items_center()
         .justify_center()
+        .whitespace_nowrap()
         .text_size(px(12.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)

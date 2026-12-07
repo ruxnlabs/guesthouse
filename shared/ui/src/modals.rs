@@ -103,7 +103,8 @@ pub fn render_palette_modal(
         .id("modal-palette")
         .w(px(540.0))
         .rounded(px(14.0))
-        .bg(p.main_bg)
+        .bg(p.modal_bg)
+        .shadow_xl()
         .border_1()
         .border_color(p.border_strong)
         .p(px(14.0))
@@ -148,7 +149,7 @@ pub fn render_settings_modal(
     let e_auto = emit_clone();
     let e_look = emit_clone();
 
-    let mut theme_row = div().flex().flex_wrap().items_center().gap(px(4.0));
+    let mut theme_row = div().flex().items_center().justify_end().gap(px(4.0));
     for fl in [
         ThemeFlavor::System,
         ThemeFlavor::Espresso,
@@ -225,9 +226,10 @@ pub fn render_settings_modal(
 
     let sheet = div()
         .id("modal-settings")
-        .w(px(680.0))
+        .w(px(740.0))
         .rounded(px(14.0))
-        .bg(p.main_bg)
+        .bg(p.modal_bg)
+        .shadow_xl()
         .border_1()
         .border_color(p.border_strong)
         .p(px(20.0))
@@ -286,7 +288,8 @@ pub fn render_report_modal(
         .id("modal-report")
         .w(px(540.0))
         .rounded(px(14.0))
-        .bg(p.main_bg)
+        .bg(p.modal_bg)
+        .shadow_xl()
         .border_1()
         .border_color(p.border_strong)
         .p(px(20.0))
@@ -377,7 +380,8 @@ pub fn render_confirm_dialog(
         .id("modal-confirm")
         .w(px(440.0))
         .rounded(px(14.0))
-        .bg(p.main_bg)
+        .bg(p.modal_bg)
+        .shadow_xl()
         .border_1()
         .border_color(p.border_strong)
         .p(px(20.0))
@@ -449,7 +453,8 @@ pub fn render_more_menu(
         .id("more-popover")
         .w(px(200.0))
         .rounded(px(10.0))
-        .bg(p.main_bg)
+        .bg(p.modal_bg)
+        .shadow_lg()
         .border_1()
         .border_color(p.border_strong)
         .p(px(6.0))

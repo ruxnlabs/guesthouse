@@ -119,6 +119,7 @@ pub struct Palette {
     pub sidebar_bg: Rgba,
     pub main_bg: Rgba,
     pub card_bg: Rgba,
+    pub modal_bg: Rgba,
     pub surface0: Rgba,
     pub surface1: Rgba,
     pub border: Rgba,
@@ -160,21 +161,21 @@ struct FlavorTokens {
 
 const ESPRESSO: FlavorTokens = FlavorTokens {
     is_dark: true,
-    mantle: 0x110e0c,
-    base: 0x171311,
-    card: 0x211b18,
-    surface0: 0x2c2420,
-    surface1: 0x3d332d,
-    text: 0xf3ebe4,
-    subtext: 0xcbbdb3,
-    muted: 0x96877c,
+    mantle: 0x050507,
+    base: 0x09090c,
+    card: 0x111116,
+    surface0: 0x191920,
+    surface1: 0x24242e,
+    text: 0xf2f4f8,
+    subtext: 0xb8bcc8,
+    muted: 0x7c808e,
     blue: 0x89b4fa,
     mauve: 0xcba6f7,
     lavender: 0xb4befe,
     green: 0xa6e3a1,
     amber: 0xf9e2af,
     red: 0xf38ba8,
-    on_accent: 0x110e0c,
+    on_accent: 0x050507,
 };
 
 const MOCHA: FlavorTokens = FlavorTokens {
@@ -262,15 +263,15 @@ impl Palette {
 
         // Dark FrostedGlass keeps enough surface density so bright and muted text stays legible
         // over Windows acrylic compositing.
-        let (sidebar_a, main_a, card_a, surf0_a) = match (backdrop, t.is_dark) {
-            (BackdropMode::FrostedGlass, true) => (0.78, 0.82, 0.76, 0.80),
-            (BackdropMode::FrostedGlass, false) => (0.74, 0.80, 0.76, 0.78),
-            (BackdropMode::Subtle, _) => (0.91, 0.94, 0.92, 0.92),
-            (BackdropMode::Solid, _) => (1.0, 1.0, 1.0, 1.0),
+        let (sidebar_a, main_a, card_a, surf0_a, modal_a) = match (backdrop, t.is_dark) {
+            (BackdropMode::FrostedGlass, true) => (0.78, 0.82, 0.76, 0.80, 0.80),
+            (BackdropMode::FrostedGlass, false) => (0.74, 0.80, 0.76, 0.78, 0.86),
+            (BackdropMode::Subtle, _) => (0.91, 0.94, 0.92, 0.92, 0.94),
+            (BackdropMode::Solid, _) => (1.0, 1.0, 1.0, 1.0, 1.0),
         };
 
         let (subtext_rgb, muted_rgb) = match (backdrop, resolved) {
-            (BackdropMode::FrostedGlass, ThemeFlavor::Espresso) => (0xd8cbc2, 0xa8998e),
+            (BackdropMode::FrostedGlass, ThemeFlavor::Espresso) => (0xc8ccd8, 0x9095a5),
             (BackdropMode::FrostedGlass, ThemeFlavor::Mocha) => (0xbac2de, 0x9399b2),
             (BackdropMode::FrostedGlass, ThemeFlavor::Macchiato) => (0xb8c0e0, 0x939ab7),
             _ => (t.subtext, t.muted),
@@ -287,6 +288,7 @@ impl Palette {
             sidebar_bg: with_alpha(t.mantle, sidebar_a),
             main_bg: with_alpha(t.base, main_a),
             card_bg: with_alpha(t.card, card_a),
+            modal_bg: with_alpha(t.card, modal_a),
             surface0: with_alpha(t.surface0, surf0_a),
             surface1: with_alpha(t.surface1, surf0_a),
             border: with_alpha(border_rgb, border_a),
@@ -303,7 +305,10 @@ impl Palette {
             amber_bg: with_alpha(t.amber, if t.is_dark { 0.16 } else { 0.14 }),
             red: with_alpha(t.red, 1.0),
             red_bg: with_alpha(t.red, if t.is_dark { 0.18 } else { 0.14 }),
-            modal_scrim: with_alpha(if t.is_dark { 0x0b0b12 } else { 0x1e2030 }, 0.52),
+            modal_scrim: with_alpha(
+                if t.is_dark { 0x050507 } else { 0x1e2030 },
+                if backdrop == BackdropMode::Solid { 0.56 } else if t.is_dark { 0.38 } else { 0.26 },
+            ),
             hover_bg: with_alpha(hover_rgb, hover_a),
         }
     }
