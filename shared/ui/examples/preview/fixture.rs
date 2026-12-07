@@ -8,12 +8,14 @@
 //! - `settings`: the app's settings. `report`: the problem report.
 //! - `palette`: the command palette. `delete`: the question before a machine is deleted.
 //! - `more`: the machine's menu. `toast`: a message at the bottom. `news`: a newer release's banner.
+//! - `linux-host`: the running machine as the Linux app would show it: its words, its tabs, no
+//!   console, and what the areas have so far (the Display tab's Screen Size); opens on Display.
 
 use guesthouse_ui::{
-    AppModel, BackdropMode, ConsoleVm, CredentialsVm, DialogKind, DialogVm, HardwareDraftVm, MachineStatus,
-    MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption, PaletteEntryVm, PaletteVm, PortForwardVm,
-    RemoteDeviceVm, ReportVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm, SnapshotVm, StorageVm,
-    TabId, ThemeFlavor, ToastVm,
+    AppModel, BackdropMode, ConsoleVm, CredentialsVm, DialogKind, DialogVm, HardwareDraftVm, HostText,
+    MachineStatus, MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption, PaletteEntryVm, PaletteVm,
+    PortForwardVm, RemoteDeviceVm, ReportVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm, SnapshotVm,
+    StorageVm, TabId, ThemeFlavor, ToastVm, areas::display::ScreenSizeVm,
 };
 
 const STATE: &str = "GUESTHOUSE_APP_PREVIEW";
@@ -45,10 +47,16 @@ pub fn model_from_env() -> AppModel {
         _ => BackdropMode::FrostedGlass,
     };
     model.active_tab = match std::env::var(SECTION).as_deref() {
+        Ok("Overview") => TabId::Overview,
         Ok("Sharing") | Ok("Remote View") => TabId::Sharing,
         Ok("Hardware") => TabId::Hardware,
         Ok("Network") => TabId::Network,
         Ok("Storage") => TabId::Storage,
+        Ok("Display") => TabId::Display,
+        Ok("Devices") => TabId::Devices,
+        Ok("Apps") => TabId::Apps,
+        Ok("Advanced") => TabId::Advanced,
+        _ if state == "linux-host" => TabId::Display,
         _ => TabId::Overview,
     };
     stage(&mut model, &state);
@@ -108,6 +116,7 @@ fn stage(model: &mut AppModel, state: &str) {
                 Some(ToastVm { message: "Snapshot \"before-update\" taken.".to_owned(), is_error: false })
         }
         "news" => model.news = Some("Guesthouse 0.17.1 is out.".to_owned()),
+        "linux-host" => linux_host(model),
         _ => {}
     }
 }
@@ -337,5 +346,27 @@ fn new_machine(linux: bool) -> NewMachineVm {
         network: true,
         plan_lines: vec!["Downloads the installer (6.1 GB).".to_owned(), "Sets up the driver.".to_owned()],
         ..NewMachineVm::default()
+    }
+}
+
+/// The Linux app's words and tabs, no console, and the areas' rows filled in.
+fn linux_host(model: &mut AppModel) {
+    model.host = HostText::linux();
+    model.tabs = Some(vec![
+        TabId::Overview,
+        TabId::Display,
+        TabId::Storage,
+        TabId::Network,
+        TabId::Devices,
+        TabId::Apps,
+        TabId::Advanced,
+    ]);
+    for m in &mut model.machines {
+        m.console = None;
+        m.areas.display.screen = Some(ScreenSizeVm {
+            sizes: ["1920x1080", "2560x1440", "3840x2160"].map(String::from).to_vec(),
+            chosen: 1,
+            can_edit: !m.status.is_active(),
+        });
     }
 }

@@ -20,7 +20,10 @@ use crate::components::text_field_box;
 use crate::model::{AppModel, MachineVm, TabId, UiAction};
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::Palette;
-use gpui::{AnyElement, App, ClickEvent, Div, SharedString, Stateful, Window};
+use gpui::{
+    AnyElement, App, ClickEvent, CursorStyle, Div, InteractiveElement, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
 use std::sync::Arc;
 
 /// What the machine-level areas show for one machine, in `MachineVm::areas`.
@@ -58,6 +61,41 @@ impl PageCx<'_> {
     pub fn on(&self, action: UiAction) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         let emit = (self.emit)();
         move |_, window, cx| emit(action.clone(), window, cx)
+    }
+
+    /// A row of chips, one per label, the `chosen` one marked; a click on another sends
+    /// `action(its index)` when `can_edit`. The Network tab's mode chips, as a helper.
+    pub fn choices(
+        &self,
+        id: &str,
+        labels: &[String],
+        chosen: usize,
+        can_edit: bool,
+        action: impl Fn(usize) -> UiAction,
+    ) -> Div {
+        let p = self.p;
+        let mut row = div().flex().flex_wrap().items_center().gap(px(6.0));
+        for (n, label) in labels.iter().enumerate() {
+            let active = n == chosen;
+            let mut chip = div()
+                .id(SharedString::from(format!("{id}-{n}")))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(7.0))
+                .border_1()
+                .text_size(px(12.0))
+                .child(label.clone());
+            chip = if active {
+                chip.bg(p.accent_bg).border_color(p.accent).text_color(p.text)
+            } else {
+                chip.bg(p.surface0).border_color(p.border).text_color(p.subtext)
+            };
+            if can_edit && !active {
+                chip = chip.cursor(CursorStyle::PointingHand).on_click(self.on(action(n)));
+            }
+            row = row.child(chip);
+        }
+        row
     }
 
     /// A one-line text field showing `value`, typed into through the window's input handler.

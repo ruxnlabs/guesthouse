@@ -75,3 +75,34 @@ pub(crate) fn submit(field: TextFieldId) -> Option<UiAction> {
         area => areas::submit(area),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::MachineVm;
+
+    #[test]
+    fn a_field_reads_what_was_written_on_the_shown_machine() {
+        let mut model = AppModel {
+            machines: vec![
+                MachineVm { name: "a".into(), ..MachineVm::default() },
+                MachineVm { name: "b".into(), ..MachineVm::default() },
+            ],
+            selected_machine: Some("b".into()),
+            ..AppModel::default()
+        };
+        write(&mut model, TextFieldId::SnapshotName, "before".into());
+        assert_eq!(read(&model, TextFieldId::SnapshotName), "before");
+        assert_eq!(model.machines[1].storage.snapshot_name_input, "before");
+        assert!(model.machines[0].storage.snapshot_name_input.is_empty());
+        write(&mut model, TextFieldId::ReportNote, "it froze".into());
+        assert_eq!(read(&model, TextFieldId::ReportNote), "it froze");
+    }
+
+    #[test]
+    fn enter_takes_a_snapshot_or_creates_and_nothing_else() {
+        assert_eq!(submit(TextFieldId::SnapshotName), Some(UiAction::TakeSnapshot));
+        assert_eq!(submit(TextFieldId::NewMachineName), Some(UiAction::SubmitNewMachine));
+        assert_eq!(submit(TextFieldId::ReportNote), None);
+    }
+}

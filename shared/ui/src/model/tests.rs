@@ -79,3 +79,17 @@ fn a_host_lists_its_tabs_and_an_unlisted_one_falls_back_to_the_first() {
     model.tabs = Some(Vec::new());
     assert_eq!(model.shown_tab(), TabId::Overview);
 }
+
+#[test]
+fn the_areas_show_nothing_until_a_host_fills_them() {
+    use crate::areas::display::{DisplayAction, ScreenSizeVm};
+    let m = MachineVm::default();
+    assert_eq!(m.areas.display.screen, None);
+    let mut filled = m.clone();
+    filled.areas.display.screen =
+        Some(ScreenSizeVm { sizes: vec!["1920x1080".into()], chosen: 0, can_edit: true });
+    assert_ne!(filled.areas, m.areas);
+    // An area's action reaches the host inside UiAction, as itself.
+    let action = UiAction::Display(DisplayAction::ChooseScreenSize(2));
+    assert!(matches!(action, UiAction::Display(DisplayAction::ChooseScreenSize(2))));
+}
