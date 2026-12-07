@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! What the app asks of Windows itself, beyond the window: the file dialog, the clipboard, Remote
 //! Desktop, the icon's file, cancelling a read on the pipe, what opens at sign-in, the file drop,
 //! for a newer Guesthouse, and restarting Windows when the person says. Every `unsafe` call of the app is

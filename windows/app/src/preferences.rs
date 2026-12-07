@@ -1,43 +1,32 @@
-//! The app's own settings, the ones its Settings page holds, kept in `app-settings.json` in this
-//! user's local app-data folder (`%LOCALAPPDATA%\Guesthouse`), beside the viewer's identities. The
-//! machines' settings are the service's, and none of these are. Whether the app opens when the
-//! person signs in isn't here: Windows keeps that, in the user's Run key (see system.rs).
+//! The app's own settings, kept in `app-settings.json` in this user's local app-data folder
+//! (`%LOCALAPPDATA%\Guesthouse`), beside the viewer's identities. The machines' settings are the
+//! service's, and none of these are. Whether the app opens when the person signs in isn't here:
+//! Windows keeps that, in the user's Run key (see system.rs).
 //!
 //! It's read once as the app starts and written whole, in one step, each time one changes, through
 //! `guesthouse_basics::json_file::write_json`. A file that can't be read, or a field that's missing
 //! or of a kind this app doesn't know, is the default, so an older or newer app's file never stops
 //! the app from opening.
 
-// Off Windows only the tests use these.
-#![cfg_attr(not(windows), allow(dead_code))]
+#![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 
+use guesthouse_ui::{AccentColor, BackdropMode, ThemeFlavor};
 use serde::{Deserialize, Serialize};
 
 /// The file's name, in the app's folder.
 const FILE: &str = "app-settings.json";
 
-/// Light or dark, or as Windows is.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Theme {
-    #[default]
-    System,
-    Light,
-    Dark,
-}
-
-impl Theme {
-    pub const ALL: [Theme; 3] = [Theme::System, Theme::Light, Theme::Dark];
-
-    /// Its words in the list.
-    pub fn label(self) -> &'static str {
-        match self {
-            Theme::System => "Windows' setting",
-            Theme::Light => "Light",
-            Theme::Dark => "Dark",
-        }
+/// Parses a persisted theme string, accepting both current flavors and legacy light/dark values.
+fn parse_theme(value: &serde_json::Value) -> Option<ThemeFlavor> {
+    if let Ok(flavor) = ThemeFlavor::deserialize(value) {
+        return Some(flavor);
+    }
+    match value.as_str()? {
+        "light" => Some(ThemeFlavor::Latte),
+        "dark" => Some(ThemeFlavor::Mocha),
+        _ => None,
     }
 }
 
@@ -72,12 +61,20 @@ pub struct Preferences {
     pub look_by_itself: bool,
     /// What's done when a look finds one.
     pub when_out: WhenOut,
-    pub theme: Theme,
+    pub theme: ThemeFlavor,
+    pub accent: AccentColor,
+    pub backdrop: BackdropMode,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
-        Preferences { look_by_itself: true, when_out: WhenOut::Download, theme: Theme::System }
+        Preferences {
+            look_by_itself: true,
+            when_out: WhenOut::Download,
+            theme: ThemeFlavor::System,
+            accent: AccentColor::Blue,
+            backdrop: BackdropMode::FrostedGlass,
+        }
     }
 }
 
@@ -96,8 +93,14 @@ impl Preferences {
         if let Some(Ok(when_out)) = fields.get("when_out").map(WhenOut::deserialize) {
             preferences.when_out = when_out;
         }
-        if let Some(Ok(theme)) = fields.get("theme").map(Theme::deserialize) {
+        if let Some(theme) = fields.get("theme").and_then(parse_theme) {
             preferences.theme = theme;
+        }
+        if let Some(Ok(accent)) = fields.get("accent").map(AccentColor::deserialize) {
+            preferences.accent = accent;
+        }
+        if let Some(Ok(backdrop)) = fields.get("backdrop").map(BackdropMode::deserialize) {
+            preferences.backdrop = backdrop;
         }
         preferences
     }
@@ -131,26 +134,35 @@ mod tests {
         let default = Preferences::default();
         assert!(default.look_by_itself, "looking is on until it's turned off");
         assert_eq!(default.when_out, WhenOut::Download, "and a newer one is downloaded, never installed");
-        assert_eq!(default.theme, Theme::System);
+        assert_eq!(default.theme, ThemeFlavor::System);
+        assert_eq!(default.accent, AccentColor::Blue);
+        assert_eq!(default.backdrop, BackdropMode::FrostedGlass);
     }
 
     #[test]
-    fn what_a_file_says_is_kept_and_what_it_doesnt_know_is_the_default() {
+    fn legacy_and_unknown_fields_are_handled_gracefully() {
         let read = Preferences::parse(r#"{"look_by_itself": false, "when_out": "tell", "theme": "dark"}"#);
-        assert_eq!(read, Preferences { look_by_itself: false, when_out: WhenOut::Tell, theme: Theme::Dark });
-        // A newer app's choice, or a field of the wrong kind, leaves the rest as written. The design's
-        // third choice, installing by itself, is one this app never takes.
+        assert_eq!(
+            read,
+            Preferences {
+                look_by_itself: false,
+                when_out: WhenOut::Tell,
+                theme: ThemeFlavor::Mocha,
+                accent: AccentColor::Blue,
+                backdrop: BackdropMode::FrostedGlass,
+            }
+        );
         let read = Preferences::parse(
             r#"{"look_by_itself": false, "when_out": "install", "theme": "sepia", "later": 3}"#,
         );
         assert_eq!(
             read,
-            Preferences { look_by_itself: false, when_out: WhenOut::Download, theme: Theme::System }
+            Preferences { look_by_itself: false, ..Preferences::default() }
         );
         let read = Preferences::parse(r#"{"look_by_itself": "no", "theme": "light"}"#);
         assert_eq!(
             read,
-            Preferences { look_by_itself: true, when_out: WhenOut::Download, theme: Theme::Light }
+            Preferences { theme: ThemeFlavor::Latte, ..Preferences::default() }
         );
     }
 
@@ -159,20 +171,25 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("gh-app-settings-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         assert_eq!(Preferences::read(&folder), Preferences::default(), "none yet");
-        let chosen = Preferences { look_by_itself: false, when_out: WhenOut::Tell, theme: Theme::Light };
+        let chosen = Preferences {
+            look_by_itself: false,
+            when_out: WhenOut::Tell,
+            theme: ThemeFlavor::Macchiato,
+            accent: AccentColor::Mauve,
+            backdrop: BackdropMode::Subtle,
+        };
         chosen.write(&folder).unwrap();
         assert_eq!(Preferences::read(&folder), chosen);
         let text = std::fs::read_to_string(folder.join(FILE)).unwrap();
-        assert!(text.contains(r#""theme": "light""#), "{text}");
-        assert!(text.contains(r#""when_out": "tell""#), "{text}");
+        assert!(text.contains(r#""theme": "macchiato""#), "{text}");
+        assert!(text.contains(r#""accent": "mauve""#), "{text}");
+        assert!(text.contains(r#""backdrop": "subtle""#), "{text}");
         assert!(!folder.join(format!("{FILE}.new")).exists(), "the step's own file is renamed over it");
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
-    fn each_theme_has_its_words() {
-        let labels: Vec<&str> = Theme::ALL.iter().map(|theme| theme.label()).collect();
-        assert_eq!(labels, ["Windows' setting", "Light", "Dark"]);
+    fn each_when_out_has_its_words() {
         let labels: Vec<&str> = WhenOut::ALL.iter().map(|when| when.label()).collect();
         assert_eq!(labels, ["Download it, then ask before installing", "Tell me"]);
     }

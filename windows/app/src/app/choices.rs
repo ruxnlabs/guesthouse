@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! What a new machine is made from, the form's first choice, and what each choice starts the rest
 //! of the form with: a name no other machine has, and the memory, processors and disk it suits.
 

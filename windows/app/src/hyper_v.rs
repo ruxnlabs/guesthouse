@@ -3,8 +3,7 @@
 //! turning it on and before restarting Windows. It has nothing of Windows in it, so its tests run
 //! on any system. The service decides and does it all; the app only words it.
 
-// Off Windows only the tests use these.
-#![cfg_attr(not(windows), allow(dead_code))]
+#![allow(dead_code)]
 
 use guesthouse_control::{HyperV, Machine, State, System};
 

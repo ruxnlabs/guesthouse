@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! A bug report, made and sent by the app. The service only hands over the files only it can read.
 //! The app, which runs as the user, scrubs them, adds its own, writes them into a folder of the
 //! user's own, packs the folder, and sends the archive, all on threads of their own, as each can

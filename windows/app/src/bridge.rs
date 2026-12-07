@@ -20,7 +20,6 @@ use guesthouse_control::updates::Latest;
 use guesthouse_control::{
     Answer, Bridging, CardInfo, Event, Machine, MachineSettings, NewMachine, Request, ShareInfo,
 };
-use windows_reactor::ComponentCompletion;
 
 use crate::app::Message;
 use crate::pace::{Batch, Changes};
@@ -91,14 +90,14 @@ impl Job {
     }
 }
 
-/// Where messages go to the window, from any thread.
+/// Where messages go to the app controller, from any thread.
 #[derive(Clone)]
-pub struct Window(pub ComponentCompletion<Message>);
+pub struct Window(pub Sender<Message>);
 
 impl Window {
-    /// Returns `false` once the window has gone, so the thread sending it can end.
+    /// Returns `false` once the controller has stopped, so the thread sending it can end.
     pub fn tell(&self, message: Message) -> bool {
-        self.0.clone().complete(message)
+        self.0.send(message).is_ok()
     }
 }
 

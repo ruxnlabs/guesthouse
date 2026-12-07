@@ -44,7 +44,7 @@ impl Main {
     /// Runs the palette's entry `key`, if it's still one it offers now, as what can be done may
     /// have changed since it was listed: it closes, and each of the entry's steps is the message
     /// its button sends.
-    pub(super) fn run_palette(&mut self, key: &str, context: &ComponentContext<Self>) {
+    pub(super) fn run_palette(&mut self, key: &str) {
         let entry = self.palette_found().0.into_iter().find(|entry| entry.key == key);
         self.palette = None;
         let Some(entry) = entry else {
@@ -67,13 +67,12 @@ impl Main {
                 Step::Report => Message::OpenReport,
                 Step::Look => Message::Look,
             };
-            self.update(message, context);
+            self.update(message);
         }
     }
 
-    /// Moves the palette's highlight, and says where it is to a screen reader, as the keyboard's
-    /// focus stays in the box.
-    pub(super) fn palette_key(&mut self, key: palette::Key, context: &ComponentContext<Self>) {
+    /// Moves the palette's highlight.
+    pub(super) fn palette_key(&mut self, key: palette::Key) {
         let (found, _) = self.palette_found();
         let Some(at) = self.palette.as_ref().map(|palette| palette.at.min(found.len().saturating_sub(1)))
         else {
@@ -81,17 +80,13 @@ impl Main {
         };
         if key == palette::Key::Run {
             if let Some(entry) = found.get(at) {
-                self.run_palette(&entry.key.clone(), context);
+                self.run_palette(&entry.key.clone());
             }
             return;
         }
         let at = palette::moved(at, key, found.len());
         if let Some(palette) = &mut self.palette {
             palette.at = at;
-        }
-        if let Some(entry) = found.get(at) {
-            let said = format!("{}, {} of {}", entry.spoken(), at + 1, found.len());
-            let _ = self.palette_box.request_notification(AutomationNotification::new(said));
         }
     }
 }

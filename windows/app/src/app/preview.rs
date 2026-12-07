@@ -41,7 +41,7 @@ use guesthouse_control::client::Unreached;
 use guesthouse_control::{
     AdapterInfo, Bridging, Card, CardInfo, Forward, HyperV, Machine, NetworkMode, SnapshotInfo, State, System,
 };
-use windows_reactor::WindowTheme;
+use guesthouse_ui::ThemeFlavor;
 
 use super::{Account, Form, Kind, Line, Main, Making, Page, Ready, ReportStage, Section};
 use crate::bridge::Status;
@@ -73,9 +73,10 @@ pub fn stage(main: &mut Main) {
     main.updater = Arc::new(Fake::finding(Fetched::Unreached));
     main.updates = Updates::new(true, guesthouse_control::WINDOWS_VERSION).with_stand_in_key();
     main.theme = match std::env::var(THEME).as_deref() {
-        Ok("light") => WindowTheme::Light,
-        Ok("dark") => WindowTheme::Dark,
-        _ => WindowTheme::System,
+        Ok("light") => ThemeFlavor::Latte,
+        Ok("dark") => ThemeFlavor::Mocha,
+        Ok("macchiato") => ThemeFlavor::Macchiato,
+        _ => ThemeFlavor::System,
     };
     main.seen = Ok(status());
     match state.as_str() {

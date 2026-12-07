@@ -4,8 +4,7 @@
 //! drawn, as drawing happens later, from the list, as lines scroll into view. Nothing of Windows is
 //! in it, so its tests run on any system.
 
-// Off Windows only the tests use these.
-#![cfg_attr(not(windows), allow(dead_code))]
+#![allow(dead_code)]
 
 use std::collections::VecDeque;
 use std::rc::Rc;

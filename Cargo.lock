@@ -2891,11 +2891,10 @@ dependencies = [
  "guesthouse-mcp-core",
  "guesthouse-relay",
  "guesthouse-remote-view-core",
+ "guesthouse-ui",
  "serde",
  "serde_json",
  "sha2 0.11.1",
- "windows-reactor",
- "windows-reactor-setup",
  "windows-sys 0.61.2",
  "winresource",
 ]

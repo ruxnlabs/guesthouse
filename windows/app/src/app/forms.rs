@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! The New machine form and a machine's settings draft, as the person fills them in: what they
 //! hold, what they start with, and the requests they make once every field can be sent. Their
 //! pages are drawn by `crate::window::forms` and `crate::window::machine`.

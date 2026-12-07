@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! What the New machine form says will happen, in plain words, before Make it; and how far a
 //! download has got, read from the service's notes while it makes the machine.
 

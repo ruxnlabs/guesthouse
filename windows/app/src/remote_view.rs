@@ -11,8 +11,7 @@
 //! that connects takes the screen from this PC, and Open screen takes it back. There's no
 //! Disconnect, as the host can't drop a device without risking its own window.
 
-// Off Windows only the tests use these.
-#![cfg_attr(not(windows), allow(dead_code))]
+#![allow(dead_code)]
 
 use std::net::IpAddr;
 

@@ -22,8 +22,7 @@
 //!   by Cancel, or a second look) changes nothing.
 //! - Nothing is looked for while a download, a check or an install goes on, or while one is ready.
 
-// Off Windows only the tests use these.
-#![cfg_attr(not(windows), allow(dead_code))]
+#![allow(dead_code)]
 
 pub mod files;
 

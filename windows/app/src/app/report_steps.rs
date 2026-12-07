@@ -32,7 +32,7 @@ impl Main {
     }
 
     pub(super) fn save_report(&mut self) {
-        let (hwnd, live, window) = (self.hwnd, self.live, self.window.clone());
+        let (hwnd, live, window) = (self.hwnd(), self.live, self.window.clone());
         let Some(ready) = self.ready() else { return };
         if !live {
             return;

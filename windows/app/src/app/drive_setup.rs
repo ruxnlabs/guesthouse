@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Whether the system on a drive machine's partitions can be set up to draw with the host's card,
 //! as the service checks it (`DriveCheck`), and the person's way through setting it up or taking it
 //! out: the changes listed first (`DriveSetupPlan`), then `DriveSetup` once they say yes.
@@ -6,7 +8,6 @@ use std::collections::HashMap;
 use std::thread;
 
 use guesthouse_control::{Answer, DriveCheck, DriveSetupPlan, DriveSource, HostDrive, Request, client};
-use windows_reactor::ContentDialogResult;
 
 use super::{Main, Message};
 use crate::bridge::Window;
@@ -40,7 +41,7 @@ pub enum DriveMessage {
     /// Asks about setting up machine `name`'s system, or taking the setup out.
     Ask(String, bool),
     Planned(Result<DriveSetupPlan, String>),
-    Answered(ContentDialogResult),
+    Answered(bool),
     Readied(String, bool, Result<(), String>),
     /// Look at a machine's partitions again.
     CheckAgain(DriveSource),
@@ -130,10 +131,10 @@ impl Main {
                     ask.plan = Some(plan);
                 }
             }
-            DriveMessage::Answered(result) => {
+            DriveMessage::Answered(confirmed) => {
                 let Some(ask) = self.drive_ask.take() else { return };
                 let ready = matches!(ask.plan, Some(Ok(_)));
-                if result != ContentDialogResult::Primary || !ready {
+                if !confirmed || !ready {
                     return;
                 }
                 let (name, remove) = (ask.name.clone(), ask.remove);

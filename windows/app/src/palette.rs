@@ -12,8 +12,7 @@
 //! runs, each in the palette's own order: those whose name begins with the whole query, then those
 //! whose machine's name begins with its first word, then the rest.
 
-// Off Windows only the tests use these.
-#![cfg_attr(not(windows), allow(dead_code))]
+#![allow(dead_code)]
 
 use guesthouse_control::{Machine, State, System};
 

@@ -2,8 +2,7 @@
 //! the sections of a machine's page, the layouts the window's width chooses between, and the keys
 //! that go back.
 
-// Off Windows only the tests use these.
-#![cfg_attr(not(windows), allow(dead_code))]
+#![allow(dead_code)]
 
 use guesthouse_control::System;
 
