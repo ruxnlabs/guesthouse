@@ -78,7 +78,7 @@ code {
   border-radius: 5px;
 }
 
-.wrap { width: 100%; max-width: 1120px; margin: 0 auto; padding: 0 20px; }
+.wrap { width: 100%; max-width: 1120px; margin: 0 auto; padding-inline: 20px; }
 
 /* Sticky 48px Frosted GPUI Titlebar */
 .site-tb {
