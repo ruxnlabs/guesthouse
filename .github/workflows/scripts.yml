@@ -35,6 +35,8 @@ jobs:
         run: bash tests/packages/page.sh
       - name: The repository signing, on stand-in tools
         run: bash tests/packages/publish-repo.sh
+      - name: The Proxmox nightly's plan, on made-up repositories
+        run: bash tests/packages/proxmox-plan.sh
       - name: The Windows graphics driver's sources
         run: sh tests/windows-pvg/check-driver-sources.sh
       - name: The Android image's signing keys step

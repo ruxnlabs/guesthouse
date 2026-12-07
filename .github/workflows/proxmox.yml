@@ -4,9 +4,10 @@
 # PR only runs it when the patch or the script changes, and a PR or a push publishes nothing.
 #
 # The nightly run and a manual one put a new package in the testing suite of pkg.ruxn.com/proxmox, signed,
-# with a build attestation. A version that's published already isn't built again: the nightly skips it,
-# and a manual run refuses it, so give that one another suffix. proxmox-stable.yml moves a package from
-# testing to stable.
+# with a build attestation. The nightly builds when Proxmox has a new release, or when the patches aren't
+# the ones the newest package of Proxmox's version carries, as the next +gpupvN. packaging/packages/
+# proxmox-plan.sh decides. A version that's published already isn't built again: the nightly skips it,
+# and a manual run refuses it. proxmox-stable.yml moves a package from testing to stable.
 name: Proxmox package
 
 on:
@@ -17,9 +18,9 @@ on:
         required: false
         type: string
       suffix:
-        description: What goes after Proxmox's version. A new one, such as +gpupv2, for a patch that changed while Proxmox's version didn't.
+        description: What goes after Proxmox's version. Empty counts up from what's published for a version, as the nightly does, and is +gpupv1 for a commit or a branch.
         required: false
-        default: "+gpupv1"
+        default: ""
         type: string
   schedule:
     - cron: "43 3 * * *"
@@ -43,6 +44,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       ref: ${{ steps.plan.outputs.ref }}
+      suffix: ${{ steps.plan.outputs.suffix }}
       version: ${{ steps.plan.outputs.version }}
       build: ${{ steps.plan.outputs.build }}
       publish: ${{ steps.plan.outputs.publish }}
@@ -55,7 +57,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           REF: ${{ inputs.ref }}
           SUFFIX: ${{ inputs.suffix }}
-        run: sh packaging/packages/proxmox-plan.sh "$EVENT" "$REF" "${SUFFIX:-+gpupv1}"
+        run: sh packaging/packages/proxmox-plan.sh "$EVENT" "$REF" "$SUFFIX"
 
   package:
     name: pve-qemu-kvm with GPU-PV
@@ -71,10 +73,10 @@ jobs:
       - name: Build the package
         env:
           REF: ${{ needs.plan.outputs.ref }}
-          SUFFIX: ${{ inputs.suffix }}
+          SUFFIX: ${{ needs.plan.outputs.suffix }}
           DEBFULLNAME: ruxn labs
           DEBEMAIL: packages@ruxn.com
-        run: sh packaging/proxmox/build-pve-qemu-kvm.sh --suffix "${SUFFIX:-+gpupv1}" "$REF"
+        run: sh packaging/proxmox/build-pve-qemu-kvm.sh --suffix "$SUFFIX" "$REF"
       # The script prints a failed build's last 30 lines, which name a patch that doesn't apply. What a
       # compiler says can be further up.
       - name: Show more of the log

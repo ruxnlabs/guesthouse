@@ -6,6 +6,7 @@
 #
 # Usage: packaging/proxmox/build-pve-qemu-kvm.sh [--out FOLDER] [--suffix SUFFIX] REF
 #        packaging/proxmox/build-pve-qemu-kvm.sh [--out FOLDER] --patches-only
+#        packaging/proxmox/build-pve-qemu-kvm.sh [--out FOLDER] --fingerprint
 #
 # REF is what to build of Proxmox's pve-qemu.git: a version such as 11.1.3-4, which is the commit called
 # "bump version to 11.1.3-4", or a commit or a branch, or the word newest, which is the version of
@@ -17,6 +18,11 @@
 # VE 9 is Debian 13, with the build's dependencies from Proxmox's pve-no-subscription repository. The
 # packages and SHA256SUMS end up in FOLDER, build/proxmox if it isn't given. It publishes nothing.
 # --patches-only writes the patches to FOLDER/patches and stops, with no container.
+#
+# The package carries a fingerprint of its patches in its own field Guesthouse-Patches, which the
+# repository's index shows. --fingerprint prints it for this checkout and stops, with no container.
+# The nightly build compares the two, so a new build comes when the patches change as well as when
+# Proxmox has a new release.
 set -eu
 
 PVE_QEMU_URL=${PVE_QEMU_URL:-https://git.proxmox.com/git/pve-qemu.git}
@@ -104,6 +110,16 @@ host_loopback_patch() {
     say "${name##*/}  net/slirp: host-loopback=off for a user network"
 }
 
+# What the patches change, as 16 hex digits: each patch's name and its diffs, without the lines before
+# them and without git's index lines. A patch file written again from the same code, with other commit
+# ids or dates, gives the same fingerprint, and a change to the code a new one.
+fingerprint() {
+    for patch in "$1"/*.patch; do
+        say "${patch##*/}"
+        awk '/^diff --git / { diff = 1 } diff && !/^index [0-9a-f]+\.\.[0-9a-f]+/' "$patch"
+    done | sha256sum | cut -c 1-16
+}
+
 find_engine() {
     ENGINE=$(command -v podman || command -v docker) || die "this needs podman or docker."
     # Podman without root maps the container's root to the caller already, and Docker's is root here.
@@ -145,11 +161,14 @@ check_devices() {
     "$qemu" -device vmbus-bridge,help | grep mmio-base >/dev/null ||
         die "the package's vmbus-bridge has no mmio-base."
     say "its QEMU has $DEVICES"
+    [ "$(dpkg-deb -f "$1" Guesthouse-Patches)" = "$2" ] ||
+        die "the package doesn't carry its patches' fingerprint $2."
 }
 
 inside() {
     ref=$1
     suffix=$2
+    patches=$3
     trap hand_back EXIT
     export DEBIAN_FRONTEND=noninteractive
     export DEBFULLNAME="${DEBFULLNAME:-Local build}" DEBEMAIL="${DEBEMAIL:-local@build.invalid}"
@@ -197,7 +216,10 @@ inside() {
         cp "$patch" debian/patches/gpupv/
         say "gpupv/${patch##*/}" >>debian/patches/series
     done
-    dch -v "$version" "Add the GPU-PV devices for Windows guests, the hw/hyperv commits of Guesthouse's qemu-gpupv.patch."
+    # dpkg puts an XB- field in the binary package's own fields, without the prefix.
+    sed -i "/^Package: pve-qemu-kvm\$/a XB-Guesthouse-Patches: $patches" debian/control
+    grep -qx "XB-Guesthouse-Patches: $patches" debian/control || die "debian/control has no stanza for pve-qemu-kvm."
+    dch -v "$version" "Add the GPU-PV devices for Windows guests, the hw/hyperv commits of Guesthouse's qemu-gpupv.patch, with the fingerprint $patches."
     head -n 1 debian/changelog
 
     say "building $version, which takes a while"
@@ -207,18 +229,20 @@ inside() {
     }
     cp "pve-qemu-kvm_${version}_amd64.deb" "pve-qemu-kvm-dbgsym_${version}_amd64.deb" /build/
     cd /build
-    check_devices "pve-qemu-kvm_${version}_amd64.deb"
+    check_devices "pve-qemu-kvm_${version}_amd64.deb" "$patches"
     sha256sum pve-qemu-kvm*.deb >SHA256SUMS
     cat SHA256SUMS
 }
 
 main() {
     patches_only=
+    fingerprint_only=
     while [ $# -gt 0 ]; do
         case $1 in
             --out) OUT=$2 && shift 2 ;;
             --suffix) SUFFIX=$2 && shift 2 ;;
             --patches-only) patches_only=1 && shift ;;
+            --fingerprint) fingerprint_only=1 && shift ;;
             --inside)
                 # Not in a list with && or ||, where the shell would ignore set -e inside it.
                 shift
@@ -235,8 +259,18 @@ main() {
     esac
     mkdir -p "$OUT"
     OUT=$(CDPATH='' cd -- "$OUT" && pwd)
+    if [ -n "$fingerprint_only" ]; then
+        # Only the fingerprint goes to the output, for the nightly's plan to read. Each call on its own,
+        # as set -e doesn't stop at a failure on the left of &&.
+        extract_patches "$OUT/patches" >&2
+        host_loopback_patch "$OUT/patches" >&2
+        fingerprint "$OUT/patches"
+        return 0
+    fi
     extract_patches "$OUT/patches"
     host_loopback_patch "$OUT/patches"
+    patches=$(fingerprint "$OUT/patches")
+    say "the patches' fingerprint is $patches"
     [ -z "$patches_only" ] || return 0
     [ $# -eq 1 ] || die "name what to build of pve-qemu.git, such as 11.1.3-4, or newest."
     find_engine
@@ -244,7 +278,7 @@ main() {
     image=${IMAGE:-$(sh "$REPO/packaging/images/image-of.sh" debian)}
     "$ENGINE" run --rm --security-opt label=disable -e "OWNER=$OWNER" -e DEBFULLNAME -e DEBEMAIL -e DEB_BUILD_OPTIONS \
         -v "$OUT:/build" -v "$REPO/packaging/proxmox:/script:ro" "$image" \
-        sh /script/build-pve-qemu-kvm.sh --inside "$1" "$SUFFIX"
+        sh /script/build-pve-qemu-kvm.sh --inside "$1" "$SUFFIX" "$patches"
     say "the packages are in $OUT"
 }
 
