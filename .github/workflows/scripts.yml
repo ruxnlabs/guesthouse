@@ -31,6 +31,8 @@ jobs:
         run: bash tests/proxmox/run.sh
       - name: Proxmox's setup, on made-up printed scripts
         run: bash tests/proxmox/setup-vm.sh
+      - name: Proxmox's hookscript, against a stand-in QEMU
+        run: bash tests/proxmox/hookscript.sh
       - name: The package page, against the docs
         run: bash tests/packages/page.sh
       - name: The repository signing, on stand-in tools

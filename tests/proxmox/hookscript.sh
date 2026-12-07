@@ -1,0 +1,194 @@
+#!/bin/bash
+# Tests the hookscript's check of Proxmox's QEMU, packaging/proxmox/hookscript.sh's check_qemu, against a
+# stand-in QEMU and dpkg-query, with no root and no Proxmox. The script is read in without the part at its end
+# that runs a phase, and the tests set QEMU and PATH after that.
+#
+# Usage: tests/proxmox/hookscript.sh [TEST...]. SHELL_UNDER_TEST names the shell, sh if not, as Proxmox's sh is dash.
+set -u
+
+HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+REPO=$(CDPATH='' cd -- "$HERE/../.." && pwd)
+SCRIPT=$REPO/packaging/proxmox/hookscript.sh
+SHELL_UNDER_TEST=${SHELL_UNDER_TEST:-sh}
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+
+passed=0
+failed=0
+
+# The functions only.
+sed '/^case \$phase in$/,$d' "$SCRIPT" >"$T/functions.sh"
+grep -q '^check_qemu()' "$T/functions.sh" || {
+    echo "hookscript.sh has no check_qemu, or its phases moved." >&2
+    exit 1
+}
+
+# args: as setup-vm.sh writes it for VM 101 in slot 1 of the user with uid 1000, and a word of the user's own.
+ARGS='-device vmbus-bridge,mmio-base=0x10000000000,mmio-size=0x1000000000 -device hv-timesync -chardev socket,id=gpg,path=/run/user/1000/guesthouse/run-1/global.sock,reconnect-ms=500 -object memory-backend-file,id=gpio,size=64G,mem-path=/dev/shm/gpupv-window.101,share=on -device gpupv-global,chardev=gpg,instanceid=711dad3a-73ce-468b-90a9-ede6906841b2,iomem=gpio,iomem-base=0x10000000000,owner=1000 -chardev socket,id=gpv,path=/run/user/1000/guesthouse/run-1/vgpu.sock,reconnect-ms=500 -device gpupv-vgpu,chardev=gpv,instanceid=7a1e2f30-4c55-4d6e-9f10-0123456789ab,owner=1000 -object memory-backend-file,id=ram0,size=8G,mem-path=/dev/shm/gpupv-ram.101,share=on -machine memory-backend=ram0 -device gpupv-render,channel=7a1e2f30-4c55-4d6e-9f10-0123456789ab,hostcaps=1,vendor-id=0x1002,device-id=0x15bf,bus=pcie.0,addr=0x6 -device e1000e,netdev=n0,mac=52:54:00:12:34:56,bus=pcie.0,addr=0x7'
+
+# A QEMU with the devices of today's build, which answers -device help from $Q/devices and -device NAME,help
+# from $Q/NAME. Each test changes what it's about.
+make_qemu() {
+    Q=$T/qemu
+    rm -rf "$Q"
+    mkdir -p "$Q/bin"
+    printf '%s\n' 'Network devices:' 'name "e1000e", bus PCI, desc "Intel 82574L GbE Controller"' '' 'Uncategorized devices:' \
+        'name "gpupv-global", bus vmbus' 'name "gpupv-render", bus PCI, desc "GPU-PV virtual render device"' \
+        'name "gpupv-vgpu", bus vmbus' 'name "hv-balloon", bus vmbus' 'name "hv-timesync", bus vmbus' \
+        'name "vmbus-bridge", bus System' >"$Q/devices"
+    printf '%s\n' 'vmbus-bridge options:' '  irq=<uint8>            -  (default: 7)' \
+        '  mmio-base=<uint64>     -  (default: 0)' '  mmio-size=<uint64>     -  (default: 0)' >"$Q/vmbus-bridge"
+    for name in gpupv-global gpupv-vgpu; do
+        printf '%s\n' "$name options:" '  chardev=<str>          - ID of a chardev to use as a backend' \
+            '  instanceid=<str>       - UUID (aka GUID) or "auto" for random value (default) (default: auto)' \
+            '  iomem-base=<uint64>    -  (default: 0)' '  iomem=<link<memory-backend>>' \
+            '  owner=<uint32>         -  (default: 4294967295)' >"$Q/$name"
+    done
+    printf '%s\n' 'gpupv-render options:' '  acpi-index=<uint32>    -  (default: 0)' \
+        '  addr=<str>             - Slot and optional function number, example: 06.0 or 06 (default: -1)' \
+        '  channel=<str>          - UUID (aka GUID) or "auto" for random value (default)' \
+        '  device-id=<uint16>     -  (default: 142)' '  hostcaps=<uint32>      -  (default: 0)' \
+        '  vendor-id=<uint16>     -  (default: 5140)' >"$Q/gpupv-render"
+    # As QEMU does, it ends with 0 for a device it doesn't know.
+    cat >"$Q/bin/kvm" <<EOF
+#!/bin/sh
+[ "\$1" = -device ] || exit 1
+case \$2 in
+    help) cat "$Q/devices" ;;
+    *,help)
+        name=\${2%,help}
+        if [ -f "$Q/\$name" ]; then cat "$Q/\$name"; else echo "kvm: -device \$name,help: Device '\$name' not found" >&2; fi
+        ;;
+esac
+exit 0
+EOF
+    printf '#!/bin/sh\nprintf %%s "$(cat "%s/version")"\n' "$Q" >"$Q/bin/dpkg-query"
+    echo 11.1.3-4+gpupv2 >"$Q/version"
+    chmod +x "$Q/bin/kvm" "$Q/bin/dpkg-query"
+}
+
+fail() {
+    printf '  FAILED: %s\n' "$*"
+    test_failed=yes
+}
+
+said() {
+    grep -qF -- "$1" "$T/out" || fail "it didn't say: $1"
+}
+
+said_nothing() {
+    [ ! -s "$T/out" ] || fail "it said something"
+}
+
+exit_was() {
+    [ "$status" -eq "$1" ] || fail "exit $status, not $1"
+}
+
+# Runs check_qemu for VM 101 in pre-start with args: ARGS, or the given one, in a shell of its own.
+check_with() {
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        vmid=101 phase=pre-start QEMU=$2/bin/kvm PATH=$2/bin:$PATH args=$3
+        check_qemu
+    ' sh "$T/functions.sh" "$Q" "${1:-$ARGS}" >"$T/out" 2>&1 || status=$?
+}
+
+# --- The tests ---
+
+test_todays_build_starts() {
+    check_with
+    exit_was 0
+    said_nothing
+}
+
+test_proxmoxs_own_qemu_is_refused() {
+    grep -v -e gpupv -e hv-timesync "$Q/devices" >"$Q/devices.new" && mv "$Q/devices.new" "$Q/devices"
+    printf '%s\n' 'vmbus-bridge options:' '  irq=<uint8>            -  (default: 7)' >"$Q/vmbus-bridge"
+    echo 11.1.3-4 >"$Q/version"
+    check_with
+    exit_was 1
+    said "guesthouse hookscript, VM 101, pre-start: pve-qemu-kvm 11.1.3-4 has no gpupv-global device, so it's Proxmox's own QEMU, or another without GPU-PV. Install the build with the GPU-PV devices from Guesthouse's repository"
+}
+
+test_a_build_without_owner_is_older_than_guesthouse() {
+    for name in gpupv-global gpupv-vgpu; do
+        grep -v owner "$Q/$name" >"$Q/$name.new" && mv "$Q/$name.new" "$Q/$name"
+    done
+    echo 11.1.3-4+gpupv1 >"$Q/version"
+    check_with
+    exit_was 1
+    said "pre-start: pve-qemu-kvm 11.1.3-4+gpupv1 doesn't know owner= on gpupv-global, owner= on gpupv-vgpu, which setup-vm.sh put in args:. The build is older than the Guesthouse that set the VM up."
+    said "apt update, then apt full-upgrade"
+}
+
+test_a_build_without_a_device_other_than_the_channel_is_older() {
+    grep -v gpupv-render "$Q/devices" >"$Q/devices.new" && mv "$Q/devices.new" "$Q/devices"
+    check_with
+    exit_was 1
+    said "pve-qemu-kvm 11.1.3-4+gpupv2 doesn't know the gpupv-render device, which setup-vm.sh put in args:."
+}
+
+test_bus_and_a_device_that_isnt_the_gpus_are_no_matter() {
+    grep -v e1000e "$Q/devices" >"$Q/devices.new" && mv "$Q/devices.new" "$Q/devices"
+    check_with
+    exit_was 0
+    said_nothing
+}
+
+test_a_qemu_that_isnt_there_is_only_a_warning() {
+    rm "$Q/bin/kvm"
+    check_with
+    exit_was 0
+    said "/bin/kvm -device help listed no devices, so the GPU devices weren't checked."
+}
+
+test_an_empty_device_list_is_only_a_warning() {
+    : >"$Q/devices"
+    check_with
+    exit_was 0
+    said "listed no devices, so the GPU devices weren't checked."
+}
+
+test_an_empty_property_list_is_only_a_warning() {
+    : >"$Q/gpupv-global"
+    check_with
+    exit_was 0
+    said "-device gpupv-global,help listed no properties, so those of gpupv-global weren't checked."
+}
+
+test_without_dpkg_query_it_still_says_what_is_missing() {
+    rm "$Q/bin/dpkg-query"
+    grep -v -e gpupv -e hv-timesync "$Q/devices" >"$Q/devices.new" && mv "$Q/devices.new" "$Q/devices"
+    check_with
+    exit_was 1
+    said "pve-qemu-kvm of no known version has no gpupv-global device"
+}
+
+test_pre_start_checks_qemu_before_the_daemon_starts() {
+    sed -n '/^start_daemon()/,/^}/p' "$T/functions.sh" >"$T/start_daemon"
+    [ "$(grep -n -e '^    check_qemu$' -e 'systemd-run' "$T/start_daemon" | head -n 1 | cut -d: -f2)" = '    check_qemu' ] ||
+        fail "start_daemon doesn't run check_qemu before systemd-run"
+    : >"$T/out"
+}
+
+# --- Running them ---
+
+tests=("$@")
+if [ ${#tests[@]} -eq 0 ]; then
+    mapfile -t tests < <(declare -F | awk '{ print $3 }' | grep '^test_')
+fi
+for test in "${tests[@]}"; do
+    make_qemu
+    test_failed=''
+    printf '%s\n' "$test"
+    "$test"
+    if [ -n "$test_failed" ]; then
+        failed=$((failed + 1))
+        sed 's/^/    | /' "$T/out"
+    else
+        passed=$((passed + 1))
+    fi
+done
+printf '\n%s passed, %s failed\n' "$passed" "$failed"
+[ "$failed" -eq 0 ]

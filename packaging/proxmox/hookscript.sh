@@ -21,6 +21,8 @@ phase=${2:-}
 conf=/etc/guesthouse/proxmox/$vmid.conf
 # What has to be left of the host's RAM once the guest's is taken.
 RESERVE_MIB=2048
+# The QEMU Proxmox starts a VM with on an x86 host, which is pve-qemu-kvm's qemu-system-x86_64.
+QEMU=/usr/bin/kvm
 
 say() {
     printf 'guesthouse hookscript, VM %s, %s: %s\n' "$vmid" "$phase" "$*"
@@ -105,6 +107,70 @@ check_config() {
     done
 }
 
+# Each GPU device in args:, and each property it's given there, has to be in this QEMU. Without them QEMU stops
+# at its own error, after the daemon is up, and that doesn't say which package it is. QEMU's exit code is 0 for a
+# device it doesn't know too, so this reads what it lists. A list it can't read is only a warning, so a check
+# that goes wrong never stops a VM that would start.
+check_qemu() {
+    devices=$("$QEMU" -device help 2>/dev/null)
+    case $devices in
+        *'name "'*) ;;
+        *)
+            say "$QEMU -device help listed no devices, so the GPU devices weren't checked." >&2
+            return 0
+            ;;
+    esac
+    missing=''
+    previous=''
+    set -f
+    for word in $args; do
+        [ "$previous" = -device ] && check_device "$word"
+        previous=$word
+    done
+    set +f
+    [ -n "$missing" ] || return 0
+    missing=${missing%,}
+    version=$(dpkg-query -W -f '${Version}' pve-qemu-kvm 2>/dev/null) || version=''
+    qemu="pve-qemu-kvm ${version:-of no known version}"
+    case $missing in
+        *" the gpupv-global device"*)
+            die "$qemu has no gpupv-global device, so it's Proxmox's own QEMU, or another without GPU-PV." \
+                "Install the build with the GPU-PV devices from Guesthouse's repository, or build one with" \
+                "build-pve-qemu-kvm.sh, as docs/proxmox.md says."
+            ;;
+    esac
+    die "$qemu doesn't know$missing, which setup-vm.sh put in args:. The build is older than the Guesthouse" \
+        "that set the VM up. A newer one has them: apt update, then apt full-upgrade with Guesthouse's repository," \
+        "or build it again with build-pve-qemu-kvm.sh, as docs/proxmox.md says."
+}
+
+# One -device word of args:. Each GPU device QEMU doesn't list, and each property it doesn't know of one it
+# lists, goes on missing.
+check_device() {
+    name=${1%%,*}
+    case $name in
+        vmbus-bridge | hv-timesync | gpupv-*) ;;
+        *) return 0 ;;
+    esac
+    if ! printf '%s\n' "$devices" | grep -qF "name \"$name\""; then
+        missing="$missing the $name device,"
+        return 0
+    fi
+    [ "$1" != "$name" ] || return 0
+    known=$("$QEMU" -device "$name,help" 2>/dev/null | sed -n 's/^  *\([A-Za-z0-9_.-]*\)=.*/\1/p')
+    if [ -z "$known" ]; then
+        say "$QEMU -device $name,help listed no properties, so those of $name weren't checked." >&2
+        return 0
+    fi
+    for property in $(printf '%s\n' "${1#*,}" | tr ',' '\n' | sed 's/=.*//'); do
+        case $property in
+            # QEMU takes these for every device, and doesn't list them.
+            bus | id) continue ;;
+        esac
+        printf '%s\n' "$known" | grep -qFx "$property" || missing="$missing $property= on $name,"
+    done
+}
+
 # Another daemon in the same slot, Guesthouse's own or another VM's, would have the same sockets.
 check_slot() {
     for pid in $(pgrep -u "$user" -x guesthouse-daem); do
@@ -132,6 +198,7 @@ start_daemon() {
         sleep 1
     done
     check_config
+    check_qemu
     check_slot
     clean_up
     check_room
