@@ -1,0 +1,384 @@
+//! Reusable GPUI primitives shared across views, tabs, and modal sheets.
+
+use crate::model::{AppModel, UiAction};
+use crate::text_input::{FieldFocus, TextFieldId};
+use crate::theme::Palette;
+use gpui::{
+    AnyElement, ClickEvent, CursorStyle, Div, FontWeight, InteractiveElement, ParentElement, Rgba,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
+};
+
+/// Visual tone for an interactive button.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BtnKind {
+    Primary,
+    Secondary,
+    Danger,
+    Ghost,
+}
+
+/// Callback signature invoked by shared stateless helper widgets.
+pub type Emit<'a> = &'a dyn Fn(UiAction);
+
+/// Standard padded surface card.
+pub fn card(p: &Palette) -> Div {
+    div()
+        .w_full()
+        .rounded(px(12.0))
+        .bg(p.card_bg)
+        .border_1()
+        .border_color(p.border)
+        .p(px(16.0))
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+}
+
+/// Compact section header with uppercase or medium label and optional right note.
+pub fn card_header(title: &str, right: Option<&str>, p: &Palette) -> Div {
+    let mut row = div().w_full().flex().items_center().justify_between();
+    row = row.child(
+        div()
+            .text_size(px(13.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(p.text)
+            .child(title.to_string()),
+    );
+    if let Some(hint) = right {
+        row = row.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(p.muted)
+                .child(hint.to_string()),
+        );
+    }
+    row
+}
+
+/// Rounded status pill with an optional colored dot.
+pub fn pill_badge(label: &str, fg: Rgba, bg: Rgba, with_dot: bool) -> Div {
+    let mut row = div()
+        .px(px(9.0))
+        .py(px(3.0))
+        .rounded_full()
+        .bg(bg)
+        .flex()
+        .items_center()
+        .gap(px(6.0));
+    if with_dot {
+        row = row.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(fg));
+    }
+    row.child(
+        div()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(fg)
+            .child(label.to_string()),
+    )
+}
+
+/// Two-line key/value setting row with a right-aligned control element.
+pub fn setting_row(
+    title: &str,
+    subtitle: &str,
+    right: AnyElement,
+    p: &Palette,
+) -> Div {
+    div()
+        .w_full()
+        .py(px(8.0))
+        .border_t_1()
+        .border_color(p.border)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.0))
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text)
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.subtext)
+                        .child(subtitle.to_string()),
+                ),
+        )
+        .child(right)
+}
+
+/// Styled button supporting Primary, Secondary, Danger, and Ghost tones.
+pub fn action_btn(
+    id: impl Into<SharedString>,
+    label: &str,
+    kind: BtnKind,
+    enabled: bool,
+    p: &Palette,
+    on_press: impl Fn(&mut AppModel) + 'static,
+) -> Stateful<Div> {
+    let (bg, fg, border) = match (kind, enabled) {
+        (_, false) => (p.surface0, p.muted, p.border),
+        (BtnKind::Primary, true) => (p.accent, p.on_accent, p.accent),
+        (BtnKind::Secondary, true) => (p.surface0, p.text, p.border_strong),
+        (BtnKind::Danger, true) => (p.red_bg, p.red, p.red),
+        (BtnKind::Ghost, true) => (gpui::rgba(0x00000000), p.subtext, gpui::rgba(0x00000000)),
+    };
+
+    let mut btn = div()
+        .id(id.into())
+        .h(px(30.0))
+        .px(px(12.0))
+        .rounded(px(7.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .child(label.to_string());
+
+    if enabled {
+        btn = btn
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |s| s.opacity(0.88))
+            .on_click(move |_: &ClickEvent, _, _| {
+                // Clicks routed through GuesthouseView wrappers; helper leaves noop unless bound.
+                let _ = &on_press;
+            });
+    }
+    btn
+}
+
+/// Click-capable pill/button using an explicit `on_click` callback.
+pub fn clickable_btn(
+    id: impl Into<SharedString>,
+    label: &str,
+    kind: BtnKind,
+    enabled: bool,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    let (bg, fg, border) = match (kind, enabled) {
+        (_, false) => (p.surface0, p.muted, p.border),
+        (BtnKind::Primary, true) => (p.accent, p.on_accent, p.accent),
+        (BtnKind::Secondary, true) => (p.surface0, p.text, p.border_strong),
+        (BtnKind::Danger, true) => (p.red_bg, p.red, p.red),
+        (BtnKind::Ghost, true) => (gpui::rgba(0x00000000), p.subtext, gpui::rgba(0x00000000)),
+    };
+
+    let mut btn = div()
+        .id(id.into())
+        .h(px(30.0))
+        .px(px(12.0))
+        .rounded(px(7.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .child(label.to_string());
+
+    if enabled {
+        btn = btn
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |s| s.opacity(0.88))
+            .on_click(on_click);
+    }
+    btn
+}
+
+/// Boolean switch pill rendered on setting rows.
+pub fn toggle_switch(
+    id: impl Into<SharedString>,
+    checked: bool,
+    enabled: bool,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    let track_bg = if !enabled {
+        p.surface0
+    } else if checked {
+        p.accent
+    } else {
+        p.surface1
+    };
+    let knob_bg = if checked && enabled {
+        p.on_accent
+    } else {
+        p.text
+    };
+
+    let mut track = div()
+        .id(id.into())
+        .w(px(38.0))
+        .h(px(22.0))
+        .rounded_full()
+        .bg(track_bg)
+        .p(px(3.0))
+        .flex()
+        .items_center()
+        .when(checked, |d| d.justify_end())
+        .child(div().w(px(16.0)).h(px(16.0)).rounded_full().bg(knob_bg));
+
+    if enabled {
+        track = track
+            .cursor(CursorStyle::PointingHand)
+            .on_click(on_click);
+    }
+    track
+}
+
+/// Stepper control (`- value +`) for memory, CPUs, and disk sizing.
+pub fn stepper(
+    id_prefix: &str,
+    value_label: &str,
+    can_dec: bool,
+    can_inc: bool,
+    p: &Palette,
+    on_dec: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_inc: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Div {
+    let mut dec = div()
+        .id(SharedString::from(format!("{id_prefix}-dec")))
+        .w(px(28.0))
+        .h(px(28.0))
+        .rounded(px(6.0))
+        .bg(p.surface0)
+        .border_1()
+        .border_color(p.border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(14.0))
+        .text_color(if can_dec { p.text } else { p.muted })
+        .child("-");
+    if can_dec {
+        dec = dec
+            .cursor(CursorStyle::PointingHand)
+            .hover(|s| s.opacity(0.85))
+            .on_click(on_dec);
+    }
+
+    let mut inc = div()
+        .id(SharedString::from(format!("{id_prefix}-inc")))
+        .w(px(28.0))
+        .h(px(28.0))
+        .rounded(px(6.0))
+        .bg(p.surface0)
+        .border_1()
+        .border_color(p.border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(14.0))
+        .text_color(if can_inc { p.text } else { p.muted })
+        .child("+");
+    if can_inc {
+        inc = inc
+            .cursor(CursorStyle::PointingHand)
+            .hover(|s| s.opacity(0.85))
+            .on_click(on_inc);
+    }
+
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(dec)
+        .child(
+            div()
+                .min_w(px(68.0))
+                .text_center()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .child(value_label.to_string()),
+        )
+        .child(inc)
+}
+
+/// Interactive single-line text box backed by `GuesthouseView`'s active-field key handler.
+pub fn text_field_box(
+    id: impl Into<SharedString>,
+    field: TextFieldId,
+    value: &str,
+    placeholder: &str,
+    focus: FieldFocus,
+    p: &Palette,
+    on_focus: impl Fn(TextFieldId, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    let focused = focus.active == Some(field);
+    let border = if focused { p.accent } else { p.border_strong };
+    let display = if value.is_empty() {
+        placeholder.to_string()
+    } else if focused && focus.select_all {
+        format!("[{value}]")
+    } else if focused {
+        format!("{value}|")
+    } else {
+        value.to_string()
+    };
+
+    div()
+        .id(id.into())
+        .w_full()
+        .h(px(34.0))
+        .px(px(10.0))
+        .rounded(px(7.0))
+        .bg(p.surface0)
+        .border_1()
+        .border_color(border)
+        .cursor(CursorStyle::IBeam)
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .text_size(px(13.0))
+        .text_color(if value.is_empty() { p.muted } else { p.text })
+        .on_click(move |_, _, cx| on_focus(field, cx))
+        .child(display)
+}
+
+/// Inline informational or error callout banner.
+pub fn notice_banner(message: &str, is_error: bool, p: &Palette) -> Div {
+    let (fg, bg) = if is_error {
+        (p.red, p.red_bg)
+    } else {
+        (p.amber, p.amber_bg)
+    };
+    div()
+        .w_full()
+        .rounded(px(9.0))
+        .bg(bg)
+        .border_1()
+        .border_color(fg)
+        .px(px(12.0))
+        .py(px(9.0))
+        .text_size(px(12.5))
+        .text_color(p.text)
+        .child(message.to_string())
+}
+
+/// Extension trait for clean conditional builder chains.
+pub trait DivWhenExt: Sized {
+    fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
+        if cond { f(self) } else { self }
+    }
+}
+
+impl<T> DivWhenExt for T {}

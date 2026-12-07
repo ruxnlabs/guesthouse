@@ -1,0 +1,130 @@
+//! Shared GPUI desktop UI for Guesthouse.
+
+pub mod components;
+pub mod modals;
+pub mod model;
+pub mod new_machine_modal;
+pub mod overview;
+pub mod sidebar;
+pub mod tabs;
+pub mod text_input;
+pub mod theme;
+pub mod titlebar;
+pub mod view;
+
+pub use model::{
+    AppModel, DialogKind, DialogVm, DriveOptionVm, HardwareDraftVm, MachineStatus, MachineVm,
+    NetworkDraftVm, NewMachineVm, NewSystemOption, PaletteEntryVm, PaletteVm, PortForwardVm,
+    ReportVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId,
+    ToastVm, UiAction,
+};
+pub use text_input::TextFieldId;
+pub use theme::{AccentColor, BackdropMode, Palette, ThemeFlavor, resolve_flavor};
+pub use view::GuesthouseView;
+
+use gpui::{
+    AppContext, Application, Bounds, Size, TitlebarOptions, WindowBounds, WindowOptions, px,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+/// Options controlling the native GPUI window creation and callbacks.
+pub struct WindowLaunch {
+    pub initial: AppModel,
+    pub updates: mpsc::Receiver<AppModel>,
+    pub on_action: Arc<dyn Fn(UiAction) + Send + Sync>,
+    pub on_hwnd: Option<Box<dyn FnOnce(isize) + Send>>,
+}
+
+/// Runs the GPUI desktop window loop on the current thread until the window closes.
+pub fn run_window(launch: WindowLaunch) {
+    let WindowLaunch {
+        initial,
+        updates,
+        on_action,
+        mut on_hwnd,
+    } = launch;
+
+    Application::new().run(move |cx| {
+        let bounds = Bounds::centered(None, Size::new(px(1160.0), px(740.0)), cx);
+        let backdrop = initial.backdrop.window_background();
+        let initial_clone = initial.clone();
+
+        let window = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Guesthouse".into()),
+                        appears_transparent: true,
+                        traffic_light_position: None,
+                    }),
+                    window_background: backdrop,
+                    window_min_size: Some(Size::new(px(900.0), px(580.0))),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    window.set_window_title("Guesthouse");
+                    if let Some(cb) = on_hwnd.take()
+                        && let Some(hwnd) = extract_win32_hwnd(window)
+                    {
+                        cb(hwnd);
+                    }
+                    cx.new(|cx| GuesthouseView::new(initial_clone, on_action.clone(), cx))
+                },
+            )
+            .expect("open Guesthouse GPUI window");
+
+        let _ = window.update(cx, |_, window, cx| {
+            let entity = cx.entity().clone();
+            window
+                .spawn(cx, async move |cx| {
+                    loop {
+                        let mut latest = None;
+                        let mut disconnected = false;
+                        loop {
+                            match updates.try_recv() {
+                                Ok(model) => latest = Some(model),
+                                Err(mpsc::TryRecvError::Empty) => break,
+                                Err(mpsc::TryRecvError::Disconnected) => {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if let Some(next_model) = latest {
+                            let _ = cx.update(|window, app| {
+                                entity.update(app, |view, view_cx| {
+                                    view.apply_model(next_model, window);
+                                    view_cx.notify();
+                                });
+                            });
+                        }
+
+                        if disconnected {
+                            break;
+                        }
+                        cx.background_executor().timer(Duration::from_millis(16)).await;
+                    }
+                })
+                .detach();
+        });
+    });
+}
+
+#[cfg(windows)]
+fn extract_win32_hwnd(window: &gpui::Window) -> Option<isize> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn extract_win32_hwnd(_window: &gpui::Window) -> Option<isize> {
+    let _ = HasWindowHandle::window_handle;
+    None
+}
