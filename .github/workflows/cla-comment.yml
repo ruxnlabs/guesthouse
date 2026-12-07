@@ -1,29 +1,34 @@
 # Tells a pull request's author what to add when the CLA check fails, in one comment that is
 # updated as they push and removed once the check passes. The CLA workflow's token can't write on
-# a pull request from a fork, so this one runs on pull_request_target, with the base branch's files.
-# It never checks out or runs the pull request's code. scripts/cla-comment.sh reads one file of it
-# through the API, and only searches that.
+# a pull request from a fork, so this one runs after it, on workflow_run, with main's files and a
+# token that can. (It ran on pull_request_target until GitHub blocked that by default in public
+# repositories on 2 December 2026.) It never checks out or runs the pull request's code: it only
+# reads one file of it through the API, and scripts/cla-comment.sh only searches that. It doesn't
+# trust the CLA run's result either, which a fork's own workflow file could fake: it checks again.
 name: CLA comment
 
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize]
+  workflow_run:
+    workflows: [CLA]
+    types: [completed]
 
 permissions:
   contents: read
   pull-requests: write
 
 concurrency:
-  group: cla-comment-${{ github.event.pull_request.number }}
+  group: cla-comment-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: true
 
 jobs:
   comment:
     name: CLA comment
+    # A CLA run cancelled by a newer push is followed by that push's own run.
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      # No ref, so this is the base branch, never the pull request.
+      # No ref, so this is main, never the pull request.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -31,8 +36,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          LOGIN: ${{ github.event.pull_request.user.login }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: sh scripts/cla-comment.sh
