@@ -44,12 +44,17 @@ def megabytes(size: int) -> str:
     return f"{round(size / 2**20)} MB"
 
 
+def sub_exact(text: str, pattern: str, repl: str, expected: int, what: str) -> str:
+    """Exact-count replacement, and a stop if the pattern count does not match."""
+    text, count = re.subn(pattern, repl, text, flags=re.S | re.M)
+    if count != expected:
+        sys.exit(f"Expected {what} {expected} times, found it {count} times. Nothing was changed.")
+    return text
+
+
 def sub_once(text: str, pattern: str, repl: str, what: str) -> str:
     """One replacement, and a stop if the pattern isn't there exactly once."""
-    text, count = re.subn(pattern, repl, text, flags=re.S | re.M)
-    if count != 1:
-        sys.exit(f"Expected {what} once, found it {count} times. Nothing was changed.")
-    return text
+    return sub_exact(text, pattern, repl, 1, what)
 
 
 def setup_megabytes(size: int) -> str:
@@ -68,7 +73,9 @@ def point_windows(argv: list[str]) -> int:
     size = setup_megabytes(int(argv[2]))
 
     site = Path("site/public/index.html").read_text()
-    site = sub_once(site, r'(<span class="eyebrow">Linux <b>\d+\.\d+\.\d+</b> · Windows <b>)\d+\.\d+\.\d+(</b>)', rf"\g<1>{version}\g<2>", "the Windows version in the site's top line")
+    site = sub_once(site, r'(<span class="pill pill-green"><span class="pill-dot"></span>Linux \d+\.\d+\.\d+ · Windows )\d+\.\d+\.\d+(</span>)', rf"\g<1>{version}\g<2>", "the Windows version in the site's top line")
+    site = sub_once(site, r'(<div class="cmd-well">https://files\.ruxn\.com/p/guesthouse/guesthouse-setup-)\d+\.\d+\.\d+(\.exe</div>)', rf"\g<1>{version}\g<2>", "the Windows quick-install link")
+    site = sub_exact(site, r'(<h3>Windows 11</h3>\s*<span class="pill pill-amber">)\d+\.\d+\.\d+( Preview</span>)', rf"\g<1>{version}\g<2>", 2, "the Windows card version pills")
     site = sub_once(site, r"(files\.ruxn\.com/p/guesthouse/guesthouse-setup-)\d+\.\d+\.\d+(\.exe\")", rf"\g<1>{version}\g<2>", "the installer's link")
     site = sub_once(site, r'(<span class="name">Guesthouse )\d+\.\d+\.\d+(</span><span class="meta">Installer · )\d+(?:\.\d+)? MB', rf"\g<1>{version}\g<2>{size}", "the installer's name and size")
     site = sub_once(site, r"(files\.ruxn\.com/p/guesthouse/guesthouse-setup-)\d+\.\d+\.\d+(\.exe\.sha256\")", rf"\g<1>{version}\g<2>", "the installer's hash link")
@@ -103,7 +110,9 @@ def main(argv: list[str]) -> int:
     readme = sub_once(readme, r"(\*\*Early days\.\*\* Linux )\d+\.\d+\.\d+( is out)", rf"\g<1>{version}\g<2>", "the status line in README.md")
 
     site = Path("site/public/index.html").read_text()
-    site = sub_once(site, r'(<span class="eyebrow">Linux <b>)\d+\.\d+\.\d+(</b>)', rf"\g<1>{version}\g<2>", "the Linux version in the site's top line")
+    site = sub_once(site, r'(<span class="chip">)\d+\.\d+\.\d+(</span>)', rf"\g<1>{version}\g<2>", "the Linux version chip in the site's header")
+    site = sub_once(site, r'(<span class="pill pill-green"><span class="pill-dot"></span>Linux )\d+\.\d+\.\d+( · Windows )', rf"\g<1>{version}\g<2>", "the Linux version in the site's top line")
+    site = sub_exact(site, r'(<h3>Linux</h3>\s*<span class="pill pill-green"><span class="pill-dot"></span>)\d+\.\d+\.\d+(</span>)', rf"\g<1>{version}\g<2>", 2, "the Linux card version pills")
     # The installer's download, its name and size, the hash link, and the release's link, name and size.
     site = sub_once(site, r"(files\.ruxn\.com/p/guesthouse/guesthouse-installer-)\d+\.\d+\.\d+(\.AppImage\")", rf"\g<1>{version}\g<2>", "the AppImage link")
     site = sub_once(site, r'(<span class="name">Installer )\d+\.\d+\.\d+(</span><span class="meta">AppImage · )\d+ MB', rf"\g<1>{version}\g<2>{appimage_mb}", "the AppImage's name and size")
