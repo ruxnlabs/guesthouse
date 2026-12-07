@@ -7,7 +7,7 @@
 //! does for a Linux on an AMD card. The keyboard and pointer are QEMU's.
 
 use super::amd::{RENDER_SERVER, SHADER_CACHE, VULKAN_DRIVER_FOLDERS, mesa_egl, radv_manifest};
-use super::arguments::words;
+use super::arguments::{XHCI, words};
 use super::disk_node::{DiskOptions, disk_node};
 use super::forwarding_jail::{DEVICES, gpu_nodes};
 use super::macos::UDMABUF;
@@ -206,7 +206,7 @@ impl VmPlan {
         let (sound, sound_id) = self.sound_backend();
         words(&[
             "-device",
-            "qemu-xhci,id=xhci",
+            XHCI,
             "-device",
             "usb-tablet,bus=xhci.0",
             "-device",
@@ -350,6 +350,12 @@ mod tests {
         let play = plan(GpuMaker::Nvidia).qemu_arguments();
         assert_eq!(value_after(&play, "-smbios", "type=1").unwrap(), "type=1,sku=guesthouse microg");
         super::super::nic::assert_user_networks_keep_off_host_loopback(&arguments);
+    }
+
+    #[test]
+    fn the_usb_controller_has_room_for_more_than_a_few_devices() {
+        let arguments = plan(GpuMaker::Amd).qemu_arguments();
+        assert!(arguments.iter().any(|word| word.as_str() == super::super::arguments::XHCI));
     }
 
     #[test]

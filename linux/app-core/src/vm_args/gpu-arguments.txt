@@ -25,7 +25,7 @@ ahci,id=ahci
 -nic
 user,model=e1000e,host-loopback=off,hostfwd=udp:127.0.0.1:0-:7791,hostfwd=tcp:127.0.0.1:0-:8765,hostfwd=tcp:127.0.0.1:0-:8767
 -device
-qemu-xhci,id=xhci
+qemu-xhci,id=xhci,p2=7,p3=7
 -device
 usb-tablet
 -audiodev

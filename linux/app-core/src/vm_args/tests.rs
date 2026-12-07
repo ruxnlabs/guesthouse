@@ -137,6 +137,24 @@ fn a_gpu_vm_has_its_devices() {
     );
 }
 
+/// QEMU's own xHCI ports are the only ones that take a high-speed device: the hub it adds when they
+/// run out is full speed, so a webcam cannot attach there. Keep room for the tablet, the mouse and
+/// several devices passed through.
+#[test]
+fn the_usb_controller_has_room_for_more_than_a_few_devices() {
+    let (_scratch, plan) = plan(&windows(), Boot::Gpu);
+    let arguments = plan.qemu_arguments();
+    assert!(has(&arguments, super::arguments::XHCI), "{arguments:?}");
+    let controller = arguments.iter().find(|word| word.starts_with("qemu-xhci,")).expect("the controller");
+    for port in ["p2", "p3"] {
+        let count = controller
+            .split(',')
+            .find_map(|part| part.strip_prefix(port)?.strip_prefix('=')?.parse::<u32>().ok())
+            .unwrap_or(0);
+        assert!(count >= 7, "{port} has {count} ports: {controller}");
+    }
+}
+
 /// A machine shows Microsoft's identity until its folder says it holds the package for NVIDIA's.
 #[test]
 fn the_render_device_shows_the_identity_the_machine_is_ready_for() {

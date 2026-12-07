@@ -2,7 +2,7 @@
 //! and the guest's disk and NIC are virtio. Its plain screen always comes through QEMU's D-Bus display,
 //! whether or not it gets the GPU.
 
-use super::arguments::{RELATIVE_MOUSE, words};
+use super::arguments::{RELATIVE_MOUSE, XHCI, words};
 use super::disk_node::{DiskOptions, disk_node};
 use super::{Boot, UbuntuBoot, UbuntuInstall, VmPlan};
 use crate::linux::card::ForwardedCard;
@@ -177,7 +177,7 @@ impl VmPlan {
             "-nic",
             &self.ubuntu_nic(&format!("hostfwd=tcp:127.0.0.1:{ssh_port}-:{GUEST_SSH_PORT}")),
             "-device",
-            "qemu-xhci,id=xhci",
+            XHCI,
             "-device",
             "usb-tablet",
             // For a captured mouse, which moves it with no position to keep.
@@ -292,6 +292,13 @@ mod tests {
             let arguments = plan(&scratch_context(&scratch), boot).qemu_arguments();
             assert!(arguments.iter().any(|word| word == RELATIVE_MOUSE));
         }
+    }
+
+    #[test]
+    fn the_usb_controller_has_room_for_more_than_a_few_devices() {
+        let scratch = Scratch::new();
+        let arguments = plan(&scratch_context(&scratch), no_gpu()).qemu_arguments();
+        assert!(arguments.iter().any(|word| word.as_str() == super::super::arguments::XHCI));
     }
 
     #[test]

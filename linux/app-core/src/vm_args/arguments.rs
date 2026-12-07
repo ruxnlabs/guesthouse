@@ -27,6 +27,11 @@ const MIB: u64 = 1 << 20;
 const BYTES_PER_PIXEL: u64 = 4;
 /// The relative mouse beside the tablet, which capturing the mouse moves.
 pub(super) const RELATIVE_MOUSE: &str = "usb-mouse,bus=xhci.0";
+/// QEMU's USB controller, with room for the tablet, the relative mouse and several devices passed
+/// through. Only its own ports take a high-speed device: the hub QEMU adds when they run out is full
+/// speed, so a webcam or another high-speed device cannot attach there. QEMU's default four leave
+/// one free after the tablet and mice, which is exactly when it adds that hub.
+pub(super) const XHCI: &str = "qemu-xhci,id=xhci,p2=7,p3=7";
 pub(super) const MONITOR_SOCKETS: [&str; 4] = ["qmp.sock", "watch.sock", "input.sock", DISPLAY_SOCKET];
 /// The disk's node, which the devices below name.
 pub(super) const SYSTEM_NODE: &str = "hd0";
@@ -104,7 +109,7 @@ impl VmPlan {
             "-nic",
             &self.first_nic(),
             "-device",
-            "qemu-xhci,id=xhci",
+            XHCI,
             "-device",
             "usb-tablet",
             "-audiodev",
