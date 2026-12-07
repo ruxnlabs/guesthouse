@@ -372,8 +372,8 @@ pub fn render_settings_modal(
             p,
         ))
         .child(setting_row(
-            "Launch with Windows",
-            "Start Guesthouse automatically when signing in",
+            &model.host.autostart_title,
+            &model.host.autostart_note,
             toggle_switch("st-autostart", st.autostart, true, p, move |_, w, cx| {
                 e_auto(UiAction::ToggleAppAutostart, w, cx)
             })

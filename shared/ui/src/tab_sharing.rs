@@ -3,12 +3,13 @@
 use crate::components::{
     BtnKind, card, card_header, clickable_btn, notice_banner, pill_badge, setting_row, toggle_switch,
 };
-use crate::model::{MachineVm, UiAction};
+use crate::model::{HostText, MachineVm, UiAction};
 use crate::theme::Palette;
 use gpui::{Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px};
 
 /// Renders the Sharing tab (Remote View pairing + per-device permissions + MCP access).
 pub fn render_sharing(
+    host: &HostText,
     m: &MachineVm,
     p: &Palette,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
@@ -267,7 +268,7 @@ pub fn render_sharing(
         .child(card_header("Model Context Protocol (MCP)", Some(&sh.mcp_status), p))
         .child(setting_row(
             "Allow MCP control",
-            "Lets local MCP clients inspect and control this machine over the local named pipe.",
+            &host.mcp_note,
             toggle_switch("sh-mcp-toggle", sh.mcp_enabled, sh.mcp_can_toggle, p, move |_, w, cx| {
                 e_mcp(UiAction::ToggleMcp(name_mcp.clone()), w, cx)
             })

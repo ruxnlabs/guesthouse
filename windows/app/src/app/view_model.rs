@@ -65,6 +65,8 @@ pub fn build(main: &Main) -> AppModel {
         report: report_vm(main),
         dialog: dialog_vm(main),
         should_close: main.closing,
+        // The host's words (`HostText`'s default is this app's) and what other hosts add.
+        ..AppModel::default()
     }
 }
 

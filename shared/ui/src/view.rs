@@ -309,14 +309,9 @@ impl Render for GuesthouseView {
         }
 
         content = match &self.model.service {
-            ServiceView::Connecting => content.child(
-                card(&p).child(
-                    div()
-                        .text_size(px(13.5))
-                        .text_color(p.subtext)
-                        .child("Connecting to the Guesthouse background service..."),
-                ),
-            ),
+            ServiceView::Connecting => content.child(card(&p).child(
+                div().text_size(px(13.5)).text_color(p.subtext).child(self.model.host.connecting.clone()),
+            )),
             ServiceView::NeedsOwner { note, action_label, busy } => {
                 let e_owner = emit_factory();
                 content.child(card(&p).child(notice_banner(note, false, &p)).child(clickable_btn(
@@ -343,7 +338,7 @@ impl Render for GuesthouseView {
                 if let Some(m) = self.model.current_machine() {
                     let tab_el = match self.model.active_tab {
                         TabId::Overview => render_overview(&self.model, m, &p, emit_factory),
-                        TabId::Sharing => render_sharing(m, &p, emit_factory),
+                        TabId::Sharing => render_sharing(&self.model.host, m, &p, emit_factory),
                         TabId::Hardware => render_hardware(m, &p, emit_factory),
                         TabId::Network => {
                             render_network(&self.model, m, focus, &p, focus_cb.clone(), emit_factory)
@@ -386,7 +381,14 @@ impl Render for GuesthouseView {
         } else if self.model.palette.open {
             Some(render_palette_modal(&self.model.palette, focus, &p, focus_cb.clone(), emit_factory))
         } else if self.model.new_machine.open {
-            Some(render_new_machine_modal(&self.model.new_machine, focus, &p, focus_cb.clone(), emit_factory))
+            Some(render_new_machine_modal(
+                &self.model.host,
+                &self.model.new_machine,
+                focus,
+                &p,
+                focus_cb.clone(),
+                emit_factory,
+            ))
         } else if self.model.settings.open {
             Some(render_settings_modal(&self.model, &self.model.settings, focus, &p, focus_cb, emit_factory))
         } else if self.model.report.open {

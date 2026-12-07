@@ -2,6 +2,7 @@
 
 mod actions;
 mod hardware;
+mod host;
 mod library;
 mod modals;
 mod network;
@@ -14,6 +15,7 @@ mod tests;
 
 pub use actions::UiAction;
 pub use hardware::HardwareDraftVm;
+pub use host::HostText;
 pub use library::{ConsoleVm, CredentialsVm, MachineStatus, MachineVm, ServiceView};
 pub use modals::{DialogKind, DialogVm, PaletteEntryVm, PaletteVm, ReportVm, SettingsVm, ToastVm};
 pub use network::{NetworkDraftVm, PortForwardVm};
@@ -46,6 +48,8 @@ pub struct AppModel {
     pub report: ReportVm,
     pub dialog: Option<DialogVm>,
     pub should_close: bool,
+    /// The words that name the host; `Default` is Windows'.
+    pub host: HostText,
 }
 
 impl AppModel {

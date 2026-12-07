@@ -43,9 +43,9 @@ pub use gpui::Image as UiImage;
 #[cfg(any(windows, target_os = "linux"))]
 pub use model::{
     AppModel, ConsoleVm, CredentialsVm, DialogKind, DialogVm, DriveOptionVm, DrivePartitionVm,
-    HardwareDraftVm, MachineStatus, MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption, PaletteEntryVm,
-    PaletteVm, PortForwardVm, RemoteDeviceVm, ReportVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm,
-    SnapshotVm, StorageVm, TabId, ToastVm, UiAction,
+    HardwareDraftVm, HostText, MachineStatus, MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption,
+    PaletteEntryVm, PaletteVm, PortForwardVm, RemoteDeviceVm, ReportVm, ServiceView, SettingsVm,
+    SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId, ToastVm, UiAction,
 };
 #[cfg(any(windows, target_os = "linux"))]
 pub use std::sync::Arc;

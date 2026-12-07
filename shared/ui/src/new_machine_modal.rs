@@ -1,7 +1,7 @@
 //! Full-featured New Machine creation modal (Windows, Linux distros, ISOs, and physical drives).
 
 use crate::components::{BtnKind, DivWhenExt, clickable_btn, setting_row, stepper, text_field_box};
-use crate::model::{NewMachineVm, UiAction};
+use crate::model::{HostText, NewMachineVm, UiAction};
 use crate::new_machine_sections::{
     render_drive_section, render_graphics_and_devices, render_plan_and_progress,
 };
@@ -14,6 +14,7 @@ use gpui::{
 
 /// Renders the centered, scrollable New Machine creation modal.
 pub fn render_new_machine_modal(
+    host: &HostText,
     nm: &NewMachineVm,
     focus: FieldFocus,
     p: &Palette,
@@ -139,7 +140,7 @@ pub fn render_new_machine_modal(
     );
 
     if nm.drive_mode {
-        body = body.child(render_drive_section(nm, p, emit_clone));
+        body = body.child(render_drive_section(host, nm, p, emit_clone));
     } else {
         if selected_sys.is_some_and(|s| s.needs_installer) {
             body = body.child(
@@ -201,12 +202,7 @@ pub fn render_new_machine_modal(
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(p.subtext)
-                            .child("Disk location (leave empty for service default)"),
-                    )
+                    .child(div().text_size(px(12.0)).text_color(p.subtext).child(host.location_label.clone()))
                     .child(
                         div()
                             .flex()
@@ -216,7 +212,7 @@ pub fn render_new_machine_modal(
                                 "nm-loc-input",
                                 TextFieldId::NewMachineLocation,
                                 &nm.location,
-                                "Service default folder",
+                                &host.location_placeholder,
                                 focus,
                                 p,
                                 on_focus_field.clone(),

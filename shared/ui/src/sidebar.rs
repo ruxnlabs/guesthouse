@@ -140,11 +140,12 @@ pub fn render_sidebar(
         );
     }
 
-    let (svc_color, svc_text) = match &model.service {
-        ServiceView::Ready => (p.green, "Service"),
-        ServiceView::Connecting => (p.amber, "Connecting"),
-        ServiceView::NeedsOwner { .. } => (p.amber, "Needs setup"),
-        ServiceView::ServiceAway { .. } => (p.red, "Away"),
+    // A host with no service of its own names none, and shows no dot when all is well.
+    let service = match &model.service {
+        ServiceView::Ready => model.host.service_pill.as_deref().map(|word| (p.green, word)),
+        ServiceView::Connecting => Some((p.amber, "Connecting")),
+        ServiceView::NeedsOwner { .. } => Some((p.amber, "Needs setup")),
+        ServiceView::ServiceAway { .. } => Some((p.red, "Away")),
     };
 
     let footer = div()
@@ -212,14 +213,14 @@ pub fn render_sidebar(
                                 .child("Report"),
                         ),
                 )
-                .child(
+                .children(service.map(|(svc_color, svc_text)| {
                     div()
                         .flex()
                         .items_center()
                         .gap(px(5.0))
                         .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(svc_color))
-                        .child(div().text_size(px(11.0)).text_color(p.subtext).child(svc_text)),
-                ),
+                        .child(div().text_size(px(11.0)).text_color(p.subtext).child(svc_text.to_owned()))
+                })),
         );
 
     div()

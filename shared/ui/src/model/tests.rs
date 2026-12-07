@@ -57,3 +57,12 @@ fn windows_tabs_in_their_order() {
     assert_eq!(labels, ["Overview", "Sharing", "Hardware", "Network", "Storage"]);
     assert_eq!(AppModel::default().active_tab, TabId::Overview);
 }
+
+#[test]
+fn a_host_that_says_nothing_gets_the_windows_words() {
+    let host = AppModel::default().host;
+    assert_eq!(host, HostText::windows());
+    assert_eq!(host.autostart_title, "Launch with Windows");
+    assert_eq!(host.service_pill.as_deref(), Some("Service"));
+    assert_eq!(HostText::linux().service_pill, None);
+}
