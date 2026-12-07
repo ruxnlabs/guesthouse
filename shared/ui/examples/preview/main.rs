@@ -1,0 +1,39 @@
+//! The shared window with made-up machines, for looking at its pages without a host app, a service
+//! or a guest. It reads the variables the Windows app's preview reads:
+//!
+//! ```sh
+//! GUESTHOUSE_APP_PREVIEW=running GUESTHOUSE_APP_THEME=light GUESTHOUSE_APP_SECTION=Storage \
+//!     cargo run -p guesthouse-ui --example preview
+//! ```
+//!
+//! `GUESTHOUSE_APP_PREVIEW` names the state (`fixture.rs` lists them), `GUESTHOUSE_APP_THEME` is
+//! `dark`, `light`, `custom` or `system`, `GUESTHOUSE_APP_SECTION` the tab a machine's page opens on
+//! (`Overview`, `Sharing` or `Remote View`, `Hardware`, `Network`, `Storage`), and
+//! `GUESTHOUSE_APP_BACKDROP` `frosted`, `subtle` or `solid`. Whatever is pressed is printed and goes
+//! nowhere; the window's own state (tabs, the sidebar, the palette) changes as in the app.
+
+#[cfg(any(windows, target_os = "linux"))]
+mod fixture;
+
+#[cfg(any(windows, target_os = "linux"))]
+fn main() {
+    use std::sync::Arc;
+    use std::sync::mpsc;
+
+    let initial = fixture::model_from_env();
+    // The sender stays alive for as long as the window: a closed channel ends the window's updates.
+    let (_keep, updates) = mpsc::channel();
+    let on_action = Arc::new(|action| eprintln!("action: {action:?}"));
+    guesthouse_ui::run_window(guesthouse_ui::WindowLaunch {
+        initial,
+        updates,
+        on_action,
+        #[cfg(windows)]
+        on_hwnd: None,
+    });
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn main() {
+    eprintln!("The shared window runs on Windows and Linux only.");
+}
