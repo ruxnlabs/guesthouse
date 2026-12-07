@@ -4,6 +4,7 @@
 mod actions;
 mod go_back;
 mod hero;
+#[path = "../../../screen/src/keys.rs"]
 mod keys;
 mod library_page;
 mod library_sidebar;
@@ -12,9 +13,12 @@ mod machine_card;
 #[cfg(feature = "preview")]
 mod preview_machines;
 mod refresh;
+#[path = "../../../screen/src/screen_hdr/mod.rs"]
 mod screen_hdr;
+#[path = "../../../screen/src/screen_id.rs"]
 mod screen_id;
 mod share_panel;
+#[path = "../../../screen/src/start_over.rs"]
 mod start_over;
 mod updates;
 pub(crate) mod weight;

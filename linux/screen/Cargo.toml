@@ -1,0 +1,11 @@
+[package]
+name = "guesthouse-screen"
+description = "A machine's screen in a window of its own, and its app windows."
+version.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
