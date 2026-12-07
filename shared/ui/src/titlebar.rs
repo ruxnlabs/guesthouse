@@ -21,6 +21,8 @@ const APP_BUTTONS_ON_WINDOWS: bool = false;
 pub struct Chrome<'a> {
     pub buttons: &'a ButtonLayout,
     pub maximized: bool,
+    /// The window's corner radius; 0 where the window is square (Windows, maximized, tiled).
+    pub corner: gpui::Pixels,
 }
 
 /// The window's buttons for one side, pressed the way this OS's window takes it.
@@ -149,6 +151,7 @@ pub fn render_titlebar(
         .items_center()
         .gap(px(8.0))
         .when(model.sidebar_open, |d| d.w(px(SIDEBAR_WIDTH)).flex_shrink_0().border_r_1())
+        .when(chrome.corner > px(0.), |d| d.rounded_tl(chrome.corner))
         .children(left_buttons)
         .child(
             div()
@@ -317,6 +320,7 @@ pub fn render_titlebar(
         .flex_1()
         .min_w_0()
         .h_full()
+        .when(chrome.corner > px(0.), |d| d.rounded_tr(chrome.corner))
         .bg(p.main_bg)
         .border_b_1()
         .border_color(p.border)

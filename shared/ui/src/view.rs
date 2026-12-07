@@ -322,9 +322,16 @@ impl Render for GuesthouseView {
         };
 
         let no_buttons = ButtonLayout { left: Vec::new(), right: Vec::new() };
+        // A floating window on Linux has round corners: what touches one rounds itself, as the
+        // window's content mask is square.
+        #[cfg(target_os = "linux")]
+        let r = crate::client_frame::corner_radius(window);
+        #[cfg(windows)]
+        let r = px(0.);
         let chrome = Chrome {
             buttons: self.buttons.as_ref().unwrap_or(&no_buttons),
             maximized: window.is_maximized(),
+            corner: r,
         };
         let titlebar = render_titlebar(&self.model, &p, &chrome, emit_factory);
 
@@ -468,8 +475,12 @@ impl Render for GuesthouseView {
             .w_full()
             .flex()
             .overflow_hidden()
-            .when(self.model.sidebar_open, |d| d.child(render_sidebar(&self.model, &p, emit_factory)))
-            .child(content);
+            .when(self.model.sidebar_open, |d| {
+                d.child(render_sidebar(&self.model, &p, emit_factory).when(r > px(0.), |s| s.rounded_bl(r)))
+            })
+            .child(content.when(r > px(0.), |c| {
+                if self.model.sidebar_open { c.rounded_br(r) } else { c.rounded_b(r) }
+            }));
 
         // Keep `titlebar` outside `track_focus` so GPUI does not mark titlebar clicks handled.
         let mut workspace = div()
@@ -511,6 +522,7 @@ impl Render for GuesthouseView {
                     .id("modal-scrim")
                     .absolute()
                     .inset_0()
+                    .when(r > px(0.), |s| s.rounded_b(r))
                     .bg(p.modal_scrim)
                     .flex()
                     .items_center()

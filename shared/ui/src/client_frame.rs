@@ -11,6 +11,8 @@ use gpui::{
 
 /// Width of the shadow around a floating window, which is also where a drag resizes it.
 const INSET: f32 = 10.0;
+/// The floating window's corner radius, GNOME's for its own windows' top corners.
+const RADIUS: f32 = 12.0;
 
 /// Makes a titlebar area move the window on a drag, maximize it on a double click, and open the
 /// compositor's window menu on a right click.
@@ -25,6 +27,15 @@ pub fn drag_to_move(area: Div) -> Div {
     .on_mouse_down(MouseButton::Right, |event, window, _| window.show_window_menu(event.position))
 }
 
+/// Round corners for a floating window; square when maximized or tiled to an edge, or when the
+/// compositor draws the frame.
+pub fn corner_radius(window: &Window) -> Pixels {
+    match window.window_decorations() {
+        Decorations::Client { tiling } if !tiling.is_tiled() && !window.is_maximized() => px(RADIUS),
+        _ => px(0.0),
+    }
+}
+
 /// Puts the window's content inside the frame. With server decorations (an X11 session without a
 /// compositor) the content is the whole window, as on Windows.
 pub fn framed(content: Div, p: &Palette, window: &mut Window) -> Div {
@@ -35,6 +46,7 @@ pub fn framed(content: Div, p: &Palette, window: &mut Window) -> Div {
     window.set_client_inset(inset);
     let border = p.border;
     let floating = !tiling.is_tiled();
+    let radius = corner_radius(window);
 
     let mut outer = div().size_full().on_mouse_move(|_, window, _| window.refresh());
     if !tiling.top {
@@ -65,7 +77,7 @@ pub fn framed(content: Div, p: &Palette, window: &mut Window) -> Div {
         .on_mouse_move(|_, _, cx| cx.stop_propagation())
         .child(content);
     if floating {
-        inner = inner.border_1().border_color(border).shadow(vec![gpui::BoxShadow {
+        inner = inner.rounded(radius).border_1().border_color(border).shadow(vec![gpui::BoxShadow {
             color: Hsla { h: 0.0, s: 0.0, l: 0.0, a: 0.4 },
             blur_radius: inset / 2.0,
             spread_radius: px(0.0),
