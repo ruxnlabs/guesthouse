@@ -42,10 +42,13 @@ jobs:
     timeout-minutes: 45
     container: registry.fedoraproject.org/fedora:44
     steps:
-      # The packages are packaging/Containerfile's, plus clippy, tar and zstd for the cache.
+      # The packages are packaging/Containerfile's, plus clippy, tar and zstd for the cache, and what
+      # the shared GPUI window (shared/ui) builds against: xkbcommon, xcb and freetype.
       - name: Install what the build needs
         timeout-minutes: 15
-        run: dnf -y --setopt=minrate=200k --setopt=timeout=20 install gcc git xz findutils which binutils pkgconf-pkg-config rust cargo clippy gtk4-devel libadwaita-devel tar zstd
+        run: |
+          dnf -y --setopt=minrate=200k --setopt=timeout=20 install gcc git xz findutils which binutils pkgconf-pkg-config rust cargo clippy gtk4-devel \
+            libadwaita-devel tar zstd libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel freetype-devel
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -83,7 +86,8 @@ jobs:
         run: |
           dnf -y --setopt=minrate=200k --setopt=timeout=20 install gcc git xz findutils which binutils pkgconf-pkg-config rust cargo gtk4-devel \
             libadwaita-devel tar zstd qemu-img p7zip p7zip-plugins genisoimage swtpm openssl \
-            openssh-clients bubblewrap util-linux shadow-utils
+            openssh-clients bubblewrap util-linux shadow-utils \
+            libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel freetype-devel
           # Some tests check that a file with no permissions can't be read, which root can do. The tests
           # run as an ordinary user, as they do on a PC.
           useradd --create-home tester

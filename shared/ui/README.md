@@ -24,6 +24,15 @@ All of it comes from the model, and the default of each is what the Windows app 
   `MachineVm::console`.
 - `AppModel::areas` and `MachineVm::areas`: what the areas below show. The Windows app leaves them
   at their default, which shows nothing.
+- `AppModel::path_request`: a file or folder chooser the host wants open, answered with
+  `UiAction::PathsChosen`. It is the desktop's own (the XDG portal on Linux).
+
+And a few things the window works out itself on Linux: the titlebar's buttons follow the desktop's
+button layout (`window_buttons.rs` draws them, the same on every OS; Windows keeps its own strip
+unless `APP_BUTTONS_ON_WINDOWS` says otherwise), Frosted Glass and Subtle draw as Solid where the
+compositor blurs nothing (`desktop.rs`), and a floating window has round corners. A Linux host calls
+`check_window()` before `run_window`, which turns no display or no Vulkan into an `Err` instead of
+GPUI's panic.
 
 ## The areas
 

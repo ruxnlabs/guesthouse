@@ -52,7 +52,8 @@ jobs:
         run: |
           dnf -y --setopt=minrate=200k --setopt=timeout=20 install gcc git xz findutils which binutils pkgconf-pkg-config rust cargo gtk4-devel \
             libadwaita-devel tar zstd qemu-img p7zip p7zip-plugins genisoimage swtpm openssl \
-            openssh-clients bubblewrap util-linux shadow-utils
+            openssh-clients bubblewrap util-linux shadow-utils \
+            libxkbcommon-devel libxkbcommon-x11-devel libxcb-devel freetype-devel
           useradd --create-home tester
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
