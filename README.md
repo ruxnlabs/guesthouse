@@ -77,7 +77,7 @@ curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos --dry-run
 
 Each host builds on its own OS (no GPU required to compile or run unit tests):
 
-- **Linux** (Rust 1.88+, GTK 4.16 / libadwaita 1.5 for GUI, patched QEMU in `qemu/` to run VMs):
+- **Linux** (Rust 1.95+, GPUI's build files for the app, GTK 4.16 / libadwaita 1.5 for the screen, patched QEMU in `qemu/` to run VMs):
   ```sh
   cargo test
   cargo build -p guesthouse-screen && cargo run -p guesthouse-app
