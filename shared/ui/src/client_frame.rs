@@ -10,7 +10,7 @@ use gpui::{
 };
 
 /// Width of the shadow around a floating window, which is also where a drag resizes it.
-const INSET: f32 = 10.0;
+pub(crate) const INSET: f32 = 10.0;
 /// The floating window's corner radius, GNOME's for its own windows' top corners.
 const RADIUS: f32 = 12.0;
 

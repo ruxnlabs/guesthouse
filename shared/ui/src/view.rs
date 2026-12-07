@@ -384,6 +384,7 @@ impl Render for GuesthouseView {
             buttons: self.buttons.as_ref().unwrap_or(&no_buttons),
             maximized: window.is_maximized(),
             corner: r,
+            width: crate::titlebar::content_width(window),
         };
         let titlebar = render_titlebar(&self.model, &p, &chrome, emit_factory);
 
