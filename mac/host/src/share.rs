@@ -275,6 +275,7 @@ mod tests {
             graphics: "guarded".into(),
             guest_graphics: None,
             memory_give_back: false,
+            graphics_device: None,
             remote_port: None,
             shared_folder: None,
             shared_folder_read_only: false,

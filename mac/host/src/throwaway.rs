@@ -147,6 +147,8 @@ mod tests {
             tso: false,
             guest_graphics: None,
             memory_give_back: false,
+            graphics_device: None,
+            kosm_device: false,
             cores: 2,
             memory_mb: 2048,
             disk: machines.join("demo").join(DISK_FILE),

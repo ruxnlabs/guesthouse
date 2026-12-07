@@ -11,6 +11,8 @@ fn launch() -> Launch {
         tso: false,
         guest_graphics: None,
         memory_give_back: false,
+        graphics_device: None,
+        kosm_device: false,
         cores: 4,
         memory_mb: 6144,
         disk: "/m/win/win.img".into(),
@@ -681,5 +683,66 @@ fn a_linux_machine_that_gives_memory_back_gets_the_balloon_last_and_nothing_move
     for kind in ["windows", "Linux", "other"] {
         let other = Launch { kind: kind.into(), memory_give_back: true, ..guarded() };
         assert!(!qemu_args(&other).iter().any(|arg| arg.contains("balloon")), "{kind}");
+    }
+}
+
+/// A machine without `graphics_device`, or with `pvg`, starts with the same QEMU and helper
+/// arguments as before the key was there.
+#[test]
+fn a_machine_without_a_graphics_device_or_with_pvg_starts_as_before() {
+    let want = with_clipboard_port(&expected_guarded_like_run_sh());
+    let pvg = Launch { graphics_device: Some("pvg".into()), ..guarded() };
+    for launch in [guarded(), pvg] {
+        assert_eq!(qemu_args(&launch), want);
+        assert_eq!(host_args(&launch), host_args(&guarded()));
+        assert_eq!(host_args(&launch).len(), 8);
+        assert!(!host_args(&launch).contains(&KOSM_ONLY_ARG.to_string()));
+    }
+    let linux = Launch { kind: LINUX.into(), guest_graphics: Some("kosm".into()), ..guarded() };
+    let pvg = Launch { graphics_device: Some("pvg".into()), ..linux.clone() };
+    assert_eq!(qemu_args(&pvg), qemu_args(&linux));
+    assert!(pvg.problem().unwrap().contains("is not there"));
+}
+
+/// A device of Kosmodrom's alone is `pvg-fwd` with `kosm-only=on` and no option ROM, and the
+/// helper is told `--kosm-only` last; nothing else moves. A machine that names no way to the GPU
+/// is told `kosm`.
+#[test]
+fn a_kosm_device_says_kosm_only_has_no_rom_and_the_helper_is_told_last() {
+    let linux = Launch { kind: LINUX.into(), guest_graphics: Some("kosm".into()), ..guarded() };
+    let kosm = Launch { graphics_device: Some("kosm".into()), kosm_device: true, ..linux.clone() };
+    assert!(kosm.problem().unwrap().contains("is not there"));
+    let want: Vec<String> = qemu_args(&linux)
+        .into_iter()
+        .map(|arg| {
+            if arg.starts_with("pvg-fwd") {
+                "pvg-fwd,id=pvg,socket=/s/Run/win/host.sock,kosm-only=on".into()
+            } else {
+                arg
+            }
+        })
+        .collect();
+    assert_eq!(qemu_args(&kosm), want);
+    assert!(!qemu_args(&kosm).iter().any(|arg| arg.contains("romfile=/m")));
+    let mut host = host_args(&linux);
+    host.push("--kosm-only".into());
+    assert_eq!(host_args(&kosm), host);
+    let unnamed = Launch { guest_graphics: None, ..kosm.clone() };
+    assert_eq!(qemu_args(&unnamed), qemu_args(&kosm));
+}
+
+/// `kosm` only on a guarded Linux machine that does not ask for pvg, and no value but the two.
+#[test]
+fn a_kosm_device_elsewhere_or_a_wrong_value_is_refused() {
+    let kosm = |launch: Launch| Launch { graphics_device: Some("kosm".into()), ..launch };
+    let refused = |launch: Launch| launch.problem().unwrap();
+    assert!(refused(kosm(guarded())).contains("Only a Linux machine"));
+    assert!(refused(kosm(Launch { kind: LINUX.into(), ..launch() })).contains("Only a Linux machine"));
+    let pvg =
+        Launch { kind: LINUX.into(), guest_graphics: Some("pvg".into()), kosm_device: true, ..guarded() };
+    assert!(refused(kosm(pvg)).contains("no way to the GPU through pvg"));
+    for wrong in ["", "Kosm", "apple", "kosm,romfile=/x"] {
+        let linux = Launch { kind: LINUX.into(), graphics_device: Some(wrong.into()), ..guarded() };
+        assert!(refused(linux).contains("pvg or kosm"), "{wrong:?}");
     }
 }

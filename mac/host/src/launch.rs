@@ -18,7 +18,8 @@
 //! ordering (`Launch::tso`), and is told so (`TSO_FILE`). One whose `machine.json` names its way to
 //! the GPU is told that last (`guest_graphics::FILE`). One whose `machine.json` says
 //! `"memory_give_back": true` gets a balloon that reports the guest's free memory
-//! (`BALLOON_DEVICE`), after every other device.
+//! (`BALLOON_DEVICE`), after every other device. A guarded Linux machine whose `machine.json` says
+//! `"graphics_device": "kosm"` gets a device with Kosmodrom's part alone (`Launch::kosm_device`).
 
 use crate::guest_graphics::{FILE as GUEST_GRAPHICS_FILE, VALUES as GUEST_GRAPHICS};
 use guesthouse_basics::text::qemu_value;
@@ -70,6 +71,17 @@ pub const TSO_FILE: &str = "opt/com.ruxn.guesthouse/tso";
 /// (qemu/mac/patches/0014-physmem-darwin-discard.patch). With deflate-on-oom the guest takes
 /// back from the balloon what it needs before it runs out, so an inflated balloon never starves it.
 pub const BALLOON_DEVICE: &str = "virtio-balloon-pci,id=balloon,free-page-reporting=on,deflate-on-oom=on";
+
+/// The values of `machine.json`'s `graphics_device`: Apple's ParavirtualizedGraphics device with
+/// Kosmodrom beside it, which a machine without the key has, or Kosmodrom's part alone.
+pub const GRAPHICS_DEVICES: [&str; 2] = [crate::guest_graphics::PVG, crate::guest_graphics::KOSM];
+
+/// The option ROM for a device of Kosmodrom's alone, in the machine's folder beside its disk:
+/// `mac/pvgfb` built for that device. A machine without the file starts with no firmware picture.
+pub const KOSM_ROM_FILE: &str = "kosmfb.rom";
+
+/// The argument `guesthouse-pvg-host` is given, last, for a device of Kosmodrom's alone.
+pub const KOSM_ONLY_ARG: &str = "--kosm-only";
 
 /// QEMU's accelerator, and the same with every processor in the Mac's TSO mode, x86's ordering of
 /// loads and stores (qemu/mac/patches/0013-hvf-tso.patch).
@@ -202,6 +214,13 @@ pub struct Launch {
     /// has free back to the Mac, from `machine.json`'s `memory_give_back`. Not passed to other
     /// guests.
     pub memory_give_back: bool,
+    /// `machine.json`'s `graphics_device` as it stands, `pvg` or `kosm` (`GRAPHICS_DEVICES`), kept
+    /// for `problem` to refuse any other value and `kosm` where it cannot be.
+    pub graphics_device: Option<String>,
+    /// Whether a Linux machine's graphics device has Kosmodrom's part alone, with no
+    /// ParavirtualizedGraphics device behind it, from `machine.json`'s `graphics_device`. Only
+    /// on the guarded path. Not passed to other guests.
+    pub kosm_device: bool,
     pub cores: u32,
     pub memory_mb: u64,
     pub disk: PathBuf,
@@ -278,6 +297,9 @@ impl Launch {
         if let Some(problem) = self.guest_graphics.as_deref().and_then(crate::guest_graphics::problem) {
             return Some(problem);
         }
+        if let Some(problem) = self.graphics_device_problem() {
+            return Some(problem);
+        }
         if let Some(share) = &self.shared_folder {
             if !share.path.is_dir() {
                 return Some(format!("the shared folder {} is not there", share.path.display()));
@@ -324,6 +346,24 @@ impl Launch {
             }
         }
         None
+    }
+
+    /// Why the machine's `graphics_device` cannot be had, if it cannot.
+    fn graphics_device_problem(&self) -> Option<String> {
+        let device = self.graphics_device.as_deref()?;
+        if !GRAPHICS_DEVICES.contains(&device) {
+            return Some(format!("{device:?} is not a graphics device a machine takes (pvg or kosm)."));
+        }
+        if device != crate::guest_graphics::KOSM {
+            return None;
+        }
+        if self.kind != LINUX || self.graphics != Graphics::Guarded {
+            return Some(
+                "Only a Linux machine with guarded graphics can have Kosmodrom's device alone.".into(),
+            );
+        }
+        (self.guest_graphics.as_deref() == Some(crate::guest_graphics::PVG))
+            .then(|| "A machine with Kosmodrom's device alone has no way to the GPU through pvg.".into())
     }
 }
 
@@ -393,8 +433,11 @@ pub fn qemu_args(launch: &Launch) -> Vec<String> {
         if tso {
             add(&["-fw_cfg", &format!("name={TSO_FILE},string=1")]);
         }
-        // Only a value the guest takes: `problem` refuses the start for any other.
-        if let Some(way) = launch.guest_graphics.as_deref().filter(|way| GUEST_GRAPHICS.contains(way)) {
+        // Only a value the guest takes: `problem` refuses the start for any other. A device of
+        // Kosmodrom's alone has no other way, so a machine that names none is told that one.
+        let way = launch.guest_graphics.as_deref();
+        let way = way.or(launch.kosm_device.then_some(crate::guest_graphics::KOSM));
+        if let Some(way) = way.filter(|way| GUEST_GRAPHICS.contains(way)) {
             add(&["-fw_cfg", &format!("name={GUEST_GRAPHICS_FILE},string={way}")]);
         }
         if let Some(SharedFolder { way: ShareWay::Virtio9p { mount_tag }, .. }) = &launch.shared_folder {
@@ -544,7 +587,7 @@ pub fn modes_at_refresh(modes: &[String], refresh_hz: u16) -> Vec<String> {
 /// The arguments for `guesthouse-pvg-host`, in run.sh's order. No `--window`: the picture goes
 /// to the app through the frames it publishes under the machine's name.
 pub fn host_args(launch: &Launch) -> Vec<String> {
-    vec![
+    let mut args: Vec<String> = vec![
         "--socket".into(),
         launch.host_socket.display().to_string(),
         "--control".into(),
@@ -553,14 +596,30 @@ pub fn host_args(launch: &Launch) -> Vec<String> {
         launch.frame_name.clone(),
         "--modes".into(),
         launch.modes.join(","),
-    ]
+    ];
+    if launch.kosm_device {
+        args.push(KOSM_ONLY_ARG.into());
+    }
+    args
 }
 
 /// QEMU's end of the guarded path: it forwards the device's registers and interrupts to the
-/// graphics process, whose socket it names.
+/// graphics process, whose socket it names. A device of Kosmodrom's alone says so and never gets
+/// the machine's option ROM, which drives Apple's device.
 fn forwarding_device(launch: &Launch) -> String {
     let value = |path: &Path| qemu_value(&path.display().to_string());
     let mut device = format!("pvg-fwd,id=pvg,socket={}", value(&launch.host_socket));
+    if launch.kosm_device {
+        device += ",kosm-only=on";
+        // The firmware's picture on this device comes from its own build of the ROM
+        // (mac/pvgfb), where the machine's folder has it; without it the start is dark until
+        // the guest's kernel driver is up.
+        let rom = launch.disk.parent().map(|folder| folder.join(KOSM_ROM_FILE));
+        if let Some(rom) = rom.filter(|rom| rom.is_file()) {
+            device += &format!(",romfile={}", value(&rom));
+        }
+        return device;
+    }
     if let Some(rom) = &launch.option_rom {
         device += &format!(",romfile={}", value(rom));
     }
