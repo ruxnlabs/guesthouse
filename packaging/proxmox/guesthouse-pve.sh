@@ -4,8 +4,12 @@
 #
 # Usage: packaging/proxmox/guesthouse-pve.sh check [--report]
 #        packaging/proxmox/guesthouse-pve.sh host [--user NAME] [--no-subscription] [--dry-run] [--yes]
+#        packaging/proxmox/guesthouse-pve.sh vm new NAME --vmid ID [--user NAME] [--iso PATH] [--amd-driver PATH]
+#                [--card PCI] [--cores N] [--ram GIB] [--disk GIB] [--storage STORAGE] [--network nat|bridge]
+#                [--rdp-port PORT] [--agent-port PORT] [--bridge BRIDGE] [--prepare|--finish]
+#                [--pool-full-ok] [--dry-run] [--yes]
 #
-# Both run as root on the host, as /etc/pve and the users' homes are root's to read.
+# They run as root on the host, as /etc/pve and the users' homes are root's to read.
 #
 # check only reads: it changes nothing and opens no device, and of other programs it runs only
 # guesthouse-check, as its user, and QEMU, to list its devices. It says what the host has and lacks, in the
@@ -25,6 +29,18 @@
 # leaves a kernel line it can't change safely to be changed by hand. It ends with 0 when the host has everything or
 # got it, with 1 when a change failed or something is left to do by hand, and with 2 when it was a dry run
 # or the answer was no.
+#
+# vm new makes a Proxmox VM of a new Guesthouse machine, in two parts with a reboot between them if need
+# be. --prepare, as the user: the machine, with guesthouse-vm new and AMD's driver unpacked, made for a
+# recipe of its own whose step lets Windows start from SATA, as Guesthouse installs it on NVMe. An ISO or a
+# driver the user can't read is copied into ~/guesthouse-pve for them first. --finish: guesthouse-vm
+# install, which needs Landlock, then guesthouse-vm stop once the recipe's step is done, qm create with the
+# machine's disk imported as sata0, the network either QEMU's own with Remote Desktop forwarded to
+# 127.0.0.1:PORT, as Guesthouse has it, or a bridge, then setup-vm.sh and qm start. The local storage gets
+# snippets first, if it hasn't them, for the hookscript. Without either it does what's left of both.
+# What's done already is read from the machine and the VM, and skipped. The RAM is what the host can spare
+# now, up to 8 GiB, unless --ram says. It won't import to a storage 85 % used unless told, and it leaves a
+# VM of that ID it didn't make alone. It shows the plan and asks, as host does.
 #
 # GUESTHOUSE_PVE_ROOT puts a folder in front of every file it reads or writes and of QEMU, so the tests can
 # give it a host of their own. The other programs it runs come from PATH.
@@ -797,14 +813,15 @@ check() {
 }
 
 main() {
-    [ $# -gt 0 ] || die "name what to do: check or host."
+    [ $# -gt 0 ] || die "name what to do: check, host or vm."
     command=$1
     shift
     case $command in
         check) check "$@" ;;
         host) . "$HERE/guesthouse-pve-host.sh" && host "$@" ;;
+        vm) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-vm.sh" && vm "$@" ;;
         -h | --help | help) sed -n '2,/^set -u$/ { /^#/ s/^# \{0,1\}//p }' "$0" ;;
-        *) die "there's no $command. There are check and host." ;;
+        *) die "there's no $command. There are check, host and vm." ;;
     esac
 }
 

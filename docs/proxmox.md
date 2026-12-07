@@ -40,6 +40,27 @@ It shows each change and how to undo it, and waits for yes; `--yes` doesn't ask 
 
 The hookscript and `setup-vm.sh` take the package's Guesthouse, in `/usr/libexec/guesthouse`, when the user has none in their home.
 
+## Making a VM
+
+```
+packaging/proxmox/guesthouse-pve.sh vm new NAME --vmid ID --iso WINDOWS.iso --amd-driver ADRENALIN.exe --card PCI [--user NAME] [--prepare|--finish] [--dry-run] [--yes]
+```
+
+It runs as root, on a host that `host` has set up, and makes a Proxmox VM of a new Guesthouse machine, the way [the guest](#the-guest) below was made by hand. It has two parts, as Guesthouse installs Windows in its jail, which needs Landlock, and that may wait for a reboot after `host`. Without `--prepare` or `--finish` it does what's left of both.
+
+- `--prepare`, as the user: a recipe of its own, `~/.config/guesthouse/recipes/proxmox-sata.toml`, then `guesthouse-vm new NAME --kind windows --amd-card PCI --amd-driver EXE --remote-desktop on --set-up-for proxmox-sata`, which unpacks AMD's driver. An ISO or a driver the user can't read is copied to `~/guesthouse-pve` first. The driver's copy goes once it's unpacked, and the ISO's once Windows is installed.
+- `--finish`: `guesthouse-vm install NAME`. Once the recipe has said it's done, `guesthouse-vm stop NAME`, and a wait for its QEMU to let go of the disk. Then `qm create` with the machine's disk imported as `sata0`, `setup-vm.sh` and `qm start`. Before the install, the `local` storage gets `snippets` added to what it holds, if it hasn't it, as a fresh Proxmox VE 9.3 hasn't, since `setup-vm.sh` puts the hookscript there.
+
+Guesthouse installs Windows on NVMe, and Proxmox has no NVMe disk to give it. Windows keeps its SATA driver from loading at boot with a `StartOverride` key, which it puts back at each boot from another disk, so the recipe's one step sets `storahci` to start at boot and takes the key out, just before the machine shuts down. Recipe steps run as the guest's administrator once Windows is up, as [recipes](recipes.md) says.
+
+The VM has what [its config](#the-vms-config) below has, with `onboot: 0` and two lines in its notes: that it needs Guesthouse, and that on a host without it, it starts only once `args` and `hookscript` are taken out. The network is QEMU's own by default, as Guesthouse has it, with `-netdev user` and an e1000e card at `addr=0x7` in `args:`, and Remote Desktop forwarded to `127.0.0.1:PORT` on the host, the first port from 3389 that no VM forwards, or `--rdp-port`. `--agent-port PORT` forwards Guesthouse's agent in Windows as well. `--network bridge --bridge vmbr0` puts the card on a bridge instead, where Remote Desktop is shut until a rule in Windows lets it in, as [Remote Desktop on a bridge](#things-to-know) says.
+
+The RAM is what the host can spare now, beside 2 GiB for itself, and 8 GiB at most, unless `--ram` says. Proxmox doesn't count it, so a host with other VMs needs room for it at each start, and the hookscript checks that. `--cores` is 4 and `--disk` 64 GiB unless they say. It says how full the storage for the disk is, `local-lvm` unless `--storage` says, and stops at 85 % unless `--pool-full-ok`. Other VMs with the GPU may run, as the card is shared, and it names them.
+
+It shows its plan, each step with its undo, and goes on as `host` does. What's done is read from the machine and the VM and skipped, so after a stop it goes on from there. It leaves a VM of that ID that it didn't make alone. The machine stays in Guesthouse, off. Don't start it while the VM runs, as it's the same Windows.
+
+An earlier form of it made one VM on the host here, from a Windows 11 machine of Guesthouse 0.16.2's package: Windows booted from `sata0`, with the GPU working.
+
 ## Why its own pve-qemu-kvm
 
 Proxmox starts every VM with `/usr/bin/qemu-system-x86_64` from its package `pve-qemu-kvm`, and a VM can't name another one. Proxmox's QEMU knows nothing of GPU-PV. Guesthouse's own QEMU has the devices, but none of Proxmox's patches: its backup, its machine types and the rest that `qemu-server` expects. And the devices can't be added from outside, as a VMBus device has to be inside QEMU's process, and Proxmox builds QEMU without modules.
@@ -214,7 +235,7 @@ From amdgpu's counts in fdinfo, the two Windows guests had 49 % and 47 % of the 
 - **Proxmox doesn't count the guest's RAM.** It's a file in `/dev/shm`, so Proxmox shows a VM using under 100 MiB, while the whole of its RAM is taken from the start. Leave room for it yourself, and in `/dev/shm`, which is half the RAM by default.
 - **The three RAM sizes go together.** `memory:`, the `size=` of the RAM backend and `GUESTHOUSE_RAM`. `setup-vm.sh` sets all three, and the hookscript refuses to start a VM when they differ, so what QEMU does then wasn't seen.
 - **A restore to another VM ID** keeps the old ID wherever `args:` has it, as in the memory files' names above, and has no file in `/etc/guesthouse/proxmox`. `setup-vm.sh` for the new ID should put both right, which hasn't been tried.
-- **A start that QEMU refuses** ends with an error in Proxmox's task, after the hookscript has started the daemon. When that happened here, on a wrong device word in `args:`, the daemon saw QEMU go and ended by itself 5 seconds later, and the memory files were gone. A daemon that's left is stopped by the VM's next start, or by `systemctl stop guesthouse-daemon-VMID`.
+- **A start that QEMU refuses** ends with an error in Proxmox's task, after the hookscript has started the daemon. When that happened here, on a wrong device word in `args:`, the daemon saw QEMU go and ended by itself 5 seconds later, and the memory files were gone. A daemon that's left is stopped by the VM's next start, or by `systemctl stop guesthouse-daemon-VMID`. A start cut off before QEMU, as when `qm start` itself was ended, leaves the daemon and both memory files, which hold the guest's RAM, the same way. That happened here once, and the next start took over.
 - **Remote Desktop on a bridge.** Guesthouse sets Windows' firewall up for its own network, and lets port 3389 in only from 10.0.2.2, the host there. A VM on a Proxmox bridge has no such host, so Remote Desktop from the LAN stays shut until a rule in Windows lets it in. A tester on Proxmox ran into this after `--remote-desktop on`. Proxmox's console is black after the boot, and Windows+P with Duplicate put the desktop there for him.
 - **Removing a VM** leaves its file in `/etc/guesthouse/proxmox`, and `setup-vm.sh` counts its slot as taken until the file goes.
 - **Four daemons at most** for one user at a time, one in each slot, and Guesthouse's own machines use the same slots.
@@ -223,7 +244,7 @@ From amdgpu's counts in fdinfo, the two Windows guests had 49 % and 47 % of the 
 ## Not tried
 
 - `hookscript.sh` itself at a reboot of the host, and for a backup. Both ran with the hookscript it was written from.
-- `setup-vm.sh` for more than one VM, for a VM that isn't a copy of a Guesthouse machine, and for a machine that Guesthouse put on NVMe, whose render device may have been at another address.
+- `setup-vm.sh` for more than one VM, and for a VM that isn't a copy of a Guesthouse machine.
 - NVIDIA and Intel cards, and AMD cards other than the 780M.
 - Live migration, HA and clusters, snapshots with or without RAM, suspend to disk, memory hotplug and the balloon.
 - Linux guests this way.
