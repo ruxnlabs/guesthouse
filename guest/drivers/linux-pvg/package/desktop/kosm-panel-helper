@@ -1,0 +1,103 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# The Kosmodrom panel's root half, run by pkexec (polkit action
+# com.ruxn.guesthouse.kosm-panel) and by nothing else. It does two things and
+# checks everything it is given:
+#
+#   kosm-panel-helper graphics   /etc/guesthouse/graphics.conf becomes what
+#                                stdin says: at most 64 KiB of UTF-8 text whose
+#                                every line is empty, a comment, or
+#                                "NAME = kosm|software" as libvulkan_route.so
+#                                reads it. Written to a new file and renamed
+#                                into place, root's, 0644.
+#   kosm-panel-helper fex on|off  /usr/lib/kosm-mesa/fex on|off: FEX's
+#                                system-wide rule for x86-64 programs.
+#
+# Exit 0 when done, 2 for a wrong call or a file that is refused (stderr says
+# which line and why), 1 when the write or kosm-mesa's script failed.
+import os
+import re
+import subprocess
+import sys
+
+CONF = "/etc/guesthouse/graphics.conf"
+FEX = "/usr/lib/kosm-mesa/fex"
+MAX = 64 * 1024
+# What route.c takes: the key is the text before the first "=", trimmed of
+# spaces and tabs, without "#" (a comment begins there); the value one word.
+RULE = re.compile(r"[ \t]*([^=#\s][^=#]*?)[ \t]*=[ \t]*(kosm|software)[ \t]*")
+COMMENT = re.compile(r"[ \t]*(#.*)?")
+
+
+def refuse(why):
+    print(f"kosm-panel-helper: {why}", file=sys.stderr)
+    sys.exit(2)
+
+
+def check_graphics(data):
+    if len(data) > MAX:
+        refuse(f"more than {MAX} bytes")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        refuse("not UTF-8")
+    if text and not text.endswith("\n"):
+        refuse("the last line has no end")
+    for number, line in enumerate(text.split("\n")[:-1], 1):
+        if any(ord(c) < 32 and c != "\t" or ord(c) == 127 for c in line):
+            refuse(f"line {number} has a control character")
+        if len(line.encode()) >= 1000:
+            refuse(f"line {number} is longer than route.c reads")
+        if not (COMMENT.fullmatch(line) or RULE.fullmatch(line)):
+            refuse(f"line {number} is neither a comment nor NAME = kosm|software")
+    return text
+
+
+def write_graphics():
+    text = check_graphics(sys.stdin.buffer.read(MAX + 1))
+    folder = os.path.dirname(CONF)
+    os.makedirs(folder, mode=0o755, exist_ok=True)
+    temp = f"{CONF}.panel-{os.getpid()}"
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(temp, 0o644)
+        os.rename(temp, CONF)
+    except OSError as e:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        print(f"kosm-panel-helper: {CONF}: {e.strerror}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def fex(word):
+    if word not in ("on", "off"):
+        refuse("fex wants on or off")
+    try:
+        st = os.stat(FEX)
+    except OSError:
+        print(f"kosm-panel-helper: {FEX} is not there (kosm-mesa is not installed)", file=sys.stderr)
+        return 1
+    if st.st_uid != 0 or st.st_mode & 0o022:
+        refuse(f"{FEX} is not root's alone")
+    return subprocess.run([FEX, word], env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}).returncode
+
+
+def main(args):
+    os.umask(0o022)
+    if args == ["graphics"]:
+        return write_graphics()
+    if len(args) == 2 and args[0] == "fex":
+        return fex(args[1])
+    refuse("usage: kosm-panel-helper graphics < FILE | fex on|off")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Kosmodrom
+GenericName=Graphics settings
+Comment=See and change how this machine's programs reach the Mac's GPU
+Exec=guesthouse-kosm-panel
+Icon=video-display
+Terminal=false
+Categories=Settings;HardwareSettings;System;
+Keywords=GPU;Vulkan;FEX;graphics;
+StartupNotify=true
