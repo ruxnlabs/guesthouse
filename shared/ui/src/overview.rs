@@ -3,11 +3,11 @@
 use crate::components::{
     BtnKind, DivWhenExt, card, card_header, clickable_btn, notice_banner, pill_badge, setting_row,
 };
-use crate::model::{AppModel, MachineVm, UiAction};
-use crate::theme::Palette;
+use crate::model::{AppModel, MachineStatus, MachineVm, UiAction};
+use crate::theme::{Palette, with_alpha};
 use gpui::{
-    Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px, rgba,
 };
 
 fn stat_tile(label: &str, value: &str, detail: &str, p: &Palette) -> Div {
@@ -51,112 +51,7 @@ pub fn render_overview(
     p: &Palette,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
 ) -> Div {
-    let status_fg = if m.status.is_active() {
-        p.green
-    } else if m.status.is_busy_or_warning() {
-        p.amber
-    } else {
-        p.muted
-    };
-    let status_bg = if m.status.is_active() {
-        p.green_bg
-    } else if m.status.is_busy_or_warning() {
-        p.amber_bg
-    } else {
-        p.surface0
-    };
-
-    let name_stop = m.name.clone();
-    let name_start = m.name.clone();
-    let name_cancel = m.name.clone();
-    let e_hero = emit_clone();
-    let e_cancel = emit_clone();
-
-    let hero_btn = if m.can_stop {
-        clickable_btn("ov-stop", &m.stop_label, BtnKind::Primary, true, p, move |_, w, cx| {
-            e_hero(UiAction::StopMachine(name_stop.clone()), w, cx)
-        })
-    } else {
-        clickable_btn(
-            "ov-start",
-            "Start Machine",
-            BtnKind::Primary,
-            m.can_start,
-            p,
-            move |_, w, cx| e_hero(UiAction::StartMachine(name_start.clone()), w, cx),
-        )
-    };
-
-    let hero = card(p)
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(pill_badge(&m.status.label(), status_fg, status_bg, true))
-                .when(m.can_cancel_install, |d| {
-                    d.child(clickable_btn(
-                        "ov-cancel-install",
-                        "Cancel Install",
-                        BtnKind::Danger,
-                        true,
-                        p,
-                        move |_, w, cx| e_cancel(UiAction::CancelInstall(name_cancel.clone()), w, cx),
-                    ))
-                }),
-        )
-        .when(m.install_step.is_some(), |d| {
-            let step = m.install_step.clone().unwrap_or_default();
-            let detail = m.install_detail.clone().unwrap_or_default();
-            d.child(
-                div()
-                    .rounded(px(8.0))
-                    .bg(p.surface0)
-                    .p(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text)
-                            .child(step),
-                    )
-                    .when(!detail.is_empty(), |col| {
-                        col.child(div().text_size(px(11.5)).text_color(p.subtext).child(detail))
-                    }),
-            )
-        })
-        .child(
-            div()
-                .w_full()
-                .pt(px(8.0))
-                .flex()
-                .items_end()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(24.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(p.text)
-                                .child(m.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(p.subtext)
-                                .child(format!("{} · {}", m.system_label, m.graphics_summary)),
-                        ),
-                )
-                .child(hero_btn),
-        );
+    let hero = render_hero_preview(m, p, emit_clone);
 
     let grid = div()
         .w_full()
@@ -374,4 +269,350 @@ pub fn render_overview(
         col = col.child(notice_banner(banner, false, p));
     }
     col.child(hero).child(grid).child(connect_card).child(activity)
+}
+
+fn render_hero_preview(
+    m: &MachineVm,
+    p: &Palette,
+    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
+) -> Div {
+    let name_stop = m.name.clone();
+    let name_start = m.name.clone();
+    let name_screen = m.name.clone();
+    let name_card = m.name.clone();
+    let name_cancel = m.name.clone();
+    let e_stop = emit_clone();
+    let e_start = emit_clone();
+    let e_screen = emit_clone();
+    let e_card = emit_clone();
+    let e_cancel = emit_clone();
+
+    if m.status.is_active() {
+        let preview_fg = rgba(0xf2f4f8ff);
+        let preview_sub = rgba(0xb8bcc8ff);
+        let glass_win = rgba(0x161824d8);
+        let glass_bar = rgba(0x0d0f18e8);
+        let glass_border = rgba(0xffffff22);
+        let desktop_body = if m.is_windows {
+            div()
+                .flex_1()
+                .w_full()
+                .px(px(18.0))
+                .py(px(8.0))
+                .flex()
+                .flex_col()
+                .justify_between()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .w(px(240.0))
+                                .rounded(px(8.0))
+                                .bg(glass_win)
+                                .border_1()
+                                .border_color(glass_border)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h(px(20.0))
+                                        .px(px(8.0))
+                                        .bg(glass_bar)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(p.green))
+                                        .child(div().text_size(px(10.0)).text_color(preview_sub).child("GPU-PV Display")),
+                                )
+                                .child(
+                                    div()
+                                        .p(px(10.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(preview_fg).child(m.graphics_summary.clone()))
+                                        .child(div().text_size(px(10.5)).text_color(preview_sub).child(m.graphics_detail.clone())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(210.0))
+                                .rounded(px(8.0))
+                                .bg(glass_win)
+                                .border_1()
+                                .border_color(glass_border)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h(px(20.0))
+                                        .px(px(8.0))
+                                        .bg(glass_bar)
+                                        .flex()
+                                        .items_center()
+                                        .child(div().text_size(px(10.0)).text_color(preview_sub).child("Session")),
+                                )
+                                .child(
+                                    div()
+                                        .p(px(10.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(preview_fg).child(m.compute_summary.clone()))
+                                        .child(div().text_size(px(10.5)).text_color(preview_sub).child(m.network_detail.clone())),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .h(px(16.0))
+                                .px(px(12.0))
+                                .rounded_full()
+                                .bg(rgba(0x11121acc))
+                                .border_1()
+                                .border_color(glass_border)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(p.accent))
+                                .child(div().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(rgba(0xffffff44)))
+                                .child(div().w(px(8.0)).h(px(8.0)).rounded(px(2.0)).bg(rgba(0xffffff44))),
+                        ),
+                )
+        } else {
+            div()
+                .flex_1()
+                .w_full()
+                .px(px(18.0))
+                .py(px(8.0))
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(320.0))
+                        .rounded(px(8.0))
+                        .bg(glass_win)
+                        .border_1()
+                        .border_color(glass_border)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h(px(20.0))
+                                .px(px(8.0))
+                                .bg(glass_bar)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(p.green))
+                                .child(div().text_size(px(10.0)).text_color(preview_sub).child(format!("{} — Desktop", m.name))),
+                        )
+                        .child(
+                            div()
+                                .p(px(10.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(preview_fg).child(m.system_label.clone()))
+                                .child(div().text_size(px(10.5)).text_color(preview_sub).child(format!("{} · {}", m.graphics_summary, m.compute_summary))),
+                        ),
+                )
+        };
+
+        let mut card_box = div()
+            .id("hero-preview-card")
+            .w_full()
+            .h(px(244.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(p.border_strong)
+            .overflow_hidden()
+            .bg(if m.is_windows { rgba(0x0b1020ff) } else { rgba(0x0d1720ff) })
+            .flex()
+            .flex_col()
+            .justify_between()
+            .when(m.can_screen, |d| {
+                d.cursor(CursorStyle::PointingHand)
+                    .on_click(move |_, w, cx| e_card(UiAction::OpenScreen(name_card.clone()), w, cx))
+            })
+            .child(
+                div()
+                    .w_full()
+                    .px(px(16.0))
+                    .pt(px(12.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(pill_badge(&m.status.label(), p.green, rgba(0x111820dd), true))
+                    .when(m.can_screen, |d| {
+                        d.child(
+                            div()
+                                .px(px(9.0))
+                                .py(px(3.5))
+                                .rounded_full()
+                                .bg(rgba(0x11111bcc))
+                                .border_1()
+                                .border_color(glass_border)
+                                .text_size(px(11.0))
+                                .text_color(preview_fg)
+                                .child("Click to open screen ↗"),
+                        )
+                    }),
+            )
+            .child(desktop_body);
+
+        let btns = div()
+            .id("ov-hero-btns")
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .when(m.can_stop, |d| {
+                d.child(clickable_btn("ov-stop", &m.stop_label, BtnKind::Secondary, true, p, move |_, w, cx| {
+                    e_stop(UiAction::StopMachine(name_stop.clone()), w, cx)
+                }))
+            })
+            .child(clickable_btn(
+                "ov-open-screen",
+                "Open Screen",
+                BtnKind::Primary,
+                m.can_screen,
+                p,
+                move |_, w, cx| e_screen(UiAction::OpenScreen(name_screen.clone()), w, cx),
+            ));
+
+        card_box = card_box.child(
+            div()
+                .w_full()
+                .bg(rgba(0x08090fe6))
+                .border_t_1()
+                .border_color(glass_border)
+                .px(px(16.0))
+                .py(px(11.0))
+                .flex()
+                .items_end()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .child(div().text_size(px(22.0)).font_weight(FontWeight::BOLD).text_color(preview_fg).child(m.name.clone()))
+                        .child(div().text_size(px(12.5)).text_color(preview_sub).child(format!("{} · {}", m.system_label, m.graphics_summary))),
+                )
+                .child(btns),
+        );
+        return div().child(card_box);
+    }
+
+    if let MachineStatus::Installing { percent, label } = &m.status {
+        let pct = percent.unwrap_or(20).clamp(4, 100);
+        let step = m.install_step.clone().unwrap_or_else(|| label.clone());
+        return card(p)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(pill_badge(&m.status.label(), p.amber, p.amber_bg, true))
+                    .when(m.can_cancel_install, |d| {
+                        d.child(clickable_btn("ov-cancel-install", "Cancel Install", BtnKind::Danger, true, p, move |_, w, cx| {
+                            e_cancel(UiAction::CancelInstall(name_cancel.clone()), w, cx)
+                        }))
+                    }),
+            )
+            .child(
+                div()
+                    .rounded(px(8.0))
+                    .bg(p.surface0)
+                    .p(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(step))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(p.surface1)
+                            .overflow_hidden()
+                            .child(div().h_full().w(gpui::relative(f32::from(pct) / 100.0)).bg(p.accent)),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(div().text_size(px(22.0)).font_weight(FontWeight::BOLD).text_color(p.text).child(m.name.clone()))
+                            .child(div().text_size(px(12.5)).text_color(p.subtext).child(format!("{} · {}", m.system_label, m.graphics_summary))),
+                    ),
+            );
+    }
+
+    let status_fg = if m.status.is_busy_or_warning() { p.amber } else { p.muted };
+    let status_bg = if m.status.is_busy_or_warning() { p.amber_bg } else { p.surface0 };
+    let hero_btn = if m.can_stop {
+        clickable_btn("ov-stop", &m.stop_label, BtnKind::Secondary, true, p, move |_, w, cx| {
+            e_stop(UiAction::StopMachine(name_stop.clone()), w, cx)
+        })
+    } else {
+        clickable_btn("ov-start", "Start Machine", BtnKind::Primary, m.can_start, p, move |_, w, cx| {
+            e_start(UiAction::StartMachine(name_start.clone()), w, cx)
+        })
+    };
+
+    card(p)
+        .child(
+            div()
+                .w_full()
+                .h(px(74.0))
+                .rounded(px(9.0))
+                .bg(with_alpha(if p.is_dark { 0x050507 } else { 0xdce0e8 }, 0.65))
+                .border_1()
+                .border_color(p.border)
+                .px(px(14.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(pill_badge(&m.status.label(), status_fg, status_bg, false))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(p.muted)
+                        .child("Start this machine to open its screen preview"),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .pt(px(4.0))
+                .flex()
+                .items_end()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(div().text_size(px(22.0)).font_weight(FontWeight::BOLD).text_color(p.text).child(m.name.clone()))
+                        .child(div().text_size(px(12.5)).text_color(p.subtext).child(format!("{} · {}", m.system_label, m.graphics_summary))),
+                )
+                .child(hero_btn),
+        )
 }

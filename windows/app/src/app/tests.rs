@@ -452,6 +452,7 @@ fn test_main(machines: Vec<Machine>) -> Main {
         theme: ThemeFlavor::default(),
         accent: AccentColor::default(),
         backdrop: BackdropMode::default(),
+        custom_theme: CustomThemeColors::default(),
         live: false,
         viewing: None,
         looking: None,

@@ -25,7 +25,7 @@ pub use model::{
     SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId, ToastVm, UiAction,
 };
 pub use text_input::TextFieldId;
-pub use theme::{AccentColor, BackdropMode, Palette, ThemeFlavor, resolve_flavor};
+pub use theme::{AccentColor, BackdropMode, CustomThemeColors, Palette, ThemeFlavor, resolve_flavor};
 pub use view::GuesthouseView;
 
 use gpui::{

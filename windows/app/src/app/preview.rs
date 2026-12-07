@@ -73,10 +73,9 @@ pub fn stage(main: &mut Main) {
     main.updater = Arc::new(Fake::finding(Fetched::Unreached));
     main.updates = Updates::new(true, guesthouse_control::WINDOWS_VERSION).with_stand_in_key();
     main.theme = match std::env::var(THEME).as_deref() {
-        Ok("light") | Ok("latte") => ThemeFlavor::Latte,
-        Ok("dark") | Ok("espresso") => ThemeFlavor::Espresso,
-        Ok("mocha") => ThemeFlavor::Mocha,
-        Ok("macchiato") => ThemeFlavor::Macchiato,
+        Ok("light") | Ok("latte") => ThemeFlavor::Light,
+        Ok("dark") | Ok("espresso") | Ok("mocha") | Ok("macchiato") => ThemeFlavor::Dark,
+        Ok("custom") => ThemeFlavor::Custom,
         _ => ThemeFlavor::System,
     };
     main.seen = Ok(status());

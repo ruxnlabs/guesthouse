@@ -12,22 +12,15 @@
 
 use std::path::{Path, PathBuf};
 
-use guesthouse_ui::{AccentColor, BackdropMode, ThemeFlavor};
+use guesthouse_ui::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
 use serde::{Deserialize, Serialize};
 
 /// The file's name, in the app's folder.
 const FILE: &str = "app-settings.json";
 
-/// Parses a persisted theme string, accepting both current flavors and legacy light/dark values.
+/// Parses a persisted theme string, accepting both current and legacy flavor names.
 fn parse_theme(value: &serde_json::Value) -> Option<ThemeFlavor> {
-    if let Ok(flavor) = ThemeFlavor::deserialize(value) {
-        return Some(flavor);
-    }
-    match value.as_str()? {
-        "light" => Some(ThemeFlavor::Latte),
-        "dark" => Some(ThemeFlavor::Espresso),
-        _ => None,
-    }
+    ThemeFlavor::from_id(value.as_str()?)
 }
 
 /// What the app does when a look finds a newer Guesthouse. It never installs one by itself.
@@ -64,6 +57,7 @@ pub struct Preferences {
     pub theme: ThemeFlavor,
     pub accent: AccentColor,
     pub backdrop: BackdropMode,
+    pub custom_theme: CustomThemeColors,
 }
 
 impl Default for Preferences {
@@ -74,6 +68,7 @@ impl Default for Preferences {
             theme: ThemeFlavor::System,
             accent: AccentColor::Blue,
             backdrop: BackdropMode::FrostedGlass,
+            custom_theme: CustomThemeColors::default(),
         }
     }
 }
@@ -101,6 +96,9 @@ impl Preferences {
         }
         if let Some(Ok(backdrop)) = fields.get("backdrop").map(BackdropMode::deserialize) {
             preferences.backdrop = backdrop;
+        }
+        if let Some(Ok(custom)) = fields.get("custom_theme").map(CustomThemeColors::deserialize) {
+            preferences.custom_theme = custom;
         }
         preferences
     }
@@ -147,9 +145,10 @@ mod tests {
             Preferences {
                 look_by_itself: false,
                 when_out: WhenOut::Tell,
-                theme: ThemeFlavor::Espresso,
+                theme: ThemeFlavor::Dark,
                 accent: AccentColor::Blue,
                 backdrop: BackdropMode::FrostedGlass,
+                custom_theme: CustomThemeColors::default(),
             }
         );
         let read = Preferences::parse(
@@ -159,10 +158,10 @@ mod tests {
             read,
             Preferences { look_by_itself: false, ..Preferences::default() }
         );
-        let read = Preferences::parse(r#"{"look_by_itself": "no", "theme": "light"}"#);
+        let read = Preferences::parse(r#"{"look_by_itself": "no", "theme": "latte"}"#);
         assert_eq!(
             read,
-            Preferences { theme: ThemeFlavor::Latte, ..Preferences::default() }
+            Preferences { theme: ThemeFlavor::Light, ..Preferences::default() }
         );
     }
 
@@ -174,16 +173,23 @@ mod tests {
         let chosen = Preferences {
             look_by_itself: false,
             when_out: WhenOut::Tell,
-            theme: ThemeFlavor::Macchiato,
+            theme: ThemeFlavor::Custom,
             accent: AccentColor::Mauve,
             backdrop: BackdropMode::Subtle,
+            custom_theme: CustomThemeColors {
+                bg: "#101018".into(),
+                surface: "#1a1a24".into(),
+                text: "#ffffff".into(),
+                accent: "#cba6f7".into(),
+            },
         };
         chosen.write(&folder).unwrap();
         assert_eq!(Preferences::read(&folder), chosen);
         let text = std::fs::read_to_string(folder.join(FILE)).unwrap();
-        assert!(text.contains(r#""theme": "macchiato""#), "{text}");
+        assert!(text.contains(r#""theme": "custom""#), "{text}");
         assert!(text.contains(r#""accent": "mauve""#), "{text}");
         assert!(text.contains(r#""backdrop": "subtle""#), "{text}");
+        assert!(text.contains("#101018"), "{text}");
         assert!(!folder.join(format!("{FILE}.new")).exists(), "the step's own file is renamed over it");
         std::fs::remove_dir_all(&folder).unwrap();
     }

@@ -5,7 +5,7 @@ use crate::components::{
 };
 use crate::model::{AppModel, DialogVm, PaletteVm, SettingsVm, UiAction};
 use crate::text_input::{FieldFocus, TextFieldId};
-use crate::theme::{AccentColor, BackdropMode, Palette, ThemeFlavor};
+use crate::theme::{AccentColor, BackdropMode, Palette, ThemeFlavor, parse_hex_rgb, with_alpha};
 use gpui::{
     CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, div, px,
@@ -142,7 +142,9 @@ pub fn render_palette_modal(
 pub fn render_settings_modal(
     model: &AppModel,
     st: &SettingsVm,
+    focus: FieldFocus,
     p: &Palette,
+    on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
 ) -> Div {
     let e_close = emit_clone();
@@ -160,10 +162,9 @@ pub fn render_settings_modal(
     let mut theme_row = div().flex().items_center().justify_end().gap(px(4.0));
     for fl in [
         ThemeFlavor::System,
-        ThemeFlavor::Espresso,
-        ThemeFlavor::Mocha,
-        ThemeFlavor::Macchiato,
-        ThemeFlavor::Latte,
+        ThemeFlavor::Dark,
+        ThemeFlavor::Light,
+        ThemeFlavor::Custom,
     ] {
         let active = model.theme == fl;
         let e = emit_clone();
@@ -268,8 +269,64 @@ pub fn render_settings_modal(
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .child(setting_row("Theme", "Palette across sidebar and cards", theme_row.into_any_element(), p))
-        .child(setting_row("Accent", "Active highlight color", accent_row.into_any_element(), p))
+        .child(setting_row("Theme", "Appearance across sidebar and cards", theme_row.into_any_element(), p));
+
+    if model.theme == ThemeFlavor::Custom {
+        let ct = &model.custom_theme;
+        let e_pd = emit_clone();
+        let e_pl = emit_clone();
+        let color_ctrl = |id: &'static str, field: TextFieldId, val: &str, hint: &'static str| {
+            let parsed = parse_hex_rgb(val);
+            let swatch = div()
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded(px(6.0))
+                .flex_shrink_0()
+                .border_1()
+                .border_color(if parsed.is_some() { p.border_strong } else { p.red })
+                .bg(parsed.map(|c| with_alpha(c, 1.0)).unwrap_or(p.surface0));
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(swatch)
+                .child(div().w(px(120.0)).child(text_field_box(
+                    id,
+                    field,
+                    val,
+                    hint,
+                    focus,
+                    p,
+                    on_focus_field.clone(),
+                )))
+                .into_any_element()
+        };
+        scroll = scroll
+            .child(setting_row(
+                "Custom starter preset",
+                "Enter #RRGGBB hex colors below or reset to a starter palette",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(clickable_btn("st-ct-dark", "Start from Dark", BtnKind::Secondary, true, p, move |_, w, cx| {
+                        e_pd(UiAction::ApplyCustomThemePreset("dark".into()), w, cx)
+                    }))
+                    .child(clickable_btn("st-ct-light", "Start from Light", BtnKind::Secondary, true, p, move |_, w, cx| {
+                        e_pl(UiAction::ApplyCustomThemePreset("light".into()), w, cx)
+                    }))
+                    .into_any_element(),
+                p,
+            ))
+            .child(setting_row("Background color", "Main window & sidebar base (#RRGGBB)", color_ctrl("st-c-bg", TextFieldId::CustomBgColor, &ct.bg, "#050507"), p))
+            .child(setting_row("Surface / card color", "Cards and popups (#RRGGBB)", color_ctrl("st-c-surf", TextFieldId::CustomSurfaceColor, &ct.surface, "#111116"), p))
+            .child(setting_row("Text color", "Primary readable text (#RRGGBB)", color_ctrl("st-c-text", TextFieldId::CustomTextColor, &ct.text, "#f2f4f8"), p))
+            .child(setting_row("Accent color", "Active buttons and highlights (#RRGGBB)", color_ctrl("st-c-acc", TextFieldId::CustomAccentColor, &ct.accent, "#89b4fa"), p));
+    } else {
+        scroll = scroll.child(setting_row("Accent", "Active highlight color", accent_row.into_any_element(), p));
+    }
+
+    scroll = scroll
         .child(setting_row("Backdrop", "Desktop frosted glass translucency", backdrop_row.into_any_element(), p))
         .child(setting_row(
             "Launch with Windows",

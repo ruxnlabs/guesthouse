@@ -61,6 +61,7 @@ pub fn build(main: &Main) -> AppModel {
         theme: main.theme,
         accent: main.accent,
         backdrop: main.backdrop,
+        custom_theme: main.custom_theme.clone(),
         toast: main.news.as_ref().map(|n| ToastVm {
             message: n.text.clone(),
             is_error: n.bad,

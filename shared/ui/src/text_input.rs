@@ -14,6 +14,10 @@ pub enum TextFieldId {
     PortForwardGuest,
     ReportNote,
     ReportContact,
+    CustomBgColor,
+    CustomSurfaceColor,
+    CustomTextColor,
+    CustomAccentColor,
 }
 
 /// Active focus and selection state passed to text-field renderers.

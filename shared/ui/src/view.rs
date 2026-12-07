@@ -89,6 +89,10 @@ impl GuesthouseView {
                         | TextFieldId::NewMachineShareFolder
                         | TextFieldId::ReportNote
                         | TextFieldId::ReportContact
+                        | TextFieldId::CustomBgColor
+                        | TextFieldId::CustomSurfaceColor
+                        | TextFieldId::CustomTextColor
+                        | TextFieldId::CustomAccentColor
                 )
             )
         {
@@ -231,6 +235,7 @@ impl Render for GuesthouseView {
             self.model.theme,
             self.model.accent,
             self.model.backdrop,
+            &self.model.custom_theme,
             os_appearance,
         );
         let entity = cx.entity().clone();
@@ -419,7 +424,14 @@ impl Render for GuesthouseView {
                 emit_factory,
             ))
         } else if self.model.settings.open {
-            Some(render_settings_modal(&self.model, &self.model.settings, &p, emit_factory))
+            Some(render_settings_modal(
+                &self.model,
+                &self.model.settings,
+                focus,
+                &p,
+                focus_cb,
+                emit_factory,
+            ))
         } else if self.model.report.open {
             Some(render_report_modal(
                 &self.model.report,
@@ -535,6 +547,10 @@ fn read_field_from_model(model: &AppModel, field: TextFieldId) -> String {
         TextFieldId::NewMachineShareFolder => model.new_machine.share_folder.clone(),
         TextFieldId::ReportNote => model.report.note.clone(),
         TextFieldId::ReportContact => model.report.contact.clone(),
+        TextFieldId::CustomBgColor => model.custom_theme.bg.clone(),
+        TextFieldId::CustomSurfaceColor => model.custom_theme.surface.clone(),
+        TextFieldId::CustomTextColor => model.custom_theme.text.clone(),
+        TextFieldId::CustomAccentColor => model.custom_theme.accent.clone(),
         TextFieldId::SnapshotName => model
             .current_machine()
             .map(|m| m.storage.snapshot_name_input.clone())
@@ -560,6 +576,10 @@ fn write_field_in_model(model: &mut AppModel, field: TextFieldId, value: String)
         TextFieldId::NewMachineShareFolder => model.new_machine.share_folder = value,
         TextFieldId::ReportNote => model.report.note = value,
         TextFieldId::ReportContact => model.report.contact = value,
+        TextFieldId::CustomBgColor => model.custom_theme.bg = value,
+        TextFieldId::CustomSurfaceColor => model.custom_theme.surface = value,
+        TextFieldId::CustomTextColor => model.custom_theme.text = value,
+        TextFieldId::CustomAccentColor => model.custom_theme.accent = value,
         TextFieldId::SnapshotName => {
             if let Some(m) = selected_machine_mut(model) {
                 m.storage.snapshot_name_input = value;

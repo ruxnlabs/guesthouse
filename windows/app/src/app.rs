@@ -15,7 +15,7 @@ use guesthouse_control::{
     Answer, Bridging, Card, CardInfo, Event, HyperV, Machine, NetworkMode, ShareInfo, State, System,
 };
 use guesthouse_remote_view_core::share::ShareState;
-use guesthouse_ui::{AccentColor, BackdropMode, ThemeFlavor};
+use guesthouse_ui::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
 
 use crate::bridge::{self, Job, Looking, Seen, Watch, Window};
 use crate::console::Console;
@@ -247,6 +247,7 @@ pub struct Main {
     pub theme: ThemeFlavor,
     pub accent: AccentColor,
     pub backdrop: BackdropMode,
+    pub custom_theme: CustomThemeColors,
     live: bool,
     pub viewing: Option<Viewing>,
     looking: Option<Looking>,
@@ -314,6 +315,7 @@ impl Main {
             theme: preferences.theme,
             accent: preferences.accent,
             backdrop: preferences.backdrop,
+            custom_theme: preferences.custom_theme.clone(),
             preferences,
             opens_at_sign_in: live && crate::system::opens_at_sign_in(),
             installed,

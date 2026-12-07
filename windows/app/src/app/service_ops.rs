@@ -624,6 +624,7 @@ impl Main {
         self.theme = self.preferences.theme;
         self.accent = self.preferences.accent;
         self.backdrop = self.preferences.backdrop;
+        self.custom_theme = self.preferences.custom_theme.clone();
         self.updates.download_by_itself = self.preferences.when_out == WhenOut::Download;
         if !self.live {
             return;

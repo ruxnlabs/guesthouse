@@ -1,23 +1,21 @@
-//! Catppuccin color palettes and backdrop modes for the shared GPUI interface.
+//! Color themes, user-customizable palettes, and backdrop modes for the shared GPUI interface.
 
 use gpui::{Rgba, WindowAppearance, WindowBackgroundAppearance, rgba};
 use serde::{Deserialize, Serialize};
 
-/// Base Catppuccin flavor preference.
+/// Base theme preference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeFlavor {
     /// Follow the operating system's light or dark appearance.
     #[default]
     System,
-    /// Deep dark Espresso palette (default dark theme).
-    Espresso,
-    /// Dark Mocha palette.
-    Mocha,
-    /// Medium-dark Macchiato palette.
-    Macchiato,
-    /// Light Latte palette.
-    Latte,
+    /// Deep OLED dark palette.
+    Dark,
+    /// Clean light palette.
+    Light,
+    /// User-defined hex color palette.
+    Custom,
 }
 
 impl ThemeFlavor {
@@ -25,36 +23,95 @@ impl ThemeFlavor {
     pub fn label(self) -> &'static str {
         match self {
             Self::System => "System",
-            Self::Espresso => "Espresso",
-            Self::Mocha => "Mocha",
-            Self::Macchiato => "Macchiato",
-            Self::Latte => "Latte",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::Custom => "Custom",
         }
     }
 
-    /// Parses a flavor id used by actions or preferences.
+    /// Parses a flavor id used by actions or persisted preferences (including legacy names).
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
             "system" => Some(Self::System),
-            "espresso" => Some(Self::Espresso),
-            "mocha" => Some(Self::Mocha),
-            "macchiato" => Some(Self::Macchiato),
-            "latte" => Some(Self::Latte),
+            "dark" | "espresso" | "mocha" | "macchiato" => Some(Self::Dark),
+            "light" | "latte" => Some(Self::Light),
+            "custom" => Some(Self::Custom),
             _ => None,
         }
     }
 }
 
-/// Primary accent color within the Catppuccin palette.
+/// User-defined custom theme hex colors persisted in preferences.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomThemeColors {
+    pub bg: String,
+    pub surface: String,
+    pub text: String,
+    pub accent: String,
+}
+
+impl CustomThemeColors {
+    /// Default OLED dark starter hex palette.
+    pub fn dark_preset() -> Self {
+        Self {
+            bg: "#050507".into(),
+            surface: "#111116".into(),
+            text: "#f2f4f8".into(),
+            accent: "#89b4fa".into(),
+        }
+    }
+
+    /// Light starter hex palette.
+    pub fn light_preset() -> Self {
+        Self {
+            bg: "#eff1f5".into(),
+            surface: "#ffffff".into(),
+            text: "#4c4f69".into(),
+            accent: "#1e66f5".into(),
+        }
+    }
+}
+
+impl Default for CustomThemeColors {
+    fn default() -> Self {
+        Self::dark_preset()
+    }
+}
+
+/// Parses `#RRGGBB` or `RRGGBB` into a 24-bit RGB integer.
+pub fn parse_hex_rgb(input: &str) -> Option<u32> {
+    let trimmed = input.trim().strip_prefix('#').unwrap_or(input.trim());
+    if trimmed.len() != 6 || !trimmed.is_ascii() {
+        return None;
+    }
+    u32::from_str_radix(trimmed, 16).ok()
+}
+
+fn blend_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |shift: u32| -> u32 {
+        let ca = ((a >> shift) & 0xff) as f32;
+        let cb = ((b >> shift) & 0xff) as f32;
+        (ca + (cb - ca) * t).round().clamp(0.0, 255.0) as u32
+    };
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+fn luma(rgb: u32) -> f32 {
+    let r = ((rgb >> 16) & 0xff) as f32 / 255.0;
+    let g = ((rgb >> 8) & 0xff) as f32 / 255.0;
+    let b = (rgb & 0xff) as f32 / 255.0;
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Primary accent color for built-in Dark/Light palettes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AccentColor {
-    /// Catppuccin Blue.
     #[default]
     Blue,
-    /// Catppuccin Mauve.
     Mauve,
-    /// Catppuccin Lavender.
     Lavender,
 }
 
@@ -78,7 +135,7 @@ pub enum BackdropMode {
     FrostedGlass,
     /// Blurred backdrop with higher surface opacity.
     Subtle,
-    /// Opaque Catppuccin surface without blur.
+    /// Opaque surface without blur.
     Solid,
 }
 
@@ -101,18 +158,18 @@ impl BackdropMode {
     }
 }
 
-/// Resolves `ThemeFlavor::System` into a concrete Catppuccin palette using OS appearance.
+/// Resolves `ThemeFlavor::System` into `Dark` or `Light` using OS appearance.
 pub fn resolve_flavor(flavor: ThemeFlavor, os: WindowAppearance) -> ThemeFlavor {
     match flavor {
         ThemeFlavor::System => match os {
-            WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeFlavor::Latte,
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeFlavor::Espresso,
+            WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeFlavor::Light,
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeFlavor::Dark,
         },
         explicit => explicit,
     }
 }
 
-/// Concrete RGBA colors computed from a resolved flavor, accent, and backdrop mode.
+/// Concrete RGBA colors computed from the active flavor, accent, backdrop, and optional custom colors.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub is_dark: bool,
@@ -159,7 +216,7 @@ struct FlavorTokens {
     on_accent: u32,
 }
 
-const ESPRESSO: FlavorTokens = FlavorTokens {
+const DARK: FlavorTokens = FlavorTokens {
     is_dark: true,
     mantle: 0x050507,
     base: 0x09090c,
@@ -167,8 +224,8 @@ const ESPRESSO: FlavorTokens = FlavorTokens {
     surface0: 0x191920,
     surface1: 0x24242e,
     text: 0xf2f4f8,
-    subtext: 0xb8bcc8,
-    muted: 0x7c808e,
+    subtext: 0xc8ccd8,
+    muted: 0x9095a5,
     blue: 0x89b4fa,
     mauve: 0xcba6f7,
     lavender: 0xb4befe,
@@ -178,45 +235,7 @@ const ESPRESSO: FlavorTokens = FlavorTokens {
     on_accent: 0x050507,
 };
 
-const MOCHA: FlavorTokens = FlavorTokens {
-    is_dark: true,
-    mantle: 0x181825,
-    base: 0x1e1e2e,
-    card: 0x262738,
-    surface0: 0x313244,
-    surface1: 0x45475a,
-    text: 0xcdd6f4,
-    subtext: 0xa6adc8,
-    muted: 0x7f849c,
-    blue: 0x89b4fa,
-    mauve: 0xcba6f7,
-    lavender: 0xb4befe,
-    green: 0xa6e3a1,
-    amber: 0xf9e2af,
-    red: 0xf38ba8,
-    on_accent: 0x11111b,
-};
-
-const MACCHIATO: FlavorTokens = FlavorTokens {
-    is_dark: true,
-    mantle: 0x1e2030,
-    base: 0x24273a,
-    card: 0x2b2f45,
-    surface0: 0x363a4f,
-    surface1: 0x494d64,
-    text: 0xcad3f5,
-    subtext: 0xa5adcb,
-    muted: 0x8087a2,
-    blue: 0x8aadf4,
-    mauve: 0xc6a0f6,
-    lavender: 0xb7bdf8,
-    green: 0xa6da95,
-    amber: 0xeed49f,
-    red: 0xed8796,
-    on_accent: 0x181926,
-};
-
-const LATTE: FlavorTokens = FlavorTokens {
+const LIGHT: FlavorTokens = FlavorTokens {
     is_dark: false,
     mantle: 0xe6e9ef,
     base: 0xeff1f5,
@@ -235,46 +254,75 @@ const LATTE: FlavorTokens = FlavorTokens {
     on_accent: 0xffffff,
 };
 
-fn with_alpha(rgb: u32, alpha: f32) -> Rgba {
+/// Converts 24-bit RGB + 0..1 alpha into a GPUI [`Rgba`].
+pub fn with_alpha(rgb: u32, alpha: f32) -> Rgba {
     let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
     rgba((rgb << 8) | a)
 }
 
 impl Palette {
-    /// Builds a resolved palette for the selected flavor, accent, backdrop, and OS appearance.
+    /// Builds a resolved palette for the selected flavor, accent, backdrop, custom colors, and OS appearance.
     pub fn build(
         flavor: ThemeFlavor,
         accent: AccentColor,
         backdrop: BackdropMode,
+        custom: &CustomThemeColors,
         os: WindowAppearance,
     ) -> Self {
         let resolved = resolve_flavor(flavor, os);
-        let t = match resolved {
-            ThemeFlavor::Mocha => &MOCHA,
-            ThemeFlavor::Macchiato => &MACCHIATO,
-            ThemeFlavor::Latte => &LATTE,
-            ThemeFlavor::Espresso | ThemeFlavor::System => &ESPRESSO,
-        };
-        let accent_rgb = match accent {
-            AccentColor::Blue => t.blue,
-            AccentColor::Mauve => t.mauve,
-            AccentColor::Lavender => t.lavender,
+        let custom_tokens;
+        let (t, accent_rgb): (&FlavorTokens, u32) = match resolved {
+            ThemeFlavor::Light => (
+                &LIGHT,
+                match accent {
+                    AccentColor::Blue => LIGHT.blue,
+                    AccentColor::Mauve => LIGHT.mauve,
+                    AccentColor::Lavender => LIGHT.lavender,
+                },
+            ),
+            ThemeFlavor::Dark | ThemeFlavor::System => (
+                &DARK,
+                match accent {
+                    AccentColor::Blue => DARK.blue,
+                    AccentColor::Mauve => DARK.mauve,
+                    AccentColor::Lavender => DARK.lavender,
+                },
+            ),
+            ThemeFlavor::Custom => {
+                let base = parse_hex_rgb(&custom.bg).unwrap_or(DARK.mantle);
+                let is_dark = luma(base) < 0.5;
+                let ref_tok = if is_dark { &DARK } else { &LIGHT };
+                let card = parse_hex_rgb(&custom.surface).unwrap_or(ref_tok.card);
+                let text = parse_hex_rgb(&custom.text).unwrap_or(ref_tok.text);
+                let custom_accent = parse_hex_rgb(&custom.accent).unwrap_or(ref_tok.blue);
+                let mantle = blend_rgb(base, if is_dark { 0x000000 } else { 0xd0d4de }, 0.25);
+                custom_tokens = FlavorTokens {
+                    is_dark,
+                    mantle,
+                    base,
+                    card,
+                    surface0: blend_rgb(card, text, 0.08),
+                    surface1: blend_rgb(card, text, 0.16),
+                    text,
+                    subtext: blend_rgb(text, base, 0.28),
+                    muted: blend_rgb(text, base, 0.50),
+                    blue: custom_accent,
+                    mauve: custom_accent,
+                    lavender: custom_accent,
+                    green: ref_tok.green,
+                    amber: ref_tok.amber,
+                    red: ref_tok.red,
+                    on_accent: if luma(custom_accent) < 0.55 { 0xffffff } else { 0x050507 },
+                };
+                (&custom_tokens, custom_accent)
+            }
         };
 
-        // Dark FrostedGlass keeps enough surface density so bright and muted text stays legible
-        // over Windows acrylic compositing.
         let (sidebar_a, main_a, card_a, surf0_a, modal_a) = match (backdrop, t.is_dark) {
             (BackdropMode::FrostedGlass, true) => (0.78, 0.82, 0.76, 0.80, 0.90),
             (BackdropMode::FrostedGlass, false) => (0.74, 0.80, 0.76, 0.78, 0.90),
             (BackdropMode::Subtle, _) => (0.91, 0.94, 0.92, 0.92, 0.96),
             (BackdropMode::Solid, _) => (1.0, 1.0, 1.0, 1.0, 1.0),
-        };
-
-        let (subtext_rgb, muted_rgb) = match (backdrop, resolved) {
-            (BackdropMode::FrostedGlass, ThemeFlavor::Espresso) => (0xc8ccd8, 0x9095a5),
-            (BackdropMode::FrostedGlass, ThemeFlavor::Mocha) => (0xbac2de, 0x9399b2),
-            (BackdropMode::FrostedGlass, ThemeFlavor::Macchiato) => (0xb8c0e0, 0x939ab7),
-            _ => (t.subtext, t.muted),
         };
 
         let (border_rgb, border_a, border_strong_a, hover_rgb, hover_a) = if t.is_dark {
@@ -294,8 +342,8 @@ impl Palette {
             border: with_alpha(border_rgb, border_a),
             border_strong: with_alpha(border_rgb, border_strong_a),
             text: with_alpha(t.text, 1.0),
-            subtext: with_alpha(subtext_rgb, 1.0),
-            muted: with_alpha(muted_rgb, 1.0),
+            subtext: with_alpha(t.subtext, 1.0),
+            muted: with_alpha(t.muted, 1.0),
             accent: with_alpha(accent_rgb, 1.0),
             accent_bg: with_alpha(accent_rgb, if t.is_dark { 0.18 } else { 0.14 }),
             on_accent: with_alpha(t.on_accent, 1.0),
@@ -322,24 +370,26 @@ mod tests {
     fn system_flavor_follows_os_appearance() {
         assert_eq!(
             resolve_flavor(ThemeFlavor::System, WindowAppearance::Light),
-            ThemeFlavor::Latte
+            ThemeFlavor::Light
         );
         assert_eq!(
             resolve_flavor(ThemeFlavor::System, WindowAppearance::VibrantDark),
-            ThemeFlavor::Espresso
+            ThemeFlavor::Dark
         );
         assert_eq!(
-            resolve_flavor(ThemeFlavor::Macchiato, WindowAppearance::Light),
-            ThemeFlavor::Macchiato
+            resolve_flavor(ThemeFlavor::Custom, WindowAppearance::Light),
+            ThemeFlavor::Custom
         );
     }
 
     #[test]
     fn frosted_dark_maintains_legible_opacity() {
+        let custom = CustomThemeColors::default();
         let p = Palette::build(
-            ThemeFlavor::Espresso,
+            ThemeFlavor::Dark,
             AccentColor::Blue,
             BackdropMode::FrostedGlass,
+            &custom,
             WindowAppearance::Dark,
         );
         assert!(p.is_dark);
@@ -347,12 +397,36 @@ mod tests {
         assert!(p.main_bg.a >= 0.80);
 
         let solid = Palette::build(
-            ThemeFlavor::Latte,
+            ThemeFlavor::Light,
             AccentColor::Mauve,
             BackdropMode::Solid,
+            &custom,
             WindowAppearance::Light,
         );
         assert!(!solid.is_dark);
         assert_eq!(solid.main_bg.a, 1.0);
+    }
+
+    #[test]
+    fn custom_theme_parses_hex_and_infers_dark_or_light() {
+        assert_eq!(parse_hex_rgb("#89b4fa"), Some(0x89b4fa));
+        assert_eq!(parse_hex_rgb("112233"), Some(0x112233));
+        assert_eq!(parse_hex_rgb("#123"), None);
+
+        let light_custom = CustomThemeColors {
+            bg: "#fafafa".into(),
+            surface: "#ffffff".into(),
+            text: "#111111".into(),
+            accent: "#ff5500".into(),
+        };
+        let p = Palette::build(
+            ThemeFlavor::Custom,
+            AccentColor::Blue,
+            BackdropMode::Solid,
+            &light_custom,
+            WindowAppearance::Dark,
+        );
+        assert!(!p.is_dark);
+        assert_eq!(p.accent, with_alpha(0xff5500, 1.0));
     }
 }

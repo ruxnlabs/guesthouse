@@ -68,6 +68,14 @@ impl Main {
             UiAction::SetTheme(theme) => self.prefer(|p| p.theme = theme),
             UiAction::SetAccent(accent) => self.prefer(|p| p.accent = accent),
             UiAction::SetBackdrop(backdrop) => self.prefer(|p| p.backdrop = backdrop),
+            UiAction::ApplyCustomThemePreset(id) => {
+                let next = if id == "light" {
+                    guesthouse_ui::CustomThemeColors::light_preset()
+                } else {
+                    guesthouse_ui::CustomThemeColors::dark_preset()
+                };
+                self.prefer(|p| p.custom_theme = next);
+            }
             UiAction::ToggleAppAutostart => self.set_sign_in(!self.opens_at_sign_in),
             UiAction::ToggleAutoUpdate => {
                 let next = !self.preferences.look_by_itself;
@@ -425,6 +433,10 @@ impl Main {
             TextFieldId::PortForwardGuest => self.pending_fwd_guest = value,
             TextFieldId::ReportNote => self.report.what = value,
             TextFieldId::ReportContact => self.report.contact = value,
+            TextFieldId::CustomBgColor => self.prefer(|p| p.custom_theme.bg = value),
+            TextFieldId::CustomSurfaceColor => self.prefer(|p| p.custom_theme.surface = value),
+            TextFieldId::CustomTextColor => self.prefer(|p| p.custom_theme.text = value),
+            TextFieldId::CustomAccentColor => self.prefer(|p| p.custom_theme.accent = value),
         }
     }
 

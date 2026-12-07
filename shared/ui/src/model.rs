@@ -1,7 +1,7 @@
 //! Pure view-model types and user action events exchanged between the host backend and GPUI.
 
 use crate::text_input::TextFieldId;
-use crate::theme::{AccentColor, BackdropMode, ThemeFlavor};
+use crate::theme::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
 
 /// Top segmented tabs for a selected machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -464,6 +464,7 @@ pub struct AppModel {
     pub theme: ThemeFlavor,
     pub accent: AccentColor,
     pub backdrop: BackdropMode,
+    pub custom_theme: CustomThemeColors,
     pub toast: Option<ToastVm>,
     pub new_machine: NewMachineVm,
     pub palette: PaletteVm,
@@ -514,6 +515,7 @@ pub enum UiAction {
     SetTheme(ThemeFlavor),
     SetAccent(AccentColor),
     SetBackdrop(BackdropMode),
+    ApplyCustomThemePreset(String),
     ToggleAppAutostart,
     ToggleAutoUpdate,
     SetWhenOut(String),
