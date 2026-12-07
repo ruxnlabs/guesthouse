@@ -7,8 +7,8 @@ use crate::model::{AppModel, DialogVm, PaletteVm, ReportVm, SettingsVm, UiAction
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::{AccentColor, BackdropMode, Palette, ThemeFlavor};
 use gpui::{
-    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
 /// Renders the Ctrl+K command palette overlay.
@@ -16,11 +16,18 @@ pub fn render_palette_modal(
     pal: &PaletteVm,
     focus: FieldFocus,
     p: &Palette,
-    on_focus_field: impl Fn(TextFieldId, &mut gpui::App) + Clone + 'static,
+    on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
 ) -> Div {
     let e_close = emit_clone();
-    let mut rows = div().w_full().max_h(px(320.0)).flex().flex_col().gap(px(4.0)).overflow_hidden();
+    let mut rows = div()
+        .id("pal-rows")
+        .w_full()
+        .max_h(px(320.0))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(4.0));
 
     for (idx, entry) in pal.entries.iter().take(12).enumerate() {
         let selected = idx == pal.selected;
@@ -103,7 +110,8 @@ pub fn render_palette_modal(
         .flex()
         .flex_col()
         .gap(px(10.0))
-        .on_click(|_, _, _| {})
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .flex()
@@ -140,8 +148,14 @@ pub fn render_settings_modal(
     let e_auto = emit_clone();
     let e_look = emit_clone();
 
-    let mut theme_row = div().flex().items_center().gap(px(4.0));
-    for fl in [ThemeFlavor::System, ThemeFlavor::Mocha, ThemeFlavor::Macchiato, ThemeFlavor::Latte] {
+    let mut theme_row = div().flex().flex_wrap().items_center().gap(px(4.0));
+    for fl in [
+        ThemeFlavor::System,
+        ThemeFlavor::Espresso,
+        ThemeFlavor::Mocha,
+        ThemeFlavor::Macchiato,
+        ThemeFlavor::Latte,
+    ] {
         let active = model.theme == fl;
         let e = emit_clone();
         theme_row = theme_row.child(clickable_btn(
@@ -211,7 +225,7 @@ pub fn render_settings_modal(
 
     let sheet = div()
         .id("modal-settings")
-        .w(px(620.0))
+        .w(px(680.0))
         .rounded(px(14.0))
         .bg(p.main_bg)
         .border_1()
@@ -220,7 +234,8 @@ pub fn render_settings_modal(
         .flex()
         .flex_col()
         .gap(px(10.0))
-        .on_click(|_, _, _| {})
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .w_full()
@@ -261,7 +276,7 @@ pub fn render_report_modal(
     rep: &ReportVm,
     focus: FieldFocus,
     p: &Palette,
-    on_focus_field: impl Fn(TextFieldId, &mut gpui::App) + Clone + 'static,
+    on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
 ) -> Div {
     let e_close = emit_clone();
@@ -278,7 +293,8 @@ pub fn render_report_modal(
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .on_click(|_, _, _| {})
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .w_full()
@@ -368,7 +384,8 @@ pub fn render_confirm_dialog(
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .on_click(|_, _, _| {})
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .text_size(px(16.0))
@@ -439,7 +456,8 @@ pub fn render_more_menu(
         .flex()
         .flex_col()
         .gap(px(3.0))
-        .on_click(|_, _, _| {});
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation());
 
     if m.can_eject_installer {
         menu = menu.child(clickable_btn("more-eject", "Eject Installer ISO", BtnKind::Ghost, true, p, move |_, w, cx| {

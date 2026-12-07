@@ -63,7 +63,7 @@ pub fn render_titlebar(
         .items_center()
         .gap(px(8.0))
         .window_control_area(WindowControlArea::Drag)
-        .when(model.sidebar_open, |d| d.w(px(SIDEBAR_WIDTH)).border_r_1())
+        .when(model.sidebar_open, |d| d.w(px(SIDEBAR_WIDTH)).flex_shrink_0().border_r_1())
         .child(
             div()
                 .id("toggle-sidebar")
@@ -258,6 +258,7 @@ pub fn render_titlebar(
 
     let main_pane = div()
         .flex_1()
+        .min_w_0()
         .h_full()
         .bg(p.main_bg)
         .border_b_1()

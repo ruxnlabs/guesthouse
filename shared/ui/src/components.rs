@@ -24,6 +24,8 @@ pub type Emit<'a> = &'a dyn Fn(UiAction);
 pub fn card(p: &Palette) -> Div {
     div()
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .rounded(px(12.0))
         .bg(p.card_bg)
         .border_1()
@@ -96,6 +98,7 @@ pub fn setting_row(
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
@@ -321,7 +324,7 @@ pub fn text_field_box(
     placeholder: &str,
     focus: FieldFocus,
     p: &Palette,
-    on_focus: impl Fn(TextFieldId, &mut gpui::App) + 'static,
+    on_focus: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
     let focused = focus.active == Some(field);
     let border = if focused { p.accent } else { p.border_strong };
@@ -350,7 +353,7 @@ pub fn text_field_box(
         .overflow_hidden()
         .text_size(px(13.0))
         .text_color(if value.is_empty() { p.muted } else { p.text })
-        .on_click(move |_, _, cx| on_focus(field, cx))
+        .on_click(move |_, window, cx| on_focus(field, window, cx))
         .child(display)
 }
 
@@ -363,6 +366,8 @@ pub fn notice_banner(message: &str, is_error: bool, p: &Palette) -> Div {
     };
     div()
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .rounded(px(9.0))
         .bg(bg)
         .border_1()

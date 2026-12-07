@@ -245,17 +245,18 @@ impl Render for GuesthouseView {
         };
         let on_focus_field = Arc::new({
             let ent = entity_focus.clone();
-            move |field: TextFieldId, app: &mut gpui::App| {
+            move |field: TextFieldId, win: &mut Window, app: &mut gpui::App| {
                 ent.update(app, |view, view_cx| {
                     view.active_field = Some(field);
                     view.select_all = false;
+                    win.focus(&view.focus_handle);
                     view_cx.notify();
                 });
             }
         });
         let focus_cb = {
             let f = Arc::clone(&on_focus_field);
-            move |field: TextFieldId, app: &mut gpui::App| f(field, app)
+            move |field: TextFieldId, win: &mut Window, app: &mut gpui::App| f(field, win, app)
         };
 
         let titlebar = render_titlebar(&self.model, &p, &|_, _, _| {}, emit_factory);
@@ -263,9 +264,12 @@ impl Render for GuesthouseView {
         let mut content = div()
             .id("main-scroll")
             .flex_1()
+            .min_w_0()
+            .min_h_0()
             .h_full()
             .bg(p.main_bg)
             .overflow_y_scroll()
+            .overflow_x_hidden()
             .p(px(20.0))
             .flex()
             .flex_col()
@@ -394,6 +398,8 @@ impl Render for GuesthouseView {
 
         let body = div()
             .flex_1()
+            .min_w_0()
+            .min_h_0()
             .w_full()
             .flex()
             .overflow_hidden()
@@ -411,9 +417,6 @@ impl Render for GuesthouseView {
             .relative()
             .text_color(p.text)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_click(cx.listener(|this, _, win, _| {
-                win.focus(&this.focus_handle);
-            }))
             .child(titlebar)
             .child(body);
 

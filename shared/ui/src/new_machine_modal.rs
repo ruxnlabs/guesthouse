@@ -7,8 +7,8 @@ use crate::model::{NewMachineVm, UiAction};
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::Palette;
 use gpui::{
-    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
 /// Renders the centered New Machine creation sheet.
@@ -16,7 +16,7 @@ pub fn render_new_machine_modal(
     nm: &NewMachineVm,
     focus: FieldFocus,
     p: &Palette,
-    on_focus_field: impl Fn(TextFieldId, &mut gpui::App) + Clone + 'static,
+    on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
 ) -> Div {
     let e_close = emit_clone();
@@ -67,7 +67,8 @@ pub fn render_new_machine_modal(
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .on_click(|_, _, _| {})
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .w_full()

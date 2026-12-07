@@ -23,7 +23,8 @@ pub use theme::{AccentColor, BackdropMode, Palette, ThemeFlavor, resolve_flavor}
 pub use view::GuesthouseView;
 
 use gpui::{
-    AppContext, Application, Bounds, Size, TitlebarOptions, WindowBounds, WindowOptions, px,
+    AppContext, Application, Bounds, Focusable, Size, TitlebarOptions, WindowBounds,
+    WindowOptions, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::{Arc, mpsc};
@@ -71,7 +72,10 @@ pub fn run_window(launch: WindowLaunch) {
                     {
                         cb(hwnd);
                     }
-                    cx.new(|cx| GuesthouseView::new(initial_clone, on_action.clone(), cx))
+                    let view = cx.new(|cx| GuesthouseView::new(initial_clone, on_action.clone(), cx));
+                    let focus = view.read(cx).focus_handle(cx);
+                    window.focus(&focus);
+                    view
                 },
             )
             .expect("open Guesthouse GPUI window");

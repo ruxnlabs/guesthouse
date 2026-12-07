@@ -47,13 +47,16 @@ pub fn render_sidebar(
 
     let selected_name = model.current_machine().map(|m| m.name.as_str());
     let mut list = div()
+        .id("sidebar-vm-list")
         .flex_1()
+        .min_h_0()
         .w_full()
+        .overflow_y_scroll()
         .px(px(10.0))
+        .py(px(4.0))
         .flex()
         .flex_col()
-        .gap(px(4.0))
-        .overflow_hidden();
+        .gap(px(4.0));
 
     for m in &model.machines {
         let selected = selected_name == Some(m.name.as_str());
@@ -100,6 +103,7 @@ pub fn render_sidebar(
 
         let item = div()
             .id(SharedString::from(format!("vm-row-{}", m.name)))
+            .flex_shrink_0()
             .w_full()
             .px(px(10.0))
             .py(px(8.0))
@@ -254,6 +258,7 @@ pub fn render_sidebar(
 
     div()
         .w(px(SIDEBAR_WIDTH))
+        .flex_shrink_0()
         .h_full()
         .bg(p.sidebar_bg)
         .border_r_1()

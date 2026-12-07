@@ -156,7 +156,7 @@ pub fn render_sharing(
         ));
 
     if !sh.mcp_clients.is_empty() {
-        let mut pills = div().flex().items_center().gap(px(6.0));
+        let mut pills = div().flex().flex_wrap().items_center().gap(px(6.0));
         for (client_name, installed) in &sh.mcp_clients {
             pills = pills.child(pill_badge(
                 &format!("{client_name}: {}", if *installed { "Detected" } else { "Not found" }),
@@ -184,6 +184,7 @@ pub fn render_sharing(
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .text_size(px(11.5))
                         .text_color(p.subtext)
                         .overflow_hidden()
@@ -202,6 +203,7 @@ pub fn render_sharing(
 
     div()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(px(12.0))
@@ -224,7 +226,7 @@ pub fn render_hardware(
     let e_disk_inc = emit_clone();
     let e_save = emit_clone();
 
-    let mut gpu_row = div().flex().items_center().gap(px(6.0));
+    let mut gpu_row = div().flex().flex_wrap().items_center().gap(px(6.0));
     for mode in &hw.gpu_modes {
         let active = *mode == hw.gpu_mode;
         let m_val = mode.clone();
@@ -329,7 +331,7 @@ pub fn render_hardware(
             )),
     );
 
-    div().w_full().flex().flex_col().gap(px(12.0)).child(main_card)
+    div().w_full().min_w_0().flex().flex_col().gap(px(12.0)).child(main_card)
 }
 
 /// Renders the Network tab (mode selection, Hyper-V prompt, and port forwards).
@@ -338,7 +340,7 @@ pub fn render_network(
     m: &MachineVm,
     focus: FieldFocus,
     p: &Palette,
-    on_focus_field: impl Fn(TextFieldId, &mut gpui::App) + Clone + 'static,
+    on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
 ) -> Div {
     let _ = model;
@@ -348,7 +350,7 @@ pub fn render_network(
     let e_add_fwd = emit_clone();
     let e_save = emit_clone();
 
-    let mut mode_chips = div().flex().items_center().gap(px(6.0));
+    let mut mode_chips = div().flex().flex_wrap().items_center().gap(px(6.0));
     for (id, label) in &net.modes {
         let active = *id == net.selected_mode;
         let id_val = id.clone();
@@ -506,6 +508,7 @@ pub fn render_network(
 
     div()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(px(12.0))
@@ -518,7 +521,7 @@ pub fn render_storage(
     m: &MachineVm,
     focus: FieldFocus,
     p: &Palette,
-    on_focus_field: impl Fn(TextFieldId, &mut gpui::App) + Clone + 'static,
+    on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
 ) -> Div {
     let st = &m.storage;
@@ -682,6 +685,7 @@ pub fn render_storage(
 
     div()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(px(12.0))

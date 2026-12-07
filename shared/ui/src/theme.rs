@@ -10,6 +10,8 @@ pub enum ThemeFlavor {
     /// Follow the operating system's light or dark appearance.
     #[default]
     System,
+    /// Deep dark Espresso palette (default dark theme).
+    Espresso,
     /// Dark Mocha palette.
     Mocha,
     /// Medium-dark Macchiato palette.
@@ -23,6 +25,7 @@ impl ThemeFlavor {
     pub fn label(self) -> &'static str {
         match self {
             Self::System => "System",
+            Self::Espresso => "Espresso",
             Self::Mocha => "Mocha",
             Self::Macchiato => "Macchiato",
             Self::Latte => "Latte",
@@ -33,6 +36,7 @@ impl ThemeFlavor {
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
             "system" => Some(Self::System),
+            "espresso" => Some(Self::Espresso),
             "mocha" => Some(Self::Mocha),
             "macchiato" => Some(Self::Macchiato),
             "latte" => Some(Self::Latte),
@@ -102,7 +106,7 @@ pub fn resolve_flavor(flavor: ThemeFlavor, os: WindowAppearance) -> ThemeFlavor 
     match flavor {
         ThemeFlavor::System => match os {
             WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeFlavor::Latte,
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeFlavor::Mocha,
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeFlavor::Espresso,
         },
         explicit => explicit,
     }
@@ -139,6 +143,7 @@ struct FlavorTokens {
     is_dark: bool,
     mantle: u32,
     base: u32,
+    card: u32,
     surface0: u32,
     surface1: u32,
     text: u32,
@@ -153,10 +158,30 @@ struct FlavorTokens {
     on_accent: u32,
 }
 
+const ESPRESSO: FlavorTokens = FlavorTokens {
+    is_dark: true,
+    mantle: 0x110e0c,
+    base: 0x171311,
+    card: 0x211b18,
+    surface0: 0x2c2420,
+    surface1: 0x3d332d,
+    text: 0xf3ebe4,
+    subtext: 0xcbbdb3,
+    muted: 0x96877c,
+    blue: 0x89b4fa,
+    mauve: 0xcba6f7,
+    lavender: 0xb4befe,
+    green: 0xa6e3a1,
+    amber: 0xf9e2af,
+    red: 0xf38ba8,
+    on_accent: 0x110e0c,
+};
+
 const MOCHA: FlavorTokens = FlavorTokens {
     is_dark: true,
     mantle: 0x181825,
     base: 0x1e1e2e,
+    card: 0x262738,
     surface0: 0x313244,
     surface1: 0x45475a,
     text: 0xcdd6f4,
@@ -175,6 +200,7 @@ const MACCHIATO: FlavorTokens = FlavorTokens {
     is_dark: true,
     mantle: 0x1e2030,
     base: 0x24273a,
+    card: 0x2b2f45,
     surface0: 0x363a4f,
     surface1: 0x494d64,
     text: 0xcad3f5,
@@ -193,6 +219,7 @@ const LATTE: FlavorTokens = FlavorTokens {
     is_dark: false,
     mantle: 0xe6e9ef,
     base: 0xeff1f5,
+    card: 0xffffff,
     surface0: 0xdce0e8,
     surface1: 0xccd0da,
     text: 0x4c4f69,
@@ -222,9 +249,10 @@ impl Palette {
     ) -> Self {
         let resolved = resolve_flavor(flavor, os);
         let t = match resolved {
+            ThemeFlavor::Mocha => &MOCHA,
             ThemeFlavor::Macchiato => &MACCHIATO,
             ThemeFlavor::Latte => &LATTE,
-            ThemeFlavor::Mocha | ThemeFlavor::System => &MOCHA,
+            ThemeFlavor::Espresso | ThemeFlavor::System => &ESPRESSO,
         };
         let accent_rgb = match accent {
             AccentColor::Blue => t.blue,
@@ -242,6 +270,7 @@ impl Palette {
         };
 
         let (subtext_rgb, muted_rgb) = match (backdrop, resolved) {
+            (BackdropMode::FrostedGlass, ThemeFlavor::Espresso) => (0xd8cbc2, 0xa8998e),
             (BackdropMode::FrostedGlass, ThemeFlavor::Mocha) => (0xbac2de, 0x9399b2),
             (BackdropMode::FrostedGlass, ThemeFlavor::Macchiato) => (0xb8c0e0, 0x939ab7),
             _ => (t.subtext, t.muted),
@@ -253,12 +282,11 @@ impl Palette {
             (0x000000, 0.10, 0.18, 0x000000, 0.06)
         };
 
-        let card_rgb = if t.is_dark { 0x262738 } else { 0xffffff };
         Self {
             is_dark: t.is_dark,
             sidebar_bg: with_alpha(t.mantle, sidebar_a),
             main_bg: with_alpha(t.base, main_a),
-            card_bg: with_alpha(card_rgb, card_a),
+            card_bg: with_alpha(t.card, card_a),
             surface0: with_alpha(t.surface0, surf0_a),
             surface1: with_alpha(t.surface1, surf0_a),
             border: with_alpha(border_rgb, border_a),
@@ -293,7 +321,7 @@ mod tests {
         );
         assert_eq!(
             resolve_flavor(ThemeFlavor::System, WindowAppearance::VibrantDark),
-            ThemeFlavor::Mocha
+            ThemeFlavor::Espresso
         );
         assert_eq!(
             resolve_flavor(ThemeFlavor::Macchiato, WindowAppearance::Light),
@@ -304,7 +332,7 @@ mod tests {
     #[test]
     fn frosted_dark_maintains_legible_opacity() {
         let p = Palette::build(
-            ThemeFlavor::Mocha,
+            ThemeFlavor::Espresso,
             AccentColor::Blue,
             BackdropMode::FrostedGlass,
             WindowAppearance::Dark,

@@ -1,19 +1,18 @@
-//! Overview tab showing theme/backdrop strip, hero card, 4 summary tiles, and activity log.
+//! Overview tab showing the hero status card, 4 summary tiles, and live activity log.
 
 use crate::components::{
     BtnKind, DivWhenExt, card, card_header, clickable_btn, notice_banner, pill_badge, setting_row,
     toggle_switch,
 };
 use crate::model::{AppModel, MachineVm, UiAction};
-use crate::theme::{AccentColor, BackdropMode, Palette, ThemeFlavor};
-use gpui::{
-    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
-};
+use crate::theme::Palette;
+use gpui::{Div, FontWeight, IntoElement, ParentElement, Styled, div, px};
 
 fn stat_tile(label: &str, value: &str, detail: &str, p: &Palette) -> Div {
     div()
         .flex_1()
+        .min_w_0()
+        .overflow_hidden()
         .rounded(px(10.0))
         .bg(p.card_bg)
         .border_1()
@@ -43,138 +42,9 @@ fn stat_tile(label: &str, value: &str, detail: &str, p: &Palette) -> Div {
         )
 }
 
-fn theme_bar(
-    model: &AppModel,
-    p: &Palette,
-    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
-) -> Div {
-    let mut flavors = div().flex().items_center().gap(px(4.0)).child(
-        div()
-            .text_size(px(11.0))
-            .text_color(p.muted)
-            .mr(px(4.0))
-            .child("Theme"),
-    );
-    for flavor in [
-        ThemeFlavor::Mocha,
-        ThemeFlavor::Macchiato,
-        ThemeFlavor::Latte,
-        ThemeFlavor::System,
-    ] {
-        let active = model.theme == flavor;
-        let e = emit_clone();
-        flavors = flavors.child(
-            div()
-                .id(SharedString::from(format!("ov-th-{}", flavor.label())))
-                .px(px(9.0))
-                .py(px(3.5))
-                .rounded(px(6.0))
-                .cursor(CursorStyle::PointingHand)
-                .border_1()
-                .text_size(px(11.5))
-                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                .when(active, |d| {
-                    d.bg(p.accent_bg).border_color(p.accent).text_color(p.text)
-                })
-                .when(!active, |d| {
-                    d.border_color(gpui::rgba(0x00000000))
-                        .text_color(p.subtext)
-                        .hover(|s| s.bg(p.hover_bg).text_color(p.text))
-                })
-                .on_click(move |_, w, cx| e(UiAction::SetTheme(flavor), w, cx))
-                .child(flavor.label()),
-        );
-    }
-
-    let mut accents = div().flex().items_center().gap(px(4.0)).child(
-        div()
-            .text_size(px(11.0))
-            .text_color(p.muted)
-            .mr(px(4.0))
-            .child("Accent"),
-    );
-    for accent in [AccentColor::Blue, AccentColor::Mauve, AccentColor::Lavender] {
-        let active = model.accent == accent;
-        let e = emit_clone();
-        accents = accents.child(
-            div()
-                .id(SharedString::from(format!("ov-ac-{}", accent.label())))
-                .px(px(9.0))
-                .py(px(3.5))
-                .rounded(px(6.0))
-                .cursor(CursorStyle::PointingHand)
-                .border_1()
-                .text_size(px(11.5))
-                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                .when(active, |d| {
-                    d.bg(p.accent_bg).border_color(p.accent).text_color(p.text)
-                })
-                .when(!active, |d| {
-                    d.border_color(gpui::rgba(0x00000000))
-                        .text_color(p.subtext)
-                        .hover(|s| s.bg(p.hover_bg).text_color(p.text))
-                })
-                .on_click(move |_, w, cx| e(UiAction::SetAccent(accent), w, cx))
-                .child(accent.label()),
-        );
-    }
-
-    let mut backdrops = div().flex().items_center().gap(px(4.0)).child(
-        div()
-            .text_size(px(11.0))
-            .text_color(p.muted)
-            .mr(px(4.0))
-            .child("Backdrop"),
-    );
-    for mode in [
-        BackdropMode::FrostedGlass,
-        BackdropMode::Subtle,
-        BackdropMode::Solid,
-    ] {
-        let active = model.backdrop == mode;
-        let e = emit_clone();
-        backdrops = backdrops.child(
-            div()
-                .id(SharedString::from(format!("ov-bd-{}", mode.label())))
-                .px(px(9.0))
-                .py(px(3.5))
-                .rounded(px(6.0))
-                .cursor(CursorStyle::PointingHand)
-                .border_1()
-                .text_size(px(11.5))
-                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                .when(active, |d| {
-                    d.bg(p.accent_bg).border_color(p.accent).text_color(p.text)
-                })
-                .when(!active, |d| {
-                    d.border_color(gpui::rgba(0x00000000))
-                        .text_color(p.subtext)
-                        .hover(|s| s.bg(p.hover_bg).text_color(p.text))
-                })
-                .on_click(move |_, w, cx| e(UiAction::SetBackdrop(mode), w, cx))
-                .child(mode.label()),
-        );
-    }
-
-    div()
-        .w_full()
-        .rounded(px(10.0))
-        .bg(p.card_bg)
-        .border_1()
-        .border_color(p.border)
-        .px(px(14.0))
-        .py(px(8.0))
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(flavors)
-        .child(accents)
-        .child(backdrops)
-}
-
 /// Renders the Overview tab for the selected machine.
 pub fn render_overview(
-    model: &AppModel,
+    _model: &AppModel,
     m: &MachineVm,
     p: &Palette,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
@@ -312,6 +182,8 @@ pub fn render_overview(
 
     let mut log_body = div()
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .rounded(px(8.0))
         .bg(gpui::rgba(0x090a10cc))
         .border_1()
@@ -332,6 +204,9 @@ pub fn render_overview(
         for line in m.activity_lines.iter().take(6) {
             log_body = log_body.child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .text_size(px(12.0))
                     .text_color(p.text)
                     .child(line.clone()),
@@ -343,12 +218,9 @@ pub fn render_overview(
         .child(card_header("Activity Log", Some("Live session state"), p))
         .child(log_body);
 
-    let mut col = div().w_full().flex().flex_col().gap(px(12.0));
+    let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
     if let Some(banner) = &m.needs_restart_banner {
         col = col.child(notice_banner(banner, false, p));
     }
-    col.child(theme_bar(model, p, emit_clone))
-        .child(hero)
-        .child(grid)
-        .child(activity)
+    col.child(hero).child(grid).child(activity)
 }

@@ -25,7 +25,7 @@ fn parse_theme(value: &serde_json::Value) -> Option<ThemeFlavor> {
     }
     match value.as_str()? {
         "light" => Some(ThemeFlavor::Latte),
-        "dark" => Some(ThemeFlavor::Mocha),
+        "dark" => Some(ThemeFlavor::Espresso),
         _ => None,
     }
 }
@@ -147,7 +147,7 @@ mod tests {
             Preferences {
                 look_by_itself: false,
                 when_out: WhenOut::Tell,
-                theme: ThemeFlavor::Mocha,
+                theme: ThemeFlavor::Espresso,
                 accent: AccentColor::Blue,
                 backdrop: BackdropMode::FrostedGlass,
             }
