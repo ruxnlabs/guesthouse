@@ -1,6 +1,7 @@
-# Guesthouse: the Mac app's choice of the way to the Mac's GPU (pvg or kosm)
-# as the default of /etc/guesthouse/graphics.conf, at every boot before
-# anyone signs in (graphics-from-mac). The package starts it through its own
+# Guesthouse: the Mac app's choice for this machine's programs (kosm or
+# software) as the default of /etc/guesthouse/graphics.conf, and GL in
+# software when Kosmodrom is not up, at every boot before anyone signs in
+# (graphics-from-mac). The package starts it through its own
 # link in multi-user.target.wants, so `systemctl is-enabled` says static;
 # `systemctl mask` stops it.
 [Unit]

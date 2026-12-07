@@ -3,12 +3,12 @@
  * libvulkan_route.so: the Vulkan driver the loader finds for the Mac's GPU.
  * pvg-mesa's driver file in the loader's folders
  * (/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json) names this, not a
- * driver. At a program's first call it picks one of two drivers, the graphics
- * device's (/opt/pvg-mesa) or Kosmodrom's (/opt/kosm-mesa), loads it and
- * hands the loader that driver's own entry points; nothing of this stays
- * between the program and its driver after that. A program sees one GPU
- * either way, so Zink and everything that takes "the first GPU" takes the
- * chosen one.
+ * driver. At a program's first call it loads Kosmodrom's driver
+ * (/opt/kosm-mesa) and hands the loader that driver's own entry points;
+ * nothing of this stays between the program and its driver after that. A
+ * program sees one GPU, so Zink and everything that takes "the first GPU"
+ * takes that one. The graphics device's own Vulkan way (the bridge pvg) is
+ * no program's any more: this library never loads its driver.
  *
  * The choice is /etc/guesthouse/graphics.conf's (graphics.conf in this folder
  * says how), read anew by every program at its start, so a new program
@@ -24,14 +24,21 @@
  * when /etc has none.
  *
  * Kosmodrom is taken only when it is up (the pvg function's sysfs file kosm
- * says "up") and its driver is installed and loads; otherwise the program
- * goes to the device, as before there was a choice. GUESTHOUSE_GRAPHICS=pvg
- * or =kosm in a program's environment overrides the file for that program
- * (not for one with capabilities: secure_getenv). GUESTHOUSE_GRAPHICS_DEBUG=1
- * says on stderr what was chosen and why.
+ * says "up") and its driver is installed and loads. Otherwise, and for a
+ * program the file sends to "software", this library gives the loader no
+ * driver: the program finds no GPU of ours and draws in software (with a
+ * software Vulkan driver of the system's own, if one is installed, or
+ * without Vulkan), and one line in the journal says so for a program that
+ * was to go to Kosmodrom. GUESTHOUSE_GRAPHICS=kosm or =software in a
+ * program's environment overrides the file for that program (not for one
+ * with capabilities: secure_getenv). GUESTHOUSE_GRAPHICS_DEBUG=1 says on
+ * stderr what was chosen and why. The word pvg, which older files and the
+ * Mac app's entry may still say, means kosm.
  *
  * Built by vm-rpms.sh and vm-debs.sh with the system's compiler, without
- * Vulkan's headers: the three entry points need only these types.
+ * Vulkan's headers: the three entry points need only these types. Linked
+ * with -z nodelete: the loader opens and closes a driver several times in
+ * one program, and the choice, with its line in the journal, is made once.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -42,11 +49,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <syslog.h>
 #include <unistd.h>
 
-#ifndef PVG_DRIVER
-#define PVG_DRIVER "/opt/pvg-mesa/lib/libvulkan_kosmickrisp.so"
-#endif
 #ifndef KOSM_DRIVER
 #define KOSM_DRIVER "/opt/kosm-mesa/lib/libvulkan_kosmickrisp.so"
 #endif
@@ -63,8 +68,8 @@ typedef PFN_vkVoidFunction (*proc_addr_fn)(VkInstance instance, const char *name
 #define VK_ERROR_INCOMPATIBLE_DRIVER (-9)
 #define EXPORT __attribute__((visibility("default")))
 
-enum route { ROUTE_NONE = -1, ROUTE_PVG, ROUTE_KOSM };
-static const char *const route_names[] = { "pvg", "kosm" };
+enum route { ROUTE_NONE = -1, ROUTE_KOSM, ROUTE_SOFTWARE };
+static const char *const route_names[] = { "kosm", "software" };
 
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static negotiate_fn driver_negotiate;
@@ -118,10 +123,11 @@ static void program_path(char *path, size_t size)
 
 static enum route route_of(const char *word)
 {
-	for (int r = ROUTE_PVG; r <= ROUTE_KOSM; r++)
+	for (int r = ROUTE_KOSM; r <= ROUTE_SOFTWARE; r++)
 		if (!strcmp(word, route_names[r]))
 			return r;
-	return ROUTE_NONE;
+	/* The device's own way is gone: a line that still says pvg means kosm. */
+	return strcmp(word, "pvg") ? ROUTE_NONE : ROUTE_KOSM;
 }
 
 static char *trim(char *s)
@@ -138,7 +144,7 @@ static char *trim(char *s)
 }
 
 /*
- * graphics.conf: "default = pvg|kosm", and "NAME = pvg|kosm" lines for single
+ * graphics.conf: "default = kosm|software", and "NAME = kosm|software" lines for single
  * programs. A NAME with a slash is a path (a shell pattern on the whole path),
  * one without a name (a pattern on the file's name). The first line that names
  * the program wins over the default; a line that cannot be read is passed over.
@@ -149,7 +155,7 @@ static enum route chosen_route(const char *path, char *why, size_t why_size)
 	static const char *const confs[] = { GRAPHICS_CONF,
 					     "/run/interpreter-host" GRAPHICS_CONF };
 	const char *env = secure_getenv("GUESTHOUSE_GRAPHICS"), *conf = NULL;
-	enum route def = ROUTE_PVG, own = ROUTE_NONE;
+	enum route def = ROUTE_KOSM, own = ROUTE_NONE;
 	char line[1024];
 	int number = 0;
 	FILE *f = NULL;
@@ -249,12 +255,15 @@ static void route(void)
 			note = ", Kosmodrom's driver did not load";
 		else
 			got = ROUTE_KOSM;
+		/* No way back to the device: the program has no GPU, and the journal says why. */
+		if (got == ROUTE_NONE)
+			syslog(LOG_USER | LOG_WARNING,
+			       "guesthouse graphics: %s has no GPU%s: it draws in software", path,
+			       note);
 	}
-	if (got == ROUTE_NONE && load_driver(PVG_DRIVER))
-		got = ROUTE_PVG;
 	if (debug && *debug && strcmp(debug, "0"))
 		fprintf(stderr, "guesthouse graphics: %s: %s (%s%s)\n", path,
-			got == ROUTE_NONE ? "no driver" : route_names[got], why, note);
+			got == ROUTE_NONE ? "software, no driver" : route_names[got], why, note);
 }
 
 EXPORT VkResult vk_icdNegotiateLoaderICDInterfaceVersion(unsigned int *version)

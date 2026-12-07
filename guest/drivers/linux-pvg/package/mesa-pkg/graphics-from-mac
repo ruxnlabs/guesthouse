@@ -1,27 +1,52 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# At boot, before anyone signs in: the Mac app's choice of the way to the
-# Mac's GPU for this machine, QEMU's fw_cfg entry opt/com.ruxn.guesthouse/graphics
-# ("pvg" or "kosm"), as the default line of /etc/guesthouse/graphics.conf.
-# The lines for single programs stay as they are. Without the entry (an app
-# that does not say) the file stays as it is.
+# At boot, before anyone signs in, two things.
+#
+# The Mac app's choice for this machine's programs, QEMU's fw_cfg entry
+# opt/com.ruxn.guesthouse/graphics, becomes the default line of
+# /etc/guesthouse/graphics.conf: "kosm" or "software". "pvg", which an app
+# may still say, means kosm: no program goes to the graphics device's own
+# Vulkan way any more. The lines for single programs stay as they are.
+# Without the entry (an app that does not say) the file stays as it is.
+#
+# And when Kosmodrom is not up at this boot (the Mac's graphics process
+# offers none, or the module's kosm=0), no program has a GPU: our Mesa's GL
+# would find no Vulkan to draw with, so it is taken out of glvnd's sight
+# for this boot (egl-vendor software) and the system's Mesa draws GL in
+# software, the desktop too. One line in the journal says so.
 conf=/etc/guesthouse/graphics.conf
 raw=/sys/firmware/qemu_fw_cfg/by_name/opt/com.ruxn.guesthouse/graphics/raw
 [ -e "$raw" ] || modprobe qemu_fw_cfg 2>/dev/null || true
-[ -r "$raw" ] || exit 0
-want=$(tr -d ' \t\r\n' < "$raw")
-case $want in
-pvg | kosm) ;;
-*)
-	echo "graphics-from-mac: the Mac's graphics entry is '$want', neither pvg nor kosm" >&2
-	exit 0
-	;;
-esac
-mkdir -p /etc/guesthouse
-if grep -qE '^[[:space:]]*default[[:space:]]*=' "$conf" 2>/dev/null; then
-	sed -i -E "0,/^[[:space:]]*default[[:space:]]*=/s/^[[:space:]]*default[[:space:]]*=.*/default = $want/" "$conf"
-else
-	echo "default = $want" >> "$conf"
+if [ -r "$raw" ]; then
+	want=$(tr -d ' \t\r\n' < "$raw")
+	case $want in
+	pvg) want=kosm ;;
+	esac
+	case $want in
+	kosm | software)
+		mkdir -p /etc/guesthouse
+		if grep -qE '^[[:space:]]*default[[:space:]]*=' "$conf" 2>/dev/null; then
+			sed -i -E "0,/^[[:space:]]*default[[:space:]]*=/s/^[[:space:]]*default[[:space:]]*=.*/default = $want/" "$conf"
+		else
+			echo "default = $want" >> "$conf"
+		fi
+		echo "graphics-from-mac: default = $want"
+		;;
+	*)
+		echo "graphics-from-mac: the Mac's graphics entry is '$want', neither kosm nor software" >&2
+		;;
+	esac
 fi
-echo "graphics-from-mac: default = $want"
+
+device=no up=no
+for state in /sys/bus/pci/drivers/pvg/*/kosm; do
+	[ -r "$state" ] || continue
+	device=yes
+	[ "$(cat "$state" 2>/dev/null)" = up ] && up=yes
+done
+if [ "$device" = yes ] && [ "$up" = no ]; then
+	/usr/lib/pvg-mesa/egl-vendor software
+	echo "graphics-from-mac: Kosmodrom is not up: no program has a GPU at this boot, the desktop and every program draw in software" >&2
+fi
+exit 0

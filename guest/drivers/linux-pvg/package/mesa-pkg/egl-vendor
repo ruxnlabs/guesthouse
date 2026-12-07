@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Usage: egl-vendor on|off. glvnd asks our EGL vendor first and does not go
+# Usage: egl-vendor on|off|software. glvnd asks our EGL vendor first and does not go
 # on to Ubuntu's when it fails, so ours is offered only while a card of
 # pvg's is there. The package puts /etc/glvnd/egl_vendor.d/10_pvg.json as a
 # link to /run/pvg-mesa/10_pvg.json, which glvnd passes over while it leads
@@ -15,8 +15,15 @@
 # system's library folder. The package puts it there as a link to
 # /run/pvg-mesa/libGLX_pvg.so.0; while that leads nowhere glvnd cannot open
 # it and takes the vendor Xwayland names, as without the variable.
+#
+# Our GL is Zink over the Vulkan the programs get, and that is Kosmodrom's
+# alone. At a boot without Kosmodrom guesthouse-graphics.service says
+# "software": the links go and a mark in /run keeps a later "on" (udev's,
+# when the card's event comes after) from putting them back, so the
+# system's Mesa draws GL in software for that boot.
 case $1 in
 on)
+	[ ! -e /run/pvg-mesa/software ] || exit 0
 	mkdir -p /run/pvg-mesa
 	ln -sfn /opt/pvg-mesa/share/glvnd/egl_vendor.d/10_pvg.json /run/pvg-mesa/10_pvg.json
 	ln -sfn /opt/pvg-mesa/lib/libGLX_pvg.so.0 /run/pvg-mesa/libGLX_pvg.so.0
@@ -24,8 +31,13 @@ on)
 off)
 	rm -f /run/pvg-mesa/10_pvg.json /run/pvg-mesa/libGLX_pvg.so.0
 	;;
+software)
+	mkdir -p /run/pvg-mesa
+	: > /run/pvg-mesa/software
+	rm -f /run/pvg-mesa/10_pvg.json /run/pvg-mesa/libGLX_pvg.so.0
+	;;
 *)
-	echo "usage: egl-vendor on|off" >&2
+	echo "usage: egl-vendor on|off|software" >&2
 	exit 2
 	;;
 esac

@@ -1,0 +1,57 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Usage: fex on|off. "on" gives every x86-64 program FEX runs Kosmodrom's
+# Vulkan driver, with no word from the program or its launcher: FEX's
+# system-wide configuration, /usr/share/fex-emu/Config.json, puts
+# VK_DRIVER_FILES=/opt/kosm-mesa/share/vulkan/icd.d into the environment of
+# each program it starts. That folder has Kosmodrom's driver file for
+# x86-64 (kosmickrisp_mesa_icd.x86_64.json: the driver built for x86-64 in
+# /opt/kosm-mesa/x86_64/lib64, loaded by the program's own x86-64 Vulkan
+# loader, with FEX's rootfs' Mesa and Zink over it for GL) beside the
+# aarch64 one, so that a program of this machine's own which such a program
+# starts, and which inherits the variable, finds Kosmodrom too; each loader
+# passes over the file of the other architecture. It holds in Steam's
+# container as well (pressure-vessel hands the variable on, and /opt is the
+# same there). A game or tool installed later needs no entry of its own.
+#
+# FEX's Vulkan thunk is not used for this: with it an x86-64 program on
+# Wayland falls at once and Steam's window never comes. A program may
+# still be given it by an AppConfig of its own (HostEnv VK_DRIVER_FILES
+# naming the aarch64 file here), as Counter-Strike 2 is on some machines.
+#
+# A Config.json that is there and is not ours is left alone, with a line
+# that says what to add. "off" takes ours away.
+set -eu
+conf=/usr/share/fex-emu/Config.json
+rule='{"Config":{"Env":"VK_DRIVER_FILES=/opt/kosm-mesa/share/vulkan/icd.d"}}'
+x86=/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json
+
+case ${1:-} in
+on)
+	# A package made without the x86-64 driver has nothing in that folder
+	# for FEX's programs, and the rule would only take their own drivers
+	# from them: none is written, and ours from an earlier package goes.
+	if [ ! -e "$x86" ]; then
+		if [ -f "$conf" ] && [ "$(cat "$conf")" = "$rule" ]; then
+			rm -f "$conf"
+		fi
+		exit 0
+	fi
+	if [ ! -e "$conf" ]; then
+		mkdir -p "${conf%/*}"
+		printf '%s\n' "$rule" > "$conf"
+	elif [ "$(cat "$conf")" != "$rule" ]; then
+		echo "kosm-mesa: $conf is not ours and stays; for x86-64 programs on Kosmodrom add to its Config: \"Env\": \"VK_DRIVER_FILES=/opt/kosm-mesa/share/vulkan/icd.d\"" >&2
+	fi
+	;;
+off)
+	if [ -f "$conf" ] && [ "$(cat "$conf")" = "$rule" ]; then
+		rm -f "$conf"
+	fi
+	;;
+*)
+	echo "usage: fex on|off" >&2
+	exit 2
+	;;
+esac

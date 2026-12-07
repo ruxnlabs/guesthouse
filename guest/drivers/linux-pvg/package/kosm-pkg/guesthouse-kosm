@@ -4,20 +4,22 @@
 # Usage: guesthouse-kosm PROGRAM [ARGUMENT...]
 # Starts PROGRAM on Kosmodrom when it is up: Kosmodrom's Vulkan driver
 # (/opt/kosm-mesa) is then the only one PROGRAM's Vulkan loader sees.
-# When it is not up, PROGRAM starts as it would without this, on the
-# graphics device's driver, as every other program does. In Steam, a game's
-# launch options "guesthouse-kosm %command%" do the same.
+# When it is not up, PROGRAM starts as it would without this. Every program
+# goes to Kosmodrom by itself now (/etc/guesthouse/graphics.conf, and FEX's
+# system-wide configuration for x86-64 programs), so this is for a program
+# that file sends to "software", or one whose environment names another
+# driver. In Steam, a game's launch options "guesthouse-kosm %command%" do
+# the same.
 #
 # Up is what the pvg driver's sysfs file kosm says: "up", not "off" (no
 # Kosmodrom on this device, or the module's kosm=0) and not "gone" (the
 # Mac's graphics process has gone since the boot).
 #
-# An x86-64 program under FEX (a Steam game) draws through FEX's Vulkan
-# thunk with the guest's own Vulkan loader, which reads FEX's host
-# environment, not the program's. A FEX AppConfig that names a driver there
-# (HostEnv VK_DRIVER_FILES=...) would take the program back to the device's
-# driver. FEX_HOSTENV names Kosmodrom's there too; FEX takes it over the
-# AppConfig's.
+# An x86-64 program under FEX that draws through FEX's Vulkan thunk does so
+# with the guest's own Vulkan loader, which reads FEX's host environment,
+# not the program's, where a FEX AppConfig may name a driver (HostEnv
+# VK_DRIVER_FILES=...). FEX_HOSTENV names Kosmodrom's there too; FEX takes
+# it over the AppConfig's.
 icd=/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json
 if [ $# = 0 ]; then
 	echo "usage: guesthouse-kosm PROGRAM [ARGUMENT...]" >&2

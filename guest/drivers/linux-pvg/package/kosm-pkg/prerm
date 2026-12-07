@@ -4,5 +4,6 @@ case $1 in
 remove | deconfigure)
 	/usr/lib/kosm-mesa/cma off || true
 	/usr/lib/kosm-mesa/chromium off || true
+	/usr/lib/kosm-mesa/fex off || true
 	;;
 esac

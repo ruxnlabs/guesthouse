@@ -7,14 +7,15 @@
 # Chromium's Vulkan will go to Kosmodrom, it adds --use-angle=vulkan to
 # CHROMIUM_FLAGS. GL over Zink is only GL 2.1 there, so Chromium's own GL
 # path finds no GLES 3 and draws everything in software; with ANGLE over
-# Vulkan it draws its canvases, WebGL 2.0 and video on the GPU. On the
-# graphics device's driver nothing changes.
+# Vulkan it draws its canvases, WebGL 2.0 and video on the GPU. Without
+# Kosmodrom nothing changes.
 #
 # Chromium goes where libvulkan_route.so would send it: GUESTHOUSE_GRAPHICS
 # in the environment, else the first line of /etc/guesthouse/graphics.conf
 # that names its program (by file name or, with a slash, by path), else the
-# file's default; kosm only while the pvg function's sysfs file kosm says
-# "up" and Kosmodrom's driver is installed. A --use-angle= of the user's
+# file's default (the word pvg means kosm, as there); kosm only while the
+# pvg function's sysfs file kosm says "up" and Kosmodrom's driver is
+# installed. A --use-angle= of the user's
 # own is left as it is. Only sh here: the start scripts are sh and bash.
 kosm_chromium_route() {
 	kc_prog=
@@ -27,13 +28,17 @@ kosm_chromium_route() {
 	[ -n "$kc_prog" ] || return 1
 	case ${GUESTHOUSE_GRAPHICS:-} in
 	pvg | kosm)
-		echo "$GUESTHOUSE_GRAPHICS"
+		echo kosm
+		return 0
+		;;
+	software)
+		echo software
 		return 0
 		;;
 	esac
-	kc_def=pvg kc_own=
+	kc_def=kosm kc_own=
 	[ -r /etc/guesthouse/graphics.conf ] || {
-		echo pvg
+		echo kosm
 		return 0
 	}
 	while IFS= read -r kc_line || [ -n "$kc_line" ]; do
@@ -41,7 +46,7 @@ kosm_chromium_route() {
 		case $kc_line in *=*) ;; *) continue ;; esac
 		kc_key=$(printf '%s' "${kc_line%%=*}" | tr -d ' \t\r')
 		kc_val=$(printf '%s' "${kc_line#*=}" | tr -d ' \t\r')
-		case $kc_val in pvg | kosm) ;; *) continue ;; esac
+		case $kc_val in pvg) kc_val=kosm ;; kosm | software) ;; *) continue ;; esac
 		[ -n "$kc_key" ] || continue
 		if [ "$kc_key" = default ]; then
 			kc_def=$kc_val

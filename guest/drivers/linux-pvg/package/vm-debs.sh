@@ -87,16 +87,21 @@ chmod 755 "$m/usr/lib/pvg-mesa/egl-vendor"
 cp "$t/mesa-pkg/71-pvg-mesa.rules" "$m/usr/lib/udev/rules.d/"
 for s in postinst prerm; do cp "$t/mesa-pkg/$s" "$m/DEBIAN/$s"; chmod 755 "$m/DEBIAN/$s"; done
 # The Vulkan driver file in the loader's folders names route.c's library,
-# which sends each program to the device's driver or Kosmodrom's, as
+# which gives each program Kosmodrom's driver, or none, as
 # /etc/guesthouse/graphics.conf says (the Mac app's choice at boot,
-# guesthouse-graphics.service); /opt/pvg-mesa's own file names the device's.
-cc -O2 -Wall -Wextra -fPIC -shared -pthread -Wl,-soname,libvulkan_route.so \
+# guesthouse-graphics.service). The device's own Vulkan driver, which the
+# build of /opt/pvg-mesa makes beside Zink, is no program's any more and is
+# not packaged: its driver file gives the loader's file its version and goes
+# with it.
+cc -O2 -Wall -Wextra -fPIC -shared -pthread -Wl,-soname,libvulkan_route.so -Wl,-z,nodelete \
 	-o "$m/usr/lib/pvg-mesa/libvulkan_route.so" "$t/mesa-pkg/route.c" -ldl
 sed 's|"library_path" *: *"[^"]*"|"library_path": "/usr/lib/pvg-mesa/libvulkan_route.so"|' \
 	"$m/opt/pvg-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json" \
 	> "$m/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json"
 grep -q libvulkan_route "$m/usr/share/vulkan/icd.d/pvg_kosmickrisp_icd.aarch64.json" ||
 	{ echo "vm-debs: no library_path in pvg-mesa's Vulkan driver file"; exit 1; }
+rm -f "$m/opt/pvg-mesa/lib/libvulkan_kosmickrisp.so"
+rm -rf "$m/opt/pvg-mesa/share/vulkan"
 cp "$t/mesa-pkg/graphics.conf" "$m/etc/guesthouse/graphics.conf"
 cp "$t/mesa-pkg/graphics-from-mac" "$m/usr/lib/pvg-mesa/"
 chmod 755 "$m/usr/lib/pvg-mesa/graphics-from-mac"
@@ -122,8 +127,22 @@ mkdir -p "$q/DEBIAN" "$q/usr/bin" "$q/usr/lib/kosm-mesa"
 cp -a "$in/kosm-stage/opt" "$q/"
 rm -rf "$q/opt/kosm-mesa/include" "$q/opt/kosm-mesa/lib/pkgconfig" "$q/opt/kosm-mesa/share/pkgconfig"
 cp "$t/kosm-pkg/guesthouse-kosm" "$q/usr/bin/"
-cp "$t/kosm-pkg/cma" "$t/kosm-pkg/chromium" "$t/kosm-pkg/chromium-flags" "$q/usr/lib/kosm-mesa/"
-chmod 755 "$q/usr/bin/guesthouse-kosm" "$q/usr/lib/kosm-mesa/cma" "$q/usr/lib/kosm-mesa/chromium"
+cp "$t/kosm-pkg/cma" "$t/kosm-pkg/chromium" "$t/kosm-pkg/chromium-flags" "$t/kosm-pkg/fex" "$q/usr/lib/kosm-mesa/"
+chmod 755 "$q/usr/bin/guesthouse-kosm" "$q/usr/lib/kosm-mesa/cma" "$q/usr/lib/kosm-mesa/chromium" \
+	"$q/usr/lib/kosm-mesa/fex"
+# Kosmodrom's driver for the x86-64 programs FEX runs (kosm-pkg/fex): its
+# driver file beside the aarch64 one, naming the library a cross build puts
+# in kosm-x86-stage (PVG_KOSM_X86, a libvulkan_kosmickrisp.so for x86-64 of
+# the same commit; build-mesa.sh does not make it yet). Without the library
+# the file is left out and such programs find no GPU.
+if [ -f "$in/kosm-x86-stage/libvulkan_kosmickrisp.so" ]; then
+	mkdir -p "$q/opt/kosm-mesa/x86_64/lib64"
+	cp "$in/kosm-x86-stage/libvulkan_kosmickrisp.so" "$q/opt/kosm-mesa/x86_64/lib64/"
+	chmod 755 "$q/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so"
+	sed 's|"library_path" *: *"[^"]*"|"library_path": "/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so"|' \
+		"$q/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json" \
+		> "$q/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json"
+fi
 chmod 644 "$q/usr/lib/kosm-mesa/chromium-flags"
 for s in postinst prerm; do cp "$t/kosm-pkg/$s" "$q/DEBIAN/$s"; chmod 755 "$q/DEBIAN/$s"; done
 depends=$(shlib_depends "$q/opt/kosm-mesa/lib")
