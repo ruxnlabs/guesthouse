@@ -45,6 +45,7 @@ mod service_ops;
 mod ui_actions;
 pub mod view_model;
 
+pub use crate::shell::{Layout, Section};
 #[allow(unused_imports)]
 pub use choices::*;
 #[allow(unused_imports)]
@@ -54,7 +55,6 @@ pub use lines::{Kind, Line, new_log, now_ms};
 pub use message::Message;
 #[allow(unused_imports)]
 pub use plan::{desktop_name, downloading, plan};
-pub use crate::shell::{Layout, Section};
 
 /// How often an app left open looks for a newer Guesthouse by itself.
 const LOOK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);

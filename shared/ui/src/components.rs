@@ -47,45 +47,24 @@ pub fn card_header(title: &str, right: Option<&str>, p: &Palette) -> Div {
             .child(title.to_string()),
     );
     if let Some(hint) = right {
-        row = row.child(
-            div()
-                .text_size(px(11.0))
-                .text_color(p.muted)
-                .child(hint.to_string()),
-        );
+        row = row.child(div().text_size(px(11.0)).text_color(p.muted).child(hint.to_string()));
     }
     row
 }
 
 /// Rounded status pill with an optional colored dot.
 pub fn pill_badge(label: &str, fg: Rgba, bg: Rgba, with_dot: bool) -> Div {
-    let mut row = div()
-        .px(px(9.0))
-        .py(px(3.0))
-        .rounded_full()
-        .bg(bg)
-        .flex()
-        .items_center()
-        .gap(px(6.0));
+    let mut row = div().px(px(9.0)).py(px(3.0)).rounded_full().bg(bg).flex().items_center().gap(px(6.0));
     if with_dot {
         row = row.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(fg));
     }
     row.child(
-        div()
-            .text_size(px(11.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(fg)
-            .child(label.to_string()),
+        div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(fg).child(label.to_string()),
     )
 }
 
 /// Two-line key/value setting row with a right-aligned control element.
-pub fn setting_row(
-    title: &str,
-    subtitle: &str,
-    right: AnyElement,
-    p: &Palette,
-) -> Div {
+pub fn setting_row(title: &str, subtitle: &str, right: AnyElement, p: &Palette) -> Div {
     div()
         .w_full()
         .py(px(8.0))
@@ -109,12 +88,7 @@ pub fn setting_row(
                         .text_color(p.text)
                         .child(title.to_string()),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(p.subtext)
-                        .child(subtitle.to_string()),
-                ),
+                .child(div().text_size(px(11.5)).text_color(p.subtext).child(subtitle.to_string())),
         )
         .child(div().flex_shrink_0().child(right))
 }
@@ -155,13 +129,12 @@ pub fn action_btn(
         .child(label.to_string());
 
     if enabled {
-        btn = btn
-            .cursor(CursorStyle::PointingHand)
-            .hover(move |s| s.opacity(0.88))
-            .on_click(move |_: &ClickEvent, _, _| {
+        btn = btn.cursor(CursorStyle::PointingHand).hover(move |s| s.opacity(0.88)).on_click(
+            move |_: &ClickEvent, _, _| {
                 // Clicks routed through GuesthouseView wrappers; helper leaves noop unless bound.
                 let _ = &on_press;
-            });
+            },
+        );
     }
     btn
 }
@@ -202,10 +175,7 @@ pub fn clickable_btn(
         .child(label.to_string());
 
     if enabled {
-        btn = btn
-            .cursor(CursorStyle::PointingHand)
-            .hover(move |s| s.opacity(0.88))
-            .on_click(on_click);
+        btn = btn.cursor(CursorStyle::PointingHand).hover(move |s| s.opacity(0.88)).on_click(on_click);
     }
     btn
 }
@@ -225,11 +195,7 @@ pub fn toggle_switch(
     } else {
         p.surface1
     };
-    let knob_bg = if checked && enabled {
-        p.on_accent
-    } else {
-        p.text
-    };
+    let knob_bg = if checked && enabled { p.on_accent } else { p.text };
 
     let mut track = div()
         .id(id.into())
@@ -244,9 +210,7 @@ pub fn toggle_switch(
         .child(div().w(px(16.0)).h(px(16.0)).rounded_full().bg(knob_bg));
 
     if enabled {
-        track = track
-            .cursor(CursorStyle::PointingHand)
-            .on_click(on_click);
+        track = track.cursor(CursorStyle::PointingHand).on_click(on_click);
     }
     track
 }
@@ -276,10 +240,7 @@ pub fn stepper(
         .text_color(if can_dec { p.text } else { p.muted })
         .child("-");
     if can_dec {
-        dec = dec
-            .cursor(CursorStyle::PointingHand)
-            .hover(|s| s.opacity(0.85))
-            .on_click(on_dec);
+        dec = dec.cursor(CursorStyle::PointingHand).hover(|s| s.opacity(0.85)).on_click(on_dec);
     }
 
     let mut inc = div()
@@ -297,10 +258,7 @@ pub fn stepper(
         .text_color(if can_inc { p.text } else { p.muted })
         .child("+");
     if can_inc {
-        inc = inc
-            .cursor(CursorStyle::PointingHand)
-            .hover(|s| s.opacity(0.85))
-            .on_click(on_inc);
+        inc = inc.cursor(CursorStyle::PointingHand).hover(|s| s.opacity(0.85)).on_click(on_inc);
     }
 
     div()
@@ -363,11 +321,7 @@ pub fn text_field_box(
 
 /// Inline informational or error callout banner.
 pub fn notice_banner(message: &str, is_error: bool, p: &Palette) -> Div {
-    let (fg, bg) = if is_error {
-        (p.red, p.red_bg)
-    } else {
-        (p.amber, p.amber_bg)
-    };
+    let (fg, bg) = if is_error { (p.red, p.red_bg) } else { (p.amber, p.amber_bg) };
     div()
         .w_full()
         .min_w_0()

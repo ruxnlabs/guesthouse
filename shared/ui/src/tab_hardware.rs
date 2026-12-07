@@ -1,8 +1,7 @@
 //! Hardware tab: memory, CPUs, GPU-PV card selection, DLSS/NVAPI, TPM 2.0, and Nested Virtualization.
 
 use crate::components::{
-    BtnKind, DivWhenExt, card, card_header, clickable_btn, notice_banner, setting_row, stepper,
-    toggle_switch,
+    BtnKind, DivWhenExt, card, card_header, clickable_btn, notice_banner, setting_row, stepper, toggle_switch,
 };
 use crate::model::{MachineVm, UiAction};
 use crate::theme::Palette;
@@ -108,12 +107,7 @@ pub fn render_hardware(
                                 .text_color(p.text)
                                 .child("Graphics acceleration"),
                         )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(p.subtext)
-                                .child(hw.gpu_name.clone()),
-                        ),
+                        .child(div().text_size(px(11.5)).text_color(p.subtext).child(hw.gpu_name.clone())),
                 )
                 .child(gpu_row),
         );
@@ -143,13 +137,9 @@ pub fn render_hardware(
     main_card = main_card.child(setting_row(
         "Nested virtualization",
         "Allow hypervisors or WSL2 inside the guest (CPU-dependent).",
-        toggle_switch(
-            "hw-nested",
-            hw.nested_virtualization,
-            hw.can_edit,
-            p,
-            move |_, w, cx| e_nested(UiAction::HardwareToggleNested, w, cx),
-        )
+        toggle_switch("hw-nested", hw.nested_virtualization, hw.can_edit, p, move |_, w, cx| {
+            e_nested(UiAction::HardwareToggleNested, w, cx)
+        })
         .into_any_element(),
         p,
     ));

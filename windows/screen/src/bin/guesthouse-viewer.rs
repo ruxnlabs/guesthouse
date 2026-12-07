@@ -35,11 +35,8 @@ fn main() -> std::process::ExitCode {
         handoff.name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
     let snapshot_only = has_arg("--snapshot");
     let mcp_pipe = mcp_pipe_arg();
-    let log_name = if snapshot_only {
-        format!("viewer-{safe}-preview.log")
-    } else {
-        format!("viewer-{safe}.log")
-    };
+    let log_name =
+        if snapshot_only { format!("viewer-{safe}-preview.log") } else { format!("viewer-{safe}.log") };
     let log_path = folder.join(log_name);
     let mut log = std::fs::File::create(&log_path).ok();
     let panic_path = log_path.clone();

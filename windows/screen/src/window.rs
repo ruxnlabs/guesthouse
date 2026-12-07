@@ -12,16 +12,16 @@ use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint, MonitorFromRect, ScreenToClient, ValidateRect,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    MonitorFromRect, ScreenToClient, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    GetClientRect, GetWindowRect, IDC_ARROW, IsIconic, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, RegisterClassExW, SIZE_MAXIMIZED, SIZE_MINIMIZED, SW_SHOWMAXIMIZED,
-    SW_SHOWNORMAL, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_DESTROY, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_PAINT, WM_QUIT, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
+    GetWindowRect, IDC_ARROW, IsIconic, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage,
+    RegisterClassExW, SIZE_MAXIMIZED, SIZE_MINIMIZED, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_PAINT, WM_QUIT,
+    WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, HCURSOR, HTCLIENT, SetCursor, SetForegroundWindow, WM_KILLFOCUS, WM_SETCURSOR, WM_SETFOCUS,
@@ -219,10 +219,7 @@ pub(crate) fn primary_work_area() -> RectPx {
     // SAFETY: queries primary monitor work area.
     unsafe {
         let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if GetMonitorInfoW(monitor, &mut info).as_bool() {
             RectPx {
                 left: info.rcWork.left,
@@ -231,12 +228,7 @@ pub(crate) fn primary_work_area() -> RectPx {
                 bottom: info.rcWork.bottom,
             }
         } else {
-            RectPx {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1032,
-            }
+            RectPx { left: 0, top: 0, right: 1920, bottom: 1032 }
         }
     }
 }
@@ -247,10 +239,7 @@ pub(crate) fn active_work_area() -> RectPx {
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_ok() {
             let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            let mut info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             if GetMonitorInfoW(monitor, &mut info).as_bool() {
                 return RectPx {
                     left: info.rcWork.left,
@@ -274,10 +263,7 @@ pub(crate) fn work_area_for(saved: SavedWindow) -> RectPx {
     // SAFETY: queries nearest monitor work area for `rect`.
     unsafe {
         let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if GetMonitorInfoW(monitor, &mut info).as_bool() {
             return RectPx {
                 left: info.rcWork.left,
@@ -324,10 +310,7 @@ pub(crate) fn make_window_placed(title: &str, placed: SavedWindow) -> windows::c
         )?;
         frame::prepare(window);
         keys::keep_for_the_guest();
-        let _ = ShowWindow(
-            window,
-            if placed.maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL },
-        );
+        let _ = ShowWindow(window, if placed.maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
         let _ = SetForegroundWindow(window);
         Ok(window)
     }

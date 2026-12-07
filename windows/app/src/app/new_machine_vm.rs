@@ -9,10 +9,7 @@ use super::{CHOICES, Choice, DESKTOPS, EDITIONS, Main, Page, downloading, drive_
 /// Builds the full-featured New Machine modal view-model snapshot.
 pub(super) fn build(main: &Main) -> NewMachineVm {
     let f = &main.form;
-    let system_index = f
-        .choice
-        .and_then(|c| CHOICES.iter().position(|x| *x == c))
-        .unwrap_or(0);
+    let system_index = f.choice.and_then(|c| CHOICES.iter().position(|x| *x == c)).unwrap_or(0);
 
     let systems: Vec<NewSystemOption> = CHOICES
         .iter()
@@ -61,22 +58,22 @@ pub(super) fn build(main: &Main) -> NewMachineVm {
                 let opts = list
                     .iter()
                     .map(|drv| {
-                        let checked_note = drive_candidate(drv)
-                            .and_then(|src| f.drive_checks.of(&src))
-                            .map(|said| match said {
+                        let checked_note = drive_candidate(drv).and_then(|src| f.drive_checks.of(&src)).map(
+                            |said| match said {
                                 None => "Looking at what's installed on it...".into(),
                                 Some(Ok(check)) => format!("[{}] {}", check.badge(), check.line()),
                                 Some(Err(why)) => {
                                     format!("What's installed couldn't be looked at: {why}")
                                 }
-                            });
+                            },
+                        );
                         let partitions = drv
                             .partitions
                             .iter()
                             .map(|part| {
                                 let mounted = !part.mounted.is_empty();
-                                let selected = f.drive == Some(drv.number)
-                                    && f.partitions.contains(&part.number);
+                                let selected =
+                                    f.drive == Some(drv.number) && f.partitions.contains(&part.number);
                                 let name_part = if part.name.is_empty() {
                                     part.kind.clone()
                                 } else {
@@ -124,11 +121,8 @@ pub(super) fn build(main: &Main) -> NewMachineVm {
     };
 
     let plan_lines = plan(f);
-    let missing_lines: Vec<String> = f
-        .missing(&main.machine_names())
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let missing_lines: Vec<String> =
+        f.missing(&main.machine_names()).into_iter().map(str::to_owned).collect();
 
     let (making_lines, dl_label, dl_pct, error) = if let Some(mk) = &main.making {
         let lines: Vec<String> = mk.lines.iter().map(|l| l.text.clone()).collect();

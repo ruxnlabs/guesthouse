@@ -32,7 +32,7 @@ serde_json = "1"
 # The SHA-256 of a downloaded update, checked before it's run. The same crate and version as the
 # installer's.
 sha2 = "0.11"
-# Shared GPUI UI crate with Catppuccin themes and translucent backdrops.
+# Shared GPUI UI crate.
 guesthouse-ui.workspace = true
 # Remote View's states, wording and limits, the same as every host shows them.
 guesthouse-remote-view-core.workspace = true

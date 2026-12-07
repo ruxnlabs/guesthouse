@@ -17,13 +17,8 @@ pub enum TabId {
 
 impl TabId {
     /// Ordered list shown in the titlebar segmented control.
-    pub const ALL: [TabId; 5] = [
-        TabId::Overview,
-        TabId::Sharing,
-        TabId::Hardware,
-        TabId::Network,
-        TabId::Storage,
-    ];
+    pub const ALL: [TabId; 5] =
+        [TabId::Overview, TabId::Sharing, TabId::Hardware, TabId::Network, TabId::Storage];
 
     /// Display label in the titlebar tab strip.
     pub fn label(self) -> &'static str {
@@ -44,16 +39,9 @@ pub enum ServiceView {
     #[default]
     Connecting,
     /// Elevation/owner setup required before machines can be started.
-    NeedsOwner {
-        note: String,
-        action_label: String,
-        busy: bool,
-    },
+    NeedsOwner { note: String, action_label: String, busy: bool },
     /// Service disconnected or unavailable.
-    ServiceAway {
-        reason: String,
-        retry_label: String,
-    },
+    ServiceAway { reason: String, retry_label: String },
     /// Connected to the service.
     Ready,
 }
@@ -96,10 +84,7 @@ impl MachineStatus {
 
     /// Whether the status indicator should be styled amber.
     pub fn is_busy_or_warning(&self) -> bool {
-        matches!(
-            self,
-            Self::Stopping | Self::Installing { .. } | Self::NeedsSetup { .. }
-        )
+        matches!(self, Self::Stopping | Self::Installing { .. } | Self::NeedsSetup { .. })
     }
 }
 
@@ -545,11 +530,7 @@ pub enum UiAction {
     StopRemotePairing,
     AcceptRemotePairing,
     DeclineRemotePairing,
-    ToggleRemotePermission {
-        fingerprint: String,
-        what: String,
-        on: bool,
-    },
+    ToggleRemotePermission { fingerprint: String, what: String, on: bool },
     RemoveRemoteDevice(String),
     ToggleMcp(String),
     HardwareDeltaMemory(i32),
@@ -577,9 +558,7 @@ pub enum UiAction {
     ToggleShareReadOnly(usize),
     RemoveSharedFolder(String),
     SaveStorage,
-    AskDriveSetup {
-        remove: bool,
-    },
+    AskDriveSetup { remove: bool },
     RecheckDrive,
     TakeSnapshot,
     RestoreSnapshot(String),
@@ -593,11 +572,7 @@ pub enum UiAction {
     ToggleNewShareReadOnly,
     BrowseNewLocation,
     BrowseNewShareFolder,
-    ToggleNewDrivePartition {
-        drive: u32,
-        partition: u32,
-        selected: bool,
-    },
+    ToggleNewDrivePartition { drive: u32, partition: u32, selected: bool },
     DeltaNewMemory(i32),
     DeltaNewCpu(i32),
     DeltaNewDisk(i32),
@@ -614,8 +589,5 @@ pub enum UiAction {
     ResetReport,
     ConfirmDialog,
     CancelDialog,
-    TextChanged {
-        field: TextFieldId,
-        value: String,
-    },
+    TextChanged { field: TextFieldId, value: String },
 }

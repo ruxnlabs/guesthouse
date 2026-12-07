@@ -207,12 +207,7 @@ pub fn snapshot_once(
     };
     let _ = flush_outgoing(&mut state);
 
-    let ask = ScreenshotAsk {
-        format: "jpeg".into(),
-        quality: 85,
-        max_width: Some(1280),
-        out_path: None,
-    };
+    let ask = ScreenshotAsk { format: "jpeg".into(), quality: 85, max_width: Some(1280), out_path: None };
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
         drain_later(&mut state);

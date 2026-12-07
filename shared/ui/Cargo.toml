@@ -1,6 +1,6 @@
 [package]
 name = "guesthouse-ui"
-description = "Shared GPUI desktop UI for Guesthouse with Catppuccin themes and translucent backdrops."
+description = "Shared GPUI desktop UI for Guesthouse with Dark, Light, and custom themes."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,14 +8,11 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
-raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
-
 [target.'cfg(windows)'.dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
+raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

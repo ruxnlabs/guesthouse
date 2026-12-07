@@ -118,11 +118,7 @@ fn acquire(mutex: &IDXGIKeyedMutex, key: u64) -> bool {
 
 pub(crate) type RawSlots = (Vec<(ID3D11Texture2D, IDXGIKeyedMutex)>, Vec<u64>);
 
-pub(crate) fn create_raw_slots(
-    device: &Device,
-    vm: u128,
-    wanted: &SlotsWanted,
-) -> Result<RawSlots, String> {
+pub(crate) fn create_raw_slots(device: &Device, vm: u128, wanted: &SlotsWanted) -> Result<RawSlots, String> {
     let duplicate = duplicate_export().ok_or("gdi32 has no D3DKMTDuplicateHandle")?;
     let description = D3D11_TEXTURE2D_DESC {
         Width: wanted.width,

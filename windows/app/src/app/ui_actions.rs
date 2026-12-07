@@ -117,19 +117,11 @@ impl Main {
             UiAction::StopRemotePairing => self.ask_remote_view(Ask::StopPairing),
             UiAction::AcceptRemotePairing => self.ask_remote_view(Ask::Accept),
             UiAction::DeclineRemotePairing => self.ask_remote_view(Ask::Decline),
-            UiAction::ToggleRemotePermission {
-                fingerprint,
-                what,
-                on,
-            } => {
+            UiAction::ToggleRemotePermission { fingerprint, what, on } => {
                 if let Some(&static_what) =
                     guesthouse_remote_view_core::share::PERMISSIONS.iter().find(|&&w| w == what)
                 {
-                    self.ask_remote_view(Ask::Allow {
-                        fingerprint,
-                        what: static_what,
-                        on,
-                    });
+                    self.ask_remote_view(Ask::Allow { fingerprint, what: static_what, on });
                 }
             }
             UiAction::RemoveRemoteDevice(fp) => self.ask_remove(fp),
@@ -238,11 +230,7 @@ impl Main {
             }
             UiAction::BrowseNewLocation => self.browse_folder(FolderFor::Location),
             UiAction::BrowseNewShareFolder => self.browse_folder(FolderFor::Form),
-            UiAction::ToggleNewDrivePartition {
-                drive,
-                partition,
-                selected,
-            } => {
+            UiAction::ToggleNewDrivePartition { drive, partition, selected } => {
                 self.form.choose_partition(drive, partition, selected);
             }
             UiAction::DeltaNewMemory(delta_gb) => {
@@ -350,11 +338,7 @@ impl Main {
     }
 
     fn delta_storage_disk(&mut self, delta_gb: i32) {
-        let min_gb = self
-            .machine()
-            .and_then(|m| m.size_gb)
-            .map(|g| g.max(16) as i32)
-            .unwrap_or(24);
+        let min_gb = self.machine().and_then(|m| m.size_gb).map(|g| g.max(16) as i32).unwrap_or(24);
         self.edit(|d| {
             let cur = d.size_gb.unwrap_or(f64::from(min_gb)).round() as i32;
             let next = (cur + delta_gb).clamp(min_gb, 2048);
@@ -394,10 +378,7 @@ impl Main {
         }
         self.edit(|d| {
             if d.forwards.len() < guesthouse_control::MOST_FORWARDS {
-                d.forwards.push(ForwardRow {
-                    host: Some(f64::from(host)),
-                    guest: Some(f64::from(guest)),
-                });
+                d.forwards.push(ForwardRow { host: Some(f64::from(host)), guest: Some(f64::from(guest)) });
             }
         });
         self.pending_fwd_host.clear();

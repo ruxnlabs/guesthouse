@@ -5,9 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use guesthouse_control::client::Unreached;
-use guesthouse_control::{
-    Answer, Bridging, Card, CardInfo, Event, HyperV, Machine, NetworkMode, State,
-};
+use guesthouse_control::{Answer, Bridging, Card, CardInfo, Event, HyperV, Machine, NetworkMode, State};
 
 use super::*;
 use crate::bridge::{self, Ended, Job, Seen};
@@ -256,8 +254,7 @@ impl Main {
     }
 
     pub(super) fn enter(&mut self, name: String, section: Section) {
-        let exists =
-            self.status().is_some_and(|status| status.machines.iter().any(|m| m.name == name));
+        let exists = self.status().is_some_and(|status| status.machines.iter().any(|m| m.name == name));
         if !exists {
             return;
         }
@@ -338,9 +335,7 @@ impl Main {
             && self.section == Section::Overview
             && palette::can_open_screen(&machine, address(&machine).is_some())
             && !preview_cache::live_viewer_window_open(&machine.name)
-            && self
-                .previews
-                .needs_capture(&machine.name, Duration::from_secs(12))
+            && self.previews.needs_capture(&machine.name, Duration::from_secs(12))
         {
             self.previews.mark_asked(&machine.name);
             let _ = self.jobs.send(Job::CapturePreview(machine.name));

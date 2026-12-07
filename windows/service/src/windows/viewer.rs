@@ -97,10 +97,7 @@ pub fn capture_preview(id: &str, name: &str, linux: bool) -> Result<(), String> 
     {
         let mut guard = LAST_SNAPSHOT.lock().unwrap();
         let map = guard.get_or_insert_with(HashMap::new);
-        if map
-            .get(name)
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(6))
-        {
+        if map.get(name).is_some_and(|t| t.elapsed() < Duration::from_secs(6)) {
             return Ok(());
         }
         map.insert(name.to_owned(), Instant::now());

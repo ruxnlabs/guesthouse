@@ -1,47 +1,75 @@
 //! Shared GPUI desktop UI for Guesthouse.
 
+#[cfg(windows)]
 pub mod components;
+#[cfg(windows)]
 pub mod modals;
+#[cfg(windows)]
 pub mod model;
+#[cfg(windows)]
 pub mod new_machine_modal;
+#[cfg(windows)]
 pub mod new_machine_sections;
+#[cfg(windows)]
 pub mod overview;
+#[cfg(windows)]
 pub mod report_modal;
+#[cfg(windows)]
 pub mod sidebar;
+#[cfg(windows)]
 pub mod tab_hardware;
+#[cfg(windows)]
 pub mod tab_network;
+#[cfg(windows)]
 pub mod tab_sharing;
+#[cfg(windows)]
 pub mod tab_storage;
+#[cfg(windows)]
 pub mod tabs;
+#[cfg(windows)]
 pub mod text_input;
 pub mod theme;
+#[cfg(windows)]
 pub mod titlebar;
+#[cfg(windows)]
 pub mod view;
+#[cfg(windows)]
 pub mod window_placement;
 
+#[cfg(windows)]
 pub use gpui::Image as UiImage;
+#[cfg(windows)]
 pub use model::{
     AppModel, ConsoleVm, CredentialsVm, DialogKind, DialogVm, DriveOptionVm, DrivePartitionVm,
-    HardwareDraftVm, MachineStatus, MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption,
-    PaletteEntryVm, PaletteVm, PortForwardVm, RemoteDeviceVm, ReportVm, ServiceView, SettingsVm,
-    SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId, ToastVm, UiAction,
+    HardwareDraftVm, MachineStatus, MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption, PaletteEntryVm,
+    PaletteVm, PortForwardVm, RemoteDeviceVm, ReportVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm,
+    SnapshotVm, StorageVm, TabId, ToastVm, UiAction,
 };
+#[cfg(windows)]
 pub use std::sync::Arc;
+#[cfg(windows)]
 pub fn jpeg_image(bytes: Vec<u8>) -> Arc<gpui::Image> {
     Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, bytes))
 }
+#[cfg(windows)]
 pub use text_input::TextFieldId;
-pub use theme::{AccentColor, BackdropMode, CustomThemeColors, Palette, ThemeFlavor, resolve_flavor};
+pub use theme::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
+#[cfg(windows)]
+pub use theme::{Palette, resolve_flavor};
+#[cfg(windows)]
 pub use view::GuesthouseView;
 
-use gpui::{
-    AppContext, Application, Focusable, Size, TitlebarOptions, WindowBounds, WindowOptions, px,
-};
+#[cfg(windows)]
+use gpui::{AppContext, Application, Focusable, Size, TitlebarOptions, WindowBounds, WindowOptions, px};
+#[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+#[cfg(windows)]
 use std::sync::mpsc;
+#[cfg(windows)]
 use std::time::Duration;
 
 /// Options controlling the native GPUI window creation and callbacks.
+#[cfg(windows)]
 pub struct WindowLaunch {
     pub initial: AppModel,
     pub updates: mpsc::Receiver<AppModel>,
@@ -50,13 +78,9 @@ pub struct WindowLaunch {
 }
 
 /// Runs the GPUI desktop window loop on the current thread until the window closes.
+#[cfg(windows)]
 pub fn run_window(launch: WindowLaunch) {
-    let WindowLaunch {
-        initial,
-        updates,
-        on_action,
-        mut on_hwnd,
-    } = launch;
+    let WindowLaunch { initial, updates, on_action, mut on_hwnd } = launch;
 
     Application::new().run(move |cx| {
         let (display_id, bounds) =
@@ -140,10 +164,4 @@ fn extract_win32_hwnd(window: &gpui::Window) -> Option<isize> {
         RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
         _ => None,
     }
-}
-
-#[cfg(not(windows))]
-fn extract_win32_hwnd(_window: &gpui::Window) -> Option<isize> {
-    let _ = HasWindowHandle::window_handle;
-    None
 }

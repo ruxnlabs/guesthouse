@@ -1,14 +1,12 @@
 //! Command palette, Settings, Problem Report, Confirmation Dialog, and More menu overlays.
 
-use crate::components::{
-    BtnKind, DivWhenExt, clickable_btn, setting_row, text_field_box, toggle_switch,
-};
+use crate::components::{BtnKind, DivWhenExt, clickable_btn, setting_row, text_field_box, toggle_switch};
 use crate::model::{AppModel, DialogVm, PaletteVm, SettingsVm, UiAction};
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::{AccentColor, BackdropMode, Palette, ThemeFlavor, parse_hex_rgb, with_alpha};
 use gpui::{
-    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
 };
 
 /// Renders the Ctrl+K command palette overlay.
@@ -20,14 +18,8 @@ pub fn render_palette_modal(
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
 ) -> Div {
     let e_close = emit_clone();
-    let mut rows = div()
-        .id("pal-rows")
-        .w_full()
-        .max_h(px(320.0))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .gap(px(4.0));
+    let mut rows =
+        div().id("pal-rows").w_full().max_h(px(320.0)).overflow_y_scroll().flex().flex_col().gap(px(4.0));
 
     for (idx, entry) in pal.entries.iter().take(12).enumerate() {
         let selected = idx == pal.selected;
@@ -59,10 +51,7 @@ pub fn render_palette_modal(
                     )
                     .when(!entry.subtitle.is_empty(), |col| {
                         col.child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(p.subtext)
-                                .child(entry.subtitle.clone()),
+                            div().text_size(px(11.0)).text_color(p.subtext).child(entry.subtitle.clone()),
                         )
                     }),
             );
@@ -118,17 +107,15 @@ pub fn render_palette_modal(
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    div().flex_1().child(text_field_box(
-                        "pal-query",
-                        TextFieldId::PaletteSearch,
-                        &pal.query,
-                        "Type a command or machine name...",
-                        focus,
-                        p,
-                        on_focus_field,
-                    )),
-                )
+                .child(div().flex_1().child(text_field_box(
+                    "pal-query",
+                    TextFieldId::PaletteSearch,
+                    &pal.query,
+                    "Type a command or machine name...",
+                    focus,
+                    p,
+                    on_focus_field,
+                )))
                 .child(clickable_btn("pal-esc", "Esc", BtnKind::Secondary, true, p, move |_, w, cx| {
                     e_close(UiAction::CloseModal, w, cx)
                 })),
@@ -160,12 +147,7 @@ pub fn render_settings_modal(
     let mcp_cfg = st.mcp_config_json.clone();
 
     let mut theme_row = div().flex().items_center().justify_end().gap(px(4.0));
-    for fl in [
-        ThemeFlavor::System,
-        ThemeFlavor::Dark,
-        ThemeFlavor::Light,
-        ThemeFlavor::Custom,
-    ] {
+    for fl in [ThemeFlavor::System, ThemeFlavor::Dark, ThemeFlavor::Light, ThemeFlavor::Custom] {
         let active = model.theme == fl;
         let e = emit_clone();
         theme_row = theme_row.child(clickable_btn(
@@ -222,29 +204,54 @@ pub fn render_settings_modal(
     }
 
     let update_btn = match st.update_action.as_deref() {
-        Some("download") => clickable_btn("st-upd-dl", "Download Update", BtnKind::Primary, !st.update_busy, p, move |_, w, cx| {
-            e_look(UiAction::DownloadUpdate, w, cx)
-        }),
-        Some("apply") => clickable_btn("st-upd-apply", "Install & Restart", BtnKind::Primary, !st.update_busy, p, move |_, w, cx| {
-            e_look(UiAction::ApplyUpdate, w, cx)
-        }),
-        _ => clickable_btn("st-upd-check", "Check Now", BtnKind::Secondary, !st.update_busy, p, move |_, w, cx| {
-            e_look(UiAction::LookForUpdate, w, cx)
-        }),
+        Some("download") => clickable_btn(
+            "st-upd-dl",
+            "Download Update",
+            BtnKind::Primary,
+            !st.update_busy,
+            p,
+            move |_, w, cx| e_look(UiAction::DownloadUpdate, w, cx),
+        ),
+        Some("apply") => clickable_btn(
+            "st-upd-apply",
+            "Install & Restart",
+            BtnKind::Primary,
+            !st.update_busy,
+            p,
+            move |_, w, cx| e_look(UiAction::ApplyUpdate, w, cx),
+        ),
+        _ => clickable_btn(
+            "st-upd-check",
+            "Check Now",
+            BtnKind::Secondary,
+            !st.update_busy,
+            p,
+            move |_, w, cx| e_look(UiAction::LookForUpdate, w, cx),
+        ),
     };
 
     let update_ctrl = {
         let mut row = div().flex().items_center().gap(px(6.0));
         row = row.child(update_btn);
         if st.can_cancel_update {
-            row = row.child(clickable_btn("st-upd-cancel", "Cancel", BtnKind::Ghost, true, p, move |_, w, cx| {
-                e_cancel_upd(UiAction::CancelUpdate, w, cx)
-            }));
+            row = row.child(clickable_btn(
+                "st-upd-cancel",
+                "Cancel",
+                BtnKind::Ghost,
+                true,
+                p,
+                move |_, w, cx| e_cancel_upd(UiAction::CancelUpdate, w, cx),
+            ));
         }
         if st.can_later_update {
-            row = row.child(clickable_btn("st-upd-later", "Later", BtnKind::Ghost, true, p, move |_, w, cx| {
-                e_later_upd(UiAction::LaterUpdate, w, cx)
-            }));
+            row = row.child(clickable_btn(
+                "st-upd-later",
+                "Later",
+                BtnKind::Ghost,
+                true,
+                p,
+                move |_, w, cx| e_later_upd(UiAction::LaterUpdate, w, cx),
+            ));
         }
         if st.release_notes_version.is_some() {
             row = row.child(clickable_btn(
@@ -309,25 +316,61 @@ pub fn render_settings_modal(
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(clickable_btn("st-ct-dark", "Start from Dark", BtnKind::Secondary, true, p, move |_, w, cx| {
-                        e_pd(UiAction::ApplyCustomThemePreset("dark".into()), w, cx)
-                    }))
-                    .child(clickable_btn("st-ct-light", "Start from Light", BtnKind::Secondary, true, p, move |_, w, cx| {
-                        e_pl(UiAction::ApplyCustomThemePreset("light".into()), w, cx)
-                    }))
+                    .child(clickable_btn(
+                        "st-ct-dark",
+                        "Start from Dark",
+                        BtnKind::Secondary,
+                        true,
+                        p,
+                        move |_, w, cx| e_pd(UiAction::ApplyCustomThemePreset("dark".into()), w, cx),
+                    ))
+                    .child(clickable_btn(
+                        "st-ct-light",
+                        "Start from Light",
+                        BtnKind::Secondary,
+                        true,
+                        p,
+                        move |_, w, cx| e_pl(UiAction::ApplyCustomThemePreset("light".into()), w, cx),
+                    ))
                     .into_any_element(),
                 p,
             ))
-            .child(setting_row("Background color", "Main window & sidebar base (#RRGGBB)", color_ctrl("st-c-bg", TextFieldId::CustomBgColor, &ct.bg, "#050507"), p))
-            .child(setting_row("Surface / card color", "Cards and popups (#RRGGBB)", color_ctrl("st-c-surf", TextFieldId::CustomSurfaceColor, &ct.surface, "#111116"), p))
-            .child(setting_row("Text color", "Primary readable text (#RRGGBB)", color_ctrl("st-c-text", TextFieldId::CustomTextColor, &ct.text, "#f2f4f8"), p))
-            .child(setting_row("Accent color", "Active buttons and highlights (#RRGGBB)", color_ctrl("st-c-acc", TextFieldId::CustomAccentColor, &ct.accent, "#89b4fa"), p));
+            .child(setting_row(
+                "Background color",
+                "Main window & sidebar base (#RRGGBB)",
+                color_ctrl("st-c-bg", TextFieldId::CustomBgColor, &ct.bg, "#050507"),
+                p,
+            ))
+            .child(setting_row(
+                "Surface / card color",
+                "Cards and popups (#RRGGBB)",
+                color_ctrl("st-c-surf", TextFieldId::CustomSurfaceColor, &ct.surface, "#111116"),
+                p,
+            ))
+            .child(setting_row(
+                "Text color",
+                "Primary readable text (#RRGGBB)",
+                color_ctrl("st-c-text", TextFieldId::CustomTextColor, &ct.text, "#f2f4f8"),
+                p,
+            ))
+            .child(setting_row(
+                "Accent color",
+                "Active buttons and highlights (#RRGGBB)",
+                color_ctrl("st-c-acc", TextFieldId::CustomAccentColor, &ct.accent, "#89b4fa"),
+                p,
+            ));
     } else {
-        scroll = scroll.child(setting_row("Accent", "Active highlight color", accent_row.into_any_element(), p));
+        scroll =
+            scroll.child(setting_row("Accent", "Active highlight color", accent_row.into_any_element(), p));
     }
 
     scroll = scroll
-        .child(setting_row("Backdrop", "Desktop frosted glass translucency", backdrop_row.into_any_element(), p))
+        .child(setting_row(
+            "Backdrop",
+            "Desktop frosted glass translucency",
+            backdrop_row.into_any_element(),
+            p,
+        ))
         .child(setting_row(
             "Launch with Windows",
             "Start Guesthouse automatically when signing in",
@@ -348,13 +391,9 @@ pub fn render_settings_modal(
                 } else {
                     "Check on startup and once a day while open."
                 },
-                toggle_switch(
-                    "st-auto-upd",
-                    st.look_by_itself,
-                    !st.look_env_disabled,
-                    p,
-                    move |_, w, cx| e_auto_upd(UiAction::ToggleAutoUpdate, w, cx),
-                )
+                toggle_switch("st-auto-upd", st.look_by_itself, !st.look_env_disabled, p, move |_, w, cx| {
+                    e_auto_upd(UiAction::ToggleAutoUpdate, w, cx)
+                })
                 .into_any_element(),
                 p,
             ))
@@ -388,12 +427,22 @@ pub fn render_settings_modal(
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .child(clickable_btn("st-licences", "Licences", BtnKind::Secondary, true, p, move |_, w, cx| {
-                    e_licences(UiAction::OpenLicences, w, cx)
-                }))
-                .child(clickable_btn("st-report", "Send Report...", BtnKind::Secondary, true, p, move |_, w, cx| {
-                    e_report(UiAction::OpenReport, w, cx)
-                }))
+                .child(clickable_btn(
+                    "st-licences",
+                    "Licences",
+                    BtnKind::Secondary,
+                    true,
+                    p,
+                    move |_, w, cx| e_licences(UiAction::OpenLicences, w, cx),
+                ))
+                .child(clickable_btn(
+                    "st-report",
+                    "Send Report...",
+                    BtnKind::Secondary,
+                    true,
+                    p,
+                    move |_, w, cx| e_report(UiAction::OpenReport, w, cx),
+                ))
                 .into_any_element(),
             p,
         ));
@@ -465,12 +514,7 @@ pub fn render_confirm_dialog(
                 .text_color(p.text)
                 .child(dlg.title.clone()),
         )
-        .child(
-            div()
-                .text_size(px(13.0))
-                .text_color(p.subtext)
-                .child(dlg.body.clone()),
-        )
+        .child(div().text_size(px(13.0)).text_color(p.subtext).child(dlg.body.clone()))
         .child(
             div()
                 .w_full()
@@ -529,9 +573,14 @@ pub fn render_more_menu(
         .on_click(|_, _, cx| cx.stop_propagation());
 
     if m.can_delete {
-        menu = menu.child(clickable_btn("more-delete", "Delete Machine...", BtnKind::Danger, true, p, move |_, w, cx| {
-            e_del(UiAction::AskDeleteMachine(name_del.clone()), w, cx)
-        }));
+        menu = menu.child(clickable_btn(
+            "more-delete",
+            "Delete Machine...",
+            BtnKind::Danger,
+            true,
+            p,
+            move |_, w, cx| e_del(UiAction::AskDeleteMachine(name_del.clone()), w, cx),
+        ));
     }
     menu = menu
         .child(clickable_btn("more-settings", "Settings...", BtnKind::Ghost, true, p, move |_, w, cx| {

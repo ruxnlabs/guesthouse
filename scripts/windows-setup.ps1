@@ -313,20 +313,6 @@ function Add-Winfsp($Pin, [string]$To) {
     Add-Content -Path (Join-Path $To 'THIRD-PARTY.md') -Value $lines -Encoding UTF8
 }
 
-# Copies ruxn-mcp.exe into the payload root beside the service and viewer, and notes it in THIRD-PARTY.md.
-function Add-Mcp([string]$From, [string]$To) {
-    $src = Join-Path $From 'ruxn-mcp.exe'
-    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "$From has no ruxn-mcp.exe" }
-    Copy-Item -LiteralPath $src $To
-    $lines = @(
-        '',
-        '## ruxn-mcp in this installer',
-        '',
-        'This installer carries `ruxn-mcp.exe` (https://github.com/ruxnlabs/ruxn-mcp), RUXN LLC, under MIT OR Apache-2.0.'
-    )
-    Add-Content -Path (Join-Path $To 'THIRD-PARTY.md') -Value $lines -Encoding UTF8
-}
-
 Push-Location $root
 try {
     Invoke-Native 'the installer build' { cargo build --release --locked -p guesthouse-installer-windows }

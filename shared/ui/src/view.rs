@@ -1,9 +1,7 @@
 //! Root GPUI view uniting titlebar, sidebar, machine tabs, service banners, and modals.
 
 use crate::components::{BtnKind, DivWhenExt, card, clickable_btn, notice_banner};
-use crate::modals::{
-    render_confirm_dialog, render_more_menu, render_palette_modal, render_settings_modal,
-};
+use crate::modals::{render_confirm_dialog, render_more_menu, render_palette_modal, render_settings_modal};
 use crate::model::{AppModel, ServiceView, TabId, UiAction};
 use crate::new_machine_modal::render_new_machine_modal;
 use crate::overview::render_overview;
@@ -14,8 +12,8 @@ use crate::text_input::{FieldFocus, KeyEditOutcome, TextFieldId, apply_key_edit}
 use crate::theme::{BackdropMode, Palette};
 use crate::titlebar::render_titlebar;
 use gpui::{
-    Context, Div, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
+    Context, Div, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -248,10 +246,7 @@ impl Render for GuesthouseView {
             }) as Box<dyn Fn(UiAction, &mut Window, &mut gpui::App)>
         };
 
-        let focus = FieldFocus {
-            active: self.active_field,
-            select_all: self.select_all,
-        };
+        let focus = FieldFocus { active: self.active_field, select_all: self.select_all };
         let on_focus_field = Arc::new({
             let ent = entity_focus.clone();
             move |field: TextFieldId, win: &mut Window, app: &mut gpui::App| {
@@ -300,9 +295,14 @@ impl Render for GuesthouseView {
                     .px(px(14.0))
                     .py(px(10.0))
                     .child(div().text_size(px(12.5)).text_color(p.text).child(news.clone()))
-                    .child(clickable_btn("news-dismiss", "Dismiss", BtnKind::Secondary, true, &p, move |_, w, cx| {
-                        e_news(UiAction::DismissNews, w, cx)
-                    })),
+                    .child(clickable_btn(
+                        "news-dismiss",
+                        "Dismiss",
+                        BtnKind::Secondary,
+                        true,
+                        &p,
+                        move |_, w, cx| e_news(UiAction::DismissNews, w, cx),
+                    )),
             );
         }
 
@@ -315,42 +315,27 @@ impl Render for GuesthouseView {
                         .child("Connecting to the Guesthouse background service..."),
                 ),
             ),
-            ServiceView::NeedsOwner {
-                note,
-                action_label,
-                busy,
-            } => {
+            ServiceView::NeedsOwner { note, action_label, busy } => {
                 let e_owner = emit_factory();
-                content.child(
-                    card(&p)
-                        .child(notice_banner(note, false, &p))
-                        .child(clickable_btn(
-                            "svc-owner-btn",
-                            action_label,
-                            BtnKind::Primary,
-                            !*busy,
-                            &p,
-                            move |_, w, cx| e_owner(UiAction::RunAssignOwner, w, cx),
-                        )),
-                )
+                content.child(card(&p).child(notice_banner(note, false, &p)).child(clickable_btn(
+                    "svc-owner-btn",
+                    action_label,
+                    BtnKind::Primary,
+                    !*busy,
+                    &p,
+                    move |_, w, cx| e_owner(UiAction::RunAssignOwner, w, cx),
+                )))
             }
-            ServiceView::ServiceAway {
-                reason,
-                retry_label,
-            } => {
+            ServiceView::ServiceAway { reason, retry_label } => {
                 let e_retry = emit_factory();
-                content.child(
-                    card(&p)
-                        .child(notice_banner(reason, true, &p))
-                        .child(clickable_btn(
-                            "svc-retry-btn",
-                            retry_label,
-                            BtnKind::Primary,
-                            true,
-                            &p,
-                            move |_, w, cx| e_retry(UiAction::RetryService, w, cx),
-                        )),
-                )
+                content.child(card(&p).child(notice_banner(reason, true, &p)).child(clickable_btn(
+                    "svc-retry-btn",
+                    retry_label,
+                    BtnKind::Primary,
+                    true,
+                    &p,
+                    move |_, w, cx| e_retry(UiAction::RetryService, w, cx),
+                )))
             }
             ServiceView::Ready => {
                 if let Some(m) = self.model.current_machine() {
@@ -358,21 +343,10 @@ impl Render for GuesthouseView {
                         TabId::Overview => render_overview(&self.model, m, &p, emit_factory),
                         TabId::Sharing => render_sharing(m, &p, emit_factory),
                         TabId::Hardware => render_hardware(m, &p, emit_factory),
-                        TabId::Network => render_network(
-                            &self.model,
-                            m,
-                            focus,
-                            &p,
-                            focus_cb.clone(),
-                            emit_factory,
-                        ),
-                        TabId::Storage => render_storage(
-                            m,
-                            focus,
-                            &p,
-                            focus_cb.clone(),
-                            emit_factory,
-                        ),
+                        TabId::Network => {
+                            render_network(&self.model, m, focus, &p, focus_cb.clone(), emit_factory)
+                        }
+                        TabId::Storage => render_storage(m, focus, &p, focus_cb.clone(), emit_factory),
                     };
                     content.child(tab_el)
                 } else {
@@ -408,38 +382,13 @@ impl Render for GuesthouseView {
         let modal_node: Option<Div> = if let Some(dlg) = &self.model.dialog {
             Some(render_confirm_dialog(dlg, &p, emit_factory))
         } else if self.model.palette.open {
-            Some(render_palette_modal(
-                &self.model.palette,
-                focus,
-                &p,
-                focus_cb.clone(),
-                emit_factory,
-            ))
+            Some(render_palette_modal(&self.model.palette, focus, &p, focus_cb.clone(), emit_factory))
         } else if self.model.new_machine.open {
-            Some(render_new_machine_modal(
-                &self.model.new_machine,
-                focus,
-                &p,
-                focus_cb.clone(),
-                emit_factory,
-            ))
+            Some(render_new_machine_modal(&self.model.new_machine, focus, &p, focus_cb.clone(), emit_factory))
         } else if self.model.settings.open {
-            Some(render_settings_modal(
-                &self.model,
-                &self.model.settings,
-                focus,
-                &p,
-                focus_cb,
-                emit_factory,
-            ))
+            Some(render_settings_modal(&self.model, &self.model.settings, focus, &p, focus_cb, emit_factory))
         } else if self.model.report.open {
-            Some(render_report_modal(
-                &self.model.report,
-                focus,
-                &p,
-                focus_cb,
-                emit_factory,
-            ))
+            Some(render_report_modal(&self.model.report, focus, &p, focus_cb, emit_factory))
         } else {
             None
         };
@@ -451,9 +400,7 @@ impl Render for GuesthouseView {
             .w_full()
             .flex()
             .overflow_hidden()
-            .when(self.model.sidebar_open, |d| {
-                d.child(render_sidebar(&self.model, &p, emit_factory))
-            })
+            .when(self.model.sidebar_open, |d| d.child(render_sidebar(&self.model, &p, emit_factory)))
             .child(content);
 
         // Keep `titlebar` outside `track_focus` so GPUI does not mark titlebar clicks handled.
@@ -527,13 +474,7 @@ impl Render for GuesthouseView {
             );
         }
 
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .text_color(p.text)
-            .child(titlebar)
-            .child(workspace)
+        div().size_full().flex().flex_col().text_color(p.text).child(titlebar).child(workspace)
     }
 }
 
@@ -551,18 +492,15 @@ fn read_field_from_model(model: &AppModel, field: TextFieldId) -> String {
         TextFieldId::CustomSurfaceColor => model.custom_theme.surface.clone(),
         TextFieldId::CustomTextColor => model.custom_theme.text.clone(),
         TextFieldId::CustomAccentColor => model.custom_theme.accent.clone(),
-        TextFieldId::SnapshotName => model
-            .current_machine()
-            .map(|m| m.storage.snapshot_name_input.clone())
-            .unwrap_or_default(),
-        TextFieldId::PortForwardHost => model
-            .current_machine()
-            .map(|m| m.network.new_host_port.clone())
-            .unwrap_or_default(),
-        TextFieldId::PortForwardGuest => model
-            .current_machine()
-            .map(|m| m.network.new_guest_port.clone())
-            .unwrap_or_default(),
+        TextFieldId::SnapshotName => {
+            model.current_machine().map(|m| m.storage.snapshot_name_input.clone()).unwrap_or_default()
+        }
+        TextFieldId::PortForwardHost => {
+            model.current_machine().map(|m| m.network.new_host_port.clone()).unwrap_or_default()
+        }
+        TextFieldId::PortForwardGuest => {
+            model.current_machine().map(|m| m.network.new_guest_port.clone()).unwrap_or_default()
+        }
     }
 }
 

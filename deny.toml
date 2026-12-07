@@ -27,6 +27,10 @@ allow = [
     "Unlicense",
     # jpeg-encoder, for on-demand JPEG screenshots in guesthouse-mcp-core.
     "IJG",
+    # dwrote, option-ext, and cbindgen, pulled by gpui on Windows.
+    "MPL-2.0",
+    # hexf-parse (via naga build-dependency of gpui on Windows).
+    "CC0-1.0",
 ]
 
 [bans]

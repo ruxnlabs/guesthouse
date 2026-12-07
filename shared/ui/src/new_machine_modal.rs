@@ -8,8 +8,8 @@ use crate::new_machine_sections::{
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::Palette;
 use gpui::{
-    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
 };
 
 /// Renders the centered, scrollable New Machine creation modal.
@@ -42,12 +42,8 @@ pub fn render_new_machine_modal(
             .rounded(px(7.0))
             .border_1()
             .text_size(px(12.0))
-            .when(active, |d| {
-                d.bg(p.accent_bg).border_color(p.accent).text_color(p.text)
-            })
-            .when(!active, |d| {
-                d.bg(p.surface0).border_color(p.border).text_color(p.subtext)
-            })
+            .when(active, |d| d.bg(p.accent_bg).border_color(p.accent).text_color(p.text))
+            .when(!active, |d| d.bg(p.surface0).border_color(p.border).text_color(p.subtext))
             .child(opt.label.clone());
         if !nm.creating {
             chip = chip

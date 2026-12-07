@@ -43,13 +43,7 @@ pub fn default_window(work: RectPx) -> SavedWindow {
     let height = height.max(h_avail.min(400));
     let x = work.left + (work.width() - width as i32) / 2;
     let y = work.top + (work.height() - height as i32) / 2;
-    SavedWindow {
-        x,
-        y,
-        width,
-        height,
-        maximized: false,
-    }
+    SavedWindow { x, y, width, height, maximized: false }
 }
 
 /// Keeps a previously saved window inside `work` so it stays visible even if monitors changed.
@@ -64,13 +58,7 @@ pub fn clamp_to_work(saved: SavedWindow, work: RectPx) -> SavedWindow {
     let max_y = work.bottom - height as i32;
     let x = saved.x.clamp(work.left, max_x.max(work.left));
     let y = saved.y.clamp(work.top, max_y.max(work.top));
-    SavedWindow {
-        x,
-        y,
-        width,
-        height,
-        maximized: saved.maximized,
-    }
+    SavedWindow { x, y, width, height, maximized: saved.maximized }
 }
 
 /// Formats `state` into key=value lines.
@@ -99,13 +87,7 @@ pub fn parse(text: &str) -> Option<SavedWindow> {
             _ => {}
         }
     }
-    Some(SavedWindow {
-        x: x?,
-        y: y?,
-        width: width?,
-        height: height?,
-        maximized: maximized?,
-    })
+    Some(SavedWindow { x: x?, y: y?, width: width?, height: height?, maximized: maximized? })
 }
 
 /// Reads the saved window state for machine `name` from `folder`.
@@ -121,10 +103,7 @@ pub fn write(folder: &Path, name: &str, state: SavedWindow) -> std::io::Result<(
 }
 
 fn state_file(name: &str) -> String {
-    let safe: String = name
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' })
-        .collect();
+    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
     format!("viewer-{safe}.window")
 }
 
@@ -134,80 +113,32 @@ mod tests {
 
     #[test]
     fn default_window_is_eighty_percent_centered_and_even() {
-        let work_4k = RectPx {
-            left: 0,
-            top: 0,
-            right: 3840,
-            bottom: 2102,
-        };
+        let work_4k = RectPx { left: 0, top: 0, right: 3840, bottom: 2102 };
         assert_eq!(
             default_window(work_4k),
-            SavedWindow {
-                x: 384,
-                y: 211,
-                width: 3072,
-                height: 1680,
-                maximized: false,
-            }
+            SavedWindow { x: 384, y: 211, width: 3072, height: 1680, maximized: false }
         );
 
-        let work_fhd = RectPx {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1032,
-        };
+        let work_fhd = RectPx { left: 0, top: 0, right: 1920, bottom: 1032 };
         assert_eq!(
             default_window(work_fhd),
-            SavedWindow {
-                x: 192,
-                y: 104,
-                width: 1536,
-                height: 824,
-                maximized: false,
-            }
+            SavedWindow { x: 192, y: 104, width: 1536, height: 824, maximized: false }
         );
     }
 
     #[test]
     fn clamp_to_work_keeps_offscreen_and_oversized_window_visible() {
-        let secondary = RectPx {
-            left: -3840,
-            top: 0,
-            right: 0,
-            bottom: 2102,
-        };
+        let secondary = RectPx { left: -3840, top: 0, right: 0, bottom: 2102 };
         let clamped = clamp_to_work(
-            SavedWindow {
-                x: -5000,
-                y: 2000,
-                width: 4500,
-                height: 3000,
-                maximized: true,
-            },
+            SavedWindow { x: -5000, y: 2000, width: 4500, height: 3000, maximized: true },
             secondary,
         );
-        assert_eq!(
-            clamped,
-            SavedWindow {
-                x: -3840,
-                y: 0,
-                width: 3840,
-                height: 2102,
-                maximized: true,
-            }
-        );
+        assert_eq!(clamped, SavedWindow { x: -3840, y: 0, width: 3840, height: 2102, maximized: true });
     }
 
     #[test]
     fn round_trip_format_and_parse() {
-        let state = SavedWindow {
-            x: -1200,
-            y: 140,
-            width: 2400,
-            height: 1350,
-            maximized: true,
-        };
+        let state = SavedWindow { x: -1200, y: 140, width: 2400, height: 1350, maximized: true };
         assert_eq!(parse(&format(state)), Some(state));
         assert_eq!(parse("width=abc\n"), None);
     }

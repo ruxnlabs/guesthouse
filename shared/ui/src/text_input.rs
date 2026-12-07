@@ -68,10 +68,7 @@ pub fn apply_key_edit(
             }
             "v" => {
                 if let Some(pasted) = clipboard_text {
-                    let clean: String = pasted
-                        .chars()
-                        .filter(|c| !c.is_control() || *c == ' ')
-                        .collect();
+                    let clean: String = pasted.chars().filter(|c| !c.is_control() || *c == ' ').collect();
                     if *select_all {
                         text.clear();
                         *select_all = false;
@@ -124,10 +121,7 @@ mod tests {
         );
         assert_eq!(buf, "win1");
 
-        assert_eq!(
-            apply_key_edit(&mut buf, &mut sel, "a", None, true, false, None),
-            KeyEditOutcome::Handled
-        );
+        assert_eq!(apply_key_edit(&mut buf, &mut sel, "a", None, true, false, None), KeyEditOutcome::Handled);
         assert!(sel);
 
         assert_eq!(

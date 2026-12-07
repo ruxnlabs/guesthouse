@@ -253,11 +253,7 @@ fn sample_8bit_rgb(px: &[u8], fmt: PixelFormat) -> [u8; 3] {
 #[inline]
 fn linear_to_srgb8(lin: f32) -> u8 {
     let clamped = lin.clamp(0.0, 1.0);
-    let srgb = if clamped <= 0.003_130_8 {
-        clamped * 12.92
-    } else {
-        1.055 * clamped.powf(1.0 / 2.4) - 0.055
-    };
+    let srgb = if clamped <= 0.003_130_8 { clamped * 12.92 } else { 1.055 * clamped.powf(1.0 / 2.4) - 0.055 };
     (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 

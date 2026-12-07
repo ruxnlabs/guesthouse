@@ -1,8 +1,7 @@
 //! Sharing tab: Remote View pairing/device permissions and MCP access.
 
 use crate::components::{
-    BtnKind, card, card_header, clickable_btn, notice_banner, pill_badge, setting_row,
-    toggle_switch,
+    BtnKind, card, card_header, clickable_btn, notice_banner, pill_badge, setting_row, toggle_switch,
 };
 use crate::model::{MachineVm, UiAction};
 use crate::theme::Palette;
@@ -32,21 +31,15 @@ pub fn render_sharing(
     let e_mcp = emit_clone();
     let e_copy_mcp = emit_clone();
 
-    let mut rv_card = card(p)
-        .child(card_header("Remote View", Some(&sh.rv_status), p))
-        .child(setting_row(
-            "Allow Remote View connections",
-            "Stream this machine's screen to paired devices on your network.",
-            toggle_switch(
-                "sh-rv-toggle",
-                sh.rv_enabled,
-                sh.rv_toggle_enabled,
-                p,
-                move |_, w, cx| e_rv(UiAction::ToggleRemoteView(name_rv.clone()), w, cx),
-            )
-            .into_any_element(),
-            p,
-        ));
+    let mut rv_card = card(p).child(card_header("Remote View", Some(&sh.rv_status), p)).child(setting_row(
+        "Allow Remote View connections",
+        "Stream this machine's screen to paired devices on your network.",
+        toggle_switch("sh-rv-toggle", sh.rv_enabled, sh.rv_toggle_enabled, p, move |_, w, cx| {
+            e_rv(UiAction::ToggleRemoteView(name_rv.clone()), w, cx)
+        })
+        .into_any_element(),
+        p,
+    ));
 
     if let Some(viewer_note) = &sh.rv_viewer_note {
         rv_card = rv_card.child(notice_banner(viewer_note, false, p));
@@ -125,12 +118,7 @@ pub fn render_sharing(
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(p.text)
-                        .child(status.to_string()),
-                )
+                .child(div().text_size(px(12.5)).text_color(p.text).child(status.to_string()))
                 .child(clickable_btn(
                     "sh-rv-stop-pair",
                     "Stop Pairing",
@@ -141,20 +129,14 @@ pub fn render_sharing(
                 )),
         );
     } else if sh.rv_enabled && sh.rv_can_open_pairing {
-        rv_card = rv_card.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(clickable_btn(
-                    "sh-rv-gen-pin",
-                    if sh.rv_pin_busy { "Opening..." } else { "Pair Device" },
-                    BtnKind::Secondary,
-                    !sh.rv_pin_busy,
-                    p,
-                    move |_, w, cx| e_pin(UiAction::RequestRemotePin(name_pin.clone()), w, cx),
-                )),
-        );
+        rv_card = rv_card.child(div().flex().items_center().gap(px(8.0)).child(clickable_btn(
+            "sh-rv-gen-pin",
+            if sh.rv_pin_busy { "Opening..." } else { "Pair Device" },
+            BtnKind::Secondary,
+            !sh.rv_pin_busy,
+            p,
+            move |_, w, cx| e_pin(UiAction::RequestRemotePin(name_pin.clone()), w, cx),
+        )));
     }
 
     if !sh.rv_pairing_open
@@ -230,7 +212,9 @@ pub fn render_sharing(
                                         .text_color(p.text)
                                         .child(dev.name.clone()),
                                 )
-                                .child(div().text_size(px(11.5)).text_color(p.subtext).child(dev.line.clone())),
+                                .child(
+                                    div().text_size(px(11.5)).text_color(p.subtext).child(dev.line.clone()),
+                                ),
                         )
                         .child(clickable_btn(
                             SharedString::from(format!("sh-dev-rm-{d_idx}")),
@@ -284,13 +268,9 @@ pub fn render_sharing(
         .child(setting_row(
             "Allow MCP control",
             "Lets local MCP clients inspect and control this machine over the local named pipe.",
-            toggle_switch(
-                "sh-mcp-toggle",
-                sh.mcp_enabled,
-                sh.mcp_can_toggle,
-                p,
-                move |_, w, cx| e_mcp(UiAction::ToggleMcp(name_mcp.clone()), w, cx),
-            )
+            toggle_switch("sh-mcp-toggle", sh.mcp_enabled, sh.mcp_can_toggle, p, move |_, w, cx| {
+                e_mcp(UiAction::ToggleMcp(name_mcp.clone()), w, cx)
+            })
             .into_any_element(),
             p,
         ));
@@ -341,12 +321,5 @@ pub fn render_sharing(
         );
     }
 
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(rv_card)
-        .child(mcp_card)
+    div().w_full().min_w_0().flex().flex_col().gap(px(12.0)).child(rv_card).child(mcp_card)
 }

@@ -77,11 +77,7 @@ pub fn run(
             None => window_state::default_window(active_work_area()),
         };
         let window = make_window_placed(title, initial).map_err(|error| format!("the window: {error}"))?;
-        (
-            window,
-            (initial.x, initial.y, initial.width, initial.height),
-            None,
-        )
+        (window, (initial.x, initial.y, initial.width, initial.height), None)
     } else {
         let window = make_window(title, width, height).map_err(|error| format!("the window: {error}"))?;
         (window, (0, 0, width, height), None)

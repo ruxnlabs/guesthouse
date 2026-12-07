@@ -6,12 +6,10 @@ use std::time::Duration;
 
 use gpui::{
     AppContext, Application, Context, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, TitlebarOptions,
-    Window, WindowBounds, WindowControlArea, WindowOptions, div, px,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, TitlebarOptions, Window,
+    WindowBounds, WindowControlArea, WindowOptions, div, px,
 };
-use guesthouse_ui::{
-    AccentColor, BackdropMode, CustomThemeColors, Palette, ThemeFlavor, window_placement,
-};
+use guesthouse_ui::{AccentColor, BackdropMode, CustomThemeColors, Palette, ThemeFlavor, window_placement};
 
 use crate::archive::Archive;
 use crate::engine::{self, Ctx, Event, Facts, Mode, Outcome, StepId, StepInfo};
@@ -74,10 +72,7 @@ pub fn run(args: &crate::Args) -> i32 {
     EXIT.store(EXIT_CANCELLED, Ordering::SeqCst);
     BUSY.store(false, Ordering::SeqCst);
 
-    let source = args
-        .source
-        .clone()
-        .unwrap_or_else(|| std::env::current_exe().expect("this exe"));
+    let source = args.source.clone().unwrap_or_else(|| std::env::current_exe().expect("this exe"));
     let ctx = Ctx::new(args, source);
     let archive = Archive::open(&ctx.source);
     if ctx.mode == Mode::Install && archive.is_err() {
@@ -103,12 +98,7 @@ pub fn run(args: &crate::Args) -> i32 {
         facts.installed
     ));
 
-    let start = Start {
-        ctx,
-        facts,
-        plan,
-        flavor,
-    };
+    let start = Start { ctx, facts, plan, flavor };
     launch_window(start);
 
     if let Some(engine) = ENGINE.lock().unwrap().take() {
@@ -121,11 +111,7 @@ pub fn run(args: &crate::Args) -> i32 {
 }
 
 fn launch_window(start: Start) {
-    let title = if start.ctx.mode == Mode::Uninstall {
-        "Remove Guesthouse"
-    } else {
-        "Guesthouse setup"
-    };
+    let title = if start.ctx.mode == Mode::Uninstall { "Remove Guesthouse" } else { "Guesthouse setup" };
 
     Application::new().run(move |cx| {
         let (display_id, bounds) =
@@ -174,24 +160,10 @@ fn launch_window(start: Start) {
 
 impl SetupView {
     fn new(start: Start) -> Self {
-        let rows = start
-            .plan
-            .iter()
-            .map(|_| Row {
-                state: State::Waiting,
-                detail: None,
-                word: None,
-            })
-            .collect();
+        let rows =
+            start.plan.iter().map(|_| Row { state: State::Waiting, detail: None, word: None }).collect();
         let delete_machines = start.ctx.delete_machines;
-        Self {
-            start,
-            page: Page::Welcome,
-            rows,
-            outcome: None,
-            close_refused: false,
-            delete_machines,
-        }
+        Self { start, page: Page::Welcome, rows, outcome: None, close_refused: false, delete_machines }
     }
 
     pub fn palette(&self, window: &Window) -> Palette {
@@ -281,9 +253,7 @@ impl SetupView {
                             break;
                         }
                     }
-                    cx.background_executor()
-                        .timer(Duration::from_millis(16))
-                        .await;
+                    cx.background_executor().timer(Duration::from_millis(16)).await;
                 }
             })
             .detach();
@@ -349,10 +319,7 @@ impl SetupView {
         if let Some(outcome) = &self.outcome {
             let notepad = system::windows_dir().join(r"System32\notepad.exe");
             let opened = system::start(&notepad, &[&outcome.log.to_string_lossy()]);
-            log::say(&format!(
-                "pages: the log opened in Notepad ({}): {opened:?}",
-                outcome.log.display()
-            ));
+            log::say(&format!("pages: the log opened in Notepad ({}): {opened:?}", outcome.log.display()));
         }
     }
 }
@@ -361,11 +328,7 @@ impl Render for SetupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette(window);
         let uninstall = self.start.ctx.mode == Mode::Uninstall;
-        let title = if uninstall {
-            "Remove Guesthouse"
-        } else {
-            "Guesthouse setup"
-        };
+        let title = if uninstall { "Remove Guesthouse" } else { "Guesthouse setup" };
 
         let mut parts: Vec<gpui::AnyElement> = Vec::new();
         if self.start.ctx.dry_run {
@@ -382,12 +345,7 @@ impl Render for SetupView {
                     self.start.ctx.dir.display()
                 )
             };
-            parts.push(ui_pages::notice_banner(
-                ui_pages::NoticeKind::Warning,
-                Some("Dry run"),
-                &msg,
-                &p,
-            ));
+            parts.push(ui_pages::notice_banner(ui_pages::NoticeKind::Warning, Some("Dry run"), &msg, &p));
         }
 
         let mut buttons: Vec<gpui::AnyElement> = Vec::new();

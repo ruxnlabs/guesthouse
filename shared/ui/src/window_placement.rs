@@ -31,11 +31,7 @@ pub fn compute_centered_rect(
     logical_w: f32,
     logical_h: f32,
 ) -> (i32, i32, i32, i32) {
-    let safe_scale = if scale.is_finite() {
-        scale.clamp(0.5, 4.0)
-    } else {
-        1.0
-    };
+    let safe_scale = if scale.is_finite() { scale.clamp(0.5, 4.0) } else { 1.0 };
     let work_w = work.width();
     let work_h = work.height();
 
@@ -90,9 +86,7 @@ fn query_cursor_monitor() -> Option<CursorMonitorInfo> {
         }
         let mut dpi_x: u32 = 96;
         let mut dpi_y: u32 = 96;
-        let scale = if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0
-            && dpi_x >= 48
-        {
+        let scale = if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0 && dpi_x >= 48 {
             dpi_x as f32 / 96.0
         } else {
             1.0
@@ -112,10 +106,7 @@ fn query_cursor_monitor() -> Option<CursorMonitorInfo> {
 }
 
 /// Picks the display under the cursor (on Windows) and returns centered, work-area-clamped bounds.
-pub fn centered_window_bounds(
-    logical_size: Size<Pixels>,
-    cx: &App,
-) -> (Option<DisplayId>, Bounds<Pixels>) {
+pub fn centered_window_bounds(logical_size: Size<Pixels>, cx: &App) -> (Option<DisplayId>, Bounds<Pixels>) {
     #[cfg(windows)]
     if let Some(info) = query_cursor_monitor() {
         let target_origin_x = info.monitor_left as f32 / info.scale;
@@ -145,11 +136,7 @@ pub fn centered_window_bounds(
 }
 
 /// Moves and sizes a newly created GPUI window to the centered rect on the cursor's active monitor.
-pub fn place_window_centered_on_cursor_monitor(
-    window: &gpui::Window,
-    logical_w: f32,
-    logical_h: f32,
-) {
+pub fn place_window_centered_on_cursor_monitor(window: &gpui::Window, logical_w: f32, logical_h: f32) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{HWND, RECT};
@@ -171,15 +158,7 @@ pub fn place_window_centered_on_cursor_monitor(
 
         // SAFETY: `hwnd` is a live window handle owned by this thread.
         unsafe {
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                x,
-                y,
-                w,
-                h,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
             let mut got: RECT = std::mem::zeroed();
             if GetWindowRect(hwnd, &mut got) != 0
                 && (got.left != x
@@ -187,15 +166,7 @@ pub fn place_window_centered_on_cursor_monitor(
                     || (got.right - got.left) != w
                     || (got.bottom - got.top) != h)
             {
-                SetWindowPos(
-                    hwnd,
-                    std::ptr::null_mut(),
-                    x,
-                    y,
-                    w,
-                    h,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
     }
@@ -212,12 +183,7 @@ mod tests {
 
     #[test]
     fn centers_on_negative_multi_monitor_coordinates() {
-        let display2 = WorkAreaPx {
-            left: -3840,
-            top: 0,
-            right: 0,
-            bottom: 2102,
-        };
+        let display2 = WorkAreaPx { left: -3840, top: 0, right: 0, bottom: 2102 };
         let (x, y, w, h) = compute_centered_rect(display2, 1.5, 1160.0, 740.0);
         assert_eq!(w, 1740);
         assert_eq!(h, 1110);
@@ -227,12 +193,7 @@ mod tests {
 
     #[test]
     fn centers_on_negative_x_and_y_display() {
-        let display3 = WorkAreaPx {
-            left: -7680,
-            top: -2030,
-            right: -3840,
-            bottom: 72,
-        };
+        let display3 = WorkAreaPx { left: -7680, top: -2030, right: -3840, bottom: 72 };
         let (x, y, w, h) = compute_centered_rect(display3, 2.0, 720.0, 680.0);
         assert_eq!(w, 1440);
         assert_eq!(h, 1360);
@@ -242,12 +203,7 @@ mod tests {
 
     #[test]
     fn clamps_to_small_work_area() {
-        let small = WorkAreaPx {
-            left: 0,
-            top: 0,
-            right: 1000,
-            bottom: 700,
-        };
+        let small = WorkAreaPx { left: 0, top: 0, right: 1000, bottom: 700 };
         let (x, y, w, h) = compute_centered_rect(small, 1.0, 1160.0, 740.0);
         assert_eq!(w, 920);
         assert_eq!(h, 644);

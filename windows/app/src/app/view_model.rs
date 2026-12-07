@@ -4,8 +4,7 @@ use guesthouse_basics::words::memory_as_given as say_memory;
 use guesthouse_control::{Card, HyperV, Machine, NetworkMode, State, Support, System};
 use guesthouse_ui::{
     AppModel, ConsoleVm, CredentialsVm, HardwareDraftVm, MachineStatus, MachineVm, NetworkDraftVm,
-    PortForwardVm, RemoteDeviceVm, ServiceView, SharedFolderVm, SharingVm, SnapshotVm, StorageVm,
-    ToastVm,
+    PortForwardVm, RemoteDeviceVm, ServiceView, SharedFolderVm, SharingVm, SnapshotVm, StorageVm, ToastVm,
 };
 
 use super::app_modals_vm::{dialog_vm, palette_vm, report_vm, settings_vm};
@@ -50,10 +49,7 @@ pub fn build(main: &Main) -> AppModel {
         title_version,
         sidebar_open: main.sidebar_open,
         active_tab: tab_for_section(main.section),
-        selected_machine: main
-            .selected
-            .clone()
-            .or_else(|| machines.first().map(|m| m.name.clone())),
+        selected_machine: main.selected.clone().or_else(|| machines.first().map(|m| m.name.clone())),
         service,
         machines,
         news,
@@ -62,10 +58,7 @@ pub fn build(main: &Main) -> AppModel {
         accent: main.accent,
         backdrop: main.backdrop,
         custom_theme: main.custom_theme.clone(),
-        toast: main.news.as_ref().map(|n| ToastVm {
-            message: n.text.clone(),
-            is_error: n.bad,
-        }),
+        toast: main.news.as_ref().map(|n| ToastVm { message: n.text.clone(), is_error: n.bad }),
         new_machine: super::new_machine_vm::build(main),
         palette: palette_vm(main),
         settings: settings_vm(main),
@@ -98,10 +91,9 @@ fn service_view(main: &Main) -> ServiceView {
             }
         }
         Err(reason) if reason.is_empty() => ServiceView::Connecting,
-        Err(reason) => ServiceView::ServiceAway {
-            reason: reason.clone(),
-            retry_label: "Retry Connection".into(),
-        },
+        Err(reason) => {
+            ServiceView::ServiceAway { reason: reason.clone(), retry_label: "Retry Connection".into() }
+        }
     }
 }
 
@@ -117,9 +109,7 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
             percent: dl.as_ref().map(|d| (d.done * 100.0).round() as u8),
             label: dl.map(|d| d.what).unwrap_or_else(|| "Installing".into()),
         },
-        State::Failed => MachineStatus::NeedsSetup {
-            label: "Needs attention".into(),
-        },
+        State::Failed => MachineStatus::NeedsSetup { label: "Needs attention".into() },
     };
 
     let system_label = match m.system {
@@ -141,11 +131,7 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         NetworkMode::Shared => "Shared NAT".into(),
         NetworkMode::Bridged { adapter } => format!("Bridged · {adapter}"),
     };
-    let net_det = format!(
-        "{} · {} fwds",
-        m.address.as_deref().unwrap_or("No IP yet"),
-        m.forwards.len()
-    );
+    let net_det = format!("{} · {} fwds", m.address.as_deref().unwrap_or("No IP yet"), m.forwards.len());
 
     let activity_lines: Vec<String> = if is_selected {
         let all: Vec<String> = main.log.iter().map(|l| l.text.clone()).collect();
@@ -153,11 +139,8 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
     } else {
         Vec::new()
     };
-    let log_problem_count = if is_selected {
-        main.log.iter().filter(|l| l.kind == Kind::Problem).count()
-    } else {
-        0
-    };
+    let log_problem_count =
+        if is_selected { main.log.iter().filter(|l| l.kind == Kind::Problem).count() } else { 0 };
 
     let addr = super::address(m);
     let can_rdp = m.system == System::Windows && addr.is_some() && m.state == State::Running;
@@ -166,18 +149,10 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         None => "No IP address yet; appears once running on the network.".to_owned(),
     };
     let account = main.account.as_ref().filter(|a| a.machine == m.name);
-    let credentials = account.map(|a| CredentialsVm {
-        user: a.user.clone(),
-        password: a.password.clone(),
-    });
+    let credentials = account.map(|a| CredentialsVm { user: a.user.clone(), password: a.password.clone() });
     let ssh_lines = if m.system == System::Linux {
         account
-            .map(|a| {
-                super::ssh_lines(m, &a.user)
-                    .into_iter()
-                    .map(|(h, cmd)| (h.to_owned(), cmd))
-                    .collect()
-            })
+            .map(|a| super::ssh_lines(m, &a.user).into_iter().map(|(h, cmd)| (h.to_owned(), cmd)).collect())
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -195,13 +170,7 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
                 ConsoleState::Connected => ("Open in its own window.".into(), false),
                 ConsoleState::Ended(why) => (why.clone(), true),
             };
-            ConsoleVm {
-                open: true,
-                can_open: true,
-                status: status_s,
-                ended,
-                about: console_about,
-            }
+            ConsoleVm { open: true, can_open: true, status: status_s, ended, about: console_about }
         }
         None => ConsoleVm {
             open: false,
@@ -216,11 +185,8 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         },
     };
 
-    let (preview_image, preview_age) = if m.state == State::Running {
-        main.previews.cached(&m.name)
-    } else {
-        (None, None)
-    };
+    let (preview_image, preview_age) =
+        if m.state == State::Running { main.previews.cached(&m.name) } else { (None, None) };
 
     MachineVm {
         name: m.name.clone(),
@@ -253,11 +219,7 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
             .unwrap_or_else(|| "Physical drive".into()),
         network_summary: net_sum,
         network_detail: net_det,
-        access_summary: if m.remote_view {
-            "Remote View On".into()
-        } else {
-            "Remote View Off".into()
-        },
+        access_summary: if m.remote_view { "Remote View On".into() } else { "Remote View Off".into() },
         access_detail: if m.allow_mcp { "MCP Allowed".into() } else { "MCP Off".into() },
         needs_restart_banner: m.problem.clone().or_else(|| {
             (!main.restart_line_closed && matches!(main.hyper_v(), HyperV::RestartPending))
@@ -286,25 +248,16 @@ fn sharing_vm(main: &Main, m: &Machine) -> SharingVm {
         port: m.remote_port,
     };
     let is_windows = m.system == System::Windows;
-    let viewing = if is_windows {
-        main.viewing.as_ref().filter(|v| v.machine == m.name)
-    } else {
-        None
-    };
+    let viewing = if is_windows { main.viewing.as_ref().filter(|v| v.machine == m.name) } else { None };
     let shown = viewing.map(|v| v.shown(&facts));
     let now = now_ms();
 
     let (rv_pairing_open, rv_can_open_pairing, rv_pairing_status, rv_pending_device) =
         match shown.as_ref().and_then(|s| s.pairing.as_ref()) {
-            Some(PairingShown::Open { until_ms }) => {
-                (true, false, Some(pairing_left(*until_ms, now)), None)
+            Some(PairingShown::Open { until_ms }) => (true, false, Some(pairing_left(*until_ms, now)), None),
+            Some(PairingShown::Waiting { name, code, until_ms }) => {
+                (true, false, Some(waiting_left(*until_ms, now)), Some((name.clone(), code.clone())))
             }
-            Some(PairingShown::Waiting { name, code, until_ms }) => (
-                true,
-                false,
-                Some(waiting_left(*until_ms, now)),
-                Some((name.clone(), code.clone())),
-            ),
             Some(PairingShown::Closed { text, can_open }) => {
                 (false, *can_open, (!text.is_empty()).then(|| text.clone()), None)
             }
@@ -357,14 +310,8 @@ fn sharing_vm(main: &Main, m: &Machine) -> SharingVm {
         rv_can_unpair: shown.as_ref().is_some_and(|s| !s.devices.is_empty()),
         rv_address: shown.as_ref().and_then(|s| s.address.clone()),
         rv_fingerprint: shown.as_ref().and_then(|s| s.fingerprint.clone()),
-        rv_viewer_note: shown
-            .as_ref()
-            .and_then(|s| s.viewer.as_deref())
-            .map(proposed::takes_screen),
-        rv_held_note: shown
-            .as_ref()
-            .filter(|s| s.held)
-            .map(|_| proposed::HELD.to_owned()),
+        rv_viewer_note: shown.as_ref().and_then(|s| s.viewer.as_deref()).map(proposed::takes_screen),
+        rv_held_note: shown.as_ref().filter(|s| s.held).map(|_| proposed::HELD.to_owned()),
         rv_pairing_open,
         rv_can_open_pairing,
         rv_pairing_status,
@@ -391,10 +338,7 @@ fn hardware_vm(main: &Main, m: &Machine) -> HardwareDraftVm {
         .and_then(|d| d.memory_mb)
         .map(|mb| (mb / 1024.0).round() as u32)
         .unwrap_or((m.memory_mb / 1024) as u32);
-    let cpus = draft
-        .and_then(|d| d.processors)
-        .map(|c| c.round() as u32)
-        .unwrap_or(m.processors);
+    let cpus = draft.and_then(|d| d.processors).map(|c| c.round() as u32).unwrap_or(m.processors);
     let card = draft.map(|d| &d.card).unwrap_or(&m.chosen_card);
     let gpu_mode = match card {
         Card::Default => "Auto".to_owned(),
@@ -480,9 +424,8 @@ fn network_vm(main: &Main, m: &Machine) -> NetworkDraftVm {
         restart_pending: matches!(main.hyper_v(), HyperV::RestartPending),
         hyper_v_note: main.bridging().and_then(|b| b.reason.clone()),
         hyper_v_busy: main.hyper_v_asking || matches!(main.hyper_v(), HyperV::TurningOn { .. }),
-        forwards_problem: draft.and_then(|d| {
-            (!d.forwards.is_empty()).then(|| d.forwards_problem()).flatten()
-        }),
+        forwards_problem: draft
+            .and_then(|d| (!d.forwards.is_empty()).then(|| d.forwards_problem()).flatten()),
         dirty: draft.is_some_and(|d| d.changed(m)),
         saving: draft.is_some_and(|d| d.saving),
         can_edit: m.state == State::Off && !m.needs_owner,
@@ -520,21 +463,13 @@ fn storage_vm(main: &Main, m: &Machine) -> StorageVm {
         .iter()
         .map(|s| SnapshotVm {
             name: s.label.clone(),
-            created_label: if s.current {
-                "Current state".into()
-            } else {
-                format!("ID {}", s.id)
-            },
+            created_label: if s.current { "Current state".into() } else { format!("ID {}", s.id) },
             size_label: "Snapshot".into(),
         })
         .collect();
 
     let disk_current_gb = m.size_gb.map(|g| g as u32);
-    let disk_gb = draft
-        .and_then(|d| d.size_gb)
-        .map(|g| g.round() as u32)
-        .or(disk_current_gb)
-        .unwrap_or(128);
+    let disk_gb = draft.and_then(|d| d.size_gb).map(|g| g.round() as u32).or(disk_current_gb).unwrap_or(128);
     let disk_current_label = match m.size_gb {
         Some(gb) => format!("Now {gb} GB at most (disks only grow; guest expands at next start)."),
         None => "Virtual disk size unavailable.".to_owned(),
@@ -545,68 +480,62 @@ fn storage_vm(main: &Main, m: &Machine) -> StorageVm {
         m.folder.display().to_string()
     };
 
-    let (drive_summary, drive_check_badge, drive_check_line, drive_check_tone, drive_can_setup, drive_can_remove, drive_can_recheck) =
-        if let Some(source) = &m.drive {
-            let parts: Vec<String> = source.partitions.iter().map(u32::to_string).collect();
-            let summary = format!(
-                "Partitions {} of drive {}, read and written in place.",
-                parts.join(", "),
-                source.drive
-            );
-            let off = can_edit && m.working.is_none();
-            let found = main.form.drive_checks.of(source);
-            let (badge, line, tone, supported, known) = match found {
-                Some(None) => (
-                    Some("Checking...".to_owned()),
-                    Some("Looking at what's installed on it...".to_owned()),
-                    0,
-                    false,
-                    false,
-                ),
-                Some(Some(Ok(check))) => {
-                    let t = match check.support {
-                        Support::Supported => 1,
-                        Support::Unknown => 2,
-                        Support::NotSupported => 3,
-                    };
-                    (
-                        Some(check.badge().to_owned()),
-                        Some(check.line()),
-                        t,
-                        check.support == Support::Supported,
-                        true,
-                    )
-                }
-                Some(Some(Err(why))) => (
-                    Some("Error".to_owned()),
-                    Some(format!("What's installed on it couldn't be checked: {why}")),
-                    3,
-                    false,
-                    false,
-                ),
-                None => (None, Some("Not checked yet.".to_owned()), 0, false, false),
-            };
-            (
-                Some(summary),
-                badge,
-                line,
-                tone,
-                off && supported,
-                off && known,
-                off,
-            )
-        } else {
-            (None, None, None, 0, false, false, false)
+    let (
+        drive_summary,
+        drive_check_badge,
+        drive_check_line,
+        drive_check_tone,
+        drive_can_setup,
+        drive_can_remove,
+        drive_can_recheck,
+    ) = if let Some(source) = &m.drive {
+        let parts: Vec<String> = source.partitions.iter().map(u32::to_string).collect();
+        let summary =
+            format!("Partitions {} of drive {}, read and written in place.", parts.join(", "), source.drive);
+        let off = can_edit && m.working.is_none();
+        let found = main.form.drive_checks.of(source);
+        let (badge, line, tone, supported, known) = match found {
+            Some(None) => (
+                Some("Checking...".to_owned()),
+                Some("Looking at what's installed on it...".to_owned()),
+                0,
+                false,
+                false,
+            ),
+            Some(Some(Ok(check))) => {
+                let t = match check.support {
+                    Support::Supported => 1,
+                    Support::Unknown => 2,
+                    Support::NotSupported => 3,
+                };
+                (
+                    Some(check.badge().to_owned()),
+                    Some(check.line()),
+                    t,
+                    check.support == Support::Supported,
+                    true,
+                )
+            }
+            Some(Some(Err(why))) => (
+                Some("Error".to_owned()),
+                Some(format!("What's installed on it couldn't be checked: {why}")),
+                3,
+                false,
+                false,
+            ),
+            None => (None, Some("Not checked yet.".to_owned()), 0, false, false),
         };
+        (Some(summary), badge, line, tone, off && supported, off && known, off)
+    } else {
+        (None, None, None, 0, false, false, false)
+    };
 
     StorageVm {
         can_edit,
         dirty: draft.is_some_and(|d| d.changed(m)),
         saving: draft.is_some_and(|d| d.saving),
         shares,
-        shares_problem: draft.and_then(|d| {
-            (!d.shares.is_empty()).then(|| d.shares_problem()).flatten()
-        }),
+        shares_problem: draft.and_then(|d| (!d.shares.is_empty()).then(|| d.shares_problem()).flatten()),
         snapshots,
         snapshot_name_input: if main.selected.as_deref() == Some(&m.name) {
             main.snapshot_label.clone()

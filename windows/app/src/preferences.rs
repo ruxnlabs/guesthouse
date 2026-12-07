@@ -154,15 +154,9 @@ mod tests {
         let read = Preferences::parse(
             r#"{"look_by_itself": false, "when_out": "install", "theme": "sepia", "later": 3}"#,
         );
-        assert_eq!(
-            read,
-            Preferences { look_by_itself: false, ..Preferences::default() }
-        );
+        assert_eq!(read, Preferences { look_by_itself: false, ..Preferences::default() });
         let read = Preferences::parse(r#"{"look_by_itself": "no", "theme": "latte"}"#);
-        assert_eq!(
-            read,
-            Preferences { theme: ThemeFlavor::Light, ..Preferences::default() }
-        );
+        assert_eq!(read, Preferences { theme: ThemeFlavor::Light, ..Preferences::default() });
     }
 
     #[test]

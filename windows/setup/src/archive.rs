@@ -542,7 +542,8 @@ mod tests {
         tree(&dir, &[("stub.exe", b"MZ not really an exe")]);
         // Without remoteman's two sets there's no screen.
         let plain = dir.join("plain.exe");
-        pack(&dir.join("stub.exe"), Some(&dir.join("runtime")), &dir.join("payload"), "9.9.9", &plain).unwrap();
+        pack(&dir.join("stub.exe"), Some(&dir.join("runtime")), &dir.join("payload"), "9.9.9", &plain)
+            .unwrap();
         assert!(!Archive::open(&plain).unwrap().has_screen());
         tree(
             &dir.join("payload"),
@@ -554,7 +555,8 @@ mod tests {
         );
         let out = dir.join("setup.exe");
         let report =
-            pack(&dir.join("stub.exe"), Some(&dir.join("runtime")), &dir.join("payload"), "9.9.9", &out).unwrap();
+            pack(&dir.join("stub.exe"), Some(&dir.join("runtime")), &dir.join("payload"), "9.9.9", &out)
+                .unwrap();
         // The shared DLL is in the runtime's stream only, though the app and the viewer have it too.
         assert_eq!(report.streams.len(), 2);
         assert_eq!(report.streams[0].0, 2);

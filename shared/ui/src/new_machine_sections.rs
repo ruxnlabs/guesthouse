@@ -29,22 +29,15 @@ pub fn render_drive_section(
         ));
 
     if nm.drives_loading {
-        return wrap.child(
-            div()
-                .text_size(px(12.5))
-                .text_color(p.subtext)
-                .child("Looking at this PC's drives..."),
-        );
+        return wrap
+            .child(div().text_size(px(12.5)).text_color(p.subtext).child("Looking at this PC's drives..."));
     }
     if let Some(err) = &nm.drives_error {
         return wrap.child(notice_banner(err, true, p));
     }
     if nm.drive_options.is_empty() {
         return wrap.child(
-            div()
-                .text_size(px(12.5))
-                .text_color(p.muted)
-                .child("No eligible physical drives detected."),
+            div().text_size(px(12.5)).text_color(p.muted).child("No eligible physical drives detected."),
         );
     }
 
@@ -68,12 +61,7 @@ pub fn render_drive_section(
             );
 
         if let Some(note) = &drv.checked_note {
-            box_el = box_el.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(p.subtext)
-                    .child(note.clone()),
-            );
+            box_el = box_el.child(div().text_size(px(11.5)).text_color(p.subtext).child(note.clone()));
         }
 
         if drv.is_windows_drive {
@@ -97,29 +85,27 @@ pub fn render_drive_section(
                     .rounded(px(6.0))
                     .border_1()
                     .text_size(px(11.5))
-                    .when(part.selected, |d| {
-                        d.bg(p.accent_bg).border_color(p.accent).text_color(p.text)
-                    })
+                    .when(part.selected, |d| d.bg(p.accent_bg).border_color(p.accent).text_color(p.text))
                     .when(!part.selected, |d| {
-                        d.bg(p.card_bg)
-                            .border_color(p.border)
-                            .text_color(if part.mounted { p.muted } else { p.subtext })
+                        d.bg(p.card_bg).border_color(p.border).text_color(if part.mounted {
+                            p.muted
+                        } else {
+                            p.subtext
+                        })
                     })
                     .child(part.label.clone());
                 if !part.mounted && !nm.creating {
-                    chip = chip
-                        .cursor(CursorStyle::PointingHand)
-                        .on_click(move |_, w, cx| {
-                            e_part(
-                                UiAction::ToggleNewDrivePartition {
-                                    drive: d_num,
-                                    partition: p_num,
-                                    selected: next_sel,
-                                },
-                                w,
-                                cx,
-                            )
-                        });
+                    chip = chip.cursor(CursorStyle::PointingHand).on_click(move |_, w, cx| {
+                        e_part(
+                            UiAction::ToggleNewDrivePartition {
+                                drive: d_num,
+                                partition: p_num,
+                                selected: next_sel,
+                            },
+                            w,
+                            cx,
+                        )
+                    });
                 }
                 part_row = part_row.child(chip);
             }
@@ -157,41 +143,36 @@ pub fn render_graphics_and_devices(
         ));
     }
 
-    let mut col = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .child(
-            div()
-                .w_full()
-                .py(px(8.0))
-                .border_t_1()
-                .border_color(p.border)
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text)
-                                .child("Graphics card"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(p.subtext)
-                                .child("GPU-PV device shared when starting"),
-                        ),
-                )
-                .child(card_row),
-        );
+    let mut col = div().w_full().flex().flex_col().gap(px(4.0)).child(
+        div()
+            .w_full()
+            .py(px(8.0))
+            .border_t_1()
+            .border_color(p.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child("Graphics card"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.subtext)
+                            .child("GPU-PV device shared when starting"),
+                    ),
+            )
+            .child(card_row),
+    );
 
     if nm.is_windows && !nm.drive_mode {
         col = col.child(setting_row(
@@ -238,17 +219,15 @@ pub fn render_graphics_and_devices(
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(
-                            div().flex_1().child(text_field_box(
-                                "nm-share-input",
-                                TextFieldId::NewMachineShareFolder,
-                                &nm.share_folder,
-                                "Host folder to share into the guest...",
-                                focus,
-                                p,
-                                on_focus_field,
-                            )),
-                        )
+                        .child(div().flex_1().child(text_field_box(
+                            "nm-share-input",
+                            TextFieldId::NewMachineShareFolder,
+                            &nm.share_folder,
+                            "Host folder to share into the guest...",
+                            focus,
+                            p,
+                            on_focus_field,
+                        )))
                         .child(clickable_btn(
                             "nm-browse-share",
                             "Browse...",
@@ -261,13 +240,9 @@ pub fn render_graphics_and_devices(
                 .child(setting_row(
                     "Read-only share",
                     "Prevent guest writes into the shared host folder",
-                    toggle_switch(
-                        "nm-share-ro",
-                        nm.share_read_only,
-                        !nm.creating,
-                        p,
-                        move |_, w, cx| e_ro(UiAction::ToggleNewShareReadOnly, w, cx),
-                    )
+                    toggle_switch("nm-share-ro", nm.share_read_only, !nm.creating, p, move |_, w, cx| {
+                        e_ro(UiAction::ToggleNewShareReadOnly, w, cx)
+                    })
                     .into_any_element(),
                     p,
                 )),
@@ -299,12 +274,8 @@ pub fn render_plan_and_progress(nm: &NewMachineVm, p: &Palette) -> Div {
                     .child("What happens"),
             );
         for line in &nm.plan_lines {
-            plan_box = plan_box.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(p.text)
-                    .child(format!("• {line}")),
-            );
+            plan_box =
+                plan_box.child(div().text_size(px(11.5)).text_color(p.text).child(format!("• {line}")));
         }
         col = col.child(plan_box);
     }

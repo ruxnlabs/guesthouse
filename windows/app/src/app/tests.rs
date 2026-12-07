@@ -524,10 +524,7 @@ fn hardware_network_storage_parity_actions_edit_and_undo_draft() {
         name: "win11".into(),
         system: System::Windows,
         state: State::Off,
-        shares: vec![Share {
-            folder: PathBuf::from(r"D:\shared"),
-            read_only: false,
-        }],
+        shares: vec![Share { folder: PathBuf::from(r"D:\shared"), read_only: false }],
         ..machine()
     }];
     let mut main = test_main(list);
@@ -568,12 +565,8 @@ fn hardware_network_storage_parity_actions_edit_and_undo_draft() {
 fn report_and_settings_parity_view_models() {
     use guesthouse_ui::{TextFieldId, UiAction};
 
-    let list = vec![Machine {
-        name: "win11".into(),
-        system: System::Windows,
-        state: State::Off,
-        ..machine()
-    }];
+    let list =
+        vec![Machine { name: "win11".into(), system: System::Windows, state: State::Off, ..machine() }];
     let mut main = test_main(list);
 
     main.handle_ui_action(UiAction::OpenReport);

@@ -1,8 +1,8 @@
 //! Page builders and visual primitives for the GPUI setup wizard (`ui.rs`).
 
 use gpui::{
-    AnyElement, Context, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, Context, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use guesthouse_ui::Palette;
 
@@ -59,10 +59,7 @@ pub fn welcome(
         ),
     ];
     if start.facts.has_app {
-        items.push((
-            "The Guesthouse app",
-            "Where you make and run machines, with a shortcut in Start.",
-        ));
+        items.push(("The Guesthouse app", "Where you make and run machines, with a shortcut in Start."));
     }
     if start.facts.has_screen {
         items.push((
@@ -114,10 +111,7 @@ pub fn confirm(
     let Some(installed) = &start.facts.installed else {
         parts.push(heading(
             "Guesthouse isn't installed",
-            &format!(
-                "Nothing of it was found on this PC ({} isn't there).",
-                start.ctx.real_dir.display()
-            ),
+            &format!("Nothing of it was found on this PC ({} isn't there).", start.ctx.real_dir.display()),
             p,
         ));
         buttons.push(button(
@@ -131,17 +125,11 @@ pub fn confirm(
         return;
     };
 
-    let version = if installed.version.is_empty() {
-        String::new()
-    } else {
-        format!(" {}", installed.version)
-    };
+    let version =
+        if installed.version.is_empty() { String::new() } else { format!(" {}", installed.version) };
     parts.push(heading(
         "Remove Guesthouse?",
-        &format!(
-            "Guesthouse{version}, in {}. This is taken away:",
-            start.ctx.real_dir.display()
-        ),
+        &format!("Guesthouse{version}, in {}. This is taken away:", start.ctx.real_dir.display()),
         p,
     ));
 
@@ -180,16 +168,8 @@ pub fn confirm(
                     .h(px(18.0))
                     .rounded(px(4.0))
                     .border_1()
-                    .border_color(if view.delete_machines {
-                        p.accent
-                    } else {
-                        p.border_strong
-                    })
-                    .bg(if view.delete_machines {
-                        p.accent
-                    } else {
-                        p.surface0
-                    })
+                    .border_color(if view.delete_machines { p.accent } else { p.border_strong })
+                    .bg(if view.delete_machines { p.accent } else { p.surface0 })
                     .flex()
                     .items_center()
                     .justify_center()
@@ -198,12 +178,7 @@ pub fn confirm(
                     .text_color(p.on_accent)
                     .child(if view.delete_machines { "✓" } else { "" }),
             )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(p.text)
-                    .child("Also delete my machines"),
-            )
+            .child(div().text_size(px(13.0)).text_color(p.text).child("Also delete my machines"))
             .into_any_element(),
     );
 
@@ -325,9 +300,7 @@ pub fn done(
                 true,
                 true,
                 p,
-                cx.listener(|v, _, window, cx| {
-                    v.close_with_exit(Some(EXIT_OPEN_APP), window, cx)
-                }),
+                cx.listener(|v, _, window, cx| v.close_with_exit(Some(EXIT_OPEN_APP), window, cx)),
             ));
         } else {
             buttons.push(button(
@@ -364,65 +337,35 @@ pub fn failed(
     let outcome = view.outcome.as_ref();
 
     parts.push(heading(
-        if uninstall {
-            "Guesthouse couldn't be removed"
-        } else {
-            "Guesthouse couldn't be installed"
-        },
+        if uninstall { "Guesthouse couldn't be removed" } else { "Guesthouse couldn't be installed" },
         "It stopped at the step that failed; nothing after it was done.",
         p,
     ));
 
     let (title, reason) = match outcome.and_then(|o| o.failed.as_ref()) {
         Some((id, reason)) => (
-            start
-                .plan
-                .iter()
-                .find(|s| s.id == *id)
-                .map(|s| s.title.clone())
-                .unwrap_or_default(),
+            start.plan.iter().find(|s| s.id == *id).map(|s| s.title.clone()).unwrap_or_default(),
             reason.clone(),
         ),
-        None => (
-            "The steps".to_string(),
-            "they ended without saying how".to_string(),
-        ),
+        None => ("The steps".to_string(), "they ended without saying how".to_string()),
     };
 
-    parts.push(notice_banner(
-        NoticeKind::Error,
-        Some(&format!("{title}: failed")),
-        &reason,
-        p,
-    ));
+    parts.push(notice_banner(NoticeKind::Error, Some(&format!("{title}: failed")), &reason, p));
 
     let log_file = outcome.map(|o| o.log.clone()).unwrap_or_else(log::path);
-    let done = |id: StepId| {
-        view.rows
-            .iter()
-            .zip(&start.plan)
-            .any(|(r, s)| s.id == id && r.state == State::Done)
-    };
+    let done =
+        |id: StepId| view.rows.iter().zip(&start.plan).any(|(r, s)| s.id == id && r.state == State::Done);
     let next = if uninstall {
         "Settings > Apps > Guesthouse tries again.".to_string()
     } else if done(StepId::Register) || start.facts.installed.is_some() {
         "What was installed so far can be removed in Settings > Apps > Guesthouse.".to_string()
-    } else if outcome
-        .and_then(|o| o.failed.as_ref())
-        .is_some_and(|(id, _)| *id == StepId::Register)
-    {
-        format!(
-            "{} may be left on this PC; installing again replaces it.",
-            start.ctx.real_dir.display()
-        )
+    } else if outcome.and_then(|o| o.failed.as_ref()).is_some_and(|(id, _)| *id == StepId::Register) {
+        format!("{} may be left on this PC; installing again replaces it.", start.ctx.real_dir.display())
     } else {
         "Nothing was installed.".to_string()
     };
 
-    parts.push(caption(
-        &format!("What happened is in {}. {next}", log_file.display()),
-        p,
-    ));
+    parts.push(caption(&format!("What happened is in {}. {next}", log_file.display()), p));
     parts.push(steps_card(start, &view.rows, p));
 
     buttons.push(button(
@@ -482,21 +425,12 @@ fn heading(title: &str, line: &str, p: &Palette) -> AnyElement {
                 .text_color(p.text)
                 .child(title.to_string()),
         )
-        .child(
-            div()
-                .text_size(px(13.0))
-                .text_color(p.subtext)
-                .child(line.to_string()),
-        )
+        .child(div().text_size(px(13.0)).text_color(p.subtext).child(line.to_string()))
         .into_any_element()
 }
 
 fn caption(text: &str, p: &Palette) -> AnyElement {
-    div()
-        .text_size(px(12.0))
-        .text_color(p.muted)
-        .child(text.to_string())
-        .into_any_element()
+    div().text_size(px(12.0)).text_color(p.muted).child(text.to_string()).into_any_element()
 }
 
 pub fn notice_banner(kind: NoticeKind, title: Option<&str>, message: &str, p: &Palette) -> AnyElement {
@@ -525,14 +459,7 @@ pub fn notice_banner(kind: NoticeKind, title: Option<&str>, message: &str, p: &P
                 .child(title.to_string()),
         );
     }
-    box_div
-        .child(
-            div()
-                .text_size(px(12.0))
-                .text_color(p.text)
-                .child(message.to_string()),
-        )
-        .into_any_element()
+    box_div.child(div().text_size(px(12.0)).text_color(p.text).child(message.to_string())).into_any_element()
 }
 
 fn card(rows: Vec<Div>, p: &Palette) -> AnyElement {
@@ -547,11 +474,7 @@ fn card(rows: Vec<Div>, p: &Palette) -> AnyElement {
         .overflow_hidden();
 
     for (i, r) in rows.into_iter().enumerate() {
-        let wrapped = if i > 0 {
-            r.border_t_1().border_color(p.border)
-        } else {
-            r
-        };
+        let wrapped = if i > 0 { r.border_t_1().border_color(p.border) } else { r };
         list = list.child(wrapped);
     }
     list.into_any_element()
@@ -564,26 +487,15 @@ fn row(
     right: Option<AnyElement>,
     p: &Palette,
 ) -> Div {
-    let mut text_col = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .child(
-            div()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text)
-                .child(title.to_string()),
-        );
+    let mut text_col = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(
+        div()
+            .text_size(px(13.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(p.text)
+            .child(title.to_string()),
+    );
     if let Some(words) = words.filter(|w| !w.is_empty()) {
-        text_col = text_col.child(
-            div()
-                .text_size(px(12.0))
-                .text_color(p.subtext)
-                .child(words.to_string()),
-        );
+        text_col = text_col.child(div().text_size(px(12.0)).text_color(p.subtext).child(words.to_string()));
     }
 
     let mut r = div()
@@ -655,10 +567,7 @@ fn button(
         .text_color(fg)
         .child(text.to_string());
     if enabled {
-        btn = btn
-            .cursor(CursorStyle::PointingHand)
-            .hover(|s| s.opacity(0.88))
-            .on_click(on_press);
+        btn = btn.cursor(CursorStyle::PointingHand).hover(|s| s.opacity(0.88)).on_click(on_press);
     }
     btn.into_any_element()
 }

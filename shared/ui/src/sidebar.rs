@@ -30,19 +30,10 @@ pub fn render_sidebar(
         .items_center()
         .justify_between()
         .child(
-            div()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.muted)
-                .child("MACHINES"),
+            div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(p.muted).child("MACHINES"),
         )
         .when(running > 0, |d| {
-            d.child(pill_badge(
-                &format!("{running} running"),
-                p.green,
-                p.green_bg,
-                false,
-            ))
+            d.child(pill_badge(&format!("{running} running"), p.green, p.green_bg, false))
         });
 
     let selected_name = model.current_machine().map(|m| m.name.as_str());
@@ -74,17 +65,13 @@ pub fn render_sidebar(
         let row_bg = if selected { p.accent_bg } else { gpui::rgba(0x00000000) };
         let row_border = if selected { p.accent } else { gpui::rgba(0x00000000) };
 
-        let mut title_row = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .child(m.name.clone()),
-            );
+        let mut title_row = div().flex().items_center().gap(px(6.0)).child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .child(m.name.clone()),
+        );
 
         if m.is_drive {
             title_row = title_row.child(
@@ -134,25 +121,14 @@ pub fn render_sidebar(
                     .child(m.short_tag.clone()),
             )
             .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(title_row)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.subtext)
-                                    .child(m.status.label()),
-                            ),
-                    ),
+                div().flex_1().flex().flex_col().gap(px(2.0)).child(title_row).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
+                        .child(div().text_size(px(11.5)).text_color(p.subtext).child(m.status.label())),
+                ),
             );
 
         list = list.child(item);
@@ -160,12 +136,7 @@ pub fn render_sidebar(
 
     if model.machines.is_empty() {
         list = list.child(
-            div()
-                .px(px(10.0))
-                .py(px(14.0))
-                .text_size(px(12.0))
-                .text_color(p.muted)
-                .child("No machines yet."),
+            div().px(px(10.0)).py(px(14.0)).text_size(px(12.0)).text_color(p.muted).child("No machines yet."),
         );
     }
 
@@ -247,12 +218,7 @@ pub fn render_sidebar(
                         .items_center()
                         .gap(px(5.0))
                         .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(svc_color))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(p.subtext)
-                                .child(svc_text),
-                        ),
+                        .child(div().text_size(px(11.0)).text_color(p.subtext).child(svc_text)),
                 ),
         );
 

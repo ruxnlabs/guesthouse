@@ -1,8 +1,8 @@
 //! Network tab: master network toggle, Shared/Bridged mode, Hyper-V/restart prompt, and port forwards.
 
 use crate::components::{
-    BtnKind, DivWhenExt, card, card_header, clickable_btn, notice_banner, setting_row,
-    text_field_box, toggle_switch,
+    BtnKind, DivWhenExt, card, card_header, clickable_btn, notice_banner, setting_row, text_field_box,
+    toggle_switch,
 };
 use crate::model::{AppModel, MachineVm, UiAction};
 use crate::text_input::{FieldFocus, TextFieldId};
@@ -58,13 +58,9 @@ pub fn render_network(
         .child(setting_row(
             "Network adapter",
             "Connect this virtual machine to virtual networking.",
-            toggle_switch(
-                "net-master-toggle",
-                net.enabled,
-                net.can_edit,
-                p,
-                move |_, w, cx| e_toggle_net(UiAction::ToggleNetworkEnabled, w, cx),
-            )
+            toggle_switch("net-master-toggle", net.enabled, net.can_edit, p, move |_, w, cx| {
+                e_toggle_net(UiAction::ToggleNetworkEnabled, w, cx)
+            })
             .into_any_element(),
             p,
         ))
@@ -75,36 +71,33 @@ pub fn render_network(
             .hyper_v_note
             .as_deref()
             .unwrap_or("Hyper-V was enabled. Restart Windows to finish setting up bridged networking.");
-        mode_card = mode_card
-            .child(notice_banner(note, false, p))
-            .child(clickable_btn("net-restart-win", "Restart Windows", BtnKind::Primary, true, p, move |_, w, cx| {
-                e_restart(UiAction::RestartWindows, w, cx)
-            }));
+        mode_card = mode_card.child(notice_banner(note, false, p)).child(clickable_btn(
+            "net-restart-win",
+            "Restart Windows",
+            BtnKind::Primary,
+            true,
+            p,
+            move |_, w, cx| e_restart(UiAction::RestartWindows, w, cx),
+        ));
     } else if net.hyper_v_needed {
         let note = net
             .hyper_v_note
             .as_deref()
             .unwrap_or("Direct / bridged networking requires enabling the Hyper-V virtual switch.");
-        mode_card = mode_card
-            .child(notice_banner(note, false, p))
-            .child(clickable_btn(
-                "net-enable-hv",
-                if net.hyper_v_busy { "Enabling Hyper-V..." } else { "Turn on Hyper-V" },
-                BtnKind::Primary,
-                !net.hyper_v_busy,
-                p,
-                move |_, w, cx| e_hv(UiAction::EnableHyperV, w, cx),
-            ));
+        mode_card = mode_card.child(notice_banner(note, false, p)).child(clickable_btn(
+            "net-enable-hv",
+            if net.hyper_v_busy { "Enabling Hyper-V..." } else { "Turn on Hyper-V" },
+            BtnKind::Primary,
+            !net.hyper_v_busy,
+            p,
+            move |_, w, cx| e_hv(UiAction::EnableHyperV, w, cx),
+        ));
     }
 
     let mut fwd_list = div().w_full().flex().flex_col().gap(px(6.0));
     if net.forwards.is_empty() {
-        fwd_list = fwd_list.child(
-            div()
-                .text_size(px(12.0))
-                .text_color(p.muted)
-                .child("No port forwards configured."),
-        );
+        fwd_list = fwd_list
+            .child(div().text_size(px(12.0)).text_color(p.muted).child("No port forwards configured."));
     } else {
         for fwd in &net.forwards {
             let fwd_id = fwd.id.clone();
@@ -119,17 +112,12 @@ pub fn render_network(
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(p.text)
-                            .child(format!(
-                                "{}  Host :{}  →  Guest :{}",
-                                fwd.protocol.to_uppercase(),
-                                fwd.host_port,
-                                fwd.guest_port
-                            )),
-                    )
+                    .child(div().text_size(px(12.5)).text_color(p.text).child(format!(
+                        "{}  Host :{}  →  Guest :{}",
+                        fwd.protocol.to_uppercase(),
+                        fwd.host_port,
+                        fwd.guest_port
+                    )))
                     .child(clickable_btn(
                         SharedString::from(format!("net-rm-{}", fwd.id)),
                         "Remove",
@@ -142,10 +130,8 @@ pub fn render_network(
         }
     }
 
-    let mut fwd_card = card(p)
-        .child(card_header("Port Forwards", Some("Host → Guest"), p))
-        .child(fwd_list)
-        .child(
+    let mut fwd_card =
+        card(p).child(card_header("Port Forwards", Some("Host → Guest"), p)).child(fwd_list).child(
             div()
                 .w_full()
                 .flex()
@@ -159,28 +145,24 @@ pub fn render_network(
                     p,
                     move |_, w, cx| e_proto(UiAction::CycleForwardProtocol, w, cx),
                 ))
-                .child(
-                    div().w(px(110.0)).child(text_field_box(
-                        "net-host-port",
-                        TextFieldId::PortForwardHost,
-                        &net.new_host_port,
-                        "Host port",
-                        focus,
-                        p,
-                        on_focus_field.clone(),
-                    )),
-                )
-                .child(
-                    div().w(px(110.0)).child(text_field_box(
-                        "net-guest-port",
-                        TextFieldId::PortForwardGuest,
-                        &net.new_guest_port,
-                        "Guest port",
-                        focus,
-                        p,
-                        on_focus_field,
-                    )),
-                )
+                .child(div().w(px(110.0)).child(text_field_box(
+                    "net-host-port",
+                    TextFieldId::PortForwardHost,
+                    &net.new_host_port,
+                    "Host port",
+                    focus,
+                    p,
+                    on_focus_field.clone(),
+                )))
+                .child(div().w(px(110.0)).child(text_field_box(
+                    "net-guest-port",
+                    TextFieldId::PortForwardGuest,
+                    &net.new_guest_port,
+                    "Guest port",
+                    focus,
+                    p,
+                    on_focus_field,
+                )))
                 .child(clickable_btn(
                     "net-add-fwd",
                     "Add Rule",
@@ -219,12 +201,5 @@ pub fn render_network(
             )),
     );
 
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(mode_card)
-        .child(fwd_card)
+    div().w_full().min_w_0().flex().flex_col().gap(px(12.0)).child(mode_card).child(fwd_card)
 }

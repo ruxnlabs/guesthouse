@@ -6,8 +6,8 @@ use crate::components::{
 use crate::model::{AppModel, MachineStatus, MachineVm, UiAction};
 use crate::theme::{Palette, with_alpha};
 use gpui::{
-    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img, px, rgba,
+    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, div, img, px, rgba,
 };
 
 fn stat_tile(label: &str, value: &str, detail: &str, p: &Palette) -> Div {
@@ -23,12 +23,7 @@ fn stat_tile(label: &str, value: &str, detail: &str, p: &Palette) -> Div {
         .flex()
         .flex_col()
         .gap(px(4.0))
-        .child(
-            div()
-                .text_size(px(11.0))
-                .text_color(p.muted)
-                .child(label.to_string()),
-        )
+        .child(div().text_size(px(11.0)).text_color(p.muted).child(label.to_string()))
         .child(
             div()
                 .text_size(px(14.0))
@@ -36,12 +31,7 @@ fn stat_tile(label: &str, value: &str, detail: &str, p: &Palette) -> Div {
                 .text_color(p.text)
                 .child(value.to_string()),
         )
-        .child(
-            div()
-                .text_size(px(11.5))
-                .text_color(p.subtext)
-                .child(detail.to_string()),
-        )
+        .child(div().text_size(px(11.5)).text_color(p.subtext).child(detail.to_string()))
 }
 
 /// Renders the Overview tab for the selected machine.
@@ -104,22 +94,20 @@ pub fn render_overview(
         m.console.about.clone()
     };
 
-    let mut connect_card = card(p)
-        .child(card_header("Connect & Access", None, p))
-        .child(setting_row("Console", &console_sub, console_ctrl, p));
+    let mut connect_card = card(p).child(card_header("Connect & Access", None, p)).child(setting_row(
+        "Console",
+        &console_sub,
+        console_ctrl,
+        p,
+    ));
 
     if m.is_windows {
         connect_card = connect_card.child(setting_row(
             "Remote Desktop",
             &m.rdp_note,
-            clickable_btn(
-                "ov-rdp",
-                "Remote Desktop",
-                BtnKind::Secondary,
-                m.can_rdp,
-                p,
-                move |_, w, cx| e_rdp(UiAction::OpenRemoteDesktop, w, cx),
-            )
+            clickable_btn("ov-rdp", "Remote Desktop", BtnKind::Secondary, m.can_rdp, p, move |_, w, cx| {
+                e_rdp(UiAction::OpenRemoteDesktop, w, cx)
+            })
             .into_any_element(),
             p,
         ));
@@ -197,12 +185,8 @@ pub fn render_overview(
         .gap(px(4.0));
 
     if m.activity_lines.is_empty() {
-        log_body = log_body.child(
-            div()
-                .text_size(px(12.0))
-                .text_color(p.muted)
-                .child("No recent machine activity yet."),
-        );
+        log_body = log_body
+            .child(div().text_size(px(12.0)).text_color(p.muted).child("No recent machine activity yet."));
     } else {
         for line in &m.activity_lines {
             log_body = log_body.child(
@@ -238,12 +222,8 @@ pub fn render_overview(
             move |_, w, cx| e_watch(UiAction::WatchAgainLog, w, cx),
         ));
     } else {
-        act_right = act_right.child(
-            div()
-                .text_size(px(11.0))
-                .text_color(p.muted)
-                .child("Live session state"),
-        );
+        act_right =
+            act_right.child(div().text_size(px(11.0)).text_color(p.muted).child("Live session state"));
     }
 
     let activity = card(p)
@@ -288,12 +268,12 @@ fn render_hero_preview(
     let e_cancel = emit_clone();
 
     if m.status.is_active() {
-        let mut status_row = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(8.0))
-            .child(pill_badge(&m.status.label(), p.green, p.green_bg, true));
+        let mut status_row = div().flex().items_center().flex_wrap().gap(px(8.0)).child(pill_badge(
+            &m.status.label(),
+            p.green,
+            p.green_bg,
+            true,
+        ));
         if let Some(age) = &m.preview_age {
             status_row = status_row.child(
                 div()
@@ -318,11 +298,7 @@ fn render_hero_preview(
             .border_1()
             .border_color(p.border_strong)
             .overflow_hidden()
-            .bg(if m.is_windows {
-                rgba(0x0b1020ff)
-            } else {
-                rgba(0x0d1720ff)
-            })
+            .bg(if m.is_windows { rgba(0x0b1020ff) } else { rgba(0x0d1720ff) })
             .when(m.can_screen, |d| {
                 d.cursor(CursorStyle::PointingHand)
                     .hover(|s| s.border_color(p.accent).opacity(0.95))
@@ -372,16 +348,11 @@ fn render_hero_preview(
                                     .child(m.compute_summary.clone()),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgba(0x9095a5ff))
-                            .child(if m.can_screen {
-                                "Waiting for screen preview…"
-                            } else {
-                                "Screen connects once guest setup finishes"
-                            }),
-                    ),
+                    .child(div().text_size(px(11.0)).text_color(rgba(0x9095a5ff)).child(if m.can_screen {
+                        "Waiting for screen preview…"
+                    } else {
+                        "Screen connects once guest setup finishes"
+                    })),
             );
         }
 
@@ -447,15 +418,8 @@ fn render_hero_preview(
             )
             .child(action_row);
 
-        return card(p).child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(20.0))
-                .child(screen_frame)
-                .child(info_col),
-        );
+        return card(p)
+            .child(div().w_full().flex().items_center().gap(px(20.0)).child(screen_frame).child(info_col));
     }
 
     if let MachineStatus::Installing { percent, label } = &m.status {
@@ -470,9 +434,14 @@ fn render_hero_preview(
                     .justify_between()
                     .child(pill_badge(&m.status.label(), p.amber, p.amber_bg, true))
                     .when(m.can_cancel_install, |d| {
-                        d.child(clickable_btn("ov-cancel-install", "Cancel Install", BtnKind::Danger, true, p, move |_, w, cx| {
-                            e_cancel(UiAction::CancelInstall(name_cancel.clone()), w, cx)
-                        }))
+                        d.child(clickable_btn(
+                            "ov-cancel-install",
+                            "Cancel Install",
+                            BtnKind::Danger,
+                            true,
+                            p,
+                            move |_, w, cx| e_cancel(UiAction::CancelInstall(name_cancel.clone()), w, cx),
+                        ))
                     }),
             )
             .child(
@@ -483,7 +452,13 @@ fn render_hero_preview(
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(step))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(step),
+                    )
                     .child(
                         div()
                             .w_full()
@@ -495,19 +470,25 @@ fn render_hero_preview(
                     ),
             )
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_end()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(div().text_size(px(22.0)).font_weight(FontWeight::BOLD).text_color(p.text).child(m.name.clone()))
-                            .child(div().text_size(px(12.5)).text_color(p.subtext).child(format!("{} · {}", m.system_label, m.graphics_summary))),
-                    ),
+                div().w_full().flex().items_end().justify_between().child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(22.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text)
+                                .child(m.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(p.subtext)
+                                .child(format!("{} · {}", m.system_label, m.graphics_summary)),
+                        ),
+                ),
             );
     }
 
@@ -556,8 +537,19 @@ fn render_hero_preview(
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
-                        .child(div().text_size(px(22.0)).font_weight(FontWeight::BOLD).text_color(p.text).child(m.name.clone()))
-                        .child(div().text_size(px(12.5)).text_color(p.subtext).child(format!("{} · {}", m.system_label, m.graphics_summary))),
+                        .child(
+                            div()
+                                .text_size(px(22.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text)
+                                .child(m.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(p.subtext)
+                                .child(format!("{} · {}", m.system_label, m.graphics_summary)),
+                        ),
                 )
                 .child(hero_btn),
         )

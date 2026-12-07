@@ -23,12 +23,7 @@ pub(super) fn palette_vm(main: &Main) -> PaletteVm {
             enabled: true,
         })
         .collect();
-    PaletteVm {
-        open: true,
-        query: pal.query.clone(),
-        selected: pal.at,
-        entries,
-    }
+    PaletteVm { open: true, query: pal.query.clone(), selected: pal.at, entries }
 }
 
 pub(super) fn settings_vm(main: &Main) -> SettingsVm {
@@ -57,9 +52,8 @@ pub(super) fn settings_vm(main: &Main) -> SettingsVm {
         Phase::Failed { failure, .. } => (failure.words(), Some("download".into()), false),
     };
 
-    let exe = guesthouse_mcp_core::config::find_bundled_mcp(None).unwrap_or_else(|| {
-        std::path::PathBuf::from(guesthouse_mcp_core::config::bundled_mcp_binary_name())
-    });
+    let exe = guesthouse_mcp_core::config::find_bundled_mcp(None)
+        .unwrap_or_else(|| std::path::PathBuf::from(guesthouse_mcp_core::config::bundled_mcp_binary_name()));
     let mcp_config_json = guesthouse_mcp_core::config::mcp_config_json(&exe);
 
     let look_env_disabled = super::looking_turned_off();
@@ -69,11 +63,7 @@ pub(super) fn settings_vm(main: &Main) -> SettingsVm {
         autostart: main.opens_at_sign_in,
         look_by_itself: main.preferences.look_by_itself && !look_env_disabled,
         look_env_disabled,
-        when_out: if main.preferences.when_out == WhenOut::Tell {
-            "tell".into()
-        } else {
-            "download".into()
-        },
+        when_out: if main.preferences.when_out == WhenOut::Tell { "tell".into() } else { "download".into() },
         when_out_options: vec![
             ("download".into(), "Download automatically".into()),
             ("tell".into(), "Tell me only".into()),
@@ -81,10 +71,7 @@ pub(super) fn settings_vm(main: &Main) -> SettingsVm {
         update_status,
         update_action,
         update_busy,
-        can_cancel_update: matches!(
-            main.updates.phase,
-            Phase::Downloading { .. } | Phase::Verifying { .. }
-        ),
+        can_cancel_update: matches!(main.updates.phase, Phase::Downloading { .. } | Phase::Verifying { .. }),
         can_later_update: matches!(main.updates.phase, Phase::Newer { .. } | Phase::Ready { .. }),
         release_notes_version: main
             .updates
@@ -99,9 +86,7 @@ pub(super) fn settings_vm(main: &Main) -> SettingsVm {
 pub(super) fn report_vm(main: &Main) -> ReportVm {
     let r = &main.report;
     let mut machines = vec!["None (general)".to_owned()];
-    let reportable: Vec<String> = super::reportable(main.machines())
-        .map(|m| m.name.clone())
-        .collect();
+    let reportable: Vec<String> = super::reportable(main.machines()).map(|m| m.name.clone()).collect();
     let machine_index = r
         .machine
         .as_ref()
@@ -117,15 +102,9 @@ pub(super) fn report_vm(main: &Main) -> ReportVm {
         ReportStage::Writing { problem } => {
             ("Write details".into(), false, None, false, None, problem.clone(), String::new())
         }
-        ReportStage::Preparing => (
-            "Preparing diagnostics...".into(),
-            false,
-            None,
-            true,
-            None,
-            None,
-            String::new(),
-        ),
+        ReportStage::Preparing => {
+            ("Preparing diagnostics...".into(), false, None, true, None, None, String::new())
+        }
         ReportStage::Ready(ready) => {
             let done = ready
                 .id
@@ -197,10 +176,7 @@ pub(super) fn dialog_vm(main: &Main) -> Option<DialogVm> {
             cancel_label: "Cancel".into(),
             destructive: true,
             confirm_enabled: true,
-            kind: DialogKind::RollbackSnapshot {
-                machine: ask.machine.clone(),
-                snapshot: ask.label.clone(),
-            },
+            kind: DialogKind::RollbackSnapshot { machine: ask.machine.clone(), snapshot: ask.label.clone() },
         });
     }
     if main.hyper_v_ask {
@@ -228,7 +204,8 @@ pub(super) fn dialog_vm(main: &Main) -> Option<DialogVm> {
     if main.install_ask {
         return Some(DialogVm {
             title: "Install update and stop running machines?".into(),
-            body: "Installing the update stops the Guesthouse service and shuts down running machines.".into(),
+            body: "Installing the update stops the Guesthouse service and shuts down running machines."
+                .into(),
             confirm_label: "Install Update".into(),
             cancel_label: "Cancel".into(),
             destructive: false,
@@ -273,16 +250,14 @@ pub(super) fn dialog_vm(main: &Main) -> Option<DialogVm> {
             cancel_label: "Cancel".into(),
             destructive: false,
             confirm_enabled: ready,
-            kind: DialogKind::DriveSetup {
-                name: ask.name.clone(),
-                take_out: ask.remove,
-            },
+            kind: DialogKind::DriveSetup { name: ask.name.clone(), take_out: ask.remove },
         });
     }
     if main.bridge_ask {
         return Some(DialogVm {
             title: "Switch to bridged networking?".into(),
-            body: "Binding the bridge switch to your network adapter can briefly interrupt host networking.".into(),
+            body: "Binding the bridge switch to your network adapter can briefly interrupt host networking."
+                .into(),
             confirm_label: "Save & Bridge".into(),
             cancel_label: "Cancel".into(),
             destructive: false,

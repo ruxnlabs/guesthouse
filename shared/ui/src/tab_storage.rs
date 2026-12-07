@@ -113,10 +113,7 @@ pub fn render_storage(
 
     if st.shares.is_empty() {
         shares_card = shares_card.child(
-            div()
-                .text_size(px(12.0))
-                .text_color(p.muted)
-                .child("No host folders shared with this machine."),
+            div().text_size(px(12.0)).text_color(p.muted).child("No host folders shared with this machine."),
         );
     } else {
         for sh in &st.shares {
@@ -201,17 +198,15 @@ pub fn render_storage(
             .flex()
             .items_center()
             .gap(px(8.0))
-            .child(
-                div().flex_1().child(text_field_box(
-                    "st-snap-name",
-                    TextFieldId::SnapshotName,
-                    &st.snapshot_name_input,
-                    "Snapshot label (e.g. Clean state)",
-                    focus,
-                    p,
-                    on_focus_field,
-                )),
-            )
+            .child(div().flex_1().child(text_field_box(
+                "st-snap-name",
+                TextFieldId::SnapshotName,
+                &st.snapshot_name_input,
+                "Snapshot label (e.g. Clean state)",
+                focus,
+                p,
+                on_focus_field,
+            )))
             .child(clickable_btn(
                 "st-take-snap",
                 if st.snapshot_busy { "Saving..." } else { "Save Snapshot" },
@@ -278,10 +273,7 @@ fn render_drive_storage(
     let summary_card = card(p)
         .child(card_header("Physical Drive Partitions", None, p))
         .child(
-            div()
-                .text_size(px(13.0))
-                .text_color(p.text)
-                .child(st.drive_summary.clone().unwrap_or_default()),
+            div().text_size(px(13.0)).text_color(p.text).child(st.drive_summary.clone().unwrap_or_default()),
         )
         .child(
             div()
@@ -336,12 +328,5 @@ fn render_drive_storage(
             )),
     );
 
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(summary_card)
-        .child(setup_card)
+    div().w_full().min_w_0().flex().flex_col().gap(px(12.0)).child(summary_card).child(setup_card)
 }

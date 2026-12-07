@@ -9,16 +9,12 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 /// Sanitizes a machine name to match viewer log and state filenames.
 pub fn safe_machine_name(name: &str) -> String {
-    name.chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' })
-        .collect()
+    name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect()
 }
 
 /// Returns `%LOCALAPPDATA%\Guesthouse\previews\<safe-name>.jpg` under `base_folder`.
 pub fn preview_path(base_folder: &Path, name: &str) -> PathBuf {
-    base_folder
-        .join("previews")
-        .join(format!("{}.jpg", safe_machine_name(name)))
+    base_folder.join("previews").join(format!("{}.jpg", safe_machine_name(name)))
 }
 
 /// Atomically writes `jpeg_bytes` over any previous preview for `name`.

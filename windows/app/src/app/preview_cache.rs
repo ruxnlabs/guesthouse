@@ -21,17 +21,11 @@ pub struct PreviewCache {
 }
 
 fn safe_name(name: &str) -> String {
-    name.chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' })
-        .collect()
+    name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect()
 }
 
 fn preview_path(name: &str) -> Option<PathBuf> {
-    Some(
-        crate::preferences::folder()?
-            .join("previews")
-            .join(format!("{}.jpg", safe_name(name))),
-    )
+    Some(crate::preferences::folder()?.join("previews").join(format!("{}.jpg", safe_name(name))))
 }
 
 fn format_age(modified: Option<SystemTime>) -> Option<String> {
@@ -74,25 +68,14 @@ impl PreviewCache {
         if len == 0 {
             return;
         }
-        if self
-            .cached
-            .get(name)
-            .is_some_and(|e| e.modified == modified && e.len == len)
-        {
+        if self.cached.get(name).is_some_and(|e| e.modified == modified && e.len == len) {
             return;
         }
         if let Ok(bytes) = std::fs::read(&path)
             && !bytes.is_empty()
         {
             let image = guesthouse_ui::jpeg_image(bytes);
-            self.cached.insert(
-                name.to_owned(),
-                CachedEntry {
-                    modified,
-                    len,
-                    image,
-                },
-            );
+            self.cached.insert(name.to_owned(), CachedEntry { modified, len, image });
         }
     }
 
@@ -106,11 +89,7 @@ impl PreviewCache {
 
     /// Returns true if we should ask the service for a background preview snapshot now.
     pub fn needs_capture(&self, name: &str, refresh_every: Duration) -> bool {
-        if self
-            .last_ask
-            .get(name)
-            .is_some_and(|t| t.elapsed() < refresh_every)
-        {
+        if self.last_ask.get(name).is_some_and(|t| t.elapsed() < refresh_every) {
             return false;
         }
         match self.cached.get(name).and_then(|e| e.modified) {

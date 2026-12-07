@@ -150,9 +150,14 @@ pub fn render_report_modal(
             .child(clickable_btn("rep-reset", "Start Over", BtnKind::Ghost, !rep.busy, p, move |_, w, cx| {
                 e_reset(UiAction::ResetReport, w, cx)
             }))
-            .child(clickable_btn("rep-save", "Save to File...", BtnKind::Secondary, !rep.busy, p, move |_, w, cx| {
-                e_save(UiAction::SaveReportFile, w, cx)
-            }))
+            .child(clickable_btn(
+                "rep-save",
+                "Save to File...",
+                BtnKind::Secondary,
+                !rep.busy,
+                p,
+                move |_, w, cx| e_save(UiAction::SaveReportFile, w, cx),
+            ))
             .child(clickable_btn(
                 "rep-send",
                 if rep.busy { "Sending..." } else { "Send Report" },
@@ -165,12 +170,22 @@ pub fn render_report_modal(
             let id_cp = id.clone();
             let e_cp = emit_clone();
             footer = footer
-                .child(clickable_btn("rep-copy-id", "Copy ID", BtnKind::Secondary, true, p, move |_, w, cx| {
-                    e_cp(UiAction::CopyText(id_cp.clone()), w, cx)
-                }))
-                .child(clickable_btn("rep-issue", "Open GitHub Issue", BtnKind::Primary, true, p, move |_, w, cx| {
-                    e_issue(UiAction::OpenReportIssue, w, cx)
-                }));
+                .child(clickable_btn(
+                    "rep-copy-id",
+                    "Copy ID",
+                    BtnKind::Secondary,
+                    true,
+                    p,
+                    move |_, w, cx| e_cp(UiAction::CopyText(id_cp.clone()), w, cx),
+                ))
+                .child(clickable_btn(
+                    "rep-issue",
+                    "Open GitHub Issue",
+                    BtnKind::Primary,
+                    true,
+                    p,
+                    move |_, w, cx| e_issue(UiAction::OpenReportIssue, w, cx),
+                ));
         }
     } else {
         footer = footer.child(clickable_btn(

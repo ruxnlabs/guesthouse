@@ -134,10 +134,7 @@ pub fn render_titlebar(
                 .text_size(px(12.0))
                 .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                 .when(active, |d| d.bg(p.card_bg).text_color(p.text))
-                .when(!active, |d| {
-                    d.text_color(p.subtext)
-                        .hover(|s| s.bg(p.hover_bg).text_color(p.text))
-                })
+                .when(!active, |d| d.text_color(p.subtext).hover(|s| s.bg(p.hover_bg).text_color(p.text)))
                 .on_click(move |_, w, cx| e_tab(UiAction::SelectTab(tab), w, cx))
                 .child(tab.label()),
         );
@@ -157,12 +154,7 @@ pub fn render_titlebar(
         .gap(px(8.0))
         .hover(|s| s.opacity(0.9))
         .on_click(move |_, w, cx| e_search(UiAction::OpenPalette, w, cx))
-        .child(
-            div()
-                .text_size(px(12.0))
-                .text_color(p.subtext)
-                .child("Search"),
-        )
+        .child(div().text_size(px(12.0)).text_color(p.subtext).child("Search"))
         .child(
             div()
                 .px(px(5.0))
@@ -239,11 +231,7 @@ pub fn render_titlebar(
         .child(win_caption_btn("win-max", "□", WindowControlArea::Max, false, p))
         .child(win_caption_btn("win-close", "×", WindowControlArea::Close, true, p));
 
-    let mid_drag = div()
-        .flex_1()
-        .min_w(px(24.0))
-        .h_full()
-        .window_control_area(WindowControlArea::Drag);
+    let mid_drag = div().flex_1().min_w(px(24.0)).h_full().window_control_area(WindowControlArea::Drag);
 
     let main_pane = div()
         .flex_1()
@@ -257,20 +245,7 @@ pub fn render_titlebar(
         .items_center()
         .child(tabs_strip)
         .child(mid_drag)
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .child(right_actions)
-                .child(caption_group),
-        );
+        .child(div().flex_shrink_0().flex().items_center().child(right_actions).child(caption_group));
 
-    div()
-        .w_full()
-        .h(px(TITLEBAR_HEIGHT))
-        .flex()
-        .items_center()
-        .child(left_pane)
-        .child(main_pane)
+    div().w_full().h(px(TITLEBAR_HEIGHT)).flex().items_center().child(left_pane).child(main_pane)
 }
