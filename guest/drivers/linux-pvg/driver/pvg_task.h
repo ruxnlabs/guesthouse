@@ -224,6 +224,8 @@ int pvg_sync_ioctl(struct drm_device *drm, void *data,
 /* In pvg_object.c. */
 struct pvg_object *pvg_task_object(struct pvg_task *task, u32 id);
 struct pvg_task *pvg_file_task_if_any(struct drm_file *file);
+/* For pvg_task_file.c, which makes a file's task when it first needs one. */
+struct pvg_task *pvg_task_create(struct pvg_device *pvg);
 bool pvg_kind_is_resource(u8 kind);
 void pvg_object_release(struct pvg_task *task, struct pvg_object *object);
 void pvg_object_clear_entry(struct pvg_task *task, u32 id);

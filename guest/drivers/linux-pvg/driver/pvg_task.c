@@ -366,7 +366,7 @@ static void pvg_task_free(struct pvg_task *task)
 
 static void pvg_task_send_work(struct work_struct *work);
 
-static struct pvg_task *pvg_task_create(struct pvg_device *pvg)
+struct pvg_task *pvg_task_create(struct pvg_device *pvg)
 {
 	struct pvg_task *task;
 	int ret;
@@ -464,37 +464,6 @@ int pvg_file_open(struct drm_device *drm, struct drm_file *file)
 	mutex_init(&priv->lock);
 	file->driver_priv = priv;
 	return 0;
-}
-
-/* The file's task. It is made when the file first needs it. */
-struct pvg_task *pvg_file_task(struct drm_file *file)
-{
-	struct pvg_device *pvg = to_pvg(file->minor->dev);
-	struct pvg_file *priv = file->driver_priv;
-	struct pvg_task *task;
-	int idx;
-
-	mutex_lock(&priv->lock);
-	task = priv->task;
-	if (!task) {
-		if (!drm_dev_enter(&pvg->drm, &idx)) {
-			mutex_unlock(&priv->lock);
-			return ERR_PTR(-ENODEV);
-		}
-		task = pvg_task_create(pvg);
-		drm_dev_exit(idx);
-		if (IS_ERR(task))
-			pvg_report(pvg, 0, PVG_TASK_NOT_MADE, PTR_ERR(task), 0, 0,
-				   "no task for %s %d: %ld\n", current->comm,
-				   task_tgid_nr(current), PTR_ERR(task));
-		if (!IS_ERR(task)) {
-			priv->task = task;
-			dev_dbg(&pvg->pdev->dev, "task %u for %s\n", task->id,
-				current->comm);
-		}
-	}
-	mutex_unlock(&priv->lock);
-	return task;
 }
 
 /* A place's entries in the table, with the memory or without. */

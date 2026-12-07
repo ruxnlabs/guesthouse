@@ -98,6 +98,9 @@ static int pvg_counts_show(struct seq_file *m, void *unused)
 	seq_printf(m, "tasks: %d, submits %lld, refused %lld\n",
 		   atomic_read(&pvg->tasks), (long long)atomic64_read(&pvg->submits),
 		   (long long)atomic64_read(&pvg->submits_refused));
+	/* A line of its own: scripts read the one above. */
+	seq_printf(m, "tasks refused: %lld (pvg.tasks 0 closes the device's own way to the GPU)\n",
+		   (long long)atomic64_read(&pvg->tasks_refused));
 	pvg_child_counts(pvg, &rings, &queued, &refused);
 	seq_printf(m, "rings: %u of the tasks', commands %llu, refused %llu; submits queued %lld\n",
 		   rings, queued, refused, (long long)atomic64_read(&pvg->queued));

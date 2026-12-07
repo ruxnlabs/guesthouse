@@ -379,6 +379,7 @@ struct pvg_device {
 	atomic_t tasks;			/* how many there are */
 	atomic64_t submits;
 	atomic64_t submits_refused;
+	atomic64_t tasks_refused;	/* tasks not made: pvg.tasks is 0 */
 	atomic64_t submits_long;	/* naming more than RUXNPVG_MAX_RESOURCES */
 	atomic_t resources_most;	/* the most one submit named */
 	atomic64_t submits_many;	/* of more than RUXNPVG_MAX_BUFFERS command buffers */
