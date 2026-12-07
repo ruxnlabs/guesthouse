@@ -19,8 +19,8 @@ set -eu
 # The commit of ruxnlabs/mesa whose Kosmodrom this Guesthouse speaks: its protocol is
 # bridge/remote/kosm_protocol.h, the same file as guest/drivers/linux-pvg/driver/kosm_protocol.h.
 MESA_URL=https://github.com/ruxnlabs/mesa.git
-MESA_COMMIT=c2c61c6470604428cdc56e30fa5ed51bbf08c88d
-MESA_TREE=4f2c724c55417c49de3dca7f6ef01b0db1e24589
+MESA_COMMIT=0f36252d80f853a737b6bffc512bbbf246891f86
+MESA_TREE=dc2e666cecb6ac0c7791142da694661314a3ae87
 MAKO=1.3.10
 PYYAML=6.0.2
 
@@ -98,8 +98,8 @@ set -- -arch arm64 -std=c11 -O2 -DNDEBUG -fvisibility=hidden -Wall -Wno-unguarde
     -I"$gen/src/util" -I"$gen/src/util/format" -ffile-prefix-map="$src/=mesa/"
 # The pipeline module is written for ARC; the rest is not.
 xcrun clang "$@" -fobjc-arc -c "$host/kosm_host_pipeline.m" -o "$obj/kosm_host_pipeline.o"
-for file in "$host/kosm_host_decode.c" "$host/kosm_host_extra.m" "$host/kosm_host_pieces.c" \
-    "$host/kosm_host_ring.c" \
+for file in "$host/kosm_host_decode.c" "$host/kosm_host_extra.m" "$host/kosm_host_own.c" \
+    "$host/kosm_host_pieces.c" "$host/kosm_host_ring.c" \
     "$host/kosm_host_surface.m" "$bridge/mtl_argument_table.m" "$bridge/mtl_bridge.m" \
     "$bridge/mtl_buffer.m" "$bridge/mtl_command_buffer.m" "$bridge/mtl_command_queue.m" \
     "$bridge/mtl_compiler.m" "$bridge/mtl_device.m" "$bridge/mtl_encoder.m" "$bridge/mtl_heap.m" \
@@ -114,7 +114,7 @@ xcrun clang -arch arm64 -dynamiclib -install_name @rpath/libkosm_host.dylib \
     "$obj"/*.o -o "$work/libkosm_host.dylib"
 
 # What the graphics process looks up, and nothing it doesn't know.
-for symbol in abi start kick stop stats shown modes; do
+for symbol in abi start kick stop stats shown modes own_surface_texture; do
     nm -gU "$work/libkosm_host.dylib" | grep -q " _kosm_host_$symbol\$" \
         || { echo "build-kosm-host.sh: the dylib has no kosm_host_$symbol" >&2; exit 1; }
 done
