@@ -18,8 +18,9 @@
 //! ordering (`Launch::tso`), and is told so (`TSO_FILE`). One whose `machine.json` names its way to
 //! the GPU is told that last (`guest_graphics::FILE`). One whose `machine.json` says
 //! `"memory_give_back": true` gets a balloon that reports the guest's free memory
-//! (`BALLOON_DEVICE`), after every other device. A guarded Linux machine whose `machine.json` says
-//! `"graphics_device": "kosm"` gets a device with Kosmodrom's part alone (`Launch::kosm_device`).
+//! (`BALLOON_DEVICE`), after every other device. A guarded Linux machine gets a device with
+//! Kosmodrom's part alone (`Launch::kosm_device`) once its guest has a driver for it, or when its
+//! `machine.json` says `"graphics_device": "kosm"` (`graphics_device`).
 
 use crate::guest_graphics::{FILE as GUEST_GRAPHICS_FILE, VALUES as GUEST_GRAPHICS};
 use guesthouse_basics::text::qemu_value;
@@ -76,8 +77,9 @@ pub const BALLOON_DEVICE: &str = "virtio-balloon-pci,id=balloon,free-page-report
 /// Kosmodrom beside it, which a machine without the key has, or Kosmodrom's part alone.
 pub const GRAPHICS_DEVICES: [&str; 2] = [crate::guest_graphics::PVG, crate::guest_graphics::KOSM];
 
-/// The option ROM for a device of Kosmodrom's alone, in the machine's folder beside its disk:
-/// `mac/pvgfb` built for that device. A machine without the file starts with no firmware picture.
+/// The option ROM for a device of Kosmodrom's alone, `mac/pvgfb` built for that device: in the
+/// machine's folder, or else beside QEMU's firmware, where the app has it. With neither the
+/// machine starts with no firmware picture.
 pub const KOSM_ROM_FILE: &str = "kosmfb.rom";
 
 /// The argument `guesthouse-pvg-host` is given, last, for a device of Kosmodrom's alone.
@@ -218,9 +220,11 @@ pub struct Launch {
     /// for `problem` to refuse any other value and `kosm` where it cannot be.
     pub graphics_device: Option<String>,
     /// Whether a Linux machine's graphics device has Kosmodrom's part alone, with no
-    /// ParavirtualizedGraphics device behind it, from `machine.json`'s `graphics_device`. Only
-    /// on the guarded path. Not passed to other guests.
+    /// ParavirtualizedGraphics device behind it (`graphics_device::wanted`). Only on the guarded
+    /// path. Not passed to other guests.
     pub kosm_device: bool,
+    /// That device's option ROM (`KOSM_ROM_FILE`), where there is one.
+    pub kosm_rom: Option<PathBuf>,
     pub cores: u32,
     pub memory_mb: u64,
     pub disk: PathBuf,
@@ -612,11 +616,9 @@ fn forwarding_device(launch: &Launch) -> String {
     if launch.kosm_device {
         device += ",kosm-only=on";
         // The firmware's picture on this device comes from its own build of the ROM
-        // (mac/pvgfb), where the machine's folder has it; without it the start is dark until
-        // the guest's kernel driver is up.
-        let rom = launch.disk.parent().map(|folder| folder.join(KOSM_ROM_FILE));
-        if let Some(rom) = rom.filter(|rom| rom.is_file()) {
-            device += &format!(",romfile={}", value(&rom));
+        // (mac/pvgfb); without it the start is dark until the guest's kernel driver is up.
+        if let Some(rom) = &launch.kosm_rom {
+            device += &format!(",romfile={}", value(rom));
         }
         return device;
     }

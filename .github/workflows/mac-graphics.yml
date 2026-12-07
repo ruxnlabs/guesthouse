@@ -53,6 +53,7 @@ jobs:
         run: |
           sh mac/pvgfb/build.sh --helpers target/mac-helpers
           test -s target/mac-helpers/Resources/qemu/pvgfb.rom
+          test -s target/mac-helpers/Resources/qemu/kosmfb.rom
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mac-helpers

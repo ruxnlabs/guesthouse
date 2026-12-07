@@ -20,6 +20,7 @@ pub mod driver_update_ffi;
 pub mod driver_version;
 pub mod duplicate;
 pub mod extra_disks;
+pub mod graphics_device;
 pub mod guest_channel;
 pub mod guest_files;
 pub mod guest_graphics;

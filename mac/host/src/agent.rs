@@ -651,6 +651,9 @@ impl Agent {
             Graphics::Qemu => None,
             Graphics::Guarded => Some(self.check_guarded(&qemu, pvg_host)?),
         };
+        if let Some(host) = host.as_deref().filter(|_| launch.kosm_device) {
+            self.settle_kosm_device(id, &mut launch, &qemu, host)?;
+        }
         let run_dir = launch.run_dir.clone();
         store::make_run_folder_private(&run_dir)
             .map_err(|error| format!("cannot make {}: {error}", run_dir.display()))?;

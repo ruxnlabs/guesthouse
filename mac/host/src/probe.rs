@@ -102,6 +102,14 @@ pub fn qemu_has_device(program: &Path, device: &str) -> bool {
     cached(program, device, || say(program, &["-device", "help"]).is_some_and(|text| text.contains(device)))
 }
 
+/// Whether QEMU's `pvg-fwd` can be made with Kosmodrom's part alone, from the device's own list of
+/// properties (`kosm-only`, qemu/mac/patches/0015-pvg-fwd-kosmodrom-alone.patch).
+pub fn qemu_has_kosm_only(program: &Path) -> bool {
+    cached(program, "pvg-fwd kosm-only", || {
+        say(program, &["-device", "pvg-fwd,help"]).is_some_and(|text| text.contains("kosm-only"))
+    })
+}
+
 /// Whether QEMU was built with virtio-9p support (`--enable-virtfs`).
 pub fn qemu_has_virtfs(program: &Path) -> bool {
     qemu_has_device(program, "virtio-9p-pci")

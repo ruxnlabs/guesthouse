@@ -298,7 +298,8 @@ struct HardwareTab: View {
     }
 
     /// Which way a Linux machine's programs reach the GPU. The guest is told at each start
-    /// (`guest_graphics` in machine.json); it goes to the device when this Mac has no Kosmodrom.
+    /// (`guest_graphics` in machine.json). With Kosmodrom the machine also gets a graphics device
+    /// of Kosmodrom's alone once its guest's driver knows it; PVG keeps Apple's device.
     private var guestGraphicsPicker: some View {
         LabeledContent {
             Picker("Graphics", selection: Binding(
@@ -312,7 +313,7 @@ struct HardwareTab: View {
         } label: {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Graphics in the machine")
-                Text("Takes effect the next time the machine starts. Kosmodrom needs this Mac's Kosmodrom; without it the machine uses PVG.")
+                Text("Takes effect the next time the machine starts. With Kosmodrom, a machine whose driver is 0.1.16 or newer has a graphics device of Kosmodrom's alone. PVG keeps Apple's graphics device.")
                     .font(.callout).foregroundStyle(.secondary)
             }
         }

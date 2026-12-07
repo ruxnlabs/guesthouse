@@ -6,8 +6,10 @@
 //! before the desktop starts. So a change counts from the machine's next start.
 //!
 //! A machine the app installs has `kosm` from the start. One without the key is told nothing and
-//! keeps what its guest's file says, which the package ships as `pvg`. A guest whose Mac has no
-//! Kosmodrom goes to the device either way. A Windows machine is never told.
+//! keeps what its guest's file says. A guest with driver package 0.1.16 or newer has Kosmodrom as
+//! its programs' one way and reads `pvg` as `kosm`; an older one goes to the device when told `pvg`
+//! or when its Mac has no Kosmodrom. A machine told `pvg` also keeps Apple's graphics device
+//! (`graphics_device`). A Windows machine is never told.
 
 use crate::store::{self, MACHINE_FILE};
 use guesthouse_basics::json_file::write_json;

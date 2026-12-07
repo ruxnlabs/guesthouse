@@ -302,3 +302,30 @@ fn a_snapshot_whose_files_are_gone_leaves_the_machine_as_it_is() {
     assert!(scratch.disk_holds(0x22) && scratch.vars_say() == "first");
     assert!(!with_suffix(&scratch.vars(), GOING_BACK_SUFFIX).exists());
 }
+
+/// A Linux machine's reported driver version goes with its disk: the machine's graphics device is
+/// chosen by it, and a disk from before a driver has the older module again.
+#[test]
+fn going_back_puts_a_linux_guests_reported_driver_version_back_with_its_disk() {
+    let scratch = Scratch::new();
+    let file = scratch.folder().join(store::MACHINE_FILE);
+    fs::write(&file, fs::read_to_string(&file).unwrap().replace("windows", "linux")).unwrap();
+    let reported = || driver_version::reported_version(&scratch.folder());
+    let before = take(&scratch.machines, "win", "no driver reported", 1).unwrap();
+    driver_version::record_reported(&scratch.folder(), "0.1.15").unwrap();
+    let older = take(&scratch.machines, "win", "older driver", 2).unwrap();
+    driver_version::record_reported(&scratch.folder(), "0.1.16").unwrap();
+    go_back(&scratch.machines, "win", older).unwrap();
+    assert_eq!(reported().as_deref(), Some("0.1.15"));
+    go_back(&scratch.machines, "win", before).unwrap();
+    assert_eq!(reported(), None, "a snapshot that kept none leaves it unknown");
+}
+
+#[test]
+fn going_back_leaves_a_windows_machines_reported_driver_version_alone() {
+    let scratch = Scratch::new();
+    let snapshot = take(&scratch.machines, "win", "first", 1).unwrap();
+    driver_version::record_reported(&scratch.folder(), "0.3.220").unwrap();
+    go_back(&scratch.machines, "win", snapshot).unwrap();
+    assert_eq!(driver_version::reported_version(&scratch.folder()).as_deref(), Some("0.3.220"));
+}

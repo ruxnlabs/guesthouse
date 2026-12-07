@@ -14,6 +14,7 @@ fn launch() -> Launch {
         memory_give_back: false,
         graphics_device: None,
         kosm_device: false,
+        kosm_rom: None,
         cores: 2,
         memory_mb: 4096,
         disk: "/m/w/disk.img".into(),

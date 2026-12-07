@@ -125,8 +125,8 @@ struct Settings {
     /// (`launch::BALLOON_DEVICE`). Off without the key; no window sets it yet.
     #[serde(default)]
     memory_give_back: bool,
-    /// A Linux machine's graphics device: `pvg`, as without the key, or `kosm`, Kosmodrom's part
-    /// alone (`launch::Launch::kosm_device`). Any other value stops the start; no window sets it yet.
+    /// A Linux machine's graphics device by hand: `pvg`, Apple's device, or `kosm`, Kosmodrom's part
+    /// alone. Without the key `graphics_device` decides. Any other value stops the start.
     #[serde(default)]
     graphics_device: Option<String>,
     /// Host folder shared with this machine, or absent for none.
@@ -538,7 +538,13 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         graphics_device: settings.graphics_device.clone(),
         kosm_device: settings.kind == crate::launch::LINUX
             && settings.graphics == Graphics::Guarded
-            && settings.graphics_device.as_deref() == Some(crate::guest_graphics::KOSM),
+            && crate::graphics_device::wanted_in(
+                folder,
+                settings.graphics_device.as_deref(),
+                settings.guest_graphics.as_deref(),
+                settings.installer.is_some(),
+            ),
+        kosm_rom: Some(folder.join(crate::launch::KOSM_ROM_FILE)).filter(|rom| rom.is_file()),
         host_socket: run_dir.join("host.sock"),
         host_control: run_dir.join("control.sock"),
         cores: settings.cores,
@@ -910,33 +916,6 @@ mod tests {
         assert_eq!(both("off"), (false, false));
         assert_eq!(both("none"), (false, false));
         assert_eq!(both("win"), (false, false));
-    }
-
-    #[test]
-    fn only_a_guarded_linux_machine_whose_file_says_graphics_device_kosm_gets_kosmodrom_alone() {
-        let machines = scratch().join("Machines");
-        for (id, kind, key) in [
-            ("kosm", "linux", r#", "graphics_device": "kosm""#),
-            ("pvg", "linux", r#", "graphics_device": "pvg""#),
-            ("none", "linux", ""),
-            ("qemu", "linux", r#", "graphics_device": "kosm", "graphics": "qemu""#),
-            ("win", "windows", r#", "graphics_device": "kosm""#),
-        ] {
-            let text = format!(
-                r#"{{"name": "{id}", "kind": "{kind}", "cores": 1, "memory_mb": 1, "disk": "d",
-                "firmware_code": "c", "firmware_vars": "v"{key}}}"#
-            );
-            add_machine(&machines, id, &text);
-        }
-        let launch = |id: &str| find(&machines, id).unwrap().launch.unwrap();
-        let got = |id: &str| (launch(id).graphics_device, launch(id).kosm_device);
-        assert_eq!(got("kosm"), (Some("kosm".into()), true));
-        assert_eq!(got("pvg"), (Some("pvg".into()), false));
-        assert_eq!(got("none"), (None, false));
-        assert_eq!(got("qemu"), (Some("kosm".into()), false));
-        assert_eq!(got("win"), (Some("kosm".into()), false));
-        assert!(launch("win").problem().unwrap().contains("Only a Linux machine"));
-        assert_eq!(find(&machines, "win").unwrap().graphics_device, None);
     }
 
     #[test]

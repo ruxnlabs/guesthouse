@@ -53,6 +53,35 @@ impl Agent {
         Ok(host)
     }
 
+    /// A device with Kosmodrom's part alone needs a QEMU and a graphics process that can make it.
+    /// Where they cannot, a machine whose file asks for the device by hand is refused, and one that
+    /// was moved to it for its guest's driver (`graphics_device`) starts on Apple's device, as
+    /// before. The device's option ROM is the machine's own or the one beside QEMU's firmware.
+    pub(super) fn settle_kosm_device(
+        &self,
+        id: &str,
+        launch: &mut Launch,
+        qemu: &Path,
+        host: &Path,
+    ) -> Result<(), String> {
+        let qemu_knows = crate::probe::qemu_has_kosm_only(qemu);
+        if let Some(why) = crate::graphics_device::cannot_start(qemu_knows, host) {
+            if launch.graphics_device.is_some() {
+                return Err(format!("The machine's graphics_device is kosm, but {why}."));
+            }
+            eprintln!("guesthouse-agent: {id}: started on Apple's graphics device: {why}");
+            launch.kosm_device = false;
+            return Ok(());
+        }
+        if launch.kosm_rom.is_none() {
+            let mut dirs = crate::install::steps::firmware_dirs_of(qemu);
+            dirs.extend(self.shared.config.install.firmware_dir.clone());
+            launch.kosm_rom =
+                dirs.iter().map(|dir| dir.join(launch::KOSM_ROM_FILE)).find(|rom| rom.is_file());
+        }
+        Ok(())
+    }
+
     /// Starts the graphics process and waits for its socket. If it ends first, the start
     /// fails with the last line it printed.
     pub(super) fn start_host(&self, id: &str, run: u64, launch: &Launch, host: &Path) -> Result<(), String> {

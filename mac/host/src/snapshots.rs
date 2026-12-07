@@ -10,6 +10,12 @@
 //! snapshot can be taken; and the screen's last size is the window's, not the guest's. A machine here
 //! has one disk, so there are no others to keep.
 //!
+//! One thing more goes with a Linux machine's disk: the driver version its guest last reported. The
+//! machine's graphics device is chosen by it (`graphics_device`), and a disk from before a driver
+//! went in has the older driver, whose module may not know the device. A snapshot keeps the version
+//! beside its clones and going back puts it back; one taken before this kept none, and going back to
+//! it leaves the version unknown, which keeps the machine on the device every module knows.
+//!
 //! Going back clones the snapshot's files beside the machine's, writes in the index that it is going
 //! back, renames them over the machine's and clears the mark. A crash before the mark leaves the
 //! machine as it was, and the clones beside it are removed; one after it is finished by the next
@@ -19,6 +25,7 @@
 mod clone;
 
 use crate::agent::PID_FILE;
+use crate::driver_version;
 use crate::install::state::{self as install_state, Phase};
 use crate::process;
 use crate::store::{self, Machine};
@@ -55,6 +62,8 @@ struct Place {
     disk: PathBuf,
     vars: PathBuf,
     snapshots: PathBuf,
+    /// A Linux machine's folder, where its guest's reported driver version is kept.
+    driver_of: Option<PathBuf>,
 }
 
 impl Place {
@@ -67,6 +76,7 @@ impl Place {
             disk: launch.disk.clone(),
             vars: launch.firmware_vars.clone(),
             snapshots: Path::new(&machine.folder).join(FOLDER),
+            driver_of: (machine.kind == crate::launch::LINUX).then(|| PathBuf::from(&machine.folder)),
         })
     }
 
@@ -113,6 +123,7 @@ pub fn take(machines: &Path, id: &str, name: &str, now: u64) -> Result<u64, Stri
     let taking = with_suffix(&place.snapshot(snapshot), TAKING_SUFFIX);
     fs::create_dir_all(&taking).map_err(|e| format!("Cannot make {}: {e}", taking.display()))?;
     let made = clone_files(&place, &taking)
+        .map(|()| place.driver_of.iter().for_each(|machine| driver_version::carry_reported(machine, &taking)))
         .and_then(|()| rename(&taking, &place.snapshot(snapshot)))
         .and_then(|()| write_index(&place.snapshots, &index));
     if let Err(problem) = made {
@@ -165,12 +176,18 @@ pub fn go_back(machines: &Path, id: &str, snapshot: u64) -> Result<(), String> {
             return Err(problem);
         }
     }
+    // Unknown while the disk changes, which is the safe side, then the snapshot's.
+    if let Some(machine) = &place.driver_of {
+        driver_version::forget_reported(machine)?;
+    }
     index.going_back = Some(snapshot);
     if let Err(problem) = write_index(&place.snapshots, &index) {
         remove_going_back_clones(&place);
         return Err(problem);
     }
-    finish_going_back_in(&place)
+    finish_going_back_in(&place)?;
+    place.driver_of.iter().for_each(|machine| driver_version::carry_reported(&from, machine));
+    Ok(())
 }
 
 /// Deletes the snapshot `snapshot` of machine `id`. Its clones are files of their own, so this is

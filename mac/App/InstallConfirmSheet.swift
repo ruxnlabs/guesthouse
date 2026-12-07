@@ -171,7 +171,7 @@ struct InstallConfirmSheet: View {
         row("Graphics") {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Kosmodrom")
-                Text("PVG when this Mac has no Kosmodrom. Change it later under Hardware.")
+                Text("On Apple's graphics device until the machine's driver is in. Change it later under Hardware.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             .padding(.vertical, 8)

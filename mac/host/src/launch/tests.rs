@@ -13,6 +13,7 @@ fn launch() -> Launch {
         memory_give_back: false,
         graphics_device: None,
         kosm_device: false,
+        kosm_rom: None,
         cores: 4,
         memory_mb: 6144,
         disk: "/m/win/win.img".into(),
@@ -729,6 +730,10 @@ fn a_kosm_device_says_kosm_only_has_no_rom_and_the_helper_is_told_last() {
     assert_eq!(host_args(&kosm), host);
     let unnamed = Launch { guest_graphics: None, ..kosm.clone() };
     assert_eq!(qemu_args(&unnamed), qemu_args(&kosm));
+    // Its own ROM, where there is one, and never the one that drives Apple's device.
+    let with_rom = Launch { kosm_rom: Some("/m/kosmfb.rom".into()), ..kosm.clone() };
+    let device = "pvg-fwd,id=pvg,socket=/s/Run/win/host.sock,kosm-only=on,romfile=/m/kosmfb.rom";
+    assert!(qemu_args(&with_rom).contains(&device.to_string()));
 }
 
 /// `kosm` only on a guarded Linux machine that does not ask for pvg, and no value but the two.

@@ -45,6 +45,26 @@ pub fn record_reported(machine_folder: &Path, version: &str) -> Result<(), Strin
         .map_err(|e| format!("Cannot keep the driver's version: {e}"))
 }
 
+/// Makes `to` hold the version `from` holds: the same one, or none when `from` has none. A
+/// snapshot keeps the version beside its disk this way and gives it back with the disk
+/// (`snapshots`), since a disk from before a driver went in has the older driver again.
+pub fn carry_reported(from: &Path, to: &Path) {
+    let _ = match reported_version(from) {
+        Some(version) => record_reported(to, &version),
+        None => forget_reported(to),
+    };
+}
+
+/// Forgets what the machine reported: its disk is no longer the one that reported it.
+pub fn forget_reported(machine_folder: &Path) -> Result<(), String> {
+    match fs::remove_file(machine_folder.join(REPORTED_FILE)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("Cannot forget the driver's version: {error}"))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn state(support: &Path, machine_folder: &Path) -> DriverState {
     // A request on the stick is the answer to an old or missing driver, and it goes in at this
     // very start. Saying "older" now offered an update that was then refused as already waiting,
