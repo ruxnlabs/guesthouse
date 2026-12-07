@@ -1,17 +1,20 @@
 #!/bin/sh
 # Sets a Proxmox VE VM up to run a Guesthouse machine's Windows with the GPU. It takes the GPU's words from
-# `guesthouse-vm command MACHINE`, puts them in the VM's args:, sets memory: to the machine's RAM, puts
+# `guesthouse-vm command MACHINE`, puts them in the VM's args: with the serial controller Guesthouse's agent in
+# Windows looks for, sets memory: to the machine's RAM, puts
 # hookscript.sh in a snippets storage and names it as the VM's hookscript, and writes what the hookscript reads
 # to /etc/guesthouse/proxmox/VMID.conf. docs/proxmox.md says what else the VM needs, and what has run.
 #
 # Usage: packaging/proxmox/setup-vm.sh [--user USER] [--slot N] [--ram SIZE] [--storage STORAGE]
-#                                      [--render-address ADDRESS] [--dry-run] VMID MACHINE
+#                                      [--render-address ADDRESS] [--agent-address ADDRESS] [--dry-run] VMID MACHINE
 #
 # It runs as root on the Proxmox host, with the VM stopped. USER is the one that installed Guesthouse and made
 # MACHINE, the user sudo was run by if it isn't given. N is the daemon's slot, 0 to 3, and the lowest of 1 to 3
 # that no other VM here has if it isn't given, as Guesthouse's own machines take 0 first. SIZE is the guest's RAM,
 # like 8G, the machine's if it isn't given. STORAGE holds snippets, local if it isn't given. ADDRESS is the render
-# device's slot on pcie.0, 0x6 if it isn't given, or none for QEMU's choice. --dry-run says what it would do.
+# device's slot on pcie.0, 0x6 if it isn't given, or none for QEMU's choice. --agent-address is the same for the
+# agent's serial controller, 0x8 if it isn't given, as Proxmox has USB at Guesthouse's 0x1d. --dry-run says
+# what it would do.
 #
 # It can run again, after an update of Guesthouse or with other options. It only changes the GPU's words in
 # args:, and leaves the rest of the line as it was.
@@ -36,6 +39,16 @@ is_gpu_word() {
         "-device vmbus-bridge,"* | "-device hv-timesync" | "-device gpupv-"* | "-chardev socket,id=gpg,"* | \
             "-chardev socket,id=gpv,"* | "-object memory-backend-file,id=gpio,"* | \
             "-object memory-backend-file,id=ram0,"* | "-machine memory-backend=ram0") return 0 ;;
+    esac
+    return 1
+}
+
+# The serial controller Guesthouse prints for its agent in Windows, which listens only while Windows sees it.
+# Only the controller is taken. The port on it would be a socket QEMU makes in the user's run folder, and
+# QEMU runs as root here.
+is_agent_word() {
+    case $1 in
+        "-device virtio-serial-pci,id=agent-serial,"* | "-device virtio-serial-pci,id=agent-serial") return 0 ;;
     esac
     return 1
 }
@@ -101,7 +114,7 @@ root_owned() {
 }
 
 main() {
-    user=${SUDO_USER:-} slot='' ram='' storage=local render_address=0x6 dry_run=''
+    user=${SUDO_USER:-} slot='' ram='' storage=local render_address=0x6 agent_address=0x8 dry_run=''
     while [ $# -gt 0 ]; do
         case $1 in
             --user) user=$2 && shift 2 ;;
@@ -109,6 +122,7 @@ main() {
             --ram) ram=$2 && shift 2 ;;
             --storage) storage=$2 && shift 2 ;;
             --render-address) render_address=$2 && shift 2 ;;
+            --agent-address) agent_address=$2 && shift 2 ;;
             --dry-run) dry_run=1 && shift ;;
             -*) die "there's no option $1." ;;
             *) break ;;
@@ -150,6 +164,12 @@ main() {
         none | 0x[0-9a-f] | 0x1[0-9a-f]) ;;
         *) die "the render device's address is a slot on pcie.0 such as 0x6, or none, not $render_address." ;;
     esac
+    case $agent_address in
+        none | 0x[0-9a-f] | 0x1[0-9a-f]) ;;
+        *) die "the agent's controller's address is a slot on pcie.0 such as 0x8, or none, not $agent_address." ;;
+    esac
+    [ "$agent_address" = none ] || [ "$agent_address" != "$render_address" ] ||
+        die "the render device and the agent's controller can't both be at $render_address."
 
     say "asking Guesthouse for $machine's words, as $user"
     printed=$(as_user "$user" env -i HOME="$home" USER="$user" LOGNAME="$user" PATH=/usr/local/bin:/usr/bin:/bin \
@@ -262,6 +282,12 @@ make_words() {
         printf '%s\n' "$word"
     done)
     check_gpu_words
+    # Guesthouse prints the controller since 0.16. An older one has no agent that looks for it.
+    agent_word=''
+    if printf '%s\n' "$printed" | qemu_words | grep -Eq '^-device virtio-serial-pci,id=agent-serial(,|$)'; then
+        agent_word='-device virtio-serial-pci,id=agent-serial'
+        [ "$agent_address" = none ] || agent_word="$agent_word,bus=pcie.0,addr=$agent_address"
+    fi
     # The daemon's words for the card, and any others, except those the hookscript sets for this VM.
     # Root reads them at each start, so only plain words, and the script stops at anything else.
     daemon_env=''
@@ -312,7 +338,7 @@ ram=$ram
 daemon_env=$daemon_env"
 }
 
-# The GPU's words first, in the printed order, and then whatever else args: had.
+# The GPU's words first, in the printed order, then the agent's controller, and then whatever else args: had.
 make_args() {
     rest=''
     set -f
@@ -320,14 +346,14 @@ make_args() {
     set -- $(printf '%s\n' "$config" | sed -n 's/^args: //p')
     set +f
     while [ $# -gt 0 ]; do
-        if [ $# -ge 2 ] && is_gpu_word "$1 $2"; then
+        if [ $# -ge 2 ] && { is_gpu_word "$1 $2" || is_agent_word "$1 $2"; }; then
             shift 2
             continue
         fi
         rest="$rest $1"
         shift
     done
-    args=$(printf '%s\n' "$gpu_words" | tr '\n' ' ' | sed 's/ $//')$rest
+    args=$(printf '%s\n' "$gpu_words" | tr '\n' ' ' | sed 's/ $//')${agent_word:+ $agent_word}$rest
 }
 
 main "$@"

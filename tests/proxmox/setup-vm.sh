@@ -51,11 +51,22 @@ make_words_of() {
     status=0
     "$SHELL_UNDER_TEST" -c '
         . "$1"
-        printed=$2 uid=1000 slot=1 vmid=101 ram='' render_address=0x6
+        printed=$2 uid=1000 slot=1 vmid=101 ram='' render_address=0x6 agent_address=$3
         make_words
         printf "%s\n" "$gpu_words"
         printf "daemon_env=%s\n" "$daemon_env"
-    ' sh "$T/functions.sh" "$1" >"$T/out" 2>&1 || status=$?
+        printf "agent_word=%s\n" "$agent_word"
+    ' sh "$T/functions.sh" "$1" "${2:-0x8}" >"$T/out" 2>&1 || status=$?
+}
+
+# A printed script as Guesthouse 0.16 prints it, with the agent's serial port at the end of QEMU's words.
+printed_with_agent() {
+    printed_script /run/user/1000/guesthouse/run /dev/shm/gpupv-ram /dev/shm/gpupv-window | sed 's/hostcaps=1$/hostcaps=1 \\/'
+    cat <<EOS
+  -device virtio-serial-pci,id=agent-serial,bus=pcie.0,addr=0x1d \\
+  -chardev socket,id=agent,path=/run/user/1000/guesthouse/run/agent.sock,server=on,wait=off \\
+  -device virtserialport,bus=agent-serial.0,chardev=agent,name=com.ruxn.guesthouse.agent
+EOS
 }
 
 # What a value, if it were run as a command of sed's, would do.
@@ -96,6 +107,41 @@ test_a_script_as_guesthouse_prints_it_gives_this_vms_words() {
         { expect "the vGPU channel doesn't name its owner"; return 1; }
     grep -qx -e '-device gpupv-global,chardev=gpg,instanceid=711dad3a-73ce-468b-90a9-ede6906841b2,iomem=gpio,iomem-base=0x10000000000,owner=1000' "$T/out" ||
         { expect "the global channel doesn't name its owner"; return 1; }
+}
+
+# Only the controller, at an address Proxmox leaves free, and none of the port's socket, which root's QEMU would make.
+test_the_agents_controller_is_taken_at_its_own_address() {
+    make_words_of "$(printed_with_agent)"
+    [ "$status" -eq 0 ] || { expect "exit $status, not 0"; return 1; }
+    grep -qx 'agent_word=-device virtio-serial-pci,id=agent-serial,bus=pcie.0,addr=0x8' "$T/out" ||
+        { expect "the agent's controller isn't at 0x8"; return 1; }
+    ! grep -q 'agent.sock\|virtserialport\|0x1d' "$T/out" || { expect "it took more than the controller"; return 1; }
+    [ "$(grep -c '^-' "$T/out")" -eq 10 ] || { expect "the GPU's words aren't ten"; return 1; }
+    make_words_of "$(printed_with_agent)" none
+    grep -qx 'agent_word=-device virtio-serial-pci,id=agent-serial' "$T/out" ||
+        { expect "with none, the controller has an address"; return 1; }
+}
+
+test_a_script_without_the_agents_controller_gets_none() {
+    make_words_of "$(printed_script /run/user/1000/guesthouse/run /dev/shm/gpupv-ram /dev/shm/gpupv-window)"
+    [ "$status" -eq 0 ] || { expect "exit $status, not 0"; return 1; }
+    grep -qx 'agent_word=' "$T/out" || { expect "it made a controller Guesthouse didn't print"; return 1; }
+}
+
+# Run again, the old GPU words and controller go, and the rest of args: stays where it was.
+test_args_get_the_controller_after_the_gpus_words_and_keep_the_rest() {
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        config="args: -device gpupv-render,channel=old -device virtio-serial-pci,id=agent-serial,bus=pcie.0,addr=0x9 -netdev user,id=ghnat -device e1000e,netdev=ghnat,bus=pcie.0,addr=0x7"
+        gpu_words="-device hv-timesync"
+        agent_word="-device virtio-serial-pci,id=agent-serial,bus=pcie.0,addr=0x8"
+        make_args
+        printf "%s\n" "$args"
+    ' sh "$T/functions.sh" >"$T/out" 2>&1 || status=$?
+    [ "$status" -eq 0 ] || { expect "exit $status, not 0"; return 1; }
+    grep -qx -e '-device hv-timesync -device virtio-serial-pci,id=agent-serial,bus=pcie.0,addr=0x8 -netdev user,id=ghnat -device e1000e,netdev=ghnat,bus=pcie.0,addr=0x7' "$T/out" ||
+        { expect "args: isn't the new words and the old rest"; return 1; }
 }
 
 # Guesthouse makes the run folder's notes folder on the same line, as it prints it since 0.13.0.
