@@ -64,7 +64,7 @@ pub fn run(
     measure: bool,
     report: Report,
 ) -> Result<(), String> {
-    let device = Device::on_largest_card().map_err(|error| format!("d3d11: {error}"))?;
+    let mut device = Device::on_largest_card().map_err(|error| format!("d3d11: {error}"))?;
     report(&format!("drawing on {}", device.adapter));
     let window = make_window(title, width, height).map_err(|error| format!("the window: {error}"))?;
     let mut draw = Draw::new(&device, window).map_err(|error| format!("the swap chain: {error}"))?;
@@ -218,6 +218,27 @@ pub fn run(
             match view.take(packet?) {
                 Ok(Change::Buffers { generation, handles }) => {
                     pictures = handles.iter().map(|handle| open(&draw, &device, *handle, report)).collect();
+                    // None opened here, and nothing of this card's is held yet: the guest's card is
+                    // another, so the window draws on that one (one swap chain to a window, so the
+                    // old one goes first).
+                    if pictures.iter().all(Option::is_none)
+                        && current.is_none()
+                        && retiring.is_empty()
+                        && guest_slots.is_none()
+                        && let Some(&first) = handles.first()
+                        && let Some(other) = Device::on_card_opening(first, &device.adapter)
+                    {
+                        report(&format!("the guest's buffers are on {}: drawing there", other.adapter));
+                        let sdr_white = draw.sdr_white;
+                        drop(draw);
+                        device = other;
+                        draw =
+                            Draw::new(&device, window).map_err(|error| format!("the swap chain: {error}"))?;
+                        draw.sdr_white = sdr_white;
+                        laid_out = (0, 0.0);
+                        pictures =
+                            handles.iter().map(|handle| open(&draw, &device, *handle, report)).collect();
+                    }
                     let opened = pictures.iter().flatten().count();
                     report(&format!("ring {generation}: {} buffers, {opened} opened", handles.len()));
                     retiring.extend(current.take().map(|frame| (draw.last_value(), frame)));

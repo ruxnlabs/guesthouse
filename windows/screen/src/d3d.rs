@@ -37,10 +37,44 @@ impl Device {
             }
             let (adapter, _, name) =
                 best.ok_or_else(|| windows::core::Error::from_hresult(windows::core::HRESULT(-1)))?;
+            Self::on(&adapter, name)
+        }
+    }
+
+    /// A device on the first card other than `except` that opens the guest's buffer `handle`: a
+    /// guest given a card by name has its buffers there, which needn't be the largest (seen: a
+    /// drive machine on an RTX 5090 beside an R9700, its buffers "The parameter is incorrect" on
+    /// the R9700).
+    pub fn on_card_opening(handle: u64, except: &str) -> Option<Self> {
+        // SAFETY: COM calls on interfaces this owns.
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+            let mut index = 0;
+            while let Ok(adapter) = factory.EnumAdapters1(index) {
+                index += 1;
+                let Ok(description) = adapter.GetDesc1() else { continue };
+                let name =
+                    String::from_utf16_lossy(&description.Description).trim_end_matches('\0').to_owned();
+                if name == except {
+                    continue;
+                }
+                if let Ok(device) = Self::on(&adapter, name)
+                    && device.open(handle).is_ok()
+                {
+                    return Some(device);
+                }
+            }
+            None
+        }
+    }
+
+    fn on(adapter: &IDXGIAdapter1, name: String) -> windows::core::Result<Self> {
+        // SAFETY: COM calls on interfaces this owns.
+        unsafe {
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
             D3D11CreateDevice(
-                &adapter,
+                adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 Default::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
