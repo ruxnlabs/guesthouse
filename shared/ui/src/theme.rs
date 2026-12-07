@@ -264,9 +264,9 @@ impl Palette {
         // Dark FrostedGlass keeps enough surface density so bright and muted text stays legible
         // over Windows acrylic compositing.
         let (sidebar_a, main_a, card_a, surf0_a, modal_a) = match (backdrop, t.is_dark) {
-            (BackdropMode::FrostedGlass, true) => (0.78, 0.82, 0.76, 0.80, 0.80),
-            (BackdropMode::FrostedGlass, false) => (0.74, 0.80, 0.76, 0.78, 0.86),
-            (BackdropMode::Subtle, _) => (0.91, 0.94, 0.92, 0.92, 0.94),
+            (BackdropMode::FrostedGlass, true) => (0.78, 0.82, 0.76, 0.80, 0.90),
+            (BackdropMode::FrostedGlass, false) => (0.74, 0.80, 0.76, 0.78, 0.90),
+            (BackdropMode::Subtle, _) => (0.91, 0.94, 0.92, 0.92, 0.96),
             (BackdropMode::Solid, _) => (1.0, 1.0, 1.0, 1.0, 1.0),
         };
 
@@ -306,8 +306,8 @@ impl Palette {
             red: with_alpha(t.red, 1.0),
             red_bg: with_alpha(t.red, if t.is_dark { 0.18 } else { 0.14 }),
             modal_scrim: with_alpha(
-                if t.is_dark { 0x050507 } else { 0x1e2030 },
-                if backdrop == BackdropMode::Solid { 0.56 } else if t.is_dark { 0.38 } else { 0.26 },
+                if t.is_dark { 0x040406 } else { 0x1e2030 },
+                if t.is_dark { 0.58 } else { 0.36 },
             ),
             hover_bg: with_alpha(hover_rgb, hover_a),
         }

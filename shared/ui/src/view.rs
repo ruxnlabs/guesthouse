@@ -431,7 +431,6 @@ impl Render for GuesthouseView {
             None
         };
 
-        let has_modal = modal_node.is_some();
         let body = div()
             .flex_1()
             .min_w_0()
@@ -439,7 +438,6 @@ impl Render for GuesthouseView {
             .w_full()
             .flex()
             .overflow_hidden()
-            .when(has_modal, |d| d.opacity(0.20))
             .when(self.model.sidebar_open, |d| {
                 d.child(render_sidebar(&self.model, &p, emit_factory))
             })
