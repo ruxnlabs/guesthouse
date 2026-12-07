@@ -105,7 +105,7 @@ impl Window {
             screen_watch: OnceCell::new(),
         }));
         crate::theme::install(&WidgetExt::display(&this.0.window), &prefs);
-        screen_id::follow(&this.0.context, this.0.window.upcast_ref());
+        screen_id::write_entry(&this.0.context);
         this.watch_look();
         keys::add_host_keys(&this);
         this.connect_close();

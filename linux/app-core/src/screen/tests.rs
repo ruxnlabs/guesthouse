@@ -14,13 +14,18 @@ fn words(text: &str) -> Vec<String> {
 }
 
 #[test]
-fn each_machine_has_an_application_id_of_its_own_that_the_bus_takes() {
-    assert_eq!(application_id("win11"), "io.github.xnixy.Guesthouse.Screen.m_win11");
-    assert_eq!(application_id("windows-11-2"), "io.github.xnixy.Guesthouse.Screen.m_windows_11_2");
-    assert_ne!(application_id("a-b"), application_id("ab"));
+fn the_object_path_is_the_application_id_as_a_path() {
+    assert_eq!(OBJECT_PATH, format!("/{}", WINDOW_APP_ID.replace('.', "/")));
+}
+
+#[test]
+fn each_machine_has_a_bus_name_of_its_own_that_the_bus_takes() {
+    assert_eq!(bus_name("win11"), "io.github.xnixy.Guesthouse.Screen.m_win11");
+    assert_eq!(bus_name("windows-11-2"), "io.github.xnixy.Guesthouse.Screen.m_windows_11_2");
+    assert_ne!(bus_name("a-b"), bus_name("ab"));
     // An element may not start with a digit, and an object path takes no dash.
     for id in ["7up", "a-b", "x"] {
-        let made = application_id(id);
+        let made = bus_name(id);
         let last = made.rsplit('.').next().unwrap();
         assert!(!last.starts_with(|letter: char| letter.is_ascii_digit()), "{made}");
         assert!(last.chars().all(|letter| letter.is_ascii_alphanumeric() || letter == '_'), "{made}");

@@ -34,9 +34,14 @@ use std::time::{Duration, Instant};
 
 /// The screen's program, beside the app's.
 pub const PROGRAM: &str = "guesthouse-screen";
-/// What the compositor knows every screen's window by, whatever its machine, so a rule can keep glass
-/// and effects off a guest's screen and give it a border of its own.
+/// Every screen's application id, whatever its machine: the desktop knows each screen's window by it,
+/// finds its name and icon by the launcher entry of that name, and keeps one answer for all of them,
+/// as GNOME's to a screen that asks to keep the desktop's shortcuts. A rule can keep glass and effects
+/// off a guest's screen, and give it a border of its own, by it.
 pub const WINDOW_APP_ID: &str = "io.github.xnixy.Guesthouse.Screen";
+/// Where a screen's process answers on the session's bus as the application it is: `WINDOW_APP_ID`
+/// as a path.
+pub const OBJECT_PATH: &str = "/io/github/xnixy/Guesthouse/Screen";
 /// The app windows' arguments (`--app-windows NAME`, `--app NAME PROGRAM`), which the screen's program
 /// takes and the app's hands over to it.
 pub const FORWARDED: [&str; 2] = ["--app-windows", "--app"];
@@ -55,11 +60,12 @@ const PROBE_MOST_BYTES: u64 = 4096;
 /// An element of an application id may not start with a digit, and a machine's id may.
 const MACHINE_ELEMENT_PREFIX: &str = "m_";
 
-/// The application id of a machine's screen, which is one of a kind on the session's bus: a second
-/// start of the same machine's screen finds it there and hands over. A machine's id is lower-case
-/// letters, digits and dashes, and a dash is no part of an object path, so it becomes an underscore,
-/// which no id has.
-pub fn application_id(machine_id: &str) -> String {
+/// The name a machine's screen holds on the session's bus while it runs, one of a kind: a second start
+/// of the same machine's screen finds it there and hands over. The application id is the same for every
+/// screen, so the desktop sees one application; this name is what tells the machines apart. A
+/// machine's id is lower-case letters, digits and dashes. D-Bus advises against a dash in a name, so
+/// it becomes an underscore, which no id has.
+pub fn bus_name(machine_id: &str) -> String {
     let element: String = machine_id.chars().map(|letter| if letter == '-' { '_' } else { letter }).collect();
     format!("{WINDOW_APP_ID}.{MACHINE_ELEMENT_PREFIX}{element}")
 }
