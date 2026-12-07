@@ -1,0 +1,120 @@
+//! The service, the machine list and a machine's Overview: what every host shows.
+
+use super::{HardwareDraftVm, NetworkDraftVm, SharingVm, StorageVm};
+use std::sync::Arc;
+
+/// Overall backend service connection state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ServiceView {
+    /// Initial pipe connect in progress.
+    #[default]
+    Connecting,
+    /// Elevation/owner setup required before machines can be started.
+    NeedsOwner { note: String, action_label: String, busy: bool },
+    /// Service disconnected or unavailable.
+    ServiceAway { reason: String, retry_label: String },
+    /// Connected to the service.
+    Ready,
+}
+
+/// Lifecycle state shown on sidebar pills and hero cards.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum MachineStatus {
+    #[default]
+    Off,
+    Starting,
+    Running,
+    Stopping,
+    Installing {
+        percent: Option<u8>,
+        label: String,
+    },
+    NeedsSetup {
+        label: String,
+    },
+}
+
+impl MachineStatus {
+    /// Short status word rendered beside the status dot.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Off => "Off".into(),
+            Self::Starting => "Starting".into(),
+            Self::Running => "Running".into(),
+            Self::Stopping => "Stopping".into(),
+            Self::Installing { percent: Some(pct), .. } => format!("Installing · {pct}%"),
+            Self::Installing { percent: None, label } => label.clone(),
+            Self::NeedsSetup { label } => label.clone(),
+        }
+    }
+
+    /// Whether the status indicator should be styled green.
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Running | Self::Starting)
+    }
+
+    /// Whether the status indicator should be styled amber.
+    pub fn is_busy_or_warning(&self) -> bool {
+        matches!(self, Self::Stopping | Self::Installing { .. } | Self::NeedsSetup { .. })
+    }
+}
+
+/// Embedded Win32 RDP console window status for a machine.
+#[derive(Clone, Debug, Default)]
+pub struct ConsoleVm {
+    pub open: bool,
+    pub can_open: bool,
+    pub status: String,
+    pub ended: bool,
+    pub about: String,
+}
+
+/// Guest sign-in credentials displayed on Overview when requested.
+#[derive(Clone, Debug, Default)]
+pub struct CredentialsVm {
+    pub user: String,
+    pub password: String,
+}
+
+/// Complete view state for one virtual machine.
+#[derive(Clone, Debug, Default)]
+pub struct MachineVm {
+    pub name: String,
+    pub system_label: String,
+    pub short_tag: String,
+    pub is_windows: bool,
+    pub status: MachineStatus,
+    pub is_drive: bool,
+    pub can_start: bool,
+    pub can_stop: bool,
+    pub stop_label: String,
+    pub can_screen: bool,
+    pub can_rdp: bool,
+    pub rdp_note: String,
+    pub ssh_lines: Vec<(String, String)>,
+    pub credentials: Option<CredentialsVm>,
+    pub console: ConsoleVm,
+    pub graphics_summary: String,
+    pub graphics_detail: String,
+    pub preview_image: Option<Arc<gpui::Image>>,
+    pub preview_age: Option<String>,
+    pub compute_summary: String,
+    pub compute_detail: String,
+    pub network_summary: String,
+    pub network_detail: String,
+    pub access_summary: String,
+    pub access_detail: String,
+    pub needs_restart_banner: Option<String>,
+    pub install_step: Option<String>,
+    pub install_detail: Option<String>,
+    pub can_cancel_install: bool,
+    pub can_delete: bool,
+    pub can_assign_owner: bool,
+    pub activity_lines: Vec<String>,
+    pub log_problem_count: usize,
+    pub can_watch_again: bool,
+    pub sharing: SharingVm,
+    pub hardware: HardwareDraftVm,
+    pub network: NetworkDraftVm,
+    pub storage: StorageVm,
+}
