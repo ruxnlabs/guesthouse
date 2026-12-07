@@ -1,26 +1,31 @@
 # A test build of a pull request, for a tester to try before it's merged. A maintainer adds the label
-# test-build, and this builds the payload and the deb, rpm and pacman packages from the PR, puts them in
+# test-build, which test-build-label.yml turns into a run of this one, or runs this one with the PR's
+# number. It builds the payload and the deb, rpm and pacman packages from the PR, puts them in
 # pkg.ruxn.com/test/PR/ with SHA256SUMS, and says where in a comment. The label comes off again, and
 # adding it again builds again and replaces what's there. test-build-cleanup.yml removes them later.
 #
-# It runs as pull_request_target, so this file and the upload's steps are main's and never the PR's.
-# The PR's code runs in the build job only, with a read-only token and no secrets. The upload job never
-# checks out or runs anything of the PR's: it takes a few files of known names and kinds from the build,
-# and writes only under test/PR/, with a bucket token that lives in the test-builds environment, which
-# only main may use. A fork's PR isn't built: under pull_request_target its code would run in main's
-# context, where it could fill main's Actions cache.
+# It runs on workflow_dispatch, on main, so this file and the upload's steps are main's and never the
+# PR's. Only someone who can push here can start it. Which commit to build, and whether it's a fork's,
+# come from the API, not from whoever started it. The PR's code runs in the build job only, with a
+# read-only token and no secrets. The upload job never checks out or runs anything of the PR's: it
+# takes a few files of known names and kinds from the build, and writes only under test/PR/, with a
+# bucket token that lives in the test-builds environment, which only main may use. A fork's PR isn't
+# built: its code would run in main's context, where it could fill main's Actions cache.
 name: Test build
 
 on:
-  pull_request_target:
-    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: The pull request's number
+        required: true
+        type: string
 
 permissions:
   contents: read
 
-# Another label added meanwhile starts a run of its own, which mustn't stop this one.
 concurrency:
-  group: test-build-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
+  group: test-build-${{ inputs.pr }}
   cancel-in-progress: true
 
 env:
@@ -28,39 +33,41 @@ env:
 
 jobs:
   check:
-    name: who asked
-    if: github.event.label.name == 'test-build'
+    name: which PR
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
-      allowed: ${{ steps.who.outputs.allowed }}
-      same-repo: ${{ steps.who.outputs.same-repo }}
+      pr: ${{ steps.which.outputs.pr }}
+      sha: ${{ steps.which.outputs.sha }}
+      same-repo: ${{ steps.which.outputs.same-repo }}
     steps:
-      # The label is what starts it, so whoever added it must be able to push to this repository.
-      - id: who
+      - id: which
         env:
           GH_TOKEN: ${{ github.token }}
-          SENDER: ${{ github.event.sender.login }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR: ${{ inputs.pr }}
         run: |
-          permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$SENDER/permission" --jq .permission || echo none)
-          case $permission in
-            admin | maintain | write) echo "allowed=true" >>"$GITHUB_OUTPUT" ;;
-            *)
-              echo "$SENDER can't push here ($permission), so their label builds nothing."
-              echo "allowed=false" >>"$GITHUB_OUTPUT"
-              ;;
-          esac
-          if [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ]; then
-            echo "same-repo=true" >>"$GITHUB_OUTPUT"
-          else
-            echo "same-repo=false" >>"$GITHUB_OUTPUT"
-          fi
+          set -eu
+          printf '%s' "$PR" | grep -Eqx '[1-9][0-9]*' || { echo "::error::not a PR number: $PR"; exit 1; }
+          pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '[.state, .head.repo.full_name // "", .head.sha] | @tsv')
+          state=$(printf '%s' "$pull" | cut -f1)
+          head_repo=$(printf '%s' "$pull" | cut -f2)
+          sha=$(printf '%s' "$pull" | cut -f3)
+          [ "$state" = open ] || { echo "::error::#$PR is $state"; exit 1; }
+          printf '%s' "$sha" | grep -Eqx '[0-9a-f]{40}' || { echo "::error::not a commit: $sha"; exit 1; }
+          {
+            echo "pr=$PR"
+            echo "sha=$sha"
+            if [ "$head_repo" = "$GITHUB_REPOSITORY" ]; then echo "same-repo=true"; else echo "same-repo=false"; fi
+          } >>"$GITHUB_OUTPUT"
+          echo "#$PR at $sha, from $head_repo."
 
   build:
     name: build the PR
     needs: check
-    if: needs.check.outputs.allowed == 'true' && needs.check.outputs.same-repo == 'true'
+    if: needs.check.outputs.same-repo == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     permissions:
@@ -68,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ needs.check.outputs.sha }}
           persist-credentials: false
       # As payload.yml builds it. The source stage is a release's, and wants the Windows display driver.
       - name: Build QEMU, the bundled source, the app and the payload
@@ -76,7 +83,7 @@ jobs:
       # The package's own release is 0.PR, so a test build never sorts above the release it's built on.
       - name: Build the packages
         env:
-          PACKAGE_RELEASE: 0.${{ github.event.pull_request.number }}
+          PACKAGE_RELEASE: 0.${{ needs.check.outputs.pr }}
         run: |
           mkdir dist
           mv "$RUNNER_TEMP"/release/guesthouse-*-x86_64.tar.xz dist/
@@ -100,8 +107,8 @@ jobs:
     outputs:
       files: ${{ steps.check.outputs.files }}
     env:
-      # A number from GitHub's own event, and the only thing the bucket's keys are made from.
-      PR: ${{ github.event.pull_request.number }}
+      # A number checked by the check job, and the only thing the bucket's keys are made from.
+      PR: ${{ needs.check.outputs.pr }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -143,7 +150,7 @@ jobs:
           sha256sum -- $files >SHA256SUMS
           cat SHA256SUMS
           echo "files=SHA256SUMS$files" >>"$GITHUB_OUTPUT"
-      - name: Replace what's in test/${{ github.event.pull_request.number }}/
+      - name: Replace what's in test/${{ needs.check.outputs.pr }}/
         env:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -165,7 +172,7 @@ jobs:
   report:
     name: say where it is
     needs: [check, build, upload]
-    if: always() && needs.check.outputs.allowed == 'true'
+    if: always() && needs.check.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -174,8 +181,8 @@ jobs:
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-          SHA: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ needs.check.outputs.pr }}
+          SHA: ${{ needs.check.outputs.sha }}
           FILES: ${{ needs.upload.outputs.files }}
           UPLOADED: ${{ needs.upload.result }}
           SAME_REPO: ${{ needs.check.outputs.same-repo }}

@@ -1,0 +1,49 @@
+# Starts a test build when someone who can push here adds the label test-build to a pull request.
+# test-build.yml does the build. It runs on workflow_dispatch, on main, because its upload needs the
+# test-builds environment, which only main may use; it ran on pull_request_target until GitHub
+# blocked that by default in public repositories on 2 December 2026. A workflow's own token can
+# start another one only by workflow_dispatch, and only here, where a pull request from a branch of
+# this repository gets a token that can write. One from a fork gets a read-only token and isn't
+# built, as before; a maintainer can build it from a branch of this repository.
+name: Test build label
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  start:
+    name: start the test build
+    if: github.event.label.name == 'test-build'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          SENDER: ${{ github.event.sender.login }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          MAIN: ${{ github.event.repository.default_branch }}
+        run: |
+          set -eu
+          # The label is what starts it, so whoever added it must be able to push to this repository.
+          permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$SENDER/permission" --jq .permission || echo none)
+          case $permission in
+            admin | maintain | write) ;;
+            *)
+              echo "$SENDER can't push here ($permission), so their label builds nothing."
+              exit 0
+              ;;
+          esac
+          if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "This PR is from a fork, so there's no test build of it. A maintainer can build it from a branch of this repository."
+            exit 0
+          fi
+          gh workflow run test-build.yml --repo "$GITHUB_REPOSITORY" --ref "$MAIN" -f pr="$PR"
+          echo "Test build of #$PR started on $MAIN."
