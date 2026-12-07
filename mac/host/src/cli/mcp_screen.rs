@@ -39,7 +39,15 @@ pub(super) fn run(machines: &Path, machine: &Machine) -> Result<(), Problem> {
         return Err(Problem::Failed(format!("{} is {}, not running.", machine.name, st.state)));
     }
     let run_dir = store::run_folder(machines, &machine.id);
-    let qmp = machine.qmp.as_deref().map(PathBuf::from).unwrap_or_else(|| run_dir.join("qmp.sock"));
+    // A machine the agent starts: its control socket, which the agent only visits. Its input socket
+    // (`machine.qmp`) is held by the machine's window, and QEMU takes one client per socket, so a
+    // second client there is refused (2026-12-06). A machine run by hand: what its file names.
+    let qmp = machine
+        .launch
+        .as_ref()
+        .map(|launch| launch.control_socket.clone())
+        .or_else(|| machine.qmp.as_deref().map(PathBuf::from))
+        .unwrap_or_else(|| run_dir.join("qmp.sock"));
     let frames_service =
         machine.frames.clone().or_else(|| machine.launch.as_ref().map(|l| l.frame_name.clone()));
     let (width, height) = initial_dimensions(machine);
@@ -154,11 +162,14 @@ impl LocalScreenBackend for MacScreenBackend {
     fn input(&mut self, req: InputAsk) -> Result<usize, RpcError> {
         let steps =
             to_qmp(&req.actions, req.coord_space, self.width, self.height).map_err(RpcError::invalid)?;
+        // One conversation for the whole request: the pointer's states go as calls of their own,
+        // and a new connection for each can find QEMU not yet listening again.
+        let failed = |e: std::io::Error| RpcError::transport(format!("QMP input-send-event failed: {e}"));
+        let mut qmp = control::Session::open(&self.qmp).map_err(failed)?;
         for step in &steps {
             match step {
                 QmpStep::Events(events) => {
-                    control::call(&self.qmp, "input-send-event", Some(json!({ "events": events })))
-                        .map_err(|e| RpcError::transport(format!("QMP input-send-event failed: {e}")))?;
+                    qmp.call("input-send-event", Some(json!({ "events": events }))).map_err(failed)?;
                 }
                 QmpStep::Sleep(ms) => thread::sleep(Duration::from_millis(*ms)),
             }

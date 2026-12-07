@@ -198,7 +198,13 @@ pub fn to_evdev(
     Ok(out)
 }
 
-/// Converts MCP input actions into QEMU QMP `input-send-event` batches.
+/// QEMU's USB tablet reports its state once per `input-send-event`, so a press and a release in
+/// one call reach the guest as no change at all: a Windows guest saw the pointer move and never the
+/// click (2026-12-06). Each pointer state therefore goes in a call of its own, with this pause
+/// after it. Keys keep their batches, which the keyboard takes event by event.
+const QMP_POINTER_GAP_MS: u64 = 15;
+
+/// Converts MCP input actions into QEMU QMP `input-send-event` calls, one pointer state each.
 pub fn to_qmp(
     actions: &[InputAction],
     space: CoordSpace,
@@ -209,63 +215,43 @@ pub fn to_qmp(
     for action in actions {
         match action {
             InputAction::Move { x, y } => {
-                out.push(QmpStep::Events(qmp_abs_move(*x, *y, space, width, height)));
+                push_pointer(&mut out, qmp_abs_move(*x, *y, space, width, height));
             }
             InputAction::Click { x, y, button } => {
-                let mut ev = opt_qmp_move(*x, *y, space, width, height);
-                let b = qmp_button(*button);
-                ev.push(qmp_btn(b, true));
-                ev.push(qmp_btn(b, false));
-                out.push(QmpStep::Events(ev));
+                push_pointer(&mut out, opt_qmp_move(*x, *y, space, width, height));
+                push_presses(&mut out, qmp_button(*button), 1);
             }
             InputAction::DoubleClick { x, y, button } => {
-                let mut ev = opt_qmp_move(*x, *y, space, width, height);
-                let b = qmp_button(*button);
-                for _ in 0..2 {
-                    ev.push(qmp_btn(b, true));
-                    ev.push(qmp_btn(b, false));
-                }
-                out.push(QmpStep::Events(ev));
+                push_pointer(&mut out, opt_qmp_move(*x, *y, space, width, height));
+                push_presses(&mut out, qmp_button(*button), 2);
             }
             InputAction::MouseDown { x, y, button } => {
-                let mut ev = opt_qmp_move(*x, *y, space, width, height);
-                ev.push(qmp_btn(qmp_button(*button), true));
-                out.push(QmpStep::Events(ev));
+                push_pointer(&mut out, opt_qmp_move(*x, *y, space, width, height));
+                push_pointer(&mut out, vec![qmp_btn(qmp_button(*button), true)]);
             }
             InputAction::MouseUp { x, y, button } => {
-                let mut ev = opt_qmp_move(*x, *y, space, width, height);
-                ev.push(qmp_btn(qmp_button(*button), false));
-                out.push(QmpStep::Events(ev));
+                push_pointer(&mut out, opt_qmp_move(*x, *y, space, width, height));
+                push_pointer(&mut out, vec![qmp_btn(qmp_button(*button), false)]);
             }
             InputAction::Drag { from_x, from_y, to_x, to_y, button, steps } => {
                 let (sx, sy) = map_point(*from_x, *from_y, space, width, height);
                 let (ex, ey) = map_point(*to_x, *to_y, space, width, height);
                 let b = qmp_button(*button);
                 let n = steps.unwrap_or(8).clamp(1, 64);
-                let mut ev = qmp_abs_pixels(sx, sy, width, height);
-                ev.push(qmp_btn(b, true));
+                push_pointer(&mut out, qmp_abs_pixels(sx, sy, width, height));
+                push_pointer(&mut out, vec![qmp_btn(b, true)]);
                 for i in 1..=n {
                     let t = f64::from(i) / f64::from(n);
-                    ev.extend(qmp_abs_pixels(sx + (ex - sx) * t, sy + (ey - sy) * t, width, height));
+                    let (px, py) = (sx + (ex - sx) * t, sy + (ey - sy) * t);
+                    push_pointer(&mut out, qmp_abs_pixels(px, py, width, height));
                 }
-                ev.push(qmp_btn(b, false));
-                out.push(QmpStep::Events(ev));
+                push_pointer(&mut out, vec![qmp_btn(b, false)]);
             }
             InputAction::Scroll { dx, dy } => {
-                let mut ev = Vec::new();
-                for _ in 0..scroll_steps(*dy).unsigned_abs() {
-                    let b = if *dy < 0.0 { "wheel-up" } else { "wheel-down" };
-                    ev.push(qmp_btn(b, true));
-                    ev.push(qmp_btn(b, false));
-                }
-                for _ in 0..scroll_steps(*dx).unsigned_abs() {
-                    let b = if *dx < 0.0 { "wheel-left" } else { "wheel-right" };
-                    ev.push(qmp_btn(b, true));
-                    ev.push(qmp_btn(b, false));
-                }
-                if !ev.is_empty() {
-                    out.push(QmpStep::Events(ev));
-                }
+                let b = if *dy < 0.0 { "wheel-up" } else { "wheel-down" };
+                push_presses(&mut out, b, scroll_steps(*dy).unsigned_abs() as usize);
+                let b = if *dx < 0.0 { "wheel-left" } else { "wheel-right" };
+                push_presses(&mut out, b, scroll_steps(*dx).unsigned_abs() as usize);
             }
             InputAction::Key { key } => {
                 let q = qmp_key(key).ok_or_else(|| format!("unknown key '{key}'"))?;
@@ -358,6 +344,22 @@ fn qmp_button(b: MouseButton) -> &'static str {
         MouseButton::Left | MouseButton::Back => "left",
         MouseButton::Right | MouseButton::Forward => "right",
         MouseButton::Middle => "middle",
+    }
+}
+
+/// One pointer state in a call of its own, then the pause (`QMP_POINTER_GAP_MS`).
+fn push_pointer(out: &mut Vec<QmpStep>, events: Vec<Value>) {
+    if !events.is_empty() {
+        out.push(QmpStep::Events(events));
+        out.push(QmpStep::Sleep(QMP_POINTER_GAP_MS));
+    }
+}
+
+/// Presses and releases `button` `count` times, each press and each release a state of its own.
+fn push_presses(out: &mut Vec<QmpStep>, button: &str, count: usize) {
+    for _ in 0..count {
+        push_pointer(out, vec![qmp_btn(button, true)]);
+        push_pointer(out, vec![qmp_btn(button, false)]);
     }
 }
 
@@ -625,5 +627,58 @@ mod tests {
         assert_eq!(evs.len(), 4);
         assert_eq!(evs[0]["data"]["key"]["data"], "meta_l");
         assert_eq!(evs[1]["data"]["key"]["data"], "ret");
+    }
+
+    /// The pointer's calls: only events, never two button states in one call.
+    fn qmp_calls(steps: &[QmpStep]) -> Vec<&Vec<Value>> {
+        steps.iter().filter_map(|s| if let QmpStep::Events(e) = s { Some(e) } else { None }).collect()
+    }
+
+    fn buttons_in(events: &[Value]) -> usize {
+        events.iter().filter(|e| e["type"] == "btn").count()
+    }
+
+    #[test]
+    fn qmp_click_sends_move_press_and_release_in_calls_of_their_own() {
+        let steps = to_qmp(
+            &[InputAction::Click { x: Some(418.0), y: Some(684.0), button: MouseButton::Left }],
+            CoordSpace::Pixels,
+            1280,
+            708,
+        )
+        .unwrap();
+        let calls = qmp_calls(&steps);
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].iter().all(|e| e["type"] == "abs"));
+        assert_eq!(calls[1], &vec![qmp_btn("left", true)]);
+        assert_eq!(calls[2], &vec![qmp_btn("left", false)]);
+        assert!(steps.contains(&QmpStep::Sleep(QMP_POINTER_GAP_MS)));
+    }
+
+    #[test]
+    fn qmp_double_click_drag_and_scroll_never_share_a_call_between_button_states() {
+        let steps = to_qmp(
+            &[
+                InputAction::DoubleClick { x: None, y: None, button: MouseButton::Left },
+                InputAction::Drag {
+                    from_x: 10.0,
+                    from_y: 10.0,
+                    to_x: 100.0,
+                    to_y: 50.0,
+                    button: MouseButton::Left,
+                    steps: Some(4),
+                },
+                InputAction::Scroll { dx: 0.0, dy: 240.0 },
+            ],
+            CoordSpace::Pixels,
+            1280,
+            800,
+        )
+        .unwrap();
+        let calls = qmp_calls(&steps);
+        assert!(calls.iter().all(|c| buttons_in(c) <= 1));
+        assert!(calls.iter().all(|c| buttons_in(c) == 0 || c.len() == 1));
+        let presses = calls.iter().filter(|c| c.first().is_some_and(|e| e["data"]["down"] == true)).count();
+        assert!(presses >= 4, "two clicks, a drag and at least one wheel step: {presses}");
     }
 }

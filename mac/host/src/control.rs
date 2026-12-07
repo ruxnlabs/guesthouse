@@ -5,6 +5,7 @@
 use crate::link::{CAPABILITIES, HANDSHAKE_TIMEOUT, WRITE_TIMEOUT, connect_long, read_line, refused};
 use serde_json::{Value, json};
 use std::io::{self, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 /// Connects, does the handshake, and runs `command` (a QMP command name such as
@@ -56,25 +57,54 @@ fn drive_bytes(stats: &Value, device: &str, field: &str) -> Option<u64> {
         .as_u64()
 }
 
+/// A conversation kept open for several requests in turn: for input that must reach the guest as
+/// separate calls, where a new connection for each would find QEMU not yet listening again (a
+/// for example a pointer click as three calls). Dropped, it leaves.
+pub struct Session {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+}
+
+impl Session {
+    /// Connects and does the greeting and the capabilities.
+    pub fn open(socket: &Path) -> io::Result<Self> {
+        let stream = connect_long(socket)?;
+        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+        let mut reader = BufReader::new(stream.try_clone()?);
+        if !read_line(&mut reader)?.contains("\"QMP\"") {
+            return Err(refused("no QMP greeting"));
+        }
+        (&stream).write_all(CAPABILITIES.as_bytes())?;
+        answer(&mut reader)?;
+        Ok(Self { stream, reader })
+    }
+
+    /// Runs `command` with optional `arguments` and returns its `return` value.
+    pub fn call(&mut self, command: &str, arguments: Option<Value>) -> io::Result<Value> {
+        let request = match arguments {
+            Some(args) => json!({ "execute": command, "arguments": args }),
+            None => json!({ "execute": command }),
+        };
+        self.send(&request)
+    }
+
+    fn send(&mut self, request: &Value) -> io::Result<Value> {
+        (&self.stream).write_all(format!("{request}\r\n").as_bytes())?;
+        answer(&mut self.reader)
+    }
+}
+
 /// One conversation: the greeting, the capabilities, and the one `request` if there is one;
 /// the `return` it is answered with comes back.
 fn exchange(socket: &Path, request: Option<Value>) -> io::Result<Option<Value>> {
-    let stream = connect_long(socket)?;
-    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    if !read_line(&mut reader)?.contains("\"QMP\"") {
-        return Err(refused("no QMP greeting"));
-    }
-    (&stream).write_all(CAPABILITIES.as_bytes())?;
-    answer(&mut reader)?;
+    let mut session = Session::open(socket)?;
     let Some(request) = request else {
         return Ok(None);
     };
     let quitting = request["execute"] == "quit";
-    (&stream).write_all(format!("{request}\r\n").as_bytes())?;
     // `quit` may close the socket before it answers, which is as good as an answer.
-    match answer(&mut reader) {
+    match session.send(&request) {
         Err(error) if quitting && error.kind() == io::ErrorKind::ConnectionRefused => Ok(None),
         other => other.map(Some),
     }
