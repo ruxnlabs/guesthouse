@@ -3405,6 +3405,7 @@ dependencies = [
  "gpui",
  "raw-window-handle",
  "serde",
+ "unicode-segmentation",
  "windows-sys 0.61.2",
 ]
 

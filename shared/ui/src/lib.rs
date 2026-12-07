@@ -9,6 +9,8 @@ pub mod components;
 #[cfg(any(windows, target_os = "linux"))]
 mod fields;
 #[cfg(any(windows, target_os = "linux"))]
+mod line_edit;
+#[cfg(any(windows, target_os = "linux"))]
 pub mod modals;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod model;
@@ -32,6 +34,8 @@ pub mod tab_sharing;
 pub mod tab_storage;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod tabs;
+#[cfg(any(windows, target_os = "linux"))]
+mod text_field;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod text_input;
 pub mod theme;

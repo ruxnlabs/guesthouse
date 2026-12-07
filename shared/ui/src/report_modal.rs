@@ -12,7 +12,7 @@ use gpui::{
 /// Renders the Problem Report modal sheet.
 pub fn render_report_modal(
     rep: &ReportVm,
-    focus: FieldFocus,
+    focus: &FieldFocus,
     p: &Palette,
     on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,

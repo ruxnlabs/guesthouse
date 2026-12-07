@@ -1,11 +1,12 @@
 //! Reusable GPUI primitives shared across views, tabs, and modal sheets.
 
 use crate::model::{AppModel, UiAction};
+use crate::text_field::FieldText;
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::Palette;
 use gpui::{
-    AnyElement, ClickEvent, CursorStyle, Div, FontWeight, InteractiveElement, ParentElement, Rgba,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, ClickEvent, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Rgba, SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
 };
 
 /// Visual tone for an interactive button.
@@ -284,20 +285,20 @@ pub fn text_field_box(
     field: TextFieldId,
     value: &str,
     placeholder: &str,
-    focus: FieldFocus,
+    focus: &FieldFocus,
     p: &Palette,
     on_focus: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
     let focused = focus.active == Some(field);
     let border = if focused { p.accent } else { p.border_strong };
-    let display = if value.is_empty() {
-        placeholder.to_string()
-    } else if focused && focus.select_all {
-        format!("[{value}]")
-    } else if focused {
-        format!("{value}|")
-    } else {
-        value.to_string()
+    // The focused field draws its line itself, with the caret, the selection and what an input
+    // method is composing; the others show their value, or the placeholder.
+    let text: AnyElement = match &focus.edit {
+        Some((edit, view)) if focused => {
+            FieldText::new(edit.clone(), view.clone(), placeholder, p).into_any_element()
+        }
+        _ if value.is_empty() => placeholder.to_string().into_any_element(),
+        _ => value.to_string().into_any_element(),
     };
 
     div()
@@ -316,7 +317,7 @@ pub fn text_field_box(
         .text_size(px(13.0))
         .text_color(if value.is_empty() { p.muted } else { p.text })
         .on_click(move |_, window, cx| on_focus(field, window, cx))
-        .child(display)
+        .child(text)
 }
 
 /// Inline informational or error callout banner.

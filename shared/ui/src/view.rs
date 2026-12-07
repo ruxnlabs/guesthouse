@@ -5,6 +5,7 @@ use crate::areas::{self, PageCx};
 use crate::client_frame::framed;
 use crate::components::{BtnKind, DivWhenExt, card, clickable_btn, notice_banner};
 use crate::fields;
+use crate::line_edit::{EditMods, KeyEditOutcome, LineEdit};
 use crate::modals::{render_confirm_dialog, render_more_menu, render_palette_modal, render_settings_modal};
 use crate::model::{AppModel, ServiceView, TabId, UiAction};
 use crate::new_machine_modal::render_new_machine_modal;
@@ -12,24 +13,29 @@ use crate::overview::render_overview;
 use crate::report_modal::render_report_modal;
 use crate::sidebar::render_sidebar;
 use crate::tabs::{render_hardware, render_network, render_sharing, render_storage};
-use crate::text_input::{FieldFocus, KeyEditOutcome, TextFieldId, apply_key_edit};
+use crate::text_field::FieldLayout;
+use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::{BackdropMode, Palette};
 use crate::titlebar::render_titlebar;
 use gpui::{
-    Context, Div, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
+    ClipboardItem, Context, Div, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Main root entity rendered inside the GPUI window.
 pub struct GuesthouseView {
     pub(crate) model: AppModel,
-    on_action: Arc<dyn Fn(UiAction) + Send + Sync>,
-    focus_handle: FocusHandle,
-    active_field: Option<TextFieldId>,
-    select_all: bool,
-    local_texts: HashMap<TextFieldId, String>,
+    pub(crate) on_action: Arc<dyn Fn(UiAction) + Send + Sync>,
+    pub(crate) focus_handle: FocusHandle,
+    /// The field with the caret, and its line as it stands.
+    pub(crate) active_field: Option<TextFieldId>,
+    pub(crate) edit: LineEdit,
+    /// The line was typed in since the field was focused: it, not the host's value, is the text.
+    pub(crate) dirty: bool,
+    /// Where the line was last drawn, for the input method and the mouse (`text_field.rs`).
+    pub(crate) field_layout: Option<FieldLayout>,
+    pub(crate) dragging: bool,
     last_backdrop: BackdropMode,
 }
 
@@ -46,8 +52,10 @@ impl GuesthouseView {
             on_action,
             focus_handle: cx.focus_handle(),
             active_field: None,
-            select_all: false,
-            local_texts: HashMap::new(),
+            edit: LineEdit::default(),
+            dirty: false,
+            field_layout: None,
+            dragging: false,
             last_backdrop,
         }
     }
@@ -63,20 +71,19 @@ impl GuesthouseView {
             window.set_background_appearance(next.backdrop.window_background());
         }
 
-        if let Some(field) = self.active_field
-            && let Some(local) = self.local_texts.get(&field)
-        {
-            fields::write(&mut next, field, local.clone());
-        } else {
-            self.local_texts.clear();
+        // What was typed stays until the field loses the caret; until then the host's value shows.
+        if let Some(field) = self.active_field {
+            if self.dirty {
+                fields::write(&mut next, field, self.edit.text.clone());
+            } else if self.edit.marked.is_none() {
+                self.edit.set_text(fields::read(&next, field));
+            }
         }
 
         if next.palette.open && !self.model.palette.open {
-            self.active_field = Some(TextFieldId::PaletteSearch);
-            self.select_all = false;
+            self.start_edit(TextFieldId::PaletteSearch, next.palette.query.clone());
         } else if next.new_machine.open && !self.model.new_machine.open {
-            self.active_field = Some(TextFieldId::NewMachineName);
-            self.select_all = false;
+            self.start_edit(TextFieldId::NewMachineName, next.new_machine.name.clone());
         } else if !next.palette.open
             && !next.new_machine.open
             && !next.report.open
@@ -98,12 +105,39 @@ impl GuesthouseView {
                 )
             )
         {
-            self.active_field = None;
-            self.select_all = false;
-            self.local_texts.clear();
+            self.end_edit();
         }
 
         self.model = next;
+    }
+
+    /// Gives `field` the caret, at the end of its value in `model`. Nothing if it has it already.
+    pub(crate) fn start_edit(&mut self, field: TextFieldId, value: String) {
+        if self.active_field == Some(field) {
+            return;
+        }
+        self.active_field = Some(field);
+        self.edit = LineEdit::new(value);
+        self.dirty = false;
+        self.field_layout = None;
+    }
+
+    fn end_edit(&mut self) {
+        self.active_field = None;
+        self.edit = LineEdit::default();
+        self.dirty = false;
+        self.field_layout = None;
+    }
+
+    /// The line changed for good (not while composing): the model keeps it and the host hears it.
+    pub(crate) fn commit_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(field) = self.active_field {
+            self.dirty = true;
+            let value = self.edit.text.clone();
+            fields::write(&mut self.model, field, value.clone());
+            (self.on_action)(UiAction::TextChanged { field, value });
+        }
+        cx.notify();
     }
 
     fn emit_action(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -141,8 +175,7 @@ impl GuesthouseView {
             }
             UiAction::OpenPalette => {
                 self.model.palette.open = true;
-                self.active_field = Some(TextFieldId::PaletteSearch);
-                self.select_all = false;
+                self.start_edit(TextFieldId::PaletteSearch, self.model.palette.query.clone());
                 window.focus(&self.focus_handle);
                 cx.notify();
             }
@@ -153,9 +186,7 @@ impl GuesthouseView {
                 self.model.report.open = false;
                 self.model.dialog = None;
                 self.model.more_menu_open = false;
-                self.active_field = None;
-                self.select_all = false;
-                self.local_texts.clear();
+                self.end_edit();
                 cx.notify();
             }
             _ => {}
@@ -165,60 +196,61 @@ impl GuesthouseView {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
-        let ctrl = event.keystroke.modifiers.control;
-        let alt = event.keystroke.modifiers.alt;
+        let m = &event.keystroke.modifiers;
+        let mods = EditMods { ctrl: m.control, shift: m.shift, alt: m.alt };
 
-        if ctrl && !alt && key == "k" {
+        if mods.ctrl && !mods.alt && key == "k" {
             self.emit_action(UiAction::OpenPalette, window, cx);
+            cx.stop_propagation();
             return;
         }
 
-        if self.model.palette.open {
-            if key == "up" || key == "down" {
-                let delta = if key == "up" { -1 } else { 1 };
-                self.emit_action(UiAction::PaletteMove(delta), window, cx);
-                return;
-            }
-            if key == "enter" {
-                self.emit_action(UiAction::PaletteRunSelected, window, cx);
-                return;
-            }
+        if self.model.palette.open && matches!(key, "up" | "down" | "enter") {
+            let action = match key {
+                "up" => UiAction::PaletteMove(-1),
+                "down" => UiAction::PaletteMove(1),
+                _ => UiAction::PaletteRunSelected,
+            };
+            self.emit_action(action, window, cx);
+            cx.stop_propagation();
+            return;
         }
 
-        if let Some(field) = self.active_field {
-            let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
-            let mut buf = fields::read(&self.model, field);
-            match apply_key_edit(
-                &mut buf,
-                &mut self.select_all,
-                key,
-                event.keystroke.key_char.as_deref(),
-                ctrl,
-                alt,
-                clipboard.as_deref(),
-            ) {
-                KeyEditOutcome::Changed => {
-                    self.local_texts.insert(field, buf.clone());
-                    fields::write(&mut self.model, field, buf.clone());
-                    (self.on_action)(UiAction::TextChanged { field, value: buf });
-                    cx.notify();
-                }
-                KeyEditOutcome::Handled => {
-                    cx.notify();
-                }
-                KeyEditOutcome::Submit => {
-                    if let Some(action) = fields::submit(field) {
-                        self.emit_action(action, window, cx);
-                    }
-                }
-                KeyEditOutcome::Escape => {
-                    self.emit_action(UiAction::CloseModal, window, cx);
-                }
-                KeyEditOutcome::Ignored => {}
+        let Some(field) = self.active_field else {
+            if key == "escape" {
+                self.emit_action(UiAction::CloseModal, window, cx);
             }
-        } else if key == "escape" {
-            self.emit_action(UiAction::CloseModal, window, cx);
+            return;
+        };
+        // Editing keys are handled here and go no further. A printable key goes on to the
+        // platform, which hands its text (or an input method's) to the input handler.
+        match self.edit.key(key, mods) {
+            KeyEditOutcome::Ignored => return,
+            KeyEditOutcome::Changed => self.commit_edit(cx),
+            KeyEditOutcome::Moved => cx.notify(),
+            KeyEditOutcome::Copy(text) => {
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            KeyEditOutcome::Cut(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.commit_edit(cx);
+            }
+            KeyEditOutcome::Paste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.edit.insert(&text);
+                    self.commit_edit(cx);
+                }
+            }
+            KeyEditOutcome::Submit => {
+                if let Some(action) = fields::submit(field) {
+                    self.emit_action(action, window, cx);
+                }
+            }
+            KeyEditOutcome::Escape => self.emit_action(UiAction::CloseModal, window, cx),
         }
+        cx.stop_propagation();
     }
 }
 
@@ -248,13 +280,15 @@ impl Render for GuesthouseView {
             }) as Box<dyn Fn(UiAction, &mut Window, &mut gpui::App)>
         };
 
-        let focus = FieldFocus { active: self.active_field, select_all: self.select_all };
+        let focus = FieldFocus {
+            active: self.active_field,
+            edit: self.active_field.map(|_| (self.edit.clone(), entity.clone())),
+        };
         let on_focus_field = Arc::new({
             let ent = entity_focus.clone();
             move |field: TextFieldId, win: &mut Window, app: &mut gpui::App| {
                 ent.update(app, |view, view_cx| {
-                    view.active_field = Some(field);
-                    view.select_all = false;
+                    view.start_edit(field, fields::read(&view.model, field));
                     win.focus(&view.focus_handle);
                     view_cx.notify();
                 });
@@ -351,9 +385,9 @@ impl Render for GuesthouseView {
                         TabId::Sharing => render_sharing(&self.model.host, m, &p, emit_factory),
                         TabId::Hardware => render_hardware(m, &p, emit_factory),
                         TabId::Network => {
-                            render_network(&self.model, m, focus, &p, focus_cb.clone(), emit_factory)
+                            render_network(&self.model, m, &focus, &p, focus_cb.clone(), emit_factory)
                         }
-                        TabId::Storage => render_storage(m, focus, &p, focus_cb.clone(), emit_factory),
+                        TabId::Storage => render_storage(m, &focus, &p, focus_cb.clone(), emit_factory),
                         // Pages only other hosts have: what is on them comes from the areas.
                         TabId::Display | TabId::Devices | TabId::Apps | TabId::Advanced => page_column(),
                     };
@@ -391,20 +425,20 @@ impl Render for GuesthouseView {
         let modal_node: Option<Div> = if let Some(dlg) = &self.model.dialog {
             Some(render_confirm_dialog(dlg, &p, emit_factory))
         } else if self.model.palette.open {
-            Some(render_palette_modal(&self.model.palette, focus, &p, focus_cb.clone(), emit_factory))
+            Some(render_palette_modal(&self.model.palette, &focus, &p, focus_cb.clone(), emit_factory))
         } else if self.model.new_machine.open {
             Some(render_new_machine_modal(
                 &self.model.host,
                 &self.model.new_machine,
-                focus,
+                &focus,
                 &p,
                 focus_cb.clone(),
                 emit_factory,
             ))
         } else if self.model.settings.open {
-            Some(render_settings_modal(&self.model, &self.model.settings, focus, &p, focus_cb, emit_factory))
+            Some(render_settings_modal(&self.model, &self.model.settings, &focus, &p, focus_cb, emit_factory))
         } else if self.model.report.open {
-            Some(render_report_modal(&self.model.report, focus, &p, focus_cb, emit_factory))
+            Some(render_report_modal(&self.model.report, &focus, &p, focus_cb, emit_factory))
         } else {
             areas::modal(&self.model, &page_cx)
         };

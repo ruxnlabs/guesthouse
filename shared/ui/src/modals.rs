@@ -12,7 +12,7 @@ use gpui::{
 /// Renders the Ctrl+K command palette overlay.
 pub fn render_palette_modal(
     pal: &PaletteVm,
-    focus: FieldFocus,
+    focus: &FieldFocus,
     p: &Palette,
     on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
@@ -129,7 +129,7 @@ pub fn render_palette_modal(
 pub fn render_settings_modal(
     model: &AppModel,
     st: &SettingsVm,
-    focus: FieldFocus,
+    focus: &FieldFocus,
     p: &Palette,
     on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,

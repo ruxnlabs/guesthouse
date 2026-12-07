@@ -107,7 +107,7 @@ impl PageCx<'_> {
         placeholder: &str,
     ) -> Stateful<Div> {
         let on_focus = self.on_focus.clone();
-        text_field_box(id, field, value, placeholder, *self.focus, self.p, move |field, window, cx| {
+        text_field_box(id, field, value, placeholder, self.focus, self.p, move |field, window, cx| {
             on_focus(field, window, cx)
         })
     }

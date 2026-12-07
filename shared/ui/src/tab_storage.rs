@@ -12,7 +12,7 @@ use gpui::{Div, IntoElement, ParentElement, SharedString, Styled, div, px};
 /// Renders the Storage tab without misplaced installer or machine lifecycle actions.
 pub fn render_storage(
     m: &MachineVm,
-    focus: FieldFocus,
+    focus: &FieldFocus,
     p: &Palette,
     on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,

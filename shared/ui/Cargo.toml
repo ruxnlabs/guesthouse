@@ -9,6 +9,8 @@ license.workspace = true
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+# A text field moves and deletes by what shows as one character, as GPUI's own input example does.
+unicode-segmentation = "1"
 
 [target.'cfg(windows)'.dependencies]
 gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }

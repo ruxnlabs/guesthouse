@@ -108,7 +108,7 @@ pub fn render_drive_section(
 /// Renders GPU card selection, TPM/Network toggles, and initial Shared Folder configuration.
 pub fn render_graphics_and_devices(
     nm: &NewMachineVm,
-    focus: FieldFocus,
+    focus: &FieldFocus,
     p: &Palette,
     on_focus_field: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + Clone + 'static,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
