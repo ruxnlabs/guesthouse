@@ -57,8 +57,9 @@ static unsigned int kosm_display;
 /* Whether the helper is to be all of the display now. */
 static bool kosm_display_wants_all(struct pvg_kosm *kosm)
 {
-	return READ_ONCE(kosm_display) >= 2 && kosm && kosm->display &&
-	       kosm->display_all && !kosm_helper_gone(kosm);
+	/* The device with Kosmodrom alone has no other display to leave it to. */
+	return kosm && (READ_ONCE(kosm_display) >= 2 || kosm->pvg->kosm_only) &&
+	       kosm->display && kosm->display_all && !kosm_helper_gone(kosm);
 }
 
 /*
@@ -186,7 +187,7 @@ int pvg_kosm_display_show(struct pvg_device *pvg, struct pvg_surface *surface, b
 	u64 refused, seq;
 	int ret;
 
-	if (!READ_ONCE(kosm_display) || !kosm || !kosm->display)
+	if (!kosm || !kosm->display || (!READ_ONCE(kosm_display) && !pvg->kosm_only))
 		return -EOPNOTSUPP;
 	if (kosm_helper_gone(kosm))
 		return -ENODEV;
@@ -196,7 +197,7 @@ int pvg_kosm_display_show(struct pvg_device *pvg, struct pvg_surface *surface, b
 		kosm->shows_refused++;
 		/* The device shows this one, and tells the helper the picture's
 		 * size on the way. */
-		if (!any || ++kosm->refused_run >= KOSM_REFUSED_RUN) {
+		if (!pvg->kosm_only && (!any || ++kosm->refused_run >= KOSM_REFUSED_RUN)) {
 			kosm->refused_run = 0;
 			kosm->shows_device++;
 			return -EAGAIN;
@@ -282,7 +283,9 @@ void pvg_kosm_display_unshow(struct pvg_device *pvg, const struct pvg_surface *s
 		.mapping_id = surface->id,
 	};
 
-	if (!kosm || !kosm->display_all || !surface->id || kosm_helper_gone(kosm))
+	/* One the helper keeps itself is told given up by its free. */
+	if (!kosm || !kosm->display_all || !surface->id ||
+	    (surface->id & PVG_SURFACE_OWN) || kosm_helper_gone(kosm))
 		return;
 	if (!kosm_kring_put(kosm, &record, sizeof(record), NULL))
 		WRITE_ONCE(kosm->unshows, kosm->unshows + 1);

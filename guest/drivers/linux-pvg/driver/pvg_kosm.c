@@ -3,7 +3,7 @@
  * Kosmodrom, the second way to the Mac's GPU: a process's KosmicKrisp
  * writes its records into memory the Mac's helper reads in place (Mesa's
  * src/kosmickrisp/bridge/remote/PROTOCOL.md; the bytes are kosm_protocol.h
- * beside this file, a copy of Mesa's, protocol version 1.7). The guest
+ * beside this file, a copy of Mesa's, protocol version 1.9). The guest
  * kernel's part is pvg_kosm*.c; this file is the device:
  *
  *  - at probe, BAR 4 of the PCI function (QEMU's pvg-fwd has it when the
@@ -192,6 +192,7 @@ static irqreturn_t pvg_kosm_irq(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 	pvg_kosm_display_irq(kosm);
+	pvg_kosm_surfaces_irq(kosm);
 	if (!list_empty(&kosm->reap))
 		mod_delayed_work(system_wq, &kosm->reap_work, 0);
 	spin_lock(&kosm->ctx_lock);
@@ -350,6 +351,13 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 	kosm->doorbell_phys = pci_resource_start(pdev, KOSM_BAR);
 	if (readl(kosm->bar + KOSM_REG_ID) != KOSM_ID_VALUE)
 		return 0;
+	/*
+	 * The firmware's picture on the device with Kosmodrom alone lies in
+	 * guest memory the helper reads: turned off, so that the helper reads
+	 * no more of memory that is the kernel's again.
+	 */
+	if (pvg->kosm_only && pvg->firmware)
+		writel(0, kosm->bar + KOSM_REG_FB_ON);
 	status = readl(kosm->bar + KOSM_REG_STATUS);
 	if (!(status & KOSM_STATUS_READY) || (status & KOSM_STATUS_GONE)) {
 		dev_info(&pdev->dev, "kosm: the helper does not take it (status %#x)\n", status);
@@ -413,10 +421,12 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 		goto none;
 	}
 	pvg_kosm_display_init(kosm);
+	pvg_kosm_surfaces_init(kosm);
 	pvg->kosm = kosm;
 	dev_info(&pdev->dev, "kosm: up, helper %u.%u, epoch %u%s, answered in %u ms\n",
 		 kosm->helper_version >> 16, kosm->helper_version & 0xffff, kosm->helper_epoch,
-		 kosm->display_all ? ", can be the whole display" :
+		 kosm->display_all ? (kosm->surfaces ? ", can be the whole display and keep surfaces" :
+				      ", can be the whole display") :
 		 kosm->display ? ", shows surfaces" : "",
 		 jiffies_to_msecs(jiffies - (until - msecs_to_jiffies(KOSM_MAGIC_WAIT_MS))));
 	return 0;
@@ -433,6 +443,8 @@ void pvg_kosm_remove(struct pvg_device *pvg)
 
 	if (!kosm)
 		return;
+	/* While vector 2 still comes: the helper's last answers. */
+	pvg_kosm_surfaces_exit(kosm);
 	free_irq(kosm->irq, kosm);
 	cancel_delayed_work_sync(&kosm->fence_work);
 	cancel_delayed_work_sync(&kosm->reap_work);
@@ -555,6 +567,7 @@ void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg)
 	seq_printf(m, "kosm: the Mac holds %llu bytes for all contexts, %llu of them private\n",
 		   READ_ONCE(kosm->dev->allocated_bytes), READ_ONCE(kosm->dev->private_bytes));
 	pvg_kosm_display_debug(m, kosm);
+	pvg_kosm_surfaces_debug(m, kosm);
 	for (open = 0; open < KOSM_MAX_CONTEXTS; open++)
 		kosm_show_ctx(m, kosm, open);
 }

@@ -332,6 +332,12 @@ struct pvg_device {
 	struct pvg_cursor_counts cursors;
 
 	struct pci_dev *pdev;
+	/*
+	 * The device has Kosmodrom's part alone (pvg_pci.c): no registers of
+	 * the paravirtualized graphics device, no ring, no mapper and no
+	 * display of the device's. regs is then NULL.
+	 */
+	bool kosm_only;
 	void __iomem *regs;
 	unsigned int vectors;		/* MSI vectors granted */
 	/* Kosmodrom, where the device has it (pvg_kosm.c), else NULL. */
@@ -442,14 +448,16 @@ static inline struct pvg_device *to_pvg(struct drm_device *drm)
 	return container_of(drm, struct pvg_device, drm);
 }
 
+/* The device with Kosmodrom alone has no such registers: they read 0. */
 static inline u32 pvg_read(struct pvg_device *pvg, u32 reg)
 {
-	return readl(pvg->regs + reg);
+	return pvg->regs ? readl(pvg->regs + reg) : 0;
 }
 
 static inline void pvg_write(struct pvg_device *pvg, u32 reg, u32 value)
 {
-	writel(value, pvg->regs + reg);
+	if (pvg->regs)
+		writel(value, pvg->regs + reg);
 }
 
 /* A block of device pages: zeroed, contiguous, aligned to 16 KiB. */
@@ -532,6 +540,7 @@ void pvg_child_irq(struct pvg_device *pvg);
 extern const struct drm_driver pvg_drm_driver;
 extern const struct pvg_scanout_ops pvg_efb_ops;
 extern const struct pvg_scanout_ops pvg_mapper_ops;
+extern const struct pvg_scanout_ops pvg_kosm_scanout_ops;
 void pvg_mapper_scanout_resume(struct pvg_device *pvg);
 int pvg_kms_init(struct pvg_device *pvg, const char *path);
 void pvg_kms_exit(struct pvg_device *pvg);
@@ -558,7 +567,12 @@ struct pvg_surface {
 	struct page **pages;
 	void *vaddr;		/* all of it in one piece, for the kernel */
 	struct page *list_page;	/* names the device pages for the device */
-	u32 id;			/* the mapping id, 0 while not mapped */
+	/*
+	 * The mapping id, 0 while not mapped: the mapper's, or with
+	 * KOSM_SURFACE_OWN (bit 31) the id of a surface Kosmodrom's helper
+	 * keeps itself (pvg_kosm_surface.c).
+	 */
+	u32 id;
 	bool kosm_shown;	/* shown through Kosmodrom: the helper may keep a use of it */
 	struct list_head link;	/* among the mapper's surfaces while mapped */
 	/*
@@ -568,13 +582,26 @@ struct pvg_surface {
 	unsigned long held_retry;
 	unsigned int held_pause;
 	bool held_swap;		/* it has asked for a frame of the device's */
+	/*
+	 * One the helper keeps itself: the table that names its pages for
+	 * the helper, and once it is given up its K_SURFACE_FREE's free_seq
+	 * (0 while that record waits for room). link is then among the
+	 * surfaces that wait for the helper's answer.
+	 */
+	struct page *table_pages;
+	size_t table_bytes;
+	u64 kosm_free_seq;
 };
+
+/* A surface's id that is not the mapper's: KOSM_SURFACE_OWN of kosm_protocol.h. */
+#define PVG_SURFACE_OWN	0x80000000u
 
 int pvg_mapper_init(struct pvg_device *pvg);
 void pvg_mapper_fini(struct pvg_device *pvg);
 struct pvg_surface *pvg_surface_create(struct pvg_device *pvg, u32 width,
 				       u32 height);
 void pvg_surface_destroy(struct pvg_device *pvg, struct pvg_surface *surface);
+void pvg_surface_release(struct pvg_surface *surface);
 int pvg_surface_map(struct pvg_device *pvg, struct pvg_surface *surface);
 int pvg_surface_unmap(struct pvg_device *pvg, struct pvg_surface *surface);
 void pvg_surface_reap(struct pvg_device *pvg);
@@ -665,6 +692,10 @@ int pvg_kosm_display_cursor(struct pvg_device *pvg, bool shown, s32 x, s32 y,
 			    const void *pixels, unsigned int pitch, u32 width,
 			    u32 height, u32 hot_x, u32 hot_y);
 void pvg_kosm_display_unshow(struct pvg_device *pvg, const struct pvg_surface *surface);
+/* Surfaces the helper keeps itself, with no mapper (pvg_kosm_surface.c). */
+bool pvg_kosm_surfaces(struct pvg_device *pvg);
+int pvg_kosm_surface_map(struct pvg_device *pvg, struct pvg_surface *surface);
+void pvg_kosm_surface_destroy(struct pvg_device *pvg, struct pvg_surface *surface);
 extern const struct attribute_group *pvg_kosm_groups[];
 int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *file);
 int pvg_kosm_region_ioctl(struct drm_device *drm, void *data, struct drm_file *file);

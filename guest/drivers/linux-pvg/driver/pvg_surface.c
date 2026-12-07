@@ -470,6 +470,12 @@ static void pvg_surface_free(struct pvg_surface *surface)
 	kfree(surface);
 }
 
+/* For a surface the helper kept itself, once it has let go of it. */
+void pvg_surface_release(struct pvg_surface *surface)
+{
+	pvg_surface_free(surface);
+}
+
 /* Queues the work for `at`, if it is not queued for a time before that. */
 static void pvg_surface_held_arm(struct pvg_mapper *mapper, unsigned long at)
 {
@@ -569,6 +575,11 @@ void pvg_surface_destroy(struct pvg_device *pvg, struct pvg_surface *surface)
 	/* Kosmodrom's display is not swapped back to an id that is gone. */
 	if (surface->id)
 		cmpxchg(&pvg->kosm_shown, surface->id, 0);
+	/* One the helper keeps itself is the helper's to let go of. */
+	if (surface->id & PVG_SURFACE_OWN) {
+		pvg_kosm_surface_destroy(pvg, surface);
+		return;
+	}
 	/* Without the mapper nothing is mapped: its end unmapped what was. */
 	if (surface->id && mapper) {
 		/* The helper lets go of what it keeps of a surface it showed. */
@@ -631,6 +642,9 @@ int pvg_surface_map(struct pvg_device *pvg, struct pvg_surface *surface)
 
 	if (READ_ONCE(surface->id))
 		return 0;
+	/* Where the helper keeps surfaces itself the mapper is not asked. */
+	if (pvg_kosm_surfaces(pvg))
+		return pvg_kosm_surface_map(pvg, surface);
 	if (!mapper)
 		return -ENODEV;
 
@@ -723,7 +737,7 @@ int pvg_surface_unmap(struct pvg_device *pvg, struct pvg_surface *surface)
 
 	if (!surface->id)
 		return 0;
-	if (!mapper)
+	if (!mapper || (surface->id & PVG_SURFACE_OWN))
 		return -ENODEV;
 	mutex_lock(&mapper->lock);
 	ret = pvg_surface_unmap_locked(pvg, surface);

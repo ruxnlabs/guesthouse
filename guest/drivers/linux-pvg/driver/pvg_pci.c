@@ -12,7 +12,12 @@
 
 #include <drm/drm_drv.h>
 
-#include "pvg.h"
+#include "pvg_kosm.h"
+
+/* pci_device_id.driver_data of the device that has Kosmodrom's part alone. */
+#define PVG_ID_KOSM_ALONE	1
+/* MSI gives a power of two: Kosmodrom's vector is 2. */
+#define KOSM_ALONE_VECTORS	4
 
 static bool irq_log;
 module_param(irq_log, bool, 0444);
@@ -155,6 +160,57 @@ static void pvg_take_from_firmware(struct pvg_device *pvg)
 			 modes);
 }
 
+/*
+ * The device with Kosmodrom's part alone (QEMU's pvg-fwd with kosm-only=on):
+ * BAR 4 and its vectors under an identity of its own, and nothing of the
+ * paravirtualized graphics device: no registers, no ring, no tasks, no
+ * mapper and no display of the device's. All of the driver's work goes
+ * through Kosmodrom, so without it there is nothing to drive.
+ */
+static int pvg_probe_kosm_alone(struct pvg_device *pvg)
+{
+	struct pci_dev *pdev = pvg->pdev;
+	int ret;
+
+	/*
+	 * The firmware's framebuffer lies in guest memory the firmware chose
+	 * (Guesthouse's pvgfb built for this device): sysfb's device goes, with
+	 * simpledrm on it, and pvg_kosm_probe() turns the framebuffer off.
+	 */
+	if (pvg->firmware) {
+		ret = aperture_remove_conflicting_pci_devices(pdev, KBUILD_MODNAME);
+		if (ret)
+			pvg_report(pvg, 0, PVG_FIRMWARE_STAYS, ret, 0, 0,
+				   "the firmware's framebuffer was not removed: %d\n", ret);
+	}
+	pci_set_master(pdev);
+	ret = pci_alloc_irq_vectors(pdev, KOSM_ALONE_VECTORS, KOSM_ALONE_VECTORS, PCI_IRQ_MSI);
+	if (ret < 0) {
+		pvg_report(pvg, 0, PVG_PROBE_FAILED, 2, ret, 0, "no MSI: %d\n", ret);
+		return ret;
+	}
+	pvg->vectors = ret;
+	pvg_debugfs_init(pvg);
+
+	ret = pvg_kosm_probe(pvg);
+	if (!ret && !pvg->kosm)
+		ret = -ENODEV;
+	if (ret) {
+		pvg_report(pvg, 0, PVG_PROBE_FAILED, 6, ret, 0,
+			   "the device has Kosmodrom alone, and there is no kosm: %d\n", ret);
+		pvg_debugfs_exit(pvg);
+		pvg_children_fini(pvg);
+		return ret;
+	}
+	dev_info(&pdev->dev, "the device has Kosmodrom alone: no paravirtualized graphics device\n");
+	if (modeset) {
+		ret = pvg_kms_init(pvg, "kosm");
+		if (ret)
+			pvg_report(pvg, 0, PVG_PROBE_FAILED, 5, ret, 0, "no display: %d\n", ret);
+	}
+	return 0;
+}
+
 static int pvg_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct pvg_device *pvg;
@@ -164,6 +220,7 @@ static int pvg_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (IS_ERR(pvg))
 		return PTR_ERR(pvg);
 	pvg->pdev = pdev;
+	pvg->kosm_only = id->driver_data == PVG_ID_KOSM_ALONE;
 	pvg->irq_log = irq_log;
 	/* Without memory for the events the driver runs, and keeps none. */
 	pvg_events_init(pvg);
@@ -178,10 +235,12 @@ static int pvg_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = pcim_enable_device(pdev);
 	if (ret)
 		return ret;
+	pvg->firmware = firmware;
+	if (pvg->kosm_only)
+		return pvg_probe_kosm_alone(pvg);
 	pvg->regs = pcim_iomap_region(pdev, 0, KBUILD_MODNAME);
 	if (IS_ERR(pvg->regs))
 		return PTR_ERR(pvg->regs);
-	pvg->firmware = firmware;
 	if (firmware)
 		pvg_take_from_firmware(pvg);
 
@@ -256,6 +315,10 @@ static void pvg_remove(struct pci_dev *pdev)
 		pvg_kms_exit(pvg);
 	pvg_kosm_remove(pvg);
 	pvg_debugfs_exit(pvg);
+	if (pvg->kosm_only) {
+		pvg_children_fini(pvg);
+		return;
+	}
 	pvg_ring_stop(pvg);
 	free_irq(pci_irq_vector(pdev, 0), pvg);
 	pvg_children_fini(pvg);
@@ -264,6 +327,7 @@ static void pvg_remove(struct pci_dev *pdev)
 
 static const struct pci_device_id pvg_ids[] = {
 	{ PCI_DEVICE(RUXNPVG_PCI_VENDOR, RUXNPVG_PCI_DEVICE) },
+	{ PCI_DEVICE(KOSM_PCI_VENDOR, KOSM_PCI_DEVICE), .driver_data = PVG_ID_KOSM_ALONE },
 	{ }
 };
 MODULE_DEVICE_TABLE(pci, pvg_ids);

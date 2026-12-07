@@ -188,6 +188,12 @@ static int pvg_mapper_scanout_flush_locked(struct pvg_device *pvg,
 		backend->kosm_height = surface->height;
 		return 0;
 	}
+	/*
+	 * The device's display was never told of a surface the helper keeps
+	 * itself: such a frame is left out, and the next is a record again.
+	 */
+	if (target->id & PVG_SURFACE_OWN)
+		return -EIO;
 	ret = pvg_display_swap(pvg, target->id);
 	if (ret)
 		return ret;
@@ -237,7 +243,7 @@ void pvg_mapper_scanout_resume(struct pvg_device *pvg)
 	backend = pvg->scanout.backend;
 	mutex_lock(&backend->lock);
 	id = READ_ONCE(pvg->kosm_shown);
-	if (id && !pvg_display_swap(pvg, id)) {
+	if (id && !(id & PVG_SURFACE_OWN) && !pvg_display_swap(pvg, id)) {
 		backend->shown = id;
 		backend->shown_width = backend->kosm_width;
 		backend->shown_height = backend->kosm_height;

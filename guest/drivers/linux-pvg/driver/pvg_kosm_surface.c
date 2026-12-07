@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Surfaces the Mac's helper keeps itself (PROTOCOL.md section 7, protocol
+ * 1.9): a surface is told to the helper as a record in Kosmodrom's kernel
+ * ring, with a table of its pages, and not to the mapper of the
+ * paravirtualized graphics device. The helper shows the pages to Metal as
+ * one range and lays its textures over that, so a surface needs no device:
+ * no mapper command when it is made and none when it is freed.
+ *
+ * The surface's id is the driver's own, 1 to KOSM_SURFACES_MOST - 1, and
+ * with KOSM_SURFACE_OWN set it stands in struct pvg_surface's id, where the
+ * mapper's mapping id stands otherwise: a SURFACE region's record and K_SHOW
+ * carry it as they carry a mapping id, and nothing above pvg_surface.c
+ * knows the difference.
+ *
+ * A surface given up is told with K_SURFACE_FREE, and its pages, its table
+ * and its id are kept until the helper has answered that record (free_done
+ * in the line after the kernel block's contexts, with vector 2): the GPU may
+ * read the pages until then. Every region over the surface was freed and
+ * answered before, as a region holds its buffer. With the helper gone
+ * nothing waits.
+ *
+ * Which surfaces go this way: all of them on the device that has Kosmodrom's
+ * part alone, which has no mapper. On the paravirtualized graphics device
+ * the mapper's, unless pvg.kosm_surfaces=1 says otherwise and the display is
+ * all Kosmodrom's (pvg.kosm_display=2): the device's display cannot be
+ * swapped to a surface it was never told of.
+ *
+ * What the kernel reads of what the helper writes: free_done, compared with
+ * its own count only.
+ */
+
+#include <linux/bitmap.h>
+#include <linux/delay.h>
+#include <linux/io.h>
+#include <linux/list.h>
+#include <linux/mm.h>
+#include <linux/moduleparam.h>
+#include <linux/mutex.h>
+#include <linux/seq_file.h>
+#include <linux/workqueue.h>
+
+#include "pvg_kosm.h"
+
+static_assert(PVG_SURFACE_OWN == KOSM_SURFACE_OWN);
+
+static bool kosm_surfaces;
+module_param(kosm_surfaces, bool, 0644);
+MODULE_PARM_DESC(kosm_surfaces,
+		 "On the paravirtualized graphics device: surfaces are told to Kosmodrom's helper and not to the device's mapper, while the display is all Kosmodrom's (pvg.kosm_display=2) and the helper can (default off; the device with Kosmodrom alone has no other way)");
+
+/* How often the work looks for the helper's answers, beside vector 2. */
+#define KOSM_SURFACE_REAP_MS	20
+
+static struct kosm_kernel_surfaces *kosm_surfaces_line(struct pvg_kosm *kosm)
+{
+	return (void *)kosm->kb + KOSM_KERNEL_SURFACES_OFFSET;
+}
+
+/* Whether a surface made now is the helper's own to keep. */
+bool pvg_kosm_surfaces(struct pvg_device *pvg)
+{
+	struct pvg_kosm *kosm = pvg->kosm;
+
+	if (!kosm || !kosm->surfaces || kosm_helper_gone(kosm))
+		return false;
+	return pvg->kosm_only || (READ_ONCE(kosm_surfaces) && pvg_kosm_display_all(pvg));
+}
+
+/*
+ * Tells the helper of the surface and gives it its id. The table names the
+ * surface's device pages in runs: pages that lie one behind the other are
+ * one piece.
+ */
+int pvg_kosm_surface_map(struct pvg_device *pvg, struct pvg_surface *surface)
+{
+	struct pvg_kosm *kosm = pvg->kosm;
+	struct kosm_k_surface_new record = {
+		.hdr = KOSM_HDR(KOSM_OP_K_SURFACE_NEW, KOSM_WORDS(struct kosm_k_surface_new), 0),
+		.width = surface->width,
+		.height = surface->height,
+		.pitch = surface->pitch,
+		.format = KOSM_SURFACE_FORMAT,
+		.size = surface->bytes,
+	};
+	unsigned int device_pages = surface->bytes >> RUXNPVG_PAGE_SHIFT;
+	struct kosm_region_piece *table;
+	phys_addr_t phys, next = 0;
+	unsigned int i, count = 0;
+	struct page *pages;
+	size_t bytes;
+	int ret = 0;
+	u32 id;
+
+	if (!kosm)
+		return -ENODEV;
+	mutex_lock(&kosm->surfaces_lock);
+	if (surface->id)
+		goto out;
+	id = find_next_zero_bit(kosm->surface_ids, KOSM_SURFACES_MOST, 1);
+	if (id >= KOSM_SURFACES_MOST) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	/* As many entries as there could be runs: the table is the kernel's
+	 * own contiguous memory, which the helper reads once. */
+	bytes = ALIGN((size_t)device_pages * sizeof(*table), PVG_PAGE_SIZE);
+	pages = pvg_alloc_pages(pvg, bytes);
+	if (!pages) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	table = page_address(pages);
+	for (i = 0; i < device_pages; i++) {
+		phys = page_to_phys(surface->pages[i * PVG_PAGE_PAGES]);
+		if (count && phys == next) {
+			table[count - 1].pages++;
+		} else {
+			table[count].gpa = kosm_u64_make(phys);
+			table[count].pages = 1;
+			table[count].pad = 0;
+			count++;
+		}
+		next = phys + PVG_PAGE_SIZE;
+	}
+	record.surface = id;
+	record.pieces = count;
+	record.table = kosm_u64_make(page_to_phys(pages));
+	ret = kosm_kring_put(kosm, &record, sizeof(record), NULL);
+	if (ret) {
+		pvg_free_pages(pages, bytes);
+		goto out;
+	}
+	__set_bit(id, kosm->surface_ids);
+	surface->table_pages = pages;
+	surface->table_bytes = bytes;
+	kosm->surfaces_made++;
+	kosm->surfaces_now++;
+	kosm->surface_bytes += surface->bytes;
+	WRITE_ONCE(surface->id, KOSM_SURFACE_OWN | id);
+out:
+	mutex_unlock(&kosm->surfaces_lock);
+	return ret;
+}
+
+/* The helper has let go of it, or has gone. Under surfaces_lock. */
+static void kosm_surface_end(struct pvg_kosm *kosm, struct pvg_surface *surface)
+{
+	list_del_init(&surface->link);
+	__clear_bit(surface->id & ~KOSM_SURFACE_OWN, kosm->surface_ids);
+	kosm->surfaces_now--;
+	kosm->surface_bytes -= surface->bytes;
+	pvg_free_pages(surface->table_pages, surface->table_bytes);
+	surface->id = 0;
+	pvg_surface_release(surface);
+}
+
+/* Sends what could not be sent, in order, and frees what was answered. */
+static bool kosm_surfaces_reap(struct pvg_kosm *kosm)
+{
+	bool gone = kosm_helper_gone(kosm);
+	u64 done = READ_ONCE(kosm_surfaces_line(kosm)->free_done);
+	struct pvg_surface *surface, *next;
+
+	lockdep_assert_held(&kosm->surfaces_lock);
+	list_for_each_entry_safe(surface, next, &kosm->surfaces_dying, link) {
+		if (!gone && !surface->kosm_free_seq) {
+			struct kosm_k_surface_free record = {
+				.hdr = KOSM_HDR(KOSM_OP_K_SURFACE_FREE,
+						KOSM_WORDS(struct kosm_k_surface_free), 0),
+				.surface = surface->id & ~KOSM_SURFACE_OWN,
+				.free_seq = kosm_u64_make(kosm->surface_frees + 1),
+			};
+
+			/* No room: this one and those behind it wait their turn. */
+			if (kosm_kring_put(kosm, &record, sizeof(record), NULL))
+				break;
+			surface->kosm_free_seq = ++kosm->surface_frees;
+			continue;
+		}
+		/* An answer beyond what was sent is none. */
+		if (gone || (done <= kosm->surface_frees && done >= surface->kosm_free_seq)) {
+			kosm_surface_end(kosm, surface);
+			kosm->surfaces_freed++;
+		}
+	}
+	return !list_empty(&kosm->surfaces_dying);
+}
+
+static void kosm_surfaces_work(struct work_struct *work)
+{
+	struct pvg_kosm *kosm = container_of(to_delayed_work(work), struct pvg_kosm,
+					     surfaces_work);
+	bool left;
+
+	mutex_lock(&kosm->surfaces_lock);
+	left = kosm_surfaces_reap(kosm);
+	mutex_unlock(&kosm->surfaces_lock);
+	if (left)
+		schedule_delayed_work(&kosm->surfaces_work,
+				      msecs_to_jiffies(KOSM_SURFACE_REAP_MS));
+}
+
+/*
+ * Gives the surface up: the helper is told, and the memory goes back once
+ * it has answered. Without Kosmodrom any more (the driver is on its way
+ * out) the helper may still read the pages: they are left to it.
+ */
+void pvg_kosm_surface_destroy(struct pvg_device *pvg, struct pvg_surface *surface)
+{
+	struct pvg_kosm *kosm = pvg->kosm;
+
+	if (!kosm) {
+		dev_warn(&pvg->pdev->dev,
+			 "kosm: surface %#x given up after Kosmodrom ended: %zu bytes are left to the helper\n",
+			 surface->id, surface->bytes);
+		return;
+	}
+	mutex_lock(&kosm->surfaces_lock);
+	surface->kosm_free_seq = 0;
+	list_add_tail(&surface->link, &kosm->surfaces_dying);
+	kosm_surfaces_reap(kosm);
+	mutex_unlock(&kosm->surfaces_lock);
+	mod_delayed_work(system_wq, &kosm->surfaces_work,
+			 msecs_to_jiffies(KOSM_SURFACE_REAP_MS));
+}
+
+/* Vector 2: an answer may have come. */
+void pvg_kosm_surfaces_irq(struct pvg_kosm *kosm)
+{
+	if (kosm->surfaces && !list_empty(&kosm->surfaces_dying))
+		mod_delayed_work(system_wq, &kosm->surfaces_work, 0);
+}
+
+/* At probe, once the helper has said what it can. */
+void pvg_kosm_surfaces_init(struct pvg_kosm *kosm)
+{
+	BUILD_BUG_ON(KOSM_KRING_OFFSET < KOSM_KERNEL_BLOCK_MOST);
+	BUILD_BUG_ON(PVG_PAGE_SIZE != KOSM_HOST_PAGE);
+
+	mutex_init(&kosm->surfaces_lock);
+	INIT_LIST_HEAD(&kosm->surfaces_dying);
+	INIT_DELAYED_WORK(&kosm->surfaces_work, kosm_surfaces_work);
+	kosm->surfaces = READ_ONCE(kosm->dev->caps.features) & KOSM_FEATURE_SURFACES;
+}
+
+/*
+ * At the driver's end, after the display's: what the helper has answered by
+ * now is freed, and what it has not is left to it, as the blocks are.
+ */
+void pvg_kosm_surfaces_exit(struct pvg_kosm *kosm)
+{
+	unsigned int tries;
+	bool left = true;
+
+	for (tries = 0; left && tries < 25; tries++) {
+		mutex_lock(&kosm->surfaces_lock);
+		left = kosm_surfaces_reap(kosm);
+		mutex_unlock(&kosm->surfaces_lock);
+		if (left)
+			msleep(KOSM_SURFACE_REAP_MS);
+	}
+	cancel_delayed_work_sync(&kosm->surfaces_work);
+	if (left)
+		dev_warn(&kosm->pvg->pdev->dev,
+			 "kosm: surfaces the helper has not let go of are left to it\n");
+}
+
+/* debugfs' line (the file kosm). */
+void pvg_kosm_surfaces_debug(struct seq_file *m, struct pvg_kosm *kosm)
+{
+	unsigned int dying;
+
+	mutex_lock(&kosm->surfaces_lock);
+	dying = list_count_nodes(&kosm->surfaces_dying);
+	seq_printf(m, "kosm: surfaces of the helper's own keeping: %s (the helper %s, kosm_surfaces %u), %llu now in %llu bytes, %llu made, %llu freed, %u given up and waiting, frees sent %llu answered to %llu\n",
+		   pvg_kosm_surfaces(kosm->pvg) ? "on" : "off",
+		   kosm->surfaces ? "can" : "cannot", READ_ONCE(kosm_surfaces),
+		   kosm->surfaces_now, kosm->surface_bytes, kosm->surfaces_made,
+		   kosm->surfaces_freed, dying, kosm->surface_frees,
+		   kosm->surfaces ? READ_ONCE(kosm_surfaces_line(kosm)->free_done) : 0);
+	mutex_unlock(&kosm->surfaces_lock);
+}

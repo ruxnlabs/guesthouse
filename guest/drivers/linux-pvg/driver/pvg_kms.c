@@ -259,7 +259,7 @@ static void pvg_cursor_hide(struct pvg_device *pvg)
 		return;
 	if (pvg->cursor_path == PVG_CURSOR_KOSM)
 		pvg_kosm_display_cursor(pvg, false, 0, 0, NULL, 0, 0, 0, 0, 0);
-	else
+	else if (!pvg->kosm_only)
 		pvg_display_cursor_show(pvg, false);
 	pvg->cursor_shown = false;
 }
@@ -313,6 +313,11 @@ static void pvg_cursor_atomic_update(struct drm_plane *plane,
 				     max(plane_state->hotspot_y, 0))) {
 		pvg->cursor_path = PVG_CURSOR_KOSM;
 		pvg->cursor_shown = true;
+		drm_dev_exit(idx);
+		return;
+	}
+	/* Kosmodrom alone: a record that did not go out is followed by the next. */
+	if (pvg->kosm_only) {
 		drm_dev_exit(idx);
 		return;
 	}
@@ -777,6 +782,7 @@ const struct drm_driver pvg_drm_driver = {
 };
 
 static const struct pvg_scanout_ops *const pvg_scanout_paths[] = {
+	&pvg_kosm_scanout_ops,
 	&pvg_mapper_ops,
 	&pvg_efb_ops,
 };

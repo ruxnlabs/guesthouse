@@ -379,6 +379,9 @@ static ssize_t pvg_poke_write(struct file *file, const char __user *user,
 	char *line, *rest, *token, *verb;
 	int ret;
 
+	/* The verbs are the paravirtualized graphics device's registers and rings. */
+	if (pvg->kosm_only)
+		return -ENODEV;
 	line = memdup_user_nul(user, length);
 	if (IS_ERR(line))
 		return PTR_ERR(line);

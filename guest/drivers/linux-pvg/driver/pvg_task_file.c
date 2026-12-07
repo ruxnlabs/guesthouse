@@ -37,11 +37,11 @@ struct pvg_task *pvg_file_task(struct drm_file *file)
 
 	mutex_lock(&priv->lock);
 	task = priv->task;
-	if (!task && !READ_ONCE(tasks)) {
+	if (!task && (!READ_ONCE(tasks) || pvg->kosm_only)) {
 		mutex_unlock(&priv->lock);
 		atomic64_inc(&pvg->tasks_refused);
 		pvg_report(pvg, 0, PVG_TASK_NOT_MADE, -EPERM, 1, 0,
-			   "no task for %s %d: pvg.tasks is 0, the device's own way to the GPU is closed\n",
+			   "no task for %s %d: the device's own way to the GPU is closed (pvg.tasks is 0, or the device has Kosmodrom alone)\n",
 			   current->comm, task_tgid_nr(current));
 		return ERR_PTR(-EPERM);
 	}

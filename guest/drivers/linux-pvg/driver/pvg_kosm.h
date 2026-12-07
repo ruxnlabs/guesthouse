@@ -38,6 +38,15 @@
 #define KOSM_STATUS_SET		2
 #define KOSM_STATUS_GONE	4
 #define KOSM_VECTOR		2
+/*
+ * The device with Kosmodrom's part alone (QEMU patch 0015, pvg-fwd with
+ * kosm-only=on): an identity of its own, BAR 4 and its vectors, nothing of
+ * the paravirtualized graphics device. In page 1 of its BAR 4 the firmware's
+ * framebuffer has registers; the driver only turns it off.
+ */
+#define KOSM_PCI_VENDOR		0x1af4
+#define KOSM_PCI_DEVICE		0x10f1
+#define KOSM_REG_FB_ON		(KOSM_BAR_PAGE + 0x100)
 
 /* The kernel block: the structure, then the kernel ring on a page of its own. */
 #define KOSM_KRING_OFFSET	ALIGN(sizeof(struct kosm_kernel_block), KOSM_HOST_PAGE)
@@ -190,6 +199,23 @@ struct pvg_kosm {
 	u32 modes_seq;
 	u64 mode_lists;
 
+	/*
+	 * Surfaces the helper keeps itself (pvg_kosm_surface.c, protocol
+	 * 1.9). The helper said at probe that it can (KOSM_FEATURE_SURFACES).
+	 * surfaces_lock is for the ids, the order of the frees' records and
+	 * the surfaces given up that wait for their answer.
+	 */
+	bool surfaces;
+	struct mutex surfaces_lock;
+	DECLARE_BITMAP(surface_ids, KOSM_SURFACES_MOST);
+	struct list_head surfaces_dying;
+	struct delayed_work surfaces_work;
+	u64 surface_frees;		/* K_SURFACE_FREE records written: free_seq */
+	u64 surfaces_made;
+	u64 surfaces_freed;
+	u64 surfaces_now;		/* with those that wait for their answer */
+	u64 surface_bytes;
+
 	/* A round of tries failed at alloc_full_at (kosm_alloc_pages). */
 	bool alloc_full;
 	unsigned long alloc_full_at;
@@ -314,6 +340,12 @@ void pvg_kosm_display_init(struct pvg_kosm *kosm);
 void pvg_kosm_display_exit(struct pvg_kosm *kosm);
 void pvg_kosm_display_irq(struct pvg_kosm *kosm);
 void pvg_kosm_display_debug(struct seq_file *m, struct pvg_kosm *kosm);
+
+/* pvg_kosm_surface.c: surfaces the helper keeps itself. */
+void pvg_kosm_surfaces_init(struct pvg_kosm *kosm);
+void pvg_kosm_surfaces_exit(struct pvg_kosm *kosm);
+void pvg_kosm_surfaces_irq(struct pvg_kosm *kosm);
+void pvg_kosm_surfaces_debug(struct seq_file *m, struct pvg_kosm *kosm);
 
 /* pvg_kosm_file.c: the lifetimes of contexts and regions. */
 void kosm_ctx_free(struct kref *ref);
