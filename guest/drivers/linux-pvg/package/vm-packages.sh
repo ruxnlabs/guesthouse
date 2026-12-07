@@ -34,8 +34,25 @@ if [ "${ID:-}" = fedora ]; then
 		libdrm-devel expat-devel zlib-ng-compat-devel libzstd-devel elfutils-libelf-devel systemd-devel \
 		wayland-devel wayland-protocols-devel libglvnd-devel vulkan-loader-devel \
 		libX11-devel libxcb-devel libXext-devel libXfixes-devel libxshmfence-devel \
-		libXxf86vm-devel libXrandr-devel
-	echo "vm-packages: done, $(rpm -qa | wc -l) packages"
+		libXxf86vm-devel libXrandr-devel \
+		lld qemu-user-static-x86
+	# Kosmodrom's driver for x86-64 (vm-mesa.sh) is built against Fedora's
+	# x86-64 packages in a sysroot of their own: their files only, no
+	# scriptlet of theirs runs (nothing x86-64 runs here but meson's checks,
+	# through qemu-user). The libraries the aarch64 build links, and GCC's
+	# runtime and C++ headers, which clang takes from there. filesystem
+	# comes first, alone: its links /lib64 and the like are otherwise made
+	# by its own scriptlet before anything else unpacks.
+	x86() {
+		dnf -q -y --installroot="${PVG_X86_ROOT:-/opt/pvg-x86-root}" --forcearch=x86_64 --use-host-config \
+			--releasever="$VERSION_ID" --setopt=install_weak_deps=False --setopt=tsflags=noscripts install "$@"
+	}
+	x86 filesystem
+	x86 glibc-devel gcc-c++ libdrm-devel expat-devel zlib-ng-compat-devel libzstd-devel \
+		elfutils-libelf-devel systemd-devel wayland-devel wayland-protocols-devel \
+		libX11-devel libxcb-devel libXext-devel libXfixes-devel libxshmfence-devel \
+		libXxf86vm-devel libXrandr-devel xcb-util-keysyms-devel
+	echo "vm-packages: done, $(rpm -qa | wc -l) packages, $(rpm --root "${PVG_X86_ROOT:-/opt/pvg-x86-root}" -qa | wc -l) in the x86-64 sysroot"
 	exit 0
 fi
 llvm=21

@@ -114,19 +114,16 @@ cp "$t/kosm-pkg/guesthouse-kosm" "$q/usr/bin/"
 cp "$t/kosm-pkg/cma" "$t/kosm-pkg/chromium" "$t/kosm-pkg/chromium-flags" "$t/kosm-pkg/fex" "$q/usr/lib/kosm-mesa/"
 chmod 755 "$q/usr/bin/guesthouse-kosm" "$q/usr/lib/kosm-mesa/cma" "$q/usr/lib/kosm-mesa/chromium" \
 	"$q/usr/lib/kosm-mesa/fex"
-# Kosmodrom's driver for the x86-64 programs FEX runs (kosm-pkg/fex): its
-# driver file beside the aarch64 one, naming the library a cross build puts
-# in kosm-x86-stage (PVG_KOSM_X86, a libvulkan_kosmickrisp.so for x86-64 of
-# the same commit; build-mesa.sh does not make it yet). Without the library
-# the file is left out and such programs find no GPU.
-if [ -f "$in/kosm-x86-stage/libvulkan_kosmickrisp.so" ]; then
-	mkdir -p "$q/opt/kosm-mesa/x86_64/lib64"
-	cp "$in/kosm-x86-stage/libvulkan_kosmickrisp.so" "$q/opt/kosm-mesa/x86_64/lib64/"
-	chmod 755 "$q/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so"
-	sed 's|"library_path" *: *"[^"]*"|"library_path": "/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so"|' \
-		"$q/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json" \
-		> "$q/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json"
-fi
+# Kosmodrom's driver for the x86-64 programs FEX runs (kosm-pkg/fex), which
+# vm-mesa.sh cross-builds into the install (or PVG_KOSM_X86 handed in): its
+# driver file beside the aarch64 one. Fedora's package always has it; its
+# Requires are the x86-64 rootfs's business, not this system's.
+x86=$q/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so
+[ -f "$x86" ] || { echo "vm-rpms: kosm-mesa has no x86-64 driver ($x86): vm-mesa.sh builds it, or PVG_KOSM_X86"; exit 1; }
+chmod 755 "$x86"
+sed 's|"library_path" *: *"[^"]*"|"library_path": "/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so"|' \
+	"$q/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json" \
+	> "$q/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json"
 chmod 644 "$q/usr/lib/kosm-mesa/chromium-flags"
 mesa_copyright "$q" kosm-mesa "$in/sources-kosm" "$in/kosm-licences"
 kosm_ours=$(own_libraries "$q/opt/kosm-mesa/lib")
@@ -231,6 +228,7 @@ spec() {
 			;;
 		kosm-mesa)
 			echo '%global __provides_exclude_from ^/opt/kosm-mesa/.*$'
+			echo '%global __requires_exclude_from ^/opt/kosm-mesa/x86_64/.*$'
 			echo "%global __requires_exclude ^($kosm_ours)"
 			;;
 		esac

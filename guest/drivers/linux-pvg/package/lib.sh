@@ -131,19 +131,26 @@ pvg_stage_inputs() {
 # Adds to IN what kosm-mesa is made from: the install of Kosmodrom's Vulkan
 # driver (kosm-stage/opt/kosm-mesa), its package files (tools/kosm-pkg), its
 # Mesa's licences (kosm-licences/) and where it came from (sources-kosm).
-# PVG_KOSM_X86, when it names a file, is that commit's driver built for
-# x86-64 (for the programs FEX runs, kosm-pkg/fex) and goes in as
-# kosm-x86-stage/libvulkan_kosmickrisp.so; no script here builds it yet.
+# The install has the driver for x86-64 too (for the programs FEX runs,
+# kosm-pkg/fex) where vm-mesa.sh cross-built it, in
+# opt/kosm-mesa/x86_64/lib64. PVG_KOSM_X86, when it names a file, is that
+# commit's driver built for x86-64 elsewhere, and goes there in its place.
 pvg_stage_kosm() {
 	mkdir -p "$1/kosm-stage" "$1/kosm-licences"
 	cp -R "$3/opt" "$1/kosm-stage/"
 	if [ -f "${PVG_KOSM_X86:-}" ]; then
-		mkdir -p "$1/kosm-x86-stage"
-		cp "$PVG_KOSM_X86" "$1/kosm-x86-stage/libvulkan_kosmickrisp.so"
+		mkdir -p "$1/kosm-stage/opt/kosm-mesa/x86_64/lib64"
+		cp "$PVG_KOSM_X86" "$1/kosm-stage/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so"
 	fi
 	cp -R "$2/kosm-pkg" "$1/tools/"
 	git -C "$4" archive "$5" docs/license.rst licenses | tar -x -C "$1/kosm-licences"
 	echo "$6" > "$1/sources-kosm"
+}
+
+# What vm-mesa.sh is told about the x86-64 build (PVG_KOSM_X86_BUILD): no
+# when PVG_KOSM_X86 hands one in, else what the caller's environment says.
+pvg_kosm_x86_build() {
+	if [ -f "${PVG_KOSM_X86:-}" ]; then echo no; else echo "${PVG_KOSM_X86_BUILD:-}"; fi
 }
 
 # Usage: pvg_write_manifest OUT VERSION. The manifest beside the files in OUT,

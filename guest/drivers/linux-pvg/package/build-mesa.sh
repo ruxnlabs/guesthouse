@@ -11,7 +11,8 @@
 #   release tarball wayland-protocols-1.50.tar.xz; PVG_VM, PVG_VM_PORT as
 #   for vm.sh. PVG_VM_UP=yes: the VM runs already (no start, no stop, no
 #   lock: the caller holds it). PVG_MESA_KIND=kosm: Kosmodrom's Vulkan driver
-#   (vm-mesa.sh), in the VM's kosm-* folders, to OUT/kosm-stage-COMMIT.
+#   (vm-mesa.sh), in the VM's kosm-* folders, to OUT/kosm-stage-COMMIT, with
+#   its x86-64 build on Fedora (PVG_KOSM_X86_BUILD, passed on to vm-mesa.sh).
 set -eu
 root=$(cd "$1" && pwd)
 tree=$2
@@ -32,8 +33,8 @@ fi
 # The VM's folders (vm-mesa.sh's), and the names here, of the one or the other.
 kind=${PVG_MESA_KIND:-pvg}
 case $kind in
-pvg) k='' src=mesa-src build=build-mesa vstage=mesa-stage ;;
-kosm) k=kosm- src=kosm-src build=build-kosm-mesa vstage=kosm-stage ;;
+pvg) k='' src=mesa-src builds=build-mesa vstage=mesa-stage ;;
+kosm) k=kosm- src=kosm-src builds="build-kosm-mesa build-kosm-mesa-x86" vstage=kosm-stage ;;
 *) echo "build-mesa: PVG_MESA_KIND is pvg or kosm" >&2; exit 1 ;;
 esac
 echo "build-mesa: $tree at $commit${k:+ (Kosmodrom)}"
@@ -44,11 +45,11 @@ git -C "$tree" archive "$commit" | $vm ssh "tar -C ~/$src -xf -"
 cat "$protocols" |
 	$vm ssh 'cat > ~/dl/wayland-protocols-1.50.tar.xz'
 # A build of another commit starts its build folders again.
-$vm ssh "[ \"\$(cat ~/${k}mesa-commit 2>/dev/null)\" = $commit ] || rm -rf ~/$build; echo $commit > ~/${k}mesa-commit"
+$vm ssh "[ \"\$(cat ~/${k}mesa-commit 2>/dev/null)\" = $commit ] || (cd && rm -rf $builds); echo $commit > ~/${k}mesa-commit"
 status=0
-$vm ssh "PVG_MESA_KIND=$kind" sh -s -- "$@" < "$root/guest/drivers/linux-pvg/package/vm-mesa.sh" > "$out/${k}build-$commit.log" 2>&1 || status=$?
+$vm ssh "PVG_MESA_KIND=$kind PVG_KOSM_X86_BUILD=${PVG_KOSM_X86_BUILD:-}" sh -s -- "$@" < "$root/guest/drivers/linux-pvg/package/vm-mesa.sh" > "$out/${k}build-$commit.log" 2>&1 || status=$?
 grep "vm-mesa\|error" "$out/${k}build-$commit.log" | tail -60
-for log in clc-setup clc-ninja mesa-setup mesa-ninja mesa-install; do
+for log in clc-setup clc-ninja mesa-setup mesa-ninja mesa-install x86-setup x86-ninja; do
 	$vm ssh "cat ~/$k$log.log" > "$out/$k$log-$commit.log" 2>/dev/null || true
 done
 [ $status = 0 ] || { echo "build-mesa: failed, see $out/${k}build-$commit.log" >&2; exit 1; }

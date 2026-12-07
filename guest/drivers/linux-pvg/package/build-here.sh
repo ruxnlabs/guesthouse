@@ -16,7 +16,11 @@
 #   PVG_MESA_TREE    a Mesa tree of one's own, PVG_MESA_COMMIT its commit (HEAD);
 #                    without it lib.sh's pinned commit is fetched
 #   PVG_KOSM_TREE, PVG_KOSM_COMMIT  the same for Kosmodrom's Mesa; without it
-#                    the commit mac/build-kosm-host.sh pins is fetched
+#                    the commit mac/build-kosm-host.sh pins is fetched. On Fedora it
+#                    is built for x86-64 as well (vm-mesa.sh, after vm-packages.sh
+#                    made its sysroot)
+#   PVG_KOSM_X86     that x86-64 driver built elsewhere, of the same commit: it
+#                    goes into kosm-mesa and none is cross-built
 #   PVG_WORK         where the build happens (target/linux-pvg/here); Mesa's
 #                    build folders stay there, so a second run is quicker
 #   PVG_KERNEL       the kernel whose headers the DKMS check builds against
@@ -87,10 +91,11 @@ echo "build-here: Mesa after $(($(date +%s) - start)) s"
 rm -rf "$HOME/kosm-src"
 mkdir -p "$HOME/kosm-src"
 git -C "$kosm_tree" archive "$kosm_commit" | tar -x -C "$HOME/kosm-src"
-[ "$(cat "$HOME/kosm-mesa-commit" 2>/dev/null)" = "$kosm_commit" ] || rm -rf "$HOME/build-kosm-mesa" "$HOME/build-kosm-clc"
+[ "$(cat "$HOME/kosm-mesa-commit" 2>/dev/null)" = "$kosm_commit" ] ||
+	rm -rf "$HOME/build-kosm-mesa" "$HOME/build-kosm-clc" "$HOME/build-kosm-mesa-x86"
 echo "$kosm_commit" > "$HOME/kosm-mesa-commit"
 # shellcheck disable=SC2086
-PVG_MESA_KIND=kosm sh "$here/vm-mesa.sh" $mesa_options
+PVG_MESA_KIND=kosm PVG_KOSM_X86_BUILD=$(pvg_kosm_x86_build) sh "$here/vm-mesa.sh" $mesa_options
 echo "build-here: Kosmodrom's Mesa after $(($(date +%s) - start)) s"
 
 rm -rf "$HOME/pkg-in"

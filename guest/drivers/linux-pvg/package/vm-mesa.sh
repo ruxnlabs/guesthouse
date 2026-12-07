@@ -19,9 +19,17 @@
 # With PVG_MESA_KIND=kosm it builds Kosmodrom's Vulkan driver instead, the
 # same way from ~/kosm-src into ~/kosm-stage: KosmicKrisp alone with the
 # bridge kosm, prefix /opt/kosm-mesa, with a mesa_clc of that tree's own and
-# logs named kosm-*.log.
+# logs named kosm-*.log. On Fedora that build is followed by the same driver
+# for x86-64, for the programs FEX runs: a cross build of the same tree with
+# clang and lld against a sysroot of Fedora's x86-64 packages (vm-packages.sh
+# makes it in PVG_X86_ROOT, /opt/pvg-x86-root), which takes mesa_clc and
+# kk_clc from the native build, into ~/build-kosm-mesa-x86. Its library goes
+# into the stage as opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so.
+# PVG_KOSM_X86_BUILD=no leaves it out (a library handed in, lib.sh's
+# PVG_KOSM_X86), yes asks for it elsewhere too; a failed cross build fails.
 set -eu
-case ${PVG_MESA_KIND:-pvg} in
+kind=${PVG_MESA_KIND:-pvg}
+case $kind in
 pvg)
 	src=$HOME/mesa-src clc=$HOME/build-clc build=$HOME/build-mesa stage=$HOME/mesa-stage
 	prefix=/opt/pvg-mesa log=$HOME/ bin=$HOME/clc-bin
@@ -80,5 +88,60 @@ for lib in $(find "$stage" -name "*.so*" -type f); do
 	readelf -d "$lib" | grep -q "libLLVM" && echo "vm-mesa: $lib links LLVM"
 	readelf -d "$lib" | grep -q "RUNPATH.*$prefix/lib" || echo "vm-mesa: $lib has no run path"
 done
+
+x86=${PVG_KOSM_X86_BUILD:-}
+if [ "$kind" = kosm ] && [ -z "$x86" ]; then
+	x86=no
+	[ "$(. /etc/os-release && echo "${ID:-}")" = fedora ] && x86=yes
+	[ $x86 = yes ] || echo "vm-mesa: no x86-64 build of Kosmodrom's driver on this system (it is made on Fedora): kosm-mesa has none, and the programs FEX runs find no GPU"
+fi
+if [ "$kind" = kosm ] && [ "$x86" = yes ]; then
+	# The library alone, without SPIRV-Tools (an x86-64 rootfs of another
+	# distribution has it under another name, or not at all) and without a
+	# run path: it is opened by its full path and needs nothing beside it.
+	xroot=${PVG_X86_ROOT:-/opt/pvg-x86-root}
+	xbuild=$HOME/build-kosm-mesa-x86 xlib=src/kosmickrisp/vulkan/libvulkan_kosmickrisp.so
+	[ -f "$xroot/usr/lib64/libc.so" ] ||
+		{ echo "vm-mesa: FAILED: no x86-64 sysroot in $xroot (vm-packages.sh makes it)"; exit 1; }
+	[ -x "$build/src/kosmickrisp/clc/kk_clc" ] || { echo "vm-mesa: FAILED: no kk_clc in $build"; exit 1; }
+	ln -sf "$build/src/kosmickrisp/clc/kk_clc" "$bin/kk_clc"
+	mkdir -p "$HOME/kosm-x86"
+	printf '#!/bin/sh\nPKG_CONFIG_SYSROOT_DIR=%s PKG_CONFIG_LIBDIR=%s exec pkgconf "$@"\n' \
+		"$xroot" "$xroot/usr/lib64/pkgconfig:$xroot/usr/share/pkgconfig" > "$HOME/kosm-x86/pkg-config"
+	chmod 755 "$HOME/kosm-x86/pkg-config"
+	cat > "$HOME/kosm-x86/cross.ini" << EOF
+[binaries]
+c = ['clang', '--target=x86_64-redhat-linux', '--sysroot=$xroot']
+cpp = ['clang++', '--target=x86_64-redhat-linux', '--sysroot=$xroot']
+c_ld = 'lld'
+cpp_ld = 'lld'
+ar = 'llvm-ar'
+nm = 'llvm-nm'
+strip = 'llvm-strip'
+pkg-config = '$HOME/kosm-x86/pkg-config'
+exe_wrapper = ['qemu-x86_64-static', '-L', '$xroot']
+[host_machine]
+system = 'linux'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
+EOF
+	if [ ! -f "$xbuild/build.ninja" ]; then
+		meson setup "$xbuild" "$src" --cross-file "$HOME/kosm-x86/cross.ini" --prefix=$prefix/x86_64 \
+			--libdir=lib64 -Dbuildtype=release -Dllvm=disabled -Dmesa-clc=system -Dprecomp-compiler=system \
+			-Dspirv-tools=disabled -Dvideo-codecs= -Dvalgrind=disabled -Dlibunwind=disabled \
+			-Dlmsensors=disabled "$@" > "${log}x86-setup.log" 2>&1 ||
+			{ tail -40 "${log}x86-setup.log"; echo "vm-mesa: FAILED: meson setup for x86-64"; exit 1; }
+	fi
+	ninja -C "$xbuild" -j4 "$xlib" > "${log}x86-ninja.log" 2>&1 ||
+		{ grep -E "error|FAILED" "${log}x86-ninja.log" | head -40; echo "vm-mesa: FAILED: ninja for x86-64"; exit 1; }
+	readelf -h "$xbuild/$xlib" | grep -q "Machine:.*X86-64" ||
+		{ echo "vm-mesa: FAILED: $xlib is not for x86-64"; exit 1; }
+	mkdir -p "$stage$prefix/x86_64/lib64"
+	cp "$xbuild/$xlib" "$stage$prefix/x86_64/lib64/"
+	echo "vm-mesa: x86-64 driver after $(($(date +%s) - start)) s, for glibc $(readelf -V "$xbuild/$xlib" |
+		grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1) and newer, needs" \
+		"$(readelf -d "$xbuild/$xlib" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | paste -sd ' ' -)"
+fi
 find "$stage" -name "*.so*" -type f | sed "s|^$stage||; s/^/vm-mesa: /"
 echo "vm-mesa: ok after $(($(date +%s) - start)) s"

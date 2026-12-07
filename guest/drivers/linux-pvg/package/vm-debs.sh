@@ -130,14 +130,11 @@ cp "$t/kosm-pkg/guesthouse-kosm" "$q/usr/bin/"
 cp "$t/kosm-pkg/cma" "$t/kosm-pkg/chromium" "$t/kosm-pkg/chromium-flags" "$t/kosm-pkg/fex" "$q/usr/lib/kosm-mesa/"
 chmod 755 "$q/usr/bin/guesthouse-kosm" "$q/usr/lib/kosm-mesa/cma" "$q/usr/lib/kosm-mesa/chromium" \
 	"$q/usr/lib/kosm-mesa/fex"
-# Kosmodrom's driver for the x86-64 programs FEX runs (kosm-pkg/fex): its
-# driver file beside the aarch64 one, naming the library a cross build puts
-# in kosm-x86-stage (PVG_KOSM_X86, a libvulkan_kosmickrisp.so for x86-64 of
-# the same commit; build-mesa.sh does not make it yet). Without the library
-# the file is left out and such programs find no GPU.
-if [ -f "$in/kosm-x86-stage/libvulkan_kosmickrisp.so" ]; then
-	mkdir -p "$q/opt/kosm-mesa/x86_64/lib64"
-	cp "$in/kosm-x86-stage/libvulkan_kosmickrisp.so" "$q/opt/kosm-mesa/x86_64/lib64/"
+# Kosmodrom's driver for the x86-64 programs FEX runs (kosm-pkg/fex), where
+# vm-mesa.sh cross-built it into the install (Fedora only, so far) or
+# PVG_KOSM_X86 handed one in: its driver file beside the aarch64 one.
+# Without the library the file is left out and such programs find no GPU.
+if [ -f "$q/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so" ]; then
 	chmod 755 "$q/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so"
 	sed 's|"library_path" *: *"[^"]*"|"library_path": "/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so"|' \
 		"$q/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json" \

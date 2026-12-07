@@ -9,8 +9,8 @@
 #                                       --plasma one of the last two), says how on /dev/ttyAMA0
 #   pvg-dkms_V_all.deb                  the kernel driver's sources, built by DKMS
 #   pvg-mesa_V_arm64.deb                our Mesa in /opt/pvg-mesa
-#   kosm-mesa_V_arm64.deb               Kosmodrom's Vulkan driver in /opt/kosm-mesa, for the
-#                                       programs started with guesthouse-kosm, and cma=
+#   kosm-mesa_V_arm64.deb               Kosmodrom's Vulkan driver in /opt/kosm-mesa, every
+#                                       program's (Fedora's: also for x86-64), and cma=
 #   guesthouse-desktop_V_all.deb        weston at boot on the pvg device
 #   guesthouse-gnome_V_all.deb          the system's GNOME in place of weston
 #   guesthouse-plasma_V_all.deb         KDE Plasma in place of weston
@@ -32,7 +32,10 @@
 #                    (target/linux-pvg/mesa/stage-COMMIT is taken when it is there, or
 #                    for Debian 13 target/linux-pvg/mesa-debian-13/stage-COMMIT)
 #   PVG_KOSM_TREE, PVG_KOSM_COMMIT, PVG_KOSM_STAGE  the same for kosm-mesa
-#                    (target/linux-pvg/kosm-src, mesa*/kosm-stage-COMMIT)
+#                    (target/linux-pvg/kosm-src, mesa*/kosm-stage-COMMIT); on Fedora
+#                    the build has the driver for x86-64 in it (vm-mesa.sh)
+#   PVG_KOSM_X86     that driver built elsewhere, a libvulkan_kosmickrisp.so of the
+#                    same commit: it goes into kosm-mesa and none is cross-built
 #   PVG_VM_UP        yes: the build VM runs already
 set -eu
 root=$(cd "$1" && pwd)
@@ -96,7 +99,7 @@ fi
 if [ ! -d "$kosm_stage/opt/kosm-mesa" ]; then
 	pvg_fetch_protocols "$protocols"
 	# shellcheck disable=SC2086
-	PVG_MESA_KIND=kosm PVG_WAYLAND_PROTOCOLS=$protocols PVG_OUT=$mesa_out \
+	PVG_MESA_KIND=kosm PVG_KOSM_X86_BUILD=$(pvg_kosm_x86_build) PVG_WAYLAND_PROTOCOLS=$protocols PVG_OUT=$mesa_out \
 		sh "$here/build-mesa.sh" "$root" "$kosm_tree" "$kosm" $mesa_options
 fi
 if [ "${PVG_VM_UP:-}" != yes ]; then
