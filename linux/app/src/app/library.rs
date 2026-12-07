@@ -47,7 +47,7 @@ impl App {
             self.removed(id);
         }
         self.take_saved(&report);
-        if report.checked {
+        if report.checked && !self.look_only {
             self.act_on_checks(&report);
         }
         self.say_what_stopped(&report);
@@ -122,6 +122,9 @@ impl App {
         };
         let running: BTreeMap<String, (u8, Seen)> = report.statuses.iter().filter_map(up).collect();
         let before = std::mem::replace(&mut self.watch.running_before, running.clone());
+        if self.look_only {
+            return;
+        }
         // QEMU says why it's shutting down only as it goes, so something listens from the start.
         for (id, (slot, _)) in &running {
             if !before.contains_key(id) {

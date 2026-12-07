@@ -107,6 +107,9 @@ pub struct App {
     pub writes: u64,
     pub updates: updates::Updates,
     pub at_login: bool,
+    /// Nothing done by itself: no tidying of the store, no HDR note, no task a look would start, no
+    /// pairing closed. What the person clicks still happens. For trying a build on a real store.
+    pub look_only: bool,
     login_started: bool,
     pub starts_at_login: bool,
     pub window: WindowState,
@@ -134,6 +137,7 @@ pub struct Start {
     pub machine: Option<String>,
     pub main: Option<Sender<MainAsk>>,
     pub shown: Arc<Mutex<Option<String>>>,
+    pub look_only: bool,
 }
 
 impl App {
@@ -162,6 +166,7 @@ impl App {
             writes: 0,
             updates: updates::Updates::default(),
             at_login: start.at_login,
+            look_only: start.look_only,
             login_started: false,
             window: WindowState::default(),
             quitting: false,
@@ -182,6 +187,7 @@ impl App {
             context,
             jobs: Jobs::held(),
             at_login: false,
+            look_only: false,
             machine: None,
             main: None,
             shown: Arc::default(),

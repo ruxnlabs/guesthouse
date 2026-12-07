@@ -100,6 +100,7 @@ pub fn run_if_asked() -> Option<ExitCode> {
         context,
         jobs: crate::app::Jobs::held(),
         at_login: false,
+        look_only: true,
         machine: None,
         main: None,
         shown: Arc::default(),

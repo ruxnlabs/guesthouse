@@ -20,6 +20,15 @@ impl App {
     /// What the app does as it starts: read the store, ask about HDR and updates, put up the icon,
     /// and open the window unless a login started it and the icon is there to call it by.
     pub fn start(&mut self) {
+        if self.look_only {
+            self.jobs.spawn("read the store", |context| {
+                let (machines, errors) = machine::load_all(context);
+                Message::Loaded(machines, errors)
+            });
+            self.check_for_updates(false);
+            self.present();
+            return;
+        }
         self.jobs.spawn("read the store", |context| {
             let problem = library::import_existing(context).err();
             // A copy or an import cut short, as by a power cut, left a hidden folder its size.
@@ -84,7 +93,9 @@ impl App {
         if let Some(tray) = self.tray.take() {
             tray.stop();
         }
-        remote_view::quitting(&self.context);
+        if !self.look_only {
+            remote_view::quitting(&self.context);
+        }
     }
 
     /// Brings the window up: a new one if none is open. One that is open is closed and opened again,
@@ -179,6 +190,7 @@ impl App {
                 .filter_map(|entry| Some((entry.machine.id.clone(), entry.picture.as_ref()?.0)))
                 .collect(),
             writes_at_look: self.writes,
+            tidy: !self.look_only,
         };
         self.jobs.spawn("look", move |context| Message::Looked(Box::new(refresh::look(context, asked))));
     }

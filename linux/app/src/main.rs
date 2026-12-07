@@ -40,6 +40,8 @@ const GTK_PROGRAM: &str = "guesthouse-gtk";
 const NOT_FOUND: u8 = 127;
 /// Arguments a start over leaves out: a login's machines are running already.
 const LEFT_OUT_ON_RESTART: &[&str] = &[args::AT_LOGIN];
+/// Set, the app does nothing by itself to the store, the preferences or a VM (`App::look_only`).
+const LOOK_ONLY: &str = "GUESTHOUSE_APP_LOOK_ONLY";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
@@ -64,7 +66,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    context.keep_private();
     log_panics(&context);
     // One app at a time: a second start hands its request to the first and ends.
     let instance = match instance::claim(&context.paths.runtime) {
@@ -84,6 +85,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // To try a build against a real store: the app changes nothing by itself, only what is clicked.
+    // A second start hands over before this, so it changes nothing either.
+    let look_only = env::var_os(LOOK_ONLY).is_some();
+    if !look_only {
+        context.keep_private();
+    }
     // Before anything of GPUI's: it panics where no window can open.
     if let Err(why) = guesthouse_ui::check_window() {
         eprintln!("guesthouse: the window can't open here: {why}");
@@ -117,7 +124,8 @@ fn main() -> ExitCode {
     let mut app = App::new(Start {
         context: context.clone(),
         jobs: Jobs::Threads { context: context.clone(), answers: inbox.clone() },
-        at_login: at_login && restart.is_none(),
+        at_login: at_login && restart.is_none() && !look_only,
+        look_only,
         machine: restart.and_then(|note| note.machine),
         main: Some(asks),
         shown,

@@ -43,6 +43,8 @@ pub struct Asked {
     /// When each machine's picture was written, as last seen; a newer one is read.
     pub pictures_before: BTreeMap<String, SystemTime>,
     pub writes_at_look: u64,
+    /// Throwaway copies that have run are deleted, as they were made to be.
+    pub tidy: bool,
 }
 
 pub struct Report {
@@ -63,7 +65,7 @@ pub struct Report {
 }
 
 pub fn look(context: &Context, asked: Asked) -> Report {
-    let Asked { machines, running_before, checked, pictures_before, writes_at_look } = asked;
+    let Asked { machines, running_before, checked, pictures_before, writes_at_look, tidy } = asked;
     let status = |machine: &Machine| status_since(context, machine, running_before.get(&machine.id).copied());
     let statuses: BTreeMap<String, Status> =
         machines.iter().map(|machine| (machine.id.clone(), status(machine))).collect();
@@ -101,7 +103,7 @@ pub fn look(context: &Context, asked: Asked) -> Report {
         paused: running.iter().filter(paused).map(|machine| (**machine).clone()).collect(),
         rebooted: running.iter().filter(restarted).map(|machine| (**machine).clone()).collect(),
         left: if checked && idle && !machines.is_empty() { all_leftovers(context) } else { BTreeMap::new() },
-        deleted: guesthouse_app_core::throwaway::delete_finished(context),
+        deleted: if tidy { guesthouse_app_core::throwaway::delete_finished(context) } else { Vec::new() },
         saved: load_all(context).0,
         vm_running: free_slot(context).is_none(),
         checked,

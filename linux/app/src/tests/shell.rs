@@ -69,3 +69,34 @@ fn the_theme_is_remembered() {
     let saved = crate::shell::prefs::look(&app.prefs());
     assert_eq!(saved.theme, guesthouse_ui::ThemeFlavor::Light);
 }
+
+#[test]
+fn look_only_starts_nothing_by_itself_but_a_click_still_acts() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    app.look_only = true;
+    app.start();
+    let asked = app.jobs.whats();
+    assert_eq!(asked, ["read the store", "look for an update"], "no HDR note, no pairing closed");
+    // A paused VM, seen twice, is resumed by a look; not in look-only.
+    let paused = app.entry("w11").unwrap().machine.clone();
+    app.watch.paused_before.insert("w11".into());
+    let mut statuses = std::collections::BTreeMap::new();
+    statuses.insert("w11".to_owned(), guesthouse_app_core::tasks::Status::default());
+    app.update(Message::Looked(Box::new(crate::app::refresh::Report {
+        statuses,
+        paused: vec![paused],
+        left: Default::default(),
+        rebooted: Vec::new(),
+        checked: true,
+        saved: Vec::new(),
+        vm_running: false,
+        deleted: Vec::new(),
+        open_windows: Default::default(),
+        pictures: Default::default(),
+        writes_at_look: app.writes,
+    })));
+    assert!(!app.jobs.whats().iter().any(|what| what.starts_with("resume")));
+    act(&mut app, UiAction::Display(guesthouse_ui::areas::display::DisplayAction::ChooseScreenSize(1)));
+    assert!(app.jobs.whats().contains(&"screen size w11".to_owned()));
+}
