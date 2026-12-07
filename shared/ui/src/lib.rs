@@ -4,6 +4,7 @@ pub mod components;
 pub mod modals;
 pub mod model;
 pub mod new_machine_modal;
+pub mod new_machine_sections;
 pub mod overview;
 pub mod sidebar;
 pub mod tabs;
@@ -13,10 +14,10 @@ pub mod titlebar;
 pub mod view;
 
 pub use model::{
-    AppModel, DialogKind, DialogVm, DriveOptionVm, HardwareDraftVm, MachineStatus, MachineVm,
-    NetworkDraftVm, NewMachineVm, NewSystemOption, PaletteEntryVm, PaletteVm, PortForwardVm,
-    ReportVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId,
-    ToastVm, UiAction,
+    AppModel, DialogKind, DialogVm, DriveOptionVm, DrivePartitionVm, HardwareDraftVm,
+    MachineStatus, MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption, PaletteEntryVm,
+    PaletteVm, PortForwardVm, ReportVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm,
+    SnapshotVm, StorageVm, TabId, ToastVm, UiAction,
 };
 pub use text_input::TextFieldId;
 pub use theme::{AccentColor, BackdropMode, Palette, ThemeFlavor, resolve_flavor};

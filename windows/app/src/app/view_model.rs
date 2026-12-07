@@ -3,13 +3,13 @@
 use guesthouse_basics::words::memory_as_given as say_memory;
 use guesthouse_control::{Card, HyperV, Machine, NetworkMode, State, System};
 use guesthouse_ui::{
-    AppModel, DialogKind, DialogVm, DriveOptionVm, HardwareDraftVm, MachineStatus, MachineVm,
-    NetworkDraftVm, NewMachineVm, NewSystemOption, PaletteEntryVm, PaletteVm, PortForwardVm,
-    ReportVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm, SnapshotVm, StorageVm, ToastVm,
+    AppModel, DialogKind, DialogVm, HardwareDraftVm, MachineStatus, MachineVm, NetworkDraftVm,
+    PaletteEntryVm, PaletteVm, PortForwardVm, ReportVm, ServiceView, SettingsVm, SharedFolderVm,
+    SharingVm, SnapshotVm, StorageVm, ToastVm,
 };
 
 use super::ui_actions::tab_for_section;
-use super::{Choice, Main, Page, ReportStage};
+use super::{Main, Page, ReportStage};
 use crate::palette;
 use crate::preferences::WhenOut;
 use crate::remote_view::PairingShown;
@@ -49,7 +49,7 @@ pub fn build(main: &Main) -> AppModel {
             message: n.text.clone(),
             is_error: n.bad,
         }),
-        new_machine: new_machine_vm(main),
+        new_machine: super::new_machine_vm::build(main),
         palette: palette_vm(main),
         settings: settings_vm(main),
         report: report_vm(main),
@@ -379,59 +379,6 @@ fn storage_vm(main: &Main, m: &Machine) -> StorageVm {
         can_rollback: m.state == State::Off && !m.needs_owner,
         installer_iso: None,
         can_attach_installer: false,
-    }
-}
-
-fn new_machine_vm(main: &Main) -> NewMachineVm {
-    let f = &main.form;
-    let system_index = match f.choice {
-        Some(Choice::Distro(d)) => match d {
-            guesthouse_control::Distro::Ubuntu => 1,
-            guesthouse_control::Distro::Debian => 2,
-            guesthouse_control::Distro::Fedora => 3,
-            guesthouse_control::Distro::Arch => 4,
-        },
-        Some(Choice::LinuxIso) => 5,
-        _ => 0,
-    };
-    let systems = vec![
-        NewSystemOption { id: "windows".into(), label: "Windows".into(), needs_installer: true, hint: "Windows 11/10 ISO".into() },
-        NewSystemOption { id: "ubuntu".into(), label: "Ubuntu".into(), needs_installer: false, hint: "Automatic download".into() },
-        NewSystemOption { id: "debian".into(), label: "Debian".into(), needs_installer: false, hint: "Automatic download".into() },
-        NewSystemOption { id: "fedora".into(), label: "Fedora".into(), needs_installer: false, hint: "Automatic download".into() },
-        NewSystemOption { id: "arch".into(), label: "Arch Linux".into(), needs_installer: false, hint: "Automatic download".into() },
-        NewSystemOption { id: "linux-iso".into(), label: "Other Linux ISO".into(), needs_installer: true, hint: "Bring your own ISO".into() },
-    ];
-    let drive_options = match &f.drives {
-        Some(Ok(list)) => list
-            .iter()
-            .filter_map(|d| {
-                super::drive_candidate(d).map(|_| DriveOptionVm {
-                    id: d.number.to_string(),
-                    label: format!("Drive {} · {}", d.number, d.name),
-                    busy: d.windows,
-                    checked_note: None,
-                })
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    let error = main.making.as_ref().and_then(|m| m.ended.as_ref().and_then(|e| e.clone()));
-
-    NewMachineVm {
-        open: main.page == Page::New,
-        name: f.name.clone(),
-        system_index,
-        systems,
-        installer_path: f.image.clone(),
-        memory_gb: (f.memory_mb.unwrap_or(8192.0) / 1024.0).round() as u32,
-        cpus: f.processors.unwrap_or(4.0).round() as u32,
-        disk_gb: f.size_gb.unwrap_or(128.0).round() as u32,
-        drive_mode: f.starts_from_drive(),
-        selected_drive_id: f.drive.map(|d| d.to_string()),
-        drive_options,
-        error,
-        creating: main.busy(),
     }
 }
 

@@ -4,8 +4,8 @@ use crate::components::{BtnKind, DivWhenExt, clickable_btn};
 use crate::model::{AppModel, TabId, UiAction};
 use crate::theme::Palette;
 use gpui::{
-    ClickEvent, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, WindowControlArea, div, px,
+    CursorStyle, Div, FontWeight, InteractiveElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, WindowControlArea, div, px,
 };
 
 const SIDEBAR_WIDTH: f32 = 244.0;
@@ -17,8 +17,7 @@ fn win_caption_btn(
     area: WindowControlArea,
     is_close: bool,
     p: &Palette,
-    on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
+) -> StatefulDiv {
     let hover_bg = if is_close { p.red } else { p.hover_bg };
     let hover_fg = if is_close { p.on_accent } else { p.text };
 
@@ -34,26 +33,53 @@ fn win_caption_btn(
         .text_size(px(12.0))
         .text_color(p.subtext)
         .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-        .on_click(on_click)
         .child(label)
 }
 
-/// Builds the full-width top titlebar without creating an unfilled acrylic seam.
+type StatefulDiv = gpui::Stateful<Div>;
+
+/// Builds the full-width top titlebar with dedicated drag spacers and clickable controls.
 pub fn render_titlebar(
     model: &AppModel,
     p: &Palette,
-    emit: &impl Fn(UiAction, &mut gpui::Window, &mut gpui::App),
+    _emit: &impl Fn(UiAction, &mut gpui::Window, &mut gpui::App),
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
 ) -> Div {
     let current = model.current_machine();
     let e_toggle = emit_clone();
-    let e_min = emit_clone();
-    let e_max = emit_clone();
-    let e_close = emit_clone();
     let e_search = emit_clone();
     let e_more = emit_clone();
 
-    let mut left_pane = div()
+    let mut brand_drag = div()
+        .flex_1()
+        .h_full()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .window_control_area(WindowControlArea::Drag)
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .child("Guesthouse"),
+        );
+
+    if !model.title_version.is_empty() {
+        brand_drag = brand_drag.child(
+            div()
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded(px(5.0))
+                .bg(p.surface0)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.subtext)
+                .child(model.title_version.clone()),
+        );
+    }
+
+    let left_pane = div()
         .h_full()
         .bg(if model.sidebar_open { p.sidebar_bg } else { p.main_bg })
         .border_b_1()
@@ -62,7 +88,6 @@ pub fn render_titlebar(
         .flex()
         .items_center()
         .gap(px(8.0))
-        .window_control_area(WindowControlArea::Drag)
         .when(model.sidebar_open, |d| d.w(px(SIDEBAR_WIDTH)).flex_shrink_0().border_r_1())
         .child(
             div()
@@ -80,27 +105,7 @@ pub fn render_titlebar(
                 .on_click(move |_, w, cx| e_toggle(UiAction::ToggleSidebar, w, cx))
                 .child("◧"),
         )
-        .child(
-            div()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text)
-                .child("Guesthouse"),
-        );
-
-    if !model.title_version.is_empty() {
-        left_pane = left_pane.child(
-            div()
-                .px(px(6.0))
-                .py(px(1.5))
-                .rounded(px(5.0))
-                .bg(p.surface0)
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.subtext)
-                .child(model.title_version.clone()),
-        );
-    }
+        .child(brand_drag);
 
     let mut tabs_strip = div()
         .h(px(30.0))
@@ -109,6 +114,7 @@ pub fn render_titlebar(
         .bg(p.surface0)
         .border_1()
         .border_color(p.border)
+        .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(2.0));
@@ -225,36 +231,19 @@ pub fn render_titlebar(
         );
     }
 
-    let _ = emit;
-
     let caption_group = div()
         .flex()
         .items_center()
         .ml(px(6.0))
-        .child(win_caption_btn(
-            "win-min",
-            "—",
-            WindowControlArea::Min,
-            false,
-            p,
-            move |_, w, cx| e_min(UiAction::MinimizeWindow, w, cx),
-        ))
-        .child(win_caption_btn(
-            "win-max",
-            "□",
-            WindowControlArea::Max,
-            false,
-            p,
-            move |_, w, cx| e_max(UiAction::MaximizeOrRestoreWindow, w, cx),
-        ))
-        .child(win_caption_btn(
-            "win-close",
-            "×",
-            WindowControlArea::Close,
-            true,
-            p,
-            move |_, w, cx| e_close(UiAction::CloseWindow, w, cx),
-        ));
+        .child(win_caption_btn("win-min", "—", WindowControlArea::Min, false, p))
+        .child(win_caption_btn("win-max", "□", WindowControlArea::Max, false, p))
+        .child(win_caption_btn("win-close", "×", WindowControlArea::Close, true, p));
+
+    let mid_drag = div()
+        .flex_1()
+        .min_w(px(24.0))
+        .h_full()
+        .window_control_area(WindowControlArea::Drag);
 
     let main_pane = div()
         .flex_1()
@@ -266,11 +255,11 @@ pub fn render_titlebar(
         .pl(px(14.0))
         .flex()
         .items_center()
-        .justify_between()
-        .window_control_area(WindowControlArea::Drag)
         .child(tabs_strip)
+        .child(mid_drag)
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .child(right_actions)

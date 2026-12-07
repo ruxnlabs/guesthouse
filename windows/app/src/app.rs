@@ -33,6 +33,7 @@ mod drive_setup;
 mod forms;
 mod lines;
 mod message;
+mod new_machine_vm;
 mod plan;
 #[cfg(feature = "preview")]
 mod preview;

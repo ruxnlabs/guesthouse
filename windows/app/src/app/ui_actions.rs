@@ -12,15 +12,6 @@ use crate::preferences::WhenOut;
 use crate::remote_view::Ask;
 use crate::update;
 
-const NEW_SYSTEM_CHOICES: [Choice; 6] = [
-    Choice::Windows,
-    Choice::Distro(guesthouse_control::Distro::Ubuntu),
-    Choice::Distro(guesthouse_control::Distro::Debian),
-    Choice::Distro(guesthouse_control::Distro::Fedora),
-    Choice::Distro(guesthouse_control::Distro::Arch),
-    Choice::LinuxIso,
-];
-
 impl Main {
     /// Handles a user action emitted from the shared GPUI view.
     pub(super) fn handle_ui_action(&mut self, action: UiAction) {
@@ -48,7 +39,7 @@ impl Main {
                 self.more_menu_open = false;
                 self.go(Page::New);
                 if self.form.choice.is_none() {
-                    self.choose(Choice::Windows);
+                    self.choose(CHOICES[0]);
                 }
             }
             UiAction::OpenSettings => {
@@ -166,23 +157,34 @@ impl Main {
             UiAction::RestoreSnapshot(label) => self.prompt_snapshot(&label, true),
             UiAction::DeleteSnapshot(label) => self.prompt_snapshot(&label, false),
             UiAction::SelectNewSystem(idx) => {
-                if let Some(choice) = NEW_SYSTEM_CHOICES.get(idx).copied() {
+                if let Some(choice) = CHOICES.get(idx).copied() {
                     self.choose(choice);
                 }
             }
-            UiAction::SetNewDriveMode(on) => {
-                let choice = if on { Choice::Drive } else { Choice::Windows };
-                self.choose(choice);
-            }
-            UiAction::SelectNewDrive(id_str) => {
-                if let Ok(drive_num) = id_str.parse::<u32>()
-                    && let Some(Ok(drives)) = &self.form.drives
-                    && let Some(drv) = drives.iter().find(|d| d.number == drive_num).cloned()
-                    && let Some(src) = drive_candidate(&drv)
-                {
-                    self.form.drive = Some(src.drive);
-                    self.form.partitions = src.partitions;
+            UiAction::SelectNewEdition(idx) => {
+                if idx < EDITIONS.len() {
+                    self.form.edition = idx;
                 }
+            }
+            UiAction::SelectNewDesktop(idx) => self.form.choose_desktop(idx),
+            UiAction::SelectNewCard(idx) => {
+                if let Some(card) = self.card_choices().get(idx).cloned() {
+                    self.form.card = card;
+                }
+            }
+            UiAction::ToggleNewTpm => self.form.tpm = !self.form.tpm,
+            UiAction::ToggleNewNetwork => self.form.network = !self.form.network,
+            UiAction::ToggleNewShareReadOnly => {
+                self.form.share_read_only = !self.form.share_read_only;
+            }
+            UiAction::BrowseNewLocation => self.browse_folder(FolderFor::Location),
+            UiAction::BrowseNewShareFolder => self.browse_folder(FolderFor::Form),
+            UiAction::ToggleNewDrivePartition {
+                drive,
+                partition,
+                selected,
+            } => {
+                self.form.choose_partition(drive, partition, selected);
             }
             UiAction::DeltaNewMemory(delta_gb) => {
                 let cur = self.form.memory_mb.unwrap_or(8192.0) / 1024.0;
@@ -357,6 +359,9 @@ impl Main {
             }
             TextFieldId::NewMachineName => self.form.type_name(value),
             TextFieldId::NewMachineInstaller => self.form.image = value,
+            TextFieldId::NewMachineUser => self.form.user = value,
+            TextFieldId::NewMachineLocation => self.form.location = value,
+            TextFieldId::NewMachineShareFolder => self.form.share_folder = value,
             TextFieldId::SnapshotName => self.snapshot_label = value,
             TextFieldId::PortForwardHost => self.pending_fwd_host = value,
             TextFieldId::PortForwardGuest => self.pending_fwd_guest = value,

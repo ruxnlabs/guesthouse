@@ -84,6 +84,9 @@ impl GuesthouseView {
                     TextFieldId::PaletteSearch
                         | TextFieldId::NewMachineName
                         | TextFieldId::NewMachineInstaller
+                        | TextFieldId::NewMachineUser
+                        | TextFieldId::NewMachineLocation
+                        | TextFieldId::NewMachineShareFolder
                         | TextFieldId::ReportNote
                 )
             )
@@ -528,6 +531,9 @@ fn read_field_from_model(model: &AppModel, field: TextFieldId) -> String {
         TextFieldId::PaletteSearch => model.palette.query.clone(),
         TextFieldId::NewMachineName => model.new_machine.name.clone(),
         TextFieldId::NewMachineInstaller => model.new_machine.installer_path.clone(),
+        TextFieldId::NewMachineUser => model.new_machine.user.clone(),
+        TextFieldId::NewMachineLocation => model.new_machine.location.clone(),
+        TextFieldId::NewMachineShareFolder => model.new_machine.share_folder.clone(),
         TextFieldId::ReportNote => model.report.note.clone(),
         TextFieldId::SnapshotName => model
             .current_machine()
@@ -549,6 +555,9 @@ fn write_field_in_model(model: &mut AppModel, field: TextFieldId, value: String)
         TextFieldId::PaletteSearch => model.palette.query = value,
         TextFieldId::NewMachineName => model.new_machine.name = value,
         TextFieldId::NewMachineInstaller => model.new_machine.installer_path = value,
+        TextFieldId::NewMachineUser => model.new_machine.user = value,
+        TextFieldId::NewMachineLocation => model.new_machine.location = value,
+        TextFieldId::NewMachineShareFolder => model.new_machine.share_folder = value,
         TextFieldId::ReportNote => model.report.note = value,
         TextFieldId::SnapshotName => {
             if let Some(m) = selected_machine_mut(model) {
