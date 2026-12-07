@@ -111,6 +111,7 @@ pub fn run_window(launch: WindowLaunch) {
                 })
                 .detach();
         });
+        cx.activate(true);
     });
 }
 
