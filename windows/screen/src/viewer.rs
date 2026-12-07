@@ -24,9 +24,11 @@ use crate::link::Link;
 use crate::measure::Measure;
 use crate::pill::Content;
 use crate::window::{
-    TOLD, client_size, is_fullscreen, is_maximized, make_window, pump, scale, show_cursor, toggle_fullscreen,
+    TOLD, client_size, is_fullscreen, is_maximized, is_minimized, make_window, make_window_placed,
+    primary_work_area, pump, scale, show_cursor, toggle_fullscreen, window_rect, work_area_for,
 };
 use crate::window_input::{Raw, Translate};
+use crate::window_state::{self, SavedWindow};
 
 /// What a viewer saw, for its log.
 pub type Report<'a> = &'a mut dyn FnMut(&str);
@@ -66,14 +68,33 @@ pub fn run(
 ) -> Result<(), String> {
     let mut device = Device::on_largest_card().map_err(|error| format!("d3d11: {error}"))?;
     report(&format!("drawing on {}", device.adapter));
-    let window = make_window(title, width, height).map_err(|error| format!("the window: {error}"))?;
+    let settings =
+        std::env::var_os("LOCALAPPDATA").map(|base| std::path::PathBuf::from(base).join("Guesthouse"));
+    let remember = width == 0 || height == 0;
+    let (window, mut last_normal, mut last_saved) = if remember {
+        let initial = match settings.as_deref().and_then(|folder| window_state::read(folder, title)) {
+            Some(saved) => window_state::clamp_to_work(saved, work_area_for(saved)),
+            None => window_state::default_window(primary_work_area()),
+        };
+        let window = make_window_placed(title, initial).map_err(|error| format!("the window: {error}"))?;
+        (
+            window,
+            (initial.x, initial.y, initial.width, initial.height),
+            None,
+        )
+    } else {
+        let window = make_window(title, width, height).map_err(|error| format!("the window: {error}"))?;
+        (window, (0, 0, width, height), None)
+    };
+    let (actual_w, actual_h) = client_size(window);
+    let init_w = if actual_w > 0 { actual_w } else { width.max(1280) };
+    let init_h = if actual_h > 0 { actual_h } else { height.max(720) };
+    report(&format!("window opened at {init_w}x{init_h}"));
     let mut draw = Draw::new(&device, window).map_err(|error| format!("the swap chain: {error}"))?;
     draw.sdr_white = display::sdr_white(window);
     report(&format!("the window's monitor shows SDR white at {:.0} nits", draw.sdr_white * 80.0));
     // The bar over the picture: this machine's setting, and the window width and scale it's laid
     // out for.
-    let settings =
-        std::env::var_os("LOCALAPPDATA").map(|base| std::path::PathBuf::from(base).join("Guesthouse"));
     TOLD.with(|told| told.kept.set(settings.as_deref().is_some_and(|folder| bar::read_kept(folder, title))));
     let mut laid_out = (0u32, 0.0f32);
     let Connection { screen: mut link, mut helper, later } = connection;
@@ -90,7 +111,7 @@ pub fn run(
     let argb = Format { fourcc: u32::from_le_bytes(*b"AR24"), modifier: 0 };
     let refresh = display::refresh_millihertz(window);
     report(&format!("the window's monitor refreshes at {:.3} Hz", f64::from(refresh) / 1000.0));
-    let mut asked = Mode { width, height, refresh_millihertz: refresh };
+    let mut asked = Mode { width: init_w, height: init_h, refresh_millihertz: refresh };
     let new_view = |asked: Mode| GuestView::new(vec![xrgb, argb], refresh.max(1), Some(asked));
     let mut view = new_view(asked);
     let mut pictures: Vec<Option<Picture>> = Vec::new();
@@ -112,6 +133,31 @@ pub fn run(
     let mut guest_cursor: Option<Cursor> = None;
     // The size of the picture last drawn, which the pointer's place is reckoned in.
     let mut picture_size: Option<(u32, u32)> = None;
+    let save_window_state = |last_normal: &mut (i32, i32, u32, u32), last_saved: &mut Option<SavedWindow>| {
+        if !remember || is_fullscreen() || is_minimized(window) {
+            return;
+        }
+        if !is_maximized(window)
+            && let Some(rect) = window_rect(window)
+            && rect.2 >= 320
+            && rect.3 >= 200
+        {
+            *last_normal = rect;
+        }
+        let next = SavedWindow {
+            x: last_normal.0,
+            y: last_normal.1,
+            width: last_normal.2,
+            height: last_normal.3,
+            maximized: is_maximized(window),
+        };
+        if *last_saved != Some(next)
+            && let Some(folder) = &settings
+            && window_state::write(folder, title, next).is_ok()
+        {
+            *last_saved = Some(next);
+        }
+    };
     send(&mut view, &mut link, &mut helper, report)?;
     loop {
         // SAFETY: waits on two events this owns and the thread's messages.
@@ -132,6 +178,7 @@ pub fn run(
         events.extend(later.as_ref().map(Later::arrived));
         unsafe { MsgWaitForMultipleObjects(Some(&events), false, timeout, QS_ALLINPUT) };
         if !pump() {
+            save_window_state(&mut last_normal, &mut last_saved);
             return Ok(());
         }
         let mut redraw = TOLD.with(|told| told.repaint.take());
@@ -170,6 +217,7 @@ pub fn run(
             report(&format!("saving the bar's setting: {error}"));
         }
         if TOLD.with(|told| told.settled.take() && !told.sizing.get()) {
+            save_window_state(&mut last_normal, &mut last_saved);
             // The window's size, and its monitor's refresh: it may have moved to another monitor.
             let (width, height) = client_size(window);
             draw.sdr_white = display::sdr_white(window);
@@ -258,7 +306,46 @@ pub fn run(
                         old_slots = guest_slots.replace(made);
                         retiring.extend(current.take().map(|frame| (draw.last_value(), frame)));
                     }
-                    Err(error) => report(&format!("the guest's ring: {error}")),
+                    Err(error) => {
+                        let mut switched = false;
+                        if current.is_none() && retiring.is_empty() && guest_slots.is_none() {
+                            for other in Device::other_cards(&device.adapter) {
+                                if let Ok((raw, handles)) =
+                                    crate::guest_slots::create_raw_slots(&other, vm, &wanted)
+                                {
+                                    report(&format!(
+                                        "the guest's ring is on {}: switching from {}",
+                                        other.adapter, device.adapter
+                                    ));
+                                    let sdr_white = draw.sdr_white;
+                                    drop(draw);
+                                    device = other;
+                                    draw = Draw::new(&device, window)
+                                        .map_err(|e| format!("the swap chain: {e}"))?;
+                                    draw.sdr_white = sdr_white;
+                                    laid_out = (0, 0.0);
+                                    let made = GuestSlots::from_raw(&draw, wanted, raw)?;
+                                    report(&format!(
+                                        "ring {}: {} slots of {}x{} (DXGI format {}) made in guest process {}",
+                                        wanted.generation,
+                                        wanted.slots,
+                                        wanted.width,
+                                        wanted.height,
+                                        wanted.dxgi_format,
+                                        wanted.process_id
+                                    ));
+                                    view.slots_made(wanted, handles);
+                                    old_slots = guest_slots.replace(made);
+                                    retiring.extend(current.take().map(|frame| (draw.last_value(), frame)));
+                                    switched = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !switched {
+                            report(&format!("the guest's ring: {error}"));
+                        }
+                    }
                 },
                 Ok(Change::NoPicture) => {
                     retiring.extend(current.take().map(|frame| (draw.last_value(), frame)));

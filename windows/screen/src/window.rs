@@ -11,13 +11,17 @@ mod keys;
 use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{ScreenToClient, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, MonitorFromRect, ScreenToClient, ValidateRect,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
-    IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW, SIZE_MAXIMIZED,
-    SIZE_MINIMIZED, TranslateMessage, WINDOW_EX_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_PAINT,
-    WM_QUIT, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+    GetClientRect, GetWindowRect, IDC_ARROW, IsIconic, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
+    PostQuitMessage, RegisterClassExW, SIZE_MAXIMIZED, SIZE_MINIMIZED, SW_SHOWMAXIMIZED,
+    SW_SHOWNORMAL, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_DESTROY, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_PAINT, WM_QUIT, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, HCURSOR, HTCLIENT, SetCursor, SetForegroundWindow, WM_KILLFOCUS, WM_SETCURSOR, WM_SETFOCUS,
@@ -27,6 +31,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::bar::{Bar, Hit, Layout, Situation};
 use crate::window_input::{Raw, raw_from_message};
+use crate::window_state::{RectPx, SavedWindow};
 
 pub(crate) use frame::{is_fullscreen, is_maximized, scale, toggle_fullscreen};
 
@@ -208,6 +213,115 @@ pub(crate) fn make_window(title: &str, width: u32, height: u32) -> windows::core
         let _ = SetForegroundWindow(window);
         Ok(window)
     }
+}
+
+pub(crate) fn primary_work_area() -> RectPx {
+    // SAFETY: queries primary monitor work area.
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            RectPx {
+                left: info.rcWork.left,
+                top: info.rcWork.top,
+                right: info.rcWork.right,
+                bottom: info.rcWork.bottom,
+            }
+        } else {
+            RectPx {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1032,
+            }
+        }
+    }
+}
+
+pub(crate) fn work_area_for(saved: SavedWindow) -> RectPx {
+    let rect = RECT {
+        left: saved.x,
+        top: saved.y,
+        right: saved.x.saturating_add(saved.width as i32),
+        bottom: saved.y.saturating_add(saved.height as i32),
+    };
+    // SAFETY: queries nearest monitor work area for `rect`.
+    unsafe {
+        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return RectPx {
+                left: info.rcWork.left,
+                top: info.rcWork.top,
+                right: info.rcWork.right,
+                bottom: info.rcWork.bottom,
+            };
+        }
+    }
+    primary_work_area()
+}
+
+pub(crate) fn make_window_placed(title: &str, placed: SavedWindow) -> windows::core::Result<HWND> {
+    let class = w!("GuesthouseGuestScreen");
+    // SAFETY: registers the class (again is harmless) and creates a placed window on this thread.
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let description = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(procedure),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: icon(instance.into(), 0),
+            hIconSm: icon(instance.into(), 16),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassExW(&description);
+        let title_h = HSTRING::from(title);
+        let window = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            PCWSTR(title_h.as_ptr()),
+            WS_OVERLAPPEDWINDOW,
+            placed.x,
+            placed.y,
+            placed.width as i32,
+            placed.height as i32,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        frame::prepare(window);
+        keys::keep_for_the_guest();
+        let _ = ShowWindow(
+            window,
+            if placed.maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL },
+        );
+        let _ = SetForegroundWindow(window);
+        Ok(window)
+    }
+}
+
+pub(crate) fn window_rect(window: HWND) -> Option<(i32, i32, u32, u32)> {
+    let mut rect = RECT::default();
+    // SAFETY: reads this thread's window rectangle.
+    unsafe { GetWindowRect(window, &mut rect).ok()? };
+    let w = (rect.right - rect.left).max(0) as u32;
+    let h = (rect.bottom - rect.top).max(0) as u32;
+    (w > 0 && h > 0).then_some((rect.left, rect.top, w, h))
+}
+
+pub(crate) fn is_minimized(window: HWND) -> bool {
+    // SAFETY: plain query.
+    unsafe { IsIconic(window).as_bool() }
 }
 
 /// The embedded icon at `size` pixels (0 for the system's large size), or none.

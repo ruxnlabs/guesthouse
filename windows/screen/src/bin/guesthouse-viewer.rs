@@ -66,7 +66,7 @@ fn main() -> std::process::ExitCode {
     let ran = if let Some(pipe) = mcp_pipe {
         mcp_pipe::run(handoff.vm, connection, &pipe, &mut report)
     } else {
-        viewer::run(handoff.vm, connection, &handoff.name, 1600, 900, false, &mut report)
+        viewer::run(handoff.vm, connection, &handoff.name, 0, 0, false, &mut report)
     };
     match ran {
         Ok(()) => std::process::ExitCode::SUCCESS,

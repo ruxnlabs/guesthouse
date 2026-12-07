@@ -345,14 +345,35 @@ fn drain_packets(state: &mut PumpState) {
                     release_frame(state, prev);
                 }
                 state.pictures = handles.iter().map(|h| state.device.open(*h).ok()).collect();
+                if state.pictures.iter().all(Option::is_none)
+                    && state.guest_slots.is_none()
+                    && let Some(&first) = handles.first()
+                    && let Some(other) = Device::on_card_opening(first, &state.device.adapter)
+                {
+                    state.device = other;
+                    state.pictures = handles.iter().map(|h| state.device.open(*h).ok()).collect();
+                }
             }
             Ok(Change::MakeSlots(wanted)) => {
                 if let Some(prev) = state.current.take() {
                     release_frame(state, prev);
                 }
-                if let Ok((slots, handles)) = HeadlessSlots::make(&state.device, state.vm, wanted) {
-                    state.view.slots_made(wanted, handles);
-                    state.guest_slots = Some(slots);
+                match HeadlessSlots::make(&state.device, state.vm, wanted) {
+                    Ok((slots, handles)) => {
+                        state.view.slots_made(wanted, handles);
+                        state.guest_slots = Some(slots);
+                    }
+                    Err(_) if state.guest_slots.is_none() => {
+                        for other in Device::other_cards(&state.device.adapter) {
+                            if let Ok((slots, handles)) = HeadlessSlots::make(&other, state.vm, wanted) {
+                                state.device = other;
+                                state.view.slots_made(wanted, handles);
+                                state.guest_slots = Some(slots);
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
             Ok(Change::NoPicture) => {

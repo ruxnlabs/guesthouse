@@ -59,13 +59,23 @@ impl GuestSlots {
         wanted: SlotsWanted,
     ) -> Result<(Self, Vec<u64>), String> {
         let (raw, handles) = create_raw_slots(device, vm, &wanted)?;
+        let made = Self::from_raw(draw, wanted, raw)?;
+        Ok((made, handles))
+    }
+
+    /// Wraps pre-created raw slot textures for drawing on `draw`.
+    pub(crate) fn from_raw(
+        draw: &Draw,
+        wanted: SlotsWanted,
+        raw: Vec<(ID3D11Texture2D, IDXGIKeyedMutex)>,
+    ) -> Result<Self, String> {
         let mut slots = Vec::with_capacity(raw.len());
         for (index, (texture, mutex)) in raw.into_iter().enumerate() {
             let picture =
                 draw.picture_of(texture).map_err(|error| format!("slot {index}'s view: {error}"))?;
             slots.push(Slot { picture, mutex, held: false });
         }
-        Ok((Self { wanted, slots }, handles))
+        Ok(Self { wanted, slots })
     }
 
     /// Takes the read key of `slot` if the guest has let go of it, without waiting. The slot's
@@ -106,9 +116,13 @@ fn acquire(mutex: &IDXGIKeyedMutex, key: u64) -> bool {
     result.0 == 0
 }
 
-type RawSlots = (Vec<(ID3D11Texture2D, IDXGIKeyedMutex)>, Vec<u64>);
+pub(crate) type RawSlots = (Vec<(ID3D11Texture2D, IDXGIKeyedMutex)>, Vec<u64>);
 
-fn create_raw_slots(device: &Device, vm: u128, wanted: &SlotsWanted) -> Result<RawSlots, String> {
+pub(crate) fn create_raw_slots(
+    device: &Device,
+    vm: u128,
+    wanted: &SlotsWanted,
+) -> Result<RawSlots, String> {
     let duplicate = duplicate_export().ok_or("gdi32 has no D3DKMTDuplicateHandle")?;
     let description = D3D11_TEXTURE2D_DESC {
         Width: wanted.width,

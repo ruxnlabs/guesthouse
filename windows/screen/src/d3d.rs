@@ -8,7 +8,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11Device1,
     ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory1,
+};
 use windows::core::Interface;
 
 pub struct Device {
@@ -66,6 +68,33 @@ impl Device {
             }
             None
         }
+    }
+
+    /// Every hardware GPU adapter other than `except`, in DXGI enumeration order, for finding which
+    /// card hosts a Windows guest when `D3DKMTDuplicateHandle` rejects the initial adapter.
+    pub fn other_cards(except: &str) -> Vec<Self> {
+        let mut out = Vec::new();
+        // SAFETY: COM calls on interfaces this owns.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return out };
+            let mut index = 0;
+            while let Ok(adapter) = factory.EnumAdapters1(index) {
+                index += 1;
+                let Ok(description) = adapter.GetDesc1() else { continue };
+                if (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                    continue;
+                }
+                let name =
+                    String::from_utf16_lossy(&description.Description).trim_end_matches('\0').to_owned();
+                if name == except {
+                    continue;
+                }
+                if let Ok(device) = Self::on(&adapter, name) {
+                    out.push(device);
+                }
+            }
+        }
+        out
     }
 
     fn on(adapter: &IDXGIAdapter1, name: String) -> windows::core::Result<Self> {
