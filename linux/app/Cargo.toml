@@ -23,8 +23,6 @@ preview = []
 guesthouse-app-core.workspace = true
 # The window: the host sends it an AppModel and hears back a UiAction.
 guesthouse-ui.workspace = true
-# The slot type a task is launched in.
-guesthouse-daemon.workspace = true
 # The settings' MCP config for a local client.
 guesthouse-mcp-core.workspace = true
 # Lines from the single-instance socket are read capped (clippy.toml).
@@ -37,6 +35,7 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 rustix = { version = "1", features = ["fs"] }
 # What the app remembers is a small JSON file, app-core's.
 serde_json = "1"
+# The look's types are read from those preferences as they are written.
 serde = "1"
 
 [lints]

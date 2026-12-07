@@ -132,6 +132,8 @@ impl App {
             AppRequest::Window => {}
             AppRequest::Settings(id) => {
                 if self.entry(&id).is_some() {
+                    self.settings_open = false;
+                    self.palette = None;
                     self.selected = Some(id);
                     self.tab = TabId::Display;
                 }

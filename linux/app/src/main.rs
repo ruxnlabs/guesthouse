@@ -23,6 +23,7 @@ use guesthouse_app_core::context::Context;
 use guesthouse_app_core::log::{log_panics, write_log};
 use guesthouse_app_core::paths::Paths;
 use guesthouse_app_core::screen::PROGRAM;
+use guesthouse_app_core::screen::app_request::AppRequest;
 use instance::{Asked, Claim};
 use std::env;
 use std::os::unix::process::CommandExt;
@@ -99,7 +100,7 @@ fn main() -> ExitCode {
     let (asks, main_asks) = mpsc::channel::<MainAsk>();
     let models: window::Models = Arc::default();
     let heard = Mutex::new(inbox.clone());
-    instance.listen(move |asked| {
+    let socket = instance.listen(move |asked| {
         if let Ok(inbox) = heard.lock() {
             let _ = inbox.send(Message::Asked(asked));
         }
@@ -122,8 +123,8 @@ fn main() -> ExitCode {
         shown,
     });
     app.connect_shell(inbox.clone());
-    if let guesthouse_app_core::screen::app_request::AppRequest::Window = request {
-    } else {
+    // What this start asked beyond the window, as a second start's would be.
+    if request != AppRequest::Window {
         let _ = inbox.send(Message::Asked(Asked { request, token: None }));
     }
     let controller_models = models.clone();
@@ -133,6 +134,7 @@ fn main() -> ExitCode {
         .expect("spawn the controller");
     window::run(main_asks, inbox, models);
     let _ = controller.join();
+    let _ = std::fs::remove_file(socket);
     ExitCode::SUCCESS
 }
 

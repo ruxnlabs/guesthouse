@@ -2820,7 +2820,6 @@ version = "0.16.2"
 dependencies = [
  "guesthouse-app-core",
  "guesthouse-basics",
- "guesthouse-daemon",
  "guesthouse-mcp-core",
  "guesthouse-ui",
  "ksni",

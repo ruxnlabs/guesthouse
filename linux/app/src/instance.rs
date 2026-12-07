@@ -106,8 +106,10 @@ pub fn send(runtime: &Path, asked: &Asked) -> io::Result<()> {
 }
 
 impl Instance {
-    /// Hears each second start on a thread of its own, for as long as the process runs.
-    pub fn listen(self, heard: impl Fn(Asked) + Send + 'static) {
+    /// Hears each second start on a thread of its own, for as long as the process runs. Gives the
+    /// socket's path, for the app to take away as it ends: the thread is still listening then.
+    pub fn listen(self, heard: impl Fn(Asked) + Send + 'static) -> PathBuf {
+        let socket = self.socket.clone();
         thread::Builder::new()
             .name("app-instance".into())
             .spawn(move || {
@@ -122,6 +124,7 @@ impl Instance {
                 }
             })
             .expect("spawn the single-instance listener");
+        socket
     }
 }
 

@@ -24,7 +24,8 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
     let windows = machine.kind == Kind::Windows;
     MachineVm {
         name: machine.name.clone(),
-        system_label: machine.kind_name().to_owned(),
+        // The hero puts the graphics beside it, so Windows' own name doesn't say GPU-PV again.
+        system_label: if windows { "Windows" } else { machine.kind_name() }.to_owned(),
         short_tag: short_tag(machine),
         is_windows: windows,
         status: machine_status(machine, status),
