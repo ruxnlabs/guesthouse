@@ -47,22 +47,25 @@ listing() {
     (cd "$H" && find . -printf '%y %m %p %l\n' | sort)
 }
 
-# Which of the two apps this GTK must get, and whether it did.
+# Which of the two apps and two screens this GTK must get, and whether it did.
 check_app() {
     gtk=$("$current/guesthouse-check" | awk -F '\t' '$1 == "gtk" { print $2 }')
     [ -n "$gtk" ] || fail "guesthouse-check found no GTK"
-    tar -xJf "$release/$payload" -C "$T" --wildcards '*/guesthouse' '*/guesthouse-no-hdr'
-    wanted_app=guesthouse-no-hdr
-    [ "$(printf '%s\n%s\n' "$HDR_GTK" "$gtk" | sort -V | tail -n 1)" != "$gtk" ] || wanted_app=guesthouse
-    have=$(sha256sum <"$current/guesthouse")
-    [ "$have" = "$(sha256sum <"$T/guesthouse-$version-x86_64/$wanted_app")" ] || fail "GTK $gtk didn't get $wanted_app"
-    [ ! -e "$current/guesthouse-no-hdr" ] || fail "the other app is still there"
-    printf 'GTK %s got %s\n' "$gtk" "$wanted_app"
+    tar -xJf "$release/$payload" -C "$T" --wildcards '*/guesthouse' '*/guesthouse-no-hdr' \
+        '*/guesthouse-screen' '*/guesthouse-screen-no-hdr'
+    for program in guesthouse guesthouse-screen; do
+        wanted_app=$program-no-hdr
+        [ "$(printf '%s\n%s\n' "$HDR_GTK" "$gtk" | sort -V | tail -n 1)" != "$gtk" ] || wanted_app=$program
+        have=$(sha256sum <"$current/$program")
+        [ "$have" = "$(sha256sum <"$T/guesthouse-$version-x86_64/$wanted_app")" ] || fail "GTK $gtk didn't get $wanted_app"
+        [ ! -e "$current/$program-no-hdr" ] || fail "the other $program is still there"
+        printf 'GTK %s got %s\n' "$gtk" "$wanted_app"
+    done
 }
 
 # -r also resolves every symbol, so a library that's here but too old shows too.
 check_libraries() {
-    for program in guesthouse guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-remote-view guesthouse-clock-helper \
+    for program in guesthouse guesthouse-screen guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-remote-view guesthouse-clock-helper \
         qemu/build/qemu-system-x86_64 qemu/build/nvfwd-sensord qemu/build/qemu-bridge-helper; do
         [ -e "$current/$program" ] || fail "$program isn't there"
         ldd -r "$current/$program" >"$T/ldd" 2>&1 || true

@@ -135,9 +135,10 @@ stdenvNoCC.mkDerivation {
     # The install script is how the app tells an install of its own from any other, and it updates the
     # first kind. This one is the package manager's to update.
     rm install.sh uninstall.sh
-    # These are for install.sh: the second app is for a GTK older than 4.16, and the list is for
-    # checking the host's libraries.
-    rm guesthouse-no-hdr needs-symbols
+    # These are for install.sh: the second app and screen are for a GTK older than 4.16, and the list
+    # is for checking the host's libraries. The app starts guesthouse-screen from its own folder, and
+    # the screen has the app's wrapped environment from it, so it needs no wrapper of its own.
+    rm guesthouse-no-hdr guesthouse-screen-no-hdr needs-symbols
 
     mv share/io.github.xnixy.Guesthouse.desktop $out/share/applications/
     mv share/icons $out/share/icons
