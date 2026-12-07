@@ -147,10 +147,36 @@ jobs:
           set -eu
           mkdir "$RUNNER_TEMP/helpers"
           tar -xf "$RUNNER_TEMP/helpers-tar/helpers.tar" -C "$RUNNER_TEMP/helpers"
+      - name: The pinned ruxn-mcp binary
+        id: mcp
+        # shared/mcp/mcp.json names the file on files.ruxn.com and its SHA-256. With no hash there yet
+        # the app is built without it, as before; with one, a file of other bytes stops the build.
+        run: |
+          set -eu
+          eval "$(python3 -c '
+          import json, shlex
+          d = json.load(open("shared/mcp/mcp.json"))
+          m = d["targets"]["macos_aarch64"]["mcp"]
+          print("BASE=" + shlex.quote(d["base"]))
+          print("FILE=" + shlex.quote(m["file"]))
+          print("SHA=" + shlex.quote(m["sha256"]))
+          ')"
+          if printf '%s' "$SHA" | grep -Eqx '[0-9a-f]{64}'; then
+            mkdir -p "$RUNNER_TEMP/mcp"
+            curl -fsSL --proto =https --max-time 120 -o "$RUNNER_TEMP/mcp/ruxn-mcp" "${BASE}${FILE}"
+            echo "$SHA  $RUNNER_TEMP/mcp/ruxn-mcp" | shasum -a 256 -c -
+            chmod +x "$RUNNER_TEMP/mcp/ruxn-mcp"
+            "$RUNNER_TEMP/mcp/ruxn-mcp" --version
+            echo "dir=$RUNNER_TEMP/mcp" >>"$GITHUB_OUTPUT"
+          fi
       - name: Build the app and put the helpers in it
+        env:
+          # build.sh copies it to build/ruxn-mcp, and the project puts that in Contents/Helpers.
+          GUESTHOUSE_MCP_DIR: ${{ steps.mcp.outputs.dir }}
         run: |
           set -eu
           sh mac/nightly.sh --stage "$RUNNER_TEMP/stage" --helpers "$RUNNER_TEMP/helpers"
+          [ -z "$GUESTHOUSE_MCP_DIR" ] || [ -x "$RUNNER_TEMP/stage/Guesthouse.app/Contents/Helpers/ruxn-mcp" ]
           tar -cf "$RUNNER_TEMP/stage.tar" -C "$RUNNER_TEMP/stage" .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

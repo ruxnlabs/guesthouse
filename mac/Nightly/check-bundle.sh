@@ -15,6 +15,7 @@
 #     lets it load its libraries with no team), and the graphics process and rmhost have no entitlements;
 #   - the bundled QEMU starts and lists the pvg-fwd device, and the graphics process says --frames
 #     and carries its own identity (mac/pvg-host/Info.plist), by which Metal keeps its cache;
+#   - if ruxn-mcp is in Contents/Helpers, it has no entitlements and says its version;
 #   - with --lookup, the app's own lookup (the core's tools and firmware search, the one the app calls)
 #     finds all of it inside the bundle.
 set -eu
@@ -93,6 +94,14 @@ check "the bundled QEMU starts and has the pvg-fwd device" sh -c '"$1" -device h
 check "the graphics process says --frames" sh -c '"$1" 2>&1 | grep -q -- --frames' sh "$helpers/guesthouse-pvg-host"
 check "the graphics process has its own identity (Info.plist in the program)" sh -c 'codesign -dv "$1" 2>&1 | grep -q "^Identifier=com.ruxn.guesthouse.pvg-host$"' sh "$helpers/guesthouse-pvg-host"
 check "rmhost says what it is" sh -c '"$1" 2>&1 | grep -qi rmhost' sh "$helpers/rmhost"
+if [ -e "$helpers/ruxn-mcp" ]; then
+    if [ -z "$(entitlements_of "$helpers/ruxn-mcp" | grep -o '<key>[^<]*</key>' || true)" ]; then
+        echo "ok: ruxn-mcp has no entitlements"
+    else
+        echo "FAIL: ruxn-mcp has entitlements"; failed=1
+    fi
+    check "ruxn-mcp says its version" sh -c '"$1" --version | grep -q "^ruxn-mcp "' sh "$helpers/ruxn-mcp"
+fi
 
 if [ "$lookup" = yes ]; then
     repo=$(cd "$here/../.." && pwd)

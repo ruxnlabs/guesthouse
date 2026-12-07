@@ -262,6 +262,13 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-GPL-2.0.txt"
         echo "licence, built by mac/build-kosm-host.sh of the repository above from the Mesa commit"
         echo "Contents/Resources/kosm/SOURCE.txt names; Mesa's licence page is in Contents/Resources/kosm/licences."
     fi
+    if [ -f "$app/Contents/Helpers/ruxn-mcp" ]; then
+        echo
+        echo "ruxn-mcp (Contents/Helpers/ruxn-mcp), the MCP server that lets an AI client see and use a machine"
+        echo "whose owner allowed it, is RUXN LLC's, under MIT OR Apache-2.0. It is the build that"
+        echo "shared/mcp/mcp.json of the repository above pins by its SHA-256; its source is"
+        echo "https://github.com/ruxnlabs/ruxn-mcp."
+    fi
     if [ -f "$app/Contents/Resources/qemu/pvgfb.rom" ]; then
         echo
         echo "pvgfb.rom (Contents/Resources/qemu) is a UEFI driver of ours that gives a guest's firmware a"
