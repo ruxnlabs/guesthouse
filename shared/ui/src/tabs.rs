@@ -142,8 +142,8 @@ pub fn render_sharing(
     let mut mcp_card = card(p)
         .child(card_header("Model Context Protocol (MCP)", Some(&sh.mcp_status), p))
         .child(setting_row(
-            "Allow local AI assistants to inspect and control",
-            "Exposes this machine over the local named pipe with host pinning.",
+            "Allow MCP control",
+            "Lets local MCP clients inspect and control this machine over the local named pipe.",
             toggle_switch(
                 "sh-mcp-toggle",
                 sh.mcp_enabled,

@@ -343,13 +343,7 @@ impl Main {
             return main;
         }
         main.take_status(start.first.clone());
-        let only = main
-            .status()
-            .filter(|status| status.machines.len() == 1)
-            .map(|status| status.machines[0].name.clone());
-        if let Some(name) = only {
-            main.enter(name, Section::Overview);
-        } else if let Some(first) = main.status().and_then(|s| s.machines.first()).map(|m| m.name.clone()) {
+        if let Some(first) = main.status().and_then(|s| view_model::preferred_machine_name(&s.machines)) {
             main.enter(first, Section::Overview);
         }
         if main.looks_by_itself() {

@@ -393,3 +393,122 @@ fn a_download_shows_only_while_it_is_the_newest_note() {
     lines.push(Line { kind: Kind::Guest, text: "Downloading Debian: 1 of 2 MB".into() });
     assert!(downloading(&lines).is_none(), "the guest's words aren't the service's");
 }
+
+fn test_main(machines: Vec<Machine>) -> Main {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    let (tx, _rx) = mpsc::channel();
+    let (job_tx, _job_rx) = mpsc::channel();
+    let mut main = Main {
+        seen: Err(String::new()),
+        page: Page::Home,
+        back_to: Page::Home,
+        settings_back: Page::Home,
+        section: Section::Overview,
+        layout: Layout::of(DEFAULT_WIDTH),
+        sidebar_open: true,
+        more_menu_open: false,
+        selected: None,
+        log: new_log(),
+        watch: None,
+        watch_id: 0,
+        rewatch: false,
+        account: None,
+        news: None,
+        deleting: None,
+        drive_ask: None,
+        updates: Updates::new(false, guesthouse_control::WINDOWS_VERSION),
+        updater: Arc::new(crate::system::Network::new(None)),
+        look_stop: Arc::new(AtomicBool::new(false)),
+        download_stop: None,
+        install_ask: false,
+        closing: false,
+        preferences: Preferences::default(),
+        opens_at_sign_in: false,
+        installed: false,
+        snapshot_ask: None,
+        snapshot_label: String::new(),
+        form: Form::default(),
+        report: ReportPage::default(),
+        draft: None,
+        pending_fwd_host: String::new(),
+        pending_fwd_guest: String::new(),
+        pending_fwd_proto: "tcp".to_owned(),
+        bridge_ask: false,
+        hyper_v_ask: false,
+        hyper_v_asking: false,
+        assigning: None,
+        watch_waits_for_owner: false,
+        restart_ask: false,
+        restart_line_closed: false,
+        palette: None,
+        making: None,
+        console: None,
+        console_id: 0,
+        jobs: job_tx,
+        window: Window(tx),
+        hwnd: Arc::new(AtomicIsize::new(0)),
+        theme: ThemeFlavor::default(),
+        accent: AccentColor::default(),
+        backdrop: BackdropMode::default(),
+        live: false,
+        viewing: None,
+        looking: None,
+        looking_id: 0,
+    };
+    let status = crate::bridge::Status {
+        version: guesthouse_control::WINDOWS_VERSION.to_owned(),
+        machines,
+        cards: Vec::new(),
+        bridging: Bridging::default(),
+    };
+    main.take_status(Ok(status));
+    main
+}
+
+#[test]
+fn running_machines_sort_to_the_top_stably() {
+    let list = vec![
+        Machine { name: "off-a".into(), state: State::Off, ..machine() },
+        Machine { name: "start-a".into(), state: State::Starting, ..machine() },
+        Machine { name: "run-a".into(), state: State::Running, ..machine() },
+        Machine { name: "fail-a".into(), state: State::Failed, ..machine() },
+        Machine { name: "run-b".into(), state: State::Running, ..machine() },
+        Machine { name: "stop-a".into(), state: State::Stopping, ..machine() },
+    ];
+    let main = test_main(list);
+    let model = view_model::build(&main);
+    let names: Vec<&str> = model.machines.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["run-a", "run-b", "start-a", "stop-a", "off-a", "fail-a"]);
+    assert_eq!(main.selected.as_deref(), Some("run-a"));
+    assert_eq!(model.selected_machine.as_deref(), Some("run-a"));
+}
+
+#[test]
+fn sharing_tab_stays_selected_for_stopped_linux_and_windows_machines() {
+    use guesthouse_ui::{TabId, UiAction};
+
+    let list = vec![
+        Machine { name: "ubuntu".into(), system: System::Linux, state: State::Off, ..machine() },
+        Machine { name: "win11".into(), system: System::Windows, state: State::Off, ..machine() },
+    ];
+    let mut main = test_main(list);
+    assert_eq!(main.selected.as_deref(), Some("ubuntu"));
+
+    main.handle_ui_action(UiAction::SelectTab(TabId::Sharing));
+    assert_eq!(main.section, Section::RemoteView);
+    let vm_linux = view_model::build(&main);
+    assert_eq!(vm_linux.active_tab, TabId::Sharing);
+    assert!(!vm_linux.machines[0].sharing.rv_toggle_enabled);
+    assert_eq!(vm_linux.machines[0].sharing.rv_status, "Windows machines only");
+    assert!(vm_linux.machines[0].sharing.mcp_can_toggle);
+
+    main.handle_ui_action(UiAction::SelectMachine("win11".into()));
+    assert_eq!(main.section, Section::RemoteView);
+    main.handle_ui_action(UiAction::SelectTab(TabId::Sharing));
+    assert_eq!(main.section, Section::RemoteView);
+    let vm_win = view_model::build(&main);
+    assert_eq!(vm_win.active_tab, TabId::Sharing);
+    assert!(vm_win.machines[1].sharing.rv_toggle_enabled);
+}

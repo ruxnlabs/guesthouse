@@ -256,11 +256,12 @@ impl Main {
     }
 
     pub(super) fn enter(&mut self, name: String, section: Section) {
-        let Some(machine) = self.status().and_then(|status| status.machines.iter().find(|m| m.name == name))
-        else {
+        let exists =
+            self.status().is_some_and(|status| status.machines.iter().any(|m| m.name == name));
+        if !exists {
             return;
-        };
-        self.section = if section.offered(machine.system) { section } else { Section::Overview };
+        }
+        self.section = section;
         self.page = Page::Machine;
         if self.selected.as_ref() != Some(&name) {
             self.select(Some(name));
@@ -328,25 +329,36 @@ impl Main {
         }
         let Ok(status) = &self.seen else { return };
         let names: Vec<String> = status.machines.iter().map(|machine| machine.name.clone()).collect();
+        let preferred = view_model::preferred_machine_name(&status.machines);
         self.end_stopped_console();
         match &self.selected {
             Some(name) if !names.contains(name) => {
-                self.select(None);
-                if self.page == Page::Machine {
-                    self.page = Page::Home;
-                }
-                if self.back_to == Page::Machine {
-                    self.back_to = Page::Home;
-                }
-                if self.settings_back == Page::Machine {
-                    self.settings_back = Page::Home;
+                self.select(preferred);
+                if names.is_empty() {
+                    if self.page == Page::Machine {
+                        self.page = Page::Home;
+                    }
+                    if self.back_to == Page::Machine {
+                        self.back_to = Page::Home;
+                    }
+                    if self.settings_back == Page::Machine {
+                        self.settings_back = Page::Home;
+                    }
                 }
             }
             Some(_) if self.rewatch && was_away => self.select(self.selected.clone()),
             Some(_) if self.watch_waits_for_owner && self.machine().is_some_and(|m| !m.needs_owner) => {
                 self.select(self.selected.clone())
             }
-            Some(_) | None => {}
+            Some(_) => {}
+            None => {
+                if let Some(first) = preferred {
+                    self.select(Some(first));
+                    if self.page == Page::Home {
+                        self.page = Page::Machine;
+                    }
+                }
+            }
         }
         self.follow_draft();
     }

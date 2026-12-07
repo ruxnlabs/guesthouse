@@ -24,10 +24,13 @@ impl Main {
             }
             UiAction::SelectTab(tab) => {
                 self.more_menu_open = false;
-                let sec = section_for_tab(tab);
-                let system = self.machine().map(|m| m.system);
-                if system.is_some_and(|sys| sec.offered(sys)) {
-                    self.section = sec;
+                self.section = section_for_tab(tab);
+                if self.selected.is_none()
+                    && let Some(first) =
+                        self.status().and_then(|s| view_model::preferred_machine_name(&s.machines))
+                {
+                    self.page = Page::Machine;
+                    self.select(Some(first));
                 }
             }
             UiAction::StartMachine(_) => self.ask(Job::Start),

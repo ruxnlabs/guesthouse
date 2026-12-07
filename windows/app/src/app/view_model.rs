@@ -15,14 +15,30 @@ use crate::preferences::WhenOut;
 use crate::remote_view::PairingShown;
 use crate::update::Phase;
 
+/// Sorts VM states so running machines appear first, transitioning next, and stopped/failed last.
+pub(super) fn state_sort_rank(state: State) -> u8 {
+    match state {
+        State::Running => 0,
+        State::Starting | State::Installing | State::Stopping | State::StoppingStalled => 1,
+        State::Off | State::Failed => 2,
+    }
+}
+
+/// Returns the highest-priority machine name using [`state_sort_rank`], breaking ties by list order.
+pub(super) fn preferred_machine_name(machines: &[Machine]) -> Option<String> {
+    machines
+        .iter()
+        .enumerate()
+        .min_by_key(|(i, m)| (state_sort_rank(m.state), *i))
+        .map(|(_, m)| m.name.clone())
+}
+
 /// Builds a complete immutable UI snapshot from `main`.
 pub fn build(main: &Main) -> AppModel {
     let service = service_view(main);
-    let machines: Vec<MachineVm> = main
-        .machines()
-        .iter()
-        .map(|m| machine_vm(main, m))
-        .collect();
+    let mut sorted: Vec<&Machine> = main.machines().iter().collect();
+    sorted.sort_by_key(|m| state_sort_rank(m.state));
+    let machines: Vec<MachineVm> = sorted.iter().map(|m| machine_vm(main, m)).collect();
 
     let (title_version, news) = (
         main.status()
@@ -36,7 +52,7 @@ pub fn build(main: &Main) -> AppModel {
         sidebar_open: main.sidebar_open,
         active_tab: tab_for_section(main.section),
         selected_machine: main.selected.clone().or_else(|| {
-            main.machines().first().map(|m| m.name.clone())
+            machines.first().map(|m| m.name.clone())
         }),
         service,
         machines,
@@ -187,7 +203,12 @@ fn sharing_vm(main: &Main, m: &Machine) -> SharingVm {
         switch: m.remote_view,
         port: m.remote_port,
     };
-    let viewing = main.viewing.as_ref().filter(|v| v.machine == m.name);
+    let is_windows = m.system == System::Windows;
+    let viewing = if is_windows {
+        main.viewing.as_ref().filter(|v| v.machine == m.name)
+    } else {
+        None
+    };
     let shown = viewing.map(|v| v.shown(&facts));
     let pin = shown.as_ref().and_then(|s| match &s.pairing {
         Some(PairingShown::Waiting { code, .. }) => Some(code.clone()),
@@ -208,12 +229,17 @@ fn sharing_vm(main: &Main, m: &Machine) -> SharingVm {
     };
 
     SharingVm {
-        rv_enabled: shown.as_ref().is_some_and(|s| s.on),
-        rv_toggle_enabled: shown.as_ref().is_none_or(|s| s.switch_enabled),
-        rv_status: shown
-            .as_ref()
-            .map(|s| s.headline.clone())
-            .unwrap_or_else(|| "Windows-only".into()),
+        rv_enabled: is_windows && shown.as_ref().map_or(m.remote_view, |s| s.on),
+        rv_toggle_enabled: is_windows && shown.as_ref().map_or(!m.needs_owner, |s| s.switch_enabled),
+        rv_status: if !is_windows {
+            "Windows machines only".into()
+        } else if let Some(s) = &shown {
+            s.headline.clone()
+        } else if m.remote_view {
+            "On".into()
+        } else {
+            "Off".into()
+        },
         rv_pin_code: pin,
         rv_pin_busy: false,
         rv_device_name: dev,
