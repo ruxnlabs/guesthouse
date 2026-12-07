@@ -142,7 +142,18 @@ EOF
 [ "$1" = --compare-versions ] && [ "$3" = lt ] || exit 2
 [ "$2" != "$4" ] && [ "$(printf '%s\n%s\n' "$2" "$4" | sort -V | head -n 1)" = "$2" ]
 EOF
-    printf '#!/bin/sh\ncat "%s/policy"\n' "$S" >"$b/apt-cache"
+    cat >"$b/apt-cache" <<EOF
+#!/bin/sh
+# show --no-all-versions NAME=VERSION...: each 2 MB to fetch and 5 MB on disk. Anything else: the policy.
+if [ "\$1" = show ]; then
+    for p; do
+        case \$p in -* | show) continue ;; esac
+        printf 'Package: %s\nSize: 2000000\nInstalled-Size: 4883\n\n' "\${p%%=*}"
+    done
+    exit 0
+fi
+cat "$S/policy"
+EOF
     printf '#!/bin/sh\ncat "%s/devices"\n' "$S" >"$R/usr/bin/qemu-system-x86_64"
     chmod +x "$R/usr/bin/qemu-system-x86_64"
     printf '#!/bin/sh\nprintf "Filesystem 1024-blocks Used Available Capacity Mounted on\\ntmpfs 31777252 40560 31736692 1%% /dev/shm\\n"\n' >"$b/df"
@@ -199,12 +210,22 @@ EOF
 for f; do file=$f; done
 sed -n 's/^made-up key \(.*\)$/pub:-:255:22:0000000000000000:1795000000:::-:::scESC::::::23::0:\nfpr:::::::::\1:/p' "$file"
 EOF
+    # apt knows guesthouse once an update has read its repository, or when apt-known is there. Its dry runs
+    # change nothing, and go in a file of their own.
     cat >"$b/apt-get" <<EOF
 #!/bin/sh
+if [ "\$1" = -s ]; then
+    echo "apt-get \$*" >>"$T/dry-runs"
+    if [ ! -e "$S/apt-known" ]; then
+        echo "E: Unable to locate package guesthouse"
+        exit 100
+    fi
+    cat "$S/apt-sim"
+    exit \$(cat "$S/apt-sim-status")
+fi
 echo "apt-get \$*" >>"$T/calls"
 case "\$1" in
-    update) exit 0 ;;
-    -s) cat "$S/apt-sim"; exit \$(cat "$S/apt-sim-status") ;;
+    update) [ ! -e "$R/etc/apt/sources.list.d/guesthouse.sources" ] || touch "$S/apt-known" ;;
     install) echo "guesthouse ii 0.11.0-1" >>"$S/packages" ;;
 esac
 EOF
@@ -734,7 +755,7 @@ test_host_sets_a_fresh_host_up_and_a_second_run_does_nothing() {
     called "loginctl enable-linger guesthouse"
     called "curl -fsSL --proto =https -o $R/etc/apt/keyrings/ruxn-pkg.gpg.new https://pkg.ruxn.com/ruxn-pkg.gpg"
     called "apt-get update"
-    called "apt-get -s install --no-remove --no-install-recommends guesthouse"
+    grep -qxF "apt-get -s install --no-remove --no-install-recommends guesthouse" "$T/dry-runs" || fail "no dry run of apt"
     called "apt-get install -y --no-remove --no-install-recommends guesthouse"
     called "update-grub"
     not_called "proxmox-boot-tool"
@@ -860,6 +881,45 @@ test_host_stops_when_apt_refuses() {
     exit_was 1
     said "apt can't install guesthouse here without removing something"
     not_called "apt-get install -y"
+}
+
+test_host_says_what_the_package_brings_and_logs_apt_s_dry_run() {
+    make_fresh_host
+    printf 'Inst libgtk-4-1 (4.18.6+ds-2 Debian:13.8/stable [amd64])\nInst gcc-14 (14.2.0-19 Debian:13.8/stable [amd64])\nInst pve-qemu-kvm [11.1.3-3] (11.1.3-4 Proxmox:pve-no-subscription [amd64])\nInst guesthouse (0.11.0-1 pkg.ruxn.com:stable [amd64])\nConf guesthouse (0.11.0-1 pkg.ruxn.com:stable [amd64])\n' >"$S/apt-sim"
+    run_host --dry-run
+    exit_was 2
+    said "How much that brings, apt's dry run says after the update, and /var/log/guesthouse-pve.log keeps it. On a fresh Proxmox VE 9.3 it was 78 new packages"
+    run_host --yes
+    exit_was 0
+    said "apt's dry run brings 3 new packages and 1 that change, about 8 MB to fetch and 20 MB on disk, and removes nothing."
+    log=$R/var/log/guesthouse-pve.log
+    grep -q 'apt dry run: Inst gcc-14 (14.2.0-19' "$log" || fail "the log lacks the dry run"
+    grep -q 'apt dry run: Inst pve-qemu-kvm \[11.1.3-3\]' "$log" || fail "the log lacks the package that changes"
+    grep -q "package: apt's dry run brings 3 new packages and 1 that change" "$log" || fail "the log lacks the sum"
+    ! grep -q 'apt dry run: Conf' "$log" || fail "the log has apt's Conf lines"
+}
+
+test_host_says_what_the_package_brings_when_apt_knows_it_already() {
+    make_fresh_host
+    touch "$S/apt-known"
+    run_host --dry-run
+    exit_was 2
+    said "apt's dry run here brings 1 new package, about 2 MB to fetch and 5 MB on disk."
+    not_said "On a fresh Proxmox VE 9.3"
+    printf 'Remv proxmox-ve [9.2.0]\nInst qemu-utils (1:10.0.13+ds-0+deb13u1 Debian:13 [amd64])\n' >"$S/apt-sim"
+    run_host --dry-run
+    said "apt's dry run here can't install it without removing something."
+    [ ! -s "$T/calls" ] || fail "the dry runs ran: $(cat "$T/calls")"
+}
+
+# As a fresh Proxmox VE 9.3 runs them. Its CONFIG_LSM names integrity, which runs as ima and evm.
+test_host_takes_lsm_from_the_modules_that_run() {
+    make_fresh_host
+    echo 'lockdown,capability,yama,apparmor,ima,evm' >"$R/sys/kernel/security/lsm"
+    run_host --yes
+    exit_was 0
+    grep -qx 'GRUB_CMDLINE_LINUX_DEFAULT="quiet lsm=landlock,lockdown,yama,apparmor,ima,evm"' "$R/etc/default/grub" ||
+        fail "GRUB's line is $(grep CMDLINE_LINUX_DEFAULT "$R/etc/default/grub")"
 }
 
 test_host_keeps_no_key_of_another_fingerprint() {

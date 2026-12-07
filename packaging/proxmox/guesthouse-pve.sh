@@ -340,6 +340,8 @@ boot_loader() {
 }
 
 # The list for lsm=: the modules running now, with Landlock first. capability is always on and isn't named.
+# It's the running list and not the kernel's CONFIG_LSM, which on Proxmox's kernel 7.0 still names integrity,
+# a module it no longer has: it runs ima and evm instead.
 lsm_line() {
     printf 'lsm=landlock'
     printf '%s\n' "$1" | tr ',' '\n' | grep -vx -e capability -e landlock -e '' | while IFS= read -r name; do
@@ -1039,7 +1041,34 @@ plan_guesthouse() {
     elif [ "$(cat "$sources")" != "$PKG_SOURCES_TEXT" ]; then
         host_note "$PKG_SOURCES is there and differs from docs/install.md's. It's left as it is."
     fi
-    step package "apt-get update, then apt-get install --no-remove --no-install-recommends guesthouse, once a dry run of it removes nothing. Its dependencies bring swtpm, 7zip and genisoimage, and its swtpm rules for AppArmor. What it only recommends, pkexec with polkit and passt, is for the app on a desktop and stays out." "apt-get remove guesthouse"
+    # apt knows the package before the update only if its repository was there already.
+    if ! simulated=$(package_dry_run) && printf '%s\n' "$simulated" | grep -q "Unable to locate package guesthouse"; then
+        brings="How much that brings, apt's dry run says after the update, and $HOST_LOG keeps it. On a fresh Proxmox VE 9.3 it was 78 new packages, about 1.1 GB on disk, gcc and GTK 4 among them."
+    elif ! printf '%s\n' "$simulated" | grep -q '^Remv ' && printf '%s\n' "$simulated" | grep -q '^Inst '; then
+        brings="apt's dry run here brings $(package_summary "$simulated")."
+    else
+        brings="apt's dry run here can't install it without removing something. After the update it's tried again, and it stops if that's still so."
+    fi
+    step package "apt-get update, then apt-get install --no-remove --no-install-recommends guesthouse, once a dry run of it removes nothing. $brings Its dependencies bring swtpm, 7zip and genisoimage, and it adds swtpm's rules for AppArmor. What it only recommends, pkexec with polkit and passt, is for the app on a desktop and stays out." "apt-get remove guesthouse"
+}
+
+package_dry_run() {
+    apt-get -s install --no-remove --no-install-recommends guesthouse 2>&1
+}
+
+# What a dry run of apt brings: how many packages are new and how many change, and their size, from
+# apt-cache. Its sizes are those of the new versions, so for one that changes it's a little more than apt's.
+package_summary() {
+    new=$(printf '%s\n' "$1" | grep -c '^Inst [^ ]* (')
+    changed=$(printf '%s\n' "$1" | grep -c '^Inst [^ ]* \[')
+    words="$new new package$([ "$new" = 1 ] || echo s)"
+    [ "$changed" = 0 ] || words="$words and $changed that change"
+    # Size: is in bytes, Installed-Size: in KiB. apt counts MB as 1000000 bytes.
+    sizes=$(printf '%s\n' "$1" | sed -n 's/^Inst \([^ ]*\) \(\[[^]]*\] \)\{0,1\}(\([^ ]*\) .*/\1=\3/p' |
+        xargs -r apt-cache show --no-all-versions 2>/dev/null |
+        awk '$1 == "Size:" { fetch += $2 } $1 == "Installed-Size:" { disk += $2 } END { if (disk) printf "%.0f %.0f", fetch / 1e6, disk * 1024 / 1e6 }')
+    [ -z "$sizes" ] || words="$words, about ${sizes% *} MB to fetch and ${sizes#* } MB on disk"
+    printf '%s\n' "$words"
 }
 
 # The kernel's line, in the file the boot loader reads it from, and whether that already has Landlock.
@@ -1156,19 +1185,31 @@ do_sources() {
     printf '%s\n' "$PKG_SOURCES_TEXT" >"$(file "$PKG_SOURCES")" && log "sources: $PKG_SOURCES"
 }
 
+# The lines of apt's dry run that say what it would do, or why it can't, for the log.
+log_dry_run() {
+    printf '%s\n' "$simulated" | grep -E '^(Inst|Remv|E:) |^[0-9]+ upgraded' |
+        while IFS= read -r line; do log "apt dry run: $line"; done
+}
+
 do_package() {
     run apt-get update || return 1
-    # --no-remove refuses rather than removes. The dry run shows first whether it would have to.
-    simulated=$(apt-get -s install --no-remove --no-install-recommends guesthouse 2>&1) || {
+    # --no-remove refuses rather than removes. The dry run shows first whether it would have to, and what it
+    # brings.
+    simulated=$(package_dry_run) || {
+        log_dry_run
         printf '%s\n' "$simulated" | tail -n 5
         say "  apt can't install guesthouse here without removing something, so it isn't installed."
         return 1
     }
+    log_dry_run
     if printf '%s\n' "$simulated" | grep -q '^Remv '; then
         printf '%s\n' "$simulated" | grep '^Remv '
         say "  apt would remove these for guesthouse, so it isn't installed."
         return 1
     fi
+    brings=$(package_summary "$simulated")
+    say "  apt's dry run brings $brings, and removes nothing."
+    log "package: apt's dry run brings $brings"
     run env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove --no-install-recommends guesthouse
 }
 
