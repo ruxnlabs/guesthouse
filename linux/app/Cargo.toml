@@ -15,12 +15,14 @@ path = "src/main.rs"
 [features]
 default = ["hdr"]
 # HDR needs GTK 4.16 for a frame's colour. A build without it runs on GTK 4.14 and shows SDR only.
-hdr = ["gtk/v4_16"]
+hdr = ["gtk/v4_16", "guesthouse-screen/hdr"]
 # Made-up machines in each state, for looking at the library without a VM: see src/preview.rs.
 preview = []
 
 [dependencies]
 guesthouse-app-core.workspace = true
+# The screen, and the GTK pieces the app shares with it while the app is GTK.
+guesthouse-screen = { workspace = true, default-features = false }
 guesthouse-basics.workspace = true
 guesthouse-mcp-core.workspace = true
 # What viewing from other devices looks like, and the words for it.

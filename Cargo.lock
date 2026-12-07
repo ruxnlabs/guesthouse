@@ -2453,6 +2453,7 @@ dependencies = [
  "guesthouse-frame-socket",
  "guesthouse-mcp-core",
  "guesthouse-remote-view-core",
+ "guesthouse-screen",
  "jiff",
  "ksni",
  "libadwaita",
@@ -2931,6 +2932,16 @@ name = "guesthouse-report-core"
 version = "0.16.2"
 dependencies = [
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "guesthouse-screen"
+version = "0.16.2"
+dependencies = [
+ "gtk4",
+ "guesthouse-app-core",
+ "libadwaita",
  "serde_json",
 ]
 

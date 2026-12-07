@@ -22,7 +22,7 @@ impl Window {
             screen: self.open_screen().map(|page| page.machine_id()),
             fullscreen: self.0.window.is_fullscreen(),
         };
-        gpu_reset::start_over(&self.0.context, &note, earlier);
+        gpu_reset::start_over(&self.0.context, &note, earlier, crate::login::AT_LOGIN);
     }
 
     /// Says why the app started over, and opens the screen it had open once the machine has one.
