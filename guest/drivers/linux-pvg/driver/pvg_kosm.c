@@ -81,6 +81,14 @@ bool kosm_helper_gone(struct pvg_kosm *kosm)
 	return false;
 }
 
+/* Whether a program can open a context now: what the sysfs file calls up. */
+bool pvg_kosm_up(struct pvg_device *pvg)
+{
+	struct pvg_kosm *kosm = pvg->kosm;
+
+	return kosm && !kosm_helper_gone(kosm);
+}
+
 /* The doorbell, for the kernel ring: only when the helper says it sleeps. */
 void kosm_ring_doorbell(struct pvg_kosm *kosm)
 {

@@ -683,6 +683,7 @@ void pvg_kosm_file_close(struct drm_file *file);
 bool pvg_kosm_owns_mmap(struct vm_area_struct *vma);
 int pvg_kosm_mmap(struct file *filp, struct vm_area_struct *vma);
 void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg);
+bool pvg_kosm_up(struct pvg_device *pvg);
 /* The display's flips over Kosmodrom's kernel ring (pvg_kosm_display.c). */
 void pvg_kosm_display_attach(struct pvg_device *pvg);
 void pvg_kosm_display_detach(struct pvg_device *pvg);

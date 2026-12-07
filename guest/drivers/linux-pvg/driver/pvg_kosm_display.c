@@ -8,7 +8,10 @@
  * memory the helper reads, with the doorbell only when the helper sleeps,
  * and what comes back is a word in the kernel block with vector 2.
  *
- * pvg.kosm_display says how much goes this way:
+ * pvg.kosm_display says how much goes this way, where the helper can. It is
+ * 2 unless someone says otherwise, and each level is only what the helper
+ * says it takes: one that keeps the flips alone (1.7) gets those, and one
+ * that knows neither gets nothing, as before there was the switch.
  *
  *   0  nothing: every frame is the device's swap command.
  *   1  a frame whose buffer is a surface, of the size the device's display
@@ -52,7 +55,7 @@
 static DEFINE_MUTEX(kosm_display_lock);
 static struct pvg_device *kosm_display_dev;
 
-static unsigned int kosm_display;
+static unsigned int kosm_display = 2;
 
 /* Whether the helper is to be all of the display now. */
 static bool kosm_display_wants_all(struct pvg_kosm *kosm)
@@ -142,7 +145,7 @@ static const struct kernel_param_ops kosm_display_ops = {
 };
 module_param_cb(kosm_display, &kosm_display_ops, &kosm_display, 0644);
 MODULE_PARM_DESC(kosm_display,
-		 "What of the display goes through Kosmodrom's kernel ring, where the helper can, and not through the device: 0 nothing (default), 1 a frame whose buffer is a surface, 2 all of it: every frame, the cursor and the mode list");
+		 "What of the display goes through Kosmodrom's kernel ring, where the helper can, and not through the device: 0 nothing, 1 a frame whose buffer is a surface, 2 all of it: every frame, the cursor and the mode list (default)");
 
 /* The display is up: the switch may act on this device. */
 void pvg_kosm_display_attach(struct pvg_device *pvg)
