@@ -25,6 +25,19 @@ pub struct Chrome<'a> {
     pub corner: gpui::Pixels,
 }
 
+/// How far the titlebar's actions end from the window's right edge: the right-hand buttons' width,
+/// for what hangs under them (the ··· menu).
+pub fn actions_right_inset(chrome: &Chrome) -> gpui::Pixels {
+    #[cfg(windows)]
+    if !APP_BUTTONS_ON_WINDOWS {
+        return px(6.0 + 3.0 * 36.0);
+    }
+    match chrome.buttons.right.len() {
+        0 => px(12.0),
+        n => px(10.0 + n as f32 * 32.0 + (n as f32 - 1.0) * 4.0 + 6.0),
+    }
+}
+
 /// The window's buttons for one side, pressed the way this OS's window takes it.
 fn side_buttons(
     side: &[WindowButton],

@@ -16,7 +16,7 @@ use crate::tabs::{render_hardware, render_network, render_sharing, render_storag
 use crate::text_field::FieldLayout;
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::{BackdropMode, Palette};
-use crate::titlebar::{Chrome, render_titlebar};
+use crate::titlebar::{Chrome, actions_right_inset, render_titlebar};
 use crate::window_buttons::ButtonLayout;
 use gpui::{
     AsyncApp, ClipboardItem, Context, Div, FocusHandle, Focusable, FontWeight, InteractiveElement,
@@ -557,7 +557,7 @@ impl Render for GuesthouseView {
                             .w_full()
                             .flex()
                             .justify_end()
-                            .pr(px(116.0))
+                            .pr(actions_right_inset(&chrome) + px(2.0))
                             .pt(px(6.0))
                             .child(render_more_menu(&self.model, &p, emit_factory)),
                     ),
