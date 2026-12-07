@@ -204,6 +204,12 @@ pub fn to_evdev(
 /// after it. Keys keep their batches, which the keyboard takes event by event.
 const QMP_POINTER_GAP_MS: u64 = 15;
 
+/// The pause for each key event of a character typed over QMP. QEMU's USB keyboard hands the guest
+/// about one event a poll (8 ms at high speed) from a short queue that drops what overflows: a long
+/// string in one call, or one character a call with a 5 ms pause, lost keys and left Shift and a
+/// letter held down (2026-12-06). So each character goes alone and waits for its events to drain.
+const QMP_KEY_EVENT_MS: u64 = 12;
+
 /// Converts MCP input actions into QEMU QMP `input-send-event` calls, one pointer state each.
 pub fn to_qmp(
     actions: &[InputAction],
@@ -272,10 +278,12 @@ pub fn to_qmp(
                 out.push(QmpStep::Events(ev));
             }
             InputAction::Text { text } => {
-                let mut ev = Vec::new();
+                // One character a call, then time for the keyboard to pass it on
+                // (`QMP_KEY_EVENT_MS`).
                 for ch in text.chars() {
                     let (q, shift) =
                         qmp_char(ch).ok_or_else(|| format!("unsupported text character '{ch}'"))?;
+                    let mut ev = Vec::with_capacity(4);
                     if shift {
                         ev.push(qmp_key_ev("shift", true));
                     }
@@ -284,9 +292,9 @@ pub fn to_qmp(
                     if shift {
                         ev.push(qmp_key_ev("shift", false));
                     }
-                }
-                if !ev.is_empty() {
+                    let pause = QMP_KEY_EVENT_MS * ev.len() as u64;
                     out.push(QmpStep::Events(ev));
+                    out.push(QmpStep::Sleep(pause));
                 }
             }
             InputAction::WaitMs { ms } => out.push(QmpStep::Sleep((*ms).min(10_000))),
@@ -636,6 +644,18 @@ mod tests {
 
     fn buttons_in(events: &[Value]) -> usize {
         events.iter().filter(|e| e["type"] == "btn").count()
+    }
+
+    #[test]
+    fn qmp_text_sends_each_character_in_a_call_of_its_own() {
+        let steps =
+            to_qmp(&[InputAction::Text { text: "aB:".into() }], CoordSpace::Pixels, 1280, 800).unwrap();
+        let calls = qmp_calls(&steps);
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].len(), 2);
+        assert_eq!(calls[1].len(), 4, "shift, B down, B up, shift");
+        assert!(calls.iter().all(|c| c.len() <= 4));
+        assert!(steps.contains(&QmpStep::Sleep(4 * QMP_KEY_EVENT_MS)));
     }
 
     #[test]
