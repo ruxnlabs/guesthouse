@@ -12,11 +12,10 @@ use std::path::PathBuf;
 pub const APP_ID: &str = "io.github.xnixy.Guesthouse";
 const EXEC: &str = "Exec=";
 
+/// The folder the app's own config folder is in, as `Paths` found it: never the process's own
+/// variables, so a test's paths keep it in the test's folder.
 fn config_home(paths: &Paths) -> PathBuf {
-    env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|folder| folder.is_absolute())
-        .unwrap_or_else(|| paths.home.join(".config"))
+    paths.config.parent().map_or_else(|| paths.home.join(".config"), PathBuf::from)
 }
 
 fn autostart_file(paths: &Paths) -> PathBuf {
