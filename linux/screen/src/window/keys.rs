@@ -27,7 +27,7 @@ pub fn add_host_keys(window: &Window) {
 }
 
 fn on_key(window: &Window, key: gdk::Key, state: gdk::ModifierType) -> Propagation {
-    let page = window.0.screen_page.borrow().clone();
+    let page = window.0.page.borrow().clone();
     // Lower case, as Shift or Caps Lock can make it a capital.
     let key = key.to_lower();
     let Some(page) = page.filter(|_| state.contains(HOST_MODIFIERS) && is_host_key(key)) else {

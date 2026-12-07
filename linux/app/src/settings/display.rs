@@ -4,7 +4,6 @@
 
 use super::Shared;
 use crate::rows::{choice_row, explain, row_button};
-use crate::viewer::{FULLSCREEN_KEYS, OVERLAY_KEYS};
 use adw::prelude::*;
 use guesthouse_app_core::display::{
     DisplayState, Driver, DriverPackage, forget_note, read_state, screen_hdr,
@@ -12,6 +11,7 @@ use guesthouse_app_core::display::{
 use guesthouse_app_core::machine::{
     Kind, MAX_REFRESH_HZ, MIN_REFRESH_HZ, REFRESH_RATES, SCREENS, read_refresh,
 };
+use guesthouse_app_core::screen::keys::{FULLSCREEN_KEYS, OVERLAY_KEYS};
 use guesthouse_app_core::slots;
 use guesthouse_app_core::tasks::{State, Status};
 use std::cell::RefCell;

@@ -8,6 +8,7 @@ mod fake_display;
 mod fake_forwarded;
 mod fake_frames;
 mod fake_qemu;
+mod screen_here;
 
 use adw::prelude::*;
 use gtk::glib;
@@ -566,38 +567,46 @@ async fn viewer_page(
     machine: MachineHandle,
     released: Arc<AtomicU64>,
 ) {
-    window.show_screen(machine);
+    let screen = screen_here::open(&window, &machine);
     glib::timeout_future(LONG).await;
-    let page = window.open_screen().unwrap();
+    let page = screen.open_page().unwrap();
     let before = page.frames_shown();
     glib::timeout_future(LONG).await;
     let after = page.frames_shown();
     check(&failures, after > before, &format!("frames keep coming: {before} then {after}"));
     let came_back = released.load(Ordering::Relaxed);
     check(&failures, came_back > 0, &format!("slots come back when GTK is done: {came_back}"));
-    shot_after_paint(&window, &folder, "15-viewer-stand-in").await;
+    shot_after_paint_of(screen.widget().upcast_ref(), &folder, "15-viewer-stand-in").await;
     page.toggle_overlay();
     glib::timeout_future(LONG).await;
-    check(&failures, text_of(&window).contains("Frames a second:"), "the overlay shows frames counted");
     check(
         &failures,
-        text_of(&window).contains("Host GPU: not available"),
+        screen_here::text(&screen).contains("Frames a second:"),
+        "the overlay shows frames counted",
+    );
+    check(
+        &failures,
+        screen_here::text(&screen).contains("Host GPU: not available"),
         "with no reader the host's figures say so",
     );
-    shot_after_paint(&window, &folder, "16-viewer-overlay").await;
+    shot_after_paint_of(screen.widget().upcast_ref(), &folder, "16-viewer-overlay").await;
     page.toggle_overlay();
     page.toggle_capture();
     glib::timeout_future(SETTLE).await;
-    check(&failures, text_of(&window).contains("cannot lock the pointer"), "a desktop with no lock says so");
-    shot_after_paint(&window, &folder, "17-viewer-no-capture").await;
+    check(
+        &failures,
+        screen_here::text(&screen).contains("cannot lock the pointer"),
+        "a desktop with no lock says so",
+    );
+    shot_after_paint_of(screen.widget().upcast_ref(), &folder, "17-viewer-no-capture").await;
     page.toggle_fullscreen();
     glib::timeout_future(SETTLE).await;
-    shot_after_paint(&window, &folder, "18-viewer-fullscreen").await;
+    shot_after_paint_of(screen.widget().upcast_ref(), &folder, "18-viewer-fullscreen").await;
     page.toggle_fullscreen();
     glib::timeout_future(SETTLE).await;
-    window.pages().pop_to_tag("library");
+    screen.close();
     glib::timeout_future(LONG).await;
-    check(&failures, window.open_screen().is_none(), "leaving the page closes it");
+    check(&failures, screen.open_page().is_none(), "closing the window closes the screen");
 }
 
 /// An Ubuntu machine: its settings say its GPU is a preview, and its own frames reach the viewer.
@@ -634,10 +643,10 @@ async fn ubuntu_pages(window: Window, context: Arc<Context>, folder: PathBuf, fa
     fake_forwarded::serve(&context.run_folder(None));
     let mut vm = pretend_vm(&context, &ubuntu);
     glib::timeout_future(LONG).await;
-    window.show_screen(machine);
+    let screen = screen_here::open(&window, &machine);
     glib::timeout_future(LONG).await;
     glib::timeout_future(LONG).await;
-    let page = window.open_screen().unwrap();
+    let page = screen.open_page().unwrap();
     let before = page.frames_shown();
     glib::timeout_future(LONG).await;
     let after = page.frames_shown();
@@ -646,8 +655,8 @@ async fn ubuntu_pages(window: Window, context: Arc<Context>, folder: PathBuf, fa
         after > before && before > 0,
         &format!("the guest's own frames show: {before} then {after}"),
     );
-    shot_after_paint(&window, &folder, "25-ubuntu-frames").await;
-    window.pages().pop_to_tag("library");
+    shot_after_paint_of(screen.widget().upcast_ref(), &folder, "25-ubuntu-frames").await;
+    screen.close();
     let _ = vm.kill();
     let _ = vm.wait();
     glib::timeout_future(LONG).await;
@@ -662,16 +671,23 @@ async fn whole_flow(window: Window, folder: PathBuf, failures: Rc<Cell<u32>>) {
     glib::timeout_future(LONG).await;
     check(&failures, text_of(&window).contains("Running."), "the machine runs");
     shot_after_paint(&window, &folder, "21-started").await;
-    check(&failures, click(&window, "Show Screen"), "Show Screen can be pressed");
+    // Show Screen starts `guesthouse-screen`, which isn't where the walk runs: the screen opens here.
+    let (machines, _) = guesthouse_app_core::machine::load_all(&window.context());
+    let running =
+        machines.iter().filter_map(|machine| window.card(&machine.id)).find(|card| card.has_screen());
+    let shown = running.map(|card| card.machine());
+    check(&failures, shown.is_some(), "the machine has a card to show its screen from");
+    let Some(machine) = shown else { return };
+    let screen = screen_here::open(&window, &machine);
     glib::timeout_future(LONG).await;
     glib::timeout_future(LONG).await;
-    let page = window.open_screen().unwrap();
+    let page = screen.open_page().unwrap();
     let before = page.frames_shown();
     glib::timeout_future(LONG).await;
     let after = page.frames_shown();
     check(&failures, after > before && before > 0, &format!("QEMU's display shows: {before} then {after}"));
     check(&failures, page.has_input(), "the guest takes input");
-    shot_after_paint(&window, &folder, "22-viewer-qemu-display").await;
+    shot_after_paint_of(screen.widget().upcast_ref(), &folder, "22-viewer-qemu-display").await;
     check(&failures, page.header_shown(), "the bar stays in a window unless told to hide");
     page.toggle_bar_hides();
     check(&failures, !page.header_shown(), "the bar hides once told to");
@@ -679,14 +695,14 @@ async fn whole_flow(window: Window, folder: PathBuf, failures: Rc<Cell<u32>>) {
     check(&failures, !page.header_shown(), "the bar waits for the pointer to rest at the top edge");
     glib::timeout_future(SETTLE).await;
     check(&failures, page.header_shown(), "the pointer resting at the top edge brings the bar back");
-    shot_after_paint(&window, &folder, "22-viewer-bar").await;
+    shot_after_paint_of(screen.widget().upcast_ref(), &folder, "22-viewer-bar").await;
     page.move_pointer(300.0);
     check(&failures, !page.header_shown(), "the bar goes when the pointer is back on the screen");
     page.move_pointer(1.0);
     page.move_pointer(300.0);
     glib::timeout_future(SETTLE).await;
     check(&failures, !page.header_shown(), "the pointer crossing the top edge doesn't bring the bar");
-    window.pages().pop_to_tag("library");
+    screen.close();
     glib::timeout_future(LONG).await;
     check(&failures, click(&window, "Shut Down"), "Shut Down can be pressed");
     glib::timeout_future(LONG).await;

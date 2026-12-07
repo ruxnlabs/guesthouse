@@ -499,10 +499,12 @@ daemon_features() {
     [ -z "$features" ] || printf '%s' "--features $features"
 }
 
-# What the app calls in GTK and libadwaita. install.sh looks for each in the host's libraries, which
-# says exactly whether this build can run there, with no list of versions to keep up.
+# What the app and the screen call in GTK and libadwaita. install.sh looks for each in the host's
+# libraries, which says exactly whether this build can run there, with no list of versions to keep up.
 write_symbol_needs() {
-    nm -D --undefined-only "$1" | awk '{ print $2 }' | sed 's/@.*//' |
+    for program in "$@"; do
+        nm -D --undefined-only "$program"
+    done | awk '{ print $2 }' | sed 's/@.*//' |
         grep -E '^(gtk|gdk|gsk|adw)_' | sort -u >"$OUT/stage/needs-symbols"
 }
 
@@ -517,7 +519,7 @@ stage_intel_probe() {
 stage_app() {
     target_folder=${CARGO_TARGET_DIR:-$REPO/target}
     # shellcheck disable=SC2046 # empty, or the flag and its value
-    (cd "$REPO" && cargo build --release --locked -p guesthouse-app -p guesthouse-app-core \
+    (cd "$REPO" && cargo build --release --locked -p guesthouse-app -p guesthouse-screen -p guesthouse-app-core \
         -p guesthouse-clock-helper -p guesthouse-daemon $(daemon_features))
     # The lab's stand-in card is never in a build for people. Its switch's name is only in a daemon
     # built with it.
@@ -525,7 +527,7 @@ stage_app() {
         die "guesthouse-daemon was built with the lab's stand-in card, which is never in a release."
     mkdir -p "$OUT/stage"
     stage_intel_probe
-    for program in guesthouse guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-vm \
+    for program in guesthouse guesthouse-screen guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-vm \
         guesthouse-report guesthouse-remote-view guesthouse-clock-helper; do
         cp "$target_folder/release/$program" "$OUT/stage/"
     done
@@ -537,11 +539,13 @@ stage_app() {
     fi
     # install.sh makes the clock helper setuid root, and a setuid program ignores $ORIGIN.
     ! readelf -d "$OUT/stage/guesthouse-clock-helper" | grep -Eq 'RPATH|RUNPATH' || die "the clock helper has an rpath."
-    # A build with HDR won't load on GTK older than 4.16, so a second one goes along for those, and
-    # install.sh keeps the one that fits. It's the lower floor, so it's what the symbols are read from.
-    (cd "$REPO" && cargo build --release --locked -p guesthouse-app --no-default-features)
+    # A build with HDR won't load on GTK older than 4.16, so a second one of the app and of the screen
+    # goes along for those, and install.sh keeps the ones that fit. They're the lower floor, so they're
+    # what the symbols are read from.
+    (cd "$REPO" && cargo build --release --locked -p guesthouse-app -p guesthouse-screen --no-default-features)
     cp "$target_folder/release/guesthouse" "$OUT/stage/guesthouse-no-hdr"
-    write_symbol_needs "$OUT/stage/guesthouse-no-hdr"
+    cp "$target_folder/release/guesthouse-screen" "$OUT/stage/guesthouse-screen-no-hdr"
+    write_symbol_needs "$OUT/stage/guesthouse-no-hdr" "$OUT/stage/guesthouse-screen-no-hdr"
     mkdir -p "$OUT/stage/share"
     cp "$REPO/linux/app/data/$APP_ID.desktop" "$OUT/stage/share/"
     cp -R "$REPO/linux/app/data/icons" "$OUT/stage/share/"

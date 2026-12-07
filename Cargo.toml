@@ -23,7 +23,8 @@ members = [
 ]
 # A copy of a crate with a fix of ours, used in place of the published one (see [patch.crates-io]).
 exclude = ["vendor/xattr"]
-# The app needs GTK's development files, which nothing else here does. Build it with `-p guesthouse-app`.
+# The app and the screen need GTK's development files, which nothing else here does. Build them with
+# `-p guesthouse-app -p guesthouse-screen`.
 default-members = [
     "shared/account",
     "shared/answers",
@@ -99,6 +100,7 @@ guesthouse-core = { path = "linux/core" }
 guesthouse-daemon = { path = "linux/daemon" }
 guesthouse-daemon-shell = { path = "linux/daemon-shell" }
 guesthouse-app-core = { path = "linux/app-core" }
+guesthouse-screen = { path = "linux/screen" }
 guesthouse-frame-socket = { path = "linux/frame-socket" }
 guesthouse-frames-core = { path = "shared/frames" }
 guesthouse-sensors = { path = "linux/sensors" }

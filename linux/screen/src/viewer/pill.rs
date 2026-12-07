@@ -27,7 +27,8 @@ pub struct Pill {
     title: adw::WindowTitle,
     bar: gtk::WindowHandle,
     pill: gtk::Box,
-    back: gtk::Button,
+    /// The way back to the library, which is the app's window now: the screen stays open.
+    pub back: gtk::Button,
     /// Where the pill's buttons start, after what it says.
     separator: gtk::Separator,
     hint: gtk::Label,
@@ -104,8 +105,7 @@ fn menu(monitors: &gio::Menu) -> gio::Menu {
 
 impl Pill {
     pub fn new(machine_name: &str, overlay: bool, hides: bool) -> Self {
-        let back = pill_button("go-previous-symbolic", "Back to the Library");
-        back.set_action_name(Some("navigation.pop"));
+        let back = pill_button("go-previous-symbolic", "Show the Library");
         let name = gtk::Label::new(Some(machine_name));
         name.add_css_class("pill-name");
         let hint = gtk::Label::builder()

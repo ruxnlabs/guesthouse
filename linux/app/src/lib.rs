@@ -3,12 +3,12 @@
 //! Everything here is GTK. What the app does is in `guesthouse-app-core`, and anything slow goes to a
 //! thread through [`common::in_background`] or to a task, so nothing can hold up the window.
 
+pub use guesthouse_screen::{common, gpu_reset, rows, theme};
+
 pub mod about;
 pub mod application;
-pub mod common;
 pub mod disk_place_row;
 pub mod driver_row;
-pub mod gpu_reset;
 pub mod import;
 pub mod installer;
 pub mod log_dialog;
@@ -20,10 +20,7 @@ pub mod preferences;
 pub mod preview;
 pub mod recipe_dialog;
 pub mod report_dialog;
-pub mod rows;
 pub mod settings;
-pub mod theme;
 pub mod tray;
-pub mod viewer;
 pub mod window;
 pub mod wizard;

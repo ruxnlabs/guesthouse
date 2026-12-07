@@ -15,6 +15,7 @@ use guesthouse_app_core::failure::Failure;
 use guesthouse_app_core::headless::{Opening, ViewerProcess, open_program};
 use guesthouse_app_core::log::{log_panics, write_log};
 use guesthouse_app_core::machine::Machine;
+use guesthouse_app_core::paths::Paths;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 
@@ -68,10 +69,10 @@ impl ViewerProcess for Started {
     }
 }
 
-/// Starts this program again as the machine's viewer, in a process group of its own and with no
-/// terminal, so that it goes on when this one ends and when the terminal closes.
+/// Starts the screen's program, beside this one, as the machine's viewer, in a process group of its
+/// own and with no terminal, so that it goes on when this one ends and when the terminal closes.
 pub fn start_viewer(machine: &Machine) -> Result<Box<dyn ViewerProcess>, Failure> {
-    let program = std::env::current_exe()?;
+    let program = Paths::from_process().binary(guesthouse_app_core::screen::PROGRAM);
     let child = Command::new(program)
         .arg(super::ARGUMENT)
         .arg(&machine.id)
@@ -134,6 +135,12 @@ mod tests {
                 start_menu: true
             }))
         );
+    }
+
+    #[test]
+    fn the_app_hands_both_requests_over() {
+        let forwarded = guesthouse_app_core::screen::FORWARDED;
+        assert!(forwarded.contains(&ARGUMENT) && forwarded.contains(&super::super::ARGUMENT));
     }
 
     #[test]

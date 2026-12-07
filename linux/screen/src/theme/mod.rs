@@ -10,6 +10,7 @@
 //! theme's colours.
 
 mod accent;
+pub mod bar;
 pub mod desktop;
 mod glass;
 mod kde;

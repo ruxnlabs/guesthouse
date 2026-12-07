@@ -1,0 +1,48 @@
+[package]
+name = "guesthouse-screen"
+description = "A machine's screen in a window of its own, and its app windows."
+version.workspace = true
+edition.workspace = true
+# GTK's bindings and guesthouse-app-core (rar-rs) need this.
+rust-version = "1.95"
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "guesthouse-screen"
+path = "src/main.rs"
+
+[features]
+default = ["hdr"]
+# HDR needs GTK 4.16 for a frame's colour. A build without it runs on GTK 4.14 and shows SDR only.
+hdr = ["gtk/v4_16"]
+
+[dependencies]
+guesthouse-app-core.workspace = true
+# The UI. These are the oldest that do: what Ubuntu 24.04 has.
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+# What the app remembers is a small JSON file.
+serde_json = "1"
+guesthouse-basics.workspace = true
+# What viewing from other devices looks like, and the words for it.
+guesthouse-remote-view-core.workspace = true
+# Progress from a thread to GTK's main loop, which glib no longer has a channel for.
+async-channel = "2"
+# The slot type that names a VM.
+guesthouse-daemon.workspace = true
+# Locking the pointer, the screen's own surface, and asking whether a monitor is in HDR: GTK has no
+# API for the Wayland protocols these take, so they're used directly, on GTK's own connection.
+gdk-wayland = { package = "gdk4-wayland", version = "0.11", features = ["wayland_crate"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+# How frames arrive.
+guesthouse-frame-socket.workspace = true
+# Reading a shared buffer and passing QEMU a socket, without `unsafe`.
+rustix = { version = "1", features = ["fs", "net"] }
+# The screen and app windows let go of what they hold down in the guest on SIGTERM and SIGINT.
+# glib's own main loop takes the signals, as nothing else here may install a handler.
+glib-unix = "0.22"
+
+[lints]
+workspace = true

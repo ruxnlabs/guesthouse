@@ -787,16 +787,20 @@ check_toolkit_library() {
         die "the $3 on this system is too old for this release: it has no ${lacking}. It needs a newer distro release, and this script won't replace it."
 }
 
-# A release has an app with HDR and one without, as the first won't load on an older GTK. This is
-# after packages, when GTK is here to ask about. With no answer, the one that runs anywhere is safest.
+# A release has an app and a screen with HDR and each without, as the first won't load on an older
+# GTK. This is after packages, when GTK is here to ask about. With no answer, the ones that run
+# anywhere are safest.
 choose_app() {
-    [ -f "$TREE/guesthouse-no-hdr" ] || return 0
+    [ -f "$TREE/guesthouse-no-hdr" ] || [ -f "$TREE/guesthouse-screen-no-hdr" ] || return 0
     gtk=$(GUESTHOUSE_PROGRAM=$TREE "$TREE/guesthouse-check" 2>/dev/null | awk -F "$TAB" '$1 == "gtk" { print $2 }')
-    if [ -n "$gtk" ] && ! newer_than "$HDR_GTK" "$gtk"; then
-        rm -f "$TREE/guesthouse-no-hdr"
-    else
-        mv -f "$TREE/guesthouse-no-hdr" "$TREE/guesthouse"
-    fi
+    for program in guesthouse guesthouse-screen; do
+        [ -f "$TREE/$program-no-hdr" ] || continue
+        if [ -n "$gtk" ] && ! newer_than "$HDR_GTK" "$gtk"; then
+            rm -f "$TREE/$program-no-hdr"
+        else
+            mv -f "$TREE/$program-no-hdr" "$TREE/$program"
+        fi
+    done
 }
 
 check_toolkit() {

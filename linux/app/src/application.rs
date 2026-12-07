@@ -1,91 +1,24 @@
-//! The application: one window, which no VM depends on.
+//! The application: one window, which no VM depends on. Each machine's screen is a process of its own
+//! (`guesthouse_app_core::screen`).
 
 use crate::gpu_reset::{self, Restart};
+use crate::login::AT_LOGIN;
 use crate::window::Window;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::log::log_panics;
+use guesthouse_app_core::screen::app_request::AppRequest;
+pub use guesthouse_screen::icons::{APP_ID, own_icon, use_built_in_icons};
 use std::cell::RefCell;
-use std::fs;
-use std::io;
-use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
-pub const APP_ID: &str = "io.github.xnixy.Guesthouse";
-/// Closes the open screen of the machine whose id it is given. `guesthouse --app` is another process and
-/// asks for it by this name when the screen is in the way of the machine's app windows.
-pub const CLOSE_SCREEN_ACTION: &str = "close-screen";
-/// Built in, so the app has its icon however it was started. GTK only reads icons from a folder.
-const ICONS: [(&str, &[u8]); 10] = [
-    (
-        "hicolor/scalable/apps/io.github.xnixy.Guesthouse.svg",
-        include_bytes!("../data/icons/hicolor/scalable/apps/io.github.xnixy.Guesthouse.svg"),
-    ),
-    (
-        "hicolor/symbolic/apps/io.github.xnixy.Guesthouse-symbolic.svg",
-        include_bytes!("../data/icons/hicolor/symbolic/apps/io.github.xnixy.Guesthouse-symbolic.svg"),
-    ),
-    (
-        "hicolor/symbolic/apps/io.github.xnixy.Guesthouse-window-symbolic.svg",
-        include_bytes!("../data/icons/hicolor/symbolic/apps/io.github.xnixy.Guesthouse-window-symbolic.svg"),
-    ),
-    (
-        "hicolor/symbolic/apps/io.github.xnixy.Guesthouse-terminal-symbolic.svg",
-        include_bytes!(
-            "../data/icons/hicolor/symbolic/apps/io.github.xnixy.Guesthouse-terminal-symbolic.svg"
-        ),
-    ),
-    (
-        "hicolor/symbolic/apps/io.github.xnixy.Guesthouse-phone-symbolic.svg",
-        include_bytes!("../data/icons/hicolor/symbolic/apps/io.github.xnixy.Guesthouse-phone-symbolic.svg"),
-    ),
-    (
-        "hicolor/symbolic/apps/io.github.xnixy.Guesthouse-display-symbolic.svg",
-        include_bytes!("../data/icons/hicolor/symbolic/apps/io.github.xnixy.Guesthouse-display-symbolic.svg"),
-    ),
-    (
-        "hicolor/symbolic/apps/io.github.xnixy.Guesthouse-disc-symbolic.svg",
-        include_bytes!("../data/icons/hicolor/symbolic/apps/io.github.xnixy.Guesthouse-disc-symbolic.svg"),
-    ),
-    (
-        "hicolor/symbolic/apps/io.github.xnixy.Guesthouse-import-symbolic.svg",
-        include_bytes!("../data/icons/hicolor/symbolic/apps/io.github.xnixy.Guesthouse-import-symbolic.svg"),
-    ),
-    (
-        "hicolor/symbolic/apps/io.github.xnixy.Guesthouse-web-symbolic.svg",
-        include_bytes!("../data/icons/hicolor/symbolic/apps/io.github.xnixy.Guesthouse-web-symbolic.svg"),
-    ),
-    (
-        "hicolor/symbolic/apps/io.github.xnixy.Guesthouse-app-symbolic.svg",
-        include_bytes!("../data/icons/hicolor/symbolic/apps/io.github.xnixy.Guesthouse-app-symbolic.svg"),
-    ),
-];
-
-/// The app's own symbolic icons, so nothing the app draws depends on the user's icon theme.
-pub mod own_icon {
-    pub const WINDOW: &str = "io.github.xnixy.Guesthouse-window-symbolic";
-    pub const TERMINAL: &str = "io.github.xnixy.Guesthouse-terminal-symbolic";
-    pub const PHONE: &str = "io.github.xnixy.Guesthouse-phone-symbolic";
-    pub const DISPLAY: &str = "io.github.xnixy.Guesthouse-display-symbolic";
-    pub const DISC: &str = "io.github.xnixy.Guesthouse-disc-symbolic";
-    pub const IMPORT: &str = "io.github.xnixy.Guesthouse-import-symbolic";
-    pub const WEB: &str = "io.github.xnixy.Guesthouse-web-symbolic";
-    pub const APP: &str = "io.github.xnixy.Guesthouse-app-symbolic";
-}
-
-fn write_icons(folder: &Path) -> io::Result<()> {
-    for (name, data) in ICONS {
-        let path = folder.join(name);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, data)?;
-    }
-    Ok(())
-}
-
+/// What a screen asks of the app (`guesthouse --settings ID`, `--report`), as actions of the
+/// application, which a second start of the app activates in the running one over the session's bus.
+const SETTINGS_ACTION: &str = "machine-settings";
+const REPORT_ACTION: &str = "report";
+const RESET_TEXT: &str = "The graphics card was reset, so Guesthouse started over";
 /// Builds the application around this context, and calls `started` with its window. `restart` is the
 /// note of a process that lost the GPU and started this one over.
 pub fn application(
@@ -97,16 +30,7 @@ pub fn application(
     let icons = context.paths.runtime.join("icons");
     let window: Rc<RefCell<Option<Window>>> = Rc::default();
     let context_for_quit = context.clone();
-    let close_screen = gio::SimpleAction::new(CLOSE_SCREEN_ACTION, Some(glib::VariantTy::STRING));
-    let shown = window.clone();
-    close_screen.connect_activate(move |_, machine_id| {
-        if let (Some(window), Some(machine_id)) =
-            (shown.borrow().as_ref(), machine_id.and_then(|id| id.str()))
-        {
-            window.close_screen_of(machine_id);
-        }
-    });
-    application.add_action(&close_screen);
+    add_request_actions(&application, &window);
     application.connect_activate(move |application| {
         let mut slot = window.borrow_mut();
         let window = slot.get_or_insert_with(|| {
@@ -118,12 +42,15 @@ pub fn application(
             window.note_screen_hdr();
             window.offer_setup();
             window.say_if_there_is_an_update();
-            if let Some(note) = &restart {
-                window.reopen(note);
+            if restart.is_some() {
+                window.toast(RESET_TEXT, adw::ToastPriority::High);
             }
-            let lost = window.clone();
-            let earlier = restart.clone();
-            gpu_reset::when_lost(move || lost.start_over(earlier.as_ref()));
+            // Each screen is a process of its own, and starts itself over.
+            let (lost, earlier) = (context.clone(), restart.clone());
+            gpu_reset::when_lost(move || {
+                let note = Restart { at: gpu_reset::now(), ..Restart::default() };
+                gpu_reset::start_over(&lost, &note, earlier.as_ref(), &[AT_LOGIN]);
+            });
             started(&window);
             // Pairing an earlier run left open is closed, and what it held given back.
             let launched = context.clone();
@@ -140,18 +67,46 @@ pub fn application(
     application
 }
 
-/// So the icon shows before anything has installed it: written to `icons`, and looked for there.
-pub fn use_built_in_icons(icons: &Path) {
-    if write_icons(icons).is_ok()
-        && let Some(display) = gtk::gdk::Display::default()
-    {
-        gtk::IconTheme::for_display(&display).add_search_path(icons);
-    }
-    gtk::Window::set_default_icon_name(APP_ID);
+fn add_request_actions(application: &adw::Application, window: &Rc<RefCell<Option<Window>>>) {
+    let settings = gio::SimpleAction::new(SETTINGS_ACTION, Some(glib::VariantTy::STRING));
+    let shown = window.clone();
+    settings.connect_activate(move |_, machine_id| {
+        let window = shown.borrow().clone();
+        let (Some(window), Some(machine_id)) = (window, machine_id.and_then(|id| id.str())) else { return };
+        window.present();
+        if window.widget().visible_dialog().is_none()
+            && let Some(card) = window.card(machine_id)
+        {
+            card.show_settings();
+        }
+    });
+    application.add_action(&settings);
+    let report = gio::SimpleAction::new(REPORT_ACTION, None);
+    let shown = window.clone();
+    report.connect_activate(move |_, _| {
+        let window = shown.borrow().clone();
+        if let Some(window) = window {
+            window.present();
+            crate::report_dialog::show(&window);
+        }
+    });
+    application.add_action(&report);
 }
 
-/// `restart` is the note of a process that lost the GPU and started this one over.
-pub fn run(restart: Option<Restart>) -> glib::ExitCode {
+/// Does what a screen asked, in this process or in the app that runs.
+fn activate(application: &adw::Application, request: &AppRequest) {
+    match request {
+        AppRequest::Window => application.activate(),
+        AppRequest::Settings(machine_id) => {
+            application.activate_action(SETTINGS_ACTION, Some(&machine_id.to_variant()))
+        }
+        AppRequest::Report => application.activate_action(REPORT_ACTION, None),
+    }
+}
+
+/// `restart` is the note of a process that lost the GPU and started this one over. `request` is what
+/// a screen asked of the app, if it was a screen that started it.
+pub fn run(restart: Option<Restart>, request: Option<AppRequest>) -> glib::ExitCode {
     let context = match Context::from_process() {
         Ok(context) => Arc::new(context),
         Err(error) => {
@@ -163,7 +118,7 @@ pub fn run(restart: Option<Restart>) -> glib::ExitCode {
     log_panics(&context);
     gpu_reset::watch();
     if restart.is_some() {
-        gpu_reset::wait_for_the_name();
+        gpu_reset::wait_for_the_name(APP_ID);
     }
     let at_login = crate::login::started_at_login();
     let application = application(context, restart, move |window| {
@@ -171,6 +126,26 @@ pub fn run(restart: Option<Restart>) -> glib::ExitCode {
             window.start_machines_for_login();
         }
     });
+    if let Some(request) = request.filter(|request| *request != AppRequest::Window) {
+        if let Err(error) = application.register(gio::Cancellable::NONE) {
+            eprintln!("{error}");
+            return glib::ExitCode::FAILURE;
+        }
+        if application.is_remote() {
+            activate(&application, &request);
+            if let Some(bus) = application.dbus_connection() {
+                let _ = bus.flush_sync(gio::Cancellable::NONE);
+            }
+            return glib::ExitCode::SUCCESS;
+        }
+        // The app's first process: its window comes first, and then what was asked.
+        let pending = RefCell::new(Some(request));
+        application.connect_activate(move |application| {
+            if let Some(request) = pending.borrow_mut().take() {
+                activate(application, &request);
+            }
+        });
+    }
     // GTK would refuse the autostart file's own argument, and the app takes no others.
     application.run_with_args::<&str>(&[])
 }

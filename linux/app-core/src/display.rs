@@ -183,6 +183,11 @@ impl ScreenHdr {
         Self::WORDS.iter().find(|(answer, _)| *answer == self).map_or("", |(_, word)| word)
     }
 
+    /// The answer a word names, as [`Self::word`] writes it.
+    pub fn from_word(word: &str) -> Option<Self> {
+        Self::WORDS.iter().find(|(_, known)| *known == word).map(|found| found.0)
+    }
+
     /// Whether a machine's HDR frames reach the screen as HDR.
     pub fn shows(self, direct_frames: bool) -> bool {
         match self {
@@ -214,11 +219,11 @@ impl ScreenHdr {
 /// What the app last found out about this PC's screen.
 pub fn screen_hdr(context: &Context) -> ScreenHdr {
     let prefs = read_prefs(context);
-    let word = prefs.get(SCREEN_HDR_PREF).and_then(Value::as_str);
-    ScreenHdr::WORDS
-        .iter()
-        .find(|(_, known)| Some(*known) == word)
-        .map_or(ScreenHdr::CantTell, |found| found.0)
+    prefs
+        .get(SCREEN_HDR_PREF)
+        .and_then(Value::as_str)
+        .and_then(ScreenHdr::from_word)
+        .unwrap_or(ScreenHdr::CantTell)
 }
 
 /// What the daemon says is on its ring, if that daemon is still there to say it.

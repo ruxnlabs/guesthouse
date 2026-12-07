@@ -9,12 +9,10 @@
 set -eu
 
 PROGRAM=/usr/libexec/guesthouse
-# The deb serves Ubuntu 24.04, whose GTK is 4.14, and newer systems. The app with HDR needs 4.16, so
-# the link to the app is chosen here, and again when GTK changes. The rpm and pacman packages have
-# the app with HDR only, as every Fedora and Arch they're for has GTK 4.16.
-APP_LINK=$PROGRAM/guesthouse
-HDR_APP=guesthouse-hdr
-PLAIN_APP=guesthouse-no-hdr
+# The deb serves Ubuntu 24.04, whose GTK is 4.14, and newer systems. The app and the screen with HDR
+# need 4.16, so the links to them are chosen here, and again when GTK changes. The rpm and pacman
+# packages have them with HDR only, as every Fedora and Arch they're for has GTK 4.16.
+APPS="guesthouse guesthouse-screen"
 HDR_GTK=4.16
 
 # The same two rules as install.sh's, in the same file, so either install or both leave it one way.
@@ -29,15 +27,18 @@ gtk_version() {
     dpkg-query -W -f '${Version}' libgtk-4-1 2>/dev/null || true
 }
 
+# Each program's link goes to PROGRAM-hdr or PROGRAM-no-hdr.
 choose_app() {
-    [ -f "$PROGRAM/$HDR_APP" ] && [ -f "$PROGRAM/$PLAIN_APP" ] || return 0
-    app=$PLAIN_APP
     gtk=$(gtk_version)
-    if [ -n "$gtk" ] && dpkg --compare-versions "$gtk" ge "$HDR_GTK"; then
-        app=$HDR_APP
-    fi
-    ln -sfn "$app" "$APP_LINK.new"
-    mv -Tf "$APP_LINK.new" "$APP_LINK"
+    for name in $APPS; do
+        [ -f "$PROGRAM/$name-hdr" ] && [ -f "$PROGRAM/$name-no-hdr" ] || continue
+        app=$name-no-hdr
+        if [ -n "$gtk" ] && dpkg --compare-versions "$gtk" ge "$HDR_GTK"; then
+            app=$name-hdr
+        fi
+        ln -sfn "$app" "$PROGRAM/$name.new"
+        mv -Tf "$PROGRAM/$name.new" "$PROGRAM/$name"
+    done
 }
 
 apparmor_on() {
@@ -77,7 +78,9 @@ case ${1:-} in
         ;;
     remove)
         # The link isn't one of the package's files, so the package manager wouldn't take it away.
-        [ ! -L "$APP_LINK" ] || [ ! -f "$PROGRAM/$PLAIN_APP" ] || rm -f "$APP_LINK"
+        for name in $APPS; do
+            [ ! -L "$PROGRAM/$name" ] || [ ! -f "$PROGRAM/$name-no-hdr" ] || rm -f "$PROGRAM/$name"
+        done
         remove_swtpm_rules
         ;;
     *)

@@ -1,0 +1,143 @@
+//! A machine's screen, which is a program of its own, `guesthouse-screen`: one process per machine,
+//! started by the app and by nothing else that has to know its toolkit. Everything the app asks of a
+//! screen and learns about it is here, with no toolkit in it, so any front end can use it:
+//!
+//! - [`start`] starts the screen, or brings forward the one that is open: a second start of the same
+//!   machine's screen hands over to the first, which comes to the front.
+//! - [`is_open`] and [`ask_to_close`] go by the screen's mark ([`open_mark`]), a lock the screen holds
+//!   for as long as it runs, with its process id in it.
+//! - [`thumbnail_file`] is where the screen leaves a picture of the guest's screen, every 30 s and as
+//!   it closes, for the library to show.
+//! - [`probe_hdr`] asks a screen process whether this desktop shows HDR.
+//! - [`keys`] are the screen's keys, for a front end to name in its settings.
+//!
+//! The screen asks the app for what is the app's in the other direction, by starting the app with
+//! one of [`app_request`]'s arguments.
+
+pub mod app_request;
+pub mod keys;
+pub mod open_mark;
+
+pub use open_mark::{ask_to_close, is_open};
+
+use crate::context::Context;
+use crate::display::ScreenHdr;
+use crate::failure::{Failure, Result};
+use crate::machine::Machine;
+use serde_json::{Value, json};
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// The screen's program, beside the app's.
+pub const PROGRAM: &str = "guesthouse-screen";
+/// Every screen's application id, whatever its machine: the desktop knows each screen's window by it,
+/// finds its name and icon by the launcher entry of that name, and keeps one answer for all of them,
+/// as GNOME's to a screen that asks to keep the desktop's shortcuts. A rule can keep glass and effects
+/// off a guest's screen, and give it a border of its own, by it.
+pub const WINDOW_APP_ID: &str = "io.github.xnixy.Guesthouse.Screen";
+/// Where a screen's process answers on the session's bus as the application it is: `WINDOW_APP_ID`
+/// as a path.
+pub const OBJECT_PATH: &str = "/io/github/xnixy/Guesthouse/Screen";
+/// The app windows' arguments (`--app-windows NAME`, `--app NAME PROGRAM`), which the screen's program
+/// takes and the app's hands over to it.
+pub const FORWARDED: [&str; 2] = ["--app-windows", "--app"];
+/// The argument that asks a screen process for its answer about HDR, which it prints and ends.
+pub const PROBE_HDR: &str = "--probe-hdr";
+/// The variables a desktop hands a program it starts, so the program's window may take the focus.
+const ACTIVATION_VARIABLES: [&str; 2] = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"];
+/// The key of the answer in the probe's line.
+const HDR_KEY: &str = "screen_hdr";
+/// A probe that hasn't answered by then is taken as one that can't tell: it needs only the
+/// compositor's first replies.
+const PROBE_WAIT: Duration = Duration::from_secs(5);
+const PROBE_LOOK: Duration = Duration::from_millis(20);
+/// More than any answer is long.
+const PROBE_MOST_BYTES: u64 = 4096;
+/// An element of an application id may not start with a digit, and a machine's id may.
+const MACHINE_ELEMENT_PREFIX: &str = "m_";
+
+/// The name a machine's screen holds on the session's bus while it runs, one of a kind: a second start
+/// of the same machine's screen finds it there and hands over. The application id is the same for every
+/// screen, so the desktop sees one application; this name is what tells the machines apart. A
+/// machine's id is lower-case letters, digits and dashes. D-Bus advises against a dash in a name, so
+/// it becomes an underscore, which no id has.
+pub fn bus_name(machine_id: &str) -> String {
+    let element: String = machine_id.chars().map(|letter| if letter == '-' { '_' } else { letter }).collect();
+    format!("{WINDOW_APP_ID}.{MACHINE_ELEMENT_PREFIX}{element}")
+}
+
+/// The screen's program, beside this one's.
+pub fn program(context: &Context) -> PathBuf {
+    context.paths.binary(PROGRAM)
+}
+
+/// Starts the screen of the machine with this id in a process of its own, or brings the open one
+/// forward. `activation_token` is the desktop's token for the window to take the focus with, if the
+/// caller has one (on Wayland, from its own window). Nothing waits for the screen: it says what goes
+/// wrong in its own window, and in the log.
+pub fn start(context: &Context, machine_id: &str, activation_token: Option<&str>) -> Result<()> {
+    let mut command = Command::new(program(context));
+    command.arg(machine_id).stdin(Stdio::null()).stdout(Stdio::null()).process_group(0);
+    for name in ACTIVATION_VARIABLES {
+        match activation_token {
+            Some(token) => command.env(name, token),
+            None => command.env_remove(name),
+        };
+    }
+    let mut child =
+        command.spawn().map_err(|error| Failure(format!("The screen could not be started: {error}.")))?;
+    thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// Where the screen leaves its picture of the machine's screen. The screen writes a new file and
+/// renames it over the old one, so a reader never finds half a picture.
+pub fn thumbnail_file(context: &Context, machine: &Machine) -> PathBuf {
+    machine.thumbnail(context)
+}
+
+/// The probe's line for this answer.
+pub fn hdr_line(answer: ScreenHdr) -> String {
+    json!({ HDR_KEY: answer.word() }).to_string()
+}
+
+/// The answer in a probe's line. `None` for a line that isn't one.
+pub fn read_hdr_line(line: &str) -> Option<ScreenHdr> {
+    let value: Value = serde_json::from_str(line.trim()).ok()?;
+    ScreenHdr::from_word(value.get(HDR_KEY)?.as_str()?)
+}
+
+/// Asks a screen process whether this desktop's screen shows HDR, and waits for it, for a few seconds
+/// at most. It needs the desktop, so a caller with none, or a screen that can't say, gets `CantTell`.
+pub fn probe_hdr(context: &Context) -> ScreenHdr {
+    probe_hdr_with(&program(context), PROBE_WAIT).unwrap_or(ScreenHdr::CantTell)
+}
+
+fn probe_hdr_with(program: &std::path::Path, wait: Duration) -> Option<ScreenHdr> {
+    let mut child = Command::new(program)
+        .arg(PROBE_HDR)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let until = Instant::now() + wait;
+    while child.try_wait().ok()?.is_none() {
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        thread::sleep(PROBE_LOOK);
+    }
+    let mut text = String::new();
+    child.stdout.take()?.take(PROBE_MOST_BYTES).read_to_string(&mut text).ok()?;
+    read_hdr_line(&text)
+}
+
+#[cfg(test)]
+mod tests;

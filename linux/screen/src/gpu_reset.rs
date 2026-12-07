@@ -10,8 +10,6 @@
 //!
 //! Only a lost Vulkan device is noticed. GTK says nothing when a GL context is lost.
 
-use crate::application::APP_ID;
-use crate::login::AT_LOGIN;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use guesthouse_app_core::context::Context;
@@ -123,8 +121,9 @@ pub fn when_lost(action: impl Fn() + 'static) {
 }
 
 /// Starts the app again in this process, with `note` for the new one. `earlier` is the note this
-/// process was started with, if it was. Returns only if it didn't start over.
-pub fn start_over(context: &Context, note: &Restart, earlier: Option<&Restart>) {
+/// process was started with, if it was. `left_out` are arguments the new process isn't given.
+/// Returns only if it didn't start over.
+pub fn start_over(context: &Context, note: &Restart, earlier: Option<&Restart>, left_out: &[&str]) {
     if earlier.is_some_and(|earlier| earlier.too_recent_for(note.at)) {
         let _ = write_log(
             context,
@@ -133,24 +132,26 @@ pub fn start_over(context: &Context, note: &Restart, earlier: Option<&Restart>) 
         return;
     }
     let _ = write_log(context, "app: GTK lost the GPU, as after a GPU reset, so the app starts over");
-    let error = command(note, env::args_os()).exec();
+    let error = command(note, env::args_os(), left_out).exec();
     let _ = write_log(context, &format!("app: couldn't start over: {error}"));
 }
 
-/// The app again, with the arguments it had. A start at login isn't repeated: the machines it starts
-/// are running, and the window was in use.
-fn command(note: &Restart, arguments: impl Iterator<Item = OsString>) -> Command {
+/// The app again, with the arguments it had but `left_out`. A start at login isn't repeated: the
+/// machines it starts are running, and the window was in use.
+fn command(note: &Restart, arguments: impl Iterator<Item = OsString>, left_out: &[&str]) -> Command {
     let mut arguments = arguments;
     let mut command = Command::new(THIS_PROGRAM);
     if let Some(name) = arguments.next() {
         command.arg0(name);
     }
-    command.args(arguments.filter(|argument| argument != AT_LOGIN)).env(VARIABLE, note.value());
+    command
+        .args(arguments.filter(|argument| !left_out.iter().any(|out| argument == out)))
+        .env(VARIABLE, note.value());
     command
 }
 
-/// Waits, a little, for the old process's name to leave the session bus.
-pub fn wait_for_the_name() {
+/// Waits, a little, for the old process's name (its application id) to leave the session bus.
+pub fn wait_for_the_name(name: &str) {
     let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else { return };
     let started = Instant::now();
     while started.elapsed() < NAME_WAIT {
@@ -159,7 +160,7 @@ pub fn wait_for_the_name() {
             "/org/freedesktop/DBus",
             "org.freedesktop.DBus",
             "NameHasOwner",
-            Some(&(APP_ID,).to_variant()),
+            Some(&(name,).to_variant()),
             None,
             gio::DBusCallFlags::NONE,
             NAME_WAIT.as_millis() as i32,
@@ -221,8 +222,8 @@ mod tests {
     #[test]
     fn the_new_process_is_this_one_with_its_arguments_but_not_the_login_one() {
         let note = Restart { at: 5, screen: Some("vm".into()), fullscreen: false };
-        let arguments = ["guesthouse", AT_LOGIN, "--other"].map(OsString::from);
-        let command = command(&note, arguments.into_iter());
+        let arguments = ["guesthouse", "--at-login", "--other"].map(OsString::from);
+        let command = command(&note, arguments.into_iter(), &["--at-login"]);
         assert_eq!(command.get_program(), THIS_PROGRAM);
         assert_eq!(command.get_args().collect::<Vec<_>>(), ["--other"]);
         let set: Vec<_> = command.get_envs().collect();
