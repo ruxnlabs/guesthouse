@@ -21,6 +21,8 @@ members = [
     "tools/card-check",
     "tools/hcs-boot",
 ]
+# A copy of a crate with a fix of ours, used in place of the published one (see [patch.crates-io]).
+exclude = ["vendor/xattr"]
 # The app needs GTK's development files, which nothing else here does. Build it with `-p guesthouse-app`.
 default-members = [
     "shared/account",
@@ -131,6 +133,11 @@ guesthouse-window-cells-core = { path = "shared/window-cells" }
 guesthouse-ui = { path = "shared/ui" }
 # The Mac host's graphics process and the guard in front of the framework it calls.
 guesthouse-pvg-sys = { path = "mac/pvg-sys" }
+
+# GPUI on Linux reaches xattr 0.2.3 (gpui_http_client, zed-async-tar), which names libc's ENOATTR. libc
+# has none on Linux since 0.2.190, and mio needs that libc. The copy says ENODATA, Linux's name for it.
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
