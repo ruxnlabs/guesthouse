@@ -32,7 +32,7 @@ use super::frames::FrameRoute;
 use super::overlay::OverlayChoice;
 use super::screen::Screen;
 use super::window_size::GuestSizer;
-use crate::application::{APP_ID, use_built_in_icons};
+use crate::icons::{APP_ID, use_built_in_icons};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use guesthouse_app_core::app_windows::opening::NOT_WAYLAND;
@@ -82,7 +82,7 @@ pub fn request(arguments: &[String]) -> Option<Result<Request, String>> {
 }
 
 /// The machine of this name, or of this id.
-pub(super) fn find_machine(context: &Context, wanted: &str) -> Result<Machine, String> {
+pub(crate) fn find_machine(context: &Context, wanted: &str) -> Result<Machine, String> {
     let (machines, _) = load_all(context);
     machines
         .into_iter()

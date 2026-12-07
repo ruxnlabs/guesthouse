@@ -11,7 +11,6 @@
 use super::Shared;
 use crate::common::in_background;
 use crate::rows::{explain, name_for_readers, row_button};
-use crate::viewer::app_windows::launch::start_viewer;
 use adw::prelude::*;
 use gtk::{gdk, glib};
 use guesthouse_app_core::app_windows::launcher::{self, Listed};
@@ -19,8 +18,10 @@ use guesthouse_app_core::app_windows::page::{self, Body, Look, Row, Situation};
 use guesthouse_app_core::app_windows::{is_on, running_machine_has_forward, set_on};
 use guesthouse_app_core::headless::{Opening, look, open_program};
 use guesthouse_app_core::machine::Kind;
+use guesthouse_app_core::screen;
 use guesthouse_app_core::slots;
 use guesthouse_app_core::tasks::{State, Status};
+use guesthouse_screen::viewer::app_windows::launch::start_viewer;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -33,11 +34,6 @@ const COUNT_AFTER_OPEN: Duration = Duration::from_secs(3);
 const RETRY_FIRST: u64 = 3;
 const RETRY_MOST: u64 = 15;
 const NOTE_MARGIN: i32 = 6;
-
-/// How often an Open looks whether the screen page it closed has let go of its machine, and how long
-/// it waits for that at most.
-const SCREEN_CLOSE_LOOK: Duration = Duration::from_millis(50);
-const SCREEN_CLOSE_MOST: Duration = Duration::from_secs(10);
 
 /// What a look came to, with the pictures its icons make, which are decoded on the thread that asked.
 struct Looked {
@@ -574,7 +570,8 @@ impl Apps {
         let key = row.app_id.clone();
         // The screen and the app windows are two modes of one machine. Asking for a program is asking
         // for its window, so the machine's open screen goes, and then the program opens.
-        let closed = self.0.shared.window.close_screen_of(&machine);
+        let screen_open = screen::is_open(&context, &machine);
+        let closing = (context.clone(), machine.clone());
         let work = move || {
             in_background(
                 &running_for_work,
@@ -585,32 +582,26 @@ impl Apps {
                 move |result| this.opened(&key, result),
             );
         };
-        if !closed {
+        if !screen_open {
             work();
             return;
         }
-        // The screen page lets go of the machine's connection as it finishes closing, and then it is
-        // no longer the window's open screen.
-        let window = self.0.shared.window.clone();
+        // The screen lets go of the machine's connection as it finishes closing.
         let this = self.clone();
         let key = row.app_id.clone();
         let name = self.0.shared.machine.borrow().name.clone();
-        let deadline = std::time::Instant::now() + SCREEN_CLOSE_MOST;
-        let mut work = Some(work);
-        glib::timeout_add_local(SCREEN_CLOSE_LOOK, move || {
-            if window.open_screen().is_none() {
-                if let Some(work) = work.take() {
-                    work();
-                }
-                return glib::ControlFlow::Break;
-            }
-            if std::time::Instant::now() >= deadline {
-                let text = format!("The screen of {name} did not close, so the app was not opened.");
-                this.opened(&key, Err(text));
-                return glib::ControlFlow::Break;
-            }
-            glib::ControlFlow::Continue
-        });
+        let (context, machine) = closing;
+        in_background(
+            &context.clone(),
+            move || screen::ask_to_close(&context, &machine),
+            move |result| match result {
+                Ok(_) => work(),
+                Err(_) => this.opened(
+                    &key,
+                    Err(format!("The screen of {name} did not close, so the app was not opened.")),
+                ),
+            },
+        );
     }
 
     fn opened(&self, key: &str, result: Result<(), String>) {

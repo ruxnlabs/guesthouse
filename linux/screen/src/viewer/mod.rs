@@ -1,4 +1,5 @@
-//! The page that shows a guest's screen, with its toolbar, the mouse, fullscreen and the thumbnail.
+//! What shows a guest's screen in its window, with its toolbar, the mouse, fullscreen and the
+//! thumbnail.
 //!
 //! The bar at the top hides in fullscreen, and in a window too unless the machine says it stays. The
 //! top edge brings it back: at once in fullscreen, where the pointer stops against the edge, and in a
@@ -48,14 +49,14 @@ use gtk::{gdk, glib};
 use guesthouse_app_core::host_sensors::sensors_file;
 use guesthouse_app_core::library::save_thumbnail;
 use guesthouse_app_core::log::write_log;
+use guesthouse_app_core::screen::app_request::AppRequest;
 use guesthouse_app_core::screen_gpu::memory_frames;
-use guesthouse_app_core::settings::{Fields, read_prefs};
+use guesthouse_app_core::settings::read_prefs;
 use guesthouse_app_core::tasks::{State, Status, slot_of};
 use monitors::Monitors;
 use overlay::OverlayChoice;
 use pill::Pill;
 use screen::Screen;
-use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -64,17 +65,7 @@ use window_size::WindowSize;
 pub use own_screen::own_surface_takes_hdr;
 pub use socket_frames::takes_hdr_frames;
 
-pub const FULLSCREEN_KEYS: &str = "Ctrl+Alt+Return";
-/// One key: it captures the mouse, and pressed again it lets go.
-pub const CAPTURE_KEYS: &str = "Ctrl+Alt+M";
-pub const OVERLAY_KEYS: &str = "Ctrl+Alt+P";
-/// The preference that keeps the desktop's shortcuts from a screen that only has the focus. They go
-/// to the guest with the focus unless it says so.
-pub const SHORTCUTS_ON_FOCUS: &str = "shortcuts_on_focus";
-
-pub fn shortcuts_on_focus(prefs: &Fields) -> bool {
-    prefs.get(SHORTCUTS_ON_FOCUS) != Some(&Value::Bool(false))
-}
+pub use guesthouse_app_core::screen::keys::{CAPTURE_KEYS, FULLSCREEN_KEYS, shortcuts_on_focus};
 /// Pixels at the top of the screen that bring the header back in fullscreen.
 const TOP_EDGE: f64 = 2.0;
 /// The same in a window, where nothing stops the pointer at the edge.
@@ -96,7 +87,6 @@ const THUMBNAIL_EVERY: Duration = Duration::from_secs(30);
 struct Parts {
     window: Window,
     machine: MachineHandle,
-    page: adw::NavigationPage,
     pill: Pill,
     toolbar: adw::ToolbarView,
     screen: RefCell<Option<Screen>>,
@@ -126,15 +116,9 @@ impl ScreenPage {
         pill.fullscreen.set_tooltip_text(Some(&format!("Fullscreen ({FULLSCREEN_KEYS})")));
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(pill.widget());
-        let page = adw::NavigationPage::builder()
-            .title(&machine.borrow().name)
-            .tag("screen")
-            .child(&toolbar)
-            .build();
         let this = Self(Rc::new(Parts {
             window: window.clone(),
             machine,
-            page,
             pill,
             toolbar,
             screen: RefCell::default(),
@@ -220,16 +204,10 @@ impl ScreenPage {
         let this = self.clone();
         motion.connect_leave(move |_| this.on_pointer_left());
         parts.toolbar.add_controller(motion);
-        let this = self.clone();
-        parts.page.connect_shown(move |_| this.on_shown());
-        let this = self.clone();
-        parts.page.connect_hiding(move |_| this.on_hiding());
-        let this = self.clone();
-        parts.page.connect_hidden(move |_| this.on_hidden());
     }
 
-    /// What the pill's menu does. The machine's own actions are its card's, so they ask and refuse
-    /// as they do in the library.
+    /// What the pill's menu does. The machine's settings and a report are the app's, which is asked
+    /// for them; shutting down and forcing off ask and refuse as they do in the library.
     fn connect_menu(&self) {
         let pill = &self.0.pill;
         let this = self.clone();
@@ -237,16 +215,16 @@ impl ScreenPage {
         let this = self.clone();
         pill.connect("hides", move || this.toggle_bar_hides());
         let this = self.clone();
-        pill.connect("report", move || crate::report_dialog::show(&this.0.window));
-        let card = {
-            let this = self.clone();
-            move || this.0.window.card(&this.0.machine.borrow().id)
-        };
-        let found = card.clone();
-        pill.connect("settings", move || found().iter().for_each(|card| card.show_settings()));
-        let found = card.clone();
-        pill.connect("shut-down", move || found().iter().for_each(|card| card.shut_down()));
-        pill.connect("force-off", move || card().iter().for_each(|card| card.on_force()));
+        pill.connect("report", move || this.0.window.ask_app(&AppRequest::Report));
+        let this = self.clone();
+        pill.connect("settings", move || {
+            let id = this.machine_id();
+            this.0.window.ask_app(&AppRequest::Settings(id));
+        });
+        let this = self.clone();
+        pill.connect("shut-down", move || this.0.window.shut_down());
+        let this = self.clone();
+        pill.connect("force-off", move || this.0.window.force_off());
     }
 
     /// The menu's Hide the Bar, which the page checks use too.
@@ -261,8 +239,8 @@ impl ScreenPage {
         self.call_header(false);
     }
 
-    pub fn widget(&self) -> &adw::NavigationPage {
-        &self.0.page
+    pub fn widget(&self) -> &adw::ToolbarView {
+        &self.0.toolbar
     }
 
     /// How many frames have been shown, for the page checks.
@@ -477,7 +455,8 @@ impl ScreenPage {
         }
     }
 
-    fn on_shown(&self) {
+    /// The window shows the screen now.
+    pub(crate) fn on_shown(&self) {
         if let Some(screen) = self.screen() {
             screen.page_shown();
         }
@@ -524,13 +503,12 @@ impl ScreenPage {
         let machine = self.0.machine.borrow().clone();
         let working = context.clone();
         let window = self.0.window.clone();
-        let id = machine.id.clone();
+        // The app sees the file change, and shows the new picture.
         in_background(
             &context,
             move || save_thumbnail(&working, &machine, &png),
-            move |result| match result {
-                Ok(()) => window.show_thumbnail(&id),
-                Err(text) => {
+            move |result| {
+                if let Err(text) = result {
                     let _ = write_log(&window.context(), &format!("thumbnail: {text}"));
                 }
             },
@@ -547,8 +525,8 @@ impl ScreenPage {
         }
     }
 
-    /// The frame is still there now, and it's gone once the page is hidden.
-    fn on_hiding(&self) {
+    /// The window is closing. The frame is still there now, and it's gone once the screen is hidden.
+    pub(crate) fn on_hiding(&self) {
         if let Some(screen) = self.screen() {
             screen.page_leaving();
         }
@@ -558,7 +536,7 @@ impl ScreenPage {
         self.save_thumbnail();
     }
 
-    fn on_hidden(&self) {
+    pub(crate) fn on_hidden(&self) {
         let parts = &self.0;
         parts.clipboard.borrow_mut().take();
         parts.files.borrow_mut().take();

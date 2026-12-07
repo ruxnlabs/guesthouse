@@ -1,6 +1,6 @@
 [package]
 name = "guesthouse-app"
-description = "The desktop app: a library of machines, their settings, first-run setup and the viewer's shell."
+description = "The desktop app: a library of machines, their settings and first-run setup. Each machine's screen is guesthouse-screen."
 version.workspace = true
 edition.workspace = true
 # GTK's bindings and guesthouse-app-core (rar-rs) need this.
@@ -14,7 +14,8 @@ path = "src/main.rs"
 
 [features]
 default = ["hdr"]
-# HDR needs GTK 4.16 for a frame's colour. A build without it runs on GTK 4.14 and shows SDR only.
+# The app shows no frames, so this only says which GTK it needs: 4.16 with it, 4.14 without. The
+# AppImage's install window runs the build without it (guesthouse-no-hdr).
 hdr = ["gtk/v4_16", "guesthouse-screen/hdr"]
 # Made-up machines in each state, for looking at the library without a VM: see src/preview.rs.
 preview = []
@@ -23,7 +24,6 @@ preview = []
 guesthouse-app-core.workspace = true
 # The screen, and the GTK pieces the app shares with it while the app is GTK.
 guesthouse-screen = { workspace = true, default-features = false }
-guesthouse-basics.workspace = true
 guesthouse-mcp-core.workspace = true
 # What viewing from other devices looks like, and the words for it.
 guesthouse-remote-view-core.workspace = true
@@ -38,20 +38,13 @@ async-channel = "2"
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 # The slot type that names a VM.
 guesthouse-daemon.workspace = true
-# Locking the pointer, and asking whether a monitor is in HDR: GTK has no API for the Wayland
-# protocols these take, so they're used directly, on GTK's own connection.
-gdk-wayland = { package = "gdk4-wayland", version = "0.11", features = ["wayland_crate"] }
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
-# How frames arrive.
-guesthouse-frame-socket.workspace = true
-# Reading a shared buffer and passing QEMU a socket, without `unsafe`.
-rustix = { version = "1", features = ["fs", "net"] }
-# App windows let go of what they hold down in the guest on SIGTERM and SIGINT.
-# glib's own main loop takes the signals, as nothing else here may install a handler.
-glib-unix = "0.22"
 # What the app remembers is a small JSON file.
 serde_json = "1"
+
+[dev-dependencies]
+# The page checks stand in for QEMU and its frames.
+guesthouse-frame-socket.workspace = true
+rustix = { version = "1", features = ["fs", "net"] }
 
 [[example]]
 name = "page_shots"

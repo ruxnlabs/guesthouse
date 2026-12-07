@@ -4,8 +4,6 @@
 mod actions;
 mod go_back;
 mod hero;
-#[path = "../../../screen/src/keys.rs"]
-mod keys;
 mod library_page;
 mod library_sidebar;
 mod look;
@@ -13,13 +11,7 @@ mod machine_card;
 #[cfg(feature = "preview")]
 mod preview_machines;
 mod refresh;
-#[path = "../../../screen/src/screen_hdr/mod.rs"]
-mod screen_hdr;
-#[path = "../../../screen/src/screen_id.rs"]
-mod screen_id;
 mod share_panel;
-#[path = "../../../screen/src/start_over.rs"]
-mod start_over;
 mod updates;
 pub(crate) mod weight;
 
@@ -30,25 +22,24 @@ use crate::log_dialog;
 use crate::new_machine::NewMachineDialog;
 use crate::settings::SettingsDialog;
 use crate::tray::{Asked, Tray};
-use crate::viewer::ScreenPage;
 use crate::wizard;
 use adw::prelude::*;
 use gtk::glib;
-use guesthouse_app_core::app_windows::modes::{self, Ending, ScreenMark};
-use guesthouse_app_core::app_windows::viewer_lock;
 use guesthouse_app_core::context::Context;
+use guesthouse_app_core::display::SCREEN_HDR_PREF;
 use guesthouse_app_core::gpu_support::{NO_GPU_PART, gpu_ready, what_machines_are};
 use guesthouse_app_core::library::{delete, import_existing, remove_entry};
 use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::{Machine, load, load_all};
+use guesthouse_app_core::screen;
 use guesthouse_app_core::settings::{Fields, read_prefs, write_prefs};
 use guesthouse_app_core::setup::setup_done;
-use guesthouse_app_core::tasks::{Status, launch, slot_of};
+use guesthouse_app_core::tasks::{Status, launch};
 use guesthouse_daemon::slot::Slot;
 use library_page::LibraryPage;
 use refresh::RefreshState;
 use serde_json::{Value, json};
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -72,16 +63,11 @@ struct Inner {
     load_errors: RefCell<Vec<String>>,
     settings: RefCell<Option<SettingsDialog>>,
     new_machine: RefCell<Option<NewMachineDialog>>,
-    screen_page: RefCell<Option<ScreenPage>>,
-    /// Held while the screen page is open (or being opened), so that no app windows viewer starts.
-    screen_mark: RefCell<Option<ScreenMark>>,
     vm_running: Cell<bool>,
-    host_key_down: Cell<bool>,
     refresh: RefCell<RefreshState>,
     /// Counts the app's own saves and reads of machine files, so a look begun before one isn't taken
     /// over what it did.
     machine_writes: Cell<u64>,
-    screen_watch: OnceCell<Option<Rc<screen_hdr::ScreenWatch>>>,
     /// A newer release, once a check has found one.
     newer: RefCell<Option<String>>,
     /// The icon in the desktop's tray, while the preferences ask for one and the desktop has a
@@ -129,27 +115,21 @@ impl Window {
             load_errors: RefCell::default(),
             settings: RefCell::default(),
             new_machine: RefCell::default(),
-            screen_page: RefCell::default(),
-            screen_mark: RefCell::default(),
             vm_running: Cell::new(false),
-            host_key_down: Cell::new(false),
             refresh: RefCell::default(),
             machine_writes: Cell::new(0),
-            screen_watch: OnceCell::new(),
             newer: RefCell::default(),
             tray: RefCell::default(),
             hold: RefCell::default(),
             held: RefCell::default(),
         }));
         crate::theme::install(&WidgetExt::display(&this.0.window), &prefs);
-        screen_id::follow(this.0.window.upcast_ref());
         this.watch_look();
         if prefs.get(TRAY) == Some(&Value::Bool(true)) {
             this.set_tray(true, crate::login::started_at_login());
         }
         this.0.library.connect_new_machine(&this);
         this.connect_chosen();
-        keys::add_host_keys(&this);
         actions::add_actions(&this);
         this.connect_close();
         this.load();
@@ -161,9 +141,6 @@ impl Window {
     fn connect_close(&self) {
         let this = self.clone();
         self.0.window.connect_close_request(move |_| {
-            if let Some(page) = this.0.screen_page.borrow().as_ref() {
-                page.save_thumbnail_now();
-            }
             this.remember_size();
             // With the icon in the tray the app stays, and the icon brings the window back.
             if this.has_tray() {
@@ -214,9 +191,6 @@ impl Window {
 
     /// Ends the app, whether or not its icon would have kept it running. The machines run on.
     pub fn quit(&self) {
-        if let Some(page) = self.0.screen_page.borrow().as_ref() {
-            page.save_thumbnail_now();
-        }
         self.remember_size();
         self.drop_tray();
         if let Some(application) = self.0.window.application() {
@@ -483,93 +457,32 @@ impl Window {
         }
     }
 
-    /// Opens the machine's screen. A machine shows its screen or its app windows, never both, so if its
-    /// app windows viewer runs it is ended first (and the helper in the guest, so that the windows are
-    /// back where Windows had them), and the button says it is busy meanwhile. The screen's mark is
-    /// taken before anything else, which keeps a new app windows viewer from starting under it.
+    /// Opens the machine's screen in a process of its own, or brings the open one forward. The screen
+    /// says in its own window what keeps it from showing the machine.
     pub fn open_screen_of(&self, card: &MachineCard) {
-        if self.0.screen_page.borrow().is_some() || self.0.screen_mark.borrow().is_some() {
-            return;
+        let id = card.machine().borrow().id.clone();
+        let display = WidgetExt::display(&self.0.window);
+        let token = display.app_launch_context().startup_notify_id(None::<&gtk::gio::AppInfo>, &[]);
+        if let Err(failure) = screen::start(&self.0.context, &id, token.as_deref()) {
+            self.problem(&failure.0);
         }
-        let machine = card.machine();
-        let context = self.0.context.clone();
-        let Some(slot) = slot_of(&context, &machine.borrow()) else {
-            self.show_screen(machine);
-            return;
-        };
-        match modes::mark_screen(&context, slot) {
-            Ok(Some(mark)) => *self.0.screen_mark.borrow_mut() = Some(mark),
-            Ok(None) => {
-                self.problem("The screen is already open for this machine.");
-                return;
-            }
-            Err(error) => {
-                self.problem(&format!("The screen could not be opened: {error}."));
-                return;
-            }
-        }
-        if !viewer_lock::held(&context, slot).unwrap_or(false) {
-            self.show_screen(machine);
-            return;
-        }
-        card.set_screen_busy(true);
-        let (this, card, handle) = (self.clone(), card.clone(), machine.clone());
-        let for_work = machine.borrow().clone();
-        let work_context = context.clone();
+    }
+
+    /// Asks a screen process whether this PC's screen shows HDR, and leaves the answer for the next
+    /// task and the Display settings. A screen that is open says so itself as it changes.
+    pub fn note_screen_hdr(&self) {
+        let context = self.context();
+        let asking = context.clone();
+        let this = self.clone();
         in_background(
             &context,
-            move || {
-                let ending = Ending {
-                    proc: std::path::Path::new("/proc"),
-                    terminate: &modes::terminate,
-                    wait: modes::END_WAIT,
-                };
-                modes::free_for_screen(&work_context, &for_work, slot, &ending)
-            },
-            move |result| {
-                card.set_screen_busy(false);
-                match result {
-                    Ok(()) => this.show_screen(handle),
-                    Err(text) => {
-                        this.0.screen_mark.borrow_mut().take();
-                        this.problem(&text);
-                    }
+            move || Ok(screen::probe_hdr(&asking)),
+            move |answer| {
+                if let Ok(answer) = answer {
+                    this.remember(json!({ SCREEN_HDR_PREF: answer.word() }));
                 }
             },
         );
-    }
-
-    pub fn show_screen(&self, machine: MachineHandle) {
-        actions::allow_host_keys(self, false);
-        let fullscreen = machine.borrow().opens_fullscreen && !self.0.window.is_fullscreen();
-        let page = ScreenPage::new(self, machine);
-        screen_id::set_showing_screen(&self.0.context, self.0.window.upcast_ref(), true);
-        self.0.pages.push(page.widget());
-        if fullscreen {
-            page.toggle_fullscreen();
-        }
-        *self.0.screen_page.borrow_mut() = Some(page);
-    }
-
-    /// Closes the machine's screen if it is open, as the app windows are about to be: its mark goes at
-    /// once, so that nothing waits for the page's own closing. Whether there was one to close.
-    pub fn close_screen_of(&self, machine_id: &str) -> bool {
-        let open = self.0.screen_page.borrow().clone();
-        match open.filter(|page| page.machine_id() == machine_id) {
-            Some(_) => {
-                self.0.pages.pop_to_tag("library");
-                self.0.screen_mark.borrow_mut().take();
-                true
-            }
-            None => false,
-        }
-    }
-
-    pub fn screen_closed(&self) {
-        screen_id::set_showing_screen(&self.0.context, self.0.window.upcast_ref(), false);
-        *self.0.screen_page.borrow_mut() = None;
-        *self.0.screen_mark.borrow_mut() = None;
-        actions::allow_host_keys(self, true);
     }
 
     /// Once by itself. After that it's in the menu, and New Machine says when it's needed.
@@ -647,10 +560,5 @@ impl Window {
     /// The New Machine dialog open now, for the page checks.
     pub fn open_new_machine(&self) -> Option<NewMachineDialog> {
         self.0.new_machine.borrow().clone()
-    }
-
-    /// The screen page open now, for the page checks.
-    pub fn open_screen(&self) -> Option<ScreenPage> {
-        self.0.screen_page.borrow().clone()
     }
 }

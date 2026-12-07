@@ -8,13 +8,14 @@
 //! [`SHOW_AFTER`] shows nothing.
 
 use super::launch::{Request, start_viewer};
-use crate::application::{APP_ID, CLOSE_SCREEN_ACTION, use_built_in_icons};
+use crate::icons::{APP_ID, use_built_in_icons};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use guesthouse_app_core::app_windows::opening::{self, Action, Offer, Stage, StepState, Stopped, Why};
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::headless::{Opening, open_staged, runs, turn_on, wait_screen_closed};
 use guesthouse_app_core::log::write_log;
+use guesthouse_app_core::screen::ask_to_close as close_screen;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -30,7 +31,7 @@ const SHOW_AFTER: Duration = Duration::from_secs(3);
 /// How long the program's own window is waited for once the program was asked for. A program that only
 /// brings the window it has to the front opens none, and the window here goes after this long.
 const SHOWN_WAIT: Duration = Duration::from_secs(12);
-/// How long the app has to close the machine's screen once it was asked.
+/// How long the screen has to let go of the machine once it has closed.
 const SCREEN_CLOSE_WAIT: Duration = Duration::from_secs(10);
 const WIDTH: i32 = 400;
 const MARGIN: i32 = 18;
@@ -52,7 +53,7 @@ enum First {
     Nothing,
     /// App windows is turned on, and a machine that runs is shut down for it.
     TurnOn,
-    /// The app was asked to close the machine's screen, which is waited for.
+    /// The machine's screen is asked to close, which is waited for.
     ScreenClosing,
 }
 
@@ -88,16 +89,6 @@ fn clear(holder: &gtk::Box) {
     while let Some(child) = holder.first_child() {
         holder.remove(&child);
     }
-}
-
-/// Asks the app, which holds the machine's screen, to close it. The app is another process, reached
-/// by the action it has on the session's bus under its own name.
-fn ask_app_to_close_screen(machine_id: &str) -> Result<(), glib::Error> {
-    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
-    let path = format!("/{}", APP_ID.replace('.', "/"));
-    let actions = gio::DBusActionGroup::get(&bus, Some(APP_ID), &path);
-    actions.activate_action(CLOSE_SCREEN_ACTION, Some(&machine_id.to_variant()));
-    Ok(())
 }
 
 impl OpeningWindow {
@@ -185,8 +176,9 @@ impl OpeningWindow {
         self.show_lines(&[(opening::title(&inner.program_name), StepState::Now)]);
         let (sender, receiver) = async_channel::unbounded::<Event>();
         let (context, request) = (inner.context.clone(), inner.request.clone());
-        let (machine_name, opened) = (inner.machine_name.clone(), inner.opened.clone());
-        std::thread::spawn(move || work(&context, &request, &machine_name, first, &opened, &sender));
+        let names = (inner.machine_id.clone(), inner.machine_name.clone());
+        let opened = inner.opened.clone();
+        std::thread::spawn(move || work(&context, &request, &names, first, &opened, &sender));
         let this = self.clone();
         glib::spawn_future_local(async move {
             while let Ok(event) = receiver.recv().await {
@@ -290,13 +282,7 @@ impl OpeningWindow {
         let first = match action {
             Action::Again => First::Nothing,
             Action::TurnOn | Action::TurnOnAndRestart => First::TurnOn,
-            Action::CloseScreen => {
-                if let Err(error) = ask_app_to_close_screen(&self.0.machine_id) {
-                    let text = format!("Guesthouse could not be asked to close the screen: {error}.");
-                    return self.stopped(&Stopped::new(Why::Other, text));
-                }
-                First::ScreenClosing
-            }
+            Action::CloseScreen => First::ScreenClosing,
         };
         self.begin(first);
     }
@@ -304,10 +290,11 @@ impl OpeningWindow {
 
 /// The opening, on a thread of its own: what a button asked for first, then the same step a terminal
 /// gets, and then the wait for the program's window. What it prints goes where the command's did.
+/// `names` are the machine's id and its name.
 fn work(
     context: &Context,
     request: &Request,
-    machine_name: &str,
+    (machine_id, machine_name): &(String, String),
     first: First,
     opened: &AtomicBool,
     sender: &async_channel::Sender<Event>,
@@ -326,7 +313,8 @@ fn work(
         }
         First::ScreenClosing => {
             say(Event::Before(opening::closing_screen(machine_name)));
-            wait_screen_closed(context, &request.machine, SCREEN_CLOSE_WAIT)
+            close_screen(context, machine_id)
+                .and_then(|_| wait_screen_closed(context, &request.machine, SCREEN_CLOSE_WAIT))
         }
     };
     let result = before.map_err(|failure| Stopped::new(Why::Other, failure.0)).and_then(|()| {

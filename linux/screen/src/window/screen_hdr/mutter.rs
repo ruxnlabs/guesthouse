@@ -67,6 +67,25 @@ pub fn ask(window: &Window) {
     );
 }
 
+/// The same, waited for.
+pub fn ask_now() -> ScreenHdr {
+    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+        return ScreenHdr::CantTell;
+    };
+    let reply = bus.call_sync(
+        Some(BUS_NAME),
+        OBJECT_PATH,
+        BUS_NAME,
+        "GetCurrentState",
+        None,
+        None,
+        gio::DBusCallFlags::NONE,
+        CALL_MILLISECONDS,
+        gio::Cancellable::NONE,
+    );
+    answer_from(reply.ok().as_ref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

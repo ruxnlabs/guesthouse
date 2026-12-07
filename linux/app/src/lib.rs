@@ -22,7 +22,5 @@ pub mod recipe_dialog;
 pub mod report_dialog;
 pub mod settings;
 pub mod tray;
-#[path = "../../screen/src/viewer/mod.rs"]
-pub mod viewer;
 pub mod window;
 pub mod wizard;

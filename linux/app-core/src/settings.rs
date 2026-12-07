@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 const DRIVER_FOLDER: &str = "setup/driver";
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
+/// Beside the preferences, the file a process locks while it writes them.
+const PREFS_LOCK_EXTENSION: &str = "json.lock";
 /// The card's memory in MiB, in `setup.json`.
 pub const CARD_MEMORY_FIELD: &str = "card_memory_mib";
 /// Every NVIDIA card's memory in MiB, by its address, in `setup.json`. A setup from before machines
@@ -64,7 +66,18 @@ pub fn read_prefs(context: &Context) -> Fields {
     read_fields(&context.paths.prefs_file())
 }
 
+/// The lock on the preferences while one process reads and writes them. The app and each machine's
+/// screen are processes of their own, and each writes here, so a change one makes between another's
+/// read and write would be lost. `None` if there is no lock to take, as before the first write.
+fn hold_prefs(context: &Context) -> Option<fs::File> {
+    let file = context.paths.prefs_file().with_extension(PREFS_LOCK_EXTENSION);
+    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(file).ok()?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive).ok()?;
+    Some(file)
+}
+
 pub fn write_prefs(context: &Context, changes: Fields) -> Result<()> {
+    let _held = hold_prefs(context);
     let mut fields = read_prefs(context);
     fields.extend(changes);
     write_json(&context.paths.prefs_file(), &fields)

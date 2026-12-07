@@ -2444,11 +2444,8 @@ name = "guesthouse-app"
 version = "0.16.2"
 dependencies = [
  "async-channel 2.5.0",
- "gdk4-wayland",
- "glib-unix",
  "gtk4",
  "guesthouse-app-core",
- "guesthouse-basics",
  "guesthouse-daemon",
  "guesthouse-frame-socket",
  "guesthouse-mcp-core",
@@ -2459,8 +2456,6 @@ dependencies = [
  "libadwaita",
  "rustix 1.1.6",
  "serde_json",
- "wayland-client",
- "wayland-protocols",
 ]
 
 [[package]]
@@ -2939,10 +2934,20 @@ dependencies = [
 name = "guesthouse-screen"
 version = "0.16.2"
 dependencies = [
+ "async-channel 2.5.0",
+ "gdk4-wayland",
+ "glib-unix",
  "gtk4",
  "guesthouse-app-core",
+ "guesthouse-basics",
+ "guesthouse-daemon",
+ "guesthouse-frame-socket",
+ "guesthouse-remote-view-core",
  "libadwaita",
+ "rustix 1.1.6",
  "serde_json",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]

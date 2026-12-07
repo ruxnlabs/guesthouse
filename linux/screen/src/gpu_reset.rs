@@ -121,9 +121,9 @@ pub fn when_lost(action: impl Fn() + 'static) {
 }
 
 /// Starts the app again in this process, with `note` for the new one. `earlier` is the note this
-/// process was started with, if it was. `left_out` is an argument the new process isn't given.
+/// process was started with, if it was. `left_out` are arguments the new process isn't given.
 /// Returns only if it didn't start over.
-pub fn start_over(context: &Context, note: &Restart, earlier: Option<&Restart>, left_out: &str) {
+pub fn start_over(context: &Context, note: &Restart, earlier: Option<&Restart>, left_out: &[&str]) {
     if earlier.is_some_and(|earlier| earlier.too_recent_for(note.at)) {
         let _ = write_log(
             context,
@@ -138,13 +138,15 @@ pub fn start_over(context: &Context, note: &Restart, earlier: Option<&Restart>, 
 
 /// The app again, with the arguments it had but `left_out`. A start at login isn't repeated: the
 /// machines it starts are running, and the window was in use.
-fn command(note: &Restart, arguments: impl Iterator<Item = OsString>, left_out: &str) -> Command {
+fn command(note: &Restart, arguments: impl Iterator<Item = OsString>, left_out: &[&str]) -> Command {
     let mut arguments = arguments;
     let mut command = Command::new(THIS_PROGRAM);
     if let Some(name) = arguments.next() {
         command.arg0(name);
     }
-    command.args(arguments.filter(|argument| argument != left_out)).env(VARIABLE, note.value());
+    command
+        .args(arguments.filter(|argument| !left_out.iter().any(|out| argument == out)))
+        .env(VARIABLE, note.value());
     command
 }
 
@@ -221,7 +223,7 @@ mod tests {
     fn the_new_process_is_this_one_with_its_arguments_but_not_the_login_one() {
         let note = Restart { at: 5, screen: Some("vm".into()), fullscreen: false };
         let arguments = ["guesthouse", "--at-login", "--other"].map(OsString::from);
-        let command = command(&note, arguments.into_iter(), "--at-login");
+        let command = command(&note, arguments.into_iter(), &["--at-login"]);
         assert_eq!(command.get_program(), THIS_PROGRAM);
         assert_eq!(command.get_args().collect::<Vec<_>>(), ["--other"]);
         let set: Vec<_> = command.get_envs().collect();

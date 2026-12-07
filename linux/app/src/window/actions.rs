@@ -4,8 +4,9 @@ use super::Window;
 use super::machine_card::MachineCard;
 use adw::prelude::*;
 use gtk::gio;
+use guesthouse_app_core::screen::keys::SHORTCUTS as SCREEN_SHORTCUTS;
 
-/// Keys the guest must get while its screen is up, so these actions are off then.
+/// The library's keys. The screen is a window of its own, with keys of its own.
 const HOST_ACCELS: [(&str, &str); 4] = [
     ("new-machine", "<Control>n"),
     ("settings", "<Control>comma"),
@@ -14,12 +15,6 @@ const HOST_ACCELS: [(&str, &str); 4] = [
 ];
 const SHORTCUTS_WIDTH: i32 = 480;
 const SHORTCUTS_HEIGHT: i32 = 520;
-const SCREEN_SHORTCUTS: [(&str, &str); 4] = [
-    ("Give Back the Keyboard and Leave Fullscreen", "<Control><Alt>g"),
-    ("Fullscreen", "<Control><Alt>Return"),
-    ("Capture the Mouse", "<Control><Alt>m"),
-    ("Performance Overlay", "<Control><Alt>p"),
-];
 
 fn accel_of(name: &str) -> &'static str {
     HOST_ACCELS.iter().find(|(action, _)| *action == name).map_or("", |found| found.1)
@@ -48,16 +43,6 @@ pub fn add_actions(window: &Window) {
     if let Some(application) = window.widget().application() {
         for (name, keys) in HOST_ACCELS {
             application.set_accels_for_action(&format!("win.{name}"), &[keys]);
-        }
-    }
-}
-
-/// A disabled action leaves its key alone, so it goes on to whatever has the focus.
-pub fn allow_host_keys(window: &Window, allowed: bool) {
-    for (name, _) in HOST_ACCELS {
-        let action = window.widget().lookup_action(name);
-        if let Some(Ok(action)) = action.map(|found| found.downcast::<gio::SimpleAction>()) {
-            action.set_enabled(allowed);
         }
     }
 }
@@ -102,8 +87,8 @@ fn show_shortcuts(window: &Window) {
         library.add(&shortcut_row(title, accel_of(action)));
     }
     let screen = adw::PreferencesGroup::builder().title("Guest Screen").build();
-    for (title, keys) in SCREEN_SHORTCUTS {
-        screen.add(&shortcut_row(title, keys));
+    for shortcut in SCREEN_SHORTCUTS {
+        screen.add(&shortcut_row(shortcut.title, shortcut.accelerator));
     }
     let page = adw::PreferencesPage::new();
     page.add(&library);

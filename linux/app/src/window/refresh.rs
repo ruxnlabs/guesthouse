@@ -13,12 +13,14 @@ use guesthouse_app_core::ending;
 use guesthouse_app_core::machine::{Kind, MACHINE_FILE, Machine, load_all};
 use guesthouse_app_core::process_stat::Seen;
 use guesthouse_app_core::processes::all_leftovers;
+use guesthouse_app_core::screen::thumbnail_file;
 use guesthouse_app_core::slots;
 use guesthouse_app_core::stopped::note_if_stopped_by_itself;
 use guesthouse_app_core::tasks::{State, Status, free_slot, is_paused, status_since};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const TICK: Duration = Duration::from_secs(1);
 /// Seconds between looks at QEMU's run state and at what a VM left behind.
@@ -42,6 +44,9 @@ pub struct RefreshState {
     started: Option<Instant>,
     /// The window's count of its own machine saves when the look began.
     writes_at_look: u64,
+    /// When each machine's picture was written, as last seen. A screen is a process of its own, and
+    /// leaves a new one every 30 s while it is open.
+    thumbnails: BTreeMap<String, SystemTime>,
 }
 
 struct Report {
@@ -58,6 +63,8 @@ struct Report {
     share_looks: Looks,
     /// The programs with app windows open, of each running Windows machine that has any.
     open_windows: BTreeMap<String, Vec<OpenProgram>>,
+    /// When each machine's picture was written, of those that have one.
+    thumbnails: BTreeMap<String, SystemTime>,
 }
 
 /// The machines up now, with the processes they run in, for the share panel.
@@ -104,7 +111,12 @@ fn look(
             (!open.is_empty()).then(|| (machine.id.clone(), open))
         })
         .collect();
+    let written = |machine: &Machine| {
+        let modified = fs::metadata(thumbnail_file(context, machine)).and_then(|file| file.modified());
+        Some((machine.id.clone(), modified.ok()?))
+    };
     Report {
+        thumbnails: machines.iter().filter_map(written).collect(),
         open_windows,
         paused: running.iter().filter(paused).map(|machine| (**machine).clone()).collect(),
         rebooted: running.iter().filter(restarted).map(|machine| (**machine).clone()).collect(),
@@ -243,14 +255,6 @@ impl Window {
         if let Some(settings) = self.0.settings.borrow().as_ref().filter(|dialog| dialog.machine_id() == id) {
             settings.set_status(status);
         }
-        let page = self.0.screen_page.borrow().clone();
-        if let Some(page) = page.filter(|page| page.machine_id() == id) {
-            if status.state == State::Off {
-                self.0.pages.pop_to_tag("library");
-            } else {
-                page.show_hint(Some(status));
-            }
-        }
     }
 
     /// A VM can go at any moment, and the row showing Off doesn't say that it wasn't meant to. A
@@ -272,6 +276,20 @@ impl Window {
             let machine = self.0.cards.borrow().get(&id).map(|row| row.machine().borrow().clone());
             if let Some(machine) = machine.filter(|_| gone) {
                 note_if_stopped_by_itself(&self.0.context, &machine, slot);
+            }
+        }
+    }
+
+    /// Shows each picture a screen has written since the last look. The cards read theirs as they're
+    /// made, so the first look only notes the times.
+    fn show_new_pictures(&self, written: &BTreeMap<String, SystemTime>) {
+        let before = std::mem::replace(&mut self.0.refresh.borrow_mut().thumbnails, written.clone());
+        if !self.0.refresh.borrow().looked {
+            return;
+        }
+        for (id, at) in written {
+            if before.get(id) != Some(at) {
+                self.show_thumbnail(id);
             }
         }
     }
@@ -313,6 +331,7 @@ impl Window {
             let held = self.held_status(id);
             self.show_machine_status(id, held.as_ref().unwrap_or(status), report.vm_running, open);
         }
+        self.show_new_pictures(&report.thumbnails);
         self.0.refresh.borrow_mut().looked = true;
         self.tell_the_tray(&report);
     }

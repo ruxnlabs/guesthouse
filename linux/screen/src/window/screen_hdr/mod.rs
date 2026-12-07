@@ -1,5 +1,5 @@
-//! Whether this PC's screen can show HDR. A task has no display, so the app finds out and leaves the
-//! answer in its settings. GDK can't say whether a monitor is in HDR, so this asks the compositor
+//! Whether this PC's screen can show HDR. A task has no display, so the screen finds out and leaves
+//! the answer in the app's settings, and the app asks a screen process for it ([`probe`]). GDK can't say whether a monitor is in HDR, so this asks the compositor
 //! through the colour management protocol, for the monitors the window is on, and keeps the answer up
 //! to date as the window moves or HDR is turned on or off. A compositor without the protocol may still
 //! be a GNOME that Mutter's D-Bus can answer for.
@@ -33,6 +33,25 @@ pub struct ScreenWatch {
 
 fn all_monitors(display: &gdk::Display) -> Vec<gdk::Monitor> {
     display.monitors().iter::<gdk::Monitor>().flatten().collect()
+}
+
+/// The answer for all of this desktop's monitors, with no window: what `guesthouse-screen
+/// --probe-hdr` says. It waits for the compositor's replies.
+pub fn probe(display: &gdk::Display) -> ScreenHdr {
+    if let Ok(said) = std::env::var(OVERRIDE_VARIABLE) {
+        return if said == "1" { ScreenHdr::Shows } else { ScreenHdr::Cannot };
+    }
+    if !takes_hdr_frames(display) {
+        return ScreenHdr::Cannot;
+    }
+    match OutputColours::new(display) {
+        Some(colours) => {
+            colours.follow(&all_monitors(display));
+            colours.settle();
+            colours.answer(&[])
+        }
+        None => mutter::ask_now(),
+    }
 }
 
 impl ScreenWatch {

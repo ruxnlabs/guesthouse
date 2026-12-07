@@ -37,6 +37,9 @@ pub const PROGRAM: &str = "guesthouse-screen";
 /// What the compositor knows every screen's window by, whatever its machine, so a rule can keep glass
 /// and effects off a guest's screen and give it a border of its own.
 pub const WINDOW_APP_ID: &str = "io.github.xnixy.Guesthouse.Screen";
+/// The app windows' arguments (`--app-windows NAME`, `--app NAME PROGRAM`), which the screen's program
+/// takes and the app's hands over to it.
+pub const FORWARDED: [&str; 2] = ["--app-windows", "--app"];
 /// The argument that asks a screen process for its answer about HDR, which it prints and ends.
 pub const PROBE_HDR: &str = "--probe-hdr";
 /// The variables a desktop hands a program it starts, so the program's window may take the focus.

@@ -5,10 +5,10 @@ use crate::login;
 use crate::notify;
 use crate::rows::{choice_row, explain, row_button};
 use crate::theme::{self, Look};
-use crate::viewer::{self, CAPTURE_KEYS};
 use crate::window::{TRAY, Window};
 use adw::prelude::*;
 use gtk::gdk;
+use guesthouse_app_core::screen::keys::{self, CAPTURE_KEYS};
 use guesthouse_app_core::settings::read_prefs;
 use guesthouse_mcp_core::config::{bundled_mcp_binary_name, find_bundled_mcp, mcp_config_json};
 use serde_json::{Value, json};
@@ -109,7 +109,7 @@ pub fn show(window: &Window) {
     let shortcuts = adw::SwitchRow::builder()
         .title("Send Desktop Shortcuts to the Guest")
         .subtitle("Such as Alt+Tab and Super")
-        .active(viewer::shortcuts_on_focus(&prefs))
+        .active(keys::shortcuts_on_focus(&prefs))
         .build();
     explain(
         &shortcuts,
@@ -122,7 +122,7 @@ pub fn show(window: &Window) {
     );
     let remembering = window.clone();
     shortcuts.connect_active_notify(move |row| {
-        remembering.remember(json!({ viewer::SHORTCUTS_ON_FOCUS: row.is_active() }))
+        remembering.remember(json!({ keys::SHORTCUTS_ON_FOCUS: row.is_active() }))
     });
     let screens = adw::PreferencesGroup::builder().title("Machine Screens").build();
     screens.add(&shortcuts);
