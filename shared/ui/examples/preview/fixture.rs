@@ -10,10 +10,10 @@
 //! - `more`: the machine's menu. `toast`: a message at the bottom. `news`: a newer release's banner.
 
 use guesthouse_ui::{
-    AppModel, BackdropMode, CredentialsVm, DialogKind, DialogVm, HardwareDraftVm, MachineStatus, MachineVm,
-    NetworkDraftVm, NewMachineVm, NewSystemOption, PaletteEntryVm, PaletteVm, PortForwardVm, RemoteDeviceVm,
-    ReportVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId, ThemeFlavor,
-    ToastVm,
+    AppModel, BackdropMode, ConsoleVm, CredentialsVm, DialogKind, DialogVm, HardwareDraftVm, MachineStatus,
+    MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption, PaletteEntryVm, PaletteVm, PortForwardVm,
+    RemoteDeviceVm, ReportVm, ServiceView, SettingsVm, SharedFolderVm, SharingVm, SnapshotVm, StorageVm,
+    TabId, ThemeFlavor, ToastVm,
 };
 
 const STATE: &str = "GUESTHOUSE_APP_PREVIEW";
@@ -124,6 +124,8 @@ fn base(name: &str, system: &str, tag: &str, status: MachineStatus) -> MachineVm
         stop_label: "Stop".to_owned(),
         can_screen: on,
         can_delete: !on,
+        // The Windows app's machines all have a console.
+        console: Some(ConsoleVm::default()),
         graphics_summary: "RTX 5090".to_owned(),
         graphics_detail: "Shared · 8 GB".to_owned(),
         compute_summary: "16 GB".to_owned(),

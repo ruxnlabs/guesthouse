@@ -3,7 +3,7 @@
 use crate::components::{
     BtnKind, DivWhenExt, card, card_header, clickable_btn, notice_banner, pill_badge, setting_row,
 };
-use crate::model::{AppModel, MachineStatus, MachineVm, UiAction};
+use crate::model::{AppModel, ConsoleVm, MachineStatus, MachineVm, UiAction};
 use crate::theme::{Palette, with_alpha};
 use gpui::{
     CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString,
@@ -52,54 +52,13 @@ pub fn render_overview(
         .child(stat_tile("Network", &m.network_summary, &m.network_detail, p))
         .child(stat_tile("Access", &m.access_summary, &m.access_detail, p));
 
-    let e_console = emit_clone();
-    let e_reconn = emit_clone();
-    let e_close_con = emit_clone();
     let e_rdp = emit_clone();
     let e_signin = emit_clone();
 
-    let console_ctrl = if m.console.open {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(if m.console.ended {
-                clickable_btn("ov-con-reconn", "Reconnect", BtnKind::Primary, true, p, move |_, w, cx| {
-                    e_reconn(UiAction::ReconnectConsole, w, cx)
-                })
-            } else {
-                clickable_btn("ov-con-show", "Show", BtnKind::Secondary, true, p, move |_, w, cx| {
-                    e_console(UiAction::OpenConsole, w, cx)
-                })
-            })
-            .child(clickable_btn("ov-con-close", "Close", BtnKind::Ghost, true, p, move |_, w, cx| {
-                e_close_con(UiAction::CloseConsole, w, cx)
-            }))
-            .into_any_element()
-    } else {
-        clickable_btn(
-            "ov-con-open",
-            "Open Console",
-            BtnKind::Secondary,
-            m.console.can_open,
-            p,
-            move |_, w, cx| e_console(UiAction::OpenConsole, w, cx),
-        )
-        .into_any_element()
-    };
-
-    let console_sub = if m.console.open && !m.console.status.is_empty() {
-        format!("{} · {}", m.console.status, m.console.about)
-    } else {
-        m.console.about.clone()
-    };
-
-    let mut connect_card = card(p).child(card_header("Connect & Access", None, p)).child(setting_row(
-        "Console",
-        &console_sub,
-        console_ctrl,
-        p,
-    ));
+    let mut connect_card = card(p).child(card_header("Connect & Access", None, p));
+    if let Some(console) = &m.console {
+        connect_card = connect_card.child(console_row(console, p, emit_clone));
+    }
 
     if m.is_windows {
         connect_card = connect_card.child(setting_row(
@@ -249,6 +208,54 @@ pub fn render_overview(
         col = col.child(notice_banner(banner, false, p));
     }
     col.child(hero).child(grid).child(connect_card).child(activity)
+}
+
+/// The Console row: open the machine's console in a window of its own, show it, or reconnect.
+fn console_row(
+    console: &ConsoleVm,
+    p: &Palette,
+    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
+) -> Div {
+    let e_console = emit_clone();
+    let e_reconn = emit_clone();
+    let e_close_con = emit_clone();
+
+    let console_ctrl = if console.open {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(if console.ended {
+                clickable_btn("ov-con-reconn", "Reconnect", BtnKind::Primary, true, p, move |_, w, cx| {
+                    e_reconn(UiAction::ReconnectConsole, w, cx)
+                })
+            } else {
+                clickable_btn("ov-con-show", "Show", BtnKind::Secondary, true, p, move |_, w, cx| {
+                    e_console(UiAction::OpenConsole, w, cx)
+                })
+            })
+            .child(clickable_btn("ov-con-close", "Close", BtnKind::Ghost, true, p, move |_, w, cx| {
+                e_close_con(UiAction::CloseConsole, w, cx)
+            }))
+            .into_any_element()
+    } else {
+        clickable_btn(
+            "ov-con-open",
+            "Open Console",
+            BtnKind::Secondary,
+            console.can_open,
+            p,
+            move |_, w, cx| e_console(UiAction::OpenConsole, w, cx),
+        )
+        .into_any_element()
+    };
+
+    let console_sub = if console.open && !console.status.is_empty() {
+        format!("{} · {}", console.status, console.about)
+    } else {
+        console.about.clone()
+    };
+    setting_row("Console", &console_sub, console_ctrl, p)
 }
 
 fn render_hero_preview(

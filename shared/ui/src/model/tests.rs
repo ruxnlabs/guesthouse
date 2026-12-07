@@ -66,3 +66,16 @@ fn a_host_that_says_nothing_gets_the_windows_words() {
     assert_eq!(host.service_pill.as_deref(), Some("Service"));
     assert_eq!(HostText::linux().service_pill, None);
 }
+
+#[test]
+fn a_host_lists_its_tabs_and_an_unlisted_one_falls_back_to_the_first() {
+    let mut model = AppModel { active_tab: TabId::Display, ..AppModel::default() };
+    assert_eq!(model.tabs(), TabId::ALL);
+    assert_eq!(model.shown_tab(), TabId::Overview);
+    model.tabs = Some(vec![TabId::Overview, TabId::Display, TabId::Storage]);
+    assert_eq!(model.shown_tab(), TabId::Display);
+    model.active_tab = TabId::Hardware;
+    assert_eq!(model.shown_tab(), TabId::Overview);
+    model.tabs = Some(Vec::new());
+    assert_eq!(model.shown_tab(), TabId::Overview);
+}

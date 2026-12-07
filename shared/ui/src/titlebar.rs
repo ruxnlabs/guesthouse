@@ -1,7 +1,7 @@
 //! Unified draggable 44px titlebar with tabs, search trigger, machine actions, and caption buttons.
 
 use crate::components::{BtnKind, DivWhenExt, clickable_btn};
-use crate::model::{AppModel, TabId, UiAction};
+use crate::model::{AppModel, UiAction};
 use crate::theme::Palette;
 use gpui::{
     CursorStyle, Div, FontWeight, InteractiveElement, ParentElement, SharedString,
@@ -124,8 +124,9 @@ pub fn render_titlebar(
         .items_center()
         .gap(px(2.0));
 
-    for tab in TabId::ALL {
-        let active = model.active_tab == tab;
+    let shown = model.shown_tab();
+    for &tab in model.tabs() {
+        let active = shown == tab;
         let e_tab = emit_clone();
         tabs_strip = tabs_strip.child(
             div()

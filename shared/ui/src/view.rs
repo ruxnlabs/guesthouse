@@ -336,7 +336,7 @@ impl Render for GuesthouseView {
             }
             ServiceView::Ready => {
                 if let Some(m) = self.model.current_machine() {
-                    let tab_el = match self.model.active_tab {
+                    let tab_el = match self.model.shown_tab() {
                         TabId::Overview => render_overview(&self.model, m, &p, emit_factory),
                         TabId::Sharing => render_sharing(&self.model.host, m, &p, emit_factory),
                         TabId::Hardware => render_hardware(m, &p, emit_factory),
@@ -344,6 +344,8 @@ impl Render for GuesthouseView {
                             render_network(&self.model, m, focus, &p, focus_cb.clone(), emit_factory)
                         }
                         TabId::Storage => render_storage(m, focus, &p, focus_cb.clone(), emit_factory),
+                        // Pages only other hosts have: what is on them comes from the areas.
+                        TabId::Display | TabId::Devices | TabId::Apps | TabId::Advanced => page_column(),
                     };
                     content.child(tab_el)
                 } else {
@@ -481,6 +483,11 @@ impl Render for GuesthouseView {
         let root = div().size_full().flex().flex_col().text_color(p.text).child(titlebar).child(workspace);
         framed(root, &p, window)
     }
+}
+
+/// A machine's page: its cards in a column.
+fn page_column() -> Div {
+    div().w_full().min_w_0().flex().flex_col().gap(px(12.0))
 }
 
 /// On Windows the window's frame is Windows' own, through the titlebar's `WindowControlArea`s.

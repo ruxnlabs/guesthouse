@@ -50,6 +50,8 @@ pub struct AppModel {
     pub should_close: bool,
     /// The words that name the host; `Default` is Windows'.
     pub host: HostText,
+    /// The tabs of a machine's page, in their order; `None` is `TabId::ALL`, the Windows app's five.
+    pub tabs: Option<Vec<TabId>>,
 }
 
 impl AppModel {
@@ -59,6 +61,21 @@ impl AppModel {
             .as_deref()
             .and_then(|name| self.machines.iter().find(|m| m.name == name))
             .or_else(|| self.machines.first())
+    }
+
+    /// The tabs a machine's page has, in their order.
+    pub fn tabs(&self) -> &[TabId] {
+        self.tabs.as_deref().unwrap_or(&TabId::ALL)
+    }
+
+    /// The tab shown: the active one if the host has it, else its first.
+    pub fn shown_tab(&self) -> TabId {
+        let tabs = self.tabs();
+        if tabs.contains(&self.active_tab) {
+            self.active_tab
+        } else {
+            tabs.first().copied().unwrap_or_default()
+        }
     }
 
     /// Count of actively running or starting machines.

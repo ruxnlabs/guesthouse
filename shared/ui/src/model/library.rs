@@ -59,7 +59,8 @@ impl MachineStatus {
     }
 }
 
-/// Embedded Win32 RDP console window status for a machine.
+/// Embedded Win32 RDP console window status for a machine. A host without one leaves
+/// `MachineVm::console` empty, and Overview shows no Console row.
 #[derive(Clone, Debug, Default)]
 pub struct ConsoleVm {
     pub open: bool,
@@ -93,7 +94,7 @@ pub struct MachineVm {
     pub rdp_note: String,
     pub ssh_lines: Vec<(String, String)>,
     pub credentials: Option<CredentialsVm>,
-    pub console: ConsoleVm,
+    pub console: Option<ConsoleVm>,
     pub graphics_summary: String,
     pub graphics_detail: String,
     pub preview_image: Option<Arc<gpui::Image>>,

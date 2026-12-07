@@ -209,7 +209,7 @@ fn machine_vm(main: &Main, m: &Machine) -> MachineVm {
         rdp_note,
         ssh_lines,
         credentials,
-        console,
+        console: Some(console),
         graphics_summary: gfx_sum,
         graphics_detail: gfx_det,
         preview_image,

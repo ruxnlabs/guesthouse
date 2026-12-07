@@ -433,6 +433,11 @@ pub(super) fn section_for_tab(tab: guesthouse_ui::TabId) -> Section {
         guesthouse_ui::TabId::Hardware => Section::Hardware,
         guesthouse_ui::TabId::Network => Section::Network,
         guesthouse_ui::TabId::Storage => Section::Storage,
+        // Tabs this app doesn't list: the window never sends them here.
+        guesthouse_ui::TabId::Display
+        | guesthouse_ui::TabId::Devices
+        | guesthouse_ui::TabId::Apps
+        | guesthouse_ui::TabId::Advanced => Section::Overview,
     }
 }
 
