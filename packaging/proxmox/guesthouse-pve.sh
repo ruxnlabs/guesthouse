@@ -3,7 +3,7 @@
 # docs/proxmox.md says what each part is for.
 #
 # Usage: packaging/proxmox/guesthouse-pve.sh check [--report]
-#        packaging/proxmox/guesthouse-pve.sh host [--user NAME] [--dry-run] [--yes]
+#        packaging/proxmox/guesthouse-pve.sh host [--user NAME] [--no-subscription] [--dry-run] [--yes]
 #
 # Both run as root on the host, as /etc/pve and the users' homes are root's to read.
 #
@@ -19,8 +19,10 @@
 # kernel's line. It shows each change and how to undo it, waits for yes, and writes what it did to
 # /var/log/guesthouse-pve.log. --dry-run shows the plan and stops, and --yes doesn't ask. It never reboots:
 # a new kernel line counts from the next boot, and it says so. It leaves pve-qemu-kvm and the VMs alone. It
-# stops before changing anything on a host in a cluster or with HA, or whose apt can't update, and leaves a
-# kernel line it can't change safely to be changed by hand. It ends with 0 when the host has everything or
+# stops before changing anything on a host in a cluster or with HA, or with Proxmox's enterprise repository
+# on and no subscription, as apt can't update then. With --no-subscription it turns that repository off
+# instead (Enabled: no), with the same as no-subscription in a file beside it, and keeps the old file. It
+# leaves a kernel line it can't change safely to be changed by hand. It ends with 0 when the host has everything or
 # got it, with 1 when a change failed or something is left to do by hand, and with 2 when it was a dry run
 # or the answer was no.
 #
@@ -181,15 +183,22 @@ enterprise_sources() {
     done
 }
 
+# Whether the host has an active subscription, with which the enterprise repositories work.
+subscribed() {
+    pvesubscription get 2>/dev/null | grep -qix 'status: *active'
+}
+
 # A fresh Proxmox VE has its enterprise repositories on. Without a subscription apt update fails at them,
 # and nothing can be installed until they're off.
 check_sources() {
     enterprise=$(enterprise_sources | tr '\n' ' ' | sed 's/ $//')
-    if [ -n "$enterprise" ]; then
-        warning "Package sources" "Proxmox's enterprise repository is on, in $enterprise." \
-            "Without a subscription apt update fails at it. Turn it off (Enabled: no) and add pve-no-subscription, as Proxmox's docs on package repositories say."
-    else
+    if [ -z "$enterprise" ]; then
         ok "Package sources" "No enterprise repository is on."
+    elif subscribed; then
+        ok "Package sources" "Proxmox's enterprise repository is on, in $enterprise, with a subscription."
+    else
+        warning "Package sources" "Proxmox's enterprise repository is on, in $enterprise." \
+            "Without a subscription apt update fails at it. host --no-subscription turns it off (Enabled: no) and adds the no-subscription one, as Proxmox's docs on package repositories say."
     fi
 }
 
@@ -869,9 +878,120 @@ host_guards() {
         die "HA manages VMs here, and HA hasn't been tried with a VM that has the GPU."
     fi
     enterprise=$(enterprise_sources | tr '\n' ' ' | sed 's/ $//')
-    [ -z "$enterprise" ] ||
-        die "Proxmox's enterprise repository is on, in $enterprise, and without a subscription apt update fails at it. Turn it off (Enabled: no) and add pve-no-subscription, as Proxmox's docs on package repositories say, then run this again."
+    if [ -n "$enterprise" ] && subscribed; then
+        enterprise=''
+    elif [ -n "$enterprise" ]; then
+        [ -n "${no_subscription:-}" ] ||
+            die "Proxmox's enterprise repository is on, in $enterprise, and without a subscription apt update fails at it. Turn it off (Enabled: no) and add pve-no-subscription, as Proxmox's docs on package repositories say, or let this do it with --no-subscription, then run this again."
+        case " $enterprise " in
+            *.list\ *) die "Proxmox's enterprise repository is on, in $enterprise, and without a subscription apt update fails at it. A .list file is left to be changed by hand: put a # before its line, and add pve-no-subscription, as Proxmox's docs on package repositories say." ;;
+        esac
+    fi
     [ -e "$(file /dev/kvm)" ] || die "there's no /dev/kvm. Turn virtualization on in the firmware's settings."
+}
+
+# The file beside an enterprise one that gets its no-subscription twin: pve-enterprise.sources has
+# pve-no-subscription.sources, as Proxmox's docs name it, and ceph.sources has ceph-no-subscription.sources.
+no_subscription_file() {
+    base=${1##*/}
+    base=${base%.sources}
+    case $base in
+        *enterprise*) base=$(printf '%s' "$base" | sed 's/enterprise/no-subscription/') ;;
+        *) base=$base-no-subscription ;;
+    esac
+    printf '%s/%s.sources\n' "${1%/*}" "$base"
+}
+
+# With --no-subscription: the enterprise repositories off, each with its no-subscription twin beside it.
+plan_no_subscription() {
+    [ -n "$enterprise" ] || return 0
+    added='' undo=''
+    for name in $enterprise; do
+        twin=$(no_subscription_file "$name")
+        added="${added:+$added, }$twin"
+        undo="${undo:+$undo, }put back $name.guesthouse-pve.save from beside it"
+    done
+    step no_subscription "Turn Proxmox's enterprise repository off in $enterprise (Enabled: no), as there's no subscription here, and add the same as no-subscription in $added, then apt-get update." \
+        "$undo, rm $added, then apt-get update"
+}
+
+# Each enabled stanza that names enterprise.proxmox.com gets Enabled: no, and its twin, from
+# download.proxmox.com with no-subscription for enterprise, goes in the file named second.
+off_and_twin() {
+    awk -v twin="$2" '
+        function flush(   i, j, k, l, on, w) {
+            if (!n)
+                return
+            on = uris ~ /enterprise\.proxmox\.com/ && tolower(enabled) != "no"
+            if (printed)
+                print ""
+            for (i = 1; i <= n; i++)
+                if (!(on && tolower(line[i]) ~ /^enabled:/))
+                    print line[i]
+            if (on) {
+                print "Enabled: no"
+                if (written)
+                    print "" >twin
+                for (i = 1; i <= n; i++) {
+                    l = line[i]
+                    if (l ~ /^#/ || tolower(l) ~ /^enabled:/)
+                        continue
+                    if (tolower(l) ~ /^uris:/)
+                        gsub(/https:\/\/enterprise\.proxmox\.com\//, "http://download.proxmox.com/", l)
+                    if (tolower(l) ~ /^components:/) {
+                        k = split(l, w, /[ \t]+/)
+                        l = w[1]
+                        for (j = 2; j <= k; j++) {
+                            if (w[j] == "pve-enterprise")
+                                w[j] = "pve-no-subscription"
+                            else if (w[j] == "enterprise")
+                                w[j] = "no-subscription"
+                            l = l " " w[j]
+                        }
+                    }
+                    print l >twin
+                }
+                written = 1
+            }
+            printed = 1
+            n = 0
+            uris = ""
+            enabled = ""
+        }
+        /^[[:space:]]*$/ { flush(); next }
+        { line[++n] = $0 }
+        tolower($1) == "uris:" { uris = $0 }
+        tolower($1) == "enabled:" { enabled = $2 }
+        END { flush(); exit !written }
+    ' "$1"
+}
+
+# The old file is kept with .save at the end, which apt passes over without a word. It warns about any
+# other name it doesn't know in sources.list.d, at every run.
+do_no_subscription() {
+    for name in $enterprise; do
+        target=$(file "$name")
+        twin=$(file "$(no_subscription_file "$name")")
+        kept=$target.guesthouse-pve.save
+        [ ! -e "$kept" ] || kept=$target.guesthouse-pve.$(date +%Y%m%d%H%M%S).save
+        rm -f "$twin.new"
+        if ! off_and_twin "$target" "$twin.new" >"$target.new"; then
+            say "  $name didn't come out right, so it's left as it was."
+            rm -f "$target.new" "$twin.new"
+            return 1
+        fi
+        run cp -p "$target" "$kept" || return 1
+        chmod --reference="$target" "$target.new" 2>/dev/null
+        mv -f "$target.new" "$target" || return 1
+        if [ -e "$twin" ]; then
+            say "  ${twin#"$ROOT"} is there already, and stays as it is."
+            rm -f "$twin.new"
+        else
+            chmod 644 "$twin.new" && mv -f "$twin.new" "$twin" || return 1
+        fi
+        log "sources: $name has the enterprise repository off, the old one is ${kept#"$ROOT"}; ${twin#"$ROOT"} has it as no-subscription"
+    done
+    run apt-get update
 }
 
 plan_user() {
@@ -1126,9 +1246,10 @@ print_plan() {
 }
 
 host() {
-    user=guesthouse dry_run='' yes=''
+    user=guesthouse dry_run='' yes='' no_subscription=''
     while [ $# -gt 0 ]; do
         case $1 in
+            --no-subscription) no_subscription=1 && shift ;;
             --user)
                 [ $# -gt 1 ] || die "--user takes a name."
                 user=$2
@@ -1146,6 +1267,7 @@ host() {
     if [ -n "$uid" ] && { [ "$uid" -lt 1000 ] || [ "$uid" -ge 65534 ]; }; then
         die "$user is a system user, with uid $uid. Guesthouse needs an ordinary one."
     fi
+    plan_no_subscription
     plan_user
     plan_guesthouse
     plan_landlock
@@ -1175,14 +1297,15 @@ host() {
     fi
     log "host for $user: start"
     # Each step's programs get no input, so none of them reads the plan.
-    while IFS="$sep" read -r name what undo; do
-        [ -n "$name" ] || continue
+    # The step's words have names of their own, as a step may use name, what or undo.
+    while IFS="$sep" read -r step_name step_what step_undo; do
+        [ -n "$step_name" ] || continue
         say ""
-        say "$what"
-        if "do_$name" </dev/null; then
-            log "$name: done. To undo: $undo"
+        say "$step_what"
+        if "do_$step_name" </dev/null; then
+            log "$step_name: done. To undo: $step_undo"
         else
-            log "$name: failed, stopping"
+            log "$step_name: failed, stopping"
             say ""
             say "That failed, so I've stopped. What was done before it stays, and $HOST_LOG says what it was."
             return 1

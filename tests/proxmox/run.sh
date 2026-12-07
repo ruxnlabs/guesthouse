@@ -901,6 +901,86 @@ test_host_stops_with_the_enterprise_repository_on() {
     [ ! -s "$T/calls" ] || fail "it ran: $(cat "$T/calls")"
 }
 
+# A fresh Proxmox VE 9.3's sources, as its installer leaves them.
+enterprise_sources_of_a_fresh_host() {
+    mkdir -p "$R/etc/apt/sources.list.d"
+    printf 'Types: deb\nURIs: https://enterprise.proxmox.com/debian/pve\nSuites: trixie\nComponents: pve-enterprise\nSigned-By: /usr/share/keyrings/proxmox-archive-keyring.gpg\n' \
+        >"$R/etc/apt/sources.list.d/pve-enterprise.sources"
+    printf 'Types: deb\nURIs: https://enterprise.proxmox.com/debian/ceph-tentacle\nSuites: trixie\nComponents: enterprise\nSigned-By: /usr/share/keyrings/proxmox-archive-keyring.gpg\n' \
+        >"$R/etc/apt/sources.list.d/ceph.sources"
+    printf 'Types: deb\nURIs: http://deb.debian.org/debian/\nSuites: trixie trixie-updates\nComponents: main contrib non-free-firmware\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n' \
+        >"$R/etc/apt/sources.list.d/debian.sources"
+}
+
+test_host_with_no_subscription_turns_the_enterprise_repositories_off() {
+    make_fresh_host
+    enterprise_sources_of_a_fresh_host
+    run_host --no-subscription --dry-run
+    exit_was 2
+    said " 1. Turn Proxmox's enterprise repository off in /etc/apt/sources.list.d/ceph.sources /etc/apt/sources.list.d/pve-enterprise.sources (Enabled: no)"
+    said "add the same as no-subscription in /etc/apt/sources.list.d/ceph-no-subscription.sources, /etc/apt/sources.list.d/pve-no-subscription.sources"
+    said "To undo: put back /etc/apt/sources.list.d/ceph.sources.guesthouse-pve.save from beside it"
+    [ ! -s "$T/calls" ] || fail "the dry run ran: $(cat "$T/calls")"
+    run_host --no-subscription --yes
+    exit_was 0
+    d=$R/etc/apt/sources.list.d
+    [ "$(cat "$d/pve-enterprise.sources")" = "$(printf 'Types: deb\nURIs: https://enterprise.proxmox.com/debian/pve\nSuites: trixie\nComponents: pve-enterprise\nSigned-By: /usr/share/keyrings/proxmox-archive-keyring.gpg\nEnabled: no')" ] ||
+        fail "pve-enterprise.sources is $(cat "$d/pve-enterprise.sources")"
+    [ "$(cat "$d/pve-no-subscription.sources")" = "$(printf 'Types: deb\nURIs: http://download.proxmox.com/debian/pve\nSuites: trixie\nComponents: pve-no-subscription\nSigned-By: /usr/share/keyrings/proxmox-archive-keyring.gpg')" ] ||
+        fail "pve-no-subscription.sources is $(cat "$d/pve-no-subscription.sources")"
+    grep -qx 'URIs: http://download.proxmox.com/debian/ceph-tentacle' "$d/ceph-no-subscription.sources" &&
+        grep -qx 'Components: no-subscription' "$d/ceph-no-subscription.sources" || fail "ceph's twin is $(cat "$d/ceph-no-subscription.sources")"
+    grep -qx 'Enabled: no' "$d/ceph.sources" || fail "ceph.sources is still on"
+    grep -qx 'Components: pve-enterprise' "$d/pve-enterprise.sources.guesthouse-pve.save" && ! grep -q Enabled "$d/pve-enterprise.sources.guesthouse-pve.save" ||
+        fail "the old pve-enterprise.sources isn't kept"
+    [ ! -e "$d/debian.sources.guesthouse-pve.save" ] || fail "debian.sources was touched"
+    [ "$(grep -c '^apt-get update' "$T/calls")" -ge 1 ] || fail "no apt-get update"
+    grep -q 'no_subscription: done. To undo:' "$R/var/log/guesthouse-pve.log" || fail "the log lacks the step"
+    : >"$T/calls"
+    run_host --yes
+    exit_was 0
+    said "Nothing to do"
+    [ ! -s "$T/calls" ] || fail "the second run ran: $(cat "$T/calls")"
+}
+
+test_host_keeps_a_stanza_that_is_off_and_one_of_another_repository() {
+    make_fresh_host
+    mkdir -p "$R/etc/apt/sources.list.d"
+    printf '# mine\nTypes: deb\nURIs: https://enterprise.proxmox.com/debian/pve\nSuites: trixie\nComponents: pve-enterprise\nEnabled: yes\n\nTypes: deb\nURIs: http://example.org/debian\nSuites: trixie\nComponents: main\n\nTypes: deb\nURIs: https://enterprise.proxmox.com/debian/ceph-squid\nSuites: trixie\nComponents: enterprise\nEnabled: no\n' \
+        >"$R/etc/apt/sources.list.d/proxmox.sources"
+    run_host --no-subscription --yes
+    exit_was 0
+    d=$R/etc/apt/sources.list.d
+    [ "$(cat "$d/proxmox.sources")" = "$(printf '# mine\nTypes: deb\nURIs: https://enterprise.proxmox.com/debian/pve\nSuites: trixie\nComponents: pve-enterprise\nEnabled: no\n\nTypes: deb\nURIs: http://example.org/debian\nSuites: trixie\nComponents: main\n\nTypes: deb\nURIs: https://enterprise.proxmox.com/debian/ceph-squid\nSuites: trixie\nComponents: enterprise\nEnabled: no')" ] ||
+        fail "proxmox.sources is $(cat "$d/proxmox.sources")"
+    [ "$(cat "$d/proxmox-no-subscription.sources")" = "$(printf 'Types: deb\nURIs: http://download.proxmox.com/debian/pve\nSuites: trixie\nComponents: pve-no-subscription')" ] ||
+        fail "the twin is $(cat "$d/proxmox-no-subscription.sources")"
+}
+
+test_host_leaves_an_enterprise_list_file_by_hand() {
+    make_fresh_host
+    mkdir -p "$R/etc/apt/sources.list.d"
+    echo 'deb https://enterprise.proxmox.com/debian/pve bookworm pve-enterprise' >"$R/etc/apt/sources.list.d/pve-enterprise.list"
+    run_host --no-subscription --yes
+    exit_was 2
+    said "A .list file is left to be changed by hand"
+    [ ! -s "$T/calls" ] || fail "it ran: $(cat "$T/calls")"
+}
+
+test_with_a_subscription_the_enterprise_repository_is_fine() {
+    enterprise_sources_of_a_fresh_host
+    printf '#!/bin/sh\nprintf "key: pve1c-0123\\nstatus: active\\n"\n' >"$T/bin/pvesubscription"
+    chmod +x "$T/bin/pvesubscription"
+    run_check
+    said "Proxmox's enterprise repository is on, in /etc/apt/sources.list.d/ceph.sources /etc/apt/sources.list.d/pve-enterprise.sources, with a subscription."
+    make_fresh_host
+    run_host --yes
+    exit_was 0
+    not_called "Enabled"
+    grep -q 'Enabled' "$R/etc/apt/sources.list.d/pve-enterprise.sources" && fail "it turned it off"
+    [ ! -e "$R/etc/apt/sources.list.d/pve-no-subscription.sources" ] || fail "it added pve-no-subscription"
+}
+
 test_host_refuses_root_and_system_users() {
     run_host --user root --yes
     exit_was 2
