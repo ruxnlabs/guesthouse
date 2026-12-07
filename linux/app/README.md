@@ -9,6 +9,8 @@ GUESTHOUSE_APP_PREVIEW=running GUESTHOUSE_APP_SECTION=Display cargo run -p guest
 cargo test -p guesthouse-app
 ```
 
+`GUESTHOUSE_APP_LOOK_ONLY=1` tries a build on a real store: the app does nothing by itself (no tidying of the store, no folder permissions, no HDR note in the preferences, no task a look would start, no pairing closed); what is clicked still happens. A build run from `target/` has no `guesthouse-task` beside it, so Start and Shut Down say they couldn't start it.
+
 ## How it fits together
 
 - `main.rs`: the arguments (`args.rs`), one app at a time (`instance.rs`: a lock and a socket in the runtime folder; a second start sends its request and ends), `guesthouse_ui::check_window` before anything of GPUI's, the start over after a lost GPU (`gpu_loss.rs`), then the threads.
