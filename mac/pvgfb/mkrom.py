@@ -100,8 +100,12 @@ def build(image):
 
 
 def main():
-    if len(sys.argv) != 3:
+    # A third argument names another device than the PV graphics device, as VENDOR:DEVICE in hex.
+    global VENDOR_ID, DEVICE_ID
+    if len(sys.argv) not in (3, 4):
         raise SystemExit(__doc__)
+    if len(sys.argv) == 4:
+        VENDOR_ID, DEVICE_ID = (int(part, 16) for part in sys.argv[3].split(":"))
     with open(sys.argv[1], "rb") as f:
         image = f.read()
     rom = build(image)

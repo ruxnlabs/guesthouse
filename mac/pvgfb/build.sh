@@ -48,8 +48,24 @@ done
 python3 "$here/mkrom.py" "$out/pvgfb.efi" "$out/pvgfb.rom"
 echo "built $out/pvgfb.efi and $out/pvgfb.rom"
 
+# The same driver for the device that has Kosmodrom's part alone (QEMU's pvg-fwd with
+# kosm-only=on): another identity, and the early framebuffer's registers in page 1 of its BAR 4.
+kosm="-DPVG_VENDOR_ID=0x1af4 -DPVG_DEVICE_ID=0x10f1 -DPVG_REGISTER_BAR=4 -DPVG_REG_FB_BASE=0x4100"
+objects=
+for file in driver device gop name lib; do
+	# shellcheck disable=SC2086
+	clang $cflags $kosm -c "$here/$file.c" -o "$out/kosm-$file.o"
+	objects="$objects $out/kosm-$file.o"
+done
+# shellcheck disable=SC2086
+"$lld_link" /nologo /machine:arm64 /subsystem:efi_boot_service_driver \
+	/entry:PvgfbEntry /nodefaultlib /out:"$out/kosmfb.efi" $objects
+python3 "$here/mkrom.py" "$out/kosmfb.efi" "$out/kosmfb.rom" 1af4:10f1
+echo "built $out/kosmfb.efi and $out/kosmfb.rom"
+
 if [ -n "$helpers" ]; then
     mkdir -p "$helpers/Resources/qemu"
     cp "$out/pvgfb.rom" "$helpers/Resources/qemu/pvgfb.rom"
-    echo "put pvgfb.rom in $helpers/Resources/qemu"
+    cp "$out/kosmfb.rom" "$helpers/Resources/qemu/kosmfb.rom"
+    echo "put pvgfb.rom and kosmfb.rom in $helpers/Resources/qemu"
 fi
