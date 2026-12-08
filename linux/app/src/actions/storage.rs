@@ -348,9 +348,8 @@ fn launch_with(app: &mut App, machine: &Machine, action: &str, words: Vec<String
 pub fn typed(app: &mut App, field: StorageField, value: String) {
     let Some((_, question)) = app.areas.storage.asking.as_mut() else { return };
     match (question, field) {
-        (StorageAsk::Grow { size, .. } | StorageAsk::AddDisk { size, .. }, StorageField::Size) => {
-            *size = value
-        }
+        (StorageAsk::Grow { size, .. }, StorageField::GrowSize)
+        | (StorageAsk::AddDisk { size, .. }, StorageField::DiskSize) => *size = value,
         (StorageAsk::TakeSnapshot { name }, StorageField::SnapshotName) => *name = value,
         (StorageAsk::Duplicate { name, .. }, StorageField::CopyName) => *name = value,
         _ => {}

@@ -97,6 +97,10 @@ impl GuesthouseView {
             window.set_background_appearance(self.shown(next.backdrop).window_background());
         }
 
+        // A field its area took away lets go of the caret, and what was typed in it goes.
+        if self.active_field.is_some_and(|field| !areas::shows_field(&next, field)) {
+            self.end_edit();
+        }
         // What was typed stays until the field loses the caret; until then the host's value shows.
         if let Some(field) = self.active_field {
             if self.dirty {
