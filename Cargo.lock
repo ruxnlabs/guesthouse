@@ -2929,7 +2929,7 @@ dependencies = [
  "guesthouse-basics",
  "guesthouse-frames-core",
  "jpeg-encoder",
- "png 0.17.16",
+ "png 0.18.1",
  "serde",
  "serde_json",
 ]
@@ -3043,7 +3043,7 @@ dependencies = [
  "guesthouse-remote-view-core",
  "libc",
  "memmap2",
- "png 0.17.16",
+ "png 0.18.1",
  "rustix 1.1.6",
  "serde_json",
  "tiny-skia",
