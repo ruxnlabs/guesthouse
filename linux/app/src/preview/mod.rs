@@ -9,7 +9,8 @@
 //! The variables are the Windows app's: `GUESTHOUSE_APP_PREVIEW` names a stage (`STAGES`),
 //! `GUESTHOUSE_APP_THEME` is `dark`, `light`, `custom` or `system`, `GUESTHOUSE_APP_SECTION` the tab
 //! (`Overview`, `Hardware`, `Display`, `Storage`, `Network`, `Sharing`, `Apps`, `Advanced`), and
-//! `GUESTHOUSE_APP_BACKDROP` `frosted`, `subtle` or `solid`.
+//! `GUESTHOUSE_APP_BACKDROP` `frosted`, `subtle` or `solid`, and `GUESTHOUSE_APP_MACHINE` the
+//! machine shown (`w11`, `ubuntu`, `plain`).
 //!
 //! The model is the app's own: the controller's state is set up as a stage says and built by
 //! `view_model::build`, and what is pressed goes to the controller as in the app. Its jobs are held
@@ -37,6 +38,7 @@ const PREVIEW: &str = "GUESTHOUSE_APP_PREVIEW";
 const THEME: &str = "GUESTHOUSE_APP_THEME";
 const SECTION: &str = "GUESTHOUSE_APP_SECTION";
 const BACKDROP: &str = "GUESTHOUSE_APP_BACKDROP";
+const MACHINE: &str = "GUESTHOUSE_APP_MACHINE";
 
 /// The tab a card is on, for a stage that shows that card.
 pub fn on(card: CardId) -> TabId {
@@ -72,6 +74,11 @@ fn stages() -> Vec<Stage> {
     all.extend_from_slice(dialogs::STAGES);
     all.push(("everything", everything));
     all.push(("everything-off", everything_off));
+    all.push(("everything-all-running", |app| {
+        everything(app);
+        set_state(app, "ubuntu", State::Running);
+        set_state(app, "plain", State::Running);
+    }));
     all
 }
 
@@ -163,6 +170,9 @@ pub fn run_if_asked() -> Option<ExitCode> {
             .unwrap_or(TabId::Overview);
     }
     stage(&mut app);
+    if let Ok(id) = std::env::var(MACHINE) {
+        app.selected = Some(id);
+    }
     let initial = crate::view_model::build(&app);
     let app = Arc::new(Mutex::new(app));
     let (models, updates) = mpsc::channel();

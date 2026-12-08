@@ -108,6 +108,9 @@ pub struct MachineVm {
     pub rdp_note: String,
     pub ssh_lines: Vec<(String, String)>,
     pub credentials: Option<CredentialsVm>,
+    /// The machine has no account the app made (a plain VM on Linux): Overview has no "User and
+    /// password" row. The Windows app leaves it false.
+    pub no_account: bool,
     pub console: Option<ConsoleVm>,
     pub graphics_summary: String,
     pub graphics_detail: String,

@@ -115,7 +115,7 @@ pub fn render_overview(
                 .into_any_element(),
                 p,
             ));
-    } else {
+    } else if !m.no_account {
         connect_card = connect_card.child(setting_row(
             "User and password",
             "The guest administrator credentials generated for this machine.",
@@ -219,7 +219,13 @@ pub fn render_overview(
     if let Some(banner) = &m.needs_restart_banner {
         col = col.child(notice_banner(banner, false, p));
     }
-    col.child(hero).child(grid).child(connect_card).child(activity)
+    // A machine with nothing to connect with (a plain VM on Linux) has no card for it.
+    let has_connect = m.console.is_some()
+        || (m.is_windows && (m.can_rdp || !m.rdp_note.is_empty()))
+        || (!m.is_windows && !m.ssh_lines.is_empty())
+        || m.credentials.is_some()
+        || !m.no_account;
+    col.child(hero).child(grid).children(has_connect.then_some(connect_card)).child(activity)
 }
 
 /// The Console row: open the machine's console in a window of its own, show it, or reconnect.
