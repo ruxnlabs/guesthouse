@@ -20,6 +20,9 @@ pub enum UiAction {
     StartMachine(String),
     StopMachine(String),
     OpenScreen(String),
+    /// Sent just before `OpenScreen` on Linux: a token the screen's window can come forward with,
+    /// made from the click (`activation.rs`). The Windows app has no use for it.
+    ActivationToken(String),
     ToggleMoreMenu,
     CloseMoreMenu,
     OpenNewMachine,
