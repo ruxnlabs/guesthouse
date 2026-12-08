@@ -38,8 +38,10 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
         stop_label: if status.state == State::Running && !status.busy { "Shut Down" } else { "Force Off" }
             .to_owned(),
         can_screen: has_screen,
+        // GTK's app opened no Remote Desktop client: the row is left out (Remote Access, on the
+        // Sharing tab, turns the guest's Remote Desktop on for a client of the user's own).
         can_rdp: false,
-        rdp_note: "Not in this build yet.".to_owned(),
+        rdp_note: String::new(),
         credentials: (app.sign_in_shown.as_deref() == Some(&machine.id))
             .then(|| app.sign_in(&machine.id))
             .flatten()

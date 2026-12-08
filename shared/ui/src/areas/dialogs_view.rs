@@ -16,9 +16,6 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 
-/// The log's and the report's font: GNOME's monospace, as the GTK app's `monospace` class draws them
-/// there. GPUI takes a family by its name only, so a desktop without it draws them in the window's own.
-pub(super) const MONO: &str = "Adwaita Mono";
 const NOTIFICATIONS_NOTE: &str = "Only while the window isn't in front: a machine that has started, has been \
                                   installed or has stopped by itself, and a new version of Guesthouse.";
 /// The GTK app's, with its screen's key to capture the mouse (`app_core::screen::keys::CAPTURE_KEYS`).

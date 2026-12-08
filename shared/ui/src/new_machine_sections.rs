@@ -291,7 +291,7 @@ pub fn render_plan_and_progress(nm: &NewMachineVm, p: &Palette) -> Div {
             .overflow_y_scroll()
             .overflow_x_hidden()
             .rounded(px(8.0))
-            .bg(gpui::rgba(0x050507cc))
+            .bg(p.well_bg)
             .border_1()
             .border_color(p.border)
             .p(px(10.0))

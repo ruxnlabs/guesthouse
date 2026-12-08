@@ -4,8 +4,8 @@
 
 use super::super::PageCx;
 use super::super::dialogs::{DialogsAction, DialogsField, ReportSheetVm};
-use super::{MONO, group_title, note, sheet};
-use crate::components::{BtnKind, clickable_btn, notice_banner, setting_row, toggle_switch};
+use super::{group_title, note, sheet};
+use crate::components::{BtnKind, clickable_btn, copy_line, notice_banner, setting_row, toggle_switch};
 use crate::model::UiAction;
 use crate::text_input::TextFieldId;
 use gpui::{
@@ -88,15 +88,25 @@ pub(super) fn report(report: &ReportSheetVm, cx: &PageCx) -> Stateful<Div> {
         .child(field("rep-contact", DialogsField::ReportContact, &report.contact, ""))
         .child(group_title("What It Holds", p))
         .child(note(WHAT_IS_SAVED, p).pb(px(0.0)))
+        .child(div().flex().justify_end().child(clickable_btn(
+            "rep-copy",
+            "Copy",
+            BtnKind::Secondary,
+            !report.contents.is_empty(),
+            p,
+            cx.on(UiAction::CopyText(report.contents.clone())),
+        )))
         .child(
             div()
                 .rounded(px(8.0))
                 .bg(p.surface0)
                 .p(px(10.0))
-                .font_family(MONO)
+                .font_family(crate::theme::monospace_family())
                 .text_size(px(11.5))
                 .text_color(p.subtext)
-                .children(report.contents.lines().map(|line| div().child(line.to_owned()))),
+                .children(report.contents.lines().enumerate().map(|(n, line)| {
+                    copy_line(("report-line", n), line, p, cx.on(UiAction::CopyText(line.to_owned())))
+                })),
         );
     let mut footer = div().w_full().flex().flex_wrap().justify_end().gap(px(8.0));
     match &report.saved {

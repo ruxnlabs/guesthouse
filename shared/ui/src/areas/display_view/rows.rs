@@ -19,10 +19,6 @@ pub(crate) struct Explain<'a> {
     pub action: &'a dyn Fn(String) -> UiAction,
 }
 
-/// GPUI on Linux takes a family by its name only, with no "monospace"; one most distributions
-/// install. Where it is missing, GPUI draws the text in its own font.
-const MONO: &str = "Liberation Mono";
-
 /// A row's words: its id, title, subtitle and longer explanation.
 pub(crate) struct RowText<'a> {
     pub id: &'a str,
@@ -212,7 +208,13 @@ pub(crate) fn buttons<A: Clone>(
 /// Text to copy, such as commands, in a monospace block with a Copy button.
 pub(crate) fn block(cx: &PageCx, id: &str, text: &str) -> Div {
     let p = cx.p;
-    let mut lines = div().flex_1().min_w_0().flex().flex_col().font_family(MONO).text_size(px(12.0));
+    let mut lines = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .font_family(crate::theme::monospace_family())
+        .text_size(px(12.0));
     for line in text.lines() {
         lines = lines.child(div().text_color(p.text).child(if line.is_empty() {
             " ".to_owned()

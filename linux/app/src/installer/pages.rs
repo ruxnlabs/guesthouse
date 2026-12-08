@@ -13,9 +13,6 @@ use guesthouse_ui::setup::{
     self, NoticeKind, State, badge, button, caption, card, heading, notice_banner, plain_row, row,
 };
 
-/// The command root runs is shown as a terminal would show it.
-const MONO: &str = "Liberation Mono";
-
 type Parts = Vec<AnyElement>;
 
 /// The page the flow is on.
@@ -193,7 +190,7 @@ fn root_part(plan: &Plan, p: &Palette, parts: &mut Parts) {
         .px(px(14.0))
         .py(px(11.0))
         .bg(p.well_bg)
-        .font_family(MONO)
+        .font_family(guesthouse_ui::theme::monospace_family())
         .text_size(px(11.5))
         .text_color(p.text)
         .child(command.clone());
