@@ -672,9 +672,10 @@ fn page_column() -> Div {
     div().w_full().min_w_0().flex().flex_col().gap(px(12.0))
 }
 
-/// A page with nothing on it yet.
+/// A tab with no card for this machine, as Apps for a machine that isn't Windows.
 fn empty_page(p: &Palette) -> Div {
-    card(p).child(div().text_size(px(13.0)).text_color(p.subtext).child("This page isn't in this build yet."))
+    card(p)
+        .child(div().text_size(px(13.0)).text_color(p.subtext).child("Nothing to set here for this machine."))
 }
 
 /// On Windows the window's frame is Windows' own, through the titlebar's `WindowControlArea`s.

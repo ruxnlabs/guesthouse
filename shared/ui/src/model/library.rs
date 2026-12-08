@@ -103,6 +103,8 @@ pub struct MachineVm {
     pub stop_label: String,
     pub can_screen: bool,
     pub can_rdp: bool,
+    /// What the Remote Desktop row says. Empty with `can_rdp` false, the row is left out: a host
+    /// with no Remote Desktop to open (the Linux app, as GTK's had none) shows nothing of it.
     pub rdp_note: String,
     pub ssh_lines: Vec<(String, String)>,
     pub credentials: Option<CredentialsVm>,

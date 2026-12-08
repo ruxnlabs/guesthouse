@@ -60,7 +60,7 @@ pub fn render_overview(
         connect_card = connect_card.child(console_row(console, p, emit_clone));
     }
 
-    if m.is_windows {
+    if m.is_windows && (m.can_rdp || !m.rdp_note.is_empty()) {
         connect_card = connect_card.child(setting_row(
             "Remote Desktop",
             &m.rdp_note,
