@@ -64,16 +64,6 @@ pub fn dialog(app: &App) -> Option<DialogVm> {
         kind: DialogKind::ForceStop(String::new()),
     };
     Some(match question {
-        Question::NotHereYet(what) => DialogVm {
-            cancel_label: "Close".to_owned(),
-            ..ask(
-                format!("{what} isn't in this build yet"),
-                "The new app doesn't have it yet. guesthouse-gtk, the app as it was, still has it."
-                    .to_owned(),
-                "OK",
-                false,
-            )
-        },
         Question::Told { title, body } => {
             DialogVm { cancel_label: "Close".to_owned(), ..ask(title.clone(), body.clone(), "OK", false) }
         }

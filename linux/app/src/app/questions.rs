@@ -5,8 +5,6 @@ use super::App;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Question {
-    /// Something the GTK app has and this one doesn't yet, named. Only says so.
-    NotHereYet(&'static str),
     /// Only something to read.
     Told { title: String, body: String },
     /// The machine's card or driver is not the one it was made for (`machine_gpu_warning`).
@@ -30,7 +28,7 @@ impl App {
             return;
         }
         match question {
-            Question::NotHereYet(_) | Question::Told { .. } => {}
+            Question::Told { .. } => {}
             Question::StartAnyway { id, .. } => self.start_now(&id),
             Question::ForceOff(id) => self.launch_on(&id, "force"),
             Question::Update { version, .. } => self.run_update(version),

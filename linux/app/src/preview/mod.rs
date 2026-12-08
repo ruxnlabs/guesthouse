@@ -51,7 +51,6 @@ fn stages() -> Vec<Stage> {
         ("empty", |app| app.machines.clear()),
         ("settings", |app| app.settings_open = true),
         ("palette", |app| app.palette = Some(Default::default())),
-        ("not-here", |app| app.ask(crate::app::Question::NotHereYet("New Machine"))),
         ("newer", |app| app.news = Some("Guesthouse 9.9 is out. Settings, Updates installs it.".into())),
     ];
     all.extend_from_slice(display::STAGES);

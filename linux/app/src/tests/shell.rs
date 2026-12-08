@@ -1,7 +1,7 @@
 //! The shell: the window closed with and without the tray, a second start, buttons not ported yet.
 
 use super::{act, app_with, machines};
-use crate::app::{Message, Question};
+use crate::app::Message;
 use crate::instance::Asked;
 use guesthouse_app_core::screen::app_request::AppRequest;
 use guesthouse_app_core::testing::Scratch;
@@ -36,19 +36,6 @@ fn settings_for_a_machine_opens_its_display_tab() {
     let model = crate::view_model::build(&app);
     assert_eq!(model.selected_machine.as_deref(), Some("Ubuntu"));
     assert_eq!(model.shown_tab(), TabId::Display);
-}
-
-#[test]
-fn what_is_not_in_this_build_says_so_plainly() {
-    let scratch = Scratch::new();
-    let mut app = app_with(&scratch, machines(&scratch));
-    app.ask(Question::NotHereYet("Send Report"));
-    let model = crate::view_model::build(&app);
-    let dialog = model.dialog.expect("the dialog");
-    assert!(dialog.title.contains("isn't in this build yet"));
-    assert!(!model.new_machine.open);
-    let model = act(&mut app, UiAction::CancelDialog);
-    assert!(model.dialog.is_none());
 }
 
 #[test]
