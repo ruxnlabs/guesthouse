@@ -18,6 +18,14 @@ Files: usr/bin/guesthouse-kosm usr/lib/kosm-mesa/*
 Copyright: 2026 Guesthouse contributors
 License: GPL-2.0-or-later
 
+Files: usr/bin/guesthouse-kosm-panel usr/libexec/guesthouse/* usr/share/applications/* usr/share/polkit-1/actions/*
+Copyright: 2026 Guesthouse contributors
+License: GPL-2.0-or-later
+Comment: guesthouse-kosm-panel (guest/linux/kosm-panel of the repository) is
+ built with GPUI, under the Apache License 2.0, and the crates the
+ repository's Cargo.lock names, each under the licence its own package
+ gives; the repository's THIRD-PARTY.md lists them by licence.
+
 License: GPL-2.0-or-later
  This program is free software; you can redistribute it and/or modify it
  under the terms of the GNU General Public License as published by the Free

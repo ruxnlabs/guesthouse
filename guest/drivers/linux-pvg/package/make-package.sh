@@ -10,7 +10,8 @@
 #   pvg-dkms_V_all.deb                  the kernel driver's sources, built by DKMS
 #   pvg-mesa_V_arm64.deb                our Mesa in /opt/pvg-mesa
 #   kosm-mesa_V_arm64.deb               Kosmodrom's Vulkan driver in /opt/kosm-mesa, every
-#                                       program's (Fedora's: also for x86-64), and cma=
+#                                       program's (Fedora's: also for x86-64), cma=, and
+#                                       the Kosmodrom window
 #   guesthouse-desktop_V_all.deb        weston at boot on the pvg device
 #   guesthouse-gnome_V_all.deb          the system's GNOME in place of weston
 #   guesthouse-plasma_V_all.deb         KDE Plasma in place of weston
@@ -18,7 +19,9 @@
 # from the commits it names: the driver (guest/drivers/linux-pvg of this repo) and
 # our Mesa (ruxnlabs/mesa at the commit lib.sh pins), and Kosmodrom's (at the
 # commit mac/build-kosm-host.sh pins). Each Mesa is built in
-# the build VM when its stage is not given (build-mesa.sh); the .deb
+# the build VM when its stage is not given (build-mesa.sh); Kosmodrom's
+# window (guest/linux/kosm-panel) is built there from the driver's commit
+# (vm-panel.sh); the .deb
 # files are made there too, and the DKMS package is built and installed there
 # once as a check (dkms-check.sh). build-here.sh does the same on Ubuntu itself, with no VM.
 #
@@ -36,6 +39,8 @@
 #                    the build has the driver for x86-64 in it (vm-mesa.sh)
 #   PVG_KOSM_X86     that driver built elsewhere, a libvulkan_kosmickrisp.so of the
 #                    same commit: it goes into kosm-mesa and none is cross-built
+#   PVG_KOSM_PANEL   Kosmodrom's window, guesthouse-kosm-panel, built elsewhere for
+#                    the VM's system: it goes into kosm-mesa and the VM builds none
 #   PVG_VM_UP        yes: the build VM runs already
 set -eu
 root=$(cd "$1" && pwd)
@@ -118,9 +123,19 @@ pvg_stage_inputs "$in" "$here" "$src/guest/drivers/linux-pvg" "$stage" "$mesa_tr
 pvg_stage_kosm "$in" "$here" "$kosm_stage" "$kosm_tree" "$kosm" \
 	"$(pvg_mesa_source "$kosm_tree" "$kosm" "${PVG_KOSM_TREE:-}")"
 rm -rf "$src"
+[ -f "${PVG_KOSM_PANEL:-}" ] && pvg_stage_panel "$in" "$PVG_KOSM_PANEL"
 $vm ssh 'rm -rf ~/pkg-in && mkdir ~/pkg-in'
 COPYFILE_DISABLE=1 tar -C "$in" -cf - . | $vm ssh 'tar -C ~/pkg-in -xf - 2>/dev/null'
 rm -rf "$in"
+# Kosmodrom's window, when none was handed in: cargo builds it in the VM from
+# the repo at the driver's commit, the whole of it, as cargo reads every
+# member of the workspace.
+if [ ! -f "${PVG_KOSM_PANEL:-}" ]; then
+	$vm ssh 'rm -rf ~/panel-src && mkdir ~/panel-src'
+	git -C "$root" archive "$driver" | $vm ssh 'tar -C ~/panel-src -xf -'
+	$vm ssh sh -s < "$here/vm-panel.sh"
+	$vm ssh 'mkdir -p ~/pkg-in/panel && cp ~/panel-out/guesthouse-kosm-panel ~/pkg-in/panel/'
+fi
 if [ -n "$pvg_rpm_release" ]; then
 	$vm ssh sh -s < "$here/vm-rpms.sh"
 	check="rpm $version pkg-out/pvg-dkms-$version-$pvg_rpm_release.noarch.rpm"

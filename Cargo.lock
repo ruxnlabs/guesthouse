@@ -3227,6 +3227,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-kosm-panel"
+version = "0.17.0"
+dependencies = [
+ "gpui",
+ "guesthouse-ui",
+ "serde_json",
+]
+
+[[package]]
 name = "guesthouse-mcp-core"
 version = "0.17.0"
 dependencies = [

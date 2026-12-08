@@ -20,8 +20,10 @@ mod fields;
 mod file_chooser;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod install_view;
+/// One line of text being edited, for a window of its own that draws its fields itself, as the Linux
+/// guests' Kosmodrom window does (`guest/linux/kosm-panel`).
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-mod line_edit;
+pub mod line_edit;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod modals;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

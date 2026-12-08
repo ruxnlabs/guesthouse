@@ -1,0 +1,21 @@
+[package]
+name = "guesthouse-kosm-panel"
+description = "Kosmodrom's settings in a Linux guest, in a small window drawn with the shared GPUI pieces (guesthouse-ui)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+# FEX's Config.json and a program's AppConfig are JSON, compared as values.
+serde_json = "1"
+
+# The window is a Linux guest's. Elsewhere only what reads and writes the settings builds, with its tests.
+[target.'cfg(target_os = "linux")'.dependencies]
+guesthouse-ui.workspace = true
+# The window is a view of its own, built from guesthouse-ui's pieces, with the same GPUI and features.
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
+
+[lints]
+workspace = true

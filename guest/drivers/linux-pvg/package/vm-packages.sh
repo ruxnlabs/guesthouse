@@ -20,6 +20,12 @@
 # the SPIR-V translator of that version; no libclc, which mesa_clc for
 # KosmicKrisp does not use (and LLVM 23's has no pkg-config file). rpm-build
 # for the .rpm files.
+#
+# And for Kosmodrom's window (vm-panel.sh, a GPUI program): cargo, and the
+# development files of what GPUI links beside Wayland and xcb: xkbcommon,
+# fontconfig and freetype. Fedora's own Rust is new enough for the workspace;
+# Debian 13's is not, so Debian and Ubuntu get rustup, which fetches the
+# stable toolchain when vm-panel.sh first runs.
 set -eu
 export DEBIAN_FRONTEND=noninteractive
 . /etc/os-release
@@ -35,7 +41,8 @@ if [ "${ID:-}" = fedora ]; then
 		wayland-devel wayland-protocols-devel libglvnd-devel vulkan-loader-devel \
 		libX11-devel libxcb-devel libXext-devel libXfixes-devel libxshmfence-devel \
 		libXxf86vm-devel libXrandr-devel \
-		lld qemu-user-static-x86
+		lld qemu-user-static-x86 \
+		rust cargo libxkbcommon-devel libxkbcommon-x11-devel fontconfig-devel freetype-devel
 	# Kosmodrom's driver for x86-64 (vm-mesa.sh) is built against Fedora's
 	# x86-64 packages in a sysroot of their own: their files only, no
 	# scriptlet of theirs runs (nothing x86-64 runs here but meson's checks,
@@ -73,5 +80,6 @@ apt-get -q -y install --no-install-recommends \
 	libwayland-dev wayland-protocols libwayland-egl-backend-dev libglvnd-dev libvulkan-dev \
 	libx11-dev libx11-xcb-dev libxext-dev libxfixes-dev libxcb1-dev libxcb-dri3-dev \
 	libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev \
-	libxcb-glx0-dev libxshmfence-dev libxxf86vm-dev libxrandr-dev
+	libxcb-glx0-dev libxshmfence-dev libxxf86vm-dev libxrandr-dev \
+	rustup libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev
 echo "vm-packages: done, $(dpkg -l | grep -c '^ii') packages"

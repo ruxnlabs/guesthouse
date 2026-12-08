@@ -115,9 +115,11 @@ For an older graphics process, Kosmodrom's regions come from CMA, so `kosm-mesa`
 
 ### The Kosmodrom window
 
-`guesthouse-kosm-panel`, in the app menu as Kosmodrom (and from a shell by that name), is a small GTK window in `guesthouse-desktop`. It shows whether Kosmodrom is up, gone or off (the function's sysfs file `kosm`), the graphics device, the driver package's version (`/var/lib/guesthouse/driver-version`), whether the x86-64 driver is there, whether FEX is, and what FEX's rule says. It changes the lines of `/etc/guesthouse/graphics.conf`, `default` among them; FEX's rule, as `/usr/lib/kosm-mesa/fex on|off` does; and, for one program, FEX's Vulkan thunk: the program's `~/.fex-emu/AppConfig/NAME.json` gets a `ThunkConfig` that names `~/.fex-emu/guesthouse-vulkan-thunk.json` and a `HostEnv` with `VK_DRIVER_FILES` naming the aarch64 driver file. A file of that name it did not write is left alone. Under Plasma it also switches `guesthouse-steam-quiet`.
+`guesthouse-kosm-panel`, in the app menu as Kosmodrom (and from a shell by that name), is a small window in `kosm-mesa`, drawn with GPUI in the look of the Guesthouse app: `guest/linux/kosm-panel`, built from `shared/ui`'s pieces, with the desktop's light or dark and its titlebar buttons where the desktop has them. It shows whether Kosmodrom is up, gone or off (the function's sysfs file `kosm`), the graphics device, the driver package's version (`/var/lib/guesthouse/driver-version`), whether the x86-64 driver is there, whether FEX is, and what FEX's rule says. It changes the lines of `/etc/guesthouse/graphics.conf`, `default` among them; FEX's rule, as `/usr/lib/kosm-mesa/fex on|off` does; and, for one program, FEX's Vulkan thunk: the program's `~/.fex-emu/AppConfig/NAME.json` gets a `ThunkConfig` that names `~/.fex-emu/guesthouse-vulkan-thunk.json` and a `HostEnv` with `VK_DRIVER_FILES` naming the aarch64 driver file. A file of that name it did not write is left alone. Under Plasma it also switches `guesthouse-steam-quiet`.
 
 The window never runs as root. What needs root goes through `/usr/libexec/guesthouse/kosm-panel-helper graphics|fex on|off` under `pkexec`, with the polkit action `com.ruxn.guesthouse.kosm-panel` (administrator's password, kept for a few minutes). The helper checks every line it is given and refuses the whole file, saying which line and why, when one is not a comment or `NAME = kosm|software`.
+
+The window draws with Vulkan, as every GPUI window does: on Kosmodrom while it is up, and on the system's software driver otherwise, which is why `kosm-mesa` depends on `mesa-vulkan-drivers`. That driver changes no program's route: the loader lists the Mac's GPU before a software one, and a program sent to `software`, or started while Kosmodrom is not up, finds the software driver alone, as it did on a system that had it already. Where no window can open (no display, or no Vulkan device at all) the program prints the status page as text, says why on stderr and exits with 1. Its text fields take what the keys say; no input method composes in them.
 
 ## Kosmodrom only
 
@@ -151,8 +153,8 @@ The app fetches the package by its manifest from `files.ruxn.com/p/guesthouse-li
 | `install.sh` | Installs the packages below with what they need from Ubuntu's archive, after checking each file against the manifest |
 | `pvg-dkms_V_all.deb` | The module's sources for DKMS, loaded at every start |
 | `pvg-mesa_V_arm64.deb` | Our Mesa in `/opt/pvg-mesa` (GL over Zink, EGL, GLX, GBM; no Vulkan driver of its own), used on the pvg device only. Ubuntu's Mesa stays and serves everything else. Also `/etc/guesthouse/graphics.conf` and the library that gives each program's Vulkan Kosmodrom's driver by it |
-| `kosm-mesa_V_arm64.deb` | Kosmodrom's Vulkan driver in `/opt/kosm-mesa`, every program's, with FEX's rule for the programs FEX runs (and Fedora's with the driver's x86-64 build for them), and `cma=` on the kernel's command line (below) |
-| `guesthouse-desktop_V_all.deb` | weston on the pvg device at boot, at the scale and with the keyboard layout the app gives, and the Kosmodrom window |
+| `kosm-mesa_V_arm64.deb` | Kosmodrom's Vulkan driver in `/opt/kosm-mesa`, every program's, with FEX's rule for the programs FEX runs (and Fedora's with the driver's x86-64 build for them), `cma=` on the kernel's command line (below), and the Kosmodrom window |
+| `guesthouse-desktop_V_all.deb` | weston on the pvg device at boot, at the scale and with the keyboard layout the app gives |
 | `guesthouse-gnome_V_all.deb`, `guesthouse-plasma_V_all.deb` | Ubuntu's GNOME or KDE Plasma in weston's place, when the install asked for one |
 | `guesthouse-linux-driver-latest.json` | `{"version": V, "files": [{"name": "guesthouse-linux-driver-V-FILE", "as": FILE, "sha256": HEX}], "signature": HEX}` |
 
@@ -174,6 +176,8 @@ sh guest/drivers/linux-pvg/package/build-here.sh $PWD target/linux-pvg/package
 ```
 
 That's what `.github/workflows/linux-package.yml` runs, and on a push to main it publishes the result. In a container the headers are `linux-headers-generic`, since the container runs another kernel; on a real Ubuntu leave `PVG_HEADERS` out.
+
+The Kosmodrom window is a Rust program, so the package is built where cargo is: `package/vm-panel.sh` builds `guesthouse-kosm-panel` from this repo with the versions `Cargo.lock` names (cargo fetches the crates), for the libraries of the system it runs on, and strips it; `kosm-mesa` carries it. `build-here.sh` runs it on the tree it is given, and `make-package.sh` in the build VM, on the repo at the driver's commit. The workspace takes Rust 1.88 or newer. Fedora's own is new enough; Debian 13's is 1.85, so on Debian and Ubuntu `vm-packages.sh` installs `rustup`, and `vm-panel.sh` takes its stable toolchain into the builder's home the first time. `PVG_KOSM_PANEL=FILE` hands `make-package.sh` or `build-here.sh` a program built elsewhere for the same system instead; then cargo builds none. A package is not made without the window.
 
 `package/make-package.sh` makes the same folder on a Mac, in an Ubuntu 26.04 arm64 VM started by the QEMU that `qemu/mac/build.sh` builds:
 

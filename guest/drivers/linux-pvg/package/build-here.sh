@@ -6,7 +6,8 @@
 # machine, a CI runner or a container, with no build VM: what make-package.sh
 # makes, from the same scripts. vm-mesa.sh builds our Mesa, vm-debs.sh makes
 # the .deb files (Fedora: vm-rpms.sh the .rpm files), and DKMS builds the
-# module once as a check. Run as root, or as a user who may use sudo, after
+# module once as a check, and vm-panel.sh builds Kosmodrom's window with cargo.
+# Run as root, or as a user who may use sudo, after
 # vm-packages.sh (in a container with PVG_HEADERS=linux-headers-generic;
 # Fedora: kernel-devel).
 #
@@ -21,6 +22,9 @@
 #                    made its sysroot)
 #   PVG_KOSM_X86     that x86-64 driver built elsewhere, of the same commit: it
 #                    goes into kosm-mesa and none is cross-built
+#   PVG_KOSM_PANEL   Kosmodrom's window, guesthouse-kosm-panel, built elsewhere
+#                    for this system: it goes into kosm-mesa and cargo builds
+#                    none (vm-panel.sh does otherwise, from this tree)
 #   PVG_WORK         where the build happens (target/linux-pvg/here); Mesa's
 #                    build folders stay there, so a second run is quicker
 #   PVG_KERNEL       the kernel whose headers the DKMS check builds against
@@ -97,12 +101,20 @@ echo "$kosm_commit" > "$HOME/kosm-mesa-commit"
 # shellcheck disable=SC2086
 PVG_MESA_KIND=kosm PVG_KOSM_X86_BUILD=$(pvg_kosm_x86_build) sh "$here/vm-mesa.sh" $mesa_options
 echo "build-here: Kosmodrom's Mesa after $(($(date +%s) - start)) s"
+# Kosmodrom's window, from this tree as it is, unless one is handed in.
+panel=${PVG_KOSM_PANEL:-}
+if [ ! -f "$panel" ]; then
+	sh "$here/vm-panel.sh" "$root"
+	panel=$HOME/panel-out/guesthouse-kosm-panel
+fi
+echo "build-here: Kosmodrom's window after $(($(date +%s) - start)) s"
 
 rm -rf "$HOME/pkg-in"
 pvg_stage_inputs "$HOME/pkg-in" "$here" "$root/guest/drivers/linux-pvg" "$HOME/mesa-stage" "$mesa_tree" "$mesa_commit" \
 	"$version" "guest/drivers/linux-pvg at $driver_commit" "$(pvg_mesa_source "$mesa_tree" "$mesa_commit")"
 pvg_stage_kosm "$HOME/pkg-in" "$here" "$HOME/kosm-stage" "$kosm_tree" "$kosm_commit" \
 	"$(pvg_mesa_source "$kosm_tree" "$kosm_commit" "${PVG_KOSM_TREE:-}")"
+pvg_stage_panel "$HOME/pkg-in" "$panel"
 if [ -n "$pvg_rpm_release" ]; then
 	sh "$here/vm-rpms.sh"
 else

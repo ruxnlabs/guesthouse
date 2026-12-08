@@ -2,7 +2,7 @@ Package: kosm-mesa
 Version: @VERSION@
 Architecture: arm64
 Maintainer: Guesthouse contributors <144541403+s3k000@users.noreply.github.com>
-Depends: @DEPENDS@, pvg-dkms (= @VERSION@), libvulkan1
+Depends: @DEPENDS@, pvg-dkms (= @VERSION@), libvulkan1, mesa-vulkan-drivers, libwayland-client0, fontconfig-config, python3, pkexec
 Section: libs
 Priority: optional
 Description: Guesthouse: Kosmodrom, Vulkan straight to the Mac's GPU, for programs that ask
@@ -17,5 +17,9 @@ Description: Guesthouse: Kosmodrom, Vulkan straight to the Mac's GPU, for progra
  more, a quarter of the memory with less),
  from the next boot on. Chromium on Kosmodrom gets --use-angle=vulkan,
  so that it draws on the GPU (GL over Zink is only GL 2.1 there).
+ Kosmodrom, a small window in the app menu (guesthouse-kosm-panel), shows
+ and changes Kosmodrom's settings: graphics.conf, FEX's rule and FEX's
+ Vulkan thunk for one program. It draws with Vulkan itself, so the system's
+ software Vulkan driver comes with it, for when Kosmodrom is not up.
  .
  Built from @SOURCE@.

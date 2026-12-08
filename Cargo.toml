@@ -13,6 +13,7 @@ members = [
     "mac/host",
     "mac/pvg-host",
     "mac/pvg-sys",
+    "guest/linux/kosm-panel",
     "guest/linux/presenter",
     "guest/nvapi-shim",
     "guest/p9",
@@ -25,7 +26,8 @@ members = [
 # A copy of a crate with a fix of ours, used in place of the published one (see [patch.crates-io]).
 exclude = ["vendor/xattr"]
 # The app needs GPUI's development files and the screen GTK's, which nothing else here does. Build them
-# with `-p guesthouse-app -p guesthouse-screen`.
+# with `-p guesthouse-app -p guesthouse-screen`. The Linux guests' Kosmodrom window needs GPUI's too:
+# `-p guesthouse-kosm-panel`.
 default-members = [
     "shared/account",
     "shared/answers",

@@ -2,7 +2,8 @@
 # on an arm64 runner, one in an Ubuntu 26.04 container, one in a Debian 13 container and one in a
 # Fedora 45 container (the matrix below), with guest/drivers/linux-pvg/package/build-here.sh: the module's DKMS package (built once
 # by DKMS as a check), our Mesa in /opt/pvg-mesa, Kosmodrom's Vulkan driver in /opt/kosm-mesa (from the Mesa commit
-# mac/build-kosm-host.sh pins, hence that file among the paths), the desktop packages, install.sh and the manifest.
+# mac/build-kosm-host.sh pins, hence that file among the paths), Kosmodrom's window in it (guest/linux/kosm-panel, built by
+# cargo from this repo: vm-panel.sh), the desktop packages, install.sh and the manifest.
 # Fedora's packages are .rpm files, made by vm-rpms.sh in place of vm-debs.sh.
 # A pull request only builds them. Debian's differs only in its kernel headers, which are
 # trixie-backports' (Debian 13's own 6.12 kernel is too old for the module), so the container is
@@ -26,12 +27,14 @@ on:
   pull_request:
     paths:
       - guest/drivers/linux-pvg/**
+      - guest/linux/kosm-panel/**
       - mac/build-kosm-host.sh
       - .github/workflows/linux-package.yml
   push:
     branches: [main]
     paths:
       - guest/drivers/linux-pvg/**
+      - guest/linux/kosm-panel/**
       - mac/build-kosm-host.sh
       - .github/workflows/linux-package.yml
   workflow_dispatch:

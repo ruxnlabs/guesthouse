@@ -104,8 +104,11 @@ ours=$(own_libraries "$m/opt/pvg-mesa/lib")
 [ -n "$ours" ] || { echo "vm-rpms: no libraries in /opt/pvg-mesa/lib"; exit 1; }
 
 # kosm-mesa: Kosmodrom's Vulkan driver in /opt/kosm-mesa, its driver file
-# there alone (in none of the loader's folders), guesthouse-kosm, cma, and
-# Chromium's flag for Kosmodrom (chromium, chromium-flags).
+# there alone (in none of the loader's folders), guesthouse-kosm, cma,
+# Chromium's flag for Kosmodrom (chromium, chromium-flags), and Kosmodrom's
+# window, whose libraries rpmbuild finds as it does the driver's (those it
+# links; the ones it opens itself, Wayland's and the Vulkan loader, and
+# fontconfig's files are in control.fedora).
 q=$work/kosm
 mkdir -p "$q/usr/bin" "$q/usr/lib/kosm-mesa"
 cp -a "$in/kosm-stage/opt" "$q/"
@@ -125,6 +128,19 @@ sed 's|"library_path" *: *"[^"]*"|"library_path": "/opt/kosm-mesa/x86_64/lib64/l
 	"$q/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json" \
 	> "$q/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json"
 chmod 644 "$q/usr/lib/kosm-mesa/chromium-flags"
+# Kosmodrom's window in the app menu, guesthouse-kosm-panel, which vm-panel.sh
+# built for this system (or PVG_KOSM_PANEL handed in), with its root half
+# and the polkit action that runs under (pkexec).
+[ -f "$in/panel/guesthouse-kosm-panel" ] ||
+	{ echo "vm-rpms: kosm-mesa has no Kosmodrom window ($in/panel/guesthouse-kosm-panel): vm-panel.sh builds it, or PVG_KOSM_PANEL"; exit 1; }
+mkdir -p "$q/usr/libexec/guesthouse" "$q/usr/share/applications" "$q/usr/share/polkit-1/actions"
+cp "$in/panel/guesthouse-kosm-panel" "$q/usr/bin/"
+cp "$t/kosm-pkg/kosm-panel-helper" "$q/usr/libexec/guesthouse/"
+chmod 755 "$q/usr/bin/guesthouse-kosm-panel" "$q/usr/libexec/guesthouse/kosm-panel-helper"
+cp "$t/kosm-pkg/com.ruxn.guesthouse.KosmPanel.desktop" "$q/usr/share/applications/"
+cp "$t/kosm-pkg/com.ruxn.guesthouse.kosm-panel.policy" "$q/usr/share/polkit-1/actions/"
+chmod 644 "$q/usr/share/applications/com.ruxn.guesthouse.KosmPanel.desktop" \
+	"$q/usr/share/polkit-1/actions/com.ruxn.guesthouse.kosm-panel.policy"
 mesa_copyright "$q" kosm-mesa "$in/sources-kosm" "$in/kosm-licences"
 kosm_ours=$(own_libraries "$q/opt/kosm-mesa/lib")
 [ -n "$kosm_ours" ] || { echo "vm-rpms: no libraries in /opt/kosm-mesa/lib"; exit 1; }
@@ -154,14 +170,6 @@ mkdir -p "$g/usr/share/kwin/scripts" "$g/usr/bin"
 cp -R "$t/desktop/steam-quiet" "$g/usr/share/kwin/scripts/guesthouse-steam-quiet"
 cp "$t/desktop/steam-quiet.sh" "$g/usr/bin/guesthouse-steam-quiet"
 chmod 755 "$g/usr/bin/guesthouse-steam-quiet"
-# Kosmodrom's window in the app menu, and the polkit action its root half runs under (pkexec).
-mkdir -p "$g/usr/share/applications" "$g/usr/share/polkit-1/actions"
-cp "$t/desktop/kosm-panel" "$g/usr/bin/guesthouse-kosm-panel"
-cp "$t/desktop/kosm-panel-helper" "$g/usr/libexec/guesthouse/"
-chmod 755 "$g/usr/bin/guesthouse-kosm-panel" "$g/usr/libexec/guesthouse/kosm-panel-helper"
-cp "$t/desktop/com.ruxn.guesthouse.KosmPanel.desktop" "$g/usr/share/applications/"
-cp "$t/desktop/com.ruxn.guesthouse.kosm-panel.policy" "$g/usr/share/polkit-1/actions/"
-chmod 644 "$g/usr/share/applications/com.ruxn.guesthouse.KosmPanel.desktop" "$g/usr/share/polkit-1/actions/com.ruxn.guesthouse.kosm-panel.policy"
 cp "$t/desktop/weston.ini" "$g/etc/guesthouse/weston.ini"
 cp "$(script "$t/desktop" pam)" "$g/etc/pam.d/guesthouse-desktop"
 copyright "$g" guesthouse-desktop

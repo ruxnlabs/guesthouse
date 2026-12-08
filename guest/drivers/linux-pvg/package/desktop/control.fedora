@@ -3,7 +3,7 @@ Version: @VERSION@
 Architecture: all
 Maintainer: Guesthouse contributors <144541403+s3k000@users.noreply.github.com>
 License: GPL-2.0-or-later
-Depends: pvg-mesa = @VERSION@, pvg-dkms = @VERSION@, weston, foot, dejavu-sans-fonts, dejavu-sans-mono-fonts, xkeyboard-config, kbd, wl-clipboard, python3, mesa-demos, vulkan-tools, glmark2, shadow-utils, procps-ng, gawk, python3-gobject, gtk3, gobject-introspection, polkit
+Depends: pvg-mesa = @VERSION@, pvg-dkms = @VERSION@, weston, foot, dejavu-sans-fonts, dejavu-sans-mono-fonts, xkeyboard-config, kbd, wl-clipboard, python3, mesa-demos, vulkan-tools, glmark2, shadow-utils, procps-ng, gawk
 Description: Guesthouse: a weston desktop on the Mac's graphics device
  weston with its GL renderer through our Mesa (Zink on KosmicKrisp), started
  at boot for the account the install made, on the pvg device, at the scale
@@ -16,5 +16,3 @@ Description: Guesthouse: a weston desktop on the Mac's graphics device
  Under Plasma a KWin script minimizes Steam's windows while a game runs (its
  web view keeps drawing behind the game) and brings them back after it;
  guesthouse-steam-quiet off keeps them as they are.
- Kosmodrom, a small window in the app menu, shows and changes Kosmodrom's
- settings: graphics.conf, FEX's rule and FEX's Vulkan thunk for one program.

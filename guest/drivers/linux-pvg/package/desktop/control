@@ -2,7 +2,7 @@ Package: guesthouse-desktop
 Version: @VERSION@
 Architecture: all
 Maintainer: Guesthouse contributors <144541403+s3k000@users.noreply.github.com>
-Depends: pvg-mesa (= @VERSION@), pvg-dkms (= @VERSION@), weston, foot, fonts-dejavu-core, xkb-data, kbd, wl-clipboard, python3, mesa-utils, vulkan-tools, glmark2-es2-wayland, python3-gi, gir1.2-gtk-3.0, pkexec
+Depends: pvg-mesa (= @VERSION@), pvg-dkms (= @VERSION@), weston, foot, fonts-dejavu-core, xkb-data, kbd, wl-clipboard, python3, mesa-utils, vulkan-tools, glmark2-es2-wayland
 Section: x11
 Priority: optional
 Description: Guesthouse: a weston desktop on the Mac's graphics device
@@ -17,5 +17,3 @@ Description: Guesthouse: a weston desktop on the Mac's graphics device
  Under Plasma a KWin script minimizes Steam's windows while a game runs (its
  web view keeps drawing behind the game) and brings them back after it;
  guesthouse-steam-quiet off keeps them as they are.
- Kosmodrom, a small window in the app menu, shows and changes Kosmodrom's
- settings: graphics.conf, FEX's rule and FEX's Vulkan thunk for one program.

@@ -147,6 +147,14 @@ pvg_stage_kosm() {
 	echo "$6" > "$1/sources-kosm"
 }
 
+# Usage: pvg_stage_panel IN FILE. Adds to IN Kosmodrom's window, the program
+# guesthouse-kosm-panel that vm-panel.sh built (or PVG_KOSM_PANEL handed in),
+# which kosm-mesa carries (panel/).
+pvg_stage_panel() {
+	mkdir -p "$1/panel"
+	cp "$2" "$1/panel/guesthouse-kosm-panel"
+}
+
 # What vm-mesa.sh is told about the x86-64 build (PVG_KOSM_X86_BUILD): no
 # when PVG_KOSM_X86 hands one in, else what the caller's environment says.
 pvg_kosm_x86_build() {

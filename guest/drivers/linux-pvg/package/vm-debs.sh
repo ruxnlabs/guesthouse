@@ -4,7 +4,8 @@
 # Makes the six .deb files in the build VM (Ubuntu 26.04 or Debian 13), or on
 # the Ubuntu build-here.sh runs on, from what lib.sh's pvg_stage_inputs put in ~/pkg-in: the driver's
 # sources (driver/, uapi/), the Mesa install (stage/opt/pvg-mesa), this
-# folder's files (tools/), Mesa's licences (mesa-licences/), and the version
+# folder's files (tools/), Mesa's licences (mesa-licences/), Kosmodrom's
+# window (panel/), and the version
 # and sources in version and sources-*. The packages land in ~/pkg-out.
 # Usage: vm-debs.sh (it uses sudo for dpkg-deb's root-owned files)
 set -eu
@@ -41,14 +42,16 @@ mesa_copyright() {
 		done
 	) >> "$1/usr/share/doc/$2/copyright"
 }
-# Usage: shlib_depends LIBDIR. The libraries of the system's that the libraries in LIBDIR
-# link, as dpkg-shlibdeps finds them.
+# Usage: shlib_depends LIBDIR [PROGRAM...]. The libraries of the system's that the libraries in
+# LIBDIR, and the programs named, link, as dpkg-shlibdeps finds them.
 shlib_depends() {
+	s_lib=$1
+	shift
 	mkdir -p "$work/shlib/debian"
 	printf 'Source: pvg-mesa\n\nPackage: pvg-mesa\nArchitecture: arm64\n' > "$work/shlib/debian/control"
 	# The libraries' names have no spaces.
 	# shellcheck disable=SC2046
-	(cd "$work/shlib" && dpkg-shlibdeps -O -l"$1" --ignore-missing-info $(find "$1" -type f -name "*.so*") 2>/dev/null |
+	(cd "$work/shlib" && dpkg-shlibdeps -O -l"$s_lib" --ignore-missing-info $(find "$s_lib" -type f -name "*.so*") "$@" 2>/dev/null |
 		sed -n 's/^shlibs:Depends=//p')
 }
 
@@ -120,8 +123,11 @@ printf '/etc/guesthouse/mesa.env\n/etc/guesthouse/graphics.conf\n' > "$m/DEBIAN/
 mesa_copyright "$m" pvg-mesa "$in/sources-mesa" "$in/mesa-licences"
 
 # kosm-mesa: Kosmodrom's Vulkan driver in /opt/kosm-mesa, its driver file
-# there alone (in none of the loader's folders), guesthouse-kosm, cma, and
-# Chromium's flag for Kosmodrom (chromium, chromium-flags).
+# there alone (in none of the loader's folders), guesthouse-kosm, cma,
+# Chromium's flag for Kosmodrom (chromium, chromium-flags), and Kosmodrom's
+# window, whose libraries dpkg-shlibdeps finds with the driver's (those it
+# links; the ones it opens itself, Wayland's and the Vulkan loader, and
+# fontconfig's files are in control).
 q=$work/kosm
 mkdir -p "$q/DEBIAN" "$q/usr/bin" "$q/usr/lib/kosm-mesa"
 cp -a "$in/kosm-stage/opt" "$q/"
@@ -141,8 +147,21 @@ if [ -f "$q/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so" ]; then
 		> "$q/opt/kosm-mesa/share/vulkan/icd.d/kosmickrisp_mesa_icd.x86_64.json"
 fi
 chmod 644 "$q/usr/lib/kosm-mesa/chromium-flags"
+# Kosmodrom's window in the app menu, guesthouse-kosm-panel, which vm-panel.sh
+# built for this system (or PVG_KOSM_PANEL handed in), with its root half
+# and the polkit action that runs under (pkexec).
+[ -f "$in/panel/guesthouse-kosm-panel" ] ||
+	{ echo "vm-debs: kosm-mesa has no Kosmodrom window ($in/panel/guesthouse-kosm-panel): vm-panel.sh builds it, or PVG_KOSM_PANEL"; exit 1; }
+mkdir -p "$q/usr/libexec/guesthouse" "$q/usr/share/applications" "$q/usr/share/polkit-1/actions"
+cp "$in/panel/guesthouse-kosm-panel" "$q/usr/bin/"
+cp "$t/kosm-pkg/kosm-panel-helper" "$q/usr/libexec/guesthouse/"
+chmod 755 "$q/usr/bin/guesthouse-kosm-panel" "$q/usr/libexec/guesthouse/kosm-panel-helper"
+cp "$t/kosm-pkg/com.ruxn.guesthouse.KosmPanel.desktop" "$q/usr/share/applications/"
+cp "$t/kosm-pkg/com.ruxn.guesthouse.kosm-panel.policy" "$q/usr/share/polkit-1/actions/"
+chmod 644 "$q/usr/share/applications/com.ruxn.guesthouse.KosmPanel.desktop" \
+	"$q/usr/share/polkit-1/actions/com.ruxn.guesthouse.kosm-panel.policy"
 for s in postinst prerm; do cp "$t/kosm-pkg/$s" "$q/DEBIAN/$s"; chmod 755 "$q/DEBIAN/$s"; done
-depends=$(shlib_depends "$q/opt/kosm-mesa/lib")
+depends=$(shlib_depends "$q/opt/kosm-mesa/lib" "$q/usr/bin/guesthouse-kosm-panel")
 [ -n "$depends" ] || { echo "vm-debs: dpkg-shlibdeps found nothing for kosm-mesa"; exit 1; }
 fill "$t/kosm-pkg/control" "$(cat "$in/sources-kosm")" "$depends" > "$q/DEBIAN/control"
 mesa_copyright "$q" kosm-mesa "$in/sources-kosm" "$in/kosm-licences"
@@ -172,14 +191,6 @@ mkdir -p "$g/usr/share/kwin/scripts" "$g/usr/bin"
 cp -R "$t/desktop/steam-quiet" "$g/usr/share/kwin/scripts/guesthouse-steam-quiet"
 cp "$t/desktop/steam-quiet.sh" "$g/usr/bin/guesthouse-steam-quiet"
 chmod 755 "$g/usr/bin/guesthouse-steam-quiet"
-# Kosmodrom's window in the app menu, and the polkit action its root half runs under (pkexec).
-mkdir -p "$g/usr/share/applications" "$g/usr/share/polkit-1/actions"
-cp "$t/desktop/kosm-panel" "$g/usr/bin/guesthouse-kosm-panel"
-cp "$t/desktop/kosm-panel-helper" "$g/usr/libexec/guesthouse/"
-chmod 755 "$g/usr/bin/guesthouse-kosm-panel" "$g/usr/libexec/guesthouse/kosm-panel-helper"
-cp "$t/desktop/com.ruxn.guesthouse.KosmPanel.desktop" "$g/usr/share/applications/"
-cp "$t/desktop/com.ruxn.guesthouse.kosm-panel.policy" "$g/usr/share/polkit-1/actions/"
-chmod 644 "$g/usr/share/applications/com.ruxn.guesthouse.KosmPanel.desktop" "$g/usr/share/polkit-1/actions/com.ruxn.guesthouse.kosm-panel.policy"
 cp "$t/desktop/weston.ini" "$g/etc/guesthouse/weston.ini"
 cp "$t/desktop/pam" "$g/etc/pam.d/guesthouse-desktop"
 fill "$t/desktop/control" "" > "$g/DEBIAN/control"
