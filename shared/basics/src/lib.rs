@@ -8,6 +8,7 @@ pub mod capped_line;
 pub mod clock;
 pub mod json_file;
 pub mod json_lines;
+pub mod json_text;
 pub mod random;
 pub mod text;
 pub mod window_state;

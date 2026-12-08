@@ -8,6 +8,8 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+# JSON written with its keys in order of name, whatever features serde_json was built with.
+guesthouse-basics.workspace = true
 # The lines between the host and the helper are JSON.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

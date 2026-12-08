@@ -36,14 +36,13 @@ fn sign(path: &str) -> Result<(), String> {
     let mut latest: Latest =
         serde_json::from_str(&text).map_err(|e| format!("{path} isn't a latest file: {e}"))?;
     latest.signature = latest.sign(&seed)?;
-    let signed = serde_json::to_string_pretty(&serde_json::json!({
+    let signed = guesthouse_basics::json_text::pretty(&serde_json::json!({
         "version": latest.version,
         "installer": latest.installer,
         "sha256": latest.sha256,
         "notes": latest.notes,
         "signature": latest.signature,
-    }))
-    .map_err(|e| e.to_string())?;
+    }));
     if updates::parse(&signed, RELEASE_KEYS).is_none() {
         return Err(format!(
             "The app wouldn't take {path} signed with this key: its public half, {}, isn't one of \

@@ -73,7 +73,7 @@ pub fn sign(text: &str, purpose: &str, seed: &str) -> Result<String, String> {
     let mut value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let object = value.as_object_mut().ok_or("The driver's manifest is not an object.")?;
     object.insert("signature".to_owned(), signature.into());
-    let signed = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())? + "\n";
+    let signed = guesthouse_basics::json_text::pretty(&value) + "\n";
     // What was signed is what the file now says.
     debug_assert!(verify(&signed, purpose, &[&signed::public_key(seed)?]));
     Ok(signed)
@@ -101,7 +101,7 @@ mod tests {
     fn changed(text: &str, change: impl FnOnce(&mut serde_json::Value)) -> String {
         let mut value: serde_json::Value = serde_json::from_str(text).unwrap();
         change(&mut value);
-        value.to_string()
+        guesthouse_basics::json_text::compact(&value)
     }
 
     #[test]

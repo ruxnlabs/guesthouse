@@ -31,7 +31,7 @@ impl Monitor {
 
 /// The probe's line.
 pub fn monitors_line(monitors: &[Monitor]) -> String {
-    serde_json::json!({ "monitors": monitors }).to_string()
+    guesthouse_basics::json_text::compact(&serde_json::json!({ "monitors": monitors }))
 }
 
 /// The monitors in a probe's line; none for a line that isn't one.

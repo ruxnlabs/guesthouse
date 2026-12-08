@@ -30,7 +30,7 @@ pub fn passes(text: &str) -> bool {
 
 /// The line that tells the other end `text` was copied.
 pub fn text_line(text: &str) -> String {
-    format!("{}\n", serde_json::json!({ "text": text }))
+    format!("{}\n", guesthouse_basics::json_text::compact(&serde_json::json!({ "text": text })))
 }
 
 /// Reads the next line the guest sent. `Ok(None)` is the end of the stream. A line longer than

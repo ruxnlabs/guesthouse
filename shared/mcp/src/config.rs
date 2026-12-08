@@ -32,7 +32,7 @@ pub fn mcp_config_json(exe_path: &Path) -> String {
             }
         }
     });
-    serde_json::to_string_pretty(&cfg).unwrap_or_default()
+    guesthouse_basics::json_text::pretty(&cfg)
 }
 
 /// Searches for the `ruxn-mcp` executable beside `beside`, in `PATH`, or in platform install dirs.

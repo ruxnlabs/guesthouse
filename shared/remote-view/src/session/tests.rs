@@ -39,7 +39,7 @@ impl Fake {
             ["allow", what, on] => fields.insert((*what).into(), (*on == "on").into()),
             _ => return,
         };
-        *status = serde_json::Value::Object(fields).to_string();
+        *status = guesthouse_basics::json_text::compact(&serde_json::Value::Object(fields));
     }
 
     fn asked(&self) -> Vec<String> {

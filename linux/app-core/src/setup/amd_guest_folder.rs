@@ -113,7 +113,9 @@ pub mod stand_in {
     /// A Vulkan manifest whose driver and layer are `library`, beside it, as AMD's are.
     pub fn manifest(library: &str) -> String {
         let path = format!("{SAME_FOLDER}{library}");
-        serde_json::json!({"ICD": {"library_path": path}, "layer": {"library_path": path}}).to_string()
+        guesthouse_basics::json_text::compact(
+            &serde_json::json!({"ICD": {"library_path": path}, "layer": {"library_path": path}}),
+        )
     }
 
     /// The files of each kind, laid out as AMD's packages for 26.10.2 have them: the Direct3D and

@@ -104,7 +104,7 @@ pub fn thumbnail_file(context: &Context, machine: &Machine) -> PathBuf {
 
 /// The probe's line for this answer.
 pub fn hdr_line(answer: ScreenHdr) -> String {
-    json!({ HDR_KEY: answer.word() }).to_string()
+    guesthouse_basics::json_text::compact(&json!({ HDR_KEY: answer.word() }))
 }
 
 /// The answer in a probe's line. `None` for a line that isn't one.

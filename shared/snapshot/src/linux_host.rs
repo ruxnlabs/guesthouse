@@ -43,7 +43,7 @@ pub fn name_taken<'a>(name: &str, names: impl IntoIterator<Item = &'a str>) -> b
 /// What is written in the file beside a snapshot: its name, whether Guesthouse took it by itself,
 /// and whether the machine's disk was on NVMe then.
 pub fn note_text(name: &str, automatic: bool, nvme: bool) -> String {
-    json!({"name": name, "auto": automatic, "nvme": nvme}).to_string()
+    guesthouse_basics::json_text::compact(&json!({"name": name, "auto": automatic, "nvme": nvme}))
 }
 
 /// What is read from the file beside a snapshot.

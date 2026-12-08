@@ -37,7 +37,7 @@ pub use guesthouse_basics::json_file::with_suffix;
 
 /// Replaces the file in one step, so a crash can't leave half of it. Every host shares how, in
 /// `guesthouse_basics::json_file`; an error's words are the same as they were here.
-pub fn write_json(path: &Path, fields: &impl Serialize) -> Result<()> {
+pub fn write_json<T: Serialize + std::any::Any>(path: &Path, fields: &T) -> Result<()> {
     Ok(guesthouse_basics::json_file::write_json(path, fields)?)
 }
 

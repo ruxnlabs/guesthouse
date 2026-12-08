@@ -119,7 +119,12 @@ fn read_line(reader: &mut impl BufRead) -> Option<String> {
 }
 
 fn request_line(command: &Command) -> String {
-    format!("{}\n", json!({"execute": command.name, "arguments": command.arguments}))
+    format!(
+        "{}\n",
+        guesthouse_basics::json_text::compact(
+            &json!({"execute": command.name, "arguments": command.arguments})
+        )
+    )
 }
 
 fn send(writer: &mut impl Write, command: &Command) -> Option<()> {
@@ -236,6 +241,27 @@ mod tests {
     use super::*;
     use crate::testing::Scratch;
     use std::os::unix::net::UnixListener;
+
+    /// GPUI turns on serde_json's `preserve_order` for every crate built with it, and then a `json!`
+    /// value keeps the order its keys were written in. What goes to QEMU is sorted all the same, so
+    /// the app and a helper built on its own send the same bytes. Under `cargo test --workspace`,
+    /// as CI runs it, this fails if a write stops going through `json_text`.
+    #[test]
+    fn a_command_goes_out_with_its_keys_in_order_of_name() {
+        let command = Command::new(
+            "blockdev-add",
+            json!({"node-name": "a", "driver": "qcow2", "file": {"z": 1, "b": 2}}),
+        );
+        assert_eq!(
+            request_line(&command),
+            "{\"arguments\":{\"driver\":\"qcow2\",\"file\":{\"b\":2,\"z\":1},\"node-name\":\"a\"},\"execute\":\"blockdev-add\"}\n"
+        );
+        let out_of_order = json!({"t": "scale", "n": 4, "percent": 125});
+        assert_eq!(
+            guesthouse_basics::json_text::compact(&out_of_order),
+            r#"{"n":4,"percent":125,"t":"scale"}"#
+        );
+    }
     use std::thread;
 
     #[test]

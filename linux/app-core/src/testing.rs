@@ -206,7 +206,7 @@ fn serve_monitor(stream: UnixStream, table: &str, agent_port: &AtomicBool) {
         } else {
             serde_json::json!({"return": {}})
         };
-        let _ = writeln!(writer, "{answer}");
+        let _ = writeln!(writer, "{}", guesthouse_basics::json_text::compact(&answer));
     }
 }
 

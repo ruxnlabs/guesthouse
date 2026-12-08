@@ -39,7 +39,12 @@ fn listen(socket: &Path, note: &Path) -> Option<()> {
     let mut reader = BufReader::new(writer.try_clone().ok()?);
     // Its hello, and then the one command it wants before it says anything else.
     read_capped_line(&mut reader, LONGEST_LINE).ok()??;
-    writer.write_all(format!("{}\n", json!({"execute": "qmp_capabilities"})).as_bytes()).ok()?;
+    writer
+        .write_all(
+            format!("{}\n", guesthouse_basics::json_text::compact(&json!({"execute": "qmp_capabilities"})))
+                .as_bytes(),
+        )
+        .ok()?;
     let _ = fs::remove_file(note);
     loop {
         let Some(line) = read_capped_line(&mut reader, LONGEST_LINE).ok()? else { return Some(()) };

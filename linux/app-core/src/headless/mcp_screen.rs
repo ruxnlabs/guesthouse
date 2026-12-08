@@ -223,7 +223,10 @@ impl<'a> LinuxScreenBackend<'a> {
             .ask_monitor(Some(self.slot), &command)
             .ok_or_else(|| RpcError::transport("QMP screendump did not answer"))?;
         if let Some(err) = answer.get("error") {
-            return Err(RpcError::transport(format!("QMP screendump failed: {err}")));
+            return Err(RpcError::transport(format!(
+                "QMP screendump failed: {}",
+                guesthouse_basics::json_text::compact(err)
+            )));
         }
         let raw =
             fs::read(&ppm_path).map_err(|e| RpcError::transport(format!("read QMP screendump: {e}")))?;
@@ -339,7 +342,10 @@ impl LocalScreenBackend for LinuxScreenBackend<'_> {
                         .ask_monitor(Some(self.slot), &cmd)
                         .ok_or_else(|| RpcError::transport("QMP input-send-event did not answer"))?;
                     if let Some(err) = ans.get("error") {
-                        return Err(RpcError::transport(format!("QMP input-send-event failed: {err}")));
+                        return Err(RpcError::transport(format!(
+                            "QMP input-send-event failed: {}",
+                            guesthouse_basics::json_text::compact(err)
+                        )));
                     }
                 }
                 QmpStep::Sleep(ms) => thread::sleep(Duration::from_millis(*ms)),

@@ -110,7 +110,7 @@ fn without_private_fields(text: &str) -> String {
             };
         }
     }
-    serde_json::to_string_pretty(&Value::Object(fields)).unwrap_or_default() + "\n"
+    guesthouse_basics::json_text::pretty(&Value::Object(fields)) + "\n"
 }
 
 #[cfg(test)]

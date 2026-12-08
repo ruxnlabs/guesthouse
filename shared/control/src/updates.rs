@@ -91,11 +91,10 @@ mod tests {
             signature: String::new(),
         };
         latest.signature = latest.sign(seed).unwrap();
-        serde_json::to_string_pretty(&serde_json::json!({
+        guesthouse_basics::json_text::pretty(&serde_json::json!({
             "version": latest.version, "installer": latest.installer, "sha256": latest.sha256,
             "notes": latest.notes, "signature": latest.signature,
         }))
-        .unwrap()
     }
 
     /// The same, signed with a key made for the test, and that key's public half.
@@ -126,7 +125,7 @@ mod tests {
 
         let mut fields: serde_json::Value = serde_json::from_str(&text).unwrap();
         fields.as_object_mut().unwrap().remove("signature");
-        assert_eq!(parse(&fields.to_string(), &[&key]), None, "no signature");
+        assert_eq!(parse(&guesthouse_basics::json_text::compact(&fields), &[&key]), None, "no signature");
 
         // A field changed after signing, each in turn.
         let other_sha = "00".repeat(32);
@@ -138,7 +137,11 @@ mod tests {
         ] {
             let mut changed: serde_json::Value = serde_json::from_str(&text).unwrap();
             changed[field] = value.into();
-            assert_eq!(parse(&changed.to_string(), &[&key]), None, "{field} changed");
+            assert_eq!(
+                parse(&guesthouse_basics::json_text::compact(&changed), &[&key]),
+                None,
+                "{field} changed"
+            );
         }
 
         // A signature of the same fields made for another file.
@@ -150,7 +153,11 @@ mod tests {
             "version": latest.version, "installer": latest.installer, "sha256": latest.sha256,
             "notes": latest.notes, "signature": latest.signature,
         });
-        assert_eq!(parse(&text.to_string(), &[&public]), None, "another file's signature");
+        assert_eq!(
+            parse(&guesthouse_basics::json_text::compact(&text), &[&public]),
+            None,
+            "another file's signature"
+        );
     }
 
     #[test]

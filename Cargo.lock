@@ -3079,6 +3079,7 @@ version = "0.16.2"
 name = "guesthouse-guest-names-core"
 version = "0.16.2"
 dependencies = [
+ "guesthouse-basics",
  "serde_json",
 ]
 
@@ -3280,6 +3281,7 @@ dependencies = [
 name = "guesthouse-remote-view-core"
 version = "0.16.2"
 dependencies = [
+ "guesthouse-basics",
  "rcgen",
  "serde",
  "serde_json",
@@ -3302,6 +3304,7 @@ dependencies = [
 name = "guesthouse-report-core"
 version = "0.16.2"
 dependencies = [
+ "guesthouse-basics",
  "serde",
  "serde_json",
 ]
@@ -3396,6 +3399,7 @@ dependencies = [
 name = "guesthouse-snapshot-core"
 version = "0.16.2"
 dependencies = [
+ "guesthouse-basics",
  "serde",
  "serde_json",
 ]
@@ -3438,6 +3442,7 @@ dependencies = [
 name = "guesthouse-update-check"
 version = "0.16.2"
 dependencies = [
+ "guesthouse-basics",
  "ring",
  "serde",
  "serde_json",
@@ -3447,6 +3452,7 @@ dependencies = [
 name = "guesthouse-window-cells-core"
 version = "0.16.2"
 dependencies = [
+ "guesthouse-basics",
  "serde",
  "serde_json",
 ]

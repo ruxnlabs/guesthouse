@@ -31,7 +31,7 @@ fn to_io(error: glib::Error) -> io::Error {
 }
 
 fn write_with_fd(stream: &UnixStream, command: &Value, fd: Option<&OwnedFd>) -> io::Result<()> {
-    let text = format!("{command}\n");
+    let text = format!("{}\n", guesthouse_basics::json_text::compact(command));
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = SendAncillaryBuffer::new(&mut space);
     let rights = fd.map(|fd| [fd.as_fd()]);

@@ -69,7 +69,7 @@ impl Summary {
     }
 
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(&self.object()).unwrap_or_default() + "\n"
+        guesthouse_basics::json_text::pretty(&self.object()) + "\n"
     }
 
     /// The header's value. Text in other scripts takes more bytes for each character, so a long
@@ -77,7 +77,7 @@ impl Summary {
     pub fn header(&self) -> String {
         let mut summary = self.clone();
         loop {
-            let compact = serde_json::to_string(&summary.object()).unwrap_or_default();
+            let compact = guesthouse_basics::json_text::compact(&summary.object());
             let encoded = base64url(compact.as_bytes());
             if encoded.len() <= MOST_HEADER_CHARS {
                 return encoded;

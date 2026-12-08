@@ -60,7 +60,7 @@ pub fn disk_node(name: &str, path: &str, chain: &[BackingFile], options: DiskOpt
     if let Some(cache) = options.cache {
         node["cache"] = json!({"direct": false, "no-flush": cache == Cache::Unsafe});
     }
-    node.to_string()
+    guesthouse_basics::json_text::compact(&node)
 }
 
 /// The words that open a running QEMU's disk by its path, in a `-blockdev` word, however the path

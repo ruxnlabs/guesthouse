@@ -74,7 +74,8 @@ fn start_script(task: &Task, chosen: &Chosen) -> crate::failure::Result<String> 
         .into_iter()
         .map(|(number, kind, value)| json!({ "number": number, "kind": kind, "value": value }))
         .collect();
-    let data = json!({ "winget_seconds": WINGET_SECONDS, "steps": steps }).to_string();
+    let data =
+        guesthouse_basics::json_text::compact(&json!({ "winget_seconds": WINGET_SECONDS, "steps": steps }));
     let runner = guest_script(task.context, RUN_SCRIPT)?;
     let start = guest_script(task.context, START_SCRIPT)?;
     Ok(format!("$data = '{}'\n$runner = '{}'\n{start}", encoded(&data), encoded(&runner)))

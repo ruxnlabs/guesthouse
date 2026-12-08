@@ -111,7 +111,7 @@ impl Guest {
     fn execute(&mut self, command: &str, arguments: Value) {
         if self.shared.answered.load(Ordering::Relaxed) && self.unsent.len() < MOST_UNSENT {
             let message = json!({"execute": command, "arguments": arguments});
-            self.unsent.extend(message.to_string().bytes());
+            self.unsent.extend(guesthouse_basics::json_text::compact(&message).bytes());
             self.unsent.push(b'\n');
         }
         self.flush();
@@ -226,7 +226,7 @@ mod tests {
                 } else {
                     json!({"return": {}})
                 };
-                writeln!(stream, "{reply}").unwrap();
+                writeln!(stream, "{}", guesthouse_basics::json_text::compact(&reply)).unwrap();
                 if sender.send(request).is_err() {
                     return;
                 }

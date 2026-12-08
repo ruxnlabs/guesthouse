@@ -272,7 +272,7 @@ fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
                 })
             })
             .collect();
-        writeln!(out, "{}", serde_json::to_string(&items).map_err(|err| Failure(err.to_string()))?)?;
+        writeln!(out, "{}", guesthouse_basics::json_text::compact(&serde_json::Value::Array(items)))?;
         return Ok(());
     }
     let rows: Vec<[String; 4]> = machines

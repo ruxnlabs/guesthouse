@@ -8,6 +8,8 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+# JSON written with its keys in order of name, whatever features serde_json was built with.
+guesthouse-basics.workspace = true
 # The Windows and Mac hosts' indexes and their entries are kept as JSON.
 serde = { version = "1", features = ["derive"] }
 # The file beside each of the Linux host's snapshots, and the Windows and Mac hosts' indexes, are JSON.

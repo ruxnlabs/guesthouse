@@ -167,5 +167,5 @@ pub fn guest_data() -> String {
         .iter()
         .map(|policy| json!({ "key": policy.key, "value": policy.value, "data": policy.data }))
         .collect();
-    json!({ "apps": apps, "policies": policies }).to_string()
+    guesthouse_basics::json_text::compact(&json!({ "apps": apps, "policies": policies }))
 }

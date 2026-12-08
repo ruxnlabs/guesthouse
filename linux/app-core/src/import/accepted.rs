@@ -185,7 +185,10 @@ fn keep_if(
 }
 
 /// A note the app keeps, read as its own type and written out again, or left out.
-fn remade<T: serde::de::DeserializeOwned + serde::Serialize>(folder: &Path, file: &str) -> Result<()> {
+fn remade<T: serde::de::DeserializeOwned + serde::Serialize + std::any::Any>(
+    folder: &Path,
+    file: &str,
+) -> Result<()> {
     let path = folder.join(file);
     let Ok(text) = fs::read_to_string(&path) else { return Ok(()) };
     match serde_json::from_str::<T>(&text) {
@@ -225,7 +228,7 @@ pub(super) fn finish(folder: &Path, notes: &mut Vec<String>) -> Result<()> {
                 Some(nvme) => json!({ "name": name, "nvme": nvme }),
                 None => json!({ "name": name }),
             };
-            fs::write(&path, kept.to_string())?;
+            fs::write(&path, guesthouse_basics::json_text::compact(&kept))?;
         }
     }
     Ok(())

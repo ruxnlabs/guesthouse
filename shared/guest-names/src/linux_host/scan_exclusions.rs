@@ -92,5 +92,5 @@ pub fn parse_found(said: &str) -> Option<Vec<String>> {
 
 /// The folders as the guest's script is given them, as data.
 pub fn guest_data(folders: &[String]) -> String {
-    json!({ "folders": folders }).to_string()
+    guesthouse_basics::json_text::compact(&json!({ "folders": folders }))
 }

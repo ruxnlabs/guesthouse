@@ -4,6 +4,7 @@
 //! would be acted on with a guess, and tolerant of fields it does not name, so a later helper can add
 //! some without this build refusing its lines.
 
+use guesthouse_basics::json_text::compact;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
@@ -396,7 +397,7 @@ impl Request {
             Self::Screen { floor, ceiling } => json!({"t": t, "n": n, "floor": floor, "ceiling": ceiling}),
             Self::Can { maximize } => json!({"t": t, "n": n, "maximize": maximize}),
         };
-        value.to_string()
+        compact(&value)
     }
 }
 
@@ -409,19 +410,20 @@ pub const SIDE_WORD: &str = "side";
 
 /// The lines a helper writes, for the fake one and for a test that wants a message as it is sent.
 pub fn hello_line(session: &str, screen: Size, scale: u32) -> String {
-    json!({"t": "hello", "v": PROTOCOL_VERSION, "session": session, "screen": screen, "scale": scale})
-        .to_string()
+    compact(
+        &json!({"t": "hello", "v": PROTOCOL_VERSION, "session": session, "screen": screen, "scale": scale}),
+    )
 }
 
 pub fn layout_line(layout: &Layout) -> String {
-    json!({"t": "layout", "seq": layout.seq, "screen": layout.screen, "cells": layout.cells}).to_string()
+    compact(&json!({"t": "layout", "seq": layout.seq, "screen": layout.screen, "cells": layout.cells}))
 }
 
 pub fn answer_line(re: u64, ok: bool, error: &str) -> String {
     if ok {
-        json!({"t": "answer", "re": re, "ok": true}).to_string()
+        compact(&json!({"t": "answer", "re": re, "ok": true}))
     } else {
-        json!({"t": "answer", "re": re, "ok": false, "error": error}).to_string()
+        compact(&json!({"t": "answer", "re": re, "ok": false, "error": error}))
     }
 }
 
@@ -430,9 +432,9 @@ pub fn display_line(display: &Display) -> String {
     if let Some(need) = display.need {
         value["need"] = json!(need);
     }
-    value.to_string()
+    compact(&value)
 }
 
 pub fn desktop_line(kind: &str) -> String {
-    json!({"t": "desktop", "kind": kind}).to_string()
+    compact(&json!({"t": "desktop", "kind": kind}))
 }

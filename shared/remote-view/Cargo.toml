@@ -18,3 +18,7 @@ serde_json = "1"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# A test writes its stand-in status with the keys in order of name, as the other end does.
+guesthouse-basics.workspace = true

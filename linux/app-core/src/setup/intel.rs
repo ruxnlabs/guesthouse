@@ -241,7 +241,9 @@ pub mod stand_in {
 
     /// A Vulkan manifest whose driver is `library`, beside it.
     pub fn manifest(library: &str) -> String {
-        serde_json::json!({"ICD": {"library_path": format!(".\\{library}")}}).to_string()
+        guesthouse_basics::json_text::compact(
+            &serde_json::json!({"ICD": {"library_path": format!(".\\{library}")}}),
+        )
     }
 
     /// Writes an unpacked driver folder `folder` in `scratch` with every file the daemon names, and

@@ -2,7 +2,9 @@
 //! limit and its own answer when a line isn't one it knows; the Windows host's app and service speak
 //! this way on their pipe, with `control`'s `REQUEST_LIMIT`.
 
+use crate::json_text;
 use serde::{Deserialize, Serialize};
+use std::any::Any;
 use std::io::{self, BufRead, Read, Write};
 
 /// Reads one line of JSON, at most `limit` bytes long, as a `T`. Nothing read is `None`. A longer
@@ -22,9 +24,13 @@ pub fn read_line_within<T: for<'de> Deserialize<'de>>(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-/// Writes `value` as one line of JSON, and flushes it so the other end has it at once.
-pub fn write_line<T: Serialize>(writer: &mut impl Write, value: &T) -> io::Result<()> {
-    let mut line = serde_json::to_string(value).map_err(io::Error::other)?;
+/// Writes `value` as one line of JSON, and flushes it so the other end has it at once. A `Value` or a
+/// `Map` has its keys in order of name (`json_text`), a struct in the order of its fields.
+pub fn write_line<T: Serialize + Any>(writer: &mut impl Write, value: &T) -> io::Result<()> {
+    let mut line = match json_text::loose(value) {
+        Some(value) => json_text::compact(&value),
+        None => serde_json::to_string(value).map_err(io::Error::other)?,
+    };
     line.push('\n');
     writer.write_all(line.as_bytes())?;
     writer.flush()

@@ -57,7 +57,7 @@ fn serve_monitor(mut stream: UnixStream) {
             }
             _ => json!({"return": {}}),
         };
-        let _ = writeln!(stream, "{answer}");
+        let _ = writeln!(stream, "{}", guesthouse_basics::json_text::compact(&answer));
     }
 }
 
