@@ -3440,8 +3440,11 @@ dependencies = [
  "gpui",
  "raw-window-handle",
  "serde",
+ "serde_json",
  "unicode-segmentation",
+ "wayland-backend",
  "wayland-client",
+ "wayland-protocols 0.32.13",
  "windows-sys 0.61.2",
 ]
 

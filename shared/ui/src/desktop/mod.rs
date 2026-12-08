@@ -4,7 +4,10 @@
 //! GPUI 0.2.2 reads neither for an app. It reads the colour scheme and the cursor from the Settings
 //! portal (`platform/linux/xdg_desktop_portal.rs`), with the same `ashpd` this uses; and it asks for
 //! blur on Wayland only through KDE's `org_kde_kwin_blur_manager`, and never on X11
-//! (`platform/linux/wayland/window.rs`), which is what `blur_offered` checks.
+//! (`platform/linux/wayland/window.rs`). The window asks through the standard
+//! `ext-background-effect-v1` itself (`blur.rs`), which GNOME's Mutter 51 offers.
+
+mod compositor;
 
 use futures::StreamExt;
 
@@ -27,13 +30,16 @@ pub async fn watch_button_layout(mut apply: impl FnMut(String)) {
     }
 }
 
-/// Whether the window's translucent surfaces get blurred: on Wayland, when the compositor offers
-/// KDE's blur protocol (KWin does, GNOME's Mutter doesn't); on X11, never.
+/// Whether the desktop says it blurs behind a see-through window: on Wayland, when the compositor
+/// offers KDE's blur protocol or the standard one (`blur.rs`), or when Hyprland or SwayFX are set
+/// to blur every window (`compositor.rs`). On X11 GPUI asks for no blur, so only those two count.
+/// A desktop can blur without saying so; the window is drawn as chosen either way.
 pub fn blur_offered() -> bool {
-    if gpui::guess_compositor() != "Wayland" {
-        return false;
-    }
-    wayland_globals().is_some_and(|names| names.iter().any(|name| name == "org_kde_kwin_blur_manager"))
+    let protocol = gpui::guess_compositor() == "Wayland"
+        && wayland_globals().is_some_and(|names| {
+            crate::blur::offered(&names) || names.iter().any(|n| n == crate::blur::KDE_BLUR)
+        });
+    protocol || compositor::compositor_blurs()
 }
 
 /// The interface names the Wayland compositor offers, or `None` when it can't be reached.

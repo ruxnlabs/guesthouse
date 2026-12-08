@@ -118,6 +118,10 @@ fn stage(model: &mut AppModel, state: &str) {
         }
         "news" => model.news = Some("Guesthouse 0.17.1 is out.".to_owned()),
         "linux-host" => linux_host(model),
+        "linux-settings" => {
+            linux_host(model);
+            model.settings.open = true;
+        }
         "choose-folder" => {
             model.path_request = Some(PathRequest {
                 id: 1,

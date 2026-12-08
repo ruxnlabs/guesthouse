@@ -373,6 +373,13 @@ pub fn render_settings_modal(
             backdrop_row.into_any_element(),
             p,
         ))
+        .children(
+            model
+                .host
+                .backdrop_note
+                .clone()
+                .map(|note| div().pb(px(8.0)).text_size(px(11.5)).text_color(p.muted).child(note)),
+        )
         .child(setting_row(
             &model.host.autostart_title,
             &model.host.autostart_note,

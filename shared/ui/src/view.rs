@@ -40,9 +40,13 @@ pub struct GuesthouseView {
     pub(crate) field_layout: Option<FieldLayout>,
     pub(crate) dragging: bool,
     last_backdrop: BackdropMode,
-    /// The compositor blurs what is behind the window. Without it, Frosted Glass and Subtle draw
-    /// as Solid: a see-through window with nothing blurred reads as a mistake.
+    /// The compositor says it blurs what is behind the window. Frosted Glass and Subtle are drawn as
+    /// chosen either way (a desktop can blur without saying so); without it the Settings sheet says
+    /// where blur comes from.
     pub(crate) blur: bool,
+    /// The window's ask for blur through the standard Wayland protocol (`blur.rs`).
+    #[cfg(target_os = "linux")]
+    pub(crate) blur_request: crate::blur::BlurRequest,
     /// The titlebar's buttons by the desktop's layout; `None` until it is known (Linux).
     pub(crate) buttons: Option<ButtonLayout>,
     /// The last `PathRequest` a chooser was opened for.
@@ -69,6 +73,8 @@ impl GuesthouseView {
             dragging: false,
             last_backdrop,
             blur: true,
+            #[cfg(target_os = "linux")]
+            blur_request: Default::default(),
             buttons: if cfg!(windows) { Some(ButtonLayout::default()) } else { None },
             path_asked: None,
         };
@@ -80,7 +86,8 @@ impl GuesthouseView {
     }
 
     /// Replaces the displayed snapshot while preserving in-progress text field buffers.
-    pub fn apply_model(&mut self, mut next: AppModel, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn apply_model(&mut self, next: AppModel, window: &mut Window, cx: &mut Context<Self>) {
+        let mut next = self.tidy_model(next);
         if next.should_close {
             window.remove_window();
             return;
@@ -168,9 +175,17 @@ impl GuesthouseView {
         }
     }
 
-    /// The backdrop as drawn: the chosen one where the compositor blurs, else Solid.
+    /// The backdrop as drawn: the chosen one, always.
     pub(crate) fn shown(&self, backdrop: BackdropMode) -> BackdropMode {
-        if self.blur { backdrop } else { BackdropMode::Solid }
+        backdrop
+    }
+
+    /// Takes the host's model, less the note about blur where the compositor says it blurs.
+    pub(crate) fn tidy_model(&self, mut next: AppModel) -> AppModel {
+        if self.blur {
+            next.host.backdrop_note = None;
+        }
+        next
     }
 
     /// Gives `field` the caret, at the end of its value in `model`. Nothing if it has it already.
@@ -618,6 +633,9 @@ impl Render for GuesthouseView {
         }
 
         let root = div().size_full().flex().flex_col().text_color(p.text).child(titlebar).child(workspace);
+        #[cfg(target_os = "linux")]
+        return framed(root, &p, window, &mut self.blur_request);
+        #[cfg(windows)]
         framed(root, &p, window)
     }
 }
