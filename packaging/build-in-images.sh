@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds a release the way it's published, each part in the image it has to be built in. QEMU and its
-# libraries, and the app and its helpers, take the glibc of their image, so they're built on the oldest
-# system a release runs on. The payload, the AppImage and the source are put together in another.
+# libraries take the glibc of their image, so they're built on the oldest system a release runs on, and
+# so is the app's window, as GPUI calls more of it. The screen and the helpers call little of glibc but
+# want a recent GTK to build with, so they're built on something newer.
 #
 # Usage: packaging/build-in-images.sh [--out FOLDER] [--display-driver FOLDER] [--mcp-dir FOLDER] [STAGE...]
 # The stages are build-release.sh's. It needs podman or docker and no root, and publishes nothing.
@@ -62,8 +63,10 @@ in_image() {
         mcp_mount="-v $MCP_DIR:$MCP_DIR:ro"
         mcp_env="-e GUESTHOUSE_MCP_DIR=$MCP_DIR"
     fi
+    jobs_env=
+    [ -z "${CARGO_BUILD_JOBS:-}" ] || jobs_env="-e CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"
     # shellcheck disable=SC2086 # empty, or a flag and its value, and no folder here has a space
-    "$ENGINE" run --rm --security-opt label=disable "$AS_USER" -e "HOME=$OUT/home" \
+    "$ENGINE" run --rm --security-opt label=disable "$AS_USER" -e "HOME=$OUT/home" $jobs_env \
         -e "CARGO_TARGET_DIR=$OUT/target" -v "$OUT:$OUT" -v "$TREE:$TREE" $driver_mount $mcp_mount $mcp_env -w "$TREE" "$1" \
         nice -n 19 sh packaging/build-release.sh --out "$OUT" $driver_flag "$2"
 }
@@ -71,12 +74,12 @@ in_image() {
 image_for() {
     case $1 in
         qemu | bundled | installer-libs) printf '%s' "$QEMU_IMAGE" ;;
-        app) printf '%s' "$APP_IMAGE" ;;
-        *) printf '%s' "$TOOLS_IMAGE" ;;
+        window) printf '%s' "$WINDOW_IMAGE" ;;
+        *) printf '%s' "$APP_IMAGE" ;;
     esac
 }
 
-# The QEMU and app images make this promise, so a change that breaks it stops here and not on someone's PC.
+# The QEMU and window images make this promise, and the app image keeps to it, so a change that breaks it stops here and not on someone's PC.
 check_glibc_ceiling() {
     [ -f "$OUT/stage/RELEASE" ] || return 0
     needed=$(sed -n 's/^glibc=//p' "$OUT/stage/RELEASE")
@@ -128,12 +131,12 @@ main() {
         [ -f "$MCP_DIR/ruxn-mcp" ] || die "$MCP_DIR has no ruxn-mcp binary."
     fi
     # The bundled source has the install window's libraries' too, so it comes after them.
-    [ $# -gt 0 ] || set -- qemu app installer-libs bundled payload appimage source
+    [ $# -gt 0 ] || set -- qemu app window installer-libs bundled payload appimage source
     refuse_a_release_with_no_driver "$@"
     find_engine
     QEMU_IMAGE=$(make_image qemu Containerfile.qemu)
-    APP_IMAGE=$(make_image app Containerfile.app)
-    TOOLS_IMAGE=$(make_image tools Containerfile)
+    APP_IMAGE=$(make_image app Containerfile)
+    WINDOW_IMAGE=$(make_image window Containerfile.window)
     mkdir -p "$OUT/home"
     find_tree
     for stage in "$@"; do

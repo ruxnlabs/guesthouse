@@ -79,7 +79,7 @@ jobs:
           persist-credentials: false
       # As payload.yml builds it. The source stage is a release's, and wants the Windows display driver.
       - name: Build QEMU, the bundled source, the app and the payload
-        run: sh packaging/build-in-images.sh --out "$RUNNER_TEMP/release" qemu bundled app payload
+        run: sh packaging/build-in-images.sh --out "$RUNNER_TEMP/release" qemu bundled app window payload
       # The package's own release is 0.PR, so a test build never sorts above the release it's built on.
       - name: Build the packages
         env:

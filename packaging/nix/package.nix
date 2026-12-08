@@ -18,6 +18,11 @@
   libgbm,
   libglvnd,
   libcap_ng,
+  libxkbcommon,
+  xorg,
+  wayland,
+  vulkan-loader,
+  fontconfig,
   stdenv,
   # What the app runs. It takes any of the disc makers, and isoinfo comes with cdrkit's.
   qemu-utils,
@@ -92,7 +97,8 @@ stdenvNoCC.mkDerivation {
     wrapGAppsHook4
   ];
 
-  # What the programs are linked against. The release bundles QEMU's other libraries.
+  # What the programs are linked against. The release bundles QEMU's other libraries. GTK and
+  # libadwaita are the screen's; the app's window (GPUI) links xkbcommon and XCB.
   buildInputs = [
     glib
     gtk4
@@ -103,11 +109,20 @@ stdenvNoCC.mkDerivation {
     libdrm
     libgbm
     libcap_ng
+    libxkbcommon
+    xorg.libxcb
     stdenv.cc.cc.lib
   ];
 
-  # QEMU loads EGL when a machine starts, rather than when it is linked.
-  runtimeDependencies = [ libglvnd ];
+  # QEMU loads EGL when a machine starts, rather than when it is linked. The app's window opens
+  # Wayland's client, Vulkan's loader (which finds the driver through addDriverRunpath's folder) and
+  # fontconfig itself.
+  runtimeDependencies = [
+    libglvnd
+    wayland
+    vulkan-loader
+    fontconfig.lib
+  ];
 
   # The macOS part's QEMU has SDL linked in, and SDL's notes name libraries it may load. autoPatchelf
   # looks for those too, but a Mac's screen goes through D-Bus and never loads them.
@@ -135,10 +150,12 @@ stdenvNoCC.mkDerivation {
     # The install script is how the app tells an install of its own from any other, and it updates the
     # first kind. This one is the package manager's to update.
     rm install.sh uninstall.sh
-    # These are for install.sh: the second app and screen are for a GTK older than 4.16, and the list
-    # is for checking the host's libraries. The app starts guesthouse-screen from its own folder, and
-    # the screen has the app's wrapped environment from it, so it needs no wrapper of its own.
-    rm guesthouse-no-hdr guesthouse-screen-no-hdr needs-symbols
+    # These are for install.sh: the second screen is for a GTK older than 4.16 (a release from before
+    # the app was GPUI's has a second app too), and the list is for checking the host's libraries. The
+    # app starts guesthouse-screen from its own folder, and the screen has the app's wrapped
+    # environment from it, so it needs no wrapper of its own.
+    rm -f guesthouse-no-hdr
+    rm guesthouse-screen-no-hdr needs-symbols
 
     mv share/io.github.xnixy.Guesthouse.desktop $out/share/applications/
     mv share/icons $out/share/icons

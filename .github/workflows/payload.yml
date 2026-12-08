@@ -25,4 +25,4 @@ jobs:
           persist-credentials: false
       # The source stage is a release, and wants the Windows display driver, so it's left out.
       - name: Build QEMU, the bundled source, the app and the payload
-        run: sh packaging/build-in-images.sh qemu bundled app payload
+        run: sh packaging/build-in-images.sh qemu bundled app window payload
