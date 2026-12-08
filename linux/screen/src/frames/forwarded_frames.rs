@@ -186,14 +186,7 @@ impl FrameSource for ForwardedFrames {
         if !file_size(&*buffer.file).is_some_and(|size| descriptor.fits(size)) {
             return None;
         }
-        Some(SlotFrame {
-            file: buffer.file,
-            descriptor,
-            generation: self.generation,
-            slot: slot as u32,
-            sync: None,
-            release: Box::new(|| {}),
-        })
+        Some(SlotFrame::new(buffer.file, descriptor, self.generation, slot as u32, None, Box::new(|| {})))
     }
 
     fn alive(&self) -> bool {

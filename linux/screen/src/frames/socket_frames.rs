@@ -194,7 +194,7 @@ impl SocketFrames {
             }
         });
         let (generation, slot) = (frame.generation, frame.slot);
-        Some((SlotFrame { file, descriptor: frame.descriptor, generation, slot, sync, release }, received_at))
+        Some((SlotFrame::new(file, frame.descriptor, generation, slot, sync, release), received_at))
     }
 }
 

@@ -116,6 +116,9 @@ pub struct AppWindowsHub {
 
 impl AppWindowsHub {
     pub fn run(context: Arc<Context>, machine: Machine) -> Result<(), String> {
+        // Mask termination signals before spawning any helper threads so signalfd catches them cleanly.
+        let sigs =
+            Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP]).map_err(|e| e.to_string())?;
         let slot = slot_of(&context, &machine);
         let Some(run_slot) = slot else {
             return Err(format!("{} is not running", machine.name));
@@ -207,8 +210,6 @@ impl AppWindowsHub {
         queue.roundtrip(&mut hub).map_err(|e| e.to_string())?;
         WaylandSource::new(conn, queue).insert(loop_handle.clone()).map_err(|e| e.to_string())?;
 
-        let sigs =
-            Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP]).map_err(|e| e.to_string())?;
         let _ = loop_handle.insert_source(sigs, |_, _, h: &mut Self| h.running = false);
         let _ = loop_handle.insert_source(release_src, |_, _, h: &mut Self| {
             if let Some(s) = h.gpu_socket.as_mut() {
@@ -603,11 +604,20 @@ impl AppWindowsHub {
     fn pump_frames(&mut self) {
         // Fallback tiled -> linear -> memory if any OwnSurface had dmabuf failure.
         if self.views.values().any(|v| v.own.dmabuf_failed) {
+            if let Some(tok) = self.socket_fd_token.take() {
+                self.loop_handle.remove(tok);
+            }
+            for v in self.views.values_mut() {
+                v.own.dmabuf_failed = false;
+                v.own.release_all();
+            }
             if self.wants_tiles {
+                self.log("frames: compositor refused tiled dmabuf; falling back to linear dmabuf");
                 self.wants_tiles = false;
                 self.gpu_socket = None;
                 self.ensure_connections();
             } else if !self.memory_frames {
+                self.log("frames: compositor refused linear dmabuf; falling back to memory frames");
                 self.memory_frames = true;
                 self.gpu_socket = None;
                 self.ensure_connections();

@@ -5,7 +5,7 @@ use super::view::{ViewRole, edge_cursor_shape};
 use crate::session::evdev_button_name;
 use crate::wayland::clipboard::{DataSourceKind, WaylandDataEvent};
 use crate::wayland::output_colours::{OutputDescTag, handle_cm_output_event, handle_desc_event};
-use crate::wayland::own_surface::{PictureTag, PresentTag};
+use crate::wayland::own_surface::{BufferParamTag, PictureTag, PresentTag};
 use crate::wayland::shm_pool::ShmBufferTag;
 use guesthouse_app_core::app_windows::Request;
 use std::sync::atomic::Ordering;
@@ -497,33 +497,38 @@ impl Dispatch<WlBuffer, ShmBufferTag> for AppWindowsHub {
 impl Dispatch<WlBuffer, PictureTag> for AppWindowsHub {
     fn event(
         s: &mut Self,
-        _: &WlBuffer,
+        buf: &WlBuffer,
         ev: wl_buffer::Event,
-        tag: &PictureTag,
+        _: &PictureTag,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_buffer::Event::Release = ev
-            && let Some(view) = s.views.get_mut(&tag.owner)
-        {
-            view.own.on_buffer_release(tag.buffer_id);
+        if let wl_buffer::Event::Release = ev {
+            let id = buf.id();
+            for view in s.views.values_mut() {
+                view.own.on_buffer_release(&id);
+            }
         }
     }
 }
 
-impl Dispatch<ZwpLinuxBufferParamsV1, u32> for AppWindowsHub {
+impl Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag> for AppWindowsHub {
     fn event(
         s: &mut Self,
-        _: &ZwpLinuxBufferParamsV1,
+        params: &ZwpLinuxBufferParamsV1,
         ev: zwp_linux_buffer_params_v1::Event,
-        &owner: &u32,
+        tag: &BufferParamTag,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let Some(view) = s.views.get_mut(&owner) {
-            view.own.on_dmabuf_params_event(ev);
+        if let Some(view) = s.views.get_mut(&tag.owner) {
+            view.own.on_dmabuf_params_event(params, *tag, ev);
         }
     }
+
+    wayland_client::event_created_child!(AppWindowsHub, ZwpLinuxBufferParamsV1, [
+        zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (WlBuffer, PictureTag),
+    ]);
 }
 
 impl Dispatch<ZwpLinuxDmabufFeedbackV1, u32> for AppWindowsHub {

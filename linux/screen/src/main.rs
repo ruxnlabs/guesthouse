@@ -5,6 +5,7 @@
 //! - `--app-windows NAME` -> pure Wayland app-windows hub
 //! - `<machine-id>` -> main screen viewer (Wayland `OwnSurface` direct scanout or X11 `ash` Vulkan)
 
+use calloop::signals::{Signal, Signals};
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::log::{log_panics, write_log};
 use guesthouse_app_core::machine::load as find_machine;
@@ -56,6 +57,9 @@ fn main() -> ExitCode {
 }
 
 fn run_main_screen(machine_id: &str) -> ExitCode {
+    // Mask termination signals BEFORE spawning any background worker threads (D-Bus, clipboard, files)
+    // so every thread inherits the mask and calloop's signalfd catches SIGTERM/SIGINT cleanly.
+    let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP]).ok();
     let context = match Context::from_process() {
         Ok(ctx) => Arc::new(ctx),
         Err(err) => {
@@ -111,12 +115,12 @@ fn run_main_screen(machine_id: &str) -> ExitCode {
         || env::var_os("WAYLAND_DISPLAY").is_none();
 
     let result = if !prefer_x11 {
-        match wayland::WaylandScreen::run(sess, activate_rx, clip_rx, files_rx) {
+        match wayland::WaylandScreen::run(sess, signals, activate_rx, clip_rx, files_rx) {
             Ok(()) => Ok(()),
             Err(err) => Err(err),
         }
     } else {
-        x11::X11Screen::run(sess, activate_rx, clip_rx, files_rx)
+        x11::X11Screen::run(sess, signals, activate_rx, clip_rx, files_rx)
     };
 
     if let Err(err) = result {

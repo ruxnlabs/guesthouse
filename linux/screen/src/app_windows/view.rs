@@ -5,7 +5,7 @@ use crate::frames::crop::Crop;
 use crate::frames::screen_frame::Placement;
 use crate::frames::slot_hold::HeldFrame;
 use crate::wayland::output_colours::ColourTracker;
-use crate::wayland::own_surface::{OwnSurface, OwnSurfaceGlobals, PictureTag, PresentTag};
+use crate::wayland::own_surface::{BufferParamTag, OwnSurface, OwnSurfaceGlobals, PictureTag, PresentTag};
 use crate::wayland::shm_pool::{ShmBufferTag, ShmPool};
 use guesthouse_app_core::app_windows::{
     Caption, Cell, Desktop, Point, Rect, Request, Size, State, Surface, crop as cell_crop, on_drag_strip,
@@ -443,7 +443,7 @@ impl AppView {
         qh: &QueueHandle<D>,
     ) where
         D: Dispatch<WlBuffer, PictureTag>
-            + Dispatch<ZwpLinuxBufferParamsV1, u32>
+            + Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag>
             + Dispatch<WlShmPool, ()>
             + Dispatch<WpPresentationFeedback, PresentTag>
             + Dispatch<WpImageDescriptionCreatorParamsV1, ()>

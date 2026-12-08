@@ -54,9 +54,16 @@ pub struct HeldFrame {
 }
 
 impl HeldFrame {
-    pub fn new(frame: SlotFrame) -> Self {
-        let SlotFrame { file, descriptor, generation, slot, sync, release } = frame;
-        Self { file, descriptor, generation, slot, sync, hold: SlotHold::new(release) }
+    pub fn new(mut frame: SlotFrame) -> Self {
+        let release = frame.take_release();
+        Self {
+            file: frame.file.clone(),
+            descriptor: frame.descriptor,
+            generation: frame.generation,
+            slot: frame.slot,
+            sync: frame.sync,
+            hold: SlotHold::new(release),
+        }
     }
 
     /// The picture's width and height in pixels.
@@ -79,14 +86,14 @@ impl HeldFrame {
     }
 
     pub fn for_reader(&self) -> SlotFrame {
-        SlotFrame {
-            file: self.file.clone(),
-            descriptor: self.descriptor,
-            generation: self.generation,
-            slot: self.slot,
-            sync: self.sync,
-            release: self.hold.for_reader(),
-        }
+        SlotFrame::new(
+            self.file.clone(),
+            self.descriptor,
+            self.generation,
+            self.slot,
+            self.sync,
+            self.hold.for_reader(),
+        )
     }
 }
 

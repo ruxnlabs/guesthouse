@@ -75,6 +75,7 @@ pub struct X11Screen {
 impl X11Screen {
     pub fn run(
         mut session: ScreenSession,
+        signals: Option<Signals>,
         activate_rx: calloop::channel::Channel<Option<String>>,
         clipboard_rx: calloop::channel::Channel<String>,
         files_rx: calloop::channel::Channel<FileEvent>,
@@ -188,8 +189,11 @@ impl X11Screen {
             },
         );
 
-        let signals =
-            Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP]).map_err(|e| e.to_string())?;
+        let signals = match signals {
+            Some(s) => s,
+            None => Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])
+                .map_err(|e| e.to_string())?,
+        };
         let _ = loop_handle.insert_source(signals, |_, _, s: &mut Self| {
             s.session.running = false;
         });
@@ -810,8 +814,7 @@ impl X11Screen {
                 self.overlay_dirty = true;
             }
             self.session.maybe_save_thumbnail_from_slot(&slot);
-            self.last_slot = Some(slot);
-            self.render_now();
+            self.render_slot(Some(slot));
             self.session.frames_shown += 1;
             self.session.bench.record_recv_to_commit(t0.elapsed());
         } else if self.session.gpu_socket.is_none()
@@ -836,6 +839,10 @@ impl X11Screen {
     }
 
     fn render_now(&mut self) {
+        self.render_slot(None);
+    }
+
+    fn render_slot(&mut self, incoming: Option<SlotFrame>) {
         self.overlay_dirty = false;
         let overlay = if self.session.bar.any_overlay_visible() {
             self.painter.layout_bar(&mut self.session.bar, self.width as f32);
@@ -850,16 +857,24 @@ impl X11Screen {
         } else {
             None
         };
-        let cpu = if self.last_slot.is_none() { self.session.last_cpu_frame.as_ref() } else { None };
+        let active = incoming.as_ref().or(self.last_slot.as_ref());
+        let cpu = if active.is_none() { self.session.last_cpu_frame.as_ref() } else { None };
         match self.vulkan.present(
-            self.last_slot.as_ref(),
+            active,
             cpu,
             self.placement,
             self.width as f32,
             self.height as f32,
             overlay.as_ref(),
         ) {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(s) = incoming {
+                    self.last_slot = Some(s);
+                    if let Some(sock) = self.session.gpu_socket.as_mut() {
+                        sock.keep_up();
+                    }
+                }
+            }
             Err(PresentError::OutOfDate) => {
                 let _ = self.vulkan.recreate_swapchain(self.width as u32, self.height as u32);
             }
@@ -882,6 +897,9 @@ impl X11Screen {
                     self.session.memory_frames = true;
                 }
                 self.last_slot = None;
+                if let Some(tok) = self.socket_fd_token.take() {
+                    self.loop_handle.remove(tok);
+                }
                 self.session.gpu_socket = None;
                 self.ensure_sources();
             }

@@ -5,7 +5,7 @@ use super::{WaylandScreen, resize_edge_at};
 use crate::session::evdev_button_name;
 use crate::wayland::clipboard::DataSourceKind;
 use crate::wayland::output_colours::{OutputDescTag, handle_cm_output_event, handle_desc_event};
-use crate::wayland::own_surface::{PictureTag, PresentTag};
+use crate::wayland::own_surface::{BufferParamTag, PictureTag, PresentTag};
 use crate::wayland::shm_pool::ShmBufferTag;
 use guesthouse_basics::screen_bar::Hit;
 use std::sync::atomic::Ordering;
@@ -703,33 +703,37 @@ impl Dispatch<WlBuffer, ShmBufferTag> for WaylandScreen {
 impl Dispatch<WlBuffer, PictureTag> for WaylandScreen {
     fn event(
         state: &mut Self,
-        _: &WlBuffer,
+        buf: &WlBuffer,
         event: wl_buffer::Event,
-        tag: &PictureTag,
+        _: &PictureTag,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event
             && let Some(own) = &mut state.own_surface
         {
-            own.on_buffer_release(tag.buffer_id);
+            own.on_buffer_release(&buf.id());
         }
     }
 }
 
-impl Dispatch<ZwpLinuxBufferParamsV1, u32> for WaylandScreen {
+impl Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag> for WaylandScreen {
     fn event(
         state: &mut Self,
-        _: &ZwpLinuxBufferParamsV1,
+        params: &ZwpLinuxBufferParamsV1,
         event: zwp_linux_buffer_params_v1::Event,
-        _: &u32,
+        tag: &BufferParamTag,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let Some(own) = &mut state.own_surface {
-            own.on_dmabuf_params_event(event);
+            own.on_dmabuf_params_event(params, *tag, event);
         }
     }
+
+    wayland_client::event_created_child!(WaylandScreen, ZwpLinuxBufferParamsV1, [
+        zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (WlBuffer, PictureTag),
+    ]);
 }
 
 impl Dispatch<ZwpLinuxDmabufFeedbackV1, u32> for WaylandScreen {

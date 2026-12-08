@@ -358,7 +358,6 @@ impl VulkanPresenter {
                 Err(vk::Result::ERROR_DEVICE_LOST) => return Err(PresentError::DeviceLost),
                 Err(_) => return Err(PresentError::Failed),
             }
-            let _ = self.device.reset_fences(&[self.fence]);
         }
 
         // Acquire swapchain image.
@@ -562,6 +561,7 @@ impl VulkanPresenter {
                 .wait_dst_stage_mask(&wait_stages)
                 .command_buffers(std::slice::from_ref(&self.cmd_buf))
                 .signal_semaphores(std::slice::from_ref(&self.sem_done));
+            let _ = self.device.reset_fences(&[self.fence]);
             match self.device.queue_submit(self.queue, &[submit], self.fence) {
                 Ok(()) => {}
                 Err(vk::Result::ERROR_DEVICE_LOST) => return Err(PresentError::DeviceLost),

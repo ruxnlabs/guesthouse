@@ -39,13 +39,42 @@ pub struct RingSyncFds {
 }
 
 /// A GPU dmabuf or memfd ring slot frame.
+///
+/// Dropping a `SlotFrame` automatically invokes `release` unless ownership was transferred via
+/// [`SlotFrame::take_release`], so no code path can silently leak a daemon ring slot.
 pub struct SlotFrame {
     pub file: Arc<OwnedFd>,
     pub descriptor: Descriptor,
     pub generation: u32,
     pub slot: u32,
     pub sync: Option<SyncPoints>,
-    pub release: Box<dyn FnOnce() + Send>,
+    release: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl SlotFrame {
+    pub fn new(
+        file: Arc<OwnedFd>,
+        descriptor: Descriptor,
+        generation: u32,
+        slot: u32,
+        sync: Option<SyncPoints>,
+        release: Box<dyn FnOnce() + Send>,
+    ) -> Self {
+        Self { file, descriptor, generation, slot, sync, release: Some(release) }
+    }
+
+    /// Takes ownership of the release callback so a compositor buffer hold can run it later.
+    pub fn take_release(&mut self) -> Box<dyn FnOnce() + Send> {
+        self.release.take().unwrap_or_else(|| Box::new(|| {}))
+    }
+}
+
+impl Drop for SlotFrame {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
 }
 
 /// CPU pixels in BGRA8888 / BGRX8888 (from QEMU D-Bus display or memory readback).

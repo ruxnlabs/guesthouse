@@ -19,9 +19,10 @@ use crate::frames::{CpuFrame, RingSyncFds, SlotFrame};
 use crate::wayland::output_colours::{ColourTracker, OutputDescTag};
 use crate::wayland::shm_pool::{ShmBufferTag, ShmPool};
 use guesthouse_frame_socket::Descriptor;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
+use wayland_client::backend::ObjectId;
 use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_shm::WlShm, wl_shm_pool::WlShmPool,
     wl_subcompositor::WlSubcompositor, wl_subsurface::WlSubsurface, wl_surface::WlSurface,
@@ -58,20 +59,25 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_view
 
 /// Cache key for imported dmabuf/shm `wl_buffer` objects per ring slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct SlotKey {
-    generation: u32,
-    slot: u32,
-    crop_x: i32,
-    crop_y: i32,
-    crop_w: i32,
-    crop_h: i32,
+pub struct SlotKey {
+    pub generation: u32,
+    pub slot: u32,
+    pub crop_x: i32,
+    pub crop_y: i32,
+    pub crop_w: i32,
+    pub crop_h: i32,
 }
 
+/// User data on `zwp_linux_buffer_params_v1` for non-fatal async `create` replies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PictureTag {
+pub struct BufferParamTag {
     pub owner: u32,
-    pub buffer_id: u64,
+    pub key: SlotKey,
 }
+
+/// Marker user data on picture `wl_buffer` objects (buffers are tracked by their `ObjectId`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureTag;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PresentTag {
@@ -102,9 +108,9 @@ pub struct OwnSurface {
     pub last_tranches: Vec<Tranche>,
     pub feedback_main_device: Option<u64>,
     pub feedback_logged: bool,
-    cached_buffers: HashMap<SlotKey, (u64, WlBuffer)>,
-    holds: BufferHolds<u64, WlBuffer>,
-    next_buf_id: u64,
+    cached_buffers: HashMap<SlotKey, WlBuffer>,
+    pending_buffers: HashSet<SlotKey>,
+    holds: BufferHolds<ObjectId, WlBuffer>,
     cpu_shm: ShmPool,
     last_placement: Option<Placement>,
     last_crop: Option<Crop>,
@@ -192,8 +198,8 @@ impl OwnSurface {
             feedback_main_device: None,
             feedback_logged: false,
             cached_buffers: HashMap::new(),
+            pending_buffers: HashSet::new(),
             holds: BufferHolds::default(),
-            next_buf_id: 1,
             cpu_shm: ShmPool::new(),
             last_placement: None,
             last_crop: None,
@@ -269,7 +275,7 @@ impl OwnSurface {
     #[allow(clippy::too_many_arguments)]
     pub fn show_slot<D>(
         &mut self,
-        slot: SlotFrame,
+        mut slot: SlotFrame,
         placement: Placement,
         crop: Option<Crop>,
         compositor: &WlCompositor,
@@ -283,7 +289,7 @@ impl OwnSurface {
     ) -> Result<(), &'static str>
     where
         D: Dispatch<WlBuffer, PictureTag>
-            + Dispatch<ZwpLinuxBufferParamsV1, u32>
+            + Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag>
             + Dispatch<WlShmPool, ()>
             + Dispatch<WpPresentationFeedback, PresentTag>
             + Dispatch<WpImageDescriptionCreatorParamsV1, ()>
@@ -312,28 +318,39 @@ impl OwnSurface {
 
         // Retire buffers from previous generations or different crop rectangles.
         if self.cached_buffers.keys().any(|k| k.generation != slot.generation) {
+            self.pending_buffers.retain(|k| k.generation == slot.generation);
             let old: Vec<_> = self.cached_buffers.drain().collect();
-            for (_, (id, buf)) in old {
+            for (_, buf) in old {
+                let id = buf.id();
                 if let Some(dead) = self.holds.retire(id, buf) {
                     dead.destroy();
                 }
             }
         }
 
-        let (buf_id, wl_buf) = if let Some((id, buf)) = self.cached_buffers.get(&key) {
-            (*id, buf.clone())
-        } else {
-            let id = self.next_buf_id;
-            self.next_buf_id += 1;
-            let buf = if is_dma {
+        let wl_buf = if let Some(buf) = self.cached_buffers.get(&key) {
+            buf.clone()
+        } else if is_dma {
+            if !self.pending_buffers.contains(&key) {
                 let dm = dmabuf.ok_or("no zwp_linux_dmabuf_v1")?;
-                create_dmabuf_buffer(dm, &slot.file, d, cut_rect, self.owner, id, qh)?
-            } else {
-                let shm = shm.ok_or("no wl_shm")?;
-                create_shm_slot_buffer(shm, &slot.file, d, cut_rect, self.owner, id, qh)?
-            };
-            self.cached_buffers.insert(key, (id, buf.clone()));
-            (id, buf)
+                request_dmabuf_buffer(
+                    dm,
+                    &slot.file,
+                    d,
+                    cut_rect,
+                    BufferParamTag { owner: self.owner, key },
+                    qh,
+                )?;
+                self.pending_buffers.insert(key);
+            }
+            // Release this first-seen slot immediately via SlotFrame::drop while the compositor
+            // imports the dmabuf asynchronously; the next frame for this slot hits cached_buffers.
+            return Ok(());
+        } else {
+            let shm = shm.ok_or("no wl_shm")?;
+            let buf = create_shm_slot_buffer(shm, &slot.file, d, cut_rect, qh)?;
+            self.cached_buffers.insert(key, buf.clone());
+            buf
         };
 
         // Set wp_viewport source rectangle when cropping a non-linear buffer.
@@ -356,7 +373,7 @@ impl OwnSurface {
         self.update_colour(is_hdr, colour, active_output, guest_sdr_nits, qh);
 
         self.last_format = Some((opaque_twin(d.format.fourcc), d.format.modifier));
-        self.holds.hold(buf_id, slot.release);
+        self.holds.hold(wl_buf.id(), slot.take_release());
         self.surface.attach(Some(&wl_buf), 0, 0);
         if is_dma
             && let (Some(ss), Some((sync_gen, acq_tl, rel_tl)), Some(pts)) =
@@ -478,15 +495,35 @@ impl OwnSurface {
         }
     }
 
-    pub fn on_buffer_release(&mut self, buf_id: u64) {
-        if let Some(dead) = self.holds.released(&buf_id) {
+    pub fn on_buffer_release(&mut self, buf_id: &ObjectId) {
+        if let Some(dead) = self.holds.released(buf_id) {
             dead.destroy();
         }
     }
 
-    pub fn on_dmabuf_params_event(&mut self, event: zwp_linux_buffer_params_v1::Event) {
-        if matches!(event, zwp_linux_buffer_params_v1::Event::Failed) {
-            self.dmabuf_failed = true;
+    pub fn on_dmabuf_params_event(
+        &mut self,
+        params: &ZwpLinuxBufferParamsV1,
+        tag: BufferParamTag,
+        event: zwp_linux_buffer_params_v1::Event,
+    ) {
+        match event {
+            zwp_linux_buffer_params_v1::Event::Created { buffer } => {
+                self.pending_buffers.remove(&tag.key);
+                if let Some(old) = self.cached_buffers.insert(tag.key, buffer) {
+                    let id = old.id();
+                    if let Some(dead) = self.holds.retire(id, old) {
+                        dead.destroy();
+                    }
+                }
+                params.destroy();
+            }
+            zwp_linux_buffer_params_v1::Event::Failed => {
+                self.pending_buffers.remove(&tag.key);
+                self.dmabuf_failed = true;
+                params.destroy();
+            }
+            _ => {}
         }
     }
 
@@ -580,7 +617,8 @@ impl OwnSurface {
     }
 
     pub fn release_all(&mut self) {
-        for (_, (_, buf)) in self.cached_buffers.drain() {
+        self.pending_buffers.clear();
+        for (_, buf) in self.cached_buffers.drain() {
             buf.destroy();
         }
         for dead in self.holds.release_all() {
@@ -623,19 +661,18 @@ impl Drop for OwnSurface {
     }
 }
 
-fn create_dmabuf_buffer<D>(
+fn request_dmabuf_buffer<D>(
     dmabuf: &ZwpLinuxDmabufV1,
     file: &std::os::fd::OwnedFd,
     d: Descriptor,
     crop: Option<Crop>,
-    owner: u32,
-    buf_id: u64,
+    tag: BufferParamTag,
     qh: &QueueHandle<D>,
-) -> Result<WlBuffer, &'static str>
+) -> Result<(), &'static str>
 where
-    D: Dispatch<ZwpLinuxBufferParamsV1, u32> + Dispatch<WlBuffer, PictureTag> + 'static,
+    D: Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag> + 'static,
 {
-    let params = dmabuf.create_params(qh, owner);
+    let params = dmabuf.create_params(qh, tag);
     let (offset, width, height) = if let Some(c) = crop
         && let Some(bpp) = pixel_bytes(d.format.fourcc)
     {
@@ -651,16 +688,9 @@ where
     let mod_hi = (d.format.modifier >> 32) as u32;
     let mod_lo = d.format.modifier as u32;
     params.add(file.as_fd(), 0, offset, d.stride, mod_hi, mod_lo);
-    let buf = params.create_immed(
-        width,
-        height,
-        opaque_twin(d.format.fourcc),
-        zwp_linux_buffer_params_v1::Flags::empty(),
-        qh,
-        PictureTag { owner, buffer_id: buf_id },
-    );
-    params.destroy();
-    Ok(buf)
+    // Async non-fatal `create` so compositor refusal emits `Event::Failed` instead of protocol error 7.
+    params.create(width, height, opaque_twin(d.format.fourcc), zwp_linux_buffer_params_v1::Flags::empty());
+    Ok(())
 }
 
 fn create_shm_slot_buffer<D>(
@@ -668,8 +698,6 @@ fn create_shm_slot_buffer<D>(
     file: &std::os::fd::OwnedFd,
     d: Descriptor,
     crop: Option<Crop>,
-    owner: u32,
-    buf_id: u64,
     qh: &QueueHandle<D>,
 ) -> Result<WlBuffer, &'static str>
 where
@@ -691,8 +719,7 @@ where
     let (pool_size, off, stride, fmt) =
         shm_layout(d.format.fourcc, file_size, (offset, d.stride), (width, height))?;
     let pool = shm.create_pool(file.as_fd(), pool_size, qh, ());
-    let buf =
-        pool.create_buffer(off, width, height, stride, fmt, qh, PictureTag { owner, buffer_id: buf_id });
+    let buf = pool.create_buffer(off, width, height, stride, fmt, qh, PictureTag);
     pool.destroy();
     Ok(buf)
 }

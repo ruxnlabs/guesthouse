@@ -187,6 +187,7 @@ impl WaylandScreen {
     #[allow(clippy::too_many_arguments)]
     pub fn run(
         session: ScreenSession,
+        signals: Option<Signals>,
         activate_rx: calloop::channel::Channel<Option<String>>,
         clipboard_rx: calloop::channel::Channel<String>,
         files_rx: calloop::channel::Channel<FileEvent>,
@@ -293,9 +294,12 @@ impl WaylandScreen {
             .insert(loop_handle.clone())
             .map_err(|e| format!("insert wayland source: {e}"))?;
 
-        // Signals: SIGINT, SIGTERM, SIGHUP -> clean exit.
-        let signals = Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])
-            .map_err(|e| format!("signals: {e}"))?;
+        // Signals: SIGINT, SIGTERM, SIGHUP -> clean exit (masked before helper threads spawned).
+        let signals = match signals {
+            Some(s) => s,
+            None => Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])
+                .map_err(|e| format!("signals: {e}"))?,
+        };
         let _ = loop_handle.insert_source(signals, |_, _, s: &mut Self| {
             s.session.running = false;
         });
@@ -831,9 +835,6 @@ impl WaylandScreen {
     }
 
     fn present_vulkan(&mut self, slot: Option<SlotFrame>, cpu: Option<&crate::frames::CpuFrame>) {
-        if let Some(s) = slot {
-            self.last_slot_present = Some(s);
-        }
         let overlay = if self.session.bar.any_overlay_visible() {
             let pw = (f64::from(self.width) * self.scale).round().max(1.0) as u32;
             let ph = (f64::from(self.height) * self.scale).round().max(1.0) as u32;
@@ -850,15 +851,25 @@ impl WaylandScreen {
             None
         };
         if let Some(vk) = &mut self.vulkan {
+            let active = slot.as_ref().or(self.last_slot_present.as_ref());
             match vk.present(
-                self.last_slot_present.as_ref(),
+                active,
                 cpu,
                 self.placement,
                 self.width as f32,
                 self.height as f32,
                 overlay.as_ref(),
             ) {
-                Ok(()) => {}
+                Ok(()) => {
+                    // `vk.present` waited on the previous frame's fence before submitting, so
+                    // replacing `last_slot_present` safely drops & releases the prior ring slot.
+                    if let Some(s) = slot {
+                        self.last_slot_present = Some(s);
+                        if let Some(sock) = self.session.gpu_socket.as_mut() {
+                            sock.keep_up();
+                        }
+                    }
+                }
                 Err(PresentError::OutOfDate) => {
                     let pw = (f64::from(self.width) * self.scale).round().max(1.0) as u32;
                     let ph = (f64::from(self.height) * self.scale).round().max(1.0) as u32;
@@ -874,6 +885,7 @@ impl WaylandScreen {
                 }
                 Err(PresentError::DmabufUnsupported | PresentError::Failed) => {
                     self.session.log("vulkan: Wayland WSI present failed; falling back to linear dmabuf");
+                    self.last_slot_present = None;
                     self.vulkan = None;
                     self.use_vulkan = false;
                     self.wants_tiles = false;
