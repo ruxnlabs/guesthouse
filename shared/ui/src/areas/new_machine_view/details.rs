@@ -1,9 +1,12 @@
 //! New Machine's second step: what the disc or system makes, its disc or image, the machine's sizes and
 //! where its disk goes, its card, the account, remote access, lean Windows and the recipe.
 
-use super::{bar, button, buttons, dim, group, heading, sheet};
+use super::{bar, button, buttons, dim, group, heading, on_monitor_button, sheet};
 use crate::areas::PageCx;
-use crate::areas::new_machine::{DetailsVm, NewMachineAction, NewMachineDialogVm, NewMachineField, NumberVm};
+use crate::areas::display_view::rows::{Explain, RowText, row};
+use crate::areas::new_machine::{
+    AccountVm, DetailsVm, NewMachineAction, NewMachineDialogVm, NewMachineField, NumberVm,
+};
 use crate::components::{BtnKind, setting_row, stepper, toggle_switch};
 use crate::text_input::TextFieldId;
 use gpui::{Div, IntoElement, ParentElement, Styled, div, px};
@@ -16,17 +19,12 @@ pub(super) fn page(dialog: &NewMachineDialogVm, details: &DetailsVm, cx: &PageCx
     if let Some(rows) = source_rows(details, cx) {
         body = body.child(group(None, "", rows, cx));
     }
-    body = body.child(hardware(details, cx).opacity(if details.ready { 1.0 } else { 0.5 }));
+    body =
+        body.child(hardware(details, dialog.can_create, cx).opacity(if details.ready { 1.0 } else { 0.5 }));
     if let Some(account) = &details.account {
         let rows = vec![
             field_row("User name", NewMachineField::User, &account.user, &account.user_problem, cx),
-            field_row(
-                "Password",
-                NewMachineField::Password,
-                &account.password,
-                &account.password_problem,
-                cx,
-            ),
+            password_row(account, cx),
         ];
         body = body.child(group(Some("Account"), &account.note, rows, cx));
     }
@@ -98,17 +96,30 @@ pub(super) fn page(dialog: &NewMachineDialogVm, details: &DetailsVm, cx: &PageCx
     }
     let cancel =
         button(cx, "nm-cancel", "Cancel", BtnKind::Secondary, !dialog.creating, NewMachineAction::Cancel);
-    let back = button(cx, "nm-back", "Back", BtnKind::Ghost, !dialog.creating, NewMachineAction::Back);
+    let back = button(cx, "nm-back", "‹ Back", BtnKind::Ghost, !dialog.creating, NewMachineAction::Back);
     let label = if dialog.creating { "Creating…" } else { "Create" };
-    let create =
-        button(cx, "nm-create", label, BtnKind::Primary, dialog.can_create, NewMachineAction::Create);
+    let create = on_monitor_button(
+        cx,
+        "nm-create",
+        label,
+        BtnKind::Primary,
+        dialog.can_create,
+        NewMachineAction::Create,
+    );
     let mut under = div().w_full().flex().flex_col().gap(px(8.0));
     if let Some(note) = &dialog.note {
         under = under.child(dim(note, cx));
     }
-    under = under
-        .child(div().w_full().flex().justify_between().child(back).child(bar([cancel, create]).w_auto()));
-    sheet("nm-details", heading(None, &details.verdict_title, &details.verdict_text, cx), body, under, cx)
+    under = under.child(bar([cancel, create]));
+    // Back at the top left, where GTK's header bar has its arrow.
+    let top = div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(div().flex().ml(px(-8.0)).child(back))
+        .child(heading(None, &details.verdict_title, &details.verdict_text, cx));
+    sheet("nm-details", top, body, under, cx)
 }
 
 /// The disc's row, or Android's image and Play services.
@@ -158,20 +169,33 @@ fn source_rows(details: &DetailsVm, cx: &PageCx) -> Option<Vec<Div>> {
         rows.push(setting_row("Image", &image.subtitle, buttons(items), cx.p));
     }
     if let Some(play) = details.play {
-        rows.push(switch_row(
-            "Play Services",
-            "Through microG, open source",
+        // With GTK's info button, which says what microG does and doesn't.
+        let switch = toggle_switch(
+            "nm-switch-play",
             play,
             true,
-            NewMachineAction::TogglePlay,
-            cx,
-        ));
+            cx.p,
+            cx.on(super::act(NewMachineAction::TogglePlay)),
+        );
+        let open = details.play_open.then_some("nm-play");
+        let explain = Explain { open, action: &|_| super::act(NewMachineAction::ExplainPlay) };
+        let text = RowText {
+            id: "nm-play",
+            title: "Play Services",
+            subtitle: "Through microG, open source",
+            info: &details.play_note,
+        };
+        rows.push(row(cx, text, &explain, Some(switch.into_any_element()), None));
     }
     (!rows.is_empty()).then_some(rows)
 }
 
 /// The name, the sizes, where the disk goes, the card and its driver.
-fn hardware(details: &DetailsVm, cx: &PageCx) -> Div {
+/// GTK's draft settings were applied once the machine was made, before its first start; here the
+/// machine is made, not started, and its own settings are what the row opens.
+const ALL_SETTINGS: &str = "Display, network, sharing and more. Open makes the machine without starting it.";
+
+fn hardware(details: &DetailsVm, can_create: bool, cx: &PageCx) -> Div {
     let ready = details.ready;
     let mut rows = vec![
         field_row("Name", NewMachineField::Name, &details.name, &None, cx),
@@ -199,6 +223,15 @@ fn hardware(details: &DetailsVm, cx: &PageCx) -> Div {
         NewMachineAction::ChoosePlace,
     ));
     rows.push(setting_row("Disk Location", &details.place, buttons(place), cx.p));
+    let open = on_monitor_button(
+        cx,
+        "nm-all-settings",
+        "Open",
+        BtnKind::Secondary,
+        can_create,
+        NewMachineAction::AllSettings,
+    );
+    rows.push(setting_row("All Settings", ALL_SETTINGS, buttons(vec![open]), cx.p));
     if let Some((labels, chosen, note)) = &details.cards {
         let chips =
             cx.choices("nm-card", labels, *chosen, ready, |n| super::act(NewMachineAction::ChooseCard(n)));
@@ -295,4 +328,18 @@ fn switch_with_show(
     let switch = toggle_switch(format!("nm-switch-{title}"), on, true, cx.p, cx.on(super::act(toggle)));
     let show = button(cx, format!("nm-show-{title}"), "Show", BtnKind::Secondary, true, show);
     setting_row(title, line, buttons([show, div().child(switch)]), cx.p)
+}
+
+/// The password as GTK's password row has it: dots, and Show or Hide beside them.
+fn password_row(account: &AccountVm, cx: &PageCx) -> Div {
+    let field = TextFieldId::NewMachine(NewMachineField::Password);
+    let input =
+        div().w(px(FIELD_WIDTH - 70.0)).child(cx.text_field("nm-password", field, &account.password.0, ""));
+    let label = if account.revealed { "Hide" } else { "Show" };
+    let show = button(cx, "nm-password-show", label, BtnKind::Ghost, true, NewMachineAction::TogglePassword);
+    // A fixed width, so the field stays put as Show turns to Hide.
+    let right = div().flex().items_center().gap(px(6.0)).child(input).child(div().w(px(56.0)).child(show));
+    let subtitle = account.password_problem.clone().unwrap_or_default();
+    let row = setting_row("Password", &subtitle, right.into_any_element(), cx.p);
+    if account.password_problem.is_some() { row.text_color(cx.p.red) } else { row }
 }

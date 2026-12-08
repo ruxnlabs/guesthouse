@@ -199,6 +199,31 @@ pub fn probe_hdr() -> glib::ExitCode {
     glib::ExitCode::SUCCESS
 }
 
+/// Prints the desktop's monitors, with each one's connector, place and refresh rate, as
+/// `guesthouse_app_core::screen::monitors::probe_monitors` reads them. None with no desktop.
+pub fn probe_monitors() -> glib::ExitCode {
+    use guesthouse_app_core::screen::monitors::{Monitor, monitors_line};
+    let monitors = gtk::init().ok().and_then(|()| gtk::gdk::Display::default()).map(|display| {
+        let list = display.monitors();
+        (0..list.n_items())
+            .filter_map(|at| list.item(at).and_downcast::<gtk::gdk::Monitor>())
+            .map(|monitor| {
+                let place = monitor.geometry();
+                Monitor {
+                    connector: monitor.connector().map(|name| name.to_string()).unwrap_or_default(),
+                    x: place.x(),
+                    y: place.y(),
+                    width: place.width(),
+                    height: place.height(),
+                    millihertz: u32::try_from(monitor.refresh_rate()).unwrap_or(0),
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    println!("{}", monitors_line(&monitors.unwrap_or_default()));
+    glib::ExitCode::SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -9,7 +9,7 @@
 mod copies;
 mod read;
 
-pub use read::{Read, is_off, keep_up};
+pub use read::{Read, is_off, keep_up, taken_text};
 
 use crate::app::{App, Message};
 use guesthouse_app_core::context::Context;
@@ -38,6 +38,8 @@ pub struct StorageState {
     pub stale: BTreeSet<String>,
     /// The open question, and the machine it is about.
     pub asking: Option<(String, StorageAsk)>,
+    /// The open explanation, by its id.
+    pub explained: Option<String>,
 }
 
 /// Its jobs' answers, as `Message::Storage`.
@@ -80,6 +82,10 @@ pub fn act(app: &mut App, action: StorageAction) {
     let off = is_off(&entry.status);
     let read = app.areas.storage.reads.get(&id);
     match action {
+        StorageAction::Explain(id) => {
+            let open = &mut app.areas.storage.explained;
+            *open = if open.as_deref() == Some(id.as_str()) { None } else { Some(id) };
+        }
         StorageAction::AskGrowDisk => {
             let Some(Ok(size)) = read.and_then(|read| read.disk.clone()) else { return };
             if !off {

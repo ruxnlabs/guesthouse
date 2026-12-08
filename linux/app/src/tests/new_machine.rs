@@ -9,7 +9,7 @@ use crate::actions::new_machine::setup::{SetupMsg, Step};
 use crate::app::{App, Message};
 use guesthouse_app_core::testing::Scratch;
 use guesthouse_ui::areas::new_machine::{NewMachineAction, NewMachineDialogVm, NewMachineField, SetupVm};
-use guesthouse_ui::{AppModel, TextFieldId, UiAction};
+use guesthouse_ui::{AppModel, TabId, TextFieldId, UiAction};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -230,4 +230,46 @@ fn a_recipe_s_text_is_shown_over_the_dialog_and_closes_first() {
     assert!(!viewer.text.is_empty() && viewer.yes.is_none());
     let model = act(&mut app, UiAction::CloseModal);
     assert!(model.areas.new_machine.viewer.is_none() && model.areas.new_machine.dialog.is_some());
+}
+
+#[test]
+fn the_menu_has_import_and_run_setup_again_as_gtk_s_has() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let model = act(&mut app, UiAction::ToggleMoreMenu);
+    assert!(model.areas.new_machine.menu && model.more_menu_open);
+    let model = act(&mut app, UiAction::Storage(guesthouse_ui::areas::storage::StorageAction::Import));
+    assert!(!model.more_menu_open && app.areas.path.is_some());
+    act(&mut app, UiAction::ToggleMoreMenu);
+    let model = act(&mut app, nm(NewMachineAction::RunSetup));
+    assert!(!model.more_menu_open);
+    assert!(app.jobs.whats().contains(&"ready for setup".to_owned()));
+}
+
+#[test]
+fn all_settings_makes_the_machine_without_starting_it_and_shows_its_settings() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::OpenNewMachine);
+    run(&mut app, "new machine facts");
+    act(&mut app, nm(NewMachineAction::Pick(4)));
+    let Some(iso) = tiny_iso(&scratch) else {
+        eprintln!("no genisoimage here, so no disc is read");
+        return;
+    };
+    act(&mut app, nm(NewMachineAction::ChooseDisc));
+    choose(&mut app, iso);
+    run(&mut app, "plan new machine");
+    act(&mut app, UiAction::SelectTab(TabId::Storage));
+    act(&mut app, nm(NewMachineAction::AllSettings));
+    assert_eq!(app.jobs.whats(), ["create tiny"]);
+    run(&mut app, "create tiny");
+    let model = crate::view_model::build(&app);
+    assert!(model.areas.new_machine.dialog.is_none());
+    assert_eq!(model.selected_machine.as_deref(), Some("tiny"));
+    assert_eq!(app.tab, TabId::Overview);
+    let made = app.machines.last().unwrap().machine.clone();
+    // Nothing was started: no start, no install.
+    assert!(app.jobs.whats().iter().all(|what| !what.contains(made.id.as_str())), "{:?}", app.jobs.whats());
+    assert!(app.areas.new_machine.unstarted.contains(&made.id));
 }

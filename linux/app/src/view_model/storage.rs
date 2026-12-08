@@ -34,11 +34,17 @@ pub fn fill(app: &App, entry: &Entry, area: &mut StorageArea) {
     let machine = &entry.machine;
     let read = app.areas.storage.reads.get(&machine.id);
     let off = is_off(&entry.status);
+    area.explained = app.areas.storage.explained.clone();
     area.disk = Some(disk(machine, read, off));
     area.copies = Some(copies(machine, read, off));
     area.disc = (can_mount_iso(machine) || machine.macos()).then(|| disc(machine, off));
     // Ubuntu's machine has no controller to put them on, and Android has no driver for one.
-    area.drives = (machine.kind != Kind::Linux && !machine.android()).then(|| drives(entry, read));
+    area.drives = (machine.kind != Kind::Linux && !machine.android()).then(|| {
+        // One All Settings made and that has not started takes drives, as GTK's draft did: the install
+        // is given none, so they reach the guest from the first start after it.
+        let unstarted = app.areas.new_machine.unstarted.contains(&machine.id);
+        drives(entry, read, unstarted)
+    });
     area.extra_disks = can_have_extra_disks(machine).then(|| extra_disks(machine, read, off));
     // Ubuntu's are left out for now: a snapshot here keeps a firmware file, and it has none.
     area.snapshots = (machine.kind != Kind::Linux).then(|| snapshots(machine, read, off));
@@ -105,10 +111,11 @@ fn full(machine: &Machine) -> bool {
     machine.drives.len() + machine.extra_disks.len() >= MAX_DRIVES
 }
 
-fn drives(entry: &Entry, read: Option<&Read>) -> DrivesVm {
+fn drives(entry: &Entry, read: Option<&Read>, unstarted: bool) -> DrivesVm {
     let machine = &entry.machine;
     let running = !is_off(&entry.status);
-    let note = if machine.installing {
+    let locked = machine.installing && !unstarted;
+    let note = if locked {
         DRIVES_INSTALLING
     } else if running {
         DRIVES_NEXT_START
@@ -133,8 +140,8 @@ fn drives(entry: &Entry, read: Option<&Read>) -> DrivesVm {
     DrivesVm {
         note: note.to_owned(),
         drives: rows,
-        can_add: !full(machine) && !machine.installing,
-        why_not: (full(machine) && !machine.installing).then(|| AT_MOST.to_owned()),
+        can_add: !full(machine) && !locked,
+        why_not: (full(machine) && !locked).then(|| AT_MOST.to_owned()),
     }
 }
 

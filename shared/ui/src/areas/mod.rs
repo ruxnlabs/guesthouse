@@ -16,7 +16,7 @@ pub mod new_machine_view;
 pub mod storage;
 pub mod storage_view;
 
-use crate::components::text_field_box;
+use crate::components::masked_field_box;
 use crate::model::{AppModel, MachineVm, TabId, UiAction};
 use crate::text_input::{FieldFocus, TextFieldId};
 use crate::theme::Palette;
@@ -107,9 +107,17 @@ impl PageCx<'_> {
         placeholder: &str,
     ) -> Stateful<Div> {
         let on_focus = self.on_focus.clone();
-        text_field_box(id, field, value, placeholder, self.focus, self.p, move |field, window, cx| {
-            on_focus(field, window, cx)
-        })
+        let masked = is_masked(self.model, field);
+        masked_field_box(
+            id,
+            field,
+            value,
+            placeholder,
+            masked,
+            self.focus,
+            self.p,
+            move |field, window, cx| on_focus(field, window, cx),
+        )
     }
 }
 
@@ -167,6 +175,19 @@ pub(crate) fn machine_sections(tab: TabId, m: &MachineVm, cx: &PageCx) -> Vec<An
 pub(crate) fn modal(model: &AppModel, cx: &PageCx) -> Option<Div> {
     new_machine_view::modal(&model.areas.new_machine, cx)
         .or_else(|| dialogs_view::modal(&model.areas.dialogs, cx))
+}
+
+/// Whether a field holds a secret: it is never copied out, and never written in a log.
+pub fn is_secret(field: TextFieldId) -> bool {
+    matches!(field, TextFieldId::NewMachine(f) if new_machine::is_secret(f))
+}
+
+/// Whether a secret field shows dots now, which its area's show control can change.
+pub(crate) fn is_masked(model: &AppModel, field: TextFieldId) -> bool {
+    match field {
+        TextFieldId::NewMachine(f) => new_machine::is_masked(model, f),
+        _ => false,
+    }
 }
 
 /// The value an area's text field shows. `None` for the window's own fields.

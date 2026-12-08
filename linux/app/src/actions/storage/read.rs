@@ -12,12 +12,10 @@ use guesthouse_app_core::disk_image::disk_size_gib;
 use guesthouse_app_core::guest_driver_store::clean_state_behind;
 use guesthouse_app_core::host_drives::{HostDrive, OtherMachines, can_open, drive_note, host_drives};
 use guesthouse_app_core::machine::{Kind, Machine};
-use guesthouse_app_core::run_files::local_time;
 use guesthouse_app_core::snapshots::{Snapshot, list_snapshots};
 use guesthouse_app_core::tasks::{State, Status};
 use guesthouse_ui::TabId;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, SystemTime};
 
 /// What a read depends on: when any of it changes, the machine is read again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -77,6 +75,18 @@ fn size_file(machine: &Machine) -> &str {
 /// Reads the shown machine's storage if it is on a tab that shows it and what was read is out of
 /// date. Called after each look at the machines and after the area's own answers.
 pub fn keep_up(app: &mut App) {
+    // A machine All Settings made is no longer a draft once it has started.
+    let started: Vec<String> = app
+        .areas
+        .new_machine
+        .unstarted
+        .iter()
+        .filter(|id| app.entry(id).is_none_or(|entry| !is_off(&entry.status)))
+        .cloned()
+        .collect();
+    started.iter().for_each(|id| {
+        app.areas.new_machine.unstarted.remove(id);
+    });
     if !matches!(app.tab, TabId::Overview | TabId::Storage) {
         return;
     }
@@ -105,9 +115,7 @@ pub fn read(context: &Context, machine: &Machine, status: &Status, key: Key) -> 
     let snapshots = list_snapshots(context, machine)
         .into_iter()
         .map(|snapshot| {
-            let when = u64::try_from(snapshot.taken)
-                .map(|seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds));
-            let when = when.map(local_time).unwrap_or_default();
+            let when = taken_text(snapshot.taken);
             (snapshot, when)
         })
         .collect();
@@ -139,4 +147,12 @@ pub fn read(context: &Context, machine: &Machine, status: &Status, key: Key) -> 
         // Only read while it is off, as a start or a refresh changes it.
         clean_behind: is_off(status) && clean_state_behind(context, machine),
     }
+}
+
+/// When a snapshot was taken, as GTK's settings say it: "7 December 2026, 16:08", in this PC's zone.
+pub fn taken_text(taken: i64) -> String {
+    jiff::Timestamp::from_second(taken).map_or_else(
+        |_| String::new(),
+        |time| time.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%-d %B %Y, %H:%M").to_string(),
+    )
 }

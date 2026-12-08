@@ -16,7 +16,7 @@ use guesthouse_app_core::setup::driver::WINDOWS_DRIVER;
 use guesthouse_app_core::setup::intel_driver::INTEL_WINDOWS_DRIVER;
 use guesthouse_ui::areas::new_machine::{
     AccessVm, AccountVm, CheckMark, CheckRowVm, DetailsVm, DriverRowVm, DriverStepVm, KindVm, NewMachineArea,
-    NewMachineDialogVm, NumberVm, RecipeViewerVm, RecipesVm, SetupVm, SourceRowVm,
+    NewMachineDialogVm, NumberVm, RecipeViewerVm, RecipesVm, Secret, SetupVm, SourceRowVm,
 };
 use std::sync::atomic::Ordering;
 
@@ -40,6 +40,7 @@ const PERCENT: f32 = 100.0;
 
 pub fn fill(app: &App, area: &mut NewMachineArea) {
     let state = &app.areas.new_machine;
+    area.menu = true;
     area.viewer = state.viewer.as_ref().map(|viewer| RecipeViewerVm {
         title: viewer.title.clone(),
         text: viewer.text.clone(),
@@ -100,6 +101,8 @@ fn details(dialog: &Dialog, pick: Pick) -> DetailsVm {
         disc,
         image,
         play: (pick == Pick::Android).then_some(dialog.play),
+        play_note: guesthouse_app_core::android_setup::PLAY_NOTE.to_owned(),
+        play_open: dialog.play_open,
         ready: plan.is_some() && !busy,
         name: dialog.name.clone(),
         cores: NumberVm {
@@ -127,7 +130,8 @@ fn details(dialog: &Dialog, pick: Pick) -> DetailsVm {
         account: kind.filter(|kind| *kind != Kind::Plain).map(|kind| AccountVm {
             note: if kind == Kind::Windows { WINDOWS_ACCOUNT_NOTE } else { LINUX_ACCOUNT_NOTE }.to_owned(),
             user: dialog.user.clone(),
-            password: dialog.password.clone(),
+            password: Secret(dialog.password.clone()),
+            revealed: dialog.show_password,
             user_problem,
             password_problem,
         }),

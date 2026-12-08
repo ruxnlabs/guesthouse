@@ -33,6 +33,12 @@ pub const STAGES: &[Stage] = &[
         open(app);
         windows(dialog(app));
     }),
+    ("new-machine-password", |app| {
+        open(app);
+        let dialog = dialog(app);
+        windows(dialog);
+        dialog.password = "correct horse".into();
+    }),
     ("new-machine-recipe", |app| {
         open(app);
         let dialog = dialog(app);

@@ -27,6 +27,8 @@ pub struct StorageArea {
     pub snapshots: Option<SnapshotsVm>,
     /// The question open about this machine's storage, drawn in the card it is about.
     pub asking: Option<StorageAsk>,
+    /// Which card's or row's longer explanation is open, as GTK's info buttons have them.
+    pub explained: Option<String>,
 }
 
 /// The disk's size, and whether it can grow now.
@@ -207,6 +209,8 @@ pub enum StorageAsk {
 /// What the area's controls ask of the host, as `UiAction::Storage`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StorageAction {
+    /// Opens a card's or row's longer explanation, or closes it.
+    Explain(String),
     /// Opens the question for the disk's new size.
     AskGrowDisk,
     /// Opens the chooser for an ISO.

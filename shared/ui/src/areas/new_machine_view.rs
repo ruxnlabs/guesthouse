@@ -16,17 +16,32 @@ use gpui::{
 
 const SHEET_WIDTH: f32 = 600.0;
 const SHEET_HEIGHT: f32 = 680.0;
+/// GTK's recipe dialog is narrower than New Machine, and sits inside it.
+const VIEWER_SIZE: (f32, f32) = (540.0, 560.0);
 const KIND_WIDTH: f32 = 266.0;
 
 /// The area's modal, when one of its sections is open.
 pub(crate) fn modal(area: &NewMachineArea, cx: &PageCx) -> Option<Div> {
-    if let Some(viewer) = &area.viewer {
-        return Some(recipe_viewer(viewer, cx));
-    }
     if let Some(step) = &area.setup {
         return Some(setup::page(step, cx));
     }
-    area.dialog.as_ref().map(|dialog| new_machine(dialog, cx))
+    let viewer = area.viewer.as_ref().map(|viewer| recipe_viewer(viewer, cx));
+    let Some(dialog) = &area.dialog else { return viewer };
+    let under = new_machine(dialog, cx);
+    let Some(viewer) = viewer else { return Some(under) };
+    // Over New Machine, as GTK's dialog is presented over it: the sheet dimmed under it.
+    let over = div()
+        .id("nm-viewer-over")
+        .absolute()
+        .inset_0()
+        .rounded(px(14.0))
+        .bg(cx.p.modal_scrim)
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(viewer);
+    Some(div().relative().child(under).child(over))
 }
 
 fn act(action: NewMachineAction) -> UiAction {
@@ -45,6 +60,29 @@ fn button(
     div().child(clickable_btn(id, label, kind, enabled, cx.p, cx.on(act(action))))
 }
 
+/// `button`, sending first the monitor the window is on: the new machine takes its refresh rate.
+fn on_monitor_button(
+    cx: &PageCx,
+    id: &'static str,
+    label: &str,
+    kind: BtnKind,
+    enabled: bool,
+    action: NewMachineAction,
+) -> Div {
+    let emit = (cx.emit)();
+    div().child(clickable_btn(id, label, kind, enabled, cx.p, move |_, window, app| {
+        if let Some(display) = window.display(app) {
+            let place = display.bounds();
+            let at = |pixels: gpui::Pixels| f32::from(pixels).round() as i32;
+            let bounds =
+                [at(place.origin.x), at(place.origin.y), at(place.size.width), at(place.size.height)];
+            let uuid = display.uuid().map(|uuid| uuid.to_string()).unwrap_or_default();
+            emit(act(NewMachineAction::OnMonitor { uuid, bounds }), window, app);
+        }
+        emit(act(action.clone()), window, app);
+    }))
+}
+
 /// Buttons side by side, for a row's end.
 fn buttons(items: impl IntoIterator<Item = Div>) -> AnyElement {
     div().flex().items_center().gap(px(6.0)).children(items).into_any_element()
@@ -56,6 +94,17 @@ fn dim(text: &str, cx: &PageCx) -> Div {
 
 /// The sheet every page of the area is drawn on: a heading, what scrolls, and the buttons under it.
 fn sheet(id: &'static str, heading: Div, body: Div, bar: Div, cx: &PageCx) -> Div {
+    sized_sheet(id, (SHEET_WIDTH, SHEET_HEIGHT), heading, body, bar, cx)
+}
+
+fn sized_sheet(
+    id: &'static str,
+    (width, height): (f32, f32),
+    heading: Div,
+    body: Div,
+    bar: Div,
+    cx: &PageCx,
+) -> Div {
     let p = cx.p;
     let scroll = div()
         .id(SharedString::from(format!("{id}-scroll")))
@@ -70,8 +119,8 @@ fn sheet(id: &'static str, heading: Div, body: Div, bar: Div, cx: &PageCx) -> Di
         .child(body);
     let sheet = div()
         .id(id)
-        .w(px(SHEET_WIDTH))
-        .h(px(SHEET_HEIGHT))
+        .w(px(width))
+        .h(px(height))
         .max_h_full()
         .rounded(px(14.0))
         .bg(p.modal_bg)
@@ -218,7 +267,7 @@ fn recipe_viewer(viewer: &RecipeViewerVm, cx: &PageCx) -> Div {
         .border_color(p.border)
         .p(px(12.0))
         .text_size(px(12.0))
-        .font_family("monospace")
+        .font_family(crate::theme::monospace_family())
         .text_color(p.text)
         .child(viewer.text.clone());
     let mut items = Vec::new();
@@ -243,5 +292,5 @@ fn recipe_viewer(viewer: &RecipeViewerVm, cx: &PageCx) -> Div {
             NewMachineAction::ViewerClose,
         )),
     }
-    sheet("nm-viewer", heading(None, &viewer.title, "", cx), text, bar(items), cx)
+    sized_sheet("nm-viewer", VIEWER_SIZE, heading(None, &viewer.title, "", cx), text, bar(items), cx)
 }

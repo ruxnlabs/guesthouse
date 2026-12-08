@@ -16,9 +16,9 @@ use guesthouse_app_core::lean::what_it_does;
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::recipe::{Fitted, Usual};
 use guesthouse_app_core::scan_exclusions;
-use guesthouse_ui::PathKind;
 use guesthouse_ui::areas::new_machine::{NewMachineAction, NewMachineField};
 use guesthouse_ui::areas::storage::StorageAction;
+use guesthouse_ui::{PathKind, TabId};
 use plan::{Described, Facts, Plan, Source};
 use std::path::{Path, PathBuf};
 
@@ -34,6 +34,9 @@ pub struct NewMachineState {
     pub dialog: Option<Dialog>,
     pub setup: Option<setup::Setup>,
     pub viewer: Option<Viewer>,
+    /// Machines All Settings made that have not started yet: until their first start they take drives,
+    /// as GTK's draft settings did. Only for this run of the app.
+    pub unstarted: std::collections::HashSet<String>,
 }
 
 impl std::fmt::Debug for NewMachineState {
@@ -134,7 +137,14 @@ pub fn act(app: &mut App, action: NewMachineAction) {
             return create::make(app);
         }
         A::Cancel => return cancel(app),
-        A::Create => return create::create(app),
+        A::Create => return create::create(app, false),
+        A::AllSettings => return create::create(app, true),
+        A::OnMonitor { uuid, bounds } => {
+            if let Some(dialog) = app.areas.new_machine.dialog.as_mut() {
+                dialog.monitor = Some((uuid, bounds));
+            }
+            return;
+        }
         A::ChooseDisc => return choose(app, false, PathFor::Disc),
         A::ChooseImage => return choose(app, true, PathFor::Image),
         A::ChoosePlace => return choose(app, true, PathFor::Place),
@@ -180,6 +190,8 @@ pub fn act(app: &mut App, action: NewMachineAction) {
         }
         A::ToggleRemoteDesktop => dialog.remote_desktop = !dialog.remote_desktop,
         A::ToggleSsh => dialog.ssh = !dialog.ssh,
+        A::TogglePassword => dialog.show_password = !dialog.show_password,
+        A::ExplainPlay => dialog.play_open = !dialog.play_open,
         A::ToggleLean => {
             dialog.lean = !dialog.lean;
             dialog.lean_from_recipe = false;
@@ -428,14 +440,21 @@ pub fn took(app: &mut App, msg: NewMachineMsg) {
 fn made_it(app: &mut App, made: Result<(Box<Machine>, Option<&'static str>), String>) {
     match made {
         Ok((machine, action)) => {
-            app.areas.new_machine.dialog = None;
+            let then_settings =
+                app.areas.new_machine.dialog.take().is_some_and(|dialog| dialog.then_settings);
             let id = machine.id.clone();
             if app.entry(&id).is_none() {
                 app.machines.push(LibraryEntry::new(*machine));
             }
             app.selected = Some(id.clone());
-            if let Some(action) = action {
-                app.launch_on(&id, action);
+            match action {
+                // From All Settings: the machine's own settings, from their first tab.
+                None if then_settings => {
+                    app.tab = TabId::Overview;
+                    app.areas.new_machine.unstarted.insert(id);
+                }
+                None => {}
+                Some(action) => app.launch_on(&id, action),
             }
         }
         Err(problem) => {

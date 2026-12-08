@@ -4,21 +4,26 @@
 mod ask;
 
 use super::PageCx;
+use super::display_view::rows::{Explain, RowText, row};
 use super::storage::{StorageAction, StorageArea, StorageAsk};
 use crate::components::{BtnKind, card, card_header, clickable_btn, setting_row, toggle_switch};
 use crate::model::{TabId, UiAction};
-use gpui::{AnyElement, Div, FontWeight, IntoElement, ParentElement, SharedString, Styled, div, px};
+use gpui::{
+    AnyElement, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, px,
+};
 
 /// Adds the area's cards for `tab` to `out`, below the tab's own.
 pub(crate) fn sections(tab: TabId, area: &StorageArea, cx: &PageCx, out: &mut Vec<AnyElement>) {
     let asking = area.asking.as_ref();
+    let open = area.explained.as_deref();
     match tab {
         TabId::Overview => {
             if let Some(disk) = &area.disk {
                 out.push(disk_card(disk, asking, cx).into_any_element());
             }
             if let Some(copies) = &area.copies {
-                out.push(copies_card(copies, asking, cx).into_any_element());
+                out.push(copies_card(copies, asking, open, cx).into_any_element());
             }
         }
         TabId::Storage => {
@@ -26,13 +31,13 @@ pub(crate) fn sections(tab: TabId, area: &StorageArea, cx: &PageCx, out: &mut Ve
                 out.push(disc_card(disc, cx).into_any_element());
             }
             if let Some(drives) = &area.drives {
-                out.push(drives_card(drives, asking, cx).into_any_element());
+                out.push(drives_card(drives, asking, open, cx).into_any_element());
             }
             if let Some(disks) = &area.extra_disks {
-                out.push(extra_disks_card(disks, asking, cx).into_any_element());
+                out.push(extra_disks_card(disks, asking, open, cx).into_any_element());
             }
             if let Some(snapshots) = &area.snapshots {
-                out.push(snapshots_card(snapshots, asking, cx).into_any_element());
+                out.push(snapshots_card(snapshots, asking, open, cx).into_any_element());
             }
         }
         _ => {}
@@ -60,15 +65,63 @@ fn buttons(items: impl IntoIterator<Item = Div>) -> AnyElement {
     div().flex().items_center().gap(px(6.0)).children(items).into_any_element()
 }
 
-/// A card's title with its buttons at the right.
-fn header_with(title: &str, cx: &PageCx, items: impl IntoIterator<Item = Div>) -> Div {
-    div()
-        .w_full()
+/// A card's title with, as GTK's group headers have, an info button before its buttons, and the
+/// explanation under it while it is open.
+fn header_with_info(
+    title: &str,
+    (id, text): (&'static str, &str),
+    open: Option<&str>,
+    cx: &PageCx,
+    items: impl IntoIterator<Item = Div>,
+) -> Div {
+    let p = cx.p;
+    let shown = open == Some(id);
+    let dot = div()
+        .id(id)
+        .w(px(17.0))
+        .h(px(17.0))
+        .rounded_full()
+        .border_1()
+        .border_color(if shown { p.accent } else { p.border_strong })
+        .bg(if shown { p.accent_bg } else { p.surface0 })
         .flex()
         .items_center()
-        .justify_between()
-        .child(card_header(title, None, cx.p))
-        .child(buttons(items))
+        .justify_center()
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(if shown { p.text } else { p.subtext })
+        .cursor(CursorStyle::PointingHand)
+        .on_click(cx.on(act(StorageAction::Explain(id.to_owned()))))
+        .child("i");
+    let end = div().flex().items_center().gap(px(8.0)).child(dot).child(buttons(items));
+    let header =
+        div().w_full().flex().items_center().justify_between().child(card_header(title, None, p)).child(end);
+    let mut out = div().w_full().flex().flex_col().gap(px(8.0)).child(header);
+    if shown {
+        out = out.child(
+            div()
+                .w_full()
+                .rounded(px(8.0))
+                .bg(p.surface0)
+                .px(px(10.0))
+                .py(px(8.0))
+                .text_size(px(12.0))
+                .text_color(p.subtext)
+                .child(text.to_owned()),
+        );
+    }
+    out
+}
+
+/// A row with an info button after its title, as GTK's rows with `explain` have.
+fn row_with_info(
+    (id, title, subtitle, info): (&str, &str, &str, &str),
+    end: AnyElement,
+    open: Option<&str>,
+    cx: &PageCx,
+) -> Div {
+    let explain = Explain { open, action: &|id| act(StorageAction::Explain(id)) };
+    row(cx, RowText { id, title, subtitle, info }, &explain, Some(end), None)
 }
 
 /// The line under a card's title: what the group is, or why it can't change now.
@@ -85,9 +138,9 @@ fn disk_card(disk: &super::storage::DiskVm, asking: Option<&StorageAsk>, cx: &Pa
     let grow = disk.grow_shown.then(|| {
         button(cx, "st-grow-disk", "Grow", BtnKind::Secondary, disk.can_grow, StorageAction::AskGrowDisk)
     });
+    // GTK has the row among the machine's figures, under its name: one row, with no title of its own.
     let mut card = card(cx.p)
-        .child(card_header("Disk", None, cx.p))
-        .child(setting_row(&disk.title, &disk.subtitle, buttons(grow), cx.p))
+        .child(setting_row(&disk.title, &disk.subtitle, buttons(grow), cx.p).border_t_0().pt_0())
         .children(why(&disk.why_not, cx));
     if let Some(StorageAsk::Grow { path: None, smallest, size }) = asking {
         card = card.child(ask::grow(None, *smallest, size, cx));
@@ -107,11 +160,16 @@ fn disc_card(disc: &super::storage::DiscVm, cx: &PageCx) -> Div {
         .children(why(&disc.why_not, cx))
 }
 
-fn drives_card(drives: &super::storage::DrivesVm, asking: Option<&StorageAsk>, cx: &PageCx) -> Div {
+fn drives_card(
+    drives: &super::storage::DrivesVm,
+    asking: Option<&StorageAsk>,
+    open: Option<&str>,
+    cx: &PageCx,
+) -> Div {
     let add =
         button(cx, "st-add-drive", "Add Drive", BtnKind::Secondary, drives.can_add, StorageAction::AddDrive);
     let mut card = card(cx.p)
-        .child(header_with("Drives of This PC", cx, [add]))
+        .child(header_with_info("Drives of This PC", ("st-drives-info", DRIVES_HELP), open, cx, [add]))
         .child(note(&drives.note, cx))
         .children(why(&drives.why_not, cx));
     for (n, drive) in drives.drives.iter().enumerate() {
@@ -148,11 +206,16 @@ fn drives_card(drives: &super::storage::DrivesVm, asking: Option<&StorageAsk>, c
     }
 }
 
-fn extra_disks_card(disks: &super::storage::ExtraDisksVm, asking: Option<&StorageAsk>, cx: &PageCx) -> Div {
+fn extra_disks_card(
+    disks: &super::storage::ExtraDisksVm,
+    asking: Option<&StorageAsk>,
+    open: Option<&str>,
+    cx: &PageCx,
+) -> Div {
     let add =
         button(cx, "st-add-disk", "Add Disk", BtnKind::Secondary, disks.can_add, StorageAction::AddDisk);
     let mut card = card(cx.p)
-        .child(header_with("Virtual Disks", cx, [add]))
+        .child(header_with_info("Virtual Disks", ("st-disks-info", DISKS_HELP), open, cx, [add]))
         .child(note(&disks.note, cx))
         .children(why(&disks.why_not, cx));
     for (n, disk) in disks.disks.iter().enumerate() {
@@ -184,7 +247,12 @@ fn extra_disks_card(disks: &super::storage::ExtraDisksVm, asking: Option<&Storag
     }
 }
 
-fn snapshots_card(snaps: &super::storage::SnapshotsVm, asking: Option<&StorageAsk>, cx: &PageCx) -> Div {
+fn snapshots_card(
+    snaps: &super::storage::SnapshotsVm,
+    asking: Option<&StorageAsk>,
+    open: Option<&str>,
+    cx: &PageCx,
+) -> Div {
     let take = button(
         cx,
         "st-take-snapshot",
@@ -194,7 +262,7 @@ fn snapshots_card(snaps: &super::storage::SnapshotsVm, asking: Option<&StorageAs
         StorageAction::TakeSnapshot,
     );
     let mut card = card(cx.p)
-        .child(header_with("Snapshots", cx, [take]))
+        .child(header_with_info("Snapshots", ("st-snapshots-info", SNAPSHOTS_HELP), open, cx, [take]))
         .child(note(&snaps.note, cx))
         .children(why(&snaps.why_not, cx));
     if let Some(auto) = &snaps.auto {
@@ -205,12 +273,8 @@ fn snapshots_card(snaps: &super::storage::SnapshotsVm, asking: Option<&StorageAs
             cx.p,
             cx.on(act(StorageAction::ToggleAutoSnapshot)),
         );
-        card = card.child(setting_row(
-            "Snapshot Before Risky Changes",
-            &auto.subtitle,
-            switch.into_any_element(),
-            cx.p,
-        ));
+        let words = ("st-auto", "Snapshot Before Risky Changes", auto.subtitle.as_str(), AUTO_NOTE);
+        card = card.child(row_with_info(words, switch.into_any_element(), open, cx));
     }
     match &snaps.snapshots {
         None => card = card.child(setting_row("Reading the disk", "", div().into_any_element(), cx.p)),
@@ -235,9 +299,8 @@ fn snapshots_card(snaps: &super::storage::SnapshotsVm, asking: Option<&StorageAs
                     snaps.can_take,
                     StorageAction::AskDeleteSnapshot(snap.tag.clone()),
                 );
-                let title =
-                    if snap.automatic { format!("{} (Guesthouse's)", snap.name) } else { snap.name.clone() };
-                card = card.child(setting_row(&title, &snap.subtitle, buttons([back, delete]), cx.p));
+                // GTK marks Guesthouse's own with an icon; its subtitle says who took it.
+                card = card.child(setting_row(&snap.name, &snap.subtitle, buttons([back, delete]), cx.p));
             }
         }
     }
@@ -251,7 +314,12 @@ fn snapshots_card(snaps: &super::storage::SnapshotsVm, asking: Option<&StorageAs
     }
 }
 
-fn copies_card(copies: &super::storage::CopiesVm, asking: Option<&StorageAsk>, cx: &PageCx) -> Div {
+fn copies_card(
+    copies: &super::storage::CopiesVm,
+    asking: Option<&StorageAsk>,
+    open: Option<&str>,
+    cx: &PageCx,
+) -> Div {
     let duplicate =
         button(cx, "st-duplicate", "Duplicate…", BtnKind::Secondary, copies.can, StorageAction::Duplicate);
     let throwaway = toggle_switch(
@@ -263,13 +331,14 @@ fn copies_card(copies: &super::storage::CopiesVm, asking: Option<&StorageAsk>, c
     );
     let export = button(cx, "st-export", "Export…", BtnKind::Secondary, copies.can, StorageAction::Export);
     let mut card = card(cx.p)
-        .child(card_header("Copies", None, cx.p))
+        .child(card_header("Machine", None, cx.p))
         .children(why(&copies.why_not, cx))
         .child(setting_row("Duplicate", "A copy with a disk of its own", buttons([duplicate]), cx.p));
     if let Some(StorageAsk::Duplicate { name, cost, throwaway, throwaway_locked, delete }) = asking {
         card = card.child(ask::duplicate(name, cost.as_deref(), *throwaway, *throwaway_locked, *delete, cx));
     }
-    card = card.child(setting_row("Throwaway", THROWAWAY_TEXT, throwaway.into_any_element(), cx.p));
+    let words = ("st-throwaway-row", "Throwaway", "Starts clean every time", THROWAWAY_TEXT);
+    card = card.child(row_with_info(words, throwaway.into_any_element(), open, cx));
     if let Some(behind) = &copies.clean_state_behind {
         let refresh = button(
             cx,
@@ -279,9 +348,16 @@ fn copies_card(copies: &super::storage::CopiesVm, asking: Option<&StorageAsk>, c
             copies.can,
             StorageAction::RefreshCleanState,
         );
-        card = card.child(setting_row("Clean State", behind, buttons([refresh]), cx.p));
+        // GTK says what Refresh does in the button's tooltip.
+        card = card.child(row_with_info(
+            ("st-clean", "Clean State", behind, REFRESH_NOTE),
+            buttons([refresh]),
+            open,
+            cx,
+        ));
     }
-    card.child(setting_row("Export", EXPORT_NOTE, buttons([export]), cx.p))
+    let words = ("st-export-row", "Export", "One file, with its password inside", EXPORT_NOTE);
+    card.child(row_with_info(words, buttons([export]), open, cx))
 }
 
 /// The GTK app's longer words for Throwaway and Export, which it shows behind an info button.
@@ -289,8 +365,21 @@ pub(crate) const THROWAWAY_TEXT: &str = "Starts clean every time, and what it wr
                                          shuts down. Its shared folder and host drives keep what is written to them.";
 const EXPORT_NOTE: &str = "One file with its disk and settings, for Guesthouse on another PC. It holds the guest's \
                            password and agent token, so keep it as safe as the machine.";
+const REFRESH_NOTE: &str = "Starts it once with its changes kept, so NVIDIA's driver in it is brought up to this \
+                            PC's, shuts it down, and makes that its clean state. If that fails, the old one stays.";
 
 /// A small bold line, for a question's title.
 pub(crate) fn strong(text: &str, cx: &PageCx) -> Div {
     div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(cx.p.text).child(text.to_owned())
 }
+
+/// GTK's info texts for the Storage page's groups and the risky-change snapshot.
+const SNAPSHOTS_HELP: &str = "Snapshots live inside the disk file, which grows as the guest changes what they hold. \
+                              One keeps the disk and the firmware settings as they were.";
+const DRIVES_HELP: &str = "Whole disks of this PC. The guest can read and write all of one, and this PC can't use it \
+                           while the machine runs. Changes apply the next time the VM starts.";
+const DISKS_HELP: &str = "Additional virtual disks kept as qcow2 files. Up to 3 extra disks (including host drives) \
+                          can be attached. Snapshots and Throwaway apply to the main disk only.";
+const AUTO_NOTE: &str = "Before a start that changes Windows in a way it might not come back from, Guesthouse takes \
+                         a snapshot of its own. It replaces the last one, and yours stay. If that start fails, you \
+                         can go back to it.";

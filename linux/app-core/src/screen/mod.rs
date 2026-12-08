@@ -8,7 +8,8 @@
 //!   for as long as it runs, with its process id in it.
 //! - [`thumbnail_file`] is where the screen leaves a picture of the guest's screen, every 30 s and as
 //!   it closes, for the library to show.
-//! - [`probe_hdr`] asks a screen process whether this desktop shows HDR.
+//! - [`probe_hdr`] asks a screen process whether this desktop shows HDR, and
+//!   [`monitors::probe_monitors`] what its monitors are and how fast each refreshes.
 //! - [`keys`] are the screen's keys, for a front end to name in its settings.
 //!
 //! The screen asks the app for what is the app's in the other direction, by starting the app with
@@ -16,6 +17,7 @@
 
 pub mod app_request;
 pub mod keys;
+pub mod monitors;
 pub mod open_mark;
 
 pub use open_mark::{ask_to_close, is_open};
@@ -118,8 +120,13 @@ pub fn probe_hdr(context: &Context) -> ScreenHdr {
 }
 
 fn probe_hdr_with(program: &std::path::Path, wait: Duration) -> Option<ScreenHdr> {
+    read_hdr_line(&probe(program, PROBE_HDR, wait)?)
+}
+
+/// What a screen process started with the probe `argument` prints, if it ends within `wait`.
+fn probe(program: &std::path::Path, argument: &str, wait: Duration) -> Option<String> {
     let mut child = Command::new(program)
-        .arg(PROBE_HDR)
+        .arg(argument)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -136,7 +143,7 @@ fn probe_hdr_with(program: &std::path::Path, wait: Duration) -> Option<ScreenHdr
     }
     let mut text = String::new();
     child.stdout.take()?.take(PROBE_MOST_BYTES).read_to_string(&mut text).ok()?;
-    read_hdr_line(&text)
+    Some(text)
 }
 
 #[cfg(test)]
