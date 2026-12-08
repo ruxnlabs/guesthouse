@@ -139,6 +139,12 @@ pub fn act(app: &mut App, action: NewMachineAction) {
         A::Cancel => return cancel(app),
         A::Create => return create::create(app, false),
         A::AllSettings => return create::create(app, true),
+        A::OnMonitor { uuid, bounds } => {
+            if let Some(dialog) = app.areas.new_machine.dialog.as_mut() {
+                dialog.monitor = Some((uuid, bounds));
+            }
+            return;
+        }
         A::ChooseDisc => return choose(app, false, PathFor::Disc),
         A::ChooseImage => return choose(app, true, PathFor::Image),
         A::ChoosePlace => return choose(app, true, PathFor::Place),

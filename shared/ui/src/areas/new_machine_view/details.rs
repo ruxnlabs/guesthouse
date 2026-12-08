@@ -1,7 +1,7 @@
 //! New Machine's second step: what the disc or system makes, its disc or image, the machine's sizes and
 //! where its disk goes, its card, the account, remote access, lean Windows and the recipe.
 
-use super::{bar, button, buttons, dim, group, heading, sheet};
+use super::{bar, button, buttons, dim, group, heading, on_monitor_button, sheet};
 use crate::areas::PageCx;
 use crate::areas::new_machine::{
     AccountVm, DetailsVm, NewMachineAction, NewMachineDialogVm, NewMachineField, NumberVm,
@@ -97,8 +97,14 @@ pub(super) fn page(dialog: &NewMachineDialogVm, details: &DetailsVm, cx: &PageCx
         button(cx, "nm-cancel", "Cancel", BtnKind::Secondary, !dialog.creating, NewMachineAction::Cancel);
     let back = button(cx, "nm-back", "‹ Back", BtnKind::Ghost, !dialog.creating, NewMachineAction::Back);
     let label = if dialog.creating { "Creating…" } else { "Create" };
-    let create =
-        button(cx, "nm-create", label, BtnKind::Primary, dialog.can_create, NewMachineAction::Create);
+    let create = on_monitor_button(
+        cx,
+        "nm-create",
+        label,
+        BtnKind::Primary,
+        dialog.can_create,
+        NewMachineAction::Create,
+    );
     let mut under = div().w_full().flex().flex_col().gap(px(8.0));
     if let Some(note) = &dialog.note {
         under = under.child(dim(note, cx));
@@ -207,8 +213,14 @@ fn hardware(details: &DetailsVm, can_create: bool, cx: &PageCx) -> Div {
         NewMachineAction::ChoosePlace,
     ));
     rows.push(setting_row("Disk Location", &details.place, buttons(place), cx.p));
-    let open =
-        button(cx, "nm-all-settings", "Open", BtnKind::Secondary, can_create, NewMachineAction::AllSettings);
+    let open = on_monitor_button(
+        cx,
+        "nm-all-settings",
+        "Open",
+        BtnKind::Secondary,
+        can_create,
+        NewMachineAction::AllSettings,
+    );
     rows.push(setting_row("All Settings", ALL_SETTINGS, buttons(vec![open]), cx.p));
     if let Some((labels, chosen, note)) = &details.cards {
         let chips =

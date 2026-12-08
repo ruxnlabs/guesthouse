@@ -2,6 +2,7 @@
 //! it (`guesthouse_app_core::screen`); `guesthouse --app-windows` and `--app` hand over to it.
 
 use guesthouse_app_core::screen::PROBE_HDR;
+use guesthouse_app_core::screen::monitors::PROBE_MONITORS;
 use guesthouse_screen::viewer::app_windows;
 use guesthouse_screen::{application, gdk_flags, gpu_reset};
 use std::env;
@@ -40,6 +41,9 @@ fn main() -> gtk::glib::ExitCode {
     }
     if arguments == [PROBE_HDR] {
         return application::probe_hdr();
+    }
+    if arguments == [PROBE_MONITORS] {
+        return application::probe_monitors();
     }
     let restart = env::var(gpu_reset::VARIABLE).ok().and_then(|note| gpu_reset::Restart::from_value(&note));
     // SAFETY: nothing else is running yet. Taken out so that nothing the screen starts gets it.

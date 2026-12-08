@@ -60,6 +60,29 @@ fn button(
     div().child(clickable_btn(id, label, kind, enabled, cx.p, cx.on(act(action))))
 }
 
+/// `button`, sending first the monitor the window is on: the new machine takes its refresh rate.
+fn on_monitor_button(
+    cx: &PageCx,
+    id: &'static str,
+    label: &str,
+    kind: BtnKind,
+    enabled: bool,
+    action: NewMachineAction,
+) -> Div {
+    let emit = (cx.emit)();
+    div().child(clickable_btn(id, label, kind, enabled, cx.p, move |_, window, app| {
+        if let Some(display) = window.display(app) {
+            let place = display.bounds();
+            let at = |pixels: gpui::Pixels| f32::from(pixels).round() as i32;
+            let bounds =
+                [at(place.origin.x), at(place.origin.y), at(place.size.width), at(place.size.height)];
+            let uuid = display.uuid().map(|uuid| uuid.to_string()).unwrap_or_default();
+            emit(act(NewMachineAction::OnMonitor { uuid, bounds }), window, app);
+        }
+        emit(act(action.clone()), window, app);
+    }))
+}
+
 /// Buttons side by side, for a row's end.
 fn buttons(items: impl IntoIterator<Item = Div>) -> AnyElement {
     div().flex().items_center().gap(px(6.0)).children(items).into_any_element()

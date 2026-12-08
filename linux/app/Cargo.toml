@@ -39,6 +39,8 @@ serde_json = "1"
 serde = "1"
 # A snapshot's time as GTK's settings write it, in this PC's zone.
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+# The monitor a window is on: GPUI names a Wayland output only by a v5 UUID of its connector's name.
+uuid = { version = "1", features = ["v5"] }
 
 [lints]
 workspace = true

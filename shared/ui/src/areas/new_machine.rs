@@ -208,6 +208,12 @@ pub enum NewMachineAction {
     Create,
     /// "All Settings": makes the machine without starting it, and shows its settings.
     AllSettings,
+    /// The monitor the window is on, sent just before Create or All Settings, for the machine's
+    /// refresh rate: GPUI's name for it, a UUID, and where it is, in logical pixels.
+    OnMonitor {
+        uuid: String,
+        bounds: [i32; 4],
+    },
     ViewerYes,
     ViewerClose,
     /// "Run Setup Again", from the main menu.

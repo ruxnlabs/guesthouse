@@ -15,6 +15,7 @@ use guesthouse_app_core::machine::{Kind, Machine};
 use guesthouse_app_core::macos_setup::{NewMac, create_macos};
 use guesthouse_app_core::recipe::{Chosen, Entry, SettingsAsked, Source as RecipeSource, Usual, fit};
 use guesthouse_app_core::remote_access::Access;
+use guesthouse_app_core::screen::monitors::Monitor;
 use guesthouse_app_core::settings::max_vram_gib_for;
 use guesthouse_app_core::setup::amd_driver::{read_amd_installer, unpack_amd};
 use guesthouse_app_core::setup::driver::Extraction;
@@ -130,12 +131,14 @@ pub fn make(app: &mut App) {
                 access: Access { remote_desktop: Some(dialog.remote_desktop), ssh: Some(dialog.ssh) },
             };
             let entry = dialog.chosen_recipe().cloned();
+            let monitor = dialog.monitor.clone();
             let lean = windows && dialog.lean;
             let skipped = match &entry {
                 Some(entry) if windows && dialog.skip_scanning => entry.recipe.scan_exclusions.clone(),
                 _ => Vec::new(),
             };
             Box::new(move |context| {
+                let new = NewMachine { refresh_hz: monitor_hz(context, monitor.as_ref()), ..new };
                 let extras = extras(context, kind, &new, entry, card.as_ref());
                 let extras = Extras { lean, scan_exclusions: skipped, ..extras };
                 let made = create_with(context, &new, &extras)?;
@@ -151,6 +154,24 @@ pub fn make(app: &mut App) {
             .map_err(|failure| failure.0);
         Message::NewMachine(NewMachineMsg::Made(made))
     });
+}
+
+/// The refresh rate of the monitor the window was on, in whole hertz, as GTK gave it. GPUI names
+/// that monitor but gives no rate, so a screen process reads the desktop's monitors with GDK, and the
+/// one is found by its connector, or on X11, where GPUI's names are blank, by where it is. `None`,
+/// and the machine's usual rate, when it can't be told.
+fn monitor_hz(context: &Context, monitor: Option<&(String, [i32; 4])>) -> Option<u32> {
+    let (name, bounds) = monitor?;
+    window_hz(&guesthouse_app_core::screen::monitors::probe_monitors(context), name, bounds)
+}
+
+fn window_hz(monitors: &[Monitor], name: &str, bounds: &[i32; 4]) -> Option<u32> {
+    let named = |m: &&Monitor| {
+        !m.connector.is_empty()
+            && uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, m.connector.as_bytes()).to_string() == name
+    };
+    let placed = |m: &&Monitor| [m.x, m.y, m.width, m.height] == *bounds;
+    monitors.iter().find(named).or_else(|| monitors.iter().find(placed))?.hz()
 }
 
 /// The video memory cap is the one setting here that has no row, so it comes from the recipe, held to
@@ -239,4 +260,28 @@ pub fn unpack(app: &mut App, path: String) {
         };
         Message::NewMachine(NewMachineMsg::Unpacked(unpacked.map(|_| ()).map_err(|failure| failure.0)))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_s_monitor_is_found_by_gpui_s_name_for_it_or_by_where_it_is() {
+        let monitor = |connector: &str, x, millihertz| Monitor {
+            connector: connector.into(),
+            x,
+            y: 0,
+            width: 1500,
+            height: 1700,
+            millihertz,
+        };
+        let monitors = [monitor("DP-1", 0, 59_951), monitor("Meta-0", 1500, 143_981)];
+        // GPUI's name on Wayland: a v5 UUID of the connector's, here Meta-0's.
+        assert_eq!(window_hz(&monitors, "2b249baa-f138-5183-8ce5-d5e5e3408933", &[0, 0, 0, 0]), Some(144));
+        // X11's is blank in GPUI: the place says which.
+        let nil = uuid::Uuid::nil().to_string();
+        assert_eq!(window_hz(&monitors, &nil, &[0, 0, 1500, 1700]), Some(60));
+        assert_eq!(window_hz(&monitors, &nil, &[9, 9, 9, 9]), None);
+    }
 }
