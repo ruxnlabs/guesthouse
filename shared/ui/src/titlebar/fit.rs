@@ -164,6 +164,8 @@ mod tests {
         }
     }
 
+    // A Linux window: on Windows the caption strip's width does not follow the button layout.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_default_window_keeps_one_row() {
         let close = ButtonLayout { left: vec![], right: vec![WindowButton::Close] };
