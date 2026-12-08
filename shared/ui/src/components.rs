@@ -189,14 +189,9 @@ pub fn toggle_switch(
     p: &Palette,
     on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
-    let track_bg = if !enabled {
-        p.surface0
-    } else if checked {
-        p.accent
-    } else {
-        p.surface1
-    };
-    let knob_bg = if checked && enabled { p.on_accent } else { p.text };
+    // A disabled switch keeps its on and off colours, dimmed, so on still reads as on.
+    let track_bg = if checked { p.accent } else { p.surface1 };
+    let knob_bg = if checked { p.on_accent } else { p.text };
 
     let mut track = div()
         .id(id.into())
@@ -208,7 +203,8 @@ pub fn toggle_switch(
         .flex()
         .items_center()
         .when(checked, |d| d.justify_end())
-        .child(div().w(px(16.0)).h(px(16.0)).rounded_full().bg(knob_bg));
+        .child(div().w(px(16.0)).h(px(16.0)).rounded_full().bg(knob_bg))
+        .when(!enabled, |d| d.opacity(0.45));
 
     if enabled {
         track = track.cursor(CursorStyle::PointingHand).on_click(on_click);

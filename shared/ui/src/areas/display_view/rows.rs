@@ -50,6 +50,12 @@ pub(crate) fn titled_card(cx: &PageCx, title: &str, note: &str) -> Div {
     out
 }
 
+/// The first row of a card with no title: a row draws a divider above itself, which only parts
+/// it from a title or another row, so here it goes.
+pub(crate) fn first_row(row: Div) -> Div {
+    row.border_t_0().pt(px(0.0))
+}
+
 /// A line under a card's rows: a note, or a problem in the card's own words.
 pub(crate) fn card_line(cx: &PageCx, text: &str, is_error: bool) -> Div {
     let p = cx.p;

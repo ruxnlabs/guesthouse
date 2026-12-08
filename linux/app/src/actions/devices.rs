@@ -65,6 +65,8 @@ pub enum DevicesMsg {
     LauncherChanged(Result<(), String>),
     /// An Open of the program with this app id finished, or why it didn't.
     AppOpened(String, Result<(), String>),
+    /// A line went to the log; nothing to do.
+    Logged,
 }
 
 /// What a chooser it opened was for (`App::choose_paths`).
@@ -245,6 +247,7 @@ pub fn took(app: &mut App, msg: DevicesMsg) {
         DevicesMsg::AppsSwitched(done) => apps::switched(app, done),
         DevicesMsg::LauncherChanged(done) => apps::launcher_changed(app, done),
         DevicesMsg::AppOpened(app_id, done) => apps::opened(app, &app_id, done),
+        DevicesMsg::Logged => {}
         DevicesMsg::UsbChanged(done) => {
             if let Err(problem) = done {
                 app.problem(problem);

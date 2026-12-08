@@ -57,6 +57,10 @@ pub fn apps(machine: &Machine, state: &AppsState) -> AppsVm {
     if body == Body::MachineOff {
         vm.message = Some(page::off_note(name));
     }
+    // The GTK app said it in each Open's tooltip.
+    if body == Body::NeedsRestart {
+        vm.message = Some(page::OPEN_WAITS.to_owned());
+    }
     if shown.rows.is_empty() {
         let text =
             if body == Body::MachineOff { page::off_and_none(name) } else { page::nothing_found(name) };

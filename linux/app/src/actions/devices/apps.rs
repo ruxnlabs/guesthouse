@@ -14,6 +14,7 @@ use guesthouse_app_core::app_windows::page::{self, Body, Found, Look, Row, Situa
 use guesthouse_app_core::app_windows::{is_on, running_machine_has_forward, set_on};
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::headless::{Opening, ViewerProcess, look, open_program};
+use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::{Kind, Machine};
 use guesthouse_app_core::tasks::{State, Status, slot_of};
 use guesthouse_app_core::{Failure, screen, slots};
@@ -74,6 +75,8 @@ pub struct AppsState {
     pub opening: HashSet<String>,
     /// The switch is being written.
     pub switching: bool,
+    /// The last problem written to the log, so that one that stays is written once.
+    logged: Option<String>,
 }
 
 /// What a read came to.
@@ -187,10 +190,21 @@ pub fn took(app: &mut App, read: AppsRead) {
     match read.looked {
         Some(None) => {
             apps.problem = None;
+            apps.logged = None;
             apps.retries = 0;
         }
         Some(Some(look)) => {
             apps.problem = page::look_problem(&name, &look);
+            if let Some((text, _)) = &apps.problem
+                && apps.logged.as_ref() != Some(text)
+            {
+                apps.logged = Some(text.clone());
+                let line = format!("apps page: {text}");
+                app.jobs.spawn("log apps page", move |context| {
+                    let _ = write_log(context, &line);
+                    Message::Devices(DevicesMsg::Logged)
+                });
+            }
             apps.retries += 1;
             if apps.problem.as_ref().is_some_and(|(_, again)| *again) {
                 apps.wait = Some((RETRY_FIRST * apps.retries).min(RETRY_MOST));
@@ -347,4 +361,50 @@ fn start_viewer(context: &Context, machine: &Machine) -> guesthouse_app_core::Re
         .spawn()
         .map_err(|error| Failure(format!("The app windows viewer could not be started: {error}.")))?;
     Ok(Box::new(Started(child)))
+}
+
+/// A whole PNG of one colour, `side` pixels each way, for the preview's and the tests' icons: a
+/// header, the rows uncompressed in one stored deflate block, and the end.
+#[cfg(any(test, feature = "preview"))]
+pub fn solid_png(side: u32, rgba: [u8; 4]) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+    let chunk = |name: &[u8; 4], body: &[u8]| {
+        let mut checked = name.to_vec();
+        checked.extend(body);
+        let mut out = u32::try_from(body.len()).unwrap_or(0).to_be_bytes().to_vec();
+        out.extend(&checked);
+        out.extend(crc32(&checked).to_be_bytes());
+        out
+    };
+    // Each row: no filter, then its pixels.
+    let row: Vec<u8> = std::iter::once(0).chain((0..side).flat_map(|_| rgba)).collect();
+    let raw = row.repeat(side as usize);
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in &raw {
+        a = (a + u32::from(*byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    let length = u16::try_from(raw.len()).unwrap_or(u16::MAX);
+    let mut data = vec![0x78, 0x01, 0x01];
+    data.extend(length.to_le_bytes());
+    data.extend((!length).to_le_bytes());
+    data.extend(&raw);
+    data.extend(((b << 16) | a).to_be_bytes());
+    let mut header = side.to_be_bytes().to_vec();
+    header.extend(side.to_be_bytes());
+    header.extend([8, 6, 0, 0, 0]);
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    png.extend(chunk(b"IHDR", &header));
+    png.extend(chunk(b"IDAT", &data));
+    png.extend(chunk(b"IEND", &[]));
+    png
 }

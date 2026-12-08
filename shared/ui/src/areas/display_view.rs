@@ -4,12 +4,12 @@
 
 pub(crate) mod rows;
 
-use super::PageCx;
 use super::display::{CardVm, DisplayAction, DisplayArea, DisplayRow};
+use super::{Cards, PageCx, place};
 use crate::areas::display::RateVm;
 use crate::model::{TabId, UiAction};
 use crate::text_input::TextFieldId;
-use gpui::{AnyElement, Div, IntoElement, ParentElement, Styled, div, px};
+use gpui::{Div, IntoElement, ParentElement, Styled, div, px};
 use rows::{Explain, RowText, card_line, choice_row, note_row, row, switch_row, titled_card};
 
 fn act(action: DisplayAction) -> UiAction {
@@ -21,25 +21,25 @@ fn explain_action(id: String) -> UiAction {
 }
 
 /// Adds the area's cards for `tab` to `out`, below the tab's own.
-pub(crate) fn sections(tab: TabId, area: &DisplayArea, cx: &PageCx, out: &mut Vec<AnyElement>) {
+pub(crate) fn sections(tab: TabId, area: &DisplayArea, cx: &PageCx, out: &mut Cards) {
     let explain = Explain { open: area.explained.as_deref(), action: &explain_action };
     match tab {
         TabId::Display => {
             if area.screen.is_some() || area.rate.is_some() || !area.display_rows.is_empty() {
-                out.push(display_card(area, cx, &explain).into_any_element());
+                out.push(Cards::UNPLACED, display_card(area, cx, &explain));
             }
             if let Some(viewer) = &area.viewer {
-                out.push(card_of(viewer, cx, &explain).into_any_element());
+                out.push(Cards::UNPLACED, card_of(viewer, cx, &explain));
             }
         }
         TabId::Overview => {
             if let Some(gpu) = &area.gpu {
-                out.push(card_of(gpu, cx, &explain).into_any_element());
+                out.push(place::OVERVIEW_GPU, card_of(gpu, cx, &explain));
             }
         }
         TabId::Advanced => {
             if let Some(graphics) = &area.graphics {
-                out.push(card_of(graphics, cx, &explain).into_any_element());
+                out.push(place::ADVANCED_GRAPHICS, card_of(graphics, cx, &explain));
             }
         }
         _ => {}

@@ -38,8 +38,12 @@ const LEAN_NOTE: &str =
 const JAIL_NOTE: &str = "Only on a PC whose kernel has no Landlock, where QEMU and the daemon then run as you with \
                          nothing around them. Without it, a machine doesn't start there. A guest that broke out \
                          would have your account. The machine's row says so while it runs.";
-/// What a disabled Run Again would say in the GTK app's tooltip, said under the rows here.
+/// What a disabled Run Again said in the GTK app's tooltip, said over the rows here: each row's own
+/// when it is the only one, else one for all.
 const NOT_RUNNING: &str = "The machine has to be running for these: they run in the guest.";
+const RECIPE_NOT_RUNNING: &str = "The machine has to be running: the steps run in the guest.";
+const LEAN_NOT_RUNNING: &str = "The machine has to be running: this runs in the guest.";
+const SCAN_NOT_RUNNING: &str = "The machine has to be running: Defender's setting is in the guest.";
 
 pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
     let (machine, status) = (&entry.machine, &entry.status);
@@ -191,14 +195,14 @@ fn guest(
         row.buttons.push(button("Copy Path", DevicesAction::Copy(file), true));
         rows.push(DevicesRow::Note(row));
     }
-    let mut needs_running = false;
+    let mut needs_running: Vec<&str> = Vec::new();
     if let Some(recipe) = facts.and_then(|facts| facts.recipe.as_ref()) {
         let mut row = note("recipe", &recipe.name, &recipe.said, "");
         row.block = Some(recipe.runs.clone());
         row.buttons.push(button("Show", DevicesAction::Explain("recipe".to_owned()), true));
         row.buttons.push(button("Run Again", DevicesAction::RunRecipeAgain, running));
         rows.push(DevicesRow::Note(row));
-        needs_running = true;
+        needs_running.push(RECIPE_NOT_RUNNING);
     }
     if let Some(done) = facts.and_then(|facts| facts.lean.as_ref()) {
         let mut row = note("lean", "Lean Windows", done.as_deref().unwrap_or(LEAN_SHORT), LEAN_NOTE);
@@ -206,15 +210,20 @@ fn guest(
         row.buttons.push(button("Show", DevicesAction::Explain("lean".to_owned()), true));
         row.buttons.push(button("Run Again", DevicesAction::RunLeanAgain, running));
         rows.push(DevicesRow::Note(row));
-        needs_running = true;
+        needs_running.push(LEAN_NOT_RUNNING);
     }
     if let Some(said) = facts.and_then(|facts| facts.scanning.as_ref()) {
         let mut row = note("scanning", "Virus Scanning", said, "");
         row.buttons.push(button("Scan Them Again", DevicesAction::ScanAgain, running));
         rows.push(DevicesRow::Note(row));
-        needs_running = true;
+        needs_running.push(SCAN_NOT_RUNNING);
     }
-    let note = if needs_running && !running { NOT_RUNNING.to_owned() } else { String::new() };
+    let note = match needs_running[..] {
+        _ if running => String::new(),
+        [] => String::new(),
+        [only] => only.to_owned(),
+        _ => NOT_RUNNING.to_owned(),
+    };
     (!rows.is_empty()).then(|| CardVm { title: "Guest".to_owned(), note, rows })
 }
 

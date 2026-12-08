@@ -4,7 +4,7 @@
 
 use super::Stage;
 use crate::actions::devices::Asked;
-use crate::actions::devices::apps::AppsShown;
+use crate::actions::devices::apps::{AppsShown, solid_png};
 use crate::actions::devices::facts::{DevicesFacts, RecipeFacts};
 use crate::actions::devices::usb::UsbFacts;
 use crate::app::App;
@@ -17,6 +17,8 @@ pub const STAGES: &[Stage] = &[
     ("devices-overview", |app| {
         app.tab = TabId::Overview;
         made_up(app, "w11");
+        // The GPU card too, to see where the areas' cards sit against each other.
+        super::display::made_up(app, "w11");
         app.areas.devices.explained = Some("recipe".into());
     }),
     ("devices-running", |app| {
@@ -93,6 +95,14 @@ pub const STAGES: &[Stage] = &[
             row("Steam Uninstall", 0, false, true),
         ];
         app.areas.devices.apps.opening.insert(rows[3].app_id.clone());
+        // Three of them with icons, as the guest sends them, and the others with none.
+        let colours = [[0xf9, 0xc2, 0x2e, 0xff], [0x2b, 0x8a, 0xe2, 0xff], [0x1b, 0x28, 0x38, 0xff]];
+        let images = rows
+            .iter()
+            .take(3)
+            .zip(colours)
+            .map(|(row, colour)| (row.app_id.clone(), guesthouse_ui::png_image(solid_png(32, colour))))
+            .collect();
         app.areas.devices.apps.shown = Some(AppsShown {
             machine: "w11".into(),
             on: true,
@@ -100,8 +110,35 @@ pub const STAGES: &[Stage] = &[
             state: State::Running,
             entries: 2,
             rows,
-            images: Default::default(),
+            images,
             found: Some(Found { apps: Vec::new(), windows: Vec::new() }),
+        });
+    }),
+    ("devices-apps-restart", |app| {
+        app.tab = TabId::Apps;
+        if let Some(entry) = app.entry_mut("w11") {
+            entry.status.state = State::Running;
+            entry.status.slot = Some(1);
+        }
+        let entry = |name: &str| Row {
+            name: name.into(),
+            program: format!("{name}.exe"),
+            start_menu: true,
+            target: format!("{name}.exe"),
+            app_id: format!("guesthouse-w11-{}", name.to_lowercase()),
+            icon: None,
+            open: None,
+            in_launcher: true,
+            minor: false,
+        };
+        app.areas.devices.apps.shown = Some(AppsShown {
+            machine: "w11".into(),
+            on: true,
+            forward: Some(false),
+            state: State::Running,
+            entries: 2,
+            rows: vec![entry("Notepad"), entry("Steam")],
+            ..AppsShown::default()
         });
     }),
     ("devices-apps-off", |app| {

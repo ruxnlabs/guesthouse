@@ -203,6 +203,9 @@ pub struct Palette {
     pub red_bg: Rgba,
     pub modal_scrim: Rgba,
     pub hover_bg: Rgba,
+    /// An inset box under a card, as the Activity Log's: darker than the card in Dark, lighter grey
+    /// in Light, so its text reads in both.
+    pub well_bg: Rgba,
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -354,6 +357,8 @@ impl Palette {
             surface1: with_alpha(t.surface1, surf0_a),
             border: with_alpha(border_rgb, border_a),
             border_strong: with_alpha(border_rgb, border_strong_a),
+            // Dark's is the 0x050507cc the Activity Log was drawn with.
+            well_bg: with_alpha(t.mantle, 0.8),
             text: with_alpha(t.text, 1.0),
             subtext: with_alpha(t.subtext, 1.0),
             muted: with_alpha(t.muted, 1.0),
