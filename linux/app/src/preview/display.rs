@@ -59,6 +59,31 @@ pub const STAGES: &[Stage] = &[
             entry.status.slot = Some(1);
         }
     }),
+    ("display-gpu-macos", |app| {
+        app.tab = TabId::Overview;
+        app.selected = Some("plain".into());
+        made_up(app, "plain");
+        if let Some(entry) = app.entry_mut("plain") {
+            entry.machine.name = "macOS".into();
+            entry.machine.opencore = "OpenCore.qcow2".into();
+        }
+    }),
+    ("display-gpu-android", |app| {
+        app.tab = TabId::Overview;
+        app.selected = Some("plain".into());
+        made_up(app, "plain");
+        if let Some(entry) = app.entry_mut("plain") {
+            entry.machine.name = "Android".into();
+            entry.machine.android_data = "android-data.qcow2".into();
+            entry.machine.android_play = true;
+        }
+        if let Some(facts) = app.areas.display.facts.as_mut() {
+            facts.render_cards = vec![
+                ("0000:01:00.0".into(), "NVIDIA GeForce RTX 5090 at 0000:01:00.0".into()),
+                ("0000:0c:00.0".into(), "Radeon AI PRO R9700 at 0000:0c:00.0".into()),
+            ];
+        }
+    }),
     ("display-advanced", |app| {
         app.tab = TabId::Advanced;
         made_up(app, "w11");
