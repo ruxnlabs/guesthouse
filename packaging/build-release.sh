@@ -498,7 +498,7 @@ daemon_features() {
     [ -z "$features" ] || printf '%s' "--features $features"
 }
 
-# What the app and the screen call in GTK and libadwaita. install.sh looks for each in the host's
+# What the screen calls in GTK and libadwaita. install.sh looks for each in the host's
 # libraries, which says exactly whether this build can run there, with no list of versions to keep up.
 write_symbol_needs() {
     for program in "$@"; do
@@ -538,13 +538,12 @@ stage_app() {
     fi
     # install.sh makes the clock helper setuid root, and a setuid program ignores $ORIGIN.
     ! readelf -d "$OUT/stage/guesthouse-clock-helper" | grep -Eq 'RPATH|RUNPATH' || die "the clock helper has an rpath."
-    # A build with HDR won't load on GTK older than 4.16, so a second one of the app and of the screen
-    # goes along for those, and install.sh keeps the ones that fit. They're the lower floor, so they're
-    # what the symbols are read from.
-    (cd "$REPO" && cargo build --release --locked -p guesthouse-app -p guesthouse-screen --no-default-features)
-    cp "$target_folder/release/guesthouse" "$OUT/stage/guesthouse-no-hdr"
+    # A screen with HDR won't load on GTK older than 4.16, so a second one goes along for those, and
+    # install.sh keeps the one that fits. It's the lower floor, so it's what the symbols are read from.
+    # The app is GPUI's and has no GTK in it.
+    (cd "$REPO" && cargo build --release --locked -p guesthouse-screen --no-default-features)
     cp "$target_folder/release/guesthouse-screen" "$OUT/stage/guesthouse-screen-no-hdr"
-    write_symbol_needs "$OUT/stage/guesthouse-no-hdr" "$OUT/stage/guesthouse-screen-no-hdr"
+    write_symbol_needs "$OUT/stage/guesthouse-screen-no-hdr"
     mkdir -p "$OUT/stage/share"
     cp "$REPO/linux/app/data/$APP_ID.desktop" "$OUT/stage/share/"
     cp -R "$REPO/linux/app/data/icons" "$OUT/stage/share/"

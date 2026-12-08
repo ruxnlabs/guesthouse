@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds a release the way it's published, each part in the image it has to be built in. QEMU and its
-# libraries take the glibc of their image, so they're built on the oldest system a release runs on. The
-# app calls little of glibc but wants a recent GTK to build with, so it's built on something newer.
+# libraries, and the app and its helpers, take the glibc of their image, so they're built on the oldest
+# system a release runs on. The payload, the AppImage and the source are put together in another.
 #
 # Usage: packaging/build-in-images.sh [--out FOLDER] [--display-driver FOLDER] [--mcp-dir FOLDER] [STAGE...]
 # The stages are build-release.sh's. It needs podman or docker and no root, and publishes nothing.
@@ -71,11 +71,12 @@ in_image() {
 image_for() {
     case $1 in
         qemu | bundled | installer-libs) printf '%s' "$QEMU_IMAGE" ;;
-        *) printf '%s' "$APP_IMAGE" ;;
+        app) printf '%s' "$APP_IMAGE" ;;
+        *) printf '%s' "$TOOLS_IMAGE" ;;
     esac
 }
 
-# The two images make this promise, so a change that breaks it stops here and not on someone's PC.
+# The QEMU and app images make this promise, so a change that breaks it stops here and not on someone's PC.
 check_glibc_ceiling() {
     [ -f "$OUT/stage/RELEASE" ] || return 0
     needed=$(sed -n 's/^glibc=//p' "$OUT/stage/RELEASE")
@@ -131,7 +132,8 @@ main() {
     refuse_a_release_with_no_driver "$@"
     find_engine
     QEMU_IMAGE=$(make_image qemu Containerfile.qemu)
-    APP_IMAGE=$(make_image app Containerfile)
+    APP_IMAGE=$(make_image app Containerfile.app)
+    TOOLS_IMAGE=$(make_image tools Containerfile)
     mkdir -p "$OUT/home"
     find_tree
     for stage in "$@"; do
