@@ -29,6 +29,7 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
     zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
+use wayland_protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1;
 use wayland_protocols::wp::presentation_time::client::{
     wp_presentation::WpPresentation, wp_presentation_feedback::WpPresentationFeedback,
 };
@@ -448,6 +449,7 @@ impl AppView {
             + Dispatch<WpPresentationFeedback, PresentTag>
             + Dispatch<WpImageDescriptionCreatorParamsV1, ()>
             + Dispatch<WpImageDescriptionV1, crate::wayland::output_colours::OutputDescTag>
+            + Dispatch<WpLinuxDrmSyncobjSurfaceV1, ()>
             + Dispatch<WlRegion, ()>
             + 'static,
     {

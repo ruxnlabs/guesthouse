@@ -120,6 +120,7 @@ pub struct OwnSurface {
     hdr_key: Option<(u32, u32)>,
     hdr_ready: bool,
     pub dmabuf_failed: bool,
+    syncobj_mgr: Option<WpLinuxDrmSyncobjManagerV1>,
     syncobj_surface: Option<WpLinuxDrmSyncobjSurfaceV1>,
     sync_timelines: Option<(u32, WpLinuxDrmSyncobjTimelineV1, WpLinuxDrmSyncobjTimelineV1)>,
     pub explicit_sync_frames: u64,
@@ -180,7 +181,9 @@ impl OwnSurface {
         let dmabuf_feedback = globals
             .dmabuf
             .and_then(|dm| (dm.version() >= 4).then(|| dm.get_surface_feedback(&surface, qh, owner)));
-        let syncobj_surface = globals.syncobj_mgr.map(|sm| sm.get_surface(&surface, qh, ()));
+        // Do NOT create wp_linux_drm_syncobj_surface_v1 eagerly: the protocol forbids committing
+        // implicit-sync dmabufs or wl_shm buffers while a syncobj surface object is attached.
+        let syncobj_mgr = globals.syncobj_mgr.cloned();
 
         let now = Instant::now();
         Self {
@@ -209,7 +212,8 @@ impl OwnSurface {
             hdr_key: None,
             hdr_ready: false,
             dmabuf_failed: false,
-            syncobj_surface,
+            syncobj_mgr,
+            syncobj_surface: None,
             sync_timelines: None,
             explicit_sync_frames: 0,
             shown: ShownStats::default(),
@@ -294,6 +298,7 @@ impl OwnSurface {
             + Dispatch<WpPresentationFeedback, PresentTag>
             + Dispatch<WpImageDescriptionCreatorParamsV1, ()>
             + Dispatch<WpImageDescriptionV1, OutputDescTag>
+            + Dispatch<WpLinuxDrmSyncobjSurfaceV1, ()>
             + Dispatch<wayland_client::protocol::wl_region::WlRegion, ()>
             + 'static,
     {
@@ -376,13 +381,17 @@ impl OwnSurface {
         self.holds.hold(wl_buf.id(), slot.take_release());
         self.surface.attach(Some(&wl_buf), 0, 0);
         if is_dma
-            && let (Some(ss), Some((sync_gen, acq_tl, rel_tl)), Some(pts)) =
-                (&self.syncobj_surface, &self.sync_timelines, slot.sync)
+            && let (Some(mgr), Some((sync_gen, acq_tl, rel_tl)), Some(pts)) =
+                (&self.syncobj_mgr, &self.sync_timelines, slot.sync)
             && *sync_gen == slot.generation
         {
+            let ss =
+                self.syncobj_surface.get_or_insert_with(|| mgr.get_surface(&self.surface, qh, ()));
             ss.set_acquire_point(acq_tl, (pts.acquire >> 32) as u32, pts.acquire as u32);
             ss.set_release_point(rel_tl, (pts.release >> 32) as u32, pts.release as u32);
             self.explicit_sync_frames += 1;
+        } else if let Some(ss) = self.syncobj_surface.take() {
+            ss.destroy();
         }
         self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         self.request_presentation(presentation, qh);
@@ -411,6 +420,9 @@ impl OwnSurface {
             && self.last_crop.take().is_some()
         {
             vp.set_source(-1.0, -1.0, -1.0, -1.0);
+        }
+        if let Some(ss) = self.syncobj_surface.take() {
+            ss.destroy();
         }
         if let Some(buf) = self.cpu_shm.upload_bgra(
             shm,
