@@ -5,8 +5,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 use guesthouse_ui::Palette;
+use guesthouse_ui::setup::{self, badge, button, caption, card, heading, row};
 pub use guesthouse_ui::setup::{NoticeKind, notice_banner};
-use guesthouse_ui::setup::{badge, button, caption, card, heading, row};
 
 use crate::engine::{Mode, StepId};
 use crate::ui::{EXIT_CANCELLED, EXIT_OPEN_APP, Row, SetupView, Start, State};
@@ -382,27 +382,5 @@ pub fn failed(
 }
 
 fn steps_card(start: &Start, rows: &[Row], p: &Palette) -> AnyElement {
-    let items = start
-        .plan
-        .iter()
-        .zip(rows)
-        .enumerate()
-        .map(|(i, (step, r))| {
-            let words = r.detail.clone().unwrap_or_else(|| step.caption.clone());
-            let word = r.word.as_deref().map(|w| {
-                let color = match r.state {
-                    State::Failed => p.red,
-                    _ => p.green,
-                };
-                div()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color)
-                    .child(w.to_string())
-                    .into_any_element()
-            });
-            row(badge(i + 1, r.state, p), &step.title, Some(&words), word, p)
-        })
-        .collect();
-    card(items, p)
+    setup::steps_card(start.plan.iter().map(|s| (s.title.as_str(), s.caption.as_str())), rows, p)
 }

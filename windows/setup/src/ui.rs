@@ -9,7 +9,7 @@ use gpui::{
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, TitlebarOptions, Window,
     WindowBounds, WindowControlArea, WindowOptions, div, px,
 };
-pub use guesthouse_ui::setup::State;
+pub use guesthouse_ui::setup::{Row, State};
 use guesthouse_ui::{AccentColor, BackdropMode, CustomThemeColors, Palette, ThemeFlavor, window_placement};
 
 use crate::archive::Archive;
@@ -43,12 +43,6 @@ pub enum Page {
     Running,
     Done,
     Failed,
-}
-
-pub struct Row {
-    pub state: State,
-    pub detail: Option<String>,
-    pub word: Option<String>,
 }
 
 /// Interactive state for the Guesthouse setup / uninstall wizard window.
