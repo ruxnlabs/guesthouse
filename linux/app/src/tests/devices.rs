@@ -249,3 +249,32 @@ fn the_apps_tab_follows_the_switch_and_the_machine() {
     act(&mut app, devices(DevicesAction::LookAtApps));
     assert!(area(&app, 0).apps.unwrap().looking);
 }
+
+#[test]
+fn a_program_s_icon_from_the_launcher_shows_and_one_with_none_has_the_letter() {
+    use crate::actions::devices::apps::solid_png;
+    use guesthouse_app_core::app_windows::Launch;
+    use guesthouse_app_core::app_windows::launcher::{self, Program};
+    use guesthouse_app_core::app_windows::set_on;
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let machine = app.entry("w11").unwrap().machine.clone();
+    set_on(&app.context, &machine, true).unwrap();
+    let program = |name: &str, icon: Option<Vec<u8>>| Program {
+        name: name.into(),
+        exe: format!("{name}.exe"),
+        launch: Launch::App(format!("{name}.exe")),
+        icon,
+    };
+    launcher::add(&app.context, &machine, &program("Steam", Some(solid_png(32, [9, 9, 9, 255])))).unwrap();
+    launcher::add(&app.context, &machine, &program("Notepad", None)).unwrap();
+    act(&mut app, UiAction::SelectTab(TabId::Apps));
+    app.update(Message::Tick);
+    run_jobs(&mut app);
+    let apps = area(&app, 0).apps.unwrap();
+    let icon = |name: &str| {
+        apps.programs.iter().find(|row| row.name.starts_with(name)).map(|row| row.icon.is_some())
+    };
+    assert_eq!(icon("Steam"), Some(true), "{:?}", apps.programs);
+    assert_eq!(icon("Notepad"), Some(false));
+}

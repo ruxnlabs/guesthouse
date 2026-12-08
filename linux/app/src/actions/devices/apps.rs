@@ -348,3 +348,49 @@ fn start_viewer(context: &Context, machine: &Machine) -> guesthouse_app_core::Re
         .map_err(|error| Failure(format!("The app windows viewer could not be started: {error}.")))?;
     Ok(Box::new(Started(child)))
 }
+
+/// A whole PNG of one colour, `side` pixels each way, for the preview's and the tests' icons: a
+/// header, the rows uncompressed in one stored deflate block, and the end.
+#[cfg(any(test, feature = "preview"))]
+pub fn solid_png(side: u32, rgba: [u8; 4]) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+    let chunk = |name: &[u8; 4], body: &[u8]| {
+        let mut checked = name.to_vec();
+        checked.extend(body);
+        let mut out = u32::try_from(body.len()).unwrap_or(0).to_be_bytes().to_vec();
+        out.extend(&checked);
+        out.extend(crc32(&checked).to_be_bytes());
+        out
+    };
+    // Each row: no filter, then its pixels.
+    let row: Vec<u8> = std::iter::once(0).chain((0..side).flat_map(|_| rgba)).collect();
+    let raw = row.repeat(side as usize);
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in &raw {
+        a = (a + u32::from(*byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    let length = u16::try_from(raw.len()).unwrap_or(u16::MAX);
+    let mut data = vec![0x78, 0x01, 0x01];
+    data.extend(length.to_le_bytes());
+    data.extend((!length).to_le_bytes());
+    data.extend(&raw);
+    data.extend(((b << 16) | a).to_be_bytes());
+    let mut header = side.to_be_bytes().to_vec();
+    header.extend(side.to_be_bytes());
+    header.extend([8, 6, 0, 0, 0]);
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    png.extend(chunk(b"IHDR", &header));
+    png.extend(chunk(b"IDAT", &data));
+    png.extend(chunk(b"IEND", &[]));
+    png
+}
