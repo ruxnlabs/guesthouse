@@ -20,6 +20,11 @@ pub(crate) struct Parent {
 
 impl Parent {
     pub(crate) fn of(window: &gpui::Window) -> Option<Self> {
+        // GPUI picks its platform by this; its X11 window panics when asked for its handles, so a
+        // chooser on X11 goes with no parent.
+        if gpui::guess_compositor() != "Wayland" {
+            return None;
+        }
         let handle = HasWindowHandle::window_handle(window).ok()?.as_raw();
         let display = HasDisplayHandle::display_handle(window).ok()?.as_raw();
         Some(Self { window: handle, display })
