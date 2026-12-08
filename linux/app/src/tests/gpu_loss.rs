@@ -21,7 +21,7 @@ fn a_start_over_shows_the_machine_it_showed_and_says_the_card_was_reset() {
     });
     app.update(Message::Loaded(machines(&scratch), Vec::new()));
     let model = crate::view_model::build(&app);
-    assert_eq!(model.selected_machine.as_deref(), Some("Ubuntu"));
+    assert_eq!(model.selected_machine.as_deref(), Some("ubuntu"));
     let toast = model.toast.expect("a toast");
     assert_eq!(toast.message, "The graphics card was reset, so Guesthouse started over");
     assert!(!toast.is_error);
