@@ -17,6 +17,8 @@ pub const STAGES: &[Stage] = &[
     ("devices-overview", |app| {
         app.tab = TabId::Overview;
         made_up(app, "w11");
+        // The GPU card too, to see where the areas' cards sit against each other.
+        super::display::made_up(app, "w11");
         app.areas.devices.explained = Some("recipe".into());
     }),
     ("devices-running", |app| {

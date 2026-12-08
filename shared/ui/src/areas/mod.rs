@@ -113,14 +113,54 @@ impl PageCx<'_> {
     }
 }
 
-/// The cards the areas put on `tab` of machine `m`, in the areas' order.
+/// The cards of a tab, each with the place it asks for: lower comes first, and cards with the same
+/// place keep the areas' order. An area whose `sections` pushes plain elements gets `UNPLACED`, so
+/// a tab no card names a place on draws in the areas' order. `shared/ui/README.md` lists the places.
+#[derive(Default)]
+pub struct Cards(Vec<(u32, AnyElement)>);
+
+impl Cards {
+    /// Where a card that names no place sits: after every card that does.
+    pub const UNPLACED: u32 = 1000;
+
+    pub fn push(&mut self, place: u32, card: impl gpui::IntoElement) {
+        self.0.push((place, card.into_any_element()));
+    }
+
+    fn unplaced(&mut self, cards: Vec<AnyElement>) {
+        self.0.extend(cards.into_iter().map(|card| (Self::UNPLACED, card)));
+    }
+}
+
+/// The places of the cards whose tab mixes areas, in the GTK app's order of its groups. The gaps
+/// are for cards that come between later.
+pub mod place {
+    /// Overview: the guest token (Network and sharing), then the machine's figures under its name,
+    /// the GPU, the guest, and the Machine card.
+    pub const OVERVIEW_TOKEN: u32 = 10;
+    pub const OVERVIEW_FIGURES: u32 = 20;
+    pub const OVERVIEW_GPU: u32 = 30;
+    pub const OVERVIEW_GUEST: u32 = 40;
+    pub const OVERVIEW_MACHINE: u32 = 50;
+    /// Advanced: Processor and Memory, Graphics, Network, Security.
+    pub const ADVANCED_PROCESSOR: u32 = 10;
+    pub const ADVANCED_GRAPHICS: u32 = 20;
+    pub const ADVANCED_NETWORK: u32 = 30;
+    pub const ADVANCED_SECURITY: u32 = 40;
+}
+
+/// The cards the areas put on `tab` of machine `m`, in the places they name, else the areas' order.
 pub(crate) fn machine_sections(tab: TabId, m: &MachineVm, cx: &PageCx) -> Vec<AnyElement> {
+    let mut cards = Cards::default();
+    display_view::sections(tab, &m.areas.display, cx, &mut cards);
     let mut out = Vec::new();
-    display_view::sections(tab, &m.areas.display, cx, &mut out);
     storage_view::sections(tab, &m.areas.storage, cx, &mut out);
     network_view::sections(tab, &m.areas.network, cx, &mut out);
-    devices_view::sections(tab, &m.areas.devices, cx, &mut out);
-    out
+    cards.unplaced(out);
+    devices_view::sections(tab, &m.areas.devices, cx, &mut cards);
+    // A stable sort: the same place keeps the order the areas pushed in.
+    cards.0.sort_by_key(|(place, _)| *place);
+    cards.0.into_iter().map(|(_, card)| card).collect()
 }
 
 /// The first app-level area's modal that is open, if any.

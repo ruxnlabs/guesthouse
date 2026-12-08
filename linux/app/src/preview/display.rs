@@ -67,7 +67,7 @@ pub const STAGES: &[Stage] = &[
 ];
 
 /// What the facts job would have read on a PC with two NVIDIA cards and an AMD one.
-fn made_up(app: &mut App, id: &str) {
+pub(super) fn made_up(app: &mut App, id: &str) {
     let card = |pci: &str, label: &str| CardChoice {
         maker: GpuMaker::Nvidia,
         pci: pci.into(),

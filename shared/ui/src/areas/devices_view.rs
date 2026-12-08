@@ -2,11 +2,11 @@
 //! app's settings have them. Overview: the machine's figures, Guest, Machine. Advanced: Processor and
 //! Memory, Security. Devices: USB Devices. Apps: app windows.
 
-use super::PageCx;
 use super::devices::{AppsVm, CardVm, DevicesAction, DevicesArea, DevicesRow, ProgramVm, StepperVm};
 use super::display_view::rows::{
     Explain, RowText, buttons, card_line, note_row, question, row, switch_row, titled_card,
 };
+use super::{Cards, PageCx, place};
 use crate::components::{BtnKind, card, clickable_btn, stepper, toggle_switch};
 use crate::model::{TabId, UiAction};
 use gpui::{
@@ -26,26 +26,38 @@ fn explain_action(id: String) -> UiAction {
 }
 
 /// Adds the area's cards for `tab` to `out`, below the tab's own.
-pub(crate) fn sections(tab: TabId, area: &DevicesArea, cx: &PageCx, out: &mut Vec<AnyElement>) {
+pub(crate) fn sections(tab: TabId, area: &DevicesArea, cx: &PageCx, out: &mut Cards) {
     let explain = Explain { open: area.explained.as_deref(), action: &explain_action };
-    let cards: &[&Option<CardVm<DevicesRow>>] = match tab {
-        TabId::Overview => &[&area.figures, &area.guest, &area.machine],
-        TabId::Advanced => &[&area.processor, &area.security],
-        TabId::Devices => {
-            if let Some(vm) = &area.usb {
-                out.push(usb_card(vm, cx, &explain).into_any_element());
-            }
-            &[]
+    let cards: &[(u32, &Option<CardVm<DevicesRow>>)] = match tab {
+        TabId::Overview => &[
+            (place::OVERVIEW_FIGURES, &area.figures),
+            (place::OVERVIEW_GUEST, &area.guest),
+            (place::OVERVIEW_MACHINE, &area.machine),
+        ],
+        TabId::Advanced => {
+            &[(place::ADVANCED_PROCESSOR, &area.processor), (place::ADVANCED_SECURITY, &area.security)]
         }
         _ => &[],
     };
-    for vm in cards.iter().copied().flatten() {
-        out.push(card_of(vm, cx, &explain).into_any_element());
+    for (at, vm) in cards {
+        if let Some(vm) = vm {
+            out.push(*at, card_of(vm, cx, &explain));
+        }
+    }
+    // The Devices tab's USB card comes after the sharing cards, as in the GTK app: it names no place.
+    if tab == TabId::Devices
+        && let Some(vm) = &area.usb
+    {
+        out.push(Cards::UNPLACED, usb_card(vm, cx, &explain));
     }
     if tab == TabId::Apps
         && let Some(apps) = &area.apps
     {
-        apps_page(apps, cx, &explain, out);
+        let mut page = Vec::new();
+        apps_page(apps, cx, &explain, &mut page);
+        for card in page {
+            out.push(Cards::UNPLACED, card);
+        }
     }
 }
 
