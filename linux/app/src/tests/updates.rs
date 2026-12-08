@@ -22,8 +22,9 @@ fn a_newer_release_shows_a_banner_with_update_which_says_so_while_it_runs() {
     assert_eq!(model.news.as_deref(), Some(format!("Guesthouse 9.9 is out. You have {VERSION}.").as_str()));
     assert_eq!(model.news_button.as_deref(), Some("Update"));
     assert!(!model.news_busy);
-    // The banner's button asks first, as the GTK app's did.
-    act(&mut app, UiAction::ApplyUpdate);
+    // The banner's button asks first, in the GTK app's words.
+    let asked = act(&mut app, UiAction::ApplyUpdate).dialog.expect("the question");
+    assert_eq!((asked.title.as_str(), asked.confirm_label.as_str()), ("Update to 9.9?", "Update"));
     let model = act(&mut app, UiAction::ConfirmDialog);
     assert!(model.news.as_deref().is_some_and(|news| news.starts_with("Updating to 9.9")));
     assert!(model.news_busy && model.news_button.is_none(), "it can't be dismissed while it runs");

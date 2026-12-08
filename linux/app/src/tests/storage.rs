@@ -332,3 +332,19 @@ fn the_choosers_have_the_gtk_apps_titles_and_kinds_of_file() {
     let (title, filter) = chooser(&mut app, StorageAction::ChooseDiskFolder);
     assert_eq!((title.as_deref(), filter), (Some("Choose Folder for Virtual Disk"), None));
 }
+
+#[test]
+fn the_report_token_and_share_choosers_have_the_gtk_apps_words() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let words = |app: &mut App, action| {
+        act(app, action);
+        let request = crate::view_model::build(app).path_request.expect("a chooser");
+        (request.title, request.filters.first().map(|filter| filter.name.clone()))
+    };
+    use guesthouse_ui::areas::network::NetworkAction;
+    let token = words(&mut app, UiAction::Network(NetworkAction::ChooseToken));
+    assert_eq!(token, (Some("Choose the Guest Token File".to_owned()), Some("Token files".to_owned())));
+    let folder = words(&mut app, UiAction::Network(NetworkAction::ChooseFolder));
+    assert_eq!(folder, (Some("Choose a Folder to Share".to_owned()), None));
+}
