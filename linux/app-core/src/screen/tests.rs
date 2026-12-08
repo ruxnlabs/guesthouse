@@ -1,6 +1,6 @@
 use super::app_request::AppRequest;
 use super::keys::{SHORTCUTS, shortcuts_on_focus};
-use super::open_mark::{self, ask_to_close_with, mark_file};
+use super::open_mark::{self, ask_to_close_with, close_screen_for_app_windows_with, mark_file};
 use super::*;
 use crate::testing::{Scratch, scratch_context};
 use serde_json::json;
@@ -149,6 +149,47 @@ fn closing_signals_only_a_screen_process_the_mark_names() {
     assert_eq!(*asked.borrow(), [pid]);
 }
 
+/// What the Apps tab's Open closes, in each case: the app windows viewer open (it holds its lock),
+/// the screen open (its mark, held by the screen's program with the machine as its word), neither.
+#[test]
+fn opening_a_program_closes_the_screen_and_never_the_app_windows_viewer() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let slot = crate::slots::first();
+    let asked = RefCell::new(Vec::new());
+    let terminate = |pid: u32| -> io::Result<()> {
+        asked.borrow_mut().push(pid);
+        Ok(())
+    };
+    let wait = Duration::from_millis(200);
+    let pid = std::process::id();
+    let close = || close_screen_for_app_windows_with(&context, "win11", Some(slot), &terminate, wait);
+
+    // Nothing open: nothing to close, and the viewer starts after.
+    assert!(!close().unwrap());
+
+    // The app windows viewer shows the machine: nothing is closed, whatever else holds a mark.
+    let viewer = crate::app_windows::viewer_lock::take(&context, slot).unwrap().unwrap();
+    let mark = open_mark::take(&context, "win11").unwrap().unwrap();
+    pretend_process(&scratch, pid, PROGRAM);
+    assert!(!close().unwrap());
+    assert!(asked.borrow().is_empty(), "the viewer's machine has no screen to close");
+    drop(viewer);
+
+    // A mark held by the screen's program as app windows is not a screen either.
+    scratch.write(&format!("proc/{pid}/cmdline"), format!("{PROGRAM}\0--app-windows\0win11\0"));
+    assert!(!close().unwrap());
+    scratch.write(&format!("proc/{pid}/cmdline"), format!("{PROGRAM}\0--app\0win11\0C:\\a.exe\0"));
+    assert!(!close().unwrap());
+    assert!(asked.borrow().is_empty(), "app windows are never asked to close");
+
+    // The machine's screen: asked to close, and waited for.
+    pretend_process(&scratch, pid, PROGRAM);
+    assert!(close().is_err(), "this stand-in never lets go");
+    assert_eq!(*asked.borrow(), [pid]);
+    drop(mark);
+}
+
 #[test]
 fn a_screen_that_closes_when_asked_is_waited_for() {
     let scratch = Scratch::new();
@@ -187,4 +228,41 @@ fn the_desktops_shortcuts_go_to_the_guest_unless_the_preferences_say_not() {
     assert!(shortcuts_on_focus(&fields(json!({ keys::SHORTCUTS_ON_FOCUS: true }))));
     assert!(!shortcuts_on_focus(&fields(json!({ keys::SHORTCUTS_ON_FOCUS: false }))));
     assert!(SHORTCUTS.iter().any(|shortcut| shortcut.accelerator == "<Control><Alt>Return"));
+}
+
+/// The app's own children that ended and were not waited for, by their name.
+fn zombies_named(name: &str) -> Vec<u32> {
+    let me = std::process::id().to_string();
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+            let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
+            let (head, rest) = stat.rsplit_once(") ")?;
+            let comm = head.split_once(" (")?.1;
+            let mut fields = rest.split(' ');
+            let (state, parent) = (fields.next()?, fields.next()?);
+            (state == "Z" && parent == me && name.starts_with(comm)).then_some(pid)
+        })
+        .collect()
+}
+
+/// A screen the app starts and that then ends, by itself or asked to, is reaped: it does not stay a
+/// zombie of the app.
+#[test]
+fn a_screen_that_ends_is_not_left_a_zombie() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    scratch.program(&format!("program/{PROGRAM}"), "#!/bin/sh\nexit 0\n");
+    start(&context, "win11", None).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let left = zombies_named(PROGRAM);
+        if left.is_empty() {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "screens left as zombies: {left:?}");
+    }
 }

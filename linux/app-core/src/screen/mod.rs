@@ -20,7 +20,7 @@ pub mod keys;
 pub mod monitors;
 pub mod open_mark;
 
-pub use open_mark::{ask_to_close, is_open};
+pub use open_mark::{ask_to_close, close_screen_for_app_windows, is_open};
 
 use crate::context::Context;
 use crate::display::ScreenHdr;

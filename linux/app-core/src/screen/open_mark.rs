@@ -9,6 +9,7 @@
 
 use crate::context::{Context, make_private_folder};
 use crate::failure::Result;
+use guesthouse_daemon::slot::Slot;
 use rustix::fs::{FlockOperation, flock};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -65,22 +66,76 @@ pub fn is_open(context: &Context, machine_id: &str) -> bool {
         && open(&file).is_ok_and(|file| flock(&file, FlockOperation::NonBlockingLockShared).is_err())
 }
 
-/// The process the mark names, if it is a screen: the system's `processes` (its /proc) says what it
-/// runs. A process id from a file is not signalled on its word alone.
-fn screen_process(processes: &Path, file: &Path) -> Option<u32> {
-    let pid: u32 = std::fs::read_to_string(file).ok()?.trim().parse().ok()?;
-    let cmdline = std::fs::read(processes.join(pid.to_string()).join("cmdline")).ok()?;
-    let program = cmdline.split(|byte| *byte == 0).next()?;
-    let name = Path::new(std::str::from_utf8(program).ok()?).file_name()?;
+/// What the process the mark names is: the system's `processes` (its /proc) says what it runs. A
+/// process id from a file is not signalled on its word alone.
+#[derive(Debug, PartialEq, Eq)]
+enum Named {
+    /// The machine's screen: the screen's program with the machine as its one word.
+    Screen(u32),
+    /// The screen's program as app windows (`--app-windows`, `--app`): never a screen to close.
+    AppWindows,
+    Other,
+}
+
+fn named(processes: &Path, file: &Path) -> Named {
+    let Some(pid) = std::fs::read_to_string(file).ok().and_then(|text| text.trim().parse::<u32>().ok())
+    else {
+        return Named::Other;
+    };
+    let Ok(cmdline) = std::fs::read(processes.join(pid.to_string()).join("cmdline")) else {
+        return Named::Other;
+    };
+    let mut words = cmdline.split(|byte| *byte == 0);
+    let program = words.next().and_then(|word| std::str::from_utf8(word).ok()).map(Path::new);
     // A no-HDR twin, or a build run from where it was built, has a name of its own after it.
-    name.to_str()?.starts_with(super::PROGRAM).then_some(pid)
+    let screens_program = program
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(super::PROGRAM));
+    if !screens_program {
+        return Named::Other;
+    }
+    match words.next() {
+        Some(word) if word.starts_with(b"--") => Named::AppWindows,
+        _ => Named::Screen(pid),
+    }
 }
 
 /// Asks the machine's screen to close, as the app windows are about to show the machine, and waits
 /// until it has, for [`CLOSE_WAIT`] at most. The screen takes SIGTERM as its window's close button.
-/// Whether there was a screen to close.
+/// Whether there was a screen to close. The app windows viewer is never asked: a program opened while
+/// it runs goes to it.
 pub fn ask_to_close(context: &Context, machine_id: &str) -> Result<bool> {
     ask_to_close_with(context, machine_id, &super::super::app_windows::modes::terminate, CLOSE_WAIT)
+}
+
+/// Before a program opens in the machine's app windows (the Apps tab's Open, its switch): the
+/// machine's screen is closed, as a screen and app windows can't both show it, and nothing else. With
+/// the app windows viewer already showing the machine (it holds its lock in `slot`) there is no
+/// screen, and nothing is closed: the program is handed to that viewer. Whether a screen was closed.
+pub fn close_screen_for_app_windows(context: &Context, machine_id: &str, slot: Option<Slot>) -> Result<bool> {
+    close_screen_for_app_windows_with(
+        context,
+        machine_id,
+        slot,
+        &super::super::app_windows::modes::terminate,
+        CLOSE_WAIT,
+    )
+}
+
+pub(super) fn close_screen_for_app_windows_with(
+    context: &Context,
+    machine_id: &str,
+    slot: Option<Slot>,
+    terminate: &dyn Fn(u32) -> io::Result<()>,
+    wait: Duration,
+) -> Result<bool> {
+    if let Some(slot) = slot
+        && crate::app_windows::viewer_lock::held(context, slot)?
+    {
+        return Ok(false);
+    }
+    ask_to_close_with(context, machine_id, terminate, wait)
 }
 
 pub(super) fn ask_to_close_with(
@@ -93,8 +148,10 @@ pub(super) fn ask_to_close_with(
         return Ok(false);
     }
     let file = mark_file(context, machine_id);
-    if let Some(pid) = screen_process(&context.processes, &file) {
-        terminate(pid)?;
+    match named(&context.processes, &file) {
+        Named::Screen(pid) => terminate(pid)?,
+        Named::AppWindows => return Ok(false),
+        Named::Other => {}
     }
     let until = Instant::now() + wait;
     while is_open(context, machine_id) {

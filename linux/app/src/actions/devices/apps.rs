@@ -29,6 +29,8 @@ const RETRY_FIRST: u32 = 3;
 const RETRY_MOST: u32 = 15;
 /// Ticks after an Open before the windows are counted again, as a window takes a moment to show.
 const COUNT_AFTER_OPEN: u32 = 3;
+/// Looks that may fail before the page says so, while it still shows what the last one listed.
+const QUIET_RETRIES: u32 = 2;
 
 /// What a read found, for one machine.
 #[derive(Debug, Clone, Default)]
@@ -146,9 +148,11 @@ fn read(context: &Context, machine: &Machine, status: &Status, ask: bool, found:
         launcher::list(context, machine)
     };
     let (found, looked) = match body {
+        // A look that fails keeps what the last one listed, as a viewer that starts over under it
+        // drops the helper's connection for a moment: the list does not go blank for that.
         Body::Ask if ask => match look(context, machine) {
             Look::Listed(found) => (Some(found), Some(None)),
-            other => (None, Some(Some(other))),
+            other => (found, Some(Some(other))),
         },
         Body::Ask => (found, None),
         _ => (None, None),
@@ -198,7 +202,11 @@ pub fn took(app: &mut App, read: AppsRead) {
             apps.retries = 0;
         }
         Some(Some(look)) => {
-            apps.problem = page::look_problem(&name, &look);
+            let problem = page::look_problem(&name, &look);
+            let asks_again = problem.as_ref().is_some_and(|(_, again)| *again);
+            // With the last list still shown, a look that asks again by itself is not said at once.
+            let quiet = asks_again && read.shown.found.is_some() && apps.retries < QUIET_RETRIES;
+            apps.problem = if quiet { None } else { problem };
             if let Some((text, _)) = &apps.problem
                 && apps.logged.as_ref() != Some(text)
             {
@@ -210,7 +218,7 @@ pub fn took(app: &mut App, read: AppsRead) {
                 });
             }
             apps.retries += 1;
-            if apps.problem.as_ref().is_some_and(|(_, again)| *again) {
+            if asks_again {
                 apps.wait = Some((RETRY_FIRST * apps.retries).min(RETRY_MOST));
             }
         }
@@ -304,16 +312,19 @@ pub fn launcher_changed(app: &mut App, done: Result<(), String>) {
 
 /// Does what `guesthouse --app` does: starts the machine if it is off, starts the program, and sees
 /// that one viewer shows the machine's windows. The screen and the app windows are two modes of one
-/// machine, so an open screen is closed first. It can take minutes, and a failure is told.
+/// machine, so an open screen is closed first; app windows that are open already are left as they
+/// are, and the program goes to their viewer. It can take minutes, and a failure is told.
 pub fn open(app: &mut App, machine: &Machine, app_id: &str) {
     let Some(row) = row(app, machine, app_id) else { return };
     if !app.areas.devices.apps.opening.insert(app_id.to_owned()) {
         return;
     }
+    let machine = machine.clone();
     let (id, name) = (machine.id.clone(), machine.name.clone());
     app.jobs.spawn(format!("open app {id}"), move |context| {
         let done = (|| {
-            if screen::is_open(context, &id) && screen::ask_to_close(context, &id).is_err() {
+            let slot = slot_of(context, &machine);
+            if screen::close_screen_for_app_windows(context, &id, slot).is_err() {
                 return Err(format!("The screen of {name} did not close, so the app was not opened."));
             }
             let opening = Opening { machine: &id, program: &row.program, start_menu: row.start_menu };
@@ -334,12 +345,13 @@ pub fn opened(app: &mut App, app_id: &str, done: Result<(), String>) {
     }
 }
 
-/// A viewer this app started.
-struct Started(Child);
+/// A viewer this app started. It goes on after the opening is done, and when it ends it is waited
+/// for (`Drop`), so that no ended viewer stays a zombie of the app.
+struct Started(Option<Child>);
 
 impl ViewerProcess for Started {
     fn ended(&mut self) -> Option<String> {
-        match self.0.try_wait() {
+        match self.0.as_mut()?.try_wait() {
             Ok(Some(status)) => Some(status.to_string()),
             Ok(None) => None,
             Err(error) => Some(error.to_string()),
@@ -347,8 +359,26 @@ impl ViewerProcess for Started {
     }
 
     fn end(&mut self) {
-        let _ = terminate(self.0.id());
+        if let Some(child) = &self.0 {
+            let _ = terminate(child.id());
+        }
     }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            reap(child);
+        }
+    }
+}
+
+/// Waits for a child of the app on a thread of its own, so it is reaped when it ends, however long it
+/// runs, and nothing waits on the UI's side.
+fn reap(mut child: Child) {
+    let started =
+        std::thread::Builder::new().name(format!("reap {}", child.id())).spawn(move || child.wait());
+    drop(started);
 }
 
 /// The screen's program as the machine's app windows viewer, as the GTK app started it: beside this
@@ -364,7 +394,7 @@ fn start_viewer(context: &Context, machine: &Machine) -> guesthouse_app_core::Re
         .process_group(0)
         .spawn()
         .map_err(|error| Failure(format!("The app windows viewer could not be started: {error}.")))?;
-    Ok(Box::new(Started(child)))
+    Ok(Box::new(Started(Some(child))))
 }
 
 /// A whole PNG of one colour, `side` pixels each way, for the preview's and the tests' icons: a
@@ -411,4 +441,30 @@ pub fn solid_png(side: u32, rgba: [u8; 4]) -> Vec<u8> {
     png.extend(chunk(b"IDAT", &data));
     png.extend(chunk(b"IEND", &[]));
     png
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// The process's state letter from /proc, or `None` once it is gone.
+    fn state_of(pid: u32) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(") ").and_then(|(_, rest)| rest.chars().next())
+    }
+
+    /// A viewer the app started, which the opening no longer holds, is reaped when it ends: it is
+    /// gone from /proc, not a zombie of the app.
+    #[test]
+    fn a_viewer_that_ends_is_reaped_and_not_left_a_zombie() {
+        let child = Command::new("sleep").arg("0.2").spawn().unwrap();
+        let pid = child.id();
+        drop(Started(Some(child)));
+        let until = Instant::now() + Duration::from_secs(5);
+        while let Some(state) = state_of(pid) {
+            assert!(Instant::now() < until, "the viewer stayed in state {state}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
