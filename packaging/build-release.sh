@@ -745,7 +745,11 @@ stage_installer_libs() {
     for font in $INSTALLER_FONTS; do
         [ -f "$font" ] || die "$font isn't in this image, and the install window carries it."
         cp "$font" "$folder/fonts/"
-        printf '%s %s\n' "${font##*/}" "$(library_package "$font" || echo unknown)" >>"$list"
+        package=$(library_package "$font" || echo unknown)
+        printf '%s %s\n' "${font##*/}" "$package" >>"$list"
+        # Their licence goes with them, beside the folder the window reads every file of as a font.
+        copyright=/usr/share/doc/${package%% *}/copyright
+        [ ! -f "$copyright" ] || { mkdir -p "$folder/licences" && cp "$copyright" "$folder/licences/${package%% *}.copyright"; }
     done
     say "the install window's libraries and fonts are in $folder"
 }
