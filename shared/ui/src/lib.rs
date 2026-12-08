@@ -3,6 +3,8 @@
 #[cfg(any(windows, target_os = "linux"))]
 pub mod areas;
 #[cfg(target_os = "linux")]
+mod blur;
+#[cfg(target_os = "linux")]
 mod client_frame;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod components;
@@ -72,6 +74,9 @@ pub fn jpeg_image(bytes: Vec<u8>) -> Arc<gpui::Image> {
 pub fn png_image(bytes: Vec<u8>) -> Arc<gpui::Image> {
     Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes))
 }
+/// Whether the desktop says it blurs behind a see-through window, for a host's default backdrop.
+#[cfg(target_os = "linux")]
+pub use desktop::blur_offered;
 #[cfg(any(windows, target_os = "linux"))]
 pub use text_input::TextFieldId;
 pub use theme::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
@@ -150,12 +155,13 @@ pub fn run_window(launch: WindowLaunch) {
     Application::new().run(move |cx| {
         let (display_id, bounds) =
             window_placement::centered_window_bounds(Size::new(px(1160.0), px(740.0)), cx);
-        // Frosted Glass and Subtle need the compositor's blur; without it the window is Solid.
+        // The backdrop is drawn as chosen. Whether the compositor says it blurs only decides what the
+        // Settings sheet says about it.
         #[cfg(target_os = "linux")]
         let blur = desktop::blur_offered();
         #[cfg(windows)]
         let blur = true;
-        let backdrop = if blur { initial.backdrop } else { theme::BackdropMode::Solid }.window_background();
+        let backdrop = initial.backdrop.window_background();
         let initial_clone = initial.clone();
 
         let window = cx
@@ -190,6 +196,7 @@ pub fn run_window(launch: WindowLaunch) {
                     let view = cx.new(|cx| {
                         let mut view = GuesthouseView::new(initial_clone, on_action.clone(), cx);
                         view.blur = blur;
+                        view.model = view.tidy_model(view.model.clone());
                         view
                     });
                     #[cfg(target_os = "linux")]

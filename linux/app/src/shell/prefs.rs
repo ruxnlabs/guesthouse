@@ -48,6 +48,17 @@ pub fn look(prefs: &Fields) -> Look {
     }
 }
 
+/// The look on this desktop: as `look`, and where no backdrop was ever chosen, Frosted Glass where
+/// the desktop says it blurs behind windows and Solid where it doesn't. A saved choice always wins.
+pub fn look_here(prefs: &Fields) -> Look {
+    let mut chosen = look(prefs);
+    if !prefs.contains_key(BACKDROP) {
+        chosen.backdrop =
+            if guesthouse_ui::blur_offered() { BackdropMode::FrostedGlass } else { BackdropMode::Solid };
+    }
+    chosen
+}
+
 /// The fields that save `look`.
 pub fn fields(look: &Look) -> Fields {
     let scheme = match look.theme {

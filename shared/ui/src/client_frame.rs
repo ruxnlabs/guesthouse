@@ -3,6 +3,7 @@
 //! no frame for a window, and GPUI's `WindowControlArea` is a Windows hit test that does nothing here, so the
 //! window does it all itself, as GPUI's `window_shadow` example does.
 
+use crate::blur::{BlurRequest, Shape};
 use crate::theme::Palette;
 use gpui::{
     Bounds, CursorStyle, Decorations, Div, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
@@ -10,7 +11,7 @@ use gpui::{
 };
 
 /// Width of the shadow around a floating window, which is also where a drag resizes it.
-const INSET: f32 = 10.0;
+pub(crate) const INSET: f32 = 10.0;
 /// The floating window's corner radius, GNOME's for its own windows' top corners.
 const RADIUS: f32 = 12.0;
 
@@ -38,11 +39,26 @@ pub fn corner_radius(window: &Window) -> Pixels {
 
 /// Puts the window's content inside the frame. With server decorations (an X11 session without a
 /// compositor) the content is the whole window, as on Windows.
-pub fn framed(content: Div, p: &Palette, window: &mut Window) -> Div {
+///
+/// Also asks the compositor to blur behind the window when its backdrop is see-through (`blur.rs`).
+pub fn framed(content: Div, p: &Palette, window: &mut Window, blur: &mut BlurRequest) -> Div {
+    let see_through = p.main_bg.a < 1.0;
+    let size = window.viewport_size();
     let Decorations::Client { tiling } = window.window_decorations() else {
+        let whole = Bounds::new(point(px(0.0), px(0.0)), size);
+        blur.update(window, see_through.then(|| Shape::new(whole, px(0.0))));
         return content;
     };
     let inset = px(INSET);
+    let edge = |tiled: bool| if tiled { px(0.0) } else { inset };
+    let inner = Bounds::new(
+        point(edge(tiling.left), edge(tiling.top)),
+        Size::new(
+            size.width - edge(tiling.left) - edge(tiling.right),
+            size.height - edge(tiling.top) - edge(tiling.bottom),
+        ),
+    );
+    blur.update(window, see_through.then(|| Shape::new(inner, corner_radius(window))));
     window.set_client_inset(inset);
     let border = p.border;
     let floating = !tiling.is_tiled();

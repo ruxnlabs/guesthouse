@@ -20,6 +20,9 @@ pub struct HostText {
     /// the host's own system runs from.
     pub drive_note: String,
     pub system_drive_note: String,
+    /// Settings, under Backdrop, where the desktop doesn't say it blurs behind windows. The window
+    /// leaves it out where it does.
+    pub backdrop_note: Option<String>,
 }
 
 impl HostText {
@@ -35,6 +38,7 @@ impl HostText {
             location_placeholder: "Service default folder".into(),
             drive_note: "Experimental: boots partitions on a physical drive in place (unmounted only). Run Guesthouse as administrator to start drive machines.".into(),
             system_drive_note: "Windows runs from this drive, so none of its partitions can be chosen.".into(),
+            backdrop_note: None,
         }
     }
 
@@ -52,6 +56,10 @@ impl HostText {
                 .into(),
             system_drive_note: "This PC runs from this drive, so none of its partitions can be chosen."
                 .into(),
+            backdrop_note: Some(
+                "Blur comes from the desktop. This one doesn't say it offers blur, so Frosted Glass and Subtle may show what's behind the window unblurred."
+                    .into(),
+            ),
         }
     }
 }

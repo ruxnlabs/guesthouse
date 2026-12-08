@@ -1,4 +1,7 @@
 //! Unified draggable 44px titlebar with tabs, search trigger, machine actions, and caption buttons.
+//! Where the window is too narrow for all of it in one row, `fit.rs` says how it gives way.
+
+mod fit;
 
 use crate::components::{BtnKind, DivWhenExt, clickable_btn};
 use crate::model::{AppModel, UiAction};
@@ -8,6 +11,8 @@ use gpui::{
     CursorStyle, Div, FontWeight, InteractiveElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, WindowControlArea, div, px,
 };
+
+use fit::{BUTTON_PAD_TIGHT, DRAG_GAP, DRAG_GAP_TIGHT, GAP, GAP_TIGHT, SQUARE, TAB_ROW_HEIGHT};
 
 const SIDEBAR_WIDTH: f32 = 244.0;
 const TITLEBAR_HEIGHT: f32 = 44.0;
@@ -23,6 +28,19 @@ pub struct Chrome<'a> {
     pub maximized: bool,
     /// The window's corner radius; 0 where the window is square (Windows, maximized, tiled).
     pub corner: gpui::Pixels,
+    /// The window's width inside its shadow, in logical pixels (`content_width`).
+    pub width: f32,
+}
+
+/// The width the titlebar has: the window's, less the shadow a floating Linux window draws.
+pub fn content_width(window: &gpui::Window) -> f32 {
+    let width = f32::from(window.viewport_size().width);
+    #[cfg(target_os = "linux")]
+    if let gpui::Decorations::Client { tiling } = window.window_decorations() {
+        let inset = crate::client_frame::INSET;
+        return width - if tiling.left { 0.0 } else { inset } - if tiling.right { 0.0 } else { inset };
+    }
+    width
 }
 
 /// How far the titlebar's actions end from the window's right edge: the right-hand buttons' width,
@@ -118,6 +136,8 @@ pub fn render_titlebar(
     let left_buttons = side_buttons(&chrome.buttons.left, chrome, p, emit_clone);
     // Buttons on the left share the sidebar's width with the name: the version gives way first.
     let crowded = model.sidebar_open && chrome.buttons.left.len() >= 2 && left_buttons.is_some();
+    let fit = fit::fit(model, chrome, left_buttons.is_some());
+    let gap = if fit.tight { GAP_TIGHT } else { GAP };
 
     let mut brand_drag = div()
         .flex_1()
@@ -154,17 +174,13 @@ pub fn render_titlebar(
     #[cfg(target_os = "linux")]
     let brand_drag = crate::client_frame::drag_to_move(brand_drag);
 
-    let left_pane = div()
-        .h_full()
-        .bg(if model.sidebar_open { p.sidebar_bg } else { p.main_bg })
-        .border_b_1()
-        .border_color(p.border)
+    // Its row is the titlebar's first, also when the tabs have a row of their own below.
+    let left_row = div()
+        .h(px(TITLEBAR_HEIGHT - 1.0))
         .px(px(12.0))
         .flex()
         .items_center()
         .gap(px(8.0))
-        .when(model.sidebar_open, |d| d.w(px(SIDEBAR_WIDTH)).flex_shrink_0().border_r_1())
-        .when(chrome.corner > px(0.), |d| d.rounded_tl(chrome.corner))
         .children(left_buttons)
         .child(
             div()
@@ -183,6 +199,16 @@ pub fn render_titlebar(
                 .child("◧"),
         )
         .child(brand_drag);
+    let left_pane = div()
+        .h_full()
+        .bg(if model.sidebar_open { p.sidebar_bg } else { p.main_bg })
+        .border_b_1()
+        .border_color(p.border)
+        .flex()
+        .flex_col()
+        .when(model.sidebar_open, |d| d.w(px(SIDEBAR_WIDTH)).flex_shrink_0().border_r_1())
+        .when(chrome.corner > px(0.), |d| d.rounded_tl(chrome.corner))
+        .child(left_row);
 
     // The tabs give way when the window is narrow: they scroll, and the buttons stay on screen.
     let mut tabs_strip = div()
@@ -235,9 +261,11 @@ pub fn render_titlebar(
         .items_center()
         .gap(px(8.0))
         .hover(|s| s.opacity(0.9))
-        .on_click(move |_, w, cx| e_search(UiAction::OpenPalette, w, cx))
-        .child(div().text_size(px(12.0)).text_color(p.subtext).child("Search"))
-        .child(
+        .on_click(move |_, w, cx| e_search(UiAction::OpenPalette, w, cx));
+    let search_pill = if fit.tight {
+        search_pill.w(px(SQUARE)).px_0().justify_center().child(search_icon(p))
+    } else {
+        search_pill.child(div().text_size(px(12.0)).text_color(p.subtext).child("Search")).child(
             div()
                 .px(px(5.0))
                 .py(px(1.0))
@@ -246,9 +274,13 @@ pub fn render_titlebar(
                 .text_size(px(10.5))
                 .text_color(p.muted)
                 .child("Ctrl+K"),
-        );
+        )
+    };
+    let tighten = move |button: gpui::Stateful<Div>| {
+        if fit.tight { button.px(px(BUTTON_PAD_TIGHT)) } else { button }
+    };
 
-    let mut right_actions = div().flex().items_center().gap(px(6.0)).child(search_pill);
+    let mut right_actions = div().flex().items_center().gap(px(gap)).child(search_pill);
     if let Some(m) = current {
         let name_stop = m.name.clone();
         let name_start = m.name.clone();
@@ -257,33 +289,33 @@ pub fn render_titlebar(
         let e_screen = emit_clone();
 
         if m.can_stop {
-            right_actions = right_actions.child(clickable_btn(
+            right_actions = right_actions.child(tighten(clickable_btn(
                 "tb-stop",
                 &m.stop_label,
                 BtnKind::Secondary,
                 true,
                 p,
                 move |_, w, cx| e_power(UiAction::StopMachine(name_stop.clone()), w, cx),
-            ));
+            )));
         } else {
-            right_actions = right_actions.child(clickable_btn(
+            right_actions = right_actions.child(tighten(clickable_btn(
                 "tb-start",
                 "Start",
                 BtnKind::Secondary,
                 m.can_start,
                 p,
                 move |_, w, cx| e_power(UiAction::StartMachine(name_start.clone()), w, cx),
-            ));
+            )));
         }
 
-        right_actions = right_actions.child(clickable_btn(
+        right_actions = right_actions.child(tighten(clickable_btn(
             "tb-screen",
             "Open Screen",
             BtnKind::Primary,
             m.can_screen,
             p,
             move |_, w, cx| e_screen(UiAction::OpenScreen(name_screen.clone()), w, cx),
-        ));
+        )));
 
         right_actions = right_actions.child(
             div()
@@ -325,11 +357,26 @@ pub fn render_titlebar(
     // With no buttons on the right, the actions keep the same distance from the window's edge.
     let right_edge = if caption_group.is_none() { px(12.0) } else { px(0.0) };
 
-    let mid_drag = div().flex_1().min_w(px(24.0)).h_full().window_control_area(WindowControlArea::Drag);
+    let drag_gap = if fit.tight { DRAG_GAP_TIGHT } else { DRAG_GAP };
+    let mid_drag = div().flex_1().min_w(px(drag_gap)).h_full().window_control_area(WindowControlArea::Drag);
     #[cfg(target_os = "linux")]
     let mid_drag = crate::client_frame::drag_to_move(mid_drag);
 
-    let main_pane = div()
+    let actions_group = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .pr(right_edge)
+        .child(right_actions)
+        .children(caption_group);
+    let top_row = div().w_full().h(px(TITLEBAR_HEIGHT - 1.0)).flex().items_center().pl(px(14.0));
+    let (top_row, row_tabs) = if fit.tab_row {
+        (top_row.child(mid_drag).child(actions_group), Some(tabs_strip))
+    } else {
+        (top_row.child(tabs_strip).child(mid_drag).child(actions_group), None)
+    };
+
+    let mut main_pane = div()
         .flex_1()
         .min_w_0()
         .h_full()
@@ -337,20 +384,40 @@ pub fn render_titlebar(
         .bg(p.main_bg)
         .border_b_1()
         .border_color(p.border)
-        .pl(px(14.0))
         .flex()
-        .items_center()
-        .child(tabs_strip)
-        .child(mid_drag)
-        .child(
+        .flex_col()
+        .child(top_row);
+    if let Some(tabs_strip) = row_tabs {
+        // The tabs' own row: the rest of it moves the window, as the titlebar does.
+        let row_drag =
+            div().flex_1().min_w(px(DRAG_GAP)).h_full().window_control_area(WindowControlArea::Drag);
+        #[cfg(target_os = "linux")]
+        let row_drag = crate::client_frame::drag_to_move(row_drag);
+        main_pane = main_pane.child(
             div()
-                .flex_shrink_0()
+                .w_full()
+                .h(px(TAB_ROW_HEIGHT))
+                .px(px(14.0))
+                .pb(px(6.0))
                 .flex()
                 .items_center()
-                .pr(right_edge)
-                .child(right_actions)
-                .children(caption_group),
+                .child(tabs_strip)
+                .child(row_drag),
         );
+    }
 
-    div().w_full().h(px(TITLEBAR_HEIGHT)).flex().items_center().child(left_pane).child(main_pane)
+    let height = if fit.tab_row { TITLEBAR_HEIGHT + TAB_ROW_HEIGHT } else { TITLEBAR_HEIGHT };
+    div().w_full().h(px(height)).flex().child(left_pane).child(main_pane)
+}
+
+/// A magnifying glass for the search pill when it is only an icon: a ring and its handle.
+fn search_icon(p: &Palette) -> Div {
+    div()
+        .relative()
+        .size(px(13.0))
+        .child(
+            div().absolute().top_0().left_0().size(px(9.5)).rounded_full().border_1().border_color(p.subtext),
+        )
+        .child(div().absolute().top(px(8.0)).left(px(8.0)).size(px(2.5)).rounded(px(1.0)).bg(p.subtext))
+        .child(div().absolute().top(px(9.5)).left(px(9.5)).size(px(2.5)).rounded(px(1.0)).bg(p.subtext))
 }

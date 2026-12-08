@@ -28,8 +28,15 @@ gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "w
 # The desktop's titlebar button layout from the Settings portal, with GPUI's own ashpd and features.
 ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
 futures = "0.3"
-# Whether the compositor offers blur: its Wayland globals, with GPUI's own wayland-client.
+# Whether the compositor offers blur: its Wayland globals, with GPUI's own wayland-client. And the
+# ask for blur behind the window on GPUI's own connection (`blur.rs`): the standard
+# ext-background-effect-v1, the window's raw handles, and the system backend GPUI already uses.
 wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+raw-window-handle = "0.6"
+# Hyprland's answer about its blur (`desktop/compositor.rs`).
+serde_json = "1"
 # Whether a Vulkan device can draw the window, asked as GPUI asks it, before GPUI panics on it.
 blade-graphics = "0.7"
 

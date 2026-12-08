@@ -144,7 +144,7 @@ impl App {
     pub fn new(start: Start) -> Self {
         let prefs = read_prefs(&start.context);
         Self {
-            look: prefs::look(&prefs),
+            look: prefs::look_here(&prefs),
             starts_at_login: crate::shell::login::starts_at_login(&start.context.paths),
             context: start.context,
             jobs: start.jobs,

@@ -19,7 +19,8 @@ pub fn render_palette_modal(
 ) -> Div {
     let e_close = emit_clone();
     let mut rows =
-        div().id("pal-rows").w_full().max_h(px(320.0)).overflow_y_scroll().flex().flex_col().gap(px(4.0));
+        // One height whatever is listed, so the palette doesn't jump as it fills and as it filters.
+        div().id("pal-rows").w_full().h(px(320.0)).overflow_y_scroll().flex().flex_col().gap(px(4.0));
 
     for (idx, entry) in pal.entries.iter().take(12).enumerate() {
         let selected = idx == pal.selected;
@@ -77,7 +78,8 @@ pub fn render_palette_modal(
         rows = rows.child(item);
     }
 
-    if pal.entries.is_empty() {
+    // The host's list comes a frame after the palette opens: "no match" is only for a search.
+    if pal.entries.is_empty() && !pal.query.is_empty() {
         rows = rows.child(
             div()
                 .py(px(18.0))
@@ -371,6 +373,13 @@ pub fn render_settings_modal(
             backdrop_row.into_any_element(),
             p,
         ))
+        .children(
+            model
+                .host
+                .backdrop_note
+                .clone()
+                .map(|note| div().pb(px(8.0)).text_size(px(11.5)).text_color(p.muted).child(note)),
+        )
         .child(setting_row(
             &model.host.autostart_title,
             &model.host.autostart_note,
