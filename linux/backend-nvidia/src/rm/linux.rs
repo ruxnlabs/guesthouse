@@ -392,6 +392,11 @@ impl Rm for LinuxRm {
         RmError::check(|| format!("unmap {address:#x}"), status)
     }
 
+    fn render_node_fd(&mut self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::AsFd;
+        self.open_render_node().ok().map(AsFd::as_fd)
+    }
+
     fn export_dmabuf(&mut self, device: Handle, memory: Handle, size: u64) -> Result<OwnedFd, RmError> {
         let sizes = self.sizes;
         // The memory's file is only a step on the way, and the GEM object holds what it needs.

@@ -18,7 +18,9 @@ pub(crate) use indirect::{GuestSlot, IndirectRing, Landing, Registering, ReplyWa
 pub use picture::Picture;
 pub use ring::FrameCounts;
 pub use ring::ViewerFacts;
-pub(crate) use ring::{LiveRing, RING_SLOTS, ScreenFrames, SlotInFlight, SlotMemory};
+pub(crate) use ring::{
+    AsyncCopyInFlight, LiveRing, RING_SLOTS, RingSyncState, ScreenFrames, SlotInFlight, SlotMemory,
+};
 
 use guesthouse_backend::RingTiling;
 use guesthouse_messages::indirect::{CursorMove, Look};
@@ -46,6 +48,8 @@ pub struct Frame {
     pub light: Option<FrameLight>,
     /// The tiles the frame is laid out in, or `None` for rows.
     pub tiling: Option<RingTiling>,
+    /// Explicit sync `(acquire_point, release_point)` on the ring's timelines, if active.
+    pub sync_points: Option<(u64, u64)>,
 }
 
 /// What became of something offered to a sink.
@@ -62,6 +66,16 @@ pub enum Delivery {
 /// See the module documentation.
 pub trait FrameSink {
     fn ring_opened(&mut self, ring: &FrameRing, buffers: &[BorrowedFd<'_>]) -> Delivery;
+
+    /// Optional explicit-sync DRM timeline fds (`acquire`, `release`) for `generation`.
+    fn ring_sync(
+        &mut self,
+        _generation: u32,
+        _acquire: BorrowedFd<'_>,
+        _release: BorrowedFd<'_>,
+    ) -> Delivery {
+        Delivery::Sent
+    }
 
     fn frame_ready(&mut self, frame: &Frame) -> Delivery;
 

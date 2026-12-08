@@ -76,6 +76,9 @@ pub trait Xe {
     ///   straight after a ban can still be short by one. And that the Arc B580 reports page faults
     ///   to xe for a VM that is not in fault mode, which depends on its firmware.
     fn vm_faults(&mut self, vm: u32) -> io::Result<Vec<VmFault>>;
+    fn drm_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        None
+    }
 }
 
 /// A buffer's bytes as the CPU sees them. Reads and writes are checked against its length.
@@ -207,6 +210,11 @@ fn deadline(patience: Duration) -> i64 {
 }
 
 impl Xe for XeCard {
+    fn drm_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::AsFd;
+        Some(self.file.as_fd())
+    }
+
     fn create_vm(&mut self, flags: u32) -> io::Result<u32> {
         let mut request = abi::vm::create(flags);
         self.call(abi::VM_CREATE, &mut request)?;

@@ -187,8 +187,14 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             }
         };
         if let Some(slot) = self.after_staging(copy, handles, status) {
-            let slot_status = self.wait_for_copy();
-            self.ring_copy_ended(slot, slot_status);
+            let has_sync = self.frames.ring_of(slot.generation).is_some_and(|r| r.sync.is_some());
+            if has_sync {
+                self.track_async_ring_copy(slot.generation, slot.slot, Instant::now());
+                self.ring_copy_ended(slot, Status::SUCCESS);
+            } else {
+                let slot_status = self.wait_for_copy();
+                self.ring_copy_ended(slot, slot_status);
+            }
         }
         status
     }
@@ -320,7 +326,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// Whether a copy is on the copy engine now. One still waiting for its frame hasn't started, and
     /// a guest that copies to its basic display all the time always has one of those.
     pub(super) fn copy_engine_busy(&self) -> bool {
-        self.copies.iter().any(|job| job.running)
+        self.copies.iter().any(|job| job.running) || self.frames.async_copy.is_some()
     }
 
     /// Whether a running or waiting copy uses this allocation.

@@ -129,6 +129,9 @@ pub trait Rm {
 
     /// Hands out video memory as a dmabuf. The memory stays until both this and the RM's object go.
     fn export_dmabuf(&mut self, device: Handle, memory: Handle, size: u64) -> Result<OwnedFd, RmError>;
+    fn render_node_fd(&mut self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        None
+    }
 
     /// Maps the page whose writes reach the GPU's doorbell. One serves every channel.
     fn map_doorbell(&mut self, subdevice: Handle, usermode: Handle) -> Result<(), RmError>;

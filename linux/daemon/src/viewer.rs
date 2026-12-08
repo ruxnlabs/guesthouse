@@ -11,8 +11,8 @@ use guesthouse_core::{
     CursorShape as ReadyCursor, Delivery, Frame as ReadyFrame, FrameRing, FrameSink, Session, ViewerFacts,
 };
 use guesthouse_frame_socket::{
-    Colour, CursorMove, CursorShape, Descriptor, Format, Frame, FrameListener, FrameSocket, Hello, Light,
-    Mastering, Message, Packet, Ring, SOCKET_NAME, sealed_bytes,
+    Colour, CursorMove, CursorShape, Descriptor, Format, Frame, FrameListener, FrameSocket, FrameSync, Hello,
+    Light, Mastering, Message, Packet, Ring, RingSync, SOCKET_NAME, sealed_bytes,
 };
 use guesthouse_messages::indirect::{CursorMove as ReadyMove, Look};
 use std::fs::{self, Permissions};
@@ -157,6 +157,10 @@ impl ViewerPort {
                 session.viewer_wants_cursor();
                 true
             }
+            Message::SyncWanted if viewer.greeted => {
+                session.viewer_wants_sync();
+                true
+            }
             Message::Release(release) if viewer.greeted => {
                 session.slot_released(release.generation, release.slot);
                 true
@@ -226,7 +230,19 @@ impl FrameSink for ViewerPort {
         self.send(&Message::Ring(ring), buffers)
     }
 
+    fn ring_sync(&mut self, generation: u32, acquire: BorrowedFd<'_>, release: BorrowedFd<'_>) -> Delivery {
+        self.send(&Message::RingSync(RingSync { generation }), &[acquire, release])
+    }
+
     fn frame_ready(&mut self, frame: &ReadyFrame) -> Delivery {
+        if let Some((acquire_point, release_point)) = frame.sync_points {
+            let sync =
+                FrameSync { generation: frame.generation, slot: frame.slot, acquire_point, release_point };
+            let delivery = self.send(&Message::FrameSync(sync), &[]);
+            if delivery != Delivery::Sent {
+                return delivery;
+            }
+        }
         if let Some(light) = frame.light.filter(|_| frame.look == Look::HDR) {
             let mastering = light.mastering.map(|from| Mastering {
                 chromaticity: from.chromaticity,

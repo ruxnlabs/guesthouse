@@ -246,6 +246,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             tiling: None,
             slots: states,
             unsent: None,
+            sync: None,
         });
         self.display_driver_seen = true;
         self.display_driver = Some(process);
@@ -432,7 +433,15 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             if reached && in_memory && self.copy_engine_busy() {
                 return;
             }
-            let copied = !reached || !in_memory || self.copy_to_memory_slot(slot) == Status::SUCCESS;
+            let (copied, is_async) = if !reached || !in_memory {
+                (true, false)
+            } else {
+                match self.start_slot_copy_maybe_async(slot, now) {
+                    Some(true) => (true, true),
+                    Some(false) => (true, false),
+                    None => (false, false),
+                }
+            };
             // In rows the frame is the viewer's as it lies in the guest's slot, with no copy.
             let tiled = self.frames.ring.as_ref().is_some_and(|ring| ring.tiling.is_some());
             let copied = copied || (tiled && self.fall_back_to_rows());
@@ -440,6 +449,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             let (Some(indirect), Some(ring)) = (frames.indirect.as_mut(), frames.ring.as_mut()) else {
                 return;
             };
+            let generation = ring.generation;
             let Some(landing) = indirect.landing.pop_front() else { return };
             if reached && !copied {
                 ring.slots.abandoned(landing.slot);
@@ -454,6 +464,9 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 }
                 frames.counts.copied += 1;
                 frames.counts.replaced += u64::from(replaced);
+                if !is_async {
+                    self.signal_sync_ready(generation, landing.slot);
+                }
             } else {
                 ring.slots.abandoned(landing.slot);
                 log::warn!("a frame from the display driver never finished");
@@ -595,16 +608,69 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         true
     }
 
-    /// The viewer's own slots go. Copies here are waited for, so none is writing them.
+    /// The viewer's own slots go. Drain any in-flight async copy before freeing them.
     pub(super) fn drop_memory_slots(&mut self) {
+        self.drain_async_ring_copy();
         let Some(ring) = self.frames.ring.as_mut() else { return };
         ring.tiling = None;
         let (memory, space) = (std::mem::take(&mut ring.memory), ring.space);
         memory.iter().for_each(|slot| self.free_slot(slot, space));
     }
 
-    /// Copies the frame in one of the guest's slots to the viewer's own slot. It has the copy
-    /// engine to itself, and waits, as a frame is one short copy.
+    /// Starts copying a guest slot to the viewer's own slot. When explicit sync is active and the
+    /// GPU starts the copy asynchronously, returns `Some(true)` WITHOUT blocking the daemon thread
+    /// (`poll_async_ring_copy` will signal the DRM acquire timeline point on GPU completion).
+    /// Returns `Some(false)` when completed synchronously, or `None` on failure.
+    fn start_slot_copy_maybe_async(&mut self, slot: u32, now: Instant) -> Option<bool> {
+        let (Some(indirect), Some(ring)) = (self.frames.indirect.as_ref(), self.frames.ring.as_ref()) else {
+            return None;
+        };
+        let (Some(guest), Some(host)) = (indirect.slots.get(slot as usize), ring.memory.get(slot as usize))
+        else {
+            return None;
+        };
+        let (allocation, slot_address, picture, own_space, tiling, generation, has_sync) = (
+            guest.allocation,
+            host.address,
+            ring.picture,
+            ring.space,
+            ring.tiling,
+            ring.generation,
+            ring.sync.is_some(),
+        );
+        let source_address = self.surface_address(allocation).ok()?;
+        let source = SurfaceShape {
+            width: picture.width,
+            height: picture.height,
+            format: 0,
+            pitch: picture.pitch,
+            tiling: None,
+            refresh: (0, 1),
+            samples: (1, 0),
+            colour: 0,
+        };
+        let copy = SlotCopy {
+            source,
+            source_address,
+            slot_address,
+            slot_pitch: picture.pitch,
+            width: picture.width,
+            height: picture.height,
+            own_space,
+            slot_tiling: tiling.map(|tiling| tiling.block),
+        };
+        match self.backend.start_slot_copy(&mut services!(self), &copy) {
+            StagingStart::Running if has_sync => {
+                self.track_async_ring_copy(generation, slot, now);
+                Some(true)
+            }
+            StagingStart::Running => (self.wait_for_copy() == Status::SUCCESS).then_some(false),
+            StagingStart::Finished(status) => (status == Status::SUCCESS).then_some(false),
+        }
+    }
+
+    /// Copies the frame in one of the guest's slots to the viewer's own slot synchronously (used
+    /// during initial ring export before sync timelines are sent).
     fn copy_to_memory_slot(&mut self, slot: u32) -> Status {
         let (Some(indirect), Some(ring)) = (self.frames.indirect.as_ref(), self.frames.ring.as_ref()) else {
             return Status::UNSUCCESSFUL;

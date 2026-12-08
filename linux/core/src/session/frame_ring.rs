@@ -7,9 +7,12 @@
 
 use super::copy_bounds::picture_fits;
 use super::{Session, services};
-use crate::frames::{Delivery, Frame, FrameCounts, FrameRing, FrameSink, Picture, Slots, ViewerFacts};
-use crate::frames::{LiveRing, RING_SLOTS, SlotInFlight, SlotMemory};
+use crate::frames::{
+    AsyncCopyInFlight, Delivery, Frame, FrameCounts, FrameRing, FrameSink, LiveRing, Picture, RING_SLOTS,
+    RingSyncState, SlotInFlight, SlotMemory, Slots, ViewerFacts,
+};
 use crate::gpu_addresses::{ALLOCATION_ALIGN, AddressUse};
+use guesthouse_backend::syncobj::RingSyncPair;
 use guesthouse_backend::{
     Backend, BackendError, FilePages, FileRange, GuestMemory, MapRequest, MemoryId, MemoryKind, RingTiling,
     SlotCopy, SpaceId, StagingCopy, StagingStart, Status, SurfaceShape, UnmapRequest,
@@ -37,6 +40,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         self.frames.viewer = true;
         self.frames.viewer_facts = ViewerFacts::default();
         self.frames.viewer_wants_cursor = false;
+        self.frames.viewer_wants_sync = false;
         self.frames.refused = None;
     }
 
@@ -44,6 +48,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     pub fn viewer_wants_cursor(&mut self) {
         self.frames.viewer_wants_cursor = true;
         self.frames.cursor.send_again();
+    }
+
+    /// The viewer supports `wp_linux_drm_syncobj_v1` explicit synchronization timelines.
+    pub fn viewer_wants_sync(&mut self) {
+        self.frames.viewer_wants_sync = true;
     }
 
     /// The tiles this card can lay a viewer's frames out in, for a viewer that says it takes them.
@@ -59,9 +68,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// The viewer has gone. Its buffers go too, and the next one gets its own, so that a slot it might
     /// still have on show is never written again.
     pub fn viewer_left(&mut self) {
+        self.drain_async_ring_copy();
         self.frames.viewer = false;
         self.frames.viewer_facts = ViewerFacts::default();
         self.frames.viewer_wants_cursor = false;
+        self.frames.viewer_wants_sync = false;
         if self.frames.indirect.is_some() {
             self.drop_memory_slots();
             self.keep_ring_for_next_viewer();
@@ -76,11 +87,13 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// The guest's memory stays, so the same slots go to the next viewer under a new generation, and
     /// a release from this one can't touch them.
     pub(super) fn keep_ring_for_next_viewer(&mut self) {
+        self.drain_async_ring_copy();
         self.frames.generation = self.frames.generation.wrapping_add(1);
         let generation = self.frames.generation;
         if let (Some(indirect), Some(ring)) = (self.frames.indirect.as_mut(), self.frames.ring.as_mut()) {
             ring.generation = generation;
             ring.unsent = None;
+            ring.sync = None;
             ring.slots.viewer_gone();
             indirect.needs_export = true;
             indirect.export_refused = false;
@@ -142,21 +155,120 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             return Delivery::NotNow;
         }
         let Some(ring) = self.frames.ring.as_mut() else { return Delivery::NotNow };
-        let Some(buffers) = &ring.unsent else { return Delivery::Sent };
-        let shared =
-            FrameRing { generation: ring.generation, slots: ring.slots.count(), size: ring.slot_size };
-        let borrowed: Vec<_> = buffers.iter().map(AsFd::as_fd).collect();
-        let delivery = sink.ring_opened(&shared, &borrowed);
-        match delivery {
-            Delivery::Sent => {
-                // The viewer has its own descriptors now. The daemon has no use for these.
-                ring.unsent = None;
-                log::info!("ring {}: {} slots of {:#x} bytes", shared.generation, shared.slots, shared.size);
+        if let Some(buffers) = &ring.unsent {
+            let shared =
+                FrameRing { generation: ring.generation, slots: ring.slots.count(), size: ring.slot_size };
+            let borrowed: Vec<_> = buffers.iter().map(AsFd::as_fd).collect();
+            let delivery = sink.ring_opened(&shared, &borrowed);
+            match delivery {
+                Delivery::Sent => {
+                    ring.unsent = None;
+                    log::info!(
+                        "ring {}: {} slots of {:#x} bytes",
+                        shared.generation,
+                        shared.slots,
+                        shared.size
+                    );
+                }
+                Delivery::NotNow => return Delivery::NotNow,
+                Delivery::Gone => {
+                    self.viewer_left();
+                    return Delivery::Gone;
+                }
             }
-            Delivery::NotNow => {}
-            Delivery::Gone => self.viewer_left(),
         }
-        delivery
+        // Attach and deliver explicit-sync DRM timeline syncobjs if requested by the viewer.
+        if self.frames.viewer_wants_sync
+            && !self.frames.viewer_facts.wants_memory
+            && self.frames.ring.as_ref().is_some_and(|r| r.sync.is_none())
+        {
+            self.attach_ring_sync();
+        }
+        if let Some(ring) = self.frames.ring.as_mut()
+            && let Some(sync) = ring.sync.as_mut()
+            && let Some((acq, rel)) = &sync.unsent
+        {
+            let delivery = sink.ring_sync(ring.generation, acq.as_fd(), rel.as_fd());
+            match delivery {
+                Delivery::Sent => {
+                    sync.unsent = None;
+                    log::info!("ring {}: explicit sync timelines exported", ring.generation);
+                }
+                Delivery::NotNow => return Delivery::NotNow,
+                Delivery::Gone => {
+                    self.viewer_left();
+                    return Delivery::Gone;
+                }
+            }
+        }
+        Delivery::Sent
+    }
+
+    fn attach_ring_sync(&mut self) {
+        let Some(slots) = self.frames.ring.as_ref().map(|r| r.slots.count()) else { return };
+        let Some(drm_fd) = self.backend.sync_drm_fd() else { return };
+        match RingSyncPair::new(drm_fd).and_then(|pair| pair.export_fds().map(|fds| (pair, fds))) {
+            Ok((pair, fds)) => {
+                if let Some(ring) = self.frames.ring.as_mut() {
+                    ring.sync = Some(RingSyncState::new(pair, fds, slots));
+                }
+            }
+            Err(err) => {
+                log::warn!("explicit sync unavailable on render node: {err}");
+                self.frames.viewer_wants_sync = false;
+            }
+        }
+    }
+
+    /// Polls any in-flight asynchronous GPU ring copy and signals its DRM acquire timeline point
+    /// as soon as the copy engine finishes.
+    pub(super) fn poll_async_ring_copy(&mut self, now: Instant) {
+        let Some(flight) = self.frames.async_copy else { return };
+        if let Some(status) = self.backend.poll_staging_copy(&mut services!(self), now) {
+            self.frames.async_copy = None;
+            if status != Status::SUCCESS {
+                self.frames.complain("an async GPU ring copy failed");
+            }
+            if let Some(ring) = self.frames.ring_of(flight.generation)
+                && let Some(sync) = &ring.sync
+            {
+                let _ = sync.pair.acquire.signal(flight.acquire_point);
+            }
+        }
+    }
+
+    /// Waits for any in-flight async GPU ring copy before freeing/replacing ring memory.
+    pub(super) fn drain_async_ring_copy(&mut self) {
+        let Some(flight) = self.frames.async_copy.take() else { return };
+        let _ = self.wait_for_copy();
+        if let Some(ring) = self.frames.ring_of(flight.generation)
+            && let Some(sync) = &ring.sync
+        {
+            let _ = sync.pair.acquire.signal(flight.acquire_point);
+        }
+    }
+
+    /// Starts an asynchronous ring copy tracked on `self.frames.async_copy`, allocating its
+    /// explicit-sync timeline points immediately so the frame can be delivered without stalling.
+    pub(super) fn track_async_ring_copy(&mut self, generation: u32, slot: u32, _now: Instant) {
+        let acq = self
+            .frames
+            .ring_of(generation)
+            .and_then(|ring| ring.sync.as_mut())
+            .map(|sync| sync.alloc_points(slot).0);
+        if let Some(acquire_point) = acq {
+            self.frames.async_copy = Some(AsyncCopyInFlight { generation, acquire_point });
+        }
+    }
+
+    /// Signals an immediately completed frame on the ring's acquire timeline (if explicit sync is active).
+    pub(super) fn signal_sync_ready(&mut self, generation: u32, slot: u32) {
+        if let Some(ring) = self.frames.ring_of(generation)
+            && let Some(sync) = ring.sync.as_mut()
+        {
+            let (acq, _rel) = sync.alloc_points(slot);
+            let _ = sync.pair.acquire.signal(acq);
+        }
     }
 
     fn deliver_frame(&mut self, sink: &mut dyn FrameSink) -> Delivery {
@@ -169,10 +281,27 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let Some((slot, sequence)) = ring.slots.pending() else { return Delivery::NotNow };
         let light = self.frames.indirect.as_ref().and_then(|indirect| indirect.light[slot as usize]);
         let (generation, picture, look, tiling) = (ring.generation, ring.picture, ring.look, ring.tiling);
-        let frame = Frame { generation, slot, sequence, picture, look, light, tiling };
+        // Ensure explicit sync points are allocated if sync was attached after the frame landed.
+        let sync_points = if let Some(sync) = ring.sync.as_mut() {
+            if let Some(pts) = sync.slot_points.get(slot as usize).copied().flatten() {
+                Some(pts)
+            } else {
+                let pts = sync.alloc_points(slot);
+                let _ = sync.pair.acquire.signal(pts.0);
+                Some(pts)
+            }
+        } else {
+            None
+        };
+        let frame = Frame { generation, slot, sequence, picture, look, light, tiling, sync_points };
         let delivery = sink.frame_ready(&frame);
         if delivery == Delivery::Sent {
             ring.slots.sent(slot);
+            if let Some(sync) = ring.sync.as_mut()
+                && let Some(entry) = sync.slot_points.get_mut(slot as usize)
+            {
+                *entry = None;
+            }
             self.frames.counts.sent += 1;
         }
         delivery
@@ -185,6 +314,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// Everything that happens to the ring away from a message: making it, closing old ones, and
     /// catching up. It's all on this thread, but none of it holds a guest's reply back.
     pub(super) fn service_frames(&mut self, now: Instant) {
+        self.poll_async_ring_copy(now);
         self.close_retired_rings();
         self.service_indirect(now);
         if let Some(picture) = self.frames.wanted_ring() {
@@ -236,6 +366,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             tiling: None,
             slots,
             unsent: Some(buffers),
+            sync: None,
         })
     }
 

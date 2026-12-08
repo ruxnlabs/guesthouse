@@ -129,6 +129,10 @@ impl CardWork {
     }
 
     /// The next space whose work failed on the card, if any.
+    pub fn drm_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.xe.drm_fd()
+    }
+
     pub fn take_fault(&mut self) -> Option<SpaceId> {
         self.faults.pop_front()
     }

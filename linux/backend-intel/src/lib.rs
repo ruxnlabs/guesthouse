@@ -679,6 +679,10 @@ impl Backend for IntelBackend {
     }
 
     /// A buffer of the card's, as a file a viewer on the same card can import.
+    fn sync_drm_fd(&mut self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.work.as_ref().and_then(|w| w.drm_fd())
+    }
+
     fn export_memory(&mut self, memory: MemoryId, _size: u64) -> Result<OwnedFd, BackendError> {
         match &mut self.work {
             Some(work) => work.export(memory),

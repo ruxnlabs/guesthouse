@@ -1491,6 +1491,12 @@ impl Backend for AmdBackend {
         Ok(GpuClock { hertz, ticks })
     }
 
+    fn sync_drm_fd(&mut self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::{AsRawFd, BorrowedFd};
+        // SAFETY: `self.device` owns the open amdgpu DRM render node fd for the lifetime of `&self`.
+        Some(unsafe { BorrowedFd::borrow_raw(self.device.as_raw_fd()) })
+    }
+
     fn export_memory(&mut self, memory: MemoryId, _size: u64) -> Result<OwnedFd, BackendError> {
         self.make_plain(memory, "exported").map_err(BackendError::new)?;
         let bo = self

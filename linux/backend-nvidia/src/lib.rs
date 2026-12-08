@@ -630,6 +630,10 @@ impl<R: Rm + OpenRm> Backend for NvidiaBackend<R> {
         self.device.gpu_time().map_err(memory_error)
     }
 
+    fn sync_drm_fd(&mut self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.device.rm.render_node_fd()
+    }
+
     fn export_memory(&mut self, memory: MemoryId, size: u64) -> Result<OwnedFd, BackendError> {
         self.device.export_dmabuf(handle_of(memory), size).map_err(memory_error)
     }

@@ -9,6 +9,7 @@ use super::Cursor;
 use super::IndirectRing;
 use super::Registering;
 use super::{Picture, Slots};
+use guesthouse_backend::syncobj::RingSyncPair;
 use guesthouse_backend::{MemoryId, RingTiling, SpaceId, SurfaceShape};
 use guesthouse_messages::adapter::DisplayMode;
 use guesthouse_messages::indirect::{Look, RingName};
@@ -32,6 +33,40 @@ pub(crate) struct SlotMemory {
     pub host_address: Option<u64>,
 }
 
+/// Per-ring DRM timeline syncobjs (acquire + release) for explicit sync.
+#[derive(Debug)]
+pub(crate) struct RingSyncState {
+    pub pair: RingSyncPair,
+    pub unsent: Option<(OwnedFd, OwnedFd)>,
+    pub next_point: u64,
+    pub slot_points: Vec<Option<(u64, u64)>>,
+}
+
+impl RingSyncState {
+    pub fn new(pair: RingSyncPair, fds: (OwnedFd, OwnedFd), slots: u32) -> Self {
+        Self { pair, unsent: Some(fds), next_point: 0, slot_points: vec![None; slots as usize] }
+    }
+
+    pub fn alloc_points(&mut self, slot: u32) -> (u64, u64) {
+        self.next_point = self.next_point.wrapping_add(1).max(1);
+        let acq = self.next_point;
+        self.next_point = self.next_point.wrapping_add(1).max(1);
+        let rel = self.next_point;
+        if let Some(entry) = self.slot_points.get_mut(slot as usize) {
+            *entry = Some((acq, rel));
+        }
+        (acq, rel)
+    }
+}
+
+/// An asynchronous GPU ring copy currently running on the card's copy engine; its acquire point
+/// is signaled as soon as `poll_staging_copy` reports completion.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AsyncCopyInFlight {
+    pub generation: u32,
+    pub acquire_point: u64,
+}
+
 /// A ring that exists.
 #[derive(Debug)]
 pub(crate) struct LiveRing {
@@ -46,6 +81,8 @@ pub(crate) struct LiveRing {
     pub slots: Slots,
     /// The buffers, until the sink has taken them.
     pub unsent: Option<Vec<OwnedFd>>,
+    /// Explicit sync timelines for this ring generation, when negotiated with the viewer.
+    pub sync: Option<RingSyncState>,
 }
 
 /// A slot a copy is writing.
@@ -107,6 +144,10 @@ pub(crate) struct ScreenFrames {
     pub cursor: Cursor,
     /// The viewer draws the cursor itself.
     pub viewer_wants_cursor: bool,
+    /// The viewer supports `wp_linux_drm_syncobj_v1` explicit sync timelines.
+    pub viewer_wants_sync: bool,
+    /// Async GPU copy currently running into a ring slot (signaled on completion).
+    pub async_copy: Option<AsyncCopyInFlight>,
     pub ring: Option<LiveRing>,
     /// Rings to close, once nothing is writing them.
     pub retired: Vec<LiveRing>,
@@ -127,12 +168,18 @@ pub(crate) struct ScreenFrames {
 impl ScreenFrames {
     /// Whether the main loop has anything to do here.
     pub fn has_work(&self) -> bool {
-        self.viewer || !self.retired.is_empty() || self.registering.is_some() || self.indirect.is_some()
+        self.viewer
+            || !self.retired.is_empty()
+            || self.registering.is_some()
+            || self.indirect.is_some()
+            || self.async_copy.is_some()
     }
 
     /// The guest is waiting, or a frame is on its way out.
     pub fn is_urgent(&self) -> bool {
-        self.registering.is_some() || self.indirect.as_ref().is_some_and(|ring| !ring.landing.is_empty())
+        self.registering.is_some()
+            || self.async_copy.is_some()
+            || self.indirect.as_ref().is_some_and(|ring| !ring.landing.is_empty())
     }
 
     pub fn owns_ring(&self, process: u32, name: RingName) -> bool {
@@ -229,6 +276,7 @@ mod tests {
             tiling: None,
             slots: Slots::new(RING_SLOTS),
             unsent: None,
+            sync: None,
         }
     }
 

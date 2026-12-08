@@ -14,6 +14,7 @@ mod driver;
 pub mod guest_text;
 mod memory;
 mod pci_address;
+pub mod syncobj;
 mod types;
 
 pub use driver::{
@@ -273,6 +274,11 @@ pub trait Backend: Sized {
     /// at its own rate gives that rate and the raw counter.
     fn gpu_timestamp_clock(&mut self) -> Result<GpuClock, BackendError> {
         Ok(GpuClock::nanoseconds(self.gpu_clock()?))
+    }
+
+    /// Returns the card's DRM render node fd for creating explicit-sync timeline syncobjs, if any.
+    fn sync_drm_fd(&mut self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        None
     }
 
     /// Hands out memory as a file another process can use where it lies, for frames that stay in
