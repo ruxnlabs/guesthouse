@@ -11,7 +11,7 @@ use gpui::{
 };
 
 /// Width of the shadow around a floating window, which is also where a drag resizes it.
-pub(crate) const INSET: f32 = 10.0;
+pub(crate) const INSET: f32 = 20.0;
 /// The floating window's corner radius, GNOME's for its own windows' top corners.
 const RADIUS: f32 = 12.0;
 
@@ -93,12 +93,22 @@ pub fn framed(content: Div, p: &Palette, window: &mut Window, blur: &mut BlurReq
         .on_mouse_move(|_, _, cx| cx.stop_propagation())
         .child(content);
     if floating {
-        inner = inner.rounded(radius).border_1().border_color(border).shadow(vec![gpui::BoxShadow {
-            color: Hsla { h: 0.0, s: 0.0, l: 0.0, a: 0.4 },
-            blur_radius: inset / 2.0,
-            spread_radius: px(0.0),
-            offset: point(px(0.0), px(0.0)),
-        }]);
+        let active = window.is_window_active();
+        let (key_alpha, contact_alpha) = if active { (0.44, 0.24) } else { (0.26, 0.14) };
+        inner = inner.rounded(radius).border_1().border_color(border).shadow(vec![
+            gpui::BoxShadow {
+                color: Hsla { h: 0.0, s: 0.0, l: 0.0, a: key_alpha },
+                blur_radius: px(14.0),
+                spread_radius: px(0.0),
+                offset: point(px(0.0), px(4.0)),
+            },
+            gpui::BoxShadow {
+                color: Hsla { h: 0.0, s: 0.0, l: 0.0, a: contact_alpha },
+                blur_radius: px(3.0),
+                spread_radius: px(0.0),
+                offset: point(px(0.0), px(1.0)),
+            },
+        ]);
     }
     outer.child(inner)
 }

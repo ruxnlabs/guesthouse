@@ -22,6 +22,8 @@ use wayland_protocols::ext::background_effect::v1::client::ext_background_effect
     self, Capability, ExtBackgroundEffectManagerV1,
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1;
+use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
+use wayland_protocols_plasma::blur::client::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager;
 
 /// What the blur covers: the window's own rectangle inside its shadow, with round corners, in the
 /// surface's logical pixels. `None` takes the blur away.
@@ -73,12 +75,17 @@ struct State {
     blur_capable: bool,
 }
 
+enum BackendBlur {
+    Ext(ExtBackgroundEffectSurfaceV1),
+    Kde { manager: OrgKdeKwinBlurManager, surface: WlSurface, blur: Option<OrgKdeKwinBlur> },
+}
+
 struct Blur {
     connection: Connection,
     queue: EventQueue<State>,
     state: State,
     compositor: WlCompositor,
-    effect: ExtBackgroundEffectSurfaceV1,
+    backend: BackendBlur,
     shown: Option<Shape>,
 }
 
@@ -132,12 +139,7 @@ impl Blur {
         };
         let connection = Connection::from_backend(backend);
         let (globals, mut queue) = registry_queue_init::<State>(&connection).ok()?;
-        let kde = globals.contents().with_list(|list| list.iter().any(|g| g.interface == KDE_BLUR));
-        if kde {
-            return None;
-        }
         let qh = queue.handle();
-        let manager: ExtBackgroundEffectManagerV1 = globals.bind(&qh, 1..=1, ()).ok()?;
         let compositor: WlCompositor = globals.bind(&qh, 1..=4, ()).ok()?;
         // SAFETY: the window's `wl_surface`, GPUI's, valid for as long as the window, which this
         // goes with; the id is checked against the interface.
@@ -149,11 +151,33 @@ impl Blur {
         }
         .ok()?;
         let surface = WlSurface::from_id(&connection, surface_id).ok()?;
-        let effect = manager.get_background_effect(&surface, &qh, ());
-        let mut state = State { blur_capable: false };
-        // The capabilities come as the manager is bound.
-        queue.roundtrip(&mut state).ok()?;
-        Some(Self { connection, queue, state, compositor, effect, shown: None })
+
+        // Prefer standard ext-background-effect-v1 (GNOME 51+, Plasma 6.2+); fall back to KDE's
+        // org_kde_kwin_blur_manager with an explicit rounded region so blur never bleeds into the
+        // transparent client-side shadow border.
+        if let Ok(manager) = globals.bind::<ExtBackgroundEffectManagerV1, _, _>(&qh, 1..=1, ()) {
+            let effect = manager.get_background_effect(&surface, &qh, ());
+            let mut state = State { blur_capable: false };
+            queue.roundtrip(&mut state).ok()?;
+            return Some(Self {
+                connection,
+                queue,
+                state,
+                compositor,
+                backend: BackendBlur::Ext(effect),
+                shown: None,
+            });
+        }
+        let manager: OrgKdeKwinBlurManager = globals.bind(&qh, 1..=1, ()).ok()?;
+        let state = State { blur_capable: true };
+        Some(Self {
+            connection,
+            queue,
+            state,
+            compositor,
+            backend: BackendBlur::Kde { manager, surface, blur: None },
+            shown: None,
+        })
     }
 
     fn show(&mut self, shape: Option<Shape>) {
@@ -163,16 +187,36 @@ impl Blur {
             return;
         }
         let qh = self.queue.handle();
-        match shape {
-            Some(shape) => {
-                let region = self.compositor.create_region(&qh, ());
-                for (x, y, w, h) in shape.rects() {
-                    region.add(x, y, w, h);
+        match &mut self.backend {
+            BackendBlur::Ext(effect) => match shape {
+                Some(shape) => {
+                    let region = self.compositor.create_region(&qh, ());
+                    for (x, y, w, h) in shape.rects() {
+                        region.add(x, y, w, h);
+                    }
+                    effect.set_blur_region(Some(&region));
+                    region.destroy();
                 }
-                self.effect.set_blur_region(Some(&region));
-                region.destroy();
-            }
-            None => self.effect.set_blur_region(None),
+                None => effect.set_blur_region(None),
+            },
+            BackendBlur::Kde { manager, surface, blur } => match shape {
+                Some(shape) => {
+                    let region = self.compositor.create_region(&qh, ());
+                    for (x, y, w, h) in shape.rects() {
+                        region.add(x, y, w, h);
+                    }
+                    let obj = blur.get_or_insert_with(|| manager.create(surface, &qh, ()));
+                    obj.set_region(Some(&region));
+                    obj.commit();
+                    region.destroy();
+                }
+                None => {
+                    manager.unset(surface);
+                    if let Some(old) = blur.take() {
+                        old.release();
+                    }
+                }
+            },
         }
         let _ = self.connection.flush();
         self.shown = shape;
@@ -209,6 +253,8 @@ impl Dispatch<ExtBackgroundEffectManagerV1, ()> for State {
 delegate_noop!(State: ignore WlCompositor);
 delegate_noop!(State: ignore WlRegion);
 delegate_noop!(State: ignore ExtBackgroundEffectSurfaceV1);
+delegate_noop!(State: ignore OrgKdeKwinBlurManager);
+delegate_noop!(State: ignore OrgKdeKwinBlur);
 
 #[cfg(test)]
 mod tests {

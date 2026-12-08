@@ -188,7 +188,11 @@ pub fn run_window(launch: WindowLaunch) {
         #[cfg(target_os = "linux")]
         let (target_w, target_h, start_maximized) = initial_window
             .map(|saved| {
-                ((saved.width as f32).clamp(900.0, 7680.0), (saved.height as f32).clamp(580.0, 4320.0), saved.maximized)
+                (
+                    (saved.width as f32).clamp(900.0, 7680.0),
+                    (saved.height as f32).clamp(580.0, 4320.0),
+                    saved.maximized,
+                )
             })
             .unwrap_or((1160.0, 740.0, false));
         #[cfg(not(target_os = "linux"))]

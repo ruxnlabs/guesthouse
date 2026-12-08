@@ -156,8 +156,16 @@ impl BackdropMode {
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl BackdropMode {
     /// Maps the backdrop choice to GPUI's native window background mode.
+    ///
+    /// On Linux, translucent modes use `Transparent` rather than GPUI's `Blurred`: GPUI 0.2.2
+    /// attaches `org_kde_kwin_blur` without a region, which blurs the transparent shadow inset
+    /// around the window on KDE Plasma. `blur.rs` instead requests blur clipped to the inner
+    /// rounded rectangle through `ext-background-effect-v1` or `org_kde_kwin_blur::set_region`.
     pub fn window_background(self) -> WindowBackgroundAppearance {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::FrostedGlass | Self::Subtle => WindowBackgroundAppearance::Transparent,
+            #[cfg(not(target_os = "linux"))]
             Self::FrostedGlass | Self::Subtle => WindowBackgroundAppearance::Blurred,
             Self::Solid => WindowBackgroundAppearance::Opaque,
         }
