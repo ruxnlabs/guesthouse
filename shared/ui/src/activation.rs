@@ -6,6 +6,9 @@
 //! with its own event queue. It binds the seat itself, so that its own pointer and keyboard hear the
 //! same clicks and keys GPUI does, each with the serial the compositor wants as proof that the user
 //! asked: a token made with the serial of the click on Open Screen lets the screen come forward.
+//!
+//! The same serial sets the clipboard (`clipboard.rs`): GPUI 0.2.2 sets it with the serial of the last
+//! key press only, which a Copy button's click doesn't have, so the compositor refused it.
 
 use gpui::Window;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -20,12 +23,14 @@ use wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::{se
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 
 #[derive(Default)]
-struct State {
+pub(crate) struct State {
     /// The latest press's serial: a mouse button's or a key's.
     serial: Option<u32>,
     pointer: Option<WlPointer>,
     keyboard: Option<WlKeyboard>,
     token: Option<String>,
+    /// The clipboard's sources set and not yet replaced (`clipboard.rs`).
+    pub(crate) sources: usize,
 }
 
 struct Activation {
@@ -35,6 +40,7 @@ struct Activation {
     manager: XdgActivationV1,
     seat: WlSeat,
     surface: WlSurface,
+    selection: Option<crate::clipboard::Selection>,
 }
 
 /// The window's tokens, kept with its view. Empty until the first frame; then `None` inside where
@@ -67,6 +73,29 @@ impl ActivationAsk {
         self.prepare(window);
         self.0.as_mut()?.as_mut()?.token(app_id)
     }
+
+    /// Puts `text` on the clipboard with the serial of the latest press. False where it can't (X11,
+    /// no press yet, no data device), for GPUI's own call to do what it can.
+    pub fn copy(&mut self, window: &Window, text: &str) -> bool {
+        self.prepare(window);
+        let Some(Some(activation)) = self.0.as_mut() else { return false };
+        let (Some(serial), Some(selection)) = (activation.state.serial, activation.selection.as_ref()) else {
+            return false;
+        };
+        selection.set(&activation.queue.handle(), text, serial);
+        activation.state.sources += 1;
+        let _ = activation.connection.flush();
+        true
+    }
+
+    /// Answers what the clipboard's readers asked since the last look. Whether a source is still
+    /// set, so that the window keeps looking while one is.
+    pub fn serve(&mut self) -> bool {
+        let Some(Some(activation)) = self.0.as_mut() else { return false };
+        let _ = activation.queue.dispatch_pending(&mut activation.state);
+        let _ = activation.connection.flush();
+        activation.state.sources > 0
+    }
 }
 
 impl Activation {
@@ -98,10 +127,11 @@ impl Activation {
         }
         .ok()?;
         let surface = WlSurface::from_id(&connection, surface_id).ok()?;
+        let selection = crate::clipboard::Selection::new(&globals, &seat, &qh);
         let mut state = State::default();
         // The seat says what it has, and the pointer and keyboard are made as it does.
         queue.roundtrip(&mut state).ok()?;
-        Some(Self { connection, queue, state, manager, seat, surface })
+        Some(Self { connection, queue, state, manager, seat, surface, selection })
     }
 
     fn token(&mut self, app_id: &str) -> Option<String> {

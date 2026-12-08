@@ -68,6 +68,9 @@ pub struct GuesthouseView {
     /// Tokens for the screens the window opens to come forward with (`activation.rs`).
     #[cfg(target_os = "linux")]
     activation: crate::activation::ActivationAsk,
+    /// A look every 50 ms answers the clipboard's readers while this window's copy is the clipboard.
+    #[cfg(target_os = "linux")]
+    serving_clipboard: bool,
     /// The titlebar's buttons by the desktop's layout; `None` until it is known (Linux).
     pub(crate) buttons: Option<ButtonLayout>,
     /// The last `PathRequest` a chooser was opened for.
@@ -100,6 +103,8 @@ impl GuesthouseView {
             blur_request: Default::default(),
             #[cfg(target_os = "linux")]
             activation: Default::default(),
+            #[cfg(target_os = "linux")]
+            serving_clipboard: false,
             buttons: if cfg!(windows) { Some(ButtonLayout::default()) } else { None },
             path_asked: None,
             page_scroll: ScrollHandle::new(),
@@ -240,6 +245,40 @@ impl GuesthouseView {
         }
     }
 
+    /// Puts `text` on the clipboard. GPUI keeps it for a paste in this window, and on X11 and Windows
+    /// GPUI's call is all there is; on Wayland the window sets the selection itself, with the serial
+    /// of the press that asked, which GPUI's call lacks after a click (`clipboard.rs`).
+    pub(crate) fn copy_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        // GPUI's first, so that its copy for a paste here is this text; then the window's own, which
+        // the compositor takes where GPUI's serial was refused, and which comes last where both were.
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        #[cfg(target_os = "linux")]
+        if self.activation.copy(window, &text) {
+            self.serve_clipboard(cx);
+        }
+        #[cfg(windows)]
+        let _ = (window, text);
+    }
+
+    /// While a selection this window set is the clipboard, its readers are answered every 50 ms.
+    #[cfg(target_os = "linux")]
+    fn serve_clipboard(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.serving_clipboard, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+                let still = this.update(cx, |view, _| view.activation.serve()).unwrap_or(false);
+                if !still {
+                    let _ = this.update(cx, |view, _| view.serving_clipboard = false);
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// The backdrop as drawn: the chosen one, always.
     pub(crate) fn shown(&self, backdrop: BackdropMode) -> BackdropMode {
         backdrop
@@ -294,7 +333,7 @@ impl GuesthouseView {
             }
             // The Windows app copies through its own controller.
             #[cfg(target_os = "linux")]
-            UiAction::CopyText(text) => cx.write_to_clipboard(ClipboardItem::new_string(text.clone())),
+            UiAction::CopyText(text) => self.copy_text(text.clone(), window, cx),
             UiAction::MinimizeWindow => window.minimize_window(),
             UiAction::MaximizeOrRestoreWindow => window.zoom_window(),
             UiAction::ToggleSidebar => {
@@ -393,11 +432,11 @@ impl GuesthouseView {
             KeyEditOutcome::Copy(_) | KeyEditOutcome::Cut(_) if areas::is_secret(field) => {}
             KeyEditOutcome::Copy(text) => {
                 if !text.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.copy_text(text, window, cx);
                 }
             }
             KeyEditOutcome::Cut(text) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.copy_text(text, window, cx);
                 self.commit_edit(cx);
             }
             KeyEditOutcome::Paste => {

@@ -8,6 +8,8 @@ pub mod areas;
 mod blur;
 #[cfg(target_os = "linux")]
 mod client_frame;
+#[cfg(target_os = "linux")]
+mod clipboard;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod components;
 #[cfg(target_os = "linux")]
