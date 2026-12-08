@@ -1,21 +1,16 @@
 //! Page builders and visual primitives for the GPUI setup wizard (`ui.rs`).
 
 use gpui::{
-    AnyElement, Context, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, div, px,
 };
 use guesthouse_ui::Palette;
+use guesthouse_ui::setup::{self, badge, button, caption, card, heading, row};
+pub use guesthouse_ui::setup::{NoticeKind, notice_banner};
 
 use crate::engine::{Mode, StepId};
 use crate::ui::{EXIT_CANCELLED, EXIT_OPEN_APP, Row, SetupView, Start, State};
 use crate::{log, system};
-
-#[derive(Clone, Copy)]
-pub enum NoticeKind {
-    Info,
-    Warning,
-    Error,
-}
 
 pub fn welcome(
     view: &SetupView,
@@ -215,27 +210,15 @@ pub fn running(
     parts: &mut Vec<AnyElement>,
     buttons: &mut Vec<AnyElement>,
 ) {
-    parts.push(heading(
-        if uninstall {
-            "Removing Guesthouse"
-        } else {
-            "Installing Guesthouse"
-        },
+    setup::progress(
+        if uninstall { "Removing Guesthouse" } else { "Installing Guesthouse" },
         "This takes a minute or so, longer if machines are running or Windows has to turn a feature on. The window can be closed when it is done.",
+        view.close_refused.then_some("It can't be stopped half way: the window closes when it is done."),
+        steps_card(&view.start, &view.rows, p),
         p,
-    ));
-
-    if view.close_refused {
-        parts.push(notice_banner(
-            NoticeKind::Info,
-            None,
-            "It can't be stopped half way: the window closes when it is done.",
-            p,
-        ));
-    }
-
-    parts.push(steps_card(&view.start, &view.rows, p));
-    buttons.push(button("setup-close-busy", "Close", false, false, p, |_, _, _| {}));
+        parts,
+        buttons,
+    );
 }
 
 pub fn done(
@@ -336,12 +319,6 @@ pub fn failed(
     let uninstall = start.ctx.mode == Mode::Uninstall;
     let outcome = view.outcome.as_ref();
 
-    parts.push(heading(
-        if uninstall { "Guesthouse couldn't be removed" } else { "Guesthouse couldn't be installed" },
-        "It stopped at the step that failed; nothing after it was done.",
-        p,
-    ));
-
     let (title, reason) = match outcome.and_then(|o| o.failed.as_ref()) {
         Some((id, reason)) => (
             start.plan.iter().find(|s| s.id == *id).map(|s| s.title.clone()).unwrap_or_default(),
@@ -349,8 +326,6 @@ pub fn failed(
         ),
         None => ("The steps".to_string(), "they ended without saying how".to_string()),
     };
-
-    parts.push(notice_banner(NoticeKind::Error, Some(&format!("{title}: failed")), &reason, p));
 
     let log_file = outcome.map(|o| o.log.clone()).unwrap_or_else(log::path);
     let done =
@@ -365,8 +340,16 @@ pub fn failed(
         "Nothing was installed.".to_string()
     };
 
-    parts.push(caption(&format!("What happened is in {}. {next}", log_file.display()), p));
-    parts.push(steps_card(start, &view.rows, p));
+    setup::failure(
+        if uninstall { "Guesthouse couldn't be removed" } else { "Guesthouse couldn't be installed" },
+        "It stopped at the step that failed; nothing after it was done.",
+        &format!("{title}: failed"),
+        &reason,
+        &format!("What happened is in {}. {next}", log_file.display()),
+        steps_card(start, &view.rows, p),
+        p,
+        parts,
+    );
 
     buttons.push(button(
         "setup-open-log",
@@ -387,187 +370,5 @@ pub fn failed(
 }
 
 fn steps_card(start: &Start, rows: &[Row], p: &Palette) -> AnyElement {
-    let items = start
-        .plan
-        .iter()
-        .zip(rows)
-        .enumerate()
-        .map(|(i, (step, r))| {
-            let words = r.detail.clone().unwrap_or_else(|| step.caption.clone());
-            let word = r.word.as_deref().map(|w| {
-                let color = match r.state {
-                    State::Failed => p.red,
-                    _ => p.green,
-                };
-                div()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(color)
-                    .child(w.to_string())
-                    .into_any_element()
-            });
-            row(badge(i + 1, r.state, p), &step.title, Some(&words), word, p)
-        })
-        .collect();
-    card(items, p)
-}
-
-fn heading(title: &str, line: &str, p: &Palette) -> AnyElement {
-    div()
-        .pt(px(4.0))
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .child(
-            div()
-                .text_size(px(22.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text)
-                .child(title.to_string()),
-        )
-        .child(div().text_size(px(13.0)).text_color(p.subtext).child(line.to_string()))
-        .into_any_element()
-}
-
-fn caption(text: &str, p: &Palette) -> AnyElement {
-    div().text_size(px(12.0)).text_color(p.muted).child(text.to_string()).into_any_element()
-}
-
-pub fn notice_banner(kind: NoticeKind, title: Option<&str>, message: &str, p: &Palette) -> AnyElement {
-    let (bg, border, fg) = match kind {
-        NoticeKind::Info => (p.accent_bg, p.accent, p.text),
-        NoticeKind::Warning => (p.amber_bg, p.amber, p.amber),
-        NoticeKind::Error => (p.red_bg, p.red, p.red),
-    };
-    let mut box_div = div()
-        .w_full()
-        .px(px(12.0))
-        .py(px(10.0))
-        .rounded(px(8.0))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .flex()
-        .flex_col()
-        .gap(px(2.0));
-    if let Some(title) = title {
-        box_div = box_div.child(
-            div()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(fg)
-                .child(title.to_string()),
-        );
-    }
-    box_div.child(div().text_size(px(12.0)).text_color(p.text).child(message.to_string())).into_any_element()
-}
-
-fn card(rows: Vec<Div>, p: &Palette) -> AnyElement {
-    let mut list = div()
-        .w_full()
-        .rounded(px(10.0))
-        .bg(p.card_bg)
-        .border_1()
-        .border_color(p.border)
-        .flex()
-        .flex_col()
-        .overflow_hidden();
-
-    for (i, r) in rows.into_iter().enumerate() {
-        let wrapped = if i > 0 { r.border_t_1().border_color(p.border) } else { r };
-        list = list.child(wrapped);
-    }
-    list.into_any_element()
-}
-
-fn row(
-    badge_el: AnyElement,
-    title: &str,
-    words: Option<&str>,
-    right: Option<AnyElement>,
-    p: &Palette,
-) -> Div {
-    let mut text_col = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(
-        div()
-            .text_size(px(13.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(p.text)
-            .child(title.to_string()),
-    );
-    if let Some(words) = words.filter(|w| !w.is_empty()) {
-        text_col = text_col.child(div().text_size(px(12.0)).text_color(p.subtext).child(words.to_string()));
-    }
-
-    let mut r = div()
-        .w_full()
-        .px(px(14.0))
-        .py(px(11.0))
-        .flex()
-        .items_center()
-        .gap(px(12.0))
-        .child(div().flex_shrink_0().child(badge_el))
-        .child(text_col);
-    if let Some(right) = right {
-        r = r.child(div().flex_shrink_0().child(right));
-    }
-    r
-}
-
-fn badge(n: usize, state: State, p: &Palette) -> AnyElement {
-    let (border, bg, fg, label): (_, _, _, String) = match state {
-        State::Waiting => (p.border_strong, p.surface0, p.subtext, n.to_string()),
-        State::Working => (p.amber, p.amber_bg, p.amber, "…".into()),
-        State::Done => (p.green, p.green_bg, p.green, "✓".into()),
-        State::Failed => (p.red, p.red_bg, p.red, "×".into()),
-    };
-    div()
-        .w(px(24.0))
-        .h(px(24.0))
-        .rounded_full()
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(11.5))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(fg)
-        .child(label)
-        .into_any_element()
-}
-
-fn button(
-    id: &'static str,
-    text: &str,
-    accent: bool,
-    enabled: bool,
-    p: &Palette,
-    on_press: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    let (bg, fg, border) = match (accent, enabled) {
-        (_, false) => (p.surface0, p.muted, p.border),
-        (true, true) => (p.accent, p.on_accent, p.accent),
-        (false, true) => (p.surface0, p.text, p.border_strong),
-    };
-    let mut btn = div()
-        .id(SharedString::from(id))
-        .min_w(px(96.0))
-        .h(px(32.0))
-        .px(px(14.0))
-        .rounded(px(7.0))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(12.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(fg)
-        .child(text.to_string());
-    if enabled {
-        btn = btn.cursor(CursorStyle::PointingHand).hover(|s| s.opacity(0.88)).on_click(on_press);
-    }
-    btn.into_any_element()
+    setup::steps_card(start.plan.iter().map(|s| (s.title.as_str(), s.caption.as_str())), rows, p)
 }

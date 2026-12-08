@@ -19,6 +19,7 @@ cargo test -p guesthouse-app
 - `view_model/`: `App` to `AppModel`. Reads nothing from disk.
 - `actions/`: what each `UiAction` does to `App`.
 - `shell/`: the tray (`ksni`), notifications (session bus), start at login, what the app remembers.
+- `installer/`: the AppImage's install window, when `GUESTHOUSE_INSTALL_FROM` names the payload (AppRun sets it). Its pages are the Windows installer's, from `guesthouse_ui::setup`; what it does is app-core's `payload_install` (install.sh's dry run, then install.sh). Where no window can open it exits with 75 and AppRun installs in a terminal. To look at it, point the variable at a folder with a stand-in `install.sh` that prints a dry run (`payload_install.rs`'s tests have one).
 
 ## How to add a page on Linux
 

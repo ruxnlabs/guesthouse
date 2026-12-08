@@ -10,7 +10,7 @@
 #   bundled   guesthouse-VERSION-bundled-source.tar, the source of those libraries and blobs
 #   app       the app, the daemon and their helpers
 #   payload   guesthouse-VERSION-x86_64.tar.xz
-#   installer-libs  GTK and libadwaita for the AppImage's install window, on a PC that has neither yet
+#   installer-libs  the few libraries the AppImage's install window links, for a PC that lacks them
 #   appimage  guesthouse-installer-VERSION.AppImage, the payload in one file that installs itself
 #   source    guesthouse-VERSION-source.tar.xz, and SHA256SUMS
 #
@@ -83,16 +83,15 @@ APPIMAGE_RUNTIME_SHA256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a
 APPIMAGE_RUNTIME_SOURCES="type2-runtime-$APPIMAGE_RUNTIME_TAG.tar.gz https://github.com/AppImage/type2-runtime/archive/refs/tags/$APPIMAGE_RUNTIME_TAG.tar.gz 4c4f6df4647c9f01f871d7edd3716d8aeeffda9d22ffbebe3fccd95a6ab52c95
 fuse-3.15.0.tar.xz https://github.com/libfuse/libfuse/releases/download/fuse-3.15.0/fuse-3.15.0.tar.xz 70589cfd5e1cff7ccd6ac91c86c01be340b227285c5e200baa284e401eea2ca0
 squashfuse-0.5.2.tar.gz https://github.com/vasi/squashfuse/archive/0.5.2.tar.gz db0238c5981dabbd80ee09ae15387f390091668ca060a7bc38047912491443d3"
-# Where the install window gets GTK and libadwaita on a PC that has neither yet, a KDE desktop say:
-# Ubuntu 24.04's, the oldest the app takes, for the build without HDR. Only the AppImage carries them.
-# The install adds the PC's own, and the installed app uses those.
+# Where the install window gets what it links on a PC that lacks it: xkbcommon and XCB, which the app
+# names, and Wayland's client, which GPUI opens itself. Ubuntu 24.04's, the oldest a release runs on.
+# Only the AppImage carries them, and AppRun only uses them when the app can't load without them. The
+# Vulkan loader and driver are always the PC's (HOST_LIBRARIES). A few fonts go too, which the window
+# adds to the PC's: GPUI finds those through fontconfig's configuration, and without it has none.
 INSTALLER_LIBS=installer-libs
-PIXBUF_FOLDER=/usr/lib/$ARCH-linux-gnu/gdk-pixbuf-2.0
-# The SVG one draws the icons. Whichever of the others this gdk-pixbuf doesn't have built in go too.
-PIXBUF_LOADERS='libpixbufloader-svg.so libpixbufloader-png.so libpixbufloader-jpeg.so'
-# The loaders' list names each by its path, and AppRun puts the real one in, as the AppImage's folder
-# isn't the same twice.
-INSTALLER_LIBS_MARK=@INSTALLER_LIBS@
+INSTALLER_OPENED=libwayland-client.so.0
+INSTALLER_FONTS="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
 
 # These stay the host's. The C library can't be mixed, and PipeWire's client must match its server.
 # OpenGL is the host's too: GBM and EGL are Mesa's, which has to match the host's kernel driver, and
@@ -700,40 +699,46 @@ stage_payload() {
     say "the payload is $OUT/guesthouse-$version-$ARCH.tar.xz"
 }
 
-# Ubuntu's libraries, from this image, under their sonames, with what the app and the loaders need.
+# Ubuntu's libraries, from this image, under their sonames: what the app links and what GPUI opens,
+# with what those need in turn.
 stage_installer_libs() {
     command -v apt-get >/dev/null 2>&1 || die "this stage runs in the image from Containerfile.qemu."
-    program=$OUT/stage/guesthouse-no-hdr
+    program=$OUT/stage/guesthouse
     [ -f "$program" ] || die "the install window is the app, so the app stage comes first."
     folder=$OUT/$INSTALLER_LIBS
     [ ! -d "$folder" ] || rm -rf "${folder:?}"
-    # gio-modules stays empty, so GIO loads none of the PC's, which were built for another GLib.
-    mkdir -p "$folder/lib" "$folder/loaders" "$folder/gio-modules"
-    loaders=""
-    for loader in $PIXBUF_LOADERS; do
-        [ ! -f "$PIXBUF_FOLDER/2.10.0/loaders/$loader" ] || loaders="$loaders $PIXBUF_FOLDER/2.10.0/loaders/$loader"
-    done
+    mkdir -p "$folder/lib" "$folder/fonts"
     list=$folder/LIBRARIES.txt
     {
-        printf '%s\n' "# What the AppImage's install window uses on a PC with no GTK or libadwaita yet. They aren't mine,"
-        printf '%s\n' "# and come with their licences. Their source is in guesthouse-VERSION-bundled-source.tar."
+        printf '%s\n' "# What the AppImage's install window uses on a PC that lacks them. They aren't mine, and come"
+        printf '%s\n' "# with their licences. Their source is in guesthouse-VERSION-bundled-source.tar."
         printf '%s\n' "#" "# Library, package, its version, and the source package it was built from:"
     } >"$list"
+    opened=""
+    for name in $INSTALLER_OPENED; do
+        path=/usr/lib/$ARCH-linux-gnu/$name
+        [ -f "$path" ] || die "$name isn't in this image, and the install window opens it."
+        opened="$opened $path"
+    done
     # shellcheck disable=SC2086 # paths with no spaces
-    for needs in "$program" $loaders; do
-        bundled_closure "$needs"
-    done | sort -u | while read -r name path; do
+    {
+        for path in $opened; do
+            printf '%s %s\n' "${path##*/}" "$path"
+        done
+        for needs in "$program" $opened; do
+            bundled_closure "$needs"
+        done
+    } | sort -u | while read -r name path; do
         cp -L "$path" "$folder/lib/$name"
         chmod u+w "$folder/lib/$name"
         printf '%s %s\n' "$name" "$(library_package "$path" || echo unknown)" >>"$list"
     done
-    for loader in $loaders; do
-        cp "$loader" "$folder/loaders/"
-        printf '%s %s\n' "${loader##*/}" "$(library_package "$loader" || echo unknown)" >>"$list"
+    for font in $INSTALLER_FONTS; do
+        [ -f "$font" ] || die "$font isn't in this image, and the install window carries it."
+        cp "$font" "$folder/fonts/"
+        printf '%s %s\n' "${font##*/}" "$(library_package "$font" || echo unknown)" >>"$list"
     done
-    "$PIXBUF_FOLDER/gdk-pixbuf-query-loaders" "$folder"/loaders/*.so | sed "s|$folder|$INSTALLER_LIBS_MARK|g" \
-        >"$folder/loaders.cache"
-    say "the install window's GTK is in $folder"
+    say "the install window's libraries and fonts are in $folder"
 }
 
 # The payload's stage in one file that installs itself: the AppImage runtime, then the folder squashed.
@@ -741,8 +746,8 @@ stage_installer_libs() {
 stage_appimage() {
     [ -f "$OUT/stage/RELEASE" ] || die "the AppImage carries the payload's stage, so the payload stage comes first."
     command -v mksquashfs >/dev/null 2>&1 || die "this stage needs mksquashfs, from squashfs-tools."
-    [ -f "$OUT/$INSTALLER_LIBS/loaders.cache" ] ||
-        die "the AppImage carries the install window's GTK, so the installer-libs stage comes first."
+    [ -f "$OUT/$INSTALLER_LIBS/LIBRARIES.txt" ] ||
+        die "the AppImage carries the install window's libraries, so the installer-libs stage comes first."
     name=guesthouse-installer-$(release_version).AppImage
     fetch_kept "runtime-x86_64-$APPIMAGE_RUNTIME_TAG" "$APPIMAGE_RUNTIME_URL" "$APPIMAGE_RUNTIME_SHA256"
     folder=$OUT/Guesthouse.AppDir

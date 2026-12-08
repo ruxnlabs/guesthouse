@@ -2818,6 +2818,7 @@ version = "0.16.2"
 name = "guesthouse-app"
 version = "0.16.2"
 dependencies = [
+ "gpui",
  "guesthouse-app-core",
  "guesthouse-basics",
  "guesthouse-mcp-core",

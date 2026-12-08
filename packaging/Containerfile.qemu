@@ -12,6 +12,7 @@ RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.s
       libpixman-1-dev zlib1g-dev libfdt-dev libslirp-dev libpipewire-0.3-dev libusb-1.0-0-dev libseccomp-dev \
       libepoxy-dev libgbm-dev libdrm-dev meson python3-yaml \
       libcap-ng-dev
-# What the AppImage's install window takes in, for a PC with no GTK or libadwaita yet. Nothing here is
-# built against them.
-RUN apt-get update && apt-get install -y --no-install-recommends libgtk-4-1 libadwaita-1-0 librsvg2-common
+# What the AppImage's install window links, for a PC that lacks it, and the fonts it carries
+# (build-release.sh's installer-libs stage). Nothing here is built against them.
+RUN apt-get update && apt-get install -y --no-install-recommends libxkbcommon0 libxkbcommon-x11-0 libxcb1 \
+      libwayland-client0 fonts-dejavu-core

@@ -5,10 +5,11 @@ use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use gpui::{
-    AppContext, Application, Context, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, TitlebarOptions, Window,
-    WindowBounds, WindowControlArea, WindowOptions, div, px,
+    AppContext, Application, Context, IntoElement, Render, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, px,
 };
+use guesthouse_ui::setup;
+pub use guesthouse_ui::setup::{Row, State};
 use guesthouse_ui::{AccentColor, BackdropMode, CustomThemeColors, Palette, ThemeFlavor, window_placement};
 
 use crate::archive::Archive;
@@ -42,20 +43,6 @@ pub enum Page {
     Running,
     Done,
     Failed,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum State {
-    Waiting,
-    Working,
-    Done,
-    Failed,
-}
-
-pub struct Row {
-    pub state: State,
-    pub detail: Option<String>,
-    pub word: Option<String>,
 }
 
 /// Interactive state for the Guesthouse setup / uninstall wizard window.
@@ -357,99 +344,6 @@ impl Render for SetupView {
             (Page::Failed, _) => ui_pages::failed(self, &p, &mut parts, &mut buttons, cx),
         }
 
-        div()
-            .id("setup-root")
-            .w_full()
-            .h_full()
-            .bg(p.main_bg)
-            .text_color(p.text)
-            .flex()
-            .flex_col()
-            .child(render_titlebar(title, &p))
-            .child(
-                div()
-                    .id("setup-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(28.0))
-                    .pt(px(8.0))
-                    .pb(px(16.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .children(parts),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(28.0))
-                    .py(px(14.0))
-                    .border_t_1()
-                    .border_color(p.border)
-                    .bg(p.sidebar_bg)
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .children(buttons),
-            )
+        setup::page(setup::titlebar(title, &p), parts, buttons, &p)
     }
-}
-
-fn render_titlebar(title: &str, p: &Palette) -> Div {
-    let caption_btn = |id: &'static str, glyph: &'static str, area: WindowControlArea, close: bool| {
-        let hover_bg = if close { p.red } else { p.hover_bg };
-        let hover_fg = if close { p.on_accent } else { p.text };
-        div()
-            .id(SharedString::from(id))
-            .window_control_area(area)
-            .w(px(38.0))
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor(CursorStyle::PointingHand)
-            .text_size(px(12.0))
-            .text_color(p.subtext)
-            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-            .child(glyph)
-    };
-
-    div()
-        .h(px(42.0))
-        .w_full()
-        .flex_shrink_0()
-        .bg(p.sidebar_bg)
-        .border_b_1()
-        .border_color(p.border)
-        .pl(px(16.0))
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(
-            div()
-                .flex_1()
-                .h_full()
-                .window_control_area(WindowControlArea::Drag)
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(p.accent))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text)
-                        .child(title.to_string()),
-                ),
-        )
-        .child(
-            div()
-                .h_full()
-                .flex()
-                .items_center()
-                .child(caption_btn("setup-min", "─", WindowControlArea::Min, false))
-                .child(caption_btn("setup-close", "×", WindowControlArea::Close, true)),
-        )
 }
