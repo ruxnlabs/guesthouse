@@ -179,7 +179,13 @@ impl Paths {
             home: variables.home(),
             data_home,
             qemu: variables.folder(QEMU_VARIABLE).unwrap_or_else(|| qemu_program(variables, &program)),
-            binaries: running_from.map_or_else(|| program.clone(), Path::to_owned),
+            // When running out of the user's install, keep the stable `current` symlink path
+            // instead of `/proc/self/exe`'s canonicalized version folder, so `.desktop` launchers
+            // survive updates.
+            binaries: match running_from {
+                Some(here) if !same_folder(here, &program) => here.to_owned(),
+                _ => program.clone(),
+            },
             store,
             machines,
             config,
@@ -514,9 +520,15 @@ mod tests {
         let home = scratch.path("home").display().to_string();
         let variables = Variables::of(&[("HOME", &home)]);
         assert_eq!(program_folder(&variables, Some(&version)), link);
+        let paths = Paths::new(&variables, Some(&version));
+        assert_eq!(paths.binary("guesthouse"), link.join("guesthouse"));
         let elsewhere = scratch.path("unpacked");
         fs::create_dir_all(elsewhere.join("guest")).unwrap();
         assert_eq!(program_folder(&variables, Some(&elsewhere)), elsewhere, "another copy is itself");
+        assert_eq!(
+            Paths::new(&variables, Some(&elsewhere)).binary("guesthouse"),
+            elsewhere.join("guesthouse")
+        );
     }
 
     #[test]

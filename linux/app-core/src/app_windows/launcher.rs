@@ -499,3 +499,141 @@ pub fn remove_hidden(context: &Context, machine: &Machine) -> usize {
 pub fn remove_all(context: &Context, machine: &Machine) -> usize {
     list_all(context, machine).iter().filter(|entry| delete_entry(context, entry).is_ok()).count()
 }
+
+/// Splits the first desktop-entry `Exec=` argument (quoted or unquoted) from the remainder of the
+/// unescaped `Exec=` value.
+fn split_exec_first(exec: &str) -> Option<(String, &str)> {
+    let trimmed = exec.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut word = String::new();
+        let mut chars = rest.char_indices();
+        while let Some((idx, ch)) = chars.next() {
+            match ch {
+                '\\' => {
+                    let (_, next) = chars.next()?;
+                    word.push(next);
+                }
+                '"' => return Some((word, &rest[idx + 1..])),
+                _ => word.push(ch),
+            }
+        }
+        None
+    } else {
+        let end = trimmed.find(|c: char| c.is_ascii_whitespace()).unwrap_or(trimmed.len());
+        (end > 0).then(|| (trimmed[..end].to_owned(), &trimmed[end..]))
+    }
+}
+
+/// Rewrites an existing app-windows `.desktop` file's `Exec=` binary path to `target_bin` when it
+/// points at a different (typically older versioned) `guesthouse` binary. Returns `None` if already
+/// current or not a Guesthouse app-windows launcher.
+fn rewrite_exec_line(text: &str, target_bin: &str) -> Option<String> {
+    if value_of(text, KEY_MACHINE).is_none() {
+        return None;
+    }
+    let raw_exec = value_of(text, "Exec")?;
+    let unescaped = unescape_value(raw_exec);
+    let (old_bin, rest) = split_exec_first(&unescaped)?;
+    let old_path = Path::new(&old_bin);
+    if old_bin == target_bin
+        || old_path.file_name().and_then(|n| n.to_str()) != Some(GUI_PROGRAM)
+        || !rest.trim_start().starts_with("--app ")
+    {
+        return None;
+    }
+    let new_exec = format!("{}{rest}", exec_word(target_bin));
+    let new_line = format!("Exec={}", escape_value(&new_exec));
+    let mut changed = false;
+    let mut out = String::with_capacity(text.len() + 32);
+    for line in text.lines() {
+        if !changed && line.starts_with("Exec=") {
+            out.push_str(&new_line);
+            changed = true;
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    changed.then_some(out)
+}
+
+/// Updates existing Guesthouse app-windows `.desktop` entries whose `Exec=` baked in a literal old
+/// versioned folder (e.g. `~/.local/lib/guesthouse/0.16.2/guesthouse`) to point at the current
+/// stable binary path (e.g. `~/.local/lib/guesthouse/current/guesthouse`). Returns how many entries
+/// were updated.
+pub fn refresh_exec_paths(context: &Context) -> usize {
+    let target_bin = context.paths.binary(GUI_PROGRAM).display().to_string();
+    let Ok(entries) = fs::read_dir(context.paths.applications()) else { return 0 };
+    let mut updated = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(PREFIX) || !name.ends_with(EXTENSION) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        let Some(rewritten) = rewrite_exec_line(&text, &target_bin) else { continue };
+        if write_whole(&path, rewritten.as_bytes()).is_ok() {
+            updated += 1;
+        }
+    }
+    if updated > 0 {
+        let _ = write_log(
+            context,
+            &format!("app windows: updated {updated} launcher entry path(s) to {target_bin}"),
+        );
+    }
+    updated
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use crate::paths::{Paths, Variables};
+    use crate::testing::Scratch;
+
+    #[test]
+    fn rewrites_versioned_exec_to_current_and_preserves_arguments() {
+        let scratch = Scratch::new();
+        let ver = scratch.path("home/.local/lib/guesthouse/0.17.0");
+        fs::create_dir_all(ver.join("guest")).unwrap();
+        let current = scratch.path("home/.local/lib/guesthouse/current");
+        std::os::unix::fs::symlink(&ver, &current).unwrap();
+        let home = scratch.path("home").display().to_string();
+        let data = scratch.path("data").display().to_string();
+        let vars = Variables::of(&[("HOME", &home), ("XDG_DATA_HOME", &data)]);
+        let context = Context::new(Paths::new(&vars, Some(&ver)), crate::slots::first());
+
+        let old_desktop = format!(
+            "[Desktop Entry]\nType=Application\nName=Notepad (win11)\nExec={home}/.local/lib/guesthouse/0.16.2/guesthouse --app win11 \"C:\\\\Windows\\\\notepad.exe\"\nX-Guesthouse-Machine=win11\nX-Guesthouse-Program=C:\\\\Windows\\\\notepad.exe\n"
+        );
+        let file = context.paths.applications().join("guesthouse-win11-notepad.desktop");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, old_desktop).unwrap();
+
+        // Unrelated file without X-Guesthouse-Machine must stay untouched.
+        let other = context.paths.applications().join("guesthouse-other.desktop");
+        fs::write(&other, "[Desktop Entry]\nExec=/old/guesthouse --app win11 notepad.exe\n").unwrap();
+
+        assert_eq!(refresh_exec_paths(&context), 1);
+        let updated = fs::read_to_string(&file).unwrap();
+        let expected_exec =
+            format!("Exec={}/guesthouse --app win11 \"C:\\\\Windows\\\\notepad.exe\"", current.display());
+        assert!(updated.lines().any(|l| l == expected_exec), "got:\n{updated}");
+        assert_eq!(refresh_exec_paths(&context), 0, "second pass is a no-op");
+        assert!(fs::read_to_string(&other).unwrap().contains("/old/guesthouse"));
+    }
+
+    #[test]
+    fn handles_quoted_paths_with_spaces() {
+        let src = "[Desktop Entry]\nExec=\"/home/my user/.local/lib/guesthouse/0.16.2/guesthouse\" --app vm1 --start-menu Foo!App\nX-Guesthouse-Machine=vm1\n";
+        let out = rewrite_exec_line(src, "/home/my user/.local/lib/guesthouse/current/guesthouse").unwrap();
+        assert!(
+            out.contains(
+                "Exec=\"/home/my user/.local/lib/guesthouse/current/guesthouse\" --app vm1 --start-menu Foo!App"
+            ),
+            "got:\n{out}"
+        );
+    }
+}
