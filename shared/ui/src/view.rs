@@ -26,6 +26,22 @@ use gpui::{
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// The window a chooser opens over, where the platform's chooser can be told.
+#[cfg(target_os = "linux")]
+type Parent = crate::file_chooser::Parent;
+#[cfg(not(target_os = "linux"))]
+type Parent = ();
+
+#[cfg(target_os = "linux")]
+fn parent_of(window: &Window) -> Option<Parent> {
+    Parent::of(window)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn parent_of(_window: &Window) -> Option<Parent> {
+    None
+}
+
 /// Main root entity rendered inside the GPUI window.
 /// The application id of the Linux screens' windows, which a token names.
 #[cfg(target_os = "linux")]
@@ -92,7 +108,7 @@ impl GuesthouseView {
         };
         if let Some(request) = asked {
             view.path_asked = Some(request.id);
-            view.choose_paths(request, cx);
+            view.choose_paths(request, None, cx);
         }
         view
     }
@@ -160,14 +176,38 @@ impl GuesthouseView {
             && self.path_asked != Some(request.id)
         {
             self.path_asked = Some(request.id);
-            self.choose_paths(request.clone(), cx);
+            self.choose_paths(request.clone(), parent_of(window), cx);
         }
 
         self.model = next;
     }
 
-    /// Opens the desktop's chooser for `request`, and tells the host what was chosen.
-    fn choose_paths(&mut self, request: PathRequest, cx: &mut Context<Self>) {
+    /// Opens the desktop's chooser for `request` over `parent`, and tells the host what was chosen. On
+    /// Linux that is the FileChooser portal asked with the request's title and filters, and GPUI's
+    /// prompt when no portal answers; elsewhere GPUI's prompt, which has neither.
+    fn choose_paths(&mut self, request: PathRequest, parent: Option<Parent>, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        cx.spawn(async move |this, cx| {
+            let id = request.id;
+            match crate::file_chooser::ask(parent, request.clone()).await {
+                crate::file_chooser::Answer::Chosen(paths) => {
+                    let _ = this.update(cx, |view, _| (view.on_action)(UiAction::PathsChosen { id, paths }));
+                }
+                crate::file_chooser::Answer::NoPortal => {
+                    let _ = this.update(cx, |view, cx| view.prompt_for_paths(request, cx));
+                }
+            }
+        })
+        .detach();
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = parent;
+            self.prompt_for_paths(request, cx);
+        }
+    }
+
+    /// GPUI's own chooser for `request`, and the host told what was chosen.
+    fn prompt_for_paths(&mut self, request: PathRequest, cx: &mut Context<Self>) {
         let id = request.id;
         let answer = move |this: WeakEntity<Self>, cx: &mut AsyncApp, paths: Vec<PathBuf>| {
             let _ = this.update(cx, |view, _| (view.on_action)(UiAction::PathsChosen { id, paths }));
@@ -460,6 +500,17 @@ impl Render for GuesthouseView {
 
         if let Some(news) = &self.model.news {
             let e_news = emit_factory();
+            let e_update = emit_factory();
+            let update = self.model.news_button.as_ref().map(|label| {
+                clickable_btn("news-update", label, BtnKind::Primary, true, &p, move |_, w, cx| {
+                    e_update(UiAction::ApplyUpdate, w, cx)
+                })
+            });
+            let dismiss = (!self.model.news_busy).then(|| {
+                clickable_btn("news-dismiss", "Dismiss", BtnKind::Secondary, true, &p, move |_, w, cx| {
+                    e_news(UiAction::DismissNews, w, cx)
+                })
+            });
             content = content.child(
                 div()
                     .w_full()
@@ -474,14 +525,7 @@ impl Render for GuesthouseView {
                     .px(px(14.0))
                     .py(px(10.0))
                     .child(div().text_size(px(12.5)).text_color(p.text).child(news.clone()))
-                    .child(clickable_btn(
-                        "news-dismiss",
-                        "Dismiss",
-                        BtnKind::Secondary,
-                        true,
-                        &p,
-                        move |_, w, cx| e_news(UiAction::DismissNews, w, cx),
-                    )),
+                    .child(div().flex().gap(px(8.0)).children(update).children(dismiss)),
             );
         }
 

@@ -38,6 +38,8 @@ pub fn build(app: &App) -> AppModel {
         service: if app.loaded { ServiceView::Ready } else { ServiceView::Connecting },
         machines,
         news: app.news.clone(),
+        news_button: crate::app::updates::offer_button(app),
+        news_busy: app.updates.updating,
         more_menu_open: app.more_menu_open,
         page_to_end: app.page_to_end,
         theme: app.look.theme,

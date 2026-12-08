@@ -21,7 +21,7 @@ pub use library::{ConsoleVm, CredentialsVm, MachineStatus, MachineVm, ServiceVie
 pub use modals::{DialogKind, DialogVm, PaletteEntryVm, PaletteVm, ReportVm, SettingsVm, ToastVm};
 pub use network::{NetworkDraftVm, PortForwardVm};
 pub use new_machine::{DriveOptionVm, DrivePartitionVm, NewMachineVm, NewSystemOption};
-pub use paths::{PathKind, PathRequest};
+pub use paths::{FileFilter, PathKind, PathRequest};
 pub use sharing::{RemoteDeviceVm, SharingVm};
 pub use storage::{SharedFolderVm, SnapshotVm, StorageVm};
 pub use tabs::TabId;
@@ -40,6 +40,11 @@ pub struct AppModel {
     pub service: ServiceView,
     pub machines: Vec<MachineVm>,
     pub news: Option<String>,
+    /// The news is a newer release, and its button, such as "Update", installs it (`ApplyUpdate`).
+    /// The Windows app leaves it `None`: its Settings sheet does that.
+    pub news_button: Option<String>,
+    /// The news says something is under way, such as an update, and can't be dismissed yet.
+    pub news_busy: bool,
     pub more_menu_open: bool,
     pub theme: ThemeFlavor,
     pub accent: AccentColor,

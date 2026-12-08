@@ -11,8 +11,8 @@ use guesthouse_app_core::export::{EXPORT_TASK, EXTENSION, plan_export};
 use guesthouse_app_core::import::import as import_file;
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::throwaway::set_throwaway;
-use guesthouse_ui::PathKind;
 use guesthouse_ui::areas::storage::{StorageAction, StorageAsk};
+use guesthouse_ui::{FileFilter, PathKind};
 use std::path::PathBuf;
 
 /// Works out what the copy costs first, as that is what the question says.
@@ -108,7 +108,13 @@ pub(super) fn toggle_throwaway(app: &mut App, machine: &Machine) {
 pub(super) fn ask_export(app: &mut App, machine: &Machine) {
     let folder = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
     let kind = PathKind::Save { folder, name: Some(format!("{}.{EXTENSION}", machine.id)) };
-    app.choose_paths(kind, crate::actions::PathFor::Storage(PathFor::Export(machine.id.clone())));
+    let filter = Some(FileFilter::new("Exported machines", EXTENSION));
+    app.choose_paths_as(
+        kind,
+        "Export",
+        filter,
+        crate::actions::PathFor::Storage(PathFor::Export(machine.id.clone())),
+    );
 }
 
 pub(super) fn export_to(app: &mut App, id: &str, path: PathBuf) {
@@ -133,7 +139,8 @@ pub(super) fn export_planned(app: &mut App, id: &str, path: PathBuf, planned: Re
 pub(super) fn ask_import(app: &mut App) {
     app.more_menu_open = false;
     let kind = PathKind::Open { folders: false, multiple: false, accept: Some("Import".to_owned()) };
-    app.choose_paths(kind, crate::actions::PathFor::Storage(PathFor::Import));
+    let filter = Some(FileFilter::new("Exported machines", EXTENSION));
+    app.choose_paths_as(kind, "Import Machine", filter, crate::actions::PathFor::Storage(PathFor::Import));
 }
 
 /// Makes the machine on a thread, as a disk takes a while to read. If the app closes first, nothing of

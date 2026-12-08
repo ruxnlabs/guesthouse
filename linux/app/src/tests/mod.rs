@@ -6,12 +6,14 @@
 mod devices;
 mod dialogs;
 mod display;
+mod gpu_loss;
 mod library;
 mod network;
 mod new_machine;
 mod quiet;
 mod shell;
 mod storage;
+mod updates;
 
 use crate::app::{App, Message};
 use guesthouse_app_core::machine::Machine;

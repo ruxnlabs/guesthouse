@@ -59,7 +59,10 @@ fn stages() -> Vec<Stage> {
         ("empty", |app| app.machines.clear()),
         ("settings", |app| app.settings_open = true),
         ("palette", |app| app.palette = Some(Default::default())),
-        ("newer", |app| app.news = Some("Guesthouse 9.9 is out. Settings, Updates installs it.".into())),
+        ("newer", |app| {
+            app.updates.newer = Some("9.9".into());
+            app.news = Some(crate::app::updates::offer("9.9"));
+        }),
     ];
     all.extend_from_slice(display::STAGES);
     all.extend_from_slice(storage::STAGES);
@@ -139,6 +142,7 @@ pub fn run_if_asked() -> Option<ExitCode> {
         at_login: false,
         look_only: true,
         machine: None,
+        started_over: false,
         main: None,
         shown: Arc::default(),
     });

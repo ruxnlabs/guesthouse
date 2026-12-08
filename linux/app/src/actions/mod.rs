@@ -12,7 +12,7 @@ pub mod storage;
 
 use crate::app::{App, Message};
 use crate::shell::{self, prefs};
-use guesthouse_ui::{CustomThemeColors, PathKind, PathRequest, TextFieldId, UiAction};
+use guesthouse_ui::{CustomThemeColors, FileFilter, PathKind, PathRequest, TextFieldId, UiAction};
 use std::path::PathBuf;
 
 /// What each area keeps between messages, in `App::areas`.
@@ -47,7 +47,25 @@ impl App {
     #[allow(dead_code, reason = "each area's registration, there before the area uses it (README.md)")]
     pub fn choose_paths(&mut self, kind: PathKind, asker: PathFor) {
         self.areas.path_ids += 1;
-        self.areas.path = Some((PathRequest { id: self.areas.path_ids, kind }, asker));
+        self.areas.path = Some((PathRequest::new(self.areas.path_ids, kind), asker));
+    }
+
+    /// As `choose_paths`, with the chooser's title and the kind of file it offers first, as the GTK
+    /// app's choosers had them.
+    pub fn choose_paths_as(
+        &mut self,
+        kind: PathKind,
+        title: &str,
+        filter: Option<FileFilter>,
+        asker: PathFor,
+    ) {
+        self.areas.path_ids += 1;
+        let request = PathRequest {
+            title: Some(title.to_owned()),
+            filters: filter.into_iter().collect(),
+            ..PathRequest::new(self.areas.path_ids, kind)
+        };
+        self.areas.path = Some((request, asker));
     }
 }
 
