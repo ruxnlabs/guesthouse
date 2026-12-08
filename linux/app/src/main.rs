@@ -1,5 +1,5 @@
 //! `guesthouse`: the library of machines, drawn with the shared GPUI window. A machine's screen is
-//! `guesthouse-screen`'s; the AppImage's install window is still the GTK app's, `guesthouse-gtk`.
+//! `guesthouse-screen`'s. Started by the AppImage, it is the install window instead (`installer/`).
 //!
 //! The main thread runs the window (`window.rs`), another the controller (`app/`), which owns the
 //! app's state and hears everything as a message. `linux/app/README.md` says how it fits together.
@@ -8,6 +8,7 @@ mod actions;
 mod app;
 mod args;
 mod gpu_loss;
+mod installer;
 mod instance;
 #[cfg(feature = "preview")]
 mod preview;
@@ -34,8 +35,6 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-/// The GTK app, beside this program, which still has the AppImage's install window.
-const GTK_PROGRAM: &str = "guesthouse-gtk";
 /// Exit code for a program that isn't there, as a shell gives.
 const NOT_FOUND: u8 = 127;
 /// Arguments a start over leaves out: a login's machines are running already.
@@ -47,7 +46,7 @@ fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
     let install_from = env::var_os(args::INSTALL_VARIABLE).map(PathBuf::from);
     let (request, at_login) = match args::read(&arguments, install_from) {
-        Launch::Install(_) => return hand_over(&gtk_program(), &arguments),
+        Launch::Install(payload) => return installer::run(&payload),
         Launch::Screen(arguments) => return hand_over(&Paths::from_process().binary(PROGRAM), &arguments),
         Launch::Wrong(usage) => {
             eprintln!("{usage}");
@@ -144,19 +143,6 @@ fn main() -> ExitCode {
     let _ = controller.join();
     let _ = std::fs::remove_file(socket);
     ExitCode::SUCCESS
-}
-
-/// The GTK app beside this one, with the same name's ending: `guesthouse-no-hdr` hands to
-/// `guesthouse-gtk-no-hdr`.
-fn gtk_program() -> PathBuf {
-    let this = env::current_exe().unwrap_or_else(|_| PathBuf::from("guesthouse"));
-    let ending = this
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix("guesthouse"))
-        .unwrap_or("")
-        .to_owned();
-    this.with_file_name(format!("{GTK_PROGRAM}{ending}"))
 }
 
 fn hand_over(program: &std::path::Path, arguments: &[String]) -> ExitCode {

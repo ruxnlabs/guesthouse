@@ -11,7 +11,7 @@ pub const AT_LOGIN: &str = "--at-login";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Launch {
-    /// The AppImage's install window, from this payload folder. It is still the GTK app's.
+    /// The AppImage's install window, from this payload folder.
     Install(PathBuf),
     /// `--app-windows ...` and `--app ...`: the screen program's, which earlier launcher entries name
     /// this program for.
