@@ -219,12 +219,14 @@ impl App {
     }
 
     /// Opens the machine's screen in a process of its own, or brings the open one forward. The screen
-    /// says in its own window what keeps it from showing the machine. GPUI gives the app no
-    /// activation token to hand on, so the screen gets none.
+    /// says in its own window what keeps it from showing the machine. The window made a token from
+    /// the click (`UiAction::ActivationToken`), which the screen comes forward with, as GTK handed
+    /// one on; without one, the desktop may only say the screen is ready.
     pub fn open_screen(&mut self, id: &str) {
         let id = id.to_owned();
+        let token = self.activation_token.take();
         self.jobs.spawn(format!("screen {id}"), move |context| {
-            Message::Done(screen::start(context, &id, None).map_err(|failure| failure.0))
+            Message::Done(screen::start(context, &id, token.as_deref()).map_err(|failure| failure.0))
         });
     }
 

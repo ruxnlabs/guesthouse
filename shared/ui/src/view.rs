@@ -27,6 +27,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Main root entity rendered inside the GPUI window.
+/// The application id of the Linux screens' windows, which a token names.
+#[cfg(target_os = "linux")]
+const SCREEN_APP_ID: &str = "io.github.xnixy.Guesthouse.Screen";
+
 pub struct GuesthouseView {
     pub(crate) model: AppModel,
     pub(crate) on_action: Arc<dyn Fn(UiAction) + Send + Sync>,
@@ -47,6 +51,9 @@ pub struct GuesthouseView {
     /// The window's ask for blur through the standard Wayland protocol (`blur.rs`).
     #[cfg(target_os = "linux")]
     pub(crate) blur_request: crate::blur::BlurRequest,
+    /// Tokens for the screens the window opens to come forward with (`activation.rs`).
+    #[cfg(target_os = "linux")]
+    activation: crate::activation::ActivationAsk,
     /// The titlebar's buttons by the desktop's layout; `None` until it is known (Linux).
     pub(crate) buttons: Option<ButtonLayout>,
     /// The last `PathRequest` a chooser was opened for.
@@ -77,6 +84,8 @@ impl GuesthouseView {
             blur: true,
             #[cfg(target_os = "linux")]
             blur_request: Default::default(),
+            #[cfg(target_os = "linux")]
+            activation: Default::default(),
             buttons: if cfg!(windows) { Some(ButtonLayout::default()) } else { None },
             path_asked: None,
             page_scroll: ScrollHandle::new(),
@@ -233,6 +242,13 @@ impl GuesthouseView {
     fn emit_action(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
         match &action {
             UiAction::CloseWindow => window.remove_window(),
+            // A token from this click, so that the screen comes forward as GTK's did.
+            #[cfg(target_os = "linux")]
+            UiAction::OpenScreen(_) => {
+                if let Some(token) = self.activation.token(window, SCREEN_APP_ID) {
+                    (self.on_action)(UiAction::ActivationToken(token));
+                }
+            }
             // The Windows app copies through its own controller.
             #[cfg(target_os = "linux")]
             UiAction::CopyText(text) => cx.write_to_clipboard(ClipboardItem::new_string(text.clone())),
@@ -660,6 +676,8 @@ impl Render for GuesthouseView {
         }
 
         let root = div().size_full().flex().flex_col().text_color(p.text).child(titlebar).child(workspace);
+        #[cfg(target_os = "linux")]
+        self.activation.prepare(window);
         #[cfg(target_os = "linux")]
         return framed(root, &p, window, &mut self.blur_request);
         #[cfg(windows)]

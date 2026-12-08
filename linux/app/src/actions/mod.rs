@@ -72,6 +72,7 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::StartMachine(_) => with_current(app, App::start_machine),
         UiAction::StopMachine(_) => with_current(app, App::stop_machine),
         UiAction::OpenScreen(_) => with_current(app, App::open_screen),
+        UiAction::ActivationToken(token) => app.activation_token = Some(token),
         UiAction::ToggleMoreMenu => app.more_menu_open = !app.more_menu_open,
         UiAction::CloseMoreMenu => app.more_menu_open = false,
         UiAction::OpenNewMachine => new_machine::open(app),

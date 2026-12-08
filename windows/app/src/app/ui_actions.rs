@@ -273,6 +273,7 @@ impl Main {
             UiAction::TextChanged { field, value } => self.apply_text_change(field, value),
             // This app opens its own file dialogs (Browse...), so it never asks the window for one.
             UiAction::PathsChosen { .. } => {}
+            UiAction::ActivationToken(_) => {}
             // The areas' actions: this app shows none of the areas.
             UiAction::Display(_)
             | UiAction::Storage(_)
