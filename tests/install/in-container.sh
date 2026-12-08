@@ -25,6 +25,9 @@ printf 'pipewire' >"$T/libraries/libpipewire-0.3.so.0"
 for library in libepoxy.so.0 libgbm.so.1 libEGL.so.1 libdrm.so.2; do printf 'gl' >"$T/libraries/$library"; done
 printf 'amdgpu_device_initialize2' >"$T/libraries/libdrm_amdgpu.so.1"
 printf 'capng' >"$T/libraries/libcap-ng.so.0"
+for library in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb.so.1 libwayland-client.so.0 libvulkan.so.1; do
+    printf 'window' >"$T/libraries/$library"
+done
 
 PATH=$T/bin:$PATH
 HOME=$H
@@ -32,9 +35,11 @@ STAND_IN_LOG=$T/log
 FAKE_RELEASES=$T/releases
 FAKE_LIBRARIES=$T/libraries
 FAKE_FIRMWARE=/usr/share/qemu/firmware
+# Where make-release.sh points the app's window's Vulkan driver and fontconfig file.
+FAKE_WINDOW=$T/window
 # A GTK new enough for the app with HDR, which is the one this checks for.
 FAKE_GTK=4.20
-export PATH HOME STAND_IN_LOG FAKE_RELEASES FAKE_LIBRARIES FAKE_FIRMWARE FAKE_GTK
+export PATH HOME STAND_IN_LOG FAKE_RELEASES FAKE_LIBRARIES FAKE_FIRMWARE FAKE_WINDOW FAKE_GTK
 : >"$T/log"
 
 sh "$here/make-release.sh" "$repo" "$T/releases" 1.0
