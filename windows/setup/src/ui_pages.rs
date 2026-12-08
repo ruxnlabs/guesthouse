@@ -210,27 +210,15 @@ pub fn running(
     parts: &mut Vec<AnyElement>,
     buttons: &mut Vec<AnyElement>,
 ) {
-    parts.push(heading(
-        if uninstall {
-            "Removing Guesthouse"
-        } else {
-            "Installing Guesthouse"
-        },
+    setup::progress(
+        if uninstall { "Removing Guesthouse" } else { "Installing Guesthouse" },
         "This takes a minute or so, longer if machines are running or Windows has to turn a feature on. The window can be closed when it is done.",
+        view.close_refused.then_some("It can't be stopped half way: the window closes when it is done."),
+        steps_card(&view.start, &view.rows, p),
         p,
-    ));
-
-    if view.close_refused {
-        parts.push(notice_banner(
-            NoticeKind::Info,
-            None,
-            "It can't be stopped half way: the window closes when it is done.",
-            p,
-        ));
-    }
-
-    parts.push(steps_card(&view.start, &view.rows, p));
-    buttons.push(button("setup-close-busy", "Close", false, false, p, |_, _, _| {}));
+        parts,
+        buttons,
+    );
 }
 
 pub fn done(
@@ -331,12 +319,6 @@ pub fn failed(
     let uninstall = start.ctx.mode == Mode::Uninstall;
     let outcome = view.outcome.as_ref();
 
-    parts.push(heading(
-        if uninstall { "Guesthouse couldn't be removed" } else { "Guesthouse couldn't be installed" },
-        "It stopped at the step that failed; nothing after it was done.",
-        p,
-    ));
-
     let (title, reason) = match outcome.and_then(|o| o.failed.as_ref()) {
         Some((id, reason)) => (
             start.plan.iter().find(|s| s.id == *id).map(|s| s.title.clone()).unwrap_or_default(),
@@ -344,8 +326,6 @@ pub fn failed(
         ),
         None => ("The steps".to_string(), "they ended without saying how".to_string()),
     };
-
-    parts.push(notice_banner(NoticeKind::Error, Some(&format!("{title}: failed")), &reason, p));
 
     let log_file = outcome.map(|o| o.log.clone()).unwrap_or_else(log::path);
     let done =
@@ -360,8 +340,16 @@ pub fn failed(
         "Nothing was installed.".to_string()
     };
 
-    parts.push(caption(&format!("What happened is in {}. {next}", log_file.display()), p));
-    parts.push(steps_card(start, &view.rows, p));
+    setup::failure(
+        if uninstall { "Guesthouse couldn't be removed" } else { "Guesthouse couldn't be installed" },
+        "It stopped at the step that failed; nothing after it was done.",
+        &format!("{title}: failed"),
+        &reason,
+        &format!("What happened is in {}. {next}", log_file.display()),
+        steps_card(start, &view.rows, p),
+        p,
+        parts,
+    );
 
     buttons.push(button(
         "setup-open-log",

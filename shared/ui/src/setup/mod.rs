@@ -4,10 +4,12 @@
 
 mod chrome;
 mod list;
+mod pages;
 mod parts;
 mod steps;
 
 pub use chrome::{page, titlebar};
 pub use list::{State, badge, button, card, row};
+pub use pages::{failure, progress};
 pub use parts::{NoticeKind, caption, heading, notice_banner};
 pub use steps::{Row, steps_card};
