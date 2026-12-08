@@ -3,7 +3,6 @@
 
 use super::{act, app_with, machines, run_jobs};
 use crate::actions::dialogs::{Open, started};
-use crate::app::Question;
 use crate::view_model::dialogs::accel_label;
 use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::testing::Scratch;
@@ -76,7 +75,7 @@ fn the_menu_and_keys_are_the_gtk_app_s_and_about_and_shortcuts_open() {
     app.more_menu_open = true;
     act(&mut app, dialogs(DialogsAction::Import));
     assert!(!app.more_menu_open);
-    assert!(!matches!(app.question, Some(Question::NotHereYet(_))));
+    assert_eq!(app.question, None);
 }
 
 #[test]
