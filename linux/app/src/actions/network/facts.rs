@@ -1,7 +1,7 @@
 //! What the Network area's pages need of this PC and of a machine's files, read on a job: nothing in
 //! a view-model reads a file or starts a program.
 
-use guesthouse_app_core::agent::{share_address, share_key};
+use guesthouse_app_core::agent::share_address;
 use guesthouse_app_core::bridge;
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::machine::{Kind, Machine};
@@ -58,7 +58,11 @@ pub fn read(context: &Context, machine: &Machine, running: bool, adding: bool) -
         token_missing: machine.kind == Kind::Windows
             && !machine.installing
             && !machine.token_file(context).exists(),
-        share_address: share_key(context, machine).ok().map(|key| share_address(&key)),
+        // Read, never made here: a job that runs by itself writes nothing in a machine's folder.
+        // The key is made when a folder is chosen (`set_folder`) and at a start.
+        share_address: std::fs::read_to_string(machine.share_key_file(context))
+            .ok()
+            .map(|key| share_address(key.trim())),
         in_use: if running { network_in_use(context, machine) } else { None },
         lan: if machine.kind == Kind::Windows {
             lan_address().map(|address| address.to_string())

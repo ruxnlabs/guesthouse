@@ -237,7 +237,12 @@ fn set_folder(app: &mut App, id: &str, path: String) {
             return Err(Failure(problem));
         }
         machine.share = path;
-        machine.save(context)
+        machine.save(context)?;
+        if !machine.share.is_empty() {
+            // The folder's address is shown from now on; the guest is given it at the next start.
+            let _ = guesthouse_app_core::agent::share_key(context, machine);
+        }
+        Ok(())
     });
 }
 

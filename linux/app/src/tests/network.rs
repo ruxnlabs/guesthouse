@@ -178,3 +178,19 @@ fn the_looks_start_with_the_ticks_while_the_window_is_open() {
     let view = model.machines[0].areas.network.remote_view.clone().unwrap();
     assert!(!view.allowed && view.devices.is_none());
 }
+
+#[test]
+fn reading_the_facts_makes_no_file_in_the_machine_s_folder() {
+    let scratch = Scratch::new();
+    let app = app_with(&scratch, machines(&scratch));
+    let machine = app.entry("w11").unwrap().machine.clone();
+    let key = machine.share_key_file(&app.context);
+    assert!(!key.exists());
+    let facts = crate::actions::network::facts::read(&app.context, &machine, false, false);
+    assert!(!key.exists(), "a job that runs by itself wrote the share's key");
+    assert_eq!(facts.share_address, None);
+    // Once the key is there (a folder was chosen, or the machine started), its address is read.
+    guesthouse_app_core::agent::share_key(&app.context, &machine).unwrap();
+    let facts = crate::actions::network::facts::read(&app.context, &machine, false, false);
+    assert!(facts.share_address.is_some());
+}
