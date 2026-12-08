@@ -150,7 +150,8 @@ fn remove_asks_in_its_card_and_then_the_machine_leaves_the_library() {
     assert!(area(&app, 0).machine.unwrap().rows.len() == 1);
     act(&mut app, devices(DevicesAction::Remove));
     act(&mut app, devices(DevicesAction::Answer(true)));
-    assert_eq!(app.jobs.whats(), ["remove w11"]);
+    // Other areas may have jobs of their own under way.
+    assert!(app.jobs.whats().contains(&"remove w11".to_owned()), "{:?}", app.jobs.whats());
     run_jobs(&mut app);
     assert!(app.entry("w11").is_none());
     assert!(load(&app.context, "w11").is_err());
