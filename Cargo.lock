@@ -2821,6 +2821,7 @@ dependencies = [
  "guesthouse-app-core",
  "guesthouse-basics",
  "guesthouse-mcp-core",
+ "guesthouse-remote-view-core",
  "guesthouse-ui",
  "ksni",
  "rustix 1.1.6",

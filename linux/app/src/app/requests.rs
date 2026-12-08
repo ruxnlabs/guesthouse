@@ -161,6 +161,7 @@ impl App {
     }
 
     pub(super) fn tick(&mut self) {
+        crate::actions::network::tick(self);
         if self.loaded && !self.watch.reading {
             self.look();
         }
