@@ -11,6 +11,7 @@ use gpui::{
 };
 use guesthouse_ui::BackdropMode;
 use guesthouse_ui::setup::watch_button_layout;
+use guesthouse_ui::theme::BackdropWindow;
 use guesthouse_ui::window_buttons::ButtonLayout;
 use guesthouse_ui::window_placement;
 use std::panic::{self, AssertUnwindSafe};
