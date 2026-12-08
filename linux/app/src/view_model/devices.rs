@@ -49,6 +49,7 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
     area.guest = guest(app, machine, status, facts);
     area.machine = facts.map(|facts| remove(machine, status, facts, asked, state.removing.is_some()));
     area.processor = Some(processor(machine, status, facts));
+    area.usb = Some(usb(machine, status, state.usb.facts.as_ref(), asked));
     area.security = Some(CardVm {
         title: "Security".to_owned(),
         note: String::new(),
@@ -302,4 +303,62 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         note: if off { String::new() } else { VM_MUST_BE_OFF.to_owned() },
         rows,
     }
+}
+
+/// The Devices tab's USB Devices card: what is plugged in, each with Attach or Detach while it runs.
+fn usb(
+    machine: &Machine,
+    status: &Status,
+    facts: Option<&crate::actions::devices::usb::UsbFacts>,
+    asked: Option<&Asked>,
+) -> CardVm<DevicesRow> {
+    let running = status.state == State::Running;
+    let facts = facts.filter(|facts| facts.machine == machine.id);
+    let mut rows: Vec<DevicesRow> = Vec::new();
+    for device in facts.map(|facts| facts.devices.as_slice()).unwrap_or_default() {
+        let mut notes = vec![format!("{}:{}", device.vendor, device.product)];
+        if !device.roles.is_empty() {
+            notes.push(format!("This PC is using it: {}", device.roles.join(", ")));
+        }
+        let id = device.qemu_id();
+        let inside = facts.is_some_and(|facts| facts.attached.contains(&id));
+        let mut row = note(&format!("usb-{id}"), &device.name, &notes.join(". "), "");
+        row.buttons.push(if inside {
+            button("Detach", DevicesAction::DetachUsb(id), running)
+        } else {
+            button("Attach", DevicesAction::AttachUsb(id), running)
+        });
+        rows.push(DevicesRow::Note(row));
+    }
+    if facts.is_some() && rows.is_empty() {
+        rows.push(DevicesRow::Note(note("usb-none", "Nothing is plugged in", "", "")));
+    }
+    let question = match asked {
+        Some(Asked::RootStep { body, commands }) => Some(QuestionVm {
+            id: "usb-root".to_owned(),
+            title: "One Step Needs Root".to_owned(),
+            body: body.clone(),
+            block: Some(commands.clone()),
+            confirm: None,
+        }),
+        Some(Asked::AttachInUse(device)) => Some(QuestionVm {
+            id: "usb-in-use".to_owned(),
+            title: format!("Attach {}?", device.name),
+            body: format!(
+                "This PC is using it: {}. It stops working here until it is detached or the VM stops. If it \
+                 is a disk, unmount it first.",
+                device.roles.join(", ")
+            ),
+            block: None,
+            confirm: Some(("Attach".to_owned(), false)),
+        }),
+        _ => None,
+    };
+    rows.extend(question.map(DevicesRow::Question));
+    let note = if running {
+        "They leave this PC until detached or the VM stops"
+    } else {
+        "The VM must be running to attach one"
+    };
+    CardVm { title: "USB Devices".to_owned(), note: note.to_owned(), rows }
 }

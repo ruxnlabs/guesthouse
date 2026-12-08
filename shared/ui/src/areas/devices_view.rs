@@ -31,7 +31,12 @@ pub(crate) fn sections(tab: TabId, area: &DevicesArea, cx: &PageCx, out: &mut Ve
     let cards: &[&Option<CardVm<DevicesRow>>] = match tab {
         TabId::Overview => &[&area.figures, &area.guest, &area.machine],
         TabId::Advanced => &[&area.processor, &area.security],
-        TabId::Devices => &[&area.usb],
+        TabId::Devices => {
+            if let Some(vm) = &area.usb {
+                out.push(usb_card(vm, cx, &explain).into_any_element());
+            }
+            &[]
+        }
         _ => &[],
     };
     for vm in cards.iter().copied().flatten() {
@@ -46,6 +51,40 @@ pub(crate) fn sections(tab: TabId, area: &DevicesArea, cx: &PageCx, out: &mut Ve
 
 fn card_of(vm: &CardVm<DevicesRow>, cx: &PageCx, explain: &Explain) -> Div {
     let mut out = titled_card(cx, &vm.title, &vm.note);
+    for each in &vm.rows {
+        out = out.child(devices_row(each, cx, explain));
+    }
+    out
+}
+
+/// The USB Devices card: its title with Look Again beside it, as the GTK group's header had, then
+/// what it says in plain words, then the devices.
+fn usb_card(vm: &CardVm<DevicesRow>, cx: &PageCx, explain: &Explain) -> Div {
+    let p = cx.p;
+    let mut out = card(p)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child(vm.title.clone()),
+                )
+                .child(clickable_btn(
+                    "usb-look-again",
+                    "Look Again",
+                    BtnKind::Secondary,
+                    true,
+                    p,
+                    cx.on(act(DevicesAction::LookAtUsb)),
+                )),
+        )
+        .child(card_line(cx, &vm.note, false));
     for each in &vm.rows {
         out = out.child(devices_row(each, cx, explain));
     }

@@ -5,8 +5,10 @@
 use super::Stage;
 use crate::actions::devices::Asked;
 use crate::actions::devices::facts::{DevicesFacts, RecipeFacts};
+use crate::actions::devices::usb::UsbFacts;
 use crate::app::App;
 use guesthouse_app_core::tasks::State;
+use guesthouse_app_core::usb::UsbDevice;
 use guesthouse_ui::TabId;
 
 pub const STAGES: &[Stage] = &[
@@ -34,6 +36,34 @@ pub const STAGES: &[Stage] = &[
         if let Some(facts) = app.areas.devices.facts.as_mut() {
             facts.vcache = "0-7,16-23".into();
         }
+    }),
+    ("devices-usb", |app| {
+        app.tab = TabId::Devices;
+        if let Some(entry) = app.entry_mut("w11") {
+            entry.status.state = State::Running;
+            entry.status.slot = Some(1);
+        }
+        let device = |name: &str, address: u32, roles: &[&str]| UsbDevice {
+            bus: 1,
+            address,
+            vendor: "046d".into(),
+            product: format!("c5{address:02}"),
+            name: name.into(),
+            roles: roles.iter().map(|role| (*role).to_owned()).collect(),
+        };
+        let devices = vec![
+            device("Logitech USB Receiver", 3, &["keyboard", "mouse"]),
+            device("Xbox Wireless Controller", 4, &[]),
+            device("SanDisk Ultra", 5, &["disk"]),
+        ];
+        let question = Asked::AttachInUse(devices[2].clone());
+        app.areas.devices.usb.facts = Some(UsbFacts {
+            machine: "w11".into(),
+            running: true,
+            attached: [devices[1].qemu_id()].into(),
+            devices,
+        });
+        app.areas.devices.question = Some(("w11".into(), question));
     }),
 ];
 

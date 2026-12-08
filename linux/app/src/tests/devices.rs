@@ -155,3 +155,60 @@ fn remove_asks_in_its_card_and_then_the_machine_leaves_the_library() {
     assert!(app.entry("w11").is_none());
     assert!(load(&app.context, "w11").is_err());
 }
+
+/// A device in a scratch `/sys/bus/usb/devices`, with one interface of `class`.
+fn plug(root: &std::path::Path, name: &str, (bus, address): (u32, u32), product: &str, class: &str) {
+    let folder = root.join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    for (field, value) in [
+        ("busnum", bus.to_string()),
+        ("devnum", address.to_string()),
+        ("idVendor", "abcd".to_owned()),
+        ("idProduct", "0001".to_owned()),
+        ("product", product.to_owned()),
+        ("bDeviceClass", "00".to_owned()),
+    ] {
+        std::fs::write(folder.join(field), value).unwrap();
+    }
+    let interface = root.join(format!("{name}:1.0"));
+    std::fs::create_dir_all(&interface).unwrap();
+    std::fs::write(interface.join("bInterfaceClass"), class).unwrap();
+    std::fs::write(interface.join("bInterfaceProtocol"), "01").unwrap();
+}
+
+#[test]
+fn usb_devices_are_read_on_the_devices_tab_and_attach_needs_a_running_machine() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let mut context = (*app.context).clone();
+    context.usb_devices = scratch.path("usb");
+    context.usb_nodes = scratch.path("nodes");
+    plug(&context.usb_devices, "1-1", (1, 2), "Gadget", "ff");
+    plug(&context.usb_devices, "1-2", (1, 3), "Keyboard", "03");
+    app.context = std::sync::Arc::new(context);
+    act(&mut app, UiAction::SelectTab(TabId::Devices));
+    app.update(Message::Tick);
+    assert!(app.jobs.whats().contains(&"usb devices w11".to_owned()), "{:?}", app.jobs.whats());
+    run_jobs(&mut app);
+    let card = area(&app, 0).usb.unwrap();
+    assert_eq!(card.note, "The VM must be running to attach one");
+    let gadget = note(&card, "usb-usb-1-2").unwrap();
+    assert_eq!(gadget.title, "Gadget");
+    assert_eq!(gadget.subtitle, "abcd:0001");
+    assert!(!gadget.buttons[0].enabled, "off, nothing can be attached");
+    let keyboard = note(&card, "usb-usb-1-3").unwrap();
+    assert_eq!(keyboard.subtitle, "abcd:0001. This PC is using it: keyboard");
+    // Running, a device this user can't open asks for the step as root, in the card.
+    app.entry_mut("w11").unwrap().status.state = State::Running;
+    act(&mut app, devices(DevicesAction::AttachUsb("usb-1-2".into())));
+    let question = area(&app, 0).usb.unwrap().rows.into_iter().find_map(|row| match row {
+        DevicesRow::Question(vm) => Some(vm),
+        _ => None,
+    });
+    let question = question.expect("the step as root");
+    assert_eq!(question.title, "One Step Needs Root");
+    assert!(question.block.unwrap().contains("udevadm"));
+    assert!(question.confirm.is_none());
+    act(&mut app, devices(DevicesAction::Answer(false)));
+    assert!(area(&app, 0).usb.unwrap().rows.iter().all(|row| !matches!(row, DevicesRow::Question(_))));
+}

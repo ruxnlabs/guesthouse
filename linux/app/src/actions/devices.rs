@@ -7,6 +7,7 @@
 //! they are about, as the GTK app asked them over its settings.
 
 pub mod facts;
+pub mod usb;
 
 use crate::app::{App, Message};
 use facts::DevicesFacts;
@@ -35,6 +36,7 @@ pub struct DevicesState {
     pub question: Option<(String, Asked)>,
     /// A delete or removal is under way for this machine.
     pub removing: Option<String>,
+    pub usb: usb::UsbState,
 }
 
 /// A question the area asks in a card.
@@ -42,6 +44,10 @@ pub struct DevicesState {
 pub enum Asked {
     /// Delete the machine with its disk (`owned`), or forget its entry.
     Remove { owned: bool },
+    /// A device this user can't open: the commands that give it, run as root.
+    RootStep { body: String, commands: String },
+    /// Attach a device this PC is using.
+    AttachInUse(guesthouse_app_core::usb::UsbDevice),
 }
 
 /// Its jobs' answers, as `Message::Devices`.
@@ -49,6 +55,9 @@ pub enum DevicesMsg {
     Facts(Box<DevicesFacts>),
     /// A machine was deleted or removed, or why it wasn't.
     Removed(String, Result<(), String>),
+    Usb(Box<usb::UsbFacts>),
+    /// A USB device was attached or detached, or why it wasn't.
+    UsbChanged(Result<(), String>),
 }
 
 /// What a chooser it opened was for (`App::choose_paths`).
@@ -61,6 +70,7 @@ const TABS: [TabId; 2] = [TabId::Overview, TabId::Advanced];
 /// Each second: the facts of the machine shown are read when a tab that needs them shows and they
 /// are old, or the machine or tab is another.
 pub fn tick(app: &mut App) {
+    usb::tick(app);
     let Some(machine) = app.current().map(|entry| entry.machine.clone()) else { return };
     if !TABS.contains(&app.tab) || !app.window.open {
         app.areas.devices.asked_for = None;
@@ -111,6 +121,9 @@ pub fn act(app: &mut App, action: DevicesAction) {
                 app.areas.devices.question = Some((id, Asked::Remove { owned }));
             }
         }
+        DevicesAction::LookAtUsb => usb::read(app),
+        DevicesAction::AttachUsb(device) if running => usb::attach(app, &machine, &device),
+        DevicesAction::DetachUsb(device) if running => usb::detach(app, &machine, &device),
         _ => {}
     }
 }
@@ -188,6 +201,8 @@ fn answered(app: &mut App, yes: bool) {
                 Message::Devices(DevicesMsg::Removed(machine.id.clone(), done.map_err(|failure| failure.0)))
             });
         }
+        Asked::RootStep { .. } => {}
+        Asked::AttachInUse(device) => usb::change(app, &machine, device, true),
     }
 }
 
@@ -212,6 +227,13 @@ pub fn took(app: &mut App, msg: DevicesMsg) {
                 Ok(()) => app.removed(&id),
                 Err(problem) => app.problem(problem),
             }
+        }
+        DevicesMsg::Usb(facts) => usb::took(app, *facts),
+        DevicesMsg::UsbChanged(done) => {
+            if let Err(problem) = done {
+                app.problem(problem);
+            }
+            usb::read(app);
         }
     }
 }
