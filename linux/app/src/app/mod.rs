@@ -100,6 +100,8 @@ pub struct App {
     pub more_menu_open: bool,
     /// Changed to scroll the page to its end once (`AppModel::page_to_end`).
     pub page_to_end: u64,
+    /// The token the window made for the screen about to open (`UiAction::ActivationToken`).
+    pub activation_token: Option<String>,
     pub settings_open: bool,
     pub palette: Option<palette::Palette>,
     pub look: Look,
@@ -165,6 +167,7 @@ impl App {
             sidebar_open: true,
             more_menu_open: false,
             page_to_end: 0,
+            activation_token: None,
             settings_open: false,
             palette: None,
             toast: None,

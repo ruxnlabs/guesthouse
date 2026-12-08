@@ -1,5 +1,7 @@
 //! Shared GPUI desktop UI for Guesthouse.
 
+#[cfg(target_os = "linux")]
+mod activation;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod areas;
 #[cfg(target_os = "linux")]
