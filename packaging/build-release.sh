@@ -442,8 +442,9 @@ write_sources_note() {
     cat <<EOF
 The source of everything in a Guesthouse release that isn't mine and isn't in its source bundle.
 
-libraries/  Ubuntu 24.04's source packages for the libraries in qemu/build/lib, and for the GTK and
-            libadwaita the AppImage's install window can use, at the exact versions they were built from: each .dsc with its original source and Ubuntu's changes. debian/rules
+libraries/  Ubuntu 24.04's source packages for the libraries in qemu/build/lib, and for the libraries
+            and fonts the AppImage's install window carries (xkbcommon, XCB, Wayland's client, DejaVu),
+            at the exact versions they were built from: each .dsc with its original source and Ubuntu's changes. debian/rules
             in each is how it was built. To unpack one: dpkg-source -x NAME_VERSION.dsc
 
 virglrenderer/  Upstream's $VIRGL_TAG, unmodified, which libvirglrenderer.so.1 and virgl_render_server
