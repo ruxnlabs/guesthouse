@@ -34,6 +34,7 @@ pub fn fill(app: &App, entry: &Entry, area: &mut StorageArea) {
     let machine = &entry.machine;
     let read = app.areas.storage.reads.get(&machine.id);
     let off = is_off(&entry.status);
+    area.explained = app.areas.storage.explained.clone();
     area.disk = Some(disk(machine, read, off));
     area.copies = Some(copies(machine, read, off));
     area.disc = (can_mount_iso(machine) || machine.macos()).then(|| disc(machine, off));

@@ -111,8 +111,11 @@ pub struct DetailsVm {
     pub verdict_text: String,
     pub disc: Option<SourceRowVm>,
     pub image: Option<SourceRowVm>,
-    /// Play services, for Android.
+    /// Play services, for Android: on or off, and its longer words behind the row's info button, open
+    /// with `play_open`.
     pub play: Option<bool>,
+    pub play_note: String,
+    pub play_open: bool,
     /// Greyed until a disc is read.
     pub ready: bool,
     pub name: String,
@@ -206,6 +209,8 @@ pub enum NewMachineAction {
     ChooseRecipe(usize),
     ShowRecipe,
     Create,
+    /// Opens the Play services row's longer words, or closes them.
+    ExplainPlay,
     /// "All Settings": makes the machine without starting it, and shows its settings.
     AllSettings,
     /// The monitor the window is on, sent just before Create or All Settings, for the machine's

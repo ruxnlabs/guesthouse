@@ -3,6 +3,7 @@
 
 use super::{bar, button, buttons, dim, group, heading, on_monitor_button, sheet};
 use crate::areas::PageCx;
+use crate::areas::display_view::rows::{Explain, RowText, row};
 use crate::areas::new_machine::{
     AccountVm, DetailsVm, NewMachineAction, NewMachineDialogVm, NewMachineField, NumberVm,
 };
@@ -168,14 +169,23 @@ fn source_rows(details: &DetailsVm, cx: &PageCx) -> Option<Vec<Div>> {
         rows.push(setting_row("Image", &image.subtitle, buttons(items), cx.p));
     }
     if let Some(play) = details.play {
-        rows.push(switch_row(
-            "Play Services",
-            "Through microG, open source",
+        // With GTK's info button, which says what microG does and doesn't.
+        let switch = toggle_switch(
+            "nm-switch-play",
             play,
             true,
-            NewMachineAction::TogglePlay,
-            cx,
-        ));
+            cx.p,
+            cx.on(super::act(NewMachineAction::TogglePlay)),
+        );
+        let open = details.play_open.then_some("nm-play");
+        let explain = Explain { open, action: &|_| super::act(NewMachineAction::ExplainPlay) };
+        let text = RowText {
+            id: "nm-play",
+            title: "Play Services",
+            subtitle: "Through microG, open source",
+            info: &details.play_note,
+        };
+        rows.push(row(cx, text, &explain, Some(switch.into_any_element()), None));
     }
     (!rows.is_empty()).then_some(rows)
 }

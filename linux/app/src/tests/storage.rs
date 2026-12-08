@@ -296,3 +296,15 @@ fn add_drive_lists_this_pc_s_drives_and_the_auto_snapshot_switch_saves() {
     run_jobs(&mut app);
     assert_eq!(load(&app.context, "w11").unwrap().auto_snapshot, Some(!was));
 }
+
+#[test]
+fn an_info_button_opens_its_words_and_a_second_press_closes_them() {
+    let scratch = Scratch::new();
+    let mut app = with_disk(&scratch);
+    let model = act(&mut app, storage(StorageAction::Explain("st-drives-info".into())));
+    assert_eq!(area(&model, 0).explained.as_deref(), Some("st-drives-info"));
+    let model = act(&mut app, storage(StorageAction::Explain("st-auto".into())));
+    assert_eq!(area(&model, 0).explained.as_deref(), Some("st-auto"));
+    let model = act(&mut app, storage(StorageAction::Explain("st-auto".into())));
+    assert_eq!(area(&model, 0).explained, None);
+}

@@ -101,6 +101,8 @@ fn details(dialog: &Dialog, pick: Pick) -> DetailsVm {
         disc,
         image,
         play: (pick == Pick::Android).then_some(dialog.play),
+        play_note: guesthouse_app_core::android_setup::PLAY_NOTE.to_owned(),
+        play_open: dialog.play_open,
         ready: plan.is_some() && !busy,
         name: dialog.name.clone(),
         cores: NumberVm {
