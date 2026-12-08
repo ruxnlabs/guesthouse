@@ -157,6 +157,8 @@ done
 # their desktop, whichever it is.
 mkdir -p "$g/usr/lib/udev/rules.d" "$g/usr/lib/systemd/user/graphical-session.target.wants"
 cp "$t/desktop/72-guesthouse-clipboard.rules" "$g/usr/lib/udev/rules.d/"
+# weston again when the Mac's graphics helper was replaced while the machine runs.
+cp "$t/desktop/73-guesthouse-desktop-again.rules" "$g/usr/lib/udev/rules.d/"
 cp "$t/desktop/guesthouse-clipboard.service" "$g/usr/lib/systemd/user/"
 ln -s ../guesthouse-clipboard.service "$g/usr/lib/systemd/user/graphical-session.target.wants/"
 # FEX's ordering as the Mac's processors run, set before anyone signs in, whichever desktop: on
