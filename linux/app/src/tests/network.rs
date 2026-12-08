@@ -166,7 +166,7 @@ fn the_looks_start_with_the_ticks_while_the_window_is_open() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
     app.window.open = true;
-    app.tab = guesthouse_ui::TabId::Network;
+    app.tab = guesthouse_ui::TabId::Sharing;
     crate::actions::network::tick(&mut app);
     crate::actions::network::tick(&mut app);
     let whats = app.jobs.whats();

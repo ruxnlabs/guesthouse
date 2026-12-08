@@ -82,27 +82,26 @@ tab's Screen Size row was added this way; read it alongside (`display.rs`, `disp
    `write_field` and, if Enter does something, `submit`. The host hears what is typed as
    `UiAction::TextChanged { field: TextFieldId::Display(..), value }`.
 
-3. **View** (`AREA_view.rs`). In `sections`, push a card when the tab is the one it belongs on and
-   the section is `Some` (`modal` for the app-level areas):
+3. **View** (`AREA_view.rs`). Give the card a name in `src/areas/placement.rs`'s `CardId` and a
+   place in its `PLACEMENT` table (the tab, and where among that tab's cards), then in `sections`
+   put it by that name; it is drawn only on its tab, and only when the section is `Some` (`modal`
+   for the app-level areas):
 
    ```rust
-   if tab == TabId::Display && let Some(screen) = &area.screen {
+   out.put(tab, CardId::Screen, || area.screen.as_ref().map(|screen| {
        let sizes = cx.choices("display-screen", &screen.sizes, screen.chosen, screen.can_edit, |n| {
            UiAction::Display(DisplayAction::ChooseScreenSize(n))
        });
-       out.push(card(cx.p).child(card_header("Display", None, cx.p))
-           .child(setting_row("Screen Size", "", sizes.into_any_element(), cx.p)).into_any_element());
-   }
+       card(cx.p).child(card_header("Display", None, cx.p))
+           .child(setting_row("Screen Size", "", sizes.into_any_element(), cx.p))
+   }));
    ```
 
-   **Where a card sits.** On a tab that more than one area draws on, cards come in the areas'
-   order unless they name a place. To name one, `sections` takes `out: &mut Cards` instead of a
-   `Vec<AnyElement>`, and each card is pushed with its place: `out.push(place::OVERVIEW_GPU, card)`.
-   Lower comes first; the same place keeps the areas' order; `Cards::UNPLACED` (and every card of
-   an area that pushes plain elements) comes after all named ones. The places, in the GTK app's
-   order of its groups, are the constants in `src/areas/mod.rs`'s `place`: Overview token 10,
-   the card's sharing 15, figures 20, GPU 30, Guest 40, Machine 50; Advanced Processor and Memory
-   10, Graphics 20, Network 30, Security 40; Devices Sharing 10, AI / MCP 20 (USB after them). The Windows app fills no area, so it draws as before.
+   **Where a card sits** is only that table: moving a card to another tab or place is a one-line
+   change there, and an area never names a tab. The Linux app's tabs are the table's, in its
+   order. A host's job that serves a card asks the table which tab it is on
+   (`placement::tab_of`, `shows_any`), so it follows the card. The Windows app fills no area, so
+   it draws as before.
 
 4. **Host.** Fill the section in the model (`machine.areas.display.screen = Some(..)`) and answer
    `UiAction::Display(DisplayAction::ChooseScreenSize(n))`. A page on a tab the host doesn't list

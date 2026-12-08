@@ -18,8 +18,10 @@ fn storage(action: StorageAction) -> UiAction {
 }
 
 /// A 1 GiB qcow2 disk for the Windows machine, where its file says its disk is.
+/// The app on the Storage tab, where the disk's card is, with w11's disk made.
 fn with_disk(scratch: &Scratch) -> App {
-    let app = app_with(scratch, machines(scratch));
+    let mut app = app_with(scratch, machines(scratch));
+    app.tab = TabId::Storage;
     let disk = app.entry("w11").unwrap().machine.disk.clone();
     std::fs::create_dir_all(std::path::Path::new(&disk).parent().unwrap()).unwrap();
     let made = Command::new("qemu-img").args(["create", "-q", "-f", "qcow2", &disk, "1G"]).status().unwrap();
@@ -36,7 +38,7 @@ fn typed(app: &mut App, field: StorageField, value: &str) -> AppModel {
 }
 
 #[test]
-fn the_disk_is_read_on_overview_and_its_size_shown() {
+fn the_disk_is_read_on_its_tab_and_its_size_shown() {
     let scratch = Scratch::new();
     let mut app = with_disk(&scratch);
     let model = crate::view_model::build(&app);
@@ -70,11 +72,11 @@ fn growing_the_disk_asks_its_size_then_launches_the_task() {
     let model = act(&mut app, storage(StorageAction::AskGrowDisk));
     assert_eq!(area(&model, 0).asking, Some(StorageAsk::Grow { path: None, smallest: 2, size: "2".into() }));
     // Smaller than it is now is refused, and the question stays.
-    typed(&mut app, StorageField::Size, "1");
+    typed(&mut app, StorageField::GrowSize, "1");
     let model = act(&mut app, storage(StorageAction::Confirm));
     assert!(model.toast.as_ref().unwrap().is_error);
     assert!(area(&model, 0).asking.is_some());
-    typed(&mut app, StorageField::Size, "20");
+    typed(&mut app, StorageField::GrowSize, "20");
     let model = act(&mut app, storage(StorageAction::Confirm));
     assert_eq!(area(&model, 0).asking, None);
     assert!(app.jobs.whats().contains(&"grow w11".to_owned()), "{:?}", app.jobs.whats());
@@ -158,6 +160,7 @@ fn a_snapshot_is_named_then_taken_and_deleting_one_asks_first() {
 fn an_extra_disk_is_made_attached_and_removed_with_its_file() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
+    app.tab = TabId::Storage;
     let model = act(&mut app, storage(StorageAction::AddDisk));
     let Some(StorageAsk::AddDisk { size, .. }) = area(&model, 0).asking.clone() else {
         panic!("the question")
@@ -169,7 +172,7 @@ fn an_extra_disk_is_made_attached_and_removed_with_its_file() {
     let folder = scratch.path("extra");
     std::fs::create_dir_all(&folder).unwrap();
     act(&mut app, UiAction::PathsChosen { id: request.id, paths: vec![folder.clone()] });
-    typed(&mut app, StorageField::Size, "1");
+    typed(&mut app, StorageField::DiskSize, "1");
     act(&mut app, storage(StorageAction::CreateDisk));
     assert_eq!(app.jobs.whats(), ["add disk w11"]);
     run_jobs(&mut app);

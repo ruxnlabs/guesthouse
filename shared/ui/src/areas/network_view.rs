@@ -6,7 +6,8 @@ use super::network::{
     BridgeVm, CardShareVm, EntryVm, ForwardsVm, McpVm, NetworkAction, NetworkAdvancedVm, NetworkArea,
     NetworkField, NetworkVm, RemoteAccessVm, SharingVm,
 };
-use super::{Cards, PageCx, place};
+use super::placement::CardId;
+use super::{Cards, PageCx};
 use crate::components::{BtnKind, card, card_header, clickable_btn, setting_row, toggle_switch};
 use crate::model::{TabId, UiAction};
 use crate::text_input::TextFieldId;
@@ -28,32 +29,19 @@ const FIELD_WIDTH: f32 = 220.0;
 
 /// Adds the area's cards for `tab` to `out`, below the tab's own.
 pub(crate) fn sections(tab: TabId, area: &NetworkArea, cx: &PageCx, out: &mut Cards) {
-    let mut push = |at: u32, card: Option<Div>| {
-        if let Some(card) = card {
-            out.push(at, card);
-        }
-    };
-    match tab {
-        TabId::Overview => {
-            push(place::OVERVIEW_TOKEN, area.token.as_ref().map(|_| token(cx)));
-            push(place::OVERVIEW_CARD_SHARE, area.card_share.as_deref().map(|cards| card_share(cards, cx)));
-        }
-        // The Network tab is this area's alone: its cards in GTK's order.
-        TabId::Network => {
-            push(Cards::UNPLACED, area.network.as_ref().map(|network| network_card(network, cx)));
-            push(Cards::UNPLACED, area.forwards.as_ref().map(|forwards| forwards_card(forwards, cx)));
-            push(Cards::UNPLACED, area.remote_access.as_ref().map(|access| remote_access(access, cx)));
-            push(Cards::UNPLACED, area.remote_view.as_ref().map(|view| remote::card(view, cx)));
-        }
-        TabId::Devices => {
-            push(place::DEVICES_SHARING, area.sharing.as_ref().map(|sharing| sharing_card(sharing, cx)));
-            push(place::DEVICES_MCP, area.mcp.as_ref().map(|mcp| mcp_card(mcp, cx)));
-        }
-        TabId::Advanced => {
-            push(place::ADVANCED_NETWORK, area.advanced.as_ref().map(|advanced| advanced_card(advanced, cx)))
-        }
-        _ => {}
-    }
+    out.put(tab, CardId::Token, || area.token.as_ref().map(|_| token(cx)));
+    out.put(tab, CardId::CardShare, || area.card_share.as_deref().map(|cards| card_share(cards, cx)));
+    out.put(tab, CardId::NetworkMode, || area.network.as_ref().map(|network| network_card(network, cx)));
+    out.put(tab, CardId::Forwards, || area.forwards.as_ref().map(|forwards| forwards_card(forwards, cx)));
+    out.put(tab, CardId::NetworkAdvanced, || {
+        area.advanced.as_ref().map(|advanced| advanced_card(advanced, cx))
+    });
+    out.put(tab, CardId::Sharing, || area.sharing.as_ref().map(|sharing| sharing_card(sharing, cx)));
+    out.put(tab, CardId::RemoteView, || area.remote_view.as_ref().map(|view| remote::card(view, cx)));
+    out.put(tab, CardId::RemoteAccess, || {
+        area.remote_access.as_ref().map(|access| remote_access(access, cx))
+    });
+    out.put(tab, CardId::Mcp, || area.mcp.as_ref().map(|mcp| mcp_card(mcp, cx)));
 }
 
 fn act(action: NetworkAction) -> UiAction {

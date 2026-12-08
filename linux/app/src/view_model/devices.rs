@@ -1,9 +1,9 @@
 //! What the Devices area shows for one machine (USB, hardware, apps (app windows), recipe, jail, lean, Defender, macOS, Android, account, start at login, remove), from what the app knows of it. Its actions
 //! are `actions/devices.rs`; the window's side is `shared/ui/src/areas/devices.rs`.
 //!
-//! In the GTK app's words and on its pages: the machine's figures, Guest and Machine on the Overview,
-//! Processor and Memory and Security on Advanced. What only files say comes from the area's facts
-//! (`actions/devices/facts.rs`); a row that needs them waits for them.
+//! In the GTK app's words; the tabs its cards are on are `shared/ui/src/areas/placement.rs`'s. What
+//! only files say comes from the area's facts (`actions/devices/facts.rs`); a row that needs them
+//! waits for them.
 
 mod apps;
 
@@ -51,10 +51,12 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
     let facts = state.facts.as_ref().filter(|facts| facts.machine == machine.id);
     let asked = state.question.as_ref().filter(|(on, _)| *on == machine.id).map(|(_, asked)| asked);
     area.explained = state.explained.clone();
-    area.figures = Some(figures(machine, status, facts));
+    area.processor = Some(processor(machine, status, facts));
+    area.video_memory = video_memory(machine, status, facts);
+    area.sound = sound(machine, status);
+    area.startup = Some(startup(machine));
     area.guest = guest(app, machine, status, facts);
     area.machine = facts.map(|facts| remove(machine, status, facts, asked, state.removing.is_some()));
-    area.processor = Some(processor(machine, status, facts));
     area.apps = (machine.kind == Kind::Windows).then(|| apps::apps(machine, &state.apps));
     area.usb = Some(usb(machine, status, state.usb.facts.as_ref(), asked));
     area.security = Some(CardVm {
@@ -128,8 +130,8 @@ fn stepper(
     }
 }
 
-/// The card under the machine's name: cores, RAM, sound, starting with the PC.
-fn figures(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -> CardVm<DevicesRow> {
+/// Processor and Memory: cores, RAM, then V-Cache pinning.
+fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -> CardVm<DevicesRow> {
     let off = is_off(status);
     let mut cores = stepper(
         DevicesStepper::Cores,
@@ -153,23 +155,79 @@ fn figures(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -> 
             None => ram.subtitle = said.trim_end_matches('.').to_owned(),
         }
     }
-    let mut rows = vec![DevicesRow::Stepper(cores), DevicesRow::Stepper(ram)];
-    // Only a GPU machine has ever had sound, and macOS and Android guests count as one.
-    if machine.kind == Kind::Windows || machine.macos() || machine.android() {
-        rows.push(switch(DevicesSwitch::Sound, "Sound", "Through PipeWire", SOUND_NOTE, machine.sound, off));
-    }
-    rows.push(switch(
-        DevicesSwitch::StartWithPc,
-        "Start With This PC",
-        "When Guesthouse starts at login",
-        START_NOTE,
-        machine.start_with_pc,
-        true,
-    ));
+    let vcache = facts.map(|facts| facts.vcache.clone()).unwrap_or_default();
+    let said = if vcache.is_empty() {
+        "This CPU has no V-Cache cores".to_owned()
+    } else {
+        format!("On CPUs {vcache}")
+    };
+    let pin = switch(
+        DevicesSwitch::VcachePin,
+        "V-Cache Pinning",
+        &said,
+        PIN_NOTE,
+        machine.vcache_pin,
+        off && !vcache.is_empty(),
+    );
     CardVm {
-        title: machine.name.clone(),
+        title: "Processor and Memory".to_owned(),
         note: if off { String::new() } else { VM_MUST_BE_OFF.to_owned() },
-        rows,
+        rows: vec![DevicesRow::Stepper(cores), DevicesRow::Stepper(ram), pin],
+    }
+}
+
+/// Windows' video memory cap, beside the graphics card: only Windows' GPU-PV has one.
+fn video_memory(
+    machine: &Machine,
+    status: &Status,
+    facts: Option<&DevicesFacts>,
+) -> Option<CardVm<DevicesRow>> {
+    if machine.kind != Kind::Windows {
+        return None;
+    }
+    let off = is_off(status);
+    let mut vram = stepper(
+        DevicesStepper::Vram,
+        "Video Memory Cap",
+        machine.vram_gib.to_string(),
+        facts.map(|facts| (machine.vram_gib, 0, facts.most_vram)),
+        off,
+    );
+    vram.subtitle = "In GiB, 0 for none".to_owned();
+    vram.info = VRAM_NOTE.to_owned();
+    Some(CardVm {
+        title: "Video Memory".to_owned(),
+        note: if off { String::new() } else { VM_MUST_BE_OFF.to_owned() },
+        rows: vec![DevicesRow::Stepper(vram)],
+    })
+}
+
+/// Sound: only a GPU machine has ever had it, and macOS and Android guests count as one.
+fn sound(machine: &Machine, status: &Status) -> Option<CardVm<DevicesRow>> {
+    if !(machine.kind == Kind::Windows || machine.macos() || machine.android()) {
+        return None;
+    }
+    let off = is_off(status);
+    Some(CardVm {
+        title: "Sound".to_owned(),
+        note: if off { String::new() } else { VM_MUST_BE_OFF.to_owned() },
+        rows: vec![switch(DevicesSwitch::Sound, "Sound", "Through PipeWire", SOUND_NOTE, machine.sound, off)],
+    })
+}
+
+/// Start With This PC, which can change while the machine runs.
+fn startup(machine: &Machine) -> CardVm<DevicesRow> {
+    CardVm {
+        title: "Starting".to_owned(),
+        note: String::new(),
+        rows: vec![switch(
+            DevicesSwitch::StartWithPc,
+            "Start With This PC",
+            "When Guesthouse starts at login",
+            START_NOTE,
+            machine.start_with_pc,
+            true,
+        )],
     }
 }
 
@@ -278,43 +336,6 @@ fn remove(
     }
     let note = if off { String::new() } else { "Shut the VM down first.".to_owned() };
     CardVm { title: "Machine".to_owned(), note, rows }
-}
-
-/// The Advanced tab's Processor and Memory card.
-fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -> CardVm<DevicesRow> {
-    let off = is_off(status);
-    let vcache = facts.map(|facts| facts.vcache.clone()).unwrap_or_default();
-    let said = if vcache.is_empty() {
-        "This CPU has no V-Cache cores".to_owned()
-    } else {
-        format!("On CPUs {vcache}")
-    };
-    let mut rows = vec![switch(
-        DevicesSwitch::VcachePin,
-        "V-Cache Pinning",
-        &said,
-        PIN_NOTE,
-        machine.vcache_pin,
-        off && !vcache.is_empty(),
-    )];
-    // Only Windows' GPU-PV has a cap.
-    if machine.kind == Kind::Windows {
-        let mut vram = stepper(
-            DevicesStepper::Vram,
-            "Video Memory Cap",
-            machine.vram_gib.to_string(),
-            facts.map(|facts| (machine.vram_gib, 0, facts.most_vram)),
-            off,
-        );
-        vram.subtitle = "In GiB, 0 for none".to_owned();
-        vram.info = VRAM_NOTE.to_owned();
-        rows.push(DevicesRow::Stepper(vram));
-    }
-    CardVm {
-        title: "Processor and Memory".to_owned(),
-        note: if off { String::new() } else { VM_MUST_BE_OFF.to_owned() },
-        rows,
-    }
 }
 
 /// The Devices tab's USB Devices card: what is plugged in, each with Attach or Detach while it runs.

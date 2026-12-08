@@ -18,7 +18,8 @@ use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::{Kind, Machine};
 use guesthouse_app_core::tasks::{State, Status, slot_of};
 use guesthouse_app_core::{Failure, screen, slots};
-use guesthouse_ui::{TabId, UiImage, png_image};
+use guesthouse_ui::areas::placement::{CardId, tab_of};
+use guesthouse_ui::{UiImage, png_image};
 use std::collections::{HashMap, HashSet};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -89,7 +90,7 @@ pub struct AppsRead {
 /// Each second, on the Apps tab of a Windows machine.
 pub fn tick(app: &mut App) {
     let Some(entry) = app.current() else { return };
-    if app.tab != TabId::Apps || !app.window.open || entry.machine.kind != Kind::Windows {
+    if tab_of(CardId::Apps) != Some(app.tab) || !app.window.open || entry.machine.kind != Kind::Windows {
         app.areas.devices.apps.asked_for = None;
         return;
     }

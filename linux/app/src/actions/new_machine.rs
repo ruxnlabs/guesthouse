@@ -120,6 +120,12 @@ pub fn act(app: &mut App, action: NewMachineAction) {
     match action {
         A::RunSetup => return setup::run_again(app),
         A::CheckAgain => return setup::check(app),
+        A::ExplainSetup => {
+            if let Some(setup) = app.areas.new_machine.setup.as_mut() {
+                setup.more_open = !setup.more_open;
+            }
+            return;
+        }
         A::SetupNext => return setup::next(app),
         A::ChooseInstaller => return choose(app, false, PathFor::Installer),
         A::StopCopying => return setup::stop(app),

@@ -258,8 +258,10 @@ pub enum StorageAction {
 /// The area's text fields, as `TextFieldId::Storage`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StorageField {
-    /// The size in GiB, in Grow and Add Disk.
-    Size,
+    /// The size in GiB, in Grow.
+    GrowSize,
+    /// The size in GiB, in Add Disk. Its own field, so what was typed in Grow never shows in it.
+    DiskSize,
     SnapshotName,
     CopyName,
 }
@@ -267,7 +269,8 @@ pub enum StorageField {
 /// The text a field shows, in the open question.
 fn field_text(ask: &mut StorageAsk, field: StorageField) -> Option<&mut String> {
     match (ask, field) {
-        (StorageAsk::Grow { size, .. } | StorageAsk::AddDisk { size, .. }, StorageField::Size) => Some(size),
+        (StorageAsk::Grow { size, .. }, StorageField::GrowSize) => Some(size),
+        (StorageAsk::AddDisk { size, .. }, StorageField::DiskSize) => Some(size),
         (StorageAsk::TakeSnapshot { name }, StorageField::SnapshotName) => Some(name),
         (StorageAsk::Duplicate { name, .. }, StorageField::CopyName) => Some(name),
         _ => None,
@@ -278,6 +281,13 @@ fn field_text(ask: &mut StorageAsk, field: StorageField) -> Option<&mut String> 
 pub(crate) fn read_field(model: &AppModel, field: StorageField) -> String {
     let mut ask = model.current_machine().and_then(|m| m.areas.storage.asking.clone());
     ask.as_mut().and_then(|ask| field_text(ask, field).cloned()).unwrap_or_default()
+}
+
+/// Whether the open question shows the field: once it is answered or another one opens, the field
+/// is gone, and the window lets go of what was typed in it.
+pub(crate) fn shows_field(model: &AppModel, field: StorageField) -> bool {
+    let mut ask = model.current_machine().and_then(|m| m.areas.storage.asking.clone());
+    ask.as_mut().is_some_and(|ask| field_text(ask, field).is_some())
 }
 
 /// Keeps what was typed in a field until the host's next model says it too.
@@ -291,4 +301,27 @@ pub(crate) fn write_field(model: &mut AppModel, field: StorageField, value: Stri
 /// What Enter in a field asks for: the open question's yes.
 pub(crate) fn submit(_field: StorageField) -> Option<UiAction> {
     Some(UiAction::Storage(StorageAction::Confirm))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::MachineVm;
+
+    fn asking(ask: Option<StorageAsk>) -> AppModel {
+        let mut machine = MachineVm { name: "w11".into(), ..MachineVm::default() };
+        machine.areas.storage.asking = ask;
+        AppModel { machines: vec![machine], ..AppModel::default() }
+    }
+
+    #[test]
+    fn a_size_field_is_shown_only_by_its_own_question() {
+        let grow = asking(Some(StorageAsk::Grow { path: None, smallest: 33, size: "40".into() }));
+        assert!(shows_field(&grow, StorageField::GrowSize));
+        assert!(!shows_field(&grow, StorageField::DiskSize));
+        let add = asking(Some(StorageAsk::AddDisk { size: "50".into(), folder: "/m".into() }));
+        assert!(!shows_field(&add, StorageField::GrowSize));
+        assert_eq!(read_field(&add, StorageField::DiskSize), "50");
+        assert!(!shows_field(&asking(None), StorageField::SnapshotName));
+    }
 }

@@ -3,9 +3,10 @@
 
 mod ask;
 
-use super::PageCx;
 use super::display_view::rows::{Explain, RowText, row};
+use super::placement::CardId;
 use super::storage::{StorageAction, StorageArea, StorageAsk};
+use super::{Cards, PageCx};
 use crate::components::{BtnKind, card, card_header, clickable_btn, setting_row, toggle_switch};
 use crate::model::{TabId, UiAction};
 use gpui::{
@@ -14,34 +15,21 @@ use gpui::{
 };
 
 /// Adds the area's cards for `tab` to `out`, below the tab's own.
-pub(crate) fn sections(tab: TabId, area: &StorageArea, cx: &PageCx, out: &mut Vec<AnyElement>) {
+pub(crate) fn sections(tab: TabId, area: &StorageArea, cx: &PageCx, out: &mut Cards) {
     let asking = area.asking.as_ref();
     let open = area.explained.as_deref();
-    match tab {
-        TabId::Overview => {
-            if let Some(disk) = &area.disk {
-                out.push(disk_card(disk, asking, cx).into_any_element());
-            }
-            if let Some(copies) = &area.copies {
-                out.push(copies_card(copies, asking, open, cx).into_any_element());
-            }
-        }
-        TabId::Storage => {
-            if let Some(disc) = &area.disc {
-                out.push(disc_card(disc, cx).into_any_element());
-            }
-            if let Some(drives) = &area.drives {
-                out.push(drives_card(drives, asking, open, cx).into_any_element());
-            }
-            if let Some(disks) = &area.extra_disks {
-                out.push(extra_disks_card(disks, asking, open, cx).into_any_element());
-            }
-            if let Some(snapshots) = &area.snapshots {
-                out.push(snapshots_card(snapshots, asking, open, cx).into_any_element());
-            }
-        }
-        _ => {}
-    }
+    out.put(tab, CardId::Disk, || area.disk.as_ref().map(|disk| disk_card(disk, asking, cx)));
+    out.put(tab, CardId::Snapshots, || {
+        area.snapshots.as_ref().map(|snapshots| snapshots_card(snapshots, asking, open, cx))
+    });
+    out.put(tab, CardId::VirtualDisks, || {
+        area.extra_disks.as_ref().map(|disks| extra_disks_card(disks, asking, open, cx))
+    });
+    out.put(tab, CardId::HostDrives, || {
+        area.drives.as_ref().map(|drives| drives_card(drives, asking, open, cx))
+    });
+    out.put(tab, CardId::Disc, || area.disc.as_ref().map(|disc| disc_card(disc, cx)));
+    out.put(tab, CardId::Copies, || area.copies.as_ref().map(|copies| copies_card(copies, asking, open, cx)));
 }
 
 fn act(action: StorageAction) -> UiAction {
@@ -330,8 +318,9 @@ fn copies_card(
         cx.on(act(StorageAction::ToggleThrowaway)),
     );
     let export = button(cx, "st-export", "Export…", BtnKind::Secondary, copies.can, StorageAction::Export);
+    // A card of its own on the Storage tab, so it has a title.
     let mut card = card(cx.p)
-        .child(card_header("Machine", None, cx.p))
+        .child(card_header("Copies", None, cx.p))
         .children(why(&copies.why_not, cx))
         .child(setting_row("Duplicate", "A copy with a disk of its own", buttons([duplicate]), cx.p));
     if let Some(StorageAsk::Duplicate { name, cost, throwaway, throwaway_locked, delete }) = asking {

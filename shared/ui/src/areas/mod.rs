@@ -13,6 +13,7 @@ pub mod network;
 pub mod network_view;
 pub mod new_machine;
 pub mod new_machine_view;
+pub mod placement;
 pub mod storage;
 pub mod storage_view;
 
@@ -121,54 +122,22 @@ impl PageCx<'_> {
     }
 }
 
-/// The cards of a tab, each with the place it asks for: lower comes first, and cards with the same
-/// place keep the areas' order. An area whose `sections` pushes plain elements gets `UNPLACED`, so
-/// a tab no card names a place on draws in the areas' order. `shared/ui/README.md` lists the places.
+/// The cards of a tab, each at its place in `placement::PLACEMENT`: lower comes first, and the
+/// several cards of one place keep their order. Areas add theirs with `Cards::put`.
 #[derive(Default)]
 pub struct Cards(Vec<(u32, AnyElement)>);
 
 impl Cards {
-    /// Where a card that names no place sits: after every card that does.
-    pub const UNPLACED: u32 = 1000;
-
-    pub fn push(&mut self, place: u32, card: impl gpui::IntoElement) {
-        self.0.push((place, card.into_any_element()));
-    }
-
-    fn unplaced(&mut self, cards: Vec<AnyElement>) {
-        self.0.extend(cards.into_iter().map(|card| (Self::UNPLACED, card)));
+    fn push(&mut self, place: u32, card: AnyElement) {
+        self.0.push((place, card));
     }
 }
 
-/// The places of the cards whose tab mixes areas, in the GTK app's order of its groups. The gaps
-/// are for cards that come between later.
-pub mod place {
-    /// Overview: the guest token (Network and sharing), then the machine's figures under its name,
-    /// the GPU, the guest, and the Machine card.
-    pub const OVERVIEW_TOKEN: u32 = 10;
-    /// The card's sharing, which GTK shows under the machine on its library page.
-    pub const OVERVIEW_CARD_SHARE: u32 = 15;
-    pub const OVERVIEW_FIGURES: u32 = 20;
-    pub const OVERVIEW_GPU: u32 = 30;
-    pub const OVERVIEW_GUEST: u32 = 40;
-    pub const OVERVIEW_MACHINE: u32 = 50;
-    /// Advanced: Processor and Memory, Graphics, Network, Security.
-    pub const ADVANCED_PROCESSOR: u32 = 10;
-    pub const ADVANCED_GRAPHICS: u32 = 20;
-    pub const ADVANCED_NETWORK: u32 = 30;
-    pub const ADVANCED_SECURITY: u32 = 40;
-    /// Devices: Sharing, AI / MCP, then the USB card, which names no place.
-    pub const DEVICES_SHARING: u32 = 10;
-    pub const DEVICES_MCP: u32 = 20;
-}
-
-/// The cards the areas put on `tab` of machine `m`, in the places they name, else the areas' order.
+/// The cards the areas put on `tab` of machine `m`, in the table's order (`placement.rs`).
 pub(crate) fn machine_sections(tab: TabId, m: &MachineVm, cx: &PageCx) -> Vec<AnyElement> {
     let mut cards = Cards::default();
     display_view::sections(tab, &m.areas.display, cx, &mut cards);
-    let mut out = Vec::new();
-    storage_view::sections(tab, &m.areas.storage, cx, &mut out);
-    cards.unplaced(out);
+    storage_view::sections(tab, &m.areas.storage, cx, &mut cards);
     network_view::sections(tab, &m.areas.network, cx, &mut cards);
     devices_view::sections(tab, &m.areas.devices, cx, &mut cards);
     // A stable sort: the same place keeps the order the areas pushed in.
@@ -220,6 +189,16 @@ pub(crate) fn write_field(model: &mut AppModel, field: TextFieldId, value: Strin
         _ => return false,
     }
     true
+}
+
+/// Whether an area still shows its text field `field`. One it took away, as a question it answered,
+/// loses the caret, and what was typed in it goes, so it never shows in the next field of that id.
+/// Every field that is not an area's, and an area's that has not said, is shown.
+pub(crate) fn shows_field(model: &AppModel, field: TextFieldId) -> bool {
+    match field {
+        TextFieldId::Storage(f) => storage::shows_field(model, f),
+        _ => true,
+    }
 }
 
 /// What Enter in an area's text field asks for.

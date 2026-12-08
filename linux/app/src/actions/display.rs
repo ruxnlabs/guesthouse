@@ -23,6 +23,7 @@ use guesthouse_app_core::slots;
 use guesthouse_app_core::tasks::{State, launch};
 use guesthouse_ui::TabId;
 use guesthouse_ui::areas::display::{DisplayAction, DisplayChoice, DisplayField, DisplaySwitch};
+use guesthouse_ui::areas::placement::{CardId, shows_any, tab_of};
 use save::{Saved, save_with, took_saved};
 use std::path::PathBuf;
 
@@ -56,8 +57,8 @@ pub enum DisplayMsg {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathFor {}
 
-/// The tabs the area has cards on.
-const TABS: [TabId; 3] = [TabId::Display, TabId::Overview, TabId::Advanced];
+/// The cards whose rows need the facts.
+const NEED_FACTS: [CardId; 3] = [CardId::Screen, CardId::Gpu, CardId::GraphicsTuning];
 
 fn answer(saved: Saved) -> Message {
     Message::Display(DisplayMsg::Saved(saved))
@@ -68,7 +69,7 @@ fn answer(saved: Saved) -> Message {
 /// opening the GTK app's settings did.
 pub fn tick(app: &mut App) {
     let Some(machine) = app.current().map(|entry| entry.machine.clone()) else { return };
-    if !TABS.contains(&app.tab) || !app.window.open {
+    if !shows_any(app.tab, &NEED_FACTS) || !app.window.open {
         app.areas.display.asked_for = None;
         return;
     }
@@ -86,7 +87,7 @@ pub fn tick(app: &mut App) {
     state.asked_for = Some(shown);
     state.ticks = 0;
     state.reading = true;
-    if moved && app.tab == TabId::Display && !app.look_only {
+    if moved && tab_of(CardId::Screen) == Some(app.tab) && !app.look_only {
         app.note_screen_hdr();
     }
     app.jobs.spawn(format!("display facts {}", machine.id), move |context| {
