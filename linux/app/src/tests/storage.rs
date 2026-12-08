@@ -311,3 +311,24 @@ fn an_info_button_opens_its_words_and_a_second_press_closes_them() {
     let model = act(&mut app, storage(StorageAction::Explain("st-auto".into())));
     assert_eq!(area(&model, 0).explained, None);
 }
+
+#[test]
+fn the_choosers_have_the_gtk_apps_titles_and_kinds_of_file() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    app.tab = TabId::Storage;
+    let chooser = |app: &mut App, action| {
+        act(app, storage(action));
+        let request = crate::view_model::build(app).path_request.expect("a chooser");
+        let filter = request.filters.first().map(|filter| (filter.name.clone(), filter.suffixes.clone()));
+        (request.title, filter)
+    };
+    let (title, filter) = chooser(&mut app, StorageAction::ChooseIso);
+    assert_eq!(title.as_deref(), Some("Choose an ISO"));
+    assert_eq!(filter, Some(("Disc images".to_owned(), vec!["iso".to_owned()])));
+    let (title, filter) = chooser(&mut app, StorageAction::AttachDisk);
+    assert_eq!(title.as_deref(), Some("Attach Virtual Disk"));
+    assert_eq!(filter.map(|(name, _)| name).as_deref(), Some("qcow2 disks"));
+    let (title, filter) = chooser(&mut app, StorageAction::ChooseDiskFolder);
+    assert_eq!((title.as_deref(), filter), (Some("Choose Folder for Virtual Disk"), None));
+}

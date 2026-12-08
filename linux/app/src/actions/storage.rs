@@ -24,8 +24,8 @@ use guesthouse_app_core::host_drives::{
 use guesthouse_app_core::library::eject;
 use guesthouse_app_core::machine::{Drive, Machine, load};
 use guesthouse_app_core::tasks::launch;
-use guesthouse_ui::PathKind;
 use guesthouse_ui::areas::storage::{OfferedDriveVm, StorageAction, StorageAsk, StorageField};
+use guesthouse_ui::{FileFilter, PathKind};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -103,7 +103,9 @@ pub fn act(app: &mut App, action: StorageAction) {
             ask(app, &id, StorageAsk::Grow { path: Some(path), smallest, size: smallest.to_string() });
         }
         StorageAction::ChooseIso => {
-            app.choose_paths(open_file("Choose"), crate::actions::PathFor::Storage(PathFor::Iso(id)));
+            let filter = Some(FileFilter::new("Disc images", "iso"));
+            let asker = crate::actions::PathFor::Storage(PathFor::Iso(id));
+            app.choose_paths_as(open_file("Choose"), "Choose an ISO", filter, asker);
         }
         StorageAction::Eject => change(app, &id, "eject", eject),
         StorageAction::AddDisk => {
@@ -116,12 +118,15 @@ pub fn act(app: &mut App, action: StorageAction) {
         }
         StorageAction::ChooseDiskFolder => {
             let kind = PathKind::Open { folders: true, multiple: false, accept: Some("Choose".to_owned()) };
-            app.choose_paths(kind, crate::actions::PathFor::Storage(PathFor::DiskFolder(id)));
+            let asker = crate::actions::PathFor::Storage(PathFor::DiskFolder(id));
+            app.choose_paths_as(kind, "Choose Folder for Virtual Disk", None, asker);
         }
         StorageAction::CreateDisk => create_disk(app, &id),
         StorageAction::AttachDisk => {
             app.areas.storage.asking = None;
-            app.choose_paths(open_file("Attach"), crate::actions::PathFor::Storage(PathFor::AttachDisk(id)));
+            let filter = Some(FileFilter::new("qcow2 disks", "qcow2"));
+            let asker = crate::actions::PathFor::Storage(PathFor::AttachDisk(id));
+            app.choose_paths_as(open_file("Attach"), "Attach Virtual Disk", filter, asker);
         }
         StorageAction::AskRemoveDisk(path) => ask(app, &id, StorageAsk::RemoveDisk { path }),
         StorageAction::RemoveDisk { delete } => {

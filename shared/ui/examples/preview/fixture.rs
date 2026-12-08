@@ -123,10 +123,10 @@ fn stage(model: &mut AppModel, state: &str) {
             model.settings.open = true;
         }
         "choose-folder" => {
-            model.path_request = Some(PathRequest {
-                id: 1,
-                kind: PathKind::Open { folders: true, multiple: false, accept: Some("Share".to_owned()) },
-            })
+            model.path_request = Some(PathRequest::new(
+                1,
+                PathKind::Open { folders: true, multiple: false, accept: Some("Share".to_owned()) },
+            ))
         }
         _ => {}
     }

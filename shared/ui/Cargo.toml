@@ -25,8 +25,9 @@ windows-sys = { version = "0.61", features = [
 # On Linux GPUI draws with Vulkan (blade) and talks Wayland or X11, whichever the session has.
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
-# The desktop's titlebar button layout from the Settings portal, with GPUI's own ashpd and features.
-ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
+# The desktop's titlebar button layout from the Settings portal, and its file chooser with a title,
+# filters and the window as parent (`file_chooser.rs`), with GPUI's own ashpd and features.
+ashpd = { version = "0.11", default-features = false, features = ["async-std", "raw_handle"] }
 futures = "0.3"
 # Whether the compositor offers blur: its Wayland globals, with GPUI's own wayland-client. And the
 # ask for blur behind the window on GPUI's own connection (`blur.rs`): the standard

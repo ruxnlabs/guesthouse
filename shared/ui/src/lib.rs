@@ -12,6 +12,8 @@ pub mod components;
 mod desktop;
 #[cfg(any(windows, target_os = "linux"))]
 mod fields;
+#[cfg(target_os = "linux")]
+mod file_chooser;
 #[cfg(any(windows, target_os = "linux"))]
 mod line_edit;
 #[cfg(any(windows, target_os = "linux"))]
@@ -60,7 +62,7 @@ pub mod window_placement;
 pub use gpui::Image as UiImage;
 #[cfg(any(windows, target_os = "linux"))]
 pub use model::{
-    AppModel, ConsoleVm, CredentialsVm, DialogKind, DialogVm, DriveOptionVm, DrivePartitionVm,
+    AppModel, ConsoleVm, CredentialsVm, DialogKind, DialogVm, DriveOptionVm, DrivePartitionVm, FileFilter,
     HardwareDraftVm, HostText, MachineStatus, MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption,
     PaletteEntryVm, PaletteVm, PathKind, PathRequest, PortForwardVm, RemoteDeviceVm, ReportVm, ServiceView,
     SettingsVm, SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId, ToastVm, UiAction,

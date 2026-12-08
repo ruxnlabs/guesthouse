@@ -21,7 +21,7 @@ pub use library::{ConsoleVm, CredentialsVm, MachineStatus, MachineVm, ServiceVie
 pub use modals::{DialogKind, DialogVm, PaletteEntryVm, PaletteVm, ReportVm, SettingsVm, ToastVm};
 pub use network::{NetworkDraftVm, PortForwardVm};
 pub use new_machine::{DriveOptionVm, DrivePartitionVm, NewMachineVm, NewSystemOption};
-pub use paths::{PathKind, PathRequest};
+pub use paths::{FileFilter, PathKind, PathRequest};
 pub use sharing::{RemoteDeviceVm, SharingVm};
 pub use storage::{SharedFolderVm, SnapshotVm, StorageVm};
 pub use tabs::TabId;

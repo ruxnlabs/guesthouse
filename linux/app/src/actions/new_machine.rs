@@ -18,7 +18,7 @@ use guesthouse_app_core::recipe::{Fitted, Usual};
 use guesthouse_app_core::scan_exclusions;
 use guesthouse_ui::areas::new_machine::{NewMachineAction, NewMachineField};
 use guesthouse_ui::areas::storage::StorageAction;
-use guesthouse_ui::{PathKind, TabId};
+use guesthouse_ui::{FileFilter, PathKind, TabId};
 use plan::{Described, Facts, Plan, Source};
 use std::path::{Path, PathBuf};
 
@@ -75,9 +75,25 @@ pub enum PathFor {
     Installer,
 }
 
+/// The chooser for `what`, with the GTK app's title and kind of file.
 fn choose(app: &mut App, folders: bool, what: PathFor) {
     let kind = PathKind::Open { folders, multiple: false, accept: Some("Choose".to_owned()) };
-    app.choose_paths(kind, crate::actions::PathFor::NewMachine(what));
+    let installers = || Some(FileFilter::new("Windows installers", "exe"));
+    let (title, filter) = match what {
+        PathFor::Disc => ("Choose an ISO".to_owned(), Some(FileFilter::new("Disc images", "iso"))),
+        PathFor::Image => ("Choose an Android image".to_owned(), None),
+        PathFor::Place => ("Choose a Folder for the Disk".to_owned(), None),
+        PathFor::Driver => (format!("Choose {}'s Driver Installer", driver_maker(app)), installers()),
+        PathFor::Installer => ("Choose NVIDIA's Driver Installer".to_owned(), installers()),
+    };
+    app.choose_paths_as(kind, &title, filter, crate::actions::PathFor::NewMachine(what));
+}
+
+/// The maker whose driver the machine asks for, by its name.
+fn driver_maker(app: &App) -> &'static str {
+    let dialog = app.areas.new_machine.dialog.as_ref();
+    let maker = dialog.and_then(|dialog| dialog.plan.as_ref()?.described.driver_for).map(|(maker, _)| maker);
+    maker.map_or("the Card", |maker| maker.name())
 }
 
 /// New Machine, from the window's button, the menu or the palette.
