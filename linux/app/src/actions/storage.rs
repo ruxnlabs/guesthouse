@@ -9,7 +9,9 @@
 mod copies;
 mod read;
 
-pub use read::{Read, is_off, keep_up, taken_text};
+#[cfg(feature = "preview")]
+pub use read::taken_text;
+pub use read::{Read, is_off, keep_up};
 
 use crate::app::{App, Message};
 use guesthouse_app_core::context::Context;

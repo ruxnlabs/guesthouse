@@ -124,7 +124,7 @@ fn run_again_needs_a_machine_that_runs() {
     app.areas.devices.facts = Some(facts);
     let guest = area(&app, 0).guest.unwrap();
     assert!(!note(&guest, "recipe").unwrap().buttons[1].enabled);
-    assert_eq!(guest.note, "The machine has to be running for these: they run in the guest.");
+    assert_eq!(guest.note, "The machine has to be running: the steps run in the guest.");
     act(&mut app, devices(DevicesAction::RunRecipeAgain));
     assert!(app.jobs.whats().is_empty());
     app.entry_mut("w11").unwrap().status.state = State::Running;
@@ -247,6 +247,37 @@ fn the_apps_tab_follows_the_switch_and_the_machine() {
     let apps = area(&app, 0).apps.unwrap();
     assert_eq!(apps.heading, page::HEADING_FOUND);
     assert!(apps.try_again, "{:?}", apps.message);
+    // As the GTK page, a problem goes to the log once.
+    assert_eq!(app.jobs.whats(), ["log apps page"]);
     act(&mut app, devices(DevicesAction::LookAtApps));
     assert!(area(&app, 0).apps.unwrap().looking);
+}
+
+#[test]
+fn a_program_s_icon_from_the_launcher_shows_and_one_with_none_has_the_letter() {
+    use crate::actions::devices::apps::solid_png;
+    use guesthouse_app_core::app_windows::Launch;
+    use guesthouse_app_core::app_windows::launcher::{self, Program};
+    use guesthouse_app_core::app_windows::set_on;
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let machine = app.entry("w11").unwrap().machine.clone();
+    set_on(&app.context, &machine, true).unwrap();
+    let program = |name: &str, icon: Option<Vec<u8>>| Program {
+        name: name.into(),
+        exe: format!("{name}.exe"),
+        launch: Launch::App(format!("{name}.exe")),
+        icon,
+    };
+    launcher::add(&app.context, &machine, &program("Steam", Some(solid_png(32, [9, 9, 9, 255])))).unwrap();
+    launcher::add(&app.context, &machine, &program("Notepad", None)).unwrap();
+    act(&mut app, UiAction::SelectTab(TabId::Apps));
+    app.update(Message::Tick);
+    run_jobs(&mut app);
+    let apps = area(&app, 0).apps.unwrap();
+    let icon = |name: &str| {
+        apps.programs.iter().find(|row| row.name.starts_with(name)).map(|row| row.icon.is_some())
+    };
+    assert_eq!(icon("Steam"), Some(true), "{:?}", apps.programs);
+    assert_eq!(icon("Notepad"), Some(false));
 }
