@@ -9,6 +9,7 @@ use gpui::{
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, TitlebarOptions, Window,
     WindowBounds, WindowControlArea, WindowOptions, div, px,
 };
+pub use guesthouse_ui::setup::State;
 use guesthouse_ui::{AccentColor, BackdropMode, CustomThemeColors, Palette, ThemeFlavor, window_placement};
 
 use crate::archive::Archive;
@@ -40,14 +41,6 @@ pub struct Start {
 pub enum Page {
     Welcome,
     Running,
-    Done,
-    Failed,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum State {
-    Waiting,
-    Working,
     Done,
     Failed,
 }
