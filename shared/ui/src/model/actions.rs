@@ -142,6 +142,11 @@ pub enum UiAction {
         id: u64,
         paths: Vec<std::path::PathBuf>,
     },
+    /// No chooser could be opened for `AppModel::path_request`, and why, in words for the user.
+    PathsFailed {
+        id: u64,
+        why: String,
+    },
     /// Each area's own actions (`areas/`): an area adds variants to its enum, never here.
     Display(DisplayAction),
     Storage(StorageAction),

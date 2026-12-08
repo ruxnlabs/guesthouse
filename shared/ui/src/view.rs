@@ -7,7 +7,7 @@ use crate::components::{BtnKind, DivWhenExt, card, clickable_btn, notice_banner}
 use crate::fields;
 use crate::line_edit::{EditMods, KeyEditOutcome, LineEdit};
 use crate::modals::{render_confirm_dialog, render_more_menu, render_palette_modal, render_settings_modal};
-use crate::model::{AppModel, PathKind, PathRequest, ServiceView, TabId, UiAction};
+use crate::model::{AppModel, PathRequest, ServiceView, TabId, UiAction};
 use crate::new_machine_modal::render_new_machine_modal;
 use crate::overview::render_overview;
 use crate::report_modal::render_report_modal;
@@ -19,11 +19,9 @@ use crate::theme::{BackdropMode, Palette};
 use crate::titlebar::{Chrome, actions_right_inset, render_titlebar};
 use crate::window_buttons::ButtonLayout;
 use gpui::{
-    AsyncApp, ClipboardItem, Context, Div, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
+    ClipboardItem, Context, Div, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use std::path::PathBuf;
 use std::sync::Arc;
 
 /// The window a chooser opens over, where the platform's chooser can be told.
@@ -193,8 +191,9 @@ impl GuesthouseView {
                 crate::file_chooser::Answer::Chosen(paths) => {
                     let _ = this.update(cx, |view, _| (view.on_action)(UiAction::PathsChosen { id, paths }));
                 }
-                crate::file_chooser::Answer::NoPortal => {
-                    let _ = this.update(cx, |view, cx| view.prompt_for_paths(request, cx));
+                // GPUI's own prompt asks the same portal: the user is told what is missing instead.
+                crate::file_chooser::Answer::Failed(why) => {
+                    let _ = this.update(cx, |view, _| (view.on_action)(UiAction::PathsFailed { id, why }));
                 }
             }
         })
@@ -206,8 +205,12 @@ impl GuesthouseView {
         }
     }
 
-    /// GPUI's own chooser for `request`, and the host told what was chosen.
+    /// GPUI's own chooser for `request`, and the host told what was chosen: Windows' dialogs.
+    #[cfg(not(target_os = "linux"))]
     fn prompt_for_paths(&mut self, request: PathRequest, cx: &mut Context<Self>) {
+        use crate::model::PathKind;
+        use gpui::{AsyncApp, PathPromptOptions, SharedString, WeakEntity};
+        use std::path::PathBuf;
         let id = request.id;
         let answer = move |this: WeakEntity<Self>, cx: &mut AsyncApp, paths: Vec<PathBuf>| {
             let _ = this.update(cx, |view, _| (view.on_action)(UiAction::PathsChosen { id, paths }));
