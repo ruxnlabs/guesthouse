@@ -18,7 +18,8 @@ pub(super) fn page(dialog: &NewMachineDialogVm, details: &DetailsVm, cx: &PageCx
     if let Some(rows) = source_rows(details, cx) {
         body = body.child(group(None, "", rows, cx));
     }
-    body = body.child(hardware(details, cx).opacity(if details.ready { 1.0 } else { 0.5 }));
+    body =
+        body.child(hardware(details, dialog.can_create, cx).opacity(if details.ready { 1.0 } else { 0.5 }));
     if let Some(account) = &details.account {
         let rows = vec![
             field_row("User name", NewMachineField::User, &account.user, &account.user_problem, cx),
@@ -174,7 +175,11 @@ fn source_rows(details: &DetailsVm, cx: &PageCx) -> Option<Vec<Div>> {
 }
 
 /// The name, the sizes, where the disk goes, the card and its driver.
-fn hardware(details: &DetailsVm, cx: &PageCx) -> Div {
+/// GTK's draft settings were applied once the machine was made, before its first start; here the
+/// machine is made, not started, and its own settings are what the row opens.
+const ALL_SETTINGS: &str = "Display, network, sharing and more. Open makes the machine without starting it.";
+
+fn hardware(details: &DetailsVm, can_create: bool, cx: &PageCx) -> Div {
     let ready = details.ready;
     let mut rows = vec![
         field_row("Name", NewMachineField::Name, &details.name, &None, cx),
@@ -202,6 +207,9 @@ fn hardware(details: &DetailsVm, cx: &PageCx) -> Div {
         NewMachineAction::ChoosePlace,
     ));
     rows.push(setting_row("Disk Location", &details.place, buttons(place), cx.p));
+    let open =
+        button(cx, "nm-all-settings", "Open", BtnKind::Secondary, can_create, NewMachineAction::AllSettings);
+    rows.push(setting_row("All Settings", ALL_SETTINGS, buttons(vec![open]), cx.p));
     if let Some((labels, chosen, note)) = &details.cards {
         let chips =
             cx.choices("nm-card", labels, *chosen, ready, |n| super::act(NewMachineAction::ChooseCard(n)));

@@ -100,6 +100,8 @@ pub struct Dialog {
     pub recipe_line: String,
     pub recipe_sized: bool,
     pub creating: bool,
+    /// Made from All Settings: not started, and its settings shown.
+    pub then_settings: bool,
     pub downloading: Option<Arc<Mutex<String>>>,
     pub unpacking: Option<(Arc<Extraction>, Arc<AtomicU32>)>,
     pub driver_said: Option<String>,
@@ -138,6 +140,7 @@ impl Dialog {
             recipe_line: String::new(),
             recipe_sized: false,
             creating: false,
+            then_settings: false,
             downloading: None,
             unpacking: None,
             driver_said: None,

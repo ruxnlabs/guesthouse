@@ -57,7 +57,10 @@ pub fn ready(app: &App, dialog: &Dialog) -> bool {
 }
 
 /// Create: a recipe of the user's own that runs steps is shown first, and asked about.
-pub fn create(app: &mut App) {
+/// Create, or with `then_settings` All Settings: the same machine, made but not started.
+pub fn create(app: &mut App, then_settings: bool) {
+    let Some(dialog) = app.areas.new_machine.dialog.as_mut() else { return };
+    dialog.then_settings = then_settings;
     let Some(dialog) = app.areas.new_machine.dialog.as_ref() else { return };
     if !ready(app, dialog) {
         return;
@@ -90,6 +93,7 @@ pub fn make(app: &mut App) {
     let (name, cores, ram_gib, disk_gib) =
         (dialog.name.trim().to_owned(), dialog.cores, dialog.ram, dialog.disk);
     let what = format!("create {name}");
+    let start = !dialog.then_settings;
     let run: Making = match dialog.source.clone() {
         Some(Source::Macos) => {
             let new = NewMac { name, cores, ram_gib, disk_gib };
@@ -142,8 +146,9 @@ pub fn make(app: &mut App) {
         None => return,
     };
     app.jobs.spawn(what, move |context| {
-        let made =
-            run(context).map(|(machine, action)| (Box::new(machine), action)).map_err(|failure| failure.0);
+        let made = run(context)
+            .map(|(machine, action)| (Box::new(machine), action.filter(|_| start)))
+            .map_err(|failure| failure.0);
         Message::NewMachine(NewMachineMsg::Made(made))
     });
 }

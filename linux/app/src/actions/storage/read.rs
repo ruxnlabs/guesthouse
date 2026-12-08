@@ -75,6 +75,18 @@ fn size_file(machine: &Machine) -> &str {
 /// Reads the shown machine's storage if it is on a tab that shows it and what was read is out of
 /// date. Called after each look at the machines and after the area's own answers.
 pub fn keep_up(app: &mut App) {
+    // A machine All Settings made is no longer a draft once it has started.
+    let started: Vec<String> = app
+        .areas
+        .new_machine
+        .unstarted
+        .iter()
+        .filter(|id| app.entry(id).is_none_or(|entry| !is_off(&entry.status)))
+        .cloned()
+        .collect();
+    started.iter().for_each(|id| {
+        app.areas.new_machine.unstarted.remove(id);
+    });
     if !matches!(app.tab, TabId::Overview | TabId::Storage) {
         return;
     }

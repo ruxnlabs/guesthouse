@@ -206,6 +206,8 @@ pub enum NewMachineAction {
     ChooseRecipe(usize),
     ShowRecipe,
     Create,
+    /// "All Settings": makes the machine without starting it, and shows its settings.
+    AllSettings,
     ViewerYes,
     ViewerClose,
     /// "Run Setup Again", from the main menu.
