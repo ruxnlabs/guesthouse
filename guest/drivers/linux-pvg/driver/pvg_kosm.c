@@ -15,7 +15,11 @@
  *  - the kernel ring, which announces contexts and regions to the helper;
  *  - MSI vector 2: the helper raises it after completing commits when
  *    ctx_wait says that someone sleeps; QEMU raises it when the helper has
- *    gone and writes helper_state GONE into the device page first;
+ *    gone and writes helper_state GONE into the device page first, and so
+ *    does a helper that has taken the place of one that died;
+ *  - another helper in the place of one that has gone (kosm_restart): the
+ *    pages are set up anew, the contexts of before stay HELPER_GONE, and
+ *    the display and the surfaces are told to the new one;
  *  - the reaper, the time limit of exported fences, sysfs' kosm and
  *    debugfs' lines.
  *
@@ -69,13 +73,20 @@ static bool kosm_kctx_closed(struct pvg_kosm_ctx *ctx)
 	return READ_ONCE(ctx->kctx->closed) == ctx->open_serial;
 }
 
+/* The helper has gone. Whoever finds it first asks for another to be looked for. */
+static void kosm_set_gone(struct pvg_kosm *kosm)
+{
+	if (!xchg(&kosm->gone, true))
+		schedule_work(&kosm->restart_work);
+}
+
 bool kosm_helper_gone(struct pvg_kosm *kosm)
 {
 	if (READ_ONCE(kosm->gone))
 		return true;
 	if (READ_ONCE(kosm->dev->helper_state) == KOSM_HELPER_GONE ||
-	    READ_ONCE(kosm->dev->helper_epoch) != kosm->helper_epoch) {
-		WRITE_ONCE(kosm->gone, true);
+	    READ_ONCE(kosm->dev->helper_epoch) != READ_ONCE(kosm->helper_epoch)) {
+		kosm_set_gone(kosm);
 		return true;
 	}
 	return false;
@@ -100,11 +111,13 @@ void kosm_ring_doorbell(struct pvg_kosm *kosm)
 }
 
 /*
- * One record into the kernel ring; *end is the ring position after it. A
- * record never wraps: a PAD of length 0 fills the rest. Waits for room a
- * bounded time, then the helper counts as gone.
+ * One record into the kernel ring, under kring_lock; *end is the ring
+ * position after it. A record never wraps: a PAD of length 0 fills the rest.
+ * Waits for room a bounded time. With setup the helper is one that is being
+ * set up (kosm_restart): the ring is its, whatever gone still says.
  */
-int kosm_kring_put(struct pvg_kosm *kosm, const void *record, u32 bytes, u64 *end)
+static int kosm_kring_put_at(struct pvg_kosm *kosm, const void *record, u32 bytes, u64 *end,
+			     bool setup)
 {
 	struct kosm_kernel_block *kb = kosm->kb;
 	unsigned long until = jiffies + msecs_to_jiffies(KOSM_ROOM_WAIT_MS);
@@ -112,23 +125,21 @@ int kosm_kring_put(struct pvg_kosm *kosm, const void *record, u32 bytes, u64 *en
 	u64 head, tail, need;
 	u32 at;
 
-	if (WARN_ON(!bytes || bytes % 4 || bytes > KOSM_KRING_SIZE / 2))
-		return -EINVAL;
-	mutex_lock(&kosm->kring_lock);
+	lockdep_assert_held(&kosm->kring_lock);
 	head = kosm->kring_head;
 	at = head & (KOSM_KRING_SIZE - 1);
 	need = bytes + (at + bytes > KOSM_KRING_SIZE ? KOSM_KRING_SIZE - at : 0);
 	for (;;) {
-		if (kosm_helper_gone(kosm)) {
-			mutex_unlock(&kosm->kring_lock);
+		if (!setup && kosm_helper_gone(kosm))
 			return -ENODEV;
-		}
 		tail = smp_load_acquire(&kb->kring_tail);
 		if (tail < kosm->kring_tail || tail > head) {
 			dev_warn_ratelimited(&kosm->pvg->pdev->dev,
 					     "kosm: the helper's kring_tail %llu is outside %llu..%llu\n",
 					     tail, kosm->kring_tail, head);
-			WRITE_ONCE(kosm->gone, true);
+			if (setup)
+				return -EIO;
+			kosm_set_gone(kosm);
 			continue;
 		}
 		kosm->kring_tail = tail;
@@ -139,10 +150,8 @@ int kosm_kring_put(struct pvg_kosm *kosm, const void *record, u32 bytes, u64 *en
 			waited = true;
 		}
 		kosm_ring_doorbell(kosm);
-		if (time_after(jiffies, until)) {
-			mutex_unlock(&kosm->kring_lock);
+		if (time_after(jiffies, until))
 			return -EBUSY;
-		}
 		usleep_range(50, 200);
 	}
 	if (at + bytes > KOSM_KRING_SIZE) {
@@ -157,9 +166,41 @@ int kosm_kring_put(struct pvg_kosm *kosm, const void *record, u32 bytes, u64 *en
 	if (end)
 		*end = head;
 	kosm_count(kosm, &kosm->counts.kring_records, 1);
-	mutex_unlock(&kosm->kring_lock);
-	kosm_ring_doorbell(kosm);
 	return 0;
+}
+
+/*
+ * One record into the kernel ring. epoch is the helper's that the record is
+ * for, a context's: a record of a context whose helper has gone is not for
+ * the one that took its place, and -ENODEV says so. 0 is a record of the
+ * device's own, for whichever helper is there.
+ */
+int kosm_kring_put_for(struct pvg_kosm *kosm, u32 epoch, const void *record, u32 bytes,
+		       u64 *end)
+{
+	int ret;
+
+	if (WARN_ON(!bytes || bytes % 4 || bytes > KOSM_KRING_SIZE / 2))
+		return -EINVAL;
+	mutex_lock(&kosm->kring_lock);
+	if (epoch && epoch != kosm->helper_epoch)
+		ret = -ENODEV;
+	else
+		ret = kosm_kring_put_at(kosm, record, bytes, end, false);
+	mutex_unlock(&kosm->kring_lock);
+	if (!ret)
+		kosm_ring_doorbell(kosm);
+	return ret;
+}
+
+/* A record for a helper that is being set up: kosm_restart holds kring_lock. */
+int kosm_kring_put_locked(struct pvg_kosm *kosm, const void *record, u32 bytes)
+{
+	int ret = kosm_kring_put_at(kosm, record, bytes, NULL, true);
+
+	if (!ret)
+		kosm_ring_doorbell(kosm);
+	return ret;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -170,7 +211,7 @@ static void kosm_mark_gone(struct pvg_kosm *kosm)
 	unsigned long flags;
 	unsigned int i;
 
-	WRITE_ONCE(kosm->gone, true);
+	kosm_set_gone(kosm);
 	spin_lock_irqsave(&kosm->ctx_lock, flags);
 	for (i = 0; i < KOSM_MAX_CONTEXTS; i++) {
 		struct pvg_kosm_ctx *ctx = kosm->ctx[i];
@@ -197,6 +238,8 @@ static irqreturn_t pvg_kosm_irq(int irq, void *data)
 	if (kosm_helper_gone(kosm)) {
 		kosm_count(kosm, &kosm->counts.irqs, 1);
 		kosm_mark_gone(kosm);
+		/* It may be the word of a helper that has taken its place. */
+		schedule_work(&kosm->restart_work);
 		return IRQ_HANDLED;
 	}
 	pvg_kosm_display_irq(kosm);
@@ -240,15 +283,19 @@ static void kosm_reap(struct work_struct *work)
 		struct kosm_reap *entry = list_entry(pos, struct kosm_reap, link);
 		bool let_go = gone;
 
+		/* What the helper of a context of before held went with it. */
 		if (!let_go && entry->kind == KOSM_REAP_CONTEXT) {
-			let_go = kosm_kctx_closed(container_of(entry, struct pvg_kosm_ctx, reap));
+			struct pvg_kosm_ctx *ctx = container_of(entry, struct pvg_kosm_ctx, reap);
+
+			let_go = kosm_ctx_gone(ctx) || kosm_kctx_closed(ctx);
 		} else if (!let_go) {
 			struct pvg_kosm_region *region =
 				container_of(entry, struct pvg_kosm_region, reap);
 
 			/* A closed context's frees are all done: the helper answers
 			 * closed only after it let every region go. */
-			let_go = kosm_kctx_free_done(region->ctx) >= region->free_seq ||
+			let_go = kosm_ctx_gone(region->ctx) ||
+				 kosm_kctx_free_done(region->ctx) >= region->free_seq ||
 				 kosm_kctx_closed(region->ctx);
 		}
 		if (let_go)
@@ -327,6 +374,136 @@ static void kosm_fence_limit(struct work_struct *work)
 }
 
 /* ------------------------------------------------------------------------ */
+/* Another helper in the place of one that has gone. */
+
+/* Not more often than this in KOSM_RESTART_WINDOW_MS: a helper that keeps dying. */
+#define KOSM_RESTARTS_MOST	5
+#define KOSM_RESTART_WINDOW_MS	60000
+
+static void kosm_blocks_init(struct pvg_kosm *kosm)
+{
+	memset(kosm->dev, 0, KOSM_HOST_PAGE);
+	memset(kosm->kb, 0, KOSM_KBLOCK_BYTES);
+	kosm->kb->magic = KOSM_MAGIC;
+	kosm->kb->version = KOSM_VERSION;
+	kosm->kb->kring_offset = KOSM_KRING_OFFSET;
+	kosm->kb->kring_size = KOSM_KRING_SIZE;
+}
+
+/* Writes SETUP and waits for the helper's answer, the device page's magic (W0). */
+static bool kosm_setup(struct pvg_kosm *kosm, unsigned int *ms)
+{
+	unsigned long start = jiffies, until = start + msecs_to_jiffies(KOSM_MAGIC_WAIT_MS);
+
+	wmb();
+	writeq(page_to_phys(kosm->kb_pages), kosm->bar + KOSM_REG_KBLOCK);
+	writeq(KOSM_KBLOCK_BYTES, kosm->bar + KOSM_REG_KBLOCK_SIZE);
+	writeq(page_to_phys(kosm->dev_pages), kosm->bar + KOSM_REG_DEVPAGE);
+	writel(1, kosm->bar + KOSM_REG_SETUP);
+	while (smp_load_acquire(&kosm->dev->magic) != KOSM_MAGIC) {
+		if (time_after(jiffies, until))
+			return false;
+		usleep_range(500, 1000);
+	}
+	*ms = jiffies_to_msecs(jiffies - start);
+	return true;
+}
+
+/*
+ * The helper has gone. QEMU says whether its process is gone for good (its
+ * connection closed: STATUS has the bit) or another process has taken its
+ * place on the same connection and said so with helper_state GONE and
+ * vector 2. For that one the two pages are made what they were at probe and
+ * SETUP is written again; its answer has the next epoch. The contexts of
+ * before stay HELPER_GONE until their programs close them, and none of
+ * their records reaches the new helper (kosm_kring_put_for). What the device
+ * itself had told the helper is told again before anyone else writes the
+ * ring: the surfaces of the helper's keeping, under their ids, and whose the
+ * display is; then the frame last shown is shown again, so that the picture
+ * is back before the compositor has a device again. A helper that keeps
+ * going is given up after KOSM_RESTARTS_MOST tries in a minute, and a helper
+ * that cannot do what the one before could is left alone; the next vector 2
+ * while gone tries again.
+ */
+static void kosm_restart(struct work_struct *work)
+{
+	struct pvg_kosm *kosm = container_of(work, struct pvg_kosm, restart_work);
+	struct pvg_device *pvg = kosm->pvg;
+	struct device *dev = &pvg->pdev->dev;
+	char *envp[] = { "KOSM=restarted", NULL };
+	u32 status, version, features;
+	unsigned int ms = 0;
+	int ret;
+
+	if (!READ_ONCE(kosm->gone) || READ_ONCE(kosm->leaving))
+		return;
+	kosm_mark_gone(kosm);
+	status = readl(kosm->bar + KOSM_REG_STATUS);
+	if (!(status & KOSM_STATUS_READY) || (status & KOSM_STATUS_GONE)) {
+		dev_warn(dev, "kosm: the helper has gone for good (status %#x): no Kosmodrom from here on\n",
+			 status);
+		return;
+	}
+	if (time_after(jiffies, kosm->restart_window + msecs_to_jiffies(KOSM_RESTART_WINDOW_MS))) {
+		kosm->restart_window = jiffies;
+		kosm->restart_tries = 0;
+	}
+	if (++kosm->restart_tries > KOSM_RESTARTS_MOST) {
+		dev_warn(dev, "kosm: the helper has gone %u times in a minute: not set up again\n",
+			 kosm->restart_tries);
+		return;
+	}
+
+	/* Nobody writes the ring or reads the pages while gone says so. */
+	mutex_lock(&kosm->kring_lock);
+	kosm_blocks_init(kosm);
+	kosm->kring_head = 0;
+	kosm->kring_tail = 0;
+	mutex_unlock(&kosm->kring_lock);
+	if (!kosm_setup(kosm, &ms)) {
+		dev_warn(dev, "kosm: the helper has gone, and none answered in %u ms\n",
+			 KOSM_MAGIC_WAIT_MS);
+		return;
+	}
+	version = READ_ONCE(kosm->dev->version);
+	features = READ_ONCE(kosm->dev->caps.features);
+	if (version >> 16 != KOSM_VERSION_MAJOR ||
+	    (kosm->display && !(features & KOSM_FEATURE_DISPLAY)) ||
+	    (kosm->display_all && !(features & KOSM_FEATURE_DISPLAY_ALL)) ||
+	    (kosm->surfaces && !(features & KOSM_FEATURE_SURFACES))) {
+		dev_warn(dev, "kosm: the helper that came speaks %u.%u with features %#x, less than the one before: not taken\n",
+			 version >> 16, version & 0xffff, features);
+		return;
+	}
+	/*
+	 * From here the ring is the new helper's: the contexts of before are
+	 * known by their epoch, and what the device tells comes first.
+	 */
+	mutex_lock(&kosm->surfaces_lock);
+	mutex_lock(&kosm->kring_lock);
+	kosm->helper_version = version;
+	WRITE_ONCE(kosm->helper_epoch, READ_ONCE(kosm->dev->helper_epoch));
+	ret = pvg_kosm_surfaces_again(kosm);
+	if (!ret) {
+		pvg_kosm_display_reset(kosm);
+		WRITE_ONCE(kosm->gone, false);
+	}
+	mutex_unlock(&kosm->kring_lock);
+	mutex_unlock(&kosm->surfaces_lock);
+	if (ret) {
+		dev_warn(dev, "kosm: the helper that came did not take the surfaces (%d): not taken\n",
+			 ret);
+		return;
+	}
+	kosm->restarts++;
+	dev_info(dev, "kosm: up again, helper %u.%u, epoch %u, answered in %u ms; %llu surfaces told again\n",
+		 version >> 16, version & 0xffff, kosm->helper_epoch, ms, kosm->surfaces_now);
+	pvg_kosm_display_again(kosm);
+	/* For whoever wants to start programs again: udev sees KOSM=restarted. */
+	kobject_uevent_env(&dev->kobj, KOBJ_CHANGE, envp);
+}
+
+/* ------------------------------------------------------------------------ */
 /* Probe. */
 
 static void kosm_free_blocks(struct pvg_kosm *kosm)
@@ -339,7 +516,7 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 {
 	struct pci_dev *pdev = pvg->pdev;
 	struct pvg_kosm *kosm;
-	unsigned long until;
+	unsigned int ms = 0;
 	u32 status;
 	int ret;
 
@@ -385,10 +562,7 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 	kosm->dev = page_address(kosm->dev_pages);
 	kosm->kb = page_address(kosm->kb_pages);
 	kosm->kring = (u8 *)kosm->kb + KOSM_KRING_OFFSET;
-	kosm->kb->magic = KOSM_MAGIC;
-	kosm->kb->version = KOSM_VERSION;
-	kosm->kb->kring_offset = KOSM_KRING_OFFSET;
-	kosm->kb->kring_size = KOSM_KRING_SIZE;
+	kosm_blocks_init(kosm);
 	mutex_init(&kosm->kring_lock);
 	mutex_init(&kosm->lock);
 	spin_lock_init(&kosm->ctx_lock);
@@ -397,6 +571,7 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 	INIT_LIST_HEAD(&kosm->reap);
 	INIT_DELAYED_WORK(&kosm->reap_work, kosm_reap);
 	INIT_DELAYED_WORK(&kosm->fence_work, kosm_fence_limit);
+	INIT_WORK(&kosm->restart_work, kosm_restart);
 
 	kosm->irq = pci_irq_vector(pdev, KOSM_VECTOR);
 	ret = request_irq(kosm->irq, pvg_kosm_irq, 0, "pvg-kosm", kosm);
@@ -406,19 +581,10 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 	}
 
 	/* The helper's answer: the device page's magic, written last (W0). */
-	wmb();
-	writeq(page_to_phys(kosm->kb_pages), kosm->bar + KOSM_REG_KBLOCK);
-	writeq(KOSM_KBLOCK_BYTES, kosm->bar + KOSM_REG_KBLOCK_SIZE);
-	writeq(page_to_phys(kosm->dev_pages), kosm->bar + KOSM_REG_DEVPAGE);
-	writel(1, kosm->bar + KOSM_REG_SETUP);
-	until = jiffies + msecs_to_jiffies(KOSM_MAGIC_WAIT_MS);
-	while (smp_load_acquire(&kosm->dev->magic) != KOSM_MAGIC) {
-		if (time_after(jiffies, until)) {
-			dev_warn(&pdev->dev, "kosm: no answer from the helper in %u ms: no kosm\n",
-				 KOSM_MAGIC_WAIT_MS);
-			goto none;
-		}
-		usleep_range(500, 1000);
+	if (!kosm_setup(kosm, &ms)) {
+		dev_warn(&pdev->dev, "kosm: no answer from the helper in %u ms: no kosm\n",
+			 KOSM_MAGIC_WAIT_MS);
+		goto none;
 	}
 	kosm->helper_version = READ_ONCE(kosm->dev->version);
 	kosm->helper_epoch = READ_ONCE(kosm->dev->helper_epoch);
@@ -435,14 +601,25 @@ int pvg_kosm_probe(struct pvg_device *pvg)
 		 kosm->helper_version >> 16, kosm->helper_version & 0xffff, kosm->helper_epoch,
 		 kosm->display_all ? (kosm->surfaces ? ", can be the whole display and keep surfaces" :
 				      ", can be the whole display") :
-		 kosm->display ? ", shows surfaces" : "",
-		 jiffies_to_msecs(jiffies - (until - msecs_to_jiffies(KOSM_MAGIC_WAIT_MS))));
+		 kosm->display ? ", shows surfaces" : "", ms);
 	return 0;
 
 none:
 	/* The helper may still write the pages it was told of: they are kept. */
 	free_irq(kosm->irq, kosm);
+	cancel_work_sync(&kosm->restart_work);
 	return 0;
+}
+
+/* The driver is on its way out: no helper is taken up from here on. */
+void pvg_kosm_leave(struct pvg_device *pvg)
+{
+	struct pvg_kosm *kosm = pvg->kosm;
+
+	if (!kosm)
+		return;
+	WRITE_ONCE(kosm->leaving, true);
+	cancel_work_sync(&kosm->restart_work);
 }
 
 void pvg_kosm_remove(struct pvg_device *pvg)
@@ -454,6 +631,7 @@ void pvg_kosm_remove(struct pvg_device *pvg)
 	/* While vector 2 still comes: the helper's last answers. */
 	pvg_kosm_surfaces_exit(kosm);
 	free_irq(kosm->irq, kosm);
+	cancel_work_sync(&kosm->restart_work);
 	cancel_delayed_work_sync(&kosm->fence_work);
 	cancel_delayed_work_sync(&kosm->reap_work);
 	pvg_kosm_display_exit(kosm);
@@ -563,6 +741,7 @@ void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg)
 		   kosm->helper_version >> 16, kosm->helper_version & 0xffff, kosm->helper_epoch,
 		   kosm_helper_gone(kosm) ? " GONE" : "", open,
 		   kosm->kring_head, READ_ONCE(kosm->kb->kring_tail));
+
 	seq_printf(m, "kosm: irqs %llu woken %llu, waits %llu slept %llu timeouts %llu, kernel doorbells %llu\n",
 		   c.irqs, c.woken, c.waits, c.slept, c.timeouts, c.doorbells);
 	seq_printf(m, "kosm: regions %llu (%llu bytes now, %llu refused), kring records %llu room waits %llu, fences %llu late %llu\n",
@@ -576,6 +755,8 @@ void pvg_kosm_show(struct seq_file *m, struct pvg_device *pvg)
 		   READ_ONCE(kosm->dev->allocated_bytes), READ_ONCE(kosm->dev->private_bytes));
 	pvg_kosm_display_debug(m, kosm);
 	pvg_kosm_surfaces_debug(m, kosm);
+	seq_printf(m, "kosm: helpers taken up in the place of one that had gone: %llu\n",
+		   kosm->restarts);
 	for (open = 0; open < KOSM_MAX_CONTEXTS; open++)
 		kosm_show_ctx(m, kosm, open);
 }

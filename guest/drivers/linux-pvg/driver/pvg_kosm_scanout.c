@@ -174,6 +174,21 @@ static void pvg_kosm_scanout_disable(struct pvg_device *pvg)
 	pvg_kosm_scanout_flush(pvg, NULL);
 }
 
+/*
+ * Another helper has taken the place of the one that showed the frames: it
+ * is shown the last one again, a buffer's or the path's own.
+ */
+void pvg_kosm_scanout_again(struct pvg_device *pvg)
+{
+	struct pvg_kosm_scanout *backend = pvg->scanout.backend;
+
+	if (pvg->scanout.ops != &pvg_kosm_scanout_ops || !backend)
+		return;
+	mutex_lock(&backend->lock);
+	pvg_kosm_surface_show_again(pvg);
+	mutex_unlock(&backend->lock);
+}
+
 const struct pvg_scanout_ops pvg_kosm_scanout_ops = {
 	.name = "Kosmodrom alone",
 	.key = "kosm",

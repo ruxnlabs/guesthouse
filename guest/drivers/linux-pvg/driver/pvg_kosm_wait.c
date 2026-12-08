@@ -36,6 +36,9 @@ void kosm_ctx_wait_bits(struct pvg_kosm_ctx *ctx)
 			bits |= kosm_wait_kinds[i];
 	if (ctx->reaping)
 		bits |= KOSM_WAIT_CLOSE;
+	/* The line is another helper's now: it knows nothing of this context. */
+	if (ctx->epoch != READ_ONCE(ctx->kosm->helper_epoch))
+		return;
 	WRITE_ONCE(ctx->kosm->kb->ctx_wait[ctx->index], bits);
 }
 
@@ -100,7 +103,7 @@ static int kosm_wait_check(struct pvg_kosm_ctx *ctx, const struct drm_pvg_bypass
 {
 	u32 state = READ_ONCE(ctx->kctx->state);
 
-	if (kosm_helper_gone(ctx->kosm))
+	if (kosm_ctx_gone(ctx))
 		return -ENODEV;
 	if (state == KOSM_STATE_REFUSED || state == KOSM_STATE_LOST ||
 	    READ_ONCE(ctx->hdr->state) == KOSM_STATE_LOST)
@@ -220,7 +223,7 @@ int pvg_kosm_fence_ioctl(struct drm_device *drm, void *data, struct drm_file *fi
 	kosm_ctx_wait_bits(ctx);
 	spin_unlock_irqrestore(&ctx->wait_lock, flags);
 	smp_mb();
-	kosm_ctx_wake(ctx, kosm_helper_gone(ctx->kosm) ? -ENODEV : 0);
+	kosm_ctx_wake(ctx, kosm_ctx_gone(ctx) ? -ENODEV : 0);
 	if (first)
 		mod_delayed_work(system_wq, &ctx->kosm->fence_work, msecs_to_jiffies(1000));
 	kosm_count(ctx->kosm, &ctx->kosm->counts.fences, 1);
@@ -259,7 +262,7 @@ static void kosm_gate_open(struct pvg_kosm_gate *gate)
 	list_del_init(&gate->link);
 	clear_bit(gate->slot - (ctx->events_count - KOSM_GATES), ctx->gates_used);
 	spin_unlock_irqrestore(&ctx->gate_lock, flags);
-	if (!kosm_helper_gone(ctx->kosm))
+	if (!kosm_ctx_gone(ctx))
 		kosm_ring_doorbell(ctx->kosm);
 	schedule_work(&gate->put);
 }

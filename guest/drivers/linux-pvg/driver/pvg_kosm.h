@@ -139,9 +139,23 @@ struct pvg_kosm {
 	struct kosm_kernel_block *kb;
 	u8 *kring;
 	u32 helper_version;
+	/*
+	 * The helper's epoch as the kernel ring is for: written under
+	 * kring_lock, where a record of a context is compared with it.
+	 */
 	u32 helper_epoch;
 	bool gone;
 	int irq;
+	/*
+	 * Another helper in the place of one that has gone (kosm_restart in
+	 * pvg_kosm.c): the work, how often it has set up anew, and the tries
+	 * of the last minute.
+	 */
+	struct work_struct restart_work;
+	bool leaving;
+	u64 restarts;
+	unsigned long restart_window;
+	unsigned int restart_tries;
 
 	struct mutex kring_lock;	/* kernel ring writers */
 	u64 kring_head;			/* the kernel's copy */
@@ -208,6 +222,7 @@ struct pvg_kosm {
 	bool surfaces;
 	struct mutex surfaces_lock;
 	DECLARE_BITMAP(surface_ids, KOSM_SURFACES_MOST);
+	struct list_head surfaces_live;	/* told, or to be told to the next helper */
 	struct list_head surfaces_dying;
 	struct delayed_work surfaces_work;
 	u64 surface_frees;		/* K_SURFACE_FREE records written: free_seq */
@@ -261,6 +276,7 @@ struct pvg_kosm_ctx {
 	struct kref ref;		/* the file, mappings, regions, the helper */
 	struct pvg_kosm *kosm;
 	u32 index;
+	u32 epoch;			/* the helper's it was opened with */
 	struct page *pages;		/* the block, contiguous */
 	dma_addr_t dma;
 	struct kosm_pieces pieces;	/* or in pieces, hdr then a vmap of them */
@@ -332,19 +348,46 @@ static inline struct pvg_kosm_ctx *kosm_file_ctx(struct drm_file *file)
 /* pvg_kosm.c: the device, the kernel ring and the reaper. */
 bool kosm_helper_gone(struct pvg_kosm *kosm);
 void kosm_ring_doorbell(struct pvg_kosm *kosm);
-int kosm_kring_put(struct pvg_kosm *kosm, const void *record, u32 bytes, u64 *end);
+int kosm_kring_put_for(struct pvg_kosm *kosm, u32 epoch, const void *record, u32 bytes,
+		       u64 *end);
+int kosm_kring_put_locked(struct pvg_kosm *kosm, const void *record, u32 bytes);
+
+/* A record of the device's own: for whichever helper is there. */
+static inline int kosm_kring_put(struct pvg_kosm *kosm, const void *record, u32 bytes,
+				 u64 *end)
+{
+	return kosm_kring_put_for(kosm, 0, record, bytes, end);
+}
+
+/*
+ * Whether the context's helper has gone: the helper, or the one the context
+ * was opened with while another has taken its place since. Such a context
+ * stays what it is, HELPER_GONE, until its program closes it, and nothing of
+ * it is told to the helper that is there now.
+ */
+static inline bool kosm_ctx_gone(struct pvg_kosm_ctx *ctx)
+{
+	return kosm_helper_gone(ctx->kosm) || ctx->epoch != READ_ONCE(ctx->kosm->helper_epoch);
+}
 void kosm_reap_add(struct pvg_kosm *kosm, struct kosm_reap *entry);
 
 /* pvg_kosm_display.c: the display over the kernel ring. */
 void pvg_kosm_display_init(struct pvg_kosm *kosm);
 void pvg_kosm_display_exit(struct pvg_kosm *kosm);
 void pvg_kosm_display_irq(struct pvg_kosm *kosm);
+void pvg_kosm_display_reset(struct pvg_kosm *kosm);
+void pvg_kosm_display_again(struct pvg_kosm *kosm);
 void pvg_kosm_display_debug(struct seq_file *m, struct pvg_kosm *kosm);
 
 /* pvg_kosm_surface.c: surfaces the helper keeps itself. */
 void pvg_kosm_surfaces_init(struct pvg_kosm *kosm);
 void pvg_kosm_surfaces_exit(struct pvg_kosm *kosm);
 void pvg_kosm_surfaces_irq(struct pvg_kosm *kosm);
+int pvg_kosm_surfaces_again(struct pvg_kosm *kosm);
+void pvg_kosm_surface_show_again(struct pvg_device *pvg);
+
+/* pvg_kosm_scanout.c: the display of the device with Kosmodrom alone. */
+void pvg_kosm_scanout_again(struct pvg_device *pvg);
 void pvg_kosm_surfaces_debug(struct seq_file *m, struct pvg_kosm *kosm);
 
 /* pvg_kosm_file.c: the lifetimes of contexts and regions. */

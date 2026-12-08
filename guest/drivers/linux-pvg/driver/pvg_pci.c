@@ -311,6 +311,7 @@ static void pvg_remove(struct pci_dev *pdev)
 {
 	struct pvg_device *pvg = pci_get_drvdata(pdev);
 
+	pvg_kosm_leave(pvg);
 	if (pvg->kms)
 		pvg_kms_exit(pvg);
 	pvg_kosm_remove(pvg);
