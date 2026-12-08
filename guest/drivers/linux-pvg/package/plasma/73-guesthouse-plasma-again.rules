@@ -1,5 +1,6 @@
 # Guesthouse: the Mac's graphics helper died and another has taken its place
 # (the pvg driver's change event with KOSM=restarted). KWin cannot take a
 # device again while it runs: /usr/libexec/guesthouse/plasma-again has its
-# wrapper start another.
-ACTION=="change", SUBSYSTEM=="pci", DRIVER=="pvg", ENV{KOSM}=="restarted", RUN+="/usr/bin/systemctl start --no-block guesthouse-plasma-again.service"
+# wrapper start another. restart, not start: an event that comes while the
+# last one's run still goes is not lost (the run begins again).
+ACTION=="change", SUBSYSTEM=="pci", DRIVER=="pvg", ENV{KOSM}=="restarted", RUN+="/usr/bin/systemctl restart --no-block guesthouse-plasma-again.service"
