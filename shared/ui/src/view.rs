@@ -596,6 +596,9 @@ impl Render for GuesthouseView {
                     .id("more-scrim")
                     .absolute()
                     .inset_0()
+                    // Nothing behind an open menu or sheet takes the mouse, the wheel included: the
+                    // page under it doesn't scroll.
+                    .occlude()
                     .on_click(move |_, w, cx| e_bg(UiAction::CloseMoreMenu, w, cx))
                     .child(
                         div()
@@ -616,6 +619,7 @@ impl Render for GuesthouseView {
                     .id("modal-scrim")
                     .absolute()
                     .inset_0()
+                    .occlude()
                     .when(r > px(0.), |s| s.rounded_b(r))
                     .bg(p.modal_scrim)
                     .flex()
