@@ -325,15 +325,20 @@ fn change(
     });
 }
 
-/// Starts the task `action` on `machine` with `words`, as the GTK app's `window.launch` does. Nothing
-/// waits for it; its steps show on the machine, and the next look sees it.
+/// Starts the task `action` on `machine` with `words`, as the GTK app's `window.launch` does. Its
+/// steps show on the machine, and the next look sees it. Its job waits for it to end, and the machine
+/// is read again then, as GTK reads its page again when a task ends: a task as short as a snapshot of
+/// a small disk can start and end between two looks, which would never see it busy.
 fn launch_with(app: &mut App, machine: &Machine, action: &str, words: Vec<String>) {
     let (machine, action) = (machine.clone(), action.to_owned());
     app.jobs.spawn(format!("{action} {}", machine.id), move |context| {
-        let started = launch(context, &action, &machine, &words, None).map(|mut child| {
-            std::thread::spawn(move || child.wait());
-        });
-        Message::Done(started.map_err(|failure| failure.0))
+        match launch(context, &action, &machine, &words, None) {
+            Ok(mut child) => {
+                let _ = child.wait();
+                Message::Storage(StorageMsg::Changed(machine.id, Ok(())))
+            }
+            Err(failure) => Message::Done(Err(failure.0)),
+        }
     });
     if !app.watch.reading {
         app.look();
