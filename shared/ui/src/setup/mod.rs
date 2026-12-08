@@ -8,8 +8,16 @@ mod pages;
 mod parts;
 mod steps;
 
-pub use chrome::{page, titlebar};
-pub use list::{State, badge, button, card, row};
+#[cfg(target_os = "linux")]
+pub use crate::blur::BlurRequest;
+#[cfg(target_os = "linux")]
+pub use crate::client_frame::framed;
+#[cfg(target_os = "linux")]
+pub use crate::desktop::watch_button_layout;
+#[cfg(target_os = "linux")]
+pub use chrome::{OnClose, linux_titlebar};
+pub use chrome::{page, titlebar, titlebar_with};
+pub use list::{State, badge, button, card, plain_row, row};
 pub use pages::{failure, progress};
 pub use parts::{NoticeKind, caption, heading, notice_banner};
 pub use steps::{Row, steps_card};

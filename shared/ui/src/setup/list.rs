@@ -42,6 +42,21 @@ pub fn row(
     right: Option<AnyElement>,
     p: &Palette,
 ) -> Div {
+    row_of(Some(badge_el), title, words, right, p)
+}
+
+/// A row as `row`'s, with no badge: a fact, say, which is no step.
+pub fn plain_row(title: &str, words: Option<&str>, right: Option<AnyElement>, p: &Palette) -> Div {
+    row_of(None, title, words, right, p)
+}
+
+fn row_of(
+    badge_el: Option<AnyElement>,
+    title: &str,
+    words: Option<&str>,
+    right: Option<AnyElement>,
+    p: &Palette,
+) -> Div {
     let mut text_col = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(
         div()
             .text_size(px(13.0))
@@ -60,7 +75,7 @@ pub fn row(
         .flex()
         .items_center()
         .gap(px(12.0))
-        .child(div().flex_shrink_0().child(badge_el))
+        .children(badge_el.map(|badge_el| div().flex_shrink_0().child(badge_el)))
         .child(text_col);
     if let Some(right) = right {
         r = r.child(div().flex_shrink_0().child(right));
