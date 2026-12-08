@@ -1,10 +1,57 @@
-//! The installer window's own titlebar.
+//! The installer window's own titlebar, and the page under it.
 
 use crate::theme::Palette;
 use gpui::{
-    CursorStyle, Div, FontWeight, InteractiveElement, ParentElement, SharedString, Styled, WindowControlArea,
-    div, px,
+    AnyElement, CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, WindowControlArea, div, px,
 };
+
+/// The whole window: the titlebar, the page's parts in a column that scrolls, and the buttons in a
+/// footer along the bottom, on the right.
+pub fn page(
+    titlebar: impl IntoElement,
+    parts: Vec<AnyElement>,
+    buttons: Vec<AnyElement>,
+    p: &Palette,
+) -> Stateful<Div> {
+    div()
+        .id("setup-root")
+        .w_full()
+        .h_full()
+        .bg(p.main_bg)
+        .text_color(p.text)
+        .flex()
+        .flex_col()
+        .child(titlebar)
+        .child(
+            div()
+                .id("setup-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(28.0))
+                .pt(px(8.0))
+                .pb(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .children(parts),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(28.0))
+                .py(px(14.0))
+                .border_t_1()
+                .border_color(p.border)
+                .bg(p.sidebar_bg)
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .children(buttons),
+        )
+}
 
 /// The installer's 42px titlebar: a dot in the accent and the title, which drag the window, and its
 /// minimize and close buttons.

@@ -5,8 +5,8 @@ use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use gpui::{
-    AppContext, Application, Context, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px,
+    AppContext, Application, Context, IntoElement, Render, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, px,
 };
 use guesthouse_ui::setup;
 pub use guesthouse_ui::setup::{Row, State};
@@ -344,42 +344,6 @@ impl Render for SetupView {
             (Page::Failed, _) => ui_pages::failed(self, &p, &mut parts, &mut buttons, cx),
         }
 
-        div()
-            .id("setup-root")
-            .w_full()
-            .h_full()
-            .bg(p.main_bg)
-            .text_color(p.text)
-            .flex()
-            .flex_col()
-            .child(setup::titlebar(title, &p))
-            .child(
-                div()
-                    .id("setup-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(28.0))
-                    .pt(px(8.0))
-                    .pb(px(16.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .children(parts),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(28.0))
-                    .py(px(14.0))
-                    .border_t_1()
-                    .border_color(p.border)
-                    .bg(p.sidebar_bg)
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .children(buttons),
-            )
+        setup::page(setup::titlebar(title, &p), parts, buttons, &p)
     }
 }

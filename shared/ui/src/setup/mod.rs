@@ -7,7 +7,7 @@ mod list;
 mod parts;
 mod steps;
 
-pub use chrome::titlebar;
+pub use chrome::{page, titlebar};
 pub use list::{State, badge, button, card, row};
 pub use parts::{NoticeKind, caption, heading, notice_banner};
 pub use steps::{Row, steps_card};
