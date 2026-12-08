@@ -3,7 +3,7 @@
 //! app's `window/updates.rs`.
 
 use super::{App, Message, Question};
-use guesthouse_app_core::updates::{Found, Method, PACMAN_UPDATE, VERSION, check, method, update};
+use guesthouse_app_core::updates::{Found, Method, PACMAN_UPDATE, VERSION, check_saying, method, update};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
@@ -28,6 +28,8 @@ pub enum UpdateMsg {
     /// What a look found; `asked` if the person asked for it, so it says what it found either way.
     Looked {
         found: Found,
+        /// What failed, when the look couldn't tell and knows why.
+        why: Option<String>,
         asked: bool,
     },
     Updated(Result<(), String>),
@@ -42,13 +44,14 @@ impl App {
         }
         self.updates.looking = true;
         self.jobs.spawn("look for an update", move |context| {
-            Message::Updates(UpdateMsg::Looked { found: check(context), asked })
+            let (found, why) = check_saying(context);
+            Message::Updates(UpdateMsg::Looked { found, why, asked })
         });
     }
 
     pub(super) fn updates_took(&mut self, msg: UpdateMsg) {
         match msg {
-            UpdateMsg::Looked { found, asked } => {
+            UpdateMsg::Looked { found, why, asked } => {
                 self.updates.looking = false;
                 let text = match found {
                     Found::Newer(version) => {
@@ -63,7 +66,9 @@ impl App {
                         "This copy wasn't installed with install.sh or a package, so it can't update itself."
                             .to_owned()
                     }
-                    Found::CantTell => "Couldn't find out the latest release. Are you online?".to_owned(),
+                    Found::CantTell => why.unwrap_or_else(|| {
+                        "Couldn't find out the latest release. Are you online?".to_owned()
+                    }),
                 };
                 self.updates.said = Some(text.clone());
                 if asked {
