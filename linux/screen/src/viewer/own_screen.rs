@@ -229,7 +229,8 @@ impl Screen {
         // A newer frame takes the place of one still waiting to move over.
         self.0.handover.borrow_mut().take();
         let (width, height) = (frame.descriptor.width, frame.descriptor.height);
-        self.0.aspect.set_ratio(f64::from(width) / f64::from(height));
+        let side = |length: u32| i32::try_from(length).unwrap_or(i32::MAX);
+        self.0.aspect.set_frame_size(side(width), side(height));
         self.0.spinner.set_visible(false);
         self.0.booting.set(false);
         self.0.qemu.borrow_mut().take();
