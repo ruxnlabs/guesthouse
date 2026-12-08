@@ -536,6 +536,7 @@ impl Dispatch<WlPointer, ()> for WaylandScreen {
             wl_pointer::Event::Leave { .. } => {
                 state.seat.pointer_inside = false;
                 state.seat.pointer_surface_id = None;
+                state.bar_button_down = false;
                 state.session.bar.hovered = None;
                 state.session.bar.hovered_menu = None;
                 state.session.bar.hovered_confirm = None;
@@ -552,9 +553,16 @@ impl Dispatch<WlPointer, ()> for WaylandScreen {
                 let down = bs == ButtonState::Pressed;
                 let (x, y) = (state.seat.pointer_x as f32, state.seat.pointer_y as f32);
 
-                if down && button == 0x110 {
+                if !down && button == 0x110 && state.bar_button_down {
+                    state.bar_button_down = false;
+                    return;
+                }
+
+                // While captured, pointer_x/y are frozen at the pre-lock point: never hit-test UI.
+                if !state.session.capture.held() && down && button == 0x110 {
                     // 1. Force Off modal intercept.
                     if state.session.bar.confirm_force_off {
+                        state.bar_button_down = true;
                         if let Some(confirmed) =
                             state.session.bar.hit_confirm(x, y, state.width as f32, state.height as f32)
                         {
@@ -572,12 +580,14 @@ impl Dispatch<WlPointer, ()> for WaylandScreen {
                             && let Some(action) =
                                 state.session.bar.menu_items.get(idx).map(|i| i.action.clone())
                         {
+                            state.bar_button_down = true;
                             state.session.bar.menu_open = false;
                             state.handle_menu_action(action, qh);
                             state.overlay_dirty = true;
                             return;
                         }
                         if !state.session.bar.layout.pill.contains(x, y) {
+                            state.bar_button_down = true;
                             state.session.bar.menu_open = false;
                             state.overlay_dirty = true;
                             return;
@@ -589,6 +599,7 @@ impl Dispatch<WlPointer, ()> for WaylandScreen {
                     {
                         match hit {
                             Hit::Drag => {
+                                state.bar_button_down = true;
                                 if !state.fullscreen
                                     && let (Some(tl), Some(seat)) = (&state.toplevel, &state.seat.seat)
                                 {
@@ -598,6 +609,7 @@ impl Dispatch<WlPointer, ()> for WaylandScreen {
                             }
                             Hit::Guest | Hit::Edge(_) => {}
                             other => {
+                                state.bar_button_down = true;
                                 state.handle_bar_hit(other, qh);
                                 return;
                             }
@@ -605,10 +617,10 @@ impl Dispatch<WlPointer, ()> for WaylandScreen {
                     }
                     // 4. CSD window edge resize when not fullscreen or captured.
                     if !state.fullscreen
-                        && !state.session.capture.held()
                         && let Some(edge) = resize_edge_at(x, y, state.width as f32, state.height as f32)
                         && let (Some(tl), Some(seat)) = (&state.toplevel, &state.seat.seat)
                     {
+                        state.bar_button_down = true;
                         tl.resize(seat, serial, edge);
                         return;
                     }

@@ -175,6 +175,7 @@ pub struct WaylandScreen {
     pub rel_rem_x: f64,
     pub rel_rem_y: f64,
     pub saw_axis_v120: bool,
+    pub bar_button_down: bool,
     pub pending_app_request: Option<AppRequest>,
     pub socket_fd_token: Option<RegistrationToken>,
     pub release_ping: calloop::ping::Ping,
@@ -274,6 +275,7 @@ impl WaylandScreen {
             rel_rem_x: 0.0,
             rel_rem_y: 0.0,
             saw_axis_v120: false,
+            bar_button_down: false,
             pending_app_request: None,
             socket_fd_token: None,
             release_ping,
@@ -390,7 +392,9 @@ impl WaylandScreen {
         state.sync_overlays();
 
         while state.session.running {
-            let timeout = if !state.session.bar.has_picture {
+            let timeout = if state.session.has_pending_abs() {
+                Some(crate::session::ABS_MIN_INTERVAL)
+            } else if !state.session.bar.has_picture {
                 Some(Duration::from_millis(60))
             } else if state.session.bar.bar_shown() && !state.session.bar.kept {
                 Some(Duration::from_millis(250))
@@ -398,6 +402,7 @@ impl WaylandScreen {
                 Some(Duration::from_secs(1))
             };
             event_loop.dispatch(timeout, &mut state).map_err(|e| format!("calloop dispatch: {e}"))?;
+            state.session.flush_pending_abs_if_due();
             if !state.session.bar.has_picture {
                 state.spinner_phase = (state.spinner_phase + 0.22) % std::f32::consts::TAU;
                 state.overlay_dirty = true;
@@ -493,9 +498,18 @@ impl WaylandScreen {
             self.width = w.max(1);
             self.height = h.max(1);
         }
+        let was_fs = self.fullscreen;
         self.fullscreen = self.pending_fullscreen;
         self.maximized = self.pending_maximized;
         self.session.bar.fullscreen = self.fullscreen;
+        self.session.bar.buttons =
+            crate::theme::pill_buttons(self.session.button_layout.as_deref(), self.fullscreen);
+        if self.fullscreen != was_fs {
+            self.session.bar.bar.dismiss();
+            self.session.bar.hovered = None;
+            self.session.bar.menu_open = false;
+        }
+        self.painter.layout_bar(&mut self.session.bar, self.width as f32);
 
         if let (Some(surf), Some(buf)) = (&self.surface, &self.parent_black_buf)
             && !self.use_vulkan
@@ -523,7 +537,8 @@ impl WaylandScreen {
         self.placement = fit_picture(self.width, self.height, self.scale, self.session.frame_size);
         self.update_tearing_hint();
         self.sync_window_size_request();
-        self.overlay_dirty = true;
+        self.sync_overlays();
+        self.sync_captured_cursor();
     }
 
     fn update_tearing_hint(&mut self) {
@@ -692,6 +707,10 @@ impl WaylandScreen {
         if !self.configured {
             return;
         }
+        // Drain pending socket messages (including cursor-only packets) before reading state.
+        if let Some(sock) = self.session.gpu_socket.as_mut() {
+            sock.keep_up();
+        }
         // Handle dmabuf import failure automatically: tiles -> linear -> memory frames.
         if self.own_surface.as_ref().is_some_and(|o| o.dmabuf_failed) {
             if !self.vulkan_tried && !self.session.memory_frames {
@@ -732,14 +751,8 @@ impl WaylandScreen {
             .or_else(|| self.session.qemu_display.as_mut().and_then(FrameSource::take_cursor_update));
         if let Some(upd) = cursor_upd {
             match upd {
-                CursorUpdate::Hidden => {
-                    self.seat.cursor_hidden_by_guest = true;
-                    self.seat.custom_cursor = None;
-                }
-                CursorUpdate::Picture(pic) => {
-                    self.seat.cursor_hidden_by_guest = false;
-                    self.seat.custom_cursor = Some(pic);
-                }
+                CursorUpdate::Hidden => self.seat.set_guest_cursor(None, true),
+                CursorUpdate::Picture(pic) => self.seat.set_guest_cursor(Some(pic), false),
             }
             self.refresh_cursor();
         }
@@ -775,8 +788,8 @@ impl WaylandScreen {
                 let pres = self.presentation.clone();
                 let qh = self.qh.clone();
                 let sdr_nits = self.session.gpu_socket.as_ref().and_then(FrameSource::sdr_white_nits);
-                if let (Some(own), Some(comp)) = (&mut self.own_surface, &comp)
-                    && let Err(err) = own.show_slot(
+                if let (Some(own), Some(comp)) = (&mut self.own_surface, &comp) {
+                    if let Err(err) = own.show_slot(
                         slot,
                         self.placement,
                         None,
@@ -788,10 +801,14 @@ impl WaylandScreen {
                         self.active_output,
                         sdr_nits,
                         &qh,
-                    )
-                {
-                    self.session.log(&format!("frames: OwnSurface show_slot error: {err}"));
-                    own.dmabuf_failed = true;
+                    ) {
+                        self.session.log(&format!("frames: OwnSurface show_slot error: {err}"));
+                        own.dmabuf_failed = true;
+                    } else if own.take_parent_commit()
+                        && let Some(surf) = &self.surface
+                    {
+                        surf.commit();
+                    }
                 }
             }
             self.session.frames_shown += 1;
@@ -816,30 +833,18 @@ impl WaylandScreen {
                 (&mut self.own_surface, &self.compositor, &self.shm)
             {
                 own.show_cpu(&cpu, self.placement, comp, shm, self.presentation.as_ref(), &self.qh);
+                if own.take_parent_commit()
+                    && let Some(surf) = &self.surface
+                {
+                    surf.commit();
+                }
             }
             self.session.last_cpu_frame = Some(cpu);
             self.session.frames_shown += 1;
             self.session.bench.record_recv_to_commit(t0.elapsed());
         }
 
-        // Sync captured guest cursor subsurface if captured.
-        if let (Some(ov), Some(shm)) = (&mut self.overlays, &self.shm) {
-            let drawn = if self.session.capture.held() {
-                self.session.gpu_socket.as_ref().and_then(FrameSource::drawn_cursor)
-            } else {
-                None
-            };
-            ov.sync_captured_cursor(
-                shm,
-                drawn.as_ref(),
-                self.placement.x.round() as i32,
-                self.placement.y.round() as i32,
-                self.placement.width,
-                self.placement.height,
-                self.session.frame_size,
-                &self.qh,
-            );
-        }
+        self.sync_captured_cursor();
     }
 
     fn present_vulkan(&mut self, slot: Option<SlotFrame>, cpu: Option<&crate::frames::CpuFrame>) {

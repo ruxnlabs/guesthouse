@@ -66,7 +66,17 @@ impl Painter {
         let hint_w = if state.hint.is_empty() {
             0.0
         } else {
-            self.measure_text(&state.hint, FONT_SIZE_HINT, false).min(280.0) + 8.0
+            // Keep hint width stable across capture/uncapture so buttons do not jump under the pointer.
+            let min_hint = self.measure_text(
+                &format!(
+                    "{} captures mouse · {} fullscreen",
+                    guesthouse_app_core::screen::keys::CAPTURE_KEYS,
+                    guesthouse_app_core::screen::keys::FULLSCREEN_KEYS
+                ),
+                FONT_SIZE_HINT,
+                false,
+            );
+            self.measure_text(&state.hint, FONT_SIZE_HINT, false).max(min_hint).min(420.0) + 12.0
         };
         state.layout = Layout::with_buttons(win_w, 1.0, name_w, hint_w, &state.buttons);
         let more_rect = state
@@ -764,8 +774,12 @@ fn paint_of(color: Color) -> Paint<'static> {
 }
 
 fn fill_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color) {
-    if let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w.max(0.1), h.max(0.1)) {
-        pm.fill_rect(rect, &paint_of(color), Transform::identity(), None);
+    let mut paint = paint_of(color);
+    paint.anti_alias = false;
+    if let Some(rect) =
+        tiny_skia::Rect::from_xywh(x.round(), y.round(), w.round().max(1.0), h.round().max(1.0))
+    {
+        pm.fill_rect(rect, &paint, Transform::identity(), None);
     }
 }
 

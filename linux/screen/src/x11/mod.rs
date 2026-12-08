@@ -68,6 +68,7 @@ pub struct X11Screen {
     rel_rem_y: f64,
     pointer_x: f32,
     pointer_y: f32,
+    bar_button_down: bool,
     last_slot: Option<SlotFrame>,
     wants_tiles: bool,
 }
@@ -280,6 +281,7 @@ impl X11Screen {
             rel_rem_y: 0.0,
             pointer_x: 0.0,
             pointer_y: 0.0,
+            bar_button_down: false,
             last_slot: None,
             wants_tiles,
         };
@@ -295,13 +297,16 @@ impl X11Screen {
         state.render_now();
 
         while state.session.running {
-            let timeout = if !state.session.bar.has_picture {
+            let timeout = if state.session.has_pending_abs() {
+                Some(crate::session::ABS_MIN_INTERVAL)
+            } else if !state.session.bar.has_picture {
                 Some(Duration::from_millis(60))
             } else {
                 Some(Duration::from_millis(250))
             };
             event_loop.dispatch(timeout, &mut state).map_err(|e| e.to_string())?;
             state.drain_x11_events();
+            state.session.flush_pending_abs_if_due();
             if !state.session.bar.has_picture {
                 state.spinner_phase = (state.spinner_phase + 0.22) % std::f32::consts::TAU;
                 state.overlay_dirty = true;
@@ -420,7 +425,11 @@ impl X11Screen {
                     return;
                 }
                 let (x, y) = (f32::from(b.event_x), f32::from(b.event_y));
-                if b.detail == 1 && self.handle_ui_click(x, y, b.root_x, b.root_y) {
+                if !self.session.capture.held()
+                    && b.detail == 1
+                    && self.handle_ui_click(x, y, b.root_x, b.root_y)
+                {
+                    self.bar_button_down = true;
                     return;
                 }
                 if let Some(name) = x11_button_name(b.detail) {
@@ -428,6 +437,10 @@ impl X11Screen {
                 }
             }
             XEvent::ButtonRelease(b) => {
+                if b.detail == 1 && self.bar_button_down {
+                    self.bar_button_down = false;
+                    return;
+                }
                 if let Some(name) = x11_button_name(b.detail) {
                     self.session.send_button(name, false);
                 }
@@ -704,6 +717,10 @@ impl X11Screen {
     fn set_fullscreen(&mut self, on: bool) {
         self.fullscreen = on;
         self.session.bar.fullscreen = on;
+        self.session.bar.buttons = crate::theme::pill_buttons(self.session.button_layout.as_deref(), on);
+        self.session.bar.bar.dismiss();
+        self.session.bar.hovered = None;
+        self.session.bar.menu_open = false;
         self.send_wm_state(
             if on { NET_WM_STATE_ADD } else { NET_WM_STATE_REMOVE },
             self.atoms.net_wm_state_fullscreen,

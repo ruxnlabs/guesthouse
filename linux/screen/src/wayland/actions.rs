@@ -3,6 +3,7 @@
 
 use super::{WaylandScreen, dispatch};
 use crate::bar_state::MenuAction;
+use crate::frames::FrameSource;
 use crate::session::capture_state::Step;
 use crate::size;
 use crate::wayland::input::HostShortcut;
@@ -23,8 +24,8 @@ impl WaylandScreen {
             self.present_vulkan(None, cpu.as_ref());
             return;
         }
-        if let (Some(ov), Some(shm)) = (&mut self.overlays, &self.shm) {
-            ov.sync(
+        if let (Some(ov), Some(shm)) = (&mut self.overlays, &self.shm)
+            && ov.sync(
                 &mut self.painter,
                 &mut self.session.bar,
                 &self.session.palette,
@@ -34,7 +35,39 @@ impl WaylandScreen {
                 self.scale as f32,
                 self.spinner_phase,
                 &self.qh,
-            );
+            )
+            && let Some(surf) = &self.surface
+        {
+            // Wayland `wl_subsurface::set_position` is double-buffered on the parent surface.
+            surf.commit();
+        }
+    }
+
+    pub(super) fn sync_captured_cursor(&mut self) {
+        if self.use_vulkan {
+            return;
+        }
+        if let (Some(ov), Some(shm)) = (&mut self.overlays, &self.shm) {
+            let drawn = if self.session.capture.held() {
+                self.session.gpu_socket.as_ref().and_then(FrameSource::drawn_cursor)
+            } else {
+                None
+            };
+            if ov.sync_captured_cursor(
+                shm,
+                drawn.as_ref(),
+                self.seat.guest_cursor_gen(),
+                self.placement.x.round() as i32,
+                self.placement.y.round() as i32,
+                self.placement.width,
+                self.placement.height,
+                self.session.frame_size,
+                &self.qh,
+            ) && let Some(surf) = &self.surface
+            {
+                // Commit parent so `captured_cursor.subsurface.set_position` applies immediately.
+                surf.commit();
+            }
         }
     }
 
@@ -64,6 +97,10 @@ impl WaylandScreen {
     }
 
     pub(super) fn on_pointer_motion(&mut self, x: f64, y: f64, qh: &QueueHandle<Self>) {
+        if self.session.capture.held() {
+            self.seat.hide_pointer_cursor();
+            return;
+        }
         let xf = x as f32;
         let yf = y as f32;
         let sit = self.session.bar.situation();
@@ -152,13 +189,18 @@ impl WaylandScreen {
             }
             Step::Enter => {
                 self.session.apply_capture_step(Step::Enter);
+                self.session.bar.bar.dismiss();
+                self.session.bar.hovered = None;
+                self.session.bar.menu_open = false;
                 self.sync_shortcuts_inhibit(qh);
+                self.sync_captured_cursor();
                 self.overlay_dirty = true;
             }
             Step::Leave { had_mouse } => {
                 self.seat.unlock_pointer();
                 self.session.apply_capture_step(Step::Leave { had_mouse });
                 self.sync_shortcuts_inhibit(qh);
+                self.sync_captured_cursor();
                 self.refresh_cursor();
                 self.overlay_dirty = true;
             }

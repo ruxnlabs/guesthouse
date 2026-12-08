@@ -2,6 +2,7 @@
 //! parent surfaces (when `wp_single_pixel_buffer_v1` is absent).
 
 use crate::bar_paint::rgba_to_wl_argb8888;
+use crate::frames::guest_cursor::CursorPicture;
 use memmap2::MmapMut;
 use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
 use std::os::fd::{AsFd, OwnedFd};
@@ -187,6 +188,25 @@ impl ShmPool {
                 dst[dst_off..dst_off + row_bytes].copy_from_slice(&bgra[src_off..src_off + row_bytes]);
             }
         }
+        Some(buf)
+    }
+
+    /// Uploads a straight-alpha BGRA guest cursor as premultiplied `wl_shm::Format::Argb8888`.
+    pub fn upload_cursor<D>(
+        &mut self,
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<D>,
+        pic: &CursorPicture,
+    ) -> Option<wl_buffer::WlBuffer>
+    where
+        D: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ShmBufferTag> + 'static,
+    {
+        let w = i32::try_from(pic.width).ok()?;
+        let h = i32::try_from(pic.height).ok()?;
+        let needed = (pic.width as usize).checked_mul(pic.height as usize)?.checked_mul(4)?;
+        let slot = self.pick_slot(shm, qh, needed)?;
+        let (dst, buf) = slot.ensure_buffer(qh, w, h, wl_shm::Format::Argb8888)?;
+        pic.write_premul_argb8888(dst);
         Some(buf)
     }
 

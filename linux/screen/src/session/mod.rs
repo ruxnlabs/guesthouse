@@ -52,6 +52,12 @@ const WHEEL_STEPS_MOST: f64 = 30.0;
 const WHEEL_STEP_PIXELS: f64 = 15.0;
 const THUMBNAIL_WIDTH: usize = 256;
 const THUMBNAIL_EVERY: Duration = Duration::from_secs(30);
+/// Cap uncaptured QMP tablet `abs` sends to 250 Hz so high-polling mice do not queue stale moves.
+pub const ABS_MIN_INTERVAL: Duration = Duration::from_millis(4);
+
+pub fn abs_flush_due(last_sent: Option<Instant>, now: Instant) -> bool {
+    last_sent.is_none_or(|t| now.saturating_duration_since(t) >= ABS_MIN_INTERVAL)
+}
 
 /// Translates Linux evdev mouse button code to QEMU QMP button name.
 pub fn evdev_button_name(code: u32) -> Option<&'static str> {
@@ -116,6 +122,8 @@ pub struct ScreenSession {
     pub keys_down: BTreeSet<u32>,
     pub buttons_down: BTreeSet<&'static str>,
     pub last_pointer: Option<(i64, i64)>,
+    pub pending_abs: Option<(i64, i64)>,
+    pub last_abs_sent: Option<Instant>,
     pub pointer_held: bool,
     pub pointer_missed: Option<(f64, f64)>,
     pub wheel_rest: f64,
@@ -205,6 +213,8 @@ impl ScreenSession {
             keys_down: BTreeSet::new(),
             buttons_down: BTreeSet::new(),
             last_pointer: None,
+            pending_abs: None,
+            last_abs_sent: None,
             pointer_held: false,
             pointer_missed: None,
             wheel_rest: 0.0,
@@ -405,7 +415,8 @@ impl ScreenSession {
         }
     }
 
-    /// Immediate, zero-coalescing absolute pointer motion in picture-local coordinates.
+    /// Coalesced absolute pointer motion in picture-local coordinates (max 250 Hz to QEMU tablet,
+    /// flushed immediately before buttons/scroll so clicks always land on the exact pixel).
     pub fn send_abs_motion(&mut self, x: f64, y: f64, pic_w: i32, pic_h: i32) {
         if self.capture.held() {
             return;
@@ -414,8 +425,8 @@ impl ScreenSession {
             self.pointer_missed = Some((x, y));
             return;
         }
-        let t0 = Instant::now();
         if let Some(fwd) = self.forwarded_input.as_mut() {
+            let t0 = Instant::now();
             let (fw, fh) = self.frame_size.unwrap_or((pic_w, pic_h));
             let gx = x * f64::from(fw) / f64::from(pic_w.max(1));
             let gy = y * f64::from(fh) / f64::from(pic_h.max(1));
@@ -427,10 +438,31 @@ impl ScreenSession {
             ((val * TABLET_RANGE as f64 / f64::from(size.max(1))) as i64).clamp(0, TABLET_RANGE)
         };
         let pos = (scaled(x, pic_w), scaled(y, pic_h));
+        if self.pending_abs == Some(pos) || (self.pending_abs.is_none() && self.last_pointer == Some(pos)) {
+            return;
+        }
+        self.pending_abs = Some(pos);
+        self.flush_pending_abs_if_due();
+    }
+
+    pub fn has_pending_abs(&self) -> bool {
+        self.pending_abs.is_some()
+    }
+
+    pub fn flush_pending_abs_if_due(&mut self) {
+        if self.pending_abs.is_some() && abs_flush_due(self.last_abs_sent, Instant::now()) {
+            self.flush_pending_abs_now();
+        }
+    }
+
+    pub fn flush_pending_abs_now(&mut self) {
+        let Some(pos) = self.pending_abs.take() else { return };
         if self.last_pointer != Some(pos)
             && let Some(guest) = self.guest_input.as_mut()
         {
+            let t0 = Instant::now();
             self.last_pointer = Some(pos);
+            self.last_abs_sent = Some(t0);
             guest.move_to(pos.0, pos.1);
             guest.flush();
             self.bench.record_input_to_send(t0.elapsed());
@@ -451,6 +483,9 @@ impl ScreenSession {
     }
 
     pub fn send_button(&mut self, name: &'static str, down: bool) {
+        if !self.capture.held() {
+            self.flush_pending_abs_now();
+        }
         let t0 = Instant::now();
         if let Some(fwd) = self.forwarded_input.as_mut() {
             fwd.button(name, down);
@@ -470,6 +505,9 @@ impl ScreenSession {
     }
 
     pub fn send_scroll(&mut self, delta: f64, in_pixels: bool) {
+        if !self.capture.held() {
+            self.flush_pending_abs_now();
+        }
         let steps = wheel_steps(&mut self.wheel_rest, delta, in_pixels);
         if steps == 0 {
             return;
@@ -505,6 +543,7 @@ impl ScreenSession {
     pub fn apply_capture_step(&mut self, step: Step) {
         match step {
             Step::Enter => {
+                self.pending_abs = None;
                 if let Some(guest) = self.guest_input.as_mut() {
                     guest.point_with(MOUSE);
                 }
@@ -669,5 +708,14 @@ mod tests {
         assert!(!shortcuts_go_to_guest(true, false, false));
         assert!(shortcuts_go_to_guest(true, false, true));
         assert!(!shortcuts_go_to_guest(false, true, true));
+    }
+
+    #[test]
+    fn abs_coalescing_paces_high_polling_mice() {
+        let t0 = Instant::now();
+        assert!(abs_flush_due(None, t0));
+        assert!(!abs_flush_due(Some(t0), t0 + Duration::from_millis(1)));
+        assert!(!abs_flush_due(Some(t0), t0 + Duration::from_millis(3)));
+        assert!(abs_flush_due(Some(t0), t0 + ABS_MIN_INTERVAL));
     }
 }

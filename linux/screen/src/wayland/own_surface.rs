@@ -113,6 +113,8 @@ pub struct OwnSurface {
     holds: BufferHolds<ObjectId, WlBuffer>,
     cpu_shm: ShmPool,
     last_placement: Option<Placement>,
+    last_sub_pos: Option<(i32, i32)>,
+    parent_commit_needed: bool,
     last_crop: Option<Crop>,
     pub last_format: Option<(u32, u64)>,
     pub last_hdr: bool,
@@ -205,6 +207,8 @@ impl OwnSurface {
             holds: BufferHolds::default(),
             cpu_shm: ShmPool::new(),
             last_placement: None,
+            last_sub_pos: None,
+            parent_commit_needed: false,
             last_crop: None,
             last_format: None,
             last_hdr: false,
@@ -265,7 +269,12 @@ impl OwnSurface {
             return;
         }
         self.last_placement = Some(p);
-        self.subsurface.set_position(p.x.round() as i32, p.y.round() as i32);
+        let pos = (p.x.round() as i32, p.y.round() as i32);
+        if self.last_sub_pos != Some(pos) {
+            self.subsurface.set_position(pos.0, pos.1);
+            self.last_sub_pos = Some(pos);
+            self.parent_commit_needed = true;
+        }
         if let Some(vp) = &self.viewport {
             vp.set_destination(p.width.max(1), p.height.max(1));
         }
@@ -273,6 +282,11 @@ impl OwnSurface {
         opaque.add(0, 0, p.width.max(1), p.height.max(1));
         self.surface.set_opaque_region(Some(&opaque));
         opaque.destroy();
+    }
+
+    /// Returns `true` once after `subsurface.set_position` changed so the caller commits parent.
+    pub fn take_parent_commit(&mut self) -> bool {
+        std::mem::take(&mut self.parent_commit_needed)
     }
 
     /// Shows a GPU dmabuf or memfd `SlotFrame` with optional crop and HDR colour description.

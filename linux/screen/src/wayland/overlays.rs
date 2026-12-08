@@ -24,6 +24,7 @@ struct Layer {
     viewport: Option<WpViewport>,
     shm: ShmPool,
     visible: bool,
+    last_pos: Option<(i32, i32)>,
 }
 
 impl Layer {
@@ -50,9 +51,11 @@ impl Layer {
         subsurface.place_above(above);
         subsurface.set_desync();
         let viewport = viewporter.map(|vp| vp.get_viewport(&surface, qh, ()));
-        Self { surface, subsurface, viewport, shm: ShmPool::new(), visible: false }
+        Self { surface, subsurface, viewport, shm: ShmPool::new(), visible: false, last_pos: None }
     }
 
+    /// Shows `pm` at `(x_log, y_log)`. Returns `true` if `set_position` changed (caller must
+    /// commit the parent `wl_surface` so the compositor applies the double-buffered position).
     #[allow(clippy::too_many_arguments)]
     fn show_pixmap<D>(
         &mut self,
@@ -63,11 +66,16 @@ impl Layer {
         y_log: i32,
         w_log: i32,
         h_log: i32,
-    ) where
+    ) -> bool
+    where
         D: Dispatch<WlShmPool, ()> + Dispatch<WlBuffer, ShmBufferTag> + 'static,
     {
-        let Some(buf) = self.shm.upload_pixmap(shm, qh, pm) else { return };
-        self.subsurface.set_position(x_log, y_log);
+        let Some(buf) = self.shm.upload_pixmap(shm, qh, pm) else { return false };
+        let moved = self.last_pos != Some((x_log, y_log));
+        if moved {
+            self.subsurface.set_position(x_log, y_log);
+            self.last_pos = Some((x_log, y_log));
+        }
         if let Some(vp) = &self.viewport {
             vp.set_destination(w_log.max(1), h_log.max(1));
         }
@@ -75,6 +83,7 @@ impl Layer {
         self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         self.surface.commit();
         self.visible = true;
+        moved
     }
 
     fn hide(&mut self) {
@@ -103,6 +112,8 @@ pub struct OverlayLayers {
     toast: Layer,
     confirm: Layer,
     captured_cursor: Layer,
+    cursor_uploaded_gen: Option<u64>,
+    cursor_last_size: Option<(i32, i32)>,
 }
 
 impl OverlayLayers {
@@ -127,11 +138,20 @@ impl OverlayLayers {
         let toast = Layer::new(compositor, subcompositor, viewporter, parent, &bar.surface, qh);
         let confirm = Layer::new(compositor, subcompositor, viewporter, parent, &toast.surface, qh);
         let captured_cursor = Layer::new(compositor, subcompositor, viewporter, parent, &confirm.surface, qh);
-        Self { spinner, hud, bar, toast, confirm, captured_cursor }
+        Self {
+            spinner,
+            hud,
+            bar,
+            toast,
+            confirm,
+            captured_cursor,
+            cursor_uploaded_gen: None,
+            cursor_last_size: None,
+        }
     }
 
-    /// Synchronizes all detached overlay subsurfaces. Any hidden element detaches its buffer
-    /// completely so Mutter can promote the picture subsurface to direct scanout.
+    /// Synchronizes all detached overlay subsurfaces. Returns `true` if any subsurface position
+    /// changed and the caller must commit the parent `wl_surface` to apply `set_position`.
     #[allow(clippy::too_many_arguments)]
     pub fn sync<D>(
         &mut self,
@@ -144,20 +164,23 @@ impl OverlayLayers {
         scale: f32,
         spinner_phase: f32,
         qh: &QueueHandle<D>,
-    ) where
+    ) -> bool
+    where
         D: Dispatch<WlShmPool, ()> + Dispatch<WlBuffer, ShmBufferTag> + 'static,
     {
         if win_w <= 0 || win_h <= 0 {
-            return;
+            return false;
         }
         let wf = win_w as f32;
         let hf = win_h as f32;
         painter.layout_bar(state, wf);
+        let mut parent_commit = false;
 
         // 1. Spinner (only while waiting for first frame and no remote notice).
         if !state.has_picture && state.remote_notice.is_none() {
             if let Some(pm) = painter.paint_spinner_overlay(palette, scale, spinner_phase) {
-                self.spinner.show_pixmap(shm, qh, &pm, (win_w - 64) / 2, (win_h - 64) / 2, 64, 64);
+                parent_commit |=
+                    self.spinner.show_pixmap(shm, qh, &pm, (win_w - 64) / 2, (win_h - 64) / 2, 64, 64);
             }
         } else {
             self.spinner.hide();
@@ -168,7 +191,7 @@ impl OverlayLayers {
             if let Some((pm, x, y)) = painter.paint_hud_overlay(&state.overlay_text, palette, scale) {
                 let w = (pm.width() as f32 / scale).round() as i32;
                 let h = (pm.height() as f32 / scale).round() as i32;
-                self.hud.show_pixmap(shm, qh, &pm, x, y, w, h);
+                parent_commit |= self.hud.show_pixmap(shm, qh, &pm, x, y, w, h);
             }
         } else {
             self.hud.hide();
@@ -178,7 +201,7 @@ impl OverlayLayers {
         if let Some((pm, x, y)) = painter.paint_bar_overlay(state, palette, wf, hf, scale) {
             let w = (pm.width() as f32 / scale).round() as i32;
             let h = (pm.height() as f32 / scale).round() as i32;
-            self.bar.show_pixmap(shm, qh, &pm, x, y, w, h);
+            parent_commit |= self.bar.show_pixmap(shm, qh, &pm, x, y, w, h);
         } else {
             self.bar.hide();
         }
@@ -194,7 +217,7 @@ impl OverlayLayers {
                 let x = (win_w - w_log as i32) / 2;
                 let y =
                     if centered { (win_h - h_log as i32) / 2 } else { (win_h - h_log as i32 - 24).max(8) };
-                self.toast.show_pixmap(shm, qh, &pm, x, y, w_log as i32, h_log as i32);
+                parent_commit |= self.toast.show_pixmap(shm, qh, &pm, x, y, w_log as i32, h_log as i32);
             }
         } else {
             self.toast.hide();
@@ -202,52 +225,65 @@ impl OverlayLayers {
 
         // 5. Force Off confirmation modal.
         if let Some(pm) = painter.paint_confirm_overlay(state, palette, wf, hf, scale) {
-            self.confirm.show_pixmap(shm, qh, &pm, 0, 0, win_w, win_h);
+            parent_commit |= self.confirm.show_pixmap(shm, qh, &pm, 0, 0, win_w, win_h);
         } else {
             self.confirm.hide();
         }
+        parent_commit
     }
 
     /// Shows or hides the guest hardware cursor rendered on its own subsurface during capture.
+    /// Returns `true` if `set_position` changed and the caller must commit the parent `wl_surface`.
     #[allow(clippy::too_many_arguments)]
     pub fn sync_captured_cursor<D>(
         &mut self,
         shm: &WlShm,
         cursor: Option<&(CursorPicture, CursorMove)>,
+        cursor_gen: u64,
         pic_x: i32,
         pic_y: i32,
         pic_w: i32,
         pic_h: i32,
         frame_size: Option<(i32, i32)>,
         qh: &QueueHandle<D>,
-    ) where
+    ) -> bool
+    where
         D: Dispatch<WlShmPool, ()> + Dispatch<WlBuffer, ShmBufferTag> + 'static,
     {
         let Some((pic, pos)) = cursor else {
             self.captured_cursor.hide();
-            return;
+            self.cursor_uploaded_gen = None;
+            return false;
         };
         if !pos.visible || pic.width == 0 || pic.height == 0 {
             self.captured_cursor.hide();
-            return;
+            self.cursor_uploaded_gen = None;
+            return false;
         }
         let (fw, fh) = frame_size.unwrap_or((pic_w.max(1), pic_h.max(1)));
         let sx = f64::from(pic_w.max(1)) / f64::from(fw.max(1));
         let sy = f64::from(pic_h.max(1)) / f64::from(fh.max(1));
-        let lx = pic_x + ((f64::from(pos.x) - f64::from(pic.hot_x)) * sx).round() as i32;
-        let ly = pic_y + ((f64::from(pos.y) - f64::from(pic.hot_y)) * sy).round() as i32;
+        // `pos.x` and `pos.y` are the cursor image's top-left corner in guest pixels.
+        let lx = pic_x + (f64::from(pos.x) * sx).round() as i32;
+        let ly = pic_y + (f64::from(pos.y) * sy).round() as i32;
         let lw = (f64::from(pic.width) * sx).round().max(1.0) as i32;
         let lh = (f64::from(pic.height) * sy).round().max(1.0) as i32;
-        if let Some(buf) = self.captured_cursor.shm.upload_bgra(
-            shm,
-            qh,
-            pic.width,
-            pic.height,
-            pic.pitch,
-            &pic.pixels,
-            wayland_client::protocol::wl_shm::Format::Argb8888,
-        ) {
+
+        let needs_upload = !self.captured_cursor.visible || self.cursor_uploaded_gen != Some(cursor_gen);
+        let size_changed = self.cursor_last_size != Some((lw, lh));
+        let pos_changed = self.captured_cursor.last_pos != Some((lx, ly));
+
+        if !needs_upload && !size_changed && !pos_changed {
+            return false;
+        }
+        if pos_changed {
             self.captured_cursor.subsurface.set_position(lx, ly);
+            self.captured_cursor.last_pos = Some((lx, ly));
+        }
+        if needs_upload {
+            let Some(buf) = self.captured_cursor.shm.upload_cursor(shm, qh, pic) else {
+                return pos_changed;
+            };
             if let Some(vp) = &self.captured_cursor.viewport {
                 vp.set_destination(lw, lh);
             }
@@ -255,6 +291,15 @@ impl OverlayLayers {
             self.captured_cursor.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
             self.captured_cursor.surface.commit();
             self.captured_cursor.visible = true;
+            self.cursor_uploaded_gen = Some(cursor_gen);
+            self.cursor_last_size = Some((lw, lh));
+        } else if size_changed {
+            if let Some(vp) = &self.captured_cursor.viewport {
+                vp.set_destination(lw, lh);
+            }
+            self.captured_cursor.surface.commit();
+            self.cursor_last_size = Some((lw, lh));
         }
+        pos_changed
     }
 }

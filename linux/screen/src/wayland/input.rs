@@ -129,6 +129,14 @@ fn match_evdev_fallback(evdev: u32) -> Option<HostShortcut> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppliedCursor {
+    None,
+    Hidden,
+    Shape(Shape),
+    Guest(u64),
+}
+
 /// Manages Wayland seat devices, pointer lock, relative pointer, shortcut inhibition, and cursor.
 pub struct SeatInput {
     pub seat: Option<WlSeat>,
@@ -149,8 +157,9 @@ pub struct SeatInput {
     cursor_shm: ShmPool,
     pub custom_cursor: Option<CursorPicture>,
     pub cursor_hidden_by_guest: bool,
-    pub last_shape: Option<Shape>,
-    pub using_guest_cursor: bool,
+    cursor_gen: u64,
+    applied_cursor: AppliedCursor,
+    applied_enter_serial: u32,
 }
 
 impl SeatInput {
@@ -174,9 +183,24 @@ impl SeatInput {
             cursor_shm: ShmPool::new(),
             custom_cursor: None,
             cursor_hidden_by_guest: false,
-            last_shape: None,
-            using_guest_cursor: false,
+            cursor_gen: 0,
+            applied_cursor: AppliedCursor::None,
+            applied_enter_serial: 0,
         }
+    }
+
+    pub fn set_guest_cursor(&mut self, cursor: Option<CursorPicture>, hidden: bool) {
+        self.cursor_hidden_by_guest = hidden;
+        self.custom_cursor = cursor;
+        self.cursor_gen = self.cursor_gen.wrapping_add(1);
+    }
+
+    pub fn guest_cursor_gen(&self) -> u64 {
+        self.cursor_gen
+    }
+
+    pub fn invalidate_cursor(&mut self) {
+        self.applied_cursor = AppliedCursor::None;
     }
 
     pub fn bind_pointer<D>(
@@ -235,7 +259,7 @@ impl SeatInput {
         if let Some(locked) = self.locked_pointer.take() {
             locked.destroy();
         }
-        self.last_shape = None;
+        self.applied_cursor = AppliedCursor::None;
     }
 
     pub fn set_shortcuts_inhibited<D>(
@@ -259,10 +283,14 @@ impl SeatInput {
     }
 
     pub fn hide_pointer_cursor(&mut self) {
+        if self.applied_cursor == AppliedCursor::Hidden && self.applied_enter_serial == self.last_enter_serial
+        {
+            return;
+        }
         if let Some(ptr) = &self.pointer {
             ptr.set_cursor(self.last_enter_serial, None, 0, 0);
-            self.last_shape = None;
-            self.using_guest_cursor = false;
+            self.applied_cursor = AppliedCursor::Hidden;
+            self.applied_enter_serial = self.last_enter_serial;
         }
     }
 
@@ -270,13 +298,15 @@ impl SeatInput {
         if !self.pointer_inside {
             return;
         }
-        if self.last_shape == Some(shape) && !self.using_guest_cursor {
+        if self.applied_cursor == AppliedCursor::Shape(shape)
+            && self.applied_enter_serial == self.last_enter_serial
+        {
             return;
         }
         if let Some(dev) = &self.cursor_shape {
             dev.set_shape(self.last_enter_serial, shape);
-            self.last_shape = Some(shape);
-            self.using_guest_cursor = false;
+            self.applied_cursor = AppliedCursor::Shape(shape);
+            self.applied_enter_serial = self.last_enter_serial;
         }
     }
 
@@ -309,23 +339,21 @@ impl SeatInput {
             self.set_cursor_shape(Shape::Default);
             return;
         };
+        // Fast path: do not re-upload wl_shm or call set_cursor on every pointer motion event.
+        if self.applied_cursor == AppliedCursor::Guest(self.cursor_gen)
+            && self.applied_enter_serial == self.last_enter_serial
+        {
+            return;
+        }
         let Some(ptr) = &self.pointer else { return };
         let surf = self.cursor_surface.get_or_insert_with(|| compositor.create_surface(qh, ())).clone();
-        if let Some(buf) = self.cursor_shm.upload_bgra(
-            shm,
-            qh,
-            pic.width,
-            pic.height,
-            pic.pitch,
-            &pic.pixels,
-            wayland_client::protocol::wl_shm::Format::Argb8888,
-        ) {
+        if let Some(buf) = self.cursor_shm.upload_cursor(shm, qh, &pic) {
             surf.attach(Some(&buf), 0, 0);
             surf.damage_buffer(0, 0, pic.width as i32, pic.height as i32);
             surf.commit();
             ptr.set_cursor(self.last_enter_serial, Some(&surf), pic.hot_x, pic.hot_y);
-            self.last_shape = None;
-            self.using_guest_cursor = true;
+            self.applied_cursor = AppliedCursor::Guest(self.cursor_gen);
+            self.applied_enter_serial = self.last_enter_serial;
         }
     }
 }
