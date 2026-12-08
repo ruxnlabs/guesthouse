@@ -12,6 +12,9 @@
 //! - `hostdie`: exits 3 a second and a half after QEMU connects
 //! - `hoststuck`: stays when QEMU goes, so only SIGTERM ends it
 //! - `hostnomodes`: answers `modes` with an error, as a device that refuses the list
+//! - `hostkeep`: leaves a keeper's socket beside its own (`host.keep`, as the real one's `keep`)
+//!   and exits 3 a moment after QEMU connects; started with `--resume PATH`, as the agent starts
+//!   another in its place, it opens no socket and stays until it is ended
 #![allow(clippy::disallowed_methods)] // a stand-in for trying the agent, reading its own sockets
 
 #[path = "../fake_parent/mod.rs"]
@@ -28,7 +31,7 @@ const USAGE: &str = "pvg-host: usage: guesthouse-pvg-host --socket PATH [--contr
 pub fn main() {
     fake_parent::end_with_parent();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mut socket, mut control, mut frames) = (None, None, String::new());
+    let (mut socket, mut control, mut frames, mut resumed) = (None, None, String::new(), false);
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let mut value = || words.next().cloned().unwrap_or_default();
@@ -36,6 +39,10 @@ pub fn main() {
             "--socket" => socket = Some(value()),
             "--control" => control = Some(value()),
             "--frames" => frames = value(),
+            "--resume" => {
+                value();
+                resumed = true;
+            }
             "--modes" | "--name" => {
                 value();
             }
@@ -58,6 +65,7 @@ pub fn main() {
     let stuck = frames.contains("hoststuck");
     let dies = frames.contains("hostdie");
     let no_modes = frames.contains("hostnomodes");
+    let keeps = frames.contains("hostkeep");
 
     if let Some(control) = control {
         let _ = std::fs::remove_file(&control);
@@ -84,13 +92,26 @@ pub fn main() {
             }
         });
     }
+    if resumed {
+        // QEMU's connection is the keeper's to hand over: there is none to wait on here.
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
+    }
+    let keeper = std::path::Path::new(&socket).with_extension("keep");
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).expect("the device socket");
     for stream in listener.incoming().flatten() {
+        let keeper = keeper.clone();
         thread::spawn(move || {
             let mut stream = stream;
             if dies {
                 thread::sleep(Duration::from_millis(1500));
+                exit(3);
+            }
+            if keeps {
+                thread::sleep(Duration::from_millis(300));
+                std::mem::forget(UnixListener::bind(&keeper).expect("the keeper's socket"));
                 exit(3);
             }
             // Until QEMU lets go of the connection.

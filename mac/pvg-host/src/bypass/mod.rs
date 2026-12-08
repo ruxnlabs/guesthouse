@@ -220,6 +220,35 @@ impl Bypass {
         true
     }
 
+    /// A SETUP the process before this one was sent (`keep`), which this one takes the place of:
+    /// the guest's kernel block is in the state that process left it in, so nothing is read of
+    /// it. The guest's kernel is told that its helper has gone, as QEMU tells it when the
+    /// connection closes: helper_state GONE in the device page and Kosmodrom's vector. A kernel
+    /// driver that can sets its pages up anew and writes SETUP again, which starts the consumer
+    /// with the epoch after the one found here; one that cannot stays without Kosmodrom, as it
+    /// would have. `false` for another message.
+    pub fn left(&mut self, message: &[u8; MESSAGE_BYTES]) -> bool {
+        // kosm_device_page: helper_epoch and helper_state, its third and fourth words.
+        const EPOCH: usize = 8;
+        const STATE: usize = 12;
+        const HELPER_GONE: u32 = 2;
+        let Some(setup) = transport::setup(message) else { return false };
+        let Some(page) = memory::Window::new(&self.memory, setup.device_page, 16) else {
+            eprintln!("pvg-host: kosm: the device page the guest named is not its memory: nothing is told");
+            return true;
+        };
+        if let (Some(epoch), Some(state)) = (page.word(EPOCH), page.word(STATE)) {
+            self.epoch = epoch.load(Ordering::Acquire);
+            state.store(HELPER_GONE, Ordering::Release);
+        }
+        eprintln!(
+            "pvg-host: kosm: the helper of epoch {} has gone: the guest's kernel is told, and sets up anew if it can",
+            self.epoch
+        );
+        (self.raise)();
+        true
+    }
+
     /// The guest was reset: its pages are no longer Kosmodrom's.
     pub fn reset(&mut self) {
         self.running = None;
