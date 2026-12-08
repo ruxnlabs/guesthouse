@@ -1,7 +1,238 @@
 //! What the Storage area shows for one machine (the disk, extra disks, host drives, snapshots, copies, import), from what the app knows of it. Its actions
 //! are `actions/storage.rs`; the window's side is `shared/ui/src/areas/storage.rs`.
+//!
+//! What is greyed and why follows the GTK modules (`settings/disk.rs`, `extra_disks.rs`, `drives.rs`,
+//! `snapshots.rs`, `copies.rs`); sizes and snapshots come from the area's last read, never from here.
 
+use crate::actions::storage::{Read, is_off};
 use crate::app::{App, Entry};
-use guesthouse_ui::areas::storage::StorageArea;
+use guesthouse_app_core::auto_snapshot::NOT_FOR_THROWAWAY;
+use guesthouse_app_core::extra_disks::{can_have_extra_disks, can_mount_iso};
+use guesthouse_app_core::guest_driver_store::BEHIND;
+use guesthouse_app_core::machine::{Kind, MAX_DRIVES, Machine};
+use guesthouse_ui::areas::storage::{
+    AutoSnapshotVm, CopiesVm, DiscVm, DiskVm, DriveRowVm, DrivesVm, ExtraDiskVm, ExtraDisksVm, SnapshotRowVm,
+    SnapshotsVm, StorageArea,
+};
+use std::path::Path;
 
-pub fn fill(_app: &App, _entry: &Entry, _area: &mut StorageArea) {}
+const SHUT_DOWN_FIRST: &str = "Shut the VM down first.";
+const DISKS_SHORT: &str =
+    "Extra qcow2 disks for this machine. Snapshots and Throwaway keep to the main disk.";
+const DISKS_OFF_ONLY: &str = "Shut the VM down to change virtual disks.";
+const DISKS_INSTALLING: &str = "Virtual disks can be added once the install finishes.";
+const AT_MOST: &str = "A machine can have 3 drives at most.";
+const DRIVES_SHORT: &str = "Whole disks, for the guest alone";
+const DRIVES_INSTALLING: &str = "Drives can be added once Windows is installed.";
+const DRIVES_NEXT_START: &str = "Changes apply the next time the VM starts.";
+const SNAPSHOTS_SHORT: &str = "Kept inside the disk file";
+const AUTO_SHORT: &str = "Guesthouse keeps one of its own";
+const AUTO_DISK: &str = "This disk can't hold snapshots, as only a qcow2 disk can";
+const AUTO_BY: &str = "Taken by Guesthouse before a start";
+
+pub fn fill(app: &App, entry: &Entry, area: &mut StorageArea) {
+    let machine = &entry.machine;
+    let read = app.areas.storage.reads.get(&machine.id);
+    let off = is_off(&entry.status);
+    area.disk = Some(disk(machine, read, off));
+    area.copies = Some(copies(machine, read, off));
+    area.disc = (can_mount_iso(machine) || machine.macos()).then(|| disc(machine, off));
+    // Ubuntu's machine has no controller to put them on, and Android has no driver for one.
+    area.drives = (machine.kind != Kind::Linux && !machine.android()).then(|| drives(entry, read));
+    area.extra_disks = can_have_extra_disks(machine).then(|| extra_disks(machine, read, off));
+    // Ubuntu's are left out for now: a snapshot here keeps a firmware file, and it has none.
+    area.snapshots = (machine.kind != Kind::Linux).then(|| snapshots(machine, read, off));
+    area.asking = app
+        .areas
+        .storage
+        .asking
+        .as_ref()
+        .filter(|(about, _)| *about == machine.id)
+        .map(|(_, question)| question.clone());
+}
+
+fn disk(machine: &Machine, read: Option<&Read>, off: bool) -> DiskVm {
+    let size = read.and_then(|read| read.disk.clone());
+    let subtitle = match (&machine.system_drive, &size) {
+        (Some(drive), _) => format!("Starts from the drive {} of this PC", drive.id),
+        (None, None) => "Reading the disk".to_owned(),
+        (None, Some(Err(problem))) => problem.clone(),
+        (None, Some(Ok(gib))) if machine.disk_folder.is_empty() => format!("{gib} GiB"),
+        (None, Some(Ok(gib))) => format!("{gib} GiB in {}", machine.disk_folder),
+    };
+    // Android's data partition is sized when Android formats it, and isn't grown after.
+    let grow_shown = !machine.android() && machine.system_drive.is_none();
+    DiskVm {
+        title: if machine.android() { "Data Disk" } else { "Disk" }.to_owned(),
+        subtitle,
+        grow_shown,
+        can_grow: off && matches!(size, Some(Ok(_))),
+        why_not: (grow_shown && !off).then(|| "It can only grow while the VM is off.".to_owned()),
+    }
+}
+
+fn disc(machine: &Machine, off: bool) -> DiscVm {
+    let macos = machine.macos();
+    let plain = machine.kind == Kind::Plain;
+    let subtitle = match (machine.iso.is_empty(), macos, plain) {
+        (true, true, _) => "Removed, so the Mac boots from its disk",
+        (true, false, true) => "Empty, so the machine boots from its disk",
+        (true, false, false) => "Empty",
+        (false, true, _) => "Apple's installer, to remove once macOS is installed",
+        (false, false, _) => machine.iso.as_str(),
+    };
+    let why_not = if macos {
+        None
+    } else if machine.installing {
+        Some("The ISO can be changed once the install finishes.")
+    } else if !off {
+        Some("Shut the VM down to change the ISO.")
+    } else {
+        None
+    };
+    DiscVm {
+        title: if macos { "Installer" } else { "ISO" }.to_owned(),
+        subtitle: subtitle.to_owned(),
+        choose_shown: !macos,
+        can_choose: off && !machine.installing,
+        why_not: why_not.map(str::to_owned),
+        eject_label: if macos { "Remove" } else { "Eject" }.to_owned(),
+        can_eject: !machine.iso.is_empty() && !machine.installing,
+    }
+}
+
+fn full(machine: &Machine) -> bool {
+    machine.drives.len() + machine.extra_disks.len() >= MAX_DRIVES
+}
+
+fn drives(entry: &Entry, read: Option<&Read>) -> DrivesVm {
+    let machine = &entry.machine;
+    let running = !is_off(&entry.status);
+    let note = if machine.installing {
+        DRIVES_INSTALLING
+    } else if running {
+        DRIVES_NEXT_START
+    } else {
+        DRIVES_SHORT
+    };
+    let rows = machine
+        .drives
+        .iter()
+        .map(|drive| {
+            let host = read.and_then(|read| read.listed.iter().find(|host| host.id == drive.id));
+            let mut lines = vec![drive.id.clone()];
+            lines.extend(read.and_then(|read| read.notes.get(&drive.id).cloned()));
+            DriveRowVm {
+                id: drive.id.clone(),
+                title: host.map_or_else(|| drive.id.clone(), |host| host.title()),
+                subtitle: lines.join("\n"),
+                needs_access: read.is_some_and(|read| read.closed.contains(&drive.id)),
+            }
+        })
+        .collect();
+    DrivesVm {
+        note: note.to_owned(),
+        drives: rows,
+        can_add: !full(machine) && !machine.installing,
+        why_not: (full(machine) && !machine.installing).then(|| AT_MOST.to_owned()),
+    }
+}
+
+fn extra_disks(machine: &Machine, read: Option<&Read>, off: bool) -> ExtraDisksVm {
+    let note = if machine.installing {
+        DISKS_INSTALLING
+    } else if !off {
+        DISKS_OFF_ONLY
+    } else {
+        DISKS_SHORT
+    };
+    let editable = off && !machine.installing;
+    let disks = machine
+        .extra_disks
+        .iter()
+        .map(|disk| {
+            let name = Path::new(&disk.path)
+                .file_name()
+                .map_or_else(|| disk.path.clone(), |name| name.to_string_lossy().into_owned());
+            let size = read.and_then(|read| read.extra.get(&disk.path).copied());
+            let size_note = match size {
+                None => "Reading".to_owned(),
+                Some(None) => "Missing".to_owned(),
+                Some(Some(gib)) => format!("{gib} GiB"),
+            };
+            ExtraDiskVm {
+                title: format!("{name} ({size_note})"),
+                path: disk.path.clone(),
+                can_grow: editable && matches!(size, Some(Some(_))),
+                can_remove: off,
+            }
+        })
+        .collect();
+    ExtraDisksVm {
+        note: note.to_owned(),
+        disks,
+        can_add: editable && !full(machine),
+        why_not: (editable && full(machine)).then(|| AT_MOST.to_owned()),
+    }
+}
+
+fn snapshots(machine: &Machine, read: Option<&Read>, off: bool) -> SnapshotsVm {
+    let can_change = off && !machine.installing;
+    let why_not = if machine.installing {
+        Some("Windows has not finished installing.")
+    } else if !off {
+        Some(SHUT_DOWN_FIRST)
+    } else {
+        None
+    };
+    // Windows machines only: the other kinds have no change for it to be before.
+    let auto = (machine.kind == Kind::Windows).then(|| {
+        let why = if machine.throwaway {
+            Some(NOT_FOR_THROWAWAY)
+        } else {
+            read.filter(|read| !read.can_hold).map(|_| AUTO_DISK)
+        };
+        AutoSnapshotVm {
+            on: machine.auto_snapshot_on(),
+            can_change: why.is_none(),
+            subtitle: why.unwrap_or(AUTO_SHORT).to_owned(),
+        }
+    });
+    let snapshots = read.map(|read| {
+        read.snapshots
+            .iter()
+            .map(|(snapshot, when)| SnapshotRowVm {
+                tag: snapshot.tag.clone(),
+                name: snapshot.name.clone(),
+                subtitle: if snapshot.automatic { format!("{AUTO_BY}, {when}") } else { when.clone() },
+                automatic: snapshot.automatic,
+            })
+            .collect()
+    });
+    SnapshotsVm {
+        note: SNAPSHOTS_SHORT.to_owned(),
+        auto,
+        snapshots,
+        can_take: can_change,
+        why_not: why_not.map(str::to_owned),
+    }
+}
+
+fn copies(machine: &Machine, read: Option<&Read>, off: bool) -> CopiesVm {
+    let can = off && !machine.installing;
+    let why_not = if machine.installing {
+        Some("It has not finished installing.")
+    } else if !off {
+        Some(SHUT_DOWN_FIRST)
+    } else {
+        None
+    };
+    CopiesVm {
+        can,
+        why_not: why_not.map(str::to_owned),
+        throwaway: machine.throwaway,
+        clean_state_behind: read
+            .filter(|read| read.clean_behind && machine.throwaway)
+            .map(|_| BEHIND.to_owned()),
+    }
+}

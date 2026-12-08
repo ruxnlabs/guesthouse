@@ -1,2 +1,298 @@
 //! The Storage area's model tests: feed its `UiAction`s to `super::app_with`, look at
-//! `view_model::build`. `display.rs` is the pattern.
+//! `view_model::build`. `display.rs` is the pattern. Disks are real qcow2 files `qemu-img` makes in the
+//! scratch store; tasks (grow, snapshots, duplicate, export) are only seen asked for, never run.
+
+use super::{act, app_with, machines, run_jobs};
+use crate::actions::storage::{Read, keep_up};
+use crate::app::App;
+use guesthouse_app_core::machine::load;
+use guesthouse_app_core::snapshots::Snapshot;
+use guesthouse_app_core::tasks::{State, Status};
+use guesthouse_app_core::testing::Scratch;
+use guesthouse_ui::areas::storage::{StorageAction, StorageAsk, StorageField};
+use guesthouse_ui::{AppModel, PathKind, TabId, TextFieldId, UiAction};
+use std::process::Command;
+
+fn storage(action: StorageAction) -> UiAction {
+    UiAction::Storage(action)
+}
+
+/// A 1 GiB qcow2 disk for the Windows machine, where its file says its disk is.
+fn with_disk(scratch: &Scratch) -> App {
+    let app = app_with(scratch, machines(scratch));
+    let disk = app.entry("w11").unwrap().machine.disk.clone();
+    std::fs::create_dir_all(std::path::Path::new(&disk).parent().unwrap()).unwrap();
+    let made = Command::new("qemu-img").args(["create", "-q", "-f", "qcow2", &disk, "1G"]).status().unwrap();
+    assert!(made.success());
+    app
+}
+
+fn area(model: &AppModel, n: usize) -> &guesthouse_ui::areas::storage::StorageArea {
+    &model.machines[n].areas.storage
+}
+
+fn typed(app: &mut App, field: StorageField, value: &str) -> AppModel {
+    act(app, UiAction::TextChanged { field: TextFieldId::Storage(field), value: value.to_owned() })
+}
+
+#[test]
+fn the_disk_is_read_on_overview_and_its_size_shown() {
+    let scratch = Scratch::new();
+    let mut app = with_disk(&scratch);
+    let model = crate::view_model::build(&app);
+    assert_eq!(area(&model, 0).disk.as_ref().unwrap().subtitle, "Reading the disk");
+    keep_up(&mut app);
+    assert_eq!(app.jobs.whats(), ["read storage w11"]);
+    // A second look while it reads asks for nothing more.
+    keep_up(&mut app);
+    assert_eq!(app.jobs.whats().len(), 1);
+    run_jobs(&mut app);
+    let model = crate::view_model::build(&app);
+    let disk = area(&model, 0).disk.clone().unwrap();
+    assert_eq!(disk.subtitle, "1 GiB");
+    assert!(disk.can_grow && disk.grow_shown);
+    // Read once: nothing changed, so nothing is read again.
+    keep_up(&mut app);
+    assert!(app.jobs.whats().is_empty());
+    // Another tab reads nothing.
+    act(&mut app, UiAction::SelectTab(TabId::Network));
+    app.entry_mut("w11").unwrap().status.busy = true;
+    keep_up(&mut app);
+    assert!(app.jobs.whats().is_empty());
+}
+
+#[test]
+fn growing_the_disk_asks_its_size_then_launches_the_task() {
+    let scratch = Scratch::new();
+    let mut app = with_disk(&scratch);
+    keep_up(&mut app);
+    run_jobs(&mut app);
+    let model = act(&mut app, storage(StorageAction::AskGrowDisk));
+    assert_eq!(area(&model, 0).asking, Some(StorageAsk::Grow { path: None, smallest: 2, size: "2".into() }));
+    // Smaller than it is now is refused, and the question stays.
+    typed(&mut app, StorageField::Size, "1");
+    let model = act(&mut app, storage(StorageAction::Confirm));
+    assert!(model.toast.as_ref().unwrap().is_error);
+    assert!(area(&model, 0).asking.is_some());
+    typed(&mut app, StorageField::Size, "20");
+    let model = act(&mut app, storage(StorageAction::Confirm));
+    assert_eq!(area(&model, 0).asking, None);
+    assert!(app.jobs.whats().contains(&"grow w11".to_owned()), "{:?}", app.jobs.whats());
+}
+
+#[test]
+fn a_running_machine_s_storage_is_greyed_with_the_reason() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    app.entry_mut("w11").unwrap().status = Status { state: State::Running, ..Status::default() };
+    let model = crate::view_model::build(&app);
+    let area = area(&model, 0);
+    let disk = area.disk.as_ref().unwrap();
+    assert!(!disk.can_grow);
+    assert_eq!(disk.why_not.as_deref(), Some("It can only grow while the VM is off."));
+    let snapshots = area.snapshots.as_ref().unwrap();
+    assert!(!snapshots.can_take);
+    assert_eq!(snapshots.why_not.as_deref(), Some("Shut the VM down first."));
+    assert!(!area.copies.as_ref().unwrap().can);
+    let disc = area.disc.as_ref().unwrap();
+    assert!(!disc.can_choose);
+    assert_eq!(disc.why_not.as_deref(), Some("Shut the VM down to change the ISO."));
+    assert_eq!(area.extra_disks.as_ref().unwrap().note, "Shut the VM down to change virtual disks.");
+    // Drives can still change, for the next start.
+    let drives = area.drives.as_ref().unwrap();
+    assert!(drives.can_add);
+    assert_eq!(drives.note, "Changes apply the next time the VM starts.");
+}
+
+#[test]
+fn ubuntu_has_no_disc_drives_extra_disks_or_snapshots_as_in_the_gtk_app() {
+    let scratch = Scratch::new();
+    let app = app_with(&scratch, machines(&scratch));
+    let model = crate::view_model::build(&app);
+    let ubuntu = area(&model, 1);
+    assert!(ubuntu.disk.is_some() && ubuntu.copies.is_some());
+    assert!(ubuntu.disc.is_none() && ubuntu.drives.is_none());
+    assert!(ubuntu.extra_disks.is_none() && ubuntu.snapshots.is_none());
+}
+
+#[test]
+fn a_snapshot_is_named_then_taken_and_deleting_one_asks_first() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, storage(StorageAction::TakeSnapshot));
+    // No name, no snapshot.
+    act(&mut app, storage(StorageAction::Confirm));
+    assert!(app.jobs.whats().is_empty());
+    typed(&mut app, StorageField::SnapshotName, "Clean");
+    let model = act(&mut app, storage(StorageAction::Confirm));
+    assert_eq!(area(&model, 0).asking, None);
+    assert!(app.jobs.whats().contains(&"take_snapshot w11".to_owned()));
+    app.jobs.take();
+
+    let snapshot =
+        Snapshot { tag: "gh-1".into(), name: "Clean".into(), taken: 1_765_000_000, automatic: false };
+    let read = Read { snapshots: vec![(snapshot, "2025-12-06 06:46".into())], ..Read::default() };
+    app.areas.storage.reads.insert("w11".into(), read);
+    let model = crate::view_model::build(&app);
+    let rows = area(&model, 0).snapshots.as_ref().unwrap().snapshots.clone().unwrap();
+    assert_eq!(rows[0].name, "Clean");
+    let model = act(&mut app, storage(StorageAction::AskDeleteSnapshot("gh-1".into())));
+    let Some(StorageAsk::DeleteSnapshot { title, body, .. }) = area(&model, 0).asking.clone() else {
+        panic!("the question")
+    };
+    assert_eq!(title, "Delete Clean?");
+    assert!(body.contains("no longer go back"));
+    // Cancel leaves it.
+    act(&mut app, storage(StorageAction::Cancel));
+    assert!(app.jobs.whats().is_empty());
+    let model = act(&mut app, storage(StorageAction::AskGoBack("gh-1".into())));
+    let Some(StorageAsk::GoBack { body, .. }) = area(&model, 0).asking.clone() else {
+        panic!("the question")
+    };
+    assert!(body.contains("since 2025-12-06 06:46 is lost"));
+    act(&mut app, storage(StorageAction::Confirm));
+    assert_eq!(app.jobs.whats(), ["go_back w11"]);
+}
+
+#[test]
+fn an_extra_disk_is_made_attached_and_removed_with_its_file() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let model = act(&mut app, storage(StorageAction::AddDisk));
+    let Some(StorageAsk::AddDisk { size, .. }) = area(&model, 0).asking.clone() else {
+        panic!("the question")
+    };
+    assert_eq!(size, "50");
+    act(&mut app, storage(StorageAction::ChooseDiskFolder));
+    let request = crate::view_model::build(&app).path_request.expect("a chooser");
+    assert!(matches!(request.kind, PathKind::Open { folders: true, .. }));
+    let folder = scratch.path("extra");
+    std::fs::create_dir_all(&folder).unwrap();
+    act(&mut app, UiAction::PathsChosen { id: request.id, paths: vec![folder.clone()] });
+    typed(&mut app, StorageField::Size, "1");
+    act(&mut app, storage(StorageAction::CreateDisk));
+    assert_eq!(app.jobs.whats(), ["add disk w11"]);
+    run_jobs(&mut app);
+    assert_eq!(app.toast, None);
+    let disks = load(&app.context, "w11").unwrap().extra_disks;
+    assert_eq!(disks.len(), 1);
+    assert!(disks[0].path.starts_with(folder.to_str().unwrap()));
+    let path = disks[0].path.clone();
+    assert!(std::path::Path::new(&path).exists());
+    // The window shows it once the file is saved, and its size once it's read.
+    keep_up(&mut app);
+    run_jobs(&mut app);
+    let model = crate::view_model::build(&app);
+    let row = &area(&model, 0).extra_disks.as_ref().unwrap().disks[0];
+    assert!(row.title.ends_with("(1 GiB)"), "{}", row.title);
+
+    act(&mut app, storage(StorageAction::AskRemoveDisk(path.clone())));
+    act(&mut app, storage(StorageAction::RemoveDisk { delete: true }));
+    run_jobs(&mut app);
+    assert!(app.entry("w11").unwrap().machine.extra_disks.is_empty());
+    assert!(!std::path::Path::new(&path).exists());
+}
+
+#[test]
+fn only_an_iso_goes_in_the_drive() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, storage(StorageAction::ChooseIso));
+    let request = crate::view_model::build(&app).path_request.expect("a chooser");
+    let model =
+        act(&mut app, UiAction::PathsChosen { id: request.id, paths: vec![scratch.path("notes.txt")] });
+    let toast = model.toast.expect("said");
+    assert!(toast.is_error && toast.message.contains("is not an ISO"), "{}", toast.message);
+    assert!(app.jobs.whats().is_empty());
+
+    let iso = scratch.path("win.iso");
+    std::fs::write(&iso, b"not really").unwrap();
+    act(&mut app, storage(StorageAction::ChooseIso));
+    let request = crate::view_model::build(&app).path_request.expect("a chooser");
+    act(&mut app, UiAction::PathsChosen { id: request.id, paths: vec![iso.clone()] });
+    run_jobs(&mut app);
+    let model = crate::view_model::build(&app);
+    assert_eq!(area(&model, 0).disc.as_ref().unwrap().subtitle, iso.to_str().unwrap());
+    act(&mut app, storage(StorageAction::Eject));
+    run_jobs(&mut app);
+    assert!(load(&app.context, "w11").unwrap().iso.is_empty());
+}
+
+#[test]
+fn a_duplicate_says_its_cost_first_and_throwaway_comes_with_its_delete() {
+    let scratch = Scratch::new();
+    let mut app = with_disk(&scratch);
+    let model = act(&mut app, storage(StorageAction::Duplicate));
+    let Some(StorageAsk::Duplicate { cost, .. }) = area(&model, 0).asking.clone() else {
+        panic!("the question")
+    };
+    assert_eq!(cost, None);
+    // Delete It Once It Has Stopped only with Throwaway.
+    act(&mut app, storage(StorageAction::ToggleCopyDelete));
+    act(&mut app, storage(StorageAction::ToggleCopyThrowaway));
+    let model = act(&mut app, storage(StorageAction::ToggleCopyDelete));
+    let Some(StorageAsk::Duplicate { throwaway, delete, .. }) = area(&model, 0).asking.clone() else {
+        panic!("the question")
+    };
+    assert!(throwaway && delete);
+    run_jobs(&mut app);
+    let model = crate::view_model::build(&app);
+    match area(&model, 0).asking.clone() {
+        Some(StorageAsk::Duplicate { cost: Some(cost), name, .. }) => {
+            assert!(cost.contains("GiB"), "{cost}");
+            assert!(!name.is_empty());
+            act(&mut app, storage(StorageAction::Confirm));
+            assert!(app.jobs.whats().contains(&"duplicate w11".to_owned()));
+        }
+        // Where the scratch store can't hold a copy, why is said and the question goes.
+        None => assert!(model.toast.as_ref().unwrap().is_error),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn export_asks_where_and_import_takes_only_an_export() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, storage(StorageAction::Export));
+    let request = crate::view_model::build(&app).path_request.expect("a chooser");
+    let PathKind::Save { name, .. } = request.kind else { panic!("a save chooser") };
+    assert_eq!(name.as_deref(), Some("w11.guesthouse"));
+    act(&mut app, UiAction::PathsChosen { id: request.id, paths: Vec::new() });
+    assert!(app.jobs.whats().is_empty(), "cancelled");
+
+    act(&mut app, storage(StorageAction::Import));
+    let request = crate::view_model::build(&app).path_request.expect("a chooser");
+    let model = act(&mut app, UiAction::PathsChosen { id: request.id, paths: vec![scratch.path("w.iso")] });
+    assert!(model.toast.as_ref().unwrap().message.contains("is not a machine exported by Guesthouse"));
+    // A file that only looks like one: the import says why it couldn't, and nothing is added.
+    let fake = scratch.path("w.guesthouse");
+    std::fs::write(&fake, b"nope").unwrap();
+    act(&mut app, storage(StorageAction::Import));
+    let request = crate::view_model::build(&app).path_request.expect("a chooser");
+    let model = act(&mut app, UiAction::PathsChosen { id: request.id, paths: vec![fake] });
+    assert!(model.toast.as_ref().unwrap().message.starts_with("Importing the machine"));
+    assert_eq!(app.jobs.whats(), ["import"]);
+    run_jobs(&mut app);
+    let model = crate::view_model::build(&app);
+    assert!(model.toast.as_ref().unwrap().is_error);
+    assert_eq!(model.machines.len(), 2);
+}
+
+#[test]
+fn add_drive_lists_this_pc_s_drives_and_the_auto_snapshot_switch_saves() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let model = act(&mut app, storage(StorageAction::AddDrive));
+    assert_eq!(area(&model, 0).asking, Some(StorageAsk::AddDrive { offered: None }));
+    // Reads the PC's own list of disks; changes nothing.
+    run_jobs(&mut app);
+    let model = crate::view_model::build(&app);
+    assert!(matches!(area(&model, 0).asking, Some(StorageAsk::AddDrive { offered: Some(_) })));
+    act(&mut app, storage(StorageAction::Cancel));
+
+    let was = app.entry("w11").unwrap().machine.auto_snapshot_on();
+    act(&mut app, storage(StorageAction::ToggleAutoSnapshot));
+    run_jobs(&mut app);
+    assert_eq!(load(&app.context, "w11").unwrap().auto_snapshot, Some(!was));
+}
