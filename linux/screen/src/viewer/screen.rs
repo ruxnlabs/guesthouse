@@ -11,7 +11,7 @@ use super::overlay::{OverlayChoice, PerformanceOverlay};
 use super::own_screen::{ShownBy, add_see_through_style};
 use super::own_surface::OwnSurface;
 use super::pointer_lock::{PointerLock, pointer_lock};
-use super::screen_frame::ScreenFrame;
+use super::screen_frame::{ScreenFrame, room_pixels};
 use super::slot_hold::HeldFrame;
 use super::socket_frames::SocketFrames;
 use adw::prelude::*;
@@ -254,13 +254,13 @@ impl Screen {
         self.0.latest.borrow().as_ref().map(|texture| (texture.width(), texture.height()))
     }
 
-    /// The size of the room the picture has in the window, in the screen's own pixels. The picture
-    /// itself is only as large as the guest's frame fits in that.
+    /// The size of the room the picture has in the window, in the screen's own pixels: the frame's
+    /// own `room_pixels`, so that a guest at the size asked fills it. A frame of another size is only
+    /// as large as it fits in that.
     pub(super) fn picture_pixels(&self) -> Option<(u32, u32)> {
-        let room = self.widget();
+        let room = &self.0.aspect;
         let scale = room.native()?.surface()?.scale();
-        let side = |length: i32| (f64::from(length) * scale).round() as u32;
-        (room.width() > 0 && room.height() > 0).then(|| (side(room.width()), side(room.height())))
+        (room.width() > 0 && room.height() > 0).then(|| room_pixels(room.width(), room.height(), scale))
     }
 
     pub fn has_input(&self) -> bool {
@@ -469,7 +469,7 @@ impl Screen {
 
     fn show(&self, texture: gdk::Texture) {
         self.0.picture.set_paintable(Some(&texture));
-        self.0.aspect.set_ratio(f64::from(texture.width()) / f64::from(texture.height()));
+        self.0.aspect.set_frame_size(texture.width(), texture.height());
         self.0.spinner.set_visible(false);
         // One that takes the place of a frame still waiting to be drawn isn't one more on screen.
         if !self.0.waiting.replace(true) {
