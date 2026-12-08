@@ -167,11 +167,13 @@ pub fn free_slot(context: &Context) -> Option<Slot> {
 
 /// What a guest on an AMD card said of its GPU, which is also kept for its next start: see
 /// [`amd_says::learn`]. Before it says anything, a machine on Venus says why it is.
-fn amd_guest_gpu(context: &Context, machine: &Machine, run_folder: Option<&Path>) -> String {
+fn amd_guest_gpu(context: &Context, machine: &Machine, run_folder: Option<&Path>, learn: bool) -> String {
     let mode = amd_mode(context, machine);
     match run_folder.and_then(amd_says::read) {
         Some(says) => {
-            amd_says::learn(context, machine, mode, &says);
+            if learn {
+                amd_says::learn(context, machine, mode, &says);
+            }
             says.text(mode)
         }
         None => fallback_reason(context, machine)
@@ -188,6 +190,17 @@ pub fn status(context: &Context, machine: &Machine) -> Status {
 /// The same, for a machine whose QEMU was seen in a slot at the last look. While that process is
 /// going and has words the machine is running, whatever those words read as now.
 pub fn status_since(context: &Context, machine: &Machine, before: Option<(u8, Seen)>) -> Status {
+    status_looking(context, machine, before, true)
+}
+
+/// [`status_since`], and with `learn` false it writes nothing: what an AMD guest said of its GPU is
+/// not kept for its next start (`amd_says::learn`). For a look that must leave the store as it is.
+pub fn status_looking(
+    context: &Context,
+    machine: &Machine,
+    before: Option<(u8, Seen)>,
+    learn: bool,
+) -> Status {
     let mut found = what_is_running(context, machine, before);
     let folder = found.slot.map(|number| context.run_folder(Some(slots::number(number))));
     if found.state == State::Running
@@ -198,7 +211,7 @@ pub fn status_since(context: &Context, machine: &Machine, before: Option<(u8, Se
     if found.state == State::Running && machine.amd_card().is_some() {
         // A guest on an AMD card shows its desktop on QEMU's display, whatever its GPU does.
         found.plain_desktop = true;
-        found.guest_gpu = amd_guest_gpu(context, machine, folder.as_deref());
+        found.guest_gpu = amd_guest_gpu(context, machine, folder.as_deref(), learn);
     } else if found.state == State::Running && (machine.own_linux_gpu() || machine.wants_forwarded_gpu()) {
         let said = folder.as_deref().and_then(guest_says::read);
         found.guest_gpu = said.as_ref().map(guest_says::GuestSays::text).unwrap_or_default();

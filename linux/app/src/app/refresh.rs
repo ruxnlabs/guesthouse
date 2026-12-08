@@ -11,7 +11,7 @@ use guesthouse_app_core::process_stat::Seen;
 use guesthouse_app_core::processes::all_leftovers;
 use guesthouse_app_core::screen::thumbnail_file;
 use guesthouse_app_core::slots;
-use guesthouse_app_core::tasks::{State, Status, free_slot, is_paused, status_since};
+use guesthouse_app_core::tasks::{State, Status, free_slot, is_paused, status_looking};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::time::SystemTime;
@@ -66,7 +66,9 @@ pub struct Report {
 
 pub fn look(context: &Context, asked: Asked) -> Report {
     let Asked { machines, running_before, checked, pictures_before, writes_at_look, tidy } = asked;
-    let status = |machine: &Machine| status_since(context, machine, running_before.get(&machine.id).copied());
+    // A look-only run keeps nothing an AMD guest said for its next start.
+    let status =
+        |machine: &Machine| status_looking(context, machine, running_before.get(&machine.id).copied(), tidy);
     let statuses: BTreeMap<String, Status> =
         machines.iter().map(|machine| (machine.id.clone(), status(machine))).collect();
     let slot_of = |machine: &Machine| statuses[&machine.id].slot.map(slots::number);
