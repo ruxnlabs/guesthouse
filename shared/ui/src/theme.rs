@@ -341,6 +341,10 @@ impl Palette {
             (BackdropMode::Solid, _) => (1.0, 1.0, 1.0, 1.0, 1.0),
         };
 
+        // A sheet, a dialog, the palette and a menu are opaque on Linux: nothing blurs inside the
+        // window there, so at 0.90 the page under a sheet read through its rows. Windows keeps its own.
+        let modal_a = if cfg!(target_os = "linux") { 1.0 } else { modal_a };
+
         let (border_rgb, border_a, border_strong_a, hover_rgb, hover_a) = if t.is_dark {
             (0xffffff, 0.10, 0.18, 0xffffff, 0.08)
         } else {
@@ -446,6 +450,24 @@ mod tests {
     }
 
     #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sheets_are_opaque_over_a_see_through_window_on_linux() {
+        for backdrop in [BackdropMode::FrostedGlass, BackdropMode::Subtle] {
+            for flavor in [ThemeFlavor::Dark, ThemeFlavor::Light] {
+                let p = Palette::build(
+                    flavor,
+                    AccentColor::Blue,
+                    backdrop,
+                    &CustomThemeColors::default(),
+                    WindowAppearance::Dark,
+                );
+                assert_eq!(p.modal_bg.a, 1.0);
+                assert!(p.card_bg.a < 1.0);
+            }
+        }
+    }
+
     #[test]
     fn frosted_dark_maintains_legible_opacity() {
         let custom = CustomThemeColors::default();
