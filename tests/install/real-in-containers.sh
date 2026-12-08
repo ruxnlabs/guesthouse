@@ -5,7 +5,8 @@
 # names too and means these containers download them, and QEMU's bridge helper.
 #
 # Usage: tests/install/real-in-containers.sh RELEASE_FOLDER
-# ENGINE says which of docker and podman holds the images, and docker is the default.
+# ENGINE says which of docker and podman holds the images, and docker is the default. KVM=no leaves
+# /dev/kvm out, so no VM boots, as on a PC whose owner is using it.
 set -u
 
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -28,10 +29,12 @@ script_in() {
     "$ENGINE" exec "$@"
 }
 
-# What a desktop would have already, and these images don't, and GTK's display for a PC with none. The
-# user needs a name for sudo to take it, and some images have none for 1000.
+# What a desktop would have already, and these images don't, and an X server with no screen for the
+# app's window, with xwininfo to see it. The user needs a name for sudo to take it, and some images have
+# none for 1000. Vulkan's software driver comes from install.sh's own packages, as a PC with no driver
+# would get it.
 add_basics() {
-    as_root 'apt-get update -q && apt-get install -y -q --no-install-recommends xz-utils libgtk-4-bin sudo' >/dev/null &&
+    as_root 'apt-get update -q && apt-get install -y -q --no-install-recommends xz-utils xvfb xauth x11-utils sudo' >/dev/null &&
         as_root "getent passwd ${USER_ID%:*} >/dev/null || useradd -m -u ${USER_ID%:*} tester" &&
         as_root "printf '#${USER_ID%:*} ALL=(ALL:ALL) NOPASSWD: ALL\\n' >/etc/sudoers.d/guesthouse-test &&
             chmod 440 /etc/sudoers.d/guesthouse-test"
@@ -40,7 +43,7 @@ add_basics() {
 run_on() {
     local image=$1 plan devices=()
     name=guesthouse-real-$$
-    [ ! -e /dev/kvm ] || devices=(--device /dev/kvm)
+    [ ! -e /dev/kvm ] || [ "${KVM:-yes}" = no ] || devices=(--device /dev/kvm)
     printf '\n===== %s\n' "$image"
     "$ENGINE" run -d --rm --name "$name" "${devices[@]}" --security-opt label=disable \
         -v "$REPO:$REPO:ro" -v "$RELEASE:$RELEASE:ro" "$image" sleep "$LONGEST_SECONDS" >/dev/null || return 1
