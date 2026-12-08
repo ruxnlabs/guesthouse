@@ -394,8 +394,18 @@ tell_kde_about_icons() {
     dbus-send --session --type=signal /KIconLoader org.kde.KIconLoader.iconChanged int32:0 >/dev/null 2>&1 || true
 }
 
+# The screens' entry is rewritten by the screen when the program it names moves, so after an update
+# it may not be the one install.sh wrote. It's still ours while it's the screens' and names a program here.
+remove_screen_launcher() {
+    entry=$DATA_HOME/applications/io.github.xnixy.Guesthouse.Screen.desktop
+    [ -f "$entry" ] || return 0
+    grep -qx 'Name=Guesthouse Screen' "$entry" && grep -q "^Exec=$LIB_ROOT/" "$entry" || return 0
+    rm -f -- "$entry"
+}
+
 remove_program() {
     remove_entries "$MANIFEST"
+    remove_screen_launcher
     refresh_icons
     # A run killed outright can leave these behind, and only these scripts make them.
     for stale in "$LIB_ROOT"/.incoming.*; do
