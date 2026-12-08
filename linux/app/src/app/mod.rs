@@ -52,12 +52,19 @@ impl Entry {
     }
 }
 
-/// A message at the window's corner.
+/// A message at the window's corner. It goes by itself after `ticks_left` ticks of a second, as the
+/// GTK app's toasts do, or when it is clicked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toast {
     pub text: String,
     pub bad: bool,
+    pub ticks_left: u32,
 }
+
+/// How long a note and a problem stay, in seconds: the GTK app's `TOAST_SECONDS` and
+/// `PROBLEM_SECONDS`.
+pub const TOAST_TICKS: u32 = 6;
+pub const PROBLEM_TICKS: u32 = 10;
 
 /// What the main thread is asked to do with the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,14 +216,14 @@ impl App {
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
-        self.toast = Some(Toast { text: text.into(), bad: false });
+        self.toast = Some(Toast { text: text.into(), bad: false, ticks_left: TOAST_TICKS });
     }
 
     /// Tells the user about a failure, and leaves it in the log with the rest of the story.
     pub fn problem(&mut self, text: impl Into<String>) {
         let text = text.into();
         let _ = write_log(&self.context, &format!("app: {text}"));
-        self.toast = Some(Toast { text, bad: true });
+        self.toast = Some(Toast { text, bad: true, ticks_left: PROBLEM_TICKS });
     }
 
     pub fn entry(&self, id: &str) -> Option<&Entry> {

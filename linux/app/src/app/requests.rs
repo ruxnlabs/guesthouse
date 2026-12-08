@@ -162,6 +162,12 @@ impl App {
     }
 
     pub(super) fn tick(&mut self) {
+        if let Some(toast) = self.toast.as_mut() {
+            toast.ticks_left = toast.ticks_left.saturating_sub(1);
+            if toast.ticks_left == 0 {
+                self.toast = None;
+            }
+        }
         crate::actions::network::tick(self);
         if self.loaded && !self.watch.reading {
             self.look();
