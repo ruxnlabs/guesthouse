@@ -26,7 +26,8 @@ self=${APPIMAGE:-$here/AppRun}
 TAB=$(printf '\t')
 # What the loader exits with when a program's libraries aren't there, or are too old for it.
 CANT_LOAD=127
-# What the installer window exits with when someone chose a terminal. installer.rs says the same.
+# What the installer window exits with when the install is a terminal's: someone chose one, or no
+# window can open here. linux/app/src/installer/mod.rs says the same.
 IN_A_TERMINAL=75
 
 say() {
@@ -60,33 +61,18 @@ install_here() {
     sh "$payload/install.sh" "--payload=$payload" "$@"
 }
 
-# On a PC with no GTK or libadwaita yet, the window takes the AppImage's own, which are Ubuntu 24.04's.
-# GIO and GTK are kept from the PC's own modules, which were built for other versions of them, and it
-# draws without OpenGL, as the PC's OpenGL may lack what this GTK looks for, and the window doesn't need
-# it. The installer keeps all of this from what it starts, as the install adds the PC's own GTK.
-with_bundled_gtk() {
-    libs=$here/installer-libs
-    loaders=$(mktemp "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/guesthouse-loaders.XXXXXX")
-    sed "s|@INSTALLER_LIBS@|$libs|g" "$libs/loaders.cache" >"$loaders"
-    result=0
-    LD_LIBRARY_PATH=$libs/lib GDK_PIXBUF_MODULE_FILE=$loaders GIO_MODULE_DIR=$libs/gio-modules GTK_IM_MODULE=simple \
-        GSK_RENDERER=cairo GUESTHOUSE_BUNDLED_GTK=1 GUESTHOUSE_INSTALL_FROM=$payload "$payload/guesthouse-no-hdr" || result=$?
-    rm -f "$loaders"
-    return "$result"
-}
-
-# The app from inside the AppImage, as the installer: GUESTHOUSE_INSTALL_FROM tells it so. The build
-# with HDR needs GTK 4.16, so the other one is tried when it can't load, and then the AppImage's own
-# GTK. If even that can't load, a terminal install is what's left.
+# The app from inside the AppImage, as the installer: GUESTHOUSE_INSTALL_FROM tells it so. It draws with
+# the PC's own Vulkan. Where the PC lacks a library the window links (xkbcommon, XCB, Wayland's client),
+# it can't load, and it's tried again with the AppImage's own, Ubuntu 24.04's; the window keeps them from
+# install.sh and from the app it starts. Where no window can open here (no display, no Vulkan device) it
+# says so with the terminal's code before it draws anything, and a terminal install is what's left.
 open_installer() {
-    for program in guesthouse guesthouse-no-hdr; do
+    status=0
+    GUESTHOUSE_INSTALL_FROM=$payload "$payload/guesthouse" || status=$?
+    if [ "$status" -eq "$CANT_LOAD" ] && [ -d "$here/installer-libs/lib" ]; then
         status=0
-        GUESTHOUSE_INSTALL_FROM=$payload "$payload/$program" || status=$?
-        [ "$status" -eq "$CANT_LOAD" ] || break
-    done
-    if [ "$status" -eq "$CANT_LOAD" ] && [ -f "$here/installer-libs/loaders.cache" ]; then
-        status=0
-        with_bundled_gtk || status=$?
+        LD_LIBRARY_PATH=$here/installer-libs/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} \
+            GUESTHOUSE_INSTALL_FROM=$payload "$payload/guesthouse" || status=$?
     fi
     case $status in
         "$CANT_LOAD" | "$IN_A_TERMINAL") open_terminal "$self" install-then-open ;;
