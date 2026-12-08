@@ -135,7 +135,7 @@ pub fn render_overview(
         .overflow_y_scroll()
         .overflow_x_hidden()
         .rounded(px(8.0))
-        .bg(gpui::rgba(0x050507cc))
+        .bg(p.well_bg)
         .border_1()
         .border_color(p.border)
         .p(px(12.0))
