@@ -86,10 +86,12 @@ squashfuse-0.5.2.tar.gz https://github.com/vasi/squashfuse/archive/0.5.2.tar.gz 
 # Where the install window gets what it links on a PC that lacks it: xkbcommon and XCB, which the app
 # names, and Wayland's client, which GPUI opens itself. Ubuntu 24.04's, the oldest a release runs on.
 # Only the AppImage carries them, and AppRun only uses them when the app can't load without them. The
-# Vulkan loader and driver are always the PC's (HOST_LIBRARIES), and the fonts are the PC's own, which
-# GPUI reads from their folders with no library.
+# Vulkan loader and driver are always the PC's (HOST_LIBRARIES). A few fonts go too, which the window
+# adds to the PC's: GPUI finds those through fontconfig's configuration, and without it has none.
 INSTALLER_LIBS=installer-libs
 INSTALLER_OPENED=libwayland-client.so.0
+INSTALLER_FONTS="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
 
 # These stay the host's. The C library can't be mixed, and PipeWire's client must match its server.
 # OpenGL is the host's too: GBM and EGL are Mesa's, which has to match the host's kernel driver, and
@@ -705,7 +707,7 @@ stage_installer_libs() {
     [ -f "$program" ] || die "the install window is the app, so the app stage comes first."
     folder=$OUT/$INSTALLER_LIBS
     [ ! -d "$folder" ] || rm -rf "${folder:?}"
-    mkdir -p "$folder/lib"
+    mkdir -p "$folder/lib" "$folder/fonts"
     list=$folder/LIBRARIES.txt
     {
         printf '%s\n' "# What the AppImage's install window uses on a PC that lacks them. They aren't mine, and come"
@@ -731,7 +733,12 @@ stage_installer_libs() {
         chmod u+w "$folder/lib/$name"
         printf '%s %s\n' "$name" "$(library_package "$path" || echo unknown)" >>"$list"
     done
-    say "the install window's libraries are in $folder"
+    for font in $INSTALLER_FONTS; do
+        [ -f "$font" ] || die "$font isn't in this image, and the install window carries it."
+        cp "$font" "$folder/fonts/"
+        printf '%s %s\n' "${font##*/}" "$(library_package "$font" || echo unknown)" >>"$list"
+    done
+    say "the install window's libraries and fonts are in $folder"
 }
 
 # The payload's stage in one file that installs itself: the AppImage runtime, then the folder squashed.
