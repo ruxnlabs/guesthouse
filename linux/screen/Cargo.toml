@@ -3,7 +3,6 @@ name = "guesthouse-screen"
 description = "A machine's screen in a window of its own, and its app windows."
 version.workspace = true
 edition.workspace = true
-# GTK's bindings and guesthouse-app-core (rar-rs) need this.
 rust-version = "1.95"
 publish.workspace = true
 license.workspace = true
@@ -14,35 +13,39 @@ path = "src/main.rs"
 
 [features]
 default = ["hdr"]
-# HDR needs GTK 4.16 for a frame's colour. A build without it runs on GTK 4.14 and shows SDR only.
-hdr = ["gtk/v4_16"]
+# Kept for compatibility with existing build and packaging flags; HDR is native without GTK.
+hdr = []
 
 [dependencies]
 guesthouse-app-core.workspace = true
-# The UI. These are the oldest that do: what Ubuntu 24.04 has.
-adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
-gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
-# What the app remembers is a small JSON file.
-serde_json = "1"
 guesthouse-basics.workspace = true
-# What viewing from other devices looks like, and the words for it.
-guesthouse-remote-view-core.workspace = true
-# Progress from a thread to GTK's main loop, which glib no longer has a channel for.
-async-channel = "2"
-# The slot type that names a VM.
 guesthouse-daemon.workspace = true
-# Locking the pointer, the screen's own surface, and asking whether a monitor is in HDR: GTK has no
-# API for the Wayland protocols these take, so they're used directly, on GTK's own connection.
-gdk-wayland = { package = "gdk4-wayland", version = "0.11", features = ["wayland_crate"] }
+guesthouse-frame-socket.workspace = true
+guesthouse-remote-view-core.workspace = true
+# Event loop (epoll) and Wayland integration.
+calloop = { version = "0.13", features = ["signals"] }
+calloop-wayland-source = "0.3"
+# Wayland client and protocols (zero GTK/GLib).
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
-# How frames arrive.
-guesthouse-frame-socket.workspace = true
-# Reading a shared buffer and passing QEMU a socket, without `unsafe`.
-rustix = { version = "1", features = ["fs", "net"] }
-# The screen and app windows let go of what they hold down in the guest on SIGTERM and SIGINT.
-# glib's own main loop takes the signals, as nothing else here may install a handler.
-glib-unix = "0.22"
+# X11 client (dynamic libxcb for VK_KHR_xcb_surface) and extensions.
+x11rb = { version = "0.13", features = ["dl-libxcb", "randr", "render", "shm", "xfixes", "xinput"] }
+# Dynamic Vulkan loader (libvulkan.so.1) for X11, Wayland fallback, and hybrid GPU offload.
+ash = "0.38"
+# Software painter for the floating pill bar, menus, toasts, HUD, and opening dialog.
+tiny-skia = "0.11"
+fontdue = "0.9"
+# Keyboard state for host shortcuts and keymap handling.
+xkbcommon = { version = "0.8", features = ["wayland", "x11"] }
+# Pure-Rust D-Bus for single-instance handoff, portals, Mutter HDR fallback, and QEMU display.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api", "p2p"] }
+# Shared memory, PNG thumbnails, serialization, and OS primitives.
+memmap2 = "0.9"
+png = "0.17"
+rustix = { version = "1", features = ["event", "fs", "mm", "net", "process", "shm"] }
+serde_json = "1"
+libc = "0.2"
 
 [lints]
 workspace = true

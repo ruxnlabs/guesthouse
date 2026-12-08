@@ -1,0 +1,258 @@
+//! Frames from the daemon's frame socket, event-driven on `calloop` (zero polling, zero GTK).
+
+use super::guest_cursor::CursorPicture;
+use super::ring::Buffers;
+use super::{CursorUpdate, FrameSource, SlotFrame};
+use guesthouse_frame_socket::{
+    CursorMove, Format, Frame, FrameSocket, Hello, Light, Message, Packet, Release, SOCKET_NAME,
+};
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::path::Path;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
+
+pub const LINEAR: u64 = 0;
+const COPYABLE: [u32; 2] = [u32::from_le_bytes(*b"XR24"), u32::from_le_bytes(*b"AR24")];
+pub const HDR_FORMAT: Format = Format { fourcc: u32::from_le_bytes(*b"XB30"), modifier: LINEAR };
+
+pub struct SocketFrames {
+    socket: FrameSocket,
+    buffers: Option<Buffers>,
+    finished: Sender<Release>,
+    releases: Receiver<Release>,
+    release_wake: Option<calloop::ping::Ping>,
+    unshown: Option<(Frame, Instant)>,
+    alive: bool,
+    light: Option<Light>,
+    cursor: Option<CursorPicture>,
+    cursor_at: Option<CursorMove>,
+    cursor_changed: bool,
+}
+
+/// Formats to offer in `Hello`, prioritizing SDR desktop and HDR formats and filtering tiles when off.
+pub fn build_formats(offered: Vec<Format>, in_memory: bool, tiles: bool) -> Vec<Format> {
+    if in_memory {
+        return COPYABLE.map(|fourcc| Format { fourcc, modifier: LINEAR }).to_vec();
+    }
+    in_order(layouts(offered, tiles))
+}
+
+fn layouts(offered: Vec<Format>, tiles: bool) -> Vec<Format> {
+    offered.into_iter().filter(|format| tiles || format.modifier == LINEAR).collect()
+}
+
+fn in_order(offered: Vec<Format>) -> Vec<Format> {
+    let hdr = (cfg!(feature = "hdr") && offered.contains(&HDR_FORMAT)).then_some(HDR_FORMAT);
+    let desktop = |format: &Format| {
+        COPYABLE.contains(&format.fourcc) || (hdr.is_some() && format.fourcc == HDR_FORMAT.fourcc)
+    };
+    let (usual, others): (Vec<Format>, Vec<Format>) = offered.into_iter().partition(desktop);
+    let linear = COPYABLE.map(|fourcc| Format { fourcc, modifier: LINEAR });
+    let mut all = linear.to_vec();
+    all.extend(hdr);
+    let rest = usual.into_iter().chain(others);
+    all.extend(rest.filter(|format| !linear.contains(format) && *format != HDR_FORMAT));
+    all
+}
+
+impl SocketFrames {
+    pub fn connect(
+        run_folder: &Path,
+        offered_formats: Vec<Format>,
+        refresh_millihertz: u32,
+        peak_nits: u32,
+        in_memory: bool,
+        tiles: bool,
+        release_wake: Option<calloop::ping::Ping>,
+    ) -> io::Result<Self> {
+        let socket = FrameSocket::connect(&run_folder.join(SOCKET_NAME))?;
+        let hello = Hello {
+            formats: build_formats(offered_formats, in_memory, tiles),
+            refresh_millihertz,
+            peak_nits,
+            wants_memory: in_memory,
+        };
+        socket.send(&Message::Hello(hello), &[])?;
+        socket.send(&Message::CursorWanted, &[])?;
+        socket.set_nonblocking(true)?;
+        let (finished, releases) = channel();
+        Ok(Self {
+            socket,
+            buffers: None,
+            finished,
+            releases,
+            release_wake,
+            unshown: None,
+            alive: true,
+            light: None,
+            cursor: None,
+            cursor_at: None,
+            cursor_changed: false,
+        })
+    }
+
+    fn release(&mut self, generation: u32, slot: u32) {
+        let message = Message::Release(Release { generation, slot });
+        if self.socket.send(&message, &[]).is_err() {
+            self.alive = false;
+        }
+    }
+
+    pub fn send_releases(&mut self) {
+        while let Ok(release) = self.releases.try_recv() {
+            self.release(release.generation, release.slot);
+        }
+    }
+
+    pub fn catch_up(&mut self) {
+        self.send_releases();
+        let Some(newest) = self.take_messages() else { return };
+        if let Some((older, _)) = self.unshown.replace(newest) {
+            self.release(older.generation, older.slot);
+        }
+    }
+
+    fn take_messages(&mut self) -> Option<(Frame, Instant)> {
+        let mut newest: Option<(Frame, Instant)> = None;
+        loop {
+            match self.socket.receive() {
+                Ok(None) => return newest,
+                Ok(Some(Packet { message: Message::Ring(ring), fds })) => {
+                    self.buffers = Buffers::new(&ring, fds);
+                    newest = None;
+                }
+                Ok(Some(Packet { message: Message::CursorShape(shape), fds })) => {
+                    self.cursor = fds.into_iter().next().and_then(|file| CursorPicture::read(&shape, file));
+                    self.cursor_changed = true;
+                }
+                Ok(Some(Packet { message: Message::CursorMove(position), .. })) => {
+                    let shown = self.cursor_at.is_some_and(|before| before.visible);
+                    self.cursor_changed |= shown != position.visible;
+                    self.cursor_at = Some(position);
+                }
+                Ok(Some(Packet { message: Message::Light(light), .. })) => {
+                    self.light = Some(light);
+                }
+                Ok(Some(Packet { message: Message::Frame(frame), .. })) => {
+                    if self.light.is_some_and(|light| light.slot != frame.slot) {
+                        self.light = None;
+                    }
+                    if let Some((older, _)) = newest.replace((frame, Instant::now())) {
+                        self.release(older.generation, older.slot);
+                    }
+                }
+                Ok(Some(_)) => {}
+                Err(_) => {
+                    self.alive = false;
+                    return newest;
+                }
+            }
+        }
+    }
+
+    /// Takes the newest slot along with the timestamp when the packet was read from the socket.
+    pub fn newest_slot_timed(&mut self) -> Option<(SlotFrame, Instant)> {
+        self.catch_up();
+        let (frame, received_at) = self.unshown.take()?;
+        let Some(file) = self.buffers.as_ref().and_then(|buffers| buffers.slot(&frame)) else {
+            self.release(frame.generation, frame.slot);
+            return None;
+        };
+        let finished = self.finished.clone();
+        let wake = self.release_wake.clone();
+        let released = Release { generation: frame.generation, slot: frame.slot };
+        let release = Box::new(move || {
+            let _ = finished.send(released);
+            if let Some(ping) = wake {
+                ping.ping();
+            }
+        });
+        let (generation, slot) = (frame.generation, frame.slot);
+        Some((SlotFrame { file, descriptor: frame.descriptor, generation, slot, release }, received_at))
+    }
+}
+
+impl FrameSource for SocketFrames {
+    fn newest_slot(&mut self) -> Option<SlotFrame> {
+        self.newest_slot_timed().map(|(s, _)| s)
+    }
+
+    fn keep_up(&mut self) {
+        self.catch_up();
+    }
+
+    fn alive(&self) -> bool {
+        self.alive
+    }
+
+    fn wake_fd(&self) -> Option<BorrowedFd<'_>> {
+        Some(self.socket.as_fd())
+    }
+
+    fn sdr_white_nits(&self) -> Option<u32> {
+        self.light.map(|light| light.sdr_white_nits)
+    }
+
+    fn drawn_cursor(&self) -> Option<(CursorPicture, CursorMove)> {
+        let position = self.cursor_at.filter(|position| position.visible)?;
+        Some((self.cursor.clone()?, position))
+    }
+
+    fn take_cursor_update(&mut self) -> Option<CursorUpdate> {
+        if !std::mem::take(&mut self.cursor_changed) {
+            return None;
+        }
+        match (&self.cursor, self.cursor_at) {
+            (_, Some(position)) if !position.visible => Some(CursorUpdate::Hidden),
+            (Some(cursor), _) => Some(CursorUpdate::Picture(cursor.clone())),
+            (None, _) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn format(name: &[u8; 4], modifier: u64) -> Format {
+        Format { fourcc: u32::from_le_bytes(*name), modifier }
+    }
+
+    #[test]
+    fn what_every_guest_can_send_comes_first() {
+        let found = in_order(vec![format(b"NV12", 0), format(b"XR24", 7)]);
+        assert_eq!(found[0], format(b"XR24", LINEAR));
+        assert_eq!(found[1], format(b"AR24", LINEAR));
+    }
+
+    #[test]
+    #[cfg(feature = "hdr")]
+    fn hdr_is_offered_only_by_a_display_that_has_it() {
+        assert!(!in_order(vec![format(b"XR24", 0)]).contains(&HDR_FORMAT));
+        let found = in_order(vec![format(b"NV12", 0), HDR_FORMAT]);
+        assert_eq!(found[2], HDR_FORMAT);
+        assert_eq!(found.iter().filter(|format| **format == HDR_FORMAT).count(), 1);
+    }
+
+    #[test]
+    fn tiled_layouts_are_left_out_when_they_arent_wanted() {
+        let offered = vec![format(b"XR24", 7), HDR_FORMAT, format(b"XB30", 7)];
+        assert_eq!(layouts(offered.clone(), true), offered);
+        assert_eq!(layouts(offered, false), vec![HDR_FORMAT]);
+    }
+
+    #[test]
+    fn hdr_with_a_tiled_layout_is_not_enough() {
+        assert!(!in_order(vec![format(b"XB30", 7)]).contains(&HDR_FORMAT));
+    }
+
+    #[test]
+    #[cfg(feature = "hdr")]
+    fn hdr_in_tiles_comes_before_formats_no_desktop_uses() {
+        let found = in_order(vec![format(b"NV12", 0), format(b"XB30", 7), HDR_FORMAT]);
+        let tiled = found.iter().position(|found| *found == format(b"XB30", 7));
+        let video = found.iter().position(|found| *found == format(b"NV12", 0));
+        assert!(tiled < video);
+    }
+}

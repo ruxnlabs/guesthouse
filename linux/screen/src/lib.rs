@@ -1,17 +1,19 @@
-//! A machine's screen in a window of its own (`guesthouse-screen NAME`), and its app windows
-//! (`guesthouse-screen --app-windows NAME`, `--app NAME PROGRAM`). The GTK pieces the app shares with
-//! it are here too, while the app is GTK. What the app asks of a screen, and learns about it, is
-//! `guesthouse_app_core::screen`, with no toolkit in it.
-//!
-//! What the screen does is in `guesthouse-app-core`, and anything slow goes to a thread through
-//! [`common::in_background`] or to a task, so nothing can hold up the window.
+//! Pure-Rust Linux screen viewer (`guesthouse-screen`) and Wayland `app_windows` viewer.
+//! Zero GTK / Adwaita / GLib / Cairo / Pango dependencies.
 
-pub mod application;
-pub mod common;
-pub mod gdk_flags;
+pub mod app_windows;
+pub mod bar_paint;
+pub mod bar_state;
+pub mod bench;
+pub mod bus;
+pub mod frames;
 pub mod gpu_reset;
 pub mod icons;
-pub mod rows;
+pub mod probe;
+pub mod screen_id;
+pub mod session;
+pub mod size;
 pub mod theme;
-pub mod viewer;
-pub mod window;
+pub mod vulkan;
+pub mod wayland;
+pub mod x11;

@@ -1,0 +1,663 @@
+//! Backend-agnostic guest screen session: input forwarding, capture state, frame routing,
+//! window-size negotiation, clipboard/files workers, performance overlay sampler, and thumbnails.
+
+pub mod capture_state;
+pub mod clipboard_worker;
+pub mod files_worker;
+pub mod window_size;
+
+use crate::bar_state::BarState;
+use crate::bench::LatencyTracker;
+use crate::frames::dbus_frames::DbusFrames;
+use crate::frames::forwarded_frames::ForwardedFrames;
+use crate::frames::socket_frames::SocketFrames;
+use crate::frames::{
+    CpuFrame, FrameRoute, FrameSource, SlotFrame, encode_thumbnail_bgra, thumbnail_from_slot,
+};
+use crate::theme;
+use capture_state::{Capture, Step};
+use clipboard_worker::ClipboardWorker;
+use files_worker::{FileEvent, FileLink};
+use guesthouse_app_core::app_windows::modes::{ScreenMark, mark_screen};
+use guesthouse_app_core::context::Context;
+use guesthouse_app_core::forwarded_input::ForwardedInput;
+use guesthouse_app_core::gpu_sample::{SAMPLE_INTERVAL, Sampler};
+use guesthouse_app_core::host_sensors::{HostSensors, sensors_file};
+use guesthouse_app_core::input::{Guest, INPUT_SOCKET, MOUSE, TABLET, TABLET_RANGE};
+use guesthouse_app_core::library::save_thumbnail;
+use guesthouse_app_core::log::write_log;
+use guesthouse_app_core::machine::{Kind, Machine};
+use guesthouse_app_core::overlay;
+use guesthouse_app_core::remote_view;
+use guesthouse_app_core::screen::app_request::{AppRequest, ask_app};
+use guesthouse_app_core::screen::keys::{CAPTURE_KEYS, FULLSCREEN_KEYS, shortcuts_on_focus};
+use guesthouse_app_core::screen::open_mark::OpenMark;
+use guesthouse_app_core::screen_gpu::{machine_card, memory_frames};
+use guesthouse_app_core::settings::{read_prefs, write_prefs};
+use guesthouse_app_core::tasks::{State, launch, slot_of, status as vm_status};
+use guesthouse_app_core::vm_args::{DISPLAY_SOCKET, FORWARDED_INPUT_SOCKET};
+use guesthouse_basics::theme::ThemePalette;
+use guesthouse_basics::window_state::SavedWindow;
+use guesthouse_frame_socket::Format;
+use guesthouse_remote_view_core::wording::only_notice;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+use window_size::WindowSize;
+
+const WHEEL_STEPS_MOST: f64 = 30.0;
+const WHEEL_STEP_PIXELS: f64 = 15.0;
+const THUMBNAIL_WIDTH: usize = 256;
+const THUMBNAIL_EVERY: Duration = Duration::from_secs(30);
+
+/// Translates Linux evdev mouse button code to QEMU QMP button name.
+pub fn evdev_button_name(code: u32) -> Option<&'static str> {
+    match code {
+        0x110 => Some("left"),
+        0x111 => Some("right"),
+        0x112 => Some("middle"),
+        0x113 => Some("side"),
+        0x114 => Some("extra"),
+        _ => None,
+    }
+}
+
+/// Translates X11 button number (1..=9) to QEMU QMP button name.
+pub fn x11_button_name(button: u8) -> Option<&'static str> {
+    match button {
+        1 => Some("left"),
+        2 => Some("middle"),
+        3 => Some("right"),
+        8 => Some("side"),
+        9 => Some("extra"),
+        _ => None,
+    }
+}
+
+pub fn shortcuts_go_to_guest(focused: bool, on_focus: bool, captured: bool) -> bool {
+    focused && (on_focus || captured)
+}
+
+pub fn wheel_steps(rest: &mut f64, turned: f64, in_pixels: bool) -> i32 {
+    let turned = if in_pixels { turned / WHEEL_STEP_PIXELS } else { turned };
+    if !turned.is_finite() {
+        return 0;
+    }
+    let sum = (*rest + turned).clamp(-WHEEL_STEPS_MOST, WHEEL_STEPS_MOST);
+    let steps = sum.trunc();
+    *rest = sum - steps;
+    steps as i32
+}
+
+pub struct ScreenSession {
+    pub context: Arc<Context>,
+    pub machine: Machine,
+    pub known: Machine,
+    pub opened: SavedWindow,
+    pub _open_mark: Option<OpenMark>,
+    pub _screen_mark: Option<ScreenMark>,
+    pub run_folder: PathBuf,
+    pub route: FrameRoute,
+    pub direct_frames: bool,
+    pub memory_frames: bool,
+    pub tiles_failed: bool,
+    pub tiles_offered: bool,
+    pub memory_offered: bool,
+    pub guest_card_pci: String,
+    pub gpu_socket: Option<SocketFrames>,
+    pub forwarded_frames: Option<ForwardedFrames>,
+    pub qemu_display: Option<DbusFrames>,
+    pub guest_input: Option<Guest>,
+    pub forwarded_input: Option<ForwardedInput>,
+    pub keys_down: BTreeSet<u32>,
+    pub buttons_down: BTreeSet<&'static str>,
+    pub last_pointer: Option<(i64, i64)>,
+    pub pointer_held: bool,
+    pub pointer_missed: Option<(f64, f64)>,
+    pub wheel_rest: f64,
+    pub capture: Capture,
+    pub focused: bool,
+    pub frame_size: Option<(i32, i32)>,
+    pub frames_shown: u64,
+    pub overlay_sampler: Option<Sampler>,
+    pub overlay_last: (u64, Instant),
+    pub window_size: Option<WindowSize>,
+    pub clipboard: Option<ClipboardWorker>,
+    pub files: Option<Arc<FileLink>>,
+    pub bar: BarState,
+    pub palette: ThemePalette,
+    pub bench: LatencyTracker,
+    pub last_thumbnail: Instant,
+    pub last_cpu_frame: Option<CpuFrame>,
+    pub last_thumbnail_png: Option<Vec<u8>>,
+    pub running: bool,
+    pub remote_view_checked: Instant,
+    pub button_layout: Option<String>,
+}
+
+impl ScreenSession {
+    pub fn new(
+        context: Arc<Context>,
+        machine: Machine,
+        opened: SavedWindow,
+        open_mark: Option<OpenMark>,
+        button_layout: Option<String>,
+        clipboard_tx: calloop::channel::Sender<String>,
+        files_tx: calloop::channel::Sender<FileEvent>,
+    ) -> Self {
+        let prefs = read_prefs(&context);
+        let palette = theme::palette_from_prefs(&prefs);
+        let slot = slot_of(&context, &machine);
+        let run_folder = context.run_folder(slot);
+        let screen_mark = slot.and_then(|s| mark_screen(&context, s).ok().flatten());
+        let route = FrameRoute::of(&machine);
+        let direct_frames = machine.direct_frames();
+        let guest_card_pci = machine_card(&context, &machine);
+        let mem = machine.has_gpu() && memory_frames(&context, &machine);
+        let buttons = theme::pill_buttons(button_layout.as_deref(), false);
+        let mut bar = BarState::new(machine.name.clone(), machine.overlay, machine.bar_hides(), buttons);
+        bar.hint = format!("{CAPTURE_KEYS} captures mouse · {FULLSCREEN_KEYS} fullscreen");
+        let overlay_sampler = machine.overlay.then(|| {
+            let path = sensors_file(&context, &machine);
+            Sampler::start(Box::new(move || HostSensors::open_at(&path)), SAMPLE_INTERVAL)
+        });
+        let window_size = if machine.kind == Kind::Windows {
+            WindowSize::new(context.clone(), machine.clone(), slot)
+        } else {
+            None
+        };
+        let clipboard = if machine.clipboard && machine.kind == Kind::Windows {
+            Some(ClipboardWorker::start(context.clone(), machine.clone(), slot, clipboard_tx))
+        } else {
+            None
+        };
+        let files = if machine.kind == Kind::Windows {
+            Some(FileLink::new(context.clone(), machine.clone(), slot, files_tx))
+        } else {
+            None
+        };
+        let known = machine.clone();
+        Self {
+            context,
+            machine,
+            known,
+            opened,
+            _open_mark: open_mark,
+            _screen_mark: screen_mark,
+            run_folder,
+            route,
+            direct_frames,
+            memory_frames: mem,
+            tiles_failed: false,
+            tiles_offered: false,
+            memory_offered: mem,
+            guest_card_pci,
+            gpu_socket: None,
+            forwarded_frames: None,
+            qemu_display: None,
+            guest_input: None,
+            forwarded_input: None,
+            keys_down: BTreeSet::new(),
+            buttons_down: BTreeSet::new(),
+            last_pointer: None,
+            pointer_held: false,
+            pointer_missed: None,
+            wheel_rest: 0.0,
+            capture: Capture::Off,
+            focused: false,
+            frame_size: None,
+            frames_shown: 0,
+            overlay_sampler,
+            overlay_last: (0, Instant::now()),
+            window_size,
+            clipboard,
+            files,
+            bar,
+            palette,
+            bench: LatencyTracker::default(),
+            last_thumbnail: Instant::now(),
+            last_cpu_frame: None,
+            last_thumbnail_png: None,
+            running: true,
+            remote_view_checked: Instant::now(),
+            button_layout,
+        }
+    }
+
+    pub fn log(&self, text: &str) {
+        let _ = write_log(&self.context, text);
+    }
+
+    pub fn remember_pref(&self, fields: Value) {
+        if let Value::Object(map) = fields {
+            let _ = write_prefs(&self.context, map);
+        }
+    }
+
+    pub fn save_machine(&mut self) {
+        match self.machine.save_changes(&self.context, &self.known) {
+            Ok(saved) => {
+                self.known = saved.clone();
+                self.machine = saved;
+            }
+            Err(err) => {
+                self.log(&format!("screen: {}", err.0));
+                self.bar.show_toast(err.0, true, Instant::now());
+            }
+        }
+    }
+
+    pub fn shortcuts_on_focus(&self) -> bool {
+        shortcuts_on_focus(&read_prefs(&self.context))
+    }
+
+    pub fn should_inhibit_shortcuts(&self) -> bool {
+        shortcuts_go_to_guest(self.focused, self.shortcuts_on_focus(), self.capture.held())
+    }
+
+    /// Connects or checks guest QMP input, forwarded input, and QEMU D-Bus display.
+    pub fn follow_guest(&mut self, qemu_wake: Option<calloop::ping::Ping>) {
+        if self.guest_input.as_ref().is_some_and(|g| !g.alive()) {
+            self.guest_input = None;
+        }
+        if self.guest_input.is_none()
+            && let Ok(guest) = Guest::connect(&self.run_folder.join(INPUT_SOCKET))
+        {
+            self.guest_input = Some(guest);
+        }
+        if self.route == FrameRoute::Forwarded {
+            if self.forwarded_input.as_ref().is_some_and(|f| !f.alive()) {
+                self.forwarded_input = None;
+            }
+            if self.forwarded_input.is_none()
+                && let Ok(input) = ForwardedInput::connect(&self.run_folder.join(FORWARDED_INPUT_SOCKET))
+            {
+                self.forwarded_input = Some(input);
+            }
+            if self.forwarded_frames.as_ref().is_some_and(|f| !f.alive()) {
+                self.forwarded_frames = None;
+            }
+            if self.forwarded_frames.is_none()
+                && let Ok(src) = ForwardedFrames::connect(&self.run_folder)
+            {
+                self.forwarded_frames = Some(src);
+            }
+        }
+        if self.route == FrameRoute::QemuDisplay
+            || (self.gpu_socket.is_none() && self.forwarded_frames.is_none())
+        {
+            if self.qemu_display.as_ref().is_some_and(|q| !q.alive()) {
+                self.qemu_display = None;
+            }
+            if self.qemu_display.is_none() {
+                let path = self.run_folder.join(DISPLAY_SOCKET);
+                if path.exists() {
+                    self.qemu_display = Some(DbusFrames::connect(path, qemu_wake));
+                }
+            }
+        }
+    }
+
+    /// Attempts to connect `SocketFrames` if `route == FrameSocket` and not yet connected.
+    /// Returns `true` if a new connection was just established (caller should register its fd on calloop).
+    pub fn connect_frame_socket(
+        &mut self,
+        offered_formats: Vec<Format>,
+        refresh_millihertz: u32,
+        peak_nits: u32,
+        wants_tiles: bool,
+        release_wake: Option<calloop::ping::Ping>,
+    ) -> bool {
+        if self.route != FrameRoute::FrameSocket {
+            return false;
+        }
+        if self.gpu_socket.as_ref().is_some_and(|s| !s.alive()) {
+            self.gpu_socket = None;
+        }
+        if self.gpu_socket.is_some() {
+            return false;
+        }
+        match SocketFrames::connect(
+            &self.run_folder,
+            offered_formats,
+            refresh_millihertz,
+            peak_nits,
+            self.memory_frames,
+            wants_tiles,
+            release_wake,
+        ) {
+            Ok(sock) => {
+                self.tiles_offered = wants_tiles;
+                self.memory_offered = self.memory_frames;
+                let mode = if self.memory_frames {
+                    "in memory"
+                } else if wants_tiles {
+                    "with the card's tiles on offer"
+                } else {
+                    "in rows only"
+                };
+                self.log(&format!("frames: connected to the daemon, {mode}"));
+                self.gpu_socket = Some(sock);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Polls machine status; returns `false` if the VM has stopped and the screen should close.
+    pub fn check_machine_running(&mut self) -> bool {
+        let status = vm_status(&self.context, &self.machine);
+        if let Some(ws) = self.window_size.as_mut() {
+            ws.follow_tasks(&status);
+        }
+        self.bar.allow_shut_down = !status.busy;
+        self.route = FrameRoute::now(&self.machine, &status);
+        if self.machine.kind == Kind::Windows && self.remote_view_checked.elapsed() >= Duration::from_secs(2)
+        {
+            self.remote_view_checked = Instant::now();
+            self.bar.remote_notice = remote_view::allowed(&self.context, &self.machine)
+                .then(|| remote_view::info(&self.context, &self.machine).viewing_only().map(only_notice))
+                .flatten();
+        }
+        matches!(status.state, State::Running | State::Starting)
+    }
+
+    /// Immediate, zero-coalescing key forwarding to the guest (evdev keycode).
+    pub fn send_key(&mut self, evdev_code: u32, down: bool) {
+        let t0 = Instant::now();
+        if let Some(fwd) = self.forwarded_input.as_mut() {
+            fwd.key(evdev_code, down);
+            self.bench.record_input_to_send(t0.elapsed());
+            return;
+        }
+        if let Some(guest) = self.guest_input.as_mut()
+            && (down || self.keys_down.contains(&evdev_code))
+        {
+            guest.key(evdev_code, down);
+            guest.flush();
+            if down {
+                self.keys_down.insert(evdev_code);
+            } else {
+                self.keys_down.remove(&evdev_code);
+            }
+            self.bench.record_input_to_send(t0.elapsed());
+        }
+    }
+
+    pub fn tap_key(&mut self, evdev_code: u32) {
+        if let Some(guest) = self.guest_input.as_mut() {
+            guest.key(evdev_code, true);
+            guest.key(evdev_code, false);
+            guest.flush();
+        }
+    }
+
+    /// Immediate, zero-coalescing absolute pointer motion in picture-local coordinates.
+    pub fn send_abs_motion(&mut self, x: f64, y: f64, pic_w: i32, pic_h: i32) {
+        if self.capture.held() {
+            return;
+        }
+        if self.pointer_held {
+            self.pointer_missed = Some((x, y));
+            return;
+        }
+        let t0 = Instant::now();
+        if let Some(fwd) = self.forwarded_input.as_mut() {
+            let (fw, fh) = self.frame_size.unwrap_or((pic_w, pic_h));
+            let gx = x * f64::from(fw) / f64::from(pic_w.max(1));
+            let gy = y * f64::from(fh) / f64::from(pic_h.max(1));
+            fwd.move_to(gx, gy);
+            self.bench.record_input_to_send(t0.elapsed());
+            return;
+        }
+        let scaled = |val: f64, size: i32| {
+            ((val * TABLET_RANGE as f64 / f64::from(size.max(1))) as i64).clamp(0, TABLET_RANGE)
+        };
+        let pos = (scaled(x, pic_w), scaled(y, pic_h));
+        if self.last_pointer != Some(pos)
+            && let Some(guest) = self.guest_input.as_mut()
+        {
+            self.last_pointer = Some(pos);
+            guest.move_to(pos.0, pos.1);
+            guest.flush();
+            self.bench.record_input_to_send(t0.elapsed());
+        }
+    }
+
+    /// Immediate, zero-coalescing relative pointer motion when captured.
+    pub fn send_rel_motion(&mut self, dx: i64, dy: i64) {
+        if !self.capture.held() || (dx == 0 && dy == 0) {
+            return;
+        }
+        let t0 = Instant::now();
+        if let Some(guest) = self.guest_input.as_mut() {
+            guest.nudge(dx, dy);
+            guest.flush();
+            self.bench.record_input_to_send(t0.elapsed());
+        }
+    }
+
+    pub fn send_button(&mut self, name: &'static str, down: bool) {
+        let t0 = Instant::now();
+        if let Some(fwd) = self.forwarded_input.as_mut() {
+            fwd.button(name, down);
+            self.bench.record_input_to_send(t0.elapsed());
+            return;
+        }
+        if let Some(guest) = self.guest_input.as_mut() {
+            guest.button(name, down);
+            guest.flush();
+            if down {
+                self.buttons_down.insert(name);
+            } else {
+                self.buttons_down.remove(name);
+            }
+            self.bench.record_input_to_send(t0.elapsed());
+        }
+    }
+
+    pub fn send_scroll(&mut self, delta: f64, in_pixels: bool) {
+        let steps = wheel_steps(&mut self.wheel_rest, delta, in_pixels);
+        if steps == 0 {
+            return;
+        }
+        if let Some(fwd) = self.forwarded_input.as_mut() {
+            fwd.scroll(steps);
+            return;
+        }
+        if let Some(guest) = self.guest_input.as_mut() {
+            let name = if steps > 0 { "wheel-down" } else { "wheel-up" };
+            for _ in 0..steps.unsigned_abs() {
+                guest.button(name, true);
+                guest.button(name, false);
+            }
+            guest.flush();
+        }
+    }
+
+    pub fn release_all_input(&mut self) {
+        if let Some(guest) = self.guest_input.as_mut() {
+            for &code in &self.keys_down {
+                guest.key(code, false);
+            }
+            for &btn in &self.buttons_down {
+                guest.button(btn, false);
+            }
+            guest.flush();
+        }
+        self.keys_down.clear();
+        self.buttons_down.clear();
+    }
+
+    pub fn apply_capture_step(&mut self, step: Step) {
+        match step {
+            Step::Enter => {
+                if let Some(guest) = self.guest_input.as_mut() {
+                    guest.point_with(MOUSE);
+                }
+                self.bar.captured = true;
+                self.bar.hint = format!("Mouse captured · {CAPTURE_KEYS} releases");
+            }
+            Step::Leave { had_mouse } => {
+                if had_mouse && let Some(guest) = self.guest_input.as_mut() {
+                    guest.point_with(TABLET);
+                }
+                self.bar.captured = false;
+                self.bar.hint = format!("{CAPTURE_KEYS} captures mouse · {FULLSCREEN_KEYS} fullscreen");
+            }
+            Step::Ask | Step::Nothing => {}
+        }
+    }
+
+    pub fn toggle_overlay(&mut self) {
+        self.machine.overlay = !self.machine.overlay;
+        self.bar.overlay_on = self.machine.overlay;
+        if self.machine.overlay {
+            let path = sensors_file(&self.context, &self.machine);
+            self.overlay_sampler =
+                Some(Sampler::start(Box::new(move || HostSensors::open_at(&path)), SAMPLE_INTERVAL));
+            self.overlay_last = (self.frames_shown, Instant::now());
+            self.update_overlay_text();
+        } else {
+            self.overlay_sampler = None;
+            self.bar.overlay_text.clear();
+        }
+        self.save_machine();
+    }
+
+    pub fn update_overlay_text(&mut self) {
+        let Some(sampler) = &self.overlay_sampler else { return };
+        let (prev_frames, since) = self.overlay_last;
+        let sample = sampler.latest();
+        let seconds = since.elapsed().as_secs_f64();
+        let nits = self.gpu_socket.as_ref().and_then(|s| s.sdr_white_nits());
+        self.bar.overlay_text = overlay::text(
+            self.frames_shown.saturating_sub(prev_frames) as u32,
+            seconds,
+            sample.as_ref(),
+            sampler.now(),
+            nits,
+        );
+        self.overlay_last = (self.frames_shown, Instant::now());
+    }
+
+    pub fn toggle_bar_hides(&mut self) {
+        self.machine.bar_stays = !self.machine.bar_stays;
+        self.bar.kept = !self.machine.bar_hides();
+        self.save_machine();
+    }
+
+    pub fn ask_app(&mut self, req: &AppRequest, token: Option<&str>) {
+        if let Err(err) = ask_app(&self.context, req, token) {
+            self.log(&format!("screen: {}", err.0));
+            self.bar.show_toast(err.0, true, Instant::now());
+        }
+    }
+
+    pub fn launch_task(&mut self, action: &str) {
+        match launch(&self.context, action, &self.machine, &[], None) {
+            Ok(mut child) => {
+                thread::spawn(move || child.wait());
+            }
+            Err(err) => {
+                self.log(&format!("screen: {}", err.0));
+                self.bar.show_toast(err.0, true, Instant::now());
+            }
+        }
+    }
+
+    pub fn remember_screen_hdr(&self, answer: guesthouse_app_core::display::ScreenHdr) {
+        self.remember_pref(json!({ guesthouse_app_core::display::SCREEN_HDR_PREF: answer.word() }));
+    }
+
+    pub fn maybe_save_thumbnail_from_slot(&mut self, slot: &SlotFrame) {
+        if self.last_thumbnail.elapsed() < THUMBNAIL_EVERY && self.last_thumbnail_png.is_some() {
+            return;
+        }
+        if let Some(png) = thumbnail_from_slot(slot, THUMBNAIL_WIDTH) {
+            let _ = save_thumbnail(&self.context, &self.machine, &png);
+            self.last_thumbnail_png = Some(png);
+            self.last_thumbnail = Instant::now();
+        }
+    }
+
+    pub fn maybe_save_thumbnail_from_cpu(&mut self, cpu: &CpuFrame) {
+        if self.last_thumbnail.elapsed() < THUMBNAIL_EVERY && self.last_thumbnail_png.is_some() {
+            return;
+        }
+        if let Some(png) = encode_thumbnail_bgra(
+            cpu.width as usize,
+            cpu.height as usize,
+            cpu.stride as usize,
+            &cpu.bgra,
+            THUMBNAIL_WIDTH,
+        ) {
+            let _ = save_thumbnail(&self.context, &self.machine, &png);
+            self.last_thumbnail_png = Some(png);
+            self.last_thumbnail = Instant::now();
+        }
+    }
+
+    pub fn save_thumbnail_now(&mut self) {
+        if let Some(cpu) = &self.last_cpu_frame
+            && let Some(png) = encode_thumbnail_bgra(
+                cpu.width as usize,
+                cpu.height as usize,
+                cpu.stride as usize,
+                &cpu.bgra,
+                THUMBNAIL_WIDTH,
+            )
+        {
+            let _ = save_thumbnail(&self.context, &self.machine, &png);
+            return;
+        }
+        if let Some(png) = &self.last_thumbnail_png {
+            let _ = save_thumbnail(&self.context, &self.machine, png);
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.release_all_input();
+        self.save_thumbnail_now();
+        if let Some(files) = self.files.take() {
+            files.stop();
+        }
+        self.log(&self.bench.summary());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_steps_accumulate_fractional_scroll() {
+        let mut rest = 0.0;
+        assert_eq!(wheel_steps(&mut rest, 1.0, false), 1);
+        assert_eq!(wheel_steps(&mut rest, -1.0, false), -1);
+        let steps: i32 = (0..8).map(|_| wheel_steps(&mut rest, 0.125, false)).sum();
+        assert_eq!(steps, 1);
+        assert_eq!(wheel_steps(&mut rest, 30.0, true), 2);
+        assert_eq!(wheel_steps(&mut rest, f64::NAN, false), 0);
+    }
+
+    #[test]
+    fn thumb_buttons_map_to_side_and_extra() {
+        assert_eq!(evdev_button_name(0x110), Some("left"));
+        assert_eq!(evdev_button_name(0x113), Some("side"));
+        assert_eq!(evdev_button_name(0x114), Some("extra"));
+        assert_eq!(x11_button_name(8), Some("side"));
+        assert_eq!(x11_button_name(9), Some("extra"));
+    }
+
+    #[test]
+    fn shortcuts_follow_focus_and_capture() {
+        assert!(shortcuts_go_to_guest(true, true, false));
+        assert!(!shortcuts_go_to_guest(true, false, false));
+        assert!(shortcuts_go_to_guest(true, false, true));
+        assert!(!shortcuts_go_to_guest(false, true, true));
+    }
+}

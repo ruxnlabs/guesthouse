@@ -1,58 +1,128 @@
-//! `guesthouse-screen`: a machine's screen in a window of its own, and its app windows. The app starts
-//! it (`guesthouse_app_core::screen`); `guesthouse --app-windows` and `--app` hand over to it.
+//! Entry point for `guesthouse-screen`:
+//! - `--probe-hdr` -> JSON HDR capability line
+//! - `--probe-monitors` -> JSON monitor list line
+//! - `--app NAME PROGRAM [--start-menu]` -> launch Windows app via Wayland opening dialog
+//! - `--app-windows NAME` -> pure Wayland app-windows hub
+//! - `<machine-id>` -> main screen viewer (Wayland `OwnSurface` direct scanout or X11 `ash` Vulkan)
 
-use guesthouse_app_core::screen::PROBE_HDR;
+use guesthouse_app_core::context::Context;
+use guesthouse_app_core::log::{log_panics, write_log};
+use guesthouse_app_core::machine::load as find_machine;
 use guesthouse_app_core::screen::monitors::PROBE_MONITORS;
-use guesthouse_screen::viewer::app_windows;
-use guesthouse_screen::{application, gdk_flags, gpu_reset};
+use guesthouse_app_core::screen::open_mark;
+use guesthouse_app_core::screen::{PROBE_HDR, bus_name};
+use guesthouse_app_core::settings::read_prefs;
+use guesthouse_screen::{app_windows, bus, probe, screen_id, session, size, wayland, x11};
 use std::env;
+use std::process::ExitCode;
+use std::sync::Arc;
 
-const USAGE: &str = "Usage: guesthouse-screen NAME
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
 
-Shows the screen of the machine NAME (its name or its id) in a window of its own. A second start for
-the same machine brings the window that is open to the front.
-
-guesthouse-screen --app-windows NAME and --app NAME PROGRAM [--start-menu] are the app windows,
-which guesthouse --app-windows and --app hand over to.";
-
-fn main() -> gtk::glib::ExitCode {
-    if let Some(flags) = gdk_flags::wanted() {
-        // SAFETY: nothing else is running yet, and GTK reads this when it starts, which is after this.
-        unsafe { env::set_var(gdk_flags::VARIABLE, flags) };
+    if args.first().map(String::as_str) == Some(PROBE_HDR) {
+        probe::print_hdr();
+        return ExitCode::SUCCESS;
     }
-    let arguments: Vec<String> = env::args().skip(1).collect();
-    // The viewer of app windows: a machine's programs as windows of their own.
-    match app_windows::request(&arguments) {
-        Some(Ok(request)) => return app_windows::run(request),
-        Some(Err(text)) => {
-            eprintln!("{text}");
-            return gtk::glib::ExitCode::FAILURE;
+    if args.first().map(String::as_str) == Some(PROBE_MONITORS) {
+        probe::print_monitors();
+        return ExitCode::SUCCESS;
+    }
+    if let Some(req) = app_windows::launch::request(&args) {
+        return match req {
+            Ok(req) => app_windows::launch::run(req),
+            Err(usage) => {
+                eprintln!("{usage}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let Some(req) = app_windows::request(&args) {
+        return match req {
+            Ok(name) => app_windows::run(&name),
+            Err(usage) => {
+                eprintln!("{usage}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let Some(machine_id) = args.first().filter(|a| !a.starts_with("--")).cloned() else {
+        eprintln!("Usage: guesthouse-screen <machine-id>");
+        return ExitCode::FAILURE;
+    };
+
+    run_main_screen(&machine_id)
+}
+
+fn run_main_screen(machine_id: &str) -> ExitCode {
+    let context = match Context::from_process() {
+        Ok(ctx) => Arc::new(ctx),
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
         }
-        None => {}
-    }
-    // One step from a launcher entry to a program's window.
-    match app_windows::launch::request(&arguments) {
-        Some(Ok(request)) => return app_windows::launch::run(request),
-        Some(Err(text)) => {
-            eprintln!("{text}");
-            return gtk::glib::ExitCode::FAILURE;
+    };
+    log_panics(&context);
+    screen_id::write_entry(&context);
+
+    let machine = match find_machine(&context, machine_id) {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("{err}");
+            let _ = write_log(&context, &format!("screen: {err}"));
+            return ExitCode::FAILURE;
         }
-        None => {}
-    }
-    if arguments == [PROBE_HDR] {
-        return application::probe_hdr();
-    }
-    if arguments == [PROBE_MONITORS] {
-        return application::probe_monitors();
-    }
-    let restart = env::var(gpu_reset::VARIABLE).ok().and_then(|note| gpu_reset::Restart::from_value(&note));
-    // SAFETY: nothing else is running yet. Taken out so that nothing the screen starts gets it.
-    unsafe { env::remove_var(gpu_reset::VARIABLE) };
-    match &arguments[..] {
-        [machine] if !machine.starts_with("--") => application::run(machine, restart),
-        _ => {
-            eprintln!("{USAGE}");
-            gtk::glib::ExitCode::FAILURE
+    };
+
+    // Single-instance D-Bus claim: if already open, hand over activation token and exit.
+    let name = bus_name(&machine.id);
+    let (activate_tx, activate_rx) = calloop::channel::channel::<Option<String>>();
+    let _bus_guard = match bus::claim(&name) {
+        bus::Claim::Theirs(conn) => {
+            let _ = bus::present_there(&conn, &name);
+            return ExitCode::SUCCESS;
         }
+        bus::Claim::Ours(conn) => bus::serve_activate(conn, activate_tx),
+        bus::Claim::NoBus => None,
+    };
+
+    let open_mark = open_mark::take(&context, &machine.id).ok().flatten();
+    let prefs = read_prefs(&context);
+    let monitors = probe::probe_monitors_now();
+    let (opened, size_note) = size::opening(&context, &machine.id, &prefs, &monitors);
+    let _ = write_log(&context, &size_note);
+    let button_layout = bus::portal_button_layout();
+    let (clip_tx, clip_rx) = calloop::channel::channel::<String>();
+    let (files_tx, files_rx) = calloop::channel::channel::<session::files_worker::FileEvent>();
+
+    let sess = session::ScreenSession::new(
+        context.clone(),
+        machine,
+        opened,
+        open_mark,
+        button_layout,
+        clip_tx,
+        files_tx,
+    );
+
+    let prefer_x11 = env::var("GUESTHOUSE_BACKEND").ok().as_deref() == Some("x11")
+        || env::var("GDK_BACKEND").ok().as_deref() == Some("x11")
+        || env::var_os("WAYLAND_DISPLAY").is_none();
+
+    let result = if !prefer_x11 {
+        match wayland::WaylandScreen::run(sess, activate_rx, clip_rx, files_rx) {
+            Ok(()) => Ok(()),
+            Err(err) => Err(err),
+        }
+    } else {
+        x11::X11Screen::run(sess, activate_rx, clip_rx, files_rx)
+    };
+
+    if let Err(err) = result {
+        eprintln!("{err}");
+        let _ = write_log(&context, &format!("screen: {err}"));
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
 }
