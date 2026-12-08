@@ -66,7 +66,7 @@ pub(super) fn grow(path: Option<&str>, smallest: u32, size: &str, cx: &PageCx) -
     frame(title, body, cx)
         .child(field(
             &format!("New Size, in GiB (at least {smallest})"),
-            text(cx, "st-size", StorageField::Size, size, &smallest.to_string()),
+            text(cx, "st-grow-size", StorageField::GrowSize, size, &smallest.to_string()),
             cx,
         ))
         .child(answers(cx, [button(cx, "st-ask-grow", "Grow", BtnKind::Danger, ok, StorageAction::Confirm)]))
@@ -77,7 +77,7 @@ pub(super) fn add_disk(size: &str, folder: &str, cx: &PageCx) -> Div {
     let choose =
         button(cx, "st-disk-folder", "Choose", BtnKind::Secondary, true, StorageAction::ChooseDiskFolder);
     frame("Add Virtual Disk", "", cx)
-        .child(field("Size, in GiB", text(cx, "st-size", StorageField::Size, size, "50"), cx))
+        .child(field("Size, in GiB", text(cx, "st-disk-size", StorageField::DiskSize, size, "50"), cx))
         .child(setting_row("Folder", folder, choose.into_any_element(), cx.p))
         .child(answers(
             cx,

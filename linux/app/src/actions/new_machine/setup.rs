@@ -39,6 +39,8 @@ pub struct Setup {
     pub verdict: Option<(CheckState, String, String)>,
     pub ready: bool,
     pub setup_folder: PathBuf,
+    /// The page's longer words are open.
+    pub more_open: bool,
 }
 
 pub enum SetupMsg {
@@ -88,6 +90,7 @@ fn open(app: &mut App) {
         verdict: None,
         ready: false,
         setup_folder,
+        more_open: false,
     });
     check(app);
     app.jobs.spawn("look for driver files", |context| {

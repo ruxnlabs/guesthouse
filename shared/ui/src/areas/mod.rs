@@ -191,6 +191,16 @@ pub(crate) fn write_field(model: &mut AppModel, field: TextFieldId, value: Strin
     true
 }
 
+/// Whether an area still shows its text field `field`. One it took away, as a question it answered,
+/// loses the caret, and what was typed in it goes, so it never shows in the next field of that id.
+/// Every field that is not an area's, and an area's that has not said, is shown.
+pub(crate) fn shows_field(model: &AppModel, field: TextFieldId) -> bool {
+    match field {
+        TextFieldId::Storage(f) => storage::shows_field(model, f),
+        _ => true,
+    }
+}
+
 /// What Enter in an area's text field asks for.
 pub(crate) fn submit(field: TextFieldId) -> Option<UiAction> {
     match field {

@@ -318,8 +318,9 @@ fn copies_card(
         cx.on(act(StorageAction::ToggleThrowaway)),
     );
     let export = button(cx, "st-export", "Export…", BtnKind::Secondary, copies.can, StorageAction::Export);
+    // A card of its own on the Storage tab, so it has a title.
     let mut card = card(cx.p)
-        .child(card_header("Machine", None, cx.p))
+        .child(card_header("Copies", None, cx.p))
         .children(why(&copies.why_not, cx))
         .child(setting_row("Duplicate", "A copy with a disk of its own", buttons([duplicate]), cx.p));
     if let Some(StorageAsk::Duplicate { name, cost, throwaway, throwaway_locked, delete }) = asking {

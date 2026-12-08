@@ -257,3 +257,19 @@ fn a_windows_machine_moves_to_another_card_of_its_maker_while_it_is_off() {
     assert_eq!(machine.amd_gpu, "0000:02:00.0");
     assert_eq!(machine.windows_maker(), Some(GpuMaker::Nvidia));
 }
+
+#[test]
+fn a_note_goes_after_six_seconds_and_a_problem_after_ten() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    app.toast("Done");
+    (0..5).for_each(|_| app.update(Message::Tick));
+    assert!(app.toast.is_some());
+    app.update(Message::Tick);
+    assert_eq!(app.toast, None);
+    app.problem("It failed");
+    (0..9).for_each(|_| app.update(Message::Tick));
+    assert!(app.toast.is_some());
+    app.update(Message::Tick);
+    assert_eq!(app.toast, None);
+}

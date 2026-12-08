@@ -72,11 +72,11 @@ fn growing_the_disk_asks_its_size_then_launches_the_task() {
     let model = act(&mut app, storage(StorageAction::AskGrowDisk));
     assert_eq!(area(&model, 0).asking, Some(StorageAsk::Grow { path: None, smallest: 2, size: "2".into() }));
     // Smaller than it is now is refused, and the question stays.
-    typed(&mut app, StorageField::Size, "1");
+    typed(&mut app, StorageField::GrowSize, "1");
     let model = act(&mut app, storage(StorageAction::Confirm));
     assert!(model.toast.as_ref().unwrap().is_error);
     assert!(area(&model, 0).asking.is_some());
-    typed(&mut app, StorageField::Size, "20");
+    typed(&mut app, StorageField::GrowSize, "20");
     let model = act(&mut app, storage(StorageAction::Confirm));
     assert_eq!(area(&model, 0).asking, None);
     assert!(app.jobs.whats().contains(&"grow w11".to_owned()), "{:?}", app.jobs.whats());
@@ -172,7 +172,7 @@ fn an_extra_disk_is_made_attached_and_removed_with_its_file() {
     let folder = scratch.path("extra");
     std::fs::create_dir_all(&folder).unwrap();
     act(&mut app, UiAction::PathsChosen { id: request.id, paths: vec![folder.clone()] });
-    typed(&mut app, StorageField::Size, "1");
+    typed(&mut app, StorageField::DiskSize, "1");
     act(&mut app, storage(StorageAction::CreateDisk));
     assert_eq!(app.jobs.whats(), ["add disk w11"]);
     run_jobs(&mut app);

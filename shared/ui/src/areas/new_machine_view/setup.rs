@@ -5,7 +5,10 @@ use super::{bar, button, dim, group, heading};
 use crate::areas::PageCx;
 use crate::areas::new_machine::{CheckMark, CheckRowVm, DriverStepVm, NewMachineAction, SetupVm};
 use crate::components::{BtnKind, setting_row};
-use gpui::{Div, FontWeight, IntoElement, ParentElement, Styled, div, px};
+use gpui::{
+    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled, div, px,
+};
 
 const STEPS: u32 = 2;
 const BAR_WIDTH: f32 = 160.0;
@@ -13,12 +16,14 @@ const BAR_WIDTH: f32 = 160.0;
 pub(super) fn page(step: &SetupVm, cx: &PageCx) -> Div {
     let close = || button(cx, "su-close", "Close", BtnKind::Ghost, true, NewMachineAction::CloseSetup);
     match step {
-        SetupVm::Check { rows, line, more, can_next } => {
+        SetupVm::Check { rows, line, more, more_open, can_next } => {
             let rows: Vec<Div> = rows.iter().map(|row| check_row(row, cx)).collect();
-            let mut body = div().w_full().flex().flex_col().gap(px(8.0)).child(dim(line, cx));
-            if let Some(more) = more {
-                body = body.child(div().text_size(px(11.5)).text_color(cx.p.muted).child(more.clone()));
-            }
+            let mut body = div().w_full().flex().flex_col().gap(px(8.0)).children(line_with_more(
+                line,
+                more.as_deref(),
+                *more_open,
+                cx,
+            ));
             if !rows.is_empty() {
                 body = body.child(group(None, "", rows, cx));
             }
@@ -64,6 +69,40 @@ pub(super) fn page(step: &SetupVm, cx: &PageCx) -> Div {
     }
 }
 
+/// A page's line, with an info button after it when there is more to say, and the more under it
+/// while it is open.
+fn line_with_more(line: &str, more: Option<&str>, open: bool, cx: &PageCx) -> Vec<Div> {
+    let p = cx.p;
+    let mut top = div().flex().items_center().gap(px(6.0)).child(dim(line, cx));
+    if more.is_some() {
+        top = top.child(
+            div()
+                .id("su-more")
+                .w(px(17.0))
+                .h(px(17.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .border_1()
+                .border_color(if open { p.accent } else { p.border_strong })
+                .bg(if open { p.accent_bg } else { p.surface0 })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.5))
+                .text_color(if open { p.text } else { p.subtext })
+                .cursor(CursorStyle::PointingHand)
+                .on_click(cx.on(super::act(NewMachineAction::ExplainSetup)))
+                .child("i"),
+        );
+    }
+    let mut out = vec![top];
+    if let Some(more) = more.filter(|_| open) {
+        let text = div().w_full().rounded(px(8.0)).bg(p.surface0).px(px(10.0)).py(px(8.0));
+        out.push(text.text_size(px(12.0)).text_color(p.subtext).child(more.to_owned()));
+    }
+    out
+}
+
 fn step_line(number: u32) -> String {
     format!("Step {number} of {STEPS}")
 }
@@ -95,8 +134,7 @@ fn driver_step(driver: &DriverStepVm, close: Div, cx: &PageCx) -> Div {
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .child(dim(&driver.line, cx))
-        .child(div().text_size(px(11.5)).text_color(cx.p.muted).child(driver.more.clone()))
+        .children(line_with_more(&driver.line, Some(&driver.more), driver.more_open, cx))
         .child(group(None, "", rows, cx));
     let next = button(cx, "su-next", "Next", BtnKind::Primary, driver.can_next, NewMachineAction::SetupNext);
     let bar = div().w_full().flex().justify_between().child(close).child(next);

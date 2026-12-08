@@ -192,6 +192,7 @@ fn setup(step: Step) -> Setup {
         copying: None,
         verdict: None,
         ready: false,
+        more_open: false,
         setup_folder: PathBuf::from("/home/me/.local/share/guesthouse/setup"),
     }
 }

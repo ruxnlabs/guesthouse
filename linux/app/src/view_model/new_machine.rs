@@ -255,6 +255,7 @@ fn setup(setup: &Setup) -> SetupVm {
                     rows: Vec::new(),
                     line: "Looking at this PC…".to_owned(),
                     more: None,
+                    more_open: false,
                     can_next: false,
                 };
             };
@@ -264,6 +265,7 @@ fn setup(setup: &Setup) -> SetupVm {
                 rows,
                 line: line.to_owned(),
                 more: more.map(str::to_owned),
+                more_open: setup.more_open,
                 can_next: gpu_verdict(checks).nvidia || needs_no_setup(checks),
             }
         }
@@ -283,6 +285,7 @@ fn setup(setup: &Setup) -> SetupVm {
                      files to {}.",
                     setup.setup_folder.display()
                 ),
+                more_open: setup.more_open,
                 file: setup.file.clone().unwrap_or_else(|| "The .exe file from NVIDIA".to_owned()),
                 can_choose: setup.copying.is_none(),
                 progress,
