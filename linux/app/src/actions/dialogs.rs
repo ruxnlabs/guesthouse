@@ -81,8 +81,17 @@ pub fn close(app: &mut App) {
 }
 
 /// A sheet or question is open, so a key that opens one does nothing (the GTK app's `has_dialog`).
+/// Whether a sheet is open over the page: the window's own, or an area's (New Machine's, setup's,
+/// the recipe viewer, the Dialogs area's).
 fn has_dialog(app: &App) -> bool {
-    app.settings_open || app.palette.is_some() || app.question.is_some() || app.areas.dialogs.open.is_some()
+    let new_machine = &app.areas.new_machine;
+    app.settings_open
+        || app.palette.is_some()
+        || app.question.is_some()
+        || app.areas.dialogs.open.is_some()
+        || new_machine.dialog.is_some()
+        || new_machine.setup.is_some()
+        || new_machine.viewer.is_some()
 }
 
 fn show(app: &mut App, open: Open) {

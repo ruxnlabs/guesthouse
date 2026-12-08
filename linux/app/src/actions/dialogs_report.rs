@@ -62,9 +62,11 @@ impl Report {
         self.collected.as_ref().map_or_else(|| GATHERING.to_owned(), contents_text)
     }
 
-    /// What to say before it's saved, when it would be thin.
+    /// What to say before it's saved, when it would be thin. The shared words are for a report that
+    /// is sent; this one is saved to a file, so they say that.
     pub fn thin(&self) -> Option<String> {
-        before_sending(self.collected.as_ref()?, self.request().kind)
+        let said = before_sending(self.collected.as_ref()?, self.request().kind)?;
+        Some(said.replace("then send.", "then save it.").replace("send anyway.", "save it anyway."))
     }
 }
 

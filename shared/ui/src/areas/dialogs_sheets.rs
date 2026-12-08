@@ -3,7 +3,7 @@
 
 use super::super::PageCx;
 use super::super::dialogs::{AboutVm, DialogsAction, Link, LogVm, ShortcutsVm};
-use super::{MONO, group_title, sheet};
+use super::{group_title, sheet};
 use crate::components::{BtnKind, DivWhenExt, clickable_btn, copy_line};
 use crate::model::UiAction;
 use gpui::{
@@ -50,6 +50,10 @@ pub(super) fn about(about: &AboutVm, cx: &PageCx) -> Stateful<Div> {
         .flex_col()
         .items_center()
         .gap(px(12.0))
+        .children(about.icon_svg.map(|svg| {
+            let icon = std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, svg.to_vec()));
+            gpui::img(icon).size(px(96.0))
+        }))
         .child(centred("Guesthouse").text_size(px(26.0)).font_weight(FontWeight::BOLD).text_color(p.text))
         .child(centred(&about.version).text_size(px(13.0)).text_color(p.muted))
         .child(centred(WHAT_IT_IS).text_size(px(13.5)).text_color(p.text))
@@ -105,7 +109,7 @@ pub(super) fn log(log: &LogVm, cx: &PageCx) -> Stateful<Div> {
         .rounded(px(8.0))
         .bg(p.surface0)
         .p(px(12.0))
-        .font_family(MONO)
+        .font_family(crate::theme::monospace_family())
         .text_size(px(11.5))
         .text_color(p.text)
         .children(lines);

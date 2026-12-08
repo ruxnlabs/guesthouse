@@ -10,6 +10,10 @@ use guesthouse_ui::areas::dialogs::{
     AboutVm, DialogsArea, DialogsSheet, LogVm, PreferencesVm, ReportSheetVm, ShortcutsVm,
 };
 
+/// The app's icon, as the desktop shows it, for About.
+const APP_ICON: &[u8] =
+    include_bytes!("../../data/icons/hicolor/scalable/apps/io.github.xnixy.Guesthouse.svg");
+
 /// The report's choice of no machine, as the GTK app words it.
 const NO_MACHINE: &str = "None, it's about the app";
 /// The library's keys, as the GTK app lists them (`window/actions.rs`), with the palette's.
@@ -31,7 +35,7 @@ pub fn fill(app: &App, area: &mut DialogsArea) {
     area.menu = true;
     area.keys = true;
     area.open = state.open.as_ref().map(|open| match open {
-        Open::About => DialogsSheet::About(AboutVm { version: VERSION.to_owned() }),
+        Open::About => DialogsSheet::About(AboutVm { version: VERSION.to_owned(), icon_svg: Some(APP_ICON) }),
         Open::Log(text, read) => DialogsSheet::Log(LogVm {
             path: app.context.paths.log_file().display().to_string(),
             text: text.clone(),
