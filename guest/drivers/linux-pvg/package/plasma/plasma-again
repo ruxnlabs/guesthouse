@@ -8,33 +8,52 @@
 # KWin, which draws the desktop with it. KWin takes no device again while it
 # runs: left alone it tries its outputs over and over ("Preparing test buffer
 # failed") and the picture stands still.
-# So each KWin that runs under kwin_wayland_wrapper is asked to leave for
-# another (org.kde.KWin replace: it exits with the status the wrapper starts it
-# again for, and counts no crash). Now and then a KWin that has lost its
-# device does not answer for seconds (two of eight times; its first thread
-# was asleep in short sleeps, which looks like its wait for a reset status
-# that the lost device never clears). So one that has not left a second
-# after it was asked is killed, which the wrapper answers by starting another
-# too, as after a crash (it gives up after ten of those in a row).
+# So each KWin that runs under kwin_wayland_wrapper leaves for another.
+#
+# A KWin whose first thread sleeps in short sleeps is in its own wait for the
+# graphics reset to end (EglBackend::checkGraphicsReset: usleep(50) until
+# glGetGraphicsResetStatus says GL_NO_ERROR, for up to 10 s), which a lost
+# device never ends, and it answers nothing meanwhile (two of eight times in
+# the first drill on 2026-12-08: the desktop took 6 s). Such a KWin is killed
+# at once; the wrapper starts another, as after a crash (it gives up after
+# ten of those in a row). Any other KWin is asked to leave
+# (org.kde.KWin replace: it exits with the status the wrapper starts it again
+# for, and counts no crash): one that answers leaves, and is waited for; one
+# that does not answer within a second is busy and is killed too.
 # The wrapper keeps the Wayland socket for programs that can connect again
-# (Qt's, with QT_WAYLAND_RECONNECT, as Plasma sets it; not tried here, and
-# plasmashell is started anew); the others lose their windows and end, and
-# Xwayland is started anew with its programs gone.
+# (Qt's, with QT_WAYLAND_RECONNECT, as Plasma sets it); the others lose their
+# windows and end, and Xwayland is started anew with its programs gone.
 #
 # A KWin without the wrapper (a greeter's) is left alone: nothing would start
 # it again.
+
+# the first thread asleep in nanosleep at three looks 20 ms apart; its main
+# loop otherwise sleeps in poll
+in_reset_wait() {
+	for i in 1 2 3; do
+		[ "$(cat "/proc/$1/task/$1/wchan" 2> /dev/null)" = hrtimer_nanosleep ] || return 1
+		[ $i = 3 ] || sleep 0.02
+	done
+}
+
 for pid in $(pgrep -x kwin_wayland); do
 	parent=$(ps -o ppid= -p "$pid" | tr -d ' ')
 	[ "$(cat "/proc/$parent/comm" 2> /dev/null)" = kwin_wayland_wr ] || continue
 	uid=$(stat -c %u "/proc/$pid") || continue
 	gid=$(stat -c %g "/proc/$pid") || continue
+	if in_reset_wait "$pid"; then
+		kill -KILL "$pid"
+		echo "guesthouse: KWin $pid of user $uid waits for its graphics reset to end: killed, its wrapper starts another"
+		continue
+	fi
 	setpriv --reuid "$uid" --regid "$gid" --clear-groups \
 		env "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" \
-		timeout 1 busctl --user call org.kde.KWin /KWin org.kde.KWin replace > /dev/null 2>&1
+		busctl --user --timeout=1 call org.kde.KWin /KWin org.kde.KWin replace > /dev/null 2>&1
 	asked=$?
+	# it answered: it leaves as soon as its main loop ends (QCoreApplication::exit(133))
 	i=0
-	while [ $asked -eq 0 ] && [ $i -lt 10 ] && kill -0 "$pid" 2> /dev/null; do
-		sleep 0.1
+	while [ $asked -eq 0 ] && [ $i -lt 50 ] && kill -0 "$pid" 2> /dev/null; do
+		sleep 0.05
 		i=$((i + 1))
 	done
 	if kill -0 "$pid" 2> /dev/null; then
