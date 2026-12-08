@@ -79,7 +79,7 @@ impl App {
         }
     }
 
-    /// Settings' Install & Restart.
+    /// Settings' Install & Restart, and the banner's Update.
     pub fn ask_to_update(&mut self) {
         let Some(version) = self.updates.newer.clone() else { return };
         if self.vm_running_now() {

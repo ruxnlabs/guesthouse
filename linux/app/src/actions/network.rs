@@ -127,7 +127,9 @@ pub fn act(app: &mut App, action: NetworkAction) {
     match action {
         NetworkAction::ChooseToken => {
             let kind = PathKind::Open { folders: false, multiple: false, accept: Some("Choose".to_owned()) };
-            app.choose_paths(kind, super::PathFor::Network(PathFor::Token(id)));
+            let filter = Some(guesthouse_ui::FileFilter::new("Token files", "token"));
+            let asker = super::PathFor::Network(PathFor::Token(id));
+            app.choose_paths_as(kind, "Choose the Guest Token File", filter, asker);
         }
         NetworkAction::ChooseMode(n) => {
             let Some(mode) = Mode::ALL.get(n).copied() else { return };
@@ -172,7 +174,12 @@ pub fn act(app: &mut App, action: NetworkAction) {
         }
         NetworkAction::ChooseFolder => {
             let kind = PathKind::Open { folders: true, multiple: false, accept: Some("Choose".to_owned()) };
-            app.choose_paths(kind, super::PathFor::Network(PathFor::Folder(id)));
+            app.choose_paths_as(
+                kind,
+                "Choose a Folder to Share",
+                None,
+                super::PathFor::Network(PathFor::Folder(id)),
+            );
         }
         NetworkAction::ClearFolder => set_folder(app, &id, String::new()),
         NetworkAction::ToggleReadOnly => {

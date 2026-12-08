@@ -83,7 +83,7 @@ pub fn dialog(app: &App) -> Option<DialogVm> {
             }
         }
         Question::Update { version, body } => {
-            ask(format!("Update to Guesthouse {version}?"), body.clone(), "Install & Restart", false)
+            ask(format!("Update to {version}?"), body.clone(), "Update", false)
         }
     })
 }

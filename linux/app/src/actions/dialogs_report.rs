@@ -189,8 +189,10 @@ pub fn took(app: &mut App, msg: DialogsMsg) {
         DialogsMsg::Written(Ok(bundle)) => {
             let name = bundle.path.file_name().map(|name| name.to_string_lossy().into_owned());
             report.bundle = Some(*bundle);
-            app.choose_paths(
+            app.choose_paths_as(
                 PathKind::Save { folder: home, name },
+                "Save Report",
+                None,
                 crate::actions::PathFor::Dialogs(PathFor::SaveReport),
             );
         }
