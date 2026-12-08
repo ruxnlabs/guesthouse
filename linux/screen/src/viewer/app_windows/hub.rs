@@ -309,6 +309,12 @@ impl Hub {
     }
 
     /// For the log.
+    /// The compositor refused a view's buffer of `frame`: the frames are asked for again in a
+    /// layout it may take, so no window stays black.
+    pub fn views_refused(&self, frame: &HeldFrame) {
+        self.screen.views_refused(frame);
+    }
+
     pub fn note(&self, text: &str) {
         let _ = write_log(&self.context, &format!("app windows: {text}"));
     }

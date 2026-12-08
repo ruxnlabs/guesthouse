@@ -19,6 +19,7 @@ use super::import::texture;
 use super::own_surface::{NotShown, OwnSurface, Stall};
 use super::screen::Screen;
 use super::slot_hold::HeldFrame;
+use super::views_fallback;
 use adw::prelude::*;
 use gtk::{gdk, graphene};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -95,12 +96,41 @@ impl Screen {
         self.own_awaited() && !self.0.tiles_failed.get()
     }
 
+    /// App windows: the compositor refused a view's buffer of `frame`, so the frames are asked for
+    /// again in the next layout that may be taken: rows after tiles, memory after rows. Without
+    /// this the window stayed black. The views take rows, not the card's tiles: a tiled ring for
+    /// them got its first frame and no other from a still guest, and no window opened (seen on
+    /// GNOME 51 with 0.17.0's daemon: "frames are copied into them", nothing copied in 40 s).
+    pub fn views_refused(&self, frame: &HeldFrame) {
+        let now = match (frame.is_tiled(), self.0.memory_frames.get()) {
+            (_, true) => views_fallback::Layout::Memory,
+            (true, false) => views_fallback::Layout::Tiles,
+            (false, false) => views_fallback::Layout::Rows,
+        };
+        let format = frame.format();
+        let layout = format!("{} {:#x}", fourcc_name(format.fourcc), format.modifier);
+        match views_fallback::after_refusal(now) {
+            Some(views_fallback::Layout::Rows) if !self.0.tiles_failed.replace(true) => {
+                self.note(&format!(
+                    "frames: the compositor refused {layout} for a window, so rows are asked for"
+                ));
+            }
+            Some(views_fallback::Layout::Memory) if !self.0.memory_frames.replace(true) => {
+                self.note(&format!(
+                    "frames: the compositor refused {layout} for a window, so frames in memory are asked for"
+                ));
+            }
+            _ => {}
+        }
+    }
+
     /// Asks for the frames again when the connection there is offered something else than is
     /// wanted now. The producer then makes this viewer a new ring, in tiles or in rows.
     pub(super) fn follow_tiles(&self) {
         let tiles = self.wants_tiles();
         let connected = self.0.gpu.borrow().is_some() && self.0.route.get() == FrameRoute::FrameSocket;
-        if !connected || self.0.tiles_offered.get() == tiles {
+        let memory = self.0.memory_frames.get();
+        if !connected || (self.0.tiles_offered.get() == tiles && self.0.memory_offered.get() == memory) {
             return;
         }
         self.0.handover.borrow_mut().take();

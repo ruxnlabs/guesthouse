@@ -86,8 +86,14 @@ impl Framed {
                 self.cut.set(Some(((x, y, width, height), crop)));
             }
             Err(not_shown) => {
-                self.behind.set(not_shown.may_later());
-                if !not_shown.may_later() && self.said.borrow_mut().insert(not_shown) {
+                // A refused buffer: the frames come again in a layout the compositor may take
+                // (`views_fallback`), and the newest of those is shown here as it comes.
+                let refused = not_shown == NotShown::BufferRefused;
+                if refused {
+                    hub.views_refused(frame);
+                }
+                self.behind.set(refused || not_shown.may_later());
+                if !refused && !not_shown.may_later() && self.said.borrow_mut().insert(not_shown) {
                     hub.note(&format!("{}: the window stays empty, as {}", self.name, not_shown.why()));
                 }
             }

@@ -113,6 +113,8 @@ pub(super) struct Inner {
     pub(super) tiles_failed: Cell<bool>,
     /// Whether the connection there is now offered the producer the card's tiles.
     pub(super) tiles_offered: Cell<bool>,
+    /// Whether the connection there asked for frames in memory.
+    pub(super) memory_offered: Cell<bool>,
     /// Who shows the frames, as the log last had it.
     pub(super) shown_by: Cell<Option<ShownBy>>,
     /// Writes a line in the app's log.
@@ -220,6 +222,7 @@ impl Screen {
             page_settled: Cell::new(false),
             tiles_failed: Cell::new(false),
             tiles_offered: Cell::new(false),
+            memory_offered: Cell::new(memory_frames),
             shown_by: Cell::new(None),
             log: Box::new(log),
             handover: RefCell::default(),
@@ -602,6 +605,7 @@ impl Screen {
         let source =
             SocketFrames::connect(folder, display, self.monitor_refresh(), in_memory, tiles, arrived).ok()?;
         self.0.tiles_offered.set(tiles);
+        self.0.memory_offered.set(in_memory);
         let layout = match (in_memory, tiles) {
             (true, _) => "in memory",
             (false, true) => "with the card's tiles on offer",
