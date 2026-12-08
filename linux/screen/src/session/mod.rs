@@ -15,6 +15,7 @@ use crate::frames::{
     CpuFrame, FrameRoute, FrameSource, SlotFrame, encode_thumbnail_bgra, thumbnail_from_slot,
 };
 use crate::theme;
+use crate::vulkan::thumbnail::ThumbnailGrabber;
 use capture_state::{Capture, Step};
 use clipboard_worker::ClipboardWorker;
 use files_worker::{FileEvent, FileLink};
@@ -54,9 +55,15 @@ const THUMBNAIL_WIDTH: usize = 256;
 const THUMBNAIL_EVERY: Duration = Duration::from_secs(30);
 /// Cap uncaptured QMP tablet `abs` sends to 250 Hz so high-polling mice do not queue stale moves.
 pub const ABS_MIN_INTERVAL: Duration = Duration::from_millis(4);
+/// Coalesce captured QMP mouse `rel` deltas losslessly to 250 Hz so high-polling mice do not flood QEMU HID.
+pub const REL_MIN_INTERVAL: Duration = Duration::from_millis(4);
 
 pub fn abs_flush_due(last_sent: Option<Instant>, now: Instant) -> bool {
     last_sent.is_none_or(|t| now.saturating_duration_since(t) >= ABS_MIN_INTERVAL)
+}
+
+pub fn rel_flush_due(last_sent: Option<Instant>, now: Instant) -> bool {
+    last_sent.is_none_or(|t| now.saturating_duration_since(t) >= REL_MIN_INTERVAL)
 }
 
 /// Translates Linux evdev mouse button code to QEMU QMP button name.
@@ -124,6 +131,8 @@ pub struct ScreenSession {
     pub last_pointer: Option<(i64, i64)>,
     pub pending_abs: Option<(i64, i64)>,
     pub last_abs_sent: Option<Instant>,
+    pub pending_rel: (i64, i64),
+    pub last_rel_sent: Option<Instant>,
     pub pointer_held: bool,
     pub pointer_missed: Option<(f64, f64)>,
     pub wheel_rest: f64,
@@ -142,6 +151,8 @@ pub struct ScreenSession {
     pub last_thumbnail: Instant,
     pub last_cpu_frame: Option<CpuFrame>,
     pub last_thumbnail_png: Option<Vec<u8>>,
+    pub thumb_grabber: Option<ThumbnailGrabber>,
+    pub thumb_grabber_tried: bool,
     pub running: bool,
     pub remote_view_checked: Instant,
     pub button_layout: Option<String>,
@@ -215,6 +226,8 @@ impl ScreenSession {
             last_pointer: None,
             pending_abs: None,
             last_abs_sent: None,
+            pending_rel: (0, 0),
+            last_rel_sent: None,
             pointer_held: false,
             pointer_missed: None,
             wheel_rest: 0.0,
@@ -233,6 +246,8 @@ impl ScreenSession {
             last_thumbnail: Instant::now(),
             last_cpu_frame: None,
             last_thumbnail_png: None,
+            thumb_grabber: None,
+            thumb_grabber_tried: false,
             running: true,
             remote_view_checked: Instant::now(),
             button_layout,
@@ -469,21 +484,44 @@ impl ScreenSession {
         }
     }
 
-    /// Immediate, zero-coalescing relative pointer motion when captured.
+    /// Losslessly coalesced relative pointer motion when captured (max 250 Hz to QEMU USB mouse,
+    /// flushed immediately before buttons/scroll so clicks land cleanly without QMP queue flooding).
     pub fn send_rel_motion(&mut self, dx: i64, dy: i64) {
         if !self.capture.held() || (dx == 0 && dy == 0) {
             return;
         }
-        let t0 = Instant::now();
-        if let Some(guest) = self.guest_input.as_mut() {
+        self.pending_rel.0 = self.pending_rel.0.saturating_add(dx);
+        self.pending_rel.1 = self.pending_rel.1.saturating_add(dy);
+        self.flush_pending_rel_if_due();
+    }
+
+    pub fn has_pending_rel(&self) -> bool {
+        self.pending_rel != (0, 0)
+    }
+
+    pub fn flush_pending_rel_if_due(&mut self) {
+        if self.pending_rel != (0, 0) && rel_flush_due(self.last_rel_sent, Instant::now()) {
+            self.flush_pending_rel_now();
+        }
+    }
+
+    pub fn flush_pending_rel_now(&mut self) {
+        let (dx, dy) = std::mem::take(&mut self.pending_rel);
+        if (dx != 0 || dy != 0)
+            && self.capture.held()
+            && let Some(guest) = self.guest_input.as_mut()
+        {
+            let t0 = Instant::now();
+            self.last_rel_sent = Some(t0);
             guest.nudge(dx, dy);
-            guest.flush();
             self.bench.record_input_to_send(t0.elapsed());
         }
     }
 
     pub fn send_button(&mut self, name: &'static str, down: bool) {
-        if !self.capture.held() {
+        if self.capture.held() {
+            self.flush_pending_rel_now();
+        } else {
             self.flush_pending_abs_now();
         }
         let t0 = Instant::now();
@@ -505,7 +543,9 @@ impl ScreenSession {
     }
 
     pub fn send_scroll(&mut self, delta: f64, in_pixels: bool) {
-        if !self.capture.held() {
+        if self.capture.held() {
+            self.flush_pending_rel_now();
+        } else {
             self.flush_pending_abs_now();
         }
         let steps = wheel_steps(&mut self.wheel_rest, delta, in_pixels);
@@ -544,6 +584,8 @@ impl ScreenSession {
         match step {
             Step::Enter => {
                 self.pending_abs = None;
+                self.pending_rel = (0, 0);
+                self.last_rel_sent = None;
                 if let Some(guest) = self.guest_input.as_mut() {
                     guest.point_with(MOUSE);
                 }
@@ -551,6 +593,8 @@ impl ScreenSession {
                 self.bar.hint = format!("Mouse captured · {CAPTURE_KEYS} releases");
             }
             Step::Leave { had_mouse } => {
+                self.pending_rel = (0, 0);
+                self.last_rel_sent = None;
                 if had_mouse && let Some(guest) = self.guest_input.as_mut() {
                     guest.point_with(TABLET);
                 }
@@ -626,8 +670,25 @@ impl ScreenSession {
         if self.last_thumbnail.elapsed() < THUMBNAIL_EVERY && self.last_thumbnail_png.is_some() {
             return;
         }
-        if let Some(png) = thumbnail_from_slot(slot, THUMBNAIL_WIDTH) {
-            let _ = save_thumbnail(&self.context, &self.machine, &png);
+        let png = if crate::frames::ring::is_dmabuf(&slot.file) {
+            if !self.thumb_grabber_tried {
+                self.thumb_grabber_tried = true;
+                match ThumbnailGrabber::new(&self.guest_card_pci) {
+                    Ok(g) => self.thumb_grabber = Some(g),
+                    Err(err) => self.log(&format!("thumbnail: vulkan grabber unavailable: {err}")),
+                }
+            }
+            let sdr_nits = self.gpu_socket.as_ref().and_then(FrameSource::sdr_white_nits);
+            self.thumb_grabber
+                .as_mut()
+                .and_then(|g| g.grab_png(&slot.file, slot.descriptor, THUMBNAIL_WIDTH, sdr_nits))
+        } else {
+            thumbnail_from_slot(slot, THUMBNAIL_WIDTH)
+        };
+        if let Some(png) = png {
+            if let Err(err) = save_thumbnail(&self.context, &self.machine, &png) {
+                self.log(&format!("thumbnail: {err}"));
+            }
             self.last_thumbnail_png = Some(png);
             self.last_thumbnail = Instant::now();
         }
@@ -717,5 +778,8 @@ mod tests {
         assert!(!abs_flush_due(Some(t0), t0 + Duration::from_millis(1)));
         assert!(!abs_flush_due(Some(t0), t0 + Duration::from_millis(3)));
         assert!(abs_flush_due(Some(t0), t0 + ABS_MIN_INTERVAL));
+        assert!(rel_flush_due(None, t0));
+        assert!(!rel_flush_due(Some(t0), t0 + Duration::from_millis(2)));
+        assert!(rel_flush_due(Some(t0), t0 + REL_MIN_INTERVAL));
     }
 }

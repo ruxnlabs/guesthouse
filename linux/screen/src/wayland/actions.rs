@@ -97,8 +97,17 @@ impl WaylandScreen {
     }
 
     pub(super) fn on_pointer_motion(&mut self, x: f64, y: f64, qh: &QueueHandle<Self>) {
-        if self.session.capture.held() {
+        if self.session.capture.asked() {
             self.seat.hide_pointer_cursor();
+            return;
+        }
+        // While dragging inside the guest (mouse button held), keep forwarding motion smoothly
+        // without summoning the hover bar or switching to host CSD resize cursors.
+        let dragging_guest = !self.session.buttons_down.is_empty();
+        if dragging_guest {
+            let px = x - f64::from(self.placement.x);
+            let py = y - f64::from(self.placement.y);
+            self.session.send_abs_motion(px, py, self.placement.width, self.placement.height);
             return;
         }
         let xf = x as f32;
@@ -179,8 +188,15 @@ impl WaylandScreen {
     pub(super) fn apply_capture(&mut self, step: Step, qh: &QueueHandle<Self>) {
         match step {
             Step::Ask => {
+                self.rel_rem_x = 0.0;
+                self.rel_rem_y = 0.0;
                 if let Some(surf) = &self.surface
-                    && !self.seat.lock_pointer(self.pointer_constraints.as_ref(), surf, qh)
+                    && !self.seat.lock_pointer(
+                        self.pointer_constraints.as_ref(),
+                        self.rel_pointer_mgr.as_ref(),
+                        surf,
+                        qh,
+                    )
                 {
                     let (next, s2) = self.session.capture.dropped();
                     self.session.capture = next;
@@ -188,6 +204,8 @@ impl WaylandScreen {
                 }
             }
             Step::Enter => {
+                self.rel_rem_x = 0.0;
+                self.rel_rem_y = 0.0;
                 self.session.apply_capture_step(Step::Enter);
                 self.session.bar.bar.dismiss();
                 self.session.bar.hovered = None;
@@ -197,6 +215,8 @@ impl WaylandScreen {
                 self.overlay_dirty = true;
             }
             Step::Leave { had_mouse } => {
+                self.rel_rem_x = 0.0;
+                self.rel_rem_y = 0.0;
                 self.seat.unlock_pointer();
                 self.session.apply_capture_step(Step::Leave { had_mouse });
                 self.sync_shortcuts_inhibit(qh);

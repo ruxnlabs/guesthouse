@@ -297,11 +297,12 @@ impl Dispatch<XdgWmBase, ()> for WaylandScreen {
         base: &XdgWmBase,
         event: xdg_wm_base::Event,
         _: &(),
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let xdg_wm_base::Event::Ping { serial } = event {
             base.pong(serial);
+            let _ = conn.flush();
         }
     }
 }
@@ -443,12 +444,7 @@ impl Dispatch<WlSeat, ()> for WaylandScreen {
     ) {
         if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event {
             if caps.contains(Capability::Pointer) {
-                state.seat.bind_pointer(
-                    seat,
-                    state.cursor_shape_mgr.as_ref(),
-                    state.rel_pointer_mgr.as_ref(),
-                    qh,
-                );
+                state.seat.bind_pointer(seat, state.cursor_shape_mgr.as_ref(), qh);
             }
             if caps.contains(Capability::Keyboard) {
                 state.seat.bind_keyboard(seat, qh);
@@ -658,6 +654,9 @@ impl Dispatch<ZwpRelativePointerV1, ()> for WaylandScreen {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if !state.session.capture.held() {
+            return;
+        }
         if let zwp_relative_pointer_v1::Event::RelativeMotion { dx_unaccel, dy_unaccel, .. } = event {
             state.rel_rem_x += dx_unaccel;
             state.rel_rem_y += dy_unaccel;
@@ -736,10 +735,22 @@ impl Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag> for WaylandScreen {
         event: zwp_linux_buffer_params_v1::Event,
         tag: &BufferParamTag,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
-        if let Some(own) = &mut state.own_surface {
-            own.on_dmabuf_params_event(params, *tag, event);
+        if let Some(own) = &mut state.own_surface
+            && own.on_dmabuf_params_event(params, *tag, event)
+            && own.commit_pending(state.presentation.as_ref(), &state.colour, state.active_output, qh)
+        {
+            if own.take_parent_commit()
+                && let Some(surf) = &state.surface
+            {
+                surf.commit();
+            }
+            if !state.session.bar.has_picture {
+                state.session.bar.has_picture = true;
+                state.overlay_dirty = true;
+            }
+            state.session.frames_shown += 1;
         }
     }
 

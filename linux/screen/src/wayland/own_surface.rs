@@ -93,6 +93,14 @@ pub struct ShownStats {
     pub discarded: u64,
 }
 
+struct PendingSlot {
+    key: SlotKey,
+    slot: SlotFrame,
+    crop: Option<Crop>,
+    cut_rect: Option<Crop>,
+    sdr_nits: Option<u32>,
+}
+
 /// A picture subsurface attached above its parent toplevel for zero-copy direct scanout.
 pub struct OwnSurface {
     pub owner: u32,
@@ -110,6 +118,7 @@ pub struct OwnSurface {
     pub feedback_logged: bool,
     cached_buffers: HashMap<SlotKey, WlBuffer>,
     pending_buffers: HashSet<SlotKey>,
+    pending_slot: Option<PendingSlot>,
     holds: BufferHolds<ObjectId, WlBuffer>,
     cpu_shm: ShmPool,
     last_placement: Option<Placement>,
@@ -204,6 +213,7 @@ impl OwnSurface {
             feedback_logged: false,
             cached_buffers: HashMap::new(),
             pending_buffers: HashSet::new(),
+            pending_slot: None,
             holds: BufferHolds::default(),
             cpu_shm: ShmPool::new(),
             last_placement: None,
@@ -290,10 +300,11 @@ impl OwnSurface {
     }
 
     /// Shows a GPU dmabuf or memfd `SlotFrame` with optional crop and HDR colour description.
+    /// Returns `Ok(true)` if committed now, or `Ok(false)` while waiting for async dmabuf import.
     #[allow(clippy::too_many_arguments)]
     pub fn show_slot<D>(
         &mut self,
-        mut slot: SlotFrame,
+        slot: SlotFrame,
         placement: Placement,
         crop: Option<Crop>,
         compositor: &WlCompositor,
@@ -304,7 +315,7 @@ impl OwnSurface {
         active_output: Option<u32>,
         guest_sdr_nits: Option<u32>,
         qh: &QueueHandle<D>,
-    ) -> Result<(), &'static str>
+    ) -> Result<bool, &'static str>
     where
         D: Dispatch<WlBuffer, PictureTag>
             + Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag>
@@ -338,6 +349,7 @@ impl OwnSurface {
         // Retire buffers from previous generations or different crop rectangles.
         if self.cached_buffers.keys().any(|k| k.generation != slot.generation) {
             self.pending_buffers.retain(|k| k.generation == slot.generation);
+            self.pending_slot = None;
             let old: Vec<_> = self.cached_buffers.drain().collect();
             for (_, buf) in old {
                 let id = buf.id();
@@ -362,9 +374,10 @@ impl OwnSurface {
                 )?;
                 self.pending_buffers.insert(key);
             }
-            // Release this first-seen slot immediately via SlotFrame::drop while the compositor
-            // imports the dmabuf asynchronously; the next frame for this slot hits cached_buffers.
-            return Ok(());
+            // Hold the newest pending slot so it commits immediately on `Event::Created` even on
+            // an idle static desktop where no second frame arrives.
+            self.pending_slot = Some(PendingSlot { key, slot, crop, cut_rect, sdr_nits: guest_sdr_nits });
+            return Ok(false);
         } else {
             let shm = shm.ok_or("no wl_shm")?;
             let buf = create_shm_slot_buffer(shm, &slot.file, d, cut_rect, qh)?;
@@ -372,6 +385,79 @@ impl OwnSurface {
             buf
         };
 
+        self.pending_slot = None;
+        self.commit_slot_buffer(
+            wl_buf,
+            slot,
+            is_dma,
+            crop,
+            cut_rect,
+            presentation,
+            colour,
+            active_output,
+            guest_sdr_nits,
+            qh,
+        );
+        Ok(true)
+    }
+
+    /// Commits a held `pending_slot` right after its async `zwp_linux_buffer_params_v1::Created`.
+    pub fn commit_pending<D>(
+        &mut self,
+        presentation: Option<&WpPresentation>,
+        colour: &ColourTracker,
+        active_output: Option<u32>,
+        qh: &QueueHandle<D>,
+    ) -> bool
+    where
+        D: Dispatch<WpPresentationFeedback, PresentTag>
+            + Dispatch<WpImageDescriptionCreatorParamsV1, ()>
+            + Dispatch<WpImageDescriptionV1, OutputDescTag>
+            + Dispatch<WpLinuxDrmSyncobjSurfaceV1, ()>
+            + 'static,
+    {
+        let Some(p) = self.pending_slot.take() else { return false };
+        let Some(wl_buf) = self.cached_buffers.get(&p.key).cloned() else {
+            self.pending_slot = Some(p);
+            return false;
+        };
+        let is_dma = is_dmabuf(&p.slot.file);
+        self.commit_slot_buffer(
+            wl_buf,
+            p.slot,
+            is_dma,
+            p.crop,
+            p.cut_rect,
+            presentation,
+            colour,
+            active_output,
+            p.sdr_nits,
+            qh,
+        );
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_slot_buffer<D>(
+        &mut self,
+        wl_buf: WlBuffer,
+        mut slot: SlotFrame,
+        is_dma: bool,
+        crop: Option<Crop>,
+        cut_rect: Option<Crop>,
+        presentation: Option<&WpPresentation>,
+        colour: &ColourTracker,
+        active_output: Option<u32>,
+        guest_sdr_nits: Option<u32>,
+        qh: &QueueHandle<D>,
+    ) where
+        D: Dispatch<WpPresentationFeedback, PresentTag>
+            + Dispatch<WpImageDescriptionCreatorParamsV1, ()>
+            + Dispatch<WpImageDescriptionV1, OutputDescTag>
+            + Dispatch<WpLinuxDrmSyncobjSurfaceV1, ()>
+            + 'static,
+    {
+        let d = slot.descriptor;
         // Set wp_viewport source rectangle when cropping a non-linear buffer.
         if let Some(vp) = &self.viewport {
             if let Some(c) = crop
@@ -409,7 +495,6 @@ impl OwnSurface {
         self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         self.request_presentation(presentation, qh);
         self.surface.commit();
-        Ok(())
     }
 
     /// Shows a CPU BGRA frame (e.g. from QEMU D-Bus display) on the picture subsurface.
@@ -530,12 +615,14 @@ impl OwnSurface {
         }
     }
 
+    /// Handles `zwp_linux_buffer_params_v1` replies. Returns `true` when `pending_slot` is now
+    /// ready to be committed via [`Self::commit_pending`].
     pub fn on_dmabuf_params_event(
         &mut self,
         params: &ZwpLinuxBufferParamsV1,
         tag: BufferParamTag,
         event: zwp_linux_buffer_params_v1::Event,
-    ) {
+    ) -> bool {
         match event {
             zwp_linux_buffer_params_v1::Event::Created { buffer } => {
                 self.pending_buffers.remove(&tag.key);
@@ -546,13 +633,18 @@ impl OwnSurface {
                     }
                 }
                 params.destroy();
+                self.pending_slot.as_ref().is_some_and(|p| p.key == tag.key)
             }
             zwp_linux_buffer_params_v1::Event::Failed => {
                 self.pending_buffers.remove(&tag.key);
+                if self.pending_slot.as_ref().is_some_and(|p| p.key == tag.key) {
+                    self.pending_slot = None;
+                }
                 self.dmabuf_failed = true;
                 params.destroy();
+                false
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -647,6 +739,7 @@ impl OwnSurface {
 
     pub fn release_all(&mut self) {
         self.pending_buffers.clear();
+        self.pending_slot = None;
         for (_, buf) in self.cached_buffers.drain() {
             buf.destroy();
         }

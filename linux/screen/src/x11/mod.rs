@@ -297,7 +297,7 @@ impl X11Screen {
         state.render_now();
 
         while state.session.running {
-            let timeout = if state.session.has_pending_abs() {
+            let timeout = if state.session.has_pending_abs() || state.session.has_pending_rel() {
                 Some(crate::session::ABS_MIN_INTERVAL)
             } else if !state.session.bar.has_picture {
                 Some(Duration::from_millis(60))
@@ -307,6 +307,7 @@ impl X11Screen {
             event_loop.dispatch(timeout, &mut state).map_err(|e| e.to_string())?;
             state.drain_x11_events();
             state.session.flush_pending_abs_if_due();
+            state.session.flush_pending_rel_if_due();
             if !state.session.bar.has_picture {
                 state.spinner_phase = (state.spinner_phase + 0.22) % std::f32::consts::TAU;
                 state.overlay_dirty = true;

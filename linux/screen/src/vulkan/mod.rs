@@ -7,6 +7,7 @@
 pub mod import;
 pub mod offload;
 pub mod shaders;
+pub mod thumbnail;
 
 use crate::frames::ring::is_dmabuf;
 use crate::frames::screen_frame::Placement;

@@ -392,7 +392,7 @@ impl WaylandScreen {
         state.sync_overlays();
 
         while state.session.running {
-            let timeout = if state.session.has_pending_abs() {
+            let timeout = if state.session.has_pending_abs() || state.session.has_pending_rel() {
                 Some(crate::session::ABS_MIN_INTERVAL)
             } else if !state.session.bar.has_picture {
                 Some(Duration::from_millis(60))
@@ -403,6 +403,7 @@ impl WaylandScreen {
             };
             event_loop.dispatch(timeout, &mut state).map_err(|e| format!("calloop dispatch: {e}"))?;
             state.session.flush_pending_abs_if_due();
+            state.session.flush_pending_rel_if_due();
             if !state.session.bar.has_picture {
                 state.spinner_phase = (state.spinner_phase + 0.22) % std::f32::consts::TAU;
                 state.overlay_dirty = true;
@@ -482,6 +483,10 @@ impl WaylandScreen {
         }
         if self.fullscreen {
             toplevel.set_fullscreen(None);
+        }
+        // Consume any desktop launch activation token so GNOME clears its startup loading cursor.
+        if let (Some(act), Some(tok)) = (&self.activation, crate::bus::start_token()) {
+            act.activate(tok, &surface);
         }
 
         surface.commit();
@@ -773,14 +778,12 @@ impl WaylandScreen {
                 self.session.frame_size = Some(fsize);
                 self.placement = fit_picture(self.width, self.height, self.scale, self.session.frame_size);
             }
-            if !self.session.bar.has_picture {
-                self.session.bar.has_picture = true;
-                self.overlay_dirty = true;
-            }
             self.session.maybe_save_thumbnail_from_slot(&slot);
 
+            let mut committed = false;
             if self.use_vulkan {
                 self.present_vulkan(Some(slot), None);
+                committed = true;
             } else {
                 let comp = self.compositor.clone();
                 let shm = self.shm.clone();
@@ -789,7 +792,7 @@ impl WaylandScreen {
                 let qh = self.qh.clone();
                 let sdr_nits = self.session.gpu_socket.as_ref().and_then(FrameSource::sdr_white_nits);
                 if let (Some(own), Some(comp)) = (&mut self.own_surface, &comp) {
-                    if let Err(err) = own.show_slot(
+                    match own.show_slot(
                         slot,
                         self.placement,
                         None,
@@ -802,17 +805,29 @@ impl WaylandScreen {
                         sdr_nits,
                         &qh,
                     ) {
-                        self.session.log(&format!("frames: OwnSurface show_slot error: {err}"));
-                        own.dmabuf_failed = true;
-                    } else if own.take_parent_commit()
-                        && let Some(surf) = &self.surface
-                    {
-                        surf.commit();
+                        Ok(did_commit) => {
+                            committed = did_commit;
+                            if own.take_parent_commit()
+                                && let Some(surf) = &self.surface
+                            {
+                                surf.commit();
+                            }
+                        }
+                        Err(err) => {
+                            self.session.log(&format!("frames: OwnSurface show_slot error: {err}"));
+                            own.dmabuf_failed = true;
+                        }
                     }
                 }
             }
-            self.session.frames_shown += 1;
-            self.session.bench.record_recv_to_commit(t0.elapsed());
+            if committed {
+                if !self.session.bar.has_picture {
+                    self.session.bar.has_picture = true;
+                    self.overlay_dirty = true;
+                }
+                self.session.frames_shown += 1;
+                self.session.bench.record_recv_to_commit(t0.elapsed());
+            }
         } else if self.session.gpu_socket.is_none()
             && self.session.forwarded_frames.is_none()
             && let Some(cpu) = self.session.qemu_display.as_mut().and_then(FrameSource::newest_cpu)

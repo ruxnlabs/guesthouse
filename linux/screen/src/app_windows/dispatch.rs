@@ -215,7 +215,7 @@ impl Dispatch<WlSeat, ()> for AppWindowsHub {
     ) {
         if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = ev {
             if caps.contains(Capability::Pointer) {
-                s.seat.bind_pointer(seat, s.cursor_shape_mgr.as_ref(), None, qh);
+                s.seat.bind_pointer(seat, s.cursor_shape_mgr.as_ref(), qh);
             }
             if caps.contains(Capability::Keyboard) {
                 s.seat.bind_keyboard(seat, qh);
@@ -519,10 +519,12 @@ impl Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag> for AppWindowsHub {
         ev: zwp_linux_buffer_params_v1::Event,
         tag: &BufferParamTag,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
-        if let Some(view) = s.views.get_mut(&tag.owner) {
-            view.own.on_dmabuf_params_event(params, *tag, ev);
+        if let Some(view) = s.views.get_mut(&tag.owner)
+            && view.own.on_dmabuf_params_event(params, *tag, ev)
+        {
+            view.own.commit_pending(s.presentation.as_ref(), &s.colour, None, qh);
         }
     }
 

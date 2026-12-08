@@ -207,20 +207,15 @@ impl SeatInput {
         &mut self,
         seat: &WlSeat,
         cursor_mgr: Option<&WpCursorShapeManagerV1>,
-        rel_mgr: Option<&ZwpRelativePointerManagerV1>,
         qh: &QueueHandle<D>,
     ) where
-        D: Dispatch<WlPointer, ()>
-            + Dispatch<WpCursorShapeDeviceV1, ()>
-            + Dispatch<ZwpRelativePointerV1, ()>
-            + 'static,
+        D: Dispatch<WlPointer, ()> + Dispatch<WpCursorShapeDeviceV1, ()> + 'static,
     {
         if self.pointer.is_some() {
             return;
         }
         let ptr = seat.get_pointer(qh, ());
         self.cursor_shape = cursor_mgr.map(|m| m.get_pointer(&ptr, qh, ()));
-        self.relative_pointer = rel_mgr.map(|m| m.get_relative_pointer(&ptr, qh, ()));
         self.pointer = Some(ptr);
     }
 
@@ -237,11 +232,12 @@ impl SeatInput {
     pub fn lock_pointer<D>(
         &mut self,
         constraints: Option<&ZwpPointerConstraintsV1>,
+        rel_mgr: Option<&ZwpRelativePointerManagerV1>,
         surface: &WlSurface,
         qh: &QueueHandle<D>,
     ) -> bool
     where
-        D: Dispatch<ZwpLockedPointerV1, ()> + 'static,
+        D: Dispatch<ZwpLockedPointerV1, ()> + Dispatch<ZwpRelativePointerV1, ()> + 'static,
     {
         if self.locked_pointer.is_some() {
             return true;
@@ -249,13 +245,21 @@ impl SeatInput {
         let (Some(mgr), Some(ptr)) = (constraints, &self.pointer) else {
             return false;
         };
-        let locked = mgr.lock_pointer(surface, ptr, None, Lifetime::Persistent, qh, ());
+        if let Some(old_rel) = self.relative_pointer.take() {
+            old_rel.destroy();
+        }
+        self.relative_pointer = rel_mgr.map(|m| m.get_relative_pointer(ptr, qh, ()));
+        // Use Lifetime::Oneshot so the compositor never silently re-locks after focus returns.
+        let locked = mgr.lock_pointer(surface, ptr, None, Lifetime::Oneshot, qh, ());
         self.locked_pointer = Some(locked);
         self.hide_pointer_cursor();
         true
     }
 
     pub fn unlock_pointer(&mut self) {
+        if let Some(rel) = self.relative_pointer.take() {
+            rel.destroy();
+        }
         if let Some(locked) = self.locked_pointer.take() {
             locked.destroy();
         }
