@@ -140,7 +140,7 @@ new_test() {
     FIRMWARE_HERE=no
     OSTREE=no
     KVM_CLOSED=no
-    WITHOUT_NAMESPACE=no
+    BESIDE_PROCESS=
     fake_os fedora
     make_toolbox
     test_failed=no
@@ -167,10 +167,13 @@ sandbox() {
     mkdir -p "$T/firmware"
     [ "$FIRMWARE_HERE" = no ] || printf '{"targets": [{"architecture": "x86_64"}]}' >"$T/firmware/x.json"
     options+=(--ro-bind "$T/firmware" /usr/share/qemu/firmware)
+    # A process can't read /proc/PID/exe of one in another user namespace. A test with a pretend VM
+    # starts it in a user namespace of its own (`start_process_as`), and the sandbox joins that one,
+    # so the script sees the VM and still only the test's world: its firmware, its /dev/kvm, its OS.
+    # Run with none, a runner's empty firmware folder and closed /dev/kvm decided what it saw.
+    [ -z "$BESIDE_PROCESS" ] || exec 9<"/proc/$BESIDE_PROCESS/ns/user"
+    [ -z "$BESIDE_PROCESS" ] || options=(--userns 9 "${options[@]}")
     local wrapper=("$(command -v bwrap)" "${options[@]}")
-    # A process in a namespace can't read /proc/PID/exe of one outside it, so a test with a pretend VM
-    # runs with only the fake HOME around it.
-    [ "$WITHOUT_NAMESPACE" = no ] || wrapper=()
     env -i HOME="$H" PATH="$T/bin" XDG_RUNTIME_DIR="$T/runtime" STAND_IN_LOG="$T/log" \
         FAKE_RELEASES="$T/releases" FAKE_LIBRARIES="$T/libraries" LIBRARIES_PRESENT="${LIBRARIES_PRESENT:-}" \
         DBUS_SESSION_BUS_ADDRESS="${FAKE_SESSION_BUS:-}" FAKE_FIRMWARE="$T/firmware" FAKE_WINDOW="$T/window" SUDO_FAILS="${SUDO_FAILS:-}" FAKE_GPU_REFUSED="${FAKE_GPU_REFUSED:-}" FAKE_AMD="${FAKE_AMD:-}" FAKE_INTEL="${FAKE_INTEL:-}" FAKE_GTK="${FAKE_GTK-4.20}" \

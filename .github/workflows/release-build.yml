@@ -280,12 +280,14 @@ jobs:
           name: release-${{ needs.prepare.outputs.version }}
           path: ${{ env.BUILD_FOLDER }}
       # Ubuntu's AppArmor keeps bubblewrap from making its namespaces unless told. The runner is a
-      # throwaway machine.
+      # throwaway machine. The packaging's tests build the payload, and with it the NVAPI wrapper,
+      # which wants MinGW and Rust's Windows target.
       - name: What the tests need
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo apt-get install -y --no-install-recommends bubblewrap gcc-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
           # The tests mount their own firmware list over QEMU's, and bubblewrap can't make the folder
           # on a read-only root, so it has to be there. The runner has no QEMU of its own.
           sudo mkdir -p /usr/share/qemu/firmware

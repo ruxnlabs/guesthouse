@@ -91,18 +91,28 @@ t_nothing_installed_is_nothing_to_do() {
 start_process_as() {
     local program=$1
     shift
-    WITHOUT_NAMESPACE=yes
     mkdir -p "$(dirname "$program")"
     rm -f "$program"
     cp "$(readlink -f "$T/bin/bash")" "$program"
     mkfifo "$T/hold"
-    HOME=${VM_HOME:-$H} "$program" -c 'exec 3<>"$0"; read -r -t 60 line <&3' "$T/hold" "$@" &
+    # In a user namespace of its own, which the test's sandbox then joins (`sandbox` in run.sh), so the
+    # script can read the pretend VM's /proc/PID/exe and still sees only the test's world.
+    HOME=${VM_HOME:-$H} unshare --user --map-current-user \
+        "$program" -c 'exec 3<>"$0"; read -r -t 60 line <&3' "$T/hold" "$@" &
     process=$!
+    # Until unshare has made the namespace, the process is still in the test's own.
+    local tries=0
+    while [ "$(readlink "/proc/$process/ns/user")" = "$(readlink /proc/self/ns/user)" ] && [ $tries -lt 100 ]; do
+        sleep 0.05
+        tries=$((tries + 1))
+    done
+    BESIDE_PROCESS=$process
 }
 
 stop_process() {
     kill "$process" 2>/dev/null
     wait "$process" 2>/dev/null
+    BESIDE_PROCESS=
 }
 
 t_a_vm_of_this_install_stops_the_uninstall() {
