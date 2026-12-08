@@ -2,9 +2,9 @@
 
 use super::guest_cursor::CursorPicture;
 use super::ring::Buffers;
-use super::{CursorUpdate, FrameSource, SlotFrame};
+use super::{CursorUpdate, FrameSource, RingSyncFds, SlotFrame, SyncPoints};
 use guesthouse_frame_socket::{
-    CursorMove, Format, Frame, FrameSocket, Hello, Light, Message, Packet, Release, SOCKET_NAME,
+    CursorMove, Format, Frame, FrameSocket, FrameSync, Hello, Light, Message, Packet, Release, SOCKET_NAME,
 };
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
@@ -22,9 +22,11 @@ pub struct SocketFrames {
     finished: Sender<Release>,
     releases: Receiver<Release>,
     release_wake: Option<calloop::ping::Ping>,
-    unshown: Option<(Frame, Instant)>,
+    unshown: Option<(Frame, Option<SyncPoints>, Instant)>,
     alive: bool,
     light: Option<Light>,
+    pending_frame_sync: Option<FrameSync>,
+    pending_ring_sync: Option<RingSyncFds>,
     cursor: Option<CursorPicture>,
     cursor_at: Option<CursorMove>,
     cursor_changed: bool,
@@ -57,6 +59,7 @@ fn in_order(offered: Vec<Format>) -> Vec<Format> {
 }
 
 impl SocketFrames {
+    #[allow(clippy::too_many_arguments)]
     pub fn connect(
         run_folder: &Path,
         offered_formats: Vec<Format>,
@@ -64,6 +67,7 @@ impl SocketFrames {
         peak_nits: u32,
         in_memory: bool,
         tiles: bool,
+        wants_sync: bool,
         release_wake: Option<calloop::ping::Ping>,
     ) -> io::Result<Self> {
         let socket = FrameSocket::connect(&run_folder.join(SOCKET_NAME))?;
@@ -75,6 +79,9 @@ impl SocketFrames {
         };
         socket.send(&Message::Hello(hello), &[])?;
         socket.send(&Message::CursorWanted, &[])?;
+        if wants_sync && !in_memory {
+            socket.send(&Message::SyncWanted, &[])?;
+        }
         socket.set_nonblocking(true)?;
         let (finished, releases) = channel();
         Ok(Self {
@@ -86,6 +93,8 @@ impl SocketFrames {
             unshown: None,
             alive: true,
             light: None,
+            pending_frame_sync: None,
+            pending_ring_sync: None,
             cursor: None,
             cursor_at: None,
             cursor_changed: false,
@@ -108,19 +117,30 @@ impl SocketFrames {
     pub fn catch_up(&mut self) {
         self.send_releases();
         let Some(newest) = self.take_messages() else { return };
-        if let Some((older, _)) = self.unshown.replace(newest) {
+        if let Some((older, _, _)) = self.unshown.replace(newest) {
             self.release(older.generation, older.slot);
         }
     }
 
-    fn take_messages(&mut self) -> Option<(Frame, Instant)> {
-        let mut newest: Option<(Frame, Instant)> = None;
+    fn take_messages(&mut self) -> Option<(Frame, Option<SyncPoints>, Instant)> {
+        let mut newest: Option<(Frame, Option<SyncPoints>, Instant)> = None;
         loop {
             match self.socket.receive() {
                 Ok(None) => return newest,
                 Ok(Some(Packet { message: Message::Ring(ring), fds })) => {
                     self.buffers = Buffers::new(&ring, fds);
+                    self.pending_frame_sync = None;
                     newest = None;
+                }
+                Ok(Some(Packet { message: Message::RingSync(rs), fds })) => {
+                    let mut iter = fds.into_iter();
+                    if let (Some(acquire), Some(release)) = (iter.next(), iter.next()) {
+                        self.pending_ring_sync =
+                            Some(RingSyncFds { generation: rs.generation, acquire, release });
+                    }
+                }
+                Ok(Some(Packet { message: Message::FrameSync(fs), .. })) => {
+                    self.pending_frame_sync = Some(fs);
                 }
                 Ok(Some(Packet { message: Message::CursorShape(shape), fds })) => {
                     self.cursor = fds.into_iter().next().and_then(|file| CursorPicture::read(&shape, file));
@@ -138,7 +158,12 @@ impl SocketFrames {
                     if self.light.is_some_and(|light| light.slot != frame.slot) {
                         self.light = None;
                     }
-                    if let Some((older, _)) = newest.replace((frame, Instant::now())) {
+                    let sync = self
+                        .pending_frame_sync
+                        .take()
+                        .filter(|s| s.generation == frame.generation && s.slot == frame.slot)
+                        .map(|s| SyncPoints { acquire: s.acquire_point, release: s.release_point });
+                    if let Some((older, _, _)) = newest.replace((frame, sync, Instant::now())) {
                         self.release(older.generation, older.slot);
                     }
                 }
@@ -154,7 +179,7 @@ impl SocketFrames {
     /// Takes the newest slot along with the timestamp when the packet was read from the socket.
     pub fn newest_slot_timed(&mut self) -> Option<(SlotFrame, Instant)> {
         self.catch_up();
-        let (frame, received_at) = self.unshown.take()?;
+        let (frame, sync, received_at) = self.unshown.take()?;
         let Some(file) = self.buffers.as_ref().and_then(|buffers| buffers.slot(&frame)) else {
             self.release(frame.generation, frame.slot);
             return None;
@@ -169,7 +194,7 @@ impl SocketFrames {
             }
         });
         let (generation, slot) = (frame.generation, frame.slot);
-        Some((SlotFrame { file, descriptor: frame.descriptor, generation, slot, release }, received_at))
+        Some((SlotFrame { file, descriptor: frame.descriptor, generation, slot, sync, release }, received_at))
     }
 }
 
@@ -208,6 +233,10 @@ impl FrameSource for SocketFrames {
             (Some(cursor), _) => Some(CursorUpdate::Picture(cursor.clone())),
             (None, _) => None,
         }
+    }
+
+    fn take_ring_sync(&mut self) -> Option<RingSyncFds> {
+        self.pending_ring_sync.take()
     }
 }
 

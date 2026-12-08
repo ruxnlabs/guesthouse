@@ -15,7 +15,7 @@ use crate::frames::dmabuf_feedback::{self, Reading, Tranche};
 use crate::frames::ring::is_dmabuf;
 use crate::frames::screen_frame::Placement;
 use crate::frames::surface_formats::{LINEAR, opaque_twin, pixel_bytes, shm_layout};
-use crate::frames::{CpuFrame, SlotFrame};
+use crate::frames::{CpuFrame, RingSyncFds, SlotFrame};
 use crate::wayland::output_colours::{ColourTracker, OutputDescTag};
 use crate::wayland::shm_pool::{ShmBufferTag, ShmPool};
 use guesthouse_frame_socket::Descriptor;
@@ -40,6 +40,11 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1::{self, ZwpLinuxBufferParamsV1},
     zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
     zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+};
+use wayland_protocols::wp::linux_drm_syncobj::v1::client::{
+    wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1,
+    wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1,
+    wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1,
 };
 use wayland_protocols::wp::presentation_time::client::{
     wp_presentation::WpPresentation,
@@ -109,6 +114,9 @@ pub struct OwnSurface {
     hdr_key: Option<(u32, u32)>,
     hdr_ready: bool,
     pub dmabuf_failed: bool,
+    syncobj_surface: Option<WpLinuxDrmSyncobjSurfaceV1>,
+    sync_timelines: Option<(u32, WpLinuxDrmSyncobjTimelineV1, WpLinuxDrmSyncobjTimelineV1)>,
+    pub explicit_sync_frames: u64,
     pub shown: ShownStats,
     epoch: Instant,
     last_stats_log: Instant,
@@ -120,6 +128,7 @@ pub struct OwnSurfaceGlobals<'a> {
     pub subcompositor: &'a WlSubcompositor,
     pub viewporter: Option<&'a WpViewporter>,
     pub dmabuf: Option<&'a ZwpLinuxDmabufV1>,
+    pub syncobj_mgr: Option<&'a WpLinuxDrmSyncobjManagerV1>,
     pub content_type: Option<&'a WpContentTypeManagerV1>,
     pub tearing: Option<&'a WpTearingControlManagerV1>,
     pub colour: &'a ColourTracker,
@@ -140,6 +149,7 @@ impl OwnSurface {
             + Dispatch<WpTearingControlV1, ()>
             + Dispatch<WpColorManagementSurfaceV1, ()>
             + Dispatch<ZwpLinuxDmabufFeedbackV1, u32>
+            + Dispatch<WpLinuxDrmSyncobjSurfaceV1, ()>
             + Dispatch<wayland_client::protocol::wl_region::WlRegion, ()>
             + 'static,
     {
@@ -164,6 +174,7 @@ impl OwnSurface {
         let dmabuf_feedback = globals
             .dmabuf
             .and_then(|dm| (dm.version() >= 4).then(|| dm.get_surface_feedback(&surface, qh, owner)));
+        let syncobj_surface = globals.syncobj_mgr.map(|sm| sm.get_surface(&surface, qh, ()));
 
         let now = Instant::now();
         Self {
@@ -192,6 +203,9 @@ impl OwnSurface {
             hdr_key: None,
             hdr_ready: false,
             dmabuf_failed: false,
+            syncobj_surface,
+            sync_timelines: None,
+            explicit_sync_frames: 0,
             shown: ShownStats::default(),
             epoch: now,
             last_stats_log: now,
@@ -211,6 +225,24 @@ impl OwnSurface {
                 PresentationHint::Vsync
             });
         }
+    }
+
+    /// Imports the acquire and release DRM syncobj timelines for a ring generation.
+    pub fn import_sync_timelines<D>(
+        &mut self,
+        mgr: &WpLinuxDrmSyncobjManagerV1,
+        fds: &RingSyncFds,
+        qh: &QueueHandle<D>,
+    ) where
+        D: Dispatch<WpLinuxDrmSyncobjTimelineV1, ()> + 'static,
+    {
+        if let Some((_, old_acq, old_rel)) = self.sync_timelines.take() {
+            old_acq.destroy();
+            old_rel.destroy();
+        }
+        let acq = mgr.import_timeline(fds.acquire.as_fd(), qh, ());
+        let rel = mgr.import_timeline(fds.release.as_fd(), qh, ());
+        self.sync_timelines = Some((fds.generation, acq, rel));
     }
 
     pub fn place(
@@ -326,6 +358,15 @@ impl OwnSurface {
         self.last_format = Some((opaque_twin(d.format.fourcc), d.format.modifier));
         self.holds.hold(buf_id, slot.release);
         self.surface.attach(Some(&wl_buf), 0, 0);
+        if is_dma
+            && let (Some(ss), Some((sync_gen, acq_tl, rel_tl)), Some(pts)) =
+                (&self.syncobj_surface, &self.sync_timelines, slot.sync)
+            && *sync_gen == slot.generation
+        {
+            ss.set_acquire_point(acq_tl, (pts.acquire >> 32) as u32, pts.acquire as u32);
+            ss.set_release_point(rel_tl, (pts.release >> 32) as u32, pts.release as u32);
+            self.explicit_sync_frames += 1;
+        }
         self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
         self.request_presentation(presentation, qh);
         self.surface.commit();
@@ -516,8 +557,8 @@ impl OwnSurface {
 
     pub fn stats_line(&self) -> String {
         format!(
-            "frames: Shown {{ presented: {}, zero_copy: {}, discarded: {} }}",
-            self.shown.presented, self.shown.zero_copy, self.shown.discarded
+            "frames: Shown {{ presented: {}, zero_copy: {}, discarded: {}, explicit_sync: {} }}",
+            self.shown.presented, self.shown.zero_copy, self.shown.discarded, self.explicit_sync_frames
         )
     }
 
@@ -552,6 +593,13 @@ impl Drop for OwnSurface {
     fn drop(&mut self) {
         self.release_all();
         self.pending_feedback.clear();
+        if let Some((_, acq, rel)) = self.sync_timelines.take() {
+            acq.destroy();
+            rel.destroy();
+        }
+        if let Some(ss) = self.syncobj_surface.take() {
+            ss.destroy();
+        }
         if let Some(d) = self.hdr_desc.take() {
             d.destroy();
         }

@@ -191,6 +191,7 @@ impl FrameSource for ForwardedFrames {
             descriptor,
             generation: self.generation,
             slot: slot as u32,
+            sync: None,
             release: Box::new(|| {}),
         })
     }

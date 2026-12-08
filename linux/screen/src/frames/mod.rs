@@ -24,12 +24,27 @@ use std::sync::Arc;
 
 const BYTES_PER_PIXEL: usize = 4;
 
+/// Explicit sync timeline points (`wp_linux_drm_syncobj_v1`) for one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncPoints {
+    pub acquire: u64,
+    pub release: u64,
+}
+
+/// Exported DRM syncobj timeline fds (`acquire`, `release`) for one ring generation.
+pub struct RingSyncFds {
+    pub generation: u32,
+    pub acquire: OwnedFd,
+    pub release: OwnedFd,
+}
+
 /// A GPU dmabuf or memfd ring slot frame.
 pub struct SlotFrame {
     pub file: Arc<OwnedFd>,
     pub descriptor: Descriptor,
     pub generation: u32,
     pub slot: u32,
+    pub sync: Option<SyncPoints>,
     pub release: Box<dyn FnOnce() + Send>,
 }
 
@@ -97,6 +112,9 @@ pub trait FrameSource {
         None
     }
     fn take_cursor_update(&mut self) -> Option<CursorUpdate> {
+        None
+    }
+    fn take_ring_sync(&mut self) -> Option<RingSyncFds> {
         None
     }
 }

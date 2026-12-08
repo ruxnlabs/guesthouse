@@ -303,12 +303,14 @@ impl ScreenSession {
 
     /// Attempts to connect `SocketFrames` if `route == FrameSocket` and not yet connected.
     /// Returns `true` if a new connection was just established (caller should register its fd on calloop).
+    #[allow(clippy::too_many_arguments)]
     pub fn connect_frame_socket(
         &mut self,
         offered_formats: Vec<Format>,
         refresh_millihertz: u32,
         peak_nits: u32,
         wants_tiles: bool,
+        wants_sync: bool,
         release_wake: Option<calloop::ping::Ping>,
     ) -> bool {
         if self.route != FrameRoute::FrameSocket {
@@ -327,6 +329,7 @@ impl ScreenSession {
             peak_nits,
             self.memory_frames,
             wants_tiles,
+            wants_sync,
             release_wake,
         ) {
             Ok(sock) => {

@@ -61,6 +61,11 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
     zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
+use wayland_protocols::wp::linux_drm_syncobj::v1::client::{
+    wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1,
+    wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1,
+    wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1,
+};
 use wayland_protocols::wp::pointer_constraints::zv1::client::{
     zwp_locked_pointer_v1::{self, ZwpLockedPointerV1},
     zwp_pointer_constraints_v1::ZwpPointerConstraintsV1,
@@ -115,6 +120,9 @@ delegate_noop!(WaylandScreen: ignore ZwpIdleInhibitManagerV1);
 delegate_noop!(WaylandScreen: ignore ZwpIdleInhibitorV1);
 delegate_noop!(WaylandScreen: ignore WpPresentation);
 delegate_noop!(WaylandScreen: ignore ZwpLinuxDmabufV1);
+delegate_noop!(WaylandScreen: ignore WpLinuxDrmSyncobjManagerV1);
+delegate_noop!(WaylandScreen: ignore WpLinuxDrmSyncobjSurfaceV1);
+delegate_noop!(WaylandScreen: ignore WpLinuxDrmSyncobjTimelineV1);
 delegate_noop!(WaylandScreen: ignore ZwpRelativePointerManagerV1);
 delegate_noop!(WaylandScreen: ignore ZwpPointerConstraintsV1);
 delegate_noop!(WaylandScreen: ignore ZwpKeyboardShortcutsInhibitManagerV1);
@@ -163,6 +171,9 @@ impl Dispatch<WlRegistry, ()> for WaylandScreen {
                 }
                 "zwp_linux_dmabuf_v1" => {
                     state.dmabuf = Some(reg.bind(name, version.min(4), qh, ()));
+                }
+                "wp_linux_drm_syncobj_manager_v1" => {
+                    state.syncobj_mgr = Some(reg.bind(name, version.min(1), qh, ()));
                 }
                 "zwp_relative_pointer_manager_v1" => {
                     state.rel_pointer_mgr = Some(reg.bind(name, version.min(1), qh, ()));

@@ -14,7 +14,7 @@ use super::view::{AppView, ViewRole, secure_cell};
 use crate::bench::LatencyTracker;
 use crate::frames::slot_hold::HeldFrame;
 use crate::frames::socket_frames::SocketFrames;
-use crate::frames::{CursorUpdate, FrameSource};
+use crate::frames::{CursorUpdate, FrameSource, RingSyncFds};
 use crate::session::clipboard_worker::ClipboardWorker;
 use crate::session::files_worker::{FileEvent, FileLink};
 use crate::session::wheel_steps;
@@ -49,6 +49,7 @@ use wayland_protocols::wp::content_type::v1::client::wp_content_type_manager_v1:
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
+use wayland_protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
 use wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation;
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use wayland_protocols::wp::tearing_control::v1::client::wp_tearing_control_manager_v1::WpTearingControlManagerV1;
@@ -75,6 +76,8 @@ pub struct AppWindowsHub {
     pub tearing_mgr: Option<WpTearingControlManagerV1>,
     pub presentation: Option<WpPresentation>,
     pub dmabuf: Option<ZwpLinuxDmabufV1>,
+    pub syncobj_mgr: Option<WpLinuxDrmSyncobjManagerV1>,
+    pub ring_sync: Option<RingSyncFds>,
     pub cursor_shape_mgr: Option<WpCursorShapeManagerV1>,
     pub decoration_mgr: Option<ZxdgDecorationManagerV1>,
     pub data_mgr: Option<WlDataDeviceManager>,
@@ -162,6 +165,8 @@ impl AppWindowsHub {
             tearing_mgr: None,
             presentation: None,
             dmabuf: None,
+            syncobj_mgr: None,
+            ring_sync: None,
             cursor_shape_mgr: None,
             decoration_mgr: None,
             data_mgr: None,
@@ -298,6 +303,7 @@ impl AppWindowsHub {
                 peak,
                 self.memory_frames,
                 self.wants_tiles,
+                self.syncobj_mgr.is_some(),
                 Some(self.release_ping.clone()),
             ) {
                 self.gpu_socket = Some(sock);
@@ -391,6 +397,7 @@ impl AppWindowsHub {
             subcompositor: &subcomp,
             viewporter: self.viewporter.as_ref(),
             dmabuf: self.dmabuf.as_ref(),
+            syncobj_mgr: self.syncobj_mgr.as_ref(),
             content_type: self.content_type_mgr.as_ref(),
             tearing: self.tearing_mgr.as_ref(),
             colour: &self.colour,
@@ -431,6 +438,10 @@ impl AppWindowsHub {
         };
 
         let sid = view.surface_id;
+        let mut view = view;
+        if let (Some(mgr), Some(rs)) = (&self.syncobj_mgr, &self.ring_sync) {
+            view.own.import_sync_timelines(mgr, rs, &qh);
+        }
         if let ViewRole::Toplevel { app_id: Some(ref aid), .. } = view.role {
             self.published.set(sid, aid.clone());
         }
@@ -551,6 +562,7 @@ impl AppWindowsHub {
             subcompositor: &subcomp,
             viewporter: self.viewporter.as_ref(),
             dmabuf: self.dmabuf.as_ref(),
+            syncobj_mgr: self.syncobj_mgr.as_ref(),
             content_type: self.content_type_mgr.as_ref(),
             tearing: self.tearing_mgr.as_ref(),
             colour: &self.colour,
@@ -600,6 +612,16 @@ impl AppWindowsHub {
                 self.gpu_socket = None;
                 self.ensure_connections();
             }
+        }
+
+        if let Some(rs) = self.gpu_socket.as_mut().and_then(FrameSource::take_ring_sync) {
+            if let Some(mgr) = &self.syncobj_mgr {
+                let qh = self.qh.clone();
+                for view in self.views.values_mut() {
+                    view.own.import_sync_timelines(mgr, &rs, &qh);
+                }
+            }
+            self.ring_sync = Some(rs);
         }
 
         if let Some(upd) = self.gpu_socket.as_mut().and_then(FrameSource::take_cursor_update) {

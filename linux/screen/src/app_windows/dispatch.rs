@@ -53,6 +53,11 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
     zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
+use wayland_protocols::wp::linux_drm_syncobj::v1::client::{
+    wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1,
+    wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1,
+    wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1,
+};
 use wayland_protocols::wp::presentation_time::client::{
     wp_presentation::WpPresentation,
     wp_presentation_feedback::{self, WpPresentationFeedback},
@@ -96,6 +101,9 @@ delegate_noop!(AppWindowsHub: ignore WpTearingControlManagerV1);
 delegate_noop!(AppWindowsHub: ignore WpTearingControlV1);
 delegate_noop!(AppWindowsHub: ignore WpPresentation);
 delegate_noop!(AppWindowsHub: ignore ZwpLinuxDmabufV1);
+delegate_noop!(AppWindowsHub: ignore WpLinuxDrmSyncobjManagerV1);
+delegate_noop!(AppWindowsHub: ignore WpLinuxDrmSyncobjSurfaceV1);
+delegate_noop!(AppWindowsHub: ignore WpLinuxDrmSyncobjTimelineV1);
 delegate_noop!(AppWindowsHub: ignore ZwpRelativePointerManagerV1);
 delegate_noop!(AppWindowsHub: ignore ZwpRelativePointerV1);
 delegate_noop!(AppWindowsHub: ignore WpCursorShapeManagerV1);
@@ -136,6 +144,9 @@ impl Dispatch<WlRegistry, ()> for AppWindowsHub {
                 }
                 "wp_presentation" => s.presentation = Some(reg.bind(name, version.min(2), qh, ())),
                 "zwp_linux_dmabuf_v1" => s.dmabuf = Some(reg.bind(name, version.min(4), qh, ())),
+                "wp_linux_drm_syncobj_manager_v1" => {
+                    s.syncobj_mgr = Some(reg.bind(name, version.min(1), qh, ()))
+                }
                 "wp_cursor_shape_manager_v1" => {
                     s.cursor_shape_mgr = Some(reg.bind(name, version.min(1), qh, ()))
                 }

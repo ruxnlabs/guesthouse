@@ -740,6 +740,7 @@ impl X11Screen {
             rate,
             0,
             self.wants_tiles,
+            false,
             Some(self.release_ping.clone()),
         ) {
             self.register_socket_wake();

@@ -180,6 +180,7 @@ impl AppView {
             + Dispatch<wayland_protocols::wp::tearing_control::v1::client::wp_tearing_control_v1::WpTearingControlV1, ()>
             + Dispatch<wayland_protocols::wp::color_management::v1::client::wp_color_management_surface_v1::WpColorManagementSurfaceV1, ()>
             + Dispatch<ZwpLinuxDmabufFeedbackV1, u32>
+            + Dispatch<wayland_protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1, ()>
             + Dispatch<WlRegion, ()>
             + Dispatch<XdgSurface, u32>
             + Dispatch<XdgToplevel, u32>
@@ -296,6 +297,7 @@ impl AppView {
             + Dispatch<wayland_protocols::wp::tearing_control::v1::client::wp_tearing_control_v1::WpTearingControlV1, ()>
             + Dispatch<wayland_protocols::wp::color_management::v1::client::wp_color_management_surface_v1::WpColorManagementSurfaceV1, ()>
             + Dispatch<ZwpLinuxDmabufFeedbackV1, u32>
+            + Dispatch<wayland_protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1, ()>
             + Dispatch<WlRegion, ()>
             + Dispatch<XdgSurface, u32>
             + Dispatch<XdgPopup, u32>

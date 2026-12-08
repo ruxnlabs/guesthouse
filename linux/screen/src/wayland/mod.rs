@@ -51,6 +51,7 @@ use wayland_protocols::wp::idle_inhibit::zv1::client::{
 };
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
+use wayland_protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
 use wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation;
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
@@ -127,6 +128,7 @@ pub struct WaylandScreen {
     pub idle_inhibit_mgr: Option<ZwpIdleInhibitManagerV1>,
     pub presentation: Option<WpPresentation>,
     pub dmabuf: Option<ZwpLinuxDmabufV1>,
+    pub syncobj_mgr: Option<WpLinuxDrmSyncobjManagerV1>,
     pub rel_pointer_mgr: Option<ZwpRelativePointerManagerV1>,
     pub pointer_constraints: Option<ZwpPointerConstraintsV1>,
     pub shortcuts_inhibit_mgr: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
@@ -223,6 +225,7 @@ impl WaylandScreen {
             idle_inhibit_mgr: None,
             presentation: None,
             dmabuf: None,
+            syncobj_mgr: None,
             rel_pointer_mgr: None,
             pointer_constraints: None,
             shortcuts_inhibit_mgr: None,
@@ -448,6 +451,7 @@ impl WaylandScreen {
             subcompositor: &subcomp,
             viewporter: self.viewporter.as_ref(),
             dmabuf: self.dmabuf.as_ref(),
+            syncobj_mgr: self.syncobj_mgr.as_ref(),
             content_type: self.content_type_mgr.as_ref(),
             tearing: self.tearing_mgr.as_ref(),
             colour: &self.colour,
@@ -572,11 +576,13 @@ impl WaylandScreen {
             })
             .unwrap_or_default();
 
+        let wants_sync = self.syncobj_mgr.is_some();
         if self.session.connect_frame_socket(
             offered,
             self.output_millihertz,
             peak,
             self.wants_tiles,
+            wants_sync,
             Some(self.release_ping.clone()),
         ) {
             self.register_socket_wake();
@@ -692,6 +698,17 @@ impl WaylandScreen {
                     self.reconnect_frame_socket();
                 }
             }
+        }
+
+        // Import explicit sync DRM timelines when a new ring generation arrives.
+        if let Some(ring_sync) = self.session.gpu_socket.as_mut().and_then(FrameSource::take_ring_sync)
+            && let (Some(mgr), Some(own)) = (&self.syncobj_mgr, &mut self.own_surface)
+        {
+            own.import_sync_timelines(mgr, &ring_sync, &self.qh);
+            self.session.log(&format!(
+                "frames: explicit sync (wp_linux_drm_syncobj_v1) active for ring {}",
+                ring_sync.generation
+            ));
         }
 
         // Check cursor updates from GPU socket or QEMU display.

@@ -1,8 +1,8 @@
 //! A slot that more than one reader shows at once, as when GTK draws a frame and the app's own
 //! surface then takes the same one over. The producer gets it back when the last of them is done.
 
-use super::SlotFrame;
 use super::surface_formats::LINEAR;
+use super::{SlotFrame, SyncPoints};
 use guesthouse_frame_socket::{Descriptor, Format};
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
@@ -49,13 +49,14 @@ pub struct HeldFrame {
     descriptor: Descriptor,
     generation: u32,
     slot: u32,
+    sync: Option<SyncPoints>,
     hold: SlotHold,
 }
 
 impl HeldFrame {
     pub fn new(frame: SlotFrame) -> Self {
-        let SlotFrame { file, descriptor, generation, slot, release } = frame;
-        Self { file, descriptor, generation, slot, hold: SlotHold::new(release) }
+        let SlotFrame { file, descriptor, generation, slot, sync, release } = frame;
+        Self { file, descriptor, generation, slot, sync, hold: SlotHold::new(release) }
     }
 
     /// The picture's width and height in pixels.
@@ -83,6 +84,7 @@ impl HeldFrame {
             descriptor: self.descriptor,
             generation: self.generation,
             slot: self.slot,
+            sync: self.sync,
             release: self.hold.for_reader(),
         }
     }
