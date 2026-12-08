@@ -10,7 +10,8 @@ use crate::line_edit::{EditMods, KeyEditOutcome, LineEdit};
 use crate::modals::{render_confirm_dialog, render_more_menu, render_palette_modal, render_settings_modal};
 use crate::model::{AppModel, PathRequest, ServiceView, TabId, UiAction};
 use crate::new_machine_modal::render_new_machine_modal;
-use crate::overview::render_overview;
+use crate::overview::{drawn_preview, render_overview};
+use crate::preview_release::{self, DrawnPreviews};
 use crate::report_modal::render_report_modal;
 use crate::sidebar::render_sidebar;
 use crate::tabs::{render_hardware, render_network, render_sharing, render_storage};
@@ -80,6 +81,8 @@ pub struct GuesthouseView {
     path_asked: Option<u64>,
     /// The page's scroll, moved to its end when the host changes `AppModel::page_to_end`.
     page_scroll: ScrollHandle,
+    /// The screen previews drawn, let go of in GPUI when the host replaces them (`preview_release.rs`).
+    previews: DrawnPreviews,
 }
 
 impl GuesthouseView {
@@ -119,6 +122,7 @@ impl GuesthouseView {
             },
             path_asked: None,
             page_scroll: ScrollHandle::new(),
+            previews: DrawnPreviews::default(),
         };
         if let Some(request) = asked {
             view.path_asked = Some(request.id);
@@ -200,6 +204,10 @@ impl GuesthouseView {
         {
             self.path_asked = Some(request.id);
             self.choose_paths(request.clone(), parent_of(window), cx);
+        }
+
+        for image in self.previews.take_gone(&next) {
+            preview_release::release(image, window, cx);
         }
 
         let edit_changed = self.active_field != prev_active_field
@@ -603,6 +611,7 @@ impl Render for GuesthouseView {
             );
         }
 
+        let mut shown_preview = None;
         content = match &self.model.service {
             ServiceView::Connecting => content.child(card(&p).child(
                 div().text_size(px(13.5)).text_color(p.subtext).child(self.model.host.connecting.clone()),
@@ -638,7 +647,10 @@ impl Render for GuesthouseView {
                         let areas_only = self.model.areas_only && tab != TabId::Overview;
                         let tab_el = match tab {
                             _ if areas_only => page_column(),
-                            TabId::Overview => render_overview(&self.model, m, &p, emit_factory),
+                            TabId::Overview => {
+                                shown_preview = drawn_preview(m).cloned();
+                                render_overview(&self.model, m, &p, emit_factory)
+                            }
                             TabId::Sharing => render_sharing(&self.model.host, m, &p, emit_factory),
                             TabId::Hardware => render_hardware(m, &p, emit_factory),
                             TabId::Network => {
@@ -685,6 +697,10 @@ impl Render for GuesthouseView {
                 }
             }
         };
+
+        if let Some(image) = &shown_preview {
+            self.previews.drawn(image);
+        }
 
         let modal_node: Option<Div> = if let Some(dlg) = &self.model.dialog {
             Some(render_confirm_dialog(dlg, &p, emit_factory))

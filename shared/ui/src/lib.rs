@@ -35,6 +35,8 @@ pub mod new_machine_sections;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod overview;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod preview_release;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod report_modal;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod setup;

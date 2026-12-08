@@ -472,6 +472,11 @@ fn console_row(
     setting_row("Console", &console_sub, console_ctrl, p)
 }
 
+/// The screen preview the Overview draws for `m`: only an active machine's shows.
+pub(crate) fn drawn_preview(m: &MachineVm) -> Option<&Arc<gpui::Image>> {
+    m.preview_image.as_ref().filter(|_| m.status.is_active())
+}
+
 fn render_hero_preview(
     m: &MachineVm,
     p: &Palette,
@@ -526,7 +531,7 @@ fn render_hero_preview(
                     .on_click(move |_, w, cx| e_card(UiAction::OpenScreen(name_card.clone()), w, cx))
             });
 
-        if let Some(preview) = &m.preview_image {
+        if let Some(preview) = drawn_preview(m) {
             screen_frame = screen_frame.child(
                 div()
                     .size_full()
