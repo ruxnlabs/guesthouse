@@ -10,6 +10,7 @@ mod args;
 mod gpu_loss;
 mod installer;
 mod instance;
+mod old_app;
 #[cfg(feature = "preview")]
 mod preview;
 mod shell;
@@ -66,11 +67,15 @@ fn main() -> ExitCode {
         }
     };
     log_panics(&context);
+    let token = env::var("XDG_ACTIVATION_TOKEN").or_else(|_| env::var("DESKTOP_STARTUP_ID")).ok();
+    // The GTK app of an earlier version, still open: it is shown, and this start ends.
+    if old_app::hand_over(token.as_deref()) {
+        return ExitCode::SUCCESS;
+    }
     // One app at a time: a second start hands its request to the first and ends.
     let instance = match instance::claim(&context.paths.runtime) {
         Ok(Claim::First(instance)) => instance,
         Ok(Claim::Running) => {
-            let token = env::var("XDG_ACTIVATION_TOKEN").or_else(|_| env::var("DESKTOP_STARTUP_ID")).ok();
             return match instance::send(&context.paths.runtime, &Asked { request, token }) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
