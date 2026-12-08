@@ -40,6 +40,7 @@ struct GuesthouseApp: App {
             if let machineID {
                 ScreenWindow(machineID: machineID)
                     .environment(library)
+                    .environment(library.screenHost)
                     .guesthouseLook()
             }
         }

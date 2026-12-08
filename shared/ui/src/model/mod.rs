@@ -17,7 +17,10 @@ mod tests;
 pub use actions::UiAction;
 pub use hardware::HardwareDraftVm;
 pub use host::HostText;
-pub use library::{ConsoleVm, CredentialsVm, MachineStatus, MachineVm, ServiceView};
+pub use library::{
+    ConsoleVm, CredentialsVm, InstallProgressPhase, InstallProgressVm, InstallStepVm, MachineStatus,
+    MachineVm, OverviewBannerVm, ResourceMonitorVm, ServiceView,
+};
 pub use modals::{DialogKind, DialogVm, PaletteEntryVm, PaletteVm, ReportVm, SettingsVm, ToastVm};
 pub use network::{NetworkDraftVm, PortForwardVm};
 pub use new_machine::{DriveOptionVm, DrivePartitionVm, NewMachineVm, NewSystemOption};

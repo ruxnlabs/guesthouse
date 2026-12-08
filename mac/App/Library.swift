@@ -171,7 +171,24 @@ final class Library {
         guard let service = machine.frames else { return nil }
         let key = machine.id + "|" + service
         if let known = sessions[key] { return known }
-        let session = ScreenSession(machine: machine, service: service)
+        let session = ScreenSession(
+            machine: machine,
+            service: service,
+            fetchFrameSync: { service, completion in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        Library.shared.agent.fetchFrameSyncEvent(service: service, completion: completion)
+                    }
+                }
+            },
+            onSessionChanged: { [weak self] id, session in
+                if let session {
+                    self?.screens[id] = session
+                } else {
+                    self?.screens.removeValue(forKey: id)
+                }
+            }
+        )
         sessions[key] = session
         return session
     }

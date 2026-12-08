@@ -5,6 +5,7 @@ use crate::areas::{self, PageCx};
 use crate::client_frame::framed;
 use crate::components::{BtnKind, DivWhenExt, card, clickable_btn, notice_banner};
 use crate::fields;
+use crate::install_view::render_install_view;
 use crate::line_edit::{EditMods, KeyEditOutcome, LineEdit};
 use crate::modals::{render_confirm_dialog, render_more_menu, render_palette_modal, render_settings_modal};
 use crate::model::{AppModel, PathRequest, ServiceView, TabId, UiAction};
@@ -62,6 +63,8 @@ pub struct GuesthouseView {
     /// chosen either way (a desktop can blur without saying so); without it the Settings sheet says
     /// where blur comes from.
     pub(crate) blur: bool,
+    #[cfg(target_os = "macos")]
+    pub(crate) on_backdrop: Option<Arc<dyn Fn(BackdropMode) + Send + Sync>>,
     /// The window's ask for blur through the standard Wayland protocol (`blur.rs`).
     #[cfg(target_os = "linux")]
     pub(crate) blur_request: crate::blur::BlurRequest,
@@ -99,13 +102,21 @@ impl GuesthouseView {
             dragging: false,
             last_backdrop,
             blur: true,
+            #[cfg(target_os = "macos")]
+            on_backdrop: None,
             #[cfg(target_os = "linux")]
             blur_request: Default::default(),
             #[cfg(target_os = "linux")]
             activation: Default::default(),
             #[cfg(target_os = "linux")]
             serving_clipboard: false,
-            buttons: if cfg!(windows) { Some(ButtonLayout::default()) } else { None },
+            buttons: if cfg!(windows) {
+                Some(ButtonLayout::default())
+            } else if cfg!(target_os = "macos") {
+                Some(ButtonLayout { left: Vec::new(), right: Vec::new() })
+            } else {
+                None
+            },
             path_asked: None,
             page_scroll: ScrollHandle::new(),
         };
@@ -131,7 +142,12 @@ impl GuesthouseView {
         }
         if next.backdrop != self.last_backdrop {
             self.last_backdrop = next.backdrop;
-            window.set_background_appearance(self.shown(next.backdrop).window_background());
+            let shown = self.shown(next.backdrop);
+            window.set_background_appearance(shown.window_background());
+            #[cfg(target_os = "macos")]
+            if let Some(cb) = &self.on_backdrop {
+                cb(shown);
+            }
         }
 
         // A field its area took away lets go of the caret, and what was typed in it goes.
@@ -256,7 +272,7 @@ impl GuesthouseView {
         if self.activation.copy(window, &text) {
             self.serve_clipboard(cx);
         }
-        #[cfg(windows)]
+        #[cfg(not(target_os = "linux"))]
         let _ = (window, text);
     }
 
@@ -332,7 +348,7 @@ impl GuesthouseView {
                 }
             }
             // The Windows app copies through its own controller.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             UiAction::CopyText(text) => self.copy_text(text.clone(), window, cx),
             UiAction::MinimizeWindow => window.minimize_window(),
             UiAction::MaximizeOrRestoreWindow => window.zoom_window(),
@@ -361,7 +377,12 @@ impl GuesthouseView {
             UiAction::SetBackdrop(b) => {
                 self.model.backdrop = *b;
                 self.last_backdrop = *b;
-                window.set_background_appearance(self.shown(*b).window_background());
+                let shown = self.shown(*b);
+                window.set_background_appearance(shown.window_background());
+                #[cfg(target_os = "macos")]
+                if let Some(cb) = &self.on_backdrop {
+                    cb(shown);
+                }
                 cx.notify();
             }
             UiAction::OpenPalette => {
@@ -388,9 +409,10 @@ impl GuesthouseView {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let m = &event.keystroke.modifiers;
-        let mods = EditMods { ctrl: m.control, shift: m.shift, alt: m.alt };
+        let primary = if cfg!(target_os = "macos") { m.platform } else { m.control };
+        let mods = EditMods { ctrl: primary, shift: m.shift, alt: m.alt };
 
-        // Ctrl+K opens the palette, and closes it again.
+        // Ctrl+K (or Cmd+K on macOS) opens the palette, and closes it again.
         if mods.ctrl && !mods.alt && key == "k" {
             let action = if self.model.palette.open { UiAction::CloseModal } else { UiAction::OpenPalette };
             self.emit_action(action, window, cx);
@@ -515,7 +537,7 @@ impl Render for GuesthouseView {
         // window's content mask is square.
         #[cfg(target_os = "linux")]
         let r = crate::client_frame::corner_radius(window);
-        #[cfg(windows)]
+        #[cfg(not(target_os = "linux"))]
         let r = px(0.);
         let chrome = Chrome {
             buttons: self.buttons.as_ref().unwrap_or(&no_buttons),
@@ -599,26 +621,30 @@ impl Render for GuesthouseView {
             }
             ServiceView::Ready => {
                 if let Some(m) = self.model.current_machine() {
-                    let tab = self.model.shown_tab();
-                    let areas_only = self.model.areas_only && tab != TabId::Overview;
-                    let tab_el = match tab {
-                        _ if areas_only => page_column(),
-                        TabId::Overview => render_overview(&self.model, m, &p, emit_factory),
-                        TabId::Sharing => render_sharing(&self.model.host, m, &p, emit_factory),
-                        TabId::Hardware => render_hardware(m, &p, emit_factory),
-                        TabId::Network => {
-                            render_network(&self.model, m, &focus, &p, focus_cb.clone(), emit_factory)
-                        }
-                        TabId::Storage => render_storage(m, &focus, &p, focus_cb.clone(), emit_factory),
-                        // Pages only other hosts have: what is on them comes from the areas.
-                        TabId::Display | TabId::Devices | TabId::Apps | TabId::Advanced => page_column(),
-                    };
-                    let sections = areas::machine_sections(tab, m, &page_cx);
-                    let own_page = !areas_only && TabId::ALL.contains(&tab);
-                    if sections.is_empty() && !own_page {
-                        content.child(tab_el.child(empty_page(&p)))
+                    if let Some(install) = &m.install_view {
+                        content.child(render_install_view(m, install, &p, emit_factory))
                     } else {
-                        content.child(tab_el.children(sections))
+                        let tab = self.model.shown_tab();
+                        let areas_only = self.model.areas_only && tab != TabId::Overview;
+                        let tab_el = match tab {
+                            _ if areas_only => page_column(),
+                            TabId::Overview => render_overview(&self.model, m, &p, emit_factory),
+                            TabId::Sharing => render_sharing(&self.model.host, m, &p, emit_factory),
+                            TabId::Hardware => render_hardware(m, &p, emit_factory),
+                            TabId::Network => {
+                                render_network(&self.model, m, &focus, &p, focus_cb.clone(), emit_factory)
+                            }
+                            TabId::Storage => render_storage(m, &focus, &p, focus_cb.clone(), emit_factory),
+                            // Pages only other hosts have: what is on them comes from the areas.
+                            TabId::Display | TabId::Devices | TabId::Apps | TabId::Advanced => page_column(),
+                        };
+                        let sections = areas::machine_sections(tab, m, &page_cx);
+                        let own_page = !areas_only && TabId::ALL.contains(&tab);
+                        if sections.is_empty() && !own_page {
+                            content.child(tab_el.child(empty_page(&p)))
+                        } else {
+                            content.child(tab_el.children(sections))
+                        }
                     }
                 } else {
                     let e_new = emit_factory();
@@ -766,7 +792,7 @@ impl Render for GuesthouseView {
         self.activation.prepare(window);
         #[cfg(target_os = "linux")]
         return framed(root, &p, window, &mut self.blur_request);
-        #[cfg(windows)]
+        #[cfg(not(target_os = "linux"))]
         framed(root, &p, window)
     }
 }
@@ -782,8 +808,8 @@ fn empty_page(p: &Palette) -> Div {
         .child(div().text_size(px(13.0)).text_color(p.subtext).child("Nothing to set here for this machine."))
 }
 
-/// On Windows the window's frame is Windows' own, through the titlebar's `WindowControlArea`s.
-#[cfg(windows)]
+/// On Windows and macOS the window's frame is the OS's own, through the titlebar's `WindowControlArea`s.
+#[cfg(not(target_os = "linux"))]
 fn framed(root: Div, _p: &Palette, _window: &mut Window) -> Div {
     root
 }

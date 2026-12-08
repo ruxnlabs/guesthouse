@@ -147,11 +147,18 @@ impl LineEdit {
 
     /// One key on the line, if it is an editing key.
     pub fn key(&mut self, key: &str, mods: EditMods) -> KeyEditOutcome {
-        if mods.alt {
+        // On Windows/Linux, Alt is reserved for desktop/IME shortcuts; on macOS, Option+arrow/delete
+        // moves and deletes by word while Option+printable still falls through to the input handler.
+        let mac_option_nav = cfg!(target_os = "macos")
+            && mods.alt
+            && !mods.ctrl
+            && matches!(key, "left" | "right" | "backspace" | "delete");
+        if mods.alt && !mac_option_nav {
             return KeyEditOutcome::Ignored;
         }
         let shift = mods.shift;
-        let word = mods.ctrl;
+        let line_jump = cfg!(target_os = "macos") && mods.ctrl;
+        let word = if cfg!(target_os = "macos") { mods.alt } else { mods.ctrl };
         match key {
             "enter" => return KeyEditOutcome::Submit,
             "escape" => return KeyEditOutcome::Escape,
@@ -179,6 +186,8 @@ impl LineEdit {
         self.marked = None;
         let caret = self.caret();
         match key {
+            "left" if line_jump => self.move_to(0, shift),
+            "right" if line_jump => self.move_to(self.text.len(), shift),
             "left" if !shift && !word && !self.selection.is_empty() => {
                 self.move_to(self.selection.start, false)
             }
@@ -193,9 +202,23 @@ impl LineEdit {
                 let range = if !self.selection.is_empty() {
                     self.selection.clone()
                 } else if key == "backspace" {
-                    (if word { self.word_before(caret) } else { self.prev(caret) })..caret
+                    let start = if line_jump {
+                        0
+                    } else if word {
+                        self.word_before(caret)
+                    } else {
+                        self.prev(caret)
+                    };
+                    start..caret
                 } else {
-                    caret..(if word { self.word_after(caret) } else { self.next(caret) })
+                    let end = if line_jump {
+                        self.text.len()
+                    } else if word {
+                        self.word_after(caret)
+                    } else {
+                        self.next(caret)
+                    };
+                    caret..end
                 };
                 if range.is_empty() {
                     return KeyEditOutcome::Moved;
@@ -332,13 +355,27 @@ mod tests {
 
     #[test]
     fn ctrl_moves_and_deletes_by_word() {
+        let word_mod =
+            if cfg!(target_os = "macos") { EditMods { ctrl: false, shift: false, alt: true } } else { CTRL };
         let mut e = LineEdit::new("before the update");
-        assert_eq!(e.key("backspace", CTRL), KeyEditOutcome::Changed);
+        assert_eq!(e.key("backspace", word_mod), KeyEditOutcome::Changed);
         assert_eq!(e.text, "before the ");
-        e.key("left", CTRL);
+        e.key("left", word_mod);
         assert_eq!(e.caret(), "before ".len());
-        e.key("right", CTRL);
+        e.key("right", word_mod);
         assert_eq!(e.caret(), "before the".len());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cmd_moves_and_deletes_to_line_ends_on_macos() {
+        let mut e = LineEdit::new("before the update");
+        e.key("left", CTRL);
+        assert_eq!(e.caret(), 0);
+        e.key("right", CTRL);
+        assert_eq!(e.caret(), "before the update".len());
+        assert_eq!(e.key("backspace", CTRL), KeyEditOutcome::Changed);
+        assert_eq!(e.text, "");
     }
 
     #[test]

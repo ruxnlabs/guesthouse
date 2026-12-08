@@ -143,6 +143,8 @@ pub enum DisplaySwitch {
     StreamClocks,
     /// Android's Play Services through microG.
     AndroidPlay,
+    /// Retina pixel-exact scaling (Mac `ScreenPrefs.sharp`).
+    SharpRetina,
 }
 
 /// The Display area's rows of chips.
@@ -155,6 +157,12 @@ pub enum DisplayChoice {
     AmdCard,
     /// The card Android draws on.
     AndroidCard,
+    /// Mac graphics path (`Guarded Metal / PVG` vs `QEMU`).
+    GraphicsMode,
+    /// Mac Linux guest GPU way (`PVG` vs `Kosmodrom`).
+    LinuxGpuWay,
+    /// Mac fullscreen target monitor.
+    FullscreenMonitor,
 }
 
 /// What the area's controls ask of the host, as `UiAction::Display`.

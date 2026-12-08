@@ -26,6 +26,10 @@ targets:
     sources:
       - App
       - Shared
+      - path: Screen
+        excludes:
+          - ScreenAppMain.swift
+          - Screen-Bridging.h
       # The remote-view crate's sentences, copied from the pinned crate by build-core.sh.
       - path: build/wording.json
         buildPhase: resources
@@ -44,6 +48,8 @@ targets:
         embed: true
         copy:
           destination: executables
+      - target: guesthouse-screen
+        embed: false
     postBuildScripts:
       - name: Copy the agent launchd plist
         script: |
@@ -53,6 +59,15 @@ targets:
           - $(SRCROOT)/Launchd/com.ruxn.guesthouse.agent.plist
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Library/LaunchAgents/com.ruxn.guesthouse.agent.plist
+      - name: Copy guesthouse-screen helper
+        script: |
+          mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
+          cp "$BUILT_PRODUCTS_DIR/guesthouse-screen" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-screen"
+          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/guesthouse-screen"
+        inputFiles:
+          - $(BUILT_PRODUCTS_DIR)/guesthouse-screen
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/guesthouse-screen
       - name: Copy guesthouse-share helper
         script: |
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
@@ -129,6 +144,49 @@ targets:
         ENABLE_APP_SANDBOX: NO
         CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
         SKIP_INSTALL: YES
+  # Standalone guest screen viewer: zero-copy Metal + IOSurface presentation, QMP input,
+  # clipboard and file drop in its own process. Bundled in Contents/Helpers/guesthouse-screen.
+  guesthouse-screen:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Screen
+        excludes:
+          - Screen-Bridging.h
+      - Shared
+      - App/AgentLink.swift
+      - App/Core.swift
+      - App/Core+Machines.swift
+      - App/Core+Phase4.swift
+      - App/Core+Rules.swift
+      - App/MachineStatus.swift
+      - App/ShareStatus.swift
+      - App/MachineFormat.swift
+      - App/Phase4Text.swift
+      - App/Wording.swift
+      - App/GraphicsCounts.swift
+      - path: build/wording.json
+        buildPhase: resources
+      - path: rmframes/rmframes_sub.c
+        group: rmframes
+      - path: rmframes/rmframes_peer.c
+        group: rmframes
+    dependencies:
+      - framework: build/GuesthouseCore.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_NAME: guesthouse-screen
+        PRODUCT_BUNDLE_IDENTIFIER: com.ruxn.guesthouse.screen
+        GENERATE_INFOPLIST_FILE: YES
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        ENABLE_HARDENED_RUNTIME: YES
+        ENABLE_APP_SANDBOX: NO
+        CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+        SWIFT_OBJC_BRIDGING_HEADER: Screen/Screen-Bridging.h
+        HEADER_SEARCH_PATHS: $(SRCROOT)/rmframes
+        SKIP_INSTALL: YES
   # Tests of the plain-words logic, which is compiled in directly so no app has to be started
   # to run them: `xcodebuild -scheme GuesthouseTests test`.
   GuesthouseTests:
@@ -141,14 +199,14 @@ targets:
       - App/NotificationRules.swift
       - App/DiskUsage.swift
       - App/ShareStatus.swift
-      - App/ScreenStatus.swift
+      - Screen/ScreenStatus.swift
       - App/FirmwareFinder.swift
       - App/GraphicsCounts.swift
       - App/InstallStatus.swift
       - App/InstallText.swift
       - App/GuestPassword.swift
-      - App/ScreenCursor.swift
-      - App/ScreenSizing.swift
+      - Screen/ScreenCursor.swift
+      - Screen/ScreenSizing.swift
       - App/SnapshotText.swift
       - App/SharedFolderText.swift
       - App/Phase3Text.swift
@@ -162,10 +220,10 @@ targets:
       - App/UpdateText.swift
       - App/DriverStatus.swift
       - App/LocalNetwork.swift
-      - App/PresenterPace.swift
-      - App/FramePipeline.swift
-      - App/MetalScreenPresenter.swift
-      - App/ReleaseChord.swift
+      - Screen/PresenterPace.swift
+      - Screen/FramePipeline.swift
+      - Screen/MetalScreenPresenter.swift
+      - Screen/ReleaseChord.swift
       - App/Wording.swift
       - Shared/CodeRequirement.swift
     settings:

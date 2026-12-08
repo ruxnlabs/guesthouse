@@ -391,6 +391,10 @@ pub fn render_settings_modal(
             p,
         ))
         .children(dialogs_view::settings_rows(&model.areas.dialogs, p, emit_clone))
+        .children(model.areas.dialogs.mac_settings.as_ref().map_or_else(Vec::new, |mac| {
+            let focus_clone = focus.clone();
+            dialogs_view::mac_settings_rows(mac, model, &focus_clone, p, on_focus_field.clone(), emit_clone)
+        }))
         .child(setting_row("Updates", &st.update_status, update_ctrl.into_any_element(), p));
 
     if st.installed {
@@ -565,7 +569,12 @@ pub fn render_more_menu(
             return div();
         }
         // The host's main menu with no machine chosen: the app's entries only.
-        return div().child(popover(p).children(dialogs_view::menu_entries(false, p, emit_clone)));
+        return div().child(popover(p).children(dialogs_view::menu_entries(
+            false,
+            model.areas.dialogs.hide_run_setup,
+            p,
+            emit_clone,
+        )));
     };
     let name_del = m.key().to_owned();
     let e_del = emit_clone();
@@ -585,8 +594,13 @@ pub fn render_more_menu(
         ));
     }
     if model.areas.dialogs.menu {
-        // The host's main menu (the Linux app's), in place of the two entries below.
-        return div().child(menu.children(dialogs_view::menu_entries(m.can_delete, p, emit_clone)));
+        // The host's main menu (the Linux or Mac app's), in place of the two entries below.
+        return div().child(menu.children(dialogs_view::menu_entries(
+            m.can_delete,
+            model.areas.dialogs.hide_run_setup,
+            p,
+            emit_clone,
+        )));
     }
     menu = menu
         .child(clickable_btn("more-settings", "Settings...", BtnKind::Ghost, true, p, move |_, w, cx| {

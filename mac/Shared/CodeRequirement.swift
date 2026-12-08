@@ -9,6 +9,12 @@ nonisolated func peerRequirement(identifier: String) -> String {
     codeRequirement(identifier: identifier, team: signingTeam())
 }
 
+/// Code-signing requirement matching any peer whose bundle identifier is in `identifiers`, signed
+/// by the same Apple team when this binary has one.
+nonisolated func peersRequirement(identifiers: [String]) -> String {
+    codeRequirement(identifiers: identifiers, team: signingTeam())
+}
+
 /// Code-signing requirement matching any helper binary signed by the same Apple team (such as
 /// `guesthouse-pvg-host`), or `nil` for ad-hoc/unsigned builds.
 nonisolated func teamPeerRequirement() -> String? {
@@ -21,7 +27,17 @@ nonisolated func teamPeerRequirement() -> String? {
 /// The requirement for `identifier`, signed by `team` when there is one. A team identifier is
 /// letters and digits; anything else is taken for no team, as it is no team Apple gives.
 nonisolated func codeRequirement(identifier: String, team: String?) -> String {
-    let named = "identifier \"\(identifier)\""
+    codeRequirement(identifiers: [identifier], team: team)
+}
+
+nonisolated func codeRequirement(identifiers: [String], team: String?) -> String {
+    let named: String
+    if identifiers.count == 1, let only = identifiers.first {
+        named = "identifier \"\(only)\""
+    } else {
+        let clauses = identifiers.map { "identifier \"\($0)\"" }.joined(separator: " or ")
+        named = "(\(clauses))"
+    }
     guard let team, !team.isEmpty, team.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
         return named
     }

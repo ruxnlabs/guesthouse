@@ -54,8 +54,10 @@ func serveXPC(agent: OpaquePointer) -> Never {
     let server = XPCServer(agent: handle, syncRegistry: syncRegistry)
     let listener = NSXPCListener(machServiceName: agentMachService)
     listener.delegate = server
-    // Only our own app may talk to the agent: its identifier, signed by the agent's own team.
-    listener.setConnectionCodeSigningRequirement(peerRequirement(identifier: "com.ruxn.guesthouse"))
+    // Only our own app or standalone screen viewer may talk to the agent, signed by the agent's own team.
+    listener.setConnectionCodeSigningRequirement(
+        peersRequirement(identifiers: ["com.ruxn.guesthouse", "com.ruxn.guesthouse.screen"])
+    )
     listener.resume()
 
     let syncServer = FrameSyncServer(registry: syncRegistry)

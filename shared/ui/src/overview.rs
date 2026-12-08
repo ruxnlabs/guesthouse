@@ -1,9 +1,10 @@
 //! Overview tab showing the hero status card, 4 summary tiles, and live activity log.
 
+use crate::areas::dialogs::{DialogsAction, MacUiAction};
 use crate::components::{
     BtnKind, DivWhenExt, card, card_header, clickable_btn, notice_banner, pill_badge, setting_row,
 };
-use crate::model::{AppModel, ConsoleVm, MachineStatus, MachineVm, UiAction};
+use crate::model::{AppModel, ConsoleVm, MachineStatus, MachineVm, ResourceMonitorVm, UiAction};
 use crate::theme::{Palette, with_alpha};
 use gpui::{
     CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString,
@@ -216,6 +217,58 @@ pub fn render_overview(
         .child(log_body);
 
     let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
+    for (idx, banner) in m.overview_banners.iter().enumerate() {
+        let e_banner = emit_clone();
+        let action_id = banner.action_id.clone();
+        let mut row = div()
+            .id(SharedString::from(format!("ov-banner-{idx}")))
+            .w_full()
+            .rounded(px(10.0))
+            .bg(if banner.is_error { p.red_bg } else { p.amber_bg })
+            .border_1()
+            .border_color(if banner.is_error { p.red } else { p.amber })
+            .px(px(14.0))
+            .py(px(10.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(banner.title.clone()),
+                    )
+                    .when(!banner.detail.is_empty(), |d| {
+                        d.child(div().text_size(px(12.0)).text_color(p.subtext).child(banner.detail.clone()))
+                    }),
+            );
+        if !banner.action_label.is_empty() {
+            row = row.child(clickable_btn(
+                SharedString::from(format!("ov-banner-btn-{idx}")),
+                &banner.action_label,
+                BtnKind::Secondary,
+                true,
+                p,
+                move |_, w, cx| {
+                    e_banner(
+                        UiAction::Dialogs(DialogsAction::Mac(MacUiAction::OverviewBanner(action_id.clone()))),
+                        w,
+                        cx,
+                    )
+                },
+            ));
+        }
+        col = col.child(row);
+    }
     if let Some(banner) = &m.needs_restart_banner {
         col = col.child(notice_banner(banner, false, p));
     }
@@ -225,7 +278,56 @@ pub fn render_overview(
         || (!m.is_windows && !m.ssh_lines.is_empty())
         || m.credentials.is_some()
         || !m.no_account;
-    col.child(hero).child(grid).children(has_connect.then_some(connect_card)).child(activity)
+    col = col.child(hero).child(grid).children(has_connect.then_some(connect_card)).child(activity);
+    if let Some(mon) = &m.resource_monitor {
+        col = col.child(render_resource_monitor(mon, p, emit_clone));
+    }
+    col
+}
+
+fn render_resource_monitor(
+    mon: &ResourceMonitorVm,
+    p: &Palette,
+    emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
+) -> Div {
+    let e_ref = emit_clone();
+    card(p)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(card_header("Host GPU & Memory Share", None, p))
+                .child(clickable_btn(
+                    "ov-mon-refresh",
+                    "Refresh",
+                    BtnKind::Ghost,
+                    true,
+                    p,
+                    move |_, w, cx| {
+                        e_ref(UiAction::Dialogs(DialogsAction::Mac(MacUiAction::RefreshTelemetry)), w, cx)
+                    },
+                )),
+        )
+        .when(!mon.gpu_name.is_empty(), |c| {
+            c.child(setting_row(
+                "GPU",
+                &mon.gpu_name,
+                div()
+                    .text_size(px(12.5))
+                    .text_color(p.subtext)
+                    .child(mon.gpu_memory.clone())
+                    .into_any_element(),
+                p,
+            ))
+        })
+        .child(setting_row(
+            "Host memory",
+            mon.pvg_memory.as_deref().unwrap_or(""),
+            div().text_size(px(12.5)).text_color(p.subtext).child(mon.host_memory.clone()).into_any_element(),
+            p,
+        ))
 }
 
 /// The Console row: open the machine's console in a window of its own, show it, or reconnect.

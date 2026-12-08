@@ -65,7 +65,8 @@ fn actions_w(model: &AppModel, tight: bool) -> f32 {
     let search = if tight {
         SQUARE
     } else {
-        10.0 + text_w("Search", 12.0) + 8.0 + 10.0 + text_w("Ctrl+K", 10.5) + 10.0 + 2.0
+        let shortcut = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" };
+        10.0 + text_w("Search", 12.0) + 8.0 + 10.0 + text_w(shortcut, 10.5) + 10.0 + 2.0
     };
     let Some(m) = model.current_machine() else {
         return search;
@@ -99,7 +100,8 @@ fn left_w(model: &AppModel, chrome: &Chrome, left_buttons: bool) -> f32 {
     };
     let version =
         if model.title_version.is_empty() { 0.0 } else { 8.0 + 12.0 + text_w(&model.title_version, 10.5) };
-    24.0 + buttons + 26.0 + 8.0 + text_w("Guesthouse", 13.0) + version
+    let left_pad = if cfg!(target_os = "macos") { 88.0 } else { 24.0 };
+    left_pad + buttons + 26.0 + 8.0 + text_w("Guesthouse", 13.0) + version
 }
 
 /// The layout for a window this wide (its content, inside any shadow).

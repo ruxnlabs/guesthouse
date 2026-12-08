@@ -73,6 +73,17 @@ nonisolated struct WantedScreen: Equatable {
 /// A machine's screen preferences, kept by the app (not in the machine's file): whether its size
 /// follows its window, and whether it is drawn Sharp or Standard on a Retina display.
 nonisolated enum ScreenPrefs {
+    static let showStatisticsKey = "showScreenStatistics"
+    static var sharedDefaults: UserDefaults {
+        if ProcessInfo.processInfo.environment["GUESTHOUSE_SUPPORT_DIR"] != nil {
+            return UserDefaults(suiteName: "com.ruxn.guesthouse.test") ?? .standard
+        }
+        if Bundle.main.bundleIdentifier == "com.ruxn.guesthouse" {
+            return .standard
+        }
+        return UserDefaults(suiteName: "com.ruxn.guesthouse") ?? .standard
+    }
+
     static func followsKey(_ machine: String) -> String { "screenFollowsWindow." + machine }
     static func sharpKey(_ machine: String) -> String { "screenSharp." + machine }
     static func opensFullscreenKey(_ machine: String) -> String { "screenOpensFullscreen." + machine }

@@ -67,9 +67,16 @@ final class ScreenSession {
     @ObservationIgnored private var secondTimer: Timer?
     @ObservationIgnored private let engine: FrameEngine
 
+    @ObservationIgnored private let onSessionChanged: ((String, ScreenSession?) -> Void)?
+
     private let log = Logger(subsystem: "com.ruxn.guesthouse", category: "screen")
 
-    init(machine: Machine, service: String) {
+    init(
+        machine: Machine,
+        service: String,
+        fetchFrameSync: (@Sendable (String, @escaping @Sendable (MTLSharedEventHandle?) -> Void) -> Void)? = nil,
+        onSessionChanged: ((String, ScreenSession?) -> Void)? = nil
+    ) {
         machineName = machine.name
         machineID = machine.id
         agentID = machine.agentID
@@ -77,11 +84,12 @@ final class ScreenSession {
         self.service = service
         qmpSocket = machine.qmp
         clipboardSocket = machine.clipboard
+        self.onSessionChanged = onSessionChanged
         engine = FrameEngine(service: service, machineName: machine.name, log: log) { completion in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    Library.shared.agent.fetchFrameSyncEvent(service: service, completion: completion)
-                }
+            if let fetchFrameSync {
+                fetchFrameSync(service, completion)
+            } else {
+                completion(nil)
             }
         }
         engine.onShowingChanged = { [weak self] newState in
@@ -105,7 +113,7 @@ final class ScreenSession {
     /// off the main thread, and opens the machine's input and clipboard.
     func addMetalWindowTarget(_ id: UUID, layer: CAMetalLayer, drawableSize: CGSize) {
         guard presenterIDs.insert(id).inserted else { return }
-        Library.shared.screens[machineID] = self
+        onSessionChanged?(machineID, self)
         windowCount += 1
         if input == nil, let qmpSocket { input = GuestInput(socket: qmpSocket) }
         startClipboard()
@@ -121,7 +129,7 @@ final class ScreenSession {
     /// opens the machine's input and clipboard.
     func addWindowTarget(_ id: UUID, layer: CALayer, wakeLeaving: @escaping @Sendable () -> Void) {
         guard presenterIDs.insert(id).inserted else { return }
-        Library.shared.screens[machineID] = self
+        onSessionChanged?(machineID, self)
         windowCount += 1
         if input == nil, let qmpSocket { input = GuestInput(socket: qmpSocket) }
         startClipboard()
@@ -150,7 +158,7 @@ final class ScreenSession {
     /// Starts showing the picture to a slow preview presenter (e.g. overview card).
     func addPresenter(_ id: UUID, interval: TimeInterval, show: @escaping @MainActor (IOSurfaceRef?) -> Void) {
         guard presenterIDs.insert(id).inserted else { return }
-        Library.shared.screens[machineID] = self
+        onSessionChanged?(machineID, self)
         startSecondTimerIfNeeded()
         engine.addSlowPresenter(id, interval: interval) { box in
             show(box.surface)
@@ -176,7 +184,7 @@ final class ScreenSession {
     }
 
     private func stopMainObservers() {
-        Library.shared.screens[machineID] = nil
+        onSessionChanged?(machineID, nil)
         secondTimer?.invalidate()
         secondTimer = nil
         shownPerSecond = 0
@@ -215,7 +223,7 @@ final class ScreenSession {
     private func endOfSecond() {
         let name = machineName
         engine.snapshotSecondStats { [weak self] stats in
-            let line: String? = LaunchOptions.printStats ? {
+            let line: String? = CommandLine.arguments.contains("--print-stats") ? {
                 let size = stats.size.map { "\($0.width)x\($0.height)" } ?? "none"
                 let stateText = stats.isShowing ? "showing" : "waiting"
                 let latency = stats.latencySummary.map { " \($0)" } ?? ""

@@ -13,10 +13,10 @@
 //! `GUESTHOUSE_APP_BACKDROP` `frosted`, `subtle` or `solid`. Whatever is pressed is printed and goes
 //! nowhere; the window's own state (tabs, the sidebar, the palette) changes as in the app.
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod fixture;
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn main() {
     use std::sync::Arc;
     use std::sync::mpsc;
@@ -35,10 +35,14 @@ fn main() {
         on_action,
         #[cfg(windows)]
         on_hwnd: None,
+        #[cfg(target_os = "macos")]
+        on_should_close: None,
+        #[cfg(target_os = "macos")]
+        on_backdrop: None,
     });
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn main() {
-    eprintln!("The shared window runs on Windows and Linux only.");
+    eprintln!("The shared window runs on Windows, Linux, and macOS only.");
 }

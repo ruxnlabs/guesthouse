@@ -14,12 +14,34 @@ use crate::model::{AppModel, UiAction};
 pub struct DialogsArea {
     /// The Settings sheet's rows the GTK app's Preferences have and the sheet doesn't.
     pub preferences: Option<PreferencesVm>,
-    /// The more menu holds the GTK app's main menu in place of its own Settings and Send Report.
+    /// Mac-specific Settings rows (menu bar, quit behavior, notifications, QEMU/PVG/CLI paths).
+    pub mac_settings: Option<MacSettingsVm>,
+    /// The more menu holds the host's main menu in place of its own Settings and Send Report.
     pub menu: bool,
+    /// Omit Linux's "Run Setup Again" entry from `menu`.
+    pub hide_run_setup: bool,
     /// The window sends the library's keys (`Key`) to the host.
     pub keys: bool,
     /// The area's dialog that is open.
     pub open: Option<DialogsSheet>,
+}
+
+/// Mac-specific Settings rows inside the shared Settings sheet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MacSettingsVm {
+    pub menu_bar_item: bool,
+    /// `0` = Ask, `1` = Keep Running, `2` = Shut Down All.
+    pub quit_behavior: usize,
+    pub notifications: bool,
+    pub shortcuts_to_guest: bool,
+    pub nightly_updates: bool,
+    pub machines_folder: String,
+    pub qemu_path: String,
+    pub qemu_status: String,
+    pub pvg_qemu_status: String,
+    pub pvg_host_status: String,
+    pub agent_route: String,
+    pub guesthouse_vm_path: Option<String>,
 }
 
 /// The GTK app's Preferences rows, as switches: its Running and Machine Screens groups.
@@ -141,6 +163,25 @@ pub enum DialogsAction {
     ToggleGuestLogs,
     SaveReport,
     OpenReportIssue,
+    /// Mac-only actions (`dialogs_mac.rs`, `install_view.rs`, `overview.rs`).
+    Mac(MacUiAction),
+}
+
+/// Actions specific to the Mac host shell, overview extras, and install view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MacUiAction {
+    OverviewBanner(String),
+    RefreshTelemetry,
+    InstallChoice(String),
+    MarkInstallSeen,
+    ToggleMenuBarItem,
+    SetQuitBehavior(usize),
+    ToggleNotifications,
+    ToggleShortcutsToGuest,
+    ToggleNightlyUpdates,
+    ShowMachinesInFinder,
+    ChooseQemu,
+    CopyCliPath,
 }
 
 /// The area's text fields, as `TextFieldId::Dialogs`.
@@ -148,6 +189,7 @@ pub enum DialogsAction {
 pub enum DialogsField {
     ReportDescription,
     ReportContact,
+    MacQemuPath,
 }
 
 fn report_mut(model: &mut AppModel) -> Option<&mut ReportSheetVm> {
@@ -159,26 +201,37 @@ fn report_mut(model: &mut AppModel) -> Option<&mut ReportSheetVm> {
 
 /// The value a field shows.
 pub(crate) fn read_field(model: &AppModel, field: DialogsField) -> String {
+    if field == DialogsField::MacQemuPath {
+        return model.areas.dialogs.mac_settings.as_ref().map(|m| m.qemu_path.clone()).unwrap_or_default();
+    }
     let Some(DialogsSheet::Report(report)) = &model.areas.dialogs.open else { return String::new() };
     match field {
         DialogsField::ReportDescription => report.description.clone(),
         DialogsField::ReportContact => report.contact.clone(),
+        DialogsField::MacQemuPath => unreachable!(),
     }
 }
 
 /// Keeps what was typed in a field until the host's next model says it too.
 pub(crate) fn write_field(model: &mut AppModel, field: DialogsField, value: String) {
+    if field == DialogsField::MacQemuPath {
+        if let Some(mac) = model.areas.dialogs.mac_settings.as_mut() {
+            mac.qemu_path = value;
+        }
+        return;
+    }
     let Some(report) = report_mut(model) else { return };
     match field {
         DialogsField::ReportDescription => report.description = value,
         DialogsField::ReportContact => report.contact = value,
+        DialogsField::MacQemuPath => unreachable!(),
     }
 }
 
 /// What Enter in a field asks for, if anything.
 pub(crate) fn submit(field: DialogsField) -> Option<UiAction> {
     match field {
-        DialogsField::ReportDescription | DialogsField::ReportContact => None,
+        DialogsField::ReportDescription | DialogsField::ReportContact | DialogsField::MacQemuPath => None,
     }
 }
 

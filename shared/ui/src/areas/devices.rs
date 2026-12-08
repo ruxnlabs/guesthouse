@@ -124,6 +124,10 @@ pub enum DevicesSwitch {
     NoJail,
     /// Show Apps as Their Own Windows.
     AppWindows,
+    /// Virtual TPM 2.0 (`swtpm`).
+    Tpm,
+    /// Secure Boot UEFI firmware.
+    SecureBoot,
 }
 
 /// The Devices area's numbers.
@@ -167,6 +171,10 @@ pub enum DevicesAction {
     OpenApp(String),
     /// Put the program with this app id in this desktop's launcher, or take it out.
     Launcher(String, bool),
+    /// Mac: reveal the machine's folder in Finder.
+    ShowInFinder,
+    /// Mac: reinstall the machine in place.
+    StartOver,
 }
 
 /// The area's text fields, as `TextFieldId::Devices`.

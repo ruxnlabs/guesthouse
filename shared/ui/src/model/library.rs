@@ -85,6 +85,55 @@ impl std::fmt::Debug for CredentialsVm {
     }
 }
 
+/// Optional notice banner displayed above Overview cards (missing QEMU, auto-snapshot Go Back).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OverviewBannerVm {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+    pub action_label: String,
+    pub action_id: String,
+    pub is_error: bool,
+}
+
+/// Live host GPU & memory telemetry card shown on Overview (Mac host).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResourceMonitorVm {
+    pub gpu_name: String,
+    pub gpu_memory: String,
+    pub host_memory: String,
+    pub pvg_memory: Option<String>,
+}
+
+/// One step row inside the in-machine install view.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstallStepVm {
+    pub label: String,
+    pub detail: String,
+    /// `done`, `active`, `pending`, or `failed`.
+    pub state: String,
+}
+
+/// Phase of the full-pane install view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallProgressPhase {
+    Running,
+    Failed { code: Option<String>, choices: Vec<(String, String)> },
+    Done { account: String, password: Option<String>, test_mode_note: bool },
+}
+
+/// In-machine install view shown in place of tabs while installing or freshly finished.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallProgressVm {
+    pub phase: InstallProgressPhase,
+    pub title: String,
+    pub subtitle: String,
+    pub percent: Option<u8>,
+    pub steps: Vec<InstallStepVm>,
+    pub can_cancel: bool,
+    pub can_watch_screen: bool,
+}
+
 /// Complete view state for one virtual machine.
 #[derive(Clone, Debug, Default)]
 pub struct MachineVm {
@@ -137,6 +186,12 @@ pub struct MachineVm {
     pub storage: StorageVm,
     /// What the areas show for this machine; `Default` shows nothing.
     pub areas: MachineAreas,
+    /// Optional banners at the top of Overview (Mac host).
+    pub overview_banners: Vec<OverviewBannerVm>,
+    /// Optional host GPU & memory monitor card on Overview (Mac host).
+    pub resource_monitor: Option<ResourceMonitorVm>,
+    /// Optional in-machine install progress/failed/done screen (Mac host).
+    pub install_view: Option<InstallProgressVm>,
 }
 
 impl MachineVm {

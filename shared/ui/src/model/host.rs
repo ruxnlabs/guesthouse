@@ -69,6 +69,24 @@ impl HostText {
             ),
         }
     }
+
+    /// The Mac app's words.
+    pub fn macos() -> Self {
+        Self {
+            autostart_title: "Start at Login".into(),
+            autostart_note: "Start Guesthouse automatically when signing in, along with machines set to start with this Mac.".into(),
+            mcp_note: "Lets a local MCP client capture frames and send input to this machine.".into(),
+            mcp_settings_title: "ruxn-mcp Server".into(),
+            mcp_settings_note: "Copy configuration JSON for local MCP clients (enable per machine in Sharing).".into(),
+            connecting: "Connecting to the Guesthouse agent...".into(),
+            service_pill: Some("Agent".into()),
+            location_label: "Disk location (leave empty to keep it with the machine)".into(),
+            location_placeholder: "With the machine".into(),
+            drive_note: "Experimental: boots partitions on a physical drive in place (unmounted only).".into(),
+            system_drive_note: "This Mac runs from this drive, so none of its partitions can be chosen.".into(),
+            backdrop_note: None,
+        }
+    }
 }
 
 impl Default for HostText {

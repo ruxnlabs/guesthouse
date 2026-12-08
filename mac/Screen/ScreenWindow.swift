@@ -8,20 +8,19 @@ struct ScreenWindow: View {
     static let windowID = "screen"
 
     let machineID: String
-    @Environment(Library.self) private var library
+    @Environment(ScreenHost.self) private var host
 
     var body: some View {
         Group {
-            if let machine = library.machines.first(where: { $0.id == machineID }), machine.frames != nil {
-                ScreenContent(machine: machine)
+            if let machine = host.machineByID(machineID), machine.frames != nil {
+                ScreenContent(machine: machine, host: host)
                     .id(machineID)
             } else {
                 ContentUnavailableView("No Screen", systemImage: "display.trianglebadge.exclamationmark")
             }
         }
         .onAppear {
-            // A window brought back at launch may open before the library has looked.
-            if library.machines.isEmpty { library.reload() }
+            if host.machineByID(machineID) == nil { host.reloadMachines() }
         }
     }
 }
@@ -29,13 +28,12 @@ struct ScreenWindow: View {
 /// The picture filling the window under a normal title bar, with the machine's state in the title,
 /// the keyboard hint, Send Keys, the pointer for games, full screen and Shut Down in the toolbar.
 /// Nothing else takes room from the picture: no footer, no bars.
-private struct ScreenContent: View {
+struct ScreenContent: View {
     let machine: Machine
+    let host: ScreenHost
     @State private var session: ScreenSession
-    @Environment(Library.self) private var library
-    @Environment(\.openWindow) private var openWindow
-    @AppStorage(SettingsKey.showScreenStatistics) private var showStatistics = false
-    @AppStorage(ScreenPrefs.fullscreenMonitorKey) private var fullscreenMonitor = ""
+    @AppStorage(ScreenPrefs.showStatisticsKey, store: ScreenPrefs.sharedDefaults) private var showStatistics = false
+    @AppStorage(ScreenPrefs.fullscreenMonitorKey, store: ScreenPrefs.sharedDefaults) private var fullscreenMonitor = ""
     @AppStorage private var follows: Bool
     @AppStorage private var sharp: Bool
     @AppStorage private var opensFullscreen: Bool
@@ -63,21 +61,22 @@ private struct ScreenContent: View {
     @State private var dropNoticeSeq = 0
     private let log = Logger(subsystem: "com.ruxn.guesthouse", category: "screen-window")
 
-    init(machine: Machine) {
+    init(machine: Machine, host: ScreenHost) {
         self.machine = machine
+        self.host = host
         // The session is the machine's one; a preview may be using it already.
-        _session = State(initialValue: Library.shared.screenSession(for: machine)
+        _session = State(initialValue: host.sessionFor(machine)
             ?? ScreenSession(machine: machine, service: ""))
-        _follows = AppStorage(wrappedValue: true, ScreenPrefs.followsKey(machine.id))
-        _sharp = AppStorage(wrappedValue: true, ScreenPrefs.sharpKey(machine.id))
-        _opensFullscreen = AppStorage(wrappedValue: false, ScreenPrefs.opensFullscreenKey(machine.id))
-        _hideBar = AppStorage(wrappedValue: false, ScreenPrefs.hideBarKey(machine.id))
-        _fixedResolution = AppStorage(wrappedValue: WantedScreen.defaultResolution, ScreenPrefs.fixedResolutionKey(machine.id))
-        _fixedRefreshHz = AppStorage(wrappedValue: WantedScreen.defaultRefreshHz, ScreenPrefs.fixedRefreshHzKey(machine.id))
+        _follows = AppStorage(wrappedValue: true, ScreenPrefs.followsKey(machine.id), store: ScreenPrefs.sharedDefaults)
+        _sharp = AppStorage(wrappedValue: true, ScreenPrefs.sharpKey(machine.id), store: ScreenPrefs.sharedDefaults)
+        _opensFullscreen = AppStorage(wrappedValue: false, ScreenPrefs.opensFullscreenKey(machine.id), store: ScreenPrefs.sharedDefaults)
+        _hideBar = AppStorage(wrappedValue: false, ScreenPrefs.hideBarKey(machine.id), store: ScreenPrefs.sharedDefaults)
+        _fixedResolution = AppStorage(wrappedValue: WantedScreen.defaultResolution, ScreenPrefs.fixedResolutionKey(machine.id), store: ScreenPrefs.sharedDefaults)
+        _fixedRefreshHz = AppStorage(wrappedValue: WantedScreen.defaultRefreshHz, ScreenPrefs.fixedRefreshHzKey(machine.id), store: ScreenPrefs.sharedDefaults)
     }
 
-    private var status: MachineStatus { library.status(of: machine) }
-    private var share: ShareStatus { library.agent.share(of: machine) }
+    private var status: MachineStatus { host.statusOf(machine) }
+    private var share: ShareStatus { host.shareOf(machine) }
 
     private var dropHandler: (([URL]) -> Void)? {
         guard machine.guestAgent != nil, status.isAlive else { return nil }
@@ -163,9 +162,16 @@ private struct ScreenContent: View {
             .focusedSceneValue(\.screenSession, session)
             .navigationTitle(machine.name)
             .navigationSubtitle(subtitle)
-            .toolbar { ScreenToolbar(machine: machine, session: session, fullscreenMonitor: $fullscreenMonitor, onToggleFullscreen: toggleFullscreen) }
+            .toolbar { ScreenToolbar(machine: machine, session: session, host: host, fullscreenMonitor: $fullscreenMonitor, onToggleFullscreen: toggleFullscreen) }
             .toolbarVisibility(hideBar && !barHovered ? .hidden : .visible, for: .windowToolbar)
-            .requestProblemAlert(from: machine.id)
+            .alert("Could Not Do That", isPresented: Binding(
+                get: { host.requestProblemText() != nil },
+                set: { if !$0 { host.clearRequestProblem() } }
+            )) {
+                Button("OK") { host.clearRequestProblem() }
+            } message: {
+                Text(host.requestProblemText() ?? "")
+            }
     }
 
     /// Why there is no picture, and the action that fits.
@@ -192,22 +198,15 @@ private struct ScreenContent: View {
     }
 
     private var canStart: Bool {
-        Rules.canStart(
-            startable: machine.startable, problem: library.startPlan(for: machine).problem != nil,
-            agentConnected: library.agent.connected, state: status.state)
+        host.canStartMachine(machine)
     }
 
-    /// Start's messages (not enough memory, and so on) are sheets of the library window, so it
-    /// comes forward when one is put up.
     private func startFromScreen() {
-        library.start(machine)
-        if library.attention != nil { openWindow(id: LibraryView.windowID) }
+        host.onStart(machine)
     }
 
-    /// The report sheet belongs to the library window too.
     private func reportFromScreen() {
-        library.report(machine: machine, kind: .picture)
-        openWindow(id: LibraryView.windowID)
+        host.onReport(machine)
     }
 
     /// "Running · 1180 × 696": the state, and the window's size when the screen follows it.
@@ -343,7 +342,7 @@ private struct ViewerPill: View {
 
     var body: some View {
         HStack(spacing: 7) {
-            StateDot(color: .green, size: 7)
+            Circle().fill(.green).frame(width: 7, height: 7)
             Text(text)
         }
         .font(.caption)
@@ -360,9 +359,9 @@ private struct ViewerPill: View {
 private struct ScreenToolbar: ToolbarContent {
     let machine: Machine
     let session: ScreenSession
+    let host: ScreenHost
     @Binding var fullscreenMonitor: String
     let onToggleFullscreen: () -> Void
-    @Environment(Library.self) private var library
 
     var body: some ToolbarContent {
         ToolbarItem {
@@ -423,8 +422,8 @@ private struct ScreenToolbar: ToolbarContent {
             .help("Enter or leave full screen (⌃⌘F)")
         }
         ToolbarItem {
-            Button("Shut Down", systemImage: "power") { library.shutDown(machine, fromScreen: machine.id) }
-                .disabled(library.status(of: machine).state != "running")
+            Button("Shut Down", systemImage: "power") { host.onShutDown(machine) }
+                .disabled(host.statusOf(machine).state != "running")
                 .help("Ask the guest to power off")
         }
     }

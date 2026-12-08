@@ -2,7 +2,7 @@
 
 #[cfg(target_os = "linux")]
 mod activation;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod areas;
 #[cfg(target_os = "linux")]
 mod blur;
@@ -10,106 +10,113 @@ mod blur;
 mod client_frame;
 #[cfg(target_os = "linux")]
 mod clipboard;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod components;
 #[cfg(target_os = "linux")]
 mod desktop;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod fields;
 #[cfg(target_os = "linux")]
 mod file_chooser;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub mod install_view;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod line_edit;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod modals;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod model;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod new_machine_modal;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod new_machine_sections;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod overview;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod report_modal;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod setup;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod sidebar;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod tab_hardware;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod tab_network;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod tab_sharing;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod tab_storage;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod tabs;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod text_field;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod text_input;
 pub mod theme;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod titlebar;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod view;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod window_buttons;
 #[cfg(target_os = "linux")]
 mod window_check;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod window_placement;
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use gpui::Image as UiImage;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use model::{
     AppModel, ConsoleVm, CredentialsVm, DialogKind, DialogVm, DriveOptionVm, DrivePartitionVm, FileFilter,
-    HardwareDraftVm, HostText, MachineStatus, MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption,
-    PaletteEntryVm, PaletteVm, PathKind, PathRequest, PortForwardVm, RemoteDeviceVm, ReportVm, ServiceView,
+    HardwareDraftVm, HostText, InstallProgressPhase, InstallProgressVm, InstallStepVm, MachineStatus,
+    MachineVm, NetworkDraftVm, NewMachineVm, NewSystemOption, OverviewBannerVm, PaletteEntryVm, PaletteVm,
+    PathKind, PathRequest, PortForwardVm, RemoteDeviceVm, ReportVm, ResourceMonitorVm, ServiceView,
     SettingsVm, SharedFolderVm, SharingVm, SnapshotVm, StorageVm, TabId, ToastVm, UiAction,
 };
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use std::sync::Arc;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn jpeg_image(bytes: Vec<u8>) -> Arc<gpui::Image> {
     Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, bytes))
 }
 /// A PNG, such as the thumbnail a Linux screen leaves, as an image the window can draw.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn png_image(bytes: Vec<u8>) -> Arc<gpui::Image> {
     Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes))
 }
 /// Whether the desktop says it blurs behind a see-through window, for a host's default backdrop.
 #[cfg(target_os = "linux")]
 pub use desktop::blur_offered;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use text_input::TextFieldId;
 pub use theme::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use theme::{Palette, resolve_flavor};
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use view::GuesthouseView;
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use gpui::{AppContext, Application, Focusable, Size, TitlebarOptions, WindowBounds, WindowOptions, px};
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use std::sync::mpsc;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use std::time::Duration;
 
 /// Options controlling the native GPUI window creation and callbacks.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub struct WindowLaunch {
     pub initial: AppModel,
     pub updates: mpsc::Receiver<AppModel>,
     pub on_action: Arc<dyn Fn(UiAction) + Send + Sync>,
     #[cfg(windows)]
     pub on_hwnd: Option<Box<dyn FnOnce(isize) + Send>>,
+    #[cfg(target_os = "macos")]
+    pub on_should_close: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    #[cfg(target_os = "macos")]
+    pub on_backdrop: Option<Arc<dyn Fn(BackdropMode) + Send + Sync>>,
 }
 
 /// Why the window can't open here.
@@ -143,33 +150,39 @@ impl std::error::Error for NoWindow {}
 
 /// Whether `run_window` can open its window here. Call it first: where it can't, GPUI panics, and
 /// this says why instead. On Linux it asks for the display and a Vulkan device as GPUI will, which
-/// costs about 0.2 s at start (measured on a desktop with two GPUs); on Windows it is always `Ok`.
-#[cfg(any(windows, target_os = "linux"))]
+/// costs about 0.2 s at start (measured on a desktop with two GPUs); on Windows and macOS it is always `Ok`.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn check_window() -> Result<(), NoWindow> {
     #[cfg(target_os = "linux")]
     return window_check::check();
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     Ok(())
 }
 
 /// Runs the GPUI desktop window loop on the current thread until the window closes.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn run_window(launch: WindowLaunch) {
     #[cfg(windows)]
     let WindowLaunch { initial, updates, on_action, mut on_hwnd } = launch;
+    #[cfg(target_os = "macos")]
+    let WindowLaunch { initial, updates, on_action, on_should_close, on_backdrop } = launch;
     #[cfg(target_os = "linux")]
     let WindowLaunch { initial, updates, on_action } = launch;
 
     Application::new().run(move |cx| {
+        #[cfg(target_os = "macos")]
+        register_macos_menus(cx);
         let (display_id, bounds) =
             window_placement::centered_window_bounds(Size::new(px(1160.0), px(740.0)), cx);
         // The backdrop is drawn as chosen. Whether the compositor says it blurs only decides what the
         // Settings sheet says about it.
         #[cfg(target_os = "linux")]
         let blur = desktop::blur_offered();
-        #[cfg(windows)]
+        #[cfg(not(target_os = "linux"))]
         let blur = true;
         let backdrop = initial.backdrop.window_background();
+        #[cfg(target_os = "macos")]
+        let initial_backdrop = initial.backdrop;
         let initial_clone = initial.clone();
 
         let window = cx
@@ -179,6 +192,9 @@ pub fn run_window(launch: WindowLaunch) {
                     titlebar: Some(TitlebarOptions {
                         title: Some("Guesthouse".into()),
                         appears_transparent: true,
+                        #[cfg(target_os = "macos")]
+                        traffic_light_position: Some(gpui::point(px(12.0), px(15.0))),
+                        #[cfg(not(target_os = "macos"))]
                         traffic_light_position: None,
                     }),
                     window_background: backdrop,
@@ -205,22 +221,81 @@ pub fn run_window(launch: WindowLaunch) {
                         let mut view = GuesthouseView::new(initial_clone, on_action.clone(), cx);
                         view.blur = blur;
                         view.model = view.tidy_model(view.model.clone());
+                        #[cfg(target_os = "macos")]
+                        {
+                            view.on_backdrop = on_backdrop.clone();
+                        }
                         view
                     });
+                    #[cfg(target_os = "macos")]
+                    if let Some(cb) = &on_backdrop {
+                        cb(initial_backdrop);
+                    }
                     #[cfg(target_os = "linux")]
                     follow_button_layout(&view, cx);
                     let focus = view.read(cx).focus_handle(cx);
                     window.focus(&focus);
                     // The desktop's light or dark comes from the settings portal after the first
                     // frame, and again whenever it changes: the System theme has to draw again then.
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                     view.update(cx, |_, cx| {
                         cx.observe_window_appearance(window, |_, window, _| window.refresh()).detach();
                     });
+                    #[cfg(target_os = "macos")]
+                    {
+                        let guard = on_should_close.clone();
+                        let on_quit = on_action.clone();
+                        window.on_window_should_close(cx, move |_, _| {
+                            if let Some(guard) = &guard
+                                && !guard()
+                            {
+                                return false;
+                            }
+                            on_quit(UiAction::CloseWindow);
+                            true
+                        });
+                    }
                     view
                 },
             )
             .expect("open Guesthouse GPUI window");
+
+        #[cfg(target_os = "macos")]
+        {
+            let guard = on_should_close.clone();
+            let on_quit = on_action.clone();
+            cx.on_action(move |_: &macos_menu::QuitApp, cx| {
+                if let Some(guard) = &guard
+                    && !guard()
+                {
+                    return;
+                }
+                on_quit(UiAction::Dialogs(areas::dialogs::DialogsAction::Key(areas::dialogs::Key::Quit)));
+                cx.quit();
+            });
+            let on_settings = on_action.clone();
+            cx.on_action(move |_: &macos_menu::OpenSettings, _| {
+                on_settings(UiAction::OpenSettings);
+            });
+            let on_new = on_action.clone();
+            cx.on_action(move |_: &macos_menu::NewMachine, _| {
+                on_new(UiAction::OpenNewMachine);
+            });
+            let on_about = on_action.clone();
+            cx.on_action(move |_: &macos_menu::OpenAbout, _| {
+                on_about(UiAction::Dialogs(areas::dialogs::DialogsAction::OpenAbout));
+            });
+            let on_palette = on_action.clone();
+            cx.on_action(move |_: &macos_menu::OpenPalette, _| {
+                on_palette(UiAction::OpenPalette);
+            });
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+        }
 
         let _ = window.update(cx, |_, window, cx| {
             let entity = cx.entity().clone();
@@ -246,6 +321,7 @@ pub fn run_window(launch: WindowLaunch) {
                                     view.apply_model(next_model, window, view_cx);
                                     view_cx.notify();
                                 });
+                                window.refresh();
                             });
                         }
 
@@ -259,6 +335,62 @@ pub fn run_window(launch: WindowLaunch) {
         });
         cx.activate(true);
     });
+}
+
+#[cfg(target_os = "macos")]
+mod macos_menu {
+    use gpui::{App, Menu, MenuItem, OsAction, actions};
+
+    actions!(
+        guesthouse_ui,
+        [
+            QuitApp,
+            OpenSettings,
+            NewMachine,
+            OpenAbout,
+            OpenPalette,
+            EditCut,
+            EditCopy,
+            EditPaste,
+            EditSelectAll
+        ]
+    );
+
+    pub fn register(cx: &mut App) {
+        cx.set_menus(vec![
+            Menu {
+                name: "Guesthouse".into(),
+                items: vec![
+                    MenuItem::action("About Guesthouse", OpenAbout),
+                    MenuItem::separator(),
+                    MenuItem::action("Settings…", OpenSettings),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Guesthouse", QuitApp),
+                ],
+            },
+            Menu {
+                name: "File".into(),
+                items: vec![
+                    MenuItem::action("New Machine…", NewMachine),
+                    MenuItem::action("Command Palette…", OpenPalette),
+                ],
+            },
+            Menu {
+                name: "Edit".into(),
+                items: vec![
+                    MenuItem::os_action("Cut", EditCut, OsAction::Cut),
+                    MenuItem::os_action("Copy", EditCopy, OsAction::Copy),
+                    MenuItem::os_action("Paste", EditPaste, OsAction::Paste),
+                    MenuItem::os_action("Select All", EditSelectAll, OsAction::SelectAll),
+                ],
+            },
+        ]);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn register_macos_menus(cx: &mut gpui::App) {
+    macos_menu::register(cx);
 }
 
 #[cfg(windows)]

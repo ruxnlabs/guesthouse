@@ -66,7 +66,7 @@ fn side_buttons(
     if side.is_empty() {
         return None;
     }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     let hook = |button: WindowButton, el: StatefulDiv| {
         let _ = emit_clone;
         el.window_control_area(match button {
@@ -114,7 +114,7 @@ fn win_caption_btn(
         .child(label)
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 type StatefulDiv = gpui::Stateful<Div>;
 
 /// Builds the full-width top titlebar with dedicated drag spacers and clickable controls.
@@ -134,8 +134,11 @@ pub fn render_titlebar(
         APP_BUTTONS_ON_WINDOWS.then(|| side_buttons(&chrome.buttons.left, chrome, p, emit_clone)).flatten();
     #[cfg(target_os = "linux")]
     let left_buttons = side_buttons(&chrome.buttons.left, chrome, p, emit_clone);
+    #[cfg(target_os = "macos")]
+    let left_buttons: Option<Div> = None;
     // Buttons on the left share the sidebar's width with the name: the version gives way first.
-    let crowded = model.sidebar_open && chrome.buttons.left.len() >= 2 && left_buttons.is_some();
+    let crowded = model.sidebar_open
+        && (cfg!(target_os = "macos") || (chrome.buttons.left.len() >= 2 && left_buttons.is_some()));
     let fit = fit::fit(model, chrome, left_buttons.is_some());
     let gap = if fit.tight { GAP_TIGHT } else { GAP };
 
@@ -177,7 +180,8 @@ pub fn render_titlebar(
     // Its row is the titlebar's first, also when the tabs have a row of their own below.
     let left_row = div()
         .h(px(TITLEBAR_HEIGHT - 1.0))
-        .px(px(12.0))
+        .pl(px(if cfg!(target_os = "macos") { 76.0 } else { 12.0 }))
+        .pr(px(12.0))
         .flex()
         .items_center()
         .gap(px(8.0))
@@ -273,7 +277,7 @@ pub fn render_titlebar(
                 .bg(p.card_bg)
                 .text_size(px(10.5))
                 .text_color(p.muted)
-                .child("Ctrl+K"),
+                .child(if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" }),
         )
     };
     let tighten = move |button: gpui::Stateful<Div>| {
@@ -353,7 +357,7 @@ pub fn render_titlebar(
                 .child(win_caption_btn("win-close", "×", WindowControlArea::Close, true, p)),
         )
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     let caption_group =
         side_buttons(&chrome.buttons.right, chrome, p, emit_clone).map(|d| d.ml(px(10.0)).mr(px(6.0)));
     // With no buttons on the right, the actions keep the same distance from the window's edge.

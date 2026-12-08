@@ -130,6 +130,7 @@ pub fn act(app: &mut App, action: DialogsAction) {
         | DialogsAction::ToggleGuestLogs
         | DialogsAction::SaveReport
         | DialogsAction::OpenReportIssue => report::act(app, action),
+        DialogsAction::Mac(_) => {}
     }
 }
 

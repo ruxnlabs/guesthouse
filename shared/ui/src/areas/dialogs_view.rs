@@ -1,10 +1,14 @@
 //! The Dialogs area, drawn: its modal (`dialogs_sheets.rs`, `dialogs_report.rs`), the Settings
 //! sheet's Linux rows, and the GTK app's main menu in the more menu.
 
+#[path = "dialogs_mac.rs"]
+mod mac;
 #[path = "dialogs_report.rs"]
 mod report;
 #[path = "dialogs_sheets.rs"]
 mod sheets;
+
+pub(crate) use mac::mac_settings_rows;
 
 use super::dialogs::{DialogsAction, DialogsArea, DialogsSheet};
 use super::{Emit, PageCx};
@@ -133,19 +137,27 @@ pub(crate) fn settings_rows(
 }
 
 /// The GTK app's main menu, in its three sections, for the more menu; `below` the more menu's own.
-pub(crate) fn menu_entries(below: bool, p: &Palette, emit: impl Fn() -> Emit + Copy) -> Vec<AnyElement> {
+pub(crate) fn menu_entries(
+    below: bool,
+    hide_run_setup: bool,
+    p: &Palette,
+    emit: impl Fn() -> Emit + Copy,
+) -> Vec<AnyElement> {
     let dialogs = UiAction::Dialogs;
+    let mut middle = vec![
+        ("menu-log", "Show Log", dialogs(DialogsAction::OpenLog)),
+        ("menu-report", "Send Report…", UiAction::OpenReport),
+        ("menu-updates", "Check for Updates", UiAction::LookForUpdate),
+    ];
+    if !hide_run_setup {
+        middle.insert(0, ("menu-setup", "Run Setup Again", dialogs(DialogsAction::RunSetup)));
+    }
     let sections = [
         vec![
             ("menu-import", "Import Machine…", dialogs(DialogsAction::Import)),
             ("menu-settings", "Settings", UiAction::OpenSettings),
         ],
-        vec![
-            ("menu-setup", "Run Setup Again", dialogs(DialogsAction::RunSetup)),
-            ("menu-log", "Show Log", dialogs(DialogsAction::OpenLog)),
-            ("menu-report", "Send Report…", UiAction::OpenReport),
-            ("menu-updates", "Check for Updates", UiAction::LookForUpdate),
-        ],
+        middle,
         vec![
             ("menu-keys", "Keyboard Shortcuts", dialogs(DialogsAction::OpenShortcuts)),
             ("menu-about", "About Guesthouse", dialogs(DialogsAction::OpenAbout)),
