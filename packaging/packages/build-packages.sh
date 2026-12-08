@@ -35,17 +35,21 @@ COMMANDS='guesthouse guesthouse-vm guesthouse-check'
 
 # What each system's packages are called for what install.sh's package_for lists, for a GPU install
 # with Linux guests, which is what a package always has. Plus curl, for the app's update check, and
-# pkexec, for the app's update.
-DEB_DEPENDS='libc6 (>= 2.39), libglib2.0-0t64 | libglib2.0-0, libgtk-4-1 (>= 4.14), libadwaita-1-0 (>= 1.5),
+# pkexec, for the app's update. The app's window is GPUI's: xkbcommon, XCB, Wayland's client, Vulkan's
+# loader and a driver, and fontconfig. GTK and libadwaita are the screen's.
+DEB_DEPENDS='libc6 (>= 2.39), libxkbcommon0, libxkbcommon-x11-0, libxcb1, libwayland-client0, libvulkan1,
+ mesa-vulkan-drivers | vulkan-icd, fontconfig, libglib2.0-0t64 | libglib2.0-0, libgtk-4-1 (>= 4.14), libadwaita-1-0 (>= 1.5),
  libpipewire-0.3-0t64 | libpipewire-0.3-0, libepoxy0, libgbm1, libegl1, libdrm2,
  libdrm-amdgpu1 (>= 2.4.121), libcap-ng0, qemu-utils, ovmf, 7zip, genisoimage, swtpm, swtpm-tools,
  openssl, openssh-client, bubblewrap, gcc, curl'
 DEB_RECOMMENDS='pkexec | policykit-1, passt'
-RPM_REQUIRES='glibc >= 2.39, gtk4 >= 4.16, libadwaita, pipewire-libs, libepoxy, mesa-libgbm, mesa-libEGL,
+RPM_REQUIRES='glibc >= 2.39, libxkbcommon, libxkbcommon-x11, libxcb, libwayland-client, vulkan-loader,
+ mesa-vulkan-drivers, fontconfig, gtk4 >= 4.16, libadwaita, pipewire-libs, libepoxy, mesa-libgbm, mesa-libEGL,
  libdrm >= 2.4.121, libcap-ng, qemu-img, edk2-ovmf, 7zip, genisoimage, swtpm, swtpm-tools, openssl,
  openssh, bubblewrap, gcc, curl'
 RPM_RECOMMENDS='polkit, passt'
-PACMAN_DEPENDS="'glibc>=2.39' 'gtk4>=4.16' libadwaita libpipewire libepoxy mesa libglvnd 'libdrm>=2.4.121'
+PACMAN_DEPENDS="'glibc>=2.39' libxkbcommon libxkbcommon-x11 libxcb wayland vulkan-icd-loader vulkan-driver
+ fontconfig 'gtk4>=4.16' libadwaita libpipewire libepoxy mesa libglvnd 'libdrm>=2.4.121'
  libcap-ng qemu-img edk2-ovmf 7zip cdrtools swtpm openssl openssh bubblewrap gcc curl"
 PACMAN_OPTIONAL="'polkit: for the app to update itself'
  'passt: for a network through passt, and for one held to a single interface'"
@@ -99,7 +103,7 @@ stage() {
 
     # The package manager installs and removes it, and the app's update goes through it.
     rm -f "$tree/install.sh" "$tree/uninstall.sh" "$tree/needs-symbols"
-    for program in guesthouse guesthouse-screen; do
+    for program in guesthouse-screen; do
         if [ "$format" = deb ]; then
             mv "$tree/$program" "$tree/$program-hdr"
         else

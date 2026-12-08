@@ -9,10 +9,10 @@
 set -eu
 
 PROGRAM=/usr/libexec/guesthouse
-# The deb serves Ubuntu 24.04, whose GTK is 4.14, and newer systems. The app and the screen with HDR
-# need 4.16, so the links to them are chosen here, and again when GTK changes. The rpm and pacman
-# packages have them with HDR only, as every Fedora and Arch they're for has GTK 4.16.
-APPS="guesthouse guesthouse-screen"
+# The deb serves Ubuntu 24.04, whose GTK is 4.14, and newer systems. The screen with HDR needs 4.16,
+# so the link to it is chosen here, and again when GTK changes. The rpm and pacman packages have it
+# with HDR only, as every Fedora and Arch they're for has GTK 4.16. The app is GPUI's, with no GTK.
+APPS="guesthouse-screen"
 HDR_GTK=4.16
 
 # The same two rules as install.sh's, in the same file, so either install or both leave it one way.
