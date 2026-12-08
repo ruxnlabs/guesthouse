@@ -188,10 +188,13 @@ copyright "$n" guesthouse-gnome
 
 # guesthouse-plasma.
 k=$work/plasma
-mkdir -p "$k/usr/lib/systemd/system" "$k/usr/libexec/guesthouse" "$k/usr/lib/environment.d" "$k/etc/xdg"
-cp "$t/plasma/guesthouse-plasma-prepare@.service" "$t/plasma/guesthouse-plasma-up@.service" "$k/usr/lib/systemd/system/"
-cp "$t/plasma/plasma-prepare" "$k/usr/libexec/guesthouse/"
-chmod 755 "$k/usr/libexec/guesthouse/plasma-prepare"
+mkdir -p "$k/usr/lib/systemd/system" "$k/usr/libexec/guesthouse" "$k/usr/lib/environment.d" "$k/usr/lib/udev/rules.d" "$k/etc/xdg"
+cp "$t/plasma/guesthouse-plasma-prepare@.service" "$t/plasma/guesthouse-plasma-up@.service" \
+	"$t/plasma/guesthouse-plasma-again.service" "$k/usr/lib/systemd/system/"
+cp "$t/plasma/plasma-prepare" "$t/plasma/plasma-again" "$k/usr/libexec/guesthouse/"
+chmod 755 "$k/usr/libexec/guesthouse/plasma-prepare" "$k/usr/libexec/guesthouse/plasma-again"
+# KWin again when the Mac's graphics helper was replaced while the machine runs.
+cp "$t/plasma/73-guesthouse-plasma-again.rules" "$k/usr/lib/udev/rules.d/"
 cp "$t/plasma/environment.conf" "$k/usr/lib/environment.d/90-guesthouse-plasma.conf"
 cp "$t/plasma/kscreenlockerrc" "$k/etc/xdg/"
 copyright "$k" guesthouse-plasma
