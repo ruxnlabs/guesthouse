@@ -2,7 +2,7 @@
 
 ## Getting going
 
-The workspace builds on Linux and on Windows, and the Mac host builds on a Mac. Each builds the host for the system it's on, and the other systems' crates build empty, so `cargo test` works on all three. The GTK app is the exception, and only builds on Linux. No GPU and no VM are needed for any of this.
+The workspace builds on Linux and on Windows, and the Mac host builds on a Mac. Each builds the host for the system it's on, and the other systems' crates build empty, so `cargo test` works on all three. The Linux app (GPUI) and screen (GTK) are the exception, and only build on Linux. No GPU and no VM are needed for any of this.
 
 ### On Linux
 
