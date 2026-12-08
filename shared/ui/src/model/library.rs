@@ -72,10 +72,17 @@ pub struct ConsoleVm {
 }
 
 /// Guest sign-in credentials displayed on Overview when requested.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct CredentialsVm {
     pub user: String,
     pub password: String,
+}
+
+/// The password is left out, so no print of the model shows it.
+impl std::fmt::Debug for CredentialsVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialsVm").field("user", &self.user).field("password", &"hidden").finish()
+    }
 }
 
 /// Complete view state for one virtual machine.
