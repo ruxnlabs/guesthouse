@@ -31,10 +31,11 @@ script_in() {
 
 # What a desktop would have already, and these images don't, and an X server with no screen for the
 # app's window, with xwininfo to see it. The user needs a name for sudo to take it, and some images have
-# none for 1000. Vulkan's software driver comes from install.sh's own packages, as a PC with no driver
+# none for 1000. tzdata, which a desktop has set up already, as a package the install adds asks for its
+# zone otherwise. Vulkan's software driver comes from install.sh's own packages, as a PC with no driver
 # would get it.
 add_basics() {
-    as_root 'apt-get update -q && apt-get install -y -q --no-install-recommends xz-utils xvfb xauth x11-utils sudo' >/dev/null &&
+    as_root 'apt-get update -q && apt-get install -y -q --no-install-recommends xz-utils xvfb xauth x11-utils tzdata sudo' >/dev/null &&
         as_root "getent passwd ${USER_ID%:*} >/dev/null || useradd -m -u ${USER_ID%:*} tester" &&
         as_root "printf '#${USER_ID%:*} ALL=(ALL:ALL) NOPASSWD: ALL\\n' >/etc/sudoers.d/guesthouse-test &&
             chmod 440 /etc/sudoers.d/guesthouse-test"
