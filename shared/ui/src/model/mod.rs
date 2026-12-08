@@ -59,6 +59,9 @@ pub struct AppModel {
     pub areas: AppAreas,
     /// A file or folder chooser the host wants open (`model/paths.rs`).
     pub path_request: Option<PathRequest>,
+    /// Changed by the host to scroll the page to its end once, where a question it just opened is
+    /// (the Machine card's, on Overview). The Windows app leaves it at 0.
+    pub page_to_end: u64,
     /// Every tab but Overview shows only what the areas put on it, as the Linux app's do; `false`
     /// draws the Windows app's own Sharing, Hardware, Network and Storage cards first.
     pub areas_only: bool,

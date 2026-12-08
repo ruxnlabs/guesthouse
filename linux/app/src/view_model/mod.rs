@@ -44,6 +44,7 @@ pub fn build(app: &App) -> AppModel {
         machines,
         news: app.news.clone(),
         more_menu_open: app.more_menu_open,
+        page_to_end: app.page_to_end,
         theme: app.look.theme,
         accent: app.look.accent,
         backdrop: app.look.backdrop,

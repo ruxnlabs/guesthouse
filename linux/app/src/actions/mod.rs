@@ -10,7 +10,7 @@ pub mod network;
 pub mod new_machine;
 pub mod storage;
 
-use crate::app::{App, Message, Question};
+use crate::app::{App, Message};
 use crate::shell::{self, prefs};
 use guesthouse_ui::{CustomThemeColors, PathKind, PathRequest, TextFieldId, UiAction};
 use std::path::PathBuf;
@@ -85,7 +85,7 @@ pub fn act(app: &mut App, action: UiAction) {
             app.settings_open = true;
         }
         UiAction::OpenReport => dialogs::open_report(app),
-        UiAction::AskDeleteMachine(_) => app.ask(Question::NotHereYet("Removing a machine")),
+        UiAction::AskDeleteMachine(_) => devices::ask_remove(app),
         UiAction::OpenPalette => {
             app.more_menu_open = false;
             app.palette = Some(Default::default());

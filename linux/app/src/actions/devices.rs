@@ -37,6 +37,8 @@ pub struct DevicesState {
     pub question: Option<(String, Asked)>,
     /// A delete or removal is under way for this machine.
     pub removing: Option<String>,
+    /// The ··· menu's Delete for this machine, asked in the Machine card once its facts are read.
+    remove_asked: Option<String>,
     pub usb: usb::UsbState,
     pub apps: apps::AppsState,
 }
@@ -99,6 +101,34 @@ pub fn tick(app: &mut App) {
     app.jobs.spawn(format!("devices facts {}", machine.id), move |context| {
         Message::Devices(DevicesMsg::Facts(Box::new(facts::read(context, &machine))))
     });
+}
+
+/// The ··· menu's Delete: Overview shows, and the Machine card asks, as its Remove does, scrolled
+/// into view; at once if the machine's facts are read, else when they come.
+pub fn ask_remove(app: &mut App) {
+    app.more_menu_open = false;
+    let Some(id) = app.current().map(|entry| entry.machine.id.clone()) else { return };
+    app.tab = TabId::Overview;
+    app.areas.devices.remove_asked = Some(id);
+    remove_if_asked(app);
+}
+
+fn remove_if_asked(app: &mut App) {
+    let state = &app.areas.devices;
+    let Some(id) = state.remove_asked.clone() else { return };
+    let current = app.current().map(|entry| entry.machine.id.clone());
+    if current.as_ref() != Some(&id) {
+        app.areas.devices.remove_asked = None;
+        return;
+    }
+    if !state.facts.as_ref().is_some_and(|facts| facts.machine == id) {
+        return;
+    }
+    app.areas.devices.remove_asked = None;
+    act(app, DevicesAction::Remove);
+    if app.areas.devices.question.as_ref().is_some_and(|(about, _)| *about == id) {
+        app.page_to_end += 1;
+    }
 }
 
 pub fn act(app: &mut App, action: DevicesAction) {
@@ -234,6 +264,7 @@ pub fn took(app: &mut App, msg: DevicesMsg) {
             let state = &mut app.areas.devices;
             state.reading = false;
             state.facts = Some(*facts);
+            remove_if_asked(app);
         }
         DevicesMsg::Removed(id, done) => {
             app.areas.devices.removing = None;

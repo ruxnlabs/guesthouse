@@ -316,7 +316,9 @@ pub fn render_titlebar(
             p,
             move |_, w, cx| e_screen(UiAction::OpenScreen(name_screen.clone()), w, cx),
         )));
-
+    }
+    // The host's main menu (the Linux app's) is there with no machine too, as GTK's is.
+    if current.is_some() || model.areas.dialogs.menu {
         right_actions = right_actions.child(
             div()
                 .id("tb-more")

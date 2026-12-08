@@ -20,7 +20,7 @@ use crate::titlebar::{Chrome, actions_right_inset, render_titlebar};
 use crate::window_buttons::ButtonLayout;
 use gpui::{
     AsyncApp, ClipboardItem, Context, Div, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render, SharedString,
+    IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
 };
 use std::path::PathBuf;
@@ -51,6 +51,8 @@ pub struct GuesthouseView {
     pub(crate) buttons: Option<ButtonLayout>,
     /// The last `PathRequest` a chooser was opened for.
     path_asked: Option<u64>,
+    /// The page's scroll, moved to its end when the host changes `AppModel::page_to_end`.
+    page_scroll: ScrollHandle,
 }
 
 impl GuesthouseView {
@@ -77,6 +79,7 @@ impl GuesthouseView {
             blur_request: Default::default(),
             buttons: if cfg!(windows) { Some(ButtonLayout::default()) } else { None },
             path_asked: None,
+            page_scroll: ScrollHandle::new(),
         };
         if let Some(request) = asked {
             view.path_asked = Some(request.id);
@@ -91,6 +94,9 @@ impl GuesthouseView {
         if next.should_close {
             window.remove_window();
             return;
+        }
+        if next.page_to_end != self.model.page_to_end {
+            self.page_scroll.scroll_to_bottom();
         }
         if next.backdrop != self.last_backdrop {
             self.last_backdrop = next.backdrop;
@@ -416,6 +422,7 @@ impl Render for GuesthouseView {
 
         let mut content = div()
             .id("main-scroll")
+            .track_scroll(&self.page_scroll)
             .flex_1()
             .min_w_0()
             .min_h_0()

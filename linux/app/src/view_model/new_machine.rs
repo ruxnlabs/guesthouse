@@ -40,7 +40,6 @@ const PERCENT: f32 = 100.0;
 
 pub fn fill(app: &App, area: &mut NewMachineArea) {
     let state = &app.areas.new_machine;
-    area.menu = true;
     area.viewer = state.viewer.as_ref().map(|viewer| RecipeViewerVm {
         title: viewer.title.clone(),
         text: viewer.text.clone(),

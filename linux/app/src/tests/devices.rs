@@ -157,6 +157,23 @@ fn remove_asks_in_its_card_and_then_the_machine_leaves_the_library() {
     assert!(load(&app.context, "w11").is_err());
 }
 
+#[test]
+fn the_menu_s_delete_asks_in_the_machine_card_on_overview() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::SelectTab(TabId::Network));
+    act(&mut app, UiAction::ToggleMoreMenu);
+    assert!(crate::view_model::build(&app).machines[0].can_delete);
+    let model = act(&mut app, UiAction::AskDeleteMachine("Windows 11".into()));
+    assert!(model.active_tab == TabId::Overview && !model.more_menu_open);
+    // Asked once the machine's facts are read, and the page scrolled to the card.
+    app.update(Message::Tick);
+    run_jobs(&mut app);
+    let card = area(&app, 0).machine.unwrap();
+    assert!(card.rows.iter().any(|row| matches!(row, DevicesRow::Question(_))));
+    assert_eq!(crate::view_model::build(&app).page_to_end, 1);
+}
+
 /// A device in a scratch `/sys/bus/usb/devices`, with one interface of `class`.
 fn plug(root: &std::path::Path, name: &str, (bus, address): (u32, u32), product: &str, class: &str) {
     let folder = root.join(name);

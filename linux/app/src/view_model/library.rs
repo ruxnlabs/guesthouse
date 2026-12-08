@@ -31,6 +31,8 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
         status: machine_status(machine, status),
         can_start: off && !status.busy && !blocked && !second,
         can_stop: !off,
+        // The ··· menu's Delete asks in the Machine card, which removes only a machine that is off.
+        can_delete: off && !status.busy,
         // A busy machine, or one starting or stopping, can only have its power cut, which asks first.
         stop_label: if status.state == State::Running && !status.busy { "Shut Down" } else { "Force Off" }
             .to_owned(),

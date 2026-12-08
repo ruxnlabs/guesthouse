@@ -237,7 +237,7 @@ fn the_menu_has_import_and_run_setup_again_as_gtk_s_has() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
     let model = act(&mut app, UiAction::ToggleMoreMenu);
-    assert!(model.areas.new_machine.menu && model.more_menu_open);
+    assert!(model.more_menu_open);
     let model = act(&mut app, UiAction::Storage(guesthouse_ui::areas::storage::StorageAction::Import));
     assert!(!model.more_menu_open && app.areas.path.is_some());
     act(&mut app, UiAction::ToggleMoreMenu);

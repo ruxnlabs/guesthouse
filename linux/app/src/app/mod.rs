@@ -91,6 +91,8 @@ pub struct App {
     pub tab: TabId,
     pub sidebar_open: bool,
     pub more_menu_open: bool,
+    /// Changed to scroll the page to its end once (`AppModel::page_to_end`).
+    pub page_to_end: u64,
     pub settings_open: bool,
     pub palette: Option<palette::Palette>,
     pub look: Look,
@@ -155,6 +157,7 @@ impl App {
             tab: TabId::Overview,
             sidebar_open: true,
             more_menu_open: false,
+            page_to_end: 0,
             settings_open: false,
             palette: None,
             toast: None,

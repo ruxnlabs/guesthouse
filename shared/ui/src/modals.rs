@@ -561,27 +561,18 @@ pub fn render_more_menu(
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
 ) -> Div {
     let Some(m) = model.current_machine() else {
-        return div();
+        if !model.areas.dialogs.menu {
+            return div();
+        }
+        // The host's main menu with no machine chosen: the app's entries only.
+        return div().child(popover(p).children(dialogs_view::menu_entries(false, p, emit_clone)));
     };
     let name_del = m.name.clone();
     let e_del = emit_clone();
     let e_rep = emit_clone();
     let e_set = emit_clone();
 
-    let mut menu = div()
-        .id("more-popover")
-        .w(px(200.0))
-        .rounded(px(10.0))
-        .bg(p.modal_bg)
-        .shadow_lg()
-        .border_1()
-        .border_color(p.border_strong)
-        .p(px(6.0))
-        .flex()
-        .flex_col()
-        .gap(px(3.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(|_, _, cx| cx.stop_propagation());
+    let mut menu = popover(p);
 
     if m.can_delete {
         menu = menu.child(clickable_btn(
@@ -606,4 +597,21 @@ pub fn render_more_menu(
         }));
 
     div().child(menu)
+}
+
+fn popover(p: &Palette) -> gpui::Stateful<Div> {
+    div()
+        .id("more-popover")
+        .w(px(200.0))
+        .rounded(px(10.0))
+        .bg(p.modal_bg)
+        .shadow_lg()
+        .border_1()
+        .border_color(p.border_strong)
+        .p(px(6.0))
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
 }
