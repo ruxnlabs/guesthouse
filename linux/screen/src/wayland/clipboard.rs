@@ -15,7 +15,7 @@ use wayland_client::protocol::{
     wl_seat::WlSeat,
     wl_surface::WlSurface,
 };
-use wayland_client::{Dispatch, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 
 const MIME_UTF8: &str = "text/plain;charset=utf-8";
 const MIME_PLAIN: &str = "text/plain";
@@ -28,6 +28,7 @@ struct OfferInfo {
 }
 
 /// Manages Wayland clipboard selection and DnD offers/sources.
+#[derive(Default)]
 pub struct WaylandData {
     pub device: Option<WlDataDevice>,
     offers: HashMap<u32, (WlDataOffer, OfferInfo)>,
@@ -35,6 +36,7 @@ pub struct WaylandData {
     dnd_offer: Option<u32>,
     own_selection: Option<(WlDataSource, String)>,
     own_drag: Option<(WlDataSource, Vec<PathBuf>)>,
+    async_tx: Option<calloop::channel::Sender<WaylandDataEvent>>,
 }
 
 /// Outcome of a `wl_data_device` event.
@@ -46,7 +48,7 @@ pub enum WaylandDataEvent {
 }
 
 impl WaylandData {
-    pub fn new() -> Self {
+    pub fn new(async_tx: calloop::channel::Sender<WaylandDataEvent>) -> Self {
         Self {
             device: None,
             offers: HashMap::new(),
@@ -54,6 +56,7 @@ impl WaylandData {
             dnd_offer: None,
             own_selection: None,
             own_drag: None,
+            async_tx: Some(async_tx),
         }
     }
 
@@ -74,8 +77,14 @@ impl WaylandData {
         }
     }
 
-    /// Handles `wl_data_device` events and returns any decoded clipboard text or DnD action.
-    pub fn on_device_event(&mut self, event: wl_data_device::Event) -> Option<WaylandDataEvent> {
+    /// Handles `wl_data_device` events. Pipe reads for selection text and DnD URI lists are flushed
+    /// to the compositor and completed on a background thread so the main frame loop never blocks.
+    pub fn on_device_event(
+        &mut self,
+        conn: &Connection,
+        event: wl_data_device::Event,
+        want_clipboard: bool,
+    ) -> Option<WaylandDataEvent> {
         match event {
             wl_data_device::Event::DataOffer { id } => {
                 let oid = id.id().protocol_id();
@@ -91,7 +100,7 @@ impl WaylandData {
                 let offer = id?;
                 let oid = offer.id().protocol_id();
                 self.selection_offer = Some(oid);
-                if self.own_selection.is_some() {
+                if self.own_selection.is_some() || !want_clipboard {
                     return None;
                 }
                 if let Some((offer, info)) = self.offers.get(&oid) {
@@ -100,8 +109,8 @@ impl WaylandData {
                         .iter()
                         .find(|m| m.as_str() == MIME_UTF8)
                         .or_else(|| info.mimes.iter().find(|m| m.as_str() == MIME_PLAIN));
-                    if let Some(mime) = mime {
-                        return receive_offer_text(offer, mime).map(WaylandDataEvent::HostText);
+                    if let (Some(mime), Some(tx)) = (mime, &self.async_tx) {
+                        receive_offer_text_async(conn, offer, mime, tx.clone());
                     }
                 }
                 None
@@ -119,9 +128,8 @@ impl WaylandData {
                     if info.mimes.iter().any(|m| m == MIME_URIS) {
                         offer.accept(serial, Some(MIME_URIS.to_owned()));
                         offer.set_actions(DndAction::Copy, DndAction::Copy);
-                        let paths = receive_offer_uris(offer);
-                        if !paths.is_empty() {
-                            return Some(WaylandDataEvent::DndHover(paths));
+                        if let Some(tx) = &self.async_tx {
+                            receive_offer_uris_async(conn, offer, tx.clone());
                         }
                     } else {
                         offer.accept(serial, None);
@@ -225,38 +233,56 @@ impl WaylandData {
     }
 }
 
-impl Default for WaylandData {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataSourceKind {
     Clipboard,
     Drag,
 }
 
-fn receive_offer_text(offer: &WlDataOffer, mime: &str) -> Option<String> {
-    let (read_fd, write_fd) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).ok()?;
+fn receive_offer_text_async(
+    conn: &Connection,
+    offer: &WlDataOffer,
+    mime: &str,
+    tx: calloop::channel::Sender<WaylandDataEvent>,
+) {
+    let Ok((read_fd, write_fd)) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) else {
+        return;
+    };
     offer.receive(mime.to_owned(), write_fd.as_fd());
     drop(write_fd);
-    let mut file = std::fs::File::from(read_fd);
-    let mut buf = Vec::new();
-    let _ = Read::by_ref(&mut file).take(MAX_CLIPBOARD_BYTES as u64).read_to_end(&mut buf);
-    String::from_utf8(buf).ok().filter(|s| !s.is_empty())
+    let _ = conn.flush();
+    thread::spawn(move || {
+        let mut file = std::fs::File::from(read_fd);
+        let mut buf = Vec::new();
+        let _ = Read::by_ref(&mut file).take(MAX_CLIPBOARD_BYTES as u64).read_to_end(&mut buf);
+        if let Ok(text) = String::from_utf8(buf)
+            && !text.is_empty()
+        {
+            let _ = tx.send(WaylandDataEvent::HostText(text));
+        }
+    });
 }
 
-fn receive_offer_uris(offer: &WlDataOffer) -> Vec<PathBuf> {
+fn receive_offer_uris_async(
+    conn: &Connection,
+    offer: &WlDataOffer,
+    tx: calloop::channel::Sender<WaylandDataEvent>,
+) {
     let Ok((read_fd, write_fd)) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) else {
-        return Vec::new();
+        return;
     };
     offer.receive(MIME_URIS.to_owned(), write_fd.as_fd());
     drop(write_fd);
-    let mut file = std::fs::File::from(read_fd);
-    let mut text = String::new();
-    let _ = Read::by_ref(&mut file).take(1024 * 1024).read_to_string(&mut text);
-    parse_uri_list(&text)
+    let _ = conn.flush();
+    thread::spawn(move || {
+        let mut file = std::fs::File::from(read_fd);
+        let mut text = String::new();
+        let _ = Read::by_ref(&mut file).take(1024 * 1024).read_to_string(&mut text);
+        let paths = parse_uri_list(&text);
+        if !paths.is_empty() {
+            let _ = tx.send(WaylandDataEvent::DndHover(paths));
+        }
+    });
 }
 
 fn write_fd_bg(fd: OwnedFd, bytes: Vec<u8>) {

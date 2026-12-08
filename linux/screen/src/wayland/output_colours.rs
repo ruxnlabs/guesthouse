@@ -17,6 +17,8 @@ use wayland_protocols::wp::color_management::v1::client::{
 const HDR_MIN_PEAK_NITS: u32 = 300;
 /// Fallback mastering peak when the compositor reports none.
 const DEFAULT_HDR_PEAK_NITS: u32 = 1000;
+/// ST2084 PQ container peak luminance in cd/m^2 (`wp_color_management_v1` `set_luminances`).
+const PQ_PEAK_NITS: u32 = 10_000;
 /// Default SDR reference white in HDR mode.
 const DEFAULT_REF_WHITE_NITS: u32 = 203;
 /// `wp_color_management_v1` minimum luminance is encoded in units of 0.0001 cd/m^2.
@@ -221,9 +223,9 @@ impl ColourTracker {
         creator.set_tf_named(TransferFunction::St2084Pq);
         creator.set_primaries_named(Primaries::Bt2020);
         let max_lum = peak_nits.max(HDR_MIN_PEAK_NITS);
-        let ref_lum = ref_white_nits.clamp(80, max_lum);
+        let ref_lum = ref_white_nits.clamp(80, PQ_PEAK_NITS);
         if self.features.contains(&Feature::SetLuminances) {
-            creator.set_luminances(MIN_LUM_UNITS, max_lum, ref_lum);
+            creator.set_luminances(MIN_LUM_UNITS, PQ_PEAK_NITS, ref_lum);
         }
         if self.features.contains(&Feature::SetMasteringDisplayPrimaries) {
             creator.set_mastering_luminance(MIN_LUM_UNITS, max_lum);

@@ -202,11 +202,12 @@ impl WaylandScreen {
 
         let (release_ping, release_src) = calloop::ping::make_ping().map_err(|e| e.to_string())?;
         let (qemu_ping, qemu_src) = calloop::ping::make_ping().map_err(|e| e.to_string())?;
+        let (data_tx, data_rx) = calloop::channel::channel::<clipboard::WaylandDataEvent>();
 
         let init_w = (session.opened.width as i32).max(320);
         let init_h = (session.opened.height as i32).max(200);
-        let start_fs = false;
-        let start_max = session.opened.maximized;
+        let start_fs = session.machine.opens_fullscreen;
+        let start_max = session.opened.maximized && !start_fs;
         let wants_tiles = !session.memory_frames;
 
         let mut state = Self {
@@ -237,7 +238,7 @@ impl WaylandScreen {
             xdg_output_mgr: None,
             colour: ColourTracker::default(),
             seat: SeatInput::new(),
-            data: WaylandData::new(),
+            data: WaylandData::new(data_tx),
             outputs: HashMap::new(),
             output_order: Vec::new(),
             active_output: None,
@@ -346,6 +347,13 @@ impl WaylandScreen {
                         }
                     }
                 }
+            }
+        });
+
+        // Async host clipboard / DnD pipe completions.
+        let _ = loop_handle.insert_source(data_rx, |ev, _, s: &mut Self| {
+            if let calloop::channel::Event::Msg(ev) = ev {
+                s.handle_data_event(ev);
             }
         });
 

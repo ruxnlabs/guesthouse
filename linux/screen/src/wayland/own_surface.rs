@@ -479,6 +479,10 @@ impl OwnSurface {
         }
     }
 
+    pub fn hdr_key(&self) -> Option<(u32, u32)> {
+        self.hdr_key
+    }
+
     pub fn on_hdr_desc_ready(&mut self, ready: bool) {
         self.hdr_ready = ready;
         if ready && let (Some(cs), Some(desc)) = (&self.colour_surface, &self.hdr_desc) {

@@ -4,7 +4,22 @@
 //! is the guest's staging surface. A frame is a few megabytes, which the CPU moves in well under a
 //! frame's time, and it needs no queue of the daemon's own on the card.
 
-use guesthouse_backend::{SlotCopy, StagingCopy, SurfaceShape};
+use crate::AmdBackend;
+use guesthouse_backend::{SlotCopy, StagingCopy, StagingStart, SurfaceShape};
+use guesthouse_messages::Status;
+
+impl AmdBackend {
+    pub(crate) fn finish_slot_copy(&mut self, copy: &SlotCopy) -> StagingStart {
+        let Some(staging) = slot_as_staging(copy) else {
+            return StagingStart::Finished(Status::UNSUCCESSFUL);
+        };
+        let status = self.copy_to_slot(&staging).map(|()| Status::SUCCESS).unwrap_or_else(|reason| {
+            log::warn!("a copy to a viewer's slot failed: {reason}");
+            Status::UNSUCCESSFUL
+        });
+        StagingStart::Finished(status)
+    }
+}
 
 /// The bytes of one pixel of every format this copy takes.
 pub const PIXEL_BYTES: u64 = 4;

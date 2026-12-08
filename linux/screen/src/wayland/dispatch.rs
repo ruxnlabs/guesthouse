@@ -809,6 +809,12 @@ impl Dispatch<WpImageDescriptionV1, OutputDescTag> for WaylandScreen {
         if let Some((_, ready)) = handle_desc_event(desc, event, tag, qh)
             && let Some(own) = &mut state.own_surface
         {
+            if let Some((peak, ref_white)) = own.hdr_key() {
+                let status = if ready { "ready" } else { "failed" };
+                state.session.log(&format!(
+                    "frames: HDR PQ image description {status} (SDR white {ref_white}, peak {peak} cd/m²)"
+                ));
+            }
             own.on_hdr_desc_ready(ready);
         }
     }
@@ -830,37 +836,48 @@ impl Dispatch<WpImageDescriptionInfoV1, u32> for WaylandScreen {
     }
 }
 
+impl WaylandScreen {
+    pub(super) fn handle_data_event(&mut self, ev: crate::wayland::clipboard::WaylandDataEvent) {
+        use crate::wayland::clipboard::WaylandDataEvent;
+        match ev {
+            WaylandDataEvent::HostText(text) => {
+                if let Some(cw) = self.session.clipboard.as_mut() {
+                    cw.host_text(text);
+                }
+            }
+            WaylandDataEvent::DndHover(paths) => {
+                if let Some(f) = &self.session.files {
+                    f.stage_drop(paths);
+                }
+            }
+            WaylandDataEvent::DndDrop => {
+                if let Some(f) = &self.session.files {
+                    f.finish();
+                }
+            }
+            WaylandDataEvent::DndLeave => {}
+        }
+    }
+}
+
 impl Dispatch<WlDataDevice, ()> for WaylandScreen {
     fn event(
         state: &mut Self,
         _: &WlDataDevice,
         event: wl_data_device::Event,
         _: &(),
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        use crate::wayland::clipboard::WaylandDataEvent;
-        if let Some(ev) = state.data.on_device_event(event) {
-            match ev {
-                WaylandDataEvent::HostText(text) => {
-                    if let Some(cw) = state.session.clipboard.as_mut() {
-                        cw.host_text(text);
-                    }
-                }
-                WaylandDataEvent::DndHover(paths) => {
-                    if let Some(f) = &state.session.files {
-                        f.stage_drop(paths);
-                    }
-                }
-                WaylandDataEvent::DndDrop => {
-                    if let Some(f) = &state.session.files {
-                        f.finish();
-                    }
-                }
-                WaylandDataEvent::DndLeave => {}
-            }
+        let want_clip = state.session.clipboard.is_some();
+        if let Some(ev) = state.data.on_device_event(conn, event, want_clip) {
+            state.handle_data_event(ev);
         }
     }
+
+    wayland_client::event_created_child!(WaylandScreen, WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
+    ]);
 }
 
 impl Dispatch<WlDataOffer, ()> for WaylandScreen {

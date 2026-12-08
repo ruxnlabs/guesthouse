@@ -271,6 +271,9 @@ impl WaylandScreen {
     }
 
     pub(super) fn save_window_state(&self) {
+        if self.fullscreen {
+            return;
+        }
         let _ = size::remember(
             &self.session.context,
             &self.session.machine.id,

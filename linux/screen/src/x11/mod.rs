@@ -250,8 +250,8 @@ impl X11Screen {
                 TimeoutAction::ToDuration(Duration::from_secs(1))
             });
 
-        let start_fs = false;
-        let start_max = session.opened.maximized;
+        let start_fs = session.machine.opens_fullscreen;
+        let start_max = session.opened.maximized && !start_fs;
         let wants_tiles = !session.memory_frames && vulkan.supports_dmabuf;
 
         let mut state = Self {
@@ -319,13 +319,15 @@ impl X11Screen {
         state.input.ungrab_pointer(&state.conn, state.window);
         state.input.set_keyboard_grab(&state.conn, state.window, false);
         state.input.keep_context_alive();
-        let _ = size::remember(
-            &state.session.context,
-            &state.session.machine.id,
-            (state.width, state.height),
-            state.maximized,
-            state.session.opened,
-        );
+        if !state.fullscreen {
+            let _ = size::remember(
+                &state.session.context,
+                &state.session.machine.id,
+                (state.width, state.height),
+                state.maximized,
+                state.session.opened,
+            );
+        }
         state.session.shutdown();
         Ok(())
     }

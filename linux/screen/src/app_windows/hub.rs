@@ -150,6 +150,7 @@ impl AppWindowsHub {
         let files = Some(FileLink::new(context.clone(), machine.clone(), slot, files_tx));
         let mem = memory_frames(&context, &machine);
 
+        let (data_tx, data_rx) = calloop::channel::channel::<crate::wayland::clipboard::WaylandDataEvent>();
         let mut hub = Self {
             context,
             machine,
@@ -176,7 +177,7 @@ impl AppWindowsHub {
             data_mgr: None,
             colour: ColourTracker::default(),
             seat: SeatInput::new(),
-            data: WaylandData::new(),
+            data: WaylandData::new(data_tx),
             outputs: HashMap::new(),
             link,
             gpu_socket: None,
@@ -218,6 +219,11 @@ impl AppWindowsHub {
                 s.keep_up();
             }
             h.pump_frames();
+        });
+        let _ = loop_handle.insert_source(data_rx, |ev, _, h: &mut Self| {
+            if let calloop::channel::Event::Msg(ev) = ev {
+                h.handle_data_event(ev);
+            }
         });
         let _ = loop_handle.insert_source(clip_rx, |ev, _, h: &mut Self| {
             if let calloop::channel::Event::Msg(text) = ev

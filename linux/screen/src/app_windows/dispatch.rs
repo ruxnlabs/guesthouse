@@ -617,36 +617,47 @@ impl Dispatch<WpImageDescriptionInfoV1, u32> for AppWindowsHub {
     }
 }
 
+impl AppWindowsHub {
+    pub(super) fn handle_data_event(&mut self, ev: WaylandDataEvent) {
+        match ev {
+            WaylandDataEvent::HostText(text) => {
+                if let Some(cw) = self.clipboard.as_mut() {
+                    cw.host_text(text);
+                }
+            }
+            WaylandDataEvent::DndHover(paths) => {
+                if let Some(f) = &self.files {
+                    f.stage_drop(paths);
+                }
+            }
+            WaylandDataEvent::DndDrop => {
+                if let Some(f) = &self.files {
+                    f.finish();
+                }
+            }
+            WaylandDataEvent::DndLeave => {}
+        }
+    }
+}
+
 impl Dispatch<WlDataDevice, ()> for AppWindowsHub {
     fn event(
         s: &mut Self,
         _: &WlDataDevice,
         ev: wl_data_device::Event,
         _: &(),
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let Some(ev) = s.data.on_device_event(ev) {
-            match ev {
-                WaylandDataEvent::HostText(text) => {
-                    if let Some(cw) = s.clipboard.as_mut() {
-                        cw.host_text(text);
-                    }
-                }
-                WaylandDataEvent::DndHover(paths) => {
-                    if let Some(f) = &s.files {
-                        f.stage_drop(paths);
-                    }
-                }
-                WaylandDataEvent::DndDrop => {
-                    if let Some(f) = &s.files {
-                        f.finish();
-                    }
-                }
-                WaylandDataEvent::DndLeave => {}
-            }
+        let want_clip = s.clipboard.is_some();
+        if let Some(ev) = s.data.on_device_event(conn, ev, want_clip) {
+            s.handle_data_event(ev);
         }
     }
+
+    wayland_client::event_created_child!(AppWindowsHub, WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
+    ]);
 }
 
 impl Dispatch<WlDataOffer, ()> for AppWindowsHub {
