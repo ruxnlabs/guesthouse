@@ -239,8 +239,8 @@ impl GuesthouseView {
                 self.model.sidebar_open = !self.model.sidebar_open;
                 cx.notify();
             }
-            UiAction::SelectMachine(name) => {
-                self.model.selected_machine = Some(name.clone());
+            UiAction::SelectMachine(key) => {
+                self.model.selected_machine = Some(key.clone());
                 self.model.more_menu_open = false;
                 cx.notify();
             }

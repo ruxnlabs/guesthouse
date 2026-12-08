@@ -567,7 +567,7 @@ pub fn render_more_menu(
         // The host's main menu with no machine chosen: the app's entries only.
         return div().child(popover(p).children(dialogs_view::menu_entries(false, p, emit_clone)));
     };
-    let name_del = m.name.clone();
+    let name_del = m.key().to_owned();
     let e_del = emit_clone();
     let e_rep = emit_clone();
     let e_set = emit_clone();

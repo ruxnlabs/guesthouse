@@ -34,7 +34,7 @@ pub fn build(app: &App) -> AppModel {
         title_version: format!("v{VERSION}"),
         sidebar_open: app.sidebar_open,
         active_tab: app.tab,
-        selected_machine: app.current().map(|entry| entry.machine.name.clone()),
+        selected_machine: app.current().map(|entry| entry.machine.id.clone()),
         service: if app.loaded { ServiceView::Ready } else { ServiceView::Connecting },
         machines,
         news: app.news.clone(),

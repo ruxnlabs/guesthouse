@@ -34,7 +34,7 @@ fn settings_for_a_machine_opens_its_display_tab() {
     let mut app = app_with(&scratch, machines(&scratch));
     app.update(Message::Asked(Asked { request: AppRequest::Settings("ubuntu".into()), token: None }));
     let model = crate::view_model::build(&app);
-    assert_eq!(model.selected_machine.as_deref(), Some("Ubuntu"));
+    assert_eq!(model.selected_machine.as_deref(), Some("ubuntu"));
     assert_eq!(model.shown_tab(), TabId::Display);
 }
 

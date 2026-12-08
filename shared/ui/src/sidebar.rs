@@ -36,7 +36,7 @@ pub fn render_sidebar(
             d.child(pill_badge(&format!("{running} running"), p.green, p.green_bg, false))
         });
 
-    let selected_name = model.current_machine().map(|m| m.name.as_str());
+    let selected_key = model.current_machine().map(|m| m.key());
     let mut list = div()
         .id("sidebar-vm-list")
         .flex_1()
@@ -50,8 +50,8 @@ pub fn render_sidebar(
         .gap(px(4.0));
 
     for m in &model.machines {
-        let selected = selected_name == Some(m.name.as_str());
-        let name = m.name.clone();
+        let selected = selected_key == Some(m.key());
+        let key = m.key().to_owned();
         let e_pick = emit_clone();
 
         let dot_color = if m.status.is_active() {
@@ -100,7 +100,7 @@ pub fn render_sidebar(
             .border_color(row_border)
             .cursor(CursorStyle::PointingHand)
             .when(!selected, |d| d.hover(|s| s.bg(p.hover_bg)))
-            .on_click(move |_, w, cx| e_pick(UiAction::SelectMachine(name.clone()), w, cx))
+            .on_click(move |_, w, cx| e_pick(UiAction::SelectMachine(key.clone()), w, cx))
             .flex()
             .items_center()
             .gap(px(10.0))

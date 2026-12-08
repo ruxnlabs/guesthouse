@@ -134,7 +134,7 @@ fn a_disc_is_checked_read_and_made_into_a_machine_whose_start_is_asked_for() {
     assert!(model.areas.new_machine.dialog.is_none());
     let made = app.machines.last().unwrap().machine.clone();
     assert_eq!(made.name, "Lab");
-    assert_eq!(model.selected_machine.as_deref(), Some("Lab"));
+    assert_eq!(model.selected_machine.as_deref(), Some(made.id.as_str()));
     // A plain VM boots its disc, as the GTK app starts it; the start is asked for, and not run here.
     assert!(app.jobs.whats().contains(&format!("start {}", made.id)), "{:?}", app.jobs.whats());
 }
@@ -266,9 +266,9 @@ fn all_settings_makes_the_machine_without_starting_it_and_shows_its_settings() {
     run(&mut app, "create tiny");
     let model = crate::view_model::build(&app);
     assert!(model.areas.new_machine.dialog.is_none());
-    assert_eq!(model.selected_machine.as_deref(), Some("tiny"));
-    assert_eq!(app.tab, TabId::Overview);
     let made = app.machines.last().unwrap().machine.clone();
+    assert_eq!(model.selected_machine.as_deref(), Some(made.id.as_str()));
+    assert_eq!(app.tab, TabId::Overview);
     // Nothing was started: no start, no install.
     assert!(app.jobs.whats().iter().all(|what| !what.contains(made.id.as_str())), "{:?}", app.jobs.whats());
     assert!(app.areas.new_machine.unstarted.contains(&made.id));

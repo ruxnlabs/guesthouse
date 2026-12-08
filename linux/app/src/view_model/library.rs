@@ -23,6 +23,7 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
     let has_screen = matches!(status.state, State::Starting | State::Installing | State::Running);
     let windows = machine.kind == Kind::Windows;
     MachineVm {
+        id: machine.id.clone(),
         name: machine.name.clone(),
         // The hero puts the graphics beside it, so Windows' own name doesn't say GPU-PV again.
         system_label: if windows { "Windows" } else { machine.kind_name() }.to_owned(),

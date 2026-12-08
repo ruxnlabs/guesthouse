@@ -35,6 +35,7 @@ pub struct AppModel {
     pub title_version: String,
     pub sidebar_open: bool,
     pub active_tab: TabId,
+    /// The chosen machine's `MachineVm::key()`.
     pub selected_machine: Option<String>,
     pub service: ServiceView,
     pub machines: Vec<MachineVm>,
@@ -72,7 +73,7 @@ impl AppModel {
     pub fn current_machine(&self) -> Option<&MachineVm> {
         self.selected_machine
             .as_deref()
-            .and_then(|name| self.machines.iter().find(|m| m.name == name))
+            .and_then(|key| self.machines.iter().find(|m| m.key() == key))
             .or_else(|| self.machines.first())
     }
 
@@ -81,7 +82,7 @@ impl AppModel {
         let at = self
             .selected_machine
             .as_deref()
-            .and_then(|name| self.machines.iter().position(|m| m.name == name))
+            .and_then(|key| self.machines.iter().position(|m| m.key() == key))
             .unwrap_or(0);
         self.machines.get_mut(at)
     }

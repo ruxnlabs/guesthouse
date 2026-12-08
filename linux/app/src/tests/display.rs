@@ -214,7 +214,7 @@ fn a_plain_machine_s_gpu_is_off_limits_while_it_runs_and_says_how_to_set_up_the_
 fn an_amd_card_is_offered_to_a_linux_guest_once_the_facts_say_there_is_one() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
-    act(&mut app, UiAction::SelectMachine("Ubuntu".into()));
+    act(&mut app, UiAction::SelectMachine("ubuntu".into()));
     let gpu = area(&app, 1).gpu.unwrap();
     assert_eq!(gpu.rows.len(), 1, "the GPU switch, and no card to choose");
     let mut facts = DisplayFacts::unknown("ubuntu");

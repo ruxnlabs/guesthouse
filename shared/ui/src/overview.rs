@@ -263,11 +263,11 @@ fn render_hero_preview(
     p: &Palette,
     emit_clone: impl Fn() -> Box<dyn Fn(UiAction, &mut gpui::Window, &mut gpui::App)> + Copy,
 ) -> Div {
-    let name_stop = m.name.clone();
-    let name_start = m.name.clone();
-    let name_screen = m.name.clone();
-    let name_card = m.name.clone();
-    let name_cancel = m.name.clone();
+    let name_stop = m.key().to_owned();
+    let name_start = m.key().to_owned();
+    let name_screen = m.key().to_owned();
+    let name_card = m.key().to_owned();
+    let name_cancel = m.key().to_owned();
     let e_stop = emit_clone();
     let e_start = emit_clone();
     let e_screen = emit_clone();

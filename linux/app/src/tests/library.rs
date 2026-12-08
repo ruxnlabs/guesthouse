@@ -14,7 +14,7 @@ fn the_store_s_machines_are_listed_and_the_first_is_shown() {
     assert_eq!(model.service, ServiceView::Ready);
     let names: Vec<_> = model.machines.iter().map(|machine| machine.name.as_str()).collect();
     assert_eq!(names, ["Windows 11", "Ubuntu"]);
-    assert_eq!(model.selected_machine.as_deref(), Some("Windows 11"));
+    assert_eq!(model.selected_machine.as_deref(), Some("w11"));
     assert_eq!(model.tabs(), crate::view_model::tabs());
     assert_eq!(model.tabs().len(), 8);
     // Linux has no service, so the sidebar has no dot for one.
@@ -26,7 +26,7 @@ fn the_store_s_machines_are_listed_and_the_first_is_shown() {
 fn choosing_a_machine_shows_it() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
-    let model = act(&mut app, UiAction::SelectMachine("Ubuntu".into()));
+    let model = act(&mut app, UiAction::SelectMachine("ubuntu".into()));
     assert_eq!(model.current_machine().map(|machine| machine.name.as_str()), Some("Ubuntu"));
     let model = act(&mut app, UiAction::SelectTab(TabId::Display));
     assert_eq!(model.shown_tab(), TabId::Display);
@@ -105,4 +105,23 @@ fn a_look_at_the_scratch_store_finds_its_machines_off() {
     super::run_jobs(&mut app);
     assert!(!app.watch.reading);
     assert_eq!(app.entry("w11").unwrap().status.state, State::Off);
+}
+
+#[test]
+fn two_machines_of_one_name_are_chosen_and_acted_on_by_their_ids() {
+    let scratch = Scratch::new();
+    let mut twins = machines(&scratch);
+    twins[1].name = twins[0].name.clone();
+    let mut app = app_with(&scratch, twins);
+    let model = crate::view_model::build(&app);
+    let keys: Vec<&str> = model.machines.iter().map(|machine| machine.key()).collect();
+    assert_eq!(keys, ["w11", "ubuntu"]);
+    // The second can be chosen, and only it is the one shown and acted on.
+    let model = act(&mut app, UiAction::SelectMachine("ubuntu".into()));
+    assert_eq!(model.selected_machine.as_deref(), Some("ubuntu"));
+    assert_eq!(model.current_machine().map(|machine| machine.id.as_str()), Some("ubuntu"));
+    assert_eq!(app.current().map(|entry| entry.machine.id.as_str()), Some("ubuntu"));
+    // A name chooses nothing.
+    let model = act(&mut app, UiAction::SelectMachine("Windows 11".into()));
+    assert_eq!(model.selected_machine.as_deref(), Some("ubuntu"));
 }
