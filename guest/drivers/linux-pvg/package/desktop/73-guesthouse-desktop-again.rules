@@ -1,0 +1,6 @@
+# Guesthouse: the Mac's graphics helper died and another has taken its place
+# (the pvg driver's change event with KOSM=restarted). weston draws with a
+# device of the helper's and takes no other while it runs: its unit is
+# started again (every program of the session ends with it; weston has no
+# way for its clients to connect again).
+ACTION=="change", SUBSYSTEM=="pci", DRIVER=="pvg", ENV{KOSM}=="restarted", RUN+="/usr/bin/systemctl try-restart --no-block guesthouse-desktop@*.service"
