@@ -5,6 +5,8 @@
 //! Processor and Memory and Security on Advanced. What only files say comes from the area's facts
 //! (`actions/devices/facts.rs`); a row that needs them waits for them.
 
+mod apps;
+
 use crate::actions::devices::Asked;
 use crate::actions::devices::facts::DevicesFacts;
 use crate::app::{App, Entry};
@@ -49,6 +51,7 @@ pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
     area.guest = guest(app, machine, status, facts);
     area.machine = facts.map(|facts| remove(machine, status, facts, asked, state.removing.is_some()));
     area.processor = Some(processor(machine, status, facts));
+    area.apps = (machine.kind == Kind::Windows).then(|| apps::apps(machine, &state.apps));
     area.usb = Some(usb(machine, status, state.usb.facts.as_ref(), asked));
     area.security = Some(CardVm {
         title: "Security".to_owned(),

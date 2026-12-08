@@ -4,9 +4,11 @@
 
 use super::Stage;
 use crate::actions::devices::Asked;
+use crate::actions::devices::apps::AppsShown;
 use crate::actions::devices::facts::{DevicesFacts, RecipeFacts};
 use crate::actions::devices::usb::UsbFacts;
 use crate::app::App;
+use guesthouse_app_core::app_windows::page::{Found, Row};
 use guesthouse_app_core::tasks::State;
 use guesthouse_app_core::usb::UsbDevice;
 use guesthouse_ui::TabId;
@@ -64,6 +66,48 @@ pub const STAGES: &[Stage] = &[
             devices,
         });
         app.areas.devices.question = Some(("w11".into(), question));
+    }),
+    ("devices-apps", |app| {
+        app.tab = TabId::Apps;
+        if let Some(entry) = app.entry_mut("w11") {
+            entry.status.state = State::Running;
+            entry.status.slot = Some(1);
+        }
+        let row = |name: &str, open: usize, in_launcher: bool, minor: bool| Row {
+            name: name.into(),
+            program: format!("{name}.exe"),
+            start_menu: true,
+            target: format!("C:\\Program Files\\{name}\\{name}.exe"),
+            app_id: format!("guesthouse-w11-{}", name.to_lowercase().replace(' ', "-")),
+            icon: None,
+            open: Some(open),
+            in_launcher,
+            minor,
+        };
+        let rows = vec![
+            row("File Explorer", 1, true, false),
+            row("Notepad", 0, false, false),
+            row("Steam", 2, true, false),
+            row("Visual Studio Code", 0, false, false),
+            row("Character Map", 0, false, true),
+            row("Steam Uninstall", 0, false, true),
+        ];
+        app.areas.devices.apps.opening.insert(rows[3].app_id.clone());
+        app.areas.devices.apps.shown = Some(AppsShown {
+            machine: "w11".into(),
+            on: true,
+            forward: Some(true),
+            state: State::Running,
+            entries: 2,
+            rows,
+            images: Default::default(),
+            found: Some(Found { apps: Vec::new(), windows: Vec::new() }),
+        });
+    }),
+    ("devices-apps-off", |app| {
+        app.tab = TabId::Apps;
+        app.areas.devices.apps.shown =
+            Some(AppsShown { machine: "w11".into(), on: false, state: State::Off, ..AppsShown::default() });
     }),
 ];
 

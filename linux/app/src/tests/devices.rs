@@ -212,3 +212,40 @@ fn usb_devices_are_read_on_the_devices_tab_and_attach_needs_a_running_machine() 
     act(&mut app, devices(DevicesAction::Answer(false)));
     assert!(area(&app, 0).usb.unwrap().rows.iter().all(|row| !matches!(row, DevicesRow::Question(_))));
 }
+
+#[test]
+fn the_apps_tab_follows_the_switch_and_the_machine() {
+    use guesthouse_app_core::app_windows::page;
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    assert!(area(&app, 1).apps.is_none(), "only a Windows machine has app windows");
+    act(&mut app, UiAction::SelectTab(TabId::Apps));
+    let apps = area(&app, 0).apps.unwrap();
+    assert!(!apps.switch.can_edit, "the switch waits for its file to be read");
+    app.update(Message::Tick);
+    assert!(app.jobs.whats().contains(&"apps w11".to_owned()), "{:?}", app.jobs.whats());
+    run_jobs(&mut app);
+    let apps = area(&app, 0).apps.unwrap();
+    assert!(!apps.switch.on && apps.switch.can_edit);
+    assert_eq!(apps.message.as_deref(), Some(page::SWITCH_OFF_BODY));
+    assert_eq!(apps.count, None);
+    act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::AppWindows)));
+    assert!(!area(&app, 0).apps.unwrap().switch.can_edit, "greyed while it is written");
+    run_jobs(&mut app);
+    app.update(Message::Tick);
+    run_jobs(&mut app);
+    let apps = area(&app, 0).apps.unwrap();
+    assert!(apps.switch.on);
+    assert_eq!(apps.heading, page::HEADING_LAUNCHER);
+    assert_eq!(apps.message, Some(page::off_and_none("Windows 11")));
+    assert_eq!(apps.count, Some(page::launcher_count_text(0)));
+    // Running, the guest is asked; with no guest there, the page says why and offers Try Again.
+    app.entry_mut("w11").unwrap().status.state = State::Running;
+    app.update(Message::Tick);
+    run_jobs(&mut app);
+    let apps = area(&app, 0).apps.unwrap();
+    assert_eq!(apps.heading, page::HEADING_FOUND);
+    assert!(apps.try_again, "{:?}", apps.message);
+    act(&mut app, devices(DevicesAction::LookAtApps));
+    assert!(area(&app, 0).apps.unwrap().looking);
+}

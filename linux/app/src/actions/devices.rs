@@ -6,6 +6,7 @@
 //! `scan_exclusions.rs`, `jail.rs` and `remove.rs`, without GTK. Its questions are asked in the card
 //! they are about, as the GTK app asked them over its settings.
 
+pub mod apps;
 pub mod facts;
 pub mod usb;
 
@@ -37,6 +38,7 @@ pub struct DevicesState {
     /// A delete or removal is under way for this machine.
     pub removing: Option<String>,
     pub usb: usb::UsbState,
+    pub apps: apps::AppsState,
 }
 
 /// A question the area asks in a card.
@@ -58,6 +60,11 @@ pub enum DevicesMsg {
     Usb(Box<usb::UsbFacts>),
     /// A USB device was attached or detached, or why it wasn't.
     UsbChanged(Result<(), String>),
+    Apps(Box<apps::AppsRead>),
+    AppsSwitched(Result<(), String>),
+    LauncherChanged(Result<(), String>),
+    /// An Open of the program with this app id finished, or why it didn't.
+    AppOpened(String, Result<(), String>),
 }
 
 /// What a chooser it opened was for (`App::choose_paths`).
@@ -71,6 +78,7 @@ const TABS: [TabId; 2] = [TabId::Overview, TabId::Advanced];
 /// are old, or the machine or tab is another.
 pub fn tick(app: &mut App) {
     usb::tick(app);
+    apps::tick(app);
     let Some(machine) = app.current().map(|entry| entry.machine.clone()) else { return };
     if !TABS.contains(&app.tab) || !app.window.open {
         app.areas.devices.asked_for = None;
@@ -122,6 +130,10 @@ pub fn act(app: &mut App, action: DevicesAction) {
             }
         }
         DevicesAction::LookAtUsb => usb::read(app),
+        DevicesAction::LookAtApps => apps::try_again(app),
+        DevicesAction::ShowAllApps => app.areas.devices.apps.show_all = true,
+        DevicesAction::OpenApp(app_id) => apps::open(app, &machine, &app_id),
+        DevicesAction::Launcher(app_id, add) => apps::launcher(app, &machine, &app_id, add),
         DevicesAction::AttachUsb(device) if running => usb::attach(app, &machine, &device),
         DevicesAction::DetachUsb(device) if running => usb::detach(app, &machine, &device),
         _ => {}
@@ -152,7 +164,7 @@ fn toggle(app: &mut App, machine: &Machine, switch: DevicesSwitch) {
             let on = !machine.start_without_jail;
             save(app, id, "start without a jail", move |machine| machine.start_without_jail = on);
         }
-        DevicesSwitch::AppWindows => {}
+        DevicesSwitch::AppWindows => apps::switch(app, machine),
     }
 }
 
@@ -229,6 +241,10 @@ pub fn took(app: &mut App, msg: DevicesMsg) {
             }
         }
         DevicesMsg::Usb(facts) => usb::took(app, *facts),
+        DevicesMsg::Apps(read) => apps::took(app, *read),
+        DevicesMsg::AppsSwitched(done) => apps::switched(app, done),
+        DevicesMsg::LauncherChanged(done) => apps::launcher_changed(app, done),
+        DevicesMsg::AppOpened(app_id, done) => apps::opened(app, &app_id, done),
         DevicesMsg::UsbChanged(done) => {
             if let Err(problem) = done {
                 app.problem(problem);
