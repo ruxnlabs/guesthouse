@@ -42,7 +42,7 @@ xkbcommon = { version = "0.8", features = ["wayland", "x11"] }
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api", "p2p"] }
 # Shared memory, PNG thumbnails, serialization, and OS primitives.
 memmap2 = "0.9"
-png = "0.17"
+png = "0.18"
 rustix = { version = "1", features = ["event", "fs", "mm", "net", "process", "shm"] }
 serde_json = "1"
 libc = "0.2"
