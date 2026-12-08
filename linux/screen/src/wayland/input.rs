@@ -352,10 +352,12 @@ impl SeatInput {
         let Some(ptr) = &self.pointer else { return };
         let surf = self.cursor_surface.get_or_insert_with(|| compositor.create_surface(qh, ())).clone();
         if let Some(buf) = self.cursor_shm.upload_cursor(shm, qh, &pic) {
+            // Assign the cursor role before committing the surface so Mutter applies the buffer
+            // immediately on the very first commit (required when cursor updates are cached).
+            ptr.set_cursor(self.last_enter_serial, Some(&surf), pic.hot_x, pic.hot_y);
             surf.attach(Some(&buf), 0, 0);
             surf.damage_buffer(0, 0, pic.width as i32, pic.height as i32);
             surf.commit();
-            ptr.set_cursor(self.last_enter_serial, Some(&surf), pic.hot_x, pic.hot_y);
             self.applied_cursor = AppliedCursor::Guest(self.cursor_gen);
             self.applied_enter_serial = self.last_enter_serial;
         }

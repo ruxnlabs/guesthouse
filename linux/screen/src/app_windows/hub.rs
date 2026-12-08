@@ -12,12 +12,13 @@ use super::published::Published;
 use super::super_tap::SuperTap;
 use super::view::{AppView, ViewRole, secure_cell};
 use crate::bench::LatencyTracker;
+use crate::frames::dmabuf_feedback;
 use crate::frames::slot_hold::HeldFrame;
 use crate::frames::socket_frames::SocketFrames;
 use crate::frames::{CursorUpdate, FrameSource, RingSyncFds};
 use crate::session::clipboard_worker::ClipboardWorker;
 use crate::session::files_worker::{FileEvent, FileLink};
-use crate::session::wheel_steps;
+use crate::session::{ABS_MIN_INTERVAL, abs_flush_due, wheel_steps};
 use crate::wayland::clipboard::WaylandData;
 use crate::wayland::input::SeatInput;
 use crate::wayland::output_colours::ColourTracker;
@@ -28,14 +29,15 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use calloop_wayland_source::WaylandSource;
 use guesthouse_app_core::app_windows::{
-    Desktop, Fields, MachineLink, Request, Size, Surface, Update, connect, viewer_lock,
+    Desktop, Fields, MachineLink, Request, Size, Surface, Update, connect, modes, viewer_lock,
 };
 use guesthouse_app_core::context::Context;
-use guesthouse_app_core::input::{Guest, INPUT_SOCKET};
+use guesthouse_app_core::input::{Guest, INPUT_SOCKET, TABLET};
 use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::screen_gpu::memory_frames;
 use guesthouse_app_core::tasks::{State as VmState, slot_of, status as vm_status};
+use guesthouse_daemon::slot::Slot;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -48,7 +50,9 @@ use wayland_client::{Connection, QueueHandle};
 use wayland_protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
-use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+};
 use wayland_protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
 use wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation;
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
@@ -60,6 +64,7 @@ use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 pub struct AppWindowsHub {
     pub context: Arc<Context>,
     pub machine: Machine,
+    pub run_slot: Slot,
     pub run_folder: PathBuf,
     _viewer_lock: viewer_lock::ViewerLock,
     conn: Connection,
@@ -76,6 +81,10 @@ pub struct AppWindowsHub {
     pub tearing_mgr: Option<WpTearingControlManagerV1>,
     pub presentation: Option<WpPresentation>,
     pub dmabuf: Option<ZwpLinuxDmabufV1>,
+    pub default_feedback: Option<ZwpLinuxDmabufFeedbackV1>,
+    pub default_feedback_reading: dmabuf_feedback::Reading,
+    pub default_tranches: Vec<dmabuf_feedback::Tranche>,
+    pub last_preferred_scale: Option<f64>,
     pub syncobj_mgr: Option<WpLinuxDrmSyncobjManagerV1>,
     pub ring_sync: Option<RingSyncFds>,
     pub cursor_shape_mgr: Option<WpCursorShapeManagerV1>,
@@ -88,6 +97,7 @@ pub struct AppWindowsHub {
     pub link: MachineLink,
     pub gpu_socket: Option<SocketFrames>,
     pub guest_input: Option<Guest>,
+    pub guest_tablet_primed: bool,
     pub clipboard: Option<ClipboardWorker>,
     pub files: Option<Arc<FileLink>>,
     pub published: Published,
@@ -103,6 +113,9 @@ pub struct AppWindowsHub {
     pub super_tap: SuperTap,
     pub keys_down: BTreeSet<u32>,
     pub buttons_down: BTreeSet<&'static str>,
+    pub last_pointer: Option<(i64, i64)>,
+    pub pending_abs: Option<(i64, i64)>,
+    pub last_abs_sent: Option<Instant>,
     pub wheel_rest: f64,
     pub saw_axis_v120: bool,
     pub memory_frames: bool,
@@ -128,6 +141,13 @@ impl AppWindowsHub {
             return Ok(());
         };
         let _ = lock.record_pid();
+        // A machine shows either its full screen or its app windows, never both simultaneously.
+        if modes::screen_open(&context, run_slot).unwrap_or(false) {
+            let text = modes::screen_open_text(&machine);
+            eprintln!("{text}");
+            let _ = write_log(&context, &format!("app windows for {}: not started. {text}", machine.name));
+            return Ok(());
+        }
         let run_folder = context.run_folder(Some(run_slot));
 
         let link = connect(&context, &machine, slot).map_err(|f| f.to_string())?;
@@ -154,6 +174,7 @@ impl AppWindowsHub {
         let mut hub = Self {
             context,
             machine,
+            run_slot,
             run_folder: run_folder.clone(),
             _viewer_lock: lock,
             conn: conn.clone(),
@@ -170,6 +191,10 @@ impl AppWindowsHub {
             tearing_mgr: None,
             presentation: None,
             dmabuf: None,
+            default_feedback: None,
+            default_feedback_reading: dmabuf_feedback::Reading::default(),
+            default_tranches: Vec::new(),
+            last_preferred_scale: None,
             syncobj_mgr: None,
             ring_sync: None,
             cursor_shape_mgr: None,
@@ -182,6 +207,7 @@ impl AppWindowsHub {
             link,
             gpu_socket: None,
             guest_input: None,
+            guest_tablet_primed: false,
             clipboard,
             files,
             published: Published::new(run_folder),
@@ -197,6 +223,9 @@ impl AppWindowsHub {
             super_tap: SuperTap::default(),
             keys_down: BTreeSet::new(),
             buttons_down: BTreeSet::new(),
+            last_pointer: None,
+            pending_abs: None,
+            last_abs_sent: None,
             wheel_rest: 0.0,
             saw_axis_v120: false,
             memory_frames: mem,
@@ -210,6 +239,9 @@ impl AppWindowsHub {
         };
 
         queue.roundtrip(&mut hub).map_err(|e| e.to_string())?;
+        if let Some(dm) = &hub.dmabuf {
+            hub.default_feedback = Some(dm.get_default_feedback(&qh, 0));
+        }
         queue.roundtrip(&mut hub).map_err(|e| e.to_string())?;
         WaylandSource::new(conn, queue).insert(loop_handle.clone()).map_err(|e| e.to_string())?;
 
@@ -268,7 +300,13 @@ impl AppWindowsHub {
         hub.log("app windows: pure-Wayland viewer started");
 
         while hub.running {
-            event_loop.dispatch(Some(Duration::from_millis(100)), &mut hub).map_err(|e| e.to_string())?;
+            let timeout = if hub.pending_abs.is_some() {
+                Some(ABS_MIN_INTERVAL)
+            } else {
+                Some(Duration::from_millis(100))
+            };
+            event_loop.dispatch(timeout, &mut hub).map_err(|e| e.to_string())?;
+            hub.flush_pending_abs_if_due();
             hub.pump_frames();
             let _ = hub.conn.flush();
         }
@@ -291,13 +329,29 @@ impl AppWindowsHub {
     }
 
     fn ensure_connections(&mut self) {
+        if modes::screen_open(&self.context, self.run_slot).unwrap_or(false) {
+            if modes::screen_open_settled(&self.context, self.run_slot) {
+                self.running = false;
+            }
+            return;
+        }
         if self.guest_input.as_ref().is_some_and(|g| !g.alive()) {
             self.guest_input = None;
+            self.guest_tablet_primed = false;
         }
         if self.guest_input.is_none()
             && let Ok(g) = Guest::connect(&self.run_folder.join(INPUT_SOCKET))
         {
             self.guest_input = Some(g);
+            self.guest_tablet_primed = false;
+        }
+        if !self.guest_tablet_primed
+            && let Some(g) = self.guest_input.as_mut()
+            && g.knows_mice()
+        {
+            g.point_with(TABLET);
+            g.flush();
+            self.guest_tablet_primed = true;
         }
         if self.gpu_socket.as_ref().is_some_and(|s| !s.alive()) {
             if self.gpu_socket.as_ref().is_some_and(SocketFrames::sync_rejected) {
@@ -312,9 +366,10 @@ impl AppWindowsHub {
         if self.gpu_socket.is_none() {
             let rate = self.outputs.values().map(|(_, _, r)| *r).max().unwrap_or(60_000);
             let peak = self.colour.peak_nits_for(None);
+            let offered = dmabuf_feedback::offered_formats(&self.default_tranches);
             if let Ok(sock) = SocketFrames::connect(
                 &self.run_folder,
-                Vec::new(),
+                offered,
                 rate,
                 peak,
                 self.memory_frames,
@@ -435,7 +490,9 @@ impl AppWindowsHub {
             )
         } else {
             let app_id = identity::app_id_for(&cell);
-            let default_scale = f64::from(self.outputs.values().map(|(_, sc, _)| *sc).max().unwrap_or(1));
+            let default_scale = self
+                .last_preferred_scale
+                .unwrap_or_else(|| f64::from(self.outputs.values().map(|(_, sc, _)| *sc).max().unwrap_or(1)));
             AppView::open_toplevel(
                 cell.clone(),
                 app_id,
@@ -516,6 +573,13 @@ impl AppWindowsHub {
         }
         self.apply_pending_parents();
         if what.cell {
+            if let (Some(comp), Some(view)) = (self.compositor.clone(), self.views.get_mut(&sid)) {
+                let wanted = view.wanted_size();
+                if view.configured && view.is_free() && (view.width, view.height) != wanted {
+                    let qh = self.qh.clone();
+                    view.resize_parent(wanted.0, wanted.1, &comp, &qh);
+                }
+            }
             self.redraw_view(sid);
         }
     }
@@ -617,6 +681,13 @@ impl AppWindowsHub {
     }
 
     fn pump_frames(&mut self) {
+        if let Some(sock) = self.gpu_socket.as_mut() {
+            sock.keep_up();
+            if !sock.alive() && modes::screen_open(&self.context, self.run_slot).unwrap_or(false) {
+                self.running = false;
+                return;
+            }
+        }
         // Fallback tiled -> linear -> memory if any OwnSurface had dmabuf failure.
         if self.views.values().any(|v| v.own.dmabuf_failed) {
             if let Some(tok) = self.socket_fd_token.take() {
@@ -651,14 +722,13 @@ impl AppWindowsHub {
 
         if let Some(upd) = self.gpu_socket.as_mut().and_then(FrameSource::take_cursor_update) {
             match upd {
-                CursorUpdate::Hidden => {
-                    self.seat.cursor_hidden_by_guest = true;
-                    self.seat.custom_cursor = None;
-                }
-                CursorUpdate::Picture(pic) => {
-                    self.seat.cursor_hidden_by_guest = false;
-                    self.seat.custom_cursor = Some(pic);
-                }
+                CursorUpdate::Hidden => self.seat.set_guest_cursor(None, true),
+                CursorUpdate::Picture(pic) => self.seat.set_guest_cursor(Some(pic), false),
+            }
+            if let Some(sid) = self.seat.pointer_surface_id {
+                let (x, y) = (self.seat.pointer_x, self.seat.pointer_y);
+                let qh = self.qh.clone();
+                apply_hover_cursor(self, sid, x, y, &qh);
             }
         }
 
@@ -706,9 +776,23 @@ impl AppWindowsHub {
         let guest_scale = self.link.client.model().scale_percent();
         let scale_pending = self.scale_follow.pending(guest_scale, now);
         let mut reqs = Vec::new();
-        for view in self.views.values_mut() {
-            if let Some(req) = view.keep_size(scale_pending) {
+        let mut parent_resizes = Vec::new();
+        for (&sid, view) in &mut self.views {
+            let (req, resize) = view.keep_size(scale_pending);
+            if let Some(req) = req {
                 reqs.push(req);
+            }
+            if let Some((w, h)) = resize {
+                parent_resizes.push((sid, w, h));
+            }
+        }
+        if let Some(comp) = self.compositor.clone() {
+            let qh = self.qh.clone();
+            for (sid, w, h) in parent_resizes {
+                if let Some(view) = self.views.get_mut(&sid) {
+                    view.resize_parent(w, h, &comp, &qh);
+                }
+                self.redraw_view(sid);
             }
         }
         for req in reqs {
@@ -732,7 +816,9 @@ impl AppWindowsHub {
 
     fn tick_2s(&mut self) {
         let status = vm_status(&self.context, &self.machine);
-        if !matches!(status.state, VmState::Running | VmState::Starting) {
+        if !matches!(status.state, VmState::Running | VmState::Starting)
+            || modes::screen_open_settled(&self.context, self.run_slot)
+        {
             self.running = false;
             return;
         }
@@ -766,13 +852,41 @@ impl AppWindowsHub {
     }
 
     pub(super) fn on_pointer_move(&mut self, sid: u32, x: f64, y: f64, qh: &QueueHandle<Self>) {
-        apply_hover_cursor(self, sid, x, y, qh);
-        if let Some(pt) = self.guest_point_for(sid, x, y)
-            && let Some(guest) = self.guest_input.as_mut()
-        {
-            let tx = tablet_value(pt.x, self.screen_size.w);
-            let ty = tablet_value(pt.y, self.screen_size.h);
-            guest.move_to(tx, ty);
+        if self.buttons_down.is_empty() {
+            apply_hover_cursor(self, sid, x, y, qh);
+        }
+        if let Some(pt) = self.guest_point_for(sid, x, y) {
+            let pos = (tablet_value(pt.x, self.screen_size.w), tablet_value(pt.y, self.screen_size.h));
+            if self.pending_abs == Some(pos) || (self.pending_abs.is_none() && self.last_pointer == Some(pos))
+            {
+                return;
+            }
+            self.pending_abs = Some(pos);
+            self.flush_pending_abs_if_due();
+        }
+    }
+
+    fn flush_pending_abs_if_due(&mut self) {
+        if self.pending_abs.is_some() && abs_flush_due(self.last_abs_sent, Instant::now()) {
+            self.flush_pending_abs_now();
+        }
+    }
+
+    fn flush_pending_abs_now(&mut self) {
+        let Some(pos) = self.pending_abs else { return };
+        let Some(guest) = self.guest_input.as_mut() else { return };
+        if !guest.knows_mice() {
+            return;
+        }
+        self.pending_abs = None;
+        if !self.guest_tablet_primed {
+            guest.point_with(TABLET);
+            self.guest_tablet_primed = true;
+        }
+        if self.last_pointer != Some(pos) {
+            self.last_pointer = Some(pos);
+            self.last_abs_sent = Some(Instant::now());
+            guest.move_to(pos.0, pos.1);
             guest.flush();
         }
     }
@@ -781,10 +895,14 @@ impl AppWindowsHub {
         if down {
             self.on_surface_focused(sid);
         }
+        self.pending_abs = None;
         if let Some(pt) = self.guest_point_for(sid, self.seat.pointer_x, self.seat.pointer_y)
             && let Some(guest) = self.guest_input.as_mut()
         {
-            guest.move_to(tablet_value(pt.x, self.screen_size.w), tablet_value(pt.y, self.screen_size.h));
+            let pos = (tablet_value(pt.x, self.screen_size.w), tablet_value(pt.y, self.screen_size.h));
+            self.last_pointer = Some(pos);
+            self.last_abs_sent = Some(Instant::now());
+            guest.move_to(pos.0, pos.1);
             guest.button(name, down);
             guest.flush();
             if down {

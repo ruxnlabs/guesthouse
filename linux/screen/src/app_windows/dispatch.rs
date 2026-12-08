@@ -230,11 +230,12 @@ impl Dispatch<XdgWmBase, ()> for AppWindowsHub {
         wm: &XdgWmBase,
         ev: xdg_wm_base::Event,
         _: &(),
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let xdg_wm_base::Event::Ping { serial } = ev {
             wm.pong(serial);
+            let _ = conn.flush();
         }
     }
 }
@@ -366,12 +367,30 @@ impl Dispatch<WpFractionalScaleV1, u32> for AppWindowsHub {
         ev: wp_fractional_scale_v1::Event,
         &surf_id: &u32,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
-        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev
-            && let Some(view) = s.views.get_mut(&surf_id)
-        {
-            view.scale = (f64::from(scale.max(60)) / 120.0).clamp(0.5, 4.0);
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
+            let new_scale = (f64::from(scale.max(60)) / 120.0).clamp(0.5, 4.0);
+            s.last_preferred_scale = Some(new_scale);
+            let mut resized = false;
+            if let Some(view) = s.views.get_mut(&surf_id)
+                && (view.scale - new_scale).abs() > 0.001
+            {
+                view.scale = new_scale;
+                let wanted = view.wanted_size();
+                if view.configured && view.is_free() && (view.width, view.height) != wanted {
+                    if let Some(comp) = s.compositor.clone() {
+                        view.resize_parent(wanted.0, wanted.1, &comp, qh);
+                    }
+                    resized = true;
+                } else if !view.configured {
+                    view.width = wanted.0;
+                    view.height = wanted.1;
+                }
+            }
+            if resized {
+                s.redraw_view(surf_id);
+            }
         }
     }
 }
@@ -542,6 +561,28 @@ impl Dispatch<ZwpLinuxDmabufFeedbackV1, u32> for AppWindowsHub {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if owner == 0 {
+            match ev {
+                zwp_linux_dmabuf_feedback_v1::Event::FormatTable { fd, size } => {
+                    s.default_feedback_reading.format_table(&fd, size);
+                }
+                zwp_linux_dmabuf_feedback_v1::Event::TrancheFormats { indices } => {
+                    s.default_feedback_reading.tranche_formats(&indices);
+                }
+                zwp_linux_dmabuf_feedback_v1::Event::TrancheFlags { flags: WEnum::Value(flags) } => {
+                    s.default_feedback_reading
+                        .tranche_scanout(flags.contains(zwp_linux_dmabuf_feedback_v1::TrancheFlags::Scanout));
+                }
+                zwp_linux_dmabuf_feedback_v1::Event::TrancheDone => {
+                    s.default_feedback_reading.tranche_done();
+                }
+                zwp_linux_dmabuf_feedback_v1::Event::Done => {
+                    s.default_tranches = s.default_feedback_reading.done();
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Some(view) = s.views.get_mut(&owner) {
             let _ = view.own.on_feedback_event(ev);
         }

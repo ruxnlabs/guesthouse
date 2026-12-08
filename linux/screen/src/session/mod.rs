@@ -19,7 +19,7 @@ use crate::vulkan::thumbnail::ThumbnailGrabber;
 use capture_state::{Capture, Step};
 use clipboard_worker::ClipboardWorker;
 use files_worker::{FileEvent, FileLink};
-use guesthouse_app_core::app_windows::modes::{ScreenMark, mark_screen};
+use guesthouse_app_core::app_windows::modes::{self, ScreenMark, mark_screen};
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::forwarded_input::ForwardedInput;
 use guesthouse_app_core::gpu_sample::{SAMPLE_INTERVAL, Sampler};
@@ -125,6 +125,7 @@ pub struct ScreenSession {
     pub forwarded_frames: Option<ForwardedFrames>,
     pub qemu_display: Option<DbusFrames>,
     pub guest_input: Option<Guest>,
+    pub guest_tablet_primed: bool,
     pub forwarded_input: Option<ForwardedInput>,
     pub keys_down: BTreeSet<u32>,
     pub buttons_down: BTreeSet<&'static str>,
@@ -173,6 +174,18 @@ impl ScreenSession {
         let slot = slot_of(&context, &machine);
         let run_folder = context.run_folder(slot);
         let screen_mark = slot.and_then(|s| mark_screen(&context, s).ok().flatten());
+        // If app windows are running for this machine, stop the viewer and restore the guest
+        // desktop before the full screen connects to `frames.sock` and `input.sock`.
+        if let Some(s) = slot {
+            let ending = modes::Ending {
+                proc: std::path::Path::new("/proc"),
+                terminate: &modes::terminate,
+                wait: modes::END_WAIT,
+            };
+            if let Err(err) = modes::free_for_screen(&context, &machine, s, &ending) {
+                let _ = write_log(&context, &format!("screen: {}", err.0));
+            }
+        }
         let route = FrameRoute::of(&machine);
         let direct_frames = machine.direct_frames();
         let guest_card_pci = machine_card(&context, &machine);
@@ -220,6 +233,7 @@ impl ScreenSession {
             forwarded_frames: None,
             qemu_display: None,
             guest_input: None,
+            guest_tablet_primed: false,
             forwarded_input: None,
             keys_down: BTreeSet::new(),
             buttons_down: BTreeSet::new(),
@@ -289,11 +303,22 @@ impl ScreenSession {
     pub fn follow_guest(&mut self, qemu_wake: Option<calloop::ping::Ping>) {
         if self.guest_input.as_ref().is_some_and(|g| !g.alive()) {
             self.guest_input = None;
+            self.guest_tablet_primed = false;
         }
         if self.guest_input.is_none()
             && let Ok(guest) = Guest::connect(&self.run_folder.join(INPUT_SOCKET))
         {
             self.guest_input = Some(guest);
+            self.guest_tablet_primed = false;
+        }
+        if !self.guest_tablet_primed
+            && !self.capture.held()
+            && let Some(guest) = self.guest_input.as_mut()
+            && guest.knows_mice()
+        {
+            guest.point_with(TABLET);
+            guest.flush();
+            self.guest_tablet_primed = true;
         }
         if self.route == FrameRoute::Forwarded {
             if self.forwarded_input.as_ref().is_some_and(|f| !f.alive()) {
@@ -471,10 +496,19 @@ impl ScreenSession {
     }
 
     pub fn flush_pending_abs_now(&mut self) {
-        let Some(pos) = self.pending_abs.take() else { return };
-        if self.last_pointer != Some(pos)
-            && let Some(guest) = self.guest_input.as_mut()
-        {
+        let Some(pos) = self.pending_abs else { return };
+        let Some(guest) = self.guest_input.as_mut() else {
+            return;
+        };
+        if !guest.knows_mice() {
+            return;
+        }
+        self.pending_abs = None;
+        if !self.guest_tablet_primed && !self.capture.held() {
+            guest.point_with(TABLET);
+            self.guest_tablet_primed = true;
+        }
+        if self.last_pointer != Some(pos) {
             let t0 = Instant::now();
             self.last_pointer = Some(pos);
             self.last_abs_sent = Some(t0);

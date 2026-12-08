@@ -747,13 +747,16 @@ impl WaylandScreen {
             ));
         }
 
-        // Check cursor updates from GPU socket or QEMU display.
-        let cursor_upd = self
-            .session
-            .gpu_socket
-            .as_mut()
-            .and_then(FrameSource::take_cursor_update)
-            .or_else(|| self.session.qemu_display.as_mut().and_then(FrameSource::take_cursor_update));
+        // Check cursor updates from the active frame source only. Never fall through to QEMU's
+        // unused VGA D-Bus display while the GPU frame socket is connected, or QEMU's
+        // `MouseSet(false)` will overwrite the guest's visible hardware cursor with `Hidden`.
+        let cursor_upd = if let Some(sock) = self.session.gpu_socket.as_mut() {
+            sock.take_cursor_update()
+        } else if self.session.forwarded_frames.is_none() {
+            self.session.qemu_display.as_mut().and_then(FrameSource::take_cursor_update)
+        } else {
+            None
+        };
         if let Some(upd) = cursor_upd {
             match upd {
                 CursorUpdate::Hidden => self.seat.set_guest_cursor(None, true),

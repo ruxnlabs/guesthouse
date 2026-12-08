@@ -331,8 +331,10 @@ impl OwnSurface {
         let is_dma = is_dmabuf(&slot.file);
         self.place(placement, compositor, qh);
 
+        // Byte-offset cropping (`cut_rect`) is only valid for CPU `wl_shm` slots; dmabufs (both
+        // tiled and linear) must keep their GPU-aligned plane offset and crop via `wp_viewport`.
         let (crop_key, cut_rect) = match crop {
-            Some(c) if d.format.modifier == LINEAR && pixel_bytes(d.format.fourcc).is_some() => {
+            Some(c) if !is_dma && d.format.modifier == LINEAR && pixel_bytes(d.format.fourcc).is_some() => {
                 ((c.x, c.y, c.width, c.height), Some(c))
             }
             _ => ((0, 0, 0, 0), None),

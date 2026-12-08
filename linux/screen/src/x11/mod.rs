@@ -797,12 +797,13 @@ impl X11Screen {
     }
 
     fn pump_frames(&mut self) {
-        let cursor_upd = self
-            .session
-            .gpu_socket
-            .as_mut()
-            .and_then(FrameSource::take_cursor_update)
-            .or_else(|| self.session.qemu_display.as_mut().and_then(FrameSource::take_cursor_update));
+        let cursor_upd = if let Some(sock) = self.session.gpu_socket.as_mut() {
+            sock.take_cursor_update()
+        } else if self.session.forwarded_frames.is_none() {
+            self.session.qemu_display.as_mut().and_then(FrameSource::take_cursor_update)
+        } else {
+            None
+        };
         if let Some(upd) = cursor_upd {
             match upd {
                 CursorUpdate::Hidden => self.input.set_cursor_hidden(&self.conn, self.window, true),

@@ -169,8 +169,12 @@ impl WaylandScreen {
 
     pub(super) fn refresh_cursor(&mut self) {
         if let (Some(comp), Some(shm)) = (&self.compositor, &self.shm) {
+            let (xf, yf) = (self.seat.pointer_x as f32, self.seat.pointer_y as f32);
+            let over_pill = self.session.bar.bar_shown() && self.session.bar.layout.pill.contains(xf, yf);
+            let over_menu = self.session.bar.menu_open && self.session.bar.menu_rect.contains(xf, yf);
+            let over_ui = over_pill || over_menu || self.session.bar.confirm_force_off;
             let qh = self.qh.clone();
-            self.seat.apply_guest_cursor(comp, shm, self.session.capture.held(), false, &qh);
+            self.seat.apply_guest_cursor(comp, shm, self.session.capture.held(), over_ui, &qh);
         }
     }
 

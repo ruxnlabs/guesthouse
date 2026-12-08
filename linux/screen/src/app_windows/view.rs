@@ -397,6 +397,40 @@ impl AppView {
         matches!(self.role, ViewRole::Toplevel { suspended: true, .. })
     }
 
+    /// Updates the parent surface's logical size, viewport destination, opaque region, and fixed
+    /// min/max bounds (for non-resizable/secure windows), then commits the parent surface.
+    pub fn resize_parent<D>(&mut self, w: i32, h: i32, compositor: &WlCompositor, qh: &QueueHandle<D>)
+    where
+        D: Dispatch<WlRegion, ()> + 'static,
+    {
+        let w = w.max(1);
+        let h = h.max(1);
+        self.width = w;
+        self.height = h;
+        if !self.cell.resizable || matches!(self.role, ViewRole::Secure { .. }) {
+            match &self.role {
+                ViewRole::Toplevel { toplevel, .. } | ViewRole::Secure { toplevel, .. } => {
+                    toplevel.set_min_size(w, h);
+                    toplevel.set_max_size(w, h);
+                }
+                ViewRole::Popup { .. } => {}
+            }
+        }
+        if let Some(buf) = &self.parent_buf {
+            if let Some(vp) = &self.parent_viewport {
+                vp.set_destination(w, h);
+            }
+            let opaque = compositor.create_region(qh, ());
+            opaque.add(0, 0, w, h);
+            self.surface.set_opaque_region(Some(&opaque));
+            opaque.destroy();
+            self.surface.attach(Some(buf), 0, 0);
+            self.surface.damage_buffer(0, 0, 1, 1);
+            self.surface.commit();
+            self.committed = true;
+        }
+    }
+
     pub fn apply_configure<D>(&mut self, compositor: &WlCompositor, qh: &QueueHandle<D>)
     where
         D: Dispatch<WlRegion, ()> + 'static,
@@ -413,19 +447,8 @@ impl AppView {
             self.width = w;
             self.height = h;
         }
-        if let Some(buf) = &self.parent_buf {
-            if let Some(vp) = &self.parent_viewport {
-                vp.set_destination(self.width.max(1), self.height.max(1));
-            }
-            let opaque = compositor.create_region(qh, ());
-            opaque.add(0, 0, self.width.max(1), self.height.max(1));
-            self.surface.set_opaque_region(Some(&opaque));
-            opaque.destroy();
-            self.surface.attach(Some(buf), 0, 0);
-            self.surface.damage_buffer(0, 0, 1, 1);
-            self.surface.commit();
-            self.committed = true;
-        }
+        let (w, h) = (self.width, self.height);
+        self.resize_parent(w, h, compositor, qh);
         self.configured = true;
     }
 
@@ -480,12 +503,15 @@ impl AppView {
             guest_sdr_nits,
             qh,
         );
+        if self.own.take_parent_commit() {
+            self.surface.commit();
+        }
     }
 
-    /// Reconciles host window size vs guest cell size, returning an optional `Request::Resize`.
-    pub fn keep_size(&mut self, scale_pending: bool) -> Option<Request> {
+    /// Reconciles host window size vs guest cell size, returning `(guest_request, host_parent_resize)`.
+    pub fn keep_size(&mut self, scale_pending: bool) -> (Option<Request>, Option<(i32, i32)>) {
         let ViewRole::Toplevel { .. } = &self.role else {
-            return None;
+            return (None, None);
         };
         let wanted = self.wanted_size();
         let allocated = (self.width, self.height);
@@ -520,14 +546,17 @@ impl AppView {
         if let Some((sz, since)) = self.host_size {
             if sz != allocated || allocated == wanted {
                 self.host_size = (allocated != wanted).then_some((allocated, now));
-                return None;
+                return (None, None);
             }
             if since.elapsed() >= SIZE_STILL && self.cell.resizable && !scale_pending {
                 let req_px = (pixel_length(allocated.0, self.scale), pixel_length(allocated.1, self.scale));
                 if req_px != cell_px && !self.asked_size.is_some_and(|(a, t, _)| a == req_px && t == cell_px)
                 {
                     self.asked_size = Some((req_px, cell_px, now));
-                    return Some(Request::Resize { id: self.cell_id.clone(), w: req_px.0, h: req_px.1 });
+                    return (
+                        Some(Request::Resize { id: self.cell_id.clone(), w: req_px.0, h: req_px.1 }),
+                        None,
+                    );
                 }
             }
             let answering =
@@ -536,10 +565,9 @@ impl AppView {
                 self.host_size = None;
             }
         } else if allocated != wanted && free {
-            self.width = wanted.0;
-            self.height = wanted.1;
+            return (None, Some(wanted));
         }
-        None
+        (None, None)
     }
 
     /// Detects 4px border / 14px corner CSD resize edge for resizable toplevels.

@@ -2,6 +2,7 @@
 //! marked for scanout lists the formats it could put straight on the display, which is the only way a
 //! frame skips the compositor's own drawing.
 
+use guesthouse_frame_socket::Format;
 use rustix::io::pread;
 use std::os::fd::OwnedFd;
 
@@ -95,4 +96,18 @@ pub fn describe(tranches: &[Tranche], ours: Option<(u32, u64)>) -> String {
         scanout.len(),
         names.join(", ")
     )
+}
+
+/// Flattens compositor dmabuf feedback tranches into a deduplicated list of offered formats.
+pub fn offered_formats(tranches: &[Tranche]) -> Vec<Format> {
+    let mut out = Vec::new();
+    for tranche in tranches {
+        for &(fourcc, modifier) in &tranche.formats {
+            let fmt = Format { fourcc, modifier };
+            if !out.contains(&fmt) {
+                out.push(fmt);
+            }
+        }
+    }
+    out
 }
