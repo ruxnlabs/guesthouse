@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Network, Sharing, Remote View, Remote Access, and MCP action handlers.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::thread;
+
+use guesthouse_core::network::{NetworkMode, NetworkSettings, PortForward, Protocol};
+use guesthouse_core::protocol::Op;
+use guesthouse_core::{clipboard, guest_manage, network, remote, store};
+use guesthouse_ui::areas::network::remote::RemoteViewAction;
+use guesthouse_ui::areas::network::{NetworkAction, NetworkField};
+use guesthouse_ui::{PathKind, PathRequest};
+
+use crate::app::App;
+use crate::app::message::AppMsg;
+
+#[derive(Default, Clone)]
+pub struct ForwardDraft {
+    pub protocol: usize,
+    pub host: String,
+    pub guest: String,
+}
+
+#[derive(Default)]
+pub struct NetworkState {
+    pub typed: HashMap<(String, NetworkField), String>,
+    pub adding_forward: Option<(String, ForwardDraft)>,
+    pub host_interfaces: Vec<String>,
+    pub remote_expanded: HashMap<(String, String), bool>,
+    pub remote_confirm: Option<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathFor {
+    SharedFolder(String),
+}
+
+pub fn refresh_interfaces(app: &mut App) {
+    if app.areas.network.host_interfaces.is_empty() {
+        app.areas.network.host_interfaces = network::list_host_interfaces();
+    }
+}
+
+pub fn act(app: &mut App, action: NetworkAction) {
+    refresh_interfaces(app);
+    let Some(entry) = app.current().cloned() else {
+        return;
+    };
+    let id = entry.machine.id.clone();
+    let dir = app.machines_dir();
+
+    match action {
+        NetworkAction::ChooseMode(idx) if !entry.is_busy() => {
+            let mut net = entry.machine.network.clone();
+            net.mode = match idx {
+                1 => NetworkMode::None,
+                2 => NetworkMode::Bridged,
+                _ => NetworkMode::Nat,
+            };
+            save_network(app, &id, net);
+        }
+        NetworkAction::Apply(field) if !entry.is_busy() => {
+            let val = app.areas.network.typed.get(&(id.clone(), field)).cloned().unwrap_or_default();
+            let mut net = entry.machine.network.clone();
+            match field {
+                NetworkField::Bridge => {
+                    net.bridge_interface = (!val.trim().is_empty()).then(|| val.trim().to_string());
+                }
+                NetworkField::Mac => {
+                    net.mac = (!val.trim().is_empty()).then(|| val.trim().to_string());
+                }
+                _ => return,
+            }
+            save_network(app, &id, net);
+        }
+        NetworkAction::NewMac if !entry.is_busy() => {
+            let taken: Vec<&str> =
+                app.machines.iter().filter_map(|m| m.machine.network.mac.as_deref()).collect();
+            let mac = network::new_mac(taken);
+            app.areas.network.typed.insert((id.clone(), NetworkField::Mac), mac.clone());
+            let mut net = entry.machine.network.clone();
+            net.mac = Some(mac);
+            save_network(app, &id, net);
+        }
+        NetworkAction::StartAddingForward if !entry.is_busy() => {
+            app.areas.network.adding_forward = Some((id, ForwardDraft::default()));
+        }
+        NetworkAction::CancelAddingForward => {
+            app.areas.network.adding_forward = None;
+        }
+        NetworkAction::ChooseProtocol(p) => {
+            if let Some((_, d)) = &mut app.areas.network.adding_forward {
+                d.protocol = p % 2;
+            }
+        }
+        NetworkAction::AddForward if !entry.is_busy() => {
+            if let Some((_, d)) = app.areas.network.adding_forward.take()
+                && let (Ok(h), Ok(g)) = (d.host.trim().parse::<u16>(), d.guest.trim().parse::<u16>())
+            {
+                let mut net = entry.machine.network.clone();
+                net.forwards.push(PortForward {
+                    protocol: if d.protocol == 1 { Protocol::Udp } else { Protocol::Tcp },
+                    host: h,
+                    guest: g,
+                });
+                save_network(app, &id, net);
+            }
+        }
+        NetworkAction::RemoveForward(idx) if !entry.is_busy() => {
+            let mut net = entry.machine.network.clone();
+            if idx < net.forwards.len() {
+                net.forwards.remove(idx);
+                save_network(app, &id, net);
+            }
+        }
+        NetworkAction::ToggleClipboard => {
+            match clipboard::set_enabled(&dir, &id, !entry.machine.clipboard_shared) {
+                Ok(()) => app.reload_machines(),
+                Err(e) => app.set_toast(e, true),
+            }
+        }
+        NetworkAction::ChooseFolder if !entry.is_busy() => {
+            app.choose_paths(
+                PathRequest::new(
+                    0,
+                    PathKind::Open { folders: true, multiple: false, accept: Some("Share Folder".into()) },
+                ),
+                super::PathFor::Network(PathFor::SharedFolder(id)),
+            );
+        }
+        NetworkAction::ClearFolder if !entry.is_busy() => {
+            match store::set_shared_folder(&dir, &id, None, entry.machine.shared_folder_read_only) {
+                Ok(()) => app.reload_machines(),
+                Err(e) => app.set_toast(e, true),
+            }
+        }
+        NetworkAction::ToggleReadOnly if !entry.is_busy() => {
+            match store::set_shared_folder(
+                &dir,
+                &id,
+                entry.machine.shared_folder.as_deref(),
+                !entry.machine.shared_folder_read_only,
+            ) {
+                Ok(()) => app.reload_machines(),
+                Err(e) => app.set_toast(e, true),
+            }
+        }
+        NetworkAction::ToggleService(idx) if entry.is_running() => {
+            let is_windows = entry.machine.kind == "windows";
+            let is_rdp = is_windows && idx == 0;
+            let ra = guest_manage::read_remote_access(std::path::Path::new(&entry.machine.folder));
+            let rdp = entry.machine.remote_desktop.or(ra.remote_desktop).unwrap_or(false);
+            let ssh = entry.machine.ssh.or(ra.ssh).unwrap_or(false);
+            let (next_rdp, next_ssh) = if is_rdp { (!rdp, ssh) } else { (rdp, !ssh) };
+            let tx = app.tx.clone();
+            thread::Builder::new()
+                .name("remote-access".into())
+                .spawn(move || {
+                    let res = guest_manage::set_remote_access(
+                        &dir,
+                        &id,
+                        is_windows.then_some(next_rdp),
+                        Some(next_ssh),
+                    )
+                    .map(Some);
+                    let _ = tx.send(AppMsg::JobFinished {
+                        label: "Remote Access".into(),
+                        machine: None,
+                        install_info: None,
+                        result: res,
+                    });
+                })
+                .ok();
+        }
+        NetworkAction::ToggleMcp => match store::set_allow_mcp(&dir, &id, !entry.machine.allow_mcp) {
+            Ok(()) => app.reload_machines(),
+            Err(e) => app.set_toast(e, true),
+        },
+        NetworkAction::RemoteView(rv) => handle_remote_view(app, &id, rv),
+        _ => {}
+    }
+}
+
+fn handle_remote_view(app: &mut App, id: &str, action: RemoteViewAction) {
+    match action {
+        RemoteViewAction::Allow(on) => {
+            if let Err(e) = remote::set_enabled(&app.machines_dir(), id, on) {
+                app.set_toast(e, true);
+                return;
+            }
+            let rmhost = app.resolved_tool(guesthouse_core::tools::Tool::Rmhost);
+            app.agent.send(Op::Share {
+                machine: id.to_string(),
+                on,
+                pairing: false,
+                pairing_seconds: None,
+                rmhost,
+            });
+            app.reload_machines();
+        }
+        RemoteViewAction::OpenPairing => {
+            let rmhost = app.resolved_tool(guesthouse_core::tools::Tool::Rmhost);
+            app.agent.send(Op::Share {
+                machine: id.to_string(),
+                on: true,
+                pairing: true,
+                pairing_seconds: None,
+                rmhost,
+            });
+        }
+        RemoteViewAction::ClosePairing => {
+            app.agent.send(Op::PairClose { machine: id.to_string() });
+        }
+        RemoteViewAction::Accept => {
+            app.agent.send(Op::PairAccept { machine: id.to_string() });
+        }
+        RemoteViewAction::Decline => {
+            app.agent.send(Op::PairDecline { machine: id.to_string() });
+        }
+        RemoteViewAction::Expand(fp) => {
+            let key = (id.to_string(), fp);
+            let cur = app.areas.network.remote_expanded.get(&key).copied().unwrap_or(false);
+            app.areas.network.remote_expanded.insert(key, !cur);
+        }
+        RemoteViewAction::Permission { fingerprint, what, on } => {
+            app.agent.send(Op::DeviceAllow { machine: id.to_string(), fingerprint, what, on });
+        }
+        RemoteViewAction::AskRemove(fp) => {
+            app.areas.network.remote_confirm = Some((id.to_string(), fp));
+        }
+        RemoteViewAction::CancelRemove => {
+            app.areas.network.remote_confirm = None;
+        }
+        RemoteViewAction::Remove(fp) => {
+            app.areas.network.remote_confirm = None;
+            app.agent.send(Op::DeviceRevoke { machine: id.to_string(), fingerprint: fp });
+        }
+        RemoteViewAction::Disconnect(_) => {
+            app.agent.send(Op::DeviceDrop { machine: id.to_string() });
+        }
+    }
+}
+
+fn save_network(app: &mut App, id: &str, net: NetworkSettings) {
+    let dir = app.machines_dir();
+    match network::set_network(&dir, id, net) {
+        Ok(()) => {
+            app.set_toast("Network saved", false);
+            app.reload_machines();
+        }
+        Err(errs) => app.set_toast(errs.join("; "), true),
+    }
+}
+
+pub fn set_field(app: &mut App, field: NetworkField, value: String) {
+    let Some(id) = app.current_id() else {
+        return;
+    };
+    match field {
+        NetworkField::ForwardHost => {
+            if let Some((_, d)) = &mut app.areas.network.adding_forward {
+                d.host = value;
+            }
+        }
+        NetworkField::ForwardGuest => {
+            if let Some((_, d)) = &mut app.areas.network.adding_forward {
+                d.guest = value;
+            }
+        }
+        _ => {
+            app.areas.network.typed.insert((id, field), value);
+        }
+    }
+}
+
+pub fn chosen_path(app: &mut App, target: PathFor, paths: Vec<PathBuf>) {
+    let Some(first) = paths.into_iter().next() else {
+        return;
+    };
+    match target {
+        PathFor::SharedFolder(id) => {
+            let ro = app.entry(&id).is_some_and(|e| e.machine.shared_folder_read_only);
+            match store::set_shared_folder(&app.machines_dir(), &id, Some(&first.to_string_lossy()), ro) {
+                Ok(()) => app.reload_machines(),
+                Err(e) => app.set_toast(e, true),
+            }
+        }
+    }
+}

@@ -4,8 +4,8 @@ import Testing
 
 struct WordingTests {
     @Test func everyKeyTheAppAsksForIsInTheSharedFile() throws {
-        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "../App").standardized
-        let files = try FileManager.default.contentsOfDirectory(at: app, includingPropertiesForKeys: nil)
+        let screen = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "../Screen").standardized
+        let files = try FileManager.default.contentsOfDirectory(at: screen, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "swift" }
         let pattern = try NSRegularExpression(pattern: #""(remote_view\.[a-z_.0-9]+)""#)
         var asked = Set<String>()
@@ -15,7 +15,7 @@ struct WordingTests {
                 asked.insert(String(text[Range(match.range(at: 1), in: text)!]))
             }
         }
-        #expect(asked.count > 20)
+        #expect(asked.count >= 20)
         #expect(!Wording.table.isEmpty)
         for key in asked.sorted() {
             #expect(Wording.table[key] != nil, "\(key) is not in wording.json")

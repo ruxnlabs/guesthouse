@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Unit tests covering CLI flags, single-instance handoff, `ScreenPrefs`, and all 7 Mac UI tabs/modals.
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, mpsc};
+
+use guesthouse_ui::areas::devices::{DevicesAction, DevicesStepper, DevicesSwitch};
+use guesthouse_ui::areas::display::{DisplayAction, DisplayChoice, DisplaySwitch};
+use guesthouse_ui::areas::network::{NetworkAction, NetworkField, RemoteViewAction};
+use guesthouse_ui::areas::new_machine::{NewMachineAction, NewMachineField};
+use guesthouse_ui::areas::storage::StorageAction;
+use guesthouse_ui::{TabId, TextFieldId, ThemeFlavor, UiAction};
+
+use crate::app::App;
+use crate::app::message::AppMsg;
+use crate::args::{AgentMode, LaunchOptions, SecondLaunchAsk};
+use crate::instance;
+use crate::shell::native::MockShell;
+use crate::shell::prefs::{AppThemeMode, MachineScreenPrefs, Prefs};
+
+fn write_test_machine(support: &std::path::Path, id: &str, name: &str, kind: &str) {
+    let dir = support.join("Machines").join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("disk.img"), vec![0u8; 4096]).unwrap();
+    std::fs::write(dir.join("code.fd"), vec![0u8; 64]).unwrap();
+    std::fs::write(dir.join("vars.fd"), vec![0u8; 64]).unwrap();
+    std::fs::write(
+        dir.join("machine.json"),
+        serde_json::json!({
+            "name": name,
+            "kind": kind,
+            "cores": 4,
+            "memory_mb": 4096,
+            "disk": "disk.img",
+            "firmware_code": "code.fd",
+            "firmware_vars": "vars.fd"
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn make_test_app(support: &std::path::Path, shell: Arc<MockShell>) -> App {
+    let (tx, _rx) = mpsc::channel();
+    let opts = LaunchOptions {
+        agent_mode: Some(AgentMode::Socket),
+        fake_agent: Some(PathBuf::from("/nonexistent/fake-agent")),
+        ..Default::default()
+    };
+    App::new(&opts, support.to_path_buf(), true, shell, tx, Arc::new(AtomicUsize::new(0)))
+}
+
+#[test]
+fn parses_all_cli_flags_and_psn() {
+    let opts = LaunchOptions::parse_from([
+        "-psn_0_12345",
+        "--support-dir",
+        "/tmp/gh-test",
+        "--start",
+        "win11",
+        "--shut-down",
+        "win11",
+        "--force-off",
+        "win11",
+        "--screen",
+        "win11",
+        "--share",
+        "win11",
+        "--pair",
+        "win11",
+        "--accept",
+        "win11",
+        "--decline",
+        "win11",
+        "--tab",
+        "Storage",
+        "--theme",
+        "light",
+        "--backdrop",
+        "solid",
+        "--agent",
+        "socket",
+        "--fake-agent",
+        "/tmp/fake-agent",
+        "--unregister-agent",
+        "--print-states",
+        "--quit-after",
+        "2.5",
+        "--at-login",
+    ])
+    .unwrap();
+    assert_eq!(opts.support_dir, Some(PathBuf::from("/tmp/gh-test")));
+    assert_eq!(opts.start_machine.as_deref(), Some("win11"));
+    assert_eq!(opts.shut_down_machine.as_deref(), Some("win11"));
+    assert_eq!(opts.force_off_machine.as_deref(), Some("win11"));
+    assert_eq!(opts.screen_machine.as_deref(), Some("win11"));
+    assert_eq!(opts.initial_tab.as_deref(), Some("Storage"));
+    assert_eq!(opts.initial_theme, Some(AppThemeMode::Light));
+    assert_eq!(opts.agent_mode, Some(AgentMode::Socket));
+    assert!(opts.unregister_agent);
+    assert!(opts.print_states);
+    assert_eq!(opts.quit_after_secs, Some(2.5));
+    assert!(opts.at_login);
+}
+
+#[test]
+fn forwards_second_launch_asks_over_instance_socket() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let _guard = instance::claim(tmp.path(), tx).unwrap();
+
+    assert!(instance::try_forward(tmp.path(), &SecondLaunchAsk::Screen("lab".into())).unwrap());
+    assert!(instance::try_forward(tmp.path(), &SecondLaunchAsk::Start("ubuntu".into())).unwrap());
+    assert!(instance::try_forward(tmp.path(), &SecondLaunchAsk::ShutDown("win".into())).unwrap());
+    assert!(
+        instance::try_forward(tmp.path(), &SecondLaunchAsk::Import(PathBuf::from("/tmp/box.guesthouse")),)
+            .unwrap()
+    );
+
+    assert_eq!(rx.recv().unwrap(), SecondLaunchAsk::Screen("lab".into()));
+    assert_eq!(rx.recv().unwrap(), SecondLaunchAsk::Start("ubuntu".into()));
+    assert_eq!(rx.recv().unwrap(), SecondLaunchAsk::ShutDown("win".into()));
+    assert_eq!(rx.recv().unwrap(), SecondLaunchAsk::Import(PathBuf::from("/tmp/box.guesthouse")));
+}
+
+#[test]
+fn prefs_sync_writes_exact_screen_prefs_keys() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shell = MockShell::new();
+    let prefs = Prefs {
+        show_screen_statistics: true,
+        fullscreen_monitor: "Studio Display".into(),
+        shortcuts_on_focus: false,
+        ..Prefs::default()
+    };
+    prefs.save(tmp.path(), &shell, true);
+
+    assert!(*shell.defaults_bool.lock().unwrap().get("showScreenStatistics").unwrap());
+    assert_eq!(shell.defaults_str.lock().unwrap().get("fullscreenMonitor").unwrap(), "Studio Display");
+    assert!(!*shell.defaults_bool.lock().unwrap().get("shortcutsOnFocus").unwrap());
+
+    let sp = MachineScreenPrefs {
+        follows_window: false,
+        sharp: false,
+        opens_fullscreen: true,
+        hide_bar: true,
+        fixed_resolution: "2560x1440".into(),
+        fixed_refresh_hz: 120,
+    };
+    Prefs::set_machine_screen(&shell, true, "win11", &sp);
+    let back = Prefs::machine_screen(&shell, true, "win11");
+    assert_eq!(back, sp);
+}
+
+#[test]
+fn display_network_sharing_devices_and_storage_actions_update_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win11", "Windows 11", "windows");
+    let shell = Arc::new(MockShell::new());
+    let mut app = make_test_app(tmp.path(), shell.clone());
+
+    let model = app.build_model();
+    let tabs = model.tabs.as_ref().expect("mac tabs");
+    assert_eq!(tabs.len(), 7);
+    assert!(!tabs.contains(&TabId::Apps));
+
+    // Display: toggle MatchWindow + SharpRetina + Fixed Resolution + GraphicsMode
+    app.handle_message(AppMsg::Ui(UiAction::SelectTab(TabId::Display)));
+    app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Toggle(DisplaySwitch::MatchWindow))));
+    app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::ChooseScreenSize(1))));
+    app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::ChooseRate(2))));
+    let sp = Prefs::machine_screen(shell.as_ref(), true, "win11");
+    assert!(!sp.follows_window);
+    assert_eq!(sp.fixed_resolution, "2560x1440");
+    assert_eq!(sp.fixed_refresh_hz, 120);
+
+    app.handle_message(AppMsg::Ui(UiAction::Display(DisplayAction::Choose(DisplayChoice::GraphicsMode, 1))));
+    assert_eq!(app.current().unwrap().machine.graphics, "qemu");
+
+    // Devices & Hardware & Security & Startup
+    app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::Step(DevicesStepper::Cores, 2))));
+    assert_eq!(app.current().unwrap().machine.cores, 6);
+    app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::Toggle(DevicesSwitch::Sound))));
+    assert!(!app.current().unwrap().machine.sound);
+    app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::Toggle(DevicesSwitch::StartWithPc))));
+    assert!(app.current().unwrap().machine.start_with_pc);
+    app.handle_message(AppMsg::Ui(UiAction::Devices(DevicesAction::Toggle(DevicesSwitch::Tpm))));
+    assert!(app.current().unwrap().machine.tpm);
+
+    // Network & Port Forward & Sharing & MCP
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::StartAddingForward)));
+    app.handle_message(AppMsg::Ui(UiAction::TextChanged {
+        field: TextFieldId::Network(NetworkField::ForwardHost),
+        value: "2222".into(),
+    }));
+    app.handle_message(AppMsg::Ui(UiAction::TextChanged {
+        field: TextFieldId::Network(NetworkField::ForwardGuest),
+        value: "22".into(),
+    }));
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::AddForward)));
+    assert_eq!(app.current().unwrap().machine.network.forwards.len(), 1);
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleMcp)));
+    assert!(app.current().unwrap().machine.allow_mcp);
+    let before_clip = app.current().unwrap().machine.clipboard_shared;
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::ToggleClipboard)));
+    assert_eq!(app.current().unwrap().machine.clipboard_shared, !before_clip);
+    app.handle_message(AppMsg::Ui(UiAction::Network(NetworkAction::RemoteView(RemoteViewAction::Allow(
+        true,
+    )))));
+    assert!(app.current().unwrap().machine.remote_view);
+
+    // Storage: Throwaway & AskGrowDisk & New Machine modal
+    app.handle_message(AppMsg::Ui(UiAction::Storage(StorageAction::ToggleThrowaway)));
+    assert!(app.current().unwrap().machine.throwaway);
+    app.handle_message(AppMsg::Ui(UiAction::Storage(StorageAction::AskGrowDisk)));
+    assert!(app.build_model().machines[0].areas.storage.asking.is_some());
+
+    // New Machine modal flow
+    app.handle_message(AppMsg::Ui(UiAction::OpenNewMachine));
+    assert!(app.build_model().areas.new_machine.dialog.is_some());
+    app.handle_message(AppMsg::Ui(UiAction::NewMachine(NewMachineAction::Pick(0))));
+    app.handle_message(AppMsg::Ui(UiAction::TextChanged {
+        field: TextFieldId::NewMachine(NewMachineField::Name),
+        value: "Lab Win".into(),
+    }));
+    app.handle_message(AppMsg::Ui(UiAction::NewMachine(NewMachineAction::Create)));
+    assert!(app.build_model().areas.new_machine.dialog.is_none());
+
+    app.handle_message(AppMsg::Ui(UiAction::SetTheme(ThemeFlavor::Light)));
+    assert_eq!(app.prefs.theme, AppThemeMode::Light);
+}
+
+#[test]
+fn apfs_snapshots_duplicate_carry_report_and_modals() {
+    use guesthouse_core::report::{bundle, collect};
+    use guesthouse_core::{auto_snapshot, carry, duplicate, snapshots};
+    use guesthouse_ui::areas::dialogs::DialogsAction;
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "srcvm", "Source VM", "windows");
+    let machines_dir = tmp.path().join("Machines");
+
+    // APFS snapshot lifecycle
+    let snap_id = snapshots::take(&machines_dir, "srcvm", "Before tweak", auto_snapshot::unix_now()).unwrap();
+    let list = snapshots::list(&machines_dir, "srcvm").unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].name, "Before tweak");
+    snapshots::go_back(&machines_dir, "srcvm", snap_id).unwrap();
+    snapshots::delete(&machines_dir, "srcvm", snap_id).unwrap();
+    assert!(snapshots::list(&machines_dir, "srcvm").unwrap().is_empty());
+
+    // Duplicate + Export/Import bundle
+    let dup_id = duplicate::duplicate(&machines_dir, "srcvm", "Cloned VM", true).unwrap();
+    assert!(machines_dir.join(&dup_id).join("machine.json").is_file());
+    let exported = tmp.path().join("export.guesthouse");
+    carry::export(&machines_dir, "srcvm", &exported).unwrap();
+    assert!(exported.exists());
+    let imported = carry::import(&machines_dir, &exported, Some("Imported VM"), None).unwrap();
+    assert!(machines_dir.join(&imported).join("machine.json").is_file());
+
+    // Bug report bundle
+    let req = guesthouse_core::report::Request {
+        machine: Some("srcvm".into()),
+        kind: "other".into(),
+        description: "Test report".into(),
+        app_version: "1.0".into(),
+        ..Default::default()
+    };
+    let places = collect::Places { support: tmp.path().to_path_buf(), home: tmp.path().to_path_buf() };
+    let col = collect::collect(&req, &places);
+    let prep = bundle::prepare(&req, &col, &places).unwrap();
+    assert!(prep.archive.is_file());
+
+    // Modals (About, Shortcuts, Log, Report, Palette)
+    let shell = Arc::new(MockShell::new());
+    let mut app = make_test_app(tmp.path(), shell);
+    app.handle_message(AppMsg::Ui(UiAction::Dialogs(DialogsAction::OpenAbout)));
+    assert!(app.build_model().areas.dialogs.open.is_some());
+    app.handle_message(AppMsg::Ui(UiAction::Dialogs(DialogsAction::OpenShortcuts)));
+    assert!(app.build_model().areas.dialogs.open.is_some());
+    app.handle_message(AppMsg::Ui(UiAction::Dialogs(DialogsAction::OpenLog)));
+    assert!(app.build_model().areas.dialogs.open.is_some());
+    app.handle_message(AppMsg::Ui(UiAction::OpenReport));
+    assert!(app.build_model().areas.dialogs.open.is_some());
+    app.handle_message(AppMsg::Ui(UiAction::OpenPalette));
+    assert!(app.build_model().palette.open);
+    app.handle_message(AppMsg::Ui(UiAction::CloseModal));
+    assert!(!app.build_model().palette.open);
+    assert!(app.build_model().areas.dialogs.open.is_none());
+}
+
+#[test]
+fn decodes_rmfs_snapshot_into_png() {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&0x5346_4D52u32.to_le_bytes()); // RMFS
+    raw.extend_from_slice(&4u32.to_le_bytes()); // width
+    raw.extend_from_slice(&4u32.to_le_bytes()); // height
+    raw.extend_from_slice(&(4u32 * 4u32).to_le_bytes()); // stride
+    raw.extend_from_slice(&0u32.to_le_bytes()); // BGRA8
+    raw.extend(std::iter::repeat_n([0x20u8, 0x80u8, 0xE0u8, 0xFFu8], 16).flatten());
+    let png = crate::app::thumbnails::decode_rmfs_to_png(&raw).expect("png encode");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+}
+
+#[test]
+fn persists_installs_seen_and_avoids_keychain_on_overview_build() {
+    use guesthouse_ui::areas::dialogs::{DialogsAction, MacUiAction};
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win11", "Windows 11", "windows");
+    let install_json = serde_json::json!({
+        "machine": "win11",
+        "guest": "windows",
+        "state": "done",
+        "steps": [],
+        "current": null,
+        "failure": null,
+        "seconds_left": null,
+        "source": { "kind": "file", "path": "/tmp/win.iso" },
+        "account": "nickjaiani",
+        "disk_gb": 64
+    });
+    std::fs::write(tmp.path().join("Machines/win11/install.json"), install_json.to_string()).unwrap();
+
+    let shell = Arc::new(MockShell::new());
+    let mut app = make_test_app(tmp.path(), shell.clone());
+    assert!(app.build_model().machines[0].install_view.is_some());
+
+    app.handle_message(AppMsg::Ui(UiAction::Dialogs(DialogsAction::Mac(MacUiAction::MarkInstallSeen))));
+    assert!(app.build_model().machines[0].install_view.is_none());
+    assert!(Prefs::seen_installs(shell.as_ref(), true).contains("win11"));
+
+    // Reloading in a new App instance picks up persisted installsSeen automatically.
+    let app2 = make_test_app(tmp.path(), shell.clone());
+    assert!(app2.seen_installs.contains("win11"));
+    assert!(app2.build_model().machines[0].install_view.is_none());
+}
+
+#[test]
+fn updates_accent_custom_colors_and_backdrop_in_model_and_prefs() {
+    use guesthouse_ui::{AccentColor, BackdropMode};
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win11", "Windows 11", "windows");
+    let shell = Arc::new(MockShell::new());
+    let mut app = make_test_app(tmp.path(), shell.clone());
+
+    app.handle_message(AppMsg::Ui(UiAction::SetAccent(AccentColor::Mauve)));
+    app.handle_message(AppMsg::Ui(UiAction::SetBackdrop(BackdropMode::Subtle)));
+    app.handle_message(AppMsg::Ui(UiAction::TextChanged {
+        field: TextFieldId::CustomAccentColor,
+        value: "#ff8800".into(),
+    }));
+
+    let model = app.build_model();
+    assert_eq!(model.accent, AccentColor::Mauve);
+    assert_eq!(model.backdrop, BackdropMode::Subtle);
+    assert_eq!(model.custom_theme.accent, "#ff8800");
+
+    let reloaded = Prefs::load(tmp.path(), shell.as_ref(), true);
+    assert_eq!(reloaded.accent, AccentColor::Mauve);
+    assert_eq!(reloaded.custom_colors.accent, "#ff8800");
+}

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Guesthouse for macOS: a SwiftUI app on the Rust core (build/GuesthouseCore.xcframework, made by
-# ./build-core.sh). Generate the Xcode project with `xcodegen generate`, then build with
-# xcodebuild; README.md has the commands.
+# Guesthouse for macOS: GPUI desktop app (`app/`, crate `guesthouse-app-mac`, copied from
+# `build/Guesthouse`), plus Swift helpers (`guesthouse-agent`, `guesthouse-screen`) on the Rust
+# core (`build/GuesthouseCore.xcframework`, made by `./build-core.sh`). Generate the Xcode project
+# with `xcodegen generate`, then build with xcodebuild; README.md has the commands.
 name: Guesthouse
 options:
   bundleIdPrefix: com.ruxn.guesthouse
@@ -24,24 +25,12 @@ targets:
     type: application
     platform: macOS
     sources:
-      - App
-      - Shared
-      - path: Screen
-        excludes:
-          - ScreenAppMain.swift
-          - Screen-Bridging.h
+      - Resources/Assets.xcassets
+      - Resources/stub.c
       # The remote-view crate's sentences, copied from the pinned crate by build-core.sh.
       - path: build/wording.json
         buildPhase: resources
-      # The reading side of the frame channel, compiled in from where it lives (MIT, with its
-      # headers), not copied.
-      - path: rmframes/rmframes_sub.c
-        group: rmframes
-      - path: rmframes/rmframes_peer.c
-        group: rmframes
     dependencies:
-      - framework: build/GuesthouseCore.xcframework
-        embed: false
       # The agent goes into Contents/MacOS beside the app, and its launchd plist into
       # Contents/Library/LaunchAgents, where SMAppService looks for it.
       - target: guesthouse-agent
@@ -51,6 +40,15 @@ targets:
       - target: guesthouse-screen
         embed: false
     postBuildScripts:
+      - name: Install Rust Guesthouse binary
+        script: |
+          tmp="$TARGET_BUILD_DIR/$EXECUTABLE_PATH.tmp"
+          cp "$SRCROOT/build/Guesthouse" "$tmp"
+          chmod +x "$tmp"
+          mv -f "$tmp" "$TARGET_BUILD_DIR/$EXECUTABLE_PATH"
+        inputFiles:
+          - $(SRCROOT)/build/Guesthouse
+        basedOnDependencyAnalysis: false
       - name: Copy the agent launchd plist
         script: |
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Library/LaunchAgents"
@@ -107,7 +105,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.ruxn.guesthouse
         PRODUCT_NAME: Guesthouse
         GENERATE_INFOPLIST_FILE: YES
-        # The icon: App/Assets.xcassets, drawn from Icon/ by Icon/make-icon.swift.
+        # The icon: Resources/Assets.xcassets, drawn from Icon/ by Icon/make-icon.swift.
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_CFBundleDisplayName: Guesthouse
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
@@ -115,12 +113,12 @@ targets:
         ENABLE_HARDENED_RUNTIME: YES
         # No App Sandbox: the app will start QEMU and its helpers, which a sandbox would stop.
         ENABLE_APP_SANDBOX: NO
-        CODE_SIGN_ENTITLEMENTS: App/Guesthouse.entitlements
+        CODE_SIGN_ENTITLEMENTS: Resources/Guesthouse.entitlements
         # Keeps Xcode from adding get-task-allow to Debug builds, so the signature carries only
         # what the entitlements file says.
         CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
-        SWIFT_OBJC_BRIDGING_HEADER: App/Guesthouse-Bridging.h
-        HEADER_SEARCH_PATHS: $(SRCROOT)/rmframes
+        # The Rust binary replaces stub.c in postBuildScripts; avoid racing dsymutil on the stub.
+        DEBUG_INFORMATION_FORMAT: dwarf
   # The background agent: owns running machines so the app is UI only. A plain command line
   # tool; it runs from launchd (--xpc) or as a detached child of the app (--socket).
   guesthouse-agent:
@@ -154,17 +152,6 @@ targets:
         excludes:
           - Screen-Bridging.h
       - Shared
-      - App/AgentLink.swift
-      - App/Core.swift
-      - App/Core+Machines.swift
-      - App/Core+Phase4.swift
-      - App/Core+Rules.swift
-      - App/MachineStatus.swift
-      - App/ShareStatus.swift
-      - App/MachineFormat.swift
-      - App/Phase4Text.swift
-      - App/Wording.swift
-      - App/GraphicsCounts.swift
       - path: build/wording.json
         buildPhase: resources
       - path: rmframes/rmframes_sub.c
@@ -194,37 +181,19 @@ targets:
     platform: macOS
     sources:
       - Tests
-      - App/MachineStatus.swift
-      - App/MachineFormat.swift
-      - App/NotificationRules.swift
-      - App/DiskUsage.swift
-      - App/ShareStatus.swift
+      - Screen/MachineStatus.swift
+      - Screen/MachineFormat.swift
+      - Screen/ShareStatus.swift
       - Screen/ScreenStatus.swift
-      - App/FirmwareFinder.swift
-      - App/GraphicsCounts.swift
-      - App/InstallStatus.swift
-      - App/InstallText.swift
-      - App/GuestPassword.swift
+      - Screen/GraphicsCounts.swift
       - Screen/ScreenCursor.swift
       - Screen/ScreenSizing.swift
-      - App/SnapshotText.swift
-      - App/SharedFolderText.swift
-      - App/Phase3Text.swift
-      - App/Phase4Text.swift
-      - App/Phase5Text.swift
-      - App/Phase6Text.swift
-      - App/StartupPlan.swift
-      - App/ProblemText.swift
-      - App/LaunchdJob.swift
-      - App/ReportText.swift
-      - App/UpdateText.swift
-      - App/DriverStatus.swift
-      - App/LocalNetwork.swift
+      - Screen/Phase4Text.swift
       - Screen/PresenterPace.swift
       - Screen/FramePipeline.swift
       - Screen/MetalScreenPresenter.swift
       - Screen/ReleaseChord.swift
-      - App/Wording.swift
+      - Screen/Wording.swift
       - Shared/CodeRequirement.swift
     settings:
       base:

@@ -14,9 +14,9 @@ if [ -n "${GUESTHOUSE_MCP_DIR:-}" ]; then
 fi
 # The icon's pictures are kept in the tree; they are drawn again only if they are missing (and by
 # hand, with Icon/make-icon.swift, when the drawing changes).
-if [ ! -f App/Assets.xcassets/AppIcon.appiconset/icon_512x512@2x.png ]; then
+if [ ! -f Resources/Assets.xcassets/AppIcon.appiconset/icon_512x512@2x.png ]; then
     swiftc -O Icon/make-icon.swift -o build/make-icon
-    build/make-icon Icon App/Assets.xcassets
+    build/make-icon Icon Resources/Assets.xcassets
 fi
 xcodegen generate
 sign=

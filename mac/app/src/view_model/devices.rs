@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Hardware (CPU/RAM/Sound/USB) & Advanced (Guest Tools/Security/Startup/Machine) view models.
+
+use guesthouse_ui::areas::devices::{
+    ButtonVm, CardVm, DevicesAction, DevicesArea, DevicesRow, DevicesStepper, DevicesSwitch, NoteVm,
+    QuestionVm, StepperVm, SwitchVm,
+};
+
+use crate::app::{App, MachineEntry};
+
+pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
+    let m = &entry.machine;
+    let off = !entry.is_busy();
+    let running = entry.is_running();
+    let st = &app.areas.devices;
+    area.explained = st.explained.clone();
+
+    let (host_cores, host_mem_mb) = host_limits(app);
+    let ram_gb = (m.memory_mb / 1024).max(1);
+    let max_ram_gb = (host_mem_mb / 1024).saturating_sub(2).max(2);
+
+    area.processor = Some(CardVm {
+        title: "Processor & Memory".into(),
+        note: if off { String::new() } else { "Shut the VM down to change cores or memory.".into() },
+        rows: vec![
+            DevicesRow::Stepper(StepperVm {
+                key: DevicesStepper::Cores,
+                title: "CPU Cores".into(),
+                subtitle: format!("Host has {host_cores} cores"),
+                info: "Virtual CPUs assigned to this machine.".into(),
+                value: format!("{} cores", m.cores),
+                can_less: off && m.cores > 1,
+                can_more: off && m.cores < host_cores.max(2),
+            }),
+            DevicesRow::Stepper(StepperVm {
+                key: DevicesStepper::Ram,
+                title: "Memory".into(),
+                subtitle: format!("Host limit ~{max_ram_gb} GB"),
+                info: "Memory allocated to this VM while running.".into(),
+                value: format!("{ram_gb} GB"),
+                can_less: off && ram_gb > 1,
+                can_more: off && ram_gb < max_ram_gb,
+            }),
+        ],
+    });
+
+    area.sound = Some(CardVm {
+        title: "Sound".into(),
+        note: String::new(),
+        rows: vec![switch_row(
+            DevicesSwitch::Sound,
+            "Audio Output (CoreAudio)",
+            "Play guest sound through this Mac's speakers/headphones",
+            "",
+            m.sound,
+            off,
+        )],
+    });
+
+    let mut usb_rows = Vec::new();
+    if st.usb_devices.is_empty() {
+        usb_rows.push(DevicesRow::Note(NoteVm {
+            id: "usb-empty".into(),
+            title: "No USB Devices Shown".into(),
+            subtitle: "Click Look Again above to scan connected USB devices.".into(),
+            info: String::new(),
+            block: None,
+            buttons: Vec::new(),
+        }));
+    }
+    for dev in &st.usb_devices {
+        let attached = dev.attached;
+        usb_rows.push(DevicesRow::Note(NoteVm {
+            id: format!("usb-{}", dev.id),
+            title: dev.name.clone(),
+            subtitle: format!("{}:{}", dev.vendor_hex, dev.product_hex),
+            info: String::new(),
+            block: None,
+            buttons: vec![ButtonVm {
+                label: if attached { "Detach".into() } else { "Attach".into() },
+                action: if attached {
+                    DevicesAction::DetachUsb(dev.id.clone())
+                } else {
+                    DevicesAction::AttachUsb(dev.id.clone())
+                },
+                enabled: running,
+                destructive: false,
+            }],
+        }));
+    }
+    area.usb = Some(CardVm {
+        title: "USB Devices".into(),
+        note: if running {
+            "Attach or detach USB devices live.".into()
+        } else {
+            "Start the machine to hot-plug USB devices.".into()
+        },
+        rows: usb_rows,
+    });
+
+    let sec = app.security_cache.get(&m.id);
+    area.security = Some(CardVm {
+        title: "Security".into(),
+        note: if off { String::new() } else { "Shut down the machine to change vTPM or Secure Boot.".into() },
+        rows: vec![
+            switch_row(
+                DevicesSwitch::Tpm,
+                "Virtual TPM 2.0",
+                &sec.as_ref()
+                    .and_then(|s| s.swtpm_path.clone())
+                    .unwrap_or_else(|| "Requires bundled or Homebrew swtpm".into()),
+                "Required by Windows 11 BitLocker / security checks.",
+                m.tpm,
+                off && sec.as_ref().is_none_or(|s| s.swtpm_available || m.tpm),
+            ),
+            switch_row(
+                DevicesSwitch::SecureBoot,
+                "Secure Boot",
+                "UEFI Secure Boot firmware",
+                &sec.as_ref().and_then(|s| s.windows_testsigning_warning.clone()).unwrap_or_default(),
+                m.secure_boot,
+                off,
+            ),
+        ],
+    });
+
+    area.startup = Some(CardVm {
+        title: "Startup".into(),
+        note: String::new(),
+        rows: vec![switch_row(
+            DevicesSwitch::StartWithPc,
+            "Start With This Mac",
+            "Automatically boot this machine when Guesthouse starts at login",
+            "",
+            m.start_with_pc,
+            true,
+        )],
+    });
+
+    if m.kind == "windows" {
+        area.guest = Some(CardVm {
+            title: "Guest Tools".into(),
+            note: if running {
+                String::new()
+            } else {
+                "The machine must be running for in-guest maintenance actions.".into()
+            },
+            rows: vec![
+                DevicesRow::Note(NoteVm {
+                    id: "lean-win".into(),
+                    title: "Lean Windows".into(),
+                    subtitle: "Remove bundled bloatware apps from guest accounts".into(),
+                    info: String::new(),
+                    block: None,
+                    buttons: vec![ButtonVm {
+                        label: "Run Lean Again".into(),
+                        action: DevicesAction::RunLeanAgain,
+                        enabled: running,
+                        destructive: false,
+                    }],
+                }),
+                DevicesRow::Note(NoteVm {
+                    id: "defender-excl".into(),
+                    title: "Defender Scan Exclusions".into(),
+                    subtitle: "Skip heavy antivirus scanning on shared folders".into(),
+                    info: String::new(),
+                    block: None,
+                    buttons: vec![ButtonVm {
+                        label: "Apply Exclusions".into(),
+                        action: DevicesAction::ScanAgain,
+                        enabled: running,
+                        destructive: false,
+                    }],
+                }),
+            ],
+        });
+    }
+
+    let mut machine_rows = vec![
+        DevicesRow::Note(NoteVm {
+            id: "tech-details".into(),
+            title: "Machine Folder".into(),
+            subtitle: format!("{} (ID: {})", m.folder, m.id),
+            info: String::new(),
+            block: None,
+            buttons: vec![ButtonVm {
+                label: "Show in Finder".into(),
+                action: DevicesAction::ShowInFinder,
+                enabled: true,
+                destructive: false,
+            }],
+        }),
+        DevicesRow::Note(NoteVm {
+            id: "start-over-row".into(),
+            title: "Start Over".into(),
+            subtitle: "Reinstall the guest OS from scratch, replacing this disk".into(),
+            info: String::new(),
+            block: None,
+            buttons: vec![ButtonVm {
+                label: "Start Over…".into(),
+                action: DevicesAction::StartOver,
+                enabled: off && entry.install.is_some(),
+                destructive: true,
+            }],
+        }),
+        DevicesRow::Note(NoteVm {
+            id: "remove-row".into(),
+            title: "Delete Machine".into(),
+            subtitle: "Move this machine folder and disk image to the Mac Trash".into(),
+            info: String::new(),
+            block: None,
+            buttons: vec![ButtonVm {
+                label: "Delete to Trash…".into(),
+                action: DevicesAction::Remove,
+                enabled: off,
+                destructive: true,
+            }],
+        }),
+    ];
+    if st.confirm_remove.as_deref() == Some(&m.id) {
+        machine_rows.push(DevicesRow::Question(QuestionVm {
+            id: "confirm-trash".into(),
+            title: format!("Move \"{}\" to the Trash?", m.name),
+            body: "Its folder, virtual disk, and snapshots will be moved to Trash.".into(),
+            block: None,
+            confirm: Some(("Move to Trash".into(), true)),
+        }));
+    }
+    area.machine = Some(CardVm { title: "Machine".into(), note: String::new(), rows: machine_rows });
+}
+
+fn switch_row(
+    key: DevicesSwitch,
+    title: &str,
+    subtitle: &str,
+    info: &str,
+    on: bool,
+    can_edit: bool,
+) -> DevicesRow {
+    DevicesRow::Switch(SwitchVm {
+        key,
+        title: title.into(),
+        subtitle: subtitle.into(),
+        info: info.into(),
+        on,
+        can_edit,
+    })
+}
+
+pub fn host_limits(app: &App) -> (u32, u64) {
+    if let Some(t) = &app.telemetry {
+        (t.host_cpu_count.max(2), (t.host_total_memory_bytes / (1024 * 1024)).max(4096))
+    } else {
+        (8, 16384)
+    }
+}

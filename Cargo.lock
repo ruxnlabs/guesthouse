@@ -2886,6 +2886,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-app-mac"
+version = "0.17.0"
+dependencies = [
+ "guesthouse-basics",
+ "guesthouse-host-mac",
+ "guesthouse-mcp-core",
+ "guesthouse-remote-view-core",
+ "guesthouse-report-core",
+ "guesthouse-settings-core",
+ "guesthouse-state-core",
+ "guesthouse-ui",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "guesthouse-app-windows"
 version = "0.17.0"
 dependencies = [

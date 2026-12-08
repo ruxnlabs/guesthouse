@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Library & Overview view-model mapping (`MachineVm`, `InstallProgressVm`, `ResourceMonitorVm`).
+
+use std::time::Duration;
+
+use guesthouse_core::install::state::{Choice, InstallInfo, Phase as InstallPhase, StepStatus};
+use guesthouse_core::{auto_snapshot, network};
+use guesthouse_ui::model::{
+    InstallProgressPhase, InstallProgressVm, InstallStepVm, OverviewBannerVm, ResourceMonitorVm,
+};
+use guesthouse_ui::{CredentialsVm, MachineStatus, MachineVm, png_image};
+
+use crate::app::{App, MachineEntry};
+
+/// Maps a single `MachineEntry` into `shared/ui`'s `MachineVm`.
+pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
+    let m = &entry.machine;
+    let is_windows = m.kind == "windows";
+    let status = match entry.state.as_str() {
+        "starting" => MachineStatus::Starting,
+        "running" => MachineStatus::Running,
+        "stopping" | "stopping_stalled" => MachineStatus::Stopping,
+        "installing" => MachineStatus::Installing { percent: None, label: "Installing".into() },
+        _ => MachineStatus::Off,
+    };
+
+    let busy = entry.is_busy();
+    let can_start = status == MachineStatus::Off && !entry.is_installing();
+    let can_stop =
+        matches!(status, MachineStatus::Running | MachineStatus::Starting | MachineStatus::Stopping);
+    let stop_label = if entry.state == "stopping_stalled" || entry.state == "stopping" {
+        "Force Off".into()
+    } else {
+        "Shut Down".into()
+    };
+    let can_screen = matches!(status, MachineStatus::Running | MachineStatus::Starting);
+
+    let thumb = app.thumbnails.get(&m.id).map(|bytes| png_image(bytes.clone()));
+
+    let mut banners = Vec::new();
+    if app.resolved_qemu().is_none() {
+        banners.push(OverviewBannerVm {
+            id: "missing_qemu".into(),
+            title: "QEMU not found".into(),
+            detail: "Install QEMU or pick its path in Settings before starting this machine.".into(),
+            action_label: "Open Settings…".into(),
+            action_id: "open_settings".into(),
+            is_error: true,
+        });
+    }
+    if entry.state == "failed"
+        && let Some(reason) = &entry.reason
+    {
+        banners.push(OverviewBannerVm {
+            id: "start_failed".into(),
+            title: "Machine failed to start".into(),
+            detail: reason.clone(),
+            action_label: "Go Back".into(),
+            action_id: "dismiss_failed".into(),
+            is_error: true,
+        });
+    }
+    if !busy && auto_snapshot::latest(&app.machines_dir(), &m.id).ok().flatten().is_some() {
+        banners.push(OverviewBannerVm {
+            id: "auto_snapshot".into(),
+            title: "Fallback snapshot available".into(),
+            detail:
+                "If a recent change broke startup, revert to the automatic snapshot taken before the change."
+                    .into(),
+            action_label: "Go Back to Snapshot".into(),
+            action_id: "revert_auto_snapshot".into(),
+            is_error: false,
+        });
+    }
+
+    let mut activity = Vec::new();
+    if entry.state == "stopping_stalled" {
+        activity.push("Shutdown is taking longer than expected — use Force Off if needed.".into());
+    } else if entry.state == "starting"
+        && entry.starting_since.is_some_and(|t| t.elapsed() > Duration::from_secs(12))
+    {
+        activity.push("Taking longer than usual to boot…".into());
+    }
+
+    let mem_gb = (m.memory_mb as f64 / 1024.0).round().max(1.0) as u64;
+    let account = entry.install.as_ref().map(|i| i.account.as_str()).unwrap_or("");
+    let credentials = app
+        .revealed_credentials
+        .get(&m.id)
+        .map(|password| CredentialsVm { user: account.to_string(), password: password.clone() });
+
+    let telem_rss = app
+        .telemetry
+        .as_ref()
+        .and_then(|snap| snap.machines.iter().find(|t| t.id == m.id))
+        .and_then(|t| t.resident_memory_bytes);
+
+    let net_mode = match m.network.mode {
+        network::NetworkMode::Nat => "Shared (NAT)",
+        network::NetworkMode::None => "Disconnected",
+        network::NetworkMode::Bridged => "Bridged",
+    };
+    let mut ssh_lines = Vec::new();
+    let user = if !account.is_empty() { account } else { "user" };
+    for fw in &m.network.forwards {
+        if fw.guest == 22 {
+            ssh_lines
+                .push((format!("SSH (port {})", fw.host), format!("ssh -p {} {user}@127.0.0.1", fw.host)));
+        }
+    }
+    let has_rdp = is_windows && m.remote_desktop == Some(true);
+    let access_summary = if has_rdp && !ssh_lines.is_empty() {
+        "RDP & SSH".into()
+    } else if has_rdp {
+        "Remote Desktop".into()
+    } else if !ssh_lines.is_empty() {
+        "SSH Enabled".into()
+    } else {
+        "Local Screen".into()
+    };
+
+    let install_view = entry
+        .install
+        .as_ref()
+        .filter(|i| i.state != InstallPhase::Cancelled && !app.seen_installs.contains(&m.id))
+        .map(|i| build_install_vm(app, m.name.as_str(), i));
+
+    MachineVm {
+        id: m.id.clone(),
+        name: m.name.clone(),
+        system_label: if is_windows { "Windows".into() } else { "Linux".into() },
+        short_tag: if is_windows { "WIN".into() } else { "LNX".into() },
+        is_windows,
+        status: status.clone(),
+        can_start,
+        can_stop,
+        stop_label,
+        can_screen,
+        can_rdp: has_rdp && status == MachineStatus::Running,
+        rdp_note: if has_rdp { "Connect on port 3389".into() } else { String::new() },
+        ssh_lines,
+        credentials,
+        no_account: account.is_empty(),
+        graphics_summary: m.guest_graphics.clone().unwrap_or_else(|| "Guarded Metal / PVG".into()),
+        compute_summary: format!("{} cores · {} GB RAM", m.cores, mem_gb),
+        compute_detail: format!("{} MB allocated", m.memory_mb),
+        network_summary: net_mode.into(),
+        network_detail: format!("{} port forward(s)", m.network.forwards.len()),
+        access_summary,
+        access_detail: if !account.is_empty() { format!("Account: {account}") } else { String::new() },
+        preview_image: thumb,
+        can_delete: !busy,
+        activity_lines: activity,
+        overview_banners: banners,
+        resource_monitor: build_resource_monitor(app, telem_rss),
+        install_view,
+        ..MachineVm::default()
+    }
+}
+
+fn build_resource_monitor(app: &App, vm_rss_bytes: Option<u64>) -> Option<ResourceMonitorVm> {
+    let gpu = app.gpu_info.as_ref()?;
+    let gpu_mem = if gpu.recommended_working_set_bytes > 0 {
+        format!(
+            "{:.1} / {:.1} GB",
+            gpu.current_allocated_bytes as f64 / 1e9,
+            gpu.recommended_working_set_bytes as f64 / 1e9
+        )
+    } else {
+        format!("{:.1} GB", gpu.current_allocated_bytes as f64 / 1e9)
+    };
+    let host_mem = match &app.telemetry {
+        Some(snap) if snap.host_total_memory_bytes > 0 => {
+            let used = snap.host_total_memory_bytes.saturating_sub(snap.host_available_memory_bytes);
+            format!("{:.1} / {:.0} GB", used as f64 / 1e9, snap.host_total_memory_bytes as f64 / 1e9)
+        }
+        _ => "—".into(),
+    };
+    let pvg_memory = vm_rss_bytes.map(|b| format!("{:.0} MB VM RSS", b as f64 / (1024.0 * 1024.0)));
+    Some(ResourceMonitorVm {
+        gpu_name: gpu.name.clone(),
+        gpu_memory: gpu_mem,
+        host_memory: host_mem,
+        pvg_memory,
+    })
+}
+
+fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> InstallProgressVm {
+    let password = if !info.account.is_empty() {
+        let service = crate::shell::prefs::keychain_service(app.custom_support_dir);
+        app.shell.keychain_read(service, &info.account)
+    } else {
+        None
+    };
+
+    let phase = match info.state {
+        InstallPhase::Running => InstallProgressPhase::Running,
+        InstallPhase::Failed => {
+            let mut choices = Vec::new();
+            let mut code = None;
+            if let Some(f) = &info.failure {
+                code = f.code.clone();
+                if f.choices.contains(&Choice::TryAgain) {
+                    choices.push(("try_again".into(), "Try Again".into()));
+                }
+                if f.choices.contains(&Choice::ChooseInstaller) {
+                    choices.push(("choose_installer".into(), "Choose Installer…".into()));
+                }
+                if f.choices.contains(&Choice::OpenWithoutDriver) {
+                    choices.push(("open_without_driver".into(), "Open Without Driver".into()));
+                }
+            }
+            InstallProgressPhase::Failed { code, choices }
+        }
+        InstallPhase::Done | InstallPhase::Cancelled => InstallProgressPhase::Done {
+            account: info.account.clone(),
+            password,
+            test_mode_note: app.custom_support_dir,
+        },
+    };
+
+    let mut percent_sum = 0.0f64;
+    let mut step_count = 0usize;
+    let steps = info
+        .steps
+        .iter()
+        .filter_map(|s| {
+            let label = s.step.label(info.guest)?;
+            step_count += 1;
+            percent_sum += if s.status == StepStatus::Done {
+                1.0
+            } else if s.status == StepStatus::Running {
+                s.progress.fraction.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let state = match s.status {
+                StepStatus::Done | StepStatus::Skipped => "done",
+                StepStatus::Running => "active",
+                StepStatus::Failed => "failed",
+                StepStatus::Pending => "pending",
+            }
+            .to_string();
+            let detail = match s.status {
+                StepStatus::Done => "Done".into(),
+                StepStatus::Skipped => "Skipped".into(),
+                StepStatus::Failed => "Failed".into(),
+                StepStatus::Pending => "Waiting".into(),
+                StepStatus::Running => format!("{}%", (s.progress.fraction * 100.0).round() as u64),
+            };
+            Some(InstallStepVm { label, detail, state })
+        })
+        .collect();
+
+    let pct = if step_count > 0 {
+        Some(((percent_sum / step_count as f64) * 100.0).round().clamp(0.0, 100.0) as u8)
+    } else {
+        None
+    };
+
+    let subtitle = match info.state {
+        InstallPhase::Failed => {
+            info.failure.as_ref().map(|f| f.reason.clone()).unwrap_or_else(|| "Install failed.".into())
+        }
+        InstallPhase::Done => "Installation finished and the machine is ready.".into(),
+        _ => info
+            .quiet_minutes
+            .map(|m| format!("Installer active (no disk writes for {m} min — still running)"))
+            .unwrap_or_else(|| "Installing guest system…".into()),
+    };
+
+    InstallProgressVm {
+        phase,
+        title: format!("Installing {machine_name}"),
+        subtitle,
+        percent: pct,
+        steps,
+        can_cancel: info.state == InstallPhase::Running,
+        can_watch_screen: info.state == InstallPhase::Running,
+    }
+}

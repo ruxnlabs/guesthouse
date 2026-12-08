@@ -50,9 +50,13 @@ check() { # DESCRIPTION, then a command
 helpers=$app/Contents/Helpers
 qemu=$helpers/qemu-system-aarch64
 
-for program in qemu-system-aarch64 guesthouse-pvg-host rmhost; do
+for program in qemu-system-aarch64 guesthouse-pvg-host rmhost guesthouse-screen; do
     check "$program is in Contents/Helpers" test -x "$helpers/$program"
 done
+check "main executable is arm64 Mach-O without SwiftUI" sh -c '
+    bin="$1/Contents/MacOS/Guesthouse"
+    test -x "$bin" && file -b "$bin" | grep -q "Mach-O.*arm64" && ! otool -L "$bin" | grep -q "SwiftUI"
+' sh "$app"
 check "QEMU's firmware is in Contents/Resources/qemu" test -s "$app/Contents/Resources/qemu/edk2-aarch64-code.fd" -a -s "$app/Contents/Resources/qemu/edk2-aarch64-vars.fd"
 check "the framebuffer option ROM is in Contents/Resources/qemu, a whole number of 16 KiB" \
     test -s "$app/Contents/Resources/qemu/pvgfb.rom" -a "$(( $(wc -c <"$app/Contents/Resources/qemu/pvgfb.rom") % 16384 ))" -eq 0
@@ -84,13 +88,27 @@ allowed='com.apple.security.hypervisor'
 case $app_identity in adhoc*) allowed="$allowed\\|com.apple.security.cs.disable-library-validation" ;; esac
 other=$(entitlements_of "$qemu" | grep -o '<key>[^<]*</key>' | grep -vc "$allowed" || true)
 [ "$other" = 0 ] && echo "ok: QEMU has no other entitlement" || { echo "FAIL: QEMU has $other other entitlements"; failed=1; }
-for program in guesthouse-pvg-host rmhost; do
+case $app_identity in
+    adhoc*)
+        pvg_other=$(entitlements_of "$helpers/guesthouse-pvg-host" | grep -o '<key>[^<]*</key>' | grep -vc 'com.apple.security.cs.disable-library-validation' || true)
+        [ "$pvg_other" = 0 ] && echo "ok: guesthouse-pvg-host has only the adhoc library-validation entitlement" || { echo "FAIL: guesthouse-pvg-host has unexpected entitlements"; failed=1; }
+        ;;
+    *)
+        if [ -z "$(entitlements_of "$helpers/guesthouse-pvg-host" | grep -o '<key>[^<]*</key>' || true)" ]; then
+            echo "ok: guesthouse-pvg-host has no entitlements"
+        else
+            echo "FAIL: guesthouse-pvg-host has entitlements"; failed=1
+        fi
+        ;;
+esac
+for program in rmhost guesthouse-screen; do
     if [ -z "$(entitlements_of "$helpers/$program" | grep -o '<key>[^<]*</key>' || true)" ]; then
         echo "ok: $program has no entitlements"
     else
         echo "FAIL: $program has entitlements"; failed=1
     fi
 done
+check "guesthouse-screen has its own identity" sh -c 'codesign -dv "$1" 2>&1 | grep -q "^Identifier=com.ruxn.guesthouse.screen$"' sh "$helpers/guesthouse-screen"
 
 check "the bundled QEMU starts and has the pvg-fwd device" sh -c '"$1" -device help | grep -q "\"pvg-fwd\""' sh "$qemu"
 check "the graphics process says --frames" sh -c '"$1" 2>&1 | grep -q -- --frames' sh "$helpers/guesthouse-pvg-host"

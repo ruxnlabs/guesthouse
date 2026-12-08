@@ -36,10 +36,10 @@ jobs:
           xcodebuild -version
       - name: Install XcodeGen
         run: brew install xcodegen
-      - name: Test the core
-        run: cargo test --locked -p guesthouse-host-mac
-      - name: Clippy on the core
-        run: cargo clippy --locked -p guesthouse-host-mac --all-targets -- -D warnings
+      - name: Test the core and app
+        run: cargo test --locked -p guesthouse-host-mac -p guesthouse-ui -p guesthouse-app-mac
+      - name: Clippy on the core and app
+        run: cargo clippy --locked -p guesthouse-host-mac -p guesthouse-ui -p guesthouse-app-mac --all-targets -- -D warnings
       # The runner has 14 GB of disk, so the test build is cleared before the app's.
       - name: Make room
         run: cargo clean

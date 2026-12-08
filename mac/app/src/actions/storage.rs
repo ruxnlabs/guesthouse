@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Storage actions: disk grow, extra disks, APFS snapshots, Duplicate, Throwaway, Export/Import.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::thread;
+
+use guesthouse_core::snapshots::Shown as SnapshotShown;
+use guesthouse_core::{auto_snapshot, carry, create, duplicate, extra_disks, snapshots, throwaway};
+use guesthouse_ui::areas::storage::{StorageAction, StorageAsk, StorageField};
+use guesthouse_ui::{FileFilter, PathKind, PathRequest};
+
+use crate::app::App;
+use crate::app::message::AppMsg;
+
+#[derive(Default)]
+pub struct StorageState {
+    pub explained: Option<String>,
+    pub snapshots: HashMap<String, Vec<SnapshotShown>>,
+    pub asking: Option<(String, StorageAsk)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathFor {
+    AttachDisk(String),
+    NewDiskFolder(String),
+    ExportBundle(String),
+    ImportBundle,
+}
+
+/// Refreshes APFS snapshot listings synchronously or for the selected machine.
+pub fn refresh_snapshots(app: &mut App, machine_id: &str) {
+    let dir = app.machines_dir();
+    if let Ok(list) = snapshots::list(&dir, machine_id) {
+        app.areas.storage.snapshots.insert(machine_id.to_string(), list);
+    }
+}
+
+pub fn act(app: &mut App, action: StorageAction) {
+    if matches!(action, StorageAction::Import) {
+        app.choose_paths(
+            PathRequest {
+                title: Some("Import Machine (.guesthouse)".into()),
+                filters: vec![FileFilter {
+                    name: "Guesthouse Machine".into(),
+                    suffixes: vec!["guesthouse".into()],
+                }],
+                ..PathRequest::new(
+                    0,
+                    PathKind::Open { folders: false, multiple: false, accept: Some("Import".into()) },
+                )
+            },
+            super::PathFor::Storage(PathFor::ImportBundle),
+        );
+        return;
+    }
+
+    let Some(entry) = app.current().cloned() else {
+        return;
+    };
+    let id = entry.machine.id.clone();
+
+    match action {
+        StorageAction::Explain(key) => {
+            app.areas.storage.explained =
+                if app.areas.storage.explained.as_deref() == Some(&key) { None } else { Some(key) };
+        }
+        StorageAction::AskGrowDisk => {
+            let cur_gb =
+                (std::fs::metadata(std::path::Path::new(&entry.machine.folder).join(&entry.machine.disk))
+                    .map(|m| m.len() / (1024 * 1024 * 1024))
+                    .unwrap_or(64)
+                    + 16)
+                    .clamp(16, 4096) as u32;
+            app.areas.storage.asking =
+                Some((id, StorageAsk::Grow { path: None, smallest: 16, size: cur_gb.to_string() }));
+        }
+        StorageAction::AddDisk => {
+            let folder = entry.machine.disk_folder.clone().unwrap_or_else(|| entry.machine.folder.clone());
+            app.areas.storage.asking = Some((id, StorageAsk::AddDisk { size: "40".into(), folder }));
+        }
+        StorageAction::ChooseDiskFolder => {
+            app.choose_paths(
+                PathRequest::new(
+                    0,
+                    PathKind::Open { folders: true, multiple: false, accept: Some("Select Folder".into()) },
+                ),
+                super::PathFor::Storage(PathFor::NewDiskFolder(id)),
+            );
+        }
+        StorageAction::CreateDisk => confirm_ask(app, &id),
+        StorageAction::AttachDisk => {
+            app.areas.storage.asking = None;
+            app.choose_paths(
+                PathRequest::new(
+                    0,
+                    PathKind::Open { folders: false, multiple: false, accept: Some("Attach".into()) },
+                ),
+                super::PathFor::Storage(PathFor::AttachDisk(id)),
+            );
+        }
+        StorageAction::AskRemoveDisk(path) => {
+            app.areas.storage.asking = Some((id, StorageAsk::RemoveDisk { path }));
+        }
+        StorageAction::RemoveDisk { delete } => {
+            if let Some((_, StorageAsk::RemoveDisk { path })) = app.areas.storage.asking.take()
+                && let Some(idx) = entry.machine.extra_disks.iter().position(|d| d.path == path)
+            {
+                let res = extra_disks::detach_disk(&app.machines_dir(), &id, idx, delete);
+                finish_sync(app, "Remove Extra Disk", res);
+            }
+        }
+        StorageAction::TakeSnapshot => {
+            app.areas.storage.asking = Some((id, StorageAsk::TakeSnapshot { name: "Checkpoint".into() }));
+        }
+        StorageAction::AskGoBack(tag) => {
+            app.areas.storage.asking = Some((
+                id,
+                StorageAsk::GoBack {
+                    tag,
+                    title: "Revert to Snapshot?".into(),
+                    body: "Replaces the current disk and firmware state with this snapshot.".into(),
+                },
+            ));
+        }
+        StorageAction::AskDeleteSnapshot(tag) => {
+            app.areas.storage.asking = Some((
+                id,
+                StorageAsk::DeleteSnapshot {
+                    tag,
+                    title: "Delete Snapshot?".into(),
+                    body: "Removes this snapshot permanently.".into(),
+                },
+            ));
+        }
+        StorageAction::ToggleAutoSnapshot => {
+            let res = auto_snapshot::set_enabled(&app.machines_dir(), &id, !entry.machine.auto_snapshot);
+            finish_sync(app, "Auto Snapshot", res);
+        }
+        StorageAction::Duplicate => {
+            app.areas.storage.asking = Some((
+                id,
+                StorageAsk::Duplicate {
+                    name: format!("{} Copy", entry.machine.name),
+                    cost: Some("Uses APFS clone (minimal extra disk space initially).".into()),
+                    throwaway: false,
+                    throwaway_locked: false,
+                    delete: false,
+                },
+            ));
+        }
+        StorageAction::ToggleCopyThrowaway => {
+            if let Some((_, StorageAsk::Duplicate { throwaway, .. })) = &mut app.areas.storage.asking {
+                *throwaway = !*throwaway;
+            }
+        }
+        StorageAction::ToggleCopyDelete => {
+            if let Some((_, StorageAsk::Duplicate { delete, .. })) = &mut app.areas.storage.asking {
+                *delete = !*delete;
+            }
+        }
+        StorageAction::ToggleThrowaway => {
+            let res = throwaway::set_enabled(&app.machines_dir(), &id, !entry.machine.throwaway);
+            finish_sync(app, "Throwaway Mode", res);
+        }
+        StorageAction::Export => {
+            app.choose_paths(
+                PathRequest {
+                    title: Some("Export Machine Bundle".into()),
+                    filters: vec![FileFilter {
+                        name: "Guesthouse Machine".into(),
+                        suffixes: vec!["guesthouse".into()],
+                    }],
+                    ..PathRequest::new(
+                        0,
+                        PathKind::Save {
+                            folder: std::env::var_os("HOME")
+                                .map(PathBuf::from)
+                                .unwrap_or_else(|| PathBuf::from("/tmp")),
+                            name: Some(format!("{}.guesthouse", entry.machine.name)),
+                        },
+                    )
+                },
+                super::PathFor::Storage(PathFor::ExportBundle(id)),
+            );
+        }
+        StorageAction::Confirm => confirm_ask(app, &id),
+        StorageAction::Cancel => app.areas.storage.asking = None,
+        _ => {}
+    }
+}
+
+fn confirm_ask(app: &mut App, id: &str) {
+    let Some((_, ask)) = app.areas.storage.asking.take() else {
+        return;
+    };
+    let machines_dir = app.machines_dir();
+    let machine_id = id.to_string();
+    let tx = app.tx.clone();
+    match ask {
+        StorageAsk::Grow { size, .. } => {
+            if let Ok(gb) = size.trim().parse::<u64>() {
+                let res = create::grow_disk(&machines_dir, &machine_id, gb).map(|_| ());
+                finish_sync(app, "Grow Disk", res);
+            } else {
+                app.set_toast("Enter a valid disk size in GiB", true);
+            }
+        }
+        StorageAsk::AddDisk { size, folder } => {
+            let Ok(gb) = size.trim().parse::<u64>() else {
+                app.set_toast("Enter a valid disk size in GiB", true);
+                return;
+            };
+            let folder_path = (!folder.trim().is_empty()).then(|| PathBuf::from(folder));
+            let res = extra_disks::create_disk(&machines_dir, &machine_id, gb, folder_path.as_deref(), None)
+                .map(|_| ());
+            finish_sync(app, "Add Extra Disk", res);
+        }
+        StorageAsk::TakeSnapshot { name } => {
+            let now = auto_snapshot::unix_now();
+            thread::Builder::new()
+                .name("take-snapshot".into())
+                .spawn(move || {
+                    let res = snapshots::take(&machines_dir, &machine_id, &name, now)
+                        .map(|_| Some(format!("Snapshot '{name}' taken")));
+                    let _ = tx.send(AppMsg::JobFinished {
+                        label: "Snapshot".into(),
+                        machine: Some(machine_id),
+                        install_info: None,
+                        result: res,
+                    });
+                })
+                .ok();
+        }
+        StorageAsk::GoBack { tag, .. } => {
+            if let Ok(snap_id) = tag.parse::<u64>() {
+                let res = snapshots::go_back(&machines_dir, &machine_id, snap_id);
+                finish_sync(app, "Revert Snapshot", res);
+                refresh_snapshots(app, id);
+            }
+        }
+        StorageAsk::DeleteSnapshot { tag, .. } => {
+            if let Ok(snap_id) = tag.parse::<u64>() {
+                let res = snapshots::delete(&machines_dir, &machine_id, snap_id);
+                finish_sync(app, "Delete Snapshot", res);
+                refresh_snapshots(app, id);
+            }
+        }
+        StorageAsk::Duplicate { name, throwaway, .. } => {
+            thread::Builder::new()
+                .name("duplicate-vm".into())
+                .spawn(move || {
+                    let res = duplicate::duplicate(&machines_dir, &machine_id, &name, throwaway)
+                        .map(|new_id| Some(format!("Duplicated as '{new_id}'")));
+                    let _ = tx.send(AppMsg::JobFinished {
+                        label: "Duplicate".into(),
+                        machine: None,
+                        install_info: None,
+                        result: res,
+                    });
+                })
+                .ok();
+        }
+        _ => {}
+    }
+}
+
+fn finish_sync(app: &mut App, label: &str, res: Result<(), String>) {
+    match res {
+        Ok(()) => {
+            app.set_toast(format!("{label} updated"), false);
+            app.reload_machines();
+        }
+        Err(e) => app.set_toast(e, true),
+    }
+}
+
+pub fn set_field(app: &mut App, field: StorageField, value: String) {
+    let Some((_, ask)) = &mut app.areas.storage.asking else {
+        return;
+    };
+    match (field, ask) {
+        (StorageField::GrowSize, StorageAsk::Grow { size, .. }) => *size = value,
+        (StorageField::DiskSize, StorageAsk::AddDisk { size, .. }) => *size = value,
+        (StorageField::SnapshotName, StorageAsk::TakeSnapshot { name }) => *name = value,
+        (StorageField::CopyName, StorageAsk::Duplicate { name, .. }) => *name = value,
+        _ => {}
+    }
+}
+
+pub fn chosen_path(app: &mut App, target: PathFor, paths: Vec<PathBuf>) {
+    let Some(first) = paths.into_iter().next() else {
+        return;
+    };
+    let machines_dir = app.machines_dir();
+    let tx = app.tx.clone();
+    match target {
+        PathFor::NewDiskFolder(id) => {
+            if let Some((m, StorageAsk::AddDisk { folder, .. })) = &mut app.areas.storage.asking
+                && m == &id
+            {
+                *folder = first.to_string_lossy().into_owned();
+            }
+        }
+        PathFor::AttachDisk(id) => {
+            let res = extra_disks::attach_disk(&machines_dir, &id, &first, false, None).map(|_| ());
+            finish_sync(app, "Attach Extra Disk", res);
+        }
+        PathFor::ExportBundle(id) => {
+            thread::Builder::new()
+                .name("export-bundle".into())
+                .spawn(move || {
+                    let res = carry::export(&machines_dir, &id, &first)
+                        .map(|()| Some(format!("Exported to {}", first.display())));
+                    let _ = tx.send(AppMsg::JobFinished {
+                        label: "Export".into(),
+                        machine: Some(id),
+                        install_info: None,
+                        result: res,
+                    });
+                })
+                .ok();
+        }
+        PathFor::ImportBundle => {
+            thread::Builder::new()
+                .name("import-bundle".into())
+                .spawn(move || {
+                    let res = carry::import(&machines_dir, &first, None, None)
+                        .map(|new_id| Some(format!("Imported '{new_id}'")));
+                    let _ = tx.send(AppMsg::JobFinished {
+                        label: "Import".into(),
+                        machine: None,
+                        install_info: None,
+                        result: res,
+                    });
+                })
+                .ok();
+        }
+    }
+}

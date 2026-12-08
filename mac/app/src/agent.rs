@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Connection to `guesthouse-agent` over Unix socket (dev/isolated) or XPC (signed bundle).
+
+use std::collections::HashMap;
+use std::io::{BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use guesthouse_basics::capped_line::read_capped_line;
+use guesthouse_core::agent_build::{self, Identity};
+use guesthouse_core::install::state::InstallInfo;
+use guesthouse_core::protocol::{self, MachineState, Op, Request, Response, ShareInfo};
+use guesthouse_core::tools;
+use serde::Deserialize;
+
+use crate::app::message::AppMsg;
+use crate::args::{AgentMode, LaunchOptions};
+use crate::shell::native::{gh_mac_xpc_close, gh_mac_xpc_connect, gh_mac_xpc_peer_pid, gh_mac_xpc_send};
+use crate::shell::{AgentRegistration, Shell};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentTransport {
+    Socket,
+    Xpc,
+}
+
+/// Incoming state or reply decoded from one JSON line off the agent wire.
+#[derive(Debug, Clone)]
+pub enum AgentPacket {
+    State(MachineState),
+    Share(ShareInfo),
+    Install(InstallInfo),
+    Reply(Arc<Response>),
+}
+
+/// Lifecycle and payload events delivered from the agent worker to `App`.
+#[derive(Debug, Clone)]
+pub enum AgentEvent {
+    Connected { transport: AgentTransport, peer_pid: Option<i32> },
+    Packet(Box<AgentPacket>),
+    NeedsApproval,
+    Disconnected { why: String },
+}
+
+#[derive(Deserialize)]
+struct WireProbe {
+    event: Option<String>,
+    ok: Option<bool>,
+}
+
+/// Parses one JSON line emitted by `guesthouse-agent`.
+pub fn parse_agent_line(line: &str) -> Result<AgentPacket, String> {
+    let trimmed = line.trim();
+    let probe: WireProbe = serde_json::from_str(trimmed).map_err(|e| format!("bad agent JSON: {e}"))?;
+    if let Some(ev) = probe.event.as_deref() {
+        return match ev {
+            "state" => {
+                #[derive(Deserialize)]
+                struct StateEvt {
+                    #[serde(flatten)]
+                    state: MachineState,
+                }
+                let parsed: StateEvt =
+                    serde_json::from_str(trimmed).map_err(|e| format!("bad state event: {e}"))?;
+                Ok(AgentPacket::State(parsed.state))
+            }
+            "share" => {
+                let share: ShareInfo =
+                    serde_json::from_str(trimmed).map_err(|e| format!("bad share event: {e}"))?;
+                Ok(AgentPacket::Share(share))
+            }
+            "install" => {
+                let inst: InstallInfo =
+                    serde_json::from_str(trimmed).map_err(|e| format!("bad install event: {e}"))?;
+                Ok(AgentPacket::Install(inst))
+            }
+            other => Err(format!("unknown agent event '{other}'")),
+        };
+    }
+    if probe.ok.is_some() {
+        let resp: Response = serde_json::from_str(trimmed).map_err(|e| format!("bad agent response: {e}"))?;
+        return Ok(AgentPacket::Reply(Arc::new(resp)));
+    }
+    Err("unrecognized agent packet".into())
+}
+
+static NEXT_XPC_TOKEN: AtomicU64 = AtomicU64::new(1);
+static XPC_ROUTES: LazyLock<Mutex<HashMap<u64, Sender<AppMsg>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+extern "C" fn xpc_on_line(ctx: *mut std::os::raw::c_void, line: *const std::os::raw::c_char) {
+    let token = ctx as usize as u64;
+    let tx = XPC_ROUTES.lock().ok().and_then(|m| m.get(&token).cloned());
+    let Some(tx) = tx else { return };
+    if line.is_null() {
+        return;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(line) }.to_string_lossy();
+    if let Ok(pkt) = parse_agent_line(&text) {
+        let _ = tx.send(AppMsg::Agent(AgentEvent::Packet(Box::new(pkt))));
+    }
+}
+
+extern "C" fn xpc_on_close(ctx: *mut std::os::raw::c_void) {
+    let token = ctx as usize as u64;
+    let tx = XPC_ROUTES.lock().ok().and_then(|mut m| m.remove(&token));
+    if let Some(tx) = tx {
+        let _ =
+            tx.send(AppMsg::Agent(AgentEvent::Disconnected { why: "agent XPC connection closed".into() }));
+    }
+}
+
+enum OutboundCmd {
+    Send(String),
+    Reconnect,
+    Shutdown,
+}
+
+/// Async handle to `guesthouse-agent`.
+pub struct AgentClient {
+    transport: AgentTransport,
+    next_id: AtomicU64,
+    cmd_tx: Sender<OutboundCmd>,
+    app_identity: Option<Identity>,
+}
+
+impl AgentClient {
+    /// Decides transport (`Socket` vs `Xpc`) and spawns the background agent worker thread.
+    pub fn start(
+        opts: &LaunchOptions,
+        support_dir: PathBuf,
+        custom_support_dir: bool,
+        shell: Arc<dyn Shell>,
+        msg_tx: Sender<AppMsg>,
+    ) -> Self {
+        let transport = choose_transport(opts, custom_support_dir, shell.as_ref());
+        let bundle = shell.bundle_info();
+        let app_identity =
+            agent_build::identity_of(Path::new(&bundle.exe_path), &bundle.version, &bundle.build);
+        let fake_agent =
+            opts.fake_agent.clone().or_else(|| std::env::var_os("GUESTHOUSE_AGENT_BIN").map(PathBuf::from));
+        let (cmd_tx, cmd_rx) = mpsc::channel::<OutboundCmd>();
+
+        thread::Builder::new()
+            .name("agent-client".into())
+            .spawn(move || {
+                run_worker(transport, support_dir, fake_agent, shell, msg_tx, cmd_rx);
+            })
+            .expect("spawn agent-client thread");
+
+        Self { transport, next_id: AtomicU64::new(1), cmd_tx, app_identity }
+    }
+
+    pub fn transport(&self) -> AgentTransport {
+        self.transport
+    }
+
+    pub fn app_identity(&self) -> Option<&Identity> {
+        self.app_identity.as_ref()
+    }
+
+    /// Encodes and enqueues a `protocol::Op`, returning the assigned request `id`.
+    pub fn send(&self, op: Op) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let req = Request { v: protocol::VERSION, id, op };
+        if let Ok(line) = serde_json::to_string(&req) {
+            let _ = self.cmd_tx.send(OutboundCmd::Send(line));
+        }
+        id
+    }
+
+    /// Triggers an immediate reconnect (e.g. after retiring a mismatched agent).
+    pub fn reconnect(&self) {
+        let _ = self.cmd_tx.send(OutboundCmd::Reconnect);
+    }
+
+    /// Gracefully stops the background worker on app exit.
+    pub fn shutdown(&self) {
+        let _ = self.cmd_tx.send(OutboundCmd::Shutdown);
+    }
+}
+
+pub fn choose_transport(opts: &LaunchOptions, custom_support_dir: bool, shell: &dyn Shell) -> AgentTransport {
+    if opts.agent_mode == Some(AgentMode::Socket)
+        || opts.fake_agent.is_some()
+        || custom_support_dir
+        || std::env::var("GUESTHOUSE_AGENT").ok().as_deref() == Some("socket")
+        || !shell.is_signed_build()
+    {
+        return AgentTransport::Socket;
+    }
+    if opts.agent_mode == Some(AgentMode::Xpc) {
+        return AgentTransport::Xpc;
+    }
+    AgentTransport::Xpc
+}
+
+fn run_worker(
+    transport: AgentTransport,
+    support_dir: PathBuf,
+    fake_agent: Option<PathBuf>,
+    shell: Arc<dyn Shell>,
+    msg_tx: Sender<AppMsg>,
+    cmd_rx: mpsc::Receiver<OutboundCmd>,
+) {
+    let mut backoff = Duration::from_millis(250);
+    loop {
+        if let Ok(OutboundCmd::Shutdown) = cmd_rx.try_recv() {
+            return;
+        }
+        let result = match transport {
+            AgentTransport::Socket => {
+                run_socket_session(&support_dir, fake_agent.as_deref(), &msg_tx, &cmd_rx)
+            }
+            AgentTransport::Xpc => run_xpc_session(shell.as_ref(), &msg_tx, &cmd_rx),
+        };
+        match result {
+            SessionEnd::Shutdown => return,
+            SessionEnd::RetryImmediately => {
+                backoff = Duration::from_millis(250);
+            }
+            SessionEnd::Disconnected(why) => {
+                let _ = msg_tx.send(AppMsg::Agent(AgentEvent::Disconnected { why }));
+                let deadline = Instant::now() + backoff;
+                while Instant::now() < deadline {
+                    match cmd_rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(OutboundCmd::Shutdown) => return,
+                        Ok(OutboundCmd::Reconnect) => break,
+                        _ => {}
+                    }
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(3));
+            }
+        }
+    }
+}
+
+enum SessionEnd {
+    Shutdown,
+    RetryImmediately,
+    Disconnected(String),
+}
+
+fn run_socket_session(
+    support_dir: &Path,
+    fake_agent: Option<&Path>,
+    msg_tx: &Sender<AppMsg>,
+    cmd_rx: &mpsc::Receiver<OutboundCmd>,
+) -> SessionEnd {
+    let sock = support_dir.join("agent.sock");
+    let stream = match UnixStream::connect(&sock) {
+        Ok(s) => s,
+        Err(_) => {
+            if let Err(err) = spawn_socket_agent(support_dir, fake_agent) {
+                return SessionEnd::Disconnected(err);
+            }
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut connected = None;
+            while Instant::now() < deadline {
+                if let Ok(s) = UnixStream::connect(&sock) {
+                    connected = Some(s);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(75));
+            }
+            match connected {
+                Some(s) => s,
+                None => return SessionEnd::Disconnected("timed out waiting for agent.sock".into()),
+            }
+        }
+    };
+
+    let Ok(mut writer) = stream.try_clone() else {
+        return SessionEnd::Disconnected("failed to clone socket stream".into());
+    };
+    let (reader_stop_tx, reader_stop_rx) = mpsc::channel::<()>();
+    let tx_clone = msg_tx.clone();
+    let reader_handle = thread::Builder::new().name("agent-sock-rx".into()).spawn(move || {
+        let mut reader = BufReader::new(stream);
+        loop {
+            match read_capped_line(&mut reader, 4 * 1024 * 1024) {
+                Ok(None) => {
+                    let _ = tx_clone
+                        .send(AppMsg::Agent(AgentEvent::Disconnected { why: "agent socket EOF".into() }));
+                    break;
+                }
+                Ok(Some(line)) => {
+                    if let Ok(pkt) = parse_agent_line(&line) {
+                        let _ = tx_clone.send(AppMsg::Agent(AgentEvent::Packet(Box::new(pkt))));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx_clone.send(AppMsg::Agent(AgentEvent::Disconnected {
+                        why: format!("agent socket read error: {e}"),
+                    }));
+                    break;
+                }
+            }
+            if reader_stop_rx.try_recv().is_ok() {
+                break;
+            }
+        }
+    });
+
+    let _ = msg_tx
+        .send(AppMsg::Agent(AgentEvent::Connected { transport: AgentTransport::Socket, peer_pid: None }));
+
+    // Ask for initial snapshot immediately.
+    let list_req = serde_json::to_string(&Request { v: protocol::VERSION, id: 0, op: Op::List }).unwrap();
+    let _ = writeln!(writer, "{list_req}");
+    let _ = writer.flush();
+
+    loop {
+        match cmd_rx.recv_timeout(Duration::from_millis(150)) {
+            Ok(OutboundCmd::Send(line)) => {
+                if writeln!(writer, "{line}").is_err() || writer.flush().is_err() {
+                    let _ = reader_stop_tx.send(());
+                    if let Ok(h) = reader_handle {
+                        let _ = h.join();
+                    }
+                    return SessionEnd::Disconnected("agent socket write failed".into());
+                }
+            }
+            Ok(OutboundCmd::Reconnect) => {
+                let _ = reader_stop_tx.send(());
+                let _ = writer.shutdown(std::net::Shutdown::Both);
+                if let Ok(h) = reader_handle {
+                    let _ = h.join();
+                }
+                return SessionEnd::RetryImmediately;
+            }
+            Ok(OutboundCmd::Shutdown) => {
+                let _ = reader_stop_tx.send(());
+                let _ = writer.shutdown(std::net::Shutdown::Both);
+                if let Ok(h) = reader_handle {
+                    let _ = h.join();
+                }
+                return SessionEnd::Shutdown;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(ref h) = reader_handle
+                    && h.is_finished()
+                {
+                    return SessionEnd::Disconnected("agent socket closed".into());
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return SessionEnd::Shutdown,
+        }
+    }
+}
+
+fn run_xpc_session(
+    shell: &dyn Shell,
+    msg_tx: &Sender<AppMsg>,
+    cmd_rx: &mpsc::Receiver<OutboundCmd>,
+) -> SessionEnd {
+    match shell.register_launch_agent() {
+        AgentRegistration::Ready => {}
+        AgentRegistration::NeedsApproval => {
+            let _ = msg_tx.send(AppMsg::Agent(AgentEvent::NeedsApproval));
+            return SessionEnd::Disconnected("waiting for Login Items approval".into());
+        }
+        AgentRegistration::Failed(err) => {
+            return SessionEnd::Disconnected(format!("LaunchAgent registration failed: {err}"));
+        }
+    }
+
+    let token = NEXT_XPC_TOKEN.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut map) = XPC_ROUTES.lock() {
+        map.insert(token, msg_tx.clone());
+    }
+    let raw = unsafe {
+        gh_mac_xpc_connect(Some(xpc_on_line), Some(xpc_on_close), token as usize as *mut std::os::raw::c_void)
+    };
+    if raw.is_null() {
+        if let Ok(mut map) = XPC_ROUTES.lock() {
+            map.remove(&token);
+        }
+        return SessionEnd::Disconnected("XPC connect failed".into());
+    }
+
+    let pid = unsafe { gh_mac_xpc_peer_pid(raw) };
+    let _ = msg_tx.send(AppMsg::Agent(AgentEvent::Connected {
+        transport: AgentTransport::Xpc,
+        peer_pid: (pid > 0).then_some(pid),
+    }));
+
+    if let Ok(list_line) = serde_json::to_string(&Request { v: protocol::VERSION, id: 0, op: Op::List })
+        && let Ok(c) = std::ffi::CString::new(list_line)
+    {
+        unsafe { gh_mac_xpc_send(raw, c.as_ptr()) };
+    }
+
+    let end = loop {
+        match cmd_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(OutboundCmd::Send(line)) => {
+                if let Ok(c) = std::ffi::CString::new(line) {
+                    unsafe { gh_mac_xpc_send(raw, c.as_ptr()) };
+                }
+            }
+            Ok(OutboundCmd::Reconnect) => break SessionEnd::RetryImmediately,
+            Ok(OutboundCmd::Shutdown) => break SessionEnd::Shutdown,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let still_alive = XPC_ROUTES.lock().ok().is_some_and(|m| m.contains_key(&token));
+                if !still_alive {
+                    break SessionEnd::Disconnected("agent XPC invalidated".into());
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break SessionEnd::Shutdown,
+        }
+    };
+
+    if let Ok(mut map) = XPC_ROUTES.lock() {
+        map.remove(&token);
+    }
+    unsafe { gh_mac_xpc_close(raw) };
+    end
+}
+
+fn spawn_socket_agent(support_dir: &Path, fake_agent: Option<&Path>) -> Result<(), String> {
+    let bin = if let Some(path) = fake_agent {
+        path.to_path_buf()
+    } else {
+        locate_agent_binary().ok_or_else(|| "guesthouse-agent helper not found".to_string())?
+    };
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--socket")
+        .env("GUESTHOUSE_SUPPORT_DIR", support_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn().map_err(|e| format!("failed to launch {}: {e}", bin.display()))?;
+    Ok(())
+}
+
+fn locate_agent_binary() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(beside) = tools::helpers_beside(&exe) {
+            let helper = beside.join("guesthouse-agent");
+            if helper.is_file() {
+                return Some(helper);
+            }
+        }
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("guesthouse-agent");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    let app_helper = PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers/guesthouse-agent");
+    app_helper.is_file().then_some(app_helper)
+}

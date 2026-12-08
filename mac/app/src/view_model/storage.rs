@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Storage view model: main disk, APFS snapshots, extra disks, Duplicate/Throwaway/Export.
+
+use std::path::Path;
+
+use guesthouse_core::snapshots::Shown as SnapshotShown;
+use guesthouse_ui::areas::storage::{
+    AutoSnapshotVm, CopiesVm, DiskVm, ExtraDiskVm, ExtraDisksVm, SnapshotRowVm, SnapshotsVm, StorageArea,
+};
+
+use crate::app::{App, MachineEntry};
+
+pub fn fill(app: &App, entry: &MachineEntry, area: &mut StorageArea) {
+    let m = &entry.machine;
+    let off = !entry.is_busy();
+    let st = &app.areas.storage;
+    area.explained = st.explained.clone();
+
+    let disk_path = Path::new(&m.folder).join(&m.disk);
+    let file_gb =
+        std::fs::metadata(&disk_path).map(|meta| (meta.len() / (1024 * 1024 * 1024)).max(1)).unwrap_or(1);
+    let place = m.disk_folder.as_deref().unwrap_or("");
+    let subtitle = if place.is_empty() {
+        format!("{file_gb} GiB ({})", disk_path.display())
+    } else {
+        format!("{file_gb} GiB in {place}")
+    };
+    area.disk = Some(DiskVm {
+        title: "Main Disk".into(),
+        subtitle,
+        grow_shown: true,
+        can_grow: off,
+        why_not: (!off).then(|| "Shut down the machine first to grow the disk.".into()),
+    });
+
+    let extras = m
+        .extra_disks
+        .iter()
+        .map(|d| {
+            let p = Path::new(&d.path);
+            let title =
+                p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| d.path.clone());
+            ExtraDiskVm { title, path: d.path.clone(), can_grow: false, can_remove: off }
+        })
+        .collect();
+    area.extra_disks = Some(ExtraDisksVm {
+        note: "Additional virtual disks attached over NVMe.".into(),
+        disks: extras,
+        can_add: off,
+        why_not: (!off).then(|| "Shut down the machine first to change extra disks.".into()),
+    });
+
+    let snaps = st.snapshots.get(&m.id).map(|list| map_snapshots(list));
+    area.snapshots = Some(SnapshotsVm {
+        note: "APFS clone snapshots stored inside the machine folder.".into(),
+        auto: Some(AutoSnapshotVm {
+            on: m.auto_snapshot,
+            can_change: off,
+            subtitle: "Takes a fallback snapshot automatically before startup if configuration changes."
+                .into(),
+        }),
+        snapshots: snaps,
+        can_take: off,
+        why_not: (!off).then(|| "Shut down the machine before taking or reverting snapshots.".into()),
+    });
+
+    area.copies = Some(CopiesVm {
+        can: off,
+        why_not: (!off).then(|| "Shut down the machine to duplicate or export.".into()),
+        throwaway: m.throwaway,
+        clean_state_behind: None,
+    });
+
+    area.asking = st.asking.as_ref().filter(|(owner, _)| owner == &m.id).map(|(_, ask)| ask.clone());
+}
+
+fn map_snapshots(list: &[SnapshotShown]) -> Vec<SnapshotRowVm> {
+    list.iter()
+        .map(|s| {
+            let size = s
+                .own_bytes
+                .map(|b| format!(" · {:.1} MB own", b as f64 / (1024.0 * 1024.0)))
+                .unwrap_or_default();
+            SnapshotRowVm {
+                tag: s.id.to_string(),
+                name: s.name.clone(),
+                subtitle: format!("ID {}{size}", s.id),
+                automatic: s.name.starts_with("Auto"),
+            }
+        })
+        .collect()
+}

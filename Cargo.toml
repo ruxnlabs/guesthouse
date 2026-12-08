@@ -9,6 +9,7 @@ members = [
     "windows/screen",
     "windows/service",
     "windows/setup",
+    "mac/app",
     "mac/host",
     "mac/pvg-host",
     "mac/pvg-sys",

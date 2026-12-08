@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Actions for Settings (shared + Mac extras), Bug Reports, Shortcuts, Updates, and App Log.
+
+use std::path::PathBuf;
+use std::thread;
+
+use guesthouse_core::report::{self, bundle, collect};
+use guesthouse_ui::areas::dialogs::{DialogsAction, DialogsField, Key, MacUiAction};
+use guesthouse_ui::{PathKind, PathRequest};
+
+use crate::actions::library;
+use crate::app::App;
+use crate::app::message::AppMsg;
+use crate::shell::prefs::QuitBehavior;
+use crate::view_model::dialogs::OpenSheet;
+
+#[derive(Default)]
+pub struct DialogsState {
+    pub open: Option<OpenSheet>,
+    pub log_read: u64,
+    pub report_busy: bool,
+    pub report_machine: usize,
+    pub report_kind: usize,
+    pub report_serial: bool,
+    pub report_guest_logs: bool,
+    pub report_description: String,
+    pub report_contact: String,
+    pub report_saved: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathFor {
+    QemuBinary,
+    InstallInstaller(String),
+}
+
+const KINDS: [&str; 6] = ["wont-start", "crashed", "picture", "slow", "install-failed", "other"];
+
+pub fn act(app: &mut App, action: DialogsAction) {
+    match action {
+        DialogsAction::Key(key) => match key {
+            Key::NewMachine => {}
+            Key::MachineSettings => app.settings_open = true,
+            Key::Quit => {
+                if app.should_allow_close() {
+                    app.closing.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Key::Shortcuts => app.areas.dialogs.open = Some(OpenSheet::Shortcuts),
+        },
+        DialogsAction::OpenAbout => {
+            app.more_menu_open = false;
+            app.areas.dialogs.open = Some(OpenSheet::About);
+        }
+        DialogsAction::OpenShortcuts => {
+            app.more_menu_open = false;
+            app.areas.dialogs.open = Some(OpenSheet::Shortcuts);
+        }
+        DialogsAction::OpenLog => {
+            app.more_menu_open = false;
+            app.areas.dialogs.log_read += 1;
+            app.areas.dialogs.open = Some(OpenSheet::Log);
+        }
+        DialogsAction::OpenLink(link) => {
+            app.shell.open_url(link.address());
+        }
+        DialogsAction::ReportMachine(idx) => {
+            app.areas.dialogs.report_machine = idx;
+        }
+        DialogsAction::ReportKind(idx) => {
+            app.areas.dialogs.report_kind = idx.min(KINDS.len() - 1);
+        }
+        DialogsAction::ToggleGuestSerial => {
+            app.areas.dialogs.report_serial = !app.areas.dialogs.report_serial;
+        }
+        DialogsAction::ToggleGuestLogs => {
+            app.areas.dialogs.report_guest_logs = !app.areas.dialogs.report_guest_logs;
+        }
+        DialogsAction::SaveReport => start_report_bundle(app),
+        DialogsAction::Mac(mac) => act_mac(app, mac),
+        _ => {}
+    }
+}
+
+fn start_report_bundle(app: &mut App) {
+    if app.areas.dialogs.report_busy {
+        return;
+    }
+    app.areas.dialogs.report_busy = true;
+    app.areas.dialogs.report_saved = None;
+    let st = &app.areas.dialogs;
+    let chosen_machine = app.machines.get(st.report_machine);
+    let req = report::Request {
+        machine: chosen_machine.map(|m| m.machine.id.clone()),
+        kind: KINDS.get(st.report_kind).copied().unwrap_or("other").to_string(),
+        description: st.report_description.clone(),
+        contact: st.report_contact.clone(),
+        include_serial: st.report_serial,
+        include_guest_logs: st.report_guest_logs,
+        machine_running: chosen_machine.is_some_and(|m| m.is_running()),
+        app_version: app.shell.bundle_info().version,
+        driver_version: None,
+    };
+    let places = collect::Places {
+        support: app.support_dir.clone(),
+        home: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp")),
+    };
+    let tx = app.tx.clone();
+    thread::Builder::new()
+        .name("bug-report".into())
+        .spawn(move || {
+            let gathered = collect::collect(&req, &places);
+            let res = bundle::prepare(&req, &gathered, &places)
+                .map(|prep| Some(prep.archive.to_string_lossy().into_owned()));
+            let _ = tx.send(AppMsg::JobFinished {
+                label: "Bug Report".into(),
+                machine: None,
+                install_info: None,
+                result: res,
+            });
+        })
+        .ok();
+}
+
+fn act_mac(app: &mut App, action: MacUiAction) {
+    match action {
+        MacUiAction::OverviewBanner(action_id) => {
+            if let Some(id) = app.current_id() {
+                library::handle_banner_action(app, &id, &action_id);
+            }
+        }
+        MacUiAction::InstallChoice(choice) => {
+            if let Some(id) = app.current_id() {
+                library::handle_install_choice(app, &id, &choice);
+            }
+        }
+        MacUiAction::MarkInstallSeen => {
+            if let Some(id) = app.current_id() {
+                app.seen_installs.insert(id);
+                crate::shell::prefs::Prefs::set_seen_installs(
+                    app.shell.as_ref(),
+                    app.custom_support_dir,
+                    &app.seen_installs,
+                );
+            }
+        }
+        MacUiAction::RefreshTelemetry => {
+            app.refresh_telemetry_now();
+        }
+        MacUiAction::ToggleMenuBarItem => {
+            app.prefs.show_in_menu_bar = !app.prefs.show_in_menu_bar;
+            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
+            app.sync_menu_bar();
+        }
+        MacUiAction::SetQuitBehavior(idx) => {
+            app.prefs.quit_behavior = match idx {
+                1 => QuitBehavior::KeepRunning,
+                2 => QuitBehavior::ShutDownAll,
+                _ => QuitBehavior::Ask,
+            };
+            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
+        }
+        MacUiAction::ToggleNotifications => {
+            app.set_toast("Notifications are managed in macOS System Settings", false);
+        }
+        MacUiAction::ToggleShortcutsToGuest => {
+            app.prefs.shortcuts_on_focus = !app.prefs.shortcuts_on_focus;
+            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
+        }
+        MacUiAction::ToggleNightlyUpdates => {
+            app.nightly_updates = !app.nightly_updates;
+            let ver = app.shell.bundle_info().version;
+            app.updates.start_check(
+                ver,
+                app.prefs.skipped_version.clone(),
+                app.nightly_updates,
+                app.tx.clone(),
+            );
+        }
+        MacUiAction::ShowMachinesInFinder => {
+            app.shell.show_in_finder(&app.support_dir.to_string_lossy());
+        }
+        MacUiAction::ChooseQemu => {
+            app.choose_paths(
+                PathRequest::new(
+                    0,
+                    PathKind::Open { folders: false, multiple: false, accept: Some("Choose".into()) },
+                ),
+                super::PathFor::Dialogs(PathFor::QemuBinary),
+            );
+        }
+        MacUiAction::CopyCliPath => {
+            let exe = app.shell.bundle_info().exe_path;
+            app.set_toast(format!("CLI path: {exe}"), false);
+        }
+    }
+}
+
+pub fn set_field(app: &mut App, field: DialogsField, value: String) {
+    match field {
+        DialogsField::MacQemuPath => {
+            app.prefs.qemu_path_override = value;
+            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
+        }
+        DialogsField::ReportDescription => {
+            app.areas.dialogs.report_description = value;
+        }
+        DialogsField::ReportContact => {
+            app.areas.dialogs.report_contact = value;
+        }
+    }
+}
+
+pub fn chosen_path(app: &mut App, target: PathFor, paths: Vec<PathBuf>) {
+    let Some(first) = paths.into_iter().next() else {
+        return;
+    };
+    match target {
+        PathFor::QemuBinary => {
+            app.prefs.qemu_path_override = first.to_string_lossy().into_owned();
+            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
+        }
+        PathFor::InstallInstaller(machine_id) => {
+            library::chosen_install_installer(app, &machine_id, first);
+        }
+    }
+}
