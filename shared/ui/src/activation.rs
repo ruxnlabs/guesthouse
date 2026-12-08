@@ -148,12 +148,23 @@ impl Dispatch<WlSeat, ()> for State {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        // A pointer or keyboard can go and come back (a mouse unplugged or asleep, a remote desktop's
+        // own): the old object hears nothing more, so it is let go and a new one made when the seat
+        // has one again. Kept, the token carried no serial after the first time, and the screen only
+        // said it was ready (seen in a headless GNOME Shell, whose pointer comes with each remote
+        // input session).
         if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(has) } = event {
-            if has.contains(Capability::Pointer) && state.pointer.is_none() {
-                state.pointer = Some(seat.get_pointer(qh, ()));
+            match (has.contains(Capability::Pointer), state.pointer.take()) {
+                (true, Some(pointer)) => state.pointer = Some(pointer),
+                (true, None) => state.pointer = Some(seat.get_pointer(qh, ())),
+                (false, Some(pointer)) if pointer.version() >= 3 => pointer.release(),
+                (false, _) => {}
             }
-            if has.contains(Capability::Keyboard) && state.keyboard.is_none() {
-                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            match (has.contains(Capability::Keyboard), state.keyboard.take()) {
+                (true, Some(keyboard)) => state.keyboard = Some(keyboard),
+                (true, None) => state.keyboard = Some(seat.get_keyboard(qh, ())),
+                (false, Some(keyboard)) if keyboard.version() >= 3 => keyboard.release(),
+                (false, _) => {}
             }
         }
     }
