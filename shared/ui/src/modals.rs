@@ -591,13 +591,48 @@ pub fn render_more_menu(
             move |_, w, cx| e_del(UiAction::AskDeleteMachine(name_del.clone()), w, cx),
         ));
     }
-    menu = menu
-        .child(clickable_btn("more-settings", "Settings...", BtnKind::Ghost, true, p, move |_, w, cx| {
-            e_set(UiAction::OpenSettings, w, cx)
-        }))
-        .child(clickable_btn("more-report", "Send Report...", BtnKind::Ghost, true, p, move |_, w, cx| {
-            e_rep(UiAction::OpenReport, w, cx)
-        }));
+    // The Linux app's own entries, where GTK's menu has them; the Windows app leaves them out.
+    let linux = model.areas.new_machine.menu;
+    if linux {
+        let e_import = emit_clone();
+        let import = UiAction::Storage(crate::areas::storage::StorageAction::Import);
+        menu = menu.child(clickable_btn(
+            "more-import",
+            "Import Machine…",
+            BtnKind::Ghost,
+            true,
+            p,
+            move |_, w, cx| e_import(import.clone(), w, cx),
+        ));
+    }
+    menu = menu.child(clickable_btn(
+        "more-settings",
+        "Settings...",
+        BtnKind::Ghost,
+        true,
+        p,
+        move |_, w, cx| e_set(UiAction::OpenSettings, w, cx),
+    ));
+    if linux {
+        let e_setup = emit_clone();
+        let setup = UiAction::NewMachine(crate::areas::new_machine::NewMachineAction::RunSetup);
+        menu = menu.child(clickable_btn(
+            "more-setup",
+            "Run Setup Again",
+            BtnKind::Ghost,
+            true,
+            p,
+            move |_, w, cx| e_setup(setup.clone(), w, cx),
+        ));
+    }
+    menu = menu.child(clickable_btn(
+        "more-report",
+        "Send Report...",
+        BtnKind::Ghost,
+        true,
+        p,
+        move |_, w, cx| e_rep(UiAction::OpenReport, w, cx),
+    ));
 
     div().child(menu)
 }

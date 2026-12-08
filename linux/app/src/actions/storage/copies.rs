@@ -131,6 +131,7 @@ pub(super) fn export_planned(app: &mut App, id: &str, path: PathBuf, planned: Re
 
 /// The main menu's Import Machine: the chooser for a file exported on another PC.
 pub(super) fn ask_import(app: &mut App) {
+    app.more_menu_open = false;
     let kind = PathKind::Open { folders: false, multiple: false, accept: Some("Import".to_owned()) };
     app.choose_paths(kind, crate::actions::PathFor::Storage(PathFor::Import));
 }

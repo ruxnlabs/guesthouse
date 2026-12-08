@@ -13,6 +13,8 @@ pub struct NewMachineArea {
     pub dialog: Option<NewMachineDialogVm>,
     pub setup: Option<SetupVm>,
     pub viewer: Option<RecipeViewerVm>,
+    /// The main menu has Import Machine… and Run Setup Again.
+    pub menu: bool,
 }
 
 /// New Machine: its first step, the kinds, or its second, the details of one.
