@@ -70,10 +70,19 @@ fn read_answer(said: &str, exit: Option<i32>) -> Found {
 
 /// Whether there's a newer release. This can take a while, so it's for a thread.
 pub fn check(context: &Context) -> Found {
+    check_saying(context).0
+}
+
+/// [`check`], and when it can't tell, what failed where that is known: a package's fetch says why
+/// curl stopped (no certificates to check the feed with, no name, no answer).
+pub fn check_saying(context: &Context) -> (Found, Option<String>) {
     match method(context) {
-        None => Found::NotInstalled,
-        Some(Method::Script) => check_with_script(context),
-        Some(_) => found(VERSION, fetch_latest().as_deref()),
+        None => (Found::NotInstalled, None),
+        Some(Method::Script) => (check_with_script(context), None),
+        Some(_) => match fetch_latest() {
+            Ok(latest) => (found(VERSION, Some(&latest)), None),
+            Err(why) => (Found::CantTell, Some(why)),
+        },
     }
 }
 
@@ -92,17 +101,39 @@ fn check_with_script(context: &Context) -> Found {
 }
 
 /// The latest file, with the curl a package depends on. Only HTTPS, with a time limit, and no more
-/// than the file can be.
-fn fetch_latest() -> Option<String> {
+/// than the file can be. When it can't be had, why, in words for the user.
+fn fetch_latest() -> std::result::Result<String, String> {
     let limit = LONGEST.to_string();
     let output = Command::new("curl")
         .args(["--fail", "--silent", "--location", "--proto", "=https", "--max-time", FETCH_SECONDS])
         .args(["--max-filesize", &limit, LINUX_LATEST_URL])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
+        Ok(output) => Err(curl_failure(output.status.code())),
+        Err(_) => Err(curl_failure(None)),
+    }
+}
+
+/// What a curl exit code means for the check, in words that say what failed.
+fn curl_failure(code: Option<i32>) -> String {
+    const START: &str = "Couldn't find out the latest release";
+    match code {
+        None => format!("{START}: curl isn't installed."),
+        // The peer's certificate, the CA file, the TLS handshake: what a PC without ca-certificates
+        // says (a container, a minimal install).
+        Some(60 | 77 | 35 | 58 | 83) => format!(
+            "{START}: this PC couldn't check pkg.ruxn.com's certificate. The ca-certificates package gives it what \
+             it needs."
+        ),
+        Some(6) => format!("{START}: pkg.ruxn.com's address couldn't be looked up. Are you online?"),
+        Some(7) => format!("{START}: pkg.ruxn.com couldn't be reached. Are you online?"),
+        Some(28) => format!("{START}: pkg.ruxn.com didn't answer in time."),
+        Some(22) => format!("{START}: pkg.ruxn.com answered with an error. Try again later."),
+        Some(code) => format!("{START}: curl stopped with code {code}."),
+    }
 }
 
 /// The script's own reason for stopping, or its last words if it gave none.
@@ -253,5 +284,13 @@ mod tests {
         );
         let failure = update(&scratch_context(&scratch), 1).unwrap_err();
         assert_eq!(failure.0, "The update stopped: Guesthouse is running, so nothing changes yet.");
+    }
+
+    #[test]
+    fn a_failed_fetch_says_what_failed() {
+        assert!(curl_failure(Some(60)).contains("ca-certificates"));
+        assert!(curl_failure(Some(77)).contains("ca-certificates"));
+        assert!(curl_failure(Some(7)).ends_with("Are you online?"));
+        assert!(curl_failure(None).contains("curl isn't installed"));
     }
 }

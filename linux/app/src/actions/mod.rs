@@ -153,6 +153,12 @@ pub fn act(app: &mut App, action: UiAction) {
         }
         UiAction::TextChanged { field, value } => typed(app, field, value),
         UiAction::PathsChosen { id, paths } => chosen(app, id, paths),
+        UiAction::PathsFailed { id, why } => {
+            if app.areas.path.as_ref().is_some_and(|(request, _)| request.id == id) {
+                app.areas.path = None;
+                app.problem(why);
+            }
+        }
         // Each area's own.
         UiAction::Display(action) => display::act(app, action),
         UiAction::Storage(action) => storage::act(app, action),

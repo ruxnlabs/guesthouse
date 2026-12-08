@@ -1,8 +1,8 @@
 //! The desktop's file chooser on Linux, asked through the FileChooser portal directly, with the
 //! title and the kinds of file the request names and the window as its parent, as the GTK app's
-//! `gtk::FileDialog` asked it. GPUI 0.2.2's own prompts ask the same portal, but with no title of
-//! ours, no filter and no parent. When the portal can't be asked at all, the window falls back to
-//! GPUI's prompts, which then say why.
+//! `gtk::FileDialog` asked it. GPUI 0.2.2's own prompts ask the same portal, with no title of ours,
+//! no filter and no parent, so they are no way round a portal that isn't there: when it can't be
+//! asked, or fails, the user is told what is missing.
 
 use crate::model::{FileFilter, PathKind, PathRequest};
 use ashpd::WindowIdentifier;
@@ -36,8 +36,27 @@ impl Parent {
 pub(crate) enum Answer {
     /// What was chosen; nothing when the chooser was closed.
     Chosen(Vec<PathBuf>),
-    /// No portal answered the request, so nothing was shown.
-    NoPortal,
+    /// No chooser was shown, and why, in words for the user.
+    Failed(String),
+}
+
+/// What a desktop with no file chooser portal is told: what Guesthouse asks, and what answers it.
+pub(crate) const NO_PORTAL: &str = "A file chooser couldn't be opened on this desktop: it needs \
+     xdg-desktop-portal and a backend for it, such as xdg-desktop-portal-gnome, -kde or -gtk.";
+
+/// The words for a failed request: no portal, or what the portal said.
+fn failed(error: &ashpd::Error) -> Answer {
+    let said = error.to_string();
+    // A bus with no portal on it answers with D-Bus's own words, wrapped in the portal's error.
+    let no_portal = matches!(error, ashpd::Error::PortalNotFound(_) | ashpd::Error::Zbus(_))
+        || ["ServiceUnknown", "NameHasNoOwner", "not provided by any .service files"]
+            .iter()
+            .any(|words| said.contains(words));
+    Answer::Failed(if no_portal {
+        NO_PORTAL.to_owned()
+    } else {
+        format!("The desktop's file chooser failed: {said}.")
+    })
 }
 
 /// The title a chooser gets: the request's, else GPUI's own words.
@@ -103,14 +122,21 @@ pub(crate) async fn ask(parent: Option<Parent>, request: PathRequest) -> Answer 
                 .current_filter(first)
                 .current_folder::<&std::path::Path>(Some(folder.as_path()))
             else {
-                return Answer::NoPortal;
+                return Answer::Failed(NO_PORTAL.to_owned());
             };
             asking.send().await
         }
     };
-    let Ok(sent) = sent else { return Answer::NoPortal };
+    let sent = match sent {
+        Ok(sent) => sent,
+        Err(error) => return failed(&error),
+    };
     // Closed or cancelled is nothing chosen, as GPUI's prompt answers it.
-    let files = sent.response().map(|files| files.uris().to_vec()).unwrap_or_default();
+    let files = match sent.response() {
+        Ok(files) => files.uris().to_vec(),
+        Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => Vec::new(),
+        Err(error) => return failed(&error),
+    };
     Answer::Chosen(files.iter().filter_map(|uri| uri.to_file_path().ok()).collect())
 }
 
@@ -120,6 +146,15 @@ mod tests {
 
     fn open(folders: bool) -> PathKind {
         PathKind::Open { folders, multiple: false, accept: None }
+    }
+
+    #[test]
+    fn a_bus_without_the_portal_says_what_is_missing() {
+        let error = ashpd::Error::Portal(ashpd::PortalError::ZBus(ashpd::zbus::Error::Failure(
+            "org.freedesktop.zbus.Error: The name org.freedesktop.portal.Desktop was not provided by any .service files"
+                .to_owned(),
+        )));
+        assert_eq!(failed(&error), Answer::Failed(NO_PORTAL.to_owned()));
     }
 
     #[test]

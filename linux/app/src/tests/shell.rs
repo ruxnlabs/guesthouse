@@ -127,3 +127,20 @@ fn look_only_starts_nothing_by_itself_but_a_click_still_acts() {
     act(&mut app, UiAction::Display(guesthouse_ui::areas::display::DisplayAction::ChooseScreenSize(1)));
     assert!(app.jobs.whats().contains(&"screen size w11".to_owned()));
 }
+
+#[test]
+fn a_check_that_cannot_tell_says_what_failed_when_it_knows() {
+    use crate::app::updates::UpdateMsg;
+    use guesthouse_app_core::updates::Found;
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let why = "Couldn't find out the latest release: this PC couldn't check pkg.ruxn.com's certificate.";
+    app.update(Message::Updates(UpdateMsg::Looked {
+        found: Found::CantTell,
+        why: Some(why.into()),
+        asked: true,
+    }));
+    assert_eq!(app.toast.as_ref().map(|toast| toast.text.as_str()), Some(why));
+    app.update(Message::Updates(UpdateMsg::Looked { found: Found::CantTell, why: None, asked: true }));
+    assert!(app.toast.as_ref().is_some_and(|toast| toast.text.ends_with("Are you online?")));
+}

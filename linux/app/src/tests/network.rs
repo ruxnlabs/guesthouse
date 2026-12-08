@@ -194,3 +194,14 @@ fn reading_the_facts_makes_no_file_in_the_machine_s_folder() {
     let facts = crate::actions::network::facts::read(&app.context, &machine, false, false);
     assert!(facts.share_address.is_some());
 }
+
+#[test]
+fn a_chooser_that_cannot_open_says_why_and_lets_go_of_the_request() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let model = act(&mut app, network(NetworkAction::ChooseFolder));
+    let id = model.path_request.expect("a chooser is asked for").id;
+    let model = act(&mut app, UiAction::PathsFailed { id, why: "No file chooser here.".into() });
+    assert!(model.path_request.is_none());
+    assert_eq!(model.toast.map(|toast| toast.message).as_deref(), Some("No file chooser here."));
+}
