@@ -81,6 +81,7 @@ pub fn act(app: &mut App, action: UiAction) {
             app.more_menu_open = false;
             if app.entry(&id).is_some() {
                 app.selected = Some(id);
+                crate::view_model::keep_to_offered_tabs(app);
             }
         }
         UiAction::SelectTab(tab) => {

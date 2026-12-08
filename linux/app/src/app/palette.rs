@@ -89,6 +89,7 @@ impl App {
         let current = self.current().map(|entry| entry.machine.id.clone());
         if let Some(id) = key.strip_prefix(MACHINE) {
             self.selected = Some(id.to_owned());
+            crate::view_model::keep_to_offered_tabs(self);
             return;
         }
         match (key, current) {

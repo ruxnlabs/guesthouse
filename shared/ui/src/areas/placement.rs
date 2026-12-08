@@ -4,7 +4,7 @@
 //! Connect & Access, the Activity Log) comes before the cards placed on Overview.
 
 use super::Cards;
-use crate::model::TabId;
+use crate::model::{MachineVm, TabId};
 use gpui::{AnyElement, IntoElement};
 
 /// Every card the areas draw on a machine's tabs.
@@ -97,6 +97,52 @@ pub fn placed(card: CardId) -> Option<(TabId, usize)> {
 /// The tab a card is on.
 pub fn tab_of(card: CardId) -> Option<TabId> {
     placed(card).map(|(tab, _)| tab)
+}
+
+/// Whether the areas give machine `m` this card: what `sections` would draw, without drawing it.
+pub fn has(m: &MachineVm, card: CardId) -> bool {
+    let (display, storage, network, devices) =
+        (&m.areas.display, &m.areas.storage, &m.areas.network, &m.areas.devices);
+    match card {
+        Token => network.token.is_some(),
+        Processor => devices.processor.is_some(),
+        Gpu => display.gpu.is_some(),
+        VideoMemory => devices.video_memory.is_some(),
+        CardShare => network.card_share.as_ref().is_some_and(|cards| !cards.is_empty()),
+        Sound => devices.sound.is_some(),
+        Usb => devices.usb.is_some(),
+        Screen => display.screen.is_some() || display.rate.is_some() || !display.display_rows.is_empty(),
+        Viewer => display.viewer.is_some(),
+        GraphicsTuning => display.graphics.is_some(),
+        Disk => storage.disk.is_some(),
+        Snapshots => storage.snapshots.is_some(),
+        VirtualDisks => storage.extra_disks.is_some(),
+        HostDrives => storage.drives.is_some(),
+        Disc => storage.disc.is_some(),
+        Copies => storage.copies.is_some(),
+        NetworkMode => network.network.is_some(),
+        Forwards => network.forwards.is_some(),
+        NetworkAdvanced => network.advanced.is_some(),
+        Sharing => network.sharing.is_some(),
+        RemoteView => network.remote_view.is_some(),
+        RemoteAccess => network.remote_access.is_some(),
+        Mcp => network.mcp.is_some(),
+        Apps => devices.apps.is_some(),
+        Guest => devices.guest.is_some(),
+        Security => devices.security.is_some(),
+        Startup => devices.startup.is_some(),
+        Machine => devices.machine.is_some(),
+    }
+}
+
+/// The tabs offered for machine `m`: Overview, which the window draws itself, and each tab the areas
+/// give it a card on, in the table's order.
+pub fn tabs_for(m: &MachineVm) -> Vec<TabId> {
+    PLACEMENT
+        .iter()
+        .filter(|(tab, cards)| *tab == TabId::Overview || cards.iter().any(|card| has(m, *card)))
+        .map(|(tab, _)| *tab)
+        .collect()
 }
 
 /// Whether `tab` has any of `cards`: what a host's look that serves those cards asks before it runs.
