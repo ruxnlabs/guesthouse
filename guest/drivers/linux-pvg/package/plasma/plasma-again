@@ -1,0 +1,47 @@
+#!/bin/sh
+# plasma-again: the Mac's graphics helper died and another has taken its place
+# (the kernel driver says so with a change event of its device, KOSM=restarted;
+# udev's rule 73-guesthouse-plasma-again.rules starts
+# guesthouse-plasma-again.service, which runs this as root).
+#
+# Every program that had a device of the helper's has lost it, and so has
+# KWin, which draws the desktop with it. KWin takes no device again while it
+# runs: left alone it tries its outputs over and over ("Preparing test buffer
+# failed") and the picture stands still.
+# So each KWin that runs under kwin_wayland_wrapper is asked to leave for
+# another (org.kde.KWin replace: it exits with the status the wrapper starts it
+# again for, and counts no crash). Now and then a KWin that has lost its
+# device does not answer for seconds (two of eight times; its first thread
+# was asleep in short sleeps, which looks like its wait for a reset status
+# that the lost device never clears). So one that has not left a second
+# after it was asked is killed, which the wrapper answers by starting another
+# too, as after a crash (it gives up after ten of those in a row).
+# The wrapper keeps the Wayland socket for programs that can connect again
+# (Qt's, with QT_WAYLAND_RECONNECT, as Plasma sets it; not tried here, and
+# plasmashell is started anew); the others lose their windows and end, and
+# Xwayland is started anew with its programs gone.
+#
+# A KWin without the wrapper (a greeter's) is left alone: nothing would start
+# it again.
+for pid in $(pgrep -x kwin_wayland); do
+	parent=$(ps -o ppid= -p "$pid" | tr -d ' ')
+	[ "$(cat "/proc/$parent/comm" 2> /dev/null)" = kwin_wayland_wr ] || continue
+	uid=$(stat -c %u "/proc/$pid") || continue
+	gid=$(stat -c %g "/proc/$pid") || continue
+	setpriv --reuid "$uid" --regid "$gid" --clear-groups \
+		env "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" \
+		timeout 1 busctl --user call org.kde.KWin /KWin org.kde.KWin replace > /dev/null 2>&1
+	asked=$?
+	i=0
+	while [ $asked -eq 0 ] && [ $i -lt 10 ] && kill -0 "$pid" 2> /dev/null; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	if kill -0 "$pid" 2> /dev/null; then
+		kill -KILL "$pid"
+		echo "guesthouse: KWin $pid of user $uid did not leave when asked ($asked): killed, its wrapper starts another"
+	else
+		echo "guesthouse: KWin $pid of user $uid left for another on the new graphics helper"
+	fi
+done
+exit 0

@@ -1,0 +1,8 @@
+# Started by udev's rule 73-guesthouse-plasma-again.rules when the Mac's
+# graphics helper has been replaced while the machine runs.
+[Unit]
+Description=Guesthouse: KWin again after the Mac's graphics helper was replaced
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/guesthouse/plasma-again
