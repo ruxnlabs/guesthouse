@@ -585,11 +585,13 @@ struct pvg_surface {
 	/*
 	 * One the helper keeps itself: the table that names its pages for
 	 * the helper, and once it is given up its K_SURFACE_FREE's free_seq
-	 * (0 while that record waits for room). link is then among the
-	 * surfaces that wait for the helper's answer.
+	 * (0 while that record waits for room). link is among the helper's
+	 * surfaces until then, and then among those that wait for the
+	 * helper's answer.
 	 */
 	struct page *table_pages;
 	size_t table_bytes;
+	u32 table_count;	/* its entries, for a helper that is told again */
 	u64 kosm_free_seq;
 };
 
@@ -678,6 +680,7 @@ struct attribute_group;
 struct seq_file;
 struct vm_area_struct;
 int pvg_kosm_probe(struct pvg_device *pvg);
+void pvg_kosm_leave(struct pvg_device *pvg);
 void pvg_kosm_remove(struct pvg_device *pvg);
 void pvg_kosm_file_close(struct drm_file *file);
 bool pvg_kosm_owns_mmap(struct vm_area_struct *vma);

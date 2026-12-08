@@ -179,11 +179,14 @@ static struct pvg_kosm *kosm_ctx_end(struct pvg_file *priv)
 			kosm_region_let_go(ctx, ctx->regions[i]);
 	mutex_unlock(&ctx->lock);
 	WRITE_ONCE(ctx->hdr->state, KOSM_STATE_CLOSED);
-	WRITE_ONCE(kosm->kb->ctx_wait[ctx->index], KOSM_WAIT_CLOSE);
+	if (!kosm_ctx_gone(ctx))
+		WRITE_ONCE(kosm->kb->ctx_wait[ctx->index], KOSM_WAIT_CLOSE);
 
 	record.hdr = KOSM_HDR(KOSM_OP_K_CTX_CLOSE, KOSM_WORDS(record), ctx->index);
 	record.open_serial = ctx->open_serial;
-	if (!kosm_kring_put(kosm, &record, sizeof(record), NULL) || kosm_helper_gone(kosm)) {
+	/* A helper that has gone holds nothing: the reaper lets go at once. */
+	if (!kosm_kring_put_for(kosm, ctx->epoch, &record, sizeof(record), NULL) ||
+	    kosm_ctx_gone(ctx)) {
 		kref_get(&ctx->ref);			/* the helper's hold */
 		kosm_reap_add(kosm, &ctx->reap);
 	} else {
@@ -398,6 +401,8 @@ int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 	WRITE_ONCE(kosm->kb->ctx_wait[index], 0);
 	smp_store_release(&hdr->magic, KOSM_MAGIC);
 
+	/* Before it is in the table: a helper that goes now takes it along. */
+	ctx->epoch = READ_ONCE(kosm->helper_epoch);
 	spin_lock_irqsave(&kosm->ctx_lock, flags);
 	kosm->ctx[index] = ctx;
 	spin_unlock_irqrestore(&kosm->ctx_lock, flags);
@@ -427,7 +432,7 @@ int pvg_kosm_open_ioctl(struct drm_device *drm, void *data, struct drm_file *fil
 	record.events_count = hdr->events_count;
 	record.regions_offset = hdr->regions_offset;
 	record.regions_count = hdr->regions_count;
-	ret = kosm_kring_put(kosm, &record, sizeof(record), NULL);
+	ret = kosm_kring_put_for(kosm, ctx->epoch, &record, sizeof(record), NULL);
 	if (ret) {
 		spin_lock_irqsave(&kosm->ctx_lock, flags);
 		kosm->ctx[index] = NULL;
@@ -479,7 +484,8 @@ static void kosm_region_let_go(struct pvg_kosm_ctx *ctx, struct pvg_kosm_region 
 	lockdep_assert_held(&ctx->lock);
 	ctx->regions[region->id] = NULL;
 	record.free_seq = ctx->frees + 1;
-	if (kosm_kring_put(ctx->kosm, &record, sizeof(record), NULL) && !kosm_helper_gone(ctx->kosm)) {
+	if (kosm_kring_put_for(ctx->kosm, ctx->epoch, &record, sizeof(record), NULL) &&
+	    !kosm_ctx_gone(ctx)) {
 		/* The helper may still use it, and was not told: kept for good. */
 		dev_warn_ratelimited(&ctx->kosm->pvg->pdev->dev,
 				     "kosm: region %u of context %u not freed: the kernel ring is stuck\n",
@@ -586,7 +592,7 @@ static int kosm_surface_region(struct drm_device *drm, struct pvg_kosm_ctx *ctx,
 	record.height = surface->height;
 	record.pitch = surface->pitch;
 	record.format = KOSM_SURFACE_FORMAT;
-	ret = kosm_kring_put(kosm, &record, sizeof(record), NULL);
+	ret = kosm_kring_put_for(kosm, ctx->epoch, &record, sizeof(record), NULL);
 	if (ret) {
 		mutex_unlock(&ctx->lock);
 		/* Whether the helper has it is not known: the buffer stays held. */
@@ -616,7 +622,7 @@ int pvg_kosm_region_ioctl(struct drm_device *drm, void *data, struct drm_file *f
 	u32 id;
 	int ret;
 
-	if (!kosm || !ctx)
+	if (!kosm || !ctx || kosm_ctx_gone(ctx))
 		return -ENODEV;
 	/* A SURFACE region comes with size 0 (the buffer's bytes go out). */
 	if (args->kind == KOSM_REGION_SURFACE)
@@ -680,7 +686,7 @@ int pvg_kosm_region_ioctl(struct drm_device *drm, void *data, struct drm_file *f
 		record.kind = KOSM_REGION_GUEST;
 		record.where = kosm_u64_make(page_to_phys(region->pages));
 	}
-	ret = kosm_kring_put(kosm, &record, sizeof(record), NULL);
+	ret = kosm_kring_put_for(kosm, ctx->epoch, &record, sizeof(record), NULL);
 	if (ret) {
 		mutex_unlock(&ctx->lock);
 		/* Whether the helper has it is not known: the pages stay. */

@@ -372,6 +372,37 @@ void pvg_kosm_display_irq(struct pvg_kosm *kosm)
 	pvg_kms_frame_shown(kosm->pvg, true);
 }
 
+/*
+ * Another helper has taken the place of the one that had the display
+ * (kosm_restart, which holds the kernel ring): it has been told and has
+ * answered nothing yet.
+ */
+void pvg_kosm_display_reset(struct pvg_kosm *kosm)
+{
+	WRITE_ONCE(kosm->taken, false);
+	WRITE_ONCE(kosm->show_seq, 0);
+	kosm->show_done = 0;
+	kosm->show_refused = 0;
+	kosm->refused_run = 0;
+	WRITE_ONCE(kosm->modes_seq, 0);
+}
+
+/*
+ * And is told whose the display is, which brings its mode list, and shown
+ * the frame that was shown last: the picture is there again before the
+ * compositor draws its next.
+ */
+void pvg_kosm_display_again(struct pvg_kosm *kosm)
+{
+	struct pvg_device *pvg = kosm->pvg;
+
+	mutex_lock(&kosm_display_lock);
+	if (kosm_display_dev == pvg)
+		kosm_display_tell(pvg, true);
+	mutex_unlock(&kosm_display_lock);
+	pvg_kosm_scanout_again(pvg);
+}
+
 /* At probe, once the helper has said what it can. */
 void pvg_kosm_display_init(struct pvg_kosm *kosm)
 {
