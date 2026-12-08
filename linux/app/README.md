@@ -23,7 +23,7 @@ cargo test -p guesthouse-app
 
 ## How to add a page on Linux
 
-Each area of the plan's Phase 4 has its own files on both sides, and one owner at a time:
+Each area has its own files on both sides:
 
 | Area | `shared/ui/src/areas/` | `linux/app/src/` |
 |---|---|---|

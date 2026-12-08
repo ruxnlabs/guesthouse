@@ -6,7 +6,7 @@
 //!
 //! A GPU fault is never caused on purpose here. A debug build has a stand-in instead (`stand_in`):
 //! blade's own words in a panic, which goes through the same hook. GPUI's frame wait can also hang on
-//! a reset GPU without panicking (read in Phase 0), which this does not catch.
+//! a reset GPU without panicking (read in its source), which this does not catch.
 
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::log::write_log;
