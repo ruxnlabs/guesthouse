@@ -8,7 +8,8 @@
 //!
 //! The variables are the Windows app's: `GUESTHOUSE_APP_PREVIEW` names a stage (`STAGES`),
 //! `GUESTHOUSE_APP_THEME` is `dark`, `light`, `custom` or `system`, `GUESTHOUSE_APP_SECTION` the tab
-//! (`Overview`, `Display`, `Storage`, `Network`, `Devices`, `Apps`, `Advanced`).
+//! (`Overview`, `Display`, `Storage`, `Network`, `Devices`, `Apps`, `Advanced`), and
+//! `GUESTHOUSE_APP_BACKDROP` `frosted`, `subtle` or `solid`.
 //!
 //! The model is the app's own: the controller's state is set up as a stage says and built by
 //! `view_model::build`, and what is pressed goes to the controller as in the app. Its jobs are held
@@ -26,7 +27,7 @@ use crate::app::{App, Message, Start};
 use guesthouse_app_core::machine::{Kind, Machine};
 use guesthouse_app_core::tasks::{State, Status};
 use guesthouse_app_core::testing::{Scratch, scratch_context};
-use guesthouse_ui::{TabId, ThemeFlavor, UiAction, WindowLaunch, run_window};
+use guesthouse_ui::{BackdropMode, TabId, ThemeFlavor, UiAction, WindowLaunch, run_window};
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -34,6 +35,7 @@ use std::sync::{Arc, Mutex};
 const PREVIEW: &str = "GUESTHOUSE_APP_PREVIEW";
 const THEME: &str = "GUESTHOUSE_APP_THEME";
 const SECTION: &str = "GUESTHOUSE_APP_SECTION";
+const BACKDROP: &str = "GUESTHOUSE_APP_BACKDROP";
 
 /// A stage: its name, and what it does to an app that has the three made-up machines.
 pub type Stage = (&'static str, fn(&mut App));
@@ -108,6 +110,11 @@ pub fn run_if_asked() -> Option<ExitCode> {
     app.update(Message::WindowOpened);
     if let Some(theme) = std::env::var(THEME).ok().and_then(|theme| ThemeFlavor::from_id(&theme)) {
         app.look.theme = theme;
+    }
+    if let Ok(backdrop) = std::env::var(BACKDROP) {
+        let all = [BackdropMode::FrostedGlass, BackdropMode::Subtle, BackdropMode::Solid];
+        let named = |mode: &BackdropMode| mode.label().to_lowercase().starts_with(&backdrop);
+        app.look.backdrop = all.into_iter().find(named).unwrap_or(app.look.backdrop);
     }
     if let Ok(section) = std::env::var(SECTION) {
         app.tab =

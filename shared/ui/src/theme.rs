@@ -337,7 +337,10 @@ impl Palette {
         let (sidebar_a, main_a, card_a, surf0_a, modal_a) = match (backdrop, t.is_dark) {
             (BackdropMode::FrostedGlass, true) => (0.78, 0.82, 0.76, 0.80, 0.90),
             (BackdropMode::FrostedGlass, false) => (0.74, 0.80, 0.76, 0.78, 0.90),
-            (BackdropMode::Subtle, _) => (0.91, 0.94, 0.92, 0.92, 0.96),
+            // About halfway between Frosted and Solid in what shows through, judged over a busy
+            // wallpaper with real blur: at 0.91/0.94/0.92 it looked Solid.
+            (BackdropMode::Subtle, true) => (0.86, 0.89, 0.86, 0.87, 0.96),
+            (BackdropMode::Subtle, false) => (0.86, 0.90, 0.88, 0.88, 0.96),
             (BackdropMode::Solid, _) => (1.0, 1.0, 1.0, 1.0, 1.0),
         };
 
