@@ -574,8 +574,7 @@ fn control(device: &mut Device, told: &Told, extras: Extras, line: &str) -> Stri
     let (word, rest) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
     let answer = match word {
         "frame" if !rest.is_empty() => save_picture(device, extras, Path::new(rest)),
-        // What the window shows, from its own layer, written by the thread that draws into it a
-        // moment later.
+        // What the window shows, from its own layer, written by the thread that draws into it a moment later.
         "shown" if !rest.is_empty() => match view {
             None => Err("the process was started with no window".to_owned()),
             Some(view) => view
