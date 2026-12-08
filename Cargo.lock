@@ -2879,25 +2879,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "guesthouse-app-gtk"
-version = "0.16.2"
-dependencies = [
- "async-channel 2.5.0",
- "gtk4",
- "guesthouse-app-core",
- "guesthouse-daemon",
- "guesthouse-frame-socket",
- "guesthouse-mcp-core",
- "guesthouse-remote-view-core",
- "guesthouse-screen",
- "jiff",
- "ksni",
- "libadwaita",
- "rustix 1.1.6",
- "serde_json",
-]
-
-[[package]]
 name = "guesthouse-app-windows"
 version = "0.16.2"
 dependencies = [
