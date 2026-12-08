@@ -4,7 +4,7 @@
 
 use super::devices::{AppsVm, CardVm, DevicesAction, DevicesArea, DevicesRow, ProgramVm, StepperVm};
 use super::display_view::rows::{
-    Explain, RowText, buttons, card_line, note_row, question, row, switch_row, titled_card,
+    Explain, RowText, buttons, card_line, first_row, note_row, question, row, switch_row, titled_card,
 };
 use super::{Cards, PageCx, place};
 use crate::components::{BtnKind, card, clickable_btn, stepper, toggle_switch};
@@ -132,7 +132,8 @@ fn stepper_row(vm: &StepperVm, cx: &PageCx, explain: &Explain) -> Div {
 /// The Apps tab: the switch, then the programs, then the footnote, as the GTK page has them.
 fn apps_page(vm: &AppsVm, cx: &PageCx, explain: &Explain, out: &mut Vec<AnyElement>) {
     let p = cx.p;
-    let mut top = card(p).child(switch_row(cx, &vm.switch, explain, |key| act(DevicesAction::Toggle(key))));
+    let switch = switch_row(cx, &vm.switch, explain, |key| act(DevicesAction::Toggle(key)));
+    let mut top = card(p).child(first_row(switch));
     if let Some(note) = &vm.note {
         top = top.child(card_line(cx, note, false));
     }
