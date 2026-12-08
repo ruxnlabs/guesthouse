@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! The guarded path with stand-ins: `fake_pvg_host` for the graphics process and `fake_qemu`,
 //! which connects to its socket as QEMU's `pvg-fwd` does. Covers the start order, a graphics
-//! process that ends before its socket or while the machine runs, one that outstays its QEMU,
+//! process that ends before its socket or while the machine runs, with a keeper and without, one
+//! that outstays its QEMU,
 //! a new agent finding both again, and a program that is refused before anything starts.
 #![cfg(target_os = "macos")]
 
@@ -171,6 +172,28 @@ fn a_graphics_process_that_ends_before_its_socket_fails_the_start_with_its_last_
     // And it can be tried again, which fails the same way.
     assert!(op(&agent, "start", "hostfail").ok);
     wait_state(&agent, "hostfail", "failed");
+}
+
+#[test]
+fn a_graphics_process_that_left_a_keeper_is_followed_by_another_and_the_machine_runs_on() {
+    let support = Support::new();
+    support.machine("hostkeep");
+    let agent = support.agent();
+    assert!(op(&agent, "start", "hostkeep").ok);
+    let run = support.run("hostkeep");
+    let resumed = format!("--resume\n{}", run.join("host.keep").display());
+    wait_for("another graphics process in the place of the one that ended", || {
+        fs::read_to_string(run.join("fake-pvg-host.args")).is_ok_and(|args| args.contains(&resumed))
+    });
+    wait_state(&agent, "hostkeep", "running");
+    let (host, qemu) = (pid_of(&run, "host.pid"), pid_of(&run, "machine.pid"));
+    assert!(!gone(&host) && !gone(&qemu));
+    let started = fs::read_to_string(run.join("host.args")).unwrap();
+    assert!(started.starts_with(FAKE_PVG_HOST) && !started.contains("--resume"), "{started}");
+
+    assert!(op(&agent, "shutdown", "hostkeep").ok);
+    wait_state(&agent, "hostkeep", "off");
+    wait_for("the second graphics process to go", || gone(&host));
 }
 
 #[test]

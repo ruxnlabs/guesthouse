@@ -41,6 +41,8 @@ pub struct Options {
     pub frames: Option<String>,
     /// The machine's device has Kosmodrom's part alone: no device of Apple's is made (`kosm_only`).
     pub kosm_only: bool,
+    /// The keeper's socket, for a process that takes the place of one that ended (`keep`).
+    pub resume: Option<PathBuf>,
 }
 
 /// The first of each kind of line is worth reading. A guest can make any number.

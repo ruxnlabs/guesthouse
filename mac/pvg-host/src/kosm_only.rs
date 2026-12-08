@@ -17,6 +17,7 @@ use crate::bypass::{self, Bypass, memory, transport};
 use crate::export::{self, Shown, early};
 use crate::guest_ram::{self, Shared};
 use crate::host::{Options, bind_private, modes, modes_asked, modes_text, save_pixels, send};
+use crate::keep;
 use crate::wire::{self, Answer, MESSAGE_BYTES, Request};
 use guesthouse_basics::capped_line::read_capped_line;
 use guesthouse_pvg_sys::{GuestMemory, Mode};
@@ -33,52 +34,81 @@ use std::time::Duration;
 const CONTROL_PATIENCE: Duration = Duration::from_millis(250);
 const LONGEST_REQUEST: usize = 64 * 1024;
 
-/// Waits for QEMU, takes the guest's memory from it and says that Kosmodrom alone is served.
-fn greet(
-    options: &Options,
-    to_show: Sender<Shown>,
-    interrupts: &Arc<AtomicU64>,
-) -> io::Result<(UnixStream, Arc<Mutex<UnixStream>>, GuestMemory, Bypass)> {
+/// What `greet` hands back: QEMU's connection, the guest's memory, Kosmodrom, and with
+/// `--resume` what QEMU told the processes before this one, with the line to the keeper.
+struct Greeted {
+    from_qemu: UnixStream,
+    to_qemu: Arc<Mutex<UnixStream>>,
+    memory: GuestMemory,
+    kosm: Bypass,
+    later: Vec<[u8; MESSAGE_BYTES]>,
+    feed: keep::Feed,
+}
+
+/// Waits for QEMU, takes the guest's memory from it and says that Kosmodrom alone is served. With
+/// `--resume` the keeper hands over what a process before this one was given (`keep`), and QEMU
+/// hears nothing.
+fn greet(options: &Options, to_show: Sender<Shown>, interrupts: &Arc<AtomicU64>) -> io::Result<Greeted> {
     let taker = bypass::offered()
         .ok_or_else(|| io::Error::other("--kosm-only, but no libkosm_host.dylib that could be offered"))?;
-    let listener = bind_private(&options.socket)?;
-    eprintln!("pvg-host: waiting for QEMU on {}", options.socket.display());
-    let (mut from_qemu, _) = listener.accept()?;
-    drop(listener);
-    let _ = fs::remove_file(&options.socket);
+    let (from_qemu, shared, doorbell, later, feed) = match &options.resume {
+        Some(keeper) => {
+            let keep::Resumed { qemu, ranges, doorbell, later, feed } = keep::resume(keeper)?;
+            eprintln!(
+                "pvg-host: taking the place of a process that ended: QEMU's connection and {} ranges of guest memory from {}",
+                ranges.len(),
+                keeper.display()
+            );
+            (qemu, ranges, doorbell, later, feed)
+        }
+        None => {
+            let listener = bind_private(&options.socket)?;
+            eprintln!("pvg-host: waiting for QEMU on {}", options.socket.display());
+            let (mut from_qemu, _) = listener.accept()?;
+            drop(listener);
+            let _ = fs::remove_file(&options.socket);
 
-    let (message, _) = guest_ram::receive(&mut from_qemu)?;
-    let Some(Request::Hello { protocol: wire::PROTOCOL, ranges }) = Request::read(&message) else {
-        return Err(io::Error::other("QEMU's first message is no greeting this process knows"));
+            let (message, _) = guest_ram::receive(&mut from_qemu)?;
+            let Some(Request::Hello { protocol: wire::PROTOCOL, ranges }) = Request::read(&message) else {
+                return Err(io::Error::other("QEMU's first message is no greeting this process knows"));
+            };
+            if ranges == 0 || ranges > wire::MOST_RANGES {
+                return Err(io::Error::other(format!("QEMU names {ranges} ranges of guest memory")));
+            }
+            // What QEMU says once, for the keeper.
+            let mut said = vec![(message, None)];
+            let mut shared = Vec::new();
+            for _ in 0..ranges {
+                let (message, file) = guest_ram::receive(&mut from_qemu)?;
+                let (Some(Request::Range { guest_address, length, file_offset }), Some(file)) =
+                    (Request::read(&message), file)
+                else {
+                    return Err(io::Error::other(
+                        "a range of guest memory came without its numbers or its file",
+                    ));
+                };
+                said.push((message, file.try_clone().ok()));
+                shared.push(Shared { guest_address, length, file_offset, file });
+            }
+            // The firmware may show a picture of the first mode's size.
+            let (width, height) = options.modes.first().map_or((0, 0), |&(width, height, _)| (width, height));
+            (&from_qemu).write_all(&transport::ready_alone(width.into(), height.into()))?;
+            let (message, file) = guest_ram::receive(&mut from_qemu)?;
+            let (true, Some(file)) = (transport::is_doorbell(&message), file) else {
+                return Err(io::Error::other(
+                    "QEMU's answer to READY is no doorbell: its device was not made with kosm-only=on",
+                ));
+            };
+            said.push((message, file.try_clone().ok()));
+            let feed = keep::Feed::start(&options.socket.with_extension(keep::EXTENSION), &from_qemu, &said);
+            (from_qemu, shared, file, Vec::new(), feed)
+        }
     };
-    if ranges == 0 || ranges > wire::MOST_RANGES {
-        return Err(io::Error::other(format!("QEMU names {ranges} ranges of guest memory")));
-    }
-    let mut shared = Vec::new();
-    for _ in 0..ranges {
-        let (message, file) = guest_ram::receive(&mut from_qemu)?;
-        let (Some(Request::Range { guest_address, length, file_offset }), Some(file)) =
-            (Request::read(&message), file)
-        else {
-            return Err(io::Error::other("a range of guest memory came without its numbers or its file"));
-        };
-        eprintln!("pvg-host: guest memory at {guest_address:#x}, {length:#x} bytes");
-        shared.push(Shared { guest_address, length, file_offset, file });
+    for range in &shared {
+        eprintln!("pvg-host: guest memory at {:#x}, {:#x} bytes", range.guest_address, range.length);
     }
     let memory = guest_ram::map(shared)?;
     let to_qemu = Arc::new(Mutex::new(from_qemu.try_clone()?));
-    // The firmware may show a picture of the first mode's size.
-    let (width, height) = options.modes.first().map_or((0, 0), |&(width, height, _)| (width, height));
-    to_qemu
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .write_all(&transport::ready_alone(width.into(), height.into()))?;
-    let (message, file) = guest_ram::receive(&mut from_qemu)?;
-    let (true, Some(file)) = (transport::is_doorbell(&message), file) else {
-        return Err(io::Error::other(
-            "QEMU's answer to READY is no doorbell: its device was not made with kosm-only=on",
-        ));
-    };
     let (raising, raised) = (Arc::clone(&to_qemu), Arc::clone(interrupts));
     let mut kosm = Bypass::new(
         taker,
@@ -90,8 +120,8 @@ fn greet(
         None,
         Some(to_show),
     );
-    kosm.doorbell(file);
-    Ok((from_qemu, to_qemu, memory, kosm))
+    kosm.doorbell(doorbell);
+    Ok(Greeted { from_qemu, to_qemu, memory, kosm, later, feed })
 }
 
 /// The firmware's framebuffer as the guest named it, if all of it is guest memory.
@@ -162,6 +192,23 @@ fn serve_control(control: &Control, kosm: &Bypass, wanted: &mut Vec<Mode>) {
     let _ = writeln!(&stream, "{answer}");
 }
 
+/// EARLY_FB: where the firmware's picture is, or that it is over. `false` for another message.
+fn show_early(message: &[u8; MESSAGE_BYTES], memory: &GuestMemory, to_export: &Sender<Shown>) -> bool {
+    let Some(fb) = transport::early_fb(message) else { return false };
+    // The guest's words: a framebuffer that is not all guest memory is none.
+    let picture = fb.and_then(|fb| early_picture(memory, fb));
+    eprintln!(
+        "pvg-host: the firmware's picture: {}",
+        match (&picture, fb) {
+            (Some(picture), _) => format!("{} by {}", picture.width, picture.height),
+            (None, Some(fb)) => format!("{fb:?} is not taken"),
+            (None, None) => "over".to_owned(),
+        }
+    );
+    let _ = to_export.send(Shown::Early(picture));
+    true
+}
+
 /// Runs until QEMU goes, which is a guest's ordinary end.
 pub fn run(options: &Options) -> io::Result<()> {
     // The name first: one another process has already is a mistake to hear of before QEMU starts.
@@ -172,7 +219,8 @@ pub fn run(options: &Options) -> io::Result<()> {
     eprintln!("pvg-host: frames are published as {name}");
     let (to_export, exported) = mpsc::channel();
     let interrupts = Arc::new(AtomicU64::new(0));
-    let (mut from_qemu, to_qemu, memory, mut kosm) = greet(options, to_export.clone(), &interrupts)?;
+    let Greeted { mut from_qemu, to_qemu, memory, mut kosm, later, mut feed } =
+        greet(options, to_export.clone(), &interrupts)?;
     eprintln!("pvg-host: no device of Apple's is made: this machine's device has Kosmodrom alone");
     let (counts, thread) = export::start(publisher, None, to_export.clone(), exported);
     // Ended and joined when the loop ends, before Kosmodrom goes.
@@ -182,6 +230,13 @@ pub fn run(options: &Options) -> io::Result<()> {
         None => None,
     };
     let mut wanted = modes(&options.modes);
+    // What QEMU told the processes before this one: the firmware's picture is shown again, and
+    // the guest's kernel is told that its helper has gone, which is its cue to set up anew.
+    for message in &later {
+        if !show_early(message, &memory, &to_export) && !kosm.left(message) {
+            kosm.message(message);
+        }
+    }
     let mut waiting = [
         libc::pollfd { fd: from_qemu.as_raw_fd(), events: libc::POLLIN, revents: 0 },
         libc::pollfd {
@@ -234,18 +289,8 @@ pub fn run(options: &Options) -> io::Result<()> {
             }
             Err(error) => return Err(error),
         }
-        if let Some(fb) = transport::early_fb(&message) {
-            // The guest's words: a framebuffer that is not all guest memory is none.
-            let picture = fb.and_then(|fb| early_picture(&memory, fb));
-            eprintln!(
-                "pvg-host: the firmware's picture: {}",
-                match (&picture, fb) {
-                    (Some(picture), _) => format!("{} by {}", picture.width, picture.height),
-                    (None, Some(fb)) => format!("{fb:?} is not taken"),
-                    (None, None) => "over".to_owned(),
-                }
-            );
-            let _ = to_export.send(Shown::Early(picture));
+        feed.note(&message);
+        if show_early(&message, &memory, &to_export) {
             continue;
         }
         match Request::read(&message) {

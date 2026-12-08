@@ -5,8 +5,13 @@
 //!
 //! - pvg-host leaves by itself when QEMU goes. The agent gives it `HOST_EXIT_WAIT` and then
 //!   ends it, so a graphics process is never left behind a machine that is off.
-//! - If pvg-host dies first, the machine is failed with its last output line and QEMU is
-//!   stopped, since a guest with no graphics device is of no use to anyone.
+//! - If pvg-host dies first and left a keeper (a machine whose device has Kosmodrom alone:
+//!   pvg-host's `keep` holds QEMU's connection in a child of its own, at `host.keep`), another
+//!   pvg-host is started with `--resume` in its place and the machine runs on: QEMU notices
+//!   nothing, and the guest's kernel driver takes the new process up. At most `RESTARTS_MOST`
+//!   times in `RESTART_WINDOW`.
+//! - Otherwise, if pvg-host dies first, the machine is failed with its last output line and QEMU
+//!   is stopped, since a guest with no graphics device is of no use to anyone.
 //! - It is tracked by pid and start time in `host.pid` in the run folder, like QEMU and rmhost,
 //!   and found again by a new agent. Its output is `host.out`, as run.sh keeps it.
 
@@ -15,7 +20,7 @@ use crate::launch::{self, Launch};
 use crate::process::{self, Pid};
 use crate::state::{Event, Status};
 use crate::tools::{self, Tool};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -25,6 +30,14 @@ use std::time::{Duration, Instant};
 
 const HOST_PID_FILE: &str = "host.pid";
 const HOST_LOG: &str = "host.out";
+/// What the graphics process was started with, a line each, the program first: for the start of
+/// another in its place, also by an agent that found the machine running.
+const HOST_ARGS_FILE: &str = "host.args";
+/// pvg-host's keeper has its socket beside the one QEMU connects to (pvg-host's `keep::EXTENSION`).
+const KEEPER_EXTENSION: &str = "keep";
+/// A graphics process that keeps ending is not started for ever.
+const RESTARTS_MOST: usize = 3;
+const RESTART_WINDOW: Duration = Duration::from_secs(60);
 /// How long the graphics process has to open its socket (run.sh waits five seconds).
 const SOCKET_WAIT: Duration = Duration::from_secs(5);
 /// How long it has to go after QEMU, and then how long after being asked to.
@@ -86,9 +99,13 @@ impl Agent {
     /// fails with the last line it printed.
     pub(super) fn start_host(&self, id: &str, run: u64, launch: &Launch, host: &Path) -> Result<(), String> {
         let run_dir = &launch.run_dir;
-        for stale in
-            [&launch.host_socket, &launch.host_control, &run_dir.join(HOST_PID_FILE), &run_dir.join(HOST_LOG)]
-        {
+        for stale in [
+            &launch.host_socket,
+            &launch.host_control,
+            &run_dir.join(HOST_PID_FILE),
+            &run_dir.join(HOST_LOG),
+            &run_dir.join(HOST_ARGS_FILE),
+        ] {
             let _ = fs::remove_file(stale);
         }
         let log =
@@ -129,6 +146,9 @@ impl Agent {
             }
             thread::sleep(POLL);
         }
+        let mut started = vec![host.display().to_string()];
+        started.extend(launch::host_args(launch));
+        let _ = fs::write(run_dir.join(HOST_ARGS_FILE), started.join("\n"));
         // From here its end is news: watched for as long as the machine runs.
         let agent = self.clone();
         let (watch_id, watch_dir) = (id.to_string(), run_dir.clone());
@@ -162,6 +182,9 @@ impl Agent {
         let Some(qemu) = qemu.filter(process::is_running) else {
             return;
         };
+        if self.restart_host(id, run, run_dir) {
+            return;
+        }
         let line = last_line(&run_dir.join(HOST_LOG)).unwrap_or_else(|| "it ended".into());
         eprintln!("guesthouse-agent: {id}: the graphics process ended first: {line}");
         let reason = format!("The graphics process ended: {line}");
@@ -169,6 +192,80 @@ impl Agent {
         if matches!(status, Status::Failed { .. }) {
             process::terminate(&qemu);
         }
+    }
+
+    /// Starts a graphics process in the place of one that ended while its machine runs, if that
+    /// one left a keeper with QEMU's connection. `false` if there is none to start, or too many
+    /// have ended: the machine then fails as it always did.
+    fn restart_host(&self, id: &str, run: u64, run_dir: &Path) -> bool {
+        let Ok(started) = fs::read_to_string(run_dir.join(HOST_ARGS_FILE)) else {
+            return false;
+        };
+        let mut words = started.lines().map(str::to_owned);
+        let Some(host) = words.next() else { return false };
+        let args: Vec<String> = words.collect();
+        let socket = args.iter().position(|arg| arg == "--socket").and_then(|at| args.get(at + 1));
+        let Some(keeper) = socket.map(|socket| Path::new(socket).with_extension(KEEPER_EXTENSION)) else {
+            return false;
+        };
+        if !is_socket(&keeper) {
+            return false;
+        }
+        {
+            let mut slots = lock(&self.shared.slots);
+            let Some(slot) = slots.get_mut(id).filter(|slot| slot.run == run) else {
+                return false;
+            };
+            let now = Instant::now();
+            slot.host_restarts.retain(|at| now.duration_since(*at) < RESTART_WINDOW);
+            if slot.host_restarts.len() >= RESTARTS_MOST {
+                eprintln!(
+                    "guesthouse-agent: {id}: the graphics process ended {} times in {} s: not started again",
+                    RESTARTS_MOST + 1,
+                    RESTART_WINDOW.as_secs()
+                );
+                return false;
+            }
+            slot.host_restarts.push(now);
+        }
+        let line = last_line(&run_dir.join(HOST_LOG)).unwrap_or_else(|| "it ended".into());
+        let spawned =
+            OpenOptions::new().append(true).create(true).open(run_dir.join(HOST_LOG)).and_then(|log| {
+                Command::new(&host)
+                    .args(&args)
+                    .arg("--resume")
+                    .arg(&keeper)
+                    .current_dir(run_dir)
+                    .stdin(Stdio::null())
+                    .stdout(log.try_clone()?)
+                    .stderr(log)
+                    .process_group(0)
+                    .spawn()
+            });
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(error) => {
+                eprintln!("guesthouse-agent: {id}: cannot start the graphics process again: {error}");
+                return false;
+            }
+        };
+        let pid = process::identify(child.id() as i32)
+            .unwrap_or(Pid { pid: child.id() as i32, started: "0.000000".into() });
+        let _ = process::write_file(&run_dir.join(HOST_PID_FILE), &pid);
+        eprintln!(
+            "guesthouse-agent: {id}: the graphics process ended while the machine runs ({line}): another takes its place, pid {}",
+            pid.pid
+        );
+        if let Some(slot) = lock(&self.shared.slots).get_mut(id) {
+            slot.host = Some(pid);
+        }
+        let agent = self.clone();
+        let (watch_id, watch_dir) = (id.to_string(), run_dir.to_path_buf());
+        thread::spawn(move || {
+            let _ = child.wait();
+            agent.host_ended(&watch_id, run, &watch_dir);
+        });
+        true
     }
 
     /// Ends the graphics process of a machine that has stopped: it leaves by itself when QEMU

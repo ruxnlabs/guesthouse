@@ -147,6 +147,8 @@ struct Slot {
     pid: Option<Pid>,
     /// The graphics process of a guarded machine.
     host: Option<Pid>,
+    /// When a graphics process was started in the place of one that ended (`guard`).
+    host_restarts: Vec<Instant>,
     /// The machine's screen sharing, when there is any.
     share: share::ShareSlot,
     /// The machine's install, when it has one.

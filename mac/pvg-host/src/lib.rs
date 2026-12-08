@@ -48,6 +48,9 @@
 //! - `kosm_only`: with `--kosm-only`, a machine whose device has Kosmodrom's part alone (QEMU's
 //!   `pvg-fwd` with `kosm-only=on`): no device of Apple's framework is made, and the picture goes
 //!   out through `--frames` only.
+//! - `keep`: with `--kosm-only`, a child that holds QEMU's connection and what QEMU said once, so
+//!   that a process started with `--resume PATH` can take the place of one that died while the
+//!   guest runs on.
 //! - `bypass`: Kosmodrom, a second way for a Linux guest's Vulkan to the GPU, beside the device;
 //!   on when `libkosm_host.dylib` lies beside this program.
 //! - `export`: the guest's pictures for other processes, with `--frames`, from a thread of
@@ -78,6 +81,9 @@ mod guest_ram;
 mod host;
 #[cfg(target_os = "macos")]
 mod input;
+/// What outlives the process, for one that takes its place.
+#[cfg(target_os = "macos")]
+mod keep;
 #[cfg(target_os = "macos")]
 mod keys;
 /// The process's work for a machine whose device has Kosmodrom's part alone.
@@ -123,7 +129,7 @@ pub fn options(arguments: impl IntoIterator<Item = String>) -> Result<(Options, 
     let mut arguments = arguments.into_iter();
     let (mut socket, mut control, mut name) = (None, None, "Guesthouse".to_owned());
     let (mut window, mut input, mut test, mut power) = (false, None, false, None);
-    let (mut frames, mut kosm_only) = (None, false);
+    let (mut frames, mut kosm_only, mut resume) = (None, false, None);
     let mut modes = picture::read_modes(DEFAULT_MODES)?;
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or_else(|| format!("{argument} wants a value\n{USAGE}"));
@@ -138,6 +144,7 @@ pub fn options(arguments: impl IntoIterator<Item = String>) -> Result<(Options, 
             "--power" => power = Some(value()?.into()),
             "--frames" => frames = Some(value()?),
             "--kosm-only" => kosm_only = true,
+            "--resume" => resume = Some(value()?.into()),
             _ => return Err(USAGE.to_owned()),
         }
     }
@@ -158,7 +165,13 @@ pub fn options(arguments: impl IntoIterator<Item = String>) -> Result<(Options, 
     if kosm_only && (taking.is_some() || frames.is_none()) {
         return Err(format!("--kosm-only shows its picture through --frames alone, with no window\n{USAGE}"));
     }
-    Ok((Options { socket: socket.ok_or(USAGE)?, control, name, modes, monitor, frames, kosm_only }, taking))
+    if resume.is_some() && !kosm_only {
+        return Err(format!("--resume is for --kosm-only: a device of Apple's cannot be handed on\n{USAGE}"));
+    }
+    Ok((
+        Options { socket: socket.ok_or(USAGE)?, control, name, modes, monitor, frames, kosm_only, resume },
+        taking,
+    ))
 }
 
 /// Serves one guest until QEMU goes, with no window or with one that takes no input, as the
@@ -189,6 +202,12 @@ pub fn serve(options: Options, taking: Option<Taking>) -> Result<(), String> {
     });
     window.run();
     serving.join().unwrap_or_else(|_| Err("the thread that serves the guest ended badly".to_owned()))
+}
+
+/// The keeper (`--keep PATH`): holds QEMU's connection for a process that takes this one's place.
+#[cfg(target_os = "macos")]
+pub fn keep(path: &std::path::Path) -> Result<(), String> {
+    keep::run(path).map_err(|error| error.to_string())
 }
 
 /// The backing scale of the screen a window opens on: 1, or 2 on a Retina screen.
