@@ -101,6 +101,8 @@ fn main() -> ExitCode {
     unsafe { env::remove_var(gpu_loss::VARIABLE) };
     let shown: Arc<Mutex<Option<String>>> = Arc::default();
     gpu_loss::watch(&context, restart.clone(), shown.clone(), LEFT_OUT_ON_RESTART);
+    #[cfg(debug_assertions)]
+    gpu_loss::stand_in();
 
     let (inbox, messages) = mpsc::channel::<Message>();
     let (asks, main_asks) = mpsc::channel::<MainAsk>();
@@ -125,6 +127,7 @@ fn main() -> ExitCode {
         jobs: Jobs::Threads { context: context.clone(), answers: inbox.clone() },
         at_login: at_login && restart.is_none() && !look_only,
         look_only,
+        started_over: restart.is_some(),
         machine: restart.and_then(|note| note.machine),
         main: Some(asks),
         shown,

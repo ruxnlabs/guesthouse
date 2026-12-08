@@ -6,6 +6,7 @@
 mod devices;
 mod dialogs;
 mod display;
+mod gpu_loss;
 mod library;
 mod network;
 mod new_machine;

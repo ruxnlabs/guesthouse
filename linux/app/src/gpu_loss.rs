@@ -4,8 +4,9 @@
 //! so the app starts itself over in place, once, and comes back on the machine it showed, as the GTK
 //! app's `gpu_reset.rs` does. Each screen is a process of its own and restarts itself.
 //!
-//! Not run: a GPU fault is never caused on purpose here. GPUI's frame wait can also hang on a reset
-//! GPU without panicking (read in Phase 0), which this does not catch.
+//! A GPU fault is never caused on purpose here. A debug build has a stand-in instead (`stand_in`):
+//! blade's own words in a panic, which goes through the same hook. GPUI's frame wait can also hang on
+//! a reset GPU without panicking (read in Phase 0), which this does not catch.
 
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::log::write_log;
@@ -23,6 +24,10 @@ pub const VARIABLE: &str = "GUESTHOUSE_APP_RESTARTED";
 const SOONEST_AGAIN: Duration = Duration::from_secs(60);
 /// What blade's panics say when the device is gone.
 const LOST: [&str; 2] = ["GPU has crashed", "ERROR_DEVICE_LOST"];
+/// In a debug build, `GUESTHOUSE_STAND_IN_GPU_LOSS=SECONDS` loses a pretend GPU that long after the
+/// start: a panic with blade's words. The variable is not passed on, so the start over keeps its GPU.
+#[cfg(debug_assertions)]
+const STAND_IN_VARIABLE: &str = "GUESTHOUSE_STAND_IN_GPU_LOSS";
 /// The process itself, which still runs if its file was replaced by an update.
 const THIS_PROGRAM: &str = "/proc/self/exe";
 
@@ -101,6 +106,21 @@ pub fn watch(
         let error = command(&note, std::env::args_os(), left_out).exec();
         let _ = write_log(&context, &format!("app: couldn't start over: {error}"));
     }));
+}
+
+/// The stand-in for a lost device in a debug build, if the variable asks for one. Called before the
+/// app starts any thread, as it takes the variable out of the environment.
+#[cfg(debug_assertions)]
+pub fn stand_in() {
+    let Some(after) = std::env::var(STAND_IN_VARIABLE).ok().and_then(|seconds| seconds.parse().ok()) else {
+        return;
+    };
+    // SAFETY: called before any other thread of the app's runs, as `main` takes out the note.
+    unsafe { std::env::remove_var(STAND_IN_VARIABLE) };
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(after));
+        panic!("GPU has crashed, and no debug information is available ({STAND_IN_VARIABLE})");
+    });
 }
 
 #[cfg(test)]

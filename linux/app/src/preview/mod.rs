@@ -142,6 +142,7 @@ pub fn run_if_asked() -> Option<ExitCode> {
         at_login: false,
         look_only: true,
         machine: None,
+        started_over: false,
         main: None,
         shown: Arc::default(),
     });

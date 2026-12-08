@@ -65,6 +65,8 @@ pub struct Toast {
 /// `PROBLEM_SECONDS`.
 pub const TOAST_TICKS: u32 = 6;
 pub const PROBLEM_TICKS: u32 = 10;
+/// What a start over after a lost GPU says, the GTK app's words.
+const STARTED_OVER: &str = "The graphics card was reset, so Guesthouse started over";
 
 /// What the main thread is asked to do with the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +146,8 @@ pub struct Start {
     pub at_login: bool,
     /// The machine to show first, after a start over.
     pub machine: Option<String>,
+    /// This process is the start over after a lost GPU, which it says once, as the GTK app did.
+    pub started_over: bool,
     pub main: Option<Sender<MainAsk>>,
     pub shown: Arc<Mutex<Option<String>>>,
     pub look_only: bool,
@@ -167,7 +171,11 @@ impl App {
             page_to_end: 0,
             settings_open: false,
             palette: None,
-            toast: None,
+            toast: start.started_over.then(|| Toast {
+                text: STARTED_OVER.to_owned(),
+                bad: false,
+                ticks_left: PROBLEM_TICKS,
+            }),
             news: None,
             question: None,
             sign_in_shown: None,
@@ -199,6 +207,7 @@ impl App {
             at_login: false,
             look_only: false,
             machine: None,
+            started_over: false,
             main: None,
             shown: Arc::default(),
         });
