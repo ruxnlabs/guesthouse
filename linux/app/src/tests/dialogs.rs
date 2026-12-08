@@ -1,2 +1,183 @@
-//! The Dialogs area's model tests: feed its `UiAction`s to `super::app_with`, look at
-//! `view_model::build`. `display.rs` is the pattern.
+//! The Dialogs area: the GTK app's Preferences rows on the Settings sheet, the main menu, About, the
+//! log, the keyboard shortcuts and their keys, and Send Report from its choices to a saved file.
+
+use super::{act, app_with, machines, run_jobs};
+use crate::actions::dialogs::{Open, started};
+use crate::app::Question;
+use crate::view_model::dialogs::accel_label;
+use guesthouse_app_core::log::write_log;
+use guesthouse_app_core::testing::Scratch;
+use guesthouse_ui::areas::dialogs::{DialogsAction, DialogsField, DialogsSheet, Key, ReportSheetVm};
+use guesthouse_ui::{PathKind, TabId, TextFieldId, UiAction};
+
+fn dialogs(action: DialogsAction) -> UiAction {
+    UiAction::Dialogs(action)
+}
+
+fn report_of(model: &guesthouse_ui::AppModel) -> ReportSheetVm {
+    match &model.areas.dialogs.open {
+        Some(DialogsSheet::Report(report)) => report.clone(),
+        other => panic!("no report open: {other:?}"),
+    }
+}
+
+#[test]
+fn the_settings_sheet_has_the_gtk_preferences_rows_and_they_are_remembered() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let model = act(&mut app, UiAction::OpenSettings);
+    let prefs = model.areas.dialogs.preferences.clone().expect("the rows");
+    assert!(!prefs.tray && prefs.notifications && prefs.shortcuts_to_guest, "the GTK app's defaults");
+    assert!(model.host.mcp_settings_note.contains("Devices page"), "Linux has no Sharing tab");
+    assert!(!model.host.mcp_settings_note.contains("Sharing"));
+    act(&mut app, dialogs(DialogsAction::ToggleNotifications));
+    let model = act(&mut app, dialogs(DialogsAction::ToggleShortcutsToGuest));
+    let prefs = model.areas.dialogs.preferences.unwrap();
+    assert!(!prefs.notifications && !prefs.shortcuts_to_guest);
+    let saved = app.prefs();
+    assert_eq!(saved.get("notifications"), Some(&false.into()));
+    assert_eq!(saved.get("shortcuts_on_focus"), Some(&false.into()));
+    // The next start reads them back.
+    let mut again = app_with(&scratch, machines(&scratch));
+    started(&mut again);
+    let prefs = crate::view_model::build(&again).areas.dialogs.preferences.unwrap();
+    assert!(!prefs.notifications && !prefs.shortcuts_to_guest);
+}
+
+#[test]
+fn the_tray_switch_says_so_where_there_is_no_tray() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let model = act(&mut app, dialogs(DialogsAction::ToggleTray));
+    assert!(!model.areas.dialogs.preferences.unwrap().tray);
+    assert_eq!(model.toast.unwrap().message, "This desktop has no tray for the icon to go in.");
+    assert_eq!(app.prefs().get("tray"), Some(&false.into()));
+}
+
+#[test]
+fn the_menu_and_keys_are_the_gtk_app_s_and_about_and_shortcuts_open() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let model = crate::view_model::build(&app);
+    assert!(model.areas.dialogs.menu && model.areas.dialogs.keys);
+    let model = act(&mut app, dialogs(DialogsAction::OpenAbout));
+    let Some(DialogsSheet::About(about)) = model.areas.dialogs.open else { panic!("About") };
+    assert_eq!(about.version, guesthouse_app_core::updates::VERSION);
+    act(&mut app, UiAction::CloseModal);
+    let model = act(&mut app, dialogs(DialogsAction::Key(Key::Shortcuts)));
+    let Some(DialogsSheet::Shortcuts(keys)) = model.areas.dialogs.open else { panic!("shortcuts") };
+    let titles: Vec<&str> = keys.groups.iter().map(|(title, _)| title.as_str()).collect();
+    assert_eq!(titles, ["Library", "Guest Screen"]);
+    assert!(keys.groups[0].1.contains(&("Quit".to_owned(), "Ctrl+Q".to_owned())));
+    assert!(keys.groups[1].1.contains(&("Fullscreen".to_owned(), "Ctrl+Alt+Enter".to_owned())));
+    assert_eq!(accel_label("<Control><Alt>g"), "Ctrl+Alt+G");
+    // Import and Run Setup Again are other areas' flows, and say they aren't here yet.
+    act(&mut app, UiAction::CloseModal);
+    act(&mut app, dialogs(DialogsAction::Import));
+    assert_eq!(app.question, Some(Question::NotHereYet("Import Machine")));
+}
+
+#[test]
+fn the_keys_do_what_the_gtk_window_s_do_and_nothing_over_a_sheet() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let model = act(&mut app, dialogs(DialogsAction::Key(Key::MachineSettings)));
+    assert_eq!(model.shown_tab(), TabId::Display);
+    app.tab = TabId::Overview;
+    act(&mut app, UiAction::OpenSettings);
+    act(&mut app, dialogs(DialogsAction::Key(Key::MachineSettings)));
+    act(&mut app, dialogs(DialogsAction::Key(Key::NewMachine)));
+    act(&mut app, dialogs(DialogsAction::Key(Key::Shortcuts)));
+    assert_eq!(app.tab, TabId::Overview);
+    assert!(app.question.is_none() && app.areas.dialogs.open.is_none());
+    act(&mut app, UiAction::CloseModal);
+    let by_key = act(&mut app, dialogs(DialogsAction::Key(Key::NewMachine)));
+    let mut clicked = app_with(&scratch, machines(&scratch));
+    let by_click = act(&mut clicked, UiAction::OpenNewMachine);
+    assert_eq!(format!("{by_key:?}"), format!("{by_click:?}"), "Ctrl+N does what New Machine does");
+    // Ctrl+Q quits over anything: the window closes, and then the app ends.
+    let model = act(&mut app, dialogs(DialogsAction::Key(Key::Quit)));
+    assert!(model.should_close);
+}
+
+#[test]
+fn the_log_shows_its_end_once_read() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    write_log(&app.context, "app: the card answered late").unwrap();
+    let model = act(&mut app, dialogs(DialogsAction::OpenLog));
+    let Some(DialogsSheet::Log(log)) = model.areas.dialogs.open else { panic!("the log") };
+    assert_eq!(log.text, None);
+    assert!(log.path.ends_with("guesthouse.log"));
+    assert_eq!(app.jobs.whats(), ["read the log"]);
+    run_jobs(&mut app);
+    let Some(DialogsSheet::Log(log)) = crate::view_model::build(&app).areas.dialogs.open else { panic!() };
+    assert!(log.text.unwrap().contains("the card answered late"));
+    let model = act(&mut app, UiAction::CloseModal);
+    assert_eq!(model.areas.dialogs.open, None);
+}
+
+#[test]
+fn a_report_is_gathered_for_the_choices_and_saved_never_sent() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let model = act(&mut app, UiAction::OpenReport);
+    let report = report_of(&model);
+    assert_eq!(report.machines, ["Windows 11", "Ubuntu", "None, it's about the app"]);
+    assert_eq!(report.machine, 2, "no machine has run");
+    assert_eq!(report.kinds.last().map(String::as_str), Some("Something else"));
+    assert_eq!(report.kind, report.kinds.len() - 1);
+    assert!(report.guest_serial && report.guest_logs && !report.ready);
+    assert_eq!(app.jobs.whats(), ["latest machine"]);
+    run_jobs(&mut app);
+    assert_eq!(app.jobs.whats(), ["gather report"]);
+    act(&mut app, dialogs(DialogsAction::ReportMachine(0)));
+    act(&mut app, dialogs(DialogsAction::ToggleGuestSerial));
+    // Each change gathers again; only the last look's answer counts.
+    assert_eq!(app.jobs.whats(), ["gather report", "gather report", "gather report"]);
+    run_jobs(&mut app);
+    let model = act(
+        &mut app,
+        UiAction::TextChanged {
+            field: TextFieldId::Dialogs(DialogsField::ReportDescription),
+            value: "The picture froze".into(),
+        },
+    );
+    let report = report_of(&model);
+    assert!(report.ready && !report.guest_serial && report.machine == 0);
+    assert!(report.contents.contains("description.txt, summary.json, manifest.txt"));
+    assert_eq!(report.description, "The picture froze");
+    act(&mut app, dialogs(DialogsAction::SaveReport));
+    assert_eq!(app.jobs.whats(), ["write report"]);
+    run_jobs(&mut app);
+    let request = crate::view_model::build(&app).path_request.expect("the chooser");
+    let PathKind::Save { name: Some(name), .. } = &request.kind else { panic!("a save chooser") };
+    assert!(name.starts_with("guesthouse-report-"));
+    let place = scratch.path("saved-report");
+    act(&mut app, UiAction::PathsChosen { id: request.id, paths: vec![place.clone()] });
+    assert_eq!(app.jobs.whats(), ["copy report"]);
+    run_jobs(&mut app);
+    let report = report_of(&crate::view_model::build(&app));
+    assert_eq!(report.saved, Some(place.display().to_string()));
+    assert!(place.is_file());
+    // The issue is only offered; its link opens in the browser, which a test doesn't run.
+    act(&mut app, dialogs(DialogsAction::OpenReportIssue));
+    assert_eq!(app.jobs.whats(), ["issue link"]);
+    assert!(matches!(app.areas.dialogs.open, Some(Open::Report(_))));
+}
+
+#[test]
+fn a_cancelled_chooser_leaves_the_report_to_save_again() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::OpenReport);
+    run_jobs(&mut app);
+    run_jobs(&mut app);
+    act(&mut app, dialogs(DialogsAction::SaveReport));
+    assert!(!report_of(&crate::view_model::build(&app)).ready, "not while it is written");
+    run_jobs(&mut app);
+    let id = crate::view_model::build(&app).path_request.unwrap().id;
+    let model = act(&mut app, UiAction::PathsChosen { id, paths: Vec::new() });
+    let report = report_of(&model);
+    assert!(report.ready && report.saved.is_none());
+}

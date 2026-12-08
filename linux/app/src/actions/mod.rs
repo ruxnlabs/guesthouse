@@ -84,7 +84,7 @@ pub fn act(app: &mut App, action: UiAction) {
             app.more_menu_open = false;
             app.settings_open = true;
         }
-        UiAction::OpenReport => app.ask(Question::NotHereYet("Send Report")),
+        UiAction::OpenReport => dialogs::open_report(app),
         UiAction::AskDeleteMachine(_) => app.ask(Question::NotHereYet("Removing a machine")),
         UiAction::OpenPalette => {
             app.more_menu_open = false;
@@ -98,6 +98,7 @@ pub fn act(app: &mut App, action: UiAction) {
             app.settings_open = false;
             app.question = None;
             app.more_menu_open = false;
+            dialogs::close(app);
         }
         UiAction::ConfirmDialog => app.answered(true),
         UiAction::CancelDialog => app.answered(false),

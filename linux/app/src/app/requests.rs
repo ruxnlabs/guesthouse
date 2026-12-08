@@ -20,6 +20,7 @@ impl App {
     /// What the app does as it starts: read the store, ask about HDR and updates, put up the icon,
     /// and open the window unless a login started it and the icon is there to call it by.
     pub fn start(&mut self) {
+        crate::actions::dialogs::started(self);
         if self.look_only {
             self.jobs.spawn("read the store", |context| {
                 let (machines, errors) = machine::load_all(context);
@@ -77,7 +78,7 @@ impl App {
         self.tray_inbox = Some(inbox);
     }
 
-    fn put_up_tray(&mut self) {
+    pub(crate) fn put_up_tray(&mut self) {
         let Some(inbox) = self.tray_inbox.clone() else { return };
         let icons = self.context.paths.runtime.join("icons");
         if let Err(error) = crate::shell::write_icons(&icons) {
@@ -149,7 +150,7 @@ impl App {
                     self.tab = TabId::Display;
                 }
             }
-            AppRequest::Report => self.ask(super::Question::NotHereYet("Send Report")),
+            AppRequest::Report => crate::actions::dialogs::open_report(self),
         }
     }
 

@@ -1,5 +1,6 @@
 //! Command palette, Settings, Problem Report, Confirmation Dialog, and More menu overlays.
 
+use crate::areas::dialogs_view;
 use crate::components::{BtnKind, DivWhenExt, clickable_btn, setting_row, text_field_box, toggle_switch};
 use crate::model::{AppModel, DialogVm, PaletteVm, SettingsVm, UiAction};
 use crate::text_input::{FieldFocus, TextFieldId};
@@ -389,6 +390,7 @@ pub fn render_settings_modal(
             .into_any_element(),
             p,
         ))
+        .children(dialogs_view::settings_rows(&model.areas.dialogs, p, emit_clone))
         .child(setting_row("Updates", &st.update_status, update_ctrl.into_any_element(), p));
 
     if st.installed {
@@ -416,8 +418,8 @@ pub fn render_settings_modal(
 
     scroll = scroll
         .child(setting_row(
-            "MCP server",
-            "Copy configuration JSON for local MCP clients (enable per machine in Sharing).",
+            &model.host.mcp_settings_title,
+            &model.host.mcp_settings_note,
             clickable_btn(
                 "st-copy-mcp",
                 "Copy MCP Config",
@@ -590,6 +592,10 @@ pub fn render_more_menu(
             p,
             move |_, w, cx| e_del(UiAction::AskDeleteMachine(name_del.clone()), w, cx),
         ));
+    }
+    if model.areas.dialogs.menu {
+        // The host's main menu (the Linux app's), in place of the two entries below.
+        return div().child(menu.children(dialogs_view::menu_entries(m.can_delete, p, emit_clone)));
     }
     menu = menu
         .child(clickable_btn("more-settings", "Settings...", BtnKind::Ghost, true, p, move |_, w, cx| {

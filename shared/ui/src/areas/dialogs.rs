@@ -2,33 +2,196 @@
 //!
 //! GTK source to match: `linux/app-gtk/src/` report_dialog/, log_dialog.rs, about.rs, preferences.rs; `window/actions.rs`, `window/library_page.rs`'s menu. The view is `dialogs_view.rs`; `shared/ui/README.md` says how to add to
 //! both.
+//!
+//! Preferences are the shared Settings sheet's (`modals.rs`), with the GTK app's rows it lacks drawn
+//! from `DialogsArea::preferences`; the main menu is the titlebar's more menu, from `DialogsArea::menu`.
 
 use crate::model::{AppModel, UiAction};
 
 /// What the area shows for the whole app, in `AppModel::areas.dialogs`. Each section is an `Option`: a host that
 /// leaves it `None` (the Windows app leaves all of them) shows nothing of it.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct DialogsArea {}
+pub struct DialogsArea {
+    /// The Settings sheet's rows the GTK app's Preferences have and the sheet doesn't.
+    pub preferences: Option<PreferencesVm>,
+    /// The more menu holds the GTK app's main menu in place of its own Settings and Send Report.
+    pub menu: bool,
+    /// The window sends the library's keys (`Key`) to the host.
+    pub keys: bool,
+    /// The area's dialog that is open.
+    pub open: Option<DialogsSheet>,
+}
+
+/// The GTK app's Preferences rows, as switches: its Running and Machine Screens groups.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreferencesVm {
+    /// Keep Running in the Tray.
+    pub tray: bool,
+    pub notifications: bool,
+    /// Send Desktop Shortcuts to the Guest.
+    pub shortcuts_to_guest: bool,
+}
+
+/// One of the area's dialogs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DialogsSheet {
+    About(AboutVm),
+    Log(LogVm),
+    Shortcuts(ShortcutsVm),
+    Report(ReportSheetVm),
+}
+
+/// About Guesthouse. Its words are the GTK app's, in the view.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AboutVm {
+    pub version: String,
+}
+
+/// The end of the app's log.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogVm {
+    /// The log file, under the title.
+    pub path: String,
+    /// `None` while it is read.
+    pub text: Option<String>,
+    /// A new number each time the log is read, so the view scrolls to its end once each time.
+    pub read: u64,
+}
+
+/// The keys, by group: each a title and its keys as a label ("Ctrl+N").
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShortcutsVm {
+    pub groups: Vec<(String, Vec<(String, String)>)>,
+}
+
+/// Send Report: what the person chose, what they wrote, and what the report holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReportSheetVm {
+    /// The machines by name, then the choice of none.
+    pub machines: Vec<String>,
+    pub machine: usize,
+    pub kinds: Vec<String>,
+    pub kind: usize,
+    pub guest_serial: bool,
+    pub guest_logs: bool,
+    /// Said above the rows when the report would be thin, and how to make it fuller.
+    pub thin: Option<String>,
+    pub description: String,
+    pub contact: String,
+    /// The files it holds and what isn't in it, or that it is being gathered.
+    pub contents: String,
+    /// Gathered, and nothing is being written: it can be saved.
+    pub ready: bool,
+    /// Where it was saved, once it was: the dialog then offers an issue.
+    pub saved: Option<String>,
+}
+
+/// The pages the area opens in the browser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Link {
+    Website,
+    Issues,
+    Discord,
+}
+
+impl Link {
+    pub fn address(self) -> &'static str {
+        match self {
+            Self::Website => "https://guesthouse.ruxn.com",
+            Self::Issues => "https://github.com/ruxnlabs/guesthouse/issues",
+            Self::Discord => "https://discord.gg/rN3VARayZV",
+        }
+    }
+}
+
+/// The library's keys, as the GTK app's window has them (`window/actions.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    /// Ctrl+N.
+    NewMachine,
+    /// Ctrl+comma: the selected machine's settings.
+    MachineSettings,
+    /// Ctrl+Q.
+    Quit,
+    /// Ctrl+?.
+    Shortcuts,
+}
 
 /// What the area's controls ask of the host, as `UiAction::Dialogs`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DialogsAction {}
+pub enum DialogsAction {
+    Key(Key),
+    /// The main menu's.
+    Import,
+    RunSetup,
+    OpenLog,
+    OpenShortcuts,
+    OpenAbout,
+    OpenLink(Link),
+    /// The Settings sheet's switches.
+    ToggleTray,
+    ToggleNotifications,
+    ToggleShortcutsToGuest,
+    /// Send Report's.
+    ReportMachine(usize),
+    ReportKind(usize),
+    ToggleGuestSerial,
+    ToggleGuestLogs,
+    SaveReport,
+    OpenReportIssue,
+}
 
 /// The area's text fields, as `TextFieldId::Dialogs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DialogsField {}
+pub enum DialogsField {
+    ReportDescription,
+    ReportContact,
+}
+
+fn report_mut(model: &mut AppModel) -> Option<&mut ReportSheetVm> {
+    match model.areas.dialogs.open.as_mut()? {
+        DialogsSheet::Report(report) => Some(report),
+        _ => None,
+    }
+}
 
 /// The value a field shows.
-pub(crate) fn read_field(_model: &AppModel, field: DialogsField) -> String {
-    match field {}
+pub(crate) fn read_field(model: &AppModel, field: DialogsField) -> String {
+    let Some(DialogsSheet::Report(report)) = &model.areas.dialogs.open else { return String::new() };
+    match field {
+        DialogsField::ReportDescription => report.description.clone(),
+        DialogsField::ReportContact => report.contact.clone(),
+    }
 }
 
 /// Keeps what was typed in a field until the host's next model says it too.
-pub(crate) fn write_field(_model: &mut AppModel, field: DialogsField, _value: String) {
-    match field {}
+pub(crate) fn write_field(model: &mut AppModel, field: DialogsField, value: String) {
+    let Some(report) = report_mut(model) else { return };
+    match field {
+        DialogsField::ReportDescription => report.description = value,
+        DialogsField::ReportContact => report.contact = value,
+    }
 }
 
 /// What Enter in a field asks for, if anything.
 pub(crate) fn submit(field: DialogsField) -> Option<UiAction> {
-    match field {}
+    match field {
+        DialogsField::ReportDescription | DialogsField::ReportContact => None,
+    }
+}
+
+/// The library's key a key press is, where the host takes them: Ctrl+N, Ctrl+comma, Ctrl+Q and
+/// Ctrl+? (Ctrl+Shift+/, which arrives as "?").
+pub(crate) fn key(model: &AppModel, key: &str, ctrl: bool, alt: bool) -> Option<UiAction> {
+    if !model.areas.dialogs.keys || !ctrl || alt {
+        return None;
+    }
+    let key = match key {
+        "n" => Key::NewMachine,
+        "," => Key::MachineSettings,
+        "q" => Key::Quit,
+        "?" => Key::Shortcuts,
+        _ => return None,
+    };
+    Some(UiAction::Dialogs(DialogsAction::Key(key)))
 }
