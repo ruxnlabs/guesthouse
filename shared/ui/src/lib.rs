@@ -27,6 +27,8 @@ pub mod overview;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod report_modal;
 #[cfg(any(windows, target_os = "linux"))]
+pub mod setup;
+#[cfg(any(windows, target_os = "linux"))]
 pub mod sidebar;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod tab_hardware;
