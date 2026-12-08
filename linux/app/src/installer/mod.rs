@@ -30,6 +30,8 @@ pub const IN_A_TERMINAL: u8 = 75;
 /// Where AppRun puts the AppImage's own libraries for the window, beside the payload, on a PC that
 /// lacks them (`build-release.sh`'s installer-libs stage).
 const APPIMAGE_LIBRARIES: &str = "installer-libs/lib";
+/// And its fonts, which the window adds to the PC's (`window.rs`).
+const APPIMAGE_FONTS: &str = "installer-libs/fonts";
 const LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
 /// The installed app finds its folder by this, as the launcher sets it.
 const PROGRAM_VARIABLE: &str = "GUESTHOUSE_PROGRAM";

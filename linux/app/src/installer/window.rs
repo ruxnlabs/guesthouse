@@ -2,14 +2,20 @@
 //! Windows installer's size: the window draws its frame, its buttons follow the desktop's layout, and
 //! the System theme follows the desktop's light or dark.
 
-use super::Start;
 use super::view::InstallView;
+use super::{APPIMAGE_FONTS, Start};
 use gpui::{
-    AppContext, Application, Size, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, px,
+    App, AppContext, Application, Size, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
+    font, px,
 };
+use guesthouse_app_core::log::write_log;
 use guesthouse_ui::setup::watch_button_layout;
 use guesthouse_ui::window_buttons::ButtonLayout;
 use guesthouse_ui::window_placement;
+use std::borrow::Cow;
+use std::fs;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
@@ -29,6 +35,13 @@ pub fn run(start: Start) -> u8 {
     let leaving = exit.clone();
     let no_window = exit.clone();
     Application::new().run(move |cx| {
+        if !fonts_here(&start.payload, cx) {
+            eprintln!("guesthouse: no font to draw the install window with, so it's a terminal's");
+            let _ = write_log(&start.context, "installer: no font here, a terminal instead");
+            no_window.store(super::IN_A_TERMINAL, Ordering::SeqCst);
+            cx.quit();
+            return;
+        }
         let (display_id, bounds) =
             window_placement::centered_window_bounds(Size::new(px(WIDTH), px(HEIGHT)), cx);
         let background = start.look.backdrop.window_background();
@@ -69,6 +82,31 @@ pub fn run(start: Start) -> u8 {
         cx.activate(true);
     });
     exit.load(Ordering::SeqCst)
+}
+
+/// The AppImage's own fonts are added to the PC's, and whether text can be drawn now. GPUI finds the
+/// PC's fonts through fontconfig's configuration, and with none (a PC with no fontconfig-config) it has
+/// no font at all and panics at the first text. With the AppImage's there is always one.
+fn fonts_here(payload: &Path, cx: &mut App) -> bool {
+    let carried: Vec<Cow<'static, [u8]>> = payload
+        .parent()
+        .and_then(|folder| fs::read_dir(folder.join(APPIMAGE_FONTS)).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| fs::read(entry.ok()?.path()).ok())
+        .map(Cow::Owned)
+        .collect();
+    if !carried.is_empty() {
+        let _ = cx.text_system().add_fonts(carried);
+    }
+    let text = cx.text_system().clone();
+    let system_font = font(".SystemUIFont");
+    // GPUI only says by panicking, so the hook that prints and logs a panic is left out of the ask.
+    let hook = panic::take_hook();
+    panic::set_hook(Box::new(|_| {}));
+    let found = panic::catch_unwind(AssertUnwindSafe(|| text.resolve_font(&system_font))).is_ok();
+    panic::set_hook(hook);
+    found
 }
 
 /// The desktop's button layout from the Settings portal, and its changes; with no answer within a
