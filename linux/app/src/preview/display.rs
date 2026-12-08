@@ -2,29 +2,29 @@
 //! the app with the made-up machines (`preview/mod.rs`). The preview runs no job, so what the area
 //! reads from files is made up here as well.
 
-use super::Stage;
+use super::{Stage, on};
 use crate::actions::display::facts::{DisplayFacts, WindowsCards};
 use crate::app::App;
 use guesthouse_app_core::card_choice::CardChoice;
 use guesthouse_app_core::display::{Driver, RunningScreen, ScreenHdr};
 use guesthouse_app_core::gpu_maker::GpuMaker;
 use guesthouse_app_core::tasks::State;
-use guesthouse_ui::TabId;
+use guesthouse_ui::areas::placement::CardId;
 
 pub const STAGES: &[Stage] = &[
     ("display", |app| {
-        app.tab = TabId::Display;
+        app.tab = on(CardId::Screen);
         made_up(app, "w11");
     }),
     ("display-busy", |app| {
-        app.tab = TabId::Display;
+        app.tab = on(CardId::Screen);
         if let Some(entry) = app.entry_mut("w11") {
             entry.status.busy = true;
             entry.status.step = "Installing the display driver".into();
         }
     }),
     ("display-running", |app| {
-        app.tab = TabId::Display;
+        app.tab = on(CardId::Screen);
         made_up(app, "w11");
         if let Some(facts) = app.areas.display.facts.as_mut() {
             facts.package = true;
@@ -41,16 +41,16 @@ pub const STAGES: &[Stage] = &[
         }
     }),
     ("display-gpu", |app| {
-        app.tab = TabId::Overview;
+        app.tab = on(CardId::Gpu);
         made_up(app, "w11");
     }),
     ("display-gpu-ubuntu", |app| {
-        app.tab = TabId::Overview;
+        app.tab = on(CardId::Gpu);
         app.selected = Some("ubuntu".into());
         made_up(app, "ubuntu");
     }),
     ("display-gpu-plain", |app| {
-        app.tab = TabId::Overview;
+        app.tab = on(CardId::Gpu);
         app.selected = Some("plain".into());
         made_up(app, "plain");
         app.areas.display.explained = Some("linux-gpu-setup".into());
@@ -60,7 +60,7 @@ pub const STAGES: &[Stage] = &[
         }
     }),
     ("display-gpu-macos", |app| {
-        app.tab = TabId::Overview;
+        app.tab = on(CardId::Gpu);
         app.selected = Some("plain".into());
         made_up(app, "plain");
         if let Some(entry) = app.entry_mut("plain") {
@@ -69,7 +69,7 @@ pub const STAGES: &[Stage] = &[
         }
     }),
     ("display-gpu-android", |app| {
-        app.tab = TabId::Overview;
+        app.tab = on(CardId::Gpu);
         app.selected = Some("plain".into());
         made_up(app, "plain");
         if let Some(entry) = app.entry_mut("plain") {
@@ -85,7 +85,7 @@ pub const STAGES: &[Stage] = &[
         }
     }),
     ("display-advanced", |app| {
-        app.tab = TabId::Advanced;
+        app.tab = on(CardId::GraphicsTuning);
         made_up(app, "w11");
         app.areas.display.explained = Some("DirectFrames".into());
     }),

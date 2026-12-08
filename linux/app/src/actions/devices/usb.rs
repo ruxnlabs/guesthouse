@@ -1,5 +1,5 @@
 //! USB devices, which can go to a running VM: the GTK app's `settings/usb.rs`, without GTK. What is
-//! plugged in, and what the running VM has, are read on a job's thread when the Devices tab shows,
+//! plugged in, and what the running VM has, are read on a job's thread when the USB card's tab shows,
 //! when the machine starts or stops, on Look Again, and after an attach or detach.
 
 use super::{Asked, DevicesMsg};
@@ -7,7 +7,7 @@ use crate::app::{App, Message};
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::tasks::State;
 use guesthouse_app_core::usb::{UsbDevice, attach_usb, attached_usb, detach_usb, usb_devices};
-use guesthouse_ui::TabId;
+use guesthouse_ui::areas::placement::{CardId, tab_of};
 use std::collections::BTreeSet;
 
 /// What was read, for one machine.
@@ -30,9 +30,9 @@ pub struct UsbState {
     asked_for: Option<(String, bool, bool)>,
 }
 
-/// Each second, on the Devices tab: read again when the machine is another, or it started or stopped.
+/// Each second, on the USB card's tab: read again when the machine is another, or it started or stopped.
 pub fn tick(app: &mut App) {
-    if app.tab != TabId::Devices || !app.window.open {
+    if tab_of(CardId::Usb) != Some(app.tab) || !app.window.open {
         app.areas.devices.usb.asked_for = None;
         return;
     }

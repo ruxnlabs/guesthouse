@@ -2,7 +2,7 @@
 //! the app with the made-up machines (`preview/mod.rs`). Its jobs never run in a preview, so what the
 //! host and Remote View would say is set here.
 
-use super::{Stage, set_state};
+use super::{Stage, on, set_state};
 use crate::actions::network::facts::Facts;
 use crate::actions::network::remote::ViewState;
 use crate::app::App;
@@ -13,13 +13,17 @@ use guesthouse_app_core::network::{Forward, Mode, Protocol};
 use guesthouse_app_core::remote_access::Access;
 use guesthouse_app_core::tasks::State;
 use guesthouse_remote_view_core::share::{DeviceInfo, Permissions, ShareInfo, ShareState};
-use guesthouse_ui::TabId;
 use guesthouse_ui::areas::network::NetworkField;
+use guesthouse_ui::areas::placement::CardId;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STAGES: &[Stage] = &[
     ("network", |app| network(app, false)),
-    ("network-running", |app| network(app, true)),
+    // Running, on the tab of Remote View and Remote Access, which a running machine fills.
+    ("network-running", |app| {
+        network(app, true);
+        app.tab = on(CardId::RemoteView);
+    }),
     ("network-bridged", |app| {
         network(app, false);
         change(app, |machine| {
@@ -58,16 +62,38 @@ pub const STAGES: &[Stage] = &[
     }),
     ("network-devices", |app| {
         network(app, false);
-        app.tab = TabId::Devices;
+        app.tab = on(CardId::Sharing);
         change(app, |machine| machine.share = "/home/me/Shared".into());
     }),
     ("network-advanced", |app| {
         network(app, false);
-        app.tab = TabId::Advanced;
+        app.tab = on(CardId::NetworkAdvanced);
     }),
     ("network-overview", |app| {
         network(app, true);
-        app.tab = TabId::Overview;
+        app.tab = on(CardId::Token);
+        app.areas.network.facts.get_mut("w11").expect("facts").token_missing = true;
+        app.areas.network.cards = vec![CardShare {
+            card: OnCard { maker: GpuMaker::Nvidia, pci: Some("0000:01:00.0".into()) },
+            name: "NVIDIA GeForce RTX 5090".into(),
+            whole: WholeCard {
+                load_percent: Some(37),
+                video_percent: Some(4),
+                memory_used_bytes: Some(9 << 30),
+                memory_total_bytes: Some(32 << 30),
+            },
+            per_process: true,
+            machines: vec![MachineShare {
+                name: "Windows 11".into(),
+                time: GpuTime::Engines([("graphics".to_owned(), 31), ("video".to_owned(), 3)].into()),
+                video: None,
+                card_bytes: Some(6 << 30),
+            }],
+        }];
+    }),
+    ("network-card-share", |app| {
+        network(app, true);
+        app.tab = on(CardId::CardShare);
         app.areas.network.facts.get_mut("w11").expect("facts").token_missing = true;
         app.areas.network.cards = vec![CardShare {
             card: OnCard { maker: GpuMaker::Nvidia, pci: Some("0000:01:00.0".into()) },
@@ -94,7 +120,7 @@ fn change(app: &mut App, change: impl FnOnce(&mut guesthouse_app_core::machine::
 }
 
 fn network(app: &mut App, running: bool) {
-    app.tab = TabId::Network;
+    app.tab = on(CardId::NetworkMode);
     if running {
         set_state(app, "w11", State::Running);
     }

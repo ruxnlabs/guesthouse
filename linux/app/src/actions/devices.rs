@@ -18,6 +18,7 @@ use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::tasks::State;
 use guesthouse_ui::TabId;
 use guesthouse_ui::areas::devices::{DevicesAction, DevicesField, DevicesStepper, DevicesSwitch};
+use guesthouse_ui::areas::placement::{CardId, shows_any, tab_of};
 use std::path::PathBuf;
 
 /// How many ticks the facts are kept before they are read again while a tab of the area shows.
@@ -75,8 +76,8 @@ pub enum DevicesMsg {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathFor {}
 
-/// The tabs whose rows need the facts.
-const TABS: [TabId; 2] = [TabId::Overview, TabId::Advanced];
+/// The cards whose rows need the facts: they are read while a tab with one of them shows.
+const NEED_FACTS: [CardId; 4] = [CardId::Processor, CardId::VideoMemory, CardId::Guest, CardId::Machine];
 
 /// Each second: the facts of the machine shown are read when a tab that needs them shows and they
 /// are old, or the machine or tab is another.
@@ -84,7 +85,7 @@ pub fn tick(app: &mut App) {
     usb::tick(app);
     apps::tick(app);
     let Some(machine) = app.current().map(|entry| entry.machine.clone()) else { return };
-    if !TABS.contains(&app.tab) || !app.window.open {
+    if !shows_any(app.tab, &NEED_FACTS) || !app.window.open {
         app.areas.devices.asked_for = None;
         return;
     }
@@ -103,12 +104,12 @@ pub fn tick(app: &mut App) {
     });
 }
 
-/// The ··· menu's Delete: Overview shows, and the Machine card asks, as its Remove does, scrolled
+/// The ··· menu's Delete: the Machine card's tab shows, and the card asks, as its Remove does, scrolled
 /// into view; at once if the machine's facts are read, else when they come.
 pub fn ask_remove(app: &mut App) {
     app.more_menu_open = false;
     let Some(id) = app.current().map(|entry| entry.machine.id.clone()) else { return };
-    app.tab = TabId::Overview;
+    app.tab = tab_of(CardId::Machine).unwrap_or(TabId::Advanced);
     app.areas.devices.remove_asked = Some(id);
     remove_if_asked(app);
 }

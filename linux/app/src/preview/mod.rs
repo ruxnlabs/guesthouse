@@ -8,7 +8,7 @@
 //!
 //! The variables are the Windows app's: `GUESTHOUSE_APP_PREVIEW` names a stage (`STAGES`),
 //! `GUESTHOUSE_APP_THEME` is `dark`, `light`, `custom` or `system`, `GUESTHOUSE_APP_SECTION` the tab
-//! (`Overview`, `Display`, `Storage`, `Network`, `Devices`, `Apps`, `Advanced`), and
+//! (`Overview`, `Hardware`, `Display`, `Storage`, `Network`, `Sharing`, `Apps`, `Advanced`), and
 //! `GUESTHOUSE_APP_BACKDROP` `frosted`, `subtle` or `solid`.
 //!
 //! The model is the app's own: the controller's state is set up as a stage says and built by
@@ -27,6 +27,7 @@ use crate::app::{App, Message, Start};
 use guesthouse_app_core::machine::{Kind, Machine};
 use guesthouse_app_core::tasks::{State, Status};
 use guesthouse_app_core::testing::{Scratch, scratch_context};
+use guesthouse_ui::areas::placement::{CardId, tab_of};
 use guesthouse_ui::{BackdropMode, TabId, ThemeFlavor, UiAction, WindowLaunch, run_window};
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -36,6 +37,11 @@ const PREVIEW: &str = "GUESTHOUSE_APP_PREVIEW";
 const THEME: &str = "GUESTHOUSE_APP_THEME";
 const SECTION: &str = "GUESTHOUSE_APP_SECTION";
 const BACKDROP: &str = "GUESTHOUSE_APP_BACKDROP";
+
+/// The tab a card is on, for a stage that shows that card.
+pub fn on(card: CardId) -> TabId {
+    tab_of(card).unwrap_or_default()
+}
 
 /// A stage: its name, and what it does to an app that has the three made-up machines.
 pub type Stage = (&'static str, fn(&mut App));
@@ -61,7 +67,37 @@ fn stages() -> Vec<Stage> {
     all.extend_from_slice(devices::STAGES);
     all.extend_from_slice(new_machine::STAGES);
     all.extend_from_slice(dialogs::STAGES);
+    all.push(("everything", everything));
+    all.push(("everything-off", everything_off));
     all
+}
+
+/// Every area's made-up facts for the Windows machine, running: each tab as it would look.
+fn everything(app: &mut App) {
+    everything_off(app);
+    for name in ["storage-running", "display-running", "devices-running", "network-card-share"] {
+        run_stage(app, name);
+    }
+    app.areas.display.custom = None;
+    app.areas.display.refused = None;
+    app.areas.display.explained = None;
+}
+
+/// The same, off.
+fn everything_off(app: &mut App) {
+    for name in ["storage", "display", "display-gpu", "devices-overview", "network"] {
+        run_stage(app, name);
+    }
+    app.areas.devices.explained = None;
+    app.areas.display.explained = None;
+}
+
+fn run_stage(app: &mut App, name: &str) {
+    let tab = app.tab;
+    if let Some((_, stage)) = stages().into_iter().find(|(found, _)| *found == name) {
+        stage(app);
+    }
+    app.tab = tab;
 }
 
 pub fn machines() -> Vec<Machine> {
@@ -117,8 +153,10 @@ pub fn run_if_asked() -> Option<ExitCode> {
         app.look.backdrop = all.into_iter().find(named).unwrap_or(app.look.backdrop);
     }
     if let Ok(section) = std::env::var(SECTION) {
-        app.tab =
-            crate::view_model::TABS.into_iter().find(|tab| tab.label() == section).unwrap_or(TabId::Overview);
+        app.tab = crate::view_model::tabs()
+            .into_iter()
+            .find(|tab| tab.label() == section)
+            .unwrap_or(TabId::Overview);
     }
     stage(&mut app);
     let initial = crate::view_model::build(&app);

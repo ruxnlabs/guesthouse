@@ -48,15 +48,15 @@ fn note(card: &CardVm<DevicesRow>, id: &str) -> Option<NoteVm<DevicesAction>> {
 fn cores_and_ram_wait_for_what_this_pc_allows_then_step_within_it() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
-    let figures = area(&app, 0).figures.unwrap();
-    assert_eq!(figures.title, "Windows 11");
+    let figures = area(&app, 0).processor.unwrap();
+    assert_eq!(figures.title, "Processor and Memory");
     let cores = stepper(&figures, DevicesStepper::Cores);
     assert!(!cores.can_less && !cores.can_more, "nothing to step within until the facts are read");
     let cores_now = app.entry("w11").unwrap().machine.cores;
     let mut facts = DevicesFacts::unknown("w11");
     facts.most_cores = cores_now + 1;
     app.areas.devices.facts = Some(facts);
-    let cores = stepper(&area(&app, 0).figures.unwrap(), DevicesStepper::Cores);
+    let cores = stepper(&area(&app, 0).processor.unwrap(), DevicesStepper::Cores);
     assert!(cores.can_less && cores.can_more);
     assert_eq!(cores.subtitle, "This PC has 16");
     act(&mut app, devices(DevicesAction::Step(DevicesStepper::Cores, 1)));
@@ -76,23 +76,25 @@ fn a_running_machine_s_figures_cannot_change_and_say_so() {
     let mut app = app_with(&scratch, machines(&scratch));
     app.areas.devices.facts = Some(DevicesFacts::unknown("w11"));
     app.entry_mut("w11").unwrap().status.state = State::Running;
-    let figures = area(&app, 0).figures.unwrap();
+    let figures = area(&app, 0).processor.unwrap();
     assert_eq!(figures.note, "The VM must be off to change these.");
     let ram = stepper(&figures, DevicesStepper::Ram);
     assert!(!ram.can_less && !ram.can_more);
-    assert_eq!(switch(&figures, DevicesSwitch::Sound).map(|(_, edit)| edit), Some(false));
+    let sound = area(&app, 0).sound.unwrap();
+    assert_eq!(switch(&sound, DevicesSwitch::Sound).map(|(_, edit)| edit), Some(false));
     act(&mut app, devices(DevicesAction::Step(DevicesStepper::Ram, -1)));
     act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::Sound)));
     assert!(app.jobs.whats().is_empty(), "nothing is saved while it runs");
     // Starting with the PC can change whenever.
-    assert_eq!(switch(&figures, DevicesSwitch::StartWithPc).map(|(_, edit)| edit), Some(true));
+    let startup = area(&app, 0).startup.unwrap();
+    assert_eq!(switch(&startup, DevicesSwitch::StartWithPc).map(|(_, edit)| edit), Some(true));
 }
 
 #[test]
 fn the_switches_save_and_only_a_gpu_machine_has_sound() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
-    assert!(switch(&area(&app, 1).figures.unwrap(), DevicesSwitch::Sound).is_none(), "Ubuntu has none");
+    assert!(area(&app, 1).sound.is_none(), "Ubuntu has none");
     act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::StartWithPc)));
     act(&mut app, devices(DevicesAction::Toggle(DevicesSwitch::NoJail)));
     run_jobs(&mut app);
@@ -101,7 +103,9 @@ fn the_switches_save_and_only_a_gpu_machine_has_sound() {
     assert!(machine.start_without_jail);
     let processor = area(&app, 0).processor.unwrap();
     assert!(!switch(&processor, DevicesSwitch::VcachePin).unwrap().1, "no V-Cache cores were found");
-    assert_eq!(stepper(&processor, DevicesStepper::Vram).subtitle, "In GiB, 0 for none");
+    let video_memory = area(&app, 0).video_memory.unwrap();
+    assert_eq!(stepper(&video_memory, DevicesStepper::Vram).subtitle, "In GiB, 0 for none");
+    assert!(area(&app, 1).video_memory.is_none(), "only Windows has a cap");
 }
 
 #[test]
@@ -136,7 +140,7 @@ fn run_again_needs_a_machine_that_runs() {
 fn remove_asks_in_its_card_and_then_the_machine_leaves_the_library() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
-    act(&mut app, UiAction::SelectTab(TabId::Overview));
+    act(&mut app, UiAction::SelectTab(TabId::Advanced));
     app.update(Message::Tick);
     assert!(app.jobs.whats().contains(&"devices facts w11".to_owned()), "{:?}", app.jobs.whats());
     run_jobs(&mut app);
@@ -158,14 +162,14 @@ fn remove_asks_in_its_card_and_then_the_machine_leaves_the_library() {
 }
 
 #[test]
-fn the_menu_s_delete_asks_in_the_machine_card_on_overview() {
+fn the_menu_s_delete_asks_in_the_machine_card_on_advanced() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
     act(&mut app, UiAction::SelectTab(TabId::Network));
     act(&mut app, UiAction::ToggleMoreMenu);
     assert!(crate::view_model::build(&app).machines[0].can_delete);
     let model = act(&mut app, UiAction::AskDeleteMachine("Windows 11".into()));
-    assert!(model.active_tab == TabId::Overview && !model.more_menu_open);
+    assert!(model.active_tab == TabId::Advanced && !model.more_menu_open);
     // Asked once the machine's facts are read, and the page scrolled to the card.
     app.update(Message::Tick);
     run_jobs(&mut app);
@@ -204,7 +208,7 @@ fn usb_devices_are_read_on_the_devices_tab_and_attach_needs_a_running_machine() 
     plug(&context.usb_devices, "1-1", (1, 2), "Gadget", "ff");
     plug(&context.usb_devices, "1-2", (1, 3), "Keyboard", "03");
     app.context = std::sync::Arc::new(context);
-    act(&mut app, UiAction::SelectTab(TabId::Devices));
+    act(&mut app, UiAction::SelectTab(TabId::Hardware));
     app.update(Message::Tick);
     assert!(app.jobs.whats().contains(&"usb devices w11".to_owned()), "{:?}", app.jobs.whats());
     run_jobs(&mut app);

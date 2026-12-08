@@ -18,20 +18,23 @@ use std::sync::Arc;
 /// leaves it `None` (the Windows app leaves all of them) shows nothing of it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DevicesArea {
-    /// The Overview's card of the machine's figures, under its name: cores, RAM, sound, starting with
-    /// the PC.
-    pub figures: Option<CardVm<DevicesRow>>,
-    /// The Overview's Guest card: the account, the recipe, lean Windows, virus scanning.
-    pub guest: Option<CardVm<DevicesRow>>,
-    /// The Overview's Machine card: deleting the machine or removing it from the library.
-    pub machine: Option<CardVm<DevicesRow>>,
-    /// The Advanced tab's Processor and Memory card: V-Cache pinning, the video memory cap.
+    /// Processor and Memory: cores, RAM, V-Cache pinning.
     pub processor: Option<CardVm<DevicesRow>>,
-    /// The Advanced tab's Security card: starting without a jail.
+    /// Windows' video memory cap.
+    pub video_memory: Option<CardVm<DevicesRow>>,
+    /// Sound, for the machines that have it.
+    pub sound: Option<CardVm<DevicesRow>>,
+    /// The Guest card: the account, the recipe, lean Windows, virus scanning.
+    pub guest: Option<CardVm<DevicesRow>>,
+    /// Security: starting without a jail.
     pub security: Option<CardVm<DevicesRow>>,
-    /// The Devices tab's USB Devices card.
+    /// Start With This PC.
+    pub startup: Option<CardVm<DevicesRow>>,
+    /// The Machine card: deleting the machine or removing it from the library.
+    pub machine: Option<CardVm<DevicesRow>>,
+    /// USB Devices.
     pub usb: Option<CardVm<DevicesRow>>,
-    /// The Apps tab: app windows.
+    /// App windows.
     pub apps: Option<AppsVm>,
     /// The row whose longer explanation is open (`DevicesAction::Explain`), by its id.
     pub explained: Option<String>,

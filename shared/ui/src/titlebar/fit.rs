@@ -16,6 +16,10 @@ pub const GAP: f32 = 6.0;
 pub const GAP_TIGHT: f32 = 4.0;
 pub const BUTTON_PAD: f32 = 11.0;
 pub const BUTTON_PAD_TIGHT: f32 = 8.0;
+/// A tab's side padding, as drawn and when tightened beside the actions (on their own row the
+/// tabs keep theirs).
+pub const TAB_PAD: f32 = 10.0;
+pub const TAB_PAD_TIGHT: f32 = 7.0;
 /// The ··· button and the search icon are squares of this side.
 pub const SQUARE: f32 = 28.0;
 /// Height of the tabs' own row, when they have one.
@@ -48,9 +52,10 @@ fn buttons_w(n: usize) -> f32 {
 }
 
 /// The tab strip: its padding and border, each tab's label and padding, the gaps between.
-pub fn tabs_w(model: &AppModel) -> f32 {
+pub fn tabs_w(model: &AppModel, tight: bool) -> f32 {
     let tabs = model.tabs();
-    let labels: f32 = tabs.iter().map(|t| text_w(t.label(), 12.0) + 20.0).sum();
+    let pad = if tight { TAB_PAD_TIGHT } else { TAB_PAD };
+    let labels: f32 = tabs.iter().map(|t| text_w(t.label(), 12.0) + 2.0 * pad).sum();
     8.0 + labels + 2.0 * tabs.len().saturating_sub(1) as f32
 }
 
@@ -101,11 +106,10 @@ fn left_w(model: &AppModel, chrome: &Chrome, left_buttons: bool) -> f32 {
 pub fn fit(model: &AppModel, chrome: &Chrome, left_buttons: bool) -> Fit {
     let main = chrome.width - left_w(model, chrome, left_buttons);
     let fixed = 14.0 + caption_w(chrome);
-    let tabs = tabs_w(model);
-    if fixed + tabs + DRAG_GAP + actions_w(model, false) <= main {
+    if fixed + tabs_w(model, false) + DRAG_GAP + actions_w(model, false) <= main {
         return Fit::FULL;
     }
-    if fixed + tabs + DRAG_GAP_TIGHT + actions_w(model, true) <= main {
+    if fixed + tabs_w(model, true) + DRAG_GAP_TIGHT + actions_w(model, true) <= main {
         return Fit { tight: true, tab_row: false };
     }
     let tight = fixed + DRAG_GAP + actions_w(model, false) > main;
@@ -115,21 +119,13 @@ pub fn fit(model: &AppModel, chrome: &Chrome, left_buttons: bool) -> Fit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{MachineVm, TabId};
+    use crate::model::MachineVm;
     use crate::window_buttons::{ButtonLayout, WindowButton};
 
     fn linux_model(sidebar: bool) -> AppModel {
         let mut model = AppModel {
             sidebar_open: sidebar,
-            tabs: Some(vec![
-                TabId::Overview,
-                TabId::Display,
-                TabId::Storage,
-                TabId::Network,
-                TabId::Devices,
-                TabId::Apps,
-                TabId::Advanced,
-            ]),
+            tabs: Some(crate::areas::placement::tabs()),
             title_version: "v0.16.2".into(),
             ..AppModel::default()
         };
@@ -148,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn seven_tabs_never_scroll_from_the_smallest_window_up() {
+    fn eight_tabs_never_scroll_from_the_smallest_window_up() {
         let close = ButtonLayout { left: vec![], right: vec![WindowButton::Close] };
         let all = ButtonLayout::default();
         for buttons in [&close, &all] {
@@ -161,7 +157,8 @@ mod tests {
                     // In the titlebar or on their own row, the tabs fit in the space they get.
                     let room =
                         if f.tab_row { main - 28.0 } else { main - 14.0 - caption_w(&c) - DRAG_GAP_TIGHT };
-                    assert!(tabs_w(&model) <= room, "width {width}, sidebar {sidebar}: {f:?}");
+                    let tabs = tabs_w(&model, f.tight && !f.tab_row);
+                    assert!(tabs <= room, "width {width}, sidebar {sidebar}: {f:?}");
                 }
             }
         }

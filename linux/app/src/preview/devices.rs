@@ -2,7 +2,7 @@
 //! the app with the made-up machines (`preview/mod.rs`). The preview runs no job, so what the area
 //! reads from files is made up here as well.
 
-use super::Stage;
+use super::{Stage, on};
 use crate::actions::devices::Asked;
 use crate::actions::devices::apps::{AppsShown, solid_png};
 use crate::actions::devices::facts::{DevicesFacts, RecipeFacts};
@@ -11,18 +11,18 @@ use crate::app::App;
 use guesthouse_app_core::app_windows::page::{Found, Row};
 use guesthouse_app_core::tasks::State;
 use guesthouse_app_core::usb::UsbDevice;
-use guesthouse_ui::TabId;
+use guesthouse_ui::areas::placement::CardId;
 
 pub const STAGES: &[Stage] = &[
     ("devices-overview", |app| {
-        app.tab = TabId::Overview;
+        app.tab = on(CardId::Guest);
         made_up(app, "w11");
         // The GPU card too, to see where the areas' cards sit against each other.
         super::display::made_up(app, "w11");
         app.areas.devices.explained = Some("recipe".into());
     }),
     ("devices-running", |app| {
-        app.tab = TabId::Overview;
+        app.tab = on(CardId::Processor);
         made_up(app, "w11");
         if let Some(entry) = app.entry_mut("w11") {
             entry.status.state = State::Running;
@@ -30,19 +30,19 @@ pub const STAGES: &[Stage] = &[
         }
     }),
     ("devices-remove", |app| {
-        app.tab = TabId::Overview;
+        app.tab = on(CardId::Machine);
         made_up(app, "w11");
         app.areas.devices.question = Some(("w11".into(), Asked::Remove { owned: true }));
     }),
     ("devices-advanced", |app| {
-        app.tab = TabId::Advanced;
+        app.tab = on(CardId::Processor);
         made_up(app, "w11");
         if let Some(facts) = app.areas.devices.facts.as_mut() {
             facts.vcache = "0-7,16-23".into();
         }
     }),
     ("devices-usb", |app| {
-        app.tab = TabId::Devices;
+        app.tab = on(CardId::Usb);
         if let Some(entry) = app.entry_mut("w11") {
             entry.status.state = State::Running;
             entry.status.slot = Some(1);
@@ -70,7 +70,7 @@ pub const STAGES: &[Stage] = &[
         app.areas.devices.question = Some(("w11".into(), question));
     }),
     ("devices-apps", |app| {
-        app.tab = TabId::Apps;
+        app.tab = on(CardId::Apps);
         if let Some(entry) = app.entry_mut("w11") {
             entry.status.state = State::Running;
             entry.status.slot = Some(1);
@@ -115,7 +115,7 @@ pub const STAGES: &[Stage] = &[
         });
     }),
     ("devices-apps-restart", |app| {
-        app.tab = TabId::Apps;
+        app.tab = on(CardId::Apps);
         if let Some(entry) = app.entry_mut("w11") {
             entry.status.state = State::Running;
             entry.status.slot = Some(1);
@@ -142,7 +142,7 @@ pub const STAGES: &[Stage] = &[
         });
     }),
     ("devices-apps-off", |app| {
-        app.tab = TabId::Apps;
+        app.tab = on(CardId::Apps);
         app.areas.devices.apps.shown =
             Some(AppsShown { machine: "w11".into(), on: false, state: State::Off, ..AppsShown::default() });
     }),

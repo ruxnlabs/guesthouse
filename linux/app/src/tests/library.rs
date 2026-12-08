@@ -15,7 +15,8 @@ fn the_store_s_machines_are_listed_and_the_first_is_shown() {
     let names: Vec<_> = model.machines.iter().map(|machine| machine.name.as_str()).collect();
     assert_eq!(names, ["Windows 11", "Ubuntu"]);
     assert_eq!(model.selected_machine.as_deref(), Some("Windows 11"));
-    assert_eq!(model.tabs(), crate::view_model::TABS);
+    assert_eq!(model.tabs(), crate::view_model::tabs());
+    assert_eq!(model.tabs().len(), 8);
     // Linux has no service, so the sidebar has no dot for one.
     assert_eq!(model.host.service_pill, None);
     assert!(model.machines[0].console.is_none());

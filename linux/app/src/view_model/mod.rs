@@ -15,16 +15,11 @@ use crate::app::App;
 use guesthouse_app_core::updates::VERSION;
 use guesthouse_ui::{AppModel, HostText, ServiceView, TabId, ToastVm};
 
-/// The tabs of a machine's page on Linux, in their order (the plan's Phase 4 table).
-pub const TABS: [TabId; 7] = [
-    TabId::Overview,
-    TabId::Display,
-    TabId::Storage,
-    TabId::Network,
-    TabId::Devices,
-    TabId::Apps,
-    TabId::Advanced,
-];
+/// The tabs of a machine's page on Linux, in their order: the placement table's
+/// (`shared/ui/src/areas/placement.rs`).
+pub fn tabs() -> Vec<TabId> {
+    guesthouse_ui::areas::placement::tabs()
+}
 
 pub fn build(app: &App) -> AppModel {
     let mut machines: Vec<_> = app.machines.iter().map(|entry| library::machine_vm(app, entry)).collect();
@@ -55,7 +50,7 @@ pub fn build(app: &App) -> AppModel {
         dialog: modals::dialog(app),
         should_close: app.window.closing,
         host: HostText::linux(),
-        tabs: Some(TABS.to_vec()),
+        tabs: Some(tabs()),
         path_request: app.areas.path.as_ref().map(|(request, _)| request.clone()),
         areas_only: true,
         ..AppModel::default()

@@ -18,8 +18,10 @@ fn storage(action: StorageAction) -> UiAction {
 }
 
 /// A 1 GiB qcow2 disk for the Windows machine, where its file says its disk is.
+/// The app on the Storage tab, where the disk's card is, with w11's disk made.
 fn with_disk(scratch: &Scratch) -> App {
-    let app = app_with(scratch, machines(scratch));
+    let mut app = app_with(scratch, machines(scratch));
+    app.tab = TabId::Storage;
     let disk = app.entry("w11").unwrap().machine.disk.clone();
     std::fs::create_dir_all(std::path::Path::new(&disk).parent().unwrap()).unwrap();
     let made = Command::new("qemu-img").args(["create", "-q", "-f", "qcow2", &disk, "1G"]).status().unwrap();
@@ -36,7 +38,7 @@ fn typed(app: &mut App, field: StorageField, value: &str) -> AppModel {
 }
 
 #[test]
-fn the_disk_is_read_on_overview_and_its_size_shown() {
+fn the_disk_is_read_on_its_tab_and_its_size_shown() {
     let scratch = Scratch::new();
     let mut app = with_disk(&scratch);
     let model = crate::view_model::build(&app);
@@ -158,6 +160,7 @@ fn a_snapshot_is_named_then_taken_and_deleting_one_asks_first() {
 fn an_extra_disk_is_made_attached_and_removed_with_its_file() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
+    app.tab = TabId::Storage;
     let model = act(&mut app, storage(StorageAction::AddDisk));
     let Some(StorageAsk::AddDisk { size, .. }) = area(&model, 0).asking.clone() else {
         panic!("the question")

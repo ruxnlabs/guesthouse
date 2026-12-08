@@ -5,7 +5,7 @@
 //! What the pages need of the host (its interfaces, passt, the bridge, OpenSSH's installer, the
 //! guest's Remote Access, the token file, the shared folder's address) is read on a job (`facts.rs`),
 //! again every few seconds while the window is open (`tick`); so is Remote View (`remote.rs`) while
-//! a Windows machine's Network tab shows, and the card's sharing while a machine runs.
+//! the Remote View card's tab shows a Windows machine, and the card's sharing while a machine runs.
 
 pub mod facts;
 pub mod remote;
@@ -25,8 +25,9 @@ use guesthouse_app_core::remote_access::{APPLY_TASK, Reaches, Service, choose, r
 use guesthouse_app_core::start_checks::share_problem;
 use guesthouse_app_core::tasks::State;
 use guesthouse_app_core::{Failure, Result};
+use guesthouse_ui::PathKind;
 use guesthouse_ui::areas::network::{NetworkAction, NetworkField};
-use guesthouse_ui::{PathKind, TabId};
+use guesthouse_ui::areas::placement::{CardId, tab_of};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -339,14 +340,14 @@ pub fn tick(app: &mut App) {
                 ))
             });
         }
-        if app.tab == TabId::Network && ticks.is_multiple_of(LOOK_EVERY) {
+        if tab_of(CardId::RemoteView) == Some(app.tab) && ticks.is_multiple_of(LOOK_EVERY) {
             remote::look(app);
         }
     }
     look_at_cards(app, ticks);
 }
 
-/// The card's sharing, looked at while a machine runs and the Overview shows.
+/// The card's sharing, looked at while a machine runs and its card's tab shows.
 fn look_at_cards(app: &mut App, ticks: u32) {
     let running: Vec<Running> = app
         .machines
@@ -363,7 +364,8 @@ fn look_at_cards(app: &mut App, ticks: u32) {
         state.cards.clear();
         return;
     }
-    if app.tab != TabId::Overview || state.reading_cards || !ticks.is_multiple_of(LOOK_EVERY) {
+    if tab_of(CardId::CardShare) != Some(app.tab) || state.reading_cards || !ticks.is_multiple_of(LOOK_EVERY)
+    {
         return;
     }
     state.reading_cards = true;

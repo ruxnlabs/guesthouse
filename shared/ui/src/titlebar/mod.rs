@@ -234,7 +234,7 @@ pub fn render_titlebar(
                 .id(SharedString::from(format!("tab-{}", tab.label())))
                 .flex_shrink_0()
                 .h(px(22.0))
-                .px(px(10.0))
+                .px(px(if fit.tight && !fit.tab_row { fit::TAB_PAD_TIGHT } else { fit::TAB_PAD }))
                 .rounded(px(6.0))
                 .flex()
                 .items_center()
