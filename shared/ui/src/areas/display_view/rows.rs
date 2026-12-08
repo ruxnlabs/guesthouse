@@ -234,3 +234,55 @@ pub(crate) fn block(cx: &PageCx, id: &str, text: &str) -> Div {
             cx.on(UiAction::CopyText(text.to_owned())),
         ))
 }
+
+/// A question asked in the card, where the person is looking: its words, commands to copy if it has
+/// them, and its buttons. With no confirm button it only tells, and its one button closes it.
+pub(crate) fn question(
+    cx: &PageCx,
+    vm: &crate::areas::devices::QuestionVm,
+    yes: UiAction,
+    no: UiAction,
+) -> Div {
+    let p = cx.p;
+    let destructive = vm.confirm.as_ref().is_some_and(|(_, destructive)| *destructive);
+    let mut out = div()
+        .w_full()
+        .rounded(px(9.0))
+        .bg(if destructive { p.red_bg } else { p.amber_bg })
+        .border_1()
+        .border_color(if destructive { p.red } else { p.amber })
+        .p(px(12.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .child(vm.title.clone()),
+        )
+        .child(div().text_size(px(12.5)).text_color(p.text).child(vm.body.clone()));
+    if let Some(text) = &vm.block {
+        out = out.child(block(cx, &vm.id, text));
+    }
+    let mut answers = div().flex().justify_end().gap(px(8.0)).child(clickable_btn(
+        SharedString::from(format!("{}-no", vm.id)),
+        if vm.confirm.is_some() { "Cancel" } else { "Close" },
+        BtnKind::Secondary,
+        true,
+        p,
+        cx.on(no),
+    ));
+    if let Some((label, destructive)) = &vm.confirm {
+        answers = answers.child(clickable_btn(
+            SharedString::from(format!("{}-yes", vm.id)),
+            label,
+            if *destructive { BtnKind::Danger } else { BtnKind::Primary },
+            true,
+            p,
+            cx.on(yes),
+        ));
+    }
+    out.child(answers)
+}

@@ -166,6 +166,7 @@ impl App {
         }
         // What an area's rows read from files, for the machine shown.
         crate::actions::display::tick(self);
+        crate::actions::devices::tick(self);
         if self.at_login
             && !self.login_started
             && self.watch.looked

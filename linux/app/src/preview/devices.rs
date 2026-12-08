@@ -1,6 +1,54 @@
 //! The Devices area's preview stages: each a name for `GUESTHOUSE_APP_PREVIEW` and what it does to
-//! the app with the made-up machines (`preview/mod.rs`).
+//! the app with the made-up machines (`preview/mod.rs`). The preview runs no job, so what the area
+//! reads from files is made up here as well.
 
 use super::Stage;
+use crate::actions::devices::Asked;
+use crate::actions::devices::facts::{DevicesFacts, RecipeFacts};
+use crate::app::App;
+use guesthouse_app_core::tasks::State;
+use guesthouse_ui::TabId;
 
-pub const STAGES: &[Stage] = &[];
+pub const STAGES: &[Stage] = &[
+    ("devices-overview", |app| {
+        app.tab = TabId::Overview;
+        made_up(app, "w11");
+        app.areas.devices.explained = Some("recipe".into());
+    }),
+    ("devices-running", |app| {
+        app.tab = TabId::Overview;
+        made_up(app, "w11");
+        if let Some(entry) = app.entry_mut("w11") {
+            entry.status.state = State::Running;
+            entry.status.slot = Some(1);
+        }
+    }),
+    ("devices-remove", |app| {
+        app.tab = TabId::Overview;
+        made_up(app, "w11");
+        app.areas.devices.question = Some(("w11".into(), Asked::Remove { owned: true }));
+    }),
+    ("devices-advanced", |app| {
+        app.tab = TabId::Advanced;
+        made_up(app, "w11");
+        if let Some(facts) = app.areas.devices.facts.as_mut() {
+            facts.vcache = "0-7,16-23".into();
+        }
+    }),
+];
+
+/// What the facts job would have read for a machine made from a recipe, lean, with folders left out
+/// of Defender's scanning.
+fn made_up(app: &mut App, id: &str) {
+    let mut facts = DevicesFacts::unknown(id);
+    facts.ram_said = "Up to 73 GiB. This PC has 96 GiB, and keeps some for itself and the GPU.".into();
+    facts.recipe = Some(RecipeFacts {
+        name: "Steam".into(),
+        said: "From Guesthouse's shelf. Its steps ran at the first start, and all of them worked.".into(),
+        runs: "winget install Valve.Steam\nReboot".into(),
+    });
+    facts.lean = Some(None);
+    facts.scanning = Some("Defender leaves C:\\Games out of its scanning.".into());
+    facts.folders = format!("/var/lib/guesthouse-vms/{id}");
+    app.areas.devices.facts = Some(facts);
+}

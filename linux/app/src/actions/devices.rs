@@ -1,24 +1,194 @@
 //! The Devices area's actions (USB, hardware, apps (app windows), recipe, jail, lean, Defender, macOS, Android, account, start at login, remove): what its controls ask, what is typed in its fields, the
 //! files chosen for it, and its jobs' answers. Its view-model is `view_model/devices.rs`; the window's
 //! side is `shared/ui/src/areas/devices.rs`. `linux/app/README.md` says how to add to it.
+//!
+//! The GTK app's `settings/hardware.rs`, `starting.rs`, `account.rs`, `recipe.rs`, `lean.rs`,
+//! `scan_exclusions.rs`, `jail.rs` and `remove.rs`, without GTK. Its questions are asked in the card
+//! they are about, as the GTK app asked them over its settings.
 
-use crate::app::App;
-use guesthouse_ui::areas::devices::{DevicesAction, DevicesField};
+pub mod facts;
+
+use crate::app::{App, Message};
+use facts::DevicesFacts;
+use guesthouse_app_core::actions::{LEAN_TASK, RECIPE_TASK, SCAN_ALL_TASK};
+use guesthouse_app_core::library::{delete, remove_entry};
+use guesthouse_app_core::machine::Machine;
+use guesthouse_app_core::tasks::State;
+use guesthouse_ui::TabId;
+use guesthouse_ui::areas::devices::{DevicesAction, DevicesField, DevicesStepper, DevicesSwitch};
 use std::path::PathBuf;
+
+/// How many ticks the facts are kept before they are read again while a tab of the area shows.
+const READ_AGAIN_TICKS: u32 = 3;
 
 /// What the area keeps between messages, in `App::areas.devices`.
 #[derive(Debug, Default)]
-pub struct DevicesState {}
+pub struct DevicesState {
+    /// What was last read for the machine shown.
+    pub facts: Option<DevicesFacts>,
+    reading: bool,
+    asked_for: Option<(String, TabId)>,
+    ticks: u32,
+    /// The row whose longer explanation is open.
+    pub explained: Option<String>,
+    /// The question open, and the machine it is about.
+    pub question: Option<(String, Asked)>,
+    /// A delete or removal is under way for this machine.
+    pub removing: Option<String>,
+}
+
+/// A question the area asks in a card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asked {
+    /// Delete the machine with its disk (`owned`), or forget its entry.
+    Remove { owned: bool },
+}
 
 /// Its jobs' answers, as `Message::Devices`.
-pub enum DevicesMsg {}
+pub enum DevicesMsg {
+    Facts(Box<DevicesFacts>),
+    /// A machine was deleted or removed, or why it wasn't.
+    Removed(String, Result<(), String>),
+}
 
 /// What a chooser it opened was for (`App::choose_paths`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathFor {}
 
-pub fn act(_app: &mut App, action: DevicesAction) {
-    match action {}
+/// The tabs whose rows need the facts.
+const TABS: [TabId; 2] = [TabId::Overview, TabId::Advanced];
+
+/// Each second: the facts of the machine shown are read when a tab that needs them shows and they
+/// are old, or the machine or tab is another.
+pub fn tick(app: &mut App) {
+    let Some(machine) = app.current().map(|entry| entry.machine.clone()) else { return };
+    if !TABS.contains(&app.tab) || !app.window.open {
+        app.areas.devices.asked_for = None;
+        return;
+    }
+    let shown = (machine.id.clone(), app.tab);
+    let state = &mut app.areas.devices;
+    state.ticks += 1;
+    let moved = state.asked_for.as_ref() != Some(&shown);
+    if state.reading || !(moved || state.ticks >= READ_AGAIN_TICKS) {
+        return;
+    }
+    state.asked_for = Some(shown);
+    state.ticks = 0;
+    state.reading = true;
+    app.jobs.spawn(format!("devices facts {}", machine.id), move |context| {
+        Message::Devices(DevicesMsg::Facts(Box::new(facts::read(context, &machine))))
+    });
+}
+
+pub fn act(app: &mut App, action: DevicesAction) {
+    let Some(entry) = app.current() else { return };
+    let (machine, status) = (entry.machine.clone(), entry.status.clone());
+    let id = machine.id.clone();
+    let running = status.state == State::Running && !status.busy;
+    let off = status.state == State::Off && !status.busy;
+    match action {
+        // What QEMU is started with changes only while the VM is off, as the GTK rows were greyed.
+        DevicesAction::Toggle(DevicesSwitch::Sound | DevicesSwitch::VcachePin) | DevicesAction::Step(..)
+            if !off => {}
+        DevicesAction::Toggle(switch) => toggle(app, &machine, switch),
+        DevicesAction::Step(stepper, by) => step(app, &machine, stepper, by),
+        DevicesAction::Explain(row) => {
+            let state = &mut app.areas.devices;
+            state.explained = if state.explained.as_deref() == Some(&row) { None } else { Some(row) };
+        }
+        DevicesAction::Answer(yes) => answered(app, yes),
+        // The steps run in the guest, so only in a machine that runs.
+        DevicesAction::RunRecipeAgain if running => app.launch_task(&machine, RECIPE_TASK, None),
+        DevicesAction::RunLeanAgain if running => app.launch_task(&machine, LEAN_TASK, None),
+        DevicesAction::ScanAgain if running => app.launch_task(&machine, SCAN_ALL_TASK, None),
+        DevicesAction::Remove => {
+            let Some(facts) = app.areas.devices.facts.as_ref().filter(|facts| facts.machine == id) else {
+                return;
+            };
+            let owned = facts.owns_files;
+            if off {
+                app.areas.devices.question = Some((id, Asked::Remove { owned }));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A change that is only saved.
+fn save(app: &mut App, id: &str, what: &str, change: impl FnOnce(&mut Machine) + Send + 'static) {
+    app.change_machine(id, what, change);
+}
+
+fn toggle(app: &mut App, machine: &Machine, switch: DevicesSwitch) {
+    let id = &machine.id;
+    match switch {
+        DevicesSwitch::Sound => {
+            let on = !machine.sound;
+            save(app, id, "sound", move |machine| machine.sound = on);
+        }
+        DevicesSwitch::StartWithPc => {
+            let on = !machine.start_with_pc;
+            save(app, id, "start with this pc", move |machine| machine.start_with_pc = on);
+        }
+        DevicesSwitch::VcachePin => {
+            let on = !machine.vcache_pin;
+            save(app, id, "v-cache pinning", move |machine| machine.vcache_pin = on);
+        }
+        DevicesSwitch::NoJail => {
+            let on = !machine.start_without_jail;
+            save(app, id, "start without a jail", move |machine| machine.start_without_jail = on);
+        }
+        DevicesSwitch::AppWindows => {}
+    }
+}
+
+/// One more or one less, within what this PC allows, as the GTK app's spin rows.
+fn step(app: &mut App, machine: &Machine, stepper: DevicesStepper, by: i32) {
+    let Some(facts) = app.areas.devices.facts.as_ref().filter(|facts| facts.machine == machine.id) else {
+        return;
+    };
+    let within =
+        |value: u32, least: u32, most: u32| value.saturating_add_signed(by).clamp(least, most.max(least));
+    let id = &machine.id;
+    match stepper {
+        DevicesStepper::Cores => {
+            let cores = within(machine.cores, facts.least_cores, facts.most_cores);
+            if cores != machine.cores {
+                save(app, id, "cores", move |machine| machine.cores = cores);
+            }
+        }
+        DevicesStepper::Ram => {
+            let ram = within(machine.ram_gib, facts.least_ram, facts.most_ram);
+            if ram != machine.ram_gib {
+                save(app, id, "ram", move |machine| machine.ram_gib = ram);
+            }
+        }
+        DevicesStepper::Vram => {
+            let vram = within(machine.vram_gib, 0, facts.most_vram);
+            if vram != machine.vram_gib {
+                save(app, id, "video memory cap", move |machine| machine.vram_gib = vram);
+            }
+        }
+    }
+}
+
+fn answered(app: &mut App, yes: bool) {
+    let Some((id, asked)) = app.areas.devices.question.take() else { return };
+    if !yes {
+        return;
+    }
+    let Some(machine) = app.entry(&id).map(|entry| entry.machine.clone()) else { return };
+    match asked {
+        Asked::Remove { owned } => {
+            app.areas.devices.removing = Some(id.clone());
+            let what = if owned { "delete" } else { "remove" };
+            app.jobs.spawn(format!("{what} {id}"), move |context| {
+                let done = if owned { delete(context, &machine) } else { remove_entry(context, &machine) };
+                Message::Devices(DevicesMsg::Removed(machine.id.clone(), done.map_err(|failure| failure.0)))
+            });
+        }
+    }
 }
 
 pub fn typed(_app: &mut App, field: DevicesField, _value: String) {
@@ -29,6 +199,19 @@ pub fn chosen(_app: &mut App, what: PathFor, _paths: Vec<PathBuf>) {
     match what {}
 }
 
-pub fn took(_app: &mut App, msg: DevicesMsg) {
-    match msg {}
+pub fn took(app: &mut App, msg: DevicesMsg) {
+    match msg {
+        DevicesMsg::Facts(facts) => {
+            let state = &mut app.areas.devices;
+            state.reading = false;
+            state.facts = Some(*facts);
+        }
+        DevicesMsg::Removed(id, done) => {
+            app.areas.devices.removing = None;
+            match done {
+                Ok(()) => app.removed(&id),
+                Err(problem) => app.problem(problem),
+            }
+        }
+    }
 }

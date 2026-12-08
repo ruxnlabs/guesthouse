@@ -2,17 +2,169 @@
 //!
 //! GTK source to match: `linux/app-gtk/src/settings/` usb, hardware, apps, recipe, jail, lean, scan_exclusions, macos, android, account, starting, remove. The view is `devices_view.rs`; `shared/ui/README.md` says how to add to
 //! both.
+//!
+//! The GTK app puts most of these on other pages than Devices: cores, memory, sound and starting with
+//! the PC on the Overview, with the account, the recipe, lean Windows, virus scanning and removing;
+//! V-Cache pinning, the video memory cap and the jail on Advanced; app windows on Apps. The cards here
+//! keep those places. macOS's and Android's GPU rows are in the Display area's GPU card, beside the
+//! other guests' (`display.rs`). The rows are the Display area's (`SwitchVm`, `NoteVm`, `CardVm`).
 
+pub use super::display::{ButtonVm, CardVm, NoteVm, SwitchVm};
+use crate::UiImage;
 use crate::model::{AppModel, UiAction};
+use std::sync::Arc;
 
 /// What the area shows for one machine, in `MachineVm::areas.devices`. Each section is an `Option`: a host that
 /// leaves it `None` (the Windows app leaves all of them) shows nothing of it.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct DevicesArea {}
+pub struct DevicesArea {
+    /// The Overview's card of the machine's figures, under its name: cores, RAM, sound, starting with
+    /// the PC.
+    pub figures: Option<CardVm<DevicesRow>>,
+    /// The Overview's Guest card: the account, the recipe, lean Windows, virus scanning.
+    pub guest: Option<CardVm<DevicesRow>>,
+    /// The Overview's Machine card: deleting the machine or removing it from the library.
+    pub machine: Option<CardVm<DevicesRow>>,
+    /// The Advanced tab's Processor and Memory card: V-Cache pinning, the video memory cap.
+    pub processor: Option<CardVm<DevicesRow>>,
+    /// The Advanced tab's Security card: starting without a jail.
+    pub security: Option<CardVm<DevicesRow>>,
+    /// The Devices tab's USB Devices card.
+    pub usb: Option<CardVm<DevicesRow>>,
+    /// The Apps tab: app windows.
+    pub apps: Option<AppsVm>,
+    /// The row whose longer explanation is open (`DevicesAction::Explain`), by its id.
+    pub explained: Option<String>,
+}
+
+/// A row of the Devices area's cards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DevicesRow {
+    Switch(SwitchVm<DevicesSwitch>),
+    Stepper(StepperVm),
+    Note(NoteVm<DevicesAction>),
+    /// A question asked in the card it is about, answered with `DevicesAction::Answer`.
+    Question(QuestionVm),
+}
+
+/// A number with a minus and a plus.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepperVm {
+    pub key: DevicesStepper,
+    pub title: String,
+    pub subtitle: String,
+    pub info: String,
+    pub value: String,
+    pub can_less: bool,
+    pub can_more: bool,
+}
+
+/// A question, or something to do first, said where the person is looking.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuestionVm {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    /// Commands to run, with a Copy button.
+    pub block: Option<String>,
+    /// The button that says yes, and whether what it does can't be undone. `None` for something that
+    /// is only told, which has a Close button.
+    pub confirm: Option<(String, bool)>,
+}
+
+/// The Apps tab: the machine's switch for app windows, and its programs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AppsVm {
+    pub switch: SwitchVm<DevicesSwitch>,
+    /// Why the switch counts only from the next start, when it does.
+    pub note: Option<String>,
+    /// "Programs Found in Windows" or "Programs in the Launcher".
+    pub heading: String,
+    /// How many are in the launcher, when the list shows.
+    pub count: Option<String>,
+    /// A line in place of the list or over it: what the page is doing, why it has no list, or that
+    /// the machine is off.
+    pub message: Option<String>,
+    /// The page is asking the guest now.
+    pub looking: bool,
+    /// The message has a Try Again button.
+    pub try_again: bool,
+    pub programs: Vec<ProgramVm>,
+    /// How many minor programs were left out, with a Show All button.
+    pub more: Option<String>,
+    pub footnote: String,
+}
+
+/// One program on the Apps tab.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProgramVm {
+    /// Its launcher app id, which its actions name it by.
+    pub id: String,
+    pub name: String,
+    /// "Open now, 2 windows", "Not running", and so on.
+    pub subtitle: String,
+    pub icon: Option<Arc<UiImage>>,
+    pub can_open: bool,
+    /// Its Open was pressed and the opening has not finished.
+    pub opening: bool,
+    pub in_launcher: bool,
+}
+
+/// The Devices area's switches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DevicesSwitch {
+    #[default]
+    Sound,
+    StartWithPc,
+    VcachePin,
+    /// Start Without a Jail.
+    NoJail,
+    /// Show Apps as Their Own Windows.
+    AppWindows,
+}
+
+/// The Devices area's numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DevicesStepper {
+    Cores,
+    Ram,
+    /// The video memory cap, in GiB.
+    Vram,
+}
 
 /// What the area's controls ask of the host, as `UiAction::Devices`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DevicesAction {}
+pub enum DevicesAction {
+    Toggle(DevicesSwitch),
+    Step(DevicesStepper, i32),
+    /// Opens or closes the longer explanation of the row with this id.
+    Explain(String),
+    /// Puts this text on the clipboard: the view sends it as `UiAction::CopyText`, which the window
+    /// copies.
+    Copy(String),
+    /// The open question's answer: true for its confirm button.
+    Answer(bool),
+    /// Run the recipe's steps again in the running guest.
+    RunRecipeAgain,
+    /// Take Windows' extra apps out again.
+    RunLeanAgain,
+    /// Have Defender scan the left-out folders again.
+    ScanAgain,
+    /// Delete the machine, or remove it from the library; asks first.
+    Remove,
+    /// Look at the USB devices again.
+    LookAtUsb,
+    /// Attach the USB device with this QEMU id, or detach it.
+    AttachUsb(String),
+    DetachUsb(String),
+    /// Ask the guest for its programs again.
+    LookAtApps,
+    ShowAllApps,
+    /// Open the program with this app id, starting the machine if it is off.
+    OpenApp(String),
+    /// Put the program with this app id in this desktop's launcher, or take it out.
+    Launcher(String, bool),
+}
 
 /// The area's text fields, as `TextFieldId::Devices`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

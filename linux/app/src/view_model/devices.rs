@@ -1,7 +1,305 @@
 //! What the Devices area shows for one machine (USB, hardware, apps (app windows), recipe, jail, lean, Defender, macOS, Android, account, start at login, remove), from what the app knows of it. Its actions
 //! are `actions/devices.rs`; the window's side is `shared/ui/src/areas/devices.rs`.
+//!
+//! In the GTK app's words and on its pages: the machine's figures, Guest and Machine on the Overview,
+//! Processor and Memory and Security on Advanced. What only files say comes from the area's facts
+//! (`actions/devices/facts.rs`); a row that needs them waits for them.
 
+use crate::actions::devices::Asked;
+use crate::actions::devices::facts::DevicesFacts;
 use crate::app::{App, Entry};
-use guesthouse_ui::areas::devices::DevicesArea;
+use guesthouse_app_core::lean::what_it_does;
+use guesthouse_app_core::machine::{Kind, Machine};
+use guesthouse_app_core::tasks::{State, Status};
+use guesthouse_ui::areas::devices::{
+    ButtonVm, CardVm, DevicesAction, DevicesArea, DevicesRow, DevicesStepper, DevicesSwitch, NoteVm,
+    QuestionVm, StepperVm, SwitchVm,
+};
+use std::path::Path;
 
-pub fn fill(_app: &App, _entry: &Entry, _area: &mut DevicesArea) {}
+const VM_MUST_BE_OFF: &str = "The VM must be off to change these.";
+const SOUND_NOTE: &str = "Off, the guest's sound card plays nothing, and QEMU gets no way to your audio server or \
+                          any other socket of your desktop's.";
+const VRAM_NOTE: &str = "The most video memory one program in Windows can have. A program that goes past it loses \
+                         its GPU device, and others carry on. 0 is no cap.";
+const PIN_NOTE: &str =
+    "Keeps the VM on the cores that sit beside the CPU's 3D V-Cache, which games run faster on.";
+const START_NOTE: &str =
+    "Starts this machine when Guesthouse starts at login. That is turned on in Preferences.";
+const WINDOWS_ACCOUNT: &str =
+    "Windows signs in by itself. The password is for permission prompts, Remote Desktop and SSH.";
+const LINUX_ACCOUNT: &str =
+    "For a console login if the desktop won't start. The app gets in with its own key.";
+const LEAN_SHORT: &str = "Made without Windows' extra apps";
+const LEAN_NOTE: &str =
+    "Made without the apps Windows adds for every account. Run Again takes out any that came back.";
+const JAIL_NOTE: &str = "Only on a PC whose kernel has no Landlock, where QEMU and the daemon then run as you with \
+                         nothing around them. Without it, a machine doesn't start there. A guest that broke out \
+                         would have your account. The machine's row says so while it runs.";
+/// What a disabled Run Again would say in the GTK app's tooltip, said under the rows here.
+const NOT_RUNNING: &str = "The machine has to be running for these: they run in the guest.";
+
+pub fn fill(app: &App, entry: &Entry, area: &mut DevicesArea) {
+    let (machine, status) = (&entry.machine, &entry.status);
+    let state = &app.areas.devices;
+    let facts = state.facts.as_ref().filter(|facts| facts.machine == machine.id);
+    let asked = state.question.as_ref().filter(|(on, _)| *on == machine.id).map(|(_, asked)| asked);
+    area.explained = state.explained.clone();
+    area.figures = Some(figures(machine, status, facts));
+    area.guest = guest(app, machine, status, facts);
+    area.machine = facts.map(|facts| remove(machine, status, facts, asked, state.removing.is_some()));
+    area.processor = Some(processor(machine, status, facts));
+    area.security = Some(CardVm {
+        title: "Security".to_owned(),
+        note: String::new(),
+        rows: vec![switch(
+            DevicesSwitch::NoJail,
+            "Start Without a Jail",
+            "Only on a PC with no Landlock",
+            JAIL_NOTE,
+            machine.start_without_jail,
+            true,
+        )],
+    });
+}
+
+/// Whether the VM is off, with nothing going on.
+fn is_off(status: &Status) -> bool {
+    status.state == State::Off && !status.busy
+}
+
+fn switch(
+    key: DevicesSwitch,
+    title: &str,
+    subtitle: &str,
+    info: &str,
+    on: bool,
+    can_edit: bool,
+) -> DevicesRow {
+    DevicesRow::Switch(SwitchVm {
+        key,
+        title: title.to_owned(),
+        subtitle: subtitle.to_owned(),
+        info: info.to_owned(),
+        on,
+        can_edit,
+    })
+}
+
+fn note(id: &str, title: &str, subtitle: &str, info: &str) -> NoteVm<DevicesAction> {
+    NoteVm {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        subtitle: subtitle.to_owned(),
+        info: info.to_owned(),
+        block: None,
+        buttons: Vec::new(),
+    }
+}
+
+fn button(label: &str, action: DevicesAction, enabled: bool) -> ButtonVm<DevicesAction> {
+    ButtonVm { label: label.to_owned(), action, enabled, destructive: false }
+}
+
+fn stepper(
+    key: DevicesStepper,
+    title: &str,
+    value: String,
+    range: Option<(u32, u32, u32)>,
+    off: bool,
+) -> StepperVm {
+    let (now, least, most) = range.unwrap_or((0, 0, 0));
+    StepperVm {
+        key,
+        title: title.to_owned(),
+        subtitle: String::new(),
+        info: String::new(),
+        value,
+        can_less: off && range.is_some() && now > least,
+        can_more: off && range.is_some() && now < most,
+    }
+}
+
+/// The card under the machine's name: cores, RAM, sound, starting with the PC.
+fn figures(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -> CardVm<DevicesRow> {
+    let off = is_off(status);
+    let mut cores = stepper(
+        DevicesStepper::Cores,
+        "Cores",
+        machine.cores.to_string(),
+        facts.map(|facts| (machine.cores, facts.least_cores, facts.most_cores)),
+        off,
+    );
+    cores.subtitle = facts.map(|facts| format!("This PC has {}", facts.host_cores)).unwrap_or_default();
+    let mut ram = stepper(
+        DevicesStepper::Ram,
+        "RAM",
+        format!("{} GiB", machine.ram_gib),
+        facts.map(|facts| (machine.ram_gib, facts.least_ram, facts.most_ram)),
+        off,
+    );
+    // The first sentence is the figure, and the reasons behind it go behind the info button.
+    if let Some(said) = facts.map(|facts| facts.ram_said.as_str()) {
+        match said.split_once(". ") {
+            Some((figure, reasons)) => (ram.subtitle, ram.info) = (figure.to_owned(), reasons.to_owned()),
+            None => ram.subtitle = said.trim_end_matches('.').to_owned(),
+        }
+    }
+    let mut rows = vec![DevicesRow::Stepper(cores), DevicesRow::Stepper(ram)];
+    // Only a GPU machine has ever had sound, and macOS and Android guests count as one.
+    if machine.kind == Kind::Windows || machine.macos() || machine.android() {
+        rows.push(switch(DevicesSwitch::Sound, "Sound", "Through PipeWire", SOUND_NOTE, machine.sound, off));
+    }
+    rows.push(switch(
+        DevicesSwitch::StartWithPc,
+        "Start With This PC",
+        "When Guesthouse starts at login",
+        START_NOTE,
+        machine.start_with_pc,
+        true,
+    ));
+    CardVm {
+        title: machine.name.clone(),
+        note: if off { String::new() } else { VM_MUST_BE_OFF.to_owned() },
+        rows,
+    }
+}
+
+/// The Guest card: the account the install made, the recipe, lean Windows, virus scanning.
+fn guest(
+    app: &App,
+    machine: &Machine,
+    status: &Status,
+    facts: Option<&DevicesFacts>,
+) -> Option<CardVm<DevicesRow>> {
+    let running = status.state == State::Running && !status.busy;
+    let mut rows = Vec::new();
+    let account_note = match machine.kind {
+        Kind::Windows => Some(WINDOWS_ACCOUNT),
+        Kind::Linux => Some(LINUX_ACCOUNT),
+        Kind::Plain => None,
+    };
+    if let Some(info) = account_note {
+        let file = machine.password_file(&app.context).display().to_string();
+        let said = format!("{}, with its password in {file}", machine.account());
+        let mut row = note("account", "Account", &said, info);
+        // The GTK app let the path be selected in the row; here it's copied.
+        row.buttons.push(button("Copy Path", DevicesAction::Copy(file), true));
+        rows.push(DevicesRow::Note(row));
+    }
+    let mut needs_running = false;
+    if let Some(recipe) = facts.and_then(|facts| facts.recipe.as_ref()) {
+        let mut row = note("recipe", &recipe.name, &recipe.said, "");
+        row.block = Some(recipe.runs.clone());
+        row.buttons.push(button("Show", DevicesAction::Explain("recipe".to_owned()), true));
+        row.buttons.push(button("Run Again", DevicesAction::RunRecipeAgain, running));
+        rows.push(DevicesRow::Note(row));
+        needs_running = true;
+    }
+    if let Some(done) = facts.and_then(|facts| facts.lean.as_ref()) {
+        let mut row = note("lean", "Lean Windows", done.as_deref().unwrap_or(LEAN_SHORT), LEAN_NOTE);
+        row.block = Some(what_it_does());
+        row.buttons.push(button("Show", DevicesAction::Explain("lean".to_owned()), true));
+        row.buttons.push(button("Run Again", DevicesAction::RunLeanAgain, running));
+        rows.push(DevicesRow::Note(row));
+        needs_running = true;
+    }
+    if let Some(said) = facts.and_then(|facts| facts.scanning.as_ref()) {
+        let mut row = note("scanning", "Virus Scanning", said, "");
+        row.buttons.push(button("Scan Them Again", DevicesAction::ScanAgain, running));
+        rows.push(DevicesRow::Note(row));
+        needs_running = true;
+    }
+    let note = if needs_running && !running { NOT_RUNNING.to_owned() } else { String::new() };
+    (!rows.is_empty()).then(|| CardVm { title: "Guest".to_owned(), note, rows })
+}
+
+/// The Machine card: delete it, or forget an entry whose disk lives elsewhere, asked first.
+fn remove(
+    machine: &Machine,
+    status: &Status,
+    facts: &DevicesFacts,
+    asked: Option<&Asked>,
+    removing: bool,
+) -> CardVm<DevicesRow> {
+    let off = is_off(status);
+    let owned = facts.owns_files;
+    let folder = Path::new(&machine.disk).parent().unwrap_or(Path::new("/")).display().to_string();
+    let (title, said, label) = if owned {
+        ("Delete Machine", "Its disk too".to_owned(), "Delete")
+    } else {
+        ("Remove From Library", format!("Its disk stays in {folder}"), "Remove")
+    };
+    let mut row = note("remove", title, &said, "");
+    row.buttons.push(ButtonVm {
+        label: label.to_owned(),
+        action: DevicesAction::Remove,
+        enabled: off && !removing && asked.is_none(),
+        destructive: true,
+    });
+    let mut rows = vec![DevicesRow::Note(row)];
+    if let Some(Asked::Remove { owned }) = asked {
+        let (title, body, label) = if *owned {
+            (
+                format!("Delete {}?", machine.name),
+                format!(
+                    "This deletes its disk and everything on it, in {}. It cannot be undone.",
+                    facts.folders
+                ),
+                "Delete",
+            )
+        } else {
+            (
+                format!("Remove {} From the Library?", machine.name),
+                format!("Only the entry goes. The disk stays at {} and is not touched.", machine.disk),
+                "Remove",
+            )
+        };
+        rows.push(DevicesRow::Question(QuestionVm {
+            id: "remove-question".to_owned(),
+            title,
+            body,
+            block: None,
+            confirm: Some((label.to_owned(), true)),
+        }));
+    }
+    let note = if off { String::new() } else { "Shut the VM down first.".to_owned() };
+    CardVm { title: "Machine".to_owned(), note, rows }
+}
+
+/// The Advanced tab's Processor and Memory card.
+fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -> CardVm<DevicesRow> {
+    let off = is_off(status);
+    let vcache = facts.map(|facts| facts.vcache.clone()).unwrap_or_default();
+    let said = if vcache.is_empty() {
+        "This CPU has no V-Cache cores".to_owned()
+    } else {
+        format!("On CPUs {vcache}")
+    };
+    let mut rows = vec![switch(
+        DevicesSwitch::VcachePin,
+        "V-Cache Pinning",
+        &said,
+        PIN_NOTE,
+        machine.vcache_pin,
+        off && !vcache.is_empty(),
+    )];
+    // Only Windows' GPU-PV has a cap.
+    if machine.kind == Kind::Windows {
+        let mut vram = stepper(
+            DevicesStepper::Vram,
+            "Video Memory Cap",
+            machine.vram_gib.to_string(),
+            facts.map(|facts| (machine.vram_gib, 0, facts.most_vram)),
+            off,
+        );
+        vram.subtitle = "In GiB, 0 for none".to_owned();
+        vram.info = VRAM_NOTE.to_owned();
+        rows.push(DevicesRow::Stepper(vram));
+    }
+    CardVm {
+        title: "Processor and Memory".to_owned(),
+        note: if off { String::new() } else { VM_MUST_BE_OFF.to_owned() },
+        rows,
+    }
+}
