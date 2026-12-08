@@ -104,12 +104,12 @@ impl App {
         }
     }
 
-    /// Brings the window up: a new one if none is open. One that is open is closed and opened again,
-    /// as GPUI on Wayland can't give it the focus without a token of its own (`notes in README`).
+    /// Brings the window up: a new one if none is open. One that is open stays as it is and asks the
+    /// desktop for attention; GPUI 0.2.2 has no outside token to take the focus with, so GNOME may
+    /// say the window is ready instead of raising it. Nothing here closes a window or ends the app.
     pub fn present(&mut self) {
         if self.window.open {
-            self.window.reopen = true;
-            self.window.closing = true;
+            self.window.attention += 1;
         } else if !self.window.asked {
             self.window.asked = true;
             self.tell_main(MainAsk::Open);
@@ -128,18 +128,18 @@ impl App {
     }
 
     pub(super) fn window_opened(&mut self) {
-        self.window = super::WindowState { open: true, ..Default::default() };
+        let attention = self.window.attention;
+        self.window = super::WindowState { open: true, attention, ..Default::default() };
     }
 
+    /// The window is gone, by its close button or Quit: the app ends unless the tray keeps it.
     pub(super) fn window_closed(&mut self) {
-        let reopen = self.window.reopen;
-        self.window = super::WindowState::default();
+        let attention = self.window.attention;
+        self.window = super::WindowState { attention, ..Default::default() };
         self.more_menu_open = false;
-        if self.quitting || (!reopen && self.tray.is_none()) {
+        if self.quitting || self.tray.is_none() {
             self.done = true;
             self.tell_main(MainAsk::Quit);
-        } else if reopen {
-            self.present();
         }
     }
 

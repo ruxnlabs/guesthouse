@@ -192,8 +192,6 @@ impl ScreenPage {
         parts.pill.fullscreen.connect_clicked(move |_| this.toggle_fullscreen());
         let this = self.clone();
         parts.pill.capture.connect_clicked(move |_| this.toggle_capture());
-        let this = self.clone();
-        parts.pill.back.connect_clicked(move |_| this.0.window.ask_app(&AppRequest::Window));
         self.connect_menu();
         let this = self.clone();
         let handler = parts.window.widget().connect_fullscreened_notify(move |_| this.on_fullscreened());

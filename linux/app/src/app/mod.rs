@@ -81,8 +81,8 @@ pub struct WindowState {
     pub asked: bool,
     /// The model says the window should close.
     pub closing: bool,
-    /// Once it has closed, a new one opens: how a window is brought to the front (`requests.rs`).
-    pub reopen: bool,
+    /// Changed to ask the desktop to bring the open window forward (`AppModel::attention`).
+    pub attention: u64,
 }
 
 pub struct App {

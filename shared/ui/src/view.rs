@@ -95,6 +95,9 @@ impl GuesthouseView {
             window.remove_window();
             return;
         }
+        if next.attention != self.model.attention {
+            window.activate_window();
+        }
         if next.page_to_end != self.model.page_to_end {
             self.page_scroll.scroll_to_bottom();
         }

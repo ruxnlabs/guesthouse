@@ -1,20 +1,17 @@
 //! Keeping the screen true to its machine: each second a thread reads the machine's file and what it is
 //! doing, and the screen follows. A change made in the app, with `guesthouse-vm` or by a task comes
-//! in with the file. A machine that is off has no screen, so the window closes; one whose start
-//! failed brings the app's window forward too, if the app runs, as that says what went wrong.
+//! in with the file. A machine that is off has no screen, so the window closes, and that is all:
+//! the screen is a window of its own, as on Windows, and asks nothing of the app's window.
 
 use super::Window;
 use crate::common::in_background;
-use crate::icons::APP_ID;
-use gtk::{gio, glib};
+use gtk::glib;
 use guesthouse_app_core::machine::{Machine, load};
 use guesthouse_app_core::process_stat::Seen;
-use guesthouse_app_core::screen::app_request::AppRequest;
 use guesthouse_app_core::tasks::{State, Status, status_since};
 use std::time::Duration;
 
 const TICK: Duration = Duration::from_secs(1);
-const BUS_CALL_MILLISECONDS: i32 = 1000;
 
 #[derive(Default)]
 pub struct WatchState {
@@ -35,23 +32,6 @@ pub fn start(window: &Window) {
         window.look();
         glib::ControlFlow::Continue
     });
-}
-
-/// Whether the app's own window is up, by its application id on the session's bus.
-fn app_runs() -> bool {
-    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else { return false };
-    let reply = bus.call_sync(
-        Some("org.freedesktop.DBus"),
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-        "NameHasOwner",
-        Some(&glib::variant::ToVariant::to_variant(&(APP_ID,))),
-        None,
-        gio::DBusCallFlags::NONE,
-        BUS_CALL_MILLISECONDS,
-        gio::Cancellable::NONE,
-    );
-    reply.ok().and_then(|reply| reply.get::<(bool,)>()).is_some_and(|(owned,)| owned)
 }
 
 impl Window {
@@ -96,9 +76,6 @@ impl Window {
         self.0.watch.borrow_mut().running_before = running;
         if status.state == State::Off {
             self.0.watch.borrow_mut().closing = true;
-            if !status.error.is_empty() && app_runs() {
-                self.ask_app(&AppRequest::Window);
-            }
             self.close();
             return;
         }

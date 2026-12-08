@@ -16,16 +16,56 @@ fn closing_the_window_without_a_tray_ends_the_app() {
 }
 
 #[test]
-fn a_second_start_while_open_closes_the_window_and_opens_it_again() {
+fn a_request_for_the_window_while_it_is_open_leaves_it_open_and_asks_for_attention() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
+    let before = crate::view_model::build(&app).attention;
     app.update(Message::Asked(Asked { request: AppRequest::Window, token: None }));
-    assert!(crate::view_model::build(&app).should_close);
-    app.update(Message::WindowClosed);
-    assert!(!app.done);
-    assert!(app.window.asked);
-    app.update(Message::WindowOpened);
-    assert!(!crate::view_model::build(&app).should_close);
+    let model = crate::view_model::build(&app);
+    assert!(!model.should_close && !app.done && app.window.open);
+    assert_eq!(model.attention, before + 1);
+    // The tray's Show does the same.
+    app.update(Message::Tray(crate::shell::tray::TrayAsk::Show));
+    assert!(!crate::view_model::build(&app).should_close && !app.done);
+}
+
+/// A screen that closes, by its close button, because its machine shut down or was forced off, or
+/// on an error, asks nothing of the app now: what the app sees is only its machine going off.
+#[test]
+fn a_machine_that_goes_off_under_its_screen_leaves_the_window_and_the_app_as_they_were() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    for error in ["", "The VM stopped: QEMU said the card is in use."] {
+        let entry = app.entry_mut("w11").unwrap();
+        entry.status.state = guesthouse_app_core::tasks::State::Running;
+        entry.status.slot = Some(1);
+        // The look finds nothing running in the scratch store: the machine is off.
+        app.update(Message::Tick);
+        super::run_jobs(&mut app);
+        app.entry_mut("w11").unwrap().status.error = error.to_owned();
+        let model = crate::view_model::build(&app);
+        assert!(!model.should_close && !app.done && app.window.open && !app.window.asked);
+        assert_eq!(app.entry("w11").unwrap().status.state, guesthouse_app_core::tasks::State::Off);
+        assert!(model.machines[0].can_start || !model.machines[0].can_stop);
+    }
+}
+
+#[test]
+fn settings_asked_while_open_keeps_the_app_and_shows_display_for_that_machine() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    app.update(Message::Asked(Asked { request: AppRequest::Settings("ubuntu".into()), token: None }));
+    let model = crate::view_model::build(&app);
+    assert!(!model.should_close && !app.done && app.window.open);
+    assert_eq!((model.selected_machine.as_deref(), model.shown_tab()), (Some("ubuntu"), TabId::Display));
+}
+
+#[test]
+fn a_report_asked_while_open_keeps_the_app() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    app.update(Message::Asked(Asked { request: AppRequest::Report, token: None }));
+    assert!(!crate::view_model::build(&app).should_close && !app.done && app.window.open);
 }
 
 #[test]

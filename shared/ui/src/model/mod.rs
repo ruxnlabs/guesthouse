@@ -60,6 +60,10 @@ pub struct AppModel {
     pub areas: AppAreas,
     /// A file or folder chooser the host wants open (`model/paths.rs`).
     pub path_request: Option<PathRequest>,
+    /// Changed by the host to ask the desktop to bring the open window forward, once per change: a
+    /// second start, the tray, a screen's request. The window stays as it is; the Windows app leaves
+    /// it at 0.
+    pub attention: u64,
     /// Changed by the host to scroll the page to its end once, where a question it just opened is
     /// (the Machine card's, on Overview). The Windows app leaves it at 0.
     pub page_to_end: u64,
