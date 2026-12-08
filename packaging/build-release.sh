@@ -20,7 +20,8 @@
 #
 # Everything built here only runs on this system's glibc or a newer one, so a release doesn't run this
 # directly: packaging/build-in-images.sh runs each stage in its own image. On its own it builds for
-# this PC, which is what install.sh --from-source wants. QEMU_UPSTREAM can name a local clone of QEMU.
+# this PC, which is what install.sh --from-source wants. QEMU_UPSTREAM can name a local clone of QEMU,
+# and BUILD_JOBS how many jobs ninja runs at once.
 #
 # The display driver can't be built here, as it needs Windows and Microsoft's kit, so --display-driver
 # names the folder holding what guest/drivers/windows-display/BUILDING.md builds: GuesthouseDisplay.dll and
@@ -182,7 +183,7 @@ build_virgl() {
     [ ! -d "$build" ] || rm -rf "${build:?}"
     # shellcheck disable=SC2086 # the options are words on purpose
     meson setup "$build" "$VIRGL_TREE" --prefix="$VIRGL_PREFIX" --libdir=lib $VIRGL_OPTIONS
-    ninja -C "$build" install
+    ninja ${BUILD_JOBS:+-j "$BUILD_JOBS"} -C "$build" install
 }
 
 # From upstream, at the exact commit.
@@ -224,7 +225,7 @@ configure_bridge_helper() {
 
 build_bridge_helper() {
     configure_bridge_helper
-    ninja -C "$OUT/bridge-helper-build" qemu-bridge-helper
+    ninja ${BUILD_JOBS:+-j "$BUILD_JOBS"} -C "$OUT/bridge-helper-build" qemu-bridge-helper
     helper=$OUT/bridge-helper-build/qemu-bridge-helper
     # Without libcap-ng it would keep root for everything it does.
     ldd "$helper" | grep -q 'libcap-ng' || die "the bridge helper was built without libcap-ng."
@@ -237,7 +238,7 @@ build_qemu() {
     # The Linux route's helper, once the patch has it.
     [ ! -d "$QEMU_TREE/hw/misc/nvfwd" ] || targets="$targets hw/misc/nvfwd/nvfwd-sensord"
     # shellcheck disable=SC2086 # two words on purpose
-    ninja -C "$OUT/qemu-build" $targets
+    ninja ${BUILD_JOBS:+-j "$BUILD_JOBS"} -C "$OUT/qemu-build" $targets
 }
 
 # Which package a library came from, and the source package that was built from.

@@ -63,8 +63,11 @@ in_image() {
         mcp_mount="-v $MCP_DIR:$MCP_DIR:ro"
         mcp_env="-e GUESTHOUSE_MCP_DIR=$MCP_DIR"
     fi
+    # BUILD_JOBS keeps a build to that many jobs at once, cargo's and ninja's, so a PC someone is using
+    # keeps room. CARGO_BUILD_JOBS alone still goes to cargo.
     jobs_env=
-    [ -z "${CARGO_BUILD_JOBS:-}" ] || jobs_env="-e CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"
+    [ -z "${CARGO_BUILD_JOBS:-${BUILD_JOBS:-}}" ] || jobs_env="-e CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$BUILD_JOBS}"
+    [ -z "${BUILD_JOBS:-}" ] || jobs_env="$jobs_env -e BUILD_JOBS=$BUILD_JOBS"
     # shellcheck disable=SC2086 # empty, or a flag and its value, and no folder here has a space
     "$ENGINE" run --rm --security-opt label=disable "$AS_USER" -e "HOME=$OUT/home" $jobs_env \
         -e "CARGO_TARGET_DIR=$OUT/target" -v "$OUT:$OUT" -v "$TREE:$TREE" $driver_mount $mcp_mount $mcp_env -w "$TREE" "$1" \
