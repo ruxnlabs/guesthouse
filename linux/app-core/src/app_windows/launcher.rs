@@ -528,9 +528,7 @@ fn split_exec_first(exec: &str) -> Option<(String, &str)> {
 /// points at a different (typically older versioned) `guesthouse` binary. Returns `None` if already
 /// current or not a Guesthouse app-windows launcher.
 fn rewrite_exec_line(text: &str, target_bin: &str) -> Option<String> {
-    if value_of(text, KEY_MACHINE).is_none() {
-        return None;
-    }
+    value_of(text, KEY_MACHINE)?;
     let raw_exec = value_of(text, "Exec")?;
     let unescaped = unescape_value(raw_exec);
     let (old_bin, rest) = split_exec_first(&unescaped)?;

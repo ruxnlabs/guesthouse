@@ -3,7 +3,7 @@
 //! accent and backdrop; a choice the GTK app saved that still means something is read as before.
 
 use guesthouse_app_core::settings::Fields;
-use guesthouse_ui::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
+use guesthouse_ui::{AccentColor, BackdropMode, CustomThemeColors, SavedWindow, ThemeFlavor};
 use serde_json::{Value, json};
 
 /// The shared window's own keys.
@@ -14,6 +14,10 @@ const CUSTOM_THEME: &str = "custom_theme";
 /// The GTK app's colour scheme: "" follows the desktop, "light", "dark". The screen's bar still
 /// follows it, so a choice made here is written there too.
 const SCHEME: &str = "scheme";
+/// The main window's remembered size and maximized state (same keys as the GTK app).
+const WINDOW_WIDTH: &str = "width";
+const WINDOW_HEIGHT: &str = "height";
+const WINDOW_MAXIMIZED: &str = "maximized";
 /// The GTK app's switches, which mean the same here.
 pub const TRAY: &str = "tray";
 pub const NOTIFICATIONS: &str = "notifications";
@@ -90,6 +94,29 @@ pub fn wants_notifications(prefs: &Fields) -> bool {
     prefs.get(NOTIFICATIONS) != Some(&Value::Bool(false))
 }
 
+/// The main window's remembered size and maximized state, if valid numbers were saved.
+pub fn saved_window(prefs: &Fields) -> Option<SavedWindow> {
+    let width = prefs.get(WINDOW_WIDTH).and_then(Value::as_u64)?.try_into().ok()?;
+    let height = prefs.get(WINDOW_HEIGHT).and_then(Value::as_u64)?.try_into().ok()?;
+    if width < 900 || height < 580 {
+        return None;
+    }
+    let maximized = prefs.get(WINDOW_MAXIMIZED) == Some(&Value::Bool(true));
+    Some(SavedWindow { width, height, maximized })
+}
+
+/// The `app.json` fields that save `saved`.
+pub fn window_fields(saved: SavedWindow) -> Fields {
+    match json!({
+        WINDOW_WIDTH: saved.width,
+        WINDOW_HEIGHT: saved.height,
+        WINDOW_MAXIMIZED: saved.maximized,
+    }) {
+        Value::Object(fields) => fields,
+        _ => Fields::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +162,16 @@ mod tests {
         assert!(wants_tray(&prefs(json!({ "tray": true }))));
         assert!(wants_notifications(&Fields::new()));
         assert!(!wants_notifications(&prefs(json!({ "notifications": false }))));
+    }
+
+    #[test]
+    fn saved_window_round_trips_and_rejects_too_small_sizes() {
+        assert_eq!(saved_window(&Fields::new()), None);
+        assert_eq!(saved_window(&prefs(json!({ "width": 400, "height": 300 }))), None);
+        let chosen = SavedWindow { width: 1420, height: 880, maximized: false };
+        let written = window_fields(chosen);
+        assert_eq!(saved_window(&written), Some(chosen));
+        let max = SavedWindow { width: 1420, height: 880, maximized: true };
+        assert_eq!(saved_window(&window_fields(max)), Some(max));
     }
 }

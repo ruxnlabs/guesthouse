@@ -35,6 +35,10 @@ fn main() {
         on_action,
         #[cfg(windows)]
         on_hwnd: None,
+        #[cfg(target_os = "linux")]
+        initial_window: None,
+        #[cfg(target_os = "linux")]
+        on_window_bounds: None,
         #[cfg(target_os = "macos")]
         on_should_close: None,
         #[cfg(target_os = "macos")]

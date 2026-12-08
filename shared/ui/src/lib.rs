@@ -106,6 +106,15 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 /// Options controlling the native GPUI window creation and callbacks.
+/// Remembered logical size and maximized state of the main GPUI window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedWindow {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub struct WindowLaunch {
     pub initial: AppModel,
@@ -113,6 +122,10 @@ pub struct WindowLaunch {
     pub on_action: Arc<dyn Fn(UiAction) + Send + Sync>,
     #[cfg(windows)]
     pub on_hwnd: Option<Box<dyn FnOnce(isize) + Send>>,
+    #[cfg(target_os = "linux")]
+    pub initial_window: Option<SavedWindow>,
+    #[cfg(target_os = "linux")]
+    pub on_window_bounds: Option<Arc<dyn Fn(SavedWindow) + Send + Sync>>,
     #[cfg(target_os = "macos")]
     pub on_should_close: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(target_os = "macos")]
@@ -167,13 +180,23 @@ pub fn run_window(launch: WindowLaunch) {
     #[cfg(target_os = "macos")]
     let WindowLaunch { initial, updates, on_action, on_should_close, on_backdrop } = launch;
     #[cfg(target_os = "linux")]
-    let WindowLaunch { initial, updates, on_action } = launch;
+    let WindowLaunch { initial, updates, on_action, initial_window, on_window_bounds } = launch;
 
     Application::new().run(move |cx| {
         #[cfg(target_os = "macos")]
         register_macos_menus(cx);
+        #[cfg(target_os = "linux")]
+        let (target_w, target_h, start_maximized) = initial_window
+            .map(|saved| {
+                ((saved.width as f32).clamp(900.0, 7680.0), (saved.height as f32).clamp(580.0, 4320.0), saved.maximized)
+            })
+            .unwrap_or((1160.0, 740.0, false));
+        #[cfg(not(target_os = "linux"))]
+        let (target_w, target_h, start_maximized) = (1160.0_f32, 740.0_f32, false);
         let (display_id, bounds) =
-            window_placement::centered_window_bounds(Size::new(px(1160.0), px(740.0)), cx);
+            window_placement::centered_window_bounds(Size::new(px(target_w), px(target_h)), cx);
+        let opening_bounds =
+            if start_maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) };
         // The backdrop is drawn as chosen. Whether the compositor says it blurs only decides what the
         // Settings sheet says about it.
         #[cfg(target_os = "linux")]
@@ -188,7 +211,7 @@ pub fn run_window(launch: WindowLaunch) {
         let window = cx
             .open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(opening_bounds),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Guesthouse".into()),
                         appears_transparent: true,
@@ -210,7 +233,7 @@ pub fn run_window(launch: WindowLaunch) {
                 },
                 |window, cx| {
                     window.set_window_title("Guesthouse");
-                    window_placement::place_window_centered_on_cursor_monitor(window, 1160.0, 740.0);
+                    window_placement::place_window_centered_on_cursor_monitor(window, target_w, target_h);
                     #[cfg(windows)]
                     if let Some(cb) = on_hwnd.take()
                         && let Some(hwnd) = extract_win32_hwnd(window)
@@ -241,6 +264,29 @@ pub fn run_window(launch: WindowLaunch) {
                     view.update(cx, |_, cx| {
                         cx.observe_window_appearance(window, |_, window, _| window.refresh()).detach();
                     });
+                    #[cfg(target_os = "linux")]
+                    if let Some(report) = on_window_bounds.clone() {
+                        let remembered = std::rc::Rc::new(std::cell::Cell::new((
+                            target_w.round() as u32,
+                            target_h.round() as u32,
+                        )));
+                        let last_sent = std::rc::Rc::new(std::cell::Cell::new(initial_window));
+                        let record = move |window: &gpui::Window| {
+                            let saved = snapshot_window_bounds(window, &remembered);
+                            if last_sent.get() != Some(saved) {
+                                last_sent.set(Some(saved));
+                                report(saved);
+                            }
+                        };
+                        let on_resize = record.clone();
+                        view.update(cx, |_, cx| {
+                            cx.observe_window_bounds(window, move |_, window, _| on_resize(window)).detach();
+                        });
+                        window.on_window_should_close(cx, move |window, _| {
+                            record(window);
+                            true
+                        });
+                    }
                     #[cfg(target_os = "macos")]
                     {
                         let guard = on_should_close.clone();
@@ -433,4 +479,26 @@ fn follow_button_layout(view: &gpui::Entity<GuesthouseView>, cx: &mut gpui::App)
         })
         .detach();
     });
+}
+
+#[cfg(target_os = "linux")]
+fn snapshot_window_bounds(window: &gpui::Window, remembered: &std::cell::Cell<(u32, u32)>) -> SavedWindow {
+    match window.window_bounds() {
+        WindowBounds::Windowed(bounds) => {
+            let w = f32::from(bounds.size.width).round().clamp(900.0, 7680.0) as u32;
+            let h = f32::from(bounds.size.height).round().clamp(580.0, 4320.0) as u32;
+            remembered.set((w, h));
+            SavedWindow { width: w, height: h, maximized: false }
+        }
+        WindowBounds::Maximized(bounds) => {
+            let bw = f32::from(bounds.size.width).round() as u32;
+            let bh = f32::from(bounds.size.height).round() as u32;
+            let (w, h) = if bw >= 900 && bh >= 580 { (bw.min(7680), bh.min(4320)) } else { remembered.get() };
+            SavedWindow { width: w, height: h, maximized: true }
+        }
+        WindowBounds::Fullscreen(_) => {
+            let (width, height) = remembered.get();
+            SavedWindow { width, height, maximized: false }
+        }
+    }
 }

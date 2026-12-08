@@ -189,7 +189,13 @@ pub fn run_if_asked() -> Option<ExitCode> {
             let _ = models.send(crate::view_model::build(&app));
         }
     });
-    run_window(WindowLaunch { initial, updates, on_action });
+    run_window(WindowLaunch {
+        initial,
+        updates,
+        on_action,
+        initial_window: None,
+        on_window_bounds: None,
+    });
     drop(scratch);
     Some(ExitCode::SUCCESS)
 }

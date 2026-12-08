@@ -148,7 +148,7 @@ fn main() -> ExitCode {
         .name("app-controller".into())
         .spawn(move || app::run(app, messages, controller_models))
         .expect("spawn the controller");
-    window::run(main_asks, inbox, models);
+    window::run(context, look_only, main_asks, inbox, models);
     let _ = controller.join();
     let _ = std::fs::remove_file(socket);
     ExitCode::SUCCESS
