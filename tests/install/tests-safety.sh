@@ -39,7 +39,8 @@ t_there_is_nothing_to_install_before_a_release() {
 }
 
 t_another_architecture_is_refused() {
-    printf '#!/bin/sh\necho aarch64\n' >"$T/bin/uname.new"
+    # Linux by name (uname -s, which picks the host OS first), on another machine (uname -m).
+    printf '#!/bin/sh\ncase "$1" in -s) echo Linux ;; *) echo aarch64 ;; esac\n' >"$T/bin/uname.new"
     chmod +x "$T/bin/uname.new"
     mv -f "$T/bin/uname.new" "$T/bin/uname"
     no_terminal "$SHELL_UNDER_TEST" "$REPO/install.sh"
