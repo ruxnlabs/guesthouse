@@ -98,6 +98,13 @@ impl CardWork {
         Ok(block.map.as_mut().expect("just made"))
     }
 
+    fn is_compressed(&self, memory: MemoryId) -> bool {
+        matches!(
+            self.blocks.get(&memory).map(|b| b.backing),
+            Some(Backing::Buffer { usage: BufferUse::CompressedCard, .. })
+        )
+    }
+
     /// Copies what the card may have written from one block to another, by the CPU, which reads
     /// the card's memory uncached: see [`super::moves`].
     pub(super) fn move_by_cpu(
@@ -106,6 +113,9 @@ impl CardWork {
         to: MemoryId,
         size: u64,
     ) -> Result<(), BackendError> {
+        if self.is_compressed(from) || self.is_compressed(to) {
+            return Err(BackendError::new("compressed video memory cannot be moved by CPU"));
+        }
         const STEP: usize = 1 << 20;
         let mut step = vec![0u8; STEP.min(size as usize)];
         let mut done = 0u64;
@@ -123,8 +133,13 @@ impl CardWork {
         Ok(())
     }
 
-    /// Reads the first bytes of a block.
+    /// Reads the first bytes of a block. Compressed allocations cannot be read via CPU view, so
+    /// return zeroes instead of failing indirect display slot discovery (`find_slots`).
     pub fn read_start(&mut self, memory: MemoryId, out: &mut [u8]) -> Result<(), BackendError> {
+        if self.is_compressed(memory) {
+            out.fill(0);
+            return Ok(());
+        }
         if self.cpu_view(memory)?.read(0, out) {
             Ok(())
         } else {

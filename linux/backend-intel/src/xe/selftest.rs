@@ -47,14 +47,14 @@ const COPY_OFFSET: u64 = 0x1_0000;
 /// Where the register reads land in the low host pages, past the copy: two dwords a write.
 const REGISTERS_OFFSET: u64 = 0x2_0000;
 /// Where the keyed render queue's store lands in the low host pages, and its register read after it.
-const KEYING_OFFSET: u64 = 0x2_1000;
-const KEYING_REGISTER_OFFSET: u64 = KEYING_OFFSET + 8;
+pub(super) const KEYING_OFFSET: u64 = 0x2_1000;
+pub(super) const KEYING_REGISTER_OFFSET: u64 = KEYING_OFFSET + 8;
 /// The register xe sets at the start of a render queue keyed by binding table, and the bit.
-const COMMON_SLICE_CHICKEN3: u32 = 0x7304;
-const STATE_CACHE_PERF_FIX_OFF: u32 = 1 << 13;
+pub(super) const COMMON_SLICE_CHICKEN3: u32 = 0x7304;
+pub(super) const STATE_CACHE_PERF_FIX_OFF: u32 = 1 << 13;
 
 /// How long a run that should finish at once is waited for.
-const RUN_PATIENCE: Duration = Duration::from_secs(2);
+pub(super) const RUN_PATIENCE: Duration = Duration::from_secs(2);
 /// How long xe is given to end a fault or a hang. Its own job timeout is a few seconds.
 const BREAK_PATIENCE: Duration = Duration::from_secs(30);
 /// What a person types to let the break steps run.
@@ -82,6 +82,9 @@ pub struct Summary {
     /// Whether the step `render cache keying` passed: xe made a render queue keyed by binding
     /// table and ran a batch on it.
     pub cache_keyed: bool,
+    /// Whether the step `compressed copy` passed: xe bound VRAM with PAT 9 and round-tripped
+    /// data via `XY_FAST_COPY_BLT`.
+    pub compressed_copy: bool,
 }
 
 impl Summary {
@@ -204,7 +207,7 @@ impl Drop for HostPages {
     }
 }
 
-fn read_qword(map: &CpuMap, offset: u64) -> Option<u64> {
+pub(super) fn read_qword(map: &CpuMap, offset: u64) -> Option<u64> {
     let mut bytes = [0; 8];
     map.read(offset, &mut bytes).then(|| u64::from_le_bytes(bytes))
 }
@@ -217,7 +220,7 @@ fn pattern(seed: u64, bytes: u64) -> Vec<u8> {
 }
 
 /// One run of the test: what it has made so far, and where it prints.
-struct Run<'a> {
+pub(super) struct Run<'a> {
     xe: &'a mut dyn Xe,
     card: &'a CardFacts,
     out: &'a mut dyn Write,
@@ -242,7 +245,7 @@ struct Run<'a> {
 }
 
 /// A step's result: what to print after PASS, or after FAIL, or why it was skipped.
-enum Step {
+pub(super) enum Step {
     Pass(String),
     Fail(String),
     Skip(String),
@@ -647,148 +650,119 @@ impl<'a> Run<'a> {
         result.into()
     }
 
+    fn run_blt(&mut self, vm: u32, engine: EngineInstance, dwords: &[u32], what: &str) -> Result<(), String> {
+        let mut batch_words = dwords.to_vec();
+        batch_words.push(batch::BATCH_END);
+        self.write_batch(&batch_words)?;
+        let queue = self.run_batch(vm, engine, None)?;
+        let done = self.wait_done(RUN_PATIENCE);
+        let banned = self.xe.queue_banned(queue);
+        self.close_queue(queue);
+        if banned.map_err(|e| failed(&format!("{what} ban check"), &e))? {
+            return Err(format!("{what} banned the queue"));
+        }
+        if !done? {
+            return Err(format!("{what} timed out"));
+        }
+        Ok(())
+    }
+
+    fn compressed_copy(&mut self) -> Step {
+        let ip = self.card.main_gt().map(|gt| gt.ip).unwrap_or_default();
+        let xe2_flat_ccs =
+            crate::generation::for_card(ip, self.card.pci.device).is_some_and(|g| g.xe2_flat_ccs);
+        if !(xe2_flat_ccs && self.card.config.has_vram()) {
+            return Step::Skip("only runs on discrete Xe2 and later".into());
+        }
+        let Some(engine) = plan::engine(&self.card.engines, Engine::COPY, 0) else {
+            return Step::Skip("the card lists no copy engine".into());
+        };
+        let (Some(vm), Some(vram_at), true, true) = (self.vm, self.vram_at, self.host_low, self.batch_bound)
+        else {
+            return Step::Skip("needs VRAM, the host pages and the batch buffer bound".into());
+        };
+        let vram_handle = match self.vram.as_ref() {
+            Some(vram) => vram.handle,
+            None => return Step::Fail("no VRAM buffer".into()),
+        };
+        let compressed_at = vram_at + 0x10_0000;
+        if let Err(why) = self.bind(super::abi::BindOp {
+            op: super::abi::BIND_MAP,
+            buffer: vram_handle,
+            offset_or_host_address: 0,
+            length: BUFFER_BYTES,
+            address: compressed_at,
+            pat_index: plan::pat::COMPRESSED_CARD,
+        }) {
+            return Step::Fail(why);
+        }
+        let result = (|| -> Result<String, String> {
+            let written = pattern(0x666C_6174, BUFFER_BYTES);
+            let host = self.host.as_mut().ok_or("no host pages")?;
+            if !host.map().write(COPY_OFFSET, &written) {
+                return Err("the host source could not be written".into());
+            }
+            let side = |address| batch::BlitSide {
+                address,
+                pitch: 64 * 4,
+                tiling: batch::Tiling::Linear,
+                x: 0,
+                y: 0,
+            };
+            let to_vram = batch::fast_copy(
+                &side(HOST_LOW + COPY_OFFSET),
+                &side(compressed_at),
+                64,
+                256,
+                Some(batch::XE2_UNCACHED_MOCS),
+            )
+            .map_err(|e| format!("fast_copy to vram: {}", e.0))?;
+            let to_host = batch::fast_copy(
+                &side(compressed_at),
+                &side(HOST_LOW + COPY_OFFSET),
+                64,
+                256,
+                Some(batch::XE2_UNCACHED_MOCS),
+            )
+            .map_err(|e| format!("fast_copy to host: {}", e.0))?;
+
+            self.run_blt(vm, engine, &to_vram, "host->compressed vram")?;
+            if !self.host.as_mut().ok_or("no host pages")?.map().write(COPY_OFFSET, &vec![0u8; written.len()])
+            {
+                return Err("could not clear host buffer".into());
+            }
+            self.run_blt(vm, engine, &to_host, "compressed vram->host")?;
+            let mut copied = vec![0; written.len()];
+            if !self.host.as_ref().ok_or("no host pages")?.map().read(COPY_OFFSET, &mut copied)
+                || copied != written
+            {
+                return Err(format!(
+                    "compressed round-trip mismatch (first bytes {:02x?}, expected {:02x?})",
+                    &copied[..8],
+                    &written[..8]
+                ));
+            }
+            self.summary.compressed_copy = true;
+            Ok("64 KiB round-tripped via PAT 9 (Xe2 FlatCCS)".into())
+        })();
+        if let Err(why) = self.bind(super::abi::BindOp {
+            op: super::abi::BIND_UNMAP,
+            buffer: 0,
+            offset_or_host_address: 0,
+            length: BUFFER_BYTES,
+            address: compressed_at,
+            pat_index: 0,
+        }) && result.is_ok()
+        {
+            self.summary.compressed_copy = false;
+            return Step::Fail(why);
+        }
+        result.into()
+    }
+
     /// Sets each register the guest's driver sets from its render batches, as it does, reading
     /// it just before and just after, and says what became of each write. It fails only when the
     /// batch doesn't run: what the registers do is for a person to read.
-    fn guest_registers(&mut self) -> Step {
-        let engine = plan::one_engine_per_class(&self.card.engines)
-            .into_iter()
-            .find(|engine| engine.class == Engine::RENDER);
-        let Some(engine) = engine else {
-            return Step::Skip("the card lists no render engine".into());
-        };
-        let Some(vm) = self.vm.filter(|_| self.host_low && self.batch_bound) else {
-            return Step::Skip(
-                "needs the address space, the low host pages and the batch buffer bound".into(),
-            );
-        };
-        let writes = &guest_registers::RENDER_WRITES;
-        let slot = |index: usize| REGISTERS_OFFSET + 8 * index as u64;
-        let mut dwords = Vec::new();
-        for (index, write) in writes.iter().enumerate() {
-            dwords.extend(batch::store_register(write.register, HOST_LOW + slot(index)));
-            dwords.extend(batch::load_register(write.register, write.value));
-            dwords.extend(batch::store_register(write.register, HOST_LOW + slot(index) + 4));
-        }
-        dwords.push(batch::BATCH_END);
-        let result = (|| -> Result<String, String> {
-            let mut host = self.host.as_ref().ok_or("no host pages")?.map();
-            let unread = guest_registers::UNREAD.to_le_bytes().repeat(2 * writes.len());
-            if !host.write(slot(0), &unread) {
-                return Err("the host pages hold no room for the reads".into());
-            }
-            self.write_batch(&dwords)?;
-            let queue = self.run_batch(vm, engine, None)?;
-            if !self.wait_done(RUN_PATIENCE)? {
-                return Err(format!("the batch had not finished after {RUN_PATIENCE:?}"));
-            }
-            match self.xe.queue_banned(queue) {
-                Ok(false) => {}
-                Ok(true) => return Err("xe banned the queue: its job faulted or hung".into()),
-                Err(error) => return Err(failed("asking whether the queue is banned", &error)),
-            }
-            self.close_queue(queue);
-            let mut read = vec![0; unread.len()];
-            if !host.read(slot(0), &mut read) {
-                return Err("the reads could not be read back".into());
-            }
-            let dword =
-                |at: usize| u32::from_le_bytes(read[4 * at..4 * at + 4].try_into().expect("four bytes"));
-            let said: Vec<String> = writes
-                .iter()
-                .enumerate()
-                .map(|(index, write)| describe(write, dword(2 * index), dword(2 * index + 1)))
-                .collect();
-            Ok(said.join(", "))
-        })();
-        result.into()
-    }
-
-    /// A render queue with its colour cache keyed by binding table and index, made as the guest's
-    /// render queues are when this passes: a store and the fence, and a read of the register xe
-    /// sets for such a queue. A register a batch can't read is no failure, as many can't be; one
-    /// that reads without the bit is. The record tells the guest's driver the cache is keyed so
-    /// only when this passed: see [`Summary::cache_keyed`].
-    fn cache_keying(&mut self) -> Step {
-        if !self.card.config.offers_cache_keying() {
-            return Step::Skip("this kernel's xe doesn't offer it; Linux v7.1 and later do".into());
-        }
-        let engine = plan::one_engine_per_class(&self.card.engines)
-            .into_iter()
-            .find(|engine| engine.class == Engine::RENDER);
-        let Some(engine) = engine else {
-            return Step::Skip("the card lists no render engine".into());
-        };
-        let (Some(vm), Some(fence_at), true, true) =
-            (self.vm, self.fence_address(), self.host_low, self.batch_bound)
-        else {
-            return Step::Skip(
-                "needs the address space, the low host pages and the batch buffer bound".into(),
-            );
-        };
-        let mark = STORE_MARK | 0x4B;
-        let fence_value = FENCE_MARK | 0x4B;
-        let mut dwords = batch::store_qword(HOST_LOW + KEYING_OFFSET, mark).to_vec();
-        dwords.extend(batch::store_register(COMMON_SLICE_CHICKEN3, HOST_LOW + KEYING_REGISTER_OFFSET));
-        dwords.push(batch::BATCH_END);
-        let result = (|| -> Result<String, String> {
-            let mut host = self.host.as_ref().ok_or("no host pages")?.map();
-            let blank = [[0; 8].as_slice(), &guest_registers::UNREAD.to_le_bytes()].concat();
-            if !host.write(KEYING_OFFSET, &blank) {
-                return Err("the host pages hold no room for the store".into());
-            }
-            self.write_batch(&dwords)?;
-            let queue = self.run_batch_keyed(
-                vm,
-                engine,
-                Some((fence_at, fence_value)),
-                Keying::BindingTableAndIndex,
-            )?;
-            if !self.wait_done(RUN_PATIENCE)? {
-                return Err(format!("the batch had not finished after {RUN_PATIENCE:?}"));
-            }
-            match self.xe.queue_banned(queue) {
-                Ok(false) => {}
-                Ok(true) => return Err("xe banned the queue: its job faulted or hung".into()),
-                Err(error) => return Err(failed("asking whether the queue is banned", &error)),
-            }
-            self.close_queue(queue);
-            let fence = read_qword(&host, FENCE_OFFSET);
-            if fence != Some(fence_value) {
-                return Err(format!(
-                    "the card did not write the fence: {:#x} where {fence_value:#x} was expected",
-                    fence.unwrap_or(0)
-                ));
-            }
-            let stored = read_qword(&host, KEYING_OFFSET);
-            if stored != Some(mark) {
-                return Err(format!("the store did not land: read {:#x}", stored.unwrap_or(0)));
-            }
-            let mut read = [0; 4];
-            if !host.read(KEYING_REGISTER_OFFSET, &mut read) {
-                return Err("the register read could not be read back".into());
-            }
-            let register = u32::from_le_bytes(read);
-            if register == guest_registers::UNREAD {
-                Ok(format!("{COMMON_SLICE_CHICKEN3:#x} can't be read from a batch, so its bit isn't seen"))
-            } else if register & STATE_CACHE_PERF_FIX_OFF != 0 {
-                Ok(format!("{COMMON_SLICE_CHICKEN3:#x} reads {register:#x}, with the bit set"))
-            } else {
-                // A batch's read of such a register isn't to be trusted on every card: one xe sets
-                // in every render context reads as zero this way on Battlemage. xe took the
-                // property and the queue ran, which is what the choice rests on.
-                Ok(format!(
-                    "{COMMON_SLICE_CHICKEN3:#x} reads {register:#x} from a batch, without the bit; xe took \
-                     the property and the queue ran"
-                ))
-            }
-        })();
-        if result.is_ok() {
-            self.summary.cache_keyed = true;
-        }
-        result.into()
-    }
-
     fn clock(&mut self) -> Step {
         let Some(engine) = plan::one_engine_per_class(&self.card.engines).first().copied() else {
             return Step::Skip("the card lists no engine".into());
@@ -902,17 +876,6 @@ impl<'a> Run<'a> {
     }
 }
 
-/// One write as the self-test prints it: the register, what was written, what became of it, and
-/// what it read before and after when it could be read.
-fn describe(write: &GuestWrite, before: u32, after: u32) -> String {
-    let outcome = write.outcome(before, after);
-    let (register, value) = (write.register, write.value);
-    match outcome {
-        guest_registers::Outcome::Unreadable => format!("{register:#x}={value:#x} {outcome}"),
-        _ => format!("{register:#x}={value:#x} {outcome} ({before:#x} to {after:#x})"),
-    }
-}
-
 /// Each engine class's job timeout in milliseconds, as xe's sysfs gives it under the card's device
 /// folder: `tile*/gt*/engines/CLASS/job_timeout_ms`.
 fn job_timeouts(device: &Path) -> Vec<String> {
@@ -999,6 +962,7 @@ pub fn run(
         run.step(&format!("engine {name}{}", engine.instance), |run| run.engine(engine));
     }
     run.step("copy", Run::copy);
+    run.step("compressed copy", Run::compressed_copy);
     run.step("clock", Run::clock);
     run.step("guest registers", Run::guest_registers);
     run.step("render cache keying", Run::cache_keying);
@@ -1020,299 +984,8 @@ pub fn run(
     summary
 }
 
+#[path = "selftest_render.rs"]
+mod selftest_render;
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::card;
-    use crate::xe::abi;
-    use crate::xe::fake::{Call, FakeXe};
-
-    fn run_on(xe: &FakeXe, card: &CardFacts, options: Options, typed: &str) -> (Summary, String) {
-        let mut out = Vec::new();
-        let mut xe = xe.clone();
-        let summary = run(&mut xe, card, None, options, &mut typed.as_bytes(), &mut out);
-        (summary, String::from_utf8(out).unwrap())
-    }
-
-    #[test]
-    fn every_step_passes_on_a_card_with_memory_of_its_own_and_nothing_is_left() {
-        let xe = FakeXe::default();
-        let (summary, said) = run_on(&xe, &card::tests::battlemage(), Options::default(), "");
-        assert!(summary.all_passed() && summary.skipped == 0, "{said}");
-        for step in ["open", "vm", "buffers", "userptr", "binds", "copy", "clock", "cleanup"] {
-            assert!(said.lines().any(|line| line.starts_with(&format!("PASS {step} "))), "{step}: {said}");
-        }
-        for engine in ["rcs0", "bcs0", "vcs0", "ccs0"] {
-            assert!(said.contains(&format!("PASS engine {engine} ")), "{engine}: {said}");
-        }
-        assert!(said.contains("host pages at 0x7fffffe00000"), "{said}");
-        assert!(said.ends_with(&format!("{} passed, 0 failed, 0 skipped\n", summary.passed)));
-        assert_eq!(xe.live(), 0, "everything made was freed");
-        assert!(!said.contains("fault") || said.contains("no fault query"), "no break step by default");
-    }
-
-    #[test]
-    fn only_tiny_things_are_made_and_no_address_space_has_a_scratch_page() {
-        let xe = FakeXe::default();
-        run_on(&xe, &card::tests::battlemage(), Options::default(), "");
-        for call in xe.calls() {
-            match call {
-                Call::CreateBuffer(buffer) => assert!(buffer.size <= BUFFER_BYTES, "{buffer:?}"),
-                Call::CreateVm { flags } => assert_eq!(flags & abi::VM_SCRATCH_PAGE, 0),
-                Call::Bind { op, .. } => assert!(op.length <= HOST_BYTES, "{op:?}"),
-                _ => {}
-            }
-        }
-        assert_eq!(xe.calls_named("create_buffer").len(), 3);
-    }
-
-    #[test]
-    fn a_card_without_memory_of_its_own_passes_without_the_card_buffer() {
-        let xe = FakeXe::default();
-        xe.set_names_faults(true);
-        let (summary, said) = run_on(&xe, &card::tests::lunar_lake(), Options::default(), "");
-        assert!(summary.all_passed(), "{said}");
-        assert!(said.contains("no card memory on this card"), "{said}");
-        assert!(said.contains("fault addresses can be asked"), "{said}");
-        assert_eq!(xe.calls_named("create_buffer").len(), 2);
-        assert_eq!(xe.live(), 0);
-    }
-
-    #[test]
-    fn a_failed_address_space_skips_what_needs_it_and_the_rest_still_runs() {
-        let xe = FakeXe::default();
-        xe.fail("create_vm", libc::EACCES);
-        let (summary, said) = run_on(&xe, &card::tests::battlemage(), Options::default(), "");
-        assert!(said.contains("FAIL vm: making an address space:"), "{said}");
-        assert!(said.contains("no permission on the render node"), "{said}");
-        assert!(said.contains("PASS buffers"), "{said}");
-        assert!(said.contains("SKIP binds: needs the address space"), "{said}");
-        assert!(said.contains("SKIP engine rcs0: "), "{said}");
-        assert!(said.contains("SKIP copy: "), "{said}");
-        assert!(said.contains("PASS clock"), "{said}");
-        assert_eq!(summary.failed, 1);
-        assert_eq!(xe.live(), 0);
-    }
-
-    #[test]
-    fn each_register_the_guest_sets_is_set_as_it_does_and_read_before_and_after() {
-        let xe = FakeXe::default();
-        let (summary, said) = run_on(&xe, &card::tests::battlemage(), Options::default(), "");
-        assert!(summary.all_passed(), "{said}");
-        let line = said.lines().find(|line| line.starts_with("PASS guest registers")).expect("the step ran");
-        assert!(line.contains("0x7004=0x400040 unreadable"), "a register no batch reaches: {line}");
-        assert_eq!(line.matches("unreadable").count(), guest_registers::RENDER_WRITES.len(), "{line}");
-
-        let xe = FakeXe::default();
-        xe.reach_registers(&[0x7004, 0x221C]);
-        let (_, said) = run_on(&xe, &card::tests::battlemage(), Options::default(), "");
-        let line = said.lines().find(|line| line.starts_with("PASS guest registers")).expect("the step ran");
-        assert!(line.contains("0x7004=0x400040 took (0x0 to 0x400040)"), "{line}");
-        assert!(line.contains("0x221c=0x1 took (0x0 to 0x1)"), "{line}");
-        assert!(line.contains("0x6204=0x20202020 unreadable"), "{line}");
-    }
-
-    #[test]
-    fn a_render_queue_keyed_by_binding_table_is_made_and_run_where_xe_offers_it() {
-        let xe = FakeXe::default();
-        let (summary, said) = run_on(&xe, &card::tests::battlemage(), Options::default(), "");
-        let line = said.lines().find(|line| line.starts_with("PASS render cache keying")).expect("{said}");
-        assert!(line.ends_with("0x7304 can't be read from a batch, so its bit isn't seen"), "{line}");
-        assert!(summary.cache_keyed);
-        let keyed: Vec<Call> = xe
-            .calls_named("create_queue")
-            .into_iter()
-            .filter(|call| {
-                matches!(call, Call::CreateQueue { keying: abi::Keying::BindingTableAndIndex, .. })
-            })
-            .collect();
-        assert_eq!(keyed.len(), 1, "the step's own queue alone");
-        let Call::CreateQueue { engine, .. } = keyed[0] else { unreachable!() };
-        assert_eq!(engine.class, Engine::RENDER);
-        assert_eq!(xe.live(), 0);
-
-        // Where a batch can read the register, it is read with the bit xe set.
-        let xe = FakeXe::default();
-        xe.reach_registers(&[COMMON_SLICE_CHICKEN3]);
-        let (summary, said) = run_on(&xe, &card::tests::battlemage(), Options::default(), "");
-        assert!(
-            said.contains("PASS render cache keying")
-                && said.contains("0x7304 reads 0x2000, with the bit set")
-        );
-        assert!(summary.cache_keyed);
-    }
-
-    #[test]
-    fn a_kernel_without_the_keying_skips_it_and_one_that_refuses_it_fails_it_alone() {
-        let xe = FakeXe::default();
-        let (summary, said) = run_on(&xe, &card::tests::lunar_lake(), Options::default(), "");
-        assert!(said.contains("SKIP render cache keying: this kernel's xe doesn't offer it"), "{said}");
-        assert!(!summary.cache_keyed && summary.all_passed());
-        assert!(
-            !xe.calls().iter().any(|call| matches!(
-                call,
-                Call::CreateQueue { keying: abi::Keying::BindingTableAndIndex, .. }
-            ))
-        );
-
-        // The flag says yes, and the kernel turns the property down all the same.
-        let xe = FakeXe::default();
-        xe.without_keying();
-        let (summary, said) = run_on(&xe, &card::tests::battlemage(), Options::default(), "");
-        assert!(said.contains("FAIL render cache keying: making a queue:"), "{said}");
-        assert_eq!(summary.failed_steps, ["render cache keying"], "{said}");
-        assert!(!summary.cache_keyed && summary.failed_that_work_needs().is_empty());
-        assert_eq!(xe.live(), 0);
-    }
-
-    #[test]
-    fn a_keyed_queue_whose_register_reads_without_the_bit_still_passes_and_says_what_it_read() {
-        let xe = FakeXe::default();
-        xe.reach_registers(&[COMMON_SLICE_CHICKEN3]);
-        xe.ignore_keying();
-        let (summary, said) = run_on(&xe, &card::tests::battlemage(), Options::default(), "");
-        let line = said.lines().find(|line| line.starts_with("PASS render cache keying")).expect("{said}");
-        assert!(line.contains("0x7304 reads 0x0 from a batch, without the bit"), "{line}");
-        assert!(summary.cache_keyed);
-    }
-
-    #[test]
-    fn a_refused_user_fence_fails_each_engine_step_and_says_what_xe_said() {
-        let xe = FakeXe::default();
-        xe.fail("exec", libc::EOPNOTSUPP);
-        let (summary, said) = run_on(&xe, &card::tests::battlemage(), Options::default(), "");
-        assert!(said.contains("FAIL engine ccs0: sending the batch:"), "{said}");
-        assert!(said.contains("this kernel's xe doesn't support it"), "{said}");
-        assert_eq!(
-            summary.failed, 7,
-            "four engines, the copy, the guest registers and the render cache keying: {said}"
-        );
-        assert!(!summary.cache_keyed);
-        assert_eq!(xe.live(), 0);
-    }
-
-    #[test]
-    fn the_summary_names_the_failed_steps_and_which_of_them_work_needs() {
-        let xe = FakeXe::default();
-        xe.fail("exec", libc::EOPNOTSUPP);
-        let (summary, said) = run_on(&xe, &card::tests::battlemage(), Options::default(), "");
-        let steps = [
-            "engine rcs0",
-            "engine bcs0",
-            "engine vcs0",
-            "engine ccs0",
-            "copy",
-            "guest registers",
-            "render cache keying",
-        ];
-        let mut in_order: Vec<String> = steps.iter().map(|step| (*step).to_owned()).collect();
-        in_order.sort_by_key(|step| said.find(&format!("FAIL {step}:")));
-        assert_eq!(summary.failed_steps, in_order, "{said}");
-        let needed = summary.failed_that_work_needs();
-        assert_eq!(
-            needed,
-            ["engine rcs0", "engine bcs0", "engine ccs0"],
-            "all but the video engine, the copy, the guest registers and the render cache keying"
-        );
-        assert_eq!(
-            summary.failed_that_work_does_without(),
-            ["engine vcs0", "copy", "guest registers", "render cache keying"]
-        );
-    }
-
-    #[test]
-    fn a_job_that_faulted_is_reported_as_banned_with_its_engine_and_not_as_an_unwritten_fence() {
-        let xe = FakeXe::default();
-        xe.fault_runs();
-        let (summary, said) = run_on(&xe, &card::tests::battlemage(), Options::default(), "");
-        for engine in ["rcs0", "bcs0", "ccs0"] {
-            let line = said.lines().find(|line| line.contains(&format!("FAIL engine {engine}:"))).unwrap();
-            assert!(line.contains(&format!("xe banned the queue on {engine}: its job faulted")), "{line}");
-            assert!(!line.contains("did not write the fence"), "{line}");
-        }
-        assert!(summary.failed_that_work_needs().contains(&"engine ccs0".to_owned()), "the step still fails");
-    }
-
-    #[test]
-    fn work_needs_the_memory_and_the_render_compute_and_copy_engines_only() {
-        for step in ["vm", "buffers", "userptr", "binds", "engine rcs0", "engine ccs0", "engine bcs0"] {
-            assert!(work_needs(step), "{step}");
-        }
-        for step in [
-            "open",
-            "engine vcs0",
-            "engine vcs1",
-            "engine vecs0",
-            "copy",
-            "clock",
-            "cleanup",
-            "fault",
-            "hang",
-        ] {
-            assert!(!work_needs(step), "{step}");
-        }
-    }
-
-    #[test]
-    fn nothing_is_left_behind_whichever_call_fails() {
-        let calls = {
-            let xe = FakeXe::default();
-            run_on(&xe, &card::tests::battlemage(), Options { break_steps: true }, "yes\n");
-            xe.calls().len()
-        };
-        assert!(calls > 40, "the run makes this many calls: {calls}");
-        for index in 0..calls {
-            let xe = FakeXe::default();
-            xe.fail_call(index, libc::EIO);
-            let (_, said) = run_on(&xe, &card::tests::battlemage(), Options { break_steps: true }, "yes\n");
-            // The one failure that can't be made up for is of a free in the cleanup itself, and
-            // that is said.
-            let failed_call = xe.calls().get(index).map(Call::name).unwrap_or_default();
-            assert!(
-                xe.live() == 0 || said.contains("FAIL cleanup"),
-                "call {index} ({failed_call}) left something unsaid: {said}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_break_steps_need_the_option_and_the_typed_word() {
-        let card = card::tests::battlemage();
-        for (options, typed, runs) in [
-            (Options::default(), "yes\n", false),
-            (Options { break_steps: true }, "", false),
-            (Options { break_steps: true }, "y\n", false),
-            (Options { break_steps: true }, "Yes please\n", false),
-            (Options { break_steps: true }, "yes\n", true),
-        ] {
-            let xe = FakeXe::default();
-            let (summary, said) = run_on(&xe, &card, options, typed);
-            assert_eq!(said.contains("PASS fault"), runs, "{options:?} {typed:?}: {said}");
-            assert_eq!(said.contains("PASS hang"), runs, "{options:?} {typed:?}: {said}");
-            assert_eq!(xe.faults().len(), usize::from(runs), "{options:?} {typed:?}");
-            assert_eq!(said.contains("break things on purpose"), options.break_steps);
-            assert!(summary.all_passed(), "{said}");
-            assert_eq!(xe.live(), 0);
-        }
-    }
-
-    #[test]
-    fn a_recorded_card_is_refused_in_plain_words() {
-        let refusal = recorded_card_refusal(Path::new("/lab/arc-b580.card"));
-        assert!(refusal.contains("/lab/arc-b580.card") && refusal.contains("nothing is run"), "{refusal}");
-    }
-
-    #[test]
-    fn job_timeouts_are_read_from_the_cards_engine_folders() {
-        let device = std::env::temp_dir().join(format!("guesthouse-intel-timeouts-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&device);
-        for (class, timeout) in [("rcs", "5000"), ("ccs", "10000")] {
-            let folder = device.join("tile0/gt0/engines").join(class);
-            std::fs::create_dir_all(&folder).unwrap();
-            std::fs::write(folder.join("job_timeout_ms"), format!("{timeout}\n")).unwrap();
-        }
-        assert_eq!(job_timeouts(&device), ["ccs job timeout 10000 ms", "rcs job timeout 5000 ms"]);
-        assert!(job_timeouts(&device.join("missing")).is_empty());
-        std::fs::remove_dir_all(&device).unwrap();
-    }
-}
+#[path = "selftest_tests.rs"]
+mod tests;

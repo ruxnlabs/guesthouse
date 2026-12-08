@@ -111,8 +111,8 @@ pub const DDI_VERSIONS: [Feature; 11] = [
     at("D3D11 DDI 0x000B002D", WORD_FIRST, 1423),
 ];
 
-/// The four flags that let the guest compress surfaces. Compression needs the host to set up
-/// memory the same way, which this backend can't yet, so all four stay clear.
+/// The four flags that let the guest compress surfaces. Kept clear everywhere except discrete
+/// Xe2+ cards whose hardware FlatCCS self-test passed.
 pub const COMPRESSION: [Feature; 4] = [
     at("FtrE2ECompression", WORD_B, 52),
     at("FtrLinearCCS", WORD_B, 54),
