@@ -31,8 +31,8 @@ run_in() {
 
 mkdir -p "$SCRATCH"
 for version in 44 45 rawhide; do
-    run_in podman "registry.fedoraproject.org/fedora:$version" "dnf install -y gtk4 libadwaita"
+    run_in podman "registry.fedoraproject.org/fedora:$version" "dnf install -y libxkbcommon libxkbcommon-x11 libxcb libwayland-client vulkan-loader mesa-vulkan-drivers fontconfig dejavu-sans-fonts gtk4 libadwaita"
 done
-run_in podman docker.io/library/debian:trixie "apt-get install -y --no-remove libgtk-4-1"
-run_in docker kvm-gpupv-build:latest "dnf install -y gtk4 libadwaita"
+run_in podman docker.io/library/debian:trixie "apt-get install -y --no-remove libxkbcommon0"
+run_in docker kvm-gpupv-build:latest "dnf install -y libxkbcommon"
 exit "$failed"

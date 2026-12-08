@@ -689,9 +689,6 @@ pack_stage() {
 
 stage_payload() {
     version=$(release_version)
-    for program in guesthouse guesthouse-screen; do
-        [ -f "$OUT/stage/$program" ] || die "the stage has no $program: the app and window stages come first."
-    done
     copy_guest_files
     stage_nvapi_shim
     copy_display_driver

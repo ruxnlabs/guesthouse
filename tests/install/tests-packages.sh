@@ -10,27 +10,27 @@ expect_command() {
 }
 
 t_fedora_packages() {
-    expect_command fedora "" "sudo sh -c 'dnf install -y gtk4 libadwaita pipewire-libs libepoxy mesa-libgbm mesa-libEGL libdrm qemu-img edk2-ovmf libcap-ng && "
+    expect_command fedora "" "sudo sh -c 'dnf install -y libxkbcommon libxkbcommon-x11 libxcb libwayland-client vulkan-loader mesa-vulkan-drivers fontconfig dejavu-sans-fonts gtk4 libadwaita pipewire-libs libepoxy mesa-libgbm mesa-libEGL libdrm qemu-img edk2-ovmf libcap-ng && "
 }
 
 t_debian_packages() {
-    expect_command debian "" "sudo sh -c 'apt-get update && apt-get install -y --no-remove libgtk-4-1 libadwaita-1-0 libpipewire-0.3-0t64 libepoxy0 libgbm1 libegl1 libdrm2 libdrm-amdgpu1 qemu-utils ovmf libcap-ng0 && "
+    expect_command debian "" "sudo sh -c 'apt-get update && apt-get install -y --no-remove libxkbcommon0 libxkbcommon-x11-0 libxcb1 libwayland-client0 libvulkan1 mesa-vulkan-drivers fontconfig fonts-dejavu-core libgtk-4-1 libadwaita-1-0 libpipewire-0.3-0t64 libepoxy0 libgbm1 libegl1 libdrm2 libdrm-amdgpu1 qemu-utils ovmf libcap-ng0 && "
 }
 
 t_ubuntu_packages() {
-    expect_command ubuntu debian "apt-get install -y --no-remove libgtk-4-1"
+    expect_command ubuntu debian "apt-get install -y --no-remove libxkbcommon0"
 }
 
 t_arch_packages() {
-    expect_command arch "" "sudo sh -c 'pacman -S --needed --noconfirm gtk4 libadwaita libpipewire libepoxy mesa libglvnd libdrm qemu-img edk2-ovmf libcap-ng && "
+    expect_command arch "" "sudo sh -c 'pacman -S --needed --noconfirm libxkbcommon libxkbcommon-x11 libxcb wayland vulkan-icd-loader vulkan-radeon vulkan-intel fontconfig ttf-dejavu gtk4 libadwaita libpipewire libepoxy mesa libglvnd libdrm qemu-img edk2-ovmf libcap-ng && "
 }
 
 t_a_derivative_uses_its_parents_names() {
-    expect_command nobara "rhel fedora" "dnf install -y gtk4"
+    expect_command nobara "rhel fedora" "dnf install -y libxkbcommon "
 }
 
 t_opensuse_packages() {
-    expect_command opensuse-tumbleweed "opensuse suse" "sudo sh -c 'zypper --non-interactive install libgtk-4-1"
+    expect_command opensuse-tumbleweed "opensuse suse" "sudo sh -c 'zypper --non-interactive install libxkbcommon0 libxkbcommon-x11-0 libxcb1 libwayland-client0 libvulkan1 libvulkan_radeon libvulkan_intel fontconfig dejavu-fonts libgtk-4-1"
 }
 
 t_gpu_machines_bring_their_tools() {
@@ -63,7 +63,7 @@ t_root_runs_once_and_exactly_what_was_shown() {
     [ "$(grep -c '^sudo' "$T/log")" -eq 1 ] || fail "sudo ran more than once"
     shown=$(sed -n "s/^  sudo sh -c '\(.*\)'$/\1/p" "$T/said")
     [ "$(grep '^sudo' "$T/log")" = "sudo sh -c $shown" ] || fail "what ran isn't what was shown"
-    check_log "dnf install -y gtk4"
+    check_log "dnf install -y libxkbcommon "
 }
 
 t_no_root_when_everything_is_here() {
@@ -106,7 +106,7 @@ t_an_immutable_system_gets_user_files_and_a_list() {
     OSTREE=yes
     install_version 1.0
     check_exit 0
-    check_said "sudo rpm-ostree install gtk4"
+    check_said "sudo rpm-ostree install libxkbcommon "
     check_not_log "dnf"
     check_log "sudo sh -c { f="
     [ -u "$(helper_path)" ] || fail "the helper isn't setuid"

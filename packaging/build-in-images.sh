@@ -96,6 +96,16 @@ check_bundled_source() {
         die "SHA256SUMS has no bundled source, and a release can't go out without it."
 }
 
+# The app's window is a stage of its own, so a payload named without it would go out with no app.
+refuse_a_payload_with_no_app() {
+    named=" $* "
+    case $named in *" payload "*) ;; *) return 0 ;; esac
+    for part in "app:guesthouse-screen" "window:guesthouse"; do
+        case $named in *" ${part%%:*} "*) continue ;; esac
+        [ -f "$OUT/stage/${part#*:}" ] || die "a payload needs the ${part%%:*} stage first: $OUT/stage has no ${part#*:}."
+    done
+}
+
 # Found out now, and not at the end of a build that takes hours.
 refuse_a_release_with_no_driver() {
     for stage in "$@"; do
@@ -133,6 +143,7 @@ main() {
     # The bundled source has the install window's libraries' too, so it comes after them.
     [ $# -gt 0 ] || set -- qemu app window installer-libs bundled payload appimage source
     refuse_a_release_with_no_driver "$@"
+    refuse_a_payload_with_no_app "$@"
     find_engine
     QEMU_IMAGE=$(make_image qemu Containerfile.qemu)
     APP_IMAGE=$(make_image app Containerfile)
