@@ -6,10 +6,15 @@ use std::path::Path;
 
 pub const APP_ID: &str = "io.github.xnixy.Guesthouse";
 /// Built in, so the app has its icon however it was started. GTK only reads icons from a folder.
-const ICONS: [(&str, &[u8]); 10] = [
+const ICONS: [(&str, &[u8]); 11] = [
     (
         "hicolor/scalable/apps/io.github.xnixy.Guesthouse.svg",
         include_bytes!("../../app/data/icons/hicolor/scalable/apps/io.github.xnixy.Guesthouse.svg"),
+    ),
+    // The screens' own, named for their application id (`WINDOW_APP_ID`), as their launcher entry is.
+    (
+        "hicolor/scalable/apps/io.github.xnixy.Guesthouse.Screen.svg",
+        include_bytes!("../../app/data/icons/hicolor/scalable/apps/io.github.xnixy.Guesthouse.Screen.svg"),
     ),
     (
         "hicolor/symbolic/apps/io.github.xnixy.Guesthouse-symbolic.svg",
@@ -90,10 +95,15 @@ fn write_icons(folder: &Path) -> io::Result<()> {
 
 /// So the icon shows before anything has installed it: written to `icons`, and looked for there.
 pub fn use_built_in_icons(icons: &Path) {
+    use_built_in_icons_as(icons, APP_ID);
+}
+
+/// As `use_built_in_icons`, with `icon` for the windows' own, as a screen's is the screens' icon.
+pub fn use_built_in_icons_as(icons: &Path, icon: &str) {
     if write_icons(icons).is_ok()
         && let Some(display) = gtk::gdk::Display::default()
     {
         gtk::IconTheme::for_display(&display).add_search_path(icons);
     }
-    gtk::Window::set_default_icon_name(APP_ID);
+    gtk::Window::set_default_icon_name(icon);
 }

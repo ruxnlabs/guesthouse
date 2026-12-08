@@ -13,6 +13,7 @@ t_it_installs_where_the_app_looks() {
     check_there "$root/manifest"
     check_there "$H/.local/share/applications/io.github.xnixy.Guesthouse.desktop"
     check_there "$H/.local/share/icons/hicolor/scalable/apps/io.github.xnixy.Guesthouse.svg"
+    check_there "$H/.local/share/icons/hicolor/scalable/apps/io.github.xnixy.Guesthouse.Screen.svg"
     check_there "$H/.local/share/icons/hicolor/symbolic/apps/io.github.xnixy.Guesthouse-symbolic.svg"
     [ -z "$(find "$root" -name '.incoming*')" ] || fail "staging was left behind"
 }
