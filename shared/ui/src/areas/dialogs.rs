@@ -45,6 +45,8 @@ pub enum DialogsSheet {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AboutVm {
     pub version: String,
+    /// The app's icon, an SVG, drawn above its name.
+    pub icon_svg: Option<&'static [u8]>,
 }
 
 /// The end of the app's log.

@@ -96,6 +96,10 @@ fn the_keys_do_what_the_gtk_window_s_do_and_nothing_over_a_sheet() {
     let mut clicked = app_with(&scratch, machines(&scratch));
     let by_click = act(&mut clicked, UiAction::OpenNewMachine);
     assert_eq!(format!("{by_key:?}"), format!("{by_click:?}"), "Ctrl+N does what New Machine does");
+    // Over New Machine's own sheet, Ctrl+N asks for nothing more.
+    let jobs = app.jobs.whats();
+    let again = act(&mut app, dialogs(DialogsAction::Key(Key::NewMachine)));
+    assert_eq!((app.jobs.whats(), format!("{again:?}")), (jobs, format!("{by_key:?}")));
     // Ctrl+Q quits over anything: the window closes, and then the app ends.
     let model = act(&mut app, dialogs(DialogsAction::Key(Key::Quit)));
     assert!(model.should_close);
@@ -146,6 +150,9 @@ fn a_report_is_gathered_for_the_choices_and_saved_never_sent() {
     );
     let report = report_of(&model);
     assert!(report.ready && !report.guest_serial && report.machine == 0);
+    // A machine that never ran makes a thin report, and the warning says what happens: it is saved.
+    let thin = report.thin.clone().expect("a thin report's warning");
+    assert!(thin.ends_with("then save it.") && !thin.contains("send"), "{thin}");
     assert!(report.contents.contains("description.txt, summary.json, manifest.txt"));
     assert_eq!(report.description, "The picture froze");
     act(&mut app, dialogs(DialogsAction::SaveReport));

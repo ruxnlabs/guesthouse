@@ -120,7 +120,10 @@ pub fn tick(app: &mut App) {
     apps.asked_for = Some(now);
     apps.dirty = false;
     apps.reading = true;
-    let ask = std::mem::take(&mut apps.ask) || apps.shown.as_ref().is_none_or(|shown| shown.found.is_none());
+    // Asking the guest can start its helper and write its key: never in a look-only run.
+    let ask = (std::mem::take(&mut apps.ask)
+        || apps.shown.as_ref().is_none_or(|shown| shown.found.is_none()))
+        && !app.look_only;
     apps.looking = ask;
     let found = apps.shown.as_ref().and_then(|shown| shown.found.clone());
     app.jobs.spawn(format!("apps {}", machine.id), move |context| {

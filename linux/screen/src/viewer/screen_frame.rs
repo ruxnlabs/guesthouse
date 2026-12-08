@@ -5,6 +5,12 @@
 //! can say, and also on whole pixels of the screen. At a scale of p/q in lowest terms both hold only
 //! on multiples of q logical pixels: 2 at 1.5, 4 at 1.25, 20 at 1.45. So the picture's size and place
 //! go in steps of q, and at a scale like 1.45 a thin black border is the price.
+//!
+//! A frame the size of the room, which is what the guest is asked for (`room_pixels`), fills the room
+//! instead: give or take `FILL_PIXELS`, as the room's own edges are seldom on whole pixels of the
+//! screen at a fractional scale, and the guest's size is made even. In steps it lost up to a step on
+//! each side, and at 1.25 in a window that showed as black bars at the sides (measured: 2 and 10 of
+//! the screen's pixels left and right, 5 below, for a frame exactly the size asked).
 
 use gtk::glib;
 use gtk::graphene;
@@ -12,6 +18,10 @@ use gtk::gsk;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use std::cell::{Cell, RefCell};
+
+/// How far a frame may be from the room's size in the screen's pixels, either way, and still fill
+/// it, scaled by that much. The guest is asked for the room made even, and a driver may round it on.
+const FILL_PIXELS: u32 = 4;
 
 /// Wayland's fractional scales are in 120ths.
 const SCALE_STEPS: i64 = 120;
@@ -28,6 +38,21 @@ pub struct Placement {
     pub y: f32,
     pub width: i32,
     pub height: i32,
+}
+
+/// The room `width` by `height` logical pixels give the picture, in the screen's own pixels at
+/// `scale`: what the guest is asked to make its screen, and what a frame is held against to fill it.
+pub fn room_pixels(width: i32, height: i32, scale: f64) -> (u32, u32) {
+    let side = |length: i32| (f64::from(length.max(0)) * scale).round() as u32;
+    (side(width), side(height))
+}
+
+/// Whether a frame of `frame`'s size fills a room `width` by `height` at `scale`.
+pub fn fills_room(width: i32, height: i32, scale: f64, frame: (i32, i32)) -> bool {
+    let (room_x, room_y) = room_pixels(width, height, scale);
+    let near =
+        |room: u32, frame: i32| u32::try_from(frame).is_ok_and(|frame| room.abs_diff(frame) <= FILL_PIXELS);
+    near(room_x, frame.0) && near(room_y, frame.1)
 }
 
 /// The fewest logical pixels that are also a whole number of the screen's at `scale`.
@@ -125,6 +150,8 @@ mod imp {
     pub struct ScreenFrame {
         pub child: glib::WeakRef<gtk::Widget>,
         pub ratio: Cell<f64>,
+        /// The frame's own size in its pixels, once one has come.
+        pub frame_size: Cell<Option<(i32, i32)>>,
         /// The scale and the place on the surface the last layout went by.
         pub laid_out_at: Cell<(f64, (f64, f64))>,
         /// The window's clock, and the check on it while the frame is realized.
@@ -165,7 +192,11 @@ mod imp {
             let widget = self.obj();
             let (scale, origin) = surface_place(widget.upcast_ref());
             self.laid_out_at.set((scale, origin));
-            let placed = place(width, height, self.ratio.get(), scale, origin);
+            let fills = self.frame_size.get().is_some_and(|frame| fills_room(width, height, scale, frame));
+            let placed = match fills {
+                true => Placement { x: 0.0, y: 0.0, width, height },
+                false => place(width, height, self.ratio.get(), scale, origin),
+            };
             let transform = gsk::Transform::new().translate(&graphene::Point::new(placed.x, placed.y));
             child.allocate(placed.width, placed.height, -1, Some(transform));
             self.picture_at.set(placed);
@@ -247,6 +278,19 @@ impl ScreenFrame {
         frame
     }
 
+    /// The guest's frame is this size.
+    pub fn set_frame_size(&self, width: i32, height: i32) {
+        if self.imp().frame_size.replace(Some((width, height))) != Some((width, height)) {
+            self.queue_allocate();
+        }
+        self.set_ratio(f64::from(width) / f64::from(height.max(1)));
+    }
+
+    /// Where the last layout put the picture.
+    pub fn placed(&self) -> Placement {
+        self.imp().picture_at.get()
+    }
+
     pub fn set_ratio(&self, ratio: f64) {
         if (self.imp().ratio.replace(ratio) - ratio).abs() > f64::EPSILON {
             self.queue_allocate();
@@ -265,6 +309,20 @@ mod tests {
         let left = f64::from(placed.x) + origin.0;
         let top = f64::from(placed.y) + origin.1;
         [left, top, left + f64::from(placed.width), top + f64::from(placed.height)]
+    }
+
+    #[test]
+    fn a_frame_the_size_asked_fills_the_room_at_a_fractional_scale() {
+        // The owner's window at 1.25: the room is 2456 by 1330, 3070 by 1662.5 of the screen's pixels,
+        // and the guest was asked for 3070 by 1662.
+        assert_eq!(room_pixels(2456, 1330, 1.25), (3070, 1663));
+        assert!(fills_room(2456, 1330, 1.25, (3070, 1662)));
+        assert!(fills_room(2456, 1330, 1.25, (3068, 1662)), "a second open asked two pixels less");
+        assert!(!fills_room(2456, 1330, 1.25, (1920, 1080)), "a guest that keeps its own size");
+        assert!(!fills_room(2456, 1330, 1.25, (3060, 1662)), "ten pixels off is another size");
+        // In steps the same frame lost a step at each side.
+        let stepped = place(2456, 1330, 3070.0 / 1662.0, 1.25, (23.0, 75.0));
+        assert!(stepped.width < 2456, "{stepped:?}");
     }
 
     #[test]

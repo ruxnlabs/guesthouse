@@ -35,6 +35,7 @@ pub struct AppModel {
     pub title_version: String,
     pub sidebar_open: bool,
     pub active_tab: TabId,
+    /// The chosen machine's `MachineVm::key()`.
     pub selected_machine: Option<String>,
     pub service: ServiceView,
     pub machines: Vec<MachineVm>,
@@ -59,6 +60,10 @@ pub struct AppModel {
     pub areas: AppAreas,
     /// A file or folder chooser the host wants open (`model/paths.rs`).
     pub path_request: Option<PathRequest>,
+    /// Changed by the host to ask the desktop to bring the open window forward, once per change: a
+    /// second start, the tray, a screen's request. The window stays as it is; the Windows app leaves
+    /// it at 0.
+    pub attention: u64,
     /// Changed by the host to scroll the page to its end once, where a question it just opened is
     /// (the Machine card's, on Overview). The Windows app leaves it at 0.
     pub page_to_end: u64,
@@ -72,7 +77,7 @@ impl AppModel {
     pub fn current_machine(&self) -> Option<&MachineVm> {
         self.selected_machine
             .as_deref()
-            .and_then(|name| self.machines.iter().find(|m| m.name == name))
+            .and_then(|key| self.machines.iter().find(|m| m.key() == key))
             .or_else(|| self.machines.first())
     }
 
@@ -81,7 +86,7 @@ impl AppModel {
         let at = self
             .selected_machine
             .as_deref()
-            .and_then(|name| self.machines.iter().position(|m| m.name == name))
+            .and_then(|key| self.machines.iter().position(|m| m.key() == key))
             .unwrap_or(0);
         self.machines.get_mut(at)
     }

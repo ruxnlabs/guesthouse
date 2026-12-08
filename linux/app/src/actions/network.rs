@@ -340,7 +340,8 @@ pub fn tick(app: &mut App) {
                 ))
             });
         }
-        if tab_of(CardId::RemoteView) == Some(app.tab) && ticks.is_multiple_of(LOOK_EVERY) {
+        // A look at Remote View can close pairing and write what it holds: none in a look-only run.
+        if !app.look_only && tab_of(CardId::RemoteView) == Some(app.tab) && ticks.is_multiple_of(LOOK_EVERY) {
             remote::look(app);
         }
     }

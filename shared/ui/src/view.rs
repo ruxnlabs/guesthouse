@@ -95,6 +95,9 @@ impl GuesthouseView {
             window.remove_window();
             return;
         }
+        if next.attention != self.model.attention {
+            window.activate_window();
+        }
         if next.page_to_end != self.model.page_to_end {
             self.page_scroll.scroll_to_bottom();
         }
@@ -239,8 +242,8 @@ impl GuesthouseView {
                 self.model.sidebar_open = !self.model.sidebar_open;
                 cx.notify();
             }
-            UiAction::SelectMachine(name) => {
-                self.model.selected_machine = Some(name.clone());
+            UiAction::SelectMachine(key) => {
+                self.model.selected_machine = Some(key.clone());
                 self.model.more_menu_open = false;
                 cx.notify();
             }
@@ -669,9 +672,10 @@ fn page_column() -> Div {
     div().w_full().min_w_0().flex().flex_col().gap(px(12.0))
 }
 
-/// A page with nothing on it yet.
+/// A tab with no card for this machine, as Apps for a machine that isn't Windows.
 fn empty_page(p: &Palette) -> Div {
-    card(p).child(div().text_size(px(13.0)).text_color(p.subtext).child("This page isn't in this build yet."))
+    card(p)
+        .child(div().text_size(px(13.0)).text_color(p.subtext).child("Nothing to set here for this machine."))
 }
 
 /// On Windows the window's frame is Windows' own, through the titlebar's `WindowControlArea`s.

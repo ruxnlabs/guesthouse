@@ -1,4 +1,4 @@
-//! The viewer's bar, with the way back, what the keyboard and mouse are doing, and a menu of
+//! The viewer's bar, with the machine's name, what the keyboard and mouse are doing, and a menu of
 //! everything else. While it stays, in a window, it's a header bar in the desktop's look, and the
 //! guest's screen starts below it. While it hides, as in fullscreen, it's a pill that floats over the
 //! top of the screen when called. The same buttons move from one to the other. Either is what the
@@ -27,8 +27,6 @@ pub struct Pill {
     title: adw::WindowTitle,
     bar: gtk::WindowHandle,
     pill: gtk::Box,
-    /// The way back to the library, which is the app's window now: the screen stays open.
-    pub back: gtk::Button,
     /// Where the pill's buttons start, after what it says.
     separator: gtk::Separator,
     hint: gtk::Label,
@@ -105,7 +103,6 @@ fn menu(monitors: &gio::Menu) -> gio::Menu {
 
 impl Pill {
     pub fn new(machine_name: &str, overlay: bool, hides: bool) -> Self {
-        let back = pill_button("go-previous-symbolic", "Show the Library");
         let name = gtk::Label::new(Some(machine_name));
         name.add_css_class("pill-name");
         let hint = gtk::Label::builder()
@@ -136,7 +133,6 @@ impl Pill {
             .margin_end(MARGIN)
             .build();
         pill.add_css_class("viewer-pill");
-        pill.append(&back);
         pill.append(&name);
         pill.append(&hint);
         let separator = gtk::Separator::new(gtk::Orientation::Vertical);
@@ -147,7 +143,7 @@ impl Pill {
         pill.append(&controls);
         let bar = gtk::WindowHandle::builder().child(&pill).build();
         let title = adw::WindowTitle::new(machine_name, "");
-        // Its own way back is left out, as the pill's moves onto it.
+        // The screen is a window of its own, as on Windows: there is no way back to go.
         let header =
             adw::HeaderBar::builder().title_widget(&title).show_back_button(false).visible(false).build();
         let top = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -168,7 +164,6 @@ impl Pill {
             title,
             bar,
             pill,
-            back,
             separator,
             hint,
             capture,
@@ -238,28 +233,23 @@ impl Pill {
         self.move_buttons(stays && !tide);
     }
 
-    /// The way back goes at the header bar's start, and the rest at its end, the menu by the
-    /// window's buttons as on the pill.
+    /// The buttons go at the header bar's end, the menu by the window's buttons as on the pill.
     fn move_buttons(&self, docked: bool) {
         if self.docked.replace(docked) == docked {
             return;
         }
-        let (back, capture, fullscreen, more) = (&self.back, &self.capture, &self.fullscreen, &self.more);
+        let (capture, fullscreen, more) = (&self.capture, &self.fullscreen, &self.more);
         if docked {
-            self.pill.remove(back);
             self.pill.remove(capture);
             self.pill.remove(fullscreen);
             self.pill.remove(more);
-            self.header.pack_start(back);
             self.header.pack_end(more);
             self.header.pack_end(fullscreen);
             self.header.pack_end(capture);
         } else {
-            self.header.remove(back);
             self.header.remove(capture);
             self.header.remove(fullscreen);
             self.header.remove(more);
-            self.pill.prepend(back);
             self.pill.insert_child_after(capture, Some(&self.separator));
             self.pill.insert_child_after(fullscreen, Some(capture));
             self.pill.insert_child_after(more, Some(fullscreen));

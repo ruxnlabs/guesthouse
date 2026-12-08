@@ -59,14 +59,9 @@ pub fn act(app: &mut App, action: UiAction) {
         // The window closes itself; what that means is `WindowClosed`'s.
         UiAction::CloseWindow => {}
         UiAction::ToggleSidebar => app.sidebar_open = !app.sidebar_open,
-        UiAction::SelectMachine(name) => {
+        UiAction::SelectMachine(id) => {
             app.more_menu_open = false;
-            if let Some(id) = app
-                .machines
-                .iter()
-                .find(|entry| entry.machine.name == name)
-                .map(|entry| entry.machine.id.clone())
-            {
+            if app.entry(&id).is_some() {
                 app.selected = Some(id);
             }
         }

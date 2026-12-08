@@ -9,6 +9,7 @@ mod display;
 mod library;
 mod network;
 mod new_machine;
+mod quiet;
 mod shell;
 mod storage;
 

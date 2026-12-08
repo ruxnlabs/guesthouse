@@ -93,3 +93,21 @@ fn the_areas_show_nothing_until_a_host_fills_them() {
     let action = UiAction::Display(DisplayAction::ChooseScreenSize(2));
     assert!(matches!(action, UiAction::Display(DisplayAction::ChooseScreenSize(2))));
 }
+
+#[test]
+fn machines_are_chosen_by_key_and_a_shared_name_chooses_neither() {
+    let vm = |id: &str, name: &str| MachineVm { id: id.into(), name: name.into(), ..MachineVm::default() };
+    let mut model =
+        AppModel { machines: vec![vm("a", "Windows"), vm("b", "Windows")], ..AppModel::default() };
+    model.selected_machine = Some("b".into());
+    assert_eq!(model.current_machine().map(|m| m.id.as_str()), Some("b"));
+    model.current_machine_mut().unwrap().can_start = true;
+    assert!(model.machines[1].can_start && !model.machines[0].can_start);
+    // A host without ids (the Windows app) chooses by name, as before.
+    let windows = AppModel {
+        machines: vec![vm("", "win11"), vm("", "build")],
+        selected_machine: Some("build".into()),
+        ..AppModel::default()
+    };
+    assert_eq!(windows.current_machine().map(MachineVm::key), Some("build"));
+}

@@ -81,12 +81,12 @@ pub fn request(arguments: &[String]) -> Option<Result<Request, String>> {
     })
 }
 
-/// The machine of this name, or of this id.
+/// The machine of this id, or else of this name: an id is never shared, a name can be.
 pub(crate) fn find_machine(context: &Context, wanted: &str) -> Result<Machine, String> {
     let (machines, _) = load_all(context);
-    machines
-        .into_iter()
-        .find(|machine| machine.name == wanted || machine.id == wanted)
+    let by_id = machines.iter().position(|machine| machine.id == wanted);
+    let at = by_id.or_else(|| machines.iter().position(|machine| machine.name == wanted));
+    at.and_then(|at| machines.into_iter().nth(at))
         .ok_or_else(|| format!("There is no machine called {wanted} in {}", context.paths.machines.display()))
 }
 

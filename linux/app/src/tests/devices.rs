@@ -168,7 +168,7 @@ fn the_menu_s_delete_asks_in_the_machine_card_on_advanced() {
     act(&mut app, UiAction::SelectTab(TabId::Network));
     act(&mut app, UiAction::ToggleMoreMenu);
     assert!(crate::view_model::build(&app).machines[0].can_delete);
-    let model = act(&mut app, UiAction::AskDeleteMachine("Windows 11".into()));
+    let model = act(&mut app, UiAction::AskDeleteMachine("w11".into()));
     assert!(model.active_tab == TabId::Advanced && !model.more_menu_open);
     // Asked once the machine's facts are read, and the page scrolled to the card.
     app.update(Message::Tick);

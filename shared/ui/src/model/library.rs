@@ -88,6 +88,10 @@ impl std::fmt::Debug for CredentialsVm {
 /// Complete view state for one virtual machine.
 #[derive(Clone, Debug, Default)]
 pub struct MachineVm {
+    /// What the host knows the machine by, which two machines never share. The window selects and
+    /// acts on a machine by `key()`, never by its name, which is only shown. The Windows app leaves
+    /// it empty, and its names stand in.
+    pub id: String,
     pub name: String,
     pub system_label: String,
     pub short_tag: String,
@@ -99,6 +103,8 @@ pub struct MachineVm {
     pub stop_label: String,
     pub can_screen: bool,
     pub can_rdp: bool,
+    /// What the Remote Desktop row says. Empty with `can_rdp` false, the row is left out: a host
+    /// with no Remote Desktop to open (the Linux app, as GTK's had none) shows nothing of it.
     pub rdp_note: String,
     pub ssh_lines: Vec<(String, String)>,
     pub credentials: Option<CredentialsVm>,
@@ -128,4 +134,12 @@ pub struct MachineVm {
     pub storage: StorageVm,
     /// What the areas show for this machine; `Default` shows nothing.
     pub areas: MachineAreas,
+}
+
+impl MachineVm {
+    /// The machine's id, or its name where the host gives no id (the Windows app): what
+    /// `AppModel::selected_machine` holds and what the window's machine actions carry.
+    pub fn key(&self) -> &str {
+        if self.id.is_empty() { &self.name } else { &self.id }
+    }
 }
