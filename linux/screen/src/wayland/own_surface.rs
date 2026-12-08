@@ -385,8 +385,7 @@ impl OwnSurface {
                 (&self.syncobj_mgr, &self.sync_timelines, slot.sync)
             && *sync_gen == slot.generation
         {
-            let ss =
-                self.syncobj_surface.get_or_insert_with(|| mgr.get_surface(&self.surface, qh, ()));
+            let ss = self.syncobj_surface.get_or_insert_with(|| mgr.get_surface(&self.surface, qh, ()));
             ss.set_acquire_point(acq_tl, (pts.acquire >> 32) as u32, pts.acquire as u32);
             ss.set_release_point(rel_tl, (pts.release >> 32) as u32, pts.release as u32);
             self.explicit_sync_frames += 1;

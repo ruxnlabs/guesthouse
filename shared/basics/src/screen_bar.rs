@@ -92,21 +92,14 @@ pub struct Layout {
 }
 
 /// The default Windows viewer button set (no explicit Capture button).
-pub const WINDOWS_BUTTONS: [Hit; 5] =
-    [Hit::Fullscreen, Hit::More, Hit::Minimize, Hit::Maximize, Hit::Close];
+pub const WINDOWS_BUTTONS: [Hit; 5] = [Hit::Fullscreen, Hit::More, Hit::Minimize, Hit::Maximize, Hit::Close];
 
 impl Layout {
     pub fn new(width: f32, scale: f32, name_width: f32, hint_width: f32) -> Self {
         Self::with_buttons(width, scale, name_width, hint_width, &WINDOWS_BUTTONS)
     }
 
-    pub fn with_buttons(
-        width: f32,
-        scale: f32,
-        name_width: f32,
-        hint_width: f32,
-        hits: &[Hit],
-    ) -> Self {
+    pub fn with_buttons(width: f32, scale: f32, name_width: f32, hint_width: f32, hits: &[Hit]) -> Self {
         let (margin, padding, spacing, button) =
             (MARGIN * scale, PADDING * scale, SPACING * scale, BUTTON * scale);
         let separator_width = 1.0 * scale + 8.0 * scale;

@@ -191,8 +191,9 @@ impl X11Screen {
 
         let signals = match signals {
             Some(s) => s,
-            None => Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])
-                .map_err(|e| e.to_string())?,
+            None => {
+                Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP]).map_err(|e| e.to_string())?
+            }
         };
         let _ = loop_handle.insert_source(signals, |_, _, s: &mut Self| {
             s.session.running = false;
