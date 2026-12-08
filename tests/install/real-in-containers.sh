@@ -35,7 +35,7 @@ script_in() {
 # zone otherwise. Vulkan's software driver comes from install.sh's own packages, as a PC with no driver
 # would get it.
 add_basics() {
-    as_root 'apt-get update -q && apt-get install -y -q --no-install-recommends xz-utils xvfb xauth x11-utils tzdata sudo' >/dev/null &&
+    as_root 'apt-get update -q && apt-get install -y -q --no-install-recommends xz-utils xvfb xauth x11-utils tzdata ca-certificates sudo' >/dev/null &&
         as_root "getent passwd ${USER_ID%:*} >/dev/null || useradd -m -u ${USER_ID%:*} tester" &&
         as_root "printf '#${USER_ID%:*} ALL=(ALL:ALL) NOPASSWD: ALL\\n' >/etc/sudoers.d/guesthouse-test &&
             chmod 440 /etc/sudoers.d/guesthouse-test"

@@ -61,6 +61,9 @@ FIRMWARE_DESCRIPTORS=/usr/share/qemu/firmware
 # Room for the download, the unpacked files and the version being replaced.
 ROOM_NEEDED_MIB=1024
 CURL_SECONDS=20
+# Where each family keeps the CA certificates curl checks a server with. Without them every HTTPS fetch
+# fails as if there were no network (Ubuntu's curl only recommends ca-certificates).
+CA_BUNDLES="/etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem"
 # What --check-update exits with when there's something newer, so the app can tell it from a failure.
 UPDATE_AVAILABLE_EXIT=10
 TAB=$(printf '\t')
@@ -336,7 +339,17 @@ manifest_lists() {
     [ -f "$MANIFEST" ] && awk -F "$TAB" -v path="$1" '$3 == path { found = 1 } END { exit !found }' "$MANIFEST"
 }
 
+ca_bundle_present() {
+    [ -z "${CURL_CA_BUNDLE:-}${SSL_CERT_FILE:-}" ] || return 0
+    for bundle in $CA_BUNDLES; do
+        [ ! -s "$bundle" ] || return 0
+    done
+    return 1
+}
+
 fetch() {
+    ca_bundle_present ||
+        die "there are no CA certificates here (the ca-certificates package), so curl can't check any server. Install them and run this again."
     curl --proto '=https' --tlsv1.2 -fL --retry 3 --connect-timeout "$CURL_SECONDS" "$@"
 }
 
