@@ -26,10 +26,13 @@ for_tests() {
         -e "s|^SWTPM_LOCAL=.*|SWTPM_LOCAL=$system/apparmor.d/local/usr.bin.swtpm|" \
         -e "s|^SECURITY_MODULES=.*|SECURITY_MODULES=$system/lsm|" \
         -e "s|^VULKAN_DRIVER_FOLDERS=.*|VULKAN_DRIVER_FOLDERS=$window/vulkan/icd.d|" \
-        -e "s|^FONTCONFIG_FILE=.*|FONTCONFIG_FILE=$window/fonts/fonts.conf|" "$@"
+        -e "s|^FONTCONFIG_FILE=.*|FONTCONFIG_FILE=$window/fonts/fonts.conf|" \
+        -e "s|^CA_BUNDLES=.*|CA_BUNDLES=$releases/ca.pem|" "$@"
 }
 
 mkdir -p "$tree/qemu/build" "$tree/qemu/pc-bios" "$tree/share" "$releases/v$version"
+# The CA certificates curl would check a server with; the stand-in curl needs none, the script asks.
+[ -s "$releases/ca.pem" ] || printf 'a stand-in CA bundle\n' >"$releases/ca.pem"
 for program in guesthouse guesthouse-screen guesthouse-screen-no-hdr guesthouse-daemon guesthouse-jail guesthouse-task guesthouse-share; do
     printf '#!/bin/sh\necho "%s %s"\n' "$program" "$version" >"$tree/$program"
 done

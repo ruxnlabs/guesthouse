@@ -153,3 +153,14 @@ t_a_toolkit_that_is_too_old_stops_it() {
     check_not_log "sudo "
     check_home_is "$T/before"
 }
+
+t_no_ca_certificates_is_said_plainly() {
+    release 1.0
+    give_everything
+    rm "$T/releases/ca.pem"
+    snapshot >"$T/before"
+    install_version 1.0
+    check_exit 1
+    check_said "there are no CA certificates here (the ca-certificates package)"
+    check_home_is "$T/before"
+}
