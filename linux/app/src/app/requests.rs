@@ -58,6 +58,11 @@ impl App {
     pub fn note_screen_hdr(&mut self) {
         self.jobs.spawn("probe hdr", |context| {
             let answer = screen::probe_hdr(context);
+            // The same answer again is not written again: only a change touches the preferences.
+            let known = guesthouse_app_core::settings::read_prefs(context);
+            if known.get(SCREEN_HDR_PREF).and_then(|said| said.as_str()) == Some(answer.word()) {
+                return Message::Done(Ok(()));
+            }
             let fields = json!({ SCREEN_HDR_PREF: answer.word() });
             let saved = match fields {
                 serde_json::Value::Object(fields) => {
