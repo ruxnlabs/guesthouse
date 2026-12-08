@@ -16,6 +16,6 @@ pub mod viewing;
 pub mod wire;
 
 pub use message::{
-    Colour, CursorMove, CursorShape, DecodeError, Descriptor, Format, Frame, Hello, Light, MOST_FORMATS,
-    MOST_SLOTS, Mastering, Message, Release, Ring, VERSION,
+    Colour, CursorMove, CursorShape, DecodeError, Descriptor, Format, Frame, FrameSync, Hello, Light,
+    MOST_FORMATS, MOST_SLOTS, Mastering, Message, Release, Ring, RingSync, VERSION,
 };

@@ -126,8 +126,12 @@ impl GuestView {
                 }
                 Ok(Change::NoPicture)
             }
-            Packet::Message(Message::Light(_)) => Ok(Change::Nothing),
-            Packet::Message(Message::Release(_) | Message::Hello(_) | Message::CursorWanted)
+            Packet::Message(Message::Light(_) | Message::RingSync(_) | Message::FrameSync(_)) => {
+                Ok(Change::Nothing)
+            }
+            Packet::Message(
+                Message::Release(_) | Message::Hello(_) | Message::CursorWanted | Message::SyncWanted,
+            )
             | Packet::Mode(_)
             | Packet::Input(_) => Err(Refused::ViewerPacket),
         }

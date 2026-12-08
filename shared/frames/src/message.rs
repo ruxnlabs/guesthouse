@@ -17,6 +17,9 @@ const LIGHT: u16 = 5;
 const CURSOR_WANTED: u16 = 6;
 const CURSOR_SHAPE: u16 = 7;
 const CURSOR_MOVE: u16 = 8;
+const SYNC_WANTED: u16 = 9;
+const RING_SYNC: u16 = 10;
+const FRAME_SYNC: u16 = 11;
 
 /// A pixel format and memory layout, as DRM names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +170,24 @@ pub struct Release {
     pub slot: u32,
 }
 
+/// Producer to viewer, only after [`Message::SyncWanted`]: DRM syncobj timelines for this ring
+/// generation. Delivered with two file descriptors alongside: `[acquire_timeline, release_timeline]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingSync {
+    pub generation: u32,
+}
+
+/// Producer to viewer, immediately before [`Message::Frame`] when explicit sync is active:
+/// the acquire point that signals when the GPU copy into `slot` finishes, and the release point
+/// the compositor should signal once it finishes reading `slot`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameSync {
+    pub generation: u32,
+    pub slot: u32,
+    pub acquire_point: u64,
+    pub release_point: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     Hello(Hello),
@@ -179,6 +200,11 @@ pub enum Message {
     CursorWanted,
     CursorShape(CursorShape),
     CursorMove(CursorMove),
+    /// Viewer to producer: it speaks `wp_linux_drm_syncobj_v1` explicit sync timelines.
+    /// A viewer that never sends this gets no sync messages, keeping compatibility with older peers.
+    SyncWanted,
+    RingSync(RingSync),
+    FrameSync(FrameSync),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -364,6 +390,9 @@ impl Message {
             Self::CursorWanted => CURSOR_WANTED,
             Self::CursorShape(_) => CURSOR_SHAPE,
             Self::CursorMove(_) => CURSOR_MOVE,
+            Self::SyncWanted => SYNC_WANTED,
+            Self::RingSync(_) => RING_SYNC,
+            Self::FrameSync(_) => FRAME_SYNC,
         }
     }
 
@@ -410,6 +439,16 @@ impl Message {
                 writer.u32(release.generation);
                 writer.u32(release.slot);
             }
+            Self::SyncWanted => {}
+            Self::RingSync(sync) => {
+                writer.u32(sync.generation);
+            }
+            Self::FrameSync(sync) => {
+                writer.u32(sync.generation);
+                writer.u32(sync.slot);
+                writer.u64(sync.acquire_point);
+                writer.u64(sync.release_point);
+            }
         }
         writer.0
     }
@@ -445,6 +484,14 @@ impl Message {
                 sdr_white_nits: reader.u32()?,
             }),
             RELEASE => Self::Release(Release { generation: reader.u32()?, slot: reader.u32()? }),
+            SYNC_WANTED => Self::SyncWanted,
+            RING_SYNC => Self::RingSync(RingSync { generation: reader.u32()? }),
+            FRAME_SYNC => Self::FrameSync(FrameSync {
+                generation: reader.u32()?,
+                slot: reader.u32()?,
+                acquire_point: reader.u64()?,
+                release_point: reader.u64()?,
+            }),
             kind => return Err(DecodeError::UnknownKind(kind)),
         };
         reader.finished()?;
@@ -462,7 +509,7 @@ mod tests {
         Descriptor { width: 1920, height: 1080, stride: 7680, offset: 0, format: XRGB, colour: Colour::SRGB }
     }
 
-    fn all() -> [Message; 9] {
+    fn all() -> [Message; 12] {
         [
             Message::Hello(Hello {
                 formats: vec![XRGB],
@@ -497,6 +544,9 @@ mod tests {
                 }),
             }),
             Message::Release(Release { generation: 7, slot: 2 }),
+            Message::SyncWanted,
+            Message::RingSync(RingSync { generation: 7 }),
+            Message::FrameSync(FrameSync { generation: 7, slot: 2, acquire_point: 42, release_point: 43 }),
         ]
     }
 
