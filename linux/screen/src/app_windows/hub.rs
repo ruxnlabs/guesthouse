@@ -6,9 +6,10 @@ use super::dispatch::apply_hover_cursor;
 use super::identity;
 use super::plan::{
     HostChange, Order, ScaleFollow, SizeFollow, Step, focus_request, follow_guest_state, follow_host_state,
-    owner_window, point_for, scale_to_follow, steps, tablet_value,
+    owner_window, point_for, steps, tablet_value,
 };
 use super::published::Published;
+use super::screen_sync::OutputInfo;
 use super::super_tap::SuperTap;
 use super::view::{AppView, ViewRole, secure_cell};
 use crate::bench::LatencyTracker;
@@ -18,6 +19,7 @@ use crate::frames::socket_frames::SocketFrames;
 use crate::frames::{CursorUpdate, FrameSource, RingSyncFds};
 use crate::session::clipboard_worker::ClipboardWorker;
 use crate::session::files_worker::{FileEvent, FileLink};
+use crate::session::window_size::GuestSizer;
 use crate::session::{ABS_MIN_INTERVAL, abs_flush_due, wheel_steps};
 use crate::wayland::clipboard::WaylandData;
 use crate::wayland::input::SeatInput;
@@ -29,7 +31,7 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use calloop_wayland_source::WaylandSource;
 use guesthouse_app_core::app_windows::{
-    Desktop, Fields, MachineLink, Request, Size, Surface, Update, connect, modes, viewer_lock,
+    Desktop, Fields, MachineLink, Request, Size, Status, Surface, Update, connect, modes, viewer_lock,
 };
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::input::{Guest, INPUT_SOCKET, TABLET};
@@ -43,8 +45,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wayland_client::protocol::{
-    wl_compositor::WlCompositor, wl_data_device_manager::WlDataDeviceManager, wl_output::WlOutput,
-    wl_shm::WlShm, wl_subcompositor::WlSubcompositor,
+    wl_compositor::WlCompositor, wl_data_device_manager::WlDataDeviceManager, wl_shm::WlShm,
+    wl_subcompositor::WlSubcompositor,
 };
 use wayland_client::{Connection, QueueHandle};
 use wayland_protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
@@ -68,7 +70,7 @@ pub struct AppWindowsHub {
     pub run_folder: PathBuf,
     _viewer_lock: viewer_lock::ViewerLock,
     conn: Connection,
-    qh: QueueHandle<Self>,
+    pub(super) qh: QueueHandle<Self>,
     loop_handle: LoopHandle<'static, Self>,
     pub compositor: Option<WlCompositor>,
     pub subcompositor: Option<WlSubcompositor>,
@@ -93,8 +95,11 @@ pub struct AppWindowsHub {
     pub colour: ColourTracker,
     pub seat: SeatInput,
     pub data: WaylandData,
-    pub outputs: HashMap<u32, (WlOutput, i32, u32)>,
+    pub outputs: HashMap<u32, OutputInfo>,
     pub link: MachineLink,
+    pub sizer: Option<GuestSizer>,
+    pub can_said: bool,
+    pub screen_said: Option<(Size, Size)>,
     pub gpu_socket: Option<SocketFrames>,
     pub guest_input: Option<Guest>,
     pub guest_tablet_primed: bool,
@@ -168,6 +173,7 @@ impl AppWindowsHub {
             .clipboard
             .then(|| ClipboardWorker::start(context.clone(), machine.clone(), slot, clip_tx));
         let files = Some(FileLink::new(context.clone(), machine.clone(), slot, files_tx));
+        let sizer = GuestSizer::start(context.clone(), machine.clone(), slot);
         let mem = memory_frames(&context, &machine);
 
         let (data_tx, data_rx) = calloop::channel::channel::<crate::wayland::clipboard::WaylandDataEvent>();
@@ -205,6 +211,9 @@ impl AppWindowsHub {
             data: WaylandData::new(data_tx),
             outputs: HashMap::new(),
             link,
+            sizer,
+            can_said: false,
+            screen_said: None,
             gpu_socket: None,
             guest_input: None,
             guest_tablet_primed: false,
@@ -364,9 +373,13 @@ impl AppWindowsHub {
             self.gpu_socket = None;
         }
         if self.gpu_socket.is_none() {
-            let rate = self.outputs.values().map(|(_, _, r)| *r).max().unwrap_or(60_000);
+            let rate = self.outputs.values().map(|o| o.refresh_mhz).max().unwrap_or(60_000);
             let peak = self.colour.peak_nits_for(None);
             let offered = dmabuf_feedback::offered_formats(&self.default_tranches);
+            // Multiple app-window surfaces share each `HeldFrame` simultaneously (and re-commit on
+            // configure/crop changes), so they cannot share a single per-frame DRM syncobj release
+            // timeline point. Keep zero-copy tiled dmabufs with implicit sync + `BufferHolds`
+            // refcounting until every surface has released its `wl_buffer`.
             if let Ok(sock) = SocketFrames::connect(
                 &self.run_folder,
                 offered,
@@ -374,7 +387,7 @@ impl AppWindowsHub {
                 peak,
                 self.memory_frames,
                 self.wants_tiles,
-                self.sync_allowed && self.syncobj_mgr.is_some(),
+                false,
                 Some(self.release_ping.clone()),
             ) {
                 self.gpu_socket = Some(sock);
@@ -416,9 +429,18 @@ impl AppWindowsHub {
                     }
                 }
                 Update::Note(note) => self.log(&format!("app windows: {note}")),
-                Update::Status(_) | Update::Answered { .. } => {}
+                Update::Status(status) => {
+                    self.can_said = false;
+                    self.screen_said = None;
+                    if matches!(status, Status::Up) {
+                        self.scale_follow.link_up();
+                    }
+                    self.log(&format!("app windows: the link is {status:?}"));
+                }
+                Update::Answered { .. } => {}
             }
         }
+        self.follow_screen();
     }
 
     fn apply_step(&mut self, step: Step) {
@@ -443,11 +465,19 @@ impl AppWindowsHub {
                 self.update_cell(cell, what);
             }
             Step::Screen(size) => {
+                if self.screen_size != size {
+                    self.scale_follow.screen_changed();
+                }
                 self.screen_size = size;
+                self.log(&format!("app windows: the guest's screen is {}x{}", size.w, size.h));
                 if let Some(sid) = self.secure_surface
                     && let Some(view) = self.views.get_mut(&sid)
                 {
                     view.cell = secure_cell(size);
+                }
+                let sids: Vec<u32> = self.views.keys().copied().collect();
+                for sid in sids {
+                    self.redraw_view(sid);
                 }
             }
             Step::Desktop(desktop) => self.sync_secure_desktop(desktop),
@@ -492,7 +522,7 @@ impl AppWindowsHub {
             let app_id = identity::app_id_for(&cell);
             let default_scale = self
                 .last_preferred_scale
-                .unwrap_or_else(|| f64::from(self.outputs.values().map(|(_, sc, _)| *sc).max().unwrap_or(1)));
+                .unwrap_or_else(|| f64::from(self.outputs.values().map(|o| o.scale).max().unwrap_or(1)));
             AppView::open_toplevel(
                 cell.clone(),
                 app_id,
@@ -768,49 +798,6 @@ impl AppWindowsHub {
                 sdr_nits,
                 &qh,
             );
-        }
-    }
-
-    fn tick_views(&mut self) {
-        let now = Instant::now();
-        let guest_scale = self.link.client.model().scale_percent();
-        let scale_pending = self.scale_follow.pending(guest_scale, now);
-        let mut reqs = Vec::new();
-        let mut parent_resizes = Vec::new();
-        for (&sid, view) in &mut self.views {
-            let (req, resize) = view.keep_size(scale_pending);
-            if let Some(req) = req {
-                reqs.push(req);
-            }
-            if let Some((w, h)) = resize {
-                parent_resizes.push((sid, w, h));
-            }
-        }
-        if let Some(comp) = self.compositor.clone() {
-            let qh = self.qh.clone();
-            for (sid, w, h) in parent_resizes {
-                if let Some(view) = self.views.get_mut(&sid) {
-                    view.resize_parent(w, h, &comp, &qh);
-                }
-                self.redraw_view(sid);
-            }
-        }
-        for req in reqs {
-            self.send_request(req);
-        }
-        // Check scale sync across windows.
-        let focused_scale = self.focused_surface.and_then(|sid| self.views.get(&sid)).map(|v| v.scale);
-        let all_scales: Vec<f64> = self.views.values().map(|v| v.scale).collect();
-        let largest_mon = self
-            .outputs
-            .values()
-            .map(|(_, s, _)| f64::from(*s))
-            .fold(None, |a: Option<f64>, b| Some(a.map_or(b, |x| x.max(b))));
-        let offered = self.link.client.model().steps().unwrap_or(&[]).to_vec();
-        if let Some(scale) = scale_to_follow(focused_scale, &all_scales, largest_mon)
-            && let Some(pct) = self.scale_follow.look(Some(scale), guest_scale, &offered, now)
-        {
-            self.send_request(Request::Scale { percent: pct });
         }
     }
 

@@ -173,7 +173,16 @@ impl Dispatch<WlRegistry, ()> for AppWindowsHub {
                 "wl_output" => {
                     let out: WlOutput = reg.bind(name, version.min(4), qh, name);
                     s.colour.watch_output(&out, qh);
-                    s.outputs.insert(name, (out, 1, 60_000));
+                    s.outputs.insert(
+                        name,
+                        super::screen_sync::OutputInfo {
+                            wl: out,
+                            scale: 1,
+                            refresh_mhz: 60_000,
+                            mode_w: 0,
+                            mode_h: 0,
+                        },
+                    );
                 }
                 _ => {}
             }
@@ -190,13 +199,15 @@ impl Dispatch<WlOutput, u32> for AppWindowsHub {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let Some((_, scale, rate)) = s.outputs.get_mut(&id) {
+        if let Some(info) = s.outputs.get_mut(&id) {
             match ev {
-                wl_output::Event::Scale { factor } => *scale = factor.max(1),
-                wl_output::Event::Mode { flags: WEnum::Value(f), refresh, .. }
+                wl_output::Event::Scale { factor } => info.scale = factor.max(1),
+                wl_output::Event::Mode { flags: WEnum::Value(f), width, height, refresh }
                     if f.contains(wl_output::Mode::Current) =>
                 {
-                    *rate = refresh.max(0) as u32;
+                    info.mode_w = width.max(0);
+                    info.mode_h = height.max(0);
+                    info.refresh_mhz = refresh.max(0) as u32;
                 }
                 _ => {}
             }

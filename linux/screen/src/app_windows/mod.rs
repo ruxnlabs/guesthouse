@@ -8,6 +8,7 @@ pub mod launch;
 pub mod opening;
 pub mod plan;
 pub mod published;
+mod screen_sync;
 pub mod super_tap;
 pub mod view;
 
