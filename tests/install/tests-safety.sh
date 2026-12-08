@@ -123,7 +123,7 @@ t_a_dry_run_changes_nothing() {
     snapshot >"$T/before"
     no_terminal "$SHELL_UNDER_TEST" "$(script_for 1.0)" --dry-run
     check_exit 0
-    check_said "sudo sh -c 'dnf install -y gtk4"
+    check_said "sudo sh -c 'dnf install -y libxkbcommon "
     check_said "That was a dry run"
     check_not_log "sudo "
     check_home_is "$T/before"

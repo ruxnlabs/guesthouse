@@ -1,5 +1,6 @@
 # Formatting, lints and tests for the Rust workspace. None of it needs a GPU.
-# It runs in the same Fedora image packaging/Containerfile builds the app in, as the app needs GTK 4.16.
+# It runs in the same Fedora image packaging/Containerfile builds the screen and helpers in, as the screen
+# needs GTK 4.16. The app is GPUI's and builds here too; its release build is on Ubuntu (Containerfile.window).
 name: Checks
 
 on:

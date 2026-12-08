@@ -82,6 +82,13 @@ make_toolbox() {
     done
 }
 
+# A Vulkan driver's file and fontconfig's configuration, which the app's window needs.
+give_window_files() {
+    mkdir -p "$T/window/vulkan/icd.d" "$T/window/fonts"
+    printf '{}' >"$T/window/vulkan/icd.d/driver.json"
+    printf '<fontconfig/>' >"$T/window/fonts/fonts.conf"
+}
+
 # Pretends a tool is on this PC.
 give_tools() {
     for tool in "$@"; do
@@ -107,6 +114,7 @@ give_everything() {
     give_tools qemu-img 7z genisoimage swtpm isoinfo openssl ssh-keygen bwrap gcc
     export LIBRARIES_PRESENT=yes
     FIRMWARE_HERE=yes
+    give_window_files
     give_helper
 }
 
@@ -125,6 +133,9 @@ new_test() {
     for library in libepoxy.so.0 libgbm.so.1 libEGL.so.1 libdrm.so.2; do printf 'gl' >"$T/libraries/$library"; done
     printf 'amdgpu_device_initialize2' >"$T/libraries/libdrm_amdgpu.so.1"
     printf 'capng' >"$T/libraries/libcap-ng.so.0"
+    for library in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb.so.1 libwayland-client.so.0 libvulkan.so.1; do
+        printf 'window' >"$T/libraries/$library"
+    done
     unset LIBRARIES_PRESENT SUDO_FAILS FAKE_GPU_REFUSED FAKE_GTK FAKE_AMD FAKE_INTEL HELPER_VERSION CLOCK_HELPER_VERSION
     FIRMWARE_HERE=no
     OSTREE=no
@@ -162,7 +173,7 @@ sandbox() {
     [ "$WITHOUT_NAMESPACE" = no ] || wrapper=()
     env -i HOME="$H" PATH="$T/bin" XDG_RUNTIME_DIR="$T/runtime" STAND_IN_LOG="$T/log" \
         FAKE_RELEASES="$T/releases" FAKE_LIBRARIES="$T/libraries" LIBRARIES_PRESENT="${LIBRARIES_PRESENT:-}" \
-        DBUS_SESSION_BUS_ADDRESS="${FAKE_SESSION_BUS:-}" FAKE_FIRMWARE="$T/firmware" SUDO_FAILS="${SUDO_FAILS:-}" FAKE_GPU_REFUSED="${FAKE_GPU_REFUSED:-}" FAKE_AMD="${FAKE_AMD:-}" FAKE_INTEL="${FAKE_INTEL:-}" FAKE_GTK="${FAKE_GTK-4.20}" \
+        DBUS_SESSION_BUS_ADDRESS="${FAKE_SESSION_BUS:-}" FAKE_FIRMWARE="$T/firmware" FAKE_WINDOW="$T/window" SUDO_FAILS="${SUDO_FAILS:-}" FAKE_GPU_REFUSED="${FAKE_GPU_REFUSED:-}" FAKE_AMD="${FAKE_AMD:-}" FAKE_INTEL="${FAKE_INTEL:-}" FAKE_GTK="${FAKE_GTK-4.20}" \
         "${wrapper[@]}" "$@"
 }
 

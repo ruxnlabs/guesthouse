@@ -13,6 +13,9 @@ ignore = ["RUSTSEC-2026-0370", "RUSTSEC-2026-0371", "RUSTSEC-2026-0372"]
 
 [licenses]
 version = 2
+# The Linux app's GPUI brought 412 crates of its own (THIRD-PARTY.md lists them by licence), all
+# within this list; MPL-2.0 is the only file-level copyleft among them, used unchanged. The copy of
+# xattr in vendor/ is a path crate and keeps its MIT/Apache-2.0.
 allow = [
     "GPL-2.0-or-later",
     "MIT",

@@ -4,6 +4,12 @@ printf '%s %s\n' "${0##*/}" "$*" >>"$STAND_IN_LOG"
 [ "$*" != update ] || exit 0
 touch "$STAND_IN_LOG.installed"
 printf '{"targets": [{"architecture": "x86_64"}]}' >"$FAKE_FIRMWARE/x.json"
+# The app's window's: a Vulkan driver and fontconfig's configuration, where make-release.sh points them
+# (FAKE_WINDOW, the test's own folder).
+window=$FAKE_WINDOW
+mkdir -p "$window/vulkan/icd.d" "$window/fonts"
+printf '{}' >"$window/vulkan/icd.d/driver.json"
+printf '<fontconfig/>' >"$window/fonts/fonts.conf"
 for tool in qemu-img 7z genisoimage swtpm isoinfo openssl ssh-keygen bwrap gcc; do
     printf '#!/bin/sh\n' >"${0%/*}/$tool"
     chmod +x "${0%/*}/$tool"

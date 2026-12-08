@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds a release the way it's published, each part in the image it has to be built in. QEMU and its
-# libraries take the glibc of their image, so they're built on the oldest system a release runs on. The
-# app calls little of glibc but wants a recent GTK to build with, so it's built on something newer.
+# libraries take the glibc of their image, so they're built on the oldest system a release runs on, and
+# so is the app's window, as GPUI calls more of it. The screen and the helpers call little of glibc but
+# want a recent GTK to build with, so they're built on something newer.
 #
 # Usage: packaging/build-in-images.sh [--out FOLDER] [--display-driver FOLDER] [--mcp-dir FOLDER] [STAGE...]
 # The stages are build-release.sh's. It needs podman or docker and no root, and publishes nothing.
@@ -62,8 +63,10 @@ in_image() {
         mcp_mount="-v $MCP_DIR:$MCP_DIR:ro"
         mcp_env="-e GUESTHOUSE_MCP_DIR=$MCP_DIR"
     fi
+    jobs_env=
+    [ -z "${CARGO_BUILD_JOBS:-}" ] || jobs_env="-e CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS"
     # shellcheck disable=SC2086 # empty, or a flag and its value, and no folder here has a space
-    "$ENGINE" run --rm --security-opt label=disable "$AS_USER" -e "HOME=$OUT/home" \
+    "$ENGINE" run --rm --security-opt label=disable "$AS_USER" -e "HOME=$OUT/home" $jobs_env \
         -e "CARGO_TARGET_DIR=$OUT/target" -v "$OUT:$OUT" -v "$TREE:$TREE" $driver_mount $mcp_mount $mcp_env -w "$TREE" "$1" \
         nice -n 19 sh packaging/build-release.sh --out "$OUT" $driver_flag "$2"
 }
@@ -71,11 +74,12 @@ in_image() {
 image_for() {
     case $1 in
         qemu | bundled | installer-libs) printf '%s' "$QEMU_IMAGE" ;;
+        window) printf '%s' "$WINDOW_IMAGE" ;;
         *) printf '%s' "$APP_IMAGE" ;;
     esac
 }
 
-# The two images make this promise, so a change that breaks it stops here and not on someone's PC.
+# The QEMU and window images make this promise, and the app image keeps to it, so a change that breaks it stops here and not on someone's PC.
 check_glibc_ceiling() {
     [ -f "$OUT/stage/RELEASE" ] || return 0
     needed=$(sed -n 's/^glibc=//p' "$OUT/stage/RELEASE")
@@ -90,6 +94,16 @@ check_bundled_source() {
     [ -f "$OUT/SHA256SUMS" ] || return 0
     grep -q 'bundled-source' "$OUT/SHA256SUMS" ||
         die "SHA256SUMS has no bundled source, and a release can't go out without it."
+}
+
+# The app's window is a stage of its own, so a payload named without it would go out with no app.
+refuse_a_payload_with_no_app() {
+    named=" $* "
+    case $named in *" payload "*) ;; *) return 0 ;; esac
+    for part in "app:guesthouse-screen" "window:guesthouse"; do
+        case $named in *" ${part%%:*} "*) continue ;; esac
+        [ -f "$OUT/stage/${part#*:}" ] || die "a payload needs the ${part%%:*} stage first: $OUT/stage has no ${part#*:}."
+    done
 }
 
 # Found out now, and not at the end of a build that takes hours.
@@ -127,11 +141,13 @@ main() {
         [ -f "$MCP_DIR/ruxn-mcp" ] || die "$MCP_DIR has no ruxn-mcp binary."
     fi
     # The bundled source has the install window's libraries' too, so it comes after them.
-    [ $# -gt 0 ] || set -- qemu app installer-libs bundled payload appimage source
+    [ $# -gt 0 ] || set -- qemu app window installer-libs bundled payload appimage source
     refuse_a_release_with_no_driver "$@"
+    refuse_a_payload_with_no_app "$@"
     find_engine
     QEMU_IMAGE=$(make_image qemu Containerfile.qemu)
     APP_IMAGE=$(make_image app Containerfile)
+    WINDOW_IMAGE=$(make_image window Containerfile.window)
     mkdir -p "$OUT/home"
     find_tree
     for stage in "$@"; do

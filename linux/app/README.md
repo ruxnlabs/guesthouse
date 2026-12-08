@@ -1,6 +1,6 @@
 # guesthouse: the Linux app
 
-The library of machines, drawn with the shared GPUI window (`shared/ui`, `guesthouse-ui`). Each machine's screen is `guesthouse-screen`. The GTK app it replaces is `linux/app-gtk` (`guesthouse-gtk`), still built, until every page is here.
+The library of machines, drawn with the shared GPUI window (`shared/ui`, `guesthouse-ui`). Each machine's screen is `guesthouse-screen`. It replaced a GTK app, which some comments still name as `linux/app-gtk`: that app was removed after `acedb42c`, and `git show acedb42c:linux/app-gtk/PATH` reads it.
 
 ```sh
 cargo build -p guesthouse-app -p guesthouse-screen
@@ -43,6 +43,6 @@ Every area is already registered in each shared list: `UiAction::AREA`, `TextFie
 5. **Text fields and choosers**: `typed(app, field, value)` gets `TextFieldId::AREA(field)`; `app.choose_paths(kind, PathFor::AREA(what))` opens the desktop's chooser and `chosen(app, what, paths)` gets the answer.
 6. **A test**: `tests/AREA.rs`. `app_with(&scratch, machines(&scratch))` gives an app over a scratch store; `act(&mut app, UiAction::...)` returns the next `AppModel`; `app.jobs.whats()` says what was started; `run_jobs(&mut app)` runs them against the scratch store. Example: `tests/display.rs`. Plain `cargo test -p guesthouse-app` runs them.
 7. **A preview stage**: `preview/AREA.rs`, `STAGES`, each a name and what it does to the app with the made-up machines. `GUESTHOUSE_APP_PREVIEW=NAME cargo run -p guesthouse-app --features preview` shows it; `GUESTHOUSE_APP_THEME` and `GUESTHOUSE_APP_SECTION` as on Windows.
-8. Look at it beside the GTK page: `linux/app-gtk/page-shots.sh` gives the old one.
+8. Where the GTK app had the page, use its words: `git show acedb42c:linux/app-gtk/src/settings/` lists its files.
 
 What not to touch from an area: `app/mod.rs` (`App`), `app/message.rs`, `actions/mod.rs` and `view_model/mod.rs` beyond a line the area truly needs; another area's files; `shared/ui/src/view.rs`. The Windows app's own tabs (`tab_*.rs`) are drawn only for Windows (`AppModel::areas_only`). Nothing in a view-model or action reads a file or waits: that is a job.

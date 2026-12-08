@@ -12,6 +12,7 @@ t_it_installs_where_the_app_looks() {
     check_there "$root/1.0/uninstall.sh"
     check_there "$root/manifest"
     check_there "$H/.local/share/applications/io.github.xnixy.Guesthouse.desktop"
+    check_there "$H/.local/share/applications/io.github.xnixy.Guesthouse.Screen.desktop"
     check_there "$H/.local/share/icons/hicolor/scalable/apps/io.github.xnixy.Guesthouse.svg"
     check_there "$H/.local/share/icons/hicolor/scalable/apps/io.github.xnixy.Guesthouse.Screen.svg"
     check_there "$H/.local/share/icons/hicolor/symbolic/apps/io.github.xnixy.Guesthouse-symbolic.svg"
@@ -48,15 +49,23 @@ installed_screen() {
     sh "$H/.local/lib/guesthouse/1.0/guesthouse-screen"
 }
 
-t_a_new_gtk_keeps_the_app_with_hdr() {
+t_the_screens_entry_names_the_version_it_runs_from() {
+    release 1.0
+    give_everything
+    install_version 1.0
+    entry=$H/.local/share/applications/io.github.xnixy.Guesthouse.Screen.desktop
+    grep -qxF "Exec=$H/.local/lib/guesthouse/1.0/guesthouse" "$entry" || fail "the screens' Exec is wrong"
+    grep -qxF "NoDisplay=true" "$entry" || fail "the screens' entry shows in menus"
+}
+
+t_a_new_gtk_keeps_the_screen_with_hdr() {
     export FAKE_GTK=4.20
     release 1.0 windows
     give_everything
     install_version 1.0
     check_exit 0
-    [ "$(installed_app)" = "guesthouse 1.0" ] || fail "it isn't the app with HDR"
+    [ "$(installed_app)" = "guesthouse 1.0" ] || fail "it isn't the app"
     [ "$(installed_screen)" = "guesthouse-screen 1.0" ] || fail "it isn't the screen with HDR"
-    check_gone "$H/.local/lib/guesthouse/1.0/guesthouse-no-hdr"
     check_gone "$H/.local/lib/guesthouse/1.0/guesthouse-screen-no-hdr"
 }
 
@@ -65,26 +74,26 @@ t_gtk_4_16_is_new_enough_for_hdr() {
     release 1.0 windows
     give_everything
     install_version 1.0
-    [ "$(installed_app)" = "guesthouse 1.0" ] || fail "it isn't the app with HDR"
+    [ "$(installed_screen)" = "guesthouse-screen 1.0" ] || fail "it isn't the screen with HDR"
 }
 
-t_an_older_gtk_gets_the_app_without_hdr() {
+t_an_older_gtk_gets_the_screen_without_hdr() {
     export FAKE_GTK=4.14
     release 1.0 windows
     give_everything
     install_version 1.0
     check_exit 0
-    [ "$(installed_app)" = "guesthouse-no-hdr 1.0" ] || fail "it isn't the app without HDR"
+    [ "$(installed_app)" = "guesthouse 1.0" ] || fail "the app changed with GTK"
     [ "$(installed_screen)" = "guesthouse-screen-no-hdr 1.0" ] || fail "it isn't the screen without HDR"
     check_gone "$H/.local/lib/guesthouse/1.0/guesthouse-screen-no-hdr"
 }
 
-t_gtk_it_cannot_read_gets_the_app_that_runs_anywhere() {
+t_gtk_it_cannot_read_gets_the_screen_that_runs_anywhere() {
     export FAKE_GTK=
     release 1.0 windows
     give_everything
     install_version 1.0
-    [ "$(installed_app)" = "guesthouse-no-hdr 1.0" ] || fail "it isn't the app without HDR"
+    [ "$(installed_screen)" = "guesthouse-screen-no-hdr 1.0" ] || fail "it isn't the screen without HDR"
 }
 
 t_a_card_that_cannot_run_still_installs_plain_vms() {

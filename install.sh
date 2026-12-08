@@ -55,7 +55,7 @@ SWTPM_RULE='owner /run/user/[0-9]*/guesthouse/** rwk,'
 SWTPM_SOCKET_RULE='unix (send, receive) type=stream addr=none,'
 SWTPM_COMMENT='# Guesthouse: the virtual TPM keeps its log and socket in the run folder.'
 SECURITY_MODULES=/sys/kernel/security/lsm
-# The first GTK the app with HDR loads on.
+# The first GTK the screen with HDR loads on. The app itself is GPUI's and has no GTK in it.
 HDR_GTK=4.16
 FIRMWARE_DESCRIPTORS=/usr/share/qemu/firmware
 # Room for the download, the unpacked files and the version being replaced.
@@ -68,6 +68,11 @@ TAB=$(printf '\t')
 # libdrm_amdgpu's amdgpu_device_initialize2, which came in libdrm 2.4.121.
 OPENGL_LIBRARIES="libepoxy.so.0 libgbm.so.1 libEGL.so.1 libdrm.so.2 libdrm_amdgpu.so.1"
 NEWEST_LIBDRM_CALL=amdgpu_device_initialize2
+# The app's window (GPUI) links xkbcommon and XCB and opens Wayland's client and Vulkan's loader
+# itself; the loader needs a driver's file in one of these. Text needs fontconfig's configuration.
+GPUI_LIBRARIES="libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb.so.1 libwayland-client.so.0"
+VULKAN_DRIVER_FOLDERS="/usr/share/vulkan/icd.d /etc/vulkan/icd.d /usr/local/share/vulkan/icd.d"
+FONTCONFIG_FILE=/etc/fonts/fonts.conf
 
 DRY_RUN=no
 UPDATE=no
@@ -196,6 +201,7 @@ set_paths() {
         *) DATA_HOME=$HOME/.local/share ;;
     esac
     LAUNCHER=$DATA_HOME/applications/$APP_ID.desktop
+    SCREEN_LAUNCHER=$DATA_HOME/applications/$APP_ID.Screen.desktop
     ICON_FOLDER=$DATA_HOME/icons
 }
 
@@ -577,11 +583,24 @@ iso_maker_present() {
     return 1
 }
 
+vulkan_driver_present() {
+    for folder in $VULKAN_DRIVER_FOLDERS; do
+        for driver in "$folder"/*.json; do
+            [ ! -f "$driver" ] || return 0
+        done
+    done
+    return 1
+}
+
 need_present() {
     case $1 in
         genisoimage) iso_maker_present ;;
         gtk) [ -n "$(library_path libgtk-4.so.1)" ] ;;
         adwaita) [ -n "$(library_path libadwaita-1.so.0)" ] ;;
+        window) for library in $GPUI_LIBRARIES; do [ -n "$(library_path "$library")" ] || return 1; done ;;
+        vulkan) [ -n "$(library_path libvulkan.so.1)" ] ;;
+        vulkan-driver) vulkan_driver_present ;;
+        fonts) [ -f "$FONTCONFIG_FILE" ] ;;
         pipewire) [ -n "$(library_path libpipewire-0.3.so.0)" ] ;;
         opengl) for library in $OPENGL_LIBRARIES; do [ -n "$(library_path "$library")" ] || return 1; done ;;
         cap-ng) [ -n "$(library_path libcap-ng.so.0)" ] ;;
@@ -592,9 +611,15 @@ need_present() {
 
 # Debian's and Arch's come from their package indexes, and Fedora's from a real system. openSUSE's
 # disc tools are Tumbleweed's, and the rest are from memory: best effort until someone tries them.
+# A Vulkan driver is only added when the system has none: Arch and openSUSE split Mesa's by card, so
+# AMD's and Intel's come; NVIDIA's own driver brings its file.
 package_for() {
     case $FAMILY:$1 in
         fedora:gtk) say gtk4 ;;
+        fedora:window) say libxkbcommon libxkbcommon-x11 libxcb libwayland-client ;;
+        fedora:vulkan) say vulkan-loader ;;
+        fedora:vulkan-driver) say mesa-vulkan-drivers ;;
+        fedora:fonts) say fontconfig dejavu-sans-fonts ;;
         fedora:adwaita) say libadwaita ;;
         fedora:pipewire) say pipewire-libs ;;
         fedora:opengl) say libepoxy mesa-libgbm mesa-libEGL libdrm ;;
@@ -609,6 +634,10 @@ package_for() {
         fedora:gcc) say gcc ;;
         fedora:cap-ng) say libcap-ng ;;
         debian:gtk) say libgtk-4-1 ;;
+        debian:window) say libxkbcommon0 libxkbcommon-x11-0 libxcb1 libwayland-client0 ;;
+        debian:vulkan) say libvulkan1 ;;
+        debian:vulkan-driver) say mesa-vulkan-drivers ;;
+        debian:fonts) say fontconfig fonts-dejavu-core ;;
         debian:adwaita) say libadwaita-1-0 ;;
         debian:pipewire) say libpipewire-0.3-0t64 ;;
         debian:opengl) say libepoxy0 libgbm1 libegl1 libdrm2 libdrm-amdgpu1 ;;
@@ -623,6 +652,10 @@ package_for() {
         debian:gcc) say gcc ;;
         debian:cap-ng) say libcap-ng0 ;;
         arch:gtk) say gtk4 ;;
+        arch:window) say libxkbcommon libxkbcommon-x11 libxcb wayland ;;
+        arch:vulkan) say vulkan-icd-loader ;;
+        arch:vulkan-driver) say vulkan-radeon vulkan-intel ;;
+        arch:fonts) say fontconfig ttf-dejavu ;;
         arch:adwaita) say libadwaita ;;
         arch:pipewire) say libpipewire ;;
         arch:opengl) say libepoxy mesa libglvnd libdrm ;;
@@ -637,6 +670,10 @@ package_for() {
         arch:gcc) say gcc ;;
         arch:cap-ng) say libcap-ng ;;
         suse:gtk) say libgtk-4-1 ;;
+        suse:window) say libxkbcommon0 libxkbcommon-x11-0 libxcb1 libwayland-client0 ;;
+        suse:vulkan) say libvulkan1 ;;
+        suse:vulkan-driver) say libvulkan_radeon libvulkan_intel ;;
+        suse:fonts) say fontconfig dejavu-fonts ;;
         suse:adwaita) say libadwaita-1-0 ;;
         suse:pipewire) say libpipewire-0_3-0 ;;
         suse:opengl) say libepoxy0 libgbm1 libEGL1 libdrm2 libdrm_amdgpu1 ;;
@@ -653,11 +690,11 @@ package_for() {
     esac
 }
 
-# Every machine needs the first six: QEMU loads OpenGL's libraries for an AMD card's GPU, whether or
-# not a machine uses it. The bridge helper needs libcap-ng. The rest are what a GPU machine's install
+# Every machine needs the first ten: the app's window the first four (its screens are GTK's), QEMU
+# OpenGL's libraries for an AMD card's GPU, whether or not a machine uses it. The bridge helper needs libcap-ng. The rest are what a GPU machine's install
 # and its jail use, and setarch comes with util-linux, which every one of these systems has.
 wanted_needs() {
-    say gtk adwaita pipewire opengl qemu-img firmware
+    say window vulkan vulkan-driver fonts gtk adwaita pipewire opengl qemu-img firmware
     [ ! -f "$TREE/$BRIDGE_HELPER_SOURCE" ] || say cap-ng
     [ "$MODE" = plain ] || say 7z genisoimage swtpm
     if [ "$MODE" = gpu ] && [ -d "$TREE/linux" ]; then
@@ -787,9 +824,9 @@ check_toolkit_library() {
         die "the $3 on this system is too old for this release: it has no ${lacking}. It needs a newer distro release, and this script won't replace it."
 }
 
-# A release has an app and a screen with HDR and each without, as the first won't load on an older
-# GTK. This is after packages, when GTK is here to ask about. With no answer, the ones that run
-# anywhere are safest.
+# A release has a screen with HDR and one without, as the first won't load on an older GTK. This is
+# after packages, when GTK is here to ask about. With no answer, the one that runs anywhere is safest.
+# A release from before the app was GPUI's has an app without HDR too.
 choose_app() {
     [ -f "$TREE/guesthouse-no-hdr" ] || [ -f "$TREE/guesthouse-screen-no-hdr" ] || return 0
     gtk=$(GUESTHOUSE_PROGRAM=$TREE "$TREE/guesthouse-check" 2>/dev/null | awk -F "$TAB" '$1 == "gtk" { print $2 }')
@@ -961,6 +998,15 @@ make_launcher() {
     exec_line="Exec=env \"GUESTHOUSE_PROGRAM=$CURRENT_LINK\" \"$CURRENT_LINK/guesthouse\""
     awk -v line="$exec_line" '/^Exec=/ { print line; next } { print }' \
         "$TREE/share/$APP_ID.desktop" >"$STAGING/launcher"
+    make_screen_launcher
+}
+
+# The screens' own entry, hidden, so a dock shows their name and icon and not the app's. The screen
+# writes the same itself (linux/screen/src/window/screen_id.rs), naming the program it runs from, which
+# is the version's folder, so it's already as it should be the first time a screen opens.
+make_screen_launcher() {
+    printf '[Desktop Entry]\nType=Application\nName=Guesthouse Screen\nComment=A machine'"'"'s screen\nExec=%s\nIcon=%s\nTerminal=false\nNoDisplay=true\n' \
+        "$LIB_ROOT/$RELEASE_VERSION/guesthouse" "$APP_ID.Screen" >"$STAGING/screen-launcher"
 }
 
 # A plain install leaves these out, as the app takes them to mean GPU machines can run.
@@ -996,6 +1042,7 @@ list_version_files() {
 
 list_desktop_files() {
     manifest_line file "$(hash_of "$STAGING/launcher")" "$LAUNCHER"
+    manifest_line file "$(hash_of "$STAGING/screen-launcher")" "$SCREEN_LAUNCHER"
     (cd "$TREE/share/icons" && find . -type f) | while IFS= read -r icon; do
         manifest_line file "$(hash_of "$TREE/share/icons/$icon")" "$ICON_FOLDER/${icon#./}"
     done
@@ -1096,6 +1143,7 @@ place_file() {
 place_desktop_files() {
     target=$LIB_ROOT/$RELEASE_VERSION
     place_file "$STAGING/launcher" "$LAUNCHER"
+    place_file "$STAGING/screen-launcher" "$SCREEN_LAUNCHER"
     (cd "$target/share/icons" && find . -type f) | while IFS= read -r icon; do
         place_file "$target/share/icons/$icon" "$ICON_FOLDER/${icon#./}" || exit 1
     done

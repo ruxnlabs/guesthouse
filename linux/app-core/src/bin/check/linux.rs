@@ -3,7 +3,7 @@ use guesthouse_app_core::firmware::format_of;
 use guesthouse_app_core::linux::amd::amd_cards;
 use guesthouse_app_core::setup::checks::{Check, CheckState, check_host};
 use guesthouse_app_core::setup::intel::supported_intel_cards;
-use guesthouse_app_core::setup::toolkit::gtk_version;
+use guesthouse_app_core::setup::toolkit::{gtk_version, vulkan_found};
 use std::env;
 use std::process::ExitCode;
 
@@ -31,8 +31,8 @@ fn yes_no(answer: bool) -> &'static str {
     if answer { "yes" } else { "no" }
 }
 
-/// The lines after the checks: `gtk` only when there is a GTK, then `gpu`, `amd` and `intel`.
-fn closing_lines(gtk: Option<&str>, gpu: bool, amd: bool, intel: bool) -> Vec<String> {
+/// The lines after the checks: `gtk` only when there is a GTK, then `gpu`, `amd`, `intel` and `vulkan`.
+fn closing_lines(gtk: Option<&str>, gpu: bool, amd: bool, intel: bool, vulkan: bool) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(version) = gtk {
         lines.push(format!("gtk\t{version}"));
@@ -40,6 +40,7 @@ fn closing_lines(gtk: Option<&str>, gpu: bool, amd: bool, intel: bool) -> Vec<St
     lines.push(format!("gpu\t{}", yes_no(gpu)));
     lines.push(format!("amd\t{}", yes_no(amd)));
     lines.push(format!("intel\t{}", yes_no(intel)));
+    lines.push(format!("vulkan\t{}", yes_no(vulkan)));
     lines
 }
 
@@ -70,7 +71,7 @@ pub fn main() -> ExitCode {
     let amd = !amd_cards(&context).is_empty();
     // Only a card the Intel daemon is written for counts, as nearly every Intel processor has a GPU.
     let intel = !supported_intel_cards(&context).is_empty();
-    for line in closing_lines(gtk_version().as_deref(), report.gpu, amd, intel) {
+    for line in closing_lines(gtk_version().as_deref(), report.gpu, amd, intel, vulkan_found()) {
         println!("{line}");
     }
     ExitCode::SUCCESS
@@ -105,11 +106,14 @@ mod tests {
     }
 
     #[test]
-    fn the_closing_lines_are_gtk_gpu_amd_intel_in_that_order() {
+    fn the_closing_lines_are_gtk_gpu_amd_intel_vulkan_in_that_order() {
         assert_eq!(
-            closing_lines(Some("4.14.5"), true, false, true),
-            ["gtk\t4.14.5", "gpu\tyes", "amd\tno", "intel\tyes"]
+            closing_lines(Some("4.14.5"), true, false, true, true),
+            ["gtk\t4.14.5", "gpu\tyes", "amd\tno", "intel\tyes", "vulkan\tyes"]
         );
-        assert_eq!(closing_lines(None, false, true, false), ["gpu\tno", "amd\tyes", "intel\tno"]);
+        assert_eq!(
+            closing_lines(None, false, true, false, false),
+            ["gpu\tno", "amd\tyes", "intel\tno", "vulkan\tno"]
+        );
     }
 }

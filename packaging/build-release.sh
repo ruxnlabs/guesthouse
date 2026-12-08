@@ -8,7 +8,8 @@
 #   qemu      virglrenderer, then QEMU, its firmware blobs, the libraries it needs from the build
 #             system, and the bridge helper
 #   bundled   guesthouse-VERSION-bundled-source.tar, the source of those libraries and blobs
-#   app       the app, the daemon and their helpers
+#   app       the screen, the daemon and the helpers
+#   window    the app's window, guesthouse, which is GPUI's
 #   payload   guesthouse-VERSION-x86_64.tar.xz
 #   installer-libs  the few libraries the AppImage's install window links, for a PC that lacks them
 #   appimage  guesthouse-installer-VERSION.AppImage, the payload in one file that installs itself
@@ -498,7 +499,7 @@ daemon_features() {
     [ -z "$features" ] || printf '%s' "--features $features"
 }
 
-# What the app and the screen call in GTK and libadwaita. install.sh looks for each in the host's
+# What the screen calls in GTK and libadwaita. install.sh looks for each in the host's
 # libraries, which says exactly whether this build can run there, with no list of versions to keep up.
 write_symbol_needs() {
     for program in "$@"; do
@@ -518,7 +519,7 @@ stage_intel_probe() {
 stage_app() {
     target_folder=${CARGO_TARGET_DIR:-$REPO/target}
     # shellcheck disable=SC2046 # empty, or the flag and its value
-    (cd "$REPO" && cargo build --release --locked -p guesthouse-app -p guesthouse-screen -p guesthouse-app-core \
+    (cd "$REPO" && cargo build --release --locked -p guesthouse-screen -p guesthouse-app-core \
         -p guesthouse-clock-helper -p guesthouse-daemon $(daemon_features))
     # The lab's stand-in card is never in a build for people. Its switch's name is only in a daemon
     # built with it.
@@ -526,7 +527,7 @@ stage_app() {
         die "guesthouse-daemon was built with the lab's stand-in card, which is never in a release."
     mkdir -p "$OUT/stage"
     stage_intel_probe
-    for program in guesthouse guesthouse-screen guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-vm \
+    for program in guesthouse-screen guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-vm \
         guesthouse-report guesthouse-remote-view guesthouse-clock-helper; do
         cp "$target_folder/release/$program" "$OUT/stage/"
     done
@@ -538,17 +539,25 @@ stage_app() {
     fi
     # install.sh makes the clock helper setuid root, and a setuid program ignores $ORIGIN.
     ! readelf -d "$OUT/stage/guesthouse-clock-helper" | grep -Eq 'RPATH|RUNPATH' || die "the clock helper has an rpath."
-    # A build with HDR won't load on GTK older than 4.16, so a second one of the app and of the screen
-    # goes along for those, and install.sh keeps the ones that fit. They're the lower floor, so they're
-    # what the symbols are read from.
-    (cd "$REPO" && cargo build --release --locked -p guesthouse-app -p guesthouse-screen --no-default-features)
-    cp "$target_folder/release/guesthouse" "$OUT/stage/guesthouse-no-hdr"
+    # A screen with HDR won't load on GTK older than 4.16, so a second one goes along for those, and
+    # install.sh keeps the one that fits. It's the lower floor, so it's what the symbols are read from.
+    # The app is GPUI's and has no GTK in it.
+    (cd "$REPO" && cargo build --release --locked -p guesthouse-screen --no-default-features)
     cp "$target_folder/release/guesthouse-screen" "$OUT/stage/guesthouse-screen-no-hdr"
-    write_symbol_needs "$OUT/stage/guesthouse-no-hdr" "$OUT/stage/guesthouse-screen-no-hdr"
+    write_symbol_needs "$OUT/stage/guesthouse-screen-no-hdr"
     mkdir -p "$OUT/stage/share"
     cp "$REPO/linux/app/data/$APP_ID.desktop" "$OUT/stage/share/"
     cp -R "$REPO/linux/app/data/icons" "$OUT/stage/share/"
-    say "the app is in $OUT/stage"
+    say "the screen and the helpers are in $OUT/stage"
+}
+
+# Its own stage, as it's built in its own image (build-in-images.sh says why).
+stage_window() {
+    target_folder=${CARGO_TARGET_DIR:-$REPO/target}
+    (cd "$REPO" && cargo build --release --locked -p guesthouse-app)
+    mkdir -p "$OUT/stage"
+    cp "$target_folder/release/guesthouse" "$OUT/stage/"
+    say "the app's window is in $OUT/stage"
 }
 
 # The highest glibc symbol version anything here asks for, which is what the host must have.
@@ -736,7 +745,11 @@ stage_installer_libs() {
     for font in $INSTALLER_FONTS; do
         [ -f "$font" ] || die "$font isn't in this image, and the install window carries it."
         cp "$font" "$folder/fonts/"
-        printf '%s %s\n' "${font##*/}" "$(library_package "$font" || echo unknown)" >>"$list"
+        package=$(library_package "$font" || echo unknown)
+        printf '%s %s\n' "${font##*/}" "$package" >>"$list"
+        # Their licence goes with them, beside the folder the window reads every file of as a font.
+        copyright=/usr/share/doc/${package%% *}/copyright
+        [ ! -f "$copyright" ] || { mkdir -p "$folder/licences" && cp "$copyright" "$folder/licences/${package%% *}.copyright"; }
     done
     say "the install window's libraries and fonts are in $folder"
 }
@@ -812,6 +825,7 @@ run_stage() {
         qemu) stage_qemu ;;
         bundled) stage_bundled ;;
         app) stage_app ;;
+        window) stage_window ;;
         payload) stage_payload ;;
         installer-libs) stage_installer_libs ;;
         appimage) stage_appimage ;;
@@ -831,7 +845,7 @@ main() {
         DISPLAY_DRIVER=$2
         shift 2
     fi
-    [ $# -gt 0 ] || set -- qemu app installer-libs payload appimage source
+    [ $# -gt 0 ] || set -- qemu app window installer-libs payload appimage source
     refuse_uncommitted
     mkdir -p "$OUT"
     for stage in "$@"; do
