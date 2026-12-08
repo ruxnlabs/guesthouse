@@ -9,7 +9,7 @@
 mod copies;
 mod read;
 
-pub use read::{Read, is_off, keep_up};
+pub use read::{Read, is_off, keep_up, taken_text};
 
 use crate::app::{App, Message};
 use guesthouse_app_core::context::Context;

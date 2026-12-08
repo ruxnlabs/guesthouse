@@ -94,7 +94,7 @@ pub(super) fn page(dialog: &NewMachineDialogVm, details: &DetailsVm, cx: &PageCx
     }
     let cancel =
         button(cx, "nm-cancel", "Cancel", BtnKind::Secondary, !dialog.creating, NewMachineAction::Cancel);
-    let back = button(cx, "nm-back", "Back", BtnKind::Ghost, !dialog.creating, NewMachineAction::Back);
+    let back = button(cx, "nm-back", "‹ Back", BtnKind::Ghost, !dialog.creating, NewMachineAction::Back);
     let label = if dialog.creating { "Creating…" } else { "Create" };
     let create =
         button(cx, "nm-create", label, BtnKind::Primary, dialog.can_create, NewMachineAction::Create);
@@ -102,9 +102,16 @@ pub(super) fn page(dialog: &NewMachineDialogVm, details: &DetailsVm, cx: &PageCx
     if let Some(note) = &dialog.note {
         under = under.child(dim(note, cx));
     }
-    under = under
-        .child(div().w_full().flex().justify_between().child(back).child(bar([cancel, create]).w_auto()));
-    sheet("nm-details", heading(None, &details.verdict_title, &details.verdict_text, cx), body, under, cx)
+    under = under.child(bar([cancel, create]));
+    // Back at the top left, where GTK's header bar has its arrow.
+    let top = div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(div().flex().ml(px(-8.0)).child(back))
+        .child(heading(None, &details.verdict_title, &details.verdict_text, cx));
+    sheet("nm-details", top, body, under, cx)
 }
 
 /// The disc's row, or Android's image and Play services.

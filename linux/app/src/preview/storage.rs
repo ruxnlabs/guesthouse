@@ -3,7 +3,8 @@
 //! would read off the disk is made up here too.
 
 use super::Stage;
-use crate::actions::storage::Read;
+use crate::actions::storage::{Read, taken_text};
+
 use crate::app::App;
 use guesthouse_app_core::host_drives::HostDrive;
 use guesthouse_app_core::machine::{Drive, ExtraDisk};
@@ -104,8 +105,9 @@ fn made_up(app: &mut App) {
         disk: Some(Ok(128.0)),
         extra: [(EXTRA.to_owned(), Some(50.0))].into(),
         snapshots: vec![
-            (snapshot("a", "Clean install", false), "2026-12-01 18:20".into()),
-            (snapshot("b", "Before the driver update", true), "2026-12-06 09:02".into()),
+            // 1 and 6 December 2026 (UTC), as the read would say them in this PC's zone.
+            (snapshot("a", "Clean install", false), taken_text(1_796_149_200)),
+            (snapshot("b", "Before the driver update", true), taken_text(1_796_547_720)),
         ],
         can_hold: true,
         listed: vec![HostDrive {

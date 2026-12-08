@@ -85,9 +85,9 @@ fn disk_card(disk: &super::storage::DiskVm, asking: Option<&StorageAsk>, cx: &Pa
     let grow = disk.grow_shown.then(|| {
         button(cx, "st-grow-disk", "Grow", BtnKind::Secondary, disk.can_grow, StorageAction::AskGrowDisk)
     });
+    // GTK has the row among the machine's figures, under its name: one row, with no title of its own.
     let mut card = card(cx.p)
-        .child(card_header("Disk", None, cx.p))
-        .child(setting_row(&disk.title, &disk.subtitle, buttons(grow), cx.p))
+        .child(setting_row(&disk.title, &disk.subtitle, buttons(grow), cx.p).border_t_0().pt_0())
         .children(why(&disk.why_not, cx));
     if let Some(StorageAsk::Grow { path: None, smallest, size }) = asking {
         card = card.child(ask::grow(None, *smallest, size, cx));
@@ -263,7 +263,7 @@ fn copies_card(copies: &super::storage::CopiesVm, asking: Option<&StorageAsk>, c
     );
     let export = button(cx, "st-export", "Export…", BtnKind::Secondary, copies.can, StorageAction::Export);
     let mut card = card(cx.p)
-        .child(card_header("Copies", None, cx.p))
+        .child(card_header("Machine", None, cx.p))
         .children(why(&copies.why_not, cx))
         .child(setting_row("Duplicate", "A copy with a disk of its own", buttons([duplicate]), cx.p));
     if let Some(StorageAsk::Duplicate { name, cost, throwaway, throwaway_locked, delete }) = asking {

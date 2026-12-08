@@ -375,6 +375,43 @@ impl Palette {
     }
 }
 
+/// The family fixed-width text is drawn in (a command to copy, a recipe's script), resolved once. On
+/// Linux it is the desktop's own choice, GNOME's `monospace-font-name`, as fontconfig finds it here,
+/// and fontconfig's monospace when that setting names nothing installed. GPUI takes no generic
+/// family name, so "monospace" itself would draw in the usual face.
+pub fn monospace_family() -> &'static str {
+    static FAMILY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    FAMILY.get_or_init(resolve_monospace)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_monospace() -> String {
+    use std::process::Command;
+    let output = |program: &str, args: &[&str]| {
+        let out = Command::new(program).args(args).output().ok().filter(|out| out.status.success())?;
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    // 'SF Mono 11': the name without its quotes and its size.
+    let chosen = output("gsettings", &["get", "org.gnome.desktop.interface", "monospace-font-name"])
+        .map(|line| {
+            let name = line.trim_matches('\'');
+            name.rsplit_once(' ')
+                .filter(|(_, size)| size.parse::<f32>().is_ok())
+                .map_or(name, |(name, _)| name)
+                .to_owned()
+        })
+        .filter(|name| !name.is_empty() && !name.contains(','));
+    let pattern = chosen.map_or_else(|| "monospace".to_owned(), |name| format!("{name},monospace"));
+    output("fc-match", &["-f", "%{family[0]}", &pattern])
+        .filter(|family| !family.is_empty())
+        .unwrap_or_else(|| "monospace".to_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resolve_monospace() -> String {
+    "Consolas".to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

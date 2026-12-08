@@ -157,7 +157,7 @@ pub(super) fn drive_access(body: &str, command: &str, cx: &PageCx) -> Div {
         .border_1()
         .border_color(cx.p.border)
         .p(px(10.0))
-        .font_family("monospace")
+        .font_family(crate::theme::monospace_family())
         .text_size(px(12.0))
         .text_color(cx.p.text)
         .child(command.to_owned());
