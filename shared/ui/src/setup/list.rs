@@ -69,7 +69,6 @@ fn row_of(
     }
 
     let mut r = div()
-        .w_full()
         .px(px(14.0))
         .py(px(11.0))
         .flex()
