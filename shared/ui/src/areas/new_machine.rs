@@ -155,7 +155,14 @@ pub struct CheckRowVm {
 /// First-run setup, a step at a time.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SetupVm {
-    Check { rows: Vec<CheckRowVm>, line: String, more: Option<String>, can_next: bool },
+    /// `more` is behind an info button after `line`, open with `more_open`, as GTK's group header has it.
+    Check {
+        rows: Vec<CheckRowVm>,
+        line: String,
+        more: Option<String>,
+        more_open: bool,
+        can_next: bool,
+    },
     Driver(DriverStepVm),
     Done,
 }
@@ -164,6 +171,7 @@ pub enum SetupVm {
 pub struct DriverStepVm {
     pub line: String,
     pub more: String,
+    pub more_open: bool,
     pub file: String,
     pub can_choose: bool,
     /// What it is doing and how far, while it reads or copies.
@@ -211,6 +219,8 @@ pub enum NewMachineAction {
     Create,
     /// Opens the Play services row's longer words, or closes them.
     ExplainPlay,
+    /// Opens a setup page's longer words, or closes them.
+    ExplainSetup,
     /// "All Settings": makes the machine without starting it, and shows its settings.
     AllSettings,
     /// The monitor the window is on, sent just before Create or All Settings, for the machine's
