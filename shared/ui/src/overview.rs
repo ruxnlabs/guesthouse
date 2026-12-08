@@ -537,12 +537,10 @@ fn render_hero_preview(
                 .items_center()
                 .justify_between()
                 .child(pill_badge(&m.status.label(), status_fg, status_bg, false))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(p.muted)
-                        .child("Start this machine to open its screen preview"),
-                ),
+                .child(div().text_size(px(12.0)).text_color(p.muted).child(match m.status {
+                    MachineStatus::Stopping => "The screen preview ends as the machine stops",
+                    _ => "Start this machine to open its screen preview",
+                })),
         )
         .child(
             div()
