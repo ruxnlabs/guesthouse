@@ -351,7 +351,8 @@ fn mcp_card(mcp: &McpVm, cx: &PageCx) -> Div {
 
 fn advanced_card(advanced: &NetworkAdvancedVm, cx: &PageCx) -> Div {
     let edit = advanced.can_edit;
-    let mut card = group("Network", advanced.note.as_deref().or((!edit).then_some(VM_MUST_BE_OFF)), cx);
+    let mut card =
+        group("Network Adapter", advanced.note.as_deref().or((!edit).then_some(VM_MUST_BE_OFF)), cx);
     if let Some(passt) = &advanced.passt {
         let toggle = switch("network-passt", passt.on, passt.can_toggle, act(NetworkAction::TogglePasst), cx);
         card = card.child(setting_row(PASST_TITLE, &passt.subtitle, toggle, cx.p));

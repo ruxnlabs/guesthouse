@@ -42,6 +42,7 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
         // Sharing tab, turns the guest's Remote Desktop on for a client of the user's own).
         can_rdp: false,
         rdp_note: String::new(),
+        no_account: machine.kind == Kind::Plain,
         credentials: (app.sign_in_shown.as_deref() == Some(&machine.id))
             .then(|| app.sign_in(&machine.id))
             .flatten()
