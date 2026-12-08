@@ -106,6 +106,7 @@ pub struct ScreenSession {
     pub tiles_failed: bool,
     pub tiles_offered: bool,
     pub memory_offered: bool,
+    pub sync_allowed: bool,
     pub guest_card_pci: String,
     pub gpu_socket: Option<SocketFrames>,
     pub forwarded_frames: Option<ForwardedFrames>,
@@ -194,6 +195,7 @@ impl ScreenSession {
             tiles_failed: false,
             tiles_offered: false,
             memory_offered: mem,
+            sync_allowed: true,
             guest_card_pci,
             gpu_socket: None,
             forwarded_frames: None,
@@ -317,11 +319,16 @@ impl ScreenSession {
             return false;
         }
         if self.gpu_socket.as_ref().is_some_and(|s| !s.alive()) {
+            if self.gpu_socket.as_ref().is_some_and(SocketFrames::sync_rejected) {
+                self.sync_allowed = false;
+                self.log("frames: daemon does not support explicit sync; reconnecting with implicit sync");
+            }
             self.gpu_socket = None;
         }
         if self.gpu_socket.is_some() {
             return false;
         }
+        let ask_sync = wants_sync && self.sync_allowed;
         match SocketFrames::connect(
             &self.run_folder,
             offered_formats,
@@ -329,7 +336,7 @@ impl ScreenSession {
             peak_nits,
             self.memory_frames,
             wants_tiles,
-            wants_sync,
+            ask_sync,
             release_wake,
         ) {
             Ok(sock) => {

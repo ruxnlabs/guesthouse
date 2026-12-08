@@ -30,6 +30,8 @@ pub struct SocketFrames {
     cursor: Option<CursorPicture>,
     cursor_at: Option<CursorMove>,
     cursor_changed: bool,
+    sync_requested: bool,
+    saw_ring: bool,
 }
 
 /// Formats to offer in `Hello`, prioritizing SDR desktop and HDR formats and filtering tiles when off.
@@ -79,7 +81,10 @@ impl SocketFrames {
         };
         socket.send(&Message::Hello(hello), &[])?;
         socket.send(&Message::CursorWanted, &[])?;
-        if wants_sync && !in_memory {
+        let send_sync = wants_sync
+            && !in_memory
+            && std::env::var_os("GUESTHOUSE_EXPLICIT_SYNC").as_deref() != Some(std::ffi::OsStr::new("0"));
+        if send_sync {
             socket.send(&Message::SyncWanted, &[])?;
         }
         socket.set_nonblocking(true)?;
@@ -98,7 +103,14 @@ impl SocketFrames {
             cursor: None,
             cursor_at: None,
             cursor_changed: false,
+            sync_requested: send_sync,
+            saw_ring: false,
         })
+    }
+
+    /// True if the daemon dropped the connection right after `SyncWanted` (older daemon).
+    pub fn sync_rejected(&self) -> bool {
+        !self.alive && self.sync_requested && !self.saw_ring
     }
 
     fn release(&mut self, generation: u32, slot: u32) {
@@ -128,6 +140,7 @@ impl SocketFrames {
             match self.socket.receive() {
                 Ok(None) => return newest,
                 Ok(Some(Packet { message: Message::Ring(ring), fds })) => {
+                    self.saw_ring = true;
                     self.buffers = Buffers::new(&ring, fds);
                     self.pending_frame_sync = None;
                     newest = None;

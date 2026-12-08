@@ -107,6 +107,7 @@ pub struct AppWindowsHub {
     pub saw_axis_v120: bool,
     pub memory_frames: bool,
     pub wants_tiles: bool,
+    pub sync_allowed: bool,
     pub socket_fd_token: Option<RegistrationToken>,
     pub release_ping: calloop::ping::Ping,
     pub bench: LatencyTracker,
@@ -199,6 +200,7 @@ impl AppWindowsHub {
             saw_axis_v120: false,
             memory_frames: mem,
             wants_tiles: !mem,
+            sync_allowed: true,
             socket_fd_token: None,
             release_ping,
             bench: LatencyTracker::default(),
@@ -292,6 +294,13 @@ impl AppWindowsHub {
             self.guest_input = Some(g);
         }
         if self.gpu_socket.as_ref().is_some_and(|s| !s.alive()) {
+            if self.gpu_socket.as_ref().is_some_and(SocketFrames::sync_rejected) {
+                self.sync_allowed = false;
+                self.log("frames: daemon does not support explicit sync; reconnecting with implicit sync");
+            }
+            if let Some(tok) = self.socket_fd_token.take() {
+                self.loop_handle.remove(tok);
+            }
             self.gpu_socket = None;
         }
         if self.gpu_socket.is_none() {
@@ -304,7 +313,7 @@ impl AppWindowsHub {
                 peak,
                 self.memory_frames,
                 self.wants_tiles,
-                self.syncobj_mgr.is_some(),
+                self.sync_allowed && self.syncobj_mgr.is_some(),
                 Some(self.release_ping.clone()),
             ) {
                 self.gpu_socket = Some(sock);

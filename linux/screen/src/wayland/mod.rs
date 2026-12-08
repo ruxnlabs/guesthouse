@@ -580,7 +580,7 @@ impl WaylandScreen {
             })
             .unwrap_or_default();
 
-        let wants_sync = self.syncobj_mgr.is_some();
+        let wants_sync = !self.use_vulkan && self.syncobj_mgr.is_some();
         if self.session.connect_frame_socket(
             offered,
             self.output_millihertz,
