@@ -4,11 +4,11 @@
 use super::super::PageCx;
 use super::super::dialogs::{AboutVm, DialogsAction, Link, LogVm, ShortcutsVm};
 use super::{MONO, group_title, sheet};
-use crate::components::{BtnKind, clickable_btn};
+use crate::components::{BtnKind, DivWhenExt, clickable_btn, copy_line};
 use crate::model::UiAction;
 use gpui::{
-    Div, FontWeight, InteractiveElement, ParentElement, ScrollHandle, Stateful, StatefulInteractiveElement,
-    Styled, div, px,
+    AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, ScrollHandle, Stateful,
+    StatefulInteractiveElement, Styled, div, px,
 };
 use std::cell::{Cell, RefCell};
 
@@ -74,17 +74,27 @@ pub(super) fn log(log: &LogVm, cx: &PageCx) -> Stateful<Div> {
         LOG_SCROLLED_FOR.with(|read| read.set(log.read));
         scroll.scroll_to_bottom();
     }
-    let lines: Vec<Div> = match log.text.as_deref() {
-        None => vec![div().child("Reading the log…")],
-        Some("") => vec![div().child("The log is empty.")],
+    let shown: Vec<&str> = match log.text.as_deref() {
         Some(text) => {
             let all: Vec<&str> = text.lines().collect();
-            all[all.len().saturating_sub(LOG_LINES)..]
-                .iter()
-                .map(|line| div().child((*line).to_owned()))
-                .collect()
+            all[all.len().saturating_sub(LOG_LINES)..].to_vec()
         }
+        None => Vec::new(),
     };
+    // A click on a line copies it; Copy copies what is shown.
+    let lines: Vec<AnyElement> = match log.text.as_deref() {
+        None => vec![div().child("Reading the log…").into_any_element()],
+        Some("") => vec![div().child("The log is empty.").into_any_element()],
+        Some(_) => shown
+            .iter()
+            .enumerate()
+            .map(|(n, line)| {
+                copy_line(("log-line", n), line, p, cx.on(UiAction::CopyText((*line).to_owned())))
+                    .into_any_element()
+            })
+            .collect(),
+    };
+    let copy_all = shown.join("\n");
     let text = div()
         .id("log-text")
         .h(px(440.0))
@@ -106,14 +116,29 @@ pub(super) fn log(log: &LogVm, cx: &PageCx) -> Stateful<Div> {
         .justify_between()
         .gap(px(12.0))
         .child(div().min_w_0().text_size(px(11.5)).text_color(p.muted).child(log.path.clone()))
-        .child(clickable_btn(
-            "log-report",
-            "Send Report…",
-            BtnKind::Secondary,
-            true,
-            p,
-            cx.on(UiAction::OpenReport),
-        ));
+        .child(
+            div()
+                .flex()
+                .gap(px(8.0))
+                .when(!copy_all.is_empty(), |row| {
+                    row.child(clickable_btn(
+                        "log-copy",
+                        "Copy",
+                        BtnKind::Secondary,
+                        true,
+                        p,
+                        cx.on(UiAction::CopyText(copy_all.clone())),
+                    ))
+                })
+                .child(clickable_btn(
+                    "log-report",
+                    "Send Report…",
+                    BtnKind::Secondary,
+                    true,
+                    p,
+                    cx.on(UiAction::OpenReport),
+                )),
+        );
     sheet("dlg-log", "Log", 760.0, cx).child(under_title).child(text)
 }
 

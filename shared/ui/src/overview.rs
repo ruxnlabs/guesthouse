@@ -147,22 +147,34 @@ pub fn render_overview(
         log_body = log_body
             .child(div().text_size(px(12.0)).text_color(p.muted).child("No recent machine activity yet."));
     } else {
-        for line in &m.activity_lines {
+        // A click on a line copies it; Copy in the header copies them all.
+        for (n, line) in m.activity_lines.iter().enumerate() {
+            let e_line = emit_clone();
+            let copied = line.clone();
             log_body = log_body.child(
-                div()
-                    .flex_shrink_0()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_size(px(12.0))
-                    .text_color(p.text)
-                    .child(line.clone()),
+                crate::components::copy_line(("activity-line", n), line, p, move |_, w, cx| {
+                    e_line(UiAction::CopyText(copied.clone()), w, cx)
+                })
+                .text_size(px(12.0))
+                .text_color(p.text),
             );
         }
     }
 
     let e_watch = emit_clone();
     let mut act_right = div().flex().items_center().gap(px(8.0));
+    if !m.activity_lines.is_empty() {
+        let e_all = emit_clone();
+        let all = m.activity_lines.join("\n");
+        act_right = act_right.child(clickable_btn(
+            "ov-copy-log",
+            "Copy",
+            BtnKind::Secondary,
+            true,
+            p,
+            move |_, w, cx| e_all(UiAction::CopyText(all.clone()), w, cx),
+        ));
+    }
     if m.log_problem_count > 0 {
         let lbl = if m.log_problem_count == 1 {
             "1 problem".to_owned()
