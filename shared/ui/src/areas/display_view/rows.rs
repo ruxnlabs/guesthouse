@@ -60,6 +60,9 @@ pub(crate) fn card_line(cx: &PageCx, text: &str, is_error: bool) -> Div {
 
 /// A row: the title with its info button, the subtitle, the control at its end, and under it what
 /// `below` holds and the explanation while it's open.
+/// The least width a row's words keep before its controls go under them.
+const WORDS_LEAST: f32 = 240.0;
+
 pub(crate) fn row(
     cx: &PageCx,
     text: RowText,
@@ -94,13 +97,23 @@ pub(crate) fn row(
                 .child("i"),
         );
     }
-    let mut words = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(heading);
+    // The words keep a width of their own; where the controls don't fit beside them, the controls
+    // go under them, at the row's end, instead of reaching past the card's edge.
+    let mut words = div().flex_1().min_w(px(WORDS_LEAST)).flex().flex_col().gap(px(2.0)).child(heading);
     if !subtitle.is_empty() {
         words = words.child(div().text_size(px(11.5)).text_color(p.subtext).child(subtitle.to_owned()));
     }
-    let mut top = div().w_full().flex().items_center().justify_between().gap(px(16.0)).child(words);
+    let mut top = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_x(px(16.0))
+        .gap_y(px(8.0))
+        .child(words);
     if let Some(end) = end {
-        top = top.child(div().flex_shrink_0().child(end));
+        top = top.child(div().ml_auto().max_w_full().child(end));
     }
     let mut out = div()
         .w_full()

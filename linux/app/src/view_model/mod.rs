@@ -16,9 +16,16 @@ use guesthouse_app_core::updates::VERSION;
 use guesthouse_ui::{AppModel, HostText, ServiceView, TabId, ToastVm};
 
 /// The tabs of a machine's page on Linux, in their order: the placement table's
-/// (`shared/ui/src/areas/placement.rs`).
+/// (`shared/ui/src/areas/placement.rs`). A machine is offered those it has cards on.
 pub fn tabs() -> Vec<TabId> {
     guesthouse_ui::areas::placement::tabs()
+}
+
+/// Shows Overview where the tab that was open isn't offered for the machine now shown.
+pub fn keep_to_offered_tabs(app: &mut App) {
+    if !build(app).tabs().contains(&app.tab) {
+        app.tab = TabId::Overview;
+    }
 }
 
 pub fn build(app: &App) -> AppModel {
@@ -58,6 +65,9 @@ pub fn build(app: &App) -> AppModel {
         areas_only: true,
         ..AppModel::default()
     };
+    // A tab the areas give the machine shown no card on isn't offered for it.
+    model.tabs =
+        Some(model.current_machine().map(guesthouse_ui::areas::placement::tabs_for).unwrap_or_else(tabs));
     // Each app area fills its part of the model.
     new_machine::fill(app, &mut model.areas.new_machine);
     dialogs::fill(app, &mut model.areas.dialogs);

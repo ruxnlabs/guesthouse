@@ -15,7 +15,7 @@ fn the_store_s_machines_are_listed_and_the_first_is_shown() {
     let names: Vec<_> = model.machines.iter().map(|machine| machine.name.as_str()).collect();
     assert_eq!(names, ["Windows 11", "Ubuntu"]);
     assert_eq!(model.selected_machine.as_deref(), Some("w11"));
-    assert_eq!(model.tabs(), crate::view_model::tabs());
+    assert_eq!(model.tabs(), crate::view_model::tabs(), "a Windows machine has every tab");
     assert_eq!(model.tabs().len(), 8);
     // Linux has no service, so the sidebar has no dot for one.
     assert_eq!(model.host.service_pill, None);
@@ -124,4 +124,38 @@ fn two_machines_of_one_name_are_chosen_and_acted_on_by_their_ids() {
     // A name chooses nothing.
     let model = act(&mut app, UiAction::SelectMachine("Windows 11".into()));
     assert_eq!(model.selected_machine.as_deref(), Some("ubuntu"));
+}
+
+#[test]
+fn a_machine_is_offered_only_the_tabs_it_has_cards_on_and_overview_takes_over() {
+    use guesthouse_ui::TabId::*;
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::SelectTab(Network));
+    let model = act(&mut app, UiAction::SelectMachine("ubuntu".into()));
+    assert_eq!(model.tabs(), [Overview, Hardware, Display, Storage, Sharing, Advanced]);
+    // Network isn't Ubuntu's: Overview shows, and stays when Windows is chosen again.
+    assert_eq!((app.tab, model.shown_tab()), (Overview, Overview));
+    let model = act(&mut app, UiAction::SelectMachine("w11".into()));
+    assert_eq!((model.tabs().len(), model.shown_tab()), (8, Overview));
+    // A tab both have is kept.
+    act(&mut app, UiAction::SelectTab(Display));
+    let model = act(&mut app, UiAction::SelectMachine("ubuntu".into()));
+    assert_eq!(model.shown_tab(), Display);
+}
+
+#[test]
+fn a_plain_machine_has_no_network_or_apps_tab_but_its_ports_are_kept() {
+    use guesthouse_app_core::machine::{Kind, Machine};
+    use guesthouse_ui::TabId::*;
+    let scratch = Scratch::new();
+    let mut all = machines(&scratch);
+    let mut plain =
+        Machine::new("plain", "FreeBSD", &scratch.path("disks/plain.qcow2").to_string_lossy(), "");
+    plain.kind = Kind::Plain;
+    all.push(plain);
+    let mut app = app_with(&scratch, all);
+    let model = act(&mut app, UiAction::SelectMachine("plain".into()));
+    // A plain machine has the Network card and port forwards, and no app windows.
+    assert!(model.tabs().contains(&Network) && !model.tabs().contains(&Apps), "{:?}", model.tabs());
 }
