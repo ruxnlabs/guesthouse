@@ -257,10 +257,12 @@ fn last_words_are_the_end_of_the_output() {
     assert_eq!(last_words(&context), "");
     let folder = context.run_folder(None);
     fs::create_dir_all(&folder).unwrap();
-    fs::write(folder.join(OUTPUT_FILE), format!("{}end\n", "é".repeat(400))).unwrap();
-    let words = last_words(&context);
-    assert_eq!(words.chars().count(), 300);
-    assert!(words.ends_with("end"));
+    fs::write(folder.join(OUTPUT_FILE), format!("{}\nend\n", "é".repeat(400))).unwrap();
+    assert_eq!(last_words(&context), "end", "a line cut in two is left out");
+    // A last line longer than the cap is kept whole: QEMU's own name begins it.
+    let long = format!("qemu-system-x86_64: -device vfio-pci: {}", "x".repeat(300));
+    fs::write(folder.join(OUTPUT_FILE), format!("earlier line\n{long}\n")).unwrap();
+    assert_eq!(last_words(&context), long);
 }
 
 #[test]

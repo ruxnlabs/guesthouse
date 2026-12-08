@@ -560,6 +560,18 @@ pub fn last_words(context: &Context) -> String {
     let text = fs::read(path).unwrap_or_default();
     let text = String::from_utf8_lossy(&text);
     let text = text.trim();
-    let start = text.char_indices().rev().nth(LAST_WORDS_BYTES - 1).map_or(0, |found| found.0);
-    text[start..].to_owned()
+    let cut = text.char_indices().rev().nth(LAST_WORDS_BYTES - 1).map_or(0, |found| found.0);
+    text[whole_lines_from(text, cut)..].to_owned()
+}
+
+/// Where the last words start so that no line is cut in two: the first whole line after `cut`, or
+/// where the last line begins when `cut` falls inside it ("qemu-system-x86_64: …" keeps its "qemu").
+fn whole_lines_from(text: &str, cut: usize) -> usize {
+    if cut == 0 || text[..cut].ends_with('\n') {
+        return cut;
+    }
+    match text[cut..].find('\n') {
+        Some(end) => cut + end + 1,
+        None => text[..cut].rfind('\n').map_or(0, |end| end + 1),
+    }
 }
