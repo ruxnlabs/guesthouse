@@ -104,13 +104,12 @@ stage() {
 
     # The package manager installs and removes it, and the app's update goes through it.
     rm -f "$tree/install.sh" "$tree/uninstall.sh" "$tree/needs-symbols"
-    for program in guesthouse-screen; do
-        if [ "$format" = deb ]; then
-            mv "$tree/$program" "$tree/$program-hdr"
-        else
-            rm -f "$tree/$program-no-hdr"
-        fi
-    done
+    program=guesthouse-screen
+    if [ "$format" = deb ]; then
+        mv "$tree/$program" "$tree/$program-hdr"
+    else
+        rm -f "$tree/$program-no-hdr"
+    fi
     mv "$tree/share/$APP_ID.desktop" "$STAGE/usr/share/applications/"
     mv "$tree/share/icons" "$STAGE/usr/share/icons"
     rmdir "$tree/share"

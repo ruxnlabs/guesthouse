@@ -151,11 +151,11 @@ stdenvNoCC.mkDerivation {
     # first kind. This one is the package manager's to update.
     rm install.sh uninstall.sh
     # These are for install.sh: the second screen is for a GTK older than 4.16 (a release from before
-    # the app was GPUI's has a second app too), and the list is for checking the host's libraries. The
+    # the app was GPUI's has a second app instead), and the list is for checking the host's libraries. The
     # app starts guesthouse-screen from its own folder, and the screen has the app's wrapped
     # environment from it, so it needs no wrapper of its own.
-    rm -f guesthouse-no-hdr
-    rm guesthouse-screen-no-hdr needs-symbols
+    rm -f guesthouse-no-hdr guesthouse-screen-no-hdr
+    rm needs-symbols
 
     mv share/io.github.xnixy.Guesthouse.desktop $out/share/applications/
     mv share/icons $out/share/icons

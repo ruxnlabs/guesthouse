@@ -53,14 +53,13 @@ check_app() {
     gtk=$("$current/guesthouse-check" | awk -F '\t' '$1 == "gtk" { print $2 }')
     [ -n "$gtk" ] || fail "guesthouse-check found no GTK"
     tar -xJf "$release/$payload" -C "$T" --wildcards '*/guesthouse-screen' '*/guesthouse-screen-no-hdr'
-    for program in guesthouse-screen; do
-        wanted_app=$program-no-hdr
-        [ "$(printf '%s\n%s\n' "$HDR_GTK" "$gtk" | sort -V | tail -n 1)" != "$gtk" ] || wanted_app=$program
-        have=$(sha256sum <"$current/$program")
-        [ "$have" = "$(sha256sum <"$T/guesthouse-$version-x86_64/$wanted_app")" ] || fail "GTK $gtk didn't get $wanted_app"
-        [ ! -e "$current/$program-no-hdr" ] || fail "the other $program is still there"
-        printf 'GTK %s got %s\n' "$gtk" "$wanted_app"
-    done
+    program=guesthouse-screen
+    wanted_app=$program-no-hdr
+    [ "$(printf '%s\n%s\n' "$HDR_GTK" "$gtk" | sort -V | tail -n 1)" != "$gtk" ] || wanted_app=$program
+    have=$(sha256sum <"$current/$program")
+    [ "$have" = "$(sha256sum <"$T/guesthouse-$version-x86_64/$wanted_app")" ] || fail "GTK $gtk didn't get $wanted_app"
+    [ ! -e "$current/$program-no-hdr" ] || fail "the other $program is still there"
+    printf 'GTK %s got %s\n' "$gtk" "$wanted_app"
 }
 
 # -r also resolves every symbol, so a library that's here but too old shows too.
