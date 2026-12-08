@@ -9,6 +9,9 @@ pub struct HostText {
     pub autostart_note: String,
     /// Sharing: what the MCP switch lets a local client do, and through what.
     pub mcp_note: String,
+    /// The app's settings: the row that copies the MCP config, and where a machine is let in.
+    pub mcp_settings_title: String,
+    pub mcp_settings_note: String,
     /// The page shown before the host's machines are known.
     pub connecting: String,
     /// The word at the sidebar's foot beside the service's dot; `None` shows no dot and no word.
@@ -32,6 +35,8 @@ impl HostText {
             autostart_title: "Launch with Windows".into(),
             autostart_note: "Start Guesthouse automatically when signing in".into(),
             mcp_note: "Lets local MCP clients inspect and control this machine over the local named pipe.".into(),
+            mcp_settings_title: "MCP server".into(),
+            mcp_settings_note: "Copy configuration JSON for local MCP clients (enable per machine in Sharing).".into(),
             connecting: "Connecting to the Guesthouse background service...".into(),
             service_pill: Some("Service".into()),
             location_label: "Disk location (leave empty for service default)".into(),
@@ -48,6 +53,8 @@ impl HostText {
             autostart_title: "Start at Login".into(),
             autostart_note: "And the machines set to start with this PC".into(),
             mcp_note: "Lets a local MCP client capture frames and send input to this machine".into(),
+            mcp_settings_title: "ruxn-mcp Server".into(),
+            mcp_settings_note: "Generates an mcpServers config snippet for AI clients such as Claude Desktop, Cursor, or Windsurf. Each VM still stays inaccessible until its Devices page has \"Allow MCP control\" turned on.".into(),
             connecting: "Reading the machines...".into(),
             service_pill: None,
             location_label: "Disk location (leave empty to keep it with the machine)".into(),

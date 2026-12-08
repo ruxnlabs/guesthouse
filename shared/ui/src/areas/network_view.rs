@@ -1,9 +1,395 @@
-//! The Network and access area, drawn: the cards it puts on a machine's tabs.
+//! The Network and access area, drawn: the cards it puts on a machine's tabs, where GTK has them.
+
+mod remote;
 
 use super::PageCx;
-use super::network::NetworkArea;
-use crate::model::TabId;
-use gpui::AnyElement;
+use super::network::{
+    BridgeVm, CardShareVm, EntryVm, ForwardsVm, McpVm, NetworkAction, NetworkAdvancedVm, NetworkArea,
+    NetworkField, NetworkVm, RemoteAccessVm, SharingVm,
+};
+use crate::components::{BtnKind, card, card_header, clickable_btn, setting_row, toggle_switch};
+use crate::model::{TabId, UiAction};
+use crate::text_input::TextFieldId;
+use gpui::{AnyElement, Div, FontWeight, IntoElement, ParentElement, Styled, div, px};
+
+const VM_MUST_BE_OFF: &str = "The VM must be off to change these.";
+const THROUGH_NOTE: &str = "Such as a VPN's interface";
+const DNS_NOTE: &str = "Leave it empty, and the machine finds one at each start.";
+const PASST_TITLE: &str = "Newer NAT Engine";
+const FORWARDS_HELP: &str = "A program on this PC connects to a host port, and reaches a port in the guest. Only \
+                             this PC reaches it that way. Other PCs can reach the guest when its network is Bridged.";
+const ACCESS_NOTE: &str = "Only a port forward from this PC reaches them, whatever the network. Forward a host port \
+                           to the guest port each one says.";
+const TOKEN_NOTE: &str = "This machine was installed before each machine had its own token. Choose the token file \
+                          it was installed with.";
+const MCP_NOTE: &str = "Off by default. When turned on, local AI tools using ruxn-mcp can see this machine, take \
+                        screenshots, and send keyboard and mouse input while it runs.";
+const FIELD_WIDTH: f32 = 220.0;
 
 /// Adds the area's cards for `tab` to `out`, below the tab's own.
-pub(crate) fn sections(_tab: TabId, _area: &NetworkArea, _cx: &PageCx, _out: &mut Vec<AnyElement>) {}
+pub(crate) fn sections(tab: TabId, area: &NetworkArea, cx: &PageCx, out: &mut Vec<AnyElement>) {
+    let mut push = |card: Option<Div>| out.extend(card.map(IntoElement::into_any_element));
+    match tab {
+        TabId::Overview => {
+            push(area.token.as_ref().map(|_| token(cx)));
+            push(area.card_share.as_deref().map(|cards| card_share(cards, cx)));
+        }
+        TabId::Network => {
+            push(area.network.as_ref().map(|network| network_card(network, cx)));
+            push(area.forwards.as_ref().map(|forwards| forwards_card(forwards, cx)));
+            push(area.remote_access.as_ref().map(|access| remote_access(access, cx)));
+            push(area.remote_view.as_ref().map(|view| remote::card(view, cx)));
+        }
+        TabId::Devices => {
+            push(area.sharing.as_ref().map(|sharing| sharing_card(sharing, cx)));
+            push(area.mcp.as_ref().map(|mcp| mcp_card(mcp, cx)));
+        }
+        TabId::Advanced => push(area.advanced.as_ref().map(|advanced| advanced_card(advanced, cx))),
+        _ => {}
+    }
+}
+
+fn act(action: NetworkAction) -> UiAction {
+    UiAction::Network(action)
+}
+
+/// A line of small muted text, as GTK's group descriptions and notes.
+pub(super) fn note(text: &str, cx: &PageCx) -> Div {
+    div().text_size(px(11.5)).text_color(cx.p.subtext).child(text.to_owned())
+}
+
+pub(super) fn button(
+    id: &str,
+    label: &str,
+    kind: BtnKind,
+    enabled: bool,
+    action: UiAction,
+    cx: &PageCx,
+) -> AnyElement {
+    clickable_btn(id.to_owned(), label, kind, enabled, cx.p, cx.on(action)).into_any_element()
+}
+
+pub(super) fn switch(id: &str, on: bool, enabled: bool, action: UiAction, cx: &PageCx) -> AnyElement {
+    toggle_switch(id.to_owned(), on, enabled, cx.p, cx.on(action)).into_any_element()
+}
+
+/// A card with its title, and GTK's group description under it when there is one.
+pub(super) fn group(title: &str, description: Option<&str>, cx: &PageCx) -> Div {
+    card(cx.p).child(heading(card_header(title, None, cx.p), description, cx))
+}
+
+/// A card's header with GTK's group description just under it.
+fn heading(header: Div, description: Option<&str>, cx: &PageCx) -> Div {
+    div().flex().flex_col().gap(px(2.0)).child(header).children(description.map(|text| note(text, cx)))
+}
+
+/// A text field with an Apply button while what's typed isn't saved.
+fn entry(id: &str, field: NetworkField, entry: &EntryVm, enabled: bool, cx: &PageCx) -> AnyElement {
+    let input = cx.text_field(format!("network-{id}"), TextFieldId::Network(field), &entry.value, "");
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(div().w(px(FIELD_WIDTH)).child(input))
+        .children(entry.changed().then(|| {
+            button(
+                &format!("network-{id}-apply"),
+                "Apply",
+                BtnKind::Primary,
+                enabled,
+                act(NetworkAction::Apply(field)),
+                cx,
+            )
+        }))
+        .into_any_element()
+}
+
+fn token(cx: &PageCx) -> Div {
+    let choose =
+        button("network-token", "Choose", BtnKind::Secondary, true, act(NetworkAction::ChooseToken), cx);
+    group("Guest Token", None, cx)
+        .child(setting_row("Token", "None, so the app can't reach the guest", choose, cx.p))
+        .child(note(TOKEN_NOTE, cx))
+}
+
+fn network_card(network: &NetworkVm, cx: &PageCx) -> Div {
+    let edit = network.can_edit;
+    let modes =
+        cx.choices("network-mode", &network.modes, network.mode, edit, |n| act(NetworkAction::ChooseMode(n)));
+    let mut card = group("Network", network.note.as_deref(), cx)
+        .child(setting_row("Mode", &network.mode_short, modes.into_any_element(), cx.p))
+        // GTK has the rest of what the mode means behind an info button.
+        .children(network.mode_long.contains(". ").then(|| note(&network.mode_long, cx)));
+    if let Some(through) = &network.through {
+        let names = cx.choices("network-through", &through.names, through.chosen, edit, |n| {
+            act(NetworkAction::ChooseThrough(n))
+        });
+        card = card.child(setting_row(
+            "Send Traffic Only Through",
+            THROUGH_NOTE,
+            names.into_any_element(),
+            cx.p,
+        ));
+    }
+    if let Some(dns) = &network.dns {
+        card = card.child(setting_row(
+            "DNS Server",
+            DNS_NOTE,
+            entry("dns", NetworkField::Dns, dns, edit, cx),
+            cx.p,
+        ));
+    }
+    if let Some(bridge) = &network.bridge {
+        card = bridge_rows(card, bridge, edit, cx);
+    }
+    card
+}
+
+fn bridge_rows(card: Div, bridge: &BridgeVm, edit: bool, cx: &PageCx) -> Div {
+    let name = entry("bridge", NetworkField::Bridge, &bridge.name, edit, cx);
+    let help = bridge.help.as_ref();
+    let show = help.map(|help| {
+        let label = if help.open { "Hide" } else { "Show What to Do" };
+        button("network-bridge-help", label, BtnKind::Secondary, true, act(NetworkAction::BridgeHelp), cx)
+    });
+    let card = card.child(setting_row("Bridge", "", name, cx.p)).child(setting_row(
+        "Bridge Status",
+        &bridge.status,
+        show.unwrap_or_else(|| div().into_any_element()),
+        cx.p,
+    ));
+    let Some(help) = help.filter(|help| help.open) else { return card };
+    // GTK says this in a dialog, "One Step Needs Root"; here it opens under the row.
+    let mut steps = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(12.0))
+        .rounded(px(8.0))
+        .bg(cx.p.surface0)
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(cx.p.text)
+                .child("One Step Needs Root"),
+        )
+        .child(note(&format!("{} This page sees it as soon as it is done.", help.body), cx));
+    if let Some(commands) = &help.commands {
+        let copy = button(
+            "network-bridge-copy",
+            "Copy",
+            BtnKind::Secondary,
+            true,
+            UiAction::CopyText(commands.clone()),
+            cx,
+        );
+        steps = steps.child(
+            div()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap(px(12.0))
+                .child(div().text_size(px(12.0)).text_color(cx.p.text).child(commands.clone()))
+                .child(copy),
+        );
+    }
+    card.child(steps)
+}
+
+fn forwards_card(forwards: &ForwardsVm, cx: &PageCx) -> Div {
+    let edit = forwards.can_edit;
+    let add = button(
+        "network-forward-add",
+        "Add",
+        BtnKind::Secondary,
+        edit && forwards.adding.is_none(),
+        act(NetworkAction::StartAddingForward),
+        cx,
+    );
+    let header = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(card_header("Port Forwards", None, cx.p))
+        .child(add);
+    let mut card =
+        card(cx.p).child(heading(header, Some("From this PC only"), cx)).child(note(FORWARDS_HELP, cx));
+    for (n, (title, line)) in forwards.rows.iter().enumerate() {
+        let remove = button(
+            &format!("network-forward-remove-{n}"),
+            "Remove",
+            BtnKind::Ghost,
+            edit,
+            act(NetworkAction::RemoveForward(n)),
+            cx,
+        );
+        card = card.child(setting_row(title, line, remove, cx.p));
+    }
+    let Some(adding) = &forwards.adding else { return card };
+    let protocols = cx.choices("network-forward-protocol", &adding.protocols, adding.protocol, true, |n| {
+        act(NetworkAction::ChooseProtocol(n))
+    });
+    let field = |id: &str, field, value: &str, placeholder: &str| {
+        div().w(px(120.0)).child(cx.text_field(
+            format!("network-forward-{id}"),
+            TextFieldId::Network(field),
+            value,
+            placeholder,
+        ))
+    };
+    let buttons = div()
+        .flex()
+        .gap(px(6.0))
+        .child(button(
+            "network-forward-cancel",
+            "Cancel",
+            BtnKind::Secondary,
+            true,
+            act(NetworkAction::CancelAddingForward),
+            cx,
+        ))
+        .child(button(
+            "network-forward-confirm",
+            "Add",
+            BtnKind::Primary,
+            adding.can_add,
+            act(NetworkAction::AddForward),
+            cx,
+        ));
+    card.child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .pt(px(8.0))
+            .border_t_1()
+            .border_color(cx.p.border)
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.p.text)
+                    .child("Add a Port Forward"),
+            )
+            .child(note(&adding.message, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(protocols)
+                    .child(field("host", NetworkField::ForwardHost, &adding.host, "Host Port"))
+                    .child(field("guest", NetworkField::ForwardGuest, &adding.guest, "Guest Port"))
+                    .child(buttons),
+            ),
+    )
+}
+
+fn remote_access(access: &RemoteAccessVm, cx: &PageCx) -> Div {
+    let mut card = group("Remote Access", Some("Through a port forward"), cx).child(note(ACCESS_NOTE, cx));
+    for (n, row) in access.rows.iter().enumerate() {
+        let toggle = switch(
+            &format!("network-access-{n}"),
+            row.on,
+            row.can_toggle,
+            act(NetworkAction::ToggleService(n)),
+            cx,
+        );
+        card = card.child(setting_row(&row.name, &row.note, toggle, cx.p));
+    }
+    card
+}
+
+fn sharing_card(sharing: &SharingVm, cx: &PageCx) -> Div {
+    let mut card = group("Sharing", None, cx);
+    if let Some(on) = sharing.clipboard {
+        let toggle = switch("network-clipboard", on, true, act(NetworkAction::ToggleClipboard), cx);
+        card = card.child(setting_row("Clipboard", "Copied text, both ways", toggle, cx.p));
+    }
+    if let Some(on) = sharing.drag_files {
+        let toggle = switch("network-drag-files", on, true, act(NetworkAction::ToggleDragFiles), cx);
+        card = card.child(setting_row("Drag Files", "Both ways, as copies", toggle, cx.p));
+    }
+    let edit = sharing.can_edit;
+    let buttons = div()
+        .flex()
+        .gap(px(6.0))
+        .child(button(
+            "network-folder-choose",
+            "Choose",
+            BtnKind::Secondary,
+            edit,
+            act(NetworkAction::ChooseFolder),
+            cx,
+        ))
+        .children(sharing.has_folder.then(|| {
+            button(
+                "network-folder-clear",
+                "Clear",
+                BtnKind::Secondary,
+                edit,
+                act(NetworkAction::ClearFolder),
+                cx,
+            )
+        }));
+    card = card.child(setting_row("Shared Folder", &sharing.folder, buttons.into_any_element(), cx.p));
+    card = card.child(note(&format!("The guest sees it {}.", sharing.folder_place), cx));
+    if sharing.has_folder {
+        let toggle =
+            switch("network-read-only", sharing.read_only, edit, act(NetworkAction::ToggleReadOnly), cx);
+        let line = "The guest can open the folder's files and not change them";
+        card = card.child(setting_row("Read Only", line, toggle, cx.p));
+    }
+    card
+}
+
+fn mcp_card(mcp: &McpVm, cx: &PageCx) -> Div {
+    let toggle = switch("network-mcp", mcp.allowed, true, act(NetworkAction::ToggleMcp), cx);
+    let line = "Lets a local MCP client capture frames and send input to this machine";
+    group("AI / MCP", None, cx)
+        .child(setting_row("Allow MCP control", line, toggle, cx.p))
+        .child(note(MCP_NOTE, cx))
+}
+
+fn advanced_card(advanced: &NetworkAdvancedVm, cx: &PageCx) -> Div {
+    let edit = advanced.can_edit;
+    let mut card = group("Network", advanced.note.as_deref().or((!edit).then_some(VM_MUST_BE_OFF)), cx);
+    if let Some(passt) = &advanced.passt {
+        let toggle = switch("network-passt", passt.on, passt.can_toggle, act(NetworkAction::TogglePasst), cx);
+        card = card.child(setting_row(PASST_TITLE, &passt.subtitle, toggle, cx.p));
+    }
+    let new = button("network-mac-new", "New", BtnKind::Secondary, edit, act(NetworkAction::NewMac), cx);
+    let mac = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(entry("mac", NetworkField::Mac, &advanced.mac, edit, cx))
+        .child(new);
+    card.child(setting_row("MAC Address", "", mac.into_any_element(), cx.p))
+}
+
+fn card_share(cards: &[CardShareVm], cx: &PageCx) -> Div {
+    let mut out = group("Sharing the Card", None, cx);
+    for shown in cards {
+        let mut block = div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .pt(px(4.0))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.p.text)
+                    .child(shown.name.clone()),
+            )
+            .children(shown.note.as_deref().map(|text| note(text, cx)));
+        for (title, line) in &shown.rows {
+            block = block.child(setting_row(title, line, div().into_any_element(), cx.p));
+        }
+        out = out.child(block);
+    }
+    out
+}

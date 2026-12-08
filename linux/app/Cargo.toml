@@ -25,6 +25,8 @@ guesthouse-app-core.workspace = true
 guesthouse-ui.workspace = true
 # The settings' MCP config for a local client.
 guesthouse-mcp-core.workspace = true
+# Remote View's state and its words, the same on every host.
+guesthouse-remote-view-core.workspace = true
 # Lines from the single-instance socket are read capped (clippy.toml).
 guesthouse-basics.workspace = true
 # The icon in the desktop's tray, over D-Bus, as the GTK app has it.

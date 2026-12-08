@@ -287,6 +287,13 @@ impl GuesthouseView {
             return;
         }
 
+        // The host's own keys, where it has them (the Linux app's Ctrl+N, Ctrl+comma, Ctrl+Q, Ctrl+?).
+        if let Some(action) = areas::dialogs::key(&self.model, key, mods.ctrl, mods.alt) {
+            self.emit_action(action, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         if self.model.palette.open && matches!(key, "up" | "down" | "enter") {
             let action = match key {
                 "up" => UiAction::PaletteMove(-1),

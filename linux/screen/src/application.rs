@@ -6,7 +6,7 @@
 //! front.
 
 use crate::gpu_reset::{self, Restart};
-use crate::icons::use_built_in_icons;
+use crate::icons::use_built_in_icons_as;
 use crate::viewer::app_windows::find_machine;
 use crate::window::{self, Window};
 use adw::prelude::*;
@@ -150,7 +150,7 @@ fn application(context: Arc<Context>, machine: Machine, restart: Option<Restart>
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
         .build();
     let icons = context.paths.runtime.join("icons");
-    application.connect_startup(move |_| use_built_in_icons(&icons));
+    application.connect_startup(move |_| use_built_in_icons_as(&icons, WINDOW_APP_ID));
     let shown: Rc<RefCell<Option<Window>>> = Rc::default();
     for signal in SIGNALS {
         let closing = shown.clone();

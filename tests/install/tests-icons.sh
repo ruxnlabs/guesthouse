@@ -105,6 +105,7 @@ t_uninstall_refreshes_the_icons_and_leaves_the_cache() {
     check_log "gtk-update-icon-cache -q -t -f $H/$ICON_THEME"
     check_there "$H/$ICON_THEME/icon-theme.cache"
     check_gone "$H/$ICON_THEME/scalable/apps/io.github.xnixy.Guesthouse.svg"
+    check_gone "$H/$ICON_THEME/scalable/apps/io.github.xnixy.Guesthouse.Screen.svg"
     check_theme_touched
 }
 

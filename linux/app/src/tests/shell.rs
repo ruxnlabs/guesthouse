@@ -39,11 +39,11 @@ fn settings_for_a_machine_opens_its_display_tab() {
 }
 
 #[test]
-fn send_report_says_plainly_it_is_not_here_yet() {
+fn what_is_not_in_this_build_says_so_plainly() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
-    let model = act(&mut app, UiAction::OpenReport);
-    assert_eq!(app.question, Some(Question::NotHereYet("Send Report")));
+    app.ask(Question::NotHereYet("Send Report"));
+    let model = crate::view_model::build(&app);
     let dialog = model.dialog.expect("the dialog");
     assert!(dialog.title.contains("isn't in this build yet"));
     assert!(!model.new_machine.open);
