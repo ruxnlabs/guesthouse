@@ -11,6 +11,7 @@ mod network;
 mod new_machine;
 mod shell;
 mod storage;
+mod updates;
 
 use crate::app::{App, Message};
 use guesthouse_app_core::machine::Machine;

@@ -481,6 +481,17 @@ impl Render for GuesthouseView {
 
         if let Some(news) = &self.model.news {
             let e_news = emit_factory();
+            let e_update = emit_factory();
+            let update = self.model.news_button.as_ref().map(|label| {
+                clickable_btn("news-update", label, BtnKind::Primary, true, &p, move |_, w, cx| {
+                    e_update(UiAction::ApplyUpdate, w, cx)
+                })
+            });
+            let dismiss = (!self.model.news_busy).then(|| {
+                clickable_btn("news-dismiss", "Dismiss", BtnKind::Secondary, true, &p, move |_, w, cx| {
+                    e_news(UiAction::DismissNews, w, cx)
+                })
+            });
             content = content.child(
                 div()
                     .w_full()
@@ -495,14 +506,7 @@ impl Render for GuesthouseView {
                     .px(px(14.0))
                     .py(px(10.0))
                     .child(div().text_size(px(12.5)).text_color(p.text).child(news.clone()))
-                    .child(clickable_btn(
-                        "news-dismiss",
-                        "Dismiss",
-                        BtnKind::Secondary,
-                        true,
-                        &p,
-                        move |_, w, cx| e_news(UiAction::DismissNews, w, cx),
-                    )),
+                    .child(div().flex().gap(px(8.0)).children(update).children(dismiss)),
             );
         }
 

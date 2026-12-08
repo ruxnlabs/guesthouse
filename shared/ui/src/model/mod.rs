@@ -39,6 +39,11 @@ pub struct AppModel {
     pub service: ServiceView,
     pub machines: Vec<MachineVm>,
     pub news: Option<String>,
+    /// The news is a newer release, and its button, such as "Update", installs it (`ApplyUpdate`).
+    /// The Windows app leaves it `None`: its Settings sheet does that.
+    pub news_button: Option<String>,
+    /// The news says something is under way, such as an update, and can't be dismissed yet.
+    pub news_busy: bool,
     pub more_menu_open: bool,
     pub theme: ThemeFlavor,
     pub accent: AccentColor,

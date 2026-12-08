@@ -52,8 +52,7 @@ impl App {
                 self.updates.looking = false;
                 let text = match found {
                     Found::Newer(version) => {
-                        self.news =
-                            Some(format!("Guesthouse {version} is out. Settings, Updates installs it."));
+                        self.news = Some(offer(&version));
                         self.notify("update", &format!("Guesthouse {version} is out"), "");
                         self.updates.said = Some(format!("Guesthouse {version} is out."));
                         self.updates.newer = Some(version);
@@ -74,6 +73,7 @@ impl App {
             UpdateMsg::Updated(Ok(())) => self.start_again(),
             UpdateMsg::Updated(Err(problem)) => {
                 self.updates.updating = false;
+                self.news = self.updates.newer.as_deref().map(offer);
                 self.problem(problem);
             }
         }
@@ -120,7 +120,8 @@ impl App {
             return;
         }
         self.updates.updating = true;
-        self.toast(format!("Updating to {version}. This takes a minute or two. Keep Guesthouse open."));
+        // Up until the app starts again, as the GTK app's dialog that couldn't be closed stayed.
+        self.news = Some(format!("Updating to {version}. This takes a minute or two. Keep Guesthouse open."));
         self.jobs.spawn(format!("update to {version}"), |context| {
             Message::Updates(UpdateMsg::Updated(
                 update(context, std::process::id()).map_err(|failure| failure.0),
@@ -150,6 +151,18 @@ impl App {
         }
         self.quit();
     }
+}
+
+/// The banner for a newer release, as the GTK app's said it, with its Update button.
+pub fn offer(version: &str) -> String {
+    format!("Guesthouse {version} is out. You have {VERSION}.")
+}
+
+/// The banner's button while it offers the newer release: not while it updates, nor once the banner
+/// says something else.
+pub fn offer_button(app: &App) -> Option<String> {
+    let newer = app.updates.newer.as_deref()?;
+    (!app.updates.updating && app.news.as_deref() == Some(offer(newer).as_str())).then(|| "Update".to_owned())
 }
 
 fn manager_body(version: &str, manager: &str) -> String {
