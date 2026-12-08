@@ -144,3 +144,37 @@ fn a_check_that_cannot_tell_says_what_failed_when_it_knows() {
     app.update(Message::Updates(UpdateMsg::Looked { found: Found::CantTell, why: None, asked: true }));
     assert!(app.toast.as_ref().is_some_and(|toast| toast.text.ends_with("Are you online?")));
 }
+
+#[test]
+fn unchanged_ticks_do_not_resend_identical_models_and_reopen_resends() {
+    use std::sync::{Arc, Mutex, mpsc};
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    app.look_only = true;
+    app.window.open = true;
+
+    let (tx_in, rx_in) = mpsc::channel();
+    let (tx_out, rx_out) = mpsc::channel();
+    let models = Arc::new(Mutex::new(Some(tx_out)));
+
+    let handle = std::thread::spawn(move || crate::app::run(app, rx_in, models));
+
+    // Initial tick pushes the first snapshot; five more identical ticks push nothing.
+    for _ in 0..6 {
+        tx_in.send(Message::Tick).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let first = rx_out.recv_timeout(std::time::Duration::from_secs(2)).expect("initial model");
+    assert!(
+        rx_out.try_recv().is_err(),
+        "unchanged ticks should not push duplicate AppModels to the GPUI window"
+    );
+
+    // Reopening the window forces a fresh snapshot even though the model did not change.
+    tx_in.send(Message::WindowOpened).unwrap();
+    let reopened = rx_out.recv_timeout(std::time::Duration::from_secs(2)).expect("reopened model");
+    assert_eq!(first, reopened);
+
+    drop(tx_in);
+    handle.join().unwrap();
+}

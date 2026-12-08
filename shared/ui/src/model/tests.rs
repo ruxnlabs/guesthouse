@@ -111,3 +111,29 @@ fn machines_are_chosen_by_key_and_a_shared_name_chooses_neither() {
     };
     assert_eq!(windows.current_machine().map(MachineVm::key), Some("build"));
 }
+
+#[test]
+fn app_model_equality_matches_unchanged_snapshots_and_detects_edits() {
+    let icon = crate::png_image(vec![1, 2, 3, 4]);
+    let base = AppModel {
+        selected_machine: Some("a".into()),
+        machines: vec![MachineVm {
+            id: "a".into(),
+            name: "Windows".into(),
+            preview_image: Some(icon.clone()),
+            activity_lines: vec!["Running".into()],
+            ..MachineVm::default()
+        }],
+        ..AppModel::default()
+    };
+    let same = base.clone();
+    assert_eq!(base, same);
+
+    let mut changed = base.clone();
+    changed.machines[0].activity_lines.push("Done".into());
+    assert_ne!(base, changed);
+
+    let mut tab_changed = base.clone();
+    tab_changed.active_tab = TabId::Apps;
+    assert_ne!(base, tab_changed);
+}

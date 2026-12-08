@@ -1,7 +1,7 @@
 //! The command palette, the app's settings, the problem report, questions and messages.
 
 /// Command palette entry shown in Ctrl+K search.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PaletteEntryVm {
     pub key: String,
     pub group: String,
@@ -12,7 +12,7 @@ pub struct PaletteEntryVm {
 }
 
 /// Command palette modal state.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PaletteVm {
     pub open: bool,
     pub query: String,
@@ -21,7 +21,7 @@ pub struct PaletteVm {
 }
 
 /// Settings modal state.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SettingsVm {
     pub open: bool,
     pub installed: bool,
@@ -41,7 +41,7 @@ pub struct SettingsVm {
 }
 
 /// Problem Report modal state.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReportVm {
     pub open: bool,
     pub machines: Vec<String>,
@@ -71,7 +71,7 @@ pub enum DialogKind {
 }
 
 /// Generic confirmation modal state.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DialogVm {
     pub title: String,
     pub body: String,
@@ -83,7 +83,7 @@ pub struct DialogVm {
 }
 
 /// Dismissible status banner toast.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToastVm {
     pub message: String,
     pub is_error: bool,

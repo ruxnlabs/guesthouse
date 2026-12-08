@@ -8,7 +8,7 @@ use guesthouse_core::{auto_snapshot, network};
 use guesthouse_ui::model::{
     InstallProgressPhase, InstallProgressVm, InstallStepVm, OverviewBannerVm, ResourceMonitorVm,
 };
-use guesthouse_ui::{CredentialsVm, MachineStatus, MachineVm, png_image};
+use guesthouse_ui::{CredentialsVm, MachineStatus, MachineVm};
 
 use crate::app::{App, MachineEntry};
 
@@ -35,7 +35,7 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     };
     let can_screen = matches!(status, MachineStatus::Running | MachineStatus::Starting);
 
-    let thumb = app.thumbnails.get(&m.id).map(|bytes| png_image(bytes.clone()));
+    let thumb = app.thumbnails.get(&m.id).map(|(_, image)| image.clone());
 
     let mut banners = Vec::new();
     if app.resolved_qemu().is_none() {

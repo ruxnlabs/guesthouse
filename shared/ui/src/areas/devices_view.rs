@@ -5,13 +5,48 @@ use super::display_view::rows::{
     Explain, RowText, buttons, card_line, first_row, note_row, question, row, switch_row, titled_card,
 };
 use super::placement::CardId;
-use super::{Cards, PageCx};
+use super::{Cards, PageCx, SharedEmit};
 use crate::components::{BtnKind, card, clickable_btn, stepper, toggle_switch};
 use crate::model::{TabId, UiAction};
+use crate::theme::Palette;
 use gpui::{
-    AnyElement, Div, FontWeight, IntoElement, ObjectFit, ParentElement, SharedString, Styled, StyledImage,
-    div, img, px,
+    AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState, ObjectFit,
+    ParentElement, SharedString, Styled, StyledImage, div, img, px,
 };
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// App lists longer than this render inside a virtualized viewport so "Show All" stays smooth.
+const VIRTUAL_APPS_THRESHOLD: usize = 12;
+
+struct AppsListCache {
+    programs: Arc<Vec<ProgramVm>>,
+    list: ListState,
+}
+
+impl Default for AppsListCache {
+    fn default() -> Self {
+        Self { programs: Arc::new(Vec::new()), list: ListState::new(0, ListAlignment::Top, px(120.0)) }
+    }
+}
+
+thread_local! {
+    static APPS_LIST: RefCell<AppsListCache> = RefCell::new(AppsListCache::default());
+}
+
+fn cached_programs(programs: &[ProgramVm]) -> (Arc<Vec<ProgramVm>>, ListState) {
+    APPS_LIST.with(|slot| {
+        let mut cache = slot.borrow_mut();
+        if cache.programs.as_slice() != programs {
+            cache.programs = Arc::new(programs.to_vec());
+            cache.list.reset(cache.programs.len());
+        } else if cache.list.item_count() != cache.programs.len() {
+            cache.list.reset(cache.programs.len());
+        }
+        (Arc::clone(&cache.programs), cache.list.clone())
+    })
+}
 
 fn act(action: DevicesAction) -> UiAction {
     match action {
@@ -164,8 +199,23 @@ fn apps_page(vm: &AppsVm, cx: &PageCx, explain: &Explain, out: &mut Vec<AnyEleme
         }
         list = list.child(line);
     }
-    for program in &vm.programs {
-        list = list.child(program_row(program, cx));
+    if vm.programs.len() > VIRTUAL_APPS_THRESHOLD {
+        let (programs, list_state) = cached_programs(&vm.programs);
+        let emit = cx.emitter();
+        let palette = *p;
+        list = list.child(
+            div().id("apps-list").w_full().h(px(480.0)).overflow_hidden().child(
+                gpui::list(list_state, move |ix, _, _| {
+                    program_row(&programs[ix], &palette, &emit).into_any_element()
+                })
+                .size_full(),
+            ),
+        );
+    } else if !vm.programs.is_empty() {
+        let emit = cx.emitter();
+        for program in &vm.programs {
+            list = list.child(program_row(program, p, &emit));
+        }
     }
     if let Some(more) = &vm.more {
         let show = vec![super::devices::ButtonVm {
@@ -197,8 +247,7 @@ fn apps_page(vm: &AppsVm, cx: &PageCx, explain: &Explain, out: &mut Vec<AnyEleme
 const ICON_SIZE: f32 = 32.0;
 
 /// A program: its icon, name and windows, Open, and whether it is in the launcher.
-fn program_row(vm: &ProgramVm, cx: &PageCx) -> Div {
-    let p = cx.p;
+fn program_row(vm: &ProgramVm, p: &Palette, emit: &SharedEmit) -> Div {
     let icon: AnyElement = match &vm.icon {
         Some(image) => {
             img(image.clone()).size(px(ICON_SIZE)).object_fit(ObjectFit::Contain).into_any_element()
@@ -215,20 +264,27 @@ fn program_row(vm: &ProgramVm, cx: &PageCx) -> Div {
             .child(vm.name.chars().next().map(String::from).unwrap_or_default())
             .into_any_element(),
     };
+    let open_emit = Rc::clone(emit);
+    let open_id = vm.id.clone();
     let open = clickable_btn(
         SharedString::from(format!("app-open-{}", vm.id)),
         if vm.opening { "Opening..." } else { "Open" },
         BtnKind::Secondary,
         vm.can_open && !vm.opening,
         p,
-        cx.on(act(DevicesAction::OpenApp(vm.id.clone()))),
+        move |_, w, cx| open_emit(act(DevicesAction::OpenApp(open_id.clone())), w, cx),
     );
+    let launcher_emit = Rc::clone(emit);
+    let launcher_id = vm.id.clone();
+    let next_in_launcher = !vm.in_launcher;
     let launcher = toggle_switch(
         SharedString::from(format!("app-launcher-{}", vm.id)),
         vm.in_launcher,
         true,
         p,
-        cx.on(act(DevicesAction::Launcher(vm.id.clone(), !vm.in_launcher))),
+        move |_, w, cx| {
+            launcher_emit(act(DevicesAction::Launcher(launcher_id.clone(), next_in_launcher)), w, cx)
+        },
     );
     div()
         .w_full()

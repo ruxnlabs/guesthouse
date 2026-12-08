@@ -329,16 +329,27 @@ impl App {
 /// is open (`models` holds its channel while it is).
 pub fn run(mut app: App, inbox: Receiver<Message>, models: Arc<Mutex<Option<Sender<AppModel>>>>) {
     app.start();
+    let mut last_sent: Option<AppModel> = None;
     while let Ok(message) = inbox.recv() {
+        let mut opened = matches!(message, Message::WindowOpened);
         app.update(message);
         while let Ok(more) = inbox.try_recv() {
+            opened |= matches!(more, Message::WindowOpened);
             app.update(more);
+        }
+        if opened {
+            last_sent = None;
         }
         if app.window.open || app.window.asked {
             let model = crate::view_model::build(&app);
-            if let Some(window) = models.lock().ok().and_then(|slot| slot.clone()) {
-                let _ = window.send(model);
+            if last_sent.as_ref() != Some(&model)
+                && let Some(window) = models.lock().ok().and_then(|slot| slot.clone())
+                && window.send(model.clone()).is_ok()
+            {
+                last_sent = Some(model);
             }
+        } else {
+            last_sent = None;
         }
         if app.done {
             break;

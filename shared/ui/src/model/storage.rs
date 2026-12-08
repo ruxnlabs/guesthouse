@@ -1,7 +1,7 @@
 //! A machine's disk, shared folders, snapshots and physical drive.
 
 /// Host folder shared with a guest.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SharedFolderVm {
     pub index: usize,
     pub name: String,
@@ -10,7 +10,7 @@ pub struct SharedFolderVm {
 }
 
 /// Machine disk snapshot metadata.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotVm {
     pub name: String,
     pub created_label: String,
@@ -18,7 +18,7 @@ pub struct SnapshotVm {
 }
 
 /// Storage, disk capacity/location, shared folders, and snapshot state for a machine.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StorageVm {
     pub can_edit: bool,
     pub dirty: bool,

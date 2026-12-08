@@ -318,10 +318,10 @@ pub fn run_window(launch: WindowLaunch) {
                         if let Some(next_model) = latest {
                             let _ = cx.update(|window, app| {
                                 entity.update(app, |view, view_cx| {
-                                    view.apply_model(next_model, window, view_cx);
-                                    view_cx.notify();
+                                    if view.apply_model(next_model, window, view_cx) {
+                                        view_cx.notify();
+                                    }
                                 });
-                                window.refresh();
                             });
                         }
 

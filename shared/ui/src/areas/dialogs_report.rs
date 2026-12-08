@@ -9,9 +9,39 @@ use crate::components::{BtnKind, clickable_btn, copy_line, notice_banner, settin
 use crate::model::UiAction;
 use crate::text_input::TextFieldId;
 use gpui::{
-    Div, InteractiveElement, IntoElement, ParentElement, Stateful, StatefulInteractiveElement, Styled, div,
-    px,
+    AnyElement, Div, InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement, Stateful,
+    StatefulInteractiveElement, Styled, div, list, px,
 };
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// Reports longer than this render inside a virtualized viewport so scrolling the modal stays fast.
+const VIRTUAL_REPORT_LINES: usize = 24;
+
+#[derive(Default)]
+struct ReportLinesCache {
+    text: String,
+    lines: Arc<Vec<String>>,
+}
+
+thread_local! {
+    static REPORT_CACHE: RefCell<ReportLinesCache> = RefCell::new(ReportLinesCache::default());
+    static REPORT_LIST: RefCell<ListState> = RefCell::new(ListState::new(0, ListAlignment::Top, px(80.0)));
+}
+
+fn cached_report_lines(text: &str) -> (Arc<Vec<String>>, bool) {
+    REPORT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.text == text {
+            return (Arc::clone(&cache.lines), false);
+        }
+        cache.text.clear();
+        cache.text.push_str(text);
+        cache.lines = Arc::new(text.lines().map(str::to_owned).collect());
+        (Arc::clone(&cache.lines), true)
+    })
+}
 
 const SERIAL_NOTE: &str = "What Windows or Linux wrote to its serial port. Turned off, the app's log can still \
                            hold a few of the guest's answers to the app's own scripts.";
@@ -64,6 +94,61 @@ pub(super) fn report(report: &ReportSheetVm, cx: &PageCx) -> Stateful<Div> {
     });
     let kinds =
         cx.choices("rep-kind", &report.kinds, report.kind, open, |n| act(DialogsAction::ReportKind(n)));
+    let (report_lines, changed) = cached_report_lines(&report.contents);
+    let preview: AnyElement = if report_lines.len() > VIRTUAL_REPORT_LINES {
+        if changed {
+            REPORT_LIST.with(|state| state.borrow().reset(report_lines.len()));
+        } else {
+            REPORT_LIST.with(|state| {
+                let state = state.borrow();
+                if state.item_count() != report_lines.len() {
+                    state.reset(report_lines.len());
+                }
+            });
+        }
+        let list_state = REPORT_LIST.with(|state| state.borrow().clone());
+        let list_lines = Arc::clone(&report_lines);
+        let emit = cx.emitter();
+        let palette = *p;
+        div()
+            .id("rep-contents-scroll")
+            .h(px(220.0))
+            .w_full()
+            .overflow_hidden()
+            .rounded(px(8.0))
+            .bg(p.surface0)
+            .p(px(10.0))
+            .font_family(crate::theme::monospace_family())
+            .text_size(px(11.5))
+            .text_color(p.subtext)
+            .child(
+                list(list_state, move |ix, _, _| {
+                    let line = &list_lines[ix];
+                    let copied = line.clone();
+                    let emit_line = Rc::clone(&emit);
+                    copy_line(("report-line", ix), line, &palette, move |_, w, cx| {
+                        emit_line(UiAction::CopyText(copied.clone()), w, cx)
+                    })
+                    .into_any_element()
+                })
+                .size_full(),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .rounded(px(8.0))
+            .bg(p.surface0)
+            .p(px(10.0))
+            .font_family(crate::theme::monospace_family())
+            .text_size(px(11.5))
+            .text_color(p.subtext)
+            .children(report_lines.iter().enumerate().map(|(n, line)| {
+                copy_line(("report-line", n), line, p, cx.on(UiAction::CopyText(line.clone())))
+            }))
+            .into_any_element()
+    };
+    let copy_lines = Arc::clone(&report_lines);
+    let emit_copy = cx.emitter();
     body = body
         .child(chosen("Machine", machines))
         .child(chosen("Kind of Problem", kinds))
@@ -94,20 +179,9 @@ pub(super) fn report(report: &ReportSheetVm, cx: &PageCx) -> Stateful<Div> {
             BtnKind::Secondary,
             !report.contents.is_empty(),
             p,
-            cx.on(UiAction::CopyText(report.contents.clone())),
+            move |_, w, cx| emit_copy(UiAction::CopyText(copy_lines.join("\n")), w, cx),
         )))
-        .child(
-            div()
-                .rounded(px(8.0))
-                .bg(p.surface0)
-                .p(px(10.0))
-                .font_family(crate::theme::monospace_family())
-                .text_size(px(11.5))
-                .text_color(p.subtext)
-                .children(report.contents.lines().enumerate().map(|(n, line)| {
-                    copy_line(("report-line", n), line, p, cx.on(UiAction::CopyText(line.to_owned())))
-                })),
-        );
+        .child(preview);
     let mut footer = div().w_full().flex().flex_wrap().justify_end().gap(px(8.0));
     match &report.saved {
         None => {

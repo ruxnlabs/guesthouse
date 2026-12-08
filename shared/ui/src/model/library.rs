@@ -62,7 +62,7 @@ impl MachineStatus {
 
 /// Embedded Win32 RDP console window status for a machine. A host without one leaves
 /// `MachineVm::console` empty, and Overview shows no Console row.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConsoleVm {
     pub open: bool,
     pub can_open: bool,
@@ -72,7 +72,7 @@ pub struct ConsoleVm {
 }
 
 /// Guest sign-in credentials displayed on Overview when requested.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CredentialsVm {
     pub user: String,
     pub password: String,
@@ -135,7 +135,7 @@ pub struct InstallProgressVm {
 }
 
 /// Complete view state for one virtual machine.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MachineVm {
     /// What the host knows the machine by, which two machines never share. The window selects and
     /// acts on a machine by `key()`, never by its name, which is only shown. The Windows app leaves

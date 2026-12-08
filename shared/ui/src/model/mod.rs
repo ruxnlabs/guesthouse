@@ -33,7 +33,7 @@ use crate::areas::AppAreas;
 use crate::theme::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
 
 /// Complete root snapshot pushed from the backend into the GPUI view.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppModel {
     pub title_version: String,
     pub sidebar_open: bool,

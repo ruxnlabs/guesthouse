@@ -7,10 +7,12 @@ use super::{group_title, sheet};
 use crate::components::{BtnKind, DivWhenExt, clickable_btn, copy_line};
 use crate::model::UiAction;
 use gpui::{
-    AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, ScrollHandle, Stateful,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement,
+    Stateful, StatefulInteractiveElement, Styled, div, list, px,
 };
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
 
 const WHAT_IT_IS: &str = "Runs VMs that use this PC's GPU while the PC keeps using it too: Windows, Linux, Android \
                           and macOS, on NVIDIA, AMD and Intel cards. Some of these are still previews.";
@@ -19,11 +21,75 @@ const MARKS: &str = "Windows, macOS, Android and the cards' names are trademarks
                      made or endorsed by Microsoft, Apple, Google, NVIDIA, AMD or Intel.";
 /// The most of the log's end that is drawn, as one line each.
 const LOG_LINES: usize = 1000;
+/// Extra vertical pixels rendered above and below the visible log viewport while scrolling.
+const LOG_OVERDRAW: f32 = 120.0;
+
+/// Cached split of the last `LOG_LINES` lines so scrolling never re-splits or re-joins the log.
+struct LogLineCache {
+    read: u64,
+    len: usize,
+    head: [u8; 64],
+    tail: [u8; 64],
+    lines: Arc<Vec<String>>,
+}
+
+impl Default for LogLineCache {
+    fn default() -> Self {
+        Self { read: 0, len: 0, head: [0; 64], tail: [0; 64], lines: Arc::new(Vec::new()) }
+    }
+}
+
+impl LogLineCache {
+    fn fingerprint(text: &str) -> (usize, [u8; 64], [u8; 64]) {
+        let bytes = text.as_bytes();
+        let mut head = [0u8; 64];
+        let mut tail = [0u8; 64];
+        let head_len = bytes.len().min(64);
+        head[..head_len].copy_from_slice(&bytes[..head_len]);
+        let tail_start = bytes.len().saturating_sub(64);
+        let tail_len = bytes.len() - tail_start;
+        tail[..tail_len].copy_from_slice(&bytes[tail_start..]);
+        (bytes.len(), head, tail)
+    }
+
+    fn lines(&mut self, read: u64, text: &str) -> (Arc<Vec<String>>, bool) {
+        let (len, head, tail) = Self::fingerprint(text);
+        if self.read == read && self.len == len && self.head == head && self.tail == tail {
+            return (Arc::clone(&self.lines), false);
+        }
+        let all: Vec<&str> = text.lines().collect();
+        let shown: Vec<String> =
+            all[all.len().saturating_sub(LOG_LINES)..].iter().map(|line| (*line).to_owned()).collect();
+        self.read = read;
+        self.len = len;
+        self.head = head;
+        self.tail = tail;
+        self.lines = Arc::new(shown);
+        (Arc::clone(&self.lines), true)
+    }
+}
 
 thread_local! {
-    /// The log's scroll, kept between frames so it can be sent to the end once per read.
-    static LOG_SCROLL: RefCell<ScrollHandle> = RefCell::new(ScrollHandle::new());
-    static LOG_SCROLLED_FOR: Cell<u64> = const { Cell::new(0) };
+    /// Virtualized log list state, aligned to the bottom so each new read opens at the end.
+    static LOG_LIST: RefCell<ListState> =
+        RefCell::new(ListState::new(0, ListAlignment::Bottom, px(LOG_OVERDRAW)));
+    static LOG_CACHE: RefCell<LogLineCache> = RefCell::new(LogLineCache::default());
+    static ABOUT_ICON: RefCell<Option<(usize, usize, Arc<gpui::Image>)>> = const { RefCell::new(None) };
+}
+
+fn cached_svg_icon(svg: &'static [u8]) -> Arc<gpui::Image> {
+    let key = (svg.as_ptr() as usize, svg.len());
+    ABOUT_ICON.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some((ptr, len, image)) = slot.as_ref()
+            && (*ptr, *len) == key
+        {
+            return Arc::clone(image);
+        }
+        let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, svg.to_vec()));
+        *slot = Some((key.0, key.1, Arc::clone(&image)));
+        image
+    })
 }
 
 fn centred(text: &str) -> Div {
@@ -50,10 +116,7 @@ pub(super) fn about(about: &AboutVm, cx: &PageCx) -> Stateful<Div> {
         .flex_col()
         .items_center()
         .gap(px(12.0))
-        .children(about.icon_svg.map(|svg| {
-            let icon = std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, svg.to_vec()));
-            gpui::img(icon).size(px(96.0))
-        }))
+        .children(about.icon_svg.map(|svg| gpui::img(cached_svg_icon(svg)).size(px(96.0))))
         .child(centred("Guesthouse").text_size(px(26.0)).font_weight(FontWeight::BOLD).text_color(p.text))
         .child(centred(&about.version).text_size(px(13.0)).text_color(p.muted))
         .child(centred(WHAT_IT_IS).text_size(px(13.5)).text_color(p.text))
@@ -73,46 +136,60 @@ pub(super) fn about(about: &AboutVm, cx: &PageCx) -> Stateful<Div> {
 
 pub(super) fn log(log: &LogVm, cx: &PageCx) -> Stateful<Div> {
     let p = cx.p;
-    let scroll = LOG_SCROLL.with(|handle| handle.borrow().clone());
-    if log.text.is_some() && LOG_SCROLLED_FOR.with(Cell::get) != log.read {
-        LOG_SCROLLED_FOR.with(|read| read.set(log.read));
-        scroll.scroll_to_bottom();
-    }
-    let shown: Vec<&str> = match log.text.as_deref() {
-        Some(text) => {
-            let all: Vec<&str> = text.lines().collect();
-            all[all.len().saturating_sub(LOG_LINES)..].to_vec()
+    let shown: Option<Arc<Vec<String>>> = match log.text.as_deref() {
+        Some(text) if !text.is_empty() => {
+            let (lines, changed) = LOG_CACHE.with(|cache| cache.borrow_mut().lines(log.read, text));
+            if changed {
+                LOG_LIST.with(|state| state.borrow().reset(lines.len()));
+            } else {
+                LOG_LIST.with(|state| {
+                    let state = state.borrow();
+                    if state.item_count() != lines.len() {
+                        state.reset(lines.len());
+                    }
+                });
+            }
+            Some(lines)
         }
-        None => Vec::new(),
+        _ => None,
     };
-    // A click on a line copies it; Copy copies what is shown.
-    let lines: Vec<AnyElement> = match log.text.as_deref() {
-        None => vec![div().child("Reading the log…").into_any_element()],
-        Some("") => vec![div().child("The log is empty.").into_any_element()],
-        Some(_) => shown
-            .iter()
-            .enumerate()
-            .map(|(n, line)| {
-                copy_line(("log-line", n), line, p, cx.on(UiAction::CopyText((*line).to_owned())))
-                    .into_any_element()
+    // A click on a line copies it; Copy joins what is shown lazily on click.
+    let body: AnyElement = match (&log.text, &shown) {
+        (None, _) => div().child("Reading the log…").into_any_element(),
+        (Some(_), None) => div().child("The log is empty.").into_any_element(),
+        (Some(_), Some(lines)) => {
+            let list_state = LOG_LIST.with(|state| state.borrow().clone());
+            let list_lines = Arc::clone(lines);
+            let emit = cx.emitter();
+            let palette = *p;
+            list(list_state, move |ix, _, _| {
+                let line = &list_lines[ix];
+                let copied = line.clone();
+                let emit_line = Rc::clone(&emit);
+                copy_line(("log-line", ix), line, &palette, move |_, w, cx| {
+                    emit_line(UiAction::CopyText(copied.clone()), w, cx)
+                })
+                .into_any_element()
             })
-            .collect(),
+            .size_full()
+            .into_any_element()
+        }
     };
-    let copy_all = shown.join("\n");
     let text = div()
         .id("log-text")
         .h(px(440.0))
         .w_full()
-        .overflow_y_scroll()
-        .overflow_x_hidden()
-        .track_scroll(&scroll)
+        .overflow_hidden()
         .rounded(px(8.0))
         .bg(p.surface0)
         .p(px(12.0))
         .font_family(crate::theme::monospace_family())
         .text_size(px(11.5))
         .text_color(p.text)
-        .children(lines);
+        .child(body);
+    let has_lines = shown.as_ref().is_some_and(|lines| !lines.is_empty());
+    let copy_lines = shown;
+    let emit_copy = cx.emitter();
     let under_title = div()
         .w_full()
         .flex()
@@ -124,14 +201,15 @@ pub(super) fn log(log: &LogVm, cx: &PageCx) -> Stateful<Div> {
             div()
                 .flex()
                 .gap(px(8.0))
-                .when(!copy_all.is_empty(), |row| {
+                .when(has_lines, |row| {
+                    let lines = copy_lines.expect("checked non-empty");
                     row.child(clickable_btn(
                         "log-copy",
                         "Copy",
                         BtnKind::Secondary,
                         true,
                         p,
-                        cx.on(UiAction::CopyText(copy_all.clone())),
+                        move |_, w, cx| emit_copy(UiAction::CopyText(lines.join("\n")), w, cx),
                     ))
                 })
                 .child(clickable_btn(
@@ -180,4 +258,39 @@ pub(super) fn shortcuts(keys: &ShortcutsVm, cx: &PageCx) -> Stateful<Div> {
         }
     }
     sheet("dlg-keys", "Keyboard Shortcuts", 480.0, cx).child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_cache_reuses_arc_and_caps_to_last_lines() {
+        let mut cache = LogLineCache::default();
+        let text: String = (0..1500).map(|n| format!("line-{n:04}\n")).collect();
+        let (first, changed) = cache.lines(1, &text);
+        assert!(changed);
+        assert_eq!(first.len(), LOG_LINES);
+        assert_eq!(first[0], "line-0500");
+        assert_eq!(first[LOG_LINES - 1], "line-1499");
+
+        // Same read and content reuses the cached Arc without re-splitting.
+        let (second, changed) = cache.lines(1, &text);
+        assert!(!changed);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // A new read refreshes the cache.
+        let (third, changed) = cache.lines(2, &text);
+        assert!(changed);
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(third.len(), LOG_LINES);
+    }
+
+    #[test]
+    fn about_svg_icon_is_cached_by_static_slice() {
+        const SVG: &[u8] = b"<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/>";
+        let a = cached_svg_icon(SVG);
+        let b = cached_svg_icon(SVG);
+        assert!(Arc::ptr_eq(&a, &b));
+    }
 }

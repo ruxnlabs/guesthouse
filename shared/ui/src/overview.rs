@@ -1,5 +1,6 @@
 //! Overview tab showing the hero status card, 4 summary tiles, and live activity log.
 
+use crate::areas::SharedEmit;
 use crate::areas::dialogs::{DialogsAction, MacUiAction};
 use crate::components::{
     BtnKind, DivWhenExt, card, card_header, clickable_btn, notice_banner, pill_badge, setting_row,
@@ -7,9 +8,50 @@ use crate::components::{
 use crate::model::{AppModel, ConsoleVm, MachineStatus, MachineVm, ResourceMonitorVm, UiAction};
 use crate::theme::{Palette, with_alpha};
 use gpui::{
-    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, div, img, px, rgba,
+    CursorStyle, Div, FontWeight, InteractiveElement, IntoElement, ListAlignment, ListState, ObjectFit,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img, list, px, rgba,
 };
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// Activity logs longer than this use a virtualized list so scrolling Overview stays cheap.
+const VIRTUAL_ACTIVITY_LINES: usize = 12;
+
+struct ActivityLogCache {
+    machine_id: String,
+    lines: Arc<Vec<String>>,
+    list: ListState,
+}
+
+impl Default for ActivityLogCache {
+    fn default() -> Self {
+        Self {
+            machine_id: String::new(),
+            lines: Arc::new(Vec::new()),
+            list: ListState::new(0, ListAlignment::Top, px(80.0)),
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVITY_LOG: RefCell<ActivityLogCache> = RefCell::new(ActivityLogCache::default());
+}
+
+fn cached_activity_lines(machine_id: &str, lines: &[String]) -> (Arc<Vec<String>>, ListState) {
+    ACTIVITY_LOG.with(|slot| {
+        let mut cache = slot.borrow_mut();
+        if cache.machine_id != machine_id || cache.lines.as_slice() != lines {
+            cache.machine_id.clear();
+            cache.machine_id.push_str(machine_id);
+            cache.lines = Arc::new(lines.to_vec());
+            cache.list.reset(cache.lines.len());
+        } else if cache.list.item_count() != cache.lines.len() {
+            cache.list.reset(cache.lines.len());
+        }
+        (Arc::clone(&cache.lines), cache.list.clone())
+    })
+}
 
 fn stat_tile(label: &str, value: &str, detail: &str, p: &Palette) -> Div {
     div()
@@ -128,52 +170,104 @@ pub fn render_overview(
         ));
     }
 
-    let mut log_body = div()
-        .id("activity-log-scroll")
-        .w_full()
-        .min_w_0()
-        .h(px(200.0))
-        .overflow_y_scroll()
-        .overflow_x_hidden()
-        .rounded(px(8.0))
-        .bg(p.well_bg)
-        .border_1()
-        .border_color(p.border)
-        .p(px(12.0))
-        .flex()
-        .flex_col()
-        .gap(px(4.0));
+    let cached_activity =
+        (!m.activity_lines.is_empty()).then(|| cached_activity_lines(m.key(), &m.activity_lines));
 
-    if m.activity_lines.is_empty() {
-        log_body = log_body
-            .child(div().text_size(px(12.0)).text_color(p.muted).child("No recent machine activity yet."));
-    } else {
-        // A click on a line copies it; Copy in the header copies them all.
-        for (n, line) in m.activity_lines.iter().enumerate() {
-            let e_line = emit_clone();
-            let copied = line.clone();
-            log_body = log_body.child(
-                crate::components::copy_line(("activity-line", n), line, p, move |_, w, cx| {
-                    e_line(UiAction::CopyText(copied.clone()), w, cx)
-                })
-                .text_size(px(12.0))
-                .text_color(p.text),
-            );
+    let log_body = if let Some((lines, list_state)) = &cached_activity {
+        if lines.len() > VIRTUAL_ACTIVITY_LINES {
+            let list_lines = Arc::clone(lines);
+            let e_base = emit_clone();
+            let emit: SharedEmit = Rc::new(move |action, w, cx| e_base(action, w, cx));
+            let palette = *p;
+            div()
+                .id("activity-log-scroll")
+                .w_full()
+                .min_w_0()
+                .h(px(200.0))
+                .overflow_hidden()
+                .rounded(px(8.0))
+                .bg(p.well_bg)
+                .border_1()
+                .border_color(p.border)
+                .p(px(12.0))
+                .child(
+                    list(list_state.clone(), move |ix, _, _| {
+                        let line = &list_lines[ix];
+                        let copied = line.clone();
+                        let emit_line = Rc::clone(&emit);
+                        crate::components::copy_line(
+                            ("activity-line", ix),
+                            line,
+                            &palette,
+                            move |_, w, cx| emit_line(UiAction::CopyText(copied.clone()), w, cx),
+                        )
+                        .mb(px(4.0))
+                        .text_size(px(12.0))
+                        .text_color(palette.text)
+                        .into_any_element()
+                    })
+                    .size_full(),
+                )
+        } else {
+            let mut body = div()
+                .id("activity-log-scroll")
+                .w_full()
+                .min_w_0()
+                .h(px(200.0))
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .rounded(px(8.0))
+                .bg(p.well_bg)
+                .border_1()
+                .border_color(p.border)
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
+            // A click on a line copies it; Copy in the header copies them all.
+            for (n, line) in lines.iter().enumerate() {
+                let e_line = emit_clone();
+                let copied = line.clone();
+                body = body.child(
+                    crate::components::copy_line(("activity-line", n), line, p, move |_, w, cx| {
+                        e_line(UiAction::CopyText(copied.clone()), w, cx)
+                    })
+                    .text_size(px(12.0))
+                    .text_color(p.text),
+                );
+            }
+            body
         }
-    }
+    } else {
+        div()
+            .id("activity-log-scroll")
+            .w_full()
+            .min_w_0()
+            .h(px(200.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .rounded(px(8.0))
+            .bg(p.well_bg)
+            .border_1()
+            .border_color(p.border)
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(div().text_size(px(12.0)).text_color(p.muted).child("No recent machine activity yet."))
+    };
 
     let e_watch = emit_clone();
     let mut act_right = div().flex().items_center().gap(px(8.0));
-    if !m.activity_lines.is_empty() {
+    if let Some((lines, _)) = cached_activity {
         let e_all = emit_clone();
-        let all = m.activity_lines.join("\n");
         act_right = act_right.child(clickable_btn(
             "ov-copy-log",
             "Copy",
             BtnKind::Secondary,
             true,
             p,
-            move |_, w, cx| e_all(UiAction::CopyText(all.clone()), w, cx),
+            move |_, w, cx| e_all(UiAction::CopyText(lines.join("\n")), w, cx),
         ));
     }
     if m.log_problem_count > 0 {

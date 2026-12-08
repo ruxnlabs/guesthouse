@@ -1,7 +1,7 @@
 //! A machine's network and its port forwards.
 
 /// Single port-forwarding rule in Network settings.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PortForwardVm {
     pub id: String,
     pub protocol: String,
@@ -10,7 +10,7 @@ pub struct PortForwardVm {
 }
 
 /// Network mode and port forwarding state for a machine.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetworkDraftVm {
     pub enabled: bool,
     pub selected_mode: String,

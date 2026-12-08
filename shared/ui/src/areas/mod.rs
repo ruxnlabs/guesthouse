@@ -25,6 +25,7 @@ use gpui::{
     AnyElement, App, ClickEvent, CursorStyle, Div, InteractiveElement, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// What the machine-level areas show for one machine, in `MachineVm::areas`.
@@ -45,6 +46,8 @@ pub struct AppAreas {
 
 /// How a click reaches the window's handler.
 pub(crate) type Emit = Box<dyn Fn(UiAction, &mut Window, &mut App)>;
+/// A reference-counted emitter for virtualized list item closures on the UI thread.
+pub(crate) type SharedEmit = Rc<dyn Fn(UiAction, &mut Window, &mut App)>;
 /// What focusing a text field does.
 pub(crate) type OnFocus = Arc<dyn Fn(TextFieldId, &mut Window, &mut App)>;
 
@@ -62,6 +65,12 @@ impl PageCx<'_> {
     pub fn on(&self, action: UiAction) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         let emit = (self.emit)();
         move |_, window, cx| emit(action.clone(), window, cx)
+    }
+
+    /// A shared action emitter for virtualized list item closures, which outlive `PageCx`.
+    pub(crate) fn emitter(&self) -> SharedEmit {
+        let emit = (self.emit)();
+        Rc::new(move |action, window, cx| emit(action, window, cx))
     }
 
     /// A row of chips, one per label, the `chosen` one marked; a click on another sends

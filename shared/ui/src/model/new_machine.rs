@@ -1,7 +1,7 @@
 //! The New Machine dialog.
 
 /// Selectable OS option in the New Machine dialog.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NewSystemOption {
     pub id: String,
     pub label: String,
@@ -10,7 +10,7 @@ pub struct NewSystemOption {
 }
 
 /// Single partition on a physical host drive.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DrivePartitionVm {
     pub number: u32,
     pub label: String,
@@ -19,7 +19,7 @@ pub struct DrivePartitionVm {
 }
 
 /// Detected host physical drive available for Drive machines.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DriveOptionVm {
     pub drive: u32,
     pub label: String,
@@ -29,7 +29,7 @@ pub struct DriveOptionVm {
 }
 
 /// New Machine modal state with full parity for Windows, Linux distros, ISOs, and drives.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NewMachineVm {
     pub open: bool,
     pub name: String,

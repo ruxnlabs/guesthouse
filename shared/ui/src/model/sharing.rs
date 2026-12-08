@@ -1,7 +1,7 @@
 //! Remote View and MCP access for a machine.
 
 /// Paired Remote View device and its per-capability permissions.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RemoteDeviceVm {
     pub fingerprint: String,
     pub name: String,
@@ -11,7 +11,7 @@ pub struct RemoteDeviceVm {
 }
 
 /// Remote View and MCP access settings for a machine.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SharingVm {
     pub rv_enabled: bool,
     pub rv_toggle_enabled: bool,

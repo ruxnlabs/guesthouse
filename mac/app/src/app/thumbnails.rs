@@ -4,11 +4,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::thread;
 
 use guesthouse_core::tools;
 use guesthouse_mcp_core::encode::{EncodeOptions, FrameView, PixelFormat, encode_screenshot};
+use guesthouse_ui::{UiImage, png_image};
 
 use crate::app::message::AppMsg;
 
@@ -106,11 +108,15 @@ pub(crate) fn decode_rmfs_to_png(raw: &[u8]) -> Result<Vec<u8>, String> {
     Ok(encoded.bytes)
 }
 
-pub fn apply_batch(cache: &mut HashMap<String, Vec<u8>>, batch: Vec<(String, Vec<u8>)>) -> bool {
+pub fn apply_batch(
+    cache: &mut HashMap<String, (Vec<u8>, Arc<UiImage>)>,
+    batch: Vec<(String, Vec<u8>)>,
+) -> bool {
     let mut changed = false;
     for (id, bytes) in batch {
-        if cache.get(&id).is_none_or(|prev| prev != &bytes) {
-            cache.insert(id, bytes);
+        if cache.get(&id).is_none_or(|(prev, _)| prev != &bytes) {
+            let image = png_image(bytes.clone());
+            cache.insert(id, (bytes, image));
             changed = true;
         }
     }

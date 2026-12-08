@@ -128,12 +128,16 @@ impl GuesthouseView {
     }
 
     /// Replaces the displayed snapshot while preserving in-progress text field buffers.
-    pub fn apply_model(&mut self, next: AppModel, window: &mut Window, cx: &mut Context<Self>) {
+    /// Returns `true` when the displayed model or active text editor changed and needs a redraw.
+    pub fn apply_model(&mut self, next: AppModel, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut next = self.tidy_model(next);
         if next.should_close {
             window.remove_window();
-            return;
+            return false;
         }
+        let prev_active_field = self.active_field;
+        let prev_edit_text = self.active_field.map(|_| self.edit.text.clone());
+
         if next.attention != self.model.attention {
             window.activate_window();
         }
@@ -198,7 +202,13 @@ impl GuesthouseView {
             self.choose_paths(request.clone(), parent_of(window), cx);
         }
 
+        let edit_changed = self.active_field != prev_active_field
+            || prev_edit_text.as_deref() != self.active_field.map(|_| self.edit.text.as_str());
+        if next == self.model && !edit_changed {
+            return false;
+        }
         self.model = next;
+        true
     }
 
     /// Opens the desktop's chooser for `request` over `parent`, and tells the host what was chosen. On

@@ -23,7 +23,7 @@ use guesthouse_core::security::{self, SecurityStatus};
 use guesthouse_core::store::{self, Machine};
 use guesthouse_core::telemetry::{self, TelemetrySnapshot};
 use guesthouse_core::tools::{self, Places, Tool};
-use guesthouse_ui::{AppModel, DialogVm, PathRequest, TabId};
+use guesthouse_ui::{AppModel, DialogVm, PathRequest, TabId, UiImage};
 
 use self::message::{AppMsg, CachedDriverInfo};
 use self::screen::ScreenManager;
@@ -79,7 +79,7 @@ pub struct App {
     pub agent_connected: bool,
     pub agent_needs_approval: bool,
     pub agent_error: Option<String>,
-    pub thumbnails: HashMap<String, Vec<u8>>,
+    pub thumbnails: HashMap<String, (Vec<u8>, Arc<UiImage>)>,
     pub driver_cache: HashMap<String, CachedDriverInfo>,
     pub security_cache: HashMap<String, SecurityStatus>,
     pub telemetry: Option<TelemetrySnapshot>,

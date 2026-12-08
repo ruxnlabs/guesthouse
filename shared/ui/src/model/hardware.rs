@@ -1,7 +1,7 @@
 //! A machine's memory, processors, card and firmware switches.
 
 /// Editable compute, memory, firmware, and GPU configuration for a machine.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HardwareDraftVm {
     pub memory_gb: u32,
     pub memory_min_gb: u32,
