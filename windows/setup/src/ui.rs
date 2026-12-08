@@ -103,7 +103,7 @@ fn launch_window(start: Start) {
     Application::new().run(move |cx| {
         let (display_id, bounds) =
             window_placement::centered_window_bounds(gpui::Size::new(px(720.0), px(680.0)), cx);
-        let backdrop = BackdropMode::FrostedGlass.window_background();
+        let backdrop = guesthouse_ui::theme::window_background(BackdropMode::FrostedGlass);
         let initial = start.clone();
 
         cx.open_window(

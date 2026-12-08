@@ -147,7 +147,7 @@ impl GuesthouseView {
         if next.backdrop != self.last_backdrop {
             self.last_backdrop = next.backdrop;
             let shown = self.shown(next.backdrop);
-            window.set_background_appearance(shown.window_background());
+            window.set_background_appearance(crate::theme::window_background(shown));
             #[cfg(target_os = "macos")]
             if let Some(cb) = &self.on_backdrop {
                 cb(shown);
@@ -388,7 +388,7 @@ impl GuesthouseView {
                 self.model.backdrop = *b;
                 self.last_backdrop = *b;
                 let shown = self.shown(*b);
-                window.set_background_appearance(shown.window_background());
+                window.set_background_appearance(crate::theme::window_background(shown));
                 #[cfg(target_os = "macos")]
                 if let Some(cb) = &self.on_backdrop {
                     cb(shown);

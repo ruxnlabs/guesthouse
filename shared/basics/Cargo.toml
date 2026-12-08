@@ -9,7 +9,7 @@ license.workspace = true
 
 [dependencies]
 # A small JSON file written in one step, as every host keeps its records.
-serde = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [lints]

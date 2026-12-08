@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Instant;
 
 const HIDES: Situation = Situation { kept: false, fullscreen: false, has_picture: true, menu_open: false };
 

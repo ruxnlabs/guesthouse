@@ -44,7 +44,7 @@ pub fn run(start: Start) -> u8 {
         }
         let (display_id, bounds) =
             window_placement::centered_window_bounds(Size::new(px(WIDTH), px(HEIGHT)), cx);
-        let background = start.look.backdrop.window_background();
+        let background = guesthouse_ui::theme::window_background(start.look.backdrop);
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

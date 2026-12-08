@@ -209,7 +209,7 @@ pub fn run_window(launch: WindowLaunch) {
         let blur = desktop::blur_offered();
         #[cfg(not(target_os = "linux"))]
         let blur = true;
-        let backdrop = initial.backdrop.window_background();
+        let backdrop = theme::window_background(initial.backdrop);
         #[cfg(target_os = "macos")]
         let initial_backdrop = initial.backdrop;
         let initial_clone = initial.clone();

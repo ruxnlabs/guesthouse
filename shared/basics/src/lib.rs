@@ -10,6 +10,8 @@ pub mod json_file;
 pub mod json_lines;
 pub mod json_text;
 pub mod random;
+pub mod screen_bar;
 pub mod text;
+pub mod theme;
 pub mod window_state;
 pub mod words;
