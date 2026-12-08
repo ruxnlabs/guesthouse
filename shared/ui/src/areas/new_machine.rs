@@ -62,11 +62,23 @@ pub struct DriverRowVm {
     pub can_choose: bool,
 }
 
+/// A password: its `Debug` says only how long it is, so no print of the model shows it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Secret(pub String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Secret({} characters)", self.0.chars().count())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AccountVm {
     pub note: String,
     pub user: String,
-    pub password: String,
+    pub password: Secret,
+    /// The password shown as typed, by the field's Show.
+    pub revealed: bool,
     pub user_problem: Option<String>,
     pub password_problem: Option<String>,
 }
@@ -184,6 +196,7 @@ pub enum NewMachineAction {
     ChooseDriver,
     ToggleRemoteDesktop,
     ToggleSsh,
+    TogglePassword,
     ToggleLean,
     ShowLean,
     ToggleSkipScanning,
@@ -222,7 +235,7 @@ pub(crate) fn read_field(model: &AppModel, field: NewMachineField) -> String {
     match field {
         NewMachineField::Name => details.name.clone(),
         NewMachineField::User => account.map(|a| a.user.clone()).unwrap_or_default(),
-        NewMachineField::Password => account.map(|a| a.password.clone()).unwrap_or_default(),
+        NewMachineField::Password => account.map(|a| a.password.0.clone()).unwrap_or_default(),
     }
 }
 
@@ -233,12 +246,37 @@ pub(crate) fn write_field(model: &mut AppModel, field: NewMachineField, value: S
     match (field, details.account.as_mut()) {
         (NewMachineField::Name, _) => details.name = value,
         (NewMachineField::User, Some(account)) => account.user = value,
-        (NewMachineField::Password, Some(account)) => account.password = value,
+        (NewMachineField::Password, Some(account)) => account.password = Secret(value),
         _ => {}
     }
+}
+
+pub(crate) fn is_secret(field: NewMachineField) -> bool {
+    field == NewMachineField::Password
+}
+
+/// The password shows dots until its Show is pressed.
+pub(crate) fn is_masked(model: &AppModel, field: NewMachineField) -> bool {
+    is_secret(field)
+        && !details(model).and_then(|d| d.account.as_ref()).is_some_and(|account| account.revealed)
 }
 
 /// What Enter in a field asks for, if anything.
 pub(crate) fn submit(_field: NewMachineField) -> Option<UiAction> {
     Some(UiAction::NewMachine(NewMachineAction::Create))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_password_is_never_in_a_debug_print() {
+        let secret = Secret("hunter2".into());
+        assert_eq!(format!("{secret:?}"), "Secret(7 characters)");
+        assert!(crate::areas::is_secret(crate::text_input::TextFieldId::NewMachine(
+            NewMachineField::Password
+        )));
+        assert!(!crate::areas::is_secret(crate::text_input::TextFieldId::NewMachine(NewMachineField::User)));
+    }
 }

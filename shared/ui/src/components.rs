@@ -289,15 +289,31 @@ pub fn text_field_box(
     p: &Palette,
     on_focus: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
+    masked_field_box(id, field, value, placeholder, false, focus, p, on_focus)
+}
+
+/// `text_field_box`, with what is in it shown as dots when `masked`: a password's field.
+#[allow(clippy::too_many_arguments, reason = "text_field_box's, and whether it is masked")]
+pub(crate) fn masked_field_box(
+    id: impl Into<SharedString>,
+    field: TextFieldId,
+    value: &str,
+    placeholder: &str,
+    masked: bool,
+    focus: &FieldFocus,
+    p: &Palette,
+    on_focus: impl Fn(TextFieldId, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
     let focused = focus.active == Some(field);
     let border = if focused { p.accent } else { p.border_strong };
     // The focused field draws its line itself, with the caret, the selection and what an input
     // method is composing; the others show their value, or the placeholder.
     let text: AnyElement = match &focus.edit {
         Some((edit, view)) if focused => {
-            FieldText::new(edit.clone(), view.clone(), placeholder, p).into_any_element()
+            FieldText::new(edit.clone(), view.clone(), placeholder, p).masked(masked).into_any_element()
         }
         _ if value.is_empty() => placeholder.to_string().into_any_element(),
+        _ if masked => crate::text_field::dots(value).into_any_element(),
         _ => value.to_string().into_any_element(),
     };
 

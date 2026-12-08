@@ -119,7 +119,13 @@ pub fn run_if_asked() -> Option<ExitCode> {
     let app = Arc::new(Mutex::new(app));
     let (models, updates) = mpsc::channel();
     let on_action = Arc::new(move |action: UiAction| {
-        eprintln!("action: {action:?}");
+        match &action {
+            // A secret typed is never written in the log.
+            UiAction::TextChanged { field, .. } if guesthouse_ui::areas::is_secret(*field) => {
+                eprintln!("action: TextChanged {{ field: {field:?}, value: hidden }}")
+            }
+            _ => eprintln!("action: {action:?}"),
+        }
         if let Ok(mut app) = app.lock() {
             app.update(Message::Ui(action));
             let _ = models.send(crate::view_model::build(&app));

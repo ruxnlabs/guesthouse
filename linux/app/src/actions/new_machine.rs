@@ -180,6 +180,7 @@ pub fn act(app: &mut App, action: NewMachineAction) {
         }
         A::ToggleRemoteDesktop => dialog.remote_desktop = !dialog.remote_desktop,
         A::ToggleSsh => dialog.ssh = !dialog.ssh,
+        A::TogglePassword => dialog.show_password = !dialog.show_password,
         A::ToggleLean => {
             dialog.lean = !dialog.lean;
             dialog.lean_from_recipe = false;

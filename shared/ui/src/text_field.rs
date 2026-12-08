@@ -10,9 +10,9 @@ use crate::theme::Palette;
 use crate::view::GuesthouseView;
 use gpui::{
     App, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, GlobalElementId, Hsla, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun,
-    UTF16Selection, UnderlineStyle, Window, fill, point, px, relative, size,
+    EntityInputHandler, GlobalElementId, Hsla, InputHandler, IntoElement, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style,
+    TextRun, UTF16Selection, UnderlineStyle, Window, fill, point, px, relative, size,
 };
 use std::ops::Range;
 
@@ -25,16 +25,45 @@ pub(crate) struct FieldLayout {
     line: Option<ShapedLine>,
     /// How far the line is scrolled left to keep the caret in view.
     scroll: Pixels,
+    /// For a masked field, where each character of the text starts, and its end: the line drawn is
+    /// one dot a character, so its indices are the dots'.
+    starts: Option<Vec<usize>>,
+}
+
+/// What a masked field draws for each character.
+const DOT: char = '•';
+
+/// The dots a masked field shows for `text`.
+pub(crate) fn dots(text: &str) -> String {
+    text.chars().map(|_| DOT).collect()
+}
+
+/// Where each character of `text` starts, and its end.
+fn starts(text: &str) -> Vec<usize> {
+    text.char_indices().map(|(at, _)| at).chain([text.len()]).collect()
 }
 
 impl FieldLayout {
+    /// The drawn line's index for the text's index `at`.
+    fn drawn(&self, at: usize) -> usize {
+        match &self.starts {
+            Some(starts) => starts.partition_point(|start| *start < at) * DOT.len_utf8(),
+            None => at,
+        }
+    }
+
     fn x_for(&self, at: usize) -> Pixels {
+        let at = self.drawn(at);
         self.bounds.left() - self.scroll + self.line.as_ref().map_or(px(0.), |l| l.x_for_index(at))
     }
 
     fn index_for(&self, position: Point<Pixels>) -> usize {
         let x = position.x - self.bounds.left() + self.scroll;
-        self.line.as_ref().map_or(0, |l| l.closest_index_for_x(x))
+        let at = self.line.as_ref().map_or(0, |l| l.closest_index_for_x(x));
+        match &self.starts {
+            Some(starts) => starts[(at / DOT.len_utf8()).min(starts.len() - 1)],
+            None => at,
+        }
     }
 }
 
@@ -47,9 +76,15 @@ pub(crate) struct FieldText {
     muted: Hsla,
     caret: Hsla,
     selection: Hsla,
+    masked: bool,
 }
 
 impl FieldText {
+    /// Draws the text as dots, and keeps input methods out of it.
+    pub(crate) fn masked(self, masked: bool) -> Self {
+        Self { masked, ..self }
+    }
+
     pub(crate) fn new(edit: LineEdit, view: Entity<GuesthouseView>, placeholder: &str, p: &Palette) -> Self {
         let accent: Hsla = p.accent.into();
         Self {
@@ -60,6 +95,7 @@ impl FieldText {
             muted: p.muted.into(),
             caret: accent,
             selection: Hsla { a: 0.3, ..accent },
+            masked: false,
         }
     }
 }
@@ -118,6 +154,8 @@ impl Element for FieldText {
         let empty = edit.text.is_empty();
         let (shown, color) = if empty {
             (self.placeholder.clone(), self.muted)
+        } else if self.masked {
+            (SharedString::from(dots(&edit.text)), self.text)
         } else {
             (SharedString::from(edit.text.clone()), self.text)
         };
@@ -129,7 +167,7 @@ impl Element for FieldText {
             underline: None,
             strikethrough: None,
         };
-        let runs: Vec<TextRun> = match edit.marked.clone().filter(|_| !empty) {
+        let runs: Vec<TextRun> = match edit.marked.clone().filter(|_| !empty && !self.masked) {
             Some(marked) => {
                 let underline = UnderlineStyle { color: Some(color), thickness: px(1.), wavy: false };
                 [
@@ -148,7 +186,10 @@ impl Element for FieldText {
 
         // Scroll only as far as it takes to keep the caret in view, from where it was.
         let width = bounds.size.width;
-        let caret_x = if empty { px(0.) } else { line.x_for_index(edit.caret()) };
+        let starts = (self.masked && !empty).then(|| starts(&edit.text));
+        let drawn =
+            FieldLayout { bounds, line: None, scroll: px(0.), starts: starts.clone() }.drawn(edit.caret());
+        let caret_x = if empty { px(0.) } else { line.x_for_index(drawn) };
         let mut scroll = self.view.read(cx).field_layout.as_ref().map_or(px(0.), |l| l.scroll);
         if caret_x - scroll > width - px(2.) {
             scroll = caret_x - width + px(2.);
@@ -159,7 +200,7 @@ impl Element for FieldText {
         let overflow = if empty { px(0.) } else { (line.width - width + px(2.)).max(px(0.)) };
         scroll = scroll.min(overflow).max(px(0.));
 
-        let layout = FieldLayout { bounds, line: (!empty).then(|| line.clone()), scroll };
+        let layout = FieldLayout { bounds, line: (!empty).then(|| line.clone()), scroll, starts };
         let (selection, caret) = if edit.selection.is_empty() {
             let x = layout.x_for(edit.caret());
             (
@@ -188,7 +229,12 @@ impl Element for FieldText {
         cx: &mut App,
     ) {
         let focus_handle = self.view.read(cx).focus_handle.clone();
-        window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.view.clone()), cx);
+        let handler = ElementInputHandler::new(bounds, self.view.clone());
+        if self.masked {
+            window.handle_input(&focus_handle, Masked(handler), cx);
+        } else {
+            window.handle_input(&focus_handle, handler, cx);
+        }
 
         let origin = point(bounds.left() - prepainted.layout.scroll, bounds.top());
         let line_height = window.line_height();
@@ -350,5 +396,91 @@ impl EntityInputHandler for GuesthouseView {
     ) -> Option<usize> {
         let layout = self.field_layout.as_ref()?;
         layout.bounds.contains(&point).then(|| self.edit.utf16_of(layout.index_for(point)))
+    }
+}
+
+/// A masked field's input handler: typed text reaches the line, but an input method can neither read
+/// the text around the caret nor compose in it, as GTK keeps them out of a password entry.
+struct Masked(ElementInputHandler<GuesthouseView>);
+
+impl InputHandler for Masked {
+    fn selected_text_range(
+        &mut self,
+        ignore_disabled_input: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<UTF16Selection> {
+        self.0.selected_text_range(ignore_disabled_input, window, cx)
+    }
+
+    fn marked_text_range(&mut self, _window: &mut Window, _cx: &mut App) -> Option<Range<usize>> {
+        None
+    }
+
+    fn text_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<String> {
+        None
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        replacement_range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.0.replace_text_in_range(replacement_range, text, window, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range_utf16: Option<Range<usize>>,
+        _new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
+        self.0.unmark_text(window, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        self.0.bounds_for_range(range_utf16, window, cx)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<usize> {
+        self.0.character_index_for_point(point, window, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_masked_line_maps_each_character_to_its_dot() {
+        let text = "pä€x";
+        assert_eq!(dots(text), "••••");
+        let layout =
+            FieldLayout { bounds: Bounds::default(), line: None, scroll: px(0.), starts: Some(starts(text)) };
+        // p is one byte, ä two, € three; each dot is three.
+        assert_eq!([0, 1, 3, 6, 7].map(|at| layout.drawn(at)), [0, 3, 6, 9, 12]);
     }
 }

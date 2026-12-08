@@ -3,7 +3,9 @@
 
 use super::{bar, button, buttons, dim, group, heading, sheet};
 use crate::areas::PageCx;
-use crate::areas::new_machine::{DetailsVm, NewMachineAction, NewMachineDialogVm, NewMachineField, NumberVm};
+use crate::areas::new_machine::{
+    AccountVm, DetailsVm, NewMachineAction, NewMachineDialogVm, NewMachineField, NumberVm,
+};
 use crate::components::{BtnKind, setting_row, stepper, toggle_switch};
 use crate::text_input::TextFieldId;
 use gpui::{Div, IntoElement, ParentElement, Styled, div, px};
@@ -20,13 +22,7 @@ pub(super) fn page(dialog: &NewMachineDialogVm, details: &DetailsVm, cx: &PageCx
     if let Some(account) = &details.account {
         let rows = vec![
             field_row("User name", NewMachineField::User, &account.user, &account.user_problem, cx),
-            field_row(
-                "Password",
-                NewMachineField::Password,
-                &account.password,
-                &account.password_problem,
-                cx,
-            ),
+            password_row(account, cx),
         ];
         body = body.child(group(Some("Account"), &account.note, rows, cx));
     }
@@ -295,4 +291,18 @@ fn switch_with_show(
     let switch = toggle_switch(format!("nm-switch-{title}"), on, true, cx.p, cx.on(super::act(toggle)));
     let show = button(cx, format!("nm-show-{title}"), "Show", BtnKind::Secondary, true, show);
     setting_row(title, line, buttons([show, div().child(switch)]), cx.p)
+}
+
+/// The password as GTK's password row has it: dots, and Show or Hide beside them.
+fn password_row(account: &AccountVm, cx: &PageCx) -> Div {
+    let field = TextFieldId::NewMachine(NewMachineField::Password);
+    let input =
+        div().w(px(FIELD_WIDTH - 70.0)).child(cx.text_field("nm-password", field, &account.password.0, ""));
+    let label = if account.revealed { "Hide" } else { "Show" };
+    let show = button(cx, "nm-password-show", label, BtnKind::Ghost, true, NewMachineAction::TogglePassword);
+    // A fixed width, so the field stays put as Show turns to Hide.
+    let right = div().flex().items_center().gap(px(6.0)).child(input).child(div().w(px(56.0)).child(show));
+    let subtitle = account.password_problem.clone().unwrap_or_default();
+    let row = setting_row("Password", &subtitle, right.into_any_element(), cx.p);
+    if account.password_problem.is_some() { row.text_color(cx.p.red) } else { row }
 }

@@ -310,6 +310,8 @@ impl GuesthouseView {
             KeyEditOutcome::Ignored => return,
             KeyEditOutcome::Changed => self.commit_edit(cx),
             KeyEditOutcome::Moved => cx.notify(),
+            // A secret never leaves its field.
+            KeyEditOutcome::Copy(_) | KeyEditOutcome::Cut(_) if areas::is_secret(field) => {}
             KeyEditOutcome::Copy(text) => {
                 if !text.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
