@@ -14,6 +14,7 @@ use guesthouse_app_core::remote_access::Access;
 use guesthouse_app_core::tasks::State;
 use guesthouse_remote_view_core::share::{DeviceInfo, Permissions, ShareInfo, ShareState};
 use guesthouse_ui::TabId;
+use guesthouse_ui::areas::network::NetworkField;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STAGES: &[Stage] = &[
@@ -41,6 +42,19 @@ pub const STAGES: &[Stage] = &[
             .network
             .typed
             .insert(("w11".into(), guesthouse_ui::areas::network::NetworkField::ForwardHost), "8080".into());
+    }),
+    // Ubuntu runs with host port 8080 forwarded, which the row says as it is typed.
+    ("network-clash", |app| {
+        network(app, false);
+        app.areas.network.adding = Some(("w11".into(), Protocol::Tcp));
+        for (field, value) in [(NetworkField::ForwardHost, "8080"), (NetworkField::ForwardGuest, "80")] {
+            app.areas.network.typed.insert(("w11".into(), field), value.into());
+        }
+        let mut ubuntu = app.entry("ubuntu").expect("ubuntu").machine.clone();
+        ubuntu.forwards.push(guesthouse_app_core::network::Forward::new(Protocol::Tcp, 8080, 80));
+        if let Some(facts) = app.areas.network.facts.get_mut("w11") {
+            facts.beside = Some((vec![ubuntu], 1024));
+        }
     }),
     ("network-devices", |app| {
         network(app, false);

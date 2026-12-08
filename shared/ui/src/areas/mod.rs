@@ -146,6 +146,8 @@ pub mod place {
     /// Overview: the guest token (Network and sharing), then the machine's figures under its name,
     /// the GPU, the guest, and the Machine card.
     pub const OVERVIEW_TOKEN: u32 = 10;
+    /// The card's sharing, which GTK shows under the machine on its library page.
+    pub const OVERVIEW_CARD_SHARE: u32 = 15;
     pub const OVERVIEW_FIGURES: u32 = 20;
     pub const OVERVIEW_GPU: u32 = 30;
     pub const OVERVIEW_GUEST: u32 = 40;
@@ -155,6 +157,9 @@ pub mod place {
     pub const ADVANCED_GRAPHICS: u32 = 20;
     pub const ADVANCED_NETWORK: u32 = 30;
     pub const ADVANCED_SECURITY: u32 = 40;
+    /// Devices: Sharing, AI / MCP, then the USB card, which names no place.
+    pub const DEVICES_SHARING: u32 = 10;
+    pub const DEVICES_MCP: u32 = 20;
 }
 
 /// The cards the areas put on `tab` of machine `m`, in the places they name, else the areas' order.
@@ -163,8 +168,8 @@ pub(crate) fn machine_sections(tab: TabId, m: &MachineVm, cx: &PageCx) -> Vec<An
     display_view::sections(tab, &m.areas.display, cx, &mut cards);
     let mut out = Vec::new();
     storage_view::sections(tab, &m.areas.storage, cx, &mut out);
-    network_view::sections(tab, &m.areas.network, cx, &mut out);
     cards.unplaced(out);
+    network_view::sections(tab, &m.areas.network, cx, &mut cards);
     devices_view::sections(tab, &m.areas.devices, cx, &mut cards);
     // A stable sort: the same place keeps the order the areas pushed in.
     cards.0.sort_by_key(|(place, _)| *place);

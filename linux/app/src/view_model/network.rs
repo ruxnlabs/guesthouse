@@ -12,6 +12,7 @@ use crate::app::{App, Entry};
 use guesthouse_app_core::card_share::words::{card_note, machine_line, whole_line};
 use guesthouse_app_core::machine::{Kind, Machine};
 use guesthouse_app_core::network::{self, DEFAULT_MAC, Mode, Protocol};
+use guesthouse_app_core::network_settings::forward_problem_below;
 use guesthouse_app_core::remote_access::Service;
 use guesthouse_app_core::tasks::State;
 use guesthouse_ui::areas::network::{
@@ -107,7 +108,8 @@ fn network_vm(state: &NetworkState, entry: &Entry, facts: Option<&facts::Facts>,
         modes: Mode::ALL.iter().map(|mode| mode.name().to_owned()).collect(),
         mode: Mode::ALL.iter().position(|mode| *mode == machine.network_mode).unwrap_or(0),
         mode_short: short,
-        mode_long: long.clone(),
+        // What follows the first sentence, which the row's line already says.
+        mode_long: long.split_once(". ").map(|(_, rest)| rest.trim().to_owned()).unwrap_or_default(),
         note: note.filter(|text| !text.is_empty()),
         can_edit: off,
         through,
@@ -125,7 +127,8 @@ fn forwards_vm(state: &NetworkState, machine: &Machine, off: bool) -> ForwardsVm
     let adding = state.adding.as_ref().filter(|(id, _)| *id == machine.id).map(|(_, protocol)| {
         let host = typed(state, machine, NetworkField::ForwardHost).unwrap_or_default();
         let guest = typed(state, machine, NetworkField::ForwardGuest).unwrap_or_default();
-        let (message, can_add) = forward_check(machine, *protocol, &host, &guest);
+        let beside = state.facts.get(&machine.id).and_then(|facts| facts.beside.as_ref());
+        let (message, can_add) = forward_check(machine, *protocol, &host, &guest, beside);
         AddForwardVm {
             protocols: Protocol::ALL.iter().map(|protocol| protocol.name().to_owned()).collect(),
             protocol: Protocol::ALL.iter().position(|found| found == protocol).unwrap_or(0),
@@ -139,8 +142,15 @@ fn forwards_vm(state: &NetworkState, machine: &Machine, off: bool) -> ForwardsVm
 }
 
 /// What the Add row says of what is typed, as GTK's dialog says it as it's typed, and whether Add
-/// works. A clash with another running machine's forward is said when Add is pressed.
-fn forward_check(machine: &Machine, protocol: Protocol, host: &str, guest: &str) -> (String, bool) {
+/// works: a port below the lowest a user may take, one a VM reserves, or one another running
+/// machine forwards, once those are read (`beside`, on a job); Add checks again.
+fn forward_check(
+    machine: &Machine,
+    protocol: Protocol,
+    host: &str,
+    guest: &str,
+    beside: Option<&(Vec<Machine>, u16)>,
+) -> (String, bool) {
     let filled = !host.trim().is_empty() && !guest.trim().is_empty();
     let (Some(host_port), Some(guest_port)) = (network::read_port(host), network::read_port(guest)) else {
         let problem = format!("Ports must be whole numbers from 1 to {}.", network::MOST_PORT);
@@ -149,6 +159,11 @@ fn forward_check(machine: &Machine, protocol: Protocol, host: &str, guest: &str)
     let item = network::Forward::new(protocol, host_port, guest_port);
     if machine.forwards.iter().any(|old| (old.protocol, old.host) == (item.protocol, item.host)) {
         return (format!("{} on the host is already forwarded.", item.port_text()), false);
+    }
+    if let Some(problem) =
+        beside.and_then(|(others, lowest)| forward_problem_below(machine, &item, others, *lowest))
+    {
+        return (problem, false);
     }
     (FORWARD_HELP.to_owned(), true)
 }

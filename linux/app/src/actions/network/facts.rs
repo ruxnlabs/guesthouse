@@ -5,8 +5,8 @@ use guesthouse_app_core::agent::{share_address, share_key};
 use guesthouse_app_core::bridge;
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::machine::{Kind, Machine};
-use guesthouse_app_core::network::{InUse, Mode};
-use guesthouse_app_core::network_settings::network_in_use;
+use guesthouse_app_core::network::{InUse, Mode, lowest_free_port};
+use guesthouse_app_core::network_settings::{network_in_use, other_machines};
 use guesthouse_app_core::only_through::interface_names;
 use guesthouse_app_core::remote_access::{Access, read_access, ssh_problem};
 use guesthouse_app_core::remote_view::lan_address;
@@ -35,6 +35,9 @@ pub struct Facts {
     pub in_use: Option<InUse>,
     /// This PC's address on its network, for Remote View's Address row.
     pub lan: Option<String>,
+    /// While a forward is being added: the other machines running, whose forwards it can't take,
+    /// and the lowest port a user may listen on (GTK's dialog read both as it was typed in).
+    pub beside: Option<(Vec<Machine>, u16)>,
 }
 
 impl Facts {
@@ -44,7 +47,7 @@ impl Facts {
     }
 }
 
-pub fn read(context: &Context, machine: &Machine, running: bool) -> Facts {
+pub fn read(context: &Context, machine: &Machine, running: bool, adding: bool) -> Facts {
     let mut facts = Facts {
         bridge: machine.bridge.clone(),
         mode: Some(machine.network_mode),
@@ -62,6 +65,7 @@ pub fn read(context: &Context, machine: &Machine, running: bool) -> Facts {
         } else {
             None
         },
+        beside: adding.then(|| (other_machines(context), lowest_free_port())),
         ..Facts::default()
     };
     if machine.network_mode == Mode::Bridged {

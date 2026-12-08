@@ -29,7 +29,17 @@ pub fn reserved_ports() -> BTreeMap<u32, String> {
 
 /// Why this forward can't be used beside these running machines.
 pub fn forward_problem(machine: &Machine, item: &Forward, others: &[Machine]) -> Option<String> {
-    let lowest = network::lowest_free_port();
+    forward_problem_below(machine, item, others, network::lowest_free_port())
+}
+
+/// [`forward_problem`] with the lowest port a user may listen on already read, for a page that
+/// reads files only on a job.
+pub fn forward_problem_below(
+    machine: &Machine,
+    item: &Forward,
+    others: &[Machine],
+    lowest: u16,
+) -> Option<String> {
     let windows = machine.kind == Kind::Windows;
     let reserved = reserved_ports();
     network::forward_problem(item, &reserved, windows, lowest).or_else(|| {

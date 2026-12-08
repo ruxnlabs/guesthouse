@@ -2,11 +2,11 @@
 
 mod remote;
 
-use super::PageCx;
 use super::network::{
     BridgeVm, CardShareVm, EntryVm, ForwardsVm, McpVm, NetworkAction, NetworkAdvancedVm, NetworkArea,
     NetworkField, NetworkVm, RemoteAccessVm, SharingVm,
 };
+use super::{Cards, PageCx, place};
 use crate::components::{BtnKind, card, card_header, clickable_btn, setting_row, toggle_switch};
 use crate::model::{TabId, UiAction};
 use crate::text_input::TextFieldId;
@@ -27,24 +27,31 @@ const MCP_NOTE: &str = "Off by default. When turned on, local AI tools using rux
 const FIELD_WIDTH: f32 = 220.0;
 
 /// Adds the area's cards for `tab` to `out`, below the tab's own.
-pub(crate) fn sections(tab: TabId, area: &NetworkArea, cx: &PageCx, out: &mut Vec<AnyElement>) {
-    let mut push = |card: Option<Div>| out.extend(card.map(IntoElement::into_any_element));
+pub(crate) fn sections(tab: TabId, area: &NetworkArea, cx: &PageCx, out: &mut Cards) {
+    let mut push = |at: u32, card: Option<Div>| {
+        if let Some(card) = card {
+            out.push(at, card);
+        }
+    };
     match tab {
         TabId::Overview => {
-            push(area.token.as_ref().map(|_| token(cx)));
-            push(area.card_share.as_deref().map(|cards| card_share(cards, cx)));
+            push(place::OVERVIEW_TOKEN, area.token.as_ref().map(|_| token(cx)));
+            push(place::OVERVIEW_CARD_SHARE, area.card_share.as_deref().map(|cards| card_share(cards, cx)));
         }
+        // The Network tab is this area's alone: its cards in GTK's order.
         TabId::Network => {
-            push(area.network.as_ref().map(|network| network_card(network, cx)));
-            push(area.forwards.as_ref().map(|forwards| forwards_card(forwards, cx)));
-            push(area.remote_access.as_ref().map(|access| remote_access(access, cx)));
-            push(area.remote_view.as_ref().map(|view| remote::card(view, cx)));
+            push(Cards::UNPLACED, area.network.as_ref().map(|network| network_card(network, cx)));
+            push(Cards::UNPLACED, area.forwards.as_ref().map(|forwards| forwards_card(forwards, cx)));
+            push(Cards::UNPLACED, area.remote_access.as_ref().map(|access| remote_access(access, cx)));
+            push(Cards::UNPLACED, area.remote_view.as_ref().map(|view| remote::card(view, cx)));
         }
         TabId::Devices => {
-            push(area.sharing.as_ref().map(|sharing| sharing_card(sharing, cx)));
-            push(area.mcp.as_ref().map(|mcp| mcp_card(mcp, cx)));
+            push(place::DEVICES_SHARING, area.sharing.as_ref().map(|sharing| sharing_card(sharing, cx)));
+            push(place::DEVICES_MCP, area.mcp.as_ref().map(|mcp| mcp_card(mcp, cx)));
         }
-        TabId::Advanced => push(area.advanced.as_ref().map(|advanced| advanced_card(advanced, cx))),
+        TabId::Advanced => {
+            push(place::ADVANCED_NETWORK, area.advanced.as_ref().map(|advanced| advanced_card(advanced, cx)))
+        }
         _ => {}
     }
 }
@@ -119,7 +126,7 @@ fn network_card(network: &NetworkVm, cx: &PageCx) -> Div {
     let mut card = group("Network", network.note.as_deref(), cx)
         .child(setting_row("Mode", &network.mode_short, modes.into_any_element(), cx.p))
         // GTK has the rest of what the mode means behind an info button.
-        .children(network.mode_long.contains(". ").then(|| note(&network.mode_long, cx)));
+        .children((!network.mode_long.is_empty()).then(|| note(&network.mode_long, cx)));
     if let Some(through) = &network.through {
         let names = cx.choices("network-through", &through.names, through.chosen, edit, |n| {
             act(NetworkAction::ChooseThrough(n))

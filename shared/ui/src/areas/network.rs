@@ -55,6 +55,7 @@ pub struct NetworkVm {
     pub mode: usize,
     /// The mode's first sentence, and the whole of what it means.
     pub mode_short: String,
+    /// The rest of what the mode means, after `mode_short`; empty when that says it all.
     pub mode_long: String,
     /// The group's note while the machine runs: that it must be off, and what it uses now.
     pub note: Option<String>,

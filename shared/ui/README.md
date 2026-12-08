@@ -101,8 +101,8 @@ tab's Screen Size row was added this way; read it alongside (`display.rs`, `disp
    Lower comes first; the same place keeps the areas' order; `Cards::UNPLACED` (and every card of
    an area that pushes plain elements) comes after all named ones. The places, in the GTK app's
    order of its groups, are the constants in `src/areas/mod.rs`'s `place`: Overview token 10,
-   figures 20, GPU 30, Guest 40, Machine 50; Advanced Processor and Memory 10, Graphics 20,
-   Network 30, Security 40. The Windows app fills no area, so it draws as before.
+   the card's sharing 15, figures 20, GPU 30, Guest 40, Machine 50; Advanced Processor and Memory
+   10, Graphics 20, Network 30, Security 40; Devices Sharing 10, AI / MCP 20 (USB after them). The Windows app fills no area, so it draws as before.
 
 4. **Host.** Fill the section in the model (`machine.areas.display.screen = Some(..)`) and answer
    `UiAction::Display(DisplayAction::ChooseScreenSize(n))`. A page on a tab the host doesn't list

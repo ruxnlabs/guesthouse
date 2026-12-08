@@ -319,12 +319,19 @@ pub fn tick(app: &mut App) {
         let machine = entry.machine.clone();
         let running = entry.status.state == State::Running;
         let state = &app.areas.network;
-        let stale = state.facts.get(&machine.id).is_none_or(|facts| !facts.fits(&machine));
+        let adding = state.adding.as_ref().is_some_and(|(id, _)| *id == machine.id);
+        let stale = state
+            .facts
+            .get(&machine.id)
+            .is_none_or(|facts| !facts.fits(&machine) || (adding && facts.beside.is_none()));
         if !state.reading_facts && (stale || ticks.is_multiple_of(FACTS_EVERY)) {
             app.areas.network.reading_facts = true;
             let id = machine.id.clone();
             app.jobs.spawn(format!("network facts {id}"), move |context| {
-                Message::Network(NetworkMsg::Facts(id, Box::new(facts::read(context, &machine, running))))
+                Message::Network(NetworkMsg::Facts(
+                    id,
+                    Box::new(facts::read(context, &machine, running, adding)),
+                ))
             });
         }
         if app.tab == TabId::Network && ticks.is_multiple_of(LOOK_EVERY) {

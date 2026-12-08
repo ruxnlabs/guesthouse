@@ -120,6 +120,25 @@ fn a_forward_is_added_checked_and_removed() {
 }
 
 #[test]
+fn a_forward_another_running_machine_has_is_refused_as_it_is_typed() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, network(NetworkAction::StartAddingForward));
+    let mut ubuntu = app.entry("ubuntu").unwrap().machine.clone();
+    ubuntu.forwards.push(Forward::new(Protocol::Tcp, 2222, 22));
+    let facts = app.areas.network.facts.entry("w11".into()).or_default();
+    facts.beside = Some((vec![ubuntu], 1024));
+    act(&mut app, type_in(NetworkField::ForwardHost, "2222"));
+    let model = act(&mut app, type_in(NetworkField::ForwardGuest, "22"));
+    let adding = model.machines[0].areas.network.forwards.as_ref().unwrap().adding.clone().unwrap();
+    assert!(!adding.can_add);
+    assert_eq!(adding.message, "TCP port 2222 is in use by Ubuntu, which is running.");
+    let model = act(&mut app, type_in(NetworkField::ForwardHost, "80"));
+    let adding = model.machines[0].areas.network.forwards.as_ref().unwrap().adding.clone().unwrap();
+    assert!(!adding.can_add && adding.message.starts_with("Ports below 1024 need root"));
+}
+
+#[test]
 fn the_sharing_and_mcp_switches_are_saved() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
