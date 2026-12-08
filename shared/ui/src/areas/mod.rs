@@ -162,7 +162,7 @@ pub(crate) fn machine_sections(tab: TabId, m: &MachineVm, cx: &PageCx) -> Vec<An
     let mut cards = Cards::default();
     display_view::sections(tab, &m.areas.display, cx, &mut cards);
     let mut out = Vec::new();
-    storage_view::sections(tab, &m.areas.storage, cx, &mut out);
+    storage_view::sections(tab, &m.areas.storage, cx, &mut cards);
     network_view::sections(tab, &m.areas.network, cx, &mut out);
     cards.unplaced(out);
     devices_view::sections(tab, &m.areas.devices, cx, &mut cards);
