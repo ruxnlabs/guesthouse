@@ -124,7 +124,7 @@ fn run_again_needs_a_machine_that_runs() {
     app.areas.devices.facts = Some(facts);
     let guest = area(&app, 0).guest.unwrap();
     assert!(!note(&guest, "recipe").unwrap().buttons[1].enabled);
-    assert_eq!(guest.note, "The machine has to be running for these: they run in the guest.");
+    assert_eq!(guest.note, "The machine has to be running: the steps run in the guest.");
     act(&mut app, devices(DevicesAction::RunRecipeAgain));
     assert!(app.jobs.whats().is_empty());
     app.entry_mut("w11").unwrap().status.state = State::Running;
@@ -246,6 +246,8 @@ fn the_apps_tab_follows_the_switch_and_the_machine() {
     let apps = area(&app, 0).apps.unwrap();
     assert_eq!(apps.heading, page::HEADING_FOUND);
     assert!(apps.try_again, "{:?}", apps.message);
+    // As the GTK page, a problem goes to the log once.
+    assert_eq!(app.jobs.whats(), ["log apps page"]);
     act(&mut app, devices(DevicesAction::LookAtApps));
     assert!(area(&app, 0).apps.unwrap().looking);
 }

@@ -14,6 +14,7 @@ use guesthouse_app_core::app_windows::page::{self, Body, Found, Look, Row, Situa
 use guesthouse_app_core::app_windows::{is_on, running_machine_has_forward, set_on};
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::headless::{Opening, ViewerProcess, look, open_program};
+use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::{Kind, Machine};
 use guesthouse_app_core::tasks::{State, Status, slot_of};
 use guesthouse_app_core::{Failure, screen, slots};
@@ -74,6 +75,8 @@ pub struct AppsState {
     pub opening: HashSet<String>,
     /// The switch is being written.
     pub switching: bool,
+    /// The last problem written to the log, so that one that stays is written once.
+    logged: Option<String>,
 }
 
 /// What a read came to.
@@ -187,10 +190,21 @@ pub fn took(app: &mut App, read: AppsRead) {
     match read.looked {
         Some(None) => {
             apps.problem = None;
+            apps.logged = None;
             apps.retries = 0;
         }
         Some(Some(look)) => {
             apps.problem = page::look_problem(&name, &look);
+            if let Some((text, _)) = &apps.problem
+                && apps.logged.as_ref() != Some(text)
+            {
+                apps.logged = Some(text.clone());
+                let line = format!("apps page: {text}");
+                app.jobs.spawn("log apps page", move |context| {
+                    let _ = write_log(context, &line);
+                    Message::Devices(DevicesMsg::Logged)
+                });
+            }
             apps.retries += 1;
             if apps.problem.as_ref().is_some_and(|(_, again)| *again) {
                 apps.wait = Some((RETRY_FIRST * apps.retries).min(RETRY_MOST));

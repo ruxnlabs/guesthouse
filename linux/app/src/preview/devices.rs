@@ -114,6 +114,33 @@ pub const STAGES: &[Stage] = &[
             found: Some(Found { apps: Vec::new(), windows: Vec::new() }),
         });
     }),
+    ("devices-apps-restart", |app| {
+        app.tab = TabId::Apps;
+        if let Some(entry) = app.entry_mut("w11") {
+            entry.status.state = State::Running;
+            entry.status.slot = Some(1);
+        }
+        let entry = |name: &str| Row {
+            name: name.into(),
+            program: format!("{name}.exe"),
+            start_menu: true,
+            target: format!("{name}.exe"),
+            app_id: format!("guesthouse-w11-{}", name.to_lowercase()),
+            icon: None,
+            open: None,
+            in_launcher: true,
+            minor: false,
+        };
+        app.areas.devices.apps.shown = Some(AppsShown {
+            machine: "w11".into(),
+            on: true,
+            forward: Some(false),
+            state: State::Running,
+            entries: 2,
+            rows: vec![entry("Notepad"), entry("Steam")],
+            ..AppsShown::default()
+        });
+    }),
     ("devices-apps-off", |app| {
         app.tab = TabId::Apps;
         app.areas.devices.apps.shown =
