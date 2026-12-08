@@ -6,29 +6,239 @@
 use crate::model::{AppModel, UiAction};
 
 /// What the area shows for the whole app, in `AppModel::areas.new_machine`. Each section is an `Option`: a host that
-/// leaves it `None` (the Windows app leaves all of them) shows nothing of it.
+/// leaves it `None` (the Windows app leaves all of them) shows nothing of it. One shows at a time: a recipe's text
+/// over the rest, then setup, then New Machine.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct NewMachineArea {}
+pub struct NewMachineArea {
+    pub dialog: Option<NewMachineDialogVm>,
+    pub setup: Option<SetupVm>,
+    pub viewer: Option<RecipeViewerVm>,
+}
+
+/// New Machine: its first step, the kinds, or its second, the details of one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewMachineDialogVm {
+    pub kinds: Option<Vec<KindVm>>,
+    pub details: Option<DetailsVm>,
+    /// Why Create waits, under the buttons: a machine is running, say.
+    pub note: Option<String>,
+    pub can_create: bool,
+    pub creating: bool,
+}
+
+/// One choice of the first step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KindVm {
+    pub title: String,
+    pub note: String,
+    pub preview: bool,
+}
+
+/// A number the details set with a stepper.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NumberVm {
+    pub value: u32,
+    pub can_less: bool,
+    pub can_more: bool,
+    pub subtitle: String,
+}
+
+/// The disc's row, or Android's image's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceRowVm {
+    pub subtitle: String,
+    pub can_download: bool,
+    pub can_choose: bool,
+}
+
+/// The row that takes AMD's or Intel's Windows driver out of the maker's installer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DriverRowVm {
+    pub title: String,
+    pub subtitle: String,
+    pub more: String,
+    /// The share copied so far, while it copies.
+    pub progress: Option<f32>,
+    pub can_choose: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccountVm {
+    pub note: String,
+    pub user: String,
+    pub password: String,
+    pub user_problem: Option<String>,
+    pub password_problem: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccessVm {
+    pub note: String,
+    pub remote_desktop: bool,
+    pub remote_desktop_note: String,
+    pub ssh: bool,
+    pub ssh_note: String,
+    pub can_ssh: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecipesVm {
+    pub note: String,
+    pub labels: Vec<String>,
+    pub chosen: usize,
+    pub subtitle: String,
+    pub can_show: bool,
+}
+
+/// The second step: what the disc or system makes, and the machine's details.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetailsVm {
+    pub verdict_title: String,
+    pub verdict_text: String,
+    pub disc: Option<SourceRowVm>,
+    pub image: Option<SourceRowVm>,
+    /// Play services, for Android.
+    pub play: Option<bool>,
+    /// Greyed until a disc is read.
+    pub ready: bool,
+    pub name: String,
+    pub cores: NumberVm,
+    pub ram: NumberVm,
+    pub disk: NumberVm,
+    pub place: String,
+    pub can_keep_place: bool,
+    /// Which card a Windows machine runs on, when there is more than one, with the row's note.
+    pub cards: Option<(Vec<String>, usize, String)>,
+    pub driver: Option<DriverRowVm>,
+    pub account: Option<AccountVm>,
+    pub access: Option<AccessVm>,
+    /// A switch's state and its line.
+    pub lean: Option<(bool, String)>,
+    pub skip_scanning: Option<(bool, String)>,
+    pub recipes: Option<RecipesVm>,
+}
+
+/// How a check went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckMark {
+    Ok,
+    Warning,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckRowVm {
+    pub title: String,
+    pub said: String,
+    /// What to do about it, when it says more than the row.
+    pub fix: Option<String>,
+    pub mark: CheckMark,
+}
+
+/// First-run setup, a step at a time.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SetupVm {
+    Check { rows: Vec<CheckRowVm>, line: String, more: Option<String>, can_next: bool },
+    Driver(DriverStepVm),
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DriverStepVm {
+    pub line: String,
+    pub more: String,
+    pub file: String,
+    pub can_choose: bool,
+    /// What it is doing and how far, while it reads or copies.
+    pub progress: Option<(String, f32)>,
+    pub verdict: Option<CheckRowVm>,
+    pub can_next: bool,
+}
+
+/// A recipe's text in full, or Lean Windows', and for a recipe of the user's own, the question.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecipeViewerVm {
+    pub title: String,
+    pub text: String,
+    /// The yes button's label, when it asks.
+    pub yes: Option<String>,
+}
 
 /// What the area's controls ask of the host, as `UiAction::NewMachine`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NewMachineAction {}
+pub enum NewMachineAction {
+    Pick(usize),
+    Back,
+    Cancel,
+    ChooseDisc,
+    DownloadDisc,
+    ChooseImage,
+    DownloadImage,
+    TogglePlay,
+    Cores(i32),
+    Ram(i32),
+    Disk(i32),
+    ChoosePlace,
+    KeepPlace,
+    ChooseCard(usize),
+    ChooseDriver,
+    ToggleRemoteDesktop,
+    ToggleSsh,
+    ToggleLean,
+    ShowLean,
+    ToggleSkipScanning,
+    ShowSkipScanning,
+    ChooseRecipe(usize),
+    ShowRecipe,
+    Create,
+    ViewerYes,
+    ViewerClose,
+    /// "Run Setup Again", from the main menu.
+    RunSetup,
+    CheckAgain,
+    SetupNext,
+    ChooseInstaller,
+    StopCopying,
+    SetupNewMachine,
+    CloseSetup,
+}
 
 /// The area's text fields, as `TextFieldId::NewMachine`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum NewMachineField {}
+pub enum NewMachineField {
+    Name,
+    User,
+    Password,
+}
+
+fn details(model: &AppModel) -> Option<&DetailsVm> {
+    model.areas.new_machine.dialog.as_ref()?.details.as_ref()
+}
 
 /// The value a field shows.
-pub(crate) fn read_field(_model: &AppModel, field: NewMachineField) -> String {
-    match field {}
+pub(crate) fn read_field(model: &AppModel, field: NewMachineField) -> String {
+    let Some(details) = details(model) else { return String::new() };
+    let account = details.account.as_ref();
+    match field {
+        NewMachineField::Name => details.name.clone(),
+        NewMachineField::User => account.map(|a| a.user.clone()).unwrap_or_default(),
+        NewMachineField::Password => account.map(|a| a.password.clone()).unwrap_or_default(),
+    }
 }
 
 /// Keeps what was typed in a field until the host's next model says it too.
-pub(crate) fn write_field(_model: &mut AppModel, field: NewMachineField, _value: String) {
-    match field {}
+pub(crate) fn write_field(model: &mut AppModel, field: NewMachineField, value: String) {
+    let dialog = model.areas.new_machine.dialog.as_mut();
+    let Some(details) = dialog.and_then(|dialog| dialog.details.as_mut()) else { return };
+    match (field, details.account.as_mut()) {
+        (NewMachineField::Name, _) => details.name = value,
+        (NewMachineField::User, Some(account)) => account.user = value,
+        (NewMachineField::Password, Some(account)) => account.password = value,
+        _ => {}
+    }
 }
 
 /// What Enter in a field asks for, if anything.
-pub(crate) fn submit(field: NewMachineField) -> Option<UiAction> {
-    match field {}
+pub(crate) fn submit(_field: NewMachineField) -> Option<UiAction> {
+    Some(UiAction::NewMachine(NewMachineAction::Create))
 }

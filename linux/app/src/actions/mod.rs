@@ -79,7 +79,7 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::OpenScreen(_) => with_current(app, App::open_screen),
         UiAction::ToggleMoreMenu => app.more_menu_open = !app.more_menu_open,
         UiAction::CloseMoreMenu => app.more_menu_open = false,
-        UiAction::OpenNewMachine => app.ask(Question::NotHereYet("New Machine")),
+        UiAction::OpenNewMachine => new_machine::open(app),
         UiAction::OpenSettings => {
             app.more_menu_open = false;
             app.settings_open = true;
@@ -94,6 +94,7 @@ pub fn act(app: &mut App, action: UiAction) {
         UiAction::PaletteRunSelected => app.palette_run_selected(),
         UiAction::PaletteRunKey(key) => app.palette_run(&key),
         UiAction::CloseModal => {
+            new_machine::close(app);
             app.palette = None;
             app.settings_open = false;
             app.question = None;

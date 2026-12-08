@@ -275,7 +275,11 @@ impl App {
             Message::WindowOpened => self.window_opened(),
             Message::WindowClosed => self.window_closed(),
             Message::Tick => self.tick(),
-            Message::Loaded(machines, errors) => self.loaded(machines, errors),
+            Message::Loaded(machines, errors) => {
+                self.loaded(machines, errors);
+                // First-run setup is offered once, as the GTK app does.
+                crate::actions::new_machine::setup::offer(self);
+            }
             Message::Looked(report) => {
                 self.took_look(*report);
                 // The Storage area reads the shown machine's disk again when it changed.

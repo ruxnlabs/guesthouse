@@ -95,7 +95,7 @@ impl App {
             ("start", Some(id)) => self.start_machine(&id),
             ("stop", Some(id)) => self.stop_machine(&id),
             ("screen", Some(id)) => self.open_screen(&id),
-            ("new", _) => self.ask(super::Question::NotHereYet("New Machine")),
+            ("new", _) => crate::actions::new_machine::open(self),
             ("settings", _) => self.settings_open = true,
             ("updates", _) => self.check_for_updates(true),
             _ => {}
