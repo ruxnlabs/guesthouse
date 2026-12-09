@@ -333,7 +333,7 @@ impl VmPlan {
             network: NetworkPlan {
                 mode: machine.network_mode,
                 passt,
-                virtio_card: machine.kind == Kind::Plain && machine.virtio_net,
+                virtio_card: matches!(machine.kind, Kind::Plain | Kind::Windows) && machine.virtio_net,
                 bridge: machine.bridge.clone(),
                 mac,
                 forwards: machine.forwards.clone(),

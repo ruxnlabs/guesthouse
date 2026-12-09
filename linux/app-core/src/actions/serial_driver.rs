@@ -14,8 +14,9 @@ use std::path::Path;
 
 /// The driver's files, as the program folder and the install disc keep them, and virtio-win's
 /// licence, which goes with them.
-pub(super) const DRIVER_FILES: [&str; 4] =
-    ["vioser.inf", "vioser.sys", "vioser.cat", "virtio-win_license.txt"];
+pub(super) const DRIVER_FILES: [&str; 4] = ["vioser.inf", "vioser.sys", "vioser.cat", DRIVER_LICENCE];
+/// virtio-win's licence, which goes into the guest with each of its drivers.
+pub(super) const DRIVER_LICENCE: &str = "virtio-win_license.txt";
 /// Where the install disc has them, under the name the program folder keeps them by.
 pub(super) const DRIVER_ON_DISC: &str = "windows-serial-driver";
 const SCRIPT: &str = "serial-driver.ps1";

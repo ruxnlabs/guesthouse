@@ -74,6 +74,18 @@ vioser.sys:633194496:93848:a58268785ae06015e70299d75ee1da1a8032c3cf6acbd1fb7bf8a
 virtio-win_license.txt:40425472:1598:accd84cb35eff899d619ff40e6fea8074305cdf0e7191db71a5d9c3a015e3b02'
 # Where the app looks for it in the program folder, in app-core's paths.rs.
 SERIAL_DRIVER_FOLDER=windows-serial-driver
+# virtio-win's network (NetKVM) and disk (viostor) drivers, from NetKVM/w11/amd64/ and viostor/w11/amd64/
+# of the same ISO. A Windows machine moves its network card and its disk to virtio once Windows has them,
+# as both are much faster than the e1000e and the NVMe that QEMU imitates.
+VIRTIO_DRIVER_FILES='netkvm.cat:467892224:12489:b4c5c6c70df75777b1e5a44df8fa67bf0f2a85c016cf93f3113c0b3ab01ebc90
+netkvm.inf:467906560:18828:60f7c0ff6815b6edc7a8acf2b46b83c4605ddfbacbcd74b15c9d9653159a3a45
+netkvm.sys:469897216:198296:1b6f8892d39efe28c1a6b20dcc92b76f7dede567d9628fa8d6cebb62d33daf4c
+netkvmp.exe:484263936:203416:d0188e6abc35693776930a757c377067b3738d049a51ec317dbfe5214f5fef74
+viostor.cat:44466176:12074:0223de68d544a31fa052f9088229b3a83c5ab6054f666e013576d8ffae80f163
+viostor.inf:44478464:2997:dcf8444fefe57a5dff74cc81ab45f28ea5f784bb636d698a6aa064fffd6f7982
+viostor.sys:45207552:66200:8820cc432207d7a8edb6f6097c6af0e42729671b973cd196d37c3d8a791d1749
+virtio-win_license.txt:40425472:1598:accd84cb35eff899d619ff40e6fea8074305cdf0e7191db71a5d9c3a015e3b02'
+VIRTIO_DRIVER_FOLDER=windows-virtio-drivers
 
 # What an AppImage starts with: the AppImage project's runtime, which mounts the squashed folder behind it
 # with no FUSE library needed on the host. It's MIT, with libfuse (LGPL), squashfuse and zstd linked in,
@@ -644,14 +656,14 @@ fetch_openssh() {
     say "OpenSSH for Windows is $OUT/stage/$OPENSSH_FILE"
 }
 
-# The same for virtio-win's serial driver. A build without it still works, and its Windows machines reach
-# their agent through QEMU's network only.
-fetch_serial_driver() {
-    target=$OUT/stage/$SERIAL_DRIVER_FOLDER
+# The same for virtio-win's drivers: FOLDER, its pinned files, what they are, and what a build without them
+# does instead. A build without them still works.
+fetch_from_virtio_win() {
+    target=$OUT/stage/$1
     [ ! -d "$target" ] || rm -rf "${target:?}"
-    kept=$OUT/downloads/$SERIAL_DRIVER_FOLDER
+    kept=$OUT/downloads/$1
     mkdir -p "$kept"
-    for pinned in $SERIAL_DRIVER_FILES; do
+    for pinned in $2; do
         name=${pinned%%:*} rest=${pinned#*:}
         offset=${rest%%:*} rest=${rest#*:}
         size=${rest%%:*} sha256=${rest#*:}
@@ -661,17 +673,17 @@ fetch_serial_driver() {
         if ! curl -fsSL --max-filesize "$size" -r "$offset-$((offset + size - 1))" -o "$kept/$name.part" \
             "$VIRTIO_WIN_URL"; then
             rm -f "$kept/$name.part"
-            say "virtio-win's serial driver couldn't be downloaded, so this build's Windows machines reach their agent through QEMU's network only"
+            say "$3 couldn't be downloaded, so $4"
             return 0
         fi
         mv "$kept/$name.part" "$kept/$name"
         has_sha256 "$kept/$name" "$sha256" || die "$name from $VIRTIO_WIN_URL isn't the file it should be."
     done
     mkdir -p "$target"
-    for pinned in $SERIAL_DRIVER_FILES; do
+    for pinned in $2; do
         cp "$kept/${pinned%%:*}" "$target/"
     done
-    say "virtio-win's serial driver is $target"
+    say "$3 is in $target"
 }
 
 release_parts() {
@@ -693,7 +705,10 @@ stage_payload() {
     stage_nvapi_shim
     copy_display_driver
     fetch_openssh
-    fetch_serial_driver
+    fetch_from_virtio_win "$SERIAL_DRIVER_FOLDER" "$SERIAL_DRIVER_FILES" "virtio-win's serial driver" \
+        "this build's Windows machines reach their agent through QEMU's network only"
+    fetch_from_virtio_win "$VIRTIO_DRIVER_FOLDER" "$VIRTIO_DRIVER_FILES" "virtio-win's network and disk drivers" \
+        "this build's Windows machines keep the e1000e and NVMe"
     cp "$REPO/install.sh" "$REPO/uninstall.sh" "$REPO/LICENSE" "$REPO/THIRD-PARTY.md" "$OUT/stage/"
     if [ -f "$OUT/stage/ruxn-mcp" ]; then
         printf '\n## ruxn-mcp\n\nThis release carries ruxn-mcp (https://github.com/ruxnlabs/ruxn-mcp), RUXN LLC, under MIT OR Apache-2.0.\n' >>"$OUT/stage/THIRD-PARTY.md"
@@ -791,6 +806,8 @@ stage_source() {
         die "a release can't go out without OpenSSH for Windows, which the payload stage downloads."
     [ -f "$OUT/stage/$SERIAL_DRIVER_FOLDER/vioser.inf" ] ||
         die "a release can't go out without virtio-win's serial driver, which the payload stage downloads."
+    [ -f "$OUT/stage/$VIRTIO_DRIVER_FOLDER/netkvm.inf" ] && [ -f "$OUT/stage/$VIRTIO_DRIVER_FOLDER/viostor.inf" ] ||
+        die "a release can't go out without virtio-win's network and disk drivers, which the payload stage downloads."
     version=$(release_version)
     name=guesthouse-$version-source
     bundle=$OUT/source-bundle

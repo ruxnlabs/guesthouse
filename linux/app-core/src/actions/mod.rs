@@ -38,6 +38,7 @@ mod scan_exclusions;
 mod serial_driver;
 mod sign_in;
 mod ubuntu;
+mod virtio_net;
 mod window_speed;
 
 use amd_files::{bring_amd_driver_up_to_date, complete_host_driver};
@@ -64,6 +65,7 @@ pub use install::{
 use intel_files::complete_intel_driver;
 pub(crate) use nvme_move::{pending as nvme_pending, state_files as nvme_state_files};
 use remote_access::apply_remote_access;
+pub(crate) use virtio_net::state_files as virtio_net_state_files;
 use window_speed::apply_window_speed;
 
 use crate::auto_snapshot::{self, AutoStart};
@@ -364,12 +366,23 @@ fn get_ready(task: &mut Task, shown: PciIdentity) -> Result<()> {
     }
     let new_identity = new_vm_needed(shown, &read_state(task.context, &task.machine), &task.machine);
     let to_nvme = nvme_move::ready_windows(task)?;
-    if new_identity || to_nvme {
-        start_again_in_new_vm(task, new_identity)?;
+    let to_virtio = virtio_net::ready_windows(task)?;
+    if new_identity || to_nvme || to_virtio {
+        let moving = if to_nvme { nvme_move::MOVING } else { virtio_net::MOVING };
+        start_again_in_new_vm(task, new_identity, moving)?;
         let gpu = get_gpu_ready_on_this_desktop(task, picture_first)?;
         if !kept_going(task, gpu) {
             return Ok(());
         }
+    }
+    // The first start on the virtio card: a card Windows got no address on goes back to the e1000e.
+    if virtio_net::went_back(task)? {
+        start_again_in_new_vm(task, false, virtio_net::MOVING)?;
+        let gpu = get_gpu_ready_on_this_desktop(task, picture_first)?;
+        if !kept_going(task, gpu) {
+            return Ok(());
+        }
+        task.error = [virtio_net::BACK_ON_E1000E, &task.error].join(" ").trim().to_owned();
     }
     intel_device::switch_off_for_software_desktop(task, shown)?;
     // Its display is set in the user's session, so with nobody signed in it waits for someone to. The
@@ -518,12 +531,13 @@ fn start_again_on_software_desktop(task: &mut Task, why: &str) -> Result<Gpu> {
 }
 
 /// The same start goes on in a new VM, which shows the card maker's number if `new_identity`, and has
-/// the disk on NVMe if the machine is now there. What the first one said is about a VM that's gone.
-fn start_again_in_new_vm(task: &mut Task, new_identity: bool) -> Result<()> {
+/// the disk and the network card where the machine now has them, which `moving` says to the user. What
+/// the first one said is about a VM that's gone.
+fn start_again_in_new_vm(task: &mut Task, new_identity: bool, moving: &str) -> Result<()> {
     if new_identity {
         stop_for_new_identity(task)?;
     } else {
-        task.step(nvme_move::MOVING);
+        task.step(moving);
         task.host.stop(&task.machine, STOP_WAIT_SECONDS)?;
     }
     wait_for_memory(task);
