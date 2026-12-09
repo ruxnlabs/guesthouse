@@ -56,10 +56,10 @@
 #define TASK_TABLE_SHIFT	12
 #define TASK_TABLE_ENTRIES	(1U << TASK_TABLE_SHIFT)
 #define TASK_ENTRY_WRITABLE	0x80000000U
-// A task defaults to 4 GiB (64 tables of 64 MiB), matching the baseline
-// guard limit, and scales up to 16 GiB (256 tables of 64 MiB) when
-// Parameters\TaskMiB (a multiple of 64 from 1024 to 16384) asks for more.
-#define TASK_BYTES		(4ULL << 30)
+// A task defaults to 8 GiB (128 tables of 64 MiB), matching APERTURE_BYTES,
+// and scales up to 16 GiB (256 tables of 64 MiB) when Parameters\TaskMiB
+// (a multiple of 64 from 1024 to 16384) asks for more.
+#define TASK_BYTES		(8ULL << 30)
 #define TASK_MOST_BYTES		(16ULL << 30)
 #define TASK_TABLES		((ULONG)(TASK_MOST_BYTES >> RUXNWDDM_PAGE_SHIFT) >> TASK_TABLE_SHIFT)
 ULONG64 pvg_task_bytes(void);

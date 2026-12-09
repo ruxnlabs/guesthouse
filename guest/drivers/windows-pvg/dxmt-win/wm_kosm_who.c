@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //
-// Which programs winemetal puts on Kosmodrom: games by default, any program
-// with RUXN_KOSM=1, and never dwm.exe unless RUXN_KOSM_DWM=1.
+// Which programs winemetal puts on Kosmodrom: all user applications and games
+// by default, except Windows system/shell UI processes unless RUXN_KOSM=1,
+// and never dwm.exe unless RUXN_KOSM_DWM=1.
 
 #include "wm_internal.h"
 #include "wm_kosm.h"
@@ -35,34 +36,10 @@ static bool is_system_ui_process(const WCHAR *path)
 	return false;
 }
 
-// A game: a program in a game store's library folder. Windows has no flag for
-// it, so the folder is the sign: Steam, Epic, GOG and the Xbox app.
-static bool is_game_process(const WCHAR *path)
-{
-	static const WCHAR *const libraries[] = {
-		L"\\steamapps\\common\\",
-		L"\\Epic Games\\",
-		L"\\GOG Galaxy\\Games\\",
-		L"\\GOG Games\\",
-		L"\\XboxGames\\",
-	};
-	const WCHAR *p;
-	size_t i;
-
-	for (p = path; *p; p++) {
-		for (i = 0; i < sizeof(libraries) / sizeof(libraries[0]); i++) {
-			if (_wcsnicmp(p, libraries[i], wcslen(libraries[i])) == 0)
-				return true;
-		}
-	}
-	return false;
-}
-
-// Kosmodrom is on by default for games only. Everything else (the desktop
-// compositor, the shell, browsers and launchers, whose windows the compositor
-// composes) stays on PVG, so the compositor never waits on a Kosmodrom fence.
-// RUXN_KOSM=1 puts any program but dwm.exe on Kosmodrom; RUXN_KOSM=0 keeps a
-// game off it (checked by the caller).
+// Kosmodrom is on by default for all non-system programs (games, benchmarks,
+// browsers, tools). The desktop compositor (dwm.exe) and Windows shell/inbox
+// UI stay on PVG by default. RUXN_KOSM=1 puts any program except dwm.exe on
+// Kosmodrom; RUXN_KOSM=0 keeps any program off it (checked by the caller).
 bool wm_kosm_process_skipped(void)
 {
 	WCHAR path[MAX_PATH], *base;
@@ -80,10 +57,6 @@ bool wm_kosm_process_skipped(void)
 		return false;
 	if (is_system_ui_process(path)) {
 		pvg_log("kosm: skipping Windows shell process (set RUXN_KOSM=1 to override)");
-		return true;
-	}
-	if (!is_game_process(path)) {
-		pvg_log("kosm: not in a game library, on PVG (set RUXN_KOSM=1 to override)");
 		return true;
 	}
 	return false;

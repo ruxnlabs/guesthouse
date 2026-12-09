@@ -911,9 +911,9 @@ bool wm_kosm_try_open(void)
 		pvg_log("kosm: OPEN failed (status 0x%08lx), falling back to ruxnpvg", (unsigned long)st);
 		return false;
 	}
-	if (esc.version < KOSM_VERSION || !esc.block_va || !esc.device_va) {
-		pvg_log("kosm: negotiated version 0x%x < 0x%x, falling back to ruxnpvg",
-			esc.version, KOSM_VERSION);
+	if (esc.version < ((KOSM_VERSION_MAJOR << 16) | 4u) || !esc.block_va || !esc.device_va) {
+		pvg_log("kosm: negotiated version 0x%x < 1.4, falling back to ruxnpvg",
+			esc.version);
 		return false;
 	}
 	hdr = (struct kosm_ctx_header *)(uintptr_t)esc.block_va;
