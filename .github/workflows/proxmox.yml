@@ -7,7 +7,7 @@
 # with a build attestation. The nightly builds when Proxmox has a new release, or when the patches aren't
 # the ones the newest package of Proxmox's version carries, as the next +gpupvN. packaging/packages/
 # proxmox-plan.sh decides. A version that's published already isn't built again: the nightly skips it,
-# and a manual run refuses it. proxmox-stable.yml moves a package from testing to stable.
+# and a manual run refuses it. proxmox-stable.yml moves a set of packages from testing to stable.
 name: Proxmox package
 
 on:

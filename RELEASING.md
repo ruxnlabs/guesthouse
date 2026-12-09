@@ -116,7 +116,9 @@ If something's wrong after step 7, revert that one commit, and everyone goes bac
 
 The Proxmox package workflow builds each new `pve-qemu-kvm` from Proxmox the night it comes out and puts it in the `testing` suite of `pkg.ruxn.com/proxmox`. A version that's in either suite already isn't built again. When our patch changes and Proxmox's version doesn't, run the workflow by hand with a new suffix, such as `+gpupv2`. It refuses a version that's published.
 
-Once a build in `testing` has run with a GPU-PV VM on a real card, run the Proxmox stable workflow with its version, such as `11.1.3-4+gpupv1`. It waits for a reviewer's approval in the `proxmox-stable` environment, then copies the same file to `stable` and signs its index again.
+The Packages workflow puts each release's deb in that `testing` too, in a job of its own after the release's repositories are up. It's the file Guesthouse's apt repository has, so its attestation holds. If that job was cancelled, the Proxmox refresh workflow brings the release the next morning, or right away when it's run by hand.
+
+`stable` gets a set, the packages that have run together with a GPU-PV VM on a real card. Run the Proxmox stable workflow with each package `testing` has and the version that ran, such as `guesthouse=0.18.0-1 pve-qemu-kvm=11.1.3-4+gpupv2`. It waits for a reviewer's approval in the `proxmox-stable` environment. `packaging/packages/proxmox-set.sh promote` then checks `testing`'s signature and each file, and refuses a set that leaves out a package `testing` has, or that `stable` has something newer of. It copies the same files to `stable`, leaving a package that `stable` has in that version already as it is, and the workflow signs `stable`'s index again. `testing` keeps the newest three builds of each package and whatever `stable` has, so a set can name the Guesthouse that `stable` has with a newer `pve-qemu-kvm`. A set whose Guesthouse three newer releases have pushed out of `testing` has to run on a card again with a newer one.
 
 ## The Windows host
 

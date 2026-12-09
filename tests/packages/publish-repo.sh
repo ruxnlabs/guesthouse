@@ -116,6 +116,50 @@ release=$WORK/inside/tree/dists/testing/Release
 inside env VALID_UNTIL= >"$WORK/inside.out" 2>&1 || fail "the signing run without a date stopped"
 ! grep -q Valid-Until "$release" || fail "a Release file has Valid-Until when none was asked for."
 
+# Proxmox's repository takes the GPU-PV QEMU and the Guesthouse packages that go with it, and nothing else.
+cat >"$WORK/inside/bin/dpkg-deb" <<'STUB'
+#!/bin/sh
+name=${2##*/}
+printf '%s\n' "${name%%_*}"
+STUB
+chmod +x "$WORK/inside/bin/dpkg-deb"
+take() {
+    PATH=$WORK/inside/bin:$PATH TREE=$WORK/inside/tree SIGNING_KEY=0123456789ABCDEF0123456789ABCDEF01234567 \
+        SUITE=testing VALID_UNTIL='' sh "$SCRIPT" --inside proxmox "$WORK/debs/${1}_1.0-1_amd64.deb"
+}
+mkdir -p "$WORK/debs"
+for name in pve-qemu-kvm pve-qemu-kvm-dbgsym guesthouse guesthouse-pve bash pve-qemu-kvm-extra; do
+    : >"$WORK/debs/${name}_1.0-1_amd64.deb"
+done
+for name in pve-qemu-kvm pve-qemu-kvm-dbgsym guesthouse guesthouse-pve; do
+    take "$name" >"$WORK/inside.out" 2>&1 ||
+        fail "proxmox: $name isn't taken: $(cat "$WORK/inside.out")"
+done
+for name in bash pve-qemu-kvm-extra; do
+    if take "$name" >"$WORK/inside.out" 2>&1; then
+        fail "proxmox: $name is taken."
+    else
+        grep -q "isn't a package of this repository" "$WORK/inside.out" || fail "proxmox: $name stopped, but not for its name: $(cat "$WORK/inside.out")"
+    fi
+done
+
+# testing keeps the newest three of each package, and what stable has too. stable keeps its newest three.
+rm -rf "$WORK/inside/tree"
+mkdir -p "$WORK/inside/tree/pool/testing" "$WORK/inside/tree/pool/stable"
+for v in 1 2 3 4 5; do
+    : >"$WORK/inside/tree/pool/testing/guesthouse_0.$v.0-1_amd64.deb"
+    : >"$WORK/inside/tree/pool/stable/guesthouse_0.$v.0-1_amd64.deb"
+done
+rm -f "$WORK/inside/tree/pool/stable/guesthouse_0.2.0-1_amd64.deb" "$WORK/inside/tree/pool/stable/guesthouse_0.4.0-1_amd64.deb"
+inside env VALID_UNTIL='' >"$WORK/inside.out" 2>&1 || fail "testing's pruning run stopped: $(cat "$WORK/inside.out")"
+[ "$(cd "$WORK/inside/tree/pool/testing" && ls | tr '\n' ' ')" = 'guesthouse_0.1.0-1_amd64.deb guesthouse_0.3.0-1_amd64.deb guesthouse_0.4.0-1_amd64.deb guesthouse_0.5.0-1_amd64.deb ' ] ||
+    fail "testing kept $(cd "$WORK/inside/tree/pool/testing" && ls | tr '\n' ' ')"
+: >"$WORK/inside/tree/pool/stable/guesthouse_0.6.0-1_amd64.deb"
+PATH=$WORK/inside/bin:$PATH TREE=$WORK/inside/tree SIGNING_KEY=0123456789ABCDEF0123456789ABCDEF01234567 \
+    SUITE=stable VALID_UNTIL='' sh "$SCRIPT" --inside proxmox >"$WORK/inside.out" 2>&1 || fail "stable's pruning run stopped: $(cat "$WORK/inside.out")"
+[ "$(cd "$WORK/inside/tree/pool/stable" && ls | tr '\n' ' ')" = 'guesthouse_0.3.0-1_amd64.deb guesthouse_0.5.0-1_amd64.deb guesthouse_0.6.0-1_amd64.deb ' ] ||
+    fail "stable kept $(cd "$WORK/inside/tree/pool/stable" && ls | tr '\n' ' ')"
+
 # The images come from packaging/images/Dockerfile, each by digest.
 for name in debian fedora archlinux; do
     image=$(sh "$REPO/packaging/images/image-of.sh" "$name") || fail "image-of.sh has no $name."
