@@ -1,7 +1,9 @@
 # Publishes a release on pkg.ruxn.com once install.sh on main names it: a copy of its files, the deb,
 # rpm and pacman packages in their signed repositories, and guesthouse/latest.json, which install.sh's
 # --check-update and the app in a package read. Last of all comes the landing page at the domain's root.
-# RELEASING.md's step 7 is what starts it.
+# RELEASING.md's step 7 is what starts it. The deb also goes in the testing suite of pkg.ruxn.com/proxmox,
+# beside the GPU-PV pve-qemu-kvm, and reaches stable there with it, once the two have run on a card
+# (proxmox-stable.yml).
 #
 # The packages are the release's own payload, checked against the hash install.sh has, so they hold
 # what install.sh would install. Nothing published is ever replaced: a version that's up already stays.
@@ -161,6 +163,48 @@ jobs:
       # The key and the landing page, the page the very last of all, as it names the version.
       - name: Publish the key and the page
         run: sh packaging/packages/publish-page.sh "$RUNNER_TEMP" "$RUNNER_TEMP/latest.json"
+      - name: Forget the key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/signing-key.asc"
+
+  # The deb as Guesthouse's apt repository has it, checked against that repository's signed index, so the
+  # attestation above is this file's too. It's a job of its own, as the Proxmox repository has its own
+  # lock: the nightly and the promotion copy it down and up again as well. GitHub cancels a job that waits
+  # for the lock when another one comes to wait behind it, and then proxmox-refresh.yml brings the release
+  # the next morning.
+  proxmox:
+    name: put the deb in Proxmox's testing
+    needs: [build, publish]
+    if: needs.build.outputs.packages == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: packages
+    concurrency:
+      group: pkg-proxmox
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Take the signing key
+        env:
+          SIGNING_KEY_SECRET: ${{ secrets.PKG_SIGNING_KEY }}
+        run: sh packaging/packages/signing-key.sh "$RUNNER_TEMP"
+      # A release testing has already stays as it is, and nothing changes.
+      - name: Add it to testing
+        run: |
+          sh packaging/packages/bucket.sh pull proxmox repo
+          gpg --batch --dearmor <packaging/packages/ruxn-pkg.asc >"$RUNNER_TEMP/ruxn-pkg.gpg"
+          deb=$(sh packaging/packages/proxmox-set.sh release repo "$RUNNER_TEMP/ruxn-pkg.gpg" "$RUNNER_TEMP/new" "$VERSION")
+          if [ -n "$deb" ]; then
+            sh packaging/packages/publish-repo.sh proxmox repo testing "$deb"
+            sh packaging/packages/bucket.sh push repo proxmox
+          fi
       - name: Forget the key
         if: always()
         run: rm -f "$RUNNER_TEMP/signing-key.asc"

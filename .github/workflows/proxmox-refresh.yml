@@ -1,5 +1,7 @@
-# Signs the indexes of both Proxmox suites again each day, with the packages as they are, so the Release
-# files' Valid-Until moves forward. It adds, removes and promotes nothing.
+# Signs the indexes of both Proxmox suites again each day, so the Release files' Valid-Until moves forward.
+# It promotes nothing, and adds only the Guesthouse release guesthouse/latest.json names, when testing
+# hasn't got it: the Packages workflow puts each release there, but a job that waits for the lock is
+# cancelled when another one comes to wait behind it.
 name: Proxmox refresh
 
 on:
@@ -35,9 +37,19 @@ jobs:
       - name: Sign each suite that is published
         run: |
           sh packaging/packages/bucket.sh pull proxmox repo
+          gpg --batch --dearmor <packaging/packages/ruxn-pkg.asc >"$RUNNER_TEMP/ruxn-pkg.gpg"
+          # A release that can't be fetched waits for tomorrow, and the suites are signed again anyway.
+          deb=$(sh packaging/packages/proxmox-set.sh release repo "$RUNNER_TEMP/ruxn-pkg.gpg" "$RUNNER_TEMP/new") || {
+            echo "::warning::Guesthouse's newest release couldn't be checked for testing."
+            deb=
+          }
           for suite in testing stable; do
             if [ -d "repo/pool/$suite" ] && [ -f "repo/dists/$suite/InRelease" ]; then
-              sh packaging/packages/publish-repo.sh proxmox repo "$suite"
+              if [ "$suite" = testing ] && [ -n "$deb" ]; then
+                sh packaging/packages/publish-repo.sh proxmox repo testing "$deb"
+              else
+                sh packaging/packages/publish-repo.sh proxmox repo "$suite"
+              fi
             fi
           done
           sh packaging/packages/bucket.sh push repo proxmox

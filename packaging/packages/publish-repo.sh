@@ -5,10 +5,11 @@
 #
 # Usage: packaging/packages/publish-repo.sh KIND TREE [SUITE] [PACKAGE...]
 #
-# KIND is apt, rpm or pacman for Guesthouse's own, or proxmox for the GPU-PV pve-qemu-kvm. TREE is
-# the repository's folder. SUITE is apt's and proxmox's only: stable for Guesthouse's apt repository,
-# testing or stable for Proxmox's. With no packages it signs the indexes again, which is how a promotion
-# that copied a package into a suite's pool finishes.
+# KIND is apt, rpm or pacman for Guesthouse's own, or proxmox for the GPU-PV pve-qemu-kvm and the
+# guesthouse and guesthouse-pve that go with it. TREE is the repository's folder. SUITE is apt's and
+# proxmox's only: stable for Guesthouse's apt repository, testing or stable for Proxmox's. With no
+# packages it signs the indexes again, which is how a promotion that copied a package into a suite's
+# pool finishes.
 #
 # SIGNING_KEY_FILE names a file with the armored secret key, which is imported into a keyring of the
 # container's own and never leaves it. SIGNING_KEY is its fingerprint. The tools are installed first, in
@@ -108,12 +109,16 @@ add_to_pool() {
     done
 }
 
-# The newest $KEEP of each package's versions stay, by the version in the name.
+# The newest $KEEP of each package's versions stay, by the version in the name, and any that $KEEP_ALSO,
+# another pool, has too.
 prune_pool() {
     pool=$1
     pattern=$2
     # shellcheck disable=SC2010 # names of our own making, with no spaces
     ls "$pool" | grep -E "$pattern" | sort -V | head -n "-$KEEP" | while IFS= read -r old; do
+        if [ -n "${KEEP_ALSO:-}" ] && [ -e "$KEEP_ALSO/$old" ]; then
+            continue
+        fi
         say "removing $old, as $KEEP newer versions are kept"
         rm -f "$pool/$old" "$pool/$old.sig"
     done
@@ -228,7 +233,12 @@ inside() {
     trap hand_back EXIT
     case $kind in
         apt) publish_apt "$SUITE" Guesthouse 'guesthouse' "$@" ;;
-        proxmox) publish_apt "$SUITE" 'Guesthouse GPU-PV pve-qemu-kvm' 'pve-qemu-kvm(-dbgsym)?' "$@" ;;
+        # The label is the one the pins on hosts name, from when the repository held QEMU alone. What
+        # stable has stays in testing, so a set can still be made of it and something newer.
+        proxmox)
+            [ "$SUITE" = testing ] && KEEP_ALSO=$TREE/pool/stable
+            publish_apt "$SUITE" 'Guesthouse GPU-PV pve-qemu-kvm' 'pve-qemu-kvm(-dbgsym)?|guesthouse|guesthouse-pve' "$@"
+            ;;
         rpm) publish_rpm "$@" ;;
         pacman) publish_pacman "$@" ;;
     esac
@@ -286,7 +296,7 @@ main() {
     key_file=$(CDPATH='' cd -- "$(dirname -- "$SIGNING_KEY_FILE")" && pwd)/${SIGNING_KEY_FILE##*/}
     valid_until=
     if [ "$kind" = proxmox ]; then
-        valid_until=$(date -u -d "+$VALID_DAYS days" '+%a, %d %b %Y %H:%M:%S UTC') || die "can't work out the Valid-Until date."
+        valid_until=$(LC_ALL=C date -u -d "+$VALID_DAYS days" '+%a, %d %b %Y %H:%M:%S UTC') || die "can't work out the Valid-Until date."
     fi
     prepared_image "$kind"
     # The key is in this container only. It has no network, and the tools are in the image already.
