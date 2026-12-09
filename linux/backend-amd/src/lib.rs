@@ -1422,6 +1422,18 @@ impl Backend for AmdBackend {
         Ok(())
     }
 
+    fn has_zero_pages(&self) -> bool {
+        true
+    }
+
+    fn map_zero(&mut self, space: SpaceId, address: u64, length: u64) -> Result<(), BackendError> {
+        self.zero_pages(space, address, length, true)
+    }
+
+    fn unmap_zero(&mut self, space: SpaceId, address: u64, length: u64) -> Result<(), BackendError> {
+        self.zero_pages(space, address, length, false)
+    }
+
     fn unmap(&mut self, unmap: &UnmapRequest) -> Result<(), BackendError> {
         if !self.memory.contains_key(&unmap.memory) {
             return Err(BackendError::new("unmapping memory that does not exist"));

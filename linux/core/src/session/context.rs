@@ -148,6 +148,8 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
 
     /// Frees an address space, and anything still running or mapped there.
     pub(crate) fn close_space(&mut self, space: SpaceId) {
+        // The backend lets the zero pages go with the space, so nothing is put back as it closes.
+        self.forget_zero(space);
         let mut owned: Vec<u32> =
             self.queues.iter().filter(|(_, queue)| queue.space == space).map(|(&handle, _)| handle).collect();
         // Oldest first, as each gives back a fence and the order decides who gets which one next.

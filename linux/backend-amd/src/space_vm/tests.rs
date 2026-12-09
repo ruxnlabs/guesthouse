@@ -37,6 +37,7 @@ pub(super) fn space_without_a_card() -> SpaceVm {
         lists: BufferList::default(),
         own_handles: Default::default(),
         own_flags: Default::default(),
+        zero: Default::default(),
     }
 }
 

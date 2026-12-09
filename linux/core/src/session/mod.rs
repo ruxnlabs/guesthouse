@@ -20,6 +20,9 @@ mod sync;
 mod tests;
 mod waiting;
 mod window_lock;
+mod zero_pages;
+#[cfg(test)]
+mod zero_pages_tests;
 pub use window_lock::{OPEN_FLAG_WINDOW_MAPS, WINDOW_RESTORED_EVENT, WindowEvent};
 
 use crate::config::Config;
@@ -232,6 +235,9 @@ pub struct Session<B, M> {
     pub(crate) mapped_so_far: u64,
     /// In the order the guest asked, which decides who gets a freed range next.
     pub(crate) reserved_addresses: Vec<ReservedRange>,
+    /// Where each space's guest asked for the zero state, whatever is mapped on top: see
+    /// `zero_pages`.
+    pub(crate) zero_ranges: HashMap<SpaceId, guesthouse_backend::AddressRanges>,
     /// The last allocation each process made, if its memory has a kind of its own and nothing has
     /// mapped it yet: the process, then the handle and the kind. See `described_surface`.
     pub(crate) described_surfaces: HashMap<u32, (u32, MemoryKind)>,
@@ -332,6 +338,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             placed_mappings: HashMap::new(),
             mapped_so_far: 0,
             reserved_addresses: Vec::new(),
+            zero_ranges: HashMap::new(),
             described_surfaces: HashMap::new(),
             newest_description: None,
             surface_range_sizes: HashMap::new(),

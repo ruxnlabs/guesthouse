@@ -57,6 +57,20 @@ pub fn two_values_and_status(first: u64, second: u64, status: Status, out: &mut 
     put_u32(out, 0);
 }
 
+/// A protection bit: the range is put in the zero state, where reads give zero and writes are
+/// dropped. Only with no allocation (`D3DDDIGPUVIRTUALADDRESS_PROTECTION_TYPE`, bit 2).
+pub const PROTECTION_ZERO: u64 = 1 << 2;
+/// A protection bit: the range is put in the invalid state, where any access faults. Only with no
+/// allocation (bit 3).
+pub const PROTECTION_NO_ACCESS: u64 = 1 << 3;
+
+/// Whether a range with no allocation behind it goes to the zero state, by the protection asked
+/// for. Only an explicit no-access does not: Windows requires one of the two, and zero is the one
+/// that can't fault when a guest sends neither.
+pub fn zero_state(protection: u64) -> bool {
+    protection & PROTECTION_NO_ACCESS == 0 || protection & PROTECTION_ZERO != 0
+}
+
 /// A request to set GPU addresses aside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReserveRequest {
@@ -154,9 +168,11 @@ pub enum UpdateOperation {
         offset: u64,
         driver_protection: Option<u64>,
     },
+    /// `protection` says what the range becomes: [`PROTECTION_ZERO`] or [`PROTECTION_NO_ACCESS`].
     Unmap {
         address: u64,
         size: u64,
+        protection: u64,
     },
     Copy {
         source: u64,
@@ -197,7 +213,7 @@ impl UpdateOperation {
                 };
                 Self::Map { address, size, allocation: third as u32, offset, driver_protection }
             }
-            Self::KIND_UNMAP => Self::Unmap { address, size },
+            Self::KIND_UNMAP => Self::Unmap { address, size, protection: third },
             Self::KIND_COPY => Self::Copy { source: address, size, destination: third },
             other => Self::Unknown(other),
         })
@@ -284,6 +300,26 @@ mod tests {
         assert!(UpdateOperation::parse(&bytes).is_err());
         bytes[0] = 1;
         assert!(UpdateOperation::parse(&bytes).is_ok());
+    }
+
+    #[test]
+    fn an_unmap_reads_what_the_range_becomes() {
+        let mut bytes = [0; 64];
+        bytes[0] = 1;
+        set_u64(&mut bytes, 8, 0x4d40_1000);
+        set_u64(&mut bytes, 16, 0x1_0000);
+        set_u64(&mut bytes, 24, PROTECTION_ZERO);
+        let expected =
+            UpdateOperation::Unmap { address: 0x4d40_1000, size: 0x1_0000, protection: PROTECTION_ZERO };
+        assert_eq!(UpdateOperation::parse(&bytes), Ok(expected));
+    }
+
+    #[test]
+    fn only_an_explicit_no_access_leaves_a_range_without_zero_pages() {
+        assert!(zero_state(PROTECTION_ZERO));
+        assert!(zero_state(0), "Windows asks for one of the two; zero can't fault");
+        assert!(zero_state(1));
+        assert!(!zero_state(PROTECTION_NO_ACCESS));
     }
 
     #[test]

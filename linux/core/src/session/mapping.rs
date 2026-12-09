@@ -54,6 +54,24 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         let request = GuestMap::parse(message)?;
         let handle = request.allocation;
         if handle == 0 {
+            // No memory: the range goes to the zero state or to nothing, by the protection asked for.
+            let protection = GuestMap::protections(message).unwrap_or_default().0;
+            let length = request.pages.checked_mul(PAGE_SIZE).unwrap_or(0);
+            if request.address != 0
+                && length != 0
+                && self.gpu_addresses.guest_may_map(request.address, length)
+            {
+                let space = self.space_for(MessageHeader::process_of(message)?)?;
+                // Answered as done either way, as before: a guest told otherwise gives up on the
+                // resource, and a backend that couldn't has said why.
+                self.map_no_allocation(request.address, length, protection, space);
+            } else {
+                log::debug!(
+                    "a map with no allocation at {:#x} for {length:#x}, protection {protection:#x}, outside \
+                     the GPU address ranges: nothing done",
+                    request.address
+                );
+            }
             map_answer(request.address, Status::SUCCESS, out);
             return Ok(());
         }
@@ -342,12 +360,19 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 let tail = Mapping { address: end, first, length: found_end - end, ..found };
                 self.map_piece(handle, tail)?;
             }
+            let hole = found.address.max(address);
+            self.refill_zero(hole, found_end.min(end) - hole, space);
         }
         Ok(())
     }
 
     /// Empties a range, including anything still waiting for the GPU before it is unmapped.
-    fn clear_gpu_addresses(&mut self, address: u64, size: u64, space: SpaceId) -> Result<(), BackendError> {
+    pub(super) fn clear_gpu_addresses(
+        &mut self,
+        address: u64,
+        size: u64,
+        space: SpaceId,
+    ) -> Result<(), BackendError> {
         self.unmap_gpu_addresses(address, size, space)?;
         let in_range = |freed: &FreedAllocation| {
             freed.mappings.iter().any(|mapping| mapping.space == space && mapping.overlaps(address, size))
@@ -444,7 +469,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 let piece = Mapping { address, first: offset, length: size, space, driver_protection };
                 self.map_piece(allocation, piece)
             }
-            UpdateOperation::Unmap { address, size } => self.unmap_gpu_addresses(address, size, space),
+            UpdateOperation::Unmap { address, size, protection } => {
+                self.unmap_gpu_addresses(address, size, space)?;
+                self.after_unmap(address, size, protection, space);
+                Ok(())
+            }
             UpdateOperation::Copy { source, size, destination } => {
                 self.copy_mappings(source, size, destination, space)
             }
