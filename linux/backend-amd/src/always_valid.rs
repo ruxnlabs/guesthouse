@@ -2,7 +2,7 @@
 //! [`AmdBackend::make_always_valid`].
 
 use crate::space_vm::{Origin, always_valid_key};
-use crate::{AmdBackend, Bo, memory, protocol};
+use crate::{ALWAYS_VALID_VARIABLE, AmdBackend, Bo, memory, protocol};
 use guesthouse_backend::{Backend, BackendError, MemoryId, MemoryKind, SpaceId};
 
 /// What an always-valid buffer is, to make a plain one like it when it has to move.
@@ -17,6 +17,20 @@ pub(crate) struct AlwaysValidBuffer {
 /// An always-valid buffer becomes a plain one on the first open, its content copied and
 /// its mappings made again at the same addresses, before anything outside its space reaches it.
 impl AmdBackend {
+    /// Makes memory that one process's space alone is expected to use always valid in that space's
+    /// own open of the card, so its submissions needn't list it: amdgpu walks every listed buffer at
+    /// each submission, and a game lists hundreds. The daemon calls this unless it was started with
+    /// [`ALWAYS_VALID_VARIABLE`] off. Such a buffer can't be exported or reached from another open, so
+    /// the first time anything else needs it (another space maps it, the CPU reads or moves it, or it
+    /// is exported) it is copied by the DMA engine into a plain buffer on the first open, and its
+    /// mappings are made again at the same addresses.
+    pub fn make_always_valid(&mut self) {
+        log::info!(
+            "memory one space alone uses is made always valid there ({ALWAYS_VALID_VARIABLE}=0 turns it off)"
+        );
+        self.always_valid = true;
+    }
+
     /// Makes memory only `space` uses always valid on that space's own open, or as before if it can't.
     pub(crate) fn allocate_always_valid(
         &mut self,

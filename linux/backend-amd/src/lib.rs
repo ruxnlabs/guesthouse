@@ -326,18 +326,6 @@ impl AmdBackend {
         self.gl_copies = true;
     }
 
-    /// Makes memory that one process's space alone is expected to use always valid in that space's
-    /// own open of the card, so its submissions needn't list it: amdgpu walks every listed buffer at
-    /// each submission, and a game lists hundreds. The daemon calls this when it was started with
-    /// [`ALWAYS_VALID_VARIABLE`] on. Such a buffer can't be exported or reached from another open, so
-    /// the first time anything else needs it (another space maps it, the CPU reads or moves it, or it
-    /// is exported) it is copied by the DMA engine into a plain buffer on the first open, and its
-    /// mappings are made again at the same addresses.
-    pub fn make_always_valid(&mut self) {
-        log::info!("{ALWAYS_VALID_VARIABLE} is on: memory one space alone uses is made always valid there");
-        self.always_valid = true;
-    }
-
     /// Offers the guest the card's video engine, where it can be: see [`video`]. The daemon calls
     /// this when it was started with [`VIDEO_VARIABLE`] on, before the guest is told anything about
     /// the card. On a card it can't be offered on, a warning says why, and the guest is told what
