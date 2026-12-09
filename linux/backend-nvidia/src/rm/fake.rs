@@ -237,6 +237,7 @@ impl FakeRm {
     /// Runs what every copy channel has been given, as a card that was stuck and has come back.
     pub fn run_engine(&mut self) {
         self.engine.running = true;
+        self.engine.hung.clear();
         for token in self.engine.channels.keys().copied().collect::<Vec<_>>() {
             self.engine.run(token, &self.mapped, &self.exports);
         }
@@ -269,12 +270,17 @@ impl FakeRm {
             && let Some(control_base) = control_base
         {
             let area = ChannelArea {
+                memory: area_memory,
                 host_address,
                 control_address: control_base + control_offset,
                 gpu_address: ring,
                 ring_entries,
             };
             self.engine.channels.insert(token, area);
+            if self.engine.hang_next_channels > 0 {
+                self.engine.hang_next_channels -= 1;
+                self.engine.hung.insert(token);
+            }
         }
     }
 
@@ -361,6 +367,7 @@ impl Rm for FakeRm {
 
     fn free(&mut self, parent: Handle, handle: Handle) -> Result<(), RmError> {
         self.calls.push(Call::Free { parent, handle });
+        self.engine.closed(handle);
         Ok(())
     }
 

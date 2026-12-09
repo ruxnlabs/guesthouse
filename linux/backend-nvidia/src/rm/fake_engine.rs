@@ -38,6 +38,8 @@ impl EngineCopy {
 /// Where a copy channel's host area is.
 #[derive(Debug, Clone, Copy)]
 pub struct ChannelArea {
+    /// The memory the area is in, whose free closes the channel.
+    pub memory: Handle,
     pub host_address: u64,
     pub control_address: u64,
     pub gpu_address: u64,
@@ -84,6 +86,11 @@ pub struct FakeEngine {
     /// What a real card would have called a fault: touching addresses nothing is mapped at.
     pub faults: Vec<String>,
     pub channels: HashMap<u32, ChannelArea>,
+    /// How many of the copy channels made from now on hang: their doorbells do nothing until
+    /// [`FakeRm::run_engine`](super::fake::FakeRm::run_engine), as a card that comes back.
+    pub hang_next_channels: usize,
+    /// The channels that hang, by token.
+    pub hung: std::collections::HashSet<u32>,
     read_up_to: HashMap<u32, u32>,
 }
 
@@ -99,6 +106,9 @@ impl FakeEngine {
     /// Runs what a channel has been given since it last looked.
     pub fn run(&mut self, token: u32, mapped: &Mapped, exports: &HashMap<Handle, File>) {
         let Some(area) = self.channels.get(&token).copied() else { return };
+        if self.hung.contains(&token) {
+            return;
+        }
         let put = area.load_control(GP_PUT);
         let mut at = self.read_up_to.get(&token).copied().unwrap_or(0);
         while at != put {
@@ -133,6 +143,11 @@ impl FakeEngine {
             }
             at += header.stride();
         }
+    }
+
+    /// A channel whose area is freed is closed, and runs nothing more.
+    pub fn closed(&mut self, memory: Handle) {
+        self.channels.retain(|_, area| area.memory != memory);
     }
 
     fn check(&mut self, what: &str, address: u64, end: u64, mapped: &Mapped) -> Option<(u64, Handle)> {

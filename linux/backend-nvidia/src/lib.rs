@@ -21,6 +21,7 @@ mod guest_clock;
 pub mod inf;
 mod list_repair;
 mod local_window;
+mod moving;
 mod page_kind;
 mod peek;
 pub mod private_data;
@@ -165,6 +166,9 @@ pub struct NvidiaBackend<R> {
     pub(crate) copier: Option<Copier>,
     /// Spaces whose work faulted, for the core to count: see [`Backend::take_fault`].
     pub(crate) faults: std::collections::VecDeque<SpaceId>,
+    /// True when a move gave up on two copy channels and the copy under way went with them, so the
+    /// next poll says it failed rather than finding a new channel idle and calling it done.
+    pub(crate) copy_lost: bool,
     pub(crate) peek_page: Option<peek::PeekPage>,
     /// Rings named in queues' private data, by queue.
     pub(crate) guest_rings: HashMap<u32, GuestRing>,
@@ -285,6 +289,7 @@ impl<R: Rm> NvidiaBackend<R> {
             queues: HashMap::new(),
             copier: None,
             faults: std::collections::VecDeque::new(),
+            copy_lost: false,
             peek_page: None,
             guest_rings: HashMap::new(),
             ring_moves: RingMoves::default(),
