@@ -98,7 +98,7 @@ pub fn transcode_png(
 ) -> Result<EncodedImage, String> {
     let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
     let mut reader = decoder.read_info().map_err(|e| format!("decode png: {e}"))?;
-    let buf_size = reader.output_buffer_size();
+    let buf_size = reader.output_buffer_size().ok_or("decode png: the picture is too large for memory")?;
     let mut buf = vec![0u8; buf_size];
     let info = reader.next_frame(&mut buf).map_err(|e| format!("read png frame: {e}"))?;
     let width = info.width;
@@ -368,7 +368,7 @@ mod tests {
         .unwrap();
         let decoder = png::Decoder::new(std::io::Cursor::new(&img.bytes));
         let mut reader = decoder.read_info().unwrap();
-        let mut decoded = vec![0u8; reader.output_buffer_size()];
+        let mut decoded = vec![0u8; reader.output_buffer_size().unwrap()];
         reader.next_frame(&mut decoded).unwrap();
         let mid_r = decoded[0];
         let white_r = decoded[3];
