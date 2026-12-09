@@ -346,8 +346,22 @@ impl<R: Rm> Device<R> {
         self.rm.export_dmabuf(self.device, memory, size)
     }
 
-    /// The GPU's clock in nanoseconds, which is what its timestamps count.
+    /// The GPU's clock in nanoseconds, which is what its timestamps count. Read from the doorbell's
+    /// page once that is mapped, and asked of the RM until then.
+    ///
+    /// Asking the RM waits for the host driver's lock, and a guest asks for this clock many times a
+    /// frame. Measured: a program on the host read the card's sensors ten times a second and held
+    /// the lock for 13 ms each time, where Marathon asks 93 times a frame, so one frame in eight
+    /// took 14 ms longer.
     pub fn gpu_time(&mut self) -> Result<u64, RmError> {
+        match self.rm.read_gpu_timer() {
+            Some(time) => Ok(time),
+            None => self.gpu_time_from_rm(),
+        }
+    }
+
+    /// The same clock, asked of the RM.
+    pub fn gpu_time_from_rm(&mut self) -> Result<u64, RmError> {
         let mut params = [0; 8];
         self.control(self.subdevice, CONTROL_GET_TIME, &mut params)?;
         Ok(u64::from_le_bytes(params))
@@ -394,6 +408,22 @@ mod tests {
 
     fn device() -> Device<FakeRm> {
         Device::open(FakeRm::new(), &HOST_615).unwrap()
+    }
+
+    #[test]
+    fn the_clock_is_read_from_the_doorbells_page_once_it_is_there() {
+        let asks = |device: &Device<FakeRm>| {
+            let asked = |call: &&Call| matches!(call, Call::Control { command: CONTROL_GET_TIME, .. });
+            device.rm.calls.iter().filter(asked).count()
+        };
+        let mut device = device();
+        crate::rm::fake_card::install(&mut device.rm);
+        assert_eq!(device.gpu_time().unwrap(), 123_456_789);
+        assert_eq!(asks(&device), 1);
+
+        device.rm.gpu_timer = Some(5_000);
+        assert_eq!(device.gpu_time().unwrap(), 5_000);
+        assert_eq!(asks(&device), 1, "the RM and its lock are left alone");
     }
 
     #[test]
