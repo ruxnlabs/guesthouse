@@ -1,14 +1,14 @@
 //! Send Report, as the GTK app's dialog (`report_dialog/`): gathered again whenever a choice changes,
-//! then written into the app's reports folder and copied where the person says. Nothing is sent: once
-//! saved, the dialog offers a GitHub issue, filled in as the GTK app's is after sending, for the
-//! person to check, post, and attach the file to.
+//! then written into the app's reports folder and either sent, for the ID the server gives it, or
+//! copied where the person says. Then the dialog offers a GitHub issue, filled in with the ID (or the
+//! saved file's name), for the person to check and post.
 
 use super::{DialogsMsg, Open, PathFor, show};
 use crate::app::{App, Message};
 use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::report::{
     Bundle, Collection, ProblemKind, Request, Words, before_sending, collect, latest_machine, new_issue_link,
-    write_in_reports_folder,
+    send::send, write_in_reports_folder,
 };
 use guesthouse_ui::PathKind;
 use guesthouse_ui::areas::dialogs::{DialogsAction, DialogsField};
@@ -40,6 +40,12 @@ pub struct Report {
     pub bundle: Option<Bundle>,
     /// Where it was copied to.
     pub saved: Option<PathBuf>,
+    /// It is being written and sent.
+    pub sending: bool,
+    /// The ID the server gave it, once sent.
+    pub sent: Option<String>,
+    /// Why the last try wasn't sent.
+    pub send_problem: Option<String>,
 }
 
 impl Report {
@@ -62,11 +68,14 @@ impl Report {
         self.collected.as_ref().map_or_else(|| GATHERING.to_owned(), contents_text)
     }
 
-    /// What to say before it's saved, when it would be thin. The shared words are for a report that
-    /// is sent; this one is saved to a file, so they say that.
+    /// What to say before it's sent or saved, when it would be thin.
     pub fn thin(&self) -> Option<String> {
-        let said = before_sending(self.collected.as_ref()?, self.request().kind)?;
-        Some(said.replace("then send.", "then save it.").replace("send anyway.", "save it anyway."))
+        before_sending(self.collected.as_ref()?, self.request().kind)
+    }
+
+    /// Sent or saved: the choices are kept as they went.
+    fn done(&self) -> bool {
+        self.saved.is_some() || self.sent.is_some()
     }
 }
 
@@ -106,9 +115,10 @@ fn look(app: &mut App) {
 
 pub fn act(app: &mut App, action: DialogsAction) {
     let Some(report) = report_mut(app) else { return };
-    if report.saved.is_some() && action != DialogsAction::OpenReportIssue {
+    if (report.done() && action != DialogsAction::OpenReportIssue) || report.sending {
         return;
     }
+    report.send_problem = None;
     match action {
         DialogsAction::ReportMachine(n) if n <= report.machines.len() => {
             report.machine = n;
@@ -118,6 +128,7 @@ pub fn act(app: &mut App, action: DialogsAction) {
         DialogsAction::ToggleGuestSerial => report.guest_serial = !report.guest_serial,
         DialogsAction::ToggleGuestLogs => report.guest_logs = !report.guest_logs,
         DialogsAction::SaveReport => return save(app),
+        DialogsAction::SendReport => return send_report(app),
         DialogsAction::OpenReportIssue => return issue(app),
         _ => return,
     }
@@ -135,13 +146,35 @@ fn save(app: &mut App) {
     });
 }
 
-/// The issue, as the GTK app offers after sending, with the saved file's name where the report's ID
-/// would be.
+/// Writes it and sends it with the system's curl, as `guesthouse-report` does.
+fn send_report(app: &mut App) {
+    let Some(report) = report_mut(app) else { return };
+    let Some(collection) = report.collected.clone().filter(|_| !report.writing) else { return };
+    report.sending = true;
+    let words = report.words();
+    app.jobs.spawn("send report", move |context| {
+        let sent = write_in_reports_folder(context, &collection, &words)
+            .map_err(|failure| format!("The report couldn't be written: {}", failure.0))
+            .and_then(|bundle| match send(&bundle) {
+                Ok(id) => Ok((Box::new(bundle), id)),
+                Err(failure) => Err(format!(
+                    "It wasn't sent. {} It is still in {}, and Save to File… keeps a copy.",
+                    failure.0,
+                    bundle.path.display()
+                )),
+            });
+        Message::Dialogs(DialogsMsg::Sent(sent))
+    });
+}
+
+/// The issue, as the GTK app offers after sending: with the report's ID, or the saved file's name
+/// where the ID would be.
 fn issue(app: &mut App) {
     let Some(report) = report_mut(app) else { return };
     let Some(bundle) = report.bundle.clone() else { return };
     let description = report.description.clone();
-    let name = bundle.path.file_stem().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let file = bundle.path.file_stem().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = report.sent.clone().unwrap_or(file);
     app.jobs.spawn("issue link", move |context| {
         Message::Dialogs(DialogsMsg::IssueLink(new_issue_link(context, &name, &bundle, &description)))
     });
@@ -200,6 +233,16 @@ pub fn took(app: &mut App, msg: DialogsMsg) {
         DialogsMsg::Written(Err(problem)) => {
             report.writing = false;
             app.problem(format!("The report couldn't be written: {problem}"));
+        }
+        DialogsMsg::Sent(sent) => {
+            report.sending = false;
+            match sent {
+                Ok((bundle, id)) => {
+                    report.bundle = Some(*bundle);
+                    report.sent = Some(id);
+                }
+                Err(problem) => report.send_problem = Some(problem),
+            }
         }
         DialogsMsg::Copied(copied) => {
             report.writing = false;

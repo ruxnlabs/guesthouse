@@ -108,6 +108,18 @@ pub struct ReportSheetVm {
     pub ready: bool,
     /// Where it was saved, once it was: the dialog then offers an issue.
     pub saved: Option<String>,
+    /// Sending, on a host that sends reports; `None` shows no Send.
+    pub send: Option<ReportSendVm>,
+}
+
+/// Send Report's sending: under way, the ID the server gave, or why it wasn't sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReportSendVm {
+    pub sending: bool,
+    /// Once sent: the dialog says it and then offers an issue.
+    pub id: Option<String>,
+    /// Why the last try wasn't sent; it can be tried again or saved.
+    pub problem: Option<String>,
 }
 
 /// The pages the area opens in the browser.
@@ -162,6 +174,7 @@ pub enum DialogsAction {
     ToggleGuestSerial,
     ToggleGuestLogs,
     SaveReport,
+    SendReport,
     OpenReportIssue,
     /// Mac-only actions (`dialogs_mac.rs`, `install_view.rs`, `overview.rs`).
     Mac(MacUiAction),

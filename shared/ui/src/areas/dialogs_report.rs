@@ -1,6 +1,6 @@
 //! Send Report, as the GTK app's dialog (`report_dialog/`): the machine and the kind of problem, the
-//! guest's logs, what went wrong, and what the report holds. This one is never sent: it is saved to a
-//! file, and then an issue can be opened for it.
+//! guest's logs, what went wrong, and what the report holds. It is sent for an ID where the host sends
+//! reports (`ReportSheetVm::send`), or saved to a file; then an issue can be opened for it.
 
 use super::super::PageCx;
 use super::super::dialogs::{DialogsAction, DialogsField, ReportSheetVm};
@@ -57,6 +57,9 @@ const WHAT_IS_SAVED: &str = "A report holds the app's log, the chosen machine's 
 const AFTER_SAVING: &str = "Also open a GitHub issue? Your browser opens on one filled in with the report's facts, \
                             what you wrote and a few lines of the app's own log, for you to check before you post \
                             it. Attach the saved report to it.";
+const AFTER_SENDING: &str = "Also open a GitHub issue? Your browser opens on one filled in with the report's ID, \
+                             what you wrote and a few lines of the app's own log, for you to check before you \
+                             post it.";
 
 fn act(action: DialogsAction) -> UiAction {
     UiAction::Dialogs(action)
@@ -64,7 +67,9 @@ fn act(action: DialogsAction) -> UiAction {
 
 pub(super) fn report(report: &ReportSheetVm, cx: &PageCx) -> Stateful<Div> {
     let p = cx.p;
-    let open = report.saved.is_none();
+    let sending = report.send.as_ref().is_some_and(|send| send.sending);
+    let sent = report.send.as_ref().and_then(|send| send.id.clone());
+    let open = report.saved.is_none() && sent.is_none() && !sending;
     let switch = |id: &'static str, on: bool, action: DialogsAction| {
         toggle_switch(id, on, open, p, cx.on(act(action))).into_any_element()
     };
@@ -82,10 +87,19 @@ pub(super) fn report(report: &ReportSheetVm, cx: &PageCx) -> Stateful<Div> {
         .flex_col()
         .gap(px(6.0));
     // Once saved, what comes next is said first; until then, whether the report would be thin.
-    if let Some(path) = &report.saved {
+    let problem = report.send.as_ref().and_then(|send| send.problem.clone());
+    if let Some(id) = &sent {
+        let said = format!("Sent. The report's ID is {id}. Mention it wherever you talk about this problem.");
+        body = body
+            .child(notice_banner(&said, false, p).flex_shrink_0())
+            .child(copy_line("rep-id", id, p, cx.on(UiAction::CopyText(id.clone()))))
+            .child(note(AFTER_SENDING, p));
+    } else if let Some(path) = &report.saved {
         body = body
             .child(notice_banner(&format!("Saved to {path}"), false, p).flex_shrink_0())
             .child(note(AFTER_SAVING, p));
+    } else if let Some(problem) = &problem {
+        body = body.child(notice_banner(problem, true, p).flex_shrink_0());
     } else if let Some(thin) = &report.thin {
         body = body.child(notice_banner(thin, false, p).flex_shrink_0());
     }
@@ -183,8 +197,9 @@ pub(super) fn report(report: &ReportSheetVm, cx: &PageCx) -> Stateful<Div> {
         )))
         .child(preview);
     let mut footer = div().w_full().flex().flex_wrap().justify_end().gap(px(8.0));
-    match &report.saved {
-        None => {
+    match (&report.saved, &sent) {
+        (None, None) => {
+            let save_kind = if report.send.is_some() { BtnKind::Secondary } else { BtnKind::Primary };
             footer = footer
                 .child(clickable_btn(
                     "rep-cancel",
@@ -197,13 +212,23 @@ pub(super) fn report(report: &ReportSheetVm, cx: &PageCx) -> Stateful<Div> {
                 .child(clickable_btn(
                     "rep-save",
                     "Save to File…",
-                    BtnKind::Primary,
-                    report.ready,
+                    save_kind,
+                    report.ready && !sending,
                     p,
                     cx.on(act(DialogsAction::SaveReport)),
                 ));
+            if report.send.is_some() {
+                footer = footer.child(clickable_btn(
+                    "rep-send",
+                    if sending { "Sending…" } else { "Send" },
+                    BtnKind::Primary,
+                    report.ready && !sending,
+                    p,
+                    cx.on(act(DialogsAction::SendReport)),
+                ));
+            }
         }
-        Some(_) => {
+        _ => {
             footer = footer
                 .child(clickable_btn(
                     "rep-close",

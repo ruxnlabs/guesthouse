@@ -7,7 +7,7 @@ use guesthouse_app_core::report::ProblemKind;
 use guesthouse_app_core::screen::keys::SHORTCUTS as SCREEN_SHORTCUTS;
 use guesthouse_app_core::updates::VERSION;
 use guesthouse_ui::areas::dialogs::{
-    AboutVm, DialogsArea, DialogsSheet, LogVm, PreferencesVm, ReportSheetVm, ShortcutsVm,
+    AboutVm, DialogsArea, DialogsSheet, LogVm, PreferencesVm, ReportSendVm, ReportSheetVm, ShortcutsVm,
 };
 
 /// The app's icon, as the desktop shows it, for About.
@@ -90,7 +90,12 @@ fn report_vm(report: &Report) -> ReportSheetVm {
         description: report.description.clone(),
         contact: report.contact.clone(),
         contents: report.contents(),
-        ready: report.collected.is_some() && !report.writing,
+        ready: report.collected.is_some() && !report.writing && !report.sending,
         saved: report.saved.as_ref().map(|path| path.display().to_string()),
+        send: Some(ReportSendVm {
+            sending: report.sending,
+            id: report.sent.clone(),
+            problem: report.send_problem.clone(),
+        }),
     }
 }

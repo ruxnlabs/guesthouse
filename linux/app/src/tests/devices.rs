@@ -229,6 +229,8 @@ fn usb_devices_are_read_on_the_devices_tab_and_attach_needs_a_running_machine() 
     });
     let question = question.expect("the step as root");
     assert_eq!(question.title, "One Step Needs Root");
+    // It is the page's last row, so the page goes to it (issue 872: it landed under the window).
+    assert_eq!(crate::view_model::build(&app).page_to_end, 1);
     assert!(question.block.unwrap().contains("udevadm"));
     assert!(question.confirm.is_none());
     act(&mut app, devices(DevicesAction::Answer(false)));
