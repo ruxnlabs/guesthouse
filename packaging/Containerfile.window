@@ -1,6 +1,6 @@
-# Where the app's window, `guesthouse`, is built: Ubuntu 24.04, the oldest system a release runs on. GPUI
-# calls libm's float functions, and built on Fedora 44 it asks for glibc 2.43 (acosf, atan2f and the
-# like), past what a release promises; here it asks for at most 2.39. It links xkbcommon and XCB, and
+# Where the app's window, `guesthouse`, and the screen are built: Ubuntu 24.04, the oldest system a
+# release runs on. Both call libm's float functions, and built on Fedora 44 they ask for glibc 2.43
+# (acosf, atan2f and the like), past what a release promises; here they ask for at most 2.39. It links xkbcommon and XCB, and
 # opens Wayland's client, Vulkan and fontconfig itself. Rust is Ubuntu's own newest, at the workspace's
 # rust-version or later. Everything else is built in Containerfile, as before.
 FROM docker.io/library/ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b

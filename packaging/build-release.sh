@@ -521,7 +521,7 @@ stage_intel_probe() {
 stage_app() {
     target_folder=${CARGO_TARGET_DIR:-$REPO/target}
     # shellcheck disable=SC2046 # empty, or the flag and its value
-    (cd "$REPO" && cargo build --release --locked -p guesthouse-screen -p guesthouse-app-core \
+    (cd "$REPO" && cargo build --release --locked -p guesthouse-app-core \
         -p guesthouse-clock-helper -p guesthouse-daemon $(daemon_features))
     # The lab's stand-in card is never in a build for people. Its switch's name is only in a daemon
     # built with it.
@@ -529,7 +529,7 @@ stage_app() {
         die "guesthouse-daemon was built with the lab's stand-in card, which is never in a release."
     mkdir -p "$OUT/stage"
     stage_intel_probe
-    for program in guesthouse-screen guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-vm \
+    for program in guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-vm \
         guesthouse-report guesthouse-remote-view guesthouse-clock-helper; do
         cp "$target_folder/release/$program" "$OUT/stage/"
     done
@@ -541,25 +541,23 @@ stage_app() {
     fi
     # install.sh makes the clock helper setuid root, and a setuid program ignores $ORIGIN.
     ! readelf -d "$OUT/stage/guesthouse-clock-helper" | grep -Eq 'RPATH|RUNPATH' || die "the clock helper has an rpath."
-    # A screen with HDR won't load on GTK older than 4.16, so a second one goes along for those, and
-    # install.sh keeps the one that fits. It's the lower floor, so it's what the symbols are read from.
-    # The app is GPUI's and has no GTK in it.
-    (cd "$REPO" && cargo build --release --locked -p guesthouse-screen --no-default-features)
-    cp "$target_folder/release/guesthouse-screen" "$OUT/stage/guesthouse-screen-no-hdr"
-    write_symbol_needs "$OUT/stage/guesthouse-screen-no-hdr"
     mkdir -p "$OUT/stage/share"
     cp "$REPO/linux/app/data/$APP_ID.desktop" "$OUT/stage/share/"
     cp -R "$REPO/linux/app/data/icons" "$OUT/stage/share/"
-    say "the screen and the helpers are in $OUT/stage"
+    say "the daemon and the helpers are in $OUT/stage"
 }
 
 # Its own stage, as it's built in its own image (build-in-images.sh says why).
+# The screen is built here too: it has no GTK in it since 0.18.0, and like GPUI it calls libm's float
+# functions, which on Fedora 44 ask for glibc 2.43. It has HDR on any desktop, so there is no second
+# screen without it any more, and needs-symbols is empty: install.sh then asks for no GTK symbol.
 stage_window() {
     target_folder=${CARGO_TARGET_DIR:-$REPO/target}
-    (cd "$REPO" && cargo build --release --locked -p guesthouse-app)
+    (cd "$REPO" && cargo build --release --locked -p guesthouse-app -p guesthouse-screen)
     mkdir -p "$OUT/stage"
-    cp "$target_folder/release/guesthouse" "$OUT/stage/"
-    say "the app's window is in $OUT/stage"
+    cp "$target_folder/release/guesthouse" "$target_folder/release/guesthouse-screen" "$OUT/stage/"
+    write_symbol_needs "$OUT/stage/guesthouse-screen"
+    say "the app's window and the screen are in $OUT/stage"
 }
 
 # The highest glibc symbol version anything here asks for, which is what the host must have.
