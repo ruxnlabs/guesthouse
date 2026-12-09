@@ -51,6 +51,8 @@ jobs:
         run: sh tests/windows/drive-manifest.sh && bash tests/windows/drive-manifest.sh
       - name: Release notes, on a made-up repo
         run: python3 tests/release-notes/test.py
+      - name: The attribution check, on a made-up repo
+        run: bash tests/attribution/run.sh
       - name: Credits, with odd titles
         run: python3 tests/release-credits/test.py
       - name: The guest modules' copies of what the QEMU device shares
