@@ -86,6 +86,10 @@ typedef struct _RUXNWDDM_KOSM_REGION {
 	ULONG slab_first_page;
 	ULONG slab_pages;
 	RUXNWDDM_PAGES direct;
+	// KOSM_REGION_PAGES: MDL owning scattered 16 KiB chunks and contiguous piece table.
+	PMDL pages_mdl;
+	RUXNWDDM_PAGES pieces_table;
+	ULONG piece_count;
 	PMDL mdl;
 	PVOID user_va;
 	PHYSICAL_ADDRESS phys;
@@ -162,6 +166,7 @@ struct _RUXNWDDM_KOSM {
 	UCHAR *kring;
 	ULONG helper_version;
 	ULONG helper_epoch;
+	BOOLEAN pages_enabled;
 	ULONG open_serial;
 	ULONG region_serial;
 	volatile LONG gone;
@@ -226,5 +231,12 @@ void kosm_ctx_wake(RUXNWDDM_KOSM_CTX *ctx, BOOLEAN force_error);
 NTSTATUS kosm_wait_escape(RUXNWDDM_KOSM_CTX *ctx, struct ruxnwddm_escape_kosm_wait *req);
 NTSTATUS kosm_event_bind_escape(RUXNWDDM_KOSM_CTX *ctx,
 				struct ruxnwddm_escape_kosm_event_bind *req);
+
+// pvg_kosm_pages.c
+NTSTATUS kosm_pages_alloc(ULONG64 size, MEMORY_CACHING_TYPE cache, PMDL *mdl_out,
+			  RUXNWDDM_PAGES *table_out, ULONG *pieces_out);
+NTSTATUS kosm_pages_map_user(PMDL mdl, MEMORY_CACHING_TYPE cache, PVOID *user_out);
+void kosm_pages_unmap_user(PMDL mdl, PVOID *user, PEPROCESS owner);
+void kosm_pages_free(PMDL *mdl, RUXNWDDM_PAGES *table, BOOLEAN mapped_still);
 
 #endif

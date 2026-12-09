@@ -140,6 +140,10 @@ void kosm_region_drop(RUXNWDDM_KOSM_REGION *region)
 	if (region->kind == KOSM_REGION_SURFACE) {
 		if (region->surface)
 			pvg_surface_drop(kosm->adapter->pvg, region->surface);
+	} else if (region->kind == KOSM_REGION_PAGES) {
+		kosm_pages_free(&region->pages_mdl, &region->pieces_table,
+				region->user_va != NULL);
+		kosm_count_add(kosm, &kosm->counts.region_bytes, -(LONG64)region->size);
 	} else {
 		kosm_pool_free(kosm, region->slab_idx, region->slab_first_page,
 			       region->slab_pages, &region->direct);
@@ -157,6 +161,8 @@ static void region_let_go_locked(RUXNWDDM_KOSM_CTX *ctx, RUXNWDDM_KOSM_REGION *r
 	ctx->regions[region->id] = NULL;
 	if (region->kind == KOSM_REGION_GUEST)
 		unmap_user(&region->mdl, &region->user_va, ctx->process);
+	else if (region->kind == KOSM_REGION_PAGES)
+		kosm_pages_unmap_user(region->pages_mdl, &region->user_va, ctx->process);
 
 	RtlZeroMemory(&rec, sizeof(rec));
 	rec.hdr = KOSM_HDR(KOSM_OP_K_REGION_FREE, KOSM_WORDS(rec), ctx->index);
@@ -494,25 +500,43 @@ static NTSTATUS region_create(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 		return STATUS_INSUFFICIENT_RESOURCES;
 	InitializeListHead(&region->reap_link);
 	region->refs = 1;
-	region->kind = KOSM_REGION_GUEST;
+	region->kind = kosm->pages_enabled ? KOSM_REGION_PAGES : KOSM_REGION_GUEST;
 	region->flags = req->flags;
 	region->size = req->size;
 	region->slab_idx = -1;
 
-	st = kosm_pool_alloc(kosm, req->size, &region->slab_idx, &region->slab_first_page,
-			     &region->slab_pages, &region->direct, &kva, &region->phys);
-	if (!NT_SUCCESS(st)) {
-		kosm_count_add(kosm, &kosm->counts.region_fails, 1);
-		ExFreePoolWithTag(region, POOL_TAG_REG);
-		return st;
-	}
 	cache = (req->flags & KOSM_REGION_WRITE_COMBINED) ? MmWriteCombined : MmCached;
-	st = map_nonpaged_user(kva, (SIZE_T)req->size, cache, FALSE, &region->mdl, &region->user_va);
-	if (!NT_SUCCESS(st)) {
-		kosm_pool_free(kosm, region->slab_idx, region->slab_first_page,
-			       region->slab_pages, &region->direct);
-		ExFreePoolWithTag(region, POOL_TAG_REG);
-		return st;
+	if (region->kind == KOSM_REGION_PAGES) {
+		st = kosm_pages_alloc(req->size, cache, &region->pages_mdl,
+				      &region->pieces_table, &region->piece_count);
+		if (!NT_SUCCESS(st)) {
+			kosm_count_add(kosm, &kosm->counts.region_fails, 1);
+			ExFreePoolWithTag(region, POOL_TAG_REG);
+			return st;
+		}
+		st = kosm_pages_map_user(region->pages_mdl, cache, &region->user_va);
+		if (!NT_SUCCESS(st)) {
+			kosm_pages_free(&region->pages_mdl, &region->pieces_table, FALSE);
+			ExFreePoolWithTag(region, POOL_TAG_REG);
+			return st;
+		}
+	} else {
+		st = kosm_pool_alloc(kosm, req->size, &region->slab_idx,
+				     &region->slab_first_page, &region->slab_pages,
+				     &region->direct, &kva, &region->phys);
+		if (!NT_SUCCESS(st)) {
+			kosm_count_add(kosm, &kosm->counts.region_fails, 1);
+			ExFreePoolWithTag(region, POOL_TAG_REG);
+			return st;
+		}
+		st = map_nonpaged_user(kva, (SIZE_T)req->size, cache, FALSE, &region->mdl,
+				       &region->user_va);
+		if (!NT_SUCCESS(st)) {
+			kosm_pool_free(kosm, region->slab_idx, region->slab_first_page,
+				       region->slab_pages, &region->direct);
+			ExFreePoolWithTag(region, POOL_TAG_REG);
+			return st;
+		}
 	}
 
 	ruxnwddm_lock(&ctx->lock);
@@ -524,9 +548,15 @@ static NTSTATUS region_create(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 		ruxnwddm_unlock(&ctx->lock);
 		if (!closed)
 			kosm_count_add(kosm, &kosm->counts.region_fails, 1);
-		unmap_user(&region->mdl, &region->user_va, ctx->process);
-		kosm_pool_free(kosm, region->slab_idx, region->slab_first_page,
-			       region->slab_pages, &region->direct);
+		if (region->kind == KOSM_REGION_PAGES) {
+			kosm_pages_unmap_user(region->pages_mdl, &region->user_va, ctx->process);
+			kosm_pages_free(&region->pages_mdl, &region->pieces_table,
+					region->user_va != NULL);
+		} else {
+			unmap_user(&region->mdl, &region->user_va, ctx->process);
+			kosm_pool_free(kosm, region->slab_idx, region->slab_first_page,
+				       region->slab_pages, &region->direct);
+		}
 		ExFreePoolWithTag(region, POOL_TAG_REG);
 		return closed ? STATUS_DEVICE_REMOVED : STATUS_INSUFFICIENT_RESOURCES;
 	}
@@ -541,14 +571,22 @@ static NTSTATUS region_create(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	rec.hdr = KOSM_HDR(KOSM_OP_K_REGION_NEW, KOSM_WORDS(rec), ctx->index);
 	rec.region = id;
 	rec.serial = region->serial;
-	rec.kind = KOSM_REGION_GUEST;
+	rec.kind = region->kind;
 	rec.flags = region->flags;
-	rec.size = region->size;
-	rec.where = kosm_u64_make((ULONG64)region->phys.QuadPart);
+	rec.size = (ULONG)region->size;
+	if (region->kind == KOSM_REGION_PAGES) {
+		rec.where = kosm_u64_make((ULONG64)region->pieces_table.phys.QuadPart);
+		rec.mapping_id = region->piece_count;
+	} else {
+		rec.where = kosm_u64_make((ULONG64)region->phys.QuadPart);
+	}
 	st = kosm_kring_put(kosm, &rec, sizeof(rec));
 	if (!NT_SUCCESS(st)) {
 		ruxnwddm_unlock(&ctx->lock);
-		unmap_user(&region->mdl, &region->user_va, ctx->process);
+		if (region->kind == KOSM_REGION_PAGES)
+			kosm_pages_unmap_user(region->pages_mdl, &region->user_va, ctx->process);
+		else
+			unmap_user(&region->mdl, &region->user_va, ctx->process);
 		return st;
 	}
 	ctx->regions[id] = region;

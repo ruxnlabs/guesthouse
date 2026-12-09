@@ -528,10 +528,16 @@ NTSTATUS kosm_start(RUXNWDDM_ADAPTER *a)
 		goto keep_pages_out;
 	}
 
-	pool_init(kosm);
+	kosm->pages_enabled = ((kosm->helper_version & 0xffffu) >= 5u &&
+			       ruxnwddm_record_read_default(L"KosmPagesEnable", 1) != 0);
+	if (!kosm->pages_enabled || ruxnwddm_record_read(L"KosmPoolMiB") != 0)
+		pool_init(kosm);
+	else
+		ruxnwddm_record_ulong(L"KosmPoolMiBActual", 0);
 	a->kosm = kosm;
 	ruxnwddm_record_ulong(L"KosmReady", 1);
 	ruxnwddm_record_ulong(L"KosmHelperVersion", kosm->helper_version);
+	ruxnwddm_record_ulong(L"KosmPagesEnabled", kosm->pages_enabled ? 1 : 0);
 	return STATUS_SUCCESS;
 
 no_kosm:
