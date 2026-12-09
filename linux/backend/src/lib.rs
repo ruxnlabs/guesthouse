@@ -14,6 +14,7 @@ mod driver;
 pub mod guest_text;
 mod memory;
 mod pci_address;
+mod ranges;
 pub mod syncobj;
 mod types;
 
@@ -29,6 +30,7 @@ pub use memory::{
     in_window, window_base, window_base_for,
 };
 pub use pci_address::PciAddress;
+pub use ranges::AddressRanges;
 pub use types::*;
 
 use std::os::fd::OwnedFd;
@@ -177,8 +179,30 @@ pub trait Backend: Sized {
 
     fn destroy_address_space(&mut self, space: SpaceId);
 
-    /// Maps memory. Must fail if the addresses are taken: the core then clears them and tries again.
+    /// Maps memory. Must fail if the addresses are taken by other memory: the core then clears them
+    /// and tries again. A range in the zero state (see [`Backend::map_zero`]) is not taken: the
+    /// memory takes its place there.
     fn map(&mut self, request: &MapRequest) -> Result<(), BackendError>;
+
+    /// Whether this backend can put a range in the zero state with [`Backend::map_zero`]. One that
+    /// can't leaves such ranges with nothing mapped, where the card faults.
+    fn has_zero_pages(&self) -> bool {
+        false
+    }
+
+    /// Puts `length` bytes from `address` in the zero state: reads give zero, writes are dropped,
+    /// and the card doesn't fault. Windows asks for it with a map that names no allocation, for a
+    /// tiled resource's tiles with no memory behind them. The core has unmapped any memory there
+    /// first. Ranges already in the zero state may be named again.
+    fn map_zero(&mut self, _space: SpaceId, _address: u64, _length: u64) -> Result<(), BackendError> {
+        Err(BackendError::new("this backend has no zero pages"))
+    }
+
+    /// Takes the zero state off whatever part of a range has it, leaving nothing mapped there. Memory
+    /// mapped in the range stays.
+    fn unmap_zero(&mut self, _space: SpaceId, _address: u64, _length: u64) -> Result<(), BackendError> {
+        Ok(())
+    }
 
     /// Whether two of the driver's protection values need different mappings of the same pages. Most
     /// backends map every value the same way, which is what this says unless they know better.

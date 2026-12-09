@@ -17,11 +17,11 @@ mod memory;
 mod random_messages;
 
 use guesthouse_backend::{
-    AdapterFacts, AllocationShape, Backend, BackendError, CardLabel, CommandBuffer, Doorbell, DriverFound,
-    DriverSurvey, FilePages, FileRange, GpuClock, GpuRange, GuestBooks, HostServices, MapRequest, MemoryId,
-    MemoryKind, PciCard, RangeView, Refusal, RegistryName, RegistryValue, RingTiling, Setup, SlotCopy,
-    SpaceId, StagingCopy, StagingStart, StandardSurface, Status, SurfaceShape, UnmapRequest, VendorQuery,
-    Work, WorkStart,
+    AdapterFacts, AddressRanges, AllocationShape, Backend, BackendError, CardLabel, CommandBuffer, Doorbell,
+    DriverFound, DriverSurvey, FilePages, FileRange, GpuClock, GpuRange, GuestBooks, HostServices,
+    MapRequest, MemoryId, MemoryKind, PciCard, RangeView, Refusal, RegistryName, RegistryValue, RingTiling,
+    Setup, SlotCopy, SpaceId, StagingCopy, StagingStart, StandardSurface, Status, SurfaceShape, UnmapRequest,
+    VendorQuery, Work, WorkStart,
 };
 pub use memory::SparseMemory;
 pub use random_messages::RandomMessages;
@@ -77,6 +77,8 @@ pub struct StandIn {
     pub mapped_protections: Vec<(u64, u64)>,
     /// Set to say that any two different driver protection values need different mappings.
     pub protections_differ: bool,
+    /// Whether ranges can be put in the zero state, as AMD's can. On by default.
+    pub zero_pages: bool,
     pub preserved: Vec<(MemoryId, MemoryId, u64)>,
     /// Set to say that video memory nothing has written reads as zero.
     pub new_memory_is_zero: bool,
@@ -162,6 +164,8 @@ struct Space {
     ranges: Vec<GpuRange>,
     /// Address to length.
     mappings: BTreeMap<u64, u64>,
+    /// What is in the zero state, which memory mapped on top takes out.
+    zero: AddressRanges,
 }
 
 impl Space {
@@ -214,6 +218,7 @@ impl StandIn {
             closed_queues: Vec::new(),
             mapped_protections: Vec::new(),
             protections_differ: false,
+            zero_pages: true,
             preserved: Vec::new(),
             new_memory_is_zero: false,
             copies: Vec::new(),
@@ -288,6 +293,11 @@ impl StandIn {
             return Err(BackendError::new("the stand-in was told to fail"));
         }
         Ok((self.new_memory(), size))
+    }
+
+    /// What a space has in the zero state, as (start, end).
+    pub fn zero_pieces(&self, space: SpaceId) -> Vec<(u64, u64)> {
+        self.spaces.get(&space).map_or_else(Vec::new, |space| space.zero.pieces().collect())
     }
 
     pub fn mapped_length(&self, space: SpaceId, address: u64) -> Option<u64> {
@@ -485,7 +495,10 @@ impl Backend for StandIn {
     fn create_address_space(&mut self, ranges: &[GpuRange]) -> Result<SpaceId, BackendError> {
         let space = SpaceId(self.next_id);
         self.next_id += 1;
-        self.spaces.insert(space, Space { ranges: ranges.to_vec(), mappings: BTreeMap::new() });
+        self.spaces.insert(
+            space,
+            Space { ranges: ranges.to_vec(), mappings: BTreeMap::new(), zero: AddressRanges::default() },
+        );
         Ok(space)
     }
 
@@ -512,7 +525,30 @@ impl Backend for StandIn {
             return Err(BackendError::new("these addresses are taken"));
         }
         space.mappings.insert(request.address, request.length);
+        space.zero.remove(request.address, request.length);
         self.mapped_protections.push((request.address, request.driver_protection));
+        Ok(())
+    }
+
+    fn has_zero_pages(&self) -> bool {
+        self.zero_pages
+    }
+
+    fn map_zero(&mut self, space: SpaceId, address: u64, length: u64) -> Result<(), BackendError> {
+        assert!(self.zero_pages, "the core asked for zero pages of a backend without them");
+        let Some(space) = self.spaces.get_mut(&space) else {
+            return Err(BackendError::new("this address space is closed"));
+        };
+        assert!(!space.overlaps(address, length), "zero pages asked for under memory at {address:#x}");
+        space.zero.insert(address, length);
+        Ok(())
+    }
+
+    fn unmap_zero(&mut self, space: SpaceId, address: u64, length: u64) -> Result<(), BackendError> {
+        let Some(space) = self.spaces.get_mut(&space) else {
+            return Err(BackendError::new("this address space is closed"));
+        };
+        space.zero.remove(address, length);
         Ok(())
     }
 

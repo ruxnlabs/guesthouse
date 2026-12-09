@@ -29,8 +29,13 @@ const USERPTR_REGISTER: u32 = 1 << 3;
 // GEM_VA operations and page flags.
 const VA_OP_MAP: u32 = 1;
 const VA_OP_UNMAP: u32 = 2;
+/// Takes out whatever is mapped in a range, cutting mappings at its edges.
+const VA_OP_CLEAR: u32 = 3;
 /// Maps over whatever is mapped in the range, in one step.
 const VA_OP_REPLACE: u32 = 4;
+/// Partially resident pages, with no buffer behind them: reads give zero, writes are dropped, and
+/// the card doesn't fault. Mapped with handle 0.
+const VM_PAGE_PRT: u32 = 1 << 4;
 pub const VM_PAGE_READABLE: u32 = 1 << 1;
 pub const VM_PAGE_WRITEABLE: u32 = 1 << 2;
 pub const VM_PAGE_EXECUTABLE: u32 = 1 << 3;
@@ -231,6 +236,27 @@ pub fn unmap(file: &impl AsRawFd, handle: GemHandle, address: u64, size: u64) ->
     gem_va(file, handle, VA_OP_UNMAP, address, 0, size, 0)
 }
 
+/// Puts a range in the zero state, partially resident pages with nothing behind them, over
+/// whatever is mapped there.
+pub fn map_zero(file: &impl AsRawFd, address: u64, size: u64) -> io::Result<()> {
+    let mut request = zero_request(address, size);
+    ioctl::drm_ioctl(file, call::gem_va(), &mut request)
+}
+
+/// Takes out everything mapped in a range, of any buffer or none.
+pub fn clear(file: &impl AsRawFd, address: u64, size: u64) -> io::Result<()> {
+    let mut request = clear_request(address, size);
+    ioctl::drm_ioctl(file, call::gem_va(), &mut request)
+}
+
+fn zero_request(address: u64, size: u64) -> [u8; VA_REQUEST_SIZE] {
+    va_request(GemHandle(0), VA_OP_REPLACE, address, 0, size, VM_PAGE_PRT)
+}
+
+fn clear_request(address: u64, size: u64) -> [u8; VA_REQUEST_SIZE] {
+    va_request(GemHandle(0), VA_OP_CLEAR, address, 0, size, 0)
+}
+
 fn gem_va(
     file: &impl AsRawFd,
     handle: GemHandle,
@@ -240,6 +266,18 @@ fn gem_va(
     size: u64,
     flags: u32,
 ) -> io::Result<()> {
+    let mut request = va_request(handle, operation, address, offset, size, flags);
+    ioctl::drm_ioctl(file, call::gem_va(), &mut request)
+}
+
+fn va_request(
+    handle: GemHandle,
+    operation: u32,
+    address: u64,
+    offset: u64,
+    size: u64,
+    flags: u32,
+) -> [u8; VA_REQUEST_SIZE] {
     let mut request = [0u8; VA_REQUEST_SIZE];
     put32(&mut request, VA_HANDLE, handle.0);
     put32(&mut request, VA_OPERATION, operation);
@@ -247,7 +285,7 @@ fn gem_va(
     put64(&mut request, VA_ADDRESS, address);
     put64(&mut request, VA_OFFSET_IN_BO, offset);
     put64(&mut request, VA_MAP_SIZE, size);
-    ioctl::drm_ioctl(file, call::gem_va(), &mut request)
+    request
 }
 
 /// Hands a buffer out as a file another process can read where it lies, for frames that stay in
@@ -323,6 +361,30 @@ mod tests {
         assert_ne!(create_flags(DOMAIN_VRAM, CpuAccess::Required) & CREATE_CPU_ACCESS_REQUIRED, 0);
         assert_eq!(create_flags(DOMAIN_VRAM, CpuAccess::NotNeeded) & CREATE_CPU_ACCESS_REQUIRED, 0);
         assert_eq!(create_flags(DOMAIN_GTT, CpuAccess::Required) & CREATE_CPU_ACCESS_REQUIRED, 0);
+    }
+
+    #[test]
+    fn zero_pages_are_partially_resident_pages_of_no_buffer_laid_over_the_range() {
+        let request = zero_request(0x4_d3fe_0000, 0xc_0000);
+        let word = |at: usize| u32::from_le_bytes(request[at..at + 4].try_into().unwrap());
+        let wide = |at: usize| u64::from_le_bytes(request[at..at + 8].try_into().unwrap());
+        assert_eq!(word(VA_HANDLE), 0, "no buffer");
+        assert_eq!(word(VA_OPERATION), 4, "AMDGPU_VA_OP_REPLACE");
+        assert_eq!(word(VA_FLAGS), 1 << 4, "AMDGPU_VM_PAGE_PRT and nothing else");
+        assert_eq!(
+            (wide(VA_ADDRESS), wide(VA_OFFSET_IN_BO), wide(VA_MAP_SIZE)),
+            (0x4_d3fe_0000, 0, 0xc_0000)
+        );
+    }
+
+    #[test]
+    fn taking_zero_pages_off_clears_the_range() {
+        let request = clear_request(0x4_d401_0000, 0x1_0000);
+        let word = |at: usize| u32::from_le_bytes(request[at..at + 4].try_into().unwrap());
+        assert_eq!(word(VA_HANDLE), 0);
+        assert_eq!(word(VA_OPERATION), 3, "AMDGPU_VA_OP_CLEAR");
+        assert_eq!(word(VA_FLAGS), 0);
+        assert_eq!(u64::from_le_bytes(request[VA_MAP_SIZE..VA_MAP_SIZE + 8].try_into().unwrap()), 0x1_0000);
     }
 
     #[test]

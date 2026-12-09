@@ -244,6 +244,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
 
     /// Lets a reservation's addresses be used again.
     pub(crate) fn give_back_reserved(&mut self, range: ReservedRange) {
+        self.end_zero_of_reservation(range.address, range.size, range.space);
         if range.placed {
             self.gpu_addresses.unplace(range.address, range.size);
         } else {

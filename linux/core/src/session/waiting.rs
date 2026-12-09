@@ -142,8 +142,9 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                     address: mapping.address,
                     length: mapping.length,
                 };
-                if let Err(error) = self.backend.unmap(&unmap) {
-                    log::warn!("unmapping freed memory: {error}");
+                match self.backend.unmap(&unmap) {
+                    Ok(()) => self.refill_zero(mapping.address, mapping.length, mapping.space),
+                    Err(error) => log::warn!("unmapping freed memory: {error}"),
                 }
             }
             self.give_back_mapping(mapping.address, freed.in_system_memory());

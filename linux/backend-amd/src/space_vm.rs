@@ -20,6 +20,7 @@ use crate::share::{RunTimes, Share};
 use crate::submit::{self, Context, Ib, Syncobj};
 use crate::video_ib::{self, VideoIb};
 use crate::video_runs::{Retired, VideoRuns};
+use guesthouse_backend::AddressRanges;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io;
@@ -127,23 +128,15 @@ impl Books {
 
     /// Whether every byte of `bytes` from `address` is mapped here, in one mapping or in several that
     /// follow one another, as a guest may lay two buffers end to end.
+    #[cfg(test)]
     pub fn covers(&self, address: u64, bytes: u64) -> bool {
-        let Some(end) = address.checked_add(bytes) else {
-            return false;
-        };
-        let mut reached = address;
-        while reached < end {
-            let mapped_to = self
-                .mappings
-                .range(..=reached)
-                .next_back()
-                .map(|(&start, placed)| start.saturating_add(placed.length));
-            match mapped_to {
-                Some(mapped_to) if mapped_to > reached => reached = mapped_to,
-                _ => return false,
-            }
-        }
-        true
+        zero::covers(self, &AddressRanges::default(), address, bytes)
+    }
+
+    /// Where the mapping holding `address` ends, if one does.
+    fn mapped_to(&self, address: u64) -> Option<u64> {
+        let (&start, placed) = self.mappings.range(..=address).next_back()?;
+        Some(start.saturating_add(placed.length)).filter(|&end| end > address)
     }
 }
 
@@ -216,6 +209,8 @@ pub struct SpaceVm {
     own_handles: HashSet<GemHandle>,
     /// How each mapping of such a buffer was made, by address, to make it again elsewhere.
     own_flags: HashMap<u64, MapFlags>,
+    /// What is mapped as zero pages here, less the buffers mapped over it: see `zero`.
+    zero: AddressRanges,
 }
 
 /// How many retired runs keep what the kernel signalled for them until they are looked at, newest
@@ -318,6 +313,7 @@ impl SpaceVm {
             lists: BufferList::default(),
             own_handles: HashSet::new(),
             own_flags: HashMap::new(),
+            zero: AddressRanges::default(),
         })
     }
 
@@ -336,9 +332,10 @@ impl SpaceVm {
         self.books.holds(address, bytes)
     }
 
-    /// Whether every byte of `bytes` from `address` is mapped here, in one mapping or several.
+    /// Whether every byte of `bytes` from `address` is mapped here, in one mapping or several, or
+    /// lies in zero pages.
     pub fn covers(&self, address: u64, bytes: u64) -> bool {
-        self.books.covers(address, bytes)
+        zero::covers(&self.books, &self.zero, address, bytes)
     }
 
     /// The first command buffer not wholly mapped here. The card would fault reading it, and a fault
@@ -742,13 +739,23 @@ impl SpaceVm {
             (None, Origin::AlwaysValid) => GemHandle(buffer.0 & !ALWAYS_VALID_BIT),
         };
         let always_valid = origin == Origin::AlwaysValid;
-        if let Err(error) = memory::map(&self.file, handle, address, offset, length, flags) {
+        // Over zero pages the buffer takes their place, in the same call.
+        let over_zero = self.zero.overlaps(address, length);
+        let mapped = if over_zero {
+            memory::replace(&self.file, handle, address, offset, length, flags)
+        } else {
+            memory::map(&self.file, handle, address, offset, length, flags)
+        };
+        if let Err(error) = mapped {
             if fresh && !always_valid {
                 memory::close(&self.file, handle);
             }
             return Err(error);
         }
         self.books.add(buffer, handle, address, offset, length);
+        if over_zero {
+            self.zero.remove(address, length);
+        }
         if always_valid {
             // Valid in this VM for as long as it lives, so the list stays as it was.
             self.own_flags.insert(address, flags);
@@ -845,6 +852,7 @@ fn only_copies_for_the_video_ring(ip_type: u32, ibs: &[Ib]) -> io::Result<()> {
 
 mod always_valid;
 mod video;
+mod zero;
 
 #[cfg(test)]
 mod tests;

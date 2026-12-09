@@ -9,27 +9,27 @@ use std::time::Duration;
 
 const IO_SPACE: u64 = 1 << 40;
 const WINDOW_END: u64 = IO_SPACE + (1 << 30);
-const PROCESS: u32 = 0x4000_2000;
-const SUCCESS: u32 = Status::SUCCESS.0;
+pub(super) const PROCESS: u32 = 0x4000_2000;
+pub(super) const SUCCESS: u32 = Status::SUCCESS.0;
 const WANTED: u64 = 0x9f_2da3_0000;
 
-type TestSession = Session<StandIn, SparseMemory>;
+pub(super) type TestSession = Session<StandIn, SparseMemory>;
 
-fn message(command: Command, size: usize) -> Vec<u8> {
+pub(super) fn message(command: Command, size: usize) -> Vec<u8> {
     let mut bytes = vec![0; size.max(HEADER_SIZE)];
     set_u32(&mut bytes, 8, PROCESS);
     set_u32(&mut bytes, 16, command.to_wire());
     bytes
 }
 
-fn send(session: &mut TestSession, bytes: &[u8]) -> Vec<u8> {
+pub(super) fn send(session: &mut TestSession, bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let answer = session.handle_message(bytes, Some(ReplyTicket::default()), &mut out);
     assert_eq!(answer, Answer::Now);
     out
 }
 
-fn session() -> TestSession {
+pub(super) fn session() -> TestSession {
     let backend = StandIn::new();
     let limits = MemoryLimits::new(backend.facts(), None, 16 << 30);
     let mut config = Config::new(limits);
@@ -42,7 +42,7 @@ fn session() -> TestSession {
     session
 }
 
-fn reserve(session: &mut TestSession, base: u64, lowest: u64, limit: u64, size: u64) -> u64 {
+pub(super) fn reserve(session: &mut TestSession, base: u64, lowest: u64, limit: u64, size: u64) -> u64 {
     let mut bytes = message(Command::ReserveGpuAddresses, 0x40);
     set_u64(&mut bytes, 0x20, base);
     set_u64(&mut bytes, 0x28, lowest);
@@ -51,7 +51,7 @@ fn reserve(session: &mut TestSession, base: u64, lowest: u64, limit: u64, size: 
     u64_at(&send(session, &bytes), 0).unwrap()
 }
 
-fn allocate(session: &mut TestSession, size: u64) -> (u32, u32) {
+pub(super) fn allocate(session: &mut TestSession, size: u64) -> (u32, u32) {
     let mut data = size.to_le_bytes().to_vec();
     data.resize(17, 0);
     let mut request = message(Command::CreateAllocation, 0x40);
@@ -73,7 +73,7 @@ fn map_at(session: &mut TestSession, allocation: u32, address: u64) -> (u64, u32
     (u64_at(&reply, 0).unwrap(), u32_at(&reply, 16).unwrap())
 }
 
-fn destroy(session: &mut TestSession, resource: u32) {
+pub(super) fn destroy(session: &mut TestSession, resource: u32) {
     let mut request = message(Command::DestroyAllocation, 0x28);
     set_u32(&mut request, 0x1C, resource);
     let reply = send(session, &request);

@@ -30,6 +30,7 @@ mod fault;
 mod fence_ib;
 mod gl_present;
 mod guest_dma;
+mod guest_reach;
 mod ib_dump;
 mod info;
 mod ioctl;
@@ -94,7 +95,6 @@ use always_valid::AlwaysValidBuffer;
 use channel_order::WrittenRows;
 use copy_ib::CopyIb;
 use facts::facts_from;
-use guest_dma::Reach;
 use guesthouse_backend::{
     AdapterFacts, AllocationShape, Backend, BackendError, CardLabel, Doorbell, DriverFound, DriverSurvey,
     FilePages, FileRange, GpuClock, GpuRange, GuestBooks, HostServices, MapRequest, MemoryId, MemoryKind,
@@ -904,37 +904,6 @@ fn settle_shares(spaces: &mut HashMap<SpaceId, Space>, own: &mut share::OwnEnds)
     }
 }
 
-/// Where in this process a command buffer lies, if it lies in guest pages, which the CPU reads
-/// where they are. A guest writes its commands with its CPU, so that is where they are.
-fn guest_command_bytes(memory: &HashMap<MemoryId, Bo>, space: &SpaceVm, ib: &Ib) -> Option<*const u8> {
-    let (buffer, offset) = space.locate(ib.address)?;
-    let bo = memory.values().find(|bo| bo.handle == buffer)?;
-    let Origin::HostPages { address, size, .. } = bo.origin else {
-        return None;
-    };
-    if offset.checked_add(u64::from(ib.bytes))? > size {
-        return None;
-    }
-    Some((address + offset) as *const u8)
-}
-
-/// A command buffer's dwords, if it lies in guest pages.
-fn guest_commands(memory: &HashMap<MemoryId, Bo>, space: &SpaceVm, ib: &Ib) -> Option<Vec<u32>> {
-    let at = guest_command_bytes(memory, space, ib)?;
-    let mut commands = vec![0u32; ib.bytes as usize / size_of::<u32>()];
-    // SAFETY: the pages are mapped in this process for the buffer's bytes while it lives, and the
-    // read ends inside them. The guest can write them meanwhile, which a copy of bytes takes as it
-    // finds them.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            at,
-            commands.as_mut_ptr().cast::<u8>(),
-            size_of_val(commands.as_slice()),
-        )
-    };
-    Some(commands)
-}
-
 /// Copies a submission's video command buffers into `copied`, laid out for the daemon's buffer.
 /// `read` fills in one buffer's dwords from the guest's pages, or says it can't.
 fn copy_video_commands(
@@ -952,14 +921,6 @@ fn copy_video_commands(
         read(ib, room).ok_or_else(|| refused("not in guest pages the daemon can read"))?;
     }
     Ok(())
-}
-
-/// The first run of bytes a guest's DMA commands name that isn't mapped in its space. The card
-/// would fault there.
-fn unmapped_dma_reach(memory: &HashMap<MemoryId, Bo>, space: &SpaceVm, ibs: &[Ib]) -> Option<Reach> {
-    let commands = ibs.iter().filter_map(|ib| guest_commands(memory, space, ib));
-    let mut named = commands.flat_map(|commands| guest_dma::reaches(&commands));
-    named.find(|reach| !space.covers(reach.address, reach.bytes))
 }
 
 /// Answers an escape where it lies, and logs how. Every escape has an `amd escape` line at debug,
@@ -1422,6 +1383,18 @@ impl Backend for AmdBackend {
         Ok(())
     }
 
+    fn has_zero_pages(&self) -> bool {
+        true
+    }
+
+    fn map_zero(&mut self, space: SpaceId, address: u64, length: u64) -> Result<(), BackendError> {
+        self.zero_pages(space, address, length, true)
+    }
+
+    fn unmap_zero(&mut self, space: SpaceId, address: u64, length: u64) -> Result<(), BackendError> {
+        self.zero_pages(space, address, length, false)
+    }
+
     fn unmap(&mut self, unmap: &UnmapRequest) -> Result<(), BackendError> {
         if !self.memory.contains_key(&unmap.memory) {
             return Err(BackendError::new("unmapping memory that does not exist"));
@@ -1581,7 +1554,7 @@ impl Backend for AmdBackend {
             return WorkStart::QueueFailed;
         }
         if node.ip_type == HW_IP_DMA
-            && let Some(reach) = unmapped_dma_reach(&self.memory, &space.vm, &ibs)
+            && let Some(reach) = guest_reach::unmapped_dma_reach(&self.memory, &space.vm, &ibs)
         {
             log::warn!(
                 "work on the DMA engine in space {:?} names {:#x} for {:#x} bytes, which isn't all mapped \
