@@ -15,7 +15,6 @@ use crate::vm_host::VmHost;
 use crate::vm_host::stand_in::RecordingHost;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,9 +101,8 @@ impl Rig {
     fn new(scratch: &Scratch, answers: &[&str]) -> Self {
         let mut context = plain_task_context(scratch);
         scratch.write("program/guest/gpu-identity.ps1", "make the package");
-        let qemu = scratch.write("qemu", "#!/bin/sh\necho 'channel=<str>'; echo 'vendor-id=<uint16>'\n");
-        fs::set_permissions(&qemu, fs::Permissions::from_mode(0o700)).unwrap();
-        context.paths.qemu = qemu;
+        context.paths.qemu =
+            scratch.program("qemu", "#!/bin/sh\necho 'channel=<str>'; echo 'vendor-id=<uint16>'\n");
         let folder = context.run_folder(None);
         fs::create_dir_all(&folder).unwrap();
         let serial = folder.join(SERIAL_FILE);

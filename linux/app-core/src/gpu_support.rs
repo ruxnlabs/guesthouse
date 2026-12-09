@@ -113,7 +113,6 @@ mod tests {
     use crate::setup::cards::stand_in::fake_pci;
     use crate::testing::{Scratch, scratch_context};
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     const RTX_5090: u32 = 0x2B85;
 
@@ -128,11 +127,8 @@ mod tests {
     #[test]
     fn only_the_patched_qemu_lists_our_device() {
         let scratch = Scratch::new();
-        let plain = scratch.write("plain", "#!/bin/sh\necho 'name \"virtio-net-pci\"'\n");
-        let patched = scratch.write("patched", "#!/bin/sh\necho 'name \"gpupv-render\"'\n");
-        for file in [&plain, &patched] {
-            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        let plain = scratch.program("plain", "#!/bin/sh\necho 'name \"virtio-net-pci\"'\n");
+        let patched = scratch.program("patched", "#!/bin/sh\necho 'name \"gpupv-render\"'\n");
         assert!(!qemu_lists_our_device(&plain));
         assert!(qemu_lists_our_device(&patched));
         assert!(!qemu_lists_our_device(&scratch.path("no-such-qemu")));
@@ -141,11 +137,8 @@ mod tests {
     #[test]
     fn only_a_qemu_with_the_properties_can_set_the_identity() {
         let scratch = Scratch::new();
-        let old = scratch.write("old", "#!/bin/sh\necho 'channel=<str>'\n");
-        let new = scratch.write("new", "#!/bin/sh\necho 'channel=<str>'; echo 'vendor-id=<uint16>'\n");
-        for file in [&old, &new] {
-            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        let old = scratch.program("old", "#!/bin/sh\necho 'channel=<str>'\n");
+        let new = scratch.program("new", "#!/bin/sh\necho 'channel=<str>'; echo 'vendor-id=<uint16>'\n");
         assert!(!qemu_sets_identity(&old));
         assert!(qemu_sets_identity(&new));
         assert!(!qemu_sets_identity(&scratch.path("no-such-qemu")));

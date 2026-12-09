@@ -7,7 +7,6 @@ use crate::machine::Machine;
 use crate::testing::Scratch;
 use crate::vm_host::stand_in::RecordingHost;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 const STAGED: &str = "signing: Valid\r\npackage in: oem7.inf\r\nidentity staged\r\n";
@@ -27,9 +26,7 @@ impl Rig {
         scratch.write("program/guest/gpu-identity.ps1", SCRIPT_TEXT);
         let listing =
             if qemu_can { "echo 'channel=<str>'; echo 'vendor-id=<uint16>'" } else { "echo 'channel=<str>'" };
-        let qemu = scratch.write("qemu", format!("#!/bin/sh\n{listing}\n"));
-        fs::set_permissions(&qemu, fs::Permissions::from_mode(0o700)).unwrap();
-        context.paths.qemu = qemu;
+        context.paths.qemu = scratch.program("qemu", &format!("#!/bin/sh\n{listing}\n"));
         let agent = Arc::new(ScriptedAgent::answering(answers));
         context.agent = agent.clone();
         let machine = machine(&context);

@@ -459,9 +459,8 @@ fn an_install_has_windows_take_nvidias_package_before_its_shutdown() {
     let scratch = Scratch::new();
     let (mut context, vm) = install_setup(&scratch);
     scratch.write("program/guest/gpu-identity.ps1", IDENTITY_SCRIPT);
-    let qemu = scratch.write("qemu", "#!/bin/sh\necho 'channel=<str>'; echo 'vendor-id=<uint16>'\n");
-    fs::set_permissions(&qemu, fs::Permissions::from_mode(0o700)).unwrap();
-    context.paths.qemu = qemu;
+    context.paths.qemu =
+        scratch.program("qemu", "#!/bin/sh\necho 'channel=<str>'; echo 'vendor-id=<uint16>'\n");
     let host = InstallHost { inner: RecordingHost::default(), context: &context };
     let mut task = Task::new(&context, &host, "install", vm.clone());
     assert!(install(&mut task).is_err(), "the stand-in VM never shuts down");
@@ -477,9 +476,8 @@ fn an_install_forgets_what_the_old_windows_had_taken_in() {
     let scratch = Scratch::new();
     let (mut context, vm) = install_setup(&scratch);
     scratch.write("program/guest/gpu-identity.ps1", IDENTITY_SCRIPT);
-    let qemu = scratch.write("qemu", "#!/bin/sh\necho 'channel=<str>'; echo 'vendor-id=<uint16>'\n");
-    fs::set_permissions(&qemu, fs::Permissions::from_mode(0o700)).unwrap();
-    context.paths.qemu = qemu;
+    context.paths.qemu =
+        scratch.program("qemu", "#!/bin/sh\necho 'channel=<str>'; echo 'vendor-id=<uint16>'\n");
     let old = IdentityState {
         shown: Shown::Maker,
         package_vendor: maker_identity(&vm).vendor,
