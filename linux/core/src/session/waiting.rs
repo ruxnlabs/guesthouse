@@ -399,6 +399,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             self.notices.push(Notice::WakeEvent { event: request.event, release });
         } else if self.fence_waits() >= MOST_WAITING {
             log::warn!("refused a CPU wait, as {MOST_WAITING} updates and waits are waiting already");
+            if self.ticket.is_none() {
+                // QEMU has answered this wait with success already, so the guest's thread will sleep
+                // on the event. Nothing else can tell it, so it is woken now.
+                self.notices.push(Notice::WakeEvent { event: request.event, release });
+            }
             answer_status(Status::NO_MEMORY, out);
             return Ok(());
         } else {

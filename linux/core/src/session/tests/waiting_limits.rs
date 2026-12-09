@@ -31,6 +31,23 @@ fn cpu_waits_wait_only_up_to_a_limit() {
     assert_eq!(session.pending.len(), MOST_WAITING);
 }
 
+/// QEMU answers a CPU wait itself and sends it on with no reply wanted. The guest's thread then
+/// sleeps on the event, so a wait that can't be taken has to set it.
+#[test]
+fn a_refused_cpu_wait_nobody_waits_for_wakes_its_event() {
+    let mut session = session();
+    let (sync, _, _) = create_fence(&mut session, 0);
+    for event in 0..MOST_WAITING as u64 {
+        send(&mut session, &wait_message(&[sync], &[9], false, event));
+    }
+    assert_eq!(session.take_notices().count(), 0);
+    let mut out = Vec::new();
+    let _ = session.handle_message(&wait_message(&[sync], &[9], false, 0xE), None, &mut out);
+    let notices: Vec<_> = session.take_notices().collect();
+    assert_eq!(notices, [Notice::WakeEvent { event: 0xE, release: 1 }]);
+    assert_eq!(session.pending.len(), MOST_WAITING);
+}
+
 #[test]
 fn a_cpu_wait_that_goes_on_is_looked_at_with_the_background_pace() {
     let mut session = session();
