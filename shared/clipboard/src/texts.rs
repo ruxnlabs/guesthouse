@@ -33,8 +33,9 @@ impl Texts {
     pub fn arrived(&mut self, line: &str, on: bool) -> Option<String> {
         let message: Value = serde_json::from_str(line).ok()?;
         if message.get("hello").is_some() {
+            let first_hello = !self.listening;
             self.listening = true;
-            return self.last.as_deref().filter(|_| on).map(text_line);
+            return (first_hello && on).then(|| self.last.as_deref().map(text_line)).flatten();
         }
         let text = message.get("text")?.as_str()?;
         if on && passes(text) && !text.contains('\0') && self.last.as_deref() != Some(text) {

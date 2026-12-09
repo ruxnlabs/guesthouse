@@ -113,10 +113,10 @@ sealed class MacPort
     // How long to wait for a port that is not there, as the Linux helper does.
     const int OpenRetryMs = 30000;
     // How often to try the hello while nobody is at the Mac's end.
-    const int HelloRetryMs = 1000;
+    const int HelloRetryMs = 250;
     // vioser does not end a pending read when the Mac's end goes away, so a read that has waited
-    // this long is called off and made again: a read made while nobody is there fails at once.
-    const int ProbeMs = 1000;
+    // this long is called off and made again: also probes the write side so a fast reconnect is noticed.
+    const int ProbeMs = 500;
     const int ReadBufferBytes = 64 * 1024;
     // A long text goes in pieces small enough for the driver's queue to the host.
     const int WritePieceBytes = 32 * 1024;
@@ -229,6 +229,13 @@ sealed class MacPort
                 reading = null;
                 // A read that ends by itself with nothing is the port saying it has no more.
                 if (count == 0 && !probed) throw new IOException("the port ended");
+                if (probed && count == 0)
+                {
+                    // Probe the write side: throws ErrorCantWait (554) if the Mac closed the socket,
+                    // or wakes a freshly reconnected Mac viewer that missed our initial hello.
+                    port.Write(Protocol.Hello, 0, Protocol.Hello.Length);
+                    continue;
+                }
                 foreach (byte[] line in lines.Add(buffer, count)) Received(line);
             }
         }
