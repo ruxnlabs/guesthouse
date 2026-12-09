@@ -470,6 +470,7 @@ impl AppView {
             + Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag>
             + Dispatch<WlShmPool, ()>
             + Dispatch<WpPresentationFeedback, PresentTag>
+            + Dispatch<wayland_client::protocol::wl_callback::WlCallback, crate::wayland::pacing::FrameDoneTag>
             + Dispatch<WpImageDescriptionCreatorParamsV1, ()>
             + Dispatch<WpImageDescriptionV1, crate::wayland::output_colours::OutputDescTag>
             + Dispatch<WpLinuxDrmSyncobjSurfaceV1, ()>

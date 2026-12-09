@@ -8,6 +8,7 @@ pub mod input;
 pub mod output_colours;
 pub mod overlays;
 pub mod own_surface;
+pub mod pacing;
 pub mod shm_pool;
 
 use crate::bar_paint::Painter;
@@ -391,6 +392,7 @@ impl WaylandScreen {
         state.pump_frames();
         state.sync_overlays();
 
+        let mut closed = None;
         while state.session.running {
             let timeout = if state.session.has_pending_abs() || state.session.has_pending_rel() {
                 Some(crate::session::ABS_MIN_INTERVAL)
@@ -417,6 +419,15 @@ impl WaylandScreen {
                 state.sync_overlays();
             }
             let _ = state.conn.flush();
+            // A compositor that closed the connection over a protocol error wakes this loop on
+            // every turn: say why once and end, rather than spin on a dead socket.
+            if let Some(error) = state.conn.protocol_error() {
+                closed = Some(format!(
+                    "the compositor closed the connection: error {} on {}@{}: {}",
+                    error.code, error.object_interface, error.object_id, error.message
+                ));
+                break;
+            }
         }
 
         // Shutdown cleanly: save window geometry, log presentation stats & latency summary.
@@ -424,8 +435,11 @@ impl WaylandScreen {
         if let Some(own) = &state.own_surface {
             state.session.log(&own.stats_line());
         }
+        if let Some(why) = &closed {
+            state.session.log(&format!("wayland: {why}"));
+        }
         state.session.shutdown();
-        Ok(())
+        closed.map_or(Ok(()), Err)
     }
 
     fn create_window(&mut self) -> Result<(), String> {
@@ -646,6 +660,14 @@ impl WaylandScreen {
     pub(super) fn check_hybrid_offload(&mut self) {
         let comp_dev = self.own_surface.as_ref().and_then(|o| o.feedback_main_device);
         if is_cross_gpu(&self.session.guest_card_pci, comp_dev) {
+            // Frames in memory reach the compositor in shared memory, which one on any card takes.
+            // Drawn with Vulkan on the guest's card they'd be that card's buffers: Mutter on a 5090
+            // refused an R9700's and closed the connection.
+            if self.session.memory_frames {
+                self.session
+                    .log("frames: cross-GPU compositor detected; frames in memory go in shared memory");
+                return;
+            }
             self.session.log("frames: cross-GPU compositor detected (hybrid offload); preferring Vulkan guest offload or linear dmabuf");
             if !self.vulkan_tried {
                 self.try_enable_vulkan_offload();
@@ -765,14 +787,18 @@ impl WaylandScreen {
             self.refresh_cursor();
         }
 
-        // Pull newest GPU / forwarded / QEMU frame.
+        // Pull newest GPU / forwarded / QEMU frame, unless the last one isn't on screen yet.
         let t0 = Instant::now();
-        let slot = self
-            .session
-            .gpu_socket
-            .as_mut()
-            .and_then(FrameSource::newest_slot)
-            .or_else(|| self.session.forwarded_frames.as_mut().and_then(FrameSource::newest_slot));
+        let paced = self.holding_for_frame_callback(t0);
+        let slot = if paced {
+            None
+        } else {
+            self.session
+                .gpu_socket
+                .as_mut()
+                .and_then(FrameSource::newest_slot)
+                .or_else(|| self.session.forwarded_frames.as_mut().and_then(FrameSource::newest_slot))
+        };
 
         if let Some(slot) = slot {
             let d = slot.descriptor;
@@ -831,7 +857,8 @@ impl WaylandScreen {
                 self.session.frames_shown += 1;
                 self.session.bench.record_recv_to_commit(t0.elapsed());
             }
-        } else if self.session.gpu_socket.is_none()
+        } else if !paced
+            && self.session.gpu_socket.is_none()
             && self.session.forwarded_frames.is_none()
             && let Some(cpu) = self.session.qemu_display.as_mut().and_then(FrameSource::newest_cpu)
         {

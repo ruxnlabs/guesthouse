@@ -17,12 +17,14 @@ use crate::frames::screen_frame::Placement;
 use crate::frames::surface_formats::{LINEAR, opaque_twin, pixel_bytes, shm_layout};
 use crate::frames::{CpuFrame, RingSyncFds, SlotFrame};
 use crate::wayland::output_colours::{ColourTracker, OutputDescTag};
+use crate::wayland::pacing::{FrameDoneTag, FramePacer};
 use crate::wayland::shm_pool::{ShmBufferTag, ShmPool};
 use guesthouse_frame_socket::Descriptor;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 use wayland_client::backend::ObjectId;
+use wayland_client::protocol::wl_callback::WlCallback;
 use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_shm::WlShm, wl_shm_pool::WlShmPool,
     wl_subcompositor::WlSubcompositor, wl_subsurface::WlSubsurface, wl_surface::WlSurface,
@@ -139,6 +141,7 @@ pub struct OwnSurface {
     epoch: Instant,
     last_stats_log: Instant,
     pending_feedback: VecDeque<WpPresentationFeedback>,
+    pub pacer: FramePacer,
 }
 
 pub struct OwnSurfaceGlobals<'a> {
@@ -230,6 +233,7 @@ impl OwnSurface {
             syncobj_surface: None,
             sync_timelines: None,
             explicit_sync_frames: 0,
+            pacer: FramePacer::default(),
             shown: ShownStats::default(),
             epoch: now,
             last_stats_log: now,
@@ -321,6 +325,7 @@ impl OwnSurface {
             + Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag>
             + Dispatch<WlShmPool, ()>
             + Dispatch<WpPresentationFeedback, PresentTag>
+            + Dispatch<WlCallback, FrameDoneTag>
             + Dispatch<WpImageDescriptionCreatorParamsV1, ()>
             + Dispatch<WpImageDescriptionV1, OutputDescTag>
             + Dispatch<WpLinuxDrmSyncobjSurfaceV1, ()>
@@ -413,6 +418,7 @@ impl OwnSurface {
     ) -> bool
     where
         D: Dispatch<WpPresentationFeedback, PresentTag>
+            + Dispatch<WlCallback, FrameDoneTag>
             + Dispatch<WpImageDescriptionCreatorParamsV1, ()>
             + Dispatch<WpImageDescriptionV1, OutputDescTag>
             + Dispatch<WpLinuxDrmSyncobjSurfaceV1, ()>
@@ -454,6 +460,7 @@ impl OwnSurface {
         qh: &QueueHandle<D>,
     ) where
         D: Dispatch<WpPresentationFeedback, PresentTag>
+            + Dispatch<WlCallback, FrameDoneTag>
             + Dispatch<WpImageDescriptionCreatorParamsV1, ()>
             + Dispatch<WpImageDescriptionV1, OutputDescTag>
             + Dispatch<WpLinuxDrmSyncobjSurfaceV1, ()>
@@ -512,6 +519,7 @@ impl OwnSurface {
         D: Dispatch<WlShmPool, ()>
             + Dispatch<WlBuffer, ShmBufferTag>
             + Dispatch<WpPresentationFeedback, PresentTag>
+            + Dispatch<WlCallback, FrameDoneTag>
             + Dispatch<wayland_client::protocol::wl_region::WlRegion, ()>
             + 'static,
     {
@@ -599,8 +607,9 @@ impl OwnSurface {
 
     fn request_presentation<D>(&mut self, presentation: Option<&WpPresentation>, qh: &QueueHandle<D>)
     where
-        D: Dispatch<WpPresentationFeedback, PresentTag> + 'static,
+        D: Dispatch<WpPresentationFeedback, PresentTag> + Dispatch<WlCallback, FrameDoneTag> + 'static,
     {
+        self.pacer.request(self.owner, &self.surface, qh);
         if let Some(pres) = presentation {
             let committed_at_us = self.epoch.elapsed().as_micros() as u64;
             let fb = pres.feedback(&self.surface, qh, PresentTag { owner: self.owner, committed_at_us });
@@ -693,8 +702,9 @@ impl OwnSurface {
         bench: &mut LatencyTracker,
     ) -> Option<String> {
         match event {
-            wp_presentation_feedback::Event::Presented { flags: WEnum::Value(flags), .. } => {
+            wp_presentation_feedback::Event::Presented { flags: WEnum::Value(flags), refresh, .. } => {
                 self.shown.presented += 1;
+                self.pacer.set_refresh(refresh);
                 if flags.contains(PresentKind::ZeroCopy) {
                     self.shown.zero_copy += 1;
                 }
