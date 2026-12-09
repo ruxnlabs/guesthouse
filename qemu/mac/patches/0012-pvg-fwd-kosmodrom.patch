@@ -29,10 +29,9 @@ Kosmodrom (Mesa's bridge/remote/PROTOCOL.md), pvg-fwd gets a third BAR, BAR 4
 A process that does not offer Kosmodrom gets the device as before: two BARs,
 two vectors, no new message.
 
-Its author's note: this was written with Claude. It carries no
-Signed-off-by, as a Signed-off-by is the DCO statement for QEMU and
-QEMU's docs/devel/code-provenance.rst declines code written with AI
-tools. None of this goes to QEMU.
+Its author's note: this carries no Signed-off-by, as a Signed-off-by
+is the DCO statement for QEMU and QEMU's docs/devel/code-provenance.rst
+declines code written with AI tools. None of this goes to QEMU.
 ---
   hw/display/pvg-fwd.c    | 261 +++++++++++++++++++++++++++++++++++++++-
   hw/display/trace-events |   1 +

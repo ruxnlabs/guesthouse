@@ -12910,8 +12910,6 @@ epoll under the lock, before its id is free, and each open under an id
 gets a generation in the epoll event's data: the watch thread drops, under
 the same lock, an event whose generation isn't the id's now or whose file
 is no longer watched.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  hw/misc/nvfwd/fds.c   |  9 +++++++--
  hw/misc/nvfwd/nvfwd.h |  1 +

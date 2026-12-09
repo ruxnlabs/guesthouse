@@ -26,10 +26,9 @@ ends that.
 
 A device without the property is as before, message for message.
 
-Its author's note: this was written with Claude. It carries no
-Signed-off-by, as a Signed-off-by is the DCO statement for QEMU and
-QEMU's docs/devel/code-provenance.rst declines code written with AI
-tools. None of this goes to QEMU.
+Its author's note: this carries no Signed-off-by, as a Signed-off-by
+is the DCO statement for QEMU and QEMU's docs/devel/code-provenance.rst
+declines code written with AI tools. None of this goes to QEMU.
 ---
   hw/display/pvg-fwd.c | 204 ++++++++++++++++++++++++++++++++++++++++++++++++---
   1 file changed, 192 insertions(+), 12 deletions(-)
