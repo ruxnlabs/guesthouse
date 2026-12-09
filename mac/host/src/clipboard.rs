@@ -42,7 +42,7 @@ pub fn set_enabled(machines: &Path, id: &str, on: bool) -> Result<(), String> {
 /// The port's name in the guest: `/dev/virtio-ports/NAME` in Linux, `\\.\Global\NAME` in Windows.
 pub const PORT_NAME: &str = "com.ruxn.guesthouse.clipboard";
 /// How long to wait between tries to reach QEMU.
-const RETRY: Duration = Duration::from_secs(1);
+const RETRY: Duration = Duration::from_millis(250);
 /// How long a text may take to write before the socket is given up on.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 

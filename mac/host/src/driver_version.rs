@@ -36,6 +36,23 @@ pub fn reported_version(machine_folder: &Path) -> Option<String> {
     is_version(&version).then_some(version)
 }
 
+/// Normalizes a raw driver version string reported by the guest (e.g. `"0.3.222"` or four-part
+/// Windows INF `"0.3.222.0"`) into the three-part format stored in `driver-version.txt`.
+pub fn normalize_reported(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if is_version(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() == 4 {
+        let three = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
+        if parts[3].chars().all(|c| c.is_ascii_digit()) && !parts[3].is_empty() && is_version(&three) {
+            return Some(three);
+        }
+    }
+    None
+}
+
 /// Keeps a version the machine reported. Refuses what is not three numbers.
 pub fn record_reported(machine_folder: &Path, version: &str) -> Result<(), String> {
     if !is_version(version) {

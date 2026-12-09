@@ -109,6 +109,7 @@ mod mac_main {
             running_count.clone(),
         );
         let initial = app.build_model();
+        let closing = app.closing.clone();
         let (ui_tx, ui_rx) = mpsc::channel();
         let quit_after = opts.quit_after_secs;
 
@@ -129,7 +130,7 @@ mod mac_main {
         let close_tx = msg_tx.clone();
         let on_should_close = Arc::new(move || {
             let busy = running_count.load(Ordering::Relaxed);
-            if busy == 0 {
+            if busy == 0 || closing.load(Ordering::Relaxed) {
                 return true;
             }
             let mut prefs = Prefs::load(&close_dir, close_shell.as_ref(), custom_support_dir);

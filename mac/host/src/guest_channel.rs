@@ -7,7 +7,7 @@
 
 pub mod scripts;
 
-use crate::store;
+use crate::{driver_version, store};
 use guesthouse_basics::capped_line::read_capped_line;
 use serde_json::{Value, json};
 use std::io::{BufReader, Write};
@@ -20,6 +20,13 @@ const TOTAL_LOG_CAP: usize = 256 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const PORT_NAME: &str = "com.ruxn.guesthouse.agent";
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Reply to an `op: "hello"` guest-agent query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelloReply {
+    pub guest: String,
+    pub driver_version: Option<String>,
+}
 
 /// Path to machine `id`'s guest agent Unix socket in its run folder.
 pub fn socket_path(machines: &Path, id: &str) -> PathBuf {
@@ -57,10 +64,53 @@ pub fn call(socket: &Path, request: &Value, timeout: Duration) -> Result<Value, 
     Ok(reply)
 }
 
+/// Queries the guest agent `"hello"` endpoint with `timeout` and returns its OS and reported
+/// graphics driver version (if provided by the guest).
+pub fn hello_with_timeout(socket: &Path, timeout: Duration) -> Result<HelloReply, String> {
+    let reply = call(socket, &json!({ "op": "hello" }), timeout)?;
+    let guest =
+        reply.get("guest").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("guest").to_owned();
+    let driver_version = reply
+        .get("driver_version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(HelloReply { guest, driver_version })
+}
+
+/// Queries the guest agent `"hello"` endpoint using `RPC_TIMEOUT`.
+pub fn hello(socket: &Path) -> Result<HelloReply, String> {
+    hello_with_timeout(socket, RPC_TIMEOUT)
+}
+
 /// Checks whether the guest agent is running inside the guest (`windows` or `linux`).
 pub fn ping(socket: &Path) -> Result<String, String> {
-    let reply = call(socket, &json!({ "op": "hello" }), RPC_TIMEOUT)?;
-    Ok(reply.get("guest").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("guest").to_owned())
+    Ok(hello(socket)?.guest)
+}
+
+/// Queries `hello` over `socket` with `timeout` and updates `machine_folder/driver-version.txt`
+/// when the guest reports a valid driver version that differs from the stored one.
+pub fn sync_driver_version_with_timeout(
+    socket: &Path,
+    machine_folder: &Path,
+    timeout: Duration,
+) -> Result<HelloReply, String> {
+    let reply = hello_with_timeout(socket, timeout)?;
+    if let Some(raw) = reply.driver_version.as_deref()
+        && let Some(normalized) = driver_version::normalize_reported(raw)
+        && driver_version::reported_version(machine_folder).as_deref() != Some(normalized.as_str())
+    {
+        let _ = driver_version::record_reported(machine_folder, &normalized);
+    }
+    Ok(reply)
+}
+
+/// Pings `id`'s guest agent and synchronizes its stored `driver-version.txt` if reported.
+pub fn ping_and_sync(machines: &Path, id: &str) -> Result<HelloReply, String> {
+    let machine = store::find(machines, id)?;
+    let socket = socket_path(machines, id);
+    sync_driver_version_with_timeout(&socket, Path::new(&machine.folder), RPC_TIMEOUT)
 }
 
 /// Fetches recent guest-side logs for bug reports, keeping filenames safe and total bytes bounded.
@@ -162,5 +212,22 @@ mod tests {
         assert_eq!(logs[0].0, "passwd");
         assert_eq!(logs[1].0, "guesthouse-driver.log");
         assert!(call(&sock, &json!({ "op": "bad" }), RPC_TIMEOUT).unwrap_err().contains("unsupported"));
+
+        let machine_dir = dir.0.join("machine");
+        std::fs::create_dir_all(&machine_dir).unwrap();
+        let sync_sock = dir.0.join("sync.sock");
+        let sync_listener = UnixListener::bind(&sync_sock).unwrap();
+        thread::spawn(move || {
+            if let Some(stream) = sync_listener.incoming().flatten().next() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut writer = stream;
+                writeln!(writer, r#"{{"ok":true,"guest":"windows","driver_version":"0.3.222.0"}}"#).unwrap();
+            }
+        });
+        let reply = sync_driver_version_with_timeout(&sync_sock, &machine_dir, RPC_TIMEOUT).unwrap();
+        assert_eq!(reply.driver_version.as_deref(), Some("0.3.222.0"));
+        assert_eq!(driver_version::reported_version(&machine_dir).as_deref(), Some("0.3.222"));
     }
 }

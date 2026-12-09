@@ -20,6 +20,7 @@ fn a_text_goes_once_and_only_to_a_guest_that_listens() {
     texts.hung_up();
     assert_eq!(texts.offered("three"), None);
     assert_eq!(texts.arrived_on(r#"{"hello":1}"#).as_deref(), Some("{\"text\":\"three\"}\n"));
+    assert_eq!(texts.arrived_on(r#"{"hello":1}"#), None, "repeat hello on same connection is idempotent");
 }
 
 #[test]

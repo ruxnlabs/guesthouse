@@ -33,14 +33,15 @@ pub unsafe extern "C" fn guesthouse_guest_ping(id: *const c_char) -> *mut c_char
     // SAFETY: forwarded from C caller.
     let id = unsafe { text(id) };
     into_c_string(match (folder(), id) {
-        (Ok(machines), Some(id)) => {
-            match store::find(&machines, id)
-                .and_then(|_| guest_channel::ping(&guest_channel::socket_path(&machines, id)))
-            {
-                Ok(guest) => json!({ "ok": true, "guest": guest }).to_string(),
-                Err(error) => error_json(&error),
-            }
-        }
+        (Ok(machines), Some(id)) => match guest_channel::ping_and_sync(&machines, id) {
+            Ok(reply) => json!({
+                "ok": true,
+                "guest": reply.guest,
+                "driver_version": reply.driver_version,
+            })
+            .to_string(),
+            Err(error) => error_json(&error),
+        },
         (Err(e), _) => error_json(&e),
         _ => error_json("The machine identifier is missing."),
     })

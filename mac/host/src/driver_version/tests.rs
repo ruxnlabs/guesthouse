@@ -159,3 +159,12 @@ fn the_answer_for_the_app_says_the_versions() {
     let old = answer(&DriverState::Old { reported: "0.9.0".into(), released: "0.10.0".into() });
     assert!(old.contains(r#""state":"old""#) && old.contains("0.10.0"));
 }
+
+#[test]
+fn normalizes_three_and_four_part_driver_versions() {
+    assert_eq!(normalize_reported("0.3.222").as_deref(), Some("0.3.222"));
+    assert_eq!(normalize_reported(" 0.3.222.0\n").as_deref(), Some("0.3.222"));
+    assert_eq!(normalize_reported("0.3.222.5").as_deref(), Some("0.3.222"));
+    assert_eq!(normalize_reported("0.3").as_deref(), None);
+    assert_eq!(normalize_reported("0.3.222.x").as_deref(), None);
+}

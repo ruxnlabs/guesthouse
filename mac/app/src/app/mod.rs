@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use guesthouse_core::driver_update;
 use guesthouse_core::driver_version::{self, DriverState};
+use guesthouse_core::guest_channel;
 use guesthouse_core::install::state::{self as install_state, InstallInfo, Phase as InstallPhase};
 use guesthouse_core::protocol::{MachineState, Op, ShareInfo};
 use guesthouse_core::security::{self, SecurityStatus};
@@ -301,6 +302,16 @@ impl App {
                     let m_folder = std::path::Path::new(&folder_str);
                     if is_windows {
                         let run_dir = store::run_folder(&machines_dir, &id);
+                        if running {
+                            let sock = guest_channel::socket_path(&machines_dir, &id);
+                            if sock.exists() {
+                                let _ = guest_channel::sync_driver_version_with_timeout(
+                                    &sock,
+                                    m_folder,
+                                    Duration::from_secs(2),
+                                );
+                            }
+                        }
                         let drv = driver_version::state(&support, m_folder);
                         let dm = driver_update::Machine {
                             support: &support,
@@ -853,6 +864,7 @@ impl App {
                 let mut m = self.build_model();
                 m.should_close = true;
                 let _ = updates.send(m);
+                self.shell.request_redraw();
                 break;
             }
             if dirty {
