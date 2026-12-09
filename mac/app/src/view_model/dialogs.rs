@@ -117,5 +117,6 @@ fn build_report_sheet(app: &App, st: &DialogsState) -> ReportSheetVm {
         },
         ready: !st.report_busy,
         saved: st.report_saved.clone(),
+        send: None,
     }
 }

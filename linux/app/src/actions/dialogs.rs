@@ -58,6 +58,8 @@ pub enum DialogsMsg {
     Gathered(u32, Box<Collection>),
     Written(Result<Box<Bundle>, String>),
     Copied(Result<PathBuf, String>),
+    /// Written and sent: the report and the ID the server gave it, or why it wasn't sent.
+    Sent(Result<(Box<Bundle>, String), String>),
     IssueLink(String),
 }
 
@@ -129,6 +131,7 @@ pub fn act(app: &mut App, action: DialogsAction) {
         | DialogsAction::ToggleGuestSerial
         | DialogsAction::ToggleGuestLogs
         | DialogsAction::SaveReport
+        | DialogsAction::SendReport
         | DialogsAction::OpenReportIssue => report::act(app, action),
         DialogsAction::Mac(_) => {}
     }

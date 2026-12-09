@@ -1,8 +1,9 @@
 //! The Dialogs area: the GTK app's Preferences rows on the Settings sheet, the main menu, About, the
-//! log, the keyboard shortcuts and their keys, and Send Report from its choices to a saved file.
+//! log, the keyboard shortcuts and their keys, and Send Report from its choices to a saved or sent file.
 
 use super::{act, app_with, machines, run_jobs};
-use crate::actions::dialogs::{Open, started};
+use crate::actions::dialogs::{DialogsMsg, Open, started};
+use crate::app::Message;
 use crate::view_model::dialogs::accel_label;
 use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::testing::Scratch;
@@ -123,7 +124,7 @@ fn the_log_shows_its_end_once_read() {
 }
 
 #[test]
-fn a_report_is_gathered_for_the_choices_and_saved_never_sent() {
+fn a_report_is_gathered_for_the_choices_and_saved() {
     let scratch = Scratch::new();
     let mut app = app_with(&scratch, machines(&scratch));
     let model = act(&mut app, UiAction::OpenReport);
@@ -150,9 +151,9 @@ fn a_report_is_gathered_for_the_choices_and_saved_never_sent() {
     );
     let report = report_of(&model);
     assert!(report.ready && !report.guest_serial && report.machine == 0);
-    // A machine that never ran makes a thin report, and the warning says what happens: it is saved.
-    let thin = report.thin.clone().expect("a thin report's warning");
-    assert!(thin.ends_with("then save it.") && !thin.contains("send"), "{thin}");
+    // A machine that never ran makes a thin report, and the warning says so before it goes.
+    assert!(report.thin.is_some(), "a thin report's warning");
+    assert_eq!(report.send, Some(Default::default()), "Send is offered, nothing sent yet");
     assert!(report.contents.contains("description.txt, summary.json, manifest.txt"));
     assert_eq!(report.description, "The picture froze");
     act(&mut app, dialogs(DialogsAction::SaveReport));
@@ -188,4 +189,60 @@ fn a_cancelled_chooser_leaves_the_report_to_save_again() {
     let model = act(&mut app, UiAction::PathsChosen { id, paths: Vec::new() });
     let report = report_of(&model);
     assert!(report.ready && report.saved.is_none());
+}
+
+/// The report, written as the send job writes it, for a server's answer the test gives by hand: a
+/// test never sends.
+fn written(app: &crate::app::App) -> Box<guesthouse_app_core::report::Bundle> {
+    let Some(Open::Report(report)) = &app.areas.dialogs.open else { panic!("no report open") };
+    let collection = report.collected.clone().expect("gathered");
+    let words = guesthouse_app_core::report::Words::default();
+    Box::new(guesthouse_app_core::report::write_in_reports_folder(&app.context, &collection, &words).unwrap())
+}
+
+#[test]
+fn a_sent_report_shows_its_id_and_the_issue_names_it() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::OpenReport);
+    run_jobs(&mut app);
+    run_jobs(&mut app);
+    act(&mut app, dialogs(DialogsAction::SendReport));
+    assert_eq!(app.jobs.whats(), ["send report"]);
+    let report = report_of(&crate::view_model::build(&app));
+    assert!(report.send.as_ref().is_some_and(|send| send.sending) && !report.ready, "Sending…");
+    // While it goes, the choices stay as they are.
+    act(&mut app, dialogs(DialogsAction::ToggleGuestLogs));
+    assert!(report_of(&crate::view_model::build(&app)).guest_logs);
+    let bundle = written(&app);
+    app.update(Message::Dialogs(DialogsMsg::Sent(Ok((bundle, "e78b6683a1".to_owned())))));
+    let report = report_of(&crate::view_model::build(&app));
+    let send = report.send.expect("sending is shown");
+    assert_eq!(send.id.as_deref(), Some("e78b6683a1"));
+    assert!(!send.sending && send.problem.is_none());
+    // Sent, the choices are kept as they went, and the issue is the one thing left.
+    act(&mut app, dialogs(DialogsAction::SendReport));
+    act(&mut app, dialogs(DialogsAction::SaveReport));
+    assert_eq!(app.jobs.whats(), ["send report"], "nothing new");
+    act(&mut app, dialogs(DialogsAction::OpenReportIssue));
+    assert_eq!(app.jobs.whats(), ["send report", "issue link"]);
+}
+
+#[test]
+fn a_report_that_wasnt_sent_says_why_and_can_be_sent_again_or_saved() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    act(&mut app, UiAction::OpenReport);
+    run_jobs(&mut app);
+    run_jobs(&mut app);
+    act(&mut app, dialogs(DialogsAction::SendReport));
+    let why = "It wasn't sent. The server didn't answer.".to_owned();
+    app.update(Message::Dialogs(DialogsMsg::Sent(Err(why.clone()))));
+    let report = report_of(&crate::view_model::build(&app));
+    let send = report.send.expect("sending is shown");
+    assert_eq!(send.problem, Some(why));
+    assert!(!send.sending && send.id.is_none() && report.ready);
+    act(&mut app, dialogs(DialogsAction::SaveReport));
+    assert_eq!(app.jobs.whats(), ["send report", "write report"]);
+    assert!(report_of(&crate::view_model::build(&app)).send.unwrap().problem.is_none(), "the try is past");
 }
