@@ -13242,3 +13242,88 @@ index 48897fb..5047a31 100644
      }
  }
  
+From 301acfdca96f3b1860725688d3d1d197d9b65399 Mon Sep 17 00:00:00 2001
+From: xnixy <x@ruxn.com>
+Date: Wed, 9 Dec 2026 08:01:39 -0800
+Subject: [PATCH] hw/hyperv: answer a GPU-PV CPU wait without the backend
+
+A CPU wait asks for an event to be set once fences reach their values.
+Its reply is a bare status, and the guest's thread sleeps until it
+comes. The backend has one thread, and a Direct3D 11 driver sends the
+wait right after a submission, so the reply waited behind that
+submission's work: about 90 us a wait and a dozen waits a frame, on
+the game's own thread and on the driver's, which hold locks it needs.
+
+QEMU now answers success itself and passes the packet on as one that
+nobody waits for. The backend sets the event when the fences are
+there, as before, and at once for a wait it can't take.
+---
+ hw/hyperv/gpupv.c | 44 +++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 41 insertions(+), 3 deletions(-)
+
+diff --git a/hw/hyperv/gpupv.c b/hw/hyperv/gpupv.c
+index 5047a31..1a5b197 100644
+--- a/hw/hyperv/gpupv.c
++++ b/hw/hyperv/gpupv.c
+@@ -176,9 +176,47 @@ static void gpupv_flush(GpupvChannel *s)
+     }
+ }
+ 
+-static void gpupv_forward(GpupvChannel *s, VMBusChanReq *req)
++#define GPUPV_MSG_EXT_HEADER      16
++#define GPUPV_MSG_COMMAND         16
++#define GPUPV_CMD_WAIT_ON_CPU     22
++
++/*
++ * A CPU wait (WaitForSynchronizationObjectFromCpu) asks the backend to set an
++ * event once fences reach their values. Its reply is a bare status, and the
++ * guest's thread sleeps until it comes, behind whatever the backend is doing.
++ * A Direct3D 11 driver sends one after each submission, which is when the
++ * backend is busy with that submission. So success is answered from here, and
++ * the packet goes on as one that nobody waits for. A backend that can't take
++ * the wait sets its event at once. False if the packet is not such a wait, or
++ * the guest's ring has no room for the answer.
++ */
++static bool gpupv_answer_cpu_wait(VMBusChannel *chan, VMBusChanReq *req)
++{
++    const uint8_t *msg = req->msg;
++    uint32_t len = req->msglen;
++    uint8_t reply[4] = { 0 };
++
++    if (!req->need_comp || req->pkt_type != VMBUS_PACKET_DATA_INBAND) {
++        return false;
++    }
++    if (len >= GPUPV_MSG_EXT_HEADER + 4 && ldl_le_p(msg) == GPUPV_MSG_EXT_HEADER) {
++        msg += GPUPV_MSG_EXT_HEADER;
++        len -= GPUPV_MSG_EXT_HEADER;
++    }
++    if (len < GPUPV_MSG_COMMAND + 4 ||
++        ldl_le_p(msg + GPUPV_MSG_COMMAND) != GPUPV_CMD_WAIT_ON_CPU) {
++        return false;
++    }
++    if (vmbus_channel_reserve(chan, 0, sizeof(reply))) {
++        return false;
++    }
++    return vmbus_channel_send(chan, VMBUS_PACKET_COMP, NULL, 0, reply, sizeof(reply),
++                              false, req->transaction_id) >= 0;
++}
++
++static void gpupv_forward(GpupvChannel *s, VMBusChanReq *req, bool answered)
+ {
+-    uint16_t flags = req->need_comp ? GPUPV_FRAME_NEED_COMP : 0;
++    uint16_t flags = req->need_comp && !answered ? GPUPV_FRAME_NEED_COMP : 0;
+     g_autofree uint8_t *ranges = NULL;
+     uint32_t rlen = 0;
+ 
+@@ -230,7 +268,7 @@ static void gpupv_chan_notify(VMBusChannel *chan)
+             return;
+         }
+         while ((req = vmbus_channel_recv_peek(chan, sizeof(*req)))) {
+-            gpupv_forward(s, req);
++            gpupv_forward(s, req, gpupv_answer_cpu_wait(chan, req));
+             vmbus_free_req(req);
+             vmbus_channel_recv_pop(chan);
+             got_packet = true;
+-- 
+2.56.1
+
