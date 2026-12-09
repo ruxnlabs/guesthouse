@@ -33,6 +33,8 @@ MAC_MANIFEST_URL=$MAC_NIGHTLY_BASE/guesthouse-macos-nightly.json
 APP_ID=io.github.xnixy.Guesthouse
 ARCH=x86_64
 MANIFEST_FORMAT=1
+# What a terminal can run by name. The packages put the same three in /usr/bin.
+COMMANDS='guesthouse guesthouse-vm guesthouse-check'
 QEMU_PROGRAM=qemu/build/qemu-system-x86_64
 # Bridged networking needs QEMU's bridge helper to run as root. A setuid program in your home folder
 # could be swapped or fed a config you wrote, so root puts a copy where only root can write. That's
@@ -206,6 +208,7 @@ set_paths() {
     LAUNCHER=$DATA_HOME/applications/$APP_ID.desktop
     SCREEN_LAUNCHER=$DATA_HOME/applications/$APP_ID.Screen.desktop
     ICON_FOLDER=$DATA_HOME/icons
+    COMMAND_FOLDER=$HOME/.local/bin
 }
 
 os_release_field() {
@@ -1022,6 +1025,35 @@ make_screen_launcher() {
         "$LIB_ROOT/$RELEASE_VERSION/guesthouse" "$APP_ID.Screen" >"$STAGING/screen-launcher"
 }
 
+# Whether the file at a command's place is one this script put there: the manifest lists it with the
+# hash it has now. Anything else there is the user's own, a link too, and stays as it is.
+command_is_ours() {
+    [ ! -L "$1" ] && [ -f "$1" ] && [ -f "$MANIFEST" ] || return 1
+    awk -F "$TAB" -v hash="$(hash_of "$1")" -v path="$1" '
+        $1 == "file" && $2 == hash && $3 == path { found = 1 }
+        END { exit !found }' "$MANIFEST"
+}
+
+# A command in ~/.local/bin for each program a terminal has a use for, so it runs by name where that
+# folder is on PATH. Each goes through `current` like the launcher, so an update leaves them as they are.
+make_commands() {
+    COMMANDS_PLACED=
+    COMMANDS_LEFT=
+    for command in $COMMANDS; do
+        [ -f "$TREE/$command" ] || continue
+        staged=$STAGING/command-$command
+        printf '#!/bin/sh\n# Guesthouse'"'"'s %s. install.sh put this here, and uninstall.sh removes it.\nexec env "GUESTHOUSE_PROGRAM=%s" "%s/%s" "$@"\n' \
+            "$command" "$CURRENT_LINK" "$CURRENT_LINK" "$command" >"$staged"
+        chmod 755 "$staged"
+        path=$COMMAND_FOLDER/$command
+        if { [ -e "$path" ] || [ -L "$path" ]; } && ! cmp -s "$staged" "$path" && ! command_is_ours "$path"; then
+            COMMANDS_LEFT="$COMMANDS_LEFT $command"
+        else
+            COMMANDS_PLACED="$COMMANDS_PLACED $command"
+        fi
+    done
+}
+
 # A plain install leaves these out, as the app takes them to mean GPU machines can run.
 drop_gpu_files() {
     [ "$MODE" = plain ] || return 0
@@ -1056,6 +1088,9 @@ list_version_files() {
 list_desktop_files() {
     manifest_line file "$(hash_of "$STAGING/launcher")" "$LAUNCHER"
     manifest_line file "$(hash_of "$STAGING/screen-launcher")" "$SCREEN_LAUNCHER"
+    for command in $COMMANDS_PLACED; do
+        manifest_line file "$(hash_of "$STAGING/command-$command")" "$COMMAND_FOLDER/$command"
+    done
     (cd "$TREE/share/icons" && find . -type f) | while IFS= read -r icon; do
         manifest_line file "$(hash_of "$TREE/share/icons/$icon")" "$ICON_FOLDER/${icon#./}"
     done
@@ -1157,6 +1192,9 @@ place_desktop_files() {
     target=$LIB_ROOT/$RELEASE_VERSION
     place_file "$STAGING/launcher" "$LAUNCHER"
     place_file "$STAGING/screen-launcher" "$SCREEN_LAUNCHER"
+    for command in $COMMANDS_PLACED; do
+        place_file "$STAGING/command-$command" "$COMMAND_FOLDER/$command"
+    done
     (cd "$target/share/icons" && find . -type f) | while IFS= read -r icon; do
         place_file "$target/share/icons/$icon" "$ICON_FOLDER/${icon#./}" || exit 1
     done
@@ -1259,6 +1297,7 @@ on_exit() {
 # Every folder exists first, so that the manifest can list the ones made for this.
 make_desktop_dirs() {
     ensure_dir "$(dirname "$LAUNCHER")"
+    [ -z "$COMMANDS_PLACED" ] || ensure_dir "$COMMAND_FOLDER"
     for icon in $(cd "$TREE/share/icons" && find . -type f); do
         ensure_dir "$(dirname "$ICON_FOLDER/${icon#./}")"
     done
@@ -1266,6 +1305,7 @@ make_desktop_dirs() {
 
 install_files() {
     make_launcher
+    make_commands
     make_desktop_dirs
     ROLLBACK=yes
     write_manifest_ahead
@@ -1293,10 +1333,34 @@ remove_old_versions() {
         warn "the old version couldn't be removed. It's harmless, and uninstall.sh knows about it."
 }
 
+# By name where the commands are in reach, and by the whole path where they aren't.
+say_how_to_run() {
+    case :$PATH: in
+        *":$COMMAND_FOLDER:"*) in_reach=yes ;;
+        *) in_reach=no ;;
+    esac
+    case " $COMMANDS_PLACED " in
+        *" guesthouse "*) ;;
+        *) in_reach=no ;;
+    esac
+    if [ "$in_reach" = yes ]; then
+        say "Guesthouse $RELEASE_VERSION is installed. It's in your apps, or run it in a terminal with:"
+        say "  guesthouse"
+    else
+        say "Guesthouse $RELEASE_VERSION is installed. It's in your apps, or run it with:"
+        say "  env \"GUESTHOUSE_PROGRAM=$CURRENT_LINK\" \"$CURRENT_LINK/guesthouse\""
+    fi
+    [ -z "$COMMANDS_PLACED" ] || [ "$in_reach" = yes ] ||
+        say "$COMMAND_FOLDER isn't on your PATH. Once it is, these run by name:$COMMANDS_PLACED"
+    [ -z "$COMMANDS_PLACED" ] || [ "$in_reach" = no ] ||
+        say "These run by name too:$(printf '%s' "$COMMANDS_PLACED" | sed 's/ guesthouse$//; s/ guesthouse / /')"
+    [ -z "$COMMANDS_LEFT" ] ||
+        say "$COMMAND_FOLDER already has its own, which I left as they are:$COMMANDS_LEFT"
+}
+
 say_done() {
     say ""
-    say "Guesthouse $RELEASE_VERSION is installed. It's in your apps, or run it with:"
-    say "  env \"GUESTHOUSE_PROGRAM=$CURRENT_LINK\" \"$CURRENT_LINK/guesthouse\""
+    say_how_to_run
     say "To remove it: sh \"$CURRENT_LINK/uninstall.sh\""
     say "Questions and chat: $DISCORD_URL"
     say "Bugs: $REPO_URL/issues"

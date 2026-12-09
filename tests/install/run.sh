@@ -136,7 +136,7 @@ new_test() {
     for library in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb.so.1 libwayland-client.so.0 libvulkan.so.1; do
         printf 'window' >"$T/libraries/$library"
     done
-    unset LIBRARIES_PRESENT SUDO_FAILS FAKE_GPU_REFUSED FAKE_GTK FAKE_AMD FAKE_INTEL HELPER_VERSION CLOCK_HELPER_VERSION
+    unset ALSO_ON_PATH LIBRARIES_PRESENT SUDO_FAILS FAKE_GPU_REFUSED FAKE_GTK FAKE_AMD FAKE_INTEL HELPER_VERSION CLOCK_HELPER_VERSION
     FIRMWARE_HERE=no
     OSTREE=no
     KVM_CLOSED=no
@@ -174,7 +174,7 @@ sandbox() {
     [ -z "$BESIDE_PROCESS" ] || exec 9<"/proc/$BESIDE_PROCESS/ns/user"
     [ -z "$BESIDE_PROCESS" ] || options=(--userns 9 "${options[@]}")
     local wrapper=("$(command -v bwrap)" "${options[@]}")
-    env -i HOME="$H" PATH="$T/bin" XDG_RUNTIME_DIR="$T/runtime" STAND_IN_LOG="$T/log" \
+    env -i HOME="$H" PATH="$T/bin${ALSO_ON_PATH:+:$ALSO_ON_PATH}" XDG_RUNTIME_DIR="$T/runtime" STAND_IN_LOG="$T/log" \
         FAKE_RELEASES="$T/releases" FAKE_LIBRARIES="$T/libraries" LIBRARIES_PRESENT="${LIBRARIES_PRESENT:-}" \
         DBUS_SESSION_BUS_ADDRESS="${FAKE_SESSION_BUS:-}" FAKE_FIRMWARE="$T/firmware" FAKE_WINDOW="$T/window" SUDO_FAILS="${SUDO_FAILS:-}" FAKE_GPU_REFUSED="${FAKE_GPU_REFUSED:-}" FAKE_AMD="${FAKE_AMD:-}" FAKE_INTEL="${FAKE_INTEL:-}" FAKE_GTK="${FAKE_GTK-4.20}" \
         "${wrapper[@]}" "$@"

@@ -1,6 +1,6 @@
 # Running machines without a window
 
-`guesthouse-vm` makes, starts and stops machines from a terminal. It has no window and doesn't need GTK, so it runs on a PC with no desktop, over ssh. It's in the same folder as the app, which is `~/.local/lib/guesthouse/current` after `install.sh`. It makes the same calls the app does, so a machine made or started here is the app's too, and the other way round.
+`guesthouse-vm` makes, starts and stops machines from a terminal. It has no window and doesn't need GTK, so it runs on a PC with no desktop, over ssh. It's in the same folder as the app, which is `~/.local/lib/guesthouse/current` after `install.sh`. `install.sh` also puts a `guesthouse-vm` command in `~/.local/bin`, so it runs by name where that folder is on your PATH. It makes the same calls the app does, so a machine made or started here is the app's too, and the other way round.
 
 ```
 guesthouse-vm list

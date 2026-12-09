@@ -33,7 +33,7 @@ for_tests() {
 mkdir -p "$tree/qemu/build" "$tree/qemu/pc-bios" "$tree/share" "$releases/v$version"
 # The CA certificates curl would check a server with; the stand-in curl needs none, the script asks.
 [ -s "$releases/ca.pem" ] || printf 'a stand-in CA bundle\n' >"$releases/ca.pem"
-for program in guesthouse guesthouse-screen guesthouse-screen-no-hdr guesthouse-daemon guesthouse-jail guesthouse-task guesthouse-share; do
+for program in guesthouse guesthouse-vm guesthouse-screen guesthouse-screen-no-hdr guesthouse-daemon guesthouse-jail guesthouse-task guesthouse-share; do
     printf '#!/bin/sh\necho "%s %s"\n' "$program" "$version" >"$tree/$program"
 done
 printf '#!/bin/sh\necho "qemu %s"\n' "$version" >"$tree/qemu/build/qemu-system-x86_64"
