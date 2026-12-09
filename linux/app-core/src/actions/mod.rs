@@ -43,7 +43,10 @@ mod window_speed;
 use amd_files::{bring_amd_driver_up_to_date, complete_host_driver};
 use amd_media_foundation::register_amd_media_transforms;
 use amd_package::register_amd_package;
-use desktop::{RESTART_SIGN_IN_NOTE, START_SIGN_IN_NOTE, note_boot, set_up_desktop, wait_for_windows};
+use desktop::{
+    RESTART_SIGN_IN_NOTE, START_SIGN_IN_NOTE, note_boot, set_up_desktop, wait_for_windows,
+    wait_for_windows_while_on,
+};
 pub use desktop::{apply_share, boots, rebooted};
 pub use diagnose::{API_FILE, GATHERED_FOLDER, PROBE_FILE, REPORT_FILE};
 use gpu_check::{Gpu, confirm_gpu};
@@ -559,7 +562,10 @@ fn after_reboot(task: &mut Task) -> Result<()> {
     // Before the wait, so this doesn't start again while it runs.
     note_boot(task)?;
     task.step("Waiting for the desktop");
-    wait_for_windows(task, "Windows restarted, but its desktop never came back.")?;
+    if !wait_for_windows_while_on(task, "Windows restarted, but its desktop never came back.")? {
+        // Turned off at its recovery screen, or shut down before its desktop came: it's only off.
+        return Ok(());
+    }
     if task.desktop_owed {
         task.error = RESTART_SIGN_IN_NOTE.to_owned();
         return Ok(());

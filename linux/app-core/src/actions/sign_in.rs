@@ -155,6 +155,36 @@ mod tests {
         assert!(!task.desktop_owed);
     }
 
+    /// Windows restarted into its recovery screen and was turned off there (issue 844): the VM is
+    /// gone, so the wait ends at once and the machine is only off, with nothing to say.
+    #[test]
+    fn a_windows_turned_off_after_a_restart_ends_the_wait_quietly() {
+        let scratch = Scratch::new();
+        let mut context = plain_task_context(&scratch);
+        let agent = Arc::new(ScriptedAgent::answering(&[NO_DESKTOP; 60]));
+        context.agent = agent.clone();
+        fs::create_dir_all(context.run_folder(None)).unwrap();
+        let vm = machine(&context);
+        crate::agent::make_token(&context, &vm).unwrap();
+        let host = RecordingHost::default();
+        let mut task = Task::new(&context, &host, "after_reboot", vm);
+        assert_eq!(after_reboot(&mut task), Ok(()));
+        assert_eq!(task.error, "");
+        assert!(asked(&agent).is_empty(), "a VM that is gone is not asked");
+        assert!(host.said().is_empty());
+    }
+
+    #[test]
+    fn a_windows_that_never_shows_its_desktop_after_a_restart_still_fails() {
+        let scratch = Scratch::new();
+        let (context, _) = context_after_a_wait(&scratch, &["\r\n"]);
+        let vm = machine(&context);
+        crate::agent::make_token(&context, &vm).unwrap();
+        let host = RecordingHost::default();
+        let mut task = Task::new(&context, &host, "after_reboot", vm);
+        assert!(after_reboot(&mut task).unwrap_err().0.contains("desktop never came back"));
+    }
+
     #[test]
     fn a_restart_at_the_sign_in_screen_says_so_and_waits() {
         let scratch = Scratch::new();
