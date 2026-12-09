@@ -7,6 +7,10 @@
 //! same clicks and keys GPUI does, each with the serial the compositor wants as proof that the user
 //! asked: a token made with the serial of the click on Open Screen lets the screen come forward.
 //!
+//! The other way round, a token the app was handed brings its own window forward: a second start
+//! of the app passes on the desktop's `XDG_ACTIVATION_TOKEN`, without which Wayland's desktops only
+//! mark the window as wanting attention.
+//!
 //! The same serial sets the clipboard (`clipboard.rs`): GPUI 0.2.2 sets it with the serial of the last
 //! key press only, which a Copy button's click doesn't have, so the compositor refused it.
 
@@ -72,6 +76,16 @@ impl ActivationAsk {
     pub fn token(&mut self, window: &Window, app_id: &str) -> Option<String> {
         self.prepare(window);
         self.0.as_mut()?.as_mut()?.token(app_id)
+    }
+
+    /// Brings the window forward with `token`, the desktop's, as another program was given it: a
+    /// second start of the app. False where it can't (X11, no `xdg_activation_v1`), for GPUI's own
+    /// ask to do what it can. The compositor decides; a token it doesn't take changes nothing.
+    pub fn activate(&mut self, window: &Window, token: &str) -> bool {
+        self.prepare(window);
+        let Some(Some(activation)) = self.0.as_mut() else { return false };
+        activation.manager.activate(token.to_owned(), &activation.surface);
+        activation.connection.flush().is_ok()
     }
 
     /// Puts `text` on the clipboard with the serial of the latest press. False where it can't (X11,

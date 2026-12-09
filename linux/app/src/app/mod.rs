@@ -85,6 +85,8 @@ pub struct WindowState {
     pub closing: bool,
     /// Changed to ask the desktop to bring the open window forward (`AppModel::attention`).
     pub attention: u64,
+    /// The desktop's token the latest ask came with (`AppModel::attention_token`).
+    pub attention_token: Option<String>,
 }
 
 pub struct App {

@@ -104,10 +104,17 @@ impl App {
         }
     }
 
-    /// Brings the window up: a new one if none is open. One that is open stays as it is and asks the
-    /// desktop for attention; GPUI 0.2.2 has no outside token to take the focus with, so GNOME may
-    /// say the window is ready instead of raising it. Nothing here closes a window or ends the app.
+    /// Brings the window up: a new one if none is open. One that is open stays as it is and is asked
+    /// forward (`AppModel::attention`). Nothing here closes a window or ends the app.
     pub fn present(&mut self) {
+        self.present_with(None);
+    }
+
+    /// As `present`, with the desktop's token for a window to take the focus with, as a second start
+    /// was given it. On Wayland only such a token brings the open window forward: without one, KWin
+    /// and GNOME mark it as wanting attention and leave it where it is, behind what is in front.
+    pub fn present_with(&mut self, token: Option<String>) {
+        self.window.attention_token = token;
         if self.window.open {
             self.window.attention += 1;
         } else if !self.window.asked {
@@ -129,7 +136,8 @@ impl App {
 
     pub(super) fn window_opened(&mut self) {
         let attention = self.window.attention;
-        self.window = super::WindowState { open: true, attention, ..Default::default() };
+        let attention_token = self.window.attention_token.take();
+        self.window = super::WindowState { open: true, attention, attention_token, ..Default::default() };
     }
 
     /// The window is gone, by its close button or Quit: the app ends unless the tray keeps it.
@@ -144,7 +152,7 @@ impl App {
     }
 
     pub(super) fn asked(&mut self, asked: Asked) {
-        self.present();
+        self.present_with(asked.token);
         match asked.request {
             AppRequest::Window => {}
             AppRequest::Settings(id) => {

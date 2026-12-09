@@ -72,6 +72,10 @@ pub struct AppModel {
     /// second start, the tray, a screen's request. The window stays as it is; the Windows app leaves
     /// it at 0.
     pub attention: u64,
+    /// The desktop's token for the window to take the focus with on the latest change of `attention`,
+    /// as a second start of the app was given it (`XDG_ACTIVATION_TOKEN`). Wayland brings a window
+    /// forward only with one; without it the window is only marked as wanting attention.
+    pub attention_token: Option<String>,
     /// Changed by the host to scroll the page to its end once, where a question it just opened is
     /// (the Machine card's, on Overview). The Windows app leaves it at 0.
     pub page_to_end: u64,

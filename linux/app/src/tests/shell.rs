@@ -29,6 +29,19 @@ fn a_request_for_the_window_while_it_is_open_leaves_it_open_and_asks_for_attenti
     assert!(!crate::view_model::build(&app).should_close && !app.done);
 }
 
+/// A second start passes on the desktop's token, without which Wayland leaves the open window behind
+/// what is in front; an ask without one, as the tray's, doesn't reuse an earlier one.
+#[test]
+fn a_second_start_gives_the_window_its_token_to_come_forward_with() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let token = Some("kwin-1234".to_owned());
+    app.update(Message::Asked(Asked { request: AppRequest::Window, token: token.clone() }));
+    assert_eq!(crate::view_model::build(&app).attention_token, token);
+    app.update(Message::Tray(crate::shell::tray::TrayAsk::Show));
+    assert_eq!(crate::view_model::build(&app).attention_token, None);
+}
+
 /// A screen that closes, by its close button, because its machine shut down or was forced off, or
 /// on an error, asks nothing of the app now: what the app sees is only its machine going off.
 #[test]

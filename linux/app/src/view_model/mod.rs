@@ -59,6 +59,7 @@ pub fn build(app: &App) -> AppModel {
         dialog: modals::dialog(app),
         should_close: app.window.closing,
         attention: app.window.attention,
+        attention_token: app.window.attention_token.clone(),
         host: HostText::linux(),
         tabs: Some(tabs()),
         path_request: app.areas.path.as_ref().map(|(request, _)| request.clone()),
