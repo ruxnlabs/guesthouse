@@ -6,9 +6,11 @@ use crate::session::evdev_button_name;
 use crate::wayland::clipboard::{DataSourceKind, WaylandDataEvent};
 use crate::wayland::output_colours::{OutputDescTag, handle_cm_output_event, handle_desc_event};
 use crate::wayland::own_surface::{BufferParamTag, PictureTag, PresentTag};
+use crate::wayland::pacing::FrameDoneTag;
 use crate::wayland::shm_pool::ShmBufferTag;
 use guesthouse_app_core::app_windows::Request;
 use std::sync::atomic::Ordering;
+use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::{
     wl_buffer::{self, WlBuffer},
     wl_compositor::WlCompositor,
@@ -611,6 +613,25 @@ impl Dispatch<WpPresentationFeedback, PresentTag> for AppWindowsHub {
     ) {
         if let Some(view) = s.views.get_mut(&tag.owner) {
             let _ = view.own.on_presentation_event(*tag, ev, &mut s.bench);
+        }
+    }
+}
+
+// App windows request frame callbacks through the shared picture surface; they don't hold frames
+// for them (yet), so a callback only clears that view's wait.
+impl Dispatch<WlCallback, FrameDoneTag> for AppWindowsHub {
+    fn event(
+        s: &mut Self,
+        _: &WlCallback,
+        ev: wl_callback::Event,
+        tag: &FrameDoneTag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = ev
+            && let Some(view) = s.views.get_mut(&tag.owner)
+        {
+            view.own.pacer.done(tag.serial);
         }
     }
 }

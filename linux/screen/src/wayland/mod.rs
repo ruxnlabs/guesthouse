@@ -8,6 +8,7 @@ pub mod input;
 pub mod output_colours;
 pub mod overlays;
 pub mod own_surface;
+pub mod pacing;
 pub mod shm_pool;
 
 use crate::bar_paint::Painter;
@@ -786,14 +787,18 @@ impl WaylandScreen {
             self.refresh_cursor();
         }
 
-        // Pull newest GPU / forwarded / QEMU frame.
+        // Pull newest GPU / forwarded / QEMU frame, unless the last one isn't on screen yet.
         let t0 = Instant::now();
-        let slot = self
-            .session
-            .gpu_socket
-            .as_mut()
-            .and_then(FrameSource::newest_slot)
-            .or_else(|| self.session.forwarded_frames.as_mut().and_then(FrameSource::newest_slot));
+        let paced = self.holding_for_frame_callback(t0);
+        let slot = if paced {
+            None
+        } else {
+            self.session
+                .gpu_socket
+                .as_mut()
+                .and_then(FrameSource::newest_slot)
+                .or_else(|| self.session.forwarded_frames.as_mut().and_then(FrameSource::newest_slot))
+        };
 
         if let Some(slot) = slot {
             let d = slot.descriptor;
@@ -852,7 +857,8 @@ impl WaylandScreen {
                 self.session.frames_shown += 1;
                 self.session.bench.record_recv_to_commit(t0.elapsed());
             }
-        } else if self.session.gpu_socket.is_none()
+        } else if !paced
+            && self.session.gpu_socket.is_none()
             && self.session.forwarded_frames.is_none()
             && let Some(cpu) = self.session.qemu_display.as_mut().and_then(FrameSource::newest_cpu)
         {
