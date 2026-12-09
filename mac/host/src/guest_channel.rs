@@ -68,12 +68,8 @@ pub fn call(socket: &Path, request: &Value, timeout: Duration) -> Result<Value, 
 /// graphics driver version (if provided by the guest).
 pub fn hello_with_timeout(socket: &Path, timeout: Duration) -> Result<HelloReply, String> {
     let reply = call(socket, &json!({ "op": "hello" }), timeout)?;
-    let guest = reply
-        .get("guest")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("guest")
-        .to_owned();
+    let guest =
+        reply.get("guest").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("guest").to_owned();
     let driver_version = reply
         .get("driver_version")
         .and_then(Value::as_str)
