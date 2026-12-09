@@ -164,3 +164,16 @@ fn a_backend_without_zero_pages_maps_nothing() {
     update(&mut session, &[tile_map(base, TILE, pool, 0), tile_unmap(base, TILE, PROTECTION_ZERO)]);
     assert!(session.zero_ranges.is_empty());
 }
+
+#[test]
+fn zero_pages_do_not_go_over_the_hosts_own_addresses() {
+    // A guest may name any address in the ranges. Zero pages over what the host mapped for itself,
+    // such as a queue's fences, would take that out of the space.
+    use crate::gpu_addresses::{ALLOCATION_ALIGN, AddressUse};
+    let mut session = session();
+    let own = session.gpu_addresses.take(TILE, ALLOCATION_ALIGN, AddressUse::Host).unwrap();
+    map_nothing(&mut session, own, TILE, PROTECTION_ZERO);
+    assert_eq!(zero(&session), []);
+    update(&mut session, &[tile_unmap(own, TILE, PROTECTION_ZERO)]);
+    assert_eq!(zero(&session), []);
+}
