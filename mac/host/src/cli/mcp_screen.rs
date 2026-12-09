@@ -213,16 +213,13 @@ impl LocalScreenBackend for MacScreenBackend {
 fn find_snap_helper() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    for candidate in [
+    [
         dir.join(SNAP_HELPER),
         dir.parent()?.join("Helpers").join(SNAP_HELPER),
         PathBuf::from("/Applications/Guesthouse.app/Contents/Helpers").join(SNAP_HELPER),
-    ] {
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
 }
 
 fn initial_dimensions(machine: &Machine) -> (u32, u32) {
@@ -298,7 +295,7 @@ fn parse_ppm_p6(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
         return Err("truncated PPM body".into());
     }
     let mut rgba = Vec::with_capacity(pixels * 4);
-    for chunk in body[..need].chunks_exact(3) {
+    for chunk in body[..need].as_chunks::<3>().0 {
         rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
     }
     Ok((rgba, tokens[0], tokens[1]))
