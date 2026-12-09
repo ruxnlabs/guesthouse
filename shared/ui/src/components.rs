@@ -342,10 +342,13 @@ pub(crate) fn masked_field_box(
         _ => value.to_string().into_any_element(),
     };
 
+    // Never shrunk: in a scrolling column, as the report's, a field that clips what is in it would
+    // otherwise shrink to its border, and there would be nothing to click or type in.
     div()
         .id(id.into())
         .w_full()
         .h(px(34.0))
+        .flex_shrink_0()
         .px(px(10.0))
         .rounded(px(7.0))
         .bg(p.surface0)
