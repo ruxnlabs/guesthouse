@@ -422,7 +422,7 @@ impl ScreenSession {
                 .then(|| remote_view::info(&self.context, &self.machine).viewing_only().map(only_notice))
                 .flatten();
         }
-        matches!(status.state, State::Running | State::Starting)
+        has_screen(status.state)
     }
 
     /// Immediate, zero-coalescing key forwarding to the guest (evdev keycode).
@@ -815,5 +815,24 @@ mod tests {
         assert!(rel_flush_due(None, t0));
         assert!(!rel_flush_due(Some(t0), t0 + Duration::from_millis(2)));
         assert!(rel_flush_due(Some(t0), t0 + REL_MIN_INTERVAL));
+    }
+}
+
+/// Whether a machine in this state has a screen to show. An install has one: that is where the
+/// guest's own installer is answered. The window closes itself when this turns false.
+fn has_screen(state: State) -> bool {
+    matches!(state, State::Running | State::Starting | State::Installing)
+}
+
+#[cfg(test)]
+mod has_screen_tests {
+    use super::{State, has_screen};
+
+    #[test]
+    fn the_window_stays_open_while_a_machine_installs() {
+        assert!(has_screen(State::Installing));
+        assert!(has_screen(State::Starting));
+        assert!(has_screen(State::Running));
+        assert!(!has_screen(State::Off));
     }
 }
