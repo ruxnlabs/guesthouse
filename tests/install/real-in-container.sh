@@ -14,7 +14,6 @@ release=$3
 here=$repo/tests/install
 T=/tmp/guesthouse-test
 H=$T/home
-HDR_GTK=4.16
 HELPER=/usr/local/libexec/guesthouse/qemu-bridge-helper
 VM_SECONDS=8
 APP_SECONDS=10
@@ -50,16 +49,12 @@ listing() {
 
 # Which of the two screens this GTK must get, and whether it did. The app has no GTK in it.
 check_app() {
-    gtk=$("$current/guesthouse-check" | awk -F '\t' '$1 == "gtk" { print $2 }')
-    [ -n "$gtk" ] || fail "guesthouse-check found no GTK"
-    tar -xJf "$release/$payload" -C "$T" --wildcards '*/guesthouse-screen' '*/guesthouse-screen-no-hdr'
+    tar -xJf "$release/$payload" -C "$T" --wildcards '*/guesthouse-screen'
     program=guesthouse-screen
-    wanted_app=$program-no-hdr
-    [ "$(printf '%s\n%s\n' "$HDR_GTK" "$gtk" | sort -V | tail -n 1)" != "$gtk" ] || wanted_app=$program
     have=$(sha256sum <"$current/$program")
-    [ "$have" = "$(sha256sum <"$T/guesthouse-$version-x86_64/$wanted_app")" ] || fail "GTK $gtk didn't get $wanted_app"
-    [ ! -e "$current/$program-no-hdr" ] || fail "the other $program is still there"
-    printf 'GTK %s got %s\n' "$gtk" "$wanted_app"
+    [ "$have" = "$(sha256sum <"$T/guesthouse-$version-x86_64/$program")" ] || fail "the screen isn't the release's"
+    [ ! -e "$current/$program-no-hdr" ] || fail "a second $program is there"
+    printf 'the screen is the release'"'"'s\n'
 }
 
 # -r also resolves every symbol, so a library that's here but too old shows too.
