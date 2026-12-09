@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //
-// ExecuteCommandLists returns without waiting for the device (enabled with
-// RUXNUMD_ASYNC_SUBMIT=1), and Direct3D 12 fences still mean "the work is done".
+// ExecuteCommandLists returns without waiting for the device (on by default;
+// set RUXNUMD_ASYNC_SUBMIT=0 to opt out), and Direct3D 12 fences still mean
+// "the work is done".
 //
 // Why a drain was needed. The runtime never calls this driver's SignalFence
 // at the DDI version it uses (r144: no "signals" in the frame stats); it
@@ -121,9 +122,9 @@ struct umd12_async {
 void umd12_async_init(void)
 {
 	char value[4];
+	DWORD n = GetEnvironmentVariableA("RUXNUMD_ASYNC_SUBMIT", value, sizeof(value));
 
-	umd12_async_on = GetEnvironmentVariableA("RUXNUMD_ASYNC_SUBMIT", value, sizeof(value)) == 1 &&
-			 value[0] == '1';
+	umd12_async_on = !(n == 1 && value[0] == '0');
 }
 
 static UINT us_since(const LARGE_INTEGER *start)
