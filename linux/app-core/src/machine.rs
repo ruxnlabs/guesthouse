@@ -314,6 +314,10 @@ pub struct Machine {
     /// older build can still read it.
     #[serde(default, skip_serializing_if = "is_off")]
     pub nvme: bool,
+    /// A Windows machine's disk is on virtio, which is faster still than NVMe, once a start put
+    /// virtio-win's disk driver in Windows and set it to load at boot. Left out of the file when off.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub virtio_disk: bool,
     /// The OpenCore image of a plain machine that holds macOS, which it boots through. Its GPU is
     /// reims-vgpu's device. Left out of the file when empty, so an older build can still read it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -405,6 +409,7 @@ impl Machine {
             stream_clocks_off: false,
             disk_folder: String::new(),
             nvme: false,
+            virtio_disk: false,
             opencore: String::new(),
             android_data: String::new(),
             android_gpu: String::new(),
@@ -755,6 +760,9 @@ impl Machine {
         let mut saving = self.clone();
         if let Some(nvme) = self.saved_switch(context, "nvme") {
             saving.nvme = nvme;
+        }
+        if let Some(virtio_disk) = self.saved_switch(context, "virtio_disk") {
+            saving.virtio_disk = virtio_disk;
         }
         // A Windows machine's network card is moved by a start too, as Windows has the driver.
         if self.kind == Kind::Windows

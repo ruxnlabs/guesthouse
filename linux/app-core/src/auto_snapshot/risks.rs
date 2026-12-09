@@ -21,6 +21,8 @@ pub enum Risk {
     VendorId,
     /// The disk's move to NVMe, or the first boot on it.
     Nvme,
+    /// The disk's move to virtio, or the first boot on it.
+    VirtioDisk,
     /// The driver's files and the app's scripts and wrapper, as an update or a new host driver has them.
     GuestFiles,
     /// A new build of the display driver going into Windows.
@@ -33,6 +35,7 @@ impl Risk {
         match self {
             Self::VendorId => "the vendor ID",
             Self::Nvme => "the NVMe move",
+            Self::VirtioDisk => "the virtio disk move",
             Self::GuestFiles => "new guest files",
             Self::DisplayDriver => "the display driver",
         }
@@ -76,6 +79,9 @@ pub fn pending(context: &Context, machine: &Machine) -> Vec<Pending> {
     }
     if let Some(step) = nvme_pending(context, machine) {
         found.push(due(Risk::Nvme, format!("nvme:{step}")));
+    }
+    if let Some(step) = crate::actions::virtio_disk_pending(context, machine) {
+        found.push(due(Risk::VirtioDisk, format!("virtio-disk:{step}")));
     }
     if let Some(package) = DriverPackage::find(context) {
         let state = read_display(context, machine);

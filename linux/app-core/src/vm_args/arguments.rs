@@ -40,6 +40,10 @@ const SATA_DISK: &str = "ide-hd,bus=ahci.0,drive=hd0,bootindex=1";
 /// QEMU's NVMe controller needs a serial number. Each machine has its own controller, so one for all
 /// is enough, and it never changes under a guest.
 const NVME_DISK: &str = "nvme,serial=guesthouse,drive=hd0,bootindex=1";
+/// The disk on virtio, once Windows has the driver.
+const VIRTIO_DISK: &str = "virtio-blk-pci,drive=hd0,bootindex=1";
+/// The scratch disk Windows puts that driver on, read only and empty.
+const SCRATCH_NODE: &str = "scratch";
 
 impl VmPlan {
     /// The firmware only offers modes that fit the VGA memory, and with Windows' highestmode boot
@@ -131,8 +135,26 @@ impl VmPlan {
             let options = DiskOptions { cache: Some(self.disk_cache()), discard: true };
             words(&["-blockdev", &disk_node(SYSTEM_NODE, &self.disk, &self.disk_chain(), options)])
         }));
-        let device = if self.nvme { NVME_DISK } else { SATA_DISK };
+        let device = if self.virtio_disk {
+            VIRTIO_DISK
+        } else if self.nvme {
+            NVME_DISK
+        } else {
+            SATA_DISK
+        };
         arguments.extend(words(&["-device", &format!("{device}{}", self.disk_sectors)]));
+        if let Some(scratch) = &self.scratch_disk {
+            let node = format!(
+                "driver=raw,node-name={SCRATCH_NODE},read-only=on,file.driver=file,file.filename={}",
+                qemu_value(scratch)
+            );
+            arguments.extend(words(&[
+                "-blockdev",
+                &node,
+                "-device",
+                &format!("virtio-blk-pci,drive={SCRATCH_NODE}"),
+            ]));
+        }
         arguments
     }
 

@@ -190,6 +190,7 @@ impl VmPlan {
         let mut places: Vec<PathBuf> = std::env::var_os("HOME").map(PathBuf::from).into_iter().collect();
         places.extend([&self.disk, &self.vars].iter().filter(|path| !path.is_empty()).map(PathBuf::from));
         places.extend(self.extra_disks.iter().map(|disk| PathBuf::from(&disk.path)));
+        places.extend(self.scratch_disk.iter().map(PathBuf::from));
         places.push(self.run_folder.clone());
         places
     }
@@ -258,6 +259,9 @@ impl VmPlan {
         }
         for disk in &self.extra_disks {
             plan.grant(Grant::Write, &disk.path);
+        }
+        if let Some(scratch) = &self.scratch_disk {
+            plan.grant(Grant::Read, scratch);
         }
         if self.is_gpu()
             && let Some(disc) = self.driver_disc.as_ref().or(self.tools_disc.as_ref())
