@@ -1,8 +1,8 @@
 #!/bin/sh
 # Builds a release the way it's published, each part in the image it has to be built in. QEMU and its
 # libraries take the glibc of their image, so they're built on the oldest system a release runs on, and
-# so is the app's window, as GPUI calls more of it. The screen and the helpers call little of glibc but
-# want a recent GTK to build with, so they're built on something newer.
+# so are the app's window and the screen, as GPUI and the screen call more of it. The daemon and the
+# helpers call little of glibc, so they're built on something newer.
 #
 # Usage: packaging/build-in-images.sh [--out FOLDER] [--display-driver FOLDER] [--mcp-dir FOLDER] [STAGE...]
 # The stages are build-release.sh's. It needs podman or docker and no root, and publishes nothing.
@@ -103,7 +103,7 @@ check_bundled_source() {
 refuse_a_payload_with_no_app() {
     named=" $* "
     case $named in *" payload "*) ;; *) return 0 ;; esac
-    for part in "app:guesthouse-screen" "window:guesthouse"; do
+    for part in "window:guesthouse-screen" "window:guesthouse"; do
         case $named in *" ${part%%:*} "*) continue ;; esac
         [ -f "$OUT/stage/${part#*:}" ] || die "a payload needs the ${part%%:*} stage first: $OUT/stage has no ${part#*:}."
     done
