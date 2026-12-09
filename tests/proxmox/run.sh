@@ -1,9 +1,10 @@
 #!/bin/bash
-# Tests packaging/proxmox/guesthouse-pve.sh check, host and vm on made-up hosts, with no root and no Proxmox.
+# Tests packaging/proxmox/guesthouse-pve.sh check, host, qemu and vm on made-up hosts, with no root and no Proxmox.
 #
 # Each test gets a folder with a host of its own in it: the files under /sys, /proc and /etc that the script
-# reads, and stand-ins for the programs it runs (pveversion, dpkg-query, apt-cache, apt-mark, QEMU, runuser
-# and df, and for host useradd, usermod, loginctl, curl, gpg, apt-get, update-grub and proxmox-boot-tool),
+# reads, and stand-ins for the programs it runs (pveversion, dpkg-query, apt-cache, QEMU, runuser and df,
+# for host useradd, usermod, loginctl, curl, gpg, apt-get, update-grub and proxmox-boot-tool, and for qemu
+# apt-mark and qm),
 # which answer from files in the folder. Those that would change the host write what they were asked to
 # calls, and change the made-up host as the real one would. The host starts as one that has run, and each
 # test changes the one thing it's about.
@@ -64,6 +65,7 @@ make_host() {
     printf 'pve-qemu-kvm hi 11.1.3-4+gpupv1\nswtpm ii 0.10.2+pve3\n7zip ii 25.01\ngenisoimage ii 1.1.11-4\nlibvirglrenderer1 ii 1.1.0-2\n' >"$S/packages"
     policy 11.1.3-4
     printf 'name "vmbus-bridge"\nname "hv-timesync"\nname "gpupv-global"\nname "gpupv-vgpu"\nname "gpupv-render"\n' >"$S/devices"
+    qemu_properties "$S"
     make_windows_vm 101 1 8
     make_stand_ins
 }
@@ -90,6 +92,17 @@ printf 'check\tok\tMemory\tUp to 43 GiB.\t\n'
 printf 'gtk\t4.18\ngpu\tyes\namd\tyes\nintel\tno\n'
 EOF
     chmod +x "$program/guesthouse-vm" "$program/guesthouse-check"
+}
+
+# What QEMU lists for -device NAME,help, in props-NAME in the folder given, as QEMU prints it, for a build
+# with owner=. Without owner when the second word says so.
+qemu_properties() {
+    printf 'vmbus-bridge options:\n  mmio-base=<uint64>     -  (default: 0)\n  mmio-size=<uint64>     -  (default: 0)\n' >"$1/props-vmbus-bridge"
+    printf 'hv-timesync options:\n' >"$1/props-hv-timesync"
+    printf 'gpupv-global options:\n  chardev=<str>\n  instanceid=<str>\n  iomem=<link<memory-backend>>\n  iomem-base=<uint64>\n  owner=<uint32>\n' >"$1/props-gpupv-global"
+    printf 'gpupv-vgpu options:\n  chardev=<str>\n  instanceid=<str>\n  owner=<uint32>\n' >"$1/props-gpupv-vgpu"
+    printf 'gpupv-render options:\n  channel=<str>\n  device-id=<uint16>\n  hostcaps=<uint32>\n  vendor-id=<uint16>\n' >"$1/props-gpupv-render"
+    [ "${2:-}" != without-owner ] || sed -i '/owner=/d' "$1/props-gpupv-global" "$1/props-gpupv-vgpu"
 }
 
 # What apt-cache policy says, with the newest of Proxmox's versions given, and the installed one's priority.
@@ -132,15 +145,17 @@ make_stand_ins() {
     printf '#!/bin/sh\necho "pve-manager/9.2.32/60a22e26 (running kernel: 7.0.14-30-pve)"\n' >"$b/pveversion"
     cat >"$b/dpkg-query" <<EOF
 #!/bin/sh
-# -W -f FORMAT PACKAGE: only the format the script asks for.
+# -W -f FORMAT PACKAGE: only the formats the script asks for. The patches' field comes from patches.
 for p; do pkg=\$p; done
+case \$* in *Guesthouse-Patches*) cat "$S/patches-\$pkg" 2>/dev/null; exit 0 ;; esac
 awk -v p="\$pkg" '\$1 == p { print \$2 " " \$3; found = 1 } END { exit !found }' "$S/packages"
 EOF
-    cat >"$b/dpkg" <<'EOF'
+    cat >"$b/dpkg" <<EOF
 #!/bin/sh
-# --compare-versions A lt B, near enough for these versions.
-[ "$1" = --compare-versions ] && [ "$3" = lt ] || exit 2
-[ "$2" != "$4" ] && [ "$(printf '%s\n%s\n' "$2" "$4" | sort -V | head -n 1)" = "$2" ]
+# --audit: what audit has. --compare-versions A lt B, near enough for these versions.
+if [ "\$1" = --audit ]; then cat "$S/audit" 2>/dev/null; exit 0; fi
+[ "\$1" = --compare-versions ] && [ "\$3" = lt ] || exit 2
+[ "\$2" != "\$4" ] && [ "\$(printf '%s\\n%s\\n' "\$2" "\$4" | sort -V | head -n 1)" = "\$2" ]
 EOF
     cat >"$b/apt-cache" <<EOF
 #!/bin/sh
@@ -154,7 +169,10 @@ if [ "\$1" = show ]; then
 fi
 cat "$S/policy"
 EOF
-    printf '#!/bin/sh\ncat "%s/devices"\n' "$S" >"$R/usr/bin/qemu-system-x86_64"
+    # -device help lists the devices, and -device NAME,help what props-NAME has, or nothing. Either ends with 0,
+    # unless qemu-broken is there: then it ends with 127 and prints nothing, as a QEMU that doesn't start.
+    printf '#!/bin/sh\n[ ! -e "%s/qemu-broken" ] || exit 127\ncase $2 in\n    help) cat "%s/devices" ;;\n    *,help) cat "%s/props-${2%%%%,help}" 2>/dev/null ;;\nesac\nexit 0\n' "$S" "$S" "$S" \
+        >"$R/usr/bin/qemu-system-x86_64"
     chmod +x "$R/usr/bin/qemu-system-x86_64"
     printf '#!/bin/sh\nprintf "Filesystem 1024-blocks Used Available Capacity Mounted on\\ntmpfs 31777252 40560 31736692 1%% /dev/shm\\n"\n' >"$b/df"
     cat >"$b/runuser" <<'EOF'
@@ -778,6 +796,9 @@ test_check_says_where_guesthouse_s_package_comes_from() {
 # host's tests, on the same made-up hosts.
 # shellcheck source=tests/proxmox/host-tests.sh
 . "$HERE/host-tests.sh"
+# qemu's tests, on the same made-up hosts.
+# shellcheck source=tests/proxmox/qemu-tests.sh
+. "$HERE/qemu-tests.sh"
 # vm new's tests, on the same made-up hosts.
 # shellcheck source=tests/proxmox/vm-tests.sh
 . "$HERE/vm-tests.sh"

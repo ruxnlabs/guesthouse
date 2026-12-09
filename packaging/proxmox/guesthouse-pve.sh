@@ -5,6 +5,7 @@
 # Usage: packaging/proxmox/guesthouse-pve.sh check [--report]
 #        packaging/proxmox/guesthouse-pve.sh host [--user NAME] [--suite stable|testing] [--no-subscription] [--dry-run]
 #                [--yes]
+#        packaging/proxmox/guesthouse-pve.sh qemu [--suite stable|testing] [--dry-run] [--yes]
 #        packaging/proxmox/guesthouse-pve.sh vm new NAME --vmid ID [--user NAME] [--iso PATH] [--amd-driver PATH]
 #                [--card PCI] [--cores N] [--ram GIB] [--disk GIB] [--storage STORAGE] [--network nat|bridge]
 #                [--rdp-port PORT] [--agent-port PORT] [--bridge BRIDGE] [--prepare|--finish]
@@ -26,13 +27,24 @@
 # It shows each change and how to undo it, waits for yes, and writes what it did to
 # /var/log/guesthouse-pve.log. --dry-run shows the plan and stops, and --yes doesn't ask. It never reboots:
 # a new kernel line counts from the next boot, and it says so. It leaves pve-qemu-kvm and the VMs alone, and
-# a pin keeps the repository's pve-qemu-kvm out until it's asked for. It stops before changing anything on
+# a pin keeps the repository's pve-qemu-kvm out until qemu asks for it. It stops before changing anything on
 # a host in a cluster or with HA, with Proxmox's enterprise repository on and no subscription, as apt can't
 # update then, or when the suite has no Guesthouse yet and none is installed. With --no-subscription it
 # turns that repository off instead (Enabled: no), with the same as no-subscription in a file beside it,
 # and keeps the old file. It leaves a kernel line it can't change safely to be changed by hand. It ends
 # with 0 when the host has everything or got it, with 1 when a change failed or something is left to do by
 # hand, and with 2 when it was a dry run or the answer was no.
+#
+# qemu puts in the pve-qemu-kvm with the GPU-PV devices from pkg.ruxn.com/proxmox, from the suite in host's
+# file, or stable unless --suite says, with the file and the key added first if there's none. It does nothing
+# when the QEMU Proxmox starts has the devices and what setup-vm.sh gives them, and a hold or a pin keeps it,
+# so a build of one's own stays. Else it reads the suite's index first, and stops when the suite has no
+# pve-qemu-kvm. It writes the pin docs/proxmox.md has, at 1001 for the repository's and -1 for Proxmox's own,
+# in place of host's, takes a hold off, and installs pve-qemu-kvm alone with apt-get install --no-remove
+# once a dry run removes nothing. When a step fails, it puts back what it changed before, but the key. Then it
+# looks at the QEMU again. A held build with all of it stays, and --suite then changes only the suite. VMs
+# that run keep their QEMU until they're next started, and it names those with the GPU. It shows the plan and
+# asks, and ends, as host does, and with 1 when the QEMU it got still lacks something.
 #
 # vm new makes a Proxmox VM of a new Guesthouse machine, in two parts with a reboot between them if need
 # be. --prepare, as the user: the machine, with guesthouse-vm new and AMD's driver unpacked, made for a
@@ -61,6 +73,11 @@ PROXMOX_RAN_CARDS='1002:15bf'
 RESERVE_MIB=2048
 # The first virglrenderer that QEMU turns its async fences on for, which native context needs.
 VIRGL_NATIVE=1.1.2
+# The devices setup-vm.sh puts in a VM's args:, and what it always gives them, as DEVICE.PROPERTY.
+QEMU_DEVICES='vmbus-bridge hv-timesync gpupv-global gpupv-vgpu gpupv-render'
+QEMU_PROPERTIES='vmbus-bridge.mmio-base vmbus-bridge.mmio-size gpupv-global.chardev gpupv-global.instanceid
+gpupv-global.iomem gpupv-global.iomem-base gpupv-global.owner gpupv-vgpu.chardev gpupv-vgpu.instanceid
+gpupv-vgpu.owner gpupv-render.channel gpupv-render.hostcaps'
 # What Guesthouse's installer puts in swtpm's local AppArmor rules, each a line of its own.
 SWTPM_RULE='owner /run/user/[0-9]*/guesthouse/** rwk,'
 SWTPM_SOCKET_RULE='unix (send, receive) type=stream addr=none,'
@@ -443,48 +460,128 @@ qemu_versions() {
             t { sub(/^ *(\*\*\* )?/, ""); if (NF == 2 && $2 ~ /^-?[0-9]+$/) print $1, $2 }'
 }
 
+# A package's state as dpkg has it, such as "iF 1.0" for one that's half configured, or nothing.
+package_state() {
+    dpkg-query -W -f='${db:Status-Abbrev}${Version}\n' "$1" 2>/dev/null | head -n 1
+}
+
+# Whether that state is one dpkg left half done: unpacked, half installed or half configured, or waiting for
+# triggers.
+half_done() {
+    case $1 in
+        ?[UHFWt]*) return 0 ;;
+    esac
+    return 1
+}
+
+# What the QEMU Proxmox starts lacks of what setup-vm.sh writes: the devices, and once it has them all, what
+# setup-vm.sh gives them. Proxmox starts every VM with this one, whatever is first in root's PATH. QEMU ends
+# with 0 for -device NAME,help whatever the name, so only what it lists counts. It ends with 2, and prints
+# why, when QEMU lists no devices or no properties for one, as when it doesn't start: then what it lacks
+# isn't known.
+qemu_lacks() {
+    qemu=$(file /usr/bin/qemu-system-x86_64)
+    devices=$("$qemu" -device help 2>/dev/null)
+    ended=$?
+    case $devices in
+        *'name "'*) ;;
+        *)
+            printf '/usr/bin/qemu-system-x86_64 -device help ended with %s and listed no devices' "$ended"
+            return 2 ;;
+    esac
+    lacks=''
+    for name in $QEMU_DEVICES; do
+        printf '%s\n' "$devices" | grep -qF "name \"$name\"" || lacks="${lacks:+$lacks, }$name"
+    done
+    if [ -z "$lacks" ]; then
+        for name in $QEMU_DEVICES; do
+            known=$("$qemu" -device "$name,help" 2>/dev/null | sed -n 's/^  *\([A-Za-z0-9_.-]*\)=.*/\1/p')
+            if [ -z "$known" ] && printf '%s\n' "$QEMU_PROPERTIES" | tr ' ' '\n' | grep -q "^${name}[.]"; then
+                printf '/usr/bin/qemu-system-x86_64 -device %s,help listed no properties' "$name"
+                return 2
+            fi
+            for want in $QEMU_PROPERTIES; do
+                [ "${want%%.*}" = "$name" ] || continue
+                printf '%s\n' "$known" | grep -qxF "${want#*.}" || lacks="${lacks:+$lacks, }${want#*.}= on $name"
+            done
+        done
+    fi
+    printf '%s' "$lacks"
+}
+
+# What keeps the installed pve-qemu-kvm, of status and version, from Proxmox's, as apt sees it: hold; pin and
+# its priority, when that's above Proxmox's newest and apt keeps it; repo and apt's candidate, when a pin above
+# Proxmox's newest puts another build with GPU-PV in its place at apt upgrade; or nothing. Sets newest to
+# Proxmox's newest, as "version priority".
+qemu_kept() {
+    versions=$(qemu_versions)
+    candidate=$(apt-cache -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= policy pve-qemu-kvm 2>/dev/null |
+        sed -n 's/^ *Candidate: *//p' | head -n 1)
+    newest=$(printf '%s\n' "$versions" | grep -v -e '+gpupv' -e '+virgl' | head -n 1)
+    ours=$(printf '%s\n' "$versions" | awk -v v="$version" '$1 == v { print $2; exit }')
+    theirs=$(printf '%s\n' "$versions" | awk -v v="$candidate" '$1 == v { print $2; exit }')
+    kept=''
+    if [ "${status%% *}" = hi ]; then
+        kept=hold
+    elif [ -z "$newest" ]; then
+        return
+    elif [ "$candidate" = "$version" ] && [ "${ours:-0}" -gt "${newest#* }" ]; then
+        kept="pin $ours"
+    elif [ "$candidate" != "$version" ] && [ "${theirs:-0}" -gt "${newest#* }" ]; then
+        case $candidate in
+            *+gpupv*) kept="repo $candidate" ;;
+        esac
+    fi
+}
+
 check_qemu() {
     status=$(package_status pve-qemu-kvm)
     version=${status#?? }
+    repo=${PROXMOX_REPO#https://}
     if [ -z "$status" ]; then
-        fail "pve-qemu-kvm" "It isn't installed." "Proxmox VE needs it. apt install pve-qemu-kvm, then a build with the GPU."
+        state=$(package_state pve-qemu-kvm)
+        if half_done "$state"; then
+            fail "pve-qemu-kvm" "${state#* }, half installed: dpkg has it as ${state%% *}." \
+                "dpkg --configure -a finishes it, and dpkg --audit says what's left. VMs may not start until then."
+        else
+            fail "pve-qemu-kvm" "It isn't installed." "Proxmox VE needs it. apt install pve-qemu-kvm, then packaging/proxmox/guesthouse-pve.sh qemu."
+        fi
         return
     fi
     case $version in
         *+gpupv*) ;;
         *)
             fail "pve-qemu-kvm" "$version, Proxmox's own, which has no GPU-PV devices." \
-                "Build one with packaging/proxmox/build-pve-qemu-kvm.sh $version, install it and hold it, as docs/proxmox.md says."
+                "packaging/proxmox/guesthouse-pve.sh qemu puts in the build from $repo, with a pin that keeps it. Or build one with packaging/proxmox/build-pve-qemu-kvm.sh $version, install it and hold it, as docs/proxmox.md says."
             return ;;
     esac
-    # Proxmox starts every VM with this one, whatever is first in root's PATH.
-    devices=$("$(file /usr/bin/qemu-system-x86_64)" -device help 2>/dev/null)
-    missing=''
-    for name in vmbus-bridge gpupv-global gpupv-vgpu gpupv-render hv-timesync; do
-        printf '%s\n' "$devices" | grep -q "name \"$name\"" || missing="$missing $name"
-    done
+    if ! missing=$(qemu_lacks) && [ -n "$missing" ]; then
+        fail "pve-qemu-kvm" "$version, but $missing, so its devices can't be checked." \
+            "Run that by hand to see why. VMs with the GPU won't start on a QEMU that doesn't."
+        return
+    fi
     if [ -n "$missing" ]; then
-        fail "pve-qemu-kvm" "$version, but its QEMU lacks:$missing." "Build it again with packaging/proxmox/build-pve-qemu-kvm.sh."
+        fail "pve-qemu-kvm" "$version, but its QEMU lacks: $missing." \
+            "packaging/proxmox/guesthouse-pve.sh qemu puts in a newer build from $repo, or build it again with packaging/proxmox/build-pve-qemu-kvm.sh."
         return
     fi
     ok "pve-qemu-kvm" "$version, with the GPU-PV devices."
-    versions=$(qemu_versions)
-    newest=$(printf '%s\n' "$versions" | grep -v -e '+gpupv' -e '+virgl' | head -n 1)
-    ours=$(printf '%s\n' "$versions" | awk -v v="$version" '$1 == v { print $2; exit }')
-    # A hold keeps it, and so does a pin that puts it above Proxmox's: apt takes the higher priority first.
-    if [ "${status%% *}" = hi ]; then
-        ok "pve-qemu-kvm, kept" "A hold keeps it."
-    elif [ -n "$newest" ] && [ "${ours:-0}" -gt "${newest#* }" ]; then
-        ok "pve-qemu-kvm, kept" "A pin keeps it, at priority $ours."
-    else
-        warning "pve-qemu-kvm, kept" "No hold or pin keeps it." \
-            "The next update of Proxmox's QEMU puts its package back, and VMs with the GPU stop starting. apt-mark hold pve-qemu-kvm."
-    fi
+    qemu_kept
+    case $kept in
+        hold) ok "pve-qemu-kvm, kept" "A hold keeps it." ;;
+        pin*) ok "pve-qemu-kvm, kept" "A pin keeps it, at priority ${kept#pin }." ;;
+        repo*) note "pve-qemu-kvm, kept" "A pin keeps pve-qemu-kvm to builds with GPU-PV, and apt upgrade puts in ${kept#repo } in its place." ;;
+        *) warning "pve-qemu-kvm, kept" "No hold or pin keeps it." \
+            "The next update of Proxmox's QEMU puts its package back, and VMs with the GPU stop starting. packaging/proxmox/guesthouse-pve.sh qemu pins it to $repo's builds, or apt-mark hold pve-qemu-kvm for a build of your own." ;;
+    esac
     base=$(base_version "$version")
     newest=${newest%% *}
     if [ -n "$newest" ] && older "$base" "$newest"; then
-        warning "pve-qemu-kvm, Proxmox's newest" "Proxmox has $newest, and this build is of $base." \
-            "Its fixes don't come until it's built: packaging/proxmox/build-pve-qemu-kvm.sh newest, then install and hold it."
+        case $kept in
+            pin* | repo*) fix="With the pin, apt upgrade brings $repo's build of it once the suite has one." ;;
+            *) fix="Its fixes don't come until it's built: packaging/proxmox/build-pve-qemu-kvm.sh newest, then install and hold it." ;;
+        esac
+        warning "pve-qemu-kvm, Proxmox's newest" "Proxmox has $newest, and this build is of $base." "$fix"
     elif [ -n "$newest" ]; then
         ok "pve-qemu-kvm, Proxmox's newest" "$newest, the same as this build's."
     fi
@@ -860,15 +957,16 @@ check() {
 }
 
 main() {
-    [ $# -gt 0 ] || die "name what to do: check, host or vm."
+    [ $# -gt 0 ] || die "name what to do: check, host, qemu or vm."
     command=$1
     shift
     case $command in
         check) check "$@" ;;
         host) . "$HERE/guesthouse-pve-host.sh" && host "$@" ;;
+        qemu) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-qemu.sh" && qemu_command "$@" ;;
         vm) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-vm.sh" && vm "$@" ;;
         -h | --help | help) sed -n '2,/^set -u$/ { /^#/ s/^# \{0,1\}//p }' "$0" ;;
-        *) die "there's no $command. There are check, host and vm." ;;
+        *) die "there's no $command. There are check, host, qemu and vm." ;;
     esac
 }
 
