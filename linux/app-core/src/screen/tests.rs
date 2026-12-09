@@ -119,7 +119,18 @@ fn the_mark_says_the_screen_is_open_while_it_is_held_and_names_its_process() {
     std::thread::spawn(move || sender.send(open_mark::take(&asking, "win11").unwrap().is_none()).unwrap());
     assert!(receiver.recv().unwrap(), "a second mark is refused");
     drop(mark);
+    let_go(|| is_open(&context, "win11"));
     assert!(!is_open(&context, "win11"));
+}
+
+/// Waits up to 5 s for a lock that was let go to read as free. A lock is its open file's, and a
+/// process another test starts holds a copy of every open file until it runs its program, so a
+/// dropped lock can read as held that long (more under load: issue 867).
+fn let_go(held: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while held() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// A screen's process as the system's /proc in the scratch folder shows it.
@@ -175,6 +186,7 @@ fn opening_a_program_closes_the_screen_and_never_the_app_windows_viewer() {
     assert!(!close().unwrap());
     assert!(asked.borrow().is_empty(), "the viewer's machine has no screen to close");
     drop(viewer);
+    let_go(|| crate::app_windows::viewer_lock::held(&context, slot).unwrap());
 
     // A mark held by the screen's program as app windows is not a screen either.
     scratch.write(&format!("proc/{pid}/cmdline"), format!("{PROGRAM}\0--app-windows\0win11\0"));
