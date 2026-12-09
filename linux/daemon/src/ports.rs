@@ -176,7 +176,8 @@ mod tests {
     use std::io::{Read, Write};
 
     fn port(name: &str, stream: UnixStream) -> (Port, std::path::PathBuf) {
-        let folder = std::env::temp_dir().join(format!("guesthouse-ports-test-{name}-{}", std::process::id()));
+        let folder =
+            std::env::temp_dir().join(format!("guesthouse-ports-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).unwrap();
         let listener = UnixListener::bind(folder.join("port.sock")).unwrap();
