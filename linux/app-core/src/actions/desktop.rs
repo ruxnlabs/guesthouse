@@ -209,14 +209,30 @@ fn nobody_signed_in(task: &Task) -> bool {
 /// and the desktop's own setup waits for someone to sign in (see [`super::sign_in`]). A guest that
 /// doesn't answer, or has someone signed in and still no desktop, fails with `never_came`.
 pub(super) fn wait_for_windows(task: &mut Task, never_came: &str) -> Result<()> {
-    if wait_for_desktop(task) {
+    wait_for_windows_watching(task, never_came, false).map(|_| ())
+}
+
+/// As [`wait_for_windows`], for the wait after Windows restarted by itself: a VM that goes away
+/// (turned off at the recovery screen, or shut down before its desktop came) ends the wait at once.
+/// Says whether the VM is still on.
+pub(super) fn wait_for_windows_while_on(task: &mut Task, never_came: &str) -> Result<bool> {
+    wait_for_windows_watching(task, never_came, true)
+}
+
+fn wait_for_windows_watching(task: &mut Task, never_came: &str, watch: bool) -> Result<bool> {
+    let on = |task: &Task| !watch || task.pid().is_some();
+    if (0..DESKTOP_ATTEMPTS).any(|_| !on(task) || desktop_up(task)) && on(task) {
         task.desktop_owed = false;
-        return Ok(());
+        return Ok(true);
+    }
+    if !on(task) {
+        let _ = crate::log::write_log(task.context, "desktop: the VM went off while its desktop was awaited");
+        return Ok(false);
     }
     if nobody_signed_in(task) {
         task.desktop_owed = true;
         let _ = crate::log::write_log(task.context, "desktop: Windows is up, and nobody has signed in");
-        return Ok(());
+        return Ok(true);
     }
     Err(Failure::new(never_came))
 }
