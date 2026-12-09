@@ -264,8 +264,14 @@ fn planned(context: &Context, new: &NewMachine) -> Machine {
         } else {
             disk_folder.to_string_lossy().into_owned()
         },
+        vcache_pin: crate::host::pins_to_vcache_by_default(&context.cpus, new.cores, pinned_cores(context)),
         ..Machine::new(&id, new.name.trim(), &disk.to_string_lossy(), &firmware)
     }
+}
+
+/// The cores of the machines pinned to the V-Cache cores.
+fn pinned_cores(context: &Context) -> u32 {
+    load_all(context).0.iter().filter(|machine| machine.vcache_pin).map(|machine| machine.cores).sum()
 }
 
 /// Makes a machine's folder, disk and firmware file. Installing Windows is a task of its own.

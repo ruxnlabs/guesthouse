@@ -86,6 +86,14 @@ pub fn vcache_cpus(root: &Path) -> Vec<u32> {
     sizes.iter().filter(|(_, size)| Some(**size) == largest).map(|(cpu, _)| *cpu).collect()
 }
 
+/// Whether a new machine with `cores` starts out pinned to the V-Cache cores: they exist, and
+/// their threads are enough for it together with the machines already pinned there (`pinned`, the
+/// sum of their cores), so that the machines can still run side by side.
+pub fn pins_to_vcache_by_default(root: &Path, cores: u32, pinned: u32) -> bool {
+    let threads = vcache_cpus(root).len() as u32;
+    threads != 0 && cores.saturating_add(pinned) <= threads
+}
+
 /// Writes CPUs the way taskset takes them: 0-7,16-23.
 pub fn cpu_list(cpus: &[u32]) -> String {
     let mut runs: Vec<(u32, u32)> = Vec::new();
@@ -350,6 +358,23 @@ mod tests {
     use super::stand_in::fake_cpus;
     use super::*;
     use crate::testing::Scratch;
+
+    #[test]
+    fn a_new_machine_is_pinned_where_the_vcache_cores_have_room() {
+        let scratch = Scratch::new();
+        let mut sizes = vec![98304; 16];
+        sizes.extend([32768; 16]);
+        let split = fake_cpus(&scratch, "split", &sizes);
+        assert!(pins_to_vcache_by_default(&split, 8, 0));
+        assert!(pins_to_vcache_by_default(&split, 8, 8));
+        assert!(!pins_to_vcache_by_default(&split, 8, 9), "the pinned machines must fit side by side");
+        assert!(!pins_to_vcache_by_default(&split, 17, 0));
+        let even = fake_cpus(&scratch, "even", &[98304; 16]);
+        assert!(
+            !pins_to_vcache_by_default(&even, 8, 0),
+            "every core has the cache, so there is nothing to pick"
+        );
+    }
 
     #[test]
     fn a_pc_that_gave_up_on_its_cpu_counter_says_what_it_keeps_time_by() {
