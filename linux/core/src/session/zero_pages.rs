@@ -51,12 +51,24 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         if protection & PROTECTION_NO_ACCESS != 0 {
             self.end_zero(address, length, space);
         } else if protection & PROTECTION_ZERO != 0 {
+            // A free still waiting for the GPU can hold pages here, which the unmap left alone, and
+            // zero pages can't go under them. They go first, as for a map.
+            if let Err(error) = self.clear_gpu_addresses(address, length, space) {
+                log::warn!("clearing {address:#x} for {length:#x} for an unmap to zero: {error}");
+                return;
+            }
             self.start_zero(address, length, space);
         }
     }
 
-    /// Notes a range as zero and has the backend map it so.
+    /// Notes a range as zero and has the backend map it so. Not over the host's own ranges: a guest
+    /// may name any address, and zero pages there would take the host's mapping out of the space.
     fn start_zero(&mut self, address: u64, length: u64, space: SpaceId) -> bool {
+        let end = address.saturating_add(length);
+        if self.gpu_addresses.host_ranges().iter().any(|&(from, to)| address < to && from < end) {
+            log::warn!("zero pages at {address:#x} for {length:#x} would lie over the host's own addresses");
+            return false;
+        }
         self.zero_ranges.entry(space).or_default().insert(address, length);
         match self.backend.map_zero(space, address, length) {
             Ok(()) => true,
