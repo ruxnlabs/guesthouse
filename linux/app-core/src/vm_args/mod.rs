@@ -181,6 +181,12 @@ pub struct VmPlan {
     /// The disk is on an NVMe controller, not the SATA one. A system drive is on the one its kind of
     /// drive has on the PC, as the Windows on it knows only that: see [`crate::system_drive::Shape`].
     pub nvme: bool,
+    /// The disk is on virtio, which a Windows machine moves to once Windows has the driver. Never a
+    /// system drive's.
+    pub virtio_disk: bool,
+    /// A small scratch disk on virtio for one boot, which Windows puts virtio-win's disk driver on
+    /// before the machine's own disk moves there: see `actions::virtio_disk`.
+    pub scratch_disk: Option<String>,
     /// What the disk's device adds for a system drive's sectors, if they aren't the plain ones.
     pub disk_sectors: String,
     pub vars: String,
@@ -309,6 +315,10 @@ impl VmPlan {
             disk: if machine.system_drive.is_some() { String::new() } else { machine.disk.clone() },
             system_drive: machine.system_drive.clone(),
             nvme: shape.map_or(machine.nvme, |shape| shape.nvme),
+            virtio_disk: machine.kind == Kind::Windows
+                && machine.virtio_disk
+                && machine.system_drive.is_none(),
+            scratch_disk: crate::actions::virtio_scratch_disk(context, machine),
             disk_sectors: shape.map(|shape| shape.sector_words()).unwrap_or_default(),
             vars: machine.vars.clone(),
             tpm: machine.tpm.then(|| machine.tpm_folder(context)),
@@ -333,7 +343,7 @@ impl VmPlan {
             network: NetworkPlan {
                 mode: machine.network_mode,
                 passt,
-                virtio_card: machine.kind == Kind::Plain && machine.virtio_net,
+                virtio_card: matches!(machine.kind, Kind::Plain | Kind::Windows) && machine.virtio_net,
                 bridge: machine.bridge.clone(),
                 mac,
                 forwards: machine.forwards.clone(),

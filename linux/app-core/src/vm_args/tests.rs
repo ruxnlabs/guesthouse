@@ -276,10 +276,13 @@ fn a_plain_machine_that_asked_has_virtios_card_first_and_the_second_stays() {
     assert!(unasked.starts_with("user,model=e1000e,"), "{unasked}");
 }
 
+/// A start moves a Windows machine to the virtio card once virtio-win's driver is in Windows.
 #[test]
-fn a_windows_machine_keeps_the_card_it_has_a_driver_for_whatever_its_file_says() {
-    let machine = Machine { virtio_net: true, ..windows() };
-    let first = value_after(&plan(&machine, Boot::Gpu).1.qemu_arguments(), "-nic");
+fn a_windows_machine_has_the_virtio_card_once_it_has_the_driver() {
+    let moved = Machine { virtio_net: true, ..windows() };
+    let first = value_after(&plan(&moved, Boot::Gpu).1.qemu_arguments(), "-nic");
+    assert!(first.starts_with("user,model=virtio-net-pci,"), "{first}");
+    let first = value_after(&plan(&windows(), Boot::Gpu).1.qemu_arguments(), "-nic");
     assert!(first.starts_with("user,model=e1000e,"), "{first}");
 }
 

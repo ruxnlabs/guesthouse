@@ -213,9 +213,10 @@ pub struct Machine {
     /// NAT through passt, if it's installed. It gives the guest a second adapter.
     #[serde(default)]
     pub passt: bool,
-    /// A plain machine's first network card is virtio's rather than Intel's, for a guest that has
-    /// the driver, as every Linux does. Left out of the file when off, so an older build can still
-    /// read it.
+    /// The first network card is virtio's rather than Intel's, for a guest that has the driver: a plain
+    /// machine's as the user says, as every Linux has it, and a Windows machine's once a start put
+    /// virtio-win's driver in Windows. Left out of the file when off, so an older build can still read
+    /// it.
     #[serde(default, skip_serializing_if = "is_off")]
     pub virtio_net: bool,
     /// The first NIC's. Empty is QEMU's default, which older machines keep until told otherwise.
@@ -313,6 +314,10 @@ pub struct Machine {
     /// older build can still read it.
     #[serde(default, skip_serializing_if = "is_off")]
     pub nvme: bool,
+    /// A Windows machine's disk is on virtio, which is faster still than NVMe, once a start put
+    /// virtio-win's disk driver in Windows and set it to load at boot. Left out of the file when off.
+    #[serde(default, skip_serializing_if = "is_off")]
+    pub virtio_disk: bool,
     /// The OpenCore image of a plain machine that holds macOS, which it boots through. Its GPU is
     /// reims-vgpu's device. Left out of the file when empty, so an older build can still read it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -404,6 +409,7 @@ impl Machine {
             stream_clocks_off: false,
             disk_folder: String::new(),
             nvme: false,
+            virtio_disk: false,
             opencore: String::new(),
             android_data: String::new(),
             android_gpu: String::new(),
@@ -752,22 +758,32 @@ impl Machine {
     /// there saves.
     pub fn save(&self, context: &Context) -> Result<()> {
         let mut saving = self.clone();
-        if let Some(nvme) = self.saved_nvme(context) {
+        if let Some(nvme) = self.saved_switch(context, "nvme") {
             saving.nvme = nvme;
+        }
+        if let Some(virtio_disk) = self.saved_switch(context, "virtio_disk") {
+            saving.virtio_disk = virtio_disk;
+        }
+        // A Windows machine's network card is moved by a start too, as Windows has the driver.
+        if self.kind == Kind::Windows
+            && let Some(virtio_net) = self.saved_switch(context, "virtio_net")
+        {
+            saving.virtio_net = virtio_net;
         }
         saving.write(context)
     }
 
-    /// Saves the machine with its disk on the controller this copy says.
+    /// Saves the machine with its disk on the controller this copy says, and a Windows machine's network
+    /// card as this copy has it.
     pub fn save_disk_place(&self, context: &Context) -> Result<()> {
         self.write(context)
     }
 
-    /// Whether the saved file has the disk on NVMe, or nothing if there's no file to say.
-    fn saved_nvme(&self, context: &Context) -> Option<bool> {
+    /// Whether the saved file has the switch `name` on, or nothing if there's no file to say.
+    fn saved_switch(&self, context: &Context, name: &str) -> Option<bool> {
         let text = fs::read_to_string(self.folder(context).join(MACHINE_FILE)).ok()?;
         let saved: serde_json::Value = serde_json::from_str(&text).ok()?;
-        Some(saved.get("nvme").and_then(serde_json::Value::as_bool).unwrap_or(false))
+        Some(saved.get(name).and_then(serde_json::Value::as_bool).unwrap_or(false))
     }
 
     fn write(&self, context: &Context) -> Result<()> {
