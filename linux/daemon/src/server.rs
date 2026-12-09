@@ -5,20 +5,20 @@
 
 use crate::display_note::{self, ScreenNote};
 use crate::gpu_note::write_note;
-use crate::router::{Channel, FrameSink, Router};
+use crate::ports::{Connection, Connections, Port, readable, wait};
+use crate::router::{Channel, Router};
 use crate::use_note::UseNote;
 use crate::viewer::ViewerPort;
 use guesthouse_backend::{Backend, GuestMemory};
 use guesthouse_core::Waiting;
 use guesthouse_messages::indirect::Look;
-use guesthouse_transport::{FrameHeader, FrameStream};
+use guesthouse_transport::FrameStream;
 use std::fs::{self, Permissions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::ptr;
 use std::time::{Duration, Instant};
 
 /// How long to go on looking at fences without sleeping, once the guest is waiting on one. A sleep
@@ -51,104 +51,6 @@ const GPU_WAKE: usize = CHANNEL_PLACES + 2;
 const ALL_PLACES: usize = CHANNEL_PLACES + 3;
 /// QEMU runs as the same user, and nobody else has business with these.
 pub(crate) const OWNER_ONLY: u32 = 0o600;
-
-struct Connection {
-    stream: UnixStream,
-    frames: FrameStream,
-}
-
-struct Port {
-    channel: Channel,
-    listener: UnixListener,
-    connection: Option<Connection>,
-}
-
-/// Writes through whatever connections are up. Without one the frame has nowhere to go, as when QEMU
-/// has left, and is dropped.
-struct Connections<'a> {
-    ports: &'a mut [Port],
-    scratch: &'a mut Vec<u8>,
-}
-
-impl FrameSink for Connections<'_> {
-    fn send(&mut self, channel: Channel, header: FrameHeader, payload: &[u8]) -> io::Result<()> {
-        let port =
-            self.ports.iter_mut().find(|port| port.channel == channel).expect("every channel has a port");
-        if port.connection.is_none() {
-            return Ok(());
-        }
-        // One write, so a frame is one system call and the two parts cannot be separated.
-        self.scratch.clear();
-        self.scratch.extend_from_slice(&header.encode());
-        self.scratch.extend_from_slice(payload);
-        write_or_close(port, self.scratch);
-        Ok(())
-    }
-
-    fn send_with_file(
-        &mut self,
-        channel: Channel,
-        header: FrameHeader,
-        payload: &[u8],
-        file: std::os::fd::BorrowedFd<'_>,
-    ) -> io::Result<()> {
-        let mut bytes = header.encode().to_vec();
-        bytes.extend_from_slice(payload);
-        self.send_file(channel, &bytes, file)
-    }
-}
-
-impl Connections<'_> {
-    /// One frame in one `sendmsg`, with `file` passed as SCM_RIGHTS on its first byte.
-    fn send_file(
-        &mut self,
-        channel: Channel,
-        bytes: &[u8],
-        file: std::os::fd::BorrowedFd<'_>,
-    ) -> io::Result<()> {
-        let port =
-            self.ports.iter_mut().find(|port| port.channel == channel).expect("every channel has a port");
-        let Some(connection) = &mut port.connection else { return Ok(()) };
-        let fd = file.as_raw_fd();
-        let mut iov = libc::iovec { iov_base: bytes.as_ptr() as *mut libc::c_void, iov_len: bytes.len() };
-        // SAFETY: plain arithmetic on a constant.
-        let space = unsafe { libc::CMSG_SPACE(size_of::<i32>() as u32) } as usize;
-        let mut control = vec![0u8; space];
-        // SAFETY: an all-zero msghdr is valid, and every pointer set below outlives the call.
-        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-        message.msg_iov = &raw mut iov;
-        message.msg_iovlen = 1;
-        message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = space;
-        // SAFETY: the control buffer has room for one header with one descriptor, sized above.
-        let sent = unsafe {
-            let header = libc::CMSG_FIRSTHDR(&raw const message);
-            (*header).cmsg_level = libc::SOL_SOCKET;
-            (*header).cmsg_type = libc::SCM_RIGHTS;
-            (*header).cmsg_len = libc::CMSG_LEN(size_of::<i32>() as u32) as usize;
-            ptr::write_unaligned(libc::CMSG_DATA(header).cast::<i32>(), fd);
-            libc::sendmsg(connection.stream.as_raw_fd(), &raw const message, libc::MSG_NOSIGNAL)
-        };
-        if sent < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let sent = sent as usize;
-        if sent < bytes.len() {
-            connection.stream.write_all(&bytes[sent..])?;
-        }
-        Ok(())
-    }
-}
-
-/// Writes a frame. A connection that can't take it is closed, as a failed read closes one, and the
-/// other channels go on.
-fn write_or_close(port: &mut Port, bytes: &[u8]) {
-    let Some(connection) = &mut port.connection else { return };
-    if let Err(error) = connection.stream.write_all(bytes) {
-        log::warn!("{:?}: {error}, so the connection closes", port.channel);
-        port.connection = None;
-    }
-}
 
 /// One VM's sockets and session.
 pub struct Server<B, M> {
@@ -192,7 +94,7 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
             }
             let listener = UnixListener::bind(&path)?;
             fs::set_permissions(&path, Permissions::from_mode(OWNER_ONLY))?;
-            ports.push(Port { channel, listener, connection: None });
+            ports.push(Port { channel, listener, connection: None, backlog: false });
         }
         let viewers = ViewerPort::bind(run_folder)?;
         write_note(run_folder, false)?;
@@ -358,6 +260,10 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
         }
         let mut sink = Connections { ports: &mut self.ports, scratch: &mut self.scratch };
         self.waiting = self.router.poll(Instant::now(), &mut sink)?;
+        // What a send took in while it waited for room has no readiness left to wake the loop.
+        while let Some(index) = self.ports.iter().position(|port| port.backlog) {
+            self.handle_frames(index);
+        }
         self.router.session_mut().offer_frames(&mut self.viewers);
         self.keep_the_app_told();
         let session = self.router.session();
@@ -393,30 +299,48 @@ impl<B: Backend, M: GuestMemory> Server<B, M> {
     fn read_channel(&mut self, index: usize) {
         let channel = self.ports[index].channel;
         let Some(connection) = &mut self.ports[index].connection else { return };
-        let mut open = match connection.frames.fill_from(&mut connection.stream) {
-            Ok(0) => false,
-            Ok(_) => true,
+        match connection.frames.fill_from(&mut connection.stream) {
+            Ok(0) => self.close(index),
+            Ok(_) => self.handle_frames(index),
             Err(error) => {
                 log::warn!("{channel:?}: {error}");
-                false
-            }
-        };
-        // Taken out for the loop, as replies need the ports while a frame borrows from this.
-        let mut frames = std::mem::take(&mut connection.frames);
-        while open && let Some(frame) = frames.next_frame() {
-            let mut sink = Connections { ports: &mut self.ports, scratch: &mut self.scratch };
-            if let Err(error) = self.router.handle_frame(channel, frame, &mut sink) {
-                log::warn!("{channel:?}: {error}");
-                open = false;
+                self.close(index);
             }
         }
-        match &mut self.ports[index].connection {
-            Some(connection) if open => connection.frames = frames,
-            connection => {
-                log::info!("{channel:?}: connection closed");
-                *connection = None;
+    }
+
+    /// Handles the whole frames a channel holds.
+    fn handle_frames(&mut self, index: usize) {
+        let channel = self.ports[index].channel;
+        loop {
+            self.ports[index].backlog = false;
+            let Some(connection) = &mut self.ports[index].connection else { return };
+            // Taken out for the loop, as replies need the ports while a frame borrows from this.
+            let mut frames = std::mem::take(&mut connection.frames);
+            while let Some(frame) = frames.next_frame() {
+                let mut sink = Connections { ports: &mut self.ports, scratch: &mut self.scratch };
+                if let Err(error) = self.router.handle_frame(channel, frame, &mut sink) {
+                    log::warn!("{channel:?}: {error}");
+                    return self.close(index);
+                }
             }
+            let Some(connection) = &mut self.ports[index].connection else {
+                return log::info!("{channel:?}: connection closed");
+            };
+            // A reply that waited for room took in what QEMU sent meanwhile. It goes behind what
+            // this loop had left, and its whole frames are handled now.
+            let later = std::mem::replace(&mut connection.frames, frames);
+            if later.pending().is_empty() {
+                return;
+            }
+            connection.frames.push(later.pending());
         }
+    }
+
+    fn close(&mut self, index: usize) {
+        log::info!("{:?}: connection closed", self.ports[index].channel);
+        self.ports[index].connection = None;
+        self.ports[index].backlog = false;
     }
 }
 
@@ -424,49 +348,5 @@ fn shortest(one: Option<Duration>, other: Option<Duration>) -> Option<Duration> 
     match (one, other) {
         (Some(one), Some(other)) => Some(one.min(other)),
         (one, other) => one.or(other),
-    }
-}
-
-fn readable(fd: i32) -> libc::pollfd {
-    libc::pollfd { fd, events: libc::POLLIN, revents: 0 }
-}
-
-fn wait(descriptors: &mut [libc::pollfd], timeout: Option<Duration>) -> io::Result<()> {
-    let time = timeout.map(|timeout| libc::timespec {
-        tv_sec: timeout.as_secs() as libc::time_t,
-        tv_nsec: libc::c_long::from(timeout.subsec_nanos() as i32),
-    });
-    let time = time.as_ref().map_or(ptr::null(), ptr::from_ref);
-    // SAFETY: both pointers are valid for the call, and the length is the slice's own.
-    let count = unsafe {
-        libc::ppoll(descriptors.as_mut_ptr(), descriptors.len() as libc::nfds_t, time, ptr::null())
-    };
-    if count < 0 {
-        let error = io::Error::last_os_error();
-        if error.kind() != ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_connection_that_cant_take_a_frame_is_closed_and_nothing_else() {
-        let folder = std::env::temp_dir().join(format!("guesthouse-server-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&folder);
-        fs::create_dir_all(&folder).unwrap();
-        let listener = UnixListener::bind(folder.join("port.sock")).unwrap();
-        let (stream, peer) = UnixStream::pair().unwrap();
-        drop(peer);
-        let connection = Some(Connection { stream, frames: FrameStream::new() });
-        let mut port = Port { channel: Channel::Vgpu, listener, connection };
-        write_or_close(&mut port, b"frame");
-        assert!(port.connection.is_none());
-        write_or_close(&mut port, b"frame");
-        fs::remove_dir_all(folder).unwrap();
     }
 }
