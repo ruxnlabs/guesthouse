@@ -43,6 +43,11 @@ impl FrameStream {
         self.end += bytes.len();
     }
 
+    /// The bytes not yet handed out as frames.
+    pub fn pending(&self) -> &[u8] {
+        &self.buffer[self.start..self.end]
+    }
+
     /// Whether part of a frame has arrived and the rest hasn't.
     pub fn has_partial(&self) -> bool {
         self.start < self.end
