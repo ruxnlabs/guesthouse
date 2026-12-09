@@ -143,7 +143,7 @@ impl GuesthouseView {
         let prev_edit_text = self.active_field.map(|_| self.edit.text.clone());
 
         if next.attention != self.model.attention {
-            window.activate_window();
+            self.come_forward(next.attention_token.as_deref(), window);
         }
         if next.page_to_end != self.model.page_to_end {
             self.page_scroll.scroll_to_bottom();
@@ -353,6 +353,20 @@ impl GuesthouseView {
             (self.on_action)(UiAction::TextChanged { field, value });
         }
         cx.notify();
+    }
+
+    /// Asks the desktop to bring the window forward: with `token` where the desktop gave one
+    /// (`AppModel::attention_token`), else with GPUI's own ask, which Wayland's desktops answer only by
+    /// marking the window as wanting attention.
+    fn come_forward(&mut self, token: Option<&str>, window: &mut Window) {
+        #[cfg(target_os = "linux")]
+        if let Some(token) = token
+            && self.activation.activate(window, token)
+        {
+            return;
+        }
+        let _ = token;
+        window.activate_window();
     }
 
     fn emit_action(&mut self, action: UiAction, window: &mut Window, cx: &mut Context<Self>) {
