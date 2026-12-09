@@ -231,8 +231,18 @@ void gh_mac_open_url(const char *url) {
 
 void gh_mac_activate_app(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         [NSApp activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
     });
+}
+
+bool gh_mac_activate_pid(int pid) {
+    if (pid <= 1) return false;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+    if (!app) return false;
+    return [app activateWithOptions:0];
 }
 
 typedef int (*GH_CGSConnectionFn)(void);

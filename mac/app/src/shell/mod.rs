@@ -80,6 +80,9 @@ pub trait Shell: Send + Sync {
     fn move_to_trash(&self, path: &str) -> bool;
     fn open_url(&self, url: &str);
     fn activate_app(&self);
+    fn activate_pid(&self, _pid: u32) -> bool {
+        false
+    }
     fn request_redraw(&self);
     fn set_window_blur(&self, blur_radius: i32);
     fn notify(&self, identifier: &str, title: &str, body: &str);

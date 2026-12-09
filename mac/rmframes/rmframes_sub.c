@@ -174,12 +174,21 @@ static void take_message(rmf_sub *sub, received *buf,
     if (!from_publisher(sub, trailer)) {
         if (sub->sender == 0 && !sub->gone) {
             rmf_bye_msg bye;
+            int peer_status = rmf_peer_check(&trailer->msgh_audit);
 
-            fprintf(stderr, "rmframes: publisher failed code-signature check; disconnecting\n");
+            fprintf(stderr, "rmframes: publisher failed code-signature check (%d); disconnecting\n",
+                    peer_status);
             memset(&bye, 0, sizeof(bye));
             bye.header.msgh_id = RMF_MSG_BYE;
             send_simple(sub, &bye.header, RMF_BYE_SIZE_V1, 0);
-            went(sub);
+            if (peer_status == -1 && sub->cb.on_refused) {
+                sub->gone = 1;
+                sub->cb.on_refused(
+                    sub->cb.ctx,
+                    "Guesthouse was updated while this machine was running. Restart the machine to reconnect its screen.");
+            } else {
+                went(sub);
+            }
         }
         return;
     }

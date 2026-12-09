@@ -1,69 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-#import "screen_shim.h"
+#import "screen_objc.h"
 
-#import <AppKit/AppKit.h>
-#import <CoreGraphics/CoreGraphics.h>
-#import <Metal/Metal.h>
-#import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
 #import <dlfcn.h>
-
-@interface GHMetalPresenter : NSObject
-@property (nonatomic, strong) CAMetalLayer *metalLayer;
-@property (nonatomic, strong) CALayer *pictureLayer;
-@property (nonatomic, strong) id<MTLSharedEvent> sharedEvent;
-- (GHPixelFormat)updateSlotsGeneration:(uint32_t)gen width:(uint32_t)w height:(uint32_t)h count:(uint32_t)cnt surfaces:(IOSurfaceRef const *)surfaces;
-- (void)clearSlots;
-- (BOOL)presentLayerSurface:(nullable IOSurfaceRef)surface format:(GHPixelFormat)fmt;
-- (BOOL)presentMetalSlot:(uint32_t)slot generation:(uint32_t)gen waitValue:(uint64_t)waitValue hostTime:(uint64_t)hostTime onCompleted:(void (*)(void *, uint32_t, uint32_t))onCompleted onPresented:(void (*)(void *, uint64_t, double))onPresented cbCtx:(void *)cbCtx;
-- (void)clear;
-@end
-
-@interface GHAppDelegate : NSObject <NSApplicationDelegate>
-@property (nonatomic, assign) double quitAfterSecs;
-@property (nonatomic, assign) void (*onReady)(void *);
-@property (nonatomic, assign) void *readyCtx;
-@property (nonatomic, assign) void (*onWillTerminate)(void *);
-@property (nonatomic, assign) void *termCtx;
-@end
-
-@interface GHScreenView : NSView <NSToolbarDelegate>
-@property (nonatomic, assign) GHScreenCallbacks cb;
-@property (nonatomic, strong) GHMetalPresenter *presenter;
-@property (nonatomic, strong) CADisplayLink *displayLink;
-@property (nonatomic, strong) id motionMonitor;
-@property (nonatomic, assign) BOOL captured;
-@property (nonatomic, assign) BOOL pointerTaken;
-@property (nonatomic, assign) int cursorAppearance;
-@property (nonatomic, strong) NSCursor *cachedGuestCursor;
-@property (nonatomic, strong) NSCursor *hiddenCursor;
-@property (nonatomic, assign) uint32_t cursorKeyW, cursorKeyH, cursorKeyHx, cursorKeyHy;
-@property (nonatomic, assign) double cursorKeyScale;
-@property (nonatomic, strong) NSData *cursorKeyData;
-@property (nonatomic, strong) NSView *emptyOverlay;
-@property (nonatomic, strong) NSTextField *emptyLabel;
-@property (nonatomic, strong) NSButton *emptyActionBtn;
-@property (nonatomic, assign) int emptyActionKind;
-@property (nonatomic, strong) NSView *statsPill;
-@property (nonatomic, strong) NSTextField *statsLabel;
-@property (nonatomic, strong) NSView *notePill;
-@property (nonatomic, strong) NSTextField *noteLabel;
-@property (nonatomic, strong) NSView *viewerPill;
-@property (nonatomic, strong) NSTextField *viewerLabel;
-@property (nonatomic, strong) NSView *badgePill;
-@property (nonatomic, strong) NSTextField *badgeLabel;
-@property (nonatomic, strong) NSPopUpButton *sendKeysBtn;
-@property (nonatomic, strong) NSButton *pointerBtn;
-@property (nonatomic, strong) NSButton *fullscreenBtn;
-@property (nonatomic, strong) NSButton *shutdownBtn;
-- (instancetype)initWithCallbacks:(GHScreenCallbacks)cb;
-@end
-
-struct GHScreenUI {
-    GHScreenView *view;
-    NSWindow *window;
-    GHMetalPresenter *presenter;
-};
 
 static char *dup_nsstring(NSString *s) {
     if (!s) return NULL;
@@ -110,24 +49,26 @@ void gh_screen_app_terminate(void) {
 }
 
 GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, GHScreenCallbacks cb) {
-    GHScreenView *view = [[GHScreenView alloc] initWithCallbacks:cb];
-    NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+    NSString *titleStr = title ? [NSString stringWithUTF8String:title] : @"Screen";
+    GHScreenView *view = [[GHScreenView alloc] initWithTitle:titleStr callbacks:cb];
+    NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
     NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1280, 760)
                                                 styleMask:style
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
     win.contentView = view;
     win.contentMinSize = NSMakeSize(320, 180);
-    win.title = title ? [NSString stringWithUTF8String:title] : @"Screen";
+    win.title = titleStr;
     win.subtitle = subtitle ? [NSString stringWithUTF8String:subtitle] : @"";
+    win.titlebarAppearsTransparent = YES;
+    win.titleVisibility = NSWindowTitleHidden;
+    win.movableByWindowBackground = NO;
     win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     win.releasedWhenClosed = NO;
 
-    NSToolbar *tb = [[NSToolbar alloc] initWithIdentifier:@"ScreenToolbar"];
-    tb.delegate = view;
-    tb.displayMode = NSToolbarDisplayModeIconAndLabel;
-    win.toolbar = tb;
-    win.toolbarStyle = NSWindowToolbarStyleUnified;
+    [win standardWindowButton:NSWindowCloseButton].hidden = YES;
+    [win standardWindowButton:NSWindowMiniaturizeButton].hidden = YES;
+    [win standardWindowButton:NSWindowZoomButton].hidden = YES;
 
     [win center];
     [win makeKeyAndOrderFront:nil];
@@ -150,6 +91,7 @@ void gh_screen_ui_destroy(GHScreenUI *ui) {
     GHScreenView *v = ui->view;
     NSWindow *w = ui->window;
     void (^cleanup)(void) = ^{
+        [v.pillView invalidateTimers];
         if (v.motionMonitor) { [NSEvent removeMonitor:v.motionMonitor]; v.motionMonitor = nil; }
         [v.displayLink invalidate];
         v.displayLink = nil;
@@ -171,7 +113,12 @@ void gh_screen_ui_set_title_subtitle(GHScreenUI *ui, const char *title, const ch
     NSString *t = title ? [NSString stringWithUTF8String:title] : @"";
     NSString *s = subtitle ? [NSString stringWithUTF8String:subtitle] : @"";
     NSWindow *w = ui->window;
-    dispatch_async(dispatch_get_main_queue(), ^{ w.title = t; w.subtitle = s; });
+    GHScreenView *v = ui->view;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        w.title = t;
+        w.subtitle = s;
+        [v.pillView setMachineTitle:t];
+    });
 }
 
 void gh_screen_ui_set_empty(GHScreenUI *ui, bool show_empty, const char *msg, int action_kind, bool action_enabled) {
@@ -195,15 +142,7 @@ void gh_screen_ui_set_capture_badge(GHScreenUI *ui, bool captured, bool pointer_
     dispatch_async(dispatch_get_main_queue(), ^{
         v.captured = captured;
         v.pointerTaken = pointer_taken;
-        if (pointer_taken) {
-            v.badgeLabel.stringValue = [NSString stringWithFormat:@"Keyboard and pointer are in %@ · tap ⌃⌥ to give them back", sys];
-            v.badgePill.hidden = NO;
-        } else if (captured) {
-            v.badgeLabel.stringValue = [NSString stringWithFormat:@"Keyboard is in %@ · tap ⌃⌥ to give it back", sys];
-            v.badgePill.hidden = NO;
-        } else {
-            v.badgePill.hidden = YES;
-        }
+        [v.pillView setCaptureCaptured:captured pointerTaken:pointer_taken systemName:sys];
     });
 }
 
@@ -245,27 +184,22 @@ void gh_screen_ui_set_stats(GHScreenUI *ui, bool visible, const char *text_or_em
     });
 }
 
-void gh_screen_ui_set_toolbar_state(GHScreenUI *ui, bool has_input, bool pointer_taken, bool running, bool hide_bar) {
+void gh_screen_ui_set_toolbar_state(GHScreenUI *ui, bool has_input, bool pointer_taken, bool running, bool hide_bar, bool stats_on, bool has_picture) {
     if (!ui) return;
     GHScreenView *v = ui->view;
-    NSWindow *w = ui->window;
     dispatch_async(dispatch_get_main_queue(), ^{
-        v.sendKeysBtn.enabled = has_input;
-        v.pointerBtn.enabled = has_input;
-        v.pointerBtn.title = pointer_taken ? @"Give the Pointer Back" : @"Take the Pointer";
-        v.shutdownBtn.enabled = running;
-        w.toolbar.visible = !hide_bar;
+        [v.pillView setHasInput:has_input pointerTaken:pointer_taken running:running hideBar:hide_bar statsOn:stats_on hasPicture:has_picture];
     });
 }
 
 void gh_screen_ui_set_send_keys(GHScreenUI *ui, const char *titles_tsv) {
     if (!ui || !titles_tsv) return;
-    NSArray<NSString *> *items = [[NSString stringWithUTF8String:titles_tsv] componentsSeparatedByString:@"\n"];
+    NSArray<NSString *> *raw = [[NSString stringWithUTF8String:titles_tsv] componentsSeparatedByString:@"\n"];
+    NSMutableArray<NSString *> *items = [[NSMutableArray alloc] init];
+    for (NSString *t in raw) if (t.length > 0) [items addObject:t];
     GHScreenView *v = ui->view;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [v.sendKeysBtn removeAllItems];
-        [v.sendKeysBtn addItemWithTitle:@"Send Keys"];
-        for (NSString *t in items) if (t.length > 0) [v.sendKeysBtn addItemWithTitle:t];
+        [v.pillView updateSendKeyTitles:items];
     });
 }
 
@@ -507,6 +441,12 @@ bool gh_screen_prefs_bool(const char *suite_or_null, const char *key, bool fallb
     NSUserDefaults *d = defaults_for(suite_or_null);
     id obj = [d objectForKey:[NSString stringWithUTF8String:key]];
     return obj ? [d boolForKey:[NSString stringWithUTF8String:key]] : fallback;
+}
+
+void gh_screen_prefs_set_bool(const char *suite_or_null, const char *key, bool value) {
+    if (!key) return;
+    NSUserDefaults *d = defaults_for(suite_or_null);
+    [d setBool:value forKey:[NSString stringWithUTF8String:key]];
 }
 
 int gh_screen_prefs_int(const char *suite_or_null, const char *key, int fallback) {

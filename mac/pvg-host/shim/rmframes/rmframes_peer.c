@@ -73,23 +73,23 @@ done:
     }
 }
 
-bool rmf_peer_is_ours(const audit_token_t *token)
+int rmf_peer_check(const audit_token_t *token)
 {
     CFDataRef data;
     CFDictionaryRef attributes;
     SecCodeRef peer = NULL;
-    bool ours = false;
+    int result = 0;
 
     pthread_once(&looked, look_at_self);
     if (!has_team) {
-        return true;
+        return 1;
     }
     if (!requirement) {
-        return false;
+        return 0;
     }
     data = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)token, sizeof(*token));
     if (!data) {
-        return false;
+        return 0;
     }
     {
         const void *keys[] = { kSecGuestAttributeAudit };
@@ -101,14 +101,23 @@ bool rmf_peer_is_ours(const audit_token_t *token)
     }
     CFRelease(data);
     if (!attributes) {
-        return false;
+        return 0;
     }
     if (SecCodeCopyGuestWithAttributes(NULL, attributes, kSecCSDefaultFlags,
                                        &peer) == errSecSuccess) {
-        ours = SecCodeCheckValidity(peer, kSecCSDefaultFlags, requirement) ==
-               errSecSuccess;
+        OSStatus status = SecCodeCheckValidity(peer, kSecCSDefaultFlags, requirement);
+        if (status == errSecSuccess) {
+            result = 1;
+        } else if (status == errSecCSStaticCodeChanged) {
+            result = -1;
+        }
         CFRelease(peer);
     }
     CFRelease(attributes);
-    return ours;
+    return result;
+}
+
+bool rmf_peer_is_ours(const audit_token_t *token)
+{
+    return rmf_peer_check(token) == 1;
 }

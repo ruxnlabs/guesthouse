@@ -72,6 +72,8 @@ pub struct GHScreenCallbacks {
     pub on_release_leaving: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_send_keys_index: Option<unsafe extern "C" fn(*mut c_void, c_int)>,
     pub on_shut_down: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub on_toggle_stats: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub on_toggle_hide_bar: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_start_machine: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_report_problem: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_open_preferences: Option<unsafe extern "C" fn(*mut c_void)>,
@@ -133,6 +135,8 @@ unsafe extern "C" {
         pointer_taken: bool,
         running: bool,
         hide_bar: bool,
+        stats_on: bool,
+        has_picture: bool,
     );
     pub fn gh_screen_ui_set_send_keys(ui: GHScreenUIPtr, titles_tsv: *const c_char);
     pub fn gh_screen_ui_wake_display_link(ui: GHScreenUIPtr);
@@ -209,6 +213,7 @@ unsafe extern "C" {
     );
 
     pub fn gh_screen_prefs_bool(suite_or_null: *const c_char, key: *const c_char, fallback: bool) -> bool;
+    pub fn gh_screen_prefs_set_bool(suite_or_null: *const c_char, key: *const c_char, value: bool);
     pub fn gh_screen_prefs_int(suite_or_null: *const c_char, key: *const c_char, fallback: c_int) -> c_int;
     pub fn gh_screen_prefs_string(
         suite_or_null: *const c_char,

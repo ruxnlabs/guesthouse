@@ -52,6 +52,7 @@ unsafe extern "C" {
     fn gh_mac_move_to_trash(path: *const c_char) -> bool;
     fn gh_mac_open_url(url: *const c_char);
     fn gh_mac_activate_app();
+    fn gh_mac_activate_pid(pid: c_int) -> bool;
     fn gh_mac_request_redraw();
     fn gh_mac_set_window_blur(blur_radius: c_int);
     fn gh_mac_notify(identifier: *const c_char, title: *const c_char, body: *const c_char);
@@ -302,6 +303,10 @@ impl Shell for NativeShell {
 
     fn activate_app(&self) {
         unsafe { gh_mac_activate_app() };
+    }
+
+    fn activate_pid(&self, pid: u32) -> bool {
+        unsafe { gh_mac_activate_pid(pid as c_int) }
     }
 
     fn request_redraw(&self) {

@@ -1,36 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-#import "screen_shim.h"
-
-#import <AppKit/AppKit.h>
-#import <CoreGraphics/CoreGraphics.h>
-#import <Metal/Metal.h>
-#import <QuartzCore/QuartzCore.h>
-
-@interface GHMetalPresenter : NSObject
-@property (nonatomic, strong) CAMetalLayer *metalLayer;
-@property (nonatomic, strong) CALayer *pictureLayer;
-@property (nonatomic, strong) id<MTLSharedEvent> sharedEvent;
-- (nullable instancetype)initWithParentLayer:(nullable CALayer *)parentLayer;
-- (GHPixelFormat)updateSlotsGeneration:(uint32_t)gen width:(uint32_t)w height:(uint32_t)h count:(uint32_t)cnt surfaces:(IOSurfaceRef const *)surfaces;
-- (void)clearSlots;
-- (BOOL)presentLayerSurface:(nullable IOSurfaceRef)surface format:(GHPixelFormat)fmt;
-- (BOOL)presentMetalSlot:(uint32_t)slot
-              generation:(uint32_t)gen
-               waitValue:(uint64_t)waitValue
-                hostTime:(uint64_t)hostTime
-             onCompleted:(void (*)(void *, uint32_t, uint32_t))onCompleted
-             onPresented:(void (*)(void *, uint64_t, double))onPresented
-                   cbCtx:(void *)cbCtx;
-- (void)clear;
-@end
-
-@interface GHAppDelegate : NSObject <NSApplicationDelegate>
-@property (nonatomic, assign) double quitAfterSecs;
-@property (nonatomic, assign) void (*onReady)(void *);
-@property (nonatomic, assign) void *readyCtx;
-@property (nonatomic, assign) void (*onWillTerminate)(void *);
-@property (nonatomic, assign) void *termCtx;
-@end
+#import "screen_objc.h"
 
 static GHAppDelegate *gAppDelegate = nil;
 
@@ -58,7 +27,10 @@ static GHAppDelegate *gAppDelegate = nil;
             ^{ [NSApp terminate:nil]; }
         );
     }
-    [NSApp activate];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [NSApp activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
@@ -87,45 +59,9 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     return tf;
 }
 
-@interface GHScreenView : NSView <NSToolbarDelegate>
-@property (nonatomic, assign) GHScreenCallbacks cb;
-@property (nonatomic, strong) GHMetalPresenter *presenter;
-@property (nonatomic, strong) CADisplayLink *displayLink;
-@property (nonatomic, strong) NSMutableArray<id> *windowObservers;
-@property (nonatomic, strong) id motionMonitor;
-@property (nonatomic, assign) BOOL captured;
-@property (nonatomic, assign) BOOL pointerTaken;
-@property (nonatomic, assign) int cursorAppearance;
-@property (nonatomic, strong) NSCursor *cachedGuestCursor;
-@property (nonatomic, strong) NSCursor *hiddenCursor;
-@property (nonatomic, assign) uint32_t cursorKeyW, cursorKeyH, cursorKeyHx, cursorKeyHy;
-@property (nonatomic, assign) double cursorKeyScale;
-@property (nonatomic, strong) NSData *cursorKeyData;
-
-@property (nonatomic, strong) NSView *emptyOverlay;
-@property (nonatomic, strong) NSTextField *emptyLabel;
-@property (nonatomic, strong) NSButton *emptyActionBtn;
-@property (nonatomic, assign) int emptyActionKind;
-
-@property (nonatomic, strong) NSView *statsPill;
-@property (nonatomic, strong) NSTextField *statsLabel;
-@property (nonatomic, strong) NSView *notePill;
-@property (nonatomic, strong) NSTextField *noteLabel;
-@property (nonatomic, strong) NSView *viewerPill;
-@property (nonatomic, strong) NSTextField *viewerLabel;
-
-@property (nonatomic, strong) NSView *badgePill;
-@property (nonatomic, strong) NSTextField *badgeLabel;
-@property (nonatomic, strong) NSPopUpButton *sendKeysBtn;
-@property (nonatomic, strong) NSButton *pointerBtn;
-@property (nonatomic, strong) NSButton *fullscreenBtn;
-@property (nonatomic, strong) NSButton *shutdownBtn;
-@property (nonatomic, weak) NSWindow *ownerWindow;
-@end
-
 @implementation GHScreenView
 
-- (instancetype)initWithCallbacks:(GHScreenCallbacks)cb {
+- (instancetype)initWithTitle:(NSString *)title callbacks:(GHScreenCallbacks)cb {
     self = [super initWithFrame:NSMakeRect(0, 0, 1280, 760)];
     if (!self) return nil;
     _cb = cb;
@@ -143,15 +79,14 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 
     _presenter = [[GHMetalPresenter alloc] initWithParentLayer:root];
     [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
-    [self buildOverlays];
-    [self buildToolbarControls];
+    [self buildOverlaysWithTitle:title];
     return self;
 }
 
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return _captured; }
 
-- (void)buildOverlays {
+- (void)buildOverlaysWithTitle:(NSString *)title {
     _emptyOverlay = [[NSView alloc] initWithFrame:NSZeroRect];
     _emptyOverlay.translatesAutoresizingMaskIntoConstraints = NO;
     _emptyLabel = make_label(18, NSFontWeightRegular, [NSColor colorWithWhite:1.0 alpha:0.65]);
@@ -182,6 +117,9 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     _viewerPill.hidden = YES;
     [self addSubview:_viewerPill];
 
+    _pillView = [[GHPillView alloc] initWithTitle:title callbacks:_cb];
+    [self addSubview:_pillView];
+
     [NSLayoutConstraint activateConstraints:@[
         [_emptyOverlay.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
         [_emptyOverlay.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
@@ -193,10 +131,14 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
         [_emptyActionBtn.centerXAnchor constraintEqualToAnchor:_emptyOverlay.centerXAnchor],
         [_emptyActionBtn.bottomAnchor constraintEqualToAnchor:_emptyOverlay.bottomAnchor],
 
-        [_statsPill.topAnchor constraintEqualToAnchor:self.topAnchor constant:14],
+        [_pillView.topAnchor constraintEqualToAnchor:self.topAnchor constant:10],
+        [_pillView.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+        [_pillView.widthAnchor constraintLessThanOrEqualToAnchor:self.widthAnchor constant:-20],
+
+        [_statsPill.topAnchor constraintEqualToAnchor:self.topAnchor constant:58],
         [_statsPill.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:14],
 
-        [_notePill.topAnchor constraintEqualToAnchor:self.topAnchor constant:14],
+        [_notePill.topAnchor constraintEqualToAnchor:self.topAnchor constant:58],
         [_notePill.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
 
         [_viewerPill.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-12],
@@ -223,80 +165,10 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     ]];
 }
 
-- (void)buildToolbarControls {
-    _badgePill = [self makePillWithBackground:NSColor.controlAccentColor radius:10];
-    _badgeLabel = make_label(11, NSFontWeightSemibold, NSColor.whiteColor);
-    [self embedLabel:_badgeLabel inPill:_badgePill padX:10 padY:3];
-    _badgePill.hidden = YES;
-
-    _sendKeysBtn = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:YES];
-    _sendKeysBtn.bezelStyle = NSBezelStyleToolbar;
-    [_sendKeysBtn addItemWithTitle:@"Send Keys"];
-    _sendKeysBtn.target = self;
-    _sendKeysBtn.action = @selector(onSendKeys:);
-    _sendKeysBtn.enabled = NO;
-
-    _pointerBtn = [NSButton buttonWithTitle:@"Take the Pointer" target:self action:@selector(onTogglePointer:)];
-    _pointerBtn.bezelStyle = NSBezelStyleToolbar;
-    _pointerBtn.enabled = NO;
-
-    _fullscreenBtn = [NSButton buttonWithTitle:@"Full Screen" target:self action:@selector(onToggleFullscreen:)];
-    _fullscreenBtn.bezelStyle = NSBezelStyleToolbar;
-
-    _shutdownBtn = [NSButton buttonWithTitle:@"Shut Down" target:self action:@selector(onShutDown:)];
-    _shutdownBtn.bezelStyle = NSBezelStyleToolbar;
-    _shutdownBtn.image = [NSImage imageWithSystemSymbolName:@"power" accessibilityDescription:@"Shut Down"];
-    _shutdownBtn.imagePosition = NSImageLeft;
-    _shutdownBtn.enabled = NO;
-}
-
-- (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar {
-    (void)toolbar;
-    return @[ @"badge", NSToolbarFlexibleSpaceItemIdentifier, @"sendKeys", @"pointer", @"fullscreen", @"shutdown" ];
-}
-
-- (NSArray<NSToolbarItemIdentifier> *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar {
-    return [self toolbarDefaultItemIdentifiers:toolbar];
-}
-
-- (NSToolbarItem *)toolbar:(NSToolbar *)toolbar itemForItemIdentifier:(NSToolbarItemIdentifier)ident willBeInsertedIntoToolbar:(BOOL)flag {
-    (void)toolbar; (void)flag;
-    NSToolbarItem *item = [[NSToolbarItem alloc] initWithItemIdentifier:ident];
-    if ([ident isEqualToString:@"badge"]) item.view = _badgePill;
-    else if ([ident isEqualToString:@"sendKeys"]) { item.view = _sendKeysBtn; item.label = @"Send Keys"; }
-    else if ([ident isEqualToString:@"pointer"]) { item.view = _pointerBtn; item.label = @"Pointer"; }
-    else if ([ident isEqualToString:@"fullscreen"]) { item.view = _fullscreenBtn; item.label = @"Full Screen"; }
-    else if ([ident isEqualToString:@"shutdown"]) { item.view = _shutdownBtn; item.label = @"Shut Down"; }
-    return item;
-}
-
 - (void)onEmptyAction:(id)sender {
     (void)sender;
     if (_emptyActionKind == 1 && _cb.on_start_machine) _cb.on_start_machine(_cb.ctx);
     else if (_emptyActionKind == 2 && _cb.on_report_problem) _cb.on_report_problem(_cb.ctx);
-}
-
-- (void)onSendKeys:(NSPopUpButton *)sender {
-    NSInteger idx = sender.indexOfSelectedItem;
-    if (idx >= 1 && _cb.on_send_keys_index) {
-        _cb.on_send_keys_index(_cb.ctx, (int)(idx - 1));
-    }
-    [sender selectItemAtIndex:0];
-}
-
-- (void)onTogglePointer:(id)sender {
-    (void)sender;
-    if (_cb.on_toggle_pointer) _cb.on_toggle_pointer(_cb.ctx);
-}
-
-- (void)onToggleFullscreen:(id)sender {
-    (void)sender;
-    [self.window toggleFullScreen:nil];
-}
-
-- (void)onShutDown:(id)sender {
-    (void)sender;
-    if (_cb.on_shut_down) _cb.on_shut_down(_cb.ctx);
 }
 
 - (void)viewDidMoveToWindow {
@@ -349,8 +221,14 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
         if (v.displayLink && v.window) [v refreshDisplayLinkRate:v.displayLink forWindow:v.window];
         [v emitSizeSettled];
     });
-    watch(NSWindowDidEnterFullScreenNotification, ^(GHScreenView *v) { [v emitSizeSettled]; });
-    watch(NSWindowDidExitFullScreenNotification, ^(GHScreenView *v) { [v emitSizeSettled]; });
+    watch(NSWindowDidEnterFullScreenNotification, ^(GHScreenView *v) {
+        [v.pillView setFullscreen:YES];
+        [v emitSizeSettled];
+    });
+    watch(NSWindowDidExitFullScreenNotification, ^(GHScreenView *v) {
+        [v.pillView setFullscreen:NO];
+        [v emitSizeSettled];
+    });
 
     [self viewDidChangeBackingProperties];
     dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf emitSizeSettled]; });
@@ -414,11 +292,13 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 
 - (void)mouseEntered:(NSEvent *)event {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    [_pillView updatePointerY:p.y inside:YES pointerLocked:_pointerTaken];
     if (_cb.on_pointer_inside) _cb.on_pointer_inside(_cb.ctx, true, p.x, p.y);
 }
 
 - (void)mouseExited:(NSEvent *)event {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    [_pillView updatePointerY:p.y inside:NO pointerLocked:_pointerTaken];
     if (_cb.on_pointer_inside) _cb.on_pointer_inside(_cb.ctx, false, p.x, p.y);
 }
 
@@ -431,6 +311,7 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 
 - (void)emitMove:(NSEvent *)event {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    [_pillView updatePointerY:p.y inside:YES pointerLocked:_pointerTaken];
     if (_cb.on_mouse_move) _cb.on_mouse_move(_cb.ctx, p.x, p.y, self.bounds.size.width, self.bounds.size.height);
 }
 
@@ -440,6 +321,8 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 - (void)otherMouseDragged:(NSEvent *)event { [self emitMove:event]; }
 
 - (void)mouseDown:(NSEvent *)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    if ([_pillView containsWindowPoint:p]) return;
     [self emitMove:event];
     if (!_captured) {
         if (_cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
@@ -508,9 +391,3 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     return YES;
 }
 @end
-
-struct GHScreenUI {
-    GHScreenView *view;
-    NSWindow *window;
-    GHMetalPresenter *presenter;
-};

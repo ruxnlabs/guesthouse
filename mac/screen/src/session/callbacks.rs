@@ -311,13 +311,19 @@ pub unsafe extern "C" fn cb_on_gone(ctx: *mut c_void) {
     unsafe { gh_screen_dispatch_after_secs(1.0, Some(cb_retry_attach), Arc::into_raw(me) as *mut c_void) };
 }
 
-pub unsafe extern "C" fn cb_on_refused(ctx: *mut c_void, _reason: *const c_char) {
+pub unsafe extern "C" fn cb_on_refused(ctx: *mut c_void, reason: *const c_char) {
     let Some(s) = (unsafe { ref_session(ctx) }) else { return };
     if s.stopping.load(Ordering::Acquire) {
         return;
     }
-    *s.refused_reason.lock().unwrap() =
-        Some("Four programs are already showing this machine's screen.".into());
+    let text =
+        if !reason.is_null() { unsafe { CStr::from_ptr(reason) }.to_str().unwrap_or("").trim() } else { "" };
+    let msg = if !text.is_empty() && !text.contains("already has") {
+        text.to_string()
+    } else {
+        "Four programs are already showing this machine's screen.".to_string()
+    };
+    *s.refused_reason.lock().unwrap() = Some(msg);
     clear_to_waiting(s);
     let me = unsafe {
         let a = Arc::from_raw(s as *const ScreenSession);
@@ -470,7 +476,8 @@ pub unsafe extern "C" fn cb_toggle_pointer(ctx: *mut c_void) {
             }
         });
     }
-    inp.sync_toolbar(s.ui, &s.machine.id, s.status.lock().unwrap().state == "running");
+    let showing = s.frames.lock().unwrap().showing;
+    inp.sync_toolbar(s.ui, &s.machine.id, s.status.lock().unwrap().state == "running", showing);
 }
 
 pub unsafe extern "C" fn cb_pointer_inside(ctx: *mut c_void, inside: bool, x: c_double, y: c_double) {
@@ -570,6 +577,27 @@ pub unsafe extern "C" fn cb_shut_down(ctx: *mut c_void) {
             unsafe { gh_screen_ui_alert(s.ui, cstr("Could Not Do That").as_ptr(), cstr(err).as_ptr()) };
         }
     });
+}
+
+pub unsafe extern "C" fn cb_toggle_stats(ctx: *mut c_void) {
+    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    let suite = ScreenPrefs::shared_suite().map(cstr);
+    let sp = suite.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+    let key = cstr(ScreenPrefs::SHOW_STATISTICS_KEY);
+    let next = !unsafe { gh_screen_prefs_bool(sp, key.as_ptr(), false) };
+    unsafe { gh_screen_prefs_set_bool(sp, key.as_ptr(), next) };
+    s.on_second_tick();
+    s.refresh_ui();
+}
+
+pub unsafe extern "C" fn cb_toggle_hide_bar(ctx: *mut c_void) {
+    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    let suite = ScreenPrefs::shared_suite().map(cstr);
+    let sp = suite.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+    let key = cstr(&ScreenPrefs::hide_bar_key(&s.machine.id));
+    let next = !unsafe { gh_screen_prefs_bool(sp, key.as_ptr(), false) };
+    unsafe { gh_screen_prefs_set_bool(sp, key.as_ptr(), next) };
+    s.refresh_ui();
 }
 
 pub unsafe extern "C" fn cb_start_machine(ctx: *mut c_void) {

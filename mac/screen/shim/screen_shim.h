@@ -39,6 +39,8 @@ typedef struct {
     void (*on_release_leaving)(void *ctx);
     void (*on_send_keys_index)(void *ctx, int index);
     void (*on_shut_down)(void *ctx);
+    void (*on_toggle_stats)(void *ctx);
+    void (*on_toggle_hide_bar)(void *ctx);
     void (*on_start_machine)(void *ctx);
     void (*on_report_problem)(void *ctx);
     void (*on_open_preferences)(void *ctx);
@@ -58,7 +60,15 @@ void gh_screen_ui_set_capture_badge(GHScreenUI *ui, bool captured, bool pointer_
 void gh_screen_ui_set_pointer_note(GHScreenUI *ui, const char *note_or_null);
 void gh_screen_ui_set_viewer_pill(GHScreenUI *ui, const char *text_or_null);
 void gh_screen_ui_set_stats(GHScreenUI *ui, bool visible, const char *text_or_empty);
-void gh_screen_ui_set_toolbar_state(GHScreenUI *ui, bool has_input, bool pointer_taken, bool running, bool hide_bar);
+void gh_screen_ui_set_toolbar_state(
+    GHScreenUI *ui,
+    bool has_input,
+    bool pointer_taken,
+    bool running,
+    bool hide_bar,
+    bool stats_on,
+    bool has_picture
+);
 void gh_screen_ui_set_send_keys(GHScreenUI *ui, const char *titles_tsv);
 void gh_screen_ui_wake_display_link(GHScreenUI *ui);
 void gh_screen_ui_query_view_metrics(GHScreenUI *ui, double *width, double *height, int *refresh_hz, double *scale);
@@ -120,6 +130,7 @@ void gh_screen_dispatch_main_async(void (*fn)(void *ctx), void *ctx);
 void gh_screen_dispatch_after_secs(double secs, void (*fn)(void *ctx), void *ctx);
 
 bool gh_screen_prefs_bool(const char *suite_or_null, const char *key, bool fallback);
+void gh_screen_prefs_set_bool(const char *suite_or_null, const char *key, bool value);
 int gh_screen_prefs_int(const char *suite_or_null, const char *key, int fallback);
 char *gh_screen_prefs_string(const char *suite_or_null, const char *key, const char *fallback);
 char *gh_screen_bundle_wording_path(void);

@@ -414,7 +414,7 @@ impl App {
 
     pub fn open_screen(&mut self, machine_id: &str) {
         let force_socket = self.agent.transport() == crate::agent::AgentTransport::Socket;
-        match self.screen.open(machine_id, &self.support_dir, force_socket) {
+        match self.screen.open(machine_id, &self.support_dir, force_socket, self.shell.as_ref()) {
             Ok(()) => self.push_log(format!("Opened screen viewer for '{machine_id}'")),
             Err(err) => {
                 self.push_log(format!("Screen open failed: {err}"));

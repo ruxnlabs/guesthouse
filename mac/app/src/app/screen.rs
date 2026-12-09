@@ -26,9 +26,18 @@ impl ScreenManager {
         alive
     }
 
-    /// Launches `guesthouse-screen --machine <machine_id>` (or brings existing PID check forward).
-    pub fn open(&mut self, machine_id: &str, support_dir: &Path, force_socket: bool) -> Result<(), String> {
+    /// Launches `guesthouse-screen --machine <machine_id>` or brings an already-open viewer forward.
+    pub fn open(
+        &mut self,
+        machine_id: &str,
+        support_dir: &Path,
+        force_socket: bool,
+        shell: &dyn crate::shell::Shell,
+    ) -> Result<(), String> {
         if self.is_open(machine_id) {
+            if let Some(pid) = self.children.get(machine_id).map(Child::id) {
+                let _ = shell.activate_pid(pid);
+            }
             return Ok(());
         }
         let bin = locate_screen_binary().ok_or_else(|| {

@@ -9,8 +9,8 @@ use crate::ffi::{
     RmfCursorCallbacks, RmfFrameMsg, RmfSubCallbacks, RmfSubPtr, cstr, dispatch_queue_create,
     dispatch_release, gh_screen_app_terminate, gh_screen_detect_surface_format,
     gh_screen_dispatch_after_secs, gh_screen_dispatch_main_async, gh_screen_prefs_bool, gh_screen_prefs_int,
-    gh_screen_prefs_string, gh_screen_presenter_clear, gh_screen_presenter_clear_slots,
-    gh_screen_presenter_present_layer, gh_screen_presenter_present_metal,
+    gh_screen_prefs_set_bool, gh_screen_prefs_string, gh_screen_presenter_clear,
+    gh_screen_presenter_clear_slots, gh_screen_presenter_present_layer, gh_screen_presenter_present_metal,
     gh_screen_presenter_set_shared_event, gh_screen_ui_alert, gh_screen_ui_create, gh_screen_ui_destroy,
     gh_screen_ui_enter_fullscreen, gh_screen_ui_query_view_metrics, gh_screen_ui_set_empty,
     gh_screen_ui_set_pointer_note, gh_screen_ui_set_send_keys, gh_screen_ui_set_stats,
@@ -128,6 +128,8 @@ impl ScreenSession {
                 on_release_leaving: Some(cb_release_leaving),
                 on_send_keys_index: Some(cb_send_keys_index),
                 on_shut_down: Some(cb_shut_down),
+                on_toggle_stats: Some(cb_toggle_stats),
+                on_toggle_hide_bar: Some(cb_toggle_hide_bar),
                 on_start_machine: Some(cb_start_machine),
                 on_report_problem: Some(cb_report_problem),
                 on_open_preferences: None,
@@ -462,7 +464,7 @@ impl ScreenSession {
         } else {
             unsafe { gh_screen_ui_set_viewer_pill(self.ui, std::ptr::null()) };
         }
-        self.input.lock().unwrap().sync_toolbar(self.ui, &self.machine.id, st.state == "running");
+        self.input.lock().unwrap().sync_toolbar(self.ui, &self.machine.id, st.state == "running", showing);
     }
 
     fn send_wanted_screen(self: &Arc<Self>, wanted: WantedScreen) {

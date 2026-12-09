@@ -3,10 +3,12 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const OBJECTIVE_C: [&str; 4] = ["shim/presenter.m", "shim/window.m", "shim/helpers.m", "shim/xpc.m"];
+const OBJECTIVE_C: [&str; 5] =
+    ["shim/presenter.m", "shim/window.m", "shim/pill.m", "shim/helpers.m", "shim/xpc.m"];
 const C_SOURCES: [&str; 2] = ["../rmframes/rmframes_sub.c", "../rmframes/rmframes_peer.c"];
-const HEADERS: [&str; 4] = [
+const HEADERS: [&str; 5] = [
     "shim/screen_shim.h",
+    "shim/screen_objc.h",
     "../rmframes/rmframes.h",
     "../rmframes/rmframes_sub.h",
     "../rmframes/rmframes_peer.h",
