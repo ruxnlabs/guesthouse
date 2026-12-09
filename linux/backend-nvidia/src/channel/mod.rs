@@ -7,11 +7,14 @@
 
 mod area;
 pub mod copy;
+mod group;
 mod list;
+mod seated;
 pub(crate) mod userd;
 
 pub use area::Area;
 pub use copy::{COPY_AREA_EXTRA, COPY_WINDOW, CopyChannel};
+pub use group::{ContextGroups, Left, Seat};
 pub use list::{LIST_AREA, ListChannel, ListFull};
 use userd::UserdSlot;
 
@@ -23,8 +26,8 @@ use crate::profile::{Generation, HostBranch};
 use crate::pushbuffer::{increasing, ring_entry};
 use crate::rm::classes::{
     CHANNEL_GROUP, CONTEXT_SHARE, CONTROL_DEFERRED_API, CONTROL_GET_CLASS_ENGINE,
-    CONTROL_GET_WORK_SUBMIT_TOKEN, CONTROL_SCHEDULE_CHANNEL_GROUP, CONTROL_SET_TIMESLICE,
-    CONTROL_UPDATE_CHANNEL_INFO, DEFERRED_API, ENGINE_COPY_0, ENGINE_GRAPHICS,
+    CONTROL_GET_WORK_SUBMIT_TOKEN, CONTROL_SCHEDULE_CHANNEL, CONTROL_SCHEDULE_CHANNEL_GROUP,
+    CONTROL_SET_TIMESLICE, CONTROL_UPDATE_CHANNEL_INFO, DEFERRED_API, ENGINE_COPY_0, ENGINE_GRAPHICS,
 };
 use crate::rm::device::{AddressSpace, Device, Mapping};
 use crate::rm::{Handle, Rm, RmError};
@@ -46,10 +49,16 @@ const SHARE_PARAM_FLAGS: usize = 0x04;
 /// Graphics and video channels go on the synchronous subcontext, and copy channels on the other.
 const SHARE_SYNCHRONOUS: u32 = 0;
 const SHARE_ASYNCHRONOUS: u32 = 1;
+/// An asynchronous subcontext from the lower ones, where the guest's driver asks for that.
+const SHARE_ASYNCHRONOUS_PREFER_LOWER: u32 = 3;
 const CHANNEL_PARAM_ERROR_CONTEXT: usize = 0x00;
 pub(crate) const CHANNEL_PARAM_BUFFER: usize = 0x04;
 pub(crate) const CHANNEL_PARAM_RING: usize = 0x08;
 pub(crate) const CHANNEL_PARAM_RING_ENTRIES: usize = 0x10;
+const CHANNEL_PARAM_FLAGS: usize = 0x14;
+/// Puts a channel on its group's second runqueue. The RM takes the compute class on an
+/// asynchronous subcontext of a group that also draws only on a channel made with this.
+const CHANNEL_FLAG_SECOND_RUNQUEUE: u32 = 0x10;
 const CHANNEL_PARAM_SHARE: usize = 0x18;
 pub(crate) const CHANNEL_PARAM_CONTROL_MEMORY: usize = 0x24;
 pub(crate) const CHANNEL_PARAM_CONTROL_OFFSET: usize = 0x48;
@@ -90,6 +99,7 @@ pub(crate) const VIDEO_SUBCHANNEL: u32 = 4;
 const VIDEO_CLASS_PARAMS: usize = 12;
 const SET_OBJECT: u32 = 0;
 const SCHEDULE_ENABLED: [u8; 3] = [1, 0, 0];
+const SCHEDULE_CHANNEL_ENABLED: [u8; 2] = [1, 0];
 
 /// Bytes of shader local memory a graphics channel starts with. A launch that needs more than the
 /// channel has is failed by the GPU.
@@ -162,6 +172,11 @@ pub struct Channel {
     control: ControlBlock,
     group: Handle,
     channel: Handle,
+    /// The guest context whose group this channel is in, and its subcontext there. `None` for a
+    /// channel with a group of its own.
+    seat: Option<(u32, u8)>,
+    /// A bit for each subchannel a graphics channel has an object on and this one has not.
+    missing: u8,
     /// The object that runs deferred controls, which graphics channels have.
     deferred_api: Option<Handle>,
     /// The compute object, which graphics channels have. The RM maps it as a SKED page.
@@ -330,7 +345,7 @@ impl Channel {
             Engine::Copy => COPY_SUBCHANNEL,
             Engine::Video(_) => VIDEO_SUBCHANNEL,
         };
-        let mut words = Vec::with_capacity(classes.len() * 2);
+        let mut words = Vec::with_capacity(bind_with.len() * 2);
         for (subchannel, binding) in (first..).zip(bind_with) {
             words.extend([increasing(subchannel, SET_OBJECT, 1), binding]);
         }
@@ -346,6 +361,8 @@ impl Channel {
             control,
             group,
             channel,
+            seat: None,
+            missing: 0,
             deferred_api,
             compute,
             token,
@@ -596,7 +613,20 @@ impl Channel {
             device.unmap(space, handle, address, length)?;
             device.free(handle)?;
         }
-        device.free(self.group)?;
+        match self.seat {
+            None => device.free(self.group)?,
+            Some((context, slot)) => {
+                // The channel, then what it was the last to use. The books are settled first, so a
+                // refused free leaves no seat that a later channel would try to sit on.
+                let left = device.context_groups.leave(context, slot);
+                let freed: Vec<Result<(), RmError>> = [Some(self.channel), left.share, left.group]
+                    .into_iter()
+                    .flatten()
+                    .map(|handle| device.free(handle))
+                    .collect();
+                freed.into_iter().collect::<Result<(), RmError>>()?;
+            }
+        }
         if let ControlBlock::InVideo(slot) = self.control {
             device.return_userd(slot);
         }
@@ -652,273 +682,4 @@ fn map_doorbell_once<R: Rm>(device: &mut Device<R>, generation: &Generation) -> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::profile::{BLACKWELL, HOST_615};
-    use crate::pushbuffer::RingEntry;
-    use crate::rm::fake::{Call, FakeRm};
-
-    const AREA_ADDRESS: u64 = 0x800_0000;
-    /// A made-up window, as a guest's driver would set it.
-    const WINDOW: u64 = 0x1234_5600_0000;
-
-    fn device() -> (Device<FakeRm>, AddressSpace) {
-        let mut device = Device::open(FakeRm::new(), &HOST_615).unwrap();
-        let space = device.create_address_space(&[(0x400_0000, 0x1_0000_0000)]).unwrap();
-        (device, space)
-    }
-
-    fn place() -> ChannelPlace {
-        ChannelPlace {
-            ring_address: 0x900_0000,
-            ring_entries: 1024,
-            area_address: AREA_ADDRESS,
-            area_size: AREA_SIZE,
-        }
-    }
-
-    fn channel(device: &mut Device<FakeRm>, space: &AddressSpace, engine: Engine) -> Channel {
-        Channel::new(device, &BLACKWELL, &HOST_615, space, place(), engine).unwrap()
-    }
-
-    #[test]
-    fn a_move_is_a_deferred_control_naming_the_handle_and_the_new_ring() {
-        let (mut device, space) = device();
-        let channel = channel(&mut device, &space, Engine::Graphics);
-        channel.register_move(&mut device, 0xC1D0_0042, 0xA00_0000, 0x1_0000).unwrap();
-        let Some(Call::Control { object, command, params }) = device.rm.calls.last() else {
-            panic!("no control was sent");
-        };
-        assert_eq!(*object, channel.deferred_api.unwrap());
-        assert_eq!(*command, CONTROL_DEFERRED_API);
-        assert_eq!(params.len(), DEFERRED_PARAMS);
-        let word = |at: usize| u32::from_le_bytes(params[at..at + 4].try_into().unwrap());
-        let long = |at: usize| u64::from_le_bytes(params[at..at + 8].try_into().unwrap());
-        assert_eq!(word(DEFERRED_PARAM_HANDLE), 0xC1D0_0042);
-        assert_eq!(word(DEFERRED_PARAM_CONTROL), CONTROL_UPDATE_CHANNEL_INFO);
-        assert_eq!(word(MOVE_PARAM_CHANNEL), channel.channel);
-        assert_eq!(word(MOVE_PARAM_CONTROL_MEMORY), channel.memory);
-        assert_eq!(word(MOVE_PARAM_RING_ENTRIES), 0x1_0000);
-        assert_eq!(long(MOVE_PARAM_RING), 0xA00_0000);
-        assert_eq!(long(MOVE_PARAM_CONTROL_OFFSET), CONTROL_BLOCK as u64);
-    }
-
-    #[test]
-    fn a_copy_channel_has_no_move_to_offer() {
-        let (mut device, space) = device();
-        let channel = channel(&mut device, &space, Engine::Copy);
-        assert!(channel.register_move(&mut device, 1, 0xA00_0000, 0x1_0000).is_err());
-    }
-
-    #[test]
-    fn a_graphics_channel_binds_the_classes_the_guest_assumes_in_order() {
-        let (mut device, space) = device();
-        let channel = channel(&mut device, &space, Engine::Graphics);
-        let words = channel.area().load_words(PRELUDE, 4);
-        assert_eq!(words[0], 0x2001_0000);
-        assert_eq!(words[1], BLACKWELL.graphics_classes[0].0);
-        assert_eq!(words[2], 0x2001_2000);
-        let invalidate = 3 * (MEM_OP_WORDS + 1) as u64;
-        assert_eq!(channel.prelude_entry() >> 42, 2 * BLACKWELL.graphics_classes.len() as u64 + invalidate);
-        assert_eq!(channel.l2_invalidate_entry() >> 42, invalidate);
-    }
-
-    #[test]
-    fn a_graphics_channel_names_its_local_memory() {
-        let (mut device, space) = device();
-        let mut channel = channel(&mut device, &space, Engine::Graphics);
-        let invalidate = channel.l2_invalidate_entry() >> 42;
-        let address = 0x5000_0000;
-        channel.add_local_memory(&mut device, &space, address, WINDOW).unwrap();
-        let words = channel.area().load_words(PRELUDE, channel.prelude_words as usize);
-        assert!(words.windows(2).any(|pair| pair == [0, address as u32]), "{words:x?}");
-        let window = [(WINDOW >> 32) as u32, WINDOW as u32];
-        assert!(words.windows(2).any(|pair| pair == window), "{words:x?}");
-        assert_eq!(channel.l2_invalidate_entry() >> 42, invalidate);
-        let mapped = device.rm.calls.iter().any(|call| {
-            matches!(call, Call::MapDma(map) if map.address == address && map.length >= LOCAL_MEMORY_BYTES)
-        });
-        assert!(mapped, "the pool is mapped at the address the methods name");
-        channel.close(&mut device, &space).unwrap();
-    }
-
-    #[test]
-    fn a_late_pool_runs_once_ahead_of_the_next_submission_and_leaves_the_prelude_alone() {
-        let (mut device, space) = device();
-        let mut channel = channel(&mut device, &space, Engine::Graphics);
-        let (prelude, invalidate) = (channel.prelude_entry(), channel.l2_invalidate_entry());
-        let prelude_words = channel.area().load_words(PRELUDE, channel.prelude_words as usize);
-        assert_eq!(channel.entry_ahead(), invalidate);
-        let address = 0x5000_0000;
-        channel.add_late_local_memory(&mut device, &space, address, WINDOW).unwrap();
-        assert!(channel.has_local_memory());
-        assert_eq!((channel.prelude_entry(), channel.l2_invalidate_entry()), (prelude, invalidate));
-        assert_eq!(channel.area().load_words(PRELUDE, channel.prelude_words as usize), prelude_words);
-
-        let ahead = RingEntry::parse(channel.entry_ahead().to_le_bytes());
-        let words = channel.area().load_words((ahead.address - AREA_ADDRESS) as usize, ahead.length as usize);
-        assert_eq!(
-            words[..3],
-            [increasing(COMPUTE_SUBCHANNEL, SET_LOCAL_MEMORY_ADDRESS, 2), 0, address as u32]
-        );
-        assert!(words.windows(2).any(|pair| pair == [(WINDOW >> 32) as u32, WINDOW as u32]), "{words:x?}");
-        assert!(words.ends_with(&l2_invalidate_words()), "the late pool still drops the L2");
-        channel.entry_ahead_placed();
-        assert_eq!(channel.entry_ahead(), invalidate);
-        channel.close(&mut device, &space).unwrap();
-    }
-
-    #[test]
-    fn our_pool_is_split_between_its_units() {
-        let (mut device, space) = device();
-        let mut channel = channel(&mut device, &space, Engine::Graphics);
-        channel.add_late_local_memory(&mut device, &space, 0x5000_0000, WINDOW).unwrap();
-        let ahead = RingEntry::parse(channel.entry_ahead().to_le_bytes());
-        let words = channel.area().load_words((ahead.address - AREA_ADDRESS) as usize, ahead.length as usize);
-        let per_unit = LOCAL_MEMORY_BYTES / u64::from(LOCAL_MEMORY_SMS);
-        let size = [increasing(COMPUTE_SUBCHANNEL, SET_LOCAL_MEMORY_SIZE, 2), 0, per_unit as u32];
-        assert!(words.windows(3).any(|three| three == size), "{words:x?}");
-        let units = [increasing(COMPUTE_SUBCHANNEL, SET_LOCAL_MEMORY_UNITS, 1), LOCAL_MEMORY_SMS];
-        assert!(words.windows(2).any(|two| two == units), "{words:x?}");
-        channel.close(&mut device, &space).unwrap();
-    }
-
-    #[test]
-    fn a_guest_pool_goes_after_ours_and_before_the_invalidate() {
-        let (mut device, space) = device();
-        let mut channel = channel(&mut device, &space, Engine::Graphics);
-        channel.add_late_local_memory(&mut device, &space, 0x5000_0000, WINDOW).unwrap();
-        let pool = GuestPool { address: 0x5_0580_0000, per_unit: 0x3F_0000, units: 0x55, window: WINDOW };
-        channel.add_late_pool_methods(&pool);
-        let ahead = RingEntry::parse(channel.entry_ahead().to_le_bytes());
-        let words = channel.area().load_words((ahead.address - AREA_ADDRESS) as usize, ahead.length as usize);
-        let theirs = local_memory_methods(&pool);
-        let at =
-            words.windows(theirs.len()).rposition(|run| run == theirs.as_slice()).expect("the guest's pool");
-        assert!(at > 0, "ours comes first");
-        assert!(words[at + theirs.len()..].ends_with(&l2_invalidate_words()));
-        channel.entry_ahead_placed();
-        channel.close(&mut device, &space).unwrap();
-    }
-
-    #[test]
-    fn a_channel_takes_one_pool_only() {
-        let (mut device, space) = device();
-        let mut channel = channel(&mut device, &space, Engine::Graphics);
-        channel.add_local_memory(&mut device, &space, 0x5000_0000, WINDOW).unwrap();
-        let calls = device.rm.calls.len();
-        channel.add_late_local_memory(&mut device, &space, 0x5200_0000, WINDOW).unwrap();
-        assert_eq!(device.rm.calls.len(), calls);
-        assert_eq!(channel.entry_ahead(), channel.l2_invalidate_entry());
-    }
-
-    #[test]
-    fn a_closed_channel_gives_its_local_memory_back() {
-        let (mut device, space) = device();
-        let mut channel = channel(&mut device, &space, Engine::Graphics);
-        let address = 0x5000_0000;
-        channel.add_local_memory(&mut device, &space, address, WINDOW).unwrap();
-        let (pool, _, _) = channel.local_memory.unwrap();
-        channel.close(&mut device, &space).unwrap();
-        let calls = &device.rm.calls;
-        let unmapped = calls.iter().any(|call| matches!(call, Call::UnmapDma { memory, address: at, .. } if *memory == pool && *at == address));
-        assert!(unmapped, "the pool is unmapped");
-        assert!(
-            calls.iter().any(|call| matches!(call, Call::Free { handle, .. } if *handle == pool)),
-            "and freed"
-        );
-    }
-
-    #[test]
-    fn a_pool_that_cannot_be_mapped_is_freed_and_left_out() {
-        let (mut device, space) = device();
-        let mut channel = channel(&mut device, &space, Engine::Graphics);
-        let before = channel.area().load_words(PRELUDE, channel.prelude_words as usize);
-        let address = 0x5000_0000;
-        device.rm.refuse_map_at = Some(address);
-        assert!(channel.add_local_memory(&mut device, &space, address, WINDOW).is_err());
-        assert_eq!(channel.area().load_words(PRELUDE, channel.prelude_words as usize), before);
-        assert!(channel.local_memory.is_none());
-        assert!(matches!(device.rm.calls.last(), Some(Call::Free { .. })), "the pool's memory is freed");
-    }
-
-    #[test]
-    fn copy_and_video_channels_get_no_local_memory() {
-        let (mut device, space) = device();
-        let mut channel = channel(&mut device, &space, Engine::Copy);
-        let before = channel.area().load_words(PRELUDE, channel.prelude_words as usize);
-        let calls = device.rm.calls.len();
-        channel.add_local_memory(&mut device, &space, 0x5000_0000, WINDOW).unwrap();
-        channel.add_late_local_memory(&mut device, &space, 0x5000_0000, WINDOW).unwrap();
-        assert_eq!(channel.entry_ahead(), channel.l2_invalidate_entry());
-        assert_eq!(channel.area().load_words(PRELUDE, channel.prelude_words as usize), before);
-        assert_eq!(device.rm.calls.len(), calls, "nothing is allocated or mapped");
-    }
-
-    fn timeslices_asked_for(device: &Device<FakeRm>) -> Vec<u64> {
-        let asked = device.rm.calls.iter().filter_map(|call| match call {
-            Call::Control { command: CONTROL_SET_TIMESLICE, params, .. } => {
-                Some(u64::from_le_bytes(params.as_slice().try_into().unwrap()))
-            }
-            _ => None,
-        });
-        asked.collect()
-    }
-
-    #[test]
-    fn the_timeslice_can_be_changed() {
-        let (mut device, space) = device();
-        device.graphics_timeslice_micros = 4000;
-        channel(&mut device, &space, Engine::Graphics);
-        assert_eq!(timeslices_asked_for(&device), [4000]);
-    }
-
-    #[test]
-    fn the_timeslice_is_the_rms_unless_someone_asks() {
-        let (mut device, space) = device();
-        channel(&mut device, &space, Engine::Graphics);
-        assert!(timeslices_asked_for(&device).is_empty());
-    }
-
-    #[test]
-    fn a_channel_can_be_given_a_slice_of_its_own_once_made() {
-        let (mut device, space) = device();
-        let channel = channel(&mut device, &space, Engine::Graphics);
-        channel.set_timeslice(&mut device, 250);
-        assert_eq!(timeslices_asked_for(&device), [250]);
-    }
-
-    #[test]
-    fn a_copy_channel_keeps_the_rms_timeslice() {
-        let (mut device, space) = device();
-        channel(&mut device, &space, Engine::Copy);
-        assert!(timeslices_asked_for(&device).is_empty());
-    }
-
-    #[test]
-    fn a_copy_channel_uses_the_copy_subchannel() {
-        let (mut device, space) = device();
-        let channel = channel(&mut device, &space, Engine::Copy);
-        assert_eq!(channel.area().load(PRELUDE), 0x2001_8000);
-        assert_eq!(channel.area().load(PRELUDE + 4), BLACKWELL.copy_class);
-    }
-
-    #[test]
-    fn the_doorbell_page_is_mapped_once() {
-        let (mut device, space) = device();
-        let first = channel(&mut device, &space, Engine::Copy);
-        first.close(&mut device, &space).unwrap();
-        channel(&mut device, &space, Engine::Copy);
-        let maps = device.rm.calls.iter().filter(|call| matches!(call, crate::rm::fake::Call::MapDoorbell));
-        assert_eq!(maps.count(), 1);
-    }
-
-    #[test]
-    fn advancing_stores_the_position_then_rings() {
-        let (mut device, space) = device();
-        let channel = channel(&mut device, &space, Engine::Graphics);
-        channel.advance(&mut device, 1024 + 5);
-        assert_eq!(channel.area().load(CONTROL_BLOCK + GP_PUT), 5);
-        assert_eq!(device.rm.doorbells(), [channel.token()]);
-    }
-}
+mod tests;

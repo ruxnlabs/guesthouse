@@ -1,12 +1,14 @@
 //! Getting a queue's submissions onto the GPU.
 
+use crate::Device;
 use crate::channel::{
     AREA_SIZE, Channel, ChannelPlace, Engine, LIST_AREA, LOCAL_MEMORY_ALIGN, LOCAL_MEMORY_BYTES, ListChannel,
-    ListFull,
+    ListFull, Seat,
 };
 use crate::list_repair;
 use crate::local_window::mirrors_pool;
 use crate::pushbuffer::{ENTRY_SIZE, Header, RingEntry, ZERO_EXTENDED_BASE, has_no_extended_base};
+use crate::queue_layout::SubchannelUse;
 use crate::ring_position::has_ring_position_flag;
 use crate::ring_request::RingMove;
 use crate::rm::Rm;
@@ -14,6 +16,12 @@ use crate::{NvidiaBackend, UNFINISHED_ENTRIES_LIMIT, memory_error};
 use guesthouse_backend::{HostServices, SpaceId, Work, WorkSource, WorkStart};
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
+
+mod listing;
+use listing::{
+    command_buffers, patch_copy_semaphores, release_host_semaphores, ring_entries_of,
+    sets_zero_extended_base, without_zero_extended_bases,
+};
 
 // The fields of a submission's private data.
 const LIST_OFFSET: usize = 0x0C;
@@ -36,17 +44,6 @@ const FIRST_POSITION_ON_NEW_RING: u32 = 1;
 /// How long a queue's later work is held for a move's fence. The core calls a queue stuck when a
 /// fence takes this long, so a move that hasn't gone by then never will.
 const MOVE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// The guest writes this method to end a copy, which a channel here is refused. The launch method
-/// does the same in the same two words.
-const COPY_SEMAPHORE_HEADER: u32 = 0x2001_80C1;
-const COPY_LAUNCH_HEADER: u32 = 0x2001_80C0;
-const COPY_SEMAPHORE_OPERATION_RELEASE: u32 = 1;
-const COPY_LAUNCH_RELEASE_ONE_WORD: u32 = 0xC;
-
-/// The host's own semaphore method, and the words of a release up to its payload.
-const HOST_SEMAPHORE_METHOD: u32 = 0x5C;
-const HOST_SEMAPHORE_WORDS: u32 = 5;
 
 /// What a queue's commands run on.
 #[derive(Debug)]
@@ -135,6 +132,16 @@ fn shared_context_timeslice(engine: Engine, context_queues: u32, everyone: u64, 
     (engine == Engine::Graphics && context_queues > 1 && everyone == 0 && shared != 0).then_some(shared)
 }
 
+/// The context's queues are in more than one group. Its shared group, which may already be running,
+/// gets the slice the others have, once; one made later gets it when its channel is made.
+fn split_context<R: Rm>(device: &mut Device<R>, context: u32) {
+    let (everyone, shared) = (device.graphics_timeslice_micros, device.shared_context_timeslice_micros);
+    if !device.context_groups.is_split(context) && everyone == 0 {
+        Channel::set_context_group_timeslice(device, context, shared);
+    }
+    device.context_groups.note_split(context);
+}
+
 fn word(data: &[u8], at: usize) -> u32 {
     data.get(at..at + 4).map_or(0, |bytes| u32::from_le_bytes(bytes.try_into().expect("four bytes")))
 }
@@ -147,118 +154,6 @@ fn entry_at(ring: &[u8], index: u32) -> RingEntry {
     let at = index as usize * ENTRY_SIZE % ring.len();
     let bytes = ring.get(at..at + ENTRY_SIZE).and_then(|entry| entry.try_into().ok());
     RingEntry::parse(bytes.unwrap_or([0; ENTRY_SIZE]))
-}
-
-/// The commands at a GPU address, if all of them can be read.
-fn read_words(host: &dyn HostServices, space: SpaceId, address: u64, count: u32) -> Option<Vec<u32>> {
-    let mut bytes = vec![0; count as usize * 4];
-    let read = host.read_at_gpu_address(space, address, &mut bytes)?;
-    (read == bytes.len()).then(|| {
-        let (words, _) = bytes.as_chunks::<4>();
-        words.iter().map(|word| u32::from_le_bytes(*word)).collect()
-    })
-}
-
-/// The commands each ring entry of a listing points at, for those that can be read.
-fn command_buffers(host: &dyn HostServices, space: SpaceId, listing: &[u8]) -> Vec<Vec<u32>> {
-    let (entries, _) = listing.as_chunks::<ENTRY_SIZE>();
-    let read = |entry: &[u8; ENTRY_SIZE]| {
-        let entry = RingEntry::parse(*entry);
-        let mut bytes = vec![0; entry.length as usize * 4];
-        (entry.length != 0 && host.read_guest_span(space, entry.address, &mut bytes) == Some(bytes.len()))
-            .then(|| bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect())
-    };
-    entries.iter().filter_map(read).collect()
-}
-
-/// The largest power of two entries that fit a mapping, if a channel can count that far.
-fn ring_entries_of(mapping_length: u64) -> Option<u32> {
-    let entries = mapping_length / ENTRY_SIZE as u64;
-    u32::try_from(1u64 << (u64::BITS - 1 - entries.max(1).leading_zeros())).ok()
-}
-
-/// A list as a channel of this class can run it. The guest's driver starts some lists with an entry
-/// that sets the extended base to zero, whatever card it's on: NVENC through CUDA does, on the
-/// encoder's queue and on a copy queue. A channel with no such opcode faults on the entry, and the
-/// rest of the list never runs. At zero the base changes nothing, so the entry is left out. Any
-/// other entry stays, and so would another base, for the channel to refuse.
-fn without_zero_extended_bases(channel_class: u32, listing: &[u8]) -> Cow<'_, [u8]> {
-    let (entries, rest) = listing.as_chunks::<ENTRY_SIZE>();
-    if !has_no_extended_base(channel_class) || !entries.iter().any(sets_zero_extended_base) {
-        return Cow::Borrowed(listing);
-    }
-    let kept = entries.iter().filter(|entry| !sets_zero_extended_base(entry));
-    Cow::Owned(kept.flatten().chain(rest).copied().collect())
-}
-
-fn sets_zero_extended_base(entry: &[u8; ENTRY_SIZE]) -> bool {
-    u64::from_le_bytes(*entry) == ZERO_EXTENDED_BASE
-}
-
-/// Turns a copy queue's semaphore releases into launches, in the guest's own commands. Says whether
-/// it could read every entry's commands: an unread one may hold a release a channel here refuses.
-fn patch_copy_semaphores(host: &mut dyn HostServices, space: SpaceId, listing: &[u8]) -> bool {
-    let (entries, _) = listing.as_chunks::<ENTRY_SIZE>();
-    let mut read_them_all = true;
-    for entry in entries {
-        let entry = RingEntry::parse(*entry);
-        if entry.length == 0 {
-            continue;
-        }
-        let mut bytes = vec![0; entry.length as usize * 4];
-        if host.read_guest_span(space, entry.address, &mut bytes) != Some(bytes.len()) {
-            read_them_all = false;
-            continue;
-        }
-        let (words, _) = bytes.as_chunks::<4>();
-        let words: Vec<u32> = words.iter().map(|word| u32::from_le_bytes(*word)).collect();
-        let mut index = 0;
-        while index < words.len() {
-            let header = words[index];
-            if header == COPY_SEMAPHORE_HEADER && index + 1 < words.len() {
-                if words[index + 1] == COPY_SEMAPHORE_OPERATION_RELEASE {
-                    let at = entry.address + index as u64 * 4;
-                    host.write_guest_span(space, at, COPY_LAUNCH_HEADER);
-                    host.write_guest_span(space, at + 4, COPY_LAUNCH_RELEASE_ONE_WORD);
-                } else {
-                    log::warn!("a copy semaphore with operation {:#x}", words[index + 1]);
-                }
-            }
-            index += Header::parse(header).stride();
-        }
-    }
-    read_them_all
-}
-
-/// Does what a submission's host semaphores would have done, when it did not really run.
-///
-/// The last one in each submission writes the ring position of its last entry. If that never moves,
-/// the ring looks full to the guest's driver, which ends in the device failing.
-fn release_host_semaphores(host: &mut dyn HostServices, space: SpaceId, ring: &[u8], entries: u32, end: u32) {
-    for index in end.wrapping_sub(entries)..end {
-        let entry = entry_at(ring, index);
-        if entry.length == 0 {
-            continue;
-        }
-        let Some(words) = read_words(host, space, entry.address, entry.length) else { continue };
-        let mut at = 0;
-        while at < words.len() {
-            let header = Header::parse(words[at]);
-            if header.mode == 1
-                && header.method == HOST_SEMAPHORE_METHOD
-                && header.count >= HOST_SEMAPHORE_WORDS
-                && at + 5 < words.len()
-            {
-                let address = u64::from(words[at + 1]) | u64::from(words[at + 2]) << 32;
-                if let Some(span) = host.shared_span(space, address)
-                    && let Err(error) = host.write_u32(span.guest_address, words[at + 3])
-                {
-                    log::warn!("a semaphore can't be released: {error}");
-                }
-            }
-            at += header.stride();
-        }
-    }
 }
 
 impl<R: Rm> NvidiaBackend<R> {
@@ -345,6 +240,22 @@ impl<R: Rm> NvidiaBackend<R> {
         }
     }
 
+    /// Notes which subchannels a watched queue's commands use, and logs the first use of each.
+    fn watch_queue(&mut self, host: &dyn HostServices, work: &Work<'_>, listing: &[u8], kind: &str) {
+        let Some(watch) = &mut self.queue_watch else { return };
+        let found = SubchannelUse::of_listing(host, work.space, listing);
+        let Some((new, submission)) = watch.entry(work.queue).or_default().add(found) else { return };
+        let place = self.queue_places.get(&work.queue).map_or("nothing".to_owned(), ToString::to_string);
+        log::info!(
+            "queue {:#x} of context {:#x} on node {} ({kind}, placed by {place}): submission {submission} \
+             is the first with subchannels {new:#04b}{}",
+            work.queue,
+            work.context,
+            work.node,
+            if found.unread { ", and has commands that can't be read" } else { "" }
+        );
+    }
+
     /// The entries a submission on a guest's ring adds, read from where the channel runs them.
     fn ring_listing(host: &dyn HostServices, space: SpaceId, ring: u64, entries: u32, end: u32) -> Vec<u8> {
         let Some(span) = host.shared_span(space, ring) else { return Vec::new() };
@@ -386,6 +297,15 @@ impl<R: Rm> NvidiaBackend<R> {
         }
     }
 
+    /// The seat a new ring channel takes in its context's group, where the queue's private data
+    /// names one. Only graphics channels of a context the guest named, with the setting on.
+    fn seat_for(&self, work: &Work<'_>, engine: Engine) -> Option<Seat> {
+        if !self.device.context_groups.enabled || engine != Engine::Graphics || work.context == 0 {
+            return None;
+        }
+        self.queue_places.get(&work.queue)?.seat()
+    }
+
     /// The queue's channel on a guest's ring, made the first time. `first` is where this
     /// submission starts, and the entry before it is free for the prelude.
     fn ring_channel(&mut self, host: &mut dyn HostServices, work: &Work<'_>, ring_address: u64, first: u32) {
@@ -412,11 +332,54 @@ impl<R: Rm> NvidiaBackend<R> {
         let engine = self.video_engine(work).map_or(Engine::Graphics, Engine::Video);
         let local_memory = self.local_memory_place(host, work.space, engine);
         let Some(space) = self.spaces.get(&work.space) else { return };
-        let made = Channel::new(&mut self.device, self.generation, self.host_branch, space, place, engine);
+        let seat = self.seat_for(work, engine);
+        if seat.is_none()
+            && self.device.context_groups.enabled
+            && engine == Engine::Graphics
+            && work.context != 0
+            && work.context_queues > 1
+        {
+            // A graphics queue the layout leaves out has a group of its own, so as with a refused seat the
+            // context's queues wait across groups, and the shared group gets the slice the others have.
+            split_context(&mut self.device, work.context);
+        }
+        let (device, generation, sizes) = (&mut self.device, self.generation, self.host_branch);
+        let seated = seat.and_then(|seat| {
+            match Channel::new_in_context(device, generation, sizes, space, place, work.context, seat) {
+                Ok(channel) => {
+                    log::info!(
+                        "queue {:#x} is channel {} of context {:#x}'s group, on {seat:?}",
+                        work.queue,
+                        device.context_groups.members(work.context),
+                        work.context
+                    );
+                    Some(channel)
+                }
+                Err(error) => {
+                    log::info!(
+                        "queue {:#x} can't sit on {seat:?} in context {:#x}'s group ({error}), so it gets a \
+                         group of its own",
+                        work.queue,
+                        work.context
+                    );
+                    // The context's queues wait across groups after all, so the shared one gets the
+                    // slice the others have.
+                    split_context(device, work.context);
+                    None
+                }
+            }
+        });
+        let made = match seated {
+            Some(channel) => Ok(channel),
+            None => Channel::new(device, generation, sizes, space, place, engine),
+        };
         let (everyone, shared) =
             (self.device.graphics_timeslice_micros, self.device.shared_context_timeslice_micros);
         match made {
             Ok(mut channel) => {
+                // A channel in its context's group waits inside the group, on the RM's own slice.
+                let split = self.device.context_groups.is_split(work.context);
+                let shared = if channel.in_context_group() && !split { 0 } else { shared };
                 if let Some(micros) = shared_context_timeslice(engine, work.context_queues, everyone, shared)
                 {
                     log::info!(
@@ -535,6 +498,11 @@ impl<R: Rm> NvidiaBackend<R> {
     ) -> Result<u32, WorkStart> {
         self.settle_move(host, work.queue, Instant::now())?;
         let first = end.saturating_sub(entries);
+        if self.queue_watch.is_some() {
+            let ring = self.queue_ring(work.queue).unwrap_or(ring_address);
+            let listing = Self::ring_listing(host, work.space, ring, entries, end);
+            self.watch_queue(host, work, &listing, "ring");
+        }
         let mirrored = self.engine_for(work) == Engine::Graphics && mirrors_pool(work);
         if self.video_engine(work).is_none() && (self.local_window.window(work.space).is_none() || mirrored) {
             let ring = self.queue_ring(work.queue).unwrap_or(ring_address);
@@ -549,6 +517,7 @@ impl<R: Rm> NvidiaBackend<R> {
             // This submission still ends on the old ring. The move goes with its doorbell.
             self.begin_ring_move(host, work, old_ring, ring_address, entries, end)?;
         }
+        self.keep_to_bound_subchannels(host, work, entries, end)?;
         let channel_class = self.generation.channel_class;
         let queue = self.queues.get_mut(&work.queue).ok_or(WorkStart::Finished)?;
         let QueueChannel::Ring { channel, ring_address: running } = &mut queue.channel else {
@@ -577,6 +546,36 @@ impl<R: Rm> NvidiaBackend<R> {
             self.invalidate_and_wait();
         }
         Ok(end)
+    }
+
+    /// A channel on a compute seat has no object for drawing or copying, and commands for one
+    /// would fault on the card, taking the context's whole group with them. So a submission with any
+    /// stops its queue here. The entries are read from the ring the channel runs now, which during
+    /// a move is still the old one.
+    fn keep_to_bound_subchannels(
+        &self,
+        host: &dyn HostServices,
+        work: &Work<'_>,
+        entries: u32,
+        end: u32,
+    ) -> Result<(), WorkStart> {
+        let Some(LiveQueue { channel: QueueChannel::Ring { channel, ring_address }, .. }) =
+            self.queues.get(&work.queue)
+        else {
+            return Ok(());
+        };
+        let Some(missing) = channel.missing_objects().filter(|_| work.may_run) else { return Ok(()) };
+        let listing = Self::ring_listing(host, work.space, *ring_address, entries, end);
+        let found = SubchannelUse::of_listing(host, work.space, &listing);
+        if found.needs(missing) {
+            log::warn!(
+                "queue {:#x} stops: its channel only computes, and its commands use subchannels {:#04b}",
+                work.queue,
+                found.used
+            );
+            return Err(WorkStart::QueueFailed);
+        }
+        Ok(())
     }
 
     /// The ring a queue's channel runs, if it has one.
@@ -735,6 +734,7 @@ impl<R: Rm> NvidiaBackend<R> {
             self.watch_local_window(host, work, listing);
             self.watch_guest_pool(host, work, listing);
         }
+        self.watch_queue(host, work, listing, "list");
         if !self.list_channel(host, work) {
             return Err(WorkStart::Finished);
         }
@@ -915,6 +915,10 @@ impl<R: Rm> NvidiaBackend<R> {
 
     pub(crate) fn close(&mut self, handle: u32) {
         self.guest_rings.remove(&handle);
+        self.queue_places.remove(&handle);
+        if let Some(watch) = &mut self.queue_watch {
+            watch.remove(&handle);
+        }
         self.local_window.forget(handle);
         self.pool_mirror.forget(handle);
         let Some(queue) = self.queues.remove(&handle) else { return };
@@ -945,592 +949,4 @@ impl<R: Rm> NvidiaBackend<R> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use guesthouse_backend::MemoryError;
-
-    /// Where a ring entry's upper word keeps its length.
-    const ONE_WORD_SHIFT: u32 = 10;
-
-    /// Reports every list as present, full of one-word entries, and remembers what was asked.
-    #[derive(Default)]
-    struct ListHost {
-        asked: std::cell::Cell<usize>,
-        reads: std::cell::Cell<usize>,
-        /// Whether addresses are in shared pages.
-        ring: bool,
-    }
-
-    impl HostServices for ListHost {
-        fn take_gpu_addresses(&mut self, _: u64, _: u64) -> Result<u64, guesthouse_backend::BackendError> {
-            Ok(0)
-        }
-        fn read_at_gpu_address(&self, _: SpaceId, _: u64, out: &mut [u8]) -> Option<usize> {
-            self.asked.set(out.len());
-            self.reads.set(self.reads.get() + 1);
-            let one_word = 1u64 << (u32::BITS + ONE_WORD_SHIFT);
-            out.chunks_mut(ENTRY_SIZE)
-                .for_each(|entry| entry.copy_from_slice(&one_word.to_le_bytes()[..entry.len()]));
-            Some(out.len())
-        }
-        fn shared_span(&self, _: SpaceId, _: u64) -> Option<guesthouse_backend::SharedSpan> {
-            self.ring.then_some(guesthouse_backend::SharedSpan {
-                guest_address: 0,
-                offset_in_mapping: 0,
-                mapping_length: 0,
-            })
-        }
-        fn guest_span(&self, _: SpaceId, _: u64) -> Option<guesthouse_backend::GuestSpan> {
-            None
-        }
-        fn read_guest_span(&self, space: SpaceId, address: u64, out: &mut [u8]) -> Option<usize> {
-            self.read_at_gpu_address(space, address, out)
-        }
-        fn write_guest_span(&mut self, _: SpaceId, _: u64, _: u32) -> bool {
-            true
-        }
-        fn write_u32(&mut self, _: u64, _: u32) -> Result<(), MemoryError> {
-            Ok(())
-        }
-        fn write_u64(&mut self, _: u64, _: u64) -> Result<(), MemoryError> {
-            Ok(())
-        }
-        fn read_guest(&self, _: u64, _: &mut [u8]) -> usize {
-            0
-        }
-        fn fence_value(&self, _: u64) -> Result<u64, MemoryError> {
-            Ok(0)
-        }
-    }
-
-    fn private_data(entries: u32) -> Vec<u8> {
-        let mut private = vec![0; SMALLEST_PRIVATE_DATA];
-        private[ENTRIES..ENTRIES + 4].copy_from_slice(&entries.to_le_bytes());
-        private[LIST_ADDRESS..LIST_ADDRESS + 8].copy_from_slice(&0x1000u64.to_le_bytes());
-        private
-    }
-
-    fn work(private: &[u8]) -> Work<'_> {
-        Work {
-            source: WorkSource::HardwareQueue,
-            queue: 1,
-            space: SpaceId(1),
-            node: 1,
-            client_hint: 0,
-            context_queues: 1,
-            private,
-            commands: None,
-            fence: 0,
-            fence_gpu_address: 0,
-            fence_value: 1,
-            may_run: true,
-            queue_failed: false,
-        }
-    }
-
-    #[test]
-    fn only_a_graphics_channel_whose_context_has_other_queues_gets_the_shared_slice() {
-        assert_eq!(shared_context_timeslice(Engine::Graphics, 3, 0, 250), Some(250));
-        assert_eq!(shared_context_timeslice(Engine::Graphics, 2, 0, 250), Some(250));
-        assert_eq!(shared_context_timeslice(Engine::Graphics, 1, 0, 250), None, "a lone queue");
-        assert_eq!(shared_context_timeslice(Engine::Copy, 3, 0, 250), None);
-        assert_eq!(shared_context_timeslice(Engine::Graphics, 3, 0, 0), None, "switched off");
-        assert_eq!(shared_context_timeslice(Engine::Graphics, 3, 4000, 250), None, "everyone's slice wins");
-    }
-
-    #[test]
-    fn a_ring_gap_can_start_at_the_last_position_there_is() {
-        let mut host = ListHost { ring: true, ..ListHost::default() };
-        NvidiaBackend::<crate::rm::fake::FakeRm>::clear_ring_gap(
-            &mut host,
-            SpaceId(1),
-            0,
-            8,
-            u32::MAX,
-            3,
-            true,
-        );
-    }
-
-    #[test]
-    fn a_list_as_long_as_the_ring_is_read() {
-        let host = ListHost::default();
-        let private = private_data(ListChannel::RING_ENTRIES);
-        // With no list before it there's nothing to mend it from, but all of it was read first.
-        let listing = NvidiaBackend::<crate::rm::fake::FakeRm>::listing(&host, &work(&private), None);
-        assert_eq!(listing, Err(WorkStart::QueueFailed));
-        assert_eq!(host.asked.get(), ListChannel::RING_ENTRIES as usize * ENTRY_SIZE);
-    }
-
-    #[test]
-    fn a_longer_list_stops_the_queue_before_any_room_is_made_for_it() {
-        let host = ListHost::default();
-        let private = private_data(ListChannel::RING_ENTRIES + 1);
-        let listing = NvidiaBackend::<crate::rm::fake::FakeRm>::listing(&host, &work(&private), None);
-        assert_eq!(listing, Err(WorkStart::QueueFailed));
-        assert_eq!(host.asked.get(), 0);
-    }
-
-    #[test]
-    fn a_submission_longer_than_any_ring_is_not_walked_when_standing_in() {
-        let mut host = ListHost::default();
-        let entries = ListChannel::RING_ENTRIES + 1;
-        let mut private = private_data(entries);
-        private[RING_END..RING_END + 4].copy_from_slice(&entries.to_le_bytes());
-        NvidiaBackend::<crate::rm::fake::FakeRm>::stand_in(&mut host, SpaceId(1), &private);
-        assert_eq!(host.reads.get(), 1, "the ring itself, and no entry in it");
-    }
-
-    #[test]
-    fn a_ring_is_the_largest_power_of_two_that_fits() {
-        assert_eq!(ring_entries_of(0x10000), Some(0x2000));
-        assert_eq!(ring_entries_of(0x10008), Some(0x2000));
-        assert_eq!(ring_entries_of(0xFFF8), Some(0x1000));
-    }
-
-    #[test]
-    fn a_ring_a_channel_could_not_count_is_not_used() {
-        assert_eq!(ring_entries_of(1 << 34), Some(1 << 31));
-        assert_eq!(ring_entries_of(1 << 35), None);
-    }
-
-    mod extended_base {
-        use super::*;
-        use crate::fake_guest::{fake_backend, start_on_card};
-        use crate::profile::{AMPERE, BLACKWELL, TURING};
-        use crate::pushbuffer::ring_entry;
-        use crate::rm::fake::FakeRm;
-        use crate::rm::fake_card::FAKE_AMPERE;
-        use guesthouse_backend::{Backend, GpuRange, SharedSpan};
-
-        const COMMANDS: u64 = 0x82_1F23_0000;
-        const GPU_RANGE: GpuRange = GpuRange { start: 0x1_0000_0000, end: 0x2_0000_0000 };
-        const RING: u64 = 0x1_0010_0000;
-        const RING_ENTRIES: u32 = 8;
-        const CHANNEL_AREA: u64 = 0x1_0040_0000;
-        /// The pretend cards' graphics node, whose queues run on the guest's ring.
-        const GRAPHICS_NODE: u32 = 0;
-        /// The same opcode with a base that isn't zero.
-        const ANOTHER_EXTENDED_BASE: u64 = ZERO_EXTENDED_BASE | 1 << 8;
-
-        fn listing(entries: &[u64]) -> Vec<u8> {
-            entries.iter().flat_map(|entry| entry.to_le_bytes()).collect()
-        }
-
-        #[test]
-        fn a_zero_extended_base_is_left_out_of_a_list_for_a_channel_that_has_none() {
-            let sent = listing(&[ZERO_EXTENDED_BASE, ring_entry(COMMANDS, 27)]);
-            for generation in [&AMPERE, &TURING] {
-                let kept = without_zero_extended_bases(generation.channel_class, &sent);
-                assert_eq!(kept, listing(&[ring_entry(COMMANDS, 27)]), "{}", generation.name);
-            }
-        }
-
-        #[test]
-        fn a_channel_that_has_the_extended_base_gets_the_list_as_it_came() {
-            let sent = listing(&[ZERO_EXTENDED_BASE, ring_entry(COMMANDS, 27)]);
-            let kept = without_zero_extended_bases(BLACKWELL.channel_class, &sent);
-            assert!(matches!(kept, Cow::Borrowed(_)), "and nothing was copied");
-            assert_eq!(kept, sent);
-        }
-
-        #[test]
-        fn a_list_with_no_extended_base_is_not_copied() {
-            let sent = listing(&[ring_entry(COMMANDS, 27), ring_entry(COMMANDS + 0x100, 4)]);
-            let kept = without_zero_extended_bases(AMPERE.channel_class, &sent);
-            assert!(matches!(kept, Cow::Borrowed(_)));
-        }
-
-        #[test]
-        fn any_other_entry_without_commands_stays_in_a_list() {
-            let odd = [ANOTHER_EXTENDED_BASE, ZERO_EXTENDED_BASE | 1 << 63, 0, 5 << 32];
-            let sent = listing(&[&odd[..], &[ZERO_EXTENDED_BASE, ring_entry(COMMANDS, 27)]].concat());
-            let kept = without_zero_extended_bases(AMPERE.channel_class, &sent);
-            assert_eq!(kept, listing(&[&odd[..], &[ring_entry(COMMANDS, 27)]].concat()));
-        }
-
-        #[test]
-        fn the_end_of_a_list_that_is_not_a_whole_entry_stays() {
-            let mut sent = listing(&[ZERO_EXTENDED_BASE, ring_entry(COMMANDS, 27)]);
-            sent.extend_from_slice(&[7, 7, 7]);
-            let kept = without_zero_extended_bases(AMPERE.channel_class, &sent);
-            assert_eq!(kept[..ENTRY_SIZE], ring_entry(COMMANDS, 27).to_le_bytes());
-            assert_eq!(kept[ENTRY_SIZE..], [7, 7, 7]);
-        }
-
-        /// Plays a guest whose ring is in shared pages at its own address.
-        struct RingHost {
-            ring: Vec<u64>,
-        }
-
-        impl RingHost {
-            fn index(address: u64) -> usize {
-                ((address - RING) / ENTRY_SIZE as u64) as usize
-            }
-        }
-
-        impl HostServices for RingHost {
-            fn take_gpu_addresses(
-                &mut self,
-                _: u64,
-                _: u64,
-            ) -> Result<u64, guesthouse_backend::BackendError> {
-                Ok(CHANNEL_AREA)
-            }
-            fn read_at_gpu_address(&self, _: SpaceId, _: u64, _: &mut [u8]) -> Option<usize> {
-                None
-            }
-            fn shared_span(&self, _: SpaceId, address: u64) -> Option<SharedSpan> {
-                let mapping_length = self.ring.len() as u64 * ENTRY_SIZE as u64;
-                (address == RING).then_some(SharedSpan {
-                    guest_address: RING,
-                    offset_in_mapping: 0,
-                    mapping_length,
-                })
-            }
-            fn guest_span(&self, _: SpaceId, _: u64) -> Option<guesthouse_backend::GuestSpan> {
-                None
-            }
-            fn read_guest_span(&self, _: SpaceId, _: u64, _: &mut [u8]) -> Option<usize> {
-                None
-            }
-            fn write_guest_span(&mut self, _: SpaceId, _: u64, _: u32) -> bool {
-                true
-            }
-            fn write_u32(&mut self, _: u64, _: u32) -> Result<(), MemoryError> {
-                Ok(())
-            }
-            fn write_u64(&mut self, address: u64, value: u64) -> Result<(), MemoryError> {
-                self.ring[Self::index(address)] = value;
-                Ok(())
-            }
-            fn read_guest(&self, address: u64, out: &mut [u8]) -> usize {
-                out.copy_from_slice(&self.ring[Self::index(address)].to_le_bytes());
-                out.len()
-            }
-            fn fence_value(&self, _: u64) -> Result<u64, MemoryError> {
-                Ok(0)
-            }
-        }
-
-        fn cleared(ring: [u64; RING_ENTRIES as usize], entries: u32, end: u32) -> Vec<u64> {
-            let mut host = RingHost { ring: ring.to_vec() };
-            NvidiaBackend::<FakeRm>::clear_zero_extended_bases(
-                &mut host,
-                SpaceId(1),
-                RING,
-                RING_ENTRIES,
-                entries,
-                end,
-            );
-            host.ring
-        }
-
-        #[test]
-        fn a_zero_extended_base_on_a_guests_ring_is_zeroed_where_it_lies() {
-            let work = ring_entry(COMMANDS, 27);
-            let ring = [0, 0, ZERO_EXTENDED_BASE, work, 0, 0, 0, 0];
-            assert_eq!(cleared(ring, 2, 4), [0, 0, 0, work, 0, 0, 0, 0]);
-        }
-
-        #[test]
-        fn only_this_submissions_entries_on_a_ring_are_looked_at() {
-            let work = ring_entry(COMMANDS, 27);
-            let ring = [0, ZERO_EXTENDED_BASE, work, work, ZERO_EXTENDED_BASE, 0, 0, 0];
-            assert_eq!(cleared(ring, 2, 4), ring);
-        }
-
-        #[test]
-        fn a_submission_that_wraps_the_ring_is_cleared_on_both_sides() {
-            let work = ring_entry(COMMANDS, 27);
-            let ring = [ZERO_EXTENDED_BASE, work, 0, 0, 0, 0, work, ZERO_EXTENDED_BASE];
-            assert_eq!(cleared(ring, 4, 2), [0, work, 0, 0, 0, 0, work, 0]);
-        }
-
-        #[test]
-        fn another_base_stays_on_a_ring_for_the_channel_to_refuse() {
-            let ring = [ANOTHER_EXTENDED_BASE, ring_entry(COMMANDS, 27), 0, 0, 0, 0, 0, 0];
-            assert_eq!(cleared(ring, 2, 2), ring);
-        }
-
-        /// The guest's ring after a first submission of a zero extended base and one entry of
-        /// commands, at positions 1 and 2. The prelude takes the place before them.
-        fn ring_after_a_submission(mut backend: NvidiaBackend<FakeRm>) -> Vec<u64> {
-            let ring = vec![0, ZERO_EXTENDED_BASE, ring_entry(COMMANDS, 27), 0, 0, 0, 0, 0];
-            let mut host = RingHost { ring };
-            let space = backend.create_address_space(&[GPU_RANGE]).unwrap();
-            let mut private = vec![0; SMALLEST_PRIVATE_DATA];
-            private[ENTRIES..ENTRIES + 4].copy_from_slice(&2u32.to_le_bytes());
-            private[RING_END..RING_END + 4].copy_from_slice(&3u32.to_le_bytes());
-            private[RING_ADDRESS..RING_ADDRESS + 8].copy_from_slice(&RING.to_le_bytes());
-            let started =
-                backend.start_work(&mut host, &Work { space, node: GRAPHICS_NODE, ..work(&private) });
-            assert_eq!(started, WorkStart::Started { doorbell: 3, work: 2 });
-            host.ring
-        }
-
-        #[test]
-        fn a_submission_on_a_ring_has_lost_its_zero_extended_base_on_ampere_when_it_starts() {
-            let backend = start_on_card(FakeRm::new(), &FAKE_AMPERE, FAKE_AMPERE.device as u16);
-            let ring = ring_after_a_submission(backend.map_err(|refusal| refusal.0).unwrap());
-            assert_eq!(ring[1..3], [0, ring_entry(COMMANDS, 27)]);
-        }
-
-        #[test]
-        fn a_submission_on_a_ring_keeps_its_extended_base_on_blackwell() {
-            let ring = ring_after_a_submission(fake_backend(FakeRm::new()));
-            assert_eq!(ring[1..3], [ZERO_EXTENDED_BASE, ring_entry(COMMANDS, 27)]);
-        }
-    }
-
-    mod moves {
-        use super::*;
-        use crate::fake_guest::fake_backend;
-        use crate::rm::classes::CONTROL_DEFERRED_API;
-        use crate::rm::fake::{Call, FakeRm};
-        use guesthouse_backend::{Backend, GpuRange, MemoryId, SharedSpan};
-        use std::cell::Cell;
-
-        const QUEUE: u32 = 1;
-        /// The pretend card's graphics node, whose channels can move.
-        const GRAPHICS_NODE: u32 = 0;
-        const GPU_RANGE: GpuRange = GpuRange { start: 0x1_0000_0000, end: 0x2_0000_0000 };
-        const OLD_RING: u64 = 0x1_0010_0000;
-        const OLD_RING_BYTES: u64 = 0x1000;
-        const NEW_RING: u64 = 0x1_0020_0000;
-        const NEW_RING_BYTES: u64 = 0x8_0000;
-        const NEW_RING_ENTRIES: u32 = (NEW_RING_BYTES / ENTRY_SIZE as u64) as u32;
-        const CHANNEL_AREA: u64 = 0x1_0040_0000;
-        const MOVE: u32 = 0xC1D0_4242;
-        const FENCE: u64 = 0x9000;
-        /// The fence value the move submission signals.
-        const MOVED: u64 = 2;
-        /// Long enough for the guest's driver's move submission, with its move handle.
-        const MOVE_PRIVATE_DATA: usize = 0x118;
-
-        /// Plays a guest whose rings are in shared pages at their own addresses, and keeps every
-        /// 64-bit write.
-        struct MoveHost {
-            fence: Cell<Result<u64, MemoryError>>,
-            writes: Vec<(u64, u64)>,
-        }
-
-        impl MoveHost {
-            fn new() -> Self {
-                Self { fence: Cell::new(Ok(0)), writes: Vec::new() }
-            }
-        }
-
-        impl HostServices for MoveHost {
-            fn take_gpu_addresses(
-                &mut self,
-                _: u64,
-                _: u64,
-            ) -> Result<u64, guesthouse_backend::BackendError> {
-                Ok(CHANNEL_AREA)
-            }
-            fn read_at_gpu_address(&self, _: SpaceId, _: u64, _: &mut [u8]) -> Option<usize> {
-                None
-            }
-            fn shared_span(&self, _: SpaceId, address: u64) -> Option<SharedSpan> {
-                let length = match address {
-                    OLD_RING => OLD_RING_BYTES,
-                    NEW_RING => NEW_RING_BYTES,
-                    _ => return None,
-                };
-                Some(SharedSpan { guest_address: address, offset_in_mapping: 0, mapping_length: length })
-            }
-            fn guest_span(&self, _: SpaceId, _: u64) -> Option<guesthouse_backend::GuestSpan> {
-                None
-            }
-            fn read_guest_span(&self, _: SpaceId, _: u64, _: &mut [u8]) -> Option<usize> {
-                None
-            }
-            fn write_guest_span(&mut self, _: SpaceId, _: u64, _: u32) -> bool {
-                true
-            }
-            fn write_u32(&mut self, _: u64, _: u32) -> Result<(), MemoryError> {
-                Ok(())
-            }
-            fn write_u64(&mut self, address: u64, value: u64) -> Result<(), MemoryError> {
-                self.writes.push((address, value));
-                Ok(())
-            }
-            fn read_guest(&self, _: u64, _: &mut [u8]) -> usize {
-                0
-            }
-            fn fence_value(&self, _: u64) -> Result<u64, MemoryError> {
-                let value = self.fence.replace(Ok(0));
-                self.fence.set(value);
-                value
-            }
-        }
-
-        fn submission(ring: u64, entries: u32, end: u32, handle: u32) -> Vec<u8> {
-            let mut private = vec![0; MOVE_PRIVATE_DATA];
-            private[ENTRIES..ENTRIES + 4].copy_from_slice(&entries.to_le_bytes());
-            private[RING_END..RING_END + 4].copy_from_slice(&end.to_le_bytes());
-            private[RING_ADDRESS..RING_ADDRESS + 8].copy_from_slice(&ring.to_le_bytes());
-            private[MOVE_HANDLE..MOVE_HANDLE + 4].copy_from_slice(&handle.to_le_bytes());
-            private
-        }
-
-        fn ring_work(space: SpaceId, private: &[u8], fence_value: u64) -> Work<'_> {
-            Work { space, queue: QUEUE, node: GRAPHICS_NODE, fence: FENCE, fence_value, ..work(private) }
-        }
-
-        /// A backend with a queue running on the old ring up to entry 3, and the new ring asked for.
-        fn on_old_ring(host: &mut MoveHost) -> (NvidiaBackend<FakeRm>, SpaceId) {
-            let mut backend = fake_backend(FakeRm::new());
-            let space = backend.create_address_space(&[GPU_RANGE]).unwrap();
-            let first = submission(OLD_RING, 2, 3, 0);
-            let started = backend.start_work(host, &ring_work(space, &first, 1));
-            assert_eq!(started, WorkStart::Started { doorbell: 3, work: 2 });
-            backend.ring_moves.answered(MemoryId(0x77), MOVE, NEW_RING_BYTES);
-            backend.ring_moves.mapped(space, MemoryId(0x77), NEW_RING);
-            (backend, space)
-        }
-
-        /// Adds the submission that names the new ring and still ends on the old one, at 6.
-        fn moving(host: &mut MoveHost) -> (NvidiaBackend<FakeRm>, SpaceId) {
-            let (mut backend, space) = on_old_ring(host);
-            let private = submission(NEW_RING, 3, 6, MOVE);
-            let started = backend.start_work(host, &ring_work(space, &private, MOVED));
-            assert_eq!(started, WorkStart::Started { doorbell: 6, work: 3 });
-            backend.ring(QUEUE, 6);
-            (backend, space)
-        }
-
-        fn queue(backend: &NvidiaBackend<FakeRm>) -> &LiveQueue {
-            &backend.queues[&QUEUE]
-        }
-
-        #[test]
-        fn the_submission_naming_a_new_ring_registers_the_move_and_runs_on_the_old_one() {
-            let mut host = MoveHost::new();
-            let (backend, _) = moving(&mut host);
-            let registered = backend.device.rm.calls.iter().any(|call| {
-                matches!(call, Call::Control { command, params, .. }
-                    if *command == CONTROL_DEFERRED_API && word(params, 0) == MOVE)
-            });
-            assert!(registered, "the move went to the deferred API object");
-            let pending = queue(&backend).pending_move.expect("a move is pending");
-            assert_eq!((pending.ring_address, pending.ring_entries), (NEW_RING, NEW_RING_ENTRIES));
-            assert_eq!((pending.fence, pending.reached), (FENCE, MOVED));
-            assert_eq!(backend.queue_ring(QUEUE), Some(OLD_RING));
-            assert_eq!(queue(&backend).position, Some(6));
-        }
-
-        #[test]
-        fn later_work_waits_for_the_move_and_stores_no_doorbell() {
-            let mut host = MoveHost::new();
-            let (mut backend, space) = moving(&mut host);
-            host.fence.set(Ok(MOVED - 1));
-            let doorbells = backend.device.rm.doorbells().len();
-            let next = submission(NEW_RING, 2, 3, 0);
-            let started = backend.start_work(&mut host, &ring_work(space, &next, MOVED + 1));
-            assert_eq!(started, WorkStart::Busy);
-            assert_eq!(backend.device.rm.doorbells().len(), doorbells);
-            assert_eq!(backend.queue_ring(QUEUE), Some(OLD_RING));
-            assert_eq!(queue(&backend).position, Some(6));
-            assert!(queue(&backend).pending_move.is_some());
-        }
-
-        #[test]
-        fn once_the_move_retires_the_queue_counts_on_the_new_ring_from_one() {
-            let mut host = MoveHost::new();
-            let (mut backend, _) = moving(&mut host);
-            host.fence.set(Ok(MOVED));
-            assert_eq!(backend.settle_move(&host, QUEUE, Instant::now()), Ok(()));
-            assert_eq!(queue(&backend).position, Some(FIRST_POSITION_ON_NEW_RING));
-            assert_eq!(backend.queue_ring(QUEUE), Some(NEW_RING));
-            let QueueChannel::Ring { channel, .. } = &queue(&backend).channel else {
-                panic!("a ring channel")
-            };
-            assert_eq!(channel.ring_entries(), NEW_RING_ENTRIES);
-            assert_eq!(queue(&backend).pending_move, None);
-        }
-
-        #[test]
-        fn the_next_submission_after_the_move_starts_on_the_new_ring() {
-            let mut host = MoveHost::new();
-            let (mut backend, space) = moving(&mut host);
-            host.fence.set(Ok(MOVED));
-            let next = submission(NEW_RING, 2, 3, 0);
-            let started = backend.start_work(&mut host, &ring_work(space, &next, MOVED + 1));
-            assert_eq!(started, WorkStart::Started { doorbell: 3, work: 2 });
-            assert_eq!(queue(&backend).position, Some(3));
-            assert_eq!(backend.queue_ring(QUEUE), Some(NEW_RING));
-        }
-
-        #[test]
-        fn a_move_that_never_retires_fails_the_queue_after_its_time() {
-            let mut host = MoveHost::new();
-            let (mut backend, _) = moving(&mut host);
-            let soon = Instant::now() + MOVE_TIMEOUT / 2;
-            assert_eq!(backend.settle_move(&host, QUEUE, soon), Err(WorkStart::Busy));
-            let late = Instant::now() + MOVE_TIMEOUT + Duration::from_secs(1);
-            assert_eq!(backend.settle_move(&host, QUEUE, late), Err(WorkStart::QueueFailed));
-            assert_eq!(queue(&backend).pending_move, None);
-        }
-
-        #[test]
-        fn a_fence_that_cant_be_read_fails_the_move_at_once() {
-            let mut host = MoveHost::new();
-            let (mut backend, _) = moving(&mut host);
-            host.fence.set(Err(MemoryError::Outside(FENCE)));
-            assert_eq!(backend.settle_move(&host, QUEUE, Instant::now()), Err(WorkStart::QueueFailed));
-        }
-
-        #[test]
-        fn a_move_naming_another_handle_fails_the_queue() {
-            let mut host = MoveHost::new();
-            let (mut backend, space) = on_old_ring(&mut host);
-            let private = submission(NEW_RING, 3, 6, MOVE + 1);
-            let started = backend.start_work(&mut host, &ring_work(space, &private, MOVED));
-            assert_eq!(started, WorkStart::QueueFailed);
-            assert_eq!(queue(&backend).pending_move, None);
-        }
-
-        #[test]
-        fn a_move_to_a_ring_nobody_asked_for_fails_the_queue() {
-            let mut host = MoveHost::new();
-            let mut backend = fake_backend(FakeRm::new());
-            let space = backend.create_address_space(&[GPU_RANGE]).unwrap();
-            let first = submission(OLD_RING, 2, 3, 0);
-            backend.start_work(&mut host, &ring_work(space, &first, 1));
-            let private = submission(NEW_RING, 3, 6, MOVE);
-            let started = backend.start_work(&mut host, &ring_work(space, &private, MOVED));
-            assert_eq!(started, WorkStart::QueueFailed);
-        }
-
-        #[test]
-        fn a_short_submission_leaves_the_rest_of_the_ring_stale() {
-            let kept = |entries: u32| 8192 - entries - UNFINISHED_ENTRIES_LIMIT as u32;
-            assert_eq!(NvidiaBackend::<FakeRm>::stale_entries(8192, 3), kept(3));
-            assert_eq!(NvidiaBackend::<FakeRm>::stale_entries(8192, 100), kept(100));
-        }
-
-        #[test]
-        fn a_submission_longer_than_what_is_left_leaves_nothing_stale() {
-            assert_eq!(NvidiaBackend::<FakeRm>::stale_entries(8192, 8043), 0);
-            assert_eq!(NvidiaBackend::<FakeRm>::stale_entries(8192, 4192), 0);
-            assert_eq!(NvidiaBackend::<FakeRm>::stale_entries(8192, 4191), 1);
-        }
-
-        #[test]
-        fn the_stale_count_never_underflows() {
-            assert_eq!(NvidiaBackend::<FakeRm>::stale_entries(8192, 9000), 0);
-            assert_eq!(NvidiaBackend::<FakeRm>::stale_entries(512, 3), 0);
-            assert_eq!(NvidiaBackend::<FakeRm>::stale_entries(0, 0), 0);
-        }
-
-        #[test]
-        fn clearing_entries_wraps_at_the_end_of_the_ring() {
-            let mut host = MoveHost::new();
-            NvidiaBackend::<FakeRm>::clear_entries(&mut host, SpaceId(1), OLD_RING, 8, 6, 4);
-            let at = |index: u64| OLD_RING + index * ENTRY_SIZE as u64;
-            assert_eq!(host.writes, [(at(6), 0), (at(7), 0), (at(0), 0), (at(1), 0)]);
-        }
-    }
-}
+mod tests;
