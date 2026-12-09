@@ -94,6 +94,35 @@ pub fn setting_row(title: &str, subtitle: &str, right: AnyElement, p: &Palette) 
         .child(div().flex_shrink_0().child(right))
 }
 
+/// `setting_row` with its control under the title, across the whole row: for choices whose number
+/// depends on the PC, as its network interfaces, which can wrap onto more lines. Beside the title
+/// they would wrap without the row growing, and the last line would hang off the card.
+pub fn setting_block(title: &str, subtitle: &str, below: AnyElement, p: &Palette) -> Div {
+    div()
+        .w_full()
+        .py(px(8.0))
+        .border_t_1()
+        .border_color(p.border)
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text)
+                        .child(title.to_string()),
+                )
+                .child(div().text_size(px(11.5)).text_color(p.subtext).child(subtitle.to_string())),
+        )
+        .child(below)
+}
+
 /// Styled button supporting Primary, Secondary, Danger, and Ghost tones.
 pub fn action_btn(
     id: impl Into<SharedString>,
@@ -313,10 +342,13 @@ pub(crate) fn masked_field_box(
         _ => value.to_string().into_any_element(),
     };
 
+    // Never shrunk: in a scrolling column, as the report's, a field that clips what is in it would
+    // otherwise shrink to its border, and there would be nothing to click or type in.
     div()
         .id(id.into())
         .w_full()
         .h(px(34.0))
+        .flex_shrink_0()
         .px(px(10.0))
         .rounded(px(7.0))
         .bg(p.surface0)

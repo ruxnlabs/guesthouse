@@ -8,7 +8,9 @@ use super::network::{
 };
 use super::placement::CardId;
 use super::{Cards, PageCx};
-use crate::components::{BtnKind, card, card_header, clickable_btn, setting_row, toggle_switch};
+use crate::components::{
+    BtnKind, card, card_header, clickable_btn, setting_block, setting_row, toggle_switch,
+};
 use crate::model::{TabId, UiAction};
 use crate::text_input::TextFieldId;
 use gpui::{AnyElement, Div, FontWeight, IntoElement, ParentElement, Styled, div, px};
@@ -119,7 +121,7 @@ fn network_card(network: &NetworkVm, cx: &PageCx) -> Div {
         let names = cx.choices("network-through", &through.names, through.chosen, edit, |n| {
             act(NetworkAction::ChooseThrough(n))
         });
-        card = card.child(setting_row(
+        card = card.child(setting_block(
             "Send Traffic Only Through",
             THROUGH_NOTE,
             names.into_any_element(),
