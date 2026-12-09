@@ -1,10 +1,9 @@
-//! The daemon's own copies: frames to the staging surface and into the frame ring, and an allocation's
-//! contents when it moves.
+//! The daemon's own copies: frames to the staging surface and into the frame ring. An allocation's
+//! contents when it moves go on the same channel, from `moving.rs`.
 
 use crate::channel::copy::{RING_ENTRIES, Rows, Tiled, TiledSide};
-use crate::channel::{AREA_SIZE, COPY_AREA_EXTRA, COPY_WINDOW, Channel, ChannelPlace, CopyChannel, Engine};
-use crate::rm::device::Mapping;
-use crate::rm::{Handle, Rm, RmError};
+use crate::channel::{AREA_SIZE, COPY_AREA_EXTRA, Channel, ChannelPlace, CopyChannel, Engine};
+use crate::rm::{Rm, RmError};
 use crate::{CHANNEL_ADDRESS_ALIGN, NvidiaBackend, memory_error};
 use guesthouse_backend::{
     BackendError, COPY_PIXEL_BYTES, HostServices, SlotCopy, SpaceId, StagingCopy, StagingStart, Status,
@@ -12,7 +11,6 @@ use guesthouse_backend::{
 };
 use std::time::Instant;
 
-const SMALL_PAGE: u64 = 0x1000;
 /// What a guest's 10-bit surfaces carry here, as a Direct3D 11 `R10G10B10A2` swap chain's do. The ring
 /// holds 8-bit pictures, and a plain copy can't narrow one.
 const SURFACE_COLOUR_10_BIT: u32 = 0x36;
@@ -83,8 +81,8 @@ pub struct Copier {
     /// The surface whose waiters the copy's releases wake, if one was made.
     pub(crate) wakes: Option<crate::wakes::Wakes>,
     pub(crate) channel: CopyChannel,
-    space: SpaceId,
-    area: u64,
+    pub(crate) space: SpaceId,
+    pub(crate) area: u64,
     /// True while a frame's copy is under way.
     running: bool,
     /// One retry on a new channel, as a fault in one app can take this channel with it, and every
@@ -170,7 +168,11 @@ impl<R: Rm> NvidiaBackend<R> {
     }
 
     /// The copy channel, made the first time something needs it.
-    fn copier(&mut self, host: &mut dyn HostServices, space: SpaceId) -> Result<&mut Copier, BackendError> {
+    pub(crate) fn copier(
+        &mut self,
+        host: &mut dyn HostServices,
+        space: SpaceId,
+    ) -> Result<&mut Copier, BackendError> {
         if self.copier.is_none() {
             let size = AREA_SIZE as u64 + COPY_AREA_EXTRA;
             let area = host.take_gpu_addresses(size, CHANNEL_ADDRESS_ALIGN)?;
@@ -240,7 +242,9 @@ impl<R: Rm> NvidiaBackend<R> {
             return;
         }
         let words = copier.channel.l2_invalidate();
-        copier.channel.start(&mut self.device, words);
+        // Not kept for a retry: its sequence isn't where a copy's is, and the submission it was for
+        // has gone ahead by the time a retry could run it.
+        copier.channel.start_once(&mut self.device, words);
         if !copier.channel.wait() {
             log::warn!("an L2 invalidate never finished: {}", copier.channel.state());
         }
@@ -324,10 +328,16 @@ impl<R: Rm> NvidiaBackend<R> {
         StagingStart::Running
     }
 
-    /// Replaces a dead channel, and runs its last batch again on the new one.
-    fn retry_copy(&mut self, host: &mut dyn HostServices) -> Result<(), RmError> {
-        let mut copier = self.copier.take().expect("a copy is running");
-        let mut words = std::mem::take(&mut copier.channel.last_words);
+    /// Closes the copy channel, which stops whatever it still had to run, and makes a new one in
+    /// the same place. Gives back the kept batches the old one never finished, for the caller to
+    /// run again or give up on. The old channel is closed even when the new one can't be made, and
+    /// then there is no copier until the next copy makes one.
+    pub(crate) fn replace_copy_channel(
+        &mut self,
+        host: &mut dyn HostServices,
+    ) -> Result<Vec<Vec<u32>>, RmError> {
+        let mut copier = self.copier.take().expect("a copy channel to replace");
+        let unfinished = copier.channel.take_unfinished();
         // The surface's unbinds name the channel, so they go while it still lives. Its page stays
         // mapped until the channel is closed, as a channel that timed out can still end its batch
         // late with a write to the slot, and that write must not land on an unmapped address.
@@ -345,15 +355,31 @@ impl<R: Rm> NvidiaBackend<R> {
         {
             log::warn!("closing the old surface: {error}");
         }
-        let (mut channel, wakes) = self.make_copy_channel(copier.area, copier.space, host)?;
+        let (channel, wakes) = self.make_copy_channel(copier.area, copier.space, host)?;
         copier.wakes = wakes;
-        channel.renumber(&mut words);
-        channel.start(&mut self.device, words);
-        self.copier = Some(Copier { channel, retried: true, running: true, ..copier });
-        Ok(())
+        self.copier = Some(Copier { channel, ..copier });
+        Ok(unfinished)
+    }
+
+    /// Runs kept batches again, in their order, on the channel there is now. Says whether there
+    /// were any.
+    pub(crate) fn run_again(&mut self, batches: Vec<Vec<u32>>) -> bool {
+        let Some(copier) = self.copier.as_mut() else { return false };
+        let any = !batches.is_empty();
+        for mut words in batches {
+            copier.channel.renumber(&mut words);
+            copier.channel.start(&mut self.device, words);
+        }
+        any
     }
 
     pub(crate) fn poll_copy(&mut self, host: &mut dyn HostServices, now: Instant) -> Option<Status> {
+        if std::mem::take(&mut self.copy_lost) {
+            if let Some(copier) = self.copier.as_mut() {
+                copier.running = false;
+            }
+            return Some(Status::UNSUCCESSFUL);
+        }
         let copier = self.copier.as_mut()?;
         if copier.channel.is_finished() {
             copier.running = false;
@@ -372,77 +398,29 @@ impl<R: Rm> NvidiaBackend<R> {
         // the guest's fault limit like work of its own: once for the copy, however it ends.
         self.faults.push_back(copier.space);
         log::warn!("the copy channel stopped answering, so it is being replaced");
-        match self.retry_copy(host) {
-            Ok(()) => {
-                let channel = &self.copier.as_ref().expect("made just above").channel;
-                log::warn!("the copy runs again on a new channel: {}", channel.state());
-                None
-            }
+        let unfinished = match self.replace_copy_channel(host) {
+            Ok(unfinished) => unfinished,
             Err(error) => {
                 log::warn!("no new copy channel: {error}");
-                Some(Status::UNSUCCESSFUL)
+                return Some(Status::UNSUCCESSFUL);
             }
+        };
+        let ran_again = self.run_again(unfinished);
+        let copier = self.copier.as_mut().expect("made just above");
+        copier.retried = true;
+        if !ran_again {
+            // What timed out was an invalidate's batch, and every copy kept ahead of it had ended.
+            log::warn!("no copy was left to run again, so the one under way had ended");
+            copier.running = false;
+            return Some(Status::SUCCESS);
         }
-    }
-
-    /// Copies what the GPU wrote into an allocation over to its new memory. The two windows hold
-    /// `COPY_WINDOW` bytes each, so a larger allocation goes over in pieces of that size, each
-    /// mapped at an offset into both memories. Dropping the rest would hand the guest zeroes where
-    /// its data was; a game's 128 MiB buffer lost that way took its device down as it started.
-    pub(crate) fn move_contents(
-        &mut self,
-        host: &mut dyn HostServices,
-        own_space: SpaceId,
-        from: Handle,
-        to: Handle,
-        size: u64,
-    ) -> Result<(), BackendError> {
-        let mut offset = 0;
-        while offset < size {
-            let piece = (size - offset).min(COPY_WINDOW);
-            if !self.move_piece(host, own_space, from, to, offset, piece)? {
-                log::warn!("a copy of {piece:#x} bytes at {offset:#x} of {size:#x} never finished");
-                break;
-            }
-            offset += piece;
-        }
-        Ok(())
-    }
-
-    /// One piece of a move, of at most `COPY_WINDOW` bytes from `offset` in both memories. Says
-    /// whether the copy finished.
-    fn move_piece(
-        &mut self,
-        host: &mut dyn HostServices,
-        own_space: SpaceId,
-        from: Handle,
-        to: Handle,
-        offset: u64,
-        size: u64,
-    ) -> Result<bool, BackendError> {
-        let area = self.copier(host, own_space)?.area;
-        let (window, source) = (area + AREA_SIZE as u64, area + AREA_SIZE as u64 + COPY_WINDOW);
-        let length = size.next_multiple_of(SMALL_PAGE);
-        let space = self.spaces.get(&own_space).ok_or_else(|| BackendError::new("no address space"))?.clone();
-        let map = Mapping { offset, length, small_pages: true, ..Mapping::default() };
-        self.device.map(&space, &Mapping { memory: to, address: window, ..map }).map_err(memory_error)?;
-        if let Err(error) = self.device.map(&space, &Mapping { memory: from, address: source, ..map }) {
-            // The window is one place, so a mapping left in it would stop every later move.
-            self.device.unmap(&space, to, window, length).map_err(memory_error)?;
-            return Err(memory_error(error));
-        }
-        let copier = self.copier.as_mut().expect("made above");
-        let words = copier.channel.bytes(source, window, size as u32);
-        copier.channel.start(&mut self.device, words);
-        let finished = copier.channel.wait();
-        self.device.unmap(&space, from, source, length).map_err(memory_error)?;
-        self.device.unmap(&space, to, window, length).map_err(memory_error)?;
-        Ok(finished)
+        log::warn!("the copy runs again on a new channel: {}", copier.channel.state());
+        None
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::channel::CopyChannel;
     use crate::profile::{BLACKWELL, HOST_615};
@@ -463,7 +441,7 @@ mod tests {
         CopyChannel::new(channel.unwrap())
     }
 
-    fn slot_copy(tiling: Option<u32>) -> SlotCopy {
+    pub(crate) fn slot_copy(tiling: Option<u32>) -> SlotCopy {
         let source = SurfaceShape {
             width: 100,
             height: 50,
@@ -724,11 +702,11 @@ mod tests {
         assert_eq!(NvidiaBackend::<FakeRm>::slot_batch_for(&mut channel(), &copy), None);
     }
 
-    const AREA: u64 = 0x800_0000;
+    pub(crate) const AREA: u64 = 0x800_0000;
 
     /// Places for the copy channel and whatever it needs, handed out one after another as the host
     /// does, as a copy asks for no more of the host.
-    struct AreaOnly(u64);
+    pub(crate) struct AreaOnly(pub(crate) u64);
 
     impl HostServices for AreaOnly {
         fn take_gpu_addresses(&mut self, size: u64, _: u64) -> Result<u64, BackendError> {
@@ -763,57 +741,6 @@ mod tests {
         fn fence_value(&self, _: u64) -> Result<u64, guesthouse_backend::MemoryError> {
             Ok(0)
         }
-    }
-
-    #[test]
-    fn a_move_that_cannot_map_its_source_leaves_no_window_behind() {
-        use guesthouse_backend::{Backend, GpuRange};
-        let window = AREA + AREA_SIZE as u64;
-        let mut rm = FakeRm::new();
-        rm.refuse_map_at = Some(window + COPY_WINDOW);
-        let mut backend = crate::fake_guest::fake_backend(rm);
-        let range = GpuRange { start: 0x400_0000, end: 0x1_0000_0000 };
-        let space = backend.create_address_space(&[range]).unwrap();
-        let (from, _) = backend.allocate_video_memory(0x1000, guesthouse_backend::MemoryKind::PLAIN).unwrap();
-        let (to, _) = backend.allocate_video_memory(0x1000, guesthouse_backend::MemoryKind::PLAIN).unwrap();
-        let moved = backend.preserve_contents(&mut AreaOnly(AREA), space, from, to, 0x1000);
-        assert!(moved.is_err());
-        assert_eq!(backend.device().rm.memory_at(window), None);
-    }
-
-    #[test]
-    fn a_move_over_one_window_goes_in_pieces_and_keeps_all_of_it() {
-        use guesthouse_backend::{Backend, GpuRange};
-        let mut rm = FakeRm::new();
-        rm.engine.running = true;
-        let mut backend = crate::fake_guest::fake_backend(rm);
-        let range = GpuRange { start: 0x400_0000, end: 0x1_0000_0000 };
-        let space = backend.create_address_space(&[range]).unwrap();
-        // Marathon's was 0x8000000; this one also leaves a short last piece.
-        let size = 2 * COPY_WINDOW + 0x2000;
-        let kind = guesthouse_backend::MemoryKind::PLAIN;
-        let (from, _) = backend.allocate_video_memory(size, kind).unwrap();
-        let (to, _) = backend.allocate_video_memory(size, kind).unwrap();
-        backend.preserve_contents(&mut AreaOnly(AREA), space, from, to, size).unwrap();
-        let rm = &backend.device().rm;
-        let widths: Vec<u64> = rm.engine.copies.iter().map(|copy| u64::from(copy.width)).collect();
-        assert_eq!(widths, [COPY_WINDOW, COPY_WINDOW, 0x2000]);
-        assert!(rm.engine.faults.is_empty(), "{:?}", rm.engine.faults);
-        let offsets = |memory: crate::rm::Handle| -> Vec<u64> {
-            rm.calls
-                .iter()
-                .filter_map(|call| match call {
-                    crate::rm::fake::Call::MapDma(map) if map.memory == memory => Some(map.offset),
-                    _ => None,
-                })
-                .collect()
-        };
-        let pieces = [0, COPY_WINDOW, 2 * COPY_WINDOW];
-        assert_eq!(offsets(crate::handle_of(from)), pieces);
-        assert_eq!(offsets(crate::handle_of(to)), pieces);
-        let window = AREA + AREA_SIZE as u64;
-        assert_eq!(rm.memory_at(window), None);
-        assert_eq!(rm.memory_at(window + COPY_WINDOW), None);
     }
 
     #[test]
