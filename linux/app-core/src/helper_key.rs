@@ -188,6 +188,7 @@ mod tests {
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::os::unix::fs::PermissionsExt;
     use std::thread;
+    use std::time::{Duration, Instant};
 
     const KEY: &str = "0123456789abcdef0123456789abcdef";
 
@@ -228,6 +229,12 @@ mod tests {
         let other = fs::File::open(scratch.path("notes/files.key.lock")).unwrap();
         assert!(flock(&other, FlockOperation::NonBlockingLockExclusive).is_err(), "another start waits");
         drop(held);
+        // A lock belongs to the open file, and a child that another test forks has a copy of every file
+        // this process has open until it runs its program, so the lock can outlive the drop by that much.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while flock(&other, FlockOperation::NonBlockingLockExclusive).is_err() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
         assert!(flock(&other, FlockOperation::NonBlockingLockExclusive).is_ok());
     }
 
