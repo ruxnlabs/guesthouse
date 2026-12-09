@@ -96,10 +96,13 @@ pub fn attach(app: &mut App, machine: &Machine, id: &str) {
         let commands = device.access_command();
         app.areas.devices.question = Some((machine.id.clone(), Asked::RootStep { body, commands }));
     } else if device.roles.is_empty() {
-        change(app, machine, device, true);
+        return change(app, machine, device, true);
     } else {
         app.areas.devices.question = Some((machine.id.clone(), Asked::AttachInUse(device)));
     }
+    // The question is the USB card's last row, and the card is the Hardware page's last: scrolled to,
+    // or it lands below the window and Attach looks like it did nothing (issue 872).
+    app.page_to_end += 1;
 }
 
 pub fn detach(app: &mut App, machine: &Machine, id: &str) {
