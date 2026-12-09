@@ -38,21 +38,90 @@ $drops = @{}
 
 $code = @'
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
 public static class GhVioPort {
     const uint GENERIC_READ = 0x80000000;
     const uint GENERIC_WRITE = 0x40000000;
     const uint OPEN_EXISTING = 3;
+    const uint FILE_FLAG_OVERLAPPED = 0x40000000;
+    const int ERROR_CANT_WAIT = 554;
+    const int ERROR_OPERATION_ABORTED = 995;
+    const int ERROR_NO_SYSTEM_RESOURCES = 1450;
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CancelIoEx(SafeFileHandle handle, IntPtr overlapped);
+
+    static int Win32Error(IOException e) { return e.HResult & 0xFFFF; }
 
     public static FileStream Open(string path) {
-        var h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+        var h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero);
         if (h.IsInvalid) throw new IOException("virtio-serial open failed: " + Marshal.GetLastWin32Error());
-        return new FileStream(h, FileAccess.ReadWrite);
+        return new FileStream(h, FileAccess.ReadWrite, 1, true);
+    }
+
+    public static string ReadLine(FileStream port, List<byte> pending, int probeMs) {
+        var buf = new byte[65536];
+        while (true) {
+            int nl = pending.IndexOf((byte)'\n');
+            if (nl >= 0) {
+                var lineBytes = pending.GetRange(0, nl).ToArray();
+                pending.RemoveRange(0, nl + 1);
+                return Encoding.UTF8.GetString(lineBytes).TrimEnd('\r');
+            }
+            if (pending.Count > 1048576) throw new IOException("guest agent request line too long");
+            IAsyncResult ar;
+            try {
+                ar = port.BeginRead(buf, 0, buf.Length, null, null);
+            } catch (IOException e) {
+                int code = Win32Error(e);
+                if (code == ERROR_NO_SYSTEM_RESOURCES || code == ERROR_CANT_WAIT) { Thread.Sleep(150); continue; }
+                throw;
+            }
+            bool done = ar.AsyncWaitHandle.WaitOne(probeMs);
+            if (!done) CancelIoEx(port.SafeFileHandle, IntPtr.Zero);
+            int n = 0;
+            try {
+                n = port.EndRead(ar);
+            } catch (OperationCanceledException) {
+                n = 0;
+            } catch (IOException e) {
+                int code = Win32Error(e);
+                if (code == ERROR_OPERATION_ABORTED) n = 0;
+                else if (code == ERROR_NO_SYSTEM_RESOURCES || code == ERROR_CANT_WAIT) { Thread.Sleep(150); continue; }
+                else throw;
+            }
+            if (n == 0) {
+                if (done) throw new IOException("virtio-serial port closed");
+                continue;
+            }
+            for (int i = 0; i < n; i++) pending.Add(buf[i]);
+        }
+    }
+
+    public static void WriteLine(FileStream port, string text) {
+        var bytes = Encoding.UTF8.GetBytes(text + "\n");
+        var sw = Stopwatch.StartNew();
+        int at = 0;
+        while (at < bytes.Length) {
+            int chunk = Math.Min(32768, bytes.Length - at);
+            try {
+                port.Write(bytes, at, chunk);
+                at += chunk;
+            } catch (IOException e) {
+                if (Win32Error(e) != ERROR_CANT_WAIT || sw.ElapsedMilliseconds >= 5000) throw;
+                Thread.Sleep(50);
+            }
+        }
+        port.Flush();
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -78,7 +147,7 @@ public static class GhVioPort {
         IntPtr ptr; uint count;
         if (!WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out ptr, out count)) return "";
         try {
-            var sb = new System.Text.StringBuilder();
+            var sb = new StringBuilder();
             int sz = Marshal.SizeOf(typeof(WTS_SESSION_INFO));
             for (uint i = 0; i < count; i++) {
                 var row = (WTS_SESSION_INFO)Marshal.PtrToStructure(IntPtr.Add(ptr, (int)(i * sz)), typeof(WTS_SESSION_INFO));
@@ -89,7 +158,37 @@ public static class GhVioPort {
     }
 }
 '@
-try { Add-Type -TypeDefinition $code -Language CSharp } catch {}
+$logPath = 'C:\ProgramData\Guesthouse\agent.log'
+function Write-AgentLog([string]$msg) {
+    try {
+        if ((Test-Path $logPath) -and ((Get-Item $logPath).Length -gt 262144)) {
+            $tail = (Get-Content -Raw -ErrorAction SilentlyContinue $logPath)
+            if ($tail -and $tail.Length -gt 65536) {
+                Set-Content -Path $logPath -Value $tail.Substring($tail.Length - 65536) -Encoding UTF8
+            }
+        }
+        $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        Add-Content -Path $logPath -Value "[$ts] $msg" -Encoding UTF8
+    } catch {}
+}
+
+function Get-RuxnDriverVersion {
+    try {
+        $vc = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object {
+            $_.PNPDeviceID -like 'PCI\VEN_106B&DEV_EEEE*'
+        } | Select-Object -First 1
+        if ($vc -and $vc.DriverVersion) { return [string]$vc.DriverVersion }
+        $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+        $hit = Get-ChildItem $key -ErrorAction SilentlyContinue | ForEach-Object {
+            Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+        } | Where-Object { $_.MatchingDeviceId -like 'pci\ven_106b&dev_eeee*' -and $_.DriverVersion } |
+            Sort-Object PSChildName -Descending | Select-Object -First 1
+        if ($hit -and $hit.DriverVersion) { return [string]$hit.DriverVersion }
+    } catch {}
+    return ''
+}
+
+try { Add-Type -TypeDefinition $code -Language CSharp } catch { Write-AgentLog ("Add-Type: " + $_.Exception.Message) }
 
 function Active-DesktopDir {
     try {
@@ -107,7 +206,12 @@ function Active-DesktopDir {
 function Handle-Request($req) {
     $op = [string]$req.op
     switch ($op) {
-        'hello' { return @{ ok = $true; guest = 'windows'; version = 1 } }
+        'hello' {
+            $drv = Get-RuxnDriverVersion
+            $r = @{ ok = $true; guest = 'windows'; version = 1 }
+            if ($drv) { $r['driver_version'] = $drv }
+            return $r
+        }
         'logs' {
             $out = @()
             foreach ($p in @('C:\Windows\Temp\guesthouse-driver.log', 'C:\ProgramData\Guesthouse\agent.log')) {
@@ -209,20 +313,22 @@ function Handle-Request($req) {
             return @{ ok = $true }
         }
         'list_scan_exclusions' {
-            $current = @((Get-MpPreference -ErrorAction SilentlyContinue).ExclusionPath)
+            $current = @((Get-MpPreference -ErrorAction SilentlyContinue).ExclusionPath | Where-Object { $_ })
             return @{ ok = $true; folders = $current }
         }
         default { return @{ ok = $false; error = "Unknown operation: $op" } }
     }
 }
 
+Write-AgentLog 'agent starting'
 while ($true) {
+    $stream = $null
     try {
         $stream = [GhVioPort]::Open($portName)
-        $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
-        $writer = New-Object System.IO.StreamWriter($stream, (New-Object System.Text.UTF8Encoding($false)))
-        $writer.AutoFlush = $true
-        while ($null -ne ($line = $reader.ReadLine())) {
+        $pending = New-Object 'System.Collections.Generic.List[byte]'
+        Write-AgentLog 'port opened'
+        while ($true) {
+            $line = [GhVioPort]::ReadLine($stream, $pending, 500)
             if (-not $line.Trim()) { continue }
             $resp = try {
                 $obj = ConvertFrom-Json $line
@@ -230,10 +336,11 @@ while ($true) {
             } catch {
                 @{ ok = $false; error = $_.Exception.Message }
             }
-            $writer.WriteLine((ConvertTo-Json $resp -Compress))
+            [GhVioPort]::WriteLine($stream, (ConvertTo-Json $resp -Depth 6 -Compress))
         }
     } catch {
-        Start-Sleep -Seconds 2
+        Write-AgentLog ("port loop error: " + $_.Exception.Message)
+        Start-Sleep -Seconds 1
     } finally {
         if ($stream) { try { $stream.Dispose() } catch {} }
     }
