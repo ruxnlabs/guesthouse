@@ -864,6 +864,7 @@ impl App {
                 let mut m = self.build_model();
                 m.should_close = true;
                 let _ = updates.send(m);
+                self.shell.request_redraw();
                 break;
             }
             if dirty {

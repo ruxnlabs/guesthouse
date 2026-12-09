@@ -137,6 +137,8 @@ impl GuesthouseView {
         let mut next = self.tidy_model(next);
         if next.should_close {
             window.remove_window();
+            #[cfg(target_os = "macos")]
+            cx.quit();
             return false;
         }
         let prev_active_field = self.active_field;
