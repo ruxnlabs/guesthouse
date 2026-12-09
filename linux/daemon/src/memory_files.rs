@@ -10,7 +10,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -101,6 +101,8 @@ fn size(file: &File, path: &Path, bytes: u64, claim: bool) -> io::Result<()> {
     if !claim {
         return Ok(());
     }
+    // What the huge pages didn't cover is claimed the plain way, which also names what went wrong.
+    let _ = fill_huge(file.as_fd(), bytes);
     // SAFETY: the descriptor is open for as long as `file` is, and the call touches nothing else.
     let done = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, bytes as libc::off_t) };
     match done {
@@ -112,6 +114,34 @@ fn size(file: &File, path: &Path, bytes: u64, claim: bool) -> io::Result<()> {
             Some(libc::EOPNOTSUPP) => Err(failed(path, "this file system can't reserve space for a file.")),
             _ => Err(failed(path, &format!("{} could not be reserved.", size_text(bytes)))),
         },
+    }
+}
+
+/// Fills a shared memory file with pages, huge ones where the host has them to give: it writes
+/// through a mapping that asks for them. QEMU asks too, on its own mapping, but a page that already
+/// exists stays the size it was made, and `fallocate` makes them all small. A host that can't do
+/// this (a kernel before 5.14, no room) says so, and the caller's plain claim covers the rest.
+pub fn fill_huge(file: BorrowedFd<'_>, bytes: u64) -> io::Result<()> {
+    let length = usize::try_from(bytes).map_err(io::Error::other)?;
+    // SAFETY: a new shared mapping at an address the kernel picks. Nothing reads or writes through
+    // it here, and it is unmapped before this returns.
+    unsafe {
+        let at = libc::mmap(
+            std::ptr::null_mut(),
+            length,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        );
+        if at == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let filled = libc::madvise(at, length, libc::MADV_HUGEPAGE) == 0
+            && libc::madvise(at, length, libc::MADV_POPULATE_WRITE) == 0;
+        let error = io::Error::last_os_error();
+        libc::munmap(at, length);
+        if filled { Ok(()) } else { Err(error) }
     }
 }
 

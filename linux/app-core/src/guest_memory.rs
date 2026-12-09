@@ -5,18 +5,25 @@
 //! out of memory later, when the GPU has pinned what it has and nothing can be swapped to make room.
 //! All of it is claimed now instead, which takes about a second for 16 GiB, and a VM either has it or
 //! doesn't start. The window is only sized: it fills as far as the guest's locked allocations go.
+//!
+//! The claim goes through a mapping that asks for huge pages, where the host gives them to shared
+//! memory on request (`transparent_hugepage/shmem_enabled` at `advise` or wider). QEMU asks for them
+//! on its own mapping, but a page that already exists stays the size it was made, and a claim by
+//! `fallocate` makes them all small. A guest on small pages pays for it in every memory-heavy
+//! thread: each miss of the CPU's address cache walks two page tables.
 
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::host::{GIB, available_ram, fits_now, short_now};
 use guesthouse_daemon::guest_memory::WINDOW_SIZE;
 use guesthouse_daemon::handover::{self, Part};
+use guesthouse_daemon::memory_files::fill_huge;
 use guesthouse_daemon::slot::Slot;
 use rustix::fs::{
     FallocateFlags, MemfdFlags, SealFlags, fallocate, fcntl_add_seals, ftruncate, memfd_create,
 };
 use rustix::io::{Errno, fcntl_dupfd_cloexec};
-use std::os::fd::{OwnedFd, RawFd};
+use std::os::fd::{AsFd, OwnedFd, RawFd};
 use std::process::Command;
 
 /// The window's size, which QEMU is told too.
@@ -49,6 +56,9 @@ impl GuestMemory {
             return Err(Failure(short));
         }
         let memory = Self::sized(context, slot, ram_bytes)?;
+        // What the huge pages didn't cover, or all of it where they can't be asked for, is claimed
+        // the plain way, which also names the reason when there is no room.
+        let _ = fill_huge(memory.ram.as_fd(), ram_bytes);
         fallocate(&memory.ram, FallocateFlags::empty(), 0, ram_bytes).map_err(|error| match error {
             Errno::NOMEM | Errno::NOSPC => Failure(short_now(ram_bytes, available_ram(context))),
             other => Failure(format!("The VM's memory could not be reserved: {other}")),
