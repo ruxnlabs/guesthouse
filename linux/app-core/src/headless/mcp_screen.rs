@@ -5,7 +5,8 @@
 //! setups before framebuffer handoff). Dispatches MCP input actions to `forwarded-input.sock`
 //! (evdev lines) or QMP `input-send-event`.
 
-use super::mcp_frames::{FrameClient, GrabError};
+use super::mcp_forwarded::ForwardedScreen;
+use super::mcp_frames::{FrameClient, GrabError, RawFrame};
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::forwarded_input::ForwardedInput;
@@ -61,6 +62,7 @@ struct LinuxScreenBackend<'a> {
     machine: &'a Machine,
     slot: Slot,
     frames: Option<FrameClient>,
+    shown: Option<ForwardedScreen>,
     forwarded: Option<ForwardedInput>,
     width: u32,
     height: u32,
@@ -72,7 +74,17 @@ impl<'a> LinuxScreenBackend<'a> {
         let run = context.run_folder(Some(slot));
         let frames = FrameClient::connect(&run);
         let forwarded = ForwardedInput::connect(&run.join(FORWARDED_INPUT_SOCKET)).ok();
-        Self { context, machine, slot, frames, forwarded, width, height }
+        Self { context, machine, slot, frames, shown: None, forwarded, width, height }
+    }
+
+    fn captured(
+        &mut self,
+        raw: &RawFrame,
+        req: &ScreenshotAsk,
+        start: Instant,
+    ) -> std::result::Result<CapturedFrame, RpcError> {
+        (self.width, self.height) = (raw.width, raw.height);
+        encode(raw, req, start)
     }
 
     fn dump_ppm_path(&self) -> PathBuf {
@@ -133,42 +145,31 @@ impl LocalScreenBackend for LinuxScreenBackend<'_> {
 
     fn screenshot(&mut self, req: ScreenshotAsk) -> std::result::Result<CapturedFrame, RpcError> {
         let start = Instant::now();
-        if self.frames.is_none() {
-            self.frames = FrameClient::connect(&self.context.run_folder(Some(self.slot)));
-        }
-        if let Some(client) = &mut self.frames {
-            match client.grab() {
-                Ok(raw) => {
-                    self.width = raw.width;
-                    self.height = raw.height;
-                    let opts =
-                        EncodeOptions { format: &req.format, quality: req.quality, max_width: req.max_width };
-                    let image = encode_screenshot(
-                        FrameView {
-                            pixels: &raw.pixels,
-                            width: raw.width,
-                            height: raw.height,
-                            stride: raw.stride,
-                            format: raw.format,
-                        },
-                        opts,
-                    )
-                    .map_err(RpcError::transport)?;
-                    return Ok(CapturedFrame {
-                        image,
-                        frame_number: Some(raw.sequence),
-                        capture_us: Some(u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)),
-                    });
-                }
-                Err(GrabError::Closed) => {
-                    self.frames = None;
-                }
-                Err(GrabError::Transient) if self.machine.kind != Kind::Windows => {
-                    // Drop dead frame client cleanly so QMP fallback handles plain/desktop fallback.
-                    self.frames = None;
-                }
-                Err(GrabError::Transient) => {}
+        let run = self.context.run_folder(Some(self.slot));
+        if self.machine.kind == Kind::Linux {
+            // Its desktop is on the forwarded card. Until there is one, QEMU's console is the screen.
+            if self.shown.as_ref().is_none_or(|shown| !shown.alive()) {
+                self.shown = ForwardedScreen::connect(&run);
             }
+            if let Some(Ok(raw)) = self.shown.as_mut().map(ForwardedScreen::grab) {
+                return self.captured(&raw, &req, start);
+            }
+            return self.qmp_screenshot(&req, start);
+        }
+        if self.frames.is_none() {
+            self.frames = FrameClient::connect(&run);
+        }
+        match self.frames.as_mut().map(FrameClient::grab) {
+            Some(Ok(raw)) => {
+                let (width, height) = (raw.width, raw.height);
+                let captured = encode(raw, &req, start);
+                (self.width, self.height) = (width, height);
+                return captured;
+            }
+            // A dead client goes, so the next screenshot connects again.
+            Some(Err(GrabError::Closed)) => self.frames = None,
+            Some(Err(GrabError::Transient)) if self.machine.kind != Kind::Windows => self.frames = None,
+            _ => {}
         }
         self.qmp_screenshot(&req, start)
     }
@@ -236,6 +237,27 @@ impl LocalScreenBackend for LinuxScreenBackend<'_> {
             "forwarded_input": self.forwarded.as_ref().is_some_and(ForwardedInput::alive),
         }))
     }
+}
+
+fn encode(
+    raw: &RawFrame,
+    req: &ScreenshotAsk,
+    start: Instant,
+) -> std::result::Result<CapturedFrame, RpcError> {
+    let opts = EncodeOptions { format: &req.format, quality: req.quality, max_width: req.max_width };
+    let view = FrameView {
+        pixels: &raw.pixels,
+        width: raw.width,
+        height: raw.height,
+        stride: raw.stride,
+        format: raw.format,
+    };
+    let image = encode_screenshot(view, opts).map_err(RpcError::transport)?;
+    Ok(CapturedFrame {
+        image,
+        frame_number: Some(raw.sequence),
+        capture_us: Some(u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)),
+    })
 }
 
 fn button_name(code: u32) -> &'static str {

@@ -9,6 +9,7 @@ mod copies;
 mod disks;
 mod idle;
 mod make;
+mod mcp_forwarded;
 mod mcp_frames;
 mod mcp_screen;
 mod open;

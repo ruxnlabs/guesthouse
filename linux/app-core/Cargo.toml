@@ -107,7 +107,7 @@ serde_json = "1"
 # Telling whether a guest already has this program's copy of a file, without sending it.
 sha2 = "0.11"
 # Safe calls for statvfs, flock, kill, access, getxattr and a send that never waits, which keeps `unsafe` out of this crate.
-rustix = { version = "1", features = ["fs", "net", "process"] }
+rustix = { version = "1", features = ["fs", "mm", "net", "process"] }
 # The helper's mDNS responder, which announces a shared machine as remoteman's viewers look for it.
 mdns-sd = { version = "0.22", default-features = false }
 # Reads Intel's driver installer, which keeps its files in a RAR5 archive inside an exe.

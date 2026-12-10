@@ -33,6 +33,20 @@ pub(super) struct RawFrame {
     generation: u32,
 }
 
+impl RawFrame {
+    /// A frame that came some other way than the frame socket, and belongs to no ring.
+    pub fn new(
+        pixels: Vec<u8>,
+        width: u32,
+        height: u32,
+        stride: usize,
+        format: PixelFormat,
+        sequence: u32,
+    ) -> Self {
+        Self { pixels, width, height, stride, format, sequence, generation: 0 }
+    }
+}
+
 pub(super) enum GrabError {
     /// The daemon has gone, or another viewer took this one's place.
     Closed,
@@ -168,7 +182,8 @@ fn read_slot(held: &Held, frame: Frame) -> Result<RawFrame, String> {
         AR24 => PixelFormat::Bgra8,
         other => return Err(format!("unsupported fourcc {other:#x}")),
     };
-    let file = held.slots.get(frame.slot as usize).ok_or_else(|| "frame slot index out of range".to_owned())?;
+    let file =
+        held.slots.get(frame.slot as usize).ok_or_else(|| "frame slot index out of range".to_owned())?;
     let total = usize::try_from(desc.stride)
         .ok()
         .and_then(|stride| stride.checked_mul(desc.height as usize))
