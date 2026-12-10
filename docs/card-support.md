@@ -17,7 +17,7 @@ Windows hosts will use GPU-PV for sharing the GPU. Linux hosts replicate GPU-PV 
 
 The most stable at the current moment. The target driver version for a windows guest is 617.42. Target driver for linux guests uses the host driver via the `nvfwd` device, which is a guesthouse device called "NVIDIA Forward". More information about this kernel module can be found in the linux [README.md](../guest/linux/README.md)
 
-Linux hosts require the kernel module `/dev/nvidiactl` to be running and the `nvidia-smi` command available on PATH to function.
+Linux hosts require the kernel module `/dev/nvidiactl` to be running and the `nvidia-smi` command available on PATH to function. The host's driver has to be on branch 615 or 620. For windows guests every 620 driver is tested, and every 615 driver from 615.78.08 on. Linux guests are tested on 615.78.08 and 620.70.06.
 
 All cards starting from the GTX 1650 (`turing`) work without issue, including all 2000, 3000, 4000, and 5000 series cards, along side workstation cards like the RTX A1000 and A5500. Mobile chips (laptops) within this range should also work. Older cards are unlikely to work as they are discontinued by NVIDIA (except security updates) and not supported by `nvidia-open`.
 
