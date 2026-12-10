@@ -36,6 +36,8 @@ const MCP_PPM_FILE: &str = "mcp-screendump.ppm";
 /// How long a frame is waited for before the screen is taken to be still.
 const STILL_SCREEN_WAIT: Duration = Duration::from_millis(250);
 const NUDGE_HOLD: Duration = Duration::from_millis(60);
+/// How many times a screenshot connects to the frame socket before it gives up on it.
+const FRAME_TRIES: usize = 3;
 
 pub(super) fn run(context: &Context, machine: &Machine) -> Result<()> {
     if !machine.allow_mcp {
@@ -118,6 +120,22 @@ impl<'a> LinuxScreenBackend<'a> {
         Ok(steps.len())
     }
 
+    /// Waits for the newest frame of the frame socket. A screen that sends none for a moment is taken to be
+    /// still, and the guest is made to draw: a viewer that has just come is sent nothing unless
+    /// the one before it left the newest picture behind.
+    fn framed(&mut self) -> Option<std::result::Result<(), GrabError>> {
+        let waited = self.frames.as_mut()?.grab_within(STILL_SCREEN_WAIT).map(drop);
+        if matches!(waited, Err(GrabError::Transient)) && self.frames.as_ref()?.has_ring() {
+            // Each place is held for a frame's time: aside and back at once is no move at all to
+            // whoever draws the pointer (seen: no frame came of it most times).
+            for step in self.pointer.nudge(self.width, self.height) {
+                let _ = self.send_qmp(&[step], CoordSpace::Pixels);
+                thread::sleep(NUDGE_HOLD);
+            }
+        }
+        Some(self.frames.as_mut()?.grab().map(drop))
+    }
+
     fn dump_ppm_path(&self) -> PathBuf {
         self.context.run_folder(Some(self.slot)).join(MCP_PPM_FILE)
     }
@@ -187,32 +205,39 @@ impl LocalScreenBackend for LinuxScreenBackend<'_> {
             }
             return self.qmp_screenshot(&req, start);
         }
-        if self.frames.is_none() {
-            self.frames = FrameClient::connect(&run);
-        }
-        // A still screen sends a viewer that has just come nothing, so the guest is made to draw.
-        let waited = self.frames.as_mut().map(|frames| frames.grab_within(STILL_SCREEN_WAIT).map(drop));
-        if matches!(waited, Some(Err(GrabError::Transient)))
-            && self.frames.as_ref().is_some_and(FrameClient::has_ring)
-        {
-            // Each place is held for a frame's time: aside and back at once is no move at all to
-            // whoever draws the pointer (seen: no frame came of it most times).
-            for step in self.pointer.nudge(self.width, self.height) {
-                let _ = self.send_qmp(&[step], CoordSpace::Pixels);
-                thread::sleep(NUDGE_HOLD);
+        // Another client of the frame socket, such as a person's viewer, takes this one's place when
+        // it connects, so a closed client is connected again, here and once more if it closes while
+        // the frame is waited for. Each then has the newest picture from the other.
+        for _ in 0..FRAME_TRIES {
+            if self.frames.as_ref().is_none_or(FrameClient::closed) {
+                self.frames = FrameClient::connect(&run);
             }
-        }
-        match self.frames.as_mut().map(FrameClient::grab) {
-            Some(Ok(raw)) => {
-                let (width, height) = (raw.width, raw.height);
-                let captured = encode(raw, &req, start);
-                (self.width, self.height) = (width, height);
-                return captured;
+            match self.framed() {
+                Some(Ok(())) => {
+                    // The frame just waited for is in hand, so this takes no time.
+                    if let Some(Ok(raw)) = self.frames.as_mut().map(FrameClient::grab) {
+                        let (width, height) = (raw.width, raw.height);
+                        let captured = encode(raw, &req, start);
+                        (self.width, self.height) = (width, height);
+                        return captured;
+                    }
+                }
+                Some(Err(GrabError::Closed)) => self.frames = None,
+                // The display driver's ring is there and no frame came of it. QEMU's console is
+                // not this guest's screen, so it is not given as if it were.
+                Some(Err(GrabError::Transient))
+                    if self.frames.as_ref().is_some_and(FrameClient::has_ring) =>
+                {
+                    return Err(RpcError::timeout(
+                        "the guest's screen sent no frame; another viewer may have taken the frames. Try again",
+                    ));
+                }
+                Some(Err(GrabError::Transient)) if self.machine.kind != Kind::Windows => {
+                    self.frames = None;
+                    break;
+                }
+                _ => break,
             }
-            // A dead client goes, so the next screenshot connects again.
-            Some(Err(GrabError::Closed)) => self.frames = None,
-            Some(Err(GrabError::Transient)) if self.machine.kind != Kind::Windows => self.frames = None,
-            _ => {}
         }
         self.qmp_screenshot(&req, start)
     }

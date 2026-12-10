@@ -5,6 +5,12 @@
 //! since (2026-12-09: each screenshot showed the screen as it was just after the one before). A
 //! thread therefore reads the socket all the time, as a viewer does: it keeps the newest frame and
 //! gives every older one back at once, so no frame is ever skipped for want of a slot.
+//!
+//! The newest frame is kept after it is read, too, until a newer one comes, as a viewer keeps the
+//! one it shows. When a viewer goes, the daemon holds the newest picture for the next one only if
+//! that viewer still had it: a still desktop sends no more frames. A reader that gave everything
+//! back left the next client, and itself when started again, with no picture at all (2026-12-09:
+//! a screenshot from a new helper, or after another client had been and gone, came back empty).
 
 use guesthouse_frame_socket::{Format, Frame, FrameSocket, Hello, Message, Packet, Release, SOCKET_NAME};
 use guesthouse_mcp_core::encode::PixelFormat;
@@ -59,7 +65,10 @@ struct Held {
     slots: Vec<File>,
     slot_size: u64,
     generation: u32,
+    /// The newest frame, whose slot is this reader's until a newer one comes.
     latest: Option<Frame>,
+    /// It has come since the last screenshot read one.
+    unread: bool,
     closed: bool,
 }
 
@@ -89,6 +98,7 @@ impl Shared {
                     if let Some(old) = held.latest.take() {
                         self.release(old);
                     }
+                    held.unread = false;
                     held.slots = fds.into_iter().map(File::from).collect();
                     held.slot_size = ring.size;
                     held.generation = ring.generation;
@@ -100,6 +110,7 @@ impl Shared {
                     if let Some(older) = held.latest.replace(frame) {
                         self.release(older);
                     }
+                    held.unread = true;
                     self.arrived.notify_all();
                 }
                 Ok(_) => {}
@@ -149,6 +160,11 @@ impl FrameClient {
         self.grab_within(FIRST_FRAME_WAIT)
     }
 
+    /// The daemon closed the socket: it went, or another viewer took this one's place.
+    pub fn closed(&self) -> bool {
+        self.shared.held().closed
+    }
+
     /// Whether the daemon has shared its buffers, so a picture comes as soon as the guest draws one.
     pub fn has_ring(&self) -> bool {
         !self.shared.held().slots.is_empty()
@@ -162,7 +178,7 @@ impl FrameClient {
             if held.closed {
                 return Err(GrabError::Closed);
             }
-            let cached = self.last_frame.as_ref().is_some_and(|last| last.generation == held.generation);
+            let cached = cached(&self.last_frame, &held);
             if held.latest.is_some() || cached {
                 break;
             }
@@ -172,14 +188,19 @@ impl FrameClient {
             }
             held = self.shared.arrived.wait_timeout(held, left).unwrap_or_else(PoisonError::into_inner).0;
         }
-        if let Some(frame) = held.latest.take() {
+        if let Some(frame) = held.latest.filter(|_| held.unread || !cached(&self.last_frame, &held)) {
             let read = read_slot(&held, frame);
-            self.shared.release(frame);
+            held.unread = false;
             self.last_frame = Some(read.map_err(|_| GrabError::Transient)?);
         }
         drop(held);
         self.last_frame.as_ref().ok_or(GrabError::Transient)
     }
+}
+
+/// Whether the picture last read is of the ring in use, and so still the screen if nothing came.
+fn cached(last: &Option<RawFrame>, held: &Held) -> bool {
+    last.as_ref().is_some_and(|last| last.generation == held.generation)
 }
 
 fn read_slot(held: &Held, frame: Frame) -> Result<RawFrame, String> {
@@ -271,17 +292,24 @@ mod tests {
         let newest = client.grab().ok().unwrap();
         assert_eq!((newest.width, newest.height, newest.sequence), (2, 2, 14));
         assert_eq!(&newest.pixels[..4], &[3; 4]);
-        assert_eq!(next_release(&server), Release { generation: 1, slot: 3 });
 
-        // Nothing new: the screen hasn't changed, and the same picture is the answer.
+        // Nothing new: the screen hasn't changed, and the same picture is the answer. Its slot is
+        // kept, as a viewer keeps the one it shows, and goes back only when a newer frame comes.
         assert_eq!(client.grab().ok().unwrap().sequence, 14);
+        server.send(&frame(1, 4, 15), &[]).unwrap();
+        assert_eq!(
+            next_release(&server),
+            Release { generation: 1, slot: 3 },
+            "the first it gives back of these"
+        );
+        assert_eq!(client.grab().ok().unwrap().sequence, 15);
 
         // A new ring: the old picture is not the screen any more, and the next frame is waited for.
         let other = slot_of(99);
         server.send(&Message::Ring(Ring { generation: 2, slots: 1, size: 16 }), &[other.as_fd()]).unwrap();
-        server.send(&frame(2, 0, 15), &[]).unwrap();
+        server.send(&frame(2, 0, 16), &[]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while client.grab().ok().is_none_or(|frame| frame.sequence != 15) {
+        while client.grab().ok().is_none_or(|frame| frame.sequence != 16) {
             assert!(Instant::now() < deadline, "the new ring's frame never came");
             thread::sleep(Duration::from_millis(5));
         }
