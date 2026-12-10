@@ -123,7 +123,7 @@
 
   <section class="stat-grid" aria-label="Capabilities">
     <div class="stat-tile"><h4>Zero-copy display</h4><strong>4K · HDR · VRR</strong><p>Frames stay in GPU memory via DMA-BUF, DXGI, or IOSurface up to 4K, HDR, and high refresh rates.</p></div>
-    <div class="stat-tile"><h4>Hardware video</h4><strong>NVENC · NVDEC · VT</strong><p>NVENC and NVDEC on NVIDIA guests, experimental AMF video on Ryzen iGPUs, and VideoToolbox decode on Apple silicon.</p></div>
+    <div class="stat-tile"><h4>Hardware video</h4><strong>NVENC · NVDEC · AMF</strong><p>NVENC and NVDEC on NVIDIA guests, and AMD's hardware decoders and encoders on Radeon guests.</p></div>
     <div class="stat-tile"><h4>Snapshots &amp; clones</h4><strong>Copy-on-write</strong><p>Instant snapshots, rollback points before driver upgrades, fast cloning, throwaway boots, and single-file export.</p></div>
     <div class="stat-tile"><h4>LAN Remote View</h4><strong>remoteman ready</strong><p>Stream guest screens to <a href="https://remoteman.ruxn.com">remoteman</a> or break out Windows apps onto Linux Wayland.</p></div>
   </section>
@@ -149,7 +149,7 @@
           <h3>Windows 11</h3>
           <span class="pill pill-amber">0.17.0 Preview</span>
         </div>
-        <p class="host-body">Runs on Windows 11 Home or Pro through Virtual Machine Platform, with no Hyper-V Pro license required. Windows and Ubuntu guests share your NVIDIA, AMD, or experimental Intel Arc card.</p>
+        <p class="host-body">Runs on Windows 11 Home or Pro through Virtual Machine Platform, with no Hyper-V Pro license required. Windows and Linux guests share your NVIDIA, AMD, or experimental Intel Arc card.</p>
         <div class="host-meta">x64 · Native desktop app, system service, WinFsp folder sharing</div>
       </article>
       <article class="g-card">
@@ -248,9 +248,9 @@
           </tr>
           <tr>
             <td><strong>AMD</strong></td>
-            <td><span class="pill pill-amber">Experimental</span></td>
+            <td><span class="pill pill-green"><span class="pill-dot"></span>Stable</span></td>
             <td>RDNA1 to RDNA4 desktop GPUs (RX 5700 XT - RX 9070 XT) and Phoenix/Strix Ryzen iGPUs via <code>amdgpu</code>.</td>
-            <td>Desktop, HDR, D3D11/12, Vulkan, OpenGL (experimental AMF video on iGPUs)</td>
+            <td>Desktop, HDR, D3D11/12, Vulkan, OpenGL, FSR 4, hardware video decode and encode</td>
           </tr>
           <tr>
             <td><strong>Intel</strong></td>
