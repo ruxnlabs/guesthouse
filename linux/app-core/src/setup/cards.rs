@@ -20,9 +20,10 @@ const DISPLAY_CLASS: &str = "0x03";
 /// 3090, 3050 Laptop, GTX 1660 SUPER, RTX A1000 Laptop and A5500 Laptop.
 const TESTED_CARDS: [u32; 11] =
     [0x2B85, 0x2C02, 0x2D04, 0x2684, 0x2704, 0x2208, 0x2204, 0x25A2, 0x21C4, 0x25B9, 0x2438];
-/// The AMD cards Windows has run on: Radeon 610M, RX 9070 XT, RX 7900 XTX, RX 7800 XT, RX 6900 XT, RX 6700 XT
-/// and RX 6700, and RX 6600 XT. Each id covers the other cards on its chip too, as pci.ids says.
-const TESTED_AMD_CARDS: [u32; 7] = [0x13C0, 0x7550, 0x744C, 0x747E, 0x73BF, 0x73DF, 0x73FF];
+/// The AMD cards Windows has run on: Radeon 610M, RX 9070 XT, Radeon AI PRO R9700, RX 7900 XTX, RX 7800 XT,
+/// RX 6900 XT, RX 6700 XT and RX 6700, and RX 6600 XT. Each id covers the other cards on its chip too, as
+/// pci.ids says.
+const TESTED_AMD_CARDS: [u32; 8] = [0x13C0, 0x7550, 0x7551, 0x744C, 0x747E, 0x73BF, 0x73DF, 0x73FF];
 /// RDNA's graphics block starts at version 10. AMD's driver package for older cards is another one,
 /// which the guest side doesn't handle.
 const FIRST_RDNA_GRAPHICS: u32 = 10;
@@ -205,8 +206,9 @@ fn support_of(device: u32) -> Support {
     }
 }
 
-/// How far an AMD card is known to work, from its graphics block's version: RDNA and newer is
-/// experimental, and older cards, or a card whose version the kernel doesn't give, aren't handled.
+/// How far an AMD card is known to work. A card Windows has run on is tested. Another RDNA card,
+/// which its graphics block's version says, is experimental until someone runs it, as an NVIDIA card
+/// is. Older cards, or a card whose version the kernel doesn't give, aren't handled.
 pub fn amd_support(context: &Context, card: &AmdCard) -> Support {
     let rdna = graphics_major(context, card).is_some_and(|major| major >= FIRST_RDNA_GRAPHICS);
     if !rdna {

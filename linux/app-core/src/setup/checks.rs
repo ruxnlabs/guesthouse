@@ -246,7 +246,7 @@ fn check_amd_card(context: &Context) -> Option<Check> {
             TITLE,
             CheckState::Ok,
             format!("{name}. Tested."),
-            "Windows on AMD is experimental, and AMD's driver is asked for when you make the machine.",
+            "AMD's driver is asked for when you make the machine.",
         ),
         Support::Experimental => Check::new(
             TITLE,

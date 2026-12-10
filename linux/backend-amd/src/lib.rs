@@ -1066,7 +1066,7 @@ impl Backend for AmdBackend {
             guest_branch_known: matches,
             host_version_tested: matches,
             mixed_branches_tested: matches,
-            card: CardLabel::Experimental,
+            card: CardLabel::Tested,
         })
     }
 

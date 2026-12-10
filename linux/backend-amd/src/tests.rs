@@ -139,7 +139,7 @@ fn these_guest_drivers_may_start_and_another_is_refused() {
     for release in protocol::guest_driver::GUEST_RELEASES {
         let survey = AmdBackend::survey(&setup_for(release)).unwrap();
         assert_eq!(decide_start(&survey), StartDecision::Run);
-        assert_eq!(survey.card, CardLabel::Experimental);
+        assert_eq!(survey.card, CardLabel::Tested);
     }
     let survey = AmdBackend::survey(&setup_for("1.0.0.0")).unwrap();
     assert!(matches!(decide_start(&survey), StartDecision::Refuse(_)));
