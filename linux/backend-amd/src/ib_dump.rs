@@ -141,8 +141,7 @@ impl Keeper {
         self.held += run.bytes();
         let queue = self.queues.entry(facts.queue).or_default();
         // A run the card had no room for comes again, and is held once.
-        if queue.back().is_some_and(|last| last.facts == facts) {
-            let again = queue.pop_back().expect("just looked");
+        if let Some(again) = queue.pop_back_if(|last| last.facts == facts) {
             self.held -= again.bytes();
         }
         queue.push_back(run);
