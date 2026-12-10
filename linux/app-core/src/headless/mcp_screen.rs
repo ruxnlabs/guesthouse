@@ -136,6 +136,19 @@ impl<'a> LinuxScreenBackend<'a> {
         Some(self.frames.as_mut()?.grab().map(drop))
     }
 
+    /// The session's input port of a guest on the forwarded card, connected again if it closed.
+    fn find_forwarded(&mut self) {
+        if self.forwarded.as_ref().is_some_and(|f| !f.alive()) {
+            self.forwarded = None;
+        }
+        if self.forwarded.is_none() {
+            let sock = self.context.run_folder(Some(self.slot)).join(FORWARDED_INPUT_SOCKET);
+            if sock.exists() {
+                self.forwarded = ForwardedInput::connect(&sock).ok();
+            }
+        }
+    }
+
     fn dump_ppm_path(&self) -> PathBuf {
         self.context.run_folder(Some(self.slot)).join(MCP_PPM_FILE)
     }
@@ -248,15 +261,7 @@ impl LocalScreenBackend for LinuxScreenBackend<'_> {
     }
 
     fn input(&mut self, req: InputAsk) -> std::result::Result<usize, RpcError> {
-        if self.forwarded.as_ref().is_some_and(|f| !f.alive()) {
-            self.forwarded = None;
-        }
-        if self.forwarded.is_none() {
-            let sock = self.context.run_folder(Some(self.slot)).join(FORWARDED_INPUT_SOCKET);
-            if sock.exists() {
-                self.forwarded = ForwardedInput::connect(&sock).ok();
-            }
-        }
+        self.find_forwarded();
         if let Some(fwd) = &mut self.forwarded {
             let steps = to_evdev(&req.actions, req.coord_space, self.width, self.height)
                 .map_err(RpcError::invalid)?;
@@ -289,7 +294,8 @@ impl LocalScreenBackend for LinuxScreenBackend<'_> {
         if req.action != "set" {
             return Err(RpcError::unsupported("the clipboard can be set, not read"));
         }
-        mcp_guest::set_clipboard(self.context, self.machine, self.slot, &req.text)
+        self.find_forwarded();
+        mcp_guest::set_clipboard(self.context, self.machine, self.slot, self.forwarded.as_mut(), &req.text)
     }
 
     fn status(&mut self) -> std::result::Result<Value, RpcError> {

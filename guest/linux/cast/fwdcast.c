@@ -3,6 +3,7 @@
  * Shows a GNOME session in the host's viewer by screen cast. Opens a RemoteDesktop and ScreenCast session on Mutter's D-Bus API,
  * takes frames through PipeWire and copies them into exported video memory, then publishes them with the show call.
  * Input lines from a virtio-serial port go to the same session. On KMS the frames need no copy, and the session runs this for its input alone.
+ * Text for the clipboard comes down the same port: fwdcast_clipboard.c.
  * Run as the session's user. Usage: fwdcast WIDTH HEIGHT [input-port]
  */
 #include <errno.h>
@@ -21,6 +22,7 @@
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 #include "nvfwd_proto.h"
+#include "fwdcast.h"
 
 #define CHECK(c) do { VkResult r_ = (c); if (r_) { fprintf(stderr, "FAILED %s: %d\n", #c, r_); exit(1); } } while (0)
 
@@ -30,8 +32,9 @@ static uint8_t *slot_map[NVFWD_SHOW_SLOTS];
 static uint64_t frames, skipped, copy_ns;
 static uint32_t frame_stride;
 
-static GDBusConnection *bus;
-static char *rd_session, *sc_stream;
+GDBusConnection *bus;
+char *rd_session;
+static char *sc_stream;
 /* The unique name of the service that makes the screen cast; its signals are the only ones taken. */
 static char *sc_owner;
 static struct pw_thread_loop *loop;
@@ -230,9 +233,13 @@ static void on_stream_added(GDBusConnection *c, const char *sender, const char *
     }
 }
 
-/* Lines: m X Y, b BUTTON 0|1, k EVDEVCODE 0|1, a AXIS STEPS */
-static void input_line(const char *line)
+/* Lines: m X Y, b BUTTON 0|1, k EVDEVCODE 0|1, a AXIS STEPS, and the clipboard's, which start with c */
+static void input_line(const char *line, int port)
 {
+    if (line[0] == 'c') {
+        clipboard_line(line, port);
+        return;
+    }
     if (getenv("FWDCAST_LOG_KEYS") && line[0] == 'k') {
         struct timespec now;
         clock_gettime(CLOCK_REALTIME, &now);
@@ -256,7 +263,8 @@ static void *input_thread(void *data)
 {
     char buf[4096];
     size_t have = 0;
-    int fd = open(data, O_RDONLY | O_CLOEXEC);
+    /* Written to as well, for the answer to a clipboard text. A port takes one opener. */
+    int fd = open(data, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         perror("input port");
         return NULL;
@@ -272,7 +280,7 @@ static void *input_thread(void *data)
         char *start = buf, *end;
         while ((end = strchr(start, '\n'))) {
             *end = 0;
-            input_line(start);
+            input_line(start, fd);
             start = end + 1;
         }
         have -= start - buf;
@@ -326,6 +334,7 @@ int main(int argc, char **argv)
     g_variant_get(r, "(s)", &sc_owner);
     g_dbus_connection_signal_subscribe(bus, sc_owner, "org.gnome.Mutter.ScreenCast.Stream", "PipeWireStreamAdded", sc_stream, NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_stream_added, NULL, NULL);
     call("org.gnome.Mutter.RemoteDesktop", rd_session, "org.gnome.Mutter.RemoteDesktop.Session", "Start", NULL);
+    clipboard_start();
     if (argc > 3) {
         pthread_t input;
         pthread_create(&input, NULL, input_thread, argv[3]);

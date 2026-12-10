@@ -65,7 +65,8 @@ gcc -O2 -Wall -shared -fPIC -o "$built/libGLX_dri3.so.0" glx_dri3.c -l:libGLX_me
 gcc -O2 -Wall -shared -fPIC -o "$built/libEGL_nvfwd_xwayland.so.0" xwayland_display.c
 cp EGL_nvfwd_xwayland.json "$built/"
 # shellcheck disable=SC2046  # pkg-config's answer is meant to split into arguments
-gcc -O2 -Wall -I../guest -o "$built/fwdcast" fwdcast.c $(pkg-config --cflags --libs libpipewire-0.3 gio-2.0) -lvulkan
+gcc -O2 -Wall -I../guest -o "$built/fwdcast" fwdcast.c fwdcast_clipboard.c \
+    $(pkg-config --cflags --libs libpipewire-0.3 gio-2.0 gio-unix-2.0) -lvulkan
 # shellcheck disable=SC2046
 gcc -O2 -Wall -o "$built/nvfwd-session" session_manager.c $(pkg-config --cflags --libs gio-2.0)
 

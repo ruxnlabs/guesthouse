@@ -1,8 +1,11 @@
 //! What an agent asks of the guest itself, not of its screen: text for its clipboard, and a size
-//! for its screen. Both go to the helpers a viewer uses, through the guest's agent. A helper a
-//! viewer already started is used as it is; one is started only when none answers, since a start
-//! ends the helper of the same name first. They are left running when the agent is done: a viewer
-//! opened since may be using them, and the next start ends a leftover anyway.
+//! for its screen. For a Windows guest both go to the helpers a viewer uses, through the guest's
+//! agent. A helper a viewer already started is used as it is; one is started only when none
+//! answers, since a start ends the helper of the same name first. They are left running when the
+//! agent is done: a viewer opened since may be using them, and the next start ends a leftover anyway.
+//!
+//! A Linux guest has no agent. Its clipboard is set through the session's input port, where its
+//! desktop is on the forwarded card, and its screen there has the one size.
 
 use crate::agent::{
     MOST_CLIPBOARD_TEXT, Sized, size_guest_screen, start_guest_clipboard, start_guest_window_size,
@@ -10,26 +13,38 @@ use crate::agent::{
 };
 use crate::context::Context;
 use crate::display::machine_modes;
+use crate::forwarded_input::{ClipboardAnswer, ForwardedInput};
 use crate::machine::{Kind, Machine};
 use guesthouse_daemon::slot::Slot;
 use guesthouse_mcp_core::wire::RpcError;
 
-fn windows_only(machine: &Machine, what: &str) -> Result<(), RpcError> {
-    match machine.kind {
-        Kind::Linux => Err(RpcError::unsupported(format!("{what} is not available for a Linux guest yet"))),
-        _ => Ok(()),
-    }
-}
+const NOT_ON_THE_CARD: &str = "a Linux guest's clipboard is set through its desktop on the forwarded \
+    NVIDIA card, and this guest is not on it now";
+const SILENT: &str = "the guest did not say it took the text: its Guesthouse parts are from before this \
+    (they are renewed at a start with the GPU), nobody is signed in, or a viewer has the guest's input";
+const REFUSED: &str = "the guest's session did not take the text: its shell has no clipboard for a \
+    remote session, or the text did not arrive whole";
+const ONE_SIZE: &str = "a Linux guest's screen can't be sized: on the forwarded NVIDIA card its one \
+    monitor is 1920 by 1080";
 
 pub(super) fn set_clipboard(
     context: &Context,
     machine: &Machine,
     slot: Slot,
+    forwarded: Option<&mut ForwardedInput>,
     text: &str,
 ) -> Result<(), RpcError> {
-    windows_only(machine, "the clipboard")?;
     if text.len() > MOST_CLIPBOARD_TEXT {
         return Err(RpcError::invalid(format!("clipboard text is over {MOST_CLIPBOARD_TEXT} bytes")));
+    }
+    if machine.kind == Kind::Linux {
+        return match forwarded.map(|session| session.set_clipboard(text)) {
+            Some(ClipboardAnswer::Set) => Ok(()),
+            // Neither is a broken helper, which a transport error would have the caller start again.
+            Some(ClipboardAnswer::Refused) => Err(RpcError::unsupported(REFUSED)),
+            Some(ClipboardAnswer::Silent) => Err(RpcError::timeout(SILENT)),
+            None => Err(RpcError::unsupported(NOT_ON_THE_CARD)),
+        };
     }
     let write = || write_guest_clipboard(context, machine, text, Some(slot)).unwrap_or(false);
     if write() {
@@ -55,7 +70,9 @@ pub(super) fn size_screen(
     (width, height): (u32, u32),
     hz: Option<u32>,
 ) -> Result<(u32, u32), RpcError> {
-    windows_only(machine, "a screen size")?;
+    if machine.kind == Kind::Linux {
+        return Err(RpcError::unsupported(ONE_SIZE));
+    }
     let modes = machine_modes(context, machine)
         .ok_or_else(|| RpcError::unsupported("the display driver's list of modes was not found"))?;
     let hz = hz.unwrap_or(machine.refresh_hz);
@@ -111,7 +128,7 @@ mod tests {
             &scratch,
             &["answer set\r\n", "", "started\r\n", "answer set\r\n", "", "nobody is logged in\r\n"],
         );
-        let set = || set_clipboard(&context, &machine, slots::number(0), "text");
+        let set = || set_clipboard(&context, &machine, slots::number(0), None, "text");
         set().unwrap();
         assert_eq!(agent.requests.lock().unwrap().len(), 1, "a viewer's helper is left alone");
         set().unwrap();
@@ -120,13 +137,31 @@ mod tests {
     }
 
     #[test]
-    fn a_linux_guest_is_told_it_has_neither_yet() {
+    fn a_linux_guest_s_text_goes_to_its_session_and_never_to_an_agent() {
+        use std::io::{Read, Write};
         let scratch = Scratch::new();
         let (context, mut machine, agent) = guest(&scratch, &[]);
         machine.kind = Kind::Linux;
         let slot = slots::number(0);
-        assert_eq!(set_clipboard(&context, &machine, slot, "text").unwrap_err().code, "unsupported");
+        let not_on_the_card = set_clipboard(&context, &machine, slot, None, "text").unwrap_err();
+        assert_eq!(not_on_the_card.code, "unsupported");
         assert_eq!(size_screen(&context, &machine, slot, (800, 600), None).unwrap_err().code, "unsupported");
+
+        let path = scratch.path("forwarded-input.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut session = ForwardedInput::connect(&path).unwrap();
+        let guest_side = std::thread::spawn(move || {
+            let (mut port, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            while !seen.ends_with(b"c = 4\n") {
+                let mut piece = [0u8; 64];
+                let read = port.read(&mut piece).unwrap();
+                seen.extend_from_slice(&piece[..read]);
+            }
+            port.write_all(b"c = 4\n").unwrap();
+        });
+        set_clipboard(&context, &machine, slot, Some(&mut session), "text").unwrap();
+        guest_side.join().unwrap();
         assert!(agent.requests.lock().unwrap().is_empty());
     }
 }
