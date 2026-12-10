@@ -208,7 +208,7 @@ For a Windows 11 ARM guest:
 | Vulkan | Works |
 | OpenGL | Works |
 | OpenCL | Unknown |
-| Hardware Video Decoding | Works for H.264 and HEVC, through VideoToolbox |
+| Hardware Video Decoding | Not in the driver package yet. The Mac's end, H.264 and HEVC through VideoToolbox, is in the app |
 | Hardware Video Encoding | Not there yet |
 
 | Testing Mac | Results |
