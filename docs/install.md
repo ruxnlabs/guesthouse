@@ -23,7 +23,7 @@ All guests wanting GPU acceleration require a supported GPU with their drivers. 
 | Brand | Requirement | Guest Windows Driver | Guest Linux Driver |
 |---|---|---|---|
 | NVIDIA | `turing` or later | 617.42 | `nvfwd` |
-| AMD | `RDNA1` or later | 26.10.2 (32.0.21045.20006) | `virtio-gpu` |
+| AMD | `RDNA1` or later | 26.10.2 (32.0.32015.12012) | `virtio-gpu` |
 | Intel | Lunar Lake or later | 32.0.101.9175 | N/A |
 
 All windows drivers need to be downloaded and given to guesthouse on the virtual machine creation page. While linux kernel drivers/devices require small setup with the terminal in the guest. On CLI you can use `--amd-driver` or `--intel-driver` to specify a windows driver on your computer via the [CLI](headless.md)

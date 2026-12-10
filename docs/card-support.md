@@ -71,7 +71,7 @@ The drawback to having this enabled is power cost.
 
 ## AMD
 
-AMD is generally functional, though still experimental. The target driver version for a windows guest is 26.10.2 (32.0.21045.20006). Target driver for linux guests is `virtio-gpu`. Linux hosts require `/dev/udmabuf` to be accessible for maximum performance, which usually requires the `kvm` group to be assigned to the user. Guesthouse will inform you if it cannot be opened.
+AMD is stable. The target driver for a windows guest is Adrenalin 26.10.2, whose display driver is 32.0.32015.12012. The same release's 32.0.21045.20006 is taken too. Target driver for linux guests is `virtio-gpu`. Linux hosts require `/dev/udmabuf` to be accessible for maximum performance, which usually requires the `kvm` group to be assigned to the user. Guesthouse will inform you if it cannot be opened.
 
 All cards from RDNA1 to RDNA4 should work without issue, which includes the RX 5000-9000 series and integrated graphics (Phoenix, Strix, etc). Earlier cards and iGPUs starting from Polaris are not currently supported or handled by guesthouse.
 
@@ -81,14 +81,14 @@ On iGPUs, a portion of the hardware reserved memory (acting as VRAM) will be giv
 
 ##### Hardware Decoding/Encoding AMD
 
-On by default on the families AMD's driver knows (RDNA1 to RDNA4 cards, Rembrandt, Phoenix, Raphael and Strix) with one video engine. Pass `GUESTHOUSE_AMD_VIDEO=0` in the environment to turn it off.
+On by default on the families AMD's driver knows (RDNA1 to RDNA4 cards, Rembrandt, Phoenix, Raphael and Strix) with one video engine. A card with more than one video engine isn't offered video yet, and its guest decodes and encodes on the CPU. Pass `GUESTHOUSE_AMD_VIDEO=0` in the environment to turn it off.
 
-The AMD driver lists hardware decoders (H.264, HEVC, VP9 and AV1 through Direct3D 11 and Direct3D 12) and encoders (`h264_amf`, `hevc_amf`, `av1_amf`, and Direct3D 12's H.264 and HEVC). Media Foundation's AMD encoders aren't there in a guest. Video work the card's firmware refuses can reset `amdgpu`'s video ring, which reaches everything on the host using it.
+The AMD driver lists hardware decoders (H.264, HEVC, VP9 and AV1 through Direct3D 11 and Direct3D 12) and encoders (`h264_amf`, `hevc_amf`, `av1_amf`, and Direct3D 12's H.264 and HEVC). Media Foundation finds AMD's encoders too (`h264_mf`, `hevc_mf` and `av1_mf` in ffmpeg). Video work the card's firmware refuses can reset `amdgpu`'s video ring, which reaches everything on the host using it.
 
 | Testing Card | Results | Driver |
 |---|---|---|
 | Radeon 780M, RDNA3 | Works, 1080p 2ms | 32.0.32015.12012 |
-| Radeon AI PRO R9700, RDNA4 | Decode of five codecs bit-exact, AMF and Direct3D 12 encode | 32.0.32015.12012 |
+| Radeon AI PRO R9700, RDNA4 | Decode of five codecs bit-exact, AMF, Direct3D 12 and Media Foundation encode | 32.0.32015.12012 |
 
 ---
 
@@ -101,10 +101,12 @@ The AMD driver lists hardware decoders (H.264, HEVC, VP9 and AV1 through Direct3
 | Vulkan | Works |
 | OpenGL | Works |
 | OpenCL | Unknown |
-| Video Decoding/Encoding | Fails, CPU fallback. See [Hardware Decoding/Encoding AMD](#hardware-decodingencoding-amd) |
+| Video Decoding/Encoding | Works on a card with one video engine. See [Hardware Decoding/Encoding AMD](#hardware-decodingencoding-amd) |
+| FSR 4 | Works on an RDNA4 card |
 
 | Testing Card | Results |
 |---|---|
+| Radeon AI PRO R9700, RDNA4 | Works |
 | RX 9070 XT, RDNA4 | Works |
 | RX 7900 XTX, RDNA3 | Works |
 | RX 7800 XT, RDNA3 | Works |
@@ -190,3 +192,25 @@ For extended debugging information and testing, see [Extended Intel Debugging](i
 | `GUESTHOUSE_INTEL_CARD=x` | Set what graphics card by PCI address that guesthouse will try to use. |
 | `GUESTHOUSE_INTEL_RUN_ON_CARD=x` | `0` does not run anything on the card, `compute` runs only OpenCL applications on the card. |
 | `GUESTHOUSE_INTEL_SOFTWARE_DESKTOP=1` | If enabled, runs the desktop via software (CPU), otherwise runs it on the GPU. | 
+
+## Apple silicon
+
+A Mac host is a nightly preview. It needs a Mac with Apple silicon and macOS 27. The guest draws on the Mac's GPU through Metal: a Windows 11 ARM guest with Guesthouse's own display driver, and a Linux guest through Kosmodrom, which gives it Vulkan, and OpenGL over Zink. Both guest driver packages are downloaded during an install. See [the Mac host](mac-host.md).
+
+For a Windows 11 ARM guest:
+
+| API/Feature | Results |
+|---|---|
+| Desktop | Works |
+| Direct3D 9 | Works |
+| Direct3D 11 | Works |
+| Direct3D 12 | Works |
+| Vulkan | Works |
+| OpenGL | Works |
+| OpenCL | Unknown |
+| Hardware Video Decoding | Works for H.264 and HEVC, through VideoToolbox |
+| Hardware Video Encoding | Not there yet |
+
+| Testing Mac | Results |
+|---|---|
+| Mac mini, M4 | Works |
