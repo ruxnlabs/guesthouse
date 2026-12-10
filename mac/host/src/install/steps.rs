@@ -678,21 +678,37 @@ impl RealSteps<'_> {
 
     fn first_start(&mut self, info: &InstallInfo, progress: Progress) -> Result<Ended, StepError> {
         let folder = self.folder();
-        set_keys(&folder, &[("installer", None), ("stick", None), (DISK_IMAGE_KEY, None)])?;
+        set_keys(&folder, &[("installer", None), (DISK_IMAGE_KEY, None)])?;
         self.forget_answers()?;
         match self.setup.guest {
             Guest::Windows => {
                 if info.status_of(Step::InstallDriver) == StepStatus::Skipped {
+                    set_keys(&folder, &[("stick", None)])?;
                     let _ = fs::remove_file(folder.join("stick.img"));
                     return Ok(Ended::Done);
                 }
-                // The guest restarts itself after the driver; its next start says it came up.
-                let heard = self.wait_for(FIRST_START_MAX_MS, FIRST_START_MAX_MS, 0, progress, |text| {
-                    text.contains(windows::marker::FIRST_START).then(|| Ok(text.to_owned()))
-                })?;
+                // On Try Again the stick still has the preceding failure. Wait for the next
+                // sign-in's result, but accept a verified success even if it is already there.
+                let previous = self.control.serial(&self.setup.id);
+                let seen = display_failures(&previous).count();
+                let heard = self
+                    .wait_for(FIRST_START_MAX_MS, FIRST_START_MAX_MS, 0, progress, |text| {
+                        if text.lines().any(|line| line.trim() == windows::marker::FIRST_START) {
+                            return Some(Ok(text.to_owned()));
+                        }
+                        display_failures(text).nth(seen).map(|why| Err(display_error(why)))
+                    })
+                    .map_err(|error| {
+                        if error.code.as_deref() == Some("timeout") {
+                            display_failures(&previous).next_back().map(display_error).unwrap_or(error)
+                        } else {
+                            error
+                        }
+                    })?;
                 if let Some(said) = heard {
                     // Its driver's version and its start-time task, as it reported them.
                     driver_update::note_install(&folder, &said);
+                    set_keys(&folder, &[("stick", None)])?;
                     let _ = fs::remove_file(folder.join("stick.img"));
                     Ok(Ended::Done)
                 } else {
@@ -700,6 +716,7 @@ impl RealSteps<'_> {
                 }
             }
             Guest::Ubuntu | Guest::Debian | Guest::Fedora => {
+                set_keys(&folder, &[("stick", None)])?;
                 let with_driver = info.status_of(Step::InstallDriver) == StepStatus::Done;
                 self.linux_first_start(with_driver, progress)
             }
@@ -717,6 +734,17 @@ impl Steps for RealSteps<'_> {
             Step::FirstStart => self.first_start(info, progress),
         }
     }
+}
+
+fn display_failures(text: &str) -> impl DoubleEndedIterator<Item = &str> {
+    text.lines().filter_map(|line| line.strip_prefix(windows::marker::DISPLAY_FAILED).map(str::trim))
+}
+
+fn display_error(why: &str) -> StepError {
+    StepError::coded(
+        "display_setup",
+        format!("Windows could not set the Guesthouse display: {why}. Sign in to Windows again, then retry."),
+    )
 }
 
 /// An error saying how much to free, when `free` bytes are fewer than `need` gigabytes.

@@ -76,6 +76,7 @@ pub mod marker {
     pub const DRIVER_INSTALLED: &str = "guesthouse: driver installed";
     /// Followed by the code Windows gave.
     pub const DRIVER_FAILED: &str = "guesthouse: driver failed";
+    pub const DISPLAY_FAILED: &str = "guesthouse: display setup failed";
     pub const FIRST_START: &str = "guesthouse: first start ok";
 }
 

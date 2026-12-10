@@ -113,8 +113,10 @@ fn only_a_big_iso_is_taken_as_the_installer() {
 fn the_second_start_saves_our_display_alone_and_reports_ready() {
     let text = autounattend(&sample("E", None, None));
     let logon = first_logon_script();
-    assert!(logon.contains("RunOnce"));
-    assert!(logon.contains(FIRST_START_FILE));
+    assert!(
+        logon.contains(FIRST_START_FILE)
+            && logon.contains(r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run")
+    );
     assert!(!logon.contains("first start ok"), "first start is reported after reboot, not before");
     assert!(!text.contains("first start ok"));
     let first = first_start_script();
@@ -122,7 +124,14 @@ fn the_second_start_saves_our_display_alone_and_reports_ready() {
     assert!(first.contains("VEN_106B&DEV_EEEE"));
     assert!(first.contains("SDC_SAVE_TO_DATABASE"));
     assert!(first.contains(STATUS_FILE));
-    assert!(first.contains(marker::FIRST_START));
+    let success = first.find(marker::FIRST_START).unwrap();
+    let failed = first.find(marker::DISPLAY_FAILED).unwrap();
+    assert!(first[failed..success].contains("exit 1"));
+    assert!(first[success..].contains("Remove-ItemProperty"));
+    assert!(logon.contains("if (-not (Test-Path"));
+    assert!(
+        !logon.contains("New-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Force")
+    );
 }
 
 #[test]
@@ -247,7 +256,10 @@ fn the_first_logon_installs_the_serial_driver_and_the_clipboard_helper_before_it
     assert!(entries < run && run < done);
     assert!(script[run..done].contains("Where-Object { $_.StartsWith('guesthouse: ') }"));
     assert!(script[run..done].contains("if ($said) { Say $d $said }"));
-    assert!(!script[entries..done].contains("exit"), "the entries cannot end the first logon");
+    assert!(
+        !script[entries..at("$path = Join-Path $env:LOCALAPPDATA")].contains("exit"),
+        "the entries cannot end the first logon"
+    );
     let names: Vec<&str> = clipboard_files().iter().map(|(name, _)| *name).collect();
     assert_eq!(
         names,

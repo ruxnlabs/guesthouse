@@ -71,14 +71,16 @@ fn clipboard_entries() -> String {
     quoted.join(", ")
 }
 
-/// Where `FIRST_START_FILE` is copied inside Windows so `RunOnce` runs it with a fixed path.
-const FIRST_START_GUEST_PATH: &str = r"C:\Windows\Temp\guesthouse-first-start.ps1";
+/// Keep trying at sign-in until the display is verified. Both the script and its registration
+/// belong to the installing account so its ordinary desktop session can remove them.
+const FIRST_START_RUN_KEY: &str = r"HKCU:\Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// PowerShell helper function `Say` that appends a marker line to `GHSTAT.TXT` on the stick
 /// (flushing straight through to disk) and also tries COM1 in case a serial driver exists.
 pub(crate) fn say_helper() -> String {
     format!(
-        r#"function Say([string]$Drive, [string]$Line) {{
+        r#"function Say([string]$Drive, [string]$Line, [switch]$Required) {{
+  $sent = $false
   if ($Drive) {{
     try {{
       $path = '{{0}}:\{status}' -f $Drive
@@ -93,6 +95,7 @@ pub(crate) fn say_helper() -> String {
           $fs.Position = $pos
           $fs.Write($bytes, 0, $bytes.Length)
           $fs.Flush($true)
+          $sent = $true
         }}
       }} finally {{
         $fs.Close()
@@ -104,8 +107,10 @@ pub(crate) fn say_helper() -> String {
     $p = New-Object System.IO.Ports.SerialPort COM1,115200
     $p.Open()
     $p.WriteLine($Line)
+    $sent = $true
     $p.Close()
   }} catch {{}}
+  if ($Required -and -not $sent) {{ throw 'Could not report first start to Guesthouse' }}
 }}
 "#,
         status = STATUS_FILE,
@@ -143,7 +148,7 @@ Set-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Po
 /// start-time task (`driver_update::windows_task`), trust the driver certificate, run the
 /// package's `install.ps1`, check the driver is in Windows' driver store, install virtio-win's
 /// drivers and the clipboard's helper that are on the stick, queue `FIRST_START_FILE` in
-/// `RunOnce`, and reboot. The display and the task come before the driver, so a driver that fails
+/// the account’s sign-in key, and reboot. The display and the task come before the driver, so a driver that fails
 /// still leaves a machine that shuts down from the app and can take a newer driver at a later
 /// start. Test signing is turned on in the answer file's `specialize` pass, one
 /// start earlier: it takes effect only at the next start, and without it Windows refuses the
@@ -199,9 +204,16 @@ if (Test-Path $agentInstaller) {{
     ForEach-Object {{ [string]$_ }} | Where-Object {{ $_.StartsWith('{says}') }}) | Select-Object -Last 1
   if ($said) {{ Say $d $said }}
 }}
+try {{
+  $path = Join-Path $env:LOCALAPPDATA '{first_start}'
+  Copy-Item -Force ("{{0}}:\{first_start}" -f $d) $path -ErrorAction Stop
+  if (-not (Test-Path '{run_key}')) {{ New-Item -Path '{run_key}' -ErrorAction Stop | Out-Null }}
+  Set-ItemProperty -Path '{run_key}' -Name GuesthouseFirstStart -Value ('powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{{0}}"' -f $path) -ErrorAction Stop
+}} catch {{
+  Say $d '{failed} 0xfirststart'
+  exit 1
+}}
 Say $d '{ok}'
-Copy-Item -Force ("{{0}}:\{first_start}" -f $d) '{guest_path}'
-Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name GuesthouseFirstStart -Value 'powershell -NoProfile -ExecutionPolicy Bypass -File {guest_path}'
 shutdown /r /t 5
 "#,
         say = say_helper(),
@@ -218,7 +230,7 @@ shutdown /r /t 5
         ok = marker::DRIVER_INSTALLED,
         failed = marker::DRIVER_FAILED,
         first_start = FIRST_START_FILE,
-        guest_path = FIRST_START_GUEST_PATH,
+        run_key = FIRST_START_RUN_KEY,
         start_task = crate::driver_update::windows_task::START_TASK_FILE,
     )
 }
@@ -239,12 +251,10 @@ public static class GhDispCfg {{
     const uint QDC_ONLY_ACTIVE_PATHS = 2;
     const uint PATH_ACTIVE = 1;
     const uint MODE_INVALID = 0xFFFFFFFF;
-    const uint SDC_TOPOLOGY_SUPPLIED = 0x10;
     const uint SDC_USE_SUPPLIED_DISPLAY_CONFIG = 0x20;
     const uint SDC_APPLY = 0x80;
     const uint SDC_SAVE_TO_DATABASE = 0x200;
     const uint SDC_ALLOW_CHANGES = 0x400;
-    const uint SDC_ALLOW_PATH_ORDER_CHANGES = 0x2000;
     const uint GET_ADAPTER_NAME = 4;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -275,7 +285,11 @@ public static class GhDispCfg {{
         public uint id;
         public uint luidLow;
         public int luidHigh;
-        public uint w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11;
+        // DISPLAYCONFIG_MODE_INFO's union is 48 bytes. Keep the whole target mode when
+        // passing it back. A source mode's signed desktop position starts at byte 28.
+        public uint width, height, pixelFormat;
+        public int x, y;
+        public uint w5, w6, w7, w8, w9, w10, w11;
     }}
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -307,75 +321,94 @@ public static class GhDispCfg {{
         name.size = (uint)Marshal.SizeOf(typeof(AdapterName));
         name.luidLow = low;
         name.luidHigh = high;
-        if (DisplayConfigGetDeviceInfo(ref name) != 0 || name.path == null) return false;
-        return name.path.ToUpperInvariant().Contains("VEN_106B&DEV_EEEE");
+        Check(DisplayConfigGetDeviceInfo(ref name), "get adapter name");
+        return name.path != null && name.path.IndexOf(@"PCI#VEN_106B&DEV_EEEE", StringComparison.OrdinalIgnoreCase) >= 0;
     }}
 
-    static bool Query(uint flags, out PathInfo[] paths, out ModeInfo[] modes) {{
-        paths = null;
-        modes = null;
-        uint pc = 0, mc = 0;
-        if (GetDisplayConfigBufferSizes(flags, out pc, out mc) != 0 || pc == 0) return false;
-        paths = new PathInfo[pc];
-        modes = new ModeInfo[mc > 0 ? mc : 1];
-        return QueryDisplayConfig(flags, ref pc, paths, ref mc, modes, IntPtr.Zero) == 0;
+    static void Check(int result, string operation) {{
+        if (result != 0) throw new InvalidOperationException(operation + " returned " + result);
     }}
 
-    public static bool SaveSolo() {{
+    static void Query(uint flags, out PathInfo[] paths, out ModeInfo[] modes) {{
+        uint pc, mc;
+        Check(GetDisplayConfigBufferSizes(flags, out pc, out mc), "size display buffers");
+        paths = new PathInfo[Math.Max(pc, 1)];
+        modes = new ModeInfo[Math.Max(mc, 1)];
+        Check(QueryDisplayConfig(flags, ref pc, paths, ref mc, modes, IntPtr.Zero), "query display paths");
+        // The size call gives upper bounds. Only the counts written by the query are valid.
+        Array.Resize(ref paths, (int)pc);
+        Array.Resize(ref modes, (int)mc);
+    }}
+
+    static bool Ours(PathInfo p) {{
+        return IsOurs(p.srcLuidLow, p.srcLuidHigh);
+    }}
+
+    public static void SaveSolo() {{
         PathInfo[] paths;
         ModeInfo[] modes;
-        if (Query(QDC_ALL_PATHS, out paths, out modes)) {{
-            for (int i = 0; i < paths.Length; i++) {{
-                if (IsOurs(paths[i].srcLuidLow, paths[i].srcLuidHigh) && paths[i].targetAvailable != 0) {{
-                    if ((paths[i].flags & PATH_ACTIVE) == 0) {{
-                        PathInfo only = paths[i];
-                        only.flags |= PATH_ACTIVE;
-                        only.srcModeIdx = MODE_INVALID;
-                        only.tgtModeIdx = MODE_INVALID;
-                        SetDisplayConfig(1, new PathInfo[] {{ only }}, 0, null, SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES);
-                        System.Threading.Thread.Sleep(2000);
-                    }}
-                    break;
-                }}
-            }}
+        Query(QDC_ONLY_ACTIVE_PATHS, out paths, out modes);
+        int index = Array.FindIndex(paths, Ours);
+        if (index < 0) {{
+            Query(QDC_ALL_PATHS, out paths, out modes);
+            index = Array.FindIndex(paths, p => p.targetAvailable != 0 && Ours(p));
+            if (index < 0) throw new InvalidOperationException("Guesthouse display is not available yet");
+            PathInfo available = paths[index];
+            available.flags |= PATH_ACTIVE;
+            available.srcModeIdx = available.tgtModeIdx = MODE_INVALID;
+            Check(SetDisplayConfig(1, new[] {{ available }}, 0, null,
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES), "activate display");
+            Query(QDC_ONLY_ACTIVE_PATHS, out paths, out modes);
+            index = Array.FindIndex(paths, Ours);
+            if (index < 0) throw new InvalidOperationException("Guesthouse display is not active yet");
         }}
-        if (!Query(QDC_ONLY_ACTIVE_PATHS, out paths, out modes)) return false;
-        for (int i = 0; i < paths.Length; i++) {{
-            if (!IsOurs(paths[i].srcLuidLow, paths[i].srcLuidHigh)) continue;
-            uint si = paths[i].srcModeIdx;
-            uint ti = paths[i].tgtModeIdx;
-            if (si >= modes.Length || ti >= modes.Length) return false;
-            PathInfo only = paths[i];
-            ModeInfo src = modes[si];
-            ModeInfo tgt = modes[ti];
-            src.w3 = 0;
-            src.w4 = 0;
-            only.srcModeIdx = 0;
-            only.tgtModeIdx = 1;
-            int rc = SetDisplayConfig(1, new PathInfo[] {{ only }}, 2, new ModeInfo[] {{ src, tgt }}, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES);
-            return rc == 0;
-        }}
-        return false;
+        PathInfo only = paths[index];
+        if (only.srcModeIdx >= modes.Length || only.tgtModeIdx >= modes.Length ||
+            modes[only.srcModeIdx].infoType != 1 || modes[only.tgtModeIdx].infoType != 2)
+            throw new InvalidOperationException("Guesthouse display modes are not available yet");
+        ModeInfo src = modes[only.srcModeIdx], tgt = modes[only.tgtModeIdx];
+        src.x = src.y = 0;
+        only.srcModeIdx = 0;
+        only.tgtModeIdx = 1;
+        Check(SetDisplayConfig(1, new[] {{ only }}, 2, new[] {{ src, tgt }},
+            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES),
+            "save display topology");
+
+        Query(QDC_ONLY_ACTIVE_PATHS, out paths, out modes);
+        if (paths.Length != 1 || !Ours(paths[0]) || paths[0].srcModeIdx >= modes.Length)
+            throw new InvalidOperationException("Guesthouse display is not the only active display");
+        src = modes[paths[0].srcModeIdx];
+        if (src.infoType != 1 || src.x != 0 || src.y != 0)
+            throw new InvalidOperationException("Guesthouse display is not at the desktop origin");
     }}
 }}
 '@
+$d = [string](Get-Volume -FileSystemLabel {label} -ErrorAction SilentlyContinue).DriveLetter
 try {{
-  Add-Type -TypeDefinition $code -Language CSharp
-  for ($i = 0; $i -lt 10; $i++) {{
-    if ([GhDispCfg]::SaveSolo()) {{ break }}
-    Start-Sleep -Seconds 2
+  Add-Type -TypeDefinition $code -Language CSharp -ErrorAction Stop
+  for ($i = 1; ; $i++) {{
+    try {{ [GhDispCfg]::SaveSolo(); break }}
+    catch {{
+      if ($i -ge 60) {{ throw }}
+      Start-Sleep -Seconds 2
+    }}
   }}
-}} catch {{}}
-$d = [string](Get-Volume -FileSystemLabel {label}).DriveLetter
+}} catch {{
+  $reason = $_.Exception.GetBaseException().Message -replace '[\r\n]+', ' '
+  Say $d ('{display_failed} ' + $reason)
+  exit 1
+}}
 {version_function}$version = Get-GuesthouseDriverVersion
 if ($version) {{ Say $d ('{version_line} ' + $version) }}
-Say $d '{first_start}'
-Remove-Item -Force -ErrorAction SilentlyContinue '{guest_path}'
+Say $d '{first_start}' -Required
+Remove-ItemProperty -Path '{run_key}' -Name GuesthouseFirstStart -ErrorAction Stop
+Remove-Item -LiteralPath $PSCommandPath -Force
 "#,
         say = say_helper(),
         label = STICK_LABEL,
         first_start = marker::FIRST_START,
-        guest_path = FIRST_START_GUEST_PATH,
+        display_failed = marker::DISPLAY_FAILED,
+        run_key = FIRST_START_RUN_KEY,
         version_function = crate::driver_update::windows_task::driver_version_function(),
         version_line = crate::driver_update::report::version_line_start(),
     )

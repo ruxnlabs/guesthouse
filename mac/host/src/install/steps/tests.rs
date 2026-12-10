@@ -393,6 +393,29 @@ fn a_driver_windows_turns_away_gives_its_code_and_the_choice_to_go_on_without() 
 }
 
 #[test]
+fn windows_display_failure_keeps_the_stick_for_a_successful_sign_in_and_retry() {
+    let world = World::new("display-retry");
+    let source = Source::File { path: world.big_iso() };
+    let mut control = Control::default();
+    control.says = vec![
+        (1_000, windows::marker::SYSTEM_INSTALLED.into()),
+        (2_000, windows::marker::DRIVER_INSTALLED.into()),
+        (4_000, format!("{} save display topology returned 31", windows::marker::DISPLAY_FAILED)),
+    ];
+    let mut info = run(&world, Guest::Windows, source.clone(), &mut control, true, None);
+    let error = info.failure.as_ref().unwrap();
+    assert_eq!(error.step, Step::FirstStart);
+    assert!(error.reason.contains("returned 31"));
+    assert_eq!(machine_file(&world)["stick"], "stick.img");
+    assert!(info.retry());
+    control.says.push((control.now + 3_000, windows::marker::FIRST_START.into()));
+    let done = run(&world, Guest::Windows, source, &mut control, true, Some(info));
+    assert_eq!(done.state, Phase::Done, "{:?}", done.failure);
+    assert!(machine_file(&world).get("stick").is_none());
+    let _ = fs::remove_dir_all(world.root);
+}
+
+#[test]
 fn too_little_room_says_how_much_to_free() {
     let error = room_for(20, 12_400_000_000).unwrap_err();
     assert_eq!(error.code.as_deref(), Some("no_space"));

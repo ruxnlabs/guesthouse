@@ -451,12 +451,6 @@ fn an_installer_and_its_answers_come_after_the_disk_and_before_the_stick() {
         "-device",
         "usb-storage,drive=cd,bootindex=0",
         "-drive",
-        "if=none,id=cd-sata,format=raw,media=cdrom,readonly=on,file=/m/win/Win11.iso",
-        "-device",
-        "ich9-ahci,id=sata",
-        "-device",
-        "ide-cd,drive=cd-sata,bus=sata.0",
-        "-drive",
         "if=none,id=answers,format=raw,media=cdrom,readonly=on,file=/m/win/answers.iso",
         "-device",
         "usb-storage,drive=answers",
@@ -466,7 +460,20 @@ fn an_installer_and_its_answers_come_after_the_disk_and_before_the_stick() {
         "usb-storage,drive=stick,removable=on",
     ];
     want.splice(at..at, extra.iter().map(|a| a.to_string()));
-    assert_eq!(got, with_clipboard_port(&want));
+    let mut want = with_clipboard_port(&want);
+    // The installed machine drops this whole tail without changing the slots of its GPU or ports.
+    want.extend(
+        [
+            "-drive",
+            "if=none,id=cd-sata,format=raw,media=cdrom,readonly=on,file=/m/win/Win11.iso",
+            "-device",
+            "ich9-ahci,id=sata",
+            "-device",
+            "ide-cd,drive=cd-sata,bus=sata.0",
+        ]
+        .map(String::from),
+    );
+    assert_eq!(got, want);
 }
 
 /// Ubuntu's installer: its disc and answers as Windows', then its kernel, initrd and kernel
