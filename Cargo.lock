@@ -2713,6 +2713,10 @@ name = "guesthouse-messages"
 version = "0.19.1"
 
 [[package]]
+name = "guesthouse-nbd-server"
+version = "0.19.1"
+
+[[package]]
 name = "guesthouse-nvapi-shim"
 version = "0.19.1"
 dependencies = [

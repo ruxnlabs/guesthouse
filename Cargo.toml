@@ -58,6 +58,7 @@ default-members = [
     "windows/setup",
     "shared/jail",
     "shared/mcp",
+    "shared/nbd-server",
     "linux/messages",
     "guest/linux/presenter",
     "guest/p9",

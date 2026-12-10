@@ -1,0 +1,13 @@
+[package]
+name = "guesthouse-nbd-server"
+description = "A small NBD server with one disk: the fixed newstyle handshake and simple replies, enough for QEMU's own NBD client to use the disk. Nothing here calls the system: it speaks over any stream it's given, to any block device."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
