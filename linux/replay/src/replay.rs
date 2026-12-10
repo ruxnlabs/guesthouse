@@ -92,6 +92,8 @@ fn build_session(recording: &Recording<'_>) -> Result<ReplaySession, BadRecordin
         // A replay has no GPU to wait for, and its fences move only when the recording says.
         frame_wait: Duration::ZERO,
         copy_order: CopyOrder::Blocking,
+        // A replay's backend has no card to keep memory free on.
+        card_reserve: 0,
         // A replay has no QEMU to lay video memory into the window.
         vram_lock: false,
     };
