@@ -18,7 +18,7 @@ Windows, Ubuntu, Android, and macOS guests running real 3D, compute, and hardwar
 
 <img src="site/public/shots/mac-windows-screen.jpg" alt="Windows 11 ARM running inside Guesthouse on Apple silicon at 2x Retina DPI" width="100%">
 
-<sub>Windows 11 ARM running inside Guesthouse on Apple silicon at 2x Retina DPI (`ruxn PV Graphics Display 0.3.211.0`, DirectX 12).</sub>
+<sub>Windows 11 ARM running inside Guesthouse's floating-pill Metal viewer on Apple silicon at 2x Retina DPI (`ruxnwddm` + Kosmodrom).</sub>
 
 </div>
 
@@ -26,8 +26,8 @@ Windows, Ubuntu, Android, and macOS guests running real 3D, compute, and hardwar
 
 | | |
 |:---:|:---:|
-| <img src="site/public/shots/mac-app-hardware.jpg" alt="Guesthouse macOS app managing Windows 11 on ARM"> | <img src="site/public/shots/superposition-running.jpg" alt="Unigine Superposition benchmarking at 122 FPS inside a Windows VM on Linux"> |
-| **Apple silicon host** · Native macOS app, Retina scaling, per-VM controls | **Linux host** · Unigine Superposition at 122 FPS in a Windows VM |
+| <img src="site/public/shots/mac-app-hardware.jpg" alt="Guesthouse macOS GPUI app managing Windows 11 on ARM"> | <img src="site/public/shots/superposition-running.jpg" alt="Unigine Superposition benchmarking at 122 FPS inside a Windows VM on Linux"> |
+| **Apple silicon host** · Native macOS GPUI app, Retina scaling, per-VM controls | **Linux host** · Unigine Superposition at 122 FPS in a Windows VM |
 | <img src="site/public/shots/nvidia-smi-in-ubuntu.jpg" alt="nvidia-smi and CUDA inside an Ubuntu guest"> | <img src="site/public/shots/windows-guest-gpu.jpg" alt="RTX 5090 partitioned inside a Windows 11 guest on a Windows host"> |
 | **Ubuntu guests** · `nvidia-smi`, CUDA, and Vulkan via `nvfwd` | **Windows 11 host** · RTX 5090 shared via Virtual Machine Platform |
 
