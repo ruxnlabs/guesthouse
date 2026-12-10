@@ -541,7 +541,7 @@ stage_app() {
         die "guesthouse-daemon was built with the lab's stand-in card, which is never in a release."
     mkdir -p "$OUT/stage"
     stage_intel_probe
-    for program in guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-vm \
+    for program in guesthouse-check guesthouse-daemon guesthouse-jail guesthouse-share guesthouse-task guesthouse-vm guesthouse-partitions \
         guesthouse-report guesthouse-remote-view guesthouse-clock-helper; do
         cp "$target_folder/release/$program" "$OUT/stage/"
     done

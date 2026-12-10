@@ -61,6 +61,8 @@ pub struct Context {
     pub block_devices: PathBuf,
     /// The names that stay with a drive, as links to wherever the kernel put it this time.
     pub drive_ids: PathBuf,
+    /// The same for partitions, by the GUID each has in its drive's GPT.
+    pub partition_ids: PathBuf,
     pub mount_table: PathBuf,
     pub swaps: PathBuf,
     /// What udev knows of each block device, a file for each by its major and minor numbers.
@@ -122,6 +124,7 @@ impl Context {
             usb_nodes: "/dev/bus/usb".into(),
             block_devices: "/sys/class/block".into(),
             drive_ids: "/dev/disk/by-id".into(),
+            partition_ids: "/dev/disk/by-partuuid".into(),
             mount_table: "/proc/self/mountinfo".into(),
             swaps: "/proc/swaps".into(),
             udev_data: "/run/udev/data".into(),

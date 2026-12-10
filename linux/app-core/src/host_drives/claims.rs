@@ -2,7 +2,8 @@
 //! start or a list says when it can't.
 
 use super::{
-    HostDrive, can_open, cannot_open, host_drives, is_a_partition, is_partition, missing, node, not_a_drive,
+    HostDrive, HostPartition, can_open, cannot_open, host_drives, is_a_partition, is_partition, missing,
+    node, not_a_drive, partitions,
 };
 use crate::context::Context;
 use crate::machine::{Drive, Machine, load_all};
@@ -70,10 +71,16 @@ impl Claim {
     }
 }
 
-/// The other machine that keeps the drive `id` from this one as `role`, and how.
-pub(crate) fn claimant<'a>(id: &str, role: Role, others: &'a OtherMachines) -> Option<(&'a Machine, Claim)> {
-    let starts_from = |other: &&Machine| other.system_drive.as_ref().is_some_and(|drive| drive.id == id);
-    let beside = |other: &&Machine| other.drives.iter().any(|drive| drive.id == id);
+/// The other machine that keeps `drive` from this one as `role`, and how. Machines with different
+/// partitions of one drive don't keep them from each other.
+pub(crate) fn claimant<'a>(
+    drive: &Drive,
+    role: Role,
+    others: &'a OtherMachines,
+) -> Option<(&'a Machine, Claim)> {
+    let starts_from =
+        |other: &&Machine| other.system_drive.as_ref().is_some_and(|theirs| theirs.overlaps(drive));
+    let beside = |other: &&Machine| other.drives.iter().any(|theirs| theirs.overlaps(drive));
     if let Some(other) = others.all.iter().find(starts_from) {
         return Some((other, Claim::StartsFrom));
     }
@@ -84,8 +91,8 @@ pub(crate) fn claimant<'a>(id: &str, role: Role, others: &'a OtherMachines) -> O
 }
 
 /// The host's use of a drive, as a line under it in a list.
-fn in_use_note(drive: &HostDrive) -> Option<String> {
-    let reason = drive.in_use.as_deref()?;
+fn in_use_note(reason: Option<&str>) -> Option<String> {
+    let reason = reason?;
     let mut letters = reason.chars();
     let first = letters.next()?.to_uppercase();
     Some(format!("{first}{}.", letters.as_str()))
@@ -94,17 +101,45 @@ fn in_use_note(drive: &HostDrive) -> Option<String> {
 /// Why a drive can't be added beside this machine's disk, if it can't: the host has it, this machine
 /// has it, or another has it as [`claimant`] says.
 pub fn why_not_offered(drive: &HostDrive, machine: &Machine, others: &OtherMachines) -> Option<String> {
-    let has_it = |theirs: &Drive| theirs.id == drive.id;
-    if machine.drives.iter().any(has_it) {
+    let whole = Drive::new(&drive.id);
+    why_not_given(&whole, machine, others).or_else(|| in_use_note(drive.in_use.as_deref()))
+}
+
+/// The same for one partition of the drive, given with any others of it this machine has beside its
+/// disk.
+pub fn why_partition_not_offered(
+    drive: &HostDrive,
+    part: &HostPartition,
+    machine: &Machine,
+    others: &OtherMachines,
+) -> Option<String> {
+    if !part.gpt {
+        return Some("In an MBR table. Only a GPT drive's partitions can be given.".to_owned());
+    }
+    let one = Drive::partitions(&drive.id, vec![part.uuid.clone()]);
+    why_not_given(&one, machine, others).or_else(|| in_use_note(part.in_use.as_deref()))
+}
+
+/// Why this machine can't have `drive` beside its disk as other machines have theirs.
+fn why_not_given(drive: &Drive, machine: &Machine, others: &OtherMachines) -> Option<String> {
+    if machine.drives.iter().any(|theirs| theirs.overlaps(drive)) {
         return Some("This machine has it already.".to_owned());
     }
-    if machine.system_drive.as_ref().is_some_and(has_it) {
+    if machine.system_drive.as_ref().is_some_and(|theirs| theirs.overlaps(drive)) {
         return Some("This machine starts from it.".to_owned());
     }
-    if let Some((other, claim)) = claimant(&drive.id, Role::Beside, others) {
-        return Some(claim.note(other));
+    claimant(drive, Role::Beside, others).map(|(other, claim)| claim.note(other))
+}
+
+/// What the host uses the drive for, or the chosen partitions of it, as the end of a sentence.
+fn host_use(host: &HostDrive, drive: &Drive) -> Option<String> {
+    if drive.partitions.is_empty() {
+        return host.in_use.clone();
     }
-    in_use_note(drive)
+    let chosen = host.partitions.iter().filter(|part| drive.partitions.contains(&part.uuid));
+    chosen
+        .into_iter()
+        .find_map(|part| Some(format!("in use, as {} is {}", part.kernel_name, part.in_use.as_ref()?)))
 }
 
 /// What to say beside a drive a machine has, if it can't be used now. The start check says the same
@@ -121,13 +156,18 @@ pub fn drive_note(
     if is_partition(context, drive) {
         return Some("A partition. Only whole disks can be given.".to_owned());
     }
+    if !drive.partitions.is_empty()
+        && let Err(problem) = partitions::kernel_names(context, drive)
+    {
+        return Some(problem.0);
+    }
     let Some(host) = listed.iter().find(|host| host.id == drive.id) else {
         return Some(not_a_drive(&drive.id));
     };
-    if let Some((other, claim)) = claimant(&drive.id, Role::Beside, others) {
+    if let Some((other, claim)) = claimant(drive, Role::Beside, others) {
         return Some(claim.note(other));
     }
-    in_use_note(host)
+    in_use_note(host_use(host, drive).as_deref())
 }
 
 /// Why `drive` can't be given to this machine as `role` now: it's gone, it's a partition, another
@@ -142,6 +182,7 @@ fn drive_problem(
 ) -> Option<String> {
     let id = &drive.id;
     let host = listed.iter().find(|host| host.id == *id);
+    let title = drive.title();
     if !node(context, drive).exists() {
         return Some(match role {
             Role::System => crate::system_drive::missing(machine, id),
@@ -151,16 +192,22 @@ fn drive_problem(
     if is_partition(context, drive) {
         return Some(is_a_partition(id));
     }
-    if let Some((other, claim)) = claimant(id, role, others) {
-        return Some(claim.problem(other, id));
+    // The partitions are there, on this drive, in a GPT udev knows.
+    if !drive.partitions.is_empty()
+        && let Err(problem) = partitions::made(context, drive)
+    {
+        return Some(problem.0);
     }
-    if let Some(reason) = host.and_then(|host| host.in_use.as_deref()) {
+    if let Some((other, claim)) = claimant(drive, role, others) {
+        return Some(claim.problem(other, &title));
+    }
+    if let Some(reason) = host.and_then(|host| host_use(host, drive)) {
         return Some(match role {
             Role::System => {
-                format!("The drive {id} is {reason}. Unmount it, or stop what else has it, first.")
+                format!("The drive {title} is {reason}. Unmount it, or stop what else has it, first.")
             }
             Role::Beside => {
-                format!("The drive {id} is {reason}. Unmount it first, or remove it in the settings.")
+                format!("The drive {title} is {reason}. Unmount it first, or remove it in the settings.")
             }
         });
     }
@@ -170,7 +217,7 @@ fn drive_problem(
     if !can_open(context, drive) {
         return Some(match role {
             Role::System => crate::system_drive::cannot_open(machine, id),
-            Role::Beside => cannot_open(id),
+            Role::Beside => cannot_open(&title),
         });
     }
     match role {

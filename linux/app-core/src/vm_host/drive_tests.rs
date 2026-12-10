@@ -130,7 +130,7 @@ fn give_a_loop_device(jailed: Jailed) {
         kind: Kind::Plain,
         cores: 1,
         ram_gib: 1,
-        drives: vec![Drive { id: "lab-loop".into() }],
+        drives: vec![Drive::new("lab-loop")],
         ..Machine::new("lab", "Lab", disk.to_str().unwrap(), vars.to_str().unwrap())
     };
     let plan = VmPlan::new(&context, &machine, Boot::Plain { iso: String::new() }, slots::first(), 0);

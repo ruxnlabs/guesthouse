@@ -122,6 +122,7 @@ pub fn scratch_context(scratch: &Scratch) -> Context {
     // Nor does it have drives, or use any, unless a test says so.
     context.block_devices = scratch.path("block");
     context.drive_ids = scratch.path("drive-ids");
+    context.partition_ids = scratch.path("partition-ids");
     context.mount_table = scratch.path("mountinfo");
     context.swaps = scratch.path("swaps");
     context.udev_data = scratch.path("udev");

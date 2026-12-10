@@ -14,7 +14,7 @@ const SHORT_FLAGS: [&str; 10] =
     ["-hda", "-hdb", "-hdc", "-hdd", "-cdrom", "-fda", "-fdb", "-mtdblock", "-sd", "-pflash"];
 
 /// The node drivers that are all data, so they have no backing files to name.
-const FLAT_DRIVERS: [&str; 3] = ["raw", "file", "host_device"];
+const FLAT_DRIVERS: [&str; 4] = ["raw", "file", "host_device", "nbd"];
 
 /// Panics with what the line does that the rules do not allow.
 pub fn check(arguments: &[String]) {

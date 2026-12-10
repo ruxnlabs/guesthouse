@@ -342,7 +342,7 @@ pub(super) fn set(
             only_for_windows(&machine, key)?;
             must_be_off(context, &machine)?;
             let notes = crate::system_drive::choose(context, &mut machine, value)?;
-            said(out, key, crate::system_drive::shown(&machine))?;
+            said(out, key, &crate::system_drive::shown(&machine))?;
             for note in notes {
                 writeln!(out, "{note}")?;
             }

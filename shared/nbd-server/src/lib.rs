@@ -61,19 +61,28 @@ pub enum Ended {
 
 /// Serves `disk` over the stream, from the server's greeting to the client's last request. An
 /// error is the stream's, or a client that broke the protocol, after which nothing more can be said.
-pub fn serve<R: Read, W: Write, D: BlockDevice + ?Sized>(reader: R, writer: W, disk: &D) -> io::Result<Ended> {
+pub fn serve<R: Read, W: Write, D: BlockDevice + ?Sized>(
+    reader: R,
+    writer: W,
+    disk: &D,
+) -> io::Result<Ended> {
     let mut reader = BufReader::with_capacity(STREAM_BUFFER, reader);
     let mut writer = BufWriter::with_capacity(STREAM_BUFFER, writer);
-    match handshake(&mut reader, &mut writer, disk) {
-        Ok(true) => {}
-        Ok(false) => return Ok(Ended::Done),
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(Ended::Closed),
-        Err(error) => return Err(error),
-    }
-    match transmission(&mut reader, &mut writer, disk) {
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(Ended::Closed),
+    let ended = match handshake(&mut reader, &mut writer, disk) {
+        Ok(true) => transmission(&mut reader, &mut writer, disk),
+        Ok(false) => Ok(Ended::Done),
+        Err(error) => Err(error),
+    };
+    match ended {
+        Err(error) if went(&error) => Ok(Ended::Closed),
         ended => ended,
     }
+}
+
+/// Whether the client went without a word: the stream ended, or a client that was killed reset it.
+fn went(error: &io::Error) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    matches!(error.kind(), UnexpectedEof | ConnectionReset | BrokenPipe)
 }
 
 fn broken(what: &str) -> io::Error {
@@ -253,9 +262,9 @@ fn transmission<D: BlockDevice + ?Sized>(
                 reader.read_exact(data)?;
                 let done = match blocks_of(disk, offset, length) {
                     None => Err(BlockError::OutOfRange),
-                    Some(lba) => disk.write(lba, data).and_then(|()| {
-                        if flags & CMD_FLAG_FUA != 0 { disk.flush() } else { Ok(()) }
-                    }),
+                    Some(lba) => disk
+                        .write(lba, data)
+                        .and_then(|()| if flags & CMD_FLAG_FUA != 0 { disk.flush() } else { Ok(()) }),
                 };
                 simple_reply(writer, done.err().map_or(0, |error| error.code()), cookie)?;
             }

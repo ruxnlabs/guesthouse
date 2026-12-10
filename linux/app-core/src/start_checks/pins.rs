@@ -246,7 +246,7 @@ fn what_runs_beside_it_is_said_last_in_this_order() {
     let port = listener.local_addr().unwrap().port();
     let wanting = Machine {
         vcache_pin: true,
-        drives: vec![crate::machine::Drive { id: "ata-Gone_1".into() }],
+        drives: vec![crate::machine::Drive::new("ata-Gone_1")],
         forwards: vec![Forward::new(Protocol::Tcp, port, 80)],
         ..machine
     };

@@ -9,7 +9,7 @@ const SAMSUNG: &str = "nvme-Samsung_SSD_970_EVO_Plus_1TB_S1";
 /// A machine on a drive that isn't on this PC, which goes on NVMe.
 fn on_drive() -> Machine {
     Machine {
-        system_drive: Some(Drive { id: SAMSUNG.into() }),
+        system_drive: Some(Drive::new(SAMSUNG)),
         ..Machine::new("win", "Win", "/m/disk.qcow2", "/m/vars.fd")
     }
 }
@@ -63,11 +63,8 @@ fn the_drive_goes_on_the_controller_of_its_kind_whatever_the_image_had() {
         device(&Machine { nvme: false, ..on_drive() }),
         "nvme,serial=guesthouse,drive=hd0,bootindex=1"
     );
-    let sata = Machine {
-        system_drive: Some(Drive { id: "ata-Samsung_SSD_860_S3Z".into() }),
-        nvme: true,
-        ..on_drive()
-    };
+    let sata =
+        Machine { system_drive: Some(Drive::new("ata-Samsung_SSD_860_S3Z")), nvme: true, ..on_drive() };
     assert_eq!(device(&sata), "ide-hd,bus=ahci.0,drive=hd0,bootindex=1");
     scratch.write("block/sda/queue/physical_block_size", "4096\n");
     assert_eq!(device(&sata), "ide-hd,bus=ahci.0,drive=hd0,bootindex=1,physical_block_size=4096");
@@ -90,9 +87,9 @@ fn the_words_before_and_after_the_disk_are_those_of_a_machine_on_an_image() {
 
 #[test]
 fn drives_beside_it_take_the_numbers_after_it() {
-    let machine = Machine { drives: vec![Drive { id: "ata-Other".into() }], ..on_drive() };
+    let machine = Machine { drives: vec![Drive::new("ata-Other")], ..on_drive() };
     let (_scratch, plan) = plan_of(&machine);
-    assert_eq!(plan.opened_drives(), [Drive { id: SAMSUNG.into() }, Drive { id: "ata-Other".into() }]);
+    assert_eq!(plan.opened_drives(), [Drive::new(SAMSUNG), Drive::new("ata-Other")]);
     let arguments = plan.qemu_arguments();
     assert!(arguments.iter().any(|word| word == "fd=41,set=41"));
     assert!(
@@ -147,4 +144,43 @@ fn the_app_finds_the_machine_its_qemu_runs_by_the_drive() {
         "a drive beside a disk isn't a system drive"
     );
     assert!(!names_system_drive(b"fd=40,set=40", "win", SAMSUNG));
+}
+
+/// A machine on some partitions of a drive.
+fn on_partitions() -> Machine {
+    let drive = Drive::partitions(SAMSUNG, vec!["aaaa-1".into(), "bbbb-2".into()]);
+    Machine { system_drive: Some(drive), ..on_drive() }
+}
+
+#[test]
+fn partitions_are_a_disk_on_the_socket_qemu_is_handed_with_no_set() {
+    let machine =
+        Machine { drives: vec![Drive::partitions("ata-Other", vec!["cccc-3".into()])], ..on_partitions() };
+    let (_scratch, plan) = plan_of(&machine);
+    let arguments = plan.qemu_arguments();
+    super::drive_rules::check(&arguments);
+    let system = format!(
+        "driver=nbd,node-name=hd0,server.type=fd,server.str=40,export=guesthouse-system-drive:win:{SAMSUNG}"
+    );
+    let at = arguments.iter().position(|word| *word == system).unwrap();
+    assert_eq!(arguments[at - 1], "-blockdev");
+    assert_eq!(arguments[at + 1..at + 3], ["-device", "nvme,serial=guesthouse,drive=hd0,bootindex=1"]);
+    let beside = "driver=nbd,node-name=drive1,server.type=fd,server.str=41";
+    assert!(arguments.iter().any(|word| word == beside), "{arguments:?}");
+    assert!(arguments.iter().any(|word| word == "ide-hd,bus=ahci.3,drive=drive1"));
+    // QEMU closes what it puts in a set before the disk is opened, and the socket would be gone.
+    assert!(
+        !arguments.iter().any(|word| word.starts_with("fd=40,") || word.starts_with("fd=41,")),
+        "{arguments:?}"
+    );
+}
+
+#[test]
+fn the_app_finds_the_machine_on_partitions_by_the_export() {
+    let exported = format!(
+        "driver=nbd,node-name=hd0,server.type=fd,server.str=40,export=guesthouse-system-drive:win:{SAMSUNG}"
+    );
+    assert!(names_system_drive(exported.as_bytes(), "win", SAMSUNG));
+    assert!(!names_system_drive(exported.as_bytes(), "games", SAMSUNG));
+    assert!(!names_system_drive(b"driver=nbd,node-name=drive1,server.type=fd,server.str=41", "win", SAMSUNG));
 }

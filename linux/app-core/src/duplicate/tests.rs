@@ -60,7 +60,7 @@ fn a_copy_keeps_what_the_guest_relies_on_and_gets_its_own_identity() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let mut source = create(&context, &new_plain(&scratch, "Lab", "")).unwrap();
-    source.drives = vec![Drive { id: "usb-Some_Stick".into() }];
+    source.drives = vec![Drive::new("usb-Some_Stick")];
     source.start_with_pc = true;
     source.save(&context).unwrap();
     fill(&source.disk, 0x11);
@@ -275,7 +275,7 @@ fn the_cost_says_what_a_copy_takes() {
     let context = scratch_context(&scratch);
     let mut source = create(&context, &new_plain(&scratch, "Cost", "")).unwrap();
     fill(&source.disk, 0x33);
-    source.drives = vec![Drive { id: "usb-Some_Stick".into() }];
+    source.drives = vec![Drive::new("usb-Some_Stick")];
     let plan = plan_duplicate(&context, &source, &copy_name(&source), false).unwrap();
     assert_eq!(plan.copy.name, "Cost Copy");
     assert!(plan.disk_gib > 0.0);

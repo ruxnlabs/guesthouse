@@ -186,7 +186,7 @@ fn a_failed_start_on_nvme_that_is_no_trial_stays_a_failure() {
 #[test]
 fn a_machine_on_a_drive_is_never_moved_and_a_trial_its_image_has_waits_for_the_image() {
     let rig = rig("ready\r\n");
-    let drive = Some(crate::machine::Drive { id: "nvme-Disk_1".into() });
+    let drive = Some(crate::machine::Drive::new("nvme-Disk_1"));
     let on_drive = Machine { system_drive: drive.clone(), ..machine(&rig.context) };
     assert!(!ready_windows(&mut Task::new(&rig.context, &rig.host, "start", on_drive.clone())).unwrap());
     assert_eq!(pending(&rig.context, &on_drive), None);

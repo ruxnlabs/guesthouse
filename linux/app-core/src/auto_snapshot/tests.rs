@@ -500,7 +500,7 @@ fn a_start_from_a_drive_leaves_the_images_offer_to_go_back() {
     start(&context, &machine, false);
     let offered = restore_point(&context, &machine).unwrap();
     let on_drive =
-        Machine { system_drive: Some(crate::machine::Drive { id: "nvme-Disk_1".into() }), ..machine.clone() };
+        Machine { system_drive: Some(crate::machine::Drive::new("nvme-Disk_1")), ..machine.clone() };
     start(&context, &on_drive, true);
     assert_eq!(restore_point(&context, &machine), Some(offered), "back on the image, it is still offered");
     assert!(record::read(&context, &machine).pending);

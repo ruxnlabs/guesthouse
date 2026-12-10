@@ -438,7 +438,7 @@ mod tests {
         mac.network.passt = true;
         mac.share = Some("/home/me/Shared".into());
         mac.sound = Some(crate::vm_args::Sound { sink: None });
-        mac.drives = vec![crate::machine::Drive { id: "ata-SSD".into() }];
+        mac.drives = vec![crate::machine::Drive::new("ata-SSD")];
         let arguments = mac.qemu_arguments();
         assert!(value_after(&arguments, "-netdev").starts_with("passt,id=net0,mtu=1500,"));
         let link = arguments.iter().find(|word| word.starts_with("user,id=link,restrict=on,")).unwrap();

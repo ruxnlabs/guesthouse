@@ -647,7 +647,7 @@ mod tests {
     }
 
     fn with_drive(machine: Machine, id: &str) -> Machine {
-        Machine { drives: vec![crate::machine::Drive { id: id.into() }], ..machine }
+        Machine { drives: vec![crate::machine::Drive::new(id)], ..machine }
     }
 
     #[test]

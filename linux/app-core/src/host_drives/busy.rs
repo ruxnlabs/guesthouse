@@ -115,7 +115,7 @@ mod tests {
     const DISK: &str = "ata-Samsung_SSD_860_S3Z";
 
     fn said(context: &Context) -> String {
-        busy(context, &Drive { id: DISK.to_owned() })
+        busy(context, &Drive::new(DISK.to_owned()))
     }
 
     fn open_in(scratch: &Scratch, pid: u32, name: &str, target: &str) {

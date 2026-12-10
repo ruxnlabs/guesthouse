@@ -22,7 +22,7 @@ const TRANSFORMS: &str = "the media transforms";
 const DISPLAY_NAME: &str = "the display's name";
 
 fn on_drive() -> Option<Drive> {
-    Some(Drive { id: "nvme-Disk_1".into() })
+    Some(Drive::new("nvme-Disk_1"))
 }
 
 /// NVIDIA's driver with each of the scripts a start sends for it, so a step that is left out is left

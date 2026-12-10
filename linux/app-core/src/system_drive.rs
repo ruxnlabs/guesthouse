@@ -79,6 +79,69 @@ fn kernel_name_of_device(context: &Context, path: &Path) -> Option<String> {
     names.into_iter().find(|name| sysfs_text(&context.block_devices.join(name).join("dev")) == number)
 }
 
+/// The drive `given` names, whole or some of its partitions: a disk as [`listed_drive`] takes it, or
+/// partitions of one disk, separated by commas, each by its name under `/dev/disk/by-partuuid` or a path
+/// to it, such as `/dev/nvme0n1p3`.
+fn chosen_drive(context: &Context, given: &str) -> Result<(HostDrive, Drive)> {
+    let first = given.split(',').next().unwrap_or_default();
+    if !given.contains(',') && !names_partition(context, first) {
+        let found = listed_drive(context, given)?;
+        let drive = Drive::new(found.id.clone());
+        return Ok((found, drive));
+    }
+    let mut disk: Option<HostDrive> = None;
+    let mut uuids = Vec::new();
+    for one in given.split(',').map(str::trim) {
+        let unknown =
+            || Failure(format!("{one} is not a partition of this PC. /dev/disk/by-partuuid names them."));
+        let path = Path::new(one);
+        let name = if one.contains('/') {
+            kernel_name_of_device(context, path).ok_or_else(unknown)?
+        } else {
+            let real = fs::canonicalize(context.partition_ids.join(one)).map_err(|_| unknown())?;
+            real.file_name().map(|name| name.to_string_lossy().into_owned()).ok_or_else(unknown)?
+        };
+        let listed = host_drives(context);
+        let owner =
+            listed.into_iter().find(|drive| drive.partitions.iter().any(|part| part.kernel_name == name));
+        let owner = owner.ok_or_else(unknown)?;
+        let part = owner.partitions.iter().find(|part| part.kernel_name == name).ok_or_else(unknown)?;
+        if !part.gpt || part.uuid.is_empty() {
+            return Err(Failure(format!(
+                "{one} is in an MBR table. Only a GPT drive's partitions can be given."
+            )));
+        }
+        if !uuids.contains(&part.uuid) {
+            uuids.push(part.uuid.clone());
+        }
+        match &disk {
+            Some(disk) if disk.id != owner.id => {
+                return Err(Failure(format!(
+                    "{one} is on another drive. The partitions must all be on one."
+                )));
+            }
+            Some(_) => {}
+            None => disk = Some(owner),
+        }
+    }
+    let disk = disk.ok_or_else(|| Failure(format!("{given} names no partitions.")))?;
+    let drive = Drive::partitions(disk.id.clone(), uuids);
+    Ok((disk, drive))
+}
+
+/// Whether `given` leads to a partition rather than a disk.
+fn names_partition(context: &Context, given: &str) -> bool {
+    let path = Path::new(given);
+    let name = if given.contains('/') {
+        kernel_name_of_device(context, path)
+    } else {
+        fs::canonicalize(context.partition_ids.join(given))
+            .ok()
+            .and_then(|real| real.file_name().map(|name| name.to_string_lossy().into_owned()))
+    };
+    name.is_some_and(|name| context.block_devices.join(name).join("partition").exists())
+}
+
 /// The listed disk that `given` names: its name under `/dev/disk/by-id`, or a path to the device, such
 /// as `/dev/disk/by-id/...` or `/dev/nvme0n1`. A partition is refused, as Windows can't use one
 /// without its disk.
@@ -111,17 +174,26 @@ pub fn choose(context: &Context, machine: &mut Machine, given: &str) -> Result<V
         machine.save(context)?;
         return Ok(Vec::new());
     }
-    let found = listed_drive(context, given)?;
-    let drive = Drive { id: found.id.clone() };
+    let (found, drive) = chosen_drive(context, given)?;
     let others = OtherMachines::read(context, machine);
-    if let Some((other, claim)) = claimant(&drive.id, Role::System, &others) {
-        return Err(Failure(claim.problem(other, &drive.id)));
+    if let Some((other, claim)) = claimant(&drive, Role::System, &others) {
+        return Err(Failure(claim.problem(other, &drive.title())));
     }
-    if let Some(reason) = &found.in_use {
-        let id = &found.id;
+    let chosen = found.partitions.iter().filter(|part| drive.partitions.contains(&part.uuid));
+    let in_use = match drive.partitions.is_empty() {
+        true => found.in_use.clone(),
+        false => chosen
+            .into_iter()
+            .find_map(|part| Some(format!("in use, as {} is {}", part.kernel_name, part.in_use.as_ref()?))),
+    };
+    if let Some(reason) = &in_use {
+        let title = drive.title();
         return Err(Failure(format!(
-            "The drive {id} is {reason}. Unmount it, or stop what else has it, first."
+            "The drive {title} is {reason}. Unmount it, or stop what else has it, first."
         )));
+    }
+    if !drive.partitions.is_empty() {
+        crate::host_drives::partitions::made(context, &drive)?;
     }
     if let Some(problem) = sector_problem(context, &drive) {
         return Err(Failure(problem));
@@ -144,20 +216,26 @@ pub fn choose(context: &Context, machine: &mut Machine, given: &str) -> Result<V
         ));
     }
     if !can_open(context, &drive) {
-        let how = found
-            .access_command()
-            .map_or_else(|failure| failure.0, |commands| format!("As root:\n{commands}"));
+        let command = match drive.partitions.is_empty() {
+            true => found.access_command(),
+            false => crate::host_drives::partitions_access_command(&drive),
+        };
+        let how = command.map_or_else(|failure| failure.0, |commands| format!("As root:\n{commands}"));
         notes.push(format!(
             "This user can't read and write {} yet, and the app doesn't use sudo. {how}",
-            found.id
+            drive.title()
         ));
     }
     Ok(notes)
 }
 
-/// What `show` says of it.
-pub fn shown(machine: &Machine) -> &str {
-    machine.system_drive.as_ref().map_or(NONE, |drive| drive.id.as_str())
+/// What `show` says of it, which `set` takes back: the drive's name, or its partitions'.
+pub fn shown(machine: &Machine) -> String {
+    match &machine.system_drive {
+        None => NONE.to_owned(),
+        Some(drive) if drive.partitions.is_empty() => drive.id.clone(),
+        Some(drive) => drive.partitions.join(","),
+    }
 }
 
 /// Why the Windows on `drive` couldn't find itself on the controller it would go on: QEMU's SATA disk
@@ -190,5 +268,7 @@ pub(crate) fn cannot_open(machine: &Machine, id: &str) -> String {
     )
 }
 
+#[cfg(test)]
+mod partition_tests;
 #[cfg(test)]
 mod tests;

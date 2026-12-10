@@ -656,7 +656,7 @@ impl crate::monitor::Monitor for PowerButton {
 }
 
 fn on_drive() -> Machine {
-    Machine { system_drive: Some(crate::machine::Drive { id: "nvme-Disk_1".into() }), ..gpu_machine() }
+    Machine { system_drive: Some(crate::machine::Drive::new("nvme-Disk_1")), ..gpu_machine() }
 }
 
 #[test]

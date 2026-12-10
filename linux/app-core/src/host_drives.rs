@@ -18,8 +18,9 @@ use std::process::Command;
 
 mod busy;
 mod claims;
+pub mod partitions;
 
-pub use claims::{OtherMachines, drive_note, drive_problems, why_not_offered};
+pub use claims::{OtherMachines, drive_note, drive_problems, why_not_offered, why_partition_not_offered};
 pub(crate) use claims::{Role, claimant};
 
 /// Where QEMU finds the first drive open. The memory is at 12 and 13, the network at 10 and 11 and the
@@ -36,7 +37,8 @@ const PARTITION_FILE: &str = "partition";
 /// What udev's rule and `udevadm` can be told without quoting.
 const RULE_VALUE_PUNCTUATION: &str = "_-.:+";
 
-/// A disk of this PC. Only a whole disk can be given: Windows can't use a partition without its disk.
+/// A disk of this PC. It's given whole, or some of its partitions with a disk made around them, as Windows
+/// can't use a partition without its disk: see [`partitions`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostDrive {
     /// Its name under `/dev/disk/by-id`, which stays with it from one boot to the next.
@@ -51,6 +53,42 @@ pub struct HostDrive {
     pub in_use: Option<String>,
     /// What udev matches the disk by. Empty if it has none.
     pub serial: String,
+    pub partitions: Vec<HostPartition>,
+}
+
+/// A partition of a disk of this PC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostPartition {
+    /// Its GUID in the drive's GPT, its name under `/dev/disk/by-partuuid`. An MBR's partitions have a
+    /// name there too, but can't be given.
+    pub uuid: String,
+    pub kernel_name: String,
+    /// Its number in the drive's table.
+    pub number: u32,
+    pub bytes: u64,
+    /// Its name in the table, and the name and kind of the filesystem on it, if udev knows them.
+    pub name: String,
+    pub filesystem: String,
+    pub label: String,
+    pub gpt: bool,
+    /// What the host uses it for, as for a drive.
+    pub in_use: Option<String>,
+}
+
+impl HostPartition {
+    /// What to call it: its number, and what's on it.
+    pub fn title(&self) -> String {
+        let size = guesthouse_basics::words::size_as_maker_says(self.bytes);
+        let about: Vec<&str> = [&self.label, &self.name, &self.filesystem]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .map(String::as_str)
+            .collect();
+        match about.is_empty() {
+            true => format!("Partition {}, {size}", self.number),
+            false => format!("Partition {}, {size}, {}", self.number, about.join(", ")),
+        }
+    }
 }
 
 impl HostDrive {
@@ -87,6 +125,31 @@ impl HostDrive {
              sudo udevadm trigger --subsystem-match=block --property-match=ID_SERIAL={value}"
         ))
     }
+}
+
+/// The one step that needs root to give this user the chosen partitions of `drive`: a rule for each, as
+/// for a whole drive, matched by its GUID in the GPT, which stays with it.
+pub fn partitions_access_command(drive: &Drive) -> Result<String> {
+    let plain = |text: &str| text.chars().all(|letter| letter.is_ascii_hexdigit() || letter == '-');
+    let mut lines = Vec::new();
+    for uuid in &drive.partitions {
+        if uuid.is_empty() || !plain(uuid) {
+            return Err(Failure(format!("The partition {uuid} has no GUID that tells it apart for a rule.")));
+        }
+        let rule = format!(
+            "SUBSYSTEM==\"block\", ENV{{DEVTYPE}}==\"partition\", ENV{{ID_PART_ENTRY_UUID}}==\"{uuid}\", {}",
+            crate::usb::owner_only()
+        );
+        lines
+            .push(format!("echo '{rule}' | sudo tee /etc/udev/rules.d/70-guesthouse-partition-{uuid}.rules"));
+    }
+    lines.push("sudo udevadm control --reload".to_owned());
+    for uuid in &drive.partitions {
+        lines.push(format!(
+            "sudo udevadm trigger --subsystem-match=block --property-match=ID_PART_ENTRY_UUID={uuid}"
+        ));
+    }
+    Ok(lines.join("\n"))
 }
 
 /// Whether a kernel name is a drive worth offering.
@@ -226,11 +289,10 @@ pub fn host_drives(context: &Context) -> Vec<HostDrive> {
         if bytes == 0 {
             continue;
         }
-        let partitions =
-            sorted_names(&folder).into_iter().filter(|name| folder.join(name).join(PARTITION_FILE).exists());
-        let partition_use = partitions.into_iter().find_map(|name| {
-            let reason = uses.own_use(context, &name, &folder.join(&name))?;
-            Some(format!("in use, as {name} is {reason}"))
+        let partitions = host_partitions(context, &uses, &folder);
+        let partition_use = partitions.iter().find_map(|part| {
+            let reason = part.in_use.as_ref()?;
+            Some(format!("in use, as {} is {reason}", part.kernel_name))
         });
         found.push(HostDrive {
             id: id.clone(),
@@ -240,8 +302,35 @@ pub fn host_drives(context: &Context) -> Vec<HostDrive> {
             removable: sysfs_text(&folder.join("removable")) == "1",
             in_use: uses.own_use(context, &disk, &folder).or(partition_use),
             serial: udev_value(context, &sysfs_text(&folder.join("dev")), "ID_SERIAL"),
+            partitions,
         });
     }
+    found
+}
+
+/// The partitions of the disk in `folder`, in its table's order.
+fn host_partitions(context: &Context, uses: &Uses, folder: &Path) -> Vec<HostPartition> {
+    let names =
+        sorted_names(folder).into_iter().filter(|name| folder.join(name).join(PARTITION_FILE).exists());
+    let mut found: Vec<HostPartition> = names
+        .map(|name| {
+            let part = folder.join(&name);
+            let device = sysfs_text(&part.join("dev"));
+            let value = |property: &str| partitions::unescape_udev(&udev_value(context, &device, property));
+            HostPartition {
+                uuid: value("ID_PART_ENTRY_UUID"),
+                number: sysfs_text(&part.join(PARTITION_FILE)).parse().unwrap_or(0),
+                bytes: sysfs_text(&part.join("size")).parse::<u64>().unwrap_or(0) * SECTOR_BYTES,
+                name: value("ID_PART_ENTRY_NAME"),
+                filesystem: value("ID_FS_TYPE"),
+                label: value("ID_FS_LABEL"),
+                gpt: value("ID_PART_ENTRY_SCHEME") == "gpt",
+                in_use: uses.own_use(context, &name, &part),
+                kernel_name: name,
+            }
+        })
+        .collect();
+    found.sort_by_key(|part| part.number);
     found
 }
 
@@ -268,9 +357,30 @@ pub(crate) fn node(context: &Context, drive: &Drive) -> PathBuf {
     context.drive_ids.join(&drive.id)
 }
 
-/// QEMU runs as this user. It would only say it failed to open the drive.
+/// QEMU runs as this user. It would only say it failed to open the drive. For some of its partitions,
+/// the app opens them, and each must be this user's.
 pub fn can_open(context: &Context, drive: &Drive) -> bool {
-    access(node(context, drive), Access::READ_OK | Access::WRITE_OK).is_ok()
+    let can = |path: PathBuf| access(path, Access::READ_OK | Access::WRITE_OK).is_ok();
+    if drive.partitions.is_empty() {
+        return can(node(context, drive));
+    }
+    drive.partitions.iter().all(|uuid| can(partitions::partition_node(context, uuid)))
+}
+
+/// Why a partition is busy, as the start says it.
+pub(crate) fn busy_partition(context: &Context, drive: &Drive, uuid: &str) -> String {
+    let uses = Uses::read(context);
+    let reason = fs::canonicalize(partitions::partition_node(context, uuid)).ok().and_then(|real| {
+        let name = real.file_name()?.to_string_lossy().into_owned();
+        uses.own_use(context, &name, &context.block_devices.join(&name))
+    });
+    let what = format!("The partition {uuid} of the drive {}", drive.id);
+    match reason {
+        Some(reason) => format!("{what} is {reason}. Unmount it, or stop what else has it, and start again."),
+        None => {
+            format!("{what} is in use on this PC. Unmount it, or stop what else has it, and start again.")
+        }
+    }
 }
 
 /// Whether the name leads to a partition. It's the device that says so, in sysfs, and not how the name
@@ -286,13 +396,28 @@ pub fn add_drive(context: &Context, machine: &mut Machine, drive: Drive) -> Resu
         return Err(Failure::new("Android has no driver for the controller a drive goes on."));
     }
     let others = OtherMachines::read(context, machine);
-    if let Some((other, claim)) = claimant(&drive.id, Role::Beside, &others) {
-        return Err(Failure(claim.problem(other, &drive.id)));
+    if let Some((other, claim)) = claimant(&drive, Role::Beside, &others) {
+        return Err(Failure(claim.problem(other, &drive.title())));
     }
-    machine.drives.push(drive);
+    let before = machine.drives.clone();
+    // A drive is one disk in the guest, whatever of it is given, as two disks made from it would have the
+    // same GUID: more partitions of it join those it has.
+    let had = machine.drives.iter_mut().find(|had| had.id == drive.id);
+    match had {
+        Some(had) if !had.partitions.is_empty() && !drive.partitions.is_empty() => {
+            let new = drive
+                .partitions
+                .iter()
+                .filter(|part| !had.partitions.contains(part))
+                .cloned()
+                .collect::<Vec<_>>();
+            had.partitions.extend(new);
+        }
+        _ => machine.drives.push(drive),
+    }
     let saved = machine.save(context);
     if saved.is_err() {
-        machine.drives.pop();
+        machine.drives = before;
     }
     saved
 }
@@ -334,6 +459,9 @@ impl OpenDrives {
 fn open_drive(context: &Context, drive: &Drive) -> Result<OwnedFd> {
     // A name is only a link, and a hand-edited machine file could point it at any file. This looks
     // first, as opening some files (a pipe) would wait, and again on what was opened.
+    if !drive.partitions.is_empty() {
+        return partitions::open(context, drive);
+    }
     let is_block = |kind: fs::FileType| kind.is_block_device();
     if is_partition(context, drive) {
         return Err(Failure(is_a_partition(&drive.id)));
@@ -560,7 +688,7 @@ pub(crate) mod tests {
     }
 
     fn machine_with(drives: &[&str]) -> Machine {
-        let drives = drives.iter().map(|id| Drive { id: (*id).to_owned() }).collect();
+        let drives = drives.iter().map(|id| Drive::new((*id).to_owned())).collect();
         Machine { drives, ..Machine::new("vm", "VM", "/d", "/v") }
     }
 
@@ -657,7 +785,7 @@ pub(crate) mod tests {
     fn a_drive_that_is_not_there_says_so() {
         let scratch = Scratch::new();
         let context = pc_with_a_disk(&scratch);
-        let error = OpenDrives::open(&context, &[Drive { id: "gone".into() }]).unwrap_err();
+        let error = OpenDrives::open(&context, &[Drive::new("gone")]).unwrap_err();
         assert!(error.0.starts_with("The drive gone is missing."), "{error}");
     }
 
@@ -684,7 +812,7 @@ pub(crate) mod tests {
                 found[0].starts_with(&format!("{id} is a partition. Windows can't use one")),
                 "{found:?}"
             );
-            let error = OpenDrives::open(&context, &[Drive { id: id.into() }]).unwrap_err();
+            let error = OpenDrives::open(&context, &[Drive::new(id)]).unwrap_err();
             assert_eq!(error.0, found[0]);
         }
         let disk =
@@ -712,7 +840,7 @@ pub(crate) mod tests {
     fn a_name_that_leads_to_an_ordinary_file_is_not_a_drive_and_nothing_is_opened() {
         let scratch = Scratch::new();
         let context = pc_with_a_disk(&scratch);
-        let drives = [Drive { id: "ata-Samsung_SSD_860_S3Z".into() }];
+        let drives = [Drive::new("ata-Samsung_SSD_860_S3Z")];
         let error = OpenDrives::open(&context, &drives).unwrap_err();
         assert_eq!(error.0, "ata-Samsung_SSD_860_S3Z is not a drive.");
     }
@@ -764,12 +892,12 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         let mut machine = Machine { kind: crate::machine::Kind::Plain, ..machine_with(&[]) };
-        add_drive(&context, &mut machine, Drive { id: "a".into() }).unwrap();
-        add_drive(&context, &mut machine, Drive { id: "b".into() }).unwrap();
+        add_drive(&context, &mut machine, Drive::new("a")).unwrap();
+        add_drive(&context, &mut machine, Drive::new("b")).unwrap();
         assert_eq!(crate::machine::load(&context, "vm").unwrap().drives, machine.drives);
         remove_drive(&context, &mut machine, "a").unwrap();
         let saved = crate::machine::load(&context, "vm").unwrap();
-        assert_eq!(saved.drives, [Drive { id: "b".into() }]);
+        assert_eq!(saved.drives, [Drive::new("b")]);
     }
 
     #[test]
@@ -777,7 +905,7 @@ pub(crate) mod tests {
         let scratch = Scratch::new();
         let context = scratch_context(&scratch);
         let mut machine = machine_with(&["a", "b", "c"]);
-        let error = add_drive(&context, &mut machine, Drive { id: "d".into() }).unwrap_err();
+        let error = add_drive(&context, &mut machine, Drive::new("d")).unwrap_err();
         assert!(error.0.contains("3 drives at most"), "{error}");
         assert_eq!(machine.drives.len(), 3);
     }

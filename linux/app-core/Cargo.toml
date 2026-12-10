@@ -36,6 +36,10 @@ path = "src/bin/jail.rs"
 name = "guesthouse-remote-view"
 path = "src/bin/remote_view.rs"
 
+[[bin]]
+name = "guesthouse-partitions"
+path = "src/bin/partitions.rs"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # The input lines a GPU guest's session reads, shared with the Windows host's viewer.
 guesthouse-frames-core.workspace = true
@@ -61,6 +65,9 @@ guesthouse-backend-intel.workspace = true
 guesthouse-daemon.workspace = true
 # The jail QEMU runs in, which guesthouse-jail puts it in, and what this PC's kernel offers for one.
 guesthouse-jail.workspace = true
+# The disk made around some partitions of a drive, and what serves it to QEMU.
+guesthouse-drive-layout.workspace = true
+guesthouse-nbd-server.workspace = true
 # The part of card-check that reads the NVIDIA driver's files without opening the card, for bug reports.
 guesthouse-card-check.workspace = true
 # Shared MCP wire/encoding/input contract for `guesthouse-vm mcp-screen`.

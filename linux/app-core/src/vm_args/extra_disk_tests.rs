@@ -43,7 +43,7 @@ fn extra_virtual_disks_follow_host_drives_pass_drive_rules_and_get_write_in_jail
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     let machine = Machine {
-        drives: vec![Drive { id: "host-a".into() }],
+        drives: vec![Drive::new("host-a")],
         extra_disks: vec![
             ExtraDisk { path: "/m/extra-1.qcow2".into() },
             ExtraDisk { path: "/other/extra-2.qcow2".into() },

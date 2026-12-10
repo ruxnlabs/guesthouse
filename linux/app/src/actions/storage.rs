@@ -145,7 +145,7 @@ pub fn act(app: &mut App, action: StorageAction) {
         StorageAction::PickDrive(drive) => {
             app.areas.storage.asking = None;
             change(app, &id, "add drive", move |context, machine| {
-                add_drive(context, machine, Drive { id: drive })
+                add_drive(context, machine, Drive::new(drive))
             });
         }
         StorageAction::RemoveDrive(drive) => {

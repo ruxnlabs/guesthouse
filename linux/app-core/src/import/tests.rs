@@ -126,7 +126,7 @@ fn settings_that_name_this_pc_are_never_taken_from_an_export() {
         disk: "/etc/shadow".into(),
         vars: "/home/someone/vars.fd".into(),
         share: "/".into(),
-        drives: vec![crate::machine::Drive { id: "nvme-Your_System_Disk".into() }],
+        drives: vec![crate::machine::Drive::new("nvme-Your_System_Disk")],
         forwards: vec![Forward::new(Protocol::Tcp, 22, 22)],
         network_mode: Mode::Bridged,
         mac: "52:54:00:00:00:01".into(),

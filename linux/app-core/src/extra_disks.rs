@@ -295,7 +295,7 @@ mod tests {
         assert_eq!(Path::new(&d2.path).parent().unwrap(), custom);
         assert!(d2.path.ends_with("disk-2.qcow2"));
 
-        vm.drives.push(Drive { id: "host-drive".into() });
+        vm.drives.push(Drive::new("host-drive"));
         assert!(add_virtual_disk(&context, &mut vm, 1, None).is_err(), "combined limit reached");
         vm.drives.clear();
 

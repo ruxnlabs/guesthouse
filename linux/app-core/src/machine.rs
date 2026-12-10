@@ -11,6 +11,11 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
+mod drive;
+
+pub use drive::Drive;
+use drive::NOT_A_DRIVE_NAME;
+
 /// The sizes offered, which the display driver has.
 pub const SCREENS: [&str; 3] = ["1920x1080", "2560x1440", "3840x2160"];
 /// What the basic display can do. 2560x1440 can't work there: Windows takes the largest mode that fits
@@ -106,23 +111,6 @@ fn default_on() -> bool {
 
 fn default_bridge() -> String {
     network::DEFAULT_BRIDGE.to_owned()
-}
-
-/// One of the host's drives, given to a machine whole.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Drive {
-    /// Its name under `/dev/disk/by-id`, as `sdb` and its like change from one boot to the next.
-    pub id: String,
-}
-
-const NOT_A_DRIVE_NAME: &str = "A drive must be one of the names under /dev/disk/by-id.";
-
-impl Drive {
-    /// The name is joined to a folder, so it must not lead out of it.
-    fn has_valid_id(&self) -> bool {
-        !matches!(self.id.as_str(), "" | "." | "..") && !self.id.contains('/')
-    }
 }
 
 /// One extra virtual disk (`qcow2`), attached beside the machine's main disk.
@@ -687,11 +675,13 @@ impl Machine {
             found.push(format!("A machine can have {MAX_DRIVES} drives at most."));
         }
         for (at, drive) in self.drives.iter().enumerate() {
+            found.extend(drive.partition_problems());
             if !drive.has_valid_id() {
                 found.push(NOT_A_DRIVE_NAME.to_owned());
             } else if self.drives[..at].iter().any(|before| before.id == drive.id) {
+                // Some of a drive and some more of it would be two disks with one GUID.
                 found.push(format!("{} is given twice.", drive.id));
-            } else if self.system_drive.as_ref() == Some(drive) {
+            } else if self.system_drive.as_ref().is_some_and(|system| system.id == drive.id) {
                 found.push(format!("{} is already its system drive.", drive.id));
             }
         }
@@ -717,6 +707,7 @@ impl Machine {
         if !drive.has_valid_id() {
             found.push(NOT_A_DRIVE_NAME.to_owned());
         }
+        found.extend(drive.partition_problems());
         if self.kind != Kind::Windows {
             found.push("A system drive is for Windows machines.".to_owned());
         }

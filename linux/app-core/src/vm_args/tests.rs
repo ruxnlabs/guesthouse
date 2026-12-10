@@ -556,7 +556,7 @@ fn a_vram_cap_is_given_in_the_daemons_words() {
 }
 
 fn with_drives(machine: Machine, drives: &[&str]) -> Machine {
-    let drives = drives.iter().map(|id| Drive { id: (*id).to_owned() });
+    let drives = drives.iter().map(|id| Drive::new((*id).to_owned()));
     Machine { drives: drives.collect(), ..machine }
 }
 

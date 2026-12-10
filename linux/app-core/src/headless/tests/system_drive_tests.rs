@@ -77,7 +77,7 @@ fn what_needs_a_disk_image_is_refused_in_words() {
             "{command}: {said}"
         );
     }
-    assert_eq!(load(&context, "win").unwrap().system_drive, Some(Drive { id: DISK.into() }));
+    assert_eq!(load(&context, "win").unwrap().system_drive, Some(Drive::new(DISK)));
 }
 
 #[test]

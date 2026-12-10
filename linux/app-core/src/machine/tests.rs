@@ -457,7 +457,7 @@ fn plain_machines_say_they_have_no_gpu() {
 }
 
 fn drive(id: &str) -> Drive {
-    Drive { id: id.to_owned() }
+    Drive::new(id.to_owned())
 }
 
 #[test]
@@ -584,7 +584,7 @@ fn a_machine_from_release_0_6_1_loads_as_it_was() {
     assert_eq!(machine.windows_maker(), Some(GpuMaker::Amd));
     assert_eq!(machine.gpu_maker, None);
     assert!(!machine.window_speed());
-    assert_eq!(machine.drives, [Drive { id: "ata-SOME_DISK_SERIAL".into() }]);
+    assert_eq!(machine.drives, [Drive::new("ata-SOME_DISK_SERIAL")]);
     assert_eq!(machine.forwards.len(), 1);
     assert!(machine.only_through.is_empty() && machine.dns.is_empty());
 }

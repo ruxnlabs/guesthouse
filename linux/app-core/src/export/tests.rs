@@ -30,7 +30,7 @@ pub(crate) fn exportable(scratch: &Scratch, context: &Context) -> Machine {
     let mut machine = create(context, &new).unwrap();
     machine.share = scratch.path("shared").display().to_string();
     fs::create_dir_all(&machine.share).unwrap();
-    machine.drives = vec![Drive { id: "usb-Stick".into() }];
+    machine.drives = vec![Drive::new("usb-Stick")];
     machine.forwards = vec![Forward::new(Protocol::Tcp, 2222, 22)];
     machine.save(context).unwrap();
     let folder = machine.folder(context);

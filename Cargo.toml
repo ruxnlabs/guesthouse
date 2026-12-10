@@ -111,6 +111,8 @@ guesthouse-snapshot-core = { path = "shared/snapshot" }
 guesthouse-start-checks-core = { path = "shared/start-checks" }
 guesthouse-state-core = { path = "shared/state" }
 guesthouse-jail = { path = "shared/jail" }
+guesthouse-drive-layout = { path = "shared/drive-layout" }
+guesthouse-nbd-server = { path = "shared/nbd-server" }
 guesthouse-mcp-core = { path = "shared/mcp" }
 guesthouse-card-check = { path = "tools/card-check" }
 guesthouse-control = { path = "shared/control" }

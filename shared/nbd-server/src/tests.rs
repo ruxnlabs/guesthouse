@@ -310,3 +310,18 @@ fn a_stream_that_ends_in_a_request_is_closed() {
     assert_eq!(client.serve(&disk).0.unwrap(), Ended::Closed);
     assert_eq!(Client::default().serve(&disk).0.unwrap(), Ended::Closed, "before the client said anything");
 }
+
+/// A stream that a killed client reset.
+struct Reset;
+
+impl Read for Reset {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::ConnectionReset.into())
+    }
+}
+
+#[test]
+fn a_client_that_was_killed_has_closed() {
+    let disk = Memory::new(8);
+    assert_eq!(serve(Reset, Vec::new(), &disk).unwrap(), Ended::Closed);
+}

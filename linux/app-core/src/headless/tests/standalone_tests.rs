@@ -160,7 +160,7 @@ fn what_the_pc_lacks_is_noted_and_the_command_still_prints() {
 fn drives_are_opened_by_their_names_in_the_right_ports() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
-    let drives = [Drive { id: "ata-One".to_owned() }, Drive { id: "ata-Two".to_owned() }];
+    let drives = [Drive::new("ata-One"), Drive::new("ata-Two")];
     Machine { drives: drives.to_vec(), ..make(&context, "win", "Win", Kind::Windows) }
         .save(&context)
         .unwrap();
@@ -191,9 +191,20 @@ fn a_machine_with_no_drives_says_nothing_of_them() {
 fn a_plain_machines_drive_is_by_name_too() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
-    let drives = vec![Drive { id: "ata-One".to_owned() }];
+    let drives = vec![Drive::new("ata-One")];
     Machine { drives, ..make(&context, "work", "Work", Kind::Plain) }.save(&context).unwrap();
     let out = said(&context, "command work").0;
     assert!(out.contains("filename="), "{out}");
     assert!(!out.contains("-add-fd") && out.contains("ata-One,cache.direct=on"), "{out}");
+}
+
+#[test]
+fn partitions_are_only_for_a_qemu_the_app_starts() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let drives = vec![Drive::partitions("ata-One", vec!["aaaa-1".into()])];
+    Machine { drives, ..make(&context, "work", "Work", Kind::Plain) }.save(&context).unwrap();
+    let (out, result) = said(&context, "command work");
+    let Err(Problem::Failed(Failure(text))) = result else { panic!("{result:?}: {out}") };
+    assert!(text.contains("only a QEMU Guesthouse starts can have some of a drive's partitions"), "{text}");
 }

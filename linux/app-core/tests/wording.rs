@@ -45,6 +45,7 @@ fn drive(bytes: u64) -> HostDrive {
         removable: false,
         in_use: None,
         serial: String::new(),
+        partitions: Vec::new(),
     }
 }
 

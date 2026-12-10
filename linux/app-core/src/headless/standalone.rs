@@ -48,6 +48,15 @@ fn plan(context: &Context, machine: &Machine) -> Result<VmPlan> {
         }
     };
     let plan = plan_for(context, machine, boot);
+    // A disk made around some partitions is served by the app's helper, over a socket only a QEMU the app
+    // starts is handed.
+    if let Some(drive) = plan.opened_drives().into_iter().find(|drive| !drive.partitions.is_empty()) {
+        return Err(Failure(format!(
+            "{name} has {}, and only a QEMU Guesthouse starts can have some of a drive's partitions. Give it \
+             the whole drive, or start it with Guesthouse.",
+            drive.title()
+        )));
+    }
     if !plan.is_gpu() {
         return Ok(VmPlan { drives_by_path: Some(context.drive_ids.clone()), ..plan });
     }
