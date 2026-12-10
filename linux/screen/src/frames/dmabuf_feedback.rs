@@ -98,6 +98,14 @@ pub fn describe(tranches: &[Tranche], ours: Option<(u32, u64)>) -> String {
     )
 }
 
+/// What of the compositor's list to offer the daemon. A compositor on another card than the guest's
+/// lists its own card's tiles, which the guest's card can't lay a frame out in, so only rows count.
+pub fn offered_to_daemon(tranches: &[Tranche], on_another_card: bool) -> Vec<Format> {
+    let mut all = offered_formats(tranches);
+    all.retain(|format| !on_another_card || format.modifier == 0);
+    all
+}
+
 /// Flattens compositor dmabuf feedback tranches into a deduplicated list of offered formats.
 pub fn offered_formats(tranches: &[Tranche]) -> Vec<Format> {
     let mut out = Vec::new();
@@ -110,4 +118,21 @@ pub fn offered_formats(tranches: &[Tranche]) -> Vec<Format> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_cards_tiles_are_not_offered_to_the_daemon() {
+        let tranches = [
+            Tranche { scanout: true, formats: vec![(1, 7), (1, 0)] },
+            Tranche { scanout: false, formats: vec![(1, 0), (2, 7)] },
+        ];
+        let row = |fourcc| Format { fourcc, modifier: 0 };
+        let tile = |fourcc| Format { fourcc, modifier: 7 };
+        assert_eq!(offered_to_daemon(&tranches, false), vec![tile(1), row(1), tile(2)]);
+        assert_eq!(offered_to_daemon(&tranches, true), vec![row(1)]);
+    }
 }

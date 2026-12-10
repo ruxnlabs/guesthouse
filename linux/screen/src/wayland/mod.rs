@@ -607,20 +607,13 @@ impl WaylandScreen {
     fn ensure_sources(&mut self) {
         self.session.follow_guest(Some(self.qemu_ping.clone()));
         let peak = self.colour.peak_nits_for(self.active_output);
-        let offered = self
-            .own_surface
-            .as_ref()
-            .map(|o| {
-                o.last_tranches
-                    .iter()
-                    .flat_map(|t| {
-                        t.formats
-                            .iter()
-                            .map(|&(fourcc, modifier)| guesthouse_frame_socket::Format { fourcc, modifier })
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let offered = match &self.own_surface {
+            Some(own) if self.session.gpu_socket.as_ref().is_none_or(|socket| !socket.alive()) => {
+                let on_another_card = is_cross_gpu(&self.session.guest_card_pci, own.feedback_main_device);
+                crate::frames::dmabuf_feedback::offered_to_daemon(&own.last_tranches, on_another_card)
+            }
+            _ => Vec::new(),
+        };
 
         let wants_sync = !self.use_vulkan && self.syncobj_mgr.is_some();
         if self.session.connect_frame_socket(

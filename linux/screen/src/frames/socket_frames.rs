@@ -15,6 +15,8 @@ use std::time::Instant;
 pub const LINEAR: u64 = 0;
 const COPYABLE: [u32; 2] = [u32::from_le_bytes(*b"XR24"), u32::from_le_bytes(*b"AR24")];
 pub const HDR_FORMAT: Format = Format { fourcc: u32::from_le_bytes(*b"XB30"), modifier: LINEAR };
+/// The modifier of a buffer whose layout isn't said. The daemon always says its frames' layout.
+const LAYOUT_UNSAID: u64 = 0x00ff_ffff_ffff_ffff;
 
 pub struct SocketFrames {
     socket: FrameSocket,
@@ -46,8 +48,14 @@ fn layouts(offered: Vec<Format>, tiles: bool) -> Vec<Format> {
     offered.into_iter().filter(|format| tiles || format.modifier == LINEAR).collect()
 }
 
+/// HDR's format in rows tells the daemon this screen shows HDR, so it is offered whenever the display
+/// takes HDR frames in a layout that is on offer: in rows, or in a card's tiles while those are
+/// wanted. KDE on NVIDIA lists 10-bit frames in the card's tiles and never in rows, and without this
+/// the daemon held back every frame of a guest in HDR and the window stayed black. The daemon lays a
+/// ring out in tiles only if this list has both the desktop's format and HDR's in them.
 fn in_order(offered: Vec<Format>) -> Vec<Format> {
-    let hdr = (cfg!(feature = "hdr") && offered.contains(&HDR_FORMAT)).then_some(HDR_FORMAT);
+    let takes_hdr = |format: &Format| format.fourcc == HDR_FORMAT.fourcc && format.modifier != LAYOUT_UNSAID;
+    let hdr = (cfg!(feature = "hdr") && offered.iter().any(takes_hdr)).then_some(HDR_FORMAT);
     let desktop = |format: &Format| {
         COPYABLE.contains(&format.fourcc) || (hdr.is_some() && format.fourcc == HDR_FORMAT.fourcc)
     };
@@ -285,8 +293,19 @@ mod tests {
     }
 
     #[test]
-    fn hdr_with_a_tiled_layout_is_not_enough() {
-        assert!(!in_order(vec![format(b"XB30", 7)]).contains(&HDR_FORMAT));
+    #[cfg(feature = "hdr")]
+    fn hdr_in_tiles_alone_is_offered_while_tiles_are_wanted() {
+        let kde_on_nvidia = vec![format(b"XR24", 7), format(b"XB30", 7), format(b"XB30", LAYOUT_UNSAID)];
+        let found = build_formats(kde_on_nvidia.clone(), false, true);
+        assert_eq!(found[2], HDR_FORMAT);
+        assert!(found.contains(&format(b"XB30", 7)) && found.contains(&format(b"XR24", 7)));
+        assert!(!build_formats(kde_on_nvidia.clone(), false, false).contains(&HDR_FORMAT));
+        assert!(!build_formats(kde_on_nvidia, true, true).contains(&HDR_FORMAT));
+    }
+
+    #[test]
+    fn hdr_in_a_layout_that_isnt_said_is_not_enough() {
+        assert!(!in_order(vec![format(b"XB30", LAYOUT_UNSAID)]).contains(&HDR_FORMAT));
     }
 
     #[test]
