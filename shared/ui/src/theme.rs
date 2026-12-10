@@ -8,16 +8,12 @@ pub use guesthouse_basics::theme::{
 
 /// Maps the backdrop choice to GPUI's native window background mode.
 ///
-/// On Linux, translucent modes use `Transparent` rather than GPUI's `Blurred`: GPUI 0.2.2
-/// attaches `org_kde_kwin_blur` without a region, which blurs the transparent shadow inset
-/// around the window on KDE Plasma. `blur.rs` instead requests blur clipped to the inner
-/// rounded rectangle through `ext-background-effect-v1` or `org_kde_kwin_blur::set_region`.
+/// On Linux GPUI 0.3 asks the compositor for the blur itself (`ext-background-effect-v1`, or
+/// KDE's older protocol), clipped to the frame's rounded rectangle, which `client_frame.rs` tells
+/// it with the inset and the corner radii.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn window_background(mode: BackdropMode) -> WindowBackgroundAppearance {
     match mode {
-        #[cfg(target_os = "linux")]
-        BackdropMode::FrostedGlass | BackdropMode::Subtle => WindowBackgroundAppearance::Transparent,
-        #[cfg(not(target_os = "linux"))]
         BackdropMode::FrostedGlass | BackdropMode::Subtle => WindowBackgroundAppearance::Blurred,
         BackdropMode::Solid => WindowBackgroundAppearance::Opaque,
     }
