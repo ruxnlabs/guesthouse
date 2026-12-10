@@ -188,7 +188,7 @@ What's missing from it, and what I'm unsure of:
 
 - `mmio-base` and `iomem-base` are where the window sits in the guest's address space: `0x10000000000` on a CPU that addresses more than 40 bits, and lower on one that addresses 40 or fewer, such as 39 bits, where it is `0x4000000000`. The daemon works it out the same way, so copy the number `guesthouse-vm command` prints for your PC.
 - It has no VGA, no TPM, no network and no USB. Take them from the printed list, in order. Windows was installed with them.
-- The disk above is for a machine still on SATA. A machine on NVMe needs its disk as QEMU's `nvme` device, as the printed words have it. I'd put those words, its `-blockdev` and `-device`, in the `qemu:commandline` block rather than make it a libvirt disk.
+- The disk above is for a machine still on SATA. A machine on NVMe or virtio needs its disk as QEMU's `nvme` or `virtio-blk-pci` device, as the printed words have it. I'd put those words, its `-blockdev` and `-device`, in the `qemu:commandline` block rather than make it a libvirt disk.
 - Leave the disk's `cache` at libvirt's default, which passes the guest's flushes on, as the app does. `cache="unsafe"` drops them.
 - libvirt makes a RAM object of its own for the machine, and I don't know if `-machine memory-backend=ram0` reliably wins over it. If it doesn't, the guest's RAM isn't the file, and the GPU won't work.
 - libvirt can add QEMU's own `-sandbox`. I haven't tried the devices under it.

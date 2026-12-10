@@ -26,7 +26,7 @@ It's early. It's test signed, so the guest runs with test signing on, and it has
 - The driver offers no video decoder, so video is decoded on the CPU.
 - A process can hold about 1 GiB of GPU memory and 16,384 objects. A program that wants more gets out-of-memory.
 - Some programs fail to make a swap chain with "Failed to find an output". I'm looking at that now.
-- No Direct3D 12, no Direct3D 9 and no Vulkan or OpenGL of its own. Browsers get OpenGL ES through ANGLE on Direct3D 11.
+- No Direct3D 9. The package also carries a Direct3D 12 runtime (`ruxnd3d12.dll`), a Vulkan 1.4 driver (`ruxnvk.dll`) and an OpenGL 4.6 driver (`ruxngl.dll`), which [BUILDING.md](BUILDING.md) says how to build. What runs on them isn't written down here yet.
 
 ## How it fits together
 

@@ -1,6 +1,6 @@
 # Running machines without a window
 
-`guesthouse-vm` makes, starts and stops machines from a terminal. It has no window and doesn't need GTK, so it runs on a PC with no desktop, over ssh. It's in the same folder as the app, which is `~/.local/lib/guesthouse/current` after `install.sh`. `install.sh` also puts a `guesthouse-vm` command in `~/.local/bin`, so it runs by name where that folder is on your PATH. It makes the same calls the app does, so a machine made or started here is the app's too, and the other way round.
+`guesthouse-vm` makes, starts and stops machines from a terminal. It has no window, so it runs on a PC with no desktop, over ssh. It's in the same folder as the app, which is `~/.local/lib/guesthouse/current` after `install.sh`. `install.sh` also puts a `guesthouse-vm` command in `~/.local/bin`, so it runs by name where that folder is on your PATH. It makes the same calls the app does, so a machine made or started here is the app's too, and the other way round.
 
 ```
 guesthouse-vm list
@@ -176,7 +176,7 @@ The disks Guesthouse makes stand alone. A disk you built on another file yoursel
 
 `set NAME system-drive DRIVE` has an installed Windows machine start from a whole drive of this PC in place of its disk image, such as the drive a Windows on this PC boots from by itself. DRIVE is the drive's name under `/dev/disk/by-id`, such as `nvme-Samsung_SSD_970_EVO_Plus_1TB_S1234`, or a path to the drive's device, such as `/dev/disk/by-id/nvme-Samsung_SSD_970_EVO_Plus_1TB_S1234`. The machine keeps the name under `by-id`, which stays with the drive from one boot to the next, where a name such as `/dev/nvme0n1` can go to another drive. `set NAME system-drive none` goes back to the disk image, which is left as it was. Both only while the machine is off.
 
-The drive goes on the controller of its kind: an NVMe drive on NVMe, any other on SATA. A Windows that boots this PC by itself has only ever started from its drive on the PC's own controller, so the driver of that kind is the one it starts at boot, and the disk image's controller has nothing to do with it. The guest sees the drive's own sector sizes. QEMU's SATA disk can only have 512-byte sectors, so a SATA drive with larger ones is refused. The NVMe move a Windows machine on an image makes doesn't apply.
+The drive goes on the controller of its kind: an NVMe drive on NVMe, any other on SATA. A Windows that boots this PC by itself has only ever started from its drive on the PC's own controller, so the driver of that kind is the one it starts at boot, and the disk image's controller has nothing to do with it. The guest sees the drive's own sector sizes. QEMU's SATA disk can only have 512-byte sectors, so a SATA drive with larger ones is refused. The moves a Windows machine on an image makes, to NVMe and on to virtio, don't apply.
 
 Only a whole disk can be given, as Windows can't use a partition without its disk. The app doesn't use sudo, so the drive must be one this user can read and write: when it isn't, `set` prints the udev rule that gives it to you, which is the one step that needs root. Two machines never share a drive one of them starts from: `set` refuses a drive another machine starts from or has beside its disk, on or off, and the Storage page doesn't offer a drive another machine starts from. A start refuses the drive while it's missing, while the host has any of it mounted, as swap, or under a volume, and while another machine starts from it or has it beside its disk. The app opens it exclusively while the machine runs, so the host can't mount it then. `command` opens it by its name, and nothing stops a mount there.
 
@@ -194,6 +194,7 @@ This is off until you turn it on for a machine, with `set NAME auto-snapshot on`
 
 - Windows is to write the driver package for its card maker's vendor ID, or this is the first start that shows that ID.
 - The disk is due to move to NVMe, or is on NVMe and has not started there yet.
+- The disk is due to move to virtio, or is on virtio and has not started there yet.
 - A new build, or a new host driver, has files to put in the guest.
 - A new build of the display driver is to go into Windows.
 

@@ -1,6 +1,6 @@
 # guesthouse-ui
 
-The app's window, drawn with GPUI, for the Windows app and the Linux app. A host builds an
+The app's window, drawn with GPUI, for the Windows, Linux and Mac apps. A host builds an
 `AppModel`, sends a new one whenever something changes, and gets back a `UiAction` for whatever the
 person does (`WindowLaunch` and `run_window` in `src/lib.rs`). The window keeps nothing of its own
 but what is on screen: which field has the caret, what is typed and not yet sent.

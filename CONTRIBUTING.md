@@ -2,7 +2,7 @@
 
 ## Getting going
 
-The workspace builds on Linux and on Windows, and the Mac host builds on a Mac. Each builds the host for the system it's on, and the other systems' crates build empty, so `cargo test` works on all three. The Linux app (GPUI) and screen (GTK) are the exception, and only build on Linux. No GPU and no VM are needed for any of this.
+The workspace builds on Linux and on Windows, and the Mac host builds on a Mac. Each builds the host for the system it's on, and the other systems' crates build empty, so `cargo test` works on all three. The Linux app and screen are the exception, and only build on Linux. No GPU and no VM are needed for any of this.
 
 ### On Linux
 
@@ -17,7 +17,7 @@ cargo bench -p guesthouse-core
 
 `guest/linux/README.md` says how to test what goes into a Linux guest, and the device in the QEMU patch.
 
-The desktop app in `linux/app` needs GPUI's development files (xkbcommon, xcb, freetype), and the screen in `linux/screen` GTK 4 and libadwaita's, so `cargo test` leaves them out. Build them with `cargo build -p guesthouse-app -p guesthouse-screen`: the app starts `guesthouse-screen` from its own folder for each machine's screen, and shows the AppImage's install window itself. The screen needs GTK 4.16 for HDR. On GTK 4.14 and libadwaita 1.5, as Ubuntu 24.04 has, use `--no-default-features`, and the screen shows SDR only. `cargo run -p guesthouse-app --features preview` with `GUESTHOUSE_APP_PREVIEW` shows the app's window with made-up machines (`linux/app/src/preview/mod.rs`); `linux/app/README.md` says how to add a page.
+The desktop app in `linux/app` needs GPUI's development files (xkbcommon, xcb, freetype), and the screen in `linux/screen` is pure Rust on Wayland, X11 and Vulkan, with no GTK in it. `cargo test` leaves both out. Build them with `cargo build -p guesthouse-app -p guesthouse-screen`: the app starts `guesthouse-screen` from its own folder for each machine's screen, and shows the AppImage's install window itself. `cargo run -p guesthouse-app --features preview` with `GUESTHOUSE_APP_PREVIEW` shows the app's window with made-up machines (`linux/app/src/preview/mod.rs`); `linux/app/README.md` says how to add a page.
 
 To try the sockets by hand, `cargo run -p guesthouse-daemon --features stand-in` answers messages with a pretend GPU behind them. It's for poking at, and it won't run a guest.
 
@@ -56,7 +56,7 @@ sh qemu/mac/build.sh
 sh mac/build-pvg-host.sh
 ```
 
-`mac/README.md` says what the app needs beyond that, and [docs/mac-host.md](docs/mac-host.md) says what the Mac host is, what it can't do yet and what it needs that isn't in this repository. The other checks on pull requests run on Linux only, so build a Mac change on a Mac before you send it.
+`mac/README.md` says what the app needs beyond that and what doesn't work yet, and [docs/mac-host.md](docs/mac-host.md) says what the Mac host is and how its pieces fit. The other checks on pull requests run on Linux only, so build a Mac change on a Mac before you send it.
 
 ## Legal rules
 
