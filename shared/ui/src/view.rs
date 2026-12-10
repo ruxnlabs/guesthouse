@@ -422,7 +422,7 @@ impl GuesthouseView {
             UiAction::OpenPalette => {
                 self.model.palette.open = true;
                 self.start_edit(TextFieldId::PaletteSearch, self.model.palette.query.clone());
-                window.focus(&self.focus_handle);
+                window.focus(&self.focus_handle, cx);
                 cx.notify();
             }
             UiAction::CloseModal => {
@@ -547,7 +547,7 @@ impl Render for GuesthouseView {
             move |field: TextFieldId, win: &mut Window, app: &mut gpui::App| {
                 ent.update(app, |view, view_cx| {
                     view.start_edit(field, fields::read(&view.model, field));
-                    win.focus(&view.focus_handle);
+                    win.focus(&view.focus_handle, view_cx);
                     view_cx.notify();
                 });
             }

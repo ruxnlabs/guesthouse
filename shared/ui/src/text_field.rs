@@ -10,7 +10,7 @@ use crate::theme::Palette;
 use crate::view::GuesthouseView;
 use gpui::{
     App, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, GlobalElementId, Hsla, InputHandler, IntoElement, LayoutId, MouseButton,
+    EntityInputHandler, GlobalElementId, Hsla, InputHandler, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style,
     TextRun, UTF16Selection, UnderlineStyle, Window, fill, point, px, relative, size,
 };
@@ -105,14 +105,6 @@ pub(crate) struct Prepainted {
     line: ShapedLine,
     selection: Option<PaintQuad>,
     caret: Option<PaintQuad>,
-}
-
-impl IntoElement for FieldText {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for FieldText {
@@ -243,7 +235,7 @@ impl Element for FieldText {
                 window.paint_quad(selection);
             }
             // A line that can't be painted (no glyphs for it) leaves the field empty, not the window.
-            let _ = prepainted.line.paint(origin, line_height, window, cx);
+            let _ = prepainted.line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx);
             if focus_handle.is_focused(window)
                 && let Some(caret) = prepainted.caret.take()
             {

@@ -25,7 +25,8 @@ guesthouse-app-core.workspace = true
 guesthouse-ui.workspace = true
 # The AppImage's install window is a view of the app's own, built from guesthouse-ui's setup pieces,
 # with the same GPUI and features as guesthouse-ui's.
-gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
 # The settings' MCP config for a local client.
 guesthouse-mcp-core.workspace = true
 # Remote View's state and its words, the same on every host.

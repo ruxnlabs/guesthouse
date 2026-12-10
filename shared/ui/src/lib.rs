@@ -101,7 +101,7 @@ pub use theme::{Palette, resolve_flavor};
 pub use view::GuesthouseView;
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-use gpui::{AppContext, Application, Focusable, Size, TitlebarOptions, WindowBounds, WindowOptions, px};
+use gpui::{AppContext, Focusable, Size, TitlebarOptions, WindowBounds, WindowOptions, px};
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -186,7 +186,7 @@ pub fn run_window(launch: WindowLaunch) {
     #[cfg(target_os = "linux")]
     let WindowLaunch { initial, updates, on_action, initial_window, on_window_bounds } = launch;
 
-    Application::new().run(move |cx| {
+    gpui_platform::application().run(move |cx| {
         #[cfg(target_os = "macos")]
         register_macos_menus(cx);
         #[cfg(target_os = "linux")]
@@ -216,7 +216,10 @@ pub fn run_window(launch: WindowLaunch) {
         let initial_backdrop = initial.backdrop;
         let initial_clone = initial.clone();
 
-        let window = cx
+        // The window's build step owns what it uses; the menu's actions below keep their own.
+        #[cfg(target_os = "macos")]
+        let (menu_action, menu_should_close) = (on_action.clone(), on_should_close.clone());
+        let opening = cx
             .open_window(
                 WindowOptions {
                     window_bounds: Some(opening_bounds),
@@ -239,7 +242,7 @@ pub fn run_window(launch: WindowLaunch) {
                     app_id: Some("io.github.xnixy.Guesthouse".into()),
                     ..Default::default()
                 },
-                |window, cx| {
+                move |window, cx| {
                     window.set_window_title("Guesthouse");
                     window_placement::place_window_centered_on_cursor_monitor(window, target_w, target_h);
                     #[cfg(windows)]
@@ -265,7 +268,7 @@ pub fn run_window(launch: WindowLaunch) {
                     #[cfg(target_os = "linux")]
                     follow_button_layout(&view, cx);
                     let focus = view.read(cx).focus_handle(cx);
-                    window.focus(&focus);
+                    window.focus(&focus, cx);
                     // The desktop's light or dark comes from the settings portal after the first
                     // frame, and again whenever it changes: the System theme has to draw again then.
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -309,15 +312,54 @@ pub fn run_window(launch: WindowLaunch) {
                             true
                         });
                     }
+                    // The host's newest model, looked for every 16 ms.
+                    let entity = view.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            loop {
+                                let mut latest = None;
+                                let mut disconnected = false;
+                                loop {
+                                    match updates.try_recv() {
+                                        Ok(model) => latest = Some(model),
+                                        Err(mpsc::TryRecvError::Empty) => break,
+                                        Err(mpsc::TryRecvError::Disconnected) => {
+                                            disconnected = true;
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                if let Some(next_model) = latest {
+                                    let _ = cx.update(|window, app| {
+                                        entity.update(app, |view, view_cx| {
+                                            if view.apply_model(next_model, window, view_cx) {
+                                                view_cx.notify();
+                                            }
+                                        });
+                                    });
+                                }
+
+                                if disconnected {
+                                    break;
+                                }
+                                cx.background_executor().timer(Duration::from_millis(16)).await;
+                            }
+                        })
+                        .detach();
                     view
                 },
-            )
-            .expect("open Guesthouse GPUI window");
+            );
+        // GPUI opens the window in a task of its own. One that can't open ends the app as before.
+        cx.spawn(async move |_| {
+            opening.await.expect("open Guesthouse GPUI window");
+        })
+        .detach();
 
         #[cfg(target_os = "macos")]
         {
-            let guard = on_should_close.clone();
-            let on_quit = on_action.clone();
+            let guard = menu_should_close;
+            let on_quit = menu_action.clone();
             cx.on_action(move |_: &macos_menu::QuitApp, cx| {
                 if let Some(guard) = &guard
                     && !guard()
@@ -327,19 +369,19 @@ pub fn run_window(launch: WindowLaunch) {
                 on_quit(UiAction::Dialogs(areas::dialogs::DialogsAction::Key(areas::dialogs::Key::Quit)));
                 cx.quit();
             });
-            let on_settings = on_action.clone();
+            let on_settings = menu_action.clone();
             cx.on_action(move |_: &macos_menu::OpenSettings, _| {
                 on_settings(UiAction::OpenSettings);
             });
-            let on_new = on_action.clone();
+            let on_new = menu_action.clone();
             cx.on_action(move |_: &macos_menu::NewMachine, _| {
                 on_new(UiAction::OpenNewMachine);
             });
-            let on_about = on_action.clone();
+            let on_about = menu_action.clone();
             cx.on_action(move |_: &macos_menu::OpenAbout, _| {
                 on_about(UiAction::Dialogs(areas::dialogs::DialogsAction::OpenAbout));
             });
-            let on_palette = on_action.clone();
+            let on_palette = menu_action.clone();
             cx.on_action(move |_: &macos_menu::OpenPalette, _| {
                 on_palette(UiAction::OpenPalette);
             });
@@ -351,42 +393,6 @@ pub fn run_window(launch: WindowLaunch) {
             .detach();
         }
 
-        let _ = window.update(cx, |_, window, cx| {
-            let entity = cx.entity().clone();
-            window
-                .spawn(cx, async move |cx| {
-                    loop {
-                        let mut latest = None;
-                        let mut disconnected = false;
-                        loop {
-                            match updates.try_recv() {
-                                Ok(model) => latest = Some(model),
-                                Err(mpsc::TryRecvError::Empty) => break,
-                                Err(mpsc::TryRecvError::Disconnected) => {
-                                    disconnected = true;
-                                    break;
-                                }
-                            }
-                        }
-
-                        if let Some(next_model) = latest {
-                            let _ = cx.update(|window, app| {
-                                entity.update(app, |view, view_cx| {
-                                    if view.apply_model(next_model, window, view_cx) {
-                                        view_cx.notify();
-                                    }
-                                });
-                            });
-                        }
-
-                        if disconnected {
-                            break;
-                        }
-                        cx.background_executor().timer(Duration::from_millis(16)).await;
-                    }
-                })
-                .detach();
-        });
         cx.activate(true);
     });
 }

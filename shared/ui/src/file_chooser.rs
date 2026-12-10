@@ -137,7 +137,7 @@ pub(crate) async fn ask(parent: Option<Parent>, request: PathRequest) -> Answer 
         Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => Vec::new(),
         Err(error) => return failed(&error),
     };
-    Answer::Chosen(files.iter().filter_map(|uri| uri.to_file_path().ok()).collect())
+    Answer::Chosen(files.iter().filter_map(|uri| url::Url::parse(uri.as_str()).ok()?.to_file_path().ok()).collect())
 }
 
 #[cfg(test)]

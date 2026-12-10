@@ -112,6 +112,7 @@ fn shadow_pieces(size: Size<Pixels>, inset: Pixels, radius: Pixels, active: bool
         blur_radius: px(blur),
         spread_radius: px(0.0),
         offset: point(px(0.0), px(down)),
+        inset: false,
     };
     // A soft key shadow that falls 4 px down, and a tight contact shadow 1 px down.
     let lowered = vec![shadow(key_alpha, 14.0, 4.0), shadow(contact_alpha, 3.0, 1.0)];

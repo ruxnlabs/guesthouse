@@ -16,7 +16,8 @@ name = "guesthouse-setup"
 path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
-gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit"] }
 guesthouse-ui.workspace = true
 # What the installer asks of Windows: elevation, processes, the service manager, the registry, the shell
 # (shortcuts, the UAC prompt) and Temp.
