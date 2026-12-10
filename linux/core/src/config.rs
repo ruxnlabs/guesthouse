@@ -83,6 +83,9 @@ pub struct Config {
     /// The longest a copy to the screen waits for its frame, on the message thread.
     pub frame_wait: Duration,
     pub copy_order: CopyOrder,
+    /// Video memory kept free on the card: an allocation that would leave less goes to system
+    /// memory, where the backend has that and can say what the card has free. Zero keeps none.
+    pub card_reserve: u64,
 }
 
 impl Config {
@@ -97,6 +100,7 @@ impl Config {
             keep_cpu_views: true,
             frame_wait: Self::FRAME_WAIT,
             copy_order: CopyOrder::Blocking,
+            card_reserve: 0,
         }
     }
 }

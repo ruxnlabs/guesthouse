@@ -128,6 +128,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         kind: MemoryKind,
         space: Option<guesthouse_backend::SpaceId>,
     ) -> Result<(MemoryId, u64, bool), BackendError> {
+        if self.eats_card_reserve(size)
+            && let Some(spilled) = self.spill_memory(size, kind, &"it is down to what is kept free", false)
+        {
+            return Ok(spilled);
+        }
         let first = match space {
             Some(space) => self.backend.allocate_video_memory_in(size, kind, space),
             None => self.backend.allocate_video_memory(size, kind),
@@ -136,28 +141,59 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             Ok((memory, given)) => return Ok((memory, given, false)),
             Err(error) => error,
         };
+        self.spill_memory(size, kind, &refused, true).ok_or(refused)
+    }
+
+    /// Whether `size` more bytes would leave the card less free than is kept free on it, where a
+    /// reserve is set and the backend can say what is free. The card's page tables and the
+    /// daemon's own channels need video memory as well: with none left a map fails, and the
+    /// guest's driver answers that by failing its device.
+    fn eats_card_reserve(&self, size: u64) -> bool {
+        let reserve = self.config.card_reserve;
+        reserve != 0
+            && self.backend.card_memory_free().is_some_and(|free| free < size.saturating_add(reserve))
+    }
+
+    /// System memory the card reaches, for an allocation the card has no room for, and why it
+    /// hasn't. `None` when there is none to give, said in the log if `loud`.
+    fn spill_memory(
+        &mut self,
+        size: u64,
+        kind: MemoryKind,
+        why: &dyn std::fmt::Display,
+        loud: bool,
+    ) -> Option<(MemoryId, u64, bool)> {
         let room = self.config.limits.system_budget / SPILL_SHARE;
         if self.spilled_in_use().saturating_add(size) > room {
-            log::warn!(
-                "the card refused {size:#x} bytes, and system memory for the card is full too: {refused}"
-            );
-            return Err(refused);
+            if loud {
+                log::warn!(
+                    "the card refused {size:#x} bytes, and system memory for the card is full too: {why}"
+                );
+            }
+            return None;
         }
         match self.backend.allocate_spill_memory(size, kind) {
             Ok((memory, given)) => {
                 if std::mem::replace(&mut self.spill_noted, true) {
-                    log::debug!("{size:#x} bytes went to system memory, as the card refused: {refused}");
+                    log::debug!("{size:#x} bytes went to system memory, as the card had no room: {why}");
                 } else {
+                    let free = self.backend.card_memory_free();
+                    let free = free
+                        .map_or(String::new(), |free| format!(", and the card has {} MiB free", free >> 20));
                     log::warn!(
-                        "the card is full ({refused}), so {size:#x} bytes went to system memory, and more may. \
-                         Programs run slower like this, as on Windows when a card fills up"
+                        "the card is full ({why}), so {size:#x} bytes went to system memory, and more may. \
+                         Programs run slower like this, as on Windows when a card fills up. The guest has \
+                         {} MiB on the card{free}",
+                        self.video_in_use() >> 20
                     );
                 }
-                Ok((memory, given, true))
+                Some((memory, given, true))
             }
             Err(error) => {
-                log::warn!("the card refused {size:#x} bytes, and system memory refused too: {error}");
-                Err(refused)
+                if loud {
+                    log::warn!("the card refused {size:#x} bytes, and system memory refused too: {error}");
+                }
+                None
             }
         }
     }

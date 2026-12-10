@@ -299,6 +299,7 @@ fn serve_nvidia(
     if env::var_os("GUESTHOUSE_HELD_COPIES").is_some() {
         session.set_copy_order(guesthouse_core::CopyOrder::Held);
     }
+    session.set_card_reserve(card_reserve(env::var("GUESTHOUSE_CARD_RESERVE_MIB").ok().as_deref()));
     let mut server = Server::bind(&run_folder, Router::new(session))?;
     lock_calls(locked)?;
     server.run()?;
@@ -311,6 +312,21 @@ fn serve_nvidia(
 fn start_publisher(maker: Maker, card: Option<&guesthouse_backend::PciAddress>) {
     if let Err(error) = guesthouse_daemon::publisher::start(maker, card) {
         log::info!("no host sensors: the sensors publisher didn't start: {error}");
+    }
+}
+
+/// The video memory kept free on the card, from `GUESTHOUSE_CARD_RESERVE_MIB`. None unless it is
+/// set: an allocation that would leave the card less goes to system memory, so the card's page
+/// tables and the daemon's channels still find room. It has run on no card so far.
+#[cfg(feature = "nvidia")]
+fn card_reserve(setting: Option<&str>) -> u64 {
+    let Some(text) = setting.map(str::trim) else { return 0 };
+    match text.parse::<u64>() {
+        Ok(mib) => mib.saturating_mul(1 << 20),
+        Err(_) => {
+            log::warn!("GUESTHOUSE_CARD_RESERVE_MIB is {text}, which isn't a number of MiB");
+            0
+        }
     }
 }
 

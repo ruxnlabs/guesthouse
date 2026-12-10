@@ -387,6 +387,11 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         self.config.copy_order = order;
     }
 
+    /// Keeps this much video memory free on the card, for what the guest doesn't see.
+    pub fn set_card_reserve(&mut self, bytes: u64) {
+        self.config.card_reserve = bytes;
+    }
+
     /// How much is being kept, to show that it comes back down when processes finish.
     pub fn table_sizes(&self) -> TableSizes {
         TableSizes {
