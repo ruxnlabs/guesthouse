@@ -68,6 +68,7 @@ The drawback to having this enabled is power cost.
 |---|---|
 | `GUESTHOUSE_NVIDIA_CARD=x` | Set what graphics card by PCI address that guesthouse will try to use. | 
 | `GUESTHOUSE_ASYNC_MESSAGES=0` | Makes the guest wait for each submission and signal to be answered, as it did before async messages were on by default. |
+| `GUESTHOUSE_CONTEXT_GROUPS=0` | Gives every queue of a guest program a channel group of its own on the card, as before the queues of one program shared a group by default. Slower in Direct3D 12 games; for telling whether a fault comes from the shared groups. |
 
 ## AMD
 

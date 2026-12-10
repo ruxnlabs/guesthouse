@@ -334,11 +334,18 @@ fn card_reserve(setting: Option<&str>) -> u64 {
     }
 }
 
-/// Whether a guest context's queues share one channel group: only when
-/// `GUESTHOUSE_CONTEXT_GROUPS` is 1. It has run on one card and one host driver so far.
+/// Whether a guest context's queues share one channel group: yes, unless
+/// `GUESTHOUSE_CONTEXT_GROUPS` is 0, which gives every queue a group of its own as before. A
+/// start with them off says so, as a report then shows which layout a fault came from.
 #[cfg(feature = "nvidia")]
 fn context_groups(setting: Option<&str>) -> bool {
-    setting.map(str::trim) == Some("1")
+    let grouped = guesthouse_daemon::environment::switch(setting.map(str::trim), true);
+    if !grouped {
+        log::warn!(
+            "GUESTHOUSE_CONTEXT_GROUPS is 0: every queue of a guest context has a channel group of its own"
+        );
+    }
+    grouped
 }
 
 /// How long a ring channel of a context with several queues holds the GPU, unless
