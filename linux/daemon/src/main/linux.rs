@@ -289,7 +289,7 @@ fn serve_nvidia(
     let shared = timeslice("GUESTHOUSE_SHARED_CONTEXT_TIMESLICE_US", shared.as_deref());
     backend.set_shared_context_timeslice(shared.unwrap_or(SHARED_CONTEXT_TIMESLICE_MICROS));
     let limits = MemoryLimits::new(backend.facts(), video_cap(cap.as_deref()), guest_ram(ram.as_deref()));
-    let config = session_config(limits, Vendor::Other);
+    let config = session_config(limits, Vendor::Nvidia);
     let mut session = Session::new(backend, memory, config);
     session.timings_mut().set_enabled(env::var_os("GUESTHOUSE_TIMING").is_some());
     if env::var_os("GUESTHOUSE_HELD_COPIES").is_some() {
@@ -322,18 +322,21 @@ const SHARED_CONTEXT_TIMESLICE_MICROS: u64 = 250;
 enum Vendor {
     Amd,
     Intel,
+    Nvidia,
+    /// No card: the stand-in, which is only built without a real backend.
+    #[cfg(not(any(feature = "nvidia", feature = "amd", feature = "intel")))]
     Other,
 }
 
 /// The session's settings: the defaults, `GUESTHOUSE_UNMAP_AT_UNLOCK`, `GUESTHOUSE_ASYNC_MESSAGES`
-/// (on for AMD, off for the others) and the CPU locks left in video memory: on for AMD unless
+/// (on for AMD and NVIDIA, off for the others) and the CPU locks left in video memory: on for AMD unless
 /// `GUESTHOUSE_AMD_VRAM_LOCK=0`, on for Intel only with `GUESTHOUSE_INTEL_VRAM_LOCK=1`, which no
 /// Intel card has been tested with.
 #[cfg(any(feature = "stand-in", feature = "nvidia", feature = "amd", feature = "intel"))]
 fn session_config(limits: guesthouse_core::MemoryLimits, vendor: Vendor) -> guesthouse_core::Config {
     use guesthouse_daemon::environment::{keep_cpu_views, switch};
     let mut config = guesthouse_core::Config::new(limits);
-    let async_default = vendor == Vendor::Amd;
+    let async_default = matches!(vendor, Vendor::Amd | Vendor::Nvidia);
     config.async_messages = switch(env::var("GUESTHOUSE_ASYNC_MESSAGES").ok().as_deref(), async_default);
     if config.async_messages != async_default {
         log::warn!(
@@ -344,7 +347,7 @@ fn session_config(limits: guesthouse_core::MemoryLimits, vendor: Vendor) -> gues
     let vram_lock = match vendor {
         Vendor::Amd => Some(("GUESTHOUSE_AMD_VRAM_LOCK", true)),
         Vendor::Intel => Some(("GUESTHOUSE_INTEL_VRAM_LOCK", false)),
-        Vendor::Other => None,
+        _ => None,
     };
     if let Some((name, default)) = vram_lock {
         config.vram_lock = switch(env::var(name).ok().as_deref(), default);

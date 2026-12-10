@@ -67,6 +67,7 @@ The drawback to having this enabled is power cost.
 | Variable | Action |
 |---|---|
 | `GUESTHOUSE_NVIDIA_CARD=x` | Set what graphics card by PCI address that guesthouse will try to use. | 
+| `GUESTHOUSE_ASYNC_MESSAGES=0` | Makes the guest wait for each submission and signal to be answered, as it did before async messages were on by default. |
 
 ## AMD
 
@@ -124,7 +125,7 @@ The AMD driver lists hardware decoders (H.264, HEVC, VP9 and AV1 through Direct3
 | `GUESTHOUSE_AMD_GL_COPY=1` | Makes copying OpenGL frames slower by not calling DXGI via the AMD driver, can fix broken applications. This only applies to windows guests. |
 | `GUESTHOUSE_AMD_GIVE_WAY=1` | Gives away the card when other applications or virtual machines on the host request it, can prevent waiting if a lot of work is being requested. |
 | `GUESTHOUSE_AMD_VRAM_LOCK=0` | Moves memory the guest locks for its CPU to guest pages, the old way. By default it stays in video memory when the guest's driver asked for it there and the QEMU in use can map it into the window. |
-| `GUESTHOUSE_ASYNC_MESSAGES=0` | Makes the guest wait for each submission and signal to be answered. On by default for AMD only; `=1` turns it on for other cards. |
+| `GUESTHOUSE_ASYNC_MESSAGES=0` | Makes the guest wait for each submission and signal to be answered. On by default for AMD and NVIDIA; `=1` turns it on for Intel. |
 | `GUESTHOUSE_AMD_ALWAYS_VALID=0` | Makes every submission list its buffers, the old way. By default video memory that only one guest process uses is always valid in that process's GPU address space, so its submissions don't list it, which cuts the daemon's time per submission in games that hold hundreds of buffers. Memory that later has to be shared, exported or read by the CPU is first copied to a plain buffer. A card with no DMA engine to copy with keeps the old way. |
 
 ## Intel
