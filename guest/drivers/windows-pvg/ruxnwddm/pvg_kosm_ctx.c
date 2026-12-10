@@ -138,6 +138,8 @@ void kosm_region_drop(RUXNWDDM_KOSM_REGION *region)
 	ctx = region->ctx;
 	kosm = ctx->kosm;
 	if (region->kind == KOSM_REGION_SURFACE) {
+		if (region->owned_surface)
+			InterlockedDecrement(&region->surface->kosm_regions);
 		if (region->surface)
 			pvg_surface_drop(kosm->adapter->pvg, region->surface);
 	} else if (region->kind == KOSM_REGION_PAGES) {
@@ -153,16 +155,11 @@ void kosm_region_drop(RUXNWDDM_KOSM_REGION *region)
 	kosm_ctx_drop(ctx);
 }
 
-static void region_let_go_locked(RUXNWDDM_KOSM_CTX *ctx, RUXNWDDM_KOSM_REGION *region)
+static NTSTATUS region_let_go_locked(RUXNWDDM_KOSM_CTX *ctx, RUXNWDDM_KOSM_REGION *region)
 {
 	struct kosm_k_region_free rec;
 	KIRQL irql;
-
-	ctx->regions[region->id] = NULL;
-	if (region->kind == KOSM_REGION_GUEST)
-		unmap_user(&region->mdl, &region->user_va, ctx->process);
-	else if (region->kind == KOSM_REGION_PAGES)
-		kosm_pages_unmap_user(region->pages_mdl, &region->user_va, ctx->process);
+	NTSTATUS st;
 
 	RtlZeroMemory(&rec, sizeof(rec));
 	rec.hdr = KOSM_HDR(KOSM_OP_K_REGION_FREE, KOSM_WORDS(rec), ctx->index);
@@ -170,11 +167,18 @@ static void region_let_go_locked(RUXNWDDM_KOSM_CTX *ctx, RUXNWDDM_KOSM_REGION *r
 	rec.serial = region->serial;
 	rec.free_seq = (ULONG)(ctx->frees + 1ULL);
 
-	if (!NT_SUCCESS(kosm_kring_put(ctx->kosm, &rec, sizeof(rec))) &&
-	    !kosm_helper_gone(ctx->kosm))
-		return;
+	st = kosm_kring_put(ctx->kosm, &rec, sizeof(rec));
+	if (!NT_SUCCESS(st) && !ctx->closed && !kosm_helper_gone(ctx->kosm))
+		return st;	// Still in ctx->regions, so the caller can retry.
+	ctx->regions[region->id] = NULL;
+	if (region->kind == KOSM_REGION_GUEST)
+		unmap_user(&region->mdl, &region->user_va, ctx->process);
+	else if (region->kind == KOSM_REGION_PAGES)
+		kosm_pages_unmap_user(region->pages_mdl, &region->user_va, ctx->process);
 
-	region->free_seq = ++ctx->frees;
+	// If there was no room for FREE at close, only CTX_CLOSE or actual
+	// helper loss can release the region. Reserve no unsent sequence.
+	region->free_seq = NT_SUCCESS(st) ? ++ctx->frees : 0;
 	KeAcquireSpinLock(&ctx->wait_lock, &irql);
 	ctx->reaping++;
 	kosm_ctx_wait_bits_locked(ctx);
@@ -183,6 +187,7 @@ static void region_let_go_locked(RUXNWDDM_KOSM_CTX *ctx, RUXNWDDM_KOSM_REGION *r
 	kosm_region_hold(region);
 	kosm_reap_add_region(ctx->kosm, region);
 	kosm_region_drop(region);
+	return STATUS_SUCCESS;
 }
 
 static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
@@ -297,11 +302,6 @@ static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	kosm->ctx[idx] = ctx;
 	KeReleaseSpinLock(&kosm->ctx_lock, irql);
 
-	if (InterlockedCompareExchangePointer((PVOID volatile *)&dev->kosm_ctx, ctx, NULL) != NULL) {
-		st = STATUS_DEVICE_BUSY;
-		goto err_unregister;
-	}
-
 	RtlZeroMemory(&rec, sizeof(rec));
 	rec.hdr = KOSM_HDR(KOSM_OP_K_CTX_OPEN, KOSM_WORDS(rec), idx);
 	rec.version = ctx->hdr->version;
@@ -323,17 +323,18 @@ static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	rec.kind = KOSM_REGION_GUEST;
 	st = kosm_kring_put(kosm, &rec, sizeof(rec));
 	if (!NT_SUCCESS(st)) {
-		InterlockedCompareExchangePointer((PVOID volatile *)&dev->kosm_ctx, NULL, ctx);
 		KeAcquireSpinLock(&kosm->ctx_lock, &irql);
 		kosm->ctx[idx] = NULL;
 		KeReleaseSpinLock(&kosm->ctx_lock, irql);
 		unmap_user(&ctx->db_mdl, &ctx->db_va, ctx->process);
 		unmap_user(&ctx->dev_mdl, &ctx->dev_va, ctx->process);
 		unmap_user(&ctx->block_mdl, &ctx->block_va, ctx->process);
-		// The helper may already have seen the ring slot; keep ctx->block leaked rather than reuse.
+		// DPC or stop may have taken a reference before unregistering.
+		kosm_ctx_drop(ctx);
 		return st;
 	}
 
+	dev->kosm_ctx = ctx;
 	req->version = ctx->hdr->version;
 	req->queues = queues;
 	req->ring_size = ring;
@@ -349,10 +350,6 @@ static NTSTATUS ctx_open(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	req->doorbell_va = (ULONG64)(ULONG_PTR)ctx->db_va;
 	return STATUS_SUCCESS;
 
-err_unregister:
-	KeAcquireSpinLock(&kosm->ctx_lock, &irql);
-	kosm->ctx[idx] = NULL;
-	KeReleaseSpinLock(&kosm->ctx_lock, irql);
 err_unmap:
 	unmap_user(&ctx->db_mdl, &ctx->db_va, ctx->process);
 	unmap_user(&ctx->dev_mdl, &ctx->dev_va, ctx->process);
@@ -374,7 +371,7 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	struct pvg_surface *surface = NULL;
 	RUXNWDDM_KOSM_REGION *region;
 	struct kosm_k_region_new rec;
-	ULONG id;
+	ULONG id, mapping = 0;
 	NTSTATUS st;
 
 	if (req->size || (req->flags & ~KOSM_REGION_IMPORTED))
@@ -398,7 +395,9 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 		ruxnwddm_unlock(&client->lock);
 	}
 	if (NT_SUCCESS(st))
-		st = pvg_surface_map(kosm->adapter->pvg, surface);
+		st = kosm_surface_mapping(kosm, surface,
+					  req->surface_format ? req->surface_format : KOSM_SURFACE_FORMAT,
+					  TRUE, &mapping);
 	if (!NT_SUCCESS(st)) {
 		if (surface)
 			pvg_surface_drop(kosm->adapter->pvg, surface);
@@ -407,6 +406,8 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 
 	region = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*region), POOL_TAG_REG);
 	if (!region) {
+		if (mapping & KOSM_SURFACE_OWN)
+			InterlockedDecrement(&surface->kosm_regions);
 		pvg_surface_drop(kosm->adapter->pvg, surface);
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
@@ -416,17 +417,20 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	region->flags = req->flags;
 	region->size = surface->bytes;
 	region->surface = surface;
+	region->owned_surface = (mapping & KOSM_SURFACE_OWN) != 0;
 	region->slab_idx = -1;
 
 	ruxnwddm_lock(&ctx->lock);
 	for (id = 1; id < KOSM_REGIONS && ctx->regions[id]; id++)
 		;
-	if (ctx->closed || id >= KOSM_REGIONS) {
-		BOOLEAN closed = ctx->closed;
+	if (ctx->closed || kosm->stopping || id >= KOSM_REGIONS) {
+		BOOLEAN closed = ctx->closed || kosm->stopping;
 
 		ruxnwddm_unlock(&ctx->lock);
 		if (!closed)
 			kosm_count_add(kosm, &kosm->counts.region_fails, 1);
+		if (region->owned_surface)
+			InterlockedDecrement(&surface->kosm_regions);
 		pvg_surface_drop(kosm->adapter->pvg, surface);
 		ExFreePoolWithTag(region, POOL_TAG_REG);
 		return closed ? STATUS_DEVICE_REMOVED : STATUS_INSUFFICIENT_RESOURCES;
@@ -445,7 +449,7 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	rec.kind = KOSM_REGION_SURFACE;
 	rec.flags = region->flags;
 	rec.size = surface->bytes;
-	rec.mapping_id = surface->id;
+	rec.mapping_id = mapping;
 	rec.width = surface->width;
 	rec.height = surface->height;
 	rec.pitch = surface->pitch;
@@ -454,18 +458,24 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 		if (fmt != 70u && fmt != 71u && fmt != 80u && fmt != 81u &&
 		    fmt != 90u && fmt != 94u)
 			fmt = 0;
-		rec.format = (surface->format == PVG_FORMAT_RGHA) ? KOSM_SURFACE_FORMAT_F16 :
-								    (fmt ? fmt : KOSM_SURFACE_FORMAT);
+		if (mapping & KOSM_SURFACE_OWN)
+			rec.format = KOSM_SURFACE_FORMAT;
+		else if (surface->format == PVG_FORMAT_RGHA)
+			rec.format = KOSM_SURFACE_FORMAT_F16;
+		else
+			rec.format = fmt ? fmt : KOSM_SURFACE_FORMAT;
 	}
 	st = kosm_kring_put(kosm, &rec, sizeof(rec));
 	if (!NT_SUCCESS(st)) {
 		ruxnwddm_unlock(&ctx->lock);
+		kosm_region_drop(region);
 		return st;
 	}
 	ctx->regions[id] = region;
-	ruxnwddm_unlock(&ctx->lock);
 
 	kosm_count_add(kosm, &kosm->counts.regions, 1);
+	kosm_count_add(kosm, (mapping & KOSM_SURFACE_OWN) ? &kosm->counts.owned_regions :
+							    &kosm->counts.mapper_regions, 1);
 	req->region = id;
 	req->serial = region->serial;
 	req->size = surface->bytes;
@@ -473,6 +483,7 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	req->width = surface->width;
 	req->height = surface->height;
 	req->pitch = surface->pitch;
+	ruxnwddm_unlock(&ctx->lock);
 	return STATUS_SUCCESS;
 }
 
@@ -604,6 +615,7 @@ static NTSTATUS region_free_escape(RUXNWDDM_KOSM_CTX *ctx,
 				   const struct ruxnwddm_escape_kosm_region_free *req)
 {
 	RUXNWDDM_KOSM_REGION *region;
+	NTSTATUS st;
 
 	if (!req->region || req->region >= KOSM_REGIONS)
 		return STATUS_INVALID_PARAMETER;
@@ -613,9 +625,44 @@ static NTSTATUS region_free_escape(RUXNWDDM_KOSM_CTX *ctx,
 		ruxnwddm_unlock(&ctx->lock);
 		return STATUS_NOT_FOUND;
 	}
-	region_let_go_locked(ctx, region);
+	st = region_let_go_locked(ctx, region);
 	ruxnwddm_unlock(&ctx->lock);
-	return STATUS_SUCCESS;
+	return st;
+}
+
+// At D3/stop the old Kosm contexts will not survive. Release their owned
+// regions while the helper can still acknowledge them, including resources
+// whose WDDM allocation remains live across the power transition.
+BOOLEAN kosm_quiesce_surface_regions(RUXNWDDM_KOSM *kosm)
+{
+	ULONG i, slot;
+	KIRQL irql;
+
+	for (i = 0; i < KOSM_MAX_CONTEXTS; i++) {
+		RUXNWDDM_KOSM_CTX *ctx;
+
+		KeAcquireSpinLock(&kosm->ctx_lock, &irql);
+		ctx = kosm->ctx[i];
+		if (ctx)
+			kosm_ctx_hold(ctx);
+		KeReleaseSpinLock(&kosm->ctx_lock, irql);
+		if (!ctx)
+			continue;
+		ruxnwddm_lock(&ctx->lock);
+		for (slot = 1; slot < KOSM_REGIONS; slot++) {
+			RUXNWDDM_KOSM_REGION *region = ctx->regions[slot];
+
+			if (region && region->owned_surface &&
+			    !NT_SUCCESS(region_let_go_locked(ctx, region))) {
+				ruxnwddm_unlock(&ctx->lock);
+				kosm_ctx_drop(ctx);
+				return FALSE;
+			}
+		}
+		ruxnwddm_unlock(&ctx->lock);
+		kosm_ctx_drop(ctx);
+	}
+	return TRUE;
 }
 
 static void close_ctx(RUXNWDDM_KOSM_CTX *ctx)
@@ -629,9 +676,9 @@ static void close_ctx(RUXNWDDM_KOSM_CTX *ctx)
 	kosm->ctx[ctx->index] = NULL;
 	KeReleaseSpinLock(&kosm->ctx_lock, irql);
 
-	kosm_ctx_wake(ctx, TRUE);
 	ruxnwddm_lock(&ctx->lock);
 	ctx->closed = TRUE;
+	kosm_ctx_wake(ctx, TRUE);
 	for (i = 1; i < KOSM_REGIONS; i++) {
 		if (ctx->regions[i])
 			region_let_go_locked(ctx, ctx->regions[i]);
@@ -663,20 +710,24 @@ void kosm_device_close(RUXNWDDM_DEVICE *dev)
 
 	if (!dev)
 		return;
-	ctx = InterlockedExchangePointer((PVOID volatile *)&dev->kosm_ctx, NULL);
+	ruxnwddm_lock(&dev->kosm_ctx_lock);
+	ctx = dev->kosm_ctx;
+	dev->kosm_ctx = NULL;
+	ruxnwddm_unlock(&dev->kosm_ctx_lock);
 	if (ctx)
 		close_ctx(ctx);
 }
 
-static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_kosm_info *info)
+static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_kosm_info *info, UINT size)
 {
 	RUXNWDDM_KOSM *kosm = a->kosm;
 	ULONG open = 0, i;
 	KIRQL irql;
 
-	RtlZeroMemory((PUCHAR)info + sizeof(info->header), sizeof(*info) - sizeof(info->header));
+	RtlZeroMemory((PUCHAR)info + sizeof(info->header), min(size, sizeof(*info)) - sizeof(info->header));
 	info->bar4_length = a->kosm_length;
 	info->interrupt_messages = a->interrupt_messages;
+	info->kosm_only = a->kosm_only;
 	if (!kosm)
 		return;
 	info->ready = 1;
@@ -709,36 +760,30 @@ static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_kosm_info *inf
 	info->kring_room_waits = kosm->counts.kring_room_waits;
 	info->event_binds = kosm->counts.event_binds;
 	info->event_signalled = kosm->counts.event_signalled;
+	if (size >= sizeof(*info)) {
+		info->owned_shows = kosm->counts.owned_shows;
+		info->mapper_shows = kosm->counts.shows - kosm->counts.owned_shows;
+		info->shown = kosm->kb->shown_seq;
+		info->show_refused = kosm->kb->show_refused;
+		info->owned_regions = kosm->counts.owned_regions;
+		info->mapper_regions = kosm->counts.mapper_regions;
+	}
 	KeReleaseSpinLock(&kosm->counts_lock, irql);
+	if (size >= sizeof(*info)) {
+		ruxnwddm_lock(&a->pvg->mapper->lock);
+		info->surfaces_enabled = kosm->surfaces_enabled;
+		info->surfaces_made = kosm->surfaces_made;
+		info->surfaces_waiting = kosm->dying_count;
+		info->surface_frees_sent = kosm->surface_frees;
+		info->surface_frees_acked = kosm->surface_acks;
+		ruxnwddm_unlock(&a->pvg->mapper->lock);
+	}
 }
 
-NTSTATUS kosm_escape(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, void *data, UINT size)
+static NTSTATUS ctx_escape(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev, RUXNWDDM_KOSM_CTX *ctx,
+			   void *data, UINT size)
 {
 	struct ruxnwddm_escape_header *hdr = data;
-	RUXNWDDM_KOSM *kosm = a->kosm;
-	RUXNWDDM_KOSM_CTX *ctx;
-
-	if (hdr->command == RUXNWDDM_ESCAPE_KOSM_INFO) {
-		if (size < sizeof(struct ruxnwddm_escape_kosm_info))
-			return STATUS_BUFFER_TOO_SMALL;
-		fill_info(a, data);
-		return STATUS_SUCCESS;
-	}
-	if (!kosm)
-		return STATUS_DEVICE_DOES_NOT_EXIST;
-	if (!dev)
-		return STATUS_INVALID_DEVICE_REQUEST;
-	if (hdr->command == RUXNWDDM_ESCAPE_KOSM_OPEN) {
-		if (size < sizeof(struct ruxnwddm_escape_kosm_open))
-			return STATUS_BUFFER_TOO_SMALL;
-		return ctx_open(kosm, dev, data);
-	}
-
-	ctx = dev->kosm_ctx;
-	if (!ctx)
-		return STATUS_INVALID_HANDLE;
-	if (PsGetCurrentProcess() != ctx->process)
-		return STATUS_ACCESS_DENIED;
 
 	switch (hdr->command) {
 	case RUXNWDDM_ESCAPE_KOSM_REGION:
@@ -760,10 +805,58 @@ NTSTATUS kosm_escape(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, void *data, UINT
 	case RUXNWDDM_ESCAPE_KOSM_DOORBELL:
 		kosm_ring_doorbell(kosm);
 		return STATUS_SUCCESS;
-	case RUXNWDDM_ESCAPE_KOSM_CLOSE:
-		kosm_device_close(dev);
-		return STATUS_SUCCESS;
 	default:
 		return STATUS_INVALID_PARAMETER;
 	}
+}
+
+NTSTATUS kosm_escape(RUXNWDDM_ADAPTER *a, RUXNWDDM_DEVICE *dev, void *data, UINT size)
+{
+	struct ruxnwddm_escape_header *hdr = data;
+	RUXNWDDM_KOSM *kosm = a->kosm;
+	RUXNWDDM_KOSM_CTX *ctx;
+	NTSTATUS st;
+
+	if (hdr->command == RUXNWDDM_ESCAPE_KOSM_INFO) {
+		if (size < FIELD_OFFSET(struct ruxnwddm_escape_kosm_info, surfaces_enabled))
+			return STATUS_BUFFER_TOO_SMALL;
+		fill_info(a, data, size);
+		return STATUS_SUCCESS;
+	}
+	if ((!kosm || kosm->stopping) && hdr->command != RUXNWDDM_ESCAPE_KOSM_CLOSE)
+		return STATUS_DEVICE_DOES_NOT_EXIST;
+	if (!dev)
+		return STATUS_INVALID_DEVICE_REQUEST;
+	ruxnwddm_lock(&dev->kosm_ctx_lock);
+	if (hdr->command == RUXNWDDM_ESCAPE_KOSM_OPEN) {
+		st = size < sizeof(struct ruxnwddm_escape_kosm_open) ? STATUS_BUFFER_TOO_SMALL :
+			ctx_open(kosm, dev, data);
+		ruxnwddm_unlock(&dev->kosm_ctx_lock);
+		return st;
+	}
+	ctx = dev->kosm_ctx;
+	if (!ctx || !ctx->kosm || (ctx->kosm != kosm && hdr->command != RUXNWDDM_ESCAPE_KOSM_CLOSE))
+		st = STATUS_INVALID_HANDLE;
+	else if (PsGetCurrentProcess() != ctx->process)
+		st = STATUS_ACCESS_DENIED;
+	else
+		st = STATUS_SUCCESS;
+	if (!NT_SUCCESS(st)) {
+		ruxnwddm_unlock(&dev->kosm_ctx_lock);
+		return st;
+	}
+	if (hdr->command == RUXNWDDM_ESCAPE_KOSM_CLOSE) {
+		dev->kosm_ctx = NULL;
+		ruxnwddm_unlock(&dev->kosm_ctx_lock);
+		close_ctx(ctx);
+		return STATUS_SUCCESS;
+	}
+
+	// Waits may sleep until another escape closes this very context.
+	// Pin the kernel block across the operation without holding the device lock.
+	kosm_ctx_hold(ctx);
+	ruxnwddm_unlock(&dev->kosm_ctx_lock);
+	st = ctx_escape(kosm, dev, ctx, data, size);
+	kosm_ctx_drop(ctx);
+	return st;
 }

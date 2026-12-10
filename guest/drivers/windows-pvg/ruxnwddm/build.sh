@@ -9,13 +9,18 @@
 # what goes on the lab's USB stick, with the files STICK_EXTRA names.
 # The lab builds through win/lab/build.sh, which sets all of these.
 #
-# Usage: build.sh ROOT
+# Usage: build.sh ROOT [--miniport]
 #   ROOT     a build folder, with
 #            the WDK and SDK unpacked under .tools/wdk
+#   --miniport  build only the kernel driver and its wddmtool diagnostic
 # The output goes to ROOT/build/ruxnwddm/, the stick's files to
 # ROOT/build/ruxnwddm/stick/.
 set -eu
 
+case "$#:${2:-}" in
+	1:|2:--miniport) ;;
+	*) echo "usage: build.sh ROOT [--miniport]" >&2; exit 2 ;;
+esac
 root=$1
 src=$(cd "$(dirname "$0")" && pwd)
 out=$root/build/ruxnwddm
@@ -66,8 +71,8 @@ sign() {
 }
 
 objects=
-for file in driver driver_full adapter caps allocation paging render flip scanout vidpn present interrupt escape ring ring_child ring_child_refusal pages record blt_present alloc_list klog \
-		pvg_client pvg_task pvg_object pvg_submit pvg_view pvg_bo pvg_mapper pvg_surface pvg_display pvg_kosm pvg_kosm_ctx pvg_kosm_wait pvg_kosm_pages pvg_kosm_display ring_wake ring_child_stats; do
+for file in driver driver_full adapter caps allocation standard_primary paging render flip scanout vidpn present interrupt escape ring ring_child ring_child_refusal pages record blt_present alloc_list klog \
+		pvg_client pvg_task pvg_object pvg_submit pvg_view pvg_bo pvg_mapper pvg_surface pvg_display pvg_kosm pvg_kosm_ctx pvg_kosm_wait pvg_kosm_pages pvg_kosm_surface pvg_kosm_display ring_wake ring_child_stats; do
 	# shellcheck disable=SC2086
 	clang $kernel -c "$src/$file.c" -o "$out/$file.o"
 	objects="$objects $out/$file.o"
@@ -98,6 +103,10 @@ clang $user -c "$src/wddmtool.c" -o "$out/wddmtool.o"
 	/entry:wddmtool_entry /out:"$out/wddmtool-unsigned.exe" "$out/wddmtool.o" \
 	"$sdk_lib/kernel32.Lib" "$sdk_lib/Gdi32.Lib"
 sign "$out/wddmtool-unsigned.exe" "$out/wddmtool.exe"
+
+if [ "${2:-}" = --miniport ]; then
+	exit 0
+fi
 
 # ruxnumd.dll, the user-mode driver of the full driver: the Direct3D DDI
 # headers live in the WDK's um folder. No C runtime, as for wddmtool.

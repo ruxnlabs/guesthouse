@@ -12,7 +12,9 @@
 // is shown as it is: a worker thread takes the display for the driver's own
 // client the first time and then has the display show the surface with
 // command 8 (pvg_display.c), once for each flip. No pixel is touched by the
-// CPU. SetVidPnSourceAddress may come at the interrupt's level, where
+// CPU on that path. The standalone standard primary instead takes a snapshot
+// of the VidMm mapping before submitting the same display command.
+// SetVidPnSourceAddress may come at the interrupt's level, where
 // nothing can wait, so it only records the allocation; the vertical blank's
 // DPC wakes the worker.
 //
@@ -25,7 +27,10 @@
 // keeps its old page numbers here, and mapping one of those stopped the
 // guest (run rn9: 0x1A, 0x1233, a page not locked, from copy_thread).
 
-#include "pvg.h"
+#include "pvg_kosm.h"
+
+// Declared in ntifs.h, which cannot be included with the display headers.
+NTSYSAPI NTSTATUS NTAPI ZwWaitForSingleObject(HANDLE handle, BOOLEAN alertable, PLARGE_INTEGER timeout);
 
 #define VSYNC_PERIOD_MS		16
 #define VSYNC_CATCH_UP_100NS	10000LL		// the soonest the timer is re-armed for, 1 ms
@@ -54,7 +59,11 @@ static BOOLEAN report_vsync(PVOID context)
 	RtlZeroMemory(&note, sizeof(note));
 	note.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
 	note.CrtcVsync.VidPnTargetId = RUXNWDDM_TARGET_ID;
-	note.CrtcVsync.PhysicalAddress = a->flip.address;
+	if (a->kosm_only)
+		note.CrtcVsync.PhysicalAddress.QuadPart =
+			InterlockedCompareExchange64(&a->flip.presented_address, 0, 0);
+	else
+		note.CrtcVsync.PhysicalAddress = a->flip.address;
 	a->dxgk.DxgkCbNotifyInterrupt(a->dxgk.DeviceHandle, &note);
 	a->dxgk.DxgkCbQueueDpc(a->dxgk.DeviceHandle);
 	return TRUE;
@@ -89,13 +98,15 @@ static void vsync_tick(RUXNWDDM_ADAPTER *a)
 	note_vsync(a);
 	a->flip.vsyncs++;
 	if (a->flip.vsync_enabled)
-		a->dxgk.DxgkCbSynchronizeExecution(a->dxgk.DeviceHandle, report_vsync, a, 0, &ignored);
+		a->dxgk.DxgkCbSynchronizeExecution(a->dxgk.DeviceHandle, report_vsync, a,
+			a->kosm_only ? RUXNWDDM_MSG_KOSM : RUXNWDDM_MSG_GRAPHICS, &ignored);
 	shown = a->flip.shown;
 	if (!shown)
 		return;
 	// A new surface to show, at once; the stepping stone's copy, now and
 	// then.
-	if ((a->flip.shown_has_surface && shown != a->flip.swapped) ||
+	if ((a->flip.shown_has_surface && (shown != a->flip.swapped ||
+	     (a->kosm_only && (ULONG64)a->flip.flips != a->flip.flips_seen))) ||
 	    (!a->flip.shown_has_surface && a->flip.vsyncs % COPY_EVERY_VSYNCS == 0))
 		KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
 }
@@ -190,6 +201,49 @@ static void mark_efb(RUXNWDDM_ADAPTER *a)
 	a->flip.efb_marked = TRUE;
 }
 
+// One standalone show is in flight at a time. Vector 2 signals shown_seq
+// on both success and refusal. Only the successful reply advances the
+// physical address reported to the Windows flip queue at vertical blank.
+static NTSTATUS show_owned(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
+{
+	RUXNWDDM_KOSM *kosm = a->kosm;
+	ULONG64 refused, seq, deadline;
+	LONG64 address = InterlockedCompareExchange64(&al->primary_address, 0, 0);
+
+	NTSTATUS status;
+
+	status = ruxnwddm_primary_snapshot(al, address);
+	if (!NT_SUCCESS(status))
+		return status;
+	if (!kosm_display_all(a))
+		return STATUS_DEVICE_NOT_READY;
+	refused = *(volatile ULONG64 *)&kosm->kb->show_refused;
+	if (!kosm_display_show(a, al->surface))
+		return STATUS_DEVICE_DATA_ERROR;
+	seq = kosm->show_seq;
+	a->flip.submitted_mapping = al->surface->kosm_id | KOSM_SURFACE_OWN;
+	deadline = KeQueryInterruptTime() + 1000ULL * TICKS_PER_MS;
+	while (*(volatile ULONG64 *)&kosm->kb->shown_seq < seq) {
+		LARGE_INTEGER timeout;
+		ULONG64 now = KeQueryInterruptTime();
+
+		if (a->flip.stopping || kosm_helper_gone(kosm))
+			return STATUS_DEVICE_NOT_READY;
+		if (now >= deadline)
+			return STATUS_IO_TIMEOUT;
+		timeout.QuadPart = -(LONGLONG)(deadline - now);
+		KeWaitForSingleObject(&a->flip.show_wake, Executive, KernelMode, FALSE, &timeout);
+	}
+	KeMemoryBarrier();
+	if (*(volatile ULONG64 *)&kosm->kb->show_refused != refused)
+		return STATUS_DEVICE_DATA_ERROR;
+	a->flip.presented_mapping = a->flip.submitted_mapping;
+	InterlockedExchange64(&a->flip.presented_address, address);
+	if (al->standard_primary && !a->flip.standard_shows++)
+		ruxnwddm_record_ulong(L"KosmStandardPrimaryWidth", al->info.width);
+	return STATUS_SUCCESS;
+}
+
 // Shows the allocation's surface: the display is taken for the driver's
 // client the first time, then told to show the surface. A failure is
 // recorded and nothing is retried: a display command the device refused may
@@ -203,7 +257,7 @@ static BOOLEAN show_surface(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 	if (a->flip.failures || !a->flip.powered)
 		return FALSE;
 	ruxnwddm_lock(&display->lock);
-	if (a->pvg->display->owner != display) {
+	if (!a->kosm_only && a->pvg->display->owner != display) {
 		status = pvg_display_take(display);
 		if (NT_SUCCESS(status))
 			mark_efb(a);
@@ -212,19 +266,16 @@ static BOOLEAN show_surface(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 		LONGLONG start = KeQueryPerformanceCounter(NULL).QuadPart, end;
 		ULONG64 us;
 
-		kosm_display_take(a);
-		if (kosm_display_show(a, al->surface)) {
-			end = KeQueryPerformanceCounter(NULL).QuadPart;
-			us = ms_of(a, end - start, 1000000);
-			a->flip.swap_times[us < 2000 ? 0 : us < 4000 ? 1 : us < 8000 ? 2 : us < 16000 ? 3 : 4]++;
-			if (us > a->flip.swap_most_us)
-				a->flip.swap_most_us = us;
-			if (!a->flip.first_swap)
-				a->flip.first_swap = end;
-			a->flip.last_swap = end;
-			pvg_surface_reap(a->pvg);
+		if (a->kosm_only) {
+			status = show_owned(a, al);
 		} else {
-			status = pvg_display_swap(display, al->surface, &swap_done);
+			kosm_display_take(a);
+			if (kosm_display_show(a, al->surface))
+				pvg_surface_reap(a->pvg);
+			else
+				status = pvg_display_swap(display, al->surface, &swap_done);
+		}
+		if (NT_SUCCESS(status)) {
 			end = KeQueryPerformanceCounter(NULL).QuadPart;
 			us = ms_of(a, end - start, 1000000);
 			a->flip.swap_times[us < 2000 ? 0 : us < 4000 ? 1 : us < 8000 ? 2 : us < 16000 ? 3 : 4]++;
@@ -334,36 +385,37 @@ static void copy_thread(PVOID context)
 
 	while (!a->flip.stopping) {
 		RUXNWDDM_ALLOCATION *al;
+		ULONG64 flips;
 
 		KeWaitForSingleObject(&a->flip.copy_wake, Executive, KernelMode, FALSE, NULL);
 		if (a->flip.stopping)
 			break;
 		// Claim the shown allocation, then check it is still shown: a
 		// destroy in between waits for the claim to go (flip_forget).
+		flips = (ULONG64)InterlockedCompareExchange64(&a->flip.flips, 0, 0);
 		al = a->flip.shown;
 		InterlockedExchangePointer((PVOID volatile *)&a->flip.copying, al);
-		if (al && a->flip.shown == al) {
-			ULONG64 flips = a->flip.flips;
+		if (al && a->flip.shown == al && flips == (ULONG64)a->flip.flips) {
 
 			// More than one flip since the last look: the ones between
 			// were replaced before they could be shown.
 			if (al->surface && flips > a->flip.flips_seen + 1 && a->flip.flips_seen)
 				a->flip.superseded += flips - a->flip.flips_seen - 1;
-			a->flip.flips_seen = flips;
-			if (al->surface)
+			if (al->surface && (!a->kosm_only || flips != a->flip.flips_seen))
 				show_surface(a, al);
 			else if (a->flip.copy_allowed && !a->flip.shown_count) {
 				// The stepping stone, only until surfaces are shown.
 				copy_primary(a, al);
 				a->flip.copied_count++;
 			}
+			a->flip.flips_seen = flips;
 		}
 		InterlockedExchangePointer((PVOID volatile *)&a->flip.copying, NULL);
 		if (a->pvg) {
 			if (kosm_display_all(a)) {
 				kosm_display_flush_cursor(a, a->pvg);
 				kosm_display_poll_modes(a);
-			} else {
+			} else if (!a->kosm_only) {
 				pvg_display_flush_cursor(a->pvg);
 				if (a->pvg->display_client &&
 				    InterlockedCompareExchange(&a->pvg->display->modes_waiting, 0, 0))
@@ -379,20 +431,17 @@ static void copy_thread(PVOID context)
 NTSTATUS ruxnwddm_flip_start(RUXNWDDM_ADAPTER *a)
 {
 	LARGE_INTEGER due, freq;
-	HANDLE thread;
 	NTSTATUS status;
 
 	KeInitializeEvent(&a->flip.copy_wake, SynchronizationEvent, FALSE);
+	KeInitializeEvent(&a->flip.show_wake, SynchronizationEvent, FALSE);
 	a->flip.stopping = FALSE;
 	a->flip.powered = TRUE;
 	InterlockedExchange(&a->flip.immediate_pending, 0);
-	a->flip.copy_allowed = ruxnwddm_record_read(L"FlipCopy") == 1;
-	status = PsCreateSystemThread(&thread, THREAD_ALL_ACCESS, NULL, NULL, NULL, copy_thread, a);
+	a->flip.copy_allowed = !a->kosm_only && ruxnwddm_record_read(L"FlipCopy") == 1;
+	status = PsCreateSystemThread(&a->flip.thread, SYNCHRONIZE, NULL, NULL, NULL, copy_thread, a);
 	if (!NT_SUCCESS(status))
 		return status;
-	ObReferenceObjectByHandle(thread, THREAD_ALL_ACCESS, NULL, KernelMode,
-				  (PVOID *)&a->flip.thread, NULL);
-	ZwClose(thread);
 
 	KeQueryPerformanceCounter(&freq);
 	a->flip.qpc_frequency = freq.QuadPart;
@@ -422,6 +471,7 @@ void ruxnwddm_flip_stop(RUXNWDDM_ADAPTER *a)
 		return;
 	// First, so that the one-shot timer's callback re-arms no more.
 	a->flip.stopping = TRUE;
+	KeSetEvent(&a->flip.show_wake, IO_NO_INCREMENT, FALSE);
 	if (a->flip.high_res_timer) {
 		ExDeleteTimer(a->flip.high_res_timer, TRUE, TRUE, NULL);
 		a->flip.high_res_timer = NULL;
@@ -431,9 +481,26 @@ void ruxnwddm_flip_stop(RUXNWDDM_ADAPTER *a)
 	KeFlushQueuedDpcs();
 	KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
 	if (a->flip.thread) {
-		KeWaitForSingleObject(a->flip.thread, Executive, KernelMode, FALSE, NULL);
-		ObDereferenceObject(a->flip.thread);
+		ZwWaitForSingleObject(a->flip.thread, FALSE, NULL);
+		ZwClose(a->flip.thread);
 		a->flip.thread = NULL;
+	}
+	if (a->kosm_only && a->kosm) {
+		// If power-down raced the last K_SHOW, either its predecessor or
+		// the submitted frame may still own the export. Forget both.
+		struct kosm_k_unshow rec = { 0 };
+		ULONG ids[] = { a->flip.presented_mapping, a->flip.submitted_mapping };
+
+		rec.hdr = KOSM_HDR(KOSM_OP_K_UNSHOW, KOSM_WORDS(rec), 0);
+		for (ULONG i = 0; i < RTL_NUMBER_OF(ids); i++) {
+			if (ids[i] && (i == 0 || ids[i] != ids[0])) {
+				rec.mapping_id = ids[i];
+				(void)kosm_kring_put(a->kosm, &rec, sizeof(rec));
+			}
+		}
+		a->flip.submitted_mapping = a->flip.presented_mapping = 0;
+		a->flip.presented_address = 0;
+		a->flip.shown = a->flip.swapped = NULL;
 	}
 	a->flip.running = FALSE;
 }
@@ -442,7 +509,8 @@ void ruxnwddm_flip_stop(RUXNWDDM_ADAPTER *a)
 // and IEEE half-float RGBA16F ("RGhA", 8 BPP).
 static BOOLEAN is_displayable(unsigned int format)
 {
-	return format == 87 || format == 88 || format == 90 || format == 91 ||	// B8G8R8A8/X8, typeless, sRGB
+	return format == 87 || format == 88 || format == 90 || format == 91 ||
+	       format == 92 || format == 93 ||	// B8G8R8A8/X8, typeless, sRGB
 	       format == 9 || format == 10;					// R16G16B16A16 typeless, float
 }
 
@@ -454,12 +522,18 @@ NTSTATUS ruxnwddm_set_source_address(RUXNWDDM_ADAPTER *a, const DXGKARG_SETVIDPN
 
 	if (args->VidPnSourceId != RUXNWDDM_SOURCE_ID)
 		return STATUS_INVALID_PARAMETER;
+	if (a->kosm_only && al) {
+		if (!al->surface || al->surface->format != PVG_FORMAT_BGRA ||
+		    (!al->standard_primary && !is_displayable(al->info.format)))
+			return STATUS_NOT_SUPPORTED;
+		InterlockedExchange64(&al->primary_address, args->PrimaryAddress.QuadPart);
+	}
 	a->flip.address = args->PrimaryAddress;
 	// Read here, while the allocation is surely alive, so that the DPC
 	// never needs to look inside one that may be going.
-	a->flip.shown_has_surface = al && al->surface && is_displayable(al->info.format);
+	a->flip.shown_has_surface = al && al->surface && (al->standard_primary || is_displayable(al->info.format));
 	InterlockedExchangePointer((PVOID volatile *)&a->flip.shown, al);
-	a->flip.flips++;
+	InterlockedIncrement64(&a->flip.flips);
 	if (a->flip.shown_has_surface) {
 		if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
 			KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);

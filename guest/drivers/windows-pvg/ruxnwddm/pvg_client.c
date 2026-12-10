@@ -56,6 +56,8 @@ NTSTATUS pvg_start(RUXNWDDM_PVG *pvg)
 {
 	RUXNWDDM_ADAPTER *a = pvg->adapter;
 
+	if (a->kosm_only && !pvg->display->cursor_staging)
+		return STATUS_INSUFFICIENT_RESOURCES;
 	if (a->mapper_phys.QuadPart && a->mapper_length > RUXNPVG_MAPPER_REG_LAST) {
 		pvg->mapper_regs = MmMapIoSpaceEx(a->mapper_phys, a->mapper_length,
 						  PAGE_READWRITE | PAGE_NOCACHE);
@@ -92,6 +94,12 @@ void pvg_power_down(RUXNWDDM_PVG *pvg)
 	PLIST_ENTRY link;
 
 	InterlockedExchange(&pvg->task_gate, 0);
+	if (pvg->adapter->kosm_only) {
+		// These clients only own locked memory and export tokens. Their
+		// handles stay usable when the helper registers the surfaces anew.
+		InterlockedIncrement64(&pvg->power_downs);
+		return;
+	}
 	pvg_display_power_down(pvg);
 	ruxnwddm_lock(&pvg->clients_lock);
 	for (link = pvg->clients.Flink; link != &pvg->clients; link = link->Flink) {
@@ -117,7 +125,6 @@ void pvg_stop(RUXNWDDM_PVG *pvg)
 	RUXNWDDM_ADAPTER *a = pvg->adapter;
 
 	pvg_mapper_release(pvg);
-	pvg_display_free(pvg);
 	if (pvg->mapper_regs) {
 		MmUnmapIoSpace((PVOID)pvg->mapper_regs, a->mapper_length);
 		pvg->mapper_regs = NULL;

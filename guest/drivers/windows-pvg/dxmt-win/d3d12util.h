@@ -20,8 +20,7 @@
 #include <string.h>
 #include <wchar.h>
 
-#define OUR_VENDOR 0x106B
-#define OUR_DEVICE 0xEEEE
+#include "../probe_pci_ids.h"
 
 #ifdef _WIN64
 #define UTIL_WINEMETAL_DLL	L"winemetal.dll"
@@ -101,14 +100,16 @@ static inline IDXGIAdapter1 *util_our_adapter(void)
 	for (i = 0; IDXGIFactory1_EnumAdapters1(factory, i, &adapter) == S_OK; i++) {
 		DXGI_ADAPTER_DESC1 desc;
 
-		if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &desc)) && desc.VendorId == OUR_VENDOR &&
-		    desc.DeviceId == OUR_DEVICE)
-			break;
+		if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &desc)) &&
+		    !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+		    ruxn_probe_pci_match(desc.VendorId, desc.DeviceId)) {
+			IDXGIFactory1_Release(factory);
+			return adapter;
+		}
 		IDXGIAdapter1_Release(adapter);
-		adapter = NULL;
 	}
 	IDXGIFactory1_Release(factory);
-	return adapter;
+	return NULL;
 }
 
 // RUXN_D3D12_DEBUG=1: Windows' debug layer (d3d12sdklayers.dll, from the

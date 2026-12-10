@@ -14,6 +14,7 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "../probe_pci_ids.h"
 #include "triangle_dxbc.h"
 
 #define W 256
@@ -21,8 +22,6 @@
 #define CLEAR 0x40
 #define COMPUTE_GROUPS 4
 #define COMPUTE_WORDS (COMPUTE_GROUPS * 64)
-#define OUR_VENDOR 0x106B
-#define OUR_DEVICE 0xEEEE
 
 #ifdef _WIN64
 #define RUXN_WINEMETAL_DLL	L"winemetal.dll"
@@ -83,7 +82,7 @@ static BOOL verify_module(const char *what, HMODULE m, BOOL want_system)
 	return _wcsnicmp(path, folder, flen) == 0 && path[flen] == L'\\' && !wcschr(path + flen + 1, L'\\');
 }
 
-static IDXGIAdapter1 *find_adapter(BOOL filter_pvg)
+static IDXGIAdapter1 *find_adapter(void)
 {
 	IDXGIFactory1 *factory = NULL;
 	IDXGIAdapter1 *adapter = NULL;
@@ -95,7 +94,8 @@ static IDXGIAdapter1 *find_adapter(BOOL filter_pvg)
 		DXGI_ADAPTER_DESC1 desc;
 
 		if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &desc)) &&
-		    (!filter_pvg || (desc.VendorId == OUR_VENDOR && desc.DeviceId == OUR_DEVICE))) {
+		    !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+		    ruxn_probe_pci_match(desc.VendorId, desc.DeviceId)) {
 			IDXGIFactory1_Release(factory);
 			return adapter;
 		}
@@ -521,7 +521,7 @@ int main(int argc, char **argv)
 		fn_CreateDXGIFactory1 = CreateDXGIFactory1;
 		fn_D3D12CreateDevice = D3D12CreateDevice;
 		fn_SerializeRootSig = D3D12SerializeVersionedRootSignature;
-		adapter = find_adapter(TRUE);
+		adapter = find_adapter();
 		if (!adapter) {
 			printf("d3d12tri: no ruxnwddm adapter\n");
 			return 1;

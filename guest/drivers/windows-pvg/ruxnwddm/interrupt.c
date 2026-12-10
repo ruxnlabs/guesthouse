@@ -18,6 +18,8 @@ BOOLEAN ruxnwddm_interrupt(RUXNWDDM_ADAPTER *a, ULONG message)
 	RUXNWDDM_IRQ_COUNTS *counts = &a->irq;
 	ULONG done, events, fault;
 
+	if (a->kosm_only && message != RUXNWDDM_MSG_KOSM)
+		return FALSE;
 	if (message == RUXNWDDM_MSG_MAPPER) {
 		InterlockedIncrement64(&counts->other);
 		if (a->pvg) {
@@ -65,12 +67,17 @@ BOOLEAN ruxnwddm_interrupt(RUXNWDDM_ADAPTER *a, ULONG message)
 // not acted on.
 void ruxnwddm_dpc(RUXNWDDM_ADAPTER *a)
 {
-	KeSetEvent(&a->ring.wake, IO_NO_INCREMENT, FALSE);
-	ruxnwddm_children_dpc(a);
-	if (a->pvg)
-		pvg_dpc(a->pvg);
-	if (a->kosm)
+	if (!a->kosm_only) {
+		KeSetEvent(&a->ring.wake, IO_NO_INCREMENT, FALSE);
+		ruxnwddm_children_dpc(a);
+		if (a->pvg)
+			pvg_dpc(a->pvg);
+	}
+	if (a->kosm) {
 		kosm_dpc(a->kosm);
+		if (a->kosm_only && a->flip.running)
+			KeSetEvent(&a->flip.show_wake, IO_NO_INCREMENT, FALSE);
+	}
 	if (a->full) {
 		if (InterlockedExchange(&a->flip.immediate_pending, 0))
 			KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);

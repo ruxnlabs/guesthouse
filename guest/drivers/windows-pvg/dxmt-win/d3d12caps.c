@@ -19,8 +19,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define OUR_VENDOR 0x106B
-#define OUR_DEVICE 0xEEEE
+#include "../probe_pci_ids.h"
 
 static IDXGIAdapter1 *find_adapter(void)
 {
@@ -34,7 +33,8 @@ static IDXGIAdapter1 *find_adapter(void)
 		DXGI_ADAPTER_DESC1 desc;
 
 		if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &desc)) &&
-		    desc.VendorId == OUR_VENDOR && desc.DeviceId == OUR_DEVICE) {
+		    !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+		    ruxn_probe_pci_match(desc.VendorId, desc.DeviceId)) {
 			printf("adapter: %ls, %llu MB dedicated, %llu MB shared\n", desc.Description,
 			       (unsigned long long)desc.DedicatedVideoMemory >> 20,
 			       (unsigned long long)desc.SharedSystemMemory >> 20);

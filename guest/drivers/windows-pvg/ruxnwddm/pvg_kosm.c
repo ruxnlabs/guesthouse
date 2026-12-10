@@ -21,21 +21,26 @@ static void sleep_us(ULONG us)
 
 static void queue_reap(RUXNWDDM_KOSM *kosm, BOOLEAN immediate)
 {
-	if (InterlockedCompareExchange(&kosm->stopping, 0, 0))
-		return;
-	if (immediate && kosm->reap_item) {
-		if (InterlockedCompareExchange(&kosm->reap_busy, 1, 0) == 0) {
+	KIRQL irql;
+	LARGE_INTEGER due;
+
+	KeAcquireSpinLock(&kosm->reap_lock, &irql);
+	if (!kosm->stopping) {
+		if (immediate && !kosm->reap_busy) {
+			kosm->reap_busy = 1;
 			KeClearEvent(&kosm->reap_idle);
 			IoQueueWorkItem(kosm->reap_item, reap_work_cb, DelayedWorkQueue, kosm);
+		} else {
+			due.QuadPart = -(LONGLONG)KOSM_REAP_MS * 10000LL;
+			KeSetTimer(&kosm->reap_timer, due, &kosm->reap_dpc);
 		}
-		return;
 	}
-	{
-		LARGE_INTEGER due;
+	KeReleaseSpinLock(&kosm->reap_lock, irql);
+}
 
-		due.QuadPart = -(LONGLONG)KOSM_REAP_MS * 10000LL;
-		KeSetTimer(&kosm->reap_timer, due, &kosm->reap_dpc);
-	}
+void kosm_reap_schedule(RUXNWDDM_KOSM *kosm)
+{
+	queue_reap(kosm, TRUE);
 }
 
 void kosm_count_add(RUXNWDDM_KOSM *kosm, ULONG64 *counter, LONG64 delta)
@@ -47,17 +52,17 @@ void kosm_count_add(RUXNWDDM_KOSM *kosm, ULONG64 *counter, LONG64 delta)
 	KeReleaseSpinLock(&kosm->counts_lock, irql);
 }
 
+BOOLEAN kosm_helper_departed(RUXNWDDM_KOSM *kosm)
+{
+	return kosm->dev->helper_state == KOSM_HELPER_GONE ||
+	       kosm->dev->helper_epoch != kosm->helper_epoch;
+}
+
 BOOLEAN kosm_helper_gone(RUXNWDDM_KOSM *kosm)
 {
-	ULONG state, epoch;
-
-	if (!kosm || !kosm->dev)
+	if (!kosm || !kosm->dev || InterlockedCompareExchange(&kosm->gone, 0, 0))
 		return TRUE;
-	if (InterlockedCompareExchange(&kosm->gone, 0, 0))
-		return TRUE;
-	state = *(volatile ULONG *)&kosm->dev->helper_state;
-	epoch = *(volatile ULONG *)&kosm->dev->helper_epoch;
-	if (state == KOSM_HELPER_GONE || epoch != kosm->helper_epoch) {
+	if (kosm_helper_departed(kosm)) {
 		InterlockedExchange(&kosm->gone, 1);
 		return TRUE;
 	}
@@ -66,14 +71,20 @@ BOOLEAN kosm_helper_gone(RUXNWDDM_KOSM *kosm)
 
 void kosm_ring_doorbell(RUXNWDDM_KOSM *kosm)
 {
+	KIRQL irql;
+
 	KeMemoryBarrier();
-	if (*(volatile ULONG *)&kosm->dev->helper_sleeping && kosm->bar) {
+	if (!kosm->dev->helper_sleeping)
+		return;
+	KeAcquireSpinLock(&kosm->counts_lock, &irql);
+	if (kosm->bar) {
 		KOSM_MMIO_WRITE32(kosm->bar, 0, 1);
-		kosm_count_add(kosm, &kosm->counts.doorbells, 1);
+		kosm->counts.doorbells++;
 	}
+	KeReleaseSpinLock(&kosm->counts_lock, irql);
 }
 
-NTSTATUS kosm_kring_put(RUXNWDDM_KOSM *kosm, const void *record, ULONG bytes)
+static NTSTATUS kring_put(RUXNWDDM_KOSM *kosm, const void *record, ULONG bytes, BOOLEAN wait)
 {
 	volatile struct kosm_kernel_block *kb = kosm->kb;
 	ULONG64 start_ms, now_ms, head, tail, need;
@@ -104,6 +115,10 @@ NTSTATUS kosm_kring_put(RUXNWDDM_KOSM *kosm, const void *record, ULONG bytes)
 		kosm->kring_tail = tail;
 		if (head - tail + need <= KOSM_KRING_SIZE)
 			break;
+		if (!wait || kosm->stopping) {
+			ruxnwddm_unlock(&kosm->kring_lock);
+			return STATUS_DEVICE_BUSY;
+		}
 		if (!waited) {
 			kosm_count_add(kosm, &kosm->counts.kring_room_waits, 1);
 			waited = TRUE;
@@ -133,6 +148,16 @@ NTSTATUS kosm_kring_put(RUXNWDDM_KOSM *kosm, const void *record, ULONG bytes)
 
 	kosm_ring_doorbell(kosm);
 	return STATUS_SUCCESS;
+}
+
+NTSTATUS kosm_kring_put(RUXNWDDM_KOSM *kosm, const void *record, ULONG bytes)
+{
+	return kring_put(kosm, record, bytes, TRUE);
+}
+
+NTSTATUS kosm_kring_try_put(RUXNWDDM_KOSM *kosm, const void *record, ULONG bytes)
+{
+	return kring_put(kosm, record, bytes, FALSE);
 }
 
 // ---------- Boot-time contiguous slab pool for KOSM_REGION_GUEST ----------
@@ -271,7 +296,7 @@ void kosm_pool_free(RUXNWDDM_KOSM *kosm, INT slab_idx, ULONG first_page,
 
 static void reap_run(RUXNWDDM_KOSM *kosm)
 {
-	BOOLEAN gone = kosm_helper_gone(kosm);
+	BOOLEAN gone = kosm_helper_departed(kosm);
 	LIST_ENTRY done_regions, done_ctxs;
 	PLIST_ENTRY link, next;
 	BOOLEAN left;
@@ -283,8 +308,9 @@ static void reap_run(RUXNWDDM_KOSM *kosm)
 	KeAcquireSpinLock(&kosm->reap_lock, &irql);
 	for (link = kosm->reap_regions.Flink; link != &kosm->reap_regions; link = next) {
 		RUXNWDDM_KOSM_REGION *r = CONTAINING_RECORD(link, RUXNWDDM_KOSM_REGION, reap_link);
-		BOOLEAN let_go = gone ||
-			*(volatile ULONG64 *)&r->ctx->kctx->free_done >= r->free_seq ||
+		ULONG64 done = *(volatile ULONG64 *)&r->ctx->kctx->free_done;
+		BOOLEAN let_go = gone || (r->free_seq && done >= r->free_seq &&
+					done <= *(volatile ULONG64 *)&r->ctx->frees) ||
 			*(volatile ULONG *)&r->ctx->kctx->closed == r->ctx->open_serial;
 
 		next = link->Flink;
@@ -328,7 +354,7 @@ static void reap_run(RUXNWDDM_KOSM *kosm)
 		c = CONTAINING_RECORD(link, RUXNWDDM_KOSM_CTX, reap_link);
 		kosm_ctx_drop(c);
 	}
-	if (left)
+	if (kosm_surfaces_reap(kosm) || left)
 		queue_reap(kosm, FALSE);
 }
 
@@ -336,10 +362,14 @@ static void reap_work_cb(PDEVICE_OBJECT devobj, PVOID context)
 {
 	RUXNWDDM_KOSM *kosm = context;
 
+	KIRQL irql;
+
 	UNREFERENCED_PARAMETER(devobj);
 	reap_run(kosm);
-	InterlockedExchange(&kosm->reap_busy, 0);
+	KeAcquireSpinLock(&kosm->reap_lock, &irql);
+	kosm->reap_busy = 0;
 	KeSetEvent(&kosm->reap_idle, IO_NO_INCREMENT, FALSE);
+	KeReleaseSpinLock(&kosm->reap_lock, irql);
 }
 
 static void reap_timer_dpc(PKDPC dpc, PVOID context, PVOID arg1, PVOID arg2)
@@ -409,7 +439,7 @@ void kosm_dpc(RUXNWDDM_KOSM *kosm)
 	KeAcquireSpinLock(&kosm->reap_lock, &irql);
 	reap_nonempty = !IsListEmpty(&kosm->reap_regions) || !IsListEmpty(&kosm->reap_ctxs);
 	KeReleaseSpinLock(&kosm->reap_lock, irql);
-	if (reap_nonempty)
+	if (reap_nonempty || kosm->dying_count)
 		queue_reap(kosm, TRUE);
 
 	KeAcquireSpinLock(&kosm->ctx_lock, &irql);
@@ -555,6 +585,7 @@ NTSTATUS kosm_start(RUXNWDDM_ADAPTER *a)
 	else
 		ruxnwddm_record_ulong(L"KosmPoolMiBActual", 0);
 	kosm_display_init(kosm);
+	kosm_surfaces_init(kosm);
 	a->kosm = kosm;
 	ruxnwddm_record_ulong(L"KosmReady", 1);
 	ruxnwddm_record_ulong(L"KosmHelperVersion", kosm->helper_version);
@@ -577,16 +608,32 @@ keep_pages_out:
 void kosm_stop(RUXNWDDM_ADAPTER *a)
 {
 	RUXNWDDM_KOSM *kosm = a->kosm;
+	PVOID bar;
 	ULONG i;
+	BOOLEAN regions_queued;
 	KIRQL irql;
 
 	if (!kosm)
 		return;
-	kosm_display_release(a);
-	a->kosm = NULL;
+	KeAcquireSpinLock(&kosm->reap_lock, &irql);
 	InterlockedExchange(&kosm->stopping, 1);
 	KeCancelTimer(&kosm->reap_timer);
+	KeReleaseSpinLock(&kosm->reap_lock, irql);
+	kosm_display_release(a);
+	a->kosm = NULL;
 	KeFlushQueuedDpcs();
+
+	KeWaitForSingleObject(&kosm->reap_idle, Executive, KernelMode, FALSE, NULL);
+	regions_queued = !kosm->registered_count || kosm_quiesce_surface_regions(kosm);
+	reap_run(kosm);
+	for (i = 0; i < 25 && kosm->registered_count; i++) {
+		sleep_us(20000);
+		if (!regions_queued)
+			regions_queued = kosm_quiesce_surface_regions(kosm);
+		reap_run(kosm);
+	}
+	if (kosm->surfaces_enabled)
+		ruxnwddm_record_ulong(L"KosmSurfacesRetainedAtStop", kosm->registered_count);
 	InterlockedExchange(&kosm->gone, 1);
 
 	KeAcquireSpinLock(&kosm->ctx_lock, &irql);
@@ -596,16 +643,17 @@ void kosm_stop(RUXNWDDM_ADAPTER *a)
 	}
 	KeReleaseSpinLock(&kosm->ctx_lock, irql);
 
-	KeWaitForSingleObject(&kosm->reap_idle, Executive, KernelMode, FALSE, NULL);
 	reap_run(kosm);
 	if (kosm->reap_item) {
 		IoFreeWorkItem(kosm->reap_item);
 		kosm->reap_item = NULL;
 	}
-	if (kosm->bar) {
-		MmUnmapIoSpace((PVOID)kosm->bar, KOSM_BAR_BYTES);
-		kosm->bar = NULL;
-	}
+	KeAcquireSpinLock(&kosm->counts_lock, &irql);
+	bar = (PVOID)kosm->bar;
+	kosm->bar = NULL;
+	KeReleaseSpinLock(&kosm->counts_lock, irql);
+	if (bar)
+		MmUnmapIoSpace(bar, KOSM_BAR_BYTES);
 	for (i = 0; i < kosm->slab_count; i++) {
 		if (kosm->slabs[i].free_pages == kosm->slabs[i].pages)
 			ruxnwddm_free_pages(&kosm->slabs[i].mem);

@@ -1,6 +1,6 @@
 # Building the Windows graphics driver
 
-Everything here is cross-built on an arm64 Mac. Nothing needs Visual Studio, only the package's catalog is made on Windows, and nothing uses Xcode's Metal compiler. The kernel driver is built with clang and lld-link against Microsoft's driver kit. The user-mode parts are built with llvm-mingw.
+Everything here is cross-built on an arm64 Mac. Nothing needs Visual Studio, the package's catalog is made on Windows. The production DXMT shader helpers use Xcode's Metal compiler. The kernel driver is built with clang and lld-link against Microsoft's driver kit. The user-mode parts are built with llvm-mingw.
 
 ## What you need
 
@@ -32,6 +32,8 @@ Microsoft's packages are under Microsoft's licence, which you accept when you fe
 3. `winemetal.dll`, DXMT's Direct3D 11, Direct3D 12, and DXGI under our names (`ruxnd3d11.dll`, `ruxnd3d12.dll`, `ruxndxgi.dll`), and the test programs:
 
         sh dxmt-win/build.sh ROOT
+
+   To rebuild only the two winemetal DLLs for an existing DXMT package after step 1, use `RUXN_STANDIN=0 CHECKS=0 sh dxmt-win/build.sh ROOT --winemetal`. The outputs are `ROOT/build/dxmt-win/obj/winemetal.dll` (ARM64X) and `ROOT/build/dxmt-win/obj-x86/winemetal32.dll` (x86). Both must go into the package before generating its catalog. Set `DEVELOPER_DIR` to an Xcode installation with the Metal toolchain for both build steps.
 
 4. Mesa's native SPIR-V and AIR tools, then the Vulkan 1.4 (`ruxnvk.dll`) and OpenGL 4.6 (`ruxngl.dll`) ICDs:
 

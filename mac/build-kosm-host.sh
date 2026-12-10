@@ -16,8 +16,8 @@
 # folder. The work folder takes about 400 MB.
 set -eu
 
-# The commit of ruxnlabs/mesa whose Kosmodrom this Guesthouse speaks: its protocol is
-# bridge/remote/kosm_protocol.h, the same file as guest/drivers/linux-pvg/driver/kosm_protocol.h.
+# The commit of ruxnlabs/mesa whose Kosmodrom this Guesthouse speaks.
+# tests/kosm/check-protocol.sh checks both guest drivers' headers against this pin.
 MESA_URL=https://github.com/ruxnlabs/mesa.git
 MESA_COMMIT=c113093b95dc849bf0dd5672e527de5cfd9f2032
 MESA_TREE=4fc18303a8ef7c5228d64ae7bb888f522ed325d0

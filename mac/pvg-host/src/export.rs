@@ -333,6 +333,9 @@ pub struct Counts {
     /// surface, or not of the picture's size.
     pub shown: AtomicU64,
     pub show_refused: AtomicU64,
+    /// Completed Metal copies from Kosmodrom-owned and PVG-mapped display surfaces.
+    pub owned_copies: AtomicU64,
+    pub mapped_copies: AtomicU64,
     /// Whether the picture is now such a surface's, not the device's display's.
     pub by_kosm: AtomicBool,
     /// The slots' size, width above height; 0 before there are slots.
@@ -345,7 +348,7 @@ impl Counts {
     /// The counts as the `status` line shows them.
     pub fn line(&self) -> String {
         format!(
-            " readers {} published {} skipped {} dropped {} failed {} kosm {} shown {} refused {} cursor {}",
+            " readers {} published {} skipped {} dropped {} failed {} kosm {} shown {} refused {} cursor {} owned_copies {} mapped_copies {}",
             self.readers.load(Ordering::Relaxed),
             self.published.load(Ordering::Relaxed),
             self.skipped.load(Ordering::Relaxed),
@@ -355,6 +358,8 @@ impl Counts {
             self.shown.load(Ordering::Relaxed),
             self.show_refused.load(Ordering::Relaxed),
             self.cursors.load(Ordering::Relaxed),
+            self.owned_copies.load(Ordering::Relaxed),
+            self.mapped_copies.load(Ordering::Relaxed),
         )
     }
 }
@@ -447,7 +452,7 @@ impl Export {
                 if !completed {
                     done_counts.failed.fetch_add(1, Ordering::Relaxed);
                 } else if let Some(surface) = surface {
-                    note_copied(&copied, index, surface);
+                    note_copied(&done_counts, &copied, index, surface);
                 }
                 done_flight.fetch_sub(1, Ordering::Release);
                 let _ = done_wake.send(Shown::Completed);
@@ -463,7 +468,7 @@ impl Export {
                 if completed {
                     publisher.publish_slot(index, generation);
                     if let Some(surface) = surface {
-                        note_copied(&copied, index, surface);
+                        note_copied(&counts, &copied, index, surface);
                     }
                 } else {
                     publisher.cancel_slot(index, generation);
@@ -851,7 +856,9 @@ impl Export {
 }
 
 /// Remembers the slot a surface's copy is in, once the GPU is done with it.
-fn note_copied(copied: &Mutex<Option<(i32, u32, u32)>>, index: i32, surface: ShownSurface) {
+fn note_copied(counts: &Counts, copied: &Mutex<Option<(i32, u32, u32)>>, index: i32, surface: ShownSurface) {
+    let counter = if surface.mapping & own::OWN != 0 { &counts.owned_copies } else { &counts.mapped_copies };
+    counter.fetch_add(1, Ordering::Relaxed);
     *copied.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
         Some((index, surface.width, surface.height));
 }
@@ -914,9 +921,13 @@ mod tests {
         counts.readers.store(2, Ordering::Relaxed);
         counts.published.store(3, Ordering::Relaxed);
         counts.skipped.store(2, Ordering::Relaxed);
+        let copied = Mutex::new(None);
+        for mapping in [own::OWN | 1, 1, own::OWN | 2] {
+            note_copied(&counts, &copied, 0, ShownSurface { mapping, width: 64, height: 32, pitch: 256 });
+        }
         assert_eq!(
             counts.line(),
-            " readers 2 published 3 skipped 2 dropped 0 failed 0 kosm off shown 0 refused 0 cursor 0"
+            " readers 2 published 3 skipped 2 dropped 0 failed 0 kosm off shown 0 refused 0 cursor 0 owned_copies 2 mapped_copies 1"
         );
     }
 }

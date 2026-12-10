@@ -15,7 +15,8 @@
 // surface's, drawn by the GPU, and this driver's display client holds the
 // surface by its token for as long as the allocation lives, so that a flip
 // to it can show it with command 8 (flip.c). Its WDDM pages are bookkeeping
-// only. Every other allocation keeps nothing on the device.
+// only. On standalone Kosm a standard shared primary has a separate scanout
+// surface populated from its resident VidMm aperture mapping.
 //
 // The placement fields follow viogpu3d's DxgkCreateAllocation in
 // utmapp/viogpu-wddm (BSD-2-Clause, Copyright 2019-2025 Red Hat, Inc. and/or
@@ -135,6 +136,7 @@ static void let_surface_go(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 
 	if (!al->surface)
 		return;
+	ruxnwddm_primary_unmap(al, 0, MAXULONG_PTR);
 	ruxnwddm_lock(&display->lock);
 	pvg_surface_release(display, al->surface);
 	ruxnwddm_unlock(&display->lock);
@@ -144,6 +146,7 @@ static void let_surface_go(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 NTSTATUS ruxnwddm_create_allocation(RUXNWDDM_ADAPTER *a, DXGKARG_CREATEALLOCATION *args)
 {
 	UINT i;
+	NTSTATUS status = STATUS_INVALID_PARAMETER;
 
 	for (i = 0; i < args->NumAllocations; i++) {
 		DXGK_ALLOCATIONINFO *ai = &args->pAllocationInfo[i];
@@ -157,7 +160,33 @@ NTSTATUS ruxnwddm_create_allocation(RUXNWDDM_ADAPTER *a, DXGKARG_CREATEALLOCATIO
 			goto undo;
 		ai->hAllocation = al;
 		place(ai, info);
-		hold_surface(a, al);
+		if (a->kosm_only && info->kind == RUXNWDDM_ALLOC_TEXTURE &&
+		    info->flags == (RUXNWDDM_ALLOC_PRIMARY | RUXNWDDM_ALLOC_SHARED) &&
+		    !info->surface_token && (info->format == FORMAT_B8G8R8A8_UNORM ||
+					     info->format == FORMAT_R8G8B8A8_UNORM)) {
+			if (!info->width || info->width > RUXNPVG_SURFACE_MAX_SIDE ||
+			    !info->height || info->height > RUXNPVG_SURFACE_MAX_SIDE ||
+			    info->pitch != info->width * 4u || info->size != (ULONG64)info->pitch * info->height) {
+				ExFreePoolWithTag(al, POOL_TAG);
+				ai->hAllocation = NULL;
+				goto undo;
+			}
+			status = pvg_surface_create(a->pvg->display_client, info->width, info->height,
+						    PVG_FORMAT_BGRA, 4, &al->surface);
+			if (!NT_SUCCESS(status)) {
+				ExFreePoolWithTag(al, POOL_TAG);
+				ai->hAllocation = NULL;
+				goto undo;
+			}
+			status = STATUS_INVALID_PARAMETER;
+			al->standard_primary = TRUE;
+			al->maker_process = HandleToULong(PsGetCurrentProcessId());
+			ruxnwddm_lock_init(&al->aperture_lock);
+			InitializeListHead(&al->aperture_ranges);
+			ai->FlagsWddm2.AccessedPhysically = 1;
+		} else {
+			hold_surface(a, al);
+		}
 		ruxnwddm_alloc_listed(a, al);
 		InterlockedIncrement64(&a->counts.allocations);
 		if (info->flags & RUXNWDDM_ALLOC_PRIMARY)
@@ -176,7 +205,7 @@ undo:
 		ExFreePoolWithTag(args->pAllocationInfo[i].hAllocation, POOL_TAG);
 		args->pAllocationInfo[i].hAllocation = NULL;
 	}
-	return STATUS_INVALID_PARAMETER;
+	return status;
 }
 
 NTSTATUS ruxnwddm_destroy_allocation(RUXNWDDM_ADAPTER *a, const DXGKARG_DESTROYALLOCATION *args)
