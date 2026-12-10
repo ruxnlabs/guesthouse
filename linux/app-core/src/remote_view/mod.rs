@@ -41,8 +41,8 @@ pub use guesthouse_remote_view_core::announce::{
 };
 pub use machine::{
     HELD_FILE, TOO_OLD, allowed, bring_up, device_allow, device_drop, device_revoke, encoder,
-    ensure_installed, info, installer, launched, pair_accept, pair_close, pair_decline, port, quitting, reap,
-    set_allowed, share, stopped, stream_clocks_changed, sweep_clocks,
+    ensure_installed, info, installer, launched, pair_accept, pair_close, pair_decline, port, quitting,
+    reach, reap, set_allowed, share, stopped, stream_clocks_changed, sweep_clocks,
 };
 pub use mdns::Mdns;
 pub use process::{end, pid, pid_file, start, write_pid_file};

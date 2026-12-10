@@ -264,7 +264,13 @@ fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
                 let st = status(context, machine);
                 let remote = crate::remote_view::allowed(context, machine).then(|| {
                     let info = crate::remote_view::info(context, machine);
-                    serde_json::json!({ "port": info.port })
+                    // Where a device reaches it, for whoever makes a link to hand to a person.
+                    let (address, fingerprint) = crate::remote_view::reach(context, machine).unzip();
+                    serde_json::json!({
+                        "port": info.port,
+                        "address": address.flatten().map(|address| address.to_string()),
+                        "fingerprint": fingerprint.flatten(),
+                    })
                 });
                 serde_json::json!({
                     "id": machine.id,

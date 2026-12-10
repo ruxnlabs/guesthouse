@@ -98,6 +98,7 @@ mod tests {
                 up_packets: 3,
                 down_packets: 4,
             }],
+            fingerprint: None,
         }
     }
 

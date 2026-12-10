@@ -66,6 +66,11 @@ pub struct RelayStatus {
     /// Totals since the network side was last opened.
     pub counters: Counters,
     pub clients: Vec<RelayClient>,
+    /// The guest host's fingerprint, if the network side was told it: what it announces by, and
+    /// what a link to the machine carries so a device can tell it is the same host. A network side
+    /// older than this field says nothing here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

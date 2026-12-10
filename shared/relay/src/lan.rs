@@ -204,6 +204,7 @@ impl Lan {
                 .as_ref()
                 .map(|relay| relay.clients().iter().map(RelayClient::from).collect())
                 .unwrap_or_default(),
+            fingerprint: self.fingerprint.clone(),
         }
     }
 

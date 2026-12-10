@@ -361,6 +361,17 @@ fn helper_status(context: &Context, slot: Slot) -> Option<super::RelayStatus> {
     }
 }
 
+/// Where a device on this PC's network reaches a running machine's remote view, and the guest host's
+/// fingerprint if the helper was told it: what a link to the machine is made of. Only the helper is
+/// asked, never the guest, so this is quick. `None` while nothing listens.
+pub fn reach(context: &Context, machine: &Machine) -> Option<(Option<IpAddr>, Option<String>)> {
+    let status = helper_status(context, running_slot(context, machine)?)?;
+    (status.state == ShareState::Listening).then(|| {
+        let named = status.address.filter(|address| !address.is_unspecified());
+        (named.or_else(guesthouse_relay::lan_address), status.fingerprint)
+    })
+}
+
 /// The addresses the guest sees the remote view's datagrams come from, which its firewall lets in:
 /// passt's gateway when passt carries the forward; otherwise QEMU's 10.0.2.2 and this PC's network
 /// address, which the remote view sends from there (`settings.rs`). A new network address is taken
