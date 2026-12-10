@@ -3,7 +3,6 @@
 //! no frame for a window, and GPUI's `WindowControlArea` is a Windows hit test that does nothing here, so the
 //! window does it all itself, as GPUI's `window_shadow` example does.
 
-use crate::blur::BlurRequest;
 use crate::theme::Palette;
 use gpui::{
     Bounds, CursorStyle, Decorations, Div, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
@@ -40,8 +39,9 @@ pub fn corner_radius(window: &Window) -> Pixels {
 /// Puts the window's content inside the frame. With server decorations (an X11 session without a
 /// compositor) the content is the whole window, as on Windows.
 ///
-/// Also asks the compositor to blur behind the window when its backdrop is see-through (`blur.rs`).
-pub fn framed(content: Div, p: &Palette, window: &mut Window, _blur: &mut BlurRequest) -> Div {
+/// Also tells GPUI where the window is inside its shadow, which is where GPUI asks the compositor to
+/// blur when the backdrop is see-through.
+pub fn framed(content: Div, p: &Palette, window: &mut Window) -> Div {
     let size = window.viewport_size();
     let Decorations::Client { tiling } = window.window_decorations() else {
         return content;

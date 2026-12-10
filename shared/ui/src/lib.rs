@@ -5,11 +5,9 @@ mod activation;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod areas;
 #[cfg(target_os = "linux")]
-mod blur;
 #[cfg(target_os = "linux")]
 mod client_frame;
 #[cfg(target_os = "linux")]
-mod clipboard;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod components;
 #[cfg(target_os = "linux")]

@@ -2,7 +2,7 @@
 //! starts. GPUI 0.2.2 asks `xdg_activation_v1` only for its own window and gives the app no token,
 //! so a screen the app starts or asks forward could only say it is ready.
 //!
-//! As `blur.rs` does, this talks on GPUI's own Wayland connection through a second connection object
+//! This talks on GPUI's own Wayland connection through a second connection object
 //! with its own event queue. It binds the seat itself, so that its own pointer and keyboard hear the
 //! same clicks and keys GPUI does, each with the serial the compositor wants as proof that the user
 //! asked: a token made with the serial of the click on Open Screen lets the screen come forward.
@@ -10,9 +10,6 @@
 //! The other way round, a token the app was handed brings its own window forward: a second start
 //! of the app passes on the desktop's `XDG_ACTIVATION_TOKEN`, without which Wayland's desktops only
 //! mark the window as wanting attention.
-//!
-//! The same serial sets the clipboard (`clipboard.rs`): GPUI 0.2.2 sets it with the serial of the last
-//! key press only, which a Copy button's click doesn't have, so the compositor refused it.
 
 use gpui::Window;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -33,8 +30,6 @@ pub(crate) struct State {
     pointer: Option<WlPointer>,
     keyboard: Option<WlKeyboard>,
     token: Option<String>,
-    /// The clipboard's sources set and not yet replaced (`clipboard.rs`).
-    pub(crate) sources: usize,
 }
 
 struct Activation {
@@ -44,13 +39,12 @@ struct Activation {
     manager: XdgActivationV1,
     seat: WlSeat,
     surface: WlSurface,
-    selection: Option<crate::clipboard::Selection>,
 }
 
 /// The window's tokens, kept with its view. Empty until the first frame; then `None` inside where
 /// there is no `xdg_activation_v1` (X11, or a compositor without it).
 ///
-/// Never dropped as it is, for the reason `BlurRequest` isn't: GPUI's display may be gone first.
+/// Never dropped as it is: GPUI's display may be gone first, and its objects with it.
 #[derive(Default)]
 pub struct ActivationAsk(Option<Option<Activation>>);
 
@@ -87,29 +81,6 @@ impl ActivationAsk {
         activation.manager.activate(token.to_owned(), &activation.surface);
         activation.connection.flush().is_ok()
     }
-
-    /// Puts `text` on the clipboard with the serial of the latest press. False where it can't (X11,
-    /// no press yet, no data device), for GPUI's own call to do what it can.
-    pub fn copy(&mut self, window: &Window, text: &str) -> bool {
-        self.prepare(window);
-        let Some(Some(activation)) = self.0.as_mut() else { return false };
-        let (Some(serial), Some(selection)) = (activation.state.serial, activation.selection.as_ref()) else {
-            return false;
-        };
-        selection.set(&activation.queue.handle(), text, serial);
-        activation.state.sources += 1;
-        let _ = activation.connection.flush();
-        true
-    }
-
-    /// Answers what the clipboard's readers asked since the last look. Whether a source is still
-    /// set, so that the window keeps looking while one is.
-    pub fn serve(&mut self) -> bool {
-        let Some(Some(activation)) = self.0.as_mut() else { return false };
-        let _ = activation.queue.dispatch_pending(&mut activation.state);
-        let _ = activation.connection.flush();
-        activation.state.sources > 0
-    }
 }
 
 impl Activation {
@@ -122,7 +93,7 @@ impl Activation {
         let RawWindowHandle::Wayland(surface) = HasWindowHandle::window_handle(window).ok()?.as_raw() else {
             return None;
         };
-        // SAFETY: GPUI's `wl_display`, which outlives the window and so this (see `blur.rs`).
+        // SAFETY: GPUI's `wl_display`, which outlives the window and so this.
         let backend = unsafe {
             wayland_backend::client::Backend::from_foreign_display(display.display.as_ptr().cast())
         };
@@ -141,11 +112,10 @@ impl Activation {
         }
         .ok()?;
         let surface = WlSurface::from_id(&connection, surface_id).ok()?;
-        let selection = crate::clipboard::Selection::new(&globals, &seat, &qh);
         let mut state = State::default();
         // The seat says what it has, and the pointer and keyboard are made as it does.
         queue.roundtrip(&mut state).ok()?;
-        Some(Self { connection, queue, state, manager, seat, surface, selection })
+        Some(Self { connection, queue, state, manager, seat, surface })
     }
 
     fn token(&mut self, app_id: &str) -> Option<String> {

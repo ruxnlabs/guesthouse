@@ -15,7 +15,7 @@ use gpui::{
     Render, SharedString, Stateful, Styled, Window, div, px,
 };
 use guesthouse_ui::line_edit::{EditMods, KeyEditOutcome, LineEdit};
-use guesthouse_ui::setup::{self, BlurRequest, OnClose, framed, linux_titlebar};
+use guesthouse_ui::setup::{self, OnClose, framed, linux_titlebar};
 use guesthouse_ui::window_buttons::ButtonLayout;
 use guesthouse_ui::{AccentColor, BackdropMode, CustomThemeColors, Palette, ThemeFlavor};
 use std::rc::Rc;
@@ -57,7 +57,6 @@ pub struct Panel {
     backdrop: BackdropMode,
     /// The desktop's button layout, once it is known.
     pub buttons: Option<ButtonLayout>,
-    blur: BlurRequest,
     focus: FocusHandle,
     pub tab: Tab,
     pub seen: Seen,
@@ -89,7 +88,6 @@ impl Panel {
         let mut panel = Self {
             backdrop,
             buttons: None,
-            blur: BlurRequest::default(),
             focus: cx.focus_handle(),
             tab: Tab::Status,
             file_default: conf.default.route,
@@ -444,6 +442,6 @@ impl Render for Panel {
         let titlebar = linux_titlebar(TITLE, &p, &layout, window.is_maximized(), on_close);
         let page =
             div().size_full().child(setup::page(titlebar, vec![column.into_any_element()], footer, &p));
-        framed(page, &p, window, &mut self.blur)
+        framed(page, &p, window)
     }
 }

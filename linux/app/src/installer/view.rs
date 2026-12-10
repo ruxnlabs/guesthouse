@@ -8,7 +8,7 @@ use gpui::{Context, IntoElement, ParentElement, Render, Styled, Window, div};
 use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::payload_install::{install, plan};
 use guesthouse_ui::Palette;
-use guesthouse_ui::setup::{self, BlurRequest, OnClose, framed, linux_titlebar};
+use guesthouse_ui::setup::{self, OnClose, framed, linux_titlebar};
 use guesthouse_ui::window_buttons::ButtonLayout;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -20,7 +20,6 @@ pub struct InstallView {
     pub flow: Flow,
     /// The desktop's button layout, once it is known.
     pub buttons: Option<ButtonLayout>,
-    blur: BlurRequest,
     /// What the program exits with when the window is gone.
     exit: Arc<AtomicU8>,
 }
@@ -28,7 +27,7 @@ pub struct InstallView {
 impl InstallView {
     pub fn new(start: Start, exit: Arc<AtomicU8>, cx: &mut Context<Self>) -> Self {
         let mut view =
-            Self { start, flow: Flow::default(), buttons: None, blur: BlurRequest::default(), exit };
+            Self { start, flow: Flow::default(), buttons: None, exit };
         view.check(cx);
         view
     }
@@ -150,6 +149,6 @@ impl Render for InstallView {
         let layout = self.buttons.clone().unwrap_or(ButtonLayout { left: Vec::new(), right: Vec::new() });
         let titlebar = linux_titlebar(TITLE, &p, &layout, window.is_maximized(), on_close);
         let page = div().size_full().child(setup::page(titlebar, parts, buttons, &p));
-        framed(page, &p, window, &mut self.blur)
+        framed(page, &p, window)
     }
 }

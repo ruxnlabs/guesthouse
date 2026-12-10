@@ -9,8 +9,6 @@ mod parts;
 mod steps;
 
 #[cfg(target_os = "linux")]
-pub use crate::blur::BlurRequest;
-#[cfg(target_os = "linux")]
 pub use crate::client_frame::framed;
 #[cfg(target_os = "linux")]
 pub use crate::desktop::watch_button_layout;
