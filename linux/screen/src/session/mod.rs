@@ -4,6 +4,7 @@
 pub mod capture_state;
 pub mod clipboard_worker;
 pub mod files_worker;
+mod picture;
 pub mod window_size;
 
 use crate::bar_state::BarState;
@@ -36,7 +37,7 @@ use guesthouse_app_core::screen::open_mark::OpenMark;
 use guesthouse_app_core::screen_gpu::{machine_card, memory_frames};
 use guesthouse_app_core::settings::{read_prefs, write_prefs};
 use guesthouse_app_core::tasks::{State, launch, slot_of, status as vm_status};
-use guesthouse_app_core::vm_args::{DISPLAY_SOCKET, FORWARDED_INPUT_SOCKET};
+use guesthouse_app_core::vm_args::FORWARDED_INPUT_SOCKET;
 use guesthouse_basics::theme::ThemePalette;
 use guesthouse_basics::window_state::SavedWindow;
 use guesthouse_frame_socket::Format;
@@ -114,6 +115,8 @@ pub struct ScreenSession {
     pub _screen_mark: Option<ScreenMark>,
     pub run_folder: PathBuf,
     pub route: FrameRoute,
+    /// The guest's own frames haven't come since it started or restarted. See `picture.rs`.
+    pub booting: bool,
     pub direct_frames: bool,
     pub memory_frames: bool,
     pub tiles_failed: bool,
@@ -222,6 +225,7 @@ impl ScreenSession {
             _screen_mark: screen_mark,
             run_folder,
             route,
+            booting: true,
             direct_frames,
             memory_frames: mem,
             tiles_failed: false,
@@ -304,6 +308,10 @@ impl ScreenSession {
         if self.guest_input.as_ref().is_some_and(|g| !g.alive()) {
             self.guest_input = None;
             self.guest_tablet_primed = false;
+            self.guest_restarted();
+        }
+        if self.guest_input.as_ref().is_some_and(|g| g.take_resets() > 0) {
+            self.guest_restarted();
         }
         if self.guest_input.is_none()
             && let Ok(guest) = Guest::connect(&self.run_folder.join(INPUT_SOCKET))
@@ -338,19 +346,7 @@ impl ScreenSession {
                 self.forwarded_frames = Some(src);
             }
         }
-        if self.route == FrameRoute::QemuDisplay
-            || (self.gpu_socket.is_none() && self.forwarded_frames.is_none())
-        {
-            if self.qemu_display.as_ref().is_some_and(|q| !q.alive()) {
-                self.qemu_display = None;
-            }
-            if self.qemu_display.is_none() {
-                let path = self.run_folder.join(DISPLAY_SOCKET);
-                if path.exists() {
-                    self.qemu_display = Some(DbusFrames::connect(path, qemu_wake));
-                }
-            }
-        }
+        self.follow_qemu(qemu_wake);
     }
 
     /// Attempts to connect `SocketFrames` if `route == FrameSocket` and not yet connected.

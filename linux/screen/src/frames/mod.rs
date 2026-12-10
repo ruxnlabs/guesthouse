@@ -120,6 +120,12 @@ impl FrameRoute {
             route => route,
         }
     }
+
+    /// Whether QEMU's own picture is the one to show. A machine that is booting has no frames of its
+    /// own yet, whatever its route: firmware and a boot menu are drawn on QEMU's display.
+    pub fn shows_qemu(self, booting: bool) -> bool {
+        booting || self == Self::QemuDisplay
+    }
 }
 
 pub trait FrameSource {
@@ -219,6 +225,16 @@ mod tests {
         assert_eq!(FrameRoute::now(&windows, &back_to_plain), FrameRoute::FrameSocket);
         let on_amd = Machine { amd_gpu: "0000:7c:00.0".into(), ..own.clone() };
         assert_eq!(FrameRoute::now(&on_amd, &running), FrameRoute::QemuDisplay);
+    }
+
+    #[test]
+    fn a_machine_with_a_gpu_shows_qemus_picture_only_while_it_boots() {
+        for own in [FrameRoute::FrameSocket, FrameRoute::Forwarded] {
+            assert!(own.shows_qemu(true), "{own:?}: a boot menu has to be seen");
+            assert!(!own.shows_qemu(false), "{own:?}: its own frames win once they come");
+        }
+        assert!(FrameRoute::QemuDisplay.shows_qemu(true));
+        assert!(FrameRoute::QemuDisplay.shows_qemu(false));
     }
 
     #[test]

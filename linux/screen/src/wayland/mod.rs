@@ -769,17 +769,7 @@ impl WaylandScreen {
             ));
         }
 
-        // Check cursor updates from the active frame source only. Never fall through to QEMU's
-        // unused VGA D-Bus display while the GPU frame socket is connected, or QEMU's
-        // `MouseSet(false)` will overwrite the guest's visible hardware cursor with `Hidden`.
-        let cursor_upd = if let Some(sock) = self.session.gpu_socket.as_mut() {
-            sock.take_cursor_update()
-        } else if self.session.forwarded_frames.is_none() {
-            self.session.qemu_display.as_mut().and_then(FrameSource::take_cursor_update)
-        } else {
-            None
-        };
-        if let Some(upd) = cursor_upd {
+        if let Some(upd) = self.session.take_cursor_update() {
             match upd {
                 CursorUpdate::Hidden => self.seat.set_guest_cursor(None, true),
                 CursorUpdate::Picture(pic) => self.seat.set_guest_cursor(Some(pic), false),
@@ -790,15 +780,7 @@ impl WaylandScreen {
         // Pull newest GPU / forwarded / QEMU frame, unless the last one isn't on screen yet.
         let t0 = Instant::now();
         let paced = self.holding_for_frame_callback(t0);
-        let slot = if paced {
-            None
-        } else {
-            self.session
-                .gpu_socket
-                .as_mut()
-                .and_then(FrameSource::newest_slot)
-                .or_else(|| self.session.forwarded_frames.as_mut().and_then(FrameSource::newest_slot))
-        };
+        let slot = if paced { None } else { self.session.newest_own_slot() };
 
         if let Some(slot) = slot {
             let d = slot.descriptor;
@@ -857,11 +839,9 @@ impl WaylandScreen {
                 self.session.frames_shown += 1;
                 self.session.bench.record_recv_to_commit(t0.elapsed());
             }
-        } else if !paced
-            && self.session.gpu_socket.is_none()
-            && self.session.forwarded_frames.is_none()
-            && let Some(cpu) = self.session.qemu_display.as_mut().and_then(FrameSource::newest_cpu)
-        {
+        } else if !paced && let Some(cpu) = self.session.newest_qemu_frame() {
+            // After a restart the guest's last frame is still held, and it would win over this one.
+            self.last_slot_present = None;
             let fsize = (cpu.width as i32, cpu.height as i32);
             if self.session.frame_size != Some(fsize) {
                 self.session.frame_size = Some(fsize);

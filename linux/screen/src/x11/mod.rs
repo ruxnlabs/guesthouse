@@ -797,14 +797,7 @@ impl X11Screen {
     }
 
     fn pump_frames(&mut self) {
-        let cursor_upd = if let Some(sock) = self.session.gpu_socket.as_mut() {
-            sock.take_cursor_update()
-        } else if self.session.forwarded_frames.is_none() {
-            self.session.qemu_display.as_mut().and_then(FrameSource::take_cursor_update)
-        } else {
-            None
-        };
-        if let Some(upd) = cursor_upd {
+        if let Some(upd) = self.session.take_cursor_update() {
             match upd {
                 CursorUpdate::Hidden => self.input.set_cursor_hidden(&self.conn, self.window, true),
                 CursorUpdate::Picture(pic) => {
@@ -817,14 +810,7 @@ impl X11Screen {
         }
 
         let t0 = Instant::now();
-        let slot = self
-            .session
-            .gpu_socket
-            .as_mut()
-            .and_then(FrameSource::newest_slot)
-            .or_else(|| self.session.forwarded_frames.as_mut().and_then(FrameSource::newest_slot));
-
-        if let Some(slot) = slot {
+        if let Some(slot) = self.session.newest_own_slot() {
             let d = slot.descriptor;
             let fsize = (d.width as i32, d.height as i32);
             if self.session.frame_size != Some(fsize) {
@@ -839,10 +825,9 @@ impl X11Screen {
             self.render_slot(Some(slot));
             self.session.frames_shown += 1;
             self.session.bench.record_recv_to_commit(t0.elapsed());
-        } else if self.session.gpu_socket.is_none()
-            && self.session.forwarded_frames.is_none()
-            && let Some(cpu) = self.session.qemu_display.as_mut().and_then(FrameSource::newest_cpu)
-        {
+        } else if let Some(cpu) = self.session.newest_qemu_frame() {
+            // After a restart the guest's last frame is still held, and it would win over this one.
+            self.last_slot = None;
             let fsize = (cpu.width as i32, cpu.height as i32);
             if self.session.frame_size != Some(fsize) {
                 self.session.frame_size = Some(fsize);
