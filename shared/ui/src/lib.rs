@@ -427,6 +427,7 @@ mod macos_menu {
                     MenuItem::separator(),
                     MenuItem::action("Quit Guesthouse", QuitApp),
                 ],
+                disabled: false,
             },
             Menu {
                 name: "File".into(),
@@ -434,6 +435,7 @@ mod macos_menu {
                     MenuItem::action("New Machine…", NewMachine),
                     MenuItem::action("Command Palette…", OpenPalette),
                 ],
+                disabled: false,
             },
             Menu {
                 name: "Edit".into(),
@@ -443,6 +445,7 @@ mod macos_menu {
                     MenuItem::os_action("Paste", EditPaste, OsAction::Paste),
                     MenuItem::os_action("Select All", EditSelectAll, OsAction::SelectAll),
                 ],
+                disabled: false,
             },
         ]);
     }
