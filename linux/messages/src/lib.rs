@@ -18,6 +18,7 @@ pub mod priority;
 pub mod queue;
 pub mod registry;
 pub mod standard;
+pub mod statistics;
 mod status;
 pub mod sync;
 pub mod wire;

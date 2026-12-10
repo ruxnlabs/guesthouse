@@ -23,24 +23,7 @@ use guesthouse_messages::wire::{align_up, pad_to, put_u32, put_u64, set_u32, u32
 /// What the guest's budget leaves free on the card, for the host and the daemon's own memory.
 const CARD_MARGIN: u64 = 512 << 20;
 
-/// The kinds of statistics a guest asks for, by number, as Microsoft's header for Linux guests
-/// names them. Windows has later ones, which that header doesn't list.
-const STATISTICS_KINDS: [&str; 11] = [
-    "adapter",
-    "process",
-    "process and adapter",
-    "segment",
-    "process and segment",
-    "node",
-    "process and node",
-    "screen",
-    "process and screen",
-    "process and segment group",
-    "physical adapter",
-];
-/// A guest picks the number, so only this many kinds are each said once in the log.
-const MOST_STATISTICS_KINDS_SAID: usize = 32;
-use guesthouse_messages::{HEADER_SIZE, MessageHeader, Status};
+use guesthouse_messages::{MessageHeader, Status};
 use std::collections::HashMap;
 
 /// The guest's CPU clock ticks in units of 100 ns.
@@ -133,25 +116,6 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         Ok(())
     }
 
-    /// The guest's graphics kernel keeps these numbers itself on real hardware, and nothing here
-    /// keeps them, so saying no is the honest answer. A tool that polls would fill the log.
-    ///
-    /// Each kind asked for is said once, with what it is called where the guest's graphics kernel
-    /// is open source (`D3DKMT_QUERYSTATISTICS_TYPE`), as that is what an answer would have to hold.
-    pub(super) fn refuse_statistics(&mut self, message: &[u8], out: &mut Vec<u8>) {
-        let kind = u32_at(message, HEADER_SIZE).ok();
-        if self.statistics_refused.len() < MOST_STATISTICS_KINDS_SAID && self.statistics_refused.insert(kind)
-        {
-            let name =
-                kind.and_then(|kind| STATISTICS_KINDS.get(kind as usize)).copied().unwrap_or("not known");
-            log::warn!(
-                "the guest asked for statistics of kind {} ({name}), which aren't kept here, and was refused",
-                kind.map_or("none".to_owned(), |kind| kind.to_string())
-            );
-        }
-        put_u32(out, Status::NOT_SUPPORTED.0);
-    }
-
     pub(super) fn query_driver_caps(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
         let query = CapsQuery::parse(message)?;
         driver_caps(query, self.backend.facts().node_count, out)?;
@@ -182,7 +146,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     /// the guest already has on the card counts as its own, and a margin is left for the host's
     /// desktop and the daemon's own memory, which the guest doesn't see. A game that keeps to its
     /// budget then doesn't fill the card.
-    fn video_budget_now(&self) -> u64 {
+    pub(super) fn video_budget_now(&self) -> u64 {
         let fixed = self.group_budget(VIDEO_MEMORY_GROUP);
         let Some(free) = self.backend.card_memory_free() else { return fixed };
         let room = self.video_in_use().saturating_add(free).saturating_sub(CARD_MARGIN);
@@ -212,7 +176,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         Ok(())
     }
 
-    fn group_budget(&self, group: u32) -> u64 {
+    pub(super) fn group_budget(&self, group: u32) -> u64 {
         let limits = self.config.limits;
         if group == VIDEO_MEMORY_GROUP { limits.video_budget } else { limits.system_budget }
     }

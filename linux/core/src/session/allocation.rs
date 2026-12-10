@@ -103,6 +103,17 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
         on_card.map(|allocation| allocation.size).fold(0, u64::saturating_add)
     }
 
+    /// The bytes and the count of the allocations that hold memory on the card, or in system
+    /// memory the card reaches when `spilled`: all of them, or one process's.
+    pub(super) fn memory_held(&self, owner: Option<u32>, spilled: bool) -> (u64, u32) {
+        let held = self.allocations.values().filter(|allocation| {
+            holds_memory(allocation)
+                && allocation.spilled == spilled
+                && owner.is_none_or(|owner| allocation.owner == owner)
+        });
+        held.fold((0, 0), |(bytes, count), allocation| (bytes.saturating_add(allocation.size), count + 1))
+    }
+
     /// The system memory allocations hold that the card had no room for.
     pub(super) fn spilled_in_use(&self) -> u64 {
         let spilled =

@@ -1,19 +1,85 @@
-//! Statistics, which aren't kept: each query is refused, and each kind asked for is said once.
+//! Statistics: the kinds about memory are answered from the session's books, and the rest are
+//! refused, each kind said once.
 
 use super::*;
+use guesthouse_messages::statistics::{ADAPTER, PROCESS_SEGMENT, PROCESS_SEGMENT_GROUP, SEGMENT};
 use std::collections::HashSet;
 
+const OTHER: u32 = 0x4000_3000;
+const RESULT: usize = 8;
+
+fn ask(session: &mut TestSession, kind: u32, process: u64, index: u32) -> Vec<u8> {
+    let mut asked = message(Command::QueryStatistics, HEADER_SIZE + 0x328);
+    set_u32(&mut asked, HEADER_SIZE, kind);
+    set_u64(&mut asked, HEADER_SIZE + 0x10, process);
+    set_u32(&mut asked, HEADER_SIZE + 0x320, index);
+    send(session, &asked)
+}
+
+fn u64_of(reply: &[u8], at: usize) -> u64 {
+    assert_eq!((status_of(reply), reply.len()), (SUCCESS, 0x310));
+    u64_at(reply, RESULT + at).unwrap()
+}
+
 #[test]
-fn asking_for_statistics_is_refused_each_time_and_each_kind_noted_once() {
+fn the_adapter_has_two_segments_and_its_nodes() {
     let mut session = session();
-    for kind in [3, 3, 5, 40] {
-        let mut asked = message(Command::QueryStatistics, HEADER_SIZE + 0x310);
-        set_u32(&mut asked, HEADER_SIZE, kind);
-        assert_eq!(status_of(&send(&mut session, &asked)), Status::NOT_SUPPORTED.0);
+    let reply = ask(&mut session, ADAPTER, 0, 0);
+    assert_eq!(reply.len(), 0x310);
+    assert_eq!(u32_at(&reply, RESULT), Ok(2));
+    assert_eq!(u32_at(&reply, RESULT + 4), Ok(session.backend().facts().node_count));
+}
+
+#[test]
+fn a_segment_says_its_size_and_what_is_held_in_it() {
+    let mut session = session();
+    allocate(&mut session, private(0x3000));
+    session.backend_mut().spill_allowed = true;
+    session.backend_mut().fail_next_allocation = true;
+    allocate(&mut session, private(0x2000));
+    let card = ask(&mut session, SEGMENT, 0, 0);
+    assert_eq!(u64_of(&card, 0), session.config.limits.video_told);
+    assert_eq!((u64_of(&card, 8), u32_at(&card, RESULT + 0x28)), (0x3000, Ok(0)));
+    let system = ask(&mut session, SEGMENT, 0, 1);
+    assert_eq!(u64_of(&system, 0), session.config.limits.system_budget);
+    assert_eq!((u64_of(&system, 8), u32_at(&system, RESULT + 0x28)), (0x2000, Ok(1)));
+    assert_eq!(ask(&mut session, SEGMENT, 0, 2), Status::INVALID_PARAMETER.0.to_le_bytes());
+}
+
+#[test]
+fn a_process_is_told_what_it_holds_and_not_what_another_does() {
+    let mut session = session();
+    session.guest_pids.insert(PROCESS, 100);
+    session.guest_pids.insert(OTHER, 200);
+    allocate(&mut session, private(0x3000));
+    // With no process named, it is the asker's.
+    assert_eq!(u64_of(&ask(&mut session, PROCESS_SEGMENT, 0, 0), 0), 0x3000);
+    assert_eq!(u64_of(&ask(&mut session, PROCESS_SEGMENT, u64::from(PROCESS), 0), 0), 0x3000);
+    assert_eq!(u64_of(&ask(&mut session, PROCESS_SEGMENT, u64::from(OTHER), 0), 0), 0);
+    let group = ask(&mut session, PROCESS_SEGMENT_GROUP, 0, 0);
+    assert_eq!((u64_of(&group, 0), u64_of(&group, 0x10)), (session.config.limits.video_budget, 0x3000));
+    assert_eq!(
+        u64_of(&ask(&mut session, PROCESS_SEGMENT_GROUP, 0, 1), 0),
+        session.config.limits.system_budget
+    );
+}
+
+#[test]
+fn a_process_nothing_here_knows_is_refused() {
+    let mut session = session();
+    let reply = ask(&mut session, PROCESS_SEGMENT, 0x1234, 0);
+    assert_eq!(reply, Status::NOT_SUPPORTED.0.to_le_bytes());
+    assert_eq!(session.statistics_refused, HashSet::from([Some(PROCESS_SEGMENT)]));
+}
+
+#[test]
+fn the_other_kinds_are_refused_each_time_and_each_noted_once() {
+    let mut session = session();
+    for kind in [5, 5, 6, 40] {
+        assert_eq!(status_of(&ask(&mut session, kind, 0, 0)), Status::NOT_SUPPORTED.0);
     }
     // A message too short to name a kind is refused like the rest.
     let reply = send(&mut session, &message(Command::QueryStatistics, HEADER_SIZE));
     assert_eq!(status_of(&reply), Status::NOT_SUPPORTED.0);
-    let noted = HashSet::from([Some(3), Some(5), Some(40), None]);
-    assert_eq!(session.statistics_refused, noted);
+    assert_eq!(session.statistics_refused, HashSet::from([Some(5), Some(6), Some(40), None]));
 }

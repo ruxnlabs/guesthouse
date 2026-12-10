@@ -15,6 +15,7 @@ mod mapping;
 mod reserving;
 #[cfg(test)]
 mod reserving_tests;
+mod statistics;
 mod sync;
 #[cfg(test)]
 mod tests;
@@ -516,7 +517,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             Some(C::ChangeVideoMemoryReservation) => self.change_video_memory_reservation(message, out)?,
             Some(C::QueryClockCalibration) => self.query_clock(out)?,
             Some(C::GetRegistryKeys) => answer_no_registry_keys(out),
-            Some(C::QueryStatistics) => self.refuse_statistics(message, out),
+            Some(C::QueryStatistics) => self.query_statistics(message, out),
             Some(C::MarkDeviceFailed) => self.mark_device_failed(message, out)?,
 
             Some(C::CreateProcess) => self.create_process(message, out)?,
