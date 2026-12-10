@@ -15,6 +15,7 @@ use guesthouse_messages::adapter::{
 use guesthouse_messages::address::{
     ReservationRequest, available_for_reservation, memory_answer, memory_group,
 };
+use guesthouse_messages::feature;
 use guesthouse_messages::indirect;
 use guesthouse_messages::queue::{DriverEscape, clock_answer};
 use guesthouse_messages::registry::RegistryQuery;
@@ -73,6 +74,13 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                 | if self.config.keep_cpu_views { KEEP_CPU_VIEWS } else { 0 },
         };
         adapter_identity(&answer, out);
+    }
+
+    pub(super) fn is_feature_enabled(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
+        let asked = feature::asked(message)?;
+        log::debug!("the guest asks whether feature {asked:#x} is on");
+        feature::answer(asked, out);
+        Ok(())
     }
 
     pub(super) fn set_io_space(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
@@ -204,6 +212,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     pub(super) fn query_adapter(&mut self, message: &[u8], out: &mut Vec<u8>) -> Handled {
         let query = AdapterQuery::parse(message)?;
         let process = MessageHeader::process_of(message)?;
+        log::debug!("adapter query {} ({} bytes)", query.kind, query.size);
         let vendor_query = VendorQuery {
             kind: query.kind,
             size: query.size,

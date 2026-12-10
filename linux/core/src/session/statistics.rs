@@ -20,9 +20,8 @@ use guesthouse_messages::{MessageHeader, Status};
 const SEGMENTS: u32 = 2;
 const SYSTEM_SEGMENT: u32 = 1;
 
-/// The kinds by number, as Microsoft's header for Linux guests names them. Windows has later
-/// ones, which that header doesn't list.
-const KINDS: [&str; 11] = [
+/// The kinds by number, as Microsoft's headers name them. Windows has later ones.
+const KINDS: [&str; 20] = [
     "adapter",
     "process",
     "process and adapter",
@@ -34,6 +33,15 @@ const KINDS: [&str; 11] = [
     "process and screen",
     "process and segment group",
     "physical adapter",
+    "adapter, by physical adapter",
+    "segment, by physical adapter",
+    "process and adapter, by physical adapter",
+    "process and segment, by physical adapter",
+    "process and segment group, by physical adapter",
+    "segment use",
+    "segment group use",
+    "node, by physical adapter",
+    "process and node, by physical adapter",
 ];
 /// A guest picks the number, so only this many kinds are each said once in the log.
 const MOST_KINDS_SAID: usize = 32;
@@ -42,6 +50,10 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
     pub(super) fn query_statistics(&mut self, message: &[u8], out: &mut Vec<u8>) {
         let Ok(query) = StatisticsQuery::parse(message) else {
             return self.refuse_statistics(message, "the message is too short", out);
+        };
+        log::debug!("statistics query {} index {:#x}", query.kind, query.index);
+        let Some(query) = query.of_whole_adapter() else {
+            return put_u32(out, Status::INVALID_PARAMETER.0);
         };
         let nodes = self.backend.facts().node_count;
         match query.kind {

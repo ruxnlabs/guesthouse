@@ -86,6 +86,7 @@ commands! {
     QueryClockCalibration = 62,
     GetRegistryKeys = 63,
     SetGuestPages = 66,
+    IsFeatureEnabled = 68,
     CreateProcess = 1000,
     DestroyProcess = 1001,
     OpenSyncObject = 1002,
@@ -94,6 +95,7 @@ commands! {
     DestroySharedObject = 1005,
     SignalFence = 1006,
     SetIoSpace = 1010,
+    IsFeatureEnabledGlobal = 1022,
 }
 
 #[cfg(test)]
@@ -109,6 +111,6 @@ mod tests {
 
     #[test]
     fn commands_without_a_handler_stay_unknown() {
-        assert_eq!(Command::from_wire(68), Command::Unknown(68));
+        assert_eq!(Command::from_wire(69), Command::Unknown(69));
     }
 }

@@ -4,8 +4,17 @@ use super::*;
 
 #[test]
 fn unknown_commands_are_not_supported() {
-    let reply = send(&mut session(), &message(Command::Unknown(68), HEADER_SIZE));
+    let reply = send(&mut session(), &message(Command::Unknown(69), HEADER_SIZE));
     assert_eq!(status_of(&reply), Status::NOT_SUPPORTED.0);
+}
+
+#[test]
+fn a_feature_question_is_answered_with_the_first_os_feature_on() {
+    let mut asked = message(Command::IsFeatureEnabledGlobal, HEADER_SIZE + 8);
+    set_u32(&mut asked, HEADER_SIZE, 0x1000_0000);
+    let reply = send(&mut session(), &asked);
+    assert_eq!(status_of(&reply), Status::SUCCESS.0);
+    assert_eq!(reply.len(), 16);
 }
 
 #[test]

@@ -23,6 +23,13 @@ pub const NODE: u32 = 5;
 pub const PROCESS_NODE: u32 = 6;
 /// One process's budget and use in a segment group: the card's memory, or system memory.
 pub const PROCESS_SEGMENT_GROUP: u32 = 9;
+// The same kinds asked of one physical adapter.
+const ADAPTER2: u32 = 11;
+const SEGMENT2: u32 = 12;
+const PROCESS_ADAPTER2: u32 = 13;
+const PROCESS_SEGMENT2: u32 = 14;
+const NODE2: u32 = 18;
+const PROCESS_NODE2: u32 = 19;
 /// The guest counts running time in these, as it does its own clock.
 pub const RUNNING_TIME_TICK_NANOS: u64 = 100;
 
@@ -63,6 +70,24 @@ impl StatisticsQuery {
             process: u64_at(message, PROCESS)?,
             index: u32_at(message, INDEX)?,
         })
+    }
+
+    /// A kind asked of one physical adapter, as the kind asked of the whole adapter, which is
+    /// the same here as the guest sees one physical adapter. The physical adapter is in the low 16
+    /// bits of the index, and the segment or node, where there is one, in the high 16. `None`
+    /// for another physical adapter.
+    pub fn of_whole_adapter(self) -> Option<Self> {
+        let (kind, whole) = match self.kind {
+            ADAPTER2 => (ADAPTER, true),
+            PROCESS_ADAPTER2 => (PROCESS_ADAPTER, true),
+            SEGMENT2 => (SEGMENT, false),
+            PROCESS_SEGMENT2 => (PROCESS_SEGMENT, false),
+            NODE2 => (NODE, false),
+            PROCESS_NODE2 => (PROCESS_NODE, false),
+            _ => return Some(self),
+        };
+        let (physical, index) = if whole { (self.index, 0) } else { (self.index & 0xffff, self.index >> 16) };
+        (physical == 0).then_some(Self { kind, index, ..self })
     }
 
     /// The kind alone, which a message too short for the rest may still have.
@@ -141,6 +166,16 @@ pub fn process_group_statistics(budget: u64, usage: u64, out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_query_of_one_physical_adapter_is_the_whole_adapter_s() {
+        let query = |kind, index| StatisticsQuery { kind, process: 0, index };
+        assert_eq!(query(SEGMENT2, 0x1_0000).of_whole_adapter(), Some(query(SEGMENT, 1)));
+        assert_eq!(query(NODE2, 0x5_0000).of_whole_adapter(), Some(query(NODE, 5)));
+        assert_eq!(query(ADAPTER2, 0).of_whole_adapter(), Some(query(ADAPTER, 0)));
+        assert_eq!(query(SEGMENT2, 1).of_whole_adapter(), None);
+        assert_eq!(query(SEGMENT, 1).of_whole_adapter(), Some(query(SEGMENT, 1)));
+    }
 
     #[test]
     fn a_query_is_read_from_where_the_guest_puts_it() {

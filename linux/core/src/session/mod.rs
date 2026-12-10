@@ -526,6 +526,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             Some(C::ChangeVideoMemoryReservation) => self.change_video_memory_reservation(message, out)?,
             Some(C::QueryClockCalibration) => self.query_clock(out)?,
             Some(C::GetRegistryKeys) => answer_no_registry_keys(out),
+            Some(C::IsFeatureEnabled | C::IsFeatureEnabledGlobal) => self.is_feature_enabled(message, out)?,
             Some(C::QueryStatistics) => self.query_statistics(message, out),
             Some(C::MarkDeviceFailed) => self.mark_device_failed(message, out)?,
 

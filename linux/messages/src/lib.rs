@@ -11,6 +11,7 @@ pub mod adapter;
 pub mod address;
 pub mod allocation;
 mod command;
+pub mod feature;
 mod header;
 pub mod indirect;
 pub mod notice;
