@@ -208,7 +208,18 @@ const QMP_POINTER_GAP_MS: u64 = 15;
 /// about one event a poll (8 ms at high speed) from a short queue that drops what overflows: a long
 /// string in one call, or one character a call with a 5 ms pause, lost keys and left Shift and a
 /// letter held down (2026-12-06). So each character goes alone and waits for its events to drain.
+///
+/// The PC's PS/2 keyboard is no different: it holds 16 bytes and a key is up to five. Enter, a
+/// hotkey and Tab sent one after another with no pause lost Shift, Ctrl and whole keys in a Windows
+/// guest, and with 5 ms after each lost nothing (2026-12-09). So every key or hotkey waits too.
 const QMP_KEY_EVENT_MS: u64 = 12;
+
+/// One call of key events, then the time for the keyboard to pass them on.
+fn push_keys(out: &mut Vec<QmpStep>, events: Vec<Value>) {
+    let pause = QMP_KEY_EVENT_MS * events.len() as u64;
+    out.push(QmpStep::Events(events));
+    out.push(QmpStep::Sleep(pause));
+}
 
 /// Converts MCP input actions into QEMU QMP `input-send-event` calls, one pointer state each.
 pub fn to_qmp(
@@ -261,7 +272,7 @@ pub fn to_qmp(
             }
             InputAction::Key { key } => {
                 let q = qmp_key(key).ok_or_else(|| format!("unknown key '{key}'"))?;
-                out.push(QmpStep::Events(vec![qmp_key_ev(q, true), qmp_key_ev(q, false)]));
+                push_keys(&mut out, vec![qmp_key_ev(q, true), qmp_key_ev(q, false)]);
             }
             InputAction::Hotkey { keys } => {
                 let qkeys: Vec<&'static str> = keys
@@ -275,7 +286,7 @@ pub fn to_qmp(
                 for &q in qkeys.iter().rev() {
                     ev.push(qmp_key_ev(q, false));
                 }
-                out.push(QmpStep::Events(ev));
+                push_keys(&mut out, ev);
             }
             InputAction::Text { text } => {
                 // One character a call, then time for the keyboard to pass it on
@@ -292,9 +303,7 @@ pub fn to_qmp(
                     if shift {
                         ev.push(qmp_key_ev("shift", false));
                     }
-                    let pause = QMP_KEY_EVENT_MS * ev.len() as u64;
-                    out.push(QmpStep::Events(ev));
-                    out.push(QmpStep::Sleep(pause));
+                    push_keys(&mut out, ev);
                 }
             }
             InputAction::WaitMs { ms } => out.push(QmpStep::Sleep((*ms).min(10_000))),
@@ -656,6 +665,18 @@ mod tests {
         assert_eq!(calls[1].len(), 4, "shift, B down, B up, shift");
         assert!(calls.iter().all(|c| c.len() <= 4));
         assert!(steps.contains(&QmpStep::Sleep(4 * QMP_KEY_EVENT_MS)));
+    }
+
+    #[test]
+    fn qmp_keys_and_hotkeys_wait_for_the_keyboard_as_text_does() {
+        let actions = [
+            InputAction::Key { key: "enter".into() },
+            InputAction::Hotkey { keys: vec!["ctrl".into(), "a".into()] },
+        ];
+        let steps = to_qmp(&actions, CoordSpace::Pixels, 1280, 800).unwrap();
+        assert_eq!(steps.len(), 4, "each call is followed by its pause");
+        assert_eq!(steps[1], QmpStep::Sleep(2 * QMP_KEY_EVENT_MS));
+        assert_eq!(steps[3], QmpStep::Sleep(4 * QMP_KEY_EVENT_MS));
     }
 
     #[test]
