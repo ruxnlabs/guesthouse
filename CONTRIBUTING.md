@@ -6,7 +6,7 @@ The workspace builds on Linux and on Windows, and the Mac host builds on a Mac. 
 
 ### On Linux
 
-You need Rust 1.88 or newer. `cargo clippy` needs 1.92 and the app's development files below.
+You need Rust 1.100 or newer (GPUI 0.3.0 does), and for `cargo clippy` the app's development files below.
 
 ```sh
 cargo test
@@ -25,7 +25,7 @@ A real VM also needs QEMU with the patch in `qemu/`, which `qemu/README.md` says
 
 ### On Windows
 
-You need Windows 11, Rust 1.88 or newer, and Visual Studio's C++ build tools.
+You need Windows 11, Rust 1.100 or newer, and Visual Studio's C++ build tools.
 
 ```powershell
 cargo test

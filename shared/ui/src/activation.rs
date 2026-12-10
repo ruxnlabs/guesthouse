@@ -1,5 +1,5 @@
 //! A token for another program's window to take the focus with, as GTK hands one to the screen it
-//! starts. GPUI 0.2.2 asks `xdg_activation_v1` only for its own window and gives the app no token,
+//! starts. GPUI asks `xdg_activation_v1` only for its own window and gives the app no token,
 //! so a screen the app starts or asks forward could only say it is ready.
 //!
 //! This talks on GPUI's own Wayland connection through a second connection object

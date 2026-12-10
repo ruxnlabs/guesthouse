@@ -392,7 +392,7 @@ pub trait DivWhenExt: Sized {
 impl<T> DivWhenExt for T {}
 
 /// A line of read-only text that a click copies (`UiAction::CopyText` through `on_click`), for logs
-/// and reports: GPUI 0.2.2 has no selectable text, and a read-only selection of many lines would be
+/// and reports: GPUI has no selectable text, and a read-only selection of many lines would be
 /// a text view of its own. The pointer and the hover show that it can be clicked.
 pub fn copy_line(
     id: impl Into<gpui::ElementId>,

@@ -12,7 +12,7 @@
 # the build's folder several GB more, so this build leaves them out, and
 # the program is stripped.
 #
-# The workspace takes Rust 1.88 or newer (Cargo.toml's rust-version).
+# The workspace takes Rust 1.100 or newer (Cargo.toml's rust-version).
 # Fedora's own cargo is new enough. Debian 13's is 1.85, so on Debian and
 # Ubuntu vm-packages.sh installs rustup instead, and this takes rustup's
 # stable toolchain, into the home of whoever builds, the first time.
