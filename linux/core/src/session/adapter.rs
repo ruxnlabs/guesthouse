@@ -22,7 +22,25 @@ use guesthouse_messages::wire::{align_up, pad_to, put_u32, put_u64, set_u32, u32
 
 /// What the guest's budget leaves free on the card, for the host and the daemon's own memory.
 const CARD_MARGIN: u64 = 512 << 20;
-use guesthouse_messages::{MessageHeader, Status};
+
+/// The kinds of statistics a guest asks for, by number, as Microsoft's header for Linux guests
+/// names them. Windows has later ones, which that header doesn't list.
+const STATISTICS_KINDS: [&str; 11] = [
+    "adapter",
+    "process",
+    "process and adapter",
+    "segment",
+    "process and segment",
+    "node",
+    "process and node",
+    "screen",
+    "process and screen",
+    "process and segment group",
+    "physical adapter",
+];
+/// A guest picks the number, so only this many kinds are each said once in the log.
+const MOST_STATISTICS_KINDS_SAID: usize = 32;
+use guesthouse_messages::{HEADER_SIZE, MessageHeader, Status};
 use std::collections::HashMap;
 
 /// The guest's CPU clock ticks in units of 100 ns.
@@ -117,9 +135,19 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
 
     /// The guest's graphics kernel keeps these numbers itself on real hardware, and nothing here
     /// keeps them, so saying no is the honest answer. A tool that polls would fill the log.
-    pub(super) fn refuse_statistics(&mut self, out: &mut Vec<u8>) {
-        if !std::mem::replace(&mut self.statistics_refused, true) {
-            log::warn!("the guest asked for statistics, which aren't kept here, and was refused");
+    ///
+    /// Each kind asked for is said once, with what it is called where the guest's graphics kernel
+    /// is open source (`D3DKMT_QUERYSTATISTICS_TYPE`), as that is what an answer would have to hold.
+    pub(super) fn refuse_statistics(&mut self, message: &[u8], out: &mut Vec<u8>) {
+        let kind = u32_at(message, HEADER_SIZE).ok();
+        if self.statistics_refused.len() < MOST_STATISTICS_KINDS_SAID && self.statistics_refused.insert(kind)
+        {
+            let name =
+                kind.and_then(|kind| STATISTICS_KINDS.get(kind as usize)).copied().unwrap_or("not known");
+            log::warn!(
+                "the guest asked for statistics of kind {} ({name}), which aren't kept here, and was refused",
+                kind.map_or("none".to_owned(), |kind| kind.to_string())
+            );
         }
         put_u32(out, Status::NOT_SUPPORTED.0);
     }

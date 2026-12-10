@@ -208,7 +208,8 @@ pub struct Session<B, M> {
     pub(crate) display_driver: Option<u32>,
     pub(crate) queues_made: u32,
     /// Statistics have been refused once, which is worth saying once.
-    pub(crate) statistics_refused: bool,
+    /// The kinds of statistics refused so far, each said once in the log.
+    pub(crate) statistics_refused: HashSet<Option<u32>>,
     /// Whether the log has said an allocation went to system memory, which it says once.
     pub(crate) spill_noted: bool,
     /// Command numbers that were answered as not supported, so that each is worth one warning.
@@ -325,7 +326,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             gates: HashMap::new(),
             rings_not_before: HashMap::new(),
             queues_made: 0,
-            statistics_refused: false,
+            statistics_refused: HashSet::new(),
             spill_noted: false,
             unknown_commands: HashSet::new(),
             copies_refused: 0,
@@ -515,7 +516,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             Some(C::ChangeVideoMemoryReservation) => self.change_video_memory_reservation(message, out)?,
             Some(C::QueryClockCalibration) => self.query_clock(out)?,
             Some(C::GetRegistryKeys) => answer_no_registry_keys(out),
-            Some(C::QueryStatistics) => self.refuse_statistics(out),
+            Some(C::QueryStatistics) => self.refuse_statistics(message, out),
             Some(C::MarkDeviceFailed) => self.mark_device_failed(message, out)?,
 
             Some(C::CreateProcess) => self.create_process(message, out)?,
