@@ -332,7 +332,7 @@ impl Panel {
 
     /// A press in a field gives it the caret, where the press landed.
     fn press(&mut self, input: Input, at: usize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         if self.active != Some(input) {
             self.active = Some(input);
             self.edit = LineEdit::new(self.value(input));

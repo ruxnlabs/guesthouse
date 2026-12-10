@@ -6,7 +6,7 @@
 use crate::guest::Seen;
 use crate::view::Panel;
 use gpui::{
-    App, AppContext, Application, Size, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
+    App, AppContext, Size, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
     font, px,
 };
 use guesthouse_ui::BackdropMode;
@@ -30,8 +30,8 @@ const MIN_HEIGHT: f32 = 420.0;
 pub fn run(seen: Seen) -> Result<(), String> {
     let failed = Arc::new(Mutex::new(None));
     let no_window = failed.clone();
-    Application::new().run(move |cx| {
-        let fail = |why: &str, cx: &mut App| {
+    gpui_platform::application().run(move |cx| {
+        let fail = move |why: &str, cx: &mut App| {
             *no_window.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.to_owned());
             cx.quit();
         };
@@ -43,7 +43,7 @@ pub fn run(seen: Seen) -> Result<(), String> {
             if guesthouse_ui::blur_offered() { BackdropMode::FrostedGlass } else { BackdropMode::Solid };
         let (display_id, bounds) =
             window_placement::centered_window_bounds(Size::new(px(WIDTH), px(HEIGHT)), cx);
-        let opened = cx.open_window(
+        let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -58,7 +58,7 @@ pub fn run(seen: Seen) -> Result<(), String> {
                 app_id: Some(APP_ID.into()),
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 window.set_window_title(TITLE);
                 let view = cx.new(|cx| Panel::new(seen, backdrop, cx));
                 view.update(cx, |_, cx| {
@@ -68,12 +68,15 @@ pub fn run(seen: Seen) -> Result<(), String> {
                 view
             },
         );
-        if let Err(why) = opened {
-            fail(&format!("{why:#}"), cx);
-            return;
-        }
+        // GPUI opens the window in a task of its own: why none opened is known when that ends.
+        cx.spawn(async move |cx| {
+            if let Err(why) = opening.await {
+                cx.update(|cx| fail(&format!("{why:#}"), cx));
+            }
+        })
+        .detach();
         // The program ends with its window, however it was closed.
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }

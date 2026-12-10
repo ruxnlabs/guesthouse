@@ -385,7 +385,7 @@ pub fn run_window(launch: WindowLaunch) {
             cx.on_action(move |_: &macos_menu::OpenPalette, _| {
                 on_palette(UiAction::OpenPalette);
             });
-            cx.on_window_closed(|cx| {
+            cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
                 }

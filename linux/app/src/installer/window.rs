@@ -5,7 +5,7 @@
 use super::view::InstallView;
 use super::{APPIMAGE_FONTS, Start};
 use gpui::{
-    App, AppContext, Application, Size, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
+    App, AppContext, Size, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
     font, px,
 };
 use guesthouse_app_core::log::write_log;
@@ -34,7 +34,7 @@ pub fn run(start: Start) -> u8 {
     let exit = Arc::new(AtomicU8::new(0));
     let leaving = exit.clone();
     let no_window = exit.clone();
-    Application::new().run(move |cx| {
+    gpui_platform::application().run(move |cx| {
         if !fonts_here(&start.payload, cx) {
             eprintln!("guesthouse: no font to draw the install window with, so it's a terminal's");
             let _ = write_log(&start.context, "installer: no font here, a terminal instead");
@@ -45,7 +45,7 @@ pub fn run(start: Start) -> u8 {
         let (display_id, bounds) =
             window_placement::centered_window_bounds(Size::new(px(WIDTH), px(HEIGHT)), cx);
         let background = guesthouse_ui::theme::window_background(start.look.backdrop);
-        let opened = cx.open_window(
+        let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -60,7 +60,7 @@ pub fn run(start: Start) -> u8 {
                 app_id: Some(APP_ID.into()),
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 window.set_window_title(TITLE);
                 window_placement::place_window_centered_on_cursor_monitor(window, WIDTH, HEIGHT);
                 let view = cx.new(|cx| InstallView::new(start, leaving, cx));
@@ -74,11 +74,14 @@ pub fn run(start: Start) -> u8 {
                 view
             },
         );
-        if opened.is_err() {
-            no_window.store(super::IN_A_TERMINAL, Ordering::SeqCst);
-            cx.quit();
-            return;
-        }
+        // GPUI opens the window in a task of its own: whether one opened is known when that ends.
+        cx.spawn(async move |cx| {
+            if opening.await.is_err() {
+                no_window.store(super::IN_A_TERMINAL, Ordering::SeqCst);
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
         cx.activate(true);
     });
     exit.load(Ordering::SeqCst)

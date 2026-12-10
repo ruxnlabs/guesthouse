@@ -66,7 +66,7 @@ pub fn field_box(id: impl Into<SharedString>, field: Field, p: &Palette, on_pres
                     window.paint_quad(fill(Bounds::from_corners(from, to), Hsla { a: 0.3, ..accent }));
                 }
                 // A line that can't be painted (no glyphs for it) leaves the field empty, not the window.
-                let _ = line.paint(point(left, top), line_height, window, cx);
+                let _ = line.paint(point(left, top), line_height, gpui::TextAlign::Left, None, window, cx);
                 if let Some(edit) = edit.as_ref().filter(|edit| edit.selection.is_empty()) {
                     let caret = Bounds::new(point(x(edit.caret()), top), size(px(1.5), line_height));
                     window.paint_quad(fill(caret, accent));
