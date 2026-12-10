@@ -41,7 +41,7 @@ GUESTHOUSE_AMD_CARD=0000:c4:00.0 \\
   -device gpupv-vgpu,chardev=gpv,instanceid=7a1e2f30-4c55-4d6e-9f10-0123456789ab \\
   -object memory-backend-file,id=ram0,size=8G,mem-path=$2,share=on \\
   -machine memory-backend=ram0 \\
-  -device gpupv-render,channel=7a1e2f30-4c55-4d6e-9f10-0123456789ab,hostcaps=1
+  -device gpupv-render,channel=7a1e2f30-4c55-4d6e-9f10-0123456789ab,hostcaps=1,version=43
 EOS
 }
 
@@ -61,7 +61,7 @@ make_words_of() {
 
 # A printed script as Guesthouse 0.16 prints it, with the agent's serial port at the end of QEMU's words.
 printed_with_agent() {
-    printed_script /run/user/1000/guesthouse/run /dev/shm/gpupv-ram /dev/shm/gpupv-window | sed 's/hostcaps=1$/hostcaps=1 \\/'
+    printed_script /run/user/1000/guesthouse/run /dev/shm/gpupv-ram /dev/shm/gpupv-window | sed 's/version=43$/version=43 \\/'
     cat <<EOS
   -device virtio-serial-pci,id=agent-serial,bus=pcie.0,addr=0x1d \\
   -chardev socket,id=agent,path=/run/user/1000/guesthouse/run/agent.sock,server=on,wait=off \\
@@ -100,7 +100,7 @@ test_a_script_as_guesthouse_prints_it_gives_this_vms_words() {
         { expect "the window file isn't this VM's"; return 1; }
     grep -qx -e '-object memory-backend-file,id=ram0,size=8G,mem-path=/dev/shm/gpupv-ram.101,share=on' "$T/out" ||
         { expect "the RAM file isn't this VM's"; return 1; }
-    grep -qx -e '-device gpupv-render,channel=7a1e2f30-4c55-4d6e-9f10-0123456789ab,hostcaps=1,bus=pcie.0,addr=0x6' "$T/out" ||
+    grep -qx -e '-device gpupv-render,channel=7a1e2f30-4c55-4d6e-9f10-0123456789ab,hostcaps=1,version=43,bus=pcie.0,addr=0x6' "$T/out" ||
         { expect "the render device has no address"; return 1; }
     grep -qx 'daemon_env=GUESTHOUSE_AMD_CARD=0000:c4:00.0' "$T/out" || { expect "the daemon's environment is wrong"; return 1; }
     grep -qx -e '-device gpupv-vgpu,chardev=gpv,instanceid=7a1e2f30-4c55-4d6e-9f10-0123456789ab,owner=1000' "$T/out" ||

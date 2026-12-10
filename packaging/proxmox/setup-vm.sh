@@ -320,7 +320,7 @@ check_gpu_words() {
             -e "-device gpupv-vgpu,chardev=gpv,instanceid=$id,owner=$uid" \
             -e "-object memory-backend-file,id=ram0,size=${ram%G}G,mem-path=/dev/shm/gpupv-ram\\.$vmid,share=on" \
             -e "-machine memory-backend=ram0" \
-            -e "-device gpupv-render,channel=$id,hostcaps=[0-9]+(,vendor-id=$hex,device-id=$hex)?(,bus=pcie\\.0,addr=$hex)?" ||
+            -e "-device gpupv-render,channel=$id,hostcaps=[0-9]+(,version=[0-9]+)?(,vendor-id=$hex,device-id=$hex)?(,bus=pcie\\.0,addr=$hex)?" ||
             die "guesthouse-vm command printed $word, which this doesn't know. Guesthouse may be newer than this script."
     done <<EOF
 $gpu_words

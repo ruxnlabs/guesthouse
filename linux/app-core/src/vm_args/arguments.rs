@@ -23,6 +23,10 @@ const GLOBAL_INSTANCE: &str = "711dad3a-73ce-468b-90a9-ede6906841b2";
 const VMBUS_WINDOW_SIZE: &str = "0x1000000000";
 /// Bit 0 makes the guest list the pages the GPU maps instead of using a GPADL.
 const HOST_CAPABILITIES: u32 = 1;
+/// The interface version the render device tells the guest, which is the newest whose questions
+/// the daemon answers. From 43 Windows asks the host which of its graphics kernel's features are
+/// on, and Task Manager lists a card only with one of them. The device's own default is 40.
+const INTERFACE_VERSION: u32 = 43;
 const MIB: u64 = 1 << 20;
 const BYTES_PER_PIXEL: u64 = 4;
 /// The relative mouse beside the tablet, which capturing the mouse moves.
@@ -251,7 +255,7 @@ impl VmPlan {
             "memory-backend=ram0",
             "-device",
             &format!(
-                "gpupv-render,channel={VGPU_INSTANCE},hostcaps={HOST_CAPABILITIES}{}",
+                "gpupv-render,channel={VGPU_INSTANCE},hostcaps={HOST_CAPABILITIES},version={INTERFACE_VERSION}{}",
                 self.render_identity.qemu_properties()
             ),
         ]));

@@ -124,7 +124,7 @@
          machine; the guest's RAM lands in the file, and the GPU works -->
     <qemu:arg value="-machine"/><qemu:arg value="memory-backend=ram0"/>
     <!-- vendor-id/device-id: your card's, as guesthouse-vm command prints them -->
-    <qemu:arg value="-device"/><qemu:arg value="gpupv-render,channel=7a1e2f30-4c55-4d6e-9f10-0123456789ab,hostcaps=1,vendor-id=0x10de,device-id=0x2bfe,addr=0x10"/>
+    <qemu:arg value="-device"/><qemu:arg value="gpupv-render,channel=7a1e2f30-4c55-4d6e-9f10-0123456789ab,hostcaps=1,version=43,vendor-id=0x10de,device-id=0x2bfe,addr=0x10"/>
     <!-- the TPM needs swtpm running, which the hook starts. without a
          TPM, take these three words out -->
     <qemu:arg value="-chardev"/><qemu:arg value="socket,id=tpm,path=/run/guesthouse/run/tpm.sock"/>

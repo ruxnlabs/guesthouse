@@ -163,6 +163,10 @@ fn the_render_device_shows_the_identity_the_machine_is_ready_for() {
         plan.qemu_arguments().into_iter().find(|word| word.starts_with("gpupv-render,")).unwrap()
     };
     assert!(!render(&plan).contains("vendor-id"), "QEMU's own identity needs no properties");
+    assert!(
+        render(&plan).ends_with(",hostcaps=1,version=43"),
+        "the version whose questions the daemon answers"
+    );
     let plan = VmPlan { render_identity: NVIDIA_RENDER, ..plan };
     assert!(render(&plan).ends_with(",vendor-id=0x10de,device-id=0x2bfe"));
 }

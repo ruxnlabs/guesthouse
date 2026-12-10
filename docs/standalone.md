@@ -179,7 +179,7 @@ libvirt starts QEMU as a user. The daemon makes its files and sockets private to
     <qemu:arg value="-device"/><qemu:arg value="gpupv-vgpu,chardev=gpv,instanceid=7a1e2f30-4c55-4d6e-9f10-0123456789ab"/>
     <qemu:arg value="-object"/><qemu:arg value="memory-backend-file,id=ram0,size=16G,mem-path=/dev/shm/gpupv-ram.standalone,share=on"/>
     <qemu:arg value="-machine"/><qemu:arg value="memory-backend=ram0"/>
-    <qemu:arg value="-device"/><qemu:arg value="gpupv-render,channel=7a1e2f30-4c55-4d6e-9f10-0123456789ab,hostcaps=1"/>
+    <qemu:arg value="-device"/><qemu:arg value="gpupv-render,channel=7a1e2f30-4c55-4d6e-9f10-0123456789ab,hostcaps=1,version=43"/>
   </qemu:commandline>
 </domain>
 ```
