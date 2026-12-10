@@ -6,6 +6,7 @@
 
 mod app_files;
 mod card_memory;
+mod card_memory_amd;
 mod command;
 mod crashes;
 mod extras;
@@ -142,6 +143,7 @@ pub fn collect(context: &Context, request: &Request) -> Collection {
     host_facts::collect(context, request, &mut found);
     host_checks::collect(context, &mut found);
     card_memory::collect(&mut found);
+    card_memory_amd::collect(&mut found);
     kernel_log::collect(&mut found);
     crashes::collect(request.kind, &mut found);
     running::collect(context, request.machine.as_ref(), &mut found);
