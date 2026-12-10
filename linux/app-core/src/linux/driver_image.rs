@@ -4,7 +4,7 @@
 
 use super::driver_files;
 use super::driver_versions::{
-    DriverHost, TESTED_VERSIONS, branch_refusal, installed_versions, refusal, untested_warning,
+    DriverHost, branch_refusal, installed_versions, refusal, tested, untested_warning,
 };
 use super::gpu_off::{
     GUEST_DRIVER_FILES, GUEST_NO_SOURCE, GUEST_TABLES_DIFFER, GUEST_UNKNOWN_DRIVER, GpuOff,
@@ -227,7 +227,7 @@ fn build(
     }
     write_sources(&content.join("sources.tar"), sources, tree, names, &tables)?;
     copy_setup(sources, &content.join(SETUP_ON_IMAGE))?;
-    let tested = if TESTED_VERSIONS.contains(&loaded) { "yes" } else { "no" };
+    let tested = if tested(loaded) { "yes" } else { "no" };
     fs::write(content.join("manifest"), format!("version={loaded}\nid={id}\ntested={tested}\n"))?;
     let partial = staging.join("image.iso");
     // -r makes every file root's and world readable. Rock Ridge keeps the library links.
@@ -380,10 +380,10 @@ mod tests {
     #[test]
     fn another_point_release_warns_and_goes_on() {
         let scratch = Scratch::new();
-        let tree = tree(&scratch, "615.90.01");
+        let tree = tree(&scratch, "615.71.10");
         let sources = sources(&scratch);
-        scratch.write(&format!("images/{}", image_name(&sources, "615.90.01")), "made earlier");
-        let found = prepare(&host("615.90.01"), &sources, &tree, &scratch.path("images")).unwrap();
+        scratch.write(&format!("images/{}", image_name(&sources, "615.71.10")), "made earlier");
+        let found = prepare(&host("615.71.10"), &sources, &tree, &scratch.path("images")).unwrap();
         assert!(matches!(found, Outcome::Ready { warning: Some(_), .. }));
     }
 

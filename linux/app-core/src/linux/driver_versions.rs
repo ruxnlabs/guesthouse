@@ -6,12 +6,19 @@
 
 use std::collections::BTreeMap;
 
+use guesthouse_backend_nvidia::profile::at_or_after;
+
 /// Three libraries that stand for the driver as a whole. What they end in must all be the loaded version.
 pub const DRIVER_LIBRARIES: [&str; 3] = ["libcuda.so.1", "libnvidia-ml.so.1", "libGLX_nvidia.so.0"];
-/// Versions a person has run the whole check on. Another point release of a branch runs with a
-/// warning, and a branch nobody knows doesn't run, as a new branch can change what the driver asks of
-/// the host, on a card the host's own desktop is using.
-pub const TESTED_VERSIONS: [&str; 2] = ["615.78.08", "620.70.06"];
+/// The first version of each branch a person has run the whole check on. Every later one of the branch
+/// has been run too. An earlier one runs with a warning, and a branch nobody knows doesn't run, as a
+/// new branch can change what the driver asks of the host, on a card the host's own desktop is using.
+pub const TESTED_FROM: [&str; 2] = ["615.78.08", "620"];
+
+/// Whether a person has run this version: the first of its branch that was, or any after it.
+pub fn tested(loaded: &str) -> bool {
+    TESTED_FROM.iter().any(|first| branch(first) == branch(loaded) && at_or_after(loaded, first))
+}
 
 /// What the host's kernel and files say.
 pub trait DriverHost {
@@ -32,7 +39,7 @@ pub fn branch(version: &str) -> &str {
 
 /// Says why a driver's branch can't run a Linux guest, or `None` if it's known.
 pub fn branch_refusal(loaded: &str) -> Option<String> {
-    let mut known: Vec<&str> = TESTED_VERSIONS.iter().map(|version| branch(version)).collect();
+    let mut known: Vec<&str> = TESTED_FROM.iter().map(|version| branch(version)).collect();
     known.dedup();
     branch_refusal_among(loaded, &known)
 }
@@ -79,7 +86,7 @@ pub fn refusal(loaded: Option<&str>, installed: &BTreeMap<String, Option<String>
 
 /// A warning for a known branch at a version nobody has run.
 pub fn untested_warning(loaded: &str) -> Option<String> {
-    (!TESTED_VERSIONS.contains(&loaded)).then(|| {
+    (!tested(loaded)).then(|| {
         format!(
             "Driver {loaded} is a known branch, but this exact version has not been tested. The modules and \
              tables are built for it, and the guest checks CUDA and Vulkan before it turns the GPU on. Sensors \
@@ -111,9 +118,10 @@ mod tests {
     }
 
     #[test]
-    fn another_point_release_only_warns() {
+    fn a_point_release_before_the_first_one_run_only_warns() {
         assert_eq!(untested_warning("615.78.08"), None);
-        assert!(untested_warning("615.90.01").unwrap().contains("615.90.01"));
+        assert_eq!((untested_warning("615.90.01"), untested_warning("620.99.01")), (None, None));
+        assert!(untested_warning("615.71.10").unwrap().contains("615.71.10"));
     }
 
     #[test]

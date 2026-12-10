@@ -265,7 +265,7 @@ pub fn tested_hosts() -> String {
 
 /// Whether one dotted version is another or comes after it, number by number. `620.70.06` comes
 /// after `620`, and a version with a part that isn't a number comes after nothing.
-fn at_or_after(version: &str, first: &str) -> bool {
+pub fn at_or_after(version: &str, first: &str) -> bool {
     let numbers = |text: &str| text.split('.').map(|part| part.parse().ok()).collect::<Option<Vec<u32>>>();
     numbers(version).zip(numbers(first)).is_some_and(|(version, first)| version >= first)
 }

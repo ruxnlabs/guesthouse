@@ -939,9 +939,9 @@ mod tests {
         let mut context = scratch_context(&scratch);
         context.driver_version_file = scratch.write("version", "615.78.08\n");
         assert_eq!(check_ubuntu(&context, &["sh"]).state, CheckState::Ok);
-        fs::write(&context.driver_version_file, "615.90.01\n").unwrap();
+        fs::write(&context.driver_version_file, "615.71.10\n").unwrap();
         let found = check_ubuntu(&context, &["sh"]);
-        assert!(found.state == CheckState::Warning && found.fix.contains("615.90.01"));
+        assert!(found.state == CheckState::Warning && found.fix.contains("615.71.10"));
         fs::write(&context.driver_version_file, "620.70.06\n").unwrap();
         assert_eq!(check_ubuntu(&context, &["sh"]).state, CheckState::Ok);
         fs::write(&context.driver_version_file, "625.11\n").unwrap();
