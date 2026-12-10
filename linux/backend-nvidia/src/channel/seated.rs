@@ -117,6 +117,20 @@ fn graphics_subchannels(generation: &Generation) -> u8 {
     (0..generation.graphics_classes.len()).fold(0, |all, subchannel| all | 1 << subchannel)
 }
 
+/// Whether a channel on a compute seat is given this class: the RM takes compute beside a group's
+/// drawing only on the second runqueue, where it found no copy engine for the graphics engine.
+fn on_compute_seat(generation: &Generation, class: u32) -> bool {
+    class == generation.compute_class || class == DEFERRED_API
+}
+
+/// The subchannels a compute seat leaves without an object, as a bit each.
+pub fn compute_seat_lacks(generation: &Generation) -> u8 {
+    let classes = (0..).zip(generation.graphics_classes);
+    classes
+        .filter(|(_, (class, _))| !on_compute_seat(generation, *class))
+        .fold(0, |all, (at, _)| all | 1 << at)
+}
+
 /// A class for a channel, with the subchannel the guest's commands reach it on and its parameters.
 type SubchannelClass = (u32, u32, Vec<u8>);
 
@@ -246,7 +260,7 @@ impl Seated {
         made.push(channel);
 
         // Each class keeps the subchannel the guest's commands assume, whatever is left out.
-        let kept = |class: u32| !computes_only || class == generation.compute_class || class == DEFERRED_API;
+        let kept = |class: u32| !computes_only || on_compute_seat(generation, class);
         let mut classes: Vec<SubchannelClass> = (0..)
             .zip(generation.graphics_classes)
             .filter(|(_, (class, _))| kept(*class))

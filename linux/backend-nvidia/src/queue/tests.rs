@@ -868,6 +868,26 @@ mod context_groups {
     }
 
     #[test]
+    fn a_compute_queue_that_starts_with_a_copy_keeps_a_group_of_its_own() {
+        let mut lab = Lab::new(true);
+        lab.queue(1, Some(DRAWS));
+        lab.queue(2, Some(COMPUTES));
+        lab.queue(3, Some(0x1603));
+        lab.submit(1, CONTEXT, 3, &drawing_work());
+        assert!(matches!(lab.submit(2, CONTEXT, 3, &compute_work()), WorkStart::Started { .. }));
+        let before = lab.groups_made();
+        // Marathon's queue on subcontext 3 of an RTX 3070: compute and copy in its first commands.
+        let both = [increasing(1, 0x2B4, 1), 0, increasing(4, 0x300, 1), 0];
+        assert!(matches!(lab.submit(3, CONTEXT, 3, &both), WorkStart::Started { .. }));
+        assert_eq!(lab.groups_made() - before, 1);
+        assert_eq!(lab.backend.device.context_groups.members(CONTEXT), 2, "the other two stay seated");
+        assert!(!lab.channel(3).in_context_group());
+        assert_eq!(lab.channel(3).missing_objects(), None, "with every class");
+        assert!(matches!(lab.submit(3, CONTEXT, 3, &copy_work()), WorkStart::Started { .. }));
+        assert_eq!(lab.slices(), 2, "the shared slice for it and for the group it waits for");
+    }
+
+    #[test]
     fn closing_the_queues_empties_the_group() {
         let mut lab = Lab::new(true);
         lab.queue(1, Some(DRAWS));

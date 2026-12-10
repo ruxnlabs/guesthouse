@@ -3,7 +3,7 @@
 use crate::Device;
 use crate::channel::{
     AREA_SIZE, Channel, ChannelPlace, Engine, LIST_AREA, LOCAL_MEMORY_ALIGN, LOCAL_MEMORY_BYTES, ListChannel,
-    ListFull, Seat,
+    ListFull, Seat, compute_seat_lacks,
 };
 use crate::list_repair;
 use crate::local_window::mirrors_pool;
@@ -306,9 +306,43 @@ impl<R: Rm> NvidiaBackend<R> {
         self.queue_places.get(&work.queue)?.seat()
     }
 
-    /// The queue's channel on a guest's ring, made the first time. `first` is where this
-    /// submission starts, and the entry before it is free for the prelude.
-    fn ring_channel(&mut self, host: &mut dyn HostServices, work: &Work<'_>, ring_address: u64, first: u32) {
+    /// Whether the submission a queue's channel is made for can run on the seat. A compute seat has
+    /// no object for drawing or copying, so a queue whose first commands already use one keeps a
+    /// group of its own, with every class: Marathon has such a queue on an RTX 3070.
+    fn seat_fits(
+        &self,
+        host: &dyn HostServices,
+        work: &Work<'_>,
+        seat: Seat,
+        ring: u64,
+        sent: (u32, u32),
+    ) -> bool {
+        if seat == Seat::Drawing {
+            return true;
+        }
+        let listing = Self::ring_listing(host, work.space, ring, sent.0, sent.1);
+        let found = SubchannelUse::of_listing(host, work.space, &listing);
+        let fits = !found.needs(compute_seat_lacks(self.generation));
+        if !fits {
+            log::info!(
+                "queue {:#x} computes, and its first commands use subchannels {:#04b}, so it gets a group of its own",
+                work.queue,
+                found.used
+            );
+        }
+        fits
+    }
+
+    /// The queue's channel on a guest's ring, made the first time. `sent` is how many entries this
+    /// submission has and where it ends, and the entry before its first is free for the prelude.
+    fn ring_channel(
+        &mut self,
+        host: &mut dyn HostServices,
+        work: &Work<'_>,
+        ring_address: u64,
+        sent: (u32, u32),
+    ) {
+        let first = sent.1.saturating_sub(sent.0);
         let queue = self.queues.entry(work.queue).or_insert_with(|| LiveQueue::new(work.space));
         if std::mem::replace(&mut queue.channel_tried, true) {
             return;
@@ -332,7 +366,8 @@ impl<R: Rm> NvidiaBackend<R> {
         let engine = self.video_engine(work).map_or(Engine::Graphics, Engine::Video);
         let local_memory = self.local_memory_place(host, work.space, engine);
         let Some(space) = self.spaces.get(&work.space) else { return };
-        let seat = self.seat_for(work, engine);
+        let seat =
+            self.seat_for(work, engine).filter(|seat| self.seat_fits(host, work, *seat, ring_address, sent));
         if seat.is_none()
             && self.device.context_groups.enabled
             && engine == Engine::Graphics
@@ -497,7 +532,6 @@ impl<R: Rm> NvidiaBackend<R> {
         end: u32,
     ) -> Result<u32, WorkStart> {
         self.settle_move(host, work.queue, Instant::now())?;
-        let first = end.saturating_sub(entries);
         if self.queue_watch.is_some() {
             let ring = self.queue_ring(work.queue).unwrap_or(ring_address);
             let listing = Self::ring_listing(host, work.space, ring, entries, end);
@@ -510,7 +544,7 @@ impl<R: Rm> NvidiaBackend<R> {
             self.watch_local_window(host, work, &listing);
             self.watch_guest_pool(host, work, &listing);
         }
-        self.ring_channel(host, work, ring_address, first);
+        self.ring_channel(host, work, ring_address, (entries, end));
         self.give_late_local_memory(host, work.queue);
         self.give_guest_pool(work);
         if let Some(old_ring) = self.queue_ring(work.queue).filter(|known| *known != ring_address) {

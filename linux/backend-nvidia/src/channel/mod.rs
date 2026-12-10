@@ -16,6 +16,7 @@ pub use area::Area;
 pub use copy::{COPY_AREA_EXTRA, COPY_WINDOW, CopyChannel};
 pub use group::{ContextGroups, Left, Seat};
 pub use list::{LIST_AREA, ListChannel, ListFull};
+pub use seated::compute_seat_lacks;
 use userd::UserdSlot;
 
 use crate::local_window::{
