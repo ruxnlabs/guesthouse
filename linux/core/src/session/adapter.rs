@@ -144,12 +144,14 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
 
     /// The guest's video budget: the fixed one, or less when the card has less free than that. What
     /// the guest already has on the card counts as its own, and a margin is left for the host's
-    /// desktop and the daemon's own memory, which the guest doesn't see. A game that keeps to its
-    /// budget then doesn't fill the card.
+    /// desktop and the daemon's own memory, which the guest doesn't see: the usual one, or the
+    /// card's reserve where that is larger, since an allocation that eats the reserve goes to
+    /// system memory. A game that keeps to its budget then neither fills the card nor is moved off it.
     pub(super) fn video_budget_now(&self) -> u64 {
         let fixed = self.group_budget(VIDEO_MEMORY_GROUP);
         let Some(free) = self.backend.card_memory_free() else { return fixed };
-        let room = self.video_in_use().saturating_add(free).saturating_sub(CARD_MARGIN);
+        let kept = CARD_MARGIN.max(self.config.card_reserve);
+        let room = self.video_in_use().saturating_add(free).saturating_sub(kept);
         fixed.min(room)
     }
 

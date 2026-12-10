@@ -52,3 +52,14 @@ fn with_no_cap_the_guest_sees_the_whole_card_and_the_usual_budget() {
     assert_eq!(budget(&mut session), 6 << 30);
     assert_eq!(session.video_use().cap, None);
 }
+
+#[test]
+fn the_budget_leaves_the_cards_reserve_where_it_is_more_than_the_margin() {
+    let mut session = session_of(limits(None, None));
+    session.backend_mut().card_free = Some(5 << 30);
+    assert_eq!(budget(&mut session), (5 << 30) - (512 << 20), "the usual margin");
+    session.set_card_reserve(2 << 30);
+    assert_eq!(budget(&mut session), 3 << 30);
+    session.set_card_reserve(256 << 20);
+    assert_eq!(budget(&mut session), (5 << 30) - (512 << 20), "a small reserve is inside the margin");
+}
