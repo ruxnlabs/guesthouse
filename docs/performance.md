@@ -2,7 +2,7 @@
 
 The Windows numbers here are from the Python prototype unless I say otherwise. The Linux numbers are from the device in this repo.
 
-The NVIDIA numbers were all measured on one machine: Ryzen 9 9950X3D, RTX 5090, Fedora 45, NVIDIA 615.78.08 on the host and 617.42 in Windows. Every 620 host driver is tested for Windows guests too, as is every 615 one from 615.78.08 on, and 620.70.06 for Linux guests.
+The NVIDIA numbers were all measured on one machine: Ryzen 9 9950X3D, RTX 5090, Fedora 45, NVIDIA 615.78.08 on the host and 617.42 in Windows. Every 620 host driver is tested too, as is every 615 one from 615.78.08 on.
 
 ### Windows guests
 
