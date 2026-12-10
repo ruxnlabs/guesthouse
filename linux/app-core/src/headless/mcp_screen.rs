@@ -7,6 +7,7 @@
 
 use super::mcp_forwarded::ForwardedScreen;
 use super::mcp_frames::{FrameClient, GrabError, RawFrame};
+use super::mcp_guest;
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::forwarded_input::ForwardedInput;
@@ -20,7 +21,8 @@ use guesthouse_frames_core::input::Input;
 use guesthouse_mcp_core::encode::{EncodeOptions, FrameView, PixelFormat, encode_screenshot};
 use guesthouse_mcp_core::keys::{EvdevStep, QmpStep, to_evdev, to_qmp};
 use guesthouse_mcp_core::wire::{
-    CapturedFrame, InputAsk, LocalScreenBackend, ResizeAsk, RpcError, ScreenshotAsk, serve_stdio,
+    CapturedFrame, ClipboardAsk, InputAsk, LocalScreenBackend, ResizeAsk, RpcError, ScreenshotAsk,
+    serve_stdio,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -224,9 +226,17 @@ impl LocalScreenBackend for LinuxScreenBackend<'_> {
     }
 
     fn resize(&mut self, req: ResizeAsk) -> std::result::Result<(u32, u32), RpcError> {
-        self.width = req.width.max(1);
-        self.height = req.height.max(1);
+        let size = (req.width.max(1), req.height.max(1));
+        (self.width, self.height) =
+            mcp_guest::size_screen(self.context, self.machine, self.slot, size, req.refresh)?;
         Ok((self.width, self.height))
+    }
+
+    fn clipboard(&mut self, req: ClipboardAsk) -> std::result::Result<(), RpcError> {
+        if req.action != "set" {
+            return Err(RpcError::unsupported("the clipboard can be set, not read"));
+        }
+        mcp_guest::set_clipboard(self.context, self.machine, self.slot, &req.text)
     }
 
     fn status(&mut self) -> std::result::Result<Value, RpcError> {

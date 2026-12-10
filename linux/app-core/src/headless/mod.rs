@@ -11,6 +11,7 @@ mod idle;
 mod make;
 mod mcp_forwarded;
 mod mcp_frames;
+mod mcp_guest;
 mod mcp_screen;
 mod open;
 mod pick;
