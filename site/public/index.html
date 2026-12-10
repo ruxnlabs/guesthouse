@@ -123,7 +123,7 @@
 
   <section class="stat-grid" aria-label="Capabilities">
     <div class="stat-tile"><h4>Zero-copy display</h4><strong>4K · HDR · VRR</strong><p>Frames stay in GPU memory via DMA-BUF, DXGI, or IOSurface up to 4K, HDR, and high refresh rates.</p></div>
-    <div class="stat-tile"><h4>Hardware video</h4><strong>NVENC · NVDEC</strong><p>NVENC and NVDEC on NVIDIA guests, experimental AMF video on Ryzen iGPUs, and accelerated browsers.</p></div>
+    <div class="stat-tile"><h4>Hardware video</h4><strong>NVENC · NVDEC · VT</strong><p>NVENC and NVDEC on NVIDIA guests, experimental AMF video on Ryzen iGPUs, and VideoToolbox decode on Apple silicon.</p></div>
     <div class="stat-tile"><h4>Snapshots &amp; clones</h4><strong>Copy-on-write</strong><p>Instant snapshots, rollback points before driver upgrades, fast cloning, throwaway boots, and single-file export.</p></div>
     <div class="stat-tile"><h4>LAN Remote View</h4><strong>remoteman ready</strong><p>Stream guest screens to <a href="https://remoteman.ruxn.com">remoteman</a> or break out Windows apps onto Linux Wayland.</p></div>
   </section>
@@ -141,7 +141,7 @@
           <h3>Linux</h3>
           <span class="pill pill-green"><span class="pill-dot"></span>0.19.1</span>
         </div>
-        <p class="host-body">KVM, QEMU, and a native GTK4/libadwaita app plus the <code>guesthouse-vm</code> CLI. Implements Hyper-V GPU-PV for Windows guests and <code>nvfwd</code> / virtio-gpu for Ubuntu, Android, and macOS guests.</p>
+        <p class="host-body">KVM, QEMU, a native GPUI desktop app, pure-Rust Wayland/X11/Vulkan viewer, and the <code>guesthouse-vm</code> CLI. Implements Hyper-V GPU-PV for Windows guests and <code>nvfwd</code> / virtio-gpu for Ubuntu, Android, and macOS guests.</p>
         <div class="host-meta">x86_64 · Native apt/dnf/pacman repos, AppImage, NixOS flake, Proxmox</div>
       </article>
       <article class="g-card">
@@ -157,7 +157,7 @@
           <h3>macOS</h3>
           <span class="pill pill-amber">Nightly Preview</span>
         </div>
-        <p class="host-body">Native SwiftUI app for Apple silicon running Windows 11 ARM and Ubuntu on Metal. Isolates Apple's ParavirtualizedGraphics framework inside a validated out-of-process guard (<code>guesthouse-pvg-host</code>).</p>
+        <p class="host-body">Native GPUI app and Metal screen viewer for Apple silicon running Windows 11 ARM and Ubuntu on Metal. Isolates Apple's ParavirtualizedGraphics framework inside a validated out-of-process guard (<code>guesthouse-pvg-host</code>).</p>
         <div class="host-meta">Apple silicon · Signed &amp; notarized nightlies · <a href="https://github.com/ruxnlabs/guesthouse/blob/main/docs/mac-host.md">Status &amp; caveats</a></div>
       </article>
     </div>
@@ -314,7 +314,7 @@
           <h3>macOS</h3>
           <span class="pill pill-amber">Nightly</span>
         </div>
-        <p class="host-body">Apple silicon Macs on macOS 27 (currently 27.2.1). Install via the script below or download the signed, notarized DMG. Guest driver packages aren't bundled yet.</p>
+        <p class="host-body">Apple silicon Macs on macOS 27 (currently 27.2.1). Install via the script below or download the signed, notarized DMG. Windows and Linux guest driver packages are fetched automatically during install.</p>
         <div class="cmd-well">curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos</div>
         <div class="files">
           <a class="file" href="https://files.ruxn.com/p/guesthouse-nightly/Guesthouse-nightly.dmg"><img src="/mac-icon.svg" width="15" height="15" alt=""><span class="name">Nightly DMG</span><span class="meta">Signed &amp; notarized</span></a>

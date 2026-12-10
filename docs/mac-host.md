@@ -1,11 +1,11 @@
 # The Mac host
 
-This is the Mac app: `mac/` is the SwiftUI app, `mac/host/` its Rust core. It runs Windows 11 for ARM or Ubuntu on Apple silicon, with the guest drawing on the Mac's GPU.
+This is the Mac app: `mac/app/` is the GPUI desktop app (on `shared/ui`), `mac/screen/` is the standalone Rust + AppKit/Metal viewer, `mac/Agent/` is the background agent, and `mac/host/` is the Rust core. It runs Windows 11 for ARM or Ubuntu on Apple silicon, with the guest drawing on the Mac's GPU.
 
-It is a preview, and some of it isn't here yet. Here is what the app needs that this repo doesn't hold:
+It is a preview, and both guest driver packages are published and downloaded automatically during an install:
 
-- A Windows guest driver and its package, signed for testing. The package isn't published, so an install stops at its driver step and offers to go on without it.
-- The Ubuntu guest's driver package. It's built from `guest/drivers/linux-pvg/` and our Mesa branch in [ruxnlabs/mesa](https://github.com/ruxnlabs/mesa), and published on files.ruxn.com by `.github/workflows/linux-package.yml`. Until a version is up, an Ubuntu install stops at its driver step and offers to go on without it.
+- The Windows guest driver package (test-signed for Windows 11 ARM) is published at `https://files.ruxn.com/p/guesthouse-windows-driver/`. If it cannot be reached, an install offers to go on without it.
+- The Ubuntu guest's driver package is built from `guest/drivers/linux-pvg/` and our Mesa branch in [ruxnlabs/mesa](https://github.com/ruxnlabs/mesa), and published on files.ruxn.com by `.github/workflows/linux-package.yml`. If it cannot be reached, an Ubuntu install offers to go on without it.
 
 The graphics process and the QEMU it needs are here: `mac/pvg-host`, `mac/pvg-sys` and `qemu/mac/`, below. The nightly build carries them, and rmhost: QEMU with its firmware and libraries, the graphics process and rmhost are inside the app (`Contents/Helpers`, `Contents/Frameworks` and `Contents/Resources/qemu`), each signed with the hardened runtime, QEMU with the hypervisor entitlement and nothing else. `Contents/Resources/NOTICE.txt` says what is in the app, under what licence and where its source is. The app finds them there first, and otherwise through its Settings or an environment variable (`GUESTHOUSE_QEMU`, `GUESTHOUSE_PVG_QEMU`, `GUESTHOUSE_PVG_HOST`, `GUESTHOUSE_RMHOST`). A build signed with a Developer ID runs only the copies inside its own bundle, takes no program path from Settings, the environment or a request, and the app and the agent talk over XPC only. Ad hoc and development builds keep the lookup above and the Unix socket.
 
@@ -13,12 +13,14 @@ The graphics process uses three classes of Apple's ParavirtualizedGraphics frame
 
 ## How the pieces fit
 
-Four programs run for one machine.
+Six programs can run for one machine.
 
-- The app, `mac/`, shows the machines and their screens. It doesn't run a machine itself.
+- The app, `mac/app`, shows the machines and their settings. It doesn't run a machine itself.
+- The viewer, `mac/screen` (`guesthouse-screen`), runs in its own window per machine with a floating top pill, reading the guest's `IOSurface` frames from `rmframes` with no copy and displaying `BGRA8` or HDR `'RGhA'` surfaces on Metal.
 - The agent, `mac/Agent` on the core in `mac/host`, owns the running machines, so they carry on when the app quits. It starts QEMU and the graphics process for each machine and talks to both over sockets.
-- `guesthouse-pvg-host`, the graphics process in `mac/pvg-host`, one per machine. It holds the machine's graphics device, which is macOS's own, from the ParavirtualizedGraphics framework. That device was written for Apple's own guest driver and trusts it in places: a few things a guest can say end the process the device is in. So nothing the guest says reaches the device before the guard in `mac/pvg-sys` has read it: every register write, and every command in the guest's rings. If the guard refuses something, the device never sees it. If the device dies anyway, it's this process that goes, not QEMU or the agent. It hands the guest's picture to the app as IOSurfaces, through `rmframes`, with no copy on the way.
+- `guesthouse-pvg-host`, the graphics process in `mac/pvg-host`, one per machine. It holds the machine's graphics device, which is macOS's own, from the ParavirtualizedGraphics framework. That device was written for Apple's own guest driver and trusts it in places: a few things a guest can say end the process the device is in. So nothing the guest says reaches the device before the guard in `mac/pvg-sys` has read it: every register write, and every command in the guest's rings. If the guard refuses something, the device never sees it. If the device dies anyway, it's this process that goes, not QEMU or the agent. It hands the guest's picture to the viewer as IOSurfaces, through `rmframes`, with no copy on the way.
 - QEMU, with the `pvg-fwd` device from `qemu/mac/`. The machine's RAM is shared memory. `pvg-fwd` shows the guest a PCI device and forwards its register reads and writes over a socket to the graphics process, which maps the same RAM. The interrupts come back the same way.
+- `guesthouse-vdec`, the VideoToolbox hardware decode helper in `mac/vdec/`, spawned automatically by the agent when a Windows guest opens its virtio-serial video port to decode H.264/HEVC streams for DXMT/Media Foundation.
 
 The guard knows one macOS build at a time. The device's registers and commands aren't published, so `mac/pvg-sys/src/profile.rs` holds what was seen on each build it knows, and on a build it doesn't know the graphics process won't start. Today that's macOS 27.2.1 (26B131) only. A new macOS build needs a look at the device and a profile before machines on it have a screen.
 
@@ -37,7 +39,7 @@ The graphics process and the guard are s3k000's work.
 
 ### Kosmodrom
 
-Kosmodrom is a second way for a Linux guest's Vulkan to reach the Mac's GPU, beside the device. A program's KosmicKrisp, built with Mesa's `-Dkosmickrisp-bridge=kosm`, writes its work as records into guest memory; `libkosm_host.dylib`, built from Mesa's `src/kosmickrisp/bridge/remote/host/`, reads them in place in the graphics process and replays them on Metal. Mesa's `src/kosmickrisp/bridge/remote/PROTOCOL.md` describes the records. The desktop and the display stay on the device.
+Kosmodrom is how Windows 11 ARM (by default, on protocol 1.10) and Linux guests reach the Mac's GPU directly on Metal. On Linux, KosmicKrisp built with Mesa's `-Dkosmickrisp-bridge=kosm` writes records into guest memory; on Windows, `ruxnwddm` + DXMT + KosmicKrisp do the same (supporting D3D12 with mesh shaders and GPU timestamps, D3D11, D3D9, Vulkan, and OpenGL, plus direct display, cursor, and `'RGhA'` HDR/EDR frames). `libkosm_host.dylib`, built from Mesa's `src/kosmickrisp/bridge/remote/host/`, reads those records in place in the graphics process and replays them on Metal. Mesa's `src/kosmickrisp/bridge/remote/PROTOCOL.md` describes the records.
 
 A guest may also show its frames through Kosmodrom (protocol 1.7; in a Linux guest the module's `kosm_display=1`). The guest's kernel then tells of a frame whose buffer is a surface with a record in Kosmodrom's kernel ring, not with the device's swap command, and the graphics process copies that surface on the GPU into the frame it publishes with `--frames`, where the display's own frames go, and answers with Kosmodrom's interrupt. No register is read or written for such a frame. The guest's words are checked first: the mapper must have a surface under the id the record names, of the size and pitch it names and of the size of the published picture; a record that fails is answered as not shown, and the guest's next frame comes through the device. The process offers this only when it publishes frames, since a window of its own (`--window`) is drawn from the device's display, and only with a dylib that has `kosm_host_shown`. The boot screen and the console, the mode list, a change of size and the cursor stay the device's; its display keeps the last picture it was told of, and the control socket's `frame` writes the picture the frame export has while a guest shows this way. `status` ends in `kosm on|off shown N refused N cursor N` for it.
 
@@ -79,8 +81,8 @@ A nightly is the release's major and minor with the date as the patch (`0.1.2026
 
 `mac/nightly.sh --helpers FOLDER` puts the programs the app runs inside the app, each signed with the hardened runtime and its own entitlements (`mac/Nightly/entitlements/NAME.entitlements`, none if there is no file). The folder is laid out as the app wants it:
 
-- the programs (`guesthouse-pvg-host`, `qemu-system-aarch64`, `rmhost`) and `libkosm_host.dylib` go to `Contents/Helpers`, where the app looks for them first and the graphics process for the dylib;
-- `Resources/` goes to `Contents/Resources`: QEMU's firmware (`edk2-aarch64-code.fd`, `edk2-aarch64-vars.fd`) and the graphics device's option ROM (`pvgfb.rom`, built by `mac/pvgfb/build.sh`, which the helpers job runs) in `Resources/qemu`, which a QEMU in the app finds beside itself;
+- the programs (`guesthouse-screen`, `guesthouse-pvg-host`, `guesthouse-vdec`, `guesthouse-vm`, `guesthouse-share`, `guesthouse-frame-snap`, `qemu-system-aarch64`, `rmhost`, and `ruxn-mcp` when staged with `GUESTHOUSE_MCP_DIR`) and `libkosm_host.dylib` go to `Contents/Helpers`, where the app looks for them first and the graphics process looks for the dylib;
+- `Resources/` goes to `Contents/Resources`: QEMU's firmware (`edk2-aarch64-code.fd`, `edk2-aarch64-vars.fd`) and the firmware option ROMs (`pvgfb.rom` and `kosmfb.rom`, built by `mac/pvgfb/build.sh`, which the helpers job runs) in `Resources/qemu`, which a QEMU in the app finds beside itself;
 - `Frameworks/` goes to `Contents/Frameworks`: libraries QEMU needs.
 
 `sh mac/rmhost/build.sh --helpers FOLDER` puts `rmhost` in such a folder. QEMU needs the hypervisor entitlement and has its file; the graphics process needs no entitlement, so it has none in a signed build, and in an ad hoc build only the one that lets it load `libkosm_host.dylib`. `sh qemu/mac/build.sh`, `sh mac/build-pvg-host.sh` and `sh mac/build-kosm-host.sh` put QEMU, its libraries and firmware, the graphics process and its `libkosm_host.dylib` in such a folder too.

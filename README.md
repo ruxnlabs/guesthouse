@@ -32,7 +32,7 @@ Windows, Ubuntu, Android, and macOS guests running real 3D, compute, and hardwar
 | **Ubuntu guests** · `nvidia-smi`, CUDA, and Vulkan via `nvfwd` | **Windows 11 host** · RTX 5090 shared via Virtual Machine Platform |
 
 > [!NOTE]
-> **Early days.** Linux 0.19.1 is out, Windows 0.15.2 is a preview, and macOS has signed nightlies. NVIDIA cards work best, AMD is newer, Intel Arc is experimental, and Android / macOS guests on Linux are previews ([Android](docs/android.md), [macOS](docs/macos.md)). Tested GPUs and known limits live in [docs/card-support.md](docs/card-support.md).
+> **Early days.** Linux 0.19.1 is out, Windows 0.17.0 is a preview, and macOS has signed nightlies. NVIDIA cards work best, AMD is newer, Intel Arc is experimental, and Android / macOS guests on Linux are previews ([Android](docs/android.md), [macOS](docs/macos.md)). Tested GPUs and known limits live in [docs/card-support.md](docs/card-support.md).
 
 ## Install
 
@@ -62,7 +62,7 @@ curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos --dry-run
 ### macOS (Apple silicon Nightly Preview)
 
 - Install via `curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos` or download the signed and notarized nightly `.dmg` at [guesthouse.ruxn.com/#download](https://guesthouse.ruxn.com/#download).
-- Requires Apple silicon and macOS 27 (currently scoped to the `27.2.1` guard profile). Public nightlies do not bundle guest driver packages yet.
+- Requires Apple silicon and macOS 27 (currently scoped to the `27.2.1` guard profile). Windows and Linux guest driver packages are fetched automatically during install.
 - Uses undeclared classes from Apple's `ParavirtualizedGraphics` framework (matching QEMU's patch series), so macOS OS updates can break it. Not affiliated with Apple and not distributed through the App Store. See [docs/mac-host.md](docs/mac-host.md).
 
 ## What Guesthouse does
@@ -77,7 +77,7 @@ curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos --dry-run
 
 Each host builds on its own OS (no GPU required to compile or run unit tests):
 
-- **Linux** (Rust 1.95+, GPUI's build files for the app, GTK 4.16 / libadwaita 1.5 for the screen, patched QEMU in `qemu/` to run VMs):
+- **Linux** (Rust 1.95+, GPUI for the app, pure-Rust Wayland/X11/Vulkan without GTK for the screen, patched QEMU in `qemu/` to run VMs):
   ```sh
   cargo test
   cargo build -p guesthouse-screen && cargo run -p guesthouse-app
