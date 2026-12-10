@@ -211,6 +211,9 @@ pub struct Session<B, M> {
     /// Statistics have been refused once, which is worth saying once.
     /// The kinds of statistics refused so far, each said once in the log.
     pub(crate) statistics_refused: HashSet<Option<u32>>,
+    /// For each node a guest has asked about: the backend's last count of the time work ran on
+    /// it, and how much of an earlier count has gone with spaces that closed.
+    pub(crate) node_times: HashMap<u32, (u64, u64)>,
     /// Whether the log has said an allocation went to system memory, which it says once.
     pub(crate) spill_noted: bool,
     /// Command numbers that were answered as not supported, so that each is worth one warning.
@@ -328,6 +331,7 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
             rings_not_before: HashMap::new(),
             queues_made: 0,
             statistics_refused: HashSet::new(),
+            node_times: HashMap::new(),
             spill_noted: false,
             unknown_commands: HashSet::new(),
             copies_refused: 0,

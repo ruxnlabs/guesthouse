@@ -25,6 +25,7 @@ mod card_name;
 mod channel_order;
 mod copy_ib;
 mod device;
+mod engine_time;
 mod facts;
 mod fault;
 mod fence_ib;
@@ -106,7 +107,7 @@ use nodes::{Node, nodes};
 use run_wait::Patience;
 use screen_copy::{CopyPlan, PIXEL_BYTES};
 use sdma_copy::{EngineForm, LinearCopy, TiledCopy};
-use space_vm::{GuestFence, Origin, Ran, SpaceVm};
+use space_vm::{GuestFence, Origin, Ran, SpaceVm, own_work_failed};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -793,25 +794,6 @@ struct CopyOnCard {
     copy: StagingCopy,
 }
 
-/// What the daemon's own work on the card that didn't retire comes to, for the log.
-fn own_work_failed(ran: Ran) -> String {
-    match ran {
-        Ran::Retired => "it retired".into(),
-        Ran::Refused => "amdgpu kept saying try again".into(),
-        Ran::Hung => "it never finished".into(),
-        Ran::Faulted(fault) => format!(
-            "the daemon's own work on the card reached {:#x}, where nothing is mapped (fault status \
-             {:#x}), so it sends the card no more",
-            fault.address, fault.status
-        ),
-        Ran::Stopped(fault) => format!(
-            "the daemon's own work on the card reached {:#x} earlier, where nothing is mapped (fault \
-             status {:#x}), so it sends the card no more",
-            fault.address, fault.status
-        ),
-    }
-}
-
 /// The ranges a DMA copy of a tiled frame touches: a pixel of the tiled surface, as the engine takes
 /// any start inside it, and the rows it writes of the linear one.
 fn tiled_reaches(plan: &TiledCopy) -> [(u64, u64); 2] {
@@ -1086,6 +1068,12 @@ impl Backend for AmdBackend {
     fn card_memory_free(&self) -> Option<u64> {
         let own_memory = !self.device.info().is_apu;
         own_memory.then(|| info::read_vram_free(self.device.file()).ok()).flatten()
+    }
+
+    fn engine_time(&self, space: Option<SpaceId>, node: u32) -> Option<u64> {
+        let node = *nodes(&self.device.info().engines).get(node as usize)?;
+        let asked = self.spaces.iter().filter(|(id, _)| space.is_none_or(|space| space == **id));
+        engine_time::of_files(node.ip_type, asked.map(|(_, space)| space.vm.file()))
     }
 
     /// The kind is the swizzle mode the guest's surface descriptor gave, so a tiled surface gets a

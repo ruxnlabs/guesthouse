@@ -2,7 +2,11 @@
 //! refused, each kind said once.
 
 use super::*;
-use guesthouse_messages::statistics::{ADAPTER, PROCESS_SEGMENT, PROCESS_SEGMENT_GROUP, SEGMENT};
+use guesthouse_backend::SpaceId;
+use guesthouse_messages::statistics::{
+    ADAPTER, NODE, PROCESS_NODE, PROCESS_SEGMENT, PROCESS_SEGMENT_GROUP, SEGMENT,
+};
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 const OTHER: u32 = 0x4000_3000;
@@ -75,11 +79,48 @@ fn a_process_nothing_here_knows_is_refused() {
 #[test]
 fn the_other_kinds_are_refused_each_time_and_each_noted_once() {
     let mut session = session();
-    for kind in [5, 5, 6, 40] {
+    for kind in [7, 7, 8, 40] {
         assert_eq!(status_of(&ask(&mut session, kind, 0, 0)), Status::NOT_SUPPORTED.0);
     }
     // A message too short to name a kind is refused like the rest.
     let reply = send(&mut session, &message(Command::QueryStatistics, HEADER_SIZE));
     assert_eq!(status_of(&reply), Status::NOT_SUPPORTED.0);
-    assert_eq!(session.statistics_refused, HashSet::from([Some(5), Some(6), Some(40), None]));
+    assert_eq!(session.statistics_refused, HashSet::from([Some(7), Some(8), Some(40), None]));
+}
+
+#[test]
+fn a_node_s_time_is_every_process_s_and_a_process_s_is_its_own() {
+    let mut session = session();
+    session.guest_pids.insert(PROCESS, 100);
+    session.guest_pids.insert(OTHER, 200);
+    session.spaces.insert(PROCESS, SpaceId(1));
+    session.backend_mut().engine_times =
+        Some(HashMap::from([((SpaceId(1), 0), 5_000), ((SpaceId(2), 0), 3_000), ((SpaceId(1), 1), 700)]));
+    // The guest counts in ticks of 100 ns.
+    assert_eq!(u64_of(&ask(&mut session, NODE, 0, 0), 0), 80);
+    assert_eq!(u64_of(&ask(&mut session, PROCESS_NODE, 0, 0), 0), 50);
+    assert_eq!(u64_of(&ask(&mut session, PROCESS_NODE, u64::from(PROCESS), 1), 0), 7);
+    // A process with no address space has run nothing.
+    assert_eq!(u64_of(&ask(&mut session, PROCESS_NODE, u64::from(OTHER), 0), 0), 0);
+    let nodes = session.backend().facts().node_count;
+    assert_eq!(ask(&mut session, NODE, 0, nodes), Status::INVALID_PARAMETER.0.to_le_bytes());
+}
+
+#[test]
+fn a_node_s_time_does_not_go_back_when_a_process_ends() {
+    let mut session = session();
+    session.backend_mut().engine_times =
+        Some(HashMap::from([((SpaceId(1), 0), 5_000), ((SpaceId(2), 0), 3_000)]));
+    assert_eq!(u64_of(&ask(&mut session, NODE, 0, 0), 0), 80);
+    session.backend_mut().engine_times.as_mut().unwrap().remove(&(SpaceId(1), 0));
+    assert_eq!(u64_of(&ask(&mut session, NODE, 0, 0), 0), 80);
+    *session.backend_mut().engine_times.as_mut().unwrap().get_mut(&(SpaceId(2), 0)).unwrap() = 4_000;
+    assert_eq!(u64_of(&ask(&mut session, NODE, 0, 0), 0), 90);
+}
+
+#[test]
+fn a_card_that_keeps_no_count_of_running_time_refuses_the_node_kinds() {
+    let mut session = session();
+    assert_eq!(ask(&mut session, NODE, 0, 0), Status::NOT_SUPPORTED.0.to_le_bytes());
+    assert_eq!(ask(&mut session, PROCESS_NODE, 0, 0), Status::NOT_SUPPORTED.0.to_le_bytes());
 }

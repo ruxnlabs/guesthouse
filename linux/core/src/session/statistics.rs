@@ -1,6 +1,7 @@
 //! Statistics a guest asks for (`D3DKMT_QUERYSTATISTICS`). On real hardware the guest's graphics
 //! kernel keeps these itself. Here the memory lives on this side, so the kinds about memory are
-//! answered from the session's own books, and the rest are refused.
+//! answered from the session's own books, the time work has run on a node from the backend where
+//! it keeps count, and the rest are refused.
 //!
 //! The guest is shown two segments, as a Windows PC with one card has: the card's own memory, and
 //! system memory the card reaches. Each is a segment group of its own.
@@ -8,9 +9,9 @@
 use super::Session;
 use guesthouse_backend::{Backend, GuestMemory};
 use guesthouse_messages::statistics::{
-    ADAPTER, PROCESS_ADAPTER, PROCESS_SEGMENT, PROCESS_SEGMENT_GROUP, SEGMENT, SegmentUse, StatisticsQuery,
-    adapter_statistics, process_adapter_statistics, process_group_statistics, process_segment_statistics,
-    segment_statistics,
+    ADAPTER, NODE, PROCESS_ADAPTER, PROCESS_NODE, PROCESS_SEGMENT, PROCESS_SEGMENT_GROUP,
+    RUNNING_TIME_TICK_NANOS, SEGMENT, SegmentUse, StatisticsQuery, adapter_statistics, node_statistics,
+    process_adapter_statistics, process_group_statistics, process_segment_statistics, segment_statistics,
 };
 use guesthouse_messages::wire::put_u32;
 use guesthouse_messages::{MessageHeader, Status};
@@ -60,9 +61,40 @@ impl<B: Backend, M: GuestMemory> Session<B, M> {
                     process_group_statistics(segment.limit, segment.held, out);
                 }
             }
-            SEGMENT | PROCESS_SEGMENT | PROCESS_SEGMENT_GROUP => put_u32(out, Status::INVALID_PARAMETER.0),
+            NODE | PROCESS_NODE if query.index < nodes => self.node_time(message, &query, out),
+            SEGMENT | PROCESS_SEGMENT | PROCESS_SEGMENT_GROUP | NODE | PROCESS_NODE => {
+                put_u32(out, Status::INVALID_PARAMETER.0)
+            }
             _ => self.refuse_statistics(message, "that kind isn't kept here", out),
         }
+    }
+
+    /// How long work has run on a node: all of this guest's, or one process's.
+    fn node_time(&mut self, message: &[u8], query: &StatisticsQuery, out: &mut Vec<u8>) {
+        let node = query.index;
+        let Some(all) = self.backend.engine_time(None, node) else {
+            return self.refuse_statistics(message, "this card keeps no count of the time work runs", out);
+        };
+        if query.kind == NODE {
+            return node_statistics(self.node_time_kept(node, all) / RUNNING_TIME_TICK_NANOS, out);
+        }
+        let Some(process) = self.process_asked(message, query) else {
+            return self.refuse_statistics(message, "the process isn't one known here", out);
+        };
+        // A process with no address space has sent the card nothing.
+        let space = self.spaces.get(&process).copied();
+        let ran = space.and_then(|space| self.backend.engine_time(Some(space), node)).unwrap_or(0);
+        node_statistics(ran / RUNNING_TIME_TICK_NANOS, out);
+    }
+
+    /// A node's time with what ended processes ran still in it. The backend counts the spaces that
+    /// are open, so its sum drops when one closes, and a guest that saw time go backwards would
+    /// draw nonsense. What a drop took away is added back from then on.
+    fn node_time_kept(&mut self, node: u32, now: u64) -> u64 {
+        let (last, gone) = self.node_times.entry(node).or_insert((now, 0));
+        *gone = gone.saturating_add(last.saturating_sub(now));
+        *last = now;
+        now.saturating_add(*gone)
     }
 
     /// A segment as a whole, with its size, or one process's part of it, with the process's

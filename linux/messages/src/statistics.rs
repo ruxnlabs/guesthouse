@@ -17,8 +17,14 @@ pub const PROCESS_ADAPTER: u32 = 2;
 pub const SEGMENT: u32 = 3;
 /// What one process holds in one segment.
 pub const PROCESS_SEGMENT: u32 = 4;
+/// One node: how long work has run on it.
+pub const NODE: u32 = 5;
+/// How long one process's work has run on one node.
+pub const PROCESS_NODE: u32 = 6;
 /// One process's budget and use in a segment group: the card's memory, or system memory.
 pub const PROCESS_SEGMENT_GROUP: u32 = 9;
+/// The guest counts running time in these, as it does its own clock.
+pub const RUNNING_TIME_TICK_NANOS: u64 = 100;
 
 const KIND: usize = HEADER_SIZE;
 const PROCESS: usize = HEADER_SIZE + 0x10;
@@ -117,6 +123,13 @@ pub fn process_segment_statistics(held: u64, out: &mut Vec<u8>) {
     set_u64(&mut out[start..], RESULT, held);
 }
 
+/// How long work has run on a node, in the guest's ticks: a node's own answer, where this is the
+/// time of every process together, and a process's. Both start with it.
+pub fn node_statistics(running_ticks: u64, out: &mut Vec<u8>) {
+    let start = empty_result(out);
+    set_u64(&mut out[start..], RESULT, running_ticks);
+}
+
 /// A process's budget and use in a segment group.
 pub fn process_group_statistics(budget: u64, usage: u64, out: &mut Vec<u8>) {
     let start = empty_result(out);
@@ -159,6 +172,13 @@ mod tests {
         segment_statistics(&SegmentUse { shared: true, ..card }, &mut out);
         assert_eq!(u32_at(&out, 0x30), Ok(1));
         assert_eq!(u64_at(&out, 0x70), Ok(GROUP_NON_LOCAL));
+    }
+
+    #[test]
+    fn a_node_s_answer_starts_with_its_running_time() {
+        let mut out = Vec::new();
+        node_statistics(0x1234_5678_9ABC, &mut out);
+        assert_eq!((out.len(), u64_at(&out, 8)), (0x310, Ok(0x1234_5678_9ABC)));
     }
 
     #[test]

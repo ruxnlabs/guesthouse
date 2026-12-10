@@ -99,6 +99,14 @@ pub trait Backend: Sized {
         None
     }
 
+    /// How long work has run on a node so far, in nanoseconds, if the backend can tell: one address
+    /// space's work, or with no space named the work of every space this guest has open. A guest
+    /// program that asks how long a node has run gets this, and how busy the card is follows from
+    /// how it grows.
+    fn engine_time(&self, _space: Option<SpaceId>, _node: u32) -> Option<u64> {
+        None
+    }
+
     /// Lets the GPU reach host memory that is already mapped in this process.
     fn adopt_host_pages(&mut self, host_address: u64, size: u64) -> Result<MemoryId, BackendError>;
 

@@ -262,6 +262,25 @@ pub enum Ran {
     Stopped(Fault),
 }
 
+/// What the daemon's own work on the card that didn't retire comes to, for the log.
+pub fn own_work_failed(ran: Ran) -> String {
+    match ran {
+        Ran::Retired => "it retired".into(),
+        Ran::Refused => "amdgpu kept saying try again".into(),
+        Ran::Hung => "it never finished".into(),
+        Ran::Faulted(fault) => format!(
+            "the daemon's own work on the card reached {:#x}, where nothing is mapped (fault status \
+             {:#x}), so it sends the card no more",
+            fault.address, fault.status
+        ),
+        Ran::Stopped(fault) => format!(
+            "the daemon's own work on the card reached {:#x} earlier, where nothing is mapped (fault \
+             status {:#x}), so it sends the card no more",
+            fault.address, fault.status
+        ),
+    }
+}
+
 /// How sending the daemon's own work that waits for other runs went.
 #[derive(Debug)]
 pub enum Sent {
