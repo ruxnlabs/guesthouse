@@ -23,7 +23,7 @@ guesthouse-daemon.workspace = true
 guesthouse-frame-socket.workspace = true
 guesthouse-remote-view-core.workspace = true
 # Event loop (epoll) and Wayland integration.
-calloop = { version = "0.13", features = ["signals"] }
+calloop = { version = "0.14", features = ["signals"] }
 calloop-wayland-source = "0.3"
 # Wayland client and protocols (zero GTK/GLib).
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
