@@ -56,8 +56,8 @@ impl HostLayout {
 #[derive(Debug, PartialEq, Eq)]
 pub struct HostBranch {
     pub name: &'static str,
-    /// Exact versions that have been run.
-    pub tested_versions: &'static [&'static str],
+    /// The first version of the branch that has been run. Every later one of the branch has been too.
+    pub tested_from: &'static str,
 
     pub alloc_request: usize,
     pub alloc_request_status: usize,
@@ -100,7 +100,7 @@ pub struct HostBranch {
 /// Branch 615.
 pub const HOST_615: HostBranch = HostBranch {
     name: "615",
-    tested_versions: &["615.78.08"],
+    tested_from: "615.78.08",
     alloc_request: 32,
     alloc_request_status: 28,
     control_request: 32,
@@ -182,7 +182,7 @@ const ECC_STATUS_620: HostLayout = HostLayout { size: 1824, moves: &[(0, 0, 1640
 /// a reserved handle, and two controls grew. Everything else this backend uses has the same layout.
 pub const HOST_620: HostBranch = HostBranch {
     name: "620",
-    tested_versions: &["620.70.06"],
+    tested_from: "620",
     channel_group_params: 0x20,
     context_share_params: 0x10,
     guest_controls: &[
@@ -239,6 +239,37 @@ pub fn host_branch_of_version(version: &str) -> &str {
     version.split('.').next().unwrap_or(version)
 }
 
+impl HostBranch {
+    /// Whether a version of this branch has been run: the first one that was, or any after it.
+    pub fn tested(&self, version: &str) -> bool {
+        host_branch_of_version(version) == self.name && at_or_after(version, self.tested_from)
+    }
+}
+
+/// Whether a host version has been run, on whichever branch it is.
+pub fn host_version_tested(version: &str) -> bool {
+    host_branch(host_branch_of_version(version)).is_some_and(|branch| branch.tested(version))
+}
+
+/// The versions that have been run, in words for a person.
+pub fn tested_hosts() -> String {
+    let words = |branch: &&HostBranch| {
+        if branch.tested_from == branch.name {
+            format!("any {} driver", branch.name)
+        } else {
+            format!("{} or a later {} driver", branch.tested_from, branch.name)
+        }
+    };
+    BRANCHES.iter().map(words).collect::<Vec<_>>().join(", ")
+}
+
+/// Whether one dotted version is another or comes after it, number by number. `620.70.06` comes
+/// after `620`, and a version with a part that isn't a number comes after nothing.
+fn at_or_after(version: &str, first: &str) -> bool {
+    let numbers = |text: &str| text.split('.').map(|part| part.parse().ok()).collect::<Option<Vec<u32>>>();
+    numbers(version).zip(numbers(first)).is_some_and(|(version, first)| version >= first)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +277,16 @@ mod tests {
     #[test]
     fn a_version_names_its_branch() {
         assert_eq!(host_branch_of_version("615.78.08"), "615");
+    }
+
+    #[test]
+    fn a_branch_is_tested_from_its_first_run_version_on() {
+        assert!(HOST_615.tested("615.78.08") && HOST_615.tested("615.90.01") && HOST_615.tested("615.100.2"));
+        assert!(!HOST_615.tested("615.71.10") && !HOST_615.tested("615") && !HOST_615.tested("620.70.06"));
+        assert!(HOST_620.tested("620.70.06") && HOST_620.tested("620.1") && HOST_620.tested("620"));
+        assert!(!HOST_620.tested("615.78.08") && !HOST_620.tested("620.x") && !HOST_620.tested(""));
+        assert!(host_version_tested("620.99.01") && !host_version_tested("999.10.00"));
+        assert_eq!(tested_hosts(), "615.78.08 or a later 615 driver, any 620 driver");
     }
 
     #[test]

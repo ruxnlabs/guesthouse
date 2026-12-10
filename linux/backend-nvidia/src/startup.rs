@@ -40,7 +40,7 @@ pub fn survey_versions(host_version: &str, setup: &Setup) -> DriverSurvey {
         },
         host_branch_known: profile.is_some(),
         guest_branch_known: guest_branch(&setup.guest_branch).is_some(),
-        host_version_tested: profile.is_some_and(|profile| profile.tested_versions.contains(&host_version)),
+        host_version_tested: profile.is_some_and(|profile| profile.tested(host_version)),
         mixed_branches_tested: mix_tested(branch, &setup.guest_branch),
         card: if tested_card { CardLabel::Tested } else { CardLabel::Experimental },
     }
@@ -88,8 +88,8 @@ mod tests {
     }
 
     #[test]
-    fn another_point_release_runs_with_a_warning() {
-        let decision = decide_start(&survey_versions("615.80.01", &setup("32.0.16.1742")));
+    fn a_point_release_before_the_first_one_run_runs_with_a_warning() {
+        let decision = decide_start(&survey_versions("615.71.10", &setup("32.0.16.1742")));
         assert!(matches!(decision, StartDecision::RunWithWarning(_)));
     }
 
@@ -103,8 +103,10 @@ mod tests {
     fn branch_620_runs_a_617_guest() {
         let tested = decide_start(&survey_versions("620.70.06", &setup("32.0.16.1742")));
         assert_eq!(tested, StartDecision::Run);
-        let other = decide_start(&survey_versions("620.80.00", &setup("32.0.16.1742")));
-        assert!(matches!(other, StartDecision::RunWithWarning(_)), "{other:?}");
+        let later = decide_start(&survey_versions("620.80.00", &setup("32.0.16.1742")));
+        assert_eq!(later, StartDecision::Run, "every driver of 620 has been run");
+        let later = decide_start(&survey_versions("615.80.01", &setup("32.0.16.1742")));
+        assert_eq!(later, StartDecision::Run, "and every one of 615 from the first");
     }
 
     #[test]

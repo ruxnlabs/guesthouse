@@ -14,7 +14,7 @@ use crate::setup::intel::{intel_cards_on_i915, supported_intel_cards, xe_force_p
 use crate::setup::swtpm_profile::check_swtpm_profile;
 use crate::usb::sysfs_text;
 use crate::vm_args::on_path;
-use guesthouse_backend_nvidia::profile::BRANCHES;
+use guesthouse_backend_nvidia::profile::{BRANCHES, host_version_tested, tested_hosts};
 use rustix::fs::{Access, access};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -64,7 +64,7 @@ pub const AMD_NEEDS_NO_SETUP: &str = "This PC's card is AMD's, and it needs no s
 pub const INTEL_NEEDS_NO_SETUP: &str = "This PC's card is Intel's, and it needs no setup. Windows with GPU-PV runs \
                                         on it is experimental. Intel's \
                                         driver is asked for when you make a Windows machine.";
-/// The Linux drivers Windows has run on, newest first. The guest's graphics depend on the exact version.
+/// Linux drivers Windows has run on, newest first, to name to a person. `host_version_tested` has the rule.
 pub const TESTED_DRIVERS: [&str; 2] = ["620.70.06", "615.78.08"];
 /// What setup keeps of the installer, and room to swap it for a new copy.
 pub const DRIVER_ROOM_GIB: u64 = 4;
@@ -308,17 +308,13 @@ pub fn driver_warning(context: &Context) -> Option<String> {
     if version.is_empty() {
         return Some("The NVIDIA driver does not seem to be loaded on this PC.".to_owned());
     }
-    (!TESTED_DRIVERS.contains(&version.as_str())).then(|| {
+    (!host_version_tested(&version)).then(|| {
         format!(
             "This PC has NVIDIA driver {version}, and the VM was tested on {}. The guest's graphics depend \
-             on the exact version, so they may not work.",
-            tested_drivers()
+             on the driver's version, so they may not work.",
+            tested_hosts()
         )
     })
-}
-
-fn tested_drivers() -> String {
-    TESTED_DRIVERS.join(" and ")
 }
 
 /// Only a PC with an NVIDIA card is asked about NVIDIA's driver and tool.
@@ -341,16 +337,16 @@ fn check_host_driver(context: &Context) -> Check {
         let fix = format!("Install NVIDIA's driver {} for Linux and start this PC again.", TESTED_DRIVERS[0]);
         return Check::new(TITLE, CheckState::Failed, "The NVIDIA driver is not loaded.", fix);
     }
-    if TESTED_DRIVERS.contains(&version.as_str()) {
+    if host_version_tested(&version) {
         return Check::ok(TITLE, format!("{version}. Tested."));
     }
-    let tested = tested_drivers();
+    let tested = tested_hosts();
     Check::new(
         TITLE,
         CheckState::Warning,
         format!("{version}, and this was tested on {tested}."),
         format!(
-            "The guest's graphics depend on the exact version. Install {} if they fail.",
+            "The guest's graphics depend on the driver's version. Install {} if they fail.",
             TESTED_DRIVERS[0]
         ),
     )
@@ -842,7 +838,7 @@ mod tests {
         context.driver_version_file = scratch.path("nothing");
         assert_eq!(check_host_driver(&context).state, CheckState::Failed);
         assert!(driver_warning(&context).unwrap().contains("not seem to be loaded"));
-        for tested in TESTED_DRIVERS {
+        for tested in ["620.70.06", "620.99.01", "615.78.08", "615.90.01"] {
             context.driver_version_file = scratch.write("version", format!("{tested}\n"));
             assert_eq!(check_host_driver(&context).state, CheckState::Ok);
             assert_eq!(driver_warning(&context), None);
@@ -855,7 +851,7 @@ mod tests {
                 && found.fix.contains(TESTED_DRIVERS[0])
         );
         let warning = driver_warning(&context).unwrap();
-        assert!(warning.contains("600.1") && warning.contains("620.70.06 and 615.78.08"), "{warning}");
+        assert!(warning.contains("600.1") && warning.contains("any 620 driver"), "{warning}");
     }
 
     #[test]

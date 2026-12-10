@@ -14,6 +14,7 @@ pub use generation::{
 pub use guest::{AllocationLayout, ChannelObject, GUEST_617, GuestBranch, RecordLayout, guest_branch};
 pub use host::{
     BRANCHES, GuestControl, HOST_615, HOST_620, HostBranch, HostLayout, host_branch, host_branch_of_version,
+    host_version_tested, tested_hosts,
 };
 
 /// Pairs of (host branch, guest branch) that have been run together.

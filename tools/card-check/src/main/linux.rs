@@ -120,9 +120,7 @@ fn save(text: &str) {
 fn branch_of(host: &Host) -> (Option<&'static HostBranch>, Branch) {
     let profile = host_branch(host_branch_of_version(&host.version));
     let branch = match profile {
-        Some(profile) => {
-            Branch::Known { version_tested: profile.tested_versions.contains(&host.version.as_str()) }
-        }
+        Some(profile) => Branch::Known { version_tested: profile.tested(&host.version) },
         None => Branch::Unknown,
     };
     (profile, branch)

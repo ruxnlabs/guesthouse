@@ -33,9 +33,7 @@ fn card_check_text() -> String {
         Err(why) => return format!("{}\n", no_host_text(&why)),
     };
     let branch = match host_branch(host_branch_of_version(&host.version)) {
-        Some(profile) => {
-            Branch::Known { version_tested: profile.tested_versions.contains(&host.version.as_str()) }
-        }
+        Some(profile) => Branch::Known { version_tested: profile.tested(&host.version) },
         None => Branch::Unknown,
     };
     host_lines(&host, branch)
