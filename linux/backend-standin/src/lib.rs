@@ -441,7 +441,7 @@ impl Backend for StandIn {
         self.card_free
     }
 
-    fn engine_time(&self, space: Option<SpaceId>, node: u32) -> Option<u64> {
+    fn engine_time(&mut self, space: Option<SpaceId>, node: u32) -> Option<u64> {
         let times = self.engine_times.as_ref()?.iter();
         let asked = times.filter(|((of, on), _)| *on == node && space.is_none_or(|space| space == *of));
         Some(asked.map(|(_, time)| *time).sum())

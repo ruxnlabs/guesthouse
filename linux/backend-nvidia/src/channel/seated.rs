@@ -84,6 +84,7 @@ impl Channel {
             deferred_api: objects.deferred_api,
             compute: objects.compute,
             token: seated.token,
+            context_id: seated.context_id,
             ring_entries: place.ring_entries,
             setup_words,
             prelude_words: words.len() as u32,
@@ -196,6 +197,7 @@ struct Seated {
     channel: Handle,
     objects: Objects,
     token: u32,
+    context_id: u32,
 }
 
 impl Seated {
@@ -257,6 +259,7 @@ impl Seated {
         put64(&mut params, CHANNEL_PARAM_CONTROL_OFFSET, memories.control.1);
         put32(&mut params, CHANNEL_PARAM_ENGINE, ENGINE_GRAPHICS);
         let channel = device.alloc(group, generation.channel_class, &mut params)?;
+        let context_id = context_id_in(&params);
         made.push(channel);
 
         // Each class keeps the subchannel the guest's commands assume, whatever is left out.
@@ -284,6 +287,6 @@ impl Seated {
                 }
             }
         }
-        Ok(Self { group, share, channel, objects, token: u32::from_le_bytes(token) })
+        Ok(Self { group, share, channel, objects, token: u32::from_le_bytes(token), context_id })
     }
 }

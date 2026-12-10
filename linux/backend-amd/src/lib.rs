@@ -1070,7 +1070,7 @@ impl Backend for AmdBackend {
         own_memory.then(|| info::read_vram_free(self.device.file()).ok()).flatten()
     }
 
-    fn engine_time(&self, space: Option<SpaceId>, node: u32) -> Option<u64> {
+    fn engine_time(&mut self, space: Option<SpaceId>, node: u32) -> Option<u64> {
         let node = *nodes(&self.device.info().engines).get(node as usize)?;
         let asked = self.spaces.iter().filter(|(id, _)| space.is_none_or(|space| space == **id));
         engine_time::of_files(node.ip_type, asked.map(|(_, space)| space.vm.file()))

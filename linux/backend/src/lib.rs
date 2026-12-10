@@ -102,8 +102,8 @@ pub trait Backend: Sized {
     /// How long work has run on a node so far, in nanoseconds, if the backend can tell: one address
     /// space's work, or with no space named the work of every space this guest has open. A guest
     /// program that asks how long a node has run gets this, and how busy the card is follows from
-    /// how it grows.
-    fn engine_time(&self, _space: Option<SpaceId>, _node: u32) -> Option<u64> {
+    /// how it grows. A backend may have to read a log of the card's to tell, so this can change it.
+    fn engine_time(&mut self, _space: Option<SpaceId>, _node: u32) -> Option<u64> {
         None
     }
 

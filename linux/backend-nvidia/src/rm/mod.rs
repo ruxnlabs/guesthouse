@@ -140,6 +140,19 @@ pub trait Rm {
     /// The returned pointer stays valid until the RM client closes.
     fn map_memory(&mut self, subdevice: Handle, memory: Handle, size: usize) -> Result<*mut u8, RmError>;
 
+    /// Maps system memory this process may only read, which is what the RM asks of the memory it
+    /// writes its event records into. The pointer stays valid until the RM client closes. An RM
+    /// with no such memory is the default.
+    fn map_memory_read_only(
+        &mut self,
+        subdevice: Handle,
+        memory: Handle,
+        size: usize,
+    ) -> Result<*const u8, RmError> {
+        let _ = (subdevice, memory, size);
+        Err(RmError::System("this RM maps no memory to be read only".to_owned()))
+    }
+
     /// Tells the GPU a channel has new work. Needs [`Rm::map_doorbell`] first.
     fn ring_doorbell(&mut self, token: u32);
 

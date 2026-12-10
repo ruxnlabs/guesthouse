@@ -64,6 +64,9 @@ const CHANNEL_PARAM_SHARE: usize = 0x18;
 pub(crate) const CHANNEL_PARAM_CONTROL_MEMORY: usize = 0x24;
 pub(crate) const CHANNEL_PARAM_CONTROL_OFFSET: usize = 0x48;
 pub(crate) const CHANNEL_PARAM_ENGINE: usize = 0x88;
+/// The RM's own number for the channel, which it writes back: `cid` in `NV_CHANNEL_ALLOC_PARAMS`.
+/// The graphics engine's context switch log names a context by it.
+pub(crate) const CHANNEL_PARAM_CONTEXT_ID: usize = 0x8C;
 
 /// What a channel binds a software class with is not its class number but a number the RM gives
 /// the object, which this control tells.
@@ -116,6 +119,12 @@ const LATE_POOL: usize = PRELUDE + 0x800;
 
 fn put32(bytes: &mut [u8], at: usize, value: u32) {
     bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// What the RM wrote back as the channel's number, in the parameters the channel was made with.
+pub(crate) fn context_id_in(params: &[u8]) -> u32 {
+    let field = params.get(CHANNEL_PARAM_CONTEXT_ID..CHANNEL_PARAM_CONTEXT_ID + 4);
+    field.map_or(0, |field| u32::from_le_bytes(field.try_into().expect("four bytes")))
 }
 
 fn put64(bytes: &mut [u8], at: usize, value: u64) {
@@ -183,6 +192,8 @@ pub struct Channel {
     /// The compute object, which graphics channels have. The RM maps it as a SKED page.
     compute: Option<Handle>,
     token: u32,
+    /// The RM's number for the channel, or 0 where the driver gave none.
+    context_id: u32,
     ring_entries: u32,
     /// Words before the cache invalidate. Local memory setup stays out of the invalidate, so a
     /// later submission does not put the channel back to the pool it started with.
@@ -265,6 +276,7 @@ impl Channel {
             deferred_api: Option<Handle>,
             compute: Option<Handle>,
             token: u32,
+            cid: u32,
             bind_with: Vec<u32>,
         }
 
@@ -293,6 +305,7 @@ impl Channel {
             put64(&mut params, CHANNEL_PARAM_CONTROL_OFFSET, control_offset);
             put32(&mut params, CHANNEL_PARAM_ENGINE, engine_number);
             let channel = device.alloc(group, generation.channel_class, &mut params)?;
+            let cid = context_id_in(&params);
 
             let mut deferred_api = None;
             let mut compute = None;
@@ -322,11 +335,12 @@ impl Channel {
                 deferred_api,
                 compute,
                 token: u32::from_le_bytes(token),
+                cid,
                 bind_with,
             })
         })();
 
-        let ChannelHandles { group, channel, deferred_api, compute, token, bind_with } = match setup {
+        let ChannelHandles { group, channel, deferred_api, compute, token, cid, bind_with } = match setup {
             Ok(made) => made,
             Err(error) => {
                 if let Some(group) = group_made {
@@ -367,6 +381,7 @@ impl Channel {
             deferred_api,
             compute,
             token,
+            context_id: cid,
             ring_entries: place.ring_entries,
             setup_words,
             prelude_words: words.len() as u32,
@@ -527,6 +542,12 @@ impl Channel {
                 unsafe { std::ptr::read_volatile(slot.ptr.add(GP_GET).cast::<u32>()) }
             }
         }
+    }
+
+    /// The RM's number for the channel, which the context switch log knows it by. `None` from a
+    /// driver that gives none.
+    pub fn context_id(&self) -> Option<u32> {
+        (self.context_id != 0).then_some(self.context_id)
     }
 
     /// The channel's own handle, for anything that binds to the channel.

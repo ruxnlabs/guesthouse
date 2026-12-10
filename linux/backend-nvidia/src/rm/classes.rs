@@ -25,6 +25,12 @@ pub const CONTROL_DEFERRED_API: u32 = 0x5080_0103;
 /// Moves a channel to another ring. Meant to be deferred.
 pub const CONTROL_UPDATE_CHANNEL_INFO: u32 = 0x2080_1116;
 pub const CONTROL_GET_TIME: u32 = 0x2080_0403;
+/// The RM's event buffer (`cl90cd.h`): records the driver writes into memory its user only reads.
+pub const EVENT_BUFFER: u32 = 0x90CD;
+pub const CONTROL_EVENT_BUFFER_ENABLE: u32 = 0x90CD_0101;
+/// Sends this user's context switches on the graphics engine to an event buffer
+/// (`NV2080_CTRL_CMD_GR_FECS_BIND_EVTBUF_FOR_UID_V2`).
+pub const CONTROL_BIND_CONTEXT_SWITCHES: u32 = 0x2080_1238;
 pub const CONTROL_GET_GPU_ID: u32 = 0x2080_0142;
 pub const CONTROL_GET_PROBED_IDS: u32 = 0x0000_0214;
 pub const CONTROL_GET_ATTACHED_IDS: u32 = 0x0000_0201;

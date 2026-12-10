@@ -14,6 +14,7 @@ pub mod channel;
 mod context_room;
 mod depth;
 pub mod encode_sessions;
+mod engine_time;
 pub mod escape;
 #[cfg(any(test, feature = "fake-rm"))]
 pub mod fake_guest;
@@ -189,6 +190,8 @@ pub struct NvidiaBackend<R> {
     last_memory: Option<MemoryId>,
     /// The host's live readings, if it has any.
     sensors: Option<Box<dyn SnapshotReader>>,
+    /// How long each address space's work has had the graphics engine.
+    pub(crate) engine_time: engine_time::EngineTime,
 }
 
 impl<R: Rm> NvidiaBackend<R> {
@@ -318,6 +321,7 @@ impl<R: Rm> NvidiaBackend<R> {
             sked_pages: sked_page::SkedPages::default(),
             last_memory: None,
             sensors: None,
+            engine_time: engine_time::EngineTime::default(),
         })
     }
 
@@ -445,6 +449,12 @@ impl<R: Rm + OpenRm> Backend for NvidiaBackend<R> {
         Some(live.memory_total_bytes?.saturating_sub(live.memory_used_bytes?))
     }
 
+    fn engine_time(&mut self, space: Option<SpaceId>, node: u32) -> Option<u64> {
+        let live = self.sensors.as_ref().and_then(|sensors| sensors.latest());
+        let busy = live.and_then(|live| live.load_percent);
+        self.engine_time.ran(&mut self.device, busy, space, node)
+    }
+
     fn adopt_host_pages(&mut self, host_address: u64, size: u64) -> Result<MemoryId, BackendError> {
         let handle = self.device.alloc_host_pages(host_address, size).map_err(memory_error)?;
         let memory = MemoryId(u64::from(handle));
@@ -495,6 +505,7 @@ impl<R: Rm + OpenRm> Backend for NvidiaBackend<R> {
         self.ring_moves.forget_space(space);
         self.local_window.forget_space(space);
         self.sked_pages.forget_space(space);
+        self.engine_time.space_gone(space);
         if let Some(space) = self.spaces.remove(&space)
             && let Err(error) = self.device.destroy_address_space(&space)
         {

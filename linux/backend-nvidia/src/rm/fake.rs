@@ -9,8 +9,8 @@ use super::{
     STATUS_NOT_SUPPORTED, STATUS_OK,
 };
 use crate::channel::{
-    CHANNEL_PARAM_BUFFER, CHANNEL_PARAM_CONTROL_MEMORY, CHANNEL_PARAM_CONTROL_OFFSET, CHANNEL_PARAM_ENGINE,
-    CHANNEL_PARAM_RING, CHANNEL_PARAM_RING_ENTRIES,
+    CHANNEL_PARAM_BUFFER, CHANNEL_PARAM_CONTEXT_ID, CHANNEL_PARAM_CONTROL_MEMORY,
+    CHANNEL_PARAM_CONTROL_OFFSET, CHANNEL_PARAM_ENGINE, CHANNEL_PARAM_RING, CHANNEL_PARAM_RING_ENTRIES,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -19,6 +19,9 @@ use std::os::fd::{FromRawFd, OwnedFd};
 
 const FAKE_CLIENT: Handle = 0xC1D0_0001;
 const NO_GPU: u32 = u32::MAX;
+/// Every generation's channel class ends in 6F under a C0 byte: C46F, C56F, CA6F.
+const CHANNEL_CLASSES: u32 = 0xC06F;
+const CHANNEL_CLASS_MASK: u32 = 0xF0FF;
 
 /// A GPU the pretend RM knows. Its device instance and its device file's number are separate, as on
 /// a real PC, where the RM numbers GPUs in the order they were first set up.
@@ -93,6 +96,8 @@ pub struct FakeRm {
     host_pages: HashMap<Handle, u64>,
     cpu_maps: HashMap<Handle, crate::channel::Area>,
     next_token: u32,
+    /// The number the last channel made was given, as the RM numbers every channel it makes.
+    pub last_context_id: u32,
     /// What the RM has, and which device file this client opened.
     pub gpus: Vec<FakeGpu>,
     pub opened_minor: u32,
@@ -129,6 +134,7 @@ impl FakeRm {
             host_pages: HashMap::new(),
             cpu_maps: HashMap::new(),
             next_token: 0x100,
+            last_context_id: 0,
             gpus: vec![FakeGpu::only()],
             opened_minor: 0,
         }
@@ -287,6 +293,11 @@ impl FakeRm {
         }
     }
 
+    /// Memory this RM mapped for its user, for a test that plays the driver writing into it.
+    pub fn mapped_memory(&self, memory: Handle) -> Option<&crate::channel::Area> {
+        self.cpu_maps.get(&memory)
+    }
+
     /// A file in memory stands in for a dmabuf.
     fn new_export(size: u64) -> io::Result<File> {
         // SAFETY: the name is a valid string, and a new descriptor is ours alone.
@@ -324,6 +335,12 @@ impl Rm for FakeRm {
             return Ok(STATUS_NOT_SUPPORTED);
         }
         self.calls.push(Call::Alloc { parent, handle, class, params: params.to_vec() });
+        if class & CHANNEL_CLASS_MASK == CHANNEL_CLASSES
+            && let Some(field) = params.get_mut(CHANNEL_PARAM_CONTEXT_ID..CHANNEL_PARAM_CONTEXT_ID + 4)
+        {
+            self.last_context_id += 1;
+            field.copy_from_slice(&self.last_context_id.to_le_bytes());
+        }
         if class == DEVICE {
             let status = self.device_status(u32::from_le_bytes(params[..4].try_into().expect("four bytes")));
             if status != STATUS_OK {
@@ -437,6 +454,15 @@ impl Rm for FakeRm {
         self.cpu_maps.insert(memory, area);
         self.calls.push(Call::MapMemory { memory, size });
         Ok(ptr)
+    }
+
+    fn map_memory_read_only(
+        &mut self,
+        subdevice: Handle,
+        memory: Handle,
+        size: usize,
+    ) -> Result<*const u8, RmError> {
+        self.map_memory(subdevice, memory, size).map(<*mut u8>::cast_const)
     }
 
     fn ring_doorbell(&mut self, token: u32) {

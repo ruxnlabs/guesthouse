@@ -58,7 +58,7 @@ pub(crate) enum QueueChannel {
 }
 
 impl QueueChannel {
-    fn channel(&self) -> Option<&Channel> {
+    pub(crate) fn channel(&self) -> Option<&Channel> {
         match self {
             Self::Unusable => None,
             Self::Ring { channel, .. } => Some(channel),
@@ -440,6 +440,7 @@ impl<R: Rm> NvidiaBackend<R> {
                     queue.local_memory_tried = local_memory.is_some();
                     queue.channel = QueueChannel::Ring { channel, ring_address };
                     self.give_sked_page(work.queue);
+                    self.count_engine_time(work);
                 }
             }
             Err(error) => log::warn!("a channel failed: {error}"),
@@ -755,6 +756,7 @@ impl<R: Rm> NvidiaBackend<R> {
         let usable = matches!(queue.channel, QueueChannel::List(_));
         self.queues.insert(work.queue, queue);
         self.give_sked_page(work.queue);
+        self.count_engine_time(work);
         usable
     }
 
@@ -956,6 +958,7 @@ impl<R: Rm> NvidiaBackend<R> {
         self.local_window.forget(handle);
         self.pool_mirror.forget(handle);
         let Some(queue) = self.queues.remove(&handle) else { return };
+        self.engine_time.disown(queue.channel.channel().and_then(Channel::context_id));
         let Some(space) = self.spaces.get(&queue.space) else { return };
         let page_down = self.sked_pages.queue_closing(&mut self.device, queue.space, space, handle);
         if let Err(error) = queue.channel.close(&mut self.device, space) {

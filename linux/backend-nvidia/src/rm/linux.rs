@@ -28,6 +28,8 @@ const ESCAPE_CONTROL: u64 = 0x2A;
 const ESCAPE_ALLOC: u64 = 0x2B;
 const ESCAPE_ALLOC_MEMORY: u64 = 0x27;
 const ESCAPE_MAP_MEMORY: u64 = 0x4E;
+/// The flags word of the map request. Bit 0 asks for a mapping that is only read.
+const MAP_MEMORY_FLAGS: usize = 44;
 const ESCAPE_MAP_MEMORY_DMA: u64 = 0x57;
 const ESCAPE_UNMAP_MEMORY_DMA: u64 = 0x58;
 const ESCAPE_REGISTER_FD: u64 = 200 + 1;
@@ -228,22 +230,29 @@ impl LinuxRm {
         memory: Handle,
         size: usize,
         what: &str,
+        read_only: bool,
     ) -> Result<*mut u8, RmError> {
         let sizes = self.sizes;
-        let path = self.gpu_path.as_str();
+        // The kernel module maps a card's own memory through the card's file and system memory
+        // through the control file, and refuses the other way round. Read-only memory here is
+        // system memory.
+        let path = if read_only { CONTROL_DEVICE } else { self.gpu_path.as_str() };
         let file = OpenOptions::new().read(true).write(true).open(path);
         let file = file.map_err(|error| system(path, error))?;
-        self.register(&file)?;
+        if !read_only {
+            self.register(&file)?;
+        }
         let mut request = vec![0; sizes.map_memory_request];
         put32(&mut request, 0, self.client);
         put32(&mut request, 4, subdevice);
         put32(&mut request, 8, memory);
         put64(&mut request, 24, size as u64);
+        put32(&mut request, MAP_MEMORY_FLAGS, u32::from(read_only));
         put32(&mut request, sizes.map_memory_request_fd, file.as_raw_fd() as u32);
         ioctl(&self.control_file, ESCAPE_MAP_MEMORY, &mut request)?;
         let status = get32(&request, sizes.map_memory_request_status);
         RmError::check(|| format!("{what} map"), status)?;
-        let protection = libc::PROT_READ | libc::PROT_WRITE;
+        let protection = if read_only { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE };
         // SAFETY: the kernel picks the address, and the mapping stays until Drop or process end.
         let page =
             unsafe { libc::mmap(ptr::null_mut(), size, protection, libc::MAP_SHARED, file.as_raw_fd(), 0) };
@@ -336,7 +345,8 @@ impl Rm for LinuxRm {
         put32(&mut request, 0, self.client);
         put32(&mut request, 4, object);
         put32(&mut request, 8, command);
-        put64(&mut request, 16, aligned.address());
+        // The RM refuses a control whose parameters have an address and no length.
+        put64(&mut request, 16, if params.is_empty() { 0 } else { aligned.address() });
         put32(&mut request, 24, params.len() as u32);
         ioctl(&self.control_file, ESCAPE_CONTROL, &mut request)?;
         aligned.copy_back(params);
@@ -425,14 +435,25 @@ impl Rm for LinuxRm {
     }
 
     fn map_doorbell(&mut self, subdevice: Handle, usermode: Handle) -> Result<(), RmError> {
-        self.doorbell = self.map_cpu_region(subdevice, usermode, DOORBELL_MAP_SIZE, "doorbell")?;
+        self.doorbell = self.map_cpu_region(subdevice, usermode, DOORBELL_MAP_SIZE, "doorbell", false)?;
         Ok(())
     }
 
     fn map_memory(&mut self, subdevice: Handle, memory: Handle, size: usize) -> Result<*mut u8, RmError> {
-        let ptr = self.map_cpu_region(subdevice, memory, size, "memory")?;
+        let ptr = self.map_cpu_region(subdevice, memory, size, "memory", false)?;
         self.cpu_maps.push((ptr, size));
         Ok(ptr)
+    }
+
+    fn map_memory_read_only(
+        &mut self,
+        subdevice: Handle,
+        memory: Handle,
+        size: usize,
+    ) -> Result<*const u8, RmError> {
+        let ptr = self.map_cpu_region(subdevice, memory, size, "read-only memory", true)?;
+        self.cpu_maps.push((ptr, size));
+        Ok(ptr.cast_const())
     }
 
     fn ring_doorbell(&mut self, token: u32) {

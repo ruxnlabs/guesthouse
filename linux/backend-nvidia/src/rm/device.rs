@@ -39,6 +39,11 @@ const MEMORY_PARAM_ADDRESS_SPACE: usize = 0x6C;
 const MEMORY_FLAG_HANDLE_PROVIDED: u32 = 0x4000;
 /// `NVOS32_ATTR_LOCATION_PCI`, which system memory asks for by name.
 const MEMORY_ATTR_LOCATION_PCI: u32 = 1 << 25;
+/// `NVOS32_ATTR2_PROTECTION_USER_READ_ONLY`, in the second attribute word.
+const MEMORY_ATTR2_USER_READ_ONLY: u32 = 1 << 22;
+/// `NVOS32_ATTR_COHERENCY_CACHED`: memory the CPU reads through its caches. Without it every read
+/// goes to the memory itself. Seen: 2,000 event records read in 0.9 ms, and in 0.02 ms with it.
+const MEMORY_ATTR_CACHED: u32 = 1 << 29;
 /// Memory for a depth surface, which the RM gives the depth kind its attributes' packing calls for.
 const MEMORY_TYPE_DEPTH: u32 = 1;
 /// Virtual, at a fixed address, with the handle provided, and lazily. Without lazily the page tables
@@ -277,6 +282,18 @@ impl<R: Rm> Device<R> {
         put_u32(&mut params, MEMORY_PARAM_OWNER, MEMORY_OWNER);
         put_u32(&mut params, MEMORY_PARAM_FLAGS, MEMORY_FLAG_HANDLE_PROVIDED);
         put_u32(&mut params, MEMORY_PARAM_ATTRIBUTES, MEMORY_ATTR_LOCATION_PCI);
+        put_u64(&mut params, MEMORY_PARAM_SIZE, size);
+        self.alloc(self.device, MEMORY_SYSTEM, &mut params)
+    }
+
+    /// The same, which its user may only read. The RM writes its event records into memory of
+    /// this kind and no other when the client isn't the kernel.
+    pub fn alloc_sysmem_read_only(&mut self, size: u64) -> Result<Handle, RmError> {
+        let mut params = vec![0; self.sizes.memory_params];
+        put_u32(&mut params, MEMORY_PARAM_OWNER, MEMORY_OWNER);
+        put_u32(&mut params, MEMORY_PARAM_FLAGS, MEMORY_FLAG_HANDLE_PROVIDED);
+        put_u32(&mut params, MEMORY_PARAM_ATTRIBUTES, MEMORY_ATTR_LOCATION_PCI | MEMORY_ATTR_CACHED);
+        put_u32(&mut params, MEMORY_PARAM_ATTRIBUTES + 4, MEMORY_ATTR2_USER_READ_ONLY);
         put_u64(&mut params, MEMORY_PARAM_SIZE, size);
         self.alloc(self.device, MEMORY_SYSTEM, &mut params)
     }
