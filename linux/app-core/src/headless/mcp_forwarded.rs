@@ -59,6 +59,17 @@ struct Buffer {
     modifier: u64,
 }
 
+/// Why a screenshot got no frame of the guest's desktop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum NoFrame {
+    /// The guest has shown none: its desktop is not up, and QEMU's console is its screen.
+    NoDesktop,
+    /// The guest took each newest slot back before it could be held. Asking again is the answer.
+    Changing,
+    /// A frame is there in a layout this can't read, which is named.
+    Unreadable(String),
+}
+
 pub(super) struct ForwardedScreen {
     socket: UnixStream,
     shared: File,
@@ -138,8 +149,8 @@ impl ForwardedScreen {
         }
     }
 
-    /// The newest frame, or why there is none: no desktop yet, or a layout this can't read.
-    pub fn grab(&mut self) -> Result<RawFrame, String> {
+    /// The newest frame, or why there is none.
+    pub fn grab(&mut self) -> Result<RawFrame, NoFrame> {
         self.receive();
         // The buffers follow the connection by a moment. A guest with a desktop sends them at once.
         let deadline = Instant::now() + BUFFERS_WAIT;
@@ -151,27 +162,30 @@ impl ForwardedScreen {
             let latest = self.read_word(LATEST);
             let slot = (latest & 0xFF) as usize;
             let Some(buffer) = self.buffers.get(slot).and_then(Option::as_ref) else {
-                return Err("the guest has shown no frame yet".into());
+                return Err(NoFrame::NoDesktop);
             };
-            // Held, the guest writes elsewhere. One it had already claimed is given up and tried again.
+            // Held, the guest writes elsewhere. As the viewer takes a frame: a slot that is held,
+            // not claimed, and still the newest just after the hold stays as it is until it is let
+            // go, however long the read takes and whatever the guest shows meanwhile. Asking after
+            // the read whether it was still the newest refused every frame of a screen that was
+            // changing (2026-12-10: QEMU's console came back for a desktop in the middle of a paste).
             self.hold(1 << slot);
-            let claimed = self.read_word(CLAIMED) >> slot & 1 == 1;
-            let read = if claimed { None } else { Some(read_buffer(buffer)) };
-            let unchanged = self.read_word(LATEST) == latest;
+            let ours = self.read_word(CLAIMED) >> slot & 1 == 0 && self.read_word(LATEST) == latest;
+            let read = ours.then(|| read_buffer(buffer));
             self.hold(0);
             match read {
-                Some(Ok(pixels)) if unchanged => {
+                Some(Ok(pixels)) => {
                     let sequence = u32::try_from(latest >> 8).unwrap_or(u32::MAX);
                     let stride = buffer.width as usize * BYTES_A_PIXEL;
                     let format =
                         if buffer.fourcc == ARGB8888 { PixelFormat::Bgra8 } else { PixelFormat::Bgrx8 };
                     return Ok(RawFrame::new(pixels, buffer.width, buffer.height, stride, format, sequence));
                 }
-                Some(Err(error)) => return Err(error),
-                _ => {}
+                Some(Err(error)) => return Err(NoFrame::Unreadable(error)),
+                None => {}
             }
         }
-        Err("the guest's frames changed faster than one could be read".into())
+        Err(NoFrame::Changing)
     }
 }
 
