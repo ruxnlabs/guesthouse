@@ -479,7 +479,7 @@ impl AmdBackend {
             Ok(space_vm::Sent::Refused) => return None,
             Ok(space_vm::Sent::Stopped(fault)) => return Some(Err(own_work_failed(Ran::Stopped(fault)))),
             Err(error) => {
-                handover_failed(&error);
+                screen_copy::handover_failed(&error);
                 return None;
             }
         };
@@ -784,20 +784,6 @@ impl AmdBackend {
     }
 }
 
-/// Logs that a copy couldn't be left to the card to start, which then waits for its frame the old
-/// way. Once as a warning, as it means every copy may take that way; after that at debug.
-fn handover_failed(error: &dyn std::fmt::Display) {
-    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let level = match WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        false => log::Level::Warn,
-        true => log::Level::Debug,
-    };
-    log::log!(
-        level,
-        "a copy to the screen waits for its frame on the message thread, as the card can't: {error}"
-    );
-}
-
 /// A copy to the screen left on the card when the wait for it ended.
 #[derive(Debug)]
 struct CopyOnCard {
@@ -1093,6 +1079,13 @@ impl Backend for AmdBackend {
 
     fn facts(&self) -> &AdapterFacts {
         &self.facts
+    }
+
+    /// A card with memory of its own says what is free of it. An APU's is a small carve-out with
+    /// the rest in system RAM, so what is free of the carve-out says nothing of the guest's room.
+    fn card_memory_free(&self) -> Option<u64> {
+        let own_memory = !self.device.info().is_apu;
+        own_memory.then(|| info::read_vram_free(self.device.file()).ok()).flatten()
     }
 
     /// The kind is the swizzle mode the guest's surface descriptor gave, so a tiled surface gets a
@@ -1746,7 +1739,7 @@ impl Backend for AmdBackend {
                 self.spaces.values().find_map(|space| match space.vm.sync_files_reaching(fence, value) {
                     Ok(found) => found,
                     Err(error) => {
-                        handover_failed(&error);
+                        screen_copy::handover_failed(&error);
                         None
                     }
                 });

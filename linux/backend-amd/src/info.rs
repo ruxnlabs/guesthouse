@@ -107,6 +107,8 @@ const BITMAP_SIDE: usize = 4;
 // field is its total size.
 const MEMORY_INFO_SIZE: usize = 96;
 const MEM_VRAM_TOTAL: usize = 0;
+const MEM_VRAM_USABLE: usize = 8;
+const MEM_VRAM_USED: usize = 16;
 const MEM_VISIBLE_VRAM_TOTAL: usize = 32;
 const MEM_GTT_TOTAL: usize = 64;
 
@@ -438,6 +440,19 @@ fn read_details(
     }
 }
 
+/// How much of the card's own video memory is free now: what amdgpu can use of it, less what is in
+/// use by every program on the host. amdgpu moves what doesn't fit to system memory by itself, so a
+/// full card slows down and refuses nothing, and this is how anyone learns it is filling.
+pub fn read_vram_free(file: &impl AsRawFd) -> io::Result<u64> {
+    let mut mem = [0u8; MEMORY_INFO_SIZE];
+    query(file, MEMORY, &mut mem)?;
+    Ok(vram_free(&mem))
+}
+
+fn vram_free(mem: &[u8]) -> u64 {
+    get64(mem, MEM_VRAM_USABLE).saturating_sub(get64(mem, MEM_VRAM_USED))
+}
+
 /// Reads everything the backend needs about the card. One INFO call per structure. The PCI device's
 /// sysfs folder, if given, supplies the little INFO doesn't.
 pub fn read_device_info(file: &impl AsRawFd, device_folder: Option<&Path>) -> io::Result<DeviceInfo> {
@@ -509,8 +524,23 @@ fn ticks_to_nanoseconds(ticks: u64, counter_freq_khz: u32) -> u64 {
 }
 
 #[cfg(test)]
-mod clock_tests {
-    use super::{counter_hertz, ticks_to_nanoseconds};
+mod tests {
+    use super::{
+        MEM_VRAM_TOTAL, MEM_VRAM_USABLE, MEM_VRAM_USED, MEMORY_INFO_SIZE, counter_hertz,
+        ticks_to_nanoseconds, vram_free,
+    };
+
+    #[test]
+    fn free_video_memory_is_what_is_usable_less_what_is_used() {
+        let mut mem = [0u8; MEMORY_INFO_SIZE];
+        mem[MEM_VRAM_TOTAL..MEM_VRAM_TOTAL + 8].copy_from_slice(&(16u64 << 30).to_le_bytes());
+        mem[MEM_VRAM_USABLE..MEM_VRAM_USABLE + 8].copy_from_slice(&(15u64 << 30).to_le_bytes());
+        mem[MEM_VRAM_USED..MEM_VRAM_USED + 8].copy_from_slice(&(9u64 << 30).to_le_bytes());
+        assert_eq!(vram_free(&mem), 6 << 30);
+        // A reading taken while memory moves can say more is used than is usable.
+        mem[MEM_VRAM_USED..MEM_VRAM_USED + 8].copy_from_slice(&(17u64 << 30).to_le_bytes());
+        assert_eq!(vram_free(&mem), 0);
+    }
 
     #[test]
     fn the_counter_rate_is_in_hertz_and_never_zero() {

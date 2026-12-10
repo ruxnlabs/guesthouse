@@ -21,6 +21,20 @@ impl AmdBackend {
     }
 }
 
+/// Logs that a copy couldn't be left to the card to start, which then waits for its frame the old
+/// way. Once as a warning, as it means every copy may take that way; after that at debug.
+pub(crate) fn handover_failed(error: &dyn std::fmt::Display) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let level = match WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        false => log::Level::Warn,
+        true => log::Level::Debug,
+    };
+    log::log!(
+        level,
+        "a copy to the screen waits for its frame on the message thread, as the card can't: {error}"
+    );
+}
+
 /// The bytes of one pixel of every format this copy takes.
 pub const PIXEL_BYTES: u64 = 4;
 
