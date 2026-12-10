@@ -36,7 +36,7 @@ impl Key {
             off: is_off(&entry.status),
             disk: size_file(machine).to_owned(),
             extra: machine.extra_disks.iter().map(|disk| disk.path.clone()).collect(),
-            drives: machine.drives.iter().map(|drive| drive.id.clone()).collect(),
+            drives: machine.drives.iter().map(|drive| drive.title()).collect(),
             throwaway: machine.throwaway,
         }
     }

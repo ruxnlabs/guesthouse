@@ -101,6 +101,17 @@ pub struct DriveRowVm {
     pub subtitle: String,
     /// This user can't open it: Give Access shows the one step that needs root.
     pub needs_access: bool,
+    /// The partitions of it the guest has, when not the whole drive.
+    pub partitions: Vec<DrivePartitionVm>,
+}
+
+/// One partition of a drive the guest has.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrivePartitionVm {
+    /// Its GUID in the drive's table.
+    pub uuid: String,
+    /// Its number, size and what's on it, or its GUID while the PC hasn't been looked at.
+    pub title: String,
 }
 
 /// A drive of this PC, as Add Drive offers it.
@@ -109,6 +120,18 @@ pub struct OfferedDriveVm {
     pub id: String,
     pub title: String,
     /// Its id, "Removable", and why it can't be given.
+    pub subtitle: String,
+    pub can_pick: bool,
+    /// Its partitions, each of which can be given alone.
+    pub partitions: Vec<OfferedPartitionVm>,
+}
+
+/// A partition of a drive of this PC, as Add Drive offers it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OfferedPartitionVm {
+    pub uuid: String,
+    pub title: String,
+    /// Its name on this PC, and why it can't be given.
     pub subtitle: String,
     pub can_pick: bool,
 }
@@ -232,7 +255,16 @@ pub enum StorageAction {
     /// Reads this PC's drives and offers them.
     AddDrive,
     PickDrive(String),
+    /// One partition of a drive, beside any others of it the machine has.
+    PickPartition {
+        drive: String,
+        partition: String,
+    },
     RemoveDrive(String),
+    RemovePartition {
+        drive: String,
+        partition: String,
+    },
     GiveAccess(String),
     /// Opens the question for a snapshot's name.
     TakeSnapshot,

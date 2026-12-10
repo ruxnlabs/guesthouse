@@ -348,3 +348,73 @@ fn the_report_token_and_share_choosers_have_the_gtk_apps_words() {
     let folder = words(&mut app, UiAction::Network(NetworkAction::ChooseFolder));
     assert_eq!(folder, (Some("Choose a Folder to Share".to_owned()), None));
 }
+
+#[test]
+fn partitions_of_a_drive_are_added_one_at_a_time_shown_under_it_and_taken_out_alone() {
+    use guesthouse_app_core::host_drives::{HostDrive, HostPartition};
+    use guesthouse_app_core::machine::Drive;
+    const DRIVE: &str = "nvme-Some_SSD_1";
+    const ESP: &str = "5f0c3a52-61d4-4b8e-9a0c-1d2e3f405162";
+    const WINDOWS: &str = "a3c1e7d0-2b44-4f6e-8d1a-9c0b7e6f5a41";
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    app.tab = TabId::Storage;
+    let pick =
+        |partition: &str| StorageAction::PickPartition { drive: DRIVE.into(), partition: partition.into() };
+    act(&mut app, storage(pick(ESP)));
+    run_jobs(&mut app);
+    act(&mut app, storage(pick(WINDOWS)));
+    run_jobs(&mut app);
+    let both = Drive::partitions(DRIVE, vec![ESP.into(), WINDOWS.into()]);
+    assert_eq!(load(&app.context, "w11").unwrap().drives, [both], "one drive, one disk in the guest");
+
+    // As a read of this PC would find it: the drive, its partitions, and that this user can't open them.
+    let partition = |uuid: &str, number, name: &str| HostPartition {
+        uuid: uuid.into(),
+        kernel_name: format!("nvme0n1p{number}"),
+        number,
+        bytes: 104_857_600,
+        name: name.into(),
+        filesystem: String::new(),
+        label: String::new(),
+        gpt: true,
+        in_use: None,
+    };
+    let host = HostDrive {
+        id: DRIVE.into(),
+        kernel_name: "nvme0n1".into(),
+        bytes: 2_000_000_000_000,
+        model: "Some SSD".into(),
+        removable: false,
+        in_use: Some("/ is mounted from nvme0n1p5".into()),
+        serial: "S1".into(),
+        partitions: vec![partition(ESP, 1, "EFI"), partition(WINDOWS, 3, "Windows")],
+    };
+    let read = Read { listed: vec![host], closed: [DRIVE.to_owned()].into(), ..Read::default() };
+    app.areas.storage.reads.insert("w11".into(), read);
+    let model = crate::view_model::build(&app);
+    let row = &area(&model, 0).drives.as_ref().unwrap().drives[0];
+    let titles: Vec<&str> = row.partitions.iter().map(|part| part.title.as_str()).collect();
+    assert_eq!(titles, ["Partition 1, 105 MB, EFI", "Partition 3, 105 MB, Windows"]);
+    assert!(row.needs_access);
+
+    // Give Access gives the chosen partitions, not the drive this PC runs from.
+    let model = act(&mut app, storage(StorageAction::GiveAccess(DRIVE.into())));
+    let Some(StorageAsk::DriveAccess { body, command }) = area(&model, 0).asking.clone() else {
+        panic!("no access question")
+    };
+    assert!(body.contains("the chosen partitions of"), "{body}");
+    assert!(command.contains(&format!("70-guesthouse-partition-{ESP}.rules")), "{command}");
+    assert!(command.contains(&format!("ID_PART_ENTRY_UUID=={WINDOWS}")) || command.contains(WINDOWS));
+    assert!(!command.contains("DEVTYPE}==\"disk\""), "{command}");
+    act(&mut app, storage(StorageAction::Cancel));
+
+    let remove =
+        |partition: &str| StorageAction::RemovePartition { drive: DRIVE.into(), partition: partition.into() };
+    act(&mut app, storage(remove(ESP)));
+    run_jobs(&mut app);
+    assert_eq!(load(&app.context, "w11").unwrap().drives, [Drive::partitions(DRIVE, vec![WINDOWS.into()])]);
+    act(&mut app, storage(remove(WINDOWS)));
+    run_jobs(&mut app);
+    assert!(load(&app.context, "w11").unwrap().drives.is_empty(), "never the whole drive");
+}

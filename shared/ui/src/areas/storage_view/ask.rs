@@ -122,8 +122,11 @@ pub(super) fn remove_disk(path: &str, cx: &PageCx) -> Div {
 
 /// The drives of this PC, each with Add where it can be given.
 pub(super) fn add_drive(offered: Option<&[OfferedDriveVm]>, cx: &PageCx) -> Div {
-    let mut frame =
-        frame("Add a Drive", "Drives this PC is using, and ones another machine has, can't be given.", cx);
+    let mut frame = frame(
+        "Add a Drive",
+        "A whole drive, or one partition of it at a time. What this PC is using, and what another machine has, can't be given.",
+        cx,
+    );
     match offered {
         None => {
             frame =
@@ -142,6 +145,21 @@ pub(super) fn add_drive(offered: Option<&[OfferedDriveVm]>, cx: &PageCx) -> Div 
                 );
                 frame =
                     frame.child(setting_row(&drive.title, &drive.subtitle, pick.into_any_element(), cx.p));
+                for (m, part) in drive.partitions.iter().enumerate() {
+                    let pick = button(
+                        cx,
+                        format!("st-pick-part-{n}-{m}"),
+                        "Add",
+                        BtnKind::Secondary,
+                        part.can_pick,
+                        StorageAction::PickPartition {
+                            drive: drive.id.clone(),
+                            partition: part.uuid.clone(),
+                        },
+                    );
+                    let row = setting_row(&part.title, &part.subtitle, pick.into_any_element(), cx.p);
+                    frame = frame.child(row.pl(px(20.0)));
+                }
             }
         }
     }

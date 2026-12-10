@@ -3,7 +3,7 @@
 use super::*;
 use crate::host_drives::partitions::tests::{DISK, ESP, LINUX, WINDOWS, pc_with_a_gpt_disk};
 use crate::host_drives::tests::running;
-use crate::host_drives::{add_drive, drive_problems, why_partition_not_offered};
+use crate::host_drives::{add_drive, drive_problems, remove_partition, why_partition_not_offered};
 use crate::machine::load;
 use crate::testing::Scratch;
 
@@ -101,6 +101,10 @@ fn more_partitions_of_a_drive_join_those_the_machine_has_as_one_disk() {
     add_drive(&context, &mut machine, Drive::partitions(DISK, vec![ESP.into(), LINUX.into()])).unwrap();
     let drives = load(&context, "win").unwrap().drives;
     assert_eq!(drives, [Drive::partitions(DISK, vec![LINUX.into(), ESP.into()])]);
+    let host = &crate::host_drives::host_drives(&context)[0];
+    let others = crate::host_drives::OtherMachines::read(&context, &machine);
+    let whole = crate::host_drives::why_not_offered(host, &machine, &others).unwrap();
+    assert_eq!(whole, "This machine has some of its partitions. Remove them to give all of it.");
     let twice =
         Machine { drives: vec![drives[0].clone(), Drive::partitions(DISK, vec![WINDOWS.into()])], ..machine };
     assert!(
@@ -153,4 +157,19 @@ fn a_whole_drive_is_written_as_before_and_partitions_only_when_given() {
         problems.iter().any(|problem| problem.contains(&format!("partition {ESP} of {DISK} is given twice"))),
         "{problems:?}"
     );
+}
+
+#[test]
+fn a_partition_is_taken_out_alone_and_the_drive_with_its_last() {
+    let scratch = Scratch::new();
+    let (context, mut machine) = pc_and_machine(&scratch, "win");
+    add_drive(&context, &mut machine, Drive::partitions(DISK, vec![ESP.into(), LINUX.into()])).unwrap();
+    add_drive(&context, &mut machine, Drive::new("ata-Other_Disk")).unwrap();
+    remove_partition(&context, &mut machine, DISK, ESP).unwrap();
+    let drives = load(&context, "win").unwrap().drives;
+    assert_eq!(drives, [Drive::partitions(DISK, vec![LINUX.into()]), Drive::new("ata-Other_Disk")]);
+    remove_partition(&context, &mut machine, DISK, LINUX).unwrap();
+    assert_eq!(load(&context, "win").unwrap().drives, [Drive::new("ata-Other_Disk")], "not the whole drive");
+    remove_partition(&context, &mut machine, "ata-Other_Disk", ESP).unwrap();
+    assert_eq!(load(&context, "win").unwrap().drives, [Drive::new("ata-Other_Disk")], "a whole drive stays");
 }

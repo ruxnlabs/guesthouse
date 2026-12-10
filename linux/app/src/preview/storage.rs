@@ -6,15 +6,17 @@ use super::Stage;
 use crate::actions::storage::{Read, taken_text};
 
 use crate::app::App;
-use guesthouse_app_core::host_drives::HostDrive;
+use guesthouse_app_core::host_drives::{HostDrive, HostPartition};
 use guesthouse_app_core::machine::{Drive, ExtraDisk};
 use guesthouse_app_core::snapshots::Snapshot;
 use guesthouse_app_core::tasks::{State, Status};
 use guesthouse_ui::TabId;
-use guesthouse_ui::areas::storage::{OfferedDriveVm, StorageAsk};
+use guesthouse_ui::areas::storage::{OfferedDriveVm, OfferedPartitionVm, StorageAsk};
 
 const EXTRA: &str = "/var/lib/guesthouse-vms/w11/disk-2.qcow2";
 const DRIVE: &str = "nvme-Samsung_SSD_990_PRO_2TB_S7KHNJ0X123456";
+const ESP: &str = "5f0c3a52-61d4-4b8e-9a0c-1d2e3f405162";
+const WINDOWS: &str = "a3c1e7d0-2b44-4f6e-8d1a-9c0b7e6f5a41";
 
 pub const STAGES: &[Stage] = &[
     ("storage", |app| {
@@ -52,15 +54,41 @@ pub const STAGES: &[Stage] = &[
                 title: "WDC WD40EFRX, 4.0 TB".into(),
                 subtitle: "ata-WDC_WD40EFRX-68N32N0_WD-WCC7K1234567".into(),
                 can_pick: true,
+                partitions: Vec::new(),
             },
             OfferedDriveVm {
                 id: "nvme-WD_BLACK_SN850X_1TB".into(),
                 title: "WD_BLACK SN850X, 1.0 TB".into(),
-                subtitle: "nvme-WD_BLACK_SN850X_1TB\nThis PC is using it: / is mounted from it.".into(),
+                subtitle: "nvme-WD_BLACK_SN850X_1TB\nIn use, as / is mounted from nvme0n1p5.".into(),
                 can_pick: false,
+                partitions: vec![
+                    offered_partition(
+                        "Partition 1, 105 MB, EFI system partition, vfat",
+                        "nvme0n1p1",
+                        Some("In use, as nvme0n1p1 is mounted at /boot."),
+                    ),
+                    offered_partition("Partition 2, 16 MB, Microsoft reserved partition", "nvme0n1p2", None),
+                    offered_partition(
+                        "Partition 3, 499 GB, Windows, Basic data partition, ntfs",
+                        "nvme0n1p3",
+                        None,
+                    ),
+                    offered_partition(
+                        "Partition 5, 500 GB, ext4",
+                        "nvme0n1p5",
+                        Some("In use, as nvme0n1p5 is mounted at /."),
+                    ),
+                ],
             },
         ];
         app.areas.storage.asking = Some(("w11".into(), StorageAsk::AddDrive { offered: Some(offered) }));
+    }),
+    ("storage-partitions", |app| {
+        app.tab = TabId::Storage;
+        made_up(app);
+        if let Some(entry) = app.entry_mut("w11") {
+            entry.machine.drives = vec![Drive::partitions(DRIVE, vec![ESP.into(), WINDOWS.into()])];
+        }
     }),
     ("storage-overview", |app| {
         made_up(app);
@@ -118,9 +146,35 @@ fn made_up(app: &mut App) {
             removable: false,
             in_use: None,
             serial: "S7KHNJ0X123456".into(),
+            partitions: vec![
+                partition(ESP, 1, 104_857_600, "EFI system partition", "vfat"),
+                partition(WINDOWS, 3, 1_999_000_000_000, "Basic data partition", "ntfs"),
+            ],
         }],
         closed: [DRIVE.to_owned()].into(),
         ..Read::default()
     };
     app.areas.storage.reads.insert("w11".into(), read);
+}
+
+fn offered_partition(title: &str, kernel_name: &str, why: Option<&str>) -> OfferedPartitionVm {
+    let mut subtitle = kernel_name.to_owned();
+    if let Some(why) = why {
+        subtitle = format!("{subtitle}\n{why}");
+    }
+    OfferedPartitionVm { uuid: kernel_name.into(), title: title.into(), subtitle, can_pick: why.is_none() }
+}
+
+fn partition(uuid: &str, number: u32, bytes: u64, name: &str, filesystem: &str) -> HostPartition {
+    HostPartition {
+        uuid: uuid.into(),
+        kernel_name: format!("nvme1n1p{number}"),
+        number,
+        bytes,
+        name: name.into(),
+        filesystem: filesystem.into(),
+        label: String::new(),
+        gpt: true,
+        in_use: None,
+    }
 }

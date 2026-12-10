@@ -172,10 +172,12 @@ fn drives_card(
                 StorageAction::GiveAccess(id),
             )
         });
+        // On a drive the guest has some partitions of, its own Remove takes them all.
+        let remove_label = if drive.partitions.is_empty() { "Remove" } else { "Remove All" };
         let remove = button(
             cx,
             format!("st-drive-remove-{n}"),
-            "Remove",
+            remove_label,
             BtnKind::Ghost,
             true,
             StorageAction::RemoveDrive(drive.id.clone()),
@@ -186,6 +188,17 @@ fn drives_card(
             buttons(access.into_iter().chain([remove])),
             cx.p,
         ));
+        for (m, part) in drive.partitions.iter().enumerate() {
+            let remove = button(
+                cx,
+                format!("st-part-remove-{n}-{m}"),
+                "Remove",
+                BtnKind::Ghost,
+                true,
+                StorageAction::RemovePartition { drive: drive.id.clone(), partition: part.uuid.clone() },
+            );
+            card = card.child(setting_row(&part.title, &part.uuid, buttons([remove]), cx.p).pl(px(20.0)));
+        }
     }
     match asking {
         Some(StorageAsk::AddDrive { offered }) => card.child(ask::add_drive(offered.as_deref(), cx)),
@@ -365,8 +378,10 @@ pub(crate) fn strong(text: &str, cx: &PageCx) -> Div {
 /// GTK's info texts for the Storage page's groups and the risky-change snapshot.
 const SNAPSHOTS_HELP: &str = "Snapshots live inside the disk file, which grows as the guest changes what they hold. \
                               One keeps the disk and the firmware settings as they were.";
-const DRIVES_HELP: &str = "Whole disks of this PC. The guest can read and write all of one, and this PC can't use it \
-                           while the machine runs. Changes apply the next time the VM starts.";
+const DRIVES_HELP: &str = "Disks of this PC, whole or some of their partitions. The guest can read and write what it \
+                           has, and this PC can't use that while the machine runs. Partitions of one drive go to the \
+                           guest as one disk with only those on it, in their places. Changes apply the next time the \
+                           VM starts.";
 const DISKS_HELP: &str = "Additional virtual disks kept as qcow2 files. Up to 3 extra disks (including host drives) \
                           can be attached. Snapshots and Throwaway apply to the main disk only.";
 const AUTO_NOTE: &str = "Before a start that changes Windows in a way it might not come back from, Guesthouse takes \

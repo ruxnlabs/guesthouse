@@ -19,12 +19,15 @@ use guesthouse_app_core::extra_disks::{
     add_virtual_disk, attach_virtual_disk, grow_virtual_disk, mount_iso, remove_virtual_disk,
 };
 use guesthouse_app_core::host_drives::{
-    OtherMachines, add_drive, host_drives, remove_drive, why_not_offered,
+    OtherMachines, add_drive, host_drives, partitions_access_command, remove_drive, remove_partition,
+    why_not_offered, why_partition_not_offered,
 };
 use guesthouse_app_core::library::eject;
 use guesthouse_app_core::machine::{Drive, Machine, load};
 use guesthouse_app_core::tasks::launch;
-use guesthouse_ui::areas::storage::{OfferedDriveVm, StorageAction, StorageAsk, StorageField};
+use guesthouse_ui::areas::storage::{
+    OfferedDriveVm, OfferedPartitionVm, StorageAction, StorageAsk, StorageField,
+};
 use guesthouse_ui::{FileFilter, PathKind};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -148,10 +151,21 @@ pub fn act(app: &mut App, action: StorageAction) {
                 add_drive(context, machine, Drive::new(drive))
             });
         }
+        StorageAction::PickPartition { drive, partition } => {
+            app.areas.storage.asking = None;
+            change(app, &id, "add partition", move |context, machine| {
+                add_drive(context, machine, Drive::partitions(drive, vec![partition]))
+            });
+        }
         StorageAction::RemoveDrive(drive) => {
             change(app, &id, "remove drive", move |context, machine| remove_drive(context, machine, &drive));
         }
-        StorageAction::GiveAccess(drive) => give_access(app, &id, &drive),
+        StorageAction::RemovePartition { drive, partition } => {
+            change(app, &id, "remove partition", move |context, machine| {
+                remove_partition(context, machine, &drive, &partition)
+            });
+        }
+        StorageAction::GiveAccess(drive) => give_access(app, &machine, &drive),
         StorageAction::TakeSnapshot => ask(app, &id, StorageAsk::TakeSnapshot { name: String::new() }),
         StorageAction::AskGoBack(tag) => {
             let Some((snapshot, when)) = find_snapshot(read, &tag) else { return };
@@ -283,29 +297,52 @@ fn offered(context: &Context, machine: &Machine) -> Vec<OfferedDriveVm> {
                 lines.push("Removable".to_owned());
             }
             lines.extend(reason.clone());
+            let partitions = drive
+                .partitions
+                .iter()
+                .map(|part| {
+                    let reason = why_partition_not_offered(drive, part, machine, &others);
+                    let mut lines = vec![part.kernel_name.clone()];
+                    lines.extend(reason.clone());
+                    OfferedPartitionVm {
+                        uuid: part.uuid.clone(),
+                        title: part.title(),
+                        subtitle: lines.join("\n"),
+                        can_pick: reason.is_none(),
+                    }
+                })
+                .collect();
             OfferedDriveVm {
                 id: drive.id.clone(),
                 title: drive.title(),
                 subtitle: lines.join("\n"),
                 can_pick: reason.is_none(),
+                partitions,
             }
         })
         .collect()
 }
 
-fn give_access(app: &mut App, id: &str, drive: &str) {
+fn give_access(app: &mut App, machine: &Machine, drive: &str) {
+    let id = &machine.id;
     let Some(host) =
         app.areas.storage.reads.get(id).and_then(|read| read.listed.iter().find(|host| host.id == drive))
     else {
         return;
     };
-    match host.access_command() {
+    let given = machine.drives.iter().find(|given| given.id == drive && !given.partitions.is_empty());
+    let (what, command) = match given {
+        Some(given) => {
+            (format!("the chosen partitions of {}", host.title()), partitions_access_command(given))
+        }
+        None => (host.title(), host.access_command()),
+    };
+    match command {
         Ok(command) => {
             let body = format!(
-                "This user cannot open {}. Run this once in a terminal, then start the machine again. It gives \
-                 this drive to your user alone, until the rule is taken out, which uninstall.sh offers. After this, \
-                 every program of yours can read and write this drive, not only the VM.",
-                host.title()
+                "This user cannot open {what}. Run this once in a terminal, then start the machine again. It \
+                 gives them to your user alone, until the rule is taken out, which uninstall.sh offers. After \
+                 this, every program of yours can read and write them, not only the VM."
             );
             ask(app, id, StorageAsk::DriveAccess { body, command });
         }

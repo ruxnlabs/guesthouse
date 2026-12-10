@@ -427,6 +427,20 @@ pub fn remove_drive(context: &Context, machine: &mut Machine, id: &str) -> Resul
     machine.save(context)
 }
 
+/// Takes one partition out of those the machine has of drive `id`, and the drive with its last one.
+pub fn remove_partition(context: &Context, machine: &mut Machine, id: &str, partition: &str) -> Result<()> {
+    let has = |drive: &Drive| drive.id == id && drive.partitions.iter().any(|part| part == partition);
+    if let Some(at) = machine.drives.iter().position(has) {
+        let drive = &mut machine.drives[at];
+        drive.partitions.retain(|part| part != partition);
+        // An entry with none left would be the whole drive.
+        if drive.partitions.is_empty() {
+            machine.drives.remove(at);
+        }
+    }
+    machine.save(context)
+}
+
 /// The machine's drives, opened by the app for QEMU. A jailed QEMU can't open one itself, and with the
 /// drive open and exclusive the host can't mount it while the machine runs.
 #[derive(Debug, Default)]

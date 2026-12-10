@@ -11,8 +11,8 @@ use guesthouse_app_core::extra_disks::{can_have_extra_disks, can_mount_iso};
 use guesthouse_app_core::guest_driver_store::BEHIND;
 use guesthouse_app_core::machine::{Kind, MAX_DRIVES, Machine};
 use guesthouse_ui::areas::storage::{
-    AutoSnapshotVm, CopiesVm, DiscVm, DiskVm, DriveRowVm, DrivesVm, ExtraDiskVm, ExtraDisksVm, SnapshotRowVm,
-    SnapshotsVm, StorageArea,
+    AutoSnapshotVm, CopiesVm, DiscVm, DiskVm, DrivePartitionVm, DriveRowVm, DrivesVm, ExtraDiskVm,
+    ExtraDisksVm, SnapshotRowVm, SnapshotsVm, StorageArea,
 };
 use std::path::Path;
 
@@ -22,7 +22,7 @@ const DISKS_SHORT: &str =
 const DISKS_OFF_ONLY: &str = "Shut the VM down to change virtual disks.";
 const DISKS_INSTALLING: &str = "Virtual disks can be added once the install finishes.";
 const AT_MOST: &str = "A machine can have 3 drives at most.";
-const DRIVES_SHORT: &str = "Whole disks, for the guest alone";
+const DRIVES_SHORT: &str = "Disks or their partitions, for the guest alone";
 const DRIVES_INSTALLING: &str = "Drives can be added once Windows is installed.";
 const DRIVES_NEXT_START: &str = "Changes apply the next time the VM starts.";
 const SNAPSHOTS_SHORT: &str = "Kept inside the disk file";
@@ -129,11 +129,22 @@ fn drives(entry: &Entry, read: Option<&Read>, unstarted: bool) -> DrivesVm {
             let host = read.and_then(|read| read.listed.iter().find(|host| host.id == drive.id));
             let mut lines = vec![drive.id.clone()];
             lines.extend(read.and_then(|read| read.notes.get(&drive.id).cloned()));
+            let partitions = drive
+                .partitions
+                .iter()
+                .map(|uuid| DrivePartitionVm {
+                    uuid: uuid.clone(),
+                    title: host
+                        .and_then(|host| host.partitions.iter().find(|part| &part.uuid == uuid))
+                        .map_or_else(|| uuid.clone(), |part| part.title()),
+                })
+                .collect();
             DriveRowVm {
                 id: drive.id.clone(),
                 title: host.map_or_else(|| drive.id.clone(), |host| host.title()),
                 subtitle: lines.join("\n"),
                 needs_access: read.is_some_and(|read| read.closed.contains(&drive.id)),
+                partitions,
             }
         })
         .collect();

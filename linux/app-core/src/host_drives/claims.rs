@@ -101,6 +101,10 @@ fn in_use_note(reason: Option<&str>) -> Option<String> {
 /// Why a drive can't be added beside this machine's disk, if it can't: the host has it, this machine
 /// has it, or another has it as [`claimant`] says.
 pub fn why_not_offered(drive: &HostDrive, machine: &Machine, others: &OtherMachines) -> Option<String> {
+    let some = |theirs: &Drive| theirs.id == drive.id && !theirs.partitions.is_empty();
+    if machine.drives.iter().any(some) {
+        return Some("This machine has some of its partitions. Remove them to give all of it.".to_owned());
+    }
     let whole = Drive::new(&drive.id);
     why_not_given(&whole, machine, others).or_else(|| in_use_note(drive.in_use.as_deref()))
 }
