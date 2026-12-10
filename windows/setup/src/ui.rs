@@ -5,8 +5,7 @@ use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use gpui::{
-    AppContext, Application, Context, IntoElement, Render, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, px,
+    AppContext, Context, IntoElement, Render, TitlebarOptions, Window, WindowBounds, WindowOptions, px,
 };
 use guesthouse_ui::setup;
 pub use guesthouse_ui::setup::{Row, State};
@@ -100,13 +99,13 @@ pub fn run(args: &crate::Args) -> i32 {
 fn launch_window(start: Start) {
     let title = if start.ctx.mode == Mode::Uninstall { "Remove Guesthouse" } else { "Guesthouse setup" };
 
-    Application::new().run(move |cx| {
+    gpui_platform::application().run(move |cx| {
         let (display_id, bounds) =
             window_placement::centered_window_bounds(gpui::Size::new(px(720.0), px(680.0)), cx);
         let backdrop = guesthouse_ui::theme::window_background(BackdropMode::FrostedGlass);
         let initial = start.clone();
 
-        cx.open_window(
+        let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -119,7 +118,7 @@ fn launch_window(start: Start) {
                 window_min_size: Some(gpui::Size::new(px(560.0), px(520.0))),
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 window.set_window_title(title);
                 window_placement::place_window_centered_on_cursor_monitor(window, 720.0, 680.0);
 
@@ -139,8 +138,16 @@ fn launch_window(start: Start) {
                 });
                 view
             },
-        )
-        .expect("open Guesthouse setup window");
+        );
+        // GPUI opens the window in a task of its own: whether one opened is known when that ends.
+        cx.spawn(async move |cx| {
+            if let Err(error) = opening.await {
+                log::say(&format!("pages: the window can't open: {error:#}"));
+                EXIT.store(EXIT_FAILED, Ordering::SeqCst);
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
         cx.activate(true);
     });
 }
