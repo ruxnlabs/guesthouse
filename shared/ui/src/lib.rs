@@ -350,9 +350,14 @@ pub fn run_window(launch: WindowLaunch) {
                     view
                 },
             );
-        // GPUI opens the window in a task of its own. One that can't open ends the app as before.
+        // GPUI opens the window in a task of its own, and picks its GPU then. Where none can draw
+        // the window it answers with an error, and the app ends saying why, as `check_window` did
+        // when it asked for a device itself.
         cx.spawn(async move |_| {
-            opening.await.expect("open Guesthouse GPUI window");
+            if let Err(err) = opening.await {
+                eprintln!("The window can't open: {}", NoWindow::NoVulkan(format!("{err:#}")));
+                std::process::exit(1);
+            }
         })
         .detach();
 
