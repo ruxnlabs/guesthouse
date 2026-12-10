@@ -85,6 +85,8 @@ impl Facts {
 pub fn collect(context: &Context, request: &Request, found: &mut Collection) {
     let mut facts = Facts(Vec::new());
     facts.add("Guesthouse", crate::updates::VERSION);
+    // The version is the release's even in a build made after it, so the commit says which build ran.
+    facts.add("Build", guesthouse_daemon::BUILD_ID);
     let installed = if context.paths.guest_files_in_program() { "a release" } else { "a build of the repo" };
     facts.add("Installed as", installed);
 

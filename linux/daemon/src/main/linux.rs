@@ -21,6 +21,9 @@ pub fn main() -> ExitCode {
         Ok(slot) => slot,
         Err(error) => return fail("", error),
     };
+    // Which build this is, so a log says what ran without the version, which a build after a release
+    // shares with it.
+    log::info!("build {} of guesthouse {}", guesthouse_daemon_shell::BUILD_ID, env!("CARGO_PKG_VERSION"));
     let project = env::args_os().nth(1).map_or_else(|| PathBuf::from("."), PathBuf::from);
     match serve(slot, project) {
         Ok(()) => ExitCode::SUCCESS,

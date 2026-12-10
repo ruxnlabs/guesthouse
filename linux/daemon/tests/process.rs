@@ -47,6 +47,7 @@ mod linux {
 
     /// The log lines with each one's wall clock taken out, after checking it has one, as the clock is the
     /// time of day. A line with no level, like a refusal, is left as it is.
+    #[cfg(all(feature = "stand-in", not(any(feature = "nvidia", feature = "amd", feature = "intel"))))]
     fn plain(text: &str) -> String {
         let mut out = String::new();
         for line in text.split_inclusive('\n') {
@@ -58,6 +59,10 @@ mod linux {
             let shape: String =
                 rest.chars().take(13).map(|c| if c.is_ascii_digit() { 'd' } else { c }).collect();
             assert_eq!(shape, "dd:dd:dd.ddd ", "{line}");
+            // The build's line says which build ran, which no test can know.
+            if rest[13..].starts_with("build ") || rest[13..].contains("] build ") {
+                continue;
+            }
             out.push_str(level);
             out.push_str(&rest[13..]);
         }
@@ -313,7 +318,7 @@ mod linux {
             let ram = ("GUESTHOUSE_RAM_FILE", folder.join("ram").into_os_string());
             let output = run(&[project.to_str().unwrap()], &[(ram.0, &ram.1)]);
             assert_eq!(
-                stderr(&output),
+                super::plain(stderr(&output)),
                 "GUESTHOUSE_RAM_FILE is set, and GUESTHOUSE_WINDOW_FILE is not. The guest's memory is two files, so \
                  set both or neither.\n"
             );

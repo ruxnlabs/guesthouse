@@ -617,9 +617,9 @@ mod tests {
     }
 
     #[test]
-    fn a_line_has_its_level_then_the_time_in_milliseconds() {
-        let line = timed_line(Duration::from_millis(123_456), Level::Debug, "wait on gpu");
-        assert_eq!(line, "DEBUG [  123.456] wait on gpu");
+    fn a_line_has_its_level_then_the_clock_then_the_time_in_milliseconds() {
+        let line = timed_line("00:00:00.000", Duration::from_millis(123_456), Level::Debug, "wait on gpu");
+        assert_eq!(line, "DEBUG 00:00:00.000 [  123.456] wait on gpu");
     }
 
     #[test]
@@ -702,10 +702,10 @@ mod tests {
 
     #[test]
     fn times_line_up_from_the_start_to_hours_in() {
-        let early = timed_line(Duration::from_millis(5_010), Level::Error, "queue");
-        assert_eq!(early, "ERROR [    5.010] queue");
-        let late = timed_line(Duration::from_secs(36_000), Level::Info, "queue");
-        assert_eq!(late, "INFO  [36000.000] queue");
+        let early = timed_line("01:02:03.004", Duration::from_millis(5_010), Level::Error, "queue");
+        assert_eq!(early, "ERROR 01:02:03.004 [    5.010] queue");
+        let late = timed_line("01:02:03.004", Duration::from_secs(36_000), Level::Info, "queue");
+        assert_eq!(late, "INFO  01:02:03.004 [36000.000] queue");
         assert_eq!(early.find(']'), late.find(']'));
     }
 }
