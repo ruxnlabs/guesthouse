@@ -1,0 +1,278 @@
+//! The frame socket as `mcp-screen` reads it: the newest frame always in hand.
+//!
+//! The daemon gives a viewer five slots and skips a frame when none is free, so a reader that only
+//! looks when asked for a screenshot finds the five frames that followed its last look, and nothing
+//! since (2026-12-09: each screenshot showed the screen as it was just after the one before). A
+//! thread therefore reads the socket all the time, as a viewer does: it keeps the newest frame and
+//! gives every older one back at once, so no frame is ever skipped for want of a slot.
+
+use guesthouse_frame_socket::{Format, Frame, FrameSocket, Hello, Message, Packet, Release, SOCKET_NAME};
+use guesthouse_mcp_core::encode::PixelFormat;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const LINEAR: u64 = 0;
+const XR24: u32 = u32::from_le_bytes(*b"XR24");
+const AR24: u32 = u32::from_le_bytes(*b"AR24");
+/// How long the first frame of a ring gets to come. A still screen sends one as soon as the ring is
+/// made, so this is only waited out when there is no picture at all.
+const FIRST_FRAME_WAIT: Duration = Duration::from_millis(1500);
+
+pub(super) struct RawFrame {
+    pub pixels: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub format: PixelFormat,
+    pub sequence: u32,
+    /// The ring it was read from. A frame of an older ring is not the screen any more.
+    generation: u32,
+}
+
+pub(super) enum GrabError {
+    /// The daemon has gone, or another viewer took this one's place.
+    Closed,
+    /// No picture came in time, or the one that came couldn't be read.
+    Transient,
+}
+
+#[derive(Default)]
+struct Held {
+    slots: Vec<File>,
+    slot_size: u64,
+    generation: u32,
+    latest: Option<Frame>,
+    closed: bool,
+}
+
+struct Shared {
+    socket: FrameSocket,
+    held: Mutex<Held>,
+    arrived: Condvar,
+}
+
+impl Shared {
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sent with `held` locked, so the reader's releases and a screenshot's never interleave.
+    fn release(&self, frame: Frame) {
+        let release = Release { generation: frame.generation, slot: frame.slot };
+        let _ = self.socket.send(&Message::Release(release), &[]);
+    }
+
+    fn read_until_closed(&self) {
+        loop {
+            let packet = self.socket.receive();
+            let mut held = self.held();
+            match packet {
+                Ok(Some(Packet { message: Message::Ring(ring), fds })) => {
+                    if let Some(old) = held.latest.take() {
+                        self.release(old);
+                    }
+                    held.slots = fds.into_iter().map(File::from).collect();
+                    held.slot_size = ring.size;
+                    held.generation = ring.generation;
+                }
+                Ok(Some(Packet { message: Message::Frame(frame), .. })) => {
+                    if frame.generation != held.generation {
+                        continue;
+                    }
+                    if let Some(older) = held.latest.replace(frame) {
+                        self.release(older);
+                    }
+                    self.arrived.notify_all();
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    held.closed = true;
+                    self.arrived.notify_all();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct FrameClient {
+    shared: Arc<Shared>,
+    last_frame: Option<RawFrame>,
+}
+
+impl Drop for FrameClient {
+    fn drop(&mut self) {
+        // Wakes the reader, which holds the other reference and ends on the closed socket.
+        let _ = rustix::net::shutdown(&self.shared.socket, rustix::net::Shutdown::Both);
+    }
+}
+
+impl FrameClient {
+    pub fn connect(run_folder: &Path) -> Option<Self> {
+        let socket = FrameSocket::connect(&run_folder.join(SOCKET_NAME)).ok()?;
+        let hello = Hello {
+            formats: vec![
+                Format { fourcc: XR24, modifier: LINEAR },
+                Format { fourcc: AR24, modifier: LINEAR },
+            ],
+            refresh_millihertz: 60_000,
+            peak_nits: 0,
+            wants_memory: true,
+        };
+        socket.send(&Message::Hello(hello), &[]).ok()?;
+        let shared = Arc::new(Shared { socket, held: Mutex::default(), arrived: Condvar::new() });
+        let reader = shared.clone();
+        thread::Builder::new().name("mcp-frames".into()).spawn(move || reader.read_until_closed()).ok()?;
+        Some(Self { shared, last_frame: None })
+    }
+
+    /// The screen as it is now: the newest frame, or the last one read if nothing has changed since.
+    pub fn grab(&mut self) -> Result<&RawFrame, GrabError> {
+        let deadline = Instant::now() + FIRST_FRAME_WAIT;
+        let mut held = self.shared.held();
+        loop {
+            if held.closed {
+                return Err(GrabError::Closed);
+            }
+            let cached = self.last_frame.as_ref().is_some_and(|last| last.generation == held.generation);
+            if held.latest.is_some() || cached {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(GrabError::Transient);
+            }
+            held = self.shared.arrived.wait_timeout(held, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        if let Some(frame) = held.latest.take() {
+            let read = read_slot(&held, frame);
+            self.shared.release(frame);
+            self.last_frame = Some(read.map_err(|_| GrabError::Transient)?);
+        }
+        drop(held);
+        self.last_frame.as_ref().ok_or(GrabError::Transient)
+    }
+}
+
+fn read_slot(held: &Held, frame: Frame) -> Result<RawFrame, String> {
+    let desc = frame.descriptor;
+    if !desc.fits(held.slot_size) {
+        return Err("frame descriptor exceeds slot bounds".into());
+    }
+    let format = match desc.format.fourcc {
+        XR24 => PixelFormat::Bgrx8,
+        AR24 => PixelFormat::Bgra8,
+        other => return Err(format!("unsupported fourcc {other:#x}")),
+    };
+    let file = held.slots.get(frame.slot as usize).ok_or_else(|| "frame slot index out of range".to_owned())?;
+    let total = usize::try_from(desc.stride)
+        .ok()
+        .and_then(|stride| stride.checked_mul(desc.height as usize))
+        .ok_or_else(|| "frame buffer overflow".to_owned())?;
+    let mut pixels = vec![0u8; total];
+    file.read_exact_at(&mut pixels, desc.offset).map_err(|e| format!("read memfd: {e}"))?;
+    Ok(RawFrame {
+        pixels,
+        width: desc.width,
+        height: desc.height,
+        stride: desc.stride as usize,
+        format,
+        sequence: u32::try_from(frame.sequence).unwrap_or(u32::MAX),
+        generation: frame.generation,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Scratch;
+    use guesthouse_frame_socket::{Colour, Descriptor, FrameListener, Ring, sized_buffer};
+    use std::io::Write;
+    use std::os::fd::AsFd;
+
+    const DESC: Descriptor = Descriptor {
+        width: 2,
+        height: 2,
+        stride: 8,
+        offset: 0,
+        format: Format { fourcc: XR24, modifier: LINEAR },
+        colour: Colour::SRGB,
+    };
+
+    fn slot_of(byte: u8) -> File {
+        let mut slot = File::from(sized_buffer("slot", 16).unwrap());
+        slot.write_all(&[byte; 16]).unwrap();
+        slot
+    }
+
+    fn frame(generation: u32, slot: u32, sequence: u64) -> Message {
+        Message::Frame(Frame { generation, slot, sequence, descriptor: DESC })
+    }
+
+    fn next_release(server: &FrameSocket) -> Release {
+        match server.receive().unwrap().unwrap().message {
+            Message::Release(release) => release,
+            other => panic!("expected a release, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_newest_frame_is_read_and_every_older_one_given_back_unasked() {
+        let scratch = Scratch::new();
+        let listener = FrameListener::bind(&scratch.path(SOCKET_NAME)).unwrap();
+        let mut client = FrameClient::connect(scratch.root()).unwrap();
+        let server = listener.accept().unwrap();
+        let Packet { message: Message::Hello(hello), .. } = server.receive().unwrap().unwrap() else {
+            panic!("expected hello");
+        };
+        assert!(hello.wants_memory);
+
+        let slots: Vec<File> = (0..5).map(slot_of).collect();
+        let fds: Vec<_> = slots.iter().map(AsFd::as_fd).collect();
+        server.send(&Message::Ring(Ring { generation: 1, slots: 5, size: 16 }), &fds).unwrap();
+        // A full ring's worth and more, with no screenshot asked for: the reader gives back every
+        // slot but the newest, so the daemon is never without a free one.
+        for (sequence, slot) in [(11, 0), (12, 1), (13, 2), (14, 3)] {
+            server.send(&frame(1, slot, sequence), &[]).unwrap();
+        }
+        for slot in 0..3 {
+            assert_eq!(next_release(&server), Release { generation: 1, slot });
+        }
+
+        let newest = client.grab().ok().unwrap();
+        assert_eq!((newest.width, newest.height, newest.sequence), (2, 2, 14));
+        assert_eq!(&newest.pixels[..4], &[3; 4]);
+        assert_eq!(next_release(&server), Release { generation: 1, slot: 3 });
+
+        // Nothing new: the screen hasn't changed, and the same picture is the answer.
+        assert_eq!(client.grab().ok().unwrap().sequence, 14);
+
+        // A new ring: the old picture is not the screen any more, and the next frame is waited for.
+        let other = slot_of(99);
+        server.send(&Message::Ring(Ring { generation: 2, slots: 1, size: 16 }), &[other.as_fd()]).unwrap();
+        server.send(&frame(2, 0, 15), &[]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.grab().ok().is_none_or(|frame| frame.sequence != 15) {
+            assert!(Instant::now() < deadline, "the new ring's frame never came");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(&client.grab().ok().unwrap().pixels[..4], &[99; 4]);
+    }
+
+    #[test]
+    fn a_daemon_that_goes_is_reported_as_closed() {
+        let scratch = Scratch::new();
+        let listener = FrameListener::bind(&scratch.path(SOCKET_NAME)).unwrap();
+        let mut client = FrameClient::connect(scratch.root()).unwrap();
+        drop(listener.accept().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(client.grab(), Err(GrabError::Closed)) {
+            assert!(Instant::now() < deadline, "the closed socket was never noticed");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
