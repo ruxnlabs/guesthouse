@@ -146,7 +146,17 @@ impl FrameClient {
 
     /// The screen as it is now: the newest frame, or the last one read if nothing has changed since.
     pub fn grab(&mut self) -> Result<&RawFrame, GrabError> {
-        let deadline = Instant::now() + FIRST_FRAME_WAIT;
+        self.grab_within(FIRST_FRAME_WAIT)
+    }
+
+    /// Whether the daemon has shared its buffers, so a picture comes as soon as the guest draws one.
+    pub fn has_ring(&self) -> bool {
+        !self.shared.held().slots.is_empty()
+    }
+
+    /// As [`Self::grab`], waiting this long for a first frame.
+    pub fn grab_within(&mut self, wait: Duration) -> Result<&RawFrame, GrabError> {
+        let deadline = Instant::now() + wait;
         let mut held = self.shared.held();
         loop {
             if held.closed {

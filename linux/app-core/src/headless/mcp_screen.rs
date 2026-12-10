@@ -8,6 +8,7 @@
 use super::mcp_forwarded::ForwardedScreen;
 use super::mcp_frames::{FrameClient, GrabError, RawFrame};
 use super::mcp_guest;
+use super::mcp_pointer::Pointer;
 use crate::context::Context;
 use crate::failure::{Failure, Result};
 use crate::forwarded_input::ForwardedInput;
@@ -19,7 +20,7 @@ use crate::vm_args::FORWARDED_INPUT_SOCKET;
 use guesthouse_daemon::slot::Slot;
 use guesthouse_frames_core::input::Input;
 use guesthouse_mcp_core::encode::{EncodeOptions, FrameView, PixelFormat, encode_screenshot};
-use guesthouse_mcp_core::keys::{EvdevStep, QmpStep, to_evdev, to_qmp};
+use guesthouse_mcp_core::keys::{CoordSpace, EvdevStep, InputAction, QmpStep, to_evdev, to_qmp};
 use guesthouse_mcp_core::wire::{
     CapturedFrame, ClipboardAsk, InputAsk, LocalScreenBackend, ResizeAsk, RpcError, ScreenshotAsk,
     serve_stdio,
@@ -32,6 +33,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MCP_PPM_FILE: &str = "mcp-screendump.ppm";
+/// How long a frame is waited for before the screen is taken to be still.
+const STILL_SCREEN_WAIT: Duration = Duration::from_millis(250);
+const NUDGE_HOLD: Duration = Duration::from_millis(60);
 
 pub(super) fn run(context: &Context, machine: &Machine) -> Result<()> {
     if !machine.allow_mcp {
@@ -66,6 +70,7 @@ struct LinuxScreenBackend<'a> {
     frames: Option<FrameClient>,
     shown: Option<ForwardedScreen>,
     forwarded: Option<ForwardedInput>,
+    pointer: Pointer,
     width: u32,
     height: u32,
 }
@@ -76,7 +81,8 @@ impl<'a> LinuxScreenBackend<'a> {
         let run = context.run_folder(Some(slot));
         let frames = FrameClient::connect(&run);
         let forwarded = ForwardedInput::connect(&run.join(FORWARDED_INPUT_SOCKET)).ok();
-        Self { context, machine, slot, frames, shown: None, forwarded, width, height }
+        let pointer = Pointer::of(&run);
+        Self { context, machine, slot, frames, shown: None, forwarded, pointer, width, height }
     }
 
     fn captured(
@@ -87,6 +93,29 @@ impl<'a> LinuxScreenBackend<'a> {
     ) -> std::result::Result<CapturedFrame, RpcError> {
         (self.width, self.height) = (raw.width, raw.height);
         encode(raw, req, start)
+    }
+
+    fn send_qmp(&self, actions: &[InputAction], space: CoordSpace) -> std::result::Result<usize, RpcError> {
+        let steps = to_qmp(actions, space, self.width, self.height).map_err(RpcError::invalid)?;
+        for step in &steps {
+            match step {
+                QmpStep::Events(events) => {
+                    let cmd = Qmp::new("input-send-event", json!({"events": events}));
+                    let ans = self
+                        .context
+                        .ask_monitor(Some(self.slot), &cmd)
+                        .ok_or_else(|| RpcError::transport("QMP input-send-event did not answer"))?;
+                    if let Some(err) = ans.get("error") {
+                        return Err(RpcError::transport(format!(
+                            "QMP input-send-event failed: {}",
+                            guesthouse_basics::json_text::compact(err)
+                        )));
+                    }
+                }
+                QmpStep::Sleep(ms) => thread::sleep(Duration::from_millis(*ms)),
+            }
+        }
+        Ok(steps.len())
     }
 
     fn dump_ppm_path(&self) -> PathBuf {
@@ -161,6 +190,18 @@ impl LocalScreenBackend for LinuxScreenBackend<'_> {
         if self.frames.is_none() {
             self.frames = FrameClient::connect(&run);
         }
+        // A still screen sends a viewer that has just come nothing, so the guest is made to draw.
+        let waited = self.frames.as_mut().map(|frames| frames.grab_within(STILL_SCREEN_WAIT).map(drop));
+        if matches!(waited, Some(Err(GrabError::Transient)))
+            && self.frames.as_ref().is_some_and(FrameClient::has_ring)
+        {
+            // Each place is held for a frame's time: aside and back at once is no move at all to
+            // whoever draws the pointer (seen: no frame came of it most times).
+            for step in self.pointer.nudge(self.width, self.height) {
+                let _ = self.send_qmp(&[step], CoordSpace::Pixels);
+                thread::sleep(NUDGE_HOLD);
+            }
+        }
         match self.frames.as_mut().map(FrameClient::grab) {
             Some(Ok(raw)) => {
                 let (width, height) = (raw.width, raw.height);
@@ -202,27 +243,9 @@ impl LocalScreenBackend for LinuxScreenBackend<'_> {
             }
             return Ok(steps.len());
         }
-        let steps =
-            to_qmp(&req.actions, req.coord_space, self.width, self.height).map_err(RpcError::invalid)?;
-        for step in &steps {
-            match step {
-                QmpStep::Events(events) => {
-                    let cmd = Qmp::new("input-send-event", json!({"events": events}));
-                    let ans = self
-                        .context
-                        .ask_monitor(Some(self.slot), &cmd)
-                        .ok_or_else(|| RpcError::transport("QMP input-send-event did not answer"))?;
-                    if let Some(err) = ans.get("error") {
-                        return Err(RpcError::transport(format!(
-                            "QMP input-send-event failed: {}",
-                            guesthouse_basics::json_text::compact(err)
-                        )));
-                    }
-                }
-                QmpStep::Sleep(ms) => thread::sleep(Duration::from_millis(*ms)),
-            }
-        }
-        Ok(steps.len())
+        let sent = self.send_qmp(&req.actions, req.coord_space)?;
+        self.pointer.note(&req.actions, req.coord_space, self.width, self.height);
+        Ok(sent)
     }
 
     fn resize(&mut self, req: ResizeAsk) -> std::result::Result<(u32, u32), RpcError> {
