@@ -164,6 +164,9 @@ typedef struct _RUXNWDDM_KOSM_COUNTS {
 	ULONG64 owned_shows;
 	ULONG64 owned_regions;
 	ULONG64 mapper_regions;
+	ULONG64 owned_fp16_regions;
+	ULONG64 owned_fp16_shows;
+	ULONG64 standard_fp16_shows;
 } RUXNWDDM_KOSM_COUNTS;
 
 struct _RUXNWDDM_KOSM {
@@ -256,7 +259,9 @@ void kosm_reap_add_region(RUXNWDDM_KOSM *kosm, RUXNWDDM_KOSM_REGION *region);
 void kosm_reap_add_ctx(RUXNWDDM_KOSM *kosm, RUXNWDDM_KOSM_CTX *ctx);
 void kosm_count_add(RUXNWDDM_KOSM *kosm, ULONG64 *counter, LONG64 delta);
 
-// pvg_kosm_surface.c (all at PASSIVE_LEVEL).
+// pvg_kosm_surface.c
+ULONG kosm_fp16_pitch(const RUXNWDDM_ADAPTER *a, ULONG width, ULONG height);
+ULONG kosm_surface_format(const struct pvg_surface *surface);
 void kosm_surfaces_init(RUXNWDDM_KOSM *kosm);
 NTSTATUS kosm_surface_mapping(RUXNWDDM_KOSM *kosm, struct pvg_surface *surface,
 			      ULONG view_format, BOOLEAN for_region, ULONG *mapping);

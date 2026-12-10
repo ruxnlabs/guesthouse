@@ -104,6 +104,9 @@ jobs:
         run: |
           git clone --filter=blob:none --branch pvg-air https://github.com/ruxnlabs/mesa "$ROOT/.tools/src/mesa"
           git -C "$ROOT/.tools/src/mesa" checkout --detach "$MESA_COMMIT"
+          tree=$(sh mac/build-kosm-host.sh --source-tree "$ROOT/.tools/src/mesa")
+          git -C "$ROOT/.tools/src/mesa" read-tree --reset -u "$tree"
+          sh tests/kosm/check-protocol.sh "$ROOT/.tools/src/mesa"
       - name: Mesa native tools and libkk SPIR-V
         run: sh guest/drivers/windows-pvg/vk-win/mesa-tools-build.sh "$ROOT"
       - name: Vulkan ICD (ruxnvk.dll)

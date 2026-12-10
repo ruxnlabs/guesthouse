@@ -106,7 +106,8 @@ static ULONG signal_refresh_hz(const D3DKMDT_VIDEO_SIGNAL_INFO *signal)
 	       signal->VSyncFreq.Denominator;
 }
 
-static NTSTATUS pinned_source_size(const DXGK_VIDPN_INTERFACE *vidpn_if, D3DKMDT_HVIDPN vidpn,
+static NTSTATUS pinned_source_size(const RUXNWDDM_ADAPTER *a, const DXGK_VIDPN_INTERFACE *vidpn_if,
+				   D3DKMDT_HVIDPN vidpn,
 				   BOOLEAN *has, ULONG *width, ULONG *height)
 {
 	const DXGK_VIDPNSOURCEMODESET_INTERFACE *set_if;
@@ -129,6 +130,9 @@ static NTSTATUS pinned_source_size(const DXGK_VIDPN_INTERFACE *vidpn_if, D3DKMDT
 			*has = TRUE;
 			*width = pinned->Format.Graphics.PrimSurfSize.cx;
 			*height = pinned->Format.Graphics.PrimSurfSize.cy;
+			if (a->kosm_only && pinned->Format.Graphics.PixelFormat == D3DDDIFMT_A16B16G16R16F &&
+			    !kosm_fp16_mode(a, *width, *height))
+				status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
 		} else {
 			status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
 		}
@@ -225,13 +229,10 @@ static NTSTATUS add_source_mode(const RUXNWDDM_ADAPTER *a,
 	if (NT_SUCCESS(status) && a->full)
 		status = add_source_mode_fmt(set_if, set, width, height, D3DDDIFMT_A8B8G8R8,
 					     RUXNWDDM_BYTES_PER_PIXEL, D3DKMDT_CB_SCRGB);
-	// Both 8-bit source layouts can be presented on the standalone SDR target.
-	if (a->kosm_only)
-		return status;
-	if (NT_SUCCESS(status) && a->full)
+	if (NT_SUCCESS(status) && a->full && !a->kosm_only)
 		status = add_source_mode_fmt(set_if, set, width, height, D3DDDIFMT_A2B10G10R10,
 					     RUXNWDDM_BYTES_PER_PIXEL, D3DKMDT_CB_SCRGB);
-	if (NT_SUCCESS(status) && a->full)
+	if (NT_SUCCESS(status) && a->full && (!a->kosm_only || kosm_fp16_mode(a, width, height)))
 		status = add_source_mode_fmt(set_if, set, width, height, D3DDDIFMT_A16B16G16R16F,
 					     8, D3DKMDT_CB_SCRGB);
 	return status;
@@ -304,7 +305,7 @@ NTSTATUS ruxnwddm_is_supported_vidpn(RUXNWDDM_ADAPTER *a, DXGKARG_ISSUPPORTEDVID
 		if (!ours)
 			return STATUS_SUCCESS;
 
-		status = pinned_source_size(vidpn_if, args->hDesiredVidPn, &has_src, &sw, &sh);
+		status = pinned_source_size(a, vidpn_if, args->hDesiredVidPn, &has_src, &sw, &sh);
 		if (status == STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE)
 			return STATUS_SUCCESS;
 		if (!NT_SUCCESS(status))
@@ -422,7 +423,7 @@ static NTSTATUS cofunc_target(RUXNWDDM_ADAPTER *a, const DXGKARG_ENUMVIDPNCOFUNC
 	if (!NT_SUCCESS(status) && status != STATUS_GRAPHICS_MODE_NOT_PINNED)
 		return status;
 
-	status = pinned_source_size(vidpn_if, args->hConstrainingVidPn, &has_src, &sw, &sh);
+	status = pinned_source_size(a, vidpn_if, args->hConstrainingVidPn, &has_src, &sw, &sh);
 	if (status == STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE)
 		return status;
 	if (!NT_SUCCESS(status))
@@ -550,7 +551,7 @@ NTSTATUS ruxnwddm_commit_vidpn(RUXNWDDM_ADAPTER *a, const DXGKARG_COMMITVIDPN *a
 	if (!NT_SUCCESS(status))
 		return status;
 
-	status = pinned_source_size(vidpn_if, args->hFunctionalVidPn, &has_src, &sw, &sh);
+	status = pinned_source_size(a, vidpn_if, args->hFunctionalVidPn, &has_src, &sw, &sh);
 	if (!NT_SUCCESS(status))
 		goto done;
 	if (!has_src) {

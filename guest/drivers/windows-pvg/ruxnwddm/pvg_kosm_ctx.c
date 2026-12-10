@@ -396,7 +396,7 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	}
 	if (NT_SUCCESS(st))
 		st = kosm_surface_mapping(kosm, surface,
-					  req->surface_format ? req->surface_format : KOSM_SURFACE_FORMAT,
+					  req->surface_format ? req->surface_format : kosm_surface_format(surface),
 					  TRUE, &mapping);
 	if (!NT_SUCCESS(st)) {
 		if (surface)
@@ -459,7 +459,7 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 		    fmt != 90u && fmt != 94u)
 			fmt = 0;
 		if (mapping & KOSM_SURFACE_OWN)
-			rec.format = KOSM_SURFACE_FORMAT;
+			rec.format = kosm_surface_format(surface);
 		else if (surface->format == PVG_FORMAT_RGHA)
 			rec.format = KOSM_SURFACE_FORMAT_F16;
 		else
@@ -476,6 +476,8 @@ static NTSTATUS region_surface(RUXNWDDM_KOSM *kosm, RUXNWDDM_DEVICE *dev,
 	kosm_count_add(kosm, &kosm->counts.regions, 1);
 	kosm_count_add(kosm, (mapping & KOSM_SURFACE_OWN) ? &kosm->counts.owned_regions :
 							    &kosm->counts.mapper_regions, 1);
+	if (region->owned_surface && rec.format == KOSM_SURFACE_FORMAT_F16)
+		kosm_count_add(kosm, &kosm->counts.owned_fp16_regions, 1);
 	req->region = id;
 	req->serial = region->serial;
 	req->size = surface->bytes;
@@ -760,7 +762,7 @@ static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_kosm_info *inf
 	info->kring_room_waits = kosm->counts.kring_room_waits;
 	info->event_binds = kosm->counts.event_binds;
 	info->event_signalled = kosm->counts.event_signalled;
-	if (size >= sizeof(*info)) {
+	if (size >= FIELD_OFFSET(struct ruxnwddm_escape_kosm_info, owned_fp16_regions)) {
 		info->owned_shows = kosm->counts.owned_shows;
 		info->mapper_shows = kosm->counts.shows - kosm->counts.owned_shows;
 		info->shown = kosm->kb->shown_seq;
@@ -768,8 +770,14 @@ static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_kosm_info *inf
 		info->owned_regions = kosm->counts.owned_regions;
 		info->mapper_regions = kosm->counts.mapper_regions;
 	}
-	KeReleaseSpinLock(&kosm->counts_lock, irql);
 	if (size >= sizeof(*info)) {
+		info->owned_fp16_regions = kosm->counts.owned_fp16_regions;
+		info->owned_fp16_shows = kosm->counts.owned_fp16_shows;
+		info->standard_fp16_shows = kosm->counts.standard_fp16_shows;
+		info->fp16_scanout = kosm_fp16_scanout(a);
+	}
+	KeReleaseSpinLock(&kosm->counts_lock, irql);
+	if (size >= FIELD_OFFSET(struct ruxnwddm_escape_kosm_info, owned_fp16_regions) && a->pvg) {
 		ruxnwddm_lock(&a->pvg->mapper->lock);
 		info->surfaces_enabled = kosm->surfaces_enabled;
 		info->surfaces_made = kosm->surfaces_made;

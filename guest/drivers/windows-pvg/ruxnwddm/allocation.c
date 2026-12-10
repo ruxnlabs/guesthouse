@@ -111,6 +111,17 @@ static void hold_surface(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 		     surface->pixel_bytes != 4u)) {
 			pvg_surface_release(display, surface);
 			status = STATUS_INVALID_PARAMETER;
+		} else if (NT_SUCCESS(status) && a->kosm_only && expected_bpp == 8u) {
+			// VidMm's token allocation has its own bookkeeping pitch.
+			// Metal uses the separately aligned pitch of the exported storage.
+			if (!kosm_fp16_mode(a, al->info.width, al->info.height) ||
+			    surface->format != PVG_FORMAT_RGHA || surface->pixel_bytes != 8u ||
+			    surface->width != al->info.width || surface->height != al->info.height ||
+			    al->info.pitch != RUXNWDDM_SURFACE_WIDTH(al->info.width) * 8u ||
+			    al->info.size < (ULONG64)al->info.width * al->info.height * 8u) {
+				pvg_surface_release(display, surface);
+				status = STATUS_INVALID_PARAMETER;
+			}
 		} else if (NT_SUCCESS(status) && !one_byte &&
 			   (surface->width != RUXNWDDM_SURFACE_WIDTH(al->info.width) ||
 			    surface->height != al->info.height ||
@@ -163,16 +174,20 @@ NTSTATUS ruxnwddm_create_allocation(RUXNWDDM_ADAPTER *a, DXGKARG_CREATEALLOCATIO
 		if (a->kosm_only && info->kind == RUXNWDDM_ALLOC_TEXTURE &&
 		    info->flags == (RUXNWDDM_ALLOC_PRIMARY | RUXNWDDM_ALLOC_SHARED) &&
 		    !info->surface_token && (info->format == FORMAT_B8G8R8A8_UNORM ||
-					     info->format == FORMAT_R8G8B8A8_UNORM)) {
+					     info->format == FORMAT_R8G8B8A8_UNORM ||
+					     info->format == FORMAT_R16G16B16A16_FLOAT)) {
+			BOOLEAN fp16 = info->format == FORMAT_R16G16B16A16_FLOAT;
+			ULONG bpp = fp16 ? 8u : 4u;
+
 			if (!info->width || info->width > RUXNPVG_SURFACE_MAX_SIDE ||
 			    !info->height || info->height > RUXNPVG_SURFACE_MAX_SIDE ||
-			    info->pitch != info->width * 4u || info->size != (ULONG64)info->pitch * info->height) {
+			    info->pitch != info->width * bpp || info->size != (ULONG64)info->pitch * info->height) {
 				ExFreePoolWithTag(al, POOL_TAG);
 				ai->hAllocation = NULL;
 				goto undo;
 			}
 			status = pvg_surface_create(a->pvg->display_client, info->width, info->height,
-						    PVG_FORMAT_BGRA, 4, &al->surface);
+						    fp16 ? PVG_FORMAT_RGHA : PVG_FORMAT_BGRA, bpp, &al->surface);
 			if (!NT_SUCCESS(status)) {
 				ExFreePoolWithTag(al, POOL_TAG);
 				ai->hAllocation = NULL;
@@ -241,7 +256,7 @@ static D3DDDIFORMAT ddi_format(unsigned int dxgi)
 	case FORMAT_R10G10B10A2_TYPELESS:
 	case FORMAT_R10G10B10A2_UNORM:
 		return D3DDDIFMT_A2B10G10R10;
-	case 10:	// DXGI_FORMAT_R16G16B16A16_FLOAT
+	case FORMAT_R16G16B16A16_FLOAT:
 		return D3DDDIFMT_A16B16G16R16F;
 	default:	// DXGI_FORMAT_B8G8R8A8_UNORM and its sRGB form
 		return D3DDDIFMT_A8R8G8B8;
@@ -264,6 +279,9 @@ NTSTATUS ruxnwddm_describe_allocation(RUXNWDDM_ADAPTER *a, DXGKARG_DESCRIBEALLOC
 	args->Width = al->info.width;
 	args->Height = al->info.height;
 	args->Format = ddi_format(al->info.api_format ? al->info.api_format : al->info.format);
+	if (a->kosm_only && al->surface && al->surface->format == PVG_FORMAT_RGHA &&
+	    al->info.format == FORMAT_R16G16B16A16_TYPELESS)
+		args->Format = D3DDDIFMT_A16B16G16R16F;
 	args->MultisampleMethod.NumSamples = 1;
 	args->MultisampleMethod.NumQualityLevels = 0;
 	args->RefreshRate.Numerator = hz ? hz : RUXNWDDM_REFRESH_HZ;
@@ -296,7 +314,6 @@ NTSTATUS ruxnwddm_standard_allocation(RUXNWDDM_ADAPTER *a,
 	struct ruxnwddm_alloc_info *info = args->pAllocationPrivateDriverData;
 	UINT width, height, bpp = BYTES_PER_PIXEL;
 
-	UNREFERENCED_PARAMETER(a);
 	// First call: sizes only.
 	if (!args->pAllocationPrivateDriverData) {
 		args->AllocationPrivateDriverDataSize = sizeof(*info);
@@ -313,6 +330,8 @@ NTSTATUS ruxnwddm_standard_allocation(RUXNWDDM_ADAPTER *a,
 		width = args->pCreateSharedPrimarySurfaceData->Width;
 		height = args->pCreateSharedPrimarySurfaceData->Height;
 		info->format = standard_alloc_format(args->pCreateSharedPrimarySurfaceData->Format, &bpp);
+		if (a->kosm_only && bpp == 8u && !kosm_fp16_mode(a, width, height))
+			return STATUS_NOT_SUPPORTED;
 		info->flags = RUXNWDDM_ALLOC_PRIMARY | RUXNWDDM_ALLOC_SHARED;
 		break;
 	case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE:

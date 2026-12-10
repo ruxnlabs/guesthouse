@@ -239,6 +239,11 @@ static NTSTATUS show_owned(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 		return STATUS_DEVICE_DATA_ERROR;
 	a->flip.presented_mapping = a->flip.submitted_mapping;
 	InterlockedExchange64(&a->flip.presented_address, address);
+	if (al->surface->format == PVG_FORMAT_RGHA) {
+		kosm_count_add(kosm, &kosm->counts.owned_fp16_shows, 1);
+		if (al->standard_primary)
+			kosm_count_add(kosm, &kosm->counts.standard_fp16_shows, 1);
+	}
 	if (al->standard_primary && !a->flip.standard_shows++)
 		ruxnwddm_record_ulong(L"KosmStandardPrimaryWidth", al->info.width);
 	return STATUS_SUCCESS;
@@ -523,8 +528,12 @@ NTSTATUS ruxnwddm_set_source_address(RUXNWDDM_ADAPTER *a, const DXGKARG_SETVIDPN
 	if (args->VidPnSourceId != RUXNWDDM_SOURCE_ID)
 		return STATUS_INVALID_PARAMETER;
 	if (a->kosm_only && al) {
-		if (!al->surface || al->surface->format != PVG_FORMAT_BGRA ||
-		    (!al->standard_primary && !is_displayable(al->info.format)))
+		if (!al->surface || (!al->standard_primary && !is_displayable(al->info.format)))
+			return STATUS_NOT_SUPPORTED;
+		if (al->surface->format == PVG_FORMAT_RGHA) {
+			if (!kosm_fp16_mode(a, al->info.width, al->info.height))
+				return STATUS_NOT_SUPPORTED;
+		} else if (al->surface->format != PVG_FORMAT_BGRA)
 			return STATUS_NOT_SUPPORTED;
 		InterlockedExchange64(&al->primary_address, args->PrimaryAddress.QuadPart);
 	}

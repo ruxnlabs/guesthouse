@@ -125,6 +125,14 @@ NTSTATUS ruxnwddm_primary_snapshot(RUXNWDDM_ALLOCATION *al, ULONG64 address)
 		page += run;
 	}
 	ruxnwddm_unlock(&al->aperture_lock);
+	if (NT_SUCCESS(status) && al->surface->pitch != al->info.pitch) {
+		// VidMm supplies tight FP16 rows. Move them from the bottom up
+		// into Metal's padded rows, preserving all four half-float channels.
+		PUCHAR base = dst - (SIZE_T)al->info.size;
+		for (SIZE_T row = al->info.height - 1; row; row--)
+			RtlMoveMemory(base + row * al->surface->pitch, base + row * al->info.pitch,
+				      al->info.pitch);
+	}
 	if (NT_SUCCESS(status) && al->info.format == 28) {
 		// The host scans BGRA8 even when Windows selected an RGBA8 primary.
 		dst -= (SIZE_T)al->info.size;

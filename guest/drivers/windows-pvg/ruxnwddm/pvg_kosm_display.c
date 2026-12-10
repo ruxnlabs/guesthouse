@@ -2,9 +2,8 @@
 //
 // Kosmodrom direct display (protocol 1.7 K_SHOW and 1.8 K_DISPLAY,
 // K_CURSOR, K_UNSHOW, kernel-block mode list): mirrors linux-pvg's
-// pvg_kosm_display.c so desktop/DXGI BGRA flips go through BAR 4's kernel
-// ring rather than blocking on the PVG display command ring, while falling
-// back cleanly to pvg_display_swap for RGBA16Float ("RGhA") or refusals.
+// pvg_kosm_display.c. Standalone adapters can show negotiated linear scRGB
+// surfaces. Hybrid adapters keep the PVG swap path for RGBA16Float.
 
 #include "pvg_kosm.h"
 
@@ -99,17 +98,15 @@ static BOOLEAN display_show_locked(RUXNWDDM_ADAPTER *a, RUXNWDDM_KOSM *kosm, str
 	RUXNWDDM_PVG *pvg = a ? a->pvg : NULL;
 	struct kosm_k_show rec;
 	ULONG64 refused, seq;
-	ULONG mapping;
+	ULONG mapping, format;
 	BOOLEAN any, was_shown;
 
 	if (kosm->stopping || !pvg || !surface || !kosm->display || kosm->display_mode == 0u ||
 	    kosm_helper_gone(kosm))
 		return FALSE;
 
-	// libkosm_host currently only accepts BGRA8Unorm (80) in K_SHOW; fall
-	// back to PVG display swap for RGBA16Float ("RGhA") so HDR surfaces
-	// never count as refused.
-	if (surface->format != PVG_FORMAT_BGRA)
+	format = kosm_surface_format(surface);
+	if (!format || (format == KOSM_SURFACE_FORMAT_F16 && !kosm_fp16_scanout(a)))
 		return FALSE;
 
 	any = kosm_display_all(a);
@@ -133,7 +130,7 @@ static BOOLEAN display_show_locked(RUXNWDDM_ADAPTER *a, RUXNWDDM_KOSM *kosm, str
 	}
 
 	if (any) {
-		if (!NT_SUCCESS(kosm_surface_mapping(kosm, surface, KOSM_SURFACE_FORMAT, FALSE, &mapping)))
+		if (!NT_SUCCESS(kosm_surface_mapping(kosm, surface, format, FALSE, &mapping)))
 			return FALSE;
 	} else {
 		if (!NT_SUCCESS(pvg_surface_map(pvg, surface)))
@@ -155,7 +152,7 @@ static BOOLEAN display_show_locked(RUXNWDDM_ADAPTER *a, RUXNWDDM_KOSM *kosm, str
 	rec.width = surface->width;
 	rec.height = surface->height;
 	rec.pitch = surface->pitch;
-	rec.format = KOSM_SURFACE_FORMAT;
+	rec.format = format;
 	rec.seq = kosm_u64_make(seq);
 
 	if (!NT_SUCCESS(kosm_kring_put(kosm, &rec, sizeof(rec)))) {

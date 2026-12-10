@@ -766,6 +766,10 @@ static int run(void)
 			put_line("show_refused", ki.show_refused);
 			put_line("owned_regions", ki.owned_regions);
 			put_line("mapper_regions", ki.mapper_regions);
+			put_line("fp16_scanout", ki.fp16_scanout);
+			put_line("owned_fp16_regions", ki.owned_fp16_regions);
+			put_line("owned_fp16_shows", ki.owned_fp16_shows);
+			put_line("standard_fp16_shows", ki.standard_fp16_shows);
 			return 0;
 		}
 		if (same(words[1], L"test")) {

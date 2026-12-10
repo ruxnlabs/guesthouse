@@ -326,6 +326,12 @@ struct ruxnwddm_escape_kosm_info {
 	unsigned long long show_refused;
 	unsigned long long owned_regions;
 	unsigned long long mapper_regions;
+	// FP16 extension: accepted guest regions and acknowledged standalone flips.
+	unsigned long long owned_fp16_regions;
+	unsigned long long owned_fp16_shows;
+	unsigned long long standard_fp16_shows;
+	unsigned int fp16_scanout;
+	unsigned int pad_fp16;
 };
 
 struct ruxnwddm_escape_kosm_open {

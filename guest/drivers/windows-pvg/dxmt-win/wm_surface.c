@@ -23,6 +23,7 @@
 #include "ruxnpvg_ioctl.h"
 #include "ruxnwddm_umd.h"
 #include "pvg_wire.h"
+#include "pvg_kmt.h"
 #include "winemetal_pvg.h"
 
 #define USAGE_TARGET_AND_READ	(WMTTextureUsageRenderTarget | WMTTextureUsageShaderRead)
@@ -119,6 +120,9 @@ static bool one_byte(enum WMTPixelFormat format)
 // over it. The texture keeps its own width.
 static UINT surface_width(const struct WMTTextureInfo *info)
 {
+	// The Kosm FP16 allocation aligns its pitch separately from visible width.
+	if (pvg_kmt_kosm_only() && wm_base_format(info->pixel_format) == WMTPixelFormatRGBA16Float)
+		return (UINT)info->width;
 	return one_byte(info->pixel_format) ? RUXNWDDM_SURFACE_WIDTH_ONE_BYTE((UINT)info->width) :
 					      RUXNWDDM_SURFACE_WIDTH((UINT)info->width);
 }

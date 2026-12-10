@@ -47,8 +47,18 @@ DLLs on a hybrid test machine first. Power it off, then select
 `"graphics_device": "kosm"` in its `machine.json` with guarded graphics.
 This experimental path needs a Kosmodrom-capable QEMU, the corresponding Mac
 helper and `kosmfb.rom`. The miniport binds to PCI `1af4:10f1` and enables
-owned SDR surfaces automatically. To switch the test machine back, power
-it off and select `"graphics_device": "pvg"`.
+owned SDR surfaces automatically. With protocol 1.11 and
+`KOSM_FEATURE_SURFACE_FP16`, it additionally offers linear scRGB
+(`R16G16B16A16_FLOAT`) source modes that fit the helper's pitch and size
+limits. The standalone monitor descriptor remains SDR. Older helpers keep
+the existing SDR modes. Power off and select `"graphics_device": "pvg"` to
+switch the test machine back.
+
+In `wddmtool kosm`, `fp16_scanout` reports negotiated support,
+`owned_fp16_regions` counts submitted FP16 region imports and
+`owned_fp16_shows` counts acknowledged flips. `standard_fp16_shows` is the
+subset from Windows standard primary allocations. On the Mac,
+`owned_fp16_copies` counts completed GPU copies to an FP16 output slot.
 
 | Folder | What it is | Licence |
 |---|---|---|

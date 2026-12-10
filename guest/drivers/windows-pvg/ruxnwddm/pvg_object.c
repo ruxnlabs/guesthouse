@@ -101,8 +101,6 @@ static NTSTATUS surface_create(RUXNWDDM_CLIENT *client, struct ruxnpvg_bo_create
 
 	if (client->dead || !pvg->task_gate || (!pvg->adapter->kosm_only && !pvg->mapper_regs))
 		return E_NODEV;
-	if (hdr && pvg->adapter->kosm_only)
-		return STATUS_NOT_SUPPORTED;
 	handle = free_surface_handle(client);
 	if (!handle)
 		return E_NOSPC;

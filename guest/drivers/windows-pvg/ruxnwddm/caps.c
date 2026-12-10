@@ -234,7 +234,9 @@ NTSTATUS ruxnwddm_query_adapter_info_full(RUXNWDDM_ADAPTER *a, const DXGKARG_QUE
 			return STATUS_BUFFER_TOO_SMALL;
 		RtlZeroMemory(args->pOutputData, args->OutputDataSize);
 		if (!a->kosm_only)
-			ext->Value = 0x04 | 0x08;	// HdrFP16ScanoutSupport | HdrARGB10ScanoutSupport
+			ext->Value = 0x04 | 0x08;
+		else if (kosm_fp16_scanout(a))
+			ext->Value = 0x04;	// FP16 scRGB source, with an SDR monitor descriptor.
 		return STATUS_SUCCESS;
 	}
 	case DXGKQAITYPE_QUERYCOLORIMETRYOVERRIDES:

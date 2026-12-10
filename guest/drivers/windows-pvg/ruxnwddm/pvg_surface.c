@@ -134,13 +134,21 @@ NTSTATUS pvg_surface_create(RUXNWDDM_CLIENT *client, ULONG width, ULONG height,
 	PHYSICAL_ADDRESS lowest, highest, chunk;
 	PMDL mdl;
 	ULONG64 bytes;
+	ULONG pitch;
 
 	*out = NULL;
 	if (!width || !height || width > RUXNPVG_SURFACE_MAX_SIDE ||
 	    height > RUXNPVG_SURFACE_MAX_SIDE ||
-	    (pixel_bytes != 4 && pixel_bytes != 8))
+	    !((format == PVG_FORMAT_BGRA && pixel_bytes == 4u) ||
+	      (format == PVG_FORMAT_RGHA && pixel_bytes == 8u)))
 		return STATUS_INVALID_PARAMETER;
-	bytes = ((ULONG64)width * pixel_bytes * height + RUXNWDDM_PAGE_SIZE - 1) &
+	pitch = width * pixel_bytes;
+	if (pvg->adapter->kosm_only && format == PVG_FORMAT_RGHA) {
+		pitch = kosm_fp16_pitch(pvg->adapter, width, height);
+		if (!pitch)
+			return STATUS_NOT_SUPPORTED;
+	}
+	bytes = ((ULONG64)pitch * height + RUXNWDDM_PAGE_SIZE - 1) &
 		~((ULONG64)RUXNWDDM_PAGE_SIZE - 1);
 	if (bytes > RUXNPVG_SURFACE_MAX_BYTES)
 		return STATUS_INVALID_PARAMETER;
@@ -150,7 +158,7 @@ NTSTATUS pvg_surface_create(RUXNWDDM_CLIENT *client, ULONG width, ULONG height,
 		return STATUS_INSUFFICIENT_RESOURCES;
 	surface->width = width;
 	surface->height = height;
-	surface->pitch = width * pixel_bytes;
+	surface->pitch = pitch;
 	surface->format = format;
 	surface->pixel_bytes = pixel_bytes;
 	surface->bytes = bytes;
