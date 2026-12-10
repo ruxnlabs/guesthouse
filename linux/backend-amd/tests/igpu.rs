@@ -176,20 +176,27 @@ fn the_adapter_block_matches_what_amdgpu_reports() {
 fn a_tiled_surface_buffer_keeps_its_swizzle_mode() {
     use guesthouse_backend_amd::protocol::tiling;
     use guesthouse_backend_amd::{buffer_tiling, close_buffer, create_buffer, set_buffer_tiling};
-    /// addrlib's 64 KiB render layout with XOR, the usual one for a frame on RDNA.
+    /// addrlib's 64 KiB render layout with XOR, the usual one for a frame on RDNA 1 to 3.
     const SW_64KB_R_X: u32 = 27;
+    /// GFX12 numbers its modes anew, and has one 64 KiB layout for a flat surface.
+    const GFX12_64KB_2D: u32 = 3;
     let Some(device) = card() else {
         eprintln!("no AMD render node; skipping the tiling check");
         return;
     };
     let gfx = device.info().details.gfx_version;
-    let buffer = tiling::host_buffer(SW_64KB_R_X, gfx);
+    // The number a guest on this card would send: SW_MODE up to GFX11, Addr3SwizzleMode from GFX12,
+    // whose tiling field has no room for the older number.
+    let mode = if gfx.0 >= 12 { GFX12_64KB_2D } else { SW_64KB_R_X };
+    eprintln!("the card is GFX {}.{}, so the mode is {mode}", gfx.0, gfx.1);
+    let buffer = tiling::host_buffer(mode, gfx);
+    assert_ne!(buffer.tiling_info, 0, "a mode this card's tiling field can't hold proves nothing");
     let handle = create_buffer(&device, 0x10_0000, 0x1_0000, buffer.domain, buffer.cpu_access).unwrap();
     set_buffer_tiling(&device, handle, buffer.tiling_info).unwrap();
     assert_eq!(buffer_tiling(&device, handle).unwrap(), buffer.tiling_info);
     close_buffer(&device, handle);
     let config = device.info().details.gb_addr_config.unwrap_or(0);
-    assert!(tiling::modifier(SW_64KB_R_X, gfx, config, Some(4)).is_some());
+    assert!(tiling::modifier(mode, gfx, config, Some(4)).is_some());
 }
 
 /// The clock notes a guest's run gets on each side, on each engine with a fence writer: both times
