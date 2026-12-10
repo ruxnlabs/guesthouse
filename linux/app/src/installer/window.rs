@@ -5,8 +5,7 @@
 use super::view::InstallView;
 use super::{APPIMAGE_FONTS, Start};
 use gpui::{
-    App, AppContext, Size, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
-    font, px,
+    App, AppContext, Size, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, font, px,
 };
 use guesthouse_app_core::log::write_log;
 use guesthouse_ui::setup::watch_button_layout;

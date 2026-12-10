@@ -26,8 +26,7 @@ pub struct InstallView {
 
 impl InstallView {
     pub fn new(start: Start, exit: Arc<AtomicU8>, cx: &mut Context<Self>) -> Self {
-        let mut view =
-            Self { start, flow: Flow::default(), buttons: None, exit };
+        let mut view = Self { start, flow: Flow::default(), buttons: None, exit };
         view.check(cx);
         view
     }

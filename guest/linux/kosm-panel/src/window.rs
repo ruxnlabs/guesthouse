@@ -6,8 +6,7 @@
 use crate::guest::Seen;
 use crate::view::Panel;
 use gpui::{
-    App, AppContext, Size, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
-    font, px,
+    App, AppContext, Size, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, font, px,
 };
 use guesthouse_ui::BackdropMode;
 use guesthouse_ui::setup::watch_button_layout;

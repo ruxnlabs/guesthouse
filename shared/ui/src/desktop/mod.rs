@@ -40,9 +40,7 @@ const KDE_BLUR: &str = "org_kde_kwin_blur_manager";
 /// A desktop can blur without saying so; the window is drawn as chosen either way.
 pub fn blur_offered() -> bool {
     let protocol = gpui::guess_compositor() == "Wayland"
-        && wayland_globals().is_some_and(|names| {
-            names.iter().any(|n| n == EXT_BLUR || n == KDE_BLUR)
-        });
+        && wayland_globals().is_some_and(|names| names.iter().any(|n| n == EXT_BLUR || n == KDE_BLUR));
     protocol || compositor::compositor_blurs()
 }
 

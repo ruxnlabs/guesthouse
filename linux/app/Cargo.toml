@@ -18,6 +18,8 @@ path = "src/main.rs"
 preview = []
 
 [dependencies]
+# GPUI says a lost GPU only through this (`gpu_loss.rs`).
+log = { version = "0.4", features = ["std"] }
 # What the app does: machines, tasks, the screen's program, updates. All of it is called in process,
 # as there is no service on Linux.
 guesthouse-app-core.workspace = true

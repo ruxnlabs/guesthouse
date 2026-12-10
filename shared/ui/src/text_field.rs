@@ -10,9 +10,9 @@ use crate::theme::Palette;
 use crate::view::GuesthouseView;
 use gpui::{
     App, Bounds, ContentMask, Context, DispatchPhase, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, GlobalElementId, Hsla, InputHandler, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style,
-    TextRun, UTF16Selection, UnderlineStyle, Window, fill, point, px, relative, size,
+    EntityInputHandler, GlobalElementId, Hsla, InputHandler, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun,
+    UTF16Selection, UnderlineStyle, Window, fill, point, px, relative, size,
 };
 use std::ops::Range;
 
