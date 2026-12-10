@@ -152,13 +152,24 @@ mod unix {
         assert_eq!(piped("every-level-verbose"), "x: an error\nx: a warning\nx: some news\nx: a detail\n");
     }
 
+    /// A levelled line's wall clock, the time of day in UTC, taken out after checking its shape.
+    fn without_clock(line: &str) -> String {
+        let (level, rest) = line.split_at(6);
+        let shape: String = rest.chars().take(13).map(|c| if c.is_ascii_digit() { 'd' } else { c }).collect();
+        assert_eq!(shape, "dd:dd:dd.ddd ", "{line}");
+        format!("{level}{}", &rest[13..])
+    }
+
     /// The levelled style chosen by name is `start`'s, as the daemon's own tests pin it.
     fn the_levelled_style_is_what_start_gives() {
-        assert_eq!(piped("levelled"), "ERROR an error\nWARN  a warning\nINFO  some news\n");
+        let plain: Vec<String> = piped("levelled").lines().map(without_clock).collect();
+        assert_eq!(plain, ["ERROR an error", "WARN  a warning", "INFO  some news"]);
         let verbose = piped("levelled-verbose");
         let masked: Vec<String> = verbose
             .lines()
+            .map(without_clock)
             .map(|line| {
+                let line = line.as_str();
                 let (level, rest) = line.split_at(6);
                 let (time, message) = rest.split_at(12);
                 assert!(time.starts_with('[') && time.ends_with("] "), "{line}");
@@ -179,7 +190,7 @@ mod unix {
     /// The first start holds, whichever style it was, and a later one changes nothing.
     fn the_first_start_holds_in_either_style() {
         assert_eq!(piped("prefixed-then-levelled"), "x: some news\n");
-        assert_eq!(piped("levelled-then-prefixed"), "INFO  some news\n");
+        assert_eq!(without_clock(&piped("levelled-then-prefixed")), "INFO  some news\n");
     }
 
     fn line(number: usize) -> String {

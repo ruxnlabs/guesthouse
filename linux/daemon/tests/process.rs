@@ -45,6 +45,25 @@ mod linux {
         std::str::from_utf8(&output.stderr).unwrap()
     }
 
+    /// The log lines with each one's wall clock taken out, after checking it has one, as the clock is the
+    /// time of day. A line with no level, like a refusal, is left as it is.
+    fn plain(text: &str) -> String {
+        let mut out = String::new();
+        for line in text.split_inclusive('\n') {
+            if !["ERROR ", "WARN  ", "INFO  ", "DEBUG "].iter().any(|level| line.starts_with(level)) {
+                out.push_str(line);
+                continue;
+            }
+            let (level, rest) = line.split_at(6);
+            let shape: String =
+                rest.chars().take(13).map(|c| if c.is_ascii_digit() { 'd' } else { c }).collect();
+            assert_eq!(shape, "dd:dd:dd.ddd ", "{line}");
+            out.push_str(level);
+            out.push_str(&rest[13..]);
+        }
+        out
+    }
+
     fn slot(value: &str) -> (&'static str, &OsStr) {
         ("GUESTHOUSE_SLOT", value.as_ref())
     }
@@ -223,7 +242,7 @@ mod linux {
             for socket in ["global.sock", "vgpu.sock", "frames.sock"] {
                 assert!(run_folder.join(socket).exists(), "{socket}");
             }
-            fs::read_to_string(&log).unwrap()
+            super::plain(&fs::read_to_string(&log).unwrap())
         }
 
         fn started(run_folder: &str) -> String {
@@ -312,7 +331,7 @@ mod linux {
             let project = folder.join("project");
             let output = run(&[project.to_str().unwrap()], &[]);
             assert_eq!(
-                stderr(&output),
+                super::plain(stderr(&output)),
                 "WARN  no guest memory was handed over\nNot a directory (os error 20)\n"
             );
             assert_eq!(output.status.code(), Some(1));

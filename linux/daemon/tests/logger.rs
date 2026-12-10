@@ -19,6 +19,8 @@ mod linux {
     const START_BYTES: usize = 8 << 20;
     /// A size check comes once 1 MiB has gone by, at 200 bytes a line whatever its length.
     const LINES_TO_A_CHECK: usize = 5_243;
+    /// What a line's wall clock adds to it: `hh:mm:ss.mmm` and a space.
+    const CLOCK_BYTES: usize = 13;
 
     /// What the child does: start the logger, then write lines.
     fn child(case: &str) {
@@ -70,11 +72,34 @@ mod linux {
     }
 
     fn piped(case: &str) -> String {
-        String::from_utf8(run(case, 0, Stdio::piped()).stderr).unwrap()
+        masked(&String::from_utf8(run(case, 0, Stdio::piped()).stderr).unwrap())
     }
 
-    /// Each line is its level padded to five, a space and the message, with nothing after but the
-    /// line break, and a message's own line breaks are written as escapes. Debug and trace lines are off.
+    /// The text with each log line's wall clock taken out, after checking it has one: the time of day in
+    /// UTC, `hh:mm:ss.mmm`, after the level and a space. The logger's own lines, which say what it cut,
+    /// have none.
+    fn masked(text: &str) -> String {
+        let mut out = String::new();
+        for line in text.split_inclusive('\n') {
+            if line.trim().is_empty() || line.starts_with("INFO  the log passed") {
+                out.push_str(line);
+                continue;
+            }
+            let (level, rest) = line.split_at(6);
+            let shape: String =
+                rest.chars().take(13).map(|c| if c.is_ascii_digit() { 'd' } else { c }).collect();
+            assert_eq!(shape, "dd:dd:dd.ddd ", "{line}");
+            let (hours, minutes, seconds) = (&rest[..2], &rest[3..5], &rest[6..8]);
+            assert!(hours < "24" && minutes < "60" && seconds < "60", "{line}");
+            out.push_str(level);
+            out.push_str(&rest[13..]);
+        }
+        out
+    }
+
+    /// Each line is its level padded to five, a space, the wall clock (taken out by `piped`) and the
+    /// message, with nothing after but the line break, and a message's own line breaks are written as
+    /// escapes. Debug and trace lines are off.
     fn a_plain_line_is_its_level_and_its_message() {
         assert_eq!(
             piped("plain"),
@@ -82,8 +107,8 @@ mod linux {
         );
     }
 
-    /// The verbose log adds debug lines, never trace ones, and the time after the level: masked here,
-    /// but for its width and its three decimals.
+    /// The verbose log adds debug lines, never trace ones, and the time after the level and the clock:
+    /// masked here, but for its width and its three decimals.
     fn a_verbose_line_has_the_time_after_its_level() {
         let text = piped("verbose");
         let mut masked = String::new();
@@ -118,7 +143,9 @@ mod linux {
     fn a_pipe_takes_every_line() {
         let output = run("lines", LINES_TO_A_CHECK, Stdio::piped());
         let expected: String = (0..LINES_TO_A_CHECK).map(line).collect();
-        assert!(output.stderr == expected.as_bytes(), "{} bytes", output.stderr.len());
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(text.len(), expected.len() + CLOCK_BYTES * LINES_TO_A_CHECK);
+        assert!(masked(&text) == expected, "{} bytes", text.len());
     }
 
     /// A log file that is already at its limit, made sparse so that it costs nothing, and open at its
@@ -146,8 +173,9 @@ mod linux {
         run("lines", LINES_TO_A_CHECK - 1, Stdio::from(file));
         let bytes = written(&path);
         let lines: String = (0..LINES_TO_A_CHECK - 1).map(line).collect();
-        assert_eq!(bytes.len() as u64, MOST_BYTES + lines.len() as u64);
-        assert!(bytes[MOST_BYTES as usize..] == *lines.as_bytes());
+        let written = std::str::from_utf8(&bytes[MOST_BYTES as usize..]).unwrap();
+        assert_eq!(written.len(), lines.len() + CLOCK_BYTES * (LINES_TO_A_CHECK - 1));
+        assert!(masked(written) == lines);
     }
 
     /// At the check, a file past its limit keeps its first 8 MiB and its newest part from its first
@@ -159,11 +187,13 @@ mod linux {
         let bytes = written(&path);
         assert!(bytes[..START_BYTES].iter().all(|&byte| byte == 0));
         let rest = std::str::from_utf8(&bytes[START_BYTES..]).unwrap();
+        // What went is the 56 MiB between the start and the first line, which is cut, and that line,
+        // 17 bytes and its clock.
         let mut expected = String::from(
-            "\nINFO  the log passed 67108864 bytes, so its middle was dropped: 58720273 bytes\n",
+            "\nINFO  the log passed 67108864 bytes, so its middle was dropped: 58720286 bytes\n",
         );
         expected.extend((1..LINES_TO_A_CHECK).map(line));
-        assert_eq!(rest, expected);
+        assert_eq!(masked(rest), expected);
     }
 
     const CASES: &[(&str, fn())] = &[

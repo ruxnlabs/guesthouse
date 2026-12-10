@@ -18,8 +18,8 @@ const DIRECT3D_PROBE: &str = "d3d";
 /// What the software desktop does to the Direct3D probe.
 const DIRECT3D_REFUSED: &str = "Direct3D 9 to 12 refused by the software desktop";
 
-/// The message of a line of the daemon's log: what follows its level word and time, where it has
-/// them. Only a line whose message starts with a mark counts, as a message may quote the guest.
+/// The message of a line of the daemon's log: what follows its level word, wall clock and time, where
+/// it has them. Only a line whose message starts with a mark counts, as a message may quote the guest.
 fn message_of(line: &str) -> &str {
     const LEVELS: [&str; 5] = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"];
     let line = line.trim_start();
@@ -27,6 +27,7 @@ fn message_of(line: &str) -> &str {
         Some((level, rest)) if LEVELS.contains(&level) => rest.trim_start(),
         _ => line,
     };
+    let line = guesthouse_daemon::logger::without_clock(line);
     match line.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
         Some((_, rest)) => rest.trim_start(),
         None => line,
@@ -122,6 +123,13 @@ mod tests {
 
     fn line<'a>(section: &'a str, start: &str) -> &'a str {
         section.lines().find(|line| line.trim_start().starts_with(start)).unwrap()
+    }
+
+    #[test]
+    fn a_log_with_wall_clocks_names_its_stage_too() {
+        let clocked = "INFO  00:48:33.142 [    0.003] intel stage=Compute: the guest's work runs on the card\n\
+            INFO  00:48:33.145 intel software-desktop on: every Direct3D driver refused, 9 to 12\n";
+        assert_eq!(stage_section(REPORT, Some(clocked), false), stage_section(REPORT, Some(COMPUTE), false));
     }
 
     #[test]

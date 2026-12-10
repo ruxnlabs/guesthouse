@@ -63,11 +63,12 @@ fn log_device_state(task: &Task) {
 fn daemons_reason(task: &Task) -> Option<String> {
     let said = fs::read_to_string(task.run_file(daemon::OUTPUT_FILE)).ok()?;
     let last = said.lines().rev().find_map(|line| line.strip_prefix(DAEMON_ERROR_MARK))?;
-    let last = without_time(last);
+    let last = without_time(guesthouse_daemon::logger::without_clock(last));
     Some(last.trim().to_owned())
 }
 
-/// A verbose log line has its time in brackets after the level. The reason reads the same without it.
+/// A verbose log line has its time in brackets after the level and the clock. The reason reads the
+/// same without it.
 fn without_time(message: &str) -> &str {
     let Some(rest) = message.strip_prefix('[') else { return message };
     match rest.split_once("] ") {

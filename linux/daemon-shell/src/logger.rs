@@ -16,7 +16,7 @@ use std::mem::ManuallyDrop;
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::FileExt;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The most a log file holds.
 const MOST_BYTES: u64 = 64 << 20;
@@ -34,8 +34,10 @@ const READ_BYTES: usize = 1 << 20;
 const LEVELS: [&[u8]; 5] = [b"ERROR", b"WARN", b"INFO", b"DEBUG", b"TRACE"];
 /// Where in [`LEVELS`] the debug levels start.
 const FIRST_DEBUG_LEVEL: usize = 3;
-/// How far into a verbose line its time ends.
-const TIME_END: usize = 24;
+/// How far into a verbose line, after its level and its clock, its time in brackets ends.
+const TIME_END: usize = 12;
+/// How long the wall clock is, `00:48:33.142`, with the space after it.
+const CLOCK_LEN: usize = 13;
 /// What the core's line that names a process's guest program says, after `process` and its handle.
 const PROGRAM_NAMED: &[u8] = b" is guest pid ";
 /// How the debug lines about a space's addresses start: what was reserved, mapped and unmapped.
@@ -68,13 +70,48 @@ pub fn starts_a_record(line: &[u8]) -> bool {
     LEVELS.iter().any(|level| line.starts_with(level))
 }
 
-/// A debug line's message, after its level and its time if it has one.
+/// A debug line's message, after its level, its clock and its time if it has them. A log from before
+/// the clock was added has no clock, and reads the same.
 fn message_of(line: &[u8]) -> &[u8] {
-    let message = match line.iter().take(TIME_END).position(|&byte| byte == b']') {
-        Some(at) => &line[at + 1..],
-        None => line.get(LEVELS[FIRST_DEBUG_LEVEL].len()..).unwrap_or_default(),
+    let rest = line.get(LEVELS[FIRST_DEBUG_LEVEL].len()..).unwrap_or_default().trim_ascii_start();
+    let rest = if has_clock(rest) { &rest[CLOCK_LEN..] } else { rest };
+    let message = match rest.iter().take(TIME_END).position(|&byte| byte == b']') {
+        Some(at) if rest.starts_with(b"[") => &rest[at + 1..],
+        _ => rest,
     };
     message.trim_ascii_start()
+}
+
+/// Whether `text` starts with a wall clock and the space after it: `00:48:33.142 `.
+fn has_clock(text: &[u8]) -> bool {
+    const SHAPE: &[u8; CLOCK_LEN] = b"dd:dd:dd.ddd ";
+    text.len() >= CLOCK_LEN
+        && text
+            .iter()
+            .zip(SHAPE)
+            .all(|(&byte, &shape)| if shape == b'd' { byte.is_ascii_digit() } else { byte == shape })
+}
+
+/// `text`, which follows a line's level, without the wall clock it starts with, if it has one.
+pub fn without_clock(text: &str) -> &str {
+    let text = text.trim_start();
+    if has_clock(text.as_bytes()) { &text[CLOCK_LEN..] } else { text }
+}
+
+/// The time of day in UTC, to the millisecond: `00:48:33.142`.
+fn clock(since_epoch: Duration) -> String {
+    let seconds = since_epoch.as_secs() % 86_400;
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60,
+        since_epoch.subsec_millis()
+    )
+}
+
+fn clock_now() -> String {
+    clock(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default())
 }
 
 /// Whether a debug line says what happened to an address: "map 0x40001180 at 0x5000000, ...",
@@ -233,9 +270,12 @@ impl Log for StandardError {
         if self.enabled(record.metadata()) {
             match self.started {
                 Some(started) => {
-                    eprintln!("{}", timed_line(started.elapsed(), record.level(), one_line(record.args())))
+                    eprintln!(
+                        "{}",
+                        timed_line(&clock_now(), started.elapsed(), record.level(), one_line(record.args()))
+                    )
                 }
-                None => eprintln!("{:<5} {}", record.level(), one_line(record.args())),
+                None => eprintln!("{:<5} {} {}", record.level(), clock_now(), one_line(record.args())),
             }
             self.keep_small();
         }
@@ -269,8 +309,6 @@ fn error_is_a_file() -> bool {
     file.metadata().is_ok_and(|metadata| metadata.is_file())
 }
 
-/// A line with the time since the daemon started after its level, so the level stays first. The time
-/// is in seconds to the millisecond, and a fixed width keeps the lines aligned.
 /// A message as one line of the log: control characters, a guest's text among them, are written
 /// as escapes, so nothing in a message starts a line of its own.
 fn one_line(message: &std::fmt::Arguments<'_>) -> String {
@@ -283,8 +321,10 @@ fn one_line(message: &std::fmt::Arguments<'_>) -> String {
         .collect()
 }
 
-fn timed_line(elapsed: Duration, level: Level, message: impl Display) -> String {
-    format!("{level:<5} [{:>9.3}] {message}", elapsed.as_secs_f64())
+/// A line with the wall clock and then the time since the daemon started after its level, so the level
+/// stays first. The time is in seconds to the millisecond, and a fixed width keeps the lines aligned.
+fn timed_line(clock: &str, elapsed: Duration, level: Level, message: impl Display) -> String {
+    format!("{level:<5} {clock} [{:>9.3}] {message}", elapsed.as_secs_f64())
 }
 
 /// Starts logging. Debug lines cost time on the message path, so they stay off unless asked for.
@@ -309,8 +349,9 @@ pub fn started() -> Instant {
 /// expect them as they are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
-    /// The Linux daemon's, which [`start`] gives: the level padded to five, a space and the message,
-    /// with the time after the level in a verbose log, and a log that is a file kept under its limit,
+    /// The Linux daemon's, which [`start`] gives: the level padded to five, a space, the time of day
+    /// in UTC to the millisecond (`00:48:33.142`), a space and the message, with the time since the start in
+    /// brackets after the clock in a verbose log, and a log that is a file kept under its limit,
     /// with the lines a [`Keeper`] keeps.
     Levelled,
     /// The prefix, then the message, at every level: no level word, no time and no limit. Such lines
@@ -373,6 +414,37 @@ mod tests {
         assert!(!line.chars().any(char::is_control));
         assert!(line.contains("game.exe\\nERROR"));
         assert_eq!(one_line(&format_args!("plain {}", 1)), "plain 1");
+    }
+
+    #[test]
+    fn the_clock_is_the_time_of_day_in_utc_to_the_millisecond() {
+        // 1_700_000_000 is 2023-11-14 22:13:20 UTC.
+        assert_eq!(clock(Duration::from_millis(1_700_000_000_142)), "22:13:20.142");
+        assert_eq!(clock(Duration::from_millis(86_400_000 * 3 + 5)), "00:00:00.005");
+        assert_eq!(clock(Duration::from_millis(86_399_999)), "23:59:59.999");
+    }
+
+    #[test]
+    fn a_line_has_its_clock_after_its_level_and_before_its_time() {
+        let line = timed_line("00:48:33.142", Duration::from_millis(1234), Level::Warn, "a warning");
+        assert_eq!(line, "WARN  00:48:33.142 [    1.234] a warning");
+        assert_eq!(without_clock(" 00:48:33.142 [    1.234] a warning"), "[    1.234] a warning");
+        // A line from before the clock, or a message that only looks like one, is left as it is.
+        assert_eq!(without_clock("[    1.234] a warning"), "[    1.234] a warning");
+        assert_eq!(without_clock("00:48:33 no milliseconds"), "00:48:33 no milliseconds");
+    }
+
+    #[test]
+    fn the_keeper_reads_a_message_after_the_clock_and_the_time() {
+        let mut keeper = Keeper::default();
+        assert!(
+            keeper
+                .keeps(b"DEBUG 00:48:33.142 [  463.771] process 0x40181cc0 is guest pid 11900, Heaven.exe\n")
+        );
+        assert!(keeper.keeps(b"DEBUG 00:48:33.142 map 0x40001180 at 0x5000000\n"));
+        assert!(keeper.keeps(b"DEBUG 00:48:33.142 [    5.673] unmap 0x451d60000 in space SpaceId(2076)\n"));
+        assert!(!keeper.keeps(b"DEBUG 00:48:33.142 [  467.385] intel process-gone process=0x40181cc0\n"));
+        assert!(keeper.keeps(b"WARN  00:48:33.142 [    7.000] a warning\n"));
     }
 
     fn log_file(name: &str, bytes: &[u8]) -> File {
