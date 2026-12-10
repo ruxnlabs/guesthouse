@@ -346,12 +346,19 @@ pub fn run_window(launch: WindowLaunch) {
             },
         );
         // GPUI opens the window in a task of its own, and picks its GPU then. Where none can draw
-        // the window it answers with an error, and the app ends saying why, as `check_window` did
-        // when it asked for a device itself.
+        // the window it answers with an error. On Linux the app ends saying why, as `check_window`
+        // did when it asked for a device itself. Windows and the Mac draw with Direct3D and Metal,
+        // and their apps have no terminal to say it in: there it is a panic, as it was before GPUI
+        // answered with an error, which the Windows app's panic file and the Mac's crash report keep.
         cx.spawn(async move |_| {
             if let Err(err) = opening.await {
-                eprintln!("The window can't open: {}", NoWindow::NoVulkan(format!("{err:#}")));
-                std::process::exit(1);
+                #[cfg(target_os = "linux")]
+                {
+                    eprintln!("The window can't open: {}", NoWindow::NoVulkan(format!("{err:#}")));
+                    std::process::exit(1);
+                }
+                #[cfg(not(target_os = "linux"))]
+                panic!("the window can't open: {err:#}");
             }
         })
         .detach();
