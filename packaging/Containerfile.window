@@ -4,7 +4,7 @@
 # opens Wayland's client, Vulkan and fontconfig itself. Rust is the Rust project's own toolchain at a fixed version, from
 # rustup as in Containerfile.macos: GPUI 0.3.0 needs 1.100, and Ubuntu 24.04's own newest is 1.97. Cargo's own folder stays
 # the builder's, so only the toolchain is the image's. Everything else is built in Containerfile, as before.
-FROM docker.io/library/ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
+FROM docker.io/library/ubuntu:24.10@sha256:cdf755952ed117f6126ff4e65810bf93767d4c38f5c7185b50ec1f1078b464cc
 ARG RUST_TOOLCHAIN=1.100.1
 ENV RUSTUP_HOME=/opt/rustup PATH=/opt/rust/bin:$PATH
 RUN apt-get update \
