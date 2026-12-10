@@ -86,6 +86,19 @@ pub struct Mapping {
 }
 
 /// The client, and the handles it hands out.
+/// Whether the timer on the doorbell's page may answer for the card's clock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageClock {
+    /// Not compared yet: the page isn't mapped, or the clock hasn't been asked for since it was.
+    Untried,
+    Agrees,
+    Differs,
+}
+
+/// How far the page's timer and the RM's answer may be apart and still be one clock. The two are
+/// read microseconds apart; a clock that isn't the card's is off by far more than this.
+const PAGE_CLOCK_SLACK_NANOS: u64 = 1_000_000;
+
 pub struct Device<R> {
     pub rm: R,
     /// How long a graphics channel group may hold the GPU. 0 leaves the RM's own choice.
@@ -100,6 +113,8 @@ pub struct Device<R> {
     pub instance: u32,
     /// One doorbell page serves every channel.
     pub doorbell_mapped: bool,
+    /// Whether the timer on that page has been seen to be the card's clock.
+    page_clock: PageClock,
     pub(crate) guest_clock: GuestClock,
     next_handle: Handle,
     /// Handles the RM has been told to free, oldest first, which are made again before any new one.
@@ -154,6 +169,7 @@ impl<R: Rm> Device<R> {
             subdevice: SUBDEVICE_HANDLE,
             instance,
             doorbell_mapped: false,
+            page_clock: PageClock::Untried,
             guest_clock: GuestClock::default(),
             next_handle: FIRST_OBJECT,
             freed_handles: VecDeque::new(),
@@ -347,17 +363,47 @@ impl<R: Rm> Device<R> {
     }
 
     /// The GPU's clock in nanoseconds, which is what its timestamps count. Read from the doorbell's
-    /// page once that is mapped, and asked of the RM until then.
+    /// page once that is mapped and its timer has been seen to agree with the RM's, and asked of
+    /// the RM otherwise.
     ///
     /// Asking the RM waits for the host driver's lock, and a guest asks for this clock many times a
     /// frame. Measured: a program on the host read the card's sensors ten times a second and held
     /// the lock for 13 ms each time, where Marathon asks 93 times a frame, so one frame in eight
     /// took 14 ms longer.
+    ///
+    /// The driver makes that page the same way for every chip from Turing on
+    /// (`kfifoConstructUsermodeMemdescs_TU102`, with `clc361.h`'s layout), so its timer is there on
+    /// every card this backend runs. Each card still shows it once before it is trusted.
     pub fn gpu_time(&mut self) -> Result<u64, RmError> {
-        match self.rm.read_gpu_timer() {
-            Some(time) => Ok(time),
-            None => self.gpu_time_from_rm(),
+        if self.page_clock == PageClock::Untried {
+            return self.try_page_clock();
         }
+        match self.rm.read_gpu_timer() {
+            Some(time) if self.page_clock == PageClock::Agrees => Ok(time),
+            _ => self.gpu_time_from_rm(),
+        }
+    }
+
+    /// Asks the RM, with a reading of the page's timer on each side once the page is mapped. The
+    /// RM's answer has to fall between the two for the page to be used from here on.
+    fn try_page_clock(&mut self) -> Result<u64, RmError> {
+        let before = self.rm.read_gpu_timer();
+        let asked = self.gpu_time_from_rm()?;
+        let (Some(before), Some(after)) = (before, self.rm.read_gpu_timer()) else {
+            return Ok(asked);
+        };
+        let agrees = before <= asked.saturating_add(PAGE_CLOCK_SLACK_NANOS)
+            && asked <= after.saturating_add(PAGE_CLOCK_SLACK_NANOS);
+        if agrees {
+            self.page_clock = PageClock::Agrees;
+            log::info!("the card's clock is read from the doorbell's page from here on");
+        } else {
+            self.page_clock = PageClock::Differs;
+            log::warn!(
+                "the timer on the doorbell's page ({before} to {after}) isn't the card's clock ({asked}), so each clock answer asks the host driver"
+            );
+        }
+        Ok(asked)
     }
 
     /// The same clock, asked of the RM.
@@ -410,20 +456,38 @@ mod tests {
         Device::open(FakeRm::new(), &HOST_615).unwrap()
     }
 
+    fn clock_asks(device: &Device<FakeRm>) -> usize {
+        let asked = |call: &&Call| matches!(call, Call::Control { command: CONTROL_GET_TIME, .. });
+        device.rm.calls.iter().filter(asked).count()
+    }
+
     #[test]
-    fn the_clock_is_read_from_the_doorbells_page_once_it_is_there() {
-        let asks = |device: &Device<FakeRm>| {
-            let asked = |call: &&Call| matches!(call, Call::Control { command: CONTROL_GET_TIME, .. });
-            device.rm.calls.iter().filter(asked).count()
-        };
+    fn the_clock_is_read_from_the_doorbells_page_once_it_agrees_with_the_rm() {
         let mut device = device();
         crate::rm::fake_card::install(&mut device.rm);
         assert_eq!(device.gpu_time().unwrap(), 123_456_789);
-        assert_eq!(asks(&device), 1);
+        assert_eq!(clock_asks(&device), 1, "no page yet, so the RM is asked");
 
+        // The page comes with the first channel. Its timer is the RM's clock, a little earlier.
+        device.rm.gpu_timer = Some(123_456_000);
+        assert_eq!(device.gpu_time().unwrap(), 123_456_789);
+        assert_eq!(clock_asks(&device), 2, "the RM is asked once more, to compare");
+
+        device.rm.gpu_timer = Some(123_999_000);
+        assert_eq!(device.gpu_time().unwrap(), 123_999_000);
+        assert_eq!(device.gpu_time().unwrap(), 123_999_000);
+        assert_eq!(clock_asks(&device), 2, "the RM and its lock are left alone");
+    }
+
+    #[test]
+    fn a_page_timer_that_is_not_the_cards_clock_is_never_used() {
+        let mut device = device();
+        crate::rm::fake_card::install(&mut device.rm);
         device.rm.gpu_timer = Some(5_000);
-        assert_eq!(device.gpu_time().unwrap(), 5_000);
-        assert_eq!(asks(&device), 1, "the RM and its lock are left alone");
+        for asks in 1..=3 {
+            assert_eq!(device.gpu_time().unwrap(), 123_456_789);
+            assert_eq!(clock_asks(&device), asks);
+        }
     }
 
     #[test]

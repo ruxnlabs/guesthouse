@@ -3,11 +3,13 @@
 //!
 //! `clock_probe [reads] [gap in microseconds] [page]` prints how long the reads took, and when the
 //! slow ones fell: through the RM, or with `page` from the doorbell's page as the backend reads it
-//! once a channel is made. It first prints how far the two readings are apart. For a Blackwell card.
+//! once a channel is made. It first prints how far the two readings are apart.
 
 #[cfg(target_os = "linux")]
 fn main() {
-    use guesthouse_backend_nvidia::profile::{BLACKWELL, host_branch, host_branch_of_version};
+    use guesthouse_backend_nvidia::profile::{
+        ADA, AMPERE, BLACKWELL, TURING, host_branch, host_branch_of_version,
+    };
     use guesthouse_backend_nvidia::rm::Rm;
     use guesthouse_backend_nvidia::rm::device::Device;
     use guesthouse_backend_nvidia::rm::linux::LinuxRm;
@@ -21,10 +23,17 @@ fn main() {
     let rm = LinuxRm::open_card(version, sizes, 0).expect("the card's device files open");
     let mut device = Device::open(rm, sizes).expect("client, device and subdevice");
 
-    // The page a channel's doorbell is on also has the card's timer. A channel's making maps it.
-    let usermode =
-        device.alloc(device.subdevice, BLACKWELL.usermode_class, &mut []).expect("the usermode object");
+    // The page a channel's doorbell is on also has the card's timer. A channel's making maps it,
+    // through the usermode class of the card's generation: the RM refuses the others.
+    let (class, usermode) = [BLACKWELL, ADA, AMPERE, TURING]
+        .iter()
+        .find_map(|generation| {
+            let made = device.alloc(device.subdevice, generation.usermode_class, &mut []);
+            made.ok().map(|usermode| (generation.usermode_class, usermode))
+        })
+        .expect("a usermode class this card takes");
     device.rm.map_doorbell(device.subdevice, usermode).expect("the doorbell's page maps");
+    println!("usermode class {class:#x}");
     let apart: Vec<i128> = (0..5)
         .map(|_| {
             let asked = device.gpu_time_from_rm().expect("the card's clock");
