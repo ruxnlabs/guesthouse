@@ -1,6 +1,6 @@
 #!/bin/bash
 # Tests the hookscript's check of Proxmox's QEMU, packaging/proxmox/hookscript.sh's check_qemu, against a
-# stand-in QEMU and dpkg-query, with no root and no Proxmox. The script is read in without the part at its end
+# stand-in QEMU and dpkg-query, with no root and no Proxmox, and the snippet that runs the package's hookscript. The script is read in without the part at its end
 # that runs a phase, and the tests set QEMU and PATH after that.
 #
 # Usage: tests/proxmox/hookscript.sh [TEST...]. SHELL_UNDER_TEST names the shell, sh if not, as Proxmox's sh is dash.
@@ -170,6 +170,75 @@ test_pre_start_checks_qemu_before_the_daemon_starts() {
     [ "$(grep -n -e '^    check_qemu$' -e 'systemd-run' "$T/start_daemon" | head -n 1 | cut -d: -f2)" = '    check_qemu' ] ||
         fail "start_daemon doesn't run check_qemu before systemd-run"
     : >"$T/out"
+}
+
+# The snippet setup-vm.sh from the package puts in the storage, with the package's hookscript at a path of the
+# test's: it runs that one with Proxmox's words, and without it stops the start alone, and says why.
+SNIPPET=$REPO/packaging/proxmox/hookscript-snippet.sh
+
+snippet_with() {
+    status=0
+    "$SHELL_UNDER_TEST" "$T/snippet" "$@" >"$T/out" 2>&1 || status=$?
+}
+
+make_snippet() {
+    mkdir -p "$T/package"
+    sed "s|^hook=/usr/share/guesthouse-pve/hookscript.sh$|hook=$T/package/hookscript.sh|" "$SNIPPET" >"$T/snippet"
+    grep -qxF "hook=$T/package/hookscript.sh" "$T/snippet" || fail "the snippet names no hookscript of the package's"
+    printf '#!/bin/sh\necho "the package'"'"'s hookscript: $*"\nexit 3\n' >"$T/package/hookscript.sh"
+    chmod +x "$T/package/hookscript.sh"
+}
+
+test_the_snippet_runs_the_packages_hookscript() {
+    make_snippet
+    for phase in pre-start post-start pre-stop post-stop; do
+        snippet_with 101 "$phase"
+        exit_was 3
+        said "the package's hookscript: 101 $phase"
+    done
+}
+
+test_the_snippet_without_the_package_stops_only_the_start() {
+    make_snippet
+    rm "$T/package/hookscript.sh"
+    snippet_with 101 pre-start
+    exit_was 1
+    said "guesthouse hookscript, VM 101, pre-start: there's no $T/package/hookscript.sh, so the package guesthouse-pve isn't installed here"
+    for phase in post-start pre-stop; do
+        snippet_with 101 "$phase"
+        exit_was 0
+        said_nothing
+    done
+}
+
+# A VM that ran while the package went: post-stop stops its daemon's unit and takes its memory files away.
+test_the_snippet_without_the_package_cleans_up_after_a_stop() {
+    make_snippet
+    rm "$T/package/hookscript.sh"
+    mkdir -p "$T/bin"
+    printf '#!/bin/sh\necho "systemctl $*" >>"%s/systemctl"\n' "$T" >"$T/bin/systemctl"
+    chmod +x "$T/bin/systemctl"
+    vmid=9$$
+    : >"/dev/shm/gpupv-ram.$vmid" && : >"/dev/shm/gpupv-window.$vmid" || { fail "/dev/shm can't be written here"; return; }
+    status=0
+    PATH="$T/bin:$PATH" "$SHELL_UNDER_TEST" "$T/snippet" "$vmid" post-stop >"$T/out" 2>&1 || status=$?
+    exit_was 0
+    said "Its daemon's unit, guesthouse-daemon-$vmid, is stopped, and its memory files in /dev/shm are gone."
+    grep -qx "systemctl stop guesthouse-daemon-$vmid" "$T/systemctl" || fail "it didn't stop the unit"
+    [ ! -e "/dev/shm/gpupv-ram.$vmid" ] && [ ! -e "/dev/shm/gpupv-window.$vmid" ] || fail "the memory files are left"
+    rm -f "/dev/shm/gpupv-ram.$vmid" "/dev/shm/gpupv-window.$vmid"
+    snippet_with "../$vmid" post-stop
+    exit_was 0
+    said_nothing
+}
+
+# Where the snippet looks is where the package puts the hookscript, and where setup-vm.sh knows it's from.
+test_the_snippet_the_package_and_setup_vm_agree_on_the_folder() {
+    : >"$T/out"
+    grep -qx 'hook=/usr/share/guesthouse-pve/hookscript.sh' "$SNIPPET" || fail "the snippet doesn't run /usr/share/guesthouse-pve/hookscript.sh"
+    grep -qx 'PACKAGE_SHARE=/usr/share/guesthouse-pve' "$REPO/packaging/proxmox/setup-vm.sh" || fail "setup-vm.sh's PACKAGE_SHARE isn't it"
+    grep -qx 'PACKAGE_SHARE=/usr/share/guesthouse-pve' "$REPO/packaging/proxmox/guesthouse-pve.sh" || fail "guesthouse-pve.sh's PACKAGE_SHARE isn't it"
+    grep -qx 'SHARE=/usr/share/guesthouse-pve' "$REPO/packaging/packages/build-guesthouse-pve.sh" || fail "the package's SHARE isn't it"
 }
 
 # --- Running them ---

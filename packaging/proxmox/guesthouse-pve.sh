@@ -66,6 +66,12 @@ export LC_ALL=C
 ROOT=${GUESTHOUSE_PVE_ROOT:-}
 # The folder of this script, where its parts are. A link to it leads there too.
 HERE=$(CDPATH='' cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)
+# Where the package guesthouse-pve has these scripts, with guesthouse-pve in /usr/sbin. What's said to run next is
+# named as it's run here: from the package, or from a clone.
+PACKAGE_SHARE=/usr/share/guesthouse-pve
+SELF=packaging/proxmox/guesthouse-pve.sh SETUP_VM_SELF=packaging/proxmox/setup-vm.sh
+BUILD_SELF=packaging/proxmox/build-pve-qemu-kvm.sh
+[ "$HERE" != "$PACKAGE_SHARE" ] || SELF=guesthouse-pve SETUP_VM_SELF=$PACKAGE_SHARE/setup-vm.sh BUILD_SELF="a clone's $BUILD_SELF"
 # The cards Windows has run on with GPU-PV under Proxmox, as docs/proxmox.md has them. Which cards Guesthouse
 # itself knows is guesthouse-check's to say, and this asks it.
 PROXMOX_RAN_CARDS='1002:15bf'
@@ -544,7 +550,7 @@ check_qemu() {
             fail "pve-qemu-kvm" "${state#* }, half installed: dpkg has it as ${state%% *}." \
                 "dpkg --configure -a finishes it, and dpkg --audit says what's left. VMs may not start until then."
         else
-            fail "pve-qemu-kvm" "It isn't installed." "Proxmox VE needs it. apt install pve-qemu-kvm, then packaging/proxmox/guesthouse-pve.sh qemu."
+            fail "pve-qemu-kvm" "It isn't installed." "Proxmox VE needs it. apt install pve-qemu-kvm, then $SELF qemu."
         fi
         return
     fi
@@ -552,7 +558,14 @@ check_qemu() {
         *+gpupv*) ;;
         *)
             fail "pve-qemu-kvm" "$version, Proxmox's own, which has no GPU-PV devices." \
-                "packaging/proxmox/guesthouse-pve.sh qemu puts in the build from $repo, with a pin that keeps it. Or build one with packaging/proxmox/build-pve-qemu-kvm.sh $version, install it and hold it, as docs/proxmox.md says."
+                "$SELF qemu puts in the build from $repo, with a pin that keeps it. Or build one with $BUILD_SELF $version, install it and hold it, as docs/proxmox.md says."
+            # As when no other source has pve-qemu-kvm, and host's pin from before, at 100, is there.
+            candidate=$(apt-cache -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= policy pve-qemu-kvm 2>/dev/null |
+                sed -n 's/^ *Candidate: *//p' | head -n 1)
+            case $candidate in
+                *+gpupv*) warning "pve-qemu-kvm, kept" "apt upgrade puts in $candidate in its place, though qemu wasn't asked." \
+                    "host's pin at -1 in /etc/apt/preferences.d/guesthouse-gpupv keeps it out, and $SELF host writes it. Or $SELF qemu takes it on purpose." ;;
+            esac
             return ;;
     esac
     if ! missing=$(qemu_lacks) && [ -n "$missing" ]; then
@@ -562,7 +575,7 @@ check_qemu() {
     fi
     if [ -n "$missing" ]; then
         fail "pve-qemu-kvm" "$version, but its QEMU lacks: $missing." \
-            "packaging/proxmox/guesthouse-pve.sh qemu puts in a newer build from $repo, or build it again with packaging/proxmox/build-pve-qemu-kvm.sh."
+            "$SELF qemu puts in a newer build from $repo, or build it again with $BUILD_SELF."
         return
     fi
     ok "pve-qemu-kvm" "$version, with the GPU-PV devices."
@@ -572,14 +585,14 @@ check_qemu() {
         pin*) ok "pve-qemu-kvm, kept" "A pin keeps it, at priority ${kept#pin }." ;;
         repo*) note "pve-qemu-kvm, kept" "A pin keeps pve-qemu-kvm to builds with GPU-PV, and apt upgrade puts in ${kept#repo } in its place." ;;
         *) warning "pve-qemu-kvm, kept" "No hold or pin keeps it." \
-            "The next update of Proxmox's QEMU puts its package back, and VMs with the GPU stop starting. packaging/proxmox/guesthouse-pve.sh qemu pins it to $repo's builds, or apt-mark hold pve-qemu-kvm for a build of your own." ;;
+            "The next update of Proxmox's QEMU puts its package back, and VMs with the GPU stop starting. $SELF qemu pins it to $repo's builds, or apt-mark hold pve-qemu-kvm for a build of your own." ;;
     esac
     base=$(base_version "$version")
     newest=${newest%% *}
     if [ -n "$newest" ] && older "$base" "$newest"; then
         case $kept in
             pin* | repo*) fix="With the pin, apt upgrade brings $repo's build of it once the suite has one." ;;
-            *) fix="Its fixes don't come until it's built: packaging/proxmox/build-pve-qemu-kvm.sh newest, then install and hold it." ;;
+            *) fix="Its fixes don't come until it's built: $BUILD_SELF newest, then install and hold it." ;;
         esac
         warning "pve-qemu-kvm, Proxmox's newest" "Proxmox has $newest, and this build is of $base." "$fix"
     elif [ -n "$newest" ]; then
@@ -612,10 +625,10 @@ check_guesthouse() {
     if [ -z "$users" ]; then
         if [ -x "$(file "$PACKAGE_PROGRAM/guesthouse-vm")" ]; then
             fail "Guesthouse" "Its package is installed, and no ordinary user is in the group kvm to use it." \
-                "packaging/proxmox/guesthouse-pve.sh host --user NAME sets one up."
+                "$SELF host --user NAME sets one up."
         else
             fail "Guesthouse" "No user here has it installed." \
-                "packaging/proxmox/guesthouse-pve.sh host sets up a user and installs it. By hand: an ordinary user, with lingering on and in the groups kvm and render, as docs/headless.md says."
+                "$SELF host sets up a user and installs it. By hand: an ordinary user, with lingering on and in the groups kvm and render, as docs/headless.md says."
         fi
         return
     fi
@@ -717,7 +730,7 @@ check_vms() {
             warning "/etc/guesthouse/proxmox/$id.conf" "There's no VM $id." \
                 "setup-vm.sh counts its slot as taken until the file goes."
     done
-    [ -n "$any" ] || note "VMs" "None has the GPU's words yet." "packaging/proxmox/setup-vm.sh sets one up."
+    [ -n "$any" ] || note "VMs" "None has the GPU's words yet." "$SETUP_VM_SELF sets one up."
 }
 
 # A failed result for the VM being checked, which then isn't ok.
@@ -754,20 +767,25 @@ check_windows_vm() {
     esac
     [ "${balloon:-1}" = 0 ] || problem "balloon: ${balloon:-on}." "qm set $vmid --balloon 0, as the RAM file is taken whole at the start."
     if [ -z "$ram_size" ] || [ -z "$ram_vm" ] || [ -z "$window_vm" ] || [ -z "$slot" ]; then
-        problem "args: lacks the RAM backend, the window's file or the sockets it needs." "packaging/proxmox/setup-vm.sh $vmid MACHINE writes them."
+        problem "args: lacks the RAM backend, the window's file or the sockets it needs." "$SETUP_VM_SELF $vmid MACHINE writes them."
     else
         for other in "$ram_vm" "$window_vm"; do
             [ "$other" = "$vmid" ] && continue
             problem "args: names the memory files of VM $other." \
-                "It came from VM $other, as a restore or a clone does. packaging/proxmox/setup-vm.sh $vmid MACHINE puts it right."
+                "It came from VM $other, as a restore or a clone does. $SETUP_VM_SELF $vmid MACHINE puts it right."
             break
         done
         [ "$((ram_size * 1024))" = "$memory" ] ||
             problem "memory: $memory, and args: gives the RAM file ${ram_size}G." "They have to agree. setup-vm.sh sets both."
     fi
     case $hook in
-        '') problem "It has no hookscript, so nothing starts its daemon." "packaging/proxmox/setup-vm.sh sets one." ;;
+        '') problem "It has no hookscript, so nothing starts its daemon." "$SETUP_VM_SELF sets one." ;;
         */guesthouse.sh) check_hook_conf ;;
+        # setup-vm.sh from the package names this, which runs the package's hookscript.
+        */guesthouse-pve.sh)
+            [ -x "$(file "$PACKAGE_SHARE/hookscript.sh")" ] ||
+                problem "Its hookscript runs guesthouse-pve's, and that package isn't installed." "apt install guesthouse-pve, as docs/proxmox.md says."
+            check_hook_conf ;;
         *)
             [ -z "$report" ] || hook='another hookscript'
             note "$title" "Its hookscript is $hook, not Guesthouse's, so what it reads isn't checked." ;;
@@ -794,7 +812,7 @@ check_hook_conf() {
     hook_conf=$(file "/etc/guesthouse/proxmox/$vmid.conf")
     if [ ! -r "$hook_conf" ]; then
         problem "/etc/guesthouse/proxmox/$vmid.conf isn't there, so the hookscript won't start it." \
-            "packaging/proxmox/setup-vm.sh $vmid MACHINE writes it."
+            "$SETUP_VM_SELF $vmid MACHINE writes it."
         return
     fi
     conf_slot=$(sed -n 's/^slot=//p' "$hook_conf")
@@ -965,7 +983,7 @@ main() {
         host) . "$HERE/guesthouse-pve-host.sh" && host "$@" ;;
         qemu) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-qemu.sh" && qemu_command "$@" ;;
         vm) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-vm.sh" && vm "$@" ;;
-        -h | --help | help) sed -n '2,/^set -u$/ { /^#/ s/^# \{0,1\}//p }' "$0" ;;
+        -h | --help | help) sed -n '2,/^set -u$/ { /^#/ s/^# \{0,1\}//p }' "$0" | sed "s|packaging/proxmox/guesthouse-pve.sh|$SELF|" ;;
         *) die "there's no $command. There are check, host, qemu and vm." ;;
     esac
 }

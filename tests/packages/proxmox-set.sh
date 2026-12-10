@@ -1,8 +1,8 @@
 #!/bin/bash
 # Tests packaging/packages/proxmox-set.sh on made-up repositories, with tiny packages and a key made for the
-# test. For release: that it takes a release's newest build from Guesthouse's apt repository on a file: URL,
-# the one latest.json names when it's given none, nothing when testing has it, and nothing that the signed
-# index doesn't name. For promote: that a set goes to stable whole, that it has to name each package testing
+# test. For release: that it takes a release's newest build of guesthouse and guesthouse-pve from Guesthouse's
+# apt repository on a file: URL, of the release latest.json names when it's given none, guesthouse alone for a
+# release from before guesthouse-pve, nothing that testing has, and nothing that the signed index doesn't name. For promote: that a set goes to stable whole, that it has to name each package testing
 # has, that a package stable has already stays, and that nothing is copied when testing's signature, its
 # index or a file isn't what it should be, or when stable has something newer.
 #
@@ -145,6 +145,9 @@ refuses "isn't NAME=VERSION" guesthouse guesthouse-pve=0.18.0-1 pve-qemu-kvm=11.
 refuses "doesn't look like a version" 'guesthouse=0.18.0-1;x' guesthouse-pve=0.18.0-1 pve-qemu-kvm=11.1.3-4+gpupv2
 refuses "doesn't look like a version" "guesthouse=0.18.0-1
 x" guesthouse-pve=0.18.0-1 pve-qemu-kvm=11.1.3-4+gpupv2
+# guesthouse and guesthouse-pve go together from one release.
+tree guesthouse=0.18.0-1 guesthouse-pve=0.17.0-1 guesthouse-pve=0.18.0-1 pve-qemu-kvm=11.1.3-4+gpupv2
+refuses 'the set has guesthouse 0.18.0-1 and guesthouse-pve 0.17.0-1' guesthouse=0.18.0-1 guesthouse-pve=0.17.0-1 pve-qemu-kvm=11.1.3-4+gpupv2
 promote guesthouse=0.18.0-1 guesthouse-pve=0.18.0-1 pve-qemu-kvm=11.1.3-4+gpupv2 || fail "the set of three didn't go: $(cat "$WORK/out")"
 grep -q '^guesthouse-pve_0.18.0-1_all.deb$' <(cd "$WORK/tree/pool/stable" && ls) || fail "guesthouse-pve, for all architectures, isn't in stable."
 
@@ -196,7 +199,8 @@ for odd in pool/stable/../testing/guesthouse_0.18.0-1_amd64.deb pool/testing/../
     refuses "$odd" $set_now
 done
 
-# release: Guesthouse's apt repository on a file: URL, with two builds of 0.18.0 and an older release.
+# release: Guesthouse's apt repository on a file: URL, with two builds of 0.18.0 and an older release, and
+# no guesthouse-pve, as before it was made.
 apt_has() {
     rm -rf "$WORK/pkg" "$WORK/new"
     suite "$WORK/pkg/apt" stable "$@"
@@ -221,6 +225,30 @@ grep -q 'has no guesthouse 0.19.0' "$WORK/out" || fail "release 0.19.0 stopped, 
 [ "$(grep -c 'Asking again' "$WORK/out")" = 1 ] || fail "release 0.19.0 didn't ask the repository again once: $(cat "$WORK/out")"
 release '0.18.0-1' >/dev/null && fail "release took a version with a build number."
 rm -f "$WORK/tree/pool/testing/guesthouse_"*
+
+# guesthouse-pve comes with its release, each package as testing hasn't got it, and none from another release.
+tree pve-qemu-kvm=11.1.3-4+gpupv2
+apt_has guesthouse=0.18.0-1 guesthouse-pve=0.17.0-1 guesthouse-pve=0.18.0-1 guesthouse-pve=0.18.0-2
+took=$(release) || fail "release with guesthouse-pve stopped: $(cat "$WORK/out")"
+[ "$took" = "$(printf '%s\n' "$WORK/new/guesthouse_0.18.0-1_amd64.deb" "$WORK/new/guesthouse-pve_0.18.0-2_all.deb")" ] ||
+    fail "release took $took, not guesthouse and guesthouse-pve's newest build of 0.18.0."
+cmp -s "$WORK/new/guesthouse-pve_0.18.0-2_all.deb" "$WORK/pkg/apt/pool/stable/guesthouse-pve_0.18.0-2_all.deb" ||
+    fail "release's guesthouse-pve isn't the apt repository's."
+cp "$WORK/pkg/apt/pool/stable/guesthouse_0.18.0-1_amd64.deb" "$WORK/tree/pool/testing/"
+took=$(release) || fail "release with testing having guesthouse stopped: $(cat "$WORK/out")"
+[ "$took" = "$WORK/new/guesthouse-pve_0.18.0-2_all.deb" ] || fail "release took ${took:-nothing} with testing having guesthouse, not guesthouse-pve alone."
+rm -f "$WORK/tree/pool/testing/guesthouse_"*
+# A release from before guesthouse-pve has guesthouse alone, and says so.
+apt_has guesthouse=0.18.0-1 guesthouse-pve=0.17.0-1
+took=$(release) || fail "release of a release without guesthouse-pve stopped: $(cat "$WORK/out")"
+[ "$took" = "$WORK/new/guesthouse_0.18.0-1_amd64.deb" ] || fail "release took $took for a release without guesthouse-pve."
+grep -q 'has no guesthouse-pve 0.18.0, as 0.18.0 is from before it' "$WORK/out" || fail "release doesn't say there's no guesthouse-pve: $(cat "$WORK/out")"
+# A guesthouse-pve that isn't the index's names neither.
+apt_has guesthouse=0.18.0-1 guesthouse-pve=0.18.0-1
+cp "$(deb guesthouse-pve 0.18.0-1 other)" "$WORK/pkg/apt/pool/stable/"
+took=$(release) && fail "release took a guesthouse-pve the index doesn't name."
+[ -z "$took" ] || fail "release named $took, with a guesthouse-pve that isn't the index's."
+grep -q "guesthouse-pve_0.18.0-1_all.deb isn't the file Guesthouse's apt repository names" "$WORK/out" || fail "release stopped, but not for guesthouse-pve: $(cat "$WORK/out")"
 
 # What isn't the signed index's stops it.
 apt_has guesthouse=0.18.0-1

@@ -49,7 +49,7 @@ test_host_sets_a_fresh_host_up_and_a_second_run_does_nothing() {
     grep -qx 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"' "$R/etc/default/grub.guesthouse-pve" || fail "the old GRUB file isn't kept"
     [ "$(cat "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources")" = "$(printf 'Types: deb\nURIs: https://pkg.ruxn.com/proxmox\nSuites: stable\nComponents: main\nSigned-By: /etc/apt/keyrings/ruxn-pkg.gpg')" ] ||
         fail "the sources are $(cat "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources")"
-    [ "$(cat "$R/etc/apt/preferences.d/guesthouse-gpupv")" = "$(printf 'Package: pve-qemu-kvm\nPin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm\nPin-Priority: 100')" ] ||
+    [ "$(cat "$R/etc/apt/preferences.d/guesthouse-gpupv")" = "$(printf 'Package: pve-qemu-kvm\nPin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm\nPin-Priority: -1')" ] ||
         fail "the pin is $(cat "$R/etc/apt/preferences.d/guesthouse-gpupv")"
     [ ! -e "$R/etc/apt/sources.list.d/guesthouse.sources" ] || fail "it added Guesthouse's own apt repository"
     [ -f "$R/etc/apt/keyrings/ruxn-pkg.gpg" ] || fail "no key"
@@ -544,4 +544,32 @@ test_host_installs_nothing_while_guesthouse_s_own_repository_is_on_elsewhere() {
     said "Guesthouse's package isn't installed until Guesthouse's own apt repository is off"
     not_called "apt-get install"
     grep -qx 'Suites: stable' "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources" || fail "no Proxmox repository"
+}
+
+# host's pin from before, at 100, let the repository's pve-qemu-kvm in where no other source had one, as with
+# Proxmox's enterprise repository and no subscription. host puts its pin at -1 in its place, on any host.
+test_host_puts_its_pin_from_before_anew() {
+    printf 'Package: pve-qemu-kvm\nPin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm\nPin-Priority: 100\n' >"$R/etc/apt/preferences.d/guesthouse-gpupv"
+    mkdir -p "$R/var/log"
+    run_host --user alice --dry-run
+    exit_was 2
+    said " 1. Write /etc/apt/preferences.d/guesthouse-gpupv anew, with the repository's pve-qemu-kvm at -1 in place of 100."
+    run_host --user alice --yes
+    exit_was 0
+    [ "$(cat "$R/etc/apt/preferences.d/guesthouse-gpupv")" = "$(printf 'Package: pve-qemu-kvm\nPin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm\nPin-Priority: -1')" ] ||
+        fail "the pin is $(cat "$R/etc/apt/preferences.d/guesthouse-gpupv")"
+    run_host --user alice --yes
+    said "Nothing to do: the host has what host sets up."
+}
+
+# A keyring with Guesthouse's key and another is put anew, as one without it is.
+test_host_puts_a_keyring_with_more_keys_anew() {
+    make_fresh_host
+    mkdir -p "$R/etc/apt/keyrings"
+    printf 'made-up key %s\nmade-up key 0123456789ABCDEF0123456789ABCDEF01234567\n' "$(cat "$S/key")" >"$R/etc/apt/keyrings/ruxn-pkg.gpg"
+    run_host --dry-run
+    said "Put Guesthouse's signing key, 80BE19F31995110352B875E22425E7C41C3ACA45, in /etc/apt/keyrings/ruxn-pkg.gpg"
+    printf 'made-up key %s\n' "$(cat "$S/key")" >"$R/etc/apt/keyrings/ruxn-pkg.gpg"
+    run_host --dry-run
+    not_said "Put Guesthouse's signing key"
 }

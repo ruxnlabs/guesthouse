@@ -1,5 +1,6 @@
 #!/bin/bash
-# Tests packaging/proxmox/guesthouse-pve.sh check, host, qemu and vm on made-up hosts, with no root and no Proxmox.
+# Tests packaging/proxmox/guesthouse-pve.sh check, host, qemu and vm, and setup.sh, the one line, on made-up hosts,
+# with no root and no Proxmox.
 #
 # Each test gets a folder with a host of its own in it: the files under /sys, /proc and /etc that the script
 # reads, and stand-ins for the programs it runs (pveversion, dpkg-query, apt-cache, QEMU, runuser and df,
@@ -802,6 +803,9 @@ test_check_says_where_guesthouse_s_package_comes_from() {
 # vm new's tests, on the same made-up hosts.
 # shellcheck source=tests/proxmox/vm-tests.sh
 . "$HERE/vm-tests.sh"
+# setup.sh's tests, on the same made-up hosts.
+# shellcheck source=tests/proxmox/setup-tests.sh
+. "$HERE/setup-tests.sh"
 
 # --- Running them ---
 

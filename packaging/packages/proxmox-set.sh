@@ -9,18 +9,19 @@
 # TREE is the repository's folder, and KEYRING the public key, dearmored, that pkg.ruxn.com's indexes are
 # signed with.
 #
-# release fetches the deb of Guesthouse's release VERSION from Guesthouse's apt repository into the folder
-# OUT, and prints its path, when testing hasn't got it yet. It's the file that repository has, checked
-# against its signed index, so the attestation of the release's packages is this file's too. Without
+# release fetches the debs of Guesthouse's release VERSION, guesthouse and guesthouse-pve, from Guesthouse's
+# apt repository into the folder OUT, and prints the path of each that testing hasn't got yet, one on each
+# line. Each is the file that repository has, checked against its signed index, so the attestation of the
+# release's packages is this file's too. A release from before guesthouse-pve has guesthouse alone. Without
 # VERSION it's the release that guesthouse/latest.json names. packages.yml runs it for each release, and
 # proxmox-refresh.yml each day, which brings a release that's missing, as when its job was cancelled.
 #
 # promote copies one set from testing to stable, once that set has run with a GPU-PV VM on a real card.
 # Each NAME=VERSION is a package of the set as testing's index has it, such as guesthouse=0.18.0-1 or
 # pve-qemu-kvm=11.1.3-4+gpupv2. The set names each package testing has, so stable never mixes a Guesthouse
-# with a QEMU it didn't run with. A package that stable has in that version already stays as it is, and
-# after the copy each named version is the newest of its package in stable. Everything is checked before
-# anything is copied.
+# with a QEMU it didn't run with, and guesthouse and guesthouse-pve are of the same release. A package that
+# stable has in that version already stays as it is, and after the copy each named version is the newest of
+# its package in stable. Everything is checked before anything is copied.
 #
 # GUESTHOUSE_URL is where Guesthouse's part of pkg.ruxn.com is, for the tests.
 set -eu
@@ -92,6 +93,16 @@ fetch() {
     curl -fsSL --retry 3 --max-time "$1" -o "$2" "$3" || die "couldn't fetch $3."
 }
 
+# The newest build of the release of a package in an index, as guesthouse_0.18.0-2 would follow
+# guesthouse_0.18.0-1, as NAME VERSION FILENAME SHA256.
+newest_build() {
+    entries "$1" | awk -v n="$2" -v v="$3" '
+        $1 == n && index($2, v "-") == 1 && substr($2, length(v) + 2) ~ /^[0-9]+$/ {
+            print substr($2, length(v) + 2), $0
+        }
+    ' | sort -n | tail -n 1 | cut -d ' ' -f 2-
+}
+
 release() {
     [ $# -ge 3 ] && [ $# -le 4 ] || die "usage: proxmox-set.sh release TREE KEYRING OUT [VERSION]"
     tree=$1
@@ -107,21 +118,18 @@ release() {
     esac
     [ "$(printf '%s' "$version" | tr -cd . | wc -c)" = 2 ] || die "$version isn't a release's version."
     apt=$work/apt/dists/stable
+    index=$apt/main/binary-amd64/Packages
     mkdir -p "$apt/main/binary-amd64" "$out"
     # pkg.ruxn.com's cache keeps an index a minute, so right after a release it can still be the one
     # before, or InRelease and Packages from two publishes. It's asked again then, for a few minutes.
+    # guesthouse and guesthouse-pve go into the index together, so one is asked for.
     tries=${RELEASE_TRIES:-6}
     while :; do
         fetch 60 "$apt/InRelease" "$PKG/apt/dists/stable/InRelease"
-        fetch 60 "$apt/main/binary-amd64/Packages" "$PKG/apt/dists/stable/main/binary-amd64/Packages"
+        fetch 60 "$index" "$PKG/apt/dists/stable/main/binary-amd64/Packages"
         line=
         if check_index "Guesthouse's apt repository" "$apt" soft; then
-            # The release's newest build, as guesthouse_0.18.0-2 would follow guesthouse_0.18.0-1.
-            line=$(entries "$apt/main/binary-amd64/Packages" | awk -v v="$version" '
-                $1 == "guesthouse" && index($2, v "-") == 1 && substr($2, length(v) + 2) ~ /^[0-9]+$/ {
-                    print substr($2, length(v) + 2), $0
-                }
-            ' | sort -n | tail -n 1 | cut -d ' ' -f 2-)
+            line=$(newest_build "$index" guesthouse "$version")
         fi
         [ -z "$line" ] || break
         tries=$((tries - 1))
@@ -131,20 +139,31 @@ release() {
     done
     check_index "Guesthouse's apt repository" "$apt"
     [ -n "$line" ] || die "Guesthouse's apt repository has no guesthouse $version."
-    # shellcheck disable=SC2086 # the four words of an entry
-    set -f
-    set -- $line
-    set +f
-    base=$(file_in pool/stable "$3")
-    if [ -e "$tree/pool/testing/$base" ]; then
-        say "testing has $base already."
-        return
-    fi
-    fetch 1800 "$work/$base" "$PKG/apt/$3"
-    echo "$4  $work/$base" | sha256sum -c --quiet >/dev/null 2>&1 || die "$base isn't the file Guesthouse's apt repository names."
-    mv "$work/$base" "$out/$base"
-    say "$base is Guesthouse's release $version, for testing."
-    printf '%s\n' "$out/$base"
+    # Each is checked before any is named, so a file that isn't right names none.
+    taken=
+    for name in guesthouse guesthouse-pve; do
+        line=$(newest_build "$index" "$name" "$version")
+        if [ -z "$line" ]; then
+            say "Guesthouse's apt repository has no guesthouse-pve $version, as $version is from before it."
+            continue
+        fi
+        # shellcheck disable=SC2086 # the four words of an entry
+        set -f
+        set -- $line
+        set +f
+        base=$(file_in pool/stable "$3")
+        if [ -e "$tree/pool/testing/$base" ]; then
+            say "testing has $base already."
+            continue
+        fi
+        fetch 1800 "$work/$base" "$PKG/apt/$3"
+        echo "$4  $work/$base" | sha256sum -c --quiet >/dev/null 2>&1 || die "$base isn't the file Guesthouse's apt repository names."
+        mv "$work/$base" "$out/$base"
+        say "$base is Guesthouse's release $version, for testing."
+        taken="$taken$out/$base
+"
+    done
+    printf '%s' "$taken"
 }
 
 promote() {
@@ -175,6 +194,11 @@ promote() {
         [ -n "$line" ] || die "testing has no $name $version."
         printf '%s\n' "$line" >>"$work/set"
     done
+    # guesthouse-pve's scripts go with the Guesthouse of their release, so the two are of one release.
+    gh=$(awk '$1 == "guesthouse" { print $2 }' "$work/set")
+    pve=$(awk '$1 == "guesthouse-pve" { print $2 }' "$work/set")
+    [ -z "$gh" ] || [ -z "$pve" ] || [ "${gh%-*}" = "${pve%-*}" ] ||
+        die "the set has guesthouse $gh and guesthouse-pve $pve, and the two go together from one release."
     awk '$1 !~ /-dbgsym$/ { print $1 }' "$work/testing" | sort -u >"$work/names"
     while read -r name; do
         awk -v n="$name" '$1 == n { found = 1 } END { exit !found }' "$work/set" ||

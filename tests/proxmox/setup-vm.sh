@@ -226,6 +226,26 @@ test_a_checkout_others_can_change_is_refused() {
     [ "$status" -eq 0 ] || { expect "/usr/bin wasn't root's"; return 1; }
 }
 
+# From the package, the snippet goes in as guesthouse-pve.sh. From a clone, its hookscript as guesthouse.sh, as
+# before, so a VM a clone set up keeps its copy when another is set up from the package.
+test_the_package_puts_its_snippet_in_and_a_clone_its_hookscript() {
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        HERE=$PACKAGE_SHARE
+        hook_files
+        printf "%s %s\n" "$hook_from" "$hook_name"
+        HERE=/root/guesthouse/packaging/proxmox
+        hook_files
+        printf "%s %s\n" "$hook_from" "$hook_name"
+    ' sh "$T/functions.sh" >"$T/out" 2>&1 || status=$?
+    [ "$status" -eq 0 ] || { expect "exit $status, not 0"; return 1; }
+    [ "$(sed -n 1p "$T/out")" = '/usr/share/guesthouse-pve/hookscript-snippet.sh guesthouse-pve.sh' ] ||
+        { expect "from the package it's $(sed -n 1p "$T/out")"; return 1; }
+    [ "$(sed -n 2p "$T/out")" = '/root/guesthouse/packaging/proxmox/hookscript.sh guesthouse.sh' ] ||
+        { expect "from a clone it's $(sed -n 2p "$T/out")"; return 1; }
+}
+
 for name in $(declare -F | awk '{ print $3 }' | grep '^test_'); do
     check "$name" "$name"
 done

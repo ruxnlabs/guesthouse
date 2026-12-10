@@ -96,6 +96,8 @@ sudo pacman -Syu guesthouse
 
 Every package also has a build attestation, so `gh attestation verify FILE --repo ruxnlabs/guesthouse` checks it was built by this repo's workflow.
 
+The apt repository also has `guesthouse-pve`, Guesthouse's scripts for a [Proxmox VE](proxmox.md) host. It needs Proxmox VE, and doesn't install anywhere else.
+
 What a package does differently from `install.sh`:
 
 - The release goes in `/usr/libexec/guesthouse`, for every user of the PC, not in your home folder. The launcher and icons go in `/usr/share`, and `guesthouse`, `guesthouse-vm` and `guesthouse-check` in `/usr/bin`. There's no manifest and no `uninstall.sh`: the package manager removes it, and your machines stay.

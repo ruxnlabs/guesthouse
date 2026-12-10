@@ -2,7 +2,7 @@
 # A Proxmox VE hookscript for a VM with Guesthouse's GPU. Proxmox runs it as root around each start and stop,
 # with the VM's ID and the phase. It starts the VM's daemon before QEMU and stops it after QEMU has gone, as
 # docs/standalone.md says the two have to go. setup-vm.sh puts it in a snippets storage and names it in the
-# VM's config, and docs/proxmox.md says how it's used.
+# VM's config, or from the package guesthouse-pve, a snippet that runs it, and docs/proxmox.md says how it's used.
 #
 # What it reads is /etc/guesthouse/proxmox/VMID.conf, which setup-vm.sh writes:
 #

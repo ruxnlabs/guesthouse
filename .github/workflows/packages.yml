@@ -3,10 +3,12 @@
 # --check-update and the app in a package read. Last of all comes the landing page at the domain's root.
 # RELEASING.md's step 7 is what starts it. The deb also goes in the testing suite of pkg.ruxn.com/proxmox,
 # beside the GPU-PV pve-qemu-kvm, and reaches stable there with it, once the two have run on a card
-# (proxmox-stable.yml).
+# (proxmox-stable.yml). So does guesthouse-pve, the deb of the release's scripts for Proxmox VE, which is in
+# Guesthouse's apt repository beside the deb, so the Proxmox repository takes both from one signed index.
 #
 # The packages are the release's own payload, checked against the hash install.sh has, so they hold
-# what install.sh would install. Nothing published is ever replaced: a version that's up already stays.
+# what install.sh would install, and guesthouse-pve is the release's source, checked the same way.
+# Nothing published is ever replaced: a version that's up already stays.
 name: Packages
 
 on:
@@ -78,7 +80,9 @@ jobs:
         if: steps.release.outputs.packages == 'true'
         env:
           VERSION: ${{ steps.release.outputs.version }}
-        run: sh packaging/packages/build-packages.sh --out dist/packages "dist/release/guesthouse-$VERSION-x86_64.tar.xz"
+        run: |
+          sh packaging/packages/build-packages.sh --out dist/packages "dist/release/guesthouse-$VERSION-x86_64.tar.xz"
+          sh packaging/packages/build-guesthouse-pve.sh --out dist/packages "dist/release/guesthouse-$VERSION-source.tar.xz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.release.outputs.version != ''
         with:
@@ -135,7 +139,10 @@ jobs:
         if: needs.build.outputs.packages == 'true'
         run: |
           sh packaging/packages/bucket.sh pull guesthouse/apt repo/apt
-          sh packaging/packages/publish-repo.sh apt repo/apt stable dist/packages/guesthouse_"$VERSION"-*_amd64.deb
+          # guesthouse-pve is there for releases since it was made.
+          pve=$(find dist/packages -name "guesthouse-pve_$VERSION-*_all.deb")
+          # shellcheck disable=SC2086 # a path of our own making, or none
+          sh packaging/packages/publish-repo.sh apt repo/apt stable dist/packages/guesthouse_"$VERSION"-*_amd64.deb $pve
           sh packaging/packages/bucket.sh pull guesthouse/rpm repo/rpm
           sh packaging/packages/publish-repo.sh rpm repo/rpm dist/packages/guesthouse-"$VERSION"-*.x86_64.rpm
           sh packaging/packages/bucket.sh pull guesthouse/arch repo/arch
@@ -146,6 +153,7 @@ jobs:
         with:
           subject-path: |
             repo/apt/pool/stable/guesthouse_${{ needs.build.outputs.version }}-*_amd64.deb
+            repo/apt/pool/stable/guesthouse-pve_${{ needs.build.outputs.version }}-*_all.deb
             repo/rpm/packages/guesthouse-${{ needs.build.outputs.version }}-*.x86_64.rpm
             repo/arch/x86_64/guesthouse-${{ needs.build.outputs.version }}-*-x86_64.pkg.tar.zst
       - name: Publish the repositories
@@ -167,13 +175,13 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/signing-key.asc"
 
-  # The deb as Guesthouse's apt repository has it, checked against that repository's signed index, so the
-  # attestation above is this file's too. It's a job of its own, as the Proxmox repository has its own
-  # lock: the nightly and the promotion copy it down and up again as well. GitHub cancels a job that waits
-  # for the lock when another one comes to wait behind it, and then proxmox-refresh.yml brings the release
-  # the next morning.
+  # The debs as Guesthouse's apt repository has them, guesthouse and guesthouse-pve, checked against that
+  # repository's signed index, so the attestation above is each file's too. It's a job of its own, as the
+  # Proxmox repository has its own lock: the nightly and the promotion copy it down and up again as well.
+  # GitHub cancels a job that waits for the lock when another one comes to wait behind it, and then
+  # proxmox-refresh.yml brings the release the next morning.
   proxmox:
-    name: put the deb in Proxmox's testing
+    name: put the debs in Proxmox's testing
     needs: [build, publish]
     if: needs.build.outputs.packages == 'true'
     runs-on: ubuntu-24.04
@@ -200,9 +208,10 @@ jobs:
         run: |
           sh packaging/packages/bucket.sh pull proxmox repo
           gpg --batch --dearmor <packaging/packages/ruxn-pkg.asc >"$RUNNER_TEMP/ruxn-pkg.gpg"
-          deb=$(sh packaging/packages/proxmox-set.sh release repo "$RUNNER_TEMP/ruxn-pkg.gpg" "$RUNNER_TEMP/new" "$VERSION")
-          if [ -n "$deb" ]; then
-            sh packaging/packages/publish-repo.sh proxmox repo testing "$deb"
+          debs=$(sh packaging/packages/proxmox-set.sh release repo "$RUNNER_TEMP/ruxn-pkg.gpg" "$RUNNER_TEMP/new" "$VERSION")
+          if [ -n "$debs" ]; then
+            # shellcheck disable=SC2086 # paths of our own making, one on each line
+            sh packaging/packages/publish-repo.sh proxmox repo testing $debs
             sh packaging/packages/bucket.sh push repo proxmox
           fi
       - name: Forget the key

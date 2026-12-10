@@ -10,7 +10,7 @@ run_qemu() {
 
 HOST_PIN='Package: pve-qemu-kvm
 Pin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm
-Pin-Priority: 100'
+Pin-Priority: -1'
 QEMU_PIN='Package: pve-qemu-kvm
 Pin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm
 Pin-Priority: 1001
@@ -35,7 +35,7 @@ make_qemu_host() {
     printf 'name "vmbus-bridge"\nname "hv-timesync"\nname "gpupv-global"\nname "gpupv-vgpu"\nname "gpupv-render"\n' >"$S/new/devices"
     qemu_properties "$S/new"
     echo d1590ce062ca6e8c >"$S/new/patches"
-    qemu_policy 11.1.3-4 500 11.1.3-4+gpupv2 100 >"$S/policy"
+    qemu_policy 11.1.3-4 500 11.1.3-4+gpupv2 -1 >"$S/policy"
     qemu_policy 11.1.3-4+gpupv2 1001 11.1.3-4 -1 >"$S/new/policy"
     printf 'Inst pve-qemu-kvm [11.1.3-4] (11.1.3-4+gpupv2 ruxn labs:testing [amd64])\nConf pve-qemu-kvm (11.1.3-4+gpupv2 ruxn labs:testing [amd64])\n' >"$S/qemu-sim"
     echo 0 >"$S/qemu-sim-status"
@@ -130,7 +130,7 @@ test_qemu_plans_the_repository_s_build_in_a_dry_run_and_changes_nothing() {
     exit_was 2
     said "- pve-qemu-kvm 11.1.3-4 lacks: vmbus-bridge, hv-timesync, gpupv-global, gpupv-vgpu, gpupv-render."
     said " 1. Write /etc/apt/preferences.d/guesthouse-gpupv anew: pve-qemu-kvm from pkg.ruxn.com/proxmox at 1001"
-    said "host's pin there, which keeps the repository's out at 100, is kept as /etc/apt/preferences.d/guesthouse-gpupv.guesthouse-pve.save."
+    said "host's pin there, which keeps the repository's out at -1, is kept as /etc/apt/preferences.d/guesthouse-gpupv.guesthouse-pve.save."
     said "To undo: mv /etc/apt/preferences.d/guesthouse-gpupv.guesthouse-pve.save /etc/apt/preferences.d/guesthouse-gpupv."
     said " 2. apt-get update, then apt-get install --no-remove --allow-downgrades pve-qemu-kvm, from testing, once a dry run of it removes nothing. testing's newest is 11.1.3-4+gpupv2."
     said "To undo: with the steps above undone, apt-get update, then apt-get install --allow-downgrades pve-qemu-kvm=11.1.3-4."
@@ -178,7 +178,7 @@ test_qemu_adds_the_key_and_the_source_where_host_hasnt() {
     said "Put Guesthouse's signing key, 80BE19F31995110352B875E22425E7C41C3ACA45"
     said "Add pkg.ruxn.com/proxmox, testing, in /etc/apt/sources.list.d/guesthouse-gpupv.sources, as host adds it."
     said "Write /etc/apt/preferences.d/guesthouse-gpupv: pve-qemu-kvm from pkg.ruxn.com/proxmox at 1001"
-    said "To undo: rm /etc/apt/preferences.d/guesthouse-gpupv, or while the source stays, host's pin at 100 in its place"
+    said "To undo: rm /etc/apt/preferences.d/guesthouse-gpupv, or while the source stays, host's pin at -1 in its place"
     logged_in_order "key qemu_sources qemu_pin qemu_package "
     [ "$(cat "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources")" = "$(printf 'Types: deb\nURIs: https://pkg.ruxn.com/proxmox\nSuites: testing\nComponents: main\nSigned-By: /etc/apt/keyrings/ruxn-pkg.gpg')" ] ||
         fail "the sources are $(cat "$R/etc/apt/sources.list.d/guesthouse-gpupv.sources")"
@@ -621,4 +621,25 @@ test_qemu_checks_the_properties_setup_vm_writes() {
     have=$(sed -n "/^QEMU_PROPERTIES='/,/'\$/p" "$SCRIPT" | sed -e "s/^QEMU_PROPERTIES='//" -e "s/'\$//" | tr ' ' '\n' | grep . | sort | tr '\n' ' ')
     [ -n "$want" ] || fail "it found no words in setup-vm.sh"
     [ "$want" = "$have" ] || fail "setup-vm.sh writes $want and qemu checks $have"
+}
+
+# host's pin from before, at 100, is host's too, and qemu keeps it beside its own as it keeps that one.
+test_qemu_knows_hosts_pin_from_before() {
+    make_qemu_host
+    printf 'Package: pve-qemu-kvm\nPin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm\nPin-Priority: 100\n' >"$R/etc/apt/preferences.d/guesthouse-gpupv"
+    run_qemu --dry-run
+    exit_was 2
+    said "host's pin from before there, at 100, is kept as /etc/apt/preferences.d/guesthouse-gpupv.guesthouse-pve.save."
+}
+
+# Where no other source has pve-qemu-kvm and no pin keeps the repository's out, apt upgrade takes it, and
+# check says so.
+test_check_says_when_apt_upgrade_would_take_the_repositorys_qemu() {
+    make_qemu_host
+    qemu_policy 11.1.3-4 100 11.1.3-4+gpupv2 100 own 11.1.3-4+gpupv2 >"$S/policy"
+    run_check
+    said "warning  pve-qemu-kvm, kept: apt upgrade puts in 11.1.3-4+gpupv2 in its place, though qemu wasn't asked."
+    qemu_policy 11.1.3-4 500 11.1.3-4+gpupv2 -1 >"$S/policy"
+    run_check
+    not_said "though qemu wasn't asked"
 }

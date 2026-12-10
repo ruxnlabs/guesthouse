@@ -354,14 +354,14 @@ vm_new() {
     uid=$(user_uid "$user")
     home=$(user_home "$user")
     if [ -z "$uid" ]; then
-        [ -n "$dry_run" ] || die "there's no user $user. guesthouse-pve.sh host --user $user makes one."
+        [ -n "$dry_run" ] || die "there's no user $user. $SELF host --user $user makes one."
         home=/home/$user
         host_note "There's no user $user yet. host --user $user makes it, before this."
     fi
     program=$home/.local/lib/guesthouse/current
     [ -x "$(file "$program/guesthouse-vm")" ] || program=$PACKAGE_PROGRAM
     if [ -n "$uid" ] && [ ! -x "$(file "$program/guesthouse-vm")" ]; then
-        [ -n "$dry_run" ] || die "$user has no Guesthouse. guesthouse-pve.sh host --user $user puts it in."
+        [ -n "$dry_run" ] || die "$user has no Guesthouse. $SELF host --user $user puts it in."
         host_note "$user has no Guesthouse yet. host --user $user puts it in, before this."
     fi
     machine_dir=$home/$MACHINES_FOLDER/$name
@@ -396,7 +396,9 @@ vm_new() {
         grep -q "guesthouse-pve from the machine $name of $user" "$conf" ||
             die "VM $vmid is there already, and wasn't made from the machine $name. Name another with --vmid."
         vm_made=1
-        [ "$(vm_line hookscript "$(vm_config "$conf")")" != "$SNIPPETS_STORAGE:snippets/guesthouse.sh" ] || vm_set_up=1
+        case $(vm_line hookscript "$(vm_config "$conf")") in
+            "$SNIPPETS_STORAGE:snippets/guesthouse.sh" | "$SNIPPETS_STORAGE:snippets/guesthouse-pve.sh") vm_set_up=1 ;;
+        esac
         [ "$(qm status "$vmid" 2>/dev/null)" != "status: running" ] || vm_running=1
     fi
 
@@ -471,7 +473,7 @@ vm_new() {
                 "qm destroy $vmid --purge"
         fi
         [ -n "$vm_set_up" ] ||
-            step setup_vm "setup-vm.sh --user $user $vmid $name: the GPU's words and the agent's serial controller in args, memory and balloon, the hookscript $SNIPPETS_STORAGE:snippets/guesthouse.sh, and /etc/guesthouse/proxmox/$vmid.conf." \
+            step setup_vm "setup-vm.sh --user $user $vmid $name: the GPU's words and the agent's serial controller in args, memory and balloon, the hookscript in $SNIPPETS_STORAGE's snippets, and /etc/guesthouse/proxmox/$vmid.conf." \
                 "qm set $vmid --delete args,hookscript, then rm /etc/guesthouse/proxmox/$vmid.conf"
         [ -n "$vm_running" ] || step start "qm start $vmid." "qm shutdown $vmid"
     fi

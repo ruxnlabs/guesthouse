@@ -1,6 +1,7 @@
-# Puts pkg.ruxn.com's landing page and public key up on their own, so a change to the page doesn't wait
-# for the next release. The page is made from page/index.html and the setup commands in the docs, with
-# the version the bucket's latest.json names. A release's own publish does the same as its last step.
+# Puts pkg.ruxn.com's landing page, public key, install.sh and proxmox-setup.sh up on their own, so a change
+# to them doesn't wait for the next release. The page is made from page/index.html and the setup commands in
+# the docs, with the version the bucket's latest.json names. A release's own publish does the same as its
+# last step.
 name: Package page
 
 on:
@@ -13,6 +14,7 @@ on:
       - packaging/packages/publish-page.sh
       - packaging/packages/ruxn-pkg.asc
       - install.sh
+      - packaging/proxmox/setup.sh
       - docs/install.md
       - docs/proxmox.md
       - .github/workflows/pkg-page.yml
