@@ -12,6 +12,7 @@ mod make;
 mod mcp_forwarded;
 mod mcp_frames;
 mod mcp_guest;
+mod mcp_pair;
 mod mcp_pointer;
 mod mcp_screen;
 mod open;
@@ -90,6 +91,9 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
                              program's path or name. The entries go when the machine is removed
   allow-mcp                  (via set MACHINE allow-mcp on|off)
   mcp-screen MACHINE         local stdio screenshot & input handler for ruxn-mcp
+  mcp-pair MACHINE [SECONDS] open pairing for a machine whose remote view is on, for ruxn-mcp: a
+                             line of JSON for each change, and accept, decline or close on its
+                             input. It stays until the pairing is over
   share                      how each card with a running machine is shared, as the library
                              page shows it. It changes nothing
 
@@ -178,6 +182,7 @@ pub fn run(context: &Context, arguments: &[String], out: &mut dyn Write) -> std:
         Command::List { json } => list(context, json, out)?,
         Command::Share => share::run(context, out)?,
         Command::McpScreen(name) => mcp_screen::run(context, &find(context, name)?)?,
+        Command::McpPair { machine, seconds } => mcp_pair::run(context, &find(context, machine)?, seconds)?,
         Command::Status(name) => show_status(context, &find(context, name)?, out)?,
         Command::Show(name) => change::show(context, &find(context, name)?, out)?,
         Command::Start { name, wait } => start(context, &find(context, name)?, wait, out)?,

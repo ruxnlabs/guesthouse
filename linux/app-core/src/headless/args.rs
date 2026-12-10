@@ -87,6 +87,10 @@ pub(super) enum Command<'a> {
     },
     Share,
     McpScreen(&'a str),
+    McpPair {
+        machine: &'a str,
+        seconds: Option<u64>,
+    },
     Status(&'a str),
     Show(&'a str),
     Start {
@@ -269,6 +273,18 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Command<'_>, Pr
         "mcp-screen" => {
             let split = Split::new(command, rest, &[], &[])?;
             Ok(Command::McpScreen(split.exactly(command, machine, 1)?[0]))
+        }
+        "mcp-pair" => {
+            let split = Split::new(command, rest, &[], &[])?;
+            let seconds =
+                |word: &str| word.parse().map_err(|_| mistake(format!("{word} is not a number of seconds.")));
+            match split.words.as_slice() {
+                [machine] => Ok(Command::McpPair { machine, seconds: None }),
+                [machine, word] => Ok(Command::McpPair { machine, seconds: Some(seconds(word)?) }),
+                _ => Err(mistake(format!(
+                    "{command} needs {machine}, and takes the seconds pairing stays open."
+                ))),
+            }
         }
         "status" | "show" | "stop" | "off" | "log" | "command" | "refresh-clean" => {
             let split = Split::new(command, rest, &[], &[])?;
