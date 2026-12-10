@@ -5,7 +5,7 @@
 //! rows shows, and again every few seconds (the GTK app read them as each refresh came).
 
 use guesthouse_app_core::context::Context;
-use guesthouse_app_core::host::{cpu_list, physical_cores, vcache_cpus};
+use guesthouse_app_core::host::{cpu_list, one_l3_mib, physical_cores, vcache_cpus};
 use guesthouse_app_core::library::folders_text;
 use guesthouse_app_core::limits::{cores_range, ram_field};
 use guesthouse_app_core::machine::Machine;
@@ -26,6 +26,8 @@ pub struct DevicesFacts {
     pub ram_said: String,
     /// The V-Cache cores, as a list to read; empty on a CPU with none.
     pub vcache: String,
+    /// The L3 every core has, in MiB, when they all have the same one.
+    pub one_l3_mib: Option<u64>,
     pub most_vram: u32,
     pub recipe: Option<RecipeFacts>,
     /// What lean Windows did in this machine, or that it was made lean; `None` if it wasn't.
@@ -61,6 +63,7 @@ impl DevicesFacts {
             most_ram: 64,
             ram_said: "Up to 64 GiB".to_owned(),
             vcache: String::new(),
+            one_l3_mib: None,
             most_vram: 24,
             recipe: None,
             lean: None,
@@ -87,6 +90,7 @@ pub fn read(context: &Context, machine: &Machine) -> DevicesFacts {
         most_ram: u32::try_from(ram.upper.max(wanted)).unwrap_or(u32::MAX),
         ram_said: ram.subtitle,
         vcache: if vcache.is_empty() { String::new() } else { cpu_list(&vcache) },
+        one_l3_mib: one_l3_mib(&context.cpus),
         most_vram: max_vram_gib_for(context, machine),
         recipe: read_chosen(context, machine).map(|chosen| RecipeFacts {
             name: chosen.recipe.name.clone(),

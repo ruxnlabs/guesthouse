@@ -70,8 +70,8 @@ fn cpu_numbers(root: &Path) -> Vec<u32> {
     sorted_names(root).iter().filter_map(|name| name.strip_prefix("cpu")?.parse().ok()).collect()
 }
 
-/// The CPUs with the larger L3, or nothing if they all have the same.
-pub fn vcache_cpus(root: &Path) -> Vec<u32> {
+/// Each CPU's L3 in KiB, as the kernel says it; a CPU that says none is left out.
+fn l3_sizes(root: &Path) -> BTreeMap<u32, u64> {
     let mut sizes = BTreeMap::new();
     for cpu in cpu_numbers(root) {
         let text = fs::read_to_string(root.join(format!("cpu{cpu}/cache/index3/size"))).unwrap_or_default();
@@ -79,11 +79,27 @@ pub fn vcache_cpus(root: &Path) -> Vec<u32> {
             sizes.insert(cpu, size);
         }
     }
+    sizes
+}
+
+/// The CPUs with the larger L3, or nothing if they all have the same.
+pub fn vcache_cpus(root: &Path) -> Vec<u32> {
+    let sizes = l3_sizes(root);
     let largest = sizes.values().copied().max();
     if sizes.values().collect::<BTreeSet<_>>().len() < 2 {
         return Vec::new();
     }
     sizes.iter().filter(|(_, size)| Some(**size) == largest).map(|(cpu, _)| *cpu).collect()
+}
+
+/// The L3 every CPU has, in MiB, when they all have the same one: a CPU with one cache size, which
+/// on a one-die X3D part (5800X3D, 7800X3D, 9800X3D) is V-Cache on every core.
+pub fn one_l3_mib(root: &Path) -> Option<u64> {
+    let sizes: BTreeSet<u64> = l3_sizes(root).into_values().collect();
+    match sizes.len() {
+        1 => sizes.first().map(|kib| kib / 1024),
+        _ => None,
+    }
 }
 
 /// Whether a new machine with `cores` starts out pinned to the V-Cache cores: they exist, and
@@ -402,12 +418,23 @@ mod tests {
         assert_eq!(vcache_cpus(&root), expected);
         assert_eq!(cpu_list(&vcache_cpus(&root)), "0-7,16-23");
         assert_eq!(physical_cores(&root), 16);
+        assert_eq!(one_l3_mib(&root), None, "two sizes are not one");
+    }
+
+    #[test]
+    fn a_one_die_x3d_has_the_large_cache_on_every_core() {
+        let scratch = Scratch::new();
+        let root = fake_cpus(&scratch, "x3d", &[98304; 16]);
+        assert!(vcache_cpus(&root).is_empty(), "nothing to pin to");
+        assert_eq!(one_l3_mib(&root), Some(96));
+        assert_eq!(one_l3_mib(&scratch.path("none")), None, "no CPUs read, no size");
     }
 
     #[test]
     fn with_one_cache_size_there_is_nothing_to_pin_to() {
         let scratch = Scratch::new();
         assert!(vcache_cpus(&fake_cpus(&scratch, "flat", &[32768; 4])).is_empty());
+        assert_eq!(one_l3_mib(&fake_cpus(&scratch, "flat-again", &[32768; 4])), Some(32));
         assert_eq!((cpu_list(&[3]), cpu_list(&[0, 1, 3])), ("3".to_owned(), "0-1,3".to_owned()));
     }
 

@@ -156,11 +156,7 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         }
     }
     let vcache = facts.map(|facts| facts.vcache.clone()).unwrap_or_default();
-    let said = if vcache.is_empty() {
-        "This CPU has no V-Cache cores".to_owned()
-    } else {
-        format!("On CPUs {vcache}")
-    };
+    let said = vcache_said(&vcache, facts.and_then(|facts| facts.one_l3_mib));
     let pin = switch(
         DevicesSwitch::VcachePin,
         "V-Cache Pinning",
@@ -173,6 +169,22 @@ fn processor(machine: &Machine, status: &Status, facts: Option<&DevicesFacts>) -
         title: "Processor and Memory".to_owned(),
         note: if off { String::new() } else { VM_MUST_BE_OFF.to_owned() },
         rows: vec![DevicesRow::Stepper(cores), DevicesRow::Stepper(ram), pin],
+    }
+}
+
+/// The smallest L3 a core has only with V-Cache on it: 96 MiB on every X3D die so far, 32 at most
+/// on any other desktop Ryzen's.
+const VCACHE_L3_MIB: u64 = 64;
+
+/// What the pinning row says of this CPU: where it pins, or why there is nowhere to. A one-die X3D
+/// part has V-Cache on every core, so the guest is on it unpinned, and saying it has none misleads.
+fn vcache_said(vcache: &str, one_l3_mib: Option<u64>) -> String {
+    match one_l3_mib {
+        _ if !vcache.is_empty() => format!("On CPUs {vcache}"),
+        Some(mib) if mib >= VCACHE_L3_MIB => {
+            format!("Every core has the same {mib} MiB of L3: nothing to pin to")
+        }
+        _ => "This CPU has no V-Cache cores".to_owned(),
     }
 }
 
@@ -394,4 +406,17 @@ fn usb(
         "The VM must be running to attach one"
     };
     CardVm { title: "USB Devices".to_owned(), note: note.to_owned(), rows }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vcache_said;
+
+    #[test]
+    fn the_pinning_row_says_why_there_is_nowhere_to_pin() {
+        assert_eq!(vcache_said("0-7,16-23", None), "On CPUs 0-7,16-23");
+        assert_eq!(vcache_said("", Some(96)), "Every core has the same 96 MiB of L3: nothing to pin to");
+        assert_eq!(vcache_said("", Some(32)), "This CPU has no V-Cache cores");
+        assert_eq!(vcache_said("", None), "This CPU has no V-Cache cores");
+    }
 }
