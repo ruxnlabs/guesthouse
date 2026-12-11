@@ -602,9 +602,13 @@ obj_handle_t MTLDevice_name(obj_handle_t dev)
 
 uint64_t MTLDevice_registryID(obj_handle_t dev)
 {
+	LUID luid = pvg_kmt_adapter_luid();
+	uint64_t bits = ((uint64_t)(uint32_t)luid.HighPart << 32) | luid.LowPart;
+
 	CALLED();
-	(void)dev;
-	return 1;
+	// DXMT decodes a Metal registry ID in big-endian order for both
+	// GetDesc and D3DKMTOpenAdapterFromLuid.
+	return dev && dev == the_device ? __builtin_bswap64(bits) : 0;
 }
 
 bool MTLDevice_hasUnifiedMemory(obj_handle_t dev)
