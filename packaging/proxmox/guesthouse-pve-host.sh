@@ -78,6 +78,69 @@ user_uid() {
     awk -F: -v u="$1" '$1 == u { print $3 }' "$(file /etc/passwd)" 2>/dev/null
 }
 
+# Guesthouse forms a directory ID from the display name. Proxmox accepts DNS names.
+machine_base_id() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/-$//'
+}
+
+pve_machine_name() {
+    if printf '%s\n' "$1" | grep -Eqx '[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*'; then
+        printf '%s' "$1"
+    else
+        machine_base_id "$1"
+    fi
+}
+
+# Resolve an existing machine just like guesthouse-vm: exact ID, then an unambiguous display
+# name. For a new one, account for the IDs reserved by copies in progress. Do not invoke the
+# library's list command for a dry run: it also sweeps abandoned copies and throwaway machines.
+guesthouse_machine_id() {
+    base=$(machine_base_id "$name")
+    library=$(file "$store/machines")
+    if [ ! -d "$library" ]; then
+        [ "${1:-}" != created ] && printf '%s\n' "$base"
+        return
+    fi
+    runuser -u "$user" -- python3 -I -c '
+import json, os, re, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+name, base, mode = sys.argv[2:]
+if mode != "created" and (root / name / "machine.json").is_file():
+    print(name)
+    sys.exit(0)
+
+matches = []
+for folder in root.iterdir():
+    record = folder / "machine.json"
+    if folder.name.startswith(".") or not record.is_file():
+        continue
+    try:
+        with record.open() as stream:
+            title = json.load(stream).get("name")
+    except (OSError, ValueError, AttributeError):
+        continue
+    if isinstance(title, str) and title.lower() == name.lower():
+        matches.append(folder.name)
+if len(matches) > 1:
+    sys.exit("Several Guesthouse machines have this name. Choose a unique name or an exact machine ID.")
+if matches:
+    result = matches[0]
+elif mode == "created":
+    sys.exit("Cannot identify the machine Guesthouse just created.")
+else:
+    result = base
+    number = 1
+    while os.path.lexists(root / result) or os.path.lexists(root / ".duplicating" / result):
+        number += 1
+        result = f"{base}-{number}"
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", result):
+    sys.exit("The machine ID cannot be used for a Proxmox import.")
+print(result)
+' "$library" "$name" "$base" "${1:-plan}" </dev/null
+}
+
 # The fingerprints of the primary keys in a keyring file, one on each line. gpg gets a home of its own,
 # so it leaves none in root's.
 fingerprints() {

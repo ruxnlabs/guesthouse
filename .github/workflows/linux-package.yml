@@ -26,6 +26,7 @@ name: Linux driver package
 on:
   pull_request:
     paths:
+      - guest/drivers/windows-pvg/ruxnwddm/kosm_cursor.h
       - guest/drivers/linux-pvg/**
       - guest/linux/kosm-panel/**
       - mac/build-kosm-host.sh
@@ -34,6 +35,7 @@ on:
   push:
     branches: [main]
     paths:
+      - guest/drivers/windows-pvg/ruxnwddm/kosm_cursor.h
       - guest/drivers/linux-pvg/**
       - guest/linux/kosm-panel/**
       - mac/build-kosm-host.sh

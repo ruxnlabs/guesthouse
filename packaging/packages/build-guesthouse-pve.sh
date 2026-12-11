@@ -78,6 +78,10 @@ inside() {
         cp "$script" "$STAGE$SHARE/$name"
         chmod "$mode" "$STAGE$SHARE/$name"
     done
+    # This builder also packages earlier tags. Only a source that dispatches setup needs its part.
+    if grep -Fq 'guesthouse-pve-setup.sh' "$STAGE$SHARE/guesthouse-pve.sh"; then
+        NEEDED="$NEEDED guesthouse-pve-setup.sh"
+    fi
     for name in $NEEDED; do
         [ -f "$STAGE$SHARE/$name" ] || die "the source has no packaging/proxmox/$name."
     done

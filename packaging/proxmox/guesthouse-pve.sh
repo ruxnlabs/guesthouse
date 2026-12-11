@@ -6,11 +6,15 @@
 #                [--yes]
 #        packaging/proxmox/guesthouse-pve.sh update --dry-run
 #        packaging/proxmox/guesthouse-pve.sh qemu [--suite stable|testing] [--dry-run] [--yes]
-#        packaging/proxmox/guesthouse-pve.sh vm new NAME --vmid ID [--user NAME] [--iso PATH] [--amd-driver PATH]
+#        packaging/proxmox/guesthouse-pve.sh vm new NAME --vmid ID [--user NAME] [--iso PATH] [--driver PATH]
 #                [--card PCI] [--cores N] [--ram GIB] [--disk GIB] [--storage STORAGE] [--network nat|bridge]
 #                [--rdp-port PORT] [--agent-port PORT] [--bridge BRIDGE] [--prepare|--finish]
 #                [--pool-full-ok] [--dry-run] [--yes]
 #
+#        packaging/proxmox/guesthouse-pve.sh setup
+#
+# setup asks at the terminal and runs check, host, qemu and vm new for one Windows VM.
+# Run it again after a reboot or an interrupted install to continue with the same VM ID.
 # They run as root on the host, as /etc/pve and the users' homes are root's to read.
 # update --dry-run shows APT's local plan and the next start of each GPU VM.
 # check only reads: it changes nothing and opens no device, and of other programs it runs only
@@ -19,44 +23,32 @@
 # users' paths, for pasting into an issue. It ends with 1 if something stops a VM from starting with the GPU,
 # or stops Guesthouse from making the guest, with 0 if not, and with 2 if it can't tell.
 #
-# host does what check would say for the host itself, and only what isn't done yet: an ordinary user (NAME,
-# guesthouse if not given) in the groups kvm and render, with lingering on; the signed repository
-# pkg.ruxn.com/proxmox, stable unless --suite says, and Guesthouse's package from it, unless the user has an
-# install of install.sh's already; and Landlock on the kernel's line. Guesthouse's own apt repository, in
-# guesthouse.sources, is moved aside, as apt would take each release from there before the suite has it.
-# It shows each change and how to undo it, waits for yes, and writes what it did to
-# /var/log/guesthouse-pve.log. --dry-run shows the plan and stops, and --yes doesn't ask. It never reboots:
-# a new kernel line counts from the next boot, and it says so. It leaves pve-qemu-kvm and the VMs alone, and
-# a pin keeps the repository's pve-qemu-kvm out until qemu asks for it. It stops before changing anything on
-# a host in a cluster or with HA, with Proxmox's enterprise repository on and no subscription, as apt can't
-# update then, or when the suite has no Guesthouse yet and none is installed. With --no-subscription it
-# turns that repository off instead (Enabled: no), with the same as no-subscription in a file beside it,
-# and keeps the old file. It leaves a kernel line it can't change safely to be changed by hand. It ends
-# with 0 when the host has everything or got it, with 1 when a change failed or something is left to do by
-# hand, and with 2 when it was a dry run or the answer was no.
+# host prepares the ordinary user (guesthouse by default), kvm and render groups, lingering, Guesthouse
+# from the signed Proxmox repository, and Landlock on the kernel line. A user's own installation stays.
+# It uses the configured suite, otherwise stable. --suite selects stable or testing. It moves the old
+# guesthouse.sources aside and pins the repository's QEMU out until qemu asks for it. With enterprise
+# sources but no subscription, --no-subscription replaces them with their no-subscription equivalents.
+# Cluster and HA hosts are refused. A kernel line it can't safely change is left to do by hand.
+# host shows the plan and rollback steps and asks first. --dry-run only shows them. --yes runs the plan.
+# Changes go in /var/log/guesthouse-pve.log. Exit 0 means ready, 1 means failed or manual work left,
+# 2 means dry run or declined. A kernel-line change counts from the next boot. host never reboots.
 #
-# qemu puts in the pve-qemu-kvm with the GPU-PV devices from pkg.ruxn.com/proxmox, from the suite in host's
-# file, or stable unless --suite says, with the file and the key added first if there's none. It does nothing
-# when the QEMU Proxmox starts has the devices and what setup-vm.sh gives them, and a hold or a pin keeps it,
-# so a build of one's own stays. Else it reads the suite's index first, and stops when the suite has no
-# pve-qemu-kvm. It writes the pin docs/proxmox.md has, at 1001 for the repository's and -1 for Proxmox's own,
-# in place of host's, takes a hold off, and installs pve-qemu-kvm alone with apt-get install --no-remove
-# once a dry run removes nothing. When a step fails, it puts back what it changed before, but the key. Then it
-# looks at the QEMU again. A held build with all of it stays, and --suite then changes only the suite. VMs
-# that run keep their QEMU until they're next started, and it names those with the GPU. It shows the plan and
+# qemu checks the QEMU Proxmox starts for the GPU-PV devices and properties. A working pinned or held
+# build stays. Otherwise qemu fetches the suite's index, updates the pins, removes a hold and installs
+# only pve-qemu-kvm after an apt simulation, with --no-remove. It restores its changes except the key
+# if a step fails. Then it looks at the installed devices again. Running VMs keep their QEMU until
+# they're next started, and it names those with the GPU. It shows the plan and
 # asks, and ends, as host does, and with 1 when the QEMU it got still lacks something.
 #
 # vm new makes a Proxmox VM of a new Guesthouse machine, in two parts with a reboot between them if need
-# be. --prepare, as the user: the machine, with guesthouse-vm new and AMD's driver unpacked, made for a
-# recipe of its own whose step lets Windows start from SATA, as Guesthouse installs it on NVMe. An ISO or a
-# driver the user can't read is copied into ~/guesthouse-pve for them first. --finish: guesthouse-vm
-# install, which needs Landlock, then guesthouse-vm stop once the recipe's step is done, qm create with the
-# machine's disk imported as sata0, the network either QEMU's own with Remote Desktop forwarded to
-# 127.0.0.1:PORT, as Guesthouse has it, or a bridge, then setup-vm.sh and qm start. The local storage gets
-# snippets first, if it hasn't them, for the hookscript. Without either it does what's left of both.
-# What's done already is read from the machine and the VM, and skipped. The RAM is what the host can spare
-# now, up to 8 GiB, unless --ram says. It won't import to a storage 85 % used unless told, and it leaves a
-# VM of that ID it didn't make alone. It shows the plan and asks, as host does.
+# be. --prepare takes --iso, --card (PCI address) and --driver (the maker's Windows installer).
+# --amd-driver still works on AMD. guesthouse-vm new unpacks AMD's or Intel's driver. Intel is experimental.
+# NVIDIA setup runs once per user. With an existing setup its default card and driver stay and --driver
+# can be omitted. The new machine uses the named card. Private installers and ISOs are copied for the user.
+# --finish installs Windows with Landlock, runs the SATA recipe, shuts down, imports the disk, sets up the
+# hookscript in local snippets and starts the VM. NAT forwards RDP to loopback; a bridge gives it LAN access.
+# Without either switch it resumes both parts. RAM defaults to what the host can spare, up to 8 GiB.
+# Storage 85 % full needs --pool-full-ok. An unrelated VM ID is refused. It shows the plan and asks as host does.
 #
 # GUESTHOUSE_PVE_ROOT puts a folder in front of every file it reads or writes and of QEMU, so the tests can
 # give it a host of their own. The other programs it runs come from PATH.
@@ -316,8 +308,29 @@ blocks_for() {
         -e "blacklist=(.*,)?($2)(,|$)" | tr '\n' ';' | sed 's/;$//; s/;/; /g'
 }
 
+# For the display function in dev, with its PCI vendor in vendor.
+card_details() {
+    host_driver=''
+    [ -L "$dev/driver" ] && host_driver=$(basename "$(readlink "$dev/driver")")
+    render=''
+    for node in "$dev"/drm/renderD*; do
+        [ -e "$node" ] && render=${node##*/}
+    done
+    case $vendor in
+        1002) maker=AMD want=amdgpu drivers=amdgpu ;;
+        10de) maker=NVIDIA want=nvidia drivers='nvidia|nvidia_drm|nvidia-drm' ;;
+        8086) maker=Intel want='i915 or xe' drivers='i915|xe' ;;
+        *) return 1 ;;
+    esac
+    case $vendor:$host_driver in
+        1002:amdgpu | 10de:nvidia | 8086:i915 | 8086:xe) bound=yes ;;
+        *) bound=no ;;
+    esac
+}
+
 check_cards() {
     usable=0
+    available_cards=''
     unusable=''
     words=$(passthrough_words)
     for dev in "$(file /sys/bus/pci/devices)"/*; do
@@ -330,40 +343,31 @@ check_cards() {
         vendor=$(sed 's/^0x//' "$dev/vendor")
         device=$(sed 's/^0x//' "$dev/device")
         id=$vendor:$device
-        driver=''
-        [ -L "$dev/driver" ] && driver=$(basename "$(readlink "$dev/driver")")
-        render=''
-        for node in "$dev"/drm/renderD*; do
-            [ -e "$node" ] && render=${node##*/}
-        done
-        case $vendor in
-            1002) maker=AMD want=amdgpu drivers=amdgpu ;;
-            10de) maker=NVIDIA want=nvidia drivers='nvidia|nvidia_drm|nvidia-drm' ;;
-            8086) maker=Intel want='i915 or xe' drivers='i915|xe' ;;
-            *) continue ;;
-        esac
+        card_details || continue
         title="$maker card $id at $address"
-        found="driver ${driver:-none}${render:+, $render}."
+        found="driver ${host_driver:-none}${render:+, $render}."
         blocks=$(blocks_for "$id" "$drivers")
         # A card that can't be the GPU is held back until it's known whether another one can, as a second card
         # may be meant for passthrough.
-        case $driver in
-            vfio-pci)
-                unusable="$unusable$title$sep$found It's given to vfio-pci, for passthrough.${blocks:+ Found: $blocks.}$sep"
-                unusable="${unusable}GPU-PV needs the host's own driver ($want) on the card. Take the card's ID out of vfio-pci's options and anything else found, run update-initramfs -u -k all, and reboot.
+        if [ "$bound" = no ]; then
+            case $host_driver in
+                vfio-pci)
+                    unusable="$unusable$title$sep$found It's given to vfio-pci, for passthrough.${blocks:+ Found: $blocks.}$sep"
+                    unusable="${unusable}GPU-PV needs the host's own driver ($want) on the card. Take the card's ID out of vfio-pci's options and anything else found, run update-initramfs -u -k all, and reboot.
 "
-                continue ;;
-            amdgpu | nvidia | i915 | xe) ;;
-            '')
-                unusable="$unusable$title$sep$found No driver has it.${blocks:+ Found: $blocks.}$sep"
-                unusable="${unusable}GPU-PV needs the host's own driver ($want) on the card. Is it kept off, or not installed?
+                    ;;
+                '')
+                    unusable="$unusable$title$sep$found No driver has it.${blocks:+ Found: $blocks.}$sep"
+                    unusable="${unusable}GPU-PV needs the host's own driver ($want) on the card. Is it kept off, or not installed?
 "
-                continue ;;
-            *)
-                unusable="$unusable$title$sep$found${sep}GPU-PV needs $want on the card, not $driver.
+                    ;;
+                *)
+                    unusable="$unusable$title$sep$found${sep}GPU-PV needs $want on the card, not $host_driver.
 "
-                continue ;;
-        esac
+                    ;;
+            esac
+            continue
+        fi
         # The daemon opens an AMD or Intel card by its render node. NVIDIA's daemon talks to nvidia's own device.
         if [ -z "$render" ] && [ "$vendor" != 10de ]; then
             unusable="$unusable$title$sep$found It has no render node.${sep}The daemon opens the card's /dev/dri/renderD node.
@@ -371,6 +375,8 @@ check_cards() {
             continue
         fi
         usable=$((usable + 1))
+        available_cards="${available_cards}$address $maker $id
+"
         case " $PROXMOX_RAN_CARDS " in
             *" $id "*) ok "$title" "$found It has run under Proxmox." ;;
             *) note "$title" "$found It hasn't run under Proxmox yet." \
@@ -975,17 +981,18 @@ check() {
 }
 
 main() {
-    [ $# -gt 0 ] || die "name a command; see $SELF help."
+    [ $# -gt 0 ] || die "name what to do: setup, check, update, host, qemu or vm."
     command=$1
     shift
     case $command in
+        setup) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-setup.sh" && setup "$@" ;;
         check) check "$@" ;;
         update) exec python3 -IB "$HERE/guesthouse-pve-update.py" "$(sources_of "$PROXMOX_REPO_PATTERN")" "$@" ;;
         host) . "$HERE/guesthouse-pve-host.sh" && host "$@" ;;
         qemu) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-qemu.sh" && qemu_command "$@" ;;
         vm) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-vm.sh" && vm "$@" ;;
         -h | --help | help) sed -n '2,/^set -u$/ { /^#/ s/^# \{0,1\}//p }' "$0" | sed "s|packaging/proxmox/guesthouse-pve.sh|$SELF|" ;;
-        *) die "unknown command. See $SELF help." ;;
+        *) die "there's no $command. There are setup, check, update, host, qemu and vm." ;;
     esac
 }
 

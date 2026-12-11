@@ -434,7 +434,7 @@ static void pvg_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	if (!drm_dev_enter(crtc->dev, &idx))
 		return;
-	ret = pvg->scanout.ops->enable(pvg, &mode);
+	ret = pvg_hotplug_enable(pvg, &mode);
 	if (ret) {
 		pvg_report(pvg, 0, PVG_MODE_NOT_SET, mode.width, mode.height, ret,
 			   "mode %ux%u not set: %d\n", mode.width, mode.height, ret);
@@ -487,6 +487,7 @@ static void pvg_crtc_atomic_disable(struct drm_crtc *crtc,
 				    struct pvg_atomic_state *state)
 {
 	struct pvg_device *pvg = to_pvg(crtc->dev);
+	struct drm_crtc_state *next = drm_atomic_get_new_crtc_state(state, crtc);
 	int idx;
 
 	drm_crtc_vblank_atomic_disable(crtc, state);
@@ -496,12 +497,16 @@ static void pvg_crtc_atomic_disable(struct drm_crtc *crtc,
 	 * event, so it goes out here.
 	 */
 	spin_lock_irq(&crtc->dev->event_lock);
-	if (crtc->state->event && !crtc->state->active) {
-		drm_crtc_send_vblank_event(crtc, crtc->state->event);
-		crtc->state->event = NULL;
+	if (next->event && !next->active) {
+		drm_crtc_send_vblank_event(crtc, next->event);
+		next->event = NULL;
 	}
 	spin_unlock_irq(&crtc->dev->event_lock);
 
+	/* A new surface of the new size is the modeset. Keep the current
+	 * picture until the commit flushes that surface. */
+	if (pvg->scanout.ops->surfaces && (next->active || pvg_hotplug_defer_blank(pvg, next->enable)))
+		return;
 	if (!drm_dev_enter(crtc->dev, &idx))
 		return;
 	pvg->scanout.ops->disable(pvg);
@@ -568,132 +573,13 @@ static int pvg_connector_get_modes(struct drm_connector *connector)
 	return count;
 }
 
-/*
- * A compositor reads the connector again at a hotplug event, but weston 14
- * keeps the mode it has for as long as the connector stays connected, even
- * when the preferred mode has changed. One that goes away and comes back is
- * made again with the preferred mode. So when a settled list has another
- * first mode while a compositor holds the device, the connector is shown as
- * gone: the next probe finds it disconnected, and a moment after that probe a
- * second hotplug event finds it back with the new modes. If nobody probes, it
- * comes back after a second anyway. pvg.replug=0 keeps it connected
- * throughout.
- */
-static bool replug = true;
-module_param(replug, bool, 0644);
-MODULE_PARM_DESC(replug, "Show the connector gone for a moment when the host's preferred mode changes (default: on)");
-
-/* After a probe has seen the connector gone, and if nobody probes. */
-#define PVG_BACK_AFTER_PROBE_MS	100
-#define PVG_BACK_AT_LATEST_MS	1000
-
-static enum drm_connector_status pvg_connector_detect(struct drm_connector *connector, bool force)
-{
-	struct pvg_device *pvg = to_pvg(connector->dev);
-	struct pvg_scanout *scanout = &pvg->scanout;
-	bool gone;
-
-	mutex_lock(&scanout->modes_lock);
-	gone = pvg->gone;
-	if (gone && !pvg->gone_seen) {
-		pvg->gone_seen = true;
-		mod_delayed_work(system_wq, &pvg->back_work,
-				 msecs_to_jiffies(PVG_BACK_AFTER_PROBE_MS));
-	}
-	mutex_unlock(&scanout->modes_lock);
-	return gone ? connector_status_disconnected : connector_status_connected;
-}
-
-static void pvg_connector_back(struct work_struct *work)
-{
-	struct pvg_device *pvg = container_of(to_delayed_work(work), struct pvg_device, back_work);
-	struct pvg_scanout *scanout = &pvg->scanout;
-	struct pvg_mode mode;
-	bool was_gone;
-
-	mutex_lock(&scanout->modes_lock);
-	was_gone = pvg->gone;
-	pvg->gone = false;
-	mode = pvg->preferred;
-	mutex_unlock(&scanout->modes_lock);
-	if (!was_gone || !pvg->kms)
-		return;
-	drm_info(&pvg->drm, "the connector is back, %ux%u preferred\n", mode.width, mode.height);
-	drm_kms_helper_hotplug_event(&pvg->drm);
-}
-
-/*
- * A mode list is taken once it has stayed the same for pvg.settle_ms: the
- * host's window may pass through sizes, and a compositor that made its output
- * again for each would lose what it was doing for nothing. QEMU's Cocoa
- * window once told 5120x2880 for about a second and then its old size again,
- * so the wait is longer than that. A list that ends as the one taken before
- * is not told at all.
- */
-static unsigned int settle_ms = 1500;
-module_param(settle_ms, uint, 0644);
-MODULE_PARM_DESC(settle_ms, "How long a new mode list from the host has to stay before it is taken, in ms (default: 1500)");
-
-/* The device has handed over a new mode list. */
-void pvg_kms_modes_changed(struct pvg_device *pvg)
-{
-	if (!pvg->kms)
-		return;
-	mod_delayed_work(system_wq, &pvg->settle_work, msecs_to_jiffies(READ_ONCE(settle_ms)));
-}
-
-/* The host's mode list has stayed the same for pvg.settle_ms. */
-static void pvg_kms_settled(struct work_struct *work)
-{
-	struct pvg_device *pvg = container_of(to_delayed_work(work), struct pvg_device, settle_work);
-	struct pvg_scanout *scanout = &pvg->scanout;
-	struct pvg_mode first = {};
-	bool same, gone = false;
-
-	if (!pvg->kms)
-		return;
-	mutex_lock(&scanout->modes_lock);
-	same = scanout->mode_count == pvg->settled_count &&
-	       !memcmp(scanout->modes, pvg->settled, scanout->mode_count * sizeof(scanout->modes[0]));
-	if (scanout->mode_count)
-		first = scanout->modes[0];
-	/*
-	 * The master is read without its lock: whether a compositor is there
-	 * only decides whether the console's client sees the connector go.
-	 */
-	if (!same && scanout->mode_count && replug && READ_ONCE(pvg->drm.master) &&
-	    (first.width != pvg->preferred.width || first.height != pvg->preferred.height)) {
-		pvg->gone = true;
-		pvg->gone_seen = false;
-		gone = true;
-	}
-	if (scanout->mode_count)
-		pvg->preferred = first;
-	memcpy(pvg->settled, scanout->modes, sizeof(pvg->settled));
-	pvg->settled_count = scanout->mode_count;
-	mutex_unlock(&scanout->modes_lock);
-
-	if (same) {
-		drm_info(&pvg->drm, "the device's mode list is the one taken before: nothing has changed\n");
-		return;
-	}
-	if (gone) {
-		drm_info(&pvg->drm, "the device's mode list has changed, %ux%u preferred: the connector is gone until it is probed\n",
-			 first.width, first.height);
-		mod_delayed_work(system_wq, &pvg->back_work, msecs_to_jiffies(PVG_BACK_AT_LATEST_MS));
-	} else {
-		drm_info(&pvg->drm, "the device's mode list has changed\n");
-	}
-	drm_kms_helper_hotplug_event(&pvg->drm);
-}
-
 static const struct drm_connector_helper_funcs pvg_connector_helper_funcs = {
 	.get_modes = pvg_connector_get_modes,
 };
 
 static const struct drm_connector_funcs pvg_connector_funcs = {
 	.reset = drm_atomic_helper_connector_reset,
-	.detect = pvg_connector_detect,
+	.detect = pvg_hotplug_detect,
 	.fill_modes = drm_helper_probe_single_connector_modes,
 	.destroy = drm_connector_cleanup,
 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
@@ -838,8 +724,7 @@ int pvg_kms_init(struct pvg_device *pvg, const char *path)
 
 	mutex_init(&scanout->modes_lock);
 	pvg_flip_init(pvg);
-	INIT_DELAYED_WORK(&pvg->back_work, pvg_connector_back);
-	INIT_DELAYED_WORK(&pvg->settle_work, pvg_kms_settled);
+	pvg_hotplug_init(pvg);
 
 	for (i = 0; i < ARRAY_SIZE(pvg_scanout_paths); i++) {
 		ops = pvg_scanout_paths[i];
@@ -940,11 +825,13 @@ int pvg_kms_init(struct pvg_device *pvg, const char *path)
 	if (ret)
 		goto err_scanout;
 
+	mutex_lock(&scanout->modes_lock);
 	if (scanout->mode_count)
 		pvg->preferred = scanout->modes[0];
 	memcpy(pvg->settled, scanout->modes, sizeof(pvg->settled));
 	pvg->settled_count = scanout->mode_count;
-	pvg->kms = true;
+	WRITE_ONCE(pvg->kms, true);
+	mutex_unlock(&scanout->modes_lock);
 	if (ops->surfaces)
 		pvg_kosm_display_attach(pvg);
 	drm_client_setup(drm, NULL);
@@ -957,13 +844,11 @@ err_scanout:
 
 void pvg_kms_exit(struct pvg_device *pvg)
 {
-	pvg->kms = false;
+	WRITE_ONCE(pvg->kms, false);
+	pvg_hotplug_fini(pvg);
 	pvg_kosm_display_detach(pvg);
 	drm_dev_unplug(&pvg->drm);
 	drm_atomic_helper_shutdown(&pvg->drm);
-	/* No probe is left to put the connector back later. */
-	cancel_delayed_work_sync(&pvg->settle_work);
-	cancel_delayed_work_sync(&pvg->back_work);
 
 	pvg_flip_exit(pvg);
 
