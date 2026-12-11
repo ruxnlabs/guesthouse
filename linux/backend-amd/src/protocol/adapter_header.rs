@@ -52,11 +52,18 @@ static BUS_DEVICE: OnceLock<u16> = OnceLock::new();
 /// render device. The kernel reads the header's ids from the adapter's hardware id, so on a real
 /// machine they are the ones DXGI gives. A guest's render device shows a device number of its own
 /// (Guesthouse's 0x7FFE for AMD, so AMD's own driver never claims it), and FSR 4's GPU check compares
-/// DXGI's device number with the header's and offers no FSR 4 when they differ. The rest of the
-/// adapter block keeps the card's own number. Set once, before the guest starts: a daemon serves one
-/// guest. A later call is ignored.
+/// DXGI's device number with the header's and offers no FSR 4 when they differ. The adapter block's
+/// chip id gives it too ([`shown_device`]): AMD's Vulkan driver reports that one as the device id,
+/// and programs that look for the Vulkan device of a DXGI adapter by its ids find nothing when they
+/// differ. Set once, before the guest starts: a daemon serves one guest. A later call is ignored.
 pub fn show_bus_device(device: u16) {
     let _ = BUS_DEVICE.set(device);
+}
+
+/// The device number the guest's bus shows for a card with this number: the bus's when one was
+/// given, or the card's.
+pub fn shown_device(card: u16) -> u16 {
+    header_device(BUS_DEVICE.get().copied(), card)
 }
 
 /// The device number the header gives: the bus's when one was given, or the card's.
