@@ -6,7 +6,7 @@
 #        packaging/proxmox/guesthouse-pve.sh host [--user NAME] [--suite stable|testing] [--no-subscription] [--dry-run]
 #                [--yes]
 #        packaging/proxmox/guesthouse-pve.sh qemu [--suite stable|testing] [--dry-run] [--yes]
-#        packaging/proxmox/guesthouse-pve.sh vm new NAME --vmid ID [--user NAME] [--iso PATH] [--amd-driver PATH]
+#        packaging/proxmox/guesthouse-pve.sh vm new NAME --vmid ID [--user NAME] [--iso PATH] [--driver PATH]
 #                [--card PCI] [--cores N] [--ram GIB] [--disk GIB] [--storage STORAGE] [--network nat|bridge]
 #                [--rdp-port PORT] [--agent-port PORT] [--bridge BRIDGE] [--prepare|--finish]
 #                [--pool-full-ok] [--dry-run] [--yes]
@@ -47,16 +47,14 @@
 # asks, and ends, as host does, and with 1 when the QEMU it got still lacks something.
 #
 # vm new makes a Proxmox VM of a new Guesthouse machine, in two parts with a reboot between them if need
-# be. --prepare, as the user: the machine, with guesthouse-vm new and AMD's driver unpacked, made for a
-# recipe of its own whose step lets Windows start from SATA, as Guesthouse installs it on NVMe. An ISO or a
-# driver the user can't read is copied into ~/guesthouse-pve for them first. --finish: guesthouse-vm
-# install, which needs Landlock, then guesthouse-vm stop once the recipe's step is done, qm create with the
-# machine's disk imported as sata0, the network either QEMU's own with Remote Desktop forwarded to
-# 127.0.0.1:PORT, as Guesthouse has it, or a bridge, then setup-vm.sh and qm start. The local storage gets
-# snippets first, if it hasn't them, for the hookscript. Without either it does what's left of both.
-# What's done already is read from the machine and the VM, and skipped. The RAM is what the host can spare
-# now, up to 8 GiB, unless --ram says. It won't import to a storage 85 % used unless told, and it leaves a
-# VM of that ID it didn't make alone. It shows the plan and asks, as host does.
+# be. --prepare takes --iso, --card (PCI address) and --driver (the maker's Windows installer).
+# --amd-driver still works on AMD. guesthouse-vm new unpacks AMD's or Intel's driver. Intel is experimental.
+# NVIDIA setup runs once per user. With an existing setup its default card and driver stay and --driver
+# can be omitted. The new machine uses the named card. Private installers and ISOs are copied for the user.
+# --finish installs Windows with Landlock, runs the SATA recipe, shuts down, imports the disk, sets up the
+# hookscript in local snippets and starts the VM. NAT forwards RDP to loopback; a bridge gives it LAN access.
+# Without either switch it resumes both parts. RAM defaults to what the host can spare, up to 8 GiB.
+# Storage 85 % full needs --pool-full-ok. An unrelated VM ID is refused. It shows the plan and asks as host does.
 #
 # GUESTHOUSE_PVE_ROOT puts a folder in front of every file it reads or writes and of QEMU, so the tests can
 # give it a host of their own. The other programs it runs come from PATH.
@@ -316,6 +314,26 @@ blocks_for() {
         -e "blacklist=(.*,)?($2)(,|$)" | tr '\n' ';' | sed 's/;$//; s/;/; /g'
 }
 
+# For the display function in dev, with its PCI vendor in vendor.
+card_details() {
+    host_driver=''
+    [ -L "$dev/driver" ] && host_driver=$(basename "$(readlink "$dev/driver")")
+    render=''
+    for node in "$dev"/drm/renderD*; do
+        [ -e "$node" ] && render=${node##*/}
+    done
+    case $vendor in
+        1002) maker=AMD want=amdgpu drivers=amdgpu ;;
+        10de) maker=NVIDIA want=nvidia drivers='nvidia|nvidia_drm|nvidia-drm' ;;
+        8086) maker=Intel want='i915 or xe' drivers='i915|xe' ;;
+        *) return 1 ;;
+    esac
+    case $vendor:$host_driver in
+        1002:amdgpu | 10de:nvidia | 8086:i915 | 8086:xe) bound=yes ;;
+        *) bound=no ;;
+    esac
+}
+
 check_cards() {
     usable=0
     unusable=''
@@ -330,40 +348,31 @@ check_cards() {
         vendor=$(sed 's/^0x//' "$dev/vendor")
         device=$(sed 's/^0x//' "$dev/device")
         id=$vendor:$device
-        driver=''
-        [ -L "$dev/driver" ] && driver=$(basename "$(readlink "$dev/driver")")
-        render=''
-        for node in "$dev"/drm/renderD*; do
-            [ -e "$node" ] && render=${node##*/}
-        done
-        case $vendor in
-            1002) maker=AMD want=amdgpu drivers=amdgpu ;;
-            10de) maker=NVIDIA want=nvidia drivers='nvidia|nvidia_drm|nvidia-drm' ;;
-            8086) maker=Intel want='i915 or xe' drivers='i915|xe' ;;
-            *) continue ;;
-        esac
+        card_details || continue
         title="$maker card $id at $address"
-        found="driver ${driver:-none}${render:+, $render}."
+        found="driver ${host_driver:-none}${render:+, $render}."
         blocks=$(blocks_for "$id" "$drivers")
         # A card that can't be the GPU is held back until it's known whether another one can, as a second card
         # may be meant for passthrough.
-        case $driver in
-            vfio-pci)
-                unusable="$unusable$title$sep$found It's given to vfio-pci, for passthrough.${blocks:+ Found: $blocks.}$sep"
-                unusable="${unusable}GPU-PV needs the host's own driver ($want) on the card. Take the card's ID out of vfio-pci's options and anything else found, run update-initramfs -u -k all, and reboot.
+        if [ "$bound" = no ]; then
+            case $host_driver in
+                vfio-pci)
+                    unusable="$unusable$title$sep$found It's given to vfio-pci, for passthrough.${blocks:+ Found: $blocks.}$sep"
+                    unusable="${unusable}GPU-PV needs the host's own driver ($want) on the card. Take the card's ID out of vfio-pci's options and anything else found, run update-initramfs -u -k all, and reboot.
 "
-                continue ;;
-            amdgpu | nvidia | i915 | xe) ;;
-            '')
-                unusable="$unusable$title$sep$found No driver has it.${blocks:+ Found: $blocks.}$sep"
-                unusable="${unusable}GPU-PV needs the host's own driver ($want) on the card. Is it kept off, or not installed?
+                    ;;
+                '')
+                    unusable="$unusable$title$sep$found No driver has it.${blocks:+ Found: $blocks.}$sep"
+                    unusable="${unusable}GPU-PV needs the host's own driver ($want) on the card. Is it kept off, or not installed?
 "
-                continue ;;
-            *)
-                unusable="$unusable$title$sep$found${sep}GPU-PV needs $want on the card, not $driver.
+                    ;;
+                *)
+                    unusable="$unusable$title$sep$found${sep}GPU-PV needs $want on the card, not $host_driver.
 "
-                continue ;;
-        esac
+                    ;;
+            esac
+            continue
+        fi
         # The daemon opens an AMD or Intel card by its render node. NVIDIA's daemon talks to nvidia's own device.
         if [ -z "$render" ] && [ "$vendor" != 10de ]; then
             unusable="$unusable$title$sep$found It has no render node.${sep}The daemon opens the card's /dev/dri/renderD node.
