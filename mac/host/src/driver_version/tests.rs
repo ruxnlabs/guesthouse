@@ -57,7 +57,7 @@ fn an_older_reported_version_is_old_and_a_same_or_newer_one_is_current() {
 fn a_linux_machine_is_judged_by_the_linux_package_not_the_windows_one() {
     let (root, machine) = world("linux");
     // The Windows package's numbers are far ahead of the Linux package's.
-    published(&root, "windows-driver", "0.3.98");
+    published(&root, "windows-setup", "0.3.98");
     published(&root, "linux-driver", "0.1.9");
     installed_as(&machine, Guest::Ubuntu);
     record_reported(&machine, "0.1.9").unwrap();
@@ -85,7 +85,7 @@ fn a_guest_driver_newer_than_the_published_one_is_current() {
 fn nothing_is_said_while_a_request_waits_for_the_next_start() {
     let (root, machine) = world("waiting");
     installed_as(&machine, Guest::Windows);
-    published(&root, "windows-driver", "0.3.108");
+    published(&root, "windows-setup", "0.3.108");
     record_reported(&machine, "0.3.98").unwrap();
     assert!(matches!(state(&root, &machine), DriverState::Old { .. }));
     // The person pressed Update Driver: the request is on the stick until the start that takes it.
@@ -101,7 +101,7 @@ fn nothing_is_said_while_a_request_waits_for_the_next_start() {
 #[test]
 fn a_machine_with_no_install_record_is_not_judged() {
     let (root, machine) = world("norecord");
-    published(&root, "windows-driver", "0.3.98");
+    published(&root, "windows-setup", "0.3.98");
     record_reported(&machine, "0.1.0").unwrap();
     assert_eq!(state(&root, &machine), DriverState::Unknown);
     let _ = fs::remove_dir_all(root);
@@ -110,7 +110,7 @@ fn a_machine_with_no_install_record_is_not_judged() {
 #[test]
 fn the_comparison_is_by_number_not_by_text() {
     let (root, machine) = world("numbers");
-    let package = root.join("Downloads/windows-driver/0.10.0");
+    let package = root.join("Downloads/windows-setup/0.10.0");
     fs::create_dir_all(&package).unwrap();
     let mut files = Vec::new();
     for name in REQUIRED {

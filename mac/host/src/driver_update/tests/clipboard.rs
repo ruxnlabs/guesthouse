@@ -210,7 +210,7 @@ fn the_parts_alone_go_without_a_driver_and_end_once_each_has_a_final_word() {
     let pending =
         ask_for(&world, Action::Clipboard, &mut SiteWithIso { no_iso: false }, &mut sticks).unwrap();
     assert_eq!(pending.request, "1764460800-clipboard");
-    assert!(!sticks.names.iter().any(|n| n == carrier::GRAPHICS_DRIVER.file || n == driver::SCRIPT));
+    assert!(!sticks.names.iter().any(|n| n == carrier::GRAPHICS_DRIVER.file || n == driver::SETUP));
     assert!(sticks.names.iter().any(|n| n == windows_task::START_TASK_FILE));
     assert!(!sticks.run_file.contains("graphics-driver"));
     let waiting = status(&world.machine(), false);

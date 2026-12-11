@@ -2,25 +2,27 @@
 //! The graphics driver's package for a Windows guest, as a release publishes it, and how it is got.
 //!
 //! **What a release must produce** (written down for whoever builds releases). The signing happens where releases are built, with a key that never leaves there
-//! and is not in git. The package carries only what the guest needs to trust and load the driver:
+//! and is not in git. The package is one file:
 //!
-//! - `install.ps1`: trusts the certificate, turns test signing on and installs the driver from its
-//!   own folder (`pnputil /add-driver ruxnwddm-full.inf /install`), says how it went on the serial
-//!   port, and exits with Windows' error code if it failed. It signs nothing.
-//! - `ruxnwddm.sys`, `ruxnwddm-full.inf`, `ruxnwddm-full.cat`: the kernel driver, already signed.
-//! - `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`: the user-mode driver and what
-//!   it draws with (the INF's `[SourceDisksFiles]`), already signed in the catalog. A newer
-//!   package also has `ADDED`'s files (D3D12, Vulkan, OpenGL, and the 32-bit set).
-//! - `guesthouse-kosm-panel.exe`: graphics settings for the guest, installed by the package script.
-//! - `ruxn-driver.cer`: the public certificate the driver is signed with, and nothing private.
+//! - `guesthouse-guest-setup.exe`: the driver's setup program (`windows/setup` with its `guest`
+//!   feature), signed. In it: `setup.ps1`, which gives the driver to Windows
+//!   (`pnputil /add-driver ruxnwddm-full.inf /install`), says how it went on the serial port and
+//!   signs nothing; the kernel driver with its INF and catalog, already signed; the user-mode
+//!   drivers (Direct3D, Vulkan, OpenGL, and the 32-bit set); the display helper; the Kosmodrom
+//!   panel; and, only while the driver is test signed, its public certificate, which the script
+//!   then trusts before it turns test signing on.
 //!
-//! and a manifest, `guesthouse-windows-driver-latest.json`, published beside them:
+//! and a manifest, `guesthouse-windows-setup-latest.json`, published beside it:
 //!
 //! ```json
-//! {"version": "0.3.36", "files": [
-//!   {"name": "guesthouse-windows-driver-0.3.36-ruxnwddm.sys", "as": "ruxnwddm.sys", "sha256": "..."}
+//! {"version": "0.3.240", "files": [
+//!   {"name": "guesthouse-windows-driver-0.3.240-guesthouse-guest-setup.exe",
+//!    "as": "guesthouse-guest-setup.exe", "sha256": "..."}
 //! ], "signature": "..."}
 //! ```
+//!
+//! Apps before the setup program read `guesthouse-windows-driver-latest.json`, a package of loose
+//! files with an `install.ps1`, which stays published for them.
 //!
 //! `signature` is the release key's signature of the manifest's fields
 //! (`guesthouse_update_check::driver_manifest`), which the package's workflow adds as it publishes it.
@@ -72,50 +74,15 @@ pub const LINUX_DEBIAN_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-lin
 /// Where it serves the Windows driver's package: a project of its own, published by
 /// `.github/workflows/windows-pvg.yml`.
 pub const WINDOWS_BASE_URL: &str = "https://files.ruxn.com/p/guesthouse-windows-driver/";
-pub const MANIFEST_NAME: &str = "guesthouse-windows-driver-latest.json";
+pub const MANIFEST_NAME: &str = "guesthouse-windows-setup-latest.json";
 
-/// What the package must hold, by the name each has in it.
-pub const SCRIPT: &str = "install.ps1";
-pub const CERTIFICATE: &str = "ruxn-driver.cer";
+/// The one file the package is: the graphics driver's setup program (`windows/setup` built with
+/// its `guest` feature), which carries the driver, the display helper and the Kosmodrom panel,
+/// puts them in and takes them out again. `--silent` shows nothing and exits 0 when it worked.
+pub const SETUP: &str = "guesthouse-guest-setup.exe";
 /// The driver's INF; Windows keeps an installed package in its driver store under this name.
 pub const INF: &str = "ruxnwddm-full.inf";
-pub const REQUIRED: [&str; 9] = [
-    SCRIPT,
-    CERTIFICATE,
-    "ruxnwddm.sys",
-    "ruxnwddm-full.inf",
-    "ruxnwddm-full.cat",
-    "ruxnumd.dll",
-    "winemetal.dll",
-    "ruxndxgi.dll",
-    "ruxnd3d11.dll",
-];
-
-/// Session helper carried by standalone live-resize packages.
-pub const RESIZE_HELPER: &str = "GuesthouseResize.cs";
-
-/// What the release script ships beyond `REQUIRED`: Direct3D 12, Vulkan and OpenGL for the 64-bit
-/// guest, the 32-bit set a WoW64 program loads, and the Kosmodrom panel. The INF lists the driver
-/// files in its `[SourceDisksFiles]`. The package script installs the panel. These entries are
-/// optional to support older manifests. Any file a manifest names is fetched, kept and put on
-/// the stick.
-/// `release/package.sh`'s `names=` is `REQUIRED` followed by these, which a test holds.
-pub const ADDED: [&str; 14] = [
-    RESIZE_HELPER,
-    "ruxnd3d12.dll",
-    "ruxnvk.dll",
-    "ruxnvk_icd.json",
-    "ruxngl.dll",
-    "ruxnumd32.dll",
-    "winemetal32.dll",
-    "ruxndxgi32.dll",
-    "ruxnd3d11_32.dll",
-    "ruxnd3d12_32.dll",
-    "ruxnvk32.dll",
-    "ruxnvk32_icd.json",
-    "ruxngl32.dll",
-    "guesthouse-kosm-panel.exe",
-];
+pub const REQUIRED: [&str; 1] = [SETUP];
 
 /// One guest's package: the manifest it is published under, the folder a fetched one is kept in,
 /// and the files it must hold by their names in it.
@@ -133,7 +100,8 @@ pub struct Package {
 pub const WINDOWS: Package = Package {
     base: WINDOWS_BASE_URL,
     manifest: MANIFEST_NAME,
-    folder: "windows-driver",
+    // Not `windows-driver`, where apps before the setup program keep packages of loose files.
+    folder: "windows-setup",
     required: &REQUIRED,
     manifest_in_guest: false,
 };

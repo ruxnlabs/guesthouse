@@ -40,20 +40,18 @@ fn the_answers_name_the_account_with_its_password_and_trust_the_public_certifica
             .count(),
         2
     );
-    // The public certificate goes in the guest's trusted stores before test signing is turned on,
-    // and the driver is installed from its package, which signs nothing here.
+    // The driver is installed by its setup program, silently; trusting a test-signed package's
+    // certificate and turning test signing on are the setup's own, so nothing here does either.
     let script = first_logon_script();
-    let root = script.find("addstore -f Root").expect("trusted root");
-    let publisher = script.find("addstore -f TrustedPublisher").expect("trusted publisher");
-    let signing = script.find("bcdedit /set testsigning on").expect("test signing");
-    assert!(root < signing && publisher < signing);
-    assert!(script.contains("ruxn-driver.cer") && script.contains("install.ps1"));
+    assert!(script.contains(r#"("{0}:\guesthouse-guest-setup.exe" -f $d) -ArgumentList '--silent' -Wait"#));
+    assert!(!script.contains("certutil") && !script.contains("testsigning") && !script.contains(".cer"));
     // The driver counts as installed only when Windows' driver store has it, after the package's
     // script and before the guest says so.
     let store = script.find("DriverStore\\FileRepository").expect("driver store check");
     assert!(script.contains("-Filter 'ruxnwddm-full.inf_*'") && script.contains("driver failed 0xnostore"));
     assert!(
-        script.find("install.ps1").unwrap() < store && store < script.find(marker::DRIVER_INSTALLED).unwrap()
+        script.find("guesthouse-guest-setup.exe").unwrap() < store
+            && store < script.find(marker::DRIVER_INSTALLED).unwrap()
     );
     assert!(!script.contains("wddm.ps1") && !script.contains("pfx"));
     assert!(text.contains("BypassTPMCheck") && text.contains("BypassSecureBootCheck"));
@@ -235,7 +233,7 @@ fn the_first_logon_command_fits_in_what_windows_takes_and_avoids_char_plus_strin
     assert!(text.contains(FIRST_LOGON_FILE));
     assert!(text.contains("-FileSystemLabel RUXN"));
     let script = first_logon_script();
-    assert!(script.contains("bcdedit /set testsigning on") && script.contains(marker::DRIVER_INSTALLED));
+    assert!(script.contains(marker::DRIVER_INSTALLED));
     assert!(script.contains("foreach ($name in 'netkvm.inf')") && script.contains("pnputil /add-driver"));
 }
 
@@ -294,7 +292,7 @@ fn the_first_logon_keeps_the_display_on_so_a_power_button_press_is_not_spent_wak
     let script = first_logon_script();
     assert!(script.contains("powercfg /change monitor-timeout-ac 0"));
     assert!(script.contains("powercfg /change monitor-timeout-dc 0"));
-    assert!(script.find("monitor-timeout").unwrap() < script.find("bcdedit").unwrap());
+    assert!(script.find("monitor-timeout").unwrap() < script.find("guesthouse-guest-setup.exe").unwrap());
 }
 
 #[test]
@@ -303,7 +301,7 @@ fn the_first_logon_keeps_automatic_sign_in_on_past_the_answer_files_three_logons
     assert!(script.contains(
         r"Remove-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name AutoLogonCount"
     ));
-    assert!(script.find("AutoLogonCount").unwrap() < script.find("bcdedit").unwrap());
+    assert!(script.find("AutoLogonCount").unwrap() < script.find("guesthouse-guest-setup.exe").unwrap());
 }
 
 #[test]
@@ -320,7 +318,10 @@ fn the_first_logon_registers_the_start_time_task_before_the_driver_and_the_first
     let register = logon
         .find(&format!(r#"-File ("{{0}}:\{}" -f $d) -Register"#, windows_task::START_TASK_FILE))
         .expect("the task is registered from the stick");
-    assert!(register < logon.find("install.ps1").unwrap(), "a failed driver still leaves the task");
+    assert!(
+        register < logon.find("guesthouse-guest-setup.exe").unwrap(),
+        "a failed driver still leaves the task"
+    );
     let start = first_start_script();
     assert!(start.contains("function Get-GuesthouseDriverVersion"));
     let version = start.find(&format!("'{} '", report::version_line_start())).unwrap();

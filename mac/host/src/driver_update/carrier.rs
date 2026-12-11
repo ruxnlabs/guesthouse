@@ -50,7 +50,7 @@ impl Entry {
     }
 }
 
-/// The graphics driver: its package's `install.ps1` run by `windows_task::graphics_driver_script`.
+/// The graphics driver: its package's setup program run by `windows_task::graphics_driver_script`.
 pub const GRAPHICS_DRIVER: Entry = Entry { name: "graphics-driver", file: "guesthouse-graphics-driver.ps1" };
 
 /// virtio-win's serial driver, which the clipboard's port needs (`clipboard_parts::scripts`).
