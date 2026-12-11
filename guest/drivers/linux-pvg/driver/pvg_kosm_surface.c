@@ -53,6 +53,11 @@ module_param(kosm_surfaces, bool, 0644);
 MODULE_PARM_DESC(kosm_surfaces,
 		 "On the paravirtualized graphics device: surfaces are told to Kosmodrom's helper and not to the device's mapper, while the display is all Kosmodrom's (pvg.kosm_display=2) and the helper can (default off; the device with Kosmodrom alone has no other way)");
 
+static bool kosm_fp16 = true;
+module_param(kosm_fp16, bool, 0444);
+MODULE_PARM_DESC(kosm_fp16,
+		 "On the device with Kosmodrom alone: offer FP16 framebuffers (DRM_FORMAT_[AX]BGR16161616F, linear scRGB) where the helper shows RGBA16Float surfaces (protocol 1.11, KOSM_FEATURE_SURFACE_FP16; default on, read at probe)");
+
 /* How often the work looks for the helper's answers, beside vector 2. */
 #define KOSM_SURFACE_REAP_MS	20
 
@@ -76,6 +81,19 @@ bool pvg_kosm_surfaces(struct pvg_device *pvg)
 }
 
 /*
+ * The row alignment of an RGBA16Float surface, or 0: only on the device with
+ * Kosmodrom alone, where every surface is the helper's own and every frame a
+ * K_SHOW, so that such a surface is never left to a mapper or a device's
+ * display, which know four bytes a pixel only.
+ */
+u32 pvg_kosm_fp16_pitch_align(struct pvg_device *pvg)
+{
+	struct pvg_kosm *kosm = pvg->kosm;
+
+	return kosm && pvg->kosm_only && kosm->surfaces ? kosm->fp16_align : 0;
+}
+
+/*
  * Tells the helper of the surface and gives it its id. The table names the
  * surface's device pages in runs: pages that lie one behind the other are
  * one piece.
@@ -89,7 +107,7 @@ static struct kosm_k_surface_new kosm_surface_record(const struct pvg_surface *s
 		.width = surface->width,
 		.height = surface->height,
 		.pitch = surface->pitch,
-		.format = KOSM_SURFACE_FORMAT,
+		.format = surface->format,
 		.size = surface->bytes,
 		.pieces = surface->table_count,
 		.table = kosm_u64_make(page_to_phys(surface->table_pages)),
@@ -312,6 +330,16 @@ void pvg_kosm_surfaces_init(struct pvg_kosm *kosm)
 	INIT_LIST_HEAD(&kosm->surfaces_dying);
 	INIT_DELAYED_WORK(&kosm->surfaces_work, kosm_surfaces_work);
 	kosm->surfaces = READ_ONCE(kosm->dev->caps.features) & KOSM_FEATURE_SURFACES;
+	kosm->fp16_align = 0;
+	if (kosm->surfaces && kosm_fp16 &&
+	    (READ_ONCE(kosm->dev->caps.features) & KOSM_FEATURE_SURFACE_FP16)) {
+		u8 log2 = READ_ONCE(kosm->dev->caps.linear_align_log2[PVG_SURFACE_RGBA16F]);
+
+		/* The helper checked RGBA16Float rows of 2^log2 bytes; a
+		 * number no row could be is no answer. */
+		if (log2 <= 17)
+			kosm->fp16_align = max_t(u32, BIT(log2), PVG_SURFACE_PITCH_ALIGN);
+	}
 }
 
 /*
@@ -343,9 +371,10 @@ void pvg_kosm_surfaces_debug(struct seq_file *m, struct pvg_kosm *kosm)
 
 	mutex_lock(&kosm->surfaces_lock);
 	dying = list_count_nodes(&kosm->surfaces_dying);
-	seq_printf(m, "kosm: surfaces of the helper's own keeping: %s (the helper %s, kosm_surfaces %u), %llu now in %llu bytes, %llu made, %llu freed, %u given up and waiting, frees sent %llu answered to %llu\n",
+	seq_printf(m, "kosm: surfaces of the helper's own keeping: %s (the helper %s, kosm_surfaces %u, fp16 rows %u), %llu now in %llu bytes, %llu made, %llu freed, %u given up and waiting, frees sent %llu answered to %llu\n",
 		   pvg_kosm_surfaces(kosm->pvg) ? "on" : "off",
 		   kosm->surfaces ? "can" : "cannot", READ_ONCE(kosm_surfaces),
+		   pvg_kosm_fp16_pitch_align(kosm->pvg),
 		   kosm->surfaces_now, kosm->surface_bytes, kosm->surfaces_made,
 		   kosm->surfaces_freed, dying, kosm->surface_frees,
 		   kosm->surfaces ? READ_ONCE(kosm_surfaces_line(kosm)->free_done) : 0);

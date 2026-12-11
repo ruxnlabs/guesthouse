@@ -470,7 +470,8 @@ static void kosm_restart(struct work_struct *work)
 	if (version >> 16 != KOSM_VERSION_MAJOR ||
 	    (kosm->display && !(features & KOSM_FEATURE_DISPLAY)) ||
 	    (kosm->display_all && !(features & KOSM_FEATURE_DISPLAY_ALL)) ||
-	    (kosm->surfaces && !(features & KOSM_FEATURE_SURFACES))) {
+	    (kosm->surfaces && !(features & KOSM_FEATURE_SURFACES)) ||
+	    (kosm->fp16_align && !(features & KOSM_FEATURE_SURFACE_FP16))) {
 		dev_warn(dev, "kosm: the helper that came speaks %u.%u with features %#x, less than the one before: not taken\n",
 			 version >> 16, version & 0xffff, features);
 		return;

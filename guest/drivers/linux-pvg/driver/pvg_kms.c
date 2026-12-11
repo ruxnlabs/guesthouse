@@ -65,7 +65,26 @@ static const u32 pvg_plane_formats[] = {
 	DRM_FORMAT_XRGB8888,
 	/* Version 3: what a compositor's clients draw. */
 	DRM_FORMAT_ARGB8888,
+	/*
+	 * Where Kosmodrom shows RGBA16Float surfaces (protocol 1.11,
+	 * pvg_kosm_fp16_pitch_align()): half floats, red first, linear scRGB,
+	 * shown from the buffer's own surface only. Offered on that device
+	 * alone: the plane is made with the first two otherwise.
+	 */
+	DRM_FORMAT_XBGR16161616F,
+	DRM_FORMAT_ABGR16161616F,
 };
+#define PVG_PLANE_FORMATS_8BIT	2
+
+/* Whether the framebuffer's pixels are half floats (pvg_plane_formats). */
+static bool pvg_fb_fp16(const struct drm_framebuffer *fb)
+{
+	return fb->format->format == DRM_FORMAT_XBGR16161616F ||
+	       fb->format->format == DRM_FORMAT_ABGR16161616F;
+}
+
+static struct pvg_surface *pvg_plane_surface(struct pvg_device *pvg,
+					     const struct drm_plane_state *plane_state);
 
 static int pvg_plane_atomic_check(struct drm_plane *plane,
 				  struct pvg_atomic_state *state)
@@ -76,6 +95,22 @@ static int pvg_plane_atomic_check(struct drm_plane *plane,
 
 	if (plane_state->crtc)
 		crtc_state = drm_atomic_get_new_crtc_state(state, plane_state->crtc);
+
+	/*
+	 * Half floats are not copied: such a frame is shown from its buffer's
+	 * own surface, whole, or not at all. A surface of the other size of
+	 * pixel than its framebuffer is neither.
+	 */
+	if (plane_state->fb && plane_state->crtc) {
+		struct drm_framebuffer *fb = plane_state->fb;
+		struct pvg_surface *surface = pvg_gem_surface(fb->obj[0]);
+
+		if (surface && surface->cpp != fb->format->cpp[0])
+			return -EINVAL;
+		if (pvg_fb_fp16(fb) &&
+		    !pvg_plane_surface(to_pvg(plane->dev), plane_state))
+			return -EINVAL;
+	}
 
 	return drm_atomic_helper_check_plane_state(plane_state, crtc_state,
 						   DRM_PLANE_NO_SCALING,
@@ -100,6 +135,7 @@ static struct pvg_surface *pvg_plane_surface(struct pvg_device *pvg,
 	if (!surface)
 		return NULL;
 	if (fb->offsets[0] || fb->pitches[0] != surface->pitch ||
+	    fb->format->cpp[0] != surface->cpp ||
 	    fb->width != surface->width || fb->height != surface->height ||
 	    plane_state->src_x || plane_state->src_y ||
 	    plane_state->src_w >> 16 != fb->width ||
@@ -169,7 +205,8 @@ static void pvg_plane_atomic_update(struct drm_plane *plane,
 		struct drm_rect at;
 
 		pvg->frame_dirty = true;
-		if (surface || !scanout->pixels)
+		/* Half floats are never copied (atomic_check). */
+		if (surface || !scanout->pixels || fb->format->cpp[0] != 4)
 			continue;
 		/* Memory that holds nothing of the picture yet takes all of it. */
 		if (scanout->pixels_fresh)
@@ -844,7 +881,9 @@ int pvg_kms_init(struct pvg_device *pvg, const char *path)
 	}
 
 	ret = drm_universal_plane_init(drm, &pvg->plane, 1, &pvg_plane_funcs,
-				       pvg_plane_formats, ARRAY_SIZE(pvg_plane_formats),
+				       pvg_plane_formats,
+				       pvg_kosm_fp16_pitch_align(pvg) ?
+				       ARRAY_SIZE(pvg_plane_formats) : PVG_PLANE_FORMATS_8BIT,
 				       NULL, DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (ret)
 		goto err_scanout;

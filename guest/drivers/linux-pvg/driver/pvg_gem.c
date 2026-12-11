@@ -98,18 +98,35 @@ static const struct drm_gem_object_funcs pvg_gem_funcs = {
 	.get_sg_table = pvg_gem_get_sg_table,
 };
 
+/*
+ * A dumb buffer of 64 bits a pixel is a surface of RGBA16Float where
+ * Kosmodrom shows those (pvg_kosm_fp16_pitch_align()): what DRM calls
+ * ABGR16161616F and XBGR16161616F, the only formats of eight bytes the plane
+ * offers. Elsewhere it is plain memory, as before.
+ */
+static u32 pvg_gem_dumb_format(struct pvg_device *pvg, u32 bpp)
+{
+	if (bpp == 32)
+		return PVG_SURFACE_BGRA8;
+	if (bpp == 64 && pvg_kosm_fp16_pitch_align(pvg))
+		return PVG_SURFACE_RGBA16F;
+	return 0;
+}
+
 static bool pvg_gem_wanted(struct pvg_device *pvg, struct drm_file *file,
 			   const struct drm_mode_create_dumb *args)
 {
 	struct drm_fb_helper *fb_helper = pvg->drm.fb_helper;
+	u32 format = pvg_gem_dumb_format(pvg, args->bpp);
 
 	if (!direct || !pvg->scanout.ops || !pvg->scanout.ops->surfaces)
 		return false;
 	if (fb_helper && file == fb_helper->client.file)
 		return false;
-	return args->bpp == 32 && args->width && args->height &&
+	return format && args->width && args->height &&
 	       args->width <= RUXNPVG_MAX_SIDE && args->height <= RUXNPVG_MAX_SIDE &&
-	       (u64)pvg_surface_pitch(args->width) * args->height <= PVG_SURFACE_MAX_BYTES;
+	       (u64)args->width * (format == PVG_SURFACE_RGBA16F ? 8 : 4) * args->height +
+	       PVG_SURFACE_PITCH_ALIGN * args->height <= PVG_SURFACE_MAX_BYTES;
 }
 
 /*
@@ -120,6 +137,14 @@ int pvg_gem_surface_create(struct drm_file *file, struct drm_device *drm,
 			   u32 width, u32 height, u32 *handle, u32 *pitch,
 			   u64 *size, u64 *offset)
 {
+	return pvg_gem_surface_create_as(file, drm, width, height, PVG_SURFACE_BGRA8,
+					 handle, pitch, size, offset);
+}
+
+int pvg_gem_surface_create_as(struct drm_file *file, struct drm_device *drm,
+			      u32 width, u32 height, u32 format, u32 *handle,
+			      u32 *pitch, u64 *size, u64 *offset)
+{
 	struct pvg_device *pvg = to_pvg(drm);
 	struct pvg_gem_object *bo;
 	struct pvg_surface *surface;
@@ -127,14 +152,14 @@ int pvg_gem_surface_create(struct drm_file *file, struct drm_device *drm,
 
 	if (!pvg->scanout.ops || !pvg->scanout.ops->surfaces)
 		return -ENODEV;
-	if (!width || !height || width > RUXNPVG_MAX_SIDE || height > RUXNPVG_MAX_SIDE ||
-	    (u64)pvg_surface_pitch(width) * height > PVG_SURFACE_MAX_BYTES)
+	if (!width || !height || width > RUXNPVG_MAX_SIDE || height > RUXNPVG_MAX_SIDE)
 		return -EINVAL;
 
 	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
 	if (!bo)
 		return -ENOMEM;
-	surface = pvg_surface_create(pvg, width, height);
+	/* It checks the size, with the rows its format has. */
+	surface = pvg_surface_create_as(pvg, width, height, format);
 	if (IS_ERR(surface)) {
 		kfree(bo);
 		return PTR_ERR(surface);
@@ -164,7 +189,8 @@ int pvg_gem_dumb_create(struct drm_file *file, struct drm_device *drm,
 
 	if (!pvg_gem_wanted(pvg, file, args))
 		return drm_gem_shmem_dumb_create(file, drm, args);
-	return pvg_gem_surface_create(file, drm, args->width, args->height,
-				      &args->handle, &args->pitch, &args->size,
-				      &offset);
+	return pvg_gem_surface_create_as(file, drm, args->width, args->height,
+					 pvg_gem_dumb_format(pvg, args->bpp),
+					 &args->handle, &args->pitch, &args->size,
+					 &offset);
 }
