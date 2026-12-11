@@ -52,6 +52,7 @@ mod udmabuf;
 mod video;
 mod video_close;
 mod video_ib;
+mod video_message;
 mod video_runs;
 mod video_work;
 mod wake;
@@ -112,6 +113,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
+use video_message::copy_video_commands;
 use wake::{drain_wake, make_wake};
 
 /// How this backend names the host driver's branch. There is no Windows-style branch here: the host
@@ -858,25 +860,6 @@ fn settle_shares(spaces: &mut HashMap<SpaceId, Space>, own: &mut share::OwnEnds)
             space.vm.judge(run, own_end);
         }
     }
-}
-
-/// Copies a submission's video command buffers into `copied`, laid out for the daemon's buffer.
-/// `read` fills in one buffer's dwords from the guest's pages, or says it can't.
-fn copy_video_commands(
-    ibs: &[Ib],
-    start_alignment: u32,
-    copied: &mut video_ib::Copied,
-    mut read: impl FnMut(&Ib, &mut [u32]) -> Option<()>,
-) -> io::Result<()> {
-    copied.clear();
-    for ib in ibs {
-        let refused = |why: &str| {
-            io::Error::other(format!("its commands at {:#x} for {:#x} bytes are {why}", ib.address, ib.bytes))
-        };
-        let room = copied.place(ib.bytes, start_alignment).map_err(|why| refused(why.0))?;
-        read(ib, room).ok_or_else(|| refused("not in guest pages the daemon can read"))?;
-    }
-    Ok(())
 }
 
 /// Answers an escape where it lies, and logs how. Every escape has an `amd escape` line at debug,

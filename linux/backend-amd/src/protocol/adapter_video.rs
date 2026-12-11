@@ -25,8 +25,8 @@ pub const INSTANCES: usize = 0x36EC;
 /// What a Radeon 890M's own driver has in the record, VCN 4: the major given to a card that doesn't
 /// say its own.
 const MAJOR_IF_UNKNOWN: u32 = 4;
-/// The guest is told of the one instance it is given work on: [`crate::video`] offers video only on
-/// a card with one.
+/// The guest is told of one instance, as it is given one node for video: amdgpu spreads the work
+/// over the card's instances itself (see [`crate::video`]).
 const ONE_INSTANCE: u32 = 1;
 
 /// Writes the video records for `info`'s card into `block`.
