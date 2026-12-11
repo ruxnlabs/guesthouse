@@ -205,6 +205,21 @@ EOF
     done
 }
 
+test_update_follows_the_home_daemon_link_to_the_package() {
+    make_update_host
+    ln -srf "$R/usr/libexec/guesthouse/guesthouse-daemon" "$R/home/alice/.local/lib/guesthouse/current/guesthouse-daemon"
+    echo 0.20.0-1 >"$S/candidate"
+    cat >"$S/apt-plan" <<'EOF'
+1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.
+Inst guesthouse [0.19.2-1] (0.20.0-1 pkg.ruxn.com:testing [amd64])
+Conf guesthouse (0.20.0-1 pkg.ruxn.com:testing [amd64])
+EOF
+    run_update --dry-run
+    exit_was 0
+    update_vm_said 102 'updates the configured package daemon to guesthouse 0\.20\.0-1' 'the updated target of the home daemon link'
+    update_vm_said 102 'controlled Proxmox stop/start' 'the scheduled restart of a running VM to load the updated daemon'
+}
+
 test_update_succeeds_when_packages_are_current() {
     make_update_host
     echo 0.19.2-1 >"$S/candidate"

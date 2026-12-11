@@ -218,8 +218,16 @@ def project_daemon(vmid):
             path = PACKAGE_DAEMON
     if not re.fullmatch(r"/[A-Za-z0-9_./:-]+", path):
         return "unknown", "unknown (unsupported daemon path)"
-    if not host(path).is_file() or not os.access(host(path), os.X_OK):
+    executable = host(path)
+    if not executable.is_file() or not os.access(executable, os.X_OK):
         return "unknown", "unavailable (configured daemon is missing or not executable)"
+    resolved = executable.resolve()
+    if not resolved.is_relative_to(ROOT.resolve()):
+        return "unknown", "unknown (daemon target outside the inventory root)"
+    target = "/" + str(resolved.relative_to(ROOT.resolve()))
+    if path == PACKAGE_DAEMON and target != PACKAGE_DAEMON:
+        return "unknown", "custom/unknown (Debian daemon path redirects to another executable)"
+    path = target
     if path == PACKAGE_DAEMON:
         ownership = run("dpkg-query", "-S", PACKAGE_DAEMON)
         if ownership.returncode or not re.fullmatch(r"guesthouse(?::[a-z0-9-]+)?: " + PACKAGE_DAEMON,
