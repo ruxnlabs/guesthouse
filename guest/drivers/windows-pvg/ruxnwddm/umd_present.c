@@ -31,6 +31,8 @@ void umd_inner_wait(UMD_DEVICE *dev)
 	ID3D11Query *query;
 	BOOL done = FALSE;
 
+	if (umd_async_wait_idle(dev))
+		return;
 	umd_lock(dev);
 	if (SUCCEEDED(ID3D11Device1_CreateQuery(dev->inner, &desc, &query))) {
 		ID3D11DeviceContext1_End(dev->context_inner, (ID3D11Asynchronous *)query);
@@ -57,9 +59,10 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 	if (dev->inner) {
 		UMD_RESOURCE *shown = (dst && dst->display) ? dst : src;
 
-		umd_inner_wait(dev);
 		if (shown && shown->display && shown->inner_token && shown->surface_token)
 			umd_blt_convert_primary(dev, shown);
+		if (!umd_async_order_present(dev))
+			umd_inner_wait(dev);
 	}
 	umd_zero(&cb, sizeof(cb));
 	cb.hSrcAllocation = src ? src->allocation : 0;
@@ -126,12 +129,10 @@ static HRESULT APIENTRY present1(DXGI_DDI_ARG_PRESENT1 *args)
 	}
 	if (args->SurfacesToPresent && args->phSurfacesToPresent) {
 		src = (UMD_RESOURCE *)args->phSurfacesToPresent[0].hSurface;
-		// A blt with no destination given: the kernel's, copied here
-		// on the device once the program's frame is done (umd_blt.c).
-		if (args->Flags.Blt && !args->hDstResource && dev->inner) {
-			umd_inner_wait(dev);
+		// A blt with no destination given: the kernel's, copied on the
+		// inner device and ordered behind the frame before PresentCb.
+		if (args->Flags.Blt && !args->hDstResource && dev->inner)
 			umd_blt_copy(dev, src);
-		}
 		copy_to_destination(dev, src, args->phSurfacesToPresent[0].SubResourceIndex,
 				    dst, args->DstSubResourceIndex);
 	}

@@ -283,6 +283,8 @@ HRESULT umd_create_device(UMD_ADAPTER *adapter, D3D10DDIARG_CREATEDEVICE *args)
 			      sizeof(*args->DXGIBaseDDI.pDXGIDDIBaseFunctions));
 
 	hr = umd_create_kernel_context(dev);
+	if (SUCCEEDED(hr) && dev->inner && dev->context)
+		umd_async_start(dev);
 	umd_log("CreateDevice kernel context", (ULONG)hr);
 	umd_note(dev, UMD_NOTE_CREATE_DEVICE, (unsigned int)hr);
 	return hr;
