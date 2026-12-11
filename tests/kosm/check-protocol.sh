@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Checks both guest drivers' copies of the Kosmodrom headers against the Mac host's Mesa pin.
 # Usage: sh tests/kosm/check-protocol.sh [MESA_GIT_REPO]
-# Without a local Mesa repository, fetches the pinned trees and the blobs needed for the patch.
+# Without a local Mesa repository, fetches the pinned commit and tree.
 set -eu
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -38,7 +38,7 @@ check_header() {
 	expected=$(git -C "$mesa" rev-parse --verify "$effective:$canonical") || return 1
 	actual=$(git -C "$mesa" hash-object --no-filters "$root/$1") || return 1
 	if [ "$actual" != "$expected" ]; then
-		echo "FAIL: $1 differs from $canonical in patched Mesa tree $effective" >&2
+		echo "FAIL: $1 differs from $canonical in pinned Mesa tree $effective" >&2
 		return 1
 	fi
 }
@@ -51,5 +51,5 @@ for header in \
 	guest/drivers/windows-pvg/dxmt-win/kosm_records.h; do
 	check_header "$header" || fail=1
 done
-[ "$fail" = 0 ] && echo "Kosmodrom header copies match patched Mesa tree $effective (base $commit)"
+[ "$fail" = 0 ] && echo "Kosmodrom header copies match pinned Mesa tree $effective (base $commit)"
 exit "$fail"
