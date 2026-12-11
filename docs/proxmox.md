@@ -2,7 +2,7 @@
 
 A Windows guest with GPU-PV can be an ordinary Proxmox VM. `qm` starts and stops it, Proxmox Backup Server backs it up, and its disks, network and USB devices are Proxmox's. It takes three things: a `pve-qemu-kvm` built with the GPU-PV devices, the daemon running beside each VM, and the GPU's words in the VM's config.
 
-A tester has run this on one host since 20 November 2026. The runs below say what worked there and with which versions. The walkthrough for the planned assistant is under [the one line](#the-one-line).
+A tester has run this on one host since 20 November 2026. The runs below say what worked there and with which versions. The walkthrough for packages that provide the assistant is under [the one line](#the-one-line).
 
 ## What it ran on
 
@@ -26,18 +26,16 @@ Run this as root at a terminal on a single Proxmox VE 9 host on amd64. It takes 
 curl -fsSL https://pkg.ruxn.com/proxmox-setup.sh | sh
 ```
 
-It adds [the repository](#the-repository) below, with its key checked against the fingerprint, installs the package `guesthouse-pve` from there, and nothing else. Then it runs `guesthouse-pve check`, which changes nothing, and names what comes next: [`host`](#setting-a-host-up), [`qemu`](#putting-its-pve-qemu-kvm-in), the reboot `host` asks for, and [`vm new`](#making-a-vm). Each of those shows its plan with how to undo each step, and asks first.
+The bootstrap adds [the signed repository](#the-repository), checks its key and installs `guesthouse-pve`. When the installed package provides `guesthouse-pve setup` and the command has a terminal, it starts the assistant. Each step shows its changes and asks before applying them. With an older package, without a terminal, or with `sh -s -- --check-only`, the bootstrap runs `check` and prints the manual steps.
 
-### The planned assistant
+### Setting up Windows from the terminal
 
-When the installed package has `guesthouse-pve setup` and there's a terminal, the one line will start it. You can run `guesthouse-pve setup` yourself too. Without a terminal or with an older package it will print the check and next commands as above. Add `-s -- --check-only` after `sh` to install the package and run the check without starting setup.
+1. Put a Windows 11 x64 ISO on the host. You can get it from [Microsoft](https://www.microsoft.com/en-us/software-download/windows11). Bring the manufacturer's Windows driver installer for the Guesthouse release you're using. For AMD you can also paste an HTTPS link of your choice and the host downloads it. An existing NVIDIA setup can reuse its Windows driver. The selected GPU needs its Linux driver running on the host. [Card and driver support](card-support.md).
+2. Pick the card by its PCI address if several are available. Setup shows the manufacturer, PCI ID and, when available, the model. A card bound to `vfio-pci` stays with passthrough. The Radeon 780M has run on Proxmox, and an RX 6800 XT was set up manually on another host. NVIDIA under Proxmox still needs a hardware run. Intel support is experimental.
+3. Choose the VM ID, disk storage and sizes. Review the plan before proceeding. When Landlock needs a host reboot, setup asks and defaults to waiting. After the reboot, run the same public line with the same suite, or run `guesthouse-pve setup`. It resumes the saved plan for that VM.
+4. Sign in to Windows with the account and password file reported at the end. Setup forwards Remote Desktop to a port on the host's loopback address. For example, if it prints `127.0.0.1:3389`, run `ssh -N -L 13389:127.0.0.1:3389 root@PVE-HOST` on your computer and connect your RDP client to `127.0.0.1:13389`. Substitute the printed port if it differs. The Proxmox console can go black after boot because Windows draws on Guesthouse's display.
 
-1. Have a Windows 11 x64 ISO on the host and a Windows licence for the guest. The ISO is on [Microsoft's Windows 11 download page](https://www.microsoft.com/en-us/software-download/windows11). Bring the Windows driver installer for the card and release of Guesthouse you're using, as [card support](card-support.md) says. Get it from [AMD](https://www.amd.com/en/support/download/drivers.html), [NVIDIA](https://www.nvidia.com/en-us/drivers/) or [Intel](https://www.intel.com/content/www/us/en/download-center/home.html) and give setup its path on the host. A Windows installer supplies the guest's driver. The host needs its own working Linux driver first.
-2. Setup will show the cards the host can use. With one it can offer that card. With more than one, pick the card by its model and full PCI address, such as `0000:03:00.0`. Use the same address with `--card` by hand. A card bound to `vfio-pci` needs its host driver back before it can be shared. The 780M has run here, and there's an earlier report of an RX 6800 XT set up by hand. NVIDIA on Proxmox is still to be tried. Intel is experimental and can hang the host.
-3. Read the plan before saying yes. It will cover the package sources, Guesthouse's user, QEMU and the new VM. If Landlock has to be added to the kernel's line, setup will ask about a reboot and default to waiting. After reboot, run the same one line again, or `guesthouse-pve setup` at the terminal. It will read the saved plan and pick up where it left off, once Landlock is running.
-4. Once Windows is up, use the Remote Desktop address setup prints. With the default NAT network that's a port on the host's loopback, for example `127.0.0.1:3389`. From another computer run `ssh -N -L 13389:127.0.0.1:3389 root@PVE-HOST`, using the port it printed in place of `3389`, then connect your Remote Desktop client to `127.0.0.1:13389` and sign in to Windows. The Proxmox console can go black after the boot as Windows draws on Guesthouse's display. On a bridge, see [Remote Desktop on a bridge](#things-to-know).
-
-The planned command for making the same VM by hand is `guesthouse-pve vm new NAME --vmid ID --iso WINDOWS.iso --card PCI --driver PATH`. For AMD, the existing `--amd-driver PATH` will still work in place of `--driver PATH`. The published bootstrap and the commands below describe the steps available before the assistant is released.
+Repeating a completed setup prints that VM's connection details. To create another Windows VM, use [`vm new`](#making-a-vm). For a VM on a bridge, see [Remote Desktop on a bridge](#things-to-know).
 
 ### The package and repository
 
@@ -121,12 +119,12 @@ It has run on made-up hosts in `tests/proxmox/run.sh`, and with apt and dpkg in 
 ## Making a VM
 
 ```
-guesthouse-pve vm new NAME --vmid ID --iso WINDOWS.iso --amd-driver ADRENALIN.exe --card PCI [--user NAME] [--prepare|--finish] [--dry-run] [--yes]
+guesthouse-pve vm new NAME --vmid ID --iso WINDOWS.iso --card PCI --driver INSTALLER.exe [--user NAME] [--prepare|--finish] [--dry-run] [--yes]
 ```
 
 It runs as root, on a host that `host` has set up, and makes a Proxmox VM of a new Guesthouse machine, the way [the guest](#the-guest) below was made by hand. It has two parts, as Guesthouse installs Windows in its jail, which needs Landlock, and that may wait for a reboot after `host`. Without `--prepare` or `--finish` it does what's left of both.
 
-- `--prepare`, as the user: a recipe of its own, `~/.config/guesthouse/recipes/proxmox-sata.toml`, then `guesthouse-vm new NAME --kind windows --amd-card PCI --amd-driver EXE --remote-desktop on --set-up-for proxmox-sata`, which unpacks AMD's driver. An ISO or a driver the user can't read is copied to `~/guesthouse-pve` first. The driver's copy goes once it's unpacked, and the ISO's once Windows is installed.
+- `--prepare` makes the Guesthouse machine as the selected user with the `proxmox-sata` recipe. Give the PCI address and the manufacturer's Windows installer with `--card PCI --driver PATH`. AMD also accepts the existing `--amd-driver PATH`. Intel uses its own installer. On NVIDIA, the first setup prepares the driver for the user. Later VMs can omit `--driver` to reuse it, including when you select a second NVIDIA card. A private ISO or installer is staged as the Guesthouse user. The prepared machine keeps the ISO until Windows finishes installing.
 - `--finish`: `guesthouse-vm install NAME`. Once the recipe has said it's done, `guesthouse-vm stop NAME`, and a wait for its QEMU to let go of the disk. Then `qm create` with the machine's disk imported as `sata0`, `setup-vm.sh` and `qm start`. Before the install, the `local` storage gets `snippets` added to what it holds, if it hasn't it, as a fresh Proxmox VE 9.3 hasn't, since `setup-vm.sh` puts the hookscript there.
 
 Guesthouse installs Windows on NVMe, and Proxmox has no NVMe disk to give it. Windows keeps its SATA driver from loading at boot with a `StartOverride` key, which it puts back at each boot from another disk, so the recipe's one step sets `storahci` to start at boot and takes the key out, just before the machine shuts down. Recipe steps run as the guest's administrator once Windows is up, as [recipes](recipes.md) says.

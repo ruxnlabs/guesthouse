@@ -316,7 +316,7 @@ setup_main() {
     say "  guesthouse-pve host      a user for Guesthouse, Guesthouse's package, Landlock on the kernel's line"
     say "  guesthouse-pve qemu      the pve-qemu-kvm with the GPU-PV devices, in place of Proxmox's"
     say "  reboot, when host says so, for Landlock"
-    say "  guesthouse-pve vm new NAME --vmid ID --iso WINDOWS.iso --amd-driver ADRENALIN.exe --card PCI"
+    say "  guesthouse-pve vm new    create the Windows VM. guesthouse-pve help lists the card and driver options for this release."
     say "guesthouse-pve check says what's left at any time. $DOCS says more."
 }
 
