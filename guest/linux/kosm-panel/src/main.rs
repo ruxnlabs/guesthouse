@@ -1,15 +1,8 @@
-//! guesthouse-kosm-panel: Kosmodrom's settings in this guest, in a window, in the app menu as
-//! Kosmodrom. It shows whether Kosmodrom is up, the graphics device, the driver package, the x86-64
-//! driver, FEX and FEX's rule, and changes only what exists: `/etc/guesthouse/graphics.conf` and
-//! FEX's system-wide rule through `kosm-panel-helper` under `pkexec` (the window itself never runs
-//! as root), a program's FEX AppConfig for FEX's Vulkan thunk in the account's own `~/.fex-emu`,
-//! and `guesthouse-steam-quiet` under Plasma.
-//!
-//! The window is drawn with GPUI in the shared window's pieces (`guesthouse-ui`), which needs a
-//! display and a Vulkan device. Where there is none it prints the status and says why on stderr.
+//! Kosmodrom's Guesthouse graphics panel. Linux manages driver routes and FEX settings, and
+//! reports the status as text when no window can open. Windows opens the guest's display panel.
 
-// The window is a Linux guest's. Elsewhere what reads and writes the settings still builds, for its tests.
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(all(unix, not(target_os = "linux")), allow(dead_code))]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(unix)]
 mod conf;
@@ -27,11 +20,14 @@ mod root;
 mod steam;
 #[cfg(target_os = "linux")]
 mod view;
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 mod window;
+#[cfg(windows)]
+mod windows;
 
 use std::process::ExitCode;
 
+#[cfg(not(windows))]
 const PROGRAM: &str = "guesthouse-kosm-panel";
 
 #[cfg(unix)]
@@ -62,7 +58,32 @@ fn open(_seen: &guest::Seen) -> Result<(), String> {
     Err("it is a Linux guest's".to_owned())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn main() -> ExitCode {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+
+    // GPUI reports window errors as a Result, but initial D3D11 device creation can panic
+    // before open_window runs. A GUI-subsystem executable has no terminal to show either error.
+    let message = match std::panic::catch_unwind(window::run) {
+        Ok(Ok(())) => return ExitCode::SUCCESS,
+        Ok(Err(why)) => format!("Could not open the Kosmodrom window.\n{why}"),
+        Err(panic) => {
+            let why = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("Unknown application error");
+            format!("Kosmodrom could not continue.\n{why}")
+        }
+    };
+    let message: Vec<u16> = message.encode_utf16().chain([0]).collect();
+    let title: Vec<u16> = crate::window::TITLE.encode_utf16().chain([0]).collect();
+    // SAFETY: Both strings are null-terminated and live until the dialog returns.
+    unsafe { MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+    ExitCode::FAILURE
+}
+
+#[cfg(not(any(unix, windows)))]
 fn main() -> ExitCode {
     eprintln!("{PROGRAM} is for a Linux guest");
     ExitCode::FAILURE

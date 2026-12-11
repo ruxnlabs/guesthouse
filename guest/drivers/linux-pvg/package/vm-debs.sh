@@ -148,8 +148,8 @@ if [ -f "$q/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so" ]; then
 fi
 chmod 644 "$q/usr/lib/kosm-mesa/chromium-flags"
 # Kosmodrom's window in the app menu, guesthouse-kosm-panel, which vm-panel.sh
-# built for this system (or PVG_KOSM_PANEL handed in), with its root half
-# and the polkit action that runs under (pkexec).
+# built for this system (or PVG_KOSM_PANEL handed in), with its root helper,
+# polkit action, desktop entry and icon.
 [ -f "$in/panel/guesthouse-kosm-panel" ] ||
 	{ echo "vm-debs: kosm-mesa has no Kosmodrom window ($in/panel/guesthouse-kosm-panel): vm-panel.sh builds it, or PVG_KOSM_PANEL"; exit 1; }
 mkdir -p "$q/usr/libexec/guesthouse" "$q/usr/share/applications" "$q/usr/share/polkit-1/actions"
@@ -157,6 +157,9 @@ cp "$in/panel/guesthouse-kosm-panel" "$q/usr/bin/"
 cp "$t/kosm-pkg/kosm-panel-helper" "$q/usr/libexec/guesthouse/"
 chmod 755 "$q/usr/bin/guesthouse-kosm-panel" "$q/usr/libexec/guesthouse/kosm-panel-helper"
 cp "$t/kosm-pkg/com.ruxn.guesthouse.KosmPanel.desktop" "$q/usr/share/applications/"
+mkdir -p "$q/usr/share/icons/hicolor/256x256/apps"
+install -m 644 "$t/kosm-pkg/kosmodrom.png" \
+	"$q/usr/share/icons/hicolor/256x256/apps/com.ruxn.guesthouse.KosmPanel.png"
 cp "$t/kosm-pkg/com.ruxn.guesthouse.kosm-panel.policy" "$q/usr/share/polkit-1/actions/"
 chmod 644 "$q/usr/share/applications/com.ruxn.guesthouse.KosmPanel.desktop" \
 	"$q/usr/share/polkit-1/actions/com.ruxn.guesthouse.kosm-panel.policy"

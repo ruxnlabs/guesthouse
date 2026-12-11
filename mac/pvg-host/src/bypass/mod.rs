@@ -142,6 +142,16 @@ pub struct Bypass {
     taken: Arc<Taken>,
 }
 
+/// The control socket's GPU reading is scoped to the guest's active Kosmodrom instance.
+pub fn gpu_busy_reply(kosm: Option<&Bypass>) -> String {
+    if let Some(Consumer::Dylib(running)) = kosm.and_then(|kosm| kosm.running.as_ref())
+        && let Some(percent) = running.gpu_busy_percent()
+    {
+        return format!("gpu_busy_percent {percent:.2}");
+    }
+    "unavailable".to_owned()
+}
+
 impl Bypass {
     pub fn new(
         taker: Taker,

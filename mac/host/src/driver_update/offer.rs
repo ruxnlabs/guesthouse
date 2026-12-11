@@ -50,6 +50,7 @@ impl Action {
 pub const NOT_INSTALLED_HERE: &str =
     "Guesthouse did not install this machine, so it cannot put a driver in it.";
 pub const INSTALL_NOT_FINISHED: &str = "The machine's install has not finished.";
+pub const NEWER_IN_GUEST: &str = "The installed driver is newer than the published package.";
 pub const WAITING: &str = "A driver is waiting for the machine's next start.";
 pub const CLIPBOARD_WAITING: &str = "The clipboard's parts are waiting for the machine's next start.";
 pub const RUNNING: &str = "Shut the machine down first: the driver goes in at its next start.";
@@ -112,6 +113,12 @@ fn off_because(facts: &Facts, action: Action) -> Option<&'static str> {
         WAITING
     } else if facts.running {
         RUNNING
+    } else if facts
+        .installed
+        .zip(facts.published)
+        .is_some_and(|(installed, published)| newer(installed, published))
+    {
+        NEWER_IN_GUEST
     } else if guest.is_linux()
         && !facts.start_task
         && action == Action::Reinstall

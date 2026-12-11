@@ -50,10 +50,16 @@ The output is in `ROOT/build/ruxnwddm`, `ROOT/build/dxmt-win`, `ROOT/build/vk-wi
 
 ## Signing
 
+Build the Kosmodrom panel on Windows before gathering the files to sign. From the repository root,
+run `rustup target add aarch64-pc-windows-msvc` and
+`cargo build --locked --release --target aarch64-pc-windows-msvc -p guesthouse-kosm-panel`.
+Put `target/aarch64-pc-windows-msvc/release/guesthouse-kosm-panel.exe` beside the driver files.
+`release/sign.ps1` signs the panel with the same test certificate as the graphics driver.
+
 Windows only loads a kernel driver that's signed. For a test build, make your own test certificate and set `SIGN_CERT` and `SIGN_KEY` to its PEM certificate and key before step 2. Without them the driver is built and not signed. The user-mode DLLs don't need a signature of their own, but the package's catalog, `ruxnwddm-full.cat`, covers every file in it and must be signed with the same certificate. The catalog is made on Windows, with PowerShell's `New-FileCatalog -CatalogVersion 2.0` over the package's folder, and signed with `Set-AuthenticodeSignature` (or with `Inf2Cat` and `signtool` from the driver kit).
 
 Never put the private key in the package or in this repo. `release/package.sh` refuses a folder that has one.
 
 ## The package
 
-With the files signed, `release/package.sh SIGNED_DIR OUT_DIR` lays out the package as the Mac app's installer expects it: each file under the name it's published by, a `.sha256` beside each, and `guesthouse-windows-driver-latest.json`. `SIGNED_DIR` holds `ruxnwddm.sys`, `ruxnwddm-full.inf`, `ruxnwddm-full.cat`, `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnd3d12.dll`, `ruxnvk.dll`, `ruxnvk_icd.json`, `ruxngl.dll`, the 32-bit x86 WoW64 files (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnd3d12_32.dll`, `ruxnvk32.dll`, `ruxnvk32_icd.json`, `ruxngl32.dll`), and the public certificate as `ruxn-driver.cer`.
+With the files signed, `release/package.sh SIGNED_DIR OUT_DIR` lays out the package as the Mac app's installer expects it: each file under the name it's published by, a `.sha256` beside each, and `guesthouse-windows-driver-latest.json`. `SIGNED_DIR` holds `ruxnwddm.sys`, `ruxnwddm-full.inf`, `ruxnwddm-full.cat`, `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnd3d12.dll`, `ruxnvk.dll`, `ruxnvk_icd.json`, `ruxngl.dll`, the 32-bit x86 WoW64 files (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnd3d12_32.dll`, `ruxnvk32.dll`, `ruxnvk32_icd.json`, `ruxngl32.dll`), `guesthouse-kosm-panel.exe`, and the public certificate as `ruxn-driver.cer`.

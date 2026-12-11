@@ -40,6 +40,11 @@ on:
       - mac/build-kosm-host.sh
       - .github/workflows/linux-package.yml
   workflow_dispatch:
+    inputs:
+      macos_features_from:
+        description: "First Guesthouse Mac version supporting all features in this driver (optional)"
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -179,6 +184,7 @@ jobs:
       - name: Sign the manifest with the release key
         env:
           GUESTHOUSE_RELEASE_KEY: ${{ secrets.GUESTHOUSE_RELEASE_KEY }}
+          GUESTHOUSE_MACOS_FEATURES_FROM: ${{ inputs.macos_features_from || vars.KOSM_LINUX_MACOS_FEATURES_FROM }}
           UP: ${{ steps.manifest.outputs.up }}
         run: |
           set -eu

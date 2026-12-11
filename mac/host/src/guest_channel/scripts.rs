@@ -29,11 +29,12 @@ Start-ScheduledTask -TaskName 'GuesthouseAgent' -ErrorAction SilentlyContinue
 'guesthouse: agent installed ok'
 "#;
 
-pub const WIN_AGENT_SCRIPT: &str = r#"# Guesthouse: lightweight virtio-serial guest agent (no listening network ports).
+pub const WIN_AGENT_SCRIPT: &str = concat!(
+    r#"# Guesthouse: lightweight virtio-serial guest agent (no listening network ports).
+param([switch]$GpuBusy)
 $ErrorActionPreference = 'Continue'
 $portName = '\\.\Global\com.ruxn.guesthouse.agent'
 $dropRoot = 'C:\ProgramData\Guesthouse\DropStaging'
-New-Item -ItemType Directory -Force -Path $dropRoot | Out-Null
 $drops = @{}
 
 $code = @'
@@ -157,6 +158,7 @@ public static class GhVioPort {
         } finally { WTSFreeMemory(ptr); }
     }
 }
+
 '@
 $logPath = 'C:\ProgramData\Guesthouse\agent.log'
 function Write-AgentLog([string]$msg) {
@@ -206,6 +208,11 @@ function Active-DesktopDir {
     return [Environment]::GetFolderPath('Desktop')
 }
 
+# Load the same reader that can be run interactively, without entering its CLI loop.
+. {
+"#,
+    include_str!("Get-GuesthouseGpu.ps1"),
+    r#"} -Library
 function Handle-Request($req) {
     $op = [string]$req.op
     switch ($op) {
@@ -214,6 +221,19 @@ function Handle-Request($req) {
             $r = @{ ok = $true; guest = 'windows'; version = 1 }
             if ($drv) { $r['driver_version'] = $drv }
             return $r
+        }
+        'resources' {
+            $sample = @{ ok = $true }
+            $cpu = Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction SilentlyContinue
+            if ($null -ne $cpu.PercentProcessorTime) { $sample.cpu_percent = [double]$cpu.PercentProcessorTime }
+            $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+            if ($null -ne $os.FreePhysicalMemory -and $os.TotalVisibleMemorySize -gt 0) {
+                $sample.memory_total_bytes = [uint64]$os.TotalVisibleMemorySize * 1024
+                $sample.memory_used_bytes = $sample.memory_total_bytes - [uint64]$os.FreePhysicalMemory * 1024
+            }
+            $gpu = Get-GuestGpuPercent
+            if ($null -ne $gpu) { $sample.gpu_percent = $gpu; $sample.gpu_source = $script:gpuSource }
+            return $sample
         }
         'logs' {
             $out = @()
@@ -323,6 +343,16 @@ function Handle-Request($req) {
     }
 }
 
+if ($GpuBusy) {
+    try {
+        $percent = Get-GuestGpuPercent
+        if ($null -eq $percent) { 'Unavailable'; exit 1 }
+        '{0:F2}%' -f $percent
+    } finally { if ('GhKosmGpu' -as [type]) { [GhKosmGpu]::Close() } }
+    exit 0
+}
+
+New-Item -ItemType Directory -Force -Path $dropRoot | Out-Null
 Write-AgentLog 'agent starting'
 while ($true) {
     $stream = $null
@@ -348,7 +378,8 @@ while ($true) {
         if ($stream) { try { $stream.Dispose() } catch {} }
     }
 }
-"#;
+"#
+);
 
 pub const LINUX_SERVICE: &str = "\
 [Unit]
@@ -366,12 +397,61 @@ WantedBy=multi-user.target
 ";
 
 pub const LINUX_AGENT_SCRIPT: &str = r#"#!/usr/bin/env python3
-import base64, json, os, pwd, shutil, subprocess, sys, time
+import base64, glob, json, mmap, os, pwd, shutil, struct, subprocess, sys, time
 
 PORT = "/dev/virtio-ports/com.ruxn.guesthouse.agent"
 STAGING = "/run/guesthouse-drop"
-os.makedirs(STAGING, exist_ok=True)
 drops = {}
+
+# Kosmodrom's read-only device page is shared by every render context in a VM.
+# The Metal helper publishes one aligned 64-bit GPU1 sample per second.
+kosm_sequences = {}
+
+def kosm_gpu_sample(page):
+    header = struct.unpack_from("<4I", page, 0)
+    magic, version, epoch, state = header
+    if magic != 0x31524b4b or version >> 16 != 1 or state != 1:
+        return None
+    word, = struct.unpack_from("<Q", page, 272)
+    basis_points = word & 0xffff
+    if word >> 32 != 0x31555047 or basis_points > 10000:
+        return None
+    if header != struct.unpack_from("<4I", page, 0):
+        return None
+    return epoch, (word >> 16) & 0xffff, basis_points / 100.0
+
+def gpu_percent():
+    busy = []
+    for path in glob.glob("/sys/class/drm/card[0-9]*/device/gpu_busy_percent"):
+        try:
+            with open(path) as f:
+                value = int(f.read().strip())
+            if 0 <= value <= 100:
+                busy.append(value)
+        except (OSError, ValueError):
+            continue
+    for node in glob.glob("/sys/class/drm/renderD[0-9]*"):
+        if os.path.basename(os.path.realpath(os.path.join(node, "device/driver"))) != "pvg":
+            continue
+        try:
+            with open("/dev/dri/" + os.path.basename(node), "rb", buffering=0) as f:
+                with mmap.mmap(f.fileno(), 4096, flags=mmap.MAP_SHARED,
+                               prot=mmap.PROT_READ, offset=1 << 44) as page:
+                    sample = kosm_gpu_sample(page)
+        except (OSError, ValueError, OverflowError):
+            sample = None
+        if sample is None:
+            kosm_sequences.pop(node, None)
+            continue
+        epoch, seq, percent = sample
+        now = time.monotonic()
+        previous = kosm_sequences.get(node)
+        if previous is None or previous[:2] != (epoch, seq):
+            kosm_sequences[node] = (epoch, seq, now)
+        elif now - previous[2] > 3:
+            continue
+        busy.append(percent)
+    return max(busy, default=None)
 
 def desktop_dir():
     for entry in pwd.getpwall():
@@ -382,7 +462,29 @@ def desktop_dir():
 def handle(req):
     op = req.get("op", "")
     if op == "hello":
-        return {"ok": True, "guest": "linux", "version": 1}
+        reply = {"ok": True, "guest": "linux", "version": 1}
+        try:
+            with open("/var/lib/guesthouse/driver-version", encoding="ascii") as f:
+                reply["driver_version"] = f.read(64).strip()
+        except (OSError, UnicodeError):
+            pass
+        return reply
+    if op == "resources":
+        with open("/proc/stat") as f:
+            # guest and guest_nice already contribute to user and nice.
+            ticks = [int(n) for n in f.readline().split()[1:9]]
+        with open("/proc/meminfo") as f:
+            mem = {key: int(rest.split()[0]) * 1024
+                   for key, rest in (line.split(":", 1) for line in f)}
+        sample = {"ok": True, "cpu_total_ticks": sum(ticks),
+                  "cpu_busy_ticks": sum(ticks) - ticks[3] - ticks[4],
+                  "memory_total_bytes": mem["MemTotal"]}
+        if "MemAvailable" in mem:
+            sample["memory_used_bytes"] = mem["MemTotal"] - mem["MemAvailable"]
+        gpu = gpu_percent()
+        if gpu is not None:
+            sample["gpu_percent"] = gpu
+        return sample
     if op == "logs":
         out = []
         for path in ("/var/log/guesthouse/setup.log", "/var/log/syslog"):
@@ -435,6 +537,14 @@ def handle(req):
         return {"ok": True}
     return {"ok": False, "error": f"Unknown operation: {op}"}
 
+if sys.argv[1:] == ["--gpu-busy"]:
+    gpu = gpu_percent()
+    if gpu is None:
+        sys.exit("No GPU utilization counter available.")
+    print(f"{gpu:.2f}%")
+    sys.exit(0)
+
+os.makedirs(STAGING, exist_ok=True)
 while True:
     try:
         with open(PORT, "r+b", buffering=0) as port:
@@ -442,7 +552,13 @@ while True:
             while True:
                 chunk = port.read(4096)
                 if not chunk:
-                    break
+                    # An idle host disconnects between requests. Keep the port open
+                    # so QEMU can deliver the first bytes of the next connection.
+                    if not os.path.exists(PORT):
+                        break
+                    buf = b""
+                    time.sleep(0.25)
+                    continue
                 buf += chunk
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)

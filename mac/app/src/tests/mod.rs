@@ -144,7 +144,6 @@ fn prefs_sync_writes_exact_screen_prefs_keys() {
         follows_window: false,
         sharp: false,
         opens_fullscreen: true,
-        hide_bar: true,
         fixed_resolution: "2560x1440".into(),
         fixed_refresh_hz: 120,
     };
@@ -361,4 +360,91 @@ fn updates_accent_custom_colors_and_backdrop_in_model_and_prefs() {
     let reloaded = Prefs::load(tmp.path(), shell.as_ref(), true);
     assert_eq!(reloaded.accent, AccentColor::Mauve);
     assert_eq!(reloaded.custom_colors.accent, "#ff8800");
+}
+
+#[test]
+fn driver_update_button_uses_the_package_offer_and_requires_a_stopped_vm() {
+    use crate::app::drivers::CachedDriverInfo;
+    use guesthouse_core::install::{
+        plan::{Guest, Plan},
+        state::{self, InstallInfo, Source},
+    };
+    use guesthouse_ui::areas::display::DisplayRow;
+    let tmp = tempfile::tempdir().unwrap();
+    for (id, kind, guest) in [("win", "windows", Guest::Windows), ("work", "linux", Guest::Fedora)] {
+        write_test_machine(tmp.path(), id, id, kind);
+        let info = InstallInfo::new(id, &Plan::for_guest(guest), Source::Download);
+        state::save(&tmp.path().join("Machines").join(id), &info).unwrap();
+    }
+    let mut app = make_test_app(tmp.path(), Arc::new(MockShell::new()));
+    app.agent_connected = true;
+    for id in ["win", "work"] {
+        app.driver_cache.insert(
+            id.into(),
+            CachedDriverInfo::from_status(&serde_json::json!({
+            "installed":"1.0.0","published":"1.1.0","offers":[{"action":"update","enabled":true},
+            {"action":"reinstall","enabled":true}]})),
+        );
+    }
+    for (state, enabled) in [("stopped", true), ("running", false)] {
+        for entry in &mut app.machines {
+            entry.state = state.into();
+        }
+        let model = app.build_model();
+        assert_eq!(model.machines.len(), 2);
+        for vm in model.machines {
+            let row = vm
+                .areas
+                .display
+                .display_rows
+                .iter()
+                .find_map(|r| match r {
+                    DisplayRow::Note(note) if note.id == "mac_driver" => Some(note),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(row.buttons[0].label, "Update Driver");
+            assert_eq!(row.buttons[0].enabled, enabled);
+            assert!(row.subtitle.contains("Installed 1.0.0 · Published 1.1.0"));
+        }
+    }
+}
+
+#[test]
+fn a_running_guest_shows_host_advice_on_automatic_and_manual_checks() {
+    use crate::app::drivers::CachedDriverInfo;
+    use guesthouse_ui::areas::display::DisplayRow;
+    let tmp = tempfile::tempdir().unwrap();
+    write_test_machine(tmp.path(), "win", "Windows 11", "windows");
+    let shell = Arc::new(MockShell::new());
+    let mut app = make_test_app(tmp.path(), shell.clone());
+    app.machines[0].state = "running".into();
+    let mut info = CachedDriverInfo::from_status(&serde_json::json!({
+        "installed":"1.0.0","published":"1.0.1","offers":[{"action":"update","enabled":false,"reason":"Shut down first"}]}));
+    let notice = "Update Guesthouse on your Mac to 0.19.3 or later first";
+    info.host_advice = Some(notice.into());
+    let entries = std::collections::HashMap::from([("win".into(), info)]);
+    app.handle_message(AppMsg::DriverInfo(entries.clone()));
+    assert!(app.toast.as_ref().unwrap().0.contains(notice));
+    app.toast = None;
+    app.handle_message(AppMsg::DriverInfo(entries.clone()));
+    assert!(app.toast.is_none());
+    app.driver_checks.repeat_host_notice = true;
+    app.handle_message(AppMsg::DriverInfo(entries));
+    assert!(app.toast.as_ref().unwrap().0.contains(notice));
+    let model = app.build_model();
+    let row = model.machines[0]
+        .areas
+        .display
+        .display_rows
+        .iter()
+        .find_map(|r| match r {
+            DisplayRow::Note(note) if note.id == "mac_driver" => Some(note),
+            _ => None,
+        })
+        .unwrap();
+    assert!(row.subtitle.contains(notice));
+    assert_eq!(shell.notifications.lock().unwrap().len(), 1);
+    assert_eq!(row.buttons[0].label, "Update Driver Anyway");
+    assert!(!row.buttons[0].enabled);
 }

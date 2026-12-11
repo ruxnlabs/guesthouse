@@ -19,8 +19,8 @@ set -eu
 # The commit of ruxnlabs/mesa whose Kosmodrom this Guesthouse speaks.
 # tests/kosm/check-protocol.sh checks both guest drivers' headers against this pin.
 MESA_URL=https://github.com/ruxnlabs/mesa.git
-MESA_COMMIT=353f2f237bb063e9af710f5550c2186ae9755b34
-MESA_TREE=b21a5e5f02310aa6a09fc273c206172a7be3200d
+MESA_COMMIT=2857a4dd51c8be9f0eb3b706f45d102bd09d9bff
+MESA_TREE=2142f865e8cc64319f2ad62894fa06b7825f697a
 MAKO=1.3.10
 PYYAML=6.0.2
 
@@ -126,7 +126,7 @@ xcrun clang -arch arm64 -dynamiclib -install_name @rpath/libkosm_host.dylib \
     "$obj"/*.o -o "$work/libkosm_host.dylib"
 
 # What the graphics process looks up, and nothing it doesn't know.
-for symbol in abi start kick stop stats shown modes own_surface_texture; do
+for symbol in abi start kick stop stats gpu_busy_percent shown modes own_surface_texture; do
     nm -gU "$work/libkosm_host.dylib" | grep -q " _kosm_host_$symbol\$" \
         || { echo "build-kosm-host.sh: the dylib has no kosm_host_$symbol" >&2; exit 1; }
 done

@@ -59,6 +59,12 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     return tf;
 }
 
+@interface GHScreenView ()
+@property (nonatomic) BOOL resumeKeyboard;
+@property (nonatomic, strong) NSMutableIndexSet *guestButtons;
+@property (nonatomic, strong, nullable) id hoverMonitor;
+@end
+
 @implementation GHScreenView
 
 - (instancetype)initWithTitle:(NSString *)title callbacks:(GHScreenCallbacks)cb {
@@ -66,6 +72,7 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     if (!self) return nil;
     _cb = cb;
     _windowObservers = [[NSMutableArray alloc] init];
+    _guestButtons = [NSMutableIndexSet indexSet];
     _hiddenCursor = make_hidden_cursor();
 
     CALayer *root = [CALayer layer];
@@ -85,6 +92,12 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return _captured; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+
+- (NSView *)hitTest:(NSPoint)point {
+    if (_pointerTaken && NSPointInRect(point, self.frame)) return self;
+    return [super hitTest:point];
+}
 
 - (void)buildOverlaysWithTitle:(NSString *)title {
     _emptyOverlay = [[NSView alloc] initWithFrame:NSZeroRect];
@@ -119,6 +132,7 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 
     _pillView = [[GHPillView alloc] initWithTitle:title callbacks:_cb];
     [self addSubview:_pillView];
+    [_pillView installPanelsInView:self];
 
     [NSLayoutConstraint activateConstraints:@[
         [_emptyOverlay.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
@@ -130,10 +144,6 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
         [_emptyActionBtn.topAnchor constraintEqualToAnchor:_emptyLabel.bottomAnchor constant:14],
         [_emptyActionBtn.centerXAnchor constraintEqualToAnchor:_emptyOverlay.centerXAnchor],
         [_emptyActionBtn.bottomAnchor constraintEqualToAnchor:_emptyOverlay.bottomAnchor],
-
-        [_pillView.topAnchor constraintEqualToAnchor:self.topAnchor constant:10],
-        [_pillView.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
-        [_pillView.widthAnchor constraintLessThanOrEqualToAnchor:self.widthAnchor constant:-20],
 
         [_statsPill.topAnchor constraintEqualToAnchor:self.topAnchor constant:58],
         [_statsPill.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:14],
@@ -180,6 +190,8 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     }
     [_windowObservers removeAllObjects];
 
+    if (_hoverMonitor) { [NSEvent removeMonitor:_hoverMonitor]; _hoverMonitor = nil; }
+    _resumeKeyboard = NO;
     NSWindow *win = self.window;
     if (!win) {
         if (_cb.on_live_resize) _cb.on_live_resize(_cb.ctx, false);
@@ -194,6 +206,15 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     _displayLink = link;
 
     __weak GHScreenView *weakSelf = self;
+    _hoverMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^NSEvent *(NSEvent *event) {
+        GHScreenView *v = weakSelf;
+        if (v && event.window == v.window) {
+            NSPoint p = [v convertPoint:event.locationInWindow fromView:nil];
+            [v.pillView updatePointer:p inside:NSPointInRect(p, v.bounds) pointerLocked:v.pointerTaken];
+            if ([v.pillView containsWindowPoint:p]) [NSCursor.arrowCursor set];
+        }
+        return event;
+    }];
     void (^watch)(NSNotificationName, void (^)(GHScreenView *)) = ^(NSNotificationName name, void (^block)(GHScreenView *)) {
         id token = [NSNotificationCenter.defaultCenter addObserverForName:name object:win queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
             (void)n;
@@ -205,8 +226,13 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 
     watch(NSWindowDidBecomeKeyNotification, ^(GHScreenView *v) {
         if (v.cb.on_window_key_changed) v.cb.on_window_key_changed(v.cb.ctx, true);
+        if (v.resumeKeyboard && v.cb.on_capture_keyboard) v.cb.on_capture_keyboard(v.cb.ctx);
+        v.resumeKeyboard = NO;
     });
     watch(NSWindowDidResignKeyNotification, ^(GHScreenView *v) {
+        v.resumeKeyboard = v.captured;
+        [v.guestButtons removeAllIndexes];
+        [v.pillView updatePointer:NSZeroPoint inside:NO pointerLocked:NO];
         if (v.cb.on_window_key_changed) v.cb.on_window_key_changed(v.cb.ctx, false);
         if (v.cb.on_release_keyboard) v.cb.on_release_keyboard(v.cb.ctx, false);
     });
@@ -262,6 +288,7 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 
 - (void)layout {
     [super layout];
+    [self.pillView layoutPanels];
     [self updateLayerGeometry];
 }
 
@@ -292,13 +319,13 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 
 - (void)mouseEntered:(NSEvent *)event {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    [_pillView updatePointerY:p.y inside:YES pointerLocked:_pointerTaken];
+    [_pillView updatePointer:p inside:YES pointerLocked:_pointerTaken];
     if (_cb.on_pointer_inside) _cb.on_pointer_inside(_cb.ctx, true, p.x, p.y);
 }
 
 - (void)mouseExited:(NSEvent *)event {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    [_pillView updatePointerY:p.y inside:NO pointerLocked:_pointerTaken];
+    [_pillView updatePointer:p inside:NO pointerLocked:_pointerTaken];
     if (_cb.on_pointer_inside) _cb.on_pointer_inside(_cb.ctx, false, p.x, p.y);
 }
 
@@ -311,7 +338,8 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 
 - (void)emitMove:(NSEvent *)event {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    [_pillView updatePointerY:p.y inside:YES pointerLocked:_pointerTaken];
+    [_pillView updatePointer:p inside:YES pointerLocked:_pointerTaken];
+    if ([_pillView containsWindowPoint:p]) { [NSCursor.arrowCursor set]; return; }
     if (_cb.on_mouse_move) _cb.on_mouse_move(_cb.ctx, p.x, p.y, self.bounds.size.width, self.bounds.size.height);
 }
 
@@ -320,23 +348,34 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 - (void)rightMouseDragged:(NSEvent *)event { [self emitMove:event]; }
 - (void)otherMouseDragged:(NSEvent *)event { [self emitMove:event]; }
 
-- (void)mouseDown:(NSEvent *)event {
+- (void)press:(NSEvent *)event down:(BOOL)down {
+    if (self.window.attachedSheet) return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    if ([_pillView containsWindowPoint:p]) return;
-    [self emitMove:event];
-    if (!_captured) {
-        if (_cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
-        return;
+    NSUInteger button = (NSUInteger)event.buttonNumber;
+    if (down) {
+        if ([_pillView containsWindowPoint:p]) return;
+        if (!NSApp.active) [NSApp activate];
+        if (!self.window.keyWindow) [self.window makeKeyAndOrderFront:nil];
+        if (!_captured && _cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
+        [_guestButtons addIndex:button];
+    } else {
+        if (![_guestButtons containsIndex:button]) return;
+        [_guestButtons removeIndex:button];
     }
-    if (_cb.on_mouse_button) _cb.on_mouse_button(_cb.ctx, (int)event.buttonNumber, true);
+    [self emitMove:event];
+    // The Rust callback checks capture synchronously; the AppKit badge updates on the main queue.
+    if (_cb.on_mouse_button) _cb.on_mouse_button(_cb.ctx, (int)button, down);
 }
-- (void)mouseUp:(NSEvent *)event { [self emitMove:event]; if (_captured && _cb.on_mouse_button) _cb.on_mouse_button(_cb.ctx, (int)event.buttonNumber, false); }
-- (void)rightMouseDown:(NSEvent *)event { [self emitMove:event]; if (_captured && _cb.on_mouse_button) _cb.on_mouse_button(_cb.ctx, (int)event.buttonNumber, true); }
-- (void)rightMouseUp:(NSEvent *)event { [self emitMove:event]; if (_captured && _cb.on_mouse_button) _cb.on_mouse_button(_cb.ctx, (int)event.buttonNumber, false); }
-- (void)otherMouseDown:(NSEvent *)event { [self emitMove:event]; if (_captured && _cb.on_mouse_button) _cb.on_mouse_button(_cb.ctx, (int)event.buttonNumber, true); }
-- (void)otherMouseUp:(NSEvent *)event { [self emitMove:event]; if (_captured && _cb.on_mouse_button) _cb.on_mouse_button(_cb.ctx, (int)event.buttonNumber, false); }
+
+- (void)mouseDown:(NSEvent *)event { [self press:event down:YES]; }
+- (void)mouseUp:(NSEvent *)event { [self press:event down:NO]; }
+- (void)rightMouseDown:(NSEvent *)event { [self press:event down:YES]; }
+- (void)rightMouseUp:(NSEvent *)event { [self press:event down:NO]; }
+- (void)otherMouseDown:(NSEvent *)event { [self press:event down:YES]; }
+- (void)otherMouseUp:(NSEvent *)event { [self press:event down:NO]; }
 
 - (void)scrollWheel:(NSEvent *)event {
+    if ([_pillView containsWindowPoint:[self convertPoint:event.locationInWindow fromView:nil]]) return;
     if (!_captured) { [super scrollWheel:event]; return; }
     uint32_t gesture = 0;
     if ((event.phase & (NSEventPhaseBegan | NSEventPhaseMayBegin)) != 0) gesture = 1;
@@ -357,6 +396,20 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     if (_cb.on_flags_changed) _cb.on_flags_changed(_cb.ctx, event.keyCode, (uint64_t)event.modifierFlags);
 }
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
+    NSEventModifierFlags mods = event.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagCommand |
+        NSEventModifierFlagShift | NSEventModifierFlagOption);
+    if (self.window.keyWindow && event.type == NSEventTypeKeyDown &&
+        mods == (NSEventModifierFlagControl | NSEventModifierFlagCommand)) {
+        NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+        if ([key isEqualToString:@"g"] && _cb.on_toggle_pointer) {
+            if (!event.isARepeat) _cb.on_toggle_pointer(_cb.ctx);
+            return YES;
+        }
+        if ([key isEqualToString:@"f"]) {
+            if (!event.isARepeat) [_pillView toggleFullscreen];
+            return YES;
+        }
+    }
     if (_captured && self.window.firstResponder == self && event.type == NSEventTypeKeyDown && _cb.on_key_equivalent) {
         NSString *lower = [event.charactersIgnoringModifiers lowercaseString];
         if (_cb.on_key_equivalent(_cb.ctx, event.keyCode, (uint64_t)event.modifierFlags, lower.UTF8String)) {

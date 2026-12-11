@@ -23,7 +23,7 @@ fn update_is_offered_only_when_the_published_version_is_newer() {
     let same = Facts { installed: Some("0.3.107"), published: Some("0.3.107"), ..windows() };
     assert_eq!(shown(&same), [(Action::Reinstall, None)]);
     let newer_in_guest = Facts { installed: Some("0.3.110"), published: Some("0.3.107"), ..windows() };
-    assert_eq!(shown(&newer_in_guest), [(Action::Reinstall, None)]);
+    assert_eq!(shown(&newer_in_guest), [(Action::Reinstall, Some(NEWER_IN_GUEST))]);
     let unknown_published = Facts { installed: Some("0.3.103"), ..windows() };
     assert_eq!(shown(&unknown_published), [(Action::Reinstall, None)]);
 }

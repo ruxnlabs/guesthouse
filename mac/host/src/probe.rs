@@ -147,22 +147,31 @@ pub fn qemu_has_tso(program: &Path) -> bool {
     })
 }
 
-/// What the graphics process says to `status`: a line such as `ok picture 1024x768 presented 9
-/// read 3 frames 803 refused 0 spoiled false published 803 skipped 0 dropped 0 failed 0`,
-/// as JSON: every word followed by a number becomes a number, `picture` stays "WxH".
-/// The longest status line taken from the graphics process.
+/// Cap the text accepted from the running graphics helper.
 const LONGEST_STATUS: usize = 64 * 1024;
 
-pub fn graphics_status(control: &Path) -> Result<serde_json::Value, String> {
+fn graphics_reply(control: &Path, command: &[u8]) -> Result<String, String> {
     use guesthouse_basics::capped_line::read_capped_line;
     use std::io::{BufReader, Write};
     let mut stream = std::os::unix::net::UnixStream::connect(control)
         .map_err(|e| format!("the graphics process is not answering: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    stream.write_all(b"status\n").map_err(|e| e.to_string())?;
-    let line = read_capped_line(&mut BufReader::new(stream), LONGEST_STATUS).map_err(|e| e.to_string())?;
-    Ok(parse_status(&line.unwrap_or_default()))
+    stream.write_all(command).map_err(|e| e.to_string())?;
+    read_capped_line(&mut BufReader::new(stream), LONGEST_STATUS)
+        .map(Option::unwrap_or_default)
+        .map_err(|e| e.to_string())
+}
+
+pub fn graphics_status(control: &Path) -> Result<serde_json::Value, String> {
+    graphics_reply(control, b"status\n").map(|line| parse_status(&line))
+}
+
+/// GPU time spent executing this VM's Kosmodrom submissions on the Mac.
+pub fn graphics_gpu_busy_percent(control: &Path) -> Option<f64> {
+    let line = graphics_reply(control, b"gpu-busy\n").ok()?;
+    let percent: f64 = line.trim().strip_prefix("gpu_busy_percent ")?.parse().ok()?;
+    (0.0..=100.0).contains(&percent).then_some(percent)
 }
 
 fn parse_status(line: &str) -> serde_json::Value {

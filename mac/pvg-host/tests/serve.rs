@@ -64,7 +64,7 @@ fn a_guest_reaches_its_device_through_the_socket_and_shows_a_picture() {
     assert_eq!(ask(&control, "modes"), "error '' is no list of modes like 1920x1080@60,1280x800@60");
     assert_eq!(
         ask(&control, "bogus"),
-        "error the commands are: frame PATH, modes WxH@R[,WxH@R...], window WxH, status, trace [SECONDS]"
+        "error the commands are: frame PATH, modes WxH@R[,WxH@R...], window WxH, status, gpu-busy, trace [SECONDS]"
     );
 
     let trace = control.with_file_name("trace.txt");

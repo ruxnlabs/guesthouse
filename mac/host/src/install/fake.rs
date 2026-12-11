@@ -134,6 +134,7 @@ impl Transport for FakeNetwork {
 #[derive(Default)]
 pub struct FakeSite {
     pub no_length: bool,
+    pub macos_features_from: Option<&'static str>,
 }
 
 /// The Linux package's version the stand-in site publishes.
@@ -160,7 +161,10 @@ impl Transport for FakeSite {
         if self.no_length {
             return Ok(Head { length: None, ranges: true });
         }
-        match url.strip_prefix(driver::LINUX_BASE_URL) {
+        match url
+            .strip_prefix(driver::LINUX_BASE_URL)
+            .or_else(|| url.strip_prefix(driver::LINUX_FEDORA_BASE_URL))
+        {
             Some(name) => Ok(Head { length: Some(Self::linux_bytes(name).len() as u64), ranges: true }),
             None => FakeNetwork.head(url),
         }
@@ -173,7 +177,10 @@ impl Transport for FakeSite {
         out: &mut dyn Write,
         progress: &mut dyn FnMut(u64) -> bool,
     ) -> Result<(), FetchError> {
-        match url.strip_prefix(driver::LINUX_BASE_URL) {
+        match url
+            .strip_prefix(driver::LINUX_BASE_URL)
+            .or_else(|| url.strip_prefix(driver::LINUX_FEDORA_BASE_URL))
+        {
             Some(name) => {
                 out.write_all(&Self::linux_bytes(name)[from as usize..])
                     .map_err(|e| FetchError::new(e.to_string()))?;
@@ -185,14 +192,21 @@ impl Transport for FakeSite {
     }
 
     fn text(&mut self, url: &str) -> Result<String, FetchError> {
-        if url == format!("{}{}", driver::LINUX_BASE_URL, driver::LINUX.manifest) {
+        if [driver::LINUX_BASE_URL, driver::LINUX_FEDORA_BASE_URL]
+            .iter()
+            .any(|base| url == format!("{base}{}", driver::LINUX.manifest))
+        {
             let name = linux_name(driver::LINUX_SCRIPT);
             let manifest = format!(
                 r#"{{"version":"{FAKE_LINUX_VERSION}","files":[{{"name":"{name}","as":"{}","sha256":"{}"}}]}}"#,
                 driver::LINUX_SCRIPT,
                 sha256_hex(&Self::linux_bytes(&name))
             );
-            return driver_manifest::sign(&manifest, driver::LINUX.manifest, &stand_in_key().0)
+            let mut manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+            if let Some(version) = self.macos_features_from {
+                manifest["macos_features_from"] = version.into();
+            }
+            return driver_manifest::sign(&manifest.to_string(), driver::LINUX.manifest, &stand_in_key().0)
                 .map_err(FetchError::new);
         }
         FakeNetwork.text(url)
