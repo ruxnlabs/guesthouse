@@ -19,7 +19,6 @@ type Parts = Vec<AnyElement>;
 
 /// The page the window is on, under its tabs.
 pub fn build(panel: &Panel, p: &Palette, parts: &mut Parts, footer: &mut Parts, cx: &mut Context<Panel>) {
-    parts.push(tabs(panel, p, cx));
     // How the last thing went, on the left of the page's buttons.
     // Two of its lines are as high as a button, so a longer line doesn't move the buttons.
     footer.push(
@@ -50,8 +49,11 @@ pub fn build(panel: &Panel, p: &Palette, parts: &mut Parts, footer: &mut Parts, 
 }
 
 /// The pages' names in a strip, as the app's window has its tabs.
-fn tabs(panel: &Panel, p: &Palette, cx: &mut Context<Panel>) -> AnyElement {
+pub fn tabs(panel: &Panel, p: &Palette, cx: &mut Context<Panel>) -> AnyElement {
     let mut strip = div()
+        .id("panel-tabs")
+        .role(gpui::Role::TabList)
+        .aria_label("Kosmodrom settings")
         .h(px(30.0))
         .p(px(3.0))
         .rounded(px(8.0))
@@ -66,6 +68,9 @@ fn tabs(panel: &Panel, p: &Palette, cx: &mut Context<Panel>) -> AnyElement {
         let (hover_bg, hover_text) = (p.hover_bg, p.text);
         let name = div()
             .id(SharedString::from(format!("tab-{}", tab.label())))
+            .role(gpui::Role::Tab)
+            .aria_label(tab.label())
+            .aria_selected(active)
             .flex_shrink_0()
             .h(px(22.0))
             .px(px(10.0))
@@ -83,7 +88,7 @@ fn tabs(panel: &Panel, p: &Palette, cx: &mut Context<Panel>) -> AnyElement {
             name.text_color(p.subtext).hover(move |s| s.bg(hover_bg).text_color(hover_text))
         });
     }
-    div().flex().child(strip).into_any_element()
+    div().flex().px(px(28.0)).pt(px(12.0)).pb(px(6.0)).child(strip).into_any_element()
 }
 
 /// What the guest is: each row's name, what is the case on its right (Kosmodrom's state in a pill),
@@ -122,15 +127,19 @@ fn route_chips(
     let mut row = div().flex_shrink_0().flex().items_center().gap(px(6.0));
     for route in Route::ALL {
         let active = route == chosen;
+        let label = if long { route.label() } else { route.short_label() };
         let mut chip = div()
             .id(SharedString::from(format!("{id}-{}", route.word())))
+            .role(gpui::Role::RadioButton)
+            .aria_label(label)
+            .aria_toggled(if active { gpui::Toggled::True } else { gpui::Toggled::False })
             .px(px(10.0))
             .py(px(6.0))
             .rounded(px(7.0))
             .border_1()
             .whitespace_nowrap()
             .text_size(px(12.0))
-            .child(if long { route.label() } else { route.short_label() });
+            .child(label);
         chip = if active {
             chip.bg(p.accent_bg).border_color(p.accent).text_color(p.text)
         } else {

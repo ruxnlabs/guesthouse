@@ -2695,7 +2695,10 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "guesthouse-ui",
+ "serde",
  "serde_json",
+ "windows-sys 0.61.2",
+ "winresource",
 ]
 
 [[package]]

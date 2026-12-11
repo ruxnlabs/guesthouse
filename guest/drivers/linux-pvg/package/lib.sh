@@ -32,9 +32,10 @@ pvg_kosm_pin() {
 # warning. Given to vm-mesa.sh's meson, as words with no spaces in them.
 PVG_FEDORA_MESA_OPTIONS="-Dc_args=-Wno-error=nonnull -Dcpp_args=-Wno-error=nonnull"
 
-# Mesa wants wayland-protocols 1.50 and Ubuntu 26.04 has 1.47. The address
-# and the sum are those of Mesa's own subprojects/wayland-protocols.wrap.
+# Mesa wants wayland-protocols 1.50 and Ubuntu 26.04 has 1.47. Both the
+# upstream release and Buildroot's source mirror must match Mesa's wrap hash.
 PVG_PROTOCOLS_URL=https://gitlab.freedesktop.org/wayland/wayland-protocols/-/releases/1.50/downloads/wayland-protocols-1.50.tar.xz
+PVG_PROTOCOLS_MIRROR=https://sources.buildroot.net/wayland-protocols/wayland-protocols-1.50.tar.xz
 PVG_PROTOCOLS_SHA256=4460c20cfcf68b994a5ee206ed15fc19ad312f16c96075186e83b0e3f4aa48a5
 
 # The packages in the folder, by their names in it, install.sh first: the
@@ -99,16 +100,24 @@ pvg_fetch_mesa() {
 }
 
 # Usage: pvg_fetch_protocols FILE. wayland-protocols' release, checked by its sum.
-pvg_fetch_protocols() {
-	if [ ! -f "$1" ] || [ "$(pvg_sha256 "$1")" != "$PVG_PROTOCOLS_SHA256" ]; then
-		curl -fsSL --retry 3 -o "$1.part" "$PVG_PROTOCOLS_URL"
-		mv "$1.part" "$1"
+pvg_fetch_protocols() (
+	if [ -f "$1" ] && [ "$(pvg_sha256 "$1")" = "$PVG_PROTOCOLS_SHA256" ]; then
+		return 0
 	fi
-	[ "$(pvg_sha256 "$1")" = "$PVG_PROTOCOLS_SHA256" ] || {
-		echo "$1 is not wayland-protocols 1.50 as Mesa names it" >&2
-		return 1
-	}
-}
+	tmp=$(mktemp "$1.XXXXXX") || return 1
+	trap 'rm -f "$tmp"' EXIT
+	for url in "$PVG_PROTOCOLS_URL" "$PVG_PROTOCOLS_MIRROR"; do
+		if curl -fsSL --retry 3 -o "$tmp" "$url"; then
+			if [ "$(pvg_sha256 "$tmp")" = "$PVG_PROTOCOLS_SHA256" ]; then
+				mv -f "$tmp" "$1"
+				return
+			fi
+			echo "SHA-256 mismatch for $url" >&2
+		fi
+	done
+	echo "Could not fetch wayland-protocols 1.50 with Mesa's SHA-256" >&2
+	return 1
+)
 
 # Usage: pvg_stage_inputs IN HERE DRIVER_DIR MESA_STAGE MESA_TREE MESA_COMMIT VERSION DRIVER_SOURCE MESA_SOURCE
 # Lays out in IN what vm-debs.sh makes the .deb files from (vm-rpms.sh the .rpm files): the driver's
@@ -132,7 +141,7 @@ pvg_stage_inputs() {
 
 # Usage: pvg_stage_kosm IN HERE KOSM_STAGE KOSM_TREE KOSM_COMMIT KOSM_SOURCE
 # Adds to IN what kosm-mesa is made from: the install of Kosmodrom's Vulkan
-# driver (kosm-stage/opt/kosm-mesa), its package files (tools/kosm-pkg), its
+# driver (kosm-stage/opt/kosm-mesa), its package files and panel icon (tools/kosm-pkg), its
 # Mesa's licences (kosm-licences/) and where it came from (sources-kosm).
 # The install has the driver for x86-64 too (for the programs FEX runs,
 # kosm-pkg/fex) where vm-mesa.sh cross-built it, in
@@ -146,6 +155,7 @@ pvg_stage_kosm() {
 		cp "$PVG_KOSM_X86" "$1/kosm-stage/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so"
 	fi
 	cp -R "$2/kosm-pkg" "$1/tools/"
+	cp "$2/../../../linux/kosm-panel/assets/kosmodrom.png" "$1/tools/kosm-pkg/"
 	git -C "$4" archive "$5" docs/license.rst licenses | tar -x -C "$1/kosm-licences"
 	echo "$6" > "$1/sources-kosm"
 }

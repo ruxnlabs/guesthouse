@@ -1,10 +1,10 @@
 #!/bin/sh
 # Sets a Proxmox VE host up for Windows guests with Guesthouse's GPU, and says what it has and lacks.
 # docs/proxmox.md says what each part is for.
-#
 # Usage: packaging/proxmox/guesthouse-pve.sh check [--report]
 #        packaging/proxmox/guesthouse-pve.sh host [--user NAME] [--suite stable|testing] [--no-subscription] [--dry-run]
 #                [--yes]
+#        packaging/proxmox/guesthouse-pve.sh update --dry-run
 #        packaging/proxmox/guesthouse-pve.sh qemu [--suite stable|testing] [--dry-run] [--yes]
 #        packaging/proxmox/guesthouse-pve.sh vm new NAME --vmid ID [--user NAME] [--iso PATH] [--driver PATH]
 #                [--card PCI] [--cores N] [--ram GIB] [--disk GIB] [--storage STORAGE] [--network nat|bridge]
@@ -16,7 +16,7 @@
 # setup asks at the terminal and runs check, host, qemu and vm new for one Windows VM.
 # Run it again after a reboot or an interrupted install to continue with the same VM ID.
 # They run as root on the host, as /etc/pve and the users' homes are root's to read.
-#
+# update --dry-run shows APT's local plan and the next start of each GPU VM.
 # check only reads: it changes nothing and opens no device, and of other programs it runs only
 # guesthouse-check, as its user, and QEMU, to list its devices. It says what the host has and lacks, in the
 # order to put it right. --report prints the same without the names of users, the host and VMs, and without
@@ -981,17 +981,18 @@ check() {
 }
 
 main() {
-    [ $# -gt 0 ] || die "name what to do: setup, check, host, qemu or vm."
+    [ $# -gt 0 ] || die "name what to do: setup, check, update, host, qemu or vm."
     command=$1
     shift
     case $command in
         setup) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-setup.sh" && setup "$@" ;;
         check) check "$@" ;;
+        update) exec python3 -IB "$HERE/guesthouse-pve-update.py" "$(sources_of "$PROXMOX_REPO_PATTERN")" "$@" ;;
         host) . "$HERE/guesthouse-pve-host.sh" && host "$@" ;;
         qemu) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-qemu.sh" && qemu_command "$@" ;;
         vm) . "$HERE/guesthouse-pve-host.sh" && . "$HERE/guesthouse-pve-vm.sh" && vm "$@" ;;
         -h | --help | help) sed -n '2,/^set -u$/ { /^#/ s/^# \{0,1\}//p }' "$0" | sed "s|packaging/proxmox/guesthouse-pve.sh|$SELF|" ;;
-        *) die "there's no $command. There are setup, check, host, qemu and vm." ;;
+        *) die "there's no $command. There are setup, check, update, host, qemu and vm." ;;
     esac
 }
 

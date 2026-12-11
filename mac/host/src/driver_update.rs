@@ -34,7 +34,6 @@ use crate::install::fetch::Transport;
 use crate::install::plan::{Guest, Step};
 use crate::install::state::{self, Phase, StepStatus};
 use crate::install::virtio_win::{self, VirtioDriver};
-use guesthouse_update_check::newer;
 use offer::{Action, Facts};
 use request::{Pending, Stage};
 use serde_json::{Value, json};
@@ -68,22 +67,19 @@ fn downloads(support: &Path) -> PathBuf {
     support.join("Downloads")
 }
 
-/// The newest version known to be published for `guest`: the last look at the site's, or the
-/// newest package kept, whichever is newer.
+/// The version on the last verified manifest, falling back to a kept package before the first check.
 pub fn published_version(support: &Path, guest: Guest) -> Option<String> {
     let package = package_of(guest);
-    let kept = driver::kept_package_of(package, &downloads(support))
-        .and_then(|folder| fs::read_to_string(folder.join(package.manifest)).ok())
-        .and_then(|text| driver::Manifest::parse_for(package, &text).ok())
-        .map(|manifest| manifest.version);
-    let looked = fs::read_to_string(downloads(support).join(package.folder).join(PUBLISHED_FILE))
+    let downloads = downloads(support);
+    fs::read_to_string(downloads.join(package.folder).join(PUBLISHED_FILE))
         .ok()
         .map(|text| text.trim().to_owned())
-        .filter(|version| guesthouse_update_check::is_version(version));
-    match (kept, looked) {
-        (Some(kept), Some(looked)) => Some(if newer(&looked, &kept) { looked } else { kept }),
-        (kept, looked) => kept.or(looked),
-    }
+        .filter(|version| guesthouse_update_check::is_version(version))
+        .or_else(|| {
+            let folder = driver::kept_package_of(package, &downloads)?;
+            let text = fs::read_to_string(folder.join(package.manifest)).ok()?;
+            Some(driver::Manifest::parse_for(package, &text).ok()?.version)
+        })
 }
 
 /// Asks the file site for `guest`'s manifest, takes it only when a release key signed it, and keeps
@@ -96,14 +92,54 @@ pub fn look_for_published(
     let package = package_of(guest);
     let text = transport.text(&format!("{}{}", package.base, package.manifest)).map_err(|e| e.message)?;
     let manifest = driver::Manifest::parse_signed(package, &text, &transport.release_keys())?;
-    keep_published(support, package, &manifest.version);
+    keep_release(support, package, &manifest, &text)?;
     Ok(manifest.version)
 }
 
-fn keep_published(support: &Path, package: &Package, version: &str) {
+const VERIFIED_MANIFEST: &str = "published-manifest.json";
+
+fn keep_release(
+    support: &Path,
+    package: &Package,
+    manifest: &driver::Manifest,
+    text: &str,
+) -> Result<(), String> {
+    let dir = downloads(support).join(package.folder);
+    fs::create_dir_all(&dir)
+        .and_then(|_| fs::write(dir.join(VERIFIED_MANIFEST), text))
+        .map_err(|e| format!("Cannot save the signed driver manifest: {e}"))?;
+    keep_published(support, package, &manifest.version)
+}
+
+fn host_advice(manifest: &driver::Manifest, host: &str, installed: Option<&str>) -> Option<String> {
+    use guesthouse_update_check::newer;
+    let required = manifest.macos_features_from.as_deref()?;
+    if !newer(required, host) || installed.is_some_and(|v| newer(v, &manifest.version)) {
+        return None;
+    }
+    Some(format!(
+        "Update Guesthouse on your Mac to {required} or later first to use all Kosmodrom features in driver {}. This Mac runs Guesthouse {host}.",
+        manifest.version
+    ))
+}
+
+/// Offline advice from the last signed check, only for the release currently shown to the user.
+pub fn published_host_advice(support: &Path, guest: Guest, host: &str, status: &Value) -> Option<String> {
+    let package = package_of(guest);
+    let text = fs::read_to_string(downloads(support).join(package.folder).join(VERIFIED_MANIFEST)).ok()?;
+    let manifest =
+        driver::Manifest::parse_signed(package, &text, guesthouse_update_check::signed::RELEASE_KEYS).ok()?;
+    if status["published"].as_str()? != manifest.version {
+        return None;
+    }
+    host_advice(&manifest, host, status["installed"].as_str())
+}
+
+fn keep_published(support: &Path, package: &Package, version: &str) -> Result<(), String> {
     let folder = downloads(support).join(package.folder);
-    let _ = fs::create_dir_all(&folder);
-    let _ = fs::write(folder.join(PUBLISHED_FILE), format!("{version}\n"));
+    fs::create_dir_all(&folder)
+        .and_then(|_| fs::write(folder.join(PUBLISHED_FILE), format!("{version}\n")))
+        .map_err(|e| format!("Cannot save the published driver version: {e}"))
 }
 
 /// What an install's last start reported, kept for the page: the driver's version and the
@@ -138,6 +174,16 @@ fn facts_of<'a>(
     }
 }
 
+struct RequestOptions<'a> {
+    serial: &'a VirtioDriver,
+    mac: Option<MacHost<'a>>,
+}
+
+pub struct MacHost<'a> {
+    pub version: &'a str,
+    pub displayed_advice: Option<&'a str>,
+}
+
 /// Asks for `action`: fetches and checks the newest package, makes the stick and attaches it to
 /// the next start, with the clipboard's parts the machine wants. Clipboard asks for those parts
 /// alone. Refused unless the page would offer it now. Takes a while: off the main thread.
@@ -149,7 +195,36 @@ pub fn ask(
     now_seconds: u64,
     make_stick: &mut request::MakeStick,
 ) -> Result<Pending, String> {
-    ask_with_serial(m, action, running, transport, now_seconds, make_stick, &virtio_win::SERIAL)
+    ask_with_serial(
+        m,
+        action,
+        running,
+        transport,
+        now_seconds,
+        make_stick,
+        RequestOptions { serial: &virtio_win::SERIAL, mac: None },
+    )
+}
+
+/// A button showing a host advisory may continue on this Mac. If the freshly verified
+/// package has a different advisory, surface it before downloading any payload.
+pub fn ask_on_mac(
+    m: &Machine,
+    action: Action,
+    host: MacHost,
+    transport: &mut dyn Transport,
+    now_seconds: u64,
+    make_stick: &mut request::MakeStick,
+) -> Result<Pending, String> {
+    ask_with_serial(
+        m,
+        action,
+        false,
+        transport,
+        now_seconds,
+        make_stick,
+        RequestOptions { serial: &virtio_win::SERIAL, mac: Some(host) },
+    )
 }
 
 /// As `ask`, with the serial driver's pins given: the tests' stand-in site serves other bytes.
@@ -160,8 +235,9 @@ fn ask_with_serial(
     transport: &mut dyn Transport,
     now_seconds: u64,
     make_stick: &mut request::MakeStick,
-    serial: &VirtioDriver,
+    options: RequestOptions,
 ) -> Result<Pending, String> {
+    let RequestOptions { serial, mac } = options;
     let installed = driver_version::reported_version(m.folder);
     let guest = state::load(m.folder).map(|info| info.guest);
     let published = guest.and_then(|guest| published_version(m.support, guest));
@@ -183,10 +259,35 @@ fn ask_with_serial(
         }
         (Some(guest), Some(offer)) if offer.off_because.is_none() => {
             let package = package_of(guest);
-            let folder = driver::fetch_package_of(package, transport, &downloads(m.support))
-                .map_err(|e| format!("The driver could not be downloaded: {}", e.message))?;
+            let folder =
+                driver::fetch_package_checked(package, transport, &downloads(m.support), |manifest, text| {
+                    keep_release(m.support, package, manifest, text)?;
+                    if let Some(host) = mac
+                        && let Some(message) = host_advice(manifest, host.version, installed.as_deref())
+                        && host.displayed_advice != Some(message.as_str())
+                    {
+                        return Err(message);
+                    }
+                    Ok(())
+                })
+                .map_err(|e| e.message)?;
             // The parts come along when they can; one that cannot be had stays behind, never the driver.
             let parts = clipboard_parts::gather(&wanted, serial, transport, &downloads(m.support));
+            // The release can change between the offer and the download, and the VM can start
+            // while the files are being fetched. Check again before touching its stick.
+            let manifest = fs::read_to_string(folder.join(package.manifest)).map_err(|e| e.to_string())?;
+            let version = driver::Manifest::parse_for(package, &manifest)?.version;
+            let live = crate::process::read_file(&m.run_folder.join(crate::agent::PID_FILE))
+                .is_some_and(|pid| crate::process::is_running(&pid));
+            let installed = driver_version::reported_version(m.folder);
+            let facts = facts_of(m, live, installed.as_deref(), Some(&version));
+            let offer = offer::offers(&facts)
+                .into_iter()
+                .find(|o| o.action == action)
+                .ok_or_else(|| format!("{} is no longer offered for this machine.", action.title()))?;
+            if let Some(reason) = offer.off_because {
+                return Err(reason.into());
+            }
             let pending = request::prepare(
                 m.folder,
                 guest,
@@ -196,7 +297,6 @@ fn ask_with_serial(
                 now_seconds,
                 make_stick,
             )?;
-            keep_published(m.support, package, &pending.version);
             Ok(pending)
         }
         (_, Some(offer)) => Err(offer.off_because.unwrap_or(offer::NOT_INSTALLED_HERE).to_owned()),

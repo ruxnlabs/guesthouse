@@ -179,18 +179,18 @@ fn a_windows_result_ends_the_request_only_once_the_machine_is_off() {
 #[test]
 fn a_failed_update_says_the_driver_still_in_place_and_keeps_its_version() {
     let world = World::new("win-failed", Guest::Windows);
-    driver_version::record_reported(&world.folder, "0.3.103").unwrap();
+    driver_version::record_reported(&world.folder, "0.0.0").unwrap();
     request::keep_heard(&world.folder, &report::parse("guesthouse: start task 1", false));
     let mut sticks = Sticks::default();
     let pending =
         ask(&world.machine(), Action::Reinstall, false, &mut FakeNetwork, 1, &mut sticks.maker()).unwrap();
-    let said = "guesthouse: graphics-driver failed 0x800b0109 0.3.103\n";
+    let said = "guesthouse: graphics-driver failed 0x800b0109 0.0.0\n";
     request::settle(&world.folder, Guest::Windows, &pending, said, false);
-    assert_eq!(driver_version::reported_version(&world.folder).as_deref(), Some("0.3.103"));
+    assert_eq!(driver_version::reported_version(&world.folder).as_deref(), Some("0.0.0"));
     let page = status(&world.machine(), false);
     assert_eq!(
         page["message"],
-        "Driver 0.0.0 did not go in (0x800b0109). The driver that was there, 0.3.103, is still in place."
+        "Driver 0.0.0 did not go in (0x800b0109). The driver that was there, 0.0.0, is still in place."
     );
     assert_eq!(page["offers"][0]["enabled"], true, "it can be tried again");
 }
@@ -293,3 +293,60 @@ fn waiting_wording_notes_restart_is_only_if_needed() {
 }
 
 mod clipboard;
+
+#[test]
+fn a_release_withdrawn_since_the_offer_cannot_downgrade_the_guest() {
+    let world = World::new("withdrawn", Guest::Windows);
+    driver_version::record_reported(&world.folder, "0.3.229").unwrap();
+    keep_published(&world.support, package_of(Guest::Windows), "0.3.230").unwrap();
+    let mut sticks = Sticks::default();
+    let result = ask(&world.machine(), Action::Update, false, &mut FakeNetwork, 1, &mut sticks.maker());
+    assert!(result.is_err());
+    assert!(sticks.names.is_empty());
+    assert!(request::pending(&world.folder).is_none());
+    let page = status(&world.machine(), false);
+    assert_eq!(page["published"], FAKE_DRIVER_VERSION);
+    assert_eq!(page["offers"][0]["reason"], offer::NEWER_IN_GUEST);
+}
+
+#[test]
+fn fedora_fetches_its_own_signed_manifest_then_prepares_the_update_while_off() {
+    let world = World::new("fedora-update", Guest::Fedora);
+    let mut site = FakeSite::default();
+    driver_version::record_reported(&world.folder, "0.0.0").unwrap();
+    assert_eq!(look_for_published(&world.support, Guest::Fedora, &mut site).unwrap(), FAKE_LINUX_VERSION);
+    assert!(published_version(&world.support, Guest::Ubuntu).is_none());
+    assert!(request::pending(&world.folder).is_none());
+    assert_eq!(status(&world.machine(), true)["offers"][0]["enabled"], false);
+    assert_eq!(status(&world.machine(), false)["offers"][0]["action"], "update");
+    let mut sticks = Sticks::default();
+    let pending = ask(&world.machine(), Action::Update, false, &mut site, 1, &mut sticks.maker()).unwrap();
+    assert_eq!(pending.version, FAKE_LINUX_VERSION);
+    assert!(sticks.names.iter().any(|name| name == driver::LINUX_FEDORA.manifest));
+}
+
+#[test]
+fn the_click_checks_the_host_before_fetching_payload_and_allows_an_informed_choice() {
+    let world = World::new("mac-advice", Guest::Fedora);
+    let mut site = FakeSite { macos_features_from: Some("0.12.0"), ..Default::default() };
+    driver_version::record_reported(&world.folder, "0.0.0").unwrap();
+    look_for_published(&world.support, Guest::Fedora, &mut site).unwrap();
+    let mut sticks = Sticks::default();
+    let host = MacHost { version: "0.9.9", displayed_advice: None };
+    let notice =
+        ask_on_mac(&world.machine(), Action::Update, host, &mut site, 1, &mut sticks.maker()).unwrap_err();
+    assert!(notice.contains("0.12.0") && notice.contains(FAKE_LINUX_VERSION));
+    assert!(!downloads(&world.support).join(LINUX_FEDORA.folder).join(FAKE_LINUX_VERSION).exists());
+    assert!(request::pending(&world.folder).is_none());
+    let text =
+        fs::read_to_string(downloads(&world.support).join(LINUX_FEDORA.folder).join(VERIFIED_MANIFEST))
+            .unwrap();
+    let release = driver::Manifest::parse_signed(&LINUX_FEDORA, &text, &site.release_keys()).unwrap();
+    for host in ["0.12.0", "0.12.1", "unknown"] {
+        assert_eq!(host_advice(&release, host, None), None);
+    }
+    assert_eq!(host_advice(&release, "0.9.9", Some("9.0.0")), None);
+    assert_eq!(host_advice(&release, "0.9.9", Some(FAKE_LINUX_VERSION)).as_ref(), Some(&notice));
+    let host = MacHost { version: "0.9.9", displayed_advice: Some(&notice) };
+    assert!(ask_on_mac(&world.machine(), Action::Update, host, &mut site, 2, &mut sticks.maker()).is_ok());
+}

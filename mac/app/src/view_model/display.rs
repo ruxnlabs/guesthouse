@@ -9,8 +9,6 @@ use guesthouse_ui::areas::display::{
 use crate::app::{App, MachineEntry};
 use crate::shell::prefs::{PRESET_REFRESH_RATES, PRESET_RESOLUTIONS, Prefs};
 
-const DRIVER_PS_CMD: &str = "powershell -ExecutionPolicy Bypass -File D:\\install.ps1";
-
 pub fn fill(app: &App, entry: &MachineEntry, area: &mut DisplayArea) {
     let m = &entry.machine;
     let off = !entry.is_busy();
@@ -53,24 +51,48 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DisplayArea) {
     });
 
     let mut drv_rows = Vec::new();
-    if m.kind == "windows" {
+    if crate::app::drivers::supported(entry) {
         let cached = app.driver_cache.get(&m.id);
-        let is_current = cached.is_some_and(|c| c.is_current);
-        let subtitle =
-            cached.map(|c| c.subtitle.clone()).unwrap_or_else(|| "Checking driver status…".to_string());
+        let preparing = app.driver_checks.preparing.as_deref() == Some(&m.id);
+        let mut subtitle = cached.map_or_else(|| "Reading driver status…".into(), |d| d.subtitle.clone());
+        if preparing {
+            subtitle = "Preparing the driver for the next start…".into();
+        } else if let Some(reason) = cached.and_then(|d| d.disabled_reason.as_ref()) {
+            subtitle.push_str(". ");
+            subtitle.push_str(reason);
+        }
+        if let Some(advice) = cached.and_then(|d| d.host_advice.as_deref()) {
+            subtitle.push_str(". ");
+            subtitle.push_str(advice);
+        }
+        if entry.install.as_ref().is_some_and(|i| app.driver_checks.failed(i.guest)) {
+            subtitle.push_str(". Latest online check failed.");
+        }
+        let buttons = cached
+            .and_then(|d| {
+                d.action.map(|action| ButtonVm {
+                    label: if d.host_advice.is_some() {
+                        format!("{} Anyway", action.title())
+                    } else {
+                        action.title().into()
+                    },
+                    action: DisplayAction::InstallDriver,
+                    enabled: app.agent_connected
+                        && !entry.is_busy()
+                        && app.driver_checks.preparing.is_none()
+                        && d.disabled_reason.is_none(),
+                    destructive: false,
+                })
+            })
+            .into_iter()
+            .collect();
         drv_rows.push(DisplayRow::Note(NoteVm {
             id: "mac_driver".into(),
             title: "Guesthouse Graphics Driver".into(),
             subtitle,
-            info: "If automatic update does not complete, run the command below as Administrator in Windows."
-                .into(),
-            block: Some(DRIVER_PS_CMD.into()),
-            buttons: vec![ButtonVm {
-                label: if is_current { "Reinstall Driver".into() } else { "Install / Update Driver".into() },
-                action: DisplayAction::InstallDriver,
-                enabled: entry.is_running(),
-                destructive: false,
-            }],
+            info: "The driver is prepared while the guest is off and installed at its next start.".into(),
+            block: cached.and_then(|d| d.command.clone()),
+            buttons,
         }));
     }
     area.display_rows = drv_rows;

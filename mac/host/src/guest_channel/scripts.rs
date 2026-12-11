@@ -462,7 +462,13 @@ def desktop_dir():
 def handle(req):
     op = req.get("op", "")
     if op == "hello":
-        return {"ok": True, "guest": "linux", "version": 1}
+        reply = {"ok": True, "guest": "linux", "version": 1}
+        try:
+            with open("/var/lib/guesthouse/driver-version", encoding="ascii") as f:
+                reply["driver_version"] = f.read(64).strip()
+        except (OSError, UnicodeError):
+            pass
+        return reply
     if op == "resources":
         with open("/proc/stat") as f:
             # guest and guest_nice already contribute to user and nice.

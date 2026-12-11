@@ -333,7 +333,7 @@ fn the_linux_manifest_the_package_scripts_write_is_one_the_app_takes() {
 fn both_packages_are_fetched_from_a_site_that_gives_no_length() {
     use crate::install::fake::FakeSite;
     let downloads = scratch("nolength");
-    let mut site = FakeSite { no_length: true };
+    let mut site = FakeSite { no_length: true, ..Default::default() };
     let windows = fetch_package_of(&WINDOWS, &mut site, &downloads).unwrap();
     assert_eq!(kept_package_of(&WINDOWS, &downloads), Some(windows));
     let linux = fetch_package_of(&LINUX, &mut site, &downloads).unwrap();
