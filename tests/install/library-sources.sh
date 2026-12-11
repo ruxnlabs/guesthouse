@@ -44,7 +44,7 @@ DSC
 cat >"$T/out/stage/LIBRARIES.txt" <<'LIST'
 # A comment, as the real one starts with.
 libz.so.1 zlib1g 1:1.3-1 source zlib 1:1.3-1
-libvirglrenderer.so.1 virglrenderer virglrenderer-1.3.0, built here from upstream
+libvirglrenderer.so.1 virglrenderer virglrenderer-1.3.0, built here from upstream with qemu/virglrenderer-xe.patch
 LIST
 
 # apt-cache answers from the archive's .dsc. apt-get copies the package in, or fails as FAIL says.

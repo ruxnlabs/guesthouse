@@ -4,6 +4,10 @@
 # version of their own. So the next Mesa update from the distro replaces it, and the package
 # manager's hook builds that one too. The whole log goes to mesa-build.log, and the build's progress
 # to the host and the terminal.
+#
+# For an Intel card the build has Mesa's Intel virtio layer as well, and the patch in xe/ that teaches
+# it the xe driver, which upstream's Mesa doesn't know yet. There's a patch for each Mesa it was made
+# for, and a Mesa with none isn't built.
 set -euo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$here/../common.sh"
@@ -14,6 +18,14 @@ room_needed_kib=$((8 * 1024 * 1024))
 # The host hears of the build's progress this often at most.
 progress_seconds=20
 option=-Damdgpu-virtio=true
+mark=$build_mark
+xe_patches=$here/xe
+# The xe patch for this build, if it's for an Intel card.
+xe_patch=
+if on_intel; then
+    option="$option -Dintel-virtio-experimental=true"
+    mark=$xe_mark
+fi
 
 # The terminal, as everything else goes to the log.
 exec 3>&1
@@ -79,8 +91,8 @@ debian_mark_version() {
     local version=$1 distribution
     distribution=$(head -n 1 debian/changelog | sed -E 's/^[^)]*\) ([^;]*);.*/\1/')
     {
-        printf 'mesa (%s+%s) %s; urgency=medium\n\n' "$version" "$build_mark" "$distribution"
-        printf '  * Built again in this VM with %s, for native context on an AMD card.\n\n' "$option"
+        printf 'mesa (%s+%s) %s; urgency=medium\n\n' "$version" "$mark" "$distribution"
+        printf '  * Built again in this VM with %s, for native context on the %s card.\n\n' "$option" "$(card_name)"
         printf ' -- Guesthouse <root@localhost>  %s\n\n' "$(date -R)"
         cat debian/changelog
     } > debian/changelog.new
@@ -100,6 +112,7 @@ build_debian() {
     [ -n "$tree" ] || refuse "apt-get source gave no tree for mesa $version."
     cd "$tree"
     grep -q '^override_dh_auto_configure:' debian/rules || refuse "debian/rules has no configure step to add $option to."
+    apply_xe_patch "$version"
     sed -i "s/^override_dh_auto_configure:/confflags += $option\n\noverride_dh_auto_configure:/" debian/rules
     debian_mark_version "$version"
     DEB_BUILD_OPTIONS="nocheck parallel=$(nproc)" dpkg-buildpackage -b -uc -us 2>&1 | show_progress ||
@@ -124,7 +137,12 @@ build_fedora() {
     spec=$work/SPECS/mesa.spec
     grep -q '^%meson \\$' "$spec" || refuse "mesa.spec has no %meson step to add $option to."
     sed -i "s/^%meson \\\\$/%meson \\\\\n  $option \\\\/" "$spec"
-    sed -i -E "s/^(Release:[[:space:]]*.*)$/\1.$build_mark/" "$spec"
+    sed -i -E "s/^(Release:[[:space:]]*.*)$/\1.$mark/" "$spec"
+    if [ -n "$xe_patch" ]; then
+        # After the spec's own patches, where its source is unpacked.
+        grep -qE '^%(autosetup|setup)' "$spec" || refuse "mesa.spec has no step that unpacks its source, to patch it after."
+        sed -i -E "0,/^%(autosetup|setup).*/s||&\npatch -p1 --no-backup-if-mismatch < $xe_patch|" "$spec"
+    fi
     dnf builddep -y "$spec" || refuse "dnf could not install what Mesa $version builds with."
     # Its Rust crates are asked for as the build starts, which only rpmbuild can say.
     for _ in 1 2 3; do
@@ -142,13 +160,36 @@ build_fedora() {
     dnf install -y "${rpms[@]}"
 }
 
+# The xe patch made for this Mesa, by its first two numbers: 26.2 for 26.2.4-1ubuntu1.
+find_xe_patch() {
+    local series
+    series=$(printf '%s' "$1" | sed -E 's/^[0-9]+://; s/^([0-9]+\.[0-9]+).*/\1/')
+    xe_patch=$xe_patches/mesa-$series.patch
+    [ -f "$xe_patch" ] ||
+        refuse "there's no xe patch for Mesa $series, so it goes on with Venus. The patches here are for $(xe_series)."
+}
+
+xe_series() {
+    local found
+    found=$(find "$xe_patches" -name 'mesa-*.patch' 2>/dev/null | sed -E 's/.*mesa-(.*)\.patch/\1/' | sort | tr '\n' ' ')
+    echo "${found% }"
+}
+
+# In the unpacked tree, after the distro's own patches.
+apply_xe_patch() {
+    [ -n "$xe_patch" ] || return 0
+    patch -p1 --no-backup-if-mismatch < "$xe_patch" || refuse "the xe patch doesn't apply to Mesa $1."
+}
+
 family=${own_family:-debian}
 mkdir -p "$log_folder" "$amd_state"
 : > "$mesa_log"
 rm -f "$amd_state/build-failure"
-version=$(mesa_version)
+# A Mesa built here for the other maker's card is built from the distro's own again.
+version=$(distro_mesa_version)
 [ -n "$version" ] || refuse "$mesa_package isn't installed, so there's no Mesa to build again."
-echo "Building Mesa $version again with native context for the AMD GPU. This takes a while, and the log is $mesa_log."
+! on_intel || find_xe_patch "$version"
+echo "Building Mesa $version again with native context for the $(card_name) GPU. This takes a while, and the log is $mesa_log."
 check_room
 check_no_32_bit
 case $family in

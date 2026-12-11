@@ -19,6 +19,7 @@ const SAY_MINUTES: u64 = 30;
 /// to say anything more.
 const OLD_GUEST_SECONDS: u64 = 120;
 const WAITING: &str = "Waiting for the guest to set up its AMD GPU";
+const WAITING_INTEL: &str = "Waiting for the guest to set up its Intel GPU";
 pub(super) const STARTING_ON_VENUS: &str = "Starting the VM again, on Venus";
 const OLD_GUEST: &str = "This guest's own scripts don't know AMD cards, so its desktop runs on the plain \
                          virtio GPU, with no 3D on the card. A new Ubuntu machine has them.";
@@ -37,7 +38,7 @@ pub(super) enum Waited {
 pub(super) fn wait_for_guest(task: &mut Task, plan: &VmPlan) -> Waited {
     let Some(amd) = plan.amd_boot() else { return Waited::Done };
     let mode = amd.mode;
-    task.step(WAITING);
+    task.step(if amd.maker == crate::gpu_maker::GpuMaker::Intel { WAITING_INTEL } else { WAITING });
     let end = task.now() + Duration::from_secs(SAY_MINUTES * 60);
     let mut quiet_since: Option<Duration> = None;
     while task.pid().is_some() && task.now() < end {
@@ -87,7 +88,8 @@ mod tests {
             name: "AMD".into(),
             device: 0x13C0,
         };
-        let boot = Boot::Ubuntu(UbuntuBoot::Amd(AmdBoot { card, mode, setup_image: None }));
+        let maker = crate::gpu_maker::GpuMaker::Amd;
+        let boot = Boot::Ubuntu(UbuntuBoot::Amd(AmdBoot { maker, card, mode, setup_image: None }));
         super::super::plan_for(task.context, &task.machine, boot)
     }
 

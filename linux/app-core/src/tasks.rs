@@ -9,7 +9,8 @@ use crate::failure::{Failure, Result};
 use crate::gpu_identity::read_state as read_identity;
 use crate::gpu_maker::GpuMaker;
 use crate::jailing;
-use crate::linux::amd::{amd_mode, fallback_reason};
+use crate::linux::amd::{amd_mode, fallback_reason, linux_maker};
+use crate::linux::xe::{HELD_ON_VENUS, held_on_venus};
 use crate::linux::{amd_says, guest_says};
 use crate::log::open_for_appending;
 use crate::machine::Machine;
@@ -174,10 +175,11 @@ fn amd_guest_gpu(context: &Context, machine: &Machine, run_folder: Option<&Path>
             if learn {
                 amd_says::learn(context, machine, mode, &says);
             }
-            says.text(mode)
+            says.text(mode, linux_maker(context, &machine.amd_gpu))
         }
         None => fallback_reason(context, machine)
             .map(|reason| format!("The guest is on Venus, as native context failed: {reason}"))
+            .or_else(|| held_on_venus(context, &machine.amd_gpu).then(|| HELD_ON_VENUS.to_owned()))
             .unwrap_or_default(),
     }
 }

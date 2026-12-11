@@ -12,10 +12,13 @@ An Android guest needs one more on the GL device: `resource_uuid=on` makes it an
 
 For an AMD card, QEMU shows the guest a virtio GPU on the host's card, through virglrenderer. The distros' virglrenderer has no AMD native context, so it's built from upstream's source first, with native context for AMD and Venus. It needs libdrm 2.4.121 or newer, libepoxy and Mesa's GBM.
 
+An Intel card on the xe driver goes the same way, as an experiment. Upstream's virglrenderer has no renderer for xe, so `virglrenderer-xe.patch` adds one before the build, and its first lines say where it comes from. It needs the kernel's `drm/xe_drm.h`, which Linux 6.8's headers have. [`guest/linux/README.md`](../guest/linux/README.md#an-intel-card-on-xe) says what the guest needs.
+
 ```sh
 git clone --depth 1 --branch virglrenderer-1.3.0 https://gitlab.freedesktop.org/virgl/virglrenderer.git
+git -C virglrenderer apply /path/to/virglrenderer-xe.patch
 meson setup virgl-build virglrenderer --prefix="$PWD/virgl" --libdir=lib -Dplatforms=egl -Dvenus=true \
-  -Ddrm-renderers=amdgpu-experimental -Dvideo=false -Dtests=false -Dbuildtype=release
+  -Ddrm-renderers=amdgpu-experimental,xe-experimental -Dvideo=false -Dtests=false -Dbuildtype=release
 ninja -C virgl-build install
 
 git clone --depth 1 --branch v11.1.3 https://gitlab.com/qemu-project/qemu.git

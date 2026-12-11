@@ -46,7 +46,7 @@ const CARD_NOTE: &str = "Windows here was installed for this card's maker. It ca
                          maker while it's off. For another maker's card, make a new machine.";
 const AMD_NOTE: &str = "An AMD card gives the guest a virtio GPU on it. The guest builds its Mesa for it once, and \
                         again when its distro updates Mesa. If that fails, it goes on with Venus, which needs no \
-                        build.";
+                        build. An Intel card on the xe driver goes the same way, as an experiment.";
 const PREVIEW_NOTE: &str = "This is a preview, and it has only run on my PC. If it can't start, or with it off, \
                             Ubuntu boots with a plain screen and says why.";
 const LINUX_GPU_NOTE: &str = "For a Linux you installed here yourself, on Fedora, Debian, Ubuntu, Arch or openSUSE. \

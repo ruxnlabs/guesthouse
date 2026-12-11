@@ -17,6 +17,7 @@ pub mod layout;
 pub mod seed;
 mod store_loader;
 mod tables;
+pub mod xe;
 
 use crate::context::Context;
 use std::path::PathBuf;

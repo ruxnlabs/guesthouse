@@ -2,9 +2,13 @@
 //! in the plain screen's place on the bus, and QEMU's D-Bus display reads the frames back for the
 //! viewer. Nothing of NVIDIA's goes in, and QEMU's Mesa can only see the AMD card: its jail grants that
 //! one render node, and its environment names RADV and Mesa's EGL as the only drivers to load.
+//!
+//! An Intel card on the xe driver goes the same way, with ANV in RADV's place, and the guest is told
+//! the maker, as its Mesa needs another build for it (`crate::linux::xe`).
 
 use super::arguments::words;
 use super::{Boot, UbuntuBoot, VmPlan};
+use crate::gpu_maker::GpuMaker;
 use crate::linux::amd::{AmdCard, AmdMode};
 use crate::text::qemu_value;
 use guesthouse_jail::{Grant, Plan};
@@ -15,6 +19,9 @@ const GL_DEVICE: &str = "virtio-vga-gl";
 const HOST_MEMORY: &str = "8G";
 /// Where the guest reads which way its 3D goes.
 const MODE_NAME: &str = "opt/guesthouse/amd-mode";
+/// Where the guest reads whose card it is, when it isn't AMD's.
+const MAKER_NAME: &str = "opt/guesthouse/gpu-maker";
+const INTEL_MAKER: &str = "intel";
 /// Mesa's EGL, so glvnd never loads another vendor's. NixOS keeps its graphics drivers' files under
 /// `/run/opengl-driver`.
 const MESA_EGL: [&str; 2] = [
@@ -31,14 +38,16 @@ pub(super) const VULKAN_DRIVER_FOLDERS: [&str; 3] =
 /// RADV's manifest is this and QEMU's own architecture. The 32-bit one sits next to it, and the
 /// loader in a 64-bit QEMU can't load the library it names.
 const RADV_MANIFEST_PREFIX: &str = "radeon_icd";
-/// What a distro that builds RADV for one architecture only may call it.
-const RADV_PLAIN_MANIFEST: &str = "radeon_icd.json";
+/// ANV's manifest, named the same way.
+const ANV_MANIFEST_PREFIX: &str = "intel_icd";
 /// A Linux guest's own setup image, when the user installed it.
 const SETUP_DRIVE: &str = "gsetup";
 
-/// What a boot on an AMD card needs.
+/// What a boot on an AMD card needs, or on an Intel card on xe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AmdBoot {
+    /// Whose card it is: AMD's or Intel's.
+    pub maker: GpuMaker,
     pub card: AmdCard,
     pub mode: AmdMode,
     /// The guest's scripts, for a Linux the user installed to set itself up from.
@@ -48,11 +57,26 @@ pub struct AmdBoot {
 /// RADV's manifest on this PC, the only Vulkan driver QEMU may load. With none, the loader is pointed
 /// at nothing, so Venus finds no device rather than another vendor's.
 pub fn radv_manifest(folders: &[&Path]) -> PathBuf {
+    mesa_manifest(folders, RADV_MANIFEST_PREFIX)
+}
+
+/// The manifest of the Mesa Vulkan driver with this prefix, or a name that is no file. A distro that
+/// builds a driver for one architecture only may leave the architecture out of the name.
+fn mesa_manifest(folders: &[&Path], prefix: &str) -> PathBuf {
     let found = folders.iter().find_map(|folder| {
-        let own = format!("{RADV_MANIFEST_PREFIX}.{}.json", std::env::consts::ARCH);
-        [own.as_str(), RADV_PLAIN_MANIFEST].iter().map(|name| folder.join(name)).find(|path| path.exists())
+        let own = format!("{prefix}.{}.json", std::env::consts::ARCH);
+        let plain = format!("{prefix}.json");
+        [own, plain].iter().map(|name| folder.join(name)).find(|path| path.exists())
     });
-    found.unwrap_or_else(|| PathBuf::from(VULKAN_DRIVER_FOLDERS[0]).join("radeon_icd.none.json"))
+    found.unwrap_or_else(|| PathBuf::from(VULKAN_DRIVER_FOLDERS[0]).join(format!("{prefix}.none.json")))
+}
+
+/// The one Vulkan driver QEMU may load for this maker's card: RADV, or ANV for Intel's.
+fn vulkan_manifest(maker: GpuMaker, folders: &[&Path]) -> PathBuf {
+    match maker {
+        GpuMaker::Intel => mesa_manifest(folders, ANV_MANIFEST_PREFIX),
+        GpuMaker::Amd | GpuMaker::Nvidia => radv_manifest(folders),
+    }
 }
 
 /// Mesa's EGL manifest on this PC, or where most distributions keep it.
@@ -99,6 +123,10 @@ impl VmPlan {
     /// What the guest is told, and for a Linux the user installed, its setup image.
     pub(super) fn amd_guest_arguments(amd: &AmdBoot) -> Vec<String> {
         let mut arguments = words(&["-fw_cfg", &format!("name={MODE_NAME},string={}", amd.mode.word())]);
+        // An AMD card is told as it always was, with no maker, so a guest from before reads it the same.
+        if amd.maker == GpuMaker::Intel {
+            arguments.extend(words(&["-fw_cfg", &format!("name={MAKER_NAME},string={INTEL_MAKER}")]));
+        }
         if let Some(image) = &amd.setup_image {
             let file = qemu_value(&image.to_string_lossy());
             arguments.extend(words(&[
@@ -115,16 +143,14 @@ impl VmPlan {
         self.qemu.with_file_name(RENDER_SERVER)
     }
 
-    /// QEMU's Mesa and virglrenderer may load RADV and Mesa's EGL and nothing else. Venus's render
-    /// server is the one beside QEMU.
+    /// QEMU's Mesa and virglrenderer may load the card's own Vulkan driver and Mesa's EGL and nothing
+    /// else. Venus's render server is the one beside QEMU.
     pub(super) fn amd_environment(&self) -> Vec<(String, String)> {
-        if !self.has_amd_gpu() {
-            return Vec::new();
-        }
+        let Some(amd) = self.amd_boot() else { return Vec::new() };
         let folders: Vec<&Path> = VULKAN_DRIVER_FOLDERS.iter().map(Path::new).collect();
         let cache = self.run_folder.join(SHADER_CACHE);
         vec![
-            ("VK_DRIVER_FILES".to_owned(), radv_manifest(&folders).display().to_string()),
+            ("VK_DRIVER_FILES".to_owned(), vulkan_manifest(amd.maker, &folders).display().to_string()),
             ("__EGL_VENDOR_LIBRARY_FILENAMES".to_owned(), mesa_egl().to_owned()),
             ("RENDER_SERVER_EXEC_PATH".to_owned(), self.render_server().display().to_string()),
             ("XDG_CACHE_HOME".to_owned(), cache.display().to_string()),
@@ -167,7 +193,25 @@ mod tests {
     }
 
     fn amd(mode: AmdMode) -> AmdBoot {
-        AmdBoot { card: card(), mode, setup_image: None }
+        AmdBoot { maker: GpuMaker::Amd, card: card(), mode, setup_image: None }
+    }
+
+    fn on_intel(scratch: &Scratch, mode: AmdMode) -> VmPlan {
+        let machine = Machine { kind: Kind::Linux, ..Machine::new("ubuntu", "Ubuntu", "/m/disk.qcow2", "") };
+        let card = AmdCard {
+            pci: "0000:03:00.0".into(),
+            render_node: "/dev/dri/renderD129".into(),
+            name: "Intel Arc B580".into(),
+            device: 0xE20B,
+        };
+        let boot = AmdBoot { maker: GpuMaker::Intel, card, mode, setup_image: None };
+        VmPlan::new(
+            &scratch_context(scratch),
+            &machine,
+            Boot::Ubuntu(UbuntuBoot::Amd(boot)),
+            slots::first(),
+            0,
+        )
     }
 
     fn ubuntu(scratch: &Scratch, mode: AmdMode) -> VmPlan {
@@ -230,6 +274,38 @@ mod tests {
         assert_eq!(value("__EGL_VENDOR_LIBRARY_FILENAMES"), mesa_egl());
         assert!(value("RENDER_SERVER_EXEC_PATH").ends_with("/virgl_render_server"));
         assert!(value("XDG_CACHE_HOME").starts_with(&plan.run_folder.display().to_string()));
+    }
+
+    #[test]
+    fn an_intel_card_has_the_same_screen_and_the_guest_is_told_whose_it_is() {
+        let scratch = Scratch::new();
+        let arguments = on_intel(&scratch, AmdMode::Native).qemu_arguments();
+        assert_eq!(value_after(&arguments, "-display"), "dbus,p2p=yes,gl=on,rendernode=/dev/dri/renderD129");
+        assert!(arguments.iter().any(|word| word == "virtio-vga-gl.drm_native_context=on"));
+        let told: Vec<&String> =
+            arguments.iter().filter(|word| word.starts_with("name=opt/guesthouse/")).collect();
+        assert_eq!(
+            told,
+            ["name=opt/guesthouse/amd-mode,string=native", "name=opt/guesthouse/gpu-maker,string=intel"]
+        );
+        let amd = ubuntu(&scratch, AmdMode::Native).qemu_arguments();
+        assert!(!amd.iter().any(|word| word.contains("gpu-maker")), "an AMD card is told as it always was");
+        let venus = on_intel(&scratch, AmdMode::Venus);
+        assert!(venus.qemu_arguments().iter().any(|word| word == "virtio-vga-gl.venus=on"));
+        assert!(venus.starts_render_server());
+    }
+
+    #[test]
+    fn on_an_intel_card_qemus_mesa_can_load_anv_and_not_radv() {
+        let scratch = Scratch::new();
+        let environment = on_intel(&scratch, AmdMode::Native).amd_environment();
+        let drivers = &environment.iter().find(|(key, _)| key == "VK_DRIVER_FILES").unwrap().1;
+        assert!(drivers.contains("intel_icd") && !drivers.contains("radeon"), "{drivers}");
+        scratch.write("icd/radeon_icd.x86_64.json", "{}");
+        scratch.write("icd/intel_icd.x86_64.json", "{}");
+        let folder = scratch.path("icd");
+        assert_eq!(vulkan_manifest(GpuMaker::Intel, &[&folder]), folder.join("intel_icd.x86_64.json"));
+        assert_eq!(vulkan_manifest(GpuMaker::Amd, &[&folder]), folder.join("radeon_icd.x86_64.json"));
     }
 
     #[test]
