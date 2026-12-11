@@ -145,6 +145,9 @@ impl App {
         let agent =
             AgentClient::start(opts, support_dir.clone(), custom_support_dir, shell.clone(), tx.clone());
         let gpu_info = shell.metal_gpu_info();
+        let nightly_updates = prefs
+            .nightly_updates
+            .unwrap_or_else(|| guesthouse_core::updates::is_nightly_version(&shell.bundle_info().version));
         let mut app = Self {
             support_dir,
             custom_support_dir,
@@ -182,7 +185,7 @@ impl App {
             dialog: None,
             logs: Vec::new(),
             updates: UpdateState::default(),
-            nightly_updates: false,
+            nightly_updates,
             areas: AreaState::default(),
             path: None,
             path_ids: 0,

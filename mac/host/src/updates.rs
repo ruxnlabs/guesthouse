@@ -138,6 +138,7 @@ pub fn answer_for_channel(current: &str, latest_file: Option<&str>, nightly: boo
             });
             if let Some(info) = dl {
                 obj["file"] = json!(info.file);
+                obj["url"] = json!(info.url);
                 obj["sha256"] = json!(info.sha256);
                 if let Some(size) = info.size {
                     obj["size"] = json!(size);
@@ -151,6 +152,18 @@ pub fn answer_for_channel(current: &str, latest_file: Option<&str>, nightly: boo
     .to_string()
 }
 
+/// Whether `version` is a nightly's: the release's major and minor and an eight-digit date as the
+/// patch (0.1.20261214), as `NIGHTLY_URL`'s file names them. A release's patch is a small number.
+pub fn is_nightly_version(version: &str) -> bool {
+    let mut parts = version.trim().split('.');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(_), Some(_), Some(patch), None) => {
+            patch.len() == 8 && patch.starts_with("20") && patch.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
 /// Looks at the network once and answers as `answer_for_channel` does, at the nightly file's address
 /// when `nightly` is set (the person turned the nightly channel on) and at the release file's if not.
 pub fn check(current: &str, nightly: bool) -> String {
@@ -160,6 +173,31 @@ pub fn check(current: &str, nightly: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_newer_nightly_carries_its_download_address() {
+        let file = r#"{"version": "0.1.20261214", "commit": "30aacf6c", "file": "Guesthouse-nightly-20261214-30aacf6c.dmg",
+            "size": 30964913, "sha256": "0fae9dc4acd5973556b3670419c62644b22048addf5e4e8c8d3c360f2f97bb0c"}"#;
+        let said: serde_json::Value =
+            serde_json::from_str(&answer_for_channel("0.1.20261213", Some(file), true)).unwrap();
+        assert_eq!(said["state"], "newer");
+        assert_eq!(said["version"], "0.1.20261214");
+        assert_eq!(said["can_install"], true);
+        assert_eq!(
+            said["url"],
+            "https://files.ruxn.com/p/guesthouse-nightly/Guesthouse-nightly-20261214-30aacf6c.dmg"
+        );
+    }
+
+    #[test]
+    fn nightly_versions_are_told_from_releases() {
+        assert!(is_nightly_version("0.1.20261214"));
+        assert!(!is_nightly_version("0.19.1"));
+        assert!(!is_nightly_version("0.2.0"));
+        assert!(!is_nightly_version("0.1.2026121"));
+        assert!(!is_nightly_version("0.1.20261214.1"));
+        assert!(!is_nightly_version(""));
+    }
 
     const FILE: &str =
         r#"{"version": "0.2.0", "notes": "https://github.com/ruxnlabs/guesthouse/releases/tag/mac-v0.2.0"}"#;
