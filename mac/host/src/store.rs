@@ -129,6 +129,9 @@ struct Settings {
     /// alone. Windows defaults to the hybrid device. Any other value stops the start.
     #[serde(default)]
     graphics_device: Option<String>,
+    /// Device preferred by the Windows installer for the package on its install media.
+    #[serde(default)]
+    default_graphics_device: Option<String>,
     /// Host folder shared with this machine, or absent for none.
     #[serde(default)]
     shared_folder: Option<String>,
@@ -540,9 +543,11 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         graphics_device: settings.graphics_device.clone(),
         kosm_device: settings.graphics == Graphics::Guarded
             && match settings.kind.as_str() {
-                crate::launch::WINDOWS => {
-                    settings.graphics_device.as_deref() == Some(crate::guest_graphics::KOSM)
-                }
+                crate::launch::WINDOWS => crate::graphics_device::windows_wanted(
+                    folder,
+                    settings.graphics_device.as_deref(),
+                    settings.default_graphics_device.as_deref(),
+                ),
                 crate::launch::LINUX => crate::graphics_device::wanted_in(
                     folder,
                     settings.graphics_device.as_deref(),

@@ -29,15 +29,32 @@ echo "guesthouse-vm \$*" >>"$T/calls"
 m=$machines/\$2
 case \$1 in
     new)
-        cores=0 ram=0 iso=''
+        title=\$2
+        base=\$(printf '%s' "\$title" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/-$//')
+        id=\$base count=1
+        while [ -e "$machines/\$id" ] || [ -L "$machines/\$id" ] ||
+              [ -e "$machines/.duplicating/\$id" ] || [ -L "$machines/.duplicating/\$id" ]; do
+            count=\$((count + 1)); id=\$base-\$count
+        done
+        m=$machines/\$id
+        cores=0 ram=0 iso='' card=''
         while [ \$# -gt 0 ]; do
-            case \$1 in --cores) cores=\$2 ;; --ram) ram=\$2 ;; --iso) iso=\$2 ;; esac
+            case \$1 in --amd-card) card=\$2 ;; --cores) cores=\$2 ;; --ram) ram=\$2 ;; --iso) iso=\$2 ;; esac
             shift
         done
         mkdir -p "\$m"
-        printf '{\n  "id": "%s",\n  "name": "%s",\n  "disk": "/home/alice/.local/share/guesthouse/machines/%s/disk.qcow2",\n  "cores": %s,\n  "ram_gib": %s,\n  "iso": "%s",\n  "installing": true,\n  "mac": "52:54:00:12:34:56"\n}\n' \
-            "\${m##*/}" "\${m##*/}" "\${m##*/}" "\$cores" "\$ram" "\$iso" >"\$m/machine.json" ;;
+        printf '{\n  "id": "%s",\n  "name": "%s",\n  "disk": "/home/alice/.local/share/guesthouse/machines/%s/disk.qcow2",\n  "cores": %s,\n  "ram_gib": %s,\n  "iso": "%s",\n  "amd_gpu": "%s",\n  "installing": true,\n  "mac": "52:54:00:12:34:56"\n}\n' \
+            "\${m##*/}" "\$title" "\${m##*/}" "\$cores" "\$ram" "\$iso" "\$card" >"\$m/machine.json" ;;
     install)
+        # Guesthouse accepts either an ID or a display name for install.
+        if [ ! -f "\$m/machine.json" ]; then
+            for record in "$machines"/*/machine.json; do
+                if grep -Fxiq -- "  \\"name\\": \\"\$2\\"," "\$record" 2>/dev/null; then
+                    m=\${record%/machine.json}
+                    break
+                fi
+            done
+        fi
         sed -i -e 's/"installing": true/"installing": false/' -e 's/"iso": ".*"/"iso": ""/' "\$m/machine.json"
         cp "$S/recipe-outcome" "\$m/recipe-result.json" ;;
 esac
@@ -110,14 +127,21 @@ vm_args() {
 test_vm_new_prepare_makes_the_machine_and_copies_what_the_user_cant_read() {
     make_vm_stand_ins
     echo "$R/srv/iso/win.iso" >"$S/unreadable"
+    stage=$R/home/alice/guesthouse-pve/win-145
+    mkdir -p "$stage"
+    echo keep >"$S/old-target"
+    ln -s "$S/old-target" "$stage/windows.iso"
     mapfile -t args < <(vm_args)
     run_vm "${args[@]}" --prepare --yes
     exit_was 0
     said "Copy /srv/iso/win.iso"
     not_said "Copy /srv/iso/amd.exe"
-    [ -f "$R/home/alice/guesthouse-pve/win.iso" ] || fail "the ISO wasn't copied"
+    staged_iso=$(sed -n 's/.*"iso": "\([^"]*\)".*/\1/p' "$machines/win/machine.json")
+    [[ "$staged_iso" == /home/alice/guesthouse-pve/win-145/*.iso ]] || fail "unexpected ISO copy: $staged_iso"
+    cmp "$R$staged_iso" "$R/srv/iso/win.iso" || fail "the ISO wasn't copied"
+    [ "$(cat "$S/old-target")" = keep ] && [ -L "$stage/windows.iso" ] || fail "an old copy target changed"
     grep -q 'storahci' "$R/home/alice/.config/guesthouse/recipes/proxmox-sata.toml" || fail "no recipe"
-    called "guesthouse-vm new win --iso /home/alice/guesthouse-pve/win.iso --kind windows --amd-card 0000:c4:00.0 --amd-driver /srv/iso/amd.exe --cores 4 --ram 6 --disk 64 --remote-desktop on --set-up-for proxmox-sata --yes"
+    called "guesthouse-vm new win --iso $staged_iso --kind windows --amd-card 0000:c4:00.0 --amd-driver /srv/iso/amd.exe --cores 4 --ram 6 --disk 64 --remote-desktop on --set-up-for proxmox-sata --yes"
     said "Done. The machine win is made."
     not_called "guesthouse-vm install"
     not_called "qm "
@@ -128,8 +152,9 @@ test_vm_new_finish_installs_and_makes_the_vm_on_nat() {
     printf '%s\n' "$R/srv/iso/win.iso" "$R/srv/iso/amd.exe" >"$S/unreadable"
     mapfile -t args < <(vm_args)
     run_vm "${args[@]}" --prepare --yes
-    [ -f "$R/home/alice/guesthouse-pve/win.iso" ] || fail "the ISO's copy went before the install"
-    [ ! -e "$R/home/alice/guesthouse-pve/amd.exe" ] || fail "the driver's copy stayed"
+    staged_iso=$(sed -n 's/.*"iso": "\([^"]*\)".*/\1/p' "$machines/win/machine.json")
+    [ -f "$R$staged_iso" ] || fail "the ISO's copy went before the install"
+    ! compgen -G "$R/home/alice/guesthouse-pve/win-145/*.exe" >/dev/null || fail "the driver's copy stayed"
     : >"$T/calls"
     run_vm win --vmid 145 --user alice --agent-port 18775 --finish --yes
     exit_was 0
@@ -142,7 +167,7 @@ test_vm_new_finish_installs_and_makes_the_vm_on_nat() {
     called "setup-vm.sh --user alice 145 win"
     called "qm start 145"
     not_called "pvesm set"
-    [ ! -e "$R/home/alice/guesthouse-pve/win.iso" ] || fail "the ISO's copy stayed"
+    [ ! -e "$R$staged_iso" ] || fail "the ISO's copy stayed"
     grep -q '^#Made by guesthouse-pve from the machine win of alice' "$R/etc/pve/qemu-server/145.conf" || fail "no notes"
     said "Remote Desktop: 127.0.0.1:3389 on this host."
     said "Guesthouse's agent in Windows: 127.0.0.1:18775 on this host"
@@ -335,4 +360,35 @@ test_vm_new_says_how_to_stop_a_daemon_a_failed_start_left() {
     run_vm "${args[@]}" --yes
     exit_was 1
     said "systemctl stop guesthouse-daemon-145 stops it, or the next qm start 145 does."
+}
+
+test_vm_new_resumes_the_suffixed_machine_after_prepare() {
+    make_vm_stand_ins
+    mkdir -p "$machines/win11-test"
+    printf '{"name":"Another VM"}\n' >"$machines/win11-test/machine.json"
+    mapfile -t args < <(vm_args)
+    args[0]=Win11-Test
+    run_vm "${args[@]}" --prepare --yes
+    exit_was 0
+    : >"$T/calls"
+    run_vm Win11-Test --vmid 145 --user alice --finish --yes
+    exit_was 0
+    not_called "guesthouse-vm new"
+    called "guesthouse-vm install win11-test-2"
+    called "guesthouse-vm stop win11-test-2"
+    called "setup-vm.sh --user alice 145 win11-test-2"
+    called "import-from=/home/alice/.local/share/guesthouse/machines/win11-test-2/disk.qcow2"
+    said "/machines/win11-test-2/windows-password"
+}
+
+test_vm_new_stops_before_touching_two_machines_with_the_same_name() {
+    make_vm_stand_ins
+    for id in win11-test win11-test-2; do
+        mkdir -p "$machines/$id"
+        printf '{"name":"Win11-Test"}\n' >"$machines/$id/machine.json"
+    done
+    run_vm Win11-Test --vmid 145 --user alice --finish --yes
+    [ "$status" -ne 0 ] || fail "two machines with the same name were accepted"
+    said "Several Guesthouse machines have this name."
+    [ ! -s "$T/calls" ] || fail "an ambiguous name ran a command: $(cat "$T/calls")"
 }

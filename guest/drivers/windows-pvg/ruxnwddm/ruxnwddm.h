@@ -20,7 +20,7 @@
 
 #include "ruxnwddm_escape.h"
 
-#define RUXNWDDM_DRIVER_VERSION		0x000300edu	// 0.3.237
+#define RUXNWDDM_DRIVER_VERSION		0x000300efu	// 0.3.239
 
 // The device's PCI ids. The driver checks them before it maps anything.
 #define RUXNWDDM_VENDOR_ID		0x106B
@@ -452,6 +452,7 @@ void ruxnwddm_child_refusal_note(RUXNWDDM_CHILD_RING *child, ULONG64 stamp, ULON
 BOOLEAN ruxnwddm_child_refused(const RUXNWDDM_CHILD_RING *child, ULONG64 stamp);
 
 // record.c
+void ruxnwddm_record_mode(const RUXNWDDM_MODE *mode);
 void ruxnwddm_record_ulong(PCWSTR name, ULONG value);
 void ruxnwddm_record_ulong64(PCWSTR name, ULONG64 value);
 ULONG ruxnwddm_record_count(PCWSTR name);

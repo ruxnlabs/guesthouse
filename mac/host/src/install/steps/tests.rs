@@ -167,6 +167,8 @@ fn ubuntu_is_downloaded_checked_installed_and_stops_at_the_driver_when_it_could_
 #[test]
 fn windows_is_installed_from_a_chosen_file_with_our_answers_and_the_driver_on_a_stick() {
     let world = World::new("windows");
+    fs::create_dir_all(world.root.join("driver")).unwrap();
+    fs::write(world.root.join("driver").join(driver::RESIZE_HELPER), "helper").unwrap();
     let iso = world.big_iso();
     let mut control = Control::default();
     control.says = vec![
@@ -183,6 +185,7 @@ fn windows_is_installed_from_a_chosen_file_with_our_answers_and_the_driver_on_a_
     let mut files = control.stick_files.clone();
     files.sort();
     let mut wanted: Vec<&str> = driver::REQUIRED.to_vec();
+    wanted.push(driver::RESIZE_HELPER);
     wanted.push(windows::FIRST_LOGON_FILE);
     wanted.push(windows::FIRST_START_FILE);
     wanted.push(crate::driver_update::windows_task::START_TASK_FILE);
@@ -213,6 +216,7 @@ fn windows_is_installed_from_a_chosen_file_with_our_answers_and_the_driver_on_a_
     assert!(!world.machines.join("m").join("answers").exists());
     // The stick is attached while the installer runs and gone from the finished machine.
     let file = machine_file(&world);
+    assert_eq!(file["default_graphics_device"], "kosm");
     assert!(file.get("stick").is_none() && file.get("installer").is_none());
     assert_eq!(control.started, ["m"], "Windows installs and restarts itself in one run");
     // A disc that says nothing of its languages: Setup is left to ask, not stopped.
@@ -453,6 +457,7 @@ fn without_a_lab_folder_windows_fetches_the_published_package_and_puts_it_on_the
         (400_000, windows::marker::FIRST_START.into()),
     ];
     let info = run(&world, Guest::Windows, Source::File { path: world.big_iso() }, &mut control, false, None);
+    assert!(machine_file(&world).get("default_graphics_device").is_none());
     assert_eq!(info.state, Phase::Done, "{:?}", info.failure);
     let mut files = control.stick_files.clone();
     files.sort();

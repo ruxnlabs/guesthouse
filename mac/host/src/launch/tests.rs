@@ -753,13 +753,13 @@ fn a_kosm_device_says_kosm_only_has_no_rom_and_the_helper_is_told_last() {
     assert!(qemu_args(&with_rom).contains(&device.to_string()));
 }
 
-/// Standalone Kosmodrom requires a guarded Windows or Linux guest and accepts no PVG route.
+/// Standalone graphics requires a guarded Windows or Linux machine and a compatible guest mode.
 #[test]
 fn a_kosm_device_elsewhere_or_a_wrong_value_is_refused() {
     let kosm = |launch: Launch| Launch { graphics_device: Some("kosm".into()), ..launch };
     let refused = |launch: Launch| launch.problem().unwrap();
-    assert_eq!(kosm(guarded()).graphics_device_problem(), None);
-    assert!(refused(kosm(Launch { kind: LINUX.into(), ..launch() })).contains("guarded graphics"));
+    assert!(kosm(guarded()).graphics_device_problem().is_none());
+    assert!(refused(kosm(Launch { kind: LINUX.into(), ..launch() })).contains("with guarded graphics"));
     let pvg =
         Launch { kind: LINUX.into(), guest_graphics: Some("pvg".into()), kosm_device: true, ..guarded() };
     assert!(refused(kosm(pvg)).contains("no way to the GPU through pvg"));

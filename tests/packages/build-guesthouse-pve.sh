@@ -53,6 +53,7 @@ wanted=$(cat <<'EOF'
 -rw-r--r-- ./usr/share/doc/guesthouse-pve/copyright
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-host.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-qemu.sh
+-rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-setup.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-vm.sh
 -rwxr-xr-x ./usr/share/guesthouse-pve/guesthouse-pve.sh
 -rwxr-xr-x ./usr/share/guesthouse-pve/hookscript-snippet.sh
@@ -84,7 +85,7 @@ cmp -s "$SRC/LICENSE" "$WORK/x/usr/share/doc/guesthouse-pve/copyright" || fail "
     fail "guesthouse-pve help, through the link, says: $("$WORK/x/usr/sbin/guesthouse-pve" help 2>&1 | head -n 2)"
 dpkg-deb -e "$deb" "$WORK/control"
 (cd "$WORK/x" && md5sum -c --quiet "$WORK/control/md5sums") || fail "md5sums doesn't match the files."
-[ "$(wc -l <"$WORK/control/md5sums")" = 8 ] || fail "md5sums has $(wc -l <"$WORK/control/md5sums") files, not 8."
+[ "$(wc -l <"$WORK/control/md5sums")" = 9 ] || fail "md5sums has $(wc -l <"$WORK/control/md5sums") files, not 9."
 
 # Built again, somewhere else, with another umask and the source's files at another time, it's the same file.
 touch "$SRC"/packaging/proxmox/*
@@ -97,6 +98,18 @@ inside "$WORK/stage-c" "$WORK/c" && fail "it built without hookscript.sh."
 grep -q 'the source has no packaging/proxmox/hookscript.sh' "$WORK/said" || fail "it stopped, but not for hookscript.sh: $(cat "$WORK/said")"
 [ ! -e "$WORK/c/$DEB" ] || fail "it left a package without hookscript.sh."
 mv "$WORK/hookscript.sh" "$SRC/packaging/proxmox/hookscript.sh"
+
+# The workflow may use this builder on a previous release. Require the assistant only if that tag
+# dispatches it; never issue a package advertising a setup action whose implementation is missing.
+scripts=$SRC/packaging/proxmox
+mv "$scripts/guesthouse-pve-setup.sh" "$WORK/assistant"
+inside "$WORK/no-assistant" "$WORK/incomplete" && fail "it packaged a missing setup implementation."
+grep -q 'the source has no packaging/proxmox/guesthouse-pve-setup.sh' "$WORK/said" || fail "wrong failure: $(cat "$WORK/said")"
+cp "$scripts/guesthouse-pve.sh" "$WORK/dispatch"
+sed -i '/guesthouse-pve-setup.sh/d' "$scripts/guesthouse-pve.sh"
+inside "$WORK/previous" "$WORK/older" || fail "it couldn't build an older release: $(cat "$WORK/said")"
+mv "$WORK/assistant" "$scripts/guesthouse-pve-setup.sh"
+mv "$WORK/dispatch" "$scripts/guesthouse-pve.sh"
 
 # Outside: a stand-in podman records how it's run. The files' time comes from the source, as git archive has it.
 mkdir -p "$WORK/bin"

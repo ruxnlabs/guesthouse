@@ -61,7 +61,7 @@ make_words_of() {
 
 # A printed script as Guesthouse 0.16 prints it, with the agent's serial port at the end of QEMU's words.
 printed_with_agent() {
-    printed_script /run/user/1000/guesthouse/run /dev/shm/gpupv-ram /dev/shm/gpupv-window | sed 's/version=43$/version=43 \\/'
+    printed_script /run/user/1000/guesthouse/run /dev/shm/gpupv-ram /dev/shm/gpupv-window | sed -e 's/\(id=ram0,.*share=on\)/\1,align=2M/' -e 's/version=43$/version=43 \\/'
     cat <<EOS
   -device virtio-serial-pci,id=agent-serial,bus=pcie.0,addr=0x1d \\
   -chardev socket,id=agent,path=/run/user/1000/guesthouse/run/agent.sock,server=on,wait=off \\

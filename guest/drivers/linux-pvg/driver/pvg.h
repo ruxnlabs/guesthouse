@@ -289,6 +289,14 @@ struct pvg_device {
 	bool gone;
 	bool gone_seen;
 	struct delayed_work back_work;
+	struct delayed_work replug_work;
+	unsigned long replug_after;
+	/* A compositor can disable the CRTC while handling the fallback
+	 * disconnect. Its picture stays until the new mode or this timeout. */
+	struct mutex blank_lock;
+	struct delayed_work blank_work;
+	bool replug_hold;
+	bool blank_pending;
 	/*
 	 * The host's mode list as last taken, once it had stayed the same for
 	 * a while, see pvg_kms_modes_changed(). Under scanout.modes_lock. The
@@ -547,6 +555,11 @@ void pvg_kms_exit(struct pvg_device *pvg);
 void pvg_kms_frame_kicked(struct pvg_device *pvg);
 void pvg_kms_frame_shown(struct pvg_device *pvg, bool from_irq);
 void pvg_kms_modes_changed(struct pvg_device *pvg);
+void pvg_hotplug_init(struct pvg_device *pvg);
+void pvg_hotplug_fini(struct pvg_device *pvg);
+enum drm_connector_status pvg_hotplug_detect(struct drm_connector *connector, bool force);
+bool pvg_hotplug_defer_blank(struct pvg_device *pvg, bool enabled);
+int pvg_hotplug_enable(struct pvg_device *pvg, const struct pvg_mode *mode);
 void pvg_flip_init(struct pvg_device *pvg);
 void pvg_flip_exit(struct pvg_device *pvg);
 void pvg_flip_take(struct pvg_device *pvg, struct drm_crtc_state *state);

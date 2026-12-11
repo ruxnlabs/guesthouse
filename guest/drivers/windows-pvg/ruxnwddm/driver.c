@@ -331,7 +331,7 @@ static void build_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	edid[21] = 34;		// 34 cm wide (~15.3" Retina class)
 	edid[22] = 19;		// 19 cm tall
 	edid[23] = 120;		// gamma 2.2
-	edid[24] = 0x02;	// preferred timing native
+	edid[24] = a->kosm_only ? 0x03 : 0x02;	// preferred timing native
 	{
 		const ULONG rx = 696, ry = 328, gx = 271, gy = 707;
 		const ULONG bx = 154, by = 61, wx = 320, wy = 337;
@@ -350,11 +350,15 @@ static void build_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	for (i = 38; i < 54; i++)
 		edid[i] = 0x01;
 
-	if (a->kosm_only)
-		write_dtd(edid + 54, w, h, hz);
-	else
-		write_dtd(edid + 54, 1280, 800, 60);
+	// Keep the virtual monitor identity stable. Window sizes and refresh
+	// rates are enumerated by the miniport, including timings above the
+	// 16-bit pixel-clock field in an EDID detailed timing descriptor.
+	write_dtd(edid + 54, 1280, 800, 60);
 	RtlCopyMemory(edid + 72, range_desc, sizeof(range_desc));
+	if (a->kosm_only) {
+		edid[72 + 4] = 0x08; // EDID 1.4 maximum horizontal frequency offset
+		edid[72 + 9] = 255;  // 2550 MHz maximum pixel clock
+	}
 	RtlCopyMemory(edid + 90, name_desc, sizeof(name_desc));
 	RtlCopyMemory(edid + 108, dummy_desc, sizeof(dummy_desc));
 	edid[126] = hdr ? 1 : 0;

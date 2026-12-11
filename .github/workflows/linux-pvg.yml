@@ -8,11 +8,13 @@ name: Linux graphics driver
 on:
   pull_request:
     paths:
+      - guest/drivers/windows-pvg/ruxnwddm/kosm_cursor.h
       - guest/drivers/linux-pvg/**
       - .github/workflows/linux-pvg.yml
   push:
     branches: [main]
     paths:
+      - guest/drivers/windows-pvg/ruxnwddm/kosm_cursor.h
       - guest/drivers/linux-pvg/**
       - .github/workflows/linux-pvg.yml
 
@@ -55,7 +57,7 @@ jobs:
           version=0.0.0-ci
           src=/usr/src/pvg-$version
           mkdir -p "$src"
-          cp -R guest/drivers/linux-pvg/driver guest/drivers/linux-pvg/uapi "$src/"
+          cp -RL guest/drivers/linux-pvg/driver guest/drivers/linux-pvg/uapi "$src/"
           sed "s|@VERSION@|$version|" guest/drivers/linux-pvg/package/dkms/dkms.conf > "$src/dkms.conf"
           dkms add -m pvg -v "$version"
           dkms build -m pvg -v "$version" -k "$KERNEL" || {
