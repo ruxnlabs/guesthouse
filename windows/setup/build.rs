@@ -32,11 +32,14 @@ fn windows_only() {
     let mut res = winresource::WindowsResource::new();
     res.set_icon(icon.to_str().expect("icon path"));
     // The UAC prompt names the program by its description.
-    res.set("ProductName", "Guesthouse");
-    res.set("FileDescription", "Guesthouse setup");
+    // The `guest` feature makes the graphics driver's setup for a Windows machine on a Mac
+    // (src/product.rs).
+    let guest = std::env::var_os("CARGO_FEATURE_GUEST").is_some();
+    res.set("ProductName", if guest { "Guesthouse Graphics" } else { "Guesthouse" });
+    res.set("FileDescription", if guest { "Guesthouse Graphics setup" } else { "Guesthouse setup" });
     res.set("CompanyName", "RUXN LLC");
     res.set("LegalCopyright", "Copyright (C) 2026 RUXN LLC and contributors");
-    res.set("OriginalFilename", "guesthouse-setup.exe");
-    res.set("InternalName", "guesthouse-setup");
+    res.set("OriginalFilename", if guest { "guesthouse-guest-setup.exe" } else { "guesthouse-setup.exe" });
+    res.set("InternalName", if guest { "guesthouse-guest-setup" } else { "guesthouse-setup" });
     res.compile().expect("embed the installer's icon");
 }

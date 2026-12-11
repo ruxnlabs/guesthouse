@@ -214,7 +214,7 @@ fn stage2_inner(args: &Args, source: &Path, elevated: bool) -> i32 {
         };
         let outcome = engine::run(&ctx, &facts, &mut emit);
         if outcome.restart_needed {
-            log::say("Windows has to restart before a machine can run");
+            log::say(crate::product::RESTART_LOG);
         }
         return if outcome.ok { EXIT_DONE } else { EXIT_FAILED };
     }

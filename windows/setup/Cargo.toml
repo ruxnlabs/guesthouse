@@ -49,5 +49,10 @@ serde_json = "1"
 # The exe's icon, manifest, and its name in Windows (the UAC prompt shows it).
 winresource = "0.1"
 
+[features]
+# The graphics driver's setup for a Windows machine on a Mac, in place of Guesthouse's for a
+# Windows PC (src/product.rs). The same program with other names, words and files.
+guest = []
+
 [lints]
 workspace = true

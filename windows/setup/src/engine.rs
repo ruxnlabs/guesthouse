@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::archive::{self, Archive};
 use crate::log;
+use crate::product;
 use crate::system::{self, ServiceState};
 
 /// How long the service is given to stop. It asks each running machine to shut down first, which
@@ -137,21 +138,7 @@ pub fn facts(ctx: &Ctx, archive: Option<&Archive>) -> Facts {
     }
 }
 
-/// The app, from the install folder.
-pub const APP_EXE: &str = r"app\guesthouse-app.exe";
-
-/// remoteman's viewer, from the install folder, which the app starts to show a Windows guest's
-/// screen: its release zip unpacked into `viewer\`.
-pub const VIEWER_EXE: &str = r"viewer\remoteman.exe";
-
-/// remoteman's host's installer, from the install folder, as remoteman releases it: the service
-/// runs it in each Windows guest.
-pub const SCREEN_HOST_SETUP: &str = r"screen\remoteman-host-setup.exe";
-
-/// The install folder's folders that hold only this version's files: what an earlier install put
-/// in them and this one doesn't have is deleted, so that an install without the screen leaves no
-/// old remoteman for the service to give a guest.
-const OWN_FOLDERS: [&str; 3] = ["app", "viewer", "screen"];
+pub use crate::product::{APP_EXE, SCREEN_HOST_SETUP, VIEWER_EXE};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepInfo {
@@ -166,15 +153,7 @@ pub fn plan(ctx: &Ctx, facts: &Facts) -> Vec<StepInfo> {
     match ctx.mode {
         Mode::Install => {
             let mut steps = vec![
-                step(
-                    StepId::Stop,
-                    "The running service",
-                    if facts.app_installed {
-                        "Stopped first, with the app, so that their files can be replaced. Each running machine is asked to shut down, which can take a minute"
-                    } else {
-                        "Stopped first, so that its files can be replaced. Each running machine is asked to shut down, which can take a minute"
-                    },
-                ),
+                step(StepId::Stop, product::STOP_TITLE, product::stop_caption(false, facts.app_installed)),
                 step(
                     StepId::Register,
                     "Settings > Apps",
@@ -189,38 +168,22 @@ pub fn plan(ctx: &Ctx, facts: &Facts) -> Vec<StepInfo> {
                         format!("Into {dir}")
                     },
                 ),
-                step(
-                    StepId::Setup,
-                    "Virtual Machine Platform and the service",
-                    "setup.ps1 checks for Windows 11, turns on Virtual Machine Platform if it is off (never Hyper-V), and registers and starts the Guesthouse service",
-                ),
+                step(StepId::Setup, product::SETUP_TITLE, product::SETUP_CAPTION),
             ];
             if facts.has_app {
-                steps.push(step(StepId::App, "Guesthouse app", "A shortcut in Start"));
+                steps.push(step(StepId::App, product::APP_TITLE, "A shortcut in Start"));
             } else if facts.app_installed {
                 steps.push(step(
                     StepId::App,
-                    "Guesthouse app",
+                    product::APP_TITLE,
                     "The earlier one's shortcut in Start, taken away",
                 ));
             }
             steps
         }
         Mode::Uninstall => vec![
-            step(
-                StepId::Stop,
-                "The running service",
-                "Stopped, with the app if it is open. Each running machine is asked to shut down, which can take a minute",
-            ),
-            step(
-                StepId::Unsetup,
-                "The service",
-                if ctx.delete_machines {
-                    "setup.ps1 removes the service, and deletes your machines too, as you chose"
-                } else {
-                    "setup.ps1 removes the service. Your machines are not touched"
-                },
-            ),
+            step(StepId::Stop, product::STOP_TITLE, product::stop_caption(true, facts.app_installed)),
+            step(StepId::Unsetup, product::UNSETUP_TITLE, product::unsetup_caption(ctx.delete_machines)),
             step(StepId::Delete, "Files", &format!("{dir}, deleted")),
             step(StepId::Entries, "Settings > Apps", "The entry and the shortcut in Start, removed"),
         ],
@@ -267,8 +230,9 @@ type StepResult = Result<(String, Option<String>), String>;
 pub fn run(ctx: &Ctx, facts: &Facts, emit: &mut dyn FnMut(Event)) -> Outcome {
     let steps = plan(ctx, facts);
     log::say(&format!(
-        "{} Guesthouse {}{} ({})",
+        "{} {} {}{} ({})",
         if ctx.mode == Mode::Install { "installing" } else { "uninstalling" },
+        product::NAME,
         facts.version,
         if ctx.dry_run { ", DRY RUN: nothing is changed" } else { "" },
         ctx.dir.display()
@@ -381,33 +345,34 @@ impl Run<'_> {
             && build < FIRST_WINDOWS_11
         {
             return Err(format!(
-                "Guesthouse needs Windows 11 (this is build {build}; Windows 11 starts at {FIRST_WINDOWS_11}). Nothing was changed"
+                "{} needs Windows 11 (this is build {build}; Windows 11 starts at {FIRST_WINDOWS_11}). Nothing was changed",
+                product::NAME
             ));
         }
         let dir = self.ctx.real_dir.clone();
         let mut stopped = Vec::new();
-        match system::service_state(system::SERVICE) {
-            ServiceState::Missing | ServiceState::Stopped => {}
-            _ => {
-                if self.ctx.dry_run {
-                    self.would(&format!("stop the service \"{}\" (it is running)", system::SERVICE));
-                } else {
-                    self.detail(
-                        StepId::Stop,
-                        "Waiting for the service to stop: it asks each running machine to shut down first",
-                    );
-                    system::stop_service(system::SERVICE, SERVICE_STOP_WAIT).map_err(|e| {
-                        format!("{e}. A machine may still be shutting down. Shut the machines down, or wait a little, and try again")
-                    })?;
+        if let Some(service) = product::SERVICE {
+            match system::service_state(service) {
+                ServiceState::Missing | ServiceState::Stopped => {}
+                _ => {
+                    if self.ctx.dry_run {
+                        self.would(&format!("stop the service \"{service}\" (it is running)"));
+                    } else {
+                        self.detail(StepId::Stop, product::STOP_WAIT);
+                        system::stop_service(service, SERVICE_STOP_WAIT)
+                            .map_err(|e| format!("{e}. {}", product::STOP_REFUSED))?;
+                    }
+                    stopped.push("the service");
                 }
-                stopped.push("the service");
             }
         }
         if self.end(&dir.join(APP_EXE))? > 0 {
-            stopped.push("the Guesthouse app");
+            stopped.push(product::APP_NAME);
         }
-        if self.end(&dir.join(VIEWER_EXE))? > 0 {
-            stopped.push("remoteman's viewer");
+        for (exe, name) in product::ALSO_ENDED {
+            if self.end(&dir.join(exe))? > 0 {
+                stopped.push(name);
+            }
         }
         Ok(match stopped.as_slice() {
             [] => ("Not running".into(), None),
@@ -433,7 +398,7 @@ impl Run<'_> {
         // rest of the install folder is left).
         let keep: std::collections::HashSet<String> =
             archive.index.payload.iter().map(|e| e.path.to_lowercase()).collect();
-        for folder in OWN_FOLDERS {
+        for folder in product::OWN_FOLDERS {
             let own = dir.join(folder);
             if !own.exists() {
                 continue;
@@ -490,7 +455,7 @@ impl Run<'_> {
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         log::also(Some(dir.join("setup.log")));
         self.setup_log = true;
-        log::say(&format!("Guesthouse setup {} into {}", archive.index.version, dir.display()));
+        log::say(&format!("{} setup {} into {}", product::NAME, archive.index.version, dir.display()));
         let written = dir.join("uninstall.exe");
         archive.write_uninstaller(&written).map_err(|e| format!("{}: {e}", written.display()))?;
         let check = Archive::open(&written).map_err(|e| format!("the uninstaller: {e}"))?;
@@ -510,7 +475,7 @@ impl Run<'_> {
         let size_kb = (payload + std::fs::metadata(&written).map(|m| m.len()).unwrap_or(0)) / 1024;
         let uninstaller = real.join("uninstall.exe");
         let strings = [
-            ("DisplayName", "Guesthouse".to_string()),
+            ("DisplayName", product::NAME.to_string()),
             ("DisplayVersion", self.facts.version.clone()),
             ("Publisher", "RUXN LLC".to_string()),
             ("DisplayIcon", format!("{},0", uninstaller.display())),
@@ -554,7 +519,7 @@ impl Run<'_> {
             script.to_string_lossy().into_owned(),
             verb.to_string(),
         ];
-        let delete_machines = verb == "uninstall" && self.ctx.delete_machines;
+        let delete_machines = product::KEEPS_MACHINES && verb == "uninstall" && self.ctx.delete_machines;
         if delete_machines {
             args.push("-DeleteMachines".into());
         }
@@ -571,12 +536,9 @@ impl Run<'_> {
             // What setup.ps1 would write, so that the page shows lines as it does.
             if self.ctx.dir.exists() {
                 let lines = if verb == "install" {
-                    [
-                        "(dry run) setup.ps1 would run here",
-                        "(dry run) Windows 11 and Virtual Machine Platform checked, the service registered and started",
-                    ]
+                    ["(dry run) setup.ps1 would run here", product::DRY_INSTALL]
                 } else {
-                    ["(dry run) setup.ps1 would run here", "(dry run) the service stopped and removed"]
+                    ["(dry run) setup.ps1 would run here", product::DRY_UNINSTALL]
                 };
                 for line in lines {
                     std::thread::sleep(Duration::from_millis(700));
@@ -673,13 +635,7 @@ impl Run<'_> {
         }
         if code == EXIT_RESTART_NEEDED && verb == "install" {
             self.restart_needed = true;
-            return Ok((
-                word.into(),
-                Some(
-                    "Virtual Machine Platform is on now. Windows has to restart before a machine can run"
-                        .into(),
-                ),
-            ));
+            return Ok((word.into(), Some(product::RESTART_DETAIL.into())));
         }
         // Without one (PowerShell couldn't run the script at all: blocked, or not valid), what
         // PowerShell said.
@@ -704,12 +660,8 @@ impl Run<'_> {
                     self.would(&format!("make the shortcut {} to {}", link.display(), exe.display()));
                 }
             } else if let Some(link) = &link {
-                system::make_shortcut(
-                    link,
-                    &exe,
-                    "Guesthouse: Windows and Linux machines with your graphics card",
-                )
-                .map_err(|e| format!("{}: {e}", link.display()))?;
+                system::make_shortcut(link, &exe, product::SHORTCUT_ABOUT)
+                    .map_err(|e| format!("{}: {e}", link.display()))?;
             }
             Ok(("Added".into(), None))
         } else {

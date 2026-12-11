@@ -50,6 +50,8 @@ mod launch;
 #[cfg(windows)]
 mod log;
 #[cfg(windows)]
+mod product;
+#[cfg(windows)]
 mod system;
 #[cfg(windows)]
 mod ui;

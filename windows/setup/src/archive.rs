@@ -104,7 +104,7 @@ impl Archive {
 
     /// Whether the files to install have Guesthouse (`app\`).
     pub fn has_app(&self) -> bool {
-        self.index.payload.iter().any(|e| e.path.eq_ignore_ascii_case(r"app\guesthouse-app.exe"))
+        self.index.payload.iter().any(|e| e.path.eq_ignore_ascii_case(crate::product::APP_EXE))
     }
 
     /// Whether they have remoteman, for a Windows guest's screen: its host's installer, which the
