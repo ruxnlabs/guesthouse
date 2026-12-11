@@ -2,7 +2,7 @@
 
 A Windows guest with GPU-PV can be an ordinary Proxmox VM. `qm` starts and stops it, Proxmox Backup Server backs it up, and its disks, network and USB devices are Proxmox's. It takes three things: a `pve-qemu-kvm` built with the GPU-PV devices, the daemon running beside each VM, and the GPU's words in the VM's config.
 
-A tester has run this on one host since 20 November 2026. This page says what ran there, with the versions. Anything it doesn't name hasn't been tried.
+A tester has run this on one host since 20 November 2026. The runs below say what worked there and with which versions. The walkthrough for the planned assistant is under [the one line](#the-one-line).
 
 ## What it ran on
 
@@ -16,15 +16,30 @@ A tester has run this on one host since 20 November 2026. This page says what ra
 
 The six patches in those packages are the `hw/hyperv` commits of `qemu/qemu-gpupv.patch` from 0.7.0. They're the same in 0.7.5. The first day ran on an earlier build with the same six patches, `11.1.3-2+virgl1+gpupv1`, which differed only in being built against virglrenderer 1.3.0 instead of Debian's 1.1.0. The table under [what ran](#what-ran) says which build each part ran on, where "both" means the two 11.1.3-2 builds. On `11.1.3-4+gpupv1` so far: both VMs started and stopped with `qm`, side by side, and its last row.
 
+On 10 December an existing Windows 11 VM on that 780M ran with `guesthouse=0.19.1-1` and `pve-qemu-kvm=11.1.3-4+gpupv3` from `testing`. The packages were put in by hand and the VM used an earlier copy of the hookscript. The guest agent answered, Direct3D 11 and 12, Vulkan and OpenGL found the card, and `qm shutdown` stopped the daemon and cleared its memory files. The [test report](https://github.com/ruxnlabs/guesthouse/issues/826#issuecomment-7596111353) is for that pair.
+
 ## The one line
 
-As root on the host:
+Run this as root at a terminal on a single Proxmox VE 9 host on amd64. It takes the same line for every card the setup can use. The card stays with its host driver so Guesthouse can share it.
 
 ```sh
 curl -fsSL https://pkg.ruxn.com/proxmox-setup.sh | sh
 ```
 
 It adds [the repository](#the-repository) below, with its key checked against the fingerprint, installs the package `guesthouse-pve` from there, and nothing else. Then it runs `guesthouse-pve check`, which changes nothing, and names what comes next: [`host`](#setting-a-host-up), [`qemu`](#putting-its-pve-qemu-kvm-in), the reboot `host` asks for, and [`vm new`](#making-a-vm). Each of those shows its plan with how to undo each step, and asks first.
+
+### The planned assistant
+
+When the installed package has `guesthouse-pve setup` and there's a terminal, the one line will start it. You can run `guesthouse-pve setup` yourself too. Without a terminal or with an older package it will print the check and next commands as above. Add `-s -- --check-only` after `sh` to install the package and run the check without starting setup.
+
+1. Have a Windows 11 x64 ISO on the host and a Windows licence for the guest. The ISO is on [Microsoft's Windows 11 download page](https://www.microsoft.com/en-us/software-download/windows11). Bring the Windows driver installer for the card and release of Guesthouse you're using, as [card support](card-support.md) says. Get it from [AMD](https://www.amd.com/en/support/download/drivers.html), [NVIDIA](https://www.nvidia.com/en-us/drivers/) or [Intel](https://www.intel.com/content/www/us/en/download-center/home.html) and give setup its path on the host. A Windows installer supplies the guest's driver. The host needs its own working Linux driver first.
+2. Setup will show the cards the host can use. With one it can offer that card. With more than one, pick the card by its model and full PCI address, such as `0000:03:00.0`. Use the same address with `--card` by hand. A card bound to `vfio-pci` needs its host driver back before it can be shared. The 780M has run here, and there's an earlier report of an RX 6800 XT set up by hand. NVIDIA on Proxmox is still to be tried. Intel is experimental and can hang the host.
+3. Read the plan before saying yes. It will cover the package sources, Guesthouse's user, QEMU and the new VM. If Landlock has to be added to the kernel's line, setup will ask about a reboot and default to waiting. After reboot, run the same one line again, or `guesthouse-pve setup` at the terminal. It will read the saved plan and pick up where it left off, once Landlock is running.
+4. Once Windows is up, use the Remote Desktop address setup prints. With the default NAT network that's a port on the host's loopback, for example `127.0.0.1:3389`. From another computer run `ssh -N -L 13389:127.0.0.1:3389 root@PVE-HOST`, using the port it printed in place of `3389`, then connect your Remote Desktop client to `127.0.0.1:13389` and sign in to Windows. The Proxmox console can go black after the boot as Windows draws on Guesthouse's display. On a bridge, see [Remote Desktop on a bridge](#things-to-know).
+
+The planned command for making the same VM by hand is `guesthouse-pve vm new NAME --vmid ID --iso WINDOWS.iso --card PCI --driver PATH`. For AMD, the existing `--amd-driver PATH` will still work in place of `--driver PATH`. The published bootstrap and the commands below describe the steps available before the assistant is released.
+
+### The package and repository
 
 It takes `stable`, or `testing` with `curl -fsSL https://pkg.ruxn.com/proxmox-setup.sh | sh -s -- --suite testing`. It reads the suite's index first, and changes nothing when the suite has no `guesthouse-pve` yet, as `stable` hasn't until a set with it has run on a card. It writes the source and the pin that `host` writes, in the same files, so `host` and `qemu` find them and add nothing twice: the pin keeps the repository's `pve-qemu-kvm` out at -1, so `apt upgrade` leaves Proxmox's until `qemu` asks for the GPU-PV one, also when no other source has `pve-qemu-kvm`, as on a fresh host with only Proxmox's enterprise repository and no subscription. Then it says that Proxmox's own updates don't come either, and that `host --no-subscription` puts that right. Guesthouse itself comes with `host`. A source or a pin that's there already stays as it is, and so does the suite the source names, but `host`'s pin from before, at 100, which it puts anew. A key file with Guesthouse's key alone stays, and one with more keys, or another, is fetched anew. Another file that names the repository, as with another suite or its own `Signed-By`, stops it before anything changes: two would give apt two suites, or stop apt altogether. `apt-get update` reads only the repository's file, so another source that fails, as Proxmox's enterprise repository does without a subscription, doesn't stop it. Then `apt-get install --no-remove --no-install-recommends guesthouse-pve`. It stops with nothing changed when it isn't run as root, or not on Proxmox VE 9 on amd64, when there's no `gpg` to check the key with, or when the key isn't the one with that fingerprint alone. What it changed goes in `/var/log/guesthouse-pve.log`, with `host`'s. Nothing runs until its last line, so a download that gets cut off does nothing.
 
@@ -307,9 +322,10 @@ From amdgpu's counts in fdinfo, the two Windows guests had 49 % and 47 % of the 
 ## Not tried
 
 - `hookscript.sh` itself at a reboot of the host, and for a backup. Both ran with the hookscript it was written from.
-- `qemu` on a Proxmox host, and a VM with the GPU on a build from the repository.
+- A run from the published one line through the packaged assistant to a new VM on a fresh host.
+- The `qemu` command with the release packages on a Proxmox host. The 10 December repository build was put in by hand.
 - `setup-vm.sh` for more than one VM, and for a VM that isn't a copy of a Guesthouse machine.
-- NVIDIA and Intel cards, and AMD cards other than the 780M.
+- GPU-PV on Proxmox with an NVIDIA or Intel card.
 - Live migration, HA and clusters, snapshots with or without RAM, suspend to disk, memory hotplug and the balloon.
 - Linux guests this way.
 - A release's daemon between 0.7.1 and 0.7.4, and any `pve-qemu-kvm` other than the ones above.
