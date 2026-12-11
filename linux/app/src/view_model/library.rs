@@ -56,13 +56,13 @@ pub fn machine_vm(app: &App, entry: &Entry) -> MachineVm {
         compute_summary: format!("{} cores, {} GiB", machine.cores, machine.ram_gib),
         compute_detail: machine.kind_name().to_owned(),
         network_summary: network(machine).to_owned(),
-        network_detail: String::new(),
+        network_detail: network_detail(machine),
         access_summary: if entry.open.is_empty() {
             "Screen".to_owned()
         } else {
             format!("{} app windows open", entry.open.iter().map(|program| program.windows).sum::<u32>())
         },
-        access_detail: String::new(),
+        access_detail: shared(machine),
         install_step: (status.state == State::Installing && !status.step.is_empty())
             .then(|| status.step.clone()),
         preview_image: entry.picture.as_ref().map(|(_, image)| image.clone()),
@@ -151,6 +151,59 @@ fn network(machine: &Machine) -> &'static str {
         Mode::None => "Off",
         Mode::Bridged => "Bridged",
         Mode::Nat => "Shared",
+    }
+}
+
+/// Under the network's name: where it goes if that is not plain, and the forwards a program on this PC
+/// can use. With neither, which card the guest sees. All as saved: what a running machine really
+/// has is the Network page's to say.
+fn network_detail(machine: &Machine) -> String {
+    use guesthouse_app_core::network::Mode;
+    let nat = machine.network_mode == Mode::Nat && machine.kind != Kind::Linux;
+    let mut parts = Vec::new();
+    match machine.network_mode {
+        _ if machine.kind == Kind::Linux => {}
+        Mode::None => parts.push("No internet".to_owned()),
+        Mode::Bridged => parts.push(format!("On {}", machine.bridge)),
+        Mode::Nat if !machine.only_through.is_empty() => {
+            parts.push(format!("Only through {}", machine.only_through));
+        }
+        Mode::Nat => {}
+    }
+    match machine.forwards.len() {
+        _ if !nat => {}
+        0 => {}
+        1 => parts.push("1 port forward".to_owned()),
+        many => parts.push(format!("{many} port forwards")),
+    }
+    if parts.is_empty() {
+        let virtio = machine.virtio_net || machine.kind == Kind::Linux || machine.macos();
+        parts.push(if virtio { "virtio network card" } else { "Intel network card" }.to_owned());
+    }
+    parts.join(", ")
+}
+
+/// Under Access: what this PC shares with the guest, as the Sharing and Storage pages have it set.
+fn shared(machine: &Machine) -> String {
+    let mut things = Vec::new();
+    if machine.kind == Kind::Windows && machine.clipboard {
+        things.push("the clipboard".to_owned());
+    }
+    if machine.kind != Kind::Linux {
+        if !machine.share.is_empty() {
+            things.push("a folder".to_owned());
+        }
+        match machine.drives.len() {
+            _ if machine.android() => {}
+            0 => {}
+            1 => things.push("1 drive".to_owned()),
+            many => things.push(format!("{many} drives")),
+        }
+    }
+    match things.as_slice() {
+        [] => "Nothing shared".to_owned(),
+        [one] => format!("Shares {one}"),
+        [first @ .., last] => format!("Shares {} and {last}", first.join(", ")),
     }
 }
 

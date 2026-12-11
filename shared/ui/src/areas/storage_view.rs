@@ -278,10 +278,9 @@ fn snapshots_card(
         card = card.child(row_with_info(words, switch.into_any_element(), open, cx));
     }
     match &snaps.snapshots {
-        None => card = card.child(setting_row("Reading the disk", "", div().into_any_element(), cx.p)),
-        Some(list) if list.is_empty() => {
-            card = card.child(setting_row("None yet", "", div().into_any_element(), cx.p));
-        }
+        // One line each, not a row: a row keeps room for a subtitle and a control these don't have.
+        None => card = card.children(why(&Some("Reading the disk".to_owned()), cx)),
+        Some(list) if list.is_empty() => card = card.children(why(&Some("None yet".to_owned()), cx)),
         Some(list) => {
             for (n, snap) in list.iter().enumerate() {
                 let back = button(

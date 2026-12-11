@@ -213,7 +213,7 @@ pub fn render_overview(
                 .id("activity-log-scroll")
                 .w_full()
                 .min_w_0()
-                .h(px(200.0))
+                .max_h(px(200.0))
                 .overflow_y_scroll()
                 .overflow_x_hidden()
                 .rounded(px(8.0))

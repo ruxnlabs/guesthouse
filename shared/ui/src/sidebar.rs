@@ -18,6 +18,7 @@ pub fn render_sidebar(
 ) -> Div {
     let running = model.running_count();
     let e_new = emit_clone();
+    let host_menu = model.areas.dialogs.menu;
     let e_settings = emit_clone();
     let e_report = emit_clone();
 
@@ -187,12 +188,14 @@ pub fn render_sidebar(
                 .flex()
                 .items_center()
                 .justify_between()
+                // The host's main menu (the Linux app's) has both, and it is there with the sidebar
+                // folded too: one place for them, and the pill keeps its side.
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(10.0))
-                        .child(
+                        .children((!host_menu).then(|| {
                             div()
                                 .id("sidebar-settings")
                                 .cursor(CursorStyle::PointingHand)
@@ -200,9 +203,9 @@ pub fn render_sidebar(
                                 .text_color(p.subtext)
                                 .hover(|s| s.text_color(p.text))
                                 .on_click(move |_, w, cx| e_settings(UiAction::OpenSettings, w, cx))
-                                .child("Settings"),
-                        )
-                        .child(
+                                .child("Settings")
+                        }))
+                        .children((!host_menu).then(|| {
                             div()
                                 .id("sidebar-report")
                                 .cursor(CursorStyle::PointingHand)
@@ -210,8 +213,8 @@ pub fn render_sidebar(
                                 .text_color(p.subtext)
                                 .hover(|s| s.text_color(p.text))
                                 .on_click(move |_, w, cx| e_report(UiAction::OpenReport, w, cx))
-                                .child("Report"),
-                        ),
+                                .child("Report")
+                        })),
                 )
                 .children(service.map(|(svc_color, svc_text)| {
                     div()
