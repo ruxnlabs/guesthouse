@@ -37,7 +37,9 @@
 #      licences: see -DisplayDriver),
 #      guest\guesthouse-guest-share.exe and guest\winfsp.msi (as it is) with guest\WinFsp-License.txt
 #      (what the service gives a guest with a shared folder), and WinFsp's licence in THIRD-PARTY.md;
-# 5. builds the installer (windows\setup) and packs the payload into it (guesthouse-setup --pack).
+# 5. builds the installer (windows\setup), makes the uninstaller into the payload as uninstall.exe
+#    (guesthouse-setup --pack --uninstaller) unless one is there, and packs the payload into it
+#    (guesthouse-setup --pack).
 #    It's the out folder's guesthouse-setup-VERSION.exe (VERSION is the Windows host's, from
 #    windows\version.txt, unless -Version says otherwise), with guesthouse-setup-VERSION.exe.sha256
 #    beside it ("<hex>  <file>"): the two files to publish.
@@ -419,6 +421,15 @@ try {
 
     $setup = Join-Path $Out "guesthouse-setup-$Version.exe"
     $exe = Join-Path $release 'guesthouse-setup.exe'
+    # The uninstaller, made here and not at the install, so that a build which signs the payload's
+    # files signs it too and packs again with -Payload: it goes over the one the setup writes as it
+    # installs, which no signature covers. One that is there already (signed) is kept.
+    $uninstaller = Join-Path $Payload 'uninstall.exe'
+    if (-not (Test-Path -LiteralPath $uninstaller)) {
+        $p = Start-Process -FilePath $exe -ArgumentList @('--pack', '--uninstaller', '--version', $Version, '--out', "`"$uninstaller`"") `
+            -NoNewWindow -Wait -PassThru -RedirectStandardOutput (Join-Path $Out 'pack-uninstaller.txt')
+        if ($p.ExitCode -ne 0) { throw "making the uninstaller failed ($($p.ExitCode))" }
+    }
     $report = Join-Path $Out 'pack.txt'
     # The installer is a windowed program: started this way so that it is waited for.
     $p = Start-Process -FilePath $exe -ArgumentList @('--pack', '--payload', "`"$Payload`"", '--version', $Version, '--out', "`"$setup`"") `

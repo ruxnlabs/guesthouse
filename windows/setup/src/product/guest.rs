@@ -29,7 +29,7 @@ pub const SCREEN_HOST_SETUP: &str = r"screen\remoteman-host-setup.exe";
 /// is ended before its file is replaced, and setup.ps1 starts it again.
 pub const ALSO_ENDED: &[(&str, &str)] = &[("GuesthouseResize.exe", "the display helper")];
 /// The install folder's folders that hold only this version's files.
-pub const OWN_FOLDERS: &[&str] = &["driver", "Kosmodrom"];
+pub const OWN_FOLDERS: &[&str] = &["driver", "Kosmodrom", "media"];
 
 /// It keeps nothing of the person's.
 pub const KEEPS_MACHINES: bool = false;

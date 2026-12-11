@@ -25,7 +25,11 @@ use std::process::ExitCode;
 /// Where `sign-driver` reads the key's private half.
 const KEY_VARIABLE: &str = "GUESTHOUSE_RELEASE_KEY";
 /// The manifests it signs, by name.
-const MANIFESTS: [&str; 2] = ["guesthouse-windows-driver-latest.json", "guesthouse-linux-driver-latest.json"];
+const MANIFESTS: [&str; 3] = [
+    "guesthouse-windows-driver-latest.json",
+    "guesthouse-windows-setup-latest.json",
+    "guesthouse-linux-driver-latest.json",
+];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
