@@ -14,11 +14,7 @@ const ENTRY_SIZE: usize = 0x214;
 // Within an entry.
 const LOGICAL_HANDLE: usize = 0x000;
 const GPU_IDS: usize = 0x004;
-const SUBDEVICES: usize = 0x104;
 const GPU_COUNT: usize = 0x204;
-/// Logical GPUs with the same key are one SLI group.
-const GROUP_KEY: usize = 0x208;
-const VALID: usize = 0x20C;
 const KIND: usize = 0x210;
 /// A GPU under the display driver, as the GPU list says too.
 const KIND_DISPLAY_DRIVER: u32 = 1;
@@ -45,10 +41,7 @@ pub(super) fn list(gpu_id: u32, data: &mut [u8]) {
     put(data, COUNT, 1);
     put(data, entry + LOGICAL_HANDLE, logical_handle(gpu_id));
     put(data, entry + GPU_IDS, gpu_id);
-    put(data, entry + SUBDEVICES, 0);
     data[entry + GPU_COUNT] = 1;
-    put(data, entry + GROUP_KEY, gpu_id);
-    data[entry + VALID] = 1;
     put(data, entry + KIND, KIND_DISPLAY_DRIVER);
 }
 
@@ -72,15 +65,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_list_has_one_valid_logical_gpu_of_this_card() {
+    fn the_list_has_one_logical_gpu_of_this_card() {
         let mut data = vec![0; ENTRIES + ENTRY_SIZE * 2];
         list(0x100, &mut data);
         assert_eq!(get(&data, COUNT), Some(1));
         assert_eq!(get(&data, ENTRIES), Some(0xAA00_0100));
         assert_eq!(get(&data, ENTRIES + GPU_IDS), Some(0x100));
         assert_eq!(data[ENTRIES + GPU_COUNT], 1);
-        assert_eq!(data[ENTRIES + VALID], 1);
         assert_eq!(get(&data, ENTRIES + KIND), Some(KIND_DISPLAY_DRIVER));
+    }
+
+    #[test]
+    fn nothing_else_of_the_entry_is_written() {
+        let mut data = vec![0; ENTRIES + ENTRY_SIZE];
+        list(0x100, &mut data);
+        let written = [LOGICAL_HANDLE, GPU_IDS, GPU_COUNT, KIND];
+        for at in (0..ENTRY_SIZE).step_by(4) {
+            if !written.contains(&at) {
+                assert_eq!(get(&data, ENTRIES + at), Some(0), "entry + {at:#x}");
+            }
+        }
     }
 
     #[test]
