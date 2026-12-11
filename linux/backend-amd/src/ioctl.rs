@@ -82,6 +82,10 @@ pub mod call {
     pub fn cs() -> u64 {
         number(IOCTL_READ_WRITE, DRM_COMMAND_BASE + DRM_AMDGPU_CS, 24)
     }
+    /// DRM's own VERSION call, number zero.
+    pub fn version() -> u64 {
+        number(IOCTL_READ_WRITE, 0, 64)
+    }
     pub fn info() -> u64 {
         number(IOCTL_WRITE, DRM_COMMAND_BASE + DRM_AMDGPU_INFO, 32)
     }

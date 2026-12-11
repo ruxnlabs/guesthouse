@@ -558,7 +558,15 @@ impl SpaceVm {
 
     /// Sends command buffers already mapped here to run in order on the engine family `ip_type`,
     /// and doesn't wait for them. The last is the fence writer in `slot`, which writes `fence`.
-    pub fn send(&mut self, ip_type: u32, ibs: &[Ib], slot: usize, fence: GuestFence) -> io::Result<()> {
+    /// `compute` are buffers of the same work for the compute engine, which runs them alongside.
+    pub fn send(
+        &mut self,
+        ip_type: u32,
+        ibs: &[Ib],
+        compute: &[Ib],
+        slot: usize,
+        fence: GuestFence,
+    ) -> io::Result<()> {
         only_copies_for_the_video_ring(ip_type, ibs)?;
         if self.fence_ibs.is_none() {
             return Err(io::Error::other("no fence writers were made here"));
@@ -579,7 +587,15 @@ impl SpaceVm {
         let stamped = with_clock_notes(ibs, slot);
         let list = self.buffer_list(&buffers)?;
         let submitted = self.contexts.submit(&self.file, ip_type, Some(fence.queue), |context| {
-            submit::submit_all(&self.file, context, ip_type, &stamped, &buffers, list, &retired).map(|_| ())
+            if compute.is_empty() {
+                submit::submit_all(&self.file, context, ip_type, &stamped, &buffers, list, &retired)
+                    .map(|_| ())
+            } else {
+                submit::submit_with_compute(
+                    &self.file, context, compute, ip_type, &stamped, &buffers, list, &retired,
+                )
+                .map(|_| ())
+            }
         });
         match submitted {
             Ok(_) => {

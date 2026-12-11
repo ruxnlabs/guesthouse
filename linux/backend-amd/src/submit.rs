@@ -12,6 +12,7 @@
 //! submission names the buffers it may use in a `BO_HANDLES` chunk, which makes amdgpu bring them in
 //! first and keep them in until the work retires.
 
+use crate::info::HW_IP_COMPUTE;
 use crate::ioctl::{self, call, get32, get64, put32, put64};
 use crate::memory::GemHandle;
 use std::io;
@@ -355,11 +356,45 @@ pub fn submit_after(
     after: &[Syncobj],
     signal: &Syncobj,
 ) -> io::Result<u64> {
+    let parts: Vec<(u32, Ib)> = ibs.iter().map(|&ib| (ip_type, ib)).collect();
+    submit_parts(file, context, &parts, buffers, list, after, signal)
+}
+
+/// Submits `ibs` for the engine family `ip_type` with `compute` for the compute engine, as one piece
+/// of work the kernel starts on both engines together (amdgpu's gang submit, kernel 6.2 on). The
+/// compute buffers go first, as the kernel takes the engine of the last buffer for the one whose
+/// end `signal` reports.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_with_compute(
+    file: &impl AsRawFd,
+    context: &Context,
+    compute: &[Ib],
+    ip_type: u32,
+    ibs: &[Ib],
+    buffers: &[GemHandle],
+    list: Option<u64>,
+    signal: &Syncobj,
+) -> io::Result<u64> {
+    let compute = compute.iter().map(|&ib| (HW_IP_COMPUTE, ib));
+    let parts: Vec<(u32, Ib)> = compute.chain(ibs.iter().map(|&ib| (ip_type, ib))).collect();
+    submit_parts(file, context, &parts, buffers, list, &[], signal)
+}
+
+/// The CS call: each IB with its engine family, in the order given.
+fn submit_parts(
+    file: &impl AsRawFd,
+    context: &Context,
+    ibs: &[(u32, Ib)],
+    buffers: &[GemHandle],
+    list: Option<u64>,
+    after: &[Syncobj],
+    signal: &Syncobj,
+) -> io::Result<u64> {
     let mut ib_chunks = vec![[0u8; IB_CHUNK_SIZE]; ibs.len()];
-    for (chunk, ib) in ib_chunks.iter_mut().zip(ibs) {
+    for (chunk, (ip_type, ib)) in ib_chunks.iter_mut().zip(ibs) {
         put64(chunk, IB_VA_START, ib.address);
         put32(chunk, IB_BYTES, ib.bytes);
-        put32(chunk, IB_IP_TYPE, ip_type);
+        put32(chunk, IB_IP_TYPE, *ip_type);
         put32(chunk, IB_IP_INSTANCE, 0);
         put32(chunk, IB_RING, 0);
     }

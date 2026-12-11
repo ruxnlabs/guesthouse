@@ -127,6 +127,10 @@ const HW_IP_DISCOVERY_VERSION: usize = 28;
 // drm_amdgpu_info_firmware, the 8-byte reply.
 const FIRMWARE_REPLY_SIZE: usize = 8;
 const FIRMWARE_VERSION: usize = 0;
+const FIRMWARE_FEATURE: usize = 4;
+
+/// struct drm_version: three ints, then three length and pointer pairs.
+const DRM_VERSION_SIZE: usize = 64;
 
 const SUBSYSTEM_VENDOR_FILE: &str = "subsystem_vendor";
 const SUBSYSTEM_DEVICE_FILE: &str = "subsystem_device";
@@ -165,6 +169,8 @@ pub struct DeviceInfo {
     pub video_version: (u32, u32),
     /// How each engine family wants its command buffers aligned.
     pub ib_alignment: IbAlignments,
+    /// amdgpu's own version, major and minor, which says what its calls take. Zero if it wouldn't say.
+    pub driver_version: (u32, u32),
     /// The rest of what the card reports, which the guest's adapter block is built from.
     pub details: CardDetails,
 }
@@ -217,6 +223,8 @@ pub struct CardDetails {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Firmware {
     pub me: u32,
+    /// The ME firmware's feature version, a second number that some firmware limits go by.
+    pub me_feature: u32,
     pub pfp: u32,
     pub ce: u32,
     pub rlc: u32,
@@ -332,8 +340,8 @@ fn query_hw_ip_count(file: &impl AsRawFd, ip_type: u32) -> io::Result<u32> {
     Ok(u32::from_le_bytes(reply))
 }
 
-/// A firmware's version, or zero if the card has none of that kind.
-fn query_firmware(file: &impl AsRawFd, kind: u32, index: u32) -> u32 {
+/// A firmware's version and feature version, or zeros if the card has none of that kind.
+fn query_firmware_both(file: &impl AsRawFd, kind: u32, index: u32) -> (u32, u32) {
     let mut request = [0u8; INFO_REQUEST_SIZE];
     let mut reply = [0u8; FIRMWARE_REPLY_SIZE];
     put64(&mut request, INFO_RETURN_POINTER, reply.as_mut_ptr() as u64);
@@ -342,8 +350,22 @@ fn query_firmware(file: &impl AsRawFd, kind: u32, index: u32) -> u32 {
     put32(&mut request, INFO_FW_TYPE, kind);
     put32(&mut request, INFO_FW_INDEX, index);
     match ioctl::drm_ioctl(file, call::info(), &mut request) {
-        Ok(()) => get32(&reply, FIRMWARE_VERSION),
-        Err(_) => 0,
+        Ok(()) => (get32(&reply, FIRMWARE_VERSION), get32(&reply, FIRMWARE_FEATURE)),
+        Err(_) => (0, 0),
+    }
+}
+
+/// A firmware's version, or zero if the card has none of that kind.
+fn query_firmware(file: &impl AsRawFd, kind: u32, index: u32) -> u32 {
+    query_firmware_both(file, kind, index).0
+}
+
+/// The kernel driver's version, major and minor, from DRM's VERSION call asked for no strings.
+fn read_driver_version(file: &impl AsRawFd) -> (u32, u32) {
+    let mut request = [0u8; DRM_VERSION_SIZE];
+    match ioctl::drm_ioctl(file, call::version(), &mut request) {
+        Ok(()) => (get32(&request, 0), get32(&request, 4)),
+        Err(_) => (0, 0),
     }
 }
 
@@ -364,6 +386,7 @@ fn read_register(file: &impl AsRawFd, register: u32) -> Option<u32> {
 fn read_firmware(file: &impl AsRawFd) -> Firmware {
     Firmware {
         me: query_firmware(file, FW_GFX_ME, 0),
+        me_feature: query_firmware_both(file, FW_GFX_ME, 0).1,
         pfp: query_firmware(file, FW_GFX_PFP, 0),
         ce: query_firmware(file, FW_GFX_CE, 0),
         rlc: query_firmware(file, FW_GFX_RLC, 0),
@@ -476,6 +499,7 @@ pub fn read_device_info(file: &impl AsRawFd, device_folder: Option<&Path>) -> io
         device_id: get32(&dev, DEV_DEVICE_ID) as u16,
         pci_revision: get32(&dev, DEV_PCI_REV) as u8,
         family: get32(&dev, DEV_FAMILY),
+        driver_version: read_driver_version(file),
         active_compute_units: get32(&dev, DEV_CU_ACTIVE),
         is_apu: get64(&dev, DEV_IDS_FLAGS) & IDS_FLAGS_FUSION != 0,
         vram_type: get32(&dev, DEV_VRAM_TYPE),
