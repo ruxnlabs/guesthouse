@@ -46,7 +46,7 @@ jobs:
       - name: Build libkosm_host
         run: sh mac/build-kosm-host.sh
       - name: Install what QEMU's build needs
-        run: brew install glib pixman libslirp ninja pkgconf lld
+        run: brew install glib pixman libslirp libusb ninja pkgconf lld
       - name: Build QEMU
         run: sh qemu/mac/build.sh
       - name: Build the framebuffer ROM

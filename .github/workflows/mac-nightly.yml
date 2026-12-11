@@ -93,13 +93,13 @@ jobs:
       - name: Use Xcode 27.2
         run: sudo xcode-select -s "$XCODE"
       - name: Install what QEMU's build needs
-        run: brew install glib pixman libslirp ninja pkgconf lld
+        run: brew install glib pixman libslirp libusb ninja pkgconf lld
       - name: Build the graphics process
         run: sh mac/build-pvg-host.sh
       - name: Build libkosm_host
         run: sh mac/build-kosm-host.sh
       - name: Build QEMU
-        run: sh qemu/mac/build.sh
+        run: QEMU_LIBUSB=enabled sh qemu/mac/build.sh
       - name: Build rmhost
         run: sh mac/rmhost/build.sh --helpers target/mac-helpers
       - name: Build the framebuffer ROM
