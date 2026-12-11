@@ -58,8 +58,9 @@ pub const LOOK_EVERY: Duration = Duration::from_millis(20);
 const MAX_IN_FLIGHT: usize = 2;
 const ERROR_ROOM: usize = 256;
 /// The format of a surface shown through Kosmodrom's display, as the device's display names it:
-/// four bytes a pixel blue first, or 64-bit half-float RGBA (`RGhA`).
+/// BGRA8 SDR, packed BGR10A2 PQ (`l10r`), or half-float linear scRGB (`RGhA`).
 pub(crate) const FORMAT_BGRA: u32 = 0x4247_5241;
+pub(crate) const FORMAT_L10R: u32 = u32::from_be_bytes(*b"l10r");
 pub(crate) const FORMAT_RGHA: u32 = 0x5247_6841;
 
 unsafe extern "C" {
@@ -128,7 +129,7 @@ pub type ShowTold = Arc<dyn Fn(u64, bool) + Send + Sync>;
 /// A surface Kosmodrom's display shows from now on. Every field is the guest's word.
 pub struct Show {
     pub surface: ShownSurface,
-    /// Pixel format matching the `rmframes` slot format (`FORMAT_BGRA` or `FORMAT_RGHA`).
+    /// Pixel format matching the `rmframes` slot format for the transfer function.
     pub format: u32,
     /// Counts the guest's shows; the answer names it.
     pub seq: u64,
@@ -337,6 +338,7 @@ pub struct Counts {
     pub owned_copies: AtomicU64,
     pub mapped_copies: AtomicU64,
     pub owned_fp16_copies: AtomicU64,
+    pub owned_pq_copies: AtomicU64,
     /// Whether the picture is now such a surface's, not the device's display's.
     pub by_kosm: AtomicBool,
     /// The slots' size, width above height; 0 before there are slots.
@@ -349,7 +351,7 @@ impl Counts {
     /// The counts as the `status` line shows them.
     pub fn line(&self) -> String {
         format!(
-            " readers {} published {} skipped {} dropped {} failed {} kosm {} shown {} refused {} cursor {} owned_copies {} mapped_copies {} owned_fp16_copies {}",
+            " readers {} published {} skipped {} dropped {} failed {} kosm {} shown {} refused {} cursor {} owned_copies {} mapped_copies {} owned_fp16_copies {} owned_pq_copies {}",
             self.readers.load(Ordering::Relaxed),
             self.published.load(Ordering::Relaxed),
             self.skipped.load(Ordering::Relaxed),
@@ -362,6 +364,7 @@ impl Counts {
             self.owned_copies.load(Ordering::Relaxed),
             self.mapped_copies.load(Ordering::Relaxed),
             self.owned_fp16_copies.load(Ordering::Relaxed),
+            self.owned_pq_copies.load(Ordering::Relaxed),
         )
     }
 }
@@ -869,6 +872,9 @@ fn note_copied(
     if format == FORMAT_RGHA && surface.mapping & own::OWN != 0 {
         counts.owned_fp16_copies.fetch_add(1, Ordering::Relaxed);
     }
+    if format == FORMAT_L10R && surface.mapping & own::OWN != 0 {
+        counts.owned_pq_copies.fetch_add(1, Ordering::Relaxed);
+    }
     let counter = if surface.mapping & own::OWN != 0 { &counts.owned_copies } else { &counts.mapped_copies };
     counter.fetch_add(1, Ordering::Relaxed);
     *copied.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
@@ -934,8 +940,12 @@ mod tests {
         counts.published.store(3, Ordering::Relaxed);
         counts.skipped.store(2, Ordering::Relaxed);
         let copied = Mutex::new(None);
-        for (mapping, format) in [(own::OWN | 1, FORMAT_BGRA), (1, FORMAT_RGHA), (own::OWN | 2, FORMAT_RGHA)]
-        {
+        for (mapping, format) in [
+            (own::OWN | 1, FORMAT_BGRA),
+            (1, FORMAT_RGHA),
+            (own::OWN | 2, FORMAT_RGHA),
+            (own::OWN | 3, FORMAT_L10R),
+        ] {
             note_copied(
                 &counts,
                 &copied,
@@ -946,7 +956,7 @@ mod tests {
         }
         assert_eq!(
             counts.line(),
-            " readers 2 published 3 skipped 2 dropped 0 failed 0 kosm off shown 0 refused 0 cursor 0 owned_copies 2 mapped_copies 1 owned_fp16_copies 1"
+            " readers 2 published 3 skipped 2 dropped 0 failed 0 kosm off shown 0 refused 0 cursor 0 owned_copies 3 mapped_copies 1 owned_fp16_copies 1 owned_pq_copies 1"
         );
     }
 }

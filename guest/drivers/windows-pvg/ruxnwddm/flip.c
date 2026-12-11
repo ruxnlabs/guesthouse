@@ -512,9 +512,9 @@ void ruxnwddm_flip_stop(RUXNWDDM_ADAPTER *a)
 
 // DXGI surface formats the display scans out directly: BGRA8/BGRX8 (4 BPP)
 // and IEEE half-float RGBA16F ("RGhA", 8 BPP).
-static BOOLEAN is_displayable(unsigned int format)
+static BOOLEAN is_displayable(RUXNWDDM_ADAPTER *a, unsigned int format)
 {
-	return format == 87 || format == 88 || format == 90 || format == 91 ||
+	return ((format == 23 || format == 24) && kosm_hdr10_scanout(a)) || format == 87 || format == 88 || format == 90 || format == 91 ||
 	       format == 92 || format == 93 ||	// B8G8R8A8/X8, typeless, sRGB
 	       format == 9 || format == 10;					// R16G16B16A16 typeless, float
 }
@@ -528,19 +528,22 @@ NTSTATUS ruxnwddm_set_source_address(RUXNWDDM_ADAPTER *a, const DXGKARG_SETVIDPN
 	if (args->VidPnSourceId != RUXNWDDM_SOURCE_ID)
 		return STATUS_INVALID_PARAMETER;
 	if (a->kosm_only && al) {
-		if (!al->surface || (!al->standard_primary && !is_displayable(al->info.format)))
+		if (!al->surface || (!al->standard_primary && !is_displayable(a, al->info.format)))
 			return STATUS_NOT_SUPPORTED;
 		if (al->surface->format == PVG_FORMAT_RGHA) {
 			if (!kosm_fp16_mode(a, al->info.width, al->info.height))
 				return STATUS_NOT_SUPPORTED;
-		} else if (al->surface->format != PVG_FORMAT_BGRA)
+		} else if (al->surface->format == PVG_FORMAT_RGB10 || al->surface->format == PVG_FORMAT_BGR10) {
+			if (!kosm_hdr10_scanout(a) || (al->info.format != 24 && al->info.format != 23))
+				return STATUS_NOT_SUPPORTED;
+		} else if (al->surface->format != PVG_FORMAT_BGRA || al->info.format == 24 || al->info.format == 23)
 			return STATUS_NOT_SUPPORTED;
 		InterlockedExchange64(&al->primary_address, args->PrimaryAddress.QuadPart);
 	}
 	a->flip.address = args->PrimaryAddress;
 	// Read here, while the allocation is surely alive, so that the DPC
 	// never needs to look inside one that may be going.
-	a->flip.shown_has_surface = al && al->surface && (al->standard_primary || is_displayable(al->info.format));
+	a->flip.shown_has_surface = al && al->surface && (al->standard_primary || is_displayable(a, al->info.format));
 	InterlockedExchangePointer((PVOID volatile *)&a->flip.shown, al);
 	InterlockedIncrement64(&a->flip.flips);
 	if (a->flip.shown_has_surface) {

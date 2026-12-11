@@ -164,6 +164,8 @@ struct ruxnpvg_get_param {
 #define RUXNPVG_BO_NO_CPU		2
 // With RUXNPVG_BO_SURFACE: 64-bit IEEE half-float ('RGhA', 8 bytes/pixel).
 #define RUXNPVG_BO_RGBA16F		4
+#define RUXNPVG_BO_RGB10A2		8
+#define RUXNPVG_BO_BGR10A2		16
 // Up to 128 MiB so 4K/5K FP16 HDR scanouts fit.
 #define RUXNPVG_SURFACE_MAX_BYTES	(128ULL << 20)
 #define RUXNPVG_SURFACE_MAX_SIDE	8192

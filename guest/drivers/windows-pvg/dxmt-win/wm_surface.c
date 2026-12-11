@@ -24,6 +24,7 @@
 #include "ruxnwddm_umd.h"
 #include "pvg_wire.h"
 #include "pvg_kmt.h"
+#include "wm_kosm.h"
 #include "winemetal_pvg.h"
 
 #define USAGE_TARGET_AND_READ	(WMTTextureUsageRenderTarget | WMTTextureUsageShaderRead)
@@ -118,10 +119,28 @@ static bool one_byte(enum WMTPixelFormat format)
 // A surface is a multiple of 4 pixels wide (ruxnwddm_umd.h): its rows are
 // then a multiple of 16 bytes apart, which the device needs for a texture
 // over it. The texture keeps its own width.
+__declspec(dllexport) BOOL WINAPI RuxnSurfaceHdr10(void)
+{
+	const struct kosm_device_page *dp = wm_kosm_device_page();
+	return pvg_kmt_kosm_only() && wm_kosm_on && dp && wm_kosm_version() >= 0x1000cu &&
+	       (dp->caps.features & KOSM_FEATURE_SURFACE_HDR10);
+}
+
+static ULONG storage_flag(uint32_t format)
+{
+	if (format == WMTPixelFormatRGBA16Float)
+		return RUXNPVG_BO_RGBA16F;
+	if (format == WMTPixelFormatRGB10A2Unorm && RuxnSurfaceHdr10())
+		return RUXNPVG_BO_RGB10A2;
+	if (format == WMTPixelFormatBGR10A2Unorm && RuxnSurfaceHdr10())
+		return RUXNPVG_BO_BGR10A2;
+	return 0;
+}
+
 static UINT surface_width(const struct WMTTextureInfo *info)
 {
 	// The Kosm FP16 allocation aligns its pitch separately from visible width.
-	if (pvg_kmt_kosm_only() && wm_base_format(info->pixel_format) == WMTPixelFormatRGBA16Float)
+	if (pvg_kmt_kosm_only() && storage_flag(wm_base_format(info->pixel_format)))
 		return (UINT)info->width;
 	return one_byte(info->pixel_format) ? RUXNWDDM_SURFACE_WIDTH_ONE_BYTE((UINT)info->width) :
 					      RUXNWDDM_SURFACE_WIDTH((UINT)info->width);
@@ -241,8 +260,7 @@ bool wm_surface_pvg_acquire(const struct WMTTextureInfo *info, ULONG *handle_out
 	request.token = 0;
 	ok = request.import ? imported_surface(token, surface_width(info), &handle) :
 			      new_surface(surface_width(info),
-					  wm_base_format(info->pixel_format) == WMTPixelFormatRGBA16Float
-						  ? RUXNPVG_BO_RGBA16F : 0,
+					  storage_flag(wm_base_format(info->pixel_format)),
 					  &handle, &token);
 	if (!ok)
 		return false;

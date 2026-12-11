@@ -289,7 +289,12 @@ static NTSTATUS update_monitor_link_info(const HANDLE adapter, DXGKARG_UPDATEMON
 	if (args->VideoPresentTargetId != RUXNWDDM_TARGET_ID)
 		return STATUS_INVALID_PARAMETER;
 	if (((RUXNWDDM_ADAPTER *)adapter)->kosm_only) {
+		BOOLEAN hdr = kosm_hdr10_scanout(adapter);
 		args->MonitorLinkInfo.Capabilities.Value = 0;
+		args->MonitorLinkInfo.Capabilities.HighColorSpace = hdr;
+		args->MonitorLinkInfo.Capabilities.WideColorSpace = hdr;
+		args->MonitorLinkInfo.Capabilities.DynamicColorSpace = hdr;
+		args->MonitorLinkInfo.Capabilities.DynamicBitsPerColorChannel = hdr;
 		return STATUS_SUCCESS;
 	}
 	args->MonitorLinkInfo.Capabilities.WideColorSpace = 1;
@@ -360,6 +365,8 @@ static NTSTATUS set_timings_from_vidpn(const HANDLE adapter, DXGKARG_SETTIMINGSF
 	RUXNWDDM_ADAPTER *a = (RUXNWDDM_ADAPTER *)adapter;
 	DXGKARG_COMMITVIDPN commit;
 	UINT i;
+	BOOLEAN pq = FALSE;
+	NTSTATUS status;
 
 	ruxnwddm_record_count(L"SetTimingsFromVidPn");
 	if (args->pResultsFlags)
@@ -367,6 +374,8 @@ static NTSTATUS set_timings_from_vidpn(const HANDLE adapter, DXGKARG_SETTIMINGSF
 	for (i = 0; i < args->PathCount; i++) {
 		DXGK_SET_TIMING_PATH_INFO *path = &args->pSetTimingPathInfo[i];
 
+		if (path->VidPnTargetId == RUXNWDDM_TARGET_ID && path->Input.Active)
+			pq = path->OutputColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
 		path->OutputFlags = 0;
 		RtlZeroMemory(&path->TargetState, sizeof(path->TargetState));
 		path->DiagnosticInfo = 0x00ffffffu;
@@ -376,13 +385,17 @@ static NTSTATUS set_timings_from_vidpn(const HANDLE adapter, DXGKARG_SETTIMINGSF
 
 		KeAcquireSpinLock(&a->mode_lock, &irql);
 		a->mode_set = FALSE;
+		InterlockedExchange(&a->output_pq, FALSE);
 		KeReleaseSpinLock(&a->mode_lock, irql);
 		return STATUS_SUCCESS;
 	}
 	RtlZeroMemory(&commit, sizeof(commit));
 	commit.hFunctionalVidPn = args->hFunctionalVidPn;
 	commit.AffectedVidPnSourceId = D3DDDI_ID_ALL;
-	return ruxnwddm_commit_vidpn(a, &commit);
+	status = ruxnwddm_commit_vidpn(a, &commit);
+	if (NT_SUCCESS(status))
+		InterlockedExchange(&a->output_pq, pq);
+	return status;
 }
 
 void ruxnwddm_fill_full(DRIVER_INITIALIZATION_DATA *init)

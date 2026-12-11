@@ -83,6 +83,7 @@ typedef struct umd_query {
 HRESULT umd_inner_create(UMD_DEVICE *dev);
 void umd_inner_destroy(UMD_DEVICE *dev);
 BOOL umd_inner_wanted(void);
+BOOL umd_inner_hdr10(void);
 BOOL umd_inner_surface_next(UINT width, UINT height);
 ULONG64 umd_inner_surface_token(void);
 void umd_lock(UMD_DEVICE *dev);

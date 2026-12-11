@@ -1,5 +1,5 @@
 diff --git a/src/kosmickrisp/bridge/remote/host/kosm_host.h b/src/kosmickrisp/bridge/remote/host/kosm_host.h
-index 36838de7d31b1591f1ca2949b47cfbb7c0b68c52..44728d7acb2712554b732f6d09e576e0df0dcc90 100644
+index 36838de7d31b1591f1ca2949b47cfbb7c0b68c52..c0b6eae6282d24185f740584ef5f5bfdb9e4cb30 100644
 --- a/src/kosmickrisp/bridge/remote/host/kosm_host.h
 +++ b/src/kosmickrisp/bridge/remote/host/kosm_host.h
 @@ -80,14 +80,15 @@ typedef void (*kosm_host_irq_fn)(void *user);
@@ -26,7 +26,7 @@ index 36838de7d31b1591f1ca2949b47cfbb7c0b68c52..44728d7acb2712554b732f6d09e576e0
  typedef void (*kosm_host_show_fn)(void *user, uint32_t mapping_id,
                                   uint32_t width, uint32_t height,
                                   uint32_t pitch, uint32_t format,
-@@ -126,6 +127,11 @@ typedef void (*kosm_host_log_fn)(void *user, int level, const char *line);
+@@ -126,6 +127,15 @@ typedef void (*kosm_host_log_fn)(void *user, int level, const char *line);
  #define KOSM_HOST_LOG_INFO 2
  #define KOSM_HOST_LOG_DEBUG 3
 
@@ -34,11 +34,15 @@ index 36838de7d31b1591f1ca2949b47cfbb7c0b68c52..44728d7acb2712554b732f6d09e576e0
 + * (Metal format 115). With show and no mapper, opt in to advertising
 + * KOSM_FEATURE_SURFACE_FP16 for owned surfaces on capable devices. */
 +#define KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16 (1ull << 0)
++/* Opt in to packed 10-bit textures; the callback receives the storage
++ * format with KOSM_HOST_SHOW_PQ set only for a PQ/BT.2020 SHOW. */
++#define KOSM_HOST_OWNED_SCANOUT_HDR10 (1ull << 1)
++#define KOSM_HOST_SHOW_PQ (1u << 31)
 +
  struct kosm_host_config {
     uint32_t struct_size;        /* sizeof(struct kosm_host_config) */
     uint32_t abi;                /* KOSM_HOST_ABI */
-@@ -161,6 +167,8 @@ struct kosm_host_config {
+@@ -161,6 +171,8 @@ struct kosm_host_config {
     kosm_host_display_fn display; /* NULL (or no show): the device page does not
                                     offer KOSM_FEATURE_DISPLAY_ALL. With it,
                                     show takes a surface of any size. */
@@ -47,7 +51,7 @@ index 36838de7d31b1591f1ca2949b47cfbb7c0b68c52..44728d7acb2712554b732f6d09e576e0
  };
 
  /* struct_size of a caller that knows nothing after retain_surface. */
-@@ -199,8 +207,8 @@ void kosm_host_modes(struct kosm_host *host, const uint64_t *modes,
+@@ -199,8 +211,8 @@ void kosm_host_modes(struct kosm_host *host, const uint64_t *modes,
 
  /* A texture over a surface of the helper's own keeping (protocol 1.9: the
   * mapping id of a show callback has KOSM_SURFACE_OWN, bit 31), to read the
@@ -59,7 +63,7 @@ index 36838de7d31b1591f1ca2949b47cfbb7c0b68c52..44728d7acb2712554b732f6d09e576e0
   * kept. Any thread, between kosm_host_start() and kosm_host_stop(). The
   * texture holds the surface's pages: the guest's free of the surface is
 diff --git a/src/kosmickrisp/bridge/remote/host/kosm_host_extra.m b/src/kosmickrisp/bridge/remote/host/kosm_host_extra.m
-index 47dbf0b703fb5f5cc9a2a5e5c1300a87ea50fbfb..1abb191a8f0716c89c8096ce89373a6e21e7d289 100644
+index 47dbf0b703fb5f5cc9a2a5e5c1300a87ea50fbfb..805320595e085b68b4321c559e2e23c43c9dea27 100644
 --- a/src/kosmickrisp/bridge/remote/host/kosm_host_extra.m
 +++ b/src/kosmickrisp/bridge/remote/host/kosm_host_extra.m
 @@ -185,6 +185,34 @@
@@ -69,7 +73,7 @@ index 47dbf0b703fb5f5cc9a2a5e5c1300a87ea50fbfb..1abb191a8f0716c89c8096ce89373a6e
 +/* An owned surface is a shared buffer used as a linear render target by
 + * the guest and sampled by the exporter. Probe both uses before offering it. */
 +uint32_t
-+kh_x_owned_fp16_align(void *device, uint8_t align_log2)
++kh_x_owned_align(void *device, uint32_t format, uint8_t align_log2)
 +{
 +   if (align_log2 > 17) /* maximum wire row is 16384 eight-byte pixels */
 +      return 0;
@@ -80,7 +84,7 @@ index 47dbf0b703fb5f5cc9a2a5e5c1300a87ea50fbfb..1abb191a8f0716c89c8096ce89373a6e
 +   id<MTLTexture> texture = nil;
 +   @try {
 +      MTLTextureDescriptor *d =
-+         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
++         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)format
 +                                                            width:1 height:1 mipmapped:NO];
 +      d.storageMode = MTLStorageModeShared;
 +      d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -98,10 +102,10 @@ index 47dbf0b703fb5f5cc9a2a5e5c1300a87ea50fbfb..1abb191a8f0716c89c8096ce89373a6e
  kh_x_clock(void *device, struct kosm_device_page *dp, int64_t counter_offset)
  {
 diff --git a/src/kosmickrisp/bridge/remote/host/kosm_host_own.c b/src/kosmickrisp/bridge/remote/host/kosm_host_own.c
-index 30d2539fadb34ffc46842759309cadae23dbe29f..e69d23b7ed9bdbdaabaf799bf097f64e9b767936 100644
+index 30d2539fadb34ffc46842759309cadae23dbe29f..80c138130f54faabc05e5f9b1bc8a78fae795ded 100644
 --- a/src/kosmickrisp/bridge/remote/host/kosm_host_own.c
 +++ b/src/kosmickrisp/bridge/remote/host/kosm_host_own.c
-@@ -169,12 +169,15 @@ kh_own_new(struct kosm_host *h, const struct kosm_k_surface_new *rec)
+@@ -169,12 +169,17 @@ kh_own_new(struct kosm_host *h, const struct kosm_k_surface_new *rec)
 
     if (!h->own)
        return;
@@ -109,20 +113,22 @@ index 30d2539fadb34ffc46842759309cadae23dbe29f..e69d23b7ed9bdbdaabaf799bf097f64e
 -   const uint32_t align = align_log2 == 0xff ? 0 : 1u << align_log2;
 +   const bool fp16 = format == KH_SHOW_FP16;
 +   const uint32_t bpp = fp16 ? 8 : 4;
-+   const uint8_t bgra_align_log2 = h->dp->caps.linear_align_log2[KH_SHOW_BGRA8];
++   const bool packed = (format == KH_SHOW_RGB10 || format == KH_SHOW_BGR10) &&
++                       (h->dp->caps.features & KOSM_FEATURE_SURFACE_HDR10);
++   const uint8_t bgra_align_log2 = h->dp->caps.linear_align_log2[packed ? format : KH_SHOW_BGRA8];
 +   const uint32_t bgra_align = bgra_align_log2 < 32 ? 1u << bgra_align_log2 : 0;
 +   const uint32_t align = fp16 ? h->own_fp16_align : bgra_align;
     if (!id || id >= KOSM_SURFACES_MOST || !width || !height || width > 16384 ||
 -       height > 16384 || format != KH_SHOW_FORMAT || pitch / 4 < width ||
 -       pitch > 4 * 16384 + 64 || !align || pitch % align || !size ||
 -       size % KOSM_HOST_PAGE || (uint64_t)pitch * height > size ||
-+       height > 16384 || (format != KH_SHOW_BGRA8 && !fp16) ||
++       height > 16384 || (format != KH_SHOW_BGRA8 && !fp16 && !packed) ||
 +       pitch / bpp < width || pitch > bpp * 16384 + 64 || !align || pitch % align ||
 +       !size || size % KOSM_HOST_PAGE || (uint64_t)pitch * height > size ||
         size > h->dp->caps.max_region_size) {
        kh_log(h, KOSM_HOST_LOG_WARN,
               "K_SURFACE_NEW %u: %ux%u pitch %u format %u in %u bytes is not taken",
-@@ -310,7 +313,7 @@ kh_own_region_buffer(struct kosm_host *h, const struct kosm_k_region_new *rec,
+@@ -310,7 +315,7 @@ kh_own_region_buffer(struct kosm_host *h, const struct kosm_k_region_new *rec,
 
  bool
  kh_own_shows(struct kosm_host *h, uint32_t mapping_id, uint32_t width,
@@ -131,7 +137,7 @@ index 30d2539fadb34ffc46842759309cadae23dbe29f..e69d23b7ed9bdbdaabaf799bf097f64e
  {
     const uint32_t id = mapping_id & ~KOSM_SURFACE_OWN;
     bool fits = false;
-@@ -319,7 +322,8 @@ kh_own_shows(struct kosm_host *h, uint32_t mapping_id, uint32_t width,
+@@ -319,7 +324,8 @@ kh_own_shows(struct kosm_host *h, uint32_t mapping_id, uint32_t width,
        return false;
     pthread_mutex_lock(&h->own_lock);
     const struct kh_own *s = h->own[id];
@@ -142,20 +148,22 @@ index 30d2539fadb34ffc46842759309cadae23dbe29f..e69d23b7ed9bdbdaabaf799bf097f64e
     return fits;
  }
 diff --git a/src/kosmickrisp/bridge/remote/host/kosm_host_priv.h b/src/kosmickrisp/bridge/remote/host/kosm_host_priv.h
-index 7eaaadf2a7d80d82a79e6e25dec04b8b835cd79d..3afeb0d7e6ba52627c93f30771a9d2e0c7ebfdcf 100644
+index 7eaaadf2a7d80d82a79e6e25dec04b8b835cd79d..5c7e4530b17ac2baea07fb992a6bf5b02c440648 100644
 --- a/src/kosmickrisp/bridge/remote/host/kosm_host_priv.h
 +++ b/src/kosmickrisp/bridge/remote/host/kosm_host_priv.h
-@@ -141,7 +141,8 @@ struct kh_work {
+@@ -141,7 +141,10 @@ struct kh_work {
   * It waits only when KH_AHEAD commits are in flight (kh_ahead()). */
  #define KH_ALLOCATORS 16u
  #define KH_ALLOCATOR_COMMITS 8u
 -#define KH_SHOW_FORMAT 80u            /* MTLPixelFormatBGRA8Unorm: what a display takes */
 +#define KH_SHOW_BGRA8 80u             /* MTLPixelFormatBGRA8Unorm */
++#define KH_SHOW_RGB10 90u
++#define KH_SHOW_BGR10 94u
 +#define KH_SHOW_FP16 115u             /* MTLPixelFormatRGBA16Float */
  #define KH_AHEAD 128u                 /* commits in flight a queue, at most */
  #define KH_WINDOW 256u                /* completions held out of order, > AHEAD */
 
-@@ -269,6 +270,7 @@ struct kosm_host {
+@@ -269,6 +272,7 @@ struct kosm_host {
     uint8_t *own_done;                    /* frees done out of order (own_end_lock) */
     uint64_t own_free_done;               /* as written to the block (own_end_lock) */
     uint64_t own_free_seq;                /* ring thread: the last K_SURFACE_FREE's */
@@ -163,15 +171,15 @@ index 7eaaadf2a7d80d82a79e6e25dec04b8b835cd79d..3afeb0d7e6ba52627c93f30771a9d2e0
     uint32_t own_live;
     uint64_t own_made;
     uint32_t show_complaints;             /* ring thread: refusals logged */
-@@ -339,6 +341,7 @@ struct kh_format {
+@@ -339,6 +343,7 @@ struct kh_format {
  #define KH_FMT_DS      5u
  const struct kh_format *kh_format(uint32_t mtl_format);
  void kh_x_fill_caps(void *device, struct kosm_caps *caps);
-+uint32_t kh_x_owned_fp16_align(void *device, uint8_t align_log2);
++uint32_t kh_x_owned_align(void *device, uint32_t format, uint8_t align_log2);
  void kh_x_clock(void *device, struct kosm_device_page *dp, int64_t counter_offset);
  void *kh_x_buffer_nocopy(void *device, void *ptr, uint64_t size, bool wc);
 
-@@ -356,7 +359,7 @@ void *kh_own_region_buffer(struct kosm_host *h,
+@@ -356,7 +361,7 @@ void *kh_own_region_buffer(struct kosm_host *h,
                             size_t why_len);
  /* whether a K_SHOW's words are those of a live surface of the helper's own */
  bool kh_own_shows(struct kosm_host *h, uint32_t mapping_id, uint32_t width,
@@ -181,10 +189,19 @@ index 7eaaadf2a7d80d82a79e6e25dec04b8b835cd79d..3afeb0d7e6ba52627c93f30771a9d2e0
                     uint64_t *freed, uint64_t *answered);
 
 diff --git a/src/kosmickrisp/bridge/remote/host/kosm_host_ring.c b/src/kosmickrisp/bridge/remote/host/kosm_host_ring.c
-index d516284efa50cf09db47458875be528deffa5fc0..b294c33693246671ac6a6a8d94366a949eb3b49b 100644
+index d516284efa50cf09db47458875be528deffa5fc0..127b9de68565b9963df09978ff0667b753f6797f 100644
 --- a/src/kosmickrisp/bridge/remote/host/kosm_host_ring.c
 +++ b/src/kosmickrisp/bridge/remote/host/kosm_host_ring.c
-@@ -719,9 +719,16 @@ show(struct kosm_host *h, const struct kosm_k_show *rec)
+@@ -705,7 +705,7 @@ kosm_host_shown(struct kosm_host *h, uint64_t seq, int shown)
+  * mapping id by the callee, which holds the mapper. A record that is not
+  * handed on is answered here, so the guest's flip never waits for nothing. */
+ static void
+-show(struct kosm_host *h, const struct kosm_k_show *rec)
++show(struct kosm_host *h, const struct kosm_k_show *rec, uint32_t transfer)
+ {
+    const uint32_t mapping_id = rec->mapping_id;
+    const uint32_t width = rec->width, height = rec->height;
+@@ -719,9 +719,20 @@ show(struct kosm_host *h, const struct kosm_k_show *rec)
        return;
     }
     h->show_seq = seq;
@@ -200,11 +217,15 @@ index d516284efa50cf09db47458875be528deffa5fc0..b294c33693246671ac6a6a8d94366a94
 +   else
 +      fits = mapping_id && width && height && width <= 16384 && height <= 16384 &&
 +             pitch / 4 >= width && pitch <= 4 * 16384 + 64 && format == KH_SHOW_BGRA8;
++   if (transfer && !(transfer == KOSM_SHOW_PQ &&
++                     (h->dp->caps.features & KOSM_FEATURE_SURFACE_HDR10) &&
++                     (format == KH_SHOW_RGB10 || format == KH_SHOW_BGR10)))
++      fits = false;
 +   if (!h->cfg.show || !fits) {
        if (h->show_complaints++ < 8)
           kh_log(h, KOSM_HOST_LOG_WARN,
                  "K_SHOW %llu: surface %u, %ux%u pitch %u format %u is not shown",
-@@ -729,16 +736,6 @@ show(struct kosm_host *h, const struct kosm_k_show *rec)
+@@ -729,17 +740,7 @@ show(struct kosm_host *h, const struct kosm_k_show *rec)
        kosm_host_shown(h, seq, 0);
        return;
     }
@@ -218,10 +239,23 @@ index d516284efa50cf09db47458875be528deffa5fc0..b294c33693246671ac6a6a8d94366a94
 -      kosm_host_shown(h, seq, 0);
 -      return;
 -   }
-    h->cfg.show(h->cfg.user, mapping_id, width, height, pitch, format, seq);
+-   h->cfg.show(h->cfg.user, mapping_id, width, height, pitch, format, seq);
++   h->cfg.show(h->cfg.user, mapping_id, width, height, pitch, format | (transfer ? KOSM_HOST_SHOW_PQ : 0), seq);
  }
 
-@@ -1143,6 +1140,9 @@ kosm_host_start(const struct kosm_host_config *config)
+ /* The mode list (1.8): the seq is odd while the list is written, so a guest
+@@ -904,8 +905,8 @@ kring_drain(struct kosm_host *h)
+             kh_region_free(h->ctx[arg], (const void *)rec);
+          break;
+       case KOSM_OP_K_SHOW:
+-         if (words == KOSM_WORDS(struct kosm_k_show) && arg == 0)
+-            show(h, (const void *)rec);
++         if (words == KOSM_WORDS(struct kosm_k_show))
++            show(h, (const void *)rec, arg);
+          break;
+       case KOSM_OP_K_DISPLAY:
+       case KOSM_OP_K_CURSOR:
+@@ -1143,6 +1144,9 @@ kosm_host_start(const struct kosm_host_config *config)
        return NULL;
     memcpy(&h->cfg, config,
            config->struct_size < sizeof(h->cfg) ? config->struct_size : sizeof(h->cfg));
@@ -231,7 +265,7 @@ index d516284efa50cf09db47458875be528deffa5fc0..b294c33693246671ac6a6a8d94366a94
     h->dp = config->device_page;
     h->kb = config->kernel_block;
     pthread_mutex_init(&h->irq_lock, NULL);
-@@ -1204,8 +1204,15 @@ kosm_host_start(const struct kosm_host_config *config)
+@@ -1204,8 +1208,19 @@ kosm_host_start(const struct kosm_host_config *config)
        dp->caps.features |= KOSM_FEATURE_DISPLAY_ALL;
     /* Surfaces of the helper's own keeping, where the kernel's block has the
      * line their frees are answered in. */
@@ -240,9 +274,13 @@ index d516284efa50cf09db47458875be528deffa5fc0..b294c33693246671ac6a6a8d94366a94
        dp->caps.features |= KOSM_FEATURE_SURFACES;
 +      if (h->cfg.show && !h->cfg.retain_surface &&
 +          (h->cfg.owned_scanout_flags & KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16)) {
-+         h->own_fp16_align = kh_x_owned_fp16_align(h->device, dp->caps.linear_align_log2[KH_SHOW_FP16]);
++         h->own_fp16_align = kh_x_owned_align(h->device, KH_SHOW_FP16, dp->caps.linear_align_log2[KH_SHOW_FP16]);
 +         if (h->own_fp16_align)
 +            dp->caps.features |= KOSM_FEATURE_SURFACE_FP16;
++         if (h->own_fp16_align && (h->cfg.owned_scanout_flags & KOSM_HOST_OWNED_SCANOUT_HDR10) &&
++             kh_x_owned_align(h->device, KH_SHOW_RGB10, dp->caps.linear_align_log2[KH_SHOW_RGB10]) &&
++             kh_x_owned_align(h->device, KH_SHOW_BGR10, dp->caps.linear_align_log2[KH_SHOW_BGR10]))
++            dp->caps.features |= KOSM_FEATURE_SURFACE_HDR10;
 +      }
 +   }
     kh_x_clock(h->device, dp, config->counter_offset);
@@ -264,7 +302,7 @@ index dd544598d0b9a57fd2d7d8cd1bdc21ca32d2fe5e..9de14151e0d21d45a013f7b75442a933
              texture = [(__bridge id<MTLBuffer>)surface->buffer newTextureWithDescriptor:d
                                                                                     offset:0
 diff --git a/src/kosmickrisp/bridge/remote/kosm_protocol.h b/src/kosmickrisp/bridge/remote/kosm_protocol.h
-index 5b987ef891ecf63e2ded4bccaed4342a599380c2..e7ed3180292fab6b4c190bfa89c227cb8299ad12 100644
+index 5b987ef891ecf63e2ded4bccaed4342a599380c2..68cedd956db757de569e5231680e32108c1b0bee 100644
 --- a/src/kosmickrisp/bridge/remote/kosm_protocol.h
 +++ b/src/kosmickrisp/bridge/remote/kosm_protocol.h
 @@ -67,7 +67,7 @@
@@ -272,21 +310,27 @@ index 5b987ef891ecf63e2ded4bccaed4342a599380c2..e7ed3180292fab6b4c190bfa89c227cb
  #define KOSM_MAGIC         0x31524b4bu
  #define KOSM_VERSION_MAJOR 1u
 -#define KOSM_VERSION_MINOR 10u
-+#define KOSM_VERSION_MINOR 11u
++#define KOSM_VERSION_MINOR 12u
  #define KOSM_VERSION       ((KOSM_VERSION_MAJOR << 16) | KOSM_VERSION_MINOR)
 
  #define KOSM_HOST_PAGE     16384u /* regions and blocks are aligned to it */
-@@ -335,6 +335,9 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word &
+@@ -335,6 +335,15 @@ static inline uint32_t kosm_ext_op(uint32_t second_word) { return second_word &
  #define KOSM_FEATURE_MESH              (1u << 14)
  /* MTL4CounterHeap GPU timestamps and resolveCounterHeap (1.10 addition) */
  #define KOSM_FEATURE_TIMESTAMPS        (1u << 15)
 +/* 1.11: owned SURFACE_NEW, REGION_NEW and SHOW accept linear RGBA16Float
 + * (Metal 115, eight bytes per pixel, scRGB). Mapper SHOW remains BGRA8. */
 +#define KOSM_FEATURE_SURFACE_FP16      (1u << 16)
++/* 1.12, tentative: owned RGB10A2Unorm (90) / BGR10A2Unorm (94).
++ * NEW and REGION specify storage, SHOW arg selects transfer. For packed
++ * pixels arg zero is SDR (G22 P709); arg one is ST 2084 with BT.2020 RGB.
++ * BGRA8 SDR and FP16 linear scRGB retain the original arg zero. */
++#define KOSM_FEATURE_SURFACE_HDR10     (1u << 17)
++#define KOSM_SHOW_PQ                   1u
 
  struct kosm_caps {
     char name[64];                      /* mtl_device_get_name, NUL padded */
-@@ -723,7 +726,8 @@ struct kosm_k_show {
+@@ -723,7 +732,8 @@ struct kosm_k_show {
     uint32_t width;            /* pixels, as the surface was mapped */
     uint32_t height;
     uint32_t pitch;            /* bytes a row */
@@ -296,7 +340,7 @@ index 5b987ef891ecf63e2ded4bccaed4342a599380c2..e7ed3180292fab6b4c190bfa89c227cb
     struct kosm_u64 seq;
  };
  KOSM_STATIC_ASSERT(sizeof(struct kosm_k_show) == 32, "k show");
-@@ -790,7 +794,7 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_k_unshow) == 8, "k unshow");
+@@ -790,7 +800,7 @@ KOSM_STATIC_ASSERT(sizeof(struct kosm_k_unshow) == 8, "k unshow");
  #define KOSM_SURFACES_MOST 16384u
 
  /* KOSM_OP_K_SURFACE_NEW, arg = 0 (1.9): a surface the helper keeps itself,
@@ -305,7 +349,7 @@ index 5b987ef891ecf63e2ded4bccaed4342a599380c2..e7ed3180292fab6b4c190bfa89c227cb
   * a row, in size bytes of guest RAM in pieces. The table is as a
   * KOSM_REGION_PAGES region's: `pieces` entries of kosm_region_piece at guest
   * physical address `table`, contiguous memory only the kernel writes and
-@@ -806,9 +810,10 @@ struct kosm_k_surface_new {
+@@ -806,9 +816,10 @@ struct kosm_k_surface_new {
     uint32_t surface;          /* 1..KOSM_SURFACES_MOST - 1, without the bit */
     uint32_t width;            /* pixels, 1..16384 */
     uint32_t height;

@@ -17,6 +17,7 @@
 #import <Metal/Metal.h>
 #include <mach/mach_time.h>
 #include <stdatomic.h>
+#import <objc/runtime.h>
 
 #include "rmframes/rmframes.h"
 #include "rmframes/rmframes_pub.h"
@@ -401,6 +402,44 @@ pvg_own_release(void *object)
       CFRelease(object);
 }
 
+// Read normalized channel values and let the destination pack them in its own order.
+static bool
+draw_packed(id<MTLCommandQueue> queue, id<MTLCommandBuffer> commands,
+            id<MTLTexture> from, id<MTLTexture> to)
+{
+   static char bgra_key, bgr10_key;
+   const void *key = to.pixelFormat == MTLPixelFormatBGRA8Unorm ? &bgra_key : &bgr10_key;
+   id<MTLRenderPipelineState> pipeline = objc_getAssociatedObject(queue, key);
+   if (!pipeline) {
+      NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "vertex float4 v(uint i [[vertex_id]]) { const float2 p[] = {float2(-1,-1), "
+         "float2(3,-1), float2(-1,3)}; return float4(p[i],0,1); }"
+         "fragment float4 f(float4 p [[position]], texture2d<float, access::read> tex [[texture(0)]]) "
+         "{ return tex.read(uint2(p.xy)); }";
+      NSError *error = nil;
+      id<MTLLibrary> lib = [queue.device newLibraryWithSource:src options:nil error:&error];
+      if (!lib) { NSLog(@"Kosm packed shader: %@", error); return false; }
+      MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+      desc.vertexFunction = [lib newFunctionWithName:@"v"];
+      desc.fragmentFunction = [lib newFunctionWithName:@"f"];
+      desc.colorAttachments[0].pixelFormat = to.pixelFormat;
+      pipeline = [queue.device newRenderPipelineStateWithDescriptor:desc error:&error];
+      if (!pipeline) { NSLog(@"Kosm packed pipeline: %@", error); return false; }
+      objc_setAssociatedObject(queue, key, pipeline, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+   }
+   MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+   pass.colorAttachments[0].texture = to;
+   pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+   pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+   id<MTLRenderCommandEncoder> enc = [commands renderCommandEncoderWithDescriptor:pass];
+   if (!enc) return false;
+   [enc setRenderPipelineState:pipeline];
+   [enc setFragmentTexture:from atIndex:0];
+   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+   [enc endEncoding];
+   return true;
+}
+
 // Copies `from`, a texture over a surface the library keeps, into a slot's texture on `queue`, on
 // the GPU, without waiting, as the display's frame is drawn into one. Both textures are checked
 // first; nothing is touched otherwise. `ready` and `event` may be NULL. Returns OWN_COMMITTED if
@@ -416,18 +455,28 @@ pvg_own_show_texture(void *opaque_queue, void *opaque_from, void *opaque_texture
    id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>)opaque_event;
    @autoreleasepool {
       @try {
+         bool packed = from.pixelFormat == MTLPixelFormatRGB10A2Unorm ||
+                       from.pixelFormat == MTLPixelFormatBGR10A2Unorm;
+         bool compatible = packed ? (texture.pixelFormat == MTLPixelFormatBGRA8Unorm ||
+                                     texture.pixelFormat == MTLPixelFormatBGR10A2Unorm) :
+                                    (from.pixelFormat == texture.pixelFormat &&
+                                     (from.pixelFormat == MTLPixelFormatBGRA8Unorm ||
+                                      from.pixelFormat == MTLPixelFormatRGBA16Float));
          if (!queue || !from || !texture || from.width != texture.width || from.height != texture.height ||
              from.textureType != MTLTextureType2D || texture.textureType != MTLTextureType2D ||
-             from.pixelFormat != texture.pixelFormat ||
-             (from.pixelFormat != MTLPixelFormatBGRA8Unorm && from.pixelFormat != MTLPixelFormatRGBA16Float) ||
+             !compatible ||
              from.device != texture.device || queue.device != texture.device)
             return OWN_MISMATCH;
          id<MTLCommandBuffer> commands = [queue commandBuffer];
-         id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
-         if (!blit)
-            return OWN_FAILED;
-         [blit copyFromTexture:from toTexture:texture];
-         [blit endEncoding];
+         if (from.pixelFormat != texture.pixelFormat) {
+            if (!draw_packed(queue, commands, from, texture))
+               return OWN_FAILED;
+         } else {
+            id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+            if (!blit) return OWN_FAILED;
+            [blit copyFromTexture:from toTexture:texture];
+            [blit endEncoding];
+         }
          if (event && signal_value > 0)
             [commands encodeSignalEvent:event value:signal_value];
          [commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {

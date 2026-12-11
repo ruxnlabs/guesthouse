@@ -298,6 +298,7 @@ static void build_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	static const UCHAR dummy_desc[18] = {
 		0x00, 0x00, 0x00, 0x10, 0x00
 	};
+	BOOLEAN hdr = !a->kosm_only || kosm_hdr10_scanout(a);
 	ULONG w = 1280, h = 800, hz = 60;
 	KIRQL irql;
 	ULONG i;
@@ -326,7 +327,7 @@ static void build_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	edid[17] = 36;		// 2026
 	edid[18] = 1;
 	edid[19] = 4;
-	edid[20] = a->kosm_only ? 0xa5 : 0xb5;	// digital, 10 bpc, DisplayPort
+	edid[20] = hdr ? 0xb5 : 0xa5;	// digital, 10 bpc, DisplayPort
 	edid[21] = 34;		// 34 cm wide (~15.3" Retina class)
 	edid[22] = 19;		// 19 cm tall
 	edid[23] = 120;		// gamma 2.2
@@ -356,9 +357,9 @@ static void build_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	RtlCopyMemory(edid + 72, range_desc, sizeof(range_desc));
 	RtlCopyMemory(edid + 90, name_desc, sizeof(name_desc));
 	RtlCopyMemory(edid + 108, dummy_desc, sizeof(dummy_desc));
-	edid[126] = a->kosm_only ? 0 : 1;
+	edid[126] = hdr ? 1 : 0;
 	edid[127] = edid_checksum(edid);
-	if (a->kosm_only)
+	if (!hdr)
 		return;
 
 	RtlCopyMemory(edid + 128, cta_hdr, sizeof(cta_hdr));
@@ -372,15 +373,16 @@ static NTSTATUS query_device_descriptor(PVOID context, ULONG child, PDXGK_DEVICE
 {
 	RUXNWDDM_ADAPTER *a = (RUXNWDDM_ADAPTER *)context;
 	UCHAR edid[256];
-	ULONG avail, length = a->kosm_only ? 128u : sizeof(edid);
+	ULONG avail, length;
 
 	if (!a->full || child != RUXNWDDM_TARGET_ID)
 		return STATUS_GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED;
 	if (!descriptor || !descriptor->DescriptorBuffer || !descriptor->DescriptorLength)
 		return STATUS_INVALID_PARAMETER;
+	build_edid(a, edid);
+	length = edid[126] ? sizeof(edid) : 128u;
 	if (descriptor->DescriptorOffset >= length)
 		return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
-	build_edid(a, edid);
 	avail = min(descriptor->DescriptorLength, length - descriptor->DescriptorOffset);
 	RtlCopyMemory(descriptor->DescriptorBuffer, edid + descriptor->DescriptorOffset, avail);
 	descriptor->DescriptorLength = avail;

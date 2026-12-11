@@ -430,6 +430,8 @@ void pvg_mapper_release(RUXNWDDM_PVG *pvg);
 void pvg_mapper_power_down(RUXNWDDM_PVG *pvg);
 
 #define PVG_FORMAT_BGRA		0x42475241u	// "BGRA"
+#define PVG_FORMAT_RGB10	0x52313041u	// internal RGB10A2 storage
+#define PVG_FORMAT_BGR10	0x6c313072u	// l10r storage
 #define PVG_FORMAT_RGHA		0x52476841u	// "RGhA" (RGBA16Float)
 
 // pvg_surface.c

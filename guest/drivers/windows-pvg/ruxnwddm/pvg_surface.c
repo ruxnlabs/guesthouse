@@ -139,12 +139,15 @@ NTSTATUS pvg_surface_create(RUXNWDDM_CLIENT *client, ULONG width, ULONG height,
 	*out = NULL;
 	if (!width || !height || width > RUXNPVG_SURFACE_MAX_SIDE ||
 	    height > RUXNPVG_SURFACE_MAX_SIDE ||
-	    !((format == PVG_FORMAT_BGRA && pixel_bytes == 4u) ||
+	    !(((format == PVG_FORMAT_BGRA || (pvg->adapter->kosm_only &&
+	       (format == PVG_FORMAT_RGB10 || format == PVG_FORMAT_BGR10))) && pixel_bytes == 4u) ||
 	      (format == PVG_FORMAT_RGHA && pixel_bytes == 8u)))
 		return STATUS_INVALID_PARAMETER;
 	pitch = width * pixel_bytes;
-	if (pvg->adapter->kosm_only && format == PVG_FORMAT_RGHA) {
-		pitch = kosm_fp16_pitch(pvg->adapter, width, height);
+	if (pvg->adapter->kosm_only && format != PVG_FORMAT_BGRA) {
+		ULONG metal = format == PVG_FORMAT_RGB10 ? KOSM_SURFACE_FORMAT_RGB10 :
+			(format == PVG_FORMAT_BGR10 ? KOSM_SURFACE_FORMAT_BGR10 : KOSM_SURFACE_FORMAT_F16);
+		pitch = kosm_scanout_pitch(pvg->adapter, width, height, metal);
 		if (!pitch)
 			return STATUS_NOT_SUPPORTED;
 	}

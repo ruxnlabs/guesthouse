@@ -319,8 +319,12 @@ unsafe extern "C" fn retain_surface(user: *mut c_void, mapping_id: u32) -> *mut 
 fn show_format(mtl_format: u32) -> Option<u32> {
     const MTL_PIXEL_FORMAT_BGRA8_UNORM: u32 = 80;
     const MTL_PIXEL_FORMAT_RGBA16_FLOAT: u32 = 115;
+    // The negotiated host callback tags packed RGB/BGR with the wire transfer.
+    const RGB10_PQ: u32 = 90 | (1 << 31);
+    const BGR10_PQ: u32 = 94 | (1 << 31);
     match mtl_format {
-        MTL_PIXEL_FORMAT_BGRA8_UNORM => Some(crate::export::FORMAT_BGRA),
+        RGB10_PQ | BGR10_PQ => Some(crate::export::FORMAT_L10R),
+        MTL_PIXEL_FORMAT_BGRA8_UNORM | 90 | 94 => Some(crate::export::FORMAT_BGRA),
         MTL_PIXEL_FORMAT_RGBA16_FLOAT => Some(crate::export::FORMAT_RGHA),
         _ => None,
     }
@@ -583,7 +587,8 @@ pub fn start(
         display: modes.map(|_| display as DisplayFn),
         // The standalone exporter owns its slots. A PVG display can take hybrid slots back.
         owned_scanout_flags: if surfaces.is_none() && shows && own_texture.is_some() {
-            KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16
+            let hdr10 = std::env::var("GUESTHOUSE_KOSM_HDR10").as_deref() == Ok("1");
+            KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16 | (u64::from(hdr10) << 1)
         } else {
             0
         },
@@ -632,11 +637,15 @@ mod tests {
     }
 
     #[test]
-    fn k_show_routes_bgra8_and_linear_rgba16f_to_matching_slots() {
+    fn k_show_routes_storage_and_transfer_to_matching_slots() {
         assert_eq!(show_format(115), Some(u32::from_be_bytes(*b"RGhA")));
         assert_eq!(show_format(80), Some(u32::from_be_bytes(*b"BGRA")));
         assert_eq!(show_format(0), None);
-        assert_eq!(show_format(90), None); // RGB10A2Unorm
+        for fmt in [90, 94] {
+            assert_eq!(show_format(fmt), Some(crate::export::FORMAT_BGRA));
+            assert_eq!(show_format(fmt | (1 << 31)), Some(crate::export::FORMAT_L10R));
+        }
+        assert_eq!(show_format(80 | (1 << 31)), None);
     }
 
     #[test]
