@@ -76,6 +76,7 @@ typedef NTSTATUS(APIENTRY *ESCAPE)(const KMT_ESCAPE *);
 
 static ESCAPE escape_fn;
 static D3DKMT_HANDLE adapter, device;
+static LUID adapter_luid;
 static bool kosm_only;
 
 static void fill_header(struct ruxnwddm_escape_header *h, unsigned int command)
@@ -105,7 +106,7 @@ static BOOL send_escape(D3DKMT_HANDLE on_adapter, D3DKMT_HANDLE on_device, void 
 }
 
 // Whether ruxnwddm answers on this adapter.
-static BOOL is_ours(D3DKMT_HANDLE candidate)
+static BOOL is_ours(D3DKMT_HANDLE candidate, bool *only)
 {
 	struct ruxnwddm_escape_kosm_info kosm = {0};
 	struct ruxnwddm_escape_pvg_info info;
@@ -114,7 +115,7 @@ static BOOL is_ours(D3DKMT_HANDLE candidate)
 	kosm.header.status = STATUS_NOT_SUPPORTED_CODE;
 	if (send_escape(candidate, 0, &kosm, sizeof(kosm), NULL) && kosm.header.status == 0 &&
 	    kosm.header.magic == RUXNWDDM_ESCAPE_MAGIC) {
-		kosm_only = kosm.kosm_only != 0;
+		*only = kosm.kosm_only != 0;
 		return TRUE;
 	}
 	memset(&info, 0, sizeof(info));
@@ -129,19 +130,27 @@ bool pvg_kmt_kosm_only(void)
 	return kosm_only;
 }
 
+LUID pvg_kmt_adapter_luid(void)
+{
+	return adapter_luid;
+}
+
 bool pvg_kmt_open(pvg_kmt_log_fn log)
 {
-	HMODULE gdi = LoadLibraryW(L"gdi32.dll");
+	HMODULE gdi;
 	ENUMADAPTERS2 enum_fn;
 	CLOSEADAPTER close_fn;
 	CREATEDEVICE create_fn;
 	KMT_ADAPTERINFO adapters[MOST_ADAPTERS];
 	KMT_ENUMADAPTERS2 en;
 	KMT_CREATEDEVICE create;
+	KMT_ADAPTERINFO selected = {0};
+	bool only = false;
 	ULONG i;
 
 	if (device)
 		return true;
+	gdi = LoadLibraryW(L"gdi32.dll");
 	if (!gdi)
 		return false;
 	enum_fn = (ENUMADAPTERS2)(void *)GetProcAddress(gdi, "D3DKMTEnumAdapters2");
@@ -150,7 +159,7 @@ bool pvg_kmt_open(pvg_kmt_log_fn log)
 	escape_fn = (ESCAPE)(void *)GetProcAddress(gdi, "D3DKMTEscape");
 	if (!enum_fn || !close_fn || !create_fn || !escape_fn) {
 		log("FAILED: gdi32 has no kernel thunks");
-		return false;
+		goto fail;
 	}
 
 	memset(&en, 0, sizeof(en));
@@ -158,28 +167,38 @@ bool pvg_kmt_open(pvg_kmt_log_fn log)
 	en.pAdapters = adapters;
 	if (enum_fn(&en) < 0) {
 		log("FAILED: D3DKMTEnumAdapters2");
-		return false;
+		goto fail;
 	}
 	for (i = 0; i < en.NumAdapters; i++) {
-		if (!adapter && is_ours(adapters[i].hAdapter)) {
-			adapter = adapters[i].hAdapter;
+		if (!selected.hAdapter && is_ours(adapters[i].hAdapter, &only)) {
+			selected = adapters[i];
 			continue;
 		}
 		KMT_CLOSEADAPTER close = { adapters[i].hAdapter };
 		close_fn(&close);
 	}
-	if (!adapter) {
+	if (!selected.hAdapter) {
 		log("FAILED: no adapter answers ruxnwddm's escapes");
-		return false;
+		goto fail;
 	}
 	memset(&create, 0, sizeof(create));
-	create.hAdapter = adapter;
+	create.hAdapter = selected.hAdapter;
 	if (create_fn(&create) < 0 || !create.hDevice) {
+		KMT_CLOSEADAPTER close = { selected.hAdapter };
+		close_fn(&close);
 		log("FAILED: D3DKMTCreateDevice on our adapter");
-		return false;
+		goto fail;
 	}
+	// Keep the adapter, device and gdi32 escape entry point for the process task.
+	adapter = selected.hAdapter;
+	adapter_luid = selected.AdapterLuid;
+	kosm_only = only;
 	device = create.hDevice;
 	return true;
+fail:
+	escape_fn = NULL;
+	FreeLibrary(gdi);
+	return false;
 }
 
 bool pvg_kmt_control(DWORD code, const void *in, DWORD in_size, void *out, DWORD out_size,

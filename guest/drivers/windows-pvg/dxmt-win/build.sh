@@ -73,17 +73,28 @@ done
 if [ ! -d "$out/src" ]; then
 	test "$(git -C "$dxmt_clone" rev-parse --short=7 HEAD)" = "$dxmt_commit"
 	cp -c -R "$dxmt_clone" "$out/src"
-	# New files of the diff marked intent-to-add, so that git diff sees them.
-	for p in "$src/patches/dxmt-faa73e4/"*.diff; do
+	for p in "$src/patches/dxmt-faa73e4/"*.diff "$src/patches/dxmt-windows-sharing.patch"; do
 		git -C "$out/src" apply --intent-to-add "$p"
 	done
 fi
-git -C "$out/src" diff "$dxmt_commit" > "$out/dxmt.diff.now"
-# Each split diff's first line is its SPDX line, which git diff does not write.
-{ for p in "$src/patches/dxmt-faa73e4/"*.diff; do tail -n +2 "$p"; done; } | cmp -s "$out/dxmt.diff.now" - || {
-	echo "build.sh: the DXMT copy differs from patches/dxmt-faa73e4/*.diff (see $out/dxmt.diff.now)" >&2
-	exit 1
-}
+# Check the cached source against the pinned tree plus both patch sets.
+# An independent index also covers files introduced by the original port.
+(
+	GIT_INDEX_FILE=$(mktemp "$out/index.XXXXXX")
+	export GIT_INDEX_FILE
+	trap 'rm -f "$GIT_INDEX_FILE"' EXIT
+	git -C "$out/src" read-tree "$dxmt_commit"
+	for p in "$src/patches/dxmt-faa73e4/"*.diff "$src/patches/dxmt-windows-sharing.patch"; do
+		git -C "$out/src" apply --cached --whitespace=nowarn "$p"
+	done
+	git -C "$out/src" diff --exit-code > "$out/dxmt.diff.now" || {
+		echo "build.sh: the DXMT copy differs from its patches (see $out/dxmt.diff.now)" >&2
+		exit 1
+	}
+)
+
+# Source overlays for the native Windows sharing path in the patched DXMT.
+cp "$src"/pvg_shared_*.hpp "$src/../ruxnwddm/ruxnwddm_umd.h" "$out/src/src/d3d11/"
 
 # The triangle's libraries, as ruxnpvg/build.sh makes them: glslang and our
 # airc, nothing of the host vendor's.
@@ -565,12 +576,13 @@ fi
 	-o "$out/obj/memgrow.exe" -ld3d11 -ldxguid
 "${cc}++" -O2 -Wall -Wextra -Werror -mconsole "$src/videoprobe.cpp" -o "$out/obj/videoprobe.exe" -ld3d11 -ldxguid
 "${cc}++" -O2 -Wall -Wextra -Werror -mconsole "$src/outprobe.cpp" -o "$out/obj/outprobe.exe" -ldxgi -ld3d11 -ldxguid -luser32
+"${cc}++" -std=c++17 -O2 -static -municode "$src/d3d11share.cpp" -o "$out/obj/d3d11share.exe" -ld3d11 -ldxgi -ldxguid
 # kmtprobe: d3dkmthk.h from the SDK's shared headers, searched after llvm-mingw's own.
 "${cc}++" -O2 -Wall -Wextra -Werror -mconsole -idirafter "$root/.tools/wdk/microsoft.windows.sdk.cpp/c/Include/10.0.28000.0/shared" \
 	"$src/kmtprobe.cpp" -o "$out/obj/kmtprobe.exe" -ldxgi -ld3d11 -ldxguid -luser32 -lgdi32
 
 cp "$d3d11_dll" "$d3d12_dll" "$dxgi_dll" "$out/obj/winemetal.dll" \
-	"$out/obj/d3d11tri.exe" "$out/obj/d3d11tri-x64.exe" "$out/obj/d3d12tri.exe" "$out/obj/d3d12tri-x64.exe" \
+	"$out/obj/d3d11share.exe" "$out/obj/d3d11tri.exe" "$out/obj/d3d11tri-x64.exe" "$out/obj/d3d12tri.exe" "$out/obj/d3d12tri-x64.exe" \
 	"$out/obj/d3d12caps.exe" "$out/obj/d3d12caps-x64.exe" "$out/obj/d3d12cs.exe" "$out/obj/d3d12sm6.exe" "$out/obj/d3d12sm6-x64.exe" \
 	"$out/obj/d3d12more.exe" "$out/obj/d3d12more-x64.exe" \
 	"$out/obj/d3d9tri.exe" "$out/obj/d3d9tri-x64.exe" \
