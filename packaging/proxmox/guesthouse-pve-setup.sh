@@ -106,6 +106,7 @@ setup_identity() {
     number_between "$port" 1 65535 || die "no RDP port is available."
     [ ! -e "$(file "/etc/pve/lxc/$vmid.conf")" ] || die "container $vmid owns that ID."
     conf=$(file "/etc/pve/qemu-server/$vmid.conf")
+    pve_name=$(pve_machine_name "$name")
     for other in "$(file /etc/pve/qemu-server)"/*.conf; do
         [ -f "$other" ] && [ "$other" != "$conf" ] || continue
         other_cfg=$(vm_config "$other")
@@ -117,7 +118,7 @@ setup_identity() {
     if [ -f "$conf" ]; then
         [ "$stage" = vm ] || [ "$stage" = complete ] || die "VM $vmid already exists."
         cfg=$(vm_config "$conf")
-        [ "$(vm_line name "$cfg")" = "$name" ] &&
+        [ "$(vm_line name "$cfg")" = "$pve_name" ] &&
             printf '%s\n' "$cfg" | grep -qF "Made by guesthouse-pve from the machine $name of $user." ||
             die "VM $vmid doesn't match the saved plan."
     elif [ "$stage" = complete ]; then
@@ -147,10 +148,11 @@ setup_access() {
     cfg=$(vm_config "$conf")
     actual=$(vm_line args "$cfg" | sed -n 's/.*hostfwd=tcp:127\.0\.0\.1:\([0-9]*\)-:3389\([, ].*\|$\)/\1/p')
     number_between "$actual" 1 65535 || die "VM $vmid has no loopback RDP forward. Check qm config $vmid."
-    say "VM $vmid ($name). Remote Desktop on this host: 127.0.0.1:$actual."
+    say "VM $vmid ($pve_name). Remote Desktop on this host: 127.0.0.1:$actual."
     say "From another computer: ssh -L $actual:127.0.0.1:$actual root@THIS-HOST, then connect to 127.0.0.1:$actual."
     setup_store
-    say "Account gpupv. Password file: $store/machines/$name/windows-password"
+    machine_id=$(guesthouse_machine_id) || die "cannot resolve the Guesthouse machine."
+    say "Account gpupv. Password file: $store/machines/$machine_id/windows-password"
 }
 
 setup_media() {
@@ -247,7 +249,8 @@ setup() {
     number_between "$cores" 2 "$cpus" && number_between "$disk" 40 16384 && number_between "$ram" 4 999999 ||
         die "check the CPU, RAM and disk sizes."
     setup_store
-    machine=$(file "$store/machines/$name")
+    machine_id=$(guesthouse_machine_id) || die "cannot resolve the Guesthouse machine."
+    machine=$(file "$store/machines/$machine_id")
     if [ "$stage" != vm ]; then
         [ ! -e "$machine" ] || die "Guesthouse already has a machine called $name for $user."
     fi
@@ -257,7 +260,7 @@ setup() {
         setup_media
     fi
 
-    say "Windows VM $vmid ($name) for $user: $cores cores, $ram GiB RAM, $disk GiB on $storage."
+    say "Windows VM $vmid ($pve_name) for $user: $cores cores, $ram GiB RAM, $disk GiB on $storage."
     say "GPU: $chosen. ISO: $iso. Remote Desktop: 127.0.0.1:$port."
     case $driver in
         https://*) say "AMD installer: download the HTTPS link you supplied on this host." ;;

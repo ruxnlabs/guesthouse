@@ -35,6 +35,8 @@ The bootstrap adds [the signed repository](#the-repository), checks its key and 
 3. Choose the VM ID, disk storage and sizes. Review the plan before proceeding. When Landlock needs a host reboot, setup asks and defaults to waiting. After the reboot, run the same public line with the same suite, or run `guesthouse-pve setup`. It resumes the saved plan for that VM.
 4. Sign in to Windows with the account and password file reported at the end. Setup forwards Remote Desktop to a port on the host's loopback address. For example, if it prints `127.0.0.1:3389`, run `ssh -N -L 13389:127.0.0.1:3389 root@PVE-HOST` on your computer and connect your RDP client to `127.0.0.1:13389`. Substitute the printed port if it differs. The Proxmox console can go black after boot because Windows draws on Guesthouse's display.
 
+Guesthouse keeps each machine in a folder named after its ID. For example, a machine named `Win11--Test` may have the ID `win11-test` or `win11-test-2` if the first ID is taken. Setup shows the password file for the assigned ID. The Proxmox VM keeps the chosen name when it is a valid DNS name, otherwise setup uses the normalized name.
+
 Repeating a completed setup prints that VM's connection details. To create another Windows VM, use [`vm new`](#making-a-vm). For a VM on a bridge, see [Remote Desktop on a bridge](#things-to-know).
 
 ### The package and repository

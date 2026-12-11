@@ -29,6 +29,14 @@ echo "guesthouse-vm \$*" >>"$T/calls"
 m=$machines/\$2
 case \$1 in
     new)
+        title=\$2
+        base=\$(printf '%s' "\$title" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/-$//')
+        id=\$base count=1
+        while [ -e "$machines/\$id" ] || [ -L "$machines/\$id" ] ||
+              [ -e "$machines/.duplicating/\$id" ] || [ -L "$machines/.duplicating/\$id" ]; do
+            count=\$((count + 1)); id=\$base-\$count
+        done
+        m=$machines/\$id
         cores=0 ram=0 iso='' card=''
         while [ \$# -gt 0 ]; do
             case \$1 in --amd-card) card=\$2 ;; --cores) cores=\$2 ;; --ram) ram=\$2 ;; --iso) iso=\$2 ;; esac
@@ -36,8 +44,17 @@ case \$1 in
         done
         mkdir -p "\$m"
         printf '{\n  "id": "%s",\n  "name": "%s",\n  "disk": "/home/alice/.local/share/guesthouse/machines/%s/disk.qcow2",\n  "cores": %s,\n  "ram_gib": %s,\n  "iso": "%s",\n  "amd_gpu": "%s",\n  "installing": true,\n  "mac": "52:54:00:12:34:56"\n}\n' \
-            "\${m##*/}" "\${m##*/}" "\${m##*/}" "\$cores" "\$ram" "\$iso" "\$card" >"\$m/machine.json" ;;
+            "\${m##*/}" "\$title" "\${m##*/}" "\$cores" "\$ram" "\$iso" "\$card" >"\$m/machine.json" ;;
     install)
+        # Guesthouse accepts either an ID or a display name for install.
+        if [ ! -f "\$m/machine.json" ]; then
+            for record in "$machines"/*/machine.json; do
+                if grep -Fxiq -- "  \\"name\\": \\"\$2\\"," "\$record" 2>/dev/null; then
+                    m=\${record%/machine.json}
+                    break
+                fi
+            done
+        fi
         sed -i -e 's/"installing": true/"installing": false/' -e 's/"iso": ".*"/"iso": ""/' "\$m/machine.json"
         cp "$S/recipe-outcome" "\$m/recipe-result.json" ;;
 esac
@@ -343,4 +360,35 @@ test_vm_new_says_how_to_stop_a_daemon_a_failed_start_left() {
     run_vm "${args[@]}" --yes
     exit_was 1
     said "systemctl stop guesthouse-daemon-145 stops it, or the next qm start 145 does."
+}
+
+test_vm_new_resumes_the_suffixed_machine_after_prepare() {
+    make_vm_stand_ins
+    mkdir -p "$machines/win11-test"
+    printf '{"name":"Another VM"}\n' >"$machines/win11-test/machine.json"
+    mapfile -t args < <(vm_args)
+    args[0]=Win11-Test
+    run_vm "${args[@]}" --prepare --yes
+    exit_was 0
+    : >"$T/calls"
+    run_vm Win11-Test --vmid 145 --user alice --finish --yes
+    exit_was 0
+    not_called "guesthouse-vm new"
+    called "guesthouse-vm install win11-test-2"
+    called "guesthouse-vm stop win11-test-2"
+    called "setup-vm.sh --user alice 145 win11-test-2"
+    called "import-from=/home/alice/.local/share/guesthouse/machines/win11-test-2/disk.qcow2"
+    said "/machines/win11-test-2/windows-password"
+}
+
+test_vm_new_stops_before_touching_two_machines_with_the_same_name() {
+    make_vm_stand_ins
+    for id in win11-test win11-test-2; do
+        mkdir -p "$machines/$id"
+        printf '{"name":"Win11-Test"}\n' >"$machines/$id/machine.json"
+    done
+    run_vm Win11-Test --vmid 145 --user alice --finish --yes
+    [ "$status" -ne 0 ] || fail "two machines with the same name were accepted"
+    said "Several Guesthouse machines have this name."
+    [ ! -s "$T/calls" ] || fail "an ambiguous name ran a command: $(cat "$T/calls")"
 }

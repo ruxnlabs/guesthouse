@@ -277,10 +277,21 @@ do_recipe() {
 }
 
 do_machine() {
+    current_id=$(guesthouse_machine_id) || return 1
+    if [ "$current_id" != "$machine_id" ] || [ -e "$(file "$machine_dir/machine.json")" ]; then
+        say "The Guesthouse library changed since the plan. Run vm new again."
+        return 1
+    fi
     set -- new "$name" --iso "$iso" --kind windows --amd-card "$card"
     [ -z "$new_driver_option" ] || set -- "$@" "$new_driver_option" "$driver"
     run as_user "$(file "$program/guesthouse-vm")" "$@" --cores "$cores" --ram "$ram" --disk "$disk" \
         --remote-desktop on --set-up-for "$SATA_RECIPE" --yes || return 1
+    # Verify the ID after creation too, before installing or importing a possibly different disk.
+    created_id=$(guesthouse_machine_id created) && [ "$created_id" = "$machine_id" ] || {
+        iso_copy=''  # The new machine may still need its staged ISO.
+        say "The created machine does not match the planned ID $machine_id. Check the library before continuing."
+        return 1
+    }
     if [ -n "$driver_copy" ]; then
         drop_copy "$driver_copy" || return 1
         driver_copy=''
@@ -311,11 +322,11 @@ clean_copies() {
 }
 
 do_install() {
-    log "run as $user: guesthouse-vm install $name"
-    say "  # as $user: guesthouse-vm install $name"
+    log "run as $user: guesthouse-vm install $machine_id"
+    say "  # as $user: guesthouse-vm install $machine_id"
     # The machine names the ISO it was made with, the copy if one was made, until the install is done.
     machine_iso=$(machine_value iso)
-    as_user "$(file "$program/guesthouse-vm")" install "$name" || return 1
+    as_user "$(file "$program/guesthouse-vm")" install "$machine_id" || return 1
     drop_iso_copy "$machine_iso"
 }
 
@@ -327,12 +338,12 @@ do_stop_machine() {
         *'"state":"done"'*) ;;
         *)
             say "  The recipe's step that lets Windows boot from SATA hasn't said it's done: ${outcome:-nothing yet}."
-            say "  With the machine running, guesthouse-vm recipe $name as $user runs it again. Then run this again."
+            say "  With the machine running, guesthouse-vm recipe $machine_id as $user runs it again. Then run this again."
             return 1 ;;
     esac
-    say "  # as $user: guesthouse-vm stop $name"
-    log "run as $user: guesthouse-vm stop $name"
-    as_user "$(file "$program/guesthouse-vm")" stop "$name" || true
+    say "  # as $user: guesthouse-vm stop $machine_id"
+    log "run as $user: guesthouse-vm stop $machine_id"
+    as_user "$(file "$program/guesthouse-vm")" stop "$machine_id" || true
     # guesthouse-vm says the machine is off a few seconds before its QEMU has ended.
     waited=0
     while pgrep -u "$uid" -f "$disk_path" >/dev/null 2>&1; do
@@ -350,10 +361,10 @@ do_create() {
     machine_mac=$(machine_value mac)
     printf '%s\n' "$machine_mac" | grep -Eqx '([0-9a-f]{2}:){5}[0-9a-f]{2}' && mac=$machine_mac
     if pgrep -u "$uid" -f "$disk_path" >/dev/null 2>&1; then
-        say "  A QEMU of $user's has $disk_path open, so it isn't imported. guesthouse-vm stop $name, as $user."
+        say "  A QEMU of $user's has $disk_path open, so it isn't imported. guesthouse-vm stop $machine_id, as $user."
         return 1
     fi
-    set -- create "$vmid" --name "$name" --ostype win11 --machine q35 --bios ovmf --cpu host,flags=-nested-virt \
+    set -- create "$vmid" --name "$pve_name" --ostype win11 --machine q35 --bios ovmf --cpu host,flags=-nested-virt \
         --cores "$cores" --sockets 1 --memory "$((ram * 1024))" --balloon 0 --vga std,memory=8 --tablet 1 --localtime 0 \
         --efidisk0 "$storage:1,efitype=4m,pre-enrolled-keys=1" --tpmstate0 "$storage:1,version=v2.0" \
         --sata0 "$storage:0,import-from=$disk_path,discard=on,ssd=1" --boot order=sata0 --onboot 0 \
@@ -366,7 +377,7 @@ do_create() {
 }
 
 do_setup_vm() {
-    run sh "$SETUP_VM" --user "$user" "$vmid" "$name"
+    run sh "$SETUP_VM" --user "$user" "$vmid" "$machine_id"
 }
 
 do_start() {
@@ -418,7 +429,7 @@ PLAN
 
 # How to get in, said at the end.
 say_access() {
-    say "VM $vmid, $name, is the Windows of $user's machine $name, with the GPU."
+    say "VM $vmid, $pve_name, is the Windows of $user's machine $name, with the GPU."
     say "Proxmox's console goes black once Windows is up, as it draws on Guesthouse's display."
     case $network in
         nat)
@@ -471,7 +482,7 @@ vm_new() {
             *) die "vm new has no option $1." ;;
         esac
     done
-    case $iso$driver in *[[:cntrl:]]*) die "paths in the plan must fit on one line without control characters." ;; esac
+    case $name$iso$driver in *[[:cntrl:]]*) die "paths in the plan must fit on one line without control characters." ;; esac
     printf '%s\n' "$name" | grep -Eqx '[A-Za-z0-9][A-Za-z0-9_.-]{0,39}' || die "$name isn't a name for a machine: letters, digits and _ . -"
     printf '%s\n' "$user" | grep -Eqx '[a-z_][a-z0-9_-]{0,31}' && [ "$user" != root ] || die "$user isn't an ordinary user's name."
     [ -n "$vmid" ] || die "vm new takes --vmid, the new VM's ID."
@@ -514,7 +525,9 @@ vm_new() {
         esac
     fi
     case $store in *[[:cntrl:]]*) die "the Guesthouse store path contains control characters." ;; esac
-    machine_dir=$store/machines/$name
+    machine_id=$(guesthouse_machine_id) || die "cannot resolve the Guesthouse machine."
+    machine_dir=$store/machines/$machine_id
+    pve_name=$(pve_machine_name "$name")
     stage=$home/$WORK_FOLDER/$name-$vmid
     made='' installed=''
     if [ -f "$(file "$machine_dir/machine.json")" ]; then
@@ -545,7 +558,7 @@ vm_new() {
     conf=$(file "/etc/pve/qemu-server/$vmid.conf")
     vm_made='' vm_set_up='' vm_running=''
     if [ -f "$conf" ]; then
-        grep -q "guesthouse-pve from the machine $name of $user" "$conf" ||
+        grep -qF "guesthouse-pve from the machine $name of $user." "$conf" ||
             die "VM $vmid is there already, and wasn't made from the machine $name. Name another with --vmid."
         vm_made=1
         case $(vm_line hookscript "$(vm_config "$conf")") in
@@ -588,7 +601,7 @@ vm_new() {
         [ "$((ram * 1024))" -le "$spare" ] ||
             host_note "This host has $((spare / 1024)) GiB of RAM to spare now, beside 2 GiB for itself, and the VM takes $ram GiB whole at each start. Its hookscript won't start it until that's free."
         step machine "As $user: guesthouse-vm new $name --iso ${iso##*/} --kind windows --amd-card $card${new_driver_option:+ $new_driver_option ${driver##*/}} --cores $cores --ram $ram --disk $disk --remote-desktop on --set-up-for $SATA_RECIPE --yes. It makes the disk in $machine_dir." \
-            "as $user: guesthouse-vm remove $name --yes"
+            "as $user: guesthouse-vm remove $machine_id --yes"
     elif [ "$part" = prepare ]; then
         host_note "The machine $name of $user is made already."
     fi
@@ -625,22 +638,22 @@ vm_new() {
             fi
         fi
         [ -n "$installed" ] ||
-            step install "As $user: guesthouse-vm install $name. Windows installs by itself, in about 10 minutes, then starts once more for the recipe's step." \
-                "as $user: guesthouse-vm remove $name --yes"
+            step install "As $user: guesthouse-vm install $machine_id. Windows installs by itself, in about 10 minutes, then starts once more for the recipe's step." \
+                "as $user: guesthouse-vm remove $machine_id --yes"
         if [ -z "$vm_made" ]; then
-            step stop_machine "Once the recipe's step has said it's done: as $user, guesthouse-vm stop $name, so Windows shuts down cleanly with nothing booting in between. The machine stays in Guesthouse, off." \
-                "as $user: guesthouse-vm start $name, never while the VM runs"
+            step stop_machine "Once the recipe's step has said it's done: as $user, guesthouse-vm stop $machine_id, so Windows shuts down cleanly with nothing booting in between. The machine stays in Guesthouse, off." \
+                "as $user: guesthouse-vm start $machine_id, never while the VM runs"
             case $network in
                 nat)
                     net="QEMU's own network, as Guesthouse has it, with Remote Desktop at 127.0.0.1:$rdp_port on this host"
                     [ -z "$agent_port" ] || net="$net, and Guesthouse's agent at 127.0.0.1:$agent_port" ;;
                 bridge) net="a network card on $bridge, where Remote Desktop is shut until a rule in Windows lets it in" ;;
             esac
-            step create "qm create $vmid --name $name: Windows 11, OVMF with Microsoft's keys, q35, cpu host, $cores cores, $ram GiB, balloon 0, onboot 0, a new EFI disk and TPM, $net, and the machine's disk imported from $disk_path to $storage as sata0. Its notes say it needs Guesthouse." \
+            step create "qm create $vmid --name $pve_name: Windows 11, OVMF with Microsoft's keys, q35, cpu host, $cores cores, $ram GiB, balloon 0, onboot 0, a new EFI disk and TPM, $net, and the machine's disk imported from $disk_path to $storage as sata0. Its notes say it needs Guesthouse." \
                 "qm destroy $vmid --purge"
         fi
         [ -n "$vm_set_up" ] ||
-            step setup_vm "setup-vm.sh --user $user $vmid $name: the GPU's words and the agent's serial controller in args, memory and balloon, the hookscript in $SNIPPETS_STORAGE's snippets, and /etc/guesthouse/proxmox/$vmid.conf." \
+            step setup_vm "setup-vm.sh --user $user $vmid $machine_id: the GPU's words and the agent's serial controller in args, memory and balloon, the hookscript in $SNIPPETS_STORAGE's snippets, and /etc/guesthouse/proxmox/$vmid.conf." \
                 "qm set $vmid --delete args,hookscript, then rm /etc/guesthouse/proxmox/$vmid.conf"
         [ -n "$vm_running" ] || step start "qm start $vmid." "qm shutdown $vmid"
     fi

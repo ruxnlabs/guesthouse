@@ -226,9 +226,13 @@ STUB
 
 # Exercise the published entry point twice using the real packaged dispatch and every subcommand.
 public_line_vm() {
-    local maker=$1 pci=$2 installer="/srv/iso/$1.exe"
+    local maker=$1 pci=$2 installer="/srv/iso/$1.exe" name=${3:-windows-305} machine_id=${4:-windows-305}
+    local pve_name=${5:-$name}
     make_setup_stand_ins
     make_vm_stand_ins
+    if [ "$machine_id" = win11-test-2 ]; then
+        mkdir -p "$machines/.duplicating/win11-test"
+    fi
     case $maker in
         nvidia) make_card "$pci" 0x10de 0x2208 nvidia ;;
         intel) make_card "$pci" 0x8086 0xe20b xe ;;
@@ -251,25 +255,28 @@ EOF_STUB
     local -x GUESTHOUSE_PVE_SETUP_VM="$T/bin/setup-vm.sh"
     {
         if [ "$maker" != amd ]; then printf '%s\n' "$pci"; fi
-        printf '%s\n' '' '' alice /srv/iso/win.iso "$installer" '' '' '' yes yes yes yes
+        printf '%s\n' '' "$name" alice /srv/iso/win.iso "$installer" '' '' '' yes yes yes yes
     } >"$T/answers"
     terminal_run 'cat "$BOOTSTRAP" | "$SHELL_UNDER_TEST" -s -- --suite testing'
     exit_was 0
     [ "$status" = 0 ] || return
-    called "guesthouse-vm new windows-305 --iso /srv/iso/win.iso --kind windows --amd-card $pci"
+    called "guesthouse-vm new $name --iso /srv/iso/win.iso --kind windows --amd-card $pci"
     case $maker in
         amd) called " --amd-driver $installer" ;;
         intel) called " --intel-driver $installer" ;;
         nvidia) called "guesthouse-vm setup --driver $installer --card $pci" ;;
     esac
-    called "qm create 305 --name windows-305"
-    called "setup-vm.sh --user alice 305 windows-305"
+    called "qm create 305 --name $pve_name"
+    called "import-from=/home/alice/.local/share/guesthouse/machines/$machine_id/disk.qcow2"
+    called "setup-vm.sh --user alice 305 $machine_id"
     called "qm start 305"
     said "Remote Desktop: 127.0.0.1:3389"
     : >"$T/answers"
     terminal_run 'cat "$BOOTSTRAP" | "$SHELL_UNDER_TEST" -s -- --suite testing'
     exit_was 0
-    said "VM 305 (windows-305). Remote Desktop on this host:"
+    said "VM 305 ($pve_name). Remote Desktop on this host:"
+    said "/machines/$machine_id/windows-password"
+    [ "$(grep -c '^guesthouse-vm new' "$T/calls")" = 1 ] || fail "two Guesthouse machines"
     [ "$(grep -c '^qm create' "$T/calls")" = 1 ] || fail "two imports"
 }
 
@@ -283,4 +290,12 @@ test_assistant_from_the_public_line_with_nvidia_on_a_mixed_host() {
 
 test_assistant_from_the_public_line_with_intel_on_a_mixed_host() {
     public_line_vm intel 0000:04:00.0
+}
+
+test_assistant_uses_the_machine_id_for_a_mixed_case_name() {
+    public_line_vm amd 0000:c4:00.0 Win11--Test win11-test
+}
+
+test_assistant_uses_the_suffixed_id_and_a_valid_proxmox_name() {
+    public_line_vm amd 0000:c4:00.0 Win11-Test- win11-test-2 win11-test
 }
