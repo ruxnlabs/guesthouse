@@ -4,9 +4,8 @@
 #   curl -fsSL https://pkg.ruxn.com/proxmox-setup.sh | sh
 #
 # It adds Guesthouse's signed repository, pkg.ruxn.com/proxmox, with its key checked against the fingerprint
-# below, installs the package guesthouse-pve from there, and nothing else. Then it runs guesthouse-pve check,
-# which only reads, and says what comes next: guesthouse-pve host, qemu and vm new, which each show their plan
-# and wait for yes. docs/proxmox.md has the same by hand.
+# below, installs guesthouse-pve, then opens its setup at the terminal if that release offers it. With an
+# older release, without a terminal, or with --check-only, it runs check and prints the manual steps. docs/proxmox.md has the same by hand.
 #
 # The repository has a pve-qemu-kvm with GPU-PV too, which sorts above Proxmox's own. The pin guesthouse-pve
 # host writes keeps it out at -1, also where no other source has pve-qemu-kvm, so apt upgrade leaves Proxmox's
@@ -20,8 +19,8 @@
 # reads only the repository's file, so another source that fails, as Proxmox's enterprise repository does
 # without a subscription, doesn't stop it.
 #
-# Nothing runs until the last line, so a download that gets cut off does nothing. It ends with 0 when
-# guesthouse-pve is installed, and with 1 when it isn't. What it changed goes in /var/log/guesthouse-pve.log,
+# Nothing runs until the last line, so a download that gets cut off does nothing. An interactive run returns the result of setup.
+# A check-only bootstrap ends with 0 once guesthouse-pve is installed. What it changed goes in /var/log/guesthouse-pve.log,
 # with host's. GUESTHOUSE_PVE_ROOT puts a folder in front of each file it reads or writes, for the tests, and
 # the programs it runs come from PATH.
 
@@ -269,7 +268,7 @@ setup_package() {
 
 setup_main() {
     ROOT=${GUESTHOUSE_PVE_ROOT:-}
-    suite=stable suite_given=''
+    suite=stable suite_given='' check_only=''
     while [ $# -gt 0 ]; do
         case $1 in
             --suite)
@@ -278,11 +277,13 @@ setup_main() {
                     *) die "--suite takes stable or testing." ;;
                 esac
                 shift 2 ;;
+            --check-only) check_only=1 && shift ;;
             -h | --help)
-                say "Usage, as root on a Proxmox VE 9 host: curl -fsSL https://pkg.ruxn.com/proxmox-setup.sh | sh [-s -- --suite stable|testing]"
-                say "It adds pkg.ruxn.com/proxmox, installs guesthouse-pve from there and runs guesthouse-pve check. $DOCS"
+                say "Usage, as root on a Proxmox VE 9 host: curl -fsSL https://pkg.ruxn.com/proxmox-setup.sh | sh"
+                say "Options after sh -s --: --suite stable|testing, --check-only."
+                say "It adds pkg.ruxn.com/proxmox, installs guesthouse-pve from there and opens its setup at the terminal if available. --check-only stops after check. $DOCS"
                 return 0 ;;
-            *) die "there's no option $1. There's --suite stable|testing." ;;
+            *) die "there's no option $1. There's --suite stable|testing and --check-only." ;;
         esac
     done
     setup_guards
@@ -297,6 +298,16 @@ setup_main() {
     command=$(file /usr/sbin/guesthouse-pve)
     [ -x "$command" ] || die "guesthouse-pve $version is installed, but /usr/sbin/guesthouse-pve isn't there."
     say ""
+    # help exists in the first package too. Match a whole command synopsis, never prose
+    # mentioning setup-vm.sh, or a release number inferred from the repository.
+    if [ -z "$check_only" ] && [ -t 1 ] && ( : </dev/tty ) 2>/dev/null; then
+        usage=$("$command" help </dev/null) || usage=''
+        if printf '%s\n' "$usage" | grep -Eq '^[[:space:]]*(packaging/proxmox/guesthouse-pve[.]sh|guesthouse-pve) setup$'; then
+            "$command" setup </dev/tty
+            return $?
+        fi
+        say "guesthouse-pve $version has no interactive setup. The manual steps follow."
+    fi
     say "guesthouse-pve $version is installed. Its check, which changes nothing:"
     say ""
     "$command" check </dev/null

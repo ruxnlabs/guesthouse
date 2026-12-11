@@ -808,6 +808,8 @@ test_check_says_where_guesthouse_s_package_comes_from() {
 # setup.sh's tests, on the same made-up hosts.
 # shellcheck source=tests/proxmox/setup-tests.sh
 . "$HERE/setup-tests.sh"
+# shellcheck source=tests/proxmox/assistant-tests.sh
+. "$HERE/assistant-tests.sh"
 
 # --- Running them ---
 
