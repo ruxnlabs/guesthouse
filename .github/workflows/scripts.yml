@@ -27,7 +27,7 @@ jobs:
           shellcheck --version
           git ls-files -z '*.sh' | xargs -0 shellcheck --severity=warning
       # Ubuntu's sh is dash, as Proxmox VE's is.
-      - name: Proxmox's check, on made-up hosts
+      - name: Proxmox's check and the one line, on made-up hosts
         run: bash tests/proxmox/run.sh
       - name: Proxmox's setup, on made-up printed scripts
         run: bash tests/proxmox/setup-vm.sh
@@ -41,12 +41,18 @@ jobs:
         run: bash tests/packages/proxmox-plan.sh
       - name: Guesthouse's packages in Proxmox's repository, on made-up repositories
         run: bash tests/packages/proxmox-set.sh
+      - name: The guesthouse-pve package, built from this checkout's scripts
+        run: bash tests/packages/build-guesthouse-pve.sh
       - name: The Windows graphics driver's sources
         run: sh tests/windows-pvg/check-driver-sources.sh
       - name: The Android image's signing keys step
         run: bash tests/android/keys.sh
       - name: The Linux graphics driver's sources
         run: sh tests/linux-pvg/check-driver-sources.sh
+      - name: The Kosmodrom cursor record in both guest drivers
+        run: sh tests/kosm/check-cursor.sh
+      - name: The graphics drivers' copies of the Kosmodrom protocol
+        run: sh tests/kosm/check-protocol.sh
       - name: The drive setup's manifest and its undo, on a made-up system
         run: sh tests/windows/drive-manifest.sh && bash tests/windows/drive-manifest.sh
       - name: Release notes, on a made-up repo

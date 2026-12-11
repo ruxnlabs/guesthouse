@@ -32,8 +32,8 @@
 //! The most a chip takes is fixed by its family, and it is known for those AMD's kernel driver
 //! knows, from RDNA1 cards to RDNA4 cards and their APUs. On any other card the
 //! switch is refused with a warning, as a made-up number would have the guest's driver plan by it.
-//! It is refused too on a card with more than one video instance, where the copy isn't all that
-//! amdgpu reads: see [`most_throughput`].
+//! It is refused too on a card with more than one video instance before VCN 4, as nothing here has
+//! looked at what amdgpu reads of work there: see [`most_throughput`].
 
 use crate::info::DeviceInfo;
 use crate::protocol::escape::EscapeCode;
@@ -83,6 +83,9 @@ const KNOWN_FAMILIES: [u32; 9] = [143, 145, 146, 148, 149, 150, 152, 153, 154];
 /// a second. AMD's driver gives the same figure for each, not scaled by clocks or instances.
 const MOST_THROUGHPUT: u32 = 2_937_600;
 
+/// The first VCN major version whose cards are offered video with more than one instance.
+const FIRST_MANY_INSTANCES: u32 = 4;
+
 /// The first session's ID. Zero is never one.
 const FIRST_SESSION: u32 = 1;
 /// How many sessions a guest may have open. Far more than its programs open, and few enough that a
@@ -94,7 +97,8 @@ pub const MOST_SESSIONS: usize = 4096;
 pub enum NotOffered {
     /// amdgpu has no ring for it, as on a card whose video engine is off or has none.
     NoRing,
-    /// amdgpu says the card has this many video instances, not one, or 0 if it wouldn't say.
+    /// amdgpu says the card has this many video instances, more than one on a video engine older
+    /// than VCN 4 or of a version it wouldn't say, or 0 if it wouldn't say how many.
     Instances(u32),
     /// The most this family of chips takes isn't known.
     UnknownFamily(u32),
@@ -105,12 +109,12 @@ impl fmt::Display for NotOffered {
         match self {
             Self::NoRing => f.write_str("amdgpu has no video ring ready on this card"),
             Self::Instances(0) => f.write_str(
-                "amdgpu didn't say how many video instances this card has, and video is offered only on a card \
-                 with one",
+                "amdgpu didn't say how many video instances this card has, and video needs to know",
             ),
             Self::Instances(count) => write!(
                 f,
-                "amdgpu says this card has {count} video instances, and video is offered only on a card with one"
+                "amdgpu says this card has {count} video instances, and video is offered on a card with more \
+                 than one only from VCN {FIRST_MANY_INSTANCES} on"
             ),
             Self::UnknownFamily(family) => write!(
                 f,
@@ -124,19 +128,22 @@ impl fmt::Display for NotOffered {
 /// The most video work the card's chip takes at once, in macroblocks a second, which the guest's
 /// driver has to be told. A card with no answer is one whose video engine isn't offered.
 ///
-/// A card with more than one video instance gets none, whatever its family. On a chip with a
-/// second instance, amdgpu reads more than the command buffer for work it puts on that instance: it
-/// follows the decode message buffer the commands name by GPU address and maps that with the CPU
-/// too, and that buffer is the guest's, which the copy in [`crate::video_ib`] doesn't cover. With
-/// one instance that never comes into it. That is from reading amdgpu's VCN 4.0 code. It is asked
-/// of the card rather than taken from its family, as each of amdgpu's family numbers covers several
-/// chips. amdgpu counts an instance it has turned off as well, so a chip with one of two turned off
-/// gets none either.
+/// A card with more than one video instance gets it from VCN 4 on, such as an RX 7900 XTX's two
+/// VCN 4.0.0. On a chip with a second instance, amdgpu reads more than the command buffer for work
+/// it puts on that instance: it follows the decode message the commands name and maps that with the
+/// CPU too, and the daemon copies the message for it, as it does the commands: see
+/// [`crate::video_message`]. That is from reading amdgpu's VCN 4.0 code; VCN 4.0.5 and 5.0.0 read
+/// nothing there. Before VCN 4 the video engine has no single ring for decode and encode, and what
+/// amdgpu reads of work there wasn't looked at, so a card of more than one instance gets none.
+/// The count is asked of the card rather than taken from its family, as each of amdgpu's family
+/// numbers covers several chips. The guest is told of one instance in any case, as the daemon gives
+/// it one node, and amdgpu spreads the work over the instances itself.
 pub fn most_throughput(info: &DeviceInfo) -> Result<u32, NotOffered> {
     if !info.video_ring {
         return Err(NotOffered::NoRing);
     }
-    if info.video_instances != 1 {
+    let many_allowed = info.video_version.0 >= FIRST_MANY_INSTANCES;
+    if info.video_instances == 0 || (info.video_instances > 1 && !many_allowed) {
         return Err(NotOffered::Instances(info.video_instances));
     }
     match info.family {
@@ -387,12 +394,30 @@ mod tests {
     }
 
     #[test]
-    fn a_card_with_other_than_one_video_instance_is_not_offered_whatever_its_family() {
-        for family in [148, 150, 152, 151] {
-            for count in [0, 2, 4] {
-                let info = DeviceInfo { video_instances: count, ..card(family, true) };
-                assert_eq!(most_throughput(&info), Err(NotOffered::Instances(count)));
+    fn a_card_with_more_than_one_video_instance_is_offered_from_vcn_4_on() {
+        // An RX 7900 XTX: GC 11.0.0, two VCN 4.0.0. And an RDNA4 card with two, if there is one.
+        for (family, version) in [(145, (4, 0)), (152, (5, 0)), (150, (4, 0))] {
+            for count in [2, 4] {
+                let info =
+                    DeviceInfo { video_instances: count, video_version: version, ..card(family, true) };
+                assert_eq!(most_throughput(&info), Ok(MOST_THROUGHPUT), "family {family}, {count} instances");
             }
+        }
+        // An RX 6900 XT's two VCN 3.0, and a card that won't say its version.
+        for version in [(3, 0), (0, 0)] {
+            let info = DeviceInfo { video_instances: 2, video_version: version, ..card(143, true) };
+            assert_eq!(most_throughput(&info), Err(NotOffered::Instances(2)), "{version:?}");
+        }
+        // Two instances doesn't make a family known.
+        let info = DeviceInfo { video_instances: 2, video_version: (4, 0), ..card(151, true) };
+        assert_eq!(most_throughput(&info), Err(NotOffered::UnknownFamily(151)));
+    }
+
+    #[test]
+    fn a_card_that_wont_say_its_video_instances_is_not_offered_whatever_its_family() {
+        for family in [148, 150, 152, 151] {
+            let info = DeviceInfo { video_instances: 0, video_version: (5, 0), ..card(family, true) };
+            assert_eq!(most_throughput(&info), Err(NotOffered::Instances(0)));
         }
         // No ring is said first, as it is the plainer reason.
         assert_eq!(
@@ -406,11 +431,12 @@ mod tests {
         assert_eq!(NotOffered::NoRing.to_string(), "amdgpu has no video ring ready on this card");
         assert_eq!(
             NotOffered::Instances(2).to_string(),
-            "amdgpu says this card has 2 video instances, and video is offered only on a card with one"
+            "amdgpu says this card has 2 video instances, and video is offered on a card with more than one only \
+             from VCN 4 on"
         );
         assert_eq!(
             NotOffered::Instances(0).to_string(),
-            "amdgpu didn't say how many video instances this card has, and video is offered only on a card with one"
+            "amdgpu didn't say how many video instances this card has, and video needs to know"
         );
         assert_eq!(
             NotOffered::UnknownFamily(151).to_string(),

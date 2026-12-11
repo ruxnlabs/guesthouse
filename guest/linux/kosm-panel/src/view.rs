@@ -17,7 +17,7 @@ use gpui::{
 use guesthouse_ui::line_edit::{EditMods, KeyEditOutcome, LineEdit};
 use guesthouse_ui::setup::{self, OnClose, framed, linux_titlebar};
 use guesthouse_ui::window_buttons::ButtonLayout;
-use guesthouse_ui::{AccentColor, BackdropMode, CustomThemeColors, Palette, ThemeFlavor};
+use guesthouse_ui::{BackdropMode, Palette};
 use std::rc::Rc;
 
 /// The window's three pages.
@@ -414,13 +414,7 @@ impl Panel {
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The desktop's light or dark, in the app's own colours.
-        let p = Palette::build(
-            ThemeFlavor::System,
-            AccentColor::default(),
-            self.backdrop,
-            &CustomThemeColors::default(),
-            window.appearance(),
-        );
+        let p = crate::window::palette(self.backdrop, window);
         let mut parts = Vec::new();
         let mut footer = Vec::new();
         pages::build(self, &p, &mut parts, &mut footer, cx);
@@ -440,8 +434,8 @@ impl Render for Panel {
         // No buttons until the desktop's layout is known, so they don't jump from one side to the other.
         let layout = self.buttons.clone().unwrap_or(ButtonLayout { left: Vec::new(), right: Vec::new() });
         let titlebar = linux_titlebar(TITLE, &p, &layout, window.is_maximized(), on_close);
-        let page =
-            div().size_full().child(setup::page(titlebar, vec![column.into_any_element()], footer, &p));
+        let header = div().flex_shrink_0().child(titlebar).child(pages::tabs(self, &p, cx));
+        let page = div().size_full().child(setup::page(header, vec![column.into_any_element()], footer, &p));
         framed(page, &p, window)
     }
 }

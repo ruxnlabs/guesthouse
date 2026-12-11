@@ -2,7 +2,7 @@
 
 A Windows guest with GPU-PV can be an ordinary Proxmox VM. `qm` starts and stops it, Proxmox Backup Server backs it up, and its disks, network and USB devices are Proxmox's. It takes three things: a `pve-qemu-kvm` built with the GPU-PV devices, the daemon running beside each VM, and the GPU's words in the VM's config.
 
-A tester has run this on one host since 20 November 2026. This page says what ran there, with the versions. Anything it doesn't name hasn't been tried.
+A tester has run this on one host since 20 November 2026. The runs below say what worked there and with which versions. The walkthrough for packages that provide the assistant is under [the one line](#the-one-line).
 
 ## What it ran on
 
@@ -16,13 +16,62 @@ A tester has run this on one host since 20 November 2026. This page says what ra
 
 The six patches in those packages are the `hw/hyperv` commits of `qemu/qemu-gpupv.patch` from 0.7.0. They're the same in 0.7.5. The first day ran on an earlier build with the same six patches, `11.1.3-2+virgl1+gpupv1`, which differed only in being built against virglrenderer 1.3.0 instead of Debian's 1.1.0. The table under [what ran](#what-ran) says which build each part ran on, where "both" means the two 11.1.3-2 builds. On `11.1.3-4+gpupv1` so far: both VMs started and stopped with `qm`, side by side, and its last row.
 
+On 10 December an existing Windows 11 VM on that 780M ran with `guesthouse=0.19.1-1` and `pve-qemu-kvm=11.1.3-4+gpupv3` from `testing`. The packages were put in by hand and the VM used an earlier copy of the hookscript. The guest agent answered, Direct3D 11 and 12, Vulkan and OpenGL found the card, and `qm shutdown` stopped the daemon and cleared its memory files. The [test report](https://github.com/ruxnlabs/guesthouse/issues/826#issuecomment-7596111353) is for that pair.
+
+## The one line
+
+Run this as root at a terminal on a single Proxmox VE 9 host on amd64. It takes the same line for every card the setup can use. The card stays with its host driver so Guesthouse can share it.
+
+```sh
+curl -fsSL https://pkg.ruxn.com/proxmox-setup.sh | sh
+```
+
+The bootstrap adds [the signed repository](#the-repository), checks its key and installs `guesthouse-pve`. When the installed package provides `guesthouse-pve setup` and the command has a terminal, it starts the assistant. Each step shows its changes and asks before applying them. With an older package, without a terminal, or with `sh -s -- --check-only`, the bootstrap runs `check` and prints the manual steps.
+
+### Setting up Windows from the terminal
+
+1. Put a Windows 11 x64 ISO on the host. You can get it from [Microsoft](https://www.microsoft.com/en-us/software-download/windows11). Bring the manufacturer's Windows driver installer for the Guesthouse release you're using. For AMD you can also paste an HTTPS link of your choice and the host downloads it. An existing NVIDIA setup can reuse its Windows driver. The selected GPU needs its Linux driver running on the host. [Card and driver support](card-support.md).
+2. Pick the card by its PCI address if several are available. Setup shows the manufacturer, PCI ID and, when available, the model. A card bound to `vfio-pci` stays with passthrough. The Radeon 780M has run on Proxmox, and an RX 6800 XT was set up manually on another host. NVIDIA under Proxmox still needs a hardware run. Intel support is experimental.
+3. Choose the VM ID, disk storage and sizes. Review the plan before proceeding. When Landlock needs a host reboot, setup asks and defaults to waiting. After the reboot, run the same public line with the same suite, or run `guesthouse-pve setup`. It resumes the saved plan for that VM.
+4. Sign in to Windows with the account and password file reported at the end. Setup forwards Remote Desktop to a port on the host's loopback address. For example, if it prints `127.0.0.1:3389`, run `ssh -N -L 13389:127.0.0.1:3389 root@PVE-HOST` on your computer and connect your RDP client to `127.0.0.1:13389`. Substitute the printed port if it differs. The Proxmox console can go black after boot because Windows draws on Guesthouse's display.
+
+Guesthouse keeps each machine in a folder named after its ID. For example, a machine named `Win11--Test` may have the ID `win11-test` or `win11-test-2` if the first ID is taken. Setup shows the password file for the assigned ID. The Proxmox VM keeps the chosen name when it is a valid DNS name, otherwise setup uses the normalized name.
+
+Repeating a completed setup prints that VM's connection details. To create another Windows VM, use [`vm new`](#making-a-vm). For a VM on a bridge, see [Remote Desktop on a bridge](#things-to-know).
+
+### The package and repository
+
+It takes `stable`, or `testing` with `curl -fsSL https://pkg.ruxn.com/proxmox-setup.sh | sh -s -- --suite testing`. It reads the suite's index first, and changes nothing when the suite has no `guesthouse-pve` yet, as `stable` hasn't until a set with it has run on a card. It writes the source and the pin that `host` writes, in the same files, so `host` and `qemu` find them and add nothing twice: the pin keeps the repository's `pve-qemu-kvm` out at -1, so `apt upgrade` leaves Proxmox's until `qemu` asks for the GPU-PV one, also when no other source has `pve-qemu-kvm`, as on a fresh host with only Proxmox's enterprise repository and no subscription. Then it says that Proxmox's own updates don't come either, and that `host --no-subscription` puts that right. Guesthouse itself comes with `host`. A source or a pin that's there already stays as it is, and so does the suite the source names, but `host`'s pin from before, at 100, which it puts anew. A key file with Guesthouse's key alone stays, and one with more keys, or another, is fetched anew. Another file that names the repository, as with another suite or its own `Signed-By`, stops it before anything changes: two would give apt two suites, or stop apt altogether. `apt-get update` reads only the repository's file, so another source that fails, as Proxmox's enterprise repository does without a subscription, doesn't stop it. Then `apt-get install --no-remove --no-install-recommends guesthouse-pve`. It stops with nothing changed when it isn't run as root, or not on Proxmox VE 9 on amd64, when there's no `gpg` to check the key with, or when the key isn't the one with that fingerprint alone. What it changed goes in `/var/log/guesthouse-pve.log`, with `host`'s. Nothing runs until its last line, so a download that gets cut off does nothing.
+
+The script, the key and the packages all come from pkg.ruxn.com, so the fingerprint check guards against a wrong key file, not against the server itself. The same by hand, with the fingerprint read here. It takes the key only when it's that one alone, as the one line does, and gpg gets a folder of its own:
+
+```sh
+install -d /etc/apt/keyrings
+key=$(mktemp) && home=$(mktemp -d)
+curl -fsSL https://pkg.ruxn.com/ruxn-pkg.gpg -o "$key"
+[ "$(gpg --homedir "$home" --show-keys --with-colons "$key" 2>/dev/null | awk -F: '$1 == "pub" { p = 1; next } $1 == "fpr" && p { print $10; p = 0 }')" = \
+  80BE19F31995110352B875E22425E7C41C3ACA45 ] && install -m 644 "$key" /etc/apt/keyrings/ruxn-pkg.gpg
+rm -rf "$key" "$home"
+printf '%s\n' 'Package: pve-qemu-kvm' 'Pin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm' 'Pin-Priority: -1' \
+  >/etc/apt/preferences.d/guesthouse-gpupv
+printf '%s\n' 'Types: deb' 'URIs: https://pkg.ruxn.com/proxmox' 'Suites: stable' 'Components: main' \
+  'Signed-By: /etc/apt/keyrings/ruxn-pkg.gpg' >/etc/apt/sources.list.d/guesthouse-gpupv.sources
+apt update && apt install guesthouse-pve
+```
+
+Unlike the one line, this doesn't look for another file that names the repository, and `apt update` stops at Proxmox's enterprise repository without a subscription. Turn that off first, or read this file alone: `apt-get update -o Dir::Etc::SourceList=/etc/apt/sources.list.d/guesthouse-gpupv.sources -o Dir::Etc::SourceParts=- -o APT::Get::List-Cleanup=0`.
+
+The package has the scripts of `packaging/proxmox` in `/usr/share/guesthouse-pve`, and `guesthouse-pve` in `/usr/sbin`, a link to `guesthouse-pve.sh` there. It doesn't have `build-pve-qemu-kvm.sh`, which needs the whole repository. Its version is a Guesthouse release's, and it's built from that release's source, the `guesthouse-VERSION-source.tar.xz` whose hash `install.sh` names, so its scripts are the ones of the release's tag. `packaging/packages/build-guesthouse-pve.sh` builds it, and a second build gives the same file. It needs Proxmox VE 9, `qemu-server` and `curl`, and nothing of Guesthouse's: Guesthouse comes with `host`, from the same suite, or stays the user's own from `install.sh`. `apt upgrade` brings each new one, and with it the hookscript of each VM it set up, [below](#setting-a-vm-up). To take it out, `apt remove guesthouse-pve`, then remove the source and the pin, as long as nothing else needs them.
+
+The one line and the package have run in a Debian 13 container, with Proxmox's own `pve-qemu-kvm`, Proxmox's enterprise repository failing beside it, and a signed repository of their own in place of pkg.ruxn.com: `guesthouse-pve` alone came in, and `apt upgrade` left Proxmox's `pve-qemu-kvm` as it was, both with `pve-no-subscription` on and with the enterprise repository alone. In the second case, `host`'s pin from before, at 100, let `apt upgrade` take the repository's build, and the one line put it right. And on made-up hosts in `tests/proxmox/run.sh`. Not on a Proxmox host yet.
+
 ## Checking a host
 
 ```
-packaging/proxmox/guesthouse-pve.sh check
+guesthouse-pve check
 ```
 
-These scripts run as root, and `setup-vm.sh` copies the hookscript that Proxmox runs as root at every start. Clone Guesthouse as root into a folder only root can change, such as `/root/guesthouse`, and run them from there, not from a checkout of the Guesthouse user's.
+From a clone of Guesthouse, each command here is `packaging/proxmox/guesthouse-pve.sh` in place of `guesthouse-pve`, and `setup-vm.sh` is in the same folder. These scripts run as root, and `setup-vm.sh` copies the hookscript that Proxmox runs as root at every start. So clone Guesthouse as root into a folder only root can change, such as `/root/guesthouse`, and run them from there, not from a checkout of the Guesthouse user's. The package's scripts are root's anyway.
 
 It runs as root and only reads. It says what the host has and lacks for a VM with the GPU, and then what to put right, in that order: Proxmox's enterprise repository left on without a subscription, a card that `vfio-pci` has or that its driver is kept off, Landlock with the `lsm=` line for the host's boot loader, the `pve-qemu-kvm`, whether its QEMU has the GPU-PV devices and what `setup-vm.sh` gives them, `owner=` among them, and what keeps it, a newer one from Proxmox, the user's groups, lingering and Guesthouse's GPU files, the packages for making a Windows guest and swtpm's AppArmor rules, where Guesthouse's package gets its updates, and each VM's `args:`, `memory:` and file in `/etc/guesthouse/proxmox` against each other, as the hookscript checks them. For a VM on a bridge it notes that Remote Desktop is shut from the LAN, below. `guesthouse-check`'s own lines come after the user's. It ends with 1 if something stops a VM or the making of its guest. `--report` prints the same without the names of users, the host and VMs, and without users' paths, for an issue.
 
@@ -31,12 +80,12 @@ It has run on the host here, where it found nothing to put right, and on made-up
 ## Setting a host up
 
 ```
-packaging/proxmox/guesthouse-pve.sh host [--user NAME] [--suite stable|testing] [--no-subscription] [--dry-run] [--yes]
+guesthouse-pve host [--user NAME] [--suite stable|testing] [--no-subscription] [--dry-run] [--yes]
 ```
 
 It runs as root and does what `check` would say for the host itself, and only what isn't done yet. It makes an ordinary user, `guesthouse` unless `--user` names another, puts it in the groups `kvm` and `render` and turns lingering on. It adds the signed repository `pkg.ruxn.com/proxmox`, in the file [the repository](#the-repository) below has for it, with the key checked against its fingerprint, and installs Guesthouse's package from there with `apt-get install --no-remove --no-install-recommends` once a dry run shows apt removes nothing for it. It says what the dry run brings, how many packages and their size, and the log keeps the dry run. On a host where apt doesn't know the package yet that comes after `apt-get update`, so the plan gives what a fresh Proxmox VE 9.3 got: 78 new packages, about 1.1 GB on disk, with gcc and GTK 4 among them. What it only recommends, pkexec with polkit and passt, is for the app on a desktop, and polkit would be a new service on the host. The package brings swtpm, 7zip, genisoimage and swtpm's AppArmor rules with it, and has the GPU's files from the start. A user who has Guesthouse from `install.sh` already keeps it, and the package isn't installed beside it. Last, it puts Landlock on the kernel's line, in `/etc/kernel/cmdline` or `/etc/default/grub` as the host boots, keeps the old file beside it as `.guesthouse-pve`, and runs `proxmox-boot-tool refresh` or `update-grub`. The list for `lsm=` is the modules the kernel runs now, with Landlock first, so none of them goes. On a fresh Proxmox VE 9.3 that's `lsm=landlock,lockdown,yama,apparmor,ima,evm`, and after the reboot the kernel runs `lockdown,capability,landlock,yama,apparmor,ima,evm`. The kernel's built-in list still names `integrity`, which it no longer has as a module of its own: it's `ima` and `evm` now.
 
-It takes `stable` unless `--suite testing` says, and reads the suite's index before it changes anything. A suite that isn't there stops it there, with what to do, as apt would fail at it, and so does a suite with no Guesthouse yet when none is installed. An installed one stays until the suite has a newer one. `stable` is like that until its first set. The repository has a `pve-qemu-kvm` with GPU-PV too, which sorts above Proxmox's own of the same version, so the next `apt full-upgrade` would take it. `host` leaves `pve-qemu-kvm` alone, so beside the source it writes a pin at 100 for it in `/etc/apt/preferences.d/guesthouse-gpupv`, and apt keeps Proxmox's. [`qemu`](#putting-its-pve-qemu-kvm-in) below puts its own pin in that file in its place, and a pin that's there already stays. A file for the other suite stays as it is unless `--suite` names one. A file with other words, or another file that names this repository, stays as it is too. When none of them has the repository on, `host` leaves Guesthouse's own repository and the package alone, and says what to do by hand. Going from `testing` to `stable` takes away no Guesthouse that's installed, as apt keeps a newer version until `stable` has a newer one still. The pin below for `pve-qemu-kvm`, at 1001, does take `stable`'s, older or not.
+It takes `stable` unless `--suite testing` says, and reads the suite's index before it changes anything. A suite that isn't there stops it there, with what to do, as apt would fail at it, and so does a suite with no Guesthouse yet when none is installed. An installed one stays until the suite has a newer one. `stable` is like that until its first set. The repository has a `pve-qemu-kvm` with GPU-PV too, which sorts above Proxmox's own of the same version, so the next `apt full-upgrade` would take it. `host` leaves `pve-qemu-kvm` alone, so beside the source it writes a pin at -1 for it in `/etc/apt/preferences.d/guesthouse-gpupv`, and apt keeps Proxmox's. apt never takes a version at -1, also when no other source has `pve-qemu-kvm`, as with Proxmox's enterprise repository and no subscription. The pin names `pve-qemu-kvm` alone, so Guesthouse comes from the repository as ever. [`qemu`](#putting-its-pve-qemu-kvm-in) below puts its own pin in that file in its place, and a pin that's there already stays, but `host`'s from before, at 100: apt took the repository's build over that where no other source had one, as the installed version has 100 too, so `host` writes its pin at -1 in its place, and `check` warns when `apt upgrade` would take the repository's build though `qemu` wasn't asked. A key file with Guesthouse's key and another is fetched anew, as one without it is. A file for the other suite stays as it is unless `--suite` names one. A file with other words, or another file that names this repository, stays as it is too. When none of them has the repository on, `host` leaves Guesthouse's own repository and the package alone, and says what to do by hand. Going from `testing` to `stable` takes away no Guesthouse that's installed, as apt keeps a newer version until `stable` has a newer one still. The pin below for `pve-qemu-kvm`, at 1001, does take `stable`'s, older or not.
 
 Guesthouse's own apt repository has each release the day it's out, and with both, apt would take every release from there, before it has run on a card with the `pve-qemu-kvm` here. So a Proxmox host doesn't take it. When `guesthouse.sources` is there, as the install page and `host` before had it, `host` moves it aside, as `guesthouse.sources.guesthouse-pve.save`, which apt passes over. It does that for a package that's installed already too, and then runs `apt-get update`. That package stays as it is until the suite has a newer one. Another file that names that repository is left to be changed by hand. The app's update reads `guesthouse.sources` alone when it's there, and every source when it isn't, so it then takes what the suite has. Its check still reads Guesthouse's own `latest.json`, so it may name a release the suite doesn't have yet.
 
@@ -47,7 +96,7 @@ The hookscript and `setup-vm.sh` take the package's Guesthouse, in `/usr/libexec
 ## Putting its pve-qemu-kvm in
 
 ```
-packaging/proxmox/guesthouse-pve.sh qemu [--suite stable|testing] [--dry-run] [--yes]
+guesthouse-pve qemu [--suite stable|testing] [--dry-run] [--yes]
 ```
 
 It runs as root and puts in the `pve-qemu-kvm` with the GPU-PV devices from [the repository](#the-repository) below, in place of Proxmox's own. It takes the suite of the file `host` wrote, and when there's none, it adds that file and the key as `host` does, with `stable` unless `--suite testing` says. `--suite` with the other suite changes the file, as `host` does, and Guesthouse's package follows it too. Before it changes anything it reads the suite's index, and stops when the suite isn't there, as `stable` isn't yet, or has no `pve-qemu-kvm`. When the sources name the repository with more than one suite, apt would take the newest build of all of them, so it leaves that to be put right by hand. It also stops when `dpkg --audit` names a package that isn't fully installed, `pve-qemu-kvm` among them, as apt's run would take that in and its error would look like this one's, and when the QEMU doesn't list its devices, as when it doesn't start, so what it lacks isn't known.
@@ -61,7 +110,7 @@ VMs that run keep the QEMU they started with until they're next started, by a st
 To go back to Proxmox's own, put `host`'s pin back with `mv /etc/apt/preferences.d/guesthouse-gpupv.guesthouse-pve.save /etc/apt/preferences.d/guesthouse-gpupv`, or the `.save` with the time in its name that the plan named, then `apt update && apt install --allow-downgrades pve-qemu-kvm=VERSION` with Proxmox's version. With `host`'s pin, `apt full-upgrade` takes Proxmox's next release. The source stays, as Guesthouse's package comes from there too. Where there's no `.save`, as when `qemu` wrote the pin to no file, `host`'s pin goes there instead. The source may bring Guesthouse by then, as `host`, run after `qemu`, keeps both files and writes no pin of its own:
 
 ```sh
-printf '%s\n' 'Package: pve-qemu-kvm' 'Pin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm' 'Pin-Priority: 100' \
+printf '%s\n' 'Package: pve-qemu-kvm' 'Pin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm' 'Pin-Priority: -1' \
   >/etc/apt/preferences.d/guesthouse-gpupv
 ```
 
@@ -72,12 +121,12 @@ It has run on made-up hosts in `tests/proxmox/run.sh`, and with apt and dpkg in 
 ## Making a VM
 
 ```
-packaging/proxmox/guesthouse-pve.sh vm new NAME --vmid ID --iso WINDOWS.iso --amd-driver ADRENALIN.exe --card PCI [--user NAME] [--prepare|--finish] [--dry-run] [--yes]
+guesthouse-pve vm new NAME --vmid ID --iso WINDOWS.iso --card PCI --driver INSTALLER.exe [--user NAME] [--prepare|--finish] [--dry-run] [--yes]
 ```
 
 It runs as root, on a host that `host` has set up, and makes a Proxmox VM of a new Guesthouse machine, the way [the guest](#the-guest) below was made by hand. It has two parts, as Guesthouse installs Windows in its jail, which needs Landlock, and that may wait for a reboot after `host`. Without `--prepare` or `--finish` it does what's left of both.
 
-- `--prepare`, as the user: a recipe of its own, `~/.config/guesthouse/recipes/proxmox-sata.toml`, then `guesthouse-vm new NAME --kind windows --amd-card PCI --amd-driver EXE --remote-desktop on --set-up-for proxmox-sata`, which unpacks AMD's driver. An ISO or a driver the user can't read is copied to `~/guesthouse-pve` first. The driver's copy goes once it's unpacked, and the ISO's once Windows is installed.
+- `--prepare` makes the Guesthouse machine as the selected user with the `proxmox-sata` recipe. Give the PCI address and the manufacturer's Windows installer with `--card PCI --driver PATH`. AMD also accepts the existing `--amd-driver PATH`. Intel uses its own installer. On NVIDIA, the first setup prepares the driver for the user. Later VMs can omit `--driver` to reuse it, including when you select a second NVIDIA card. A private ISO or installer is staged as the Guesthouse user. The prepared machine keeps the ISO until Windows finishes installing.
 - `--finish`: `guesthouse-vm install NAME`. Once the recipe has said it's done, `guesthouse-vm stop NAME`, and a wait for its QEMU to let go of the disk. Then `qm create` with the machine's disk imported as `sata0`, `setup-vm.sh` and `qm start`. Before the install, the `local` storage gets `snippets` added to what it holds, if it hasn't it, as a fresh Proxmox VE 9.3 hasn't, since `setup-vm.sh` puts the hookscript there.
 
 Guesthouse installs Windows on NVMe, and Proxmox has no NVMe disk to give it. Windows keeps its SATA driver from loading at boot with a `StartOverride` key, which it puts back at each boot from another disk, so the recipe's one step sets `storahci` to start at boot and takes the key out, just before the machine shuts down. Recipe steps run as the guest's administrator once Windows is up, as [recipes](recipes.md) says.
@@ -90,6 +139,34 @@ It shows its plan, each step with its undo, and goes on as `host` does. What's d
 
 An earlier form of it made one VM on the host here, from a Windows 11 machine of Guesthouse 0.16.2's package: Windows booted from `sata0`, with the GPU working.
 
+## Previewing updates
+
+Run `guesthouse-pve update --dry-run` as root on the Proxmox host. It shows installed and candidate
+package versions, APT's simulated plan, and how the plan affects each GPU-PV VM. The preview uses the
+local APT index. Refresh it separately in your normal maintenance workflow if you need newer
+candidates. A candidate version can appear even when a hold keeps the installed package in place.
+Read the plan for actual changes, including dependencies and removals. A failed simulation leaves
+the plan incomplete. The command only previews updates and requires `--dry-run`.
+
+Use `qm config VMID --current` to find the VM's `hookscript:` volume, then `pvesm path VOLUME` to
+find the file. The packaged setup puts a small `guesthouse-pve.sh` wrapper there that executes
+`/usr/share/guesthouse-pve/hookscript.sh`. An APT upgrade of `guesthouse-pve` replaces that target.
+A full hookscript copied from a checkout needs to be maintained at its snippet path, even if it
+matches the package's hook today. For a custom hook or an unclear origin, review the file and
+its configuration before deciding what to update.
+
+The project hook reads `/etc/guesthouse/proxmox/VMID.conf`. It uses an explicit `daemon=` path if
+set. Otherwise it looks first for an executable `guesthouse-daemon` in the configured user's
+`~/.local/lib/guesthouse/current/`, then in `/usr/libexec/guesthouse/`. APT updates the latter through
+the `guesthouse` package. Update the home installation separately as that user. Check the actual
+daemon path before updating a VM that uses a different hook.
+
+After applying updates, use a maintenance window to shut down an affected running VM with
+`qm shutdown VMID`. Use `qm status VMID` to confirm that it has stopped, then run `qm start VMID` and
+check the Proxmox task log. This starts QEMU from the installed package and runs the VM's
+configured hook, which starts its daemon. Rebooting the guest OS within a running VM keeps
+the same host processes.
+
 ## Why its own pve-qemu-kvm
 
 Proxmox starts every VM with `/usr/bin/qemu-system-x86_64` from its package `pve-qemu-kvm`, and a VM can't name another one. Proxmox's QEMU knows nothing of GPU-PV. Guesthouse's own QEMU has the devices, but none of Proxmox's patches: its backup, its machine types and the rest that `qemu-server` expects. And the devices can't be added from outside, as a VMBus device has to be inside QEMU's process, and Proxmox builds QEMU without modules.
@@ -100,7 +177,7 @@ For a VM without `vmbus-bridge` the six commits change nothing that runs. In `vm
 
 ## The repository
 
-The package is also in a signed apt repository, so there's nothing to build. Guesthouse's own deb is there beside it, the same file as in Guesthouse's apt repository, and `host` installs it from here. It has two suites. `testing` gets a new build the night Proxmox puts out a new `pve-qemu-kvm`, so Proxmox's fixes aren't held back for long, and the night after a change to the patches is merged, as the next `+gpupvN` of the same Proxmox version: `11.1.3-4+gpupv2` follows `11.1.3-4+gpupv1`. Each package names its patches' fingerprint in its field `Guesthouse-Patches`, which `apt show pve-qemu-kvm` prints and `build-pve-qemu-kvm.sh --fingerprint` prints for a checkout. `testing` also gets each Guesthouse release the day it's out. Nothing reaches `stable` on its own: the Guesthouse and the `pve-qemu-kvm` that have run together with a GPU-PV VM on a real card go there together, as one set, so a host that takes both from `stable` runs Guesthouse's daemon with the QEMU it was checked with. Each package has a build attestation, so `gh attestation verify FILE --repo ruxnlabs/guesthouse` checks it came from this repo's workflow. The key is the one Guesthouse's own packages use, with the fingerprint `80BE19F31995110352B875E22425E7C41C3ACA45`, and its public half is in this repo as [`packaging/packages/ruxn-pkg.asc`](../packaging/packages/ruxn-pkg.asc).
+The package is also in a signed apt repository, so there's nothing to build. Guesthouse's own deb is there beside it, the same file as in Guesthouse's apt repository, and `host` installs it from here, and so is `guesthouse-pve`, which [the one line](#the-one-line) installs. It has two suites. `testing` gets a new build the night Proxmox puts out a new `pve-qemu-kvm`, so Proxmox's fixes aren't held back for long, and the night after a change to the patches is merged, as the next `+gpupvN` of the same Proxmox version: `11.1.3-4+gpupv2` follows `11.1.3-4+gpupv1`. Each package names its patches' fingerprint in its field `Guesthouse-Patches`, which `apt show pve-qemu-kvm` prints and `build-pve-qemu-kvm.sh --fingerprint` prints for a checkout. `testing` also gets each Guesthouse release the day it's out, with the `guesthouse-pve` of the same release. Nothing reaches `stable` on its own: the Guesthouse, the `guesthouse-pve` and the `pve-qemu-kvm` that have run together with a GPU-PV VM on a real card go there together, as one set, so a host that takes them from `stable` runs Guesthouse's daemon with the QEMU and the scripts it was checked with. Each package has a build attestation, so `gh attestation verify FILE --repo ruxnlabs/guesthouse` checks it came from this repo's workflow. The key is the one Guesthouse's own packages use, with the fingerprint `80BE19F31995110352B875E22425E7C41C3ACA45`, and its public half is in this repo as [`packaging/packages/ruxn-pkg.asc`](../packaging/packages/ruxn-pkg.asc).
 
 As root on the host, for `stable`:
 
@@ -168,10 +245,10 @@ A second VM was a Windows that already existed, with Guesthouse's files put into
 ## Setting a VM up
 
 ```
-packaging/proxmox/setup-vm.sh --user USER 101 MACHINE
+/usr/share/guesthouse-pve/setup-vm.sh --user USER 101 MACHINE
 ```
 
-It runs as root on the host, with the VM stopped, for a VM whose disk is a Guesthouse machine's, as above. It asks `guesthouse-vm command MACHINE`, as USER, for the GPU's words, and puts them at the start of the VM's `args:`, with the run folder of the VM's slot and with memory files named for the VM. It sets `memory:` to the machine's RAM, and `balloon: 0`. It puts `hookscript.sh` in the `local` storage's snippets as `guesthouse.sh`, and names it as the VM's hookscript. And it writes `/etc/guesthouse/proxmox/101.conf`, which the hookscript reads: the user, the slot, the RAM, and the rest of the daemon's environment that `guesthouse-vm command` printed, such as the card. A switch of your own, such as `GUESTHOUSE_AMD_GIVE_WAY=1` for [sharing an AMD card](card-support.md#amd-additional-environment-variables), goes on its `daemon_env=` line, after the words already there, and is read at the VM's next start. Running the script again writes the file anew, so add it again after that.
+It runs as root on the host, with the VM stopped, for a VM whose disk is a Guesthouse machine's, as above. It asks `guesthouse-vm command MACHINE`, as USER, for the GPU's words, and puts them at the start of the VM's `args:`, with the run folder of the VM's slot and with memory files named for the VM. It sets `memory:` to the machine's RAM, and `balloon: 0`. It puts the hookscript in the `local` storage's snippets, and names it as the VM's hookscript. From the package, that's `hookscript-snippet.sh` as `guesthouse-pve.sh`: a few lines that run the package's `/usr/share/guesthouse-pve/hookscript.sh`, so each `apt upgrade` of the package is the hookscript's too. On a host without the package, as after a restore on another host, the VM doesn't start, and the start's log says the package is missing. A VM that ran while the package was taken out still has its daemon and memory files when it stops: then the snippet stops the unit `guesthouse-daemon-VMID` and removes the two files in `/dev/shm`, and the sockets in the user's run folder stay until the next start. From a clone, it's `hookscript.sh` itself, as `guesthouse.sh`, a copy that stays as it is until `setup-vm.sh` runs again. The two have names of their own, so a VM that a clone set up keeps its copy when another VM is set up from the package, until `setup-vm.sh` from the package runs for it too. `check` takes either as Guesthouse's, and says when a VM's snippet needs the package and it isn't there. And it writes `/etc/guesthouse/proxmox/101.conf`, which the hookscript reads: the user, the slot, the RAM, and the rest of the daemon's environment that `guesthouse-vm command` printed, such as the card. A switch of your own, such as `GUESTHOUSE_AMD_GIVE_WAY=1` for [sharing an AMD card](card-support.md#amd-additional-environment-variables), goes on its `daemon_env=` line, after the words already there, and is read at the VM's next start. Running the script again writes the file anew, so add it again after that.
 
 - The slot is the lowest of 1 to 3 that no other VM's file names. Guesthouse's own machines take 0 first. `--slot` names one.
 - The render device goes at `bus=pcie.0,addr=0x6`, which is where Guesthouse had it for the machine here. `--render-address` names another slot, and `none` leaves it to QEMU.
@@ -273,9 +350,10 @@ From amdgpu's counts in fdinfo, the two Windows guests had 49 % and 47 % of the 
 ## Not tried
 
 - `hookscript.sh` itself at a reboot of the host, and for a backup. Both ran with the hookscript it was written from.
-- `qemu` on a Proxmox host, and a VM with the GPU on a build from the repository.
+- A run from the published one line through the packaged assistant to a new VM on a fresh host.
+- The `qemu` command with the release packages on a Proxmox host. The 10 December repository build was put in by hand.
 - `setup-vm.sh` for more than one VM, and for a VM that isn't a copy of a Guesthouse machine.
-- NVIDIA and Intel cards, and AMD cards other than the 780M.
+- GPU-PV on Proxmox with an NVIDIA or Intel card.
 - Live migration, HA and clusters, snapshots with or without RAM, suspend to disk, memory hotplug and the balloon.
 - Linux guests this way.
 - A release's daemon between 0.7.1 and 0.7.4, and any `pve-qemu-kvm` other than the ones above.

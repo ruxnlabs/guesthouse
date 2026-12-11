@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Main sequential event loop, machine store refresh, notifications, menu bar, and quit guard.
 
+pub mod drivers;
 pub mod message;
 pub mod palette;
 pub mod screen;
@@ -16,7 +17,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use guesthouse_core::driver_update;
-use guesthouse_core::driver_version::{self, DriverState};
 use guesthouse_core::guest_channel;
 use guesthouse_core::install::state::{self as install_state, InstallInfo, Phase as InstallPhase};
 use guesthouse_core::protocol::{MachineState, Op, ShareInfo};
@@ -26,7 +26,8 @@ use guesthouse_core::telemetry::{self, TelemetrySnapshot};
 use guesthouse_core::tools::{self, Places, Tool};
 use guesthouse_ui::{AppModel, DialogVm, PathRequest, TabId, UiImage};
 
-use self::message::{AppMsg, CachedDriverInfo};
+use self::drivers::{CachedDriverInfo, DriverChecks};
+use self::message::AppMsg;
 use self::screen::ScreenManager;
 use self::updates::UpdateState;
 use crate::actions::{self, AreaState};
@@ -82,6 +83,9 @@ pub struct App {
     pub agent_error: Option<String>,
     pub thumbnails: HashMap<String, (Vec<u8>, Arc<UiImage>)>,
     pub driver_cache: HashMap<String, CachedDriverInfo>,
+    pub driver_checks: DriverChecks,
+    cache_loading: bool,
+    cache_requested: bool,
     pub security_cache: HashMap<String, SecurityStatus>,
     pub telemetry: Option<TelemetrySnapshot>,
     pub gpu_info: Option<MetalGpuInfo>,
@@ -164,6 +168,9 @@ impl App {
             agent_error: None,
             thumbnails: HashMap::new(),
             driver_cache: HashMap::new(),
+            driver_checks: Default::default(),
+            cache_loading: false,
+            cache_requested: false,
             security_cache: HashMap::new(),
             telemetry: None,
             gpu_info,
@@ -282,63 +289,67 @@ impl App {
         self.sync_menu_bar();
     }
 
-    pub fn refresh_caches_async(&self) {
+    pub fn refresh_caches_async(&mut self) {
+        if self.cache_loading {
+            self.cache_requested = true;
+            return;
+        }
+        self.cache_loading = true;
+        let host_version = self.shell.bundle_info().version;
         let support = self.support_dir.clone();
         let machines_dir = self.machines_dir();
         let tx = self.tx.clone();
-        let items: Vec<(String, String, bool, bool)> = self
+        let items: Vec<_> = self
             .machines
             .iter()
             .map(|e| {
-                (e.machine.id.clone(), e.machine.folder.clone(), e.machine.kind == "windows", e.is_running())
+                (
+                    e.machine.id.clone(),
+                    e.machine.folder.clone(),
+                    drivers::supported(e),
+                    e.install.as_ref().map(|i| i.guest),
+                    e.is_running(),
+                    e.is_busy(),
+                )
             })
             .collect();
-        thread::Builder::new()
-            .name("machine-cache".into())
-            .spawn(move || {
-                let mut drivers = HashMap::new();
-                let mut sec = HashMap::new();
-                for (id, folder_str, is_windows, running) in items {
-                    let m_folder = std::path::Path::new(&folder_str);
-                    if is_windows {
-                        let run_dir = store::run_folder(&machines_dir, &id);
-                        if running {
-                            let sock = guest_channel::socket_path(&machines_dir, &id);
-                            if sock.exists() {
-                                let _ = guest_channel::sync_driver_version_with_timeout(
-                                    &sock,
-                                    m_folder,
-                                    Duration::from_secs(2),
-                                );
-                            }
+        let worker = thread::Builder::new().name("machine-cache".into()).spawn(move || {
+            let mut drivers = HashMap::new();
+            let mut sec = HashMap::new();
+            for (id, folder_str, supported, guest, running, busy) in items {
+                let m_folder = std::path::Path::new(&folder_str);
+                if supported {
+                    let run_dir = store::run_folder(&machines_dir, &id);
+                    if running {
+                        let sock = guest_channel::socket_path(&machines_dir, &id);
+                        if sock.exists() {
+                            let _ = guest_channel::sync_driver_version_with_timeout(
+                                &sock,
+                                m_folder,
+                                Duration::from_secs(2),
+                            );
                         }
-                        let drv = driver_version::state(&support, m_folder);
-                        let dm = driver_update::Machine {
-                            support: &support,
-                            folder: m_folder,
-                            run_folder: &run_dir,
-                        };
-                        let drv_status = driver_update::status(&dm, running);
-                        let is_current = matches!(drv, DriverState::Current);
-                        let subtitle = match &drv {
-                            DriverState::Current => "Up to date".to_string(),
-                            DriverState::Unknown => "Version not yet reported by guest".to_string(),
-                            _ => drv_status
-                                .get("message")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string)
-                                .unwrap_or_else(|| "Update available".to_string()),
-                        };
-                        drivers.insert(id.clone(), CachedDriverInfo { is_current, subtitle });
                     }
-                    if let Ok(st) = security::status(&machines_dir, &id) {
-                        sec.insert(id, st);
-                    }
+                    let dm =
+                        driver_update::Machine { support: &support, folder: m_folder, run_folder: &run_dir };
+                    let status = driver_update::status(&dm, busy);
+                    let mut info = CachedDriverInfo::from_status(&status);
+                    info.host_advice = guest.and_then(|g| {
+                        driver_update::published_host_advice(&support, g, &host_version, &status)
+                    });
+                    drivers.insert(id.clone(), info);
                 }
-                let _ = tx.send(AppMsg::DriverInfo(drivers));
-                let _ = tx.send(AppMsg::SecurityInfo(sec));
-            })
-            .ok();
+                if let Ok(st) = security::status(&machines_dir, &id) {
+                    sec.insert(id, st);
+                }
+            }
+            let _ = tx.send(AppMsg::SecurityInfo(sec));
+            let _ = tx.send(AppMsg::DriverInfo(drivers));
+        });
+        if let Err(e) = worker {
+            self.cache_loading = false;
+            self.push_log(format!("Machine cache refresh failed: {e}"));
+        }
     }
 
     pub fn dump_states(&self) {
@@ -373,6 +384,10 @@ impl App {
         let Some(entry) = self.entry(machine_id).cloned() else {
             return;
         };
+        if self.driver_checks.preparing.as_deref() == Some(&entry.machine.id) {
+            self.set_toast("Wait until the driver is ready for the next start", false);
+            return;
+        }
         if entry.is_busy() {
             return;
         }
@@ -501,7 +516,21 @@ impl App {
                 self.telemetry = Some(snap);
             }
             AppMsg::DriverInfo(map) => {
-                self.driver_cache = map;
+                self.cache_loading = false;
+                if std::mem::take(&mut self.cache_requested) {
+                    self.refresh_caches_async();
+                }
+                self.show_driver_offers(map);
+            }
+            AppMsg::DriverChecked(results) => {
+                self.driver_checks.checking = false;
+                for (guest, result) in results {
+                    if let Err(why) = &result {
+                        self.push_log(format!("{} driver update check failed: {why}", guest.title()));
+                    }
+                    self.driver_checks.record(guest, result);
+                }
+                self.refresh_caches_async();
             }
             AppMsg::SecurityInfo(map) => {
                 self.security_cache = map;
@@ -537,6 +566,9 @@ impl App {
                 return (false, true);
             }
             AppMsg::JobFinished { label, machine, install_info, result } => {
+                if label == "Driver Update" {
+                    self.driver_checks.preparing = None;
+                }
                 if label == "Bug Report" {
                     self.areas.dialogs.report_busy = false;
                 }
@@ -769,6 +801,7 @@ impl App {
     }
 
     fn on_tick(&mut self) -> bool {
+        self.check_driver_releases(false);
         let mut changed = self.screen.reap();
         if self.last_telemetry_at.elapsed() >= Duration::from_secs(2) {
             self.last_telemetry_at = Instant::now();

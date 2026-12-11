@@ -30,6 +30,41 @@ It's early. It's test signed, so the guest runs with test signing on, and it has
 
 ## How it fits together
 
+On the hybrid Mac adapter, the Windows miniport can give the Kosmodrom helper
+the locked pages of an SDR surface directly. To enable this on a test
+machine, set the DWORD `KosmSurfaces` to `1` under
+`HKLM\SYSTEM\CurrentControlSet\Services\ruxnwddm\Parameters` and restart
+the guest. This requires full Kosmodrom display (`KosmDisplay=2`, the
+default) and a helper offering protocol 1.9 surfaces. The default value of
+`KosmSurfaces` is zero. HDR and surfaces with an incompatible layout still
+use the existing hybrid display path. In the guest, `wddmtool kosm` reports
+registrations, region imports, shows, refusals and acknowledged frees.
+The Mac helper’s `status` counts completed copies of Kosmodrom-owned and
+mapper-backed surfaces as `owned_copies` and `mapped_copies`.
+
+For a standalone Windows test, install the full driver and matching user-mode
+DLLs on a hybrid test machine first. Power it off, then select
+`"graphics_device": "kosm"` in its `machine.json` with guarded graphics.
+This experimental path needs a Kosmodrom-capable QEMU, the corresponding Mac
+helper and `kosmfb.rom`. The miniport binds to PCI `1af4:10f1` and enables
+owned SDR surfaces automatically. With protocol 1.11 and
+`KOSM_FEATURE_SURFACE_FP16`, it additionally offers linear scRGB
+(`R16G16B16A16_FLOAT`) source modes that fit the helper's pitch and size
+limits. By default the standalone monitor advertises SDR. The experimental
+`GUESTHOUSE_KOSM_HDR10=1` host switch enables negotiation of packed 10-bit
+scanout on protocol 1.12. A helper with FP16 and both packed formats enables
+the HDR monitor descriptor. Windows on the test clone reports HDR support,
+but its active desktop stayed in SDR after the HDR request. Older helpers keep
+the existing SDR modes. Power off and select `"graphics_device": "pvg"` to
+switch the test machine back.
+
+In `wddmtool kosm`, `fp16_scanout` reports negotiated support,
+`owned_fp16_regions` counts submitted FP16 region imports and
+`owned_fp16_shows` counts acknowledged flips. `standard_fp16_shows` is the
+subset from Windows standard primary allocations. On the Mac,
+`owned_fp16_copies` and `owned_pq_copies` count completed GPU copies to
+linear FP16 and BT.2100 PQ output slots.
+
 | Folder | What it is | Licence |
 |---|---|---|
 | `ruxnwddm/` | The kernel driver, `ruxnwddm.sys`: a WDDM 2.2 render and display driver. The user-mode driver, `ruxnumd.dll` (the `umd_*` files), which Windows' Direct3D 11 runtime loads. `wddmtool`, `dispcfg` and `umdtest`, small tools to look at it in a guest | kernel driver and tools GPL-2.0, user-mode driver MIT |
@@ -48,9 +83,11 @@ See [BUILDING.md](BUILDING.md). In short: it builds on a Mac, with llvm-mingw fo
 
 The Mac app does it. At the end of a Windows install it puts the driver package on a small disk for the guest and runs `install.ps1` there, which trusts the package's test certificate, turns test signing on, installs the driver with `pnputil` and restarts. The package is what `release/package.sh` lays out: the signed driver files, the public certificate, `install.ps1` and a manifest with each file's SHA-256, which `windows-pvg.yml` signs with the release key as it publishes it; the app takes a package only with that signature (RELEASING.md, "The release key"). It never carries a private key.
 
+The same script installs the signed Kosmodrom panel into `Program Files\Guesthouse\Kosmodrom` and adds **Kosmodrom** to the Start menu for all users. The Mac app runs the script during both Windows setup and graphics driver updates.
+
 ## How the package is built and published
 
-`.github/workflows/windows-pvg.yml` does it in four jobs. `build` makes every file unsigned, on a pull request and on main alike, and holds no secret. `sign`, on a Windows runner, runs only on a push to main or a manual run on main, and only in the `windows-driver` environment that holds the test certificate; `release/sign.ps1` signs the kernel driver and the user-mode driver and makes the catalog. `package` runs `release/package.sh` on the signed files, and `publish` signs `guesthouse-windows-driver-latest.json` with the release key and uploads the result to `https://files.ruxn.com/p/guesthouse-windows-driver/` with `scripts/files-publish.sh`.
+`.github/workflows/windows-pvg.yml` runs by hand. The `build` job makes the unsigned driver on a Mac, and `panel` builds the ARM64 executable on Windows. The `sign` job runs on main in the `windows-driver` environment. It uses `release/sign.ps1` to sign the driver and panel with the test certificate and make the catalog. The `package` job runs `release/package.sh` on the signed files. The `publish` job signs `guesthouse-windows-driver-latest.json` with the release key and uploads the result to `https://files.ruxn.com/p/guesthouse-windows-driver/` with `scripts/files-publish.sh`.
 
 The files are named `guesthouse-windows-driver-VERSION-NAME`, with a `.sha256` beside each, and the file site takes each name once. Only `guesthouse-windows-driver-latest.json`, the manifest the Mac app reads first, is replaced, and it is uploaded last. The version is the INF's `DriverVer`, so a new package needs a new one; a build of a version that is already published uploads nothing. The package is test signed, not signed by Microsoft. In a fork without the environment, `sign` finds no certificate, says so and stops, and the rest of the workflow still passes.
 

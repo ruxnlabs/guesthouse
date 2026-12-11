@@ -397,19 +397,46 @@ static void pvg_surface_free_pages(struct pvg_surface *surface)
 struct pvg_surface *pvg_surface_create(struct pvg_device *pvg, u32 width,
 				       u32 height)
 {
+	return pvg_surface_create_as(pvg, width, height, PVG_SURFACE_BGRA8);
+}
+
+/*
+ * A surface of four bytes a pixel, or of RGBA16Float, eight, with rows
+ * aligned as the helper said it takes them (pvg_kosm_fp16_pitch_align(),
+ * which is 0 where Kosmodrom cannot show them).
+ */
+struct pvg_surface *pvg_surface_create_as(struct pvg_device *pvg, u32 width,
+					  u32 height, u32 format)
+{
 	struct pvg_surface *surface;
 	unsigned int device_pages, i, j;
+	u32 pitch, align;
 	__le32 *list;
 
 	if (!width || !height || width > U16_MAX || height > U16_MAX)
 		return ERR_PTR(-EINVAL);
+	switch (format) {
+	case PVG_SURFACE_BGRA8:
+		pitch = pvg_surface_pitch(width);
+		break;
+	case PVG_SURFACE_RGBA16F:
+		align = pvg_kosm_fp16_pitch_align(pvg);
+		if (!align)
+			return ERR_PTR(-EOPNOTSUPP);
+		pitch = ALIGN(width * 8, align);
+		break;
+	default:
+		return ERR_PTR(-EINVAL);
+	}
 
 	surface = kzalloc(sizeof(*surface), GFP_KERNEL);
 	if (!surface)
 		return ERR_PTR(-ENOMEM);
 	surface->width = width;
 	surface->height = height;
-	surface->pitch = pvg_surface_pitch(width);
+	surface->pitch = pitch;
+	surface->format = format;
+	surface->cpp = format == PVG_SURFACE_RGBA16F ? 8 : 4;
 	surface->bytes = ALIGN((size_t)surface->pitch * height, PVG_PAGE_SIZE);
 	device_pages = surface->bytes >> RUXNPVG_PAGE_SHIFT;
 	if (device_pages > RUXNPVG_SURFACE_MAX_PAGES) {
@@ -645,7 +672,8 @@ int pvg_surface_map(struct pvg_device *pvg, struct pvg_surface *surface)
 	/* Where the helper keeps surfaces itself the mapper is not asked. */
 	if (pvg_kosm_surfaces(pvg))
 		return pvg_kosm_surface_map(pvg, surface);
-	if (!mapper)
+	/* The mapper knows four bytes a pixel only. */
+	if (!mapper || surface->format != PVG_SURFACE_BGRA8)
 		return -ENODEV;
 
 	mutex_lock(&mapper->lock);

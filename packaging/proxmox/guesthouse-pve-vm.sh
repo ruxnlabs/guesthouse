@@ -4,7 +4,7 @@
 # shellcheck shell=sh disable=SC2154
 
 # Where a user's Guesthouse keeps its machines, and where files it can't read are copied for it.
-MACHINES_FOLDER=.local/share/guesthouse/machines
+DEFAULT_STORE=.local/share/guesthouse
 WORK_FOLDER=guesthouse-pve
 # setup-vm.sh, beside this script. The tests name one of their own.
 SETUP_VM=${GUESTHOUSE_PVE_SETUP_VM:-$HERE/setup-vm.sh}
@@ -17,8 +17,12 @@ RAM_GIB=8
 
 # The words of a user's command, run as the user with their own environment, and nothing to read.
 as_user() {
+    as_user_with_input "$@" </dev/null
+}
+
+as_user_with_input() {
     setsid -w runuser -u "$user" -- env -i HOME="$home" USER="$user" LOGNAME="$user" PATH=/usr/local/bin:/usr/bin:/bin \
-        XDG_RUNTIME_DIR="/run/user/$uid" GUESTHOUSE_PROGRAM="$program" "$@" </dev/null
+        XDG_RUNTIME_DIR="/run/user/$uid" GUESTHOUSE_PROGRAM="$program" "$@"
 }
 
 # Whether anyone can read a file, every folder above it included, for a user that isn't made yet.
@@ -48,6 +52,80 @@ can_read() {
 # command that says them.
 machine_value() {
     sed -n "s/.*\"$1\": *\"\{0,1\}\([^\",]*\)\"\{0,1\}.*/\1/p" "$(file "$machine_dir/machine.json")" 2>/dev/null | head -n 1
+}
+
+# Inspect exactly the PCI function the machine will use; another usable GPU cannot stand in for it.
+vm_card() {
+    case $card in *[!0-9a-f:.]*) die "--card needs a PCI address like 0000:01:00.0." ;; esac
+    printf '%s\n' "$card" | grep -Eqx '[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]' ||
+        die "--card needs a PCI address like 0000:01:00.0."
+    dev=$(file "/sys/bus/pci/devices/$card")
+    case $(cat "$dev/class" 2>/dev/null) in
+        0x03*) ;;
+        *) die "there's no PCI display device at $card." ;;
+    esac
+    vendor=$(sed 's/^0x//' "$dev/vendor")
+    card_details || die "the card at $card is from vendor $vendor. Windows GPU-PV needs AMD, NVIDIA or Intel."
+    [ "$bound" = yes ] || die "the $maker card at $card has driver ${host_driver:-none}. GPU-PV needs $want."
+    [ "$maker" = NVIDIA ] || [ -n "$render" ] || die "the $maker card at $card has no render node."
+    host_note "Windows will use the $maker card at $card (host driver $host_driver)."
+    [ "$maker" != Intel ] || host_note "Windows GPU-PV on Intel is experimental."
+    [ "$driver_option" != --amd-driver ] || [ "$maker" = AMD ] || die "--amd-driver needs an AMD card. For $maker use --driver."
+}
+
+# The selected NVIDIA card lives in the user's shared setup. An older setup has a card but no PCI address.
+# Read it as its owner; only first-time setup may choose a new default. A driver without a card can be
+# left by an interrupted setup, after extraction but before Guesthouse records the choice.
+nvidia_default() {
+    setup_file=$(file "$store/setup/setup.json")
+    [ -e "$setup_file" ] || { printf 'unset'; return; }
+    as_user python3 -I -c '
+import json, os, re, sys
+with open(sys.argv[1]) as source:
+    setup = json.load(source)
+if not isinstance(setup, dict):
+    sys.exit("The existing NVIDIA setup is not a JSON object.")
+if "card" not in setup:
+    print("unset")
+else:
+    folder = setup["driver_folder"]
+    if not os.path.isabs(folder) or not os.path.isfile(sys.argv[2] + folder + "/nv_dispi.inf"):
+        sys.exit("The Windows driver files in the existing NVIDIA setup are missing.")
+    pci = setup["card"].get("pci", "")
+    if pci and not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]", pci):
+        sys.exit("The existing NVIDIA setup has an invalid PCI address.")
+    print(pci or "legacy")
+' "$setup_file" "$ROOT"
+}
+
+machine_card() {
+    saved_card=$(machine_value amd_gpu)
+    recorded_maker=$(machine_value gpu_maker)
+    case $recorded_maker in
+        intel) expected=Intel ;;
+        nvidia) expected=NVIDIA ;;
+        amd) expected=AMD ;;
+        '') if [ -n "$saved_card" ]; then expected=AMD; else expected=NVIDIA; fi ;;
+        *) die "the machine $name has unknown gpu_maker $recorded_maker." ;;
+    esac
+    if [ -z "$saved_card" ] && [ "$expected" = NVIDIA ]; then
+        saved_card=$(nvidia_default) || die "check $user's existing NVIDIA setup before continuing."
+        case $saved_card in
+            unset) die "the machine uses the NVIDIA setup card, but $user has no NVIDIA setup card." ;;
+            legacy)
+                saved_card=''
+                for dev in "$(file /sys/bus/pci/devices)"/*; do
+                    [ "$(cat "$dev/vendor" 2>/dev/null)" = 0x10de ] || continue
+                    case $(cat "$dev/class" 2>/dev/null) in 0x03*) ;; *) continue ;; esac
+                    [ -z "$saved_card" ] || die "the existing NVIDIA setup has no PCI address and this host has several NVIDIA cards."
+                    saved_card=${dev##*/}
+                done ;;
+        esac
+    fi
+    [ -z "$card" ] || [ "$saved_card" = "$card" ] || die "the machine $name already uses ${saved_card:-an unknown card}, not $card."
+    card=$saved_card
+    vm_card
+    [ "$maker" = "$expected" ] || die "the machine $name needs $expected, but the card at $card is $maker."
 }
 
 # What the recipe's step does, run as the guest's administrator once Windows is installed and up. Guesthouse
@@ -141,18 +219,55 @@ do_copy_driver() {
     copy_in "$driver" driver
 }
 
-# A file the user can't read goes into a folder of theirs, theirs too.
+# Root opens only the input named in the plan. The owner creates and fills a fresh file with its own
+# descriptor; interruption during the copy leaves no published partial input. The staging folder is
+# private to this machine, so retrying one cannot replace another machine's install disc.
 copy_in() {
-    folder=$home/$WORK_FOLDER
-    run install -d -m 750 "$(file "$folder")" && run chown "$user:" "$(file "$folder")" || return 1
-    run cp --sparse=always -- "$(file "$1")" "$(file "$folder/${1##*/}.part")" &&
-        run chown "$user:" "$(file "$folder/${1##*/}.part")" &&
-        run mv -f -- "$(file "$folder/${1##*/}.part")" "$(file "$folder/${1##*/}")" || return 1
+    case $2 in iso) suffix=.iso ;; driver) suffix=.exe ;; esac
+    copied=$(as_user_with_input python3 -I -c '
+import os, shutil, signal, sys, tempfile
+
+def interrupted(signum, frame):
+    raise SystemExit(128 + signum)
+
+for signum in (signal.SIGHUP, signal.SIGTERM):
+    signal.signal(signum, interrupted)
+
+folder, suffix = sys.argv[1:]
+os.makedirs(folder, mode=0o700, exist_ok=True)
+fd, path = tempfile.mkstemp(suffix=suffix, prefix="copy-", dir=folder)
+try:
+    with os.fdopen(fd, "wb") as output:
+        shutil.copyfileobj(sys.stdin.buffer, output, 1024 * 1024)
+    if suffix == ".iso":
+        # The marker identifies an ISO staged by this command when --finish runs later.
+        os.link(path, path + ".staged")
+except BaseException:
+    os.unlink(path)
+    if os.path.exists(path + ".staged"):
+        os.unlink(path + ".staged")
+    raise
+print(os.path.basename(path))
+' "$(file "$stage")" "$suffix" <"$(file "$1")") || return 1
+    case $copied in '' | *[!a-zA-Z0-9._-]*) return 1 ;; esac
     case $2 in
-        iso) iso=$folder/${1##*/} ;;
-        driver) driver=$folder/${1##*/} ;;
+        iso) iso=$stage/$copied iso_copy=$stage/$copied ;;
+        driver) driver=$stage/$copied driver_copy=$stage/$copied ;;
     esac
+    log "copied $1 to $stage/$copied as $user"
 }
+
+# First setup chooses a default shared by this user's machines. Hold the home directory read-only
+# while checking again and running setup, so two simultaneous vm new commands cannot both choose it.
+do_nvidia_setup() (
+    exec 9<"$(file "$home")" || return 1
+    flock -n 9 || { say "Another NVIDIA setup for $user is in progress. Run vm new again after it ends."; return 1; }
+    existing=$(nvidia_default) && [ "$existing" = unset ] || {
+        say "The NVIDIA setup changed since the plan. Run vm new again to use it."
+        return 1
+    }
+    run as_user "$(file "$program/guesthouse-vm")" setup --driver "$driver" --card "$card" 9<&-
+)
 
 do_recipe() {
     folder=$(file "$home/.config/guesthouse/recipes")
@@ -162,28 +277,57 @@ do_recipe() {
 }
 
 do_machine() {
-    say "  # as $user: guesthouse-vm new $name --iso $iso --kind windows --amd-card $card --amd-driver $driver ..."
-    log "run as $user: guesthouse-vm new $name --iso $iso --amd-driver $driver --amd-card $card"
-    as_user "$(file "$program/guesthouse-vm")" new "$name" --iso "$iso" --kind windows --amd-card "$card" --amd-driver "$driver" \
-        --cores "$cores" --ram "$ram" --disk "$disk" --remote-desktop on --set-up-for "$SATA_RECIPE" --yes || return 1
-    # Guesthouse has the driver unpacked now, so a copy of it only takes room the install needs.
-    drop_copy "$driver"
+    current_id=$(guesthouse_machine_id) || return 1
+    if [ "$current_id" != "$machine_id" ] || [ -e "$(file "$machine_dir/machine.json")" ]; then
+        say "The Guesthouse library changed since the plan. Run vm new again."
+        return 1
+    fi
+    set -- new "$name" --iso "$iso" --kind windows --amd-card "$card"
+    [ -z "$new_driver_option" ] || set -- "$@" "$new_driver_option" "$driver"
+    run as_user "$(file "$program/guesthouse-vm")" "$@" --cores "$cores" --ram "$ram" --disk "$disk" \
+        --remote-desktop on --set-up-for "$SATA_RECIPE" --yes || return 1
+    # Verify the ID after creation too, before installing or importing a possibly different disk.
+    created_id=$(guesthouse_machine_id created) && [ "$created_id" = "$machine_id" ] || {
+        iso_copy=''  # The new machine may still need its staged ISO.
+        say "The created machine does not match the planned ID $machine_id. Check the library before continuing."
+        return 1
+    }
+    if [ -n "$driver_copy" ]; then
+        drop_copy "$driver_copy" || return 1
+        driver_copy=''
+    fi
 }
 
-# A copy this made goes once it isn't needed. What the user gave stays.
 drop_copy() {
-    case $1 in
-        "$home/$WORK_FOLDER/"*) [ ! -f "$(file "$1")" ] || run rm -f -- "$(file "$1")" ;;
+    as_user rm -f -- "$(file "$1")"
+}
+
+drop_iso_copy() {
+    [ "${1%/*}" = "$stage" ] || return 0
+    case ${1##*/} in
+        copy-*.iso)
+            path=$(file "$1")
+            if as_user test "$path" -ef "$path.staged"; then
+                as_user rm -f -- "$path" "$path.staged"
+            fi ;;
     esac
 }
 
+# Keep the ISO while Guesthouse still refers to it, including after a failed Windows installation.
+clean_copies() {
+    [ -z "$driver_copy" ] || drop_copy "$driver_copy"
+    if [ -n "$iso_copy" ] && [ "$(machine_value iso)" != "$iso_copy" ]; then
+        drop_iso_copy "$iso_copy"
+    fi
+}
+
 do_install() {
-    log "run as $user: guesthouse-vm install $name"
-    say "  # as $user: guesthouse-vm install $name"
+    log "run as $user: guesthouse-vm install $machine_id"
+    say "  # as $user: guesthouse-vm install $machine_id"
     # The machine names the ISO it was made with, the copy if one was made, until the install is done.
     machine_iso=$(machine_value iso)
-    as_user "$(file "$program/guesthouse-vm")" install "$name" || return 1
-    drop_copy "$machine_iso"
+    as_user "$(file "$program/guesthouse-vm")" install "$machine_id" || return 1
+    drop_iso_copy "$machine_iso"
 }
 
 # The recipe's step has to have run in this start of Windows, which then shuts down without another boot.
@@ -194,12 +338,12 @@ do_stop_machine() {
         *'"state":"done"'*) ;;
         *)
             say "  The recipe's step that lets Windows boot from SATA hasn't said it's done: ${outcome:-nothing yet}."
-            say "  With the machine running, guesthouse-vm recipe $name as $user runs it again. Then run this again."
+            say "  With the machine running, guesthouse-vm recipe $machine_id as $user runs it again. Then run this again."
             return 1 ;;
     esac
-    say "  # as $user: guesthouse-vm stop $name"
-    log "run as $user: guesthouse-vm stop $name"
-    as_user "$(file "$program/guesthouse-vm")" stop "$name" || true
+    say "  # as $user: guesthouse-vm stop $machine_id"
+    log "run as $user: guesthouse-vm stop $machine_id"
+    as_user "$(file "$program/guesthouse-vm")" stop "$machine_id" || true
     # guesthouse-vm says the machine is off a few seconds before its QEMU has ended.
     waited=0
     while pgrep -u "$uid" -f "$disk_path" >/dev/null 2>&1; do
@@ -217,10 +361,10 @@ do_create() {
     machine_mac=$(machine_value mac)
     printf '%s\n' "$machine_mac" | grep -Eqx '([0-9a-f]{2}:){5}[0-9a-f]{2}' && mac=$machine_mac
     if pgrep -u "$uid" -f "$disk_path" >/dev/null 2>&1; then
-        say "  A QEMU of $user's has $disk_path open, so it isn't imported. guesthouse-vm stop $name, as $user."
+        say "  A QEMU of $user's has $disk_path open, so it isn't imported. guesthouse-vm stop $machine_id, as $user."
         return 1
     fi
-    set -- create "$vmid" --name "$name" --ostype win11 --machine q35 --bios ovmf --cpu host,flags=-nested-virt \
+    set -- create "$vmid" --name "$pve_name" --ostype win11 --machine q35 --bios ovmf --cpu host,flags=-nested-virt \
         --cores "$cores" --sockets 1 --memory "$((ram * 1024))" --balloon 0 --vga std,memory=8 --tablet 1 --localtime 0 \
         --efidisk0 "$storage:1,efitype=4m,pre-enrolled-keys=1" --tpmstate0 "$storage:1,version=v2.0" \
         --sata0 "$storage:0,import-from=$disk_path,discard=on,ssd=1" --boot order=sata0 --onboot 0 \
@@ -233,7 +377,7 @@ do_create() {
 }
 
 do_setup_vm() {
-    run sh "$SETUP_VM" --user "$user" "$vmid" "$name"
+    run sh "$SETUP_VM" --user "$user" "$vmid" "$machine_id"
 }
 
 do_start() {
@@ -285,7 +429,7 @@ PLAN
 
 # How to get in, said at the end.
 say_access() {
-    say "VM $vmid, $name, is the Windows of $user's machine $name, with the GPU."
+    say "VM $vmid, $pve_name, is the Windows of $user's machine $name, with the GPU."
     say "Proxmox's console goes black once Windows is up, as it draws on Guesthouse's display."
     case $network in
         nat)
@@ -295,12 +439,13 @@ say_access() {
             say "It's on $bridge with an address of its own. Windows lets Remote Desktop in only from 10.0.2.2, Guesthouse's own network, so it's shut from the LAN until a rule in Windows lets it in." ;;
     esac
     say "Account gpupv. Its password is in $machine_dir/windows-password."
-    say "Whether the GPU works, Windows' Device Manager says: AMD's card under Display adapters, with no mark."
+    say "Whether the GPU works, Windows' Device Manager says: the $maker card under Display adapters, with no mark."
     say "The machine $name stays in Guesthouse, off. Don't start it while VM $vmid runs, as it's the same Windows."
 }
 
 vm_new() {
     name='' vmid='' user=guesthouse iso='' driver='' card='' cores=4 ram='' disk=64 storage=local-lvm network=nat
+    driver_option='' new_driver_option='' driver_copy='' iso_copy='' maker=''
     rdp_port='' agent_port='' bridge=vmbr0 part='' dry_run='' yes='' pool_ok=''
     case ${1:-} in
         '' | -*) die "vm new takes the machine's name first." ;;
@@ -309,13 +454,15 @@ vm_new() {
     shift
     while [ $# -gt 0 ]; do
         case $1 in
-            --vmid | --user | --iso | --amd-driver | --card | --cores | --ram | --disk | --storage | --network | --rdp-port | --agent-port | --bridge)
+            --vmid | --user | --iso | --driver | --amd-driver | --card | --cores | --ram | --disk | --storage | --network | --rdp-port | --agent-port | --bridge)
                 [ $# -gt 1 ] || die "$1 takes a value."
                 case $1 in
                     --vmid) vmid=$2 ;;
                     --user) user=$2 ;;
                     --iso) iso=$2 ;;
-                    --amd-driver) driver=$2 ;;
+                    --driver | --amd-driver)
+                        [ -z "$driver_option" ] || die "give the Windows driver once, with --driver or --amd-driver."
+                        driver_option=$1 driver=$2 ;;
                     --card) card=$2 ;;
                     --cores) cores=$2 ;;
                     --ram) ram=$2 ;;
@@ -335,6 +482,7 @@ vm_new() {
             *) die "vm new has no option $1." ;;
         esac
     done
+    case $name$iso$driver in *[[:cntrl:]]*) die "paths in the plan must fit on one line without control characters." ;; esac
     printf '%s\n' "$name" | grep -Eqx '[A-Za-z0-9][A-Za-z0-9_.-]{0,39}' || die "$name isn't a name for a machine: letters, digits and _ . -"
     printf '%s\n' "$user" | grep -Eqx '[a-z_][a-z0-9_-]{0,31}' && [ "$user" != root ] || die "$user isn't an ordinary user's name."
     [ -n "$vmid" ] || die "vm new takes --vmid, the new VM's ID."
@@ -354,20 +502,37 @@ vm_new() {
     uid=$(user_uid "$user")
     home=$(user_home "$user")
     if [ -z "$uid" ]; then
-        [ -n "$dry_run" ] || die "there's no user $user. guesthouse-pve.sh host --user $user makes one."
+        [ -n "$dry_run" ] || die "there's no user $user. $SELF host --user $user makes one."
         home=/home/$user
         host_note "There's no user $user yet. host --user $user makes it, before this."
     fi
     program=$home/.local/lib/guesthouse/current
     [ -x "$(file "$program/guesthouse-vm")" ] || program=$PACKAGE_PROGRAM
     if [ -n "$uid" ] && [ ! -x "$(file "$program/guesthouse-vm")" ]; then
-        [ -n "$dry_run" ] || die "$user has no Guesthouse. guesthouse-pve.sh host --user $user puts it in."
+        [ -n "$dry_run" ] || die "$user has no Guesthouse. $SELF host --user $user puts it in."
         host_note "$user has no Guesthouse yet. host --user $user puts it in, before this."
     fi
-    machine_dir=$home/$MACHINES_FOLDER/$name
+    store=$home/$DEFAULT_STORE
+    pointer=$(file "$home/.config/guesthouse/store")
+    if [ -n "$uid" ] && [ -f "$pointer" ]; then
+        location=$(as_user sed -n '1{s/^[[:space:]]*//;s/[[:space:]]*$//;p;q;}' "$pointer") ||
+            die "cannot read $user's Guesthouse store location."
+        case $location in
+            '') ;;
+            \~/*) store=$home/${location#??} ;;
+            /*) store=$location ;;
+            *) die "the Guesthouse store needs an absolute location." ;;
+        esac
+    fi
+    case $store in *[[:cntrl:]]*) die "the Guesthouse store path contains control characters." ;; esac
+    machine_id=$(guesthouse_machine_id) || die "cannot resolve the Guesthouse machine."
+    machine_dir=$store/machines/$machine_id
+    pve_name=$(pve_machine_name "$name")
+    stage=$home/$WORK_FOLDER/$name-$vmid
     made='' installed=''
     if [ -f "$(file "$machine_dir/machine.json")" ]; then
         made=1
+        machine_card
         [ "$(machine_value installing)" = true ] || installed=1
         # The machine's own cores and RAM, so the VM gets what Guesthouse installed with.
         cores=$(machine_value cores)
@@ -393,24 +558,41 @@ vm_new() {
     conf=$(file "/etc/pve/qemu-server/$vmid.conf")
     vm_made='' vm_set_up='' vm_running=''
     if [ -f "$conf" ]; then
-        grep -q "guesthouse-pve from the machine $name of $user" "$conf" ||
+        grep -qF "guesthouse-pve from the machine $name of $user." "$conf" ||
             die "VM $vmid is there already, and wasn't made from the machine $name. Name another with --vmid."
         vm_made=1
-        [ "$(vm_line hookscript "$(vm_config "$conf")")" != "$SNIPPETS_STORAGE:snippets/guesthouse.sh" ] || vm_set_up=1
+        case $(vm_line hookscript "$(vm_config "$conf")") in
+            "$SNIPPETS_STORAGE:snippets/guesthouse.sh" | "$SNIPPETS_STORAGE:snippets/guesthouse-pve.sh") vm_set_up=1 ;;
+        esac
         [ "$(qm status "$vmid" 2>/dev/null)" != "status: running" ] || vm_running=1
     fi
 
     if [ "$part" != finish ] && [ -z "$made" ]; then
-        [ -n "$iso" ] && [ -n "$driver" ] || die "making the machine takes --iso and --amd-driver."
-        [ -f "$(file "$iso")" ] || die "there's no $iso."
-        [ -f "$(file "$driver")" ] || die "there's no $driver."
-        [ -n "$card" ] || die "making the machine takes --card, the AMD card's PCI address."
-        [ -d "$(file "/sys/bus/pci/devices/$card")" ] || die "there's no card at $card."
-        if ! can_read "$iso"; then
-            step copy_iso "Copy $iso ($(du -h "$(file "$iso")" | cut -f1)) to $home/$WORK_FOLDER, as $user can't read it where it is. Guesthouse reads it from there, and the copy goes once Windows is installed." "rm $home/$WORK_FOLDER/${iso##*/}"
+        [ -n "$card" ] || die "making the machine takes --card, the display card's PCI address."
+        vm_card
+        case $maker in
+            AMD) new_driver_option=--amd-driver ;;
+            Intel) new_driver_option=--intel-driver ;;
+            NVIDIA)
+                default_card=$(nvidia_default) || die "check $user's existing NVIDIA setup before continuing."
+                if [ "$default_card" != unset ]; then
+                    host_note "Using $user's existing NVIDIA driver and keeping its default card. This machine uses $card."
+                    driver=''
+                fi ;;
+        esac
+        [ -n "$iso" ] && [ -f "$(file "$iso")" ] || die "making the machine takes --iso PATH to a Windows ISO."
+        if [ "$maker" != NVIDIA ] || [ "$default_card" = unset ]; then
+            [ -n "$driver" ] && [ -f "$(file "$driver")" ] || die "making the machine takes --driver PATH to $maker's Windows installer."
         fi
-        if ! can_read "$driver"; then
-            step copy_driver "Copy $driver ($(du -h "$(file "$driver")" | cut -f1)) to $home/$WORK_FOLDER, as $user can't read it where it is. It's unpacked from there, never run, and the copy goes once it is." "rm $home/$WORK_FOLDER/${driver##*/}"
+        if ! can_read "$iso"; then
+            step copy_iso "Copy $iso to a fresh .iso in $stage as $user for the Windows installation." "as $user: remove the copy named in $HOST_LOG"
+        fi
+        if [ -n "$driver" ] && ! can_read "$driver"; then
+            step copy_driver "Copy $driver to a fresh .exe in $stage as $user to unpack it." "as $user: remove the copy named in $HOST_LOG"
+        fi
+        if [ "$maker" = NVIDIA ] && [ "$default_card" = unset ]; then
+            step nvidia_setup "As $user: guesthouse-vm setup --driver $driver --card $card. This unpacks NVIDIA's Windows driver and records the default card for $user." \
+                "as $user: remove this first NVIDIA setup from $store/setup after its last NVIDIA machine is removed"
         fi
         recipe=$(file "$home/.config/guesthouse/recipes/$SATA_RECIPE.toml")
         [ -f "$recipe" ] && [ "$(cat "$recipe")" = "$SATA_RECIPE_TEXT" ] ||
@@ -418,8 +600,8 @@ vm_new() {
                 "rm $home/.config/guesthouse/recipes/$SATA_RECIPE.toml"
         [ "$((ram * 1024))" -le "$spare" ] ||
             host_note "This host has $((spare / 1024)) GiB of RAM to spare now, beside 2 GiB for itself, and the VM takes $ram GiB whole at each start. Its hookscript won't start it until that's free."
-        step machine "As $user: guesthouse-vm new $name --iso ${iso##*/} --kind windows --amd-card $card --amd-driver ${driver##*/} --cores $cores --ram $ram --disk $disk --remote-desktop on --set-up-for $SATA_RECIPE --yes. It unpacks AMD's driver and makes the disk in $machine_dir." \
-            "as $user: guesthouse-vm remove $name --yes"
+        step machine "As $user: guesthouse-vm new $name --iso ${iso##*/} --kind windows --amd-card $card${new_driver_option:+ $new_driver_option ${driver##*/}} --cores $cores --ram $ram --disk $disk --remote-desktop on --set-up-for $SATA_RECIPE --yes. It makes the disk in $machine_dir." \
+            "as $user: guesthouse-vm remove $machine_id --yes"
     elif [ "$part" = prepare ]; then
         host_note "The machine $name of $user is made already."
     fi
@@ -456,22 +638,22 @@ vm_new() {
             fi
         fi
         [ -n "$installed" ] ||
-            step install "As $user: guesthouse-vm install $name. Windows installs by itself, in about 10 minutes, then starts once more for the recipe's step." \
-                "as $user: guesthouse-vm remove $name --yes"
+            step install "As $user: guesthouse-vm install $machine_id. Windows installs by itself, in about 10 minutes, then starts once more for the recipe's step." \
+                "as $user: guesthouse-vm remove $machine_id --yes"
         if [ -z "$vm_made" ]; then
-            step stop_machine "Once the recipe's step has said it's done: as $user, guesthouse-vm stop $name, so Windows shuts down cleanly with nothing booting in between. The machine stays in Guesthouse, off." \
-                "as $user: guesthouse-vm start $name, never while the VM runs"
+            step stop_machine "Once the recipe's step has said it's done: as $user, guesthouse-vm stop $machine_id, so Windows shuts down cleanly with nothing booting in between. The machine stays in Guesthouse, off." \
+                "as $user: guesthouse-vm start $machine_id, never while the VM runs"
             case $network in
                 nat)
                     net="QEMU's own network, as Guesthouse has it, with Remote Desktop at 127.0.0.1:$rdp_port on this host"
                     [ -z "$agent_port" ] || net="$net, and Guesthouse's agent at 127.0.0.1:$agent_port" ;;
                 bridge) net="a network card on $bridge, where Remote Desktop is shut until a rule in Windows lets it in" ;;
             esac
-            step create "qm create $vmid --name $name: Windows 11, OVMF with Microsoft's keys, q35, cpu host, $cores cores, $ram GiB, balloon 0, onboot 0, a new EFI disk and TPM, $net, and the machine's disk imported from $disk_path to $storage as sata0. Its notes say it needs Guesthouse." \
+            step create "qm create $vmid --name $pve_name: Windows 11, OVMF with Microsoft's keys, q35, cpu host, $cores cores, $ram GiB, balloon 0, onboot 0, a new EFI disk and TPM, $net, and the machine's disk imported from $disk_path to $storage as sata0. Its notes say it needs Guesthouse." \
                 "qm destroy $vmid --purge"
         fi
         [ -n "$vm_set_up" ] ||
-            step setup_vm "setup-vm.sh --user $user $vmid $name: the GPU's words and the agent's serial controller in args, memory and balloon, the hookscript $SNIPPETS_STORAGE:snippets/guesthouse.sh, and /etc/guesthouse/proxmox/$vmid.conf." \
+            step setup_vm "setup-vm.sh --user $user $vmid $machine_id: the GPU's words and the agent's serial controller in args, memory and balloon, the hookscript in $SNIPPETS_STORAGE's snippets, and /etc/guesthouse/proxmox/$vmid.conf." \
                 "qm set $vmid --delete args,hookscript, then rm /etc/guesthouse/proxmox/$vmid.conf"
         [ -n "$vm_running" ] || step start "qm start $vmid." "qm shutdown $vmid"
     fi
@@ -493,7 +675,9 @@ vm_new() {
         return 0
     fi
     vm_go_ahead || return 2
-    vm_carry_out || return 1
+    (trap clean_copies EXIT
+     trap 'exit 1' HUP INT TERM
+     vm_carry_out) || return 1
     say ""
     if [ "$part" = prepare ]; then
         say "Done. The machine $name is made. vm new $name --finish installs Windows and makes VM $vmid."

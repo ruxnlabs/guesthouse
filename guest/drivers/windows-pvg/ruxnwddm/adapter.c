@@ -5,13 +5,24 @@
 // BAR 2 and the interrupt among the resources, maps BAR 0 and reads the
 // early framebuffer's bank, takes over the display from the driver before
 // it (or from the firmware) and opens the framebuffer the desktop will be
-// copied to. Nothing here writes to the device.
+// copied to. Standalone reads its firmware bank and negotiates the helper
+// on BAR 4. A missing helper or display capability fails its start.
 //
 // The order of steps and the handling of the POST display follow viogpudo
 // in utmapp/viogpu-wddm (BSD-3-Clause, Copyright (C) 2019-2022 Red Hat,
 // Inc.); the code is ours.
 
-#include "pvg.h"
+#include "pvg_kosm.h"
+
+// QEMU patch 0015. These 32-bit registers are in the second page of BAR 4.
+#define KOSM_FB_ON      (KOSM_BAR_PAGE + 0x100u)
+#define KOSM_FB_COUNT   (KOSM_BAR_PAGE + 0x104u)
+#define KOSM_FB_SELECT  (KOSM_BAR_PAGE + 0x108u)
+#define KOSM_FB_SIZE    (KOSM_BAR_PAGE + 0x10cu)
+#define KOSM_FB_PAGE    (KOSM_BAR_PAGE + 0x110u)
+#define KOSM_FB_LENGTH  (KOSM_BAR_PAGE + 0x114u)
+#define KOSM_FB_DEPTH   (KOSM_BAR_PAGE + 0x118u)
+#define KOSM_FB_MODE    (KOSM_BAR_PAGE + 0x11cu)
 
 // The PCI header's first bytes: vendor and device ids.
 typedef struct _PCI_IDS {
@@ -30,14 +41,18 @@ static NTSTATUS check_ids(RUXNWDDM_ADAPTER *a)
 	if (!NT_SUCCESS(status))
 		return status;
 	ruxnwddm_record_ulong(L"PciIds", ((ULONG)ids.device << 16) | ids.vendor);
-	if (read != sizeof(ids) || ids.vendor != RUXNWDDM_VENDOR_ID ||
-	    ids.device != RUXNWDDM_DEVICE_ID)
+	if (read != sizeof(ids))
+		return STATUS_GRAPHICS_DRIVER_MISMATCH;
+	a->kosm_only = ids.vendor == RUXNWDDM_KOSM_VENDOR_ID && ids.device == RUXNWDDM_KOSM_DEVICE_ID;
+	if (a->kosm_only)
+		return a->full ? STATUS_SUCCESS : STATUS_GRAPHICS_DRIVER_MISMATCH;
+	if (ids.vendor != RUXNWDDM_VENDOR_ID || ids.device != RUXNWDDM_DEVICE_ID)
 		return STATUS_GRAPHICS_DRIVER_MISMATCH;
 	return STATUS_SUCCESS;
 }
 
-// The memory resources come in BAR order: BAR 0 first, the mapper's BAR 2
-// second. The raw interrupt descriptor carries the MSI message count.
+// Translated PCI memory descriptors follow the implemented BARs in order.
+// An MSI capability is represented by one interrupt descriptor.
 static void find_resources(RUXNWDDM_ADAPTER *a)
 {
 	PCM_RESOURCE_LIST list = a->device_info.TranslatedResourceList;
@@ -45,6 +60,8 @@ static void find_resources(RUXNWDDM_ADAPTER *a)
 	ULONG memory_seen = 0;
 	ULONG i;
 
+	a->regs_phys.QuadPart = a->mapper_phys.QuadPart = a->kosm_phys.QuadPart = 0;
+	a->regs_length = a->mapper_length = a->kosm_length = a->interrupt_messages = 0;
 	if (!list || list->Count == 0)
 		return;
 	partial = &list->List[0].PartialResourceList;
@@ -53,7 +70,14 @@ static void find_resources(RUXNWDDM_ADAPTER *a)
 
 		switch (d->Type) {
 		case CmResourceTypeMemory:
-			if (memory_seen == 0) {
+			if (a->kosm_only) {
+				// BARs are in PCI order. On 1af4:10f1 only BAR 4
+				// is implemented. An expansion ROM may follow it.
+				if (memory_seen == 0) {
+					a->kosm_phys = d->u.Memory.Start;
+					a->kosm_length = d->u.Memory.Length;
+				}
+			} else if (memory_seen == 0) {
 				a->regs_phys = d->u.Memory.Start;
 				a->regs_length = d->u.Memory.Length;
 			} else if (memory_seen == 1) {
@@ -98,6 +122,80 @@ static void read_efb_bank(RUXNWDDM_ADAPTER *a)
 	ruxnwddm_record_ulong(L"ModeCount", ruxnwddm_read(a, REG_MODE_COUNT));
 }
 
+// The ROM writes FB_MODE to show the image. Only FB_SIZE can be read
+// back. Firmware may have left the selector at the end of enumeration.
+static NTSTATUS read_kosm_bank(RUXNWDDM_ADAPTER *a)
+{
+	volatile UCHAR *bar = a->kosm->bar;
+
+	if (!KOSM_MMIO_READ32(bar, KOSM_FB_ON) || KOSM_MMIO_READ32(bar, KOSM_FB_COUNT) != 1)
+		return STATUS_GRAPHICS_NO_DISPLAY_MODE_MANAGEMENT_SUPPORT;
+	KOSM_MMIO_WRITE32(bar, KOSM_FB_SELECT, 0);
+	a->efb_mode = KOSM_MMIO_READ32(bar, KOSM_FB_SIZE);
+	a->efb_page = KOSM_MMIO_READ32(bar, KOSM_FB_PAGE);
+	a->efb_bytes = KOSM_MMIO_READ32(bar, KOSM_FB_LENGTH);
+	a->efb_depth = KOSM_MMIO_READ32(bar, KOSM_FB_DEPTH);
+	return a->efb_mode != MAXULONG ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
+}
+
+// A PCI reset clears the ROM's registers. The reserved framebuffer still
+// belongs to the POST display Windows handed over when the adapter started.
+static NTSTATUS restore_kosm_bank(RUXNWDDM_ADAPTER *a)
+{
+	volatile UCHAR *bar = a->kosm->bar;
+
+	KOSM_MMIO_WRITE32(bar, KOSM_FB_ON, 1);
+	KOSM_MMIO_WRITE32(bar, KOSM_FB_SELECT, 0);
+	if (KOSM_MMIO_READ32(bar, KOSM_FB_SIZE) != a->efb_mode)
+		return STATUS_DEVICE_CONFIGURATION_ERROR;
+	KOSM_MMIO_WRITE32(bar, KOSM_FB_PAGE, a->efb_page);
+	KOSM_MMIO_WRITE32(bar, KOSM_FB_LENGTH, a->efb_bytes);
+	KOSM_MMIO_WRITE32(bar, KOSM_FB_DEPTH, a->efb_depth);
+	KOSM_MMIO_WRITE32(bar, KOSM_FB_MODE, a->efb_mode);
+	return STATUS_SUCCESS;
+}
+
+// SystemDisplayEnable runs with other processors frozen. FB_MODE is a
+// single MMIO store and needs neither a Kosm ring slot nor an interrupt.
+BOOLEAN ruxnwddm_show_boot_frame(RUXNWDDM_ADAPTER *a)
+{
+	if (!a->kosm || !a->kosm->bar)
+		return FALSE;
+	KOSM_MMIO_WRITE32(a->kosm->bar, KOSM_FB_MODE, a->efb_mode);
+	return TRUE;
+}
+
+static BOOLEAN kosm_vector_connected(PVOID context)
+{
+	UNREFERENCED_PARAMETER(context);
+	return TRUE;
+}
+
+static NTSTATUS start_kosm_transport(RUXNWDDM_ADAPTER *a)
+{
+	BOOLEAN connected = FALSE;
+	NTSTATUS status;
+
+	if (a->kosm_only) {
+		// PCI MSI allocates a single translated resource for all messages.
+		// Check the assigned message 2 through the port's interrupt table.
+		if (!a->interrupt_messages || a->kosm_length != KOSM_BAR_BYTES)
+			return STATUS_DEVICE_CONFIGURATION_ERROR;
+		status = a->dxgk.DxgkCbSynchronizeExecution(a->dxgk.DeviceHandle,
+				kosm_vector_connected, a, RUXNWDDM_MSG_KOSM, &connected);
+		if (!NT_SUCCESS(status) || !connected)
+			return STATUS_DEVICE_CONFIGURATION_ERROR;
+	}
+	status = kosm_start(a);
+	if (!a->kosm_only)
+		return STATUS_SUCCESS;
+	if (!NT_SUCCESS(status))
+		return status;
+	if (!a->kosm || !a->kosm->surfaces_enabled)
+		return STATUS_DEVICE_CONFIGURATION_ERROR;
+	return STATUS_SUCCESS;
+}
+
 static void take_post_display(RUXNWDDM_ADAPTER *a)
 {
 	RtlZeroMemory(&a->post, sizeof(a->post));
@@ -140,18 +238,24 @@ NTSTATUS ruxnwddm_start(RUXNWDDM_ADAPTER *a, DXGK_START_INFO *start_info,
 		goto fail;
 
 	find_resources(a);
-	// Anything but the expected size means this is not the BAR we think it
-	// is, and nothing gets read.
-	if (a->regs_length != RUXNWDDM_REGS_LENGTH) {
-		status = STATUS_DEVICE_CONFIGURATION_ERROR;
-		goto fail;
+	if (a->kosm_only) {
+		status = start_kosm_transport(a);
+		if (NT_SUCCESS(status))
+			status = read_kosm_bank(a);
+		if (!NT_SUCCESS(status))
+			goto fail;
+	} else {
+		if (a->regs_length != RUXNWDDM_REGS_LENGTH) {
+			status = STATUS_DEVICE_CONFIGURATION_ERROR;
+			goto fail;
+		}
+		a->regs = MmMapIoSpaceEx(a->regs_phys, a->regs_length, PAGE_READWRITE | PAGE_NOCACHE);
+		if (!a->regs) {
+			status = STATUS_INSUFFICIENT_RESOURCES;
+			goto fail;
+		}
+		read_efb_bank(a);
 	}
-	a->regs = MmMapIoSpaceEx(a->regs_phys, a->regs_length, PAGE_READWRITE | PAGE_NOCACHE);
-	if (!a->regs) {
-		status = STATUS_INSUFFICIENT_RESOURCES;
-		goto fail;
-	}
-	read_efb_bank(a);
 	take_post_display(a);
 
 	status = ruxnwddm_scanout_open(a);
@@ -169,21 +273,40 @@ NTSTATUS ruxnwddm_start(RUXNWDDM_ADAPTER *a, DXGK_START_INFO *start_info,
 	if (a->full) {
 		KeInitializeSpinLock(&a->va_map.lock);
 		ruxnwddm_fence_init(a);
-		status = ruxnwddm_flip_start(a);
-		if (NT_SUCCESS(status))
-			status = pvg_start(a->pvg);
+		status = pvg_start(a->pvg);
 		if (!NT_SUCCESS(status))
 			goto fail;
-		(void)kosm_start(a);
+		if (a->kosm_only) {
+			kosm_display_take(a);
+			if (!kosm_display_all(a)) {
+				status = STATUS_DEVICE_NOT_READY;
+				goto fail;
+			}
+		} else {
+			(void)start_kosm_transport(a);
+		}
+		status = ruxnwddm_flip_start(a);
+		if (!NT_SUCCESS(status))
+			goto fail;
 	}
 
 	*views = RUXNWDDM_SOURCES;
 	*children = RUXNWDDM_CHILDREN;
 	a->started = TRUE;
+	if (a->kosm_only)
+		KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
 	ruxnwddm_record_ulong(L"StartStatus", 0);
 	return STATUS_SUCCESS;
 
 fail:
+	if (a->full) {
+		ruxnwddm_flip_stop(a);
+		kosm_stop(a);
+		if (a->pvg->task_gate)
+			pvg_power_down(a->pvg);
+		pvg_stop(a->pvg);
+	}
+	ruxnwddm_scanout_close(a);
 	ruxnwddm_record_ulong(L"StartStatus", (ULONG)status);
 	unmap_regs(a);
 	return status;
@@ -235,19 +358,36 @@ NTSTATUS ruxnwddm_set_power(RUXNWDDM_ADAPTER *a, ULONG uid, DEVICE_POWER_STATE s
 		a->monitor_power = state;
 		return STATUS_SUCCESS;
 	}
+	if (a->kosm_only && a->adapter_power == state)
+		return STATUS_SUCCESS;
 	if (state != PowerDeviceD0) {
 		// The screen and the tasks go first, while the ring still
 		// runs; then the ring goes off before the device sleeps.
 		if (a->full) {
 			ruxnwddm_flip_power(a, FALSE);
+			if (a->kosm_only)
+				ruxnwddm_flip_stop(a);
 			kosm_stop(a);
 			pvg_power_down(a->pvg);
 		}
 		ruxnwddm_ring_stop(a);
 	} else if (a->full && a->started) {
+		NTSTATUS status = start_kosm_transport(a);
+
+		if (NT_SUCCESS(status) && a->kosm_only)
+			status = restore_kosm_bank(a);
+		if (NT_SUCCESS(status) && a->kosm_only) {
+			kosm_display_take(a);
+			status = kosm_display_all(a) ? ruxnwddm_flip_start(a) : STATUS_DEVICE_NOT_READY;
+		}
+		if (!NT_SUCCESS(status)) {
+			kosm_stop(a);
+			return status;
+		}
 		pvg_power_up(a->pvg);
-		(void)kosm_start(a);
 		ruxnwddm_flip_power(a, TRUE);
+		if (a->kosm_only)
+			KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
 	}
 	a->adapter_power = state;
 	ruxnwddm_record_ulong(L"AdapterPower", (ULONG)state);

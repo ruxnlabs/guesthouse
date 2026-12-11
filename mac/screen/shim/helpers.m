@@ -48,7 +48,9 @@ void gh_screen_app_terminate(void) {
     dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
 }
 
-GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, GHScreenCallbacks cb) {
+static NSUserDefaults *defaults_for(const char *suite_or_null);
+
+GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const char *defaults_suite, GHScreenCallbacks cb) {
     NSString *titleStr = title ? [NSString stringWithUTF8String:title] : @"Screen";
     GHScreenView *view = [[GHScreenView alloc] initWithTitle:titleStr callbacks:cb];
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
@@ -56,11 +58,14 @@ GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, GHScree
                                                 styleMask:style
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
+    view.pillView.preferences = defaults_for(defaults_suite);
     win.contentView = view;
     win.contentMinSize = NSMakeSize(320, 180);
     win.title = titleStr;
     win.subtitle = subtitle ? [NSString stringWithUTF8String:subtitle] : @"";
     win.titlebarAppearsTransparent = YES;
+    win.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    win.acceptsMouseMovedEvents = YES;
     win.titleVisibility = NSWindowTitleHidden;
     win.movableByWindowBackground = NO;
     win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
@@ -184,11 +189,11 @@ void gh_screen_ui_set_stats(GHScreenUI *ui, bool visible, const char *text_or_em
     });
 }
 
-void gh_screen_ui_set_toolbar_state(GHScreenUI *ui, bool has_input, bool pointer_taken, bool running, bool hide_bar, bool stats_on, bool has_picture) {
+void gh_screen_ui_set_toolbar_state(GHScreenUI *ui, bool has_input, bool pointer_taken, bool running, bool stats_on, bool sound) {
     if (!ui) return;
     GHScreenView *v = ui->view;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [v.pillView setHasInput:has_input pointerTaken:pointer_taken running:running hideBar:hide_bar statsOn:stats_on hasPicture:has_picture];
+        [v.pillView setHasInput:has_input pointerTaken:pointer_taken running:running statsOn:stats_on sound:sound];
     });
 }
 
@@ -219,24 +224,28 @@ void gh_screen_ui_query_view_metrics(GHScreenUI *ui, double *width, double *heig
     if (scale) *scale = ui->window ? ui->window.backingScaleFactor : 2.0;
 }
 
+void GHToggleFullscreen(NSWindow *w, NSString *mon) {
+    if ((w.styleMask & NSWindowStyleMaskFullScreen) == 0 && mon.length > 0) {
+        for (NSScreen *scr in NSScreen.screens) {
+            if ([scr.localizedName isEqualToString:mon] && scr != w.screen) {
+                NSRect vis = scr.visibleFrame;
+                NSRect f = w.frame;
+                CGFloat x = MAX(vis.origin.x, MIN(NSMidX(vis) - f.size.width / 2.0, NSMaxX(vis) - f.size.width));
+                CGFloat y = MAX(vis.origin.y, MIN(NSMidY(vis) - f.size.height / 2.0, NSMaxY(vis) - f.size.height));
+                [w setFrameOrigin:NSMakePoint(x, y)];
+                break;
+            }
+        }
+    }
+    [w toggleFullScreen:nil];
+}
+
 void gh_screen_ui_enter_fullscreen(GHScreenUI *ui, const char *monitor_name) {
     if (!ui) return;
     NSString *mon = monitor_name ? [NSString stringWithUTF8String:monitor_name] : @"";
     NSWindow *w = ui->window;
     dispatch_async(dispatch_get_main_queue(), ^{
-        if ((w.styleMask & NSWindowStyleMaskFullScreen) == 0 && mon.length > 0) {
-            for (NSScreen *scr in NSScreen.screens) {
-                if ([scr.localizedName isEqualToString:mon] && scr != w.screen) {
-                    NSRect vis = scr.visibleFrame;
-                    NSRect f = w.frame;
-                    CGFloat x = MAX(vis.origin.x, MIN(NSMidX(vis) - f.size.width / 2.0, NSMaxX(vis) - f.size.width));
-                    CGFloat y = MAX(vis.origin.y, MIN(NSMidY(vis) - f.size.height / 2.0, NSMaxY(vis) - f.size.height));
-                    [w setFrameOrigin:NSMakePoint(x, y)];
-                    break;
-                }
-            }
-        }
-        [w toggleFullScreen:nil];
+        GHToggleFullscreen(w, mon);
     });
 }
 
@@ -307,7 +316,10 @@ void gh_screen_ui_set_cursor(
     GHScreenView *v = ui->view;
     dispatch_async(dispatch_get_main_queue(), ^{
         v.cursorAppearance = appearance;
-        if (appearance == GH_CURSOR_HIDDEN) {
+        NSPoint point = [v convertPoint:v.window.mouseLocationOutsideOfEventStream fromView:nil];
+        if ([v.pillView containsWindowPoint:point]) {
+            [NSCursor.arrowCursor set];
+        } else if (appearance == GH_CURSOR_HIDDEN) {
             [v.hiddenCursor set];
         } else if (appearance == GH_CURSOR_GUEST_HARDWARE && data) {
             if (!v.cachedGuestCursor || v.cursorKeyW != w || v.cursorKeyH != h ||

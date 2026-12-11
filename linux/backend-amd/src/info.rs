@@ -158,7 +158,7 @@ pub struct DeviceInfo {
     /// [`crate::video`] needs to offer the guest video. Offering it is not decided here.
     pub video_ring: bool,
     /// How many video instances amdgpu says the card has, harvested ones included, or 0 if it
-    /// wouldn't say. [`crate::video`] offers video only on a card with one.
+    /// wouldn't say. [`crate::video`] decides what it takes to offer video.
     pub video_instances: u32,
     /// The video engine's version as amdgpu discovered it, major and minor, such as (4, 0) for a
     /// Phoenix's VCN 4.0.2 and (5, 0) for an RDNA4 card's VCN 5.0.0. Zero if it wouldn't say.

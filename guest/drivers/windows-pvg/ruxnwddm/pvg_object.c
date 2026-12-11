@@ -39,7 +39,8 @@ static NTSTATUS get_param(RUXNWDDM_CLIENT *client, struct ruxnpvg_get_param *arg
 	case RUXNPVG_PARAM_OWN_RING: {
 		struct pvg_task *task = NULL;
 
-		(void)client_task(client, &task);
+		if (!client->pvg->adapter->kosm_only)
+			(void)client_task(client, &task);
 		args->value = (task && task->child && task->child->defined) ? 1 : 0;
 		break;
 	}
@@ -96,16 +97,23 @@ static NTSTATUS surface_create(RUXNWDDM_CLIENT *client, struct ruxnpvg_bo_create
 	NTSTATUS status;
 
 	ULONG handle;
-	BOOLEAN hdr = (args->flags & RUXNPVG_BO_RGBA16F) != 0;
+	ULONG storage = args->flags & (RUXNPVG_BO_RGBA16F | RUXNPVG_BO_RGB10A2 | RUXNPVG_BO_BGR10A2);
+	ULONG format = PVG_FORMAT_BGRA;
+	switch (storage) {
+	case 0: break;
+	case RUXNPVG_BO_RGBA16F: format = PVG_FORMAT_RGHA; break;
+	case RUXNPVG_BO_RGB10A2: format = PVG_FORMAT_RGB10; break;
+	case RUXNPVG_BO_BGR10A2: format = PVG_FORMAT_BGR10; break;
+	default: return E_INVAL;
+	}
 
-	if (client->dead || !pvg->mapper_regs)
+	if (client->dead || !pvg->task_gate || (!pvg->adapter->kosm_only && !pvg->mapper_regs))
 		return E_NODEV;
 	handle = free_surface_handle(client);
 	if (!handle)
 		return E_NOSPC;
 	status = pvg_surface_create(client, args->width, args->height,
-				    hdr ? PVG_FORMAT_RGHA : PVG_FORMAT_BGRA,
-				    hdr ? 8u : 4u, &surface);
+				    format, format == PVG_FORMAT_RGHA ? 8u : 4u, &surface);
 	if (!NT_SUCCESS(status))
 		return status;
 	if (!(args->flags & RUXNPVG_BO_NO_CPU)) {
@@ -135,11 +143,13 @@ static NTSTATUS bo_create(RUXNWDDM_CLIENT *client, struct ruxnpvg_bo_create *arg
 	ULONG slot;
 	NTSTATUS status;
 
-	if (args->pad || (args->flags & ~(RUXNPVG_BO_SURFACE | RUXNPVG_BO_NO_CPU | RUXNPVG_BO_RGBA16F)))
+	if (args->pad || (args->flags & ~(RUXNPVG_BO_SURFACE | RUXNPVG_BO_NO_CPU | RUXNPVG_BO_RGBA16F | RUXNPVG_BO_RGB10A2 | RUXNPVG_BO_BGR10A2)))
 		return E_INVAL;
 	if (args->flags & RUXNPVG_BO_SURFACE)
 		return surface_create(client, args);
-	if (args->flags & (RUXNPVG_BO_NO_CPU | RUXNPVG_BO_RGBA16F))
+	if (client->pvg->adapter->kosm_only)
+		return STATUS_NOT_SUPPORTED;
+	if (args->flags & (RUXNPVG_BO_NO_CPU | RUXNPVG_BO_RGBA16F | RUXNPVG_BO_RGB10A2 | RUXNPVG_BO_BGR10A2))
 		return E_INVAL;
 	if (args->width || args->height || !args->size || args->size > RUXNPVG_BO_MAX_BYTES)
 		return E_INVAL;
@@ -499,6 +509,12 @@ static NTSTATUS object_placement(RUXNWDDM_CLIENT *client, struct ruxnpvg_object_
 NTSTATUS pvg_task_dispatch(RUXNWDDM_CLIENT *client, ULONG code, UCHAR *in, SIZE_T in_length,
 			   PVOID out, SIZE_T out_length, ULONG_PTR *returned)
 {
+	// Surface handles and tokens describe locked guest memory. Kosm has
+	// no PVG hardware task, command ring or object placements.
+	if (client->pvg->adapter->kosm_only && code != RUXNPVG_IOCTL_GET_PARAM &&
+	    code != RUXNPVG_IOCTL_BO_CREATE && code != RUXNPVG_IOCTL_SURFACE_DESTROY &&
+	    code != RUXNPVG_IOCTL_SURFACE_EXPORT && code != RUXNPVG_IOCTL_SURFACE_IMPORT)
+		return STATUS_NOT_SUPPORTED;
 	switch (code) {
 	case RUXNPVG_IOCTL_GET_PARAM: {
 		struct ruxnpvg_get_param *args = (PVOID)in;
@@ -660,7 +676,8 @@ NTSTATUS pvg_task_dispatch(RUXNWDDM_CLIENT *client, ULONG code, UCHAR *in, SIZE_
 
 		if (in_length != sizeof(*args) || out_length < sizeof(*args))
 			return E_INVAL;
-		if (client->dead || !client->pvg->mapper_regs)
+		if (client->dead || !client->pvg->task_gate ||
+		    (!client->pvg->adapter->kosm_only && !client->pvg->mapper_regs))
 			return E_NODEV;
 		handle = free_surface_handle(client);
 		if (!handle)

@@ -6,6 +6,7 @@ use super::{Collection, Request};
 use crate::context::Context;
 use crate::gpu_maker::GpuMaker;
 use crate::host::{clock_source, total_ram};
+use crate::linux::amd::linux_maker;
 use crate::machine::Machine;
 use crate::render_cards::{render_card, render_cards};
 use crate::report::summary;
@@ -130,7 +131,7 @@ pub fn collect(context: &Context, request: &Request, found: &mut Collection) {
     facts.add("Session", &session);
     found.summary.set(summary::SESSION, &session);
 
-    let on_card = request.machine.as_ref().and_then(render_node_card);
+    let on_card = request.machine.as_ref().and_then(|machine| render_node_card(context, machine));
     let card = match on_card {
         Some((maker, pci)) => render_card(context, maker, pci).map(|card| card.name),
         None => nvidia_card_of(context, request.machine.as_ref()).map(|card| card.name),
@@ -171,10 +172,10 @@ fn nvidia_card_of(context: &Context, machine: Option<&Machine>) -> Option<Card> 
 }
 
 /// The maker and address of the card the machine reaches through a render node: a Linux guest's AMD
-/// card, or a Windows guest's AMD or Intel card.
-fn render_node_card(machine: &Machine) -> Option<(GpuMaker, &str)> {
+/// card, or its Intel card on xe, or a Windows guest's AMD or Intel card.
+fn render_node_card<'a>(context: &Context, machine: &'a Machine) -> Option<(GpuMaker, &'a str)> {
     if let Some(pci) = machine.amd_card() {
-        return Some((GpuMaker::Amd, pci));
+        return Some((linux_maker(context, pci), pci));
     }
     let maker = machine.windows_maker().filter(|maker| *maker != GpuMaker::Nvidia)?;
     Some((maker, machine.windows_card_address()?))
@@ -284,17 +285,28 @@ mod tests {
 
     #[test]
     fn the_card_a_report_names_is_the_machines_by_its_maker() {
+        let scratch = crate::testing::Scratch::new();
+        let mut context = crate::testing::scratch_context(&scratch);
+        context.pci_devices = scratch.path("pci");
+        let render_node_card = |machine: &Machine| {
+            super::render_node_card(&context, machine).map(|(maker, pci)| (maker, pci.to_owned()))
+        };
+        let on = |maker, pci: &str| Some((maker, pci.to_owned()));
         let mut windows = Machine::new("w", "W", "/d", "/v");
         assert_eq!(render_node_card(&windows), None, "NVIDIA's card is setup's, not a render node");
         windows.use_windows_card(GpuMaker::Amd, "0000:7c:00.0");
-        assert_eq!(render_node_card(&windows), Some((GpuMaker::Amd, "0000:7c:00.0")));
+        assert_eq!(render_node_card(&windows), on(GpuMaker::Amd, "0000:7c:00.0"));
         windows.use_windows_card(GpuMaker::Intel, "0000:00:02.0");
-        assert_eq!(render_node_card(&windows), Some((GpuMaker::Intel, "0000:00:02.0")));
+        assert_eq!(render_node_card(&windows), on(GpuMaker::Intel, "0000:00:02.0"));
         let linux = Machine {
             kind: Kind::Linux,
             amd_gpu: "0000:7c:00.0".into(),
             ..Machine::new("u", "U", "/d", "/v")
         };
-        assert_eq!(render_node_card(&linux), Some((GpuMaker::Amd, "0000:7c:00.0")));
+        assert_eq!(render_node_card(&linux), on(GpuMaker::Amd, "0000:7c:00.0"));
+        // A Linux guest's card is Intel's where the card at its address is.
+        scratch.write("pci/0000:03:00.0/vendor", "0x8086\n");
+        let on_xe = Machine { amd_gpu: "0000:03:00.0".into(), ..linux };
+        assert_eq!(render_node_card(&on_xe), on(GpuMaker::Intel, "0000:03:00.0"));
     }
 }

@@ -19,13 +19,14 @@
 #include <dispmprt.h>
 
 #include "ruxnwddm_escape.h"
-#include "full.h"
 
-#define RUXNWDDM_DRIVER_VERSION		0x000300dfu	// 0.3.223
+#define RUXNWDDM_DRIVER_VERSION		0x000300efu	// 0.3.239
 
 // The device's PCI ids. The driver checks them before it maps anything.
 #define RUXNWDDM_VENDOR_ID		0x106B
 #define RUXNWDDM_DEVICE_ID		0xEEEE
+#define RUXNWDDM_KOSM_VENDOR_ID		0x1af4
+#define RUXNWDDM_KOSM_DEVICE_ID		0x10f1
 
 // BAR 0 holds the device's 32-bit registers.
 #define RUXNWDDM_REGS_LENGTH		0x4000
@@ -71,6 +72,10 @@
 #define RUXNWDDM_ADAPTER_UID		DISPLAY_ADAPTER_HW_ID
 
 #define RUXNWDDM_BYTES_PER_PIXEL	4
+
+// Guest GPU addresses assigned to the single VidMm aperture.
+#define RUXNWDDM_APERTURE_BASE		0xC0000000ULL
+#define RUXNWDDM_APERTURE_BYTES		(8ULL << 30)
 
 // The default refresh rate when none is offered, and the dynamic cap.
 #define RUXNWDDM_REFRESH_HZ		60
@@ -124,6 +129,8 @@ static __forceinline void ruxnwddm_unlock(RUXNWDDM_LOCK *lock)
 {
 	KeSetEvent(&lock->event, IO_NO_INCREMENT, FALSE);
 }
+
+#include "full.h"
 
 // Bumped by the interrupt routine at its IRQL.
 typedef struct _RUXNWDDM_IRQ_COUNTS {
@@ -277,6 +284,10 @@ struct _RUXNWDDM_ADAPTER {
 	// The driver model this start runs: display-only (milestone 1) or
 	// full render and display (milestone 2), chosen at DriverEntry.
 	BOOLEAN full;
+	BOOLEAN kosm_only;
+	ULONGLONG link_change_id;
+	ULONG link_signature;
+	volatile LONG output_pq;	// active WDDM 2.2 timing, zero after adapter initialization
 	DXGKRNL_INTERFACE dxgk;
 	DXGK_DEVICE_INFO device_info;
 	BOOLEAN started;
@@ -343,7 +354,13 @@ static __forceinline void ruxnwddm_write(RUXNWDDM_ADAPTER *a, ULONG reg, ULONG v
 	WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)a->regs + reg), value);
 }
 
+// Negotiated standalone scRGB scanout and the modes its backing can hold.
+BOOLEAN kosm_hdr10_scanout(const RUXNWDDM_ADAPTER *a);
+BOOLEAN kosm_fp16_scanout(const RUXNWDDM_ADAPTER *a);
+BOOLEAN kosm_fp16_mode(const RUXNWDDM_ADAPTER *a, ULONG width, ULONG height);
+
 // adapter.c: start, stop, power, adapter and child queries.
+BOOLEAN ruxnwddm_show_boot_frame(RUXNWDDM_ADAPTER *a);
 NTSTATUS ruxnwddm_start(RUXNWDDM_ADAPTER *a, DXGK_START_INFO *start_info,
 			DXGKRNL_INTERFACE *dxgk, ULONG *views, ULONG *children);
 NTSTATUS ruxnwddm_stop(RUXNWDDM_ADAPTER *a);
@@ -435,6 +452,7 @@ void ruxnwddm_child_refusal_note(RUXNWDDM_CHILD_RING *child, ULONG64 stamp, ULON
 BOOLEAN ruxnwddm_child_refused(const RUXNWDDM_CHILD_RING *child, ULONG64 stamp);
 
 // record.c
+void ruxnwddm_record_mode(const RUXNWDDM_MODE *mode);
 void ruxnwddm_record_ulong(PCWSTR name, ULONG value);
 void ruxnwddm_record_ulong64(PCWSTR name, ULONG64 value);
 ULONG ruxnwddm_record_count(PCWSTR name);

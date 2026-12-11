@@ -65,7 +65,8 @@ else
 	[ -n "$kosm_pin" ] || { echo "make-package: mac/build-kosm-host.sh names no Mesa commit" >&2; exit 1; }
 	kosm_tree=$root/target/linux-pvg/kosm-src
 	pvg_fetch_mesa "$kosm_tree" "$kosm_pin"
-	kosm=$(git -C "$kosm_tree" rev-parse --short=11 HEAD)
+	tree=$(sh "$root/mac/build-kosm-host.sh" --source-tree "$kosm_tree")
+	kosm=$(git -C "$kosm_tree" rev-parse --short=11 "$tree")
 fi
 vm="sh $here/vm.sh $root"
 # The build VM's system (vm.sh start notes it), which the packages are for:
@@ -117,7 +118,7 @@ echo "make-package: version $version for $system, driver $driver, Mesa $mesa, Ko
 # folder as it is (it is packaging).
 src=$(mktemp -d /tmp/pvg-src.XXXXXX)
 in=$(mktemp -d /tmp/pvg-pkg.XXXXXX)
-git -C "$root" archive "$driver" guest/drivers/linux-pvg/driver guest/drivers/linux-pvg/uapi | tar -x -C "$src"
+git -C "$root" archive "$driver" guest/drivers | tar -x -C "$src"
 pvg_stage_inputs "$in" "$here" "$src/guest/drivers/linux-pvg" "$stage" "$mesa_tree" "$mesa" "$version" \
 	"guest/drivers/linux-pvg at $driver" "$(pvg_mesa_source "$mesa_tree" "$mesa")"
 pvg_stage_kosm "$in" "$here" "$kosm_stage" "$kosm_tree" "$kosm" \

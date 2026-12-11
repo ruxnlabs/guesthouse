@@ -69,8 +69,7 @@ qemu_suite_hint() {
 
 # The key, as host checks it, for a source that names it.
 plan_qemu_key() {
-    keyring=$(file "$PKG_KEYRING")
-    if [ ! -f "$keyring" ] || ! fingerprints "$keyring" | grep -qx "$PKG_KEY_FINGERPRINT"; then
+    if ! key_alone "$(file "$PKG_KEYRING")"; then
         gpg_first=''
         has gpg || gpg_first=' It installs gpg first, to check the key.'
         step key "Put Guesthouse's signing key, $PKG_KEY_FINGERPRINT, in $PKG_KEYRING, from $PKG_KEY_URL.$gpg_first" "rm $PKG_KEYRING"
@@ -134,13 +133,15 @@ plan_qemu_pin() {
     what="pve-qemu-kvm from $repo at 1001, above every other, and Proxmox's own at -1. apt takes the suite's build from then on, older or not, and each new one with apt upgrade, and never Proxmox's."
     if [ ! -e "$pin" ]; then
         pin_kept=''
-        step qemu_pin "Write $PIN: $what" "rm $PIN, or while the source stays, host's pin at 100 in its place, as docs/proxmox.md says"
+        step qemu_pin "Write $PIN: $what" "rm $PIN, or while the source stays, host's pin at -1 in its place, as docs/proxmox.md says"
         return
     fi
     pin_kept=$PIN.guesthouse-pve.save
     [ ! -e "$(file "$pin_kept")" ] || pin_kept=$PIN.guesthouse-pve.$(date +%Y%m%d%H%M%S).save
     if [ "$(cat "$pin")" = "$PIN_TEXT" ]; then
-        old="host's pin there, which keeps the repository's out at 100,"
+        old="host's pin there, which keeps the repository's out at -1,"
+    elif [ "$(cat "$pin")" = "$OLD_PIN_TEXT" ]; then
+        old="host's pin from before there, at 100,"
     else
         old="the pin there"
     fi
@@ -469,7 +470,7 @@ qemu_command() {
     fi
     if [ -n "$lacks" ]; then
         say "pve-qemu-kvm $version is installed, and its QEMU still lacks: $lacks."
-        say "A VM that setup-vm.sh sets up won't start with it. Wait for a newer build in $suite, or build one with packaging/proxmox/build-pve-qemu-kvm.sh, as docs/proxmox.md says."
+        say "A VM that setup-vm.sh sets up won't start with it. Wait for a newer build in $suite, or build one with $BUILD_SELF, as docs/proxmox.md says."
         log "qemu: $version still lacks: $lacks"
         return 1
     fi

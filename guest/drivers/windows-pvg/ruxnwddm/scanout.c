@@ -40,7 +40,9 @@ static void choose(RUXNWDDM_ADAPTER *a)
 {
 	RUXNWDDM_SCANOUT *s = &a->scanout;
 
-	if (post_usable(a)) {
+	// The Kosm bank identifies the framebuffer exported by this function.
+	// POST may describe another display in a multi-adapter guest.
+	if (!a->kosm_only && post_usable(a)) {
 		s->kind = RUXNWDDM_SCANOUT_POST;
 		s->phys = a->post.PhysicAddress;
 		s->width = a->post.Width;

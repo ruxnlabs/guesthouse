@@ -41,8 +41,8 @@ const TASK_LIMIT_MINUTES: u32 = 30;
 /// task from the stick and runs it once, so the driver waiting there goes in at once.
 pub const ONE_TIME_COMMAND: &str = r#"powershell -ExecutionPolicy Bypass -File "$((Get-Volume -FileSystemLabel RUXN).DriveLetter):\guesthouse-start.ps1" -Register"#;
 
-/// The device our display driver binds to: the paravirtualized GPU's PCI ids.
-const DEVICE: &str = "VEN_106B&DEV_EEEE";
+/// PCI identifiers of the hybrid and standalone display devices (PowerShell regex).
+const DISPLAY_IDS: &str = r"^PCI\\(?:VEN_106B&DEV_EEEE|VEN_1AF4&DEV_10F1)(?:&|\\)";
 
 /// Windows' error for a device that runs its old driver until a restart (`CM_PROB_NEED_RESTART`),
 /// and `pnputil`'s exit code that says the same (`ERROR_SUCCESS_REBOOT_REQUIRED`).
@@ -54,15 +54,21 @@ const RESTART_PENDING_EXIT: u32 = 3010;
 /// an empty string when there is none.
 pub fn driver_version_function() -> String {
     r#"function Get-GuesthouseDriverVersion {
+  $device = Get-GuesthouseDisplayDevice
+  if (-not $device) { return '' }
   $found = Get-CimInstance Win32_PnPSignedDriver -ErrorAction SilentlyContinue |
-    Where-Object { $_.DeviceID -like '*@DEVICE@*' } | Select-Object -First 1
+    Where-Object { $_.DeviceID -eq $device.PNPDeviceID } | Select-Object -First 1
   if ($found -and ([string]$found.DriverVersion) -match '^(\d+)\.(\d+)\.(\d+)') {
     return '{0}.{1}.{2}' -f $Matches[1], $Matches[2], $Matches[3]
   }
   return ''
 }
+function Get-GuesthouseDisplayDevice {
+  Get-CimInstance Win32_PnPEntity -Filter 'Present = TRUE' -ErrorAction SilentlyContinue |
+    Where-Object { $_.PNPDeviceID -match '@DEVICE@' } | Select-Object -First 1
+}
 "#
-    .replace("@DEVICE@", DEVICE)
+    .replace("@DEVICE@", DISPLAY_IDS)
 }
 
 /// The start-time task's script. `-Register` installs it as the task first; the install's first
@@ -150,8 +156,7 @@ $Result = '@RESULT@'
 Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' -Name HiberbootEnabled -Value 0 -Type DWord -ErrorAction SilentlyContinue
 @VERSION_FUNCTION@
 function Get-DeviceProblem {
-  $device = Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue |
-    Where-Object { $_.PNPDeviceID -like '*@DEVICE@*' } | Select-Object -First 1
+  $device = Get-GuesthouseDisplayDevice
   if ($device) { return [int]$device.ConfigManagerErrorCode }
   return -1
 }
@@ -189,7 +194,6 @@ else { ("$Result @FAILED@ 0xproblem$problem $now").TrimEnd() }
     .replace("@WANT@", version)
     .replace("@RESULT@", &GRAPHICS_DRIVER.result_line())
     .replace("@VERSION_FUNCTION@", &driver_version_function())
-    .replace("@DEVICE@", DEVICE)
     .replace("@INF@", driver::INF)
     .replace("@SCRIPT@", driver::SCRIPT)
     .replace("@RESTART_EXIT@", &RESTART_PENDING_EXIT.to_string())

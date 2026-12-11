@@ -6,7 +6,8 @@
 # escapes, pvg_wire, and airconv linked in), the test program d3d11tri.exe,
 # and what checks them on the Mac; then gathers the files for the stick.
 #
-# Usage: build.sh ROOT
+# Usage: build.sh ROOT [--winemetal]
+#   --winemetal  build the winemetal DLLs for an existing DXMT installation
 #   ROOT     a build folder, with
 #            llvm-mingw unpacked under .tools/llvm-mingw, DXMT's clone under
 #            .tools/src/dxmt (at faa73e4), meson in .venv, glslang under
@@ -24,7 +25,12 @@
 # from the working tree, which another stage is changing.
 set -eu
 
+case "$#:${2:-}" in
+	1:|2:--winemetal) ;;
+	*) echo "usage: build.sh ROOT [--winemetal]" >&2; exit 2 ;;
+esac
 root=$1
+winemetal_only=${2:-}
 src=$(cd "$(dirname "$0")" && pwd)
 repo=$(git -C "$src" rev-parse --show-toplevel 2>/dev/null || true)
 # The wire library and the triangle's inputs: from the folder WIRE when it
@@ -67,17 +73,28 @@ done
 if [ ! -d "$out/src" ]; then
 	test "$(git -C "$dxmt_clone" rev-parse --short=7 HEAD)" = "$dxmt_commit"
 	cp -c -R "$dxmt_clone" "$out/src"
-	# New files of the diff marked intent-to-add, so that git diff sees them.
-	for p in "$src/patches/dxmt-faa73e4/"*.diff; do
+	for p in "$src/patches/dxmt-faa73e4/"*.diff "$src/patches/dxmt-windows-sharing.patch"; do
 		git -C "$out/src" apply --intent-to-add "$p"
 	done
 fi
-git -C "$out/src" diff "$dxmt_commit" > "$out/dxmt.diff.now"
-# Each split diff's first line is its SPDX line, which git diff does not write.
-{ for p in "$src/patches/dxmt-faa73e4/"*.diff; do tail -n +2 "$p"; done; } | cmp -s "$out/dxmt.diff.now" - || {
-	echo "build.sh: the DXMT copy differs from patches/dxmt-faa73e4/*.diff (see $out/dxmt.diff.now)" >&2
-	exit 1
-}
+# Check the cached source against the pinned tree plus both patch sets.
+# An independent index also covers files introduced by the original port.
+(
+	GIT_INDEX_FILE=$(mktemp "$out/index.XXXXXX")
+	export GIT_INDEX_FILE
+	trap 'rm -f "$GIT_INDEX_FILE"' EXIT
+	git -C "$out/src" read-tree "$dxmt_commit"
+	for p in "$src/patches/dxmt-faa73e4/"*.diff "$src/patches/dxmt-windows-sharing.patch"; do
+		git -C "$out/src" apply --cached --whitespace=nowarn "$p"
+	done
+	git -C "$out/src" diff --exit-code > "$out/dxmt.diff.now" || {
+		echo "build.sh: the DXMT copy differs from its patches (see $out/dxmt.diff.now)" >&2
+		exit 1
+	}
+)
+
+# Source overlays for the native Windows sharing path in the patched DXMT.
+cp "$src"/pvg_shared_*.hpp "$src/../ruxnwddm/ruxnwddm_umd.h" "$out/src/src/d3d11/"
 
 # The triangle's libraries, as ruxnpvg/build.sh makes them: glslang and our
 # airc, nothing of the host vendor's.
@@ -283,6 +300,10 @@ if [ "$wow64" = 1 ]; then
 		-Wl,--start-group $llvm_libs_x86 -Wl,--end-group \
 		-lpsapi -lshell32 -lole32 -luuid -ladvapi32 -lntdll \
 		-Wl,--out-implib,"$out/obj-x86/libwinemetal32.dll.a"
+fi
+
+if [ "$winemetal_only" = --winemetal ]; then
+	exit 0
 fi
 
 # DXMT's d3d11.dll, d3d12.dll and dxgi.dll, linked against it.
@@ -521,6 +542,7 @@ fi
 # Feature level 12_0 and shader model 6.0 (DXIL from sm6/sm6_shaders.h).
 for arch in arm64 x64; do
 	if [ "$arch" = arm64 ]; then arch_cc=$cc; suffix=; else arch_cc=$x64_cc; suffix=-x64; fi
+	"${arch_cc}++" -std=c++17 -O2 -static -municode "$src/d3d11share.cpp" -o "$out/obj/d3d11share$suffix.exe" -ld3d11 -ldxgi -ldxguid
 	"$arch_cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12caps.c" -o "$out/obj/d3d12caps$suffix.exe" \
 		-ldxgi -ld3d12 -ldxguid
 	"$arch_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$src" "$src/d3d12sm6.c" "$src/d3d12sm6_66.c" -o "$out/obj/d3d12sm6$suffix.exe" \
@@ -535,6 +557,7 @@ done
 "$x64_cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d9tri.c" -o "$out/obj/d3d9tri-x64.exe" \
 	-ld3d9 -lgdi32 -luser32
 if [ "$wow64" = 1 ]; then
+	"${x86_cc}++" -std=c++17 -O2 -static -municode "$src/d3d11share.cpp" -o "$out/obj/d3d11share-x86.exe" -ld3d11 -ldxgi -ldxguid
 	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d11tri.c" "$src/d3d11occl.c" -o "$out/obj/d3d11tri-x86.exe" \
 		-ldxgi -ld3d11 -ldxguid
 	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d12tri.c" -o "$out/obj/d3d12tri-x86.exe" \
@@ -560,7 +583,7 @@ fi
 	"$src/kmtprobe.cpp" -o "$out/obj/kmtprobe.exe" -ldxgi -ld3d11 -ldxguid -luser32 -lgdi32
 
 cp "$d3d11_dll" "$d3d12_dll" "$dxgi_dll" "$out/obj/winemetal.dll" \
-	"$out/obj/d3d11tri.exe" "$out/obj/d3d11tri-x64.exe" "$out/obj/d3d12tri.exe" "$out/obj/d3d12tri-x64.exe" \
+	"$out/obj/d3d11share.exe" "$out/obj/d3d11share-x64.exe" "$out/obj/d3d11tri.exe" "$out/obj/d3d11tri-x64.exe" "$out/obj/d3d12tri.exe" "$out/obj/d3d12tri-x64.exe" \
 	"$out/obj/d3d12caps.exe" "$out/obj/d3d12caps-x64.exe" "$out/obj/d3d12cs.exe" "$out/obj/d3d12sm6.exe" "$out/obj/d3d12sm6-x64.exe" \
 	"$out/obj/d3d12more.exe" "$out/obj/d3d12more-x64.exe" \
 	"$out/obj/d3d9tri.exe" "$out/obj/d3d9tri-x64.exe" \
@@ -568,7 +591,7 @@ cp "$d3d11_dll" "$d3d12_dll" "$dxgi_dll" "$out/obj/winemetal.dll" \
 	"$out/stick/"
 if [ "$wow64" = 1 ]; then
 	cp "$winemetal32_dll" "$dxgi32_dll" "$d3d11_32_dll" "$d3d12_32_dll" \
-		"$out/obj/d3d11tri-x86.exe" "$out/obj/d3d12tri-x86.exe" "$out/obj/d3d9tri-x86.exe" \
+		"$out/obj/d3d11share-x86.exe" "$out/obj/d3d11tri-x86.exe" "$out/obj/d3d12tri-x86.exe" "$out/obj/d3d9tri-x86.exe" \
 		"$out/obj/d3d12caps-x86.exe" "$out/obj/d3d12sm6-x86.exe" "$out/obj/d3d12more-x86.exe" "$out/stick/"
 fi
 # The lab's run step for the stick, where the tree has one.

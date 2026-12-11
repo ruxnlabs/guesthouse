@@ -13,6 +13,26 @@
 static UNICODE_STRING parameters;	// the absolute path of the key
 static const WCHAR parameters_suffix[] = L"\\Parameters";
 
+// A separate key lets the desktop listener wait for new mode requests without
+// waking up on the diagnostic counters stored in Parameters.
+static HANDLE display_key;
+static UNICODE_STRING mode_name = RTL_CONSTANT_STRING(L"ResizeMode");
+
+static void open_display_key(void)
+{
+	UNICODE_STRING display = RTL_CONSTANT_STRING(L"Display");
+	OBJECT_ATTRIBUTES attrs;
+	HANDLE parent;
+
+	InitializeObjectAttributes(&attrs, &parameters, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+	if (!NT_SUCCESS(ZwOpenKey(&parent, KEY_CREATE_SUB_KEY, &attrs)))
+		return;
+	InitializeObjectAttributes(&attrs, &display, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, parent, NULL);
+	if (NT_SUCCESS(ZwCreateKey(&display_key, KEY_SET_VALUE, &attrs, 0, NULL, REG_OPTION_VOLATILE, NULL)))
+		ZwDeleteValueKey(display_key, &mode_name);
+	ZwClose(parent);
+}
+
 NTSTATUS ruxnwddm_record_init(PUNICODE_STRING registry_path)
 {
 	USHORT bytes = registry_path->Length + sizeof(parameters_suffix);
@@ -25,14 +45,25 @@ NTSTATUS ruxnwddm_record_init(PUNICODE_STRING registry_path)
 	RtlCopyUnicodeString(&parameters, registry_path);
 	RtlAppendUnicodeToString(&parameters, parameters_suffix);
 	RtlCreateRegistryKey(RTL_REGISTRY_ABSOLUTE, parameters.Buffer);
+	open_display_key();
 	return STATUS_SUCCESS;
 }
 
 void ruxnwddm_record_free(void)
 {
+	if (display_key) {
+		ZwClose(display_key);
+		display_key = NULL;
+	}
 	if (parameters.Buffer)
 		ExFreePoolWithTag(parameters.Buffer, POOL_TAG);
 	RtlZeroMemory(&parameters, sizeof(parameters));
+}
+
+void ruxnwddm_record_mode(const RUXNWDDM_MODE *mode)
+{
+	if (display_key)
+		ZwSetValueKey(display_key, &mode_name, 0, REG_BINARY, (PVOID)mode, sizeof(*mode));
 }
 
 void ruxnwddm_record_ulong(PCWSTR name, ULONG value)

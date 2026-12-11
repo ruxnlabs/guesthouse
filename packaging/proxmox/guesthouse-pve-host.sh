@@ -9,10 +9,17 @@ PKG_KEY_FINGERPRINT=80BE19F31995110352B875E22425E7C41C3ACA45
 PKG_KEYRING=/etc/apt/keyrings/ruxn-pkg.gpg
 SUITES='stable testing'
 # The repository has a pve-qemu-kvm with GPU-PV too, which sorts above Proxmox's own of the same version.
-# This pin keeps it out until it's asked for: Proxmox's has 500, so apt takes that one, and takes away no
-# build of ours that's installed. The steps for pve-qemu-kvm put their own pin in this file in its place.
+# This pin keeps it out until it's asked for, at -1, which apt never takes, also when no other source has
+# pve-qemu-kvm, as on a host with Proxmox's enterprise repository and no subscription. It names
+# pve-qemu-kvm alone, so Guesthouse and guesthouse-pve come from the repository as ever. The steps for
+# pve-qemu-kvm put their own pin in this file in its place.
 PIN=/etc/apt/preferences.d/guesthouse-gpupv
 PIN_TEXT='Package: pve-qemu-kvm
+Pin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm
+Pin-Priority: -1'
+# host's pin before, at 100. apt took the repository's build over that when no other source had one, as the
+# installed version has 100 too. host writes PIN_TEXT in its place, and qemu knows it as host's.
+OLD_PIN_TEXT='Package: pve-qemu-kvm
 Pin: release o=ruxn labs,l=Guesthouse GPU-PV pve-qemu-kvm
 Pin-Priority: 100'
 HOST_LOG=/var/log/guesthouse-pve.log
@@ -71,6 +78,69 @@ user_uid() {
     awk -F: -v u="$1" '$1 == u { print $3 }' "$(file /etc/passwd)" 2>/dev/null
 }
 
+# Guesthouse forms a directory ID from the display name. Proxmox accepts DNS names.
+machine_base_id() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/-$//'
+}
+
+pve_machine_name() {
+    if printf '%s\n' "$1" | grep -Eqx '[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*'; then
+        printf '%s' "$1"
+    else
+        machine_base_id "$1"
+    fi
+}
+
+# Resolve an existing machine just like guesthouse-vm: exact ID, then an unambiguous display
+# name. For a new one, account for the IDs reserved by copies in progress. Do not invoke the
+# library's list command for a dry run: it also sweeps abandoned copies and throwaway machines.
+guesthouse_machine_id() {
+    base=$(machine_base_id "$name")
+    library=$(file "$store/machines")
+    if [ ! -d "$library" ]; then
+        [ "${1:-}" != created ] && printf '%s\n' "$base"
+        return
+    fi
+    runuser -u "$user" -- python3 -I -c '
+import json, os, re, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+name, base, mode = sys.argv[2:]
+if mode != "created" and (root / name / "machine.json").is_file():
+    print(name)
+    sys.exit(0)
+
+matches = []
+for folder in root.iterdir():
+    record = folder / "machine.json"
+    if folder.name.startswith(".") or not record.is_file():
+        continue
+    try:
+        with record.open() as stream:
+            title = json.load(stream).get("name")
+    except (OSError, ValueError, AttributeError):
+        continue
+    if isinstance(title, str) and title.lower() == name.lower():
+        matches.append(folder.name)
+if len(matches) > 1:
+    sys.exit("Several Guesthouse machines have this name. Choose a unique name or an exact machine ID.")
+if matches:
+    result = matches[0]
+elif mode == "created":
+    sys.exit("Cannot identify the machine Guesthouse just created.")
+else:
+    result = base
+    number = 1
+    while os.path.lexists(root / result) or os.path.lexists(root / ".duplicating" / result):
+        number += 1
+        result = f"{base}-{number}"
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", result):
+    sys.exit("The machine ID cannot be used for a Proxmox import.")
+print(result)
+' "$library" "$name" "$base" "${1:-plan}" </dev/null
+}
+
 # The fingerprints of the primary keys in a keyring file, one on each line. gpg gets a home of its own,
 # so it leaves none in root's.
 fingerprints() {
@@ -78,6 +148,11 @@ fingerprints() {
     gpg --homedir "$gpg_home" --batch --no-default-keyring --with-colons --show-keys "$1" 2>/dev/null |
         awk -F: '$1 == "pub" { primary = 1; next } $1 == "fpr" && primary { print $10; primary = 0 }'
     rm -rf "$gpg_home"
+}
+
+# Whether a keyring file has Guesthouse's key and no other. One with more is put anew, as a fetched one is.
+key_alone() {
+    [ -f "$1" ] && [ "$(fingerprints "$1" | tr '\n' ' ' | sed 's/ $//')" = "$PKG_KEY_FINGERPRINT" ]
 }
 
 # What stops host before it changes anything. check says the same with more around it.
@@ -263,8 +338,7 @@ plan_guesthouse() {
     fi
     package=$(installed guesthouse)
     sources_changed=''
-    keyring=$(file "$PKG_KEYRING")
-    if [ ! -f "$keyring" ] || ! fingerprints "$keyring" | grep -qx "$PKG_KEY_FINGERPRINT"; then
+    if ! key_alone "$(file "$PKG_KEYRING")"; then
         gpg_first=''
         has gpg || gpg_first=' It installs gpg first, to check the key.'
         step key "Put Guesthouse's signing key, $PKG_KEY_FINGERPRINT, in $PKG_KEYRING, from $PKG_KEY_URL.$gpg_first" "rm $PKG_KEYRING"
@@ -357,7 +431,7 @@ plan_sources() {
     case $change in
         '') ;;
         add)
-            if [ -e "$(file "$PIN")" ]; then
+            if [ -e "$(file "$PIN")" ] && [ "$(cat "$(file "$PIN")")" != "$OLD_PIN_TEXT" ]; then
                 host_note "$PIN is there already, and stays as it is. It says where apt takes pve-qemu-kvm from."
                 step sources "Add $repo, $suite, in $GPUPV_SOURCES." "rm $GPUPV_SOURCES, then apt-get update"
             else
@@ -372,6 +446,14 @@ plan_sources() {
             fi
             step suite "Change $GPUPV_SOURCES from $change to $suite.$older" "put back Suites: $change in $GPUPV_SOURCES, then apt-get update" ;;
     esac
+}
+
+# host's pin from before, at 100, goes for the one at -1, as it let the repository's pve-qemu-kvm in where
+# no other source had one.
+plan_old_pin() {
+    [ "$(cat "$(file "$PIN")" 2>/dev/null)" = "$OLD_PIN_TEXT" ] || return 0
+    step pin "Write $PIN anew, with the repository's pve-qemu-kvm at -1 in place of 100. At 100, apt upgrade takes it when no other source has pve-qemu-kvm, as with Proxmox's enterprise repository and no subscription." \
+        "put back Pin-Priority: 100 in $PIN"
 }
 
 # Guesthouse's own apt repository has each release the day it's out, and apt would take that, the newer
@@ -551,6 +633,12 @@ do_sources() {
     printf '%s\n' "$PIN_TEXT" >"$(file "$PIN")" && log "pin: $PIN keeps the repository's pve-qemu-kvm out"
 }
 
+do_pin() {
+    target=$(file "$PIN")
+    printf '%s\n' "$PIN_TEXT" >"$target.new" && chmod 644 "$target.new" && mv -f "$target.new" "$target" &&
+        log "pin: $PIN keeps the repository's pve-qemu-kvm out, at -1"
+}
+
 do_suite() {
     sources_text "$suite" >"$(file "$GPUPV_SOURCES")" && log "suite: $GPUPV_SOURCES now has $suite"
 }
@@ -700,6 +788,7 @@ host() {
     plan_no_subscription
     plan_user
     plan_guesthouse
+    plan_old_pin
     plan_landlock
     print_plan
     if [ -z "$plan" ]; then
@@ -749,9 +838,9 @@ PLAN
     if [ -n "$by_hand" ]; then
         say "What's left to do by hand is above."
     elif [ -n "$reboot" ]; then
-        say "Reboot the host for Landlock, then run packaging/proxmox/guesthouse-pve.sh check."
+        say "Reboot the host for Landlock, then run $SELF check."
     else
-        say "Run packaging/proxmox/guesthouse-pve.sh check to see the rest."
+        say "Run $SELF check to see the rest."
     fi
     [ -z "$by_hand" ]
 }

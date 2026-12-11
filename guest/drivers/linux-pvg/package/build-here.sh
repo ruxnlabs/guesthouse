@@ -75,6 +75,7 @@ else
 	[ -n "$kosm_commit" ] || { echo "build-here: mac/build-kosm-host.sh names no Mesa commit" >&2; exit 1; }
 	kosm_tree=$work/kosm-src
 	pvg_fetch_mesa "$kosm_tree" "$kosm_commit"
+	kosm_commit=$(sh "$root/mac/build-kosm-host.sh" --source-tree "$kosm_tree")
 fi
 pvg_fetch_protocols "$work/home/dl/wayland-protocols-1.50.tar.xz"
 driver_commit=${GITHUB_SHA:-$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)}

@@ -30,6 +30,8 @@ typedef ULONG64(WINAPI *SURFACE_TOKEN)(void);
 
 static INIT_ONCE load_once = INIT_ONCE_STATIC_INIT;
 static PFN_D3D11_CREATE_DEVICE create_device;
+typedef BOOL (WINAPI *HDR10_SUPPORTED)(void);
+static HDR10_SUPPORTED hdr10_supported;
 static SURFACE_NEXT surface_next;
 typedef unsigned(WINAPI *TAKE_FAILURES)(void);
 typedef void(WINAPI *CREATING)(BOOL on);
@@ -118,6 +120,7 @@ static BOOL CALLBACK load(PINIT_ONCE once, PVOID param, PVOID *context)
 	if (!d3d11)
 		return TRUE;
 	create_device = (PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(d3d11, "D3D11CreateDevice");
+	hdr10_supported = (HDR10_SUPPORTED)(void *)GetProcAddress(winemetal, "RuxnSurfaceHdr10");
 	surface_next = (SURFACE_NEXT)(void *)GetProcAddress(winemetal, "RuxnSurfaceNext");
 	take_failures = (TAKE_FAILURES)(void *)GetProcAddress(winemetal, "RuxnTakeFailures");
 	creating = (CREATING)(void *)GetProcAddress(winemetal, "RuxnCreating");
@@ -200,6 +203,11 @@ void umd_inner_destroy(UMD_DEVICE *dev)
 		DeleteCriticalSection(&dev->lock);
 		dev->lock_ready = FALSE;
 	}
+}
+
+BOOL umd_inner_hdr10(void)
+{
+	return hdr10_supported && hdr10_supported();
 }
 
 BOOL umd_inner_surface_next(UINT width, UINT height)

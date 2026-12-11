@@ -174,8 +174,10 @@ static NTSTATUS remove_device(PVOID context)
 		// client went with its kernel device.
 		if (a->pvg && a->pvg->display_client)
 			pvg_client_close(a->pvg->display_client);
-		if (a->pvg)
+		if (a->pvg) {
+			pvg_display_free(a->pvg);
 			ExFreePoolWithTag(a->pvg, POOL_TAG);
+		}
 		ExFreePoolWithTag(a, POOL_TAG);
 	}
 	return STATUS_SUCCESS;
@@ -277,7 +279,7 @@ static void write_dtd(UCHAR *dtd, ULONG w, ULONG h, ULONG hz)
 // Keep Block 0 static so Windows CCD preserves one RXN00010_01_07EA_<edid[127]> monitor
 // identity across window resizes, while updating the CTA-861-G extension Block 1 DTD so
 // Windows re-reads RecommendMonitorModes after a hotplug pulse.
-static void build_hdr_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
+static void build_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 {
 	static const UCHAR cta_hdr[] = {
 		0x02, 0x03, 0x0f, 0x01,
@@ -296,6 +298,7 @@ static void build_hdr_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	static const UCHAR dummy_desc[18] = {
 		0x00, 0x00, 0x00, 0x10, 0x00
 	};
+	BOOLEAN hdr = !a->kosm_only || kosm_hdr10_scanout(a);
 	ULONG w = 1280, h = 800, hz = 60;
 	KIRQL irql;
 	ULONG i;
@@ -324,11 +327,11 @@ static void build_hdr_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	edid[17] = 36;		// 2026
 	edid[18] = 1;
 	edid[19] = 4;
-	edid[20] = 0xb5;	// digital, 10 bpc, DisplayPort
+	edid[20] = hdr ? 0xb5 : 0xa5;	// digital, 10 bpc, DisplayPort
 	edid[21] = 34;		// 34 cm wide (~15.3" Retina class)
 	edid[22] = 19;		// 19 cm tall
 	edid[23] = 120;		// gamma 2.2
-	edid[24] = 0x02;	// preferred timing native
+	edid[24] = a->kosm_only ? 0x03 : 0x02;	// preferred timing native
 	{
 		const ULONG rx = 696, ry = 328, gx = 271, gy = 707;
 		const ULONG bx = 154, by = 61, wx = 320, wy = 337;
@@ -347,12 +350,21 @@ static void build_hdr_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	for (i = 38; i < 54; i++)
 		edid[i] = 0x01;
 
+	// Keep the virtual monitor identity stable. Window sizes and refresh
+	// rates are enumerated by the miniport, including timings above the
+	// 16-bit pixel-clock field in an EDID detailed timing descriptor.
 	write_dtd(edid + 54, 1280, 800, 60);
 	RtlCopyMemory(edid + 72, range_desc, sizeof(range_desc));
+	if (a->kosm_only) {
+		edid[72 + 4] = 0x08; // EDID 1.4 maximum horizontal frequency offset
+		edid[72 + 9] = 255;  // 2550 MHz maximum pixel clock
+	}
 	RtlCopyMemory(edid + 90, name_desc, sizeof(name_desc));
 	RtlCopyMemory(edid + 108, dummy_desc, sizeof(dummy_desc));
-	edid[126] = 1;
+	edid[126] = hdr ? 1 : 0;
 	edid[127] = edid_checksum(edid);
+	if (!hdr)
+		return;
 
 	RtlCopyMemory(edid + 128, cta_hdr, sizeof(cta_hdr));
 	write_dtd(edid + 128 + sizeof(cta_hdr), w, h, hz);
@@ -365,16 +377,17 @@ static NTSTATUS query_device_descriptor(PVOID context, ULONG child, PDXGK_DEVICE
 {
 	RUXNWDDM_ADAPTER *a = (RUXNWDDM_ADAPTER *)context;
 	UCHAR edid[256];
-	ULONG avail;
+	ULONG avail, length;
 
 	if (!a->full || child != RUXNWDDM_TARGET_ID)
 		return STATUS_GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED;
 	if (!descriptor || !descriptor->DescriptorBuffer || !descriptor->DescriptorLength)
 		return STATUS_INVALID_PARAMETER;
-	if (descriptor->DescriptorOffset >= sizeof(edid))
+	build_edid(a, edid);
+	length = edid[126] ? sizeof(edid) : 128u;
+	if (descriptor->DescriptorOffset >= length)
 		return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
-	build_hdr_edid(a, edid);
-	avail = min(descriptor->DescriptorLength, (ULONG)sizeof(edid) - descriptor->DescriptorOffset);
+	avail = min(descriptor->DescriptorLength, length - descriptor->DescriptorOffset);
 	RtlCopyMemory(descriptor->DescriptorBuffer, edid + descriptor->DescriptorOffset, avail);
 	descriptor->DescriptorLength = avail;
 	ruxnwddm_klog_event(" ddi QueryDeviceDescriptor off,len,c01", descriptor->DescriptorOffset, avail,

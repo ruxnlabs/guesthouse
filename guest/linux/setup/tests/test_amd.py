@@ -14,6 +14,9 @@ from test_own_install import OwnGuest
 GUEST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "guest")
 RADEONSI = "AMD Radeon 610M (radeonsi, gfx1036, LLVM 20.1.2, DRM 3.64, 7.0.0)"
 VIRGL = "virgl (AMD Radeon 610M (radeonsi, gfx1036))"
+IRIS = "Mesa Intel(R) Arc(tm) B580 Graphics (BMG G21)"
+ANV = "Intel(R) Arc(tm) B580 Graphics (BMG G21)"
+ANV_DRIVER = "Intel open-source Mesa driver"
 
 
 def write(path, text, executable=False):
@@ -42,8 +45,11 @@ class Guest:
     def fake(self, name, body):
         write(os.path.join(self.bin, name), f'#!/bin/bash\necho "{name} $*" >> "$CALLS"\n{body}\n', True)
 
-    def boot_on(self, mode):
-        write(os.path.join(self.root, "sys/firmware/qemu_fw_cfg/by_name/opt/guesthouse/amd-mode/raw"), mode)
+    def boot_on(self, mode, maker=None):
+        told = os.path.join(self.root, "sys/firmware/qemu_fw_cfg/by_name/opt/guesthouse")
+        write(os.path.join(told, "amd-mode/raw"), mode)
+        if maker:
+            write(os.path.join(told, "gpu-maker/raw"), maker)
 
     def renderers(self, gl, device, driver):
         self.fake("eglinfo", f"echo 'OpenGL core profile renderer: {gl}'")
@@ -111,6 +117,38 @@ class AmdUp(unittest.TestCase):
         self.guest.boot_on("native")
         self.guest.renderers(RADEONSI, "llvmpipe (LLVM 20.1.2, 256 bits)", "llvmpipe")
         self.assertTrue(self.up()[0].startswith("guesthouse-amd failed Vulkan is on llvmpipe"))
+
+    def test_an_intel_card_on_native_context_is_iris_and_anv(self):
+        self.guest.boot_on("native", "intel")
+        self.guest.renderers(IRIS, ANV, ANV_DRIVER)
+        said = self.up()
+        self.assertTrue(said[0].startswith(f"guesthouse-amd native {IRIS}, {ANV} ({ANV_DRIVER})"), said)
+        self.assertEqual(self.guest.called("start --no-block"), 0)
+
+    def test_anv_has_to_be_there_as_well_as_iris(self):
+        self.guest.boot_on("native", "intel")
+        self.guest.renderers(IRIS, "llvmpipe (LLVM 20.1.2, 256 bits)", "llvmpipe")
+        self.assertEqual(self.up()[0], "guesthouse-amd failed Vulkan is on llvmpipe (LLVM 20.1.2, 256 bits) "
+                                       "(llvmpipe) and not ANV")
+
+    def test_the_hosts_intel_card_seen_through_virgl_is_not_native_context(self):
+        self.guest.boot_on("native", "intel")
+        self.guest.mesa("26.2.4-1ubuntu1+guesthouse1xe")
+        self.guest.renderers(f"virgl ({IRIS})", "llvmpipe (LLVM 20.1.2, 256 bits)", "llvmpipe")
+        self.assertTrue(self.up()[0].startswith("guesthouse-amd failed GL is on virgl"))
+
+    def test_a_mesa_built_for_an_amd_card_is_built_again_for_an_intel_one(self):
+        self.guest.boot_on("native", "intel")
+        self.guest.mesa("26.2.4-1ubuntu1+guesthouse1")
+        self.assertEqual(self.up(), [])
+        self.assertEqual(self.guest.called("systemctl start --no-block nvfwd-mesa-build.service"), 1)
+
+    def test_a_mesa_built_for_an_intel_card_serves_an_amd_one(self):
+        self.guest.boot_on("native")
+        self.guest.mesa("26.2.4-1ubuntu1+guesthouse1xe")
+        said = self.up()
+        self.assertTrue(said[0].startswith("guesthouse-amd failed GL is on virgl"), said)
+        self.assertEqual(self.guest.called("start --no-block"), 0, "it has AMD's native context too")
 
     def test_the_nvidia_step_leaves_an_amd_boot_alone(self):
         self.guest.boot_on("native")
@@ -233,6 +271,54 @@ class MesaService(unittest.TestCase):
         self.assertTrue(said[0].startswith("guesthouse-amd native"), said)
         with open(self.guest.calls) as f:
             self.assertFalse([line for line in f if line.startswith("apt-get")])
+
+    def build_until_the_compiler(self, version):
+        """The build as far as dpkg-buildpackage, which fails: what was done to the tree is left to read."""
+        self.guest.mesa(version)
+        self.guest.fake("df", "echo header; echo x 1 1 99999999 x /")
+        upstream = version.split("-")[0]
+        self.guest.fake("apt-get", f'case " $* " in *" source "*) mkdir -p mesa-{upstream}/debian; '
+                                   f"printf 'override_dh_auto_configure:\\n' > mesa-{upstream}/debian/rules; "
+                                   f"printf 'mesa ({version}) resolute; urgency=medium\\n' "
+                                   f"> mesa-{upstream}/debian/changelog ;; esac; exit 0")
+        self.guest.fake("patch", 'head -n 1 >> "$CALLS"')
+        self.guest.fake("dpkg-buildpackage", "exit 1")
+        said = self.service()
+        self.assertIn("dpkg-buildpackage failed", said[-1])
+        tree = os.path.join(self.guest.root, f"var/cache/nvfwd/mesa/mesa-{upstream}/debian")
+        with open(os.path.join(tree, "rules")) as rules, open(os.path.join(tree, "changelog")) as changelog:
+            return rules.read(), changelog.readline()
+
+    def test_for_an_intel_card_mesa_gets_the_xe_patch_made_for_it_and_both_virtio_layers(self):
+        self.guest.boot_on("native", "intel")
+        rules, changelog = self.build_until_the_compiler("26.2.4-1ubuntu1")
+        self.assertIn("confflags += -Damdgpu-virtio=true -Dintel-virtio-experimental=true\n", rules)
+        self.assertTrue(changelog.startswith("mesa (26.2.4-1ubuntu1+guesthouse1xe) resolute;"), changelog)
+        self.assertEqual(self.guest.called("patch -p1"), 1)
+        self.assertEqual(self.guest.called("Intel Xe native context for Mesa 26.2:"), 1, "the patch for 26.2")
+
+    def test_for_an_amd_card_mesa_is_built_as_it_always_was(self):
+        self.guest.boot_on("native")
+        rules, changelog = self.build_until_the_compiler("26.2.4-1ubuntu1")
+        self.assertIn("confflags += -Damdgpu-virtio=true\n", rules)
+        self.assertTrue(changelog.startswith("mesa (26.2.4-1ubuntu1+guesthouse1) resolute;"), changelog)
+        self.assertEqual(self.guest.called("patch"), 0)
+
+    def test_a_mesa_built_for_amd_is_built_for_intel_from_the_distros_own(self):
+        self.guest.boot_on("native", "intel")
+        rules, changelog = self.build_until_the_compiler("26.3.1-2ubuntu1+guesthouse1")
+        self.assertEqual(self.guest.called("source mesa=26.3.1-2ubuntu1\n"), 1)
+        self.assertEqual(self.guest.called("Intel Xe native context for Mesa 26.3:"), 1, "the patch for 26.3")
+
+    def test_a_mesa_no_xe_patch_was_made_for_goes_on_with_venus(self):
+        self.guest.boot_on("native", "intel")
+        self.guest.mesa("27.0.1-1ubuntu1")
+        said = self.service()
+        self.assertEqual(len(said), 1, said)
+        self.assertTrue(said[0].startswith("guesthouse-amd failed there's no xe patch for Mesa 27.0, so it goes "
+                                           "on with Venus. The patches here are for 26.2 26.3"), said)
+        with open(self.guest.calls) as f:
+            self.assertFalse([line for line in f if line.startswith("apt-get")], "nothing was fetched to build")
 
 
 if __name__ == "__main__":

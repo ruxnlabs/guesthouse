@@ -118,6 +118,8 @@ static BOOL fits_surface12(const D3D12_RESOURCE_DESC *rd, BOOL primary)
 		rd->Format == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
 		rd->Format == DXGI_FORMAT_A8_UNORM ||
 		rd->Format == DXGI_FORMAT_R8_UNORM ||
+		(umd12_inner_hdr10() && (rd->Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+					 rd->Format == DXGI_FORMAT_R10G10B10A2_TYPELESS)) ||
 		(!primary && (rd->Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
 			      rd->Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
 			      rd->Format == DXGI_FORMAT_R8G8B8A8_TYPELESS)));

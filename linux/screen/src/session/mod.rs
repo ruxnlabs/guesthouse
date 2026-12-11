@@ -200,7 +200,7 @@ impl ScreenSession {
             let path = sensors_file(&context, &machine);
             Sampler::start(Box::new(move || HostSensors::open_at(&path)), SAMPLE_INTERVAL)
         });
-        let window_size = if machine.kind == Kind::Windows {
+        let window_size = if machine.sizes_to_window() {
             WindowSize::new(context.clone(), machine.clone(), slot)
         } else {
             None

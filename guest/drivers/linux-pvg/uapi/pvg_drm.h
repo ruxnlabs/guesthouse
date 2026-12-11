@@ -128,8 +128,11 @@ struct drm_pvg_get_param {
  * as blue, green, red, alpha, top row first, rows pitch bytes apart (width * 4
  * rounded up to 16 with PVG_FEATURE_PITCH_ALIGN), that the display can show and
  * that a texture object of kind PVG_OBJECT_SURFACE_TEXTURE can be laid over.
- * A dumb buffer of 32 bits a pixel is the same thing. A surface does not lie
- * in the task.
+ * A dumb buffer of 32 bits a pixel is the same thing. On the device with
+ * Kosmodrom alone, where the helper shows RGBA16Float (protocol 1.11), a dumb
+ * buffer of 64 bits a pixel is a surface of four half floats a pixel, red
+ * first, linear scRGB (DRM_FORMAT_[AX]BGR16161616F); there is no such flag
+ * for PVG_BO_SURFACE yet. A surface does not lie in the task.
  */
 #define PVG_BO_SURFACE			(1 << 0)
 

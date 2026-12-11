@@ -298,7 +298,7 @@ struct ruxnwddm_escape_kosm_info {
 	unsigned long long pool_bytes;
 	unsigned long long pool_used_bytes;
 	unsigned int contexts_open;
-	unsigned int pad0;
+	unsigned int kosm_only;		// 1 on the standalone PCI adapter, formerly zero padding
 	unsigned long long kring_head;
 	unsigned long long kring_tail;
 	unsigned long long irqs;
@@ -314,6 +314,24 @@ struct ruxnwddm_escape_kosm_info {
 	unsigned long long kring_room_waits;
 	unsigned long long event_binds;
 	unsigned long long event_signalled;
+	// Optional extension for wddmtool. The prefix remains valid for older callers.
+	unsigned int surfaces_enabled;
+	unsigned int surfaces_waiting;
+	unsigned long long surfaces_made;
+	unsigned long long surface_frees_sent;
+	unsigned long long surface_frees_acked;
+	unsigned long long owned_shows;
+	unsigned long long mapper_shows;
+	unsigned long long shown;
+	unsigned long long show_refused;
+	unsigned long long owned_regions;
+	unsigned long long mapper_regions;
+	// FP16 extension: accepted guest regions and acknowledged standalone flips.
+	unsigned long long owned_fp16_regions;
+	unsigned long long owned_fp16_shows;
+	unsigned long long standard_fp16_shows;
+	unsigned int fp16_scanout;
+	unsigned int pad_fp16;
 };
 
 struct ruxnwddm_escape_kosm_open {

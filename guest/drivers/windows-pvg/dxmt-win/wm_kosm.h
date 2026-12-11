@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: MIT
 //
-// Kosmodrom BAR 4 bypass backend for winemetal.dll (Protocol 1.4).
-// On by default for apps/games when the host offers Protocol 1.4 (set
-// RUXN_KOSM=0 to opt out; dwm.exe and Windows shell/%SystemRoot%/WindowsApps
-// processes stay on ruxnpvg unless RUXN_KOSM_DWM=1 / RUXN_KOSM=1); falls
-// back to ruxnpvg otherwise.
+// Kosmodrom backend for winemetal.dll. A standalone adapter uses Kosmodrom
+// for every process, including DWM. On hybrid adapters wm_kosm_who.c
+// selects the processes that use it, and PVG remains available.
 
 #ifndef WM_KOSM_H
 #define WM_KOSM_H

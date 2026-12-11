@@ -44,7 +44,7 @@ static BOOLEAN pages_fit_host(PMDL mdl, ULONG64 size, ULONG *pieces_out)
 	return TRUE;
 }
 
-static void fill_pieces(PMDL mdl, ULONG64 size, struct kosm_region_piece *out, ULONG piece_count)
+static void fill_pieces(PMDL mdl, ULONG64 size, struct kosm_region_piece *out)
 {
 	const PFN_NUMBER *pfns = MmGetMdlPfnArray(mdl);
 	SIZE_T chunks = (SIZE_T)(size / KOSM_HOST_PAGE);
@@ -65,7 +65,21 @@ static void fill_pieces(PMDL mdl, ULONG64 size, struct kosm_region_piece *out, U
 		}
 		prev_chunk = first;
 	}
-	UNREFERENCED_PARAMETER(piece_count);
+}
+
+NTSTATUS kosm_pages_table(PMDL mdl, ULONG64 size, RUXNWDDM_PAGES *table, ULONG *pieces)
+{
+	SIZE_T bytes;
+	NTSTATUS st;
+
+	if (!size || size % KOSM_HOST_PAGE || !pages_fit_host(mdl, size, pieces))
+		return STATUS_INVALID_PARAMETER;
+	bytes = (SIZE_T)KOSM_ALIGN_UP((ULONG64)*pieces * sizeof(struct kosm_region_piece),
+				     KOSM_HOST_PAGE);
+	st = ruxnwddm_alloc_pages(table, bytes);
+	if (NT_SUCCESS(st))
+		fill_pieces(mdl, size, table->va);
+	return st;
 }
 
 NTSTATUS kosm_pages_alloc(ULONG64 size, MEMORY_CACHING_TYPE cache, PMDL *mdl_out,
@@ -73,8 +87,6 @@ NTSTATUS kosm_pages_alloc(ULONG64 size, MEMORY_CACHING_TYPE cache, PMDL *mdl_out
 {
 	PHYSICAL_ADDRESS lowest, highest, chunk;
 	PMDL mdl;
-	ULONG pieces = 0;
-	SIZE_T table_bytes;
 	NTSTATUS st;
 
 	*mdl_out = NULL;
@@ -89,23 +101,13 @@ NTSTATUS kosm_pages_alloc(ULONG64 size, MEMORY_CACHING_TYPE cache, PMDL *mdl_out
 				      MM_ALLOCATE_FULLY_REQUIRED);
 	if (!mdl)
 		return STATUS_INSUFFICIENT_RESOURCES;
-	if (!pages_fit_host(mdl, size, &pieces)) {
-		MmFreePagesFromMdl(mdl);
-		ExFreePool(mdl);
-		return STATUS_INSUFFICIENT_RESOURCES;
-	}
-
-	table_bytes = (SIZE_T)KOSM_ALIGN_UP((ULONG64)pieces * sizeof(struct kosm_region_piece),
-					    KOSM_HOST_PAGE);
-	st = ruxnwddm_alloc_pages(table_out, table_bytes);
+	st = kosm_pages_table(mdl, size, table_out, pieces_out);
 	if (!NT_SUCCESS(st)) {
 		MmFreePagesFromMdl(mdl);
 		ExFreePool(mdl);
 		return st;
 	}
-	fill_pieces(mdl, size, (struct kosm_region_piece *)table_out->va, pieces);
 	*mdl_out = mdl;
-	*pieces_out = pieces;
 	return STATUS_SUCCESS;
 }
 

@@ -10,7 +10,7 @@
 //! the frame export (`--frames`), which is the only way such a machine's picture leaves this
 //! process: there is no window.
 //!
-//! The control socket takes `frame PATH`, `modes ...` and `status`, in the words a process with a
+//! The control socket takes `frame PATH`, `modes ...` and `status`, plus `gpu-busy` for Metal execution time, in the words a process with a
 //! device answers them.
 
 use crate::bypass::{self, Bypass, memory, transport};
@@ -167,6 +167,14 @@ fn serve_control(control: &Control, kosm: &Bypass, wanted: &mut Vec<Mode>) {
                 .ok()
                 .and_then(|()| copied.recv_timeout(CONTROL_PATIENCE).ok())
             {
+                Some(Some((width, height, pixels)))
+                    if pixels.len() == width as usize * height as usize * 8 =>
+                {
+                    save_halves(Path::new(rest), width, height, &pixels).map_or_else(
+                        |why| format!("error {why}"),
+                        |()| format!("ok {width} {height} RGhA {}", halves_text(width, height, &pixels)),
+                    )
+                }
                 Some(Some((width, height, pixels))) => save_pixels(Path::new(rest), width, height, &pixels)
                     .map_or_else(|why| format!("error {why}"), |()| format!("ok {width} {height}")),
                 _ => "none: the guest has shown no picture yet".to_owned(),
@@ -176,6 +184,7 @@ fn serve_control(control: &Control, kosm: &Bypass, wanted: &mut Vec<Mode>) {
             Ok(list) => tell_modes(kosm, list, wanted),
             Err(why) => format!("error {why}"),
         },
+        "gpu-busy" if rest.is_empty() => bypass::gpu_busy_reply(Some(kosm)),
         "status" => {
             let size = control.export.size.load(Ordering::Relaxed);
             format!(
@@ -187,9 +196,49 @@ fn serve_control(control: &Control, kosm: &Bypass, wanted: &mut Vec<Mode>) {
                 control.export.line(),
             )
         }
-        _ => "error the commands are: frame PATH, modes WxH@R[,WxH@R...], status".to_owned(),
+        _ => "error the commands are: frame PATH, modes WxH@R[,WxH@R...], status, gpu-busy".to_owned(),
     };
     let _ = writeln!(&stream, "{answer}");
+}
+
+/// An RGhA slot's copy as it is: a line `RGhA WIDTH HEIGHT`, then four little-endian halves a
+/// pixel (red, green, blue, alpha), rows from the top. Whole or not at all.
+fn save_halves(path: &Path, width: u32, height: u32, pixels: &[u8]) -> Result<(), String> {
+    let partial = path.with_extension("partial");
+    let written = fs::File::create(&partial).and_then(|mut file| {
+        writeln!(file, "RGhA {width} {height}")?;
+        file.write_all(pixels)?;
+        fs::rename(&partial, path)
+    });
+    written.map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// IEEE 754 binary16 to f32, for the control socket's words.
+fn half(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((bits >> 10) & 0x1f);
+    let fraction = f32::from(bits & 0x3ff);
+    sign * match exponent {
+        0 => fraction * 2f32.powi(-24),
+        31 if fraction == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        _ => (1.0 + fraction / 1024.0) * 2f32.powi(exponent - 15),
+    }
+}
+
+/// The first pixel's and the middle pixel's four values, `x,y=r,g,b,a`.
+fn halves_text(width: u32, height: u32, pixels: &[u8]) -> String {
+    let at = |x: u32, y: u32| {
+        let offset = (y as usize * width as usize + x as usize) * 8;
+        let value: Vec<String> = pixels[offset..offset + 8]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| format!("{}", half(u16::from_le_bytes(*pair))))
+            .collect();
+        format!("{x},{y}={}", value.join(","))
+    };
+    format!("{} {}", at(0, 0), at(width / 2, height / 2))
 }
 
 /// EARLY_FB: where the firmware's picture is, or that it is over. `false` for another message.
@@ -304,5 +353,25 @@ pub fn run(options: &Options) -> io::Result<()> {
             None if kosm.message(&message) => {}
             _ => return Err(io::Error::other("QEMU sent a message this process doesn't know")),
         }
+    }
+}
+
+#[cfg(test)]
+mod halves_tests {
+    use super::{half, halves_text};
+
+    #[test]
+    fn halves_read_as_numbers() {
+        assert_eq!(half(0x4000), 2.0);
+        assert_eq!(half(0x3c00), 1.0);
+        assert_eq!(half(0xb400), -0.25);
+        assert_eq!(half(0x0000), 0.0);
+        let mut pixels = Vec::new();
+        for _ in 0..2 {
+            for bits in [0x4000u16, 0x3800, 0xb400, 0x3c00] {
+                pixels.extend_from_slice(&bits.to_le_bytes());
+            }
+        }
+        assert_eq!(halves_text(2, 1, &pixels), "0,0=2,0.5,-0.25,1 1,0=2,0.5,-0.25,1");
     }
 }

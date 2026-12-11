@@ -47,6 +47,7 @@
 #include <linux/workqueue.h>
 
 #include "pvg_kosm.h"
+#include "kosm_cursor.h"
 
 /* Refusals in a row after which one frame is left to the device (level 2). */
 #define KOSM_REFUSED_RUN	3
@@ -185,7 +186,7 @@ int pvg_kosm_display_show(struct pvg_device *pvg, struct pvg_surface *surface, b
 		.width = surface->width,
 		.height = surface->height,
 		.pitch = surface->pitch,
-		.format = KOSM_SURFACE_FORMAT,
+		.format = surface->format,
 	};
 	u64 refused, seq;
 	int ret;
@@ -235,12 +236,7 @@ int pvg_kosm_display_cursor(struct pvg_device *pvg, bool shown, s32 x, s32 y,
 			    u32 height, u32 hot_x, u32 hot_y)
 {
 	struct pvg_kosm *kosm = pvg->kosm;
-	struct kosm_k_cursor record = {
-		.hdr = KOSM_HDR(KOSM_OP_K_CURSOR, KOSM_WORDS(struct kosm_k_cursor), 0),
-		.flags = shown ? KOSM_CURSOR_SHOWN : 0,
-		.x = x,
-		.y = y,
-	};
+	struct kosm_k_cursor record = kosm_cursor_record(shown, x, y);
 	int ret;
 
 	if (!pvg_kosm_display_all(pvg) || !kosm->cursor_page)
@@ -250,20 +246,14 @@ int pvg_kosm_display_cursor(struct pvg_device *pvg, bool shown, s32 x, s32 y,
 		u8 *glyph = page_address(kosm->cursor_page);
 		u32 stride = width * 4, i;
 
-		if (!width || !height || width > KOSM_CURSOR_MOST_SIDE ||
-		    height > KOSM_CURSOR_MOST_SIDE) {
+		if (!kosm_cursor_set_glyph(&record, width, height, hot_x, hot_y,
+					   page_to_phys(kosm->cursor_page))) {
 			mutex_unlock(&kosm->cursor_lock);
 			return -EINVAL;
 		}
 		/* The rows lie one behind the other with no gap. */
 		for (i = 0; i < height; i++)
 			memcpy(glyph + i * stride, pixels + i * pitch, stride);
-		record.flags |= KOSM_CURSOR_GLYPH;
-		record.width = width;
-		record.height = height;
-		record.hot_x = min(hot_x, width - 1);
-		record.hot_y = min(hot_y, height - 1);
-		record.glyph = kosm_u64_make(page_to_phys(kosm->cursor_page));
 		kosm->cursor_glyphs++;
 	}
 	ret = kosm_kring_put(kosm, &record, sizeof(record), NULL);

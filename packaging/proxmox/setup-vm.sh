@@ -2,8 +2,12 @@
 # Sets a Proxmox VE VM up to run a Guesthouse machine's Windows with the GPU. It takes the GPU's words from
 # `guesthouse-vm command MACHINE`, puts them in the VM's args: with the serial controller Guesthouse's agent in
 # Windows looks for, sets memory: to the machine's RAM, puts
-# hookscript.sh in a snippets storage and names it as the VM's hookscript, and writes what the hookscript reads
+# the hookscript in a snippets storage and names it as the VM's hookscript, and writes what the hookscript reads
 # to /etc/guesthouse/proxmox/VMID.conf. docs/proxmox.md says what else the VM needs, and what has run.
+#
+# From a clone, the snippet is hookscript.sh itself, as guesthouse.sh. From the package guesthouse-pve, it's
+# hookscript-snippet.sh, as guesthouse-pve.sh, which runs the package's hookscript, so apt upgrade brings that one's
+# changes. Each name is its own file, so a VM a clone set up keeps the copy it has.
 #
 # Usage: packaging/proxmox/setup-vm.sh [--user USER] [--slot N] [--ram SIZE] [--storage STORAGE]
 #                                      [--render-address ADDRESS] [--agent-address ADDRESS] [--dry-run] VMID MACHINE
@@ -21,8 +25,9 @@
 set -eu
 
 CONF_DIR=/etc/guesthouse/proxmox
-HOOK_NAME=guesthouse.sh
-HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# Where the package guesthouse-pve has these scripts, as hookscript-snippet.sh names it too.
+PACKAGE_SHARE=/usr/share/guesthouse-pve
+HERE=$(CDPATH='' cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)
 
 say() {
     printf '%s\n' "$*"
@@ -58,6 +63,17 @@ as_user() {
     as_user_name=$1
     shift
     setsid -w runuser -u "$as_user_name" -- "$@" </dev/null
+}
+
+# What goes in the snippets storage, and its name there: the package's snippet, or a clone's hookscript.
+hook_files() {
+    if [ "$HERE" = "$PACKAGE_SHARE" ]; then
+        hook_from=$HERE/hookscript-snippet.sh
+        hook_name=guesthouse-pve.sh
+    else
+        hook_from=$HERE/hookscript.sh
+        hook_name=guesthouse.sh
+    fi
 }
 
 # Whether VALUE, of one line, is wholly of the shape REGEX, an extended one.
@@ -144,8 +160,11 @@ main() {
     program=$home/.local/lib/guesthouse/current
     [ -x "$program/guesthouse-vm" ] || [ ! -x /usr/libexec/guesthouse/guesthouse-vm ] || program=/usr/libexec/guesthouse
     [ -x "$program/guesthouse-vm" ] || die "$user has no Guesthouse at $program, and Guesthouse's package isn't installed."
-    [ -f "$HERE/hookscript.sh" ] || die "hookscript.sh isn't beside this script."
-    root_owned "$HERE" "$HERE/hookscript.sh" "$HERE/setup-vm.sh" ||
+    hook_files
+    for file in "$HERE/hookscript.sh" "$hook_from"; do
+        [ -f "$file" ] || die "${file##*/} isn't beside this script."
+    done
+    root_owned "$HERE" "$HERE/hookscript.sh" "$hook_from" "$HERE/setup-vm.sh" ||
         die "$HERE has a file or folder that someone other than root can change, and the hookscript from it runs as root. Clone Guesthouse as root into a folder of root's, as docs/proxmox.md says."
 
     config=$(qm config "$vmid") || die "there's no VM $vmid."
@@ -179,21 +198,21 @@ main() {
     write_conf
     make_args
 
-    hook=$(pvesm path "$storage:snippets/$HOOK_NAME") || die "there's no storage $storage."
+    hook=$(pvesm path "$storage:snippets/$hook_name") || die "there's no storage $storage."
     pvesm status --content snippets 2>/dev/null | awk 'NR > 1 { print $1 }' | grep -qx "$storage" ||
         die "storage $storage doesn't hold snippets. pvesm set $storage --content with snippets added turns it on."
 
     if [ -n "$dry_run" ]; then
-        printf '\n%s\n\n%s\n\n%s\n\n%s\n' "it would put hookscript.sh at $hook, and write $CONF_DIR/$vmid.conf:" \
+        printf '\n%s\n\n%s\n\n%s\n\n%s\n' "it would put ${hook_from##*/} at $hook, and write $CONF_DIR/$vmid.conf:" \
             "$conf_text" "and run:" \
-            "qm set $vmid --memory $memory --balloon 0 --hookscript $storage:snippets/$HOOK_NAME --args '$args'"
+            "qm set $vmid --memory $memory --balloon 0 --hookscript $storage:snippets/$hook_name --args '$args'"
         return 0
     fi
     mkdir -p "$(dirname -- "$hook")" "$CONF_DIR"
-    install -m 0755 "$HERE/hookscript.sh" "$hook"
+    install -m 0755 "$hook_from" "$hook"
     printf '%s\n' "$conf_text" >"$CONF_DIR/$vmid.conf.new"
     # The config first, so a qm set that fails leaves the file and args: as they were, and agreeing.
-    qm set "$vmid" --memory "$memory" --balloon 0 --hookscript "$storage:snippets/$HOOK_NAME" --args "$args" >/dev/null || {
+    qm set "$vmid" --memory "$memory" --balloon 0 --hookscript "$storage:snippets/$hook_name" --args "$args" >/dev/null || {
         rm -f "$CONF_DIR/$vmid.conf.new"
         die "qm set failed, and VM $vmid is as it was."
     }
@@ -318,7 +337,7 @@ check_gpu_words() {
             -e "-object memory-backend-file,id=gpio,size=64G,mem-path=/dev/shm/gpupv-window\\.$vmid,share=on" \
             -e "-device gpupv-global,chardev=gpg,instanceid=$id,iomem=gpio,iomem-base=$hex,owner=$uid" \
             -e "-device gpupv-vgpu,chardev=gpv,instanceid=$id,owner=$uid" \
-            -e "-object memory-backend-file,id=ram0,size=${ram%G}G,mem-path=/dev/shm/gpupv-ram\\.$vmid,share=on" \
+            -e "-object memory-backend-file,id=ram0,size=${ram%G}G,mem-path=/dev/shm/gpupv-ram\\.$vmid,share=on(,align=2M)?" \
             -e "-machine memory-backend=ram0" \
             -e "-device gpupv-render,channel=$id,hostcaps=[0-9]+(,version=[0-9]+)?(,vendor-id=$hex,device-id=$hex)?(,bus=pcie\\.0,addr=$hex)?" ||
             die "guesthouse-vm command printed $word, which this doesn't know. Guesthouse may be newer than this script."

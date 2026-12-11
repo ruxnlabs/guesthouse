@@ -61,7 +61,7 @@ make_words_of() {
 
 # A printed script as Guesthouse 0.16 prints it, with the agent's serial port at the end of QEMU's words.
 printed_with_agent() {
-    printed_script /run/user/1000/guesthouse/run /dev/shm/gpupv-ram /dev/shm/gpupv-window | sed 's/version=43$/version=43 \\/'
+    printed_script /run/user/1000/guesthouse/run /dev/shm/gpupv-ram /dev/shm/gpupv-window | sed -e 's/\(id=ram0,.*share=on\)/\1,align=2M/' -e 's/version=43$/version=43 \\/'
     cat <<EOS
   -device virtio-serial-pci,id=agent-serial,bus=pcie.0,addr=0x1d \\
   -chardev socket,id=agent,path=/run/user/1000/guesthouse/run/agent.sock,server=on,wait=off \\
@@ -224,6 +224,26 @@ test_a_checkout_others_can_change_is_refused() {
     status=0
     "$SHELL_UNDER_TEST" -c '. "$1"; root_owned /usr/bin' sh "$T/functions.sh" >"$T/out" 2>&1 || status=$?
     [ "$status" -eq 0 ] || { expect "/usr/bin wasn't root's"; return 1; }
+}
+
+# From the package, the snippet goes in as guesthouse-pve.sh. From a clone, its hookscript as guesthouse.sh, as
+# before, so a VM a clone set up keeps its copy when another is set up from the package.
+test_the_package_puts_its_snippet_in_and_a_clone_its_hookscript() {
+    status=0
+    "$SHELL_UNDER_TEST" -c '
+        . "$1"
+        HERE=$PACKAGE_SHARE
+        hook_files
+        printf "%s %s\n" "$hook_from" "$hook_name"
+        HERE=/root/guesthouse/packaging/proxmox
+        hook_files
+        printf "%s %s\n" "$hook_from" "$hook_name"
+    ' sh "$T/functions.sh" >"$T/out" 2>&1 || status=$?
+    [ "$status" -eq 0 ] || { expect "exit $status, not 0"; return 1; }
+    [ "$(sed -n 1p "$T/out")" = '/usr/share/guesthouse-pve/hookscript-snippet.sh guesthouse-pve.sh' ] ||
+        { expect "from the package it's $(sed -n 1p "$T/out")"; return 1; }
+    [ "$(sed -n 2p "$T/out")" = '/root/guesthouse/packaging/proxmox/hookscript.sh guesthouse.sh' ] ||
+        { expect "from a clone it's $(sed -n 2p "$T/out")"; return 1; }
 }
 
 for name in $(declare -F | awk '{ print $3 }' | grep '^test_'); do

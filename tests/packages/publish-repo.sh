@@ -143,6 +143,22 @@ for name in bash pve-qemu-kvm-extra; do
     fi
 done
 
+# Guesthouse's apt repository takes guesthouse and guesthouse-pve, and nothing else.
+apt_take() {
+    PATH=$WORK/inside/bin:$PATH TREE=$WORK/inside/apt SIGNING_KEY=0123456789ABCDEF0123456789ABCDEF01234567 \
+        SUITE=stable VALID_UNTIL='' sh "$SCRIPT" --inside apt "$WORK/debs/${1}_1.0-1_amd64.deb"
+}
+for name in guesthouse guesthouse-pve; do
+    apt_take "$name" >"$WORK/inside.out" 2>&1 || fail "apt: $name isn't taken: $(cat "$WORK/inside.out")"
+done
+for name in pve-qemu-kvm bash; do
+    if apt_take "$name" >"$WORK/inside.out" 2>&1; then
+        fail "apt: $name is taken."
+    else
+        grep -q "isn't a package of this repository" "$WORK/inside.out" || fail "apt: $name stopped, but not for its name: $(cat "$WORK/inside.out")"
+    fi
+done
+
 # testing keeps the newest three of each package, and what stable has too. stable keeps its newest three.
 rm -rf "$WORK/inside/tree"
 mkdir -p "$WORK/inside/tree/pool/testing" "$WORK/inside/tree/pool/stable"

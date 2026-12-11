@@ -6,13 +6,14 @@
 # from nuget.org at build time, checks them against the SHA-256 below, uses them and throws them
 # away. Nothing of the kit is cached, uploaded or put in an artifact.
 #
-# Four jobs, and the key is in one:
-#   build    on a Mac, no secret and no environment. Always unsigned: a pull request and main alike.
-#   sign     on Windows, only on a push to main or a run by hand on main, in the `windows-driver`
+# The jobs that build have no credentials for signing or publishing:
+#   build    on a Mac, producing the unsigned graphics driver.
+#   panel    on Windows: builds the Kosmodrom panel for the guest's ARM64 architecture.
+#   sign     on Windows, only on main, in the `windows-driver`
 #            environment, which holds the test certificate (WINDOWS_PVG_TEST_PFX, base64, and
-#            WINDOWS_PVG_TEST_PFX_PASSWORD) and is limited to main. It signs ruxnwddm.sys and
-#            ruxnumd.dll, makes the catalog and signs that (release/sign.ps1). Where the environment
-#            has no certificate, as in a fork, it says so and signs nothing, and nothing after it runs.
+#            WINDOWS_PVG_TEST_PFX_PASSWORD). It signs the driver and the Kosmodrom panel and
+#            creates and signs the catalog (release/sign.ps1). Without a certificate the workflow
+#            stops before packaging.
 #   package  on Linux, no secret: lays the signed files out as the Mac app's installer expects
 #            (release/package.sh).
 #   publish  on Linux: signs guesthouse-windows-driver-latest.json with the release key (the
@@ -28,6 +29,11 @@ name: Windows graphics driver (Mac host)
 
 on:
   workflow_dispatch:
+    inputs:
+      macos_features_from:
+        description: "First Guesthouse Mac version supporting all features in this driver (optional)"
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -44,7 +50,7 @@ env:
   LLVM_MINGW: llvm-mingw-20261117-ucrt-macos-universal
   LLVM_MINGW_SHA256: 98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa
   DXMT_COMMIT: faa73e4a0686e432ce5d3bb99a02b5363d76885c
-  MESA_COMMIT: c113093b95dc849bf0dd5672e527de5cfd9f2032
+  MESA_COMMIT: 646fb4b0012f51804946ef5a8fd27d1ae88d793d
 
 jobs:
   build:
@@ -104,6 +110,9 @@ jobs:
         run: |
           git clone --filter=blob:none --branch pvg-air https://github.com/ruxnlabs/mesa "$ROOT/.tools/src/mesa"
           git -C "$ROOT/.tools/src/mesa" checkout --detach "$MESA_COMMIT"
+          tree=$(sh mac/build-kosm-host.sh --source-tree "$ROOT/.tools/src/mesa")
+          git -C "$ROOT/.tools/src/mesa" read-tree --reset -u "$tree"
+          sh tests/kosm/check-protocol.sh "$ROOT/.tools/src/mesa"
       - name: Mesa native tools and libkk SPIR-V
         run: sh guest/drivers/windows-pvg/vk-win/mesa-tools-build.sh "$ROOT"
       - name: Vulkan ICD (ruxnvk.dll)
@@ -139,9 +148,29 @@ jobs:
           path: ${{ runner.temp }}/driver
           retention-days: 7
 
+  panel:
+    name: build the Kosmodrom panel for Windows ARM64
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the panel
+        shell: pwsh
+        run: |
+          rustup target add aarch64-pc-windows-msvc
+          cargo build --locked --release --target aarch64-pc-windows-msvc -p guesthouse-kosm-panel
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-pvg-panel
+          path: target/aarch64-pc-windows-msvc/release/guesthouse-kosm-panel.exe
+          if-no-files-found: error
+          retention-days: 7
+
   sign:
     name: sign and make the catalog on Windows
-    needs: build
+    needs: [build, panel]
     if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: windows-2025
     timeout-minutes: 20
@@ -158,6 +187,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-pvg-driver
+          path: ${{ runner.temp }}/driver
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-pvg-panel
           path: ${{ runner.temp }}/driver
       - name: Sign, and make the catalog
         id: sign
@@ -236,9 +269,9 @@ jobs:
           version=$(jq -r .version "$manifest")
           printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
           mapfile -t names < <(jq -r '.files[].name' "$manifest")
-          [ "${#names[@]}" -eq 21 ]
+          [ "${#names[@]}" -eq 22 ]
           for name in "${names[@]}"; do
-            printf '%s\n' "$name" | grep -Eq "^guesthouse-windows-driver-$version-(install\.ps1|ruxn-driver\.cer|ruxnwddm\.sys|ruxnwddm-full\.inf|ruxnwddm-full\.cat|ruxnumd\.dll|winemetal\.dll|ruxndxgi\.dll|ruxnd3d11\.dll|ruxnd3d12\.dll|ruxnvk\.dll|ruxnvk_icd\.json|ruxngl\.dll|ruxnumd32\.dll|winemetal32\.dll|ruxndxgi32\.dll|ruxnd3d11_32\.dll|ruxnd3d12_32\.dll|ruxnvk32\.dll|ruxnvk32_icd\.json|ruxngl32\.dll)\$"
+            printf '%s\n' "$name" | grep -Eq "^guesthouse-windows-driver-$version-(install\.ps1|ruxn-driver\.cer|ruxnwddm\.sys|ruxnwddm-full\.inf|ruxnwddm-full\.cat|ruxnumd\.dll|winemetal\.dll|ruxndxgi\.dll|ruxnd3d11\.dll|ruxnd3d12\.dll|ruxnvk\.dll|ruxnvk_icd\.json|ruxngl\.dll|ruxnumd32\.dll|winemetal32\.dll|ruxndxgi32\.dll|ruxnd3d11_32\.dll|ruxnd3d12_32\.dll|ruxnvk32\.dll|ruxnvk32_icd\.json|ruxngl32\.dll|guesthouse-kosm-panel\.exe)\$"
             sha256sum -c "$name.sha256"
             [ "$(sha256sum "$name" | cut -d ' ' -f 1)" = "$(jq -r --arg name "$name" '.files[] | select(.name == $name) | .sha256' "$manifest")" ]
           done
@@ -254,6 +287,7 @@ jobs:
       - name: Sign the manifest with the release key
         env:
           GUESTHOUSE_RELEASE_KEY: ${{ secrets.GUESTHOUSE_RELEASE_KEY }}
+          GUESTHOUSE_MACOS_FEATURES_FROM: ${{ inputs.macos_features_from || vars.KOSM_WINDOWS_MACOS_FEATURES_FROM }}
           UP: ${{ steps.up.outputs.up }}
         run: |
           set -eu

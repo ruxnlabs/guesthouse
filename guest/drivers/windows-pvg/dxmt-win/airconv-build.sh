@@ -71,7 +71,7 @@ M5=$(cd "$1" && pwd)
 shift
 HERE=$(cd "$(dirname "$0")" && pwd)
 TOOLS=$M5/.tools
-JOBS=$(sysctl -n hw.ncpu 2>/dev/null || nproc)
+JOBS=${CMAKE_BUILD_PARALLEL_LEVEL:-$(sysctl -n hw.ncpu 2>/dev/null || nproc)}
 CMAKE=$M5/.venv/bin/cmake
 MINGW=$TOOLS/llvm-mingw/bin
 WINCC=$MINGW/aarch64-w64-mingw32-clang

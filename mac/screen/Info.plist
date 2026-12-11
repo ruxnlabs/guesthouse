@@ -8,5 +8,11 @@
 	<string>guesthouse-screen</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Guesthouse shares the Mac microphone with this virtual machine when you turn on its microphone.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Guesthouse shares the Mac camera with this virtual machine when you turn on its camera.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Guesthouse adjusts playback from this running virtual machine.</string>
 </dict>
 </plist>

@@ -41,6 +41,7 @@ pub const ENV_ARCHIVE: &str = "GUESTHOUSE_KOSM_ARCHIVE";
 pub const ENV_STATS_MS: &str = "GUESTHOUSE_KOSM_STATS_MS";
 
 const ABI: u32 = 2;
+const KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16: u64 = 1 << 0;
 const HOST_PAGE: u64 = 16384;
 const REGION_GUEST: u32 = 1;
 
@@ -104,6 +105,8 @@ struct Config {
     show: Option<ShowFn>,
     /// The rest of the display (protocol 1.8), for a dylib that has `kosm_host_modes`.
     display: Option<DisplayFn>,
+    /// Host exporter formats for owned surfaces. Older dylibs read only their known prefix.
+    owned_scanout_flags: u64,
 }
 
 /// `struct kosm_host_stats` of kosm_host.h.
@@ -131,6 +134,7 @@ type AbiFn = unsafe extern "C" fn() -> u32;
 type StartFn = unsafe extern "C" fn(*const Config) -> *mut c_void;
 type StopFn = unsafe extern "C" fn(*mut c_void);
 type StatsFn = unsafe extern "C" fn(*mut c_void, *mut Stats);
+type GpuBusyFn = unsafe extern "C" fn(*const c_void) -> f64;
 type ShownFn = unsafe extern "C" fn(*mut c_void, u64, c_int);
 type ModesFn = unsafe extern "C" fn(*mut c_void, *const u64, u32);
 type OwnTextureFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32) -> *mut c_void;
@@ -187,6 +191,7 @@ struct Shared {
 pub struct Running {
     host: *mut c_void,
     stop: StopFn,
+    gpu_busy: Option<GpuBusyFn>,
     /// `kosm_host_modes`, if the dylib has it and the display is offered whole.
     modes: Option<ModesFn>,
     _shared: Box<Shared>,
@@ -250,6 +255,13 @@ fn report(
 unsafe impl Send for Running {}
 
 impl Running {
+    pub fn gpu_busy_percent(&self) -> Option<f64> {
+        let measure = self.gpu_busy?;
+        // SAFETY: this is the live host returned by this dylib's kosm_host_start.
+        let percent = unsafe { measure(self.host) };
+        (0.0..=100.0).contains(&percent).then_some(percent)
+    }
+
     /// Writes the display's mode list where a guest that took the display reads it (the kernel
     /// block), the first mode the window's size. `false` if this dylib has no such display.
     pub fn modes(&self, list: &[Mode]) -> bool {
@@ -312,13 +324,18 @@ unsafe extern "C" fn retain_surface(user: *mut c_void, mapping_id: u32) -> *mut 
     }
 }
 
-/// Maps Kosmodrom's `MTLPixelFormat` (`115` = `RGBA16Float`) to the `rmframes` slot format.
-fn show_format(mtl_format: u32) -> u32 {
+/// Maps a known Metal format to its matching export slot. RGhA carries linear scRGB.
+fn show_format(mtl_format: u32) -> Option<u32> {
+    const MTL_PIXEL_FORMAT_BGRA8_UNORM: u32 = 80;
     const MTL_PIXEL_FORMAT_RGBA16_FLOAT: u32 = 115;
-    if mtl_format == MTL_PIXEL_FORMAT_RGBA16_FLOAT {
-        crate::export::FORMAT_RGHA
-    } else {
-        crate::export::FORMAT_BGRA
+    // The negotiated host callback tags packed RGB/BGR with the wire transfer.
+    const RGB10_PQ: u32 = 90 | (1 << 31);
+    const BGR10_PQ: u32 = 94 | (1 << 31);
+    match mtl_format {
+        RGB10_PQ | BGR10_PQ => Some(crate::export::FORMAT_L10R),
+        MTL_PIXEL_FORMAT_BGRA8_UNORM | 90 | 94 => Some(crate::export::FORMAT_BGRA),
+        MTL_PIXEL_FORMAT_RGBA16_FLOAT => Some(crate::export::FORMAT_RGHA),
+        _ => None,
     }
 }
 
@@ -337,6 +354,10 @@ unsafe extern "C" fn show(
     // SAFETY: as in `map`.
     let shared = unsafe { &*(user as *const Shared) };
     let gate = Arc::clone(&shared.gate);
+    let Some(format) = show_format(format) else {
+        gate.tell(seq, false);
+        return;
+    };
     let surface = ShownSurface { mapping, width, height, pitch };
     // One the dylib keeps itself comes with the dylib's texture over it; without that texture
     // there is nothing to show it from.
@@ -345,13 +366,7 @@ unsafe extern "C" fn show(
     let sent = !matches!(texture, Some(None))
         && shared.export.as_ref().is_some_and(|export| {
             let export = export.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let show = Show {
-                surface,
-                format: show_format(format),
-                seq,
-                told: Arc::clone(&told),
-                texture: texture.flatten(),
-            };
+            let show = Show { surface, format, seq, told: Arc::clone(&told), texture: texture.flatten() };
             export.send(Shown::Surface(show)).is_ok()
         });
     if !sent {
@@ -474,6 +489,7 @@ fn archive(path: &std::ffi::OsStr) -> Option<CString> {
 struct Symbols {
     start: StartFn,
     stop: StopFn,
+    gpu_busy: Option<GpuBusyFn>,
     stats: StatsFn,
     /// `kosm_host_shown`, which a dylib has since protocol 1.7: without it there is no display.
     shown: Option<ShownFn>,
@@ -506,6 +522,7 @@ fn load(path: &std::ffi::OsStr) -> Result<Symbols, String> {
         start: symbol(handle, c"kosm_host_start")?,
         stop: symbol(handle, c"kosm_host_stop")?,
         stats: symbol(handle, c"kosm_host_stats")?,
+        gpu_busy: symbol(handle, c"kosm_host_gpu_busy_percent").ok(),
         shown: symbol(handle, c"kosm_host_shown").ok(),
         modes: symbol(handle, c"kosm_host_modes").ok(),
         own_texture: symbol(handle, c"kosm_host_own_surface_texture").ok(),
@@ -543,7 +560,7 @@ pub fn start(
     let kernel_block = memory::host_pointer(memory, setup.kernel_block, setup.kernel_block_bytes)
         .ok_or("the kernel block is no guest memory")?;
 
-    let Symbols { start, stop, stats, shown, modes, own_texture } = load(path)?;
+    let Symbols { start, stop, stats, gpu_busy, shown, modes, own_texture } = load(path)?;
     let gate = Arc::new(Gate::default());
     // Only with both ends: someone to show a surface, and a dylib that takes the answer.
     let export = export.filter(|_| shown.is_some()).map(Mutex::new);
@@ -579,6 +596,13 @@ pub fn start(
             .map(|_| retain_surface as unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void),
         show: shows.then_some(show as ShowFn),
         display: modes.map(|_| display as DisplayFn),
+        // The standalone exporter owns its slots. A PVG display can take hybrid slots back.
+        owned_scanout_flags: if surfaces.is_none() && shows && own_texture.is_some() {
+            let hdr10 = std::env::var("GUESTHOUSE_KOSM_HDR10").as_deref() == Ok("1");
+            KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16 | (u64::from(hdr10) << 1)
+        } else {
+            0
+        },
     };
     // SAFETY: `config` and everything it points to live through the call; the pages stay mapped
     // by `shared.memory`, the doorbell by `Running`, until stop.
@@ -598,7 +622,17 @@ pub fn start(
         let thread = report(Handle(host), stats, Duration::from_millis(every), Arc::clone(&flag));
         (flag, thread)
     });
-    Ok(Running { host, stop, modes, _shared: shared, _doorbell: doorbell, _archive: archive, reporter, gate })
+    Ok(Running {
+        host,
+        stop,
+        gpu_busy,
+        modes,
+        _shared: shared,
+        _doorbell: doorbell,
+        _archive: archive,
+        reporter,
+        gate,
+    })
 }
 
 #[cfg(test)]
@@ -624,17 +658,23 @@ mod tests {
     }
 
     #[test]
-    fn k_show_maps_rgba16f_to_rgha_and_others_to_bgra() {
-        assert_eq!(show_format(115), u32::from_be_bytes(*b"RGhA"));
-        assert_eq!(show_format(80), u32::from_be_bytes(*b"BGRA"));
-        assert_eq!(show_format(0), u32::from_be_bytes(*b"BGRA"));
+    fn k_show_routes_storage_and_transfer_to_matching_slots() {
+        assert_eq!(show_format(115), Some(u32::from_be_bytes(*b"RGhA")));
+        assert_eq!(show_format(80), Some(u32::from_be_bytes(*b"BGRA")));
+        assert_eq!(show_format(0), None);
+        for fmt in [90, 94] {
+            assert_eq!(show_format(fmt), Some(crate::export::FORMAT_BGRA));
+            assert_eq!(show_format(fmt | (1 << 31)), Some(crate::export::FORMAT_L10R));
+        }
+        assert_eq!(show_format(80 | (1 << 31)), None);
     }
 
     #[test]
     fn config_is_kosm_host_config() {
         // kosm_host.h (ABI 2) on aarch64 and x86_64 macOS: retain_surface at 120 ends what every
         // dylib reads (128 bytes), show at 128 is the display's and display at 136 the rest of it.
-        assert_eq!(std::mem::size_of::<Config>(), 144);
+        assert_eq!(std::mem::size_of::<Config>(), 152);
+        assert_eq!(std::mem::offset_of!(Config, owned_scanout_flags), 144);
         assert_eq!(std::mem::offset_of!(Config, display), 136);
         assert_eq!(std::mem::size_of::<DisplayEvent>(), 48);
         assert_eq!(std::mem::offset_of!(DisplayEvent, glyph), 40);

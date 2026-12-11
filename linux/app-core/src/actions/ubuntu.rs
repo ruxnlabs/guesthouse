@@ -5,16 +5,19 @@ use super::amd_start::{Waited, stop_for_venus, wait_for_guest};
 use super::{KEY_POLL, Task, plan_for, start_if_there_is_room};
 use crate::disk_image::disk_size_gib;
 use crate::failure::{Failure, Result};
+use crate::gpu_maker::GpuMaker;
 use crate::iso::kernel_package;
 use crate::jailing::choose;
 use crate::library::make_disk;
-use crate::linux::amd::{amd_card, amd_mode};
+use crate::linux::amd::{amd_mode, linux_card, linux_maker};
 use crate::linux::amd_image::amd_setup_image;
 use crate::linux::card::forwarded_card;
 use crate::linux::driver_host::LoaderHost;
 use crate::linux::driver_image::{Outcome, prepare};
 use crate::linux::forwarding::{amd_problem, forwarding_problem};
-use crate::linux::gpu_off::{GUEST_NO_AMD_CARD, GUEST_NO_CARD, GUEST_NO_IMAGE, GUEST_TURNED_OFF, GpuOff};
+use crate::linux::gpu_off::{
+    GUEST_NO_AMD_CARD, GUEST_NO_CARD, GUEST_NO_IMAGE, GUEST_NO_XE_CARD, GUEST_TURNED_OFF, GpuOff,
+};
 use crate::linux::layout::ALLOW_LIST;
 use crate::linux::seed::make_seed;
 use crate::linux::{guest_sources, sensor_daemon};
@@ -171,18 +174,29 @@ pub(super) fn gpu_boot(task: &mut Task) -> Result<UbuntuBoot> {
     }
 }
 
-/// The AMD card chosen for the machine, on native context unless the guest said that failed. A Linux
-/// the user installed gets the scripts it sets itself up from.
+/// The AMD card chosen for the machine, or the Intel card on xe, on native context unless the guest
+/// said that failed. A Linux the user installed gets the scripts it sets itself up from.
 fn amd_boot(task: &Task, pci: &str) -> std::result::Result<AmdBoot, GpuOff> {
     let context = task.context;
     if let Some(off) = amd_problem(&context.paths.qemu) {
         return Err(off);
     }
-    let Some(card) = amd_card(context, pci) else {
-        let detail = format!(
-            "The AMD card at {pci} isn't in this PC now. Choose the GPU again in the machine's settings."
-        );
-        return Err(GpuOff::new(GUEST_NO_AMD_CARD, detail));
+    let Some((maker, card)) = linux_card(context, pci) else {
+        return Err(match linux_maker(context, pci) {
+            GpuMaker::Intel => GpuOff::new(
+                GUEST_NO_XE_CARD,
+                format!(
+                    "The Intel card at {pci} isn't on the xe driver now, which a Linux guest's GPU needs. \
+                     Choose the GPU again in the machine's settings."
+                ),
+            ),
+            _ => GpuOff::new(
+                GUEST_NO_AMD_CARD,
+                format!(
+                    "The AMD card at {pci} isn't in this PC now. Choose the GPU again in the machine's settings."
+                ),
+            ),
+        });
     };
     let setup_image = match task.machine.own_linux_gpu() {
         true => Some(setup_image(context).map_err(|failure| {
@@ -190,7 +204,7 @@ fn amd_boot(task: &Task, pci: &str) -> std::result::Result<AmdBoot, GpuOff> {
         })?),
         false => None,
     };
-    Ok(AmdBoot { card, mode: amd_mode(context, &task.machine), setup_image })
+    Ok(AmdBoot { maker, card, mode: amd_mode(context, &task.machine), setup_image })
 }
 
 fn setup_image(context: &crate::context::Context) -> Result<PathBuf> {

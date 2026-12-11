@@ -82,7 +82,7 @@ On iGPUs, a portion of the hardware reserved memory (acting as VRAM) will be giv
 
 ##### Hardware Decoding/Encoding AMD
 
-On by default on the families AMD's driver knows (RDNA1 to RDNA4 cards, Rembrandt, Phoenix, Raphael and Strix) with one video engine. A card with more than one video engine isn't offered video yet, and its guest decodes and encodes on the CPU. Pass `GUESTHOUSE_AMD_VIDEO=0` in the environment to turn it off.
+On by default on the families AMD's driver knows (RDNA1 to RDNA4 cards, Rembrandt, Phoenix, Raphael and Strix). A card with two video engines, such as the RX 7900 XTX, gets video from RDNA3 on: its guest sees one engine, and amdgpu shares the work between the two. That hasn't run on a card with two engines yet. An RDNA2 card with two (RX 6800 to 6950 XT) isn't offered video yet, and its guest decodes and encodes on the CPU. Pass `GUESTHOUSE_AMD_VIDEO=0` in the environment to turn it off.
 
 The AMD driver lists hardware decoders (H.264, HEVC, VP9 and AV1 through Direct3D 11 and Direct3D 12) and encoders (`h264_amf`, `hevc_amf`, `av1_amf`, and Direct3D 12's H.264 and HEVC). Media Foundation finds AMD's encoders too (`h264_mf`, `hevc_mf` and `av1_mf` in ffmpeg). Video work the card's firmware refuses can reset `amdgpu`'s video ring, which reaches everything on the host using it.
 
@@ -102,7 +102,7 @@ The AMD driver lists hardware decoders (H.264, HEVC, VP9 and AV1 through Direct3
 | Vulkan | Works |
 | OpenGL | Works |
 | OpenCL | Unknown |
-| Video Decoding/Encoding | Works on a card with one video engine. See [Hardware Decoding/Encoding AMD](#hardware-decodingencoding-amd) |
+| Video Decoding/Encoding | Works on a card with one video engine; on by default on RDNA3 and later cards with two, not yet run on one. See [Hardware Decoding/Encoding AMD](#hardware-decodingencoding-amd) |
 | FSR 4 | Works on an RDNA4 card |
 
 | Testing Card | Results |

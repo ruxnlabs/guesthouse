@@ -23,6 +23,7 @@ use crate::pipeline::{
     CommitLatencyStats, FrameSlotRing, FrameSlotToken, GpuSlotTracker, MetalPresentMailbox,
     PendingMetalFrame, PresentLatencyStats, PresentRoute, SurfaceFormat, Timebase, select_present_route,
 };
+use crate::resources::{self, ResourceMonitor};
 use crate::sizing::{ScreenPrefs, WantedScreen};
 use crate::status::{
     EmptyAction, MachineStatus, ShareStatus, drop_summary, empty_screen, subtitle, system_name,
@@ -36,7 +37,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct MetalState {
@@ -54,6 +55,7 @@ struct FrameState {
     showing: bool,
     picture_size: Option<(i32, i32)>,
     shown_count: u64,
+    stats_since: Instant,
     skipped_count: u64,
     received_count: u64,
     most_held: usize,
@@ -73,8 +75,10 @@ impl Drop for FrameState {
 }
 
 pub struct ScreenSession {
+    media: crate::media::MediaControls,
     machine: store::Machine,
     print_stats: bool,
+    resources: Mutex<ResourceMonitor>,
     pid_file: Mutex<Option<PathBuf>>,
     ui: GHScreenUIPtr,
     frames_queue: DispatchQueueT,
@@ -128,15 +132,25 @@ impl ScreenSession {
                 on_release_leaving: Some(cb_release_leaving),
                 on_send_keys_index: Some(cb_send_keys_index),
                 on_shut_down: Some(cb_shut_down),
+                on_resources_visible: Some(cb_resources_visible),
                 on_toggle_stats: Some(cb_toggle_stats),
-                on_toggle_hide_bar: Some(cb_toggle_hide_bar),
                 on_start_machine: Some(cb_start_machine),
                 on_report_problem: Some(cb_report_problem),
                 on_open_preferences: None,
+                on_capture_device: Some(cb_capture_device),
+                on_volume_panel: Some(cb_volume_panel),
+                on_output_gain: Some(cb_output_gain),
+                on_output_retry: Some(cb_output_retry),
                 on_will_terminate: Some(cb_will_terminate),
             };
+            let suite = ScreenPrefs::shared_suite().map(cstr);
             let ui = unsafe {
-                gh_screen_ui_create(cstr(&machine.name).as_ptr(), cstr(&initial_sub).as_ptr(), ui_cb)
+                gh_screen_ui_create(
+                    cstr(&machine.name).as_ptr(),
+                    cstr(&initial_sub).as_ptr(),
+                    suite.as_ref().map_or(std::ptr::null(), |name| name.as_ptr()),
+                    ui_cb,
+                )
             };
             let sk_titles: String = send_keys_for_kind(&machine.kind)
                 .into_iter()
@@ -150,6 +164,7 @@ impl ScreenSession {
 
             Self {
                 print_stats,
+                resources: Mutex::new(ResourceMonitor::new(&machine)),
                 pid_file: Mutex::new(pid_file),
                 ui,
                 frames_queue,
@@ -162,6 +177,7 @@ impl ScreenSession {
                     showing: false,
                     picture_size: None,
                     shown_count: 0,
+                    stats_since: Instant::now(),
                     skipped_count: 0,
                     received_count: 0,
                     most_held: 0,
@@ -191,6 +207,7 @@ impl ScreenSession {
                     system_name: system_name(&machine.kind).to_string(),
                     note_seq: 0,
                 }),
+                media: crate::media::MediaControls::new(&machine.id, ui),
                 machine,
                 agent,
                 status: Mutex::new(MachineStatus::off()),
@@ -355,8 +372,10 @@ impl ScreenSession {
                         inp.give_pointer_back(me.ui);
                     }
                 }
+                me.media.update_captures(me.ui);
                 if tick.is_multiple_of(2) && !me.stopping.load(Ordering::Acquire) {
-                    me.on_second_tick();
+                    let fps = me.on_second_tick();
+                    resources::refresh(&me.resources, me.ui, fps);
                 }
                 tick += 1;
                 let guard = stop_lock.lock().unwrap();
@@ -370,8 +389,8 @@ impl ScreenSession {
         }
     }
 
-    fn on_second_tick(&self) {
-        let (line, stats_text, show_stats, empty_due) = {
+    fn on_second_tick(&self) -> c_int {
+        let (line, stats_text, show_stats, empty_due, fps) = {
             let mut f = self.frames.lock().unwrap();
             let held_metal = self.metal.0.lock().unwrap().gpu_slots.held_count();
             let held_now = f.ring.held_count() + held_metal;
@@ -416,7 +435,11 @@ impl ScreenSession {
             } else {
                 *secs += 1;
             }
-            (line, st_txt, show_stats, !showing)
+            let now = Instant::now();
+            let elapsed = now.duration_since(f.stats_since).as_secs_f64();
+            f.stats_since = now;
+            let fps = if showing && elapsed > 0.0 { (stats.0 as f64 / elapsed).round() as c_int } else { -1 };
+            (line, st_txt, show_stats, !showing, fps)
         };
         if let Some(l) = line {
             println!("{l}");
@@ -425,6 +448,7 @@ impl ScreenSession {
         if empty_due {
             self.refresh_ui();
         }
+        fps
     }
 
     fn refresh_ui(&self) {
@@ -464,7 +488,7 @@ impl ScreenSession {
         } else {
             unsafe { gh_screen_ui_set_viewer_pill(self.ui, std::ptr::null()) };
         }
-        self.input.lock().unwrap().sync_toolbar(self.ui, &self.machine.id, st.state == "running", showing);
+        self.input.lock().unwrap().sync_toolbar(self.ui, st.state == "running", self.machine.sound);
     }
 
     fn send_wanted_screen(self: &Arc<Self>, wanted: WantedScreen) {
@@ -494,6 +518,7 @@ impl ScreenSession {
         if self.stopping.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.resources.lock().unwrap().stop();
         {
             let mut s = self.ticker_stop.0.lock().unwrap();
             *s = true;
@@ -516,6 +541,7 @@ impl ScreenSession {
         if let Some(h) = self.ticker_thread.lock().unwrap().take() {
             let _ = h.join();
         }
+        self.media.shutdown();
         let ring_rels = self.frames.lock().unwrap().ring.drain_all();
         for r in ring_rels {
             self.release_slot(r.generation, r.slot);

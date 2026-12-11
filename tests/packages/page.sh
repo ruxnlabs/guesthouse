@@ -65,6 +65,14 @@ if command -v gpg >/dev/null 2>&1; then
     [ "$fingerprint" = "$actual" ] || fail "the page's fingerprint $fingerprint isn't ruxn-pkg.asc's $actual"
 fi
 
+# The one line for Proxmox VE in the docs and in setup.sh is where publish-page.sh puts setup.sh.
+key=$(sed -n 's|^sh "$HERE/bucket.sh" put "$HERE/../proxmox/setup.sh" \([^ ]*\)$|\1|p' "$REPO/packaging/packages/publish-page.sh")
+[ -n "$key" ] || fail "publish-page.sh doesn't put packaging/proxmox/setup.sh up"
+for file in docs/proxmox.md packaging/proxmox/setup.sh; do
+    urls=$(grep -o 'https://pkg.ruxn.com/[A-Za-z0-9/._-]*setup[A-Za-z0-9._-]*\.sh' "$REPO/$file" | sort -u)
+    [ "$urls" = "https://pkg.ruxn.com/$key" ] || fail "$file names $urls for the one line, and publish-page.sh puts it at $key"
+done
+
 # Self-contained: no script, and nothing fetched from another host.
 grep -qi '<script' "$WORK/index.html" && fail "the page has a script"
 grep -Eqi '<(link|img|iframe|source)[^>]*(src|href)="https?://' "$WORK/index.html" && fail "the page loads something from another host"

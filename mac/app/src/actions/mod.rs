@@ -183,6 +183,7 @@ pub fn act(app: &mut App, action: UiAction) {
             app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
         }
         UiAction::LookForUpdate => {
+            app.check_driver_releases(true);
             let ver = app.shell.bundle_info().version;
             app.updates.start_check(
                 ver,

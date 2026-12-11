@@ -21,6 +21,8 @@ static INIT_ONCE load12_once = INIT_ONCE_STATIC_INIT;
 static PFN_CREATE_DXGI_FACTORY1 create_dxgi_factory1;
 static PFN_D3D12_CREATE_DEVICE create_d3d12_device;
 static PFN_D3D12_SERIALIZE_VERSIONED_RS serialize_rs;
+typedef BOOL (WINAPI *HDR10_SUPPORTED)(void);
+static HDR10_SUPPORTED hdr10_supported;
 static SURFACE_NEXT surface_next;
 static SURFACE_IMPORT_NEXT surface_import_next;
 static SURFACE_TOKEN surface_token;
@@ -89,6 +91,7 @@ static BOOL CALLBACK load12(PINIT_ONCE once, PVOID param, PVOID *context)
 		GetProcAddress(d3d12, "D3D12CreateDevice");
 	serialize_rs = (PFN_D3D12_SERIALIZE_VERSIONED_RS)(void *)
 		GetProcAddress(d3d12, "D3D12SerializeVersionedRootSignature");
+	hdr10_supported = (HDR10_SUPPORTED)(void *)GetProcAddress(wm, "RuxnSurfaceHdr10");
 	surface_next = (SURFACE_NEXT)(void *)GetProcAddress(wm, "RuxnSurfaceNext");
 	surface_import_next = (SURFACE_IMPORT_NEXT)(void *)
 		GetProcAddress(wm, "RuxnSurfaceImportNext");
@@ -138,6 +141,11 @@ HRESULT umd12_inner_serialize_rootsig(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC 
 	if (err)
 		ID3D10Blob_Release(err);
 	return hr;
+}
+
+BOOL umd12_inner_hdr10(void)
+{
+	return hdr10_supported && hdr10_supported();
 }
 
 BOOL umd12_inner_surface_next(UINT width, UINT height)

@@ -107,6 +107,8 @@ static BOOL fits_surface(const UMD_RESOURCE *r, const D3D11DDIARG_CREATERESOURCE
 		// RGBA8 / R10G10B10A2 share 4 bytes/pixel read identically by
 		// maker and opener, never directly as a primary which the
 		// display reads as BGRA8 (converted via r->display instead).
+		(umd_inner_hdr10() && (r->format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+				       r->format == DXGI_FORMAT_R10G10B10A2_TYPELESS)) ||
 		(!r->primary && (r->format == DXGI_FORMAT_R8G8B8A8_UNORM ||
 				 r->format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
 				 r->format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
@@ -397,7 +399,7 @@ static void APIENTRY create_resource(D3D10DDI_HDEVICE h, const D3D11DDIARG_CREAT
 	umd_lock(dev);
 	// Asked just before the texture is made, in this thread: winemetal
 	// takes the request with the next texture of this size.
-	if (convertible_primary(r, args) && umd_inner_surface_next(r->width, r->height)) {
+	if (convertible_primary(r, args) && !fits_surface(r, args) && umd_inner_surface_next(r->width, r->height)) {
 		umd_inner_clear_failures();
 		hr = umd_inner_checked(make_inner(dev, r, args), (void **)&r->inner);
 		r->inner_token = umd_inner_surface_token();

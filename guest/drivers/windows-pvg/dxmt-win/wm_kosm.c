@@ -936,7 +936,7 @@ bool wm_kosm_try_open(void)
 
 	if (wm_kosm_on)
 		return true;
-	if (wm_kosm_env_is("RUXN_KOSM", '0') || wm_kosm_process_skipped())
+	if (!pvg_kmt_kosm_only() && (wm_kosm_env_is("RUXN_KOSM", '0') || wm_kosm_process_skipped()))
 		return false;
 	esc.version = KOSM_VERSION;
 	esc.queues = 1;
@@ -947,11 +947,11 @@ bool wm_kosm_try_open(void)
 #endif
 	esc.events_count = 2048u; esc.compl_count = 256u;
 	if (!pvg_kmt_kosm_escape(RUXNWDDM_ESCAPE_KOSM_OPEN, &esc, sizeof(esc), &st)) {
-		pvg_log("kosm: OPEN failed (status 0x%08lx), falling back to ruxnpvg", (unsigned long)st);
+		pvg_log("kosm: OPEN failed (status 0x%08lx)", (unsigned long)st);
 		return false;
 	}
 	if (esc.version < ((KOSM_VERSION_MAJOR << 16) | 4u) || !esc.block_va || !esc.device_va) {
-		pvg_log("kosm: negotiated version 0x%x < 1.4, falling back to ruxnpvg", esc.version);
+		pvg_log("kosm: unusable context with negotiated version 0x%x", esc.version);
 		return false;
 	}
 	hdr = (struct kosm_ctx_header *)(uintptr_t)esc.block_va;

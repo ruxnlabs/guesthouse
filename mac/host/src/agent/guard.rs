@@ -92,6 +92,16 @@ impl Agent {
             launch.kosm_rom =
                 dirs.iter().map(|dir| dir.join(launch::KOSM_ROM_FILE)).find(|rom| rom.is_file());
         }
+        if launch.kind == launch::WINDOWS && launch.kosm_rom.is_none() {
+            if launch.graphics_device.is_none() {
+                launch.kosm_device = false;
+                return Ok(());
+            }
+            return Err(format!(
+                "Windows needs {} for the firmware framebuffer on Kosmodrom's device.",
+                launch::KOSM_ROM_FILE
+            ));
+        }
         Ok(())
     }
 

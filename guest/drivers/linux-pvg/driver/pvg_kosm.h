@@ -58,8 +58,9 @@
  * kernel's, the process's own event slots lie below them.
  */
 #define KOSM_GATES		64
-/* MTLPixelFormatBGRA8Unorm: pvg surfaces are XRGB8888/ARGB8888. */
-#define KOSM_SURFACE_FORMAT	80
+/* MTLPixelFormatBGRA8Unorm: what a surface is unless it says otherwise
+ * (struct pvg_surface's format), and the format of everything else shown. */
+#define KOSM_SURFACE_FORMAT	PVG_SURFACE_BGRA8
 
 /* Region ids of a context: 1 .. KOSM_REGIONS - 1. */
 #define KOSM_REGIONS		512
@@ -220,6 +221,14 @@ struct pvg_kosm {
 	 * the surfaces given up that wait for their answer.
 	 */
 	bool surfaces;
+	/*
+	 * Surfaces of RGBA16Float, eight bytes a pixel, linear scRGB, made,
+	 * told and shown (KOSM_FEATURE_SURFACE_FP16, 1.11): the row alignment
+	 * the helper takes for them (at least 16), or 0 where it cannot, or
+	 * pvg.kosm_fp16=0 says no. Set at probe; a helper that comes later
+	 * without them is not taken.
+	 */
+	u32 fp16_align;
 	struct mutex surfaces_lock;
 	DECLARE_BITMAP(surface_ids, KOSM_SURFACES_MOST);
 	struct list_head surfaces_live;	/* told, or to be told to the next helper */

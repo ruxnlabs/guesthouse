@@ -6,7 +6,9 @@
 #
 # FOLDER is the runner's own temporary folder. With no LATEST_JSON, the page names the version in
 # the one the bucket serves now, and none if that can't be read. Only ruxn-pkg.asc, ruxn-pkg.gpg,
-# index.html and install.sh are written, and bucket.sh's rules about keys apply.
+# index.html, install.sh and proxmox-setup.sh are written, and bucket.sh's rules about keys apply.
+# proxmox-setup.sh is packaging/proxmox/setup.sh, the one line for Proxmox VE. It's beside install.sh and
+# not in proxmox/, as the workflows copy that whole folder down and up again, and would put an older one back.
 set -eu
 
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -28,4 +30,5 @@ else
     sh "$HERE/make-page.sh" "$folder/index.html"
 fi
 sh "$HERE/bucket.sh" put "$HERE/../../install.sh" install.sh
+sh "$HERE/bucket.sh" put "$HERE/../proxmox/setup.sh" proxmox-setup.sh
 sh "$HERE/bucket.sh" put "$folder/index.html" index.html

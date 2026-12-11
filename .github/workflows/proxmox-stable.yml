@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       set:
-        description: Each package of the set as testing has it, NAME=VERSION with spaces between, such as guesthouse=0.18.0-1 pve-qemu-kvm=11.1.3-4+gpupv2. It names each package testing has.
+        description: Each package of the set as testing has it, NAME=VERSION with spaces between, such as guesthouse=0.20.0-1 guesthouse-pve=0.20.0-1 pve-qemu-kvm=11.1.3-4+gpupv2. It names each package testing has.
         required: true
         type: string
 

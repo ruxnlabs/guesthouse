@@ -4,7 +4,11 @@
 //! Vulkan on the host's RADV and needs nothing built: a guest whose build failed boots on it next.
 //!
 //! A card is found by AMD's vendor ID in the DRM class, as render node numbers move between boots.
+//!
+//! An Intel card on the xe driver can be chosen for a machine too, as an experiment, and goes the same
+//! way with the guest's iris and ANV: see [`super::xe`].
 
+use super::xe::{held_on_venus, is_intel, xe_cards};
 use crate::context::Context;
 use crate::gpu_maker::GpuMaker;
 use crate::machine::Machine;
@@ -61,6 +65,20 @@ pub fn amd_card(context: &Context, pci: &str) -> Option<AmdCard> {
     amd_cards(context).into_iter().find(|card| card.pci == pci)
 }
 
+/// Whose card a Linux guest's is, by its address: AMD's, unless the card there is Intel's.
+pub fn linux_maker(context: &Context, pci: &str) -> GpuMaker {
+    if is_intel(context, pci) { GpuMaker::Intel } else { GpuMaker::Amd }
+}
+
+/// The card at this address that a Linux guest's virtio GPU can run on, and whose it is: an AMD card,
+/// or an Intel card on the xe driver.
+pub fn linux_card(context: &Context, pci: &str) -> Option<(GpuMaker, AmdCard)> {
+    let amd = amd_card(context, pci).map(|card| (GpuMaker::Amd, card));
+    amd.or_else(|| {
+        xe_cards(context).into_iter().find(|card| card.pci == pci).map(|card| (GpuMaker::Intel, card))
+    })
+}
+
 /// The GPU a new machine's Linux gets: the NVIDIA card if this PC has one, and else the first AMD card.
 /// Empty is NVIDIA's, as for a machine from before AMD cards.
 pub fn default_linux_gpu(context: &Context) -> String {
@@ -75,9 +93,11 @@ pub fn fallback_file(context: &Context, machine: &Machine) -> PathBuf {
     machine.folder(context).join(FALLBACK_FILE)
 }
 
-/// Venus if the guest said native context failed, and native context until then.
+/// Venus if the guest said native context failed, or the card is an Intel chip that native context
+/// resets, and native context until then.
 pub fn amd_mode(context: &Context, machine: &Machine) -> AmdMode {
-    if fallback_file(context, machine).exists() { AmdMode::Venus } else { AmdMode::Native }
+    let venus = fallback_file(context, machine).exists() || held_on_venus(context, &machine.amd_gpu);
+    if venus { AmdMode::Venus } else { AmdMode::Native }
 }
 
 /// Why the machine is on Venus, if it is.
@@ -147,13 +167,47 @@ mod tests {
     }
 
     #[test]
-    fn an_intel_card_is_never_a_linux_guests_gpu() {
+    fn an_intel_card_is_never_a_new_linux_guests_gpu() {
         let scratch = Scratch::new();
         fake_render_node(&scratch, 128, "0000:00:02.0", "0x8086", 0x64a0);
         let context = context(&scratch);
         assert!(amd_cards(&context).is_empty());
         assert_eq!(default_linux_gpu(&context), "", "a new Linux guest gets no Intel card");
         assert!(amd_card(&context, "0000:00:02.0").is_none());
+    }
+
+    #[test]
+    fn a_linux_guests_card_is_an_amd_card_or_an_intel_card_on_xe() {
+        let scratch = Scratch::new();
+        fake_render_node(&scratch, 128, "0000:7c:00.0", "0x1002", 0x13c0);
+        fake_render_node(&scratch, 129, "0000:03:00.0", "0x8086", 0xe20b);
+        fake_render_node(&scratch, 130, "0000:00:02.0", "0x8086", 0x4680);
+        crate::linux::xe::stand_in::fake_driver(&scratch, "0000:03:00.0", "xe");
+        crate::linux::xe::stand_in::fake_driver(&scratch, "0000:00:02.0", "i915");
+        let mut context = context(&scratch);
+        context.pci_devices = scratch.path("pci");
+        let found = |pci: &str| linux_card(&context, pci).map(|(maker, card)| (maker, card.render_node));
+        assert_eq!(found("0000:7c:00.0"), Some((GpuMaker::Amd, "/dev/dri/renderD128".into())));
+        assert_eq!(found("0000:03:00.0"), Some((GpuMaker::Intel, "/dev/dri/renderD129".into())));
+        assert_eq!(found("0000:00:02.0"), None, "i915 has no native context here");
+        assert_eq!(linux_maker(&context, "0000:03:00.0"), GpuMaker::Intel);
+        assert_eq!(linux_maker(&context, "0000:7c:00.0"), GpuMaker::Amd);
+        assert_eq!(linux_maker(&context, "0000:09:00.0"), GpuMaker::Amd, "a card that has gone is as it was");
+    }
+
+    #[test]
+    fn an_intel_chip_native_context_resets_starts_on_venus() {
+        let scratch = Scratch::new();
+        fake_render_node(&scratch, 128, "0000:00:02.0", "0x8086", 0x64a0);
+        fake_render_node(&scratch, 129, "0000:03:00.0", "0x8086", 0xe20b);
+        let mut context = context(&scratch);
+        context.pci_devices = scratch.path("pci");
+        let on = |pci: &str| Machine { amd_gpu: pci.into(), ..Machine::new("u", "U", "/m/disk.qcow2", "") };
+        assert_eq!(amd_mode(&context, &on("0000:03:00.0")), AmdMode::Native);
+        // Unless the tester's switch is set in this process, which no test sets.
+        if std::env::var_os("GUESTHOUSE_XE_NATIVE_ANYWAY").is_none() {
+            assert_eq!(amd_mode(&context, &on("0000:00:02.0")), AmdMode::Venus);
+        }
     }
 
     #[test]

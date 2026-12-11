@@ -9,8 +9,10 @@
 #   2. trusts the public certificate, when it is for signing code and nothing else, in the machine's Root and TrustedPublisher stores,
 #   3. turns test signing on if it is not on,
 #   4. installs the driver with pnputil,
-#   5. says how it went on the first serial port, in the words the Mac app waits for,
-#   6. restarts the machine if asked to (-Restart).
+#   5. installs the Kosmodrom panel in Program Files and the common Start menu when supplied,
+#   6. installs the display resize helper that applies live mode requests in the signed-in session,
+#   7. says how it went on the first serial port, in the words the Mac app waits for,
+#   8. restarts the machine if asked to (-Restart).
 # It exits 0 when the driver is in (3010, which asks for a restart, counts), and otherwise with
 # Windows' own error code, which the Mac app shows as "Windows turned the driver away with error".
 param([switch]$Restart)
@@ -22,6 +24,8 @@ $RebootNeeded = 3010
 $NotTrusted = 0x800b0109
 $PrivateKey = 0xe0000001
 $NoCertificate = 0xe0000002
+$PanelInstallFailed = 0xe0000003
+$ResizeInstallFailed = 0xe0000004
 
 # What the Mac app waits for on the serial port (mac/host/src/install/windows.rs, `marker`).
 function Say([string]$Text) {
@@ -58,6 +62,92 @@ function Test-CodeSigningOnly([string]$Path) {
 	return $true
 }
 
+function Install-KosmodromPanel([string]$Source) {
+	$folder = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Guesthouse\Kosmodrom'
+	$target = Join-Path $folder 'guesthouse-kosm-panel.exe'
+	$pending = Join-Path $folder ("panel-{0}.exe" -f [Guid]::NewGuid().ToString('N'))
+	New-Item -ItemType Directory -Force -Path $folder -ErrorAction Stop | Out-Null
+	try {
+		Copy-Item -LiteralPath $Source -Destination $pending -ErrorAction Stop
+		if ((Get-AuthenticodeSignature -LiteralPath $pending -ErrorAction Stop).Status -ne 'Valid') {
+			throw 'Windows could not verify the Kosmodrom panel signature.'
+		}
+		if (-not (Test-Path -LiteralPath $target)) {
+			[IO.File]::Move($pending, $target)
+		} elseif ((Get-FileHash -LiteralPath $target -ErrorAction Stop).Hash -ne
+				(Get-FileHash -LiteralPath $pending -ErrorAction Stop).Hash) {
+			[IO.File]::Replace($pending, $target, [NullString]::Value)
+		}
+		$startMenu = [Environment]::GetFolderPath('CommonPrograms')
+		$shell = New-Object -ComObject WScript.Shell -ErrorAction Stop
+		$shortcut = $shell.CreateShortcut((Join-Path $startMenu 'Kosmodrom.lnk'))
+		$shortcut.TargetPath = $target
+		$shortcut.WorkingDirectory = $folder
+		$shortcut.IconLocation = "$target,0"
+		$shortcut.Description = 'Kosmodrom graphics settings'
+		$shortcut.Save()
+	} finally {
+		Remove-Item -LiteralPath $pending -Force -ErrorAction SilentlyContinue
+	}
+}
+
+function Install-DisplayResize {
+    $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'GuesthouseResize.cs'))
+    $folder = Join-Path $env:ProgramFiles 'Guesthouse'
+    $program = Join-Path $folder 'GuesthouseResize.exe'
+    $task = 'Guesthouse Display Resize'
+    New-Item -ItemType Directory -Force $folder -ErrorAction Stop | Out-Null
+    $temp = Join-Path $folder (([Guid]::NewGuid().ToString()) + '.exe')
+    $paused = $false
+    try {
+        Add-Type -TypeDefinition $source -ReferencedAssemblies System.Windows.Forms,System.Drawing -OutputType WindowsApplication -OutputAssembly $temp -ErrorAction Stop
+        $old = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+        if ($old) {
+            Disable-ScheduledTask -InputObject $old -ErrorAction Stop | Out-Null
+            $paused = $true
+            Stop-ScheduledTask -InputObject $old -ErrorAction Stop
+        }
+        # The task may report Ready while its executable is still releasing the session mutex.
+        foreach ($previous in @(Get-Process -Name GuesthouseResize -ErrorAction SilentlyContinue)) {
+            if ($previous.Path -eq $program -and !$previous.HasExited) {
+                if (!$previous.WaitForExit(1500)) {
+                    $previous.Kill()
+                    if (!$previous.WaitForExit(5000)) { throw "GuesthouseResize is still in use." }
+                }
+            }
+        }
+        if ([IO.File]::Exists($program)) {
+            for ($i = 0; ; $i++) {
+                try {
+                    [IO.File]::Replace($temp, $program, [System.Management.Automation.Language.NullString]::Value)
+                    break
+                } catch [IO.IOException] {
+                    if ($i -ge 20) { throw }
+                    Start-Sleep -Milliseconds 100
+                }
+            }
+        } else { [IO.File]::Move($temp, $program) }
+
+        $action = New-ScheduledTaskAction -Execute $program
+        $trigger = New-ScheduledTaskTrigger -AtLogOn
+        $principal = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Limited
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances Parallel
+        Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+        $paused = $false
+        if (Get-Process explorer -ErrorAction SilentlyContinue) {
+            Start-ScheduledTask -TaskName $task -ErrorAction Stop
+        }
+    } catch {
+        if ($paused) {
+            Enable-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue | Out-Null
+            Start-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+        }
+        throw
+    } finally {
+        if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+    }
+}
+
 # 1. No private key, whoever put it here.
 if (Get-ChildItem -Path $Here -File | Where-Object { $_.Extension -in '.pfx', '.p12', '.pvk', '.key', '.snk' }) {
 	Stop-With $PrivateKey
@@ -89,7 +179,24 @@ pnputil /add-driver $Inf /install
 $code = $LASTEXITCODE
 if ($code -ne 0 -and $code -ne $RebootNeeded) { Stop-With $code }
 
-# 5 and 6.
+# 5. Older driver packages predate the panel.
+$panel = Join-Path $Here 'guesthouse-kosm-panel.exe'
+if (Test-Path -LiteralPath $panel -PathType Leaf) {
+	try {
+		Install-KosmodromPanel $panel
+	} catch {
+		Say "guesthouse: installing Kosmodrom failed: $($_.Exception.Message)"
+		Stop-With $PanelInstallFailed
+	}
+}
+
+# 6. Windows applies the miniport's live mode requests in the signed-in desktop session.
+try { Install-DisplayResize } catch {
+    Write-Warning $_
+    Stop-With $ResizeInstallFailed
+}
+
+# 7 and 8.
 Say 'guesthouse: driver installed'
 if ($Restart) { Restart-Computer -Force }
 exit 0

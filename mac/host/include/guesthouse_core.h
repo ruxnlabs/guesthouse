@@ -6,6 +6,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 /* The core's version, such as "0.1.0". Static: do not free it. */
 const char *guesthouse_core_version(void);
@@ -242,6 +243,21 @@ void guesthouse_string_free(char *text);
 
 /* A machine's input, sent to its QMP socket as input-send-event. Opaque. Use a handle from one
  * thread at a time. No call waits on QEMU; input sent while QEMU is not there is dropped. */
+/* USB microphone. A successful open owns a private PCM connection for this viewer.
+   Send mono S16LE samples at 48 kHz on a serial queue. Close once after the last write.
+   Errors from open/close are released with guesthouse_string_free. */
+typedef struct GuesthouseMicrophone GuesthouseMicrophone;
+GuesthouseMicrophone *guesthouse_mic_open(const char *id, char **error);
+bool guesthouse_mic_write(GuesthouseMicrophone *mic, const uint8_t *bytes, size_t count);
+char *guesthouse_mic_close(GuesthouseMicrophone *mic);
+
+/* Each write sends one complete 640 x 480 YUY2 frame (614400 bytes).
+ * A failed transport write requires closing the handle before reconnecting. */
+typedef struct GuesthouseCamera GuesthouseCamera;
+GuesthouseCamera *guesthouse_camera_open(const char *id, char **error);
+bool guesthouse_camera_write(GuesthouseCamera *camera, const uint8_t *bytes, size_t count);
+char *guesthouse_camera_close(GuesthouseCamera *camera);
+
 typedef struct GuesthouseInput GuesthouseInput;
 
 /* Starts sending input to the QMP socket at `path`, which need not exist yet: it is tried

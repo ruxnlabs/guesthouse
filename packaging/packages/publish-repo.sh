@@ -5,8 +5,8 @@
 #
 # Usage: packaging/packages/publish-repo.sh KIND TREE [SUITE] [PACKAGE...]
 #
-# KIND is apt, rpm or pacman for Guesthouse's own, or proxmox for the GPU-PV pve-qemu-kvm and the
-# guesthouse and guesthouse-pve that go with it. TREE is the repository's folder. SUITE is apt's and
+# KIND is apt, rpm or pacman for Guesthouse's own, where apt's has guesthouse-pve beside guesthouse, or proxmox
+# for the GPU-PV pve-qemu-kvm and the guesthouse and guesthouse-pve that go with it. TREE is the repository's folder. SUITE is apt's and
 # proxmox's only: stable for Guesthouse's apt repository, testing or stable for Proxmox's. With no
 # packages it signs the indexes again, which is how a promotion that copied a package into a suite's
 # pool finishes.
@@ -232,7 +232,9 @@ inside() {
     ADDED=
     trap hand_back EXIT
     case $kind in
-        apt) publish_apt "$SUITE" Guesthouse 'guesthouse' "$@" ;;
+        # guesthouse-pve is here too, so the Proxmox repository takes it from the same signed index, as
+        # proxmox-set.sh release does guesthouse. It needs Proxmox VE, so it doesn't install elsewhere.
+        apt) publish_apt "$SUITE" Guesthouse 'guesthouse|guesthouse-pve' "$@" ;;
         # The label is the one the pins on hosts name, from when the repository held QEMU alone. What
         # stable has stays in testing, so a set can still be made of it and something newer.
         proxmox)
