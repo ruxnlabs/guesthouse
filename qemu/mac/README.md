@@ -30,7 +30,7 @@ None of this goes to QEMU. `pvg-fwd`, `0007`, `0008`, `0009`, `0010`, `0011`, `0
 ## Building it
 
 ```sh
-brew install glib pixman libslirp ninja pkgconf
+brew install glib pixman libslirp libusb ninja pkgconf
 sh qemu/mac/build.sh
 sh mac/build-pvg-host.sh
 ```

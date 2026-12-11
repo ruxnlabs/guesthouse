@@ -18,7 +18,7 @@
 #
 # The helpers go to target/mac-helpers and the work to target/qemu-mac unless told otherwise. It
 # needs the Xcode command line tools, Python 3, ninja and pkg-config, and glib and pixman where
-# pkg-config finds them; on a GitHub-hosted Mac, `brew install glib pixman ninja pkgconf`. libslirp,
+# pkg-config finds them; on a GitHub-hosted Mac, `brew install glib pixman libusb ninja pkgconf`. libslirp,
 # for the machines' network, is pkg-config's if there is one, and otherwise QEMU's own subproject,
 # which QEMU's build fetches at the commit QEMU pins. QEMU_SLIRP=disabled builds without a network.
 # The work folder takes about 700 MB. Set QEMU_LIBUSB=enabled|disabled|auto (default: auto when
