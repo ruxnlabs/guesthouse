@@ -119,6 +119,15 @@ impl Copied {
         self.pointers.push((at, offset));
     }
 
+    /// Each pointed address as the guest gave it, with what it now points at, in bytes from the
+    /// place's start.
+    pub fn messages(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
+        self.pointers.iter().map(|&(at, offset)| {
+            let guest = (u64::from(self.words[at]) << 32) | u64::from(self.words[at + 1]);
+            (guest, offset)
+        })
+    }
+
     /// Each command buffer's dwords, as indexes into [`Self::words`].
     pub fn buffer_spans(&self) -> impl Iterator<Item = Range<usize>> + '_ {
         let dword = size_of::<u32>();
