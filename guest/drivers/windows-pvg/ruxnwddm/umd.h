@@ -69,6 +69,7 @@ typedef struct umd_device {
 	UINT bound_rtv_count;
 	struct umd_view *bound_dsv;
 	struct umd_blt *blt;		// the copier of blt presents (umd_blt.c)
+	struct umd_async *async;	// GPU-timeline present completion (umd_async.c)
 	void *video;			// video processor shader/state cache (umd_video.c)
 	struct umd_shader *vs;		// bound vertex shader and element layout
 	struct umd_layout *layout;

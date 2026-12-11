@@ -205,24 +205,51 @@ static SIZE_T APIENTRY query_size(D3D10DDI_HDEVICE h, const void *args)
 static void APIENTRY create_query(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDIARG_CREATEQUERY *args, D3D10DDI_HQUERY hq,
 				  D3D10DDI_HRTQUERY rt)
 {
+	UMD_DEVICE *dev = umd_device(h);
 	UMD_QUERY *q = hq.pDrvPrivate;
 
-	UNREFERENCED_PARAMETER(h);
 	UNREFERENCED_PARAMETER(rt);
 	umd_zero(q, sizeof(*q));
 	q->type = args->Query;
+	if (q->type == D3D10DDI_QUERY_EVENT && dev->inner) {
+		D3D11_QUERY_DESC desc = { D3D11_QUERY_EVENT, 0 };
+
+		umd_lock(dev);
+		if (FAILED(ID3D11Device1_CreateQuery(dev->inner, &desc, &q->inner)))
+			q->inner = NULL;
+		umd_unlock(dev);
+	}
 }
 
 static void APIENTRY destroy_query(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
 {
+	UMD_DEVICE *dev = umd_device(h);
+	UMD_QUERY *q = hq.pDrvPrivate;
+
+	if (q && q->inner) {
+		umd_lock(dev);
+		ID3D11Query_Release(q->inner);
+		q->inner = NULL;
+		umd_unlock(dev);
+	}
+}
+
+static void APIENTRY query_begin(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
+{
 	UNREFERENCED_PARAMETER(h);
 	UNREFERENCED_PARAMETER(hq);
 }
 
-static void APIENTRY query_begin_end(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
+static void APIENTRY query_end(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
 {
-	UNREFERENCED_PARAMETER(h);
-	UNREFERENCED_PARAMETER(hq);
+	UMD_DEVICE *dev = umd_device(h);
+	UMD_QUERY *q = hq.pDrvPrivate;
+
+	if (q && q->type == D3D10DDI_QUERY_EVENT && q->inner && dev->context_inner) {
+		umd_lock(dev);
+		ID3D11DeviceContext1_End(dev->context_inner, (ID3D11Asynchronous *)q->inner);
+		umd_unlock(dev);
+	}
 }
 
 // What an occlusion query answers: many samples passed.
@@ -243,17 +270,36 @@ static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void
 	UMD_DEVICE *dev = umd_device(h);
 	UMD_QUERY *q = hq.pDrvPrivate;
 
-	UNREFERENCED_PARAMETER(flags);
+	if (q->type == D3D10DDI_QUERY_EVENT) {
+		if (q->inner && dev->context_inner) {
+			UINT inner_flags = (flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH)
+						   ? D3D11_ASYNC_GETDATA_DONOTFLUSH
+						   : 0;
+			BOOL done = FALSE;
+			HRESULT hr;
+
+			umd_lock(dev);
+			hr = ID3D11DeviceContext1_GetData(dev->context_inner, (ID3D11Asynchronous *)q->inner, &done,
+							  sizeof(done), inner_flags);
+			umd_unlock(dev);
+			if (hr == S_FALSE) {
+				if (dev->core && dev->core->pfnSetErrorCb)
+					dev->core->pfnSetErrorCb(dev->core_layer, DXGI_DDI_ERR_WASSTILLDRAWING);
+				return;
+			}
+			if (data && bytes >= sizeof(BOOL))
+				*(BOOL *)data = SUCCEEDED(hr) ? done : TRUE;
+			return;
+		}
+		umd_inner_wait(dev);
+		if (data && bytes >= sizeof(BOOL))
+			*(BOOL *)data = TRUE;
+		return;
+	}
 	if (!data || !bytes)
 		return;
 	umd_zero(data, bytes);
 	switch (q->type) {
-	case D3D10DDI_QUERY_EVENT:
-		// Done only once the GPU has done everything before it.
-		umd_inner_wait(dev);
-		if (bytes >= sizeof(BOOL))
-			*(BOOL *)data = TRUE;
-		break;
 	case D3D10DDI_QUERY_TIMESTAMP:
 		if (bytes >= sizeof(ULONG64))
 			*(ULONG64 *)data = now_ns();
@@ -303,8 +349,8 @@ void umd_fill_draws(D3DWDDM2_0DDI_DEVICEFUNCS *f)
 	f->pfnCalcPrivateQuerySize = (void *)query_size;
 	f->pfnCreateQuery = create_query;
 	f->pfnDestroyQuery = destroy_query;
-	f->pfnQueryBegin = query_begin_end;
-	f->pfnQueryEnd = query_begin_end;
+	f->pfnQueryBegin = query_begin;
+	f->pfnQueryEnd = query_end;
 	f->pfnQueryGetData = query_get_data;
 	f->pfnDiscard = (void *)nothing;
 	f->pfnSetPredication = (void *)nothing;

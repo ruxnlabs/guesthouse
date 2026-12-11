@@ -105,6 +105,11 @@ HRESULT umd_view_remake(UMD_DEVICE *dev, UMD_VIEW *v);
 void umd_view_rebind(UMD_DEVICE *dev);
 void umd_inner_wait(UMD_DEVICE *dev);
 HRESULT umd_inner_make(ID3D11Device1 **device, ID3D11DeviceContext1 **context);
+// umd_async.c
+void umd_async_start(UMD_DEVICE *dev);
+void umd_async_stop(UMD_DEVICE *dev);
+BOOL umd_async_order_present(UMD_DEVICE *dev);
+BOOL umd_async_wait_idle(UMD_DEVICE *dev);
 // umd_blt.c
 void umd_blt_copy(UMD_DEVICE *dev, UMD_RESOURCE *src);
 void umd_blt_convert_primary(UMD_DEVICE *dev, UMD_RESOURCE *src);

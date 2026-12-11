@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: MIT
+//
+// Present on Direct3D 11 returns without waiting for the GPU (on by default;
+// set RUXNUMD_D3D11_ASYNC_PRESENT=0 to opt out), while dxgkrnl still shows
+// each frame only once the inner device has finished drawing (and any blt/
+// conversion draw queued on dev->context_inner) for it.
+//
+// Same GPU-timeline design as umd12_async.c, keyed on DXMT's Flush1 event
+// binding (cmd_queue.GetCurrentEventSeqId(), which signals even when no new
+// dirty ops were encoded):
+//  1. Before PresentCb, dev->context_inner calls Flush1(ALL, slot_ev[v & 3]);
+//  2. The device's kernel context waits on the GPU for a WDDM monitored
+//     fence (kfence) to reach v + 1, then calls PresentCb and returns;
+//  3. The completer thread waits on slot_ev[next & 3] and signals kfence from
+//     the CPU once the GPU finishes value next.
+// No kernel driver changes needed; at most UMD_ASYNC_MOST_FRAMES presents may
+// be outstanding before the caller waits for the oldest to retire.
+
+#include "umd_inner.h"
+#include <d3d11_3.h>
+
+#define UMD_ASYNC_SLOTS		4
+#define UMD_ASYNC_MOST_FRAMES	3
+#define UMD_ASYNC_TIMEOUT_MS	10000
+#define UMD_ASYNC_STOP_MS	30000
+
+struct umd_async {
+	UMD_DEVICE *dev;
+	ID3D11DeviceContext3 *ctx3;
+	D3DKMT_HANDLE kfence;		// monitored fence: frame seq + 1
+	UINT64 seq;			// last issued frame sequence
+	volatile LONG64 issued;		// latest seq with a queued GPU wait
+	volatile LONG64 signalled;	// latest seq signalled to kfence
+	HANDLE slot_ev[UMD_ASYNC_SLOTS];
+	HANDLE wake;
+	HANDLE room;
+	HANDLE ready;
+	HANDLE thread;
+	volatile LONG stop;
+	volatile LONG trial_ok;
+	LONG timeouts;
+	LONG signal_failures;
+	LONG64 marks;
+	LONG64 bound_waits;
+};
+
+static BOOL async_enabled(void)
+{
+	char value[4];
+	DWORD n = GetEnvironmentVariableA("RUXNUMD_D3D11_ASYNC_PRESENT", value, sizeof(value));
+
+	return !(n == 1 && value[0] == '0');
+}
+
+static BOOL kernel_signal(struct umd_async *a, UINT64 v)
+{
+	D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU s;
+	UINT64 value = v + 1;
+	HRESULT hr;
+
+	umd_zero(&s, sizeof(s));
+	s.ObjectCount = 1;
+	s.ObjectHandleArray = &a->kfence;
+	s.FenceValueArray = &value;
+	hr = a->dev->kt->pfnSignalSynchronizationObjectFromCpuCb(a->dev->runtime.handle, &s);
+	if (SUCCEEDED(hr))
+		return TRUE;
+	if (InterlockedIncrement(&a->signal_failures) <= 4)
+		umd_logf("umd async: FAILED to signal kernel fence to %u (hr=%x)", v, (ULONG64)(ULONG)hr);
+	return FALSE;
+}
+
+static DWORD WINAPI completer(void *arg)
+{
+	struct umd_async *a = arg;
+	UINT64 signalled = 0;
+
+	InterlockedExchange(&a->trial_ok, kernel_signal(a, 0));
+	SetEvent(a->ready);
+	if (!a->trial_ok)
+		return 0;
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+	for (;;) {
+		UINT64 issued = (UINT64)InterlockedCompareExchange64(&a->issued, 0, 0);
+		UINT64 next;
+		DWORD r;
+
+		if (signalled >= issued) {
+			if (a->stop)
+				return 0;
+			WaitForSingleObject(a->wake, INFINITE);
+			continue;
+		}
+		next = signalled + 1;
+		r = WaitForSingleObject(a->slot_ev[next & (UMD_ASYNC_SLOTS - 1)], UMD_ASYNC_TIMEOUT_MS);
+		if (r != WAIT_OBJECT_0) {
+			InterlockedIncrement(&a->timeouts);
+			umd_logf("umd async: frame %u timed out after 10 s", next);
+		}
+		while (next < issued &&
+		       WaitForSingleObject(a->slot_ev[(next + 1) & (UMD_ASYNC_SLOTS - 1)], 0) == WAIT_OBJECT_0)
+			next++;
+		while (!kernel_signal(a, next)) {
+			if (a->stop)
+				return 0;
+			WaitForSingleObject(a->wake, 1);
+		}
+		signalled = next;
+		InterlockedExchange64(&a->signalled, (LONG64)signalled);
+		SetEvent(a->room);
+	}
+}
+
+static void forget(struct umd_async *a)
+{
+	UMD_DEVICE *dev = a->dev;
+	D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT d;
+	UINT i;
+
+	if (a->kfence && dev->kt && dev->kt->pfnDestroySynchronizationObjectCb) {
+		d.hSyncObject = a->kfence;
+		dev->kt->pfnDestroySynchronizationObjectCb(dev->runtime.handle, &d);
+	}
+	if (a->ctx3)
+		ID3D11DeviceContext3_Release(a->ctx3);
+	for (i = 0; i < UMD_ASYNC_SLOTS; i++) {
+		if (a->slot_ev[i])
+			CloseHandle(a->slot_ev[i]);
+	}
+	if (a->thread)
+		CloseHandle(a->thread);
+	if (a->wake)
+		CloseHandle(a->wake);
+	if (a->room)
+		CloseHandle(a->room);
+	if (a->ready)
+		CloseHandle(a->ready);
+	umd_free(a);
+}
+
+void umd_async_start(UMD_DEVICE *dev)
+{
+	const D3DDDI_DEVICECALLBACKS *kt;
+	D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 so;
+	struct umd_async *a;
+	HRESULT hr;
+	UINT i;
+
+	if (!async_enabled() || !dev || !dev->inner || !dev->context_inner || !dev->context)
+		return;
+	kt = dev->kt;
+	if (!kt || !kt->pfnCreateSynchronizationObject2Cb || !kt->pfnSignalSynchronizationObjectFromCpuCb ||
+	    !kt->pfnWaitForSynchronizationObjectFromGpuCb || !kt->pfnDestroySynchronizationObjectCb)
+		return;
+	a = umd_alloc(sizeof(*a));
+	if (!a)
+		return;
+	umd_zero(a, sizeof(*a));
+	a->dev = dev;
+
+	hr = ID3D11DeviceContext1_QueryInterface(dev->context_inner, &IID_ID3D11DeviceContext3, (void **)&a->ctx3);
+	if (SUCCEEDED(hr)) {
+		umd_zero(&so, sizeof(so));
+		so.Info.Type = D3DDDI_MONITORED_FENCE;
+		so.Info.MonitoredFence.InitialFenceValue = 0;
+		hr = kt->pfnCreateSynchronizationObject2Cb(dev->runtime.handle, &so);
+		if (SUCCEEDED(hr))
+			a->kfence = so.hSyncObject;
+	}
+	for (i = 0; i < UMD_ASYNC_SLOTS; i++) {
+		a->slot_ev[i] = CreateEventW(NULL, FALSE, FALSE, NULL);
+		if (!a->slot_ev[i])
+			hr = E_FAIL;
+	}
+	a->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+	a->room = CreateEventW(NULL, FALSE, FALSE, NULL);
+	a->ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+	if (FAILED(hr) || !a->ctx3 || !a->kfence || !a->wake || !a->room || !a->ready) {
+		umd_logf("umd async: init failed (hr=%x); present will wait synchronously", (ULONG64)(ULONG)hr);
+		forget(a);
+		return;
+	}
+	a->thread = CreateThread(NULL, 0, completer, a, 0, NULL);
+	if (!a->thread || WaitForSingleObject(a->ready, UMD_ASYNC_TIMEOUT_MS) != WAIT_OBJECT_0 || !a->trial_ok) {
+		umd_logf("umd async: completer trial failed; present will wait synchronously");
+		if (a->thread && WaitForSingleObject(a->thread, UMD_ASYNC_TIMEOUT_MS) != WAIT_OBJECT_0)
+			return;
+		forget(a);
+		return;
+	}
+	dev->async = a;
+	umd_logf("umd async: D3D11 present runs on the GPU timeline (Flush1, bound %u)",
+		 (ULONG64)UMD_ASYNC_MOST_FRAMES);
+}
+
+BOOL umd_async_wait_idle(UMD_DEVICE *dev)
+{
+	struct umd_async *a = dev ? dev->async : NULL;
+	HANDLE ev;
+
+	if (!a)
+		return FALSE;
+	ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+	if (!ev)
+		return FALSE;
+	umd_lock(dev);
+	ID3D11DeviceContext3_Flush1(a->ctx3, D3D11_CONTEXT_TYPE_ALL, ev);
+	umd_unlock(dev);
+	WaitForSingleObject(ev, UMD_ASYNC_TIMEOUT_MS);
+	CloseHandle(ev);
+	return TRUE;
+}
+
+BOOL umd_async_order_present(UMD_DEVICE *dev)
+{
+	static volatile LONG said;
+	struct umd_async *a = dev ? dev->async : NULL;
+	D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU w;
+	UINT64 v, kernel_value;
+	HANDLE ev;
+	HRESULT hr;
+
+	if (!a)
+		return FALSE;
+	while (a->seq >= UMD_ASYNC_MOST_FRAMES &&
+	       (UINT64)InterlockedCompareExchange64(&a->signalled, 0, 0) < a->seq - UMD_ASYNC_MOST_FRAMES + 1) {
+		if (WaitForSingleObject(a->room, UMD_ASYNC_TIMEOUT_MS) != WAIT_OBJECT_0)
+			break;
+		a->bound_waits++;
+	}
+	v = a->seq + 1;
+	ev = a->slot_ev[v & (UMD_ASYNC_SLOTS - 1)];
+	umd_lock(dev);
+	ResetEvent(ev);
+	ID3D11DeviceContext3_Flush1(a->ctx3, D3D11_CONTEXT_TYPE_ALL, ev);
+	umd_unlock(dev);
+
+	kernel_value = v + 1;
+	umd_zero(&w, sizeof(w));
+	w.hContext = dev->context;
+	w.ObjectCount = 1;
+	w.ObjectHandleArray = &a->kfence;
+	w.MonitoredFenceValueArray = &kernel_value;
+	hr = dev->kt->pfnWaitForSynchronizationObjectFromGpuCb(dev->runtime.handle, &w);
+	if (FAILED(hr)) {
+		if (!InterlockedExchange(&said, 1))
+			umd_logf("umd async: FAILED to order present (hr=%x); waited instead", (ULONG64)(ULONG)hr);
+		WaitForSingleObject(ev, UMD_ASYNC_TIMEOUT_MS);
+		return TRUE;
+	}
+	a->seq = v;
+	InterlockedExchange64(&a->issued, (LONG64)v);
+	SetEvent(a->wake);
+	a->marks++;
+	return TRUE;
+}
+
+void umd_async_stop(UMD_DEVICE *dev)
+{
+	struct umd_async *a = dev ? dev->async : NULL;
+
+	if (!a)
+		return;
+	while ((UINT64)InterlockedCompareExchange64(&a->signalled, 0, 0) <
+	       (UINT64)InterlockedCompareExchange64(&a->issued, 0, 0)) {
+		if (WaitForSingleObject(a->room, UMD_ASYNC_TIMEOUT_MS) != WAIT_OBJECT_0)
+			break;
+	}
+	umd_async_wait_idle(dev);
+	InterlockedExchange(&a->stop, 1);
+	SetEvent(a->wake);
+	dev->async = NULL;
+	umd_logf("umd async: ends: %u presents, %u bound waits, %u timeouts, %u failed signals",
+		 (ULONG64)a->marks, (ULONG64)a->bound_waits, (ULONG64)a->timeouts, (ULONG64)a->signal_failures);
+	if (WaitForSingleObject(a->thread, UMD_ASYNC_STOP_MS) != WAIT_OBJECT_0) {
+		umd_logf("umd async: completer did not exit cleanly; left running");
+		return;
+	}
+	forget(a);
+}
