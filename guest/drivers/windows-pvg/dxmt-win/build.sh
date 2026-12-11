@@ -542,6 +542,7 @@ fi
 # Feature level 12_0 and shader model 6.0 (DXIL from sm6/sm6_shaders.h).
 for arch in arm64 x64; do
 	if [ "$arch" = arm64 ]; then arch_cc=$cc; suffix=; else arch_cc=$x64_cc; suffix=-x64; fi
+	"${arch_cc}++" -std=c++17 -O2 -static -municode "$src/d3d11share.cpp" -o "$out/obj/d3d11share$suffix.exe" -ld3d11 -ldxgi -ldxguid
 	"$arch_cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12caps.c" -o "$out/obj/d3d12caps$suffix.exe" \
 		-ldxgi -ld3d12 -ldxguid
 	"$arch_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$src" "$src/d3d12sm6.c" "$src/d3d12sm6_66.c" -o "$out/obj/d3d12sm6$suffix.exe" \
@@ -556,6 +557,7 @@ done
 "$x64_cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d9tri.c" -o "$out/obj/d3d9tri-x64.exe" \
 	-ld3d9 -lgdi32 -luser32
 if [ "$wow64" = 1 ]; then
+	"${x86_cc}++" -std=c++17 -O2 -static -municode "$src/d3d11share.cpp" -o "$out/obj/d3d11share-x86.exe" -ld3d11 -ldxgi -ldxguid
 	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d11tri.c" "$src/d3d11occl.c" -o "$out/obj/d3d11tri-x86.exe" \
 		-ldxgi -ld3d11 -ldxguid
 	"$x86_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$out/gen" "$src/d3d12tri.c" -o "$out/obj/d3d12tri-x86.exe" \
@@ -576,13 +578,12 @@ fi
 	-o "$out/obj/memgrow.exe" -ld3d11 -ldxguid
 "${cc}++" -O2 -Wall -Wextra -Werror -mconsole "$src/videoprobe.cpp" -o "$out/obj/videoprobe.exe" -ld3d11 -ldxguid
 "${cc}++" -O2 -Wall -Wextra -Werror -mconsole "$src/outprobe.cpp" -o "$out/obj/outprobe.exe" -ldxgi -ld3d11 -ldxguid -luser32
-"${cc}++" -std=c++17 -O2 -static -municode "$src/d3d11share.cpp" -o "$out/obj/d3d11share.exe" -ld3d11 -ldxgi -ldxguid
 # kmtprobe: d3dkmthk.h from the SDK's shared headers, searched after llvm-mingw's own.
 "${cc}++" -O2 -Wall -Wextra -Werror -mconsole -idirafter "$root/.tools/wdk/microsoft.windows.sdk.cpp/c/Include/10.0.28000.0/shared" \
 	"$src/kmtprobe.cpp" -o "$out/obj/kmtprobe.exe" -ldxgi -ld3d11 -ldxguid -luser32 -lgdi32
 
 cp "$d3d11_dll" "$d3d12_dll" "$dxgi_dll" "$out/obj/winemetal.dll" \
-	"$out/obj/d3d11share.exe" "$out/obj/d3d11tri.exe" "$out/obj/d3d11tri-x64.exe" "$out/obj/d3d12tri.exe" "$out/obj/d3d12tri-x64.exe" \
+	"$out/obj/d3d11share.exe" "$out/obj/d3d11share-x64.exe" "$out/obj/d3d11tri.exe" "$out/obj/d3d11tri-x64.exe" "$out/obj/d3d12tri.exe" "$out/obj/d3d12tri-x64.exe" \
 	"$out/obj/d3d12caps.exe" "$out/obj/d3d12caps-x64.exe" "$out/obj/d3d12cs.exe" "$out/obj/d3d12sm6.exe" "$out/obj/d3d12sm6-x64.exe" \
 	"$out/obj/d3d12more.exe" "$out/obj/d3d12more-x64.exe" \
 	"$out/obj/d3d9tri.exe" "$out/obj/d3d9tri-x64.exe" \
@@ -590,7 +591,7 @@ cp "$d3d11_dll" "$d3d12_dll" "$dxgi_dll" "$out/obj/winemetal.dll" \
 	"$out/stick/"
 if [ "$wow64" = 1 ]; then
 	cp "$winemetal32_dll" "$dxgi32_dll" "$d3d11_32_dll" "$d3d12_32_dll" \
-		"$out/obj/d3d11tri-x86.exe" "$out/obj/d3d12tri-x86.exe" "$out/obj/d3d9tri-x86.exe" \
+		"$out/obj/d3d11share-x86.exe" "$out/obj/d3d11tri-x86.exe" "$out/obj/d3d12tri-x86.exe" "$out/obj/d3d9tri-x86.exe" \
 		"$out/obj/d3d12caps-x86.exe" "$out/obj/d3d12sm6-x86.exe" "$out/obj/d3d12more-x86.exe" "$out/stick/"
 fi
 # The lab's run step for the stick, where the tree has one.

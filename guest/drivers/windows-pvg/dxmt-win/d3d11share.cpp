@@ -11,6 +11,18 @@
 #include <cwchar>
 using Microsoft::WRL::ComPtr;
 
+#ifdef _WIN64
+#define SHARE_UMD L"ruxnumd.dll"
+#define SHARE_WINEMETAL L"winemetal.dll"
+#define SHARE_DXGI L"ruxndxgi.dll"
+#define SHARE_D3D11 L"ruxnd3d11.dll"
+#else
+#define SHARE_UMD L"ruxnumd32.dll"
+#define SHARE_WINEMETAL L"winemetal32.dll"
+#define SHARE_DXGI L"ruxndxgi32.dll"
+#define SHARE_D3D11 L"ruxnd3d11_32.dll"
+#endif
+
 static constexpr UINT width = 32, height = 16;
 struct OpenAdapter { LUID luid; UINT adapter; };
 struct CloseAdapter { UINT adapter; };
@@ -46,14 +58,14 @@ struct Device {
         }
         check(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
             D3D11_SDK_VERSION, &system, nullptr, nullptr), "system D3D11 hardware");
-        for (auto name : {L"ruxnumd.dll", L"winemetal.dll", L"ruxndxgi.dll", L"ruxnd3d11.dll"}) {
+        for (auto name : {SHARE_UMD, SHARE_WINEMETAL, SHARE_DXGI, SHARE_D3D11}) {
             WCHAR path[MAX_PATH]{};
             HMODULE module = GetModuleHandleW(name);
             require(module && GetModuleFileNameW(module, path, MAX_PATH), "installed module");
             printf("pid=%lu %ls\n", GetCurrentProcessId(), path);
         }
         auto create = reinterpret_cast<decltype(&D3D11CreateDevice)>(
-            GetProcAddress(GetModuleHandleW(L"ruxnd3d11.dll"), "D3D11CreateDevice"));
+            GetProcAddress(GetModuleHandleW(SHARE_D3D11), "D3D11CreateDevice"));
         require(create != nullptr, "DXMT entry");
         ComPtr<ID3D11Device> inner;
         ComPtr<ID3D11DeviceContext> immediate;
