@@ -89,9 +89,6 @@ impl ScreenPrefs {
     pub fn opens_fullscreen_key(machine: &str) -> String {
         format!("screenOpensFullscreen.{machine}")
     }
-    pub fn hide_bar_key(machine: &str) -> String {
-        format!("screenHideBar.{machine}")
-    }
     pub fn fixed_resolution_key(machine: &str) -> String {
         format!("screenFixedResolution.{machine}")
     }
@@ -152,7 +149,6 @@ mod tests {
         assert_eq!(ScreenPrefs::follows_key("m1"), "screenFollowsWindow.m1");
         assert_eq!(ScreenPrefs::sharp_key("m1"), "screenSharp.m1");
         assert_eq!(ScreenPrefs::opens_fullscreen_key("m1"), "screenOpensFullscreen.m1");
-        assert_eq!(ScreenPrefs::hide_bar_key("m1"), "screenHideBar.m1");
         assert_eq!(ScreenPrefs::fixed_resolution_key("m1"), "screenFixedResolution.m1");
         assert_eq!(ScreenPrefs::fixed_refresh_hz_key("m1"), "screenFixedRefreshHz.m1");
     }

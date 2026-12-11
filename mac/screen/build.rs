@@ -3,17 +3,29 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const OBJECTIVE_C: [&str; 5] =
-    ["shim/presenter.m", "shim/window.m", "shim/pill.m", "shim/helpers.m", "shim/xpc.m"];
+const OBJECTIVE_C: [&str; 9] = [
+    "shim/presenter.m",
+    "shim/window.m",
+    "shim/pill.m",
+    "shim/helpers.m",
+    "shim/xpc.m",
+    "shim/resources.m",
+    "shim/resource_card.m",
+    "shim/capture.m",
+    "shim/output_mixer.m",
+];
 const C_SOURCES: [&str; 2] = ["../rmframes/rmframes_sub.c", "../rmframes/rmframes_peer.c"];
-const HEADERS: [&str; 5] = [
+const HEADERS: [&str; 8] = [
     "shim/screen_shim.h",
     "shim/screen_objc.h",
+    "shim/media_shim.h",
+    "shim/output_mixer.h",
+    "../host/include/guesthouse_core.h",
     "../rmframes/rmframes.h",
     "../rmframes/rmframes_sub.h",
     "../rmframes/rmframes_peer.h",
 ];
-const FRAMEWORKS: [&str; 9] = [
+const FRAMEWORKS: [&str; 16] = [
     "AppKit",
     "QuartzCore",
     "CoreGraphics",
@@ -23,6 +35,13 @@ const FRAMEWORKS: [&str; 9] = [
     "Foundation",
     "CoreFoundation",
     "Security",
+    "IOKit",
+    "AVFoundation",
+    "CoreAudio",
+    "CoreMedia",
+    "CoreVideo",
+    "VideoToolbox",
+    "AudioToolbox",
 ];
 
 fn run(command: &mut Command) {

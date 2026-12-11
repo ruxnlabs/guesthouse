@@ -8,7 +8,11 @@ mod cli;
 #[cfg(target_os = "macos")]
 mod cursor;
 #[cfg(target_os = "macos")]
+mod media;
+#[cfg(target_os = "macos")]
 mod pipeline;
+#[cfg(target_os = "macos")]
+mod resources;
 #[cfg(target_os = "macos")]
 mod sizing;
 #[cfg(target_os = "macos")]

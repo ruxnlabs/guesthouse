@@ -40,6 +40,7 @@ pub mod phase3_ffi;
 pub mod phase4_ffi;
 pub mod phase5_ffi;
 pub mod phase6_ffi;
+pub mod playback;
 pub mod probe;
 pub mod process;
 pub mod protocol;
@@ -66,6 +67,7 @@ pub mod throwaway;
 pub mod tools;
 pub mod updates;
 pub mod usb;
+mod usb_capture;
 
 use input::{Button, Fit, Input, Pointer};
 use link::Link;

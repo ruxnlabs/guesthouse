@@ -101,13 +101,29 @@ case $app_identity in
         fi
         ;;
 esac
-for program in rmhost guesthouse-screen; do
-    if [ -z "$(entitlements_of "$helpers/$program" | grep -o '<key>[^<]*</key>' || true)" ]; then
-        echo "ok: $program has no entitlements"
-    else
-        echo "FAIL: $program has entitlements"; failed=1
-    fi
-done
+if [ -z "$(entitlements_of "$helpers/rmhost" | grep -o '<key>[^<]*</key>' || true)" ]; then
+    echo "ok: rmhost has no entitlements"
+else
+    echo "FAIL: rmhost has entitlements"; failed=1
+fi
+screen_ent=$(entitlements_of "$helpers/guesthouse-screen")
+case "$screen_ent" in
+    *'<key>com.apple.security.device.audio-input</key><true/>'*) ;;
+    *) echo "FAIL: guesthouse-screen lacks audio input"; failed=1 ;;
+esac
+case "$screen_ent" in
+    *'<key>com.apple.security.device.camera</key><true/>'*) ;;
+    *) echo "FAIL: guesthouse-screen lacks camera access"; failed=1 ;;
+esac
+check "the app describes running VM playback adjustment" plutil -extract NSAudioCaptureUsageDescription raw -o /dev/null "$app/Contents/Info.plist"
+check "the viewer describes running VM playback adjustment" sh -c 'launchctl plist __TEXT,__info_plist "$1" | grep -q NSAudioCaptureUsageDescription' sh "$helpers/guesthouse-screen"
+check "the app describes microphone access" plutil -extract NSMicrophoneUsageDescription raw -o /dev/null "$app/Contents/Info.plist"
+check "the screen viewer describes microphone access" sh -c 'launchctl plist __TEXT,__info_plist "$1" | grep -q NSMicrophoneUsageDescription' sh "$helpers/guesthouse-screen"
+check "the app describes camera access" plutil -extract NSCameraUsageDescription raw -o /dev/null "$app/Contents/Info.plist"
+check "the screen viewer describes camera access" sh -c 'launchctl plist __TEXT,__info_plist "$1" | grep -q NSCameraUsageDescription' sh "$helpers/guesthouse-screen"
+[ "$(echo "$screen_ent" | grep -o '<key>[^<]*</key>' | wc -l)" -eq 2 ] || {
+    echo "FAIL: guesthouse-screen has unexpected entitlements"; failed=1;
+}
 check "guesthouse-screen has its own identity" sh -c 'codesign -dv "$1" 2>&1 | grep -q "^Identifier=com.ruxn.guesthouse.screen$"' sh "$helpers/guesthouse-screen"
 
 check "the bundled QEMU starts and has the pvg-fwd device" sh -c '"$1" -device help | grep -q "\"pvg-fwd\""' sh "$qemu"

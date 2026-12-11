@@ -61,7 +61,6 @@ pub struct MachineScreenPrefs {
     pub follows_window: bool,
     pub sharp: bool,
     pub opens_fullscreen: bool,
-    pub hide_bar: bool,
     pub fixed_resolution: String,
     pub fixed_refresh_hz: i64,
 }
@@ -72,7 +71,6 @@ impl Default for MachineScreenPrefs {
             follows_window: true,
             sharp: true,
             opens_fullscreen: false,
-            hide_bar: false,
             fixed_resolution: DEFAULT_FIXED_RESOLUTION.to_string(),
             fixed_refresh_hz: DEFAULT_FIXED_REFRESH_HZ,
         }
@@ -184,7 +182,6 @@ impl Prefs {
                 &format!("screenOpensFullscreen.{machine}"),
                 false,
             ),
-            hide_bar: shell.defaults_get_bool(suite, &format!("screenHideBar.{machine}"), false),
             fixed_resolution: fixed_res,
             fixed_refresh_hz: clamp_fixed_hz(raw_hz),
         }
@@ -201,7 +198,6 @@ impl Prefs {
         shell.defaults_set_bool(suite, &format!("screenFollowsWindow.{machine}"), value.follows_window);
         shell.defaults_set_bool(suite, &format!("screenSharp.{machine}"), value.sharp);
         shell.defaults_set_bool(suite, &format!("screenOpensFullscreen.{machine}"), value.opens_fullscreen);
-        shell.defaults_set_bool(suite, &format!("screenHideBar.{machine}"), value.hide_bar);
         shell.defaults_set_string(
             suite,
             &format!("screenFixedResolution.{machine}"),

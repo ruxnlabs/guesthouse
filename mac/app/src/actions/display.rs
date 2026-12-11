@@ -125,7 +125,6 @@ fn toggle(app: &mut App, id: &str, sw: DisplaySwitch) {
         DisplaySwitch::MatchWindow => sp.follows_window = !sp.follows_window,
         DisplaySwitch::SharpRetina => sp.sharp = !sp.sharp,
         DisplaySwitch::Fullscreen => sp.opens_fullscreen = !sp.opens_fullscreen,
-        DisplaySwitch::HideBar => sp.hide_bar = !sp.hide_bar,
         _ => return,
     }
     Prefs::set_machine_screen(app.shell.as_ref(), app.custom_support_dir, id, &sp);

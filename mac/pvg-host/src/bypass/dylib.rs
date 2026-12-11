@@ -134,6 +134,7 @@ type AbiFn = unsafe extern "C" fn() -> u32;
 type StartFn = unsafe extern "C" fn(*const Config) -> *mut c_void;
 type StopFn = unsafe extern "C" fn(*mut c_void);
 type StatsFn = unsafe extern "C" fn(*mut c_void, *mut Stats);
+type GpuBusyFn = unsafe extern "C" fn(*const c_void) -> f64;
 type ShownFn = unsafe extern "C" fn(*mut c_void, u64, c_int);
 type ModesFn = unsafe extern "C" fn(*mut c_void, *const u64, u32);
 type OwnTextureFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32) -> *mut c_void;
@@ -190,6 +191,7 @@ struct Shared {
 pub struct Running {
     host: *mut c_void,
     stop: StopFn,
+    gpu_busy: Option<GpuBusyFn>,
     /// `kosm_host_modes`, if the dylib has it and the display is offered whole.
     modes: Option<ModesFn>,
     _shared: Box<Shared>,
@@ -253,6 +255,13 @@ fn report(
 unsafe impl Send for Running {}
 
 impl Running {
+    pub fn gpu_busy_percent(&self) -> Option<f64> {
+        let measure = self.gpu_busy?;
+        // SAFETY: this is the live host returned by this dylib's kosm_host_start.
+        let percent = unsafe { measure(self.host) };
+        (0.0..=100.0).contains(&percent).then_some(percent)
+    }
+
     /// Writes the display's mode list where a guest that took the display reads it (the kernel
     /// block), the first mode the window's size. `false` if this dylib has no such display.
     pub fn modes(&self, list: &[Mode]) -> bool {
@@ -480,6 +489,7 @@ fn archive(path: &std::ffi::OsStr) -> Option<CString> {
 struct Symbols {
     start: StartFn,
     stop: StopFn,
+    gpu_busy: Option<GpuBusyFn>,
     stats: StatsFn,
     /// `kosm_host_shown`, which a dylib has since protocol 1.7: without it there is no display.
     shown: Option<ShownFn>,
@@ -512,6 +522,7 @@ fn load(path: &std::ffi::OsStr) -> Result<Symbols, String> {
         start: symbol(handle, c"kosm_host_start")?,
         stop: symbol(handle, c"kosm_host_stop")?,
         stats: symbol(handle, c"kosm_host_stats")?,
+        gpu_busy: symbol(handle, c"kosm_host_gpu_busy_percent").ok(),
         shown: symbol(handle, c"kosm_host_shown").ok(),
         modes: symbol(handle, c"kosm_host_modes").ok(),
         own_texture: symbol(handle, c"kosm_host_own_surface_texture").ok(),
@@ -549,7 +560,7 @@ pub fn start(
     let kernel_block = memory::host_pointer(memory, setup.kernel_block, setup.kernel_block_bytes)
         .ok_or("the kernel block is no guest memory")?;
 
-    let Symbols { start, stop, stats, shown, modes, own_texture } = load(path)?;
+    let Symbols { start, stop, stats, gpu_busy, shown, modes, own_texture } = load(path)?;
     let gate = Arc::new(Gate::default());
     // Only with both ends: someone to show a surface, and a dylib that takes the answer.
     let export = export.filter(|_| shown.is_some()).map(Mutex::new);
@@ -611,7 +622,17 @@ pub fn start(
         let thread = report(Handle(host), stats, Duration::from_millis(every), Arc::clone(&flag));
         (flag, thread)
     });
-    Ok(Running { host, stop, modes, _shared: shared, _doorbell: doorbell, _archive: archive, reporter, gate })
+    Ok(Running {
+        host,
+        stop,
+        gpu_busy,
+        modes,
+        _shared: shared,
+        _doorbell: doorbell,
+        _archive: archive,
+        reporter,
+        gate,
+    })
 }
 
 #[cfg(test)]

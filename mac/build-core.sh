@@ -37,7 +37,7 @@ cp "../target/$target/release/Guesthouse" build/Guesthouse
 chmod +x build/Guesthouse
 cp "../target/$target/release/guesthouse-screen" build/guesthouse-screen
 chmod +x build/guesthouse-screen
-codesign --force --options runtime --sign - build/guesthouse-screen
+codesign --force --options runtime --entitlements Nightly/entitlements/guesthouse-screen.entitlements --sign - build/guesthouse-screen
 
 cargo build --release --manifest-path host/Cargo.toml --target "$target" --lib --bin guesthouse-share --bin guesthouse-vm
 cp "../target/$target/release/guesthouse-share" build/guesthouse-share
