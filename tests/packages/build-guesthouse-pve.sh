@@ -36,7 +36,7 @@ deb=$WORK/a/$DEB
 [ -f "$deb" ] || { fail "there's no $DEB: $(ls "$WORK/a" 2>&1)"; exit 1; }
 
 # The control file.
-[ "$(dpkg-deb -f "$deb" Package Version Architecture Depends)" = "$(printf 'Package: guesthouse-pve\nVersion: 1.2.3-1\nArchitecture: all\nDepends: pve-manager (>= 9.0~), qemu-server, curl')" ] ||
+[ "$(dpkg-deb -f "$deb" Package Version Architecture Depends)" = "$(printf 'Package: guesthouse-pve\nVersion: 1.2.3-1\nArchitecture: all\nDepends: pve-manager (>= 9.0~), qemu-server, curl, python3')" ] ||
     fail "the control file says: $(dpkg-deb -f "$deb" Package Version Architecture Depends)"
 size=$(dpkg-deb -f "$deb" Installed-Size)
 [ "$size" -gt 50 ] && [ "$size" -lt 1000 ] || fail "Installed-Size is $size."
@@ -50,6 +50,7 @@ printf '%s\n' "$listing" | awk -v when="$when" '$2 != "root/root" || $4 " " $5 !
     fail "files that aren't root's or of the tag's time: $(cat "$WORK/odd")"
 names=$(printf '%s\n' "$listing" | awk '{ print substr($1, 1, 10), $6, $7, $8 }' | sed 's/ *$//' | sort)
 wanted=$(cat <<'EOF'
+-rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-update.py
 -rw-r--r-- ./usr/share/doc/guesthouse-pve/copyright
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-host.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-qemu.sh
@@ -84,7 +85,7 @@ cmp -s "$SRC/LICENSE" "$WORK/x/usr/share/doc/guesthouse-pve/copyright" || fail "
     fail "guesthouse-pve help, through the link, says: $("$WORK/x/usr/sbin/guesthouse-pve" help 2>&1 | head -n 2)"
 dpkg-deb -e "$deb" "$WORK/control"
 (cd "$WORK/x" && md5sum -c --quiet "$WORK/control/md5sums") || fail "md5sums doesn't match the files."
-[ "$(wc -l <"$WORK/control/md5sums")" = 8 ] || fail "md5sums has $(wc -l <"$WORK/control/md5sums") files, not 8."
+[ "$(wc -l <"$WORK/control/md5sums")" = "$(grep -c '^-' <<<"$wanted")" ] || fail "md5sums lacks a packaged file."
 
 # Built again, somewhere else, with another umask and the source's files at another time, it's the same file.
 touch "$SRC"/packaging/proxmox/*

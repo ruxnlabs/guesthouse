@@ -64,6 +64,12 @@ inside() {
     [ -n "${SOURCE_DATE_EPOCH:-}" ] || die "SOURCE_DATE_EPOCH is the files' time, and isn't set."
     rm -rf "$STAGE"
     mkdir -p "$STAGE$SHARE" "$STAGE/usr/sbin" "$STAGE/usr/share/doc/guesthouse-pve" "$STAGE/DEBIAN"
+    # This builder also runs on older release archives. Their dispatcher has no update command.
+    if grep -Fq guesthouse-pve-update.py "$SRC/packaging/proxmox/guesthouse-pve.sh"; then
+        [ -f "$SRC/packaging/proxmox/guesthouse-pve-update.py" ] || die "the source has no packaging/proxmox/guesthouse-pve-update.py."
+        install -m 0644 "$SRC/packaging/proxmox/guesthouse-pve-update.py" "$STAGE$SHARE/"
+        DEPENDS="$DEPENDS, python3"
+    fi
     for script in "$SRC"/packaging/proxmox/*.sh; do
         name=${script##*/}
         case " $LEFT_OUT " in *" $name "*) continue ;; esac
