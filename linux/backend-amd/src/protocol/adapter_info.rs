@@ -260,7 +260,7 @@ pub fn build(info: &DeviceInfo) -> Vec<u8> {
     put_dword(&mut block, GPU_COUNT, 1);
     put_dword(&mut block, MIN_PITCH_ALIGN, MIN_PITCH_ALIGN_PIXELS);
     fill_firmware(&mut block, info);
-    fill_first_gpu(&mut block, info);
+    fill_first_gpu(&mut block, info, super::adapter_header::shown_device(info.device_id));
     fill_graphics(&mut block, &info.details);
     fill_nodes(&mut block, info);
     fill_virtual_memory(&mut block);
@@ -322,10 +322,11 @@ fn megahertz(kilohertz: u64) -> u16 {
     (kilohertz / 1000).try_into().unwrap_or(u16::MAX)
 }
 
-fn fill_first_gpu(block: &mut [u8], info: &DeviceInfo) {
+/// The first GPU's part, with `chip` as its chip id: the device number the guest's bus shows.
+fn fill_first_gpu(block: &mut [u8], info: &DeviceInfo, chip: u16) {
     let details = &info.details;
     let invisible = info.vram_total.saturating_sub(info.visible_vram_total);
-    put_dword(block, CHIP_ID, u32::from(info.device_id));
+    put_dword(block, CHIP_ID, u32::from(chip));
     put_dword(block, FAMILY, info.family);
     put_dword(block, EMULATED_REVISION, details.external_revision);
     put_dword(block, SUBSYSTEM_ID, details.subsystem);
@@ -592,6 +593,17 @@ pub(crate) mod tests {
         let block = build(&small_card());
         assert_eq!((dword_at(&block, MAJOR_VERSION), dword_at(&block, MINOR_VERSION)), (1, 2));
         assert_eq!(dword_at(&block, VERSION_FLAGS), 0);
+    }
+
+    #[test]
+    fn the_chip_id_is_the_device_number_the_guest_s_bus_shows() {
+        // AMD's Vulkan driver reports the chip id as the device id, which a program matches with
+        // DXGI's, the bus's: Pyrowave in Punktfunk found no device when the card's own was here.
+        let card = small_card();
+        let mut block = vec![0u8; BLOCK_SIZE];
+        fill_first_gpu(&mut block, &card, 0x7FFE);
+        assert_eq!(dword_at(&block, CHIP_ID), 0x7FFE);
+        assert_eq!(dword_at(&block, REVISION_ID), u32::from(card.pci_revision), "the rest is the card's");
     }
 
     #[test]
