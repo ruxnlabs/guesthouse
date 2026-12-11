@@ -1,0 +1,30 @@
+<!--
+  SPDX-License-Identifier: GPL-2.0-or-later
+
+  Builds GuesthouseResize.exe, the display helper, before a release, on any system with the .NET
+  SDK: `dotnet build -c Release GuesthouseResize.csproj -o OUT`. It is a .NET Framework program
+  for any processor, as the one Windows' own PowerShell used to compile from GuesthouseResize.cs in
+  each guest, so it needs nothing installed there. The reference assemblies come from nuget.org.
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <AssemblyName>GuesthouseResize</AssemblyName>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <LangVersion>5</LangVersion>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <Deterministic>true</Deterministic>
+    <DebugType>none</DebugType>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <GenerateSupportedRuntime>false</GenerateSupportedRuntime>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="GuesthouseResize.cs" />
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Drawing" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+</Project>
