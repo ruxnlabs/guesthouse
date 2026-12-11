@@ -225,9 +225,15 @@ STUB
 }
 
 # Exercise the published entry point twice using the real packaged dispatch and every subcommand.
-test_assistant_from_the_public_line_through_vm_new() {
+public_line_vm() {
+    local maker=$1 pci=$2 installer="/srv/iso/$1.exe"
     make_setup_stand_ins
     make_vm_stand_ins
+    case $maker in
+        nvidia) make_card "$pci" 0x10de 0x2208 nvidia ;;
+        intel) make_card "$pci" 0x8086 0xe20b xe ;;
+    esac
+    touch "$R$installer"
     mkdir -p "$R/run"
     printf '#!/bin/sh\necho 305\n' >"$T/bin/pvesh"
     chmod +x "$T/bin/pvesh"
@@ -243,10 +249,19 @@ fi
 EOF_STUB
     chmod +x "$T/bin/pvesm"
     local -x GUESTHOUSE_PVE_SETUP_VM="$T/bin/setup-vm.sh"
-    printf '%s\n' '' '' alice /srv/iso/win.iso /srv/iso/amd.exe '' '' '' yes yes yes yes >"$T/answers"
+    {
+        if [ "$maker" != amd ]; then printf '%s\n' "$pci"; fi
+        printf '%s\n' '' '' alice /srv/iso/win.iso "$installer" '' '' '' yes yes yes yes
+    } >"$T/answers"
     terminal_run 'cat "$BOOTSTRAP" | "$SHELL_UNDER_TEST" -s -- --suite testing'
     exit_was 0
     [ "$status" = 0 ] || return
+    called "guesthouse-vm new windows-305 --iso /srv/iso/win.iso --kind windows --amd-card $pci"
+    case $maker in
+        amd) called " --amd-driver $installer" ;;
+        intel) called " --intel-driver $installer" ;;
+        nvidia) called "guesthouse-vm setup --driver $installer --card $pci" ;;
+    esac
     called "qm create 305 --name windows-305"
     called "setup-vm.sh --user alice 305 windows-305"
     called "qm start 305"
@@ -256,4 +271,16 @@ EOF_STUB
     exit_was 0
     said "VM 305 (windows-305). Remote Desktop on this host:"
     [ "$(grep -c '^qm create' "$T/calls")" = 1 ] || fail "two imports"
+}
+
+test_assistant_from_the_public_line_through_vm_new() {
+    public_line_vm amd 0000:c4:00.0
+}
+
+test_assistant_from_the_public_line_with_nvidia_on_a_mixed_host() {
+    public_line_vm nvidia 0000:07:00.0
+}
+
+test_assistant_from_the_public_line_with_intel_on_a_mixed_host() {
+    public_line_vm intel 0000:04:00.0
 }
