@@ -126,7 +126,7 @@ What can go wrong that an AMD card doesn't have: the renderer is new code that t
 
 The host's kernel has to let a guest choose how its memory is cached (`KVM_X86_QUIRK_IGNORE_GUEST_PAT` turned off), which QEMU 11 asks for by itself where the kernel can.
 
-What's tested, without a card: the patched virglrenderer builds with both renderers, the guest's own build script built Ubuntu 26.04's Mesa 26.2.4 with the patch in an Ubuntu container and installed it, and the built iris and ANV have the xe code in them.
+What's tested, without a card: the release's QEMU stage builds the patched virglrenderer with both renderers. The guest's own build script built and installed Ubuntu 26.04's Mesa 26.2.4 and Fedora 45's 26.2.8 with the patch, each in a container of that distro, and the built iris and ANV have the xe code in them. Nothing has drawn a frame.
 
 ## Video
 
