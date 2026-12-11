@@ -124,6 +124,34 @@ It shows its plan, each step with its undo, and goes on as `host` does. What's d
 
 An earlier form of it made one VM on the host here, from a Windows 11 machine of Guesthouse 0.16.2's package: Windows booted from `sata0`, with the GPU working.
 
+## Previewing updates
+
+Run `guesthouse-pve update --dry-run` as root on the Proxmox host. It shows installed and candidate
+package versions, APT's simulated plan, and how the plan affects each GPU-PV VM. The preview uses the
+local APT index. Refresh it separately in your normal maintenance workflow if you need newer
+candidates. A candidate version can appear even when a hold keeps the installed package in place.
+Read the plan for actual changes, including dependencies and removals. A failed simulation leaves
+the plan incomplete. The command only previews updates and requires `--dry-run`.
+
+Use `qm config VMID --current` to find the VM's `hookscript:` volume, then `pvesm path VOLUME` to
+find the file. The packaged setup puts a small `guesthouse-pve.sh` wrapper there that executes
+`/usr/share/guesthouse-pve/hookscript.sh`. An APT upgrade of `guesthouse-pve` replaces that target.
+A full hookscript copied from a checkout needs to be maintained at its snippet path, even if it
+matches the package's hook today. For a custom hook or an unclear origin, review the file and
+its configuration before deciding what to update.
+
+The project hook reads `/etc/guesthouse/proxmox/VMID.conf`. It uses an explicit `daemon=` path if
+set. Otherwise it looks first for an executable `guesthouse-daemon` in the configured user's
+`~/.local/lib/guesthouse/current/`, then in `/usr/libexec/guesthouse/`. APT updates the latter through
+the `guesthouse` package. Update the home installation separately as that user. Check the actual
+daemon path before updating a VM that uses a different hook.
+
+After applying updates, use a maintenance window to shut down an affected running VM with
+`qm shutdown VMID`. Use `qm status VMID` to confirm that it has stopped, then run `qm start VMID` and
+check the Proxmox task log. This starts QEMU from the installed package and runs the VM's
+configured hook, which starts its daemon. Rebooting the guest OS within a running VM keeps
+the same host processes.
+
 ## Why its own pve-qemu-kvm
 
 Proxmox starts every VM with `/usr/bin/qemu-system-x86_64` from its package `pve-qemu-kvm`, and a VM can't name another one. Proxmox's QEMU knows nothing of GPU-PV. Guesthouse's own QEMU has the devices, but none of Proxmox's patches: its backup, its machine types and the rest that `qemu-server` expects. And the devices can't be added from outside, as a VMBus device has to be inside QEMU's process, and Proxmox builds QEMU without modules.

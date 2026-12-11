@@ -794,6 +794,9 @@ test_check_says_where_guesthouse_s_package_comes_from() {
     said "ok       Guesthouse's source: pkg.ruxn.com/proxmox, testing"
 }
 
+# update's tests use the same made-up hosts.
+# shellcheck source=tests/proxmox/update-tests.sh
+. "$HERE/update-tests.sh"
 # host's tests, on the same made-up hosts.
 # shellcheck source=tests/proxmox/host-tests.sh
 . "$HERE/host-tests.sh"
