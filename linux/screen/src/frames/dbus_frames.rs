@@ -57,20 +57,23 @@ impl Listener {
         vec![LISTENER_MAP.to_owned()]
     }
 
-    fn scanout(&self, width: u32, height: u32, stride: u32, pixman_format: u32, data: Vec<u8>) {
+    // The pictures are taken as `&[u8]`, straight from the message: zbus fills a `Vec<u8>` one byte at
+    // a time (serde's sequence path), about 55 ms for one 1920x1080 picture, which held a window drag
+    // in QEMU's picture to 15 to 20 frames a second (issue 958).
+    fn scanout(&self, width: u32, height: u32, stride: u32, pixman_format: u32, data: &[u8]) {
         if let Ok(mut shared) = self.shared.lock() {
-            shared.surface = Surface::new(width, height, stride, pixman_format, data);
+            shared.surface = Surface::new(width, height, stride, pixman_format, data.to_vec());
             shared.dirty = true;
         }
         self.notify();
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn update(&self, x: i32, y: i32, w: i32, h: i32, stride: u32, _flags: u32, data: Vec<u8>) {
+    fn update(&self, x: i32, y: i32, w: i32, h: i32, stride: u32, _flags: u32, data: &[u8]) {
         if let Ok(mut shared) = self.shared.lock()
             && let Some(surface) = shared.surface.as_mut()
         {
-            surface.write(x, y, w, h, stride, &data);
+            surface.write(x, y, w, h, stride, data);
             shared.dirty = true;
         }
         self.notify();
@@ -292,5 +295,49 @@ impl FrameSource for DbusFrames {
             (_, Some(cursor)) => Some(CursorUpdate::Picture(cursor.clone())),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// QEMU's side of the listener's socket: a zbus peer that calls the listener's methods.
+    fn listener_and_qemu() -> (Arc<Mutex<Shared>>, zbus::blocking::Connection, zbus::blocking::Connection) {
+        let (ours, qemu) = UnixStream::pair().unwrap();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let listener = Listener { shared: shared.clone(), wake: None };
+        let guid = zbus::Guid::generate();
+        let served = thread::spawn(move || {
+            zbus::blocking::connection::Builder::async_io_unix_stream(ours)
+                .server(guid)
+                .unwrap()
+                .p2p()
+                .serve_at(LISTENER_PATH, listener)
+                .unwrap()
+                .build()
+                .unwrap()
+        });
+        let qemu = zbus::blocking::connection::Builder::async_io_unix_stream(qemu).p2p().build().unwrap();
+        (shared, served.join().unwrap(), qemu)
+    }
+
+    const LISTENER: Option<&str> = Some("org.qemu.Display1.Listener");
+
+    #[test]
+    fn a_scanout_then_an_update_through_dbus_land_in_the_picture() {
+        let (shared, _ours, qemu) = listener_and_qemu();
+        let picture: Vec<u8> = (0..32).collect();
+        let scanout = (4u32, 2u32, 16u32, PIXMAN_X8R8G8B8, picture.clone());
+        qemu.call_method(None::<&str>, LISTENER_PATH, LISTENER, "Scanout", &scanout).unwrap();
+        let update = (1i32, 1i32, 2i32, 1i32, 8u32, 0u32, vec![9u8; 8]);
+        qemu.call_method(None::<&str>, LISTENER_PATH, LISTENER, "Update", &update).unwrap();
+        let shared = shared.lock().unwrap();
+        let surface = shared.surface.as_ref().unwrap();
+        assert_eq!((surface.width, surface.height, surface.stride), (4, 2, 16));
+        assert_eq!(surface.pixels[..20], picture[..20]);
+        assert_eq!(surface.pixels[20..28], [9; 8]);
+        assert_eq!(surface.pixels[28..], picture[28..]);
+        assert!(shared.dirty);
     }
 }
