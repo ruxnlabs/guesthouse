@@ -156,6 +156,7 @@ static void let_surface_go(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 		return;
 	ruxnwddm_primary_unmap(al, 0, MAXULONG_PTR);
 	ruxnwddm_lock(&display->lock);
+	ruxnwddm_keep_resize_surface(a, al->surface);
 	pvg_surface_release(display, al->surface);
 	ruxnwddm_unlock(&display->lock);
 	al->surface = NULL;

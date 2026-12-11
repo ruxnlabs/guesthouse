@@ -90,6 +90,9 @@ pub const REQUIRED: [&str; 9] = [
     "ruxnd3d11.dll",
 ];
 
+/// Session helper carried by standalone live-resize packages.
+pub const RESIZE_HELPER: &str = "GuesthouseResize.cs";
+
 /// What the release script ships beyond `REQUIRED`: Direct3D 12, Vulkan and OpenGL for the 64-bit
 /// guest, and the 32-bit set a WoW64 program loads. The INF of a package that has them lists them
 /// in its `[SourceDisksFiles]`, so `pnputil` needs them there. They are not required of a manifest
@@ -97,7 +100,8 @@ pub const REQUIRED: [&str; 9] = [
 /// still fetched, kept and put on the stick. Any file a manifest names is fetched and kept, and
 /// every kept file goes to the guest, so nothing here changes what a newer package delivers.
 /// `release/package.sh`'s `names=` is `REQUIRED` followed by these, which a test holds.
-pub const ADDED: [&str; 12] = [
+pub const ADDED: [&str; 13] = [
+    RESIZE_HELPER,
     "ruxnd3d12.dll",
     "ruxnvk.dll",
     "ruxnvk_icd.json",

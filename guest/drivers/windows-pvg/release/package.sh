@@ -28,7 +28,7 @@ signed=${1:?usage: package.sh SIGNED_DIR OUT_DIR [VERSION]}
 out=${2:?usage: package.sh SIGNED_DIR OUT_DIR [VERSION]}
 
 # What the installer needs, by the name each has in the package.
-names="install.ps1 ruxn-driver.cer ruxnwddm.sys ruxnwddm-full.inf ruxnwddm-full.cat ruxnumd.dll winemetal.dll ruxndxgi.dll ruxnd3d11.dll ruxnd3d12.dll ruxnvk.dll ruxnvk_icd.json ruxngl.dll ruxnumd32.dll winemetal32.dll ruxndxgi32.dll ruxnd3d11_32.dll ruxnd3d12_32.dll ruxnvk32.dll ruxnvk32_icd.json ruxngl32.dll"
+names="install.ps1 GuesthouseResize.cs ruxn-driver.cer ruxnwddm.sys ruxnwddm-full.inf ruxnwddm-full.cat ruxnumd.dll winemetal.dll ruxndxgi.dll ruxnd3d11.dll ruxnd3d12.dll ruxnvk.dll ruxnvk_icd.json ruxngl.dll ruxnumd32.dll winemetal32.dll ruxndxgi32.dll ruxnd3d11_32.dll ruxnd3d12_32.dll ruxnvk32.dll ruxnvk32_icd.json ruxngl32.dll"
 
 # A package never carries a private key, whoever made it.
 for file in "$signed"/*; do
@@ -41,7 +41,10 @@ for file in "$signed"/*; do
 done
 
 source_of() {
-	if [ "$1" = install.ps1 ]; then echo "$here/install.ps1"; else echo "$signed/$1"; fi
+	case "$1" in
+	install.ps1 | GuesthouseResize.cs) echo "$here/$1" ;;
+	*) echo "$signed/$1" ;;
+	esac
 }
 
 for name in $names; do

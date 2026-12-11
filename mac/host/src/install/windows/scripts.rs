@@ -237,156 +237,17 @@ shutdown /r /t 5
 
 /// What runs on the first start after the driver install reboots Windows: makes `ruxnwddm`'s
 /// output (hybrid or standalone Kosmodrom) the only active display at (0,0) and saves that topology to
-/// Windows' display database so the basic display adapter does not remain as a second monitor,
-/// then reports the driver's version as Windows has it and `guesthouse: first start ok`.
+/// Windows' display database. A sign-in helper also restores it when a resize reactivates
+/// BasicDisplay alongside the guest output. The first start then reports the driver's version as Windows has it and `guesthouse: first start ok`.
 pub fn first_start_script() -> String {
     format!(
         r#"{say}
 $code = @'
-using System;
-using System.Runtime.InteropServices;
-
-public static class GhDispCfg {{
-    const uint QDC_ALL_PATHS = 1;
-    const uint QDC_ONLY_ACTIVE_PATHS = 2;
-    const uint PATH_ACTIVE = 1;
-    const uint MODE_INVALID = 0xFFFFFFFF;
-    const uint SDC_USE_SUPPLIED_DISPLAY_CONFIG = 0x20;
-    const uint SDC_APPLY = 0x80;
-    const uint SDC_SAVE_TO_DATABASE = 0x200;
-    const uint SDC_ALLOW_CHANGES = 0x400;
-    const uint GET_ADAPTER_NAME = 4;
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct PathInfo {{
-        public uint srcLuidLow;
-        public int srcLuidHigh;
-        public uint srcId;
-        public uint srcModeIdx;
-        public uint srcStatus;
-        public uint tgtLuidLow;
-        public int tgtLuidHigh;
-        public uint tgtId;
-        public uint tgtModeIdx;
-        public uint outputTech;
-        public uint rotation;
-        public uint scaling;
-        public uint refreshNum;
-        public uint refreshDen;
-        public uint scanLine;
-        public int targetAvailable;
-        public uint tgtStatus;
-        public uint flags;
-    }}
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct ModeInfo {{
-        public uint infoType;
-        public uint id;
-        public uint luidLow;
-        public int luidHigh;
-        // DISPLAYCONFIG_MODE_INFO's union is 48 bytes. Keep the whole target mode when
-        // passing it back. A source mode's signed desktop position starts at byte 28.
-        public uint width, height, pixelFormat;
-        public int x, y;
-        public uint w5, w6, w7, w8, w9, w10, w11;
-    }}
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    public struct AdapterName {{
-        public uint type;
-        public uint size;
-        public uint luidLow;
-        public int luidHigh;
-        public uint id;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
-        public string path;
-    }}
-
-    [DllImport("user32.dll")]
-    static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPaths, out uint numModes);
-
-    [DllImport("user32.dll")]
-    static extern int QueryDisplayConfig(uint flags, ref uint numPaths, [Out] PathInfo[] paths, ref uint numModes, [Out] ModeInfo[] modes, IntPtr topo);
-
-    [DllImport("user32.dll")]
-    static extern int SetDisplayConfig(uint numPaths, [In] PathInfo[] paths, uint numModes, [In] ModeInfo[] modes, uint flags);
-
-    [DllImport("user32.dll")]
-    static extern int DisplayConfigGetDeviceInfo(ref AdapterName info);
-
-    static bool IsOurs(uint low, int high) {{
-        AdapterName name = new AdapterName();
-        name.type = GET_ADAPTER_NAME;
-        name.size = (uint)Marshal.SizeOf(typeof(AdapterName));
-        name.luidLow = low;
-        name.luidHigh = high;
-        Check(DisplayConfigGetDeviceInfo(ref name), "get adapter name");
-        return name.path != null && (name.path.IndexOf(@"PCI#VEN_106B&DEV_EEEE", StringComparison.OrdinalIgnoreCase) >= 0 ||
-            name.path.IndexOf(@"PCI#VEN_1AF4&DEV_10F1", StringComparison.OrdinalIgnoreCase) >= 0);
-    }}
-
-    static void Check(int result, string operation) {{
-        if (result != 0) throw new InvalidOperationException(operation + " returned " + result);
-    }}
-
-    static void Query(uint flags, out PathInfo[] paths, out ModeInfo[] modes) {{
-        uint pc, mc;
-        Check(GetDisplayConfigBufferSizes(flags, out pc, out mc), "size display buffers");
-        paths = new PathInfo[Math.Max(pc, 1)];
-        modes = new ModeInfo[Math.Max(mc, 1)];
-        Check(QueryDisplayConfig(flags, ref pc, paths, ref mc, modes, IntPtr.Zero), "query display paths");
-        // The size call gives upper bounds. Only the counts written by the query are valid.
-        Array.Resize(ref paths, (int)pc);
-        Array.Resize(ref modes, (int)mc);
-    }}
-
-    static bool Ours(PathInfo p) {{
-        return IsOurs(p.srcLuidLow, p.srcLuidHigh);
-    }}
-
-    public static void SaveSolo() {{
-        PathInfo[] paths;
-        ModeInfo[] modes;
-        Query(QDC_ONLY_ACTIVE_PATHS, out paths, out modes);
-        int index = Array.FindIndex(paths, Ours);
-        if (index < 0) {{
-            Query(QDC_ALL_PATHS, out paths, out modes);
-            index = Array.FindIndex(paths, p => p.targetAvailable != 0 && Ours(p));
-            if (index < 0) throw new InvalidOperationException("Guesthouse display is not available yet");
-            PathInfo available = paths[index];
-            available.flags |= PATH_ACTIVE;
-            available.srcModeIdx = available.tgtModeIdx = MODE_INVALID;
-            Check(SetDisplayConfig(1, new[] {{ available }}, 0, null,
-                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES), "activate display");
-            Query(QDC_ONLY_ACTIVE_PATHS, out paths, out modes);
-            index = Array.FindIndex(paths, Ours);
-            if (index < 0) throw new InvalidOperationException("Guesthouse display is not active yet");
-        }}
-        PathInfo only = paths[index];
-        if (only.srcModeIdx >= modes.Length || only.tgtModeIdx >= modes.Length ||
-            modes[only.srcModeIdx].infoType != 1 || modes[only.tgtModeIdx].infoType != 2)
-            throw new InvalidOperationException("Guesthouse display modes are not available yet");
-        ModeInfo src = modes[only.srcModeIdx], tgt = modes[only.tgtModeIdx];
-        src.x = src.y = 0;
-        only.srcModeIdx = 0;
-        only.tgtModeIdx = 1;
-        Check(SetDisplayConfig(1, new[] {{ only }}, 2, new[] {{ src, tgt }},
-            SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES),
-            "save display topology");
-
-        Query(QDC_ONLY_ACTIVE_PATHS, out paths, out modes);
-        if (paths.Length != 1 || !Ours(paths[0]) || paths[0].srcModeIdx >= modes.Length)
-            throw new InvalidOperationException("Guesthouse display is not the only active display");
-        src = modes[paths[0].srcModeIdx];
-        if (src.infoType != 1 || src.x != 0 || src.y != 0)
-            throw new InvalidOperationException("Guesthouse display is not at the desktop origin");
-    }}
-}}
+{display_source}
 '@
 $d = [string](Get-Volume -FileSystemLabel {label} -ErrorAction SilentlyContinue).DriveLetter
 try {{
-  Add-Type -TypeDefinition $code -Language CSharp -ErrorAction Stop
+  Add-Type -TypeDefinition $code -ReferencedAssemblies System.Windows.Forms,System.Drawing -Language CSharp -ErrorAction Stop
   for ($i = 1; ; $i++) {{
     try {{ [GhDispCfg]::SaveSolo(); break }}
     catch {{
@@ -405,6 +266,7 @@ Say $d '{first_start}' -Required
 Remove-ItemProperty -Path '{run_key}' -Name GuesthouseFirstStart -ErrorAction Stop
 Remove-Item -LiteralPath $PSCommandPath -Force
 "#,
+        display_source = include_str!("../../../../../guest/drivers/windows-pvg/release/GuesthouseResize.cs"),
         say = say_helper(),
         label = STICK_LABEL,
         first_start = marker::FIRST_START,
