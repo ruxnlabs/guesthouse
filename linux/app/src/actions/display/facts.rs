@@ -11,6 +11,7 @@ use guesthouse_app_core::display::{
 };
 use guesthouse_app_core::gpu_maker::GpuMaker;
 use guesthouse_app_core::linux::amd::amd_cards;
+use guesthouse_app_core::linux::xe::xe_cards;
 use guesthouse_app_core::machine::{Kind, Machine};
 use guesthouse_app_core::render_cards::render_cards;
 
@@ -22,7 +23,8 @@ pub struct DisplayFacts {
     pub hdr: ScreenHdr,
     /// This build has the display driver to put in Windows.
     pub package: bool,
-    /// This PC's AMD cards, by PCI address, with what to call them.
+    /// This PC's AMD cards, by PCI address, with what to call them. For a Linux guest, its Intel cards
+    /// on the xe driver come after them, named as the experiment they are.
     pub amd_cards: Vec<(String, String)>,
     /// Every card with a render node, for Android.
     pub render_cards: Vec<(String, String)>,
@@ -60,6 +62,21 @@ fn named(pci: &str, name: &str) -> (String, String) {
     (pci.to_owned(), format!("{name} at {pci}"))
 }
 
+/// The cards a Linux guest's virtio GPU can run on. macOS takes an AMD card only.
+fn linux_cards(context: &Context, machine: &Machine) -> Vec<(String, String)> {
+    let mut cards: Vec<(String, String)> =
+        amd_cards(context).iter().map(|card| named(&card.pci, &card.name)).collect();
+    if !machine.macos() {
+        let intel = xe_cards(context);
+        cards.extend(
+            intel
+                .iter()
+                .map(|card| (card.pci.clone(), format!("{} at {}, experimental", card.name, card.pci))),
+        );
+    }
+    cards
+}
+
 /// Reads them. It reads a few small files and the PCI devices' folders, so it is a job's.
 pub fn read(context: &Context, machine: &Machine) -> DisplayFacts {
     let windows = (machine.kind == Kind::Windows).then(|| {
@@ -81,11 +98,7 @@ pub fn read(context: &Context, machine: &Machine) -> DisplayFacts {
         },
         hdr: screen_hdr(context),
         package: DriverPackage::find(context).is_some(),
-        amd_cards: if amd {
-            amd_cards(context).iter().map(|card| named(&card.pci, &card.name)).collect()
-        } else {
-            Vec::new()
-        },
+        amd_cards: if amd { linux_cards(context, machine) } else { Vec::new() },
         render_cards: if machine.android() {
             render
                 .filter(|card| !card.render_node.as_os_str().is_empty())
@@ -108,7 +121,7 @@ pub fn amd_choices(facts: &DisplayFacts, chosen: &str, nvidia: &str) -> Vec<(Str
     let mut choices = vec![(String::new(), nvidia.to_owned())];
     choices.extend(facts.amd_cards.iter().cloned());
     if !choices.iter().any(|(pci, _)| pci == chosen) {
-        choices.push((chosen.to_owned(), format!("The AMD card at {chosen}, which isn't in this PC now")));
+        choices.push((chosen.to_owned(), format!("The card at {chosen}, which isn't in this PC now")));
     }
     choices
 }
@@ -129,3 +142,48 @@ pub const ANDROID_AUTOMATIC: &str = "Any, NVIDIA's first";
 pub const LINUX_NVIDIA: &str = "NVIDIA, forwarded";
 /// What macOS calls it.
 pub const MACOS_NVIDIA: &str = "The NVIDIA card";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guesthouse_app_core::testing::{Scratch, scratch_context};
+    use std::os::unix::fs::symlink;
+
+    /// A card with a render node, bound to a kernel driver, as sysfs lays one out.
+    fn card(scratch: &Scratch, node: u32, pci: &str, vendor: &str, device: u32, driver: &str) {
+        scratch.write(&format!("pci/{pci}/vendor"), format!("{vendor}\n"));
+        scratch.write(&format!("pci/{pci}/device"), format!("0x{device:04x}\n"));
+        let folder = scratch.path(&format!("drm/renderD{node}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        symlink(scratch.path(&format!("pci/{pci}")), folder.join("device")).unwrap();
+        let bound = scratch.path(&format!("drivers/{driver}"));
+        std::fs::create_dir_all(&bound).unwrap();
+        symlink(bound, scratch.path(&format!("pci/{pci}/driver"))).unwrap();
+    }
+
+    #[test]
+    fn a_linux_guest_is_offered_an_intel_card_on_xe_after_amds_and_macos_is_not() {
+        let scratch = Scratch::new();
+        card(&scratch, 128, "0000:7c:00.0", "0x1002", 0x13c0, "amdgpu");
+        card(&scratch, 129, "0000:03:00.0", "0x8086", 0xe20b, "xe");
+        card(&scratch, 130, "0000:00:02.0", "0x8086", 0x4680, "i915");
+        let mut context = scratch_context(&scratch);
+        context.drm_class = scratch.path("drm");
+        context.pci_devices = scratch.path("pci");
+        context.pci_names = scratch.path("no-pci.ids");
+        let linux = Machine { kind: Kind::Linux, ..Machine::new("u", "U", "/d", "") };
+        let offered = read(&context, &linux).amd_cards;
+        let addresses: Vec<&str> = offered.iter().map(|(pci, _)| pci.as_str()).collect();
+        assert_eq!(addresses, ["0000:7c:00.0", "0000:03:00.0"], "the card on i915 is not offered");
+        assert!(!offered[0].1.contains("experimental"), "{}", offered[0].1);
+        assert!(offered[1].1.ends_with("at 0000:03:00.0, experimental"), "{}", offered[1].1);
+        let macos = Machine {
+            kind: Kind::Plain,
+            opencore: "/m/opencore.img".into(),
+            ..Machine::new("m", "M", "/d", "")
+        };
+        assert!(macos.macos());
+        let offered = read(&context, &macos).amd_cards;
+        assert_eq!(offered.len(), 1, "macOS takes an AMD card only: {offered:?}");
+    }
+}

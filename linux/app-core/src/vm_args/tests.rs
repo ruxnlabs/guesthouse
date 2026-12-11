@@ -881,6 +881,7 @@ fn every_boot_gives_its_files_by_the_drive_rules() {
         initrd: "/m/boot/initrd".into(),
     };
     let amd = AmdBoot {
+        maker: crate::gpu_maker::GpuMaker::Amd,
         card: AmdCard {
             pci: "0000:7c:00.0".into(),
             render_node: "/dev/dri/renderD128".into(),

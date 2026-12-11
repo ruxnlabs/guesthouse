@@ -109,6 +109,25 @@ It should work on any card the host's amdgpu driver runs: GCN, Polaris and RDNA 
 
 What's tested, on that iGPU: Ubuntu 26.04 installed by the app and Fedora 45 Workstation installed by hand, SELinux enforcing. In both, radeonsi and RADV were on native context, GNOME ran on the card, and a GL test and a Vulkan render and compute test all passed, with compute as fast as on the host. Both kept it after a reboot, and a Mesa update from the distro was built again by the hook. A build made to fail moved Fedora to Venus, where the same tests passed, and a new build moved it back.
 
+## An Intel card on xe
+
+This is an experiment, and it hasn't run on a card yet: I have no Intel card, so every part was built and tested without one. Reports from real cards are welcome.
+
+An Intel card on the `xe` driver can go the same way as an AMD one: native context, with the guest's own iris and ANV on the host's card, and Venus if that fails. A card on `i915` isn't offered. A new machine never gets an Intel card by itself. The settings' Card row lists it after the AMD cards, marked experimental, and choosing it there is the switch.
+
+Neither half is upstream. virglrenderer has no renderer for xe and Mesa's virtio layer for Intel speaks only i915, so both come from [cmspam's xe-native-context-enablement](https://github.com/cmspam/xe-native-context-enablement), under the MIT licence:
+
+- **The host's half** is [`qemu/virglrenderer-xe.patch`](../../qemu/virglrenderer-xe.patch) on the release's virglrenderer 1.3.0, built with `xe-experimental` beside the amdgpu renderer. A guest on an AMD card is told nothing new by it.
+- **The guest's half** is a patch on the Mesa the guest builds for itself, in [`setup/guest/amd/xe`](setup/guest/amd/xe), with `-Dintel-virtio-experimental=true` added to the build. There is one for Mesa 26.2, which Ubuntu 26.04 and Fedora 45 have, and one for 26.3. A Mesa with no patch made for it isn't built, and the guest goes on with Venus. So does Arch, which has no build here, and needs its `vulkan-virtio` package for that. The built packages have `guesthouse1xe` on the version, and that Mesa has AMD's native context too.
+
+The patches' own tracker has reports of it working on a Core i7-13700H's Iris Xe, an Arc B580, an Arc Pro B50 and an Arrow Lake iGPU. On Lunar Lake and Panther Lake it has reports of the host's driver resetting the GPU at the guest's first draw, which leaves the desktop black, so those chips start on Venus. Panther Lake has also worked for the patches' author: `GUESTHOUSE_XE_NATIVE_ANYWAY=1` in the app's environment starts them on native context.
+
+What can go wrong that an AMD card doesn't have: the renderer is new code that takes a guest's calls to the host's kernel driver, and it hasn't had upstream's review. A guest that hangs the GPU can cost the host's desktop a reset of that card.
+
+The host's kernel has to let a guest choose how its memory is cached (`KVM_X86_QUIRK_IGNORE_GUEST_PAT` turned off), which QEMU 11 asks for by itself where the kernel can.
+
+What's tested, without a card: the patched virglrenderer builds with both renderers, the guest's own build script built Ubuntu 26.04's Mesa 26.2.4 with the patch in an Ubuntu container and installed it, and the built iris and ANV have the xe code in them.
+
 ## Video
 
 NVENC and NVDEC work in a guest. With ffmpeg, H.264, HEVC and AV1 all encode on the card and decode on the card, and the decoded frames match a software decode exactly.

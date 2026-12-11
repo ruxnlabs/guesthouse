@@ -1,4 +1,5 @@
-//! What a Linux guest on an AMD card says on its serial port, from amd-up.sh and the Mesa build:
+//! What a Linux guest on an AMD card says on its serial port, from amd-up.sh and the Mesa build, and
+//! one on an Intel card on xe, which goes the same way:
 //!
 //! - `guesthouse-amd building DONE TOTAL` while it builds Mesa with native context
 //! - `guesthouse-amd built VERSION` once that Mesa is installed
@@ -11,6 +12,7 @@
 use super::amd::{AmdMode, fall_back, try_native_again};
 use super::guest_says::{said, serial_tail};
 use crate::context::Context;
+use crate::gpu_maker::GpuMaker;
 use crate::machine::Machine;
 use std::path::Path;
 
@@ -26,22 +28,23 @@ pub enum AmdSays {
 }
 
 impl AmdSays {
-    /// The words for the machine's row.
-    pub fn text(&self, mode: AmdMode) -> String {
+    /// The words for the machine's row, on this maker's card.
+    pub fn text(&self, mode: AmdMode, maker: GpuMaker) -> String {
+        let card = maker.name();
         match (self, mode) {
             (Self::Building { done, total }, _) => {
-                format!("The guest is building Mesa for the AMD GPU: {done} of {total} steps.")
+                format!("The guest is building Mesa for the {card} GPU: {done} of {total} steps.")
             }
             (Self::Built { version }, AmdMode::Venus) => format!(
                 "The guest built Mesa {version} for native context, which the next start of the VM uses."
             ),
             (Self::Built { version }, AmdMode::Native) => {
-                format!("The guest built Mesa {version} for the AMD GPU, and is checking it.")
+                format!("The guest built Mesa {version} for the {card} GPU, and is checking it.")
             }
             (Self::Native { renderer }, _) => {
-                format!("The guest has its AMD GPU, on native context: {renderer}.")
+                format!("The guest has its {card} GPU, on native context: {renderer}.")
             }
-            (Self::Venus { renderer }, _) => format!("The guest has its AMD GPU, on Venus: {renderer}."),
+            (Self::Venus { renderer }, _) => format!("The guest has its {card} GPU, on Venus: {renderer}."),
             (Self::Failed { reason }, AmdMode::Native) => {
                 format!("Native context failed in the guest: {reason}. The next start of the VM uses Venus.")
             }
@@ -117,6 +120,20 @@ mod tests {
     }
 
     #[test]
+    fn the_row_names_the_card_by_its_maker() {
+        let native = AmdSays::Native { renderer: "Mesa Intel(R) Arc(tm) B580 Graphics (BMG G21)".into() };
+        assert_eq!(
+            native.text(AmdMode::Native, GpuMaker::Intel),
+            "The guest has its Intel GPU, on native context: Mesa Intel(R) Arc(tm) B580 Graphics (BMG G21)."
+        );
+        let building = AmdSays::Building { done: 3, total: 9 };
+        assert_eq!(
+            building.text(AmdMode::Native, GpuMaker::Amd),
+            "The guest is building Mesa for the AMD GPU: 3 of 9 steps."
+        );
+    }
+
+    #[test]
     fn only_a_line_of_its_own_counts() {
         for serial in [
             &b""[..],
@@ -140,7 +157,9 @@ mod tests {
         let failed =
             newest(b"guesthouse-amd failed the Mesa build failed, see /var/log/guesthouse\n").unwrap();
         assert!(failed.settled());
-        assert!(failed.text(AmdMode::Native).ends_with("The next start of the VM uses Venus."));
+        assert!(
+            failed.text(AmdMode::Native, GpuMaker::Amd).ends_with("The next start of the VM uses Venus.")
+        );
         learn(&context, &machine, AmdMode::Native, &failed);
         assert_eq!(amd_mode(&context, &machine), AmdMode::Venus);
         learn(&context, &machine, AmdMode::Venus, &failed);

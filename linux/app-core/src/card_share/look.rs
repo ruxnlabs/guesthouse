@@ -15,6 +15,7 @@ use crate::context::Context;
 use crate::daemon::is_own_daemon;
 use crate::gpu_maker::GpuMaker;
 use crate::host_sensors::sensors_file;
+use crate::linux::amd::linux_maker;
 use crate::machine::Machine;
 use crate::render_cards::render_card;
 use crate::settings::read_setup;
@@ -96,7 +97,7 @@ pub fn card_of(context: &Context, machine: &Machine) -> Option<OnCard> {
         return None;
     }
     Some(match machine.amd_card() {
-        Some(pci) => OnCard { maker: GpuMaker::Amd, pci: Some(normal_address(pci)) },
+        Some(pci) => OnCard { maker: linux_maker(context, pci), pci: Some(normal_address(pci)) },
         None => OnCard { maker: GpuMaker::Nvidia, pci: setup_card(context) },
     })
 }
