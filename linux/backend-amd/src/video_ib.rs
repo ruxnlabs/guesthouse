@@ -14,6 +14,10 @@
 //! aren't waited for, so the buffer has [`SLOTS`] places of [`BYTES`] each, one for each run that
 //! can be on the card at once. A run's place is written again only once the kernel says that run
 //! has retired, as the card reads the commands for as long as it is on it.
+//!
+//! A place holds a run's decode messages too, after its commands, as amdgpu maps those with the
+//! CPU on a card with two video instances: see [`crate::video_message`]. The copied commands are
+//! pointed at them as they are written into a place, since each place is at its own address.
 
 use crate::device::Mapping;
 use crate::memory::{self, CpuAccess, DOMAIN_GTT, GemHandle, MapFlags, MemoryType};
@@ -21,6 +25,7 @@ use crate::submit::Ib;
 use crate::{copy_ib, fence_ib};
 use std::fs::File;
 use std::io;
+use std::ops::Range;
 
 /// Where the buffer sits in a space: in the gap between the core's two ranges, where the guest can
 /// never place anything, after the copy commands' buffer and before the fence writers.
@@ -62,6 +67,20 @@ pub struct Refused(pub &'static str);
 pub struct Copied {
     words: Vec<u32>,
     runs: Vec<Ib>,
+    /// Addresses in the commands to point at something placed after them: where the address's
+    /// high half is, in dwords from the place's start, and what it is to point at, in bytes from
+    /// the place's start. The low half follows the high.
+    pointers: Vec<(usize, usize)>,
+    /// Room [`crate::video_message`] keeps here between submissions.
+    scratch: Scratch,
+}
+
+/// Room [`crate::video_message`] keeps between submissions: the decode commands it found, and a
+/// message's index.
+#[derive(Debug, Default)]
+pub struct Scratch {
+    pub found: Vec<(usize, u64)>,
+    pub index: Vec<u32>,
 }
 
 impl Copied {
@@ -69,26 +88,89 @@ impl Copied {
     pub fn clear(&mut self) {
         self.words.clear();
         self.runs.clear();
+        self.pointers.clear();
     }
 
     /// Makes room for a command buffer of `bytes` bytes after those already placed, at the next
     /// multiple of `start_alignment` bytes, and returns its dwords to fill in. The dwords between
     /// two buffers are zero.
     pub fn place(&mut self, bytes: u32, start_alignment: u32) -> Result<&mut [u32], Refused> {
+        let (start, _) = self.room(bytes, start_alignment)?;
+        self.runs.push(Ib { address: ADDRESS + start as u64, bytes });
+        Ok(&mut self.words[start / size_of::<u32>()..])
+    }
+
+    /// Makes room for `bytes` bytes that the commands point at, as [`Self::place`] does for a
+    /// command buffer, and returns where they start in a place, in bytes, and their dwords. The
+    /// commands are placed first.
+    pub fn place_data(&mut self, bytes: u32, alignment: u32) -> Result<(usize, &mut [u32]), Refused> {
+        let (start, end) = self.room(bytes, alignment)?;
+        Ok((start, &mut self.words[start / size_of::<u32>()..end / size_of::<u32>()]))
+    }
+
+    /// The most bytes a place holds.
+    pub const fn most_bytes() -> u32 {
+        BYTES as u32
+    }
+
+    /// Has the address whose high half is dword `at` of the place point at `offset` bytes from
+    /// the place's start, wherever the place is.
+    pub fn point(&mut self, at: usize, offset: usize) {
+        self.pointers.push((at, offset));
+    }
+
+    /// Each pointed address as the guest gave it, with what it now points at, in bytes from the
+    /// place's start.
+    pub fn messages(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
+        self.pointers.iter().map(|&(at, offset)| {
+            let guest = (u64::from(self.words[at]) << 32) | u64::from(self.words[at + 1]);
+            (guest, offset)
+        })
+    }
+
+    /// Each command buffer's dwords, as indexes into [`Self::words`].
+    pub fn buffer_spans(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        let dword = size_of::<u32>();
+        self.runs.iter().map(move |run| {
+            let start = (run.address - ADDRESS) as usize / dword;
+            start..start + run.bytes as usize / dword
+        })
+    }
+
+    pub(crate) fn take_scratch(&mut self) -> Scratch {
+        std::mem::take(&mut self.scratch)
+    }
+
+    pub(crate) fn give_back_scratch(&mut self, scratch: Scratch) {
+        self.scratch = scratch;
+    }
+
+    /// The dwords to write over [`Self::words`] in place `slot`, so each pointer points into that
+    /// place: where, in dwords from the place's start, and what.
+    pub fn pointed(&self, slot: usize) -> impl Iterator<Item = (usize, u32)> + '_ {
+        let base = ADDRESS + slot_start(slot) as u64;
+        self.pointers.iter().flat_map(move |&(at, offset)| {
+            let address = base + offset as u64;
+            [(at, (address >> 32) as u32), (at + 1, address as u32)]
+        })
+    }
+
+    /// Room for `bytes` bytes after what is placed, at a multiple of `alignment`: where it starts
+    /// and ends in a place, in bytes.
+    fn room(&mut self, bytes: u32, alignment: u32) -> Result<(usize, usize), Refused> {
         let dword = size_of::<u32>();
         let length = bytes as usize;
         if length == 0 || !length.is_multiple_of(dword) {
             return Err(Refused("not a whole number of dwords"));
         }
         // The card's own alignment is a multiple of a dword. One that isn't would be no card's.
-        let alignment = (start_alignment as usize).max(dword).next_multiple_of(dword);
+        let alignment = (alignment as usize).max(dword).next_multiple_of(dword);
         let start = (self.words.len() * dword).next_multiple_of(alignment);
         if start + length > BYTES {
             return Err(Refused("more than the daemon's buffer holds"));
         }
         self.words.resize((start + length) / dword, 0);
-        self.runs.push(Ib { address: ADDRESS + start as u64, bytes });
-        Ok(&mut self.words[start / dword..])
+        Ok((start, start + length))
     }
 
     /// Everything placed, from the buffer's start.
@@ -111,11 +193,7 @@ impl Copied {
 
     /// Each command buffer's dwords, in order.
     pub fn buffers(&self) -> impl Iterator<Item = &[u32]> {
-        let dword = size_of::<u32>();
-        self.runs.iter().map(move |run| {
-            let start = (run.address - ADDRESS) as usize / dword;
-            &self.words[start..start + run.bytes as usize / dword]
-        })
+        self.buffer_spans().map(|span| &self.words[span])
     }
 }
 
@@ -127,13 +205,14 @@ pub struct VideoIb {
 }
 
 impl VideoIb {
-    /// Makes the buffer and maps it at [`ADDRESS`]. The card only reads it, and uncached, as the
-    /// CPU writes its places again for later runs.
+    /// Makes the buffer and maps it at [`ADDRESS`], uncached, as the CPU writes its places again
+    /// for later runs. The card is let write it too, though it is only known to read it: what the
+    /// engine might write back into a decode message would then land in the copy, and not fault.
     pub fn make(file: &File, alignment: u64) -> io::Result<Self> {
         let size = (ALL_BYTES as u64).next_multiple_of(alignment.max(1));
         let handle = memory::create(file, size, alignment, DOMAIN_GTT, CpuAccess::Required)?;
         let flags =
-            MapFlags { readable: true, writable: false, executable: true, memory_type: MemoryType::Uncached };
+            MapFlags { readable: true, writable: true, executable: true, memory_type: MemoryType::Uncached };
         let made = Mapping::of(file, handle, size as usize)
             .and_then(|view| memory::map(file, handle, ADDRESS, 0, size, flags).map(|()| view));
         match made {
@@ -150,10 +229,14 @@ impl VideoIb {
         self.handle
     }
 
-    /// Writes a submission's commands into place `slot`, which no run on the card may be reading.
-    /// They fit, as [`Copied::place`] takes no more than [`BYTES`].
+    /// Writes a submission's commands, and what they point at, into place `slot`, which no run on
+    /// the card may be reading, with the commands pointed into that place. They fit, as [`Copied`]
+    /// takes no more than [`BYTES`].
     pub fn write(&mut self, slot: usize, copied: &Copied) {
         self.view.write_dwords_at(slot_start(slot), copied.words());
+        for (at, word) in copied.pointed(slot) {
+            self.view.write_dwords_at(slot_start(slot) + at * size_of::<u32>(), &[word]);
+        }
     }
 }
 

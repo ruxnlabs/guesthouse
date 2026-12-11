@@ -357,6 +357,15 @@ pub fn video_commands(work: &Work<'_>, copied: &Copied) {
         let (queue, fence_value) = (work.queue, work.fence_value);
         dump(format_args!("video queue={queue:#x} fence_value={fence_value} buffer={index}"), &bytes);
     }
+    // The dump has the guest's message address; the run reads the copy, in the same place as the
+    // commands at this offset from the place's start.
+    for (guest, offset) in copied.messages() {
+        log::debug!(
+            "{PREFIX} video queue={:#x} fence_value={} message={guest:#x} copied_to=place+{offset:#x}",
+            work.queue,
+            work.fence_value
+        );
+    }
 }
 
 /// What a video run's lines name it by: its queue, the fence value the host writes when it has
