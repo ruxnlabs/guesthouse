@@ -39,11 +39,15 @@ typedef struct {
     void (*on_release_leaving)(void *ctx);
     void (*on_send_keys_index)(void *ctx, int index);
     void (*on_shut_down)(void *ctx);
+    void (*on_resources_visible)(void *ctx, bool visible);
     void (*on_toggle_stats)(void *ctx);
-    void (*on_toggle_hide_bar)(void *ctx);
     void (*on_start_machine)(void *ctx);
     void (*on_report_problem)(void *ctx);
     void (*on_open_preferences)(void *ctx);
+    void (*on_capture_device)(void *ctx, bool camera);
+    void (*on_volume_panel)(void *ctx, bool visible);
+    void (*on_output_gain)(void *ctx, int level, bool muted);
+    void (*on_output_retry)(void *ctx);
     void (*on_will_terminate)(void *ctx);
 } GHScreenCallbacks;
 
@@ -52,22 +56,32 @@ typedef struct GHScreenUI GHScreenUI;
 void gh_screen_app_run(double quit_after_secs, void (*on_ready)(void *), void *ctx);
 void gh_screen_app_terminate(void);
 
-GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, GHScreenCallbacks cb);
+GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const char *defaults_suite, GHScreenCallbacks cb);
 void gh_screen_ui_destroy(GHScreenUI *ui);
+void gh_screen_ui_set_media_state(GHScreenUI *ui, bool camera, bool enabled, bool pending, const char *notice);
+void gh_screen_ui_set_volume(GHScreenUI *ui, int level, bool muted, const char *notice);
 void gh_screen_ui_set_title_subtitle(GHScreenUI *ui, const char *title, const char *subtitle);
 void gh_screen_ui_set_empty(GHScreenUI *ui, bool show_empty, const char *msg, int action_kind, bool action_enabled);
 void gh_screen_ui_set_capture_badge(GHScreenUI *ui, bool captured, bool pointer_taken, const char *system_name);
 void gh_screen_ui_set_pointer_note(GHScreenUI *ui, const char *note_or_null);
 void gh_screen_ui_set_viewer_pill(GHScreenUI *ui, const char *text_or_null);
 void gh_screen_ui_set_stats(GHScreenUI *ui, bool visible, const char *text_or_empty);
+typedef struct {
+    uint64_t cpu_busy, cpu_total, memory_used, memory_total;
+    double gpu_percent;
+} GHHostResources;
+
+void gh_screen_host_resources(GHHostResources *out);
+void gh_screen_ui_set_resource_readings(GHScreenUI *ui, const char *mac_gpu, const char *guest_gpu,
+    const char *mac_cpu, const char *guest_cpu, const char *mac_ram, const char *guest_ram, int fps);
+
 void gh_screen_ui_set_toolbar_state(
     GHScreenUI *ui,
     bool has_input,
     bool pointer_taken,
     bool running,
-    bool hide_bar,
     bool stats_on,
-    bool has_picture
+    bool sound
 );
 void gh_screen_ui_set_send_keys(GHScreenUI *ui, const char *titles_tsv);
 void gh_screen_ui_wake_display_link(GHScreenUI *ui);

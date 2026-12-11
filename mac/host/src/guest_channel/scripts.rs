@@ -29,7 +29,8 @@ Start-ScheduledTask -TaskName 'GuesthouseAgent' -ErrorAction SilentlyContinue
 'guesthouse: agent installed ok'
 "#;
 
-pub const WIN_AGENT_SCRIPT: &str = concat!(r#"# Guesthouse: lightweight virtio-serial guest agent (no listening network ports).
+pub const WIN_AGENT_SCRIPT: &str = concat!(
+    r#"# Guesthouse: lightweight virtio-serial guest agent (no listening network ports).
 param([switch]$GpuBusy)
 $ErrorActionPreference = 'Continue'
 $portName = '\\.\Global\com.ruxn.guesthouse.agent'
@@ -209,7 +210,9 @@ function Active-DesktopDir {
 
 # Load the same reader that can be run interactively, without entering its CLI loop.
 . {
-"#, include_str!("Get-GuesthouseGpu.ps1"), r#"} -Library
+"#,
+    include_str!("Get-GuesthouseGpu.ps1"),
+    r#"} -Library
 function Handle-Request($req) {
     $op = [string]$req.op
     switch ($op) {
@@ -375,7 +378,8 @@ while ($true) {
         if ($stream) { try { $stream.Dispose() } catch {} }
     }
 }
-"#);
+"#
+);
 
 pub const LINUX_SERVICE: &str = "\
 [Unit]

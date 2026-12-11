@@ -237,9 +237,6 @@ char *guesthouse_usb_detach(const char *id, const char *device_id);
 char *guesthouse_machine_security_status(const char *id);
 char *guesthouse_machine_set_security(const char *id, bool tpm, bool secure_boot);
 char *guesthouse_telemetry(void);
-/* Guest counters and this VM's host process footprint for the screen resource panel. */
-char *guesthouse_screen_resources(const char *id, bool query_guest);
-char *guesthouse_screen_output(const char *id, int32_t volume, int32_t muted);
 
 /* Frees a string the core returned. NULL is allowed. */
 void guesthouse_string_free(char *text);

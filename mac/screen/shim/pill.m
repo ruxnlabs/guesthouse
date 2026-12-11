@@ -22,6 +22,7 @@
     b.title = @"";
     b.target = target;
     b.action = action;
+    b.refusesFirstResponder = YES;
     b.focusRingType = NSFocusRingTypeNone;
     b.wantsLayer = YES;
     b.layer.cornerRadius = radius;
@@ -78,50 +79,63 @@
 
 @interface GHPillView () <NSMenuDelegate>
 @property (nonatomic, strong) NSTextField *nameLabel;
-@property (nonatomic, strong) NSView *hintBox;
 @property (nonatomic, strong) NSTextField *hintLabel;
-@property (nonatomic, strong) GHPillIconButton *pointerBtn;
-@property (nonatomic, strong) GHPillIconButton *fullscreenBtn;
-@property (nonatomic, strong) GHPillIconButton *moreBtn;
-@property (nonatomic, strong) GHPillIconButton *minBtn;
-@property (nonatomic, strong) GHPillIconButton *maxBtn;
-@property (nonatomic, strong) GHPillIconButton *closeBtn;
+@property (nonatomic, strong) NSLayoutConstraint *captionWidth;
+@property (nonatomic, strong) GHPillIconButton *pointerBtn, *boltBtn, *speakerBtn, *micBtn, *cameraBtn, *moreBtn;
+@property (nonatomic, strong) NSButton *minBtn, *fullscreenBtn, *muteBtn, *retryBtn;
+@property (nonatomic, strong) GHResourceCard *card;
+@property (nonatomic, strong) NSGlassEffectView *soundPanel;
+@property (nonatomic, strong) NSSlider *slider;
+@property (nonatomic, strong) NSTextField *soundNotice;
+@property (nonatomic) BOOL micEnabled, cameraEnabled, micPending, cameraPending, muted;
 @property (nonatomic, strong) NSMutableArray<NSString *> *sendKeyTitles;
-@property (nonatomic, strong) NSString *systemName;
-@property (nonatomic, assign) BOOL hasInput, pointerTaken, captured, running, hideBar, hasPicture, statsOn, isFullscreen;
-@property (nonatomic, assign) BOOL menuOpen, summoned, shownState;
+@property (nonatomic, assign) BOOL hasInput, pointerTaken, captured, running, statsOn, isFullscreen;
+@property (nonatomic, assign) BOOL menuOpen;
 @property (nonatomic, strong, nullable) NSTimer *restTimer;
-@property (nonatomic, strong, nullable) NSTimer *leaveTimer;
 @end
 
 @implementation GHPillView
 
-static NSView *make_separator(void) {
-    NSView *sep = [[NSView alloc] initWithFrame:NSZeroRect];
-    sep.translatesAutoresizingMaskIntoConstraints = NO;
-    sep.wantsLayer = YES;
-    sep.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.14].CGColor;
+- (GHPillIconButton *)icon:(NSString *)symbol title:(NSString *)title action:(SEL)action {
+    GHPillIconButton *button = [GHPillIconButton buttonWithSymbol:symbol size:26 radius:13 normalBg:NSColor.clearColor
+                                                         hoverBg:[NSColor colorWithWhite:1 alpha:0.14] target:self action:action];
+    button.toolTip = title;
+    button.accessibilityLabel = title;
+    return button;
+}
+
+- (NSButton *)light:(NSColor *)color label:(NSString *)label action:(SEL)action {
+    NSButton *button = [NSButton buttonWithTitle:@"" target:self action:action];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    button.bordered = NO;
+    button.refusesFirstResponder = YES;
+    NSSize size = NSMakeSize(18, 26);
+    button.image = [NSImage imageWithSize:size flipped:NO drawingHandler:^BOOL(NSRect rect) {
+        [color setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(NSMidX(rect) - 6.5, NSMidY(rect) - 6.5, 13, 13)] fill];
+        return YES;
+    }];
+    button.toolTip = label;
+    button.accessibilityLabel = label;
     [NSLayoutConstraint activateConstraints:@[
-        [sep.widthAnchor constraintEqualToConstant:1.0],
-        [sep.heightAnchor constraintEqualToConstant:18.0],
+        [button.widthAnchor constraintEqualToConstant:size.width],
+        [button.heightAnchor constraintEqualToConstant:size.height],
     ]];
-    return sep;
+    return button;
 }
 
 - (instancetype)initWithTitle:(NSString *)title callbacks:(GHScreenCallbacks)cb {
     self = [super initWithFrame:NSZeroRect];
     if (!self) return nil;
     _cb = cb;
-    _sendKeyTitles = [[NSMutableArray alloc] init];
-    _systemName = @"machine";
-    _shownState = YES;
-    self.translatesAutoresizingMaskIntoConstraints = NO;
-    self.wantsLayer = YES;
-    self.layer.backgroundColor = [NSColor colorWithRed:10.0 / 255.0 green:11.0 / 255.0 blue:14.0 / 255.0 alpha:0.94].CGColor;
-    self.layer.cornerRadius = 20.0;
-    self.layer.borderWidth = 1.0;
-    self.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.12].CGColor;
-
+    _sendKeyTitles = [NSMutableArray new];
+    self.hidden = YES;
+    self.cornerRadius = 20;
+    NSButton *close = [self light:NSColor.systemRedColor label:@"Close Window" action:@selector(onClose:)];
+    _minBtn = [self light:NSColor.systemYellowColor label:@"Minimize" action:@selector(onMinimize:)];
+    _fullscreenBtn = [self light:NSColor.systemGreenColor label:@"Full Screen" action:@selector(onFullscreen:)];
+    NSStackView *lights = [NSStackView stackViewWithViews:@[close, _minBtn, _fullscreenBtn]];
+    lights.spacing = 0;
     _nameLabel = [NSTextField labelWithString:(title ?: @"Screen")];
     _nameLabel.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold];
     _nameLabel.textColor = [NSColor colorWithWhite:0.96 alpha:1.0];
@@ -129,116 +143,66 @@ static NSView *make_separator(void) {
     _nameLabel.maximumNumberOfLines = 1;
     [_nameLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
 
-    _hintBox = [[NSView alloc] initWithFrame:NSZeroRect];
-    _hintBox.translatesAutoresizingMaskIntoConstraints = NO;
-    _hintBox.wantsLayer = YES;
-    _hintBox.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.08].CGColor;
-    _hintBox.layer.cornerRadius = 12.0;
-    _hintLabel = [NSTextField labelWithString:@"Click to focus · ⌃⌥ releases"];
-    _hintLabel.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
-    _hintLabel.textColor = [NSColor colorWithWhite:0.92 alpha:1.0];
+    _hintLabel = [NSTextField labelWithString:@""];
+    _hintLabel.font = [NSFont systemFontOfSize:11];
+    _hintLabel.textColor = NSColor.secondaryLabelColor;
     _hintLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     _hintLabel.maximumNumberOfLines = 1;
-    _hintLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [_hintBox addSubview:_hintLabel];
-    [NSLayoutConstraint activateConstraints:@[
-        [_hintLabel.topAnchor constraintEqualToAnchor:_hintBox.topAnchor constant:4.0],
-        [_hintLabel.bottomAnchor constraintEqualToAnchor:_hintBox.bottomAnchor constant:-4.0],
-        [_hintLabel.leadingAnchor constraintEqualToAnchor:_hintBox.leadingAnchor constant:10.0],
-        [_hintLabel.trailingAnchor constraintEqualToAnchor:_hintBox.trailingAnchor constant:-10.0],
-    ]];
-
-    NSColor *clear = NSColor.clearColor;
-    NSColor *hover = [NSColor colorWithWhite:1.0 alpha:0.16];
-    NSColor *winBg = [NSColor colorWithWhite:1.0 alpha:0.10];
-    NSColor *winHover = [NSColor colorWithWhite:1.0 alpha:0.22];
-    NSColor *closeHover = [NSColor colorWithRed:196.0 / 255.0 green:43.0 / 255.0 blue:28.0 / 255.0 alpha:1.0];
-
-    _pointerBtn = [GHPillIconButton buttonWithSymbol:@"cursorarrow" size:28.0 radius:14.0 normalBg:clear hoverBg:hover target:self action:@selector(onPointer:)];
-    _pointerBtn.toolTip = @"Take the Pointer";
-    _pointerBtn.enabled = NO;
-
-    _fullscreenBtn = [GHPillIconButton buttonWithSymbol:@"arrow.up.left.and.arrow.down.right" size:28.0 radius:14.0 normalBg:clear hoverBg:hover target:self action:@selector(onFullscreen:)];
-    _fullscreenBtn.toolTip = @"Full Screen";
-
-    _moreBtn = [GHPillIconButton buttonWithSymbol:@"ellipsis" size:28.0 radius:14.0 normalBg:clear hoverBg:hover target:self action:@selector(onMore:)];
-    _moreBtn.toolTip = @"More";
-
-    _minBtn = [GHPillIconButton buttonWithSymbol:@"minus" size:24.0 radius:12.0 normalBg:winBg hoverBg:winHover target:self action:@selector(onMinimize:)];
-    _minBtn.toolTip = @"Minimize";
-    _maxBtn = [GHPillIconButton buttonWithSymbol:@"plus" size:24.0 radius:12.0 normalBg:winBg hoverBg:winHover target:self action:@selector(onMaximize:)];
-    _maxBtn.toolTip = @"Zoom";
-    _closeBtn = [GHPillIconButton buttonWithSymbol:@"xmark" size:24.0 radius:12.0 normalBg:winBg hoverBg:closeHover target:self action:@selector(onClose:)];
-    _closeBtn.toolTip = @"Close";
-
-    NSStackView *stack = [NSStackView stackViewWithViews:@[
-        _nameLabel,
-        _hintBox,
-        make_separator(),
-        _pointerBtn,
-        _fullscreenBtn,
-        _moreBtn,
-        make_separator(),
-        _minBtn,
-        _maxBtn,
-        _closeBtn,
-    ]];
-    stack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    [_hintLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView *caption = [NSStackView stackViewWithViews:@[_nameLabel, _hintLabel]];
+    caption.orientation = NSUserInterfaceLayoutOrientationVertical;
+    caption.alignment = NSLayoutAttributeLeading;
+    caption.spacing = 0;
+    _captionWidth = [caption.widthAnchor constraintEqualToConstant:MIN(200, _nameLabel.intrinsicContentSize.width)];
+    _captionWidth.priority = NSLayoutPriorityDefaultHigh;
+    _captionWidth.active = YES;
+    _pointerBtn = [self icon:@"scope" title:@"Take the Pointer" action:@selector(onPointer:)];
+    _boltBtn = [self icon:@"bolt" title:@"GPU, CPU and memory usage" action:@selector(toggleCard:)];
+    _speakerBtn = [self icon:@"speaker.wave.2" title:@"Guest volume" action:@selector(toggleSound:)];
+    _micBtn = [self icon:@"mic.slash" title:@"Share Mac microphone" action:@selector(toggleMic:)];
+    _cameraBtn = [self icon:@"video.slash" title:@"Share Mac camera" action:@selector(toggleCamera:)];
+    _moreBtn = [self icon:@"ellipsis" title:@"More" action:@selector(onMore:)];
+    NSStackView *stack = [NSStackView stackViewWithViews:@[lights, caption, _pointerBtn, _boltBtn, _speakerBtn, _micBtn, _cameraBtn, _moreBtn]];
+    stack.spacing = 5;
+    stack.edgeInsets = NSEdgeInsetsMake(0, 12, 0, 12);
     stack.alignment = NSLayoutAttributeCenterY;
-    stack.spacing = 5.0;
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-    [self addSubview:stack];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [self.heightAnchor constraintEqualToConstant:40.0],
-        [_nameLabel.widthAnchor constraintLessThanOrEqualToConstant:180.0],
-        [stack.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:12.0],
-        [stack.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-8.0],
-        [stack.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
-    ]];
+    stack.detachesHiddenViews = NO;
+    self.contentView = stack;
     return self;
 }
 
 - (void)setMachineTitle:(NSString *)title {
     _nameLabel.stringValue = (title && title.length > 0) ? title : @"Screen";
+    [self refreshHint];
 }
 
 - (void)refreshHint {
-    if (_pointerTaken) {
-        _hintLabel.stringValue = [NSString stringWithFormat:@"Pointer locked · tap ⌃⌥"];
-        _hintBox.layer.backgroundColor = [NSColor.controlAccentColor colorWithAlphaComponent:0.85].CGColor;
-        [_pointerBtn setSymbol:@"cursorarrow.click.2" pointSize:12.5];
-        _pointerBtn.toolTip = @"Give the Pointer Back";
-    } else if (_captured) {
-        _hintLabel.stringValue = [NSString stringWithFormat:@"Captured in %@ · tap ⌃⌥", _systemName ?: @"machine"];
-        _hintBox.layer.backgroundColor = [NSColor.controlAccentColor colorWithAlphaComponent:0.85].CGColor;
-        [_pointerBtn setSymbol:@"cursorarrow" pointSize:12.5];
-        _pointerBtn.toolTip = @"Take the Pointer";
-    } else {
-        _hintLabel.stringValue = @"Click to focus · ⌃⌥ releases";
-        _hintBox.layer.backgroundColor = [NSColor colorWithWhite:1.0 alpha:0.08].CGColor;
-        [_pointerBtn setSymbol:@"cursorarrow" pointSize:12.5];
-        _pointerBtn.toolTip = @"Take the Pointer";
-    }
+    _hintLabel.stringValue = _pointerTaken ? @"Pointer locked · ⌃⌥ releases" :
+        _captured ? @"Keyboard captured · ⌃⌥ releases" : self.window.subtitle ?: @"";
+    [self layoutPanels];
+    _pointerBtn.toolTip = _pointerTaken ? @"Give the Pointer Back" : @"Take the Pointer";
+    _pointerBtn.accessibilityLabel = _pointerBtn.toolTip;
 }
 
 - (void)setCaptureCaptured:(BOOL)captured pointerTaken:(BOOL)pointerTaken systemName:(NSString *)sys {
     _captured = captured;
     _pointerTaken = pointerTaken;
-    if (sys && sys.length > 0) _systemName = sys;
+    (void)sys;
+    if (_pointerTaken) [self dismiss];
     [self refreshHint];
 }
 
-- (void)setHasInput:(BOOL)hasInput pointerTaken:(BOOL)pointerTaken running:(BOOL)running hideBar:(BOOL)hideBar statsOn:(BOOL)statsOn hasPicture:(BOOL)hasPicture {
+- (void)setHasInput:(BOOL)hasInput pointerTaken:(BOOL)pointerTaken running:(BOOL)running statsOn:(BOOL)statsOn sound:(BOOL)sound {
     _hasInput = hasInput;
     _pointerTaken = pointerTaken;
     _running = running;
-    _hideBar = hideBar;
     _statsOn = statsOn;
-    _hasPicture = hasPicture;
+    _speakerBtn.enabled = sound;
     _pointerBtn.enabled = hasInput;
+    _micBtn.enabled = !self.micPending && (hasInput || self.micEnabled);
+    _cameraBtn.enabled = !self.cameraPending && (hasInput || self.cameraEnabled);
     [self refreshHint];
-    [self applyVisibility];
+    if (_pointerTaken) [self dismiss];
 }
 
 - (void)updateSendKeyTitles:(NSArray<NSString *> *)titles {
@@ -247,108 +211,193 @@ static NSView *make_separator(void) {
 
 - (void)setFullscreen:(BOOL)fullscreen {
     _isFullscreen = fullscreen;
-    [_fullscreenBtn setSymbol:(fullscreen ? @"arrow.down.right.and.arrow.up.left" : @"arrow.up.left.and.arrow.down.right") pointSize:12.5];
     _fullscreenBtn.toolTip = fullscreen ? @"Exit Full Screen" : @"Full Screen";
-    _minBtn.hidden = fullscreen;
-    _maxBtn.hidden = fullscreen;
-    [self applyVisibility];
-}
-
-- (BOOL)autoHideActive {
-    return (_hideBar || _isFullscreen) && _hasPicture;
-}
-
-- (void)applyVisibility {
-    BOOL shouldShow = ![self autoHideActive] || _menuOpen || _summoned;
-    if (shouldShow == _shownState && ((shouldShow && !self.hidden) || (!shouldShow && self.hidden))) {
-        return;
-    }
-    _shownState = shouldShow;
-    if (shouldShow) self.hidden = NO;
-    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
-        ctx.duration = 0.15;
-        self.animator.alphaValue = shouldShow ? 1.0 : 0.0;
-    } completionHandler:^{
-        if (!self.shownState) self.hidden = YES;
-    }];
+    _fullscreenBtn.accessibilityLabel = _fullscreenBtn.toolTip;
+    _minBtn.toolTip = fullscreen ? @"Hide Viewer" : @"Minimize";
+    _minBtn.accessibilityLabel = _minBtn.toolTip;
 }
 
 - (void)invalidateTimers {
     [_restTimer invalidate];
     _restTimer = nil;
-    [_leaveTimer invalidate];
-    _leaveTimer = nil;
 }
 
-- (void)updatePointerY:(CGFloat)viewY inside:(BOOL)inside pointerLocked:(BOOL)locked {
-    if (![self autoHideActive] || locked) {
-        [self invalidateTimers];
-        if (_summoned) {
-            _summoned = NO;
-            [self applyVisibility];
-        }
-        return;
-    }
-    if (!inside) {
-        [_restTimer invalidate];
-        _restTimer = nil;
-        if (_summoned && !_menuOpen && !_leaveTimer) {
-            __weak GHPillView *weak = self;
-            _leaveTimer = [NSTimer scheduledTimerWithTimeInterval:0.6 repeats:NO block:^(NSTimer *t) {
-                (void)t;
-                GHPillView *s = weak;
-                if (!s) return;
-                s.leaveTimer = nil;
-                s.summoned = NO;
-                [s applyVisibility];
-            }];
-        }
-        return;
-    }
-
-    [_leaveTimer invalidate];
-    _leaveTimer = nil;
-    CGFloat triggerEdge = _isFullscreen ? 2.0 : 16.0;
-    CGFloat pillBottom = NSMaxY(self.frame) + 16.0;
-    if (viewY <= triggerEdge) {
-        if (!_summoned) {
-            if (_isFullscreen) {
-                _summoned = YES;
-                [self applyVisibility];
-            } else if (!_restTimer) {
-                __weak GHPillView *weak = self;
-                _restTimer = [NSTimer scheduledTimerWithTimeInterval:0.3 repeats:NO block:^(NSTimer *t) {
-                    (void)t;
-                    GHPillView *s = weak;
-                    if (!s) return;
-                    s.restTimer = nil;
-                    s.summoned = YES;
-                    [s applyVisibility];
-                }];
-            }
-        }
-    } else if (_summoned && viewY > pillBottom && !_menuOpen) {
-        [_restTimer invalidate];
-        _restTimer = nil;
-        _summoned = NO;
-        [self applyVisibility];
-    } else if (viewY > pillBottom) {
-        [_restTimer invalidate];
-        _restTimer = nil;
-    }
+- (void)dismiss {
+    [self invalidateTimers];
+    self.hidden = YES;
+    if (_soundPanel && !_soundPanel.hidden) [self toggleSound:nil];
 }
 
-- (BOOL)containsWindowPoint:(NSPoint)viewPt {
-    return !self.hidden && self.alphaValue > 0.05 && NSPointInRect(viewPt, self.frame);
+- (BOOL)inRevealArea:(NSPoint)p {
+    CGFloat w = NSWidth(self.superview.bounds);
+    return p.y >= 0 && p.y <= 64 && p.x >= w / 3 && p.x <= 2 * w / 3;
+}
+
+- (void)updatePointer:(NSPoint)p inside:(BOOL)inside pointerLocked:(BOOL)locked {
+    if (locked || !self.window.keyWindow || self.window.attachedSheet) { [self dismiss]; return; }
+    if (_menuOpen || (!self.hidden && inside &&
+        (NSPointInRect(p, NSInsetRect(self.frame, -16, -10)) ||
+         (!_soundPanel.hidden && NSPointInRect(p, NSInsetRect(_soundPanel.frame, -6, -6)))))) return;
+    if (!inside || ![self inRevealArea:p]) { [self dismiss]; return; }
+    if (!self.hidden || _restTimer || NSEvent.pressedMouseButtons != 0) return;
+    __weak GHPillView *weak = self;
+    _restTimer = [NSTimer scheduledTimerWithTimeInterval:0.30 repeats:NO block:^(NSTimer *timer) {
+        (void)timer;
+        GHPillView *s = weak;
+        s.restTimer = nil;
+        NSWindow *win = s.window;
+        if (!win.keyWindow || win.attachedSheet || NSEvent.pressedMouseButtons != 0 || s.pointerTaken) return;
+        NSPoint location = [s.superview convertPoint:win.mouseLocationOutsideOfEventStream fromView:nil];
+        if ([s inRevealArea:location]) s.hidden = NO;
+    }];
+}
+
+- (BOOL)containsWindowPoint:(NSPoint)p {
+    return !_pointerTaken && ((!self.hidden && NSPointInRect(p, self.frame)) ||
+        (!_soundPanel.hidden && NSPointInRect(p, _soundPanel.frame)) ||
+        (!_card.hidden && NSPointInRect(p, _card.frame)));
+}
+
+- (NSView *)hitTest:(NSPoint)point {
+    NSView *hit = [super hitTest:point];
+    if (!hit) return nil;
+    for (NSView *v = hit; v && v != self; v = v.superview) {
+        if ([v isKindOfClass:NSButton.class]) return v;
+    }
+    return self;
+}
+
+- (void)installPanelsInView:(NSView *)view {
+    __weak GHPillView *weak = self;
+    _card = [[GHResourceCard alloc] initWithClose:^{ [weak toggleCard:nil]; }];
+    [view addSubview:_card positioned:NSWindowBelow relativeTo:self];
+    _soundPanel = [[NSGlassEffectView alloc] initWithFrame:NSZeroRect];
+    _soundPanel.cornerRadius = 14;
+    _soundPanel.hidden = YES;
+    NSView *body = [[NSView alloc] initWithFrame:NSZeroRect];
+    _soundPanel.contentView = body;
+    _muteBtn = [self icon:@"speaker.wave.2.fill" title:@"Mute VM sound" action:@selector(toggleMute:)];
+    _slider = [NSSlider sliderWithValue:255 minValue:0 maxValue:255 target:self action:@selector(setGain:)];
+    _slider.translatesAutoresizingMaskIntoConstraints = NO;
+    _slider.accessibilityLabel = @"VM playback volume";
+    _slider.numberOfTickMarks = 0;
+    _slider.continuous = YES;
+    _slider.refusesFirstResponder = YES;
+    _soundNotice = [NSTextField labelWithString:@"Connecting to VM sound…"];
+    _soundNotice.font = [NSFont systemFontOfSize:11];
+    _soundNotice.lineBreakMode = NSLineBreakByWordWrapping;
+    _soundNotice.maximumNumberOfLines = 3;
+    _soundNotice.translatesAutoresizingMaskIntoConstraints = NO;
+    _retryBtn = [NSButton buttonWithTitle:@"Retry" target:self action:@selector(retryOutput:)];
+    _retryBtn.bezelStyle = NSBezelStyleAccessoryBarAction;
+    _retryBtn.refusesFirstResponder = YES;
+    _retryBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    for (NSView *child in @[_muteBtn, _slider, _soundNotice, _retryBtn]) [body addSubview:child];
+    [NSLayoutConstraint activateConstraints:@[
+        [_muteBtn.leadingAnchor constraintEqualToAnchor:body.leadingAnchor constant:10],
+        [_muteBtn.centerYAnchor constraintEqualToAnchor:body.centerYAnchor],
+        [_slider.leadingAnchor constraintEqualToAnchor:_muteBtn.trailingAnchor constant:8],
+        [_slider.trailingAnchor constraintEqualToAnchor:body.trailingAnchor constant:-10],
+        [_slider.centerYAnchor constraintEqualToAnchor:body.centerYAnchor],
+        [_soundNotice.leadingAnchor constraintEqualToAnchor:body.leadingAnchor constant:10],
+        [_soundNotice.trailingAnchor constraintEqualToAnchor:_retryBtn.leadingAnchor constant:-6],
+        [_soundNotice.centerYAnchor constraintEqualToAnchor:body.centerYAnchor],
+        [_retryBtn.trailingAnchor constraintEqualToAnchor:body.trailingAnchor constant:-8],
+        [_retryBtn.centerYAnchor constraintEqualToAnchor:body.centerYAnchor],
+    ]];
+    [self setOutputLevel:-1 muted:NO notice:nil];
+    [view addSubview:_soundPanel positioned:NSWindowAbove relativeTo:self];
+}
+
+- (void)layoutPanels {
+    // At small widths only the caption truncates. The fixed controls keep their hit areas.
+    CGFloat screen = NSWidth(self.superview.bounds);
+    CGFloat desired = MIN(200, MAX(_nameLabel.intrinsicContentSize.width, _hintLabel.intrinsicContentSize.width));
+    CGFloat caption = MIN(desired, MAX(0, screen - 289));
+    if (_captionWidth.constant != caption) _captionWidth.constant = caption;
+    CGFloat capsuleWidth = MIN(screen, 269 + caption);
+    self.frame = NSMakeRect(round((screen - capsuleWidth) / 2), 8, capsuleWidth, 40);
+    [_card layoutInScreen];
+    NSRect speaker = [_speakerBtn convertRect:_speakerBtn.bounds toView:self.superview];
+    CGFloat width = MIN(196, NSWidth(self.superview.bounds));
+    CGFloat x = MAX(0, MIN(NSMidX(speaker) - width / 2, NSWidth(self.superview.bounds) - width));
+    _soundPanel.frame = NSMakeRect(x, NSMaxY(self.frame) + 4, width, _soundNotice.hidden ? 44 : 60);
+}
+
+- (void)toggleCard:(id)sender {
+    (void)sender;
+    _card.hidden = !_card.hidden;
+    [_boltBtn setSymbol:_card.hidden ? @"bolt" : @"bolt.fill" pointSize:12.5];
+    if (_cb.on_resources_visible) _cb.on_resources_visible(_cb.ctx, !_card.hidden);
+    [self layoutPanels];
+}
+
+- (void)setReadings:(NSArray<NSString *> *)values fps:(int)fps { [_card setReadings:values fps:fps]; }
+
+- (void)toggleSound:(id)sender {
+    (void)sender;
+    _soundPanel.hidden = !_soundPanel.hidden;
+    if (!_soundPanel.hidden) [self setOutputLevel:-1 muted:NO notice:nil];
+    [self layoutPanels];
+    if (_cb.on_volume_panel) _cb.on_volume_panel(_cb.ctx, !_soundPanel.hidden);
+}
+
+- (void)setOutputLevel:(int)level muted:(BOOL)muted notice:(NSString *)notice {
+    _muted = muted;
+    _muteBtn.hidden = level < 0;
+    _slider.hidden = level < 0;
+    _soundNotice.hidden = level >= 0;
+    _retryBtn.hidden = level >= 0 || !notice.length;
+    _soundNotice.stringValue = notice.length ? notice : @"Connecting to VM sound…";
+    if (level >= 0) {
+        _slider.integerValue = level;
+        _muteBtn.toolTip = muted ? @"Unmute VM sound" : @"Mute VM sound";
+        _muteBtn.accessibilityLabel = _muteBtn.toolTip;
+        [(GHPillIconButton *)_muteBtn setSymbol:muted ? @"speaker.slash.fill" : @"speaker.wave.2.fill" pointSize:12.5];
+    }
+    [self layoutPanels];
+}
+
+- (void)retryOutput:(id)sender { (void)sender; if (_cb.on_output_retry) _cb.on_output_retry(_cb.ctx); }
+- (void)setGain:(id)sender {
+    (void)sender;
+    if (_cb.on_output_gain) _cb.on_output_gain(_cb.ctx, (int)_slider.integerValue, _muted);
+}
+- (void)toggleMute:(id)sender { _muted = !_muted; [self setGain:sender]; }
+- (void)toggleMic:(id)sender { (void)sender; if (_cb.on_capture_device) _cb.on_capture_device(_cb.ctx, false); }
+- (void)toggleCamera:(id)sender { (void)sender; if (_cb.on_capture_device) _cb.on_capture_device(_cb.ctx, true); }
+
+- (void)setMediaCamera:(BOOL)camera enabled:(BOOL)enabled pending:(BOOL)pending notice:(NSString *)notice {
+    GHPillIconButton *btn = camera ? _cameraBtn : _micBtn;
+    if (camera) { _cameraEnabled = enabled; _cameraPending = pending; }
+    else { _micEnabled = enabled; _micPending = pending; }
+    NSString *name = camera ? @"camera" : @"microphone";
+    NSString *title = [NSString stringWithFormat:enabled ? @"Stop sharing %@" : @"Share Mac %@", name];
+    btn.accessibilityLabel = title;
+    btn.accessibilityValue = enabled ? @"On" : @"Off";
+    if (notice.length && !pending && ![btn.accessibilityHelp isEqualToString:notice] && self.window && !self.window.attachedSheet) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = camera ? @"Camera sharing" : @"Microphone sharing";
+        alert.informativeText = notice;
+        [alert beginSheetModalForWindow:self.window completionHandler:nil];
+    }
+    btn.accessibilityHelp = notice;
+    btn.toolTip = notice.length ? [NSString stringWithFormat:@"%@ — %@", title, notice] : title;
+    [btn setSymbol:camera ? (enabled ? @"video.fill" : @"video.slash") : (enabled ? @"mic.fill" : @"mic.slash")
+         pointSize:12.5];
+    btn.contentTintColor = enabled ? NSColor.systemGreenColor : NSColor.labelColor;
+    btn.enabled = !pending && (_hasInput || enabled);
 }
 
 - (void)onPointer:(id)sender { (void)sender; if (_cb.on_toggle_pointer) _cb.on_toggle_pointer(_cb.ctx); }
-- (void)onFullscreen:(id)sender { (void)sender; [self.window toggleFullScreen:nil]; }
-- (void)onMinimize:(id)sender { (void)sender; [self.window miniaturize:nil]; }
-- (void)onMaximize:(id)sender { (void)sender; [self.window zoom:nil]; }
+- (void)toggleFullscreen { GHToggleFullscreen(self.window, [self.preferences stringForKey:@"fullscreenMonitor"]); }
+- (void)onFullscreen:(id)sender { (void)sender; [self toggleFullscreen]; }
+- (void)selectDisplay:(NSMenuItem *)item {
+    [self.preferences setObject:item.representedObject forKey:@"fullscreenMonitor"];
+}
+- (void)onMinimize:(id)sender { (void)sender; if (_isFullscreen) [NSApp hide:nil]; else [self.window miniaturize:nil]; }
 - (void)onClose:(id)sender { (void)sender; [self.window performClose:nil]; }
 - (void)onToggleStats:(id)sender { (void)sender; if (_cb.on_toggle_stats) _cb.on_toggle_stats(_cb.ctx); }
-- (void)onToggleHideBar:(id)sender { (void)sender; if (_cb.on_toggle_hide_bar) _cb.on_toggle_hide_bar(_cb.ctx); }
 - (void)onShutDown:(id)sender { (void)sender; if (_cb.on_shut_down) _cb.on_shut_down(_cb.ctx); }
 
 - (void)onSendKeyItem:(NSMenuItem *)item {
@@ -377,15 +426,23 @@ static NSView *make_separator(void) {
     }
     [menu addItem:sendRoot];
 
+    NSMenuItem *displayRoot = [[NSMenuItem alloc] initWithTitle:@"Full Screen Display" action:nil keyEquivalent:@""];
+    displayRoot.submenu = [[NSMenu alloc] initWithTitle:displayRoot.title];
+    NSString *preferred = [self.preferences stringForKey:@"fullscreenMonitor"] ?: @"";
+    NSMutableArray *names = [NSMutableArray arrayWithObject:@""];
+    for (NSScreen *screen in NSScreen.screens) [names addObject:screen.localizedName];
+    for (NSString *name in names) {
+        NSMenuItem *item = [displayRoot.submenu addItemWithTitle:name.length ? name : @"Current Display"
+                                                         action:@selector(selectDisplay:) keyEquivalent:@""];
+        item.target = self;
+        item.representedObject = name;
+        item.state = [preferred isEqualToString:name] ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    [menu addItem:displayRoot];
     NSMenuItem *statsItem = [[NSMenuItem alloc] initWithTitle:@"Performance Overlay" action:@selector(onToggleStats:) keyEquivalent:@""];
     statsItem.target = self;
     statsItem.state = _statsOn ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:statsItem];
-
-    NSMenuItem *hideItem = [[NSMenuItem alloc] initWithTitle:@"Hide the Bar" action:@selector(onToggleHideBar:) keyEquivalent:@""];
-    hideItem.target = self;
-    hideItem.state = _hideBar ? NSControlStateValueOn : NSControlStateValueOff;
-    [menu addItem:hideItem];
 
     [menu addItem:[NSMenuItem separatorItem]];
 
@@ -395,14 +452,14 @@ static NSView *make_separator(void) {
     [menu addItem:shutItem];
 
     _menuOpen = YES;
-    [self applyVisibility];
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(_moreBtn.bounds) + 6.0) inView:_moreBtn];
 }
 
 - (void)menuDidClose:(NSMenu *)menu {
     (void)menu;
     _menuOpen = NO;
-    [self applyVisibility];
+    NSPoint p = [self.superview convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
+    [self updatePointer:p inside:NSPointInRect(p, self.superview.bounds) pointerLocked:_pointerTaken];
 }
 
 - (void)mouseDown:(NSEvent *)event {
@@ -416,3 +473,17 @@ static NSView *make_separator(void) {
 - (void)rightMouseDown:(NSEvent *)event { (void)event; }
 - (void)rightMouseUp:(NSEvent *)event { (void)event; }
 @end
+
+void gh_screen_ui_set_media_state(GHScreenUI *ui, bool camera, bool enabled, bool pending, const char *notice) {
+    if (!ui) return;
+    GHScreenView *v = ui->view;
+    NSString *msg = notice ? [NSString stringWithUTF8String:notice] : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{ [v.pillView setMediaCamera:camera enabled:enabled pending:pending notice:msg]; });
+}
+
+void gh_screen_ui_set_volume(GHScreenUI *ui, int level, bool muted, const char *notice) {
+    if (!ui) return;
+    GHScreenView *v = ui->view;
+    NSString *msg = notice ? [NSString stringWithUTF8String:notice] : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{ [v.pillView setOutputLevel:level muted:muted notice:msg]; });
+}

@@ -115,6 +115,9 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         # The icon: Resources/Assets.xcassets, drawn from Icon/ by Icon/make-icon.swift.
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_FILE: AudioUsage.plist
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Guesthouse shares the Mac microphone with this virtual machine when you turn on its microphone.
+        INFOPLIST_KEY_NSCameraUsageDescription: Guesthouse shares the Mac camera with this virtual machine when you turn on its camera.
         INFOPLIST_KEY_CFBundleDisplayName: Guesthouse
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
         INFOPLIST_KEY_NSHumanReadableCopyright: Copyright (C) 2026 RUXN LLC and contributors. GPL-2.0-or-later.

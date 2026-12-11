@@ -28,15 +28,30 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)clear;
 @end
 
-@interface GHPillView : NSView
+void GHToggleFullscreen(NSWindow *window, NSString * _Nullable monitor);
+
+@interface GHResourceCard : NSGlassEffectView
+- (instancetype)initWithClose:(void (^)(void))close;
+- (void)layoutInScreen;
+- (void)setReadings:(NSArray<NSString *> *)values fps:(int)fps;
+@end
+
+@interface GHPillView : NSGlassEffectView
+@property (nonatomic, strong) NSUserDefaults *preferences;
+- (void)toggleFullscreen;
 @property (nonatomic, assign) GHScreenCallbacks cb;
 - (instancetype)initWithTitle:(nullable NSString *)title callbacks:(GHScreenCallbacks)cb;
 - (void)setMachineTitle:(nullable NSString *)title;
 - (void)setCaptureCaptured:(BOOL)captured pointerTaken:(BOOL)pointerTaken systemName:(nullable NSString *)sys;
-- (void)setHasInput:(BOOL)hasInput pointerTaken:(BOOL)pointerTaken running:(BOOL)running hideBar:(BOOL)hideBar statsOn:(BOOL)statsOn hasPicture:(BOOL)hasPicture;
+- (void)setHasInput:(BOOL)hasInput pointerTaken:(BOOL)pointerTaken running:(BOOL)running statsOn:(BOOL)statsOn sound:(BOOL)sound;
 - (void)updateSendKeyTitles:(nullable NSArray<NSString *> *)titles;
 - (void)setFullscreen:(BOOL)fullscreen;
-- (void)updatePointerY:(CGFloat)viewY inside:(BOOL)inside pointerLocked:(BOOL)locked;
+- (void)installPanelsInView:(NSView *)view;
+- (void)layoutPanels;
+- (void)setMediaCamera:(BOOL)camera enabled:(BOOL)enabled pending:(BOOL)pending notice:(nullable NSString *)notice;
+- (void)setOutputLevel:(int)level muted:(BOOL)muted notice:(nullable NSString *)notice;
+- (void)setReadings:(NSArray<NSString *> *)values fps:(int)fps;
+- (void)updatePointer:(NSPoint)point inside:(BOOL)inside pointerLocked:(BOOL)locked;
 - (BOOL)containsWindowPoint:(NSPoint)viewPt;
 - (void)invalidateTimers;
 @end

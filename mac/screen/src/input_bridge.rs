@@ -328,11 +328,9 @@ impl InputState {
         let _ = ui;
     }
 
-    pub fn sync_toolbar(&self, ui: GHScreenUIPtr, machine_id: &str, running: bool, has_picture: bool) {
+    pub fn sync_toolbar(&self, ui: GHScreenUIPtr, running: bool, sound: bool) {
         let suite = ScreenPrefs::shared_suite().map(cstr);
         let sp = suite.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
-        let hide_bar =
-            unsafe { gh_screen_prefs_bool(sp, cstr(&ScreenPrefs::hide_bar_key(machine_id)).as_ptr(), false) };
         let stats_on =
             unsafe { gh_screen_prefs_bool(sp, cstr(ScreenPrefs::SHOW_STATISTICS_KEY).as_ptr(), false) };
         unsafe {
@@ -341,9 +339,8 @@ impl InputState {
                 self.conn.is_some(),
                 self.pointer_taken,
                 running,
-                hide_bar,
                 stats_on,
-                has_picture,
+                sound,
             )
         };
     }

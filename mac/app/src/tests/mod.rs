@@ -144,7 +144,6 @@ fn prefs_sync_writes_exact_screen_prefs_keys() {
         follows_window: false,
         sharp: false,
         opens_fullscreen: true,
-        hide_bar: true,
         fixed_resolution: "2560x1440".into(),
         fixed_refresh_hz: 120,
     };

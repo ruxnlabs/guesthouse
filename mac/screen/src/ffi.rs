@@ -72,11 +72,15 @@ pub struct GHScreenCallbacks {
     pub on_release_leaving: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_send_keys_index: Option<unsafe extern "C" fn(*mut c_void, c_int)>,
     pub on_shut_down: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub on_resources_visible: Option<unsafe extern "C" fn(*mut c_void, bool)>,
     pub on_toggle_stats: Option<unsafe extern "C" fn(*mut c_void)>,
-    pub on_toggle_hide_bar: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_start_machine: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_report_problem: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_open_preferences: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub on_capture_device: Option<unsafe extern "C" fn(*mut c_void, bool)>,
+    pub on_volume_panel: Option<unsafe extern "C" fn(*mut c_void, bool)>,
+    pub on_output_gain: Option<unsafe extern "C" fn(*mut c_void, c_int, bool)>,
+    pub on_output_retry: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_will_terminate: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
@@ -109,9 +113,18 @@ unsafe extern "C" {
     pub fn gh_screen_ui_create(
         title: *const c_char,
         subtitle: *const c_char,
+        defaults_suite: *const c_char,
         cb: GHScreenCallbacks,
     ) -> GHScreenUIPtr;
     pub fn gh_screen_ui_destroy(ui: GHScreenUIPtr);
+    pub fn gh_screen_ui_set_media_state(
+        ui: GHScreenUIPtr,
+        camera: bool,
+        enabled: bool,
+        pending: bool,
+        notice: *const c_char,
+    );
+    pub fn gh_screen_ui_set_volume(ui: GHScreenUIPtr, level: c_int, muted: bool, notice: *const c_char);
     pub fn gh_screen_ui_set_title_subtitle(ui: GHScreenUIPtr, title: *const c_char, subtitle: *const c_char);
     pub fn gh_screen_ui_set_empty(
         ui: GHScreenUIPtr,
@@ -129,14 +142,23 @@ unsafe extern "C" {
     pub fn gh_screen_ui_set_pointer_note(ui: GHScreenUIPtr, note_or_null: *const c_char);
     pub fn gh_screen_ui_set_viewer_pill(ui: GHScreenUIPtr, text_or_null: *const c_char);
     pub fn gh_screen_ui_set_stats(ui: GHScreenUIPtr, visible: bool, text_or_empty: *const c_char);
+    pub fn gh_screen_ui_set_resource_readings(
+        ui: GHScreenUIPtr,
+        mac_gpu: *const c_char,
+        guest_gpu: *const c_char,
+        mac_cpu: *const c_char,
+        guest_cpu: *const c_char,
+        mac_ram: *const c_char,
+        guest_ram: *const c_char,
+        fps: c_int,
+    );
     pub fn gh_screen_ui_set_toolbar_state(
         ui: GHScreenUIPtr,
         has_input: bool,
         pointer_taken: bool,
         running: bool,
-        hide_bar: bool,
         stats_on: bool,
-        has_picture: bool,
+        sound: bool,
     );
     pub fn gh_screen_ui_set_send_keys(ui: GHScreenUIPtr, titles_tsv: *const c_char);
     pub fn gh_screen_ui_wake_display_link(ui: GHScreenUIPtr);

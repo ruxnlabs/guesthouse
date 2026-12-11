@@ -108,14 +108,6 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DisplayArea) {
                 true,
             ),
             switch_row(
-                DisplaySwitch::HideBar,
-                "Auto-Hide Top Bar",
-                "Hide viewer toolbar unless pointer rests near the top edge",
-                "",
-                sp.hide_bar,
-                true,
-            ),
-            switch_row(
                 DisplaySwitch::Overlay,
                 "Show Screen Statistics",
                 "Display FPS, resolution, and transport status in viewer",

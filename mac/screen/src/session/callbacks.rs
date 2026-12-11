@@ -476,8 +476,7 @@ pub unsafe extern "C" fn cb_toggle_pointer(ctx: *mut c_void) {
             }
         });
     }
-    let showing = s.frames.lock().unwrap().showing;
-    inp.sync_toolbar(s.ui, &s.machine.id, s.status.lock().unwrap().state == "running", showing);
+    inp.sync_toolbar(s.ui, s.status.lock().unwrap().state == "running", s.machine.sound);
 }
 
 pub unsafe extern "C" fn cb_pointer_inside(ctx: *mut c_void, inside: bool, x: c_double, y: c_double) {
@@ -579,6 +578,12 @@ pub unsafe extern "C" fn cb_shut_down(ctx: *mut c_void) {
     });
 }
 
+pub unsafe extern "C" fn cb_resources_visible(ctx: *mut c_void, visible: bool) {
+    if let Some(s) = unsafe { weak_session(ctx) } {
+        s.resources.lock().unwrap().set_visible(visible);
+    }
+}
+
 pub unsafe extern "C" fn cb_toggle_stats(ctx: *mut c_void) {
     let Some(s) = (unsafe { weak_session(ctx) }) else { return };
     let suite = ScreenPrefs::shared_suite().map(cstr);
@@ -587,16 +592,6 @@ pub unsafe extern "C" fn cb_toggle_stats(ctx: *mut c_void) {
     let next = !unsafe { gh_screen_prefs_bool(sp, key.as_ptr(), false) };
     unsafe { gh_screen_prefs_set_bool(sp, key.as_ptr(), next) };
     s.on_second_tick();
-    s.refresh_ui();
-}
-
-pub unsafe extern "C" fn cb_toggle_hide_bar(ctx: *mut c_void) {
-    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
-    let suite = ScreenPrefs::shared_suite().map(cstr);
-    let sp = suite.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
-    let key = cstr(&ScreenPrefs::hide_bar_key(&s.machine.id));
-    let next = !unsafe { gh_screen_prefs_bool(sp, key.as_ptr(), false) };
-    unsafe { gh_screen_prefs_set_bool(sp, key.as_ptr(), next) };
     s.refresh_ui();
 }
 
@@ -613,6 +608,32 @@ pub unsafe extern "C" fn cb_start_machine(ctx: *mut c_void) {
 pub unsafe extern "C" fn cb_report_problem(ctx: *mut c_void) {
     let Some(s) = (unsafe { weak_session(ctx) }) else { return };
     let _ = open_main_app_or_start(&s.agent, &s.machine.id);
+}
+
+pub unsafe extern "C" fn cb_capture_device(ctx: *mut c_void, camera: bool) {
+    if let Some(s) = unsafe { weak_session(ctx) } {
+        s.media.toggle_capture(camera, s.ui);
+    }
+}
+
+pub unsafe extern "C" fn cb_volume_panel(ctx: *mut c_void, visible: bool) {
+    if let Some(s) = unsafe { weak_session(ctx) } {
+        s.media.panel(visible);
+    }
+}
+
+pub unsafe extern "C" fn cb_output_gain(ctx: *mut c_void, level: c_int, muted: bool) {
+    if let Some(s) = unsafe { weak_session(ctx) }
+        && let Ok(gain) = u8::try_from(level)
+    {
+        s.media.set_gain(gain, muted);
+    }
+}
+
+pub unsafe extern "C" fn cb_output_retry(ctx: *mut c_void) {
+    if let Some(s) = unsafe { weak_session(ctx) } {
+        s.media.panel(true);
+    }
 }
 
 pub unsafe extern "C" fn cb_will_terminate(ctx: *mut c_void) {
