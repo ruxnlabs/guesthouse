@@ -4,7 +4,7 @@
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use guesthouse_core::driver_update::{self, offer::Action as DriverAction};
+use guesthouse_core::driver_update;
 use guesthouse_core::install::{fetch::CurlTransport, stick};
 use guesthouse_core::{create, guest_graphics, store};
 use guesthouse_ui::areas::display::{DisplayAction, DisplayChoice, DisplayField, DisplaySwitch};
@@ -67,45 +67,41 @@ pub fn act(app: &mut App, action: DisplayAction) {
         DisplayAction::Toggle(sw) => toggle(app, &id, sw),
         DisplayAction::Choose(choice, idx) => choose(app, &id, entry.is_busy(), choice, idx),
         DisplayAction::InstallDriver => {
+            let Some(info) = app.driver_cache.get(&id) else { return };
+            let Some(action) = info.action else { return };
+            if entry.is_busy()
+                || !app.agent_connected
+                || app.driver_checks.preparing.is_some()
+                || info.disabled_reason.is_some()
+            {
+                return;
+            }
+            let displayed_advice = info.host_advice.clone();
+            let host = app.shell.bundle_info().version;
+            app.driver_checks.preparing = Some(id.clone());
             let support = app.support_dir.clone();
-            let machines_dir = app.machines_dir();
-            let running = entry.is_running();
+            let run_dir = store::run_folder(&app.machines_dir(), &id);
             let folder = std::path::PathBuf::from(&entry.machine.folder);
-            let run_dir = store::run_folder(&machines_dir, &id);
             let tx = app.tx.clone();
-            thread::Builder::new()
-                .name("driver-update".into())
-                .spawn(move || {
-                    let dm =
-                        driver_update::Machine { support: &support, folder: &folder, run_folder: &run_dir };
-                    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                    let res = driver_update::ask(
-                        &dm,
-                        DriverAction::Update,
-                        running,
-                        &mut CurlTransport,
-                        now,
-                        &mut stick::make,
-                    )
-                    .or_else(|_| {
-                        driver_update::ask(
-                            &dm,
-                            DriverAction::Install,
-                            running,
-                            &mut CurlTransport,
-                            now,
-                            &mut stick::make,
-                        )
-                    })
-                    .map(|p| Some(format!("Driver {} queued for next start", p.version)));
-                    let _ = tx.send(AppMsg::JobFinished {
-                        label: "Driver Update".into(),
-                        machine: None,
-                        install_info: None,
-                        result: res,
-                    });
-                })
-                .ok();
+            thread::spawn(move || {
+                let dm = driver_update::Machine { support: &support, folder: &folder, run_folder: &run_dir };
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let result = driver_update::ask_on_mac(
+                    &dm,
+                    action,
+                    driver_update::MacHost { version: &host, displayed_advice: displayed_advice.as_deref() },
+                    &mut CurlTransport,
+                    now,
+                    &mut stick::make,
+                )
+                .map(|p| Some(format!("Driver {} queued for next start", p.version)));
+                let _ = tx.send(AppMsg::JobFinished {
+                    label: "Driver Update".into(),
+                    machine: None,
+                    install_info: None,
+                    result,
+                });
+            });
         }
     }
 }

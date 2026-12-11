@@ -586,7 +586,7 @@ fn try_again_at_the_driver_step_fetches_the_package_again() {
     let mut again = first;
     assert!(again.retry());
     let mut control = Control { now: 200_000, ..Control::default() };
-    let mut site = FakeSite { no_length: true };
+    let mut site = FakeSite { no_length: true, ..Default::default() };
     let second = run_on(&world, Guest::Ubuntu, Source::Download, &mut control, false, Some(again), &mut site);
     assert!(
         second.failure.as_ref().is_none_or(|f| f.code.as_deref() != Some("driver_download")),

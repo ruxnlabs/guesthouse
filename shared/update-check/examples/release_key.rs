@@ -70,7 +70,11 @@ fn sign_driver(path: &str) -> Result<(), String> {
     let purpose = purpose_of(path)?;
     let seed = std::env::var(KEY_VARIABLE).map_err(|_| format!("{KEY_VARIABLE} holds no key."))?;
     let text = std::fs::read_to_string(path).map_err(|e| format!("Cannot read {path}: {e}"))?;
-    let signed = driver_manifest::sign(&text, purpose, &seed)?;
+    let mut manifest: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    if let Some(version) = std::env::var("GUESTHOUSE_MACOS_FEATURES_FROM").ok().filter(|v| !v.is_empty()) {
+        manifest["macos_features_from"] = version.into();
+    }
+    let signed = driver_manifest::sign(&manifest.to_string(), purpose, &seed)?;
     if !driver_manifest::verify(&signed, purpose, signed::RELEASE_KEYS) {
         return Err(format!(
             "The Mac app wouldn't take {path} signed with this key: its public half, {}, isn't one of \

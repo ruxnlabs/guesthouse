@@ -11,6 +11,7 @@
 //! - `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`: the user-mode driver and what
 //!   it draws with (the INF's `[SourceDisksFiles]`), already signed in the catalog. A newer
 //!   package also has `ADDED`'s files (D3D12, Vulkan, OpenGL, and the 32-bit set).
+//! - `guesthouse-kosm-panel.exe`: graphics settings for the guest, installed by the package script.
 //! - `ruxn-driver.cer`: the public certificate the driver is signed with, and nothing private.
 //!
 //! and a manifest, `guesthouse-windows-driver-latest.json`, published beside them:
@@ -91,13 +92,12 @@ pub const REQUIRED: [&str; 9] = [
 ];
 
 /// What the release script ships beyond `REQUIRED`: Direct3D 12, Vulkan and OpenGL for the 64-bit
-/// guest, and the 32-bit set a WoW64 program loads. The INF of a package that has them lists them
-/// in its `[SourceDisksFiles]`, so `pnputil` needs them there. They are not required of a manifest
-/// so that a package published before they existed (nine files, an INF that names only those) is
-/// still fetched, kept and put on the stick. Any file a manifest names is fetched and kept, and
-/// every kept file goes to the guest, so nothing here changes what a newer package delivers.
+/// guest, the 32-bit set a WoW64 program loads, and the Kosmodrom panel. The INF lists the driver
+/// files in its `[SourceDisksFiles]`. The package script installs the panel. These entries are
+/// optional to support older manifests. Any file a manifest names is fetched, kept and put on
+/// the stick.
 /// `release/package.sh`'s `names=` is `REQUIRED` followed by these, which a test holds.
-pub const ADDED: [&str; 12] = [
+pub const ADDED: [&str; 13] = [
     "ruxnd3d12.dll",
     "ruxnvk.dll",
     "ruxnvk_icd.json",
@@ -110,6 +110,7 @@ pub const ADDED: [&str; 12] = [
     "ruxnvk32.dll",
     "ruxnvk32_icd.json",
     "ruxngl32.dll",
+    "guesthouse-kosm-panel.exe",
 ];
 
 /// One guest's package: the manifest it is published under, the folder a fetched one is kept in,
@@ -158,6 +159,7 @@ const PRIVATE_KEY_ENDINGS: [&str; 5] = [".pfx", ".p12", ".pvk", ".key", ".snk"];
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 pub struct Manifest {
     pub version: String,
+    pub macos_features_from: Option<String>,
     pub files: Vec<Entry>,
 }
 
@@ -270,9 +272,19 @@ pub fn fetch_package_of(
     transport: &mut dyn Transport,
     downloads: &Path,
 ) -> Result<PathBuf, FetchError> {
+    fetch_package_checked(package, transport, downloads, |_, _| Ok(()))
+}
+
+pub(crate) fn fetch_package_checked(
+    package: &Package,
+    transport: &mut dyn Transport,
+    downloads: &Path,
+    check: impl FnOnce(&Manifest, &str) -> Result<(), String>,
+) -> Result<PathBuf, FetchError> {
     let text = transport.text(&format!("{}{}", package.base, package.manifest))?;
     let manifest =
         Manifest::parse_signed(package, &text, &transport.release_keys()).map_err(FetchError::new)?;
+    check(&manifest, &text).map_err(FetchError::new)?;
     let folder = folder_of(package, downloads, &manifest.version);
     let parts = folder.join("parts");
     for entry in &manifest.files {

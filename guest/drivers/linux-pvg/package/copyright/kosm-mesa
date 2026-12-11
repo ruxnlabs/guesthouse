@@ -19,6 +19,7 @@ Copyright: 2026 Guesthouse contributors
 License: GPL-2.0-or-later
 
 Files: usr/bin/guesthouse-kosm-panel usr/libexec/guesthouse/* usr/share/applications/* usr/share/polkit-1/actions/*
+ usr/share/icons/hicolor/*/apps/com.ruxn.guesthouse.KosmPanel.png
 Copyright: 2026 Guesthouse contributors
 License: GPL-2.0-or-later
 Comment: guesthouse-kosm-panel (guest/linux/kosm-panel of the repository) is

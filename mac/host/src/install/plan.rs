@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Which guest is being installed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Guest {
     Windows,

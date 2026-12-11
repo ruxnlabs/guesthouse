@@ -131,7 +131,7 @@ pvg_stage_inputs() {
 
 # Usage: pvg_stage_kosm IN HERE KOSM_STAGE KOSM_TREE KOSM_COMMIT KOSM_SOURCE
 # Adds to IN what kosm-mesa is made from: the install of Kosmodrom's Vulkan
-# driver (kosm-stage/opt/kosm-mesa), its package files (tools/kosm-pkg), its
+# driver (kosm-stage/opt/kosm-mesa), its package files and panel icon (tools/kosm-pkg), its
 # Mesa's licences (kosm-licences/) and where it came from (sources-kosm).
 # The install has the driver for x86-64 too (for the programs FEX runs,
 # kosm-pkg/fex) where vm-mesa.sh cross-built it, in
@@ -145,6 +145,7 @@ pvg_stage_kosm() {
 		cp "$PVG_KOSM_X86" "$1/kosm-stage/opt/kosm-mesa/x86_64/lib64/libvulkan_kosmickrisp.so"
 	fi
 	cp -R "$2/kosm-pkg" "$1/tools/"
+	cp "$2/../../../linux/kosm-panel/assets/kosmodrom.png" "$1/tools/kosm-pkg/"
 	git -C "$4" archive "$5" docs/license.rst licenses | tar -x -C "$1/kosm-licences"
 	echo "$6" > "$1/sources-kosm"
 }

@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use super::drivers::CachedDriverInfo;
+use guesthouse_core::install::plan::Guest;
 use guesthouse_core::install::state::InstallInfo;
 use guesthouse_core::security::SecurityStatus;
 use guesthouse_core::telemetry::TelemetrySnapshot;
@@ -12,13 +14,6 @@ use guesthouse_ui::UiAction;
 use crate::agent::AgentEvent;
 use crate::app::updates::UpdateOffer;
 use crate::args::SecondLaunchAsk;
-
-/// Cached per-machine driver status computed off the UI/event thread.
-#[derive(Debug, Clone)]
-pub struct CachedDriverInfo {
-    pub is_current: bool,
-    pub subtitle: String,
-}
 
 /// Every event handled sequentially on the `App` main thread.
 pub enum AppMsg {
@@ -32,6 +27,7 @@ pub enum AppMsg {
     Tick,
     Telemetry(TelemetrySnapshot),
     DriverInfo(HashMap<String, CachedDriverInfo>),
+    DriverChecked(Vec<(Guest, Result<String, String>)>),
     SecurityInfo(HashMap<String, SecurityStatus>),
     Thumbnails(Vec<(String, Vec<u8>)>),
     UpdateChecked(Result<Option<UpdateOffer>, String>),

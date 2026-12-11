@@ -6,8 +6,8 @@ Signs the Windows graphics driver with the test certificate and makes its catalo
 .DESCRIPTION
 Run by .github/workflows/windows-pvg.yml on a Windows runner, in the job that has the certificate, and
 nowhere else. The certificate is a PKCS#12 bundle, base64 in $env:PFX, with its password in
-$env:PFX_PASSWORD. It signs ruxnwddm.sys and ruxnumd.dll in the folder with SHA-256, makes
-ruxnwddm-full.cat over every file there (so after the signing, which changes those two) and signs it
+$env:PFX_PASSWORD. It signs the kernel driver, user-mode drivers and the Kosmodrom panel with SHA-256,
+makes ruxnwddm-full.cat over every file in the folder after signing, and signs the catalog
 with SHA-256 too, and puts the certificate's public half beside them as ruxn-driver.cer. The key
 never leaves this script's temporary folder, which it removes.
 
@@ -15,8 +15,7 @@ The bundle may be made with AES and a SHA-256 MAC, which an older Windows or .NE
 the first read fails, openssl, which the runner has, unpacks it and makes one in the old format.
 
 .PARAMETER Folder
-The folder holding what the build made: ruxnwddm.sys, ruxnumd.dll, ruxnwddm-full.inf and the
-user-mode driver's DLLs.
+The folder holding the driver, its user-mode DLLs, and guesthouse-kosm-panel.exe.
 #>
 param(
     [Parameter(Mandatory = $true)]
@@ -24,7 +23,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$signed = 'ruxnwddm.sys', 'ruxnumd.dll', 'ruxnumd32.dll'
+$signed = 'ruxnwddm.sys', 'ruxnumd.dll', 'ruxnumd32.dll', 'guesthouse-kosm-panel.exe'
 $catalog = Join-Path $Folder 'ruxnwddm-full.cat'
 
 function Get-Signer {
