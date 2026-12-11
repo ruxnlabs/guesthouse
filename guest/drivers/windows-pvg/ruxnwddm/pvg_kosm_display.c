@@ -6,6 +6,7 @@
 // surfaces. Hybrid adapters keep the PVG swap path for RGBA16Float.
 
 #include "pvg_kosm.h"
+#include "kosm_cursor.h"
 
 #define KOSM_REFUSED_RUN	3u
 #define KOSM_CURSOR_GLYPH_BYTES	(KOSM_CURSOR_MOST_SIDE * KOSM_CURSOR_MOST_SIDE * 4u)
@@ -186,9 +187,8 @@ void kosm_display_flush_cursor(RUXNWDDM_ADAPTER *a, RUXNWDDM_PVG *pvg)
 	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
 	struct pvg_display *display = pvg ? pvg->display : NULL;
 	struct kosm_k_cursor rec;
-	BOOLEAN glyph_dirty, show_dirty, pos_dirty, visible;
-	ULONG w, h, hx, hy;
-	INT x, y;
+	BOOLEAN glyph_dirty, show_dirty, pos_dirty;
+	ULONG w, h;
 	KIRQL irql;
 
 	if (!kosm_display_all(a) || !display || !kosm->cursor_glyph.va)
@@ -198,15 +198,12 @@ void kosm_display_flush_cursor(RUXNWDDM_ADAPTER *a, RUXNWDDM_PVG *pvg)
 	KeAcquireSpinLock(&display->cursor_lock, &irql);
 	w = display->cursor_w;
 	h = display->cursor_h;
+	rec = kosm_cursor_record(display->cursor_visible, display->cursor_x, display->cursor_y);
 	glyph_dirty = display->cursor_glyph_dirty && display->cursor_staging &&
-		      w && h && w <= KOSM_CURSOR_MOST_SIDE && h <= KOSM_CURSOR_MOST_SIDE;
+		      kosm_cursor_set_glyph(&rec, w, h, display->cursor_hot_x, display->cursor_hot_y,
+					    (ULONG64)kosm->cursor_glyph.phys.QuadPart);
 	show_dirty = display->cursor_show_dirty;
 	pos_dirty = display->cursor_pos_dirty;
-	hx = display->cursor_hot_x;
-	hy = display->cursor_hot_y;
-	visible = display->cursor_visible;
-	x = display->cursor_x;
-	y = display->cursor_y;
 	if (glyph_dirty) {
 		RtlCopyMemory(kosm->cursor_glyph.va, display->cursor_staging, (SIZE_T)w * h * 4u);
 		display->cursor_glyph_dirty = FALSE;
@@ -220,20 +217,8 @@ void kosm_display_flush_cursor(RUXNWDDM_ADAPTER *a, RUXNWDDM_PVG *pvg)
 		return;
 	}
 
-	RtlZeroMemory(&rec, sizeof(rec));
-	rec.hdr = KOSM_HDR(KOSM_OP_K_CURSOR, KOSM_WORDS(struct kosm_k_cursor), 0);
-	rec.flags = visible ? KOSM_CURSOR_SHOWN : 0u;
-	rec.x = x;
-	rec.y = y;
-	if (glyph_dirty) {
+	if (glyph_dirty)
 		KeMemoryBarrier();
-		rec.flags |= KOSM_CURSOR_GLYPH;
-		rec.width = w;
-		rec.height = h;
-		rec.hot_x = hx < w ? hx : w - 1u;
-		rec.hot_y = hy < h ? hy : h - 1u;
-		rec.glyph = kosm_u64_make((ULONG64)kosm->cursor_glyph.phys.QuadPart);
-	}
 	if (NT_SUCCESS(kosm_kring_put(kosm, &rec, sizeof(rec))))
 		kosm_count_add(kosm, &kosm->counts.cursor_records, 1);
 	ruxnwddm_unlock(&kosm->cursor_lock);
