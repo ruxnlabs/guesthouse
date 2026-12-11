@@ -114,7 +114,7 @@ fn no_way_of_sending_work_gives_the_video_ring_a_guests_buffer() {
     let waited = space.run(HW_IP_VCN_ENC, Some(1), &[GUESTS], Patience::RUN);
     assert_eq!(waited.unwrap_err().to_string(), NOT_A_COPY);
     let fence = GuestFence { queue: 1, address: 0x1000, value: 1 };
-    let sent = space.send(HW_IP_VCN_ENC, &[GUESTS, COPY], 0, fence);
+    let sent = space.send(HW_IP_VCN_ENC, &[GUESTS, COPY], &[], 0, fence);
     assert_eq!(sent.unwrap_err().to_string(), NOT_A_COPY);
     let sent = space.send_video(0, &[COPY, GUESTS], 1, Some(fence), None, Instant::now());
     assert_eq!(sent.unwrap_err().to_string(), NOT_A_COPY);

@@ -239,6 +239,12 @@ const CHECKSUM: usize = 0x2E20;
 // means nothing in the guest. The private and shared apertures from 0x2D54 stay zero as well: the
 // guest's user-mode driver doesn't read them.
 
+/// More of what the kernel offers the guest, a bit each.
+const KERNEL_FEATURES: usize = 0x35D4;
+/// The kernel runs work for the graphics and the compute engine as one piece. The guest's driver
+/// offers task shaders, and with them mesh shaders, only with this set.
+const FEATURE_PAIRED_SUBMISSION: u32 = 1 << 2;
+
 /// The newest submission checksum the kernel takes, which bounds the version a submission's
 /// checksum record may give. One is AMD's own default.
 const CHECKSUM_VERSION: usize = 0x35E0;
@@ -266,6 +272,9 @@ pub fn build(info: &DeviceInfo) -> Vec<u8> {
     fill_virtual_memory(&mut block);
     put_dword(&mut block, SOFTWARE_FEATURES, FEATURES);
     put_dword(&mut block, CHECKSUM_VERSION, SUBMISSION_CHECKSUM_VERSION);
+    if crate::task_shaders::offered(info) {
+        put_dword(&mut block, KERNEL_FEATURES, FEATURE_PAIRED_SUBMISSION);
+    }
     if info.engines.video {
         adapter_video::fill(&mut block, info);
     }

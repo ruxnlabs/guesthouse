@@ -47,6 +47,7 @@ mod sdma_copy;
 mod share;
 mod space_vm;
 mod submit;
+mod task_shaders;
 mod traffic;
 mod udmabuf;
 mod video;
@@ -212,6 +213,8 @@ struct PreparedRun {
     space: SpaceId,
     ip_type: u32,
     ibs: Vec<Ib>,
+    /// Buffers of the same work for the compute engine, run alongside: a task shader's dispatch.
+    compute: Vec<Ib>,
     slot: usize,
     fence: GuestFence,
 }
@@ -243,7 +246,13 @@ fn send(vm: &mut SpaceVm, run: &PreparedRun) -> io::Result<()> {
             ib.address, ib.bytes
         )));
     }
-    vm.send(run.ip_type, &run.ibs, run.slot, run.fence)
+    if let Some(ib) = vm.first_unmapped(&run.compute) {
+        return Err(io::Error::other(format!(
+            "{:#x} for {:#x} bytes is no longer mapped",
+            ib.address, ib.bytes
+        )));
+    }
+    vm.send(run.ip_type, &run.ibs, &run.compute, run.slot, run.fence)
 }
 
 /// How often runs on the card are looked at for ones the kernel ended early.
@@ -953,7 +962,7 @@ fn named_dma_buffer(work: &Work<'_>) -> u64 {
 
 /// Reads a submission as far as the card's readings go, and logs what its private data holds: the
 /// engine behind its node and the command buffers it names, or `None` for one its queue fails on.
-fn submission_read(info: &DeviceInfo, work: &Work<'_>) -> Option<(Node, Vec<Ib>)> {
+fn submission_read(info: &DeviceInfo, work: &Work<'_>) -> Option<(Node, Vec<Ib>, Vec<Ib>)> {
     // The kernel driver fails a submission whose private data is wrong, and the guest then
     // treats the device as lost, so the queue stops here the same way.
     let submission = match protocol::command_data::check(work.private, named_dma_buffer(work)) {
@@ -968,12 +977,18 @@ fn submission_read(info: &DeviceInfo, work: &Work<'_>) -> Option<(Node, Vec<Ib>)
         log::warn!("work for node {}, which this card hasn't got", work.node);
         return None;
     };
-    let ibs: Vec<Ib> = protocol::command_data::command_buffers(work.private)
-        .into_iter()
-        .map(|buffer| Ib { address: buffer.address, bytes: buffer.bytes })
-        .collect();
+    // The buffers for the compute engine are set apart: sent to this node's engine they stop it.
+    let (compute, own): (Vec<_>, Vec<_>) =
+        protocol::command_data::command_buffers(work.private).into_iter().partition(|buffer| buffer.compute);
+    let ib =
+        |buffer: protocol::command_data::CommandBuffer| Ib { address: buffer.address, bytes: buffer.bytes };
+    let ibs: Vec<Ib> = own.into_iter().map(ib).collect();
+    let compute: Vec<Ib> = compute.into_iter().map(ib).collect();
     traffic::submission(work, node.ip_type, &submission, &ibs);
-    Some((node, ibs))
+    if !compute.is_empty() {
+        log::debug!("queue {:#x}: {} more buffers for the compute engine", work.queue, compute.len());
+    }
+    Some((node, ibs, compute))
 }
 
 /// Whether the kernel driver would take a new context's private data, and logs what it holds.
@@ -1484,7 +1499,7 @@ impl Backend for AmdBackend {
     }
 
     fn start_work(&mut self, _host: &mut dyn HostServices, work: &Work<'_>) -> WorkStart {
-        let Some((node, mut ibs)) = submission_read(self.device.info(), work) else {
+        let Some((node, mut ibs, compute)) = submission_read(self.device.info(), work) else {
             return WorkStart::QueueFailed;
         };
         if ibs.is_empty() || !work.may_run || work.queue_failed {
@@ -1494,7 +1509,7 @@ impl Backend for AmdBackend {
             log::warn!("work for a space that isn't here");
             return WorkStart::QueueFailed;
         };
-        if let Some(ib) = space.vm.first_unmapped(&ibs) {
+        if let Some(ib) = space.vm.first_unmapped(&ibs).or_else(|| space.vm.first_unmapped(&compute)) {
             log::warn!(
                 "work on engine family {} in space {:?} reads {:#x} for {:#x} bytes, which isn't mapped \
                  there, so it isn't run",
@@ -1524,6 +1539,13 @@ impl Backend for AmdBackend {
         let card = self.device.info();
         let writer = fence_ib::writer_for(node.ip_type, card.details.gfx_version.0)
             .filter(|_| space.vm.holds(work.fence_gpu_address, FENCE_BYTES));
+        if !compute.is_empty() && (node.ip_type != HW_IP_GFX || writer.is_none()) {
+            log::warn!(
+                "work on engine family {} with buffers for the compute engine isn't run",
+                node.ip_type
+            );
+            return WorkStart::QueueFailed;
+        }
         if let Some(writer) = writer {
             // While others wait for the card, the space sends one run at a time and pauses between.
             let space = if self.gives_way {
@@ -1551,7 +1573,7 @@ impl Backend for AmdBackend {
                     let fence =
                         GuestFence { queue: work.queue, address: work.fence, value: work.fence_value };
                     let (space, ip_type) = (work.space, node.ip_type);
-                    self.prepared.insert(doorbell, PreparedRun { space, ip_type, ibs, slot, fence });
+                    self.prepared.insert(doorbell, PreparedRun { space, ip_type, ibs, compute, slot, fence });
                     WorkStart::Started { doorbell, work: 1 }
                 }
                 Ok(None) => WorkStart::Busy,

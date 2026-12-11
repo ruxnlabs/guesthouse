@@ -32,6 +32,11 @@ const DMA_BUFFER_LENGTH: u32 = 0x40;
 const DMA_BUFFER_ADDRESS: usize = 0x18;
 /// The buffer's length in bytes: what the guest wrote, not the room the buffer has.
 const DMA_BUFFER_BYTES: usize = 0x08;
+/// What the buffer is, a bit each.
+const DMA_BUFFER_FLAGS: usize = 0x0C;
+/// The buffer is for the compute engine, in a submission to the graphics engine: the two engines run
+/// the submission together. A task shader's dispatch is sent this way.
+const DMA_BUFFER_FOR_COMPUTE: u32 = 1 << 10;
 /// An indirect buffer.
 const INDIRECT_BUFFER: u32 = 1;
 const INDIRECT_BUFFER_LENGTH: u32 = 0x40;
@@ -161,6 +166,8 @@ fn check_sum(rest: &[u8]) -> Result<(), Refused> {
 pub struct CommandBuffer {
     pub address: u64,
     pub bytes: u32,
+    /// For the compute engine, to run along with the submission's other buffers.
+    pub compute: bool,
 }
 
 /// The command buffers a submission's DMA buffer records name, in order. The data must have passed
@@ -176,8 +183,9 @@ pub fn command_buffers(data: &[u8]) -> Vec<CommandBuffer> {
         if opcode == DMA_BUFFER {
             let address = qword(data, at + DMA_BUFFER_ADDRESS).unwrap_or(0);
             let bytes = dword(data, at + DMA_BUFFER_BYTES).unwrap_or(0);
+            let compute = dword(data, at + DMA_BUFFER_FLAGS).unwrap_or(0) & DMA_BUFFER_FOR_COMPUTE != 0;
             if address != 0 && bytes != 0 {
-                buffers.push(CommandBuffer { address, bytes });
+                buffers.push(CommandBuffer { address, bytes, compute });
             }
         }
         at += length as usize;
@@ -301,6 +309,17 @@ mod tests {
     }
 
     #[test]
+    fn a_buffer_for_the_compute_engine_is_told_apart() {
+        let mut for_compute = sized_dma_buffer(0x3_0000, 0x120);
+        put_dword(&mut for_compute, DMA_BUFFER_FLAGS, DMA_BUFFER_FOR_COMPUTE | 4);
+        let mut own = sized_dma_buffer(0x2_0000, 0x40);
+        put_dword(&mut own, DMA_BUFFER_FLAGS, 4);
+        let buffers = command_buffers(&submission(9, &[own, for_compute]));
+        let compute: Vec<bool> = buffers.iter().map(|buffer| buffer.compute).collect();
+        assert_eq!(compute, [false, true]);
+    }
+
+    #[test]
     fn the_command_buffers_are_the_dma_buffer_records_in_order() {
         let records = [
             checksum(),
@@ -310,8 +329,8 @@ mod tests {
         ];
         let buffers = command_buffers(&submission(1, &records));
         let expected = [
-            CommandBuffer { address: 0x2_0000, bytes: 0x40 },
-            CommandBuffer { address: 0x1_0000, bytes: 0x1C },
+            CommandBuffer { address: 0x2_0000, bytes: 0x40, compute: false },
+            CommandBuffer { address: 0x1_0000, bytes: 0x1C, compute: false },
         ];
         assert_eq!(buffers, expected);
     }

@@ -535,16 +535,16 @@ fn full_card() -> crate::DeviceInfo {
 
 /// What the parts say of a submission with nothing logged: the engine and the buffers, unless
 /// the check refuses it or the card has no such node.
-fn read_alone(info: &crate::DeviceInfo, work: &Work<'_>) -> Option<(crate::Node, Vec<Ib>)> {
-    let buffers = command_data::command_buffers(work.private)
-        .into_iter()
-        .map(|buffer| Ib { address: buffer.address, bytes: buffer.bytes })
-        .collect();
+fn read_alone(info: &crate::DeviceInfo, work: &Work<'_>) -> Option<(crate::Node, Vec<Ib>, Vec<Ib>)> {
+    let ib = |buffer: &command_data::CommandBuffer| Ib { address: buffer.address, bytes: buffer.bytes };
+    let all = command_data::command_buffers(work.private);
+    let buffers = all.iter().filter(|buffer| !buffer.compute).map(ib).collect();
+    let compute = all.iter().filter(|buffer| buffer.compute).map(ib).collect();
     let engine = crate::nodes::nodes(&info.engines).get(work.node as usize).copied();
     command_data::check(work.private, crate::named_dma_buffer(work))
         .ok()
         .and(engine)
-        .map(|engine| (engine, buffers))
+        .map(|engine| (engine, buffers, compute))
 }
 
 /// A submission to read, the warning it should bring, and what its debug line should hold.
@@ -609,7 +609,7 @@ fn a_submission_is_read_the_same_whether_or_not_it_is_logged() {
         }
         assert_eq!(lines.len(), warnings.len() + debug.len(), "{lines:?}");
     }
-    let (engine, buffers) = read_alone(&info, &work_with(&taken)).unwrap();
+    let (engine, buffers, _) = read_alone(&info, &work_with(&taken)).unwrap();
     assert_eq!(engine.ip_type, crate::info::HW_IP_COMPUTE);
     assert_eq!(buffers, [Ib { address: 0x10_0000, bytes: 0x40 }]);
 }
@@ -620,7 +620,7 @@ fn vulkans_empty_submission_is_taken_with_nothing_to_run_unless_it_names_a_dma_b
     // Client 9 and no records: what AMD's Vulkan driver sends for vkQueueSubmit with no command
     // buffers, and for an acquire that only signals a fence.
     let empty = [9u8, 0, 0, 0, 0, 0, 0, 0];
-    let (engine, buffers) = crate::submission_read(&info, &work_with(&empty)).unwrap();
+    let (engine, buffers, _) = crate::submission_read(&info, &work_with(&empty)).unwrap();
     assert_eq!(engine.ip_type, crate::info::HW_IP_COMPUTE);
     assert!(buffers.is_empty(), "nothing runs, so the core completes the fence");
     let naming = Work {
