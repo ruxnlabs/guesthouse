@@ -6,6 +6,7 @@ Everything in this repo is under GPL-2.0-or-later, apart from what's listed here
 - The card names in `linux/app-core/src/setup/cards.rs` come from the PCI ID repository's `pci.ids`, under the 3-clause BSD licence.
 - `guest/drivers/windows-display/` is a fork of [zako-vdd](https://github.com/qiin2333/zako-vdd), and the folder, my part included, is under the MIT licence in its own `LICENSE` file, apart from what's left of Microsoft's [indirect display sample](https://github.com/microsoft/Windows-driver-samples/tree/main/video/IndirectDisplay), which the driver started from. That stays under the Microsoft Public License, in `LICENSE-MS-PL` in the same folder. The Windows installer carries a build of it in `guest\display-driver\`, with both licences beside it, and the service installs it in each Windows guest.
 - The tables and class numbers in the NVIDIA backend come from NVIDIA's open GPU kernel modules, under the MIT licence. Its notice is below.
+- The function numbers, the layout of `NV_LOGICAL_GPU_DATA` and the status code in the Windows guest's NVAPI wrapper, `guest/nvapi-shim/`, come from NVIDIA's [NVAPI SDK](https://github.com/NVIDIA/nvapi) (`nvapi_interface.h`, `nvapi.h` and `nvapi_lite_common.h`), under the MIT licence. Its notice is below.
 - The tables in the `nvfwd` device in `qemu/qemu-gpupv.patch` (`nv_tables.h`, `nv_tables_extra.h`, `fd_controls.h`, `class_tables.h`, `uvm_tables.h`), and `guest/linux/guest/fd_controls.h` and `guest/linux/guest/nv_tables_extra.h`, are made from those same modules, and each carries that notice. The offsets in `rm_layout.h` and `rusd.c` are from their public headers. Most of the numbers in `guest/linux/allow.txt` are from those headers too.
 - The Time Synchronization channel in `qemu/qemu-gpupv.patch` follows Linux's `hv_util.c`. Its instance ID and message layout come from Microsoft's [OpenVMM](https://github.com/microsoft/openvmm), under the MIT licence.
 - The DMA engine's copy packet in `linux/backend-amd/src/sdma_copy.rs` follows the one in Mesa's `src/amd/common/ac_cmdbuf_sdma.c`, under the MIT licence.
@@ -415,6 +416,31 @@ proprietary programs.  If your program is a subroutine library, you may
 consider it more useful to permit linking proprietary applications with the
 library.  If this is what you want to do, use the GNU Library General
 Public License instead of this License.
+```
+
+## NVIDIA's NVAPI SDK
+
+```
+SPDX-FileCopyrightText: Copyright (c) 2019-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: MIT
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 ```
 
 ## Intel's gmmlib and compute-runtime
