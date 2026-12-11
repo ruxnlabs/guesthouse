@@ -10,13 +10,14 @@
 # Usage: payload.sh SIGNED_DIR OUT_DIR
 #   SIGNED_DIR  holds the driver's files as the release build signed them (ruxnwddm-full.inf, its
 #               catalog and every file the INF names), GuesthouseResize.exe (built from
-#               GuesthouseResize.csproj), and optionally guesthouse-kosm-panel.exe and ruxnmft.dll.
+#               GuesthouseResize.csproj), and optionally guesthouse-kosm-panel.exe and uninstall.exe.
 #               With ruxn-driver.cer, the PUBLIC certificate, the package is a test-signed one and
 #               setup.ps1 trusts it and turns test signing on; without it the catalog must be
 #               Microsoft's.
 #   OUT_DIR     is made new:
 #                 setup.ps1                 from beside this script
 #                 GuesthouseResize.exe
+#                 uninstall.exe             when SIGNED_DIR has one
 #                 driver\                   the INF, the catalog, the INF's files, the certificate
 #                 Kosmodrom\guesthouse-kosm-panel.exe
 #                 LICENSE ...               the licences beside the driver's source
@@ -68,6 +69,11 @@ for name in $names; do
 done
 if [ -f "$signed/ruxn-driver.cer" ]; then
 	cp "$signed/ruxn-driver.cer" "$out/driver/ruxn-driver.cer"
+fi
+# The uninstaller made at the build (guesthouse-setup --pack --uninstaller), so that it is signed:
+# the setup puts it over the one it writes at the install, which no signature covers.
+if [ -f "$signed/uninstall.exe" ]; then
+	cp "$signed/uninstall.exe" "$out/uninstall.exe"
 fi
 if [ -f "$signed/guesthouse-kosm-panel.exe" ]; then
 	mkdir -p "$out/Kosmodrom"

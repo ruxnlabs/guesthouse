@@ -373,6 +373,28 @@ pub fn pack(
     version: &str,
     out: &Path,
 ) -> io::Result<PackReport> {
+    pack_onto(exe, runtime, Some(payload), version, out)
+}
+
+/// The uninstaller, made at the build and not at the install, so that it can be signed: `exe`,
+/// `runtime` and no files to install, which is what `Archive::write_uninstaller` writes. A payload
+/// that carries it as `uninstall.exe` puts it over the one written at the install.
+pub fn pack_uninstaller(
+    exe: &Path,
+    runtime: Option<&Path>,
+    version: &str,
+    out: &Path,
+) -> io::Result<PackReport> {
+    pack_onto(exe, runtime, None, version, out)
+}
+
+fn pack_onto(
+    exe: &Path,
+    runtime: Option<&Path>,
+    payload: Option<&Path>,
+    version: &str,
+    out: &Path,
+) -> io::Result<PackReport> {
     let mut blobs: BTreeMap<String, Source> = BTreeMap::new(); // by SHA-256
     let mut collect = |root: &Path| -> io::Result<Vec<Entry>> {
         let mut entries = Vec::new();
@@ -386,10 +408,16 @@ pub fn pack(
         Ok(entries)
     };
     let ui = if let Some(runtime) = runtime { collect(runtime)? } else { Vec::new() };
-    let payload_entries = collect(payload)?;
-    if !payload_entries.iter().any(|e| e.path.eq_ignore_ascii_case("setup.ps1")) {
-        return Err(io::Error::other(format!("{} has no setup.ps1", payload.display())));
-    }
+    let payload_entries = match payload {
+        Some(payload) => {
+            let entries = collect(payload)?;
+            if !entries.iter().any(|e| e.path.eq_ignore_ascii_case("setup.ps1")) {
+                return Err(io::Error::other(format!("{} has no setup.ps1", payload.display())));
+            }
+            entries
+        }
+        None => Vec::new(),
+    };
     let in_ui: std::collections::HashSet<&str> = ui.iter().map(|e| e.sha256.as_str()).collect();
     // Alike files together: by name, then by where they come from.
     let mut order: Vec<(&String, &Source)> = blobs.iter().collect();
@@ -476,12 +504,10 @@ impl<W: Write> Write for Counter<'_, W> {
 pub fn pack_command(args: &crate::Args) -> i32 {
     #[cfg(windows)]
     crate::system::attach_console();
-    let (Some(payload), Some(version), Some(out)) = (&args.payload, &args.version, &args.out) else {
-        println!(
-            "usage: guesthouse-setup --pack [--exe FILE] [--runtime DIR] --payload DIR --version V --out FILE"
-        );
-        return 2;
-    };
+    let (Some(version), Some(out)) = (&args.version, &args.out) else { return pack_usage() };
+    if args.payload.is_none() && !args.uninstaller {
+        return pack_usage();
+    }
     let exe = match &args.exe {
         Some(exe) => exe.clone(),
         None if cfg!(windows) => std::env::current_exe().expect("this exe"),
@@ -491,7 +517,7 @@ pub fn pack_command(args: &crate::Args) -> i32 {
         }
     };
     let started = std::time::Instant::now();
-    match pack(&exe, args.runtime.as_deref(), payload, version, out) {
+    match pack_onto(&exe, args.runtime.as_deref(), args.payload.as_deref(), version, out) {
         Ok(r) => {
             let mb = |b: u64| b as f64 / 1_048_576.0;
             println!(
@@ -528,6 +554,16 @@ pub fn pack_command(args: &crate::Args) -> i32 {
             1
         }
     }
+}
+
+fn pack_usage() -> i32 {
+    println!(
+        "usage: guesthouse-setup --pack [--exe FILE] [--runtime DIR] --payload DIR --version V --out FILE"
+    );
+    println!(
+        "       guesthouse-setup --pack --uninstaller [--exe FILE] [--runtime DIR] --version V --out FILE"
+    );
+    2
 }
 
 #[cfg(test)]
