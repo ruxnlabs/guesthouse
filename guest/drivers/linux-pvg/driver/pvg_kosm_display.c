@@ -185,7 +185,7 @@ int pvg_kosm_display_show(struct pvg_device *pvg, struct pvg_surface *surface, b
 		.width = surface->width,
 		.height = surface->height,
 		.pitch = surface->pitch,
-		.format = KOSM_SURFACE_FORMAT,
+		.format = surface->format,
 	};
 	u64 refused, seq;
 	int ret;

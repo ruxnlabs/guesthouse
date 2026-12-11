@@ -591,7 +591,7 @@ static int kosm_surface_region(struct drm_device *drm, struct pvg_kosm_ctx *ctx,
 	record.width = surface->width;
 	record.height = surface->height;
 	record.pitch = surface->pitch;
-	record.format = KOSM_SURFACE_FORMAT;
+	record.format = surface->format;
 	ret = kosm_kring_put_for(kosm, ctx->epoch, &record, sizeof(record), NULL);
 	if (ret) {
 		mutex_unlock(&ctx->lock);

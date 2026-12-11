@@ -110,6 +110,7 @@ unsafe extern "C" {
         room: usize,
         width: *mut u32,
         height: *mut u32,
+        bytes_per_pixel: *mut u32,
     ) -> bool;
     fn pvg_export_fill_slot(
         export: *mut c_void,
@@ -138,7 +139,8 @@ pub struct Show {
     pub texture: Option<Arc<own::Texture>>,
 }
 
-/// A picture copied out of a slot: width, height, and four bytes a pixel, blue first.
+/// A picture copied out of a slot: width, height, and four bytes a pixel, blue first (BGRA), or
+/// eight, four halves red first (RGhA); the length says which.
 pub type Copied = Option<(u32, u32, Vec<u8>)>;
 
 /// What the device tells the export, from its own threads.
@@ -281,10 +283,11 @@ impl Publisher {
     /// readers there are.
     /// The slot's picture, copied out.
     fn copy_slot(&self, index: i32, width: u32, height: u32) -> Copied {
-        let mut pixels = vec![0u8; width as usize * height as usize * 4];
-        let (mut wide, mut high) = (0, 0);
-        // SAFETY: the publisher is live, the buffer is as long as it says, and both numbers are
-        // the call's to write.
+        // Room for an RGhA slot's eight bytes a pixel; a BGRA slot's copy is cut to its four.
+        let mut pixels = vec![0u8; width as usize * height as usize * 8];
+        let (mut wide, mut high, mut bytes) = (0, 0, 0);
+        // SAFETY: the publisher is live, the buffer is as long as it says, and the three numbers
+        // are the call's to write.
         let copied = unsafe {
             pvg_export_copy_slot(
                 self.0,
@@ -293,8 +296,10 @@ impl Publisher {
                 pixels.len(),
                 &raw mut wide,
                 &raw mut high,
+                &raw mut bytes,
             )
         };
+        pixels.truncate(width as usize * height as usize * bytes as usize);
         (copied && (wide, high) == (width, height)).then_some((wide, high, pixels))
     }
 

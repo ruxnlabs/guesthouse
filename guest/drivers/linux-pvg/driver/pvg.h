@@ -562,6 +562,13 @@ struct pvg_surface {
 	u32 width;
 	u32 height;
 	u32 pitch;
+	/*
+	 * What a pixel is, as the helper is told (MTLPixelFormat): BGRA8Unorm
+	 * of four bytes, or with Kosmodrom's KOSM_FEATURE_SURFACE_FP16 (1.11)
+	 * RGBA16Float of eight, linear scRGB (DRM's [AX]BGR16161616F).
+	 */
+	u32 format;
+	u8 cpp;
 	size_t bytes;		/* a whole number of device pages */
 	unsigned int page_count;	/* of the guest's pages */
 	struct page **pages;
@@ -600,8 +607,14 @@ struct pvg_surface {
 
 int pvg_mapper_init(struct pvg_device *pvg);
 void pvg_mapper_fini(struct pvg_device *pvg);
+/* MTLPixelFormat of a surface's pixels: the only two a surface is made in. */
+#define PVG_SURFACE_BGRA8	80u
+#define PVG_SURFACE_RGBA16F	115u
+
 struct pvg_surface *pvg_surface_create(struct pvg_device *pvg, u32 width,
 				       u32 height);
+struct pvg_surface *pvg_surface_create_as(struct pvg_device *pvg, u32 width,
+					  u32 height, u32 format);
 void pvg_surface_destroy(struct pvg_device *pvg, struct pvg_surface *surface);
 void pvg_surface_release(struct pvg_surface *surface);
 int pvg_surface_map(struct pvg_device *pvg, struct pvg_surface *surface);
@@ -612,6 +625,9 @@ bool pvg_surface_wants_swap(struct pvg_device *pvg);
 /* Buffers whose memory is a surface. */
 int pvg_gem_dumb_create(struct drm_file *file, struct drm_device *drm,
 			struct drm_mode_create_dumb *args);
+int pvg_gem_surface_create_as(struct drm_file *file, struct drm_device *drm,
+			      u32 width, u32 height, u32 format, u32 *handle,
+			      u32 *pitch, u64 *size, u64 *offset);
 int pvg_gem_surface_create(struct drm_file *file, struct drm_device *drm,
 			   u32 width, u32 height, u32 *handle, u32 *pitch,
 			   u64 *size, u64 *offset);
@@ -698,6 +714,7 @@ int pvg_kosm_display_cursor(struct pvg_device *pvg, bool shown, s32 x, s32 y,
 void pvg_kosm_display_unshow(struct pvg_device *pvg, const struct pvg_surface *surface);
 /* Surfaces the helper keeps itself, with no mapper (pvg_kosm_surface.c). */
 bool pvg_kosm_surfaces(struct pvg_device *pvg);
+u32 pvg_kosm_fp16_pitch_align(struct pvg_device *pvg);
 int pvg_kosm_surface_map(struct pvg_device *pvg, struct pvg_surface *surface);
 void pvg_kosm_surface_destroy(struct pvg_device *pvg, struct pvg_surface *surface);
 extern const struct attribute_group *pvg_kosm_groups[];
