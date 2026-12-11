@@ -169,6 +169,8 @@ fn act_mac(app: &mut App, action: MacUiAction) {
         }
         MacUiAction::ToggleNightlyUpdates => {
             app.nightly_updates = !app.nightly_updates;
+            app.prefs.nightly_updates = Some(app.nightly_updates);
+            app.prefs.save(&app.support_dir, app.shell.as_ref(), app.custom_support_dir);
             let ver = app.shell.bundle_info().version;
             app.updates.start_check(
                 ver,

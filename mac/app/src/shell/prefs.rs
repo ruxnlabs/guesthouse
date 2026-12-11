@@ -94,6 +94,9 @@ pub struct Prefs {
     pub shortcuts_on_focus: bool,
     pub skipped_version: String,
     pub dismissed_alerts: HashSet<String>,
+    /// The update channel the person chose: Some(true) nightly, Some(false) releases. None follows
+    /// the build that runs: a nightly looks for nightlies, a release for releases.
+    pub nightly_updates: Option<bool>,
 }
 
 impl Default for Prefs {
@@ -112,6 +115,7 @@ impl Default for Prefs {
             shortcuts_on_focus: true,
             skipped_version: String::new(),
             dismissed_alerts: HashSet::new(),
+            nightly_updates: None,
         }
     }
 }

@@ -320,8 +320,31 @@ fn telemetry_cmd(machines: &Path, out: &mut dyn Write) -> Result<(), Problem> {
     Ok(())
 }
 
+/// The version of the app this program is in (`Contents/Helpers/guesthouse-vm` in `Guesthouse.app`),
+/// from its `Info.plist`; this crate's own version when it runs outside an app.
+fn running_version() -> String {
+    let plist = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent()?.parent().map(|contents| contents.join("Info.plist")))
+        .filter(|plist| plist.is_file());
+    plist
+        .and_then(|plist| {
+            let out = std::process::Command::new("/usr/libexec/PlistBuddy")
+                .args(["-c", "Print :CFBundleShortVersionString"])
+                .arg(plist)
+                .output()
+                .ok()?;
+            let version = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            (out.status.success() && !version.is_empty()).then_some(version)
+        })
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+}
+
 fn check_update(nightly: bool, out: &mut dyn Write) -> Result<(), Problem> {
-    let json = updates::check(env!("CARGO_PKG_VERSION"), nightly);
+    let version = running_version();
+    // A nightly looks for nightlies whether or not --nightly was given, as the app does.
+    let nightly = nightly || updates::is_nightly_version(&version);
+    let json = updates::check(&version, nightly);
     let parsed: serde_json::Value =
         serde_json::from_str(&json).map_err(|e| Problem::Failed(e.to_string()))?;
     match parsed["state"].as_str() {
@@ -331,7 +354,7 @@ fn check_update(nightly: bool, out: &mut dyn Write) -> Result<(), Problem> {
             parsed["version"].as_str().unwrap_or(""),
             parsed["where"].as_str().unwrap_or(updates::WEBSITE)
         )?,
-        Some("latest") => writeln!(out, "Guesthouse {} is up to date.", env!("CARGO_PKG_VERSION"))?,
+        Some("latest") => writeln!(out, "Guesthouse {version} is up to date.")?,
         _ => writeln!(out, "Could not determine whether a newer version is available.")?,
     }
     Ok(())
