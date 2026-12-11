@@ -55,11 +55,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR, w};
 
-/// The service setup.ps1 registers.
-pub const SERVICE: &str = "Guesthouse";
-/// Our entry in Settings > Apps.
-pub const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Guesthouse";
-pub const SHORTCUT: &str = "Guesthouse.lnk";
+/// Our entry in Settings > Apps, and the shortcut in Start (src/product.rs).
+pub use crate::product::{SHORTCUT, UNINSTALL_KEY};
 
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(Some(0)).collect()
@@ -139,7 +136,7 @@ fn known_folder(id: &GUID) -> Option<PathBuf> {
 pub fn install_dir() -> PathBuf {
     known_folder(&FOLDERID_ProgramFiles)
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
-        .join("Guesthouse")
+        .join(crate::product::FOLDER)
 }
 
 /// `C:\ProgramData\Guesthouse`, where the service keeps the machines. The installer never writes

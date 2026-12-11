@@ -6,8 +6,9 @@
 //! is a duplicate resource the linker refuses. The installer asks for its rights itself, when it
 //! starts its elevated part.
 //!
-//! The build dependencies are Windows-only, so the code that uses them is compiled only when the
-//! build itself runs on Windows (a build script is compiled for the machine that builds).
+//! The build may run on another system (the guest's setup is built on a Mac, for
+//! aarch64-pc-windows-gnullvm, with llvm-mingw's llvm-windres on PATH): what decides is the
+//! target, not the machine that builds.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -20,23 +21,28 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").ok().as_deref() == Some("msvc") {
         println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     }
-    #[cfg(windows)]
+    // lld's word for the same, where the linker is llvm-mingw's.
+    if std::env::var("CARGO_CFG_TARGET_ABI").ok().as_deref() == Some("llvm") {
+        println!("cargo:rustc-link-arg-bins=-Wl,--dependent-load-flag,0x800");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("windows") {
         windows_only();
     }
 }
 
-#[cfg(windows)]
 fn windows_only() {
     let icon = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("assets/setup.ico");
     let mut res = winresource::WindowsResource::new();
     res.set_icon(icon.to_str().expect("icon path"));
     // The UAC prompt names the program by its description.
-    res.set("ProductName", "Guesthouse");
-    res.set("FileDescription", "Guesthouse setup");
+    // The `guest` feature makes the graphics driver's setup for a Windows machine on a Mac
+    // (src/product.rs).
+    let guest = std::env::var_os("CARGO_FEATURE_GUEST").is_some();
+    res.set("ProductName", if guest { "Guesthouse Graphics" } else { "Guesthouse" });
+    res.set("FileDescription", if guest { "Guesthouse Graphics setup" } else { "Guesthouse setup" });
     res.set("CompanyName", "RUXN LLC");
     res.set("LegalCopyright", "Copyright (C) 2026 RUXN LLC and contributors");
-    res.set("OriginalFilename", "guesthouse-setup.exe");
-    res.set("InternalName", "guesthouse-setup");
+    res.set("OriginalFilename", if guest { "guesthouse-guest-setup.exe" } else { "guesthouse-setup.exe" });
+    res.set("InternalName", if guest { "guesthouse-guest-setup" } else { "guesthouse-setup" });
     res.compile().expect("embed the installer's icon");
 }

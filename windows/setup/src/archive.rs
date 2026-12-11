@@ -104,14 +104,14 @@ impl Archive {
 
     /// Whether the files to install have Guesthouse (`app\`).
     pub fn has_app(&self) -> bool {
-        self.index.payload.iter().any(|e| e.path.eq_ignore_ascii_case(r"app\guesthouse-app.exe"))
+        self.index.payload.iter().any(|e| e.path.eq_ignore_ascii_case(crate::product::APP_EXE))
     }
 
     /// Whether they have remoteman, for a Windows guest's screen: its host's installer, which the
     /// service runs in each Windows guest, and its viewer, which the app starts.
     pub fn has_screen(&self) -> bool {
         let has = |path: &str| self.index.payload.iter().any(|e| e.path.eq_ignore_ascii_case(path));
-        has(crate::engine::SCREEN_HOST_SETUP) && has(crate::engine::VIEWER_EXE)
+        has(crate::product::SCREEN_HOST_SETUP) && has(crate::product::VIEWER_EXE)
     }
 
     /// The bare exe, as `out`.
@@ -327,6 +327,11 @@ fn finish(to: &mut dyn Write, at: u64, index: &Index, exe_len: u64) -> io::Resul
 
 // ---- Packing (the build) ----
 
+/// A packed path, which has backslashes, as a path of the system the packer runs on.
+fn native(rel: &str) -> PathBuf {
+    if cfg!(windows) { PathBuf::from(rel) } else { PathBuf::from(rel.replace('\\', "/")) }
+}
+
 /// Every file under `root`, relative, with backslashes.
 fn files_under(root: &Path) -> io::Result<Vec<String>> {
     let mut out = Vec::new();
@@ -368,11 +373,33 @@ pub fn pack(
     version: &str,
     out: &Path,
 ) -> io::Result<PackReport> {
+    pack_onto(exe, runtime, Some(payload), version, out)
+}
+
+/// The uninstaller, made at the build and not at the install, so that it can be signed: `exe`,
+/// `runtime` and no files to install, which is what `Archive::write_uninstaller` writes. A payload
+/// that carries it as `uninstall.exe` puts it over the one written at the install.
+pub fn pack_uninstaller(
+    exe: &Path,
+    runtime: Option<&Path>,
+    version: &str,
+    out: &Path,
+) -> io::Result<PackReport> {
+    pack_onto(exe, runtime, None, version, out)
+}
+
+fn pack_onto(
+    exe: &Path,
+    runtime: Option<&Path>,
+    payload: Option<&Path>,
+    version: &str,
+    out: &Path,
+) -> io::Result<PackReport> {
     let mut blobs: BTreeMap<String, Source> = BTreeMap::new(); // by SHA-256
     let mut collect = |root: &Path| -> io::Result<Vec<Entry>> {
         let mut entries = Vec::new();
         for rel in files_under(root)? {
-            let path = root.join(&rel);
+            let path = root.join(native(&rel));
             let (size, sha) = hash_file(&path)?;
             let name = rel.rsplit('\\').next().unwrap_or(&rel).to_ascii_lowercase();
             blobs.entry(sha.clone()).or_insert((size, path, name));
@@ -381,10 +408,16 @@ pub fn pack(
         Ok(entries)
     };
     let ui = if let Some(runtime) = runtime { collect(runtime)? } else { Vec::new() };
-    let payload_entries = collect(payload)?;
-    if !payload_entries.iter().any(|e| e.path.eq_ignore_ascii_case("setup.ps1")) {
-        return Err(io::Error::other(format!("{} has no setup.ps1", payload.display())));
-    }
+    let payload_entries = match payload {
+        Some(payload) => {
+            let entries = collect(payload)?;
+            if !entries.iter().any(|e| e.path.eq_ignore_ascii_case("setup.ps1")) {
+                return Err(io::Error::other(format!("{} has no setup.ps1", payload.display())));
+            }
+            entries
+        }
+        None => Vec::new(),
+    };
     let in_ui: std::collections::HashSet<&str> = ui.iter().map(|e| e.sha256.as_str()).collect();
     // Alike files together: by name, then by where they come from.
     let mut order: Vec<(&String, &Source)> = blobs.iter().collect();
@@ -465,15 +498,26 @@ impl<W: Write> Write for Counter<'_, W> {
 }
 
 /// `--pack`: the build's command. Prints what went where.
+///
+/// The program the files are packed onto is this one, or `--exe FILE`: a build of it for Windows,
+/// which is how a setup is packed on another system.
 pub fn pack_command(args: &crate::Args) -> i32 {
+    #[cfg(windows)]
     crate::system::attach_console();
-    let (Some(payload), Some(version), Some(out)) = (&args.payload, &args.version, &args.out) else {
-        println!("usage: guesthouse-setup --pack [--runtime DIR] --payload DIR --version V --out FILE");
-        return 2;
+    let (Some(version), Some(out)) = (&args.version, &args.out) else { return pack_usage() };
+    if args.payload.is_none() && !args.uninstaller {
+        return pack_usage();
+    }
+    let exe = match &args.exe {
+        Some(exe) => exe.clone(),
+        None if cfg!(windows) => std::env::current_exe().expect("this exe"),
+        None => {
+            println!("--pack needs --exe FILE here: the setup program built for Windows");
+            return 2;
+        }
     };
-    let exe = std::env::current_exe().expect("this exe");
     let started = std::time::Instant::now();
-    match pack(&exe, args.runtime.as_deref(), payload, version, out) {
+    match pack_onto(&exe, args.runtime.as_deref(), args.payload.as_deref(), version, out) {
         Ok(r) => {
             let mb = |b: u64| b as f64 / 1_048_576.0;
             println!(
@@ -512,18 +556,30 @@ pub fn pack_command(args: &crate::Args) -> i32 {
     }
 }
 
+fn pack_usage() -> i32 {
+    println!(
+        "usage: guesthouse-setup --pack [--exe FILE] [--runtime DIR] --payload DIR --version V --out FILE"
+    );
+    println!(
+        "       guesthouse-setup --pack --uninstaller [--exe FILE] [--runtime DIR] --version V --out FILE"
+    );
+    2
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn tree(root: &Path, files: &[(&str, &[u8])]) {
         for (path, bytes) in files {
-            let p = root.join(path);
+            let p = root.join(native(path));
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, bytes).unwrap();
         }
     }
 
+    // Unpacking is Windows' part: the paths it writes have backslashes.
+    #[cfg(windows)]
     #[test]
     fn packs_unpacks_and_carries_shared_files_once() {
         let dir = std::env::temp_dir().join(format!("rm-archive-test-{}", std::process::id()));

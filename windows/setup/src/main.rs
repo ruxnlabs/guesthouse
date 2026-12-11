@@ -37,11 +37,19 @@
 //!
 //! Also, for the build (scripts/windows-setup.ps1):
 //!
-//!     guesthouse-setup --pack [--runtime DIR] --payload DIR --version V --out FILE
+//!     guesthouse-setup --pack [--exe FILE] [--runtime DIR] --payload DIR --version V --out FILE
+//!
+//!     guesthouse-setup --pack --uninstaller [--exe FILE] [--runtime DIR] --version V --out FILE
+//!
+//! The second makes the uninstaller alone, for a build that signs it: put into the payload as
+//! `uninstall.exe`, it takes the place of the one written at the install, which no signature covers.
+//! `--exe FILE` packs onto another build of this program instead of onto itself, which is how the
+//! guest's setup is packed on a Mac (there this program does nothing else).
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
+// On another system only the packer is built; the rest of what it shares is unused there.
+#![cfg_attr(not(windows), allow(dead_code))]
 
-#[cfg(windows)]
 mod archive;
 #[cfg(windows)]
 mod engine;
@@ -49,6 +57,7 @@ mod engine;
 mod launch;
 #[cfg(windows)]
 mod log;
+mod product;
 #[cfg(windows)]
 mod system;
 #[cfg(windows)]
@@ -56,14 +65,19 @@ mod ui;
 #[cfg(windows)]
 mod ui_pages;
 
+/// On another system this program only packs (`--pack --exe FILE ...`): the setup it makes runs
+/// on Windows.
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("guesthouse-setup installs Guesthouse on Windows; it runs only there");
+    let args = Args::parse(std::env::args().skip(1));
+    if args.pack {
+        std::process::exit(archive::pack_command(&args));
+    }
+    eprintln!("guesthouse-setup installs on Windows and runs only there; here it only packs (--pack)");
     std::process::exit(1);
 }
 
 /// What the command line asked for.
-#[cfg(windows)]
 #[derive(Clone, Debug, Default)]
 pub struct Args {
     pub uninstall: bool,
@@ -84,13 +98,16 @@ pub struct Args {
     /// install folder), which it deletes when it is done.
     pub temp_copy: bool,
     pub pack: bool,
+    /// Packing: the program to pack onto, when it isn't this one.
+    pub exe: Option<std::path::PathBuf>,
+    /// Packing: the uninstaller alone, with no files to install (and no `--payload`).
+    pub uninstaller: bool,
     pub runtime: Option<std::path::PathBuf>,
     pub payload: Option<std::path::PathBuf>,
     pub version: Option<String>,
     pub out: Option<std::path::PathBuf>,
 }
 
-#[cfg(windows)]
 impl Args {
     pub fn parse(mut args: impl Iterator<Item = String>) -> Args {
         let mut a = Args::default();
@@ -108,6 +125,8 @@ impl Args {
                 "--source" => a.source = args.next().map(Into::into),
                 "--temp-copy" => a.temp_copy = true,
                 "--pack" => a.pack = true,
+                "--uninstaller" => a.uninstaller = true,
+                "--exe" => a.exe = args.next().map(Into::into),
                 "--runtime" => a.runtime = args.next().map(Into::into),
                 "--payload" => a.payload = args.next().map(Into::into),
                 "--version" => a.version = args.next(),
@@ -119,6 +138,7 @@ impl Args {
     }
 
     /// The options that pass from one process to the next.
+    #[cfg(windows)]
     pub fn forwarded(&self) -> Vec<String> {
         let mut out = Vec::new();
         if self.uninstall {

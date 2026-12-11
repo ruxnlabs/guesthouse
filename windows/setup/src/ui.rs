@@ -96,8 +96,17 @@ pub fn run(args: &crate::Args) -> i32 {
     code
 }
 
+/// The window's title, and the pages' own.
+fn window_title(uninstall: bool) -> String {
+    if uninstall {
+        format!("Remove {}", crate::product::NAME)
+    } else {
+        format!("{} setup", crate::product::NAME)
+    }
+}
+
 fn launch_window(start: Start) {
-    let title = if start.ctx.mode == Mode::Uninstall { "Remove Guesthouse" } else { "Guesthouse setup" };
+    let title = window_title(start.ctx.mode == Mode::Uninstall);
 
     gpui_platform::application().run(move |cx| {
         let (display_id, bounds) =
@@ -109,7 +118,7 @@ fn launch_window(start: Start) {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(title.into()),
+                    title: Some(title.clone().into()),
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),
@@ -119,7 +128,7 @@ fn launch_window(start: Start) {
                 ..Default::default()
             },
             move |window, cx| {
-                window.set_window_title(title);
+                window.set_window_title(&title);
                 window_placement::place_window_centered_on_cursor_monitor(window, 720.0, 680.0);
 
                 let view = cx.new(|_| SetupView::new(initial));
@@ -322,7 +331,7 @@ impl Render for SetupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette(window);
         let uninstall = self.start.ctx.mode == Mode::Uninstall;
-        let title = if uninstall { "Remove Guesthouse" } else { "Guesthouse setup" };
+        let title = window_title(uninstall);
 
         let mut parts: Vec<gpui::AnyElement> = Vec::new();
         if self.start.ctx.dry_run {
@@ -351,6 +360,6 @@ impl Render for SetupView {
             (Page::Failed, _) => ui_pages::failed(self, &p, &mut parts, &mut buttons, cx),
         }
 
-        setup::page(setup::titlebar(title, &p), parts, buttons, &p)
+        setup::page(setup::titlebar(&title, &p), parts, buttons, &p)
     }
 }

@@ -60,6 +60,19 @@ Windows only loads a kernel driver that's signed. For a test build, make your ow
 
 Never put the private key in the package or in this repo. `release/package.sh` refuses a folder that has one.
 
-## The package
+## The setup program
 
-With the files signed, `release/package.sh SIGNED_DIR OUT_DIR` lays out the package as the Mac app's installer expects it: each file under the name it's published by, a `.sha256` beside each, and `guesthouse-windows-driver-latest.json`. `SIGNED_DIR` holds `ruxnwddm.sys`, `ruxnwddm-full.inf`, `ruxnwddm-full.cat`, `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnd3d12.dll`, `ruxnvk.dll`, `ruxnvk_icd.json`, `ruxngl.dll`, the 32-bit x86 WoW64 files (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnd3d12_32.dll`, `ruxnvk32.dll`, `ruxnvk32_icd.json`, `ruxngl32.dll`), `guesthouse-kosm-panel.exe`, and the public certificate as `ruxn-driver.cer`.
+The driver is installed by one file, `guesthouse-guest-setup.exe`. Three steps make it, all on the Mac:
+
+1. `dotnet build -c Release release/GuesthouseResize.csproj -o SIGNED_DIR` builds the display helper, and `ruxnmft/build.sh ROOT` the video decoder's DLLs; put them beside the signed driver files.
+2. `release/payload.sh SIGNED_DIR PAYLOAD` lays out what the program installs: `setup.ps1`, `driver\` with the INF, the catalog and the INF's files, the display helper, the Kosmodrom panel, and the public certificate when `SIGNED_DIR` has one. It prints the version, from the INF's `DriverVer`.
+3. Build `windows/setup` twice, for Windows on ARM with `--features guest` (the program) and for the Mac (the packer), then pack:
+   `guesthouse-setup --pack --exe target/aarch64-pc-windows-gnullvm/release/guesthouse-setup.exe --payload PAYLOAD --version VERSION --out guesthouse-guest-setup.exe`.
+
+To sign with your own certificate, sign the exes and DLLs in `PAYLOAD` before step 3, and the packed exe after it; signing the packed exe changes nothing the program reads. `guesthouse-setup --pack --uninstaller --exe ... --version VERSION --out PAYLOAD/uninstall.exe` makes the uninstaller ahead, so that it is signed with the rest.
+
+Try it in a guest with `guesthouse-guest-setup.exe --dry-run`, which changes nothing.
+
+## The package of loose files
+
+The Mac app fetches the driver as loose files today, until it is moved to the setup program. With the files signed, `release/package.sh SIGNED_DIR OUT_DIR` lays that package out: each file under the name it's published by, a `.sha256` beside each, and `guesthouse-windows-driver-latest.json`. `SIGNED_DIR` holds `ruxnwddm.sys`, `ruxnwddm-full.inf`, `ruxnwddm-full.cat`, `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnd3d12.dll`, `ruxnvk.dll`, `ruxnvk_icd.json`, `ruxngl.dll`, the 32-bit x86 WoW64 files (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnd3d12_32.dll`, `ruxnvk32.dll`, `ruxnvk32_icd.json`, `ruxngl32.dll`), `guesthouse-kosm-panel.exe`, and the public certificate as `ruxn-driver.cer`.
