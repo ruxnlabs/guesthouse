@@ -22,6 +22,10 @@ struct Manifest {
     files: Vec<Entry>,
     #[serde(default)]
     signature: String,
+    #[serde(default)]
+    macos_features_from: Option<String>,
+    #[serde(default)]
+    macos_features_signature: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -32,6 +36,14 @@ struct Entry {
     sha256: String,
     #[serde(default)]
     size: Option<u64>,
+}
+
+// Keep the package signature readable by older installers. The additional signature binds
+// the optional host recommendation to this exact package and its release signature.
+const HOST_FEATURES_PURPOSE: &str = "guesthouse-macos-driver-features";
+
+fn valid_host_version(version: &str) -> bool {
+    version == version.trim() && crate::is_version(version)
 }
 
 impl Manifest {
@@ -53,7 +65,17 @@ impl Manifest {
     fn verify(&self, purpose: &str, keys: &[&str]) -> bool {
         let fields = self.fields();
         let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
-        signed::verify(keys, purpose, &fields, &self.signature)
+        if !signed::verify(keys, purpose, &fields, &self.signature) {
+            return false;
+        }
+        match (&self.macos_features_from, &self.macos_features_signature) {
+            (None, None) => true,
+            (Some(version), Some(sig)) => {
+                valid_host_version(version)
+                    && signed::verify(keys, HOST_FEATURES_PURPOSE, &[purpose, &self.signature, version], sig)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -72,6 +94,15 @@ pub fn sign(text: &str, purpose: &str, seed: &str) -> Result<String, String> {
     let signature = signed::sign(seed, purpose, &fields)?;
     let mut value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let object = value.as_object_mut().ok_or("The driver's manifest is not an object.")?;
+    if let Some(version) = &manifest.macos_features_from {
+        if !valid_host_version(version) {
+            return Err("macos_features_from must be a three-part Guesthouse app version.".into());
+        }
+        let sig = signed::sign(seed, HOST_FEATURES_PURPOSE, &[purpose, &signature, version])?;
+        object.insert("macos_features_signature".into(), sig.into());
+    } else {
+        object.remove("macos_features_signature");
+    }
     object.insert("signature".to_owned(), signature.into());
     let signed = guesthouse_basics::json_text::pretty(&value) + "\n";
     // What was signed is what the file now says.
@@ -119,6 +150,21 @@ mod tests {
         assert_eq!(value["version"], "0.1.7");
         assert_eq!(value["files"][1]["size"], 4096);
         assert_eq!(value["files"][0]["as"], "install.sh");
+    }
+
+    #[test]
+    fn host_advice_is_bound_to_the_package_without_changing_the_legacy_signature() {
+        let (seed, key) = new_key().unwrap();
+        let plain = sign(&manifest(), LINUX, &seed).unwrap();
+        let text = changed(&plain, |v| v["macos_features_from"] = "0.19.3".into());
+        assert!(!verify(&text, LINUX, &[&key]));
+        let signed = sign(&text, LINUX, &seed).unwrap();
+        assert!(verify(&signed, LINUX, &[&key]));
+        assert_eq!(Manifest::read(&plain).unwrap().signature, Manifest::read(&signed).unwrap().signature);
+        let altered = changed(&signed, |v| v["macos_features_from"] = "9.0.0".into());
+        assert!(!verify(&altered, LINUX, &[&key]));
+        let malformed = changed(&signed, |v| v["macos_features_from"] = "later".into());
+        assert!(sign(&malformed, LINUX, &seed).is_err());
     }
 
     #[test]

@@ -74,7 +74,7 @@ fn ask_for(
         site,
         1_764_460_800,
         &mut sticks.maker(),
-        &served_serial(),
+        RequestOptions { serial: &served_serial(), mac: None },
     )
 }
 
@@ -245,7 +245,7 @@ fn the_parts_alone_are_refused_while_running_or_once_in() {
         &mut SiteWithIso { no_iso: false },
         1,
         &mut sticks.maker(),
-        &served_serial(),
+        RequestOptions { serial: &served_serial(), mac: None },
     );
     assert_eq!(running.unwrap_err(), clipboard_parts::RUNNING);
     reported_both(&world);

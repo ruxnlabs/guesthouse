@@ -4,3 +4,6 @@
 # It holds for every Windows program here, the service and guesthouse-hcs-boot too.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
