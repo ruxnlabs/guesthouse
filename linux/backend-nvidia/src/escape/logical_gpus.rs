@@ -4,7 +4,7 @@
 //! fills in each GPU's kind from the logical GPU list, so with that list empty every call on the
 //! handle from the GPU list fails as an invalid handle: the card's name, its architecture, and the
 //! check NGX, which runs DLSS, makes before anything else. One card is one logical GPU of one
-//! physical GPU. The layouts are from NVAPI's own reading of these answers (nvapi64_impl.dll 617.42).
+//! physical GPU.
 
 use super::{get, put};
 
