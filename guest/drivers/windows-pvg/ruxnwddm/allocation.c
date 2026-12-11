@@ -111,6 +111,13 @@ static void hold_surface(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 		     surface->pixel_bytes != 4u)) {
 			pvg_surface_release(display, surface);
 			status = STATUS_INVALID_PARAMETER;
+		} else if (NT_SUCCESS(status) && (surface->format == PVG_FORMAT_RGB10 || surface->format == PVG_FORMAT_BGR10)) {
+			if (!kosm_hdr10_scanout(a) || (al->info.format != FORMAT_R10G10B10A2_UNORM &&
+			    al->info.format != FORMAT_R10G10B10A2_TYPELESS) || surface->width != al->info.width ||
+			    surface->height != al->info.height || surface->pixel_bytes != 4u) {
+				pvg_surface_release(display, surface);
+				status = STATUS_INVALID_PARAMETER;
+			}
 		} else if (NT_SUCCESS(status) && a->kosm_only && expected_bpp == 8u) {
 			// VidMm's token allocation has its own bookkeeping pitch.
 			// Metal uses the separately aligned pitch of the exported storage.
@@ -175,6 +182,7 @@ NTSTATUS ruxnwddm_create_allocation(RUXNWDDM_ADAPTER *a, DXGKARG_CREATEALLOCATIO
 		    info->flags == (RUXNWDDM_ALLOC_PRIMARY | RUXNWDDM_ALLOC_SHARED) &&
 		    !info->surface_token && (info->format == FORMAT_B8G8R8A8_UNORM ||
 					     info->format == FORMAT_R8G8B8A8_UNORM ||
+					     info->format == FORMAT_R10G10B10A2_UNORM ||
 					     info->format == FORMAT_R16G16B16A16_FLOAT)) {
 			BOOLEAN fp16 = info->format == FORMAT_R16G16B16A16_FLOAT;
 			ULONG bpp = fp16 ? 8u : 4u;
@@ -187,7 +195,8 @@ NTSTATUS ruxnwddm_create_allocation(RUXNWDDM_ADAPTER *a, DXGKARG_CREATEALLOCATIO
 				goto undo;
 			}
 			status = pvg_surface_create(a->pvg->display_client, info->width, info->height,
-						    fp16 ? PVG_FORMAT_RGHA : PVG_FORMAT_BGRA, bpp, &al->surface);
+						    fp16 ? PVG_FORMAT_RGHA : (info->format == FORMAT_R10G10B10A2_UNORM ?
+						    PVG_FORMAT_RGB10 : PVG_FORMAT_BGRA), bpp, &al->surface);
 			if (!NT_SUCCESS(status)) {
 				ExFreePoolWithTag(al, POOL_TAG);
 				ai->hAllocation = NULL;

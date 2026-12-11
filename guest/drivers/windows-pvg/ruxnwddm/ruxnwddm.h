@@ -20,7 +20,7 @@
 
 #include "ruxnwddm_escape.h"
 
-#define RUXNWDDM_DRIVER_VERSION		0x000300e5u	// 0.3.229
+#define RUXNWDDM_DRIVER_VERSION		0x000300edu	// 0.3.237
 
 // The device's PCI ids. The driver checks them before it maps anything.
 #define RUXNWDDM_VENDOR_ID		0x106B
@@ -285,6 +285,9 @@ struct _RUXNWDDM_ADAPTER {
 	// full render and display (milestone 2), chosen at DriverEntry.
 	BOOLEAN full;
 	BOOLEAN kosm_only;
+	ULONGLONG link_change_id;
+	ULONG link_signature;
+	volatile LONG output_pq;	// active WDDM 2.2 timing, zero after adapter initialization
 	DXGKRNL_INTERFACE dxgk;
 	DXGK_DEVICE_INFO device_info;
 	BOOLEAN started;
@@ -352,6 +355,7 @@ static __forceinline void ruxnwddm_write(RUXNWDDM_ADAPTER *a, ULONG reg, ULONG v
 }
 
 // Negotiated standalone scRGB scanout and the modes its backing can hold.
+BOOLEAN kosm_hdr10_scanout(const RUXNWDDM_ADAPTER *a);
 BOOLEAN kosm_fp16_scanout(const RUXNWDDM_ADAPTER *a);
 BOOLEAN kosm_fp16_mode(const RUXNWDDM_ADAPTER *a, ULONG width, ULONG height);
 

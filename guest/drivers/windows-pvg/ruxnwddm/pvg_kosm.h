@@ -38,6 +38,8 @@
 #define KOSM_REGION_MOST	(256u << 20)
 #define KOSM_GATES		64u
 #define KOSM_SURFACE_FORMAT	80u	// MTLPixelFormatBGRA8Unorm
+#define KOSM_SURFACE_FORMAT_RGB10 90u
+#define KOSM_SURFACE_FORMAT_BGR10 94u
 #define KOSM_SURFACE_FORMAT_F16	115u	// MTLPixelFormatRGBA16Float
 #define KOSM_WAIT_KINDS		5u
 #define KOSM_MAGIC_WAIT_MS	2000u
@@ -260,7 +262,7 @@ void kosm_reap_add_ctx(RUXNWDDM_KOSM *kosm, RUXNWDDM_KOSM_CTX *ctx);
 void kosm_count_add(RUXNWDDM_KOSM *kosm, ULONG64 *counter, LONG64 delta);
 
 // pvg_kosm_surface.c
-ULONG kosm_fp16_pitch(const RUXNWDDM_ADAPTER *a, ULONG width, ULONG height);
+ULONG kosm_scanout_pitch(const RUXNWDDM_ADAPTER *a, ULONG width, ULONG height, ULONG format);
 ULONG kosm_surface_format(const struct pvg_surface *surface);
 void kosm_surfaces_init(RUXNWDDM_KOSM *kosm);
 NTSTATUS kosm_surface_mapping(RUXNWDDM_KOSM *kosm, struct pvg_surface *surface,

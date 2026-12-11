@@ -34,21 +34,29 @@ BOOLEAN kosm_fp16_scanout(const RUXNWDDM_ADAPTER *a)
 	       kosm->dev->caps.linear_align_log2[KOSM_SURFACE_FORMAT_F16] < 32u;
 }
 
+BOOLEAN kosm_hdr10_scanout(const RUXNWDDM_ADAPTER *a)
+{
+	return kosm_fp16_scanout(a) && a->kosm->helper_version >= ((1u << 16) | 12u) &&
+	       (a->kosm->dev->caps.features & KOSM_FEATURE_SURFACE_HDR10);
+}
+
 // The surface's visible width is independent of Metal's row alignment.
-ULONG kosm_fp16_pitch(const RUXNWDDM_ADAPTER *a, ULONG width, ULONG height)
+ULONG kosm_scanout_pitch(const RUXNWDDM_ADAPTER *a, ULONG width, ULONG height, ULONG format)
 {
 	ULONG64 pitch, size;
 	UCHAR shift;
 
-	if (!kosm_fp16_scanout(a) || !width || width > RUXNPVG_SURFACE_MAX_SIDE ||
+	ULONG bpp = format == KOSM_SURFACE_FORMAT_F16 ? 8u : 4u;
+
+	if (!(bpp == 8 ? kosm_fp16_scanout(a) : kosm_hdr10_scanout(a)) || !width || width > RUXNPVG_SURFACE_MAX_SIDE ||
 	    !height || height > RUXNPVG_SURFACE_MAX_SIDE)
 		return 0;
-	shift = a->kosm->dev->caps.linear_align_log2[KOSM_SURFACE_FORMAT_F16];
+	shift = a->kosm->dev->caps.linear_align_log2[format];
 	if (shift >= 32u)
 		return 0;
-	pitch = KOSM_ALIGN_UP(width * 8u, 1ULL << shift);
+	pitch = KOSM_ALIGN_UP(width * bpp, 1ULL << shift);
 	size = KOSM_ALIGN_UP(pitch * height, KOSM_HOST_PAGE);
-	if (pitch > 8u * 16384u + 64u || size > RUXNPVG_SURFACE_MAX_BYTES ||
+	if (pitch > bpp * 16384u + 64u || size > RUXNPVG_SURFACE_MAX_BYTES ||
 	    size > a->kosm->dev->caps.max_region_size)
 		return 0;
 	return (ULONG)pitch;
@@ -56,11 +64,15 @@ ULONG kosm_fp16_pitch(const RUXNWDDM_ADAPTER *a, ULONG width, ULONG height)
 
 BOOLEAN kosm_fp16_mode(const RUXNWDDM_ADAPTER *a, ULONG width, ULONG height)
 {
-	return kosm_fp16_pitch(a, width, height) != 0;
+	return kosm_scanout_pitch(a, width, height, KOSM_SURFACE_FORMAT_F16) != 0;
 }
 
 ULONG kosm_surface_format(const struct pvg_surface *surface)
 {
+	if (surface->format == PVG_FORMAT_RGB10 && surface->pixel_bytes == 4u)
+		return KOSM_SURFACE_FORMAT_RGB10;
+	if (surface->format == PVG_FORMAT_BGR10 && surface->pixel_bytes == 4u)
+		return KOSM_SURFACE_FORMAT_BGR10;
 	if (surface->format == PVG_FORMAT_BGRA && surface->pixel_bytes == 4u)
 		return KOSM_SURFACE_FORMAT;
 	if (surface->format == PVG_FORMAT_RGHA && surface->pixel_bytes == 8u)
@@ -80,8 +92,9 @@ static BOOLEAN surface_fits(RUXNWDDM_KOSM *kosm, const struct pvg_surface *surfa
 {
 	ULONG storage = kosm_surface_format(surface);
 
-	if (storage == KOSM_SURFACE_FORMAT_F16)
-		return view_format == storage && kosm_fp16_scanout(kosm->adapter) &&
+	if (storage == KOSM_SURFACE_FORMAT_F16 || storage == KOSM_SURFACE_FORMAT_RGB10 || storage == KOSM_SURFACE_FORMAT_BGR10)
+		return view_format == storage &&
+		       (storage == KOSM_SURFACE_FORMAT_F16 ? kosm_fp16_scanout(kosm->adapter) : kosm_hdr10_scanout(kosm->adapter)) &&
 		       surface->bytes <= kosm->dev->caps.max_region_size &&
 		       pitch_fits(kosm, surface->pitch, storage);
 	// A8/R8 glyph masks and RGBA/BGRA views have BGRA8 storage.

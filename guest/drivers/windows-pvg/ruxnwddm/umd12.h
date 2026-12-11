@@ -263,6 +263,7 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter12(D3D12DDIARG_OPENADAPTER *ar
 // umd12_inner.c
 HRESULT umd12_inner_create_device(UMD12_DEVICE *dev);
 HRESULT umd12_inner_serialize_rootsig(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc, ID3DBlob **blob);
+BOOL umd12_inner_hdr10(void);
 BOOL umd12_inner_surface_next(UINT width, UINT height);
 BOOL umd12_inner_surface_import_next(ULONG64 token, UINT width, UINT height);
 ULONG64 umd12_inner_surface_token(void);

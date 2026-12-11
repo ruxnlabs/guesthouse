@@ -70,14 +70,23 @@ static void APIENTRY check_handle_sizes(D3D10DDI_HDEVICE h, UINT *count, D3D11DD
 	*count = 0;
 }
 
+// A managed primary may flip straight to the host only when the allocation
+// actually names the exported surface. Companion textures need a blit.
+static BOOL hdr_flip_surface(const UMD_RESOURCE *r)
+{
+	if (!r || !r->allocation || !r->surface_token || r->display || r->samples > 1)
+		return FALSE;
+	return r->format == DXGI_FORMAT_R16G16B16A16_FLOAT || r->format == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
+	       r->format == DXGI_FORMAT_R10G10B10A2_UNORM || r->format == DXGI_FORMAT_R10G10B10A2_TYPELESS;
+}
+
 static void APIENTRY check_direct_flip(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE a,
 				       D3D10DDI_HRESOURCE b, UINT flags, BOOL *supported)
 {
+	const UMD_RESOURCE *app = a.pDrvPrivate, *desktop = b.pDrvPrivate;
 	UNREFERENCED_PARAMETER(h);
-	UNREFERENCED_PARAMETER(a);
-	UNREFERENCED_PARAMETER(b);
-	UNREFERENCED_PARAMETER(flags);
-	*supported = FALSE;
+	*supported = !flags && umd_inner_hdr10() && hdr_flip_surface(app) && hdr_flip_surface(desktop) &&
+		app->width == desktop->width && app->height == desktop->height;
 }
 
 static void APIENTRY destroy_device(D3D10DDI_HDEVICE h)

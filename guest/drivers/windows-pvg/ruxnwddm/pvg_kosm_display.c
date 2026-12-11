@@ -147,7 +147,9 @@ static BOOLEAN display_show_locked(RUXNWDDM_ADAPTER *a, RUXNWDDM_KOSM *kosm, str
 	KeMemoryBarrier();
 
 	RtlZeroMemory(&rec, sizeof(rec));
-	rec.hdr = KOSM_HDR(KOSM_OP_K_SHOW, KOSM_WORDS(struct kosm_k_show), 0);
+	rec.hdr = KOSM_HDR(KOSM_OP_K_SHOW, KOSM_WORDS(struct kosm_k_show),
+		((format == KOSM_SURFACE_FORMAT_RGB10 || format == KOSM_SURFACE_FORMAT_BGR10) &&
+		 a->output_pq) ? KOSM_SHOW_PQ : 0);
 	rec.mapping_id = mapping;
 	rec.width = surface->width;
 	rec.height = surface->height;

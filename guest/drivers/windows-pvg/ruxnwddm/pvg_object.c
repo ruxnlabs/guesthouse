@@ -97,7 +97,15 @@ static NTSTATUS surface_create(RUXNWDDM_CLIENT *client, struct ruxnpvg_bo_create
 	NTSTATUS status;
 
 	ULONG handle;
-	BOOLEAN hdr = (args->flags & RUXNPVG_BO_RGBA16F) != 0;
+	ULONG storage = args->flags & (RUXNPVG_BO_RGBA16F | RUXNPVG_BO_RGB10A2 | RUXNPVG_BO_BGR10A2);
+	ULONG format = PVG_FORMAT_BGRA;
+	switch (storage) {
+	case 0: break;
+	case RUXNPVG_BO_RGBA16F: format = PVG_FORMAT_RGHA; break;
+	case RUXNPVG_BO_RGB10A2: format = PVG_FORMAT_RGB10; break;
+	case RUXNPVG_BO_BGR10A2: format = PVG_FORMAT_BGR10; break;
+	default: return E_INVAL;
+	}
 
 	if (client->dead || !pvg->task_gate || (!pvg->adapter->kosm_only && !pvg->mapper_regs))
 		return E_NODEV;
@@ -105,8 +113,7 @@ static NTSTATUS surface_create(RUXNWDDM_CLIENT *client, struct ruxnpvg_bo_create
 	if (!handle)
 		return E_NOSPC;
 	status = pvg_surface_create(client, args->width, args->height,
-				    hdr ? PVG_FORMAT_RGHA : PVG_FORMAT_BGRA,
-				    hdr ? 8u : 4u, &surface);
+				    format, format == PVG_FORMAT_RGHA ? 8u : 4u, &surface);
 	if (!NT_SUCCESS(status))
 		return status;
 	if (!(args->flags & RUXNPVG_BO_NO_CPU)) {
@@ -136,13 +143,13 @@ static NTSTATUS bo_create(RUXNWDDM_CLIENT *client, struct ruxnpvg_bo_create *arg
 	ULONG slot;
 	NTSTATUS status;
 
-	if (args->pad || (args->flags & ~(RUXNPVG_BO_SURFACE | RUXNPVG_BO_NO_CPU | RUXNPVG_BO_RGBA16F)))
+	if (args->pad || (args->flags & ~(RUXNPVG_BO_SURFACE | RUXNPVG_BO_NO_CPU | RUXNPVG_BO_RGBA16F | RUXNPVG_BO_RGB10A2 | RUXNPVG_BO_BGR10A2)))
 		return E_INVAL;
 	if (args->flags & RUXNPVG_BO_SURFACE)
 		return surface_create(client, args);
 	if (client->pvg->adapter->kosm_only)
 		return STATUS_NOT_SUPPORTED;
-	if (args->flags & (RUXNPVG_BO_NO_CPU | RUXNPVG_BO_RGBA16F))
+	if (args->flags & (RUXNPVG_BO_NO_CPU | RUXNPVG_BO_RGBA16F | RUXNPVG_BO_RGB10A2 | RUXNPVG_BO_BGR10A2))
 		return E_INVAL;
 	if (args->width || args->height || !args->size || args->size > RUXNPVG_BO_MAX_BYTES)
 		return E_INVAL;

@@ -250,6 +250,16 @@ static HRESULT APIENTRY overlay_group_caps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROU
 	return S_OK;
 }
 
+static HRESULT APIENTRY overlay_color_space(DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT *args)
+{
+	args->Supported = umd_inner_hdr10() &&
+		((args->Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+		  args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) ||
+		 (args->Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
+		  args->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020));
+	return S_OK;
+}
+
 static HRESULT APIENTRY blt(DXGI_DDI_ARG_BLT *args)
 {
 	RECT dr = { (LONG)args->DstLeft, (LONG)args->DstTop, (LONG)args->DstRight, (LONG)args->DstBottom };
@@ -288,6 +298,8 @@ void umd_fill_dxgi(void *table, SIZE_T bytes)
 	// Present1 came with DXGI 1.3, at the same place in every later tier.
 	if (bytes >= RTL_SIZEOF_THROUGH_FIELD(DXGI1_3_DDI_BASE_FUNCTIONS, pfnPresent1))
 		((DXGI1_3_DDI_BASE_FUNCTIONS *)table)->pfnPresent1 = present1;
+	if (bytes >= RTL_SIZEOF_THROUGH_FIELD(DXGI1_4_DDI_BASE_FUNCTIONS, pfnCheckMultiplaneOverlayColorSpaceSupport))
+		((DXGI1_4_DDI_BASE_FUNCTIONS *)table)->pfnCheckMultiplaneOverlayColorSpaceSupport = overlay_color_space;
 	// The overlay entries came with DXGI 1.2 and 1.3, at the same places after.
 	if (bytes >= RTL_SIZEOF_THROUGH_FIELD(DXGI1_3_DDI_BASE_FUNCTIONS, pfnGetMultiplaneOverlayGroupCaps)) {
 		((DXGI1_3_DDI_BASE_FUNCTIONS *)table)->pfnGetMultiplaneOverlayCaps = overlay_caps;

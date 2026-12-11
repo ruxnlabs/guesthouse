@@ -50,7 +50,11 @@ helper and `kosmfb.rom`. The miniport binds to PCI `1af4:10f1` and enables
 owned SDR surfaces automatically. With protocol 1.11 and
 `KOSM_FEATURE_SURFACE_FP16`, it additionally offers linear scRGB
 (`R16G16B16A16_FLOAT`) source modes that fit the helper's pitch and size
-limits. The standalone monitor descriptor remains SDR. Older helpers keep
+limits. By default the standalone monitor advertises SDR. The experimental
+`GUESTHOUSE_KOSM_HDR10=1` host switch enables negotiation of packed 10-bit
+scanout on protocol 1.12. A helper with FP16 and both packed formats enables
+the HDR monitor descriptor. Windows on the test clone reports HDR support,
+but its active desktop stayed in SDR after the HDR request. Older helpers keep
 the existing SDR modes. Power off and select `"graphics_device": "pvg"` to
 switch the test machine back.
 
@@ -58,7 +62,8 @@ In `wddmtool kosm`, `fp16_scanout` reports negotiated support,
 `owned_fp16_regions` counts submitted FP16 region imports and
 `owned_fp16_shows` counts acknowledged flips. `standard_fp16_shows` is the
 subset from Windows standard primary allocations. On the Mac,
-`owned_fp16_copies` counts completed GPU copies to an FP16 output slot.
+`owned_fp16_copies` and `owned_pq_copies` count completed GPU copies to
+linear FP16 and BT.2100 PQ output slots.
 
 | Folder | What it is | Licence |
 |---|---|---|

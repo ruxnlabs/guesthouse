@@ -32,6 +32,7 @@ typedef struct _RUXNWDDM_ALLOCATION {
 	BOOLEAN standard_primary;
 	RUXNWDDM_LOCK aperture_lock;
 	LIST_ENTRY aperture_ranges;
+	volatile LONG64 present_id;
 	volatile LONG64 primary_address;	// newest flip address for this allocation
 	ULONG maker_process;		// who made it (or opened it), for the escapes
 	LIST_ENTRY link;		// in the adapter's list of live ones (alloc_list.c)
@@ -71,6 +72,8 @@ typedef struct _RUXNWDDM_FLIP {
 	volatile BOOLEAN stopping;
 	volatile BOOLEAN vsync_enabled;
 	volatile LONG64 presented_address;	// Kosm K_SHOW acknowledged by the helper
+	volatile LONG mpo_primary;
+	volatile LONG64 presented_id;
 	ULONG presented_mapping, submitted_mapping;
 	ULONG64 standard_shows;
 	PHYSICAL_ADDRESS address;	// as SetVidPnSourceAddress gave it
@@ -238,6 +241,9 @@ NTSTATUS ruxnwddm_control_interrupt(RUXNWDDM_ADAPTER *a, DXGK_INTERRUPT_TYPE typ
 NTSTATUS ruxnwddm_get_scan_line(RUXNWDDM_ADAPTER *a, DXGKARG_GETSCANLINE *args);
 
 // driver_full.c
+NTSTATUS ruxnwddm_check_primary_plane(const HANDLE adapter, DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 *args);
+NTSTATUS ruxnwddm_set_mpo_primary(const HANDLE adapter, DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *args);
+extern BOOLEAN ruxnwddm_hdr_timings;
 void ruxnwddm_fill_full(DRIVER_INITIALIZATION_DATA *init);
 
 #endif

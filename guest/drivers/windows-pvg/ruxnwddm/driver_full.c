@@ -254,6 +254,24 @@ static NTSTATUS set_source_address(const HANDLE adapter, const DXGKARG_SETVIDPNS
 	return ruxnwddm_set_source_address(adapter, args);
 }
 
+// During a color mode change VidSch flushes the old primary through the
+// overlay DDI even when the adapter advertises no overlay planes.
+static NTSTATUS disable_overlay_planes(const HANDLE adapter,
+	const DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY *args)
+{
+	DXGKARG_SETVIDPNSOURCEADDRESS flip = {0};
+
+	if (args->PlaneCount && !args->pPlanes)
+		return STATUS_INVALID_PARAMETER;
+	for (UINT i = 0; i < args->PlaneCount; i++) {
+		if (args->pPlanes[i].Enabled)
+			return STATUS_NOT_SUPPORTED;
+	}
+	flip.VidPnSourceId = args->VidPnSourceId;
+	flip.Flags = args->Flags;
+	return ruxnwddm_set_source_address(adapter, &flip);
+}
+
 static NTSTATUS control_interrupt(const HANDLE adapter, const DXGK_INTERRUPT_TYPE type, BOOLEAN enable)
 {
 	NTSTATUS status = ruxnwddm_control_interrupt(adapter, type, enable);
@@ -289,7 +307,12 @@ static NTSTATUS update_monitor_link_info(const HANDLE adapter, DXGKARG_UPDATEMON
 	if (args->VideoPresentTargetId != RUXNWDDM_TARGET_ID)
 		return STATUS_INVALID_PARAMETER;
 	if (((RUXNWDDM_ADAPTER *)adapter)->kosm_only) {
+		BOOLEAN hdr = kosm_hdr10_scanout(adapter);
 		args->MonitorLinkInfo.Capabilities.Value = 0;
+		args->MonitorLinkInfo.Capabilities.HighColorSpace = hdr;
+		args->MonitorLinkInfo.Capabilities.WideColorSpace = hdr;
+		args->MonitorLinkInfo.Capabilities.DynamicColorSpace = hdr;
+		args->MonitorLinkInfo.Capabilities.DynamicBitsPerColorChannel = hdr;
 		return STATUS_SUCCESS;
 	}
 	args->MonitorLinkInfo.Capabilities.WideColorSpace = 1;
@@ -310,6 +333,12 @@ static NTSTATUS set_target_adjusted_colorimetry(const HANDLE adapter,
 	if (target != RUXNWDDM_TARGET_ID)
 		return STATUS_INVALID_PARAMETER;
 	return STATUS_SUCCESS;
+}
+
+static NTSTATUS set_target_adjusted_colorimetry2(const HANDLE adapter,
+                                                 DXGKARG_SETTARGETADJUSTEDCOLORIMETRY2 *args)
+{
+	return set_target_adjusted_colorimetry(adapter, args->TargetId, args->AdjustedColorimetry);
 }
 
 static NTSTATUS set_target_gamma(const HANDLE adapter, const DXGKARG_SETTARGETGAMMA *args)
@@ -360,6 +389,8 @@ static NTSTATUS set_timings_from_vidpn(const HANDLE adapter, DXGKARG_SETTIMINGSF
 	RUXNWDDM_ADAPTER *a = (RUXNWDDM_ADAPTER *)adapter;
 	DXGKARG_COMMITVIDPN commit;
 	UINT i;
+	BOOLEAN pq = FALSE;
+	NTSTATUS status;
 
 	ruxnwddm_record_count(L"SetTimingsFromVidPn");
 	if (args->pResultsFlags)
@@ -367,8 +398,24 @@ static NTSTATUS set_timings_from_vidpn(const HANDLE adapter, DXGKARG_SETTIMINGSF
 	for (i = 0; i < args->PathCount; i++) {
 		DXGK_SET_TIMING_PATH_INFO *path = &args->pSetTimingPathInfo[i];
 
+		if (path->VidPnTargetId == RUXNWDDM_TARGET_ID && path->Input.Active) {
+			pq = ruxnwddm_hdr_timings
+				? path->OutputWireColorSpace == D3DDDI_OUTPUT_WIRE_COLOR_SPACE_G2084_P2020
+				: path->OutputColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+			ruxnwddm_record_ulong(L"HdrWire", path->OutputWireColorSpace);
+		}
 		path->OutputFlags = 0;
 		RtlZeroMemory(&path->TargetState, sizeof(path->TargetState));
+		if (ruxnwddm_hdr_timings) {
+			// WDK exposes the LinkConfigurationSucceeded enum name only to C++.
+			ULONG signature = (path->SelectedWireFormat.Value << 1) ^ (path->OutputWireColorSpace << 8) ^ path->Input.Active;
+			if (!a->link_change_id || path->Input.VidPnPathUpdates || signature != a->link_signature)
+				++a->link_change_id;
+			a->link_signature = signature;
+			path->TargetState.TargetId = path->VidPnTargetId;
+			path->TargetState.ConnectionChangeId = a->link_change_id;
+			path->TargetState.ConnectionStatus = 14;
+		}
 		path->DiagnosticInfo = 0x00ffffffu;
 	}
 	if (!args->hFunctionalVidPn || (args->PathCount > 0 && !args->pSetTimingPathInfo[0].Input.Active)) {
@@ -376,18 +423,46 @@ static NTSTATUS set_timings_from_vidpn(const HANDLE adapter, DXGKARG_SETTIMINGSF
 
 		KeAcquireSpinLock(&a->mode_lock, &irql);
 		a->mode_set = FALSE;
+		InterlockedExchange(&a->output_pq, FALSE);
 		KeReleaseSpinLock(&a->mode_lock, irql);
 		return STATUS_SUCCESS;
 	}
 	RtlZeroMemory(&commit, sizeof(commit));
 	commit.hFunctionalVidPn = args->hFunctionalVidPn;
 	commit.AffectedVidPnSourceId = D3DDDI_ID_ALL;
-	return ruxnwddm_commit_vidpn(a, &commit);
+	status = ruxnwddm_commit_vidpn(a, &commit);
+	if (NT_SUCCESS(status))
+		InterlockedExchange(&a->output_pq, pq);
+	return status;
 }
+
+// This device has only the primary plane and does not scale it.
+static NTSTATUS primary_plane_caps(const HANDLE adapter, DXGKARG_GETMULTIPLANEOVERLAYCAPS *args)
+{
+	UNREFERENCED_PARAMETER(adapter);
+	if (args->VidPnSourceId != RUXNWDDM_SOURCE_ID)
+		return STATUS_INVALID_PARAMETER;
+	args->MaxPlanes = args->MaxRGBPlanes = 1;
+	args->MaxYUVPlanes = 0;
+	args->OverlayCaps.Value = 0;
+	args->MaxStretchFactor = args->MaxShrinkFactor = 1.0f;
+	return STATUS_SUCCESS;
+}
+
+BOOLEAN ruxnwddm_hdr_timings;
 
 void ruxnwddm_fill_full(DRIVER_INITIALIZATION_DATA *init)
 {
+	ruxnwddm_hdr_timings = ruxnwddm_record_read(L"KosmHdrTimings") == 1;
 	init->Version = DXGKDDI_INTERFACE_VERSION_WDDM2_2;
+	if (ruxnwddm_hdr_timings) {
+		init->Version = DXGKDDI_INTERFACE_VERSION_WDDM2_5;
+		init->DxgkDdiSetTargetAdjustedColorimetry2 = set_target_adjusted_colorimetry2;
+		init->DxgkDdiGetMultiPlaneOverlayCaps = primary_plane_caps;
+		init->DxgkDdiCheckMultiPlaneOverlaySupport3 = ruxnwddm_check_primary_plane;
+		init->DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 = ruxnwddm_set_mpo_primary;
+		init->DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay = disable_overlay_planes;
+	}
 	init->DxgkDdiCreateDevice = create_device;
 	init->DxgkDdiDestroyDevice = destroy_device;
 	init->DxgkDdiCreateAllocation = create_allocation;
@@ -431,6 +506,8 @@ void ruxnwddm_fill_full(DRIVER_INITIALIZATION_DATA *init)
 	init->DxgkDdiSetTargetContentType = set_target_content_type;
 	init->DxgkDdiSetTargetAnalogCopyProtection = set_target_analog_copy_protection;
 	init->DxgkDdiSetTargetAdjustedColorimetry = set_target_adjusted_colorimetry;
-	init->DxgkDdiDisplayDetectControl = display_detect_control;
-	init->DxgkDdiQueryConnectionChange = query_connection_change;
+	if (!ruxnwddm_hdr_timings) {
+		init->DxgkDdiDisplayDetectControl = display_detect_control;
+		init->DxgkDdiQueryConnectionChange = query_connection_change;
+	}
 }
