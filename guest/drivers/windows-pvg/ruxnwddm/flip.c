@@ -55,11 +55,19 @@ static BOOLEAN report_vsync(PVOID context)
 {
 	RUXNWDDM_ADAPTER *a = context;
 	DXGKARGCB_NOTIFY_INTERRUPT_DATA note;
+	DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 plane = {0};
 
 	RtlZeroMemory(&note, sizeof(note));
 	note.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
 	note.CrtcVsync.VidPnTargetId = RUXNWDDM_TARGET_ID;
-	if (a->kosm_only)
+	if (InterlockedCompareExchange(&a->flip.mpo_primary, 0, 0)) {
+		plane.PresentId = InterlockedCompareExchange64(&a->flip.presented_id, 0, 0);
+		note.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
+		note.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = RUXNWDDM_TARGET_ID;
+		note.CrtcVsyncWithMultiPlaneOverlay2.PhysicalAdapterMask = 1;
+		note.CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount = 1;
+		note.CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo = &plane;
+	} else if (a->kosm_only)
 		note.CrtcVsync.PhysicalAddress.QuadPart =
 			InterlockedCompareExchange64(&a->flip.presented_address, 0, 0);
 	else
@@ -208,6 +216,7 @@ static NTSTATUS show_owned(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 {
 	RUXNWDDM_KOSM *kosm = a->kosm;
 	ULONG64 refused, seq, deadline;
+	LONG64 present_id = InterlockedCompareExchange64(&al->present_id, 0, 0);
 	LONG64 address = InterlockedCompareExchange64(&al->primary_address, 0, 0);
 
 	NTSTATUS status;
@@ -239,6 +248,9 @@ static NTSTATUS show_owned(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al)
 		return STATUS_DEVICE_DATA_ERROR;
 	a->flip.presented_mapping = a->flip.submitted_mapping;
 	InterlockedExchange64(&a->flip.presented_address, address);
+	// A disable can complete while the old surface is waiting for its host ack.
+	if (a->flip.shown == al)
+		InterlockedExchange64(&a->flip.presented_id, present_id);
 	if (al->surface->format == PVG_FORMAT_RGHA) {
 		kosm_count_add(kosm, &kosm->counts.owned_fp16_shows, 1);
 		if (al->standard_primary)
@@ -505,6 +517,8 @@ void ruxnwddm_flip_stop(RUXNWDDM_ADAPTER *a)
 		}
 		a->flip.submitted_mapping = a->flip.presented_mapping = 0;
 		a->flip.presented_address = 0;
+		a->flip.mpo_primary = FALSE;
+		a->flip.presented_id = 0;
 		a->flip.shown = a->flip.swapped = NULL;
 	}
 	a->flip.running = FALSE;
@@ -521,7 +535,8 @@ static BOOLEAN is_displayable(RUXNWDDM_ADAPTER *a, unsigned int format)
 
 // May come at the interrupt's level for a flip: no lock, no waiting, no
 // paging; the two fields are written with single stores.
-NTSTATUS ruxnwddm_set_source_address(RUXNWDDM_ADAPTER *a, const DXGKARG_SETVIDPNSOURCEADDRESS *args)
+static NTSTATUS set_primary(RUXNWDDM_ADAPTER *a, const DXGKARG_SETVIDPNSOURCEADDRESS *args,
+	BOOLEAN mpo, ULONGLONG present_id)
 {
 	RUXNWDDM_ALLOCATION *al = args->hAllocation;
 
@@ -539,12 +554,16 @@ NTSTATUS ruxnwddm_set_source_address(RUXNWDDM_ADAPTER *a, const DXGKARG_SETVIDPN
 		} else if (al->surface->format != PVG_FORMAT_BGRA || al->info.format == 24 || al->info.format == 23)
 			return STATUS_NOT_SUPPORTED;
 		InterlockedExchange64(&al->primary_address, args->PrimaryAddress.QuadPart);
+		InterlockedExchange64(&al->present_id, present_id);
 	}
 	a->flip.address = args->PrimaryAddress;
 	// Read here, while the allocation is surely alive, so that the DPC
 	// never needs to look inside one that may be going.
 	a->flip.shown_has_surface = al && al->surface && (al->standard_primary || is_displayable(a, al->info.format));
 	InterlockedExchangePointer((PVOID volatile *)&a->flip.shown, al);
+	if (mpo && !al)
+		InterlockedExchange64(&a->flip.presented_id, present_id);
+	InterlockedExchange(&a->flip.mpo_primary, mpo);
 	InterlockedIncrement64(&a->flip.flips);
 	if (a->flip.shown_has_surface) {
 		if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
@@ -555,6 +574,79 @@ NTSTATUS ruxnwddm_set_source_address(RUXNWDDM_ADAPTER *a, const DXGKARG_SETVIDPN
 		}
 	}
 	return STATUS_SUCCESS;
+}
+
+NTSTATUS ruxnwddm_set_source_address(RUXNWDDM_ADAPTER *a, const DXGKARG_SETVIDPNSOURCEADDRESS *args)
+{
+	return set_primary(a, args, FALSE, 0);
+}
+
+static BOOLEAN primary_plane_geometry(RUXNWDDM_ALLOCATION *al, const DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES3 *attr)
+{
+	const RECT full = { 0, 0, (LONG)al->info.width, (LONG)al->info.height };
+	return !attr->Flags.Value && !attr->Blend.Value && attr->Rotation <= D3DDDI_ROTATION_IDENTITY &&
+	       RtlCompareMemory(&attr->SrcRect, &full, sizeof(full)) == sizeof(full) &&
+	       RtlCompareMemory(&attr->DstRect, &full, sizeof(full)) == sizeof(full) &&
+	       RtlCompareMemory(&attr->ClipRect, &full, sizeof(full)) == sizeof(full);
+}
+
+NTSTATUS ruxnwddm_check_primary_plane(const HANDLE adapter, DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 *args)
+{
+	RUXNWDDM_ADAPTER *a = adapter;
+	DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *plane;
+	RUXNWDDM_ALLOCATION *al;
+
+	args->ReturnInfo.Value = 0;
+	args->Supported = FALSE;
+	if (!kosm_hdr10_scanout(a) || args->PostCompositionCount || args->PlaneCount != 1 || !args->ppPlanes)
+		return STATUS_SUCCESS;
+	plane = args->ppPlanes[0];
+	if (!plane || plane->LayerIndex || plane->VidPnSourceId != RUXNWDDM_SOURCE_ID)
+		return STATUS_SUCCESS;
+	al = plane->hAllocation;
+	if (!al || !al->surface || !primary_plane_geometry(al, &plane->PlaneAttributes))
+		return STATUS_SUCCESS;
+	if (al->surface->format == PVG_FORMAT_RGHA)
+		args->Supported = plane->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+	else if (al->surface->format == PVG_FORMAT_RGB10 || al->surface->format == PVG_FORMAT_BGR10)
+		args->Supported = a->output_pq && plane->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+	else if (al->surface->format == PVG_FORMAT_BGRA)
+		args->Supported = !a->output_pq && plane->PlaneAttributes.ColorSpaceType == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+	return STATUS_SUCCESS;
+}
+
+// A single unscaled desktop plane. The adapter has no overlay compositor.
+NTSTATUS ruxnwddm_set_mpo_primary(const HANDLE adapter, DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *args)
+{
+	DXGKARG_SETVIDPNSOURCEADDRESS flip = {0};
+	DXGK_MULTIPLANE_OVERLAY_PLANE3 *plane;
+	ULONGLONG present_id = 0;
+
+	args->OutputFlags.Value = 0;
+	flip.VidPnSourceId = args->VidPnSourceId;
+	if (args->PlaneCount > 1 || args->pPostComposition)
+		return STATUS_NOT_SUPPORTED;
+	if (args->PlaneCount) {
+		if (!args->ppPlanes || !(plane = args->ppPlanes[0]) || plane->LayerIndex)
+			return STATUS_INVALID_PARAMETER;
+		plane->OutputFlags.Value = 0;
+		present_id = plane->PresentId;
+		if (plane->InputFlags.Enabled) {
+			DXGK_PRIMARYCONTEXTDATA *data;
+			if (plane->ContextCount != 1 || !plane->ppContextData ||
+			    !(data = plane->ppContextData[0]) || !data->hAllocation)
+				return STATUS_INVALID_PARAMETER;
+			if (plane->PlaneAttributes.Flags.Value || plane->PlaneAttributes.Blend.Value ||
+			    plane->PlaneAttributes.Rotation > D3DDDI_ROTATION_IDENTITY ||
+			    RtlCompareMemory(&plane->PlaneAttributes.SrcRect, &plane->PlaneAttributes.DstRect,
+			                     sizeof(RECT)) != sizeof(RECT))
+				return STATUS_NOT_SUPPORTED;
+			flip.hAllocation = data->hAllocation;
+			flip.PrimarySegment = data->SegmentId;
+			flip.PrimaryAddress = data->SegmentAddress;
+		}
+	}
+	return set_primary(adapter, &flip, TRUE, present_id);
 }
 
 // An allocation about to be freed must not be copied from any more.
@@ -574,7 +666,7 @@ NTSTATUS ruxnwddm_control_interrupt(RUXNWDDM_ADAPTER *a, DXGK_INTERRUPT_TYPE typ
 {
 	// Only the vertical blank is ours to give; other kinds are accepted and
 	// never raised.
-	if (type == DXGK_INTERRUPT_CRTC_VSYNC)
+	if (type == DXGK_INTERRUPT_CRTC_VSYNC || type == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2)
 		a->flip.vsync_enabled = enable;
 	return STATUS_SUCCESS;
 }

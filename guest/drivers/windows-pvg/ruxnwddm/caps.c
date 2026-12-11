@@ -35,7 +35,7 @@ static void fill_caps(RUXNWDDM_ADAPTER *a, DXGK_DRIVERCAPS *caps, UINT size)
 	// The structure grows with the interface version, and Windows passes
 	// the one for the version this driver registered: zero what it gave.
 	RtlZeroMemory(caps, size);
-	caps->WDDMVersion = DXGKDDI_WDDMv2_2;
+	caps->WDDMVersion = ruxnwddm_hdr_timings && kosm_hdr10_scanout(a) ? DXGKDDI_WDDMv2_5 : DXGKDDI_WDDMv2_2;
 	caps->InterruptMessageNumber = a->kosm_only ? RUXNWDDM_MSG_KOSM : RUXNWDDM_MSG_GRAPHICS;
 	caps->HighestAcceptableAddress.QuadPart = -1;
 	caps->MemoryManagementCaps.VirtualAddressingSupported = 1;
@@ -233,10 +233,14 @@ NTSTATUS ruxnwddm_query_adapter_info_full(RUXNWDDM_ADAPTER *a, const DXGKARG_QUE
 		if (args->OutputDataSize < sizeof(*ext))
 			return STATUS_BUFFER_TOO_SMALL;
 		RtlZeroMemory(args->pOutputData, args->OutputDataSize);
-		if (!a->kosm_only || kosm_hdr10_scanout(a))
+		// Windows uses exactly one desktop HDR scanout format. Independent
+		// FP16 primaries remain available through VidPn mode enumeration.
+		if (!a->kosm_only || (!ruxnwddm_hdr_timings && kosm_hdr10_scanout(a)))
 			ext->Value = 0x04 | 0x08;
+		else if (kosm_hdr10_scanout(a))
+			ext->HdrARGB10ScanoutSupport = 1;
 		else if (kosm_fp16_scanout(a))
-			ext->Value = 0x04;	// FP16 scRGB source, with an SDR monitor descriptor.
+			ext->HdrFP16ScanoutSupport = 1;
 		return STATUS_SUCCESS;
 	}
 	case DXGKQAITYPE_QUERYCOLORIMETRYOVERRIDES:

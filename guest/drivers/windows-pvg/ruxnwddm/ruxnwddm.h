@@ -20,7 +20,7 @@
 
 #include "ruxnwddm_escape.h"
 
-#define RUXNWDDM_DRIVER_VERSION		0x000300e6u	// 0.3.230
+#define RUXNWDDM_DRIVER_VERSION		0x000300edu	// 0.3.237
 
 // The device's PCI ids. The driver checks them before it maps anything.
 #define RUXNWDDM_VENDOR_ID		0x106B
@@ -285,6 +285,8 @@ struct _RUXNWDDM_ADAPTER {
 	// full render and display (milestone 2), chosen at DriverEntry.
 	BOOLEAN full;
 	BOOLEAN kosm_only;
+	ULONGLONG link_change_id;
+	ULONG link_signature;
 	volatile LONG output_pq;	// active WDDM 2.2 timing, zero after adapter initialization
 	DXGKRNL_INTERFACE dxgk;
 	DXGK_DEVICE_INFO device_info;
