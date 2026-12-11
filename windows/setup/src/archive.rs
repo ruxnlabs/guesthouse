@@ -111,7 +111,7 @@ impl Archive {
     /// service runs in each Windows guest, and its viewer, which the app starts.
     pub fn has_screen(&self) -> bool {
         let has = |path: &str| self.index.payload.iter().any(|e| e.path.eq_ignore_ascii_case(path));
-        has(crate::engine::SCREEN_HOST_SETUP) && has(crate::engine::VIEWER_EXE)
+        has(crate::product::SCREEN_HOST_SETUP) && has(crate::product::VIEWER_EXE)
     }
 
     /// The bare exe, as `out`.
@@ -327,6 +327,11 @@ fn finish(to: &mut dyn Write, at: u64, index: &Index, exe_len: u64) -> io::Resul
 
 // ---- Packing (the build) ----
 
+/// A packed path, which has backslashes, as a path of the system the packer runs on.
+fn native(rel: &str) -> PathBuf {
+    if cfg!(windows) { PathBuf::from(rel) } else { PathBuf::from(rel.replace('\\', "/")) }
+}
+
 /// Every file under `root`, relative, with backslashes.
 fn files_under(root: &Path) -> io::Result<Vec<String>> {
     let mut out = Vec::new();
@@ -372,7 +377,7 @@ pub fn pack(
     let mut collect = |root: &Path| -> io::Result<Vec<Entry>> {
         let mut entries = Vec::new();
         for rel in files_under(root)? {
-            let path = root.join(&rel);
+            let path = root.join(native(&rel));
             let (size, sha) = hash_file(&path)?;
             let name = rel.rsplit('\\').next().unwrap_or(&rel).to_ascii_lowercase();
             blobs.entry(sha.clone()).or_insert((size, path, name));
@@ -465,13 +470,26 @@ impl<W: Write> Write for Counter<'_, W> {
 }
 
 /// `--pack`: the build's command. Prints what went where.
+///
+/// The program the files are packed onto is this one, or `--exe FILE`: a build of it for Windows,
+/// which is how a setup is packed on another system.
 pub fn pack_command(args: &crate::Args) -> i32 {
+    #[cfg(windows)]
     crate::system::attach_console();
     let (Some(payload), Some(version), Some(out)) = (&args.payload, &args.version, &args.out) else {
-        println!("usage: guesthouse-setup --pack [--runtime DIR] --payload DIR --version V --out FILE");
+        println!(
+            "usage: guesthouse-setup --pack [--exe FILE] [--runtime DIR] --payload DIR --version V --out FILE"
+        );
         return 2;
     };
-    let exe = std::env::current_exe().expect("this exe");
+    let exe = match &args.exe {
+        Some(exe) => exe.clone(),
+        None if cfg!(windows) => std::env::current_exe().expect("this exe"),
+        None => {
+            println!("--pack needs --exe FILE here: the setup program built for Windows");
+            return 2;
+        }
+    };
     let started = std::time::Instant::now();
     match pack(&exe, args.runtime.as_deref(), payload, version, out) {
         Ok(r) => {
@@ -518,12 +536,14 @@ mod tests {
 
     fn tree(root: &Path, files: &[(&str, &[u8])]) {
         for (path, bytes) in files {
-            let p = root.join(path);
+            let p = root.join(native(path));
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, bytes).unwrap();
         }
     }
 
+    // Unpacking is Windows' part: the paths it writes have backslashes.
+    #[cfg(windows)]
     #[test]
     fn packs_unpacks_and_carries_shared_files_once() {
         let dir = std::env::temp_dir().join(format!("rm-archive-test-{}", std::process::id()));

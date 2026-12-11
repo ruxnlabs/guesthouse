@@ -95,6 +95,7 @@ pub fn installs(has_app: bool, has_screen: bool) -> Vec<(&'static str, &'static 
     items
 }
 /// Under that list.
+#[cfg(windows)]
 pub fn welcome_note() -> String {
     format!(
         "Your machines are kept in {}, and an update leaves them alone. Settings > Apps > Guesthouse removes the rest again.",

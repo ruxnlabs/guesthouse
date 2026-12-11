@@ -138,7 +138,7 @@ pub fn facts(ctx: &Ctx, archive: Option<&Archive>) -> Facts {
     }
 }
 
-pub use crate::product::{APP_EXE, SCREEN_HOST_SETUP, VIEWER_EXE};
+pub use crate::product::APP_EXE;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepInfo {
