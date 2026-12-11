@@ -29,6 +29,10 @@ typedef struct _RUXNWDDM_ALLOCATION {
 	// The device surface it lies over, held by the display's client, for
 	// allocations made with RUXNWDDM_ALLOC_SURFACE; NULL otherwise.
 	struct pvg_surface *surface;
+	BOOLEAN standard_primary;
+	RUXNWDDM_LOCK aperture_lock;
+	LIST_ENTRY aperture_ranges;
+	volatile LONG64 primary_address;	// newest flip address for this allocation
 	ULONG maker_process;		// who made it (or opened it), for the escapes
 	LIST_ENTRY link;		// in the adapter's list of live ones (alloc_list.c)
 } RUXNWDDM_ALLOCATION;
@@ -38,7 +42,8 @@ struct _RUXNWDDM_DEVICE {
 	HANDLE runtime_handle;
 	// Its task's client, made at its first task escape (pvg_client.c).
 	struct _RUXNWDDM_CLIENT *volatile client;
-	struct _RUXNWDDM_KOSM_CTX *volatile kosm_ctx;
+	RUXNWDDM_LOCK kosm_ctx_lock;
+	struct _RUXNWDDM_KOSM_CTX *kosm_ctx;
 };
 
 typedef struct _RUXNWDDM_CONTEXT {
@@ -65,6 +70,9 @@ typedef struct _RUXNWDDM_FLIP {
 	BOOLEAN running;
 	volatile BOOLEAN stopping;
 	volatile BOOLEAN vsync_enabled;
+	volatile LONG64 presented_address;	// Kosm K_SHOW acknowledged by the helper
+	ULONG presented_mapping, submitted_mapping;
+	ULONG64 standard_shows;
 	PHYSICAL_ADDRESS address;	// as SetVidPnSourceAddress gave it
 	// Written at the interrupt's level, so with interlocked stores only.
 	RUXNWDDM_ALLOCATION *volatile shown;
@@ -88,6 +96,7 @@ typedef struct _RUXNWDDM_FLIP {
 	ULONG64 vsyncs_late;		// callbacks a period or more late
 	ULONG64 vsyncs_resynced;	// times the schedule was moved on
 	KEVENT copy_wake;
+	KEVENT show_wake;
 	// Timing, all from KeQueryPerformanceCounter, for the frame rate's
 	// questions (run rn16: 60 frames presented, about 47 swaps shown).
 	LONGLONG first_vsync, last_vsync, first_swap, last_swap, qpc_frequency;
@@ -95,10 +104,10 @@ typedef struct _RUXNWDDM_FLIP {
 	ULONG64 swap_times[RUXNWDDM_SWAP_TIME_BUCKETS];	// <2, <4, <8, <16, more ms
 	ULONG64 swap_most_us;
 	ULONG64 superseded;		// flips replaced before the worker showed them
-	ULONG64 flips_seen;		// a->flip.flips when the worker last looked
-	PKTHREAD thread;
+	volatile ULONG64 flips_seen;		// a->flip.flips when the worker last looked
+	HANDLE thread;
 	ULONG64 vsyncs;
-	ULONG64 flips;
+	volatile LONG64 flips;
 	volatile LONG immediate_pending;	// FlipImmediate requested swap from DIRQL
 	volatile LONG64 last_swap_done_it;	// KeQueryInterruptTime when EVENT_SWAP_DONE fired
 } RUXNWDDM_FLIP;
@@ -197,6 +206,9 @@ NTSTATUS ruxnwddm_close_allocation(RUXNWDDM_ADAPTER *a, const DXGKARG_CLOSEALLOC
 // paging.c
 NTSTATUS ruxnwddm_build_paging_buffer(RUXNWDDM_ADAPTER *a, DXGKARG_BUILDPAGINGBUFFER *args);
 SIZE_T ruxnwddm_root_page_table_size(DXGKARG_GETROOTPAGETABLESIZE *args);
+NTSTATUS ruxnwddm_primary_map(RUXNWDDM_ALLOCATION *al, SIZE_T first, SIZE_T count, PMDL mdl, ULONG offset);
+void ruxnwddm_primary_unmap(RUXNWDDM_ALLOCATION *al, SIZE_T first, SIZE_T count);
+NTSTATUS ruxnwddm_primary_snapshot(RUXNWDDM_ALLOCATION *al, ULONG64 address);
 void ruxnwddm_free_pages_list(RUXNWDDM_ALLOCATION *al);
 
 // render.c

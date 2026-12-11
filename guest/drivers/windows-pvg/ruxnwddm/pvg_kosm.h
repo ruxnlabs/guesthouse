@@ -29,7 +29,7 @@
 #define KOSM_STATUS_GONE	4u
 
 // Kernel block: kosm_kernel_block struct followed by the 16 KiB kernel ring.
-#define KOSM_KRING_OFFSET	((ULONG)KOSM_ALIGN_UP(sizeof(struct kosm_kernel_block), KOSM_HOST_PAGE))
+#define KOSM_KRING_OFFSET	((ULONG)KOSM_ALIGN_UP(KOSM_KERNEL_BLOCK_MOST, KOSM_HOST_PAGE))
 #define KOSM_KRING_SIZE		KOSM_HOST_PAGE
 #define KOSM_KBLOCK_BYTES	(KOSM_KRING_OFFSET + KOSM_KRING_SIZE)
 
@@ -95,6 +95,7 @@ typedef struct _RUXNWDDM_KOSM_REGION {
 	PHYSICAL_ADDRESS phys;
 	// KOSM_REGION_SURFACE: kernel hold on a PVG mapper surface.
 	struct pvg_surface *surface;
+	BOOLEAN owned_surface;
 } RUXNWDDM_KOSM_REGION;
 
 typedef struct _RUXNWDDM_KOSM_BIND {
@@ -160,6 +161,12 @@ typedef struct _RUXNWDDM_KOSM_COUNTS {
 	ULONG64 cursor_records;
 	ULONG64 unshows;
 	ULONG64 mode_lists;
+	ULONG64 owned_shows;
+	ULONG64 owned_regions;
+	ULONG64 mapper_regions;
+	ULONG64 owned_fp16_regions;
+	ULONG64 owned_fp16_shows;
+	ULONG64 standard_fp16_shows;
 } RUXNWDDM_KOSM_COUNTS;
 
 struct _RUXNWDDM_KOSM {
@@ -206,6 +213,17 @@ struct _RUXNWDDM_KOSM {
 	ULONG64 pool_used_bytes;
 	RUXNWDDM_KOSM_COUNTS counts;
 
+	// The mapper lock protects registrations across adapter starts, including free_seq.
+	BOOLEAN surfaces_enabled;
+	RTL_BITMAP surface_bitmap;
+	ULONG surface_ids[KOSM_SURFACES_MOST / 32u];
+	LIST_ENTRY registered_surfaces;
+	volatile LONG registered_count;
+	volatile LONG dying_count;
+	ULONG64 surfaces_made;
+	ULONG64 surface_frees;
+	ULONG64 surface_acks;
+
 	// Direct display over the kernel ring (pvg_kosm_display.c).
 	BOOLEAN display;
 	BOOLEAN display_all;
@@ -227,8 +245,10 @@ NTSTATUS kosm_start(RUXNWDDM_ADAPTER *a);
 void kosm_stop(RUXNWDDM_ADAPTER *a);
 void kosm_irq(RUXNWDDM_KOSM *kosm);
 void kosm_dpc(RUXNWDDM_KOSM *kosm);
+BOOLEAN kosm_helper_departed(RUXNWDDM_KOSM *kosm);
 BOOLEAN kosm_helper_gone(RUXNWDDM_KOSM *kosm);
 void kosm_ring_doorbell(RUXNWDDM_KOSM *kosm);
+NTSTATUS kosm_kring_try_put(RUXNWDDM_KOSM *kosm, const void *record, ULONG bytes);
 NTSTATUS kosm_kring_put(RUXNWDDM_KOSM *kosm, const void *record, ULONG bytes);
 NTSTATUS kosm_pool_alloc(RUXNWDDM_KOSM *kosm, ULONG64 size, INT *slab_idx,
 			 ULONG *first_page, ULONG *pages, RUXNWDDM_PAGES *direct,
@@ -239,11 +259,22 @@ void kosm_reap_add_region(RUXNWDDM_KOSM *kosm, RUXNWDDM_KOSM_REGION *region);
 void kosm_reap_add_ctx(RUXNWDDM_KOSM *kosm, RUXNWDDM_KOSM_CTX *ctx);
 void kosm_count_add(RUXNWDDM_KOSM *kosm, ULONG64 *counter, LONG64 delta);
 
+// pvg_kosm_surface.c
+ULONG kosm_fp16_pitch(const RUXNWDDM_ADAPTER *a, ULONG width, ULONG height);
+ULONG kosm_surface_format(const struct pvg_surface *surface);
+void kosm_surfaces_init(RUXNWDDM_KOSM *kosm);
+NTSTATUS kosm_surface_mapping(RUXNWDDM_KOSM *kosm, struct pvg_surface *surface,
+			      ULONG view_format, BOOLEAN for_region, ULONG *mapping);
+void kosm_surface_retire(struct pvg_surface *surface);
+BOOLEAN kosm_surfaces_reap(RUXNWDDM_KOSM *kosm);
+void kosm_reap_schedule(RUXNWDDM_KOSM *kosm);
+
 // pvg_kosm_display.c
 void kosm_display_init(RUXNWDDM_KOSM *kosm);
 void kosm_display_dpc(RUXNWDDM_KOSM *kosm);
 
 // pvg_kosm_ctx.c
+BOOLEAN kosm_quiesce_surface_regions(RUXNWDDM_KOSM *kosm);
 void kosm_ctx_hold(RUXNWDDM_KOSM_CTX *ctx);
 void kosm_ctx_drop(RUXNWDDM_KOSM_CTX *ctx);
 void kosm_region_hold(RUXNWDDM_KOSM_REGION *region);
@@ -259,6 +290,7 @@ NTSTATUS kosm_event_bind_escape(RUXNWDDM_KOSM_CTX *ctx,
 				struct ruxnwddm_escape_kosm_event_bind *req);
 
 // pvg_kosm_pages.c
+NTSTATUS kosm_pages_table(PMDL mdl, ULONG64 size, RUXNWDDM_PAGES *table, ULONG *pieces);
 NTSTATUS kosm_pages_alloc(ULONG64 size, MEMORY_CACHING_TYPE cache, PMDL *mdl_out,
 			  RUXNWDDM_PAGES *table_out, ULONG *pieces_out);
 NTSTATUS kosm_pages_map_user(PMDL mdl, MEMORY_CACHING_TYPE cache, PVOID *user_out);

@@ -41,6 +41,7 @@ pub const ENV_ARCHIVE: &str = "GUESTHOUSE_KOSM_ARCHIVE";
 pub const ENV_STATS_MS: &str = "GUESTHOUSE_KOSM_STATS_MS";
 
 const ABI: u32 = 2;
+const KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16: u64 = 1 << 0;
 const HOST_PAGE: u64 = 16384;
 const REGION_GUEST: u32 = 1;
 
@@ -104,6 +105,8 @@ struct Config {
     show: Option<ShowFn>,
     /// The rest of the display (protocol 1.8), for a dylib that has `kosm_host_modes`.
     display: Option<DisplayFn>,
+    /// Host exporter formats for owned surfaces. Older dylibs read only their known prefix.
+    owned_scanout_flags: u64,
 }
 
 /// `struct kosm_host_stats` of kosm_host.h.
@@ -312,13 +315,14 @@ unsafe extern "C" fn retain_surface(user: *mut c_void, mapping_id: u32) -> *mut 
     }
 }
 
-/// Maps Kosmodrom's `MTLPixelFormat` (`115` = `RGBA16Float`) to the `rmframes` slot format.
-fn show_format(mtl_format: u32) -> u32 {
+/// Maps a known Metal format to its matching export slot. RGhA carries linear scRGB.
+fn show_format(mtl_format: u32) -> Option<u32> {
+    const MTL_PIXEL_FORMAT_BGRA8_UNORM: u32 = 80;
     const MTL_PIXEL_FORMAT_RGBA16_FLOAT: u32 = 115;
-    if mtl_format == MTL_PIXEL_FORMAT_RGBA16_FLOAT {
-        crate::export::FORMAT_RGHA
-    } else {
-        crate::export::FORMAT_BGRA
+    match mtl_format {
+        MTL_PIXEL_FORMAT_BGRA8_UNORM => Some(crate::export::FORMAT_BGRA),
+        MTL_PIXEL_FORMAT_RGBA16_FLOAT => Some(crate::export::FORMAT_RGHA),
+        _ => None,
     }
 }
 
@@ -337,6 +341,10 @@ unsafe extern "C" fn show(
     // SAFETY: as in `map`.
     let shared = unsafe { &*(user as *const Shared) };
     let gate = Arc::clone(&shared.gate);
+    let Some(format) = show_format(format) else {
+        gate.tell(seq, false);
+        return;
+    };
     let surface = ShownSurface { mapping, width, height, pitch };
     // One the dylib keeps itself comes with the dylib's texture over it; without that texture
     // there is nothing to show it from.
@@ -345,13 +353,7 @@ unsafe extern "C" fn show(
     let sent = !matches!(texture, Some(None))
         && shared.export.as_ref().is_some_and(|export| {
             let export = export.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let show = Show {
-                surface,
-                format: show_format(format),
-                seq,
-                told: Arc::clone(&told),
-                texture: texture.flatten(),
-            };
+            let show = Show { surface, format, seq, told: Arc::clone(&told), texture: texture.flatten() };
             export.send(Shown::Surface(show)).is_ok()
         });
     if !sent {
@@ -579,6 +581,12 @@ pub fn start(
             .map(|_| retain_surface as unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void),
         show: shows.then_some(show as ShowFn),
         display: modes.map(|_| display as DisplayFn),
+        // The standalone exporter owns its slots. A PVG display can take hybrid slots back.
+        owned_scanout_flags: if surfaces.is_none() && shows && own_texture.is_some() {
+            KOSM_HOST_OWNED_SCANOUT_LINEAR_FP16
+        } else {
+            0
+        },
     };
     // SAFETY: `config` and everything it points to live through the call; the pages stay mapped
     // by `shared.memory`, the doorbell by `Running`, until stop.
@@ -624,17 +632,19 @@ mod tests {
     }
 
     #[test]
-    fn k_show_maps_rgba16f_to_rgha_and_others_to_bgra() {
-        assert_eq!(show_format(115), u32::from_be_bytes(*b"RGhA"));
-        assert_eq!(show_format(80), u32::from_be_bytes(*b"BGRA"));
-        assert_eq!(show_format(0), u32::from_be_bytes(*b"BGRA"));
+    fn k_show_routes_bgra8_and_linear_rgba16f_to_matching_slots() {
+        assert_eq!(show_format(115), Some(u32::from_be_bytes(*b"RGhA")));
+        assert_eq!(show_format(80), Some(u32::from_be_bytes(*b"BGRA")));
+        assert_eq!(show_format(0), None);
+        assert_eq!(show_format(90), None); // RGB10A2Unorm
     }
 
     #[test]
     fn config_is_kosm_host_config() {
         // kosm_host.h (ABI 2) on aarch64 and x86_64 macOS: retain_surface at 120 ends what every
         // dylib reads (128 bytes), show at 128 is the display's and display at 136 the rest of it.
-        assert_eq!(std::mem::size_of::<Config>(), 144);
+        assert_eq!(std::mem::size_of::<Config>(), 152);
+        assert_eq!(std::mem::offset_of!(Config, owned_scanout_flags), 144);
         assert_eq!(std::mem::offset_of!(Config, display), 136);
         assert_eq!(std::mem::size_of::<DisplayEvent>(), 48);
         assert_eq!(std::mem::offset_of!(DisplayEvent, glyph), 40);

@@ -174,8 +174,10 @@ static NTSTATUS remove_device(PVOID context)
 		// client went with its kernel device.
 		if (a->pvg && a->pvg->display_client)
 			pvg_client_close(a->pvg->display_client);
-		if (a->pvg)
+		if (a->pvg) {
+			pvg_display_free(a->pvg);
 			ExFreePoolWithTag(a->pvg, POOL_TAG);
+		}
 		ExFreePoolWithTag(a, POOL_TAG);
 	}
 	return STATUS_SUCCESS;
@@ -277,7 +279,7 @@ static void write_dtd(UCHAR *dtd, ULONG w, ULONG h, ULONG hz)
 // Keep Block 0 static so Windows CCD preserves one RXN00010_01_07EA_<edid[127]> monitor
 // identity across window resizes, while updating the CTA-861-G extension Block 1 DTD so
 // Windows re-reads RecommendMonitorModes after a hotplug pulse.
-static void build_hdr_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
+static void build_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 {
 	static const UCHAR cta_hdr[] = {
 		0x02, 0x03, 0x0f, 0x01,
@@ -324,7 +326,7 @@ static void build_hdr_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	edid[17] = 36;		// 2026
 	edid[18] = 1;
 	edid[19] = 4;
-	edid[20] = 0xb5;	// digital, 10 bpc, DisplayPort
+	edid[20] = a->kosm_only ? 0xa5 : 0xb5;	// digital, 10 bpc, DisplayPort
 	edid[21] = 34;		// 34 cm wide (~15.3" Retina class)
 	edid[22] = 19;		// 19 cm tall
 	edid[23] = 120;		// gamma 2.2
@@ -347,12 +349,17 @@ static void build_hdr_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	for (i = 38; i < 54; i++)
 		edid[i] = 0x01;
 
-	write_dtd(edid + 54, 1280, 800, 60);
+	if (a->kosm_only)
+		write_dtd(edid + 54, w, h, hz);
+	else
+		write_dtd(edid + 54, 1280, 800, 60);
 	RtlCopyMemory(edid + 72, range_desc, sizeof(range_desc));
 	RtlCopyMemory(edid + 90, name_desc, sizeof(name_desc));
 	RtlCopyMemory(edid + 108, dummy_desc, sizeof(dummy_desc));
-	edid[126] = 1;
+	edid[126] = a->kosm_only ? 0 : 1;
 	edid[127] = edid_checksum(edid);
+	if (a->kosm_only)
+		return;
 
 	RtlCopyMemory(edid + 128, cta_hdr, sizeof(cta_hdr));
 	write_dtd(edid + 128 + sizeof(cta_hdr), w, h, hz);
@@ -365,16 +372,16 @@ static NTSTATUS query_device_descriptor(PVOID context, ULONG child, PDXGK_DEVICE
 {
 	RUXNWDDM_ADAPTER *a = (RUXNWDDM_ADAPTER *)context;
 	UCHAR edid[256];
-	ULONG avail;
+	ULONG avail, length = a->kosm_only ? 128u : sizeof(edid);
 
 	if (!a->full || child != RUXNWDDM_TARGET_ID)
 		return STATUS_GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED;
 	if (!descriptor || !descriptor->DescriptorBuffer || !descriptor->DescriptorLength)
 		return STATUS_INVALID_PARAMETER;
-	if (descriptor->DescriptorOffset >= sizeof(edid))
+	if (descriptor->DescriptorOffset >= length)
 		return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
-	build_hdr_edid(a, edid);
-	avail = min(descriptor->DescriptorLength, (ULONG)sizeof(edid) - descriptor->DescriptorOffset);
+	build_edid(a, edid);
+	avail = min(descriptor->DescriptorLength, length - descriptor->DescriptorOffset);
 	RtlCopyMemory(descriptor->DescriptorBuffer, edid + descriptor->DescriptorOffset, avail);
 	descriptor->DescriptorLength = avail;
 	ruxnwddm_klog_event(" ddi QueryDeviceDescriptor off,len,c01", descriptor->DescriptorOffset, avail,

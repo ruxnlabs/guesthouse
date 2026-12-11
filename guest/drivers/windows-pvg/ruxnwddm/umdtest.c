@@ -21,8 +21,7 @@
 #include <dxgi.h>
 #include <d3d11.h>
 
-#define OUR_VENDOR	0x106B
-#define OUR_DEVICE	0xEEEE
+#include "../probe_pci_ids.h"
 
 static char out_buf[512];
 static unsigned int out_len;
@@ -85,13 +84,18 @@ static IDXGIAdapter1 *our_adapter(void)
 		return NULL;
 	for (i = 0; IDXGIFactory1_EnumAdapters1(factory, i, &adapter) == S_OK; i++) {
 		DXGI_ADAPTER_DESC1 desc;
+		HRESULT hr = IDXGIAdapter1_GetDesc1(adapter, &desc);
 
-		IDXGIAdapter1_GetDesc1(adapter, &desc);
-		put_hex("adapter vendor", desc.VendorId);
-		put_hex("adapter device", desc.DeviceId);
-		if (desc.VendorId == OUR_VENDOR && desc.DeviceId == OUR_DEVICE) {
-			IDXGIFactory1_Release(factory);
-			return adapter;
+		if (SUCCEEDED(hr)) {
+			put_hex("adapter vendor", desc.VendorId);
+			put_hex("adapter device", desc.DeviceId);
+			if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+			    ruxn_probe_pci_match(desc.VendorId, desc.DeviceId)) {
+				IDXGIFactory1_Release(factory);
+				return adapter;
+			}
+		} else {
+			put_hex("GetDesc1 error", (ULONG)hr);
 		}
 		IDXGIAdapter1_Release(adapter);
 	}

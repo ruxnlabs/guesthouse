@@ -38,15 +38,13 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "../probe_pci_ids.h"
 #include "triangle_dxbc.h"
 #include "d3d11occl.h"
 
 #define W 256
 #define H 256
 #define CLEAR 0x40
-// The paravirtualized device, as DXGI names ruxnwddm's adapter.
-#define OUR_VENDOR 0x106B
-#define OUR_DEVICE 0xEEEE
 
 static WCHAR folder[MAX_PATH];
 
@@ -112,11 +110,15 @@ static IDXGIAdapter *our_adapter(void)
 	if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory)))
 		return NULL;
 	for (i = 0; IDXGIFactory1_EnumAdapters1(factory, i, &adapter) == S_OK; i++) {
-		if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &desc)) && desc.VendorId == OUR_VENDOR &&
-		    desc.DeviceId == OUR_DEVICE)
+		if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &desc)) &&
+		    !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+		    ruxn_probe_pci_match(desc.VendorId, desc.DeviceId)) {
+			IDXGIFactory1_Release(factory);
 			return (IDXGIAdapter *)adapter;
+		}
 		IDXGIAdapter1_Release(adapter);
 	}
+	IDXGIFactory1_Release(factory);
 	return NULL;
 }
 
@@ -267,11 +269,12 @@ static HRESULT system_device(ID3D11Device **device, D3D_FEATURE_LEVEL *level, ID
 	HRESULT hr;
 
 	if (!adapter) {
-		printf("d3d11tri: DXGI lists no adapter %04x:%04x\n", OUR_VENDOR, OUR_DEVICE);
+		printf("d3d11tri: DXGI lists no ruxnwddm adapter (106b:eeee or 1af4:10f1)\n");
 		return E_FAIL;
 	}
 	hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, device,
 			       level, context);
+	IDXGIAdapter_Release(adapter);
 	if (FAILED(hr))
 		return hr;
 	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,

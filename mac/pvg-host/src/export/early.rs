@@ -6,6 +6,7 @@
 //! into a slot a few times a second, with the processor, until the guest shows its first surface
 //! or the framebuffer is turned off. Nothing of it runs once the desktop is up.
 
+use super::plan::Outcome;
 use super::{Export, FORMAT_BGRA, Publisher, pvg_export_fill_slot};
 use guesthouse_pvg_sys::GuestMemory;
 use std::time::{Duration, Instant};
@@ -31,6 +32,14 @@ unsafe impl Send for Picture {}
 impl Export {
     /// The firmware turned its framebuffer on, moved it, or (none) turned it off.
     pub(super) fn early(&mut self, picture: Option<Picture>) {
+        // An explicit second FB_MODE write reselects the ROM framebuffer (for
+        // example Windows SystemDisplayEnable at bugcheck IRQL). The initial
+        // announcement only registers it. The periodic copy below never takes
+        // a running desktop away from its K_SHOW surface.
+        if self.early.is_some() && picture.is_some() && self.surface.is_some() {
+            self.display_takes_over(false);
+            self.plan.tried(&Outcome::NotDrawn);
+        }
         self.early = picture.map(|picture| (picture, None));
     }
 

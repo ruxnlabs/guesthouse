@@ -831,6 +831,11 @@ NTSTATUS pvg_display_set_pointer_position(RUXNWDDM_PVG *pvg, const DXGKARG_SETPO
 	y = display->cursor_y;
 	KeReleaseSpinLock(&display->cursor_lock, irql);
 
+	if (pvg->adapter->kosm_only) {
+		if (pvg->adapter->flip.running)
+			KeSetEvent(&pvg->adapter->flip.copy_wake, IO_NO_INCREMENT, FALSE);
+		return STATUS_SUCCESS;
+	}
 	if (kosm_display_all(pvg->adapter)) {
 		kosm_display_flush_cursor(pvg->adapter, pvg);
 		return STATUS_SUCCESS;

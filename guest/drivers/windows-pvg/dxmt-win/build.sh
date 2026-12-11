@@ -6,7 +6,8 @@
 # escapes, pvg_wire, and airconv linked in), the test program d3d11tri.exe,
 # and what checks them on the Mac; then gathers the files for the stick.
 #
-# Usage: build.sh ROOT
+# Usage: build.sh ROOT [--winemetal]
+#   --winemetal  build the winemetal DLLs for an existing DXMT installation
 #   ROOT     a build folder, with
 #            llvm-mingw unpacked under .tools/llvm-mingw, DXMT's clone under
 #            .tools/src/dxmt (at faa73e4), meson in .venv, glslang under
@@ -24,7 +25,12 @@
 # from the working tree, which another stage is changing.
 set -eu
 
+case "$#:${2:-}" in
+	1:|2:--winemetal) ;;
+	*) echo "usage: build.sh ROOT [--winemetal]" >&2; exit 2 ;;
+esac
 root=$1
+winemetal_only=${2:-}
 src=$(cd "$(dirname "$0")" && pwd)
 repo=$(git -C "$src" rev-parse --show-toplevel 2>/dev/null || true)
 # The wire library and the triangle's inputs: from the folder WIRE when it
@@ -283,6 +289,10 @@ if [ "$wow64" = 1 ]; then
 		-Wl,--start-group $llvm_libs_x86 -Wl,--end-group \
 		-lpsapi -lshell32 -lole32 -luuid -ladvapi32 -lntdll \
 		-Wl,--out-implib,"$out/obj-x86/libwinemetal32.dll.a"
+fi
+
+if [ "$winemetal_only" = --winemetal ]; then
+	exit 0
 fi
 
 # DXMT's d3d11.dll, d3d12.dll and dxgi.dll, linked against it.

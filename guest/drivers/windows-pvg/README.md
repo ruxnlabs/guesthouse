@@ -30,6 +30,36 @@ It's early. It's test signed, so the guest runs with test signing on, and it has
 
 ## How it fits together
 
+On the hybrid Mac adapter, the Windows miniport can give the Kosmodrom helper
+the locked pages of an SDR surface directly. To enable this on a test
+machine, set the DWORD `KosmSurfaces` to `1` under
+`HKLM\SYSTEM\CurrentControlSet\Services\ruxnwddm\Parameters` and restart
+the guest. This requires full Kosmodrom display (`KosmDisplay=2`, the
+default) and a helper offering protocol 1.9 surfaces. The default value of
+`KosmSurfaces` is zero. HDR and surfaces with an incompatible layout still
+use the existing hybrid display path. In the guest, `wddmtool kosm` reports
+registrations, region imports, shows, refusals and acknowledged frees.
+The Mac helper’s `status` counts completed copies of Kosmodrom-owned and
+mapper-backed surfaces as `owned_copies` and `mapped_copies`.
+
+For a standalone Windows test, install the full driver and matching user-mode
+DLLs on a hybrid test machine first. Power it off, then select
+`"graphics_device": "kosm"` in its `machine.json` with guarded graphics.
+This experimental path needs a Kosmodrom-capable QEMU, the corresponding Mac
+helper and `kosmfb.rom`. The miniport binds to PCI `1af4:10f1` and enables
+owned SDR surfaces automatically. With protocol 1.11 and
+`KOSM_FEATURE_SURFACE_FP16`, it additionally offers linear scRGB
+(`R16G16B16A16_FLOAT`) source modes that fit the helper's pitch and size
+limits. The standalone monitor descriptor remains SDR. Older helpers keep
+the existing SDR modes. Power off and select `"graphics_device": "pvg"` to
+switch the test machine back.
+
+In `wddmtool kosm`, `fp16_scanout` reports negotiated support,
+`owned_fp16_regions` counts submitted FP16 region imports and
+`owned_fp16_shows` counts acknowledged flips. `standard_fp16_shows` is the
+subset from Windows standard primary allocations. On the Mac,
+`owned_fp16_copies` counts completed GPU copies to an FP16 output slot.
+
 | Folder | What it is | Licence |
 |---|---|---|
 | `ruxnwddm/` | The kernel driver, `ruxnwddm.sys`: a WDDM 2.2 render and display driver. The user-mode driver, `ruxnumd.dll` (the `umd_*` files), which Windows' Direct3D 11 runtime loads. `wddmtool`, `dispcfg` and `umdtest`, small tools to look at it in a guest | kernel driver and tools GPL-2.0, user-mode driver MIT |

@@ -14,6 +14,7 @@ typedef void (*pvg_kmt_log_fn)(const char *line);
 // Finds our adapter and makes the kernel device whose task this process
 // uses. Once per process; true if already done.
 bool pvg_kmt_open(pvg_kmt_log_fn log);
+bool pvg_kmt_kosm_only(void);
 // One task control: in_size bytes in, up to out_size bytes out. *status is
 // the driver's NTSTATUS for it; false unless it is 0.
 bool pvg_kmt_control(DWORD code, const void *in, DWORD in_size, void *out, DWORD out_size,

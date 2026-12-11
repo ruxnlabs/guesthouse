@@ -731,6 +731,7 @@ static int run(void)
 			if (escape(&ki, sizeof(ki)) != 0)
 				return 1;
 			put_line("kosm_ready", ki.ready);
+			put_line("kosm_only", ki.kosm_only);
 			put_line("helper_gone", ki.helper_gone);
 			put_line_hex("helper_version", ki.helper_version);
 			put_line("helper_epoch", ki.helper_epoch);
@@ -754,6 +755,21 @@ static int run(void)
 			put_line("kring_room_waits", ki.kring_room_waits);
 			put_line("event_binds", ki.event_binds);
 			put_line("event_signalled", ki.event_signalled);
+			put_line("surfaces_enabled", ki.surfaces_enabled);
+			put_line("surfaces_made", ki.surfaces_made);
+			put_line("surfaces_waiting", ki.surfaces_waiting);
+			put_line("surface_frees_sent", ki.surface_frees_sent);
+			put_line("surface_frees_acked", ki.surface_frees_acked);
+			put_line("owned_shows", ki.owned_shows);
+			put_line("mapper_shows", ki.mapper_shows);
+			put_line("shown", ki.shown);
+			put_line("show_refused", ki.show_refused);
+			put_line("owned_regions", ki.owned_regions);
+			put_line("mapper_regions", ki.mapper_regions);
+			put_line("fp16_scanout", ki.fp16_scanout);
+			put_line("owned_fp16_regions", ki.owned_fp16_regions);
+			put_line("owned_fp16_shows", ki.owned_fp16_shows);
+			put_line("standard_fp16_shows", ki.standard_fp16_shows);
 			return 0;
 		}
 		if (same(words[1], L"test")) {

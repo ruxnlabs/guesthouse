@@ -369,7 +369,7 @@ pvg_export_close(void *opaque)
 
 enum {
    OWN_COMMITTED = 0,
-   // The textures are not of one size, one device and four bytes a pixel, blue first.
+   // The textures must share a size, device and supported scanout format.
    OWN_MISMATCH = 2,
    OWN_FAILED = 3,
 };
@@ -417,7 +417,9 @@ pvg_own_show_texture(void *opaque_queue, void *opaque_from, void *opaque_texture
    @autoreleasepool {
       @try {
          if (!queue || !from || !texture || from.width != texture.width || from.height != texture.height ||
-             from.pixelFormat != MTLPixelFormatBGRA8Unorm || texture.pixelFormat != MTLPixelFormatBGRA8Unorm ||
+             from.textureType != MTLTextureType2D || texture.textureType != MTLTextureType2D ||
+             from.pixelFormat != texture.pixelFormat ||
+             (from.pixelFormat != MTLPixelFormatBGRA8Unorm && from.pixelFormat != MTLPixelFormatRGBA16Float) ||
              from.device != texture.device || queue.device != texture.device)
             return OWN_MISMATCH;
          id<MTLCommandBuffer> commands = [queue commandBuffer];

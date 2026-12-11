@@ -285,10 +285,13 @@ static NTSTATUS control_mode_behavior(const HANDLE adapter, DXGKARG_CONTROLMODEB
 
 static NTSTATUS update_monitor_link_info(const HANDLE adapter, DXGKARG_UPDATEMONITORLINKINFO *args)
 {
-	UNREFERENCED_PARAMETER(adapter);
 	ruxnwddm_record_count(L"UpdateMonitorLinkInfo");
 	if (args->VideoPresentTargetId != RUXNWDDM_TARGET_ID)
 		return STATUS_INVALID_PARAMETER;
+	if (((RUXNWDDM_ADAPTER *)adapter)->kosm_only) {
+		args->MonitorLinkInfo.Capabilities.Value = 0;
+		return STATUS_SUCCESS;
+	}
 	args->MonitorLinkInfo.Capabilities.WideColorSpace = 1;
 	args->MonitorLinkInfo.Capabilities.HighColorSpace = 1;
 	args->MonitorLinkInfo.Capabilities.DynamicColorSpace = 1;

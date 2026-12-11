@@ -28,18 +28,15 @@
 // The aperture segment: GPU addresses for it are a range Windows uses as
 // names only. Its pages are guest memory Windows hands over in an MDL when
 // it maps an allocation (see paging.c).
-#define APERTURE_BASE		0xC0000000ULL
-#define APERTURE_BYTES		(8ULL << 30)
 #define PAGING_BUFFER_BYTES	(10 * PAGE_SIZE)
 
 static void fill_caps(RUXNWDDM_ADAPTER *a, DXGK_DRIVERCAPS *caps, UINT size)
 {
-	UNREFERENCED_PARAMETER(a);
-
 	// The structure grows with the interface version, and Windows passes
 	// the one for the version this driver registered: zero what it gave.
 	RtlZeroMemory(caps, size);
 	caps->WDDMVersion = DXGKDDI_WDDMv2_2;
+	caps->InterruptMessageNumber = a->kosm_only ? RUXNWDDM_MSG_KOSM : RUXNWDDM_MSG_GRAPHICS;
 	caps->HighestAcceptableAddress.QuadPart = -1;
 	caps->MemoryManagementCaps.VirtualAddressingSupported = 1;
 	caps->MemoryManagementCaps.GpuMmuSupported = 1;
@@ -80,9 +77,9 @@ static void fill_caps(RUXNWDDM_ADAPTER *a, DXGK_DRIVERCAPS *caps, UINT size)
 // Both descriptor versions start with the same fields.
 #define FILL_APERTURE(d)						\
 	do {								\
-		(d)->BaseAddress.QuadPart = APERTURE_BASE;		\
-		(d)->Size = APERTURE_BYTES;				\
-		(d)->CommitLimit = APERTURE_BYTES;			\
+		(d)->BaseAddress.QuadPart = RUXNWDDM_APERTURE_BASE;		\
+		(d)->Size = RUXNWDDM_APERTURE_BYTES;				\
+		(d)->CommitLimit = RUXNWDDM_APERTURE_BYTES;			\
 		(d)->Flags.Aperture = 1;				\
 		(d)->Flags.CacheCoherent = 1;				\
 		(d)->Flags.CpuVisible = 0;				\
@@ -236,7 +233,10 @@ NTSTATUS ruxnwddm_query_adapter_info_full(RUXNWDDM_ADAPTER *a, const DXGKARG_QUE
 		if (args->OutputDataSize < sizeof(*ext))
 			return STATUS_BUFFER_TOO_SMALL;
 		RtlZeroMemory(args->pOutputData, args->OutputDataSize);
-		ext->Value = 0x04 | 0x08;	// HdrFP16ScanoutSupport | HdrARGB10ScanoutSupport
+		if (!a->kosm_only)
+			ext->Value = 0x04 | 0x08;
+		else if (kosm_fp16_scanout(a))
+			ext->Value = 0x04;	// FP16 scRGB source, with an SDR monitor descriptor.
 		return STATUS_SUCCESS;
 	}
 	case DXGKQAITYPE_QUERYCOLORIMETRYOVERRIDES:

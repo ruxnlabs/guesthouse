@@ -8,7 +8,7 @@
 // objects and its surfaces go when the device is destroyed, or when the
 // process ends.
 //
-// Our adapter is the one that answers ruxnwddm's PVG_INFO escape. The few
+// Our adapter answers ruxnwddm's KOSM_INFO, or PVG_INFO on older drivers. The few
 // kernel-thunk structures needed are declared here from their published
 // layouts, since llvm-mingw has no d3dkmthk.h; the functions are gdi32's.
 
@@ -76,6 +76,7 @@ typedef NTSTATUS(APIENTRY *ESCAPE)(const KMT_ESCAPE *);
 
 static ESCAPE escape_fn;
 static D3DKMT_HANDLE adapter, device;
+static bool kosm_only;
 
 static void fill_header(struct ruxnwddm_escape_header *h, unsigned int command)
 {
@@ -106,12 +107,26 @@ static BOOL send_escape(D3DKMT_HANDLE on_adapter, D3DKMT_HANDLE on_device, void 
 // Whether ruxnwddm answers on this adapter.
 static BOOL is_ours(D3DKMT_HANDLE candidate)
 {
+	struct ruxnwddm_escape_kosm_info kosm = {0};
 	struct ruxnwddm_escape_pvg_info info;
 
+	fill_header(&kosm.header, RUXNWDDM_ESCAPE_KOSM_INFO);
+	kosm.header.status = STATUS_NOT_SUPPORTED_CODE;
+	if (send_escape(candidate, 0, &kosm, sizeof(kosm), NULL) && kosm.header.status == 0 &&
+	    kosm.header.magic == RUXNWDDM_ESCAPE_MAGIC) {
+		kosm_only = kosm.kosm_only != 0;
+		return TRUE;
+	}
 	memset(&info, 0, sizeof(info));
 	fill_header(&info.header, RUXNWDDM_ESCAPE_PVG_INFO);
+	info.header.status = STATUS_NOT_SUPPORTED_CODE;
 	return send_escape(candidate, 0, &info, sizeof(info), NULL) && info.header.status == 0 &&
 	       info.header.magic == RUXNWDDM_ESCAPE_MAGIC;
+}
+
+bool pvg_kmt_kosm_only(void)
+{
+	return kosm_only;
 }
 
 bool pvg_kmt_open(pvg_kmt_log_fn log)

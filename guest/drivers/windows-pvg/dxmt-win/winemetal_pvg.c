@@ -404,11 +404,15 @@ bool wm_open_device(void)
 	bool allow_async = true;
 
 	if (opened)
-		return true;
+		return !pvg_kmt_kosm_only() || wm_kosm_on;
 	if (!pvg_kmt_open(log_line))
 		return false;
 	opened = true;
 	wm_kosm_try_open();
+	// This adapter only has Kosmodrom. Its shell and DWM use the same path
+	// as other processes, and no PVG placement scratch or limits are needed.
+	if (pvg_kmt_kosm_only())
+		return wm_kosm_on;
 	if (GetEnvironmentVariableA("RUXN_ASYNC_SUBMIT", async_env, sizeof(async_env)) &&
 	    !strcmp(async_env, "0"))
 		allow_async = false;

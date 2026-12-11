@@ -236,7 +236,7 @@ shutdown /r /t 5
 }
 
 /// What runs on the first start after the driver install reboots Windows: makes `ruxnwddm`'s
-/// output (`VEN_106B&DEV_EEEE`) the only active display at (0,0) and saves that topology to
+/// output (hybrid or standalone Kosmodrom) the only active display at (0,0) and saves that topology to
 /// Windows' display database so the basic display adapter does not remain as a second monitor,
 /// then reports the driver's version as Windows has it and `guesthouse: first start ok`.
 pub fn first_start_script() -> String {
@@ -322,7 +322,8 @@ public static class GhDispCfg {{
         name.luidLow = low;
         name.luidHigh = high;
         Check(DisplayConfigGetDeviceInfo(ref name), "get adapter name");
-        return name.path != null && name.path.IndexOf(@"PCI#VEN_106B&DEV_EEEE", StringComparison.OrdinalIgnoreCase) >= 0;
+        return name.path != null && (name.path.IndexOf(@"PCI#VEN_106B&DEV_EEEE", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            name.path.IndexOf(@"PCI#VEN_1AF4&DEV_10F1", StringComparison.OrdinalIgnoreCase) >= 0);
     }}
 
     static void Check(int result, string operation) {{

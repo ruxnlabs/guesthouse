@@ -29,6 +29,7 @@ NTSTATUS ruxnwddm_create_device(RUXNWDDM_ADAPTER *a, DXGKARG_CREATEDEVICE *args)
 
 	if (!dev)
 		return STATUS_NO_MEMORY;
+	ruxnwddm_lock_init(&dev->kosm_ctx_lock);
 	dev->adapter = a;
 	dev->runtime_handle = args->hDevice;
 	args->hDevice = dev;
@@ -126,9 +127,11 @@ static void fence_dpc(PKDPC dpc, PVOID context, PVOID arg1, PVOID arg2)
 	UNREFERENCED_PARAMETER(dpc);
 	UNREFERENCED_PARAMETER(arg1);
 	UNREFERENCED_PARAMETER(arg2);
-	a->dxgk.DxgkCbSynchronizeExecution(a->dxgk.DeviceHandle, report_done, a, 0, &ignored);
+	a->dxgk.DxgkCbSynchronizeExecution(a->dxgk.DeviceHandle, report_done, a,
+			a->kosm_only ? RUXNWDDM_MSG_KOSM : RUXNWDDM_MSG_GRAPHICS, &ignored);
 	if (InterlockedExchange(&a->fence.preempt_pending, 0))
-		a->dxgk.DxgkCbSynchronizeExecution(a->dxgk.DeviceHandle, report_preempted, a, 0,
+		a->dxgk.DxgkCbSynchronizeExecution(a->dxgk.DeviceHandle, report_preempted, a,
+			a->kosm_only ? RUXNWDDM_MSG_KOSM : RUXNWDDM_MSG_GRAPHICS,
 						   &ignored);
 }
 

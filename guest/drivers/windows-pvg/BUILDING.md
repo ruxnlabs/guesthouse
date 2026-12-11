@@ -1,6 +1,6 @@
 # Building the Windows graphics driver
 
-Everything here is cross-built on an arm64 Mac. Nothing needs Visual Studio, only the package's catalog is made on Windows, and nothing uses Xcode's Metal compiler. The kernel driver is built with clang and lld-link against Microsoft's driver kit. The user-mode parts are built with llvm-mingw.
+Everything here is cross-built on an arm64 Mac. Nothing needs Visual Studio, the package's catalog is made on Windows. The production DXMT shader helpers use Xcode's Metal compiler. The kernel driver is built with clang and lld-link against Microsoft's driver kit. The user-mode parts are built with llvm-mingw.
 
 ## What you need
 
@@ -12,7 +12,7 @@ All of it goes in one folder, called `ROOT` below. None of it is in this repo.
 | `.tools/wdk/microsoft.windows.wdk.arm64` | Microsoft's driver kit for arm64, 10.0.28000 | the `Microsoft.Windows.WDK.ARM64` package on nuget.org, unzipped |
 | `.tools/wdk/microsoft.windows.sdk.cpp`, `.tools/wdk/microsoft.windows.sdk.cpp.arm64` | the Windows SDK's headers and arm64 libraries, 10.0.28000 | the `Microsoft.Windows.SDK.CPP` and `Microsoft.Windows.SDK.CPP.arm64` packages, unzipped |
 | `.tools/src/dxmt` | DXMT at commit `faa73e4a0686e432ce5d3bb99a02b5363d76885c` | `git clone https://github.com/3Shain/dxmt` |
-| `.tools/src/mesa` | Mesa (`pvg-air`) at commit `070648045de8ef61818d8e4ad8f49c91be92e718` | `git clone -b pvg-air https://github.com/ruxnlabs/mesa` |
+| `.tools/src/mesa` | Mesa (`pvg-air`) at the source pin and patch in `mac/build-kosm-host.sh` | `git clone -b pvg-air https://github.com/ruxnlabs/mesa` |
 | `.venv/bin/meson`, `.venv/bin/cmake` | meson, cmake, mako, pyyaml, packaging | `python3 -m venv ROOT/.venv && ROOT/.venv/bin/pip install meson cmake mako pyyaml packaging` |
 
 Also `ninja`, `python3`, `lld-link` (`LLD_LINK` names it if it isn't `/opt/homebrew/bin/lld-link`), and `osslsigncode` from Homebrew, plus `llvm`, `spirv-tools`, `spirv-llvm-translator`, `libclc`, `bison`, and `pkgconf` for the Mesa tools and Windows Vulkan/OpenGL ICDs.
@@ -33,7 +33,14 @@ Microsoft's packages are under Microsoft's licence, which you accept when you fe
 
         sh dxmt-win/build.sh ROOT
 
-4. Mesa's native SPIR-V and AIR tools, then the Vulkan 1.4 (`ruxnvk.dll`) and OpenGL 4.6 (`ruxngl.dll`) ICDs:
+   To rebuild only the two winemetal DLLs for an existing DXMT package after step 1, use `RUXN_STANDIN=0 CHECKS=0 sh dxmt-win/build.sh ROOT --winemetal`. The outputs are `ROOT/build/dxmt-win/obj/winemetal.dll` (ARM64X) and `ROOT/build/dxmt-win/obj-x86/winemetal32.dll` (x86). Both must go into the package before generating its catalog. Set `DEVELOPER_DIR` to an Xcode installation with the Metal toolchain for both build steps.
+
+4. In the dedicated Mesa build checkout, prepare the same verified source tree as the Mac helper and Windows CI. Run from `guest/drivers/windows-pvg` with `ROOT` replaced by the build directory:
+
+        tree=$(sh ../../../mac/build-kosm-host.sh --source-tree ROOT/.tools/src/mesa)
+        git -C ROOT/.tools/src/mesa read-tree -m -u HEAD "$tree"
+
+   Build Mesa's native SPIR-V and AIR tools, then the Vulkan 1.4 (`ruxnvk.dll`) and OpenGL 4.6 (`ruxngl.dll`) ICDs:
 
         sh vk-win/mesa-tools-build.sh ROOT
         sh vk-win/build.sh ROOT

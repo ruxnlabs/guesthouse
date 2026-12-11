@@ -225,6 +225,14 @@ struct pvg_surface {
 	volatile LONG objects;	// kind 11 objects, of any task, that name it
 	// The device may still read it: its memory is never given back.
 	BOOLEAN kept;
+	struct _RUXNWDDM_KOSM *kosm_owner;	// instance that registered these pages
+	ULONG kosm_id;		// separate from the PVG mapper ID
+	RUXNWDDM_PAGES kosm_table;
+	ULONG64 kosm_free_seq;
+	LIST_ENTRY kosm_link;
+	volatile LONG kosm_regions;	// includes region creation until its publication
+	BOOLEAN dispose_pending;
+	BOOLEAN forget_pages;
 	BOOLEAN kosm_shown;	// shown through Kosmodrom: unshow before unmap
 };
 
@@ -438,6 +446,7 @@ void pvg_surface_hold(RUXNWDDM_PVG *pvg, struct pvg_surface *surface);
 void pvg_surface_drop(RUXNWDDM_PVG *pvg, struct pvg_surface *surface);
 void pvg_surface_reap(RUXNWDDM_PVG *pvg);
 void pvg_surfaces_unmap_all(RUXNWDDM_PVG *pvg);
+void pvg_surface_dispose(RUXNWDDM_PVG *pvg, struct pvg_surface *surface);
 void pvg_surface_forget(RUXNWDDM_PVG *pvg, struct pvg_surface *surface);
 
 // pvg_display.c

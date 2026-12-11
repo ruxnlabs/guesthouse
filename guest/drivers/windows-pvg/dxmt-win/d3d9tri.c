@@ -10,11 +10,11 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../probe_pci_ids.h"
+
 #define W 256
 #define H 256
 #define CLEAR 64
-#define OUR_VENDOR 0x106B
-#define OUR_DEVICE 0xEEEE
 
 struct vertex9 {
 	float x, y, z, rhw;
@@ -210,14 +210,12 @@ int main(void)
 			printf("d3d9tri adapter %u: ven=0x%04lx dev=0x%04lx %s\n",
 			       i, (unsigned long)aid.VendorId, (unsigned long)aid.DeviceId,
 			       aid.Description);
-			if (aid.VendorId == OUR_VENDOR && aid.DeviceId == OUR_DEVICE &&
-			    chosen == UINT_MAX)
+			if (chosen == UINT_MAX && ruxn_probe_pci_match(aid.VendorId, aid.DeviceId))
 				chosen = i;
 		}
 	}
 	if (chosen == UINT_MAX) {
-		fprintf(stderr, "d3d9tri: ruxn adapter 0x%04x:0x%04x not found\n",
-			OUR_VENDOR, OUR_DEVICE);
+		fprintf(stderr, "d3d9tri: ruxnwddm adapter (106b:eeee or 1af4:10f1) not found\n");
 		goto out;
 	}
 

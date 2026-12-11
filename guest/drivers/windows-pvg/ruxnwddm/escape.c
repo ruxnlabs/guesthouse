@@ -250,7 +250,10 @@ NTSTATUS ruxnwddm_escape(RUXNWDDM_ADAPTER *a, const DXGKARG_ESCAPE *args)
 		status = STATUS_SUCCESS;
 		break;
 	case RUXNWDDM_ESCAPE_RING_START:
-		status = caller_is_admin() ? ruxnwddm_ring_start(a) : STATUS_ACCESS_DENIED;
+		if (a->kosm_only)
+			status = STATUS_NOT_SUPPORTED;
+		else
+			status = caller_is_admin() ? ruxnwddm_ring_start(a) : STATUS_ACCESS_DENIED;
 		break;
 	case RUXNWDDM_ESCAPE_UMD_NOTE:
 		if (size < sizeof(struct ruxnwddm_escape_note))
@@ -261,8 +264,11 @@ NTSTATUS ruxnwddm_escape(RUXNWDDM_ADAPTER *a, const DXGKARG_ESCAPE *args)
 	case RUXNWDDM_ESCAPE_RING_NOP:
 		if (size < sizeof(struct ruxnwddm_escape_ring))
 			return STATUS_BUFFER_TOO_SMALL;
-		status = caller_is_admin() ?
-			ring_nops(a, (struct ruxnwddm_escape_ring *)header) : STATUS_ACCESS_DENIED;
+		if (a->kosm_only)
+			status = STATUS_NOT_SUPPORTED;
+		else
+			status = caller_is_admin() ?
+				ring_nops(a, (struct ruxnwddm_escape_ring *)header) : STATUS_ACCESS_DENIED;
 		break;
 	case RUXNWDDM_ESCAPE_PVG: {
 		RUXNWDDM_DEVICE *dev = args->hDevice;

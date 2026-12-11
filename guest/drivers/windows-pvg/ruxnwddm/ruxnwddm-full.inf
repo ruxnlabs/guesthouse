@@ -14,7 +14,7 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ruxn%
 CatalogFile = ruxnwddm-full.cat
-DriverVer = 12/09/2026,0.3.224.0
+DriverVer = 12/10/2026,0.3.229.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -47,6 +47,7 @@ ruxngl32.dll     = 1
 
 [ruxn.NTarm64]
 %DeviceDesc% = ruxnwddm_Install, PCI\VEN_106B&DEV_EEEE
+%KosmDesc%   = ruxnwddm_Install, PCI\VEN_1AF4&DEV_10F1
 
 ; Display drivers must name a feature score, by which Windows ranks them (a
 ; lower one wins). F9 is the value viogpu-wddm's display INFs use.
@@ -121,5 +122,6 @@ HKR, "Parameters", FullDriver, 0x00010001, 1
 
 [Strings]
 ruxn       = "ruxn"
+KosmDesc   = "Guesthouse Kosmodrom Display"
 DeviceDesc = "ruxn PV Graphics Display"
 DiskName   = "ruxn PV Graphics Display Driver Disk"

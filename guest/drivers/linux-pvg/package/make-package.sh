@@ -65,7 +65,8 @@ else
 	[ -n "$kosm_pin" ] || { echo "make-package: mac/build-kosm-host.sh names no Mesa commit" >&2; exit 1; }
 	kosm_tree=$root/target/linux-pvg/kosm-src
 	pvg_fetch_mesa "$kosm_tree" "$kosm_pin"
-	kosm=$(git -C "$kosm_tree" rev-parse --short=11 HEAD)
+	tree=$(sh "$root/mac/build-kosm-host.sh" --source-tree "$kosm_tree")
+	kosm=$(git -C "$kosm_tree" rev-parse --short=11 "$tree")
 fi
 vm="sh $here/vm.sh $root"
 # The build VM's system (vm.sh start notes it), which the packages are for:

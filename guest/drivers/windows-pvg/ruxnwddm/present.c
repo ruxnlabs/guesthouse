@@ -83,7 +83,7 @@ void ruxnwddm_blank(RUXNWDDM_ADAPTER *a)
 NTSTATUS ruxnwddm_system_display_enable(RUXNWDDM_ADAPTER *a, UINT *width, UINT *height,
 					D3DDDIFORMAT *format)
 {
-	if (!a->scanout.va)
+	if (!a->scanout.va || (a->kosm_only && !ruxnwddm_show_boot_frame(a)))
 		return STATUS_UNSUCCESSFUL;
 	*width = a->scanout.width;
 	*height = a->scanout.height;

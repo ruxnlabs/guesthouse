@@ -28,7 +28,6 @@
 
 #define MOST_PATHS	64
 #define MOST_MODES	128
-#define OUR_IDS		L"VEN_106B&DEV_EEEE"
 
 static DISPLAYCONFIG_PATH_INFO paths[MOST_PATHS];
 static DISPLAYCONFIG_MODE_INFO modes[MOST_MODES];
@@ -52,7 +51,10 @@ static BOOL is_ours(LUID luid)
 {
 	WCHAR name[256];
 
-	return adapter_name(luid, name, 256) && wcsstr(_wcsupr(name), OUR_IDS) != NULL;
+	if (!adapter_name(luid, name, 256))
+		return FALSE;
+	_wcsupr(name);
+	return wcsstr(name, L"VEN_106B&DEV_EEEE") != NULL || wcsstr(name, L"VEN_1AF4&DEV_10F1") != NULL;
 }
 
 static LONG query(UINT32 flags, UINT32 *path_count, UINT32 *mode_count)
@@ -118,6 +120,10 @@ static int solo(void)
 	only.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
 	status = SetDisplayConfig(1, &only, 0, NULL,
 				  SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES);
+	// A newly enumerated adapter may have no saved mode for this topology.
+	if (status != ERROR_SUCCESS)
+		status = SetDisplayConfig(1, &only, 0, NULL,
+					  SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
 	printf("SetDisplayConfig (our path %u alone): %ld\n", i, status);
 	return status == ERROR_SUCCESS ? 0 : 1;
 }

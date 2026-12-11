@@ -220,9 +220,8 @@ pub struct Launch {
     /// `machine.json`'s `graphics_device` as it stands, `pvg` or `kosm` (`GRAPHICS_DEVICES`), kept
     /// for `problem` to refuse any other value and `kosm` where it cannot be.
     pub graphics_device: Option<String>,
-    /// Whether a Linux machine's graphics device has Kosmodrom's part alone, with no
-    /// ParavirtualizedGraphics device behind it (`graphics_device::wanted`). Only on the guarded
-    /// path. Not passed to other guests.
+    /// Whether a guarded Windows or Linux machine uses the standalone Kosmodrom PCI device.
+    /// Linux also supports automatic selection through `graphics_device::wanted`.
     pub kosm_device: bool,
     /// That device's option ROM (`KOSM_ROM_FILE`), where there is one.
     pub kosm_rom: Option<PathBuf>,
@@ -362,9 +361,9 @@ impl Launch {
         if device != crate::guest_graphics::KOSM {
             return None;
         }
-        if self.kind != LINUX || self.graphics != Graphics::Guarded {
+        if !matches!(self.kind.as_str(), LINUX | WINDOWS) || self.graphics != Graphics::Guarded {
             return Some(
-                "Only a Linux machine with guarded graphics can have Kosmodrom's device alone.".into(),
+                "Kosmodrom's device requires a Windows or Linux machine with guarded graphics.".into(),
             );
         }
         (self.guest_graphics.as_deref() == Some(crate::guest_graphics::PVG))

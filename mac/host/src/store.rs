@@ -125,8 +125,8 @@ struct Settings {
     /// (`launch::BALLOON_DEVICE`). Off without the key; no window sets it yet.
     #[serde(default)]
     memory_give_back: bool,
-    /// A Linux machine's graphics device by hand: `pvg`, Apple's device, or `kosm`, Kosmodrom's part
-    /// alone. Without the key `graphics_device` decides. Any other value stops the start.
+    /// A Windows or Linux machine's explicit graphics device: `pvg`, Apple's device, or `kosm`, Kosmodrom's part
+    /// alone. Windows defaults to the hybrid device. Any other value stops the start.
     #[serde(default)]
     graphics_device: Option<String>,
     /// Host folder shared with this machine, or absent for none.
@@ -202,7 +202,7 @@ pub struct Machine {
     /// Whether a Linux machine gives its guest's free memory back to the Mac (`memory_give_back`):
     /// its start then needs less memory free than its whole size.
     pub memory_give_back: bool,
-    /// A Linux machine's graphics device as its file says (`graphics_device`), if it says one.
+    /// A Windows or Linux machine's graphics device as its file says (`graphics_device`), if it says one.
     pub graphics_device: Option<String>,
     /// The port the screen is shared on, once one has been chosen for this machine.
     pub remote_port: Option<u16>,
@@ -296,7 +296,9 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
     // Only a Linux machine has a way to the GPU.
     let guest_graphics = settings.guest_graphics.filter(|_| settings.kind == crate::launch::LINUX);
     let memory_give_back = settings.kind == crate::launch::LINUX && settings.memory_give_back;
-    let graphics_device = settings.graphics_device.filter(|_| settings.kind == crate::launch::LINUX);
+    let graphics_device = settings
+        .graphics_device
+        .filter(|_| matches!(settings.kind.as_str(), crate::launch::LINUX | crate::launch::WINDOWS));
     let shared_folder = settings.shared_folder.filter(|path| !path.is_empty());
     let share_address = if shared_folder.is_some() && settings.kind == crate::launch::WINDOWS {
         crate::share::existing_share_key(folder).map(|key| guesthouse_share_core::share_address(&key))
@@ -536,14 +538,19 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         memory_give_back: settings.kind == crate::launch::LINUX && settings.memory_give_back,
         // Kept whole, so the start can refuse it where it does not belong.
         graphics_device: settings.graphics_device.clone(),
-        kosm_device: settings.kind == crate::launch::LINUX
-            && settings.graphics == Graphics::Guarded
-            && crate::graphics_device::wanted_in(
-                folder,
-                settings.graphics_device.as_deref(),
-                settings.guest_graphics.as_deref(),
-                settings.installer.is_some(),
-            ),
+        kosm_device: settings.graphics == Graphics::Guarded
+            && match settings.kind.as_str() {
+                crate::launch::WINDOWS => {
+                    settings.graphics_device.as_deref() == Some(crate::guest_graphics::KOSM)
+                }
+                crate::launch::LINUX => crate::graphics_device::wanted_in(
+                    folder,
+                    settings.graphics_device.as_deref(),
+                    settings.guest_graphics.as_deref(),
+                    settings.installer.is_some(),
+                ),
+                _ => false,
+            },
         kosm_rom: Some(folder.join(crate::launch::KOSM_ROM_FILE)).filter(|rom| rom.is_file()),
         host_socket: run_dir.join("host.sock"),
         host_control: run_dir.join("control.sock"),

@@ -175,15 +175,18 @@ function Write-AgentLog([string]$msg) {
 function Get-RuxnDriverVersion {
     try {
         $vc = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object {
-            $_.PNPDeviceID -like 'PCI\VEN_106B&DEV_EEEE*'
+            $_.PNPDeviceID -like 'PCI\VEN_106B&DEV_EEEE*' -or
+                $_.PNPDeviceID -like 'PCI\VEN_1AF4&DEV_10F1*'
         } | Select-Object -First 1
         if ($vc -and $vc.DriverVersion) { return [string]$vc.DriverVersion }
-        $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
-        $hit = Get-ChildItem $key -ErrorAction SilentlyContinue | ForEach-Object {
-            Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
-        } | Where-Object { $_.MatchingDeviceId -like 'pci\ven_106b&dev_eeee*' -and $_.DriverVersion } |
-            Sort-Object PSChildName -Descending | Select-Object -First 1
-        if ($hit -and $hit.DriverVersion) { return [string]$hit.DriverVersion }
+        $device = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
+            $_.InstanceId -like 'PCI\VEN_106B&DEV_EEEE*' -or
+                $_.InstanceId -like 'PCI\VEN_1AF4&DEV_10F1*'
+        } | Select-Object -First 1
+        if ($device) {
+            $version = Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion' -ErrorAction SilentlyContinue
+            if ($version.Data) { return [string]$version.Data }
+        }
     } catch {}
     return ''
 }

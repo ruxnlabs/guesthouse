@@ -29,7 +29,7 @@
 // reach it through the GPU alone. A kind 11 object in an importer's task
 // names the same mapping id as one in the maker's: one mapping, two users.
 
-#include "pvg.h"
+#include "pvg_kosm.h"
 
 // After the kernel's headers, which it needs.
 #include <bcrypt.h>
@@ -92,8 +92,12 @@ static void free_surface_pages(PMDL mdl)
 	ExFreePool(mdl);
 }
 
-static void surface_free(RUXNWDDM_PVG *pvg, struct pvg_surface *surface)
+void pvg_surface_dispose(RUXNWDDM_PVG *pvg, struct pvg_surface *surface)
 {
+	if (surface->forget_pages) {
+		ExFreePoolWithTag(surface, POOL_TAG_SURFACE);
+		return;
+	}
 	if (surface->mdl)
 		free_surface_pages(surface->mdl);
 	ruxnwddm_free_pages(&surface->list);
@@ -103,16 +107,25 @@ static void surface_free(RUXNWDDM_PVG *pvg, struct pvg_surface *surface)
 	ExFreePoolWithTag(surface, POOL_TAG_SURFACE);
 }
 
+static void surface_free(RUXNWDDM_PVG *pvg, struct pvg_surface *surface)
+{
+	if (surface->kosm_owner)
+		kosm_surface_retire(surface);
+	else
+		pvg_surface_dispose(pvg, surface);
+}
+
 // Gives up the bookkeeping of a surface the device may still read, and
 // leaves its memory allocated for good.
 void pvg_surface_forget(RUXNWDDM_PVG *pvg, struct pvg_surface *surface)
 {
 	InterlockedIncrement64(&pvg->screen.surfaces_kept);
-	ExFreePoolWithTag(surface, POOL_TAG_SURFACE);
+	surface->forget_pages = TRUE;
+	surface_free(pvg, surface);
 }
 
-// Zeroed memory for width by height pixels and its list page, not yet
-// mapped anywhere, held by the handle that makes it.
+// Zeroed memory for width by height pixels, held by the creating handle.
+// Each transport builds its own page table when it first maps the surface.
 NTSTATUS pvg_surface_create(RUXNWDDM_CLIENT *client, ULONG width, ULONG height,
 			    ULONG format, ULONG pixel_bytes, struct pvg_surface **out)
 {
@@ -120,16 +133,22 @@ NTSTATUS pvg_surface_create(RUXNWDDM_CLIENT *client, ULONG width, ULONG height,
 	struct pvg_surface *surface;
 	PHYSICAL_ADDRESS lowest, highest, chunk;
 	PMDL mdl;
-	volatile ULONG *list;
-	ULONG pages, i;
 	ULONG64 bytes;
+	ULONG pitch;
 
 	*out = NULL;
 	if (!width || !height || width > RUXNPVG_SURFACE_MAX_SIDE ||
 	    height > RUXNPVG_SURFACE_MAX_SIDE ||
-	    (pixel_bytes != 4 && pixel_bytes != 8))
+	    !((format == PVG_FORMAT_BGRA && pixel_bytes == 4u) ||
+	      (format == PVG_FORMAT_RGHA && pixel_bytes == 8u)))
 		return STATUS_INVALID_PARAMETER;
-	bytes = ((ULONG64)width * pixel_bytes * height + RUXNWDDM_PAGE_SIZE - 1) &
+	pitch = width * pixel_bytes;
+	if (pvg->adapter->kosm_only && format == PVG_FORMAT_RGHA) {
+		pitch = kosm_fp16_pitch(pvg->adapter, width, height);
+		if (!pitch)
+			return STATUS_NOT_SUPPORTED;
+	}
+	bytes = ((ULONG64)pitch * height + RUXNWDDM_PAGE_SIZE - 1) &
 		~((ULONG64)RUXNWDDM_PAGE_SIZE - 1);
 	if (bytes > RUXNPVG_SURFACE_MAX_BYTES)
 		return STATUS_INVALID_PARAMETER;
@@ -139,7 +158,7 @@ NTSTATUS pvg_surface_create(RUXNWDDM_CLIENT *client, ULONG width, ULONG height,
 		return STATUS_INSUFFICIENT_RESOURCES;
 	surface->width = width;
 	surface->height = height;
-	surface->pitch = width * pixel_bytes;
+	surface->pitch = pitch;
 	surface->format = format;
 	surface->pixel_bytes = pixel_bytes;
 	surface->bytes = bytes;
@@ -162,17 +181,7 @@ NTSTATUS pvg_surface_create(RUXNWDDM_CLIENT *client, ULONG width, ULONG height,
 		ExFreePoolWithTag(surface, POOL_TAG_SURFACE);
 		return STATUS_INSUFFICIENT_RESOURCES;
 	}
-	if (!NT_SUCCESS(ruxnwddm_alloc_mapper_pages(&surface->list, RUXNWDDM_PAGE_SIZE))) {
-		free_surface_pages(mdl);
-		ExFreePoolWithTag(surface, POOL_TAG_SURFACE);
-		return STATUS_INSUFFICIENT_RESOURCES;
-	}
 	surface->mdl = mdl;
-
-	pages = (ULONG)(bytes >> RUXNWDDM_PAGE_SHIFT);
-	list = surface->list.va;
-	for (i = 0; i < pages; i++)
-		list[i] = map_entry(surface_page(surface->mdl, i));
 
 	InterlockedIncrement64(&pvg->screen.surfaces);
 	InterlockedAdd64(&pvg->screen.surface_bytes, (LONG64)bytes);
@@ -232,6 +241,21 @@ NTSTATUS pvg_surface_map(RUXNWDDM_PVG *pvg, struct pvg_surface *surface)
 	if (surface->id) {
 		status = STATUS_SUCCESS;
 		goto out;
+	}
+	// Only the legacy mapper needs the flat page list. Large HDR surfaces
+	// can need more than one device page to describe all their pixels.
+	if (!surface->list.va) {
+		ULONG pages = (ULONG)(surface->bytes >> RUXNWDDM_PAGE_SHIFT);
+		SIZE_T bytes = (SIZE_T)KOSM_ALIGN_UP((ULONG64)pages * sizeof(ULONG),
+						     RUXNWDDM_PAGE_SIZE);
+		ULONG *list;
+
+		status = ruxnwddm_alloc_mapper_pages(&surface->list, bytes);
+		if (!NT_SUCCESS(status))
+			goto out;
+		list = surface->list.va;
+		for (i = 0; i < pages; i++)
+			list[i] = map_entry(surface_page(surface->mdl, i));
 	}
 	status = pvg_mapper_start(pvg);
 	if (!NT_SUCCESS(status))
@@ -514,12 +538,11 @@ static void surface_release_common(RUXNWDDM_PVG *pvg, RUXNWDDM_CLIENT *client,
 			RemoveEntryList(&surface->link);
 			InterlockedDecrement64(&pvg->screen.mapped_now);
 		}
-		ruxnwddm_unlock(&mapper->lock);
 		pvg_surface_forget(pvg, surface);
-		return;
+	} else {
+		surface_free(pvg, surface);
 	}
 	ruxnwddm_unlock(&mapper->lock);
-	surface_free(pvg, surface);
 }
 
 void pvg_surface_release(RUXNWDDM_CLIENT *client, struct pvg_surface *surface)

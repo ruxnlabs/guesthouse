@@ -117,7 +117,7 @@ static void update_page_table(RUXNWDDM_ADAPTER *a, const DXGK_BUILDPAGINGBUFFER_
 
 	if (u->PageTableLevel != 0 || !u->pPageTableEntries || u->Flags.Use64KBPages)
 		return;
-	if (u->hAllocation)
+	if (!a->kosm_only && u->hAllocation)
 		keep_primary_pages(u->hAllocation, u);
 	for (i = 0; i < u->NumPageTableEntries; i++) {
 		const DXGK_PTE *p = &u->pPageTableEntries[repeat ? 0 : i];
@@ -173,7 +173,13 @@ NTSTATUS ruxnwddm_build_paging_buffer(RUXNWDDM_ADAPTER *a, DXGKARG_BUILDPAGINGBU
 		InterlockedIncrement64(&a->counts.paging_skipped);
 		return STATUS_SUCCESS;
 	case DXGK_OPERATION_MAP_APERTURE_SEGMENT:
+		return ruxnwddm_primary_map(args->MapApertureSegment.hAllocation,
+			args->MapApertureSegment.OffsetInPages, args->MapApertureSegment.NumberOfPages,
+			args->MapApertureSegment.pMdl, args->MapApertureSegment.MdlOffset);
 	case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT:
+		ruxnwddm_primary_unmap(args->UnmapApertureSegment.hAllocation,
+			args->UnmapApertureSegment.OffsetInPages, args->UnmapApertureSegment.NumberOfPages);
+		return STATUS_SUCCESS;
 	case DXGK_OPERATION_DISCARD_CONTENT:
 	case DXGK_OPERATION_NOTIFY_RESIDENCY:
 	case DXGK_OPERATION_READ_PHYSICAL:

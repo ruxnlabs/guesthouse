@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Which graphics device a Linux machine on the guarded path gets: Apple's ParavirtualizedGraphics
+//! Which graphics device a machine on the guarded path gets: Apple's ParavirtualizedGraphics
 //! device with Kosmodrom beside it, or Kosmodrom's part alone (`launch::Launch::kosm_device`), which
-//! needs nothing of Apple's device and is what a Linux machine has when it can.
+//! is selected automatically for eligible Linux machines. Windows requires an explicit selection.
 //!
-//! It cannot always. The device with Kosmodrom alone is a PCI function of another identity, and a
+//! For Linux, the device with Kosmodrom alone is a PCI function of another identity, and a
 //! guest whose kernel module does not know it has no desktop there, only the firmware's
 //! framebuffer. So a machine moves to it only once its guest is known to have a module that does:
 //! the driver version the guest last reported (`driver_version`: at the end of its install and
@@ -128,7 +128,7 @@ mod tests {
     /// Through the store, as a start reads it: every guest here reported a driver that knows the
     /// device, and only the guarded Linux machines move, or stay where their file says.
     #[test]
-    fn only_a_guarded_linux_machine_gets_kosmodrom_alone_and_its_file_says_either_by_hand() {
+    fn guarded_linux_can_move_automatically_and_windows_requires_an_explicit_device() {
         use crate::store::{MACHINE_FILE, find};
         let machines = std::env::temp_dir().join(format!("gh-graphics-device-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&machines);
@@ -156,10 +156,11 @@ mod tests {
         assert_eq!(got("none"), (None, true));
         assert_eq!(got("installing"), (None, false));
         assert_eq!(got("qemu"), (Some("kosm".into()), false));
-        assert_eq!(got("win"), (Some("kosm".into()), false));
+        assert_eq!(got("win"), (Some("kosm".into()), true));
         assert_eq!(got("plain-win"), (None, false));
-        assert!(launch("win").problem().unwrap().contains("Only a Linux machine"));
-        assert_eq!(find(&machines, "win").unwrap().graphics_device, None);
+        assert!(launch("win").problem().unwrap().contains("is not there"));
+        assert!(crate::launch::qemu_args(&launch("win")).iter().any(|arg| arg.contains("kosm-only=on")));
+        assert_eq!(find(&machines, "win").unwrap().graphics_device.as_deref(), Some("kosm"));
         // The device's own ROM is taken from the machine's folder when it is there.
         assert_eq!(launch("none").kosm_rom, None);
         std::fs::write(machines.join("none").join(crate::launch::KOSM_ROM_FILE), b"").unwrap();
