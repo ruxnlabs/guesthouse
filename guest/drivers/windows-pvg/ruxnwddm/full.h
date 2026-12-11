@@ -33,6 +33,7 @@ typedef struct _RUXNWDDM_ALLOCATION {
 	RUXNWDDM_LOCK aperture_lock;
 	LIST_ENTRY aperture_ranges;
 	volatile LONG64 present_id;
+	volatile LONG address_flags;	// setup address or context-bearing flip
 	volatile LONG64 primary_address;	// newest flip address for this allocation
 	ULONG maker_process;		// who made it (or opened it), for the escapes
 	LIST_ENTRY link;		// in the adapter's list of live ones (alloc_list.c)
@@ -75,7 +76,12 @@ typedef struct _RUXNWDDM_FLIP {
 	volatile LONG mpo_primary;
 	volatile LONG64 presented_id;
 	ULONG presented_mapping, submitted_mapping;
+	volatile LONG64 resize_deadline;	// interrupt time, owned by the flip worker
+	ULONG resize_width, resize_height, resize_hz;
+	BOOLEAN deferred_modeset, waiting_for_frame;
+	struct pvg_surface *resize_surface;	// protected by display_client->lock
 	ULONG64 standard_shows;
+	volatile LONG monitor_pending;
 	PHYSICAL_ADDRESS address;	// as SetVidPnSourceAddress gave it
 	// Written at the interrupt's level, so with interlocked stores only.
 	RUXNWDDM_ALLOCATION *volatile shown;
@@ -232,10 +238,12 @@ NTSTATUS ruxnwddm_calibrate_clock(RUXNWDDM_ADAPTER *a, DXGKARG_CALIBRATEGPUCLOCK
 
 // flip.c
 NTSTATUS ruxnwddm_flip_start(RUXNWDDM_ADAPTER *a);
+void ruxnwddm_flip_arm_resize(RUXNWDDM_ADAPTER *a);
 void ruxnwddm_flip_rate_changed(RUXNWDDM_ADAPTER *a);
 void ruxnwddm_flip_power(RUXNWDDM_ADAPTER *a, BOOLEAN on);
 void ruxnwddm_flip_stop(RUXNWDDM_ADAPTER *a);
 NTSTATUS ruxnwddm_set_source_address(RUXNWDDM_ADAPTER *a, const DXGKARG_SETVIDPNSOURCEADDRESS *args);
+void ruxnwddm_keep_resize_surface(RUXNWDDM_ADAPTER *a, struct pvg_surface *surface);
 void ruxnwddm_flip_forget(RUXNWDDM_ADAPTER *a, RUXNWDDM_ALLOCATION *al);
 NTSTATUS ruxnwddm_control_interrupt(RUXNWDDM_ADAPTER *a, DXGK_INTERRUPT_TYPE type, BOOLEAN enable);
 NTSTATUS ruxnwddm_get_scan_line(RUXNWDDM_ADAPTER *a, DXGKARG_GETSCANLINE *args);

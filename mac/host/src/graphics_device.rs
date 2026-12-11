@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Which graphics device a machine on the guarded path gets: Apple's ParavirtualizedGraphics
 //! device with Kosmodrom beside it, or Kosmodrom's part alone (`launch::Launch::kosm_device`), which
-//! is selected automatically for eligible Linux machines. Windows requires an explicit selection.
+//! is selected for eligible Linux machines and Windows guests with the live-resize driver.
 //!
 //! For Linux, the device with Kosmodrom alone is a PCI function of another identity, and a
 //! guest whose kernel module does not know it has no desktop there, only the firmware's
@@ -28,6 +28,17 @@ use std::path::Path;
 /// The first Linux driver package whose kernel module knows the device with Kosmodrom alone.
 /// Ubuntu's, Debian's and Fedora's packages share their numbers.
 pub const KOSM_SINCE: &str = "0.1.16";
+
+/// First Windows package with the session resize helper and connected mode changes.
+pub const WINDOWS_RESIZE_SINCE: &str = "0.3.239";
+
+pub fn windows_wanted(folder: &Path, setting: Option<&str>, install_default: Option<&str>) -> bool {
+    if let Some(device) = setting {
+        return device == KOSM;
+    }
+    driver_version::reported_version(folder)
+        .map_or(install_default == Some(KOSM), |version| !newer(WINDOWS_RESIZE_SINCE, &version))
+}
 
 /// What `wanted` looks at, of a Linux machine on the guarded path.
 pub struct Facts<'a> {
@@ -128,7 +139,7 @@ mod tests {
     /// Through the store, as a start reads it: every guest here reported a driver that knows the
     /// device, and only the guarded Linux machines move, or stay where their file says.
     #[test]
-    fn guarded_linux_can_move_automatically_and_windows_requires_an_explicit_device() {
+    fn guarded_machines_apply_the_installed_default_or_the_explicit_device() {
         use crate::store::{MACHINE_FILE, find};
         let machines = std::env::temp_dir().join(format!("gh-graphics-device-store-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&machines);
@@ -140,6 +151,8 @@ mod tests {
             ("qemu", "linux", r#", "graphics_device": "kosm", "graphics": "qemu""#),
             ("win", "windows", r#", "graphics_device": "kosm""#),
             ("plain-win", "windows", ""),
+            ("bundled-win", "windows", r#", "default_graphics_device": "kosm""#),
+            ("override-win", "windows", r#", "default_graphics_device": "kosm", "graphics_device": "pvg""#),
         ] {
             let text = format!(
                 r#"{{"name": "{id}", "kind": "{kind}", "cores": 1, "memory_mb": 1, "disk": "d",
@@ -147,7 +160,9 @@ mod tests {
             );
             std::fs::create_dir_all(machines.join(id)).unwrap();
             std::fs::write(machines.join(id).join(MACHINE_FILE), text).unwrap();
-            driver_version::record_reported(&machines.join(id), KOSM_SINCE).unwrap();
+            if id != "bundled-win" {
+                driver_version::record_reported(&machines.join(id), KOSM_SINCE).unwrap();
+            }
         }
         let launch = |id: &str| find(&machines, id).unwrap().launch.unwrap();
         let got = |id: &str| (launch(id).graphics_device, launch(id).kosm_device);
@@ -158,6 +173,15 @@ mod tests {
         assert_eq!(got("qemu"), (Some("kosm".into()), false));
         assert_eq!(got("win"), (Some("kosm".into()), true));
         assert_eq!(got("plain-win"), (None, false));
+        assert_eq!(got("bundled-win"), (None, true));
+        assert_eq!(got("override-win"), (Some("pvg".into()), false));
+        for id in ["plain-win", "override-win"] {
+            driver_version::record_reported(&machines.join(id), WINDOWS_RESIZE_SINCE).unwrap();
+        }
+        assert_eq!(got("plain-win"), (None, true));
+        assert_eq!(got("override-win"), (Some("pvg".into()), false));
+        driver_version::record_reported(&machines.join("bundled-win"), "0.3.224").unwrap();
+        assert_eq!(got("bundled-win"), (None, false));
         assert!(launch("win").problem().unwrap().contains("is not there"));
         assert!(crate::launch::qemu_args(&launch("win")).iter().any(|arg| arg.contains("kosm-only=on")));
         assert_eq!(find(&machines, "win").unwrap().graphics_device.as_deref(), Some("kosm"));
