@@ -37,12 +37,15 @@ QEMU_UPSTREAM=${QEMU_UPSTREAM:-https://gitlab.com/qemu-project/qemu.git}
 QEMU_RELEASE_URL=https://download.qemu.org/qemu-${QEMU_TAG#v}.tar.xz
 QEMU_RELEASE_SHA256=5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658cdbecb84b22
 # The distros' virglrenderer has no AMD native context, so QEMU gets its own, from upstream's source.
+# Upstream has none for Intel's xe driver either, which qemu/virglrenderer-xe.patch adds.
 VIRGL_TAG=virglrenderer-1.3.0
 VIRGL_COMMIT=ca50e008863837e094747a69974dde3ae148aeaa
 VIRGL_UPSTREAM=${VIRGL_UPSTREAM:-https://gitlab.freedesktop.org/virgl/virglrenderer.git}
-# Venus for the fallback, and native context for AMD's cards. Video stays off, as nothing here uses it.
-VIRGL_OPTIONS='-Dplatforms=egl -Dvenus=true -Ddrm-renderers=amdgpu-experimental -Dvideo=false -Dtests=false
-  -Dbuildtype=release'
+VIRGL_XE_PATCH=qemu/virglrenderer-xe.patch
+# Venus for the fallback, and native context for AMD's cards and Intel's on xe. Video stays off, as
+# nothing here uses it.
+VIRGL_OPTIONS='-Dplatforms=egl -Dvenus=true -Ddrm-renderers=amdgpu-experimental,xe-experimental -Dvideo=false
+  -Dtests=false -Dbuildtype=release'
 VIRGL_SERVER=virgl_render_server
 APP_ID=io.github.xnixy.Guesthouse
 ARCH=x86_64
@@ -167,7 +170,7 @@ qemu_tree() {
     fi
 }
 
-# The source bundle carries virglrenderer's tree too, and a clone fetches one.
+# The source bundle carries virglrenderer's tree too, with the xe patch on it, and a clone fetches one.
 virgl_tree() {
     if [ -d "$REPO/virglrenderer-source" ]; then
         printf '%s' "$REPO/virglrenderer-source"
@@ -182,6 +185,7 @@ fetch_virgl() {
     git clone -q --depth 1 --branch "$VIRGL_TAG" "$VIRGL_UPSTREAM" "$VIRGL_TREE.new"
     [ "$(git -C "$VIRGL_TREE.new" rev-parse HEAD)" = "$VIRGL_COMMIT" ] ||
         die "$VIRGL_TAG is not the commit it should be"
+    git -C "$VIRGL_TREE.new" apply "$REPO/$VIRGL_XE_PATCH" || die "$VIRGL_XE_PATCH does not apply to $VIRGL_TAG"
     mv "$VIRGL_TREE.new" "$VIRGL_TREE"
 }
 
@@ -312,7 +316,7 @@ EOF
         cp -L "$path" "$folder/$name"
         chmod u+w "$folder/$name"
         case $path in
-            "$VIRGL_PREFIX"/*) printf '%s %s\n' "$name" "virglrenderer $VIRGL_TAG, built here from upstream" >>"$list" ;;
+            "$VIRGL_PREFIX"/*) printf '%s %s\n' "$name" "virglrenderer $VIRGL_TAG, built here from upstream with $VIRGL_XE_PATCH" >>"$list" ;;
             *) printf '%s %s\n' "$name" "$(library_package "$path" || echo unknown)" >>"$list" ;;
         esac
     done
@@ -460,8 +464,8 @@ libraries/  Ubuntu 24.04's source packages for the libraries in qemu/build/lib, 
             at the exact versions they were built from: each .dsc with its original source and Ubuntu's changes. debian/rules
             in each is how it was built. To unpack one: dpkg-source -x NAME_VERSION.dsc
 
-virglrenderer/  Upstream's $VIRGL_TAG, unmodified, which libvirglrenderer.so.1 and virgl_render_server
-            in qemu/build are built from, with the options in recipes/build-release.sh.
+virglrenderer/  Upstream's $VIRGL_TAG with $VIRGL_XE_PATCH on it, which libvirglrenderer.so.1 and
+            virgl_render_server in qemu/build are built from, with the options in recipes/build-release.sh.
 
 appimage-runtime/  The source of the runtime at the front of the AppImage: the AppImage project's
             type2-runtime at its tag $APPIMAGE_RUNTIME_TAG, unmodified, and the libfuse and squashfuse
