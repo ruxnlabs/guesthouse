@@ -1,0 +1,222 @@
+diff --git a/src/kosmickrisp/bridge/remote/host/kosm_host.h b/src/kosmickrisp/bridge/remote/host/kosm_host.h
+index 44728d7acb2712554b732f6d09e576e0df0dcc90..ee816bc0496de54e41b0986468379b34437e6e1a 100644
+--- a/src/kosmickrisp/bridge/remote/host/kosm_host.h
++++ b/src/kosmickrisp/bridge/remote/host/kosm_host.h
+@@ -247,6 +247,10 @@ struct kosm_host_stats {
+ };
+ void kosm_host_stats(struct kosm_host *host, struct kosm_host_stats *out);
+ 
++/* Percentage of one recent second covered by completed guest GPU work.
++ * Negative until measured, or when the feedback history is incomplete. */
++double kosm_host_gpu_busy_percent(struct kosm_host *host);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/kosmickrisp/bridge/remote/host/kosm_host_gpu_busy.h b/src/kosmickrisp/bridge/remote/host/kosm_host_gpu_busy.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ebe6e6099d65af4194025d206860f7b9cc455b13
+--- /dev/null
++++ b/src/kosmickrisp/bridge/remote/host/kosm_host_gpu_busy.h
+@@ -0,0 +1,90 @@
++/*
++ * Copyright 2026 the Guesthouse authors
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef KOSM_HOST_GPU_BUSY_H
++#define KOSM_HOST_GPU_BUSY_H
++
++#include <math.h>
++#include <pthread.h>
++#include <stddef.h>
++#include <stdlib.h>
++
++/* Metal reports absolute host seconds on completion. Retain the last
++ * feedbacks regardless of queue order; merge their times only on request,
++ * keeping the completion callback constant-time. */
++#define KH_GPU_HISTORY 16384
++struct kh_gpu_interval {
++   double start, end;
++};
++
++struct kh_gpu_history {
++   pthread_mutex_t lock;
++   size_t next, count;
++   double newest_evicted_end;
++   struct kh_gpu_interval intervals[KH_GPU_HISTORY];
++};
++
++static inline void
++kh_gpu_record(struct kh_gpu_history *history, double start, double end)
++{
++   if (!(isfinite(start) && isfinite(end) && start > 0 && end > start))
++      return;
++   pthread_mutex_lock(&history->lock);
++   if (history->count == KH_GPU_HISTORY) {
++      double evicted = history->intervals[history->next].end;
++      if (evicted > history->newest_evicted_end)
++         history->newest_evicted_end = evicted;
++   } else {
++      history->count++;
++   }
++   history->intervals[history->next] = (struct kh_gpu_interval){start, end};
++   history->next = (history->next + 1) % KH_GPU_HISTORY;
++   pthread_mutex_unlock(&history->lock);
++}
++
++static inline int
++kh_gpu_by_start(const void *a, const void *b)
++{
++   const struct kh_gpu_interval *x = a, *y = b;
++   return (x->start > y->start) - (x->start < y->start);
++}
++
++static inline double
++kh_gpu_percent(struct kh_gpu_history *history, double now)
++{
++   /* Leave a short margin for delivery of completion callbacks. The result
++    * covers one second of completed GPU work across all guest queues. */
++   double through = now - 0.1, from = through - 1.0;
++   struct kh_gpu_interval *recent = malloc(sizeof(history->intervals));
++   if (!recent)
++      return -1;
++   size_t count = 0;
++   pthread_mutex_lock(&history->lock);
++   if (!history->count || history->newest_evicted_end > from) {
++      pthread_mutex_unlock(&history->lock);
++      free(recent);
++      return -1;
++   }
++   for (size_t i = 0; i < history->count; i++) {
++      struct kh_gpu_interval span = history->intervals[i];
++      if (span.end <= from || span.start >= through)
++         continue;
++      span.start = fmax(span.start, from);
++      span.end = fmin(span.end, through);
++      recent[count++] = span;
++   }
++   pthread_mutex_unlock(&history->lock);
++
++   qsort(recent, count, sizeof(*recent), kh_gpu_by_start);
++   double busy = 0, last = from;
++   for (size_t i = 0; i < count; i++) {
++      if (recent[i].end > last) {
++         busy += recent[i].end - fmax(recent[i].start, last);
++         last = recent[i].end;
++      }
++   }
++   free(recent);
++   return fmin(100.0, 100.0 * busy);
++}
++#endif
+diff --git a/src/kosmickrisp/bridge/remote/host/kosm_host_priv.h b/src/kosmickrisp/bridge/remote/host/kosm_host_priv.h
+index 3afeb0d7e6ba52627c93f30771a9d2e0c7ebfdcf..474de2389b46823669a432de511c70faa179d55f 100644
+--- a/src/kosmickrisp/bridge/remote/host/kosm_host_priv.h
++++ b/src/kosmickrisp/bridge/remote/host/kosm_host_priv.h
+@@ -22,6 +22,7 @@
+ #include <stdint.h>
+ 
+ #include "kosm_host.h"
++#include "kosm_host_gpu_busy.h"
+ #include "../kosm_protocol.h"
+ #include "../../mtl_types.h"
+ 
+@@ -239,6 +240,7 @@ struct kh_ctx {
+ 
+ struct kosm_host {
+    struct kosm_host_config cfg;
++   struct kh_gpu_history gpu_history;
+    struct kosm_device_page *dp;
+    struct kosm_kernel_block *kb;
+    uint8_t *kring;
+@@ -254,7 +256,8 @@ struct kosm_host {
+    uint32_t open[KOSM_MAX_CONTEXTS];      /* ring thread: indices of ctx[] set */
+    uint32_t nopen;
+    pthread_mutex_t irq_lock;
+-   uint64_t next_mem_ns;
++   uint64_t next_mem_ns, next_gpu_ns;
++   uint16_t gpu_sample_seq;
+    uint64_t mem_last;                    /* allocated_bytes last written */
+    struct {
+       _Atomic uint64_t passes, sleeps, doorbells, records, kernel_records,
+diff --git a/src/kosmickrisp/bridge/remote/host/kosm_host_ring.c b/src/kosmickrisp/bridge/remote/host/kosm_host_ring.c
+index b294c33693246671ac6a6a8d94366a949eb3b49b..6c0f286a983603a1512e05a3837919ecec446994 100644
+--- a/src/kosmickrisp/bridge/remote/host/kosm_host_ring.c
++++ b/src/kosmickrisp/bridge/remote/host/kosm_host_ring.c
+@@ -292,6 +292,7 @@ void
+ kh_commit_done(struct kh_ctx *c, uint32_t queue, uint64_t commit_no,
+                uint32_t flags, uint32_t error, double start, double end)
+ {
++   kh_gpu_record(&c->host->gpu_history, start, end);
+    struct kh_queue *q = &c->q[queue];
+    bool wrote = false;
+    pthread_mutex_lock(&c->compl_lock);
+@@ -1029,6 +1030,15 @@ memory_figures(struct kosm_host *h)
+    if (now < h->next_mem_ns)
+       return;
+    h->next_mem_ns = now + 100000000ull;
++   if (now >= h->next_gpu_ns) {
++      h->next_gpu_ns = now + 1000000000ull;
++      double percent = kh_gpu_percent(&h->gpu_history, (double)now / 1e9);
++      uint16_t value = percent < 0 ? UINT16_MAX : (uint16_t)lround(percent * 100);
++      uint64_t sample = (UINT64_C(0x31555047) << 32) |
++                        ((uint64_t)++h->gpu_sample_seq << 16) | value;
++      atomic_store_explicit((_Atomic uint64_t *)&h->dp->gpu_busy_sample,
++                            sample, memory_order_release);
++   }
+    uint64_t a = kh_x_allocated(h->device);
+    if (a == h->mem_last)
+       return;
+@@ -1222,7 +1232,9 @@ kosm_host_start(const struct kosm_host_config *config)
+                          memory_order_release);
+    kh_x_pool_drain(&pool);
+ 
++   pthread_mutex_init(&h->gpu_history.lock, NULL);
+    if (pthread_create(&h->ring_thread, NULL, ring_main, h) != 0) {
++      pthread_mutex_destroy(&h->gpu_history.lock);
+       kh_log(h, KOSM_HOST_LOG_ERROR, "no ring thread");
+       kosm_host_pipelines_destroy(h->pipelines);
+       mtl_release(h->device);
+@@ -1264,9 +1276,16 @@ kosm_host_stop(struct kosm_host *h)
+       close(h->kick_pipe[0]);
+       close(h->kick_pipe[1]);
+    }
++   pthread_mutex_destroy(&h->gpu_history.lock);
+    free(h);
+ }
+ 
++__attribute__((visibility("default"))) double
++kosm_host_gpu_busy_percent(struct kosm_host *h)
++{
++   return h ? kh_gpu_percent(&h->gpu_history, (double)kh_now_ns() / 1e9) : -1;
++}
++
+ __attribute__((visibility("default"))) void
+ kosm_host_stats(struct kosm_host *h, struct kosm_host_stats *out)
+ {
+diff --git a/src/kosmickrisp/bridge/remote/kosm_protocol.h b/src/kosmickrisp/bridge/remote/kosm_protocol.h
+index e7ed3180292fab6b4c190bfa89c227cb8299ad12..09a89c3e6bfd3e167fe3dd872c59ce06fdfbdc8d 100644
+--- a/src/kosmickrisp/bridge/remote/kosm_protocol.h
++++ b/src/kosmickrisp/bridge/remote/kosm_protocol.h
+@@ -388,7 +388,12 @@ struct kosm_device_page {
+    /* line 2: helper-written: the device-wide memory budget (1.1) */
+    uint64_t allocated_bytes;  /* all contexts, Metal's currentAllocatedSize */
+    uint64_t private_bytes;    /* of it: private textures the helper placed */
+-   uint64_t pad2[14];
++   /* Optional per-VM Metal GPU usage, published atomically once a second.
++    * Upper u32: 0x31555047 ("GPU1"); next u16: wrapping sample sequence;
++    * low u16: 0..10000 hundredths of a percent, or 0xffff if unavailable.
++    * No tag means this optional counter is absent. */
++   uint64_t gpu_busy_sample;
++   uint64_t pad2[13];
+    /* line 3: helper-written: the clock (1.1), a seqlock: clock_seq odd while
+     * written. GPU time of a guest counter value c (CNTVCT_EL0):
+     *   gpu_ts + (c + counter_offset - host_counter)
+@@ -406,6 +411,7 @@ struct kosm_device_page {
+ KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, helper_sleeping) == 128,
+                   "doorbell word on its own line");
+ KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, allocated_bytes) == 256, "dp");
++KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, gpu_busy_sample) == 272, "dp GPU usage");
+ KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, clock_seq) == 384, "dp");
+ KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, counter_frequency) == 416, "dp");
+ KOSM_STATIC_ASSERT(offsetof(struct kosm_device_page, caps) == 512, "caps at 512");

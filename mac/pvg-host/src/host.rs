@@ -661,11 +661,11 @@ fn control(device: &mut Device, told: &Told, extras: Extras, line: &str) -> Stri
         },
         // Without a window, the words the app and the scripts know, as they know them.
         _ if window.is_none() => {
-            Err("the commands are: frame PATH, modes WxH@R[,WxH@R...], window WxH, status, trace [SECONDS]"
+            Err("the commands are: frame PATH, modes WxH@R[,WxH@R...], window WxH, status, gpu-busy, trace [SECONDS]"
                 .to_owned())
         }
         _ => Err(
-            "the commands are: frame PATH, shown PATH, modes WxH@R[,WxH@R...], window WxH, fullscreen, close, input EVENT, status, trace [SECONDS]"
+            "the commands are: frame PATH, shown PATH, modes WxH@R[,WxH@R...], window WxH, fullscreen, close, input EVENT, status, gpu-busy, trace [SECONDS]"
                 .to_owned(),
         ),
     };
@@ -716,6 +716,9 @@ fn serve_control(
         return;
     }
     match line.trim().split_once(' ').unwrap_or((line.trim(), "")) {
+        ("gpu-busy", "") => {
+            let _ = writeln!(&stream, "{}", bypass::gpu_busy_reply(kosm));
+        }
         // The answer comes once the framework has taken the list, from the queue it is set on.
         ("modes", rest) => match modes_asked(rest, started) {
             Ok(list) => tell_modes(device, kosm, list, (offered, wanted), move |answer| {

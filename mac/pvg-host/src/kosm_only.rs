@@ -10,7 +10,7 @@
 //! the frame export (`--frames`), which is the only way such a machine's picture leaves this
 //! process: there is no window.
 //!
-//! The control socket takes `frame PATH`, `modes ...` and `status`, in the words a process with a
+//! The control socket takes `frame PATH`, `modes ...` and `status`, plus `gpu-busy` for Metal execution time, in the words a process with a
 //! device answers them.
 
 use crate::bypass::{self, Bypass, memory, transport};
@@ -184,6 +184,7 @@ fn serve_control(control: &Control, kosm: &Bypass, wanted: &mut Vec<Mode>) {
             Ok(list) => tell_modes(kosm, list, wanted),
             Err(why) => format!("error {why}"),
         },
+        "gpu-busy" if rest.is_empty() => bypass::gpu_busy_reply(Some(kosm)),
         "status" => {
             let size = control.export.size.load(Ordering::Relaxed);
             format!(
@@ -195,7 +196,7 @@ fn serve_control(control: &Control, kosm: &Bypass, wanted: &mut Vec<Mode>) {
                 control.export.line(),
             )
         }
-        _ => "error the commands are: frame PATH, modes WxH@R[,WxH@R...], status".to_owned(),
+        _ => "error the commands are: frame PATH, modes WxH@R[,WxH@R...], status, gpu-busy".to_owned(),
     };
     let _ = writeln!(&stream, "{answer}");
 }
@@ -230,8 +231,10 @@ fn halves_text(width: u32, height: u32, pixels: &[u8]) -> String {
     let at = |x: u32, y: u32| {
         let offset = (y as usize * width as usize + x as usize) * 8;
         let value: Vec<String> = pixels[offset..offset + 8]
-            .chunks_exact(2)
-            .map(|pair| format!("{}", half(u16::from_le_bytes([pair[0], pair[1]]))))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| format!("{}", half(u16::from_le_bytes(*pair))))
             .collect();
         format!("{x},{y}={}", value.join(","))
     };

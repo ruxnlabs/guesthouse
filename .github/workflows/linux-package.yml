@@ -30,6 +30,7 @@ on:
       - guest/linux/kosm-panel/**
       - mac/build-kosm-host.sh
       - mac/kosm-owned-fp16.patch
+      - mac/kosm-gpu-busy.patch
       - .github/workflows/linux-package.yml
   push:
     branches: [main]
@@ -38,6 +39,7 @@ on:
       - guest/linux/kosm-panel/**
       - mac/build-kosm-host.sh
       - mac/kosm-owned-fp16.patch
+      - mac/kosm-gpu-busy.patch
       - .github/workflows/linux-package.yml
   workflow_dispatch:
 

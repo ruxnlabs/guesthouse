@@ -92,8 +92,8 @@ done
 # needs of it and QMP does not have: mouse_set, which says whether the tablet or the mouse gets the
 # buttons. It is QEMU's own code, reached only through the QMP sockets the app already has; no
 # monitor is opened for it. And CoreAudio, which a machine's sound card plays through: it is
-# macOS's own framework, so no library comes with it, and QEMU's CoreAudio only plays, so nothing
-# asks for the microphone. pvg-fwd is a plain PCI device and needs nothing. The folders of this
+# macOS's own framework. The viewer supplies microphone PCM through the guesthouse-usb-mic
+# device's chardev when the user enables sharing. pvg-fwd is a plain PCI device and needs nothing. The folders of this
 # build are mapped to short names, so the program doesn't carry the building Mac's paths.
 if [ "${QEMU_SLIRP:-enabled}" = disabled ]; then slirp=--disable-slirp; else slirp=--enable-slirp; fi
 case "${QEMU_LIBUSB:-auto}" in
@@ -131,6 +131,10 @@ ninja -C "$build" qemu-system-aarch64 pc-bios/edk2-aarch64-code.fd pc-bios/edk2-
     >"$work/build.log" 2>&1 || { tail -n 40 "$work/build.log" >&2; exit 1; }
 "$build/qemu-system-aarch64" -device help | grep -q '"pvg-fwd"' \
     || { echo "build.sh: the build has no pvg-fwd device" >&2; exit 1; }
+"$build/qemu-system-aarch64" -device help | grep -q '"guesthouse-usb-mic"' \
+    || { echo "build.sh: the build has no guesthouse-usb-mic device" >&2; exit 1; }
+"$build/qemu-system-aarch64" -device help | grep -q '"guesthouse-usb-camera"' \
+    || { echo "build.sh: the build has no guesthouse-usb-camera device" >&2; exit 1; }
 "$build/qemu-system-aarch64" -device help | grep -q '"virtio-9p-pci"' \
     || { echo "build.sh: the build has no virtio-9p-pci device" >&2; exit 1; }
 "$build/qemu-system-aarch64" -device help | grep -q '"tpm-tis-device"' \

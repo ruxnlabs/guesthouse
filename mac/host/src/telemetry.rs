@@ -178,6 +178,49 @@ pub fn collect(machines_dir: &Path) -> Result<TelemetrySnapshot, String> {
     })
 }
 
+/// Only the selected VM is touched, and a guest receives just the fixed read-only request.
+/// The client backs off after a timeout or an older agent's "unknown operation" reply.
+pub fn screen_resources(machines: &Path, id: &str, query_guest: bool) -> Result<Value, String> {
+    let machine = store::find(machines, id)?;
+    let run = store::run_folder(machines, id);
+    let guest = if query_guest {
+        machine.guest_agent.as_deref().and_then(|path| {
+            crate::guest_channel::call(
+                Path::new(path),
+                &serde_json::json!({ "op": "resources" }),
+                std::time::Duration::from_secs(3),
+            )
+            .ok()
+        })
+    } else {
+        None
+    };
+    // The Metal timestamp counter describes the entire guest GPU on the Kosmodrom-only device.
+    let metal_gpu_percent = machine
+        .launch
+        .as_ref()
+        .filter(|l| {
+            machine.kind == crate::launch::WINDOWS
+                && l.graphics == crate::launch::Graphics::Guarded
+                && (l.kosm_device || l.graphics_device.as_deref() == Some(crate::guest_graphics::KOSM))
+        })
+        .and_then(|_| probe::graphics_gpu_busy_percent(&run.join("control.sock")));
+    let qemu_memory = live_pid(&run.join(PID_FILE)).and_then(process_phys_footprint);
+    let qemu_cpu_cores = if qemu_memory.is_some()
+        && guest
+            .as_ref()
+            .is_none_or(|g| g["cpu_percent"].as_f64().is_none() && g["cpu_total_ticks"].as_u64().is_none())
+    {
+        crate::idle::sample_qemu_cpu_cores(machines, id, std::time::Duration::from_millis(200)).ok()
+    } else {
+        None
+    };
+    Ok(serde_json::json!({
+        "guest": guest, "metal_gpu_percent": metal_gpu_percent,
+        "qemu_memory_bytes": qemu_memory, "qemu_cpu_cores": qemu_cpu_cores
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +246,51 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
+    }
+
+    #[test]
+    fn screen_reads_guest_counters_or_labels_older_agents_as_process_only() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = scratch();
+        let machines = dir.0.join("Machines");
+        let run = store::run_folder(&machines, "win");
+        fs::create_dir_all(machines.join("win")).unwrap();
+        fs::create_dir_all(&run).unwrap();
+        fs::write(
+            machines.join("win/machine.json"),
+            r#"{"name":"Windows","kind":"windows","cores":2,"memory_mb":2048,"disk":"d","firmware_code":"c","firmware_vars":"v"}"#,
+        )
+        .unwrap();
+        let me = process::identify(std::process::id() as i32).unwrap();
+        process::write_file(&run.join(PID_FILE), &me).unwrap();
+        let listener = UnixListener::bind(run.join("agent.sock")).unwrap();
+        let peer = std::thread::spawn(move || {
+            for reply in [
+                serde_json::json!({"ok":true,"cpu_percent":17,"gpu_percent":0,"memory_used_bytes":123}),
+                serde_json::json!({"ok":false,"error":"Unknown operation: resources"}),
+            ] {
+                let (mut client, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                BufReader::new(&client).read_line(&mut request).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&request).unwrap(),
+                    serde_json::json!({"op":"resources"})
+                );
+                writeln!(client, "{reply}").unwrap();
+            }
+        });
+        let reading = screen_resources(&machines, "win", true).unwrap();
+        assert_eq!(reading["guest"]["cpu_percent"], 17);
+        assert_eq!(reading["guest"]["gpu_percent"], 0);
+        assert_eq!(reading["guest"]["memory_used_bytes"], 123);
+        assert!(reading["qemu_cpu_cores"].is_null());
+        let fallback = screen_resources(&machines, "win", true).unwrap();
+        assert!(fallback["guest"].is_null());
+        assert!(fallback["qemu_cpu_cores"].as_f64().unwrap() >= 0.0);
+        assert!(fallback["qemu_memory_bytes"].as_u64().unwrap() > 0);
+        peer.join().unwrap();
     }
 
     #[test]

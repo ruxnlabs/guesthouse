@@ -35,6 +35,7 @@ pub mod launch;
 pub mod lean;
 pub mod link;
 pub mod machines_ffi;
+mod usb_capture;
 pub mod network;
 pub mod phase3_ffi;
 pub mod phase4_ffi;
