@@ -27,12 +27,15 @@ use std::io;
 const ENGINE_INFO: u32 = 0x3000_0001;
 /// The engine type in an [`ENGINE_INFO`] that is decode.
 const ENGINE_DECODE: u32 = 3;
-/// From an [`ENGINE_INFO`], in dwords: its engine type, the decode buffer's flags, and the high
-/// and low halves of the message's address.
+/// From an [`ENGINE_INFO`], in dwords: its engine type, the ID of the parameter after it, the
+/// decode buffer's flags, and the high and low halves of the message's address.
 const TYPE_AT: usize = 2;
+const NEXT_ID_AT: usize = 5;
 const FLAGS_AT: usize = 6;
 const HIGH_AT: usize = 7;
 const LOW_AT: usize = 8;
+/// The parameter that holds the decode buffer: the message's address and the others.
+const DECODE_BUFFER: u32 = 1;
 /// The decode buffer's flag that says the message's address is given.
 const MESSAGE_GIVEN: u32 = 1;
 /// The smallest parameter, in bytes: its length and ID. amdgpu stops at a length below it.
@@ -51,34 +54,33 @@ const SMALLEST_MESSAGE: u32 = 16;
 /// card's own driver gives a message a buffer of its own.
 pub const MESSAGE_ALIGNMENT: u32 = 256;
 
-/// Each decode command in `words`, one command buffer, that names its message: where the address's
-/// high half is, in dwords from the buffer's start, and the address. The walk is amdgpu's: from the
-/// first dword, each parameter's first dword is its length in bytes, until one is shorter than a
-/// parameter can be.
-pub fn decode_messages(words: &[u32]) -> impl Iterator<Item = (usize, u64)> + '_ {
+/// The message amdgpu reads for one command buffer, `words`, if any: where its address's high half
+/// is, in dwords from the buffer's start, and the address. The walk is amdgpu's: from the first
+/// dword, each parameter's first dword is its length in bytes, until one is shorter than a
+/// parameter can be. amdgpu stops at the first decode [`ENGINE_INFO`], and reads the message's
+/// address from the dwords after it as Mesa lays them out. AMD's Windows driver puts a second decode
+/// [`ENGINE_INFO`] in a buffer, with another parameter after it, which amdgpu never reads (seen on
+/// Direct3D 11, an R9700). It writes a decode buffer after its first. A message is taken only where
+/// one is there, as anything else at those dwords isn't an address.
+pub fn decode_message(words: &[u32]) -> Option<(usize, u64)> {
     let mut at = 0usize;
-    std::iter::from_fn(move || {
-        loop {
-            let length = *words.get(at)?;
-            if length < SMALLEST_PARAMETER {
-                return None;
-            }
-            let here = at;
-            at = at.checked_add(length as usize / 4)?;
-            if words.get(here + 1) != Some(&ENGINE_INFO) || words.get(here + TYPE_AT) != Some(&ENGINE_DECODE)
-            {
-                continue;
-            }
-            let (Some(&flags), Some(&high), Some(&low)) =
-                (words.get(here + FLAGS_AT), words.get(here + HIGH_AT), words.get(here + LOW_AT))
-            else {
-                return None;
-            };
-            if flags & MESSAGE_GIVEN != 0 {
-                return Some((here + HIGH_AT, (u64::from(high) << 32) | u64::from(low)));
-            }
+    loop {
+        let length = *words.get(at)?;
+        if length < SMALLEST_PARAMETER {
+            return None;
         }
-    })
+        let here = at;
+        at = at.checked_add(length as usize / 4)?;
+        if words.get(here + 1) == Some(&ENGINE_INFO) && words.get(here + TYPE_AT) == Some(&ENGINE_DECODE) {
+            if words.get(here + NEXT_ID_AT) != Some(&DECODE_BUFFER) {
+                return None;
+            }
+            let (&flags, &high, &low) =
+                (words.get(here + FLAGS_AT)?, words.get(here + HIGH_AT)?, words.get(here + LOW_AT)?);
+            return (flags & MESSAGE_GIVEN != 0)
+                .then(|| (here + HIGH_AT, (u64::from(high) << 32) | u64::from(low)));
+        }
+    }
 }
 
 /// How many bytes of a message to copy, from its first dwords as far as they were read: its whole
@@ -102,7 +104,7 @@ fn index_bytes(header: &[u32; 4], most: u32) -> Option<u32> {
 }
 
 /// Copies a submission's video command buffers into `copied`, laid out for the daemon's buffer, and
-/// then the message of each decode command in them, with the command pointed at the copy. `read`
+/// then the message amdgpu reads for each of them, with the command pointed at the copy. `read`
 /// fills in dwords from the guest's pages at a GPU address, or says it can't.
 pub fn copy_video_commands(
     ibs: &[Ib],
@@ -135,7 +137,7 @@ fn copy_messages(
     found.clear();
     for buffer in copied.buffer_spans() {
         let words = &copied.words()[buffer.clone()];
-        found.extend(decode_messages(words).map(|(at, address)| (buffer.start + at, address)));
+        found.extend(decode_message(words).map(|(at, address)| (buffer.start + at, address)));
     }
     found.iter().try_for_each(|&(at, address)| {
         let refused = |why: &str| format!("its decode message at {address:#x} is {why}");

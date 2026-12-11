@@ -113,18 +113,18 @@ fn amdgpus_reading(
 #[test]
 fn a_decode_commands_message_is_found_where_amdgpu_finds_it() {
     let commands = decode_commands(MESSAGE_AT, 1);
-    assert_eq!(decode_messages(&commands).collect::<Vec<_>>(), [(11, MESSAGE_AT)]);
+    assert_eq!(decode_message(&commands), Some((11, MESSAGE_AT)));
     // Encode commands, a decode buffer whose message isn't given, and a walk that stops early.
     let mut encode = decode_commands(MESSAGE_AT, 1);
     encode[6] = 2;
-    assert_eq!(decode_messages(&encode).count(), 0);
-    assert_eq!(decode_messages(&decode_commands(MESSAGE_AT, 0)).count(), 0);
+    assert_eq!(decode_message(&encode), None);
+    assert_eq!(decode_message(&decode_commands(MESSAGE_AT, 0)), None);
     let mut short = decode_commands(MESSAGE_AT, 1);
     short[0] = 4;
-    assert_eq!(decode_messages(&short).count(), 0);
+    assert_eq!(decode_message(&short), None);
     // Commands cut off before the address, and nothing at all.
-    assert_eq!(decode_messages(&commands[..10]).count(), 0);
-    assert_eq!(decode_messages(&[]).count(), 0);
+    assert_eq!(decode_message(&commands[..10]), None);
+    assert_eq!(decode_message(&[]), None);
 }
 
 #[test]
@@ -169,24 +169,97 @@ fn a_message_is_copied_as_far_as_its_index_reaches() {
     assert_eq!(&copied.words()[64..], &message[..]);
 }
 
+/// A Direct3D 11 decode buffer from AMD's Windows driver (32.0.32015.12012, R9700, H.264), as the
+/// daemon logged it: a decode engine's info and decode buffer, then a second decode engine's info
+/// with parameter 0xA after it, whose dwords aren't a message's address.
+const DIRECT3D_11: [u32; 49] = [
+    0x10,
+    0x3000_0001,
+    0x3,
+    0x9c,
+    0x8c,
+    0x1,
+    0x10_0a0d,
+    0x2,
+    0x5_0080,
+    0x0,
+    0x0,
+    0x3,
+    0x2ba0_0000,
+    0x3,
+    0x12e2_0000,
+    0x3,
+    0xb7c_0000,
+    0x3,
+    0x2c60_0000,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x2,
+    0x5_0800,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x0,
+    0x10,
+    0x3000_0001,
+    0x3,
+    0x28,
+    0x18,
+    0xa,
+    0x3,
+    0x12e2_0000,
+    0x3,
+    0x246b_0000,
+];
+
 #[test]
-fn each_decode_command_gets_its_own_copy() {
+fn only_the_message_amdgpu_reads_is_taken_the_first_decode_engines() {
+    assert_eq!(decode_message(&DIRECT3D_11), Some((7, 0x2_0005_0080)));
+    // A second decode command in one buffer is never read by amdgpu, and isn't copied.
     let mut commands = decode_commands(MESSAGE_AT, 1);
-    commands.extend(decode_commands(MESSAGE_AT + 0x100, 1));
+    commands.extend(decode_commands(0x9000_0000, 1));
+    assert_eq!(decode_message(&commands), Some((11, MESSAGE_AT)));
+    // A decode engine whose next parameter isn't the decode buffer names no message.
+    let mut other = decode_commands(MESSAGE_AT, 1);
+    other[9] = 0xa;
+    assert_eq!(decode_message(&other), None);
+}
+
+#[test]
+fn each_command_buffer_gets_its_own_copy() {
+    let (first, second) = (decode_commands(MESSAGE_AT, 1), decode_commands(MESSAGE_AT + 0x100, 1));
     let mut message = create_message();
     message.resize(0x100 / 4, 0);
-    let mut second = create_message();
-    second[4] = 0x66;
-    message.extend(&second);
+    let mut other = create_message();
+    other[4] = 0x66;
+    message.extend(&other);
+    let mut commands = first.clone();
+    commands.resize(0x1000 / 4, 0);
+    commands.extend(&second);
     let guest = memory(&commands, &message);
+    let ibs = [
+        Ib { address: COMMANDS_AT, bytes: size_of_val(&first[..]) as u32 },
+        Ib { address: COMMANDS_AT + 0x1000, bytes: size_of_val(&second[..]) as u32 },
+    ];
     let mut copied = Copied::default();
-    copy(&guest, &commands, &mut copied).unwrap();
+    copy_video_commands(&ibs, START, &mut copied, guest.read()).unwrap();
     let words = written(&copied, 0);
     let first_at = (u64::from(words[11]) << 32) | u64::from(words[12]);
-    let second_at = (u64::from(words[32 + 11]) << 32) | u64::from(words[32 + 12]);
-    assert_eq!((first_at, second_at), (ADDRESS + 256, ADDRESS + 512));
-    assert_eq!(words[64 + 4], 0x55);
-    assert_eq!(words[128 + 4], 0x66);
+    let second_at = (u64::from(words[64 + 11]) << 32) | u64::from(words[64 + 12]);
+    assert_eq!((first_at, second_at), (ADDRESS + 512, ADDRESS + 768));
+    assert_eq!((words[128 + 4], words[192 + 4]), (0x55, 0x66));
 }
 
 #[test]
