@@ -3,8 +3,9 @@
 
 /// Its name, in headings and in Settings > Apps.
 pub const NAME: &str = "Guesthouse Graphics";
-/// The folder in Program Files.
-pub const FOLDER: &str = "Guesthouse";
+/// The folder in Program Files: one of its own, as the Mac app keeps other helpers of the guest's
+/// in `Guesthouse`, which removing this must leave.
+pub const FOLDER: &str = r"Guesthouse\Graphics";
 /// Our entry in Settings > Apps.
 pub const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GuesthouseGraphics";
 /// It has no service of its own: the driver is Windows' to start.
