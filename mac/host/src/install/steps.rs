@@ -420,6 +420,8 @@ impl RealSteps<'_> {
                         )
                     })?;
                 let mut files = driver::package_files(&dir).map_err(|m| StepError::coded("no_driver", m))?;
+                let standalone =
+                    files.iter().any(|file| file.file_name().is_some_and(|n| n == driver::RESIZE_HELPER));
                 for virtio in virtio_win::DRIVERS {
                     files.extend(virtio.kept_files(&self.setup.downloads).unwrap_or_default());
                 }
@@ -473,7 +475,13 @@ impl RealSteps<'_> {
                     let _ = fs::remove_file(written);
                 }
                 made.map_err(|m| StepError::coded("stick", m))?;
-                set_keys(&folder, &[("stick", Some("stick.img"))])?;
+                set_keys(
+                    &folder,
+                    &[
+                        ("stick", Some("stick.img")),
+                        ("default_graphics_device", standalone.then_some(crate::guest_graphics::KOSM)),
+                    ],
+                )?;
                 "GPUPV_SETUP"
             }
             Guest::Ubuntu => {
@@ -683,7 +691,7 @@ impl RealSteps<'_> {
         match self.setup.guest {
             Guest::Windows => {
                 if info.status_of(Step::InstallDriver) == StepStatus::Skipped {
-                    set_keys(&folder, &[("stick", None)])?;
+                    set_keys(&folder, &[("stick", None), ("default_graphics_device", None)])?;
                     let _ = fs::remove_file(folder.join("stick.img"));
                     return Ok(Ended::Done);
                 }

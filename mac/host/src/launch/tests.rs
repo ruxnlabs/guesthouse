@@ -757,10 +757,10 @@ fn a_kosm_device_says_kosm_only_has_no_rom_and_the_helper_is_told_last() {
 #[test]
 fn a_kosm_device_elsewhere_or_a_wrong_value_is_refused() {
     let kosm = |launch: Launch| Launch { graphics_device: Some("kosm".into()), ..launch };
-    let refused = |launch: Launch| launch.graphics_device_problem().unwrap();
+    let refused = |launch: Launch| launch.problem().unwrap();
     assert!(kosm(guarded()).graphics_device_problem().is_none());
+    assert!(refused(kosm(Launch { kind: LINUX.into(), ..launch() })).contains("with guarded graphics"));
     assert!(refused(kosm(Launch { kind: "other".into(), ..guarded() })).contains("Windows or Linux"));
-    assert!(refused(kosm(Launch { kind: LINUX.into(), ..launch() })).contains("guarded graphics"));
     let pvg =
         Launch { kind: LINUX.into(), guest_graphics: Some("pvg".into()), kosm_device: true, ..guarded() };
     assert!(refused(kosm(pvg)).contains("no way to the GPU through pvg"));

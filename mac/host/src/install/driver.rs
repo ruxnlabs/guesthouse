@@ -91,13 +91,17 @@ pub const REQUIRED: [&str; 9] = [
     "ruxnd3d11.dll",
 ];
 
+/// Session helper carried by standalone live-resize packages.
+pub const RESIZE_HELPER: &str = "GuesthouseResize.cs";
+
 /// What the release script ships beyond `REQUIRED`: Direct3D 12, Vulkan and OpenGL for the 64-bit
 /// guest, the 32-bit set a WoW64 program loads, and the Kosmodrom panel. The INF lists the driver
 /// files in its `[SourceDisksFiles]`. The package script installs the panel. These entries are
 /// optional to support older manifests. Any file a manifest names is fetched, kept and put on
 /// the stick.
 /// `release/package.sh`'s `names=` is `REQUIRED` followed by these, which a test holds.
-pub const ADDED: [&str; 13] = [
+pub const ADDED: [&str; 14] = [
+    RESIZE_HELPER,
     "ruxnd3d12.dll",
     "ruxnvk.dll",
     "ruxnvk_icd.json",

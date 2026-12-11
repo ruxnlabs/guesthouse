@@ -105,7 +105,7 @@ test_setup_puts_guesthouse_pve_on_a_fresh_host_and_nothing_else() {
     # check ran, on this host: a fresh one, with no user and no Landlock.
     said "failed   Landlock: It's off"
     said "  guesthouse-pve host      a user for Guesthouse"
-    said "  guesthouse-pve vm new NAME --vmid ID --iso WINDOWS.iso --amd-driver ADRENALIN.exe --card PCI"
+    said "guesthouse-pve help lists the card and driver options for this release."
     grep -q 'setup.sh: key: /etc/apt/keyrings/ruxn-pkg.gpg' "$R/var/log/guesthouse-pve.log" || fail "the log lacks the key"
     grep -q 'setup.sh: package: guesthouse-pve 0.20.0-1' "$R/var/log/guesthouse-pve.log" || fail "the log lacks the package"
     # host after it finds the key, the source and the pin it would have written, and adds none of them.
