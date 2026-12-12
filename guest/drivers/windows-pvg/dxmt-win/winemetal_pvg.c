@@ -134,16 +134,6 @@ void pvg_log(const char *format, ...)
 		pvg_log("work lost: the first in this process (the line above); the device is reported removed");
 }
 
-bool wm_log_in_kernel(void)
-{
-	return log_file == INVALID_HANDLE_VALUE && to_kernel;
-}
-
-bool wm_lab_log_on(void)
-{
-	return log_file != INVALID_HANDLE_VALUE || to_kernel;
-}
-
 // Beside the DLL, or, when it is loaded from the driver store (inside
 // ruxnwddm's user-mode driver, where nothing can be written beside it), in
 // the lab's folder C:\ruxnlog as wm-PID.log, if that folder exists.
