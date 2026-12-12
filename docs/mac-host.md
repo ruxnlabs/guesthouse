@@ -9,7 +9,7 @@ It is a preview, and both guest driver packages are published and downloaded aut
 
 The graphics process and the QEMU it needs are here: `mac/pvg-host` and `qemu/mac/`, below. The nightly build carries them, and rmhost: QEMU with its firmware and libraries, the graphics process and rmhost are inside the app (`Contents/Helpers`, `Contents/Frameworks` and `Contents/Resources/qemu`), each signed with the hardened runtime, QEMU with the hypervisor entitlement and nothing else. `Contents/Resources/NOTICE.txt` says what is in the app, under what licence and where its source is. The app finds them there first, and otherwise through its Settings or an environment variable (`GUESTHOUSE_QEMU`, `GUESTHOUSE_PVG_HOST`, `GUESTHOUSE_RMHOST`). A build signed with a Developer ID runs only the copies inside its own bundle, takes no program path from Settings, the environment or a request, and the app and the agent talk over XPC only. Ad hoc and development builds keep the lookup above and the Unix socket.
 
-The guest's GPU is Kosmodrom, below: the guest's drivers send their work to the graphics process, which runs it on Metal 4. No device of Apple's ParavirtualizedGraphics framework is made, so a macOS update does not take a machine's screen away. Guesthouse isn't affiliated with Apple, and the app isn't distributed through the App Store.
+The guest's GPU is Kosmodrom, below: the guest's drivers send their work to the graphics process, which runs it on Metal 4. No device of Apple's ParavirtualizedGraphics framework is made, so a macOS update does not take a machine's screen away.
 
 ## How the pieces fit
 

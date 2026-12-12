@@ -63,7 +63,7 @@ curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos --dry-run
 
 - Install via `curl -fsSL https://pkg.ruxn.com/install.sh | sh -s -- --os=macos` or download the signed and notarized nightly `.dmg` at [guesthouse.ruxn.com/#download](https://guesthouse.ruxn.com/#download).
 - Requires Apple silicon and macOS 27. Windows and Linux guest driver packages are fetched automatically during install.
-- The guest's GPU is Kosmodrom, which runs the guest's work on Metal 4. Not affiliated with Apple and not distributed through the App Store. See [docs/mac-host.md](docs/mac-host.md).
+- The guest's GPU is Kosmodrom, which runs the guest's work on Metal 4. See [docs/mac-host.md](docs/mac-host.md).
 
 ## What Guesthouse does
 
