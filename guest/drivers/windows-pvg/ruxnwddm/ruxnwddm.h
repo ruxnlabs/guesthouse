@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 //
-// ruxnwddm: a WDDM display miniport for Kosmodrom's PCI device. Milestone 1
-// is a display-only driver (the kernel-mode display-only model of WDDM 1.2):
-// Windows composes the desktop in software and hands each changed rectangle
-// to the driver, which copies it into the framebuffer the device already
-// shows. That copy is a stepping stone, marked as such everywhere it
-// happens; the full driver of the later milestones flips GPU-drawn surfaces
-// instead.
+// ruxnwddm: a WDDM render and display miniport for Kosmodrom's PCI device.
+// Programs draw on the host's GPU through the Kosmodrom transport, and the
+// driver has the device show the surfaces Windows flips to; no pixel of a
+// frame is copied by the CPU, but for Windows' own standard primary
+// (standard_primary.c).
 //
 // The graphics kernel owns the device and hands us its resources and
 // interrupts.
@@ -98,7 +96,8 @@ static __forceinline void ruxnwddm_unlock(RUXNWDDM_LOCK *lock)
 
 #include "full.h"
 
-// Where the desktop is copied to, and in what shape.
+// The firmware's framebuffer, and its shape: the bugcheck screen is written
+// there (present.c).
 typedef struct _RUXNWDDM_SCANOUT {
 	ULONG kind;			// RUXNWDDM_SCANOUT_*
 	PHYSICAL_ADDRESS phys;
@@ -108,20 +107,8 @@ typedef struct _RUXNWDDM_SCANOUT {
 	D3DDDIFORMAT format;
 } RUXNWDDM_SCANOUT;
 
-// What the presents have done.
-typedef struct _RUXNWDDM_PRESENT_COUNTS {
-	ULONG64 presents;
-	ULONG64 skipped;
-	ULONG64 moves;
-	ULONG64 dirty_rects;
-	ULONG64 bytes;
-} RUXNWDDM_PRESENT_COUNTS;
-
 struct _RUXNWDDM_ADAPTER {
 	PDEVICE_OBJECT pdo;
-	// The driver model this start runs: display-only (milestone 1) or
-	// full render and display (milestone 2), chosen at DriverEntry.
-	BOOLEAN full;
 	ULONGLONG link_change_id;
 	ULONG link_signature;
 	volatile LONG output_pq;	// active WDDM 2.2 timing, zero after adapter initialization
@@ -142,7 +129,6 @@ struct _RUXNWDDM_ADAPTER {
 	NTSTATUS post_status;
 
 	RUXNWDDM_SCANOUT scanout;
-	RUXNWDDM_PRESENT_COUNTS present;
 
 	// The VidPN's modes and active state, synchronized with mode_lock.
 	KSPIN_LOCK mode_lock;
@@ -162,11 +148,11 @@ struct _RUXNWDDM_ADAPTER {
 	volatile LONG64 irqs;		// message 2, bumped by the interrupt routine
 
 	// The clients, surfaces and cursor (pvg.h) and the Kosmodrom transport
-	// (pvg_kosm.h), for the full driver; pvg is allocated at add-device.
+	// (pvg_kosm.h); pvg is allocated at add-device.
 	struct _RUXNWDDM_PVG *pvg;
 	struct _RUXNWDDM_KOSM *kosm;
 
-	// The full driver's parts; unused by the display-only one.
+	// The render side, the flips and their lists (full.h).
 	RUXNWDDM_FENCE fence;
 	RUXNWDDM_FLIP flip;
 	RUXNWDDM_VA_MAP va_map;
@@ -187,7 +173,6 @@ NTSTATUS ruxnwddm_start(RUXNWDDM_ADAPTER *a, DXGK_START_INFO *start_info,
 NTSTATUS ruxnwddm_stop(RUXNWDDM_ADAPTER *a);
 NTSTATUS ruxnwddm_set_power(RUXNWDDM_ADAPTER *a, ULONG uid, DEVICE_POWER_STATE state,
 			    POWER_ACTION action);
-NTSTATUS ruxnwddm_query_adapter_info(RUXNWDDM_ADAPTER *a, const DXGKARG_QUERYADAPTERINFO *args);
 NTSTATUS ruxnwddm_query_child_relations(RUXNWDDM_ADAPTER *a, DXGK_CHILD_DESCRIPTOR *children,
 					ULONG size);
 NTSTATUS ruxnwddm_query_child_status(RUXNWDDM_ADAPTER *a, DXGK_CHILD_STATUS *status);
@@ -207,8 +192,7 @@ NTSTATUS ruxnwddm_commit_vidpn(RUXNWDDM_ADAPTER *a, const DXGKARG_COMMITVIDPN *a
 NTSTATUS ruxnwddm_recommend_monitor_modes(RUXNWDDM_ADAPTER *a,
 					  const DXGKARG_RECOMMENDMONITORMODES *args);
 
-// present.c: the desktop's pixels into the scanout, by the CPU.
-NTSTATUS ruxnwddm_present(RUXNWDDM_ADAPTER *a, const DXGKARG_PRESENT_DISPLAYONLY *args);
+// present.c: the bugcheck screen.
 void ruxnwddm_blank(RUXNWDDM_ADAPTER *a);
 NTSTATUS ruxnwddm_system_display_enable(RUXNWDDM_ADAPTER *a, UINT *width, UINT *height,
 					D3DDDIFORMAT *format);

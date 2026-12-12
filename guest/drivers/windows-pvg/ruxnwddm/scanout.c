@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 //
-// The framebuffer the desktop is copied into for milestone 1, and nothing
-// else: the one the firmware set up in reserved guest memory and that the
-// device shows on its own. The bugcheck screen is written there too.
+// The firmware's framebuffer, in reserved guest memory, which the device
+// shows on its own until the driver takes the display and again at a
+// bugcheck: it is mapped here for the bugcheck screen (present.c), and its
+// size is the mode offered until the display names its own.
 //
 // The device's framebuffer bank on BAR 4 (adapter.c) names its first page
 // and its mode. Windows may hand a framebuffer over as well (the POST
 // display), but in a guest with several adapters that one may be another
-// adapter's, so only the bank is believed. The device is told nothing: it
-// keeps showing those pages as it did since boot.
-//
-// This is the stepping stone the design allows: the display-only model
-// gives the driver a picture in system memory, so every present is a CPU
-// copy. Milestone 2 replaces it.
+// adapter's, so only the bank is believed.
 
 #include "ruxnwddm.h"
 

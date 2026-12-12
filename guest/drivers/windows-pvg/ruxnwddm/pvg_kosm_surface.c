@@ -26,7 +26,7 @@ BOOLEAN kosm_fp16_scanout(const RUXNWDDM_ADAPTER *a)
 {
 	RUXNWDDM_KOSM *kosm = a ? a->kosm : NULL;
 
-	return a && a->full && kosm && !kosm->stopping &&
+	return a && kosm && !kosm->stopping &&
 	       kosm->surfaces_enabled && kosm->helper_version >= ((1u << 16) | 11u) &&
 	       !kosm_helper_gone(kosm) && kosm->dev->helper_state == KOSM_HELPER_READY &&
 	       (kosm->dev->caps.features & KOSM_FEATURE_SURFACE_FP16) &&

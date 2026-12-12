@@ -4,9 +4,9 @@
 // itself and its one monitor. At start it checks the PCI ids, finds BAR 4
 // and the interrupt among the resources, negotiates the helper on BAR 4,
 // reads the firmware's framebuffer bank there, takes over the display from
-// the driver before it (or from the firmware) and opens the framebuffer the
-// desktop will be copied to. A missing helper or display capability fails
-// the start.
+// the driver before it (or from the firmware) and opens that framebuffer
+// for the bugcheck screen. A missing helper or display capability fails the
+// start.
 //
 // The order of steps and the handling of the POST display follow viogpudo
 // in utmapp/viogpu-wddm (BSD-3-Clause, Copyright (C) 2019-2022 Red Hat,
@@ -45,7 +45,7 @@ static NTSTATUS check_ids(RUXNWDDM_ADAPTER *a)
 		return STATUS_GRAPHICS_DRIVER_MISMATCH;
 	if (ids.vendor != RUXNWDDM_VENDOR_ID || ids.device != RUXNWDDM_DEVICE_ID)
 		return STATUS_GRAPHICS_DRIVER_MISMATCH;
-	return a->full ? STATUS_SUCCESS : STATUS_GRAPHICS_DRIVER_MISMATCH;
+	return STATUS_SUCCESS;
 }
 
 // Translated PCI memory descriptors follow the implemented BARs in order,
@@ -213,37 +213,32 @@ NTSTATUS ruxnwddm_start(RUXNWDDM_ADAPTER *a, DXGK_START_INFO *start_info,
 	InterlockedExchange(&a->hotplug_connected, 1);
 	InterlockedExchange(&a->modes_dirty, 0);
 	InterlockedExchange(&a->adopt_preferred, 0);
-	if (a->full) {
-		KeInitializeSpinLock(&a->va_map.lock);
-		ruxnwddm_fence_init(a);
-		status = pvg_start(a->pvg);
-		if (!NT_SUCCESS(status))
-			goto fail;
-		kosm_display_take(a);
-		if (!kosm_display_all(a)) {
-			status = STATUS_DEVICE_NOT_READY;
-			goto fail;
-		}
-		status = ruxnwddm_flip_start(a);
-		if (!NT_SUCCESS(status))
-			goto fail;
+	KeInitializeSpinLock(&a->va_map.lock);
+	ruxnwddm_fence_init(a);
+	status = pvg_start(a->pvg);
+	if (!NT_SUCCESS(status))
+		goto fail;
+	kosm_display_take(a);
+	if (!kosm_display_all(a)) {
+		status = STATUS_DEVICE_NOT_READY;
+		goto fail;
 	}
+	status = ruxnwddm_flip_start(a);
+	if (!NT_SUCCESS(status))
+		goto fail;
 
 	*views = RUXNWDDM_SOURCES;
 	*children = RUXNWDDM_CHILDREN;
 	a->started = TRUE;
-	if (a->full)
-		KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
+	KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
 	ruxnwddm_record_ulong(L"StartStatus", 0);
 	return STATUS_SUCCESS;
 
 fail:
-	if (a->full) {
-		ruxnwddm_flip_stop(a);
-		kosm_stop(a);
-		if (a->pvg->powered)
-			pvg_power_down(a->pvg);
-	}
+	ruxnwddm_flip_stop(a);
+	kosm_stop(a);
+	if (a->pvg->powered)
+		pvg_power_down(a->pvg);
 	ruxnwddm_scanout_close(a);
 	ruxnwddm_record_ulong(L"StartStatus", (ULONG)status);
 	return status;
@@ -253,11 +248,9 @@ NTSTATUS ruxnwddm_stop(RUXNWDDM_ADAPTER *a)
 {
 	a->started = FALSE;
 	InterlockedExchange(&a->hotplug_connected, 0);
-	if (a->full) {
-		ruxnwddm_flip_stop(a);
-		kosm_stop(a);
-		pvg_power_down(a->pvg);
-	}
+	ruxnwddm_flip_stop(a);
+	kosm_stop(a);
+	pvg_power_down(a->pvg);
 	ruxnwddm_scanout_close(a);
 	ruxnwddm_record_count(L"StopCount");
 	return STATUS_SUCCESS;
@@ -295,13 +288,11 @@ NTSTATUS ruxnwddm_set_power(RUXNWDDM_ADAPTER *a, ULONG uid, DEVICE_POWER_STATE s
 	if (state != PowerDeviceD0) {
 		// The flips stop first, then the transport, before the device
 		// sleeps.
-		if (a->full) {
-			ruxnwddm_flip_power(a, FALSE);
-			ruxnwddm_flip_stop(a);
-			kosm_stop(a);
-			pvg_power_down(a->pvg);
-		}
-	} else if (a->full && a->started) {
+		ruxnwddm_flip_power(a, FALSE);
+		ruxnwddm_flip_stop(a);
+		kosm_stop(a);
+		pvg_power_down(a->pvg);
+	} else if (a->started) {
 		NTSTATUS status = start_kosm_transport(a);
 
 		if (NT_SUCCESS(status))
@@ -323,30 +314,6 @@ NTSTATUS ruxnwddm_set_power(RUXNWDDM_ADAPTER *a, ULONG uid, DEVICE_POWER_STATE s
 	return STATUS_SUCCESS;
 }
 
-NTSTATUS ruxnwddm_query_adapter_info(RUXNWDDM_ADAPTER *a, const DXGKARG_QUERYADAPTERINFO *args)
-{
-	DXGK_DRIVERCAPS *caps;
-
-	UNREFERENCED_PARAMETER(a);
-
-	ruxnwddm_record_ulong(L"LastQueryType", (ULONG)args->Type);
-	ruxnwddm_record_ulong(L"LastQuerySize", args->OutputDataSize);
-	if (args->Type != DXGKQAITYPE_DRIVERCAPS)
-		return STATUS_NOT_SUPPORTED;
-	// Windows passes the caps of the interface version the driver claims
-	// (WIN8), which is shorter than this header's. Every field set below
-	// lies in the first part of the structure.
-	if (args->OutputDataSize < FIELD_OFFSET(DXGK_DRIVERCAPS, SupportNonVGA) + sizeof(BOOLEAN))
-		return STATUS_BUFFER_TOO_SMALL;
-	caps = args->pOutputData;
-	RtlZeroMemory(caps, min(args->OutputDataSize, sizeof(*caps)));
-	caps->WDDMVersion = DXGKDDI_WDDMv1_2;
-	caps->HighestAcceptableAddress.QuadPart = -1;
-	// The device is no VGA: no legacy ranges, the framebuffer is memory.
-	caps->SupportNonVGA = TRUE;
-	return STATUS_SUCCESS;
-}
-
 NTSTATUS ruxnwddm_query_child_relations(RUXNWDDM_ADAPTER *a, DXGK_CHILD_DESCRIPTOR *children,
 					ULONG size)
 {
@@ -362,7 +329,7 @@ NTSTATUS ruxnwddm_query_child_relations(RUXNWDDM_ADAPTER *a, DXGK_CHILD_DESCRIPT
 	// off while the basic display driver's own output was on.
 	children[0].ChildCapabilities.HpdAwareness = HpdAwarenessInterruptible;
 	children[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology =
-		a->full ? D3DKMDT_VOT_DISPLAYPORT_EXTERNAL : D3DKMDT_VOT_HD15;
+		D3DKMDT_VOT_DISPLAYPORT_EXTERNAL;
 	children[0].ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness = D3DKMDT_MOA_NONE;
 	children[0].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
 	children[0].AcpiUid = 0;

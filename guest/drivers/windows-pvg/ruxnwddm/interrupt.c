@@ -19,9 +19,9 @@ BOOLEAN ruxnwddm_interrupt(RUXNWDDM_ADAPTER *a, ULONG message)
 }
 
 // Wakes what waits on the transport, and the flip worker waiting for a show
-// to be acknowledged. The full driver must also hand the graphics kernel
-// the notifications it raised (fences done, vertical blanks): until
-// DxgkCbNotifyDpc they are not acted on.
+// to be acknowledged. The graphics kernel is also handed the notifications
+// the driver raised (fences done, vertical blanks): until DxgkCbNotifyDpc
+// they are not acted on.
 void ruxnwddm_dpc(RUXNWDDM_ADAPTER *a)
 {
 	if (a->kosm) {
@@ -29,9 +29,7 @@ void ruxnwddm_dpc(RUXNWDDM_ADAPTER *a)
 		if (a->flip.running)
 			KeSetEvent(&a->flip.show_wake, IO_NO_INCREMENT, FALSE);
 	}
-	if (a->full) {
-		if (InterlockedExchange(&a->flip.immediate_pending, 0))
-			KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
-		a->dxgk.DxgkCbNotifyDpc(a->dxgk.DeviceHandle);
-	}
+	if (InterlockedExchange(&a->flip.immediate_pending, 0))
+		KeSetEvent(&a->flip.copy_wake, IO_NO_INCREMENT, FALSE);
+	a->dxgk.DxgkCbNotifyDpc(a->dxgk.DeviceHandle);
 }

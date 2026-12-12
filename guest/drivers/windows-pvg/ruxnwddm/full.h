@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 //
-// The state and the functions of the full (render and display) driver,
-// milestone 2: allocations, devices and contexts, the fence of the one
-// engine, flips and the stand-in vertical blank, and the map of GPU virtual
-// addresses that monitored fences need. Included by ruxnwddm.h, before the
-// adapter, which holds the adapter-wide parts.
+// The state and the functions of the render and display sides:
+// allocations, devices and contexts, the fence of the one engine, flips and
+// the stand-in vertical blank, and the map of GPU virtual addresses that
+// monitored fences need. Included by ruxnwddm.h, before the adapter, which
+// holds the adapter-wide parts.
 
 #ifndef RUXNWDDM_FULL_H
 #define RUXNWDDM_FULL_H

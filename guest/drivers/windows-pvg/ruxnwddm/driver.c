@@ -3,9 +3,9 @@
 // DriverEntry and the table of DDIs the graphics kernel calls. Each DDI here
 // is a thin entry that finds the adapter and hands the call to the file that
 // does the work: adapter.c (start, power, queries), vidpn.c (modes),
-// present.c (pixels), interrupt.c and escape.c. The driver registers either
-// as display-only (milestone 1) or as a full render and display driver
-// (milestone 2, whose own entries are in driver_full.c), as the INF says.
+// present.c (the bugcheck screen), interrupt.c and escape.c. The driver
+// registers as a full render and display driver; the entries only that
+// model has are in driver_full.c.
 //
 // The table's shape follows viogpudo's driver.cpp in utmapp/viogpu-wddm
 // (BSD-3-Clause, Copyright (C) 2019-2022 Red Hat, Inc.); the code is ours.
@@ -40,17 +40,13 @@ static DXGKDDI_COMMITVIDPN commit_vidpn;
 static DXGKDDI_UPDATEACTIVEVIDPNPRESENTPATH update_active_path;
 static DXGKDDI_RECOMMENDMONITORMODES recommend_monitor_modes;
 static DXGKDDI_QUERYVIDPNHWCAPABILITY query_vidpn_hw_capability;
-static DXGKDDI_PRESENTDISPLAYONLY present_display_only;
 static DXGKDDI_STOP_DEVICE_AND_RELEASE_POST_DISPLAY_OWNERSHIP release_post_display;
 static DXGKDDI_SYSTEM_DISPLAY_ENABLE system_display_enable;
 static DXGKDDI_SYSTEM_DISPLAY_WRITE system_display_write;
 
 DRIVER_INITIALIZE DriverEntry;
 
-// Which model this load runs: FALSE for display-only, TRUE for full.
-static BOOLEAN full_driver;
-
-// The entries both models share, by the same names in both tables.
+// The entries of this file; driver_full.c fills the rest of the table.
 #define FILL_COMMON(init)							\
 	do {								\
 		(init).DxgkDdiAddDevice = add_device;			\
@@ -84,19 +80,6 @@ static BOOLEAN full_driver;
 		(init).DxgkDdiSystemDisplayWrite = system_display_write; \
 	} while (0)
 
-static NTSTATUS initialize_display_only(PDRIVER_OBJECT driver, PUNICODE_STRING registry_path)
-{
-	KMDDOD_INITIALIZATION_DATA init;
-
-	RtlZeroMemory(&init, sizeof(init));
-	// The display-only model came with WDDM 1.2 (Windows 8), and every
-	// DDI below is in that version's table.
-	init.Version = DXGKDDI_INTERFACE_VERSION_WIN8;
-	FILL_COMMON(init);
-	init.DxgkDdiPresentDisplayOnly = present_display_only;
-	return DxgkInitializeDisplayOnlyDriver(driver, registry_path, &init);
-}
-
 static NTSTATUS initialize_full(PDRIVER_OBJECT driver, PUNICODE_STRING registry_path)
 {
 	DRIVER_INITIALIZATION_DATA init;
@@ -115,13 +98,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry_path)
 	if (!NT_SUCCESS(status))
 		return status;
 
-	// The INF sets FullDriver under Parameters; without it, display-only.
-	full_driver = ruxnwddm_record_read(L"FullDriver") == 1;
-	ruxnwddm_record_ulong(L"Model", full_driver ? 2 : 1);
-	if (full_driver)
-		status = initialize_full(driver, registry_path);
-	else
-		status = initialize_display_only(driver, registry_path);
+	ruxnwddm_record_ulong(L"Model", 2);
+	status = initialize_full(driver, registry_path);
 	ruxnwddm_record_ulong(L"InitializeStatus", (ULONG)status);
 	if (!NT_SUCCESS(status))
 		ruxnwddm_record_free();
@@ -146,18 +124,15 @@ static NTSTATUS add_device(PDEVICE_OBJECT pdo, PVOID *context)
 	a->adapter_power = PowerDeviceD0;
 	a->monitor_power = PowerDeviceD0;
 	a->source_visible = TRUE;
-	a->full = full_driver;
 	KeInitializeSpinLock(&a->mode_lock);
 	ruxnwddm_blt_init(a);
 	ruxnwddm_alloc_list_init(a);
-	if (a->full) {
-		a->pvg = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*a->pvg), POOL_TAG);
-		if (!a->pvg) {
-			ExFreePoolWithTag(a, POOL_TAG);
-			return STATUS_NO_MEMORY;
-		}
-		pvg_init(a->pvg, a);
+	a->pvg = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*a->pvg), POOL_TAG);
+	if (!a->pvg) {
+		ExFreePoolWithTag(a, POOL_TAG);
+		return STATUS_NO_MEMORY;
 	}
+	pvg_init(a->pvg, a);
 	*context = a;
 	ruxnwddm_record_count(L"AddDeviceCount");
 	return STATUS_SUCCESS;
@@ -368,7 +343,7 @@ static void build_edid(RUXNWDDM_ADAPTER *a, UCHAR edid[256])
 	edid[255] = edid_checksum(edid + 128);
 }
 
-// Synthesize an EDID 1.4 + CTA-861-G HDR extension for the full adapter so
+// Synthesize an EDID 1.4 + CTA-861-G HDR extension for the adapter so
 // Windows discovers BT.2020 / ST 2084 HDR capability alongside dynamic modes.
 static NTSTATUS query_device_descriptor(PVOID context, ULONG child, PDXGK_DEVICE_DESCRIPTOR descriptor)
 {
@@ -376,7 +351,7 @@ static NTSTATUS query_device_descriptor(PVOID context, ULONG child, PDXGK_DEVICE
 	UCHAR edid[256];
 	ULONG avail, length;
 
-	if (!a->full || child != RUXNWDDM_TARGET_ID)
+	if (child != RUXNWDDM_TARGET_ID)
 		return STATUS_GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED;
 	if (!descriptor || !descriptor->DescriptorBuffer || !descriptor->DescriptorLength)
 		return STATUS_INVALID_PARAMETER;
@@ -411,10 +386,7 @@ static NTSTATUS query_adapter_info(const HANDLE context, const DXGKARG_QUERYADAP
 	NTSTATUS status;
 
 	ruxnwddm_record_ulong(L"LastQueryType", (ULONG)args->Type);
-	if (a->full)
-		status = ruxnwddm_note(L"FailQueryAdapterInfo", ruxnwddm_query_adapter_info_full(a, args));
-	else
-		status = ruxnwddm_note(L"FailQueryAdapterInfo", ruxnwddm_query_adapter_info(a, args));
+	status = ruxnwddm_note(L"FailQueryAdapterInfo", ruxnwddm_query_adapter_info_full(a, args));
 	// Item B's probe: each query's type, sizes and answer in the lab log.
 	ruxnwddm_klog_event(" ddi QueryAdapterInfo type,in,out", (ULONG)args->Type, args->InputDataSize,
 			    args->OutputDataSize, status);
@@ -422,12 +394,12 @@ static NTSTATUS query_adapter_info(const HANDLE context, const DXGKARG_QUERYADAP
 }
 
 // The pointer's shape and place are kept for the flip worker to send to the
-// display (pvg_cursor.c), when running as the full driver.
+// display (pvg_cursor.c).
 static NTSTATUS set_pointer_position(const HANDLE context, const DXGKARG_SETPOINTERPOSITION *args)
 {
 	RUXNWDDM_ADAPTER *a = (RUXNWDDM_ADAPTER *)context;
 
-	if (!a->full || !a->pvg)
+	if (!a->pvg)
 		return STATUS_NOT_SUPPORTED;
 	return pvg_cursor_set_position(a->pvg, args);
 }
@@ -436,7 +408,7 @@ static NTSTATUS set_pointer_shape(const HANDLE context, const DXGKARG_SETPOINTER
 {
 	RUXNWDDM_ADAPTER *a = (RUXNWDDM_ADAPTER *)context;
 
-	if (!a->full || !a->pvg)
+	if (!a->pvg)
 		return STATUS_NOT_SUPPORTED;
 	return pvg_cursor_set_shape(a->pvg, args);
 }
@@ -527,11 +499,6 @@ static NTSTATUS query_vidpn_hw_capability(const HANDLE context, DXGKARG_QUERYVID
 	RtlZeroMemory(&args->VidPnHWCaps, sizeof(args->VidPnHWCaps));
 	ruxnwddm_klog_event(" ddi QueryVidPnHWCapability source,target", args->SourceId, args->TargetId, 0, 0);
 	return STATUS_SUCCESS;
-}
-
-static NTSTATUS present_display_only(const HANDLE context, const DXGKARG_PRESENT_DISPLAYONLY *args)
-{
-	return ruxnwddm_note(L"FailPresent", ruxnwddm_present((RUXNWDDM_ADAPTER *)context, args));
 }
 
 static NTSTATUS release_post_display(PVOID context, D3DDDI_VIDEO_PRESENT_TARGET_ID target,

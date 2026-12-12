@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 //
-// The render side of the full driver: devices, contexts and processes, the
-// submission of command buffers, and the fence of each submission.
+// The render side: devices, contexts and processes, the submission of
+// command buffers, and the fence of each submission.
 //
-// Milestone 2 runs nothing on the device. Every submission is reported done
-// at once, in order, through the graphics kernel's interrupt callback, so
-// Windows' scheduler sees a GPU that never falls behind. The command
-// buffers themselves are only counted: the user-mode driver of milestone 2
-// does not draw. Milestone 3 hands them to the ring as command 67.
+// Nothing a program draws goes through here: it reaches the host's GPU by
+// the Kosmodrom transport (pvg_kosm_ctx.c). Every submission is reported
+// done at once, in order, through the graphics kernel's interrupt callback,
+// so Windows' scheduler sees a GPU that never falls behind. The command
+// buffers themselves are only counted.
 //
 // The DDIs that a WDDM 2 driver must have for preemption, timeout recovery,
 // engine status and the GPU clock answer as for an engine that is always

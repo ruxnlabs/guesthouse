@@ -78,12 +78,11 @@ void ruxnwddm_modes_update(RUXNWDDM_ADAPTER *a, const RUXNWDDM_MODE *modes, ULON
 	KeReleaseSpinLock(&a->mode_lock, irql);
 }
 
-// The display-only driver may leave the timings open; the full one must
-// name them, as it reports a vertical blank (the graphics kernel refuses
-// an unspecified frequency with STATUS_GRAPHICS_INVALID_FREQUENCY, run
-// rm5). The device has no timings of its own: no blanking.
-static void fill_signal(RUXNWDDM_ADAPTER *a, D3DKMDT_VIDEO_SIGNAL_INFO *signal,
-			const RUXNWDDM_MODE *m)
+// The timings must be named, as the driver reports a vertical blank (the
+// graphics kernel refuses an unspecified frequency with
+// STATUS_GRAPHICS_INVALID_FREQUENCY, run rm5). The device has no timings of
+// its own: no blanking.
+static void fill_signal(D3DKMDT_VIDEO_SIGNAL_INFO *signal, const RUXNWDDM_MODE *m)
 {
 	ULONG w = m->width, h = m->height, hz = m->refresh_hz;
 
@@ -92,14 +91,6 @@ static void fill_signal(RUXNWDDM_ADAPTER *a, D3DKMDT_VIDEO_SIGNAL_INFO *signal,
 	signal->TotalSize.cy = h;
 	signal->ActiveSize = signal->TotalSize;
 	signal->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
-	if (!a->full) {
-		signal->VSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-		signal->VSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-		signal->HSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-		signal->HSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-		signal->PixelRate = D3DKMDT_FREQUENCY_NOTSPECIFIED;
-		return;
-	}
 	signal->VSyncFreq.Numerator = hz;
 	signal->VSyncFreq.Denominator = 1;
 	signal->HSyncFreq.Numerator = hz * h;
@@ -186,7 +177,7 @@ static NTSTATUS pinned_target_mode(const DXGK_VIDPN_INTERFACE *vidpn_if, D3DKMDT
 	return status;
 }
 
-static BOOLEAN mode_matches_entry(const RUXNWDDM_ADAPTER *a, const RUXNWDDM_MODE *m,
+static BOOLEAN mode_matches_entry(const RUXNWDDM_MODE *m,
 				  BOOLEAN has_src, ULONG sw, ULONG sh,
 				  BOOLEAN has_tgt, ULONG tw, ULONG th, ULONG thz)
 {
@@ -195,7 +186,7 @@ static BOOLEAN mode_matches_entry(const RUXNWDDM_ADAPTER *a, const RUXNWDDM_MODE
 	if (has_tgt) {
 		if (m->width != tw || m->height != th)
 			return FALSE;
-		if (a->full && thz && m->refresh_hz != thz)
+		if (thz && m->refresh_hz != thz)
 			return FALSE;
 	}
 	return TRUE;
@@ -236,13 +227,13 @@ static NTSTATUS add_source_mode(const RUXNWDDM_ADAPTER *a,
 
 	status = add_source_mode_fmt(set_if, set, width, height, D3DDDIFMT_A8R8G8B8,
 				     RUXNWDDM_BYTES_PER_PIXEL, D3DKMDT_CB_SCRGB);
-	if (NT_SUCCESS(status) && a->full)
+	if (NT_SUCCESS(status))
 		status = add_source_mode_fmt(set_if, set, width, height, D3DDDIFMT_A8B8G8R8,
 					     RUXNWDDM_BYTES_PER_PIXEL, D3DKMDT_CB_SCRGB);
-	if (NT_SUCCESS(status) && a->full && kosm_hdr10_scanout(a))
+	if (NT_SUCCESS(status) && kosm_hdr10_scanout(a))
 		status = add_source_mode_fmt(set_if, set, width, height, D3DDDIFMT_A2B10G10R10,
 					     RUXNWDDM_BYTES_PER_PIXEL, D3DKMDT_CB_SCRGB);
-	if (NT_SUCCESS(status) && a->full && kosm_fp16_mode(a, width, height))
+	if (NT_SUCCESS(status) && kosm_fp16_mode(a, width, height))
 		status = add_source_mode_fmt(set_if, set, width, height, D3DDDIFMT_A16B16G16R16F,
 					     8, D3DKMDT_CB_SCRGB);
 	return status;
@@ -258,10 +249,9 @@ static NTSTATUS add_target_mode(RUXNWDDM_ADAPTER *a, const DXGK_VIDPNTARGETMODES
 	status = set_if->pfnCreateNewModeInfo(set, &mode);
 	if (!NT_SUCCESS(status))
 		return status;
-	fill_signal(a, &mode->VideoSignalInfo, m);
+	fill_signal(&mode->VideoSignalInfo, m);
 	mode->Preference = preferred ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
-	if (a->full)
-		mode->WireFormatAndPreference.Rgb = kosm_hdr10_scanout(a) ? 0x06 : 0x02;	// 8 bpc RGB, and 10 with HDR10
+	mode->WireFormatAndPreference.Rgb = kosm_hdr10_scanout(a) ? 0x06 : 0x02;	// 8 bpc RGB, and 10 with HDR10
 	status = set_if->pfnAddMode(set, mode);
 	if (!NT_SUCCESS(status)) {
 		set_if->pfnReleaseModeInfo(set, mode);
@@ -333,7 +323,7 @@ NTSTATUS ruxnwddm_is_supported_vidpn(RUXNWDDM_ADAPTER *a, DXGKARG_ISSUPPORTEDVID
 		count = snapshot_modes(a, modes);
 		limit = InterlockedCompareExchange(&a->adopt_preferred, 0, 0) ? 1 : count;
 		for (i = 0; i < limit; i++) {
-			if (mode_matches_entry(a, &modes[i], has_src, sw, sh, has_tgt, tw, th, thz)) {
+			if (mode_matches_entry(&modes[i], has_src, sw, sh, has_tgt, tw, th, thz)) {
 				args->IsVidPnSupported = TRUE;
 				return STATUS_SUCCESS;
 			}
@@ -485,8 +475,8 @@ static NTSTATUS cofunc_target(RUXNWDDM_ADAPTER *a, const DXGKARG_ENUMVIDPNCOFUNC
 }
 
 // The path's scaling and rotation, where Windows left them open: identity
-// only, since the driver copies pixels as they come.
-static NTSTATUS cofunc_path(RUXNWDDM_ADAPTER *a, const DXGKARG_ENUMVIDPNCOFUNCMODALITY *args,
+// only, since the display shows a surface as it is.
+static NTSTATUS cofunc_path(const DXGKARG_ENUMVIDPNCOFUNCMODALITY *args,
 			    const DXGK_VIDPNTOPOLOGY_INTERFACE *topology_if,
 			    D3DKMDT_HVIDPNTOPOLOGY topology, const D3DKMDT_VIDPN_PRESENT_PATH *path)
 {
@@ -507,13 +497,12 @@ static NTSTATUS cofunc_path(RUXNWDDM_ADAPTER *a, const DXGKARG_ENUMVIDPNCOFUNCMO
 		RtlZeroMemory(&local.ContentTransformation.RotationSupport,
 			      sizeof(local.ContentTransformation.RotationSupport));
 		local.ContentTransformation.RotationSupport.Identity = 1;
-		// From the path-independent rotation interface on (the full
-		// driver's 2.2), a path must also say it takes no offset; without
+		// From the path-independent rotation interface on (WDDM 2.2),
+		// a path must also say it takes no offset; without
 		// it the graphics kernel stops the system inside
 		// UpdatePathSupportInfo (bugcheck 0x113, argument 0x1C, runs rm7
 		// and rm8, found on the crash dump's stack). viogpu3d sets it too.
-		if (a->full)
-			local.ContentTransformation.RotationSupport.Offset0 = 1;
+		local.ContentTransformation.RotationSupport.Offset0 = 1;
 		changed = TRUE;
 	}
 	if (!changed)
@@ -546,7 +535,7 @@ NTSTATUS ruxnwddm_enum_cofunc_modality(RUXNWDDM_ADAPTER *a,
 		if (NT_SUCCESS(status))
 			status = cofunc_target(a, args, vidpn_if, path->VidPnTargetId);
 		if (NT_SUCCESS(status))
-			status = cofunc_path(a, args, topology_if, topology, path);
+			status = cofunc_path(args, topology_if, topology, path);
 		if (!NT_SUCCESS(status)) {
 			topology_if->pfnReleasePathInfo(topology, path);
 			return status;
@@ -591,7 +580,7 @@ NTSTATUS ruxnwddm_commit_vidpn(RUXNWDDM_ADAPTER *a, const DXGKARG_COMMITVIDPN *a
 		KeAcquireSpinLock(&a->mode_lock, &irql);
 		a->mode_set = FALSE;
 		KeReleaseSpinLock(&a->mode_lock, irql);
-		if (!a->full || !a->flip.shown_count)
+		if (!a->flip.shown_count)
 			ruxnwddm_blank(a);
 		return STATUS_SUCCESS;
 	}
@@ -604,7 +593,7 @@ NTSTATUS ruxnwddm_commit_vidpn(RUXNWDDM_ADAPTER *a, const DXGKARG_COMMITVIDPN *a
 	status = STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
 	RtlZeroMemory(&chosen, sizeof(chosen));
 	for (i = 0; i < count; i++) {
-		if (mode_matches_entry(a, &modes[i], TRUE, sw, sh, has_tgt, tw, th, thz)) {
+		if (mode_matches_entry(&modes[i], TRUE, sw, sh, has_tgt, tw, th, thz)) {
 			chosen = modes[i];
 			status = STATUS_SUCCESS;
 			break;
@@ -612,9 +601,6 @@ NTSTATUS ruxnwddm_commit_vidpn(RUXNWDDM_ADAPTER *a, const DXGKARG_COMMITVIDPN *a
 	}
 	if (!NT_SUCCESS(status))
 		goto done;
-
-	if (!a->full)
-		chosen.refresh_hz = RUXNWDDM_REFRESH_HZ;
 
 	KeAcquireSpinLock(&a->mode_lock, &irql);
 	requested_change = a->mode_count &&
@@ -628,7 +614,7 @@ NTSTATUS ruxnwddm_commit_vidpn(RUXNWDDM_ADAPTER *a, const DXGKARG_COMMITVIDPN *a
 	if (requested_change)
 		ruxnwddm_flip_arm_resize(a);
 	prev_hz = InterlockedExchange(&a->active_refresh_hz, (LONG)chosen.refresh_hz);
-	if (a->full && prev_hz != (LONG)chosen.refresh_hz)
+	if (prev_hz != (LONG)chosen.refresh_hz)
 		ruxnwddm_flip_rate_changed(a);
 
 	a->commits++;
@@ -659,11 +645,11 @@ NTSTATUS ruxnwddm_recommend_monitor_modes(RUXNWDDM_ADAPTER *a,
 		status = set_if->pfnCreateNewModeInfo(args->hMonitorSourceModeSet, &mode);
 		if (!NT_SUCCESS(status))
 			return status;
-		fill_signal(a, &mode->VideoSignalInfo, &modes[i]);
+		fill_signal(&mode->VideoSignalInfo, &modes[i]);
 		mode->Origin = D3DKMDT_MCO_DRIVER;
 		mode->Preference = i == 0 ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
 		mode->ColorBasis = D3DKMDT_CB_SRGB;
-		if (a->full && kosm_hdr10_scanout(a)) {
+		if (kosm_hdr10_scanout(a)) {
 			mode->ColorCoeffDynamicRanges.FirstChannel = 10;
 			mode->ColorCoeffDynamicRanges.SecondChannel = 10;
 			mode->ColorCoeffDynamicRanges.ThirdChannel = 10;

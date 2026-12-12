@@ -28,16 +28,16 @@ static PACCESS_TOKEN effective_token(PSECURITY_SUBJECT_CONTEXT subject)
 
 // What any process may read: which driver this is. The rest, the display's
 // addresses and sizes and the counters, is for administrators.
-static void fill_info_basics(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_info *info)
+static void fill_info_basics(struct ruxnwddm_escape_info *info)
 {
 	RtlZeroMemory((UCHAR *)info + sizeof(info->header), sizeof(*info) - sizeof(info->header));
 	info->driver_version = RUXNWDDM_DRIVER_VERSION;
-	info->model = a->full ? 2 : 1;
+	info->model = 2;
 }
 
 static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_info *info)
 {
-	fill_info_basics(a, info);
+	fill_info_basics(info);
 	info->scanout = a->scanout.kind;
 	info->post_status = (unsigned int)a->post_status;
 	info->post_width = a->post.Width;
@@ -56,13 +56,6 @@ static void fill_info(RUXNWDDM_ADAPTER *a, struct ruxnwddm_escape_info *info)
 	info->source_visible = a->source_visible;
 	info->commits = a->commits;
 	info->power_state = (unsigned int)a->adapter_power;
-	info->presents = a->present.presents;
-	info->presents_skipped = a->present.skipped;
-	info->moves = a->present.moves;
-	info->dirty_rects = a->present.dirty_rects;
-	info->bytes_copied = a->present.bytes;
-	info->irq_other = (unsigned long long)a->irqs;
-	info->model = a->full ? 2 : 1;
 	info->vsync_enabled = a->flip.vsync_enabled;
 	info->devices = (unsigned long long)a->counts.devices;
 	info->contexts = (unsigned long long)a->counts.contexts;
@@ -175,7 +168,7 @@ NTSTATUS ruxnwddm_escape(RUXNWDDM_ADAPTER *a, const DXGKARG_ESCAPE *args)
 		if (caller_is_admin())
 			fill_info(a, (struct ruxnwddm_escape_info *)header);
 		else
-			fill_info_basics(a, (struct ruxnwddm_escape_info *)header);
+			fill_info_basics((struct ruxnwddm_escape_info *)header);
 		status = STATUS_SUCCESS;
 		break;
 	case RUXNWDDM_ESCAPE_UMD_NOTE:
