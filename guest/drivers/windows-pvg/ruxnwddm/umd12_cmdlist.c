@@ -229,7 +229,7 @@ static void fill_copy_loc(const D3D12DDIARG_BUFFER_PLACEMENT *bp, D3D12DDIARG_PL
 {
 	UMD12_RESOURCE *r = bp ? bp->BaseAddress.UMD.hResource.pDrvPrivate : NULL;
 
-	umd_zero(loc, sizeof(*loc));
+	*loc = (D3D12_TEXTURE_COPY_LOCATION){ 0 };
 	loc->pResource = r ? r->inner : NULL;
 	if (pr.Layout == D3D12DDI_RL_SELECT_SUBRESOURCE) {
 		// d3d12umddi.h: for D3D12DDI_RL_SELECT_SUBRESOURCE the placement's
@@ -382,56 +382,62 @@ static void APIENTRY cl_exec_indirect12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HCOM
 		cr ? cr->inner : NULL, cnt_bp.BaseAddress.UMD.Offset);
 }
 
+static BOOL fill_barrier(D3D12_RESOURCE_BARRIER *d, const D3D12DDIARG_RESOURCE_BARRIER_0022 *s)
+{
+	*d = (D3D12_RESOURCE_BARRIER){ 0 };
+	d->Flags = (D3D12_RESOURCE_BARRIER_FLAGS)(s->Flags & 0x3);
+	if (s->Type == D3D12DDI_RESOURCE_BARRIER_TYPE_TRANSITION) {
+		UMD12_RESOURCE *r = s->Transition.hResource.pDrvPrivate;
+
+		if (!r || !r->inner)
+			return FALSE;
+		d->Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		d->Transition.pResource = r->inner;
+		d->Transition.Subresource = s->Transition.Subresource;
+		d->Transition.StateBefore = umd12_res_states(s->Transition.StateBefore);
+		d->Transition.StateAfter = umd12_res_states(s->Transition.StateAfter);
+	} else if (s->Type == D3D12DDI_RESOURCE_BARRIER_TYPE_UAV) {
+		UMD12_RESOURCE *r = s->UAV.hResource.pDrvPrivate;
+
+		d->Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+		d->UAV.pResource = r ? r->inner : NULL;
+	} else {
+		return FALSE;
+	}
+	return TRUE;
+}
+
 static void APIENTRY cl_barrier12(D3D12DDI_HCOMMANDLIST hcl, UINT count,
 				  const D3D12DDIARG_RESOURCE_BARRIER_0022 *barriers)
 {
-	D3D12_RESOURCE_BARRIER stack_b[16], *b = stack_b;
-	UINT i, valid = 0;
+	D3D12_RESOURCE_BARRIER batch[16];
+	UINT i, pending = 0, dropped = 0;
 
 	if (!count || !barriers)
 		return;
 	if (umd12_views_on)
 		umd12_tr_barriers(cl_of(hcl), count, barriers);
-	if (count > ARRAYSIZE(stack_b)) {
-		b = umd_alloc(count * sizeof(*b));
-		if (!b)
-			return;
-	}
+	// ResourceBarrier consumes its array in order before returning.
+	// Flush full batches in place so even a long list needs no allocation.
 	for (i = 0; i < count; i++) {
 		const D3D12DDIARG_RESOURCE_BARRIER_0022 *s = &barriers[i];
-		D3D12_RESOURCE_BARRIER *d = &b[valid];
 
-		umd_zero(d, sizeof(*d));
-		d->Flags = (D3D12_RESOURCE_BARRIER_FLAGS)(s->Flags & 0x3);
-		if (s->Type == D3D12DDI_RESOURCE_BARRIER_TYPE_TRANSITION) {
-			UMD12_RESOURCE *r = s->Transition.hResource.pDrvPrivate;
-
-			if (!r || !r->inner)
-				continue;
-			d->Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-			d->Transition.pResource = r->inner;
-			d->Transition.Subresource = s->Transition.Subresource;
-			d->Transition.StateBefore = umd12_res_states(s->Transition.StateBefore);
-			d->Transition.StateAfter = umd12_res_states(s->Transition.StateAfter);
-			valid++;
-		} else if (s->Type == D3D12DDI_RESOURCE_BARRIER_TYPE_UAV) {
-			UMD12_RESOURCE *r = s->UAV.hResource.pDrvPrivate;
-
-			d->Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-			d->UAV.pResource = r ? r->inner : NULL;
-			valid++;
+		if (!fill_barrier(&batch[pending], s)) {
+			if (!dropped)
+				umd12_first(UMD12_ST_BARRIERS_DROPPED, "barrier type, flags", s->Type, s->Flags);
+			dropped++;
+			continue;
+		}
+		if (++pending == ARRAYSIZE(batch)) {
+			ID3D12GraphicsCommandList_ResourceBarrier(cl_of(hcl)->inner, pending, batch);
+			pending = 0;
 		}
 	}
+	if (pending)
+		ID3D12GraphicsCommandList_ResourceBarrier(cl_of(hcl)->inner, pending, batch);
 	umd12_count(UMD12_ST_BARRIERS, count);
-	if (valid < count) {
-		// Aliasing barriers, and transitions of resources without an inner one.
-		umd12_count(UMD12_ST_BARRIERS_DROPPED, count - valid);
-		umd12_first(UMD12_ST_BARRIERS_DROPPED, "barrier type, flags", barriers[0].Type, barriers[0].Flags);
-	}
-	if (valid)
-		ID3D12GraphicsCommandList_ResourceBarrier(cl_of(hcl)->inner, valid, b);
-	if (b != stack_b)
-		umd_free(b);
+	if (dropped)
+		umd12_count(UMD12_ST_BARRIERS_DROPPED, dropped);
 }
 
 static void APIENTRY cl_set_predication12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE hres,
