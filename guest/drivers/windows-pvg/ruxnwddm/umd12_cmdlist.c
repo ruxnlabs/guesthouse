@@ -341,6 +341,52 @@ static void APIENTRY cl_copy_buf12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDIARG_BUFFER
 			sr->inner, src.BaseAddress.UMD.Offset, bytes);
 }
 
+// Reserved buffers have committed backing (umd12_tiled.c), so a run of
+// tiles is a single byte range. Textures would need format-specific tiling.
+static void APIENTRY cl_copy_tiles12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE hres,
+				     const D3D12DDI_TILED_RESOURCE_COORDINATE *start,
+				     const D3D12DDI_TILE_REGION_SIZE *size, D3D12DDI_HRESOURCE hbuf,
+				     UINT64 offset, D3D12DDI_TILE_COPY_FLAGS flags)
+{
+	static volatile LONG texture_logged;
+	UMD12_RESOURCE *r = hres.pDrvPrivate;
+	UMD12_RESOURCE *buf = hbuf.pDrvPrivate;
+	D3D12DDIARG_BUFFER_PLACEMENT tiled, linear;
+	UINT64 first, bytes;
+
+	if (!r || !buf || !start || !size || buf->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+		return;
+	if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+		if (!InterlockedExchange(&texture_logged, 1))
+			umd_logf("umd12 CopyTiles for textures left out");
+		return;
+	}
+	first = (UINT64)start->X * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+	bytes = (UINT64)(size->UseBox ? size->Width : size->NumTiles) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
+	if (!bytes || first >= r->desc.Width || offset >= buf->desc.Width)
+		return;
+	// A committed buffer may end partway through its last tile.
+	if (bytes > r->desc.Width - first) {
+		if (bytes - (r->desc.Width - first) >= D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES)
+			return;
+		bytes = r->desc.Width - first;
+	}
+	if (bytes > buf->desc.Width - offset)
+		return;
+	tiled.BaseAddress.UMD.hResource = hres;
+	tiled.BaseAddress.UMD.Offset = first;
+	linear.BaseAddress.UMD.hResource = hbuf;
+	linear.BaseAddress.UMD.Offset = offset;
+	switch (flags & ~D3D12DDI_TILE_COPY_FLAG_NO_HAZARD) {
+	case D3D12DDI_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE:
+		cl_copy_buf12(hcl, tiled, linear, bytes);
+		break;
+	case D3D12DDI_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER:
+		cl_copy_buf12(hcl, linear, tiled, bytes);
+		break;
+	}
+}
+
 static void APIENTRY cl_resolve12(D3D12DDI_HCOMMANDLIST hcl, D3D12DDI_HRESOURCE hdst, UINT dst_sub,
 				  D3D12DDI_HRESOURCE hsrc, UINT src_sub, DXGI_FORMAT fmt)
 {
@@ -696,6 +742,7 @@ void umd12_fill_cmdlist_3d(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *f)
 	f->pfnDiscardResource = cl_discard12;
 	f->pfnCopyTextureRegion = cl_copy_tex12;
 	f->pfnResourceCopy = cl_res_copy12;
+	f->pfnCopyTiles = cl_copy_tiles12;
 	f->pfnCopyBufferRegion = cl_copy_buf12;
 	f->pfnAtomicCopyBufferRegion = cl_copy_buf12;
 	f->pfnResourceResolveSubresource = cl_resolve12;
