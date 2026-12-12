@@ -763,55 +763,63 @@ void umd12_queue_drain(UMD12_COMMAND_QUEUE *q)
 	}
 }
 
-static BOOL traced_execute(UMD12_COMMAND_QUEUE *q, UINT count, const D3D12DDI_HCOMMANDLIST *lists)
+static BOOL traced_execute(UMD12_COMMAND_QUEUE *q, UINT count, const D3D12DDI_HCOMMANDLIST *lists,
+			   UMD12_COMMAND_LIST **cls)
 {
-	UMD12_COMMAND_LIST *stack_l[16], **cls = stack_l;
-	BOOL done;
-	UINT i;
+	UINT i, n = 0;
 
-	if (count > ARRAYSIZE(stack_l)) {
-		cls = umd_alloc(count * sizeof(*cls));
-		if (!cls)
-			return FALSE;
-	}
-	for (i = 0; i < count; i++)
+	// Keep the original indices for tracing, including missing lists.
+	for (i = 0; i < count; i++) {
 		cls[i] = cl_of(lists[i]);
-	done = umd12_tr_execute(q, count, cls);
-	if (cls != stack_l)
-		umd_free(cls);
-	return done;
+		if (cls[i] && cls[i]->inner)
+			n++;
+	}
+	umd12_count(UMD12_ST_LISTS, n);
+	return umd12_tr_execute(q, count, cls);
 }
 
 static void APIENTRY q_execute12(D3D12DDI_HCOMMANDQUEUE hq, UINT count,
 				 const D3D12DDI_HCOMMANDLIST *lists)
 {
 	UMD12_COMMAND_QUEUE *q = hq.pDrvPrivate;
-	ID3D12CommandList *stack_l[16], **inner = stack_l;
-	UINT i, n = 0;
+	union {
+		ID3D12CommandList *inner[64];
+		UMD12_COMMAND_LIST *cls[64];
+	} stack;
+	void *heap = NULL;
+	BOOL views;
 
 	if (!q || !q->inner || !count || !lists)
 		return;
-	if (count > ARRAYSIZE(stack_l)) {
-		inner = umd_alloc(count * sizeof(*inner));
-		if (!inner)
-			return;
-	}
-	for (i = 0; i < count; i++) {
-		UMD12_COMMAND_LIST *cl = cl_of(lists[i]);
+	// DXMT starts a commit per ExecuteCommandLists. Preserve the whole
+	// batch, borrowing the same scratch for the optional trace first.
+	if (count > ARRAYSIZE(stack.inner)) {
+		SIZE_T bytes;
 
-		if (cl && cl->inner)
-			inner[n++] = (ID3D12CommandList *)cl->inner;
+		if (__builtin_mul_overflow(count, sizeof(stack.inner[0]), &bytes) || !(heap = umd_alloc(bytes))) {
+			umd12_error(q->dev, E_OUTOFMEMORY, "umd12 ExecuteCommandLists scratch");
+			return;
+		}
 	}
 	umd12_count(UMD12_ST_EXECUTE, 1);
-	umd12_count(UMD12_ST_LISTS, n);
-	// The lists' targets into the frame's; in a traced frame they are
-	// written and executed one by one there (umd12_trace.c).
-	if (umd12_views_on && traced_execute(q, count, lists))
-		n = 0;
-	if (n)
-		ID3D12CommandQueue_ExecuteCommandLists(q->inner, n, inner);
-	if (inner != stack_l)
-		umd_free(inner);
+	views = umd12_views_on;
+	if (!views || !traced_execute(q, count, lists, heap ? heap : stack.cls)) {
+		ID3D12CommandList **inner = heap ? heap : stack.inner;
+		UINT i, n = 0;
+
+		for (i = 0; i < count; i++) {
+			UMD12_COMMAND_LIST *cl = cl_of(lists[i]);
+
+			if (cl && cl->inner)
+				inner[n++] = (ID3D12CommandList *)cl->inner;
+		}
+		if (!views)
+			umd12_count(UMD12_ST_LISTS, n);
+		if (n)
+			ID3D12CommandQueue_ExecuteCommandLists(q->inner, n, inner);
+	}
+	if (heap)
+		umd_free(heap);
 	// The runtime signals its fences through the queue's kernel context,
 	// which this work does not pass through: drained here, or, under
 	// RUXNUMD_ASYNC_SUBMIT=1, marked in that context (umd12_async.c).
