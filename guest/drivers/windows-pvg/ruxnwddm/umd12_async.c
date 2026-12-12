@@ -237,7 +237,7 @@ static void forget(struct umd12_async *a)
 	umd_free(a);
 }
 
-static void list_add(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q)
+static BOOL list_add(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q)
 {
 	UINT i;
 
@@ -249,8 +249,7 @@ static void list_add(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q)
 		}
 	}
 	ReleaseSRWLockExclusive(&dev->async_lock);
-	if (i == UMD12_ASYNC_QUEUES)
-		umd_logf("umd12 async: more than %u queues; a present on another queue drains", (ULONG64)UMD12_ASYNC_QUEUES);
+	return i < UMD12_ASYNC_QUEUES;
 }
 
 static void list_remove(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q)
@@ -314,7 +313,14 @@ void umd12_async_queue_start(UMD12_COMMAND_QUEUE *q)
 		return;
 	}
 	q->async = a;
-	list_add(q->dev, q);
+	if (!list_add(q->dev, q)) {
+		// Other contexts cannot wait on an unlisted queue. Complete its
+		// submissions synchronously before returning to the application.
+		umd12_async_queue_stop(q);
+		umd_logf("umd12 async: more than %u queues; this queue drains after every submit",
+			 (ULONG64)UMD12_ASYNC_QUEUES);
+		return;
+	}
 	umd_logf("umd12 async: queue %X completes its fences on its own (at most %u marks outstanding)",
 		 (ULONG64)(ULONG_PTR)q, (ULONG64)ASYNC_MOST_MARKS);
 }
