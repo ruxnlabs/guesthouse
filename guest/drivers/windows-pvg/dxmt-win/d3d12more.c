@@ -14,6 +14,7 @@
 //   queueoverflow explicit only: writes and reset on queue 17 and a replacement
 //   arch         explicit only: system adapter, queues and reserved buffer copies
 //   tiletexture  explicit only: boxed uploads and linear readback of reserved RGBA8 tiles
+//   copyregions  explicit only: tile columns and pitched copies between two buffers
 //   listreuse    explicit only: repeat batches of 1, 16, 17, 64 and 65 lists
 //   listgrow     explicit only: cross 64 recordings on one allocator
 //   immediate    WriteBufferImmediate of two values
@@ -694,7 +695,9 @@ static int run_named(struct ctx *c, const char *name)
 	if (!strcmp(name, "arch"))
 		return check_device(c, TRUE) || test_queues(c) || test_copy_tiles(c);
 	if (!strcmp(name, "tiletexture"))
-		return check_device(c, TRUE) || test_tile_texture(c);
+		return check_device(c, TRUE) || test_tile_texture(c, FALSE);
+	if (!strcmp(name, "copyregions"))
+		return check_device(c, TRUE) || test_tile_texture(c, TRUE) || test_footprints(c);
 	if (!strcmp(name, "listreuse"))
 		return test_list_reuse(c, FALSE);
 	if (!strcmp(name, "listgrow"))
@@ -769,7 +772,7 @@ int main(int argc, char **argv)
 	int i, failed = 0;
 
 	if (argc < 2 || (strcmp(argv[1], "system") && strcmp(argv[1], "dxmt") && strcmp(argv[1], "warp"))) {
-		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; arch, tiletexture, frametimes, visibility, multipass, queuedframes, pacing, queueoverflow, listreuse, listgrow, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
+		printf("usage: d3d12more system|warp|dxmt [indirect queries immediate resolve queues occlusion bigheap library layered baseinstance cubecopy noattach depthcopy textures placedtex bufva zerofresh gssprite gsrows gsbig tessquad tessedge tessinst foldindirect gsindirect tessindirect fenceorder fencerefused fencemany; arch, tiletexture, copyregions, frametimes, visibility, multipass, queuedframes, pacing, queueoverflow, listreuse, listgrow, fnchurn, pipechurn, present10, present8, present16f and tracepresent only when named]\n");
 		return 2;
 	}
 	// A line for dbwin.exe, to see that debug output is captured.

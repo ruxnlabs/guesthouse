@@ -408,18 +408,21 @@ int test_copy_tiles(struct ctx *c)
 	return total != 2 || wrong;
 }
 
-// The first column uses an ordinary upload, the other four tiles a box
-// starting one tile across. Read the whole image both as a normal texture
-// and in linear tile order so inverse addressing errors cannot cancel.
-int test_tile_texture(struct ctx *c)
+// The first column uses an ordinary upload or a vertical pair of tiles.
+// Check the left column against the whole image and read the right column
+// independently, so inverse addressing errors cannot cancel.
+int test_tile_texture(struct ctx *c, BOOL columns)
 {
 	enum { TILE = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES, N = TILE / sizeof(UINT),
-	       SIDE = 128, W = SIDE * 3, H = SIDE * 2, CHECKED = 15 * N };
+	       SIDE = 128, W = SIDE * 3, H = SIDE * 2 };
+	const UINT checked = (columns ? 18 : 15) * N;
 	D3D12_RESOURCE_DESC rd = { 0 };
 	D3D12_HEAP_DESC hd = { 0 };
 	D3D12_TILE_SHAPE shape = { 0 };
 	D3D12_TILED_RESOURCE_COORDINATE origin = { 0 }, start = { 1, 0, 0, 0 };
 	D3D12_TILE_REGION_SIZE all = { 6, FALSE, 0, 0, 0 }, box = { 4, TRUE, 2, 2, 1 };
+	D3D12_TILE_REGION_SIZE column = { 2, TRUE, 1, 2, 1 };
+	D3D12_TILED_RESOURCE_COORDINATE right = { 2, 0, 0, 0 };
 	D3D12_TILE_RANGE_FLAGS flags = D3D12_TILE_RANGE_FLAG_NONE;
 	D3D12_TEXTURE_COPY_LOCATION tex = { 0 }, linear = { 0 };
 	UINT total = 0, offset = 0, i, *map, wrong = 0;
@@ -451,7 +454,7 @@ int test_tile_texture(struct ctx *c)
 	ID3D12CommandQueue_UpdateTileMappings(c->queue, image, 1, &origin, &all, heap, 1, &flags, &offset, &total,
 					      D3D12_TILE_MAPPING_FLAG_NONE);
 	if (util_buffer(c, &util_upload_heap, total * TILE, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, &src) ||
-	    util_buffer(c, &util_readback_heap, CHECKED * sizeof(UINT), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, &rb) ||
+	    util_buffer(c, &util_readback_heap, checked * sizeof(UINT), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, &rb) ||
 	    util_list(c, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &cl))
 		return 1;
 	CHECK("texture tile upload", ID3D12Resource_Map(src, 0, NULL, (void **)&map));
@@ -464,7 +467,7 @@ int test_tile_texture(struct ctx *c)
 	}
 	ID3D12Resource_Unmap(src, 0, NULL);
 	CHECK("texture tile guards", ID3D12Resource_Map(rb, 0, NULL, (void **)&map));
-	memset(map, 0xa5, CHECKED * sizeof(UINT));
+	memset(map, 0xa5, checked * sizeof(UINT));
 	ID3D12Resource_Unmap(rb, 0, NULL);
 
 	tex.pResource = image;
@@ -472,7 +475,11 @@ int test_tile_texture(struct ctx *c)
 	linear.pResource = src;
 	linear.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 	linear.PlacedFootprint.Footprint = (D3D12_SUBRESOURCE_FOOTPRINT){ rd.Format, SIDE, H, 1, SIDE * sizeof(UINT) };
-	ID3D12GraphicsCommandList_CopyTextureRegion(cl, &tex, 0, 0, 0, &linear, NULL);
+	if (columns)
+		ID3D12GraphicsCommandList_CopyTiles(cl, image, &origin, &column, src, 0,
+						    D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
+	else
+		ID3D12GraphicsCommandList_CopyTextureRegion(cl, &tex, 0, 0, 0, &linear, NULL);
 	ID3D12GraphicsCommandList_CopyTiles(cl, image, &start, &box, src, 2 * TILE,
 					    D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
 	util_transition(cl, image, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -483,11 +490,14 @@ int test_tile_texture(struct ctx *c)
 	ID3D12GraphicsCommandList_CopyTextureRegion(cl, &linear, 0, 0, 0, &tex, NULL);
 	ID3D12GraphicsCommandList_CopyTiles(cl, image, &origin, &all, rb, 8 * TILE,
 					    D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER);
+	if (columns)
+		ID3D12GraphicsCommandList_CopyTiles(cl, image, &right, &column, rb, 15 * TILE,
+						    D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER);
 	if (util_run(c, cl))
 		return 1;
 	CHECK("texture tile device", ID3D12Device_GetDeviceRemovedReason(c->dev));
 	CHECK("texture tile readback", ID3D12Resource_Map(rb, 0, NULL, (void **)&map));
-	for (i = 0; i < CHECKED; i++) {
+	for (i = 0; i < checked; i++) {
 		UINT expected = 0xa5a5a5a5u;
 
 		if (i >= N && i < 7 * N) {
@@ -497,6 +507,9 @@ int test_tile_texture(struct ctx *c)
 			UINT tile = i / N - 8;
 			UINT x = tile % 3 * SIDE + i % SIDE, y = tile / 3 * SIDE + i % N / SIDE;
 			expected = 0xff000000u | (y << 16) | x;
+		} else if (i >= 15 * N && i < 17 * N) {
+			UINT p = i - 15 * N;
+			expected = 0xff000000u | ((p / SIDE) << 16) | (2 * SIDE + p % SIDE);
 		}
 		if (map[i] != expected && !wrong++)
 			printf("tiletexture: word %u got %08x expected %08x\n", i, map[i], expected);
@@ -510,9 +523,70 @@ int test_tile_texture(struct ctx *c)
 	ID3D12Heap_Release(heap);
 	if (wrong)
 		return 1;
-	printf("tiletexture PASS format=%u width=%u height=%u upload_tiles=%u readback_tiles=%u checked_words=%u\n",
-	       (UINT)rd.Format, (UINT)W, (UINT)H, box.NumTiles, all.NumTiles, (UINT)CHECKED);
+	printf("%s PASS format=%u width=%u height=%u upload_tiles=%u readback_tiles=%u checked_words=%u\n",
+	       columns ? "tilecolumns" : "tiletexture", (UINT)rd.Format, (UINT)W, (UINT)H,
+	       box.NumTiles + (columns ? column.NumTiles : 0), all.NumTiles + (columns ? column.NumTiles : 0), checked);
 	return 0;
+}
+
+// Both locations are pitched buffer footprints. Copy two boxes with
+// opposite pitch ratios and a dense region, then inspect every padding
+// word as well as the three destinations.
+int test_footprints(struct ctx *c)
+{
+	enum { BYTES = 16384, N = BYTES / sizeof(UINT) };
+	ID3D12Resource *src, *rb;
+	ID3D12CommandAllocator *alloc;
+	ID3D12GraphicsCommandList *cl;
+	D3D12_TEXTURE_COPY_LOCATION s = { 0 }, t = { 0 };
+	D3D12_BOX first = { 3, 1, 0, 16, 4, 1 }, second = { 5, 2, 0, 12, 6, 1 };
+	UINT *map, i, y, wrong = 0, expected[N];
+
+	if (util_buffer(c, &util_upload_heap, BYTES, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, &src) ||
+	    util_buffer(c, &util_readback_heap, BYTES, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, &rb) ||
+	    util_list(c, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &cl))
+		return 1;
+	CHECK("footprint upload", ID3D12Resource_Map(src, 0, NULL, (void **)&map));
+	for (i = 0; i < N; i++)
+		map[i] = 0x71230000u + i;
+	memset(expected, 0xa5, sizeof(expected));
+	for (y = 0; y < 3; y++)
+		memcpy(&expected[256 + (2 + y) * 128 + 7], &map[128 + (1 + y) * 64 + 3], 13 * sizeof(UINT));
+	for (y = 0; y < 4; y++)
+		memcpy(&expected[1536 + (1 + y) * 64 + 9], &map[1024 + (2 + y) * 128 + 5], 7 * sizeof(UINT));
+	memcpy(&expected[2560], &map[2048], 256 * sizeof(UINT));
+	ID3D12Resource_Unmap(src, 0, NULL);
+	CHECK("footprint guards", ID3D12Resource_Map(rb, 0, NULL, (void **)&map));
+	memset(map, 0xa5, BYTES);
+	ID3D12Resource_Unmap(rb, 0, NULL);
+
+	s.Type = t.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	s.pResource = src;
+	t.pResource = rb;
+	s.PlacedFootprint = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT){ 512, { DXGI_FORMAT_R8G8B8A8_UNORM, 48, 6, 1, 256 } };
+	t.PlacedFootprint = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT){ 1024, { DXGI_FORMAT_R8G8B8A8_UNORM, 80, 6, 1, 512 } };
+	ID3D12GraphicsCommandList_CopyTextureRegion(cl, &t, 7, 2, 0, &s, &first);
+	s.PlacedFootprint = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT){ 4096, { DXGI_FORMAT_R8G8B8A8_UNORM, 80, 6, 1, 512 } };
+	t.PlacedFootprint = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT){ 6144, { DXGI_FORMAT_R8G8B8A8_UNORM, 48, 6, 1, 256 } };
+	ID3D12GraphicsCommandList_CopyTextureRegion(cl, &t, 9, 1, 0, &s, &second);
+	s.PlacedFootprint = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT){ 8192, { DXGI_FORMAT_R8G8B8A8_UNORM, 64, 4, 1, 256 } };
+	t.PlacedFootprint = s.PlacedFootprint;
+	t.PlacedFootprint.Offset = 10240;
+	ID3D12GraphicsCommandList_CopyTextureRegion(cl, &t, 0, 0, 0, &s, NULL);
+	if (util_run(c, cl))
+		return 1;
+	CHECK("footprint device", ID3D12Device_GetDeviceRemovedReason(c->dev));
+	CHECK("footprint readback", ID3D12Resource_Map(rb, 0, NULL, (void **)&map));
+	for (i = 0; i < N; i++)
+		if (map[i] != expected[i] && !wrong++)
+			printf("footprints: word %u got %08x expected %08x\n", i, map[i], expected[i]);
+	ID3D12Resource_Unmap(rb, 0, NULL);
+	ID3D12GraphicsCommandList_Release(cl);
+	ID3D12CommandAllocator_Release(alloc);
+	ID3D12Resource_Release(rb);
+	ID3D12Resource_Release(src);
+	printf("footprints format=28 boxes=2 dense=1 copied_words=323 checked_words=%u wrong=%u\n", (UINT)N, wrong);
+	return wrong != 0;
 }
 
 // A pipeline library: made empty, a compute pipeline stored and found
