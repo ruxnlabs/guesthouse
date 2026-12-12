@@ -635,7 +635,7 @@ void pvg_kosm_remove(struct pvg_device *pvg)
  * The function's sysfs file kosm, which anyone may read: "up" while a
  * program can open a context, "gone" once the helper has gone, "off" when
  * there is no Kosmodrom. A wrapper that starts a program on Kosmodrom reads
- * it, and leaves the program on the device unless it says "up".
+ * it, and starts the program as it would be without it unless it says "up".
  */
 
 static ssize_t kosm_show(struct device *dev, struct device_attribute *attr, char *buf)
