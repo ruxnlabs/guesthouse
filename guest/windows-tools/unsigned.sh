@@ -15,7 +15,8 @@
 #               (guest/drivers/windows-display/BUILDING.md), which needs Windows to build. Without it the
 #               setup installs the rest, and Windows stays on its basic display.
 # Or: unsigned.sh shaders OUT_DIR, which compiles GPUI's Direct3D 11 shaders into OUT_DIR, for a build
-# of a GPUI program for Windows off Windows. It fails without vkd3d-compiler (package vkd3d).
+# of a GPUI program for Windows off Windows. It fails without vkd3d-compiler (package vkd3d), and with
+# one before 1.19, which can't compile them. GUESTHOUSE_GPUI_SHADERS names a folder already holding them.
 #
 # The setup is windows/setup with its `tools` feature, which draws its pages with GPUI. Without
 # vkd3d-compiler its shaders are GPUI's placeholders: the install disc runs it with --silent, which
@@ -86,9 +87,11 @@ if [ -n "$driver" ]; then
 	done
 fi
 
-# The setup program, and the packer for this machine, which is the same crate built for it.
-if shaders "$work/shaders"; then
-	(cd "$repo" && GPUI_SHADERS_DIR="$work/shaders" cargo build --release --locked --target "$target" \
+# The setup program, and the packer for this machine, which is the same crate built for it. Its shaders
+# are the ones a release compiled before this (GUESTHOUSE_GPUI_SHADERS), or made here.
+compiled=${GUESTHOUSE_GPUI_SHADERS:-}
+if [ -n "$compiled" ] || { compiled=$work/shaders && shaders "$compiled"; }; then
+	(cd "$repo" && GPUI_SHADERS_DIR="$compiled" cargo build --release --locked --target "$target" \
 		-p guesthouse-installer-windows --features tools) || die "Guesthouse Tools' setup didn't build."
 else
 	echo "unsigned.sh: no vkd3d-compiler (package vkd3d): the setup's pages show nothing, and --silent needs none" >&2

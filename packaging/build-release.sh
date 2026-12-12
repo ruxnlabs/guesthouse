@@ -16,6 +16,8 @@
 #   source    guesthouse-VERSION-source.tar.xz, and SHA256SUMS
 #
 # check-driver isn't one of these: it only looks at what --display-driver names, and builds nothing.
+# guest-shaders isn't either: it compiles GPUI's shaders for the guest's window app, which needs a newer
+# vkd3d than the app's image has, so build-in-images.sh runs it in an image of its own before payload.
 # library-sources isn't either: it's the first part of bundled, the libraries' source packages, on their own.
 #
 # Everything built here only runs on this system's glibc or a newer one, so a release doesn't run this
@@ -624,6 +626,17 @@ stage_guest_app() {
         "${CARGO_TARGET_DIR:-$REPO/target}/$target/release/guesthouse-guest.exe"
 }
 
+# GPUI's shaders, compiled into the build folder for the two stages below that take them. A release
+# runs this in an image whose vkd3d can compile them (Containerfile.shaders).
+stage_guest_shaders() {
+    "$REPO/guest/windows-tools/unsigned.sh" shaders "$OUT/gpui-shaders" || die "GPUI's shaders didn't compile."
+}
+
+# Whether a folder holds all of GPUI's shaders: the last one unsigned.sh makes is there.
+shaders_compiled() {
+    [ -s "$1/polychrome_sprite_ps.cso" ]
+}
+
 # The guest's own window and tray icon (guest/windows/tray). GPUI draws with Direct3D 11 and takes
 # its shaders compiled: fxc.exe does that only on Windows, so here vkd3d's compiler makes the same
 # objects from GPUI's own HLSL (guest/windows-tools/unsigned.sh shaders). Without that compiler the
@@ -631,8 +644,8 @@ stage_guest_app() {
 stage_guest_window_app() {
     target=x86_64-pc-windows-gnu
     shaders="$OUT/gpui-shaders"
-    if ! "$REPO/guest/windows-tools/unsigned.sh" shaders "$shaders"; then
-        say "No vkd3d-compiler (package vkd3d): this release has no window app for the guest."
+    if ! shaders_compiled "$shaders" && ! "$REPO/guest/windows-tools/unsigned.sh" shaders "$shaders"; then
+        say "GPUI's shaders aren't compiled (vkd3d-compiler, 1.19 or later): this release has no window app for the guest."
         return 0
     fi
     (cd "$REPO" && GPUI_SHADERS_DIR="$shaders" cargo build --release --locked --target "$target" -p guesthouse-guest-app) ||
@@ -664,7 +677,9 @@ stage_unsigned_tools() {
     [ -z "$TOOLS" ] || return 0
     driver=$OUT/stage/$DRIVER_FOLDER
     [ -d "$driver" ] || driver=
-    "$REPO/guest/windows-tools/unsigned.sh" "$OUT/stage/guest" ${driver:+"$driver"} ||
+    compiled=
+    ! shaders_compiled "$OUT/gpui-shaders" || compiled=$OUT/gpui-shaders
+    GUESTHOUSE_GPUI_SHADERS=$compiled "$REPO/guest/windows-tools/unsigned.sh" "$OUT/stage/guest" ${driver:+"$driver"} ||
         die "Guesthouse Tools' setup didn't build."
     say "Guesthouse Tools is $OUT/stage/guest/$TOOLS_SETUP, unsigned"
 }
@@ -923,6 +938,7 @@ run_stage() {
         installer-libs) stage_installer_libs ;;
         appimage) stage_appimage ;;
         source) stage_source ;;
+        guest-shaders) stage_guest_shaders ;;
         check-driver) check_display_driver ;;
         library-sources) stage_library_sources ;;
         *) die "there's no stage called $1" ;;
