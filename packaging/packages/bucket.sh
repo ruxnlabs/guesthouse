@@ -12,6 +12,12 @@
 # steps: the packages, which never change once they're up, then the indexes, which name them, and
 # last the removal of what the indexes no longer name. So a client that reads an index finds what it
 # names, and a slow one that read the old index finds that too until the end.
+#
+# The removal compares the two lists of names itself and never uses sync --delete. sync walks both
+# lists in step and takes them to be in the same order, and R2 lists a key after the keys it begins,
+# guesthouse.db.sig before guesthouse.db. So sync saw guesthouse.db as missing and as left over at
+# once, sent it up and removed it, and whichever came last won. For the same reason the first two
+# steps send such a file up again each time, which costs time and nothing else.
 set -eu
 
 BUCKET=${BUCKET:-ruxn-pkg}
@@ -30,6 +36,28 @@ die() {
 
 s3() {
     aws --endpoint-url "$R2_ENDPOINT" s3 "$@" --only-show-errors
+}
+
+# The keys the bucket has under a prefix, one to a line, in the bucket's order.
+keys_under() {
+    aws --endpoint-url "$R2_ENDPOINT" s3api list-objects-v2 --bucket "$BUCKET" --prefix "$1/" \
+        --query 'Contents[].[Key]' --output text
+}
+
+# Removes what the bucket has under a prefix and the folder hasn't. A folder with no files removes
+# nothing, as that's a mistake and not a repository.
+remove_left_over() {
+    lists=$(mktemp -d)
+    # shellcheck disable=SC2064 # the folder's name is fixed now
+    trap "rm -rf '$lists'" EXIT
+    (cd "$1" && find -L . -type f) | sed "s|^\./|$2/|" | LC_ALL=C sort >"$lists/here"
+    [ -s "$lists/here" ] || die "$1 has no files, so nothing is removed from $2."
+    keys_under "$2" >"$lists/listed" || die "couldn't list $2."
+    # An empty prefix is listed as None.
+    grep "^$2/" "$lists/listed" | LC_ALL=C sort >"$lists/there" || true
+    LC_ALL=C comm -23 "$lists/there" "$lists/here" | while IFS= read -r key; do
+        s3 rm "s3://$BUCKET/$key" || exit 1
+    done
 }
 
 # Only a plain key, with no way out of the prefix it names.
@@ -60,9 +88,9 @@ case ${1:-} in
             set -f
             s3 sync "$2/" "s3://$BUCKET/$3/" $EXCLUDE_INDEXES --cache-control "$FILE_CACHE"
             s3 sync "$2/" "s3://$BUCKET/$3/" --exclude '*' $INDEXES --cache-control "$INDEX_CACHE"
-            s3 sync "$2/" "s3://$BUCKET/$3/" --delete --cache-control "$FILE_CACHE"
             set +f
         }
+        remove_left_over "$2" "$3"
         ;;
     put)
         check_key "$3"
