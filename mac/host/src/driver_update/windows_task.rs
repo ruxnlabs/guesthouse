@@ -11,7 +11,7 @@
 //! installed before it gets it from `ONE_TIME_COMMAND`, run once by the person.
 //!
 //! **The graphics driver's entry** (`graphics_driver_script`) runs the package's own
-//! `install.ps1` and does not take its word alone: it checks the driver store holds the version
+//! setup program and does not take its word alone: it checks the driver store holds the version
 //! and asks Windows which version the device runs. When the new one is in the store but the device
 //! still runs the old one, it says `restart`, the task restarts Windows, and at that start the
 //! entry only checks again. A failure says the version Windows still runs, which `pnputil` left in
@@ -175,8 +175,7 @@ if ($AfterRestart) {
   else { ("$Result @FAILED@ 0xnotloaded $now").TrimEnd() }
   exit 0
 }
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File ('{0}:\@SCRIPT@' -f $Drive) | Out-Null
-$code = $LASTEXITCODE
+$code = (Start-Process -FilePath ('{0}:\@SETUP@' -f $Drive) -ArgumentList '--silent' -Wait -PassThru).ExitCode
 $now = Get-GuesthouseDriverVersion
 if ($code -ne 0 -and $code -ne @RESTART_EXIT@) {
   ("$Result @FAILED@ 0x{0:x8} $now" -f $code).TrimEnd()
@@ -195,7 +194,7 @@ else { ("$Result @FAILED@ 0xproblem$problem $now").TrimEnd() }
     .replace("@RESULT@", &GRAPHICS_DRIVER.result_line())
     .replace("@VERSION_FUNCTION@", &driver_version_function())
     .replace("@INF@", driver::INF)
-    .replace("@SCRIPT@", driver::SCRIPT)
+    .replace("@SETUP@", driver::SETUP)
     .replace("@RESTART_EXIT@", &RESTART_PENDING_EXIT.to_string())
     .replace("@NEEDS_RESTART@", &NEEDS_RESTART_PROBLEM.to_string())
     .replace("@OK@", outcome_word(&Outcome::Installed { version: None }))

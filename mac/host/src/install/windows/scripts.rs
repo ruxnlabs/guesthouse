@@ -145,14 +145,14 @@ Remove-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Win
 Set-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power' -Name HiberbootEnabled -Value 0 -Type DWord";
 
 /// What the first logon runs: report system installed, keep the display on, register the
-/// start-time task (`driver_update::windows_task`), trust the driver certificate, run the
-/// package's `install.ps1`, check the driver is in Windows' driver store, install virtio-win's
+/// start-time task (`driver_update::windows_task`), run the
+/// package's setup program, check the driver is in Windows' driver store, install virtio-win's
 /// drivers and the clipboard's helper that are on the stick, queue `FIRST_START_FILE` in
 /// the account’s sign-in key, and reboot. The display and the task come before the driver, so a driver that fails
 /// still leaves a machine that shuts down from the app and can take a newer driver at a later
 /// start. Test signing is turned on in the answer file's `specialize` pass, one
 /// start earlier: it takes effect only at the next start, and without it Windows refuses the
-/// driver (0xE0000243). It is turned on here again for a guest that was set up by hand.
+/// driver (0xE0000243). The setup turns it on again for a guest that was set up by hand.
 /// What the first logon runs with default remote access (both off).
 pub fn first_logon_script() -> String {
     first_logon_script_with(crate::install::remote_access::RemoteAccess::default())
@@ -169,11 +169,9 @@ Say $d '{installed}'
 {display_stays_on}{remote_block}
 # The start-time task, which later puts newer drivers in from a stick the Mac attaches.
 & powershell -NoProfile -ExecutionPolicy Bypass -File ("{{0}}:\{start_task}" -f $d) -Register
-certutil -addstore -f Root ("{{0}}:\{cer}" -f $d)
-certutil -addstore -f TrustedPublisher ("{{0}}:\{cer}" -f $d)
-bcdedit /set testsigning on
-& powershell -NoProfile -ExecutionPolicy Bypass -File ("{{0}}:\{script}" -f $d)
-$code = $LASTEXITCODE
+# The driver's setup: it trusts a test-signed package's certificate and turns test signing on by
+# itself, and says the driver's own failure code on the serial port.
+$code = (Start-Process -FilePath ("{{0}}:\{setup}" -f $d) -ArgumentList '--silent' -Wait -PassThru).ExitCode
 if ($code -ne 0) {{
   Say $d ('{failed} 0x{{0:x8}}' -f $code)
   exit 1
@@ -219,8 +217,7 @@ shutdown /r /t 5
         say = say_helper(),
         display_stays_on = DISPLAY_STAYS_ON,
         label = STICK_LABEL,
-        cer = driver::CERTIFICATE,
-        script = driver::SCRIPT,
+        setup = driver::SETUP,
         inf = driver::INF,
         virtio_infs = virtio_infs(),
         clipboard_entries = clipboard_entries(),

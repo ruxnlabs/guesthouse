@@ -64,7 +64,11 @@ fn the_drivers_entry_checks_the_store_and_the_running_version_before_it_says_ok(
     let script = graphics_driver_script("0.3.107");
     assert!(script.contains("$Want = '0.3.107'"));
     assert!(script.contains("$Result = 'guesthouse: graphics-driver'"));
-    assert!(script.contains(r"-File ('{0}:\install.ps1' -f $Drive)"));
+    assert!(
+        script.contains(
+            r"-FilePath ('{0}:\guesthouse-guest-setup.exe' -f $Drive) -ArgumentList '--silent' -Wait"
+        )
+    );
     assert!(script.contains("-Filter 'ruxnwddm-full.inf_*'"));
     assert!(script.contains("DriverVer"));
     assert!(script.contains("VEN_106B&DEV_EEEE"));

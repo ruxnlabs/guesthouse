@@ -196,7 +196,7 @@ pub fn find_firmware(dirs: &[PathBuf]) -> Result<(Vec<u8>, Vec<u8>), StepError> 
 
 impl RealSteps<'_> {
     /// The lab's driver folder, when it holds `script`, the one file that says whose package a
-    /// folder is (`install.ps1` for Windows, `install.sh` for Linux).
+    /// folder is (`guesthouse-guest-setup.exe` for Windows, `install.sh` for Linux).
     pub(super) fn lab_folder(&self, script: &str) -> Option<PathBuf> {
         self.setup.driver_dir.clone().filter(|dir| dir.join(script).is_file())
     }
@@ -291,7 +291,7 @@ impl RealSteps<'_> {
         set_keys(&self.folder(), &[(key, Some(&installer.display().to_string()))])?;
         // The driver comes with the installer, so a missing package stops the install here and
         // not an hour in. A folder named by the lab takes its place.
-        if self.setup.guest == Guest::Windows && self.lab_folder(driver::SCRIPT).is_none() {
+        if self.setup.guest == Guest::Windows && self.lab_folder(driver::SETUP).is_none() {
             driver::fetch_package(self.transport, &self.setup.downloads).map_err(from_fetch)?;
         }
         // Best-effort fetch of the WHQL-signed VirtIO drivers for Windows 11 ARM64: without the
@@ -411,7 +411,7 @@ impl RealSteps<'_> {
                     crate::lean::write_lean(&folder, true).map_err(|e| StepError::new(e.to_string()))?;
                 }
                 let dir = self
-                    .lab_folder(driver::SCRIPT)
+                    .lab_folder(driver::SETUP)
                     .or_else(|| driver::kept_package(&self.setup.downloads))
                     .ok_or_else(|| {
                         StepError::coded(
@@ -420,8 +420,8 @@ impl RealSteps<'_> {
                         )
                     })?;
                 let mut files = driver::package_files(&dir).map_err(|m| StepError::coded("no_driver", m))?;
-                let standalone =
-                    files.iter().any(|file| file.file_name().is_some_and(|n| n == driver::RESIZE_HELPER));
+                // The setup always carries the display helper, which the standalone device needs.
+                let standalone = true;
                 for virtio in virtio_win::DRIVERS {
                     files.extend(virtio.kept_files(&self.setup.downloads).unwrap_or_default());
                 }

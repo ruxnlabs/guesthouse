@@ -167,8 +167,6 @@ fn ubuntu_is_downloaded_checked_installed_and_stops_at_the_driver_when_it_could_
 #[test]
 fn windows_is_installed_from_a_chosen_file_with_our_answers_and_the_driver_on_a_stick() {
     let world = World::new("windows");
-    fs::create_dir_all(world.root.join("driver")).unwrap();
-    fs::write(world.root.join("driver").join(driver::RESIZE_HELPER), "helper").unwrap();
     let iso = world.big_iso();
     let mut control = Control::default();
     control.says = vec![
@@ -185,7 +183,6 @@ fn windows_is_installed_from_a_chosen_file_with_our_answers_and_the_driver_on_a_
     let mut files = control.stick_files.clone();
     files.sort();
     let mut wanted: Vec<&str> = driver::REQUIRED.to_vec();
-    wanted.push(driver::RESIZE_HELPER);
     wanted.push(windows::FIRST_LOGON_FILE);
     wanted.push(windows::FIRST_START_FILE);
     wanted.push(crate::driver_update::windows_task::START_TASK_FILE);
@@ -457,7 +454,8 @@ fn without_a_lab_folder_windows_fetches_the_published_package_and_puts_it_on_the
         (400_000, windows::marker::FIRST_START.into()),
     ];
     let info = run(&world, Guest::Windows, Source::File { path: world.big_iso() }, &mut control, false, None);
-    assert!(machine_file(&world).get("default_graphics_device").is_none());
+    // The setup always carries the display helper, so the machine gets the standalone device.
+    assert!(machine_file(&world).get("default_graphics_device").is_some());
     assert_eq!(info.state, Phase::Done, "{:?}", info.failure);
     let mut files = control.stick_files.clone();
     files.sort();
@@ -915,7 +913,7 @@ fn a_driver_folder_counts_only_for_the_guest_whose_files_it_holds() {
     // The folder of a Windows package, as the setting names it.
     let windows = world.setup(Guest::Windows, true);
     let steps = RealSteps { setup: windows, transport: &mut network, control: &mut control };
-    assert!(steps.lab_folder(driver::SCRIPT).is_some());
+    assert!(steps.lab_folder(driver::SETUP).is_some());
     assert!(steps.lab_folder(driver::LINUX_SCRIPT).is_none(), "Windows' files are not a Linux package");
     // A Linux package in it: the Windows install does not take it, and falls to the published one.
     let linux_folder = world.root.join("linux-package");
@@ -925,7 +923,7 @@ fn a_driver_folder_counts_only_for_the_guest_whose_files_it_holds() {
     setup.driver_dir = Some(linux_folder);
     let mut control = Control::default();
     let steps = RealSteps { setup, transport: &mut network, control: &mut control };
-    assert!(steps.lab_folder(driver::SCRIPT).is_none(), "a Linux package is not a Windows install's");
+    assert!(steps.lab_folder(driver::SETUP).is_none(), "a Linux package is not a Windows install's");
     assert!(steps.lab_folder(driver::LINUX_SCRIPT).is_some());
     let _ = fs::remove_dir_all(world.root);
 }

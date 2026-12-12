@@ -71,7 +71,7 @@ linear FP16 and BT.2100 PQ output slots.
 | `dxmt-win/` | `winemetal.dll`, the layer that turns Metal's calls into the device's commands (`wm_*`, `winemetal_pvg.*`, `translate*`), and the build of [DXMT](https://github.com/3Shain/dxmt) for Windows on top of it, with our patch to it and to LLVM 15 for its shader compiler, airconv | MIT, the patches under their project's licence |
 | `dxmt-win/helpers/` | DXMT's helper shaders for clears, written by hand as AIR | MIT |
 | `wire/` | The library that writes the device's command bytes | MIT |
-| `release/` | `package.sh`, which lays out the driver package, and `install.ps1`, which installs it in a guest | GPL-2.0-or-later |
+| `release/` | `payload.sh` and `setup.ps1`, the files and the script of the driver's setup program; `package.sh` and `install.ps1`, the package of loose files for older Mac apps | GPL-2.0-or-later |
 
 The user-mode driver hands Direct3D 11 to DXMT, which turns it into Metal. Metal here isn't macOS's: it's `winemetal.dll`, which writes what the Mac's GPU should do into the device's own command format and gives it to the kernel driver. The kernel driver sends it to the host and shows the frames.
 
@@ -81,9 +81,11 @@ See [BUILDING.md](BUILDING.md). In short: it builds on a Mac, with llvm-mingw fo
 
 ## How it's installed
 
-The Mac app does it. At the end of a Windows install it puts the driver package on a small disk for the guest and runs `install.ps1` there, which trusts the package's test certificate, turns test signing on, installs the driver with `pnputil` and restarts. The package is what `release/package.sh` lays out: the signed driver files, the public certificate, `install.ps1` and a manifest with each file's SHA-256, which `windows-pvg.yml` signs with the release key as it publishes it; the app takes a package only with that signature (RELEASING.md, "The release key"). It never carries a private key.
+By one program, `guesthouse-guest-setup.exe`: Guesthouse's Windows setup program (`windows/setup`) built with its `guest` feature, with the driver's files packed into it. It installs into `Program Files\Guesthouse\Graphics`, shows as **Guesthouse Graphics** in Settings > Apps, and removes everything again from there. Run with `--silent` it shows nothing; `--dry-run` changes nothing and writes what it would do to its log.
 
-The same script installs the signed Kosmodrom panel into `Program Files\Guesthouse\Kosmodrom` and adds **Kosmodrom** to the Start menu for all users. The Mac app runs the script during both Windows setup and graphics driver updates.
+The Mac app does this for you. At the end of a Windows install it puts the setup program on a small disk for the guest and runs it silently, and it does the same for a driver update. The program runs `release/setup.ps1` from its files, which gives the driver to Windows with `pnputil`, starts the display helper and adds **Kosmodrom** to the Start menu. While the package is test signed it carries the public certificate, and the script then trusts it and turns test signing on; a package without the certificate is one Microsoft signed, and gets neither. It never carries a private key.
+
+The app takes the program only when its manifest, `guesthouse-windows-setup-latest.json`, is signed with the release key (RELEASING.md, "The release key"). Mac apps from before the setup program read `guesthouse-windows-driver-latest.json` instead: the same driver as loose files with `release/install.ps1`, which the workflow below still publishes.
 
 ## How the package is built and published
 
