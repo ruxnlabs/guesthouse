@@ -69,6 +69,8 @@ Below, `VERSION` is the version with no `v`, like `0.2.0`, and `BUILD_FOLDER` is
 
    `MCP_FOLDER` holds `ruxn-mcp`, the file [shared/mcp/mcp.json](shared/mcp/mcp.json) names for `linux_x86_64`, downloaded from its `base`, checked against its `sha256` and made executable. Without `--mcp-dir` the build goes through and the release has no `ruxn-mcp`.
 
+   With `--tools TOOLS_FOLDER` the guests get Guesthouse Tools signed: the folder holds the signed payload as `payload/` and the signed setup as `guesthouse-tools-setup.exe`, as [guest/windows-tools/README.md](guest/windows-tools/README.md) says how to make. Without it the build packs the setup itself, unsigned.
+
    The last lines it prints are the version and two hashes for step 7.
 
 5. **Try it.** Both of these need the release in `BUILD_FOLDER`, and neither touches your real home folder.
