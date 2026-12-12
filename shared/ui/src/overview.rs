@@ -372,7 +372,13 @@ pub fn render_overview(
         || (!m.is_windows && !m.ssh_lines.is_empty())
         || m.credentials.is_some()
         || !m.no_account;
-    col = col.child(hero).child(grid).children(has_connect.then_some(connect_card)).child(activity);
+    let taking = (!m.use_rows.is_empty()).then(|| crate::overview_use::render_use(&m.use_rows, p));
+    col = col
+        .child(hero)
+        .child(grid)
+        .children(taking)
+        .children(has_connect.then_some(connect_card))
+        .child(activity);
     if let Some(mon) = &m.resource_monitor {
         col = col.child(render_resource_monitor(mon, p, emit_clone));
     }

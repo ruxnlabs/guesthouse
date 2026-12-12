@@ -355,7 +355,7 @@ pub fn tick(app: &mut App) {
     look_at_cards(app, ticks);
 }
 
-/// The card's sharing, looked at while a machine runs and its card's tab shows.
+/// The card's sharing, looked at while a machine runs and its card's tab or Overview shows.
 fn look_at_cards(app: &mut App, ticks: u32) {
     let running: Vec<Running> = app
         .machines
@@ -372,8 +372,9 @@ fn look_at_cards(app: &mut App, ticks: u32) {
         state.cards.clear();
         return;
     }
-    if tab_of(CardId::CardShare) != Some(app.tab) || state.reading_cards || !ticks.is_multiple_of(LOOK_EVERY)
-    {
+    // Overview says the shown machine's part of it too.
+    let shows = tab_of(CardId::CardShare) == Some(app.tab) || app.tab == guesthouse_ui::TabId::Overview;
+    if !shows || state.reading_cards || !ticks.is_multiple_of(LOOK_EVERY) {
         return;
     }
     state.reading_cards = true;

@@ -10,6 +10,7 @@ mod modals;
 pub mod network;
 pub mod new_machine;
 pub mod storage;
+mod taking;
 
 use crate::app::App;
 use guesthouse_app_core::updates::VERSION;

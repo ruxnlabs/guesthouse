@@ -89,9 +89,9 @@ fn engine_words(engines: &BTreeMap<String, u32>) -> String {
 fn video_words(video: Option<&GuestUse>, card_bytes: Option<u64>) -> String {
     let by_driver = |bytes: u64| format!("{} by the driver's count", gib(bytes));
     let Some(video) = video else {
-        return format!("Video memory {}", card_bytes.map_or_else(|| UNKNOWN.to_owned(), by_driver));
+        return card_bytes.map_or_else(|| UNKNOWN.to_owned(), by_driver);
     };
-    let mut words = format!("Video memory {}", gib(video.video_bytes));
+    let mut words = gib(video.video_bytes);
     match video.cap_bytes {
         Some(cap) => words.push_str(&format!(" of its {} cap", gib(cap))),
         None => words.push_str(", no cap"),
@@ -105,14 +105,23 @@ fn video_words(video: Option<&GuestUse>, card_bytes: Option<u64>) -> String {
     words
 }
 
-/// One machine's part of the card: the time each engine spent on it, then its video memory.
-pub fn machine_line(share: &MachineShare) -> String {
-    let time = match &share.time {
+/// The time each of the card's engines spent on one machine.
+pub fn time_words(share: &MachineShare) -> String {
+    match &share.time {
         GpuTime::Engines(engines) if !engines.is_empty() => engine_words(engines),
         GpuTime::NoneSeen => "No GPU time in the last second".to_owned(),
         _ => format!("GPU time {UNKNOWN}"),
-    };
-    format!("{time}. {}", video_words(share.video.as_ref(), share.card_bytes))
+    }
+}
+
+/// One machine's video memory, by its daemon's books and the driver's.
+pub fn memory_words(share: &MachineShare) -> String {
+    video_words(share.video.as_ref(), share.card_bytes)
+}
+
+/// One machine's part of the card: the time each engine spent on it, then its video memory.
+pub fn machine_line(share: &MachineShare) -> String {
+    format!("{}. Video memory {}", time_words(share), memory_words(share))
 }
 
 /// What the figures mean on a card, or what its maker doesn't let the panel read, said once under

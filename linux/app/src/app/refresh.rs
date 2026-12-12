@@ -7,6 +7,7 @@ use guesthouse_app_core::actions::rebooted;
 use guesthouse_app_core::app_windows::open_windows::{OpenProgram, open_in};
 use guesthouse_app_core::context::Context;
 use guesthouse_app_core::machine::{Kind, Machine, load_all};
+use guesthouse_app_core::machine_use::{self, Counters};
 use guesthouse_app_core::process_stat::Seen;
 use guesthouse_app_core::processes::all_leftovers;
 use guesthouse_app_core::screen::thumbnail_file;
@@ -14,7 +15,7 @@ use guesthouse_app_core::slots;
 use guesthouse_app_core::tasks::{State, Status, free_slot, is_paused, status_looking};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 /// Seconds between looks at QEMU's run state and at what a VM left behind.
 pub const CHECK_TICKS: u32 = 3;
@@ -61,6 +62,8 @@ pub struct Report {
     pub open_windows: BTreeMap<String, Vec<OpenProgram>>,
     /// Each picture written since the last look: when, and its PNG.
     pub pictures: BTreeMap<String, (SystemTime, Vec<u8>)>,
+    /// What the kernel had counted for each running machine's QEMU, and when it was read.
+    pub counters: BTreeMap<String, (Instant, Counters)>,
     pub writes_at_look: u64,
 }
 
@@ -99,7 +102,12 @@ pub fn look(context: &Context, asked: Asked) -> Report {
         }
         Some((machine.id.clone(), (written, fs::read(&file).ok()?)))
     };
+    let counted = |(id, found): (&String, &Status)| {
+        let qemu = found.qemu.filter(|_| found.state == State::Running)?;
+        Some((id.clone(), (Instant::now(), machine_use::read(context, qemu.pid)?)))
+    };
     Report {
+        counters: statuses.iter().filter_map(counted).collect(),
         pictures: machines.iter().filter_map(new_picture).collect(),
         open_windows,
         paused: running.iter().filter(paused).map(|machine| (**machine).clone()).collect(),

@@ -88,6 +88,7 @@ fn a_failed_start_says_why_on_the_machine_and_in_a_toast() {
         deleted: Vec::new(),
         open_windows: Default::default(),
         pictures: Default::default(),
+        counters: Default::default(),
         writes_at_look: app.writes,
     })));
     let model = crate::view_model::build(&app);
@@ -192,4 +193,39 @@ fn the_network_and_access_tiles_say_what_is_set() {
     made[0].network_mode = Mode::None;
     let model = crate::view_model::build(&app_with(&scratch, made));
     assert_eq!(model.machines[0].network_detail, "No internet");
+}
+
+#[test]
+fn overview_says_what_a_running_machine_takes_and_nothing_of_one_that_is_off() {
+    use guesthouse_app_core::machine_use::Use;
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    assert!(crate::view_model::build(&app).machines[0].use_rows.is_empty());
+    let entry = app.entry_mut("w11").expect("w11");
+    entry.status.state = State::Running;
+    let (cores, ram) = (entry.machine.cores, entry.machine.ram_gib);
+    // A first look has what it holds and no rate yet.
+    entry.taking = Some(Use { memory_bytes: Some(u64::from(ram) << 29), ..Use::default() });
+    let rows = crate::view_model::build(&app).machines[0].use_rows.clone();
+    let said: Vec<(&str, &str)> = rows.iter().map(|row| (row.label.as_str(), row.value.as_str())).collect();
+    let half = format!("{:.1} of {ram} GiB", f64::from(ram) / 2.0);
+    assert_eq!(said, [("Processor", "Reading"), ("Memory", half.as_str())]);
+    assert_eq!((rows[0].percent, rows[1].percent), (None, Some(50)));
+
+    let entry = app.entry_mut("w11").expect("w11");
+    entry.taking = Some(Use {
+        cpu_percent: Some(113),
+        memory_bytes: None,
+        read_per_second: Some(0),
+        written_per_second: Some(2_500_000),
+    });
+    let rows = crate::view_model::build(&app).machines[0].use_rows.clone();
+    let said: Vec<(&str, &str)> = rows.iter().map(|row| (row.label.as_str(), row.value.as_str())).collect();
+    assert_eq!(said, [("Processor", "113%"), ("Storage", "Reading 0.0 MB/s, writing 2.5 MB/s")]);
+    assert_eq!(rows[0].percent, Some(100), "the bar stops at full");
+    assert_eq!(rows[0].note, format!("Of its {cores} cores"));
+
+    // What it took is not said once it has stopped.
+    app.entry_mut("w11").expect("w11").status.state = State::Off;
+    assert!(crate::view_model::build(&app).machines[0].use_rows.is_empty());
 }

@@ -105,6 +105,16 @@ pub struct ResourceMonitorVm {
     pub pvg_memory: Option<String>,
 }
 
+/// One line of what a running machine takes of this PC, on Overview: what it is, the figure, a note
+/// under the name, and for a figure that is a share, how full its bar is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UseRowVm {
+    pub label: String,
+    pub value: String,
+    pub note: String,
+    pub percent: Option<u8>,
+}
+
 /// One step row inside the in-machine install view.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InstallStepVm {
@@ -188,6 +198,8 @@ pub struct MachineVm {
     pub areas: MachineAreas,
     /// Optional banners at the top of Overview (Mac host).
     pub overview_banners: Vec<OverviewBannerVm>,
+    /// What a running machine takes of this PC now; empty leaves the card out.
+    pub use_rows: Vec<UseRowVm>,
     /// Optional host GPU & memory monitor card on Overview (Mac host).
     pub resource_monitor: Option<ResourceMonitorVm>,
     /// Optional in-machine install progress/failed/done screen (Mac host).
