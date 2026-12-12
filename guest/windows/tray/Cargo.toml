@@ -1,0 +1,60 @@
+[package]
+name = "guesthouse-guest-app"
+description = "Guesthouse's window in a Windows guest: how the guest stands with its host, in the notification area and a window, for the signed-in user."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# Built for Windows it is guesthouse-guest-app.exe, which runs as the signed-in user: a tray icon and
+# a window drawn with GPUI through `guesthouse-ui` (`shared/ui`), as the host apps are. It only reads
+# what a user may read; the one change it offers, restarting the agent's service, goes through
+# Windows' consent prompt. Elsewhere it builds only so its tests run.
+[[bin]]
+name = "guesthouse-guest-app"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+# Hidden characters in names from the system shown as codes in diagnostics, not obeyed.
+guesthouse-basics.workspace = true
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+guesthouse-ui.workspace = true
+# The window's handle, as `guesthouse-ui` takes it, to bring it to the front.
+raw-window-handle = "0.6"
+# What the facts are read from: the service manager, cfgmgr32 and SetupAPI for devices, the display
+# settings, the processes in this session and their command lines (ntdll), mapped drives (WNet), the
+# registry, the clipboard, and the shell for the tray icon, Explorer and the consent prompt.
+windows-sys = { version = "0.61", features = [
+    "Wdk_System_Threading",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_WNet",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# The diagnostics' text is tested on any system.
+guesthouse-basics.workspace = true
+
+[build-dependencies]
+# The exe's icon, which the tray shows too, and its name in Windows.
+winresource = "0.1"
+
+[lints]
+workspace = true

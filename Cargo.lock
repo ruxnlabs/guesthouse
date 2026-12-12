@@ -2536,6 +2536,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "guesthouse-guest-app"
+version = "0.19.2"
+dependencies = [
+ "gpui",
+ "gpui_platform",
+ "guesthouse-basics",
+ "guesthouse-ui",
+ "raw-window-handle",
+ "windows-sys 0.61.2",
+ "winresource",
+]
+
+[[package]]
 name = "guesthouse-guest-names-core"
 version = "0.19.2"
 dependencies = [

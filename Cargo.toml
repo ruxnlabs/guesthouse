@@ -21,6 +21,7 @@ members = [
     "guest/scripts",
     "guest/share",
     "guest/windows/app",
+    "guest/windows/tray",
     "guest/windows/screen-helper",
     "tools/card-check",
     "tools/hcs-boot",
