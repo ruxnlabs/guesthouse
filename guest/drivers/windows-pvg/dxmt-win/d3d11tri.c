@@ -13,6 +13,7 @@
 //                             with DXMT inside it
 //   d3d11tri timestamps       check the system driver's CPU timestamp queries
 //                             without drawing or writing a picture
+//   d3d11tri uploads          check dynamic buffer uploads on the system device
 //
 // With "quad" after the mode, the triangle's target is then sampled by a
 // second draw: a quad from a vertex buffer, with an input layout, a
@@ -352,6 +353,93 @@ done:
 	return failed;
 }
 
+// Save the prefix both before and after a NO_OVERWRITE append. Queue every
+// generation before reading any back, so a later DISCARD must leave earlier
+// copies intact. The untouched words around the copies must stay at 0xa5.
+static int run_uploads(ID3D11Device *device, ID3D11DeviceContext *context)
+{
+	enum { SKIP = 3, PREFIX = 13, TOTAL = 61, STRIDE = PREFIX + TOTAL + 3, ROUNDS = 8 };
+	UINT expected[ROUNDS * STRIDE], data[TOTAL];
+	D3D11_SUBRESOURCE_DATA initial = { expected, 0, 0 };
+	D3D11_BUFFER_DESC desc = { (SKIP + TOTAL) * sizeof(UINT), D3D11_USAGE_DYNAMIC,
+				   D3D11_BIND_VERTEX_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+	ID3D11Buffer *upload = NULL, *copies = NULL, *staging = NULL;
+	D3D11_MAPPED_SUBRESOURCE mapped;
+	const UINT *words;
+	UINT round, i;
+	HRESULT hr;
+	int failed = 1;
+
+	hr = ID3D11Device_CreateBuffer(device, &desc, NULL, &upload);
+	if (FAILED(hr))
+		goto done;
+	memset(expected, 0xa5, sizeof(expected));
+	desc.ByteWidth = sizeof(expected);
+	desc.Usage = D3D11_USAGE_DEFAULT;
+	desc.BindFlags = 0;
+	desc.CPUAccessFlags = 0;
+	hr = ID3D11Device_CreateBuffer(device, &desc, &initial, &copies);
+	if (FAILED(hr))
+		goto done;
+	desc.Usage = D3D11_USAGE_STAGING;
+	desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	hr = ID3D11Device_CreateBuffer(device, &desc, NULL, &staging);
+	if (FAILED(hr))
+		goto done;
+
+	for (round = 0; round < ROUNDS; round++) {
+		UINT dst = round * STRIDE + 1;
+		D3D11_BOX box = { SKIP * sizeof(UINT), 0, 0, (SKIP + PREFIX) * sizeof(UINT), 1, 1 };
+
+		for (i = 0; i < TOTAL; i++)
+			data[i] = 0x12340000u + (round << 8) + i;
+		hr = ID3D11DeviceContext_Map(context, (ID3D11Resource *)upload, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+		if (FAILED(hr))
+			goto done;
+		memcpy((UINT *)mapped.pData + SKIP, data, PREFIX * sizeof(UINT));
+		ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)upload, 0);
+		ID3D11DeviceContext_CopySubresourceRegion(context, (ID3D11Resource *)copies, 0, dst * sizeof(UINT),
+							 0, 0, (ID3D11Resource *)upload, 0, &box);
+		memcpy(expected + dst, data, PREFIX * sizeof(UINT));
+
+		hr = ID3D11DeviceContext_Map(context, (ID3D11Resource *)upload, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped);
+		if (FAILED(hr))
+			goto done;
+		memcpy((UINT *)mapped.pData + SKIP + PREFIX, data + PREFIX, (TOTAL - PREFIX) * sizeof(UINT));
+		ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)upload, 0);
+		dst += PREFIX + 1;
+		box.right = (SKIP + TOTAL) * sizeof(UINT);
+		ID3D11DeviceContext_CopySubresourceRegion(context, (ID3D11Resource *)copies, 0, dst * sizeof(UINT),
+							 0, 0, (ID3D11Resource *)upload, 0, &box);
+		memcpy(expected + dst, data, sizeof(data));
+	}
+	ID3D11DeviceContext_CopyResource(context, (ID3D11Resource *)staging, (ID3D11Resource *)copies);
+	hr = ID3D11DeviceContext_Map(context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &mapped);
+	if (FAILED(hr))
+		goto done;
+	words = mapped.pData;
+	for (i = 0; i < ARRAYSIZE(expected); i++)
+		if (words[i] != expected[i]) {
+			printf("d3d11tri: upload %u word %u: got %08x, expected %08x\n",
+			       i / STRIDE, i % STRIDE, words[i], expected[i]);
+			break;
+		}
+	ID3D11DeviceContext_Unmap(context, (ID3D11Resource *)staging, 0);
+	hr = ID3D11Device_GetDeviceRemovedReason(device);
+	failed = FAILED(hr) || i != ARRAYSIZE(expected);
+done:
+	if (FAILED(hr))
+		printf("d3d11tri: upload error 0x%08lx\n", hr);
+	if (staging)
+		ID3D11Buffer_Release(staging);
+	if (copies)
+		ID3D11Buffer_Release(copies);
+	if (upload)
+		ID3D11Buffer_Release(upload);
+	printf("d3d11tri: dynamic uploads %s\n", failed ? "FAIL" : "PASS");
+	return failed;
+}
+
 // compute: the compute shader of make_dxbc.py over four groups of 64, each
 // thread writing its own number into a raw buffer; then the buffer read
 // back. 0 when every word i holds i.
@@ -428,11 +516,11 @@ int main(int argc, char **argv)
 	BOOL system, quad, clearview, compute;
 	const char *out;
 
-	if (argc == 2 && !strcmp(argv[1], "timestamps")) {
+	if (argc == 2 && (!strcmp(argv[1], "timestamps") || !strcmp(argv[1], "uploads"))) {
 		int failed;
 
 		CHECK("D3D11CreateDevice", system_device(&device, &level, &context));
-		failed = run_timestamps(device, context);
+		failed = !strcmp(argv[1], "uploads") ? run_uploads(device, context) : run_timestamps(device, context);
 		ID3D11DeviceContext_Release(context);
 		ID3D11Device_Release(device);
 		return failed;
@@ -444,7 +532,7 @@ int main(int argc, char **argv)
 	clearview = argc == 4 && !strcmp(argv[2], "clearview");
 	compute = argc == 4 && !strcmp(argv[2], "compute");
 	if ((argc != 3 && !quad && !clearview && !compute) || (strcmp(argv[1], "dxmt") && strcmp(argv[1], "system"))) {
-		printf("usage: d3d11tri timestamps | dxmt|system [quad|clearview|compute] OUT.ppm\n");
+		printf("usage: d3d11tri timestamps | uploads | dxmt|system [quad|clearview|compute] OUT.ppm\n");
 		return 2;
 	}
 	out = argv[argc - 1];
