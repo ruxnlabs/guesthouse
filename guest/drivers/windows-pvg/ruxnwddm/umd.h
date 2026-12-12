@@ -176,7 +176,12 @@ BOOL umd_multisamples(DXGI_FORMAT format, UINT samples);
 // umd_util.c
 void *umd_alloc(SIZE_T bytes);
 void umd_free(void *p);
-void umd_zero(void *p, SIZE_T bytes);
 void umd_copy(void *to, const void *from, SIZE_T bytes);
+
+static __forceinline void umd_zero(void *p, SIZE_T bytes)
+{
+	if (bytes)
+		__builtin_memset(p, 0, bytes);
+}
 
 #endif
