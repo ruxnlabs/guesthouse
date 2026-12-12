@@ -165,9 +165,7 @@ fn with_install_files(scratch: &Scratch, context: &Context) {
     for name in INSTALL_FILES {
         scratch.write(&format!("program/guest/{name}"), "<TimeZone>UTC</TimeZone>");
     }
-    for name in super::guest_tools::FILES {
-        scratch.write(&format!("program/guest/{name}"), "a tool");
-    }
+    scratch.write(&format!("program/guest/{}", super::guest_tools::TOOLS_SETUP), "MZ setup");
     scratch.write("program/guest/setmode.ps1", "mode");
     scratch.write("program/guest/guest-rights.ps1", "keep the folder");
     scratch.write("program/guest/logon-secret.ps1", "move it");
@@ -199,11 +197,8 @@ fn the_answer_disc_holds_this_machines_token_and_is_private() {
         "/autounattend.xml",
         "/SetupComplete.cmd",
         "/setup.ps1",
-        "/guest-tools.ps1",
+        "/guesthouse-tools-setup.exe",
         "/agent.ps1",
-        "/guesthouse-guest.exe",
-        "/handover.ps1",
-        "/uninstall.ps1",
         "/setmode.ps1",
         "/guest-rights.ps1",
         "/logon-secret.ps1",
@@ -212,6 +207,9 @@ fn the_answer_disc_holds_this_machines_token_and_is_private() {
         "/nvidia/sub/a.dll",
     ] {
         assert!(listing.lines().any(|line| line == name), "{name} is not on the disc");
+    }
+    for name in ["/guest-tools.ps1", "/guesthouse-guest.exe", "/handover.ps1"] {
+        assert!(!listing.lines().any(|line| line == name), "{name} is the setup's to carry");
     }
     let token = fs::read_to_string(vm.token_file(&context)).unwrap();
     assert_eq!(String::from_utf8_lossy(&on_disc(&path, "/token.txt")).trim(), token.trim());
@@ -244,38 +242,48 @@ fn the_answer_disc_has_the_agents_port_driver_when_the_program_folder_has_it() {
 }
 
 #[test]
-fn the_answer_disc_has_the_tools_setup_when_the_program_folder_has_it() {
+fn the_answer_disc_always_has_the_tools_setup_and_setup_runs_it_signed_or_not() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
     with_install_files(&scratch, &context);
     let vm = machine(&context);
-    let listing = |context: &Context| {
-        make_answer_disc(context, &vm).unwrap();
-        let path = answer_disc_path(context, &vm);
-        let listing = Command::new("isoinfo").args(["-J", "-f", "-i"]).arg(&path).output().unwrap().stdout;
-        String::from_utf8_lossy(&listing).into_owned()
-    };
-    let setup = format!("/{}", super::guest_tools::TOOLS_SETUP);
-    assert!(!listing(&context).lines().any(|line| line == setup), "a build from source has none");
-    scratch.write(&format!("program/guest/{}", super::guest_tools::TOOLS_SETUP), "MZ signed");
-    let listing = listing(&context);
-    assert!(listing.lines().any(|line| line == setup), "{listing}");
+    make_answer_disc(&context, &vm).unwrap();
+    let path = answer_disc_path(&context, &vm);
+    assert_eq!(on_disc(&path, &format!("/{}", super::guest_tools::TOOLS_SETUP)), b"MZ setup");
+    let listing = Command::new("isoinfo").args(["-J", "-f", "-i"]).arg(&path).output().unwrap().stdout;
     assert!(
-        listing.lines().any(|line| line == "/guest-tools.ps1"),
-        "the scripts stay, for a setup that fails"
+        !String::from_utf8_lossy(&listing).contains(DISPLAY_DRIVER_OFF),
+        "an NVIDIA machine's setup puts the driver in"
     );
-    assert!(!listing.contains(DISPLAY_DRIVER_OFF), "an NVIDIA machine's setup puts the driver in");
-    // The disc's setup.ps1 is what runs it, and tells it the same.
-    let setup_ps1 =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../guest/windows/setup.ps1"))
-            .unwrap();
+    // The disc's setup.ps1 runs it whatever its signature, only logs that, and has no other way.
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let setup_ps1 = fs::read_to_string(repo.join("guest/windows/setup.ps1")).unwrap();
     assert!(setup_ps1.contains(&format!("'{}'", super::guest_tools::TOOLS_SETUP)));
     assert!(setup_ps1.contains(&format!("'{DISPLAY_DRIVER_OFF}'")));
-    let tools_setup =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../guest/windows-tools/setup.ps1"))
-            .unwrap();
+    assert!(!setup_ps1.contains("guest-tools.ps1"), "no scripts in its place");
+    assert!(setup_ps1.contains("not validly signed ($($signature.Status)), and runs all the same"));
+    let tools_setup = fs::read_to_string(repo.join("guest/windows-tools/setup.ps1")).unwrap();
     assert!(setup_ps1.contains("$env:GUESTHOUSE_DISPLAY_DRIVER = 'off'"));
     assert!(tools_setup.contains("$env:GUESTHOUSE_DISPLAY_DRIVER -eq 'off'"));
+    // A setup that fails is what the check after the install says first.
+    let check = fs::read_to_string(repo.join("guest/windows/check.ps1")).unwrap();
+    assert!(setup_ps1.contains("'tools-setup.txt'") && check.contains(r"Guesthouse\tools-setup.txt'"));
+}
+
+#[test]
+fn without_the_tools_setup_there_is_no_disc_and_the_reason_says_how_to_get_one() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    with_install_files(&scratch, &context);
+    fs::remove_file(scratch.path(&format!("program/guest/{}", super::guest_tools::TOOLS_SETUP))).unwrap();
+    let vm = machine(&context);
+    let error = make_answer_disc(&context, &vm).unwrap_err();
+    assert!(error.0.contains(super::guest_tools::TOOLS_SETUP), "{error}");
+    let in_repo = !context.paths.guest_files_in_program();
+    assert_eq!(error.0.contains("guest/windows-tools/unsigned.sh"), in_repo, "{error}");
+    assert!(!answer_disc_path(&context, &vm).exists());
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../guest/windows-tools/unsigned.sh");
+    assert!(script.is_file(), "the script it names is there");
 }
 
 #[test]

@@ -400,10 +400,16 @@ fn keep_off(task: &Task, state: &mut DisplayState) -> Result<()> {
 }
 
 /// Sees that the driver is in, if it can be. `again` is someone asking for another try. A driver kept
-/// off is taken out instead.
+/// off is taken out instead. A guest whose Guesthouse Tools are later than this app has the driver
+/// their setup gave it, which this app's older build mustn't go over, so it is neither checked nor sent.
 fn make_sure_of_driver(task: &Task, state: &mut DisplayState, again: bool) -> Result<()> {
     if kept_off(task) {
         return keep_off(task, state);
+    }
+    if let Some(has) = &task.tools_newer {
+        let said = format!("left as it is, as Guesthouse Tools {has} in the guest are later than {VERSION}");
+        write_log(task.context, &format!("display driver: {said}"))?;
+        return Ok(());
     }
     forgive_older_apps_failure(task, state)?;
     task.step("Checking the display driver");

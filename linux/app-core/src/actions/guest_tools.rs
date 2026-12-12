@@ -24,7 +24,7 @@ use std::fs;
 use std::time::Duration;
 
 const SCRIPT: &str = "guest-tools.ps1";
-/// What the script puts in Program Files, as the program folder and the install disc keep them:
+/// What the script puts in Program Files, as the program folder keeps them:
 /// Guesthouse's own program, which is the agent, the service and the session's helper, with
 /// `agent.ps1`, which the service runs where the program won't, what the agent's scripts reach the
 /// sessions by, what the agent's asks of the viewer's helpers show them their key with, and what the
@@ -39,9 +39,10 @@ pub(super) const FILES: [&str; 7] = [
     "handover.ps1",
     "uninstall.ps1",
 ];
-/// Guesthouse Tools' setup, signed (guest/windows-tools), which installs all of the above with the
-/// window app and the display driver. Windows setup runs it from the install disc where the program
-/// folder has it; a release has it, a build from source doesn't.
+/// Guesthouse Tools' setup (guest/windows-tools), which installs all of the above with the window app
+/// and the display driver where the build has one. Windows setup runs it from the install disc, signed
+/// or not: a release packs it from what it built, or takes the signed one, and a build of the repo gets
+/// it from guest/windows-tools/unsigned.sh.
 pub(super) const TOOLS_SETUP: &str = "guesthouse-tools-setup.exe";
 /// The guest's window and tray icon, about 30 MB: sent only where the guest's copy isn't this one, so
 /// a start doesn't carry it each time. A build without it sends none, and a guest keeps the one it has.

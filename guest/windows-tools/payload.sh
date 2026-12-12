@@ -7,7 +7,9 @@
 #
 # Usage: payload.sh BUILD_DIR OUT_DIR
 #   BUILD_DIR  holds, as built:
-#                GuesthouseDisplay.dll, GuesthouseDisplay.inf   guest/drivers/windows-display/BUILDING.md
+#                GuesthouseDisplay.dll, GuesthouseDisplay.inf   guest/drivers/windows-display/BUILDING.md;
+#                                        optional, as a Linux PC can't build them: a setup without them
+#                                        installs the rest, and Windows stays on its basic display
 #                GuesthouseDisplay.cat   the driver's catalog, made unsigned on the machine that built the
 #                                        driver, over a folder holding those two files and nothing else:
 #                                        powershell -File guest/drivers/windows-display/setup/make-catalog.ps1 FOLDER
@@ -69,20 +71,31 @@ for file in "$build"/*; do
 	esac
 done
 
-for name in GuesthouseDisplay.dll GuesthouseDisplay.inf guesthouse-guest.exe guesthouse-screen-helper.exe nvapi64.dll; do
+for name in guesthouse-guest.exe guesthouse-screen-helper.exe nvapi64.dll; do
 	[ -s "$build/$name" ] || die "$build/$name is not there."
-done
-for name in GuesthouseDisplay.dll guesthouse-guest.exe guesthouse-screen-helper.exe nvapi64.dll; do
 	[ "$(head -c 2 "$build/$name")" = MZ ] || die "$build/$name isn't a Windows program."
 done
+driver=yes
+if [ ! -e "$build/GuesthouseDisplay.dll" ] && [ ! -e "$build/GuesthouseDisplay.inf" ]; then
+	driver=no
+	echo "payload.sh: no display driver in $build: the guests stay on Windows' basic display" >&2
+fi
+if [ $driver = yes ]; then
+	for name in GuesthouseDisplay.dll GuesthouseDisplay.inf; do
+		[ -s "$build/$name" ] || die "$build/$name is not there, and the driver needs both its files."
+	done
+	[ "$(head -c 2 "$build/GuesthouseDisplay.dll")" = MZ ] || die "$build/GuesthouseDisplay.dll isn't a Windows program."
+fi
 if [ -f "$build/guesthouse-guest-app.exe" ]; then
 	[ "$(head -c 2 "$build/guesthouse-guest-app.exe")" = MZ ] || die "$build/guesthouse-guest-app.exe isn't a Windows program."
 else
 	echo "payload.sh: no guesthouse-guest-app.exe in $build: the guests get no window app from this setup" >&2
 fi
-! grep -q '\$ARCH\$\|\$UMDFVERSION\$' "$build/GuesthouseDisplay.inf" ||
+[ $driver = no ] || ! grep -q '\$ARCH\$\|\$UMDFVERSION\$' "$build/GuesthouseDisplay.inf" ||
 	die "$build/GuesthouseDisplay.inf is the source's, not the build's."
-if [ -f "$build/GuesthouseDisplay.cat" ]; then
+if [ $driver = no ]; then
+	[ ! -f "$build/GuesthouseDisplay.cat" ] || die "$build has a catalog and no driver for it."
+elif [ -f "$build/GuesthouseDisplay.cat" ]; then
 	# A catalog is a PKCS#7 file: DER, starting with a SEQUENCE.
 	[ "$(head -c 1 "$build/GuesthouseDisplay.cat" | od -An -tx1 | tr -d ' ')" = 30 ] ||
 		die "$build/GuesthouseDisplay.cat isn't a catalog."

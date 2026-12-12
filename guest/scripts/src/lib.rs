@@ -19,6 +19,7 @@ mod guest_rights;
 mod guest_tools;
 mod handover;
 mod host_rules;
+mod install_disc;
 mod nv_files;
 mod nv_profiles;
 mod nv_store;

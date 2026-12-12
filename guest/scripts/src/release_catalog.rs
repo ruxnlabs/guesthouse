@@ -225,3 +225,40 @@ fn the_setup_installs_a_driver_build_once() {
     assert!(said.stdout.contains("Added driver packages"), "{said}");
     assert!(!said.stdout.contains("the take-over runs"), "{said}");
 }
+
+/// A build without the display driver, as a Linux PC's own build is, installs the guest tools and says
+/// Windows stays on its basic display, without trying the driver; one with it tries it.
+#[test]
+fn a_setup_without_the_driver_installs_the_rest() {
+    let Some(shell) = shell() else { return };
+    let scratch = Scratch::new();
+    let app = scratch.path("Guesthouse");
+    std::fs::create_dir_all(app.join("idd/pkg")).unwrap();
+    let install = || {
+        run(
+            shell,
+            &format!(
+                "$ErrorActionPreference = 'Stop'\n{}\
+                 $app = {app}
+                 $package = Join-Path $app 'idd\\pkg'
+                 $buildFiles = 'GuesthouseDisplay.dll', 'GuesthouseDisplay.inf'
+                 $macsKey = Join-Path $app 'no such key'
+                 function Say([string]$Line) {{ \"said: $Line\" | Out-Host }}
+                 function Install-GuestTools {{ 'the guest tools' | Out-Host }}
+                 function Install-Driver {{ 'the driver tried' | Out-Host; $false }}
+                 Install",
+                functions_from(&tools_script("setup.ps1"), &["Install", "Test-BuildHasDriver"]),
+                app = quote(&app),
+            ),
+        )
+    };
+    let said = install();
+    assert_eq!(said.code, Some(0), "{said}");
+    assert!(said.stdout.contains("the guest tools"), "{said}");
+    assert!(said.stdout.contains("no display driver, so Windows stays on its basic display"), "{said}");
+    assert!(!said.stdout.contains("the driver tried"), "{said}");
+    std::fs::write(app.join("idd/pkg/GuesthouseDisplay.dll"), "MZ").unwrap();
+    let said = install();
+    assert_eq!(said.code, Some(0), "{said}");
+    assert!(said.stdout.contains("the driver tried"), "{said}");
+}

@@ -872,3 +872,27 @@ fn a_build_with_a_signed_catalog_sends_it_and_keeps_the_one_that_covers_it() {
     assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
     assert_eq!(guest.asked_for("Remove-Item"), 0);
 }
+
+/// A boot of a guest whose Guesthouse Tools are later than this app, as `keep_guest_tools` finds them.
+fn boot_beside_newer_tools(task: &mut Task) -> Result<()> {
+    task.tools_newer = Some("99.0.0".to_owned());
+    set_up_display(task);
+    Ok(())
+}
+
+#[test]
+fn a_guest_with_later_tools_keeps_their_driver_and_gets_none_of_this_apps() {
+    let (rig, guest) = Rig::new().with(|context| Guest::new(context, "missing", INSTALLED, true));
+    fake_package(&rig.scratch, "build 1");
+    let state = rig.run(boot_beside_newer_tools);
+    assert_eq!(guest.asked_for("DEVPKEY"), 0, "the driver isn't checked");
+    assert_eq!(guest.asked_for("Get-FileHash"), 0);
+    assert_eq!(guest.asked_for("sign-and-install"), 0, "nor installed");
+    assert_eq!(guest.asked_for("WriteAllBytes('C:\\Program Files\\Guesthouse\\idd"), 0, "nor sent");
+    assert_eq!(state.package, "");
+    let log = fs::read_to_string(rig.context.paths.log_file()).unwrap();
+    assert!(log.contains("display driver: left as it is, as Guesthouse Tools 99.0.0"), "{log}");
+    // The same start of a guest with this app's tools gets the driver.
+    rig.run(boot_display);
+    assert_eq!(guest.asked_for("sign-and-install.ps1' 'C:"), 1);
+}

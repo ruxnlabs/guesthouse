@@ -31,8 +31,9 @@
 # GUESTHOUSE_TOOLS names a folder holding Guesthouse Tools for the x64 guest, signed (guest/windows-tools):
 # the signed payload as payload/ and the signed setup as guesthouse-tools-setup.exe. The payload stage then
 # gives the guests those same signed files in place of what it builds, the display driver among them when
-# --display-driver names none, and the install disc runs the setup. Without it Windows guests are set up
-# by the scripts, with the unsigned builds.
+# --display-driver names none. Without it the payload stage packs the setup itself, unsigned, from what it
+# built (guest/windows-tools/unsigned.sh), with the display driver only where --display-driver names one.
+# The install disc runs the setup either way.
 set -eu
 
 QEMU_TAG=v11.1.3
@@ -625,26 +626,15 @@ stage_guest_app() {
 
 # The guest's own window and tray icon (guest/windows/tray). GPUI draws with Direct3D 11 and takes
 # its shaders compiled: fxc.exe does that only on Windows, so here vkd3d's compiler makes the same
-# objects from GPUI's own HLSL, for the same profile and entry points as GPUI's build script names.
-# Without that compiler the release has no window app, and a guest goes on without one.
+# objects from GPUI's own HLSL (guest/windows-tools/unsigned.sh shaders). Without that compiler the
+# release has no window app, and a guest goes on without one.
 stage_guest_window_app() {
     target=x86_64-pc-windows-gnu
-    if ! command -v vkd3d-compiler >/dev/null; then
+    shaders="$OUT/gpui-shaders"
+    if ! "$REPO/guest/windows-tools/unsigned.sh" shaders "$shaders"; then
         say "No vkd3d-compiler (package vkd3d): this release has no window app for the guest."
         return 0
     fi
-    hlsl=$(cd "$REPO" && cargo metadata --locked --format-version 1 --filter-platform "$target" |
-        python3 -c 'import json, sys; print(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "gpui_renderer_d3d11"))')
-    hlsl="$(dirname "$hlsl")/src/shaders.hlsl"
-    [ -f "$hlsl" ] || die "GPUI's shaders aren't at $hlsl."
-    shaders="$OUT/gpui-shaders"
-    mkdir -p "$shaders"
-    for module in quad opaque_quad shadow path_tile underline monochrome_sprite subpixel_sprite polychrome_sprite; do
-        vkd3d-compiler -x hlsl -b dxbc-tpf -p vs_4_1 -e "${module}_vertex" -o "$shaders/${module}_vs.cso" "$hlsl" ||
-            die "GPUI's shader ${module}_vertex didn't compile."
-        vkd3d-compiler -x hlsl -b dxbc-tpf -p ps_4_1 -e "${module}_fragment" -o "$shaders/${module}_ps.cso" "$hlsl" ||
-            die "GPUI's shader ${module}_fragment didn't compile."
-    done
     (cd "$REPO" && GPUI_SHADERS_DIR="$shaders" cargo build --release --locked --target "$target" -p guesthouse-guest-app) ||
         die "The guest's window app didn't build."
     x86_64-w64-mingw32-strip -o "$OUT/stage/guest/guesthouse-guest-app.exe" \
@@ -653,10 +643,7 @@ stage_guest_window_app() {
 
 # The signed setup and its signed copies of what the stages above built, over those (GUESTHOUSE_TOOLS).
 stage_signed_tools() {
-    if [ -z "$TOOLS" ]; then
-        say "there's no Guesthouse Tools setup in this build, so its Windows machines are set up by the scripts"
-        return 0
-    fi
+    [ -n "$TOOLS" ] || return 0
     [ -s "$TOOLS/$TOOLS_SETUP" ] || die "$TOOLS has no $TOOLS_SETUP."
     [ -s "$TOOLS/payload/guesthouse-guest.exe" ] || die "$TOOLS has no payload/ with the guest's program."
     cp "$TOOLS/$TOOLS_SETUP" "$OUT/stage/guest/$TOOLS_SETUP"
@@ -669,6 +656,17 @@ stage_signed_tools() {
         say "--display-driver isn't the build in Guesthouse Tools: guests that have the setup's get this one installed over it"
     fi
     say "Guesthouse Tools is $OUT/stage/guest/$TOOLS_SETUP"
+}
+
+# Without GUESTHOUSE_TOOLS, the setup packed here from what the stages above built, unsigned, with the
+# display driver when the build has one. The install disc runs it either way.
+stage_unsigned_tools() {
+    [ -z "$TOOLS" ] || return 0
+    driver=$OUT/stage/$DRIVER_FOLDER
+    [ -d "$driver" ] || driver=
+    "$REPO/guest/windows-tools/unsigned.sh" "$OUT/stage/guest" ${driver:+"$driver"} ||
+        die "Guesthouse Tools' setup didn't build."
+    say "Guesthouse Tools is $OUT/stage/guest/$TOOLS_SETUP, unsigned"
 }
 
 # A build that isn't really one would only show up in a guest, much later.
@@ -781,6 +779,7 @@ stage_payload() {
     stage_guest_window_app
     stage_signed_tools
     copy_display_driver
+    stage_unsigned_tools
     fetch_openssh
     fetch_from_virtio_win "$SERIAL_DRIVER_FOLDER" "$SERIAL_DRIVER_FILES" "virtio-win's serial driver" \
         "this build's Windows machines reach their agent through QEMU's network only"

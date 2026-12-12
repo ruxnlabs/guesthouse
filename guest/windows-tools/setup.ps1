@@ -10,7 +10,8 @@
 #   guesthouse-guest.exe and the guest tools' scripts, guest-tools.ps1 among them, as a start sends them
 #   guesthouse-guest-app.exe, the window app, when the build has one
 #   idd\ with the display driver's scripts and settings, and idd\pkg\ with GuesthouseDisplay.dll and .inf,
-#     and GuesthouseDisplay.cat when the release made and signed one: the layout the Linux host uses
+#     and GuesthouseDisplay.cat when the release made and signed one: the layout the Linux host uses.
+#     A build without the driver has nothing in idd\pkg\, and installs the rest.
 #   guesthouse-screen-helper.exe, nvapi64.dll: signed copies, which this does not start or place (below)
 # install:   refuses a package with a private key in it, and a machine with the Mac's graphics driver
 #            setup, which lives inside this folder. Then guest-tools.ps1, with the files from here, as a
@@ -105,6 +106,12 @@ function Get-DriverBuild {
     $hashes -join '-'
 }
 
+# Whether this build carries the display driver. One made where the driver can't be built, as a Linux
+# PC's own build is, has none, and the rest is installed without it.
+function Test-BuildHasDriver {
+    Test-Path -LiteralPath (Join-Path $package $buildFiles[0]) -PathType Leaf
+}
+
 # What guest-tools.ps1 said was done, or why it wasn't: the answers a start takes for a guest whose tools
 # are this build's, or are on their way to it through a hand-over.
 function Test-ToolsAnswer([string]$Answer) {
@@ -188,6 +195,10 @@ function Install {
     Install-GuestTools
     if ($env:GUESTHOUSE_DISPLAY_DRIVER -eq 'off') {
         Say 'The display driver stays out of Windows, as asked: this machine''s PC keeps it out'
+        return
+    }
+    if (-not (Test-BuildHasDriver)) {
+        Say 'This build of Guesthouse Tools has no display driver, so Windows stays on its basic display'
         return
     }
     $restart = $false

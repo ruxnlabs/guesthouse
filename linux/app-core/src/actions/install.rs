@@ -35,9 +35,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// With the agent and its service's files, which setup installs as a start does.
+/// With Guesthouse Tools' setup, which installs the agent, its service and the rest, and `agent.ps1`,
+/// which a guest whose service couldn't be made runs from a task, so the install can still say why.
 pub(super) const INSTALL_FILES: [&str; 4] =
-    ["autounattend.xml", "SetupComplete.cmd", "setup.ps1", "guest-tools.ps1"];
+    ["autounattend.xml", "SetupComplete.cmd", "setup.ps1", "agent.ps1"];
 const SYSTEM_FILES_SCRIPT: &str = "nv-files.ps1";
 /// Each wait's length and how often it looks, the rule that a disk which stops growing means Setup is
 /// stuck, the steps said and every sentence, as the Linux host has them in every host's
@@ -137,21 +138,38 @@ pub fn make_answer_disc(context: &Context, machine: &Machine) -> Result<()> {
     built
 }
 
+/// Why there is no install disc without Guesthouse Tools' setup: a release always has it, and a build of
+/// the repo has it once the script that packs it has run.
+fn no_tools_setup(context: &Context) -> String {
+    let setup = guest_tools::TOOLS_SETUP;
+    if context.paths.guest_files_in_program() {
+        format!(
+            "This Guesthouse has no {setup}, which installs its tools in Windows. Installing Guesthouse again brings it back."
+        )
+    } else {
+        format!(
+            "This build of the repo has no {setup}, which installs Guesthouse's tools in Windows. \
+             guest/windows-tools/unsigned.sh guest/windows builds and packs it."
+        )
+    }
+}
+
 /// The copies are made writable: the program folder can be read-only, as in NixOS's store, and the
 /// answer file is written over once it's filled in.
 fn fill_answer_disc(context: &Context, machine: &Machine, files: &Path) -> Result<()> {
-    for name in INSTALL_FILES.into_iter().chain(guest_tools::FILES) {
+    for name in INSTALL_FILES {
         copy_writable(context.paths.guest_files().join(name), files.join(name))?;
     }
     copy_writable(context.paths.guest_files().join(SETMODE_FILE), files.join(SETMODE_FILE))?;
-    // Setup runs Guesthouse Tools' setup in their place, where it reads as validly signed, and the
-    // scripts above where it doesn't. It leaves the display driver out where a start would.
+    // Setup runs Guesthouse Tools' setup, signed or not, and nothing in its place. It leaves the
+    // display driver out where a start would.
     let tools_setup = context.paths.guest_files().join(guest_tools::TOOLS_SETUP);
-    if tools_setup.is_file() {
-        copy_writable(tools_setup, files.join(guest_tools::TOOLS_SETUP))?;
-        if display::keeps_driver_out(context, machine) {
-            fs::write(files.join(DISPLAY_DRIVER_OFF), "")?;
-        }
+    if !tools_setup.is_file() {
+        return Err(Failure(no_tools_setup(context)));
+    }
+    copy_writable(tools_setup, files.join(guest_tools::TOOLS_SETUP))?;
+    if display::keeps_driver_out(context, machine) {
+        fs::write(files.join(DISPLAY_DRIVER_OFF), "")?;
     }
     copy_writable(context.paths.guest_files().join(RIGHTS_SCRIPT), files.join(RIGHTS_SCRIPT))?;
     copy_writable(context.paths.guest_files().join(LOGON_SECRET_SCRIPT), files.join(LOGON_SECRET_SCRIPT))?;
