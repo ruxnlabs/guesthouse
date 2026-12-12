@@ -8,7 +8,8 @@ use guesthouse_app_core::machine::load;
 use guesthouse_app_core::tasks::State;
 use guesthouse_app_core::testing::Scratch;
 use guesthouse_ui::areas::devices::{
-    CardVm, DevicesAction, DevicesArea, DevicesRow, DevicesStepper, DevicesSwitch, NoteVm, StepperVm,
+    CardVm, ChoiceVm, DevicesAction, DevicesArea, DevicesChoice, DevicesRow, DevicesStepper, DevicesSwitch,
+    NoteVm, StepperVm,
 };
 use guesthouse_ui::{TabId, UiAction};
 
@@ -303,4 +304,47 @@ fn a_program_s_icon_from_the_launcher_shows_and_one_with_none_has_the_letter() {
     };
     assert_eq!(icon("Steam"), Some(true), "{:?}", apps.programs);
     assert_eq!(icon("Notepad"), Some(false));
+}
+
+fn profile_row(app: &App) -> ChoiceVm<DevicesChoice> {
+    let card = area(app, 0).processor.unwrap();
+    match &card.rows[0] {
+        DevicesRow::Choice(vm) => vm.clone(),
+        other => panic!("the profiles come first, not {other:?}"),
+    }
+}
+
+#[test]
+fn a_profile_writes_cores_memory_and_pinning_and_is_chosen_while_they_stay() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    assert!(area(&app, 0).processor.unwrap().rows.iter().all(|row| !matches!(row, DevicesRow::Choice(_))));
+    // Sixteen cores, eight of them a set to pin to, and 64 GiB.
+    let mut facts = DevicesFacts::unknown("w11");
+    facts.pc.pin_cores = 8;
+    app.areas.devices.facts = Some(facts);
+    let row = profile_row(&app);
+    assert_eq!(row.labels, ["Light", "Balanced", "Gaming"]);
+    assert!(row.info.ends_with(
+        "On this PC: Light: 4 cores, 8 GiB. Balanced: 8 cores, 16 GiB. Gaming: 8 cores, 32 GiB, pinned."
+    ));
+    act(&mut app, devices(DevicesAction::Choose(DevicesChoice::Profile, 2)));
+    run_jobs(&mut app);
+    let saved = load(&app.context, "w11").unwrap();
+    assert_eq!((saved.cores, saved.ram_gib, saved.vcache_pin), (8, 32, true));
+    let row = profile_row(&app);
+    assert_eq!((row.chosen, row.subtitle.as_str()), (2, "8 cores, 32 GiB, pinned"));
+    // Choosing what it has saves nothing.
+    act(&mut app, devices(DevicesAction::Choose(DevicesChoice::Profile, 2)));
+    assert!(app.jobs.whats().is_empty());
+    // A step by hand, and it has a profile of its own.
+    act(&mut app, devices(DevicesAction::Step(DevicesStepper::Ram, -1)));
+    run_jobs(&mut app);
+    let row = profile_row(&app);
+    assert_eq!((row.chosen, row.subtitle.as_str()), (usize::MAX, "Custom: 8 cores, 31 GiB, pinned"));
+    // A running machine keeps what it has.
+    app.entry_mut("w11").unwrap().status.state = State::Running;
+    assert!(!profile_row(&app).can_edit);
+    act(&mut app, devices(DevicesAction::Choose(DevicesChoice::Profile, 0)));
+    assert!(app.jobs.whats().is_empty(), "nothing is saved while it runs");
 }

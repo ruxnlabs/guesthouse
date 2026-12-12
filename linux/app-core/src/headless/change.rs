@@ -15,6 +15,7 @@ use crate::network::{Forward, Mode, Protocol, read_port};
 use crate::network_settings::{
     add_forward, read_forward, remove_forward, set_bridge, set_dns, set_network, set_only_through,
 };
+use crate::profile::{self, Profile};
 use crate::remote_access::{APPLY_TASK, Reaches, Service, choose, read_access, when_it_reaches};
 use crate::settings::max_vram_gib_for;
 use crate::start_checks::share_problem;
@@ -25,9 +26,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
-const SETTINGS: [&str; 30] = [
+const SETTINGS: [&str; 31] = [
     "cores",
     "ram",
+    PROFILE,
     "vram",
     "screen",
     "refresh",
@@ -60,6 +62,7 @@ const SETTINGS: [&str; 30] = [
 use guesthouse_remote_view_core::stream_clocks::SETTING as STREAM_CLOCKS;
 const VIRTIO_NET: &str = "virtio-net";
 const START_SNAPSHOTS: &str = "start-snapshots";
+const PROFILE: &str = "profile";
 const VIRTIO_NET_IS_PLAIN: &str =
     "virtio-net is for a plain machine, whose guest has the driver. Windows has none built in.";
 const FIXED_NETWORK: &str = "An Ubuntu machine's network is fixed, with its SSH port forwarded.";
@@ -189,6 +192,17 @@ pub(super) fn set(
             let ram = whole_number(key, value)?;
             in_range("RAM in GiB", ram, field.lower, field.upper.max(machine.ram_gib.into()))?;
             machine.ram_gib = ram;
+        }
+        PROFILE => {
+            must_be_off(context, &machine)?;
+            let Some(which) = Profile::named(value) else {
+                let names = profile::ALL.map(|each| each.name().to_lowercase()).join(", ");
+                return Err(Failure(format!("{key} is one of {names}.")));
+            };
+            let sizes = profile::sizes(which, &profile::pc(context, &machine));
+            profile::apply(&mut machine, sizes);
+            machine.save(context)?;
+            return said(out, key, &format!("{}: {}", which.name().to_lowercase(), sizes.said()));
         }
         "vram" => {
             only_for_windows(&machine, key)?;
@@ -465,6 +479,8 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
     line(out, "folder", &machine.folder(context).display())?;
     line(out, "cores", &machine.cores)?;
     line(out, "ram", &format!("{} GiB", machine.ram_gib))?;
+    let has = profile::matching(machine, &profile::pc(context, machine));
+    line(out, PROFILE, &has.map_or("custom".to_owned(), |which| which.name().to_lowercase()))?;
     if machine.kind != Kind::Linux {
         let kept = match machine.start_snapshots {
             _ if machine.throwaway => "none, as it's a throwaway".to_owned(),

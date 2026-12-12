@@ -15,9 +15,12 @@ use facts::DevicesFacts;
 use guesthouse_app_core::actions::{LEAN_TASK, RECIPE_TASK, SCAN_ALL_TASK};
 use guesthouse_app_core::library::{delete, remove_entry};
 use guesthouse_app_core::machine::Machine;
+use guesthouse_app_core::profile;
 use guesthouse_app_core::tasks::State;
 use guesthouse_ui::TabId;
-use guesthouse_ui::areas::devices::{DevicesAction, DevicesField, DevicesStepper, DevicesSwitch};
+use guesthouse_ui::areas::devices::{
+    DevicesAction, DevicesChoice, DevicesField, DevicesStepper, DevicesSwitch,
+};
 use guesthouse_ui::areas::placement::{CardId, shows_any, tab_of};
 use std::path::PathBuf;
 
@@ -140,10 +143,13 @@ pub fn act(app: &mut App, action: DevicesAction) {
     let off = status.state == State::Off && !status.busy;
     match action {
         // What QEMU is started with changes only while the VM is off, as the GTK rows were greyed.
-        DevicesAction::Toggle(DevicesSwitch::Sound | DevicesSwitch::VcachePin) | DevicesAction::Step(..)
+        DevicesAction::Toggle(DevicesSwitch::Sound | DevicesSwitch::VcachePin)
+        | DevicesAction::Step(..)
+        | DevicesAction::Choose(..)
             if !off => {}
         DevicesAction::Toggle(switch) => toggle(app, &machine, switch),
         DevicesAction::Step(stepper, by) => step(app, &machine, stepper, by),
+        DevicesAction::Choose(DevicesChoice::Profile, n) => choose_profile(app, &machine, n),
         DevicesAction::Explain(row) => {
             let state = &mut app.areas.devices;
             state.explained = if state.explained.as_deref() == Some(&row) { None } else { Some(row) };
@@ -203,6 +209,18 @@ fn toggle(app: &mut App, machine: &Machine, switch: DevicesSwitch) {
 }
 
 /// One more or one less, within what this PC allows, as the GTK app's spin rows.
+/// Writes a profile's cores, memory and pinning, as they come out on this PC.
+fn choose_profile(app: &mut App, machine: &Machine, n: usize) {
+    let Some(facts) = app.areas.devices.facts.as_ref().filter(|facts| facts.machine == machine.id) else {
+        return;
+    };
+    let Some(which) = profile::ALL.get(n) else { return };
+    let sizes = profile::sizes(*which, &facts.pc);
+    if sizes != profile::of(machine) {
+        save(app, &machine.id, "performance profile", move |machine| profile::apply(machine, sizes));
+    }
+}
+
 fn step(app: &mut App, machine: &Machine, stepper: DevicesStepper, by: i32) {
     let Some(facts) = app.areas.devices.facts.as_ref().filter(|facts| facts.machine == machine.id) else {
         return;

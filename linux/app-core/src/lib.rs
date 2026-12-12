@@ -82,6 +82,7 @@ pub mod pin_cores;
 pub mod pin_layout;
 pub mod process_stat;
 pub mod processes;
+pub mod profile;
 pub mod random;
 pub mod recipe;
 pub mod remote_access;

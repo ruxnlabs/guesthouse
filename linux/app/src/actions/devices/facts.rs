@@ -12,7 +12,7 @@ use guesthouse_app_core::machine::Machine;
 use guesthouse_app_core::pin_cores::preferred;
 use guesthouse_app_core::recipe::{origin_and_outcome, read_chosen, what_it_will_run};
 use guesthouse_app_core::settings::max_vram_gib_for;
-use guesthouse_app_core::{lean, scan_exclusions};
+use guesthouse_app_core::{lean, profile, scan_exclusions};
 
 /// What was read for one machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +23,8 @@ pub struct DevicesFacts {
     pub most_cores: u32,
     pub least_ram: u32,
     pub most_ram: u32,
+    /// What the performance profiles are worked out from.
+    pub pc: profile::Pc,
     /// What the RAM row says: the figure, then the reasons behind it.
     pub ram_said: String,
     /// Where a pinned machine runs, as the row says it ("On the V-Cache cores, CPUs 0-7,16-23");
@@ -63,6 +65,14 @@ impl DevicesFacts {
             most_cores: 16,
             least_ram: 4,
             most_ram: 64,
+            pc: profile::Pc {
+                cores: 16,
+                pin_cores: 0,
+                ram_gib: 64,
+                least_cores: 2,
+                least_ram: 4,
+                most_ram: 64,
+            },
             ram_said: "Up to 64 GiB".to_owned(),
             vcache: String::new(),
             one_l3_mib: None,
@@ -90,6 +100,7 @@ pub fn read(context: &Context, machine: &Machine) -> DevicesFacts {
         // What it has stays, so a setting that no longer fits isn't changed behind the user's back.
         most_ram: u32::try_from(ram.upper.max(wanted)).unwrap_or(u32::MAX),
         ram_said: ram.subtitle,
+        pc: profile::pc(context, machine),
         vcache: preferred(&context.cpus).map(|found| found.said()).unwrap_or_default(),
         one_l3_mib: one_l3_mib(&context.cpus),
         most_vram: max_vram_gib_for(context, machine),

@@ -516,3 +516,22 @@ fn allow_mcp_is_off_by_default_and_list_json_reports_it() {
     let parsed: Vec<serde_json::Value> = serde_json::from_str(&after).unwrap();
     assert_eq!(parsed[0]["allow_mcp"], true);
 }
+
+#[test]
+fn a_profile_sets_cores_memory_and_pinning_for_this_pc() {
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    // Sixteen cores that are all alike, and 64 GiB.
+    context.cpus = crate::host::stand_in::fake_cpus(&scratch, "cpus", &[32768; 32]);
+    context.meminfo = scratch.write("meminfo", "MemTotal: 65000000 kB\nMemAvailable: 60000000 kB\n");
+    make(&context, "plain", "Plain", Kind::Plain);
+    assert_eq!(said(&context, "set plain profile balanced").0, "profile is now balanced: 8 cores, 16 GiB.\n");
+    let saved = load(&context, "plain").unwrap();
+    assert_eq!((saved.cores, saved.ram_gib, saved.vcache_pin), (8, 16, false));
+    assert!(said(&context, "show plain").0.contains("profile   balanced\n"));
+    // A setting changed by hand, and it is nobody's.
+    assert_eq!(said(&context, "set plain cores 7").1, Ok(()));
+    assert!(said(&context, "show plain").0.contains("profile   custom\n"));
+    assert_eq!(said(&context, "set plain profile Light").0, "profile is now light: 4 cores, 8 GiB.\n");
+    assert_eq!(refused(&context, "set plain profile fast"), "profile is one of light, balanced, gaming.");
+}
