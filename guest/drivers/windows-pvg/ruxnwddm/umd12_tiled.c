@@ -167,9 +167,26 @@ static void APIENTRY update_tile_mappings12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDI_
 	    umd12_tiles_update(hq.pDrvPrivate, r, regions, starts, sizes, heap.pDrvPrivate,
 				ranges, range_flags, heap_offsets, tile_counts, flags))
 		return;
-	if (InterlockedIncrement(&mappings_logged) <= 16)
+	if (umd_log_on() && InterlockedIncrement(&mappings_logged) <= 16) {
+		UINT i, mask = 0;
+
+		// Record requested range kinds even when emulation is off.
+		// A zero flag is the ordinary sequential heap mapping.
+		for (i = 0; i < ranges; i++) {
+			UINT kind = range_flags ? range_flags[i] : D3D12DDI_TILE_RANGE_FLAG_NONE;
+
+			switch (kind) {
+			case D3D12DDI_TILE_RANGE_FLAG_NONE: mask |= 1; break;
+			case D3D12DDI_TILE_RANGE_FLAG_NULL: mask |= 2; break;
+			case D3D12DDI_TILE_RANGE_FLAG_SKIP: mask |= 4; break;
+			case D3D12DDI_TILE_RANGE_FLAG_REUSE_SINGLE_TILE: mask |= 8; break;
+			default: mask |= 16; break;
+			}
+		}
+		umd_logf("umd12 tile request range mask %u", (ULONG64)mask);
 		umd_logf("umd12 UpdateTileMappings regions %u ranges %u (all committed, nothing to do)",
 			 (ULONG64)regions, (ULONG64)ranges);
+	}
 }
 
 static void APIENTRY copy_tile_mappings12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDI_HRESOURCE dst,
@@ -185,7 +202,7 @@ static void APIENTRY copy_tile_mappings12(D3D12DDI_HCOMMANDQUEUE hq, D3D12DDI_HR
 	UNREFERENCED_PARAMETER(src_start);
 	UNREFERENCED_PARAMETER(size);
 	UNREFERENCED_PARAMETER(flags);
-	if (InterlockedIncrement(&mappings_logged) <= 16)
+	if (umd_log_on() && InterlockedIncrement(&mappings_logged) <= 16)
 		umd_logf("umd12 CopyTileMappings (all committed, nothing to do)");
 }
 
