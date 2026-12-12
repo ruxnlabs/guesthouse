@@ -300,15 +300,19 @@ static void APIENTRY query_end(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
 // What an occlusion query answers: many samples passed.
 #define OCCLUSION_VISIBLE_SAMPLES	0x10000ull
 
-// Only report a stand-in when the runtime actually consumes an answer
-// or binds a predicate. Creating a query alone says neither.
-enum { FALLBACK_OCCLUSION = 1, FALLBACK_PREDICATE = 2, FALLBACK_ZERO = 4, FALLBACK_PREDICATION = 8 };
+// Report each path once per device when the runtime consumes an answer
+// or binds a predicate. Creating or polling a query alone says neither.
+enum {
+	FALLBACK_OCCLUSION = 1, FALLBACK_PREDICATE = 2, FALLBACK_ZERO = 4, FALLBACK_PREDICATION = 8,
+	COUNTED_OCCLUSION = 16, COUNTED_PREDICATE = 32
+};
 
-static void fallback(UMD_DEVICE *dev, LONG mask, const char *feature)
+static void query_report(UMD_DEVICE *dev, LONG mask, const char *feature)
 {
-	if (dev->stats.id && !(dev->stats.fallbacks & mask) && !(InterlockedOr(&dev->stats.fallbacks, mask) & mask))
-		umd_logf("umd11 fallback pid=%u device=%u feature=%s", GetCurrentProcessId(),
-			 dev->stats.id, UMD_S(feature));
+	if (dev->stats.id && !(dev->stats.query_reports & mask) && !(InterlockedOr(&dev->stats.query_reports, mask) & mask))
+		umd_logf(mask == COUNTED_OCCLUSION || mask == COUNTED_PREDICATE ?
+			 "umd11 counted pid=%u device=%u feature=%s" : "umd11 fallback pid=%u device=%u feature=%s",
+			 GetCurrentProcessId(), dev->stats.id, UMD_S(feature));
 }
 
 static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void *data, UINT bytes, UINT flags)
@@ -321,6 +325,7 @@ static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void
 		UINT size = predicate ? sizeof(BOOL) : sizeof(UINT64);
 		UINT inner_flags = (flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH) ? D3D11_ASYNC_GETDATA_DONOTFLUSH : 0;
 		HRESULT hr = S_OK;
+		BOOL delivered;
 
 		// A readiness-only poll may complete the query. Save the answer
 		// once, including zero, for later reads until the object is reused.
@@ -330,14 +335,18 @@ static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void
 							  &q->samples, size, inner_flags);
 			q->resolved = hr == S_OK;
 		}
-		if (q->resolved && data && bytes >= size) {
+		delivered = q->resolved && data && bytes >= size;
+		if (delivered) {
 			if (predicate)
 				*(BOOL *)data = q->visible;
 			else
 				*(UINT64 *)data = q->samples;
 		}
 		umd_unlock(dev);
-		if (hr == S_FALSE) {
+		if (delivered)
+			query_report(dev, predicate ? COUNTED_PREDICATE : COUNTED_OCCLUSION,
+				     predicate ? "occlusion_predicate" : "occlusion");
+		else if (hr == S_FALSE) {
 			if (dev->core && dev->core->pfnSetErrorCb)
 				dev->core->pfnSetErrorCb(dev->core_layer, DXGI_DDI_ERR_WASSTILLDRAWING);
 		} else if (FAILED(hr)) {
@@ -385,7 +394,7 @@ static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void
 			*(ULONG64 *)data = q->type == D3D10DDI_QUERY_TIMESTAMP
 					    ? (ULONG64)q->timestamp.QuadPart : OCCLUSION_VISIBLE_SAMPLES;
 			if (q->type == D3D10DDI_QUERY_OCCLUSION)
-				fallback(dev, FALLBACK_OCCLUSION, "occlusion");
+				query_report(dev, FALLBACK_OCCLUSION, "occlusion");
 		}
 		break;
 	case D3D10DDI_QUERY_OCCLUSIONPREDICATE:
@@ -393,7 +402,7 @@ static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void
 			umd_zero(data, bytes);
 		if (bytes >= sizeof(BOOL)) {
 			*(BOOL *)data = TRUE;
-			fallback(dev, FALLBACK_PREDICATE, "occlusion_predicate");
+			query_report(dev, FALLBACK_PREDICATE, "occlusion_predicate");
 		}
 		break;
 	case D3D10DDI_QUERY_TIMESTAMPDISJOINT:
@@ -410,7 +419,7 @@ static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void
 		break;
 	default:
 		umd_zero(data, bytes);
-		fallback(dev, FALLBACK_ZERO, "query_zero");
+		query_report(dev, FALLBACK_ZERO, "query_zero");
 		break;
 	}
 }
@@ -430,7 +439,7 @@ static void APIENTRY set_predication(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY query, 
 {
 	UNREFERENCED_PARAMETER(value);
 	if (query.pDrvPrivate)
-		fallback(umd_device(h), FALLBACK_PREDICATION, "predication");
+		query_report(umd_device(h), FALLBACK_PREDICATION, "predication");
 }
 
 static void APIENTRY srv_hazard(D3D10DDI_HDEVICE h, D3D10DDI_HSHADERRESOURCEVIEW view,

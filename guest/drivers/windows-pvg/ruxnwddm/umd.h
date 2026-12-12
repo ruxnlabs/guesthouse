@@ -46,7 +46,7 @@ typedef struct umd_adapter {
 typedef struct umd11_stats {
 	ULONG id;
 	volatile LONG maps, unmaps, copies, updates, resolves, dispatches, indirect, queries;
-	volatile LONG fallbacks;
+	volatile LONG query_reports;
 } UMD11_STATS;
 
 typedef struct umd_device {
