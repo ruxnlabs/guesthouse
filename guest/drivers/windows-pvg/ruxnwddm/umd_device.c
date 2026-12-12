@@ -193,10 +193,41 @@ static void APIENTRY check_direct_flip(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE a,
 		app->width == desktop->width && app->height == desktop->height;
 }
 
+// Take snapshots so that a process which exits without destroying its
+// devices still leaves a useful trace. The counting path only maintains
+// the original counters, with clears and dispatches folded into draws.
+void umd11_stats_log(UMD_DEVICE *dev, const char *phase)
+{
+	UMD11_STATS *s = &dev->stats;
+
+	umd_logf("umd11 stats v=1 pid=%u device=%u phase=%s mode=%s presents=%u blts=%u draws=%u resources=%u "
+		 "maps=%u unmaps=%u copies=%u updates=%u resolves=%u dispatches=%u indirect=%u queries=%u",
+		 GetCurrentProcessId(), s->id, UMD_S(phase), UMD_S(dev->inner ? "drawing" : "counting"),
+		 dev->presents, dev->blt_presents, dev->draws, dev->resources,
+		 (ULONG)s->maps, (ULONG)s->unmaps, (ULONG)s->copies, (ULONG)s->updates, (ULONG)s->resolves,
+		 (ULONG)s->dispatches, (ULONG)s->indirect, (ULONG)s->queries);
+}
+
+static void stats_start(UMD_DEVICE *dev, D3D10DDIARG_CREATEDEVICE *args)
+{
+	static volatile LONG next_id;
+	char value[4];
+
+	if (!umd_log_on() || GetEnvironmentVariableA("RUXNUMD_FRAME_STATS", value, sizeof(value)) != 1 ||
+	    value[0] != '1')
+		return;
+	dev->stats.id = (ULONG)InterlockedIncrement(&next_id);
+	if (dev->inner && args->Interface == D3DWDDM2_0_DDI_INTERFACE_VERSION)
+		umd11_profile_maps(args->pWDDM2_0DeviceFuncs);
+	umd11_stats_log(dev, "start");
+}
+
 static void APIENTRY destroy_device(D3D10DDI_HDEVICE h)
 {
 	UMD_DEVICE *dev = device_of(h);
 
+	if (dev->stats.id)
+		umd11_stats_log(dev, "end");
 	if (dev->inner)
 		umd_inner_destroy(dev);
 	umd_log("DestroyDevice draws", dev->draws);
@@ -429,6 +460,8 @@ HRESULT umd_create_device(UMD_ADAPTER *adapter, D3D10DDIARG_CREATEDEVICE *args)
 			      sizeof(*args->DXGIBaseDDI.pDXGIDDIBaseFunctions));
 
 	hr = umd_create_kernel_context(dev);
+	if (SUCCEEDED(hr))
+		stats_start(dev, args);
 	if (SUCCEEDED(hr) && dev->inner && dev->context)
 		umd_async_start(dev);
 	umd_log("CreateDevice kernel context", (ULONG)hr);

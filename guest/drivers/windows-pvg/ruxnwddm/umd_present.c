@@ -71,6 +71,8 @@ static HRESULT submit_present(UMD_DEVICE *dev, UMD_RESOURCE *src, UMD_RESOURCE *
 	cb.hContext = dev->context;
 	hr = dev->dxgi->pfnPresentCb(dev->runtime.handle, &cb);
 	dev->presents++;
+	if (dev->stats.id && (dev->presents == 1 || dev->presents % 120 == 0))
+		umd11_stats_log(dev, "present");
 	// The first present and every sixty-fourth are reported, with the
 	// draws counted so far on this device; a failed one is reported as a
 	// failure.

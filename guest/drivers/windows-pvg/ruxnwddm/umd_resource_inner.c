@@ -951,22 +951,48 @@ void umd_nv12_copy_region(UMD_DEVICE *dev, UMD_RESOURCE *dst, UINT dst_sub, UINT
 	umd_unlock(dev);
 }
 
+// Select wrappers once per device to keep the ordinary Map and Unmap
+// paths, including the fast dynamic-buffer Unmap, free of profiling work.
+static void APIENTRY profile_map(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub, D3D10_DDI_MAP type,
+				 UINT flags, D3D10DDI_MAPPED_SUBRESOURCE *mapped)
+{
+	InterlockedIncrement(&umd_device(h)->stats.maps);
+	map(h, hres, sub, type, flags, mapped);
+}
+
+static void APIENTRY profile_unmap(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hres, UINT sub)
+{
+	InterlockedIncrement(&umd_device(h)->stats.unmaps);
+	unmap(h, hres, sub);
+}
+
+static void fill_maps(D3DWDDM2_0DDI_DEVICEFUNCS *f, PFND3D10DDI_RESOURCEMAP map_fn,
+		      PFND3D10DDI_RESOURCEUNMAP unmap_fn)
+{
+	f->pfnResourceMap = map_fn;
+	f->pfnStagingResourceMap = map_fn;
+	f->pfnDynamicResourceMapDiscard = map_fn;
+	f->pfnDynamicIABufferMapDiscard = map_fn;
+	f->pfnDynamicIABufferMapNoOverwrite = map_fn;
+	f->pfnDynamicConstantBufferMapDiscard = map_fn;
+	f->pfnDynamicConstantBufferMapNoOverwrite = map_fn;
+	f->pfnResourceUnmap = unmap_fn;
+	f->pfnStagingResourceUnmap = unmap_fn;
+	f->pfnDynamicResourceUnmap = unmap_fn;
+	f->pfnDynamicIABufferUnmap = unmap_fn;
+	f->pfnDynamicConstantBufferUnmap = unmap_fn;
+}
+
+void umd11_profile_maps(D3DWDDM2_0DDI_DEVICEFUNCS *f)
+{
+	fill_maps(f, profile_map, profile_unmap);
+}
+
 void umd_fill_resources(D3DWDDM2_0DDI_DEVICEFUNCS *f)
 {
 	f->pfnCreateResource = create_resource;
 	f->pfnOpenResource = open_resource;
 	f->pfnDestroyResource = destroy_resource;
-	f->pfnResourceMap = map;
-	f->pfnStagingResourceMap = map;
-	f->pfnDynamicResourceMapDiscard = map;
-	f->pfnDynamicIABufferMapDiscard = map;
-	f->pfnDynamicIABufferMapNoOverwrite = map;
-	f->pfnDynamicConstantBufferMapDiscard = map;
-	f->pfnDynamicConstantBufferMapNoOverwrite = map;
-	f->pfnResourceUnmap = unmap;
-	f->pfnStagingResourceUnmap = unmap;
-	f->pfnDynamicResourceUnmap = unmap;
-	f->pfnDynamicIABufferUnmap = unmap;
-	f->pfnDynamicConstantBufferUnmap = unmap;
+	fill_maps(f, map, unmap);
 	f->pfnResourceIsStagingBusy = is_staging_busy;
 }

@@ -42,6 +42,13 @@ typedef struct umd_adapter {
 	D3DDDI_ADAPTERCALLBACKS callbacks;
 } UMD_ADAPTER;
 
+// Cumulative DDI counts for RUXNUMD_FRAME_STATS. A zero id disables them.
+typedef struct umd11_stats {
+	ULONG id;
+	volatile LONG maps, unmaps, copies, updates, resolves, dispatches, indirect, queries;
+	volatile LONG fallbacks;
+} UMD11_STATS;
+
 typedef struct umd_device {
 	UMD_ADAPTER *adapter;
 	D3D10DDI_HRTDEVICE runtime;
@@ -73,6 +80,7 @@ typedef struct umd_device {
 	void *video;			// video processor shader/state cache (umd_video.c)
 	struct umd_shader *vs;		// bound vertex shader and element layout
 	struct umd_layout *layout;
+	UMD11_STATS stats;
 } UMD_DEVICE;
 
 // A resource: its description and, when Windows needs one, its kernel
@@ -106,6 +114,8 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *
 // umd_device.c
 HRESULT umd_create_device(UMD_ADAPTER *adapter, D3D10DDIARG_CREATEDEVICE *args);
 void umd_note(UMD_DEVICE *dev, unsigned int what, unsigned int value);
+void umd11_stats_log(UMD_DEVICE *dev, const char *phase);
+void umd11_profile_maps(D3DWDDM2_0DDI_DEVICEFUNCS *f);
 
 // umd_resource.c
 SIZE_T APIENTRY umd_calc_resource_size(D3D10DDI_HDEVICE, const D3D11DDIARG_CREATERESOURCE *);

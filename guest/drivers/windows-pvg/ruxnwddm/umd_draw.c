@@ -70,6 +70,8 @@ static void APIENTRY draw_instanced_indirect(D3D10DDI_HDEVICE h, D3D10DDI_HRESOU
 
 	if (!inner)
 		return;
+	if (dev->stats.id)
+		InterlockedIncrement(&dev->stats.indirect);
 	umd_lock(dev);
 	ID3D11DeviceContext1_DrawInstancedIndirect(dev->context_inner, inner, offset);
 	dev->draws++;
@@ -83,6 +85,8 @@ static void APIENTRY draw_indexed_instanced_indirect(D3D10DDI_HDEVICE h, D3D10DD
 
 	if (!inner)
 		return;
+	if (dev->stats.id)
+		InterlockedIncrement(&dev->stats.indirect);
 	umd_lock(dev);
 	ID3D11DeviceContext1_DrawIndexedInstancedIndirect(dev->context_inner, inner, offset);
 	dev->draws++;
@@ -98,6 +102,8 @@ static void APIENTRY copy(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, D3D10DDI_H
 
 	if (!dr || !sr)
 		return;
+	if (dev->stats.id)
+		InterlockedIncrement(&dev->stats.copies);
 	if (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12) {
 		umd_nv12_copy(dev, dr, sr);
 		return;
@@ -117,6 +123,8 @@ static void APIENTRY copy_region(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UIN
 
 	if (!dr || !sr)
 		return;
+	if (dev->stats.id)
+		InterlockedIncrement(&dev->stats.copies);
 	if (dr->format == DXGI_FORMAT_NV12 || sr->format == DXGI_FORMAT_NV12) {
 		umd_nv12_copy_region(dev, dr, dst_sub, x, y, sr, src_sub, box, flags);
 		return;
@@ -137,6 +145,8 @@ static void APIENTRY update(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT sub
 
 	if (!dr)
 		return;
+	if (dev->stats.id)
+		InterlockedIncrement(&dev->stats.updates);
 	if (dr->format == DXGI_FORMAT_NV12) {
 		umd_nv12_update(dev, dr, sub, box, data, row_pitch, flags);
 		return;
@@ -168,6 +178,8 @@ static void APIENTRY resolve(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT ds
 
 	if (!dr || !sr)
 		return;
+	if (dev->stats.id)
+		InterlockedIncrement(&dev->stats.resolves);
 	umd_lock(dev);
 	if (dr->inner && sr->inner)
 		ID3D11DeviceContext1_ResolveSubresource(dev->context_inner, dr->inner, dst_sub, sr->inner, src_sub,
@@ -211,6 +223,8 @@ static void APIENTRY create_query(D3D10DDI_HDEVICE h, const D3DWDDM2_0DDIARG_CRE
 	UMD_QUERY *q = hq.pDrvPrivate;
 
 	UNREFERENCED_PARAMETER(rt);
+	if (dev->stats.id)
+		InterlockedIncrement(&dev->stats.queries);
 	q->type = args->Query;
 	q->inner = NULL;
 	q->timestamp.QuadPart = 0;
@@ -264,6 +278,17 @@ static void APIENTRY query_end(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq)
 // What an occlusion query answers: many samples passed.
 #define OCCLUSION_VISIBLE_SAMPLES	0x10000ull
 
+// Only report a stand-in when the runtime actually consumes an answer
+// or binds a predicate. Creating a query alone says neither.
+enum { FALLBACK_OCCLUSION = 1, FALLBACK_PREDICATE = 2, FALLBACK_ZERO = 4, FALLBACK_PREDICATION = 8 };
+
+static void fallback(UMD_DEVICE *dev, LONG mask, const char *feature)
+{
+	if (dev->stats.id && !(dev->stats.fallbacks & mask) && !(InterlockedOr(&dev->stats.fallbacks, mask) & mask))
+		umd_logf("umd11 fallback pid=%u device=%u feature=%s", GetCurrentProcessId(),
+			 dev->stats.id, UMD_S(feature));
+}
+
 static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void *data, UINT bytes, UINT flags)
 {
 	UMD_DEVICE *dev = umd_device(h);
@@ -305,15 +330,20 @@ static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void
 	case D3D10DDI_QUERY_TIMESTAMP:
 		if (bytes != sizeof(ULONG64))
 			umd_zero(data, bytes);
-		if (bytes >= sizeof(ULONG64))
+		if (bytes >= sizeof(ULONG64)) {
 			*(ULONG64 *)data = q->type == D3D10DDI_QUERY_TIMESTAMP
 					    ? (ULONG64)q->timestamp.QuadPart : OCCLUSION_VISIBLE_SAMPLES;
+			if (q->type == D3D10DDI_QUERY_OCCLUSION)
+				fallback(dev, FALLBACK_OCCLUSION, "occlusion");
+		}
 		break;
 	case D3D10DDI_QUERY_OCCLUSIONPREDICATE:
 		if (bytes != sizeof(BOOL))
 			umd_zero(data, bytes);
-		if (bytes >= sizeof(BOOL))
+		if (bytes >= sizeof(BOOL)) {
 			*(BOOL *)data = TRUE;
+			fallback(dev, FALLBACK_PREDICATE, "occlusion_predicate");
+		}
 		break;
 	case D3D10DDI_QUERY_TIMESTAMPDISJOINT:
 		umd_zero(data, bytes);
@@ -329,6 +359,7 @@ static void APIENTRY query_get_data(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY hq, void
 		break;
 	default:
 		umd_zero(data, bytes);
+		fallback(dev, FALLBACK_ZERO, "query_zero");
 		break;
 	}
 }
@@ -346,9 +377,9 @@ static void APIENTRY discard(D3D10DDI_HDEVICE h, D3D11DDI_HANDLETYPE type, void 
 
 static void APIENTRY set_predication(D3D10DDI_HDEVICE h, D3D10DDI_HQUERY query, BOOL value)
 {
-	UNREFERENCED_PARAMETER(h);
-	UNREFERENCED_PARAMETER(query);
 	UNREFERENCED_PARAMETER(value);
+	if (query.pDrvPrivate)
+		fallback(umd_device(h), FALLBACK_PREDICATION, "predication");
 }
 
 static void APIENTRY srv_hazard(D3D10DDI_HDEVICE h, D3D10DDI_HSHADERRESOURCEVIEW view,
