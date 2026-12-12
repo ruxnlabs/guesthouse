@@ -24,14 +24,24 @@ mod helper;
 mod service;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod stamp;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod viewer;
 
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
-    let code = match mode_by_name().or(words.first().map(String::as_str)) {
+    // The viewer's helpers run as whichever copy of this program the session's helper is, so their
+    // word goes before the copy's name.
+    let viewer = words.first().is_some_and(|word| word == "viewer");
+    let code = match if viewer {
+        Some("viewer")
+    } else {
+        mode_by_name().or(words.first().map(String::as_str))
+    } {
         Some("service") if mode_by_name().is_some() => run_service(&words),
         Some("service") => run_service(&words[1..]),
         Some("session") if mode_by_name().is_some() => run_helper(&words),
         Some("session") => run_helper(&words[1..]),
+        Some("viewer") => run_viewer(words.get(1).map_or("", String::as_str)),
         Some("agent") => match agent::Options::parse(&words[1..]) {
             Ok(options) => run_agent(options),
             Err(why) => {
@@ -89,6 +99,17 @@ fn run_service(args: &[String]) -> i32 {
 #[cfg(windows)]
 fn run_helper(args: &[String]) -> i32 {
     helper::windows::run(args)
+}
+
+#[cfg(windows)]
+fn run_viewer(name: &str) -> i32 {
+    viewer::windows::run(name)
+}
+
+#[cfg(not(windows))]
+fn run_viewer(_name: &str) -> i32 {
+    eprintln!("the viewer's helpers run in a Windows guest");
+    1
 }
 
 #[cfg(not(windows))]

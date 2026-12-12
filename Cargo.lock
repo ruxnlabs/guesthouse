@@ -2532,6 +2532,7 @@ name = "guesthouse-guest"
 version = "0.19.2"
 dependencies = [
  "guesthouse-basics",
+ "sha2",
  "windows-sys 0.61.2",
 ]
 
@@ -2539,6 +2540,7 @@ dependencies = [
 name = "guesthouse-guest-app"
 version = "0.19.2"
 dependencies = [
+ "futures",
  "gpui",
  "gpui_platform",
  "guesthouse-basics",

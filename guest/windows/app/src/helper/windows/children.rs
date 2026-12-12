@@ -66,10 +66,24 @@ impl Children {
 
     fn launch(&self, arguments: &str, input: &str, capture: bool) -> Result<Child, String> {
         let output = || if capture { Stdio::piped() } else { Stdio::null() };
-        let mut command = Command::new(powershell());
-        if !arguments.is_empty() {
-            command.raw_arg(arguments);
-        }
+        // A script this program does itself runs as this program instead, with the same input and
+        // output; any other runs in PowerShell (crate::viewer).
+        let builtin =
+            crate::viewer::builtin(arguments).and_then(|name| Some((std::env::current_exe().ok()?, name)));
+        let mut command = match builtin {
+            Some((program, name)) => {
+                let mut command = Command::new(program);
+                command.args(["viewer", name]);
+                command
+            }
+            None => {
+                let mut command = Command::new(powershell());
+                if !arguments.is_empty() {
+                    command.raw_arg(arguments);
+                }
+                command
+            }
+        };
         command.stdin(Stdio::piped()).stdout(output()).stderr(output()).creation_flags(CREATE_NO_WINDOW);
         // Scripts ran from the program's folder.
         if let Some(folder) =
