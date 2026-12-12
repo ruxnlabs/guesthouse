@@ -400,8 +400,9 @@ UINT64 umd12_async_mark(UMD12_COMMAND_QUEUE *q)
 
 // Before a present on q's kernel context: that context waits on the GPU for
 // every mark of the device's queues (the frame may have been drawn on
-// another queue than the one the present names). FALSE: q has no marks of
-// its own, the caller drains as before.
+// another queue than the one the present names). FALSE: the caller drains.
+// Each mark already queued its wait on its own context before publishing
+// issued. Only other queues with published marks need another wait here.
 BOOL umd12_async_order_present(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q)
 {
 	D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU w;
@@ -416,22 +417,27 @@ BOOL umd12_async_order_present(UMD12_DEVICE *dev, UMD12_COMMAND_QUEUE *q)
 	for (i = 0; i < UMD12_ASYNC_QUEUES; i++) {
 		struct umd12_async *a = dev->async_queues[i] ? dev->async_queues[i]->async : NULL;
 
-		if (a) {
-			fences[n] = a->fence;
-			values[n++] = (UINT64)InterlockedCompareExchange64(&a->issued, 0, 0) + 1;
+		if (a && dev->async_queues[i] != q) {
+			UINT64 issued = (UINT64)InterlockedCompareExchange64(&a->issued, 0, 0);
+
+			// The trial signal reached 1 before this queue joined the list.
+			if (issued) {
+				fences[n] = a->fence;
+				values[n++] = issued + 1;
+			}
 		}
 	}
 	ReleaseSRWLockShared(&dev->async_lock);
-	if (!n)
-		return TRUE;
-	umd_zero(&w, sizeof(w));
-	w.hContext = q->kernel_ctx;
-	w.ObjectCount = n;
-	w.ObjectHandleArray = fences;
-	w.MonitoredFenceValueArray = values;
-	hr = dev->kt->pfnWaitForSynchronizationObjectFromGpuCb(runtime_of(q), &w);
-	if (FAILED(hr))
-		return FALSE;
+	if (n) {
+		umd_zero(&w, sizeof(w));
+		w.hContext = q->kernel_ctx;
+		w.ObjectCount = n;
+		w.ObjectHandleArray = fences;
+		w.MonitoredFenceValueArray = values;
+		hr = dev->kt->pfnWaitForSynchronizationObjectFromGpuCb(runtime_of(q), &w);
+		if (FAILED(hr))
+			return FALSE;
+	}
 	umd12_count(UMD12_ST_PRESENT_ORDERS, 1);
 	return TRUE;
 }
